@@ -76,7 +76,7 @@ func (g *GRPCDirectRPCConnection) invokeTransaction(ctx context.Context, method 
 		TLSClientConfig:    g.nodeUrl.AuthConfig.TLSConfig(),
 		DisableCompression: true,
 	}
-	// Go 1.26's ClientConn sends exactly once, while the standard transport owns
+	// An http.ClientConn sends exactly once, while the standard transport owns
 	// dialing, proxy CONNECT and TLS/mTLS negotiation. It is never pooled/replayed.
 	// The context only opens the connection, so the observer's trace is on it alone.
 	client, err := transport.NewClientConn(common.WithHTTPConnTrace(ctx, g.observer, secure), target.Scheme, addr)
