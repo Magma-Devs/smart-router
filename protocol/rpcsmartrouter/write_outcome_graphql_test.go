@@ -141,7 +141,8 @@ func TestGraphQLWrite_UnknownReplyCarriesTheDigest(t *testing.T) {
 // each of two primaries answers the write, and Sui's rows read each copy as accepted, refused or "may
 // have run". A copy that ran is the answer, with Router-Write-Outcome: accepted. With none, a copy that
 // may have run leaves the outcome unknown, and the client gets the router's unknown reply instead of
-// an error that would make it sign again. Copies that were all refused keep the node's reply as is.
+// an error that would make it sign again. Copies that were all refused keep the node's reply as is,
+// with Lava-Write-Outcome: rejected. Every one of those replies carries the digest in Lava-Tx-Hash.
 func TestGraphQLWrite_SuiWriteRowsDecideTheOutcome(t *testing.T) {
 	rand.InitRandomSeed()
 	const (
@@ -198,15 +199,15 @@ func TestGraphQLWrite_SuiWriteRowsDecideTheOutcome(t *testing.T) {
 		{name: "W11 a codeless slot-already-used text: may have run", a: slotText, b: slotText, header: "unknown"},
 		{name: "W11 a codeless slot-already-used text under a 503: may have run", a: slotText, statusA: http.StatusServiceUnavailable, b: slotText, statusB: http.StatusServiceUnavailable, header: "unknown"},
 		{name: "a refused copy beside one that may have run", a: refusedBcs, b: networkNo, header: "unknown"},
-		{name: "W6 every copy refused: the node's reply as is", a: refusedBcs, b: refusedBcs, served: refusedBcs},
-		{name: "W6 every copy refused under 502", a: refusedBcs, b: refusedBcs, statusA: 502, statusB: 502, served: refusedBcs, servedStatus: 502},
-		{name: "W6 every copy refused under 504", a: refusedBcs, b: refusedBcs, statusA: 504, statusB: 504, served: refusedBcs, servedStatus: 504},
+		{name: "W6 every copy refused: the node's reply as is", a: refusedBcs, b: refusedBcs, served: refusedBcs, header: "rejected"},
+		{name: "W6 every copy refused under 502", a: refusedBcs, b: refusedBcs, statusA: 502, statusB: 502, served: refusedBcs, servedStatus: 502, header: "rejected"},
+		{name: "W6 every copy refused under 504", a: refusedBcs, b: refusedBcs, statusA: 504, statusB: 504, served: refusedBcs, servedStatus: 504, header: "rejected"},
 		{name: "W6 gateway refusal beside an ambiguous copy", a: refusedBcs, statusA: 504, b: networkNo, header: "unknown"},
 		{
 			name: "W7 input coercion refused before submission", query: `mutation { executeTransaction(transactionDataBcs: 123, signatures: []) { __typename } }`,
-			a: inputTypeRefusal, b: inputTypeRefusal, served: inputTypeRefusal,
+			a: inputTypeRefusal, b: inputTypeRefusal, served: inputTypeRefusal, header: "rejected",
 		},
-		{name: "W12 every copy stopped by the vendor's quota: the node's reply as is", a: vendorStop, b: vendorStop, served: vendorStop},
+		{name: "W12 every copy stopped by the vendor's quota: the node's reply as is", a: vendorStop, b: vendorStop, served: vendorStop, header: "rejected"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			tc := suiWriteOf(t, cmp.Or(c.query, suiEffectsQuery))
@@ -221,6 +222,7 @@ func TestGraphQLWrite_SuiWriteRowsDecideTheOutcome(t *testing.T) {
 				return atomic.LoadInt64(&hits[0]) == 1 && atomic.LoadInt64(&hits[1]) == 1
 			}, time.Second, time.Millisecond, "one copy per provider")
 			require.Equal(t, c.header, writeOutcomeHeader(t, result))
+			require.Equal(t, suiSnapshotDigest, resultHeader(result, common.TX_HASH_HEADER_NAME), "Lava-Tx-Hash beside every outcome")
 			if c.served == "" {
 				_, extensions := unknownWriteReply(t, result)
 				require.Equal(t, "unknown", extensions["write_outcome"])
@@ -291,15 +293,16 @@ func TestGraphQLWrite_NeverRetriedWhenEveryCopyIsRateLimited(t *testing.T) {
 // writeOutcomeHeader reads Router-Write-Outcome off a RelayResult's reply, or "" when absent.
 func writeOutcomeHeader(t *testing.T, result *common.RelayResult) string {
 	t.Helper()
+	return resultHeader(result, common.WRITE_OUTCOME_HEADER_NAME)
+}
+
+// resultHeader reads one header off a RelayResult's reply, or "" when absent.
+func resultHeader(result *common.RelayResult, name string) string {
 	if result == nil || result.Reply == nil {
 		return ""
 	}
-	for _, md := range result.Reply.Metadata {
-		if md.Name == common.WRITE_OUTCOME_HEADER_NAME {
-			return md.Value
-		}
-	}
-	return ""
+	value, _ := replyHeader(result.Reply.Metadata, name)
+	return value
 }
 
 // MAG-3800: a write pinned to a router-select-provider name the router does not have is refused
