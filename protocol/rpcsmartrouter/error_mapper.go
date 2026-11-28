@@ -25,6 +25,14 @@ func classifyDirectRPCError(err error, chainFamily common.ChainFamily, transport
 		return common.RouterErrorUnknown, nil
 	}
 
+	// A JSON gRPC request this node's lookup gave no definition for was never sent (MAG-5675).
+	// NODE_UNIMPLEMENTED is the method not being available here: retried on a provider that may
+	// describe it, and node-capability, which keeps the endpoint off MarkUnhealthy. As an
+	// unrecognised error it marked the endpoint unhealthy.
+	if errors.Is(err, routersession.ErrNoMethodDescriptor) {
+		return common.RouterErrorNodeUnimplemented, common.NewRouterErrorWrapping(common.RouterErrorNodeUnimplemented, err)
+	}
+
 	// The one classification pipeline every node-error path uses: connection shape first, then
 	// the JSON-RPC / gRPC / HTTP code and message, then the registry.
 	classified, _, _ := chainlib.ClassifyNodeErrorWithDetails(err, chainFamily, transport)
@@ -132,9 +140,8 @@ func classifyAndWrap(err error, chainFamily common.ChainFamily, transport common
 //
 // A relay-race loser and an endpoint still silent when the budget expired both arrive as a cancelled
 // context and are otherwise indistinguishable, so the exemption that protects the first was also
-// swallowing the second: a single bad URL behind a provider with several was never disabled, never
-// probed for recovery, and never moved the health metric, even though the provider's own QoS
-// availability did drop.
+// swallowing the second: a single bad URL behind a provider with several was never disabled and
+// never probed for recovery, even though the provider's own QoS availability did drop.
 //
 // Exactly one condition lifts the exemption — the REQUEST ran out of budget. Every other way an
 // attempt can be cut short stays exempt, unchanged. budgetExpired is a function because the answer is
