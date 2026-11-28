@@ -329,6 +329,9 @@ func (sm *UnifiedRelayStateMachine) buildDecisionInput(isTickerHedge bool) Decis
 		IsGraphQLWrite: sm.selection == Stateful && isGraphQLMessage(sm.protocolMessage),
 		// The chain's own write (MAG-5186): sent to every provider at once, so Stateful too.
 		IsChainListWrite: sm.selection == Stateful && isChainListWrite(sm.protocolMessage),
+		// An attempt is released before its answer reaches the processor, so the one that just
+		// answered is not counted here (MAG-4448).
+		AttemptsInFlight: sm.usedProviders.CurrentlyUsed(),
 	}
 }
 

@@ -90,6 +90,16 @@ func (p *Policy) Decide(input relaycore.DecisionInput) relaycore.DecisionOutput 
 	if input.IsDefaultApi && input.Summary.HasNodeCapabilityRefusal {
 		return relaycore.DecisionOutput{Action: relaycore.ActionStop, Reason: "UnlistedMethodRefused"}
 	}
+	// The not-found rule (rulebook R-F; MAG-4448): a not-found it treats as the answer
+	// (common.IsNotFoundAnswer: bitcoind's -5 transaction and block not-found) is asked of one more
+	// provider, then the node's reply is the answer. So the request stops once two attempts have
+	// answered not-found, and once one has it sends no other attempt while one is still out: that
+	// attempt is the one more provider. Checked for a hedge too, so the ticker cannot ask a third.
+	// An attempt that fails without answering is not the one more provider: the request goes on to
+	// another, within the limits below.
+	if input.Summary.NotFoundAnswers >= 2 || (input.Summary.NotFoundAnswers == 1 && input.AttemptsInFlight > 0) {
+		return relaycore.DecisionOutput{Action: relaycore.ActionStop, Reason: "NotFound"}
+	}
 
 	// 3. LIMIT CHECKS
 	if input.AttemptNumber >= p.config.MaxRetries {

@@ -103,6 +103,10 @@ type ResultsSummary struct {
 	// what used it, so the write is not sent again, whatever else the copies answered, and even
 	// when every one of them also read as a rate limit.
 	SlotAlreadyUsed bool
+	// NotFoundAnswers counts the node errors that answer a single read with a not-found the
+	// not-found rule treats as the answer (common.IsNotFoundAnswer; rulebook R-F, MAG-4448). The
+	// policy asks one more provider after the first, then stops.
+	NotFoundAnswers int
 }
 
 // Action represents the post-relay decision action.
@@ -170,6 +174,10 @@ type DecisionInput struct {
 	// each copy (MAG-5186, Sui). That list files a throttle as a rate limit the client retries after,
 	// and the router never re-sends the write, so the carve-out is off for it as for a GraphQL write.
 	IsChainListWrite bool
+	// AttemptsInFlight is how many of the request's attempts are still out: dispatched and not yet
+	// released (UsedProviders.CurrentlyUsed). Once one attempt has answered not-found, an attempt
+	// still out is the one more provider the not-found rule asks, so no other is sent (MAG-4448).
+	AttemptsInFlight int
 }
 
 // RelayPolicyInf is the interface that the policy engine must implement.
