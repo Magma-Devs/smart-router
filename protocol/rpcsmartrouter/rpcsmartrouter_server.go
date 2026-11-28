@@ -3224,15 +3224,22 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 			}
 
 			var errResponse error
+			// notFoundReply, when set, is handed to the relay processor in place of errResponse: the
+			// node's not-found reply that an upstream's 5xx carried (notFoundAnswerInStatusError).
+			var notFoundReply *common.RelayResult
 
 			// CRITICAL: Use defer to set response (same as provider-relay pattern)
 			// This ensures all work completes before response is sent
 			defer func() {
 				// Set response for relay processor (MUST be in defer!)
-				relayProcessor.SetResponse(&relaycore.RelayResponse{
+				response := &relaycore.RelayResponse{
 					RelayResult: *localRelayResult,
 					Err:         errResponse,
-				})
+				}
+				if notFoundReply != nil {
+					response = &relaycore.RelayResponse{RelayResult: *notFoundReply}
+				}
+				relayProcessor.SetResponse(response)
 
 				// Close context
 				goroutineCtxCancel()
@@ -3293,6 +3300,12 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 			)
 			localRelayResult.AttemptLatency = relayLatency
 
+			// bitcoind answers a JSON-RPC 1.0 request's not-found with HTTP 500 (MAG-4448). The
+			// not-found rule makes that reply the node's answer, as it is inside a 200: it counts as
+			// an answer in the metrics, and the processor is handed the node's reply. The attempt is
+			// still released below from err, as data scope: no strike, no availability failure.
+			notFound := notFoundAnswerInStatusError(err, rpcss.directRelayChainFamily(), selection, chainMessage)
+
 			// Did the request run out of road, or did we cut this attempt short? Decides below
 			// whether a relay that produced nothing is a hang or a race loser.
 			ranOutOfRoad := requestRanOutOfRoad(relayProcessor.GetStopReason())
@@ -3327,7 +3340,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 					outcome = metrics.RelayOutcomeError
 				case isClientCancel, unservedCall, noMethodDescriptor:
 					outcome = metrics.RelayOutcomeCancelled
-				case err != nil:
+				case err != nil && notFound == nil:
 					outcome = metrics.RelayOutcomeError
 				}
 				rpcss.smartRouterEndpointMetrics.RecordDirectRelayEnd(
@@ -3365,6 +3378,9 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 					utils.LogAttr("GUID", goroutineCtx),
 				)...)
 				errResponse = err
+				if notFound != nil {
+					notFoundReply = notFoundNodeReply(*localRelayResult, notFound, common.AsRouterError(err), directConn)
+				}
 			} else {
 				utils.FormatDebug("direct RPC relay succeeded in goroutine",
 					utils.LogAttr("endpoint", endpointAddress),
@@ -7686,11 +7702,34 @@ func isRateLimitedRelayOutcome(err error, relayResult *common.RelayResult) bool 
 }
 
 // isDataScopeRelayOutcome reports an answer that the endpoint does not hold the requested data
-// (SubCategoryDataScope: block not found, pruned state, unknown transaction). Only answers the
-// availability gate already keeps off the failure path qualify, so a 5xx stays a failure.
+// (SubCategoryDataScope: block not found, pruned state, unknown transaction), in either shape it
+// arrives:
+//   - a node error the availability gate already keeps off the failure path, such as one inside a
+//     2xx;
+//   - a 5xx whose JSON-RPC body the classifier read as data scope (statusErrorBodyIsDataScope).
+//
+// Any other 5xx stays a failure.
 func isDataScopeRelayOutcome(err error, relayResult *common.RelayResult) bool {
-	return relayResult != nil && relayResult.IsNodeError && relayResult.IsDataScope &&
-		!shouldFailSessionForResult(err, relayResult)
+	if relayResult != nil && relayResult.IsNodeError && relayResult.IsDataScope &&
+		!shouldFailSessionForResult(err, relayResult) {
+		return true
+	}
+	return statusErrorBodyIsDataScope(err)
+}
+
+// statusErrorBodyIsDataScope reports whether err is a JSON-RPC sender's status error whose body the
+// classifier read as data scope. The body decides it, as it decides the endpoint's health
+// (healthVerdict) and the retry (retryVerdict), so the same answer scores the same inside a 5xx as
+// inside a 200 (rulebook Part IV, 3.1 P5 and test T13). bitcoind answers a JSON-RPC 1.0 request's
+// error with 500, and its -8 and -5 are data scope (MAG-4448). The verdict err carries is the body's
+// whenever the body's is retryable, which every data-scope code is (retryVerdict).
+func statusErrorBodyIsDataScope(err error) bool {
+	var httpErr *routersession.HTTPStatusError
+	if err == nil || !errors.As(err, &httpErr) || httpErr == nil || len(httpErr.Body) == 0 {
+		return false
+	}
+	verdict := common.AsRouterError(err)
+	return verdict != nil && verdict.SubCategory.IsDataScope()
 }
 
 // httpStatusRelayError is the error relayInnerDirect fails a relay with when the upstream
