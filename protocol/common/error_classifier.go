@@ -6,16 +6,35 @@ import (
 	"io"
 	"net"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
+	"google.golang.org/grpc/status"
 )
 
 // ---------------------------------------------------------------------------
 // Tier 2: Chain-specific error mappings (checked first, overrides generic)
 // ---------------------------------------------------------------------------
+
+// tronServletErrorClass matches java-tron's servlet error for one of the exception classes given:
+// "class <name> : " at the start of the message, where services/http/Util.java printErrorMsg writes
+// it, with or without the direct-RPC sender's "HTTP <status>: " prefix (MAG-5449).
+func tronServletErrorClass(classes ...string) ErrorMatcher {
+	quoted := make([]string, len(classes))
+	for i, class := range classes {
+		quoted[i] = regexp.QuoteMeta(class)
+	}
+	return MessageRegex(`^(?:HTTP \d+: )?class (?:` + strings.Join(quoted, "|") + `) : `)
+}
+
+// tronRateLimiterMessage is the message java-tron's RateLimiterServlet answers a request it has no
+// capacity for, inside {"Error": ...} with HTTP 200: Util.printErrorMsg of an IllegalAccessException
+// (MAG-5449).
+const tronRateLimiterMessage = "class java.lang.IllegalAccessException : lack of computing resources"
 
 // INVARIANT: chainErrorMappings is populated exclusively at package-init time
 // via this literal declaration. It is never mutated at runtime, which is what
@@ -53,6 +72,37 @@ var chainErrorMappings = map[ChainFamily][]errorMapping{
 		{CodeEquals(-26), RouterErrorChainBitcoinVerifyRejected},         // RPC_VERIFY_REJECTED
 		{CodeEquals(-27), RouterErrorChainBitcoinAlreadyInChain},         // RPC_VERIFY_ALREADY_IN_CHAIN
 		{CodeEquals(-6), RouterErrorChainBitcoinWalletInsufficientFunds}, // RPC_WALLET_INSUFFICIENT_FUNDS
+		// RPC_INVALID_PARAMETER (-8) and RPC_INVALID_ADDRESS_OR_KEY (-5) each carry several meanings
+		// (MAG-4448; bitcoind src/rpc/blockchain.cpp, rawtransaction.cpp, mempool.cpp). None of these
+		// rows makes either the caller's: another provider is asked and the endpoint is not blamed,
+		// whatever the HTTP status (bitcoind answers a JSON-RPC 1.0 request's error with 500). A row
+		// that makes one of their messages the caller's needs a production example (rulebook Q229).
+		//
+		// A height this node does not have: the "behind" row (rulebook Reference Q146). A node that
+		// is behind says it, and so does every node for a height past the chain's tip. getblockhash
+		// gives the same message to a negative height, which every node refuses, so the ticket's
+		// getblockhash -1 reaches each provider up to the error limit; no endpoint is blamed for it.
+		{CodeAndMessage(-8, "block height out of range"), RouterErrorChainBlockNotFound}, // getblockhash
+		{CodeAndMessage(-8, "after current tip"), RouterErrorChainBlockNotFound},         // the hash_or_height RPCs
+		// Zebra (Zcash) answers getblock and getblockhash for a block it does not have with -8. The
+		// generic "block not found" row labelled it so before the catch-all below existed.
+		{CodeAndMessage(-8, "block not found"), RouterErrorChainBlockNotFound},
+		{CodeEquals(-8), RouterErrorChainBitcoinInvalidParameter},
+		// A transaction this node cannot look up because it keeps no transaction index, or has not
+		// finished building it: a node started with -txindex may answer.
+		{CodeAndMessage(-5, "use -txindex"), RouterErrorNodeDataNotHeld},
+		{CodeAndMessage(-5, "still in the process of being indexed"), RouterErrorNodeDataNotHeld},
+		{CodeAndMessage(-5, "block not found"), RouterErrorChainBlockNotFound},
+		{CodeAndMessage(-5, "block hash not found"), RouterErrorChainBlockNotFound}, // getrawtransaction with a block hash
+		{CodeAndMessage(-5, "no such"), RouterErrorChainTxNotFound},                 // getrawtransaction
+		{CodeAndMessage(-5, "transaction not in mempool"), RouterErrorChainTxNotFound},
+		// Zebra (Zcash) getrawtransaction: "Transaction not found in mempool or best chain". The
+		// generic "transaction not found" row labelled it so before the catch-all below existed.
+		{CodeAndMessage(-5, "transaction not found"), RouterErrorChainTxNotFound},
+		// The one -5 the generic table already read as the caller's ("invalid address", e.g.
+		// verifymessage), kept as it was so this row changes nothing for it.
+		{CodeAndMessage(-5, "invalid address"), RouterErrorUserInvalidAddress},
+		{CodeEquals(-5), RouterErrorChainBitcoinInvalidAddressOrKey},
 		// Message-based: UTXO already spent / double-spend detection.
 		// Bitcoin Core returns these through sendrawtransaction rejections.
 		{MessageContains("already spent"), RouterErrorChainDoubleSpend},
@@ -64,7 +114,9 @@ var chainErrorMappings = map[ChainFamily][]errorMapping{
 		{CodeEquals(-22), RouterErrorChainBitcoinDeserializationError}, // RPC_DESERIALIZATION_ERROR: "TX decode failed"
 		{CodeEquals(-3), RouterErrorChainBitcoinTypeError},             // RPC_TYPE_ERROR: "JSON value of type string is not of expected type number"
 	},
-	ChainFamilyCosmosSDK: {
+	// A refused broadcast's code decides first (cosmosTxRefusalRows): its log is free text, and the
+	// rows below would otherwise read it.
+	ChainFamilyCosmosSDK: slices.Concat(cosmosTxRefusalRows, []errorMapping{
 		// Cosmos SDK transaction errors. These must be Tier-2 (not Tier-1)
 		// because "insufficient fee" also collides with Starknet's dedicated
 		// CHAIN_STARKNET_INSUFFICIENT_FEE (code 53) which is handled in the
@@ -77,7 +129,7 @@ var chainErrorMappings = map[ChainFamily][]errorMapping{
 		// Generic Tier-1 doesn't carry this matcher because EVM uses different
 		// phrasing and would false-match contract calls against unfunded addresses.
 		{MessageContains("account not found"), RouterErrorChainAccountNotFound},
-	},
+	}),
 	ChainFamilyStarknet: {
 		// Source: Starknet JSON-RPC spec error codes
 		{CodeEquals(1), RouterErrorChainStarknetFailedToReceiveTx},
@@ -97,12 +149,66 @@ var chainErrorMappings = map[ChainFamily][]errorMapping{
 		{CodeEquals(61), RouterErrorChainStarknetTxVersionUnsupported},
 		{CodeEquals(63), RouterErrorChainStarknetUnexpectedError},
 	},
+	// Source: java-tron services/http/Util.java and RateLimiterServlet (MAG-5449). A servlet
+	// exception is a 2xx {"Error": "<class> : <message>"}; checkTronServletError flags it. The
+	// first row names the one message that is capacity, not a fault: RateLimiterServlet's own
+	// IllegalAccessException. It matches that whole message, as the broadcast refusal rows match
+	// theirs, so another exception whose message holds the same words is not read as a rate limit.
+	//
+	// The rows after it read the exception class, which printErrorMsg writes first, and never the
+	// message after it: java-tron copies the request into many of its messages. A class that says
+	// the request is wrong is answered the same by every node, so it ends at the first one and
+	// blames none. A contract that fails validation is the chain's answer about the transaction.
+	// Any other servlet error is NODE_UNRECOGNIZED_ERROR: another provider is asked and none is
+	// blamed or scored, since the router cannot tell whether the request or the node is wrong.
+	// These rows can move to the chain's REST interface keying when #813 (MAG-5253) lands.
+	ChainFamilyTron: {
+		{MessageRegex(`^(?:HTTP \d+: )?` + regexp.QuoteMeta(tronRateLimiterMessage) + `$`), RouterErrorNodeRateLimited},
+		// The request's body does not parse: JsonFormat.merge (services/http/JsonFormat.java), and
+		// JSON.parseObject, java-tron's own JSON since #6701 (org.tron.json) and fastjson before it.
+		{tronServletErrorClass("org.tron.core.services.http.JsonFormat$ParseException", "org.tron.json.JSONException", "com.alibaba.fastjson.JSONException"), RouterErrorUserParseError},
+		// A parameter is not what it must be: a transaction's bytes that are not a protobuf
+		// message, a number that does not parse (Long.parseLong in the GET servlets), hex that does
+		// not decode (ByteArray.fromHexString), a field Util requires and the request lacks, and an
+		// argument Util refuses (rejectIfEventsPresent).
+		{tronServletErrorClass("com.google.protobuf.InvalidProtocolBufferException", "java.lang.NumberFormatException", "org.bouncycastle.util.encoders.DecoderException", "java.security.InvalidParameterException", "java.lang.IllegalArgumentException"), RouterErrorUserInvalidParams},
+		// The transaction a servlet builds fails its contract's validation (Wallet.createTransactionCapsule,
+		// CreateCommonTransactionServlet).
+		{tronServletErrorClass("org.tron.core.exception.ContractValidateException"), RouterErrorChainTxRejected},
+		// GetBlockServlet writes its IllegalArgumentException's message alone, with no class
+		// (fillResponse): Wallet.getBlock's two fixed sentences, matched whole. "num must be
+		// non-positive number." is a negative block number, the request's mistake. "id must be legal
+		// block hash." is an id that is not a block hash, or a well-formed hash whose block number
+		// (its first 8 bytes, BlockId) is above this node's head: a node behind the others, asked for
+		// a new block. The router cannot tell which, so another provider is asked and none is blamed.
+		{MessageRegex(`^(?:HTTP \d+: )?num must be non-positive number\.$`), RouterErrorUserInvalidParams},
+		{MessageRegex(`^(?:HTTP \d+: )?id must be legal block hash\.$`), RouterErrorNodeUnrecognizedError},
+		{MessageRegex(`^(?:HTTP \d+: )?class [\w.$]+ : `), RouterErrorNodeUnrecognizedError},
+	},
 	ChainFamilyNEAR: {
 		// Source: NEAR RPC docs — matched by error.cause.name in message
 		{MessageContains("UNKNOWN_BLOCK"), RouterErrorChainNEARUnknownBlock},
 		{MessageContains("UNKNOWN_CHUNK"), RouterErrorChainNEARUnknownChunk},
 		{MessageContains("INVALID_SHARD_ID"), RouterErrorChainNEARInvalidShardID},
 		{MessageContains("NOT_SYNCED_YET"), RouterErrorChainNEARNotSyncedYet},
+	},
+	// Source: Stellar RPC's sendTransaction result.status (stellar-rpc methods/send_transaction.go,
+	// stellar-core TransactionQueue::canAdd), read by rpcInterfaceMessages.CheckStellarResponseError
+	// (MAG-5448), which writes StellarSendTransactionVerdict. Each row matches that whole message,
+	// so a Stellar node's own error text ("internal error", "duplicate key") never reaches them.
+	ChainFamilyStellar: {
+		// DUPLICATE is a success and never reaches these rows: the transaction is in the network.
+		//
+		// TRY_AGAIN_LATER: stellar-core's queue declined this transaction now (its account already
+		// has one pending, a full queue's fee floor, or a hash applied within the last ten ledgers).
+		// That is the network's state, shared by every node, not this node's health or a limit on
+		// the router's requests: not at fault, not held off, and not retried, since a broadcast
+		// already asks every node.
+		{stellarVerdictIs("TRY_AGAIN_LATER"), RouterErrorChainMempoolFull},
+		// ERROR, errorResultXdr decoding as txBAD_SEQ: the one result code MAG-5448 names explicitly.
+		{stellarVerdictIs("ERROR txBAD_SEQ"), RouterErrorChainInvalidSequence},
+		// ERROR, any other or undecodable result code: a generic chain-rules rejection.
+		{stellarVerdictIs("ERROR"), RouterErrorChainTxRejected},
 	},
 	// Source: rippled (src/libxrpl/protocol/ErrorCodes.cpp, transaction results in TER.cpp).
 	// rippled reports a failed call inside an ordinary HTTP 200 result, as an API error in
@@ -111,17 +217,18 @@ var chainErrorMappings = map[ChainFamily][]errorMapping{
 	// both and starts the message with the name or the code; the direct-RPC sender adds an
 	// "HTTP <status>: " prefix to a non-2xx reply. Matched as the message's first token,
 	// case-sensitive, as rippled writes them. An API error not listed here is UNKNOWN_ERROR.
+	// Three rows (tefALREADY, tooBusy/slowDown, noPermission/forbidden) are xrpFirstRows, run ahead
+	// of this table and of the chain's spec rows (PRD §5.5).
 	ChainFamilyXRP: {
 		// Engine results (submit, submit_multisigned): what happened to the transaction, never that
 		// the node is broken, so each is a non-retryable chain error that keeps the availability gate
 		// off the node. The catch-all row also matches terQUEUED, which IsXRPLRejection carves out so
-		// the classifier never flags it; one reaching here some other way (a lava-identified-node-error
+		// the classifier never flags it; one reaching here some other way (a router-identified-node-error
 		// hint, a provider-supplied body) is better labelled a rejection, non-retryable and not at
 		// fault, than left UNKNOWN_ERROR, which is retryable and scored
 		// (TestXRPLTerQueuedRowKeepsTheGateOff).
-		{xrplMessageStartsWith("tefPAST_SEQ"), RouterErrorChainNonceTooLow},   // sequence used, often by this very transaction arriving by gossip
-		{xrplMessageStartsWith("tefALREADY"), RouterErrorChainTxAlreadyKnown}, // this exact transaction is already in the ledger
-		{xrplMessageStartsWith("terPRE_SEQ"), RouterErrorChainNonceTooHigh},   // an earlier sequence has not been applied yet
+		{xrplMessageStartsWith("tefPAST_SEQ"), RouterErrorChainNonceTooLow}, // sequence used, often by this very transaction arriving by gossip
+		{xrplMessageStartsWith("terPRE_SEQ"), RouterErrorChainNonceTooHigh}, // an earlier sequence has not been applied yet
 		{xrplMessageStartsWith(xrplRejectionCode), RouterErrorChainTxRejected},
 		// API errors, by what each says about the node.
 		// The node cannot serve yet; another can. That is the node's own state.
@@ -129,8 +236,6 @@ var chainErrorMappings = map[ChainFamily][]errorMapping{
 		// The node runs a version the network has amended past, or holds an expired validator list
 		// (unlBlocked): this node cannot serve now; another can.
 		{xrplMessageStartsWith("amendmentBlocked", "unlBlocked"), RouterErrorNodeServiceUnavailable},
-		// Healthy but busy, and nothing was executed: the hold-off applies and the score does not move.
-		{xrplMessageStartsWith("tooBusy", "slowDown"), RouterErrorNodeRateLimited},
 		// The node failed on its side: dbDeserialization is tx unable to read its own stored copy;
 		// json_rpc is rippled's transport error.
 		{xrplMessageStartsWith("internal", "internalJson", "internalSubmit", "internalTransaction", "dbDeserialization", "json_rpc"), RouterErrorNodeInternalError},
@@ -151,10 +256,6 @@ var chainErrorMappings = map[ChainFamily][]errorMapping{
 		// The node has the command switched off (notEnabled: no transaction tables) or its version
 		// does not implement the request (notImpl: simulate of a Batch); another node may serve it.
 		{xrplMessageStartsWith("notEnabled", "notImpl"), RouterErrorNodeUnimplemented},
-		// This node refuses the caller: an admin-only command or option (noPermission), or the
-		// router's address is barred (forbidden). Another node may allow it; it says nothing about
-		// this node's health.
-		{xrplMessageStartsWith("noPermission", "forbidden"), RouterErrorNodeAccessDenied},
 		// The request itself, which every node answers the same way. notSupported is how a public
 		// node answers a sign-and-submit; wrongNetwork is tx given a CTID from another network;
 		// badFeature is feature given an unknown amendment name.
@@ -170,6 +271,40 @@ var chainErrorMappings = map[ChainFamily][]errorMapping{
 			"badSeed", "masterDisabled", "alreadyMultisig", "alreadySingleSig",
 		), RouterErrorUserInvalidParams},
 	},
+}
+
+// stellarSendTransactionVerdictPrefix keeps the Stellar rows off any text a node writes itself.
+const stellarSendTransactionVerdictPrefix = "stellar sendTransaction: "
+
+// StellarSendTransactionVerdict is the message rpcInterfaceMessages.CheckStellarResponseError
+// writes for a sendTransaction reply that did not queue the transaction: TRY_AGAIN_LATER,
+// "ERROR txBAD_SEQ" or ERROR. The Stellar rows above match exactly these.
+func StellarSendTransactionVerdict(verdict string) string {
+	return stellarSendTransactionVerdictPrefix + verdict
+}
+
+// stellarVerdictIs matches StellarSendTransactionVerdict(verdict) as the whole message, with or
+// without the direct-RPC sender's "HTTP <status>: " prefix.
+func stellarVerdictIs(verdict string) ErrorMatcher {
+	return MessageRegex(`^(?:HTTP \d+: )?` + regexp.QuoteMeta(StellarSendTransactionVerdict(verdict)) + `$`)
+}
+
+// xrpFirstRows are the XRP rows that run ahead of the family table and of the chain's spec rows
+// (PRD §5.5, §3.2 step 4.1; MAG-5597): the rulebook decides a rate limit, a duplicate and an access
+// refusal before any chain row, and XRPL says these inside a 200 result, where no status can. The
+// te[fmlr] catch-all stays in the table above and runs after the spec rows, where tefPAST_SEQ and
+// terPRE_SEQ move with the XRP chapter. Each row's first token is its own, so running them first
+// changes no verdict the table gave. ClassifyError runs them for the XRP family; ClassifyInOrder runs
+// them at their stage.
+var xrpFirstRows = []errorMapping{
+	// This exact transaction is already in the ledger: a duplicate, took it.
+	{xrplMessageStartsWith("tefALREADY"), RouterErrorChainTxAlreadyKnown},
+	// Healthy but busy, and nothing was executed: the hold-off applies and the score does not move.
+	{xrplMessageStartsWith("tooBusy", "slowDown"), RouterErrorNodeRateLimited},
+	// This node refuses the caller: an admin-only command or option (noPermission), or the
+	// router's address is barred (forbidden). Another node may allow it; it says nothing about
+	// this node's health.
+	{xrplMessageStartsWith("noPermission", "forbidden"), RouterErrorNodeAccessDenied},
 }
 
 // xrplRejectionCode is the shape of an XRPL engine result that refuses the transaction: tef
@@ -191,6 +326,124 @@ func IsXRPLRejection(engineResult string) bool {
 // codes, with or without the direct-RPC sender's "HTTP <status>: " prefix.
 func xrplMessageStartsWith(alternatives ...string) ErrorMatcher {
 	return MessageRegex(`^(?:HTTP \d+: )?(?:` + strings.Join(alternatives, "|") + `)\b`)
+}
+
+// ---------------------------------------------------------------------------
+// A node's refusal of a broadcast transaction, inside an ordinary reply (MAG-5323, MAG-5451)
+// ---------------------------------------------------------------------------
+//
+// Tendermint RPC's broadcast_tx_sync and broadcast_tx_commit, Cosmos gRPC's BroadcastTx, Cosmos
+// REST's POST /cosmos/tx/v1beta1/txs, and Tron's /wallet/broadcasttransaction and
+// /wallet/broadcasthex answer a refused transaction with HTTP 200 or gRPC OK. rpcInterfaceMessages
+// flags those replies and writes a message that starts with what the node said, through
+// CosmosTxRefusalMessage and TronTxRefusalMessage, and the rows below classify that message. Each
+// set ends in a catch-all, so a flagged refusal is never UNKNOWN_ERROR: that is retryable and
+// scored by the availability gate, which would blame a node for a client's re-sent transaction.
+//
+// The readers are chosen by the request (the method, the path), not by the chain, so the rows are
+// Tier-1 on the transports those readers run on: CANTO serves Cosmos interfaces and is an EVM
+// chain. The Cosmos rows also open the CosmosSDK Tier-2 list, where they must come before the rows
+// that read a log's words. Anchored on a prefix no node writes, they match nothing else.
+
+// cosmosTxRefusalPrefix starts every message CosmosTxRefusalMessage writes.
+const cosmosTxRefusalPrefix = "cosmos tx refused: code "
+
+// CosmosTxRefusalMessage is the message a Cosmos node's refusal of a broadcast transaction is
+// classified by: its ABCI code, its codespace, and its log, which a refusal the SDK converts from a
+// CometBFT error (tx already in mempool, mempool is full, tx too large) does not have.
+//
+//	cosmos tx refused: code 32, codespace sdk: account sequence mismatch, expected 7, got 6: incorrect account sequence
+func CosmosTxRefusalMessage(codespace string, code uint32, log string) string {
+	message := cosmosTxRefusalPrefix + strconv.FormatUint(uint64(code), 10)
+	if codespace != "" {
+		message += ", codespace " + codespace
+	}
+	if log != "" {
+		message += ": " + log
+	}
+	return message
+}
+
+// sdkTxRefused matches CosmosTxRefusalMessage's message for one code of the Cosmos SDK's own
+// codespace, sdk, with or without the direct-RPC sender's "HTTP <status>: " prefix.
+func sdkTxRefused(code uint32) ErrorMatcher {
+	return MessageRegex(`^(?:HTTP \d+: )?` + regexp.QuoteMeta(cosmosTxRefusalPrefix+strconv.FormatUint(uint64(code), 10)+", codespace sdk") + `(?::|$)`)
+}
+
+// cosmosTxRefusalRows classify a refused Cosmos transaction by its code (cosmos-sdk
+// types/errors/errors.go). A broadcast's code is CheckTx's, so it comes from the ante handler, or
+// from the SDK's conversion of a CometBFT error. Each is about the transaction or the chain, never
+// the node's health, so every row is a non-retryable chain error that keeps the availability gate
+// off the node. Some are the node's own view of the transaction: a lagging node's sequence (32),
+// its minimum gas price (13), its mempool (19, 20); the registry already answers "mempool is full"
+// with CHAIN_MEMPOOL_FULL, not at fault.
+var cosmosTxRefusalRows = []errorMapping{
+	{sdkTxRefused(32), RouterErrorChainInvalidSequence},  // ErrWrongSequence: account sequence mismatch
+	{sdkTxRefused(19), RouterErrorChainTxAlreadyKnown},   // ErrTxInMempoolCache: tx already in mempool
+	{sdkTxRefused(13), RouterErrorChainInsufficientFee},  // ErrInsufficientFee
+	{sdkTxRefused(5), RouterErrorChainInsufficientFunds}, // ErrInsufficientFunds
+	{sdkTxRefused(4), RouterErrorChainInvalidSignature},  // ErrUnauthorized: signature verification failed
+	{sdkTxRefused(9), RouterErrorChainAccountNotFound},   // ErrUnknownAddress: the signer's account does not exist
+	{sdkTxRefused(11), RouterErrorChainOutOfGas},         // ErrOutOfGas, in the ante handler
+	{sdkTxRefused(20), RouterErrorChainMempoolFull},      // ErrMempoolIsFull
+	{sdkTxRefused(21), RouterErrorChainTxTooLarge},       // ErrTxTooLarge
+	// Any other code, of any codespace: a module's own refusal, a timeout height, a bad memo.
+	{MessageRegex(`^(?:HTTP \d+: )?` + regexp.QuoteMeta(cosmosTxRefusalPrefix) + `\d`), RouterErrorChainTxRejected},
+}
+
+// tronTxRefusalPrefix starts every message TronTxRefusalMessage writes.
+const tronTxRefusalPrefix = "tron tx refused: "
+
+// TronTxRefusalMessage is the message a Tron node's refusal of a broadcast transaction is classified
+// by: its response code (java-tron's Return.response_code) and its message.
+//
+//	tron tx refused: SIGERROR: Validate signature error: miss sig or contract
+func TronTxRefusalMessage(code, message string) string {
+	if message == "" {
+		return tronTxRefusalPrefix + code
+	}
+	return tronTxRefusalPrefix + code + ": " + message
+}
+
+// tronTxRefused matches TronTxRefusalMessage's message for any of the given response codes, with or
+// without the direct-RPC sender's "HTTP <status>: " prefix.
+func tronTxRefused(codes ...string) ErrorMatcher {
+	return MessageRegex(`^(?:HTTP \d+: )?` + regexp.QuoteMeta(tronTxRefusalPrefix) + `(?:` + strings.Join(codes, "|") + `)(?::|$)`)
+}
+
+// tronTxRefusedSaying matches TronTxRefusalMessage's message for one response code and one exact
+// message, with or without the direct-RPC sender's "HTTP <status>: " prefix.
+func tronTxRefusedSaying(code, message string) ErrorMatcher {
+	return MessageRegex(`^(?:HTTP \d+: )?` + regexp.QuoteMeta(TronTxRefusalMessage(code, message)) + `$`)
+}
+
+// tronTxRefusalRows classify a refused Tron transaction by its response code. java-tron checks the
+// node before the transaction:
+//   - NO_CONNECTION, NOT_ENOUGH_EFFECTIVE_CONNECTION: the node has too few peers to broadcast
+//     anything. That is the node's health, as XRPL's noNetwork is: retried elsewhere, and at fault.
+//   - SERVER_BUSY: too many transactions pending. Healthy but busy, as XRPL's tooBusy: held off,
+//     not scored, and nothing was broadcast.
+//
+// One NOT_ENOUGH_EFFECTIVE_CONNECTION comes after the transaction instead: "P2P broadcast failed."
+// java-tron sends it once pushTransaction has taken the transaction into the node's pending pool,
+// when no peer still needed it from this node, because each had already announced it
+// (Wallet.broadcastTransaction, AdvService.fastBroadcastTransaction). The node and its peers hold
+// the transaction, which is what a node sees when another node of the same broadcast spread it
+// first. That is neither the node's health nor a refusal: it is read as a transaction already known.
+//
+// Every other code is about the transaction, the same from every node, and keeps the availability
+// gate off the node: a bad signature, a transaction already known, one too big, an account that
+// cannot pay for its bandwidth, and, through the catch-all, CONTRACT_VALIDATE_ERROR,
+// CONTRACT_EXE_ERROR, TAPOS_ERROR, TRANSACTION_EXPIRATION_ERROR, BLOCK_UNSOLIDIFIED and OTHER_ERROR.
+var tronTxRefusalRows = []errorMapping{
+	{tronTxRefusedSaying("NOT_ENOUGH_EFFECTIVE_CONNECTION", "P2P broadcast failed."), RouterErrorChainTxAlreadyKnown},
+	{tronTxRefused("NO_CONNECTION", "NOT_ENOUGH_EFFECTIVE_CONNECTION"), RouterErrorNodeServiceUnavailable},
+	{tronTxRefused("SERVER_BUSY"), RouterErrorNodeRateLimited},
+	{tronTxRefused("SIGERROR"), RouterErrorChainInvalidSignature},
+	{tronTxRefused("DUP_TRANSACTION_ERROR"), RouterErrorChainTxAlreadyKnown},
+	{tronTxRefused("TOO_BIG_TRANSACTION_ERROR"), RouterErrorChainTxTooLarge},
+	{tronTxRefused("BANDWITH_ERROR"), RouterErrorChainInsufficientFunds}, //nolint:misspell // java-tron's spelling
+	{MessageRegex(`^(?:HTTP \d+: )?` + regexp.QuoteMeta(tronTxRefusalPrefix)), RouterErrorChainTxRejected},
 }
 
 // ---------------------------------------------------------------------------
@@ -218,6 +471,33 @@ var genericErrorMappings = map[TransportType][]errorMapping{
 		{CodeAndMessage(-32600, "unsupported method"), RouterErrorNodeMethodNotSupported},
 		{CodeEquals(-32600), RouterErrorUserInvalidRequest},
 		{CodeEquals(-32602), RouterErrorUserInvalidParams},
+		// CometBFT's -32603 "Internal error", by the reason in its data (MAG-5325; cometbft v0.38
+		// mempool/errors.go, rpc/core). None is the endpoint failing: the transaction is a
+		// duplicate, too big, or met a full mempool; the height or transaction is outside what
+		// this node holds, and another node may hold it; or the transaction passed CheckTx and was
+		// not committed within the node's timeout, which says nothing of the node and leaves the
+		// transaction able to land (NODE_ABORTED, as Sui's answer of the same kind). Any other
+		// data stays NODE_INTERNAL_ERROR below.
+		{cometBFTInternalError(`tx already exists in cache`), RouterErrorChainTxAlreadyKnown},
+		{cometBFTInternalError(`mempool is (?:full|still rechecking)`), RouterErrorChainMempoolFull},
+		{cometBFTInternalError(`Tx too large\. Max size is`), RouterErrorChainTxTooLarge},
+		// The mempool's pre-check against the block's data size (mempool.PreCheckMaxBytes, set from the
+		// consensus params, so every node of the chain says the same).
+		{cometBFTInternalError(`tx pre check: tx size is too big`), RouterErrorChainTxTooLarge},
+		{cometBFTInternalError(`height \d+ is not available, lowest height is`), RouterErrorChainStatePruned},
+		{cometBFTInternalError(`height \d+ must be less than or equal to the current blockchain height`), RouterErrorChainBlockNotFound},
+		{cometBFTInternalError(`tx \([0-9A-Fa-f]*\) not found`), RouterErrorChainTxNotFound},
+		{cometBFTInternalError(`timed out waiting for tx to be included in a block`), RouterErrorNodeAborted},
+		// A batch is classified with its HTTP status for a code, so the -32603 row below never
+		// reaches an element, and on main a batch's internal error was UNKNOWN_ERROR: retried, and
+		// not the endpoint's fault. An element's internal error whose data no row above reads keeps
+		// that verdict, and its data reaches no message row after this one. Not NODE_INTERNAL_ERROR:
+		// a batch joins its elements' texts, and an element that echoes what the caller sent can
+		// write this row's words, so the row must not blame anyone. Anchored on an element's start,
+		// so a 4xx's status pass ("HTTP 413: ...") still reaches its status row; a single reply's
+		// own JSON-RPC code skips it, and so does a revert, which the revert row below reads first
+		// (batchElementInternalError).
+		{batchElementInternalError(), RouterErrorUnknown},
 		{CodeEquals(-32603), RouterErrorNodeInternalError},
 
 		// EIP-1474 server error codes
@@ -588,8 +868,8 @@ func grpcProviderFaultMappings() []errorMapping {
 // httpStatusRows is the one list of HTTP error statuses the registry knows, with the verdict each
 // row form gives it. byCode is the CodeEquals verdict, appended to the REST table only (see init),
 // where the error code is the HTTP status itself. byMessage is the HTTPStatusContains verdict,
-// for a status that reaches the classifier as digits in the message (e.g. "HTTP status 429"); every
-// transport gets it. The two agree except on 401 and 404, which split on purpose.
+// for a status the router wrote into the message (e.g. "HTTP 429: …"), never one in the node's own
+// text (MAG-5324); every transport gets it. The two agree except on 401 and 404, which split on purpose.
 var httpStatusRows = []struct {
 	status    int
 	byCode    *RouterError
@@ -639,7 +919,7 @@ func httpStatusCodeMappings() []errorMapping {
 }
 
 // httpStatusMessageMappings returns HTTPStatusContains matchers for common HTTP error status codes.
-// These match status codes appearing as substrings in error messages (e.g., "HTTP status 429").
+// These match a status the router wrote into an error message (e.g., "HTTP 429: …").
 func httpStatusMessageMappings() []errorMapping {
 	mappings := make([]errorMapping, 0, len(httpStatusRows))
 	for _, row := range httpStatusRows {
@@ -652,11 +932,22 @@ func httpStatusMessageMappings() []errorMapping {
 // any reader can observe the map, so the runtime invariant ("read-only after
 // package init") holds. Do not add mutations outside this function.
 func init() {
+	// A broadcast's refusal opens the table of each transport its reader runs on: Tendermint RPC
+	// (JSON-RPC) and gRPC for Cosmos, REST for Cosmos and Tron. Their messages start with a prefix no
+	// node writes, so they shadow no row below, and first, no row below reads the node's free text.
+	genericErrorMappings[TransportJsonRPC] = slices.Concat(cosmosTxRefusalRows, genericErrorMappings[TransportJsonRPC])
+	genericErrorMappings[TransportGRPC] = slices.Concat(cosmosTxRefusalRows, genericErrorMappings[TransportGRPC])
+	genericErrorMappings[TransportREST] = slices.Concat(cosmosTxRefusalRows, tronTxRefusalRows, genericErrorMappings[TransportREST])
+
 	// Append shared HTTP status message matchers to JSON-RPC transport
 	genericErrorMappings[TransportJsonRPC] = append(genericErrorMappings[TransportJsonRPC], httpStatusMessageMappings()...)
 
-	// Append both CodeEquals and HTTPStatusContains matchers to REST transport
+	// Append both CodeEquals and HTTPStatusContains matchers to REST transport, with a 5xx no
+	// status row names between them: every 5xx but 501 is a provider fault (rulebook Part V 3.1 P8),
+	// and a 505 or a 599 was UNKNOWN_ERROR, recorded as nobody's fault (MAG-5490). It follows the
+	// CodeEquals rows, so a listed 5xx keeps its own verdict.
 	genericErrorMappings[TransportREST] = append(genericErrorMappings[TransportREST], httpStatusCodeMappings()...)
+	genericErrorMappings[TransportREST] = append(genericErrorMappings[TransportREST], errorMapping{CodeInRange(500, 599), RouterErrorNodeUnlistedServerError})
 	genericErrorMappings[TransportREST] = append(genericErrorMappings[TransportREST], httpStatusMessageMappings()...)
 
 	// Append HTTPStatusContains matchers to gRPC transport — HTTP status codes can appear
@@ -837,6 +1128,16 @@ func ClassifyError(connectionError *RouterError, chainFamily ChainFamily, transp
 	// consume the pre-lowered form directly.
 	loweredMessage := strings.ToLower(errorMessage)
 
+	// The XRP rows that come first (xrpFirstRows, PRD §5.5): ahead of the family table here, and of
+	// the chain's spec rows in ClassifyInOrder.
+	if chainFamily == ChainFamilyXRP {
+		for _, mapping := range xrpFirstRows {
+			if matchMapping(mapping.Matcher, errorCode, errorMessage, loweredMessage) {
+				return mapping.RouterError
+			}
+		}
+	}
+
 	// Step 1: Check chain-specific mappings (Tier 2)
 	if chainMappings, ok := chainErrorMappings[chainFamily]; ok {
 		for _, mapping := range chainMappings {
@@ -908,6 +1209,20 @@ func DetectConnectionError(err error) *RouterError {
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return RouterErrorConnectionClosed
 	}
+	// A gRPC call whose connection ended after the request went out and before the node's status
+	// came back (MAG-5130). Read before the string table: the request may have reached the node,
+	// so only a row that says so may name it, never one for a connection that never opened.
+	var lost *GRPCReplyLostError
+	if errors.As(err, &lost) {
+		msg := strings.ToLower(err.Error())
+		if strings.Contains(msg, "rst_stream") {
+			return RouterErrorConnectionReset
+		}
+		if le := detectConnectionErrorFromString(msg); le != nil && le.MayHaveReachedNode {
+			return le
+		}
+		return RouterErrorConnectionClosed
+	}
 
 	// Layer 2: string fallback for errors wrapped without %w.
 	if le := detectConnectionErrorFromString(strings.ToLower(err.Error())); le != nil {
@@ -953,7 +1268,8 @@ func DetectConnectionError(err error) *RouterError {
 // dial disable its endpoint as `unreachable`, as a refused JSON-RPC dial does, rather than as
 // `node-error` through the registry's row for a node-sent UNAVAILABLE.
 type GRPCCallUndeliveredError struct {
-	// Err is the status grpc-go returned, kept for logs and for the text rows above.
+	// Err is the status grpc-go returned, or the error that kept the connection from being set
+	// up, kept for logs and for the text rows above.
 	Err error
 }
 
@@ -964,6 +1280,42 @@ func (e *GRPCCallUndeliveredError) Error() string {
 // Unwrap keeps the gRPC status reachable, so status.FromError and errors.Is still see it.
 func (e *GRPCCallUndeliveredError) Unwrap() error { return e.Err }
 
+// GRPCReplyLostError marks a gRPC status the router's own client produced after the call reached
+// the node: the stream was open, then the connection or the stream ended before the node's status
+// arrived (MAG-5130). No node answered, so it is "no reply", a connection fault like a reset on
+// JSON-RPC, never the node's answer. The request may have reached the node, so a write it carried
+// may have run.
+//
+// grpc-go words such a status with the socket's addresses ("read tcp <router>-><node>: ..."). They
+// are replaced before the status is kept, so neither the client nor a log line built from the error
+// gets them.
+type GRPCReplyLostError struct {
+	// Err is grpc-go's status, its message without addresses.
+	Err error
+}
+
+// NewGRPCReplyLostError wraps grpc-go's status for a call the node never answered.
+func NewGRPCReplyLostError(err error) *GRPCReplyLostError {
+	st := status.Convert(err)
+	return &GRPCReplyLostError{Err: status.Error(st.Code(), RedactSocketAddresses(st.Message()))}
+}
+
+func (e *GRPCReplyLostError) Error() string {
+	return "gRPC call ended before the node answered: " + e.Err.Error()
+}
+
+// Unwrap keeps the gRPC status reachable, so status.FromError still sees it.
+func (e *GRPCReplyLostError) Unwrap() error { return e.Err }
+
+// socketAddressInText is an IP address in a socket error, with its port when it has one: IPv4,
+// or IPv6 in brackets, the way Go's net package writes a connection's two ends.
+var socketAddressInText = regexp.MustCompile(`\[[0-9A-Fa-f:.%]*:[0-9A-Fa-f:.%]*\](?::\d+)?|\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b`)
+
+// RedactSocketAddresses replaces each IP address in text, and its port, with "[address]".
+func RedactSocketAddresses(text string) string {
+	return socketAddressInText.ReplaceAllString(text, "[address]")
+}
+
 // stringConnectionFallback is one row of the string-fallback table used by
 // detectConnectionErrorFromString. The first matching row wins, so ordering
 // matters and is audited in-place.
@@ -973,7 +1325,7 @@ type stringConnectionFallback struct {
 	// substrings that, if any are present, disqualify the row. Used to carve
 	// exceptions out of a broad match (e.g. GOAWAY except ENHANCE_YOUR_CALM).
 	mustNotContain []string
-	// lava error returned when the row matches.
+	// router error returned when the row matches.
 	result *RouterError
 	// transportOnly marks a row that only describes how Go's net, net/http and io word a failed
 	// connection. DetectConnectionErrorInReplyText skips it: a node's reply proves the connection

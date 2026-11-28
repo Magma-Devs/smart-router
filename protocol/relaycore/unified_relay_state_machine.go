@@ -6,6 +6,7 @@ import (
 	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
@@ -60,6 +61,12 @@ type UnifiedRelayStateMachine struct {
 	hedgePending       bool
 	pairingEmptyWarned bool
 	pendingStopReason  string
+
+	// attemptWindow is the request's attempt window, set when GetRelayTaskChannel starts, and
+	// notFoundHedges counts the hedges the ticker sent in place of a silent one more provider after
+	// a not-found (MAG-4448). Both are the select loop's, like the three above.
+	attemptWindow  time.Duration
+	notFoundHedges int
 }
 
 // setStopReason records why the state machine is stopping. Last writer wins: a request that
@@ -141,7 +148,7 @@ func NewUnifiedRelayStateMachine(
 	// methods only: a write routes as a write whatever headers arrive with it (MAG-3603).
 	cvOverride *common.CrossValidationParams,
 	// forbidCallerCrossValidation, when true, suppresses the caller-header-driven CrossValidation decision
-	// for this method: the request's lava-cross-validation-* headers are ignored entirely (not even
+	// for this method: the request's router-cross-validation-* headers are ignored entirely (not even
 	// validated) and the method routes by its normal stateful/stateless category. It is what an operator
 	// reaches for on a STATELESS method, since a write now ignores those headers on its own account
 	// (MAG-3603) and needs no policy written for it. The rpcsmartrouter layer
@@ -327,7 +334,49 @@ func (sm *UnifiedRelayStateMachine) buildDecisionInput(isTickerHedge bool) Decis
 		IsDefaultApi:   sm.protocolMessage.IsDefaultApi(),
 		Pinned:         PinnedByDirectives(sm.protocolMessage.GetDirectiveHeaders()),
 		IsGraphQLWrite: sm.selection == Stateful && isGraphQLMessage(sm.protocolMessage),
+		// The chain's own write (MAG-5186): sent to every provider at once, so Stateful too.
+		IsChainListWrite: sm.selection == Stateful && isChainListWrite(sm.protocolMessage),
+		// An attempt is released before its answer reaches the processor, so the one that just
+		// answered is not counted here (MAG-4448).
+		AttemptsInFlight:             sm.usedProviders.CurrentlyUsed(),
+		AttemptsInFlightWithinWindow: sm.attemptsOutWithinWindow(time.Now()),
+		NotFoundHedges:               sm.notFoundHedges,
 	}
+}
+
+// attemptsOutWithinWindow counts the attempts still out that went out less than one attempt window
+// before now, by their dispatch time. With no window known every attempt still out counts, so none
+// is ever taken for silent.
+func (sm *UnifiedRelayStateMachine) attemptsOutWithinWindow(now time.Time) int {
+	stillOut := sm.usedProviders.CurrentlyUsedAddresses()
+	if len(stillOut) == 0 || sm.attemptWindow <= 0 {
+		return len(stillOut)
+	}
+	sentAt := map[string]time.Time{}
+	for _, dispatch := range sm.usedProviders.Dispatches() {
+		sentAt[dispatch.Provider] = dispatch.At // the latest dispatch of a provider wins
+	}
+	within := 0
+	for _, provider := range stillOut {
+		at, ok := sentAt[provider]
+		if !ok || now.Sub(at) < sm.attemptWindow {
+			within++
+		}
+	}
+	return within
+}
+
+// chainListWrite is a request that can say whether it is its chain's write on a chain whose list
+// reads each copy (rpcInterfaceMessages.GrpcMessage, MAG-5186).
+type chainListWrite interface {
+	IsChainListWrite() bool
+}
+
+// isChainListWrite reports whether protocolMessage is its chain's write on a chain whose list reads
+// each copy (MAG-5186).
+func isChainListWrite(protocolMessage chainlib.ProtocolMessage) bool {
+	write, ok := protocolMessage.GetRPCMessage().(chainListWrite)
+	return ok && write.IsChainListWrite()
 }
 
 // isGraphQLMessage reports whether protocolMessage's interface is GraphQL (MAG-5122).
@@ -338,36 +387,40 @@ func isGraphQLMessage(protocolMessage chainlib.ProtocolMessage) bool {
 
 // PinnedByDirectives reports whether the request is a strict pin: answered by one upstream or not
 // at all, never retried, hedged or rerouted by the consistency gate onto another one (MAG-2280,
-// MAG-4123). Two ways in (MAG-4826):
+// MAG-4123). Two ways in:
 //
-//   - lava-stickiness, always. A sticky session that straddles two nodes is the false gap the
+//   - router-stickiness, always. A sticky session that straddles two nodes is the false gap the
 //     header exists to prevent, and the sticky-sessions docs promise "route to the session's node,
-//     or fail". This holds whatever else the request sends, so adding lava-select-provider to a
-//     sticky request can never make it leak.
-//   - lava-select-provider with lava-select-provider-strict: true (SelectProviderStrict). A plain
-//     lava-select-provider keeps its documented behaviour: the named upstream gets the first
-//     attempt, and failover may use the rest of the pool.
+//     or fail". This holds whatever else the request sends, so adding router-select-provider, with
+//     or without router-select-provider-allow-retry, to a sticky request can never make it leak.
+//   - router-select-provider, unless the caller also sent router-select-provider-allow-retry: true
+//     (SelectProviderAllowsRetry). The header names one upstream, so that upstream answers or the
+//     request fails (MAG-5711). With the allow-retry header the selection is not a strict pin: the
+//     named upstream gets the first attempt, and failover may use the rest of the pool.
 //
 // Read from the request's ORIGINAL headers: the pin is a property of the request, not of one
 // attempt, and a message rebuilt for an archive toggle carries every directive header over
 // (metadataFromDirectiveHeaders). It must also be read here, from headers, and not from what
 // routersession selects on: routersession turns a cross-pod sticky claim into a selected provider,
-// which would otherwise look like a plain, non-strict selection. Presence of a pin header is what counts, as in
-// resolvePinDirectives. A request that cross-validation overrides is not pinned in effect, so
-// callers check the selection first.
+// and the allow-retry header must never loosen that claim. For router-stickiness the presence of
+// the header is what counts, as in resolvePinDirectives. A router-select-provider with an empty
+// value names no upstream, and selection treats it as no selection at all, so it is not a pin:
+// now that a selection is strict by default, calling it one would take the failover away from a
+// request that chose nobody. A request that cross-validation overrides is not pinned in effect,
+// so callers check the selection first.
 func PinnedByDirectives(directiveHeaders map[string]string) bool {
 	if _, sticky := directiveHeaders[common.STICKINESS_HEADER_NAME]; sticky {
 		return true
 	}
-	_, selected := directiveHeaders[common.SELECT_PROVIDER_HEADER_NAME]
-	return selected && SelectProviderStrict(directiveHeaders)
+	return directiveHeaders[common.SELECT_PROVIDER_HEADER_NAME] != "" && !SelectProviderAllowsRetry(directiveHeaders)
 }
 
-// SelectProviderStrict reports whether the caller sent lava-select-provider-strict: true. Only the
-// value "true" (any case) turns it on, unlike the presence-only lava-force-cache-refresh: "false"
-// must not silently mean yes. It only matters next to lava-select-provider; alone it pins nothing.
-func SelectProviderStrict(directiveHeaders map[string]string) bool {
-	return strings.EqualFold(strings.TrimSpace(directiveHeaders[common.SELECT_PROVIDER_STRICT_HEADER_NAME]), "true")
+// SelectProviderAllowsRetry reports whether the caller sent router-select-provider-allow-retry:
+// true. Only the value "true" (any case) turns it on, unlike the presence-only
+// router-force-cache-refresh: "false" must not silently mean yes. It only matters next to
+// router-select-provider; alone it changes nothing, and it never loosens router-stickiness.
+func SelectProviderAllowsRetry(directiveHeaders map[string]string) bool {
+	return strings.EqualFold(strings.TrimSpace(directiveHeaders[common.SELECT_PROVIDER_ALLOW_RETRY_HEADER_NAME]), "true")
 }
 
 // PinnedUpstreamUnservable reports a selection error that names the pin: the pinned upstream is
@@ -474,11 +527,19 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 		}
 		go readResultsFromProcessor()
 		returnCondition := make(chan error, 1)
-		validateReturnCondition := func(err error) {
+		// retriesAfterAnswers counts the retries decided after an attempt came back (the gotResults
+		// arm). A return check armed before one of them stands down: that retry's attempt may not be
+		// selected yet, so neither the batch number nor CurrentlyUsed shows it. A stop with an attempt
+		// still out can be followed by such a retry: the not-found rule's stop while the one more
+		// provider is out is, when that provider fails without answering (MAG-4448). The check it had
+		// armed then ended the request while the retry was being dispatched. The ticker's hedges are
+		// not counted, so a window shorter than the check's wait cannot keep the check from firing.
+		var retriesAfterAnswers atomic.Int64
+		validateReturnCondition := func(err error, retriesOnStop int64) {
 			batchOnStart := sm.usedProviders.BatchNumber()
 			time.Sleep(15 * time.Millisecond)
 			utils.FormatTrace("[StateMachine] validating return condition", utils.LogAttr("batch", sm.usedProviders.BatchNumber()), utils.LogAttr("GUID", sm.ctx))
-			if batchOnStart == sm.usedProviders.BatchNumber() && sm.usedProviders.CurrentlyUsed() == 0 {
+			if batchOnStart == sm.usedProviders.BatchNumber() && retriesOnStop == retriesAfterAnswers.Load() && sm.usedProviders.CurrentlyUsed() == 0 {
 				utils.FormatTrace("[StateMachine] return condition triggered", utils.LogAttr("batch", sm.usedProviders.BatchNumber()), utils.LogAttr("err", err), utils.LogAttr("GUID", sm.ctx))
 				signalReturnCondition(returnCondition, err)
 			}
@@ -516,6 +577,7 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 			)
 			relayTimeout = time.Duration(math.MaxInt64) // never fires within the request
 		}
+		sm.attemptWindow = relayTimeout
 		startNewBatchTicker := time.NewTicker(relayTimeout)
 		defer startNewBatchTicker.Stop()
 
@@ -587,7 +649,7 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 					}
 					// The request is ending; a hedge the ticker asked for will never go out.
 					sm.hedgePending = false
-					go validateReturnCondition(err)
+					go validateReturnCondition(err, retriesAfterAnswers.Load())
 				case SendRetry:
 					if sm.config.EnableTimeoutPriority {
 						if sm.checkAndHandleTimeout(processingCtx, relayTaskChannel, processingTimeout, "batchUpdate_error") {
@@ -628,10 +690,19 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 					utils.LogAttr("batchNumber", sm.usedProviders.BatchNumber()),
 				)
 
+				// The request has its answer (the not-found rule's second not-found): it ends now, as
+				// on a success, and an attempt still out is cut off rather than waited for.
+				if output.Action == ActionStop && output.Answered {
+					sm.setStopReason(output.Reason)
+					relayTaskChannel <- RelayStateSendInstructions{Done: true, StopReason: output.Reason}
+					return
+				}
+
 				if output.Action == ActionRetry {
 					// A retry after a completed attempt, not a hedge. Clear any hedge the ticker asked
 					// for and never got out, so this dispatch is not counted as that hedge firing.
 					sm.hedgePending = false
+					retriesAfterAnswers.Add(1)
 					sm.stateTransition(sm.getLatestState())
 					relayTaskChannel <- RelayStateSendInstructions{RelayState: sm.getLatestState(), NumOfProviders: 1}
 				} else {
@@ -643,7 +714,7 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 					// Don't return immediately — in-flight relays from earlier batches
 					// may still succeed. validateReturnCondition waits 15ms and checks
 					// whether any relays are still CurrentlyUsed before concluding.
-					go validateReturnCondition(nil)
+					go validateReturnCondition(nil, retriesAfterAnswers.Load())
 				}
 				go readResultsFromProcessor()
 
@@ -670,9 +741,15 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 					return
 				}
 
-				output := sm.policy.Decide(sm.buildDecisionInput(true))
+				input := sm.buildDecisionInput(true)
+				output := sm.policy.Decide(input)
 				if output.Action == ActionRetry {
 					utils.FormatTrace("[StateMachine] ticker triggered", utils.LogAttr("batch", sm.usedProviders.BatchNumber()), utils.LogAttr("GUID", sm.ctx))
+					// A hedge after a not-found while an attempt is still out replaces that silent one
+					// more provider; the policy allows one (MAG-4448).
+					if input.Summary.NotFoundAnswers > 0 && input.AttemptsInFlight > 0 {
+						sm.notFoundHedges++
+					}
 					sm.stateTransition(sm.getLatestState())
 					relayTaskChannel <- RelayStateSendInstructions{RelayState: sm.getLatestState(), NumOfProviders: 1}
 					// Counted when the dispatch is confirmed, in the batchUpdate arm — asking for a

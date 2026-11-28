@@ -66,6 +66,8 @@ var faultAxisTable = []faultAxisCase{
 	{3332, "CHAIN_STARKNET_TX_HASH_NOT_FOUND", SubCategoryDataScope, true, ""},
 	{3360, "CHAIN_NEAR_UNKNOWN_BLOCK", SubCategoryDataScope, true, "not found or garbage-collected"},
 	{3361, "CHAIN_NEAR_UNKNOWN_CHUNK", SubCategoryDataScope, true, ""},
+	{3345, "CHAIN_BITCOIN_INVALID_PARAMETER", SubCategoryDataScope, true, "bitcoind -8: the caller's parameter or this node's own state (MAG-4448)"},
+	{3346, "CHAIN_BITCOIN_INVALID_ADDRESS_OR_KEY", SubCategoryDataScope, true, "bitcoind -5: the caller's key or an object this node does not hold (MAG-4448)"},
 
 	// The endpoint's fault — it is telling us it is broken or not ready.
 	{2003, "NODE_INTERNAL_ERROR", SubCategoryNone, true, ""},
@@ -99,6 +101,7 @@ var faultAxisTable = []faultAxisCase{
 	{2019, "NODE_ABORTED", SubCategoryNone, false, "validators' verdict on a Sui write; resubmitting is the client's call"},
 	{2020, "NODE_UNRECOGNIZED_ERROR", SubCategoryNodeCapability, true, "GraphQL: an error no row reads; when unsure, retry without blame (MAG-5121)"},
 	{2021, "NODE_URL_REFUSED", SubCategoryNone, true, "GraphQL: 404/405/redirect on the one url; the config is wrong (MAG-5121)"},
+	{2022, "NODE_UNLISTED_SERVER_ERROR", SubCategoryNone, true, "REST: a 5xx no status row names; a provider fault (MAG-5490)"},
 	{3001, "CHAIN_NONCE_TOO_LOW", SubCategoryNone, false, ""},
 	{3002, "CHAIN_NONCE_TOO_HIGH", SubCategoryNone, false, ""},
 	{3003, "CHAIN_INSUFFICIENT_FUNDS", SubCategoryNone, false, ""},
