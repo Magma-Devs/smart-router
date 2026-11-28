@@ -773,9 +773,11 @@ var (
 		Description: "Raw data in the request could not be decoded (RPC_DESERIALIZATION_ERROR, Bitcoin -22)", Retryable: false,
 	})
 	// CHAIN_BITCOIN_TYPE_ERROR: RPC_TYPE_ERROR (-3), a parameter whose JSON type the method does not
-	// take (MAG-5674). bitcoind versions disagree on some of them (newer ones refuse a boolean
-	// verbosity that older ones read), so another provider is asked and the endpoint is not blamed:
-	// the data-scope axis.
+	// take (MAG-5674). bitcoind versions disagree on some of them, so another provider is asked and
+	// the endpoint is not blamed: the data-scope axis. The second parameter of sendrawtransaction and
+	// testmempoolaccept, for example, was the boolean allowhighfees up to v0.18 and is the amount
+	// maxfeerate since v0.19: a newer node refuses the boolean with -3 "Amount is not a number or
+	// string", and an older one reads it.
 	RouterErrorChainBitcoinTypeError = registerError(&RouterError{
 		Code: 3348, Name: "CHAIN_BITCOIN_TYPE_ERROR", Category: CategoryExternal,
 		SubCategory: SubCategoryDataScope,
