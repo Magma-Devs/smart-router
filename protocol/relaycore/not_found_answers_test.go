@@ -82,6 +82,9 @@ func TestResultsSummary_NotFoundAnswers(t *testing.T) {
 		{"the behind row and the missing index are not", "BTC", getRawTransaction, Stateless, heightOutOfRange, noTxIndex, 0},
 		{"another chain's not-found is not", "ETH1", getRawTransaction, Stateless, txNotFound, blockNotFound, 0},
 		{"a write's is not", "BTC", sendRawTransaction, Stateful, txNotFound, blockNotFound, 0},
+		// The guard the selection check does not cover: a write is not a single read, whatever its
+		// selection.
+		{"a write's is not, whatever its selection", "BTC", sendRawTransaction, Stateless, txNotFound, blockNotFound, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rp := newBitcoinProcessor(t, tc.chain, tc.request, tc.selection)

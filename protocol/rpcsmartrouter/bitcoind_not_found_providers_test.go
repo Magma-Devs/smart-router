@@ -255,6 +255,44 @@ func TestBitcoindNotFound_ASilentOneMoreProviderIsReplacedAfterAWindow(t *testin
 	}
 }
 
+// The node's not-found reaches the client through the success path, so it is redacted there as a
+// node's error inside a 200 is: a node that quotes the url it was called on must not hand the key
+// in it to the caller.
+func TestBitcoindNotFound_TheAnswerIsRedacted(t *testing.T) {
+	rand.InitRandomSeed()
+	const quotesItsURL = `{"result":null,"error":{"code":-5,"message":"No such mempool or blockchain transaction. Ask https://btc-node.example/v2/sekrit-key-42 for wallet transactions."},"id":"rf"}`
+	server, hits, _ := threeProviderRouter(t, "BTC", newScoringSpy("BTC"), func(int64) upstreamReply {
+		return upstreamReply{http.StatusInternalServerError, quotesItsURL}
+	})
+
+	result, analytics, err := sendThroughRouter(t, server, "BTC", bitcoindGetRawTransaction)
+
+	require.Equal(t, int64(2), hits.Load(), "setup: the not-found rule applies")
+	require.NoError(t, err)
+	require.True(t, analytics.Success)
+	body := string(result.GetReply().GetData())
+	require.NotContains(t, body, "sekrit-key-42", "the key the node quoted is withheld")
+	require.Contains(t, body, "https://btc-node.example/[redacted]")
+}
+
+// A write is a stateful broadcast with its own rules: its not-found inside a 500 is not handed over
+// as the node's answer, and the relay still fails with the node's reply forwarded.
+func TestBitcoindNotFound_AWriteIsNotAnsweredWithIt(t *testing.T) {
+	rand.InitRandomSeed()
+	const sendRawTransaction = `{"jsonrpc":"1.0","id":"rf","method":"sendrawtransaction","params":["0200000001aa"]}`
+	server, hits, _ := threeProviderRouter(t, "BTC", newScoringSpy("BTC"), func(int64) upstreamReply {
+		return upstreamReply{http.StatusInternalServerError, bitcoindTxNotFound}
+	})
+
+	result, analytics, err := sendThroughRouter(t, server, "BTC", sendRawTransaction)
+
+	require.Equal(t, int64(3), hits.Load(), "setup: the write goes to every provider at once")
+	require.Error(t, err, "a write's not-found is not the answer")
+	require.False(t, analytics.Success)
+	require.NotNil(t, result.GetClientFacing(), "the client gets the node's reply as a failed relay")
+	require.Equal(t, http.StatusInternalServerError, result.GetClientFacing().UpstreamStatus)
+}
+
 // Every other -5 and -8 reply keeps #748's handling: asked of every provider up to the error limit,
 // nothing held against any, and the relay ends as a failure with the node's reply forwarded. That
 // includes the -8 height past the tip, which is the behind row and not a not-found.
