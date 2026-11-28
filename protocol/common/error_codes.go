@@ -761,6 +761,28 @@ var (
 		SubCategory: SubCategoryDataScope,
 		Description: "A key, address or object this node rejects or does not hold (RPC_INVALID_ADDRESS_OR_KEY, Bitcoin -5); another provider may answer", Retryable: true,
 	})
+	// CHAIN_BITCOIN_DESERIALIZATION_ERROR: RPC_DESERIALIZATION_ERROR (-22), raw data the request
+	// carries that bitcoind cannot decode: a transaction ("TX decode failed"), a PSBT, a block or a
+	// header (MAG-5674). Every node decodes the same bytes the same way, so it is the request's
+	// answer, as -25 to -27 are, and not the endpoint's fault. It is not retried inside a 2xx or for
+	// a write; a read inside a 500 is still retried, as before. Inside a 5xx, a body that would end
+	// the relay keeps the status's verdict for the retry unless it is the caller's own request
+	// (rpcsmartrouter's retryVerdict and callersMistake), and this one is not.
+	RouterErrorChainBitcoinDeserializationError = registerError(&RouterError{
+		Code: 3347, Name: "CHAIN_BITCOIN_DESERIALIZATION_ERROR", Category: CategoryExternal,
+		Description: "Raw data in the request could not be decoded (RPC_DESERIALIZATION_ERROR, Bitcoin -22)", Retryable: false,
+	})
+	// CHAIN_BITCOIN_TYPE_ERROR: RPC_TYPE_ERROR (-3), a parameter whose JSON type the method does not
+	// take (MAG-5674). bitcoind versions disagree on some of them, so another provider is asked and
+	// the endpoint is not blamed: the data-scope axis. The second parameter of sendrawtransaction and
+	// testmempoolaccept, for example, was the boolean allowhighfees up to v0.18 and is the amount
+	// maxfeerate since v0.19: a newer node refuses the boolean with -3 "Amount is not a number or
+	// string", and an older one reads it.
+	RouterErrorChainBitcoinTypeError = registerError(&RouterError{
+		Code: 3348, Name: "CHAIN_BITCOIN_TYPE_ERROR", Category: CategoryExternal,
+		SubCategory: SubCategoryDataScope,
+		Description: "A parameter of a type this node does not take (RPC_TYPE_ERROR, Bitcoin -3); another provider may answer", Retryable: true,
+	})
 
 	// NEAR-specific (3360-3379) — Tier 2
 	// Source: NEAR RPC docs (error names in JSON-RPC error.cause.name)

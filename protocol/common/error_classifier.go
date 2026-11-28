@@ -72,6 +72,12 @@ var chainErrorMappings = map[ChainFamily][]errorMapping{
 		{CodeEquals(-26), RouterErrorChainBitcoinVerifyRejected},         // RPC_VERIFY_REJECTED
 		{CodeEquals(-27), RouterErrorChainBitcoinAlreadyInChain},         // RPC_VERIFY_ALREADY_IN_CHAIN
 		{CodeEquals(-6), RouterErrorChainBitcoinWalletInsufficientFunds}, // RPC_WALLET_INSUFFICIENT_FUNDS
+		// The request's own bytes and types (MAG-5674). bitcoind answers a JSON-RPC 1.0 request's error
+		// with HTTP 500, and without these rows the 500 decided them: NODE_INTERNAL_ERROR, a strike on
+		// every endpoint asked. Matched by code, so a fork's wording lands on the same row, and above
+		// the double-spend text rows below, so a message that names a double spend does too.
+		{CodeEquals(-22), RouterErrorChainBitcoinDeserializationError}, // RPC_DESERIALIZATION_ERROR: "TX decode failed"
+		{CodeEquals(-3), RouterErrorChainBitcoinTypeError},             // RPC_TYPE_ERROR: "JSON value of type string is not of expected type number"
 		// RPC_INVALID_PARAMETER (-8) and RPC_INVALID_ADDRESS_OR_KEY (-5) each carry several meanings
 		// (MAG-4448; bitcoind src/rpc/blockchain.cpp, rawtransaction.cpp, mempool.cpp). None of these
 		// rows makes either the caller's: another provider is asked and the endpoint is not blamed,
