@@ -6,6 +6,7 @@ import (
 	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
@@ -496,11 +497,19 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 		}
 		go readResultsFromProcessor()
 		returnCondition := make(chan error, 1)
-		validateReturnCondition := func(err error) {
+		// retriesAfterAnswers counts the retries decided after an attempt came back (the gotResults
+		// arm). A return check armed before one of them stands down: that retry's attempt may not be
+		// selected yet, so neither the batch number nor CurrentlyUsed shows it. A stop with an attempt
+		// still out can be followed by such a retry: the not-found rule's stop while the one more
+		// provider is out is, when that provider fails without answering (MAG-4448). The check it had
+		// armed then ended the request while the retry was being dispatched. The ticker's hedges are
+		// not counted, so a window shorter than the check's wait cannot keep the check from firing.
+		var retriesAfterAnswers atomic.Int64
+		validateReturnCondition := func(err error, retriesOnStop int64) {
 			batchOnStart := sm.usedProviders.BatchNumber()
 			time.Sleep(15 * time.Millisecond)
 			utils.FormatTrace("[StateMachine] validating return condition", utils.LogAttr("batch", sm.usedProviders.BatchNumber()), utils.LogAttr("GUID", sm.ctx))
-			if batchOnStart == sm.usedProviders.BatchNumber() && sm.usedProviders.CurrentlyUsed() == 0 {
+			if batchOnStart == sm.usedProviders.BatchNumber() && retriesOnStop == retriesAfterAnswers.Load() && sm.usedProviders.CurrentlyUsed() == 0 {
 				utils.FormatTrace("[StateMachine] return condition triggered", utils.LogAttr("batch", sm.usedProviders.BatchNumber()), utils.LogAttr("err", err), utils.LogAttr("GUID", sm.ctx))
 				signalReturnCondition(returnCondition, err)
 			}
@@ -609,7 +618,7 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 					}
 					// The request is ending; a hedge the ticker asked for will never go out.
 					sm.hedgePending = false
-					go validateReturnCondition(err)
+					go validateReturnCondition(err, retriesAfterAnswers.Load())
 				case SendRetry:
 					if sm.config.EnableTimeoutPriority {
 						if sm.checkAndHandleTimeout(processingCtx, relayTaskChannel, processingTimeout, "batchUpdate_error") {
@@ -654,6 +663,7 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 					// A retry after a completed attempt, not a hedge. Clear any hedge the ticker asked
 					// for and never got out, so this dispatch is not counted as that hedge firing.
 					sm.hedgePending = false
+					retriesAfterAnswers.Add(1)
 					sm.stateTransition(sm.getLatestState())
 					relayTaskChannel <- RelayStateSendInstructions{RelayState: sm.getLatestState(), NumOfProviders: 1}
 				} else {
@@ -665,7 +675,7 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 					// Don't return immediately — in-flight relays from earlier batches
 					// may still succeed. validateReturnCondition waits 15ms and checks
 					// whether any relays are still CurrentlyUsed before concluding.
-					go validateReturnCondition(nil)
+					go validateReturnCondition(nil, retriesAfterAnswers.Load())
 				}
 				go readResultsFromProcessor()
 
