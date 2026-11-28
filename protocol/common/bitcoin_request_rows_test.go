@@ -27,6 +27,11 @@ func TestClassifyError_BitcoinRequestRows(t *testing.T) {
 		{"-3 under the sender's 500 prefix", ChainFamilyBitcoin, -3, "HTTP 500: JSON value of type string is not of expected type number", RouterErrorChainBitcoinTypeError},
 		{"-3 a boolean verbosity", ChainFamilyBitcoin, -3, "Verbosity was boolean but only integer allowed", RouterErrorChainBitcoinTypeError},
 		{"-3 an amount", ChainFamilyBitcoin, -3, "Invalid amount", RouterErrorChainBitcoinTypeError},
+		// The code rows come before the double-spend text rows, so a message that names one keeps its
+		// code's row.
+		{"-22 whose message names a double spend", ChainFamilyBitcoin, -22, "TX decode failed: double spend", RouterErrorChainBitcoinDeserializationError},
+		{"-22 whose message names a mempool conflict", ChainFamilyBitcoin, -22, "TX decode failed (txn-mempool-conflict)", RouterErrorChainBitcoinDeserializationError},
+		{"-3 whose message says already spent", ChainFamilyBitcoin, -3, "JSON value of type string is not of expected type number: already spent", RouterErrorChainBitcoinTypeError},
 		// The rows are Bitcoin's: on another family the codes stay unread.
 		{"EVM -22 is not a Bitcoin row", ChainFamilyEVM, -22, "TX decode failed", RouterErrorUnknown},
 		{"EVM -3 is not a Bitcoin row", ChainFamilyEVM, -3, "JSON value of type string is not of expected type number", RouterErrorUnknown},
