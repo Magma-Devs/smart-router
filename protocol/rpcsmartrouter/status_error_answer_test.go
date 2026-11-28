@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -37,6 +38,8 @@ const (
 	getBlockHashOfText  = `{"jsonrpc":"1.0","id":1,"method":"getblockhash","params":["abc"]}`
 	verifyMessageBadKey = `{"jsonrpc":"1.0","id":1,"method":"verifymessage","params":["not-an-address","c2ln","msg"]}`
 	getBlockHeaderBad   = `{"jsonrpc":"1.0","id":1,"method":"getblockheader","params":["00",true]}`
+	getBlockHash        = `{"jsonrpc":"1.0","id":1,"method":"getblockhash","params":[700]}`
+	sendTx              = `{"jsonrpc":"1.0","id":1,"method":"sendrawtransaction","params":["0200000001ab"]}`
 )
 
 var (
@@ -45,6 +48,8 @@ var (
 	invalidAddress      = bitcoindError(-5, "Invalid address")
 	invalidParams       = bitcoindError(-32602, "Only one of address and nodeid should be provided.")
 	bitcoindInternalErr = bitcoindError(-32603, "internal error")
+	// A rate limit, as a proxy in front of the node sends it.
+	rateLimit = bitcoindError(429, "Too Many Requests")
 )
 
 // MAG-5674: which JSON-RPC 5xx the session release reads as the answer in its body, and with which
@@ -73,6 +78,8 @@ func TestAnswerInsideStatusError(t *testing.T) {
 
 		{"an internal error inside a 500", btc, senderErr(btc, 500, bitcoindInternalErr), nil},
 		{"a code no row knows inside a 500", btc, senderErr(btc, 500, bitcoindError(-12345, "something undocumented")), nil},
+		// No status row reads a 599, so the verdict is UNKNOWN_ERROR, which no row explains either.
+		{"a code no row knows inside a 599", btc, senderErr(btc, 599, bitcoindError(-12345, "something undocumented")), nil},
 		{"a gateway's own page", evm, senderErr(evm, 502, `<html>Bad Gateway</html>`), nil},
 		{"a 500 with no body", btc, senderErr(btc, 500, ``), nil},
 		{"the status error relayInnerDirect makes for a REST 5xx", btc, httpStatusRelayError(500, &pairingtypes.RelayReply{Data: []byte(txDecodeFailed)}), nil},
@@ -99,30 +106,91 @@ func TestAnswerInsideStatusError(t *testing.T) {
 	}
 }
 
-// directRelayScore is what one direct relay left behind: the optimizer's samples, the session's
-// consecutive-error streak, which starts at 1, and the endpoint's strikes.
+// directRelayScore is what one direct relay left behind for a provider: the optimizer's samples, the
+// session's consecutive-error streak, which starts at 1, the endpoint's strikes, and whether the
+// endpoint is held off for a rate limit.
 type directRelayScore struct {
 	successes, failures, syncs int32
 	streak                     int
 	strikes                    uint64
+	heldOff                    bool
+}
+
+// providerSampleSpy counts the samples the session manager hands the optimizer, per provider, and
+// forwards them to the real one.
+type providerSampleSpy struct {
+	*provideroptimizer.ProviderOptimizer
+	mu      sync.Mutex
+	samples map[string]directRelayScore
+}
+
+func (s *providerSampleSpy) count(provider string, add func(*directRelayScore)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	score := s.samples[provider]
+	add(&score)
+	s.samples[provider] = score
+}
+
+func (s *providerSampleSpy) of(provider string) directRelayScore {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.samples[provider]
+}
+
+func (s *providerSampleSpy) AppendRelayData(provider string, latency time.Duration, cu, syncBlock uint64) {
+	s.count(provider, func(score *directRelayScore) { score.successes++ })
+	s.ProviderOptimizer.AppendRelayData(provider, latency, cu, syncBlock)
+}
+
+func (s *providerSampleSpy) AppendRelayDataConsensus(provider string, latency time.Duration, cu, syncBlock uint64, syncRef provideroptimizer.SyncReference) {
+	s.count(provider, func(score *directRelayScore) { score.successes++ })
+	s.ProviderOptimizer.AppendRelayDataConsensus(provider, latency, cu, syncBlock, syncRef)
+}
+
+func (s *providerSampleSpy) AppendRelayFailure(provider string) {
+	s.count(provider, func(score *directRelayScore) { score.failures++ })
+	s.ProviderOptimizer.AppendRelayFailure(provider)
+}
+
+func (s *providerSampleSpy) AppendSyncData(provider string, syncBlock uint64, syncRef provideroptimizer.SyncReference) {
+	s.count(provider, func(score *directRelayScore) { score.syncs++ })
+	s.ProviderOptimizer.AppendSyncData(provider, syncBlock, syncRef)
+}
+
+// selectionStateMachine is budgetCallSiteStateMachine under a given selection: a write's is Stateful.
+type selectionStateMachine struct {
+	budgetCallSiteStateMachine
+	selection relaycore.Selection
+}
+
+func (m *selectionStateMachine) GetSelection() relaycore.Selection { return m.selection }
+
+// bitcoindUpstream is how one provider's upstream answers every request: with status and reply. With
+// afterAnAcceptance it answers only once the relay processor holds another provider's success, so
+// its reply comes after another provider accepted the write.
+type bitcoindUpstream struct {
+	status            int
+	reply             string
+	afterAnAcceptance bool
 }
 
 // scoreOneBitcoindRelay sends request through the real dispatcher to one BTC provider whose upstream
 // answers every request with status and reply, and returns what the session release recorded.
 func scoreOneBitcoindRelay(t *testing.T, request string, status int, reply string) directRelayScore {
 	t.Helper()
+	return scoreBitcoindRelay(t, request, relaycore.Stateless, bitcoindUpstream{status: status, reply: reply})[0]
+}
+
+// scoreBitcoindRelay sends request through the real dispatcher under selection, to one BTC provider
+// per upstream at once, and returns what the session release recorded for each provider, in order.
+func scoreBitcoindRelay(t *testing.T, request string, selection relaycore.Selection, upstreams ...bitcoindUpstream) []directRelayScore {
+	t.Helper()
 	ctx := context.Background()
 	const chainID = "BTC"
-
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(status)
-		_, _ = w.Write([]byte(reply))
-	}))
-	defer upstream.Close()
-	// A known tip for the endpoint, so a sync sample has something to report.
-	seedEndpointTip(chainID, "jsonrpc", upstream.URL, 700)
-	t.Cleanup(func() { endpointtip.Default().Remove(endpointtip.Key(chainID, "jsonrpc", upstream.URL)) })
+	holdoffs := withFreshRelayHoldoff(t)
+	// The relay processor, made below, for the upstreams that answer after an acceptance.
+	var processor atomic.Pointer[relaycore.RelayProcessor]
 
 	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(
 		ctx, chainID, spectypes.APIInterfaceJsonRPC,
@@ -140,33 +208,59 @@ func scoreOneBitcoindRelay(t *testing.T, request string, status int, reply strin
 		chainMsg.GetRPCMessage().GetHeaders(), chainlib.GetAddon(chainMsg), common.GetExtensionNames(chainMsg.GetExtensions()))
 	protocolMsg := chainlib.NewProtocolMessage(chainMsg, nil, relayData, "test", "1.2.3.4")
 
-	const provider = "provider@btc"
-	endpoint := &routersession.Endpoint{NetworkAddress: upstream.URL}
-	directConn, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstream.URL}, 5, "")
-	require.NoError(t, err)
-	session := &routersession.SingleConsumerSession{
-		Parent: &routersession.ConsumerSessionsWithProvider{
-			PublicAddress: provider,
-			Endpoints:     []*routersession.Endpoint{endpoint},
-		},
-		Connection: &routersession.DirectRPCSessionConnection{
-			DirectConnection: directConn,
-			EndpointAddress:  upstream.URL,
-			Endpoint:         endpoint,
-		},
-		QoSManager: qos.NewQoSManager(),
+	type provider struct {
+		address  string
+		session  *routersession.SingleConsumerSession
+		endpoint *routersession.Endpoint
 	}
-	_, ok := session.TryUseSession()
-	require.True(t, ok, "setup: failed to lock session")
-	session.ConsecutiveErrors = []error{errors.New("an earlier failure")}
+	providers := make([]provider, 0, len(upstreams))
+	sessions := routersession.ConsumerSessionsMap{}
+	for i, answer := range upstreams {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if answer.afterAnAcceptance {
+				waitForAnAcceptance(&processor)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(answer.status)
+			_, _ = w.Write([]byte(answer.reply))
+		}))
+		t.Cleanup(upstream.Close)
+		// A known tip for the endpoint, so a sync sample has something to report.
+		seedEndpointTip(chainID, "jsonrpc", upstream.URL, 700)
+		t.Cleanup(func() { endpointtip.Default().Remove(endpointtip.Key(chainID, "jsonrpc", upstream.URL)) })
+
+		address := fmt.Sprintf("provider-%d@btc", i)
+		endpoint := &routersession.Endpoint{NetworkAddress: upstream.URL}
+		directConn, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstream.URL}, 5, "")
+		require.NoError(t, err)
+		session := &routersession.SingleConsumerSession{
+			Parent: &routersession.ConsumerSessionsWithProvider{
+				PublicAddress: address,
+				Endpoints:     []*routersession.Endpoint{endpoint},
+			},
+			Connection: &routersession.DirectRPCSessionConnection{
+				DirectConnection: directConn,
+				EndpointAddress:  upstream.URL,
+				Endpoint:         endpoint,
+			},
+			QoSManager: qos.NewQoSManager(),
+		}
+		_, ok := session.TryUseSession()
+		require.True(t, ok, "setup: failed to lock session")
+		session.ConsecutiveErrors = []error{errors.New("an earlier failure")}
+		sessions[address] = &routersession.SessionInfo{Session: session}
+		providers = append(providers, provider{address: address, session: session, endpoint: endpoint})
+	}
 
 	usedProviders := routersession.NewUsedProviders(nil)
-	sessions := routersession.ConsumerSessionsMap{provider: &routersession.SessionInfo{Session: session}}
 	usedProviders.AddUsed(sessions, nil)
-	require.NoError(t, session.SetUsageForSession(0, nil, usedProviders, routersession.NewRouterKey(nil)))
+	for _, p := range providers {
+		require.NoError(t, p.session.SetUsageForSession(0, nil, usedProviders, routersession.NewRouterKey(nil)))
+	}
 
-	spy := &scoringSpyOptimizer{
+	spy := &providerSampleSpy{
 		ProviderOptimizer: provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, chainID),
+		samples:           map[string]directRelayScore{},
 	}
 	rpcEndpoint := &routersession.RPCEndpoint{ChainID: chainID, ApiInterface: "jsonrpc"}
 	rpcss := &RPCSmartRouterServer{
@@ -177,26 +271,50 @@ func scoreOneBitcoindRelay(t *testing.T, request string, status int, reply strin
 			routersession.NewActiveSubscriptionProvidersStorage()),
 	}
 
-	sm := &budgetCallSiteStateMachine{usedProviders: usedProviders, protocolMessage: protocolMsg}
+	sm := &selectionStateMachine{
+		budgetCallSiteStateMachine: budgetCallSiteStateMachine{usedProviders: usedProviders, protocolMessage: protocolMsg},
+		selection:                  selection,
+	}
 	relayProcessor := relaycore.NewRelayProcessor(ctx, nil, cvGuardMetrics{}, cvGuardMetrics{}, sm)
+	processor.Store(relayProcessor)
 	require.NoError(t, rpcss.sendRelayToDirectEndpoints(ctx, sessions, protocolMsg, relayProcessor, nil, nil, common.CacheLookupReport{}))
 
 	waitCtx, cancelWait := context.WithTimeout(ctx, 5*time.Second)
 	defer cancelWait()
 	relayProcessor.WaitForResults(waitCtx)
 
-	// Holding the lock again means the dispatcher has released the session, and any optimizer sample
-	// it records has already been handed off.
-	require.Eventually(t, func() bool {
-		_, ok := session.TryUseSession()
-		return ok
-	}, 5*time.Second, 10*time.Millisecond, "the dispatcher never released the session")
-	streak := len(session.ConsecutiveErrors)
-	session.Free(nil)
+	scores := make([]directRelayScore, len(providers))
+	for i, p := range providers {
+		// Holding the lock again means the dispatcher has released the session, and any optimizer
+		// sample it records has already been handed off.
+		require.Eventually(t, func() bool {
+			_, ok := p.session.TryUseSession()
+			return ok
+		}, 5*time.Second, 10*time.Millisecond, "the dispatcher never released %s's session", p.address)
+		scores[i].streak = len(p.session.ConsecutiveErrors)
+		p.session.Free(nil)
+	}
 
 	// Samples are handed off asynchronously; give them time to land.
 	time.Sleep(200 * time.Millisecond)
-	return directRelayScore{spy.successes.Load(), spy.failures.Load(), spy.syncs.Load(), streak, endpoint.ConnectionRefusals}
+	for i, p := range providers {
+		samples := spy.of(p.address)
+		scores[i].successes, scores[i].failures, scores[i].syncs = samples.successes, samples.failures, samples.syncs
+		scores[i].strikes = p.endpoint.ConnectionRefusals
+		scores[i].heldOff = holdoffs.HeldOff(rpcss.holdoffProviderKey(p.address), p.endpoint.NetworkAddress)
+	}
+	return scores
+}
+
+// waitForAnAcceptance returns once the relay processor holds a success, or after 5 s.
+func waitForAnAcceptance(processor *atomic.Pointer[relaycore.RelayProcessor]) {
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		if relayProcessor := processor.Load(); relayProcessor != nil {
+			if accepted, _, _, _ := relayProcessor.GetResults(); accepted > 0 {
+				return
+			}
+		}
+	}
 }
 
 // MAG-5674: bitcoind sends every error to a JSON-RPC 1.0 request under HTTP 500, and the same reply
@@ -209,25 +327,51 @@ func TestAStatusErrorAnswerScoresAsTheSameAnswerInsideA2xx(t *testing.T) {
 	// sendrawtransaction is a hanging api, which never gives the optimizer a latency sample.
 	writeSuccess := directRelayScore{streak: 0}
 	syncOnly := directRelayScore{syncs: 1, streak: 1}
+	// A rate limit is neither: no sample either way, the streak as it was, and a hold-off.
+	rateLimited := directRelayScore{streak: 1, heldOff: true}
 	failure := directRelayScore{failures: 1, streak: 2, strikes: 1}
 	for _, tc := range []struct {
 		name    string
 		request string
+		status  int // the 5xx the reply comes inside; 500 when zero
 		reply   string
 		want    directRelayScore
 	}{
-		{"a transaction that does not decode (-22)", sendUndecodableTx, txDecodeFailed, writeSuccess},
-		{"a parameter of the wrong type (-3)", getBlockHashOfText, stringNotNumber, syncOnly},
-		{"an invalid address (-5)", verifyMessageBadKey, invalidAddress, success},
-		{"invalid params (-32602)", getBlockHeaderBad, invalidParams, success},
-		{"control: an internal error (-32603)", getBlockHashOfText, bitcoindInternalErr, failure},
+		{"a transaction that does not decode (-22)", sendUndecodableTx, 0, txDecodeFailed, writeSuccess},
+		{"a parameter of the wrong type (-3)", getBlockHashOfText, 0, stringNotNumber, syncOnly},
+		{"an invalid address (-5)", verifyMessageBadKey, 0, invalidAddress, success},
+		{"invalid params (-32602)", getBlockHeaderBad, 0, invalidParams, success},
+		{"a rate limit (429) inside a 503", getBlockHash, http.StatusServiceUnavailable, rateLimit, rateLimited},
+		{"control: an internal error (-32603)", getBlockHashOfText, 0, bitcoindInternalErr, failure},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			inside500 := scoreOneBitcoindRelay(t, tc.request, http.StatusInternalServerError, tc.reply)
+			status := tc.status
+			if status == 0 {
+				status = http.StatusInternalServerError
+			}
+			inside5xx := scoreOneBitcoindRelay(t, tc.request, status, tc.reply)
 			inside200 := scoreOneBitcoindRelay(t, tc.request, http.StatusOK, tc.reply)
 
-			require.Equal(t, tc.want, inside500, "inside a 500")
-			require.Equal(t, inside200, inside500, "the same reply scores the same inside a 200 and a 500")
+			require.Equal(t, tc.want, inside5xx, "inside a %d", status)
+			require.Equal(t, inside200, inside5xx, "the same reply scores the same inside a 200 and a %d", status)
+		})
+	}
+}
+
+// A write that one provider accepts while another refuses: the refusal is about the transaction, not
+// the refuser (lostBroadcastRejection), so its release scores nothing either way, inside a 500 as
+// inside a 200: no sample, no strike, and the refuser's error streak stays as it was. The acceptor's
+// answer ends its own streak, with no latency sample, as sendrawtransaction is a hanging api.
+func TestARefusalOfAWriteAnotherProviderAcceptedScoresNothingInsideA500(t *testing.T) {
+	accepts := bitcoindUpstream{status: http.StatusOK, reply: `{"result":"9f4c1b0e8d7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f3a2b1c","error":null,"id":1}`}
+	for _, status := range []int{http.StatusInternalServerError, http.StatusOK} {
+		t.Run(fmt.Sprintf("the refusal inside a %d", status), func(t *testing.T) {
+			refuses := bitcoindUpstream{status: status, reply: bitcoindError(-26, "min relay fee not met"), afterAnAcceptance: true}
+
+			scores := scoreBitcoindRelay(t, sendTx, relaycore.Stateful, accepts, refuses)
+
+			require.Equal(t, directRelayScore{streak: 0}, scores[0], "the acceptor")
+			require.Equal(t, directRelayScore{streak: 1}, scores[1], "the refuser: released with no score either way")
 		})
 	}
 }
