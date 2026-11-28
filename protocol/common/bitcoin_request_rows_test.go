@@ -36,7 +36,8 @@ func TestClassifyError_BitcoinRequestRows(t *testing.T) {
 		})
 	}
 
-	// -22: the request's answer. Not retried and not the endpoint's fault.
+	// -22: the request's answer, and not the endpoint's fault. Not retried inside a 2xx or for a
+	// write; a read inside a 500 keeps the 500's verdict for the retry.
 	require.False(t, RouterErrorChainBitcoinDeserializationError.Retryable)
 	require.False(t, RouterErrorChainBitcoinDeserializationError.EndpointAtFault())
 	require.False(t, RouterErrorChainBitcoinDeserializationError.MayHaveReachedNode, "the node refused the bytes; nothing was submitted")

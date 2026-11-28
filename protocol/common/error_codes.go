@@ -764,7 +764,10 @@ var (
 	// CHAIN_BITCOIN_DESERIALIZATION_ERROR: RPC_DESERIALIZATION_ERROR (-22), raw data the request
 	// carries that bitcoind cannot decode: a transaction ("TX decode failed"), a PSBT, a block or a
 	// header (MAG-5674). Every node decodes the same bytes the same way, so it is the request's
-	// answer, as -25 to -27 are: not retried, and not the endpoint's fault.
+	// answer, as -25 to -27 are, and not the endpoint's fault. It is not retried inside a 2xx or for
+	// a write; a read inside a 500 is still retried, as before. Inside a 5xx, a body that would end
+	// the relay keeps the status's verdict for the retry unless it is the caller's own request
+	// (rpcsmartrouter's retryVerdict and callersMistake), and this one is not.
 	RouterErrorChainBitcoinDeserializationError = registerError(&RouterError{
 		Code: 3347, Name: "CHAIN_BITCOIN_DESERIALIZATION_ERROR", Category: CategoryExternal,
 		Description: "Raw data in the request could not be decoded (RPC_DESERIALIZATION_ERROR, Bitcoin -22)", Retryable: false,
