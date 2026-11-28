@@ -208,6 +208,53 @@ func TestBitcoindNotFound_TheOneMoreProviderHasIt(t *testing.T) {
 	requireNoProviderBlamed(t, spy, endpoints)
 }
 
+// The one more provider is silent. Once it has been out a whole attempt window (1 s for
+// getrawtransaction), the ticker sends one hedge in its place, and the request no longer waits for
+// it: the client gets the third provider's answer, or, when that one says not found too, the first
+// not-found. Before, the read waited out its whole budget (30 s) and then gave the first not-found.
+func TestBitcoindNotFound_ASilentOneMoreProviderIsReplacedAfterAWindow(t *testing.T) {
+	rand.InitRandomSeed()
+	for _, tc := range []struct {
+		name  string
+		third upstreamReply
+	}{
+		{"the third has the transaction", upstreamReply{http.StatusOK, bitcoindRawTx}},
+		{"the third says not found too", upstreamReply{http.StatusInternalServerError, bitcoindTxNotFound}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			benchAfter(t, 1)
+			spy := newScoringSpy("BTC")
+			silent := make(chan struct{})
+			server, hits, endpoints := threeProviderRouter(t, "BTC", spy, func(request int64) upstreamReply {
+				switch request {
+				case 1:
+					return upstreamReply{http.StatusInternalServerError, bitcoindTxNotFound}
+				case 2:
+					<-silent // the one more provider never answers
+					return upstreamReply{http.StatusInternalServerError, bitcoindTxNotFound}
+				}
+				return tc.third
+			})
+			t.Cleanup(func() { close(silent) }) // before the upstreams close, which waits for it
+
+			start := time.Now()
+			result, analytics, err := sendThroughRouter(t, server, "BTC", bitcoindGetRawTransaction)
+			elapsed := time.Since(start)
+
+			// The ticker fires each window from the start, so the hedge goes out at the first tick at
+			// which the silent provider has been out a whole window: within two windows of its dispatch.
+			require.Less(t, elapsed, 4*time.Second, "one hedge after a window of silence, not the whole budget")
+			require.Equal(t, int64(3), hits.Load(), "the silent provider is replaced by one more")
+			require.NoError(t, err)
+			require.True(t, analytics.Success)
+			require.NotNil(t, result)
+			require.Equal(t, tc.third.status, result.StatusCode)
+			require.JSONEq(t, tc.third.body, string(result.GetReply().GetData()))
+			requireNoProviderBlamed(t, spy, endpoints)
+		})
+	}
+}
+
 // Every other -5 and -8 reply keeps #748's handling: asked of every provider up to the error limit,
 // nothing held against any, and the relay ends as a failure with the node's reply forwarded. That
 // includes the -8 height past the tip, which is the behind row and not a not-found.

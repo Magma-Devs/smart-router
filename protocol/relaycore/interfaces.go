@@ -146,6 +146,9 @@ const (
 type DecisionOutput struct {
 	Action Action
 	Reason string
+	// Answered is set on a stop whose request already has its answer, so it ends now rather than
+	// waiting for an attempt still out: the not-found rule's second not-found (MAG-4448).
+	Answered bool
 }
 
 // DecisionInput is assembled by the state machine for the policy engine.
@@ -178,6 +181,13 @@ type DecisionInput struct {
 	// released (UsedProviders.CurrentlyUsed). Once one attempt has answered not-found, an attempt
 	// still out is the one more provider the not-found rule asks, so no other is sent (MAG-4448).
 	AttemptsInFlight int
+	// AttemptsInFlightWithinWindow is how many of those went out less than one attempt window ago,
+	// by their dispatch time. An attempt out longer is silent: after a not-found, the ticker may send
+	// one hedge in its place (MAG-4448).
+	AttemptsInFlightWithinWindow int
+	// NotFoundHedges is how many hedges the ticker has sent in place of a silent one more provider,
+	// after a not-found (MAG-4448).
+	NotFoundHedges int
 }
 
 // RelayPolicyInf is the interface that the policy engine must implement.

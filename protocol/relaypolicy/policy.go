@@ -92,13 +92,23 @@ func (p *Policy) Decide(input relaycore.DecisionInput) relaycore.DecisionOutput 
 	}
 	// The not-found rule (rulebook R-F; MAG-4448): a not-found it treats as the answer
 	// (common.IsNotFoundAnswer: bitcoind's -5 transaction and block not-found) is asked of one more
-	// provider, then the node's reply is the answer. So the request stops once two attempts have
-	// answered not-found, and once one has it sends no other attempt while one is still out: that
-	// attempt is the one more provider. Checked for a hedge too, so the ticker cannot ask a third.
-	// An attempt that fails without answering is not the one more provider: the request goes on to
-	// another, within the limits below.
-	if input.Summary.NotFoundAnswers >= 2 || (input.Summary.NotFoundAnswers == 1 && input.AttemptsInFlight > 0) {
-		return relaycore.DecisionOutput{Action: relaycore.ActionStop, Reason: "NotFound"}
+	// provider, then the node's reply is the answer.
+	//   - Two not-founds answer the request: it ends now, without waiting for an attempt still out.
+	//   - After one, an attempt still out is the one more provider, and no other is sent: neither a
+	//     retry nor a hedge.
+	//   - Except when every attempt still out has been out a whole attempt window: that silence is
+	//     a failure without an answer, so the ticker may send one hedge in its place. A retry after
+	//     an answer still waits for it, so a slow first provider and its hedge stay two calls.
+	//   - An attempt that fails without answering is not the one more provider: the request goes on
+	//     to another, within the limits below.
+	if input.Summary.NotFoundAnswers >= 2 {
+		return relaycore.DecisionOutput{Action: relaycore.ActionStop, Reason: "NotFound", Answered: true}
+	}
+	if input.Summary.NotFoundAnswers == 1 && input.AttemptsInFlight > 0 {
+		replacesSilentAttempt := input.IsTickerHedge && input.AttemptsInFlightWithinWindow == 0 && input.NotFoundHedges == 0
+		if !replacesSilentAttempt {
+			return relaycore.DecisionOutput{Action: relaycore.ActionStop, Reason: "NotFound"}
+		}
 	}
 
 	// 3. LIMIT CHECKS
