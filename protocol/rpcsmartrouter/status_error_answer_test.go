@@ -74,12 +74,17 @@ func TestAnswerInsideStatusError(t *testing.T) {
 		{"-32602 inside a 500", btc, senderErr(btc, 500, invalidParams), &answer{nonRetryable: true}},
 		{"a method this node lacks inside a 500", btc, senderErr(btc, 500, bitcoindError(-32601, "Method not found")), &answer{capability: true}},
 		{"a not-found body inside a 503", evm, senderErr(evm, 503, `{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"block not found"}}`), &answer{dataScope: true}},
+		// bitcoind's -8 and -5 data-scope rows, inside the 500 bitcoind answers a JSON-RPC 1.0 request with.
+		{"bitcoind -8 inside a 500", btc, senderErr(btc, 500, bitcoindError(-8, "Block height out of range")), &answer{dataScope: true}},
+		{"bitcoind -5 not found inside a 500", btc, senderErr(btc, 500, bitcoindError(-5, "Transaction not in mempool")), &answer{dataScope: true}},
 		{"a rate limit inside a 503", evm, senderErr(evm, 503, `{"jsonrpc":"2.0","id":1,"error":{"code":429,"message":"Too Many Requests"}}`), &answer{rateLimited: true}},
 
 		{"an internal error inside a 500", btc, senderErr(btc, 500, bitcoindInternalErr), nil},
 		{"a code no row knows inside a 500", btc, senderErr(btc, 500, bitcoindError(-12345, "something undocumented")), nil},
 		// No status row reads a 599, so the verdict is UNKNOWN_ERROR, which no row explains either.
 		{"a code no row knows inside a 599", btc, senderErr(btc, 599, bitcoindError(-12345, "something undocumented")), nil},
+		// The -8 row is Bitcoin's: on an EVM chain no row reads it, and the 500 decides.
+		{"bitcoind's -8 on an EVM chain inside a 500", evm, senderErr(evm, 500, `{"jsonrpc":"2.0","id":1,"error":{"code":-8,"message":"Block height out of range"}}`), nil},
 		{"a gateway's own page", evm, senderErr(evm, 502, `<html>Bad Gateway</html>`), nil},
 		{"a 500 with no body", btc, senderErr(btc, 500, ``), nil},
 		{"the status error relayInnerDirect makes for a REST 5xx", btc, httpStatusRelayError(500, &pairingtypes.RelayReply{Data: []byte(txDecodeFailed)}), nil},

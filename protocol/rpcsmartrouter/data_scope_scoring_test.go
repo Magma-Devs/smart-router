@@ -3,7 +3,6 @@ package rpcsmartrouter
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -245,10 +244,6 @@ func TestIsDataScopeRelayOutcome(t *testing.T) {
 		result.ApplyNodeErrorClassification(common.ChainFamilyEVM, common.TransportJsonRPC, code, message)
 		return result
 	}
-	// A JSON-RPC 5xx as the direct sender returns it: the status error, classified and wrapped.
-	statusErr := func(family common.ChainFamily, status int, body string) error {
-		return classifyAndWrap(&routersession.HTTPStatusError{StatusCode: status, Status: fmt.Sprintf("%d %s", status, http.StatusText(status)), Body: []byte(body)}, family, common.TransportJsonRPC)
-	}
 	// A REST or gRPC answer is classified by its transport status, as the direct senders do
 	// (sendRESTRelay / sendGRPCRelay call ApplyNodeErrorClassification with the response code).
 	classifiedStatus := func(family common.ChainFamily, transport common.TransportType, status int, message string) *common.RelayResult {
@@ -283,14 +278,6 @@ func TestIsDataScopeRelayOutcome(t *testing.T) {
 			result: &common.RelayResult{StatusCode: http.StatusBadGateway, IsNodeError: true, IsDataScope: true},
 			want:   false,
 		},
-		// MAG-4448: a JSON-RPC 5xx whose body is data scope is read by its body, as the sender's
-		// wrapped verdict carries it. A 5xx the body does not explain stays a failure.
-		{name: "bitcoind -8 inside a 500", err: statusErr(common.ChainFamilyBitcoin, 500, `{"result":null,"error":{"code":-8,"message":"Block height out of range"},"id":1}`), want: true},
-		{name: "bitcoind -5 inside a 500", err: statusErr(common.ChainFamilyBitcoin, 500, `{"result":null,"error":{"code":-5,"message":"Transaction not in mempool"},"id":1}`), want: true},
-		{name: "a not-found body inside a 503", err: statusErr(common.ChainFamilyEVM, 503, `{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"block not found"}}`), want: true},
-		{name: "an internal error inside a 500 stays a failure", err: statusErr(common.ChainFamilyBitcoin, 500, `{"result":null,"error":{"code":-32603,"message":"internal error"},"id":1}`), want: false},
-		{name: "a 500 with no body stays a failure", err: statusErr(common.ChainFamilyBitcoin, 500, ``), want: false},
-		{name: "a code no row knows inside a 500 stays a failure", err: statusErr(common.ChainFamilyEVM, 500, `{"jsonrpc":"2.0","id":1,"error":{"code":-8,"message":"Block height out of range"}}`), want: false},
 		{
 			name:   "data scope with a transport error stays a failure",
 			err:    errors.New("connection reset"),
