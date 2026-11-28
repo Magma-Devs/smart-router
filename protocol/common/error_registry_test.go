@@ -1565,9 +1565,11 @@ func TestTronServletErrorClassRows(t *testing.T) {
 		{"class java.security.InvalidParameterException : owner_address isn't set.", RouterErrorUserInvalidParams},
 		{"class java.lang.IllegalArgumentException : events is deprecated", RouterErrorUserInvalidParams},
 		{"class org.tron.core.exception.ContractValidateException : Validate TransferContract error, balance is not sufficient.", RouterErrorChainTxRejected},
-		// GetBlockServlet's own two sentences, written without a class (Wallet.getBlock).
+		// GetBlockServlet's own two sentences, written without a class (Wallet.getBlock). A negative
+		// block number is the request's mistake. The hash sentence is also what a node behind the
+		// others answers for a new block's hash, so it is asked of another provider.
 		{"num must be non-positive number.", RouterErrorUserInvalidParams},
-		{"id must be legal block hash.", RouterErrorUserInvalidParams},
+		{"id must be legal block hash.", RouterErrorNodeUnrecognizedError},
 		{"class java.lang.NullPointerException : null", RouterErrorNodeUnrecognizedError},
 		{"class org.tron.core.exception.StoreException : leveldb closed", RouterErrorNodeUnrecognizedError},
 	} {

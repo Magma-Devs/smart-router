@@ -140,9 +140,13 @@ var chainErrorMappings = map[ChainFamily][]errorMapping{
 		// CreateCommonTransactionServlet).
 		{tronServletErrorClass("org.tron.core.exception.ContractValidateException"), RouterErrorChainTxRejected},
 		// GetBlockServlet writes its IllegalArgumentException's message alone, with no class
-		// (fillResponse): Wallet.getBlock's two fixed sentences for an id_or_num that is a negative
-		// number or not a block hash. Matched whole, they are the request's mistake.
-		{MessageRegex(`^(?:HTTP \d+: )?(?:num must be non-positive number|id must be legal block hash)\.$`), RouterErrorUserInvalidParams},
+		// (fillResponse): Wallet.getBlock's two fixed sentences, matched whole. "num must be
+		// non-positive number." is a negative block number, the request's mistake. "id must be legal
+		// block hash." is an id that is not a block hash, or a well-formed hash whose block number
+		// (its first 8 bytes, BlockId) is above this node's head: a node behind the others, asked for
+		// a new block. The router cannot tell which, so another provider is asked and none is blamed.
+		{MessageRegex(`^(?:HTTP \d+: )?num must be non-positive number\.$`), RouterErrorUserInvalidParams},
+		{MessageRegex(`^(?:HTTP \d+: )?id must be legal block hash\.$`), RouterErrorNodeUnrecognizedError},
 		{MessageRegex(`^(?:HTTP \d+: )?class [\w.$]+ : `), RouterErrorNodeUnrecognizedError},
 	},
 	ChainFamilyNEAR: {

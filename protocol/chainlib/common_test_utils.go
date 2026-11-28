@@ -316,6 +316,7 @@ func CreateMockTronSpec(index string) spectypes.Spec {
 		mockSpecApi("/wallet/broadcasthex", write),
 		mockSpecApi("/wallet/getnowblock", spectypes.SpecCategory{}),
 		mockSpecApi("/wallet/getaccount", spectypes.SpecCategory{}),
+		mockSpecApi("/wallet/getblock", spectypes.SpecCategory{}),
 	)
 	spec.AverageBlockTime = 3000
 	return spec

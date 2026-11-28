@@ -29,6 +29,13 @@ import (
 // endpoints.
 func tronServletErrorRouter(t *testing.T, optimizer routersession.ProviderOptimizer, body string) (*RPCSmartRouterServer, *atomic.Int64, []*routersession.Endpoint) {
 	t.Helper()
+	return tronServletErrorRouterAnswering(t, optimizer, func(int64) string { return body })
+}
+
+// tronServletErrorRouterAnswering is tronServletErrorRouter with the body chosen per request: answer
+// gets the request's number among all the providers' requests, from 1.
+func tronServletErrorRouterAnswering(t *testing.T, optimizer routersession.ProviderOptimizer, answer func(request int64) string) (*RPCSmartRouterServer, *atomic.Int64, []*routersession.Endpoint) {
+	t.Helper()
 	const chainID = "TRXT"
 	chainParser, err := chainlib.NewChainParser(spectypes.APIInterfaceRest)
 	require.NoError(t, err)
@@ -41,10 +48,10 @@ func tronServletErrorRouter(t *testing.T, optimizer routersession.ProviderOptimi
 	endpoints := make([]*routersession.Endpoint, 0, 4)
 	for i := range 4 {
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			hits.Add(1)
+			request := hits.Add(1)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(body))
+			_, _ = w.Write([]byte(answer(request)))
 		}))
 		t.Cleanup(upstream.Close)
 		connection, err := routersession.NewDirectRPCConnection(context.Background(), common.NodeUrl{Url: upstream.URL}, 5, spectypes.APIInterfaceRest)
@@ -109,4 +116,41 @@ func TestTronServletErrorBlamesNoProvider(t *testing.T) {
 			require.Zero(t, spy.failures.Load(), "no provider gets an availability failure")
 		})
 	}
+}
+
+// GetBlockServlet answers "id must be legal block hash." also for a well-formed hash whose block is
+// above the node's head (Wallet.getBlock), so a node behind the others says it for a new block. The
+// read is asked of another provider, which serves the block, and the node behind is not blamed.
+func TestTronBlockHashAboveTheHeadIsAskedOfAnotherProvider(t *testing.T) {
+	rand.InitRandomSeed()
+	benchAfter(t, 1) // one strike would disable an endpoint
+	spy := &scoringSpyOptimizer{
+		ProviderOptimizer: provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "TRXT"),
+	}
+	const (
+		blockID = "0000000004c4b40fabcdef0123456789abcdef0123456789abcdef0123456789"
+		behind  = `{"Error":"id must be legal block hash."}`
+		block   = `{"blockID":"` + blockID + `","block_header":{"raw_data":{"number":80000015}}}`
+	)
+	server, hits, endpoints := tronServletErrorRouterAnswering(t, spy, func(request int64) string {
+		if request == 1 {
+			return behind // the first provider asked has not reached the block yet
+		}
+		return block
+	})
+
+	ctx, cancel := context.WithTimeout(utils.WithUniqueIdentifier(context.Background(), 1), 10*time.Second)
+	defer cancel()
+	result, _ := server.SendRelay(ctx, "/wallet/getblock", `{"id_or_num":"`+blockID+`","detail":false}`, http.MethodPost, relayEndNoCustomerID, "", nil, nil)
+
+	require.NotNil(t, result)
+	require.NotNil(t, result.Reply)
+	require.JSONEq(t, block, string(result.Reply.Data), "another provider serves the block")
+	require.Equal(t, int64(2), hits.Load(), "asked of one more provider")
+	for _, endpoint := range endpoints {
+		require.Zero(t, endpoint.ConnectionRefusals, "no endpoint takes a strike")
+		require.True(t, endpoint.IsEnabled())
+	}
+	time.Sleep(100 * time.Millisecond) // failure samples reach the optimizer asynchronously
+	require.Zero(t, spy.failures.Load(), "no provider gets an availability failure")
 }
