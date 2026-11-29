@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils"
 	rand "github.com/magma-Devs/smart-router/utils/rand"
 	"github.com/stretchr/testify/require"
@@ -40,20 +39,18 @@ func TestMain(m *testing.M) {
 
 const startedTestStr = "started test "
 
+// The tracker follows the node's head as the node advances, and keeps the hashes of the last
+// fetcherBlocks blocks, whether the node keeps as many blocks as it does or more.
 func TestChainTracker(t *testing.T) {
+	advancements := []int64{0, 1, 0, 0, 1, 1, 1, 0, 2, 0, 5, 1, 10, 1, 1, 1}
 	tests := []struct {
-		name             string
-		requestBlocks    int64
-		fetcherBlocks    int64
-		mockBlocks       int64
-		advancements     []int64
-		requestBlockFrom int64
-		requestBlockTo   int64
-		specificBlock    int64
+		name          string
+		fetcherBlocks int64
+		mockBlocks    int64
 	}{
-		{name: "one block memory + fetch", mockBlocks: 20, requestBlocks: 1, fetcherBlocks: 1, advancements: []int64{0, 1, 0, 0, 1, 1, 1, 0, 2, 0, 5, 1, 10, 1, 1, 1}, requestBlockFrom: spectypes.NOT_APPLICABLE, requestBlockTo: spectypes.NOT_APPLICABLE, specificBlock: spectypes.LATEST_BLOCK},
-		{name: "ten block memory 4 block fetch", mockBlocks: 20, requestBlocks: 4, fetcherBlocks: 10, advancements: []int64{0, 1, 0, 0, 1, 1, 1, 0, 2, 0, 5, 1, 10, 1, 1, 1}, requestBlockFrom: spectypes.LATEST_BLOCK - 9, requestBlockTo: spectypes.LATEST_BLOCK - 6, specificBlock: spectypes.NOT_APPLICABLE},
-		{name: "ten block memory one block fetch", mockBlocks: 20, requestBlocks: 1, fetcherBlocks: 10, advancements: []int64{0, 1, 0, 0, 1, 1, 1, 0, 2, 0, 5, 1, 10, 1, 1, 1}, requestBlockFrom: spectypes.LATEST_BLOCK, requestBlockTo: spectypes.LATEST_BLOCK, specificBlock: spectypes.NOT_APPLICABLE},
+		{name: "one block memory", mockBlocks: 20, fetcherBlocks: 1},
+		{name: "ten block memory", mockBlocks: 20, fetcherBlocks: 10},
+		{name: "ten block memory on a node that keeps 100", mockBlocks: 100, fetcherBlocks: 10},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -65,49 +62,7 @@ func TestChainTracker(t *testing.T) {
 			chainTracker, err := NewChainTracker(context.Background(), mockChainFetcher, chainTrackerConfig)
 			chainTracker.StartAndServe(context.Background())
 			require.NoError(t, err)
-			for _, advancement := range tt.advancements {
-				for i := 0; i < int(advancement); i++ {
-					currentLatestBlockInMock = mockChainFetcher.advance()
-				}
-				for sleepChunk := 0; sleepChunk < SleepChunks; sleepChunk++ {
-					time.Sleep(SleepTime) // stateTracker polls asynchronously
-					latestBlock := chainTracker.GetAtomicLatestBlockNum()
-					if latestBlock >= currentLatestBlockInMock {
-						break
-					}
-				}
-				latestBlock := chainTracker.GetAtomicLatestBlockNum()
-				require.Equal(t, currentLatestBlockInMock, latestBlock)
-
-				requireQueueMatchesMock(t, chainTracker, mockChainFetcher, currentLatestBlockInMock, int(tt.fetcherBlocks))
-			}
-		})
-	}
-}
-
-func TestChainTrackerRangeOnly(t *testing.T) {
-	tests := []struct {
-		name             string
-		requestBlocks    int64
-		fetcherBlocks    int64
-		mockBlocks       int64
-		advancements     []int64
-		requestBlockFrom int64
-		requestBlockTo   int64
-		specificBlock    int64
-	}{
-		{name: "ten block memory + 3 block fetch", mockBlocks: 100, requestBlocks: 3, fetcherBlocks: 10, advancements: []int64{0, 1, 0, 0, 1, 1, 1, 0, 2, 0, 5, 1, 10, 1, 1, 1}, requestBlockFrom: spectypes.LATEST_BLOCK - 6, requestBlockTo: spectypes.LATEST_BLOCK - 4, specificBlock: spectypes.NOT_APPLICABLE},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			mockChainFetcher := newWindowedFetcher(1000, tt.mockBlocks, nil)
-			currentLatestBlockInMock := mockChainFetcher.advance()
-
-			chainTrackerConfig := ChainTrackerConfig{BlocksToSave: uint64(tt.fetcherBlocks), AverageBlockTime: TimeForPollingMock, ServerBlockMemory: uint64(tt.mockBlocks), ParseDirectiveEnabled: true}
-			chainTracker, err := NewChainTracker(context.Background(), mockChainFetcher, chainTrackerConfig)
-			chainTracker.StartAndServe(context.Background())
-			require.NoError(t, err)
-			for _, advancement := range tt.advancements {
+			for _, advancement := range advancements {
 				for i := 0; i < int(advancement); i++ {
 					currentLatestBlockInMock = mockChainFetcher.advance()
 				}
