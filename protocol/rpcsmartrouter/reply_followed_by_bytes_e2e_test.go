@@ -30,8 +30,10 @@ func countedUpstream(t *testing.T, status int, body string, arrivals *atomic.Int
 // body gets. A result with a tail is asked of as many upstreams as a web page under the same
 // status, where a result alone ends the request at the first one. An error with a tail goes back
 // without router-identified-node-error, which a JSON-RPC error alone carries. The client reads the
-// upstream's status and bytes as they are in every case. Driven through a real listener and
-// router with two upstreams that answer alike.
+// upstream's status and bytes as they are in every 4xx and 5xx case. Under a 2xx and a 5xx the
+// rows pin what this change leaves alone: a 2xx with a tail is refused by the sender's json.Valid
+// as a web page is, and a 5xx fails the attempt on its status before the body is read. Driven
+// through a real listener and router with two upstreams that answer alike.
 func TestReplyFollowedByOtherBytes_IsNotTheNodesAnswer_MAG5819(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
@@ -49,16 +51,22 @@ func TestReplyFollowedByOtherBytes_IsNotTheNodesAnswer_MAG5819(t *testing.T) {
 			continue
 		}
 		t.Run(iface.name, func(t *testing.T) {
-			// answer sends the interface's request to two upstreams that answer status and body, and
+			// ask sends the interface's request to two upstreams that answer status and body, and
 			// returns what the client read and how many upstreams were asked.
-			answer := func(t *testing.T, status int, body string) (failedReplyClientRead, int32) {
+			ask := func(t *testing.T, status int, body string) (failedReplyClientRead, int32) {
 				t.Helper()
 				var arrivals atomic.Int32
 				read := startFailedReplyRouter(t, iface,
 					countedUpstream(t, status, body, &arrivals), countedUpstream(t, status, body, &arrivals))()
+				return read, arrivals.Load()
+			}
+			// answer is ask for a reply the client reads as the upstream sent it.
+			answer := func(t *testing.T, status int, body string) (failedReplyClientRead, int32) {
+				t.Helper()
+				read, asked := ask(t, status, body)
 				require.Equal(t, status, read.status, "the upstream's status goes back as is")
 				require.Equal(t, body, read.body, "the upstream's bytes go back as they are")
-				return read, arrivals.Load()
+				return read, asked
 			}
 
 			t.Run("404 result followed by a page", func(t *testing.T) {
@@ -76,16 +84,42 @@ func TestReplyFollowedByOtherBytes_IsNotTheNodesAnswer_MAG5819(t *testing.T) {
 				require.Equal(t, int32(1), asked, "whitespace after a reply is part of no value")
 				require.Empty(t, read.nodeError)
 			})
+			// Under a 403 every body is asked of both upstreams, so the header is all the tail changes.
 			t.Run("403 node error followed by a page", func(t *testing.T) {
-				alone, _ := answer(t, http.StatusForbidden, nodeError)
+				alone, aloneAsked := answer(t, http.StatusForbidden, nodeError)
 				require.Equal(t, "true", alone.nodeError, "a JSON-RPC error alone is the node's answer")
+				require.Equal(t, int32(2), aloneAsked, "a 403 is asked of the next upstream")
 
-				read, _ := answer(t, http.StatusForbidden, nodeError+page)
+				read, asked := answer(t, http.StatusForbidden, nodeError+page)
 				require.Empty(t, read.nodeError, "an error followed by a page is not a JSON-RPC reply")
+				require.Equal(t, int32(2), asked, "the tail changes the header only, not how many upstreams are asked")
 			})
 			t.Run("403 node error followed by a newline", func(t *testing.T) {
-				read, _ := answer(t, http.StatusForbidden, nodeError+"\r\n")
+				read, asked := answer(t, http.StatusForbidden, nodeError+"\r\n")
 				require.Equal(t, "true", read.nodeError, "whitespace after a reply is part of no value")
+				require.Equal(t, int32(2), asked, "a 403 is asked of the next upstream")
+			})
+			// Under a 2xx the sender's json.Valid refuses a body with a tail before the scan reads it:
+			// it is not the answer, as a web page alone is not, and the client gets the router's own
+			// error, not the upstream's bytes.
+			t.Run("200 result followed by a page", func(t *testing.T) {
+				pageRead, pageAsked := ask(t, http.StatusOK, page)
+				require.Equal(t, int32(2), pageAsked, "a web page is not an answer: the next upstream is asked")
+
+				read, asked := ask(t, http.StatusOK, result+page)
+				require.Equal(t, pageAsked, asked, "a result followed by a page is asked of as many upstreams as the page alone")
+				require.Equal(t, pageRead.status, read.status, "the client gets what it gets for the page alone")
+				require.NotEqual(t, result+page, read.body, "the body with a tail is not handed on as the answer")
+				require.Empty(t, read.nodeError)
+			})
+			// Under a 5xx the attempt fails on its status before the body is read: every body is asked
+			// of both upstreams, goes back as it is, and carries no node-error header, tail or not.
+			t.Run("500 node error followed by a page", func(t *testing.T) {
+				for _, body := range []string{nodeError, nodeError + page, result + page} {
+					read, asked := answer(t, http.StatusInternalServerError, body)
+					require.Equal(t, int32(2), asked, "a 500 is asked of the next upstream, body %q", body)
+					require.Empty(t, read.nodeError, "body %q", body)
+				}
 			})
 		})
 	}

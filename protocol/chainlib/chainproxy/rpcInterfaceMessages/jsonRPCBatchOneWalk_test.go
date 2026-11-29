@@ -107,10 +107,9 @@ func twoWalkBatchCheck(data []byte, elementCheck func(element []byte) (bool, str
 // referenceScanJsonrpcEnvelope is the envelope scan of the two-walk reference: it reads one whole
 // object, refuses anything but whitespace after it, and reports no end position. It is a scan of
 // its own, apart from scanJsonrpcEnvelopePrefix, so an envelope that scan misreads is a difference
-// the tests see. The
-// two share skipValue, scanString and SkipJSONWhitespace, and the reference takes its verdict from
-// the same rules (classifyJsonrpcEnvelope, checkScannedResponse, carriesJsonrpcAnswer): the
-// comparison covers the batch walk and the envelope scan, not those.
+// the tests see. The two share skipValue, scanString and SkipJSONWhitespace, and the reference
+// takes its verdict from the same rules (classifyJsonrpcEnvelope, checkScannedResponse,
+// carriesJsonrpcAnswer): the comparison covers the batch walk and the envelope scan, not those.
 func referenceScanJsonrpcEnvelope(data []byte) (jsonrpcScanResult, error) {
 	var res jsonrpcScanResult
 	pos := SkipJSONWhitespace(data, 0)

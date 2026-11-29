@@ -370,3 +370,20 @@ func TestScanJsonrpcBatchEnvelopes_WhitespaceAfterTheBatchIsAccepted(t *testing.
 		}
 	}
 }
+
+// A caller that stops the walk early gets nil: the bytes after the array are not read, so a tail
+// is refused only for a caller that reads every element.
+func TestScanJsonrpcBatchEnvelopes_StoppingEarlyLeavesTheTailUnread(t *testing.T) {
+	const batch = `[{"id":1,"result":1},{"id":2,"result":2}]`
+	data := []byte(batch + `<html>`)
+	handed := 0
+	err := scanJsonrpcBatchEnvelopes(data, func(jsonrpcScanResult, error, []byte) bool {
+		handed++
+		return false
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, handed)
+
+	err = scanJsonrpcBatchEnvelopes(data, func(jsonrpcScanResult, error, []byte) bool { return true })
+	require.EqualError(t, err, fmt.Sprintf("expected end of input at position %d, got '<'", len(batch)))
+}

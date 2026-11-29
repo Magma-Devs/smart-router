@@ -117,7 +117,8 @@ func scanJsonrpcEnvelopePrefix(data []byte) (res jsonrpcScanResult, end int, err
 
 // scanJsonrpcBatchEnvelopes walks data as a JSON array and invokes fn once for each element with
 // the element's envelope scan, the error of that scan, and the element's bytes (a sub-slice of
-// data). If fn returns false, iteration stops without error.
+// data). If fn returns false, iteration stops and the walk returns nil: the rest of the array and
+// the bytes after it are not read, so a caller that stops early gets no verdict on them.
 //
 // An element is read once: its envelope scan also finds where it ends. Only an element the scan
 // refuses (not an object, or broken inside) is walked a second time, to find its end by its
