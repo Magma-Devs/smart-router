@@ -77,7 +77,9 @@ func declarationSources(t *testing.T, path string) map[string]string {
 				if star, isPointer := receiver.(*ast.StarExpr); isPointer {
 					receiver = star.X
 				}
-				name = receiver.(*ast.Ident).Name + "." + name
+				receiverType, isNamed := receiver.(*ast.Ident)
+				require.True(t, isNamed, "%s's receiver is a named type", name)
+				name = receiverType.Name + "." + name
 			}
 			sources[name] = source(decl.Type, decl.Body)
 		case *ast.GenDecl:
