@@ -590,9 +590,15 @@ var ErrGRPCConnectionClosed = errors.New("gRPC connection is closed")
 // ErrNoMethodDescriptor is a JSON gRPC request the router could not convert to the method's
 // message, because this node's lookup (server reflection) gave no definition of the method: it
 // failed, or it did not describe the method. Nothing was sent to the node, so the relay says nothing
-// about it (MAG-5675). The same holds when the node's lookup of a type the request names, such as a
-// google.protobuf.Any's, failed (MAG-5676): another node may describe it.
+// about it (MAG-5675).
 var ErrNoMethodDescriptor = errors.New("no definition of the gRPC method from this node")
+
+// ErrTypeLookupFailed is a JSON gRPC request the router could not convert to the method's message
+// because this node failed the lookup of a type the request names, such as a google.protobuf.Any's:
+// its reflection was throttled, unavailable, broken or incomplete. Nothing was sent to the node, and
+// another node may describe the type, so it is the node's gap, read as ErrNoMethodDescriptor is
+// (MAG-5676).
+var ErrTypeLookupFailed = errors.New("this node's lookup of a type the request names failed")
 
 // ErrGRPCRequestNotValidJSON is a JSON gRPC request that is not JSON the method's message reads: it
 // does not parse, it is cut short, or a value has the wrong type for its field. Every node refuses it
@@ -2137,7 +2143,7 @@ func (g *GRPCDirectRPCConnection) parseInputMessage(
 			// is: tried on another provider. Only the lookup's status is kept, since the node's text
 			// can name its address.
 			if failed := lookups.failedLookupBehind(err); failed != nil {
-				return fmt.Errorf("%w: the node's lookup of a type the request names failed (%s)", ErrNoMethodDescriptor, status.Code(failed))
+				return fmt.Errorf("%w (%s)", ErrTypeLookupFailed, status.Code(failed))
 			}
 			// The caller's mistake (MAG-5676). The parser's error is kept as text only: a cut-short
 			// body's io.ErrUnexpectedEOF must not read as a connection the node dropped.
@@ -2181,7 +2187,7 @@ type reflectionLookups struct {
 
 func (r *reflectionLookups) FindSymbol(fullyQualifiedName string) (desc.Descriptor, error) {
 	descriptor, err := r.DescriptorSource.FindSymbol(fullyQualifiedName)
-	if err != nil && !nodeDoesNotDescribe(err) {
+	if err != nil && !nodeDoesNotDescribe(err, fullyQualifiedName) {
 		if r.failed == nil {
 			r.failed = map[string]error{}
 		}
@@ -2205,14 +2211,15 @@ func (r *reflectionLookups) failedLookupBehind(conversionErr error) error {
 }
 
 // nodeDoesNotDescribe reports whether err is the node's reflection answering that it does not describe
-// the symbol: NotFound for the symbol itself. grpcreflect reports a file the symbol's file imports and
-// the node could not give as the same error type with that file as its cause, which is the node's
-// reflection being incomplete, not an answer about the symbol.
-func nodeDoesNotDescribe(err error) bool {
+// symbol: NotFound for the symbol itself. grpcreflect reports a file the symbol's file imports and the
+// node could not give as the same error type with that file as its cause, which is the node's
+// reflection being incomplete, not an answer about the symbol. The error's text is matched whole: the
+// symbol is the request's own @type, so a part of the text proves nothing.
+func nodeDoesNotDescribe(err error, symbol string) bool {
 	if st, isStatus := status.FromError(err); isStatus {
 		return st.Code() == codes.NotFound
 	}
-	return grpcreflect.IsElementNotFoundError(err) && !strings.Contains(err.Error(), "caused by:")
+	return grpcreflect.IsElementNotFoundError(err) && err.Error() == "Symbol not found: "+symbol
 }
 
 // isJSONRequest reports whether a gRPC request body is JSON rather than binary
