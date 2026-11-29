@@ -78,7 +78,7 @@ Invariants the router enforces at run time, for every spec from every source:
    from day one; a verdict read from a body counts only through the chain's own rows, once its write
    rows ship (`write_rows`, §2.1). Until then a node's 2xx body in the protocol's shape, a bare REST
    `C2` status and gRPC INVALID_ARGUMENT go back as the node sent them, with no
-   `Lava-Write-Outcome`; anything else that may have run gets the router's unknown reply. A
+   `Router-Write-Outcome`; anything else that may have run gets the router's unknown reply. A
    slot-already-used answer is never rejected.
 5. A write method a spec declares is stateful whether the spec marks it or clears it. A write the
    spec omits is the rulebook's accepted risk: handled as a read (Part I §1, "Unknown methods").
@@ -114,7 +114,7 @@ Invariants the router enforces at run time, for every spec from every source:
 - `write_rows`: the interfaces whose write rows have shipped (R-L, "When R-L applies"). Product
   approves it (Q229); it acts only at stage `all` (§7) and only on a router that reads that
   interface's write replies (gRPC: MAG-5128). It switches on a body's write verdicts (§5.2),
-  `Lava-Write-Outcome` on 2xx bodies (MAG-5232) and the chain's unknown-write alert (R-L). Not
+  `Router-Write-Outcome` on 2xx bodies (MAG-5232) and the chain's unknown-write alert (R-L). Not
   inherited; migrated rows never set it.
 - `plain_text`: REST methods whose 2xx plain-text body is an answer (Part V §3.1, R-D6; MAG-3971).
 - `inherit`: `false` inherits no rows (Step 1's opt-outs, Appendix B). The parents' shapes and
@@ -511,7 +511,7 @@ protocol-spec origins (MAG-4898 completes it), pinned to a tag or commit; never 
 wording or fields (R-0.2). CI fetches it at that commit and requires representative replies for
 every matcher and regex alternative (longest-literal check is lint only); each names the node
 software and version it came from, the versions checked. Each new row also needs a production
-example from the last 7 days with its Lava-Guid (Q229), kept in the PR's private evidence and never
+example from the last 7 days with its Router-Guid (Q229), kept in the PR's private evidence and never
 in lava-specs, which is public: no documentation or no production example, no row (on a write the
 reply stays may have run). R&D proposes and reviews matchers, classes, reasons and shapes; product
 (Omer) approves each row's `write` and the chain's `write_rows`, and only those (Q229). The
@@ -557,7 +557,7 @@ text, with the two exceptions step 2 and step 3 name.
   rejected or not_sent (R-L; MAG-5232).
 - Until the write rows ship, a node's 2xx body in the protocol's shape (REST: valid JSON), a bare
   REST `C2` status and gRPC INVALID_ARGUMENT go back as the node sent them, with no
-  `Lava-Write-Outcome`; anything else that may have run (a timeout, a cut connection, any non-2xx
+  `Router-Write-Outcome`; anything else that may have run (a timeout, a cut connection, any non-2xx
   but 401, 402, 403, 429, a 2xx not in the protocol's shape) is unknown and gets the router's
   unknown reply from day one (Part IV §5, Part V §5; MAG-5232, MAG-5256 item 1). When a 2xx body
   arrives beside a copy that may have run, main's handling stays until R&D confirms it (Part IV §5).
@@ -582,7 +582,7 @@ text, with the two exceptions step 2 and step 3 name.
   versions already used.
 - A copy that matches a signature may have run: never refused it, whatever its row's `write` says,
   on every interface. A match never by itself makes the router speak: the day-one rules above still
-  apply. A 2xx slot-already-used body goes back as the node sent it, with no `Lava-Write-Outcome`,
+  apply. A 2xx slot-already-used body goes back as the node sent it, with no `Router-Write-Outcome`,
   while Part IV's decision 3 parks the rule (MAG-4748; Part I R-B parks Cosmos code 32 with it); on
   GraphQL there is no park, so once Sui's write rows ship, a write whose copies only matched a
   signature gets the router's unknown reply (Part II D16; MAG-5122). The signatures read every
@@ -914,7 +914,7 @@ there lands; until then they assert main's order with spec rows in place of the 
   `TestDirectRPCRelaySender_HTTPStatusOverridesRetryableBodyCode_MAG1870` pass unchanged with the
   rows loaded from specs.
 - Write verdicts (§5.2): before `write_rows`, a node's 2xx body, a bare REST 400 and gRPC
-  INVALID_ARGUMENT on a write go back as is with no `Lava-Write-Outcome`, an empty or HTML 2xx and a
+  INVALID_ARGUMENT on a write go back as is with no `Router-Write-Outcome`, an empty or HTML 2xx and a
   bare 5xx get the router's unknown reply, a 401, 402, 403 or 429 refuses the copy; after
   `write_rows`, a success row's or duplicate row's copy took it, also under a 401 or 429 (Part II
   T14), while a success row without `at` never reads a non-2xx (a REST 429 with a JSON body stays
@@ -925,7 +925,7 @@ there lands; until then they assert main's order with spec rows in place of the 
   or whose row says `refused_it` on a slot-already-used answer.
 - Slot-already-used: every signature as a full pair through the stateful path of each interface it
   lists is never refused it; a 2xx body with it goes back as the node sent it, with no
-  `Lava-Write-Outcome` (JSON-RPC and Cosmos, Part IV decision 3), and on GraphQL after Sui's write
+  `Router-Write-Outcome` (JSON-RPC and Cosmos, Part IV decision 3), and on GraphQL after Sui's write
   rows ship gets the router's unknown reply; under a 5xx it is unknown from day one; the same pair
   on a read keeps its verdict; every fixture with `CHAIN_NONCE_TOO_LOW`, `CHAIN_INVALID_SEQUENCE`
   or `CHAIN_STARKNET_INVALID_NONCE` matches a signature; mixed with rate-limit answers, or matching
