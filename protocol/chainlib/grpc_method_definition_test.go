@@ -136,7 +136,8 @@ func TestGrpcChainProxy_ResolveMethod_FallsBackToAnotherProvidersDefinition(t *t
 
 // With no definition from anyone, a check is inconclusive only when the node's lookup could not run
 // (MAG-5134): a node that serves no reflection, a lookup that failed, or a descriptor set without the
-// method, which is the url's config and not the node's answer. Verification gets ErrNoMethodDescriptor, which it reads as a check it could not run rather
+// method, which is the url's config and not the node's answer. A lookup the node refused for rate
+// is a rate limit, which admission reads as one: it keeps what the last pass knew of the url. Verification gets ErrNoMethodDescriptor, which it reads as a check it could not run rather
 // than one the node failed, and holds the url. A node whose reflection answered that it does not
 // describe the method fails the check, as a node of another chain does, and is refused.
 func TestGrpcChainProxy_ResolveMethod_NoneAnywhereIsInconclusiveOnlyWhenTheLookupCouldNotRun(t *testing.T) {
@@ -151,11 +152,21 @@ func TestGrpcChainProxy_ResolveMethod_NoneAnywhereIsInconclusiveOnlyWhenTheLooku
 		descriptorSource string
 		path             string
 		inconclusive     bool
+		rateLimited      bool
 	}{
 		{name: "no reflection served", node: func(t *testing.T) grpcurl.DescriptorSource { return reflectingNodeSource(t, false) }, path: "bank.Query/Params", inconclusive: true},
 		{name: "reflection unavailable", node: func(t *testing.T) grpcurl.DescriptorSource {
 			return failingSource{DescriptorSource: emptySource(t), err: status.Error(codes.Unavailable, "reflection is down")}
 		}, path: "bank.Query/Params", inconclusive: true},
+		{name: "resource exhausted, not for rate (an oversized reply)", node: func(t *testing.T) grpcurl.DescriptorSource {
+			return failingSource{DescriptorSource: emptySource(t), err: status.Error(codes.ResourceExhausted, "grpc: received message larger than max (5000000 vs. 4194304)")}
+		}, path: "bank.Query/Params", inconclusive: true},
+		{name: "reflection rate limited", node: func(t *testing.T) grpcurl.DescriptorSource {
+			return failingSource{DescriptorSource: emptySource(t), err: status.Error(codes.ResourceExhausted, "reflection is rate limited")}
+		}, path: "bank.Query/Params", rateLimited: true},
+		{name: "a gateway's 429 inside UNAVAILABLE", node: func(t *testing.T) grpcurl.DescriptorSource {
+			return failingSource{DescriptorSource: emptySource(t), err: status.Error(codes.Unavailable, "unexpected HTTP status code received from server: 429 (Too Many Requests)")}
+		}, path: "bank.Query/Params", rateLimited: true},
 		{name: "descriptor set without the service", node: emptySource, descriptorSource: common.GrpcDescriptorSourceFile, path: "bank.Query/Params", inconclusive: true},
 		{name: "descriptor set with the service, without the method", node: bank, descriptorSource: common.GrpcDescriptorSourceFile, path: "bank.Query/Missing", inconclusive: true},
 		{name: "reflection without the service", node: func(t *testing.T) grpcurl.DescriptorSource { return reflectingNodeSource(t, true) }, path: "bank.Query/Params"},
@@ -167,6 +178,15 @@ func TestGrpcChainProxy_ResolveMethod_NoneAnywhereIsInconclusiveOnlyWhenTheLooku
 			cp.NodeUrl.GrpcConfig.DescriptorSource = tc.descriptorSource
 			_, _, err := cp.resolveMethod(context.Background(), tc.node(t), tc.path)
 			require.Error(t, err)
+			if tc.rateLimited {
+				// A rate limit decides nothing either way: admission keeps what the last pass knew
+				// of the url, as for any rate-limited check, and does not hold it.
+				require.True(t, IsRateLimitFailure(err), "read as a rate limit: %v", err)
+				require.False(t, noMethodDefinition(err), "not a check that could not run")
+				require.True(t, stopValidateRetries(err), "asking again in the same pass only adds load")
+				return
+			}
+			require.False(t, IsRateLimitFailure(err), "not a rate limit: %v", err)
 			if tc.inconclusive {
 				require.ErrorIs(t, err, routersession.ErrNoMethodDescriptor)
 				require.True(t, noMethodDefinition(err), "a check it could not run")

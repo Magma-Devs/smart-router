@@ -249,9 +249,9 @@ var heldCheckMarker = []byte{0x08, 0x2a}
 // startChainNode starts a node of heldSpecFile's chain, dialed as a grpc:// url. Every method of the
 // chain answers with an empty reply, and clientCalls counts the requests whose body is
 // heldCheckMarker. With describesOtherServices false the node serves no reflection, so it gives no
-// definition of anything. With it true its reflection describes reflectedFile's services, and
-// refuses for rate (RESOURCE_EXHAUSTED) a lookup of the chain's block service, so the check that
-// calls it cannot run while the node's other services are described.
+// definition of anything. With it true its reflection describes reflectedFile's services, and fails
+// a lookup of the chain's block service (UNAVAILABLE), so the check that calls it cannot run while
+// the node's other services are described.
 func startChainNode(t *testing.T, describesOtherServices bool) (nodeURL common.NodeUrl, clientCalls *atomic.Int32) {
 	t.Helper()
 	clientCalls = &atomic.Int32{}
@@ -274,7 +274,7 @@ func startChainNode(t *testing.T, describesOtherServices bool) (nodeURL common.N
 			if info.FullMethod != reflectionv1.ServerReflection_ServerReflectionInfo_FullMethodName {
 				return next(srv, ss)
 			}
-			return next(srv, blockServiceLookupThrottled{ServerStream: ss})
+			return next(srv, blockServiceLookupUnavailable{ServerStream: ss})
 		}))
 	}
 	server := grpc.NewServer(options...)
@@ -301,16 +301,16 @@ func startChainNode(t *testing.T, describesOtherServices bool) (nodeURL common.N
 	return common.NodeUrl{Url: "grpc://" + listener.Addr().String(), GrpcConfig: common.GrpcConfig{AllowInsecure: true}}, clientCalls
 }
 
-// blockServiceLookupThrottled is a reflection stream that ends with RESOURCE_EXHAUSTED when it is
-// asked for the chain's block service.
-type blockServiceLookupThrottled struct{ grpc.ServerStream }
+// blockServiceLookupUnavailable is a reflection stream that ends with UNAVAILABLE when it is asked
+// for the chain's block service. (A lookup refused for rate is a rate limit, which holds nothing.)
+type blockServiceLookupUnavailable struct{ grpc.ServerStream }
 
-func (s blockServiceLookupThrottled) RecvMsg(m any) error {
+func (s blockServiceLookupUnavailable) RecvMsg(m any) error {
 	if err := s.ServerStream.RecvMsg(m); err != nil {
 		return err
 	}
 	if request, isRequest := m.(*reflectionv1.ServerReflectionRequest); isRequest && request.GetFileContainingSymbol() == "routertest.v1.BlockService" {
-		return status.Error(codes.ResourceExhausted, "reflection is rate limited")
+		return status.Error(codes.Unavailable, "reflection is down")
 	}
 	return nil
 }

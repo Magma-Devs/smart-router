@@ -998,10 +998,12 @@ func newGrpcChainProxy(ctx context.Context, averageBlockTime time.Duration, pars
 // that accepts the reflection stream and never answers otherwise held the whole verification
 // attempt. When the node gives none, the one another provider gave is used, read through its own
 // files: the check then runs, and the node's answer decides it. With none from anyone:
+//   - a lookup the node refused for rate is a rate limit (rateLimitedLookup): admission keeps what
+//     the last pass knew of the url, as for any rate-limited check, and does not hold it;
 //   - a node whose reflection is its whole descriptor source, and answered that it does not
 //     describe the method, fails the check, as a node of another chain does;
 //   - any other lookup that could not run (a node that serves no reflection, a timeout, an
-//     unreachable node, a rate limit, a descriptor set that lacks the method) wraps
+//     unreachable node, a descriptor set that lacks the method) wraps
 //     routersession.ErrNoMethodDescriptor, which verification reads as a check it could not run,
 //     not one the node failed.
 //
@@ -1023,11 +1025,32 @@ func (cp *GrpcChainProxy) resolveMethod(ctx context.Context, descriptorSource gr
 			return shared, sharedSource, nil
 		}
 	}
+	if limited, ok := rateLimitedLookup(err); ok {
+		return nil, nil, limited
+	}
 	if cp.NodeUrl.GrpcConfig.GetDescriptorSource() == common.GrpcDescriptorSourceReflection &&
 		(errors.Is(err, errMethodNotDescribed) || routersession.NodeSaysNotDescribed(err)) {
 		return nil, nil, err
 	}
 	return nil, nil, fmt.Errorf("%w: %w", routersession.ErrNoMethodDescriptor, err)
+}
+
+// rateLimitedLookup reports whether a definition lookup failed because the node refused it for
+// rate, read the way a relay's refusal is (common.RateLimitFromGRPC: a rate-limit text in the
+// status message; the lookup's trailer is not at hand), and returns it typed as a rate limit
+// (common.RateLimited), which admission reads as one (IsRateLimitFailure).
+func rateLimitedLookup(err error) (error, bool) {
+	if IsRateLimitFailure(err) {
+		return err, true
+	}
+	st, isStatus := status.FromError(err)
+	if !isStatus {
+		return nil, false
+	}
+	if wait, limited := common.RateLimitFromGRPC(uint32(st.Code()), st.Message(), nil); limited {
+		return common.RateLimited(err, wait), true
+	}
+	return nil, false
 }
 
 // errMethodNotDescribed marks a definition lookup the node's descriptor source answered without the
