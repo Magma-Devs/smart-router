@@ -96,9 +96,9 @@ type connPool[C pooledConn] struct {
 	maxConnections int
 	perConn        int // target slots per connection
 
-	// exclusive gives each slot a connection of its own (pickFreeConnectionLocked), for an
-	// upstream whose pushes do not say which subscription they belong to. Set when the pool is
-	// made, before its first take.
+	// exclusive gives each slot a connection of its own (pickFreeConnectionLocked), and closes it
+	// when the slot is released (retire), for an upstream whose pushes do not say which
+	// subscription they belong to. Set when the pool is made, before its first take.
 	exclusive bool
 }
 
@@ -236,9 +236,10 @@ func (p *connPool[C]) pickConnectionLocked(ctx context.Context) (C, error) {
 }
 
 // pickFreeConnectionLocked is pickConnectionLocked for an exclusive pool: a healthy connection
-// that carries no slot, or a new one while the pool holds fewer than maxConnections. It never puts
-// a second slot on a connection, where the shared pick falls back to the least loaded one, so a
-// pool whose every connection is taken refuses the slot. Caller holds p.lock.
+// that carries no slot yet (one a reconnect dialed), or a new one while the pool holds fewer than
+// maxConnections. A connection whose slot was released is not among them: release closed it. It
+// never puts a second slot on a connection, where the shared pick falls back to the least loaded
+// one, so a pool whose every connection is taken refuses the slot. Caller holds p.lock.
 func (p *connPool[C]) pickFreeConnectionLocked(ctx context.Context) (C, error) {
 	for _, conn := range p.connections {
 		if conn.IsHealthy() && conn.slots() == 0 {
@@ -307,8 +308,34 @@ func (p *connPool[C]) release(conn C) {
 	conn.addSlots(-1)
 	p.slotsHeld.Add(-1)
 
+	if p.exclusive {
+		p.retire(conn)
+		return
+	}
+
 	// Consider scaling down if we have excess connections with no slots
 	p.maybeScaleDown()
+}
+
+// retire takes conn out of an exclusive pool and closes it, once its one slot is released. Nothing
+// in a push on it says which subscription it is for, so a connection handed to the next
+// subscription delivers whatever the node still sends on it for the last one: a stream the node
+// went on with after it refused the unsubscribe or never answered it, or frames it queued before
+// it applied one. Closing the socket ends every subscription the node held on it. The next slot
+// dials a connection of its own (pickFreeConnectionLocked), the pool's first one included.
+func (p *connPool[C]) retire(conn C) {
+	p.lock.Lock()
+	kept := make([]C, 0, len(p.connections))
+	for _, held := range p.connections {
+		if held != conn {
+			kept = append(kept, held)
+		}
+	}
+	p.connections = kept
+	p.lock.Unlock()
+
+	// Closed off the lock, as maybeScaleDown closes: closing a socket waits on it.
+	go closeConns([]C{conn})
 }
 
 // maybeScaleDown removes empty connections if we have more than minConnections.

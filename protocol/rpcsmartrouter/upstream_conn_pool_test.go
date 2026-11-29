@@ -192,9 +192,12 @@ func TestConnPool_ADepartedEndpointKeepsTheConnectionARestoreReopened(t *testing
 	require.Eventually(t, restored.closed.Load, time.Second, time.Millisecond)
 }
 
-// An exclusive pool gives each slot a connection of its own: it reuses a connection only once its
-// slot is released, opens a new one otherwise, and refuses a slot once every connection it may open
-// carries one, where the shared pick doubles up on the least loaded.
+// An exclusive pool gives each slot a connection of its own: it opens a new one for each slot, and
+// refuses a slot once every connection it may open carries one, where the shared pick doubles up on
+// the least loaded. A connection whose slot is released is closed and leaves the pool rather than
+// carrying the next slot: nothing in a push says which subscription it is for, so whatever the node
+// still sent on it for the last one would reach the next. The next slot dials a connection of its
+// own.
 func TestConnPool_AnExclusivePoolNeverPutsTwoSlotsOnAConnection(t *testing.T) {
 	var dials atomic.Int32
 	pool := newConnPool(poolVocabulary{name: "test", slotAttr: "existingSlots"}, "ws://upstream.test",
@@ -218,8 +221,11 @@ func TestConnPool_AnExclusivePoolNeverPutsTwoSlotsOnAConnection(t *testing.T) {
 	require.EqualValues(t, 2, dials.Load())
 
 	pool.release(first)
+	require.Eventually(t, first.closed.Load, time.Second, time.Millisecond, "a connection whose slot was released is closed")
+	require.Equal(t, 1, pool.ConnectionCount(), "and leaves the pool")
 	third, err := pool.take(ctx, true)
 	require.NoError(t, err)
-	require.Same(t, first, third, "a connection whose slot was released is free again")
-	require.EqualValues(t, 2, dials.Load())
+	require.NotSame(t, first, third, "the next slot does not inherit it")
+	require.EqualValues(t, 3, dials.Load(), "it dials a connection of its own")
+	require.EqualValues(t, 1, third.slots())
 }

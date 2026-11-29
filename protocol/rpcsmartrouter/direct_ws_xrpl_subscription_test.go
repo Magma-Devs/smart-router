@@ -473,9 +473,11 @@ func TestXRPLSubscription_ANodesRefusalIsReadByItsName(t *testing.T) {
 	}
 }
 
-// An XRP Ledger subscription is named by one params object. Anything else would subscribe the node
-// to nothing, so the router refuses it without asking the node, or opening a connection to it, and
-// books nothing.
+// An XRP Ledger subscription is named by one params object, which names a stream, an account or a
+// book to follow. Anything else would subscribe the node to nothing, so the router refuses it
+// without asking the node, or opening a connection to it, and books nothing. An object that names
+// nothing took a connection of its own for a subscription to nothing, and ten of them filled the
+// url's pool.
 func TestXRPLSubscription_ParamsThatNameNothingAreNotSent(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -484,6 +486,9 @@ func TestXRPLSubscription_ParamsThatNameNothingAreNotSent(t *testing.T) {
 		{name: "a stream name alone", params: []interface{}{"ledger"}},
 		{name: "no params", params: nil},
 		{name: "an object, not a list of one", params: map[string]interface{}{"streams": []interface{}{"ledger"}}},
+		{name: "an object that names nothing to follow", params: []interface{}{map[string]interface{}{"n": 0}}},
+		{name: "empty lists", params: []interface{}{map[string]interface{}{"streams": []interface{}{}, "accounts": []interface{}{}}}},
+		{name: "a webhook url alone", params: []interface{}{map[string]interface{}{"url": "http://hook.example"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			withFreshRelayHoldoff(t)
@@ -504,9 +509,10 @@ func TestXRPLSubscription_ParamsThatNameNothingAreNotSent(t *testing.T) {
 
 // Each XRPL subscription takes a connection of its own, so a url serves as many at once as its pool
 // may open connections. The next is refused by the router itself, without asking the node, and is
-// not booked; the refusal names no node.
+// not booked; the refusal names no node. The url is held off for subscriptions, so selection places
+// the next ones on a url with room while one is left.
 func TestXRPLSubscription_EveryConnectionTakenRefusesWithoutBooking(t *testing.T) {
-	withFreshRelayHoldoff(t)
+	registry := withFreshRelayHoldoff(t)
 	node := newRippledNode(t)
 	opt := &tallyOptimizer{}
 	config := DefaultWebsocketConfig()
@@ -522,6 +528,7 @@ func TestXRPLSubscription_EveryConnectionTakenRefusesWithoutBooking(t *testing.T
 	require.Len(t, node.requestsFor("subscribe"), 1)
 	_, failed := opt.tally()
 	require.Empty(t, failed)
+	require.True(t, registry.HeldOff(node.URL(), node.URL()), "the full url is held off for subscriptions")
 }
 
 // A node restart ends the socket; the router opens the subscription again the same way, on a new

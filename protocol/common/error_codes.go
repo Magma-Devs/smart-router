@@ -442,6 +442,17 @@ var (
 		Description: "HTTP 5xx from provider that no status row names (REST)", Retryable: true,
 		MayHaveReachedNode: true,
 	})
+	// NODE_SUBSCRIPTION_LIMIT (MAG-5830): a node turning down one more subscription for the
+	// connection that asked, because that connection already holds as many as the node allows one
+	// client (CometBFT's max_subscriptions_per_client), or already holds this very one ("already
+	// subscribed"). Neither is the endpoint failing: the node answered truthfully about what it
+	// allows one connection, which the router's own pooling of many clients' subscriptions on one
+	// upstream connection reaches. It is no rate limit either, so the url is not held off.
+	RouterErrorNodeSubscriptionLimit = registerError(&RouterError{
+		Code: 2023, Name: "NODE_SUBSCRIPTION_LIMIT", Category: CategoryExternal,
+		SubCategory: SubCategoryNodeCapability,
+		Description: "Node holds as many subscriptions for this connection as it allows, or already holds this one (CometBFT max_subscriptions_per_client, already subscribed)", Retryable: true,
+	})
 
 	// Bitcoin/UTXO node errors (2100-2149)
 	// Source: Bitcoin Core src/rpc/protocol.h

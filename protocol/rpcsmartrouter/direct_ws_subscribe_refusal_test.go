@@ -23,6 +23,12 @@ func refusedSubscribe(code int, message string) error {
 	return fmt.Errorf("upstream rejected subscribe: %w", &rpcclient.JsonError{Code: code, Message: message})
 }
 
+// cometBFTRefusal is a CometBFT node's refusal of a subscribe: -32603 "Internal error", with the
+// reason in data.
+func cometBFTRefusal(reason string) error {
+	return fmt.Errorf("upstream rejected subscribe: %w", &rpcclient.JsonError{Code: -32603, Message: "Internal error", Data: reason})
+}
+
 func TestWSNoteSubscribeFailure_ANodesRefusalIsReadByTheRegistry(t *testing.T) {
 	const url = "wss://node.example/ws"
 	for _, tc := range []struct {
@@ -37,17 +43,25 @@ func TestWSNoteSubscribeFailure_ANodesRefusalIsReadByTheRegistry(t *testing.T) {
 		{name: "a node without subscriptions", err: refusedSubscribe(-32601, "notifications not supported")},
 		{name: "a rate limit", err: refusedSubscribe(-32000, "rate limit exceeded"), heldOff: true},
 		{name: "the node's own internal error", err: refusedSubscribe(-32603, "Internal error"), scored: true},
-		// The data of a -32603 names the cause, and decides the verdict: read alone, the message
-		// is the node's internal error.
-		{name: "an internal error whose data names a block the node does not have yet", err: fmt.Errorf("upstream rejected subscribe: %w", &rpcclient.JsonError{
-			Code: -32603, Message: "Internal error", Data: "height 50 must be less than or equal to the current blockchain height 40",
-		})},
+		// The data of a CometBFT -32603 names the cause, and decides the verdict: read alone, the
+		// message is the node's internal error.
+		{name: "an internal error whose data names a block the node does not have yet", chainID: "TENDERMINT", err: cometBFTRefusal("height 50 must be less than or equal to the current blockchain height 40")},
+		// CometBFT's refusals of a subscribe (MAG-5830). The connection holds as many subscriptions
+		// as the node allows one client, which the router's pooling reaches, or holds this one
+		// already: neither scored nor held off. The node serves as many subscribing clients as it
+		// allows: held off, as a busy endpoint is, and not scored.
+		{name: "CometBFT: the connection holds as many subscriptions as a client may", chainID: "TENDERMINT", err: cometBFTRefusal("max_subscriptions_per_client 5 reached")},
+		{name: "CometBFT: the connection already holds this subscription", chainID: "TENDERMINT", err: cometBFTRefusal("already subscribed")},
+		{name: "CometBFT: the node serves as many subscribing clients as it may", chainID: "TENDERMINT", err: cometBFTRefusal("max_subscription_clients 100 reached"), heldOff: true},
+		{name: "CometBFT: the same refusal on an IBC chain", chainID: "IBC", err: cometBFTRefusal("max_subscriptions_per_client 5 reached")},
 		// The chain's family decides: an XRP Ledger node's names mean nothing to another chain's rows.
 		{name: "an XRP Ledger node too busy", chainID: "XRP", err: refusedSubscribe(0, "tooBusy: The server is too busy to help you now."), heldOff: true},
 		{name: "an XRP Ledger node's own internal error", chainID: "XRP", err: refusedSubscribe(0, "internal: Internal error."), scored: true},
 		{name: "an XRP Ledger subscribe the router could not build", chainID: "XRP", err: fmt.Errorf("failed to create upstream subscription: %w", errSubscribeNotSent)},
 		{name: "a subscribe rpcclient could not build", err: fmt.Errorf("upstream subscribe failed: %w", fmt.Errorf("built nothing: %w", rpcclient.ErrRequestNotSent))},
-		{name: "every connection of the url taken", chainID: "XRP", err: fmt.Errorf("failed to get WebSocket connection: %w", ErrNoFreeUpstreamConnection)},
+		// The router refused the slot itself, so the node is not scored; the url is held off for
+		// subscriptions, so selection places the next ones on a url with room.
+		{name: "every connection of the url taken", chainID: "XRP", err: fmt.Errorf("failed to get WebSocket connection: %w", ErrNoFreeUpstreamConnection), heldOff: true},
 		{name: "no answer: the connection failed", err: errors.New("connection refused"), scored: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -57,7 +71,11 @@ func TestWSNoteSubscribeFailure_ANodesRefusalIsReadByTheRegistry(t *testing.T) {
 			if chainID == "" {
 				chainID = "ETH1"
 			}
-			dwsm := &DirectWSSubscriptionManager{chainID: chainID, apiInterface: "jsonrpc", subscriptionEndpoints: subscriptionEndpoints{optimizer: opt}}
+			apiInterface := "jsonrpc"
+			if common.GetChainFamilyOrDefault(chainID) == common.ChainFamilyCosmosSDK {
+				apiInterface = "tendermintrpc"
+			}
+			dwsm := &DirectWSSubscriptionManager{chainID: chainID, apiInterface: apiInterface, subscriptionEndpoints: subscriptionEndpoints{optimizer: opt}}
 
 			dwsm.noteSubscribeFailure(url, tc.err)
 
