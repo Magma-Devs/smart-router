@@ -9,8 +9,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/goccy/go-json"
@@ -61,27 +59,6 @@ type GrpcChainParser struct {
 	// (MAG-5134), shared by every gRPC connection and stream pool of the chain and by
 	// verification. A clone for validation keeps the same store.
 	descriptors *routersession.ChainDescriptors
-
-	// onUnreadBlock, when set, is told why a client request's block could not be read for
-	// want of a method definition (MAG-4563).
-	onUnreadBlock atomic.Pointer[func(reason string)]
-}
-
-// SetUnreadBlockObserver sets the function told, once per client request, why its block could
-// not be read for want of a method definition (dyncodec.UnreadBlockReason).
-func (apip *GrpcChainParser) SetUnreadBlockObserver(observe func(reason string)) {
-	apip.onUnreadBlock.Store(&observe)
-}
-
-// unreadBlockOnce returns the observer for one request, called at most once however many times
-// the request's block is parsed, or nil when none is set.
-func (apip *GrpcChainParser) unreadBlockOnce() func(string) {
-	observe := apip.onUnreadBlock.Load()
-	if observe == nil || *observe == nil {
-		return nil
-	}
-	var once sync.Once
-	return func(reason string) { once.Do(func() { (*observe)(reason) }) }
 }
 
 // GrpcChainDescriptors returns the chain's shared method definitions when parser is a gRPC
@@ -324,12 +301,11 @@ func (apip *GrpcChainParser) ParseMsg(url string, data []byte, connectionType st
 
 	// Construct grpcMessage
 	grpcMessage := rpcInterfaceMessages.GrpcMessage{
-		Msg:           data,
-		Path:          url,
-		Codec:         apip.codec,
-		Registry:      apip.registry,
-		BaseMessage:   chainproxy.BaseMessage{Headers: metadata, LatestBlockHeaderSetter: settingHeaderDirective},
-		OnUnreadBlock: apip.unreadBlockOnce(),
+		Msg:         data,
+		Path:        url,
+		Codec:       apip.codec,
+		Registry:    apip.registry,
+		BaseMessage: chainproxy.BaseMessage{Headers: metadata, LatestBlockHeaderSetter: settingHeaderDirective},
 	}
 	// The chain's list reads the replies to its write (MAG-5186): what a Sui status means is Sui's to say.
 	grpcMessage.SetChainFamily(apip.chainFamily())

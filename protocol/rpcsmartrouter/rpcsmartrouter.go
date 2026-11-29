@@ -2700,13 +2700,6 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 		return err
 	}
 	chainID := rpcEndpoint.ChainID
-	// A client gRPC request whose block the parser could not read for want of a method
-	// definition is counted per chain, with the reason (MAG-4563).
-	if grpcParser, ok := chainParser.(*chainlib.GrpcChainParser); ok {
-		grpcParser.SetUnreadBlockObserver(func(reason string) {
-			smartRouterMetricsManager.RecordGRPCRequestBlockUnread(rpcEndpoint.ChainID, rpcEndpoint.ApiInterface, reason)
-		})
-	}
 	// The chain's gRPC method definitions, from any of its providers (MAG-5134): nil on other
 	// interfaces.
 	chainDescriptors := chainlib.GrpcChainDescriptors(chainParser)
@@ -2990,16 +2983,11 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 				// runs the check moves the admission, and the rebuilt endpoint is not held.
 				held := admission.HoldsURL(url)
 				// A gRPC connection reads the method definitions the chain's other providers
-				// gave when its own node gives none (MAG-5134), and its reflection work is
-				// counted as the router's own (MAG-4563). Only an admitted url's connection adds
-				// its node's definitions for the others: a held url's node is not settled on.
-				// Both are set before the prewarm below runs its first lookup.
+				// gave when its own node gives none (MAG-5134). Only an admitted url's connection
+				// adds its node's definitions for the others: a held url's node is not settled on.
+				// Set before the prewarm below runs its first lookup.
 				if grpcConn, ok := directConn.(*routersession.GRPCDirectRPCConnection); ok {
 					grpcConn.SetChainDescriptors(chainDescriptors, !held)
-					endpointURL := url.Url
-					grpcConn.SetReflectionObserver(func(err error) {
-						smartRouterMetricsManager.RecordInternalOperation(rpcEndpoint.ChainID, rpcEndpoint.ApiInterface, endpointURL, metrics.InternalOperationReflection, err)
-					})
 				}
 
 				// rippled's WebSocket API ignores a nested "params"; it reads a request's
@@ -3376,11 +3364,8 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 			optimizer, // Pass optimizer for endpoint selection (same as WS manager)
 			nil,       // Use default GRPCStreamingConfig
 		)
-		// Its pools share the chain's method definitions (MAG-5134) and count their lookups as
-		// the router's own (MAG-4563).
-		grpcSubManager.SetChainDescriptors(chainDescriptors, func(endpointURL string, err error) {
-			smartRouterMetricsManager.RecordInternalOperation(rpcEndpoint.ChainID, rpcEndpoint.ApiInterface, endpointURL, metrics.InternalOperationReflection, err)
-		})
+		// Its pools read the chain's method definitions (MAG-5134).
+		grpcSubManager.SetChainDescriptors(chainDescriptors)
 		// Start background cleanup goroutine
 		grpcSubManager.SetEndpointNames(providerNamesByURL(relevantStaticProviderList, relevantBackupProviderList))
 		grpcSubManager.SetURLLendRank(sessionManager.URLLendRank)

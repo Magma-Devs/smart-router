@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -29,21 +30,59 @@ const healthCheckPath = "grpc.health.v1.Health/Check"
 // is a node that answers its methods but gives the router no definition of them.
 func startHealthNode(t *testing.T, withReflection bool) *bufconn.Listener {
 	t.Helper()
+	lis, _ := startCountingHealthNode(t, withReflection)
+	return lis
+}
+
+// startCountingHealthNode is startHealthNode, counting the reflection streams the node is asked to
+// open. A lookup of the router's resolver opens at least one (grpcreflect's client tries v1, then
+// v1alpha, against a node that serves neither), as the warm-up sweep does.
+func startCountingHealthNode(t *testing.T, withReflection bool) (*bufconn.Listener, *atomic.Int32) {
+	t.Helper()
+	streams := &atomic.Int32{}
+	isReflection := func(method string) bool { return strings.Contains(method, "ServerReflectionInfo") }
 	lis := bufconn.Listen(1 << 20)
-	srv := grpc.NewServer()
+	srv := grpc.NewServer(
+		grpc.StreamInterceptor(func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+			if isReflection(info.FullMethod) {
+				streams.Add(1)
+			}
+			return handler(srv, ss)
+		}),
+		// Without reflection registered, its streams reach the unknown-service handler.
+		grpc.UnknownServiceHandler(func(_ any, stream grpc.ServerStream) error {
+			if method, _ := grpc.MethodFromServerStream(stream); isReflection(method) {
+				streams.Add(1)
+			}
+			return status.Error(codes.Unimplemented, "unknown service")
+		}),
+	)
 	healthpb.RegisterHealthServer(srv, health.NewServer())
 	if withReflection {
 		reflection.Register(srv)
 	}
 	go func() { _ = srv.Serve(lis) }()
 	t.Cleanup(srv.Stop)
-	return lis
+	return lis, streams
 }
 
-// lookupCounter counts the lookups a connection runs, through its reflection observer.
-type lookupCounter struct{ n atomic.Int32 }
-
-func (c *lookupCounter) observe(error) { c.n.Add(1) }
+// settledStreams waits until streams has not moved for a moment, so the reflection a connection's
+// first use starts in the background (the warm-up sweep) is not counted as a request's lookup.
+func settledStreams(t *testing.T, streams *atomic.Int32) int32 {
+	t.Helper()
+	last, since := streams.Load(), time.Now()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+		if now := streams.Load(); now != last {
+			last, since = now, time.Now()
+		} else if time.Since(since) >= 200*time.Millisecond {
+			return last
+		}
+	}
+	t.Fatal("the node's reflection streams did not settle")
+	return 0
+}
 
 func resolve(t *testing.T, g *GRPCDirectRPCConnection) (*desc.MethodDescriptor, error) {
 	t.Helper()
@@ -91,14 +130,13 @@ func TestChainDescriptors_OwnDefinitionComesFirst(t *testing.T) {
 	shared, err := resolve(t, first)
 	require.NoError(t, err)
 
-	second := directConnOver(t, startHealthNode(t, true))
+	secondNode, streams := startCountingHealthNode(t, true)
+	second := directConnOver(t, secondNode)
 	second.SetChainDescriptors(chain, true)
-	lookups := &lookupCounter{}
-	second.SetReflectionObserver(lookups.observe)
 
 	own, err := resolve(t, second)
 	require.NoError(t, err)
-	require.EqualValues(t, 1, lookups.n.Load(), "the provider looked the method up on its own node")
+	require.Positive(t, streams.Load(), "the provider looked the method up on its own node")
 	require.NotSame(t, shared, own, "and used its own node's definition")
 }
 
@@ -166,26 +204,26 @@ func TestChainDescriptors_AClosedConnectionsDefinitionsAreForgotten(t *testing.T
 // A failed lookup is not run again for reflectionSnapshotRetry: a node that offers no lookup is
 // asked once per window, not on every request (MAG-5134). After the window it is asked again.
 func TestResolver_FailedLookupIsHeldOffThenRetried(t *testing.T) {
-	g := directConnOver(t, startHealthNode(t, false))
+	node, streams := startCountingHealthNode(t, false)
+	g := directConnOver(t, node)
 	now := time.Now()
 	g.resolver.now = func() time.Time { return now }
-	lookups := &lookupCounter{}
-	g.SetReflectionObserver(lookups.observe)
 
 	_, err := resolve(t, g)
 	require.ErrorIs(t, err, ErrNoMethodDescriptor)
-	require.EqualValues(t, 1, lookups.n.Load())
+	looked := settledStreams(t, streams)
+	require.Positive(t, looked)
 
 	for i := 0; i < 3; i++ {
 		_, err = resolve(t, g)
 		require.ErrorIs(t, err, ErrNoMethodDescriptor)
 	}
-	require.EqualValues(t, 1, lookups.n.Load(), "held off: no lookup within the window")
+	require.Equal(t, looked, settledStreams(t, streams), "held off: no lookup within the window")
 
 	now = now.Add(reflectionSnapshotRetry)
 	_, err = resolve(t, g)
 	require.ErrorIs(t, err, ErrNoMethodDescriptor)
-	require.EqualValues(t, 2, lookups.n.Load(), "looked up again once the window passed")
+	require.Greater(t, settledStreams(t, streams), looked, "looked up again once the window passed")
 }
 
 // A node that limits reflection and names its wait is asked again only after that wait, when it is
@@ -194,7 +232,9 @@ func TestResolver_FailedLookupIsHeldOffThenRetried(t *testing.T) {
 func TestResolver_RateLimitedLookupIsHeldOffForTheWaitItNamed(t *testing.T) {
 	const named = 2 * time.Minute
 	lis := bufconn.Listen(1 << 20)
+	streams := &atomic.Int32{}
 	srv := grpc.NewServer(grpc.UnknownServiceHandler(func(_ any, stream grpc.ServerStream) error {
+		streams.Add(1)
 		stream.SetTrailer(metadata.Pairs("grpc-retry-pushback-ms", strconv.FormatInt(named.Milliseconds(), 10)))
 		return status.Error(codes.ResourceExhausted, "reflection quota exhausted")
 	}))
@@ -204,21 +244,19 @@ func TestResolver_RateLimitedLookupIsHeldOffForTheWaitItNamed(t *testing.T) {
 	g := directConnOver(t, lis)
 	now := time.Now()
 	g.resolver.now = func() time.Time { return now }
-	lookups := &lookupCounter{}
-	g.SetReflectionObserver(lookups.observe)
 
 	_, err := resolve(t, g)
 	require.ErrorIs(t, err, ErrNoMethodDescriptor)
 	require.True(t, errors.Is(err, common.StatusCodeError429), "the refusal is typed as a rate limit")
-	require.EqualValues(t, 1, lookups.n.Load())
+	looked := settledStreams(t, streams)
 
 	now = now.Add(reflectionSnapshotRetry)
 	_, _ = resolve(t, g)
-	require.EqualValues(t, 1, lookups.n.Load(), "still within the wait the node named")
+	require.Equal(t, looked, settledStreams(t, streams), "still within the wait the node named")
 
 	now = now.Add(named)
 	_, _ = resolve(t, g)
-	require.EqualValues(t, 2, lookups.n.Load(), "asked again after the wait")
+	require.Greater(t, settledStreams(t, streams), looked, "asked again after the wait")
 }
 
 // The failure record starts over once full: a client can name any service, and each failed lookup
@@ -270,27 +308,4 @@ func TestChainDescriptors_ConcurrentUse(t *testing.T) {
 	require.False(t, ok, "a nil store shares nothing")
 	none.AddService(g.resolver, service)
 	none.Forget(g.resolver)
-}
-
-// The warm-up sweep, the snapshot it takes and each on-demand lookup are reported to the reflection
-// observer, which counts them as the router's own operations (MAG-4563).
-func TestReflectionObserver_SeesTheWarmUp(t *testing.T) {
-	g := directConnOver(t, startHealthNode(t, true))
-	var outcomes []error
-	var mu sync.Mutex
-	g.SetReflectionObserver(func(err error) {
-		mu.Lock()
-		defer mu.Unlock()
-		outcomes = append(outcomes, err)
-	})
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	require.NoError(t, g.Prewarm(ctx))
-
-	mu.Lock()
-	defer mu.Unlock()
-	require.NotEmpty(t, outcomes, "the sweep was observed")
-	for _, err := range outcomes {
-		require.NoError(t, err)
-	}
 }
