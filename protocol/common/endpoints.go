@@ -674,10 +674,15 @@ type RelayResult struct {
 	// opposed to answering truthfully about a request it cannot satisfy. This is what the
 	// endpoint-health counter reads; see RouterError.EndpointAtFault for why it is not Retryable.
 	IsNodeAtFault bool
-	// IsOwnVerdict — the sender filed this reply by its interface's own rows (a GraphQL read,
-	// MAG-5121): the flags above are that verdict, read from the body, so a status-only step must
-	// not decide the reply again by its status (sendRelayToDirectEndpoints).
+	// IsOwnVerdict — the sender filed this reply by rows that read its body: its interface's own
+	// rows (a GraphQL read, MAG-5121), or a chain's row that claims a REST 5xx no status row names
+	// (ChainClaimsServerErrorReply). The flags above are that verdict, so a status-only
+	// step must not decide the reply again by its status (sendRelayToDirectEndpoints).
 	IsOwnVerdict bool
+	// IsChainClaimedServerError — a chain's own row claimed this REST reply under a 5xx no status row
+	// names (ChainClaimsServerErrorReply). The session is then scored by the row's verdict,
+	// as the same answer inside a 2xx would be, not by the status (shouldFailSessionForResult).
+	IsChainClaimedServerError bool
 	// IsSlotAlreadyUsed — the reply says the write's nonce or sequence is already used, read by the
 	// slot-already-used signatures (IsSlotAlreadyUsed in slot_already_used.go; PRD §5.2, MAG-5593)
 	// beside the row above, not from it: this very transaction may be what used the slot, so the copy
@@ -701,6 +706,44 @@ type RelayResult struct {
 	// AttemptLatency is how long the upstream attempt behind this result took; zero when no
 	// upstream was asked (a cache hit, a result the router built itself).
 	AttemptLatency time.Duration
+	// ReplyCheck is the sender's record that it read Reply.Data for a node error and found none,
+	// so the results manager does not read a multi-megabyte reply a second time (MAG-5810). Set it
+	// with MarkReplyCheckedClean and read it with ReplyCheckedClean; a code path that copies a
+	// result field by field copies this one with the reply.
+	ReplyCheck CleanReplyCheck
+}
+
+// CleanReplyCheck names the reply a sender checked: the bytes by their address and length, and the
+// status code they were checked under. It holds for those exact bytes only, so a reply that is
+// replaced afterwards (a node error's reply is redacted, a cached reply gets its ids restored) is
+// checked again. The record compares where the bytes are, not what they hold, so it cannot see an
+// edit made in place: code that changes a reply's bytes assigns Reply.Data a new slice, as
+// utils.RedactSecretsBytes returns one, and never writes into the slice it was handed. The zero
+// value names no reply.
+type CleanReplyCheck struct {
+	first      *byte
+	length     int
+	statusCode int
+}
+
+// MarkReplyCheckedClean records that the request's CheckResponseError read this result's reply
+// under this result's status code and found no error. An empty reply is not recorded.
+func (rr *RelayResult) MarkReplyCheckedClean() {
+	if rr == nil || rr.Reply == nil || len(rr.Reply.Data) == 0 {
+		return
+	}
+	rr.ReplyCheck = CleanReplyCheck{first: &rr.Reply.Data[0], length: len(rr.Reply.Data), statusCode: rr.StatusCode}
+}
+
+// ReplyCheckedClean reports whether the reply and status code this result holds now are the ones
+// MarkReplyCheckedClean recorded.
+func (rr *RelayResult) ReplyCheckedClean() bool {
+	if rr == nil || rr.ReplyCheck.first == nil || rr.Reply == nil || len(rr.Reply.Data) == 0 {
+		return false
+	}
+	return &rr.Reply.Data[0] == rr.ReplyCheck.first &&
+		len(rr.Reply.Data) == rr.ReplyCheck.length &&
+		rr.StatusCode == rr.ReplyCheck.statusCode
 }
 
 // ApplyNodeErrorClassification stamps every registry-derived policy flag onto a node-error
