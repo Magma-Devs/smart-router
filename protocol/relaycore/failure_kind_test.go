@@ -12,9 +12,9 @@ import (
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 )
 
-// sendNodeReply records an upstream's reply that the router reads as a node error: its status and
+// sendNodeReplyWith records an upstream's reply that the router reads as a node error: its status and
 // body, with the flags the sender's classification set on it.
-func sendNodeReply(rp *RelayProcessor, provider string, delay time.Duration, status int, body string, flags func(*common.RelayResult)) {
+func sendNodeReplyWith(rp *RelayProcessor, provider string, delay time.Duration, status int, body string, flags func(*common.RelayResult)) {
 	time.Sleep(delay)
 	rp.GetUsedProviders().RemoveUsed(provider, routersession.NewRouterKey(nil), nil)
 	result := common.RelayResult{
@@ -49,7 +49,7 @@ func TestProcessingResult_A429BeatsA403(t *testing.T) {
 			refusalDelay, throttleDelay = throttleDelay, refusalDelay
 		}
 		rp, _, closer := newTwoProviderProcessor(t)
-		go sendNodeReply(rp, "provider@a", refusalDelay, http.StatusForbidden, `{"message":"key disabled"}`, nil)
+		go sendNodeReplyWith(rp, "provider@a", refusalDelay, http.StatusForbidden, `{"message":"key disabled"}`, nil)
 		go SendProtocolError(rp, "provider@b", throttleDelay, vendor429Err(`{"error":"quota"}`))
 		waitForBoth(t, rp)
 
@@ -66,7 +66,7 @@ func TestProcessingResult_A429BeatsA403(t *testing.T) {
 func TestProcessingResult_AProviderFaultBeatsARefusal(t *testing.T) {
 	rp, _, closer := newTwoProviderProcessor(t)
 	defer closer()
-	go sendNodeReply(rp, "provider@a", time.Millisecond, http.StatusForbidden, `{"message":"key disabled"}`, nil)
+	go sendNodeReplyWith(rp, "provider@a", time.Millisecond, http.StatusForbidden, `{"message":"key disabled"}`, nil)
 	go SendProtocolError(rp, "provider@b", 30*time.Millisecond, upstream503Err("node b down"))
 	waitForBoth(t, rp)
 
@@ -100,7 +100,7 @@ func TestProcessingResult_RanksNodeErrorsAndUpstreamStatusesTogether(t *testing.
 			defer closer()
 			// The upstream's status arrives first: arrival order must not decide.
 			go SendProtocolError(rp, "provider@b", time.Millisecond, c.upstream)
-			go sendNodeReply(rp, "provider@a", 30*time.Millisecond, c.nodeStatus, `{"message":"node a"}`, c.nodeFlags)
+			go sendNodeReplyWith(rp, "provider@a", 30*time.Millisecond, c.nodeStatus, `{"message":"node a"}`, c.nodeFlags)
 			waitForBoth(t, rp)
 
 			result, _ := rp.ProcessingResult()

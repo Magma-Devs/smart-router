@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,6 +22,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
+	specutils "github.com/magma-Devs/smart-router/utils/keeper"
 	"github.com/magma-Devs/smart-router/utils/rand"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -523,6 +525,110 @@ func TestRestListener_UndeclaredVerbIs501OnEveryHandler(t *testing.T) {
 			defer resp.Body.Close()
 			body, _ := io.ReadAll(resp.Body)
 			require.Equal(t, http.StatusNotImplemented, resp.StatusCode, "%s: %s", method, body)
+		})
+	}
+}
+
+// cosmosHubRESTParser is COSMOSHUB's REST parser from the bundled specs. Without listBroadcast, the
+// spec loses POST /cosmos/tx/v1beta1/txs, as THORCHAIN's lists no broadcast today (its REST POST
+// collection names decode, encode and simulate only), and the broadcast is relayed as an unlisted
+// read (defaultApiContainer).
+func cosmosHubRESTParser(t *testing.T, listBroadcast bool) ChainParser {
+	t.Helper()
+	spec, err := specutils.GetSpecFromLocalDirs([]string{"../../specs/"}, "COSMOSHUB")
+	require.NoError(t, err)
+	if !listBroadcast {
+		dropped := 0
+		for _, collection := range spec.ApiCollections {
+			if collection.CollectionData.ApiInterface != spectypes.APIInterfaceRest || collection.CollectionData.Type != http.MethodPost {
+				continue
+			}
+			collection.Apis = slices.DeleteFunc(collection.Apis, func(api *spectypes.Api) bool {
+				if api.Name == "/cosmos/tx/v1beta1/txs" {
+					dropped++
+					return true
+				}
+				return false
+			})
+		}
+		require.Equal(t, 1, dropped, "COSMOSHUB lists the broadcast once")
+	}
+	parser, err := NewChainParser(spectypes.APIInterfaceRest)
+	require.NoError(t, err)
+	parser.SetSpec(spec)
+	return parser
+}
+
+// A POST to Cosmos SDK's broadcast path is the broadcast, whose tx_response.code is the node's verdict
+// on the transaction, whether the spec lists it as a stateful write or not (MAG-5326). A GET of the
+// same path is the search by events, a read.
+func TestRestParseMsg_TheCosmosBroadcastPathIsABroadcast(t *testing.T) {
+	refusal := []byte(`{"tx_response":{"height":"0","txhash":"ABCDEF","codespace":"sdk","code":32,"raw_log":"account sequence mismatch"}}`)
+	listed, unlisted := cosmosHubRESTParser(t, true), cosmosHubRESTParser(t, false)
+	cases := []struct {
+		name          string
+		parser        ChainParser
+		method, path  string
+		wantBroadcast bool
+	}{
+		{"listed as a stateful write", listed, http.MethodPost, "/cosmos/tx/v1beta1/txs", true},
+		{"not listed", unlisted, http.MethodPost, "/cosmos/tx/v1beta1/txs", true},
+		{"not listed, with a trailing slash", unlisted, http.MethodPost, "/cosmos/tx/v1beta1/txs/", true},
+		{"not listed, with a query", unlisted, http.MethodPost, "/cosmos/tx/v1beta1/txs?x=1", true},
+		{"the search by events", unlisted, http.MethodGet, "/cosmos/tx/v1beta1/txs?events=tx.height%3D17", false},
+		{"another POST", unlisted, http.MethodPost, "/cosmos/tx/v1beta1/simulate", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			msg, err := tc.parser.ParseMsg(tc.path, []byte(`{"tx_bytes":"CpIB","mode":"BROADCAST_MODE_SYNC"}`), tc.method, nil, extensionslib.ExtensionInfo{})
+			require.NoError(t, err)
+			restMessage, ok := msg.GetRPCMessage().(*rpcInterfaceMessages.RestMessage)
+			require.True(t, ok)
+			require.Equal(t, tc.wantBroadcast, restMessage.Broadcast)
+			hasError, _ := msg.CheckResponseError(refusal, http.StatusOK)
+			require.Equal(t, tc.wantBroadcast, hasError, "a tx_response.code is the node's error on the broadcast only")
+		})
+	}
+	msg, err := unlisted.ParseMsg("/cosmos/tx/v1beta1/txs", nil, http.MethodPost, nil, extensionslib.ExtensionInfo{})
+	require.NoError(t, err)
+	require.True(t, strings.HasPrefix(msg.GetApi().Name, DefaultApiName), "the spec without the broadcast relays it as an unlisted read")
+}
+
+// A path with dot segments, plain or percent-encoded, is read as the path the sender asks the node
+// for once they are resolved (common.JoinURLPath): the same api, the same broadcast check, the same
+// requested block and the same message path as the resolved path. Before, the parser matched the
+// path as sent, so it could match another api than the one the node was asked for.
+func TestRestParseMsg_DotSegmentsAreReadAsTheNodeGetsThem(t *testing.T) {
+	parser := cosmosHubRESTParser(t, true)
+	body := []byte(`{"tx_bytes":"CpIB","mode":"BROADCAST_MODE_SYNC"}`)
+	for _, tc := range []struct {
+		name, method, path, resolved string
+	}{
+		{"a dot segment in a write", http.MethodPost, "/cosmos/tx/v1beta1/./txs", "/cosmos/tx/v1beta1/txs"},
+		{"a dot-dot segment in a write", http.MethodPost, "/x/../cosmos/tx/v1beta1/txs", "/cosmos/tx/v1beta1/txs"},
+		{"a percent-encoded dot segment in a write", http.MethodPost, "/cosmos/tx/v1beta1/%2e/txs", "/cosmos/tx/v1beta1/txs"},
+		{"a percent-encoded slash and dot-dot segment, with a query", http.MethodPost, "/cosmos/tx/v1beta1/simulate%2f%2E%2E/txs?x=1", "/cosmos/tx/v1beta1/txs?x=1"},
+		{"a dot-dot segment in a read with its block in the path", http.MethodGet, "/cosmos/base/tendermint/v1beta1/blocks/x/../244590", "/cosmos/base/tendermint/v1beta1/blocks/244590"},
+		{"a dot-dot segment that climbs to the root before more slashes", http.MethodPost, "/..///cosmos/tx/v1beta1/txs", "/cosmos/tx/v1beta1/txs"},
+		{"a percent-encoded one that does the same", http.MethodPost, "/x/%2E%2E///cosmos/tx/v1beta1/txs", "/cosmos/tx/v1beta1/txs"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want, err := parser.ParseMsg(tc.resolved, body, tc.method, nil, extensionslib.ExtensionInfo{})
+			require.NoError(t, err)
+			got, err := parser.ParseMsg(tc.path, body, tc.method, nil, extensionslib.ExtensionInfo{})
+			require.NoError(t, err)
+			require.False(t, strings.HasPrefix(want.GetApi().GetName(), DefaultApiName), "the resolved path is a spec api")
+			require.Equal(t, want.GetApi().GetName(), got.GetApi().GetName())
+			require.Equal(t, want.GetApi().Category.Stateful, got.GetApi().Category.Stateful)
+			wantBlock, _ := want.RequestedBlock()
+			gotBlock, _ := got.RequestedBlock()
+			require.Equal(t, wantBlock, gotBlock)
+			wantRest, ok := want.GetRPCMessage().(*rpcInterfaceMessages.RestMessage)
+			require.True(t, ok)
+			gotRest, ok := got.GetRPCMessage().(*rpcInterfaceMessages.RestMessage)
+			require.True(t, ok)
+			require.Equal(t, wantRest.Broadcast, gotRest.Broadcast)
+			require.Equal(t, wantRest.Path, gotRest.Path)
 		})
 	}
 }
