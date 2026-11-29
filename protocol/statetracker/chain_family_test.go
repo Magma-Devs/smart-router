@@ -86,6 +86,9 @@ func TestStaticSpecLoadRegistersAChainThatServesEVMJSONRPC(t *testing.T) {
 		{"NEWEVMRPC", common.ChainScope{Family: common.ChainFamilyUnknown, ServesEVMJSONRPC: true}},
 		{"EVMWRITESOFF", common.ChainScope{Family: common.ChainFamilyCosmosSDK, ServesEVMJSONRPC: false}},
 	} {
+		// The registry is the process's: forget what an earlier run of this test recorded (a spec with no
+		// collection serves nothing), so the load below is what makes the chain serve EVM JSON-RPC.
+		common.RegisterEVMJSONRPCChain(spectypes.Spec{Index: tc.chainID})
 		require.False(t, common.ChainScopeOf(tc.chainID).ServesEVMJSONRPC, "%s serves EVM JSON-RPC before its spec loads", tc.chainID)
 		chainParser, err := chainlib.NewChainParser(spectypes.APIInterfaceJsonRPC)
 		require.NoError(t, err)
