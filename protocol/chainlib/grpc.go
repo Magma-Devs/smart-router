@@ -721,18 +721,21 @@ func (apil *GrpcChainListener) makeStreamRelayCallback(subscriptionManager GRPCS
 		subscriptionFields := *metricsData
 		apil.logger.AddMetricForGrpc(metricsData, err, &metadataValues)
 		if err != nil {
-			apil.logger.LogRequestAndResponse("grpc stream in/out", true, method, relayBodyForLog(string(reqBody), debugRelays), "", err.Error(), connectionUniqueId, time.Since(startTime), err)
+			// The request log records the status the client is answered with, as the single-reply
+			// branches do; the manager's reason goes to the line below and to relay_end.
+			startStatus := grpcSubscriptionStartStatus(err)
+			apil.logger.LogRequestAndResponse("grpc stream in/out", true, method, relayBodyForLog(string(reqBody), debugRelays), "", status.Convert(startStatus).Message(), connectionUniqueId, time.Since(startTime), err)
 			utils.FormatError("failed to start gRPC subscription", err,
 				utils.LogAttr("GUID", ctx),
 				utils.LogAttr("_method", method),
 				utils.LogAttr("dappID", dappID),
 			)
-			// The client gets the router's own status, and the request id the reason is logged
-			// under, as for a subscription the router gives up (GRPCSubscriptionEndReporter).
+			// The client gets the router's own status, with the request id the reason is logged
+			// under in the router-guid trailer.
 			if trailerErr := grpc.SetTrailer(ctx, metadata.Pairs(common.GUID_HEADER_NAME, connectionUniqueId)); trailerErr != nil {
 				utils.FormatDebug("could not set the request id on a gRPC subscription that did not start", utils.LogAttr("error", trailerErr.Error()))
 			}
-			return nil, grpcSubscriptionStartStatus(err)
+			return nil, startStatus
 		}
 
 		// The manager closes the reply channel both when the upstream ends and when it
@@ -766,6 +769,7 @@ func (apil *GrpcChainListener) makeStreamRelayCallback(subscriptionManager GRPCS
 var (
 	errGRPCSubscriptionLimitReached        = status.Error(codes.ResourceExhausted, ErrSubscriptionLimitReached.Error())
 	errGRPCSubscriptionRequestNotValidJSON = status.Error(codes.InvalidArgument, ErrSubscriptionRequestNotValidJSON.Error())
+	errGRPCSubscriptionRequestNoDecode     = status.Error(codes.InvalidArgument, ErrSubscriptionRequestDoesNotDecode.Error())
 	errGRPCSubscriptionNotServerStreaming  = status.Error(codes.Unimplemented, ErrSubscriptionMethodNotServerStreaming.Error())
 	errGRPCSubscriptionNotStarted          = status.Error(codes.Unavailable, "subscription could not be started")
 )
@@ -774,9 +778,10 @@ var (
 // start its subscription:
 //   - RESOURCE_EXHAUSTED at a subscription limit;
 //   - INVALID_ARGUMENT for a request the method's input message does not read, with the sentence of
-//     the error the manager wrapped. A refusal the listeners answer a single-reply call with as a
-//     client error (refusedRequestMessage), such as a binary request that is not a protobuf
-//     message, gets the same answer here;
+//     the error the manager wrapped: JSON it does not read, or a binary request it does not decode.
+//     A refusal the listeners answer a single-reply call with as a client error
+//     (refusedRequestMessage), such as a pinned provider name the router does not have, gets the
+//     same answer here;
 //   - UNIMPLEMENTED for a method the node does not describe as server-streaming;
 //   - UNAVAILABLE otherwise, so the client resubscribes.
 //
@@ -788,6 +793,8 @@ func grpcSubscriptionStartStatus(err error) error {
 		return errGRPCSubscriptionLimitReached
 	case errors.Is(err, ErrSubscriptionRequestNotValidJSON):
 		return errGRPCSubscriptionRequestNotValidJSON
+	case errors.Is(err, ErrSubscriptionRequestDoesNotDecode):
+		return errGRPCSubscriptionRequestNoDecode
 	case errors.Is(err, ErrSubscriptionMethodNotServerStreaming):
 		return errGRPCSubscriptionNotServerStreaming
 	}

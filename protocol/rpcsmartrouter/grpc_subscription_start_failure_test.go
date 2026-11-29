@@ -190,9 +190,13 @@ func streamEnd(t *testing.T, stream grpc.ClientStream) error {
 }
 
 // A subscription request the method's input message does not read is the client's to fix. The
-// client gets INVALID_ARGUMENT with a fixed sentence, the one a single-reply call is refused with
-// for its message, and not UNAVAILABLE, which a client answers by resubscribing with the same
-// request. The router's log keeps the reason under the request id.
+// client gets INVALID_ARGUMENT with a fixed sentence, and not UNAVAILABLE, which a client answers
+// by resubscribing with the same request. For JSON it is the sentence a single-reply call is refused
+// with. A binary request is decoded with the method's definition before it is sent, which is
+// stricter than the listener's check of its wire format (a field sent with another wire type than
+// its type has passes that check), so its sentence says the input message does not decode it, not
+// that it is no protobuf message. The router's log keeps the reason under the request id, and the
+// request log records the sentence the client got.
 func TestGRPCSubscriptionStart_ARequestTheMethodCannotReadIsInvalidArgument(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -202,7 +206,7 @@ func TestGRPCSubscriptionStart_ARequestTheMethodCannotReadIsInvalidArgument(t *t
 	}{
 		{"a JSON value of the wrong type", []byte(`{"host":5}`), "the request message is not valid JSON for the method", "failed to parse JSON request"},
 		{"a JSON array", []byte(`["g"]`), "the request message is not valid JSON for the method", "failed to parse JSON request"},
-		{"binary bytes that are not the input message", []byte{0x08, 0x01}, "the request message is not a valid protobuf message", "failed to parse proto request"},
+		{"binary bytes the input message does not decode (a string field sent as a varint)", []byte{0x08, 0x01}, "the request message does not decode as the method's input message", "failed to parse proto request"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			utils.EnableDebugLogBuffer(200000)
@@ -227,6 +231,14 @@ func TestGRPCSubscriptionStart_ARequestTheMethodCannotReadIsInvalidArgument(t *t
 				}
 			}
 			require.True(t, logged, "the router logs why the subscription did not start")
+			var requestLogged bool
+			for _, record := range utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 200000) {
+				if line := string(record); strings.Contains(line, mine) && strings.Contains(line, "grpc stream in/out") {
+					require.Contains(t, line, `"response":"`+tc.message+`"`, "the request log records what the client got")
+					requestLogged = true
+				}
+			}
+			require.True(t, requestLogged, "the request log has the subscription")
 
 			// Control: a request the input message reads subscribes through the same listener.
 			var payload []byte
@@ -246,7 +258,7 @@ func TestGRPCSubscriptionStart_TheParsersReasonIsKeptAsText(t *testing.T) {
 	// Field 5 is a message, and the varint inside it is cut short.
 	message := newGrpcSubscriptionMessageWithRequest(t, []byte{0x2a, 0x02, 0x08, 0x80})
 	_, _, err := manager.StartSubscription(context.Background(), message, "dapp", "1.1.1.1", "conn-g", nil)
-	require.ErrorIs(t, err, chainlib.GrpcRequestNotProtobufError)
+	require.ErrorIs(t, err, chainlib.ErrSubscriptionRequestDoesNotDecode)
 	require.Contains(t, err.Error(), "unexpected EOF", "the parser's reason, for the log")
 	require.NotErrorIs(t, err, io.ErrUnexpectedEOF)
 }

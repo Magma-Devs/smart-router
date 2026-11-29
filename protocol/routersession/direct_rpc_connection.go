@@ -1281,8 +1281,12 @@ func (g *GRPCDirectRPCConnection) SendRequest(
 	// Parse input data (JSON or binary proto)
 	if len(data) > 0 {
 		if err := g.parseInputMessage(ctx, data, inputMsg, conn); err != nil {
-			return nil, utils.FormatError("failed to parse input message", err,
-				utils.LogAttr("method", methodPath))
+			// The conversion can ask the node too, for a type a google.protobuf.Any in the body
+			// names, and the parser of a well-known type passes that lookup's error on as it came:
+			// a dial that was refused names the node. The line logged here names it; the error,
+			// which relay_end records, does not.
+			return nil, common.WithoutNodeAddress(utils.FormatError("failed to parse input message", err,
+				utils.LogAttr("method", methodPath)), g.nodeUrl.Url)
 		}
 	}
 

@@ -194,6 +194,14 @@ var ErrSubscriptionRequestNotValidJSON = errors.New("the request message is not 
 // client gets UNIMPLEMENTED with the sentence.
 var ErrSubscriptionMethodNotServerStreaming = errors.New("the method is not a server-streaming method")
 
+// ErrSubscriptionRequestDoesNotDecode is a gRPC subscription whose binary request the method's
+// input message does not decode with the method's definition: a field sent with another wire type
+// than its type has, a proto2 required field missing, or bytes cut short. The listener's check of a
+// binary body reads its wire format, which a body like this can pass, so it is not "not a valid
+// protobuf message"; the subscription's request is decoded before it is sent, and the decoder's
+// reason goes to the log and relay_end. The listener answers it INVALID_ARGUMENT with this sentence.
+var ErrSubscriptionRequestDoesNotDecode = errors.New("the request message does not decode as the method's input message")
+
 // GRPCSubscriptionEndReporter is an optional interface on GRPCSubscriptionManager. A
 // manager that gives up on a subscription, rather than seeing its upstream end, reports
 // why, so the listener ends the client's stream with that status instead of OK and the

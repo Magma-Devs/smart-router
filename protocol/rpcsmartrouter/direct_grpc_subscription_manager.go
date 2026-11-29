@@ -769,10 +769,12 @@ func (dgm *DirectGRPCSubscriptionManager) createUpstreamStream(
 				return nil, fmt.Errorf("failed to parse JSON request: %w: %v", chainlib.ErrSubscriptionRequestNotValidJSON, err)
 			}
 		} else {
-			// Binary proto input
+			// Binary proto input, decoded with the method's definition before it is sent. That
+			// decoder is stricter than the listener's check of the wire format, so its refusal is
+			// told as such, with its reason kept as text for the log and relay_end.
 			if err := proto.Unmarshal(requestData, inputMsg); err != nil {
 				stream.CloseSend()
-				return nil, fmt.Errorf("failed to parse proto request: %w: %v", chainlib.GrpcRequestNotProtobufError, err)
+				return nil, fmt.Errorf("failed to parse proto request: %w: %v", chainlib.ErrSubscriptionRequestDoesNotDecode, err)
 			}
 		}
 	}
