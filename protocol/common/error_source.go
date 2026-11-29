@@ -11,8 +11,8 @@ type ErrorSource string
 const (
 	// ErrorSourceClient is a request a client sent.
 	ErrorSourceClient ErrorSource = "client"
-	// ErrorSourceProbe is the router's own health traffic after the relays monitor's first healthy
-	// verdict: its crafted relays, and the probe loop.
+	// ErrorSourceProbe is the relays monitor's crafted relays after its first healthy verdict. The
+	// probe loop tags its ctx probe too, but sends nothing that reaches a counted error today.
 	ErrorSourceProbe ErrorSource = "probe"
 	// ErrorSourceBoot is the boot checks, and the relays monitor's crafted relays until its first
 	// healthy verdict. The listener may already serve meanwhile: an upstream that stays unhealthy
@@ -20,7 +20,9 @@ const (
 	ErrorSourceBoot ErrorSource = "boot"
 	// ErrorSourceReverify is a provider verified again: the epoch pass and the retry loops.
 	ErrorSourceReverify ErrorSource = "reverify"
-	// ErrorSourcePoll is the endpoint pollers the chain trackers read heads through.
+	// ErrorSourcePoll is reserved for the endpoint pollers the chain trackers read heads through.
+	// They tag their ctx with it, but send over their own connection and reach no counted error
+	// today, so no series carries it yet.
 	ErrorSourcePoll ErrorSource = "poll"
 	// ErrorSourceSubscription is a subscribe the node refused, or an error frame the node sent on
 	// an open subscription (PRD §5.7).

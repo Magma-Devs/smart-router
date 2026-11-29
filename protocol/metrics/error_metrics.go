@@ -25,7 +25,8 @@ func InitErrorMetrics() {
 		//   - chain_id:       ~50 live chains
 		//   - apiInterface:   5 values (jsonrpc, tendermintrpc, rest, grpc, graphql), the same as
 		//                     smartrouter_node_errors_total's
-		//   - source:         6 values (client, probe, boot, reverify, poll, subscription; MAG-5598)
+		//   - source:         6 values (client, probe, boot, reverify, poll, subscription; MAG-5598),
+		//                     5 of which fire today: poll is reserved, the pollers reach no counted error
 		// Theoretical max: 100 × 2 × 2 × 50 × 5 × 6 = 600,000 series.
 		// Practical max is much lower: (a) a chain serves one or two interfaces, so apiInterface
 		// adds little beyond chain_id; (b) source multiplies only the codes the router's own
