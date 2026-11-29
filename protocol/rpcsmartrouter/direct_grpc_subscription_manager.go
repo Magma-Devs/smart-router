@@ -139,8 +139,8 @@ type DirectGRPCSubscriptionManager struct {
 	// endpointNames names each endpoint's provider for relay_end (SetEndpointNames).
 	endpointNames subscriptionEndpointNames
 
-	// chainDescriptors is the chain's shared method definitions, handed to every pool's
-	// resolver (MAG-5134), and onReflection is told how each of their lookups ended, by
+	// chainDescriptors is the chain's shared method definitions, which every pool's resolver
+	// reads (MAG-5134), and onReflection is told how each of their lookups ended, by
 	// endpoint (MAG-4563). Both are set by SetChainDescriptors before the first pool exists,
 	// and read under lock.
 	chainDescriptors *routersession.ChainDescriptors
@@ -251,7 +251,7 @@ func NewDirectGRPCSubscriptionManager(
 }
 
 // SetChainDescriptors hands every pool the manager opens from now on the chain's shared method
-// definitions, and the function told how each of their lookups ended.
+// definitions to read, and the function told how each of their lookups ended.
 func (dgm *DirectGRPCSubscriptionManager) SetChainDescriptors(chain *routersession.ChainDescriptors, onReflection func(endpointURL string, err error)) {
 	dgm.lock.Lock()
 	defer dgm.lock.Unlock()
@@ -1394,7 +1394,9 @@ func (dgm *DirectGRPCSubscriptionManager) getOrCreatePool(endpoint *common.NodeU
 	}
 
 	pool = NewUpstreamGRPCPoolWithConfig(endpoint, dgm.config)
-	pool.descriptors.resolver.SetChainDescriptors(dgm.chainDescriptors)
+	// A pool reads the chain's definitions and adds none: its url may be one verification holds out
+	// of rotation, and an admitted url's own connection shares its node's (MAG-5134).
+	pool.descriptors.resolver.SetChainDescriptors(dgm.chainDescriptors, false)
 	if observe := dgm.onReflection; observe != nil {
 		endpointURL := endpoint.Url
 		pool.descriptors.resolver.SetLookupObserver(func(err error) { observe(endpointURL, err) })

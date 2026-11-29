@@ -522,10 +522,11 @@ type GRPCDirectRPCConnection struct {
 	onReflection atomic.Pointer[func(error)]
 }
 
-// SetChainDescriptors shares this connection's method definitions with the other providers of
-// its chain, and lets it use theirs when its own node gives none (MAG-5134).
-func (g *GRPCDirectRPCConnection) SetChainDescriptors(chain *ChainDescriptors) {
-	g.resolver.SetChainDescriptors(chain)
+// SetChainDescriptors lets this connection use the method definitions the other providers of its
+// chain gave when its own node gives none, and with share adds its node's to them (MAG-5134). Only
+// an admitted url's connection shares (GRPCDescriptorResolver.SetChainDescriptors).
+func (g *GRPCDirectRPCConnection) SetChainDescriptors(chain *ChainDescriptors, share bool) {
+	g.resolver.SetChainDescriptors(chain, share)
 }
 
 // SetReflectionObserver sets the function told how each reflection session ended.

@@ -59,8 +59,8 @@ func TestChainDescriptors_ProviderWithoutLookupUsesAnotherProvidersDefinition(t 
 	chain := NewChainDescriptors()
 	withLookup := directConnOver(t, startHealthNode(t, true))
 	withoutLookup := directConnOver(t, startHealthNode(t, false))
-	withLookup.SetChainDescriptors(chain)
-	withoutLookup.SetChainDescriptors(chain)
+	withLookup.SetChainDescriptors(chain, true)
+	withoutLookup.SetChainDescriptors(chain, true)
 
 	_, err := resolve(t, withoutLookup)
 	require.ErrorIs(t, err, ErrNoMethodDescriptor, "no provider has given a definition yet")
@@ -87,12 +87,12 @@ func TestChainDescriptors_ProviderWithoutLookupUsesAnotherProvidersDefinition(t 
 func TestChainDescriptors_OwnDefinitionComesFirst(t *testing.T) {
 	chain := NewChainDescriptors()
 	first := directConnOver(t, startHealthNode(t, true))
-	first.SetChainDescriptors(chain)
+	first.SetChainDescriptors(chain, true)
 	shared, err := resolve(t, first)
 	require.NoError(t, err)
 
 	second := directConnOver(t, startHealthNode(t, true))
-	second.SetChainDescriptors(chain)
+	second.SetChainDescriptors(chain, true)
 	lookups := &lookupCounter{}
 	second.SetReflectionObserver(lookups.observe)
 
@@ -100,6 +100,37 @@ func TestChainDescriptors_OwnDefinitionComesFirst(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, 1, lookups.n.Load(), "the provider looked the method up on its own node")
 	require.NotSame(t, shared, own, "and used its own node's definition")
+}
+
+// A connection that does not share (a url verification holds out of rotation, a stream pool) reads
+// the chain's definitions and adds none of its own node's (MAG-5134): verification has not settled on
+// that node, which may be another chain's, and its definitions would be read for every provider of
+// this one. An admitted url's connection adds its node's.
+func TestChainDescriptors_OnlyAConnectionThatSharesAddsItsNodesDefinitions(t *testing.T) {
+	chain := NewChainDescriptors()
+	held := directConnOver(t, startHealthNode(t, true))
+	held.SetChainDescriptors(chain, false)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, held.Prewarm(ctx), "the warm-up sweep reads every service the node lists")
+	_, err := resolve(t, held)
+	require.NoError(t, err, "its own node's definition serves it")
+	_, added := chain.Method("grpc.health.v1.Health", "Check")
+	require.False(t, added, "and is not added to the chain's store")
+
+	admitted := directConnOver(t, startHealthNode(t, true))
+	admitted.SetChainDescriptors(chain, true)
+	shared, err := resolve(t, admitted)
+	require.NoError(t, err)
+	got, added := chain.Method("grpc.health.v1.Health", "Check")
+	require.True(t, added, "an admitted url's connection adds its node's definitions")
+	require.Same(t, shared, got)
+
+	withoutLookup := directConnOver(t, startHealthNode(t, false))
+	withoutLookup.SetChainDescriptors(chain, false)
+	read, err := resolve(t, withoutLookup)
+	require.NoError(t, err, "a connection that does not share still reads the chain's definitions")
+	require.Same(t, shared, read)
 }
 
 // A failed lookup is not run again for reflectionSnapshotRetry: a node that offers no lookup is
@@ -185,7 +216,7 @@ func TestResolver_ClosingIsNotHeldAgainstTheService(t *testing.T) {
 func TestChainDescriptors_ConcurrentUse(t *testing.T) {
 	chain := NewChainDescriptors()
 	g := directConnOver(t, startHealthNode(t, true))
-	g.SetChainDescriptors(chain)
+	g.SetChainDescriptors(chain, true)
 	methodDescriptor, err := resolve(t, g)
 	require.NoError(t, err)
 	service := g.GetCachedMethodDescriptor(healthCheckPath).GetService()

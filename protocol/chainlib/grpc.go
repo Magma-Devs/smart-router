@@ -933,7 +933,8 @@ type GrpcChainProxy struct {
 	conn             chainproxy.GRPCConnectorInterface
 	descriptorsCache *common.SafeSyncMap[string, *desc.MethodDescriptor]
 	// chainDescriptors is the chain's shared store (GrpcChainDescriptors): a method this
-	// node gives no definition of is read with one another provider gave (MAG-5134).
+	// node gives no definition of is read with one another provider gave (MAG-5134). Nothing
+	// is added to it here: only an admitted url's connection adds its node's definitions.
 	chainDescriptors *routersession.ChainDescriptors
 }
 
@@ -995,14 +996,20 @@ func newGrpcChainProxy(ctx context.Context, averageBlockTime time.Duration, pars
 //
 // The node's own definition comes first, looked up within grpc-config's reflection-timeout: a node
 // that accepts the reflection stream and never answers otherwise held the whole verification
-// attempt. A definition the node gives is added to the chain's store, for the chain's other
-// providers. When the node gives none, the one another provider gave is used, read through its
-// own files. With none from anyone the error wraps routersession.ErrNoMethodDescriptor, which
-// verification reads as a check it could not run, not one the node failed.
+// attempt. When the node gives none, the one another provider gave is used, read through its own
+// files: the check then runs, and the node's answer decides it. With none from anyone:
+//   - a node whose reflection is its whole descriptor source, and answered that it does not
+//     describe the method, fails the check, as a node of another chain does;
+//   - any other lookup that could not run (a node that serves no reflection, a timeout, an
+//     unreachable node, a rate limit, a descriptor set that lacks the method) wraps
+//     routersession.ErrNoMethodDescriptor, which verification reads as a check it could not run,
+//     not one the node failed.
+//
+// Nothing is added to the chain's store here. Verification runs before the url is admitted, and a
+// definition from a node it then refuses would be read for every provider of the chain.
 func (cp *GrpcChainProxy) resolveMethod(ctx context.Context, descriptorSource grpcurl.DescriptorSource, path string) (*desc.MethodDescriptor, grpcurl.DescriptorSource, error) {
 	methodDescriptor, err := cp.methodDescriptorWithin(ctx, cp.NodeUrl.GrpcConfig.GetReflectionTimeout(), descriptorSource, path)
 	if err == nil {
-		cp.chainDescriptors.AddService(methodDescriptor.GetService())
 		return methodDescriptor, descriptorSource, nil
 	}
 	svc, methodName := rpcInterfaceMessages.ParseSymbol(path)
@@ -1016,8 +1023,16 @@ func (cp *GrpcChainProxy) resolveMethod(ctx context.Context, descriptorSource gr
 			return shared, sharedSource, nil
 		}
 	}
+	if cp.NodeUrl.GrpcConfig.GetDescriptorSource() == common.GrpcDescriptorSourceReflection &&
+		(errors.Is(err, errMethodNotDescribed) || routersession.NodeSaysNotDescribed(err)) {
+		return nil, nil, err
+	}
 	return nil, nil, fmt.Errorf("%w: %w", routersession.ErrNoMethodDescriptor, err)
 }
+
+// errMethodNotDescribed marks a definition lookup the node's descriptor source answered without the
+// method: the symbol is not a service, or the service has no such method.
+var errMethodNotDescribed = errors.New("the descriptor source does not describe the method")
 
 // methodDescriptorWithin is methodDescriptorFor waited on for at most timeout. The reflection
 // client lives on the request's context, which reading the reply still needs after this returns,
@@ -1069,11 +1084,11 @@ func (cp *GrpcChainProxy) methodDescriptorFor(ctx context.Context, descriptorSou
 	}
 	serviceDescriptor, ok := descriptor.(*desc.ServiceDescriptor)
 	if !ok {
-		return nil, utils.FormatError("serviceDescriptor, ok := descriptor.(*desc.ServiceDescriptor)", nil, traceAttrs(ctx, utils.Attribute{Key: "descriptor", Value: descriptor})...)
+		return nil, utils.FormatError("serviceDescriptor, ok := descriptor.(*desc.ServiceDescriptor)", errMethodNotDescribed, traceAttrs(ctx, utils.Attribute{Key: "descriptor", Value: descriptor})...)
 	}
 	methodDescriptor := serviceDescriptor.FindMethodByName(methodName)
 	if methodDescriptor == nil {
-		return nil, utils.FormatError("serviceDescriptor.FindMethodByName returned nil", nil, traceAttrs(ctx, utils.Attribute{Key: "methodName", Value: methodName})...)
+		return nil, utils.FormatError("serviceDescriptor.FindMethodByName returned nil", errMethodNotDescribed, traceAttrs(ctx, utils.Attribute{Key: "methodName", Value: methodName})...)
 	}
 	cp.descriptorsCache.Store(cacheKey, methodDescriptor)
 	return methodDescriptor, nil

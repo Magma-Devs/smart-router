@@ -14,8 +14,10 @@ import (
 // and a JSON request converted with an older build's definition could lose a field the newer node
 // knows. This is the fallback, never the first choice.
 //
-// One per chain, owned by the chain's gRPC parser and shared by every resolver of the chain and by
-// verification. A nil *ChainDescriptors shares nothing.
+// One per chain, owned by the chain's gRPC parser, and read by every resolver of the chain and by
+// verification. Only the connection of a url verification admitted adds to it: a url held out of
+// rotation, a stream pool, and verification itself read it and add nothing, so a node verification
+// has not settled on cannot give the chain a definition. A nil *ChainDescriptors shares nothing.
 type ChainDescriptors struct {
 	methods common.SafeSyncMap[string, *desc.MethodDescriptor]
 }

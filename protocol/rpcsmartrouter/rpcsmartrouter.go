@@ -2982,12 +2982,18 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 					utils.LogAttr("protocol", directConn.GetProtocol()),
 					utils.LogAttr("provider", provider.Name),
 				)
-				// A gRPC connection shares its method definitions with the chain's other
-				// providers and reads theirs when its own node gives none (MAG-5134), and its
-				// reflection work is counted as the router's own (MAG-4563). Both are set
-				// before the prewarm below runs its first lookup.
+				// A check verification could not run, for want of a method definition no provider
+				// of the chain has given, proves nothing either way: the url serves only as a
+				// route's last url, and its replies are never cached (MAG-5134). A later pass that
+				// runs the check moves the admission, and the rebuilt endpoint is not held.
+				held := admission.HoldsURL(url)
+				// A gRPC connection reads the method definitions the chain's other providers
+				// gave when its own node gives none (MAG-5134), and its reflection work is
+				// counted as the router's own (MAG-4563). Only an admitted url's connection adds
+				// its node's definitions for the others: a held url's node is not settled on.
+				// Both are set before the prewarm below runs its first lookup.
 				if grpcConn, ok := directConn.(*routersession.GRPCDirectRPCConnection); ok {
-					grpcConn.SetChainDescriptors(chainDescriptors)
+					grpcConn.SetChainDescriptors(chainDescriptors, !held)
 					endpointURL := url.Url
 					grpcConn.SetReflectionObserver(func(err error) {
 						smartRouterMetricsManager.RecordInternalOperation(rpcEndpoint.ChainID, rpcEndpoint.ApiInterface, endpointURL, metrics.InternalOperationReflection, err)
@@ -3018,11 +3024,7 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 					Connections:       nil,
 					DirectConnections: []routersession.DirectRPCConnection{directConn}, // Smart router uses direct RPC
 				}
-				// A check verification could not run, for want of a method definition no provider
-				// of the chain has given, proves nothing either way: the url serves only as a
-				// route's last url, and its replies are never cached (MAG-5134). A later pass that
-				// runs the check moves the admission, and the rebuilt endpoint is not held.
-				if admission.HoldsURL(url) {
+				if held {
 					endpoint.AddStateReason(routersession.EndpointDisableVerificationInconclusive, time.Now(), 0)
 					utils.FormatWarning("holding node url out of rotation: a verification check could not run", nil,
 						utils.LogAttr("url", url.Url),

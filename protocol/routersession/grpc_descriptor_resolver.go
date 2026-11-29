@@ -23,11 +23,11 @@ import (
 )
 
 // errNotDescribed marks an answer that the node's descriptor source does not describe a service or
-// a method: the symbol is not there, it is not a service, the service lacks the method, the node
-// does not serve reflection at all, or the node's service list leaves the service out (where the
-// list decides, and once that list read's one lookup of such a service has been made). It is what
-// the resolver remembers; any other failure of a lookup (a timeout, an unreachable node, a closed
-// connection) is not.
+// a method: the symbol is not there, it is not a service, the service lacks the method, or the
+// node's service list leaves the service out (where the list decides, and once that list read's one
+// lookup of such a service has been made). It is what the resolver remembers. A node that serves no
+// reflection, and any other failure of a lookup (a timeout, an unreachable node, a closed
+// connection), is not: those are held off as failed lookups (noteLookupOutcome).
 var errNotDescribed = errors.New("not described by the node")
 
 // errDescriptorBorrowFailed is a lookup that could not borrow a connection of the router's own: it
@@ -83,9 +83,11 @@ type GRPCDescriptorResolver struct {
 	// from another provider of the chain, or not at all. resolveMu guards it.
 	failed map[string]lookupFailure
 
-	// chain is the chain's shared store (MAG-5134): every service resolved here is added to
-	// it, and a method this resolver has no definition of is taken from it. Nil shares nothing.
+	// chain is the chain's shared store (MAG-5134): a method this resolver has no definition of
+	// is taken from it, and, with share set, every service resolved here is added to it. Nil
+	// shares nothing.
 	chain atomic.Pointer[ChainDescriptors]
+	share atomic.Bool
 
 	// onLookup, when set, is told how each lookup this resolver ran ended, for the router's
 	// internal-operations metric (MAG-4563).
@@ -159,9 +161,12 @@ func NewGRPCDescriptorResolver(
 	}
 }
 
-// SetChainDescriptors shares this resolver's definitions with the other providers of its chain,
-// and lets it read theirs (MAG-5134).
-func (r *GRPCDescriptorResolver) SetChainDescriptors(chain *ChainDescriptors) {
+// SetChainDescriptors lets this resolver read the definitions the other providers of its chain
+// gave (MAG-5134), and with share adds its own node's to them. Only an admitted url's resolver
+// shares: a url verification holds out of rotation, or has not settled on, may be a node of
+// another chain, and its definitions would then be read for every provider of this one.
+func (r *GRPCDescriptorResolver) SetChainDescriptors(chain *ChainDescriptors, share bool) {
+	r.share.Store(share)
 	r.chain.Store(chain)
 }
 
@@ -339,7 +344,7 @@ func (r *GRPCDescriptorResolver) noteLookupOutcome(service string, err error) {
 	}
 	// The node saying it lacks the service is not a failure: the memory of what it does not describe
 	// answers for it (rememberNotDescribed).
-	if nodeSaysNotDescribed(err) {
+	if NodeSaysNotDescribed(err) {
 		delete(r.failed, service)
 		return
 	}
@@ -420,7 +425,7 @@ func (r *GRPCDescriptorResolver) publishServiceResolution(
 	// Only the node's own answer that it lacks the service is remembered here. A node that serves no
 	// reflection is held off as a failed lookup (noteLookupOutcome), and its methods may come from
 	// another provider of the chain, since it can still serve them.
-	if nodeSaysNotDescribed(err) {
+	if NodeSaysNotDescribed(err) {
 		r.rememberNotDescribed(service)
 	}
 
@@ -543,14 +548,17 @@ func (r *GRPCDescriptorResolver) lookupService(service string) (*desc.ServiceDes
 }
 
 // cacheServiceMethods stores every method of a resolved service under
-// service.method, so one lookup serves every method of the service, and adds the service
-// to the chain's store for the chain's other providers (MAG-5134).
+// service.method, so one lookup serves every method of the service, and, where the resolver
+// shares (SetChainDescriptors), adds the service to the chain's store for the chain's other
+// providers (MAG-5134).
 func (r *GRPCDescriptorResolver) cacheServiceMethods(serviceDescriptor *desc.ServiceDescriptor) {
 	service := serviceDescriptor.GetFullyQualifiedName()
 	for _, method := range serviceDescriptor.GetMethods() {
 		r.cache.Store(service+"."+method.GetName(), method)
 	}
-	r.chain.Load().AddService(serviceDescriptor)
+	if r.share.Load() {
+		r.chain.Load().AddService(serviceDescriptor)
+	}
 
 	// After the methods, so a reader that sees the service as read finds every method it has.
 	r.memoryMu.Lock()
@@ -810,11 +818,12 @@ func (r *GRPCDescriptorResolver) nodeListsService(ctx context.Context, cl *grpcr
 	}
 }
 
-// nodeSaysNotDescribed reports whether a lookup's error is the node answering that it does not
-// describe the symbol (definitelyNotDescribed), and not a node that serves no reflection at all. The
-// first is the node's answer about the symbol; the second says nothing about it, and the node may
-// still serve the method (MAG-5134).
-func nodeSaysNotDescribed(err error) bool {
+// NodeSaysNotDescribed reports whether a lookup's error is the node's descriptor source answering
+// that it does not describe the symbol (definitelyNotDescribed), and not a node that serves no
+// reflection at all. The first is the node's answer about the symbol; the second says nothing about
+// it, and the node may still serve the method (MAG-5134). Verification reads it the same way: a
+// node whose reflection answers that it lacks the method a check calls fails the check.
+func NodeSaysNotDescribed(err error) bool {
 	return definitelyNotDescribed(err) && !servesNoReflection(err)
 }
 
