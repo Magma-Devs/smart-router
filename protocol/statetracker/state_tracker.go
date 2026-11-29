@@ -128,7 +128,9 @@ func LoadStaticSpecs(ctx context.Context, chainParser chainlib.ChainParser, spec
 	// classified (MAG-5246).
 	common.RegisterChainFamilies(aggregatedSpecs)
 	if _, ok := common.GetChainFamily(rpcEndpoint.ChainID); !ok {
-		utils.FormatWarning("Chain has no chain family: no chain-specific error row applies to its replies", nil,
+		// No family's own rows apply to its replies. Its REST replies are still read by every node
+		// software's REST rows, as every chain's were before MAG-5253 (chainInterfaceErrorMappings).
+		utils.FormatWarning("Chain has no chain family: no family's own error rows apply to its replies, and its REST replies are read by every node software's REST rows", nil,
 			utils.LogAttr("chain_id", rpcEndpoint.ChainID))
 	}
 

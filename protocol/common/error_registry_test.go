@@ -1392,6 +1392,27 @@ func checkShadow(t *testing.T, i, j int, a, b errorMapping) {
 		t.Errorf("matcher[%d] CodeEquals(%d)→%s shadows matcher[%d] CodeEquals(%d)→%s",
 			i, aCode.code, a.RouterError.Name, j, bCode.code, b.RouterError.Name)
 	}
+
+	// CodeAndMessage shadowing: b reads one code and a substring. An earlier row matches every error
+	// b does when it reads that code with a substring b's contains, reads that code alone, or reads
+	// a substring b's contains at any code.
+	bCodeMsg, bIsCodeMsg := b.Matcher.(codeAndMessageMatcher)
+	if !bIsCodeMsg {
+		return
+	}
+	shadows := false
+	switch aMatcher := a.Matcher.(type) {
+	case codeAndMessageMatcher:
+		shadows = aMatcher.code == bCodeMsg.code && strings.Contains(bCodeMsg.substring, aMatcher.substring)
+	case codeEqualsMatcher:
+		shadows = aMatcher.code == bCodeMsg.code
+	case messageContainsMatcher:
+		shadows = strings.Contains(bCodeMsg.substring, aMatcher.substring)
+	}
+	if shadows {
+		t.Errorf("matcher[%d] %+v→%s shadows matcher[%d] CodeAndMessage(%d, %q)→%s, which would never match",
+			i, a.Matcher, a.RouterError.Name, j, bCodeMsg.code, bCodeMsg.substring, b.RouterError.Name)
+	}
 }
 
 // TestSuiNetworksAllMapToSuiFamily guards the gap this test was added for: sui.json declares

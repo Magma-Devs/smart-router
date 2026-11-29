@@ -343,6 +343,16 @@ func xrplMessageStartsWith(alternatives ...string) ErrorMatcher {
 // (restChainRows). Until MAG-5253 they sat in the generic REST table, where every chain's REST reply
 // was matched against every node software's wording.
 //
+// The tier is REST's only (REST and GraphQL, which ApiInterfaceToTransport reads as REST):
+// chainInterfaceVerdict reads no other transport. A JSON-RPC or gRPC row here would run ahead of
+// every generic row of its transport, the code rows and the refusal rows included. A row written for
+// one node software's JSON-RPC belongs with the chains that run it: a chain list, or a row scoped to
+// its families in place.
+//
+// A chain with no family keeps every node software's REST rows (ChainFamilyUnknown below), as every
+// chain had them before MAG-5253. Its node software is not known, so no row can be ruled out, and a
+// root spec missing from rootChainFamilies or a custom static spec would otherwise lose them.
+//
 // Evidence for every row is recorded in MAG-3972, MAG-3974 and MAG-3976 (twelve families probed
 // live 2026-09-27). Two kinds of body are here:
 //   - "The block you asked for is beyond my head". A lagging node says this while a synced node has
@@ -357,24 +367,32 @@ func xrplMessageStartsWith(alternatives ...string) ErrorMatcher {
 // INVARIANT: populated exclusively at package-init time via this literal and never mutated, like
 // chainErrorMappings, so ClassifyError reads it lock-free.
 var chainInterfaceErrorMappings = map[ChainFamily]map[TransportType][]errorMapping{
-	// The Substrate API Sidecar.
-	ChainFamilySubstrate: {TransportREST: restChainRows([]errorMapping{
-		{MessageContains("larger than the current largest block"), RouterErrorChainBlockNotFound},    // 400
-		{CodeAndMessage(500, "unable to retrieve header and parent"), RouterErrorChainBlockNotFound}, // unknown block hash
-	})},
+	ChainFamilySubstrate: {TransportREST: restChainRows(sidecarRESTRows)},
 	ChainFamilyCosmosSDK: {TransportREST: restChainRows(cosmosGatewayRESTRows)},
 	// EOS imports ETH1 for its EVM and serves nodeos on REST. CANTO imports ETH1 first, so it is EVM
 	// too, and its REST interface is the Cosmos gRPC-gateway it takes from COSMOSSDK.
-	ChainFamilyEVM: {TransportREST: restChainRows(append([]errorMapping{
-		// "unknown block" is two common English words, and on REST the matcher is fed the raw response
-		// body (extractErrorMessage's fallback), so it is gated on the 400 nodeos sends with it.
-		// Ungated it fired on any status: a 500 saying "unknown blockchain id" classified as
-		// block-not-found and the endpoint was never scored for it.
-		{CodeAndMessage(400, "unknown block"), RouterErrorChainBlockNotFound}, // nodeos unknown_block_exception
-	}, cosmosGatewayRESTRows...))},
-	ChainFamilyMultiversX: {TransportREST: restChainRows([]errorMapping{
-		{CodeAndMessage(500, "transaction not found"), RouterErrorChainTxNotFound},
-	})},
+	ChainFamilyEVM:        {TransportREST: restChainRows(slices.Concat(nodeosRESTRows, cosmosGatewayRESTRows))},
+	ChainFamilyMultiversX: {TransportREST: restChainRows(multiversXRESTRows)},
+	ChainFamilyUnknown:    {TransportREST: restChainRows(slices.Concat(sidecarRESTRows, cosmosGatewayRESTRows, nodeosRESTRows, multiversXRESTRows))},
+}
+
+// sidecarRESTRows is what the Substrate API Sidecar writes in its error body.
+var sidecarRESTRows = []errorMapping{
+	{MessageContains("larger than the current largest block"), RouterErrorChainBlockNotFound},    // 400
+	{CodeAndMessage(500, "unable to retrieve header and parent"), RouterErrorChainBlockNotFound}, // unknown block hash
+}
+
+// nodeosRESTRows is what nodeos writes in its error body. "unknown block" is two common English
+// words, and on REST the matcher is fed the raw response body (extractErrorMessage's fallback), so it
+// is gated on the 400 nodeos sends with it. Ungated it fired on any status: a 500 saying "unknown
+// blockchain id" classified as block-not-found and the endpoint was never scored for it.
+var nodeosRESTRows = []errorMapping{
+	{CodeAndMessage(400, "unknown block"), RouterErrorChainBlockNotFound}, // nodeos unknown_block_exception
+}
+
+// multiversXRESTRows is what the MultiversX gateway writes in its error body.
+var multiversXRESTRows = []errorMapping{
+	{CodeAndMessage(500, "transaction not found"), RouterErrorChainTxNotFound},
 }
 
 // restChainRows is a family's REST chain rows, opened by the broadcast-refusal rows. A refused
@@ -396,8 +414,12 @@ var cosmosGatewayRESTRows = []errorMapping{
 }
 
 // chainInterfaceVerdict is the first row of table's family and transport that matches the error,
-// or nil when none does.
+// or nil when none does. Only REST is read (see chainInterfaceErrorMappings), so a row keyed by
+// another transport never decides anything.
 func chainInterfaceVerdict(table map[ChainFamily]map[TransportType][]errorMapping, family ChainFamily, transport TransportType, errorCode int, errorMessage, loweredMessage string) *RouterError {
+	if transport != TransportREST {
+		return nil
+	}
 	for _, mapping := range table[family][transport] {
 		if matchMapping(mapping.Matcher, errorCode, errorMessage, loweredMessage) {
 			return mapping.RouterError
@@ -1207,7 +1229,8 @@ func ClassifyError(connectionError *RouterError, chainFamily ChainFamily, transp
 		}
 	}
 
-	// Step 1b: chain rows keyed by interface — what the family's node software says on this transport
+	// Step 1b: the family's REST chain rows, what the node software behind its REST interface says.
+	// REST replies only (chainInterfaceErrorMappings).
 	if mapped := chainInterfaceVerdict(chainInterfaceErrorMappings, chainFamily, transport, errorCode, errorMessage, loweredMessage); mapped != nil {
 		return mapped
 	}

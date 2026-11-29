@@ -245,9 +245,10 @@ func TestREST500ThatIsReallyTheCallersAnswer(t *testing.T) {
 }
 
 // TestRESTNodeSoftwareRowsStayWithTheirChains: what one node software writes in a REST error body
-// classifies the chains that run it, and no other (MAG-5253). Every other chain's REST reply with
-// the same body is read by the generic table, which no longer carries the row, and the owning
-// family's JSON-RPC and gRPC errors are read exactly as any chain's are.
+// classifies the chains that run it, and no other family (MAG-5253). Every other family's REST reply
+// with the same body is read by the generic table, which no longer carries the row, and the owning
+// family's JSON-RPC and gRPC errors are read exactly as any chain's are. A chain with no family
+// keeps every node software's rows, as every chain had them before.
 func TestRESTNodeSoftwareRowsStayWithTheirChains(t *testing.T) {
 	// CANTO's REST interface is a Cosmos gRPC-gateway and EOS's is nodeos; both import ETH1 first,
 	// so both are EVM.
@@ -269,15 +270,16 @@ func TestRESTNodeSoftwareRowsStayWithTheirChains(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			generic := ClassifyError(nil, ChainFamilyUnknown, TransportREST, tc.status, tc.body)
+			generic := genericVerdict(TransportREST, tc.status, tc.body)
 			require.NotSame(t, tc.want, generic, "the generic REST table no longer carries the row")
 
+			owners := append([]ChainFamily{ChainFamilyUnknown}, tc.owners...)
 			for _, family := range everyChainFamily() {
 				got := ClassifyError(nil, family, TransportREST, tc.status, tc.body)
-				if slices.Contains(tc.owners, family) {
-					require.Same(t, tc.want, got, "%s's REST interface runs this node software", family)
+				if slices.Contains(owners, family) {
+					require.Same(t, tc.want, got, "%s's REST interface runs this node software, or may", family)
 					for _, transport := range []TransportType{TransportJsonRPC, TransportGRPC} {
-						require.Same(t, ClassifyError(nil, ChainFamilyUnknown, transport, tc.status, tc.body),
+						require.Same(t, genericVerdict(transport, tc.status, tc.body),
 							ClassifyError(nil, family, transport, tc.status, tc.body),
 							"%s's %s errors do not see a REST body's row", family, transport)
 					}
@@ -310,6 +312,18 @@ func everyChainFamily() []ChainFamily {
 	families := slices.Collect(maps.Keys(set))
 	slices.Sort(families)
 	return families
+}
+
+// genericVerdict is how a reply is read when no chain row reads it: the generic table of its
+// transport, ClassifyError's step 2, else UNKNOWN_ERROR.
+func genericVerdict(transport TransportType, status int, message string) *RouterError {
+	lowered := strings.ToLower(message)
+	for _, mapping := range genericErrorMappings[transport] {
+		if matchMapping(mapping.Matcher, status, message, lowered) {
+			return mapping.RouterError
+		}
+	}
+	return RouterErrorUnknown
 }
 
 // A family's own rows decide before its REST chain rows (MAG-5253): ClassifyError reads the
@@ -361,8 +375,11 @@ func TestAFamilysOwnRowsDecideBeforeItsRESTChainRows(t *testing.T) {
 
 // TestRESTChainRowsByChain is MAG-5253's two tests, by chain id as the router resolves it. A sidecar
 // "beyond head" reply on Polkadot Asset Hub is still read as behind after the move. CANTO's gateway
-// and EOS's nodeos keep their rows through ETH1, which makes both EVM. And an EVM row written for a
-// JSON-RPC reply does not read Hedera's REST reply, though Hedera is EVM too.
+// and EOS's nodeos keep their rows through ETH1, which makes both EVM. And no EVM row reads Hedera's
+// REST replies, though Hedera is EVM too: through ClassifyError, each is read as the generic table
+// reads it. An EVM row written for JSON-RPC replies cannot read one from the interface tier, which
+// is REST's only (TestChainInterfaceRowsAreRESTOnly), and a family-wide one is caught by
+// TestFamilyWideRowsLeaveAnotherNodeSoftwaresRESTReplies.
 func TestRESTChainRowsByChain(t *testing.T) {
 	// Imports as lava-specs (main cdc2c91) declares them.
 	RegisterChainFamilies(specsImporting(map[string][]string{
@@ -385,72 +402,127 @@ func TestRESTChainRowsByChain(t *testing.T) {
 		require.Same(t, RouterErrorChainBlockNotFound, classify(chainID, 400, "Unknown Block"), chainID)
 	}
 
-	hedera := GetChainFamilyOrDefault("HEDERA")
-	require.Equal(t, ChainFamilyEVM, hedera)
-	evmJSONRPCRow := map[ChainFamily]map[TransportType][]errorMapping{
-		ChainFamilyEVM: {TransportJsonRPC: {{MessageContains("not found"), RouterErrorChainTxNotFound}}},
+	require.Equal(t, ChainFamilyEVM, GetChainFamilyOrDefault("HEDERA"))
+	for _, r := range otherNodeSoftwareRESTReplies[ChainFamilyEVM] {
+		if !strings.HasPrefix(r.software, "HEDERA") {
+			continue
+		}
+		for _, text := range r.texts() {
+			require.Same(t, genericVerdict(TransportREST, r.status, text), classify("HEDERA", r.status, text),
+				"no EVM row reads %s's REST reply %q", r.software, text)
+		}
 	}
-	mirrorNodeNotFound := `{"_status":{"messages":[{"message":"Not found"}]}}`
-	lowered := strings.ToLower(mirrorNodeNotFound)
-	require.Same(t, RouterErrorChainTxNotFound,
-		chainInterfaceVerdict(evmJSONRPCRow, hedera, TransportJsonRPC, -32000, mirrorNodeNotFound, lowered),
-		"the row reads the interface it was written for")
-	require.Nil(t, chainInterfaceVerdict(evmJSONRPCRow, hedera, TransportREST, 404, mirrorNodeNotFound, lowered),
-		"and not Hedera's REST reply")
+}
+
+// nodeSoftwareRESTReply is a REST reply one of a family's chains gets from node software other than
+// the one its family-wide rows are written for.
+type nodeSoftwareRESTReply struct {
+	software string
+	status   int
+	body     string
+	message  string // the text the REST reader takes from the body; "" when it reads the body
+	// owned: the family's own REST rows are written for this software (chainInterfaceErrorMappings),
+	// so a row of that tier reading the reply is by design.
+	owned bool
+}
+
+// texts are the forms a row may be given for the reply: the body, and the reader's message bare and
+// behind the "HTTP <status>: " prefix the JSON-RPC sender puts on a non-2xx reply's message.
+func (r nodeSoftwareRESTReply) texts() []string {
+	texts := []string{r.body}
+	if r.message != "" {
+		texts = append(texts, r.message, fmt.Sprintf("HTTP %d: %s", r.status, r.message))
+	}
+	return texts
+}
+
+// otherNodeSoftwareRESTReplies are, per family, REST replies its chains get from other node software:
+// EVM's HEDERA (the mirror node), ETHBEACON (a beacon node), EOS (nodeos) and CANTO (the Cosmos
+// gRPC-gateway); Stellar's XLM (Horizon); Bitcoin's (Blockdaemon's Universal API, the REST interface
+// lava-specs gives BTC, which the other Bitcoin specs import). The bodies are the ones the reply
+// readers' tests use (restMessage_test.go, rest_status_rows_test.go). The Universal API's are the
+// example in Blockdaemon's FAQ, the 404 its block endpoint answers in production, and the title that
+// endpoint documents for a 400. A broadcast the Universal API relays carries bitcoind's own words,
+// which the Bitcoin rows are written for, so none is listed.
+var otherNodeSoftwareRESTReplies = map[ChainFamily][]nodeSoftwareRESTReply{
+	ChainFamilyEVM: {
+		{software: "HEDERA's mirror node", status: 404, body: `{"_status":{"messages":[{"message":"Not found"}]}}`, message: "Not found"},
+		{software: "HEDERA's mirror node", status: 400, body: `{"_status":{"messages":[{"message":"Invalid parameter: account.id"}]}}`, message: "Invalid parameter: account.id"},
+		{software: "HEDERA's mirror node", status: 400, body: `{"_status":{"messages":[{"message":"CONTRACT_REVERT_EXECUTED","detail":"","data":"0x"}]}}`, message: "CONTRACT_REVERT_EXECUTED"},
+		{software: "ETHBEACON's beacon node", status: 404, body: `{"code":404,"message":"NOT_FOUND: beacon block at slot 9","stacktraces":[]}`, message: "NOT_FOUND: beacon block at slot 9"},
+		{software: "ETHBEACON's beacon node", status: 400, body: `{"code":400,"message":"BAD_REQUEST: Invalid block ID: head2","stacktraces":[]}`, message: "BAD_REQUEST: Invalid block ID: head2"},
+		{software: "EOS's nodeos", status: 400, body: `{"code":400,"message":"Unknown Block","error":{"code":3100002,"name":"unknown_block_exception","what":"Unknown block","details":[]}}`, message: "Unknown Block", owned: true},
+		{software: "EOS's nodeos", status: 500, body: `{"code":500,"message":"Internal Service Error","error":{"code":3040005,"name":"expired_tx_exception","what":"Expired Transaction","details":[]}}`, message: "Internal Service Error", owned: true},
+		{software: "CANTO's Cosmos gateway", status: 500, body: `{"code":2,"message":"height 1 is not available, lowest height is 25280088","details":[]}`, message: "height 1 is not available, lowest height is 25280088", owned: true},
+		{software: "CANTO's Cosmos gateway", status: 400, body: `{"code":3,"message":"requested block height is bigger then the chain length","details":[]}`, message: "requested block height is bigger then the chain length", owned: true},
+	},
+	ChainFamilyStellar: {
+		{software: "XLM's Horizon", status: 404, body: `{"type":"https://stellar.org/horizon-errors/not_found","title":"Resource Missing","status":404}`},
+		{software: "XLM's Horizon", status: 400, body: `{"type":"https://stellar.org/horizon-errors/transaction_failed","status":400,"extras":{"result_codes":{"transaction":"tx_bad_seq"}}}`},
+		{software: "XLM's Horizon", status: 410, body: `{"type":"https://stellar.org/horizon-errors/before_history","status":410}`},
+		{software: "XLM's Horizon", status: 400, body: `{"tx_status":"ERROR","error_result_xdr":"AAAA","hash":"0367"}`},
+	},
+	ChainFamilyBitcoin: {
+		{software: "Blockdaemon's Universal API", status: 500, body: `{"type":"internal-server-error","code":16393,"title":"Internal Server Error","status":500,"detail":"An unexpected error occurred."}`},
+		{software: "Blockdaemon's Universal API", status: 400, body: `{"title":"Invalid Block Identifier","status":400}`},
+		{software: "Blockdaemon's Universal API", status: 404, body: `{"type":"not-found","code":16388,"title":"Not Found","status":404,"detail":"The requested resource has not been found"}`},
+	},
 }
 
 // TestFamilyWideRowsLeaveAnotherNodeSoftwaresRESTReplies guards what keying by interface protects
 // (MAG-5253). A row in chainErrorMappings reads every reply of its family, on every interface. Some
-// families' chains serve REST through node software other than the one such a row is written for:
-// EVM's HEDERA (the mirror node), ETHBEACON (a beacon node), EOS (nodeos) and CANTO (the Cosmos
-// gRPC-gateway); Stellar's XLM (Horizon). No family-wide row may read one of their replies. A row
-// written for one interface belongs in chainInterfaceErrorMappings, keyed by that transport. The
-// bodies are the ones the reply readers' tests use (restMessage_test.go, rest_status_rows_test.go).
+// families' chains serve REST through node software other than the one such a row is written for
+// (otherNodeSoftwareRESTReplies). No family-wide row may read one of their replies, and a reply from
+// software the family has no REST rows for is read, through ClassifyError, as the generic table
+// reads it: no row of either tier reads it. EVM has no family-wide rows today, so for EVM only the
+// second half checks anything; it covers EVM's REST rows (nodeos and the gateway) against the mirror
+// node's and the beacon node's replies.
 func TestFamilyWideRowsLeaveAnotherNodeSoftwaresRESTReplies(t *testing.T) {
-	type reply struct {
-		software string
-		status   int
-		body     string
-		message  string // the text the REST reader takes from the body; "" when it reads the body
-	}
-	replies := map[ChainFamily][]reply{
-		ChainFamilyEVM: {
-			{"HEDERA's mirror node", 404, `{"_status":{"messages":[{"message":"Not found"}]}}`, "Not found"},
-			{"HEDERA's mirror node", 400, `{"_status":{"messages":[{"message":"Invalid parameter: account.id"}]}}`, "Invalid parameter: account.id"},
-			{"HEDERA's mirror node", 400, `{"_status":{"messages":[{"message":"CONTRACT_REVERT_EXECUTED","detail":"","data":"0x"}]}}`, "CONTRACT_REVERT_EXECUTED"},
-			{"ETHBEACON's beacon node", 404, `{"code":404,"message":"NOT_FOUND: beacon block at slot 9","stacktraces":[]}`, "NOT_FOUND: beacon block at slot 9"},
-			{"ETHBEACON's beacon node", 400, `{"code":400,"message":"BAD_REQUEST: Invalid block ID: head2","stacktraces":[]}`, "BAD_REQUEST: Invalid block ID: head2"},
-			{"EOS's nodeos", 400, `{"code":400,"message":"Unknown Block","error":{"code":3100002,"name":"unknown_block_exception","what":"Unknown block","details":[]}}`, "Unknown Block"},
-			{"EOS's nodeos", 500, `{"code":500,"message":"Internal Service Error","error":{"code":3040005,"name":"expired_tx_exception","what":"Expired Transaction","details":[]}}`, "Internal Service Error"},
-			{"CANTO's Cosmos gateway", 500, `{"code":2,"message":"height 1 is not available, lowest height is 25280088","details":[]}`, "height 1 is not available, lowest height is 25280088"},
-			{"CANTO's Cosmos gateway", 400, `{"code":3,"message":"requested block height is bigger then the chain length","details":[]}`, "requested block height is bigger then the chain length"},
-		},
-		ChainFamilyStellar: {
-			{"XLM's Horizon", 404, `{"type":"https://stellar.org/horizon-errors/not_found","title":"Resource Missing","status":404}`, ""},
-			{"XLM's Horizon", 400, `{"type":"https://stellar.org/horizon-errors/transaction_failed","status":400,"extras":{"result_codes":{"transaction":"tx_bad_seq"}}}`, ""},
-			{"XLM's Horizon", 410, `{"type":"https://stellar.org/horizon-errors/before_history","status":410}`, ""},
-			{"XLM's Horizon", 400, `{"tx_status":"ERROR","error_result_xdr":"AAAA","hash":"0367"}`, ""},
-		},
-	}
-	for family, familyReplies := range replies {
-		for _, r := range familyReplies {
-			texts := []string{r.body}
-			if r.message != "" {
-				texts = append(texts, r.message, fmt.Sprintf("HTTP %d: %s", r.status, r.message))
-			}
-			for _, text := range texts {
+	for family, replies := range otherNodeSoftwareRESTReplies {
+		for _, r := range replies {
+			for _, text := range r.texts() {
 				lowered := strings.ToLower(text)
 				for i, mapping := range chainErrorMappings[family] {
 					if matchMapping(mapping.Matcher, r.status, text, lowered) {
 						t.Errorf("chainErrorMappings[%s][%d] (%+v -> %s) reads %s's REST reply %q (status %d). A family-wide row "+
-							"reads every interface of the family; key this row by the transport it was written for, in "+
-							"chainInterfaceErrorMappings[%s][<transport>] (MAG-5253)", family, i, mapping.Matcher, mapping.RouterError.Name,
-							r.software, text, r.status, family)
+							"reads every interface of the family. Scope it to the chains whose node software writes it: a chain "+
+							"list, or a row scoped to its families in place. Do not move it into chainInterfaceErrorMappings "+
+							"unless it is a REST body's row: that tier is REST's only and runs ahead of the generic table (MAG-5253)",
+							family, i, mapping.Matcher, mapping.RouterError.Name, r.software, text, r.status)
 					}
+				}
+				if !r.owned {
+					require.Same(t, genericVerdict(TransportREST, r.status, text), ClassifyError(nil, family, TransportREST, r.status, text),
+						"%s: no row reads %s's REST reply %q", family, r.software, text)
 				}
 			}
 		}
 	}
+}
+
+// The interface tier is REST's only (MAG-5253). It runs ahead of the generic table, so a row there
+// reads a reply before the generic table's broadcast-refusal rows do; restChainRows repeats them at
+// the head of each REST list. A broad EVM row keyed there to JSON-RPC, the row MAG-5253's second test
+// describes, read a CANTO Tendermint RPC refused broadcast's log ("... not found") as
+// CHAIN_TX_NOT_FOUND, which is retried, where the refusal's code makes it CHAIN_ACCOUNT_NOT_FOUND,
+// which is not. CANTO is EVM.
+func TestChainInterfaceRowsAreRESTOnly(t *testing.T) {
+	for family, byTransport := range chainInterfaceErrorMappings {
+		for transport := range byTransport {
+			require.Equal(t, TransportREST, transport,
+				"chainInterfaceErrorMappings[%s] has a %s list, but the tier is REST's only. A row written for one node software's "+
+					"%s replies belongs with the chains that run it: a chain list, or a row scoped to its families in place", family, transport, transport)
+		}
+	}
+
+	refusal := CosmosTxRefusalMessage("sdk", 9, "account canto1qyqszqgpqyqszqgpqyqszqgpqyqszqgp not found")
+	require.Same(t, RouterErrorChainAccountNotFound, ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, 200, refusal),
+		"the refusal's code decides")
+	row := errorMapping{MessageContains("not found"), RouterErrorChainTxNotFound}
+	require.True(t, matchMapping(row.Matcher, 200, refusal, strings.ToLower(refusal)), "the row reads the refusal's log")
+	evmJSONRPCRow := map[ChainFamily]map[TransportType][]errorMapping{ChainFamilyEVM: {TransportJsonRPC: {row}}}
+	require.Nil(t, chainInterfaceVerdict(evmJSONRPCRow, ChainFamilyEVM, TransportJsonRPC, 200, refusal, strings.ToLower(refusal)),
+		"but a row keyed to JSON-RPC decides no JSON-RPC reply")
 }
 
 // TestRESTChainRowsLeaveARefusedBroadcastToItsCode: a refused broadcast's message carries the
@@ -478,7 +550,7 @@ func TestRESTChainRowsLeaveARefusedBroadcastToItsCode(t *testing.T) {
 			for _, message := range []string{CosmosTxRefusalMessage("sdk", 2, text), TronTxRefusalMessage("SIGERROR", text)} {
 				// 0 and 200 are how a refusal reaches the REST rows; 400 and 500 cover the gated rows.
 				for _, status := range []int{0, 200, 400, 500} {
-					want := ClassifyError(nil, ChainFamilyUnknown, TransportREST, status, message)
+					want := genericVerdict(TransportREST, status, message)
 					require.Contains(t, []*RouterError{RouterErrorChainTxRejected, RouterErrorChainInvalidSignature}, want,
 						"the refusal rows decide %q", message)
 					require.Same(t, want, ClassifyError(nil, family, TransportREST, status, message),
