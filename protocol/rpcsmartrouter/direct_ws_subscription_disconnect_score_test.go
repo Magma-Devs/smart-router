@@ -27,6 +27,11 @@ import (
 //     connection ends, then cancels the connection context. This is the usual production
 //     path; handleClientDisconnect then finds the client already released and returns.
 //   - Only the context is cancelled. handleClientDisconnect releases the client itself.
+//
+// Two more cases change how the node takes the router's unsubscribe. It answers with a
+// JSON-RPC error, as a node that already dropped the subscription does; CallContext returns
+// that reply with no Go error. Or it never answers, as some gateways do; the call runs out
+// upstreamUnsubscribeTimeout and the teardown's error branch runs. Neither may score.
 func TestClientDisconnect_DoesNotLowerServingProviderScore(t *testing.T) {
 	const (
 		dappID = "dapp-score"
@@ -34,22 +39,36 @@ func TestClientDisconnect_DoesNotLowerServingProviderScore(t *testing.T) {
 		connID = "ws-score"
 	)
 
+	ingressClose := func(t *testing.T, manager *DirectWSSubscriptionManager, cancel context.CancelFunc) {
+		require.NoError(t, manager.UnsubscribeAll(context.Background(), dappID, ip, connID, nil))
+		cancel()
+	}
+
 	cases := []struct {
-		name  string
-		close func(t *testing.T, manager *DirectWSSubscriptionManager, cancel context.CancelFunc)
+		name                  string
+		rejectUnsubscribe     bool
+		unansweredUnsubscribe bool
+		close                 func(t *testing.T, manager *DirectWSSubscriptionManager, cancel context.CancelFunc)
 	}{
 		{
-			name: "ingress releases the client, then cancels the context",
-			close: func(t *testing.T, manager *DirectWSSubscriptionManager, cancel context.CancelFunc) {
-				require.NoError(t, manager.UnsubscribeAll(context.Background(), dappID, ip, connID, nil))
-				cancel()
-			},
+			name:  "ingress releases the client, then cancels the context",
+			close: ingressClose,
 		},
 		{
 			name: "only the client context is cancelled",
 			close: func(_ *testing.T, _ *DirectWSSubscriptionManager, cancel context.CancelFunc) {
 				cancel()
 			},
+		},
+		{
+			name:              "the node answers the unsubscribe with an error",
+			rejectUnsubscribe: true,
+			close:             ingressClose,
+		},
+		{
+			name:                  "the node never answers the unsubscribe",
+			unansweredUnsubscribe: true,
+			close:                 ingressClose,
 		},
 	}
 
@@ -68,6 +87,7 @@ func TestClientDisconnect_DoesNotLowerServingProviderScore(t *testing.T) {
 				[]*common.NodeUrl{nodeUrl},
 				nil, opt, nil,
 			)
+			defer manager.Close()
 
 			// The client's connection context.
 			clientCtx, cancel := context.WithCancel(context.Background())
@@ -102,6 +122,9 @@ func TestClientDisconnect_DoesNotLowerServingProviderScore(t *testing.T) {
 				"precondition: the node must be serving the subscription")
 			require.Empty(t, opt.snapshotFailures(), "precondition: a successful subscribe scores no failure")
 
+			mockSrv.unsubscribeRejected.Store(tc.rejectUnsubscribe)
+			mockSrv.unsubscribeUnanswered.Store(tc.unansweredUnsubscribe)
+
 			// The client goes away WITHOUT sending eth_unsubscribe.
 			tc.close(t, manager, cancel)
 
@@ -114,7 +137,12 @@ func TestClientDisconnect_DoesNotLowerServingProviderScore(t *testing.T) {
 			scored := func() bool {
 				return len(opt.snapshotFailures()) > 0 || len(opt.snapshotSuccesses()) != len(successesBefore)
 			}
-			require.Never(t, scored, 500*time.Millisecond, 25*time.Millisecond,
+			// An unanswered unsubscribe reaches the error branch only when its deadline runs out.
+			quiet := 500 * time.Millisecond
+			if tc.unansweredUnsubscribe {
+				quiet = upstreamUnsubscribeTimeout + time.Second
+			}
+			require.Never(t, scored, quiet, 25*time.Millisecond,
 				"a client hanging up must not change the score of the node that was serving it")
 			require.Empty(t, opt.snapshotFailures(), "AppendRelayFailure calls after the disconnect")
 			require.Equal(t, successesBefore, opt.snapshotSuccesses(), "AppendRelayData calls after the disconnect")
