@@ -1,0 +1,163 @@
+package rpcsmartrouter
+
+import (
+	"context"
+	"net"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/reflection"
+	reflectionv1 "google.golang.org/grpc/reflection/grpc_reflection_v1"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/prototext"
+	"google.golang.org/protobuf/reflect/protodesc"
+	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
+	"google.golang.org/protobuf/types/descriptorpb"
+	"google.golang.org/protobuf/types/dynamicpb"
+	_ "google.golang.org/protobuf/types/known/anypb" // registers google/protobuf/any.proto, which anyRequestFiles imports
+)
+
+// The methods the test below serves, and the type their request's Any names.
+const (
+	anyRequestReadMethod  = "routertest.anyrequest.v1.Query/Get"
+	anyRequestWriteMethod = "routertest.anyrequest.v1.Tx/Broadcast"
+	anyPayloadType        = "routertest.anypayload.v1.Payload"
+)
+
+// anyRequestFiles are the nodes' own definitions, which their reflection serves and this process does
+// not register: methods whose request carries a google.protobuf.Any, and the payload type the Any
+// names. The request's file does not import the payload's, so the router can learn the payload type
+// only from a node's reflection.
+var anyRequestFiles = sync.OnceValue(func() *protoregistry.Files {
+	files := new(protoregistry.Files)
+	anyFile, err := protoregistry.GlobalFiles.FindFileByPath("google/protobuf/any.proto")
+	if err != nil {
+		panic(err)
+	}
+	if err := files.RegisterFile(anyFile); err != nil {
+		panic(err)
+	}
+	for _, text := range []string{`
+name: "routertest/any_payload.proto" package: "routertest.anypayload.v1" syntax: "proto3"
+message_type { name: "Payload" field { name: "note" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING } }
+`, `
+name: "routertest/any_request.proto" package: "routertest.anyrequest.v1" syntax: "proto3"
+dependency: "google/protobuf/any.proto"
+message_type { name: "Request" field { name: "payload" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".google.protobuf.Any" } }
+message_type { name: "Reply" }
+service { name: "Query" method { name: "Get" input_type: ".routertest.anyrequest.v1.Request" output_type: ".routertest.anyrequest.v1.Reply" } }
+service { name: "Tx" method { name: "Broadcast" input_type: ".routertest.anyrequest.v1.Request" output_type: ".routertest.anyrequest.v1.Reply" } }
+`} {
+		fdp := &descriptorpb.FileDescriptorProto{}
+		if err := prototext.Unmarshal([]byte(text), fdp); err != nil {
+			panic(err)
+		}
+		fd, err := protodesc.NewFile(fdp, files)
+		if err != nil {
+			panic(err)
+		}
+		if err := files.RegisterFile(fd); err != nil {
+			panic(err)
+		}
+	}
+	return files
+})
+
+// startAnyRequestNode starts a node that serves anyRequestFiles' methods and answers reflection from
+// those files. With throttled set, its reflection answers RESOURCE_EXHAUSTED to a lookup of the
+// payload type, as a node whose reflection is rate limited does, and answers every other lookup.
+// calls counts the requests its methods received.
+func startAnyRequestNode(t *testing.T, throttled bool) (addr string, calls *atomic.Int32) {
+	t.Helper()
+	files := anyRequestFiles()
+	message := func(name protoreflect.FullName) protoreflect.MessageDescriptor {
+		descriptor, err := files.FindDescriptorByName(name)
+		require.NoError(t, err)
+		messageDescriptor, isMessage := descriptor.(protoreflect.MessageDescriptor)
+		require.True(t, isMessage, "%s is a message", name)
+		return messageDescriptor
+	}
+	request, reply := message("routertest.anyrequest.v1.Request"), message("routertest.anyrequest.v1.Reply")
+	calls = &atomic.Int32{}
+	handler := func(_ any, _ context.Context, decode func(any) error, _ grpc.UnaryServerInterceptor) (any, error) {
+		calls.Add(1)
+		if err := decode(dynamicpb.NewMessage(request)); err != nil {
+			return nil, err
+		}
+		return dynamicpb.NewMessage(reply), nil
+	}
+
+	var options []grpc.ServerOption
+	if throttled {
+		options = append(options, grpc.StreamInterceptor(func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, next grpc.StreamHandler) error {
+			if info.FullMethod != reflectionv1.ServerReflection_ServerReflectionInfo_FullMethodName {
+				return next(srv, ss)
+			}
+			return next(srv, payloadLookupThrottled{ServerStream: ss})
+		}))
+	}
+	srv := grpc.NewServer(options...)
+	for service, method := range map[string]string{"routertest.anyrequest.v1.Query": "Get", "routertest.anyrequest.v1.Tx": "Broadcast"} {
+		srv.RegisterService(&grpc.ServiceDesc{
+			ServiceName: service,
+			HandlerType: (*any)(nil),
+			Methods:     []grpc.MethodDesc{{MethodName: method, Handler: handler}},
+			Metadata:    "routertest/any_request.proto",
+		}, struct{}{})
+	}
+	reflectionv1.RegisterServerReflectionServer(srv, reflection.NewServerV1(reflection.ServerOptions{
+		Services:           srv,
+		DescriptorResolver: files,
+		ExtensionResolver:  new(protoregistry.Types),
+	}))
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(srv.Stop)
+	return lis.Addr().String(), calls
+}
+
+// payloadLookupThrottled is a reflection stream that ends with RESOURCE_EXHAUSTED when it is asked
+// for the payload type.
+type payloadLookupThrottled struct{ grpc.ServerStream }
+
+func (s payloadLookupThrottled) RecvMsg(m any) error {
+	if err := s.ServerStream.RecvMsg(m); err != nil {
+		return err
+	}
+	if request, isRequest := m.(*reflectionv1.ServerReflectionRequest); isRequest && request.GetFileContainingSymbol() == anyPayloadType {
+		return status.Error(codes.ResourceExhausted, "reflection is rate limited")
+	}
+	return nil
+}
+
+// A JSON request the router converts with a type only a node's reflection describes is served when
+// one node's reflection fails that lookup and another's answers it (MAG-5676). The failed lookup is
+// the node's, so the request is tried on the other node, and the node that failed it is neither
+// marked unhealthy nor sent anything. Read as the caller's mistake, the request was refused with
+// INVALID_ARGUMENT whenever the node that failed the lookup was picked first.
+func TestGRPCListener_AJSONRequestWhoseTypeOneNodeFailsToLookUpIsServedByAnother(t *testing.T) {
+	const reads = 20
+	answering, answered := startAnyRequestNode(t, false)
+	throttled, throttledCalls := startAnyRequestNode(t, true)
+	client, endpoints, _ := startProtobufCheckRouterServing(t, anyRequestReadMethod, anyRequestWriteMethod, answering, throttled)
+
+	body := []byte(`{"payload":{"@type":"type.googleapis.com/` + anyPayloadType + `","note":"x"}}`)
+	for i := range reads {
+		_, _, err := invokeRaw(t, client, anyRequestReadMethod, body)
+		require.NoError(t, err, "read %d", i)
+	}
+	require.Equal(t, int32(reads), answered.Load(), "the node whose reflection answers served every read")
+	require.Zero(t, throttledCalls.Load(), "the node that failed the lookup was sent nothing")
+	time.Sleep(200 * time.Millisecond) // a strike would land asynchronously
+	for i, endpoint := range endpoints {
+		require.True(t, endpoint.IsEnabled(), "endpoint %d switched off", i)
+		require.Zero(t, endpoint.ConnectionRefusals, "endpoint %d marked unhealthy", i)
+	}
+}
