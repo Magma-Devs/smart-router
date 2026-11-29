@@ -998,7 +998,7 @@ func (cs *ChainTracker) fetchInitDataWithRetry(ctx context.Context) (err error) 
 		if errors.Is(err, common.ContextDeadlineExceededError) {
 			utils.FormatError("suggestion -- If you encounter a 'context deadline exceeded' error, consider increasing the timeout configuration in the 'node-url' config option. Sometimes, the initial HTTPS/WSS communication takes a long time to establish a connection.", nil)
 		}
-		return utils.FormatError("critical -- failed fetching data from the node, chain tracker creation error", err, utils.Attribute{Key: "endpoint", Value: cs.endpoint})
+		return initFailure(err, cs.endpoint)
 	}
 	// Head-only (MAG-2218): there is no hash to seed a block queue with, and retrying
 	// fetchAllPreviousBlocks would exhaust its attempts and return the "chain tracker creation
@@ -1044,10 +1044,23 @@ func (cs *ChainTracker) fetchInitDataWithRetry(ctx context.Context) (err error) 
 		if errors.Is(err, common.ContextDeadlineExceededError) {
 			utils.FormatError("suggestion -- If you encounter a 'context deadline exceeded' error, consider increasing the timeout configuration in the 'node-url' config option. Sometimes, the initial HTTPS/WSS communication takes a long time to establish a connection.", nil)
 		}
-		return utils.FormatError("critical -- failed fetching data from the node, chain tracker creation error", err, utils.Attribute{Key: "endpoint", Value: cs.endpoint})
+		return initFailure(err, cs.endpoint)
 	}
 	cs.lastRealPoll = time.Now() // the init fetch is this tracker's first real poll
 	return nil
+}
+
+// initFailure is the error init returns when it could not read the node. A poll the router could not
+// build for want of a gRPC method definition (routersession.ErrNoMethodDescriptor) is the router's
+// gap, not the node's failure: the url is held for it and the hold is logged once (MAG-5134), so it
+// is returned without an error line, and the start retry logs it. Any other failure is logged at
+// error, as before.
+func initFailure(err error, endpoint routersession.RPCProviderEndpoint) error {
+	const description = "critical -- failed fetching data from the node, chain tracker creation error"
+	if errors.Is(err, routersession.ErrNoMethodDescriptor) {
+		return utils.FormatErrorSilent(description, err, utils.Attribute{Key: "endpoint", Value: endpoint})
+	}
+	return utils.FormatError(description, err, utils.Attribute{Key: "endpoint", Value: endpoint})
 }
 
 // StartAndServe starts the chain tracker's poll loop. The historical gRPC `IChainTracker`

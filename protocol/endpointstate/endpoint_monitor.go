@@ -775,12 +775,20 @@ func (m *EndpointMonitor) startTrackerWithRetry(tracker chaintracker.IChainTrack
 
 		retryDelay := m.trackerStartRetryDelayAfter(attempt, err)
 		m.setTrackerState(endpointURL, EndpointChainTrackerRetryingStart, err)
-		utils.FormatWarning("ChainTracker startup failed; retrying", err,
+		attrs := []utils.Attribute{
 			utils.LogAttr("endpoint", endpointURL),
 			utils.LogAttr("chainID", m.chainID),
 			utils.LogAttr("attempt", attempt+1),
 			utils.LogAttr("retryDelay", retryDelay),
-		)
+		}
+		// A start that fails for want of a gRPC method definition repeats for as long as the url is
+		// held for it (MAG-5134): the url's height is unknown, not the url down. It is logged once,
+		// on the first failed attempt; later ones are debug.
+		if attempt > 0 && errors.Is(err, routersession.ErrNoMethodDescriptor) {
+			utils.FormatDebug("ChainTracker startup failed; retrying", append(attrs, utils.LogAttr("error", err.Error()))...)
+		} else {
+			utils.FormatWarning("ChainTracker startup failed; retrying", err, attrs...)
+		}
 
 		timer := time.NewTimer(retryDelay)
 		select {

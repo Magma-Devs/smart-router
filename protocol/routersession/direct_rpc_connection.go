@@ -1318,6 +1318,18 @@ func (g *GRPCDirectRPCConnection) SendRequest(
 		// The lookup asks the node, so its failure can name the node: a dial that was refused, or
 		// the url of a client it could not borrow. The line logged here names it; the error, which
 		// relay_end records, does not.
+		//
+		// A missing definition is logged at debug, not error: it is the router's gap, not the node's
+		// failure, and it repeats on every request for the method and on every tracker poll of a url
+		// held for it (MAG-5134), which the hold itself logs once.
+		if errors.Is(err, ErrNoMethodDescriptor) {
+			utils.FormatDebug("no definition of the gRPC method, request not sent",
+				utils.LogAttr("method", methodPath),
+				utils.LogAttr("error", err.Error()),
+				utils.LogAttr("url", g.nodeUrl.Url))
+			return nil, common.WithoutNodeAddress(utils.FormatErrorSilent("failed to get method descriptor", err,
+				utils.LogAttr("method", methodPath)), g.nodeUrl.Url)
+		}
 		return nil, common.WithoutNodeAddress(utils.FormatError("failed to get method descriptor", err,
 			utils.LogAttr("method", methodPath)), g.nodeUrl.Url)
 	}

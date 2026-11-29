@@ -1103,7 +1103,9 @@ func (cp *GrpcChainProxy) methodDescriptorFor(ctx context.Context, descriptorSou
 	}
 	descriptor, err := descriptorSource.FindSymbol(svc)
 	if err != nil {
-		return nil, utils.FormatError("descriptorSource.FindSymbol", err, traceAttrs(ctx)...)
+		// Not logged here: verification reads the failed lookup (resolveMethod) and logs its verdict,
+		// and a url held for it would otherwise log an error on every retry (MAG-5134).
+		return nil, utils.FormatErrorSilent("descriptorSource.FindSymbol", err, traceAttrs(ctx)...)
 	}
 	serviceDescriptor, ok := descriptor.(*desc.ServiceDescriptor)
 	if !ok {
