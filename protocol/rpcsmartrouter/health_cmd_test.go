@@ -238,12 +238,70 @@ func TestCollectHealthProviders_InlineNameIsRedacted(t *testing.T) {
 	assert.True(t, providers[0].nodeUrls[0].AuthConfig.AllowInsecure)
 }
 
-// This command is what an operator reaches for when a config misbehaves, so a gRPC node url the
-// router refuses for its grpc-config (MAG-5134) is reported, and still probed. The router boots
-// without the url, so nothing says it refuses to start.
-func TestCollectHealthProviders_WarnsOfAGRPCNodeURLTheRouterRefuses(t *testing.T) {
+// healthConfigWarnings runs the health command's config read over yaml and returns what it logged.
+func healthConfigWarnings(t *testing.T, yaml string) string {
+	t.Helper()
 	config := filepath.Join(t.TempDir(), "router.yml")
-	require.NoError(t, os.WriteFile(config, []byte(`direct-rpc:
+	require.NoError(t, os.WriteFile(config, []byte(yaml), 0o600))
+	var logged bytes.Buffer
+	t.Cleanup(utils.SetStdLogger(zerolog.New(&logged)))
+	providers, err := collectHealthProviders([]string{config}, false, commonlib.AuthConfig{})
+	require.NoError(t, err)
+	require.NotEmpty(t, providers, "the config is probed anyway")
+	return logged.String()
+}
+
+// This command is what an operator reaches for when a config misbehaves, so it reports what the
+// router's boot does with a gRPC grpc-config (MAG-5134), the same verdict, and still probes every
+// url: a url the router refuses, while the router starts on the rest.
+func TestCollectHealthProviders_WarnsOfAGRPCNodeURLTheRouterRefuses(t *testing.T) {
+	logged := healthConfigWarnings(t, `endpoints:
+  - chain-id: "COSMOSHUB"
+    api-interface: "grpc"
+    network-address: "127.0.0.1:0"
+direct-rpc:
+  - name: "cosmos-grpc"
+    chain-id: "COSMOSHUB"
+    api-interface: "grpc"
+    node-urls:
+      - url: "grpcs://cosmos-grpc.example:443"
+      - url: "grpcs://cosmos-grpc-file.example:443"
+        grpc-config:
+          descriptor-source: "file"
+`)
+	require.Contains(t, logged, "the router will refuse this gRPC node url for its grpc-config")
+	require.Contains(t, logged, "descriptor-set-path is required")
+	require.NotContains(t, logged, "REFUSE TO START", "the router starts on the other url")
+}
+
+// When boot would refuse to start, because no listener is left once the refused urls are out, the
+// health command says so, as it says for a duplicate provider name.
+func TestCollectHealthProviders_SaysTheRouterRefusesToStartWhenBootWould(t *testing.T) {
+	logged := healthConfigWarnings(t, `endpoints:
+  - chain-id: "COSMOSHUB"
+    api-interface: "grpc"
+    network-address: "127.0.0.1:0"
+direct-rpc:
+  - name: "cosmos-grpc"
+    chain-id: "COSMOSHUB"
+    api-interface: "grpc"
+    node-urls:
+      - url: "grpcs://cosmos-grpc.example:443"
+        grpc-config:
+          descriptor-source: "file"
+`)
+	require.Contains(t, logged, "REFUSE TO START")
+	require.Contains(t, logged, "the router will not start this listener")
+}
+
+// Hybrid with no descriptor-set-path runs as reflection alone, as boot runs it: health warns of it and
+// does not say the router refuses it.
+func TestCollectHealthProviders_HybridWithoutAPathRunsAsReflection(t *testing.T) {
+	logged := healthConfigWarnings(t, `endpoints:
+  - chain-id: "COSMOSHUB"
+    api-interface: "grpc"
+    network-address: "127.0.0.1:0"
+direct-rpc:
   - name: "cosmos-grpc"
     chain-id: "COSMOSHUB"
     api-interface: "grpc"
@@ -251,17 +309,10 @@ func TestCollectHealthProviders_WarnsOfAGRPCNodeURLTheRouterRefuses(t *testing.T
       - url: "grpcs://cosmos-grpc.example:443"
         grpc-config:
           descriptor-source: "hybrid"
-`), 0o600))
-	var logged bytes.Buffer
-	t.Cleanup(utils.SetStdLogger(zerolog.New(&logged)))
-
-	providers, err := collectHealthProviders([]string{config}, false, commonlib.AuthConfig{})
-
-	require.NoError(t, err)
-	require.Len(t, providers, 1, "the config is probed anyway")
-	require.Contains(t, logged.String(), "the router will refuse this gRPC node url for its grpc-config")
-	require.Contains(t, logged.String(), "descriptor-set-path is required")
-	require.NotContains(t, logged.String(), "REFUSE TO START", "the router boots; only the url is refused")
+`)
+	require.Contains(t, logged, "the router runs this gRPC node url as reflection alone")
+	require.NotContains(t, logged, "refuse")
+	require.NotContains(t, logged, "REFUSE TO START")
 }
 
 // --- the per-url probe, against local upstreams ---------------------------------

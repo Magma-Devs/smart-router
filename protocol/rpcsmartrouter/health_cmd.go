@@ -281,15 +281,11 @@ func collectHealthProviders(args []string, includeBackup bool, inlineAuth common
 	if err := routersession.ValidateUniqueProviderNames(lists...); err != nil {
 		utils.FormatWarning("the router will REFUSE TO START on this config — probing it anyway", err)
 	}
-	// A gRPC node url whose grpc-config the router refuses (MAG-5134) is reported the same way, and
-	// probed: the router boots without the url and serves its chain from the others.
-	for _, refusal := range routersession.GRPCConfigRefusals(lists...) {
-		utils.FormatWarning("the router will refuse this gRPC node url for its grpc-config — probing it anyway", nil,
-			utils.LogAttr("chainID", refusal.ChainID),
-			utils.LogAttr("provider", refusal.Provider),
-			utils.LogAttr("url", refusal.URL),
-			utils.LogAttr("reason", refusal.Reason))
-	}
+	// What boot does with the config's gRPC grpc-configs (MAG-5134), the same verdict
+	// (decideGRPCConfigs) over the same lists, backups included whether or not they are probed:
+	// each url it refuses or runs other than its config reads, each listener it does not start, and
+	// whether it starts at all. Every url is still probed.
+	reportGRPCConfigVerdict(lists, includeBackup)
 
 	var providers []healthProvider
 	for _, static := range lists {
@@ -303,6 +299,50 @@ func collectHealthProviders(args []string, includeBackup bool, inlineAuth common
 		}
 	}
 	return providers, nil
+}
+
+// reportGRPCConfigVerdict warns of what the router's boot does with the config's gRPC grpc-configs
+// (decideGRPCConfigs): a refusal to start, a listener it does not start, a url it refuses, a url it
+// runs as reflection alone. lists are the provider lists read, the static one first, and the backup
+// one when includeBackup; the backup list is read here when it was not, since boot reads it.
+func reportGRPCConfigVerdict(lists [][]*routersession.RPCStaticProviderEndpoint, includeBackup bool) {
+	var static, backup []*routersession.RPCStaticProviderEndpoint
+	if len(lists) > 0 {
+		static = lists[0]
+	}
+	switch {
+	case includeBackup && len(lists) > 1:
+		backup = lists[1]
+	case !includeBackup && viper.IsSet(commonlib.BackupDirectRPCConfigName):
+		backup, _ = ParseStaticProviderEndpoints(viper.GetViper(), commonlib.BackupDirectRPCConfigName)
+	}
+	var listeners []*routersession.RPCEndpoint
+	if viper.IsSet(commonlib.EndpointsConfigName) {
+		listeners, _ = ParseEndpoints(viper.GetViper())
+	}
+	verdict := decideGRPCConfigs(listeners, static, backup)
+	if verdict.err != nil {
+		utils.FormatWarning("the router will REFUSE TO START on this config — probing it anyway", verdict.err)
+	}
+	for _, listener := range verdict.droppedListeners {
+		utils.FormatWarning("the router will not start this listener: every static gRPC node url of its chain is refused for its grpc-config", nil,
+			utils.LogAttr("chainID", listener.ChainID),
+			utils.LogAttr("apiInterface", listener.ApiInterface))
+	}
+	for _, refusal := range verdict.refusals {
+		utils.FormatWarning("the router will refuse this gRPC node url for its grpc-config — probing it anyway", nil,
+			utils.LogAttr("chainID", refusal.ChainID),
+			utils.LogAttr("provider", refusal.Provider),
+			utils.LogAttr("url", refusal.URL),
+			utils.LogAttr("reason", refusal.Reason))
+	}
+	for _, warning := range verdict.warnings {
+		utils.FormatWarning("the router runs this gRPC node url as reflection alone", nil,
+			utils.LogAttr("chainID", warning.ChainID),
+			utils.LogAttr("provider", warning.Provider),
+			utils.LogAttr("url", warning.URL),
+			utils.LogAttr("reason", warning.Reason))
+	}
 }
 
 // runHealthProbes probes up to opts.concurrency providers at once and flattens their

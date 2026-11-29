@@ -250,7 +250,10 @@ type rpcSmartRouterStartOptions struct {
 	stateShare               bool
 	staticProvidersList      []*routersession.RPCStaticProviderEndpoint // define static providers as primary providers
 	backupProvidersList      []*routersession.RPCStaticProviderEndpoint // define backup providers as emergency fallback when no providers available
-	upstreamSelectorConfig   provideroptimizer.UpstreamSelectorConfig
+	// configuredProviderNames is every provider name in the config as written, before a gRPC node
+	// url is refused for its grpc-config (refuseGRPCConfigs); nil reads the two lists above.
+	configuredProviderNames []string
+	upstreamSelectorConfig  provideroptimizer.UpstreamSelectorConfig
 	// bootBarrier holds every endpoint at its configuration check until all have passed theirs, so one
 	// refused configuration stops the router before any endpoint binds (MAG-3604; see
 	// cross_validation_boot.go). Set by Start; nil when an endpoint is created on its own, in which case
@@ -2849,9 +2852,11 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 	// provider configured only for another chain or interface has no URL for this route, which is
 	// the provider-unavailable reply, not the caller's mistake: only a name the router does not
 	// have at all is (Part I R-Q).
-	configuredNames := make([]string, 0, len(options.staticProvidersList)+len(options.backupProvidersList))
-	for _, provider := range slices.Concat(options.staticProvidersList, options.backupProvidersList) {
-		configuredNames = append(configuredNames, provider.Name)
+	// A provider every url of which was refused for its grpc-config is still a configured name
+	// (configuredProviderNames, read before the refusal): pinning it is unavailable, not unknown.
+	configuredNames := options.configuredProviderNames
+	if configuredNames == nil {
+		configuredNames = configuredProviderNames(options.staticProvidersList, options.backupProvidersList)
 	}
 	sessionManager.SetConfiguredProviderNames(configuredNames)
 	// Cross-pod sticky sessions. Gated on --shared-state, the same operator signal the chain-tip
@@ -3648,7 +3653,9 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 				return utils.FormatError("invalid direct-rpc endpoints definition", err)
 			}
 			// A gRPC node url whose grpc-config the router cannot run as written is refused on its
-			// own, and the rest of the config boots (MAG-5134). See refuseGRPCConfigs.
+			// own, and the rest of the config boots (MAG-5134). See refuseGRPCConfigs. The names as
+			// configured are kept, so a pinned provider that lost every url is unavailable, not unknown.
+			providerNames := configuredProviderNames(directRPCEndpoints, backupDirectRPCEndpoints)
 			rpcEndpoints, directRPCEndpoints, backupDirectRPCEndpoints, err = refuseGRPCConfigs(rpcEndpoints, directRPCEndpoints, backupDirectRPCEndpoints)
 			if err != nil {
 				return err
@@ -3922,6 +3929,7 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 				stateShare:               rpcSmartRouterSharedState,
 				staticProvidersList:      directRPCEndpoints,
 				backupProvidersList:      backupDirectRPCEndpoints,
+				configuredProviderNames:  providerNames,
 				upstreamSelectorConfig:   upstreamSelectorConfig,
 			})
 			if err != nil {

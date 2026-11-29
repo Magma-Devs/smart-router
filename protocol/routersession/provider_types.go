@@ -162,24 +162,26 @@ type GRPCConfigRefusal struct {
 // GRPCConfigRefusals returns the gRPC node urls of lists the router refuses for their grpc-config
 // (MAG-5134), across providers and tiers, in the order the lists give them:
 //   - a url whose grpc-config is not valid on its own (common.GrpcConfig.Validate: an unknown
-//     descriptor-source, file or hybrid without a descriptor-set-path, a reflection-timeout out of
-//     bounds);
+//     descriptor-source, file without a descriptor-set-path, a reflection-timeout out of bounds);
 //   - a url whose descriptor resolution, as it behaves (common.GrpcConfig.EffectiveDescriptorConfig),
-//     differs from the chain's: the first valid gRPC url of the chain, in list order, sets it. The
-//     chain's method definitions are shared by all its providers and its block parsing resolves
-//     through one registry, so urls that disagree parsed against a different descriptor set from one
-//     run to the next.
+//     is not the chain's. The chain's is the one most of its valid gRPC urls declare, so the choice
+//     does not depend on the order the config lists them in. When two or more are declared by
+//     equally many urls, none is the chain's, and every valid gRPC url of the chain is refused: the
+//     config has to say which one it means. The chain's method definitions are shared by all its
+//     providers and its block parsing resolves through one registry, so urls that disagree parsed
+//     against a different descriptor set from one run to the next.
 //
 // Only the url is refused: the router boots, and serves the chain from its other urls. A path a
-// reflection url leaves behind is not read, and the same file written two ways is one path, so
-// neither is a disagreement.
+// reflection url leaves behind is not read, the same file written two ways is one path, and hybrid
+// without a path runs as reflection (GRPCConfigWarnings), so none of these is a disagreement.
 func GRPCConfigRefusals(lists ...[]*RPCStaticProviderEndpoint) []GRPCConfigRefusal {
-	type chainConfig struct {
+	type candidate struct {
+		refusal   GRPCConfigRefusal
 		effective common.GrpcDescriptorConfig
-		url       string
 	}
-	chains := map[string]chainConfig{}
 	var refusals []GRPCConfigRefusal
+	var candidates []candidate
+	counts := map[string]map[common.GrpcDescriptorConfig]int{} // chain -> effective config -> urls
 	for _, list := range lists {
 		for _, ext := range list {
 			if ext == nil || ext.ApiInterface != spectypes.APIInterfaceGrpc {
@@ -187,27 +189,107 @@ func GRPCConfigRefusals(lists ...[]*RPCStaticProviderEndpoint) []GRPCConfigRefus
 			}
 			for i := range ext.NodeUrls {
 				url := &ext.NodeUrls[i]
-				redacted := utils.RedactURL(url.Url)
-				refuse := func(reason string) {
-					refusals = append(refusals, GRPCConfigRefusal{ChainID: ext.ChainID, Provider: ext.Name, URL: redacted, Reason: reason, endpoint: ext, index: i})
-				}
+				refusal := GRPCConfigRefusal{ChainID: ext.ChainID, Provider: ext.Name, URL: utils.RedactURL(url.Url), endpoint: ext, index: i}
 				if err := url.GrpcConfig.Validate(); err != nil {
-					refuse(err.Error())
+					refusal.Reason = err.Error()
+					refusals = append(refusals, refusal)
 					continue
 				}
 				effective := url.GrpcConfig.EffectiveDescriptorConfig()
-				chain, seen := chains[ext.ChainID]
-				if !seen {
-					chains[ext.ChainID] = chainConfig{effective: effective, url: redacted}
-					continue
+				if counts[ext.ChainID] == nil {
+					counts[ext.ChainID] = map[common.GrpcDescriptorConfig]int{}
 				}
-				if effective != chain.effective {
-					refuse(fmt.Sprintf("descriptor-source %s differs from the chain's, %s, which %s declared first: every gRPC node url of a chain must declare the same descriptor-source and descriptor-set-path", effective, chain.effective, chain.url))
+				counts[ext.ChainID][effective]++
+				candidates = append(candidates, candidate{refusal: refusal, effective: effective})
+			}
+		}
+	}
+	for _, c := range candidates {
+		byConfig := counts[c.refusal.ChainID]
+		if len(byConfig) < 2 {
+			continue
+		}
+		chainConfig, tied := mostDeclared(byConfig)
+		switch {
+		case tied:
+			c.refusal.Reason = fmt.Sprintf("the chain's gRPC node urls declare %s equally often, so none is the chain's: every gRPC node url of a chain must declare the same descriptor-source and descriptor-set-path", describeConfigs(byConfig))
+		case c.effective != chainConfig:
+			c.refusal.Reason = fmt.Sprintf("descriptor-source %s differs from the chain's, %s, which most of its gRPC node urls declare: every gRPC node url of a chain must declare the same descriptor-source and descriptor-set-path", c.effective, chainConfig)
+		default:
+			continue
+		}
+		refusals = append(refusals, c.refusal)
+	}
+	return inListOrder(lists, refusals)
+}
+
+// mostDeclared is the effective config the most urls declare, and whether another is declared as
+// often.
+func mostDeclared(byConfig map[common.GrpcDescriptorConfig]int) (chosen common.GrpcDescriptorConfig, tied bool) {
+	best := -1
+	for config, n := range byConfig {
+		switch {
+		case n > best:
+			chosen, best, tied = config, n, false
+		case n == best:
+			tied = true
+		}
+	}
+	return chosen, tied
+}
+
+// describeConfigs lists the configs a chain's urls declare, sorted, for a refusal's reason.
+func describeConfigs(byConfig map[common.GrpcDescriptorConfig]int) string {
+	described := make([]string, 0, len(byConfig))
+	for config, n := range byConfig {
+		described = append(described, fmt.Sprintf("%s (%d)", config, n))
+	}
+	sort.Strings(described)
+	return strings.Join(described, ", ")
+}
+
+// inListOrder sorts refusals by where their url sits in lists.
+func inListOrder(lists [][]*RPCStaticProviderEndpoint, refusals []GRPCConfigRefusal) []GRPCConfigRefusal {
+	position := map[*RPCStaticProviderEndpoint]int{}
+	for _, list := range lists {
+		for _, ext := range list {
+			if _, seen := position[ext]; !seen {
+				position[ext] = len(position)
+			}
+		}
+	}
+	sort.SliceStable(refusals, func(i, j int) bool {
+		if pi, pj := position[refusals[i].endpoint], position[refusals[j].endpoint]; pi != pj {
+			return pi < pj
+		}
+		return refusals[i].index < refusals[j].index
+	})
+	return refusals
+}
+
+// GRPCConfigWarnings returns the gRPC node urls of lists the router runs other than their
+// grpc-config reads: hybrid with no descriptor-set-path, which runs as reflection alone
+// (common.GrpcConfig.HybridWithoutPath), as the router always ran it. Reason says so. They are
+// warned of at boot, not refused.
+func GRPCConfigWarnings(lists ...[]*RPCStaticProviderEndpoint) []GRPCConfigRefusal {
+	var warnings []GRPCConfigRefusal
+	for _, list := range lists {
+		for _, ext := range list {
+			if ext == nil || ext.ApiInterface != spectypes.APIInterfaceGrpc {
+				continue
+			}
+			for i := range ext.NodeUrls {
+				if ext.NodeUrls[i].GrpcConfig.HybridWithoutPath() {
+					warnings = append(warnings, GRPCConfigRefusal{
+						ChainID: ext.ChainID, Provider: ext.Name, URL: utils.RedactURL(ext.NodeUrls[i].Url),
+						Reason:   "descriptor-source hybrid has no descriptor-set-path, so the url runs as reflection alone",
+						endpoint: ext, index: i,
+					})
 				}
 			}
 		}
 	}
-	return refusals
+	return warnings
 }
 
 // WithoutGRPCConfigRefusals returns list without the node urls refusals name: each provider that

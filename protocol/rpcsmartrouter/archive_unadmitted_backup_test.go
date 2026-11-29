@@ -64,8 +64,9 @@ func bootEndpoint(t *testing.T, chainID, apiInterface, specPath string, primarie
 	return server
 }
 
-// bootEndpointRouter is bootEndpoint returning the router too.
-func bootEndpointRouter(t *testing.T, chainID, apiInterface, specPath string, primaries, backups []*routersession.RPCStaticProviderEndpoint, cache performance.CacheBackend) (*RPCSmartRouter, *RPCSmartRouterServer) {
+// bootEndpointRouter is bootEndpoint returning the router too. configure, when given, edits the
+// start options before the endpoint is created.
+func bootEndpointRouter(t *testing.T, chainID, apiInterface, specPath string, primaries, backups []*routersession.RPCStaticProviderEndpoint, cache performance.CacheBackend, configure ...func(*rpcSmartRouterStartOptions)) (*RPCSmartRouter, *RPCSmartRouterServer) {
 	t.Helper()
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
@@ -90,6 +91,9 @@ func bootEndpointRouter(t *testing.T, chainID, apiInterface, specPath string, pr
 		cmdFlags:            common.ConsumerCmdFlags{StaticSpecPaths: []string{specPath}},
 		staticProvidersList: primaries,
 		backupProvidersList: backups,
+	}
+	for _, edit := range configure {
+		edit(options)
 	}
 	err = rpsr.CreateSmartRouterEndpoint(ctx, endpoint, make(chan error, 1), &common.SafeSyncMap[string, *provideroptimizer.ProviderOptimizer]{},
 		map[string]*sync.Mutex{chainID: {}}, options, "test-router", logs, nil, metricsManager, nil)

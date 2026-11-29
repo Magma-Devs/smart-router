@@ -498,8 +498,11 @@ func (c GrpcDescriptorConfig) String() string {
 // and the descriptor set path only where the source reads one ("file" and "hybrid"), cleaned and
 // made absolute, so the same file written two ways ("./x.protoset", "/etc/router/x.protoset" run
 // from /etc/router) is one config. A path a "reflection" url leaves behind is not read, and is
-// not part of it.
+// not part of it. "hybrid" with no path runs as reflection alone (HybridWithoutPath), and is that.
 func (gc *GrpcConfig) EffectiveDescriptorConfig() GrpcDescriptorConfig {
+	if gc.HybridWithoutPath() {
+		return GrpcDescriptorConfig{Source: GrpcDescriptorSourceReflection}
+	}
 	effective := GrpcDescriptorConfig{Source: gc.GetDescriptorSource()}
 	if gc == nil || !gc.NeedsDescriptorFile() || gc.DescriptorSetPath == "" {
 		return effective
@@ -509,6 +512,13 @@ func (gc *GrpcConfig) EffectiveDescriptorConfig() GrpcDescriptorConfig {
 		effective.Path = absolute
 	}
 	return effective
+}
+
+// HybridWithoutPath reports a "hybrid" grpc-config with no descriptor-set-path. It runs as
+// reflection alone (DescriptorSourceForNode), as the router always ran it; the router warns of it at
+// boot rather than refusing the url (MAG-5134).
+func (gc *GrpcConfig) HybridWithoutPath() bool {
+	return gc != nil && gc.GetDescriptorSource() == GrpcDescriptorSourceHybrid && gc.DescriptorSetPath == ""
 }
 
 // NeedsDescriptorFile returns true if descriptor source requires a file path
@@ -538,8 +548,10 @@ func (gc *GrpcConfig) Validate() error {
 	}
 
 	// Validate descriptor path is provided when needed
-	if gc.NeedsDescriptorFile() && gc.DescriptorSetPath == "" {
-		return utils.FormatError("descriptor-set-path is required when descriptor-source is file or hybrid", nil,
+	// "file" reads nothing else, so it cannot run without a path. "hybrid" without one runs as
+	// reflection alone (HybridWithoutPath), and is not invalid.
+	if source == GrpcDescriptorSourceFile && gc.DescriptorSetPath == "" {
+		return utils.FormatError("descriptor-set-path is required when descriptor-source is file", nil,
 			utils.LogAttr("descriptor_source", source))
 	}
 
