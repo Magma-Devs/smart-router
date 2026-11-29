@@ -28,17 +28,19 @@ import (
 // and Tendermint RPC the client is told it (MAG-5232; Part I R-L; Part IV sections 4 and 5). Each
 // copy's failure is read for what it proves about the transaction:
 //
-//   - refused: the copy was answered 401, 402, 403 or 429, a refusal by status;
+//   - refused: the copy was answered 401, 402 or 403, a refusal by status;
 //   - not sent: transport proof that no byte of it left the router (a refused connection, a DNS,
 //     TLS or network failure before the request was written);
-//   - may have run: anything else. A timeout, a cut connection, any other status (a 5xx above all,
-//     often from a gateway that had already passed the transaction to a node), or a 2xx that is not
-//     JSON-RPC (an HTML page, an empty body, {}).
+//   - may have run: anything else. A timeout, a cut connection, a 429, any other status (a 5xx above
+//     all, often from a gateway that had already passed the transaction to a node), or a 2xx that is
+//     not JSON-RPC (an HTML page, an empty body, {}). A 429 can come from a gateway that throttled
+//     after it had passed the transaction on, so it does not prove the node did not run it.
 //
 // One copy that may have run makes the outcome unknown, whatever the others answered, and the client
-// gets the router's OUTCOME_UNKNOWN reply rather than a node's 5xx, which reads as "failed" and gets a
-// new transaction signed. Otherwise a refusal makes it rejected and the client gets the best-ranked
-// node reply (relaycore.failureKind), and with neither it was not sent.
+// gets the router's OUTCOME_UNKNOWN reply rather than a node's 5xx or 429, which read as "failed" and
+// get a new transaction signed. A write every copy answered with 429 is unknown, and so is one with a
+// 429 beside a 403. Otherwise a refusal makes it rejected and the client gets the best-ranked node
+// reply (relaycore.failureKind), and with neither it was not sent.
 //
 // A copy that answered with the node's own JSON-RPC reply ("nonce too low", "already known",
 // "insufficient funds"), under a 2xx or under any status but 401, 402, 403 and 429 (bitcoind sends
@@ -81,8 +83,8 @@ type writeVerdict struct {
 }
 
 // errUnclearWriteErrorAnswer: every copy came back, at least one with an answer that does not prove
-// the node refused the transaction: a status other than 401, 402, 403 and 429, or a 2xx that is not
-// JSON-RPC.
+// the node refused the transaction: a status other than 401, 402 and 403 (a 429 included), or a 2xx
+// that is not JSON-RPC.
 var errUnclearWriteErrorAnswer = &unclearWriteError{reason: "a node answered with an error that does not prove the transaction was refused"}
 
 // copyEvidence is what one copy's failure proves about the write.
@@ -200,7 +202,9 @@ func protocolErrorEvidence(protocolError relaycore.RelayError) copyEvidence {
 		return statusEvidence(httpErr.StatusCode)
 	}
 	if errors.Is(protocolError.Err, common.StatusCodeError429) {
-		return copyRefused
+		// A throttle with no status to read (a WebSocket handshake's 429, a gRPC RESOURCE_EXHAUSTED):
+		// as a 429 under a status, it does not prove the node did not run the transaction.
+		return copyMayHaveRun
 	}
 	switch protocolError.RouterError {
 	case common.RouterErrorConnectionRefused, common.RouterErrorDNSFailure, common.RouterErrorTLSMismatch, common.RouterErrorNetworkUnreachable:
@@ -211,11 +215,11 @@ func protocolErrorEvidence(protocolError relaycore.RelayError) copyEvidence {
 	}
 }
 
-// statusEvidence reads a copy's HTTP status: 401, 402, 403 and 429 refuse it; any other status,
-// a 2xx that is not JSON-RPC included, does not prove the node did not run it.
+// statusEvidence reads a copy's HTTP status: 401, 402 and 403 refuse it; any other status, a 429 and a
+// 2xx that is not JSON-RPC included, does not prove the node did not run it.
 func statusEvidence(status int) copyEvidence {
 	switch status {
-	case http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden, http.StatusTooManyRequests:
+	case http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden:
 		return copyRefused
 	default:
 		return copyMayHaveRun

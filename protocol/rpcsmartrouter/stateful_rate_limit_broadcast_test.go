@@ -240,7 +240,9 @@ func sendWriteWithDirectives(t *testing.T, tc writeInterfaceCase, chainParser ch
 // not the answer, so the broadcast keeps waiting for the sibling that is still executing the
 // transaction, and returns that sibling's reply. Every interface turns the upstream's 429 into a
 // failed attempt rather than a result (relayInnerDirect), and an in-body RESOURCE_EXHAUSTED is a
-// node error, so neither can win the broadcast. When every provider answers 429 the client gets 503.
+// node error, so neither can win the broadcast. When every provider answers 429, a JSON-RPC or
+// Tendermint RPC write's outcome is unknown (a 429 does not prove the node did not run it), and a
+// REST or GraphQL write gets the node's own 429.
 //
 // This is the premise of sending a write to a provider that is held off after a 429 (MAG-4388): if
 // a still-limited provider's instant 429 could end the broadcast, broadcasting to it would hand
@@ -300,8 +302,12 @@ func TestStatefulBroadcastWaitsThroughARateLimit(t *testing.T) {
 				result, err := sendWrite(t, tc, chainParser, server)
 				require.Error(t, err, "no provider executed the write")
 				require.NotNil(t, result)
-				require.Equal(t, http.StatusTooManyRequests, result.StatusCode,
-					"every provider refused for rate: the client gets the node's own 429, not a router-made 503 (MAG-4481)")
+				if writeOutcomeStatedOn(tc.apiInterface) {
+					requireUnknownWriteResult(t, result)
+				} else {
+					require.Equal(t, http.StatusTooManyRequests, result.StatusCode,
+						"every provider refused for rate: the client gets the node's own 429, not a router-made 503 (MAG-4481)")
+				}
 				require.Equal(t, int64(1), atomic.LoadInt64(&hits[0]))
 				require.Equal(t, int64(1), atomic.LoadInt64(&hits[1]))
 			})

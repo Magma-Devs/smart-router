@@ -21,9 +21,10 @@ import (
 	"github.com/magma-Devs/smart-router/utils/rand"
 )
 
-// What one copy's failure proves about a write (MAG-5232 Expected 1, 2 and 5): 401, 402, 403 and 429
-// refuse it; a failure before the request was written proves it was not sent; anything else may
-// have run, a reset and a timeout above all, which arrive after the request was on the wire.
+// What one copy's failure proves about a write (MAG-5232 Expected 1, 2 and 5): 401, 402 and 403 refuse
+// it; a failure before the request was written proves it was not sent; anything else may have run, a
+// reset and a timeout above all, which arrive after the request was on the wire, and a 429, which a
+// gateway can send after it passed the transaction on.
 func TestProtocolErrorEvidence(t *testing.T) {
 	wrapped := func(routerError *common.RouterError) relaycore.RelayError {
 		return relaycore.RelayError{Err: common.NewRouterErrorWrapping(routerError, errors.New("cause")), RouterError: routerError}
@@ -39,8 +40,8 @@ func TestProtocolErrorEvidence(t *testing.T) {
 		{"401", status(http.StatusUnauthorized), copyRefused},
 		{"402", status(http.StatusPaymentRequired), copyRefused},
 		{"403", status(http.StatusForbidden), copyRefused},
-		{"429", status(http.StatusTooManyRequests), copyRefused},
-		{"a typed 429 with no status", relaycore.RelayError{Err: common.RateLimited(errors.New("handshake"), 0)}, copyRefused},
+		{"429", status(http.StatusTooManyRequests), copyMayHaveRun},
+		{"a typed 429 with no status", relaycore.RelayError{Err: common.RateLimited(errors.New("handshake"), 0)}, copyMayHaveRun},
 		{"400", status(http.StatusBadRequest), copyMayHaveRun},
 		{"404", status(http.StatusNotFound), copyMayHaveRun},
 		{"500", status(http.StatusInternalServerError), copyMayHaveRun},

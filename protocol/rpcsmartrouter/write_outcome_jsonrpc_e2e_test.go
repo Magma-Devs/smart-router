@@ -179,13 +179,13 @@ func TestJSONRPCWrite_MaskedModeKeepsTheUnknownReply(t *testing.T) {
 	requireUnknownWrite(t, send(), `77`, evmRawTxKeccak(t))
 }
 
-// Every copy refused by status, 401, 402, 403 or 429: the client gets the best-ranked node reply as
-// it came, with Router-Write-Outcome: rejected and the hash (MAG-5232 Expected 2, tests 6 and 7).
+// Every copy refused by status, 401, 402 or 403: the client gets the best-ranked node reply as it
+// came, with Router-Write-Outcome: rejected and the hash (MAG-5232 Expected 2, tests 6 and 7). A 429
+// is not a refusal: TestJSONRPCWrite_AThrottledCopyMakesTheOutcomeUnknown.
 func TestJSONRPCWrite_RejectedByStatusIsTheNodesReply(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
 	}
-	const throttled = `{"code":-32007,"message":"50/second request limit reached"}`
 	for _, c := range []struct {
 		name       string
 		statuses   [2]int
@@ -193,18 +193,13 @@ func TestJSONRPCWrite_RejectedByStatusIsTheNodesReply(t *testing.T) {
 		wantBody   string
 	}{
 		{"every copy answered 401", [2]int{401, 401}, 401, `{"message":"refused"}`},
+		{"every copy answered 402", [2]int{402, 402}, 402, `{"message":"refused"}`},
 		{"every copy answered 403", [2]int{403, 403}, 403, `{"message":"refused"}`},
-		{"every copy answered 429", [2]int{429, 429}, 429, throttled},
-		{"a 403 and a 429: the 429", [2]int{403, 429}, 429, throttled},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			upstreams := make([]string, 2)
 			for i, status := range c.statuses {
-				body := `{"message":"refused"}`
-				if status == http.StatusTooManyRequests {
-					body = throttled
-				}
-				upstreams[i] = answeringUpstream(t, status, body, "application/json")
+				upstreams[i] = answeringUpstream(t, status, `{"message":"refused"}`, "application/json")
 			}
 			read := startFailedReplyRouter(t, evmWrite, upstreams...)()
 			require.Equal(t, c.wantStatus, read.status, read.body)
@@ -212,6 +207,46 @@ func TestJSONRPCWrite_RejectedByStatusIsTheNodesReply(t *testing.T) {
 			require.Equal(t, writeOutcomeRejected, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
 			require.Equal(t, evmRawTxKeccak(t), read.header.Get(common.TX_HASH_HEADER_NAME))
 			require.NotEmpty(t, read.guid)
+		})
+	}
+}
+
+// A 429 does not prove the node did not run the transaction: a gateway can throttle after it passed
+// the write on. So a write every copy answered with 429 is unknown, and so is one with a 429 beside a
+// 403, on JSON-RPC and Tendermint RPC: the client gets the router's OUTCOME_UNKNOWN reply, with the
+// hash where the chain has a formula, not the node's 429, which reads as "rejected" and gets a new
+// transaction signed.
+func TestJSONRPCWrite_AThrottledCopyMakesTheOutcomeUnknown(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	const throttledBody = `{"code":-32007,"message":"50/second request limit reached"}`
+	throttled := func(t *testing.T) string {
+		return answeringUpstream(t, http.StatusTooManyRequests, throttledBody, "application/json")
+	}
+	refused := func(t *testing.T) string {
+		return answeringUpstream(t, http.StatusForbidden, `{"message":"refused"}`, "application/json")
+	}
+	for _, c := range []struct {
+		name      string
+		iface     failedReplyInterface
+		hashed    bool
+		upstreams []func(t *testing.T) string
+	}{
+		{"jsonrpc: every copy answered 429", evmWrite, true, []func(t *testing.T) string{throttled, throttled}},
+		{"jsonrpc: a 403 and a 429", evmWrite, true, []func(t *testing.T) string{refused, throttled}},
+		{"tendermintrpc: every copy answered 429", tendermintPostWrite, false, []func(t *testing.T) string{throttled, throttled}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			upstreams := make([]string, len(c.upstreams))
+			for i, upstream := range c.upstreams {
+				upstreams[i] = upstream(t)
+			}
+			txHash := ""
+			if c.hashed {
+				txHash = evmRawTxKeccak(t)
+			}
+			requireUnknownWrite(t, startFailedReplyRouter(t, c.iface, upstreams...)(), `77`, txHash)
 		})
 	}
 }

@@ -163,8 +163,9 @@ func TestRead_KeepsTheCallersRelayTimeout(t *testing.T) {
 
 // When every provider failed, the client gets the answer of the best kind, not the first to arrive
 // (MAG-5232 Expected 8, test 13; MAG-5061 item 2): one provider answers 403 at once, the other 429
-// after 300 ms, and the client gets the 429, on a write and on a read. A 403 is about the router's
-// key; a rate limit passes on its own. On main the 403, a node error, beat the 429.
+// after 300 ms, and a read gets the 429. A 403 is about the router's key; a rate limit passes on its
+// own. On main the 403, a node error, beat the 429. The same write is unknown: a 429 does not prove
+// the node did not run it, so the client gets the router's OUTCOME_UNKNOWN reply.
 func TestEveryProviderFailed_A429BeatsA403(t *testing.T) {
 	rand.InitRandomSeed()
 	const refusal = `{"jsonrpc":"2.0","id":1,"error":{"code":-32002,"message":"key disabled"}}`
@@ -174,13 +175,14 @@ func TestEveryProviderFailed_A429BeatsA403(t *testing.T) {
 	read.body = `{"jsonrpc":"2.0","method":"eth_chainId","params":[],"id":1}`
 
 	for _, c := range []struct {
-		name string
-		send func(t *testing.T, chainParser chainlib.ChainParser, server *RPCSmartRouterServer) (*common.RelayResult, error)
+		name    string
+		unknown bool // the write's outcome is unknown
+		send    func(t *testing.T, chainParser chainlib.ChainParser, server *RPCSmartRouterServer) (*common.RelayResult, error)
 	}{
-		{"write", func(t *testing.T, chainParser chainlib.ChainParser, server *RPCSmartRouterServer) (*common.RelayResult, error) {
+		{"write", true, func(t *testing.T, chainParser chainlib.ChainParser, server *RPCSmartRouterServer) (*common.RelayResult, error) {
 			return sendWrite(t, tc, chainParser, server)
 		}},
-		{"read", func(t *testing.T, chainParser chainlib.ChainParser, server *RPCSmartRouterServer) (*common.RelayResult, error) {
+		{"read", false, func(t *testing.T, chainParser chainlib.ChainParser, server *RPCSmartRouterServer) (*common.RelayResult, error) {
 			return sendRead(t, read, chainParser, server)
 		}},
 	} {
@@ -195,6 +197,10 @@ func TestEveryProviderFailed_A429BeatsA403(t *testing.T) {
 			require.NotNil(t, result)
 			require.Equal(t, int64(1), atomic.LoadInt64(&hits[0]), "setup: both providers were asked")
 			require.Equal(t, int64(1), atomic.LoadInt64(&hits[1]), "setup: both providers were asked")
+			if c.unknown {
+				requireUnknownWriteResult(t, result)
+				return
+			}
 			require.Equal(t, http.StatusTooManyRequests, result.StatusCode)
 			cf := result.GetClientFacing()
 			require.NotNil(t, cf, "the 429 is forwarded as the upstream sent it")
