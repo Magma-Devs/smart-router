@@ -656,7 +656,7 @@ func (dgm *DirectGRPCSubscriptionManager) createNewSubscription(
 	// Verify it's a server-streaming method
 	if !methodDesc.IsServerStreaming() {
 		pool.NotifyStreamRemoved(conn)
-		return nil, nil, fmt.Errorf("method %s is not a server-streaming method", methodPath)
+		return nil, nil, fmt.Errorf("%w: %s", chainlib.ErrSubscriptionMethodNotServerStreaming, methodPath)
 	}
 
 	// The subscription context is rooted in the manager, NOT in ctx. conn.NewStream
@@ -756,17 +756,19 @@ func (dgm *DirectGRPCSubscriptionManager) createUpstreamStream(
 	inputMsg := dynamic.NewMessage(methodDesc.GetInputType())
 
 	if len(requestData) > 0 {
-		// Detect format and parse request data
+		// Detect format and parse request data. A request the method's input message does not read
+		// is the client's to fix, and the client is told so (chainlib.grpcSubscriptionStartStatus).
+		// The parser's error is kept as text only: none of it is a fault of the connection.
 		if requestData[0] == '{' || requestData[0] == '[' {
 			if err := inputMsg.UnmarshalJSON(requestData); err != nil {
 				stream.CloseSend()
-				return nil, fmt.Errorf("failed to parse JSON request: %w", err)
+				return nil, fmt.Errorf("failed to parse JSON request: %w: %v", chainlib.ErrSubscriptionRequestNotValidJSON, err)
 			}
 		} else {
 			// Binary proto input
 			if err := proto.Unmarshal(requestData, inputMsg); err != nil {
 				stream.CloseSend()
-				return nil, fmt.Errorf("failed to parse proto request: %w", err)
+				return nil, fmt.Errorf("failed to parse proto request: %w: %v", chainlib.GrpcRequestNotProtobufError, err)
 			}
 		}
 	}

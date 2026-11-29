@@ -392,8 +392,9 @@ func TestStreamRelayCallback_ReleasesClientOnClose(t *testing.T) {
 }
 
 // TestStreamRelayCallback_StartFailurePropagates: a failed subscribe (no endpoints, a node that is
-// down, reflection down, a limit) must surface to the client instead of an empty stream, with the
-// router's own status: the manager's reason is for the router's log and relay_end (MAG-5697).
+// down, reflection down, a limit, a request the method cannot read, a method that does not stream)
+// must surface to the client instead of an empty stream, with the router's own status: the
+// manager's reason is for the router's log and relay_end (MAG-5697).
 func TestStreamRelayCallback_StartFailurePropagates(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -405,6 +406,10 @@ func TestStreamRelayCallback_StartFailurePropagates(t *testing.T) {
 		{"a node that is down", fmt.Errorf("failed to create stream: %w", status.Error(codes.Unavailable, `connection error: desc = "transport: Error while dialing: dial tcp 10.0.0.7:9090: connect: connection refused"`)), codes.Unavailable, "subscription could not be started"},
 		{"a client at its limit", fmt.Errorf("client %w (10)", ErrSubscriptionLimitReached), codes.ResourceExhausted, "subscription limit reached"},
 		{"the router at its limit", fmt.Errorf("global %w (5000)", ErrSubscriptionLimitReached), codes.ResourceExhausted, "subscription limit reached"},
+		{"a JSON request the method's input does not read", fmt.Errorf("failed to create stream: failed to parse JSON request: %w: %v", ErrSubscriptionRequestNotValidJSON, errors.New("bad input: expecting string ; instead got 5")), codes.InvalidArgument, "the request message is not valid JSON for the method"},
+		{"a binary request the method's input does not read", fmt.Errorf("failed to create stream: failed to parse proto request: %w: %v", GrpcRequestNotProtobufError, errors.New("bad input; field x.Request.host requires length-delimited wire type")), codes.InvalidArgument, "the request message is not a valid protobuf message"},
+		{"a method the node does not describe as server-streaming", fmt.Errorf("%w: test.v1.Feed/Subscribe", ErrSubscriptionMethodNotServerStreaming), codes.Unimplemented, "the method is not a server-streaming method"},
+		{"a request refusal under the address redaction", common.WithoutNodeAddress(fmt.Errorf("failed to create stream: failed to parse JSON request: %w: %v", ErrSubscriptionRequestNotValidJSON, errors.New(`json: unknown field "10.0.0.7:9090"`)), "grpc://10.0.0.7:9090"), codes.InvalidArgument, "the request message is not valid JSON for the method"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sender := &stubRelaySender{parser: grpcParserWithSubscription()}

@@ -764,16 +764,35 @@ func (apil *GrpcChainListener) makeStreamRelayCallback(subscriptionManager GRPCS
 // The statuses a client's stream ends with when its subscription cannot be started. The manager's
 // reason goes to the router's log and to relay_end.
 var (
-	errGRPCSubscriptionLimitReached = status.Error(codes.ResourceExhausted, ErrSubscriptionLimitReached.Error())
-	errGRPCSubscriptionNotStarted   = status.Error(codes.Unavailable, "subscription could not be started")
+	errGRPCSubscriptionLimitReached        = status.Error(codes.ResourceExhausted, ErrSubscriptionLimitReached.Error())
+	errGRPCSubscriptionRequestNotValidJSON = status.Error(codes.InvalidArgument, ErrSubscriptionRequestNotValidJSON.Error())
+	errGRPCSubscriptionNotServerStreaming  = status.Error(codes.Unimplemented, ErrSubscriptionMethodNotServerStreaming.Error())
+	errGRPCSubscriptionNotStarted          = status.Error(codes.Unavailable, "subscription could not be started")
 )
 
 // grpcSubscriptionStartStatus is the status a client's stream ends with when the manager could not
-// start its subscription: RESOURCE_EXHAUSTED at a subscription limit, UNAVAILABLE otherwise, so the
-// client resubscribes.
+// start its subscription:
+//   - RESOURCE_EXHAUSTED at a subscription limit;
+//   - INVALID_ARGUMENT for a request the method's input message does not read, with the sentence of
+//     the error the manager wrapped. A refusal the listeners answer a single-reply call with as a
+//     client error (refusedRequestMessage), such as a binary request that is not a protobuf
+//     message, gets the same answer here;
+//   - UNIMPLEMENTED for a method the node does not describe as server-streaming;
+//   - UNAVAILABLE otherwise, so the client resubscribes.
+//
+// The request's own faults are not UNAVAILABLE: a client that resubscribes with the same request
+// gets the same answer.
 func grpcSubscriptionStartStatus(err error) error {
-	if errors.Is(err, ErrSubscriptionLimitReached) {
+	switch {
+	case errors.Is(err, ErrSubscriptionLimitReached):
 		return errGRPCSubscriptionLimitReached
+	case errors.Is(err, ErrSubscriptionRequestNotValidJSON):
+		return errGRPCSubscriptionRequestNotValidJSON
+	case errors.Is(err, ErrSubscriptionMethodNotServerStreaming):
+		return errGRPCSubscriptionNotServerStreaming
+	}
+	if message, ok := refusedRequestMessage(err); ok {
+		return status.Error(codes.InvalidArgument, message)
 	}
 	return errGRPCSubscriptionNotStarted
 }

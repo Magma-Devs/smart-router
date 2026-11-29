@@ -2,6 +2,7 @@ package rpcsmartrouter
 
 import (
 	"context"
+	"io"
 	"net"
 	"strings"
 	"testing"
@@ -157,6 +158,113 @@ func TestGRPCSubscriptionStart_TheReasonCarriesNoNodeAddress(t *testing.T) {
 			require.Contains(t, end.attempts[0].message, "[address]")
 		})
 	}
+}
+
+// openClientStreamWithBody subscribes through conn with body as the request, sent as it is written.
+func openClientStreamWithBody(t *testing.T, conn *grpc.ClientConn, body []byte) grpc.ClientStream {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	t.Cleanup(cancel)
+	stream, err := conn.NewStream(ctx, &grpc.StreamDesc{ServerStreams: true}, "/"+restoreFeedMethod, grpc.ForceCodec(restoreRawCodec{}))
+	require.NoError(t, err)
+	require.NoError(t, stream.SendMsg(body))
+	require.NoError(t, stream.CloseSend())
+	return stream
+}
+
+// streamEnd waits for the client's stream to end before its first message, and returns how.
+func streamEnd(t *testing.T, stream grpc.ClientStream) error {
+	t.Helper()
+	received := make(chan error, 1)
+	go func() {
+		var reply []byte
+		received <- stream.RecvMsg(&reply)
+	}()
+	select {
+	case err := <-received:
+		return err
+	case <-time.After(10 * time.Second):
+		t.Fatal("the client's stream did not end within 10s")
+		return nil
+	}
+}
+
+// A subscription request the method's input message does not read is the client's to fix. The
+// client gets INVALID_ARGUMENT with a fixed sentence, the one a single-reply call is refused with
+// for its message, and not UNAVAILABLE, which a client answers by resubscribing with the same
+// request. The router's log keeps the reason under the request id.
+func TestGRPCSubscriptionStart_ARequestTheMethodCannotReadIsInvalidArgument(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		body    []byte
+		message string
+		reason  string
+	}{
+		{"a JSON value of the wrong type", []byte(`{"host":5}`), "the request message is not valid JSON for the method", "failed to parse JSON request"},
+		{"a JSON field the input does not have", []byte(`{"no_such_field":"g"}`), "the request message is not valid JSON for the method", "failed to parse JSON request"},
+		{"a JSON array", []byte(`["g"]`), "the request message is not valid JSON for the method", "failed to parse JSON request"},
+		{"binary bytes that are not the input message", []byte{0x08, 0x01}, "the request message is not a valid protobuf message", "failed to parse proto request"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			utils.EnableDebugLogBuffer(200000)
+			t.Cleanup(utils.DisableDebugLogBuffer)
+			upstream := startRestoreUpstream(t)
+			manager := newManagerAgainstUpstream(t, upstream.addr)
+			defer manager.Stop()
+			conn := dialRestoreListener(t, manager)
+
+			stream := openClientStreamWithBody(t, conn, tc.body)
+			err := streamEnd(t, stream)
+			require.Equal(t, codes.InvalidArgument, status.Code(err), "%v", err)
+			require.Equal(t, tc.message, status.Convert(err).Message())
+			guids := stream.Trailer().Get(common.GUID_HEADER_NAME)
+			require.Len(t, guids, 1, "the request id, under which the router logged the reason")
+
+			mine := `"GUID":"` + guids[0] + `"`
+			var logged bool
+			for _, record := range utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 200000) {
+				if line := string(record); strings.Contains(line, mine) && strings.Contains(line, tc.reason) {
+					logged = true
+				}
+			}
+			require.True(t, logged, "the router logs why the subscription did not start")
+
+			// Control: a request the input message reads subscribes through the same listener.
+			var payload []byte
+			require.NoError(t, openClientStream(t, conn, "good").RecvMsg(&payload))
+		})
+	}
+}
+
+// The parser's error is kept in the reason as text: a message cut short inside the request reads
+// "unexpected EOF" to the parser, which is not a connection that closed.
+func TestGRPCSubscriptionStart_TheParsersErrorIsNotAConnectionError(t *testing.T) {
+	upstream := startRestoreUpstream(t)
+	manager := newManagerAgainstUpstream(t, upstream.addr)
+	defer manager.Stop()
+
+	// Field 5 is a message, and the varint inside it is cut short.
+	message := newGrpcSubscriptionMessageWithRequest(t, []byte{0x2a, 0x02, 0x08, 0x80})
+	_, _, err := manager.StartSubscription(context.Background(), message, "dapp", "1.1.1.1", "conn-g", nil)
+	require.ErrorIs(t, err, chainlib.GrpcRequestNotProtobufError)
+	require.Contains(t, err.Error(), "unexpected EOF", "the parser's reason, for the log")
+	require.NotErrorIs(t, err, io.ErrUnexpectedEOF)
+}
+
+// A method the spec names as a subscription, which the node describes as a single-reply call, has
+// no stream to subscribe to: the client gets UNIMPLEMENTED with a fixed sentence.
+func TestGRPCSubscriptionStart_AMethodTheNodeDoesNotStreamIsUnimplemented(t *testing.T) {
+	upstream := startRestoreUpstream(t)
+	manager := newManagerAgainstUpstream(t, upstream.addr)
+	defer manager.Stop()
+	conn := dialRestoreListener(t, manager)
+	connectionForUpstream(t, manager).descriptors.cache.Store("test.v1.Feed.Subscribe", unaryMethodDescriptor(t))
+
+	stream := openClientStream(t, conn, "g")
+	err := streamEnd(t, stream)
+	require.Equal(t, codes.Unimplemented, status.Code(err), "%v", err)
+	require.Equal(t, "the method is not a server-streaming method", status.Convert(err).Message())
+	require.Len(t, stream.Trailer().Get(common.GUID_HEADER_NAME), 1)
 }
 
 // A subscription turned away at the router's limit: the client learns it hit a limit, with the
