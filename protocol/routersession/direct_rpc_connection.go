@@ -2114,7 +2114,7 @@ func (g *GRPCDirectRPCConnection) parseInputMessage(
 
 		if err := rp.Next(msg); err != nil {
 			// A conversion the relay's own context ended is left as that cancellation.
-			if ctxErr := ctx.Err(); ctxErr != nil {
+			if ctxErr := conversionContextErr(ctx); ctxErr != nil {
 				return fmt.Errorf("failed to parse JSON input: %w", ctxErr)
 			}
 			// The conversion failed for want of a lookup the node failed, such as the type a
@@ -2138,6 +2138,21 @@ func (g *GRPCDirectRPCConnection) parseInputMessage(
 		}
 	}
 
+	return nil
+}
+
+// conversionContextErr is the error of the context a JSON conversion ran under: ctx.Err(), or
+// context.DeadlineExceeded once ctx's deadline has passed. ctx.Err() alone is set by the context's
+// own timer, and a node that enforces the deadline the call carries can end a lookup with
+// DEADLINE_EXCEEDED before that timer has fired. Read as a lookup the node failed, the attempt
+// would be released as never sent, not as one its deadline cut off.
+func conversionContextErr(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
 	return nil
 }
 

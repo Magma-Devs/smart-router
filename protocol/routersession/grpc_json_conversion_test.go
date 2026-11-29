@@ -280,3 +280,27 @@ func TestGRPCParseInputMessage_TheFailureIsTheNodesOnlyWhenItsLookupCausedIt(t *
 		require.NotErrorIs(t, err, ErrNoMethodDescriptor)
 	})
 }
+
+// deadlinePassedTimerPending is a context whose deadline has passed while its own timer has not fired
+// yet, so Err is still nil. A node that enforces the deadline a call carries can end a lookup with
+// DEADLINE_EXCEEDED in that window.
+type deadlinePassedTimerPending struct{ context.Context }
+
+func (deadlinePassedTimerPending) Deadline() (time.Time, bool) {
+	return time.Now().Add(-time.Millisecond), true
+}
+
+func (deadlinePassedTimerPending) Err() error { return nil }
+
+// A lookup that ended because the attempt's deadline passed is that deadline, even when the
+// context's own timer has not fired yet. Read from ctx.Err() alone, the node's DEADLINE_EXCEEDED for
+// the lookup won that race now and then, and the attempt read as the node's gap (MAG-5676).
+func TestGRPCParseInputMessage_ALookupEndedAtThePassedDeadlineIsThatDeadline(t *testing.T) {
+	body := []byte(`{"detail":{"@type":"type.googleapis.com/routertest.anyholder.v1.Unknown","a":1}}`)
+	node := startSlowReflectionServer(t, 0)
+	g := &GRPCDirectRPCConnection{}
+	err := g.parseInputMessage(deadlinePassedTimerPending{context.Background()}, body, dynamic.NewMessage(anyHolder()), node.conn)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.NotErrorIs(t, err, ErrNoMethodDescriptor, "the deadline, not the node's gap")
+	require.NotErrorIs(t, err, ErrGRPCRequestNotValidJSON)
+}
