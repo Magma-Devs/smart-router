@@ -270,6 +270,11 @@ func TestJSONRPCWrite_AThrottledCopyMakesTheOutcomeUnknown(t *testing.T) {
 	throttled := func(t *testing.T) string {
 		return answeringUpstream(t, http.StatusTooManyRequests, throttledBody, "application/json")
 	}
+	// The same throttle in a JSON-RPC body under a 503 is read as a 429 is: a gateway that throttles
+	// after passing the write on can answer so.
+	throttledIn503 := func(t *testing.T) string {
+		return answeringUpstream(t, http.StatusServiceUnavailable, `{"jsonrpc":"2.0","id":77,"error":{"code":429,"message":"Too Many Requests"}}`, "application/json")
+	}
 	refused := func(t *testing.T) string {
 		return answeringUpstream(t, http.StatusForbidden, `{"message":"refused"}`, "application/json")
 	}
@@ -280,6 +285,7 @@ func TestJSONRPCWrite_AThrottledCopyMakesTheOutcomeUnknown(t *testing.T) {
 		upstreams []func(t *testing.T) string
 	}{
 		{"jsonrpc: every copy answered 429", evmWrite, true, []func(t *testing.T) string{throttled, throttled}},
+		{"jsonrpc: every copy answered 503 with a throttle in JSON-RPC", evmWrite, true, []func(t *testing.T) string{throttledIn503, throttledIn503}},
 		{"jsonrpc: a 403 and a 429", evmWrite, true, []func(t *testing.T) string{refused, throttled}},
 		{"tendermintrpc: every copy answered 429", tendermintPostWrite, false, []func(t *testing.T) string{throttled, throttled}},
 	} {

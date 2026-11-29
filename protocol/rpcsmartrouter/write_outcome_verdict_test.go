@@ -69,11 +69,13 @@ func TestProtocolErrorEvidence(t *testing.T) {
 }
 
 // A copy's reply is the node's own JSON-RPC answer under a 2xx, and under any status that is neither a
-// refusal nor a throttle when the registry does not put the endpoint at fault for its body (main's
-// MAG-5674 rule; MAG-5593): bitcoind sends every error to a legacy JSON-RPC request under a 500, and a
-// gateway passes a node's "nonce too low" on under a 5xx. A gateway's own JSON-RPC error under a 5xx
-// is the endpoint's fault, not the node's answer. A 401, 402, 403 or 429 is read by its status,
-// whatever its body says, and a reply that is not JSON-RPC is not the node's answer under any status.
+// refusal nor a throttle when the registry does not put the endpoint at fault for its body and reads
+// no throttle in it (main's rule for an answer inside a status error; MAG-5593): bitcoind sends every
+// error to a legacy JSON-RPC request under a 500, and a gateway passes a node's "nonce too low" on
+// under a 5xx. A gateway's own JSON-RPC error under a 5xx is the endpoint's fault, not the node's
+// answer, and a throttle in the body is read as a 429 is. A 401, 402, 403 or 429 is read by its
+// status, whatever its body says, and a reply that is not JSON-RPC is not the node's answer under any
+// status.
 func TestNodesJSONRPCAnswer(t *testing.T) {
 	const (
 		ethNonce       = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"nonce too low"}}`
@@ -83,6 +85,8 @@ func TestNodesJSONRPCAnswer(t *testing.T) {
 		gatewayObject  = `{"error":{"code":503,"message":"Service Unavailable"}}`
 		gatewayTimeout = `{"jsonrpc":"2.0","id":77,"error":{"code":-32603,"message":"upstream request timeout"}}`
 		xrpPastSeq     = `{"result":{"engine_result":"tefPAST_SEQ","engine_result_code":-190,"engine_result_message":"This sequence number has already passed.","status":"success","tx_blob":"1200"}}`
+		throttleCode   = `{"jsonrpc":"2.0","id":77,"error":{"code":429,"message":"Too Many Requests"}}`
+		throttleText   = `{"jsonrpc":"2.0","id":77,"error":{"code":-32005,"message":"rate limited"}}`
 	)
 	evm, bitcoin, xrp := common.ChainFamilyEVM, common.ChainFamilyBitcoin, common.ChainFamilyXRP
 	for _, c := range []struct {
@@ -104,6 +108,8 @@ func TestNodesJSONRPCAnswer(t *testing.T) {
 		{"a gateway's error object under a 503", evm, http.StatusServiceUnavailable, gatewayObject, false, false},
 		{"a gateway's upstream request timeout under a 504", evm, http.StatusGatewayTimeout, gatewayTimeout, false, false},
 		{"a gateway's text under a 503", evm, http.StatusServiceUnavailable, "no healthy upstream", false, false},
+		{"a throttle's code inside a 503", evm, http.StatusServiceUnavailable, throttleCode, false, false},
+		{"a throttle's words inside a 503", evm, http.StatusServiceUnavailable, throttleText, false, false},
 		{"a string error under a 200", evm, http.StatusOK, stringError, false, false},
 		{"a JSON-RPC error under a 401", evm, http.StatusUnauthorized, ethNonce, false, false},
 		{"a JSON-RPC error under a 402", evm, http.StatusPaymentRequired, ethNonce, false, false},

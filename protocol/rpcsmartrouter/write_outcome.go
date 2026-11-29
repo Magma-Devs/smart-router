@@ -44,11 +44,12 @@ import (
 //
 // A copy that answered with the node's own JSON-RPC reply ("nonce too low", "already known",
 // "insufficient funds"), under a 2xx, or under any status but 401, 402, 403 and 429 when the registry
-// does not put the endpoint at fault for it (bitcoind sends every error under a 500), is out of this
-// until the chain's write rows ship: its reply is forwarded as today with no Router-Write-Outcome, and
-// beside a copy that may have run main's handling stays (unclearWriteOutcomeFor, nodesJSONRPCAnswer).
-// A gateway's own JSON-RPC error under a 5xx ("Internal error", "upstream request timeout") is the
-// endpoint's fault, not the node's answer: that copy may have run.
+// does not put the endpoint at fault for it and reads no throttle in it (bitcoind sends every error
+// under a 500), is out of this until the chain's write rows ship: its reply is forwarded as today with
+// no Router-Write-Outcome, and beside a copy that may have run main's handling stays
+// (unclearWriteOutcomeFor, nodesJSONRPCAnswer). A gateway's own JSON-RPC error under a 5xx ("Internal
+// error", "upstream request timeout") is the endpoint's fault, not the node's answer, and a throttle
+// in the body is read as a 429 is: that copy may have run.
 
 // The Router-Write-Outcome values (Part I R-L point 4: accepted > unknown > rejected > not_sent).
 const (
@@ -183,11 +184,13 @@ func answeredInJSONRPCUnderStatus(protocolError relaycore.RelayError, chainFamil
 //
 //   - a JSON-RPC reply under a 2xx;
 //   - one under any other status but 401, 402, 403 and 429 that the registry does not put the
-//     endpoint at fault for, main's rule for an answer inside a status error (answerInsideStatusError,
-//     MAG-5674). bitcoind answers every error to a legacy JSON-RPC request under HTTP 500, and a
-//     gateway can pass a node's "nonce too low" on under a 5xx. A gateway's own JSON-RPC error under a
-//     5xx ("Internal error", "upstream request timeout", {"error":{"code":503,...}}) is the endpoint's
-//     fault, or one the registry cannot read: that copy may have run;
+//     endpoint at fault for, main's rule for an answer inside a status error
+//     (answerInsideStatusError). bitcoind answers every error to a legacy JSON-RPC request under HTTP
+//     500, and a gateway can pass a node's "nonce too low" on under a 5xx. A gateway's own JSON-RPC
+//     error under a 5xx ("Internal error", "upstream request timeout", {"error":{"code":503,...}}) is
+//     the endpoint's fault, or one the registry cannot read: that copy may have run. So may one whose
+//     body is a throttle ({"code":429,...}, "rate limited"): it is read as a 429 under its own status
+//     is, since a gateway can throttle after it passed the transaction on;
 //   - one the results manager flagged as saying the transaction's slot is used (slotAlreadyUsed:
 //     rippled's tefPAST_SEQ, a nonce too low), under any status but those four: the node's word on
 //     this very transaction, whatever the registry reads of the status.
@@ -204,7 +207,7 @@ func nodesJSONRPCAnswer(status int, body []byte, chainFamily common.ChainFamily,
 		return true
 	}
 	verdict, _ := classifyDirectRPCError(&routersession.HTTPStatusError{StatusCode: status, Body: body}, chainFamily, common.TransportJsonRPC)
-	return verdict != nil && verdict != common.RouterErrorUnknown && !verdict.EndpointAtFault()
+	return verdict != nil && verdict != common.RouterErrorUnknown && !verdict.EndpointAtFault() && !verdict.IsRateLimited()
 }
 
 // nodeErrorEvidence reads a node error that is not a 2xx JSON-RPC reply (answeredInJSONRPC).
