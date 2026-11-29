@@ -73,6 +73,31 @@ func TestRelayBodyForLog(t *testing.T) {
 	require.Equal(t, logged, relayBodyForLog(body, false))
 }
 
+// A body the cut shortens is redacted before it is cut. relayBodyForLog is the body redacted, then
+// cut, with a secret at every offset of a 400-byte body: a registered value, and a key in a url that
+// is not registered. No fragment of the secret survives in what the request line carries, which the
+// log layer redacts again: cut first, the log layer's pass missed a value the cut had split, and a
+// url's tail the cut had parted from its scheme.
+func TestRelayBodyForLog_RedactsBeforeItCuts(t *testing.T) {
+	const registered = "BodyValueK7mQ2xR9vT4wY8zB3nH6jL5"
+	utils.RegisterSecrets(registered)
+	filler := strings.Repeat(`{"id":1,"method":"abci_query","params":{}},`, 9)
+	for _, tc := range []struct{ name, token, secret string }{
+		{"a registered value", registered, registered},
+		{"a key in a url", `"https://node.example.com/v2/Zp7wNa4Ks8Dj1Fh6"`, "Zp7wNa4Ks8Dj1Fh6"},
+	} {
+		for i := 0; i <= len(filler); i++ {
+			body := filler[:i] + tc.token + filler[i:]
+			got := relayBodyForLog(body, false)
+			require.Equal(t, utils.FormatLongString(utils.RedactSecrets(body), relayMsgLogMaxChars), got, "%s, offset %d", tc.name, i)
+			logged := utils.RedactSecrets(got)
+			for j := 0; j+8 <= len(tc.secret); j++ {
+				require.NotContains(t, logged, tc.secret[j:j+8], "%s, offset %d: a fragment of the secret survived", tc.name, i)
+			}
+		}
+	}
+}
+
 // newFailingRelay fails every request, so a listener writes its request line and then its failure
 // lines: the UniqueGuidResponseForError line and the in/out line at error level.
 func newFailingRelay() *recordingRelaySender {
