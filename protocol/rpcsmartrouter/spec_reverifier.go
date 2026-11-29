@@ -594,6 +594,30 @@ func probeReverification(
 	return results
 }
 
+// failedReverification is the providers one tier's probes found failing, for the url
+// health reset the epoch pass does before it applies them (freshenTier, MAG-5855). It
+// reads a probe as decideReverification does: a rate limit says nothing about the node,
+// a probe another pass overtook is dropped, and a pass none of whose failing checks ran
+// found nothing new. Callers hold RPCSmartRouter.mu, and call it before the verdicts are
+// applied.
+func failedReverification(inputs *chainReverifyInputs, tier reverifyTier, probes []reverifyProbe) map[string]struct{} {
+	var failed map[string]struct{}
+	for _, probe := range probes {
+		err, name := probe.err, probe.provider.Name
+		if err == nil || isRateLimitFailure(err) || inputs.superseded(tier, name, probe.started) {
+			continue
+		}
+		if refused, ok := chainlib.FailedPass(err); ok && !refused.RefusalRan() {
+			continue
+		}
+		if failed == nil {
+			failed = make(map[string]struct{})
+		}
+		failed[name] = struct{}{}
+	}
+	return failed
+}
+
 // decideReverification applies one tier's probes and reconciles them against the
 // pairing in fresh: demote, promote, rebuild, as applyReverification describes. Callers
 // hold RPCSmartRouter.mu. Each verdict also moves the provider's checks on the retry
