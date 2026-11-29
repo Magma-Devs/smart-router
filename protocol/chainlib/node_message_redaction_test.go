@@ -35,7 +35,7 @@ func (s keyEchoingBlockService) GetLatestBlock(context.Context, *dynamicpb.Messa
 // At info, the router's default, the head read's error and the health row it becomes name a
 // registered value as [redacted].
 func TestGrpcHeadRead_AtInfoTheNodesMessageNamesTheKeyAsRedacted(t *testing.T) {
-	const key = "MAG5698HeadReadKey0123456789"
+	const key = "HeadReadKey0123456789abcdef"
 	utils.RegisterSecrets(key)
 	// At debug, FormatDebugErr returns its own text, redacted on its way out: not the path under
 	// test. UseMockLogLevel's debug is put back after.
@@ -85,7 +85,7 @@ func TestGrpcHeadRead_AtInfoTheNodesMessageNamesTheKeyAsRedacted(t *testing.T) {
 // line returned when debug was off is the error as it was built: a transport error names the url
 // it was sent to, and a node's error names what the node said.
 func TestReport_EveryTextIsRedacted(t *testing.T) {
-	const key = "MAG5698ReportKey0123456789"
+	const key = "ReportKey0123456789abcdef"
 	utils.RegisterSecrets(key)
 	url := common.NodeUrl{Url: "https://node.example.com/v2/" + key}
 	outcome := nodeUrlOutcome{
@@ -128,7 +128,7 @@ func (m notAnAnswerMessage) CheckResponseError([]byte, int) (bool, string) {
 // NotAnAnswerReplyError's message is the node's own text, on the same way out as
 // grpcNodeErrorReply's.
 func TestNotAnAnswerReplyError_NamesARegisteredValueAsRedacted(t *testing.T) {
-	const key = "MAG5698NotAnAnswerKey0123456789"
+	const key = "NotAnAnswerKey0123456789abcdef"
 	utils.RegisterSecrets(key)
 	err := NotAnAnswerReplyError(notAnAnswerMessage{message: "invalid api key " + key}, []byte(`{"errors":[{"message":"invalid api key"}]}`), http.StatusOK)
 	require.EqualError(t, err, "reply is not an answer: invalid api key [redacted]")

@@ -107,7 +107,7 @@ func TestGrpcNodeErrorReply(t *testing.T) {
 	grpcMessage := &rpcInterfaceMessages.GrpcMessage{Path: "routertest.v1.BlockService/GetLatestBlock"}
 	nodeErrorBody, err := json.Marshal(GrpcNodeErrorResponse{ErrorCode: uint32(codes.Unknown), ErrorMessage: methodRefusedMessage})
 	require.NoError(t, err)
-	const registered = "MAG5698GrpcNodeErrorKey0123456789"
+	const registered = "GrpcNodeErrorKey0123456789abcdef"
 	utils.RegisterSecrets(registered)
 	keyNamingBody, err := json.Marshal(GrpcNodeErrorResponse{ErrorCode: uint32(codes.PermissionDenied), ErrorMessage: "invalid api key " + registered})
 	require.NoError(t, err)
