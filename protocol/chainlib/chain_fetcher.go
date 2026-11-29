@@ -2308,7 +2308,7 @@ func rateLimitedClassifiedReply(chainID string, chainMessage ChainMessageForSend
 		transport = common.ApiInterfaceToTransport(collection.CollectionData.ApiInterface)
 	}
 	if classified == nil {
-		classified = common.ClassifyError(nil, common.GetChainFamilyOrDefault(chainID), transport, status, message)
+		classified = common.ClassifyErrorIn(nil, common.ChainScopeOf(chainID), transport, status, message)
 	}
 	if classified == nil || !classified.Retryable || !classified.SubCategory.IsRateLimit() {
 		return nil
@@ -2347,7 +2347,7 @@ func NotAnAnswerReplyError(chainMessage ChainMessageForSend, data []byte, httpSt
 // and message rather than a parsed reply: endpointstate.EndpointPoller.CustomMessage, behind the
 // SVM tracker's latest-slot poll, which reads the raw reply and never builds an RPCInput.
 func RateLimitedErrorBody(chainID string, code int, message string) error {
-	classified := common.ClassifyError(nil, common.GetChainFamilyOrDefault(chainID), common.TransportJsonRPC, code, message)
+	classified := common.ClassifyErrorIn(nil, common.ChainScopeOf(chainID), common.TransportJsonRPC, code, message)
 	if classified == nil || !classified.Retryable || !classified.SubCategory.IsRateLimit() {
 		return nil
 	}
