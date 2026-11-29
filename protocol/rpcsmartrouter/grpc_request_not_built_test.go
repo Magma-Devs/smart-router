@@ -36,8 +36,10 @@ func grpcTestCounter(t *testing.T, name string) float64 {
 // write its outcome is not_sent (MAG-5134). A JSON request for a method no provider of the chain
 // describes is one: the router holds no definition to convert it with. No provider's request or
 // node-error counter moves, and relay_end reads it rejected before dispatch, every attempt not_sent,
-// every copy of the write not_sent. A binary request for the same method is sent as it is, and does
-// count: the control that the counters are read.
+// every copy of the write not_sent. A not_sent attempt names nothing against its upstream: no
+// error_code (the router's verdict, NODE_UNIMPLEMENTED, reads "not implemented on this node"), and no
+// batch or sent_ms, since nothing went out; its message says why. A binary request for the same
+// method is sent as it is, and does count: the control that the counters are read.
 func TestGRPCListener_ARequestTheRouterCouldNotBuildCountsAgainstNoProvider(t *testing.T) {
 	const providers = 3
 	mm := metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{})
@@ -66,6 +68,7 @@ func TestGRPCListener_ARequestTheRouterCouldNotBuildCountsAgainstNoProvider(t *t
 		events := newRelayEndsSince(read, seen)
 		require.Len(t, events, 1, "%s: one relay_end", method)
 		require.Equal(t, relayOutcomeRejectedBeforeDispatch, relayEndField(t, events[0], "outcome"), "%s: no upstream was asked", method)
+		require.Equal(t, "", relayEndField(t, events[0], "error_code"), "%s: no code names an upstream", method)
 		attempts, isList := relayEndField(t, events[0], "attempts").([]any)
 		require.True(t, isList, "%s: relay_end lists the attempts", method)
 		require.NotEmpty(t, attempts, method)
@@ -73,6 +76,11 @@ func TestGRPCListener_ARequestTheRouterCouldNotBuildCountsAgainstNoProvider(t *t
 			attempt, isObject := raw.(map[string]any)
 			require.True(t, isObject)
 			require.Equal(t, attemptOutcomeNotSent, attempt["outcome"], "%s: an attempt the router never sent", method)
+			require.Equal(t, "", attempt["error_code"], "%s: no error code against the upstream", method)
+			require.NotContains(t, attempt, "retryable", "%s: no verdict without a code", method)
+			require.NotContains(t, attempt, "batch", "%s: it went out in no batch", method)
+			require.NotContains(t, attempt, "sent_ms", "%s: it was never sent", method)
+			require.Contains(t, attempt["message"], "no definition of the gRPC method", "%s: the message says why", method)
 			if method == undescribedWriteMethod {
 				require.Equal(t, writeOutcomeNotSent, attempt["write_outcome"], "%s: the write ran nowhere through it", method)
 			} else {

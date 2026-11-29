@@ -51,9 +51,11 @@ const (
 	attemptOutcomeRateLimited    = "rate_limited"
 	attemptOutcomeCancelled      = "cancelled"
 	// attemptOutcomeNotSent is an attempt the router gave up on before the request reached the
-	// upstream: no provider of the chain has given a definition of the gRPC method the request needs
-	// (routersession.ErrNoMethodDescriptor). The upstream was never asked, and nothing counts
-	// against it (MAG-5134).
+	// upstream (requestNeverSent): no provider of the chain has given a definition of the gRPC method
+	// the request needs (routersession.ErrNoMethodDescriptor, MAG-5134), or the request is not JSON
+	// the method's message reads (routersession.ErrGRPCRequestNotValidJSON, MAG-5676). The request
+	// never reached the upstream, and nothing counts against it: the attempt has no batch, no
+	// sent_ms, and no error_code that names the upstream.
 	attemptOutcomeNotSent = "not_sent"
 )
 
@@ -482,10 +484,14 @@ func relayEndAttemptsOf(dispatched []routersession.Dispatch, start time.Time, su
 				attempt.outcome = attemptOutcomeTimeout
 			}
 		}
-		attempt.sent = true
-		attempt.batch = dispatch.Batch
-		attempt.sentAfter = max(dispatch.At.Sub(start), 0)
-		attempt.staleFallback = dispatch.StaleFallback
+		// A session taken for an attempt the router never sent carries no send: the request did not
+		// go out in that batch, at that time, or to an upstream the consistency check passed over.
+		if attempt.outcome != attemptOutcomeNotSent {
+			attempt.sent = true
+			attempt.batch = dispatch.Batch
+			attempt.sentAfter = max(dispatch.At.Sub(start), 0)
+			attempt.staleFallback = dispatch.StaleFallback
+		}
 		attempts = append(attempts, attempt)
 	}
 	for i := range recorded {
@@ -577,13 +583,21 @@ func relayEndProtocolErrorAttempt(protocolError relaycore.RelayError, ranOutOfRo
 		attempt.latency = protocolError.Response.RelayResult.AttemptLatency
 	}
 	attempt.outcome = protocolErrorOutcome(protocolError, ranOutOfRoad)
-	// The router could not build the request for want of a method definition no provider of the
-	// chain has given, so it never left the router: no transport fault, and nothing against the
-	// upstream (MAG-5134). Read by type, since the error's text names no cause the shape rows read.
-	if errors.Is(protocolError.GetError(), routersession.ErrNoMethodDescriptor) {
-		attempt.outcome, attempt.transport = attemptOutcomeNotSent, false
-	}
 	attempt.errorCode = relayEndCode(protocolError.RouterError)
+	// The router gave up on the request before it reached the upstream (requestNeverSent): no
+	// transport fault, and nothing against the upstream. Read by type, since the error's text names
+	// no cause the shape rows read. A request it could not build for want of a method definition
+	// (MAG-5134) carries no error_code: the router's verdict on it, NODE_UNIMPLEMENTED, reads "not
+	// implemented on this node", and the message says why. A request that is not JSON the method's
+	// message reads carries the sender's verdict, the caller's mistake (MAG-5676), which the shape
+	// rows cannot read from its text.
+	if err := protocolError.GetError(); requestNeverSent(err) {
+		attempt.outcome, attempt.transport = attemptOutcomeNotSent, false
+		attempt.routerError, attempt.errorCode = nil, ""
+		if verdict := common.AsRouterError(err); verdict != nil && errors.Is(err, routersession.ErrGRPCRequestNotValidJSON) {
+			attempt.routerError, attempt.errorCode = verdict, verdict.Name
+		}
+	}
 	if err := protocolError.GetError(); err != nil {
 		attempt.message = relayEndText(err.Error())
 	}

@@ -78,7 +78,8 @@ func TestGRPCListener_JSONRequestsTheMethodCannotReadAreRefusedAndLeaveEveryProv
 				} else {
 					// Refused when it is sent, and not retried: every node that describes the method
 					// refuses it the same way. A read ends on its one attempt; a write is sent to every
-					// provider once, as any write is.
+					// provider once, as any write is. Each attempt is not_sent, with the caller's
+					// verdict and no send (MAG-5134), and the relay was rejected before dispatch.
 					attempts, isList := relayEndField(t, events[0], "attempts").([]any)
 					require.True(t, isList, "%s %s: relay_end lists the attempts", method, name)
 					want := 1
@@ -86,6 +87,16 @@ func TestGRPCListener_JSONRequestsTheMethodCannotReadAreRefusedAndLeaveEveryProv
 						want = providers
 					}
 					require.Len(t, attempts, want, "%s %s: the refusal is not retried", method, name)
+					require.Equal(t, relayOutcomeRejectedBeforeDispatch, outcome, "%s %s: no upstream was asked", method, name)
+					require.Equal(t, common.RouterErrorUserInvalidParams.Name, relayEndField(t, events[0], "error_code"), "%s %s", method, name)
+					for _, raw := range attempts {
+						attempt, isObject := raw.(map[string]any)
+						require.True(t, isObject)
+						require.Equal(t, attemptOutcomeNotSent, attempt["outcome"], "%s %s: never sent", method, name)
+						require.Equal(t, common.RouterErrorUserInvalidParams.Name, attempt["error_code"], "%s %s: the caller's mistake", method, name)
+						require.NotContains(t, attempt, "batch", "%s %s", method, name)
+						require.NotContains(t, attempt, "sent_ms", "%s %s", method, name)
+					}
 				}
 			}
 		}
