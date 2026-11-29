@@ -249,7 +249,7 @@ func TestGRPCSubscriptionStart_ARequestTheMethodCannotReadIsInvalidArgument(t *t
 
 // The parser's reason is kept as text, for the log, and is not wrapped: a message cut short inside
 // the request reads "unexpected EOF" to the parser, and errors.Is finds no io sentinel in the error.
-// relay_end still reads the words and books them as a closed connection (MAG-5835).
+// relay_end still reads the words and books them as a closed connection.
 func TestGRPCSubscriptionStart_TheParsersReasonIsKeptAsText(t *testing.T) {
 	upstream := startRestoreUpstream(t)
 	manager := newManagerAgainstUpstream(t, upstream.addr)
