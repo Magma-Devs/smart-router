@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -25,6 +27,9 @@ import (
 	reflectionv1 "google.golang.org/grpc/reflection/grpc_reflection_v1"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protodesc"
+	"google.golang.org/protobuf/types/descriptorpb"
 )
 
 // What a node's descriptor source says it does not describe is remembered for one
@@ -142,8 +147,9 @@ func TestDescriptorResolver_TheMemoryDropsWhatHasLapsed(t *testing.T) {
 	require.NoError(t, resolver.rememberedNotDescribed("routertest.lapsed0.v1.Query", "Get"), "a lapsed name is asked of the node again")
 }
 
-// The warm-up sweep reads the node's service list, so right after it a service the node does not
-// list costs no reflection stream at all.
+// The warm-up sweep reads the node's service list. Like any read of the list, it allows one lookup
+// of a service the list leaves out; after that, the services the node does not list cost no
+// reflection stream until the list is read again.
 func TestDescriptorResolver_TheWarmUpSweepAnswersForServicesTheNodeDoesNotList(t *testing.T) {
 	s := startSlowReflectionServer(t, 0)
 	g := newGRPCConnOverServer(t, s)
@@ -152,7 +158,61 @@ func TestDescriptorResolver_TheWarmUpSweepAnswersForServicesTheNodeDoesNotList(t
 	require.Positive(t, swept)
 
 	requireNotDescribed(t, g, undescribedService, "Get")
-	require.Equal(t, swept, s.reflectionStream.Load(), "no reflection stream after the sweep")
+	asked := s.reflectionStream.Load()
+	require.LessOrEqual(t, asked-swept, int32(1), "the one lookup the sweep's list read allows")
+	for i := range 10 {
+		requireNotDescribed(t, g, fmt.Sprintf("routertest.unlisted%d.v1.Query", i), "Get")
+	}
+	require.Equal(t, asked, s.reflectionStream.Load(), "no reflection stream for the names that follow")
+}
+
+// The memory is bounded in time even when no new name arrives: a read after a span drops what has
+// lapsed, so a burst of names is not kept for good.
+func TestDescriptorResolver_AReadDropsWhatHasLapsed(t *testing.T) {
+	const memory = 100 * time.Millisecond
+	resolver := NewGRPCDescriptorResolver(context.Background(), &common.GrpcConfig{ReflectionTimeout: memory}, "grpc://node.example.com:9090",
+		&common.SafeSyncMap[string, *desc.MethodDescriptor]{},
+		func(context.Context) (*grpc.ClientConn, func(), error) { return nil, nil, errors.New("not used") })
+	for i := range 10000 {
+		resolver.rememberNotDescribed(fmt.Sprintf("routertest.burst%05d.v1.Query", i))
+	}
+	time.Sleep(memory + 50*time.Millisecond)
+
+	require.NoError(t, resolver.rememberedNotDescribed("routertest.burst00000.v1.Query", "Get"), "a lapsed name is asked of the node again")
+	resolver.memoryMu.Lock()
+	held := len(resolver.undescribed)
+	resolver.memoryMu.Unlock()
+	require.Zero(t, held, "the read dropped every name that had lapsed")
+}
+
+// A relay the router has ended keeps its own cancellation when a lookup it waited on read the
+// service and found no such method, as it does when the answer is remembered. The send path adds
+// ErrNoMethodDescriptor only to a live relay's error, so the answer would otherwise be scored as an
+// unclassified error, which marks the endpoint unhealthy.
+func TestDescriptorResolver_ARelayThatHasEndedGetsItsOwnContextWhenTheServiceLacksTheMethod(t *testing.T) {
+	healthFile, err := desc.WrapFile(healthpb.File_grpc_health_v1_health_proto)
+	require.NoError(t, err)
+	health := healthFile.FindService("grpc.health.v1.Health")
+	require.NotNil(t, health)
+	newResolver := func() *GRPCDescriptorResolver {
+		resolver := NewGRPCDescriptorResolver(context.Background(), &common.GrpcConfig{ReflectionTimeout: time.Second}, "grpc://node.example.com:9090",
+			&common.SafeSyncMap[string, *desc.MethodDescriptor]{},
+			func(context.Context) (*grpc.ClientConn, func(), error) { return nil, nil, errors.New("not used") })
+		// A lookup of the service that has just finished, which the caller joins.
+		finished := &descriptorResolution{done: make(chan struct{}), svc: health}
+		close(finished.done)
+		resolver.inflight["grpc.health.v1.Health"] = finished
+		return resolver
+	}
+
+	ended, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = newResolver().MethodDescriptor(ended, "grpc.health.v1.Health", "Nope")
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, definitelyNotDescribed(err), "not an answer about the node: %v", err)
+
+	_, err = newResolver().MethodDescriptor(context.Background(), "grpc.health.v1.Health", "Nope")
+	require.True(t, definitelyNotDescribed(err), "control: a live relay gets the answer, got: %v", err)
 }
 
 // A node that serves no reflection says so, and that is remembered as well: it describes nothing.
@@ -352,13 +412,13 @@ func startListOmittingNode(t *testing.T) *listOmittingNode {
 	return node
 }
 
-// In "reflection" mode the node's service list decides which services the router looks up. A
-// service the node serves and describes, but leaves out of its list, gets no definition from that
-// node for as long as the list leaves it out: the node is not asked for it, and a JSON request for
-// it is one this node gave no definition for, which the router tries on another provider. Once the
-// node lists it, it is found. grpc-go's and tonic's reflection list every service they register;
-// for a node whose list does not, "hybrid" and "file" modes do not read the list.
-func TestDescriptorResolver_AServiceTheNodeLeavesOutOfItsListGetsNoDefinitionUntilItIsListed(t *testing.T) {
+// Where the node's reflection is its whole descriptor source, the node's service list answers for
+// the services it does not list, and each read of the list allows one lookup of such a service all
+// the same. So a service the node serves and describes, but leaves out of its list, is found: the
+// first request for it after a read asks the node, and from then on it is served. Any other name the
+// list leaves out, asked for before the next read, is answered without asking the node: that is the
+// bound, one list read and one such lookup per reflection-timeout.
+func TestDescriptorResolver_AServiceTheNodeLeavesOutOfItsListIsFoundByTheLookupEachListReadAllows(t *testing.T) {
 	node := startListOmittingNode(t)
 
 	// The node serves health, and its reflection describes it.
@@ -369,29 +429,67 @@ func TestDescriptorResolver_AServiceTheNodeLeavesOutOfItsListGetsNoDefinitionUnt
 	_, err = cl.ResolveService("grpc.health.v1.Health")
 	cl.Reset()
 	require.NoError(t, err, "the node describes the service its list leaves out")
-	lookups := node.healthLookups.Load()
-	require.Positive(t, lookups)
 
 	g := newGRPCConnOverServer(t, &slowReflectionServer{conn: node.conn})
-	g.nodeUrl.GrpcConfig.ReflectionTimeout = 100 * time.Millisecond
+	g.nodeUrl.GrpcConfig.ReflectionTimeout = 200 * time.Millisecond
 
-	// Refused while the list is read three times: once, then twice more after the one held lapsed,
-	// each time still leaving the service out.
-	listReads := node.listReads.Load()
-	deadline := time.Now().Add(10 * time.Second)
-	for node.listReads.Load() < listReads+3 {
-		require.True(t, time.Now().Before(deadline), "the list is read again once the one held lapses")
-		_, err := g.SendRequest(context.Background(), []byte("{}"), healthCheckHeaders())
-		require.ErrorIs(t, err, ErrNoMethodDescriptor, "no definition from this node while its list leaves the service out")
-		time.Sleep(10 * time.Millisecond)
+	// The first lookup after a read of the list is spent on a name the node does not have.
+	listReads, lookups := node.listReads.Load(), node.healthLookups.Load()
+	requireNotDescribed(t, g, undescribedService, "Get")
+	require.Equal(t, listReads+1, node.listReads.Load(), "the lookup read the list")
+
+	// Before the next read, the service the list leaves out is answered without asking the node.
+	_, err = g.SendRequest(context.Background(), []byte("{}"), healthCheckHeaders())
+	require.ErrorIs(t, err, ErrNoMethodDescriptor, "no definition from this node until the list is read again")
+	require.Equal(t, lookups, node.healthLookups.Load(), "the node is not asked for it before the next read")
+
+	// After the list lapses, the next request reads it again and asks the node for the service.
+	time.Sleep(g.nodeUrl.GrpcConfig.ReflectionTimeout + 50*time.Millisecond)
+	_, err = g.SendRequest(context.Background(), []byte("{}"), healthCheckHeaders())
+	require.NoError(t, err, "found by the one lookup the new read allows")
+	require.Equal(t, lookups+1, node.healthLookups.Load(), "found by asking the node for it once")
+
+	// From then on it is served from the cache, whatever the list says.
+	time.Sleep(g.nodeUrl.GrpcConfig.ReflectionTimeout + 50*time.Millisecond)
+	for range 5 {
+		_, err = g.SendRequest(context.Background(), []byte("{}"), healthCheckHeaders())
+		require.NoError(t, err)
 	}
-	require.Equal(t, lookups, node.healthLookups.Load(), "the node is not asked for a service its list leaves out")
+	require.Equal(t, lookups+1, node.healthLookups.Load(), "served without asking again")
+}
 
-	// Once the node lists the service, a lookup after the list lapses finds it.
-	node.omit.Store(false)
-	require.Eventually(t, func() bool {
-		_, err := g.SendRequest(context.Background(), []byte("{}"), healthCheckHeaders())
-		return err == nil
-	}, 10*time.Second, 10*time.Millisecond, "served once the node lists the service")
-	require.Greater(t, node.healthLookups.Load(), lookups, "found by asking the node for it")
+// The node's service list decides only where the node's config resolves its descriptor source to
+// its reflection alone: "reflection" mode, and "hybrid" with no descriptor set or one that cannot be
+// read, which falls back to reflection. A readable descriptor set can describe a service the node's
+// reflection leaves out of its list, which is what "hybrid" is for, and "file" mode never asks the
+// node.
+func TestDescriptorResolver_TheListDecidesOnlyWhereTheNodesReflectionIsItsWholeSource(t *testing.T) {
+	protoset := filepath.Join(t.TempDir(), "health.pb")
+	raw, err := proto.Marshal(&descriptorpb.FileDescriptorSet{File: []*descriptorpb.FileDescriptorProto{
+		protodesc.ToFileDescriptorProto(healthpb.File_grpc_health_v1_health_proto),
+	}})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(protoset, raw, 0o600))
+	unreadable := filepath.Join(t.TempDir(), "missing.pb")
+
+	for _, tc := range []struct {
+		name   string
+		config common.GrpcConfig
+		want   bool
+	}{
+		{"the default", common.GrpcConfig{}, true},
+		{"reflection", common.GrpcConfig{DescriptorSource: common.GrpcDescriptorSourceReflection}, true},
+		{"hybrid with no descriptor set", common.GrpcConfig{DescriptorSource: common.GrpcDescriptorSourceHybrid}, true},
+		{"hybrid with a descriptor set that cannot be read", common.GrpcConfig{DescriptorSource: common.GrpcDescriptorSourceHybrid, DescriptorSetPath: unreadable}, true},
+		{"hybrid with a readable descriptor set", common.GrpcConfig{DescriptorSource: common.GrpcDescriptorSourceHybrid, DescriptorSetPath: protoset}, false},
+		{"file", common.GrpcConfig{DescriptorSource: common.GrpcDescriptorSourceFile, DescriptorSetPath: protoset}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := tc.config
+			resolver := NewGRPCDescriptorResolver(context.Background(), &config, "grpc://node.example.com:9090",
+				&common.SafeSyncMap[string, *desc.MethodDescriptor]{},
+				func(context.Context) (*grpc.ClientConn, func(), error) { return nil, nil, errors.New("not used") })
+			require.Equal(t, tc.want, resolver.listDecides())
+		})
+	}
 }

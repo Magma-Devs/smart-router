@@ -55,6 +55,19 @@ func startReflectionCountingNode(t *testing.T) (addr string, reflectionStreams *
 	return lis.Addr().String(), reflectionStreams
 }
 
+// requireNoDefinitionFromTheNode requires that a request ended on the node's missing definition: one
+// relay_end, NODE_UNIMPLEMENTED, with one attempt. That verdict comes only from the method
+// definition lookup, so the request reached it and was not refused before.
+func requireNoDefinitionFromTheNode(t *testing.T, read func() []string, seen int) {
+	t.Helper()
+	events := newRelayEndsSince(read, seen)
+	require.Len(t, events, 1, "one relay_end")
+	require.Equal(t, common.RouterErrorNodeUnimplemented.Name, relayEndField(t, events[0], "error_code"), "the method definition lookup answered")
+	attempts, isList := relayEndField(t, events[0], "attempts").([]any)
+	require.True(t, isList)
+	require.Len(t, attempts, 1, "one attempt, on the one provider")
+}
+
 // settled waits until counter has not moved for quiet, so what the router does at startup (the
 // warm-up sweep, the reflection snapshot) is not counted against the requests that follow.
 func settled(t *testing.T, counter *atomic.Int32, quiet time.Duration) int32 {
@@ -75,6 +88,7 @@ func settled(t *testing.T, counter *atomic.Int32, quiet time.Duration) int32 {
 
 func TestGRPCListener_RepeatedJSONRequestsForAnUndescribedMethodCostTheNodeOneLookup(t *testing.T) {
 	const requests = 20
+	read := captureRelayEnds(t)
 	addr, reflectionStreams := startReflectionCountingNode(t)
 	client, _, _ := startProtobufCheckRouterServing(t, undescribedReadMethod, undescribedWriteMethod, addr)
 
@@ -84,8 +98,10 @@ func TestGRPCListener_RepeatedJSONRequestsForAnUndescribedMethodCostTheNodeOneLo
 	before := settled(t, reflectionStreams, 300*time.Millisecond)
 
 	for range requests {
+		seen := len(read())
 		_, _, err := invokeRaw(t, client, undescribedReadMethod, []byte(`{"id":"7"}`))
 		require.Error(t, err, "no definition of the method, so the request is not sent")
+		requireNoDefinitionFromTheNode(t, read, seen)
 	}
 	require.LessOrEqual(t, reflectionStreams.Load()-before, int32(1),
 		"%d requests for a method the node does not describe cost it at most one reflection lookup", requests)
@@ -98,6 +114,7 @@ func TestGRPCListener_RepeatedJSONRequestsForAnUndescribedMethodCostTheNodeOneLo
 func TestGRPCListener_RepeatedJSONRequestsForAMethodADescribedServiceLacksCostTheNodeOneLookup(t *testing.T) {
 	const requests = 20
 	const missingMethod = "routertest.reflected.v1.Query/Nope"
+	read := captureRelayEnds(t)
 	addr, reflectionStreams := startReflectionCountingNode(t)
 	client, _, _ := startProtobufCheckRouterServing(t, missingMethod, reflectedWriteMethod, addr)
 
@@ -106,8 +123,10 @@ func TestGRPCListener_RepeatedJSONRequestsForAMethodADescribedServiceLacksCostTh
 	before := settled(t, reflectionStreams, 300*time.Millisecond)
 
 	for range requests {
+		seen := len(read())
 		_, _, err := invokeRaw(t, client, missingMethod, []byte(`{"id":"7"}`))
 		require.Error(t, err, "the service has no such method, so the request is not sent")
+		requireNoDefinitionFromTheNode(t, read, seen)
 	}
 	require.LessOrEqual(t, reflectionStreams.Load()-before, int32(1),
 		"%d requests for a method a described service lacks cost the node at most one reflection lookup", requests)

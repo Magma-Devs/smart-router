@@ -404,14 +404,13 @@ type GrpcConfig struct {
 	// DescriptorSource specifies how to obtain protobuf descriptors for dynamic message handling.
 	// Options:
 	//   - "reflection" (default): Use gRPC server reflection to auto-discover proto definitions.
-	//     The node's own service list decides which services the router looks up: a service the
-	//     node serves and describes, but leaves out of its list, gets no definition from that node
-	//     for as long as the list leaves it out. A JSON request or a subscription for it fails on
-	//     that node (a JSON request is then tried on another provider); a binary request needs no
-	//     definition and is sent as before. grpc-go's and tonic's reflection list every service
-	//     they register. For a node whose list leaves services out, use "hybrid" or "file" with a
-	//     descriptor-set-path: they do not read the list. ReflectionTimeout says how long a list
-	//     read is used.
+	//     The node's own service list answers, with no lookup, for services it does not list.
+	//     After each read of the list, the first lookup of a service the list leaves out asks the
+	//     node for it all the same, so a service the node serves and describes but leaves out of
+	//     its list is still found. Another such service asked for before the next read gets no
+	//     definition from that node until then, at most one ReflectionTimeout (a JSON request is
+	//     tried on another provider meanwhile). "hybrid" with no usable descriptor-set-path falls
+	//     back to reflection, and the list is used the same way.
 	//   - "file": Load from a pre-compiled FileDescriptorSet (.pb file). Reflection is
 	//     never queried, so this works against nodes that do not serve it at all.
 	//   - "hybrid": Resolve from the file first, fall back to reflection for symbols the
@@ -439,11 +438,10 @@ type GrpcConfig struct {
 	//
 	// It is also how long the router remembers what the node does not describe: a service the
 	// node said it does not describe ("reflection" and "hybrid"), and a method missing from a
-	// service the router has read (every mode, "file" included). In "reflection" mode it is also
-	// how long the router uses the node's service list to answer for the services the node does
-	// not list (see DescriptorSource for what the list decides). A service the node starts
-	// describing is found within one reflection-timeout; in "reflection" mode, once the node
-	// lists it.
+	// service the router has read (every mode, "file" included). Where the node's reflection is
+	// its whole descriptor source, it is also how long a read of the node's service list is used
+	// (see DescriptorSource). A service the node starts describing is found within about one
+	// reflection-timeout.
 	ReflectionTimeout time.Duration `yaml:"reflection-timeout,omitempty" json:"reflection-timeout,omitempty" mapstructure:"reflection-timeout"`
 
 	// AllowInsecure permits grpc:// (non-TLS) connections.
