@@ -191,3 +191,35 @@ func TestConnPool_ADepartedEndpointKeepsTheConnectionARestoreReopened(t *testing
 	require.Equal(t, 0, pool.ConnectionCount(), "the last subscription left")
 	require.Eventually(t, restored.closed.Load, time.Second, time.Millisecond)
 }
+
+// An exclusive pool gives each slot a connection of its own: it reuses a connection only once its
+// slot is released, opens a new one otherwise, and refuses a slot once every connection it may open
+// carries one, where the shared pick doubles up on the least loaded.
+func TestConnPool_AnExclusivePoolNeverPutsTwoSlotsOnAConnection(t *testing.T) {
+	var dials atomic.Int32
+	pool := newConnPool(poolVocabulary{name: "test", slotAttr: "existingSlots"}, "ws://upstream.test",
+		func(context.Context) (*fakePooledConn, error) {
+			dials.Add(1)
+			return newFakePooledConn(), nil
+		}, wsReconnectPolicy, 1, 2, 100)
+	pool.exclusive = true
+	ctx := context.Background()
+
+	first, err := pool.take(ctx, true)
+	require.NoError(t, err)
+	second, err := pool.take(ctx, true)
+	require.NoError(t, err)
+	require.NotSame(t, first, second)
+	require.EqualValues(t, 1, first.slots())
+	require.EqualValues(t, 1, second.slots())
+
+	_, err = pool.take(ctx, true)
+	require.ErrorIs(t, err, ErrNoFreeUpstreamConnection)
+	require.EqualValues(t, 2, dials.Load())
+
+	pool.release(first)
+	third, err := pool.take(ctx, true)
+	require.NoError(t, err)
+	require.Same(t, first, third, "a connection whose slot was released is free again")
+	require.EqualValues(t, 2, dials.Load())
+}

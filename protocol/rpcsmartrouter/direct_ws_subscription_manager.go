@@ -14,6 +14,7 @@ import (
 
 	gojson "github.com/goccy/go-json"
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
+	rpcInterfaceMessages "github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	rpcclient "github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcclient"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
@@ -470,10 +471,14 @@ func (dwsm *DirectWSSubscriptionManager) performCleanup() {
 // (docs/RATE-LIMIT-HOLDOFF.md). A node that answered the subscribe with a JSON-RPC error
 // refused it: that is its answer, read by the registry like any node error
 // (subscribeRefusalVerdict), and scored only when the registry puts the endpoint at fault.
-// Any other failure, where no answer came back, penalizes the optimizer as before. The WS
-// path works on bare node URLs with no provider name in scope, so the URL keys both
-// registry tiers — WS hold-offs are per-URL and do not escalate across a vendor.
+// A subscribe that never reached the node (subscribeNeverSent) says nothing about it and
+// books nothing. Any other failure, where no answer came back, penalizes the optimizer as
+// before. The WS path works on bare node URLs with no provider name in scope, so the URL keys
+// both registry tiers — WS hold-offs are per-URL and do not escalate across a vendor.
 func (dwsm *DirectWSSubscriptionManager) noteSubscribeFailure(url string, err error) {
+	if subscribeNeverSent(err) {
+		return
+	}
 	if errors.Is(err, common.StatusCodeError429) {
 		retryAfter, _ := common.RetryAfterFrom(err)
 		dwsm.holdOffSubscribeEndpoint(url, retryAfter)
@@ -491,6 +496,18 @@ func (dwsm *DirectWSSubscriptionManager) noteSubscribeFailure(url string, err er
 	if dwsm.optimizer != nil {
 		dwsm.optimizer.AppendRelayFailure(url)
 	}
+}
+
+// errSubscribeNotSent marks a subscribe the router gave up on before sending anything: its params
+// do not make a request, or the connection it was given has no client.
+var errSubscribeNotSent = errors.New("subscribe not sent")
+
+// subscribeNeverSent reports whether a failed subscribe never reached the node: the router refused
+// it (errSubscribeNotSent), rpcclient could not build the request (rpcclient.ErrRequestNotSent),
+// or every connection the url's pool may open already carries a subscription
+// (ErrNoFreeUpstreamConnection).
+func subscribeNeverSent(err error) bool {
+	return errors.Is(err, errSubscribeNotSent) || errors.Is(err, rpcclient.ErrRequestNotSent) || errors.Is(err, ErrNoFreeUpstreamConnection)
 }
 
 // subscribeRefusalVerdict classifies a subscribe the node answered with a JSON-RPC error, as the
@@ -531,9 +548,41 @@ func (dwsm *DirectWSSubscriptionManager) GetOrCreatePool(nodeUrl *common.NodeUrl
 	if !exists {
 		pool = NewUpstreamWSPoolWithConfig(nodeUrl, dwsm.config)
 		pool.departed = dwsm.departs(nodeUrl.Url)
+		// An XRP Ledger node's pushes name no subscription, so each subscription takes a
+		// connection of its own (see rippledConvention).
+		pool.exclusive = dwsm.rippledConvention()
 		dwsm.upstreamPools[nodeUrl.Url] = pool
 	}
 	return pool
+}
+
+// rippledConvention reports whether this chain's nodes speak rippled's WebSocket API, as every
+// XRP Ledger node (rippled, Clio) does. That API takes a subscribe's arguments as the request's
+// own top-level fields and ignores a nested "params", so a JSON-RPC subscribe subscribed the node
+// to nothing; it answers with a result that names no subscription, and pushes stream frames that
+// carry no JSON-RPC members at all (rpcclient.SubscribeFlat). So on such a chain:
+//   - a subscription is opened with its params object flattened, and gets an upstream connection
+//     of its own, since nothing in a push says which subscription it is for;
+//   - the client's reply is the node's result under the client's id, and a push reaches the client
+//     as the node sent it;
+//   - a client unsubscribes by sending the fields it subscribed with, which is how rippled names a
+//     subscription, and the node is told the same way.
+func (dwsm *DirectWSSubscriptionManager) rippledConvention() bool {
+	return common.GetChainFamilyOrDefault(dwsm.chainID) == common.ChainFamilyXRP
+}
+
+// rippledFields returns a rippled subscribe's or unsubscribe's fields from its JSON-RPC params,
+// which must be one params object: that object names the streams, accounts or books.
+func rippledFields(params []byte) (map[string]interface{}, error) {
+	var decoded interface{}
+	if err := json.Unmarshal(params, &decoded); err != nil {
+		return nil, fmt.Errorf("%w: failed to unmarshal params: %w", errSubscribeNotSent, err)
+	}
+	fields, ok := rpcInterfaceMessages.FlattenXRPLWebSocketParams(decoded)
+	if !ok {
+		return nil, fmt.Errorf("%w: an XRP Ledger subscription is named by one params object, such as [{\"streams\":[\"ledger\"]}]", errSubscribeNotSent)
+	}
+	return fields, nil
 }
 
 // StartSubscription implements chainlib.WSSubscriptionManager.
@@ -763,7 +812,7 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 	// Extract upstream subscription ID based on API interface
 	// - EVM chains: subscription ID is in the response result (hex string)
 	// - Tendermint: subscription ID is the query parameter from the request
-	upstreamID := getSubscriptionID(dwsm.apiInterface, firstMsg, subscriptionParams)
+	upstreamID := dwsm.upstreamSubscriptionID(hashedParams, firstMsg, subscriptionParams)
 	dwsm.idMapper.RegisterMapping(routerID, upstreamID)
 
 	// Store original result for Tendermint (needed when joining clients need the response)
@@ -776,7 +825,12 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 	// requestID is the client's original JSON-RPC id (extracted at the top of this function);
 	// passing it explicitly ensures the response echoes the caller's id verbatim, including
 	// non-numeric ids like string UUIDs (JSON-RPC 2.0 §4.2).
-	firstReplyData, err := createSubscriptionReply(routerID, requestID, firstMsg, dwsm.apiInterface, numericIDs)
+	var firstReplyData []byte
+	if dwsm.rippledConvention() {
+		firstReplyData, err = nodeResultReply(requestID, originalResult)
+	} else {
+		firstReplyData, err = createSubscriptionReply(routerID, requestID, firstMsg, dwsm.apiInterface, numericIDs)
+	}
 	if err != nil {
 		upstreamSub.Unsubscribe()
 		pool.NotifySubscriptionRemoved(conn)
@@ -877,7 +931,17 @@ func (dwsm *DirectWSSubscriptionManager) Unsubscribe(
 	// Extract subscription ID from the unsubscribe message
 	// - EVM: Router ID (hex string we generated)
 	// - Tendermint: Query string (the actual query used to subscribe)
-	subIDFromRequest, err := dwsm.extractSubscriptionIDFromUnsubscribe(protocolMessage)
+	// - XRP Ledger: no id at all. rippled names a subscription by what it subscribes to, so the
+	//   client unsubscribes with the params it subscribed with (see rippledConvention).
+	var subIDFromRequest string
+	var paramsFromRequest []byte
+	var err error
+	rippled := dwsm.rippledConvention()
+	if rippled {
+		paramsFromRequest, err = gojson.Marshal(protocolMessage.GetRPCMessage().GetParams())
+	} else {
+		subIDFromRequest, err = dwsm.extractSubscriptionIDFromUnsubscribe(protocolMessage)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to extract subscription ID: %w", err)
 	}
@@ -899,22 +963,23 @@ func (dwsm *DirectWSSubscriptionManager) Unsubscribe(
 			// and (historically) responses leaked the upstream id, so being permissive here
 			// is necessary for correctness. Ownership is already enforced by the outer
 			// `clientRouterIDs[clientKey]` check, so accepting the upstream id is safe.
-			if dwsm.apiInterface == spectypes.APIInterfaceTendermintRPC {
-				if sub.upstreamID == subIDFromRequest {
-					activeSub = sub
-					hashedParams = hp
-					routerSubID = ownedRouterID
-					clientOwnsSubscription = true
-					break
-				}
-			} else {
-				if ownedRouterID == subIDFromRequest || sub.upstreamID == subIDFromRequest {
-					activeSub = sub
-					hashedParams = hp
-					routerSubID = ownedRouterID
-					clientOwnsSubscription = true
-					break
-				}
+			// For XRP Ledger: the params are the subscription's, marshaled the same way
+			// getHashedParams marshaled the subscribe's.
+			var named bool
+			switch {
+			case rippled:
+				named = bytes.Equal(sub.subscriptionParams, paramsFromRequest)
+			case dwsm.apiInterface == spectypes.APIInterfaceTendermintRPC:
+				named = sub.upstreamID == subIDFromRequest
+			default:
+				named = ownedRouterID == subIDFromRequest || sub.upstreamID == subIDFromRequest
+			}
+			if named {
+				activeSub = sub
+				hashedParams = hp
+				routerSubID = ownedRouterID
+				clientOwnsSubscription = true
+				break
 			}
 		}
 	}
@@ -932,7 +997,8 @@ func (dwsm *DirectWSSubscriptionManager) Unsubscribe(
 	conn := activeSub.upstreamConnection
 	upstreamName := dwsm.upstreamNameOf(activeSub)
 	upstreamID := activeSub.upstreamID
-	numericIDs := activeSub.numericIDs
+	// What the node is told, snapshotted under the lock as the teardown paths snapshot it.
+	upstream := teardownOfLocked(activeSub)
 
 	// The last client out tells the node. The subscription leaves the active map in this
 	// same critical section, before the node is called: from here on it is one the router
@@ -955,10 +1021,6 @@ func (dwsm *DirectWSSubscriptionManager) Unsubscribe(
 	// derived from the subscribe method. See resolveUnsubscribeMethod.
 	unsubscribeMethod := resolveUnsubscribeMethod(protocolMessage, activeSub.unsubscribeMethod)
 	requestID := extractRequestID(protocolMessage.RelayPrivateData().Data)
-
-	// The node is told its own id, in its own shape, by the same renderer the teardown paths
-	// use: Solana rejects the decimal string the router canonicalises to internally.
-	unsubscribeParams := dwsm.unsubscribeParams(upstreamID, numericIDs)
 
 	dwsm.lock.Unlock()
 
@@ -986,7 +1048,7 @@ func (dwsm *DirectWSSubscriptionManager) Unsubscribe(
 			callCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			callStart := time.Now()
 			var resp *rpcclient.JsonrpcMessage
-			resp, callErr = client.CallContext(callCtx, requestID, unsubscribeMethod, unsubscribeParams, true, false)
+			resp, callErr = dwsm.callUnsubscribe(callCtx, client, requestID, unsubscribeMethod, upstream)
 			cancel()
 			chainlib.SubscriptionUpstreamFrom(ctx).Sent(upstreamName, callStart, time.Since(callStart), callErr)
 			if callErr != nil {
@@ -1001,10 +1063,22 @@ func (dwsm *DirectWSSubscriptionManager) Unsubscribe(
 				)
 				callErr = fmt.Errorf("upstream unsubscribe failed: %w", callErr)
 			} else if resp != nil {
-				// Forward the node's response directly to the end user - no transformation.
+				// Forward the node's response directly to the end user - no transformation, except
+				// that an XRP Ledger node answers in its own convention, without "jsonrpc", and the
+				// client asked in JSON-RPC.
+				if rippled && resp.Version == "" {
+					resp.Version = rpcclient.Vsn
+				}
 				nodeResp, _ = json.Marshal(resp)
 			}
 		}
+	}
+
+	// A client leaving an XRP Ledger subscription others still share is answered as the node
+	// answers an unsubscribe, with an empty result, rather than with the true the ingress
+	// synthesizes for a chain whose unsubscribe answers with one.
+	if nodeResp == nil && callErr == nil && rippled {
+		nodeResp, callErr = nodeResultReply(requestID, json.RawMessage("{}"))
 	}
 
 	// Now do local cleanup under lock
@@ -1253,7 +1327,7 @@ func (dwsm *DirectWSSubscriptionManager) checkForActiveSubscriptionAndConnect(
 	if existingRouterID, exists := activeSub.clientRouterIDs[clientKey]; exists {
 		// Create reply with client's existing router ID and their request ID
 		// For Tendermint: uses originalResult to preserve {"query":"..."} format
-		replyData, err := createSubscriptionReplyFromRouterID(existingRouterID, requestID, dwsm.apiInterface, activeSub.originalResult, activeSub.numericIDs)
+		replyData, err := dwsm.sharedSubscriptionReply(existingRouterID, requestID, activeSub)
 		if err != nil {
 			utils.FormatWarning("DirectWS: failed to create reply for existing client", err)
 			return activeSub.firstReply, false
@@ -1292,7 +1366,7 @@ func (dwsm *DirectWSSubscriptionManager) checkForActiveSubscriptionAndConnect(
 
 	// Create first reply with this client's unique router ID and their request ID
 	// For Tendermint: uses originalResult to preserve {"query":"..."} format
-	replyData, err := createSubscriptionReplyFromRouterID(clientRouterID, requestID, dwsm.apiInterface, activeSub.originalResult, activeSub.numericIDs)
+	replyData, err := dwsm.sharedSubscriptionReply(clientRouterID, requestID, activeSub)
 	if err != nil {
 		utils.FormatWarning("DirectWS: failed to create reply for joining client", err)
 		return activeSub.firstReply, true // Fallback to original reply
@@ -1363,17 +1437,11 @@ func (dwsm *DirectWSSubscriptionManager) createUpstreamSubscription(
 ) (*rpcclient.ClientSubscription, *rpcclient.JsonrpcMessage, chan *rpcclient.JsonrpcMessage, error) {
 	client := conn.GetClient()
 	if client == nil {
-		return nil, nil, nil, fmt.Errorf("no WebSocket client available")
+		return nil, nil, nil, fmt.Errorf("%w: no WebSocket client available", errSubscribeNotSent)
 	}
 
 	// Create channel for subscription messages - this is where upstream will deliver notifications
 	msgChan := make(chan *rpcclient.JsonrpcMessage, 100)
-
-	// Parse params back to interface for the Subscribe call
-	var subscriptionParams interface{}
-	if err := json.Unmarshal(params, &subscriptionParams); err != nil {
-		return nil, nil, nil, fmt.Errorf("failed to unmarshal params: %w", err)
-	}
 
 	utils.FormatTrace("DirectWS: creating upstream subscription",
 		utils.LogAttr("method", subscribeMethod),
@@ -1381,7 +1449,23 @@ func (dwsm *DirectWSSubscriptionManager) createUpstreamSubscription(
 	)
 
 	// Subscribe using rpcclient with the appropriate method for the protocol
-	sub, firstMsg, err := client.Subscribe(ctx, nil, subscribeMethod, msgChan, subscriptionParams)
+	var sub *rpcclient.ClientSubscription
+	var firstMsg *rpcclient.JsonrpcMessage
+	var err error
+	if dwsm.rippledConvention() {
+		fields, fieldsErr := rippledFields(params)
+		if fieldsErr != nil {
+			return nil, nil, nil, fieldsErr
+		}
+		sub, firstMsg, err = client.SubscribeFlat(ctx, subscribeMethod, msgChan, fields)
+	} else {
+		// Parse params back to interface for the Subscribe call
+		var subscriptionParams interface{}
+		if unmarshalErr := json.Unmarshal(params, &subscriptionParams); unmarshalErr != nil {
+			return nil, nil, nil, fmt.Errorf("%w: failed to unmarshal params: %w", errSubscribeNotSent, unmarshalErr)
+		}
+		sub, firstMsg, err = client.Subscribe(ctx, nil, subscribeMethod, msgChan, subscriptionParams)
+	}
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("upstream subscribe failed: %w", err)
 	}
@@ -1703,7 +1787,7 @@ func (dwsm *DirectWSSubscriptionManager) handleUpstreamDisconnect(
 	}
 
 	// Extract new upstream subscription ID based on API interface
-	newUpstreamID := getSubscriptionID(dwsm.apiInterface, firstMsg, activeSub.subscriptionParams)
+	newUpstreamID := dwsm.upstreamSubscriptionID(hashedParams, firstMsg, activeSub.subscriptionParams)
 
 	if dwsm.beforeRestoreCommit != nil {
 		dwsm.beforeRestoreCommit()
@@ -2130,8 +2214,7 @@ func (dwsm *DirectWSSubscriptionManager) teardownUpstreamSubscription(teardown u
 
 	ctx, cancel := context.WithTimeout(context.Background(), upstreamUnsubscribeTimeout)
 	defer cancel()
-	if _, err := client.CallContext(ctx, json.RawMessage("1"),
-		teardown.method, dwsm.unsubscribeParams(teardown.upstreamID, teardown.numericIDs), true, false); err != nil {
+	if _, err := dwsm.callUnsubscribe(ctx, client, json.RawMessage("1"), teardown.method, teardown); err != nil {
 		utils.FormatTrace("DirectWS: upstream unsubscribe on disconnect failed",
 			utils.LogAttr("error", err),
 			utils.LogAttr("method", teardown.method),
@@ -2152,6 +2235,7 @@ type upstreamSubscriptionTeardown struct {
 	method          string // resolved at subscribe time; empty means the node is told nothing
 	subscribeMethod string // for the log line only
 	numericIDs      bool
+	params          []byte // the subscribe's params, which name the subscription on an XRP Ledger chain
 }
 
 // teardownOfLocked snapshots what the node has to be told to drop activeSub's current upstream
@@ -2163,7 +2247,24 @@ func teardownOfLocked(activeSub *directActiveSubscription) upstreamSubscriptionT
 		method:          activeSub.unsubscribeMethod,
 		subscribeMethod: activeSub.subscribeMethod,
 		numericIDs:      activeSub.numericIDs,
+		params:          activeSub.subscriptionParams,
 	}
+}
+
+// callUnsubscribe tells the node to drop one upstream subscription with method, under the call id
+// id. Shared by the explicit-unsubscribe path and the teardown paths, so the two cannot name the
+// subscription differently. The node is given its own id, in the shape its chain uses
+// (unsubscribeParams); on an XRP Ledger chain, whose nodes name a subscription by what it
+// subscribes to, it is given the fields the subscription was opened with, as top-level fields.
+func (dwsm *DirectWSSubscriptionManager) callUnsubscribe(ctx context.Context, client *rpcclient.Client, id json.RawMessage, method string, upstream upstreamSubscriptionTeardown) (*rpcclient.JsonrpcMessage, error) {
+	if dwsm.rippledConvention() {
+		fields, err := rippledFields(upstream.params)
+		if err != nil {
+			return nil, err
+		}
+		return client.CallContextFlat(ctx, id, method, fields)
+	}
+	return client.CallContext(ctx, id, method, dwsm.unsubscribeParams(upstream.upstreamID, upstream.numericIDs), true, false)
 }
 
 // unsubscribeParams renders the params that name upstreamID to the node, in the shape its
@@ -2362,6 +2463,36 @@ func getSubscriptionID(apiInterface string, responseMsg *rpcclient.JsonrpcMessag
 	return extractSubscriptionID(responseMsg)
 }
 
+// upstreamSubscriptionID is the id the router keeps one upstream subscription under: the node's
+// own (getSubscriptionID), or on an XRP Ledger chain, whose nodes name a subscription nowhere, the
+// subscription's key in hex. That key is the method and params, so a restore keeps it.
+func (dwsm *DirectWSSubscriptionManager) upstreamSubscriptionID(hashedParams string, firstMsg *rpcclient.JsonrpcMessage, requestParams []byte) string {
+	if dwsm.rippledConvention() {
+		return utils.ToHexString(hashedParams)
+	}
+	return getSubscriptionID(dwsm.apiInterface, firstMsg, requestParams)
+}
+
+// sharedSubscriptionReply is the reply a client gets for a subscription that is already open: its
+// own router id (createSubscriptionReplyFromRouterID), or on an XRP Ledger chain the node's result
+// under the client's id, as the client that opened it got (see rippledConvention). Caller holds
+// dwsm.lock.
+func (dwsm *DirectWSSubscriptionManager) sharedSubscriptionReply(routerID string, requestID json.RawMessage, activeSub *directActiveSubscription) ([]byte, error) {
+	if dwsm.rippledConvention() {
+		return nodeResultReply(requestID, activeSub.originalResult)
+	}
+	return createSubscriptionReplyFromRouterID(routerID, requestID, dwsm.apiInterface, activeSub.originalResult, activeSub.numericIDs)
+}
+
+// nodeResultReply is a JSON-RPC reply carrying the node's result under the client's id.
+func nodeResultReply(requestID json.RawMessage, result json.RawMessage) ([]byte, error) {
+	return json.Marshal(map[string]interface{}{
+		"jsonrpc": "2.0",
+		"id":      requestID,
+		"result":  result,
+	})
+}
+
 // createSubscriptionReply creates the first reply for a brand-new subscription.
 // The response id is taken from the client's request — NOT from originalMsg.ID — because
 // originalMsg.ID is the upstream rpcclient's internal counter, which the client never sent
@@ -2410,12 +2541,7 @@ func createSubscriptionReplyFromRouterID(routerID string, requestID json.RawMess
 	// For Tendermint: preserve the original result format {"query":"..."}
 	// Tendermint clients expect the query object back, not a router ID
 	if apiInterface == spectypes.APIInterfaceTendermintRPC && originalResult != nil {
-		response := map[string]interface{}{
-			"jsonrpc": "2.0",
-			"id":      requestID,
-			"result":  originalResult,
-		}
-		return json.Marshal(response)
+		return nodeResultReply(requestID, originalResult)
 	}
 
 	// Everything else: the client's unique router ID and their original request ID, in the
@@ -2492,6 +2618,13 @@ func rewriteParamsSubscriptionID(params json.RawMessage, routerID string, numeri
 func rewriteSubscriptionID(msg *rpcclient.JsonrpcMessage, routerID string, numericIDs bool) ([]byte, error) {
 	if msg == nil {
 		return nil, fmt.Errorf("message is nil")
+	}
+
+	// A push that carries no JSON-RPC members (an XRP Ledger stream frame, see
+	// rpcclient.SubscribeFlat) names no subscription, so there is no id to rewrite: it goes to
+	// the client as the node sent it. Each client gets its own copy.
+	if frame := msg.Frame(); frame != nil {
+		return append([]byte(nil), frame...), nil
 	}
 
 	// Subscription notifications that carry the id in params:

@@ -13,10 +13,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// MAG-5760: a node that answers a subscribe with a JSON-RPC error refused it. That is the node's
-// answer, not evidence that the endpoint is broken, so the optimizer gets a failure only when the
-// registry reads the refusal as the endpoint's fault, and a refusal it reads as a rate limit holds
-// the endpoint off instead. A subscribe that got no answer at all is scored as before.
+// A node that answers a subscribe with a JSON-RPC error refused it. That is the node's answer, not
+// evidence that the endpoint is broken, so the optimizer gets a failure only when the registry
+// reads the refusal as the endpoint's fault, and a refusal it reads as a rate limit holds the
+// endpoint off instead. A subscribe that never reached the node books nothing either. A subscribe
+// that got no answer at all is scored as before.
 
 func refusedSubscribe(code int, message string) error {
 	return fmt.Errorf("upstream rejected subscribe: %w", &rpcclient.JsonError{Code: code, Message: message})
@@ -25,23 +26,38 @@ func refusedSubscribe(code int, message string) error {
 func TestWSNoteSubscribeFailure_ANodesRefusalIsReadByTheRegistry(t *testing.T) {
 	const url = "wss://node.example/ws"
 	for _, tc := range []struct {
-		name     string
-		err      error
-		scored   bool
-		heldOff  bool
-		failures []string
+		name    string
+		chainID string // ETH1 when empty
+		err     error
+		scored  bool
+		heldOff bool
 	}{
 		{name: "method not found", err: refusedSubscribe(-32601, "the method eth_subscribe does not exist/is not available")},
 		{name: "invalid params", err: refusedSubscribe(-32602, "invalid params")},
 		{name: "a node without subscriptions", err: refusedSubscribe(-32601, "notifications not supported")},
 		{name: "a rate limit", err: refusedSubscribe(-32000, "rate limit exceeded"), heldOff: true},
 		{name: "the node's own internal error", err: refusedSubscribe(-32603, "Internal error"), scored: true},
+		// The data of a -32603 names the cause, and decides the verdict: read alone, the message
+		// is the node's internal error.
+		{name: "an internal error whose data names a block the node does not have yet", err: fmt.Errorf("upstream rejected subscribe: %w", &rpcclient.JsonError{
+			Code: -32603, Message: "Internal error", Data: "height 50 must be less than or equal to the current blockchain height 40",
+		})},
+		// The chain's family decides: an XRP Ledger node's names mean nothing to another chain's rows.
+		{name: "an XRP Ledger node too busy", chainID: "XRP", err: refusedSubscribe(0, "tooBusy: The server is too busy to help you now."), heldOff: true},
+		{name: "an XRP Ledger node's own internal error", chainID: "XRP", err: refusedSubscribe(0, "internal: Internal error."), scored: true},
+		{name: "an XRP Ledger subscribe the router could not build", chainID: "XRP", err: fmt.Errorf("failed to create upstream subscription: %w", errSubscribeNotSent)},
+		{name: "a subscribe rpcclient could not build", err: fmt.Errorf("upstream subscribe failed: %w", fmt.Errorf("built nothing: %w", rpcclient.ErrRequestNotSent))},
+		{name: "every connection of the url taken", chainID: "XRP", err: fmt.Errorf("failed to get WebSocket connection: %w", ErrNoFreeUpstreamConnection)},
 		{name: "no answer: the connection failed", err: errors.New("connection refused"), scored: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reg := withFreshRelayHoldoff(t)
 			opt := &recordingOptimizer{}
-			dwsm := &DirectWSSubscriptionManager{chainID: "ETH1", apiInterface: "jsonrpc", subscriptionEndpoints: subscriptionEndpoints{optimizer: opt}}
+			chainID := tc.chainID
+			if chainID == "" {
+				chainID = "ETH1"
+			}
+			dwsm := &DirectWSSubscriptionManager{chainID: chainID, apiInterface: "jsonrpc", subscriptionEndpoints: subscriptionEndpoints{optimizer: opt}}
 
 			dwsm.noteSubscribeFailure(url, tc.err)
 
@@ -113,4 +129,43 @@ func TestWSSubscribe_ANodesRefusalIsNotScored(t *testing.T) {
 		defer opt.mu.Unlock()
 		require.NotEmpty(t, opt.failures, "a subscribe that got no answer is still scored")
 	})
+}
+
+// A client's params can fail the subscribe before anything is sent: an object without a query,
+// which only a Tendermint subscribe has, or a lone value. The node was never asked, so the url is
+// not scored for it.
+func TestWSSubscribe_ParamsThatMakeNoRequestAreNotScored(t *testing.T) {
+	for _, params := range []interface{}{
+		map[string]interface{}{"newHeads": true},
+		"newHeads",
+	} {
+		t.Run(fmt.Sprintf("%T", params), func(t *testing.T) {
+			withFreshRelayHoldoff(t)
+			srv := newMockSubscriptionServer()
+			srv.messageInterval = time.Hour
+			t.Cleanup(srv.Close)
+			opt := &recordingOptimizer{}
+			manager := NewDirectWSSubscriptionManager(
+				getTestMetricsManager(), "jsonrpc", "ETH1", "jsonrpc",
+				[]*common.NodeUrl{{Url: srv.URL()}}, nil, opt, nil,
+			)
+			t.Cleanup(manager.Close)
+			body, err := json.Marshal(map[string]interface{}{"jsonrpc": "2.0", "method": "eth_subscribe", "params": params, "id": 1})
+			require.NoError(t, err)
+			msg := &mockWSProtocolMessageWithRawData{
+				mockWSProtocolMessage: mockWSProtocolMessage{method: "eth_subscribe", params: params},
+				rawData:               body,
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			t.Cleanup(cancel)
+
+			_, _, err = manager.StartSubscription(ctx, msg, "dapp", "10.0.0.1", "ws-1", nil)
+			require.Error(t, err)
+
+			require.Empty(t, srv.ObservedMethods(), "nothing reached the node")
+			opt.mu.Lock()
+			defer opt.mu.Unlock()
+			require.Empty(t, opt.failures, "the node was never asked; the endpoint is not at fault")
+		})
+	}
 }

@@ -2,6 +2,7 @@ package rpcsmartrouter
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -94,7 +95,17 @@ type connPool[C pooledConn] struct {
 	minConnections int
 	maxConnections int
 	perConn        int // target slots per connection
+
+	// exclusive gives each slot a connection of its own (pickFreeConnectionLocked), for an
+	// upstream whose pushes do not say which subscription they belong to. Set when the pool is
+	// made, before its first take.
+	exclusive bool
 }
+
+// ErrNoFreeUpstreamConnection is an exclusive pool's refusal of a slot when every connection it
+// may open already carries one. The router refuses the subscription itself, before anything is
+// sent upstream.
+var ErrNoFreeUpstreamConnection = errors.New("every upstream connection the pool may open already carries a subscription")
 
 func newConnPool[C pooledConn](
 	vocabulary poolVocabulary,
@@ -165,6 +176,10 @@ func (p *connPool[C]) take(ctx context.Context, reserve bool) (C, error) {
 
 // pickConnectionLocked chooses or creates the connection for a new slot. Caller holds p.lock.
 func (p *connPool[C]) pickConnectionLocked(ctx context.Context) (C, error) {
+	if p.exclusive {
+		return p.pickFreeConnectionLocked(ctx)
+	}
+
 	// Find the best connection (healthy with the lowest slot count)
 	var bestConn C
 	found := false
@@ -218,6 +233,28 @@ func (p *connPool[C]) pickConnectionLocked(ctx context.Context) (C, error) {
 
 	// No healthy connections - try to create one
 	return p.createConnectionLocked(ctx)
+}
+
+// pickFreeConnectionLocked is pickConnectionLocked for an exclusive pool: a healthy connection
+// that carries no slot, or a new one while the pool holds fewer than maxConnections. It never puts
+// a second slot on a connection, where the shared pick falls back to the least loaded one, so a
+// pool whose every connection is taken refuses the slot. Caller holds p.lock.
+func (p *connPool[C]) pickFreeConnectionLocked(ctx context.Context) (C, error) {
+	for _, conn := range p.connections {
+		if conn.IsHealthy() && conn.slots() == 0 {
+			return conn, nil
+		}
+	}
+	if len(p.connections) < p.maxConnections {
+		return p.createConnectionLocked(ctx)
+	}
+	// The endpoint is logged, not put in the error: the error can reach the client.
+	utils.FormatWarning(p.logPrefix()+"every connection carries a subscription, refusing another", nil,
+		utils.LogAttr("endpoint", p.sanitizedURL),
+		utils.LogAttr("maxConnections", p.maxConnections),
+	)
+	var none C
+	return none, ErrNoFreeUpstreamConnection
 }
 
 // dropUnhealthyLocked removes the connections marked unhealthy from the pool and returns them

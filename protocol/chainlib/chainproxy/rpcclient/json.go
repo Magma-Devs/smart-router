@@ -69,6 +69,39 @@ type JsonrpcMessage struct {
 	Params  json.RawMessage `json:"params,omitempty"`
 	Error   *JsonError      `json:"error,omitempty"`
 	Result  json.RawMessage `json:"result,omitempty"`
+
+	// frame is the message as it arrived, kept by parseMessage only where the members above
+	// cannot carry it. See Frame.
+	frame json.RawMessage
+}
+
+// Frame returns the message as it arrived when its JSON-RPC members could not carry it, and nil
+// for every other message. That is the case for two shapes rippled's WebSocket API sends (see
+// SubscribeFlat):
+//   - a push that has none of the members, such as a stream frame:
+//     {"type":"ledgerClosed","ledger_index":86043,...};
+//   - an error member that is not a JSON-RPC error object: {"error":"malformedStream",...}. It
+//     decodes as an empty Error.
+func (msg *JsonrpcMessage) Frame() json.RawMessage {
+	return msg.frame
+}
+
+// keepFrameIfUnread keeps raw on msg when msg's members cannot carry it (see Frame). It is a copy,
+// because raw belongs to the codec. Other messages keep nothing, so a frame costs memory only on
+// the two shapes that need it.
+func (msg *JsonrpcMessage) keepFrameIfUnread(raw json.RawMessage) {
+	if msg == nil {
+		return
+	}
+	if msg.namesNothing() || msg.Error.isUnread() {
+		msg.frame = append(json.RawMessage(nil), raw...)
+	}
+}
+
+// namesNothing reports whether a message has none of the members a JSON-RPC message is read by:
+// no id, no method, no params, no result and no error.
+func (msg *JsonrpcMessage) namesNothing() bool {
+	return len(msg.ID) == 0 && msg.Method == "" && msg.Params == nil && msg.Result == nil && msg.Error == nil
 }
 
 // BTCResponse represents a unified Bitcoin RPC response structure
@@ -217,6 +250,41 @@ type JsonError struct {
 	Cause   interface{} `json:"cause,omitempty"`
 }
 
+// isUnread reports whether err is the empty error an error member decodes to when it is not a
+// JSON-RPC error object, such as rippled's "error":"<name>".
+func (err *JsonError) isUnread() bool {
+	return err != nil && err.Code == 0 && err.Message == "" && err.Data == nil && err.Name == nil && err.Cause == nil
+}
+
+// rippledError reads the error rippled's WebSocket API puts at a reply's top level:
+//
+//	{"error":"malformedStream","error_code":71,"error_message":"Stream malformed.","status":"error",...}
+//
+// The message is the name, then the detail, as rpcInterfaceMessages.CheckXRPLResponseError writes
+// an error rippled reports inside an HTTP result; the registry's XRP rows read that name. The code
+// stays 0: error_code is rippled's own numbering, not a JSON-RPC code, and read as one it would
+// match rows written for other chains' codes. It returns nil when frame names no such error.
+func rippledError(frame json.RawMessage) *JsonError {
+	var reply struct {
+		Error          string `json:"error"`
+		ErrorMessage   string `json:"error_message"`
+		ErrorException string `json:"error_exception"`
+	}
+	// A frame that does not decode, or whose error member is not a name, leaves Error empty.
+	_ = json.Unmarshal(frame, &reply)
+	if reply.Error == "" {
+		return nil
+	}
+	detail := reply.ErrorMessage
+	if detail == "" {
+		detail = reply.ErrorException // invalidTransaction carries its reason here, beside error_message:null
+	}
+	if detail == "" {
+		return &JsonError{Message: reply.Error}
+	}
+	return &JsonError{Message: reply.Error + ": " + detail}
+}
+
 func (err *JsonError) Error() string {
 	if err.Message == "" {
 		return fmt.Sprintf("json-rpc error %d", err.Code)
@@ -360,6 +428,7 @@ func parseMessage(raw json.RawMessage) ([]*JsonrpcMessage, bool) {
 	if !isBatch(raw) {
 		msgs := []*JsonrpcMessage{{}}
 		json.Unmarshal(raw, &msgs[0])
+		msgs[0].keepFrameIfUnread(raw)
 		return msgs, false
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
