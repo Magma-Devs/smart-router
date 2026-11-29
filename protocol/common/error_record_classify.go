@@ -43,6 +43,13 @@ func (rr *RelayResult) ApplyNodeErrorClassificationForInterface(family ChainFami
 //   - GraphQL rows read the HTTP status; the interface's own rows (OwnClassification, MAG-5121)
 //     decide before this is asked, as today.
 func ClassifyRecord(family ChainFamily, record ErrorRecord) *RouterError {
+	transport, code, message := routerRowInputs(record)
+	return ClassifyError(nil, family, transport, code, message)
+}
+
+// routerRowInputs are the transport, code and message the router's own rows read from record, as
+// ClassifyRecord describes.
+func routerRowInputs(record ErrorRecord) (TransportType, int, string) {
 	transport := ApiInterfaceToTransport(record.Interface)
 	code := record.Status
 	if transport == TransportGRPC && record.GRPCCode != 0 {
@@ -64,7 +71,7 @@ func ClassifyRecord(family ChainFamily, record ErrorRecord) *RouterError {
 			message = fmt.Sprintf("HTTP %d: %s", record.Status, message)
 		}
 	}
-	return ClassifyError(nil, family, transport, code, message)
+	return transport, code, message
 }
 
 // RecordInterfaceOf is the api interface a classifier transport stands for when a reader knows only

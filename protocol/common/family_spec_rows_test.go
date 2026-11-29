@@ -28,13 +28,21 @@ import (
 // Every comparison runs the router's own order (ClassifyInOrder) on the same reply twice: once with
 // the chain's effective policy and once with none, which is main's verdict. The replies cover what
 // a row can be narrowed by: each code a row or a family row reads (where a code can reach the
-// record), each phrase or regex sample, and each code with each phrase, so a reordered row shows;
-// on reads and writes, under each status the interface answers with and any a row names, for the
-// generic method and every method a row names. Two kinds of difference fail:
-//   - a reply whose verdict differs (a spec row the family doesn't have, or one that runs before
-//     the family's);
+// record), each phrase or regex sample on its own, with detail after it and after other words (so
+// an anchor shows), each code with each phrase and each pair of phrases (so a reordered row shows),
+// each text a detail row reads in the error's detail, each path a GraphQL row reads; on reads and
+// writes, under each status the interface answers with, any a row names and any a family row needs,
+// for the generic method and every method a row names. These fail:
+//   - a reply whose verdict differs, or whose write is read as landed on one side only (a spec row
+//     the family doesn't have, or one that runs before the family's);
 //   - a family row that decides a reply on main where no spec row does (PRD §8.2: counted at the
-//     family stage, even when a transport row would give the same final verdict).
+//     family stage, even when a transport row would give the same final verdict);
+//   - a write verdict or write_rows (Step 1 moves the tables as they are, and they give none), an
+//     answer row, a PRD §2.5 graph error, and a section the router can't read, whose chains run on
+//     the router's own rules with their rows compared nowhere.
+//
+// A row's class and reason are the validator's (cmd/specvalidate), not this check's. A difference
+// PRD §8.2 lets stand is declared in declaredDifferences.
 
 // stageDecidedRefusal stands for the router stage the ten Cosmos broadcast refusal rows become,
 // ahead of the spec rows (MAG-5606, decided 2026-11-29). ClassifyInOrder doesn't run that stage
@@ -63,6 +71,44 @@ func routerStageRow(family ChainFamily, mapping errorMapping) bool {
 		}
 	}
 	return false
+}
+
+// familiesNotYetInSpecs are the family tables on main that Step 1 did not move into lava-specs:
+// they arrived after the PRD's baseline (Tron #781, Stellar #784, Aptos #829). Their tables are not
+// compared against spec rows until a step moves them; a chain of theirs is still compared wherever a
+// spec gives it rows. TestFamilyCheck_EveryFamilyTableIsComparedOrDeclared fails, in the required
+// unit tests, when main gains a family table listed in neither this nor stepOneFamilies.
+var familiesNotYetInSpecs = []ChainFamily{ChainFamilyTron, ChainFamilyStellar, ChainFamilyAptos}
+
+// declaredDifferences are the differences PRD §8.2 lets stand once declared, keyed by the start of
+// the difference's line, with the reason (Appendix B's row) as the value. Appendix B's differences
+// are closed at Step 1 (STRKS imports STRK; NAMTSE, THORCHAIN and the four jsonrpc Cosmos chains
+// carry their own rows; CANTO stops inheriting), except its five disabled Cosmos roots, which no
+// router serves and the check leaves out. A declaration that no longer matches a difference fails,
+// so the list can't go stale.
+var declaredDifferences = map[string]string{}
+
+// applyDeclaredDifferences drops the differences a declaration covers, and returns the declarations
+// that covered none.
+func applyDeclaredDifferences(differences []string, declared map[string]string) (remaining, stale []string) {
+	used := map[string]bool{}
+	for _, difference := range differences {
+		covered := false
+		for prefix := range declared {
+			if strings.HasPrefix(difference, prefix) {
+				used[prefix], covered = true, true
+			}
+		}
+		if !covered {
+			remaining = append(remaining, difference)
+		}
+	}
+	for _, prefix := range slices.Sorted(maps.Keys(declared)) {
+		if !used[prefix] {
+			stale = append(stale, prefix)
+		}
+	}
+	return remaining, stale
 }
 
 // decidedRefusal is the verdict the decided refusal stage gives record, if one of the ten rows
@@ -106,6 +152,8 @@ func classifyWithPolicy(policy *spectypes.ErrorsSection, family ChainFamily, rec
 type effectivePolicy struct {
 	rows   []*spectypes.ErrorRow
 	shapes []*spectypes.ErrorShape
+	// writeRows is the chain's own write_rows, which is never inherited (§2.1).
+	writeRows []string
 	// fallback says why the chain runs on the router's own rules (§2.1, §5.6): its section, or a
 	// parent's, can't be read. Empty when it doesn't.
 	fallback string
@@ -131,7 +179,11 @@ func resolveEffectivePolicy(index string, catalog map[string]spectypes.Spec, vis
 
 	var policy effectivePolicy
 	if spec.Errors != nil && !spec.Errors.Readable() {
-		policy.fallback = fmt.Sprintf("%s's errors section can't be read (schema_version %d)", index, spec.Errors.SchemaVersion)
+		if decodeErr := spec.Errors.DecodeError(); decodeErr != nil {
+			policy.fallback = fmt.Sprintf("%s's errors section can't be read: %v", index, decodeErr)
+		} else {
+			policy.fallback = fmt.Sprintf("%s's errors section can't be read (schema_version %d)", index, spec.Errors.SchemaVersion)
+		}
 	}
 	parents := make([]effectivePolicy, 0, len(spec.Imports))
 	for _, parent := range spec.Imports {
@@ -149,7 +201,7 @@ func resolveEffectivePolicy(index string, catalog map[string]spectypes.Spec, vis
 	var ownRows []*spectypes.ErrorRow
 	var ownShapes []*spectypes.ErrorShape
 	if spec.Errors != nil {
-		ownRows, ownShapes = spec.Errors.Rows, spec.Errors.Shapes
+		ownRows, ownShapes, policy.writeRows = spec.Errors.Rows, spec.Errors.Shapes, spec.Errors.WriteRows
 	}
 	parentRows := make([][]*spectypes.ErrorRow, len(parents))
 	parentShapes := make([][]*spectypes.ErrorShape, len(parents))
@@ -353,7 +405,7 @@ func codeReachesRecord(apiInterface string, shapes []*spectypes.ErrorShape) bool
 // probeInputs are the codes and texts a chain's replies on apiInterface are built from: every
 // code and text its rows and its family's rows read, the decided refusal texts and each of them
 // before each phrase, and the generic text.
-func probeInputs(t *testing.T, family ChainFamily, rows []*spectypes.ErrorRow, apiInterface string, codeReaches bool) (codes []any, texts []string) {
+func probeInputs(t *testing.T, family ChainFamily, rows []*spectypes.ErrorRow, apiInterface string, codeReaches bool) (codes []any, texts, detailTexts []string) {
 	t.Helper()
 	codeKeys := map[string]bool{}
 	addCode := func(code any) {
@@ -373,6 +425,14 @@ func probeInputs(t *testing.T, family ChainFamily, rows []*spectypes.ErrorRow, a
 	addCode(nil)
 	addText("family check probe")
 	var phrases []string
+	addPhrase := func(text string) {
+		for _, variant := range textVariants(text) {
+			addText(variant)
+		}
+		if !slices.Contains(phrases, text) {
+			phrases = append(phrases, text)
+		}
+	}
 	for _, row := range rows {
 		if row.Answer || !row.AppliesToInterface(apiInterface) {
 			continue
@@ -381,25 +441,43 @@ func probeInputs(t *testing.T, family ChainFamily, rows []*spectypes.ErrorRow, a
 			addCode(decodeRowCode(t, row))
 		}
 		for _, text := range rowTexts(t, row) {
-			addText(text)
-			phrases = append(phrases, text)
+			if row.EffectiveField() == spectypes.ErrorRowFieldDetail {
+				if !slices.Contains(detailTexts, text) {
+					detailTexts = append(detailTexts, text)
+				}
+				continue
+			}
+			addPhrase(text)
 		}
 	}
 	for _, mapping := range chainErrorMappings[family] {
-		code, mappingTexts := mappingInputs(t, mapping)
+		code, mappingTexts, _, ok := mappingInputs(t, mapping)
+		if !ok {
+			continue // a chain of another family gaining rows: the family row it can't build is not compared here
+		}
 		if code != nil && codeReaches && apiInterface != spectypes.APIInterfaceGraphQL {
 			addCode(json.Number(strconv.Itoa(*code)))
 		}
 		for _, text := range mappingTexts {
-			addText(text)
-			if !routerStageRow(family, mapping) {
-				phrases = append(phrases, text)
+			if routerStageRow(family, mapping) {
+				addText(text)
+				continue
+			}
+			addPhrase(text)
+		}
+	}
+	// Two phrases in one message, both orders: a phrase row moved ahead of another changes the
+	// verdict of a message that carries both.
+	for _, first := range phrases {
+		for _, second := range phrases {
+			if first != second {
+				addText(first + ": " + second)
 			}
 		}
 	}
 	if family == ChainFamilyCosmosSDK {
 		for _, refusal := range cosmosTxRefusalRows {
-			_, refusalTexts := mappingInputs(t, refusal)
+			_, refusalTexts, _, _ := mappingInputs(t, refusal)
 			for _, refusalText := range refusalTexts {
 				for _, phrase := range phrases {
 					addText(refusalText + ": " + phrase)
@@ -407,7 +485,14 @@ func probeInputs(t *testing.T, family ChainFamily, rows []*spectypes.ErrorRow, a
 			}
 		}
 	}
-	return codes, texts
+	return codes, texts, detailTexts
+}
+
+// textVariants are the ways a node's message carries text: on its own, first with detail after it
+// (XRPL writes "lgrNotFound: ledgerNotFound"), and after other words. A row anchored where the
+// family's isn't, or the other way round, reads one of them differently.
+func textVariants(text string) []string {
+	return []string{text, text + ": family check detail", "family check context: " + text}
 }
 
 func decodeRowCode(t *testing.T, row *spectypes.ErrorRow) any {
@@ -431,22 +516,35 @@ func rowTexts(t *testing.T, row *spectypes.ErrorRow) []string {
 	return nil
 }
 
-// mappingInputs are the code and texts a family row reads.
-func mappingInputs(t *testing.T, mapping errorMapping) (*int, []string) {
+// mappingInputs are the code and texts a family row reads, and the REST statuses it needs; ok is
+// false for a row shape the check can't build a reply for.
+func mappingInputs(t *testing.T, mapping errorMapping) (code *int, texts []string, statuses []int, ok bool) {
 	t.Helper()
 	switch matcher := mapping.Matcher.(type) {
 	case codeEqualsMatcher:
-		return &matcher.code, nil
+		return &matcher.code, nil, nil, true
 	case codeAndMessageMatcher:
-		return &matcher.code, []string{matcher.substring}
+		return &matcher.code, []string{matcher.substring}, nil, true
 	case messageContainsMatcher:
-		return nil, []string{matcher.substring}
+		return nil, []string{matcher.substring}, nil, true
 	case messageRegexMatcher:
-		return nil, regexSamples(t, matcher.re.String())
+		return nil, regexSamples(t, matcher.re.String()), nil, true
+	case underUnlistedServerStatus:
+		// A chain's own error under a REST 5xx no status row names (507, Aptos's mempool_is_full).
+		code, texts, _, ok := mappingInputs(t, errorMapping{Matcher: matcher.ErrorMatcher, RouterError: mapping.RouterError})
+		return code, texts, []int{507}, ok
 	default:
-		t.Errorf("the family check cannot read a %T row: teach mappingInputs its shape", mapping.Matcher)
-		return nil, nil
+		return nil, nil, nil, false
 	}
+}
+
+// verdictKey is what the comparison holds equal: the verdict and, on a write, whether the copy
+// was read as landed (§3.2 step 2).
+func verdictKey(verdict Verdict) string {
+	if verdict.TookIt {
+		return verdictName(verdict) + " (took it)"
+	}
+	return verdictName(verdict)
 }
 
 // probeRecord is an error reply on apiInterface with code and text, under the context's status.
@@ -462,7 +560,7 @@ func probeRecord(apiInterface string, code any, text string, context probeContex
 // its effective policy gives with the verdicts its family's rows on main give. It returns one line
 // per difference, sorted. Disabled specs are left out: no router serves them (Appendix B's five
 // disabled Cosmos roots). A chain whose section, or a parent's, can't be read runs on the router's
-// own rules, which give the family's verdicts; it is logged, not compared.
+// own rules with none of its rows compared, which is a difference itself.
 func familyRowDifferences(t *testing.T, catalog map[string]spectypes.Spec) []string {
 	t.Helper()
 	// One line per chain, interface and row, with the first reply that showed it.
@@ -492,7 +590,9 @@ func familyRowDifferences(t *testing.T, catalog map[string]spectypes.Spec) []str
 			note("%s: PRD §2.5 graph error: %s", index, graphError)
 		}
 		if resolved.fallback != "" {
-			t.Logf("%s runs on the router's own rules: %s", index, resolved.fallback)
+			// §2.1: CI keeps every section readable. A section the router drops puts the chain, and
+			// every chain importing it, on the router's own rules, with its rows compared nowhere.
+			note("%s: runs on the router's own rules, so its rows are not compared: %s", index, resolved.fallback)
 			continue
 		}
 		checked := slices.Contains(stepOneFamilies, family)
@@ -508,32 +608,57 @@ func familyRowDifferences(t *testing.T, catalog map[string]spectypes.Spec) []str
 			if row.Answer {
 				note("%s: answer row %s has no counterpart in the %s family's rows on main", index, row.ID, family)
 			}
+			if row.Write != "" {
+				note("%s: row %s gives a write verdict (%s); the %s family's rows give none (PRD §7 Step 1)", index, row.ID, row.Write, family)
+			}
 		}
-		policy := &spectypes.ErrorsSection{SchemaVersion: spectypes.ErrorsSchemaVersion, Rows: resolved.rows, Shapes: resolved.shapes}
+		if len(resolved.writeRows) > 0 {
+			note("%s: sets write_rows %v; the %s family has no write rows (PRD §7 Step 1)", index, resolved.writeRows, family)
+		}
+		policy := &spectypes.ErrorsSection{SchemaVersion: spectypes.ErrorsSchemaVersion, Rows: resolved.rows, Shapes: resolved.shapes, WriteRows: resolved.writeRows}
 		for _, apiInterface := range servedInterfaces(expanded) {
 			pairs++
 			reaches := codeReachesRecord(apiInterface, resolved.shapes)
 			contexts := probeContexts(apiInterface, resolved.rows)
+			if apiInterface == spectypes.APIInterfaceRest {
+				contexts = append(contexts, familyStatusContexts(t, family)...)
+			}
 
 			// Every reply: the same verdict with the chain's rows as with its family's.
-			codes, texts := probeInputs(t, family, resolved.rows, apiInterface, reaches)
+			codes, texts, detailTexts := probeInputs(t, family, resolved.rows, apiInterface, reaches)
+			compare := func(record ErrorRecord, context probeContext, ctx ReplyContext) {
+				replies++
+				withRows := classifyWithPolicy(policy, family, record, ctx)
+				familyOnly := ClassifyInOrder(nil, family, record, ctx)
+				if verdictKey(withRows) != verdictKey(familyOnly) {
+					decidedBy := "the router"
+					if withRows.Row != nil {
+						decidedBy = "spec row " + withRows.Row.ID
+					}
+					noteKeyed(strings.Join([]string{index, apiInterface, decidedBy, verdictKey(withRows), verdictKey(familyOnly)}, "|"),
+						"%s %s: %s gives %s where the %s family gives %s (for example %s, reply %s)",
+						index, apiInterface, decidedBy, verdictKey(withRows), family, verdictKey(familyOnly), context, describeRecord(record))
+				}
+			}
 			for _, context := range contexts {
 				ctx := ReplyContext{Method: context.method, IsWrite: context.isWrite}
 				for _, code := range codes {
 					for _, text := range texts {
-						record := probeRecord(apiInterface, code, text, context)
-						replies++
-						withRows := classifyWithPolicy(policy, family, record, ctx)
-						familyOnly := ClassifyInOrder(nil, family, record, ctx)
-						if verdictName(withRows) != verdictName(familyOnly) {
-							decidedBy := "the router"
-							if withRows.Row != nil {
-								decidedBy = "spec row " + withRows.Row.ID
-							}
-							noteKeyed(strings.Join([]string{index, apiInterface, decidedBy, verdictName(withRows), verdictName(familyOnly)}, "|"),
-								"%s %s: %s gives %s where the %s family gives %s (for example %s, reply %s)",
-								index, apiInterface, decidedBy, verdictName(withRows), family, verdictName(familyOnly), context, describeRecord(record))
-						}
+						compare(probeRecord(apiInterface, code, text, context), context, ctx)
+					}
+					for _, detail := range detailTexts {
+						record := probeRecord(apiInterface, code, "family check probe", context)
+						encoded, err := json.Marshal(detail)
+						require.NoError(t, err)
+						record.Detail = encoded
+						compare(record, context, ctx)
+					}
+				}
+				if apiInterface == spectypes.APIInterfaceGraphQL {
+					for _, path := range rowPaths(resolved.rows) {
+						record := probeRecord(apiInterface, nil, "family check probe", context)
+						record.Path = path
+						compare(record, context, ctx)
 					}
 				}
 			}
@@ -546,7 +671,11 @@ func familyRowDifferences(t *testing.T, catalog map[string]spectypes.Spec) []str
 				if routerStageRow(family, mapping) {
 					continue
 				}
-				code, mappingTexts := mappingInputs(t, mapping)
+				code, mappingTexts, _, ok := mappingInputs(t, mapping)
+				if !ok {
+					note("%s %s: the check can't build a reply for the %s family's row %d (%T): teach mappingInputs its shape", index, apiInterface, family, position, mapping.Matcher)
+					continue
+				}
 				if code != nil && !reaches {
 					continue // ClassifyRecord reads a REST or gRPC status as the code there
 				}
@@ -554,20 +683,27 @@ func familyRowDifferences(t *testing.T, catalog map[string]spectypes.Spec) []str
 				if code != nil {
 					recordCode = json.Number(strconv.Itoa(*code))
 				}
-				if len(mappingTexts) == 0 {
-					mappingTexts = []string{"family check probe"}
+				var probeTexts []string
+				for _, text := range mappingTexts {
+					probeTexts = append(probeTexts, textVariants(text)...)
+				}
+				if len(probeTexts) == 0 {
+					probeTexts = []string{"family check probe"}
 				}
 				for _, context := range contexts {
 					ctx := ReplyContext{Method: context.method, IsWrite: context.isWrite}
-					for _, text := range mappingTexts {
+					for _, text := range probeTexts {
 						record := probeRecord(apiInterface, recordCode, text, context)
 						replies++
+						if _, rowCode, rowMessage := routerRowInputs(record); !mapping.Matcher.Matches(rowCode, rowMessage) {
+							continue // a variant this family row doesn't read (an anchored row and text before it)
+						}
 						familyOnly := ClassifyInOrder(nil, family, record, ctx)
 						if familyOnly.Classified() != mapping.RouterError {
 							continue // an earlier row decides this reply on main; not this family row's
 						}
 						withRows := classifyWithPolicy(policy, family, record, ctx)
-						if withRows.Stage != StageSpecRow {
+						if withRows.Stage != StageSpecRow || withRows.TookIt != familyOnly.TookIt {
 							noteKeyed(fmt.Sprintf("%s|%s|family row %d", index, apiInterface, position),
 								"%s %s: the %s family's row %d (%s) has no spec row (for example %s, reply %s)",
 								index, apiInterface, family, position, mapping.RouterError.Name, context, describeRecord(record))
@@ -578,6 +714,51 @@ func familyRowDifferences(t *testing.T, catalog map[string]spectypes.Spec) []str
 		}
 	}
 	return slices.Sorted(maps.Values(differences))
+}
+
+// familyStatusContexts are the REST contexts a family's status-bound rows need (Aptos's rows read
+// only under an unlisted 5xx such as 507), on reads and writes.
+func familyStatusContexts(t *testing.T, family ChainFamily) []probeContext {
+	t.Helper()
+	var contexts []probeContext
+	seen := map[int]bool{}
+	for _, mapping := range chainErrorMappings[family] {
+		_, _, statuses, _ := mappingInputs(t, mapping)
+		for _, status := range statuses {
+			if seen[status] {
+				continue
+			}
+			seen[status] = true
+			for _, isWrite := range []bool{false, true} {
+				contexts = append(contexts, probeContext{method: familyCheckMethod, isWrite: isWrite, status: status})
+			}
+		}
+	}
+	return contexts
+}
+
+// rowPaths are the GraphQL paths the chain's rows read: a field a row names, and one field for a
+// row that matches any path.
+func rowPaths(rows []*spectypes.ErrorRow) [][]string {
+	var paths [][]string
+	for _, row := range rows {
+		if len(row.Path) == 0 {
+			continue
+		}
+		var path any
+		if json.Unmarshal(row.Path, &path) != nil {
+			continue
+		}
+		switch value := path.(type) {
+		case string:
+			paths = append(paths, []string{value})
+		case bool:
+			if value {
+				paths = append(paths, []string{"family_check_field"})
+			}
+		}
+	}
+	return paths
 }
 
 // servedInterfaces are the interfaces of an expanded spec's enabled collections, sorted.
@@ -601,7 +782,14 @@ func verdictName(verdict Verdict) string {
 }
 
 func describeRecord(record ErrorRecord) string {
-	return fmt.Sprintf("code=%v text=%q", record.Code, record.Text)
+	described := fmt.Sprintf("code=%v text=%q", record.Code, record.Text)
+	if len(record.Detail) > 0 {
+		described += fmt.Sprintf(" detail=%s", record.Detail)
+	}
+	if len(record.Path) > 0 {
+		described += fmt.Sprintf(" path=%v", record.Path)
+	}
+	return described
 }
 
 // regexSamples are strings pattern matches: one per alternative, with every optional part left
@@ -707,10 +895,14 @@ func TestLavaSpecRowsMatchTheRouterFamilies(t *testing.T) {
 	}
 	require.NotZero(t, withRows, "no lava-specs spec carries error rows: the family check would compare nothing")
 
-	if differences := familyRowDifferences(t, catalog); len(differences) > 0 {
+	differences, stale := applyDeclaredDifferences(familyRowDifferences(t, catalog), declaredDifferences)
+	if len(differences) > 0 {
 		t.Errorf("%d differences between lava-specs error rows and the rows each chain's family gives it on main (PRD §8.2). "+
-			"Fix the spec rows or the family table, or declare the difference in routerStageRow:\n  %s",
+			"Fix the spec rows or the family table, or declare the difference in declaredDifferences with its Appendix B reason:\n  %s",
 			len(differences), strings.Join(differences, "\n  "))
+	}
+	if len(stale) > 0 {
+		t.Errorf("these declared differences no longer occur; remove them from declaredDifferences:\n  %s", strings.Join(stale, "\n  "))
 	}
 }
 
@@ -1007,5 +1199,115 @@ func TestRegexSamplesMatchTheirPattern(t *testing.T) {
 		for _, sample := range regexSamples(t, pattern) {
 			assert.Regexp(t, pattern, sample)
 		}
+	}
+}
+
+// Every family table on main is compared against spec rows or listed as not yet moved there, so a
+// table added later can't go unchecked without a line here saying so.
+func TestFamilyCheck_EveryFamilyTableIsComparedOrDeclared(t *testing.T) {
+	for family := range chainErrorMappings {
+		compared, declared := slices.Contains(stepOneFamilies, family), slices.Contains(familiesNotYetInSpecs, family)
+		assert.True(t, compared != declared,
+			"the %s family table: list it in stepOneFamilies (its rows are in lava-specs) or familiesNotYetInSpecs (not yet), not both", family)
+	}
+	for _, family := range familiesNotYetInSpecs {
+		assert.NotEmpty(t, chainErrorMappings[family], "%s is listed as not yet in lava-specs but has no family table on main", family)
+	}
+}
+
+// A chain of a family whose table is not yet in lava-specs is still compared where a spec gives it
+// rows, and the family's status-bound rows (Aptos reads its errors under an unlisted 5xx) don't
+// stop the check.
+func TestFamilyCheck_ARowOfANotYetMigratedFamilyIsComparedWithoutCrashing(t *testing.T) {
+	row := &spectypes.ErrorRow{
+		ID: "aptos.mempool_full", Interface: spectypes.InterfaceList{spectypes.APIInterfaceRest},
+		Contains: "mempool_is_full", Error: RouterErrorChainTxNotFound.Name,
+	}
+	catalog := map[string]spectypes.Spec{"APT1": familyCheckSpec("APT1", nil, []*spectypes.ErrorRow{row}, spectypes.APIInterfaceRest)}
+	differences := familyRowDifferences(t, catalog)
+	requireDifferenceContaining(t, differences, "APT1 rest: spec row aptos.mempool_full gives CHAIN_TX_NOT_FOUND")
+	requireDifferenceContaining(t, differences, "where the Aptos family gives CHAIN_MEMPOOL_FULL", "status 507")
+}
+
+// A row anchored at the end of the message misses the replies that carry detail after the code,
+// which the family's row reads: XRPL writes "tefPAST_SEQ: <detail>".
+func TestFamilyCheck_AnAnchoredRegexThatMissesRealTextFails(t *testing.T) {
+	rows := familyRowsAsSpecRows(t, ChainFamilyXRP, spectypes.APIInterfaceJsonRPC)
+	require.True(t, strings.HasSuffix(rows[0].Regex, `(?:tefPAST_SEQ)\b`), rows[0].Regex)
+	rows[0].Regex = strings.TrimSuffix(rows[0].Regex, `\b`) + `$`
+	differences := familyRowDifferences(t, map[string]spectypes.Spec{"XRP": familyCheckSpec("XRP", nil, rows)})
+	requireDifferenceContaining(t, differences, "XRP jsonrpc: the XRP family's row 0 (CHAIN_NONCE_TOO_LOW) has no spec row", "tefPAST_SEQ: family check detail")
+}
+
+// Step 1 moves the family tables as they are: none of them gives a write verdict.
+func TestFamilyCheck_AWriteVerdictFails(t *testing.T) {
+	rows := familyRowsAsSpecRows(t, ChainFamilySolana, spectypes.APIInterfaceJsonRPC)
+	var simulation *spectypes.ErrorRow
+	for _, row := range rows {
+		if string(row.Code) == "-32002" {
+			simulation = row
+		}
+	}
+	require.NotNil(t, simulation)
+	simulation.Write = spectypes.ErrorWriteTookIt
+	spec := familyCheckSpec("SOLANA", nil, rows)
+	spec.Errors.WriteRows = []string{spectypes.APIInterfaceJsonRPC}
+	differences := familyRowDifferences(t, map[string]spectypes.Spec{"SOLANA": spec})
+	requireDifferenceContaining(t, differences, "SOLANA: row "+simulation.ID+" gives a write verdict (took_it)")
+	requireDifferenceContaining(t, differences, "SOLANA: sets write_rows [jsonrpc]")
+}
+
+// A root whose section the router can't read puts it and every chain importing it on the router's
+// own rules, with none of their rows compared: the check fails rather than pass on what it skipped.
+func TestFamilyCheck_AnUnreadableRootSectionFails(t *testing.T) {
+	strk := familyCheckSpec("STRK", nil, nil)
+	strk.Errors = &spectypes.ErrorsSection{}
+	require.NoError(t, json.Unmarshal([]byte(`{"schema_version": 1, "rows": "not a list"}`), strk.Errors))
+	require.False(t, strk.Errors.Readable())
+	catalog := map[string]spectypes.Spec{"STRK": strk, "STRKS": familyCheckSpec("STRKS", []string{"STRK"}, nil)}
+	differences := familyRowDifferences(t, catalog)
+	requireDifferenceContaining(t, differences, "STRK: runs on the router's own rules", "STRK's errors section can't be read")
+	requireDifferenceContaining(t, differences, "STRKS: runs on the router's own rules", "STRK's errors section can't be read")
+}
+
+// A row that reads the error's detail is compared on replies whose detail carries its text.
+func TestFamilyCheck_ADetailRowFails(t *testing.T) {
+	rows := familyRowsAsSpecRows(t, ChainFamilySolana, spectypes.APIInterfaceJsonRPC)
+	detail := &spectypes.ErrorRow{
+		ID: "solana.slots_behind", Interface: spectypes.InterfaceList{spectypes.APIInterfaceJsonRPC},
+		Field: spectypes.ErrorRowFieldDetail, Contains: "numSlotsBehind", Error: RouterErrorChainStatePruned.Name,
+	}
+	differences := familyRowDifferences(t, map[string]spectypes.Spec{"SOLANA": familyCheckSpec("SOLANA", nil, append([]*spectypes.ErrorRow{detail}, rows...))})
+	requireDifferenceContaining(t, differences, "SOLANA jsonrpc: spec row solana.slots_behind gives CHAIN_STATE_PRUNED", "numSlotsBehind")
+}
+
+// Two phrase rows swapped change the verdict of a message carrying both: Cosmos's "insufficient
+// fee" is read before "account not found".
+func TestFamilyCheck_APhraseReorderFails(t *testing.T) {
+	interfaces := []string{spectypes.APIInterfaceRest, spectypes.APIInterfaceGrpc, spectypes.APIInterfaceTendermintRPC}
+	rows := familyRowsAsSpecRows(t, ChainFamilyCosmosSDK, interfaces...)
+	last := rows[len(rows)-1]
+	require.Equal(t, "account not found", last.Contains)
+	reordered := append([]*spectypes.ErrorRow{last}, rows[:len(rows)-1]...)
+	tendermint := familyCheckSpec("TENDERMINT", nil, nil, spectypes.APIInterfaceTendermintRPC)
+	tendermint.Enabled = false
+	catalog := map[string]spectypes.Spec{
+		"COSMOSSDK":  familyCheckSpec("COSMOSSDK", []string{"TENDERMINT"}, reordered, interfaces...),
+		"TENDERMINT": tendermint,
+	}
+	differences := familyRowDifferences(t, catalog)
+	requireDifferenceContaining(t, differences, "COSMOSSDK rest: spec row "+last.ID+" gives CHAIN_ACCOUNT_NOT_FOUND where the CosmosSDK family gives CHAIN_INSUFFICIENT_FEE",
+		`text="account not found: insufficient fee`)
+}
+
+func TestFamilyCheck_ADeclaredDifferenceIsSkippedAndAStaleOneFails(t *testing.T) {
+	remaining, stale := applyDeclaredDifferences(
+		[]string{"NAMTSE jsonrpc: spec row x gives A", "STRKS jsonrpc: the Starknet family's row 0"},
+		map[string]string{"NAMTSE jsonrpc:": "Appendix B row 3", "CANTO jsonrpc:": "closed at Step 1"},
+	)
+	assert.Equal(t, []string{"STRKS jsonrpc: the Starknet family's row 0"}, remaining)
+	assert.Equal(t, []string{"CANTO jsonrpc:"}, stale)
+	for prefix, reason := range declaredDifferences {
+		assert.NotEmpty(t, reason, "declared difference %q needs its reason", prefix)
 	}
 }
