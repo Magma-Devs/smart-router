@@ -483,7 +483,10 @@ var GenericErrorMappings = map[TransportType][]GenericMapping{
 
 ### Adding a New Chain
 1. **If its spec imports one that has a family (an EVM chain importing ETH1, say):** it takes that family when the router loads the catalog. Zero code changes. **If its spec imports nothing:** name its family in `rootChainFamilies`; the `lava-specs chain families` check fails until it has one.
-2. **If it has unique errors with different retryability:** Add entries to `ChainErrorMappings` and define new `RouterError` constants in the registry.
+2. **If it has unique errors with different retryability:** add rows, and new `RouterError` constants in the registry if no verdict fits. Where a row goes depends on whose words it reads:
+   - what the family's node software says on every interface: `chainErrorMappings` (Tier 2). `TestFamilyWideRowsLeaveAnotherNodeSoftwaresRESTReplies` fails if such a row reads another node software's REST replies on the family's chains;
+   - what one node software writes in a REST error body: `chainInterfaceErrorMappings` (Tier 2b, REST only), under each family whose chains' REST interface runs it;
+   - what one node software says over JSON-RPC or gRPC: the generic table of that transport, scoped with `onlyOn` or `onlyWhereEVMJSONRPC` (§3, scoped generic rows). The JSON-RPC table also reads Tendermint RPC replies, so write the row in its node software's own shape (anchored, or gated on the node's code): CANTO serves both.
 
 ---
 
@@ -771,10 +774,14 @@ caller's bad request instead of going to another provider.
 **What one node software writes is a chain row.** The Substrate sidecar, the Cosmos gRPC-gateway,
 nodeos and MultiversX each word their errors their own way, so their rows are keyed by chain family
 and transport (`chainInterfaceErrorMappings`) and run after the family's own rows and before the
-generic table (MAG-5253). Each family's list opens with the broadcast-refusal rows (§10), as the
-generic table does, so a refused transaction's log is never read by a chain row. They classify the
-chains that run that software, on the REST transport; the same body from any other chain is read by
-the generic rows below, which means by its status. The REST transport includes a GraphQL write,
+generic table (MAG-5253). No chain row reads a refused transaction's message, which the generic
+table's broadcast-refusal rows read by its code (§10): the REST reader writes one for a 2xx reply,
+starting with its own prefix, and each chain row is anchored at the start of the message or gated on
+a 400 or 500. `TestRESTChainRowsLeaveARefusedBroadcastToItsCode` fails on a row that would read one.
+They classify the chains that run that software, on the REST transport; the same body from any other
+chain, including a chain of a family that owns other rows here, is read by the generic rows below,
+which means by its status: a Substrate chain's 400 "unknown block" is `USER_INVALID_REQUEST`, as
+an Aptos chain's is. The REST transport includes a GraphQL write,
 which `ApiInterfaceToTransport` classifies as REST; no chain with these rows serves GraphQL today.
 The family's own rows (`chainErrorMappings`) stay family-wide and read every interface, so
 `TestFamilyWideRowsLeaveAnotherNodeSoftwaresRESTReplies` checks that none of them reads the REST
@@ -788,13 +795,16 @@ EOS imports ETH1, so both are `EVM` and the `EVM` REST rows are the gateway's an
 
 **The tier is REST's only.** `chainInterfaceVerdict` reads no other transport, and
 `TestChainInterfaceRowsAreRESTOnly` fails if the table keys one. A row there runs ahead of every
-generic row of its transport, and only the REST lists open with the broadcast-refusal rows. A broad
+generic row of its transport, the broadcast-refusal rows included. A broad
 `EVM` row keyed to JSON-RPC would read a CANTO Tendermint RPC broadcast refusal's log ("account …
 not found") as `CHAIN_TX_NOT_FOUND`, which is retried, where the refusal's code makes it
 `CHAIN_ACCOUNT_NOT_FOUND`, which is not. A row written for one node software's JSON-RPC or gRPC
 replies belongs in the generic table of that transport, scoped to the chains that run it (§3, scoped
 generic rows): `onlyOn` for its families, `onlyWhereEVMJSONRPC` for the EVM node software's words.
-There it keeps its place after that table's refusal and code rows.
+There it keeps its place after that table's refusal and code rows. The JSON-RPC table also reads
+Tendermint RPC replies (`ApiInterfaceToTransport` folds `tendermintrpc` into JSON-RPC), so such a row
+reads those of its chains too, CANTO's for an `EVM` row: write it in its node software's own shape
+(anchored, or gated on the node's code) so no Tendermint reply matches it.
 
 **A chain with no family keeps every node software's REST rows.** Its node software is not known,
 so no row can be ruled out, and a root spec missing from `rootChainFamilies` or a custom static spec

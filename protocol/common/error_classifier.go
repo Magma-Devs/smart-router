@@ -341,16 +341,25 @@ func xrplMessageStartsWith(alternatives ...string) ErrorMatcher {
 // only: what the node software behind a REST interface writes in its error body. Keyed by family,
 // then transport, so a Sidecar phrase never classifies a Cosmos reply and a REST body's phrase never
 // classifies the same family's JSON-RPC error. ClassifyError checks them after the family's own rows
-// and before the generic table, so each REST list opens with the broadcast-refusal rows
-// (restChainRows). Until MAG-5253 they sat in the generic REST table, where every chain's REST reply
-// was matched against every node software's wording.
+// and before the generic table. Until MAG-5253 they sat in the generic REST table, where every
+// chain's REST reply was matched against every node software's wording. So a chain of a family
+// reads its own node software's REST rows only, and loses the other node softwares' rows it read
+// before.
+//
+// No row here reads a refused broadcast's message, which the generic table's refusal rows read by
+// its code: the REST reader writes one for a 2xx reply, starting with its own prefix, and each row
+// here is anchored at the start of the message (restNodeSentence) or gated on a 400 or 500.
+// TestRESTChainRowsLeaveARefusedBroadcastToItsCode fails on a row that would read one.
 //
 // The tier is REST's only (REST and GraphQL, which ApiInterfaceToTransport reads as REST):
 // chainInterfaceVerdict reads no other transport. A JSON-RPC or gRPC row here would run ahead of
 // every generic row of its transport, the code rows and the refusal rows included. A row written for
 // one node software's JSON-RPC or gRPC replies belongs in the generic table of that transport, scoped
 // to the chains that run it, where it keeps its place after that table's refusal and code rows:
-// onlyOn for its families, or onlyWhereEVMJSONRPC for the EVM node software's words.
+// onlyOn for its families, or onlyWhereEVMJSONRPC for the EVM node software's words. The JSON-RPC
+// table also reads Tendermint RPC replies (ApiInterfaceToTransport folds tendermintrpc into
+// JSON-RPC), so such a row reads those of its chains too, CANTO's for an EVM row: write it in its
+// node software's own shape (anchored, or gated on the node's code) so no Tendermint reply matches.
 //
 // A chain with no family keeps every node software's REST rows (ChainFamilyUnknown below), as every
 // chain had them before MAG-5253. Its node software is not known, so no row can be ruled out, and a
@@ -370,13 +379,13 @@ func xrplMessageStartsWith(alternatives ...string) ErrorMatcher {
 // INVARIANT: populated exclusively at package-init time via this literal and never mutated, like
 // chainErrorMappings, so ClassifyError reads it lock-free.
 var chainInterfaceErrorMappings = map[ChainFamily]map[TransportType][]errorMapping{
-	ChainFamilySubstrate: {TransportREST: restChainRows(sidecarRESTRows)},
-	ChainFamilyCosmosSDK: {TransportREST: restChainRows(cosmosGatewayRESTRows)},
+	ChainFamilySubstrate: {TransportREST: sidecarRESTRows},
+	ChainFamilyCosmosSDK: {TransportREST: cosmosGatewayRESTRows},
 	// EOS imports ETH1 for its EVM and serves nodeos on REST. CANTO imports ETH1 first, so it is EVM
 	// too, and its REST interface is the Cosmos gRPC-gateway it takes from COSMOSSDK.
-	ChainFamilyEVM:        {TransportREST: restChainRows(slices.Concat(nodeosRESTRows, cosmosGatewayRESTRows))},
-	ChainFamilyMultiversX: {TransportREST: restChainRows(multiversXRESTRows)},
-	ChainFamilyUnknown:    {TransportREST: restChainRows(slices.Concat(sidecarRESTRows, cosmosGatewayRESTRows, nodeosRESTRows, multiversXRESTRows))},
+	ChainFamilyEVM:        {TransportREST: slices.Concat(nodeosRESTRows, cosmosGatewayRESTRows)},
+	ChainFamilyMultiversX: {TransportREST: multiversXRESTRows},
+	ChainFamilyUnknown:    {TransportREST: slices.Concat(sidecarRESTRows, cosmosGatewayRESTRows, nodeosRESTRows, multiversXRESTRows)},
 }
 
 // sidecarRESTRows is what the Substrate API Sidecar writes in its error body. Its beyond-head
@@ -397,16 +406,6 @@ var nodeosRESTRows = []errorMapping{
 // multiversXRESTRows is what the MultiversX gateway writes in its error body.
 var multiversXRESTRows = []errorMapping{
 	{CodeAndMessage(500, "transaction not found"), RouterErrorChainTxNotFound},
-}
-
-// restChainRows is a family's REST chain rows, opened by the broadcast-refusal rows. A refused
-// transaction's message carries the node's log, which is free text, so the refusal rows read it
-// before any row that reads words: at the head of the generic REST table (init) and of the
-// CosmosSDK chain rows. These rows run before the generic table, so they open with them too.
-// Without them, CANTO (EVM) filed a refused broadcast whose log held the gateway's beyond-head words
-// as block-not-found.
-func restChainRows(rows []errorMapping) []errorMapping {
-	return slices.Concat(cosmosTxRefusalRows, tronTxRefusalRows, rows)
 }
 
 // cosmosGatewayRESTRows is what the Cosmos SDK's gRPC-gateway, a Cosmos chain's REST interface,
@@ -1099,7 +1098,7 @@ func init() {
 	// A broadcast's refusal opens the table of each transport its reader runs on: Tendermint RPC
 	// (JSON-RPC) and gRPC for Cosmos, REST for Cosmos and Tron. Their messages start with a prefix no
 	// node writes, so they shadow no row below, and first, no row below reads the node's free text.
-	// The REST chain rows run before this table and open with them too (restChainRows).
+	// The REST chain rows run before this table and read no refusal (chainInterfaceErrorMappings).
 	genericErrorMappings[TransportJsonRPC] = slices.Concat(cosmosTxRefusalRows, genericErrorMappings[TransportJsonRPC])
 	genericErrorMappings[TransportGRPC] = slices.Concat(cosmosTxRefusalRows, genericErrorMappings[TransportGRPC])
 	genericErrorMappings[TransportREST] = slices.Concat(cosmosTxRefusalRows, tronTxRefusalRows, genericErrorMappings[TransportREST])

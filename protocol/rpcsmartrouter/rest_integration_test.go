@@ -506,9 +506,10 @@ func TestRESTRelay_400_BeyondHead_IsRetriedElsewhere(t *testing.T) {
 }
 
 // TestRESTRelay_RefusedBroadcastIsReadByItsCodeOnEveryFamily: CANTO is an EVM chain and serves the
-// Cosmos REST broadcast. A refused broadcast is decided by its code whatever its log says, here a
-// log holding the Cosmos gateway's beyond-head words, which the EVM REST chain rows read (MAG-5253).
-// It stays a non-retryable rejection that blames nobody, as on a Cosmos chain.
+// Cosmos REST broadcast. Through the REST sender, a refused broadcast is decided by its code whatever
+// its log says, here the Cosmos gateway's beyond-head words, on every family with REST chain rows
+// (MAG-5253). It stays a non-retryable rejection that blames nobody, as on a Cosmos chain. That no
+// REST chain row reads a refusal's message is common's TestRESTChainRowsLeaveARefusedBroadcastToItsCode.
 func TestRESTRelay_RefusedBroadcastIsReadByItsCodeOnEveryFamily(t *testing.T) {
 	body := `{"tx_response":{"height":"0","txhash":"0A1B","codespace":"sdk","code":2,"raw_log":"requested block height is bigger then the chain length"}}`
 	for _, family := range []common.ChainFamily{common.ChainFamilyCosmosSDK, common.ChainFamilyEVM, common.ChainFamilyUnknown} {
