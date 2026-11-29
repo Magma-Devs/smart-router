@@ -35,6 +35,11 @@ import (
 //   - never take out the last usable endpoint of this chain and interface, across both tiers (D13);
 //     re-checked every cycle, releasing the stuck endpoint on the highest block when nothing else is
 //     usable (D22, D26).
+//   - while the chain is idle (or its wake burst is still re-polling), only remove (MAG-5742). Idle
+//     heartbeats poll one url at a time, so a url can look behind only because it has not been polled
+//     yet: adding then would mark it for silence. Removing has no such risk: a highest block above the
+//     stuck one proves the url moved, whenever it was polled. A url that moved and froze again behind
+//     the tip, past the add rule, stays out, since add would take it out again after the wake.
 
 // headStallState is the router-side state of the head-stall step. The stalled url set is read on the
 // hot path (every tip observation) and written by the probe loop; kept is touched only by the probe
@@ -105,12 +110,21 @@ type headStallResult struct {
 // runHeadStallStep is the pure per-cycle body (no rpcss fields), testable with constructed endpoints
 // and a fake observation getter. endpoints is the same slice the probe cycle scored: both tiers,
 // possibly listing one *Endpoint twice when a provider sits in both pools.
+//
+// addPaused runs the remove half only (MAG-5742): step 1 releases every url that moved above its
+// stuck block, and steps 2 (add) and 3 (never-empty) are skipped. Never-empty stays paused only to
+// keep this change to the release the bug needed: while the chain is idle no client relay depends on
+// it. It resumes with add on the first probe cycle after the wake burst. A relay routed before that
+// cycle (the one that woke the chain waits at most wakeWaitCap) and finding no usable url is served
+// by the last-chance path. A url the add rule would mark again on this cycle's evidence is not
+// released while add is paused.
 func runHeadStallStep(
 	endpoints []*routersession.EndpointWithDirectConnection,
 	getObservation func(url string) (endpointstate.EndpointObservation, bool),
 	n int,
 	grace time.Duration,
 	now time.Time,
+	addPaused bool,
 	onRecover func(provider string),
 	state *headStallState,
 	logAttrs []utils.Attribute,
@@ -195,6 +209,21 @@ func runHeadStallStep(
 		return held
 	}
 
+	// publish makes this cycle's stalled set the one the tip-vote filter reads.
+	publish := func() {
+		stalledURLs := make(map[string]struct{})
+		liveURLs := make(map[string]struct{}, len(groups))
+		for _, g := range groups {
+			liveURLs[g.url] = struct{}{}
+			for _, ep := range g.eps {
+				if holdsStall(ep.Endpoint) {
+					stalledURLs[g.url] = struct{}{}
+				}
+			}
+		}
+		state.sync(stalledURLs, liveURLs)
+	}
+
 	// release takes head-stalled off every endpoint of the url and, for each that becomes usable,
 	// returns its provider to the valid list (H1). It reports whether anything was released.
 	release := func(g *urlGroup, why string) bool {
@@ -232,21 +261,6 @@ func runHeadStallStep(
 		return true
 	}
 
-	// 1. Remove: the url answered above the block it was stuck on. Its highest block, not its last
-	// answer: a frozen Solana node alternates between its confirmed and finalized slot, and the
-	// higher of the two is what it was stuck on.
-	for _, g := range groups {
-		rec, held := stuckRecord(g)
-		if !held {
-			continue
-		}
-		if obs, _ := getObservation(g.url); obs.HighestBlockSeen > rec.Block && release(g, "removed") {
-			res.removed++
-		}
-	}
-
-	usable := countUsableURLs()
-
 	// chainHigh is the highest block any url of this chain and interface has shown. A url is only
 	// stalled when another one has gone above it: if nothing is ahead, the chain itself is quiet
 	// (a testnet with no traffic, a halt), every url answers the same block, and none of them is
@@ -258,6 +272,46 @@ func runHeadStallStep(
 			chainHigh = obs.HighestBlockSeen
 		}
 	}
+
+	// wouldMark is the add rule of step 2: N cycles in a row without moving, for at least the
+	// grace, while another url is ahead. A url with no stamp has not answered yet, and is not judged.
+	wouldMark := func(obs endpointstate.EndpointObservation) bool {
+		if obs.HighestBlockSince.IsZero() {
+			return false
+		}
+		return obs.SameBlockCycles >= n && now.Sub(obs.HighestBlockSince) >= grace &&
+			obs.HighestBlockSeen > 0 && obs.HighestBlockSeen < chainHigh
+	}
+
+	// 1. Remove: the url answered above the block it was stuck on. Its highest block, not its last
+	// answer: a frozen Solana node alternates between its confirmed and finalized slot, and the
+	// higher of the two is what it was stuck on.
+	for _, g := range groups {
+		rec, held := stuckRecord(g)
+		if !held {
+			continue
+		}
+		obs, _ := getObservation(g.url)
+		if obs.HighestBlockSeen <= rec.Block {
+			continue
+		}
+		// While add is paused, a url that moved once and froze again behind the tip stays out:
+		// step 2 would mark it again on the same evidence, but not until the first cycle after the
+		// wake, and the relays of the wake would reach it before then.
+		if addPaused && wouldMark(obs) {
+			continue
+		}
+		if release(g, "removed") {
+			res.removed++
+		}
+	}
+
+	if addPaused {
+		publish()
+		return res
+	}
+
+	usable := countUsableURLs()
 
 	// 2. Add: N cycles in a row without moving, for at least the grace, while another url is ahead,
 	// unless it is the last usable url. Every endpoint of the url goes out together, or none does.
@@ -278,8 +332,7 @@ func runHeadStallStep(
 		if !obs.HighestBlockSince.IsZero() {
 			sameBlockFor = now.Sub(obs.HighestBlockSince)
 		}
-		if obs.SameBlockCycles < n || sameBlockFor < grace || obs.HighestBlockSince.IsZero() ||
-			obs.HighestBlockSeen <= 0 || obs.HighestBlockSeen >= chainHigh {
+		if !wouldMark(obs) {
 			state.clearKept(g.url)
 			continue
 		}
@@ -351,26 +404,18 @@ func runHeadStallStep(
 		}
 	}
 
-	// Publish this cycle's stalled set.
-	stalledURLs := make(map[string]struct{})
-	liveURLs := make(map[string]struct{}, len(groups))
-	for _, g := range groups {
-		liveURLs[g.url] = struct{}{}
-		for _, ep := range g.eps {
-			if holdsStall(ep.Endpoint) {
-				stalledURLs[g.url] = struct{}{}
-			}
-		}
-	}
-	state.sync(stalledURLs, liveURLs)
+	publish()
 	return res
 }
 
-// runHeadStall wires runHeadStallStep to this server's live dependencies.
-func (rpcss *RPCSmartRouterServer) runHeadStall(endpoints []*routersession.EndpointWithDirectConnection, now time.Time) {
+// runHeadStall wires runHeadStallStep to this server's live dependencies. While the chain is idle or
+// its wake burst is still re-polling (headStallAddPaused at now) it runs only the remove half, and
+// it returns whether it did, for /debug/probe-loop.
+func (rpcss *RPCSmartRouterServer) runHeadStall(endpoints []*routersession.EndpointWithDirectConnection, now time.Time) bool {
 	if rpcss.endpointChainTrackerManager == nil {
-		return
+		return false
 	}
+	addPaused := rpcss.headStallAddPaused(now)
 	var chainID, apiInterface string
 	if rpcss.listenEndpoint != nil {
 		chainID, apiInterface = rpcss.listenEndpoint.ChainID, rpcss.listenEndpoint.ApiInterface
@@ -384,8 +429,9 @@ func (rpcss *RPCSmartRouterServer) runHeadStall(endpoints []*routersession.Endpo
 		rpcss.endpointChainTrackerManager.GetObservation,
 		rpcss.endpointChainTrackerManager.StallCycleThreshold(),
 		rpcss.endpointChainTrackerManager.StallGrace(),
-		now, onRecover, &rpcss.headStall,
+		now, addPaused, onRecover, &rpcss.headStall,
 		[]utils.Attribute{utils.LogAttr("chainID", chainID), utils.LogAttr("apiInterface", apiInterface)},
 	)
 	rpcss.probeStats.recordHeadStall(res)
+	return addPaused
 }
