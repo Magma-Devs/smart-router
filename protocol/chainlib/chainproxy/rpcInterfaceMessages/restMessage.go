@@ -56,6 +56,9 @@ type RestMessage struct {
 	// tx_response.code is the node's verdict on the request. A read of a transaction that was
 	// included and failed carries the same non-zero code in its correct answer (MAG-5326).
 	Broadcast bool
+	// IsWrite is set by the parser when the spec marks the api as a write (stateful: sent to every
+	// provider). A write's 2xx is read more strictly than a read's: see CheckResponseError.
+	IsWrite bool
 	chainproxy.BaseMessage
 }
 
@@ -78,7 +81,8 @@ func (rm *RestMessage) GetRawRequestHash() ([]byte, error) {
 // success unless the request is a Broadcast and its body carries a Cosmos transaction error, or
 // it is Tron refusing a broadcast transaction (checkTronBroadcast, MAG-5323), or, on java-tron's
 // HTTP API paths, the single-member shape its servlets answer every exception with
-// (checkTronServletError, MAG-5449). On any other request a tx_response is the answer: a GET of a
+// (checkTronServletError, MAG-5449), or the request is a write and the body is an HTML page
+// (RestWriteReplyIsHTMLPage, MAG-3971). On any other request a tx_response is the answer: a GET of a
 // transaction that ran out of gas is that transaction's final record, and every provider answers
 // it the same way. Whether such an error is the node refusing the transaction, which the sender
 // also counts differently, is the narrower question RefusesTransaction answers.
@@ -88,6 +92,11 @@ func (rm *RestMessage) GetRawRequestHash() ([]byte, error) {
 // health gate reads it. A REST upstream always answers with a real status.
 func (jm RestMessage) CheckResponseError(data []byte, httpStatusCode int) (hasError bool, errorMessage string) {
 	if httpStatusCode == 0 || (httpStatusCode >= 200 && httpStatusCode < 300) {
+		if jm.IsWrite && httpStatusCode != 0 {
+			if isHTML, message := RestWriteReplyIsHTMLPage(data); isHTML {
+				return true, message
+			}
+		}
 		if jm.Broadcast {
 			if cosmosTxErr, errMsg := checkCosmosTxError(data, jm.apiPath() == cosmosBroadcastPath); cosmosTxErr {
 				return cosmosTxErr, errMsg
@@ -101,6 +110,51 @@ func (jm RestMessage) CheckResponseError(data []byte, httpStatusCode int) (hasEr
 		return checkTronBroadcast(jm.apiPath(), data)
 	}
 	return true, extractErrorMessage(data, httpStatusCode)
+}
+
+// htmlPagePrefixes are how an HTML page starts, matched without regard to case after any leading
+// whitespace and byte order mark.
+var htmlPagePrefixes = [][]byte{[]byte("<!doctype html"), []byte("<html"), []byte("<head"), []byte("<body"), []byte("<!--")}
+
+// RestWriteReplyIsHTMLPage reports whether the body of a 2xx reply to a REST write is an HTML page,
+// and if so the message the node error carries (MAG-3971). Such a page comes from a CDN or WAF in
+// front of the node (a Cloudflare challenge, a maintenance page), not from the node: no chain
+// answers a write with HTML. Only the start of an HTML document counts, not any body that begins
+// with `<`: a binary reply (Aptos BCS) can begin with that byte.
+//
+// A write goes to every provider at once, and the first success ends the broadcast. Read as a node
+// error, an HTML 200 does not end it: the broadcast keeps waiting for a sibling's answer, such as
+// Horizon's 201 PENDING with the hash. When every provider answers the same, a provider's reply
+// still goes back to the client unchanged.
+//
+// An empty 2xx is not matched, though a gateway can send one too: an empty 2xx is the normal
+// success of Ethereum Beacon's writes (block publish, attestations) and of Algorand's
+// /v2/transactions/async. Telling the two apart needs the spec to say which write endpoints always
+// answer with a body.
+//
+// Every other body stays a success, because real chains answer a write with it: plain text
+// (Esplora's txid, Arweave's `OK`), binary (Aptos BCS), and any JSON value, a bare string included
+// (Stacks, Tezos, Cardano). The response headers (Content-Type, Cloudflare's cf-mitigated) are not
+// read: CheckResponseError receives only the body and the status.
+func RestWriteReplyIsHTMLPage(data []byte) (isHTML bool, message string) {
+	trimmed := bytes.TrimSpace(bytes.TrimPrefix(bytes.TrimSpace(data), []byte("\xef\xbb\xbf")))
+	for _, prefix := range htmlPagePrefixes {
+		if len(trimmed) >= len(prefix) && bytes.EqualFold(trimmed[:len(prefix)], prefix) {
+			return true, "HTML page in place of the node's reply to a write"
+		}
+	}
+	return false, ""
+}
+
+// IsHTMLPageInPlaceOfAWriteReply reports whether a 2xx reply to this request is a write answered
+// with an HTML page (RestWriteReplyIsHTMLPage). The sender marks such a reply a node error, as it
+// does a refused transaction (RefusesTransaction).
+func (jm RestMessage) IsHTMLPageInPlaceOfAWriteReply(data []byte) bool {
+	if !jm.IsWrite {
+		return false
+	}
+	isHTML, _ := RestWriteReplyIsHTMLPage(data)
+	return isHTML
 }
 
 // tronHTTPAPIPrefixes are the paths java-tron's HTTP API serves: the full node's /wallet, the solidity
