@@ -1702,6 +1702,9 @@ func (dwsm *DirectWSSubscriptionManager) handleUpstreamDisconnect(
 	newUpstreamSub, firstMsg, newMsgChan, err := dwsm.createUpstreamSubscription(ctx, conn, activeSub.subscriptionParams, activeSub.subscribeMethod)
 	if err != nil {
 		activeSub.upstreamPool.NotifySubscriptionRemoved(conn)
+		// A re-subscribe the node refuses is a refused subscribe (PRD §5.7, MAG-5598): counted. The
+		// url's health stays as it was: the restore never scored a refusal.
+		dwsm.countRefusedSubscribe(activeSub.subscribeMethod, activeSub.isWrite, err)
 		utils.FormatError("DirectWS: failed to restore subscription", err,
 			utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
 		)
