@@ -387,6 +387,7 @@ func CreateChainLibMocks(
 		return nil, nil, nil, nil, nil, err
 	}
 	common.RegisterChainFamilies(catalog)
+	common.RegisterEVMJSONRPCChain(spec)
 	index, err := strconv.Atoi(apiInterface)
 	if err == nil && index < len(spec.ApiCollections) {
 		apiInterface = spec.ApiCollections[index].CollectionData.ApiInterface

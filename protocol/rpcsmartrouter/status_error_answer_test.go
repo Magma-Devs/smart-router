@@ -93,7 +93,7 @@ func TestAnswerInsideStatusError(t *testing.T) {
 		{"no error", btc, nil, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, status := answerInsideStatusError(tc.err, tc.family)
+			got, status := answerInsideStatusError(tc.err, common.FamilyScope(tc.family))
 			if tc.want == nil {
 				require.Nil(t, got)
 				require.Zero(t, status)
