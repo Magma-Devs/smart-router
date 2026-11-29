@@ -1892,7 +1892,7 @@ func ensureReplyHeader(result *common.RelayResult, name, value string) {
 }
 
 // ensureGraphQLWriteOutcomeHeaders puts a GraphQL write's outcome on its reply (MAG-5122, Part I
-// R-L): Lava-Write-Outcome, and Lava-Tx-Hash when the transaction's digest can be computed from the
+// R-L): Router-Write-Outcome, and Router-Tx-Hash when the transaction's digest can be computed from the
 // request (graphQLWriteDigest), so a client can look the transaction up whatever the outcome.
 func ensureGraphQLWriteOutcomeHeaders(result *common.RelayResult, protocolMessage chainlib.ProtocolMessage, outcome string) {
 	ensureReplyHeader(result, common.WRITE_OUTCOME_HEADER_NAME, outcome)
@@ -1940,7 +1940,7 @@ func (rpcss *RPCSmartRouterServer) setGraphQLWriteAccepted(result *common.RelayR
 // withSettledGraphQLWriteOutcome answers a GraphQL write that no copy took and none may have run by
 // settledGraphQLWriteOutcome (MAG-5122, Part I R-L):
 //   - rejected: the best-ranked refusal the relay already chose goes back as is, a vendor's 429
-//     included, with Lava-Write-Outcome: rejected;
+//     included, with Router-Write-Outcome: rejected;
 //   - not_sent: there is no node reply, so the router speaks (graphQLNotSentWriteStatus).
 //
 // A write with no verdict, a node's reply forwarded on a chain whose write rows have not shipped,
@@ -1983,7 +1983,7 @@ func (rpcss *RPCSmartRouterServer) graphQLNotSentWriteStatus(ctx context.Context
 	return &stamped
 }
 
-// guidOf is the request's GUID in decimal, as Lava-Guid carries it, or "" when ctx has none.
+// guidOf is the request's GUID in decimal, as Router-Guid carries it, or "" when ctx has none.
 func guidOf(ctx context.Context) string {
 	if guid, found := utils.GetUniqueIdentifier(ctx); found && guid != 0 {
 		return strconv.FormatUint(guid, 10)

@@ -47,7 +47,7 @@ func settledClientReply(t *testing.T, result *common.RelayResult) (int, []byte) 
 
 // TestGraphQLWrite_EveryCopyRefusedByStatusIsRejected is MAG-5122 T15: when every copy is refused by
 // the vendor's status (429, 401, 402, 403), the client gets the vendor's reply as is, with
-// Lava-Write-Outcome: rejected. The status rows apply on a chain without write rows too.
+// Router-Write-Outcome: rejected. The status rows apply on a chain without write rows too.
 func TestGraphQLWrite_EveryCopyRefusedByStatusIsRejected(t *testing.T) {
 	rand.InitRandomSeed()
 	const vendorRefusal = `{"message":"Too Many Requests"}`
@@ -72,7 +72,7 @@ func TestGraphQLWrite_EveryCopyRefusedByStatusIsRejected(t *testing.T) {
 				if tc.chainID == "SUI" {
 					require.Equal(t, suiSnapshotDigest, resultHeader(result, common.TX_HASH_HEADER_NAME))
 				} else {
-					require.Empty(t, resultHeader(result, common.TX_HASH_HEADER_NAME), "no digest formula, so no Lava-Tx-Hash")
+					require.Empty(t, resultHeader(result, common.TX_HASH_HEADER_NAME), "no digest formula, so no Router-Tx-Hash")
 				}
 			})
 		}
@@ -81,7 +81,7 @@ func TestGraphQLWrite_EveryCopyRefusedByStatusIsRejected(t *testing.T) {
 
 // TestGraphQLWrite_NoCopySentIsNotSent is MAG-5122 T16: when no connection was made on any copy, no
 // node reply exists, and the router answers 502 with its own GraphQL error document, write_outcome:
-// not_sent and the digest, and Lava-Write-Outcome: not_sent. The document names no url, address or
+// not_sent and the digest, and Router-Write-Outcome: not_sent. The document names no url, address or
 // connection error: the caller learns only that no provider received the transaction.
 func TestGraphQLWrite_NoCopySentIsNotSent(t *testing.T) {
 	rand.InitRandomSeed()
@@ -174,7 +174,7 @@ func TestGraphQLWrite_OutcomeAcrossCopies(t *testing.T) {
 }
 
 // TestGraphQLWrite_NeverSentCarriesNotSent: a write no copy of which was dispatched keeps the
-// router's own reply, with Lava-Write-Outcome: not_sent (Part I R-L, a refusal before any copy left).
+// router's own reply, with Router-Write-Outcome: not_sent (Part I R-L, a refusal before any copy left).
 func TestGraphQLWrite_NeverSentCarriesNotSent(t *testing.T) {
 	rand.InitRandomSeed()
 	tc := suiWriteOf(t, suiEffectsQuery)

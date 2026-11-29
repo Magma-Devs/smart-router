@@ -142,7 +142,7 @@ func TestGraphQLWrite_UnknownReplyCarriesTheDigest(t *testing.T) {
 // have run". A copy that ran is the answer, with Router-Write-Outcome: accepted. With none, a copy that
 // may have run leaves the outcome unknown, and the client gets the router's unknown reply instead of
 // an error that would make it sign again. Copies that were all refused keep the node's reply as is,
-// with Lava-Write-Outcome: rejected. Every one of those replies carries the digest in Lava-Tx-Hash.
+// with Router-Write-Outcome: rejected. Every one of those replies carries the digest in Router-Tx-Hash.
 func TestGraphQLWrite_SuiWriteRowsDecideTheOutcome(t *testing.T) {
 	rand.InitRandomSeed()
 	const (
@@ -222,7 +222,7 @@ func TestGraphQLWrite_SuiWriteRowsDecideTheOutcome(t *testing.T) {
 				return atomic.LoadInt64(&hits[0]) == 1 && atomic.LoadInt64(&hits[1]) == 1
 			}, time.Second, time.Millisecond, "one copy per provider")
 			require.Equal(t, c.header, writeOutcomeHeader(t, result))
-			require.Equal(t, suiSnapshotDigest, resultHeader(result, common.TX_HASH_HEADER_NAME), "Lava-Tx-Hash beside every outcome")
+			require.Equal(t, suiSnapshotDigest, resultHeader(result, common.TX_HASH_HEADER_NAME), "Router-Tx-Hash beside every outcome")
 			if c.served == "" {
 				_, extensions := unknownWriteReply(t, result)
 				require.Equal(t, "unknown", extensions["write_outcome"])
