@@ -512,8 +512,9 @@ func (se *subscriptionEndpoints) departs(url string) func() bool {
 
 // scaleDownDepartedPools lets the pool of each URL that left both tiers close its idle
 // connections. Without it, a pool idle when its URL left would wait for a release that
-// never comes. The scale-downs run in the background: the caller holds the router's
-// lock, and a pool holds its own lock across a dial. Caller holds its manager's lock.
+// never comes. The scale-downs run in the background, so no pool's lock is taken under the
+// manager's: each takes its pool's lock, which every pick and release on the endpoint takes
+// too. Caller holds its manager's lock.
 func scaleDownDepartedPools[P interface{ maybeScaleDown() }](se *subscriptionEndpoints, pools map[string]P) {
 	byURL := se.endpointsSnapshot().byURL
 	for url, pool := range pools {

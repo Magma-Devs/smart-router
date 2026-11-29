@@ -381,3 +381,48 @@ func TestConnPool_DiscardIfIdleClosesOnlyAConnectionThatCarriesNothing(t *testin
 	require.Eventually(t, idle.closed.Load, time.Second, time.Millisecond)
 	require.False(t, busy.closed.Load())
 }
+
+// TestConnPool_AConnectionADialAddsCarriesItsStartersSlotFromTheStart: the take that started a dial
+// has its slot counted on the new connection in the same locked step that adds it. Between that
+// step and the take's return the lock is free, and a release elsewhere runs maybeScaleDown, which
+// closes a connection past minConnections that carries no slot: added with none, the connection a
+// take had just paid a dial for could be closed before the take got it.
+func TestConnPool_AConnectionADialAddsCarriesItsStartersSlotFromTheStart(t *testing.T) {
+	added := newFakePooledConn()
+	pool := newFakeConnPool(grpcReconnectPolicy, func(context.Context) (*fakePooledConn, error) { return added, nil })
+	pool.perConn = 1
+	full := newFakePooledConn()
+	full.addSlots(1)
+	pool.connections = []*fakePooledConn{full} // minConnections is 1, so a second connection is past it
+
+	dial := &slotDial[*fakePooledConn]{done: make(chan struct{}), forReserve: true}
+	pool.dialing = dial
+	pool.runDial(context.Background(), dial)
+
+	pool.maybeScaleDown() // a release on another connection, before the starter is back
+	require.Equal(t, 2, pool.ConnectionCount(), "the connection the dial added survives the scale-down")
+	require.False(t, added.closed.Load())
+	require.Equal(t, int32(1), added.slots(), "it carries the starter's slot")
+	require.True(t, pool.claimDialed(dial), "the starter gets the slot counted for it")
+	require.False(t, pool.claimDialed(dial), "once")
+
+	// A starter that has left releases the slot counted for it.
+	pool.release(added)
+	require.Zero(t, added.slots())
+}
+
+// TestConnPool_AStarterThatLeftBeforeTheDialEndedGetsNoSlot: the take that started a dial leaves
+// before the dial ends. The dial still adds its connection, with no slot counted for anyone.
+func TestConnPool_AStarterThatLeftBeforeTheDialEndedGetsNoSlot(t *testing.T) {
+	added := newFakePooledConn()
+	pool := newFakeConnPool(grpcReconnectPolicy, func(context.Context) (*fakePooledConn, error) { return added, nil })
+
+	dial := &slotDial[*fakePooledConn]{done: make(chan struct{}), forReserve: true}
+	pool.dialing = dial
+	require.False(t, pool.claimDialed(dial), "nothing to claim while the dial runs")
+	pool.runDial(context.Background(), dial)
+
+	require.Equal(t, 1, pool.ConnectionCount())
+	require.Zero(t, added.slots())
+	require.Zero(t, pool.slotsHeld.Load())
+}

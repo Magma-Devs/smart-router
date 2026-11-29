@@ -92,7 +92,7 @@ type connPool[C pooledConn] struct {
 	slotsHeld atomic.Int32
 	// dialing is the dial in flight to add a connection for a new slot, nil when none. Guarded
 	// by lock. See take.
-	dialing *slotDial
+	dialing *slotDial[C]
 
 	minConnections int
 	maxConnections int
@@ -139,12 +139,14 @@ func (p *connPool[C]) SetReconnectCallback(callback func()) {
 // a reserved slot with release, including when opening the subscription fails.
 //
 // A connection the pick has to add is dialed off the lock (dialLocked), and take waits for that
-// dial, until ctx ends, then picks again. A dial can take up to its timeout, and every pick and
-// release on the endpoint needs the lock meanwhile: dialed under it, the subscriptions to every
-// feed on an endpoint that hangs were served one dial timeout after another. A take that needs a
-// connection while one is dialing waits for that dial rather than start another, so subscriptions
-// arriving together share one dial. When the dial a take waited for failed, its next pick dials no
-// more: it uses a connection the pool holds, or fails with the dial's error.
+// dial, until ctx ends. A dial can take up to its timeout, and every pick and release on the
+// endpoint needs the lock meanwhile: dialed under it, the subscriptions to every feed on an
+// endpoint that hangs were served one dial timeout after another. A take that needs a connection
+// while one is dialing waits for that dial rather than start another, so subscriptions arriving
+// together share one dial, and picks again once it ends. The take that started the dial gets the
+// connection it added, its slot counted with the addition (runDial). When the dial a take waited
+// for failed, its next pick dials no more: it uses a connection the pool holds, or fails with the
+// dial's error.
 func (p *connPool[C]) take(ctx context.Context, reserve bool) (C, error) {
 	var none C
 	var dialErr error
@@ -165,10 +167,15 @@ func (p *connPool[C]) take(ctx context.Context, reserve bool) (C, error) {
 		if p.policy.pruneDeadOnPick {
 			dropped = p.dropUnhealthyLocked()
 		}
+		inFlight := p.dialing
 		conn, dial, err := p.pickConnectionLocked(ctx, dialErr)
 		if err == nil && dial == nil && reserve {
 			conn.addSlots(1)
 			p.slotsHeld.Add(1)
+		}
+		started := dial != nil && dial != inFlight
+		if started {
+			dial.forReserve = reserve
 		}
 		p.lock.Unlock()
 
@@ -178,18 +185,36 @@ func (p *connPool[C]) take(ctx context.Context, reserve bool) (C, error) {
 		}
 		select {
 		case <-dial.done:
+			if started && p.claimDialed(dial) {
+				return dial.conn, nil
+			}
 			dialErr = dial.err
 		case <-ctx.Done():
+			if started && p.claimDialed(dial) {
+				p.release(dial.conn) // the slot counted for this caller, which left
+			}
 			return none, ctx.Err()
 		}
 	}
+}
+
+// claimDialed takes the slot runDial counted on dial's connection for the take that started the
+// dial, and reports whether there was one. A starter that claims nothing because the dial has not
+// ended yet marks itself gone, so runDial counts no slot for it. Takes the lock.
+func (p *connPool[C]) claimDialed(dial *slotDial[C]) bool {
+	p.lock.Lock()
+	defer p.lock.Unlock()
+	held := dial.held
+	dial.held = false
+	dial.starterGone = true
+	return held
 }
 
 // pickConnectionLocked chooses the connection for a new slot, or returns the dial to wait for when
 // the pool has to add one (dialLocked). dialErr is the failure of the dial the caller last waited
 // for: then the pool adds no connection, and the pick uses one it holds or fails with dialErr.
 // Caller holds p.lock.
-func (p *connPool[C]) pickConnectionLocked(ctx context.Context, dialErr error) (C, *slotDial, error) {
+func (p *connPool[C]) pickConnectionLocked(ctx context.Context, dialErr error) (C, *slotDial[C], error) {
 	var none C
 	// Find the best connection (healthy with the lowest slot count)
 	var bestConn C
@@ -241,21 +266,32 @@ func (p *connPool[C]) pickConnectionLocked(ctx context.Context, dialErr error) (
 	return none, nil, dialErr
 }
 
-// slotDial is a dial take runs to add a connection. done closes once err holds its outcome.
-type slotDial struct {
+// slotDial is a dial take runs to add a connection. done closes once err, and conn when the dial
+// added one, hold its outcome.
+type slotDial[C pooledConn] struct {
 	done chan struct{}
 	err  error
+	conn C
+
+	// The fields below are guarded by the pool lock. forReserve is whether the take that started
+	// the dial counts a slot on the connection, and starterGone whether that take has stopped
+	// waiting for it. held is whether conn carries that take's slot and the take has not claimed it
+	// yet (claimDialed): runDial counts it as it adds conn, so maybeScaleDown, which closes a
+	// connection past minConnections that carries no slot, never sees conn without it.
+	forReserve  bool
+	starterGone bool
+	held        bool
 }
 
 // dialLocked returns the dial in flight to add a connection, starting one when none is. The dial
 // runs on its own goroutine, off the lock, bounded by the pool's dial timeout (the dial func's)
 // rather than by the context of the take that started it: every take waiting for it shares its
 // outcome, and the connection it adds is the pool's, not that caller's. Caller holds p.lock.
-func (p *connPool[C]) dialLocked(ctx context.Context) *slotDial {
+func (p *connPool[C]) dialLocked(ctx context.Context) *slotDial[C] {
 	if p.dialing != nil {
 		return p.dialing
 	}
-	dial := &slotDial{done: make(chan struct{})}
+	dial := &slotDial[C]{done: make(chan struct{})}
 	p.dialing = dial
 	go p.runDial(context.WithoutCancel(ctx), dial)
 	return dial
@@ -263,8 +299,9 @@ func (p *connPool[C]) dialLocked(ctx context.Context) *slotDial {
 
 // runDial dials, adds the connection to the pool unless the pool closed meanwhile, and wakes every
 // take waiting for the dial. Close marks the pool closed before it takes the lock, so checked under
-// the lock the new connection is either closed here or among those Close releases.
-func (p *connPool[C]) runDial(ctx context.Context, dial *slotDial) {
+// the lock the new connection is either closed here or among those Close releases. The slot of the
+// take that started the dial is counted in the same locked step as the connection is added.
+func (p *connPool[C]) runDial(ctx context.Context, dial *slotDial[C]) {
 	conn, err := p.dial(ctx)
 
 	p.lock.Lock()
@@ -275,6 +312,12 @@ func (p *connPool[C]) runDial(ctx context.Context, dial *slotDial) {
 	} else if err == nil {
 		p.connections = append(p.connections, conn)
 		p.backoff.Reset()
+		dial.conn = conn
+		if dial.forReserve && !dial.starterGone {
+			conn.addSlots(1)
+			p.slotsHeld.Add(1)
+			dial.held = true
+		}
 	}
 	total := len(p.connections)
 	dial.err = err

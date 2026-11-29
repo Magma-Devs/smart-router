@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -887,4 +888,280 @@ func TestWSJoin_ASubscribeAnsweredAfterTheClientLeftIsEnded(t *testing.T) {
 		"the node was never told to drop the subscription it opened for the client that left")
 	require.Equal(t, int32(1), late.live.Load(), "the staying client's subscription is all the node holds")
 	require.Equal(t, 1, manager.GetOrCreatePool(&common.NodeUrl{Url: late.url}).ConnectionCount(), "the connection stays")
+}
+
+// Clients that arrive one after another, not at once, each try the url in rotation themselves:
+// none waits on another's attempt. At a url that hangs its dial, each waits one budget (the pool's
+// dial timeout, 30 s by default) and then joins the live subscription out of rotation, which main
+// gave it at once. The tests above bound a wave of simultaneous clients by one budget; this one
+// pins the budget each client in turn pays.
+//
+// eachClientAttempts encodes the approach asked of the owner. Option (b), which lets the clients
+// waiting on an attempt join at once, changes nothing here: a client arriving in turn waits on no
+// one. Option (c), a subscribe hold-off after an attempt at the url fails, would leave only the
+// first client to attempt it: set eachClientAttempts to false.
+func TestWSJoin_ClientsArrivingInTurnEachWaitForTheirOwnAttempt(t *testing.T) {
+	const eachClientAttempts = true // options (a) and (b); false under (c)
+
+	nodeA := newMockSubscriptionServer()
+	nodeA.messageInterval = 20 * time.Millisecond
+	t.Cleanup(nodeA.Close)
+	hangAddr, dials := hangingListener(t)
+	hang := "ws://" + hangAddr
+	manager, ranks := lastChanceWSManager(t, nodeA.URL(), hang)
+
+	first := lastChanceSubscribe(context.Background(), manager, "first")
+	require.NoError(t, first.err)
+	ranks.Store(&map[string]int{nodeA.URL(): 2})
+	const dialTimeout = 300 * time.Millisecond
+	manager.GetOrCreatePool(&common.NodeUrl{Url: hang}).dialTimeout = dialTimeout
+
+	const clients = 3
+	for i := 0; i < clients; i++ {
+		client := lastChanceSubscribe(context.Background(), manager, "in-turn-"+string(rune('a'+i)))
+		require.NoError(t, client.err, "client %d", i)
+		require.Equal(t, nodeA.URL(), client.servedFrom, "client %d ends on the live subscription out of rotation", i)
+		if eachClientAttempts || i == 0 {
+			require.GreaterOrEqual(t, client.latency, dialTimeout-50*time.Millisecond, "client %d waited for its own attempt", i)
+			require.Less(t, client.latency, 2*dialTimeout, "client %d waited for more than its own attempt", i)
+		} else {
+			require.Less(t, client.latency, dialTimeout/2, "client %d joined at once", i)
+		}
+	}
+	wantDials := int32(clients)
+	if !eachClientAttempts {
+		wantDials = 1
+	}
+	require.Equal(t, wantDials, dials.Load())
+}
+
+// The gRPC half: streams opened one after another each wait for their own attempt at a url that
+// never speaks HTTP/2, one ConnectionTimeout each, and then join the live stream out of rotation.
+func TestGRPCJoin_ClientsArrivingInTurnEachWaitForTheirOwnAttempt(t *testing.T) {
+	const eachClientAttempts = true // options (a) and (b); false under (c)
+
+	nodeA := startFakeStreamingUpstream(t)
+	hang, dials := hangingListener(t)
+	cfg := DefaultGRPCStreamingConfig()
+	cfg.ConnectionTimeout = 300 * time.Millisecond
+	endpoints := []*common.NodeUrl{
+		{Url: "grpc://" + nodeA.addr, GrpcConfig: common.GrpcConfig{AllowInsecure: true}},
+		{Url: "grpc://" + hang, GrpcConfig: common.GrpcConfig{AllowInsecure: true}},
+	}
+	manager := NewDirectGRPCSubscriptionManager(nil, "SUI", spectypes.APIInterfaceGrpc, endpoints, nil, nil, cfg)
+	defer manager.Stop()
+	pool, err := manager.getOrCreatePool(endpoints[0])
+	require.NoError(t, err)
+	pool.descriptors.cache.Store("grpc.reflection.v1.ServerReflection.ServerReflectionInfo", streamingMethodDescriptor(t))
+
+	message := newGrpcSubscriptionMessage(t)
+	_, _, err = manager.StartSubscription(context.Background(), message, "dapp", "1.1.1.1", "stream-first", nil)
+	require.NoError(t, err)
+	requireUpstreamStreamOpened(t, nodeA)
+	ranks := map[string]int{endpoints[0].Url: 2}
+	manager.SetURLLendRank(func(url string) int { return ranks[url] })
+
+	const clients = 3
+	for i := 0; i < clients; i++ {
+		uid := "stream-in-turn-" + string(rune('a'+i))
+		start := time.Now()
+		_, _, err := manager.StartSubscription(context.Background(), message, "dapp", "2.2.2.2", uid, nil)
+		latency := time.Since(start)
+		require.NoError(t, err, "client %d", i)
+		require.Equal(t, endpoints[0].Url, grpcEndpointOfClient(manager, manager.ClientKey("dapp", "2.2.2.2", uid)), "client %d", i)
+		if eachClientAttempts || i == 0 {
+			require.GreaterOrEqual(t, latency, cfg.ConnectionTimeout-50*time.Millisecond, "client %d waited for its own attempt", i)
+			require.Less(t, latency, 2*cfg.ConnectionTimeout, "client %d waited for more than its own attempt", i)
+		} else {
+			require.Less(t, latency, cfg.ConnectionTimeout/2, "client %d joined at once", i)
+		}
+	}
+	wantDials := int32(clients)
+	if !eachClientAttempts {
+		wantDials = 1
+	}
+	require.Equal(t, wantDials, dials.Load())
+}
+
+// halfSilentWSNode answers the first eth_subscribe on each socket and pushes on it, and never
+// answers a later request on that socket: a node that keeps the feeds it serves flowing but takes no
+// new subscription on the connection. ignored counts the requests it left unanswered.
+func halfSilentWSNode(t *testing.T) (url string, ignored *atomic.Int32) {
+	t.Helper()
+	ignored = &atomic.Int32{}
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		var writeMu sync.Mutex
+		write := func(v any) error {
+			b, _ := json.Marshal(v)
+			writeMu.Lock()
+			defer writeMu.Unlock()
+			return conn.WriteMessage(websocket.TextMessage, b)
+		}
+		socketDone := make(chan struct{})
+		defer close(socketDone)
+		answered := false
+		for {
+			_, frame, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var request struct {
+				ID     json.RawMessage `json:"id"`
+				Method string          `json:"method"`
+			}
+			if json.Unmarshal(frame, &request) != nil {
+				continue
+			}
+			if request.Method != "eth_subscribe" || answered {
+				ignored.Add(1)
+				continue
+			}
+			answered = true
+			id := "0x" + strings.Repeat("c", 32)
+			_ = write(map[string]any{"jsonrpc": "2.0", "id": request.ID, "result": id})
+			go func() {
+				ticker := time.NewTicker(20 * time.Millisecond)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-socketDone:
+						return
+					case <-ticker.C:
+						push := map[string]any{"subscription": id, "result": map[string]any{"number": "0x1"}}
+						_ = write(map[string]any{"jsonrpc": "2.0", "method": "eth_subscription", "params": push})
+					}
+				}
+			}()
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return "ws" + strings.TrimPrefix(srv.URL, "http"), ignored
+}
+
+// goroutinesRunning counts the goroutines whose stack holds fn.
+func goroutinesRunning(fn string) int {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+	count := 0
+	for _, goroutine := range strings.Split(string(buf), "\n\n") {
+		if strings.Contains(goroutine, fn) {
+			count++
+		}
+	}
+	return count
+}
+
+// A subscribe abandoned on a connection that carries another subscription holds a goroutine for
+// one more budget at most. The node in rotation serves a feed on its connection and never answers
+// a new subscribe there, so each client of another feed abandons one on it and takes the last
+// chance. Before, every abandoned subscribe parked two goroutines for as long as the connection
+// lived, waiting for an answer that never came.
+func TestWSJoin_AnAbandonedSubscribeOnABusyConnectionHoldsNoGoroutinePastOneMoreBudget(t *testing.T) {
+	nodeA := newMockSubscriptionServer()
+	nodeA.messageInterval = 20 * time.Millisecond
+	t.Cleanup(nodeA.Close)
+	nodeB, ignored := halfSilentWSNode(t)
+	manager, ranks := lastChanceWSManager(t, nodeA.URL(), nodeB)
+
+	ranks.Store(&map[string]int{nodeA.URL(): 2})
+	held := lastChanceSubscribe(context.Background(), manager, "busy-feed") // its subscription is node B's one
+	require.NoError(t, held.err)
+	require.Equal(t, nodeB, held.servedFrom)
+	ranks.Store(&map[string]int{})
+	logs := []any{"logs", map[string]any{"address": "0x0000000000000000000000000000000000000009"}}
+	first := lastChanceSubscribeTo(context.Background(), manager, "logs-first", logs)
+	require.NoError(t, first.err)
+	require.Equal(t, nodeA.URL(), first.servedFrom)
+
+	ranks.Store(&map[string]int{nodeA.URL(): 2})
+	const budget = 150 * time.Millisecond
+	pool := manager.GetOrCreatePool(&common.NodeUrl{Url: nodeB})
+	pool.dialTimeout = budget
+
+	const clients = 6
+	for i := 0; i < clients; i++ {
+		client := lastChanceSubscribeTo(context.Background(), manager, "logs-"+string(rune('a'+i)), logs)
+		require.NoError(t, client.err, "client %d", i)
+		require.Equal(t, nodeA.URL(), client.servedFrom, "client %d", i)
+	}
+	require.Equal(t, int32(clients), ignored.Load(), "each client's subscribe reached node B, which never answered it")
+	require.Equal(t, 1, pool.ConnectionCount(), "the connection carrying the other feed stays")
+
+	require.Eventually(t, func() bool { return goroutinesRunning("(*DirectWSSubscriptionManager).subscribeWithin") == 0 },
+		2*time.Second+2*budget, 10*time.Millisecond, "abandoned subscribes still hold goroutines past one more budget")
+
+	heldKey := manager.CreateWebSocketConnectionUniqueKey("dapp", "10.0.0.1", "busy-feed")
+	manager.lock.RLock()
+	defer manager.lock.RUnlock()
+	onB := false
+	for _, sub := range manager.activeSubscriptions {
+		if _, on := sub.connectedClients[heldKey]; on {
+			onB = upstreamURLOf(sub) == nodeB
+		}
+	}
+	require.True(t, onB, "the feed node B serves keeps its client")
+}
+
+// The gRPC last chance moves past a stream that is going away. Two streams for the params are left
+// out of rotation: the one on the url selection's walk reaches first has lost its last client and
+// waits for its listener to release it, and the other is live. The url in rotation hangs its dial,
+// so the client takes the last chance, and joins the live stream. Before, the last chance tried the
+// first stream alone, and the client got the dial's error while a live stream was there.
+func TestGRPCJoin_TheLastChanceMovesPastAStreamThatIsGoingAway(t *testing.T) {
+	nodeA, nodeC := startFakeStreamingUpstream(t), startFakeStreamingUpstream(t)
+	hang, _ := hangingListener(t)
+	cfg := DefaultGRPCStreamingConfig()
+	cfg.ConnectionTimeout = 300 * time.Millisecond
+	endpoints := []*common.NodeUrl{
+		{Url: "grpc://" + nodeA.addr, GrpcConfig: common.GrpcConfig{AllowInsecure: true}},
+		{Url: "grpc://" + nodeC.addr, GrpcConfig: common.GrpcConfig{AllowInsecure: true}},
+		{Url: "grpc://" + hang, GrpcConfig: common.GrpcConfig{AllowInsecure: true}},
+	}
+	manager := NewDirectGRPCSubscriptionManager(nil, "SUI", spectypes.APIInterfaceGrpc, endpoints, nil, nil, cfg)
+	defer manager.Stop()
+	pool, err := manager.getOrCreatePool(endpoints[1])
+	require.NoError(t, err)
+	pool.descriptors.cache.Store("grpc.reflection.v1.ServerReflection.ServerReflectionInfo", streamingMethodDescriptor(t))
+
+	ranks := atomic.Pointer[map[string]int]{}
+	ranks.Store(&map[string]int{endpoints[0].Url: 2, endpoints[2].Url: 2})
+	manager.SetURLLendRank(func(url string) int { return (*ranks.Load())[url] })
+	message := newGrpcSubscriptionMessage(t)
+	_, _, err = manager.StartSubscription(context.Background(), message, "dapp", "1.1.1.1", "stream-on-c", nil)
+	require.NoError(t, err)
+	requireUpstreamStreamOpened(t, nodeC)
+	paramsKey := onlyRegisteredSubscriptionKey(t, manager)
+
+	// A stream on node A for the same params, released by its last client and not yet by its
+	// listener: still listed, and it turns a join away.
+	goingCtx, goingCancel := context.WithCancel(context.Background())
+	goingCancel()
+	going, _ := newTestGRPCSub(goingCtx, goingCancel, "dapp:9.9.9.9:departed")
+	going.endpointURL = endpoints[0].Url
+	going.cleanedUp.Store(true)
+	going.connectedClients = nil
+	manager.lock.Lock()
+	manager.registerSubscriptionLocked(paramsKey, going)
+	manager.lock.Unlock()
+
+	// Node A head-stalled, node C switched off: the walk reaches A first. The url in rotation hangs.
+	ranks.Store(&map[string]int{endpoints[0].Url: 1, endpoints[1].Url: 2})
+	_, replies, err := manager.StartSubscription(context.Background(), message, "dapp", "2.2.2.2", "stream-joiner", nil)
+	require.NoError(t, err, "a live stream for the params is left, so the client is not given the dial's error")
+	require.Equal(t, endpoints[1].Url, grpcEndpointOfClient(manager, manager.ClientKey("dapp", "2.2.2.2", "stream-joiner")))
+	nodeC.messages <- marshalStreamPayload(t, "from-c")
+	require.Equal(t, "from-c", awaitStreamPayload(t, replies))
 }

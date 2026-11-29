@@ -1600,15 +1600,32 @@ type upstreamSubscribeAnswer struct {
 	err      error
 }
 
+// Who has the answer to a subscribe sent upstream (subscribeWithin): no one yet, the client waiting
+// for it, or no one, because the client stopped waiting first.
+const (
+	subscribeAwaited int32 = iota
+	subscribeAnswered
+	subscribeAbandoned
+)
+
 // subscribeWithin sends the subscribe on conn and waits for the node's answer until deadline, or
 // until the client leaves (ctx), whichever comes first. Every failure releases the subscription's
 // slot on conn.
 //
-// The subscribe runs on its own goroutine and waits for the answer for as long as the connection
-// lives, not for as long as this client waits. rpcclient forgets a request whose wait ended and
-// drops the answer when it comes, so a subscribe given up on before it was answered left whatever
-// the node then opened publishing on this connection, every frame dropped, with nothing to end it.
-// A client that stops waiting first abandons the attempt instead (abandonSubscribe).
+// The subscribe runs on its own goroutine, not on the client's context. rpcclient forgets a request
+// whose wait ended and drops the answer when it comes, so a subscribe given up on with the client
+// left whatever the node then opened publishing on this connection, every frame dropped, with
+// nothing to end it. When the client stops waiting first, the attempt is abandoned instead:
+//
+//   - On a connection that carries nothing else, the connection is closed (discardIfIdle), which
+//     ends everything the node holds on it, and the wait for the answer ends with it.
+//   - On a connection that carries other subscriptions, the connection stays, and the answer is
+//     waited for as long again as the attempt's budget. An answer that comes is ended as a
+//     subscription whose last client left is: the node is told to drop it. Past that, the request
+//     is dropped, so an abandoned subscribe holds its goroutine for one budget at most, and
+//     whatever the node still opens on the connection ends when the connection closes.
+//
+// Which of the client and the abandoned attempt has the answer is settled once, by state.
 func (dwsm *DirectWSSubscriptionManager) subscribeWithin(
 	ctx context.Context,
 	deadline time.Time,
@@ -1618,10 +1635,22 @@ func (dwsm *DirectWSSubscriptionManager) subscribeWithin(
 	subscribeMethod string,
 	unsubscribeMethod string,
 ) (*rpcclient.ClientSubscription, *rpcclient.JsonrpcMessage, chan *rpcclient.JsonrpcMessage, error) {
+	// The context cancels the wait for the answer only: a subscription outlives the context it was
+	// opened with (rpcclient's Subscribe).
+	subscribeCtx, stopWaiting := context.WithCancel(context.WithoutCancel(ctx))
+	var state atomic.Int32
 	answered := make(chan upstreamSubscribeAnswer, 1)
 	go func() {
-		sub, firstMsg, msgChan, err := dwsm.createUpstreamSubscription(context.WithoutCancel(ctx), conn, params, subscribeMethod)
-		answered <- upstreamSubscribeAnswer{sub: sub, firstMsg: firstMsg, msgChan: msgChan, err: err}
+		sub, firstMsg, msgChan, err := dwsm.createUpstreamSubscription(subscribeCtx, conn, params, subscribeMethod)
+		stopWaiting()
+		answer := upstreamSubscribeAnswer{sub: sub, firstMsg: firstMsg, msgChan: msgChan, err: err}
+		if state.CompareAndSwap(subscribeAwaited, subscribeAnswered) {
+			answered <- answer
+			return
+		}
+		if err == nil {
+			dwsm.endUnclaimedSubscription(conn, answer, params, subscribeMethod, unsubscribeMethod)
+		}
 	}()
 	taken := func(answer upstreamSubscribeAnswer) (*rpcclient.ClientSubscription, *rpcclient.JsonrpcMessage, chan *rpcclient.JsonrpcMessage, error) {
 		if answer.err != nil {
@@ -1641,45 +1670,32 @@ func (dwsm *DirectWSSubscriptionManager) subscribeWithin(
 	case <-ctx.Done():
 		gaveUp = ctx.Err()
 	}
-	// select picks among ready cases at random, so an answer that came in with the deadline or the
-	// client's leaving is taken rather than abandoned.
-	select {
-	case answer := <-answered:
-		return taken(answer)
-	default:
+	if !state.CompareAndSwap(subscribeAwaited, subscribeAbandoned) {
+		// The answer came in with the deadline or the client's leaving: it is the client's.
+		return taken(<-answered)
 	}
-	dwsm.abandonSubscribe(pool, conn, params, subscribeMethod, unsubscribeMethod, answered)
+
+	pool.NotifySubscriptionRemoved(conn)
+	if pool.discardIfIdle(conn) {
+		stopWaiting()
+	} else {
+		time.AfterFunc(pool.dialTimeout, stopWaiting)
+	}
 	return nil, nil, nil, gaveUp
 }
 
-// abandonSubscribe gives up on a subscribe sent on conn that the node has not answered yet. The
-// slot is released, and a connection that carries nothing else is closed, which ends everything
-// the node holds on it. On a connection that carries other subscriptions, an answer that still
-// comes is ended as a subscription whose last client left is: the node is told to drop it.
-func (dwsm *DirectWSSubscriptionManager) abandonSubscribe(
-	pool *UpstreamWSPool,
-	conn *UpstreamWSConnection,
-	params []byte,
-	subscribeMethod string,
-	unsubscribeMethod string,
-	answered <-chan upstreamSubscribeAnswer,
-) {
-	pool.NotifySubscriptionRemoved(conn)
-	pool.discardIfIdle(conn)
-	go func() {
-		answer := <-answered
-		if answer.err != nil {
-			return
-		}
-		dwsm.teardownUpstreamSubscription(upstreamSubscriptionTeardown{
-			conn:            conn,
-			upstreamID:      getSubscriptionID(dwsm.apiInterface, answer.firstMsg, params),
-			method:          unsubscribeMethod,
-			subscribeMethod: subscribeMethod,
-			numericIDs:      answer.firstMsg != nil && subscriptionIDsAreNumeric(answer.firstMsg.Result),
-		})
-		answer.sub.Unsubscribe()
-	}()
+// endUnclaimedSubscription ends a subscription the node opened for a subscribe its client had
+// stopped waiting for, as a subscription whose last client left is ended: the node is told to drop
+// it, and rpcclient's half ends.
+func (dwsm *DirectWSSubscriptionManager) endUnclaimedSubscription(conn *UpstreamWSConnection, answer upstreamSubscribeAnswer, params []byte, subscribeMethod, unsubscribeMethod string) {
+	dwsm.teardownUpstreamSubscription(upstreamSubscriptionTeardown{
+		conn:            conn,
+		upstreamID:      getSubscriptionID(dwsm.apiInterface, answer.firstMsg, params),
+		method:          unsubscribeMethod,
+		subscribeMethod: subscribeMethod,
+		numericIDs:      answer.firstMsg != nil && subscriptionIDsAreNumeric(answer.firstMsg.Result),
+	})
+	answer.sub.Unsubscribe()
 }
 
 // upstreamErrSource is the minimal slice of *rpcclient.ClientSubscription that

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -607,17 +608,29 @@ func (dgm *DirectGRPCSubscriptionManager) joinLastChance(ctx context.Context, ha
 	if !dgm.config.SubscriptionSharingEnabled {
 		return nil, nil, nil, false
 	}
-	dgm.lock.RLock()
-	fallback, found := bestBySelectionOrder(&dgm.subscriptionEndpoints, dgm.liveSubscriptions[hashedParams], grpcEndpointURLOf, nil)
-	dgm.lock.RUnlock()
-	if !found {
-		return nil, nil, nil, false
+	// A stream that is going away (its last client left, or its upstream ended, and its listener
+	// has not released it yet) is still listed and turns the join away. The next live one in the
+	// walk's order takes the client then: the last chance is any live stream for the params.
+	var refused []*grpcActiveSubscription
+	for {
+		dgm.lock.RLock()
+		live := slices.DeleteFunc(slices.Clone(dgm.liveSubscriptions[hashedParams]), func(sub *grpcActiveSubscription) bool {
+			return slices.Contains(refused, sub)
+		})
+		fallback, found := bestBySelectionOrder(&dgm.subscriptionEndpoints, live, grpcEndpointURLOf, nil)
+		dgm.lock.RUnlock()
+		if !found {
+			return nil, nil, nil, false
+		}
+		ack, replies, joinErr := dgm.joinExistingSubscription(ctx, fallback, clientKey, hashedParams)
+		if joinErr == nil {
+			return ack, replies, fallback, true
+		}
+		if !errors.Is(joinErr, errSubscriptionUnavailable) {
+			return nil, nil, nil, false
+		}
+		refused = append(refused, fallback)
 	}
-	ack, replies, joinErr := dgm.joinExistingSubscription(ctx, fallback, clientKey, hashedParams)
-	if joinErr != nil {
-		return nil, nil, nil, false
-	}
-	return ack, replies, fallback, true
 }
 
 // grpcEndpointURLOf is the url sub's upstream stream is open on.
