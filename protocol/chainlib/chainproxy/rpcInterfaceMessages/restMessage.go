@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/goccy/go-json"
@@ -20,15 +21,44 @@ const (
 // cosmosTxResponse represents Cosmos SDK transaction broadcast response structure
 type cosmosTxResponse struct {
 	TxResponse struct {
-		Code   int    `json:"code"`
-		RawLog string `json:"raw_log"`
+		Height    json.RawMessage `json:"height"`
+		Code      int             `json:"code"`
+		Codespace string          `json:"codespace"`
+		RawLog    string          `json:"raw_log"`
 	} `json:"tx_response"`
 }
+
+// refused reports whether a broadcast's reply is the node refusing the transaction: a non-zero code
+// at height 0. BROADCAST_MODE_BLOCK, served before Cosmos SDK v0.47, answers once the transaction is
+// in a block, with the block's height and the execution's code: the transaction ran, and a failure
+// there is its outcome, the same from every node, not a refusal. A refusal at CheckTx has height 0
+// in every mode, and a SYNC or ASYNC reply never has one. The gateway writes the int64 height as a
+// string; a number is read too.
+func (tx cosmosTxResponse) refused() bool {
+	if tx.TxResponse.Code == cosmosSDKSuccessCode {
+		return false
+	}
+	height, err := strconv.ParseInt(strings.Trim(string(tx.TxResponse.Height), `"`), 10, 64)
+	inBlock := err == nil && height > 0
+	return !inBlock
+}
+
+// cosmosBroadcastPath is Cosmos SDK's REST transaction broadcast.
+const cosmosBroadcastPath = "/cosmos/tx/v1beta1/txs"
 
 type RestMessage struct {
 	Msg      []byte
 	Path     string
 	SpecPath string
+	// Broadcast is set when the request matched an api the spec marks stateful
+	// (CONSISTENCY_SELECT_ALL_PROVIDERS), a write sent to every provider, or is a POST to Cosmos SDK's
+	// broadcast path, which a spec may not list (chainlib.isRESTBroadcast). Only its reply's
+	// tx_response.code is the node's verdict on the request. A read of a transaction that was
+	// included and failed carries the same non-zero code in its correct answer (MAG-5326).
+	Broadcast bool
+	// IsWrite is set by the parser when the spec marks the api as a write (stateful: sent to every
+	// provider). A write's 2xx is read more strictly than a read's: see CheckResponseError.
+	IsWrite bool
 	chainproxy.BaseMessage
 }
 
@@ -48,39 +78,142 @@ func (rm *RestMessage) GetRawRequestHash() ([]byte, error) {
 // it adds on JSON-RPC: a write broadcast keeps waiting for a sibling's success instead of taking
 // the first refusal as the result, and the error registry classifies the reply — its REST rows
 // decide whether a read is retried elsewhere and whether the endpoint is scored. A 2xx is a
-// success unless its body carries a Cosmos transaction error, or it is Tron refusing a broadcast
-// transaction (checkTronBroadcast, MAG-5323).
+// success unless the request is a Broadcast and its body carries a Cosmos transaction error, or
+// it is Tron refusing a broadcast transaction (checkTronBroadcast, MAG-5323), or, on java-tron's
+// HTTP API paths, the single-member shape its servlets answer every exception with
+// (checkTronServletError, MAG-5449), or the request is a write and the body is an HTML page
+// (RestWriteReplyIsHTMLPage, MAG-3971). On any other request a tx_response is the answer: a GET of a
+// transaction that ran out of gas is that transaction's final record, and every provider answers
+// it the same way. Whether such an error is the node refusing the transaction, which the sender
+// also counts differently, is the narrower question RefusesTransaction answers.
 //
 // A status of 0 is "not set" — a cache entry written before statuses were stored, a test
 // fixture, gRPC's codes.OK on the shared RelayResult — and reads as a success, the way the
 // health gate reads it. A REST upstream always answers with a real status.
 func (jm RestMessage) CheckResponseError(data []byte, httpStatusCode int) (hasError bool, errorMessage string) {
 	if httpStatusCode == 0 || (httpStatusCode >= 200 && httpStatusCode < 300) {
-		if cosmosTxErr, errMsg := checkCosmosTxError(data); cosmosTxErr {
-			return cosmosTxErr, errMsg
+		if jm.IsWrite && httpStatusCode != 0 {
+			if isHTML, message := RestWriteReplyIsHTMLPage(data); isHTML {
+				return true, message
+			}
+		}
+		if jm.Broadcast {
+			if cosmosTxErr, errMsg := checkCosmosTxError(data, jm.apiPath() == cosmosBroadcastPath); cosmosTxErr {
+				return cosmosTxErr, errMsg
+			}
+		}
+		if jm.onTronHTTPAPI() {
+			if tronErr, errMsg := checkTronServletError(data); tronErr {
+				return tronErr, errMsg
+			}
 		}
 		return checkTronBroadcast(jm.apiPath(), data)
 	}
 	return true, extractErrorMessage(data, httpStatusCode)
 }
 
-// RefusesTransaction reports whether a 2xx reply is the node refusing the transaction the request
-// broadcast (checkTronBroadcast). The sender marks such a reply a node error, as it does any reply
-// outside 2xx; a Cosmos tx_response error keeps its old place, a node error to the relay processor
-// only.
-func (jm RestMessage) RefusesTransaction(data []byte) bool {
-	refused, _ := checkTronBroadcast(jm.apiPath(), data)
-	return refused
+// htmlPagePrefixes are how an HTML page starts, matched without regard to case after any leading
+// whitespace and byte order mark.
+var htmlPagePrefixes = [][]byte{[]byte("<!doctype html"), []byte("<html"), []byte("<head"), []byte("<body"), []byte("<!--")}
+
+// RestWriteReplyIsHTMLPage reports whether the body of a 2xx reply to a REST write is an HTML page,
+// and if so the message the node error carries (MAG-3971). Such a page comes from a CDN or WAF in
+// front of the node (a Cloudflare challenge, a maintenance page), not from the node: no chain
+// answers a write with HTML. Only the start of an HTML document counts, not any body that begins
+// with `<`: a binary reply (Aptos BCS) can begin with that byte.
+//
+// A write goes to every provider at once, and the first success ends the broadcast. Read as a node
+// error, an HTML 200 does not end it: the broadcast keeps waiting for a sibling's answer, such as
+// Horizon's 201 PENDING with the hash. When every provider answers the same, a provider's reply
+// still goes back to the client unchanged.
+//
+// An empty 2xx is not matched, though a gateway can send one too: an empty 2xx is the normal
+// success of Ethereum Beacon's writes (block publish, attestations) and of Algorand's
+// /v2/transactions/async. Telling the two apart needs the spec to say which write endpoints always
+// answer with a body.
+//
+// Every other body stays a success, because real chains answer a write with it: plain text
+// (Esplora's txid, Arweave's `OK`), binary (Aptos BCS), and any JSON value, a bare string included
+// (Stacks, Tezos, Cardano). The response headers (Content-Type, Cloudflare's cf-mitigated) are not
+// read: CheckResponseError receives only the body and the status.
+func RestWriteReplyIsHTMLPage(data []byte) (isHTML bool, message string) {
+	trimmed := bytes.TrimSpace(bytes.TrimPrefix(bytes.TrimSpace(data), []byte("\xef\xbb\xbf")))
+	for _, prefix := range htmlPagePrefixes {
+		if len(trimmed) >= len(prefix) && bytes.EqualFold(trimmed[:len(prefix)], prefix) {
+			return true, "HTML page in place of the node's reply to a write"
+		}
+	}
+	return false, ""
 }
 
-// apiPath is the spec api the request was parsed as, or, on a message built without one, its path
-// without the query.
-func (jm RestMessage) apiPath() string {
-	if jm.SpecPath != "" {
-		return jm.SpecPath
+// IsHTMLPageInPlaceOfAWriteReply reports whether a 2xx reply to this request is a write answered
+// with an HTML page (RestWriteReplyIsHTMLPage). The sender marks such a reply a node error, as it
+// does a refused transaction (RefusesTransaction).
+func (jm RestMessage) IsHTMLPageInPlaceOfAWriteReply(data []byte) bool {
+	if !jm.IsWrite {
+		return false
 	}
-	path, _, _ := strings.Cut(jm.Path, "?")
-	return path
+	isHTML, _ := RestWriteReplyIsHTMLPage(data)
+	return isHTML
+}
+
+// tronHTTPAPIPrefixes are the paths java-tron's HTTP API serves: the full node's /wallet, the solidity
+// node's /walletsolidity and the PBFT interface's /walletpbft.
+var tronHTTPAPIPrefixes = []string{"/wallet/", "/walletsolidity/", "/walletpbft/"}
+
+// onTronHTTPAPI reports whether the request is to one of java-tron's HTTP API paths: the client's
+// path without its query, or, on a message built without one, the spec api's. checkTronServletError
+// is read there only. On any other path a 2xx object whose one member is "Error" is whatever that
+// endpoint answers, such as a document a chain stores, and stays the answer (MAG-5449).
+func (jm RestMessage) onTronHTTPAPI() bool {
+	path := jm.Path
+	if path == "" {
+		path = jm.SpecPath
+	}
+	path, _, _ = strings.Cut(path, "?")
+	path = "/" + strings.TrimLeft(path, "/")
+	for _, prefix := range tronHTTPAPIPrefixes {
+		if strings.HasPrefix(path, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// checkTronServletError detects java-tron's answer to a request its servlet could not process: a
+// 2xx whose body is a JSON object with the single string member "Error" (MAG-5449). 121 of
+// java-tron's 131 HTTP servlets write it this way (services/http/Util.java processError), on
+// anything from a malformed request to the rate limiter's own IllegalAccessException — never a
+// status other than 200. A body with "Error" beside other members, or any other shape, is left to
+// the caller: among java-tron's own replies, /wallet/broadcasttransaction's result:false (no
+// "Error" member) is the broadcast-refusal shape, not this one. Callers read it on java-tron's
+// paths only (onTronHTTPAPI).
+func checkTronServletError(data []byte) (bool, string) {
+	var members map[string]json.RawMessage
+	if err := json.Unmarshal(data, &members); err != nil || len(members) != 1 {
+		return false, ""
+	}
+	raw, ok := members["Error"]
+	if !ok {
+		return false, ""
+	}
+	var message string
+	if err := json.Unmarshal(raw, &message); err != nil {
+		return false, ""
+	}
+	return true, message
+}
+
+// IsTronServletError reports whether a 2xx reply to a request on java-tron's HTTP API is
+// checkTronServletError's shape. The sender marks such a reply a node error at the transport level,
+// as it does any reply outside 2xx; a Cosmos tx_response error on a 2xx keeps its old place, a node
+// error to the relay processor and the registry only (MAG-5449).
+func (jm RestMessage) IsTronServletError(data []byte) bool {
+	if !jm.onTronHTTPAPI() {
+		return false
+	}
+	is, _ := checkTronServletError(data)
+	return is
 }
 
 // ServerErrorIsNodeReply reports whether a REST 5xx is the node's own answer rather than a failure
@@ -101,7 +234,13 @@ func ServerErrorIsNodeReply(httpStatusCode int, data []byte) bool {
 
 // checkCosmosTxError detects errors in Cosmos SDK transaction responses
 // Cosmos returns HTTP 200 for both success and failed txs - must check tx_response.code
-func checkCosmosTxError(data []byte) (bool, string) {
+//
+// On the broadcast, a failure at height 0 is the node refusing the transaction, and the message is
+// CosmosTxRefusalMessage: the code and codespace the registry's refusal rows classify by, which
+// the raw_log alone drops (MAG-5451). A BROADCAST_MODE_BLOCK failure with a height (the transaction
+// ran), and a failure on another stateful api, keep the raw_log, as before. A read never gets here:
+// its tx_response is the answer (CheckResponseError, MAG-5326).
+func checkCosmosTxError(data []byte, broadcast bool) (bool, string) {
 	var txResp cosmosTxResponse
 	if err := json.Unmarshal(data, &txResp); err != nil {
 		return false, "" // Not a Cosmos tx response, treat as success
@@ -109,10 +248,43 @@ func checkCosmosTxError(data []byte) (bool, string) {
 
 	// Non-zero code indicates error in Cosmos SDK
 	if txResp.TxResponse.Code != cosmosSDKSuccessCode {
+		if broadcast && txResp.refused() {
+			return true, common.CosmosTxRefusalMessage(txResp.TxResponse.Codespace, uint32(txResp.TxResponse.Code), txResp.TxResponse.RawLog)
+		}
 		return true, txResp.TxResponse.RawLog
 	}
 
 	return false, ""
+}
+
+// RefusesTransaction reports whether a 2xx reply is the node refusing the transaction the request
+// broadcast. Two readers: on the Cosmos broadcast path, a tx_response.code != 0 at height 0
+// (MAG-5451); on Tron's broadcast paths, checkTronBroadcast (MAG-5323). The sender marks such a
+// reply a node error, as it does any reply outside 2xx, and never resets or adds to the refuser's
+// failure count for it. A Cosmos BROADCAST_MODE_BLOCK reply with a height is the transaction's
+// outcome, not a refusal (cosmosTxResponse.refused).
+//
+// The sender asks it only of a reply CheckResponseError called an error, and a tx_response is one
+// only on a Broadcast (MAG-5326). The Cosmos reader is gated to the broadcast path as well, the way
+// Tron's is gated to Tron's own broadcast paths.
+func (jm RestMessage) RefusesTransaction(data []byte) bool {
+	path := jm.apiPath()
+	if path == cosmosBroadcastPath {
+		var txResp cosmosTxResponse
+		return json.Unmarshal(data, &txResp) == nil && txResp.refused()
+	}
+	refused, _ := checkTronBroadcast(path, data)
+	return refused
+}
+
+// apiPath is the spec api the request was parsed as, or, on a message built without one, its path
+// without the query.
+func (jm RestMessage) apiPath() string {
+	if jm.SpecPath != "" {
+		return jm.SpecPath
+	}
+	path, _, _ := strings.Cut(jm.Path, "?")
+	return path
 }
 
 // extractErrorMessage attempts to extract error message from response body

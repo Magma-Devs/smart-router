@@ -399,6 +399,14 @@ type WebSocketDirectRPCConnection struct {
 	// over a WebSocket frame it is currently ignored. Kept for forward-correctness.
 	isJsonRPC bool
 
+	// xrplWebSocketFlattening is set by SetXRPLWebSocketFlattening for an XRP Ledger node url.
+	// rippled's WebSocket API reads a request's fields from the top level and ignores a nested
+	// "params" (MAG-5452), unlike the standard JSON-RPC-over-WS this connection otherwise sends.
+	// The chain identity behind a url is known only to NewDirectRPCConnection's caller
+	// (routersession.RPCProviderEndpoint.ChainID), not to NewDirectRPCConnection itself, so it is
+	// set after construction instead of threading chain identity through every constructor call.
+	xrplWebSocketFlattening bool
+
 	mu     sync.Mutex
 	client *rpcclient.Client // lazily dialed on first SendRequest, then cached
 	closed bool              // set by Close(); prevents re-dialing a closed connection
@@ -579,6 +587,12 @@ func newGRPCConnector(lifetimeCtx, dialCtx context.Context, nConns uint, nodeUrl
 // relay failure and fail over, not as a fatal condition.
 var ErrGRPCConnectionClosed = errors.New("gRPC connection is closed")
 
+// ErrNoMethodDescriptor is a JSON gRPC request the router could not convert to the method's
+// message, because this node's lookup (server reflection) gave no definition of the method: it
+// failed, or it did not describe the method. Nothing was sent to the node, so the relay says nothing
+// about it (MAG-5675).
+var ErrNoMethodDescriptor = errors.New("no definition of the gRPC method from this node")
+
 // DirectRPCPrewarmBudget bounds the readiness step that endpoint setup runs
 // before publishing connections.
 //
@@ -742,7 +756,7 @@ func NewDirectRPCConnection(
 //
 // Bare host:port is treated as gRPC for the "grpc" interface, HTTPS otherwise.
 func DetectProtocol(urlStr string, apiInterface string) (DirectRPCProtocol, error) {
-	// Handle bare host:port URLs (e.g. "lava-grpc.publicnode.com:443") before url.Parse.
+	// Handle bare host:port URLs (e.g. "cosmos-grpc.publicnode.com:443") before url.Parse.
 	// Go's url.Parse treats "word:" as scheme:opaque, so "host.com:443" becomes
 	// scheme="host.com", opaque="443" — the scheme == "" branch below is never reached.
 	// Checking for "://" is sufficient: all valid scheme URLs contain it.
@@ -1062,7 +1076,7 @@ func (w *WebSocketDirectRPCConnection) SendRequest(
 	// requests cannot collide, then restore the caller's id on the reply.
 	wireID := json.RawMessage(strconv.FormatUint(w.wireID.Add(1), 10))
 
-	reply, err := client.CallContext(ctx, wireID, reqMsg.Method, reqMsg.Params, w.isJsonRPC, false)
+	reply, err := w.callUpstream(ctx, client, wireID, reqMsg)
 	if err != nil {
 		return nil, err
 	}
@@ -1082,6 +1096,26 @@ func (w *WebSocketDirectRPCConnection) SendRequest(
 		utils.LogAttr("responseBytes", len(respBytes)),
 	)
 	return &DirectRPCResponse{Data: respBytes, StatusCode: http.StatusOK}, nil
+}
+
+// SetXRPLWebSocketFlattening marks this connection as talking to an XRP Ledger node over
+// wss://, so SendRequest flattens a request's single params object to the message's top
+// level instead of sending it nested, as rippled's WebSocket API requires (MAG-5452).
+func (w *WebSocketDirectRPCConnection) SetXRPLWebSocketFlattening() {
+	w.xrplWebSocketFlattening = true
+}
+
+// callUpstream sends reqMsg over client, flattening it first when this connection is talking to
+// an XRP Ledger node over wss:// (see SetXRPLWebSocketFlattening) and the request has rippled's
+// usual single params object. Every other request — including XRP's own no-argument commands —
+// goes out the ordinary nested-params path unchanged.
+func (w *WebSocketDirectRPCConnection) callUpstream(ctx context.Context, client *rpcclient.Client, wireID json.RawMessage, reqMsg rpcInterfaceMessages.JsonrpcMessage) (*rpcclient.JsonrpcMessage, error) {
+	if w.xrplWebSocketFlattening {
+		if fields, ok := rpcInterfaceMessages.FlattenXRPLWebSocketParams(reqMsg.Params); ok {
+			return client.CallContextFlat(ctx, wireID, reqMsg.Method, fields)
+		}
+	}
+	return client.CallContext(ctx, wireID, reqMsg.Method, reqMsg.Params, w.isJsonRPC, false)
 }
 
 // ensureClient lazily dials the WebSocket on first use and caches the resulting
@@ -1226,6 +1260,10 @@ func (g *GRPCDirectRPCConnection) SendRequest(
 	// Get method descriptor (with caching)
 	methodDescriptor, err := g.resolver.MethodDescriptor(ctx, svc, methodName)
 	if err != nil {
+		// A lookup the relay's own context ended is left as the cancellation the resolver reports.
+		if ctx.Err() == nil {
+			err = fmt.Errorf("%w: %w", ErrNoMethodDescriptor, err)
+		}
 		return nil, utils.FormatError("failed to get method descriptor", err,
 			utils.LogAttr("method", methodPath))
 	}
@@ -2258,6 +2296,19 @@ func (g *GRPCDirectRPCConnection) handleGRPCError(ctx context.Context, err error
 		return nil, fmt.Errorf("gRPC relay timed out: %w: %w", context.DeadlineExceeded, err)
 	}
 
+	// The node sent a second reply, or ended with OK and no reply at all, to a call the router made
+	// as a single-reply call: the method streams its replies, and no definition the router held
+	// said so. grpc-go ends such a call itself, with INTERNAL "cardinality violation". That is not
+	// the node's answer, nor its fault: the router asked the wrong way. So there is no response,
+	// and the error is the refusal the listener gives a stream it knows of (MAG-5133): never
+	// retried, no provider blamed. It is read before the call's reach: grpc-go ends the
+	// second-reply call without filling in the node's address, so it would otherwise pass for a
+	// call that never reached the node, and disable the endpoint. The empty stream does reach the
+	// node, and would otherwise be the node's INTERNAL, which counts toward --bench-after.
+	if singleReplyCallStreamed(err) {
+		return nil, fmt.Errorf("%w: %w", common.UnservedGRPCCallError, err)
+	}
+
 	// No stream to the node was ever opened: grpc-go refused the call itself, for a connection
 	// it could not use (a refused dial, a name that does not resolve, a failed TLS handshake),
 	// and worded it UNAVAILABLE, the code a node also sends when it is shutting down. The code
@@ -2314,6 +2365,25 @@ func (g *GRPCDirectRPCConnection) handleGRPCError(ctx context.Context, err error
 	// node failure (MAG-4915). The trailer is read here only: the response keeps the header block,
 	// so the wait stays the router's own, as an HTTP Retry-After does.
 	return response, NewGRPCStatusError(errorCode, errorMessage, err, metadata.Join(respHeaders, respTrailers))
+}
+
+// grpcStreamedReplyText begins the status text grpc-go gives a single-reply call whose server sent
+// a second message (clientStreamWrapper.RecvMsg in grpc-go's stream.go).
+const grpcStreamedReplyText = "cardinality violation: expected <EOF> for non server-streaming RPCs"
+
+// grpcEmptyStreamText is the status text grpc-go gives a single-reply call whose server ended with
+// OK and sent no message (csAttempt.recvMsg in grpc-go's stream.go): a server stream with no item.
+const grpcEmptyStreamText = "cardinality violation: received no response message from non-server-streaming RPC"
+
+// singleReplyCallStreamed reports whether err is grpc-go's own end of a single-reply call whose
+// server streamed: more than one reply, or none.
+func singleReplyCallStreamed(err error) bool {
+	statusErr, ok := status.FromError(err)
+	if !ok || statusErr.Code() != codes.Internal {
+		return false
+	}
+	message := statusErr.Message()
+	return strings.HasPrefix(message, grpcStreamedReplyText) || strings.HasPrefix(message, grpcEmptyStreamText)
 }
 
 // NewGRPCStatusError builds the error for a status a node sent. A corroborated rate limit — a

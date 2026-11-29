@@ -594,15 +594,15 @@ func TestRelayEnd_CosmosTxOutcome(t *testing.T) {
 func TestRelayEnd_TendermintTxRefused(t *testing.T) {
 	rand.InitRandomSeed()
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(context.Background(), "LAVA", spectypes.APIInterfaceTendermintRPC, noop, nil, "../../", nil)
+	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(context.Background(), "COSMOSHUB", spectypes.APIInterfaceTendermintRPC, noop, nil, "../../", nil)
 	if closeServer != nil {
 		t.Cleanup(closeServer)
 	}
 	require.NoError(t, err)
 
 	read := captureRelayEnds(t)
-	const refused = `{"jsonrpc":"2.0","id":1,"result":{"code":5,"data":"","log":"insufficient funds: 10ulava is smaller than 20ulava","codespace":"sdk","hash":"5C504ED4"}}`
-	server := newRelayEndServer(t, "LAVA", spectypes.APIInterfaceTendermintRPC, chainParser, relayEndNode{"node-a", relayEndReply(200, refused, 0)})
+	const refused = `{"jsonrpc":"2.0","id":1,"result":{"code":5,"data":"","log":"insufficient funds: 10uatom is smaller than 20uatom","codespace":"sdk","hash":"5C504ED4"}}`
+	server := newRelayEndServer(t, "COSMOSHUB", spectypes.APIInterfaceTendermintRPC, chainParser, relayEndNode{"node-a", relayEndReply(200, refused, 0)})
 	guid := relayEndCaseGUID("tendermint_tx_refused")
 	ctx, cancel := context.WithTimeout(utils.WithUniqueIdentifier(context.Background(), guid), relayEndShortWait)
 	defer cancel()
@@ -860,6 +860,9 @@ func TestRelayEnd_MethodNeverStartsWithASlash(t *testing.T) {
 	require.Equal(t, "status&Default-not_a_method", relayEndMethod("status&Default-not_a_method", inRequest), "a batch is a body")
 	require.Equal(t, "Default-REDACTED", relayEndMethod("Default-/v1/AbC123SecretKey/status", byURL))
 	require.Equal(t, "Default-REDACTED", relayEndMethod("Default-AbC123SecretKey", byURL), "a single-segment URI path has no slash")
+	// A request named by URL is one request: its unlisted name is withheld whole, whatever the path holds.
+	require.Equal(t, "Default-REDACTED", relayEndMethod("Default-/v1/x&AbC123SecretKey/status", byURL))
+	require.Equal(t, "Default-REDACTED", relayEndMethod("Default-x&AbC123SecretKey", byURL), "a URI path")
 
 	capped := relayEndMethod(strings.Repeat("eth_getBalance&", 200), inRequest)
 	require.LessOrEqual(t, len(capped), relayEndMethodLimit+len("...truncated..."))
@@ -900,14 +903,14 @@ func TestRelayEnd_NamedByURL(t *testing.T) {
 func TestRelayEnd_TendermintUnlistedMethod(t *testing.T) {
 	rand.InitRandomSeed()
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(context.Background(), "LAVA", spectypes.APIInterfaceTendermintRPC, noop, nil, "../../", nil)
+	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(context.Background(), "COSMOSHUB", spectypes.APIInterfaceTendermintRPC, noop, nil, "../../", nil)
 	if closeServer != nil {
 		t.Cleanup(closeServer)
 	}
 	require.NoError(t, err)
 
 	read := captureRelayEnds(t)
-	server := newRelayEndServer(t, "LAVA", spectypes.APIInterfaceTendermintRPC, chainParser,
+	server := newRelayEndServer(t, "COSMOSHUB", spectypes.APIInterfaceTendermintRPC, chainParser,
 		relayEndNode{"node-a", relayEndReply(200, `{"jsonrpc":"2.0","id":1,"result":{}}`, 0)})
 
 	for _, tc := range []struct {
