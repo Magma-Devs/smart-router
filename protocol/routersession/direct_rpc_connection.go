@@ -590,7 +590,8 @@ var ErrGRPCConnectionClosed = errors.New("gRPC connection is closed")
 // ErrNoMethodDescriptor is a JSON gRPC request the router could not convert to the method's
 // message, because this node's lookup (server reflection) gave no definition of the method: it
 // failed, or it did not describe the method. Nothing was sent to the node, so the relay says nothing
-// about it (MAG-5675).
+// about it (MAG-5675). The same holds when the node's lookup of a type the request names, such as a
+// google.protobuf.Any's, failed (MAG-5676): another node may describe it.
 var ErrNoMethodDescriptor = errors.New("no definition of the gRPC method from this node")
 
 // ErrGRPCRequestNotValidJSON is a JSON gRPC request that is not JSON the method's message reads: it
@@ -2089,7 +2090,10 @@ func (g *GRPCDirectRPCConnection) parseInputMessage(
 		// lookup did — reflection-only here would defeat "file" mode (MAG-2350).
 		cl := grpcreflect.NewClientAuto(ctx, conn)
 		defer cl.Reset()
-		descriptorSource, err := rpcInterfaceMessages.DescriptorSourceForGrpcConfig(&g.nodeUrl.GrpcConfig, rpcInterfaceMessages.DescriptorSourceFromServer(cl))
+		// The node's own lookups are watched below the descriptor source, so a hybrid source's miss,
+		// which folds the reflection error into its text, still shows that the node failed one.
+		lookups := &reflectionLookups{DescriptorSource: rpcInterfaceMessages.DescriptorSourceFromServer(cl)}
+		descriptorSource, err := rpcInterfaceMessages.DescriptorSourceForGrpcConfig(&g.nodeUrl.GrpcConfig, lookups)
 		if err != nil {
 			return err
 		}
@@ -2113,6 +2117,15 @@ func (g *GRPCDirectRPCConnection) parseInputMessage(
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return fmt.Errorf("failed to parse JSON input: %w", ctxErr)
 			}
+			// The node failed a lookup the conversion needed, such as the type a google.protobuf.Any in
+			// the body names: its reflection was throttled, unavailable or broken. The parser reports
+			// only that the type is unknown, so without this the request read as the caller's mistake
+			// and was refused, though a node whose reflection answers could serve it (MAG-5676). It is
+			// that node's gap, as a missing method definition is: tried on another provider. Only the
+			// lookup's status is kept, since the node's text can name its address.
+			if failed := lookups.failed; failed != nil {
+				return fmt.Errorf("%w: the node's lookup of a type the request names failed (%s)", ErrNoMethodDescriptor, status.Code(failed))
+			}
 			// The caller's mistake (MAG-5676). The parser's error is kept as text only: a cut-short
 			// body's io.ErrUnexpectedEOF must not read as a connection the node dropped.
 			return fmt.Errorf("%w: %v", ErrGRPCRequestNotValidJSON, err)
@@ -2125,6 +2138,24 @@ func (g *GRPCDirectRPCConnection) parseInputMessage(
 	}
 
 	return nil
+}
+
+// reflectionLookups is the node's reflection as a JSON request's conversion reads it, keeping the
+// first lookup the node failed: a status other than NotFound, such as a throttled, unavailable or
+// broken reflection service, or one the node does not serve. A NotFound answer is the node saying it
+// does not describe the type, and is not kept. The JSON parser resolves each google.protobuf.Any in
+// the body through FindSymbol, and the library reports any failure there only as an unknown type.
+type reflectionLookups struct {
+	grpcurl.DescriptorSource
+	failed error
+}
+
+func (r *reflectionLookups) FindSymbol(fullyQualifiedName string) (desc.Descriptor, error) {
+	descriptor, err := r.DescriptorSource.FindSymbol(fullyQualifiedName)
+	if st, isStatus := status.FromError(err); err != nil && isStatus && st.Code() != codes.NotFound && r.failed == nil {
+		r.failed = err
+	}
+	return descriptor, err
 }
 
 // isJSONRequest reports whether a gRPC request body is JSON rather than binary
