@@ -6,19 +6,24 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	rpcclient "github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcclient"
+	"github.com/magma-Devs/smart-router/protocol/chainlib/grpcproxy"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
 	"github.com/magma-Devs/smart-router/protocol/relaycore"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
+	"github.com/magma-Devs/smart-router/utils"
 	"github.com/magma-Devs/smart-router/utils/rand"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -322,11 +327,25 @@ func TestEveryEndpointWouldRefuse_ReadsTheErrorRegistry(t *testing.T) {
 		{"gRPC Unimplemented", grpcAnswer(codes.Unimplemented, "unknown service grpc.reflection.v1.ServerReflection"), false},
 		{"refused dial", fmt.Errorf("failed to get WebSocket connection: %w", errors.New("websocket: bad handshake (HTTP status 503 Service Unavailable)")), false},
 		{"dial timeout", fmt.Errorf("failed to get connection: %w", context.DeadlineExceeded), false},
+		{"the request's JSON the input message does not read", redactedAttemptError(fmt.Errorf("failed to create stream: %w", fmt.Errorf("failed to parse JSON request: %w: %v", chainlib.ErrSubscriptionRequestNotValidJSON, "bad input"))), true},
+		{"the request's binary body the input message does not decode", redactedAttemptError(fmt.Errorf("failed to create stream: %w", fmt.Errorf("failed to parse proto request: %w: %v", chainlib.ErrSubscriptionRequestDoesNotDecode, "cannot parse invalid wire-format data"))), true},
+		{"a method the node does not describe as server-streaming", redactedAttemptError(fmt.Errorf("%w: %s", chainlib.ErrSubscriptionMethodNotServerStreaming, streamingMethodPath)), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.want, endpoints.everyEndpointWouldRefuse(tc.err))
 		})
 	}
+}
+
+// redactedAttemptError is a failed attempt's error as the gRPC manager returns it: its text carried
+// the node's address, which the manager writes as [address].
+func redactedAttemptError(err error) error {
+	const nodeURL = "grpc://10.0.0.1:9090"
+	redacted := common.WithoutNodeAddress(fmt.Errorf("%w (node 10.0.0.1:9090)", err), nodeURL)
+	if redacted.Error() == err.Error()+" (node 10.0.0.1:9090)" {
+		panic("precondition: the address is redacted, so the error is wrapped")
+	}
+	return redacted
 }
 
 // grpcFailoverDialTimeout bounds each gRPC dial in these tests. A dial to an endpoint that never
@@ -366,6 +385,23 @@ func startRefusingGRPCEndpoint(t *testing.T) *refusingGRPCEndpoint {
 // newGRPCFailoverManager points a manager at the given tiers of host:port endpoints.
 func newGRPCFailoverManager(t *testing.T, primary, backup []string) *DirectGRPCSubscriptionManager {
 	t.Helper()
+	manager, endpoints := newUnseededGRPCFailoverManager(t, primary, backup)
+
+	// The method descriptor is seeded into each endpoint's cache, so no subscribe asks
+	// reflection, and without a dial: an endpoint's first dial is a subscribe's.
+	for _, endpoint := range endpoints {
+		pool, err := manager.getOrCreatePool(endpoint)
+		require.NoError(t, err)
+		pool.descriptors.cache.Store("grpc.reflection.v1.ServerReflection.ServerReflectionInfo", streamingMethodDescriptor(t))
+	}
+	return manager
+}
+
+// newUnseededGRPCFailoverManager is newGRPCFailoverManager with no method descriptor in any
+// endpoint's cache, so each endpoint's first subscribe asks its node's reflection. It returns the
+// endpoints, primaries first.
+func newUnseededGRPCFailoverManager(t *testing.T, primary, backup []string) (*DirectGRPCSubscriptionManager, []*common.NodeUrl) {
+	t.Helper()
 	tier := func(addrs []string) []*common.NodeUrl {
 		endpoints := make([]*common.NodeUrl, 0, len(addrs))
 		for _, addr := range addrs {
@@ -377,17 +413,9 @@ func newGRPCFailoverManager(t *testing.T, primary, backup []string) *DirectGRPCS
 	config := DefaultGRPCStreamingConfig()
 	config.ConnectionTimeout = grpcFailoverDialTimeout
 	manager := NewDirectGRPCSubscriptionManager(nil, "SUI", spectypes.APIInterfaceGrpc, primaryTier, backupTier, nil, config)
-
-	// The method descriptor is seeded into each endpoint's cache, so no subscribe asks
-	// reflection, and without a dial: an endpoint's first dial is a subscribe's.
-	for _, endpoint := range append(primaryTier, backupTier...) {
-		pool, err := manager.getOrCreatePool(endpoint)
-		require.NoError(t, err)
-		pool.descriptors.cache.Store("grpc.reflection.v1.ServerReflection.ServerReflectionInfo", streamingMethodDescriptor(t))
-	}
 	// Stopped before the upstreams, which were started first.
 	t.Cleanup(manager.Stop)
-	return manager
+	return manager, append(primaryTier, backupTier...)
 }
 
 // grpcOpenFailoverSubscribes opens subscribes streams, each from its own client stream on its
@@ -554,14 +582,19 @@ func TestSubscribeWithFailover_DropsTheAffinityToAnEndpointThatFailed(t *testing
 		verdict := common.ClassifyNodeErrorForRetry(common.GetChainFamilyOrDefault(wsFailoverChainID), common.TransportJsonRPC, node.Code, node.Message)
 		require.False(t, verdict.IsNonRetryable || verdict.IsNodeAtFault, "precondition: %v is retryable and not the endpoint's fault", answer)
 	}
+	dropped := fmt.Errorf("failed to create upstream subscription: %w", errors.New("websocket: close 1006 (abnormal closure): unexpected EOF"))
 	for _, tc := range []struct {
 		name      string
 		sticky    string
 		failure   error
+		write     bool
+		retries   int
 		clientCtx func() context.Context
 		wantKept  bool
 	}{
 		{name: "a refused connect drops it", sticky: "wss://primary-1", failure: refused},
+		// Retries are left, so the write guard is what ends the walk.
+		{name: "a write that stops on a dropped connection drops it", sticky: "wss://primary-1", failure: dropped, write: true, retries: 3},
 		{name: "a refusal every node would give keeps it", sticky: "wss://primary-1", failure: invalidParams, wantKept: true},
 		{name: "a rate limit, not the endpoint's fault, keeps it", sticky: "wss://primary-1", failure: rateLimited, wantKept: true},
 		{name: "an answer the registry does not know keeps it", sticky: "wss://primary-1", failure: unknownAnswer, wantKept: true},
@@ -578,15 +611,20 @@ func TestSubscribeWithFailover_DropsTheAffinityToAnEndpointThatFailed(t *testing
 		t.Run(tc.name, func(t *testing.T) {
 			withFreshRelayHoldoff(t)
 			endpoints := newSubscriptionEndpoints("test", "no endpoints", wsFailoverChainID, primary, nil, nil)
-			endpoints.relayRetryLimit = func() int { return 0 } // one attempt: the walk ends on the failure
+			endpoints.relayRetryLimit = func() int { return tc.retries } // none: the walk ends on the failure
 			endpoints.stickyStore.Set(client, &routersession.StickySession{Provider: tc.sticky})
 			ctx := context.Background()
 			if tc.clientCtx != nil {
 				ctx = tc.clientCtx()
 			}
 
-			_, err := endpoints.subscribeWithFailover(ctx, client, primary[0], false, func(*common.NodeUrl) error { return tc.failure })
+			asked := 0
+			_, err := endpoints.subscribeWithFailover(ctx, client, primary[0], tc.write, func(*common.NodeUrl) error {
+				asked++
+				return tc.failure
+			})
 			require.Error(t, err)
+			require.Equal(t, 1, asked)
 			affinity, kept := endpoints.stickyStore.Get(client)
 			require.Equal(t, tc.wantKept, kept)
 			if kept {
@@ -687,8 +725,8 @@ func TestGRPCSubscribe_StopsAtTheRelayRetryLimit(t *testing.T) {
 	manager.relayRetryLimit = func() int { return 1 }
 
 	require.Equal(t, 1, grpcOpenFailoverSubscribes(t, manager, 1), "the retry was spent on the second primary")
-	require.Positive(t, refusing1.dials.Load(), "the first primary is asked")
-	require.Positive(t, refusing2.dials.Load(), "the second primary is the one retry")
+	require.Equal(t, int32(1), refusing1.dials.Load(), "the first primary is asked once")
+	require.Equal(t, int32(1), refusing2.dials.Load(), "the second primary is the one retry")
 	require.Zero(t, backup.totalOpened(), "the backup is past the limit")
 }
 
@@ -864,4 +902,131 @@ func TestSubscribeWithFailover_EndsWhenTheClientLeavesMidWalk(t *testing.T) {
 	})
 	require.Error(t, err)
 	require.Equal(t, []string{primary[0].Url}, asked, "the second primary is not asked")
+}
+
+// countingGRPCNode is a gRPC node that counts the connections it accepts: one per dial from a
+// router's pool, so one per subscribe attempt that reached it. With streams set it opens every
+// stream and holds it until the router ends it; without, it serves nothing, reflection included.
+type countingGRPCNode struct {
+	addr     string
+	accepted atomic.Int32
+}
+
+type countingListener struct {
+	net.Listener
+	node *countingGRPCNode
+}
+
+func (l countingListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err == nil {
+		l.node.accepted.Add(1)
+	}
+	return conn, err
+}
+
+func startCountingGRPCNode(t *testing.T, streams bool) *countingGRPCNode {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	node := &countingGRPCNode{addr: listener.Addr().String()}
+	var options []grpc.ServerOption
+	if streams {
+		options = append(options, grpc.ForceServerCodec(grpcproxy.RawBytesCodec{}), grpc.UnknownServiceHandler(func(_ any, stream grpc.ServerStream) error {
+			<-stream.Context().Done()
+			return nil
+		}))
+	}
+	server := grpc.NewServer(options...)
+	go func() { _ = server.Serve(countingListener{Listener: listener, node: node}) }()
+	t.Cleanup(server.Stop)
+	return node
+}
+
+// A request's own fault ends the walk at the first node (MAG-4730): JSON the method's input message
+// does not read, a binary request it does not decode, or a method the node does not describe as
+// server-streaming. The client is told each is its to fix, and every node would answer the same
+// request the same way, so the next node would only be dialed and charged for nothing. Two
+// primaries and a backup at the default limit: a walk that went on would reach all three.
+func TestGRPCSubscribe_ARequestFaultReachesOneNode(t *testing.T) {
+	require.GreaterOrEqual(t, relaycore.RelayRetryLimit, 2, "precondition: at the default limit a walk can reach all three nodes")
+	for _, tc := range []struct {
+		name  string
+		body  []byte
+		unary bool
+		fault error
+	}{
+		{"JSON the input message does not read", []byte(`{"host":5}`), false, chainlib.ErrSubscriptionRequestNotValidJSON},
+		{"a binary request the input message does not decode", []byte{0x08, 0x01}, false, chainlib.ErrSubscriptionRequestDoesNotDecode},
+		{"a method the node does not describe as server-streaming", []byte(`{"host":"g"}`), true, chainlib.ErrSubscriptionMethodNotServerStreaming},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			primary1, primary2, backup := startCountingGRPCNode(t, true), startCountingGRPCNode(t, true), startCountingGRPCNode(t, true)
+			manager := newGRPCFailoverManager(t, []string{primary1.addr, primary2.addr}, []string{backup.addr})
+			if tc.unary {
+				manager.lock.RLock()
+				for _, pool := range manager.upstreamPools {
+					pool.descriptors.cache.Store("grpc.reflection.v1.ServerReflection.ServerReflectionInfo", unaryMethodDescriptor(t))
+				}
+				manager.lock.RUnlock()
+			}
+
+			_, _, err := manager.StartSubscription(context.Background(), newGrpcSubscriptionMessageWithRequest(t, tc.body), "dapp", "1.1.1.1", "conn-1", nil)
+			require.ErrorIs(t, err, tc.fault)
+			require.Equal(t, [3]int32{1, 0, 0}, [3]int32{primary1.accepted.Load(), primary2.accepted.Load(), backup.accepted.Load()},
+				"[first primary, second primary, backup]: only the first node is asked")
+		})
+	}
+}
+
+// A gRPC subscribe the spec marks stateful is a write, sent to one node as on WebSocket: once an
+// attempt may have reached its node, the walk ends (MAG-4730). Here each node gives the router a
+// connection and serves no reflection, so the attempt fails asking for the method's definition.
+// A subscribe that is not a write moves on to the next node.
+func TestGRPCSubscribe_AWriteIsSentToOneNode(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		category spectypes.SpecCategory
+		asked    [2]int32
+	}{
+		{"a write ends at the first node", spectypes.SpecCategory{HangingApi: true, Stateful: common.CONSISTENCY_SELECT_ALL_PROVIDERS}, [2]int32{1, 0}},
+		{"control: a subscribe that is not a write moves on", spectypes.SpecCategory{HangingApi: true}, [2]int32{1, 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first, second := startCountingGRPCNode(t, false), startCountingGRPCNode(t, false)
+			manager, _ := newUnseededGRPCFailoverManager(t, []string{first.addr, second.addr}, nil)
+
+			_, _, err := manager.StartSubscription(context.Background(), newGrpcSubscriptionMessageWithCategory(t, []byte(`{"host":"g"}`), tc.category), "dapp", "1.1.1.1", "conn-1", nil)
+			require.Error(t, err)
+			require.Equal(t, tc.asked, [2]int32{first.accepted.Load(), second.accepted.Load()}, "[first node, second node]")
+		})
+	}
+}
+
+// The warning for an attempt the walk moved past carries the request's GUID (MAG-4730). relay_end
+// keeps only the last attempt, and its docs send a reader to this warning for the earlier ones;
+// the GUID ties the warning to the request's event and to the client's error.
+func TestSubscribeWithFailover_TheWarningForAnEarlierAttemptCarriesTheGUID(t *testing.T) {
+	utils.EnableDebugLogBuffer(10000)
+	t.Cleanup(utils.DisableDebugLogBuffer)
+	withFreshRelayHoldoff(t)
+	primary := []*common.NodeUrl{{Url: "wss://primary-1"}, {Url: "wss://primary-2"}}
+	endpoints := newSubscriptionEndpoints("test", "no endpoints", wsFailoverChainID, primary, nil, nil)
+	ctx := utils.WithUniqueIdentifier(context.Background(), 424242)
+
+	_, err := endpoints.subscribeWithFailover(ctx, "client-1", primary[0], false, func(endpoint *common.NodeUrl) error {
+		if endpoint.Url == primary[0].Url {
+			return fmt.Errorf("failed to get WebSocket connection: %w", errors.New("websocket: bad handshake (HTTP status 503 Service Unavailable)"))
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	var warned bool
+	for _, record := range utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 10000) {
+		if line := string(record); strings.Contains(line, "subscribe failed on an endpoint, trying the next") {
+			require.Regexp(t, `"GUID":"?424242"?[,}]`, line)
+			warned = true
+		}
+	}
+	require.True(t, warned, "the walk warns about the attempt it moved past")
 }

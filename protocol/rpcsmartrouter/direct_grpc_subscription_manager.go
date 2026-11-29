@@ -473,8 +473,12 @@ func (dgm *DirectGRPCSubscriptionManager) StartSubscription(
 		return nil, nil, err
 	}
 
+	// A write subscription (the spec's stateful category) is sent to one node, as on WebSocket
+	// (subscribeWithFailover). No catalogue method streams a write's outcome over gRPC today.
+	isWrite := chainlib.GetStateful(chainMessage) == common.CONSISTENCY_SELECT_ALL_PROVIDERS
+
 	// Create new subscription
-	return dgm.createNewSubscription(ctx, methodPath, requestData, hashedParams, clientKey)
+	return dgm.createNewSubscription(ctx, methodPath, requestData, hashedParams, clientKey, isWrite)
 }
 
 // checkAndAddPendingSubscription mirrors the WebSocket manager's: a creator registers under
@@ -607,6 +611,7 @@ func (dgm *DirectGRPCSubscriptionManager) createNewSubscription(
 	requestData []byte,
 	hashedParams string,
 	clientKey string,
+	isWrite bool,
 ) (reply *pairingtypes.RelayReply, replies <-chan *pairingtypes.RelayReply, err error) {
 	// Select endpoint
 	endpoint, err := dgm.selectEndpoint(ctx, clientKey)
@@ -624,9 +629,10 @@ func (dgm *DirectGRPCSubscriptionManager) createNewSubscription(
 		subCtx     context.Context
 		subCancel  context.CancelFunc
 	)
-	// No gRPC subscribe is a write: the manager has no write path (no catalogue method streams a
-	// write's outcome over gRPC), so the walk may move on past any failure it reads as retryable.
-	endpoint, err = dgm.subscribeWithFailover(ctx, clientKey, endpoint, false, func(endpoint *common.NodeUrl) (err error) {
+	// A write moves on only past an attempt that got no connection to its endpoint, the one failure
+	// marked as sending nothing below. Restoring a dropped subscription does not read isWrite yet:
+	// no catalogue method streams a write's outcome over gRPC.
+	endpoint, err = dgm.subscribeWithFailover(ctx, clientKey, endpoint, isWrite, func(endpoint *common.NodeUrl) (err error) {
 		// From here on the request goes to the endpoint: its pool dials it, reflection asks it for the
 		// method, and the stream opens on it.
 		sentAt := time.Now()

@@ -211,7 +211,10 @@ event: the last one, on the endpoint that took the subscription, or on the last 
 the subscribe failed: every endpoint it could try failed, or it reached the relay retry limit
 (`--set-relay-retry-limit`). Its `sent_ms` includes the time the earlier attempts took. Those earlier
 attempts are in the router's warning log ("subscribe failed on an endpoint, trying the next"), not
-in the event.
+in the event. Each of those lines carries the request's `GUID`, the event's own. A failure every
+endpoint would repeat ends the subscribe at the endpoint that gave it: a node's refusal the error
+registry rates non-retryable, or a gRPC request that is its own fault (JSON or a binary body the
+method's input message does not read, or a method that is not server-streaming).
 
 The upstream is named by provider, as on every relay; the manager picks it by node URL, which may
 carry a credential. The messages a subscription pushes afterwards, and a subscription restored after

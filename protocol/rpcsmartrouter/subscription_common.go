@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	rpcclient "github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcclient"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/holdoff"
@@ -524,8 +525,9 @@ func (se *subscriptionEndpoints) selectFromTiers(ctx context.Context, primary, b
 // --set-relay-retry-limit more (MAG-5092). With the default limit of 3 that is up to four
 // endpoints, so on a chain with two primaries and one backup a failure every node gives is asked
 // of all three. It returns the endpoint subscribe succeeded on, or the error of the last one
-// tried. A node's refusal that every endpoint would repeat ends the walk at once, as it ends an
-// HTTP relay's retries (everyEndpointWouldRefuse).
+// tried. A refusal every endpoint would repeat ends the walk at once, as it ends an HTTP relay's
+// retries (everyEndpointWouldRefuse): the request's own fault, or the node's answer the error
+// registry rates non-retryable.
 //
 // isWrite marks a subscribe whose params are a write, the client's signed transaction
 // (Substrate's author_submitAndWatchExtrinsic). It moves on only past an attempt that sent the
@@ -565,20 +567,20 @@ func (se *subscriptionEndpoints) subscribeWithFailover(ctx context.Context, clie
 		if ctx.Err() != nil || se.everyEndpointWouldRefuse(err) {
 			return nil, err
 		}
+		// An endpoint that failed this client is no longer its affinity, whether or not the walk
+		// goes on. Selection leaves a tried url out from the start, sticky one included, which
+		// holds within this walk only: left in place, the affinity would put the failed endpoint
+		// first again for the client's next subscribe, at the cost of one of that walk's attempts.
+		// A success rewrites the affinity to the endpoint that took the subscription.
+		if se.endpointFailed(err) {
+			se.stickyStore.DeleteProvider(clientKey, endpoint.Url)
+		}
 		// A write moves on only past an attempt that sent nothing. A relay of a write is not
 		// retried once it may have reached the node (relaypolicy's stateful guard), and a write
 		// subscription that drops is never restored (MAG-5331): either would be a second
 		// submission of a transaction that may already have executed.
 		if isWrite && !errors.Is(err, errSubscribeAttemptNotSent) {
 			return nil, err
-		}
-		// An endpoint that failed this client is no longer its affinity. Selection leaves a
-		// tried url out from the start, sticky one included, which holds within this walk only:
-		// left in place, the affinity would put the failed endpoint first again for the client's
-		// next subscribe, at the cost of one of that walk's attempts. A success rewrites the
-		// affinity to the endpoint that took the subscription.
-		if se.endpointFailed(err) {
-			se.stickyStore.DeleteProvider(clientKey, endpoint.Url)
 		}
 		// The retry limit bounds the walk: without it one subscribe could reach every paid
 		// backup, and a client whose endpoints drop packets would wait a connect timeout for each.
@@ -593,6 +595,7 @@ func (se *subscriptionEndpoints) subscribeWithFailover(ctx context.Context, clie
 			return nil, err
 		}
 		utils.FormatWarning(se.logPrefix+": subscribe failed on an endpoint, trying the next", err,
+			utils.LogAttr("GUID", ctx),
 			utils.LogAttr("endpoint", sanitizeEndpointURL(endpoint.Url)),
 			utils.LogAttr("next", sanitizeEndpointURL(next.Url)),
 			utils.LogAttr("retry", attempt+1),
@@ -644,15 +647,32 @@ func (se *subscriptionEndpoints) nodeAnswerVerdict(err error) (common.NodeErrorC
 	return common.NodeErrorClassification{}, false
 }
 
-// everyEndpointWouldRefuse reports whether err, a failed subscribe attempt, carries the node's
-// own answer and the error registry rates that answer non-retryable: the verdict an HTTP relay
-// stops retrying on, because every endpoint answers the same request the same way (invalid
-// params). Anything else may succeed on another endpoint: a dial, handshake or transport failure,
-// a timeout, an answer the registry rates retryable (a rate limit, an unavailable node, a method
+// everyEndpointWouldRefuse reports whether err, a failed subscribe attempt, is a refusal every
+// endpoint would give the same request:
+//   - the request's own fault (requestFault), which the client is told is its to fix;
+//   - the node's own answer that the error registry rates non-retryable: the verdict an HTTP relay
+//     stops retrying on (invalid params).
+//
+// Anything else may succeed on another endpoint: a dial, handshake or transport failure, a
+// timeout, an answer the registry rates retryable (a rate limit, an unavailable node, a method
 // this node does not offer), or one it does not know.
 func (se *subscriptionEndpoints) everyEndpointWouldRefuse(err error) bool {
+	if requestFault(err) {
+		return true
+	}
 	verdict, answered := se.nodeAnswerVerdict(err)
 	return answered && verdict.IsNonRetryable
+}
+
+// requestFault reports whether err, a failed gRPC subscribe attempt, is the request's own fault:
+// JSON the method's input message does not read, a binary request it does not decode, or a method
+// the node does not describe as server-streaming. The listener answers each with its own status,
+// not UNAVAILABLE, because a client that resubscribes with the same request gets the same answer
+// (chainlib.grpcSubscriptionStartStatus). Another endpoint would give it too.
+func requestFault(err error) bool {
+	return errors.Is(err, chainlib.ErrSubscriptionRequestNotValidJSON) ||
+		errors.Is(err, chainlib.ErrSubscriptionRequestDoesNotDecode) ||
+		errors.Is(err, chainlib.ErrSubscriptionMethodNotServerStreaming)
 }
 
 // endpointFailed reports whether err, a failed subscribe attempt, is the endpoint's own failure:
