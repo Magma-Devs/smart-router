@@ -66,6 +66,43 @@ func TestProtocolErrorEvidence(t *testing.T) {
 	}
 }
 
+// A copy's reply is the node's own JSON-RPC answer under a 2xx, and under any status that is neither a
+// refusal nor a throttle (MAG-5674, MAG-5593): bitcoind sends every error to a legacy JSON-RPC request
+// under a 500. A 401, 402, 403 or 429 is read by its status, whatever its body says, and a reply that
+// is not JSON-RPC is not the node's answer under any status.
+func TestNodesJSONRPCAnswer(t *testing.T) {
+	const (
+		ethNonce     = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"nonce too low"}}`
+		bitcoinError = `{"result":null,"error":{"code":-26,"message":"txn-mempool-conflict"},"id":1}`
+		stringError  = `{"error":"rate limited"}`
+	)
+	for _, c := range []struct {
+		name   string
+		status int
+		body   string
+		want   bool
+	}{
+		{"a JSON-RPC error under a 200", http.StatusOK, ethNonce, true},
+		{"bitcoind's JSON-RPC 1.0 error under a 500", http.StatusInternalServerError, bitcoinError, true},
+		{"a JSON-RPC error under a 503", http.StatusServiceUnavailable, ethNonce, true},
+		{"a JSON-RPC error under a 400", http.StatusBadRequest, ethNonce, true},
+		{"a gateway's text under a 503", http.StatusServiceUnavailable, "no healthy upstream", false},
+		{"a string error under a 200", http.StatusOK, stringError, false},
+		{"a JSON-RPC error under a 401", http.StatusUnauthorized, ethNonce, false},
+		{"a JSON-RPC error under a 402", http.StatusPaymentRequired, ethNonce, false},
+		{"a JSON-RPC error under a 403", http.StatusForbidden, ethNonce, false},
+		{"a JSON-RPC error under a 429", http.StatusTooManyRequests, ethNonce, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			require.Equal(t, c.want, nodesJSONRPCAnswer(c.status, []byte(c.body)))
+			// The same reply kept on a status error, as the JSON-RPC sender keeps a non-2xx reply.
+			statusErr := relaycore.RelayError{Err: fmt.Errorf("wrapped: %w", &routersession.HTTPStatusError{StatusCode: c.status, Body: []byte(c.body)})}
+			require.Equal(t, c.want, answeredInJSONRPCUnderStatus(statusErr))
+		})
+	}
+	require.False(t, answeredInJSONRPCUnderStatus(relaycore.RelayError{Err: errors.New("connection reset")}), "a failure with no status carries no answer")
+}
+
 // Solana writes ids in base58, Bitcoin's alphabet: the standard vectors, leading zeros included.
 func TestBase58(t *testing.T) {
 	for _, c := range []struct {

@@ -40,10 +40,11 @@ import (
 // new transaction signed. Otherwise a refusal makes it rejected and the client gets the best-ranked
 // node reply (relaycore.failureKind), and with neither it was not sent.
 //
-// A copy that answered with a 2xx JSON-RPC reply ("nonce too low", "already known", "insufficient
-// funds") is out of this until the chain's write rows ship: its reply is forwarded as today with no
-// Router-Write-Outcome, and beside a copy that may have run main's handling stays
-// (unclearWriteOutcomeFor).
+// A copy that answered with the node's own JSON-RPC reply ("nonce too low", "already known",
+// "insufficient funds"), under a 2xx or under any status but 401, 402, 403 and 429 (bitcoind sends
+// every error under a 500), is out of this until the chain's write rows ship: its reply is forwarded
+// as today with no Router-Write-Outcome, and beside a copy that may have run main's handling stays
+// (unclearWriteOutcomeFor, nodesJSONRPCAnswer).
 
 // The Router-Write-Outcome values (Part I R-L point 4: accepted > unknown > rejected > not_sent).
 const (
@@ -94,8 +95,8 @@ const (
 )
 
 // writeVerdictFor is the verdict of a JSON-RPC or Tendermint RPC write that no copy served. ok is
-// false when there is none to state: not such a write, a copy served it, or a copy answered with a
-// 2xx JSON-RPC reply and the outcome is not unknown (that reply is forwarded as today).
+// false when there is none to state: not such a write, a copy served it, or a copy answered with the
+// node's own JSON-RPC reply and the outcome is not unknown (that reply is forwarded as today).
 func writeVerdictFor(protocolMessage chainlib.ProtocolMessage, relayProcessor *relaycore.RelayProcessor) (verdict writeVerdict, ok bool) {
 	if !statesWriteOutcome(protocolMessage) || relayProcessor == nil {
 		return writeVerdict{}, false
@@ -104,13 +105,18 @@ func writeVerdictFor(protocolMessage chainlib.ProtocolMessage, relayProcessor *r
 	if len(successes) > 0 {
 		return writeVerdict{}, false
 	}
+	nodeAnswered := false
 	for _, nodeError := range nodeErrors {
-		if answeredInJSONRPC(nodeError) {
-			if unclear := unclearWriteOutcomeFor(protocolMessage, relayProcessor); unclear != nil {
-				return writeVerdict{outcome: writeOutcomeUnknown, unclear: unclear}, true
-			}
-			return writeVerdict{}, false
+		nodeAnswered = nodeAnswered || answeredInJSONRPC(nodeError)
+	}
+	for _, protocolError := range protocolErrors {
+		nodeAnswered = nodeAnswered || answeredInJSONRPCUnderStatus(protocolError)
+	}
+	if nodeAnswered {
+		if unclear := unclearWriteOutcomeFor(protocolMessage, relayProcessor); unclear != nil {
+			return writeVerdict{outcome: writeOutcomeUnknown, unclear: unclear}, true
 		}
+		return writeVerdict{}, false
 	}
 
 	// A copy that never came back was dispatched and is silent: it may hold the transaction.
@@ -146,14 +152,37 @@ func writeVerdictFor(protocolMessage chainlib.ProtocolMessage, relayProcessor *r
 	}
 }
 
-// answeredInJSONRPC reports whether a node error is a 2xx JSON-RPC reply: the node's own answer.
+// answeredInJSONRPC reports whether a node error is the node's own JSON-RPC answer
+// (nodesJSONRPCAnswer).
 func answeredInJSONRPC(nodeError relaycore.RelayError) bool {
 	if nodeError.Response == nil {
 		return false
 	}
 	result := nodeError.Response.RelayResult
-	return result.StatusCode >= http.StatusOK && result.StatusCode < http.StatusMultipleChoices &&
-		rpcInterfaceMessages.IsJsonrpcReply(result.Reply.GetData())
+	return nodesJSONRPCAnswer(result.StatusCode, result.Reply.GetData())
+}
+
+// answeredInJSONRPCUnderStatus reports whether a copy that failed on an upstream's status carries the
+// node's own JSON-RPC answer in the body the JSON-RPC sender kept on the error (nodesJSONRPCAnswer).
+func answeredInJSONRPCUnderStatus(protocolError relaycore.RelayError) bool {
+	var httpErr *routersession.HTTPStatusError
+	if !errors.As(protocolError.Err, &httpErr) || httpErr == nil {
+		return false
+	}
+	return nodesJSONRPCAnswer(httpErr.StatusCode, httpErr.Body)
+}
+
+// nodesJSONRPCAnswer reports whether a reply is the node's own JSON-RPC answer: a JSON-RPC reply under
+// a 2xx, or under any status that is neither a refusal nor a throttle. bitcoind answers every error to
+// a legacy JSON-RPC request under HTTP 500, and a gateway can pass a node's JSON-RPC error on under a
+// 5xx; the reply is the node's answer all the same (MAG-5674), and goes back as it came, as the one
+// inside a 2xx does (MAG-5593: a slot-already-used reply never by itself makes the router speak). A
+// 401, 402, 403 or 429 is read by its status (statusEvidence), whatever its body says.
+func nodesJSONRPCAnswer(status int, body []byte) bool {
+	if status == http.StatusTooManyRequests || statusEvidence(status) == copyRefused {
+		return false
+	}
+	return rpcInterfaceMessages.IsJsonrpcReply(body)
 }
 
 // nodeErrorEvidence reads a node error that is not a 2xx JSON-RPC reply (answeredInJSONRPC).
