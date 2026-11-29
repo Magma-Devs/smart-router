@@ -775,8 +775,10 @@ func TestGRPCSubscriptionRestore_TheClientSeesTheRefusalStatus(t *testing.T) {
 func TestGRPCSubscriptionRestore_TheClientSeesTheRefusalsDetails(t *testing.T) {
 	const key = "mag5129-stream-key-7c3e19"
 	utils.RegisterSecrets(key)
-	reason, err := anypb.New(&errdetails.ErrorInfo{Reason: "ABOVE_LATEST_AVAILABLE", Domain: "sui.io",
-		Metadata: map[string]string{"latest_checkpoint": "123", "method": "sui.rpc.v2.SubscriptionService/SubscribeCheckpoints"}})
+	reason, err := anypb.New(&errdetails.ErrorInfo{
+		Reason: "ABOVE_LATEST_AVAILABLE", Domain: "sui.io",
+		Metadata: map[string]string{"latest_checkpoint": "123", "method": "sui.rpc.v2.SubscriptionService/SubscribeCheckpoints"},
+	})
 	require.NoError(t, err)
 	withKey, err := anypb.New(&errdetails.DebugInfo{Detail: "called with key " + key})
 	require.NoError(t, err)

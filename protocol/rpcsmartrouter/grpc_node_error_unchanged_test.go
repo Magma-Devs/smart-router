@@ -199,8 +199,10 @@ func TestGRPCNodeErrorKeepsDetailsThatHoldNoCredential(t *testing.T) {
 	require.NoError(t, err)
 	wrappedBytes, err := proto.Marshal(wrapped)
 	require.NoError(t, err)
-	info, err := anypb.New(&errdetails.ErrorInfo{Reason: "ABOVE_LATEST_AVAILABLE", Domain: "sui.io",
-		Metadata: map[string]string{"method": "sui.rpc.v2.LedgerService/GetCheckpoint", "latest_checkpoint": "123"}})
+	info, err := anypb.New(&errdetails.ErrorInfo{
+		Reason: "ABOVE_LATEST_AVAILABLE", Domain: "sui.io",
+		Metadata: map[string]string{"method": "sui.rpc.v2.LedgerService/GetCheckpoint", "latest_checkpoint": "123"},
+	})
 	require.NoError(t, err)
 	help, err := anypb.New(&errdetails.Help{Links: []*errdetails.Help_Link{{Description: "errors", Url: "https://docs.sui.io/guides/errors#above-latest"}}})
 	require.NoError(t, err)
