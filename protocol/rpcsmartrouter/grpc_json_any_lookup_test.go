@@ -15,6 +15,7 @@ import (
 	reflectionv1 "google.golang.org/grpc/reflection/grpc_reflection_v1"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/prototext"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
@@ -209,6 +210,36 @@ func TestGRPCListener_AnAnyRequestWhosePayloadOneNodeFailsToLookUpIsServedByAnot
 				require.True(t, endpoint.IsEnabled(), "endpoint %d switched off", i)
 				require.Zero(t, endpoint.ConnectionRefusals, "endpoint %d marked unhealthy", i)
 			}
+		})
+	}
+}
+
+// A JSON request whose method takes a google.protobuf.Any, naming a type the router links (here
+// google.rpc.Status) and the nodes do not describe, is converted with the router's own definition of
+// that type and sent, a read and a write alike (MAG-5676). It is the node's to answer.
+func TestGRPCListener_AnAnyNamingATypeTheRouterLinksIsConvertedAndSent(t *testing.T) {
+	body := []byte(`{"@type":"type.googleapis.com/google.rpc.Status","code":3,"message":"m"}`)
+	first, firstCalls := startAnyRequestNode(t, false)
+	second, secondCalls := startAnyRequestNode(t, false)
+	client, _, _ := startProtobufCheckRouterServing(t, anyBodyReadMethod, anyBodyWriteMethod, first, second)
+
+	for _, method := range []string{anyBodyReadMethod, anyBodyWriteMethod} {
+		t.Run(method, func(t *testing.T) {
+			before := firstCalls.Load() + secondCalls.Load()
+			reply, _, err := invokeRaw(t, client, method, body)
+			require.NoError(t, err)
+			require.Positive(t, firstCalls.Load()+secondCalls.Load()-before, "a node was sent the request")
+
+			// The node echoes the request's Any: it holds the type the body named, as the router's
+			// definition of it encodes the body's fields.
+			echoed := &anypb.Any{}
+			require.NoError(t, proto.Unmarshal(reply, echoed))
+			require.Equal(t, "type.googleapis.com/google.rpc.Status", echoed.GetTypeUrl())
+			payload, err := echoed.UnmarshalNew()
+			require.NoError(t, err)
+			fields := payload.ProtoReflect().Descriptor().Fields()
+			require.Equal(t, int64(3), payload.ProtoReflect().Get(fields.ByName("code")).Int())
+			require.Equal(t, "m", payload.ProtoReflect().Get(fields.ByName("message")).String())
 		})
 	}
 }

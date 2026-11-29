@@ -1298,8 +1298,8 @@ func (g *GRPCDirectRPCConnection) SendRequest(
 	if len(data) > 0 {
 		if err := g.parseInputMessage(ctx, data, inputMsg, conn); err != nil {
 			// The conversion can ask the node too, for a type a google.protobuf.Any in the body
-			// names. The line logged here names the node; the error, which relay_end records,
-			// does not.
+			// names. Its error keeps none of the node's text (parseInputMessage); the node's
+			// address is taken out here as well, as from the method lookup's error above.
 			return nil, common.WithoutNodeAddress(utils.FormatError("failed to parse input message", err,
 				utils.LogAttr("method", methodPath)), g.nodeUrl.Url)
 		}
@@ -2223,11 +2223,14 @@ func nodeMayDescribe(name string) bool {
 	return protov2.Size(request) <= defaultGRPCServerMaxReceiveMessageSize && protoreflect.FullName(name).IsValid()
 }
 
-// failedLookupBehind returns the failed lookup the conversion's error came from, or nil: the error
-// wraps the lookup's own error, or it is the parser's report that it could not resolve the looked-up
-// type, `unknown message type "<name>"`, compared whole after one nestedAnyPrefix for each Any the
-// type sits in. A lookup that failed while the parser found the type elsewhere (a well-known type)
-// did not cause the failure, which is then the request's.
+// failedLookupBehind returns the failed lookup the conversion's error came from, or nil: the parser's
+// report that it could not resolve the looked-up type, `unknown message type "<name>"`, compared whole
+// after one nestedAnyPrefix for each Any the type sits in. A lookup that failed while the parser found
+// the type elsewhere (a well-known type) did not cause the failure, which is then the request's.
+//
+// The parser reads every Any of the dynamic input message (SendRequest) through jhump's resolver,
+// which reports a failed lookup only that way. An error that wraps the lookup's own error is matched
+// too, as a guard for a parser that passes the lookup's error on.
 func (r *reflectionLookups) failedLookupBehind(conversionErr error) error {
 	report := withoutNestedAnyPrefixes(conversionErr.Error())
 	for name, lookupErr := range r.failed {
