@@ -2,6 +2,7 @@ package common
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -271,8 +272,7 @@ func TestRESTNodeSoftwareRowsStayWithTheirChains(t *testing.T) {
 			generic := ClassifyError(nil, ChainFamilyUnknown, TransportREST, tc.status, tc.body)
 			require.NotSame(t, tc.want, generic, "the generic REST table no longer carries the row")
 
-			// Every family, from the chain with none through the last one declared.
-			for family := ChainFamilyUnknown; family <= ChainFamilyVeChain; family++ {
+			for _, family := range everyChainFamily() {
 				got := ClassifyError(nil, family, TransportREST, tc.status, tc.body)
 				if slices.Contains(tc.owners, family) {
 					require.Same(t, tc.want, got, "%s's REST interface runs this node software", family)
@@ -286,6 +286,76 @@ func TestRESTNodeSoftwareRowsStayWithTheirChains(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// everyChainFamily is the chain with no family and every family a chain can be: each family
+// declared with a name, each family a root spec gives its chains (rootChainFamilies), and each
+// family a row is keyed by. Ranging the constants up to one of them would stop at whichever was
+// declared last when the loop was written, and skip any family declared after it.
+func everyChainFamily() []ChainFamily {
+	set := map[ChainFamily]bool{ChainFamilyUnknown: true}
+	for family := ChainFamily(0); family.String() != fmt.Sprintf("ChainFamily(%d)", int(family)); family++ {
+		set[family] = true
+	}
+	for _, family := range rootChainFamilies {
+		set[family] = true
+	}
+	for family := range chainErrorMappings {
+		set[family] = true
+	}
+	for family := range chainInterfaceErrorMappings {
+		set[family] = true
+	}
+	families := slices.Collect(maps.Keys(set))
+	slices.Sort(families)
+	return families
+}
+
+// A family's own rows decide before its REST chain rows (MAG-5253): ClassifyError reads the
+// family's list, then the rows keyed by its interface, then the generic table. CosmosSDK is the one
+// family with both lists. No reply is known to hold a phrase from each, so each message here joins
+// one of the family's phrases to one of its gateway's. Each phrase alone is read by its own row, so
+// the message reaches both lists, and the family's row must decide.
+func TestAFamilysOwnRowsDecideBeforeItsRESTChainRows(t *testing.T) {
+	var both []ChainFamily
+	for family, byTransport := range chainInterfaceErrorMappings {
+		if _, own := chainErrorMappings[family]; own && len(byTransport[TransportREST]) > 0 {
+			both = append(both, family)
+		}
+	}
+	require.ElementsMatch(t, []ChainFamily{ChainFamilyCosmosSDK}, both,
+		"a family now has its own rows and REST chain rows: add its phrases below")
+
+	type phrase struct {
+		text string
+		want *RouterError
+	}
+	own := []phrase{
+		{"account sequence mismatch, expected 7, got 6", RouterErrorChainInvalidSequence},
+		{"insufficient fees; got: 1uatom required: 2uatom", RouterErrorChainInsufficientFee},
+		{"account not found", RouterErrorChainAccountNotFound},
+	}
+	gateway := []phrase{
+		{"requested block height is bigger then the chain length", RouterErrorChainBlockNotFound},
+		{"height 1 is not available, lowest height is 25280088", RouterErrorChainStatePruned},
+		{"decoding bech32 failed: invalid character not part of charset: 111", RouterErrorUserInvalidParams},
+	}
+	// Two of the gateway's rows are gated on a 500; the others read any status.
+	const status = 500
+	classify := func(message string) *RouterError {
+		return ClassifyError(nil, ChainFamilyCosmosSDK, TransportREST, status, message)
+	}
+	for _, o := range own {
+		require.Same(t, o.want, classify(o.text), "%q alone", o.text)
+	}
+	for _, g := range gateway {
+		require.Same(t, g.want, classify(g.text), "%q alone", g.text)
+		for _, o := range own {
+			for _, message := range []string{o.text + ": " + g.text, g.text + ": " + o.text} {
+				require.Same(t, o.want, classify(message), "%q", message)
+			}
+		}
 	}
 }
 

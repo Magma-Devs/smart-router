@@ -737,6 +737,14 @@ generic rows below, which means by its status. CANTO
 imports ETH1 before the Cosmos SDK specs and EOS imports ETH1, so both are `EVM` and the `EVM` REST
 rows are the gateway's and nodeos's.
 
+**The key is the family and the transport.** The router has no attribute that names a chain's node
+software, so the family stands in for it. Within a family the chains with a REST interface run the
+same software on it, except `EVM`. Its REST rows also read the REST replies of the other EVM chains
+with a REST interface: ETHBEACON and HEDERA, with their testnets. The gateway's rows read EOS's, and
+nodeos's row reads CANTO's. No reply from those chains is known to carry these words. If one turns up,
+the fallback is to scope the `EVM` REST rows by chain id: nodeos's to EOS and EOST, the gateway's to
+CANTO. That costs a list a new chain must be added to.
+
 | chains | matched on | code | retried | at fault |
 | --- | --- | --- | --- | --- |
 | Substrate (sidecar) | body: "larger than the current largest block" | `CHAIN_BLOCK_NOT_FOUND` | yes | no (data-scope) |
