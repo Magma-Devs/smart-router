@@ -27,6 +27,11 @@ const minDigitlessSecretLen = 20
 type secretRedactor struct {
 	values   map[string]struct{}
 	replacer *strings.Replacer
+	// formsWithByte lists, for each byte, the forms the replacer replaces that hold it, so a cut
+	// can tell whether a registered value runs across it (covers).
+	formsWithByte [256][]string
+	// longestForm is the length of the longest form the replacer replaces.
+	longestForm int
 }
 
 var (
@@ -79,13 +84,32 @@ func registerSecrets(values []string, counts func(string) bool) {
 	if !added {
 		return
 	}
-	configuredSecrets.Store(&secretRedactor{values: merged, replacer: newSecretReplacer(merged)})
+	configuredSecrets.Store(newSecretRedactor(merged))
 }
 
-// newSecretReplacer replaces each secret in every form it can take in outgoing text: as given,
+func newSecretRedactor(values map[string]struct{}) *secretRedactor {
+	forms := secretForms(values)
+	redactor := &secretRedactor{values: values}
+	pairs := make([]string, 0, 2*len(forms))
+	for _, f := range forms {
+		pairs = append(pairs, f, RedactedMark)
+		redactor.longestForm = max(redactor.longestForm, len(f))
+		var seen [256]bool
+		for i := 0; i < len(f); i++ {
+			if c := f[i]; !seen[c] {
+				seen[c] = true
+				redactor.formsWithByte[c] = append(redactor.formsWithByte[c], f)
+			}
+		}
+	}
+	redactor.replacer = strings.NewReplacer(pairs...)
+	return redactor
+}
+
+// secretForms lists each secret in every form it can take in outgoing text: as given,
 // percent-encoded (a url, a query), and escaped as inside a JSON string, with and without escaped
-// slashes. Longer forms go first, so a secret that contains another is replaced whole.
-func newSecretReplacer(values map[string]struct{}) *strings.Replacer {
+// slashes. Longer forms go first, so the replacer replaces a secret that contains another whole.
+func secretForms(values map[string]struct{}) []string {
 	forms := map[string]struct{}{}
 	for v := range values {
 		forms[v] = struct{}{}
@@ -107,18 +131,38 @@ func newSecretReplacer(values map[string]struct{}) *strings.Replacer {
 		}
 		return ordered[i] < ordered[j]
 	})
-	pairs := make([]string, 0, 2*len(ordered))
-	for _, f := range ordered {
-		pairs = append(pairs, f, RedactedMark)
-	}
-	return strings.NewReplacer(pairs...)
+	return ordered
 }
 
-// redactConfiguredSecrets replaces every registered secret in s.
-func redactConfiguredSecrets(s string) string {
-	redactor := configuredSecrets.Load()
-	if redactor == nil || s == "" {
+// replace replaces every secret r holds in s. A nil r holds none.
+func (r *secretRedactor) replace(s string) string {
+	if r == nil || s == "" {
 		return s
 	}
-	return redactor.replacer.Replace(s)
+	return r.replacer.Replace(s)
+}
+
+// longest returns the length of the longest form r replaces. A nil r holds none.
+func (r *secretRedactor) longest() int {
+	if r == nil {
+		return 0
+	}
+	return r.longestForm
+}
+
+// covers reports whether a form r replaces occurs in s over index k. A cut just after k, or just
+// before it, would split that occurrence, and neither part's replacement would match it.
+func (r *secretRedactor) covers(s string, k int) bool {
+	if r == nil {
+		return false
+	}
+	c := s[k]
+	for _, f := range r.formsWithByte[c] {
+		for j := 0; j < len(f); j++ {
+			if start := k - j; f[j] == c && start >= 0 && start+len(f) <= len(s) && s[start:start+len(f)] == f {
+				return true
+			}
+		}
+	}
+	return false
 }
