@@ -27,7 +27,7 @@ Cross-validation only does something useful when both pieces are present:
    api-interface)`, each tagged with a `group-label` (vendor / operator / region). Providers
    with no label fold into the implicit `"default"` group.
 2. **A policy (or caller headers) that mandates a quorum.** Either a per-request header
-   (`lava-cross-validation-*`) or a per-method `cross-validation:` policy block. The two
+   (`router-cross-validation-*`) or a per-method `cross-validation:` policy block. The two
    compose as `clamp(caller, floor, cap)`.
 
 ```yaml
@@ -86,7 +86,7 @@ they contain (see [Caveats](#caveats)).
 
 With no policy for a **stateless** method the caller's headers are the only authority, and any
 self-consistent shape is honored — including the degenerate `max-participants: 1` with
-`agreement-threshold: 1`, which returns `lava-cross-validation-status: success` after a
+`agreement-threshold: 1`, which returns `router-cross-validation-status: success` after a
 single response because the requested quorum of one was met. Nothing is compared in that
 case; `…-all-providers` and `…-agreeing-providers` each list the one provider queried, so a
 client that needs real corroboration should read those lists rather than `status` alone.
@@ -161,7 +161,7 @@ here for naming a chain/api and method the router serves.
 ## What the caller sees
 
 A cross-validated response carries headers describing the quorum
-(`lava-cross-validation-status`, `…-agreeing-providers`, `…-disagreeing-providers`,
+(`router-cross-validation-status`, `…-agreeing-providers`, `…-disagreeing-providers`,
 `…-pending-providers`, and on failure `…-failure-reason`, `…-plurality-size` and
 `…-plurality-providers`). The quorum early-exits once the
 threshold is met, so a provider that answers too late is reported as **pending** rather than
@@ -224,16 +224,32 @@ on regardless of `--log-level` — see
   groups leaves it 200 while requests for *that* method are refused with `insufficient-capacity`.
   That is deliberate: gating a whole chain and interface on one method's quorum is the over-coupling
   MAG-3746 was. Alert on the cross-validation failure series for policy capacity, not on readiness.
+- **A cross-validated request goes only to providers the router trusts to hold its answer.**
+  - **Never a blocked provider (MAG-2785).** When selection runs out of providers, an ordinary
+    request ends the failover cascade on the blocked list. A cross-validated one stops before it
+    and fails `insufficient-capacity`: a blocked provider's answer would count as a vote.
+  - **Never a provider known to be below the block it names (MAG-2786).** A node asked for a
+    block it does not have answers as if the block did not exist (`{"result": null}` on EVM, with
+    no error). So two lagging providers used to agree on "not found" and outvote the one that held
+    the block. A request for an explicit height now goes only to providers whose last known block,
+    or one of whose urls' own poll, reaches it. A provider whose block is unknown stays eligible.
+    `latest` and the other tags are not held to a height, and historical reads still use
+    providers behind the tip.
+  - **A block no provider has reached yet fails `insufficient-capacity`**, until one does. A
+    client following the head under cross-validation gets that failure, not a validated `null`,
+    for the next block.
 - **Cost & latency.** N relays per request. Scope policies to the methods that warrant it.
 - **A group smaller than the agreement threshold is an availability risk.** Cross-validation
-  does not retry, hedge or use backups. With `min-groups: 2` and a group of one provider,
+  does not retry or hedge, and a backup joins a request only when it is selected (see
+  `max-participants: all` above): none stands in for a provider that goes quiet. With
+  `min-groups: 2` and a group of one provider,
   that provider going quiet can leave the quorum only group diversity short. When the
   attempt window expires with the agreement count met, and only providers from groups
   smaller than the threshold could still complete a quorum, the request fails
   `diversity-unmet` (or `group-quorum-unmet` in per-group mode) at once, rather than waiting
   out the processing budget. This is the same window that paces hedging: usually
   `--min-relay-timeout`, but longer for a heavy or hanging method. The spec's `timeout_ms` or
-  the caller's `lava-relay-timeout` replaces it where set. A provider in such a group that is
+  the caller's `router-relay-timeout` replaces it where set. A provider in such a group that is
   slower than the window fails the request when the quorum cannot be completed without it,
   even if it would have answered within the budget. While a provider from a group at least
   as large as the threshold could still complete a quorum, on any response, the request
@@ -324,7 +340,7 @@ It ends with a self-check, so a broken stack is caught before you start:
 
 ```
 [Smoke] policy load -> fan-out -> quorum
-    router /lava/health                    200
+    router /router/health                  200
     policies loaded                        policies=7
     distinct groups                        distinctGroups=3
     mandated cross-validation              success
@@ -506,9 +522,10 @@ The split in the reason enum is the client's decision procedure. A **quorum-time
 (`no-agreement`, `insufficient-responses`, `diversity-unmet`, `group-quorum-unmet`) means
 responses came back and did not agree — a retry against a different set may help. A
 **request-time structural** reason (`insufficient-capacity`, `insufficient-groups`) means the
-candidate set could not even be assembled, so retrying this router will not help and the client
-should fall back. The structural case carries no provider lists precisely because no provider
-was queried; `failure-reason` is the whole signal.
+candidate set could not even be assembled, so the client should fall back. Retrying this router
+helps only once the set can be assembled: a blocked provider is re-admitted, or a provider reaches
+the block the request names (see [Caveats](#caveats)). The structural case carries no provider
+lists precisely because no provider was queried; `failure-reason` is the whole signal.
 
 The same split is on the metrics side, so alerts can distinguish them without parsing logs:
 

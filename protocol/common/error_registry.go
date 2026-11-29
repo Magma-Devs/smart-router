@@ -3,20 +3,25 @@ package common
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"regexp"
 	"strings"
+	"sync"
+	"sync/atomic"
+
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
 )
 
 // ---------------------------------------------------------------------------
 // Core types
 // ---------------------------------------------------------------------------
 
-// ErrorCategory — top-level grouping: internal (Lava-introduced) vs external (pass-through)
+// ErrorCategory — top-level grouping: internal (router-introduced) vs external (pass-through)
 type ErrorCategory int
 
 const (
-	CategoryInternal ErrorCategory = iota // Errors introduced by Lava — user would never see these without Lava
+	CategoryInternal ErrorCategory = iota // Errors introduced by the router — user would never see these without it
 	CategoryExternal                      // Pass-through errors — user would get the same error talking to the node directly
 )
 
@@ -209,7 +214,7 @@ func (le *RouterError) IsRateLimited() bool {
 
 type ChainFamily int
 
-// ChainFamilyUnknown is a sentinel returned for chains not registered in chainFamilyMap.
+// ChainFamilyUnknown is a sentinel returned for chains with no chain family (GetChainFamily).
 // Tier-2 lookups against this value intentionally miss so classification falls through
 // to transport-scoped Tier-1 matchers instead of inheriting another family's semantics.
 // Defined explicitly as -1 to avoid colliding with the iota-numbered real families below.
@@ -230,6 +235,34 @@ const (
 	ChainFamilyCardano
 	ChainFamilyTron
 	ChainFamilySui
+	ChainFamilyTezos
+	// Substrate: Polkadot, Kusama, their parachains and other chains built on the Substrate
+	// framework, which answer the same JSON-RPC methods and Sidecar REST routes.
+	ChainFamilySubstrate
+	// One chain each: a root spec with its own node software and no rows yet. Each is its own
+	// family so a row written for one never reaches another chain.
+	ChainFamilyAleo
+	ChainFamilyAlgorand
+	ChainFamilyArweave
+	ChainFamilyAvalancheP
+	ChainFamilyCanton
+	ChainFamilyCasper
+	ChainFamilyConcordium
+	ChainFamilyDecred
+	ChainFamilyFuel
+	ChainFamilyICP
+	ChainFamilyION
+	ChainFamilyIOTA
+	ChainFamilyKaspa
+	ChainFamilyMina
+	ChainFamilyMonero
+	ChainFamilyMoralis
+	ChainFamilyMultiversX
+	ChainFamilyQuai
+	ChainFamilySia
+	ChainFamilyStacks
+	ChainFamilySubsquid
+	ChainFamilyVeChain
 )
 
 func (cf ChainFamily) String() string {
@@ -264,113 +297,201 @@ func (cf ChainFamily) String() string {
 		return "Tron"
 	case ChainFamilySui:
 		return "Sui"
+	case ChainFamilyTezos:
+		return "Tezos"
+	case ChainFamilySubstrate:
+		return "Substrate"
+	case ChainFamilyAleo:
+		return "Aleo"
+	case ChainFamilyAlgorand:
+		return "Algorand"
+	case ChainFamilyArweave:
+		return "Arweave"
+	case ChainFamilyAvalancheP:
+		return "AvalancheP"
+	case ChainFamilyCanton:
+		return "Canton"
+	case ChainFamilyCasper:
+		return "Casper"
+	case ChainFamilyConcordium:
+		return "Concordium"
+	case ChainFamilyDecred:
+		return "Decred"
+	case ChainFamilyFuel:
+		return "Fuel"
+	case ChainFamilyICP:
+		return "ICP"
+	case ChainFamilyION:
+		return "ION"
+	case ChainFamilyIOTA:
+		return "IOTA"
+	case ChainFamilyKaspa:
+		return "Kaspa"
+	case ChainFamilyMina:
+		return "Mina"
+	case ChainFamilyMonero:
+		return "Monero"
+	case ChainFamilyMoralis:
+		return "Moralis"
+	case ChainFamilyMultiversX:
+		return "MultiversX"
+	case ChainFamilyQuai:
+		return "Quai"
+	case ChainFamilySia:
+		return "Sia"
+	case ChainFamilyStacks:
+		return "Stacks"
+	case ChainFamilySubsquid:
+		return "Subsquid"
+	case ChainFamilyVeChain:
+		return "VeChain"
 	default:
 		return fmt.Sprintf("ChainFamily(%d)", int(cf))
 	}
 }
 
-// chainFamilyMap maps chain ID strings (from spec JSON files) to their chain family.
-// Sourced from specs/mainnet-1/specs/ and specs/testnet-2/specs/.
-//
-// INVARIANT: populated at package-init time and never mutated at runtime.
-// Read paths (GetChainFamily, GetChainFamilyOrDefault, ClassifyError) rely on
-// this for lock-free concurrent access. If a future change needs dynamic
-// registration, it must introduce explicit synchronisation — do NOT mutate
-// this map from anywhere other than its literal declaration below.
-var chainFamilyMap = map[string]ChainFamily{
+// rootChainFamilies names the family of each spec that imports nothing, and so has no parent to
+// take one from. Every other spec takes its family from its imports when the router loads its
+// catalog (RegisterChainFamilies): HOD1 and AVALANCHEC import ETH1, so they are EVM; PEP imports
+// DOGE, which imports BTC, so it is Bitcoin. A spec with imports is never listed here, so its family
+// cannot disagree with them: AGR and MOVEMENT once sat here as EVM while importing Cosmos SDK and
+// Aptos, and three hand-kept lists drifted from lava-specs (MAG-3077, Sui mainnet, MAG-5246).
+// TestEveryLavaSpecHasAChainFamily holds lava-specs to both rules.
+var rootChainFamilies = map[string]ChainFamily{
 	// EVM — all jsonrpc chains with EVM execution semantics
-	"ETH1": ChainFamilyEVM, "SEP1": ChainFamilyEVM, "HOL1": ChainFamilyEVM,
-	"ARBITRUM": ChainFamilyEVM, "ARBITRUMN": ChainFamilyEVM, "ARBITRUMS": ChainFamilyEVM,
-	"POLYGON": ChainFamilyEVM, "POLYGONA": ChainFamilyEVM,
-	"BASE": ChainFamilyEVM, "BASES": ChainFamilyEVM,
-	"OPTM": ChainFamilyEVM, "OPTMS": ChainFamilyEVM,
-	"AVAX": ChainFamilyEVM, "AVAXT": ChainFamilyEVM,
-	"AVAXC": ChainFamilyEVM, "AVAXCT": ChainFamilyEVM,
-	"AVAXP": ChainFamilyEVM, "AVAXPT": ChainFamilyEVM,
-	"BSC": ChainFamilyEVM, "BSCT": ChainFamilyEVM,
-	"BLAST": ChainFamilyEVM, "BLASTSP": ChainFamilyEVM,
-	"FTM250": ChainFamilyEVM, "FTM4002": ChainFamilyEVM,
-	"SONIC": ChainFamilyEVM, "SONICT": ChainFamilyEVM,
-	"CELO": ChainFamilyEVM, "ALFAJORES": ChainFamilyEVM,
-	"FUSE": ChainFamilyEVM,
-	"FVM":  ChainFamilyEVM, "FVMT": ChainFamilyEVM,
-	"HEDERA": ChainFamilyEVM, "HEDERAT": ChainFamilyEVM,
-	"HYPERLIQUID": ChainFamilyEVM, "HYPERLIQUIDT": ChainFamilyEVM,
-	"WORLDCHAIN": ChainFamilyEVM, "WORLDCHAINS": ChainFamilyEVM,
-	"AGR": ChainFamilyEVM, "AGRT": ChainFamilyEVM,
-	"BERA": ChainFamilyEVM, "BERAT": ChainFamilyEVM, "BERAT2": ChainFamilyEVM,
-	"CANTO":     ChainFamilyEVM,
-	"KAKAROTT":  ChainFamilyEVM,
-	"SPARK":     ChainFamilyEVM,
-	"ETHBEACON": ChainFamilyEVM,
-	"MOVEMENT":  ChainFamilyEVM, "MOVEMENTT": ChainFamilyEVM,
+	"ETH1": ChainFamilyEVM, "HYPERLIQUID": ChainFamilyEVM, "ETHBEACON": ChainFamilyEVM,
 
 	// Solana
-	"SOLANA": ChainFamilySolana, "SOLANAT": ChainFamilySolana,
+	"SOLANA": ChainFamilySolana,
 
 	// Bitcoin/UTXO
-	"BTC": ChainFamilyBitcoin, "BTCT": ChainFamilyBitcoin,
-	"LTC": ChainFamilyBitcoin, "LTCT": ChainFamilyBitcoin,
-	"DOGE": ChainFamilyBitcoin, "DOGET": ChainFamilyBitcoin,
-	"BCH": ChainFamilyBitcoin, "BCHT": ChainFamilyBitcoin,
+	"BTC": ChainFamilyBitcoin,
 
-	// Cosmos SDK — chains with grpc/rest/tendermintrpc interfaces
-	"COSMOSHUB": ChainFamilyCosmosSDK, "COSMOSHUBT": ChainFamilyCosmosSDK,
-	"LAVA": ChainFamilyCosmosSDK, "LAV1": ChainFamilyCosmosSDK,
-	"AXELAR": ChainFamilyCosmosSDK, "AXELART": ChainFamilyCosmosSDK,
-	"EVMOS": ChainFamilyCosmosSDK, "EVMOST": ChainFamilyCosmosSDK,
-	"OSMOSIS": ChainFamilyCosmosSDK, "OSMOSIST": ChainFamilyCosmosSDK,
-	"JUN1": ChainFamilyCosmosSDK, "JUNT1": ChainFamilyCosmosSDK,
-	"CELESTIA": ChainFamilyCosmosSDK, "CELESTIATA": ChainFamilyCosmosSDK, "CELESTIATM": ChainFamilyCosmosSDK,
-	"STRGZ": ChainFamilyCosmosSDK, "STRGZT": ChainFamilyCosmosSDK,
-	"SECRET": ChainFamilyCosmosSDK, "SECRETP": ChainFamilyCosmosSDK,
-	"IBC":       ChainFamilyCosmosSDK,
-	"COSMOSSDK": ChainFamilyCosmosSDK, "COSMOSSDK50": ChainFamilyCosmosSDK,
-	"COSMOSSDK45DEP": ChainFamilyCosmosSDK, "COSMOSSDKFULL": ChainFamilyCosmosSDK,
-	"COSMOSWASM": ChainFamilyCosmosSDK,
-	"ETHERMINT":  ChainFamilyCosmosSDK,
-	"TENDERMINT": ChainFamilyCosmosSDK,
-	"UNIONT":     ChainFamilyCosmosSDK,
+	// Cosmos SDK — the base specs every Cosmos chain imports
+	"IBC": ChainFamilyCosmosSDK, "TENDERMINT": ChainFamilyCosmosSDK, "ETHERMINT": ChainFamilyCosmosSDK,
+	"COSMOSWASM": ChainFamilyCosmosSDK, "COSMOSSDK45DEP": ChainFamilyCosmosSDK,
 
-	// Starknet
-	"STRK": ChainFamilyStarknet, "STRKS": ChainFamilyStarknet,
+	// Starknet — STRKS imports STRK, so it is Starknet through its import
+	"STRK": ChainFamilyStarknet,
 
 	// Aptos
 	"APT1": ChainFamilyAptos,
 
 	// Sui — shares Move heritage with Aptos but has a distinct JSON-RPC surface
-	// and error taxonomy, so it gets its own family. SUI is mainnet, SUIT testnet,
-	// SUID devnet; sui.json declares all three. Listing only the testnet left
-	// mainnet traffic falling through to ChainFamilyUnknown, which skips every
-	// family-scoped matcher — on the network customers actually run.
-	"SUI": ChainFamilySui, "SUIT": ChainFamilySui, "SUID": ChainFamilySui,
+	// and error taxonomy, so it gets its own family.
+	"SUI": ChainFamilySui,
 
 	// NEAR
-	"NEAR": ChainFamilyNEAR, "NEART": ChainFamilyNEAR,
+	"NEAR": ChainFamilyNEAR,
 
 	// XRP
-	"XRP": ChainFamilyXRP, "XRPT": ChainFamilyXRP,
+	"XRP": ChainFamilyXRP,
 
 	// Stellar
-	"XLM": ChainFamilyStellar, "XLMT": ChainFamilyStellar,
+	"XLM": ChainFamilyStellar,
 
 	// TON
-	"TON": ChainFamilyTON, "TONT": ChainFamilyTON,
+	"TON": ChainFamilyTON,
 
 	// Tron — REST-based with own error format (string enums like CONTRACT_EXE_ERROR)
-	"TRX": ChainFamilyTron, "TRXT": ChainFamilyTron,
+	"TRX": ChainFamilyTron,
 
 	// Cardano
-	"CARDANO": ChainFamilyCardano, "CARDANOT": ChainFamilyCardano,
+	"CARDANO": ChainFamilyCardano,
 
-	// Koii
-	"KOII": ChainFamilySolana, "KOIIT": ChainFamilySolana,
+	// Tezos — REST (Octez RPC)
+	"TEZOS": ChainFamilyTezos,
+
+	// Substrate — relay chains, asset hubs and parachains, each its own spec
+	"POLKADOT": ChainFamilySubstrate, "POLKADOTASSETHUB": ChainFamilySubstrate,
+	"KUSAMA": ChainFamilySubstrate, "KUSAMAASSETHUB": ChainFamilySubstrate,
+	"POLYMESH": ChainFamilySubstrate, "ACA": ChainFamilySubstrate, "AVT": ChainFamilySubstrate,
+	"BITTENSOR": ChainFamilySubstrate, "BSX": ChainFamilySubstrate, "ENJ": ChainFamilySubstrate,
+	"ENJIN": ChainFamilySubstrate, "HYDRATION": ChainFamilySubstrate, "LIT": ChainFamilySubstrate,
+	"TRAC": ChainFamilySubstrate, "XRT": ChainFamilySubstrate,
+
+	// One chain each
+	"ALEO": ChainFamilyAleo, "ALGORAND": ChainFamilyAlgorand, "ARWEAVE": ChainFamilyArweave,
+	"CANTON": ChainFamilyCanton, "CASPER": ChainFamilyCasper, "CONCORDIUM": ChainFamilyConcordium,
+	"DCR": ChainFamilyDecred, "FUELNETWORK": ChainFamilyFuel, "ICP": ChainFamilyICP,
+	"ION": ChainFamilyION, "IOTA": ChainFamilyIOTA, "KASPA": ChainFamilyKaspa,
+	"MINA": ChainFamilyMina, "MORALIS": ChainFamilyMoralis, "MULTIVERSX": ChainFamilyMultiversX,
+	"QUAI": ChainFamilyQuai, "SC": ChainFamilySia, "SQDSUBGRAPH": ChainFamilySubsquid,
+	"STACKS": ChainFamilyStacks, "VECHAIN": ChainFamilyVeChain,
+	// The P-Chain's platform.* API; the EVM C-Chain is AVALANCHEC, which imports ETH1.
+	"AVALANCHEP": ChainFamilyAvalancheP,
+	// monero.json imports nothing and monerod speaks JSON-RPC 2.0: not a Bitcoin Core derivative.
+	"MONERO": ChainFamilyMonero,
+}
+
+// chainFamilies is the family of every chain id the router can classify: rootChainFamilies, plus
+// every spec of each catalog the router has loaded. It is nil until the first catalog loads, and
+// GetChainFamily reads rootChainFamilies until then.
+//
+// Thread safety: readers load the map without a lock on the classification path, so a published
+// map is never written. RegisterChainFamilies builds a new map and swaps it in, and
+// chainFamiliesWriteMu keeps two registrations from losing each other's chains.
+var (
+	chainFamilies        atomic.Pointer[map[string]ChainFamily]
+	chainFamiliesWriteMu sync.Mutex
+)
+
+// RegisterChainFamilies gives every spec in specs its family, so a chain is classified by its
+// family's rows from the moment its spec loads, with no list to update when lava-specs adds one. A
+// spec in rootChainFamilies keeps that family. Any other takes the family of its first import that
+// has one, following the imports' own imports: CANTO imports ETH1 first and is EVM, EVMOS imports
+// COSMOSSDK50 first and is Cosmos SDK. A spec none of whose ancestors has a family is left out and
+// reads as ChainFamilyUnknown, as an unlisted chain always has. The same catalog registered twice
+// changes nothing, so every endpoint registers the catalog it loaded.
+func RegisterChainFamilies(specs map[string]spectypes.Spec) {
+	resolved := make(map[string]ChainFamily, len(specs))
+	for index := range specs {
+		if family, ok := resolveChainFamily(index, specs, map[string]bool{}); ok {
+			resolved[index] = family
+		}
+	}
+
+	chainFamiliesWriteMu.Lock()
+	defer chainFamiliesWriteMu.Unlock()
+	var families map[string]ChainFamily
+	if registered := chainFamilies.Load(); registered != nil {
+		families = maps.Clone(*registered)
+	} else {
+		families = maps.Clone(rootChainFamilies)
+	}
+	maps.Copy(families, resolved)
+	chainFamilies.Store(&families)
+}
+
+// resolveChainFamily is index's family: its rootChainFamilies entry, else the family of the first of
+// its imports that resolves to one. visiting holds the specs being followed, so an import loop, which
+// spec expansion refuses anyway, ends here instead of recursing forever.
+func resolveChainFamily(index string, specs map[string]spectypes.Spec, visiting map[string]bool) (ChainFamily, bool) {
+	if family, ok := rootChainFamilies[index]; ok {
+		return family, true
+	}
+	spec, ok := specs[index]
+	if !ok || visiting[index] {
+		return ChainFamilyUnknown, false
+	}
+	visiting[index] = true
+	defer delete(visiting, index)
+	for _, parent := range spec.Imports {
+		if family, ok := resolveChainFamily(parent, specs, visiting); ok {
+			return family, true
+		}
+	}
+	return ChainFamilyUnknown, false
 }
 
 // GetChainFamily returns the chain family for a given chain ID.
 // Returns ok=false for unknown chains; the caller is responsible for handling that case.
 func GetChainFamily(chainID string) (ChainFamily, bool) {
-	family, ok := chainFamilyMap[chainID]
+	families := rootChainFamilies
+	if registered := chainFamilies.Load(); registered != nil {
+		families = *registered
+	}
+	family, ok := families[chainID]
 	return family, ok
 }
 
@@ -380,7 +501,7 @@ func GetChainFamily(chainID string) (ChainFamily, bool) {
 // unregistered chains — the sentinel ensures Tier-2 lookups miss and classification
 // falls back to transport-scoped Tier-1 matchers instead.
 func GetChainFamilyOrDefault(chainID string) ChainFamily {
-	if family, ok := chainFamilyMap[chainID]; ok {
+	if family, ok := GetChainFamily(chainID); ok {
 		return family
 	}
 	return ChainFamilyUnknown
@@ -442,6 +563,19 @@ func CodeEquals(code int) ErrorMatcher {
 	return codeEqualsMatcher{code: code}
 }
 
+// CodeInRange matches an error code from low to high, both included (e.g., any HTTP 5xx).
+type codeInRangeMatcher struct {
+	low, high int
+}
+
+func (m codeInRangeMatcher) Matches(errorCode int, _ string) bool {
+	return errorCode >= m.low && errorCode <= m.high
+}
+
+func CodeInRange(low, high int) ErrorMatcher {
+	return codeInRangeMatcher{low: low, high: high}
+}
+
 // MessageContains matches a case-insensitive substring in the error message.
 type messageContainsMatcher struct {
 	substring string // pre-lowercased at construction time
@@ -499,34 +633,66 @@ func CodeAndMessage(code int, substring string) ErrorMatcher {
 	return codeAndMessageMatcher{code: code, substring: strings.ToLower(substring)}
 }
 
-// HTTPStatusContains matches an HTTP status code in the error message with non-digit
-// boundary checks. This prevents false positives like "500" matching inside "25001500".
-// Prefer structured status codes (CodeEquals) when the HTTP status is available as an int.
+// HTTPStatusContains matches an HTTP status in an error message where the router wrote it, and
+// nowhere else. A number inside the node's own text is not a status: a Cosmos log's "500uatom" or
+// "channel-429", a sequence number or a height read as one blamed the endpoint or held every
+// provider off (MAG-5324). Prefer structured status codes (CodeEquals) when the HTTP status is
+// available as an int.
+//
+// The status must follow one of httpStatusLeads at the start of the message, and end at a character
+// that is neither a letter nor a digit. A status anywhere else is not read, not even one in
+// parentheses: a node's text can say "(HTTP 503)" as well, and read there it blamed the endpoint as
+// "500uatom" did. The router writes one only in a refused WebSocket upgrade's text ("websocket: bad
+// handshake (HTTP status 503)") and in the reasons it releases a session with ("upstream returned a
+// node error (HTTP 503)"). The reasons reach only UsedProviders.RemoveUsed, which decides the same
+// either way, and the upgrade's text only relay_end's record of a subscription attempt, which keeps
+// a 429 by its "Too Many Requests" and records a refused 5xx as UNKNOWN_ERROR.
 type httpStatusMatcher struct {
 	status string
 }
 
-func (m httpStatusMatcher) Matches(_ int, errorMessage string) bool {
-	target := m.status
-	msg := errorMessage
-	for {
-		idx := strings.Index(msg, target)
-		if idx < 0 {
-			return false
+// httpStatusLeads are what the router writes right before a status at the start of a message,
+// lowercase:
+//   - "http " and "http status ": the prefix the JSON-RPC sender and ExtractNodeErrorDetails put on
+//     the message of a non-2xx reply ("HTTP 503: …"), and routersession.HTTPStatusError's own text
+//     ("HTTP 503 Service Unavailable");
+//   - GRPCGatewayStatusText: grpc-go's status for a gateway's plain HTTP reply;
+//   - StatusCodeError429's and StatusCodeError504's text, which RateLimited puts in front of the
+//     error it types;
+//   - nothing: the status line Go's HTTP client reads, as rpcclient.HTTPError prints it ("503
+//     Service Unavailable: <body>").
+var httpStatusLeads = []string{"http status ", "http ", GRPCGatewayStatusText + ": ", "disallowed status code error (", ""}
+
+// grpcNodeErrorRecordLead opens the JSON the direct gRPC sender keeps as the reply to a node's status
+// (routersession.GRPCNodeErrorResponse), lowercase. The results manager classifies that JSON as the
+// reply's text, since a gRPC node error carries no message of its own. The status message follows
+// it, so the leads above apply after it as they do at the start of the message the sender
+// classifies: a gateway's HTTP 500 is read as a 500 in the record too, not only by the sender.
+const grpcNodeErrorRecordLead = `{"error_message":"`
+
+func (m httpStatusMatcher) Matches(errorCode int, errorMessage string) bool {
+	return m.matchesLowered(errorCode, strings.ToLower(errorMessage))
+}
+
+func (m httpStatusMatcher) matchesLowered(_ int, loweredMessage string) bool {
+	start := strings.TrimPrefix(loweredMessage, grpcNodeErrorRecordLead)
+	for _, lead := range httpStatusLeads {
+		if rest, ok := strings.CutPrefix(start, lead); ok && m.startsWithStatus(rest) {
+			return true
 		}
-		// Check that the character before the match (if any) is not a digit
-		if idx > 0 && msg[idx-1] >= '0' && msg[idx-1] <= '9' {
-			msg = msg[idx+len(target):]
-			continue
-		}
-		// Check that the character after the match (if any) is not a digit
-		end := idx + len(target)
-		if end < len(msg) && msg[end] >= '0' && msg[end] <= '9' {
-			msg = msg[end:]
-			continue
-		}
-		return true
 	}
+	return false
+}
+
+// startsWithStatus reports whether text opens with the status as a whole word: "503", "503:" or
+// "503 Service Unavailable", never "5030" or "500uatom".
+func (m httpStatusMatcher) startsWithStatus(text string) bool {
+	rest, ok := strings.CutPrefix(text, m.status)
+	if !ok || rest == "" {
+		return ok
+	}
+	c := rest[0]
+	return !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z')
 }
 
 func HTTPStatusContains(status int) ErrorMatcher {
@@ -547,6 +713,47 @@ func (m grpcCodeMatcher) Matches(errorCode int, _ string) bool {
 
 func GRPCCodeEquals(code uint32) ErrorMatcher {
 	return grpcCodeMatcher{code: code}
+}
+
+// GRPCGatewayStatusText is the text grpc-go writes into a status it made up itself, for a reply that
+// was not gRPC at all: a gateway's plain HTTP error in front of the node (grpc-go
+// internal/transport/http2_client.go, the branch for a non-gRPC reply). The code of such a status is
+// grpc-go's reading of the HTTP status (a 400 becomes INTERNAL), not one the node sent. Lowercase.
+const GRPCGatewayStatusText = "unexpected http status code received from server"
+
+// GRPCRequestDecodeTexts are the texts a node's gRPC server writes into the INTERNAL it answers when
+// it cannot decode the request message:
+//   - grpc-go: "grpc: error unmarshalling request" up to v1.82 (server.go), and "grpc: failed to
+//     unmarshal the received message" from v1.82 on (rpc_util.go, recv).
+//   - tonic, the Rust server Sui and Concordium nodes run: prost's decode error, "failed to decode
+//     Protobuf message: <reason>". Read from a Sui fullnode and a Concordium node on 19 Nov 2026,
+//     for a cut-off field ("buffer underflow") and a wire type that does not exist ("invalid wire
+//     type value: 7").
+//
+// The router's own gRPC client never decodes a reply (it carries the wire bytes), so on the direct
+// relay path each text is the node's server refusing the request's bytes. Lowercase.
+var GRPCRequestDecodeTexts = []string{
+	"grpc: error unmarshalling request",
+	"grpc: failed to unmarshal the received message",
+	"failed to decode protobuf message",
+}
+
+// GRPCNodeCodeEquals matches a gRPC status code the node sent: GRPCCodeEquals, except for a status
+// grpc-go made up from a gateway's HTTP reply (GRPCGatewayStatusText). No node answered that reply.
+type grpcNodeCodeMatcher struct {
+	code uint32
+}
+
+func (m grpcNodeCodeMatcher) Matches(errorCode int, errorMessage string) bool {
+	return m.matchesLowered(errorCode, strings.ToLower(errorMessage))
+}
+
+func (m grpcNodeCodeMatcher) matchesLowered(errorCode int, loweredMessage string) bool {
+	return grpcCodeMatcher(m).Matches(errorCode, "") && !strings.Contains(loweredMessage, GRPCGatewayStatusText)
+}
+
+func GRPCNodeCodeEquals(code uint32) ErrorMatcher {
+	return grpcNodeCodeMatcher{code: code}
 }
 
 // ---------------------------------------------------------------------------
@@ -626,6 +833,14 @@ func registerError(le *RouterError) *RouterError {
 	errorRegistry[le.Code] = le
 	errorRegistryName[le.Name] = le
 	return le
+}
+
+// RouterErrorByName is the registry's error of that name ("NODE_RATE_LIMITED"), which a spec row's
+// `error` names (PRD §2.2; MAG-5597). ok is false for a name the registry does not have. Lock-free:
+// the registry is read-only after package init (see the INVARIANT above).
+func RouterErrorByName(name string) (*RouterError, bool) {
+	routerError, ok := errorRegistryName[name]
+	return routerError, ok
 }
 
 // RouterWrappedError wraps a RouterError with context, supporting errors.Is matching.

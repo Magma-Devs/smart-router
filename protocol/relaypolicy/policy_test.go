@@ -118,6 +118,9 @@ func TestDecide_ErrorTolerance(t *testing.T) {
 		expectedAction  relaycore.Action
 		expectedReason  string
 	}{
+		// The rows use a limit of 3, the shipped default: three errors still retry,
+		// so with three primaries the fourth attempt can reach a backup. The fourth
+		// error stops the request.
 		{
 			name:            "under limit retries",
 			relayRetryLimit: 3,
@@ -127,15 +130,15 @@ func TestDecide_ErrorTolerance(t *testing.T) {
 		},
 		{
 			name:            "over limit stops",
-			relayRetryLimit: 2,
-			nodeErrors:      3,
+			relayRetryLimit: 3,
+			nodeErrors:      4,
 			expectedAction:  relaycore.ActionStop,
 			expectedReason:  "ErrorToleranceExceeded",
 		},
 		{
 			name:            "at exact limit retries",
-			relayRetryLimit: 2,
-			nodeErrors:      2,
+			relayRetryLimit: 3,
+			nodeErrors:      3,
 			expectedAction:  relaycore.ActionRetry,
 			expectedReason:  "Default",
 		},
@@ -533,4 +536,19 @@ func TestDecide_GraphQLWriteHasNoRateLimitCarveOut(t *testing.T) {
 	})
 	require.Equal(t, relaycore.ActionRetry, nonGraphQLWrite.Action,
 		"every other interface keeps the carve-out until MAG-5061 decides whether to remove it there too")
+}
+
+// A Sui gRPC write has no rate-limit carve-out either (MAG-5186, decided 18 Nov): the chain's rows
+// file every RESOURCE_EXHAUSTED on a send as a throttle the client retries after, and the router
+// does not send the write again, however every copy was refused.
+func TestDecide_ChainListWriteHasNoRateLimitCarveOut(t *testing.T) {
+	policy := NewPolicy(PolicyConfig{MaxRetries: 10, RelayRetryLimit: 5, SendRelayAttempts: 3})
+	for name, summary := range map[string]relaycore.ResultsSummary{
+		"every copy a node's throttle": {NodeErrors: 2, OnlyRateLimited: true},
+		"every copy a transport 429":   {ProtocolErrors: 2, OnlyRateLimited: true},
+	} {
+		decision := policy.Decide(relaycore.DecisionInput{Selection: relaycore.Stateful, AttemptNumber: 1, IsChainListWrite: true, Summary: summary})
+		require.Equal(t, relaycore.ActionStop, decision.Action, name)
+		require.Equal(t, "Stateful", decision.Reason, name)
+	}
 }

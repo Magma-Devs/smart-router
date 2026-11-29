@@ -117,7 +117,7 @@ curl -s http://localhost:7779/metrics | grep smartrouter_cache_success_total
 
 Both compose caches start empty, so a secondary hit needs the secondary seeded
 by another writer. The bare-metal two-zone lane
-(`scripts/pre_setups/init_smartrouter_eth_secondary_cache.sh`) does exactly
+(`scripts/pre_setups/cache/init_smartrouter_eth_secondary_cache.sh`) does exactly
 that: a second "internal-zone" router warms the shared cache, and the
 "external-zone" router demonstrates secondary-hit → primary-backfill →
 primary-hit end to end (`RUN_DEMO=1` runs and checks the flow).
@@ -162,7 +162,7 @@ unhealthy the router re-probes every `--relays-health-unhealthy-interval`
 
 ### `smartrouter_eth.yml` — Ethereum (default)
 
-2 upstreams (PublicNode + Tenderly), each HTTP + WS. No Lava endpoints.
+2 upstreams (PublicNode + Tenderly), each HTTP + WS.
 
 ### `smartrouter_eth_cached.yml` — Ethereum with cache
 
@@ -176,7 +176,7 @@ each on port `3360` and HTTP-only. The compose command passes
 `--skip-websocket-verification`, which only matters for ws(s) urls: since MAG-3950 an
 HTTP-only provider serves without subscriptions whatever the flag says, and on a chain
 that subscribes (Solana) it publishes `service=websocket`, `check=missing-url`. Upstreams are PublicNode and each
-chain's official/community endpoint; no Lava endpoints.
+chain's official/community endpoint.
 
 ### `smartrouter_cosmos.yml` — Cosmos Hub (REST + gRPC + Tendermint RPC)
 

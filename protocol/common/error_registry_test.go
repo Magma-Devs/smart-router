@@ -344,7 +344,7 @@ func TestClassifyError_ChainExecutionMatchers(t *testing.T) {
 	})
 
 	t.Run("account not found (Cosmos Tier-2)", func(t *testing.T) {
-		result := ClassifyError(nil, ChainFamilyCosmosSDK, TransportJsonRPC, 0, "account not found: lava1abc")
+		result := ClassifyError(nil, ChainFamilyCosmosSDK, TransportJsonRPC, 0, "account not found: cosmos1abc")
 		assert.Equal(t, RouterErrorChainAccountNotFound, result)
 	})
 
@@ -427,7 +427,7 @@ func TestClassifyError_ChainMatchers(t *testing.T) {
 		expected *RouterError
 	}{
 		{"account sequence mismatch", "account sequence mismatch, expected 7, got 5", RouterErrorChainInvalidSequence},
-		{"insufficient fees (plural)", "insufficient fees; got: 100ulava required: 200ulava", RouterErrorChainInsufficientFee},
+		{"insufficient fees (plural)", "insufficient fees; got: 100uatom required: 200uatom", RouterErrorChainInsufficientFee},
 		{"insufficient fee (singular)", "insufficient fee for tx", RouterErrorChainInsufficientFee},
 	}
 	for _, tt := range cosmosCases {
@@ -639,6 +639,13 @@ func TestIsNonRetryableNodeErrorWithContext_JSONRPCBodyCode(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestChainFamily_GetByChainID(t *testing.T) {
+	// The child chains below take their family from their imports, which the router learns when it
+	// loads the catalog.
+	RegisterChainFamilies(specsImporting(map[string][]string{
+		"ARBITRUM": {"ETH1"}, "SOLANAT": {"SOLANA"}, "BTCT": {"BTC"}, "NEART": {"NEAR"},
+		"COSMOSSDK": {"IBC", "TENDERMINT"}, "COSMOSSDK50": {"COSMOSSDK"},
+		"COSMOSHUB": {"COSMOSSDK50", "COSMOSWASM"}, "EVMOS": {"COSMOSSDK50", "ETHERMINT", "ETH1"},
+	}))
 	tests := []struct {
 		chainID  string
 		expected ChainFamily
@@ -714,6 +721,33 @@ func TestMatcher_HTTPStatusContains(t *testing.T) {
 	assert.False(t, m500.Matches(0, "error code 5001"), "should not match 500 with trailing digit")
 	assert.False(t, m500.Matches(0, "tx 1500 confirmed"), "should not match 500 with leading digit")
 	assert.False(t, m500.Matches(0, "slot 15003 was skipped"), "should not match 500 embedded in 15003")
+
+	// MAG-5324: a number in the node's own text is not a status, whatever bounds it.
+	assert.False(t, m500.Matches(0, "spendable balance 100uatom is smaller than 500uatom: insufficient funds"), "a letter after it")
+	assert.False(t, m500.Matches(0, "invalid address 0x500"), "a letter before it")
+	assert.False(t, m500.Matches(0, "tx 500 failed"), "a word around it")
+	assert.False(t, m500.Matches(0, "500uatom is not enough"), "a letter after it, at the start")
+	assert.False(t, m.Matches(0, "port transfer, channel-429: channel not found"), "a hyphen before it")
+	assert.False(t, m.Matches(0, "failed to load state at height 429"), "at the end of the text")
+	assert.False(t, m.Matches(0, "upstream answered HTTP 429"), "HTTP inside the node's text")
+	assert.False(t, HTTPStatusContains(502).Matches(0, "osmo1qq502pkxyz"), "inside a bech32 address")
+
+	// Where the router writes a status.
+	assert.True(t, m.Matches(0, "HTTP 429: Too Many Requests"), "the JSON-RPC sender's prefix")
+	assert.True(t, m.Matches(0, "HTTP 429 Too Many Requests"), "routersession.HTTPStatusError")
+	assert.True(t, m.Matches(0, "HTTP 429"), "the REST fallback message")
+	assert.True(t, m.Matches(0, "429 Too Many Requests: {\"error\":\"slow down\"}"), "rpcclient.HTTPError's status line")
+	assert.True(t, m.Matches(0, "Disallowed status code error (429): websocket: bad handshake"), "StatusCodeError429")
+	// A status inside the text is not read, not even in parentheses: a node can write "(HTTP 500)" too.
+	assert.False(t, m.Matches(0, "websocket: bad handshake (HTTP status 429)"), "in parentheses, inside the text")
+	assert.False(t, m500.Matches(0, "upstream returned a node error (HTTP 500)"), "in parentheses, at the end")
+	assert.False(t, m500.Matches(0, "failed to execute message; message index: 0: dependency check failed (HTTP 500)"), "in parentheses, in a node's log")
+	assert.True(t, m500.Matches(0, "unexpected HTTP status code received from server: 500 (Internal Server Error)"), "grpc-go's gateway status")
+	assert.True(t, m500.Matches(0, `{"error_message":"unexpected HTTP status code received from server: 500 (Internal Server Error)","error_code":2}`),
+		"grpc-go's gateway status in the router's record of a gRPC node error")
+	assert.False(t, m500.Matches(0, `{"error_message":"spendable balance 100uatom is smaller than 500uatom","error_code":2}`),
+		"a node's own text in the router's record of a gRPC node error")
+	assert.False(t, m.Matches(0, "HTTP 4290: x"), "a longer number")
 }
 
 func TestMatcher_GRPCCodeEquals(t *testing.T) {
@@ -767,7 +801,7 @@ func TestDetectConnectionError_NeverProducesUnknown(t *testing.T) {
 		{"string: context deadline exceeded", fmt.Errorf("http request failed: context deadline exceeded: Context deadline exceeded")},
 		{"string: context canceled", fmt.Errorf("operation failed: context canceled")},
 		{"net.Error timeout", &timeoutNetError{}},
-		{"http2 GOAWAY PROTOCOL_ERROR", fmt.Errorf(`http request failed: Post "https://base.lava.build:443/": http2: server sent GOAWAY and closed the connection; LastStreamID=1857, ErrCode=PROTOCOL_ERROR, debug=""`)},
+		{"http2 GOAWAY PROTOCOL_ERROR", fmt.Errorf(`http request failed: Post "https://base.example.com:443/": http2: server sent GOAWAY and closed the connection; LastStreamID=1857, ErrCode=PROTOCOL_ERROR, debug=""`)},
 		{"http2 GOAWAY INTERNAL_ERROR", fmt.Errorf(`http2: server sent GOAWAY and closed the connection; ErrCode=INTERNAL_ERROR, debug=""`)},
 		{"http2 RST_STREAM INTERNAL_ERROR", fmt.Errorf(`failed reading response: stream error: stream ID 77; INTERNAL_ERROR; received from peer`)},
 		{"503 envoy connection refused", fmt.Errorf(`503 Service Unavailable: {"error":{"code":503,"message":"upstream connect error or disconnect/reset before headers. retried and the latest reset reason: remote connection failure, transport failure reason: delayed connect error: Connection refused","status":"UNAVAILABLE"}}`)},
@@ -895,8 +929,79 @@ func TestClassifyError_TransportScoping(t *testing.T) {
 	assert.NotEqual(t, RouterErrorNodeAborted, ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, 10, ""),
 		"JSON-RPC 10 is not a gRPC status")
 
-	// DATA_LOSS (15) stays unregistered: no node we route to sends it.
-	assert.Equal(t, RouterErrorUnknown, ClassifyError(nil, ChainFamilyCosmosSDK, TransportGRPC, 15, ""))
+	// MAG-3564: the rulebook's other provider faults, 13, 15, and 1 and 4 sent by the node, count
+	// against the endpoint as 14 does.
+	for code, want := range map[int]*RouterError{
+		13: RouterErrorNodeInternalError,
+		15: RouterErrorNodeInternalError,
+		4:  RouterErrorNodeGatewayTimeout,
+		1:  RouterErrorNodeServerError,
+	} {
+		result = ClassifyError(nil, ChainFamilyCosmosSDK, TransportGRPC, code, "node said so")
+		assert.Equal(t, want, result, "gRPC %d", code)
+		assert.True(t, result.EndpointAtFault(), "gRPC %d must count toward --bench-after", code)
+		assert.NotEqual(t, want, ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, code, "node said so"),
+			"JSON-RPC %d is not a gRPC status", code)
+	}
+}
+
+// MAG-3564: grpc-go makes up INTERNAL for a gateway's plain HTTP 400. No node answered it, so the
+// INTERNAL row must not blame the node for it (rulebook decision D12 reads it by the HTTP status).
+func TestClassifyError_GRPCGatewayStatusIsNotTheNodes(t *testing.T) {
+	gateway400 := `unexpected HTTP status code received from server: 400 (Bad Request); transport: received unexpected content-type "text/html"`
+	result := ClassifyError(nil, ChainFamilyCosmosSDK, TransportGRPC, 13, gateway400)
+	assert.Equal(t, RouterErrorUnknown, result)
+	assert.False(t, result.EndpointAtFault())
+
+	assert.True(t, GRPCNodeCodeEquals(13).Matches(13, "stream terminated by RST_STREAM with error code: INTERNAL_ERROR"),
+		"a node that resets the stream did answer")
+	assert.False(t, GRPCNodeCodeEquals(13).Matches(13, "Unexpected HTTP Status Code Received From Server: 400 (Bad Request)"),
+		"the gateway text is matched case-insensitively")
+	assert.False(t, GRPCNodeCodeEquals(13).Matches(14, "internal"), "a different code is not 13")
+}
+
+// MAG-3564: INTERNAL is also a gRPC server's answer to a request message it cannot decode. That
+// answer is about the request's bytes, which every provider refuses the same way: the caller's,
+// not retried and not counted. Any other INTERNAL stays the node's.
+func TestClassifyError_GRPCRequestTheNodeCannotDecodeIsTheCallers(t *testing.T) {
+	for _, message := range []string{
+		"grpc: error unmarshalling request: unexpected EOF",                                            // grpc-go up to v1.82
+		"grpc: failed to unmarshal the received message: proto: cannot parse invalid wire-format data", // grpc-go from v1.82
+		"GRPC: Failed To Unmarshal The Received Message: string field contains invalid UTF-8",          // matched case-insensitively
+		"failed to decode Protobuf message: buffer underflow",                                          // tonic, a Sui fullnode
+		"failed to decode Protobuf message: invalid wire type value: 7",                                // tonic, a Sui fullnode
+	} {
+		result := ClassifyError(nil, ChainFamilyCosmosSDK, TransportGRPC, 13, message)
+		assert.Equal(t, RouterErrorUserInvalidRequest, result, message)
+		assert.False(t, result.EndpointAtFault(), "%q must not count toward --bench-after", message)
+		assert.False(t, result.Retryable, "%q: every provider refuses the same bytes", message)
+	}
+
+	assert.Equal(t, RouterErrorNodeInternalError, ClassifyError(nil, ChainFamilyCosmosSDK, TransportGRPC, 13, "failed to load the latest block"),
+		"any other INTERNAL is still the node's")
+	assert.NotEqual(t, RouterErrorUserInvalidRequest, ClassifyError(nil, ChainFamilyCosmosSDK, TransportGRPC, 14, "grpc: failed to unmarshal the received message"),
+		"only an INTERNAL carries the decode text")
+}
+
+// MAG-3564: the provider-fault rows are the last gRPC rows, so every text row that decided one of
+// these statuses before still decides it. Only a reply that ended UNKNOWN_ERROR changes.
+func TestClassifyError_GRPCProviderFaultRowsComeAfterTheTextRows(t *testing.T) {
+	for _, tc := range []struct {
+		code    int
+		message string
+		want    *RouterError
+	}{
+		{13, "rate limit exceeded", RouterErrorNodeRateLimited},
+		{4, "too many requests", RouterErrorNodeRateLimited},
+		{13, "method not implemented", RouterErrorNodeUnimplemented},
+		{15, "service not found", RouterErrorNodeUnimplemented},
+		// A status the router wrote (MAG-5324); one inside the node's own text decides nothing.
+		{13, "HTTP 401: upstream answered", RouterErrorNodeUnauthorized},
+		{1, "HTTP 500: upstream answered", RouterErrorNodeInternalError},
+	} {
+		assert.Equal(t, tc.want, ClassifyError(nil, ChainFamilyUnknown, TransportGRPC, tc.code, tc.message),
+			"gRPC %d %q", tc.code, tc.message)
+	}
 }
 
 func TestClassifyError_ChainSpecificMappings(t *testing.T) {
@@ -921,6 +1026,26 @@ func TestClassifyError_ChainSpecificMappings(t *testing.T) {
 		{"Bitcoin verify rejected -26", ChainFamilyBitcoin, -26, "", RouterErrorChainBitcoinVerifyRejected},
 		{"Bitcoin already in chain -27", ChainFamilyBitcoin, -27, "", RouterErrorChainBitcoinAlreadyInChain},
 		{"Bitcoin wallet insufficient funds -6", ChainFamilyBitcoin, -6, "", RouterErrorChainBitcoinWalletInsufficientFunds},
+		// Bitcoin -8 and -5 (MAG-4448), with bitcoind's own messages (src/rpc/blockchain.cpp,
+		// rawtransaction.cpp, mempool.cpp). A height above this node's tip is the behind row.
+		{"Bitcoin -8 getblockhash past this node's tip", ChainFamilyBitcoin, -8, "Block height out of range", RouterErrorChainBlockNotFound},
+		{"Bitcoin -8 hash_or_height past this node's tip", ChainFamilyBitcoin, -8, "Target block height 900000 after current tip 870000", RouterErrorChainBlockNotFound},
+		{"Bitcoin -8 a parameter", ChainFamilyBitcoin, -8, "Invalid parameter, vout cannot be negative", RouterErrorChainBitcoinInvalidParameter},
+		{"Bitcoin -8 an index this node lacks", ChainFamilyBitcoin, -8, "Querying specific block heights requires coinstatsindex", RouterErrorChainBitcoinInvalidParameter},
+		{"Bitcoin -8 with no message", ChainFamilyBitcoin, -8, "", RouterErrorChainBitcoinInvalidParameter},
+		{"Bitcoin -8 block not found (Zebra)", ChainFamilyBitcoin, -8, "Block not found", RouterErrorChainBlockNotFound},
+		{"Bitcoin -5 no txindex", ChainFamilyBitcoin, -5, "No such mempool transaction. Use -txindex or provide a block hash to enable blockchain transaction queries. Use gettransaction for wallet transactions.", RouterErrorNodeDataNotHeld},
+		{"Bitcoin -5 txindex still building", ChainFamilyBitcoin, -5, "No such mempool transaction. Blockchain transactions are still in the process of being indexed. Use gettransaction for wallet transactions.", RouterErrorNodeDataNotHeld},
+		{"Bitcoin -5 block not found", ChainFamilyBitcoin, -5, "Block not found", RouterErrorChainBlockNotFound},
+		{"Bitcoin -5 block hash not found", ChainFamilyBitcoin, -5, "Block hash not found", RouterErrorChainBlockNotFound},
+		{"Bitcoin -5 transaction not found", ChainFamilyBitcoin, -5, "No such mempool or blockchain transaction. Use gettransaction for wallet transactions.", RouterErrorChainTxNotFound},
+		{"Bitcoin -5 not in mempool", ChainFamilyBitcoin, -5, "Transaction not in mempool", RouterErrorChainTxNotFound},
+		{"Bitcoin -5 transaction not found (Zebra)", ChainFamilyBitcoin, -5, "Transaction not found in mempool or best chain", RouterErrorChainTxNotFound},
+		{"Bitcoin -5 invalid address stays the caller's", ChainFamilyBitcoin, -5, "Invalid address", RouterErrorUserInvalidAddress},
+		{"Bitcoin -5 a key or descriptor", ChainFamilyBitcoin, -5, "Unknown filtertype", RouterErrorChainBitcoinInvalidAddressOrKey},
+		{"Bitcoin -5 with no message", ChainFamilyBitcoin, -5, "", RouterErrorChainBitcoinInvalidAddressOrKey},
+		// The rows are Bitcoin's: on another family -8 and -5 stay unread.
+		{"EVM -8 is not a Bitcoin row", ChainFamilyEVM, -8, "Block height out of range", RouterErrorUnknown},
 		// Starknet Tier 2
 		{"Starknet failed to receive tx", ChainFamilyStarknet, 1, "", RouterErrorChainStarknetFailedToReceiveTx},
 		{"Starknet contract not found", ChainFamilyStarknet, 20, "", RouterErrorChainStarknetContractNotFound},
@@ -1263,11 +1388,13 @@ func checkShadow(t *testing.T, i, j int, a, b errorMapping) {
 // TestSuiNetworksAllMapToSuiFamily guards the gap this test was added for: sui.json declares
 // SUI (mainnet), SUIT (testnet) and SUID (devnet), but only the testnet was registered, so
 // mainnet and devnet traffic fell through to ChainFamilyUnknown and skipped every family-scoped
-// matcher — on the network customers actually run.
+// matcher — on the network customers actually run. SUIT and SUID import SUI, and now take its
+// family from that.
 func TestSuiNetworksAllMapToSuiFamily(t *testing.T) {
+	RegisterChainFamilies(specsImporting(map[string][]string{"SUI": nil, "SUIT": {"SUI"}, "SUID": {"SUI"}}))
 	for _, chainID := range []string{"SUI", "SUIT", "SUID"} {
 		family, registered := GetChainFamily(chainID)
-		require.True(t, registered, "chain %s is not registered in chainFamilyMap", chainID)
+		require.True(t, registered, "chain %s has no chain family", chainID)
 		require.Equal(t, ChainFamilySui, family, "chain %s should map to the Sui family", chainID)
 	}
 }
@@ -1419,5 +1546,111 @@ func TestXRPLRowsWinOverARealHTTPStatus(t *testing.T) {
 	} {
 		msg := fmt.Sprintf("HTTP %d: %s: detail", tc.status, tc.name)
 		require.Equal(t, tc.want.Name, ClassifyError(nil, ChainFamilyXRP, TransportJsonRPC, tc.status, msg).Name, msg)
+	}
+}
+
+// --- Tron rows (ChainFamilyTron in error_classifier.go) ---
+
+// TestTronServletErrorRows pins MAG-5449: the rate limiter's own exception is capacity, held off
+// but not scored. Every other servlet-error message is read by its exception class (see
+// TestTronServletErrorClassRows); a text that is not a servlet error stays UNKNOWN_ERROR.
+func TestTronServletErrorRows(t *testing.T) {
+	rateLimited := ClassifyError(nil, ChainFamilyTron, TransportREST, 200,
+		"class java.lang.IllegalAccessException : lack of computing resources")
+	require.Equal(t, RouterErrorNodeRateLimited.Name, rateLimited.Name)
+
+	retry := ClassifyNodeErrorForRetry(ChainFamilyTron, TransportREST, 200,
+		"class java.lang.IllegalAccessException : lack of computing resources")
+	require.True(t, retry.IsRateLimited, "held off, not scored")
+
+	require.Equal(t, RouterErrorUnknown.Name, ClassifyError(nil, ChainFamilyTron, TransportREST, 200, "... This block does not exist").Name)
+}
+
+// TestTronServletErrorClassRows pins MAG-5449's verdicts by exception class. java-tron writes the
+// class first ("class <name> : <message>", services/http/Util.java printErrorMsg), so the rows read
+// the class token at the start and never the message after it. A class that is the request's own
+// mistake ends at the first node and blames none; a contract that fails validation is the chain's
+// answer; any other servlet error is retried on another provider and blames none.
+func TestTronServletErrorClassRows(t *testing.T) {
+	for _, tc := range []struct {
+		message string
+		want    *RouterError
+	}{
+		{"class org.tron.core.services.http.JsonFormat$ParseException : 1:12: Expected identifier. Found '}'", RouterErrorUserParseError},
+		{"class org.tron.json.JSONException : Unexpected character ('}' (code 125))", RouterErrorUserParseError},
+		{"class com.alibaba.fastjson.JSONException : syntax error, pos 1, line 1, column 2", RouterErrorUserParseError},
+		{"class com.google.protobuf.InvalidProtocolBufferException : While parsing a protocol message, the input ended unexpectedly in the middle of a field.", RouterErrorUserInvalidParams},
+		{`class java.lang.NumberFormatException : For input string: "abc"`, RouterErrorUserInvalidParams},
+		{"class org.bouncycastle.util.encoders.DecoderException : exception decoding Hex string: invalid characters encountered in Hex string", RouterErrorUserInvalidParams},
+		{"class java.security.InvalidParameterException : owner_address isn't set.", RouterErrorUserInvalidParams},
+		{"class java.lang.IllegalArgumentException : events is deprecated", RouterErrorUserInvalidParams},
+		{"class org.tron.core.exception.ContractValidateException : Validate TransferContract error, balance is not sufficient.", RouterErrorChainTxRejected},
+		// GetBlockServlet's own two sentences, written without a class (Wallet.getBlock). A negative
+		// block number is the request's mistake. The hash sentence is also what a node behind the
+		// others answers for a new block's hash, so it is asked of another provider.
+		{"num must be non-positive number.", RouterErrorUserInvalidParams},
+		{"id must be legal block hash.", RouterErrorNodeUnrecognizedError},
+		{"class java.lang.NullPointerException : null", RouterErrorNodeUnrecognizedError},
+		{"class org.tron.core.exception.StoreException : leveldb closed", RouterErrorNodeUnrecognizedError},
+	} {
+		for _, message := range []string{tc.message, "HTTP 200: " + tc.message} {
+			got := ClassifyError(nil, ChainFamilyTron, TransportREST, 200, message)
+			require.Equal(t, tc.want.Name, got.Name, message)
+			require.False(t, got.EndpointAtFault(), "no servlet error blames the endpoint: %s", message)
+			require.False(t, got.IsRateLimited(), message)
+		}
+	}
+	require.False(t, RouterErrorUserParseError.Retryable, "the request's own mistake ends at the first node")
+	require.False(t, RouterErrorUserInvalidParams.Retryable)
+	require.True(t, RouterErrorNodeUnrecognizedError.Retryable, "another provider is asked")
+}
+
+// The class is read where java-tron writes it, first. The message after it is the request's text
+// as often as not, and decides nothing: not another class named in it, and not the words the
+// generic rows read.
+func TestTronServletErrorClassRowsReadTheClassToken(t *testing.T) {
+	for _, message := range []string{
+		"class java.lang.NullPointerException : class java.lang.NumberFormatException : x",
+		"class java.lang.NullPointerException : rate limit exceeded",
+		"class java.lang.NullPointerException : method not allowed",
+		"class java.lang.NullPointerException : Too many requests",
+	} {
+		got := ClassifyError(nil, ChainFamilyTron, TransportREST, 200, message)
+		require.Equal(t, RouterErrorNodeUnrecognizedError.Name, got.Name, message)
+		require.False(t, got.IsRateLimited(), message)
+	}
+	require.Equal(t, RouterErrorUnknown.Name,
+		ClassifyError(nil, ChainFamilyTron, TransportREST, 200, `{"x":"class java.lang.NumberFormatException : y"}`).Name,
+		"a class quoted inside other text is not a servlet error")
+	require.Equal(t, RouterErrorUnknown.Name,
+		ClassifyError(nil, ChainFamilyTron, TransportREST, 200, "the id must be legal block hash. or not").Name,
+		"GetBlockServlet's sentences are matched whole")
+}
+
+// TestTronRateLimitRowIsTheRateLimitersWholeMessage: the rate limiter writes one message, and only
+// that message is a rate limit. Another exception's message that holds the same words is not.
+func TestTronRateLimitRowIsTheRateLimitersWholeMessage(t *testing.T) {
+	for _, msg := range []string{
+		"class java.lang.IllegalAccessException : lack of computing resources",
+		"HTTP 200: class java.lang.IllegalAccessException : lack of computing resources",
+	} {
+		require.Equal(t, RouterErrorNodeRateLimited.Name, ClassifyError(nil, ChainFamilyTron, TransportREST, 200, msg).Name, msg)
+	}
+	for _, msg := range []string{
+		"class java.lang.IllegalStateException : lack of computing resources",
+		"class java.lang.Exception : not a lack of computing resources",
+		"class java.lang.IllegalAccessException : lack of computing resources for this one",
+	} {
+		require.Equal(t, RouterErrorNodeUnrecognizedError.Name, ClassifyError(nil, ChainFamilyTron, TransportREST, 200, msg).Name, msg)
+		require.False(t, ClassifyNodeErrorForRetry(ChainFamilyTron, TransportREST, 200, msg).IsRateLimited, msg)
+	}
+}
+
+// The Tron row is Tier-2: another family's node error that happens to contain the same words is
+// not classified by it.
+func TestTronRowsAreTronOnly(t *testing.T) {
+	for _, family := range []ChainFamily{ChainFamilyEVM, ChainFamilyCosmosSDK, ChainFamilyUnknown} {
+		require.NotEqual(t, RouterErrorNodeRateLimited.Name,
+			ClassifyError(nil, family, TransportREST, 200, "lack of computing resources").Name, family.String())
 	}
 }
