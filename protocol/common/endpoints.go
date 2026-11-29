@@ -36,9 +36,10 @@ const (
 	// R-L). On GraphQL (MAG-5122): "accepted" on the chain's success row (Sui: effects with SUCCESS
 	// or FAILURE) or "unknown"; "rejected" and "not_sent" there need the chain's refusal rows
 	// (MAG-4909, MAG-5121). On JSON-RPC and Tendermint RPC (MAG-5232): "unknown" when a copy may
-	// have run, "rejected" when every copy was refused by status (401, 402, 403, 429), and
-	// "not_sent" when no byte of it left the router. A node's 2xx reply carries none, until the
-	// chain's write rows ship. Absent on a read and on a REST write (MAG-5256).
+	// have run (a 429 among them), "rejected" when every copy was refused by status (401, 402,
+	// 403), and "not_sent" when no byte of it left the router. A node's own JSON-RPC answer that is
+	// forwarded carries none, until the chain's write rows ship. Absent on a read and on a REST
+	// write (MAG-5256).
 	WRITE_OUTCOME_HEADER_NAME = "Router-Write-Outcome"
 	// TX_HASH_HEADER_NAME carries the transaction's hash beside Router-Write-Outcome, when the router
 	// can compute it from the request with the chain's formula (MAG-5232): EVM's keccak-256 of the

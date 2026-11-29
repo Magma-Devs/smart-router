@@ -169,8 +169,10 @@ func TestJSONRPCWrite_UnknownOutcomeIsTheRoutersReply(t *testing.T) {
 // unknown as any 5xx does (MAG-5232 Expected 1; tests 1 to 3). The provider simulator renders every
 // error-mode 5xx this way, and the registry puts the endpoint at fault for each body here. Read as the
 // node's answer whatever the registry said of it, such a reply went back as the node's 5xx, the reply
-// the ticket exists to replace. A node's own answer under a 5xx ("nonce too low", bitcoind's -26)
-// still goes back as it came (TestStatefulWrite5xxSlotAlreadyUsedReplyIsForwardedAsIs).
+// the ticket exists to replace. Nor is a node's "not here" (-32001, -32002), which the registry reads
+// by code alone: under a 5xx it is no verdict on the transaction. A node's own verdict under a 5xx
+// ("insufficient funds", bitcoind's -26) goes back as it came only when no copy may have run
+// (TestJSONRPCWrite_ANodesJSONRPCReplyIsForwardedAsToday): beside a 503 page the outcome is unknown.
 func TestJSONRPCWrite_AGatewaysJSONRPCErrorUnderA5xxIsNotTheNodesAnswer(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
@@ -180,6 +182,12 @@ func TestJSONRPCWrite_AGatewaysJSONRPCErrorUnderA5xxIsNotTheNodesAnswer(t *testi
 		gatewayError  = `{"jsonrpc":"2.0","id":77,"error":{"code":-32000,"message":"Internal error"}}`
 		gatewayObject = `{"error":{"code":503,"message":"Service Unavailable"}}`
 		down          = `{"message":"no healthy upstream"}`
+		// A node's "not here", which the registry reads by code alone (EIP-1474), and a gateway can
+		// send for its own timeout.
+		notFound    = `{"jsonrpc":"2.0","id":77,"error":{"code":-32001,"message":"Request timeout"}}`
+		unavailable = `{"jsonrpc":"2.0","id":77,"error":{"code":-32002,"message":"Resource unavailable"}}`
+		// The chain's verdict, which goes back as it came only when no copy may have run.
+		insufficientFunds = `{"jsonrpc":"2.0","id":77,"error":{"code":-32000,"message":"insufficient funds for gas * price + value"}}`
 	)
 	upstream := func(status int, body string) func(t *testing.T) string {
 		return func(t *testing.T) string { return answeringUpstream(t, status, body, "application/json") }
@@ -196,6 +204,9 @@ func TestJSONRPCWrite_AGatewaysJSONRPCErrorUnderA5xxIsNotTheNodesAnswer(t *testi
 		{"jsonrpc: a 503 JSON-RPC error and a 503 page", evmWrite, true, []func(t *testing.T) string{upstream(503, gatewayError), upstream(503, down)}},
 		{"jsonrpc: a 503 JSON-RPC error and a 403", evmWrite, true, []func(t *testing.T) string{upstream(503, gatewayError), upstream(403, `{"message":"forbidden"}`)}},
 		{"tendermintrpc: every copy 503 with a JSON-RPC error", tendermintPostWrite, false, []func(t *testing.T) string{upstream(503, gatewayError), upstream(503, gatewayError)}},
+		{"jsonrpc: every copy 503 with -32001", evmWrite, true, []func(t *testing.T) string{upstream(503, notFound), upstream(503, notFound)}},
+		{"jsonrpc: a 503 with -32002 beside a 503 page", evmWrite, true, []func(t *testing.T) string{upstream(503, unavailable), upstream(503, down)}},
+		{"jsonrpc: a node's insufficient funds under a 503 beside a 503 page", evmWrite, true, []func(t *testing.T) string{upstream(503, insufficientFunds), upstream(503, down)}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			upstreams := make([]string, len(c.upstreams))
@@ -367,6 +378,53 @@ func TestWrite_NotSentIsLoggedWithTheStatusTheClientGets(t *testing.T) {
 	}
 }
 
+// A batch holding a write gets a batch reply (JSON-RPC 2.0, section 6): an array with the router's
+// object once for each request in the batch, under that request's id, and the outcome header once for
+// the batch. A batch carries no single transaction, so it gets no hash and the no-hash sentence. One
+// object with id null, as the reply to a batch was, is no batch reply a client can match to its
+// requests.
+func TestJSONRPCWrite_ABatchHoldingAWriteGetsABatchReply(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	batch := writeIface("jsonrpc batch", "ETH1", spectypes.APIInterfaceJsonRPC, http.MethodPost, "/",
+		`[{"jsonrpc":"2.0","id":7,"method":"eth_blockNumber","params":[]},{"jsonrpc":"2.0","id":"w8","method":"eth_sendRawTransaction","params":["`+evmRawTx+`"]}]`)
+	throttle := `{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"rate limited"}}`
+	for _, c := range []struct {
+		name      string
+		upstreams func(t *testing.T) []string
+		code      chainlib.RouterReplyCode
+		outcome   string
+		message   string
+	}{
+		{"every copy answered 429", func(t *testing.T) []string {
+			return []string{answeringUpstream(t, 429, throttle, "application/json"), answeringUpstream(t, 429, throttle, "application/json")}
+		}, chainlib.RouterReplyOutcomeUnknown, writeOutcomeUnknown, unknownWriteMessage("")},
+		{"every port refused", func(t *testing.T) []string {
+			return []string{refusingUpstream(t), refusingUpstream(t)}
+		}, chainlib.RouterReplyNoProviderAnswer, writeOutcomeNotSent, "No provider answered - this transaction was not sent."},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			read := startFailedReplyRouter(t, batch, c.upstreams(t)...)()
+			require.Equal(t, http.StatusOK, read.status, read.body)
+			require.Equal(t, c.outcome, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
+			require.Empty(t, read.header.Get(common.TX_HASH_HEADER_NAME), "a batch has no single transaction")
+			var replies []routerWriteReply
+			require.NoError(t, json.Unmarshal([]byte(read.body), &replies), "a batch reply is an array: %s", read.body)
+			require.Len(t, replies, 2)
+			for i, id := range []string{`7`, `"w8"`} {
+				require.Equal(t, "2.0", replies[i].JSONRPC)
+				require.JSONEq(t, id, string(replies[i].ID), "each request's own id, in the batch's order")
+				require.Equal(t, c.code.Code, replies[i].Error.Code)
+				require.Equal(t, c.message, replies[i].Error.Message)
+				require.Equal(t, c.code.Name, replies[i].Error.Data["router_error"])
+				require.Equal(t, c.outcome, replies[i].Error.Data["write_outcome"])
+				require.Equal(t, read.guid, replies[i].Error.Data["guid"])
+			}
+		})
+	}
+}
+
 // The hash is computed with the chain's formula (MAG-5232 Expected 7, test 9): Solana's is the
 // transaction's first signature. A chain with no formula here, Bitcoin, gets no Router-Tx-Hash and the
 // sentence that tells the client how to find the hash.
@@ -448,13 +506,15 @@ func TestTendermintWrite_UnknownOutcomeIsTheRoutersReply(t *testing.T) {
 // What the ticket leaves as it is (MAG-5232 tests 10 and 11). A node's 2xx JSON-RPC reply is
 // forwarded as today with no Router-Write-Outcome until the chain's write rows ship, and beside a 503
 // main's handling stays: the client gets "nonce too low" as the node sent it. A plain success is the
-// node's reply with no outcome header.
+// node's reply with no outcome header. A node's verdict under a 5xx on every copy goes back as it
+// came too: the chain's word on the transaction, which no copy contradicts.
 func TestJSONRPCWrite_ANodesJSONRPCReplyIsForwardedAsToday(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
 	}
 	const nonceTooLow = `{"jsonrpc":"2.0","id":77,"error":{"code":-32000,"message":"nonce too low"}}`
 	const accepted = `{"jsonrpc":"2.0","id":77,"result":"0xabc"}`
+	const insufficientFunds = `{"jsonrpc":"2.0","id":77,"error":{"code":-32000,"message":"insufficient funds for gas * price + value"}}`
 	for _, c := range []struct {
 		name       string
 		upstreams  func(t *testing.T) []string
@@ -467,6 +527,9 @@ func TestJSONRPCWrite_ANodesJSONRPCReplyIsForwardedAsToday(t *testing.T) {
 		{"a plain success", func(t *testing.T) []string {
 			return []string{answeringUpstream(t, 200, accepted, "application/json"), answeringUpstream(t, 200, accepted, "application/json")}
 		}, http.StatusOK, accepted},
+		{"insufficient funds under a 503 on every copy", func(t *testing.T) []string {
+			return []string{answeringUpstream(t, 503, insufficientFunds, "application/json"), answeringUpstream(t, 503, insufficientFunds, "application/json")}
+		}, http.StatusServiceUnavailable, insufficientFunds},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			read := startFailedReplyRouter(t, evmWrite, c.upstreams(t)...)()

@@ -1936,8 +1936,10 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 		// A write pinned to a router-select-provider name the router does not have is refused before
 		// any provider is asked, so its reply says the write was never sent, as the listener's other
 		// refusals of a GraphQL write do (MAG-3800; Part I R-Q, Part II Q8). The listener writes the
-		// refusal, REQUEST_REFUSED, the one router reply to a write that is not HTTP 200 (MAG-5232),
-		// and passes this reply's headers on; only this function knows the request is a write.
+		// refusal, an HTTP 400 (GraphQL's REQUEST_REFUSED; on JSON-RPC and Tendermint RPC, -32000
+		// "Selected provider is not configured"), the one router reply to a write that is not HTTP 200
+		// (MAG-5232), and passes this reply's headers on; only this function knows the request is a
+		// write.
 		if (isGraphQLWrite(protocolMessage) || statesWriteOutcome(protocolMessage)) && errors.Is(err, routersession.SelectedProviderNotConfiguredError) {
 			refused, ok := refusedBeforeDispatch()
 			if !ok {
