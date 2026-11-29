@@ -523,7 +523,7 @@ func TestChainInterfaceRowsAreRESTOnly(t *testing.T) {
 	row := errorMapping{MessageContains("not found"), RouterErrorChainTxNotFound}
 	require.True(t, matchMapping(row.Matcher, 200, refusal, strings.ToLower(refusal)), "the row reads the refusal's log")
 	evmJSONRPCRow := map[ChainFamily]map[TransportType][]errorMapping{ChainFamilyEVM: {TransportJsonRPC: {row}}}
-	require.Nil(t, chainInterfaceVerdict(evmJSONRPCRow, ChainFamilyEVM, TransportJsonRPC, 200, refusal, strings.ToLower(refusal)),
+	require.Nil(t, chainInterfaceVerdict(evmJSONRPCRow, ChainFamilyEVM, TransportJsonRPC, 200, refusal, strings.ToLower(refusal), false),
 		"but a row keyed to JSON-RPC decides no JSON-RPC reply")
 }
 
@@ -575,5 +575,21 @@ func TestRESTAccessDeniedIsRetriedButNotBlamed(t *testing.T) {
 		require.True(t, got.SubCategory.IsNodeCapability(), "REST %d carries the capability label", status)
 		require.False(t, got.SubCategory.IsUnsupportedMethod(),
 			"REST %d must NOT carry unsupported-method, which would hard-stop the retry", status)
+	}
+}
+
+// An application's own text takes no verdict about the node in the REST chain rows either, as in the
+// family's rows and the generic table (applicationText). No REST reply carries one today, so the
+// text here is made to reach a row that speaks for the node: a Tron refusal whose code is the
+// node's, with a failed abci_query joined after it as a batch element is.
+func TestRESTChainRowsGiveAnApplicationsTextNoVerdictAboutTheNode(t *testing.T) {
+	refusal := TronTxRefusalMessage("SERVER_BUSY", "server busy")
+	require.Same(t, RouterErrorNodeRateLimited, ClassifyError(nil, ChainFamilyUnknown, TransportREST, 200, refusal),
+		"the refusal alone speaks for the node")
+	text := refusal + ",-," + ABCIQueryFailureMessage("sdk", 5, "insufficient funds")
+	require.True(t, applicationText(text))
+	for family := range chainInterfaceErrorMappings {
+		got := ClassifyError(nil, family, TransportREST, 200, text)
+		require.False(t, speaksForTheNode(got), "%s: an application's text took %s", family, got.Name)
 	}
 }

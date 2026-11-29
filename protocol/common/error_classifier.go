@@ -417,12 +417,16 @@ var cosmosGatewayRESTRows = []errorMapping{
 
 // chainInterfaceVerdict is the first row of table's family and transport that matches the error,
 // or nil when none does. Only REST is read (see chainInterfaceErrorMappings), so a row keyed by
-// another transport never decides anything.
-func chainInterfaceVerdict(table map[ChainFamily]map[TransportType][]errorMapping, family ChainFamily, transport TransportType, errorCode int, errorMessage, loweredMessage string) *RouterError {
+// another transport never decides anything. For an application's text (fromApplication) it skips
+// the rows that speak for the node, as ClassifyError's other tiers do.
+func chainInterfaceVerdict(table map[ChainFamily]map[TransportType][]errorMapping, family ChainFamily, transport TransportType, errorCode int, errorMessage, loweredMessage string, fromApplication bool) *RouterError {
 	if transport != TransportREST {
 		return nil
 	}
 	for _, mapping := range table[family][transport] {
+		if fromApplication && speaksForTheNode(mapping.RouterError) {
+			continue
+		}
 		if matchMapping(mapping.Matcher, errorCode, errorMessage, loweredMessage) {
 			return mapping.RouterError
 		}
@@ -1274,8 +1278,8 @@ func ClassifyError(connectionError *RouterError, chainFamily ChainFamily, transp
 	}
 
 	// Step 1b: the family's REST chain rows, what the node software behind its REST interface says.
-	// REST replies only (chainInterfaceErrorMappings).
-	if mapped := chainInterfaceVerdict(chainInterfaceErrorMappings, chainFamily, transport, errorCode, errorMessage, loweredMessage); mapped != nil {
+	// REST replies only (chainInterfaceErrorMappings). An application's text skips the same rows here.
+	if mapped := chainInterfaceVerdict(chainInterfaceErrorMappings, chainFamily, transport, errorCode, errorMessage, loweredMessage, fromApplication); mapped != nil {
 		return mapped
 	}
 
