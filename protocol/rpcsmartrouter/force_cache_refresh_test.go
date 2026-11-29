@@ -20,10 +20,11 @@ import (
 const cacheWriteMargin = 300 * time.Millisecond
 
 // TestForceCacheRefreshNeitherReadsNorWritesTheCache pins MAG-1765. Omer ruled Path B: a request
-// carrying lava-force-cache-refresh skips the cache lookup AND the write, so its answer reaches the
-// caller and nobody else. The cache here answers every lookup, so a refresh that read it would get
-// the cache's answer, and it counts writes, so a refresh that wrote would show up. The control is
-// a pin, which skips the read but still writes (MAG-4122): same harness, opposite write outcome.
+// carrying router-force-cache-refresh skips the cache lookup AND the write, so its answer reaches
+// the caller and nobody else. The cache here answers every lookup, so a refresh that read it would
+// get the cache's answer, and it counts writes, so a refresh that wrote would show up. The control
+// is an exclusion list, which skips the read but is written (MAG-3520; a pin is no longer written,
+// MAG-5249): same harness, opposite write outcome.
 func TestForceCacheRefreshNeitherReadsNorWritesTheCache(t *testing.T) {
 	rand.InitRandomSeed()
 	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
@@ -39,11 +40,11 @@ func TestForceCacheRefreshNeitherReadsNorWritesTheCache(t *testing.T) {
 		{name: "a refresh is not written", directives: map[string]string{common.FORCE_CACHE_REFRESH_HEADER_NAME: "true"}, wantSets: 0},
 		// The header's presence decides, not its value (HandleDirectiveHeadersForMessage).
 		{name: "a refresh sent as false is not written either", directives: map[string]string{common.FORCE_CACHE_REFRESH_HEADER_NAME: "false"}, wantSets: 0},
-		{name: "a refresh next to a pin is not written", directives: map[string]string{
-			common.FORCE_CACHE_REFRESH_HEADER_NAME: "true",
-			common.SELECT_PROVIDER_HEADER_NAME:     "refuser",
+		{name: "a refresh next to an exclusion is not written", directives: map[string]string{
+			common.FORCE_CACHE_REFRESH_HEADER_NAME:       "true",
+			common.BLOCK_PROVIDERS_ADDRESSES_HEADER_NAME: "peer",
 		}, wantSets: 0},
-		{name: "control: a pin alone is written", directives: map[string]string{common.SELECT_PROVIDER_HEADER_NAME: "refuser"}, wantSets: 1},
+		{name: "control: an exclusion alone is written", directives: map[string]string{common.BLOCK_PROVIDERS_ADDRESSES_HEADER_NAME: "peer"}, wantSets: 1},
 	}
 	for _, tier := range []string{"primary", "secondary"} {
 		for _, tc := range cases {
