@@ -105,8 +105,10 @@ type ConsumerSessionManager struct {
 	// manager serves exactly one chain + api-interface: a customer who wants transaction
 	// broadcast mirrored to an expensive backup on one chain rarely wants it on all of them.
 	//
-	// The zero value is the safe one. Left unset, a stateful relay reaches primaries only,
-	// which is the behaviour of every release before this field existed.
+	// The zero value is the safe one. Left unset, a stateful relay reaches primaries only while a
+	// primary of its route is in rotation. A write whose primaries are all ejected is broadcast to
+	// the backups in rotation and the ejected primaries whatever this says
+	// (everyPrimaryEjectedWriteBroadcast, MAG-5232); before that broadcast it fell back to one backup.
 	statefulToBackup bool
 
 	// contains a sorted list of blocked addresses, sorted by their cu used this epoch for higher chance of response
@@ -2340,7 +2342,8 @@ func (csm *ConsumerSessionManager) getProvidersForStatefulCalls(ctx context.Cont
 // of rotation. A route needs a primary for that: one that no primary serves at all has nothing
 // ejected, and keeps the fallback chain, which sends the write to one backup. A write whose
 // primaries are only all taken by this request, one of them having failed to connect at selection,
-// keeps the fallback chain too.
+// keeps the fallback chain too, and so does one with a primary in rotation on its route without the
+// request's extensions: the extensions narrow the route, and the primaries are not all gone.
 func (csm *ConsumerSessionManager) writeBroadcastsPastEjectedPrimaries(ctx context.Context, stateful uint32, selectedProvider, stickiness string, ignored *ignoredProviders, addon string, extensions []string) bool {
 	if stateful != common.CONSISTENCY_SELECT_ALL_PROVIDERS || csm.providerOptimizer.Strategy() == provideroptimizer.StrategyCost {
 		return false
@@ -2349,6 +2352,9 @@ func (csm *ConsumerSessionManager) writeBroadcastsPastEjectedPrimaries(ctx conte
 		return false
 	}
 	if len(csm.cacheAddonAddresses(addon, extensions, ctx)) != 0 {
+		return false
+	}
+	if len(extensions) > 0 && len(csm.cacheAddonAddresses(addon, nil, ctx)) != 0 {
 		return false
 	}
 	return csm.routeHasPrimary(ctx, addon, extensions)
@@ -2379,12 +2385,15 @@ const writeBroadcastLimit = statefulFanoutPerTier
 // be the one that lands it.
 //
 // The order decides who survives the cap: the backups in rotation first, the ones most likely to
-// answer, ranked by compute units served; then the ejected primaries, in the blocked list's order;
-// then the backups that are out themselves. An ejected primary is lent its disabled endpoint for
-// this one copy (ejectedPrimary). A backup is not: its copy goes to an enabled endpoint, and a
-// backup whose endpoints are all switched off gets no copy. A provider blocked is marked so that a
-// copy it serves returns it to the pool, as the last chance does. A provider this request already
-// tried is left out.
+// answer, ranked by compute units served; then the ejected primaries, in the blocked list's order.
+// The backup tier joins this broadcast whether or not --stateful-to-backup is set: that flag widens
+// every write to the backups, this broadcast only the write whose primaries are all gone. A backup
+// that is out itself gets no copy: one blocked this epoch is no candidate, as it is none of a
+// stateful broadcast to the backup tier (eligibleBackupsForStateful). An ejected primary is lent its
+// disabled endpoint for this one copy (ejectedPrimary). A backup is not: its copy goes to an enabled
+// endpoint, and a backup whose endpoints are all switched off gets no copy. A primary blocked is
+// marked so that a copy it serves returns it to the pool, as the last chance does. A provider this
+// request already tried is left out.
 func (csm *ConsumerSessionManager) everyPrimaryEjectedWriteBroadcast(ctx context.Context, ignored *ignoredProviders, cuNeededForSession uint64, addon string, extensions []string, relayRoute *RelayRoute, virtualEpoch uint64, usedProviders UsedProvidersInf) (SessionWithProviderMap, error) {
 	csm.lock.RLock()
 	defer csm.lock.RUnlock()
@@ -2408,11 +2417,6 @@ func (csm *ConsumerSessionManager) everyPrimaryEjectedWriteBroadcast(ctx context
 	}
 	for _, provider := range ejected {
 		if _, isPrimary := csm.pairing[provider.PublicAddress]; isPrimary {
-			candidates = append(candidates, provider)
-		}
-	}
-	for _, provider := range ejected {
-		if _, isPrimary := csm.pairing[provider.PublicAddress]; !isPrimary {
 			candidates = append(candidates, provider)
 		}
 	}

@@ -145,6 +145,63 @@ func TestWriteBroadcast_ARouteNoPrimaryServesKeepsTheFallbackChain(t *testing.T)
 	})
 }
 
+// A backup blocked this epoch gets no copy of the broadcast, as it is no candidate of a stateful
+// broadcast to the backup tier (TestStatefulToBackup_SkipsBlockedBackup). The backup tier joins the
+// broadcast with --stateful-to-backup off as with it on: the flag widens every write to the backups,
+// the broadcast only the write whose primaries are all ejected.
+func TestWriteBroadcast_ABlockedBackupGetsNoCopy(t *testing.T) {
+	for _, statefulToBackup := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stateful-to-backup %t", statefulToBackup), func(t *testing.T) {
+			primaries := wbProviders(t, "primary", 2, false)
+			csm := lcCSM(t, primaries, wbProviders(t, "backup", 2, false))
+			csm.SetStatefulToBackup(statefulToBackup)
+			wbBlock(t, csm, primaries)
+			csm.lock.Lock()
+			csm.blockedBackupProviders["backup-1"] = struct{}{}
+			csm.lock.Unlock()
+
+			sessions, err := wbGet(csm, common.CONSISTENCY_SELECT_ALL_PROVIDERS)
+			require.NoError(t, err)
+			require.ElementsMatch(t, []string{"primary-0", "primary-1", "backup-0"}, wbNames(sessions))
+		})
+	}
+}
+
+// The route's primaries must all be ejected, the request's extensions aside: with a primary in
+// rotation on the route without them, a write whose extensions' primaries are all ejected keeps the
+// fallback chain, one backup. With every primary of the route ejected it is broadcast.
+func TestWriteBroadcast_APrimaryInRotationWithoutTheExtensionsKeepsTheFallbackChain(t *testing.T) {
+	archive := []*spectypes.Extension{{Name: "archive"}}
+	get := func(csm *ConsumerSessionManager) (ConsumerSessionsMap, error) {
+		return csm.GetSessions(context.Background(), 1, 10, NewUsedProviders(nil), spectypes.LATEST_BLOCK, "", archive, common.CONSISTENCY_SELECT_ALL_PROVIDERS, 0, "", "")
+	}
+	setup := func(t *testing.T) (*ConsumerSessionManager, []*ConsumerSessionsWithProvider) {
+		primaries := wbWithExtension(wbProviders(t, "primary", 2, false), "archive")
+		primaries = append(primaries, lcProvider(t, "plain-0", "http://127.0.0.1:20201"))
+		return lcCSM(t, primaries, wbWithExtension(wbProviders(t, "backup", 3, false), "archive")), primaries
+	}
+
+	t.Run("a primary in rotation without the extensions", func(t *testing.T) {
+		csm, primaries := setup(t)
+		wbBlock(t, csm, primaries[:2])
+
+		sessions, err := get(csm)
+		require.NoError(t, err)
+		require.Len(t, sessions, 1, "one backup, as the fallback chain sends it: %v", wbNames(sessions))
+		for name := range sessions {
+			require.Contains(t, []string{"backup-0", "backup-1", "backup-2"}, name)
+		}
+	})
+	t.Run("every primary of the route ejected", func(t *testing.T) {
+		csm, primaries := setup(t)
+		wbBlock(t, csm, primaries)
+
+		sessions, err := get(csm)
+		require.NoError(t, err)
+		require.ElementsMatch(t, []string{"primary-0", "primary-1", "backup-0", "backup-1", "backup-2"}, wbNames(sessions))
+	})
+}
+
 // lcSwitchedOff is a provider whose only url is switched off.
 func lcSwitchedOff(t *testing.T, name, url string) *ConsumerSessionsWithProvider {
 	t.Helper()
