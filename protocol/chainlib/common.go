@@ -144,10 +144,9 @@ func (bcp *BaseChainProxy) CapTimeoutForSend(ctx context.Context, chainMessage C
 // client sends, signed transactions included, and the request line is written at info, so the whole
 // body is logged only when --debug-relays asks for it.
 //
-// A body the cut shortens is redacted before it is cut, as parser.CapStringLen's field is: the log
-// layer replaces a registered value whole, so a value the cut had split would leave the part it kept.
-// utils.FormatLongStringRedacted redacts only the parts the cut keeps, so a long body costs every
-// request what a short one does.
+// A body the cut shortens is redacted before it is cut, as parser.CapStringLen's field is, so no part
+// of a secret survives the cut. utils.FormatLongStringRedacted redacts only a bounded way past the
+// parts the cut keeps, so a body's size does not set what the line costs.
 func relayBodyForLog(body string, debugRelays bool) string {
 	if debugRelays {
 		return body

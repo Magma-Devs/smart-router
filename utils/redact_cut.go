@@ -1,35 +1,43 @@
 package utils
 
-import "strings"
+import (
+	"strings"
+	"unicode/utf8"
+)
 
-// CutMiddleRedacted returns CutMiddle(RedactSecrets(msg), head, tail, marker), byte for byte, but
-// redacts only the parts of msg the cut keeps, so its cost follows head and tail, not len(msg).
+// CutMiddleRedacted returns CutMiddle(RedactSecrets(msg), head, tail, marker), or a shorter form of
+// it: no part of a secret survives the cut, and its cost follows head, tail and the longest
+// registered value, not len(msg). Each part the cut keeps is redacted on its own, and looks for a
+// place to stop no further than cutReach past its window.
 //
 // Redacting two parts of a text apart gives what redacting it whole gives when no redaction runs
-// across the place they meet: a split point. The bound on how far a part reaches past its window
-// comes from the redaction rules themselves:
-//   - A url match holds no whitespace, "," or brace (cutSplit), so the place just after one is a
-//     split point. These bytes cut a text into runs.
+// across the place they meet: a split point.
+//   - A url match holds no whitespace, "," or brace (cutSplit), so the places on either side of one
+//     are split points. These bytes cut a text into runs.
 //   - Inside a run, a place is one when no url match in the run can reach it. Every url match holds an
 //     anchor (anchorAt), and one that holds a run-cut byte (cutRunCut) holds its anchor before that
 //     byte. So a place is a split point when the run has no anchor before the first run-cut byte at or
 //     after it, or none at all.
+//   - For the head alone, a place inside a run with no anchor from the run's start up to it also
+//     will do: a url match that reaches across it starts in the scheme or host before it, which
+//     RedactURL keeps, so the text before the place redacts to the start of the whole text's
+//     redaction.
 //   - Either way, no registered value's form (secretRedactor.covers) and no "[redacted]" mark may run
 //     across the place (cutClear).
 //
 // Redaction shortens a part (a url collapses to its host) or lengthens it (a mark is longer than a
-// short value), so a part grows past further split points until its redaction is as long as its
-// window needs. A text with no split point near a window, such as one url that spans it, is redacted
-// whole: the same output, at RedactSecrets' cost.
+// short value), so a part grows past further places until its redaction is as long as its window
+// needs. A part that finds no such place within its reach, such as a window inside a url longer than
+// the reach, keeps only what it can place: the head the longest start of the redacted text it can, the
+// tail the longest end. What it cannot place is left out behind the marker, never shown.
 func CutMiddleRedacted(msg string, head, tail int, marker string) string {
-	out, _ := cutMiddleRedacted(configuredSecrets.Load(), msg, head, tail, marker)
+	out, _, _ := cutMiddleRedacted(configuredSecrets.Load(), msg, head, tail, marker)
 	return out
 }
 
 // FormatLongStringRedacted is FormatLongString for a field the log layer redacts after the cut: a
-// msg FormatLongString would shorten is redacted before it is cut, at CutMiddleRedacted's cost, so a
-// registered value the cut splits leaves no fragment. A msg it keeps whole comes back as is, for the
-// log layer to redact.
+// msg FormatLongString would shorten is redacted before it is cut, by CutMiddleRedacted, so no part
+// of a secret survives the cut. A msg it keeps whole comes back as is, for the log layer to redact.
 func FormatLongStringRedacted(msg string, maxCharacters int) string {
 	if maxCharacters == 0 || len(msg) <= maxCharacters {
 		return msg
@@ -38,40 +46,157 @@ func FormatLongStringRedacted(msg string, maxCharacters int) string {
 	return CutMiddleRedacted(msg, maxCharacters-postfixLen, postfixLen, "...truncated...")
 }
 
-// cutMiddleRedacted is CutMiddleRedacted with the registered values r holds. It also returns how
-// many bytes of msg it redacted.
-func cutMiddleRedacted(r *secretRedactor, msg string, head, tail int, marker string) (string, int) {
-	n := len(msg)
-	if head < 0 || tail < 0 || head+tail >= n {
-		return CutMiddle(redactSecretsWith(r, msg), head, tail, marker), n
+// CutHeadRedacted returns the first maxBytes bytes of RedactSecrets(msg) followed by marker, or a
+// shorter start of it, as CutMiddleRedacted keeps a head: no part of a secret survives the cut, and
+// its cost follows maxBytes, not len(msg). A msg of at most maxBytes bytes comes back as is, for its
+// reader to redact; so does one whose redaction is that short.
+func CutHeadRedacted(msg string, maxBytes int, marker string) string {
+	if maxBytes < 0 || len(msg) <= maxBytes {
+		return msg
 	}
-	// The head: msg[:p] redacted, grown to head+1 bytes, because CutMiddle reads the byte at head
-	// to find the rune boundary it cuts at.
+	r := configuredSecrets.Load()
+	front, _, p := headPart(r, msg, maxBytes, min(len(msg), maxBytes+1+cutReach(r, maxBytes, 0)))
+	if p == len(msg) && len(front) <= maxBytes {
+		return front
+	}
+	return front + marker
+}
+
+// cutReach is how far past its window a part of a cut looks for a place to stop: as far again as
+// the whole cut keeps, and the longest form a registered value takes, so a value across the window's
+// edge is passed whole.
+func cutReach(r *secretRedactor, head, tail int) int {
+	return head + tail + r.longest()
+}
+
+// cutMiddleRedacted is CutMiddleRedacted with the registered values r holds. It also returns how
+// many bytes of msg it redacted, and whether the output is CutMiddle(redactSecretsWith(r, msg))
+// rather than a shorter form of it.
+func cutMiddleRedacted(r *secretRedactor, msg string, head, tail int, marker string) (string, int, bool) {
+	n := len(msg)
+	reach := cutReach(r, head, tail)
+	// A msg whose two parts could reach each other is redacted whole: it is short.
+	if head < 0 || tail < 0 || head+tail >= n || n <= head+tail+2*reach+1 {
+		return CutMiddle(redactSecretsWith(r, msg), head, tail, marker), n, true
+	}
+	front, frontExact, p := headPart(r, msg, head, head+1+reach)
+	back, backExact, q := tailPart(r, msg, tail, n-tail-reach)
+	return front + marker + back, p + n - q, frontExact && backExact
+}
+
+// headPart returns the head a cut keeps of msg redacted: its first head bytes, cut on a rune
+// boundary, and true; or, when no place at most limit lets it show them all, the longest start of
+// the redaction it can show, and false. It also returns how much of msg it redacted.
+func headPart(r *secretRedactor, msg string, head, limit int) (string, bool, int) {
+	if head == 0 {
+		return "", true, 0
+	}
+	// front is msg[:p] redacted, p a split point.
 	front, p := "", 0
-	for len(front) <= head && p < n {
-		next := headSplit(r, msg, p+head+1-len(front))
+	for len(front) <= head && p < len(msg) {
+		from := p + head + 1 - len(front)
+		if from > limit {
+			break
+		}
+		next := headSplit(r, msg, from, limit)
+		if next < 0 {
+			break
+		}
 		front += redactSecretsWith(r, msg[p:next])
 		p = next
 	}
-	if p == n {
-		return CutMiddle(front, head, tail, marker), n
+	if len(front) > head {
+		return front[:runeStartAtOrBefore(front, head)], true, p
 	}
-	// The tail: msg[q:] redacted, grown to tail bytes, never into the head's part. When it meets the
-	// head's part, front+back is the whole text redacted.
+	if p == len(msg) {
+		return front, true, p
+	}
+	// A place in the run the window ends in, with no anchor before it in the run, still starts the
+	// redaction. Past p, only registered values change the text there, so this rarely loops.
+	best, used := front, p
+	for from := p + head + 1 - len(front); from <= limit; {
+		place := anchorFreePlace(r, msg, from, limit)
+		if place < 0 {
+			break
+		}
+		f := front + redactSecretsWith(r, msg[p:place])
+		best, used = f, place
+		if len(f) > head {
+			return f[:runeStartAtOrBefore(f, head)], true, place
+		}
+		from = place + head + 1 - len(f)
+	}
+	if used == p {
+		// The last split byte before where the window ends is a split point too.
+		for j := min(limit, p+head+1-len(front)) - 1; j >= p; j-- {
+			if cutClass[msg[j]]&cutSplit != 0 && !r.covers(msg, j) {
+				best, used = front+redactSecretsWith(r, msg[p:j+1]), j+1
+				break
+			}
+		}
+	}
+	if len(best) > head {
+		return best[:runeStartAtOrBefore(best, head)], true, used
+	}
+	// The whole cut's head can fall up to a rune's length short of head, where a rune it would split
+	// starts, so a shorter head keeps no more than that.
+	return wholeRunesEnd(best[:min(len(best), max(0, head-utf8.UTFMax+1))]), false, used
+}
+
+// tailPart returns the tail a cut keeps of msg redacted: its last tail bytes, cut on a rune
+// boundary, and true; or, when no place at or above floor lets it show them all, the longest end of
+// the redaction it can show, and false. It also returns where in msg the redacted part starts.
+func tailPart(r *secretRedactor, msg string, tail, floor int) (string, bool, int) {
+	n := len(msg)
+	if tail == 0 {
+		return "", true, n
+	}
+	// back is msg[q:] redacted, q a split point.
 	back, q := "", n
-	for len(back) < tail && q > p {
-		prev := tailSplit(r, msg, q-(tail-len(back)), p)
+	for len(back) < tail {
+		to := q - (tail - len(back))
+		if to < floor {
+			break
+		}
+		prev := tailSplit(r, msg, to, floor)
+		if prev < 0 {
+			break
+		}
 		back = redactSecretsWith(r, msg[prev:q]) + back
 		q = prev
 	}
-	if q == p {
-		return CutMiddle(front+back, head, tail, marker), n
+	if len(back) < tail {
+		// The first split byte inside the window is a split point too: the place before it.
+		for j := max(floor, q-(tail-len(back))); j < q; j++ {
+			if cutClass[msg[j]]&cutSplit != 0 && !r.covers(msg, j) {
+				back = redactSecretsWith(r, msg[j:q]) + back
+				q = j
+				break
+			}
+		}
 	}
-	return front[:runeStartAtOrBefore(front, head)] + marker + back[runeStartAtOrAfter(back, len(back)-tail):], p + n - q
+	if len(back) >= tail {
+		return back[runeStartAtOrAfter(back, len(back)-tail):], true, q
+	}
+	// As for the head: the whole cut's tail can be up to a rune's length short of tail.
+	back = back[len(back)-min(len(back), max(0, tail-utf8.UTFMax+1)):]
+	return back[runeStartAtOrAfter(back, 0):], false, q
 }
 
-// headSplit returns the first split point of s at or after from (from >= 1), or len(s).
-func headSplit(r *secretRedactor, s string, from int) int {
+// wholeRunesEnd returns s without a rune its end cuts short.
+func wholeRunesEnd(s string) string {
+	if s == "" {
+		return s
+	}
+	if i := runeStartAtOrBefore(s, len(s)-1); !utf8.FullRuneInString(s[i:]) {
+		return s[:i]
+	}
+	return s
+}
+
+// headSplit returns the first split point of s at or after from (from >= 1) and at most limit, or -1
+// when it finds none it can prove without reading s at or past limit.
+func headSplit(r *secretRedactor, s string, from, limit int) int {
 	n := len(s)
 	if from >= n {
 		return n
@@ -89,7 +214,7 @@ func headSplit(r *secretRedactor, s string, from int) int {
 	// candidate is the first place at or after from a cut inside the run may take. It is a split
 	// point once the run shows a run-cut byte at or after it, or ends, with no anchor before.
 	candidate := -1
-	for ; k < n; k++ {
+	for ; k < limit; k++ {
 		class := cutClass[s[k]]
 		if class&cutSplit != 0 {
 			if !anchored && candidate >= 0 {
@@ -103,7 +228,7 @@ func headSplit(r *secretRedactor, s string, from int) int {
 			continue
 		}
 		if anchored {
-			k = runLast(s, k)
+			k = runLast(s, k, limit)
 			continue
 		}
 		if class&cutTrigger != 0 && anchorAt(s, k) {
@@ -118,10 +243,13 @@ func headSplit(r *secretRedactor, s string, from int) int {
 				return candidate
 			}
 			// Nothing but a run-cut byte, an anchor or the run's end decides now.
-			for k+1 < n && cutClass[s[k+1]]&(cutSplit|cutRunCut|cutTrigger) == 0 {
+			for k+1 < limit && cutClass[s[k+1]]&(cutSplit|cutRunCut|cutTrigger) == 0 {
 				k++
 			}
 		}
+	}
+	if limit < n {
+		return -1
 	}
 	if !anchored && candidate >= 0 {
 		return candidate
@@ -129,10 +257,39 @@ func headSplit(r *secretRedactor, s string, from int) int {
 	return n
 }
 
-// tailSplit returns the last split point of s in (lo, to], or lo, a split point too.
-func tailSplit(r *secretRedactor, s string, to, lo int) int {
+// anchorFreePlace returns the first place in [from, limit] inside the run s[from-1] is in, with no
+// anchor in the run before it, no registered value or mark across it (cutClear), and a rune starting
+// at it; or -1. s[:place] redacts to the start of s's redaction (CutMiddleRedacted).
+func anchorFreePlace(r *secretRedactor, s string, from, limit int) int {
+	k := from - 1
+	if cutClass[s[k]]&cutSplit != 0 {
+		return -1
+	}
+	r0 := k
+	for r0 > 0 && cutClass[s[r0-1]]&cutSplit == 0 {
+		r0--
+	}
+	for j := r0; j < k; j++ {
+		if anchorAt(s, j) {
+			return -1
+		}
+	}
+	for ; k < limit && cutClass[s[k]]&cutSplit == 0; k++ {
+		if anchorAt(s, k) {
+			return -1
+		}
+		if cutClear(r, s, k) && (k+1 == len(s) || utf8.RuneStart(s[k+1])) {
+			return k + 1
+		}
+	}
+	return -1
+}
+
+// tailSplit returns the last split point of s in (floor, to], or -1 when it finds none it can prove
+// without reading s below floor.
+func tailSplit(r *secretRedactor, s string, to, floor int) int {
 	n := len(s)
-	for j := to - 1; j >= lo; {
+	for j := to - 1; j >= floor; {
 		if cutClass[s[j]]&cutSplit != 0 {
 			if !r.covers(s, j) {
 				return j + 1
@@ -146,18 +303,22 @@ func tailSplit(r *secretRedactor, s string, to, lo int) int {
 		for cutClass[s[v]]&cutRunCut == 0 && v+1 < n && cutClass[s[v+1]]&cutSplit == 0 {
 			v++
 		}
-		// The run's start, and its first anchor at or before v.
+		// The run's start, and its first anchor at or before v. A run that starts below floor may
+		// hold an anchor there, so no place in it is proved.
 		r0, first := v+1, -1
 		for {
-			for r0 > 0 && cutClass[s[r0-1]]&(cutSplit|cutTrigger) == 0 {
+			for r0 > floor && cutClass[s[r0-1]]&(cutSplit|cutTrigger) == 0 {
 				r0--
 			}
-			if r0 == 0 || cutClass[s[r0-1]]&cutSplit != 0 {
+			if r0 == floor || cutClass[s[r0-1]]&cutSplit != 0 {
 				break
 			}
 			if r0--; anchorAt(s, r0) {
 				first = r0
 			}
+		}
+		if r0 == floor && floor > 0 && cutClass[s[floor-1]]&cutSplit == 0 {
+			return -1
 		}
 		// With an anchor, a cut must come no later than just after the last run-cut byte before it.
 		limit := j
@@ -170,19 +331,20 @@ func tailSplit(r *secretRedactor, s string, to, lo int) int {
 				}
 			}
 		}
-		for i := limit; i >= max(r0, lo); i-- {
+		for i := limit; i >= r0; i-- {
 			if cutClear(r, s, i) {
 				return i + 1
 			}
 		}
 		j = r0 - 1
 	}
-	return lo
+	return -1
 }
 
-// runLast returns the index of the last byte of the run holding s[k].
-func runLast(s string, k int) int {
-	for k+1 < len(s) && cutClass[s[k+1]]&cutSplit == 0 {
+// runLast returns the index of the last byte of the run holding s[k], or limit-1 when the run goes
+// on past it.
+func runLast(s string, k, limit int) int {
+	for k+1 < limit && cutClass[s[k+1]]&cutSplit == 0 {
 		k++
 	}
 	return k

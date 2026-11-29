@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -132,4 +133,50 @@ func TestNotAnAnswerReplyError_NamesARegisteredValueAsRedacted(t *testing.T) {
 	utils.RegisterSecrets(key)
 	err := NotAnAnswerReplyError(notAnAnswerMessage{message: "invalid api key " + key}, []byte(`{"errors":[{"message":"invalid api key"}]}`), http.StatusOK)
 	require.EqualError(t, err, "reply is not an answer: invalid api key [redacted]")
+}
+
+// A throttled url's health row carries the cause redacted, as every other text in the row is.
+func TestReport_TheThrottledTextIsRedacted(t *testing.T) {
+	const key = "ThrottleKey0123456789abcdef"
+	utils.RegisterSecrets(key)
+	url := common.NodeUrl{Url: "https://node.example.com/rpc"}
+	outcome := nodeUrlOutcome{url: url, served: url}
+	admission := ProviderAdmission{throttledURLs: map[int]error{
+		0: errors.New(`Post "https://node.example.com/v2/` + key + `": 429 Too Many Requests, key ` + key),
+	}}
+
+	result := outcome.report(0, admission)
+	require.False(t, result.Refused)
+	require.Equal(t, `Post "https://node.example.com/[redacted]": 429 Too Many Requests, key [redacted]`, result.Throttled)
+}
+
+// A GraphQL node answers its head read inside a 200 with a body that is not a GraphQL response, and
+// names a registered value where the 1 KB cut of its text falls: before, across and after it. At
+// info, the router's default, neither the head read's error nor the health row it becomes holds any
+// part of the value.
+func TestGraphQLHeadRead_TheCutBodyHoldsNoPartOfASecret(t *testing.T) {
+	const key = "GraphQLCutKey0123456789abcdef"
+	utils.RegisterSecrets(key)
+	utils.SetGlobalLoggingLevel("info")
+	t.Cleanup(func() { utils.SetGlobalLoggingLevel("debug") })
+
+	fragment := func(out string) string {
+		for j := 0; j+8 <= len(key); j++ {
+			if strings.Contains(out, key[j:j+8]) {
+				return key[j : j+8]
+			}
+		}
+		return ""
+	}
+	for offset := 1024 - len(key) - 4; offset <= 1024+4; offset++ {
+		for name, body := range map[string]string{
+			"a JSON body with no GraphQL fields": `{"data":null,"detail":"` + strings.Repeat("x", offset-len(`{"data":null,"detail":"`)) + key + strings.Repeat("y", 300) + `"}`,
+			"a text page":                        strings.Repeat("x", offset) + key + strings.Repeat("y", 300),
+		} {
+			_, err := newSuiGraphQLChainFetcherWithReply(t, body).FetchLatestBlockNum(context.Background())
+			require.Error(t, err, "%s, offset %d", name, offset)
+			require.Empty(t, fragment(err.Error()), "%s, offset %d: the head read's error", name, offset)
+			require.Empty(t, fragment(reportText(err)), "%s, offset %d: the health row", name, offset)
+		}
+	}
 }

@@ -141,3 +141,14 @@ func BenchmarkCapStringLen(b *testing.B) {
 		}
 	}
 }
+
+// A field only a debug line writes is built only when debug is on: with debug off the line is
+// dropped, so the field comes back empty and the reply is neither copied nor capped.
+func TestCapForDebugLine_BuildsTheFieldOnlyWithDebugOn(t *testing.T) {
+	long := []byte(strings.Repeat("a", 300) + "https://node.example.com/v2/DebugLineKey0123456789")
+	utils.SetGlobalLoggingLevel("info")
+	t.Cleanup(func() { utils.SetGlobalLoggingLevel("debug") })
+	require.Empty(t, CapForDebugLine(long))
+	utils.SetGlobalLoggingLevel("debug")
+	require.Equal(t, CapStringLen(string(long)), CapForDebugLine(long))
+}

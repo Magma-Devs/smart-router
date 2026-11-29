@@ -141,14 +141,14 @@ func TestRedactSecretsBytes_LeavesACleanBodyAlone(t *testing.T) {
 	require.Same(t, &body[0], &out[0], "the same slice, not a copy")
 }
 
-// Tendermint RPC takes a string parameter JSON-quoted, and clients send the quotes raw.
-// The url pass ended at the opening quote, and the query past the closing one stood. The key is not
-// registered: the url pass alone must take it, as it must for a value the router never knew.
+// Tendermint RPC takes a string parameter JSON-quoted, and clients send the quotes raw: the url
+// pass takes the quoted value and the query past it. The key is not registered: the url pass alone
+// must take it, as it must for a value the router never knew.
 func TestRedactSecrets_AQuotedQueryValueDoesNotEndTheURL(t *testing.T) {
 	withConfiguredSecrets(t)
 	cases := []struct{ name, in, want string }{
 		{
-			"an abci_query in a transport error",
+			"an abci_query url with its quotes raw",
 			`Get "https://rpc.example.com/abci_query?path="/store/acc/key"&apikey=KEY123SECRET": EOF`,
 			`Get "https://rpc.example.com/[redacted]": EOF`,
 		},

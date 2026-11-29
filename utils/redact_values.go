@@ -30,6 +30,8 @@ type secretRedactor struct {
 	// formsWithByte lists, for each byte, the forms the replacer replaces that hold it, so a cut
 	// can tell whether a registered value runs across it (covers).
 	formsWithByte [256][]string
+	// longestForm is the length of the longest form the replacer replaces.
+	longestForm int
 }
 
 var (
@@ -91,6 +93,7 @@ func newSecretRedactor(values map[string]struct{}) *secretRedactor {
 	pairs := make([]string, 0, 2*len(forms))
 	for _, f := range forms {
 		pairs = append(pairs, f, RedactedMark)
+		redactor.longestForm = max(redactor.longestForm, len(f))
 		var seen [256]bool
 		for i := 0; i < len(f); i++ {
 			if c := f[i]; !seen[c] {
@@ -131,17 +134,20 @@ func secretForms(values map[string]struct{}) []string {
 	return ordered
 }
 
-// redactConfiguredSecrets replaces every registered secret in s.
-func redactConfiguredSecrets(s string) string {
-	return configuredSecrets.Load().replace(s)
-}
-
 // replace replaces every secret r holds in s. A nil r holds none.
 func (r *secretRedactor) replace(s string) string {
 	if r == nil || s == "" {
 		return s
 	}
 	return r.replacer.Replace(s)
+}
+
+// longest returns the length of the longest form r replaces. A nil r holds none.
+func (r *secretRedactor) longest() int {
+	if r == nil {
+		return 0
+	}
+	return r.longestForm
 }
 
 // covers reports whether a form r replaces occurs in s over index k. A cut just after k, or just

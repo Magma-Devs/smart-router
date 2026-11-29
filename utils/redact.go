@@ -29,18 +29,16 @@ const (
 	queryStop = `\s"'` + "`" + `<>\\^{}|\[\],)`
 )
 
-// queryChar matches one character of a query, or a quoted query value whole. Tendermint RPC takes
-// a string parameter JSON-quoted ("abci_query?path="/store/acc/key"&apikey=<key>"), and clients
-// send the quotes raw, so a quote that follows "=" opens a value and the next one closes it: the
-// match stopped at the opening quote, as at any other, and the query past the closing one stood.
-// A value holds no space, because a url holds no raw space; a quote that never closes still ends
-// the url. The quoted form is the first alternative because the match is leftmost-first:
-// the single-character form would take the "=" alone, and the quote would end the match.
+// queryChar matches one character of a query, or a quoted query value whole: a quote that follows
+// "=" opens a value and the next one closes it, as when a client sends a JSON-quoted string parameter
+// raw ("abci_query?path="/store/acc/key"&key=v"). A value holds no space, because a url holds no raw
+// space; a quote that never closes still ends the url. The quoted form is the first alternative
+// because the match is leftmost-first: the single-character form would take the "=" alone, and the
+// quote would end the match.
 //
-// A quoted value holds none of ",{}[]" either. A url at the end of a JSON string whose query ends
-// in "=" (an empty value, base64 padding) is followed by the string's closing quote, and the next
-// quote is the next key's: read as a quoted value, the match took ",\"b" with it, and a redacted
-// JSON body lost the key and was no longer JSON.
+// A quoted value holds none of ",{}[]" either: a url at the end of a JSON string whose query ends in
+// "=" (an empty value, base64 padding) is followed by the string's closing quote, and the next quote
+// is the next key's, which a quoted value must not reach, or a redacted JSON body would lose that key.
 const queryChar = `(?:="[^"\s,{}\[\]]*"|[^` + queryStop + `])`
 
 // urlInText matches a scheme-qualified url inside arbitrary text. Anchoring on

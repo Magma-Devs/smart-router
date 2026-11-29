@@ -1,6 +1,7 @@
 package utils
 
 import (
+	"fmt"
 	"math/rand"
 	"regexp"
 	"strings"
@@ -65,6 +66,15 @@ func registerCutValues(t *testing.T) {
 	RegisterSecrets(cutRegistered...)
 }
 
+// sweepStep is how far apart the offsets a sweep tries are: every one, or every seventh under the race
+// detector (raceEnabled).
+func sweepStep() int {
+	if raceEnabled {
+		return 7
+	}
+	return 1
+}
+
 // CutMiddleRedacted is CutMiddle(RedactSecrets(s)), byte for byte, with a secret of every shape at
 // every offset of every filler: across either cut, in the part the cut drops, and at either end.
 // And where redacting the whole text withholds the secret, no fragment of it survives the cut, or
@@ -75,7 +85,7 @@ func TestCutMiddleRedacted_IsRedactThenCutAtEveryOffset(t *testing.T) {
 	cases, withheld := 0, 0
 	for _, shape := range cutShapes {
 		for _, filler := range cutFillers {
-			for i := 0; i <= len(filler.text); i++ {
+			for i := 0; i <= len(filler.text); i += sweepStep() {
 				s := filler.text[:i] + shape.token + filler.text[i:]
 				whole := RedactSecrets(s)
 				for _, cut := range testCuts {
@@ -108,10 +118,56 @@ func fragment(out, secret string) string {
 	return ""
 }
 
-// Random texts built from url pieces, registered values, split bytes and runs: CutMiddleRedacted is
-// CutMiddle(RedactSecrets(s)) for each.
-func TestCutMiddleRedacted_IsRedactThenCutOnRandomTexts(t *testing.T) {
+// checkCut returns whether cutMiddleRedacted's output on s is CutMiddle(redactSecretsWith(r, s)), and
+// an error unless it is that where it says so, or else a shorter form of it: a head that starts the
+// whole redaction and is no longer than the whole cut's head, and a tail that ends it and is no longer
+// than the whole cut's tail. A shorter form shows nothing the whole cut withholds.
+func checkCut(r *secretRedactor, s string, head, tail int, marker string) (bool, error) {
+	cut := checkedCut(r, s, head, tail, marker)
+	return cut.exact, cut.err
+}
+
+// checkedCutResult is checkCut's verdict with the cut's output and the whole redaction of s.
+type checkedCutResult struct {
+	got, whole string
+	exact      bool
+	err        error
+}
+
+func checkedCut(r *secretRedactor, s string, head, tail int, marker string) checkedCutResult {
+	got, _, exact := cutMiddleRedacted(r, s, head, tail, marker)
+	whole := redactSecretsWith(r, s)
+	result := checkedCutResult{got: got, whole: whole, exact: exact}
+	if exact {
+		if want := CutMiddle(whole, head, tail, marker); got != want {
+			result.err = fmt.Errorf("an exact cut differs:\n got %q\nwant %q", got, want)
+		}
+		return result
+	}
+	reach := cutReach(r, head, tail)
+	front, _, _ := headPart(r, s, head, head+1+reach)
+	back, _, _ := tailPart(r, s, tail, len(s)-tail-reach)
+	wantHead, wantTail := len(whole), len(whole)
+	if head+tail < len(whole) {
+		wantHead = runeStartAtOrBefore(whole, head)
+		wantTail = len(whole) - runeStartAtOrAfter(whole, len(whole)-tail)
+	}
+	switch {
+	case got != front+marker+back:
+		result.err = fmt.Errorf("the output %q is not its head, the marker and its tail", got)
+	case !strings.HasPrefix(whole, front) || len(front) > wantHead:
+		result.err = fmt.Errorf("the head %q does not start the whole cut's head %q", front, whole[:wantHead])
+	case !strings.HasSuffix(whole, back) || len(back) > wantTail:
+		result.err = fmt.Errorf("the tail %q does not end the whole cut's tail %q", back, whole[len(whole)-wantTail:])
+	}
+	return result
+}
+
+// Random texts built from url pieces, registered values, split bytes and runs, short and long:
+// CutMiddleRedacted is the whole cut, or a shorter form of it, for each. Most are the whole cut.
+func TestCutMiddleRedacted_OnRandomTextsIsTheWholeCutOrShorter(t *testing.T) {
 	registerCutValues(t)
+	r := configuredSecrets.Load()
 	pieces := []string{
 		"https://", "http://", "wss:", ":\\/\\/", "//", "/", "\\/", "?", "#", "&", "=", `="`, `"`, "'",
 		"node.example.com", "a.b", ".", ":", ":443", "8080", "localhost", "local", "host", "v2", "apikey=",
@@ -121,9 +177,10 @@ func TestCutMiddleRedacted_IsRedactThenCutOnRandomTexts(t *testing.T) {
 		"CapValueK7mQ", "t0kQ8rW2eY6",
 	}
 	rng := rand.New(rand.NewSource(1))
-	for iter := 0; iter < 4000; iter++ {
+	exact, total := 0, 0
+	for iter := 0; iter < 4000/sweepStep(); iter++ {
 		var b strings.Builder
-		size := 260 + rng.Intn(900)
+		size := 260 + rng.Intn(3000)
 		for b.Len() < size {
 			b.WriteString(pieces[rng.Intn(len(pieces))])
 			if rng.Intn(4) == 0 {
@@ -132,33 +189,68 @@ func TestCutMiddleRedacted_IsRedactThenCutOnRandomTexts(t *testing.T) {
 		}
 		s := b.String()
 		for _, cut := range testCuts {
-			want := CutMiddle(RedactSecrets(s), cut.head, cut.tail, cut.marker)
-			if got := CutMiddleRedacted(s, cut.head, cut.tail, cut.marker); got != want {
-				t.Fatalf("text %d, %s: %q\n got %q\nwant %q", iter, cut.name, s, got, want)
+			isExact, err := checkCut(r, s, cut.head, cut.tail, cut.marker)
+			require.NoError(t, err, "text %d, %s: %q", iter, cut.name, s)
+			total++
+			if isExact {
+				exact++
 			}
+		}
+	}
+	require.Greater(t, exact, total/2, "most random texts, dense as they are in url pieces, are cut whole-exactly")
+}
+
+// Replies of 4 KB, 64 KB and 1 MB, and texts built to keep a part from finding a place to stop: the
+// cut redacts no more of them than its windows and its reach past each, whatever their size, and
+// shows nothing the whole cut withholds. The reply shapes are cut whole-exactly at the head.
+func TestCutMiddleRedacted_RedactsOnlyTheWindows(t *testing.T) {
+	registerCutValues(t)
+	r := configuredSecrets.Load()
+	bound := 150 + 100 + 2*cutReach(r, 150, 100) + 1
+	for _, reply := range cutTestReplies() {
+		for _, size := range []int{4 << 10, 64 << 10, 1 << 20} {
+			s := reply.build(size)
+			out, redacted, _ := cutMiddleRedacted(r, s, 150, 100, "...Truncated...")
+			require.LessOrEqual(t, redacted, bound, "%s, %d bytes: redacted %d bytes", reply.name, size, redacted)
+			if raceEnabled && size > 64<<10 {
+				continue
+			}
+			_, err := checkCut(r, s, 150, 100, "...Truncated...")
+			require.NoError(t, err, "%s, %d bytes", reply.name, size)
+			whole := RedactSecrets(s)
+			require.True(t, strings.HasPrefix(out, whole[:runeStartAtOrBefore(whole, 150)]), "%s, %d bytes: the head is the whole cut's", reply.name, size)
+		}
+	}
+	for _, crafted := range cutCraftedTexts() {
+		for _, size := range []int{64 << 10, 1 << 20, 4 << 20} {
+			s := crafted.build(size)
+			_, redacted, _ := cutMiddleRedacted(r, s, 150, 100, "...Truncated...")
+			require.LessOrEqual(t, redacted, bound, "%s, %d bytes: redacted %d bytes", crafted.name, size, redacted)
+			if raceEnabled && size > 64<<10 {
+				continue
+			}
+			_, err := checkCut(r, s, 150, 100, "...Truncated...")
+			require.NoError(t, err, "%s, %d bytes", crafted.name, size)
 		}
 	}
 }
 
-// Replies of 4 KB, 64 KB and 1 MB: CutMiddleRedacted redacts no more of them than its windows and
-// the way to the nearest split points, whatever their size. A reply with no split point near a
-// window is the exception, redacted whole: one url spanning it.
-func TestCutMiddleRedacted_RedactsOnlyTheWindows(t *testing.T) {
-	registerCutValues(t)
-	r := configuredSecrets.Load()
-	for _, reply := range cutTestReplies() {
-		for _, size := range []int{4 << 10, 64 << 10, 1 << 20} {
-			s := reply.build(size)
-			out, redacted := cutMiddleRedacted(r, s, 150, 100, "...Truncated...")
-			require.Equal(t, CutMiddle(RedactSecrets(s), 150, 100, "...Truncated..."), out, "%s, %d bytes", reply.name, size)
-			require.LessOrEqual(t, redacted, 1024, "%s, %d bytes: redacted %d bytes", reply.name, size, redacted)
-		}
+// cutCraftedTexts are texts where no split point sits near a window: one url spanning the head, a run
+// of anchors and run-cut bytes, a key at the end of a url longer than the reach, and a run with no
+// split byte at all. Redacting such a text whole costs its length.
+func cutCraftedTexts() []cutTestReply {
+	return []cutTestReply{
+		{"one url spanning the head", func(size int) string {
+			return `{"jsonrpc":"2.0","id":1,"method":"eth_call","params":["https://a.example.com/` + strings.Repeat("a", size) + `"]}`
+		}},
+		{"an anchored run", func(size int) string {
+			return `{"jsonrpc":"2.0","id":1,"method":"eth_call","params":["` + strings.Repeat("a.b:1/", size/6) + `"]}`
+		}},
+		{"a key at the end of a long url", func(size int) string {
+			return strings.Repeat("prefix ", 40) + "https://node.example.com/" + strings.Repeat("a", size) + "?apikey=Qk9xMz3Lp7Rt2Vw5"
+		}},
+		{"one run", func(size int) string { return strings.Repeat("abcdefghij", size/10) }},
 	}
-	// One url spanning the head's window: its end decides what the head shows, so it is redacted whole.
-	s := "https://node.example.com/" + strings.Repeat("a", 4096) + "?apikey=Qk9xMz3Lp7Rt2Vw5" + strings.Repeat(" tail", 100)
-	out, redacted := cutMiddleRedacted(r, s, 150, 100, "...Truncated...")
-	require.Equal(t, CutMiddle(RedactSecrets(s), 150, 100, "...Truncated..."), out)
-	require.Greater(t, redacted, 4096)
 }
 
 type cutTestReply struct {
@@ -238,4 +330,187 @@ func TestCutMiddleRedacted_ShortAndDegenerate(t *testing.T) {
 	require.Equal(t, "abc", FormatLongStringRedacted("abc", 200), "a msg the cut keeps whole is left to the log layer")
 	long := strings.Repeat("a", 140) + "CapValueK7mQ2xR9vT4wY8zB3nH6jL5pD" + strings.Repeat("b", 100)
 	require.Equal(t, FormatLongString(RedactSecrets(long), 200), FormatLongStringRedacted(long, 200))
+}
+
+// A long text with a secret of every shape at offsets in and around both windows and their reach:
+// the cut is the whole cut, or a shorter form of it, and where redacting the whole text withholds
+// the secret, no fragment of it survives the cut, or the log layer's pass over it. In compact JSON and
+// prose, split points sit near every window, so those cuts are the whole cut.
+func TestCutMiddleRedacted_LongTextsAreNeverLessRedactedThanTheWholeCut(t *testing.T) {
+	registerCutValues(t)
+	r := configuredSecrets.Load()
+	for _, cut := range testCuts {
+		reach := cutReach(r, cut.head, cut.tail)
+		size := cut.head + cut.tail + 2*reach + 400
+		for _, filler := range cutFillers {
+			text := strings.Repeat(filler.text, size/len(filler.text)+1)[:size]
+			// Every offset near a window's edge or its reach's, and every fifth elsewhere in them.
+			edges := []int{cut.head, cut.head + 1 + reach, len(text) - cut.tail, len(text) - cut.tail - reach}
+			var offsets []int
+			near := func(i int) bool {
+				for _, e := range edges {
+					if i >= e-48 && i <= e+8 {
+						return true
+					}
+				}
+				return false
+			}
+			for i := 0; i <= len(text); i++ {
+				inHead, inTail := i <= cut.head+1+reach+8, i >= len(text)-cut.tail-reach-48
+				if (inHead || inTail) && (near(i) || i%5 == 0) && i%sweepStep() == 0 {
+					offsets = append(offsets, i)
+				}
+			}
+			for _, shape := range cutShapes {
+				exact := 0
+				for _, i := range offsets {
+					s := text[:i] + shape.token + text[i:]
+					checked := checkedCut(r, s, cut.head, cut.tail, cut.marker)
+					require.NoError(t, checked.err, "%s, %s, %s, offset %d", cut.name, filler.name, shape.name, i)
+					if checked.exact {
+						exact++
+					}
+					if fragment(checked.whole, shape.secret) == "" {
+						require.Empty(t, fragment(RedactSecrets(checked.got), shape.secret), "%s, %s, %s, offset %d: %q", cut.name, filler.name, shape.name, i, checked.got)
+					}
+				}
+				if filler.name == "compact JSON" || filler.name == "prose" {
+					require.Equal(t, len(offsets), exact, "%s, %s, %s: every cut is the whole cut", cut.name, filler.name, shape.name)
+				}
+			}
+		}
+	}
+}
+
+// The cut's cost is flat in the size of the text: how much of it gets redacted is bounded by the
+// windows and the reach, for a reply, a request body and a text built so that redacting it whole
+// costs its length.
+func TestCutMiddleRedacted_CostIsFlatInTheTextsSize(t *testing.T) {
+	registerCutValues(t)
+	r := configuredSecrets.Load()
+	texts := append(cutTestReplies(), cutCraftedTexts()...)
+	texts = append(texts, cutTestReply{"a raw transaction", func(size int) string {
+		return `{"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransaction","params":["0x` + strings.Repeat("f86c0985", size/8) + `"]}`
+	}})
+	for _, cut := range testCuts {
+		bound := cut.head + cut.tail + 2*cutReach(r, cut.head, cut.tail) + 1
+		for _, text := range texts {
+			for _, size := range []int{4 << 10, 1 << 20, 4 << 20} {
+				_, redacted, _ := cutMiddleRedacted(r, text.build(size), cut.head, cut.tail, cut.marker)
+				require.LessOrEqual(t, redacted, bound, "%s, %s, %d bytes", cut.name, text.name, size)
+			}
+		}
+	}
+}
+
+// BenchmarkCutMiddleRedacted times the request body's cut at 64 KB, 1 MB and 4 MB for a text built
+// so that redacting it whole costs its length, and for a raw transaction. Each size costs the same.
+func BenchmarkCutMiddleRedacted(b *testing.B) {
+	saved := configuredSecrets.Load()
+	b.Cleanup(func() { configuredSecrets.Store(saved) })
+	configuredSecrets.Store(nil)
+	RegisterSecrets(cutRegistered...)
+	texts := append(cutCraftedTexts(), cutTestReply{"a raw transaction", func(size int) string {
+		return `{"jsonrpc":"2.0","id":1,"method":"eth_sendRawTransaction","params":["0x` + strings.Repeat("f86c0985", size/8) + `"]}`
+	}})
+	for _, text := range texts {
+		for _, size := range []int{64 << 10, 1 << 20, 4 << 20} {
+			s := text.build(size)
+			b.Run(fmt.Sprintf("%s/%dKB", text.name, size>>10), func(b *testing.B) {
+				for i := 0; i < b.N; i++ {
+					_ = RedactSecrets(FormatLongStringRedacted(s, 200))
+				}
+			})
+		}
+	}
+}
+
+// CutHeadRedacted keeps the start of the redacted text and no fragment of a secret: a registered
+// value at every offset across the cut, in a text longer than its reach, and a key in a url that
+// spans the cut. A text no longer than the cut comes back as is.
+func TestCutHeadRedacted_KeepsAStartOfTheRedactionAndNoFragment(t *testing.T) {
+	registerCutValues(t)
+	const limit = 1024
+	require.Equal(t, "short", CutHeadRedacted("short", limit, "..."))
+	filler := strings.Repeat("the node answered with an error, then ", 100)
+	for _, shape := range cutShapes {
+		for i := limit - 60; i <= limit+10; i++ {
+			s := filler[:i] + shape.token + filler[i:]
+			got := CutHeadRedacted(s, limit, "...")
+			require.True(t, strings.HasSuffix(got, "..."), "offset %d", i)
+			head := strings.TrimSuffix(got, "...")
+			require.True(t, strings.HasPrefix(RedactSecrets(s), head), "%s, offset %d: %q starts the redaction", shape.name, i, head)
+			require.LessOrEqual(t, len(head), limit)
+			if fragment(RedactSecrets(s), shape.secret) == "" {
+				require.Empty(t, fragment(RedactSecrets(got), shape.secret), "%s, offset %d: %q", shape.name, i, got)
+			}
+		}
+	}
+	// A url spanning the cut, longer than the reach: the url is left out.
+	s := strings.Repeat("x", 1000) + " https://node.example.com/" + strings.Repeat("a", 8192) + "?apikey=Qk9xMz3Lp7Rt2Vw5"
+	got := CutHeadRedacted(s, limit, "...")
+	require.NotContains(t, got, "aaaa")
+	require.True(t, strings.HasPrefix(RedactSecrets(s), strings.TrimSuffix(got, "...")))
+}
+
+// The split points rest on what the url patterns match, read off by hand in cutClass and anchorAt.
+// Every match of every url pattern, over random texts drawn from the patterns' alphabets, holds an
+// anchor; holds its first anchor before any run-cut byte; and keeps the bytes before that anchor at
+// the start of its redaction. Editing a pattern without the classes fails here.
+func TestURLPatternsAgreeWithTheCutsByteClasses(t *testing.T) {
+	pieces := []string{
+		"https", "wss", "grpc", "a", "Z", "0", "9", "+", "-", ".", ":", "://", ":\\/\\/", "\\/", "/", "?", "#", "=",
+		`="`, `"`, "'", "&", ";", "@", "user:pass@", "node.example.com", "a.b", "x-y.z1", ":443", ":8080", "localhost",
+		"localhos", "l", "v2", "apikey=", "%2F", "~", "!", "*", "$", "_", "é", "€", "[redacted]", "/[redacted]",
+	}
+	type pattern struct {
+		re     *regexp.Regexp
+		redact func(string) string
+	}
+	patterns := map[string]pattern{
+		"urlInText":           {urlInText, RedactURL},
+		"escapedURLInText":    {escapedURLInText, redactEscapedURL},
+		"schemeLessURLInText": {schemeLessURLInText, RedactURL},
+	}
+	rng := rand.New(rand.NewSource(3))
+	matches := 0
+	for iter := 0; iter < 30000; iter++ {
+		var b strings.Builder
+		for j := 0; j < 10; j++ {
+			b.WriteString(pieces[rng.Intn(len(pieces))])
+		}
+		s := b.String()
+		for name, p := range patterns {
+			for _, m := range p.re.FindAllStringIndex(s, -1) {
+				matches++
+				first := -1
+				for k := m[0]; k < m[1] && first < 0; k++ {
+					if anchorAt(s, k) {
+						first = k
+					}
+				}
+				require.GreaterOrEqual(t, first, 0, "%s matched %q in %q with no anchor", name, s[m[0]:m[1]], s)
+				for k := m[0]; k < first; k++ {
+					require.Zero(t, cutClass[s[k]]&cutRunCut, "%s matched %q in %q: a run-cut byte before its anchor", name, s[m[0]:m[1]], s)
+				}
+				require.True(t, strings.HasPrefix(p.redact(s[m[0]:m[1]]), s[m[0]:first]), "%s matched %q in %q: its redaction drops a byte before its anchor", name, s[m[0]:m[1]], s)
+			}
+		}
+	}
+	require.Greater(t, matches, 4000, "the texts match the patterns often enough to test them")
+}
+
+// A byte that is not UTF-8 at a window's edge: CutMiddle's cut backs off to where a rune starts, so
+// the whole cut's head can be a few bytes short of head, and a shorter head keeps no more than it.
+func TestCutMiddleRedacted_AShorterPartKeepsNoMoreThanTheWholeCut(t *testing.T) {
+	r := newSecretRedactor(map[string]struct{}{"sl/ash:8080x": {}, "1234efgh5678": {}, "%2Fenc12345": {}})
+	for _, s := range []string{
+		"\r\xa9%2Fenc12345:1234efgh56788sl%2Fash%3A8=",
+		"\r\xa9%2Fenc12345:1234efgh56788sl%2Fash%3A8=" + strings.Repeat("\xa9", 40),
+	} {
+		for _, hl := range [][2]int{{1, 1}, {2, 3}, {3, 1}} {
+			_, err := checkCut(r, s, hl[0], hl[1], "...")
+			require.NoError(t, err, "%q, head %d, tail %d", s, hl[0], hl[1])
+		}
+	}
 }
