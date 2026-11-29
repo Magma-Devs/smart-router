@@ -886,12 +886,17 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	// a node error at the transport level too: unlike the Cosmos carve-out for a read, it is never
 	// the chain's answer about anything, on a read or a write, so the broadcast waits for a sibling
 	// and the reply never reaches the cache (tryCacheWriteResolved's node-error gate).
+	//
+	// A 2xx that is an HTML page answering a write (restMessage.IsHTMLPageInPlaceOfAWriteReply,
+	// MAG-3971) is a node error too: it is not the node's answer at all, and must not count as proof
+	// the endpoint served.
 	var isNodeError bool
 	switch {
 	case response.StatusCode == 429:
 		isNodeError = false
 	case response.StatusCode == 0 || (response.StatusCode >= 200 && response.StatusCode < 300):
-		isNodeError = hasError && (restMessage.RefusesTransaction(response.Body) || restMessage.IsTronServletError(response.Body))
+		isNodeError = hasError && (restMessage.RefusesTransaction(response.Body) || restMessage.IsTronServletError(response.Body) ||
+			restMessage.IsHTMLPageInPlaceOfAWriteReply(response.Body))
 	default:
 		isNodeError = hasError
 	}
