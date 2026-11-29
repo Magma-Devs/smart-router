@@ -229,3 +229,156 @@ func TestConnPool_AnExclusivePoolNeverPutsTwoSlotsOnAConnection(t *testing.T) {
 	require.EqualValues(t, 3, dials.Load(), "it dials a connection of its own")
 	require.EqualValues(t, 1, third.slots())
 }
+
+// newExclusiveTestPool is an exclusive pool that may open maxConnections connections, each dialed
+// by dial.
+func newExclusiveTestPool(maxConnections int, dial func(context.Context) (*fakePooledConn, error)) *connPool[*fakePooledConn] {
+	pool := newConnPool(poolVocabulary{name: "test", slotAttr: "existingSlots"}, "ws://upstream.test", dial, wsReconnectPolicy, 1, maxConnections, 100)
+	pool.exclusive = true
+	return pool
+}
+
+// An exclusive pool dials off its lock. A dial the node is slow to answer holds up neither another
+// slot's dial nor a release, which takes the lock to retire its connection. Each dial holds a place
+// while it runs, so the slots held and the dials in flight never pass maxConnections between them:
+// a take that finds every place taken is refused at once.
+func TestConnPool_AnExclusivePoolDialsOffItsLock(t *testing.T) {
+	gate := make(chan struct{})
+	var gated atomic.Bool
+	var inDial atomic.Int32
+	pool := newExclusiveTestPool(3, func(ctx context.Context) (*fakePooledConn, error) {
+		if gated.Load() {
+			inDial.Add(1)
+			defer inDial.Add(-1)
+			select {
+			case <-gate:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		return newFakePooledConn(), nil
+	})
+	ctx := context.Background()
+
+	held, err := pool.take(ctx, true)
+	require.NoError(t, err)
+	gated.Store(true)
+	dialed := make(chan *fakePooledConn, 2)
+	for range 2 {
+		go func() {
+			conn, err := pool.take(ctx, true)
+			assert.NoError(t, err)
+			dialed <- conn
+		}()
+	}
+	require.Eventually(t, func() bool { return inDial.Load() == 2 }, 2*time.Second, time.Millisecond, "the two dials run side by side")
+
+	refused := make(chan error, 1)
+	go func() {
+		_, err := pool.take(ctx, true)
+		refused <- err
+	}()
+	select {
+	case err := <-refused:
+		require.ErrorIs(t, err, ErrNoFreeUpstreamConnection, "a slot held and two dials in flight take every place")
+	case <-time.After(2 * time.Second):
+		t.Fatal("a take waited on another's dial")
+	}
+
+	released := make(chan struct{})
+	go func() {
+		pool.release(held)
+		close(released)
+	}()
+	select {
+	case <-released:
+	case <-time.After(2 * time.Second):
+		t.Fatal("a release waited on another's dial")
+	}
+	require.Eventually(t, held.closed.Load, time.Second, time.Millisecond)
+
+	close(gate)
+	first, second := <-dialed, <-dialed
+	require.NotSame(t, first, second)
+	require.EqualValues(t, 1, first.slots())
+	require.EqualValues(t, 1, second.slots())
+	require.Equal(t, 2, pool.ConnectionCount())
+}
+
+// A dial that ends after the pool closed brings back a connection nobody will release: it is
+// closed, and the take fails.
+func TestConnPool_ADialThatOutlivesItsPoolIsClosed(t *testing.T) {
+	gate := make(chan struct{})
+	started := make(chan struct{})
+	dialedConn := newFakePooledConn()
+	pool := newExclusiveTestPool(1, func(context.Context) (*fakePooledConn, error) {
+		close(started)
+		<-gate
+		return dialedConn, nil
+	})
+	result := make(chan error, 1)
+	go func() {
+		_, err := pool.take(context.Background(), true)
+		result <- err
+	}()
+	<-started
+	require.NoError(t, pool.Close())
+	close(gate)
+	require.ErrorContains(t, <-result, "pool is closed")
+	require.True(t, dialedConn.closed.Load())
+	require.Zero(t, pool.ConnectionCount())
+}
+
+// A slot that replaces one its holder releases afterwards, as a restore's does, takes the held
+// slot's place: a full exclusive pool serves it, and no other take can claim the place between the
+// replacement and the release.
+func TestConnPool_AReplacementTakesTheReplacedSlotsPlace(t *testing.T) {
+	pool := newExclusiveTestPool(1, func(context.Context) (*fakePooledConn, error) { return newFakePooledConn(), nil })
+	ctx := context.Background()
+
+	old, err := pool.take(ctx, true)
+	require.NoError(t, err)
+	_, err = pool.take(ctx, true)
+	require.ErrorIs(t, err, ErrNoFreeUpstreamConnection)
+
+	replacement, err := pool.takeReplacement(ctx)
+	require.NoError(t, err, "the replacement takes the held slot's place")
+	require.NotSame(t, old, replacement)
+	_, err = pool.take(ctx, true)
+	require.ErrorIs(t, err, ErrNoFreeUpstreamConnection, "no other take claims the place before the release")
+
+	pool.release(old)
+	require.Eventually(t, old.closed.Load, time.Second, time.Millisecond)
+	_, err = pool.take(ctx, true)
+	require.ErrorIs(t, err, ErrNoFreeUpstreamConnection, "the replacement holds the one place")
+	pool.release(replacement)
+	_, err = pool.take(ctx, true)
+	require.NoError(t, err)
+}
+
+// A connection that died keeps its place while its slot is held: its subscription is restoring and
+// takes a connection in that place. The pool drops the dead connection, but no other take gets its
+// place.
+func TestConnPool_ADeadConnectionKeepsItsPlaceWhileItsSlotIsHeld(t *testing.T) {
+	var dials atomic.Int32
+	pool := newExclusiveTestPool(1, func(context.Context) (*fakePooledConn, error) {
+		dials.Add(1)
+		return newFakePooledConn(), nil
+	})
+	ctx := context.Background()
+
+	dead, err := pool.take(ctx, true)
+	require.NoError(t, err)
+	dead.healthy.Store(false)
+	_, err = pool.take(ctx, true)
+	require.ErrorIs(t, err, ErrNoFreeUpstreamConnection)
+	require.EqualValues(t, 1, dials.Load(), "nothing was dialed into the dead connection's place")
+	require.Zero(t, pool.ConnectionCount(), "the dead connection left the pool")
+
+	restored, err := pool.takeReplacement(ctx)
+	require.NoError(t, err, "the restore takes the place")
+	pool.release(dead)
+	require.EqualValues(t, 1, restored.slots())
+	_, err = pool.take(ctx, true)
+	require.ErrorIs(t, err, ErrNoFreeUpstreamConnection)
+}

@@ -29,8 +29,8 @@ import (
 //     the current ledger, "transactions" with {}, and each pushes its frames every pushEvery;
 //   - subscribe without them, such as one whose streams are nested in params, subscribes the
 //     socket to nothing and is answered with {};
-//   - a stream named in rippledRefusals is refused with that error, and any other unknown stream
-//     with malformedStream;
+//   - an account named in rippledRefusals is refused with that error, and a stream other than
+//     those two with malformedStream;
 //   - unsubscribe takes the same top-level fields.
 //
 // Errors and pushes have rippled's shapes: an error is a name at the reply's top level, and a push
@@ -54,11 +54,13 @@ type rippledSocket struct {
 	streams map[string]bool
 }
 
-// rippledRefusals are the errors rippled answers a subscribe with, by a stream name that stands
-// for each in these tests.
+// rippledRefusals are the errors rippled answers a subscribe with, by an account that stands for
+// each in these tests. The router refuses a stream no XRP Ledger node publishes itself, so a
+// refusal from the node is asked for by account.
 var rippledRefusals = map[string]string{
-	"busy":   `"error":"tooBusy","error_code":9,"error_message":"The server is too busy to help you now."`,
-	"broken": `"error":"internal","error_code":73,"error_message":"Internal error."`,
+	"rMalformed": `"error":"actMalformed","error_code":35,"error_message":"Account malformed."`,
+	"rBusy":      `"error":"tooBusy","error_code":9,"error_message":"The server is too busy to help you now."`,
+	"rBroken":    `"error":"internal","error_code":73,"error_message":"Internal error."`,
 }
 
 func newRippledNode(t *testing.T) *rippledNode {
@@ -109,15 +111,18 @@ func (n *rippledNode) answer(sock *rippledSocket, req map[string]json.RawMessage
 	reply := func(result string) {
 		sock.write(`{"id":` + id + `,"result":` + result + `,"status":"success","type":"response"}`)
 	}
-	var streams []string
+	var streams, accounts []string
 	_ = json.Unmarshal(req["streams"], &streams)
+	_ = json.Unmarshal(req["accounts"], &accounts)
 	switch method {
 	case "subscribe":
-		for _, stream := range streams {
-			if refusal, refused := rippledRefusals[stream]; refused {
+		for _, account := range accounts {
+			if refusal, refused := rippledRefusals[account]; refused {
 				sock.write(`{` + refusal + `,"id":` + id + `,"status":"error","type":"response"}`)
 				return
 			}
+		}
+		for _, stream := range streams {
 			if stream != "ledger" && stream != "transactions" {
 				sock.write(`{"error":"malformedStream","error_code":71,"error_message":"Stream malformed.","id":` + id + `,"status":"error","type":"response"}`)
 				return
@@ -280,9 +285,16 @@ func streamsParams(streams ...string) interface{} {
 
 func subscribeXRPL(t *testing.T, manager *DirectWSSubscriptionManager, wsUID, id string, params interface{}) (*pairingtypes.RelayReply, <-chan *pairingtypes.RelayReply, error) {
 	t.Helper()
+	return subscribeXRPLFrom(t, manager, "10.0.0.1", wsUID, id, params)
+}
+
+// subscribeXRPLFrom is subscribeXRPL from the client at consumerIp: a client of its own, each
+// with its own share of the per-client cap on XRP Ledger subscriptions.
+func subscribeXRPLFrom(t *testing.T, manager *DirectWSSubscriptionManager, consumerIp, wsUID, id string, params interface{}) (*pairingtypes.RelayReply, <-chan *pairingtypes.RelayReply, error) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	return manager.StartSubscription(ctx, xrplRequest(t, "subscribe", id, params), "dapp", "10.0.0.1", wsUID, nil)
+	return manager.StartSubscription(ctx, xrplRequest(t, "subscribe", id, params), "dapp", consumerIp, wsUID, nil)
 }
 
 func nextPushTo(t *testing.T, pushes <-chan *pairingtypes.RelayReply) []byte {
@@ -443,14 +455,14 @@ func TestXRPLSubscription_TheLastClientGoneTellsTheNode(t *testing.T) {
 // booked only when it says the endpoint is at fault, and held off when it says the node is busy.
 func TestXRPLSubscription_ANodesRefusalIsReadByItsName(t *testing.T) {
 	for _, tc := range []struct {
-		stream  string
+		account string
 		name    string
 		scored  bool
 		heldOff bool
 	}{
-		{stream: "bogus", name: "malformedStream"},
-		{stream: "busy", name: "tooBusy", heldOff: true},
-		{stream: "broken", name: "internal", scored: true},
+		{account: "rMalformed", name: "actMalformed"},
+		{account: "rBusy", name: "tooBusy", heldOff: true},
+		{account: "rBroken", name: "internal", scored: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reg := withFreshRelayHoldoff(t)
@@ -458,7 +470,7 @@ func TestXRPLSubscription_ANodesRefusalIsReadByItsName(t *testing.T) {
 			opt := &tallyOptimizer{}
 			manager := newXRPLManager(t, node, opt, nil)
 
-			_, _, err := subscribeXRPL(t, manager, "ws-1", `1`, streamsParams(tc.stream))
+			_, _, err := subscribeXRPL(t, manager, "ws-1", `1`, accountParams(tc.account))
 			require.Error(t, err)
 			require.Contains(t, err.Error(), tc.name)
 
@@ -477,8 +489,16 @@ func TestXRPLSubscription_ANodesRefusalIsReadByItsName(t *testing.T) {
 // book to follow. Anything else would subscribe the node to nothing, so the router refuses it
 // without asking the node, or opening a connection to it, and books nothing. An object that names
 // nothing took a connection of its own for a subscription to nothing, and ten of them filled the
-// url's pool.
+// url's pool. A subscribe the node would refuse for its shape is refused the same way: each one
+// cost the url a connection's handshake, dialed and closed for a refusal.
 func TestXRPLSubscription_ParamsThatNameNothingAreNotSent(t *testing.T) {
+	book := func(sides ...string) map[string]interface{} {
+		entry := map[string]interface{}{}
+		for _, side := range sides {
+			entry[side] = map[string]interface{}{"currency": "XRP"}
+		}
+		return entry
+	}
 	for _, tc := range []struct {
 		name   string
 		params interface{}
@@ -489,6 +509,12 @@ func TestXRPLSubscription_ParamsThatNameNothingAreNotSent(t *testing.T) {
 		{name: "an object that names nothing to follow", params: []interface{}{map[string]interface{}{"n": 0}}},
 		{name: "empty lists", params: []interface{}{map[string]interface{}{"streams": []interface{}{}, "accounts": []interface{}{}}}},
 		{name: "a webhook url alone", params: []interface{}{map[string]interface{}{"url": "http://hook.example"}}},
+		{name: "a stream no XRP Ledger node publishes", params: streamsParams("bogus")},
+		{name: "a stream beside one that is", params: streamsParams("ledger", "bogus")},
+		{name: "streams that are not a list", params: []interface{}{map[string]interface{}{"streams": "ledger"}}},
+		{name: "an account that is not a string", params: []interface{}{map[string]interface{}{"accounts": []interface{}{7}}}},
+		{name: "a book without its taker_gets", params: []interface{}{map[string]interface{}{"books": []interface{}{book("taker_pays")}}}},
+		{name: "an api_version that is not a version", params: []interface{}{map[string]interface{}{"streams": []interface{}{"ledger"}, "api_version": "two"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			withFreshRelayHoldoff(t)
@@ -509,8 +535,8 @@ func TestXRPLSubscription_ParamsThatNameNothingAreNotSent(t *testing.T) {
 
 // Each XRPL subscription takes a connection of its own, so a url serves as many at once as its pool
 // may open connections. The next is refused by the router itself, without asking the node, and is
-// not booked; the refusal names no node. The url is held off for subscriptions, so selection places
-// the next ones on a url with room while one is left.
+// not booked; the refusal names no node. Nothing is held against the url: selection leaves it out
+// while its pool stays full, and the url's relays and its chain tracker's poll go on.
 func TestXRPLSubscription_EveryConnectionTakenRefusesWithoutBooking(t *testing.T) {
 	registry := withFreshRelayHoldoff(t)
 	node := newRippledNode(t)
@@ -519,16 +545,17 @@ func TestXRPLSubscription_EveryConnectionTakenRefusesWithoutBooking(t *testing.T
 	config.UpstreamPoolMaxConnections = 1
 	manager := newXRPLManager(t, node, opt, config)
 
-	_, _, err := subscribeXRPL(t, manager, "ws-a", `1`, streamsParams("ledger"))
+	_, _, err := subscribeXRPLFrom(t, manager, "10.0.0.1", "ws-a", `1`, streamsParams("ledger"))
 	require.NoError(t, err)
-	_, _, err = subscribeXRPL(t, manager, "ws-b", `1`, streamsParams("transactions"))
+	_, _, err = subscribeXRPLFrom(t, manager, "10.0.0.2", "ws-b", `1`, streamsParams("transactions"))
 	require.ErrorIs(t, err, ErrNoFreeUpstreamConnection)
 	require.NotContains(t, err.Error(), strings.TrimPrefix(node.URL(), "ws://"))
 
 	require.Len(t, node.requestsFor("subscribe"), 1)
 	_, failed := opt.tally()
 	require.Empty(t, failed)
-	require.True(t, registry.HeldOff(node.URL(), node.URL()), "the full url is held off for subscriptions")
+	require.False(t, registry.HeldOff(node.URL(), node.URL()), "the shared registry holds nothing against the url")
+	require.False(t, manager.subscriptionHoldoffs().HeldOff(node.URL(), node.URL()), "nor does the manager's own")
 }
 
 // A node restart ends the socket; the router opens the subscription again the same way, on a new

@@ -16,8 +16,9 @@ import (
 // A node that answers a subscribe with a JSON-RPC error refused it. That is the node's answer, not
 // evidence that the endpoint is broken, so the optimizer gets a failure only when the registry
 // reads the refusal as the endpoint's fault, and a refusal it reads as a rate limit holds the
-// endpoint off instead. A subscribe that never reached the node books nothing either. A subscribe
-// that got no answer at all is scored as before.
+// endpoint off instead. A node that serves as many subscribing clients as it allows is held off
+// for subscriptions alone. A subscribe that never reached the node books nothing and holds nothing
+// off. A subscribe that got no answer at all is scored as before.
 
 func refusedSubscribe(code int, message string) error {
 	return fmt.Errorf("upstream rejected subscribe: %w", &rpcclient.JsonError{Code: code, Message: message})
@@ -36,7 +37,9 @@ func TestWSNoteSubscribeFailure_ANodesRefusalIsReadByTheRegistry(t *testing.T) {
 		chainID string // ETH1 when empty
 		err     error
 		scored  bool
-		heldOff bool
+		heldOff bool // in the shared registry, which the url's relays and chain tracker read
+		// heldOffForSubscriptions is in the manager's own registry, which only its selection reads.
+		heldOffForSubscriptions bool
 	}{
 		{name: "method not found", err: refusedSubscribe(-32601, "the method eth_subscribe does not exist/is not available")},
 		{name: "invalid params", err: refusedSubscribe(-32602, "invalid params")},
@@ -49,19 +52,19 @@ func TestWSNoteSubscribeFailure_ANodesRefusalIsReadByTheRegistry(t *testing.T) {
 		// CometBFT's refusals of a subscribe (MAG-5830). The connection holds as many subscriptions
 		// as the node allows one client, which the router's pooling reaches, or holds this one
 		// already: neither scored nor held off. The node serves as many subscribing clients as it
-		// allows: held off, as a busy endpoint is, and not scored.
+		// allows: held off for subscriptions alone, and not scored.
 		{name: "CometBFT: the connection holds as many subscriptions as a client may", chainID: "TENDERMINT", err: cometBFTRefusal("max_subscriptions_per_client 5 reached")},
 		{name: "CometBFT: the connection already holds this subscription", chainID: "TENDERMINT", err: cometBFTRefusal("already subscribed")},
-		{name: "CometBFT: the node serves as many subscribing clients as it may", chainID: "TENDERMINT", err: cometBFTRefusal("max_subscription_clients 100 reached"), heldOff: true},
+		{name: "CometBFT: the node serves as many subscribing clients as it may", chainID: "TENDERMINT", err: cometBFTRefusal("max_subscription_clients 100 reached"), heldOffForSubscriptions: true},
 		{name: "CometBFT: the same refusal on an IBC chain", chainID: "IBC", err: cometBFTRefusal("max_subscriptions_per_client 5 reached")},
 		// The chain's family decides: an XRP Ledger node's names mean nothing to another chain's rows.
 		{name: "an XRP Ledger node too busy", chainID: "XRP", err: refusedSubscribe(0, "tooBusy: The server is too busy to help you now."), heldOff: true},
 		{name: "an XRP Ledger node's own internal error", chainID: "XRP", err: refusedSubscribe(0, "internal: Internal error."), scored: true},
 		{name: "an XRP Ledger subscribe the router could not build", chainID: "XRP", err: fmt.Errorf("failed to create upstream subscription: %w", errSubscribeNotSent)},
 		{name: "a subscribe rpcclient could not build", err: fmt.Errorf("upstream subscribe failed: %w", fmt.Errorf("built nothing: %w", rpcclient.ErrRequestNotSent))},
-		// The router refused the slot itself, so the node is not scored; the url is held off for
-		// subscriptions, so selection places the next ones on a url with room.
-		{name: "every connection of the url taken", chainID: "XRP", err: fmt.Errorf("failed to get WebSocket connection: %w", ErrNoFreeUpstreamConnection), heldOff: true},
+		// The router refused the slot itself, so the node is not scored, and nothing is held off:
+		// selection leaves the url out while its pool stays full (refusesSubscription).
+		{name: "every connection of the url taken", chainID: "XRP", err: fmt.Errorf("failed to get WebSocket connection: %w", ErrNoFreeUpstreamConnection)},
 		{name: "no answer: the connection failed", err: errors.New("connection refused"), scored: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -84,7 +87,8 @@ func TestWSNoteSubscribeFailure_ANodesRefusalIsReadByTheRegistry(t *testing.T) {
 			} else {
 				require.Empty(t, opt.failures, "a node's refusal is its answer, not a failure of the endpoint")
 			}
-			require.Equal(t, tc.heldOff, reg.HeldOff(url, url))
+			require.Equal(t, tc.heldOff, reg.HeldOff(url, url), "held off in the shared registry")
+			require.Equal(t, tc.heldOffForSubscriptions, dwsm.subscriptionHoldoffs().HeldOff(url, url), "held off for subscriptions alone")
 		})
 	}
 }
@@ -186,4 +190,46 @@ func TestWSSubscribe_ParamsThatMakeNoRequestAreNotScored(t *testing.T) {
 			require.Empty(t, opt.failures, "the node was never asked; the endpoint is not at fault")
 		})
 	}
+}
+
+// A CometBFT node that serves as many subscribing clients as it allows refuses the next subscribe,
+// on any connection. That says nothing of its other requests, so the url is held off for
+// subscriptions alone: the next subscription goes to another url, the url is not scored, and the
+// shared registry, which the url's relays and its chain tracker's poll read, holds nothing. It held
+// the url off there, as a rate limit.
+func TestWSSubscribe_ACometBFTNodeAtItsSubscriberLimitIsHeldOffForSubscriptionsAlone(t *testing.T) {
+	registry := withFreshRelayHoldoff(t)
+	full := newMockSubscriptionServer()
+	full.messageInterval = time.Hour
+	t.Cleanup(full.Close)
+	full.rejectSubscribes.Store(true)
+	refusal := map[string]interface{}{"code": -32603, "message": "Internal error", "data": "max_subscription_clients 100 reached"}
+	full.rejectWith.Store(&refusal)
+	other := newCometBFTWSNode(t)
+	opt := &recordingOptimizer{}
+	manager := NewDirectWSSubscriptionManager(getTestMetricsManager(), "tendermintrpc", "COSMOSHUB", "tendermintrpc",
+		[]*common.NodeUrl{{Url: full.URL()}, {Url: other.url()}}, nil, opt, nil)
+	t.Cleanup(manager.Close)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	_, _, err := manager.StartSubscription(ctx, tendermintSubscribe("tm.event='NewBlock'"), "dapp", "1.1.1.1", "client-a", nil)
+	require.Error(t, err, "the first url is chosen first, and refuses")
+	require.True(t, manager.subscriptionHoldoffs().HeldOff(full.URL(), full.URL()), "held off for subscriptions")
+	require.False(t, registry.HeldOff(full.URL(), full.URL()), "and nowhere the url's relays or chain tracker read")
+	require.Empty(t, opt.snapshotFailures(), "the node answered; it is not scored")
+
+	_, replies, err := manager.StartSubscription(ctx, tendermintSubscribe("tm.event='Tx'"), "dapp", "1.1.1.1", "client-b", nil)
+	require.NoError(t, err)
+	require.Equal(t, 1, other.subscribeCount("tm.event='Tx'"), "the next subscription went to the other url")
+	other.push("tm.event='Tx'", 1)
+	requirePushReceived(t, replies)
+
+	// With every url held off for subscriptions, they all stay in selection, and a subscribe a
+	// held url answers clears it.
+	full.rejectSubscribes.Store(false)
+	manager.subscriptionHoldoffs().RecordRateLimit(other.url(), other.url(), 0)
+	_, _, err = manager.StartSubscription(ctx, tendermintSubscribe("tm.event='Vote'"), "dapp", "1.1.1.1", "client-c", nil)
+	require.NoError(t, err)
+	require.False(t, manager.subscriptionHoldoffs().HeldOff(full.URL(), full.URL()), "the url answered a subscribe")
 }

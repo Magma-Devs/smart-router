@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"net"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,6 +19,7 @@ import (
 	rpcInterfaceMessages "github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	rpcclient "github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcclient"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/holdoff"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
@@ -104,6 +107,13 @@ type directActiveSubscription struct {
 	// open for days after the client unsubscribed.
 	clientDetached map[string]chan struct{}
 
+	// holders counts each holder's attached clients (subscriptionHolder: a client's dApp and
+	// address, the same on every connection it opens), and clientHolders is each attached client's
+	// holder. Kept with connectedClients by attachClientLocked and releaseClientLocked, for the
+	// per-client cap on XRP Ledger subscriptions (reserveSubscriptionPlace).
+	holders       map[string]int
+	clientHolders map[string]string
+
 	// First reply cached for deduplication
 	firstReply *pairingtypes.RelayReply
 
@@ -137,15 +147,23 @@ type directActiveSubscription struct {
 	lastRestoredAt atomic.Int64
 }
 
-// attachClientLocked registers a client on the subscription. The caller holds dwsm.lock,
-// or owns the subscription exclusively as StartSubscription does before publishing it.
-func (s *directActiveSubscription) attachClientLocked(clientKey, routerID string, sender *common.SafeChannelSender[*pairingtypes.RelayReply]) {
+// attachClientLocked registers a client, of holder, on the subscription. The caller holds
+// dwsm.lock, or owns the subscription exclusively as StartSubscription does before publishing it.
+func (s *directActiveSubscription) attachClientLocked(clientKey, holder, routerID string, sender *common.SafeChannelSender[*pairingtypes.RelayReply]) {
 	s.connectedClients[clientKey] = sender
 	s.clientRouterIDs[clientKey] = routerID
 	if s.clientDetached == nil {
 		s.clientDetached = make(map[string]chan struct{})
 	}
 	s.clientDetached[clientKey] = make(chan struct{})
+	if _, counted := s.clientHolders[clientKey]; !counted {
+		if s.holders == nil {
+			s.holders = make(map[string]int)
+			s.clientHolders = make(map[string]string)
+		}
+		s.clientHolders[clientKey] = holder
+		s.holders[holder]++
+	}
 }
 
 // releaseClientLocked takes a client off the subscription: it closes the client's reply
@@ -164,6 +182,12 @@ func (s *directActiveSubscription) releaseClientLocked(clientKey string) (router
 	if detached, ok := s.clientDetached[clientKey]; ok {
 		close(detached)
 		delete(s.clientDetached, clientKey)
+	}
+	if holder, counted := s.clientHolders[clientKey]; counted {
+		delete(s.clientHolders, clientKey)
+		if s.holders[holder]--; s.holders[holder] <= 0 {
+			delete(s.holders, holder)
+		}
 	}
 	return routerID, wasAttached
 }
@@ -223,6 +247,11 @@ type DirectWSSubscriptionManager struct {
 	// outside tests; tests use it to hold a restore at exactly that point.
 	beforeRestoreCommit func()
 
+	// beforeRestoreReserve, when set, runs in handleUpstreamDisconnect once the pool has
+	// reconnected and before the restore reserves its new connection. Nil outside tests; tests use
+	// it to subscribe in that window.
+	beforeRestoreReserve func()
+
 	// beforeUnsubscribeRelease, when set, runs in Unsubscribe after its first critical section
 	// has released dwsm.lock and before the node is called and the client released under it
 	// again. Nil outside tests; tests use it to act in the window between the two.
@@ -262,6 +291,18 @@ type DirectWSSubscriptionManager struct {
 	// ownSubscriptions numbers the subscriptions no other client may join (ownSubscriptionKey).
 	ownSubscriptions atomic.Uint64
 
+	// subscriptionHoldoff holds a url off for this manager's subscriptions alone, after its node
+	// said it serves as many subscribing clients as it allows (NODE_SUBSCRIPTION_CAPACITY). Nothing
+	// else reads it, so the url's relays and its chain tracker's poll, which read the shared
+	// registry, go on. Read through subscriptionHoldoffs.
+	subscriptionHoldoff     *holdoff.Registry
+	subscriptionHoldoffOnce sync.Once
+
+	// opening counts, by holder, the subscribes that hold a place under the per-client cap on XRP
+	// Ledger subscriptions and have not attached their client yet (reserveSubscriptionPlace).
+	// Guarded by lock.
+	opening map[string]int
+
 	lock sync.RWMutex
 }
 
@@ -297,7 +338,7 @@ func NewDirectWSSubscriptionManager(
 		config = DefaultWebsocketConfig()
 	}
 
-	return &DirectWSSubscriptionManager{
+	dwsm := &DirectWSSubscriptionManager{
 		connectedClients:     make(map[string]map[string]*common.SafeChannelSender[*pairingtypes.RelayReply]),
 		activeSubscriptions:  make(map[string]*directActiveSubscription),
 		pendingSubscriptions: make(map[string]*pendingSubscriptionsBroadcastManager),
@@ -314,7 +355,10 @@ func NewDirectWSSubscriptionManager(
 		config:          config,
 		rateLimiter:     NewClientRateLimiter(config),
 		clientSendGrace: subscriptionClientSendGrace,
+		opening:         make(map[string]int),
 	}
+	dwsm.refusing = dwsm.refusesSubscription
+	return dwsm
 }
 
 // SetEndpointNames gives the manager its endpoints' provider names, by URL, which relay_end writes
@@ -475,23 +519,16 @@ func (dwsm *DirectWSSubscriptionManager) performCleanup() {
 // and an availability sample of 0 is the demotion the rate-limit contract forbids
 // (docs/RATE-LIMIT-HOLDOFF.md). A node that answered the subscribe with a JSON-RPC error
 // refused it: that is its answer, read by the registry like any node error
-// (subscribeRefusalVerdict), and scored only when the registry puts the endpoint at fault.
-// A subscribe that never reached the node (subscribeNeverSent) says nothing about it and
-// books nothing; when that is because every connection the url's pool may open already
-// carries a subscription, the url is held off for subscriptions, as a busy one is, so
-// selection places the next ones on a url with room. Any other failure, where no answer came
-// back, penalizes the optimizer as before. The WS path works on bare node URLs with no
-// provider name in scope, so the URL keys both registry tiers — WS hold-offs are per-URL and
-// do not escalate across a vendor.
+// (subscribeRefusalVerdict), and scored only when the registry puts the endpoint at fault. A
+// node that serves as many subscribing clients as it allows is held off for subscriptions alone
+// (holdOffSubscriptionsOn), so the url's chain tracker, which reads the shared registry, goes on
+// polling it. A subscribe that never reached the node (subscribeNeverSent) says nothing about it
+// and books nothing, one the url's full pool refused included: selection leaves that url out
+// while its pool stays full (refusesSubscription), so nothing is held against it. Any other
+// failure, where no answer came back, penalizes the optimizer as before. The WS path works on
+// bare node URLs with no provider name in scope, so the URL keys both registry tiers — WS
+// hold-offs are per-URL and do not escalate across a vendor.
 func (dwsm *DirectWSSubscriptionManager) noteSubscribeFailure(url string, err error) {
-	if errors.Is(err, ErrNoFreeUpstreamConnection) {
-		heldFor := dwsm.holdoffs().RecordRateLimit(url, url, 0)
-		utils.FormatDebug("DirectWS: every connection of the endpoint carries a subscription, holding it off for subscriptions",
-			utils.LogAttr("endpoint", sanitizeEndpointURL(url)),
-			utils.LogAttr("holdoff", heldFor.String()),
-		)
-		return
-	}
 	if subscribeNeverSent(err) {
 		return
 	}
@@ -502,6 +539,8 @@ func (dwsm *DirectWSSubscriptionManager) noteSubscribeFailure(url string, err er
 	}
 	if verdict, refused := dwsm.subscribeRefusalVerdict(err); refused {
 		switch {
+		case verdict == common.RouterErrorNodeSubscriptionCapacity:
+			dwsm.holdOffSubscriptionsOn(url)
 		case verdict.IsRateLimited():
 			dwsm.holdOffSubscribeEndpoint(url, 0)
 		case verdict.EndpointAtFault() && dwsm.optimizer != nil:
@@ -547,6 +586,44 @@ func (dwsm *DirectWSSubscriptionManager) holdOffSubscribeEndpoint(url string, re
 		utils.LogAttr("endpoint", sanitizeEndpointURL(url)),
 		utils.LogAttr("holdoff", heldFor.String()),
 	)
+}
+
+// subscriptionHoldoffs is the registry that holds a url off for this manager's subscriptions
+// alone (subscriptionHoldoff).
+func (dwsm *DirectWSSubscriptionManager) subscriptionHoldoffs() *holdoff.Registry {
+	dwsm.subscriptionHoldoffOnce.Do(func() {
+		if dwsm.subscriptionHoldoff == nil {
+			dwsm.subscriptionHoldoff = holdoff.NewRegistry()
+		}
+	})
+	return dwsm.subscriptionHoldoff
+}
+
+// holdOffSubscriptionsOn holds url off for subscriptions after its node said it serves as many
+// subscribing clients as it allows. That clears when one of them leaves, which the router cannot
+// see, so it is held off as a rate limit is, with the same escalation and the same clearing by
+// a subscribe the url answers; but in subscriptionHoldoffs, which nothing but this manager's
+// selection reads.
+func (dwsm *DirectWSSubscriptionManager) holdOffSubscriptionsOn(url string) {
+	heldFor := dwsm.subscriptionHoldoffs().RecordRateLimit(url, url, 0)
+	utils.FormatDebug("DirectWS: the node serves as many subscribing clients as it allows, holding it off for subscriptions",
+		utils.LogAttr("endpoint", sanitizeEndpointURL(url)),
+		utils.LogAttr("holdoff", heldFor.String()),
+	)
+}
+
+// refusesSubscription reports whether url would refuse a new subscription now: its node said it
+// serves as many subscribing clients as it allows (holdOffSubscriptionsOn), or its pool is
+// exclusive and full (connPool.full). Selection leaves such a url out (subscriptionEndpoints.
+// refusing). A full pool is read live, so the url is back the moment a subscription on it ends.
+func (dwsm *DirectWSSubscriptionManager) refusesSubscription(url string) bool {
+	if dwsm.subscriptionHoldoffs().HeldOff(url, url) {
+		return true
+	}
+	dwsm.lock.RLock()
+	pool := dwsm.upstreamPools[url]
+	dwsm.lock.RUnlock()
+	return pool != nil && pool.full()
 }
 
 // CreateWebSocketConnectionUniqueKey creates a unique key for a WebSocket connection
@@ -601,21 +678,111 @@ func rippledFields(params []byte) (map[string]interface{}, error) {
 	return fields, nil
 }
 
-// rippledSubscriptionFields are the subscribe fields that say what a rippled subscription follows:
-// streams, accounts, accounts' proposed transactions, and order books.
-var rippledSubscriptionFields = []string{"streams", "accounts", "accounts_proposed", "books"}
+// rippledSubscriptionFields are the subscribe fields that say what a rippled subscription follows,
+// each a list: streams, accounts, accounts' proposed transactions (rt_accounts is that field's old
+// name, which rippled still reads), and order books.
+var rippledSubscriptionFields = []string{"streams", "accounts", "accounts_proposed", "rt_accounts", "books"}
 
-// rippledNamesSubscription reports whether a subscribe's fields name anything to follow: one of
-// rippledSubscriptionFields holds a non-empty list. rippled answers a subscribe that names nothing
-// with an empty result and subscribes the connection to nothing. On an XRP Ledger chain each
-// subscription takes a connection of its own, so such a subscribe would hold one for nothing.
-func rippledNamesSubscription(fields map[string]interface{}) bool {
+// rippledStreams are the streams an XRP Ledger node publishes, as rippled's subscribe handler names
+// them (rt_transactions is transactions_proposed's old name). Clio publishes some of them.
+var rippledStreams = map[string]bool{
+	"book_changes": true, "consensus": true, "ledger": true, "manifests": true, "peer_status": true,
+	"rt_transactions": true, "server": true, "transactions": true, "transactions_proposed": true, "validations": true,
+}
+
+// rippledSubscribeFields are the fields an XRP Ledger subscription is opened with, and kept and
+// named by: the ones that say what it follows (rippledSubscriptionFields), and api_version, which
+// sets the shape of what the node sends on it. Every other top-level field is dropped. rippled's
+// subscribe reads none of them for a subscription of the connection, so subscribes that differ
+// only in them are one subscription.
+func rippledSubscribeFields(fields map[string]interface{}) map[string]interface{} {
+	kept := make(map[string]interface{}, len(fields))
 	for _, name := range rippledSubscriptionFields {
-		if list, isList := fields[name].([]interface{}); isList && len(list) > 0 {
-			return true
+		if value, present := fields[name]; present {
+			kept[name] = value
 		}
 	}
-	return false
+	if version, present := fields["api_version"]; present {
+		kept["api_version"] = version
+	}
+	return kept
+}
+
+// rippledSubscriptionParams reads an XRP Ledger subscribe's or unsubscribe's JSON-RPC params into
+// the subscription they name: its fields (rippledSubscribeFields), and those fields as one params
+// object, marshaled as getHashedParams marshals params. A subscription is opened, keyed, restored
+// and unsubscribed by these, so an unsubscribe names it with or without the fields it dropped.
+func rippledSubscriptionParams(params []byte) (normalized []byte, fields map[string]interface{}, err error) {
+	read, err := rippledFields(params)
+	if err != nil {
+		return nil, nil, err
+	}
+	fields = rippledSubscribeFields(read)
+	normalized, err = gojson.Marshal([]interface{}{fields})
+	if err != nil {
+		return nil, nil, fmt.Errorf("%w: failed to marshal params: %w", errSubscribeNotSent, err)
+	}
+	return normalized, fields, nil
+}
+
+// rippledSubscribeRefusal is why the router refuses an XRP Ledger subscribe itself, before a
+// connection is reserved for it, or nil when the subscribe is sent. Each XRPL subscription takes a
+// connection of its own. A subscribe that names nothing to follow would hold one for a
+// subscription to nothing: rippled answers it with an empty result. One the node refuses for its
+// shape (a field that is not a list, a stream it does not publish, an account or a book that is not
+// one, an api_version that is not a version) would cost the url a connection's handshake for
+// nothing.
+func rippledSubscribeRefusal(fields map[string]interface{}) error {
+	follows := false
+	for _, name := range rippledSubscriptionFields {
+		value, present := fields[name]
+		if !present {
+			continue
+		}
+		list, isList := value.([]interface{})
+		if !isList {
+			return fmt.Errorf("%w: an XRP Ledger subscribe's %s is a list", errSubscribeNotSent, name)
+		}
+		for _, entry := range list {
+			if err := rippledEntryRefusal(name, entry); err != nil {
+				return err
+			}
+		}
+		follows = follows || len(list) > 0
+	}
+	if !follows {
+		return fmt.Errorf("%w: an XRP Ledger subscribe names no stream, account or book to follow", errSubscribeNotSent)
+	}
+	if version, present := fields["api_version"]; present {
+		if number, isNumber := version.(float64); !isNumber || number < 1 || number != math.Trunc(number) {
+			return fmt.Errorf("%w: an XRP Ledger subscribe's api_version is a whole number", errSubscribeNotSent)
+		}
+	}
+	return nil
+}
+
+// rippledEntryRefusal is why the node would refuse entry in a subscribe's field name, or nil: a
+// stream must be one it publishes (rippledStreams), an account a string, and a book must name both
+// of its sides. The node reads an account's address and a book's currencies itself.
+func rippledEntryRefusal(name string, entry interface{}) error {
+	switch name {
+	case "streams":
+		if stream, isString := entry.(string); !isString || !rippledStreams[stream] {
+			return fmt.Errorf("%w: an XRP Ledger subscribe names a stream XRP Ledger nodes do not publish", errSubscribeNotSent)
+		}
+	case "books":
+		book, isObject := entry.(map[string]interface{})
+		_, pays := book["taker_pays"].(map[string]interface{})
+		_, gets := book["taker_gets"].(map[string]interface{})
+		if !isObject || !pays || !gets {
+			return fmt.Errorf("%w: an XRP Ledger subscribe names a book without its taker_pays and taker_gets", errSubscribeNotSent)
+		}
+	default:
+		if account, isString := entry.(string); !isString || account == "" {
+			return fmt.Errorf("%w: an XRP Ledger subscribe's %s holds an entry that is not an account", errSubscribeNotSent, name)
+		}
+	}
+	return nil
 }
 
 // rippledAsksForSnapshot reports whether a subscribe asks for an order book's current state in its
@@ -637,6 +804,70 @@ func rippledAsksForSnapshot(fields map[string]interface{}) bool {
 // key: a NUL, which a params digest never holds, then a number no other key of this manager has.
 func (dwsm *DirectWSSubscriptionManager) ownSubscriptionKey(hashedParams string) string {
 	return hashedParams + "\x00own:" + strconv.FormatUint(dwsm.ownSubscriptions.Add(1), 10)
+}
+
+// subscriptionHolder is who a client's subscriptions are counted against for the per-client cap on
+// XRP Ledger subscriptions (reserveSubscriptionPlace): its dApp and its address, without the port
+// or the connection's id, so a client is one holder on every connection it opens. The address is
+// the one the ingress counted the connection against (chainlib.SubscriptionClientAddressFrom),
+// which a trusted gateway's X-Forwarded-For names; without one, consumerIp's host.
+func subscriptionHolder(ctx context.Context, dappID, consumerIp string) string {
+	address := chainlib.SubscriptionClientAddressFrom(ctx)
+	if address == "" {
+		address = consumerIp
+		if host, _, err := net.SplitHostPort(consumerIp); err == nil {
+			address = host
+		}
+	}
+	return dappID + "\x00" + address
+}
+
+// subscriptionsPerHolder is the per-client cap on XRP Ledger subscriptions: half of what one url's
+// pool may open (UpstreamPoolMaxConnections). Each XRPL subscription takes a connection of its
+// own, and a client's subscriptions can all be on one url, where its affinity keeps them; at half,
+// a client holds no more of a url's connections than it leaves to every other client. At least
+// one, so a pool of one still serves a subscription.
+func (dwsm *DirectWSSubscriptionManager) subscriptionsPerHolder() int {
+	return max(1, dwsm.config.UpstreamPoolMaxConnections/2)
+}
+
+// errTooManyXRPLSubscriptions refuses a subscribe that would take a client past the per-client cap
+// on XRP Ledger subscriptions (subscriptionsPerHolder).
+var errTooManyXRPLSubscriptions = errors.New("subscription limit exceeded: the client holds as many XRP Ledger subscriptions as one client may")
+
+// reserveSubscriptionPlace holds a place under the per-client cap on XRP Ledger subscriptions for a
+// subscribe of holder's to hashedParams, from here until the subscribe has attached its client or
+// failed; release gives it back. A place is a subscription the holder has a client attached to, on
+// any of its connections, or one it is opening or joining. A subscription the holder has a client
+// on already takes none. Refused when every place of the holder's is taken, before anything is
+// dialed or sent.
+func (dwsm *DirectWSSubscriptionManager) reserveSubscriptionPlace(holder, hashedParams string) (release func(), err error) {
+	dwsm.lock.Lock()
+	defer dwsm.lock.Unlock()
+	if activeSub := dwsm.activeSubscriptions[hashedParams]; activeSub != nil && activeSub.holders[holder] > 0 {
+		return func() {}, nil
+	}
+	held := dwsm.opening[holder]
+	for _, activeSub := range dwsm.activeSubscriptions {
+		if activeSub.holders[holder] > 0 {
+			held++
+		}
+	}
+	if limit := dwsm.subscriptionsPerHolder(); held >= limit {
+		return nil, fmt.Errorf("%w (%d)", errTooManyXRPLSubscriptions, limit)
+	}
+	if dwsm.opening == nil {
+		dwsm.opening = make(map[string]int)
+	}
+	dwsm.opening[holder]++
+	return func() {
+		dwsm.lock.Lock()
+		defer dwsm.lock.Unlock()
+		dwsm.opening[holder]--
+		if dwsm.opening[holder] <= 0 {
+			delete(dwsm.opening, holder)
+		}
+	}, nil
 }
 
 // StartSubscription implements chainlib.WSSubscriptionManager.
@@ -680,6 +911,7 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 	requestID := extractRequestID(protocolMessage.RelayPrivateData().Data)
 
 	clientKey := dwsm.CreateWebSocketConnectionUniqueKey(dappID, consumerIp, webSocketConnectionUniqueId)
+	holder := subscriptionHolder(ctx, dappID, consumerIp)
 
 	utils.FormatTrace("DirectWS: request to start subscription",
 		utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
@@ -744,18 +976,22 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 	}
 
 	// An XRP Ledger subscription is named by one params object, which names a stream, an account
-	// or a book to follow. Params that name nothing are refused here, before an endpoint is
-	// chosen: each XRPL subscription takes a connection of its own, and reserving one for a
-	// subscribe that cannot be sent, or that would follow nothing, holds it for nothing.
+	// or a book to follow. It is read here, before an endpoint is chosen, as the subscription it
+	// names (rippledSubscriptionParams), and refused when the router would not send it
+	// (rippledSubscribeRefusal) or the client holds as many XRPL subscriptions as one client may
+	// (reserveSubscriptionPlace): each XRPL subscription takes a connection of its own, and none is
+	// dialed for a subscribe that is refused.
 	if dwsm.rippledConvention() {
-		fields, err := rippledFields(subscriptionParams)
-		if err == nil && !rippledNamesSubscription(fields) {
-			err = fmt.Errorf("%w: an XRP Ledger subscribe names no stream, account or book to follow", errSubscribeNotSent)
+		normalized, fields, err := rippledSubscriptionParams(subscriptionParams)
+		if err == nil {
+			err = rippledSubscribeRefusal(fields)
 		}
 		if err != nil {
 			dwsm.metricsManager.SetFailedWsSubscriptionRequestMetric(dwsm.chainID, dwsm.apiInterface)
 			return nil, nil, fmt.Errorf("failed to create upstream subscription: %w", err)
 		}
+		subscriptionParams = normalized
+		hashedParams = subscriptionKey(subscribeMethod, normalized)
 		// A subscribe that asks for an order book's snapshot gets an upstream subscription and
 		// an answer of its own: the snapshot is the book as it stood when the subscribe reached
 		// the node. Every other one is shared, and a client who joins is answered with the
@@ -763,6 +999,16 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 		if rippledAsksForSnapshot(fields) {
 			hashedParams = dwsm.ownSubscriptionKey(hashedParams)
 		}
+		release, err := dwsm.reserveSubscriptionPlace(holder, hashedParams)
+		if err != nil {
+			utils.FormatWarning("DirectWS: client holds as many XRP Ledger subscriptions as one client may", nil,
+				utils.LogAttr("clientKey", clientKey),
+				utils.LogAttr("limit", dwsm.subscriptionsPerHolder()),
+			)
+			dwsm.metricsManager.SetFailedWsSubscriptionRequestMetric(dwsm.chainID, dwsm.apiInterface)
+			return nil, nil, err
+		}
+		defer release()
 	}
 
 	// Create reply channel for this client. Buffered for a burst; a client that lets it fill and
@@ -774,7 +1020,7 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 	dwsm.metricsManager.SetWsSubscriptionRequestMetric(dwsm.chainID, dwsm.apiInterface)
 
 	// Check for existing active subscription
-	existingReply, joined := dwsm.checkForActiveSubscriptionAndConnect(ctx, hashedParams, clientKey, safeChannelSender, requestID)
+	existingReply, joined := dwsm.checkForActiveSubscriptionAndConnect(ctx, hashedParams, clientKey, holder, safeChannelSender, requestID)
 	if existingReply != nil {
 		chainlib.SubscriptionUpstreamFrom(ctx).Joined(dwsm.subscriptionUpstreamName(hashedParams))
 		if joined {
@@ -802,7 +1048,7 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 				return nil, nil, ctx.Err()
 			}
 			if success {
-				existingReply, joined := dwsm.checkForActiveSubscriptionAndConnect(ctx, hashedParams, clientKey, safeChannelSender, requestID)
+				existingReply, joined := dwsm.checkForActiveSubscriptionAndConnect(ctx, hashedParams, clientKey, holder, safeChannelSender, requestID)
 				if existingReply != nil {
 					chainlib.SubscriptionUpstreamFrom(ctx).Joined(dwsm.subscriptionUpstreamName(hashedParams))
 					if joined {
@@ -825,13 +1071,16 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 	var selectedEndpoint *common.NodeUrl
 	var pool *UpstreamWSPool
 	var conn *UpstreamWSConnection
-	// The url whose every connection already carries a subscription refuses the slot before
-	// anything is sent (ErrNoFreeUpstreamConnection), and is held off for it
-	// (noteSubscribeFailure). The subscription is then placed by selection again while urls are
-	// left to try, without the client's affinity, which may name the full url.
-	selectFor := clientKey
-	for tries := len(dwsm.endpointsSnapshot().byURL); ; tries-- {
-		selectedEndpoint, err = dwsm.selectEndpoint(ctx, selectFor)
+	// Selection leaves out a url that would refuse the subscription (refusesSubscription), an
+	// XRP Ledger url whose every connection is taken among them, so the subscription goes to a url
+	// with room, a backup's included, and past the client's affinity when that names the full url.
+	// The pool can still find its url full, when another subscribe took the last place after
+	// selection chose it. Nothing was sent (ErrNoFreeUpstreamConnection), and the subscription is
+	// placed by selection again, which now leaves that url out; a url it hands out again is one
+	// every url would refuse, and then the refusal stands.
+	refused := map[string]bool{}
+	for {
+		selectedEndpoint, err = dwsm.selectEndpoint(ctx, clientKey)
 		if err != nil {
 			dwsm.settlePendingSubscription(hashedParams, false)
 			dwsm.metricsManager.SetFailedWsSubscriptionRequestMetric(dwsm.chainID, dwsm.apiInterface)
@@ -853,8 +1102,8 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 			break
 		}
 		dwsm.noteSubscribeFailure(selectedEndpoint.Url, err)
-		if errors.Is(err, ErrNoFreeUpstreamConnection) && tries > 1 {
-			selectFor = ""
+		if errors.Is(err, ErrNoFreeUpstreamConnection) && !refused[selectedEndpoint.Url] {
+			refused[selectedEndpoint.Url] = true
 			continue
 		}
 		// A subscribe the router refused itself sent nothing, so its record names no upstream.
@@ -880,8 +1129,9 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 	}
 
 	// Report success to optimizer. The endpoint answered, so any standing rate-limit
-	// hold-off for it is stale.
+	// hold-off for it is stale, and so is one for subscriptions alone.
 	dwsm.holdoffs().RecordAnswer(selectedEndpoint.Url, selectedEndpoint.Url)
+	dwsm.subscriptionHoldoffs().RecordAnswer(selectedEndpoint.Url, selectedEndpoint.Url)
 	if dwsm.optimizer != nil {
 		latency := time.Since(startTime)
 		dwsm.optimizer.AppendRelayData(selectedEndpoint.Url, latency, 1, 0) // cu=1, syncBlock=0 (unknown)
@@ -968,7 +1218,7 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 		closeSubChan:         make(chan struct{}),
 		messagesChan:         msgChan, // Use the channel from upstream subscription
 	}
-	activeSub.attachClientLocked(clientKey, routerID, safeChannelSender)
+	activeSub.attachClientLocked(clientKey, holder, routerID, safeChannelSender)
 	// Read while this goroutine still owns activeSub exclusively, for the watcher below.
 	detached := activeSub.detachedSignal(clientKey)
 
@@ -1036,7 +1286,14 @@ func (dwsm *DirectWSSubscriptionManager) Unsubscribe(
 	var err error
 	rippled := dwsm.rippledConvention()
 	if rippled {
-		paramsFromRequest, err = gojson.Marshal(protocolMessage.GetRPCMessage().GetParams())
+		var raw []byte
+		raw, err = gojson.Marshal(protocolMessage.GetRPCMessage().GetParams())
+		// Read as the subscribe's were (rippledSubscriptionParams). Params that are not one
+		// object name no subscription, and are answered as any params that name none of the
+		// client's are.
+		if err == nil {
+			paramsFromRequest, _, _ = rippledSubscriptionParams(raw)
+		}
 	} else {
 		subIDFromRequest, err = dwsm.extractSubscriptionIDFromUnsubscribe(protocolMessage)
 	}
@@ -1061,8 +1318,8 @@ func (dwsm *DirectWSSubscriptionManager) Unsubscribe(
 			// and (historically) responses leaked the upstream id, so being permissive here
 			// is necessary for correctness. Ownership is already enforced by the outer
 			// `clientRouterIDs[clientKey]` check, so accepting the upstream id is safe.
-			// For XRP Ledger: the params are the subscription's, marshaled the same way
-			// getHashedParams marshaled the subscribe's.
+			// For XRP Ledger: the params are the subscription's, read as the subscribe's were
+			// (rippledSubscriptionParams).
 			var named bool
 			switch {
 			case rippled:
@@ -1345,9 +1602,12 @@ func (dwsm *DirectWSSubscriptionManager) getHashedParams(protocolMessage chainli
 		return "", nil, utils.FormatError("could not marshal params", err)
 	}
 
-	method := protocolMessage.GetApi().Name
-	hashedParams = rpcclient.CreateHashFromParams([]byte(fmt.Sprintf("%s:%s", method, params)))
-	return hashedParams, params, nil
+	return subscriptionKey(protocolMessage.GetApi().Name, params), params, nil
+}
+
+// subscriptionKey is the key of a subscription to method with params, the marshaled params.
+func subscriptionKey(method string, params []byte) string {
+	return rpcclient.CreateHashFromParams([]byte(fmt.Sprintf("%s:%s", method, params)))
 }
 
 // extractSubscriptionIDFromUnsubscribe extracts the subscription ID from an unsubscribe message
@@ -1412,6 +1672,7 @@ func (dwsm *DirectWSSubscriptionManager) checkForActiveSubscriptionAndConnect(
 	ctx context.Context,
 	hashedParams string,
 	clientKey string,
+	holder string,
 	safeChannelSender *common.SafeChannelSender[*pairingtypes.RelayReply],
 	requestID json.RawMessage,
 ) (*pairingtypes.RelayReply, bool) {
@@ -1445,7 +1706,7 @@ func (dwsm *DirectWSSubscriptionManager) checkForActiveSubscriptionAndConnect(
 	dwsm.idMapper.RegisterMapping(clientRouterID, activeSub.upstreamID)
 
 	// Add client to existing subscription with their unique router ID
-	activeSub.attachClientLocked(clientKey, clientRouterID, safeChannelSender)
+	activeSub.attachClientLocked(clientKey, holder, clientRouterID, safeChannelSender)
 	// A joining client leaves the same way a creating one does, usually by closing its
 	// socket, so it needs the same watcher. Without one nothing ever released a joined
 	// client: its reply channel stayed open and parked the ingress forwarder goroutine,
@@ -1865,25 +2126,17 @@ func (dwsm *DirectWSSubscriptionManager) handleUpstreamDisconnect(
 		utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
 	)
 
-	// On an exclusive pool (an XRP Ledger chain) the old connection is released first. It holds
-	// this subscription's slot, and stays healthy after a queue overflow or a redial of rpcclient's
-	// own, so with every other connection taken the pool would refuse the restore a connection and
-	// the subscription would be given up. Released, it is closed (connPool.retire), which also ends
-	// whatever the node still holds on it; with no connection left on the subscription, nothing
-	// below releases or calls on it again.
-	if activeSub.upstreamPool.exclusive {
-		dwsm.lock.Lock()
-		oldConnection := activeSub.upstreamConnection
-		activeSub.upstreamConnection = nil
-		dwsm.lock.Unlock()
-		if oldConnection != nil {
-			activeSub.upstreamPool.NotifySubscriptionRemoved(oldConnection)
-		}
-	}
-
 	// Get the restored connection, with this subscription's slot counted on it already, so
-	// releasing the old connection below cannot scale the new one down as unused.
-	conn, err := activeSub.upstreamPool.ReserveConnectionForSubscription(ctx)
+	// releasing the old connection below cannot scale the new one down as unused. The old one
+	// keeps its slot until then. On an exclusive pool (an XRP Ledger chain) the new connection
+	// takes that slot's place: the old connection stays healthy after a queue overflow or a redial
+	// of rpcclient's own, so with every other connection taken the pool would refuse the restore a
+	// connection, and released first, its place could go to another subscribe before the restore
+	// dialed, and the subscription would be given up either way.
+	if dwsm.beforeRestoreReserve != nil {
+		dwsm.beforeRestoreReserve()
+	}
+	conn, err := activeSub.upstreamPool.ReserveReplacementConnection(ctx)
 	if err != nil {
 		utils.FormatError("DirectWS: failed to get connection after reconnect", err,
 			utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
@@ -1968,8 +2221,10 @@ func (dwsm *DirectWSSubscriptionManager) handleUpstreamDisconnect(
 	// On its own goroutine, because the node call can take upstreamUnsubscribeTimeout and the
 	// restored subscription's listener must start now — its channel holds what the node
 	// pushes in the meantime. The pool notify goes after the node call, so the connection is
-	// still live while it is used.
-	tellNode := replacedStillOnNode(cause, oldUpstream, conn, newUpstreamID)
+	// still live while it is used. An exclusive pool's node is not told: releasing the old
+	// connection closes it (connPool.retire), which ends whatever the node holds on it, and the
+	// place it holds until then is one no other subscribe can take.
+	tellNode := !activeSub.upstreamPool.exclusive && replacedStillOnNode(cause, oldUpstream, conn, newUpstreamID)
 	go func() {
 		if tellNode {
 			dwsm.teardownUpstreamSubscription(oldUpstream)

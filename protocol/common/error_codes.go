@@ -453,6 +453,17 @@ var (
 		SubCategory: SubCategoryNodeCapability,
 		Description: "Node holds as many subscriptions for this connection as it allows, or already holds this one (CometBFT max_subscriptions_per_client, already subscribed)", Retryable: true,
 	})
+	// NODE_SUBSCRIPTION_CAPACITY (MAG-5830): a node turning down a subscription because it already
+	// serves as many subscribing clients as it allows (CometBFT's max_subscription_clients), from
+	// whichever connection it comes. The node is not failing, so it is not blamed; and it says
+	// nothing of the node's other requests, so it is no rate limit either, which would hold the url
+	// off for its relays and its chain tracker's poll. The WebSocket manager holds the url off for
+	// subscriptions alone.
+	RouterErrorNodeSubscriptionCapacity = registerError(&RouterError{
+		Code: 2024, Name: "NODE_SUBSCRIPTION_CAPACITY", Category: CategoryExternal,
+		SubCategory: SubCategoryNodeCapability,
+		Description: "Node serves as many subscribing clients as it allows (CometBFT max_subscription_clients)", Retryable: true,
+	})
 
 	// Bitcoin/UTXO node errors (2100-2149)
 	// Source: Bitcoin Core src/rpc/protocol.h

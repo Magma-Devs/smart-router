@@ -33,11 +33,12 @@ type streamingRippled struct {
 	upgrader websocket.Upgrader
 	unsub    string
 
-	mu         sync.Mutex
-	ledger     int
-	sockets    []*streamingSocket
-	subscribes int
-	done       chan struct{}
+	mu           sync.Mutex
+	ledger       int
+	sockets      []*streamingSocket
+	subscribes   int
+	unsubscribes int
+	done         chan struct{}
 }
 
 type streamingSocket struct {
@@ -76,6 +77,12 @@ func (n *streamingRippled) subscribeCount() int {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	return n.subscribes
+}
+
+func (n *streamingRippled) unsubscribeCount() int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.unsubscribes
 }
 
 // socketFollowing returns the socket that follows what, the latest one when several did.
@@ -176,6 +183,9 @@ func (n *streamingRippled) answer(sock *streamingSocket, req map[string]json.Raw
 			_ = sock.write(`{"id":` + id + `,"result":{},"status":"success","type":"response"}`)
 		}
 	case "unsubscribe":
+		n.mu.Lock()
+		n.unsubscribes++
+		n.mu.Unlock()
 		switch n.unsub {
 		case "refuse":
 			_ = sock.write(`{"error":"tooBusy","error_code":9,"error_message":"The server is too busy to help you now.","id":` + id + `,"status":"error","type":"response"}`)
@@ -385,41 +395,45 @@ func poolSlotsOf(manager *DirectWSSubscriptionManager, url string) int32 {
 	return pool.TotalSubscriptions()
 }
 
-// A url whose every connection carries a subscription refuses the next one before anything is sent.
-// The url is held off for subscriptions, and the subscription is placed on another url with room,
-// on the request that found the url full: a url's pool is not something selection knows of, so it
-// kept choosing the full url while another stood idle.
+// A url whose every connection carries a subscription takes no part in selection while it stays
+// full, so a subscription goes to another url with room, a client's whose affinity names the full
+// url included. A url's pool was not something selection knew of, so it kept choosing the full url
+// while another stood idle. Nothing is held against the full url, and it is chosen again once a
+// subscription on it ends.
 func TestXRPLSubscription_AFullURLSendsTheSubscriptionToAnotherURL(t *testing.T) {
 	registry := withFreshRelayHoldoff(t)
 	nodeA := newStreamingRippled(t, "ok")
 	nodeB := newStreamingRippled(t, "ok")
-	// Room in one client's subscribe rate for the url's ten and one more.
-	config := DefaultWebsocketConfig()
-	config.SubscriptionsPerMinutePerClient = 20
-	manager := streamingManager(t, config, nodeA.URL(), nodeB.URL())
+	manager := streamingManager(t, nil, nodeA.URL(), nodeB.URL())
 
-	// One client fills a url: its affinity keeps every subscription on the url it got first.
+	// Two clients fill the first url, five subscriptions each, as many as one client may hold.
+	// Each client's affinity keeps its subscriptions on the url it got first.
 	for i := range 10 {
-		_, pushes, err := subscribeXRPL(t, manager, "ws-one", `1`, accountParams(fmt.Sprintf("rAccount%02d", i)))
+		client := fmt.Sprintf("10.0.0.%d", 1+i/5)
+		_, pushes, err := subscribeXRPLFrom(t, manager, client, "ws-"+client, `1`, accountParams(fmt.Sprintf("rAccount%02d", i)))
 		require.NoError(t, err, "subscribe %d", i)
 		drainPushes(pushes)
 	}
-	full, other := nodeA, nodeB
-	if nodeB.socketCount() == 10 {
-		full, other = nodeB, nodeA
-	}
-	require.Equal(t, 10, full.socketCount())
-	require.Zero(t, other.socketCount())
+	require.Equal(t, 10, nodeA.socketCount())
+	require.Zero(t, nodeB.socketCount())
 
-	// The same client again (its affinity names the full url), and another client.
-	for _, client := range []string{"ws-one", "ws-two"} {
-		_, pushes, err := subscribeXRPL(t, manager, client, `1`, streamsParams("ledger"))
+	// The first of them leaves one subscription and opens another (its affinity names the full
+	// url), and a third client subscribes.
+	_, err := manager.Unsubscribe(context.Background(), xrplRequest(t, "unsubscribe", `2`, accountParams("rAccount00")), "dapp", "10.0.0.1", "ws-10.0.0.1", nil)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { return poolSlotsOf(manager, nodeA.URL()) == 9 }, 5*time.Second, 10*time.Millisecond)
+	_, pushes, err := subscribeXRPLFrom(t, manager, "10.0.0.3", "ws-10.0.0.3", `1`, accountParams("rAccount10"))
+	require.NoError(t, err)
+	drainPushes(pushes)
+	require.Equal(t, 11, nodeA.socketCount(), "a url with room is chosen again: the first url had a place free")
+
+	for _, client := range []string{"10.0.0.1", "10.0.0.4"} {
+		_, pushes, err := subscribeXRPLFrom(t, manager, client, "ws-"+client, `1`, streamsParams("ledger"))
 		require.NoError(t, err, "%s: a url with room is left", client)
 		require.Equal(t, "ledgerClosed", frameType(t, nextPushTo(t, pushes)))
 	}
-	require.Equal(t, 1, other.socketCount(), "both landed on the url with room, the second by joining the first")
-	require.Equal(t, 10, full.socketCount())
-	require.True(t, registry.HeldOff(full.URL(), full.URL()), "the full url is held off for subscriptions")
+	require.Equal(t, 1, nodeB.socketCount(), "both landed on the url with room, the second by joining the first")
+	require.False(t, registry.HeldOff(nodeA.URL(), nodeA.URL()), "nothing is held against the full url")
 }
 
 // A subscribe the router refused itself sent nothing, so its relay record names no upstream: relay_end
@@ -435,7 +449,7 @@ func TestXRPLSubscription_ARefusalWithEveryConnectionTakenRecordsNothingSent(t *
 	require.NoError(t, err)
 
 	ctx := chainlib.WithSubscriptionUpstream(context.Background())
-	_, _, err = manager.StartSubscription(ctx, xrplRequest(t, "subscribe", `1`, streamsParams("transactions")), "dapp", "10.0.0.1", "ws-b", nil)
+	_, _, err = manager.StartSubscription(ctx, xrplRequest(t, "subscribe", `1`, streamsParams("transactions")), "dapp", "10.0.0.2", "ws-b", nil)
 	require.ErrorIs(t, err, ErrNoFreeUpstreamConnection)
 	record := chainlib.SubscriptionUpstreamFrom(ctx).Record()
 	require.False(t, record.Sent, "nothing was sent")
@@ -453,7 +467,7 @@ func TestXRPLSubscription_ARestoreWithEveryConnectionTakenKeepsTheSubscription(t
 
 	var victim *pushLog
 	for i := range 10 {
-		_, pushes, err := subscribeXRPL(t, manager, fmt.Sprintf("ws-%d", i), `1`, accountParams(fmt.Sprintf("rAccount%02d", i)))
+		_, pushes, err := subscribeXRPLFrom(t, manager, fmt.Sprintf("10.0.0.%d", 1+i), fmt.Sprintf("ws-%d", i), `1`, accountParams(fmt.Sprintf("rAccount%02d", i)))
 		require.NoError(t, err)
 		log := drainPushes(pushes)
 		if i == 0 {
@@ -485,6 +499,7 @@ func TestXRPLSubscription_ARestoreWithEveryConnectionTakenKeepsTheSubscription(t
 	require.Eventually(t, func() bool { return victim.from(restored.index) > 0 }, 10*time.Second, 10*time.Millisecond,
 		"no push from the restored subscription reached the client")
 	require.False(t, victim.wasClosed(), "the client's stream was closed")
+	require.Zero(t, node.unsubscribeCount(), "closing the old connection ended its subscription; the node was not told")
 }
 
 // subscriptionFollowing returns the subscription whose params name what, and its key.

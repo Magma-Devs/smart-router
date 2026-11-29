@@ -96,10 +96,13 @@ type connPool[C pooledConn] struct {
 	maxConnections int
 	perConn        int // target slots per connection
 
-	// exclusive gives each slot a connection of its own (pickFreeConnectionLocked), and closes it
-	// when the slot is released (retire), for an upstream whose pushes do not say which
-	// subscription they belong to. Set when the pool is made, before its first take.
+	// exclusive gives each slot a connection of its own (takeExclusive), and closes it when the
+	// slot is released (retire), for an upstream whose pushes do not say which subscription they
+	// belong to. Set when the pool is made, before its first take.
 	exclusive bool
+	// dialing counts an exclusive pool's dials in flight. Each holds a place in the pool while it
+	// runs, off the lock (takeExclusive). Guarded by lock.
+	dialing int
 }
 
 // ErrNoFreeUpstreamConnection is an exclusive pool's refusal of a slot when every connection it
@@ -150,6 +153,9 @@ func (p *connPool[C]) take(ctx context.Context, reserve bool) (C, error) {
 	if p.closed.Load() {
 		return none, fmt.Errorf("pool is closed")
 	}
+	if p.exclusive {
+		return p.takeExclusive(ctx, false)
+	}
 
 	p.lock.Lock()
 	// Checked again under the lock: a Close that ran between the check above and the lock
@@ -174,12 +180,116 @@ func (p *connPool[C]) take(ctx context.Context, reserve bool) (C, error) {
 	return conn, err
 }
 
-// pickConnectionLocked chooses or creates the connection for a new slot. Caller holds p.lock.
-func (p *connPool[C]) pickConnectionLocked(ctx context.Context) (C, error) {
+// takeReplacement is take for a slot that replaces one the caller holds on this pool and
+// releases once it has this one, as a restore does. On an exclusive pool the held slot's place is
+// this one's (takeExclusive). A shared pool never refuses a slot for room, so there it is take.
+func (p *connPool[C]) takeReplacement(ctx context.Context) (C, error) {
 	if p.exclusive {
-		return p.pickFreeConnectionLocked(ctx)
+		var none C
+		if p.closed.Load() {
+			return none, fmt.Errorf("pool is closed")
+		}
+		return p.takeExclusive(ctx, true)
+	}
+	return p.take(ctx, true)
+}
+
+// takeExclusive is take for an exclusive pool, which always reserves. It hands out a healthy
+// connection that carries no slot (one a reconnect dialed) or dials a new one, and refuses with
+// ErrNoFreeUpstreamConnection when every place in the pool is taken. A place is a slot held, on a
+// connection the pool still has or on one it dropped as dead while its subscription restores, or
+// a dial in flight; maxConnections bounds them.
+//
+// The dial runs off the pool lock and holds its place while it runs, so dials to one url run side
+// by side, and a node slow to answer the upgrade holds up no other take, and no release, which
+// takes the lock to retire a connection. Room is decided before the dial, by the place the dial
+// holds, so no other take can claim it meanwhile; what can change while it runs is the pool
+// closing, which is checked again once it is up.
+//
+// replacing says the caller holds a slot on the pool that it releases once it has this one (a
+// restore). That slot's place is this one's, so a full pool still serves the restore, and no
+// other take can claim the place between the two.
+func (p *connPool[C]) takeExclusive(ctx context.Context, replacing bool) (C, error) {
+	var none C
+	places := p.maxConnections
+	if replacing {
+		places++
 	}
 
+	p.lock.Lock()
+	// Checked under the lock, as take checks it: a Close that ran meanwhile has taken the
+	// connection list already.
+	if p.closed.Load() {
+		p.lock.Unlock()
+		return none, fmt.Errorf("pool is closed")
+	}
+	var dropped []C
+	if p.policy.pruneDeadOnPick {
+		dropped = p.dropUnhealthyLocked()
+	}
+	if int(p.slotsHeld.Load())+p.dialing >= places {
+		p.lock.Unlock()
+		closeConns(dropped)
+		// The endpoint is logged, not put in the error: the error can reach the client.
+		utils.FormatWarning(p.logPrefix()+"every connection carries a subscription, refusing another", nil,
+			utils.LogAttr("endpoint", p.sanitizedURL),
+			utils.LogAttr("maxConnections", p.maxConnections),
+		)
+		return none, ErrNoFreeUpstreamConnection
+	}
+	for _, conn := range p.connections {
+		if conn.IsHealthy() && conn.slots() == 0 {
+			conn.addSlots(1)
+			p.slotsHeld.Add(1)
+			p.lock.Unlock()
+			closeConns(dropped)
+			return conn, nil
+		}
+	}
+	p.dialing++
+	p.lock.Unlock()
+	closeConns(dropped)
+
+	conn, err := p.dial(ctx)
+
+	p.lock.Lock()
+	p.dialing--
+	if err != nil {
+		p.lock.Unlock()
+		return none, err
+	}
+	if p.closed.Load() {
+		p.lock.Unlock()
+		conn.Close()
+		return none, fmt.Errorf("pool is closed")
+	}
+	p.connections = append(p.connections, conn)
+	p.backoff.Reset()
+	conn.addSlots(1)
+	p.slotsHeld.Add(1)
+	total := len(p.connections)
+	p.lock.Unlock()
+
+	utils.FormatDebug(p.logPrefix()+"connection added",
+		utils.LogAttr("endpoint", p.sanitizedURL),
+		utils.LogAttr("totalConnections", total),
+	)
+	return conn, nil
+}
+
+// full reports whether an exclusive pool has no place left for another slot (takeExclusive). A
+// shared pool is never full: it puts the next slot on its least loaded connection.
+func (p *connPool[C]) full() bool {
+	if !p.exclusive {
+		return false
+	}
+	p.lock.RLock()
+	defer p.lock.RUnlock()
+	return int(p.slotsHeld.Load())+p.dialing >= p.maxConnections
+}
+
+// pickConnectionLocked chooses or creates the connection for a new slot. Caller holds p.lock.
+func (p *connPool[C]) pickConnectionLocked(ctx context.Context) (C, error) {
 	// Find the best connection (healthy with the lowest slot count)
 	var bestConn C
 	found := false
@@ -233,29 +343,6 @@ func (p *connPool[C]) pickConnectionLocked(ctx context.Context) (C, error) {
 
 	// No healthy connections - try to create one
 	return p.createConnectionLocked(ctx)
-}
-
-// pickFreeConnectionLocked is pickConnectionLocked for an exclusive pool: a healthy connection
-// that carries no slot yet (one a reconnect dialed), or a new one while the pool holds fewer than
-// maxConnections. A connection whose slot was released is not among them: release closed it. It
-// never puts a second slot on a connection, where the shared pick falls back to the least loaded
-// one, so a pool whose every connection is taken refuses the slot. Caller holds p.lock.
-func (p *connPool[C]) pickFreeConnectionLocked(ctx context.Context) (C, error) {
-	for _, conn := range p.connections {
-		if conn.IsHealthy() && conn.slots() == 0 {
-			return conn, nil
-		}
-	}
-	if len(p.connections) < p.maxConnections {
-		return p.createConnectionLocked(ctx)
-	}
-	// The endpoint is logged, not put in the error: the error can reach the client.
-	utils.FormatWarning(p.logPrefix()+"every connection carries a subscription, refusing another", nil,
-		utils.LogAttr("endpoint", p.sanitizedURL),
-		utils.LogAttr("maxConnections", p.maxConnections),
-	)
-	var none C
-	return none, ErrNoFreeUpstreamConnection
 }
 
 // dropUnhealthyLocked removes the connections marked unhealthy from the pool and returns them
@@ -322,7 +409,7 @@ func (p *connPool[C]) release(conn C) {
 // subscription delivers whatever the node still sends on it for the last one: a stream the node
 // went on with after it refused the unsubscribe or never answered it, or frames it queued before
 // it applied one. Closing the socket ends every subscription the node held on it. The next slot
-// dials a connection of its own (pickFreeConnectionLocked), the pool's first one included.
+// dials a connection of its own (takeExclusive), the pool's first one included.
 func (p *connPool[C]) retire(conn C) {
 	p.lock.Lock()
 	kept := make([]C, 0, len(p.connections))

@@ -190,6 +190,9 @@ func subscriptionClientKey(dappID, consumerIp, connectionUniqueId string) string
 //  3. Backup tier, urls in rotation (optimizer or first-available) — only when primary is exhausted
 //  4. Last chance: the primary tier's urls out of rotation, then the backup tier's, each by rank
 //
+// A url that would refuse the subscription (refusing) takes no part in any of them while another
+// url is left (withoutRefusing).
+//
 // This mirrors the HTTP backup model (ConsumerSessionManager.getSessionWithProviderOrError).
 // Sticky entries are written by the managers once the upstream answered, not here, so a
 // primary that fails to connect does not pin the client and block the cascade.
@@ -207,6 +210,11 @@ type subscriptionEndpoints struct {
 
 	// lendRank ranks a url for selection (SetURLLendRank). Unset ranks every url in rotation.
 	lendRank atomic.Pointer[func(url string) int]
+
+	// refusing reports a url that would refuse a new subscription now, which selection leaves out
+	// (withoutRefusing). Set by a manager that can tell, before its first selection; nil leaves
+	// every url in.
+	refusing func(url string) bool
 
 	// The tiers are mutable: SetEndpoints swaps them (copy-on-write) whenever the live
 	// pairing changes, so a provider that was down at boot joins the tier once it recovers.
@@ -398,7 +406,7 @@ func (se *subscriptionEndpoints) selectEndpoint(ctx context.Context, clientKey s
 	// One snapshot for the whole cascade: setEndpoints can swap the tiers underneath
 	// us, and re-reading between tiers could see primary from before the swap and
 	// backup from after.
-	snapshot := se.endpointsSnapshot()
+	snapshot := se.withoutRefusing(se.endpointsSnapshot())
 
 	// One ranking for the whole selection too: a url's state can change while it runs, and the
 	// sticky check and every pass below must read the same one. Without a lookup every url
@@ -459,6 +467,36 @@ func (se *subscriptionEndpoints) selectEndpoint(ctx context.Context, clientKey s
 	}
 
 	return nil, fmt.Errorf("%s", se.exhausted)
+}
+
+// withoutRefusing leaves out of snapshot every url that would refuse a new subscription now
+// (refusing), from the sticky lookup and from both tiers, while another url is left. A tier left
+// with nothing then has no endpoint to give, and the cascade goes on to the next: a subscription
+// a full primary tier cannot take goes to a backup with room. When every url would refuse, every
+// url stays, and the one chosen answers the subscription itself.
+func (se *subscriptionEndpoints) withoutRefusing(snapshot endpointsSnapshot) endpointsSnapshot {
+	if se.refusing == nil {
+		return snapshot
+	}
+	open := make(map[string]*common.NodeUrl, len(snapshot.byURL))
+	for url, ep := range snapshot.byURL {
+		if !se.refusing(url) {
+			open[url] = ep
+		}
+	}
+	if len(open) == 0 || len(open) == len(snapshot.byURL) {
+		return snapshot
+	}
+	keep := func(tier []*common.NodeUrl) []*common.NodeUrl {
+		kept := make([]*common.NodeUrl, 0, len(tier))
+		for _, ep := range tier {
+			if _, isOpen := open[ep.Url]; isOpen {
+				kept = append(kept, ep)
+			}
+		}
+		return kept
+	}
+	return endpointsSnapshot{primary: keep(snapshot.primary), backup: keep(snapshot.backup), byURL: open}
 }
 
 // selectFromTiers runs tier 1 then tier 2: the backup tier is consulted only when the primary
