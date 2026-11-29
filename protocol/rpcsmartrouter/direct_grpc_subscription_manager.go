@@ -762,7 +762,7 @@ func (dgm *DirectGRPCSubscriptionManager) createUpstreamStream(
 		// A JSON field the input message does not have is skipped, as the single-reply path's
 		// conversion skips it (routersession parseInputMessage), so a body that path accepts is not
 		// refused here. The parser's error is kept as text only, so errors.Is finds no transport
-		// sentinel in it; relay_end still reads its words (MAG-5835).
+		// sentinel in it; relay_end still reads its words.
 		if requestData[0] == '{' || requestData[0] == '[' {
 			if err := inputMsg.UnmarshalJSONPB(&jsonpb.Unmarshaler{AllowUnknownFields: true}, requestData); err != nil {
 				stream.CloseSend()
