@@ -49,7 +49,7 @@ func TestWSNoteSubscribeFailure_ANodesRefusalIsReadByTheRegistry(t *testing.T) {
 		// The data of a CometBFT -32603 names the cause, and decides the verdict: read alone, the
 		// message is the node's internal error.
 		{name: "an internal error whose data names a block the node does not have yet", chainID: "TENDERMINT", err: cometBFTRefusal("height 50 must be less than or equal to the current blockchain height 40")},
-		// CometBFT's refusals of a subscribe (MAG-5830). The connection holds as many subscriptions
+		// CometBFT's refusals of a subscribe. The connection holds as many subscriptions
 		// as the node allows one client, which the router's pooling reaches, or holds this one
 		// already: neither scored nor held off. The node serves as many subscribing clients as it
 		// allows: held off for subscriptions alone, and not scored.
@@ -232,4 +232,64 @@ func TestWSSubscribe_ACometBFTNodeAtItsSubscriberLimitIsHeldOffForSubscriptionsA
 	_, _, err = manager.StartSubscription(ctx, tendermintSubscribe("tm.event='Vote'"), "dapp", "1.1.1.1", "client-c", nil)
 	require.NoError(t, err)
 	require.False(t, manager.subscriptionHoldoffs().HeldOff(full.URL(), full.URL()), "the url answered a subscribe")
+}
+
+// A Tendermint subscribe may name its query by position, as a CometBFT node allows. Asked that way,
+// the node's answer named no subscription the router could read, and every such subscribe, though
+// the node took it, was scored against the url. The router asks the node by name, and the two forms
+// are one subscription.
+func TestWSSubscribe_ATendermintQueryNamedByPositionIsServed(t *testing.T) {
+	withFreshRelayHoldoff(t)
+	node := newCometBFTWSNode(t)
+	opt := &recordingOptimizer{}
+	manager := NewDirectWSSubscriptionManager(getTestMetricsManager(), "tendermintrpc", "COSMOSHUB", "tendermintrpc",
+		[]*common.NodeUrl{{Url: node.url()}}, nil, opt, nil)
+	t.Cleanup(manager.Close)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	const query = "tm.event='NewBlock'"
+
+	positional := &mockWSProtocolMessage{method: "subscribe", params: []interface{}{query}}
+	_, replies, err := manager.StartSubscription(ctx, positional, "dapp", "1.1.1.1", "client-a", nil)
+	require.NoError(t, err)
+	require.Equal(t, 1, node.subscribeCount(query), "the node was asked for the query by name")
+	node.push(query, 1)
+	requirePushReceived(t, replies)
+
+	_, joined, err := manager.StartSubscription(ctx, tendermintSubscribe(query), "dapp", "1.1.1.2", "client-b", nil)
+	require.NoError(t, err)
+	require.Equal(t, 1, node.subscribeCount(query), "the named form joined the positional one")
+	node.push(query, 2)
+	requirePushReceived(t, joined)
+	require.Empty(t, opt.snapshotFailures(), "nothing is scored against the url")
+
+	unsubscribe := &mockWSProtocolMessage{method: "unsubscribe", params: []interface{}{query}}
+	_, err = manager.Unsubscribe(ctx, unsubscribe, "dapp", "1.1.1.1", "client-a", nil)
+	require.NoError(t, err, "unsubscribed by position too")
+}
+
+// A url in rotation held off for subscriptions still comes before a ready url out of rotation, as a
+// url held off for a rate limit does: it answers the subscribe itself. It was left out for a url
+// switched off after node errors.
+func TestWSSubscribe_AURLHeldOffForSubscriptionsComesBeforeOneOutOfRotation(t *testing.T) {
+	withFreshRelayHoldoff(t)
+	held := newCometBFTWSNode(t)
+	switchedOff := newCometBFTWSNode(t)
+	manager := NewDirectWSSubscriptionManager(getTestMetricsManager(), "tendermintrpc", "COSMOSHUB", "tendermintrpc",
+		[]*common.NodeUrl{{Url: held.url()}, {Url: switchedOff.url()}}, nil, &recordingOptimizer{}, nil)
+	t.Cleanup(manager.Close)
+	manager.SetURLLendRank(func(url string) int {
+		if url == switchedOff.url() {
+			return inRotationRank + 2
+		}
+		return inRotationRank
+	})
+	manager.subscriptionHoldoffs().RecordRateLimit(held.url(), held.url(), 0)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	_, _, err := manager.StartSubscription(ctx, tendermintSubscribe("tm.event='NewBlock'"), "dapp", "1.1.1.1", "client-a", nil)
+	require.NoError(t, err)
+	require.Equal(t, 1, held.subscribeCount("tm.event='NewBlock'"), "the url in rotation answered")
+	require.Zero(t, switchedOff.subscribeCount("tm.event='NewBlock'"))
 }

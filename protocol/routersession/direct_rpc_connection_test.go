@@ -952,7 +952,7 @@ func TestHTTPStatusError_UnwrapIsScopedToRateLimits(t *testing.T) {
 }
 
 // A rippled error over wss:// reaches the relay as a JSON-RPC error that carries rippled's name and
-// detail (MAG-5830). rippled puts an error's name at the reply's top level as a string, where a
+// detail. rippled puts an error's name at the reply's top level as a string, where a
 // JSON-RPC error is an object: decoded as one, it came out empty, so the relay's reply carried an
 // error with no code and no message, and the registry read nothing in it. The XRP rows read the
 // name: an account this node does not hold is a data-scope answer, retried and not blamed.

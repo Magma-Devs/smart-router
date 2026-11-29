@@ -444,7 +444,7 @@ var (
 		Description: "HTTP 5xx from provider that no status row names (REST)", Retryable: true,
 		MayHaveReachedNode: true,
 	})
-	// NODE_SUBSCRIPTION_LIMIT (MAG-5830): a node turning down one more subscription for the
+	// NODE_SUBSCRIPTION_LIMIT: a node turning down one more subscription for the
 	// connection that asked, because that connection already holds as many as the node allows one
 	// client (CometBFT's max_subscriptions_per_client), or already holds this very one ("already
 	// subscribed"). Neither is the endpoint failing: the node answered truthfully about what it
@@ -455,7 +455,7 @@ var (
 		SubCategory: SubCategoryNodeCapability,
 		Description: "Node holds as many subscriptions for this connection as it allows, or already holds this one (CometBFT max_subscriptions_per_client, already subscribed)", Retryable: true,
 	})
-	// NODE_SUBSCRIPTION_CAPACITY (MAG-5830): a node turning down a subscription because it already
+	// NODE_SUBSCRIPTION_CAPACITY: a node turning down a subscription because it already
 	// serves as many subscribing clients as it allows (CometBFT's max_subscription_clients), from
 	// whichever connection it comes. The node is not failing, so it is not blamed; and it says
 	// nothing of the node's other requests, so it is no rate limit either, which would hold the url

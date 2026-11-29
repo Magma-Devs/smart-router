@@ -1018,7 +1018,7 @@ func TestMultiClientJoinExistingSubscription(t *testing.T) {
 	// Call checkForActiveSubscriptionAndConnect for client 2
 	// Use a different request ID to verify proper ID handling
 	client2RequestID := json.RawMessage("2")
-	reply, joined := manager.checkForActiveSubscriptionAndConnect(subCtx, hashedParams, client2Key, subscriptionHolder(subCtx, "dapp", "10.0.0.2"), client2Sender, client2RequestID)
+	reply, joined := manager.checkForActiveSubscriptionAndConnect(subCtx, hashedParams, client2Key, subscriptionHolder(subCtx, "10.0.0.2"), client2Sender, client2RequestID)
 
 	// Verify client 2 joined successfully
 	assert.True(t, joined, "Client 2 should have joined existing subscription")

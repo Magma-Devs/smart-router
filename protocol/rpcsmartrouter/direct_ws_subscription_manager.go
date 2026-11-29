@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -107,8 +108,8 @@ type directActiveSubscription struct {
 	// open for days after the client unsubscribed.
 	clientDetached map[string]chan struct{}
 
-	// holders counts each holder's attached clients (subscriptionHolder: a client's dApp and
-	// address, the same on every connection it opens), and clientHolders is each attached client's
+	// holders counts each holder's attached clients (subscriptionHolder: a client's address, the
+	// same on every connection it opens), and clientHolders is each attached client's
 	// holder. Kept with connectedClients by attachClientLocked and releaseClientLocked, for the
 	// per-client cap on XRP Ledger subscriptions (reserveSubscriptionPlace).
 	holders       map[string]int
@@ -684,10 +685,12 @@ func rippledFields(params []byte) (map[string]interface{}, error) {
 // name, which rippled still reads), and order books.
 var rippledSubscriptionFields = []string{"streams", "accounts", "accounts_proposed", "rt_accounts", "books"}
 
-// rippledStreams are the streams an XRP Ledger node publishes, as rippled's subscribe handler names
-// them (rt_transactions is transactions_proposed's old name). Clio publishes some of them.
+// rippledStreams are the streams an XRP Ledger node publishes to a client, as rippled's subscribe
+// handler names them (rt_transactions is transactions_proposed's old name). Clio publishes some of
+// them. peer_status is left out: rippled publishes it to its administrators alone, and a client of
+// the router is not one.
 var rippledStreams = map[string]bool{
-	"book_changes": true, "consensus": true, "ledger": true, "manifests": true, "peer_status": true,
+	"book_changes": true, "consensus": true, "ledger": true, "manifests": true,
 	"rt_transactions": true, "server": true, "transactions": true, "transactions_proposed": true, "validations": true,
 }
 
@@ -786,6 +789,56 @@ func rippledEntryRefusal(name string, entry interface{}) error {
 	return nil
 }
 
+// rippledIdentity is what a subscription with fields follows, as an unsubscribe names it: each list
+// of rippledSubscriptionFields as a set, and a book by its identity alone, its taker_pays, its
+// taker_gets and both, which is how rippled's unsubscribe names one. A book's snapshot and taker
+// shape the subscribe's answer and its offers, not the book it follows, and api_version the shape
+// of what is sent.
+func rippledIdentity(fields map[string]interface{}) string {
+	identity := make(map[string][]string, len(rippledSubscriptionFields))
+	for _, name := range rippledSubscriptionFields {
+		list, _ := fields[name].([]interface{})
+		entries := make([]string, 0, len(list))
+		for _, entry := range list {
+			if book, isBook := entry.(map[string]interface{}); isBook && name == "books" {
+				both, _ := book["both"].(bool)
+				entry = map[string]interface{}{"taker_pays": book["taker_pays"], "taker_gets": book["taker_gets"], "both": both}
+			}
+			encoded, err := gojson.Marshal(entry)
+			if err != nil {
+				return ""
+			}
+			entries = append(entries, string(encoded))
+		}
+		if len(entries) > 0 {
+			sort.Strings(entries)
+			identity[name] = entries
+		}
+	}
+	encoded, err := gojson.Marshal(identity)
+	if err != nil {
+		return ""
+	}
+	return string(encoded)
+}
+
+// rippledParamsIdentity is rippledIdentity of a subscription's kept params.
+func rippledParamsIdentity(params []byte) string {
+	fields, err := rippledFields(params)
+	if err != nil {
+		return ""
+	}
+	return rippledIdentity(fields)
+}
+
+// rippledMatch is a subscription of the client's that an unsubscribe names by what it follows,
+// though not exactly as it was subscribed (rippledIdentity).
+type rippledMatch struct {
+	sub          *directActiveSubscription
+	hashedParams string
+	routerID     string
+}
+
 // rippledAsksForSnapshot reports whether a subscribe asks for an order book's current state in its
 // answer: a book with "snapshot": true. That answer is the book as it stood when this subscribe
 // reached the node, so it is never handed to a client who joins later.
@@ -808,19 +861,19 @@ func (dwsm *DirectWSSubscriptionManager) ownSubscriptionKey(hashedParams string)
 }
 
 // subscriptionHolder is who a client's subscriptions are counted against for the per-client cap on
-// XRP Ledger subscriptions (reserveSubscriptionPlace): its dApp and its address, without the port
-// or the connection's id, so a client is one holder on every connection it opens. The address is
-// the one the ingress counted the connection against (chainlib.SubscriptionClientAddressFrom),
-// which a trusted gateway's X-Forwarded-For names; without one, consumerIp's host.
-func subscriptionHolder(ctx context.Context, dappID, consumerIp string) string {
-	address := chainlib.SubscriptionClientAddressFrom(ctx)
-	if address == "" {
-		address = consumerIp
-		if host, _, err := net.SplitHostPort(consumerIp); err == nil {
-			address = host
-		}
+// XRP Ledger subscriptions (reserveSubscriptionPlace): the client's address, without the port or
+// the connection's id, so a client is one holder on every connection it opens, whatever it sends.
+// The address is the one the ingress counted the connection against
+// (chainlib.SubscriptionClientAddressFrom), which a trusted gateway's X-Forwarded-For names;
+// without one, consumerIp's host.
+func subscriptionHolder(ctx context.Context, consumerIp string) string {
+	if address := chainlib.SubscriptionClientAddressFrom(ctx); address != "" {
+		return address
 	}
-	return dappID + "\x00" + address
+	if host, _, err := net.SplitHostPort(consumerIp); err == nil {
+		return host
+	}
+	return consumerIp
 }
 
 // subscriptionsPerHolder is the per-client cap on XRP Ledger subscriptions: half of what one url's
@@ -912,7 +965,7 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 	requestID := extractRequestID(protocolMessage.RelayPrivateData().Data)
 
 	clientKey := dwsm.CreateWebSocketConnectionUniqueKey(dappID, consumerIp, webSocketConnectionUniqueId)
-	holder := subscriptionHolder(ctx, dappID, consumerIp)
+	holder := subscriptionHolder(ctx, consumerIp)
 
 	utils.FormatTrace("DirectWS: request to start subscription",
 		utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
@@ -974,6 +1027,18 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 			utils.LogAttr("currentTotal", totalSubs),
 			utils.LogAttr("limit", dwsm.config.MaxTotalSubscriptions),
 		)
+	}
+
+	// A Tendermint subscribe names its query by position, ["tm.event='NewBlock'"], or by name,
+	// {"query": ...}, and a CometBFT node takes both. The router keeps a Tendermint subscription
+	// by its query, so a positional one is read as the named one it is: the node is asked by
+	// name, and the two forms are one subscription. Asked by position, the node's answer named no
+	// subscription the router could read, and each such subscribe was scored against the url.
+	if dwsm.apiInterface == spectypes.APIInterfaceTendermintRPC {
+		if named, ok := tendermintNamedQuery(subscriptionParams); ok {
+			subscriptionParams = named
+			hashedParams = subscriptionKey(subscribeMethod, named)
+		}
 	}
 
 	// An XRP Ledger subscription is named by one params object, which names a stream, an account
@@ -1283,7 +1348,8 @@ func (dwsm *DirectWSSubscriptionManager) Unsubscribe(
 	// - XRP Ledger: no id at all. rippled names a subscription by what it subscribes to, so the
 	//   client unsubscribes with the params it subscribed with (see rippledConvention).
 	var subIDFromRequest string
-	var paramsFromRequest []byte
+	var paramsFromRequest, identityFromRequest []byte
+	var identityMatch *rippledMatch
 	var err error
 	rippled := dwsm.rippledConvention()
 	if rippled {
@@ -1293,7 +1359,11 @@ func (dwsm *DirectWSSubscriptionManager) Unsubscribe(
 		// object name no subscription, and are answered as any params that name none of the
 		// client's are.
 		if err == nil {
-			paramsFromRequest, _, _ = rippledSubscriptionParams(raw)
+			var fields map[string]interface{}
+			paramsFromRequest, fields, _ = rippledSubscriptionParams(raw)
+			if fields != nil {
+				identityFromRequest = []byte(rippledIdentity(fields))
+			}
 		}
 	} else {
 		subIDFromRequest, err = dwsm.extractSubscriptionIDFromUnsubscribe(protocolMessage)
@@ -1319,12 +1389,19 @@ func (dwsm *DirectWSSubscriptionManager) Unsubscribe(
 			// and (historically) responses leaked the upstream id, so being permissive here
 			// is necessary for correctness. Ownership is already enforced by the outer
 			// `clientRouterIDs[clientKey]` check, so accepting the upstream id is safe.
-			// For XRP Ledger: the params are the subscription's, read as the subscribe's were
-			// (rippledSubscriptionParams).
+			// For XRP Ledger: the params name what the subscription follows (rippledIdentity).
 			var named bool
 			switch {
 			case rippled:
 				named = bytes.Equal(sub.subscriptionParams, paramsFromRequest)
+				if !named && identityFromRequest != nil && rippledParamsIdentity(sub.subscriptionParams) == string(identityFromRequest) {
+					// What it follows, but not exactly as it was subscribed: kept unless an exact
+					// match comes, for a client holding two subscriptions to the same things.
+					if identityMatch == nil {
+						identityMatch = &rippledMatch{sub: sub, hashedParams: hp, routerID: ownedRouterID}
+					}
+					continue
+				}
 			case dwsm.apiInterface == spectypes.APIInterfaceTendermintRPC:
 				named = sub.upstreamID == subIDFromRequest
 			default:
@@ -1338,6 +1415,11 @@ func (dwsm *DirectWSSubscriptionManager) Unsubscribe(
 				break
 			}
 		}
+	}
+
+	if !clientOwnsSubscription && identityMatch != nil {
+		activeSub, hashedParams, routerSubID = identityMatch.sub, identityMatch.hashedParams, identityMatch.routerID
+		clientOwnsSubscription = true
 	}
 
 	if !clientOwnsSubscription {
@@ -1609,6 +1691,25 @@ func (dwsm *DirectWSSubscriptionManager) getHashedParams(protocolMessage chainli
 // subscriptionKey is the key of a subscription to method with params, the marshaled params.
 func subscriptionKey(method string, params []byte) string {
 	return rpcclient.CreateHashFromParams([]byte(fmt.Sprintf("%s:%s", method, params)))
+}
+
+// tendermintNamedQuery returns Tendermint subscribe params that name their query by position, one
+// string in a list, in the named form a CometBFT node takes as well, {"query": <query>}, marshaled
+// as getHashedParams marshals params. ok is false for params of any other shape.
+func tendermintNamedQuery(params []byte) (named []byte, ok bool) {
+	var positional []interface{}
+	if err := json.Unmarshal(params, &positional); err != nil || len(positional) != 1 {
+		return nil, false
+	}
+	query, isString := positional[0].(string)
+	if !isString {
+		return nil, false
+	}
+	named, err := gojson.Marshal(map[string]interface{}{"query": query})
+	if err != nil {
+		return nil, false
+	}
+	return named, true
 }
 
 // extractSubscriptionIDFromUnsubscribe extracts the subscription ID from an unsubscribe message
@@ -2112,14 +2213,20 @@ func (dwsm *DirectWSSubscriptionManager) handleUpstreamDisconnect(
 		return
 	}
 
-	// Try to reconnect the WebSocket connection
-	err := activeSub.upstreamPool.ReconnectWithBackoff(ctx)
-	if err != nil {
-		utils.FormatError("DirectWS: reconnection failed, cleaning up subscription", err,
-			utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
-		)
-		dwsm.cleanupSubscription(hashedParams, activeSub)
-		return
+	// Try to reconnect the WebSocket connection. An exclusive pool (an XRP Ledger chain) skips
+	// the pool-wide reconnect: each of its subscriptions dials a connection of its own, on the
+	// pool's ladder (ReserveReplacementConnection below), so one dial shared by every restore has
+	// nothing to give it; and the restores a node restart starts together could find the pool
+	// still healthy, skip the dial, and leave the others waiting on it to read the pool, every
+	// connection dropped by then, as a reconnect that failed.
+	if !activeSub.upstreamPool.exclusive {
+		if err := activeSub.upstreamPool.ReconnectWithBackoff(ctx); err != nil {
+			utils.FormatError("DirectWS: reconnection failed, cleaning up subscription", err,
+				utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
+			)
+			dwsm.cleanupSubscription(hashedParams, activeSub)
+			return
+		}
 	}
 
 	// Connection restored, now restore the subscription

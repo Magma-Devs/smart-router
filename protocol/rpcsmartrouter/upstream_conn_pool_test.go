@@ -382,3 +382,58 @@ func TestConnPool_ADeadConnectionKeepsItsPlaceWhileItsSlotIsHeld(t *testing.T) {
 	_, err = pool.take(ctx, true)
 	require.ErrorIs(t, err, ErrNoFreeUpstreamConnection)
 }
+
+// Every slot of a full exclusive pool can be replaced at once, as the restores a node restart starts
+// together replace theirs: each replacement takes its own held slot's place. With one place more
+// than the pool's for every replacement together, all but one were refused.
+func TestConnPool_EverySlotOfAFullExclusivePoolIsReplacedAtOnce(t *testing.T) {
+	const size = 3
+	pool := newExclusiveTestPool(size, func(context.Context) (*fakePooledConn, error) { return newFakePooledConn(), nil })
+	ctx := context.Background()
+	held := make([]*fakePooledConn, 0, size)
+	for range size {
+		conn, err := pool.take(ctx, true)
+		require.NoError(t, err)
+		conn.healthy.Store(false) // the node dropped them all
+		held = append(held, conn)
+	}
+
+	results := make(chan error, size)
+	for range size {
+		go func() {
+			_, err := pool.takeReplacement(ctx)
+			results <- err
+		}()
+	}
+	for range size {
+		require.NoError(t, <-results)
+	}
+	_, err := pool.take(ctx, true)
+	require.ErrorIs(t, err, ErrNoFreeUpstreamConnection, "a new slot still finds the pool full")
+	for _, conn := range held {
+		pool.release(conn)
+	}
+	_, err = pool.take(ctx, true)
+	require.ErrorIs(t, err, ErrNoFreeUpstreamConnection, "the replacements hold every place")
+}
+
+// A replacement's dial is tried again on the pool's ladder: a node that refuses one dial as it comes
+// back does not cost the slot.
+func TestConnPool_AReplacementDialsAgainAfterAFailedDial(t *testing.T) {
+	var dials atomic.Int32
+	pool := newExclusiveTestPool(1, func(context.Context) (*fakePooledConn, error) {
+		if dials.Add(1) == 2 { // the first is the slot's own; the second, the replacement's first
+			return nil, errors.New("connection refused")
+		}
+		return newFakePooledConn(), nil
+	})
+	ctx := context.Background()
+	old, err := pool.take(ctx, true)
+	require.NoError(t, err)
+	old.healthy.Store(false)
+
+	replacement, err := pool.takeReplacement(ctx)
+	require.NoError(t, err)
+	require.EqualValues(t, 3, dials.Load(), "dialed again after the failed dial")
+	require.EqualValues(t, 1, replacement.slots())
+}

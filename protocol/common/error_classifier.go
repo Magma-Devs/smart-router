@@ -539,8 +539,8 @@ var genericErrorMappings = map[TransportType][]errorMapping{
 		// holds this one; or the node already serves as many subscribing clients as it allows. The
 		// router puts many clients' subscriptions on one upstream connection and CometBFT allows a
 		// client 5 by default, so the first is routine. None is the endpoint failing: the first two
-		// are neither scored nor held off, and the last holds the url off for subscriptions
-		// (MAG-5830). Each is read as a whole reply (cometBFTSubscribeRefusal).
+		// are neither scored nor held off, and the last holds the url off for subscriptions.
+		// Each is read as a whole reply (cometBFTSubscribeRefusal).
 		{cometBFTSubscribeRefusal(`max_subscriptions_per_client \d+ reached`), RouterErrorNodeSubscriptionLimit},
 		{cometBFTSubscribeRefusal(`already subscribed`), RouterErrorNodeSubscriptionLimit},
 		{cometBFTSubscribeRefusal(`max_subscription_clients \d+ reached`), RouterErrorNodeSubscriptionCapacity},

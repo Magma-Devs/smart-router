@@ -510,6 +510,7 @@ func TestXRPLSubscription_ParamsThatNameNothingAreNotSent(t *testing.T) {
 		{name: "empty lists", params: []interface{}{map[string]interface{}{"streams": []interface{}{}, "accounts": []interface{}{}}}},
 		{name: "a webhook url alone", params: []interface{}{map[string]interface{}{"url": "http://hook.example"}}},
 		{name: "a stream no XRP Ledger node publishes", params: streamsParams("bogus")},
+		{name: "a stream a node publishes to its administrators alone", params: streamsParams("peer_status")},
 		{name: "a stream beside one that is", params: streamsParams("ledger", "bogus")},
 		{name: "streams that are not a list", params: []interface{}{map[string]interface{}{"streams": "ledger"}}},
 		{name: "an account that is not a string", params: []interface{}{map[string]interface{}{"accounts": []interface{}{7}}}},

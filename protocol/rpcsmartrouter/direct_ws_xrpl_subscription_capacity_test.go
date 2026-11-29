@@ -506,3 +506,128 @@ func TestXRPLSubscription_AURLThatFilledAfterSelectionSendsTheSubscriptionOn(t *
 	require.Equal(t, 1, nodeA.socketCount())
 	require.Equal(t, 1, nodeB.socketCount())
 }
+
+// A url in rotation that would refuse the subscription still comes before any url out of rotation,
+// as a url held off does (the rule relay selection and subscription selection share). Its pool
+// refuses the subscription; a url switched off after node errors is not given it.
+func TestXRPLSubscription_AFullURLInRotationComesBeforeOneOutOfRotation(t *testing.T) {
+	withFreshRelayHoldoff(t)
+	inRotation := newStreamingRippled(t, "ok")
+	switchedOff := newStreamingRippled(t, "ok")
+	config := DefaultWebsocketConfig()
+	config.UpstreamPoolMaxConnections = 1
+	manager := streamingManager(t, config, inRotation.URL(), switchedOff.URL())
+	manager.SetURLLendRank(func(url string) int {
+		if url == switchedOff.URL() {
+			return inRotationRank + 2
+		}
+		return inRotationRank
+	})
+
+	_, pushes, err := subscribeXRPLFrom(t, manager, "10.0.0.1", "ws-a", `1`, accountParams("rA"))
+	require.NoError(t, err)
+	drainPushes(pushes)
+	_, _, err = subscribeXRPLFrom(t, manager, "10.0.0.2", "ws-b", `1`, accountParams("rB"))
+	require.ErrorIs(t, err, ErrNoFreeUpstreamConnection)
+	require.Zero(t, switchedOff.socketCount(), "the switched-off url was not given the subscription")
+}
+
+// A full primary tier spills to the backup tier's urls in rotation first: a backup url out of rotation
+// comes after them, as it would with the primary tier's room.
+func TestXRPLSubscription_ASpillToTheBackupTierTakesItsURLsInRotationFirst(t *testing.T) {
+	withFreshRelayHoldoff(t)
+	primary := newStreamingRippled(t, "ok")
+	backupOut := newStreamingRippled(t, "ok")
+	backupIn := newStreamingRippled(t, "ok")
+	config := DefaultWebsocketConfig()
+	config.UpstreamPoolMaxConnections = 1
+	manager := NewDirectWSSubscriptionManager(getTestMetricsManager(), "jsonrpc", "XRP", "jsonrpc",
+		[]*common.NodeUrl{{Url: primary.URL()}}, []*common.NodeUrl{{Url: backupOut.URL()}, {Url: backupIn.URL()}}, &tallyOptimizer{}, config)
+	t.Cleanup(manager.Close)
+	manager.SetURLLendRank(func(url string) int {
+		if url == backupOut.URL() {
+			return inRotationRank + 1
+		}
+		return inRotationRank
+	})
+
+	for i := range 2 {
+		client := fmt.Sprintf("10.0.0.%d", i+1)
+		_, pushes, err := subscribeXRPLFrom(t, manager, client, "ws-"+client, `1`, accountParams(fmt.Sprintf("rA%d", i)))
+		require.NoError(t, err, "subscribe %d", i)
+		drainPushes(pushes)
+	}
+	require.Equal(t, 1, primary.socketCount())
+	require.Equal(t, 1, backupIn.socketCount(), "the spill went to the backup url in rotation")
+	require.Zero(t, backupOut.socketCount())
+}
+
+// The cap counts a client by its address alone: what else the client sends with its connection,
+// its dApp id included, does not make it another client.
+func TestXRPLSubscription_TheCapCountsAClientByItsAddress(t *testing.T) {
+	withFreshRelayHoldoff(t)
+	node := newStreamingRippled(t, "ok")
+	manager := streamingManager(t, nil, node.URL())
+	limit := manager.subscriptionsPerHolder()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	served := 0
+	for i := range 2 * limit {
+		request := xrplRequest(t, "subscribe", `1`, accountParams(fmt.Sprintf("rA%d", i)))
+		_, pushes, err := manager.StartSubscription(ctx, request, fmt.Sprintf("dapp-%d", i%2), "198.51.100.7:4000", fmt.Sprintf("ws-%d", i), nil)
+		if err == nil {
+			served++
+			drainPushes(pushes)
+			continue
+		}
+		require.ErrorIs(t, err, errTooManyXRPLSubscriptions, "subscribe %d", i)
+	}
+	require.Equal(t, limit, served)
+
+	request := xrplRequest(t, "subscribe", `1`, accountParams("rOther"))
+	_, pushes, err := manager.StartSubscription(ctx, request, "dapp-0", "203.0.113.9:5000", "ws-other", nil)
+	require.NoError(t, err, "another address is another client")
+	drainPushes(pushes)
+}
+
+// rippled's unsubscribe names a book by its taker_pays, its taker_gets and both. A client that
+// subscribed to a book with a snapshot, or as a taker, unsubscribes from it that way; it was told
+// the subscription did not exist, and its stream went on.
+func TestXRPLSubscription_ABookIsUnsubscribedByItsSides(t *testing.T) {
+	withFreshRelayHoldoff(t)
+	node := newStreamingRippled(t, "ok")
+	manager := streamingManager(t, nil, node.URL())
+	book := func(extra map[string]interface{}) interface{} {
+		entry := map[string]interface{}{
+			"taker_pays": map[string]interface{}{"currency": "XRP"},
+			"taker_gets": map[string]interface{}{"currency": "USD", "issuer": "rIssuer"},
+		}
+		for name, value := range extra {
+			entry[name] = value
+		}
+		return []interface{}{map[string]interface{}{"books": []interface{}{entry}}}
+	}
+
+	_, pushes, err := subscribeXRPLFrom(t, manager, "10.0.0.1", "ws-a", `1`, book(map[string]interface{}{"snapshot": true, "taker": "rTaker"}))
+	require.NoError(t, err)
+	log := drainPushes(pushes)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err = manager.Unsubscribe(ctx, xrplRequest(t, "unsubscribe", `2`, book(map[string]interface{}{"both": false})), "dapp", "10.0.0.1", "ws-a", nil)
+	require.NoError(t, err)
+	require.Eventually(t, log.wasClosed, 5*time.Second, 10*time.Millisecond, "the client's stream ended")
+	require.Equal(t, 1, node.unsubscribeCount(), "the node was told")
+
+	// Another book's sides name none of the client's subscriptions.
+	_, pushes, err = subscribeXRPLFrom(t, manager, "10.0.0.1", "ws-a", `1`, book(nil))
+	require.NoError(t, err)
+	drainPushes(pushes)
+	other := []interface{}{map[string]interface{}{"books": []interface{}{map[string]interface{}{
+		"taker_pays": map[string]interface{}{"currency": "XRP"},
+		"taker_gets": map[string]interface{}{"currency": "EUR", "issuer": "rIssuer"},
+	}}}}
+	_, err = manager.Unsubscribe(ctx, xrplRequest(t, "unsubscribe", `3`, other), "dapp", "10.0.0.1", "ws-a", nil)
+	require.ErrorIs(t, err, common.SubscriptionNotFoundError)
+}
