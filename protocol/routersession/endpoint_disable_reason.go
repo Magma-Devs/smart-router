@@ -90,6 +90,19 @@ const (
 	//
 	// Actionable as a node problem: the process answers but is not following the chain.
 	EndpointDisableHeadStalled EndpointDisableReason = "head-stalled"
+
+	// EndpointDisableVerificationInconclusive — verification could not run a check on the
+	// endpoint's url: the check calls a gRPC method, and no provider of the chain has given the
+	// router a definition of it (MAG-5134). The check decided nothing, so the url is not refused,
+	// and nothing proves it serves the chain either. It is held out of rotation: asked only as a
+	// route's last url, and its replies are never cached.
+	//
+	// Like head-stalled it is a STATE reason, and verification alone owns it: the endpoint is built
+	// with it, and a later pass that runs the check builds the endpoint without it.
+	//
+	// Actionable as a lookup problem: the provider, or another provider of the chain, has to serve
+	// server reflection, or the url needs descriptor-source file.
+	EndpointDisableVerificationInconclusive EndpointDisableReason = "verification-inconclusive"
 )
 
 // allEndpointDisableReasons is the shared backing array — a package-level var rather than a fresh
@@ -99,6 +112,7 @@ var allEndpointDisableReasons = []EndpointDisableReason{
 	EndpointDisableNodeError,
 	EndpointDisableUnspecified,
 	EndpointDisableHeadStalled,
+	EndpointDisableVerificationInconclusive,
 }
 
 // AllEndpointDisableReasons lists every reason a disable can carry.

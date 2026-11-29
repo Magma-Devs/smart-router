@@ -102,21 +102,47 @@ func TestGrpcChainProxy_ResolveMethod_LookupIsBoundedByReflectionTimeout(t *test
 }
 
 // A check that cannot run because no provider of the chain has given a definition of the method it
-// calls is skipped with a warning, and the provider is admitted, as with a configured skip: refusing
-// it left a node that offers no lookup unable to serve at all (MAG-5134). A plain failure still
-// refuses it.
-func TestValidate_CheckWithoutMethodDefinitionIsSkipped(t *testing.T) {
+// calls is inconclusive (MAG-5134). The url is admitted and refused for nothing, but held out of
+// rotation: it serves only as a route's last url, and its replies are never cached. It is no strike
+// against the url, and a retry runs the check again. A check the node failed still refuses it.
+func TestValidate_CheckWithoutMethodDefinitionHoldsTheURL(t *testing.T) {
+	url := common.NodeUrl{Url: "http://127.0.0.1:1"}
 	cf := newEthChainFetcherWithRouterErr(t, fmt.Errorf("verify: %w", routersession.ErrNoMethodDescriptor))
-	cf.endpoint.NodeUrls = []common.NodeUrl{{Url: "http://127.0.0.1:1"}}
-	results, admissionErr := cf.ValidateReport(context.Background())
-	require.NoError(t, admissionErr, "every check was skipped, none failed")
+	cf.endpoint.NodeUrls = []common.NodeUrl{url}
+	admission, err := cf.ValidateCollections(context.Background())
+	require.NoError(t, err, "no check failed, so nothing refuses the url")
+	require.False(t, admission.Any(), "nothing is refused")
+	require.True(t, admission.URLHeld(0))
+	require.True(t, admission.HoldsURL(url), "the url is held out of rotation")
+	require.False(t, admission.URLRefusalRan(0), "an inconclusive check is no strike")
+	require.NotEmpty(t, admission.Retries(), "a retry runs the checks again")
+
+	results, err := cf.ValidateReport(context.Background())
+	require.NoError(t, err)
 	require.Len(t, results, 1)
-	require.Empty(t, results[0].Verifications, "a skipped check has no verdict")
+	require.False(t, results[0].Refused)
+	require.NotEmpty(t, results[0].Held, "smart-router health names the checks that could not run")
 
 	failing := newEthChainFetcherWithRouterErr(t, errors.New("node down"))
-	failing.endpoint.NodeUrls = []common.NodeUrl{{Url: "http://127.0.0.1:1"}}
-	_, admissionErr = failing.ValidateReport(context.Background())
-	require.Error(t, admissionErr, "a check the node failed still refuses it")
+	failing.endpoint.NodeUrls = []common.NodeUrl{url}
+	_, err = failing.ValidateReport(context.Background())
+	require.Error(t, err, "a check the node failed still refuses it")
+}
+
+// A url held out of rotation, or let back in, moves the provider's session, since its endpoint is
+// built held (MAG-5134). A later pass that sees the url only rate-limited keeps the held state the
+// last pass gave it: none of its checks ran.
+func TestProviderAdmission_AHeldURLMovesTheSessionAndOutlivesARateLimit(t *testing.T) {
+	var held ProviderAdmission
+	held.holdURL(0, []string{"chain-id"})
+	require.False(t, held.Equal(ProviderAdmission{}), "a url held now and not before")
+	require.False(t, ProviderAdmission{}.Equal(held), "a url let back in")
+	require.True(t, held.Equal(held.refusals()), "the copy keeps it")
+
+	var throttled ProviderAdmission
+	throttled.throttleURL(0, common.NodeUrl{Url: "http://127.0.0.1:1"}, errors.New("429"))
+	require.True(t, throttled.KeepingThrottledFrom(held).URLHeld(0), "a url only rate-limited stays held")
+	require.False(t, throttled.KeepingThrottledFrom(ProviderAdmission{}).URLHeld(0))
 }
 
 // A client request whose block the parser cannot read for want of a method definition is reported

@@ -559,6 +559,9 @@ func routerVerdict(v chainlib.NodeURLValidation, providerExcluded error) healthR
 	if len(v.ThrottledServices) > 0 {
 		reasons = append(reasons, "rate-limited or cut off by the deadline, not verified: "+strings.Join(v.ThrottledServices, ", "))
 	}
+	if v.Held != "" {
+		reasons = append(reasons, "held out of rotation, served only as a route's last url and never cached: no provider of the chain has given a definition of the method these checks call: "+v.Held)
+	}
 	verdict.Reason = strings.Join(reasons, "; ")
 	return verdict
 }

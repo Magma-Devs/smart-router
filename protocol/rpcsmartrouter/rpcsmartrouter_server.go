@@ -3399,7 +3399,10 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 				// requests until TTL (CV requests themselves never read the cache). The consensus
 				// winner is cache-written once, post-quorum, in SendParsedRelay. Nor is a reply
 				// written once the request degraded (skipCacheWriteAfterDegrade, MAG-4729).
-				if selection != relaycore.CrossValidation && !skipCacheWriteAfterDegrade(goroutineCtx, relayProcessor) {
+				// Nor is a reply from a url held out of rotation because verification could not run a
+				// check on it (MAG-5134): nothing proves it serves the chain, so its answer is served
+				// to this caller alone (unverifiedURL).
+				if selection != relaycore.CrossValidation && !skipCacheWriteAfterDegrade(goroutineCtx, relayProcessor) && !unverifiedURL(targetEndpoint) {
 					rpcss.tryCacheWrite(goroutineCtx, protocolMessage, localRelayResult)
 				}
 			}
@@ -5212,6 +5215,18 @@ func cacheAnsweredEarlierAttempt(relayProcessor *relaycore.RelayProcessor) bool 
 // Router-Extension-Unavailable, since a cache hit never reaches the degrade path that records it,
 // and still after a node serving the extension is back. Not caching costs only the hits the
 // request would have had while degraded.
+// unverifiedURL reports whether endpoint is held out of rotation because verification could not run
+// a check on its url, for want of a method definition no provider of the chain has given (MAG-5134).
+// It serves only as a route's last url, and its replies are never cached: nothing proves it serves
+// the chain, and a cached reply would answer other callers.
+func unverifiedURL(endpoint *routersession.Endpoint) bool {
+	if endpoint == nil {
+		return false
+	}
+	_, held := endpoint.StateReason(routersession.EndpointDisableVerificationInconclusive)
+	return held
+}
+
 func skipCacheWriteAfterDegrade(ctx context.Context, relayProcessor *relaycore.RelayProcessor) bool {
 	degraded := relayProcessor.GetDegradedExtensions()
 	if len(degraded) == 0 {

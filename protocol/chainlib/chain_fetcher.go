@@ -156,8 +156,9 @@ func stopValidateRetries(err error) bool {
 
 // noMethodDefinition reports a check that could not run because no provider of the chain has given
 // the router a definition of the gRPC method it calls (routersession.ErrNoMethodDescriptor). It is
-// no verdict on the node: the check is skipped with a warning and the provider serves (MAG-5134).
-// Asking again in the same pass cannot help, so it also ends the retries.
+// no verdict on the node but an inconclusive check: it refuses nothing, and it holds the url out of
+// rotation (admit, ProviderAdmission.HoldsURL), MAG-5134. Asking again in the same pass cannot help,
+// so it also ends the retries.
 func noMethodDefinition(err error) bool {
 	return errors.Is(err, routersession.ErrNoMethodDescriptor)
 }
@@ -306,6 +307,10 @@ type ProviderAdmission struct {
 	// knew. Neither switches anything off (MAG-3950).
 	warned    map[warningKey]struct{}
 	unsettled map[warningKey]struct{}
+	// heldURLs are the node urls, by position, admitted while a check that would cost something
+	// could not run for want of a method definition, with the checks (MAG-5134). The router builds
+	// their endpoints held out of rotation (routersession.EndpointDisableVerificationInconclusive).
+	heldURLs map[int][]string
 	// pass is every verdict the admission was computed from, per node url by position.
 	// A retry re-runs only the checks it is due for and keeps the rest from it
 	// (ValidateCollectionsAgain). Nil when no pass ran: a test's or a config error's.
@@ -409,7 +414,7 @@ func (a ProviderAdmission) URLRefusalRan(index int) bool {
 		return true
 	}
 	for _, check := range outcome.checks {
-		if check.err == nil || check.kept || inconclusive(check.err) {
+		if check.err == nil || check.kept || inconclusive(check.err) || noMethodDefinition(check.err) {
 			continue
 		}
 		severity := EffectiveSeverity(check.verification)
@@ -654,6 +659,32 @@ func (a *ProviderAdmission) refuseURL(index int, cause error) {
 	a.refusedURLs[index] = cause
 }
 
+func (a *ProviderAdmission) holdURL(index int, checks []string) {
+	if a.heldURLs == nil {
+		a.heldURLs = map[int][]string{}
+	}
+	a.heldURLs[index] = slices.Clone(checks)
+}
+
+// URLHeld reports whether the node url at this position is admitted but held out of rotation: a
+// check that would cost it something could not run, for want of a method definition no provider of
+// the chain has given (MAG-5134). It is asked only as a route's last url, and its replies are never
+// cached.
+func (a ProviderAdmission) URLHeld(index int) bool {
+	_, held := a.heldURLs[index]
+	return held
+}
+
+// HoldsURL is URLHeld, found by value in the list the pass verified, as RefusesURL is.
+func (a ProviderAdmission) HoldsURL(url common.NodeUrl) bool {
+	for index, verified := range a.urls {
+		if reflect.DeepEqual(verified, url) {
+			return a.URLHeld(index)
+		}
+	}
+	return false
+}
+
 func (a *ProviderAdmission) throttleURL(index int, url common.NodeUrl, cause error) {
 	if a.throttledURLs == nil {
 		a.throttledURLs = map[int]error{}
@@ -766,6 +797,16 @@ func (a ProviderAdmission) Equal(other ProviderAdmission) bool {
 			return false
 		}
 	}
+	// A url held out of rotation, or let back in, moves the session too: its endpoint is built
+	// held (MAG-5134).
+	if len(a.heldURLs) != len(other.heldURLs) {
+		return false
+	}
+	for index := range a.heldURLs {
+		if _, ok := other.heldURLs[index]; !ok {
+			return false
+		}
+	}
 	return true
 }
 
@@ -797,6 +838,10 @@ func (a ProviderAdmission) KeepingThrottledFrom(previous ProviderAdmission) Prov
 	for index, cause := range a.throttledURLs {
 		if previousCause, refused := previous.refusedURLs[index]; refused {
 			kept.refuseURL(index, previousCause)
+		}
+		// None of its checks ran, so a url held out of rotation stays held.
+		if checks, held := previous.heldURLs[index]; held && !kept.URLRefused(index) {
+			kept.holdURL(index, checks)
 		}
 		if kept.throttledURLs == nil {
 			kept.throttledURLs = map[int]error{}
@@ -848,6 +893,9 @@ func (a ProviderAdmission) refusals() ProviderAdmission {
 	}
 	for index, cause := range a.refusedURLs {
 		copied.refuseURL(index, cause)
+	}
+	for index, checks := range a.heldURLs {
+		copied.holdURL(index, checks)
 	}
 	return copied
 }
@@ -1094,9 +1142,12 @@ type NodeURLValidation struct {
 	// RefusedServices / ThrottledServices: the same, for one service of a url the
 	// router otherwise admits; a service check the deadline cut off is throttled too.
 	// UnknownServices are the refused ones the spec does not define at all.
+	// Held names the checks that could not run for want of a method definition: the
+	// url is admitted, held out of rotation (ProviderAdmission.URLHeld).
 	Refused           bool
 	Refusal           string
 	Throttled         string
+	Held              string
 	RefusedServices   []string
 	ThrottledServices []string
 	UnknownServices   []string
@@ -1214,6 +1265,9 @@ func (o nodeUrlOutcome) report(index int, admission ProviderAdmission) NodeURLVa
 	if cause, throttled := admission.throttledURLs[index]; throttled {
 		result.Throttled = cause.Error()
 	}
+	if checks, held := admission.heldURLs[index]; held {
+		result.Held = strings.Join(checks, ", ")
+	}
 	result.RefusedServices = servicesIn(admission.refused, o.url)
 	result.ThrottledServices = servicesIn(admission.throttledServices, o.url)
 	return result
@@ -1233,6 +1287,8 @@ func admit(outcomes []nodeUrlOutcome, logRefusals bool) (ProviderAdmission, erro
 	var admission ProviderAdmission
 	for index, outcome := range outcomes {
 		var failed, throttled, cutOff error
+		// held are the checks no provider of the chain has a method definition for (MAG-5134).
+		var held []string
 		charge := func(err error) {
 			switch {
 			case IsRateLimitFailure(err):
@@ -1268,6 +1324,15 @@ func admit(outcomes []nodeUrlOutcome, logRefusals bool) (ProviderAdmission, erro
 				continue
 			}
 			severity := EffectiveSeverity(check.verification)
+			if noMethodDefinition(check.err) {
+				// Inconclusive: it decided nothing, so it refuses nothing. A check whose failure
+				// would cost something holds the url out of rotation instead (MAG-5134). A Warning
+				// check switches nothing off, failed or not.
+				if severity != spectypes.ParseValue_Warning {
+					held = append(held, check.verification.Name)
+				}
+				continue
+			}
 			service := refusedServiceFor(check.verification)
 			if severity == spectypes.ParseValue_Warning {
 				// Switches nothing off; published so it is seen (MAG-3950). A rate
@@ -1319,6 +1384,9 @@ func admit(outcomes []nodeUrlOutcome, logRefusals bool) (ProviderAdmission, erro
 			if logRefusals {
 				utils.FormatWarning("refusing node url", cutOff, utils.LogAttr("url", outcome.url.String()))
 			}
+		}
+		if len(held) > 0 && !admission.URLRefused(index) {
+			admission.holdURL(index, held)
 		}
 	}
 	served := make([]common.NodeUrl, len(outcomes))
@@ -1555,13 +1623,15 @@ func (g *connectionGroup) verify(ctx context.Context, url common.NodeUrl, opts v
 			verifyErr = g.check(ctx, router, verification, latestBlock)
 		}
 		// No provider of the chain has given a definition of the method this check calls, so the
-		// check cannot run. It is skipped, as a configured skip is, and the provider serves: refusing
-		// it would leave a node that offers no lookup unable to serve at all (MAG-5134). No verdict
-		// is kept, so a later pass runs it again, by when another provider may have given one.
+		// check cannot run. It is inconclusive: its verdict refuses nothing, and it holds the url out
+		// of rotation (admit), so the url serves only as a route's last url and its replies are never
+		// cached (MAG-5134). A retry runs it again (Retries), by when another provider may have given
+		// a definition.
 		if noMethodDefinition(verifyErr) {
-			utils.FormatWarning("verification skipped: no provider of the chain has given a definition of the method it calls", verifyErr,
+			utils.FormatWarning("verification inconclusive: no provider of the chain has given a definition of the method it calls; the url serves only as a route's last url", verifyErr,
 				utils.LogAttr("verification", verification.Name),
 				utils.LogAttr("url", url.String()))
+			outcome.checks = append(outcome.checks, checkOutcome{verification: verification, err: verifyErr})
 			continue
 		}
 		outcome.checks = append(outcome.checks, checkOutcome{verification: verification, err: verifyErr})
