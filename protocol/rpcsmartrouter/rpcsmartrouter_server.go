@@ -3235,15 +3235,22 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 			}
 
 			var errResponse error
+			// notFoundReply, when set, is handed to the relay processor in place of errResponse: the
+			// node's not-found reply that an upstream's 5xx carried (notFoundAnswerInStatusError).
+			var notFoundReply *common.RelayResult
 
 			// CRITICAL: Use defer to set response (same as provider-relay pattern)
 			// This ensures all work completes before response is sent
 			defer func() {
 				// Set response for relay processor (MUST be in defer!)
-				relayProcessor.SetResponse(&relaycore.RelayResponse{
+				response := &relaycore.RelayResponse{
 					RelayResult: *localRelayResult,
 					Err:         errResponse,
-				})
+				}
+				if notFoundReply != nil {
+					response = &relaycore.RelayResponse{RelayResult: *notFoundReply}
+				}
+				relayProcessor.SetResponse(response)
 
 				// Close context
 				goroutineCtxCancel()
@@ -3304,6 +3311,13 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 			)
 			localRelayResult.AttemptLatency = relayLatency
 
+			// bitcoind answers a JSON-RPC 1.0 request's not-found with HTTP 500 (MAG-4448). The
+			// not-found rule makes that reply the node's answer, as it is inside a 200: it counts as
+			// an answer in the metrics, and the processor is handed the node's reply. The attempt is
+			// still released below as the same reply inside a 200 is (answerInsideStatusError), as data
+			// scope: no strike, no availability failure.
+			notFound := notFoundAnswerInStatusError(err, rpcss.directRelayChainFamily(), selection, chainMessage)
+
 			// Did the request run out of road, or did we cut this attempt short? Decides below
 			// whether a relay that produced nothing is a hang or a race loser.
 			ranOutOfRoad := requestRanOutOfRoad(relayProcessor.GetStopReason())
@@ -3338,7 +3352,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 					outcome = metrics.RelayOutcomeError
 				case isClientCancel, unservedCall, noMethodDescriptor:
 					outcome = metrics.RelayOutcomeCancelled
-				case err != nil:
+				case err != nil && notFound == nil:
 					outcome = metrics.RelayOutcomeError
 				}
 				rpcss.smartRouterEndpointMetrics.RecordDirectRelayEnd(
@@ -3376,6 +3390,9 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 					utils.LogAttr("GUID", goroutineCtx),
 				)...)
 				errResponse = err
+				if notFound != nil {
+					notFoundReply = notFoundNodeReply(*localRelayResult, notFound, common.AsRouterError(err), directConn)
+				}
 			} else {
 				utils.FormatDebug("direct RPC relay succeeded in goroutine",
 					utils.LogAttr("endpoint", endpointAddress),
@@ -3399,8 +3416,16 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 			// Update session manager with result
 			// Check status code to determine if session should fail
 			// For REST 5xx/429, err == nil but we still want to fail the session for QoS/retry
+			//
+			// A JSON-RPC 5xx whose body is an answer the endpoint is not at fault for is scored as
+			// that answer inside a 2xx (answerInsideStatusError, MAG-5674): scoredErr and scored are
+			// what the release below reads. The relay itself still fails with err.
 			statusCode := localRelayResult.StatusCode
-			shouldFailSession := shouldFailSessionForResult(err, localRelayResult)
+			scoredErr, scored := err, localRelayResult
+			if answer, status := answerInsideStatusError(err, rpcss.directRelayChainFamily()); answer != nil {
+				scoredErr, scored, statusCode = nil, answer, status
+			}
+			shouldFailSession := shouldFailSessionForResult(scoredErr, scored)
 
 			// Hold-off registry keys for this attempt (docs/RATE-LIMIT-HOLDOFF.md): the
 			// provider on this chain and api-interface, and the node URL actually dialed.
@@ -3456,7 +3481,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 						utils.LogAttr("GUID", goroutineCtx),
 					)
 				}
-			} else if err == nil && !localRelayResult.IsRateLimited && lostBroadcast(localRelayResult.IsNodeError) {
+			} else if scoredErr == nil && !scored.IsRateLimited && lostBroadcast(scored.IsNodeError) {
 				// A rejection after another upstream accepted the write is about the transaction,
 				// not this upstream (lostBroadcastRejection): no score either way, as when a loser
 				// was still cancelled on the first acceptance. A rate limit is excluded so it keeps
@@ -3470,7 +3495,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 						utils.LogAttr("GUID", goroutineCtx),
 					)
 				}
-			} else if isRateLimitedRelayOutcome(err, localRelayResult) {
+			} else if isRateLimitedRelayOutcome(err, scored) {
 				// A rate-limit is neither failure nor success — the upstream is healthy but
 				// busy, and both scoring directions get it wrong: OnSessionFailure lets a
 				// busy vendor hard-block a healthy endpoint after 15 consecutive failures,
@@ -3499,7 +3524,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 						utils.LogAttr("GUID", goroutineCtx),
 					)
 				}
-			} else if isDataScopeRelayOutcome(err, localRelayResult) {
+			} else if isDataScopeRelayOutcome(scoredErr, scored) {
 				// "I do not hold this data" is neither failure nor success. It comes back fast, so
 				// OnSessionDone would reward a lagging or pruned node with availability and latency
 				// for data it did not serve. The request still fails over; only the endpoint's tip is scored.
@@ -4047,7 +4072,7 @@ type probeLoopStats struct {
 	reEnabledCount   int       // endpoints the probe re-enabled in the last cycle (F1)
 	syncOmittedCount int       // providers whose last-cycle QoS sample fed no sync evidence (F5)
 	// qosFeedPausedIdle is whether the last cycle withheld its QoS feed (qosFeedPaused), and
-	// headStallPausedIdle whether it skipped the head-stall step (headStallPaused). Two fields
+	// headStallPausedIdle whether it ran the head-stall step remove-only (headStallAddPaused). Two fields
 	// because they are two decisions: today both follow idle mode, but either may gain a reason
 	// of its own.
 	qosFeedPausedIdle   bool
@@ -4207,7 +4232,6 @@ func (rpcss *RPCSmartRouterServer) runProbeCycle(appender probeQoSAppender, cfg 
 	startedAt := time.Now()
 	endpoints := rpcss.sessionManager.GetAllDirectRPCEndpoints()
 	feedPaused := rpcss.qosFeedPaused(startedAt)
-	stallPaused := rpcss.headStallPaused(startedAt)
 	rpcss.publishChainIdle(startedAt)
 	scored, reEnabled, syncOmitted := runProbeCycleCore(
 		probeScoredEndpoints(endpoints, rpcss.endpointChainTrackerManager.IsUntrackedByDesign),
@@ -4216,13 +4240,11 @@ func (rpcss *RPCSmartRouterServer) runProbeCycle(appender probeQoSAppender, cfg 
 		rpcss.sessionManager.RestoreRecoveredProvider,
 	)
 	// MAG-3986: after the re-enable pass, so an endpoint the probe just returned to rotation is
-	// counted as usable by never-empty.
-	if !stallPaused {
-		rpcss.runHeadStall(endpoints, startedAt)
-	}
+	// counted as usable by never-empty. While idle it still runs, removing only (MAG-5742).
+	stallAddPaused := rpcss.runHeadStall(endpoints, startedAt)
 	// MAG-5244: last, so the per-url gauge shows what the re-enable pass and the head-stall step left.
 	rpcss.publishURLsOutOfRotation(endpoints)
-	rpcss.probeStats.recordCycle(startedAt, time.Since(startedAt), scored, reEnabled, syncOmitted, feedPaused, stallPaused)
+	rpcss.probeStats.recordCycle(startedAt, time.Since(startedAt), scored, reEnabled, syncOmitted, feedPaused, stallAddPaused)
 }
 
 // probeScoredEndpoints is the endpoint list the probe cycle judges: all of them except the urls
@@ -4268,23 +4290,27 @@ func probeScoredEndpoints(endpoints []*routersession.EndpointWithDirectConnectio
 // re-score providers at 4x the probe weight the moment traffic returns.
 //
 // Its own function, not a shared flag: a future reason to pause scoring belongs here and must not
-// pause the head-stall step (headStallPaused).
+// pause adding head-stall (headStallAddPaused).
 func (rpcss *RPCSmartRouterServer) qosFeedPaused(now time.Time) bool {
 	return rpcss.endpointChainTrackerManager.IdleOrWaking(now)
 }
 
-// headStallPaused is the probe loop's decision to skip the head-stall step (MAG-3986) this cycle.
-// Idle mode: while idle and until the wake burst has re-polled, the endpoints' blocks show when
-// each was last polled, not whether it is stuck. During the burst (or idle heartbeats, which poll
-// one url at a time) the first url to answer raises the chain's highest block while the others
-// still hold their pre-idle block, and a url that carried SameBlockCycles >= N into the idle period
-// (every url of a chain that was quiet before it went idle) would be marked head-stalled for not
-// having answered yet. Head-stall resumes on the first cycle after the burst, with fresh evidence:
-// a url that is really frozen answered its wake poll with the same block and is marked then.
+// headStallAddPaused is the probe loop's decision to run only the remove half of the head-stall step
+// (MAG-3986) this cycle. Idle mode: while idle and until the wake burst has re-polled, the endpoints'
+// blocks show when each was last polled, not whether it is stuck. During the burst (or idle
+// heartbeats, which poll one url at a time) the first url to answer raises the chain's highest block
+// while the others still hold their pre-idle block, and a url that carried SameBlockCycles >= N into
+// the idle period (every url of a chain that was quiet before it went idle) would be marked
+// head-stalled for not having answered yet. Adding resumes on the first cycle after the burst, with
+// fresh evidence: a url that is really frozen answered its wake poll with the same block and is
+// marked then.
+//
+// Removing keeps running (MAG-5742): a url whose highest block went above the one it was stuck on has
+// moved, however late it was polled, so it comes back without waiting for a client request.
 //
 // Its own function, not a shared flag: it must not follow reasons that pause scoring
 // (qosFeedPaused), which have nothing to do with whether an endpoint is stuck.
-func (rpcss *RPCSmartRouterServer) headStallPaused(now time.Time) bool {
+func (rpcss *RPCSmartRouterServer) headStallAddPaused(now time.Time) bool {
 	return rpcss.endpointChainTrackerManager.IdleOrWaking(now)
 }
 
@@ -7699,8 +7725,10 @@ func isRateLimitedRelayOutcome(err error, relayResult *common.RelayResult) bool 
 }
 
 // isDataScopeRelayOutcome reports an answer that the endpoint does not hold the requested data
-// (SubCategoryDataScope: block not found, pruned state, unknown transaction). Only answers the
-// availability gate already keeps off the failure path qualify, so a 5xx stays a failure.
+// (SubCategoryDataScope: block not found, pruned state, unknown transaction): a node error the
+// availability gate already keeps off the failure path, such as one inside a 2xx. A JSON-RPC 5xx
+// whose body is data scope arrives in that shape too: the dispatcher reads the answer inside it
+// (answerInsideStatusError), with no error, before it asks. Any other 5xx stays a failure.
 func isDataScopeRelayOutcome(err error, relayResult *common.RelayResult) bool {
 	return relayResult != nil && relayResult.IsNodeError && relayResult.IsDataScope &&
 		!shouldFailSessionForResult(err, relayResult)

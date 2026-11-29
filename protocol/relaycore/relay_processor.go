@@ -674,7 +674,33 @@ func (rp *RelayProcessor) GetResultsSummary() ResultsSummary {
 		HasEpochMismatch:          hasEpochMismatch,
 		OnlyRateLimited:           onlyRateLimited(nodeErrorResults, protocolErrorResults),
 		SlotAlreadyUsed:           slotAlreadyUsed(nodeErrorResults, protocolErrorResults),
+		NotFoundAnswers:           rp.notFoundAnswers(),
 	}
+}
+
+// notFoundAnswers counts the node errors that answer a single stateless read with a not-found the
+// not-found rule treats as the answer (common.IsNotFoundAnswer; rulebook R-F, MAG-4448). bitcoind
+// answers a JSON-RPC 1.0 request's not-found with HTTP 500, and the direct dispatcher files that
+// reply as the node's too (rpcsmartrouter's notFoundAnswerInStatusError), so it is counted with the
+// same reply inside a 200.
+func (rp *RelayProcessor) notFoundAnswers() int {
+	if rp.selection != Stateless || rp.RelayStateMachine == nil {
+		return 0
+	}
+	protocolMessage := rp.RelayStateMachine.GetProtocolMessage()
+	if protocolMessage == nil || isWrite(protocolMessage) || protocolMessage.IsBatch() {
+		return 0
+	}
+	chainID, _ := rp.chainIdAndApiInterfaceGetter.GetChainIdAndApiInterface()
+	family := common.GetChainFamilyOrDefault(chainID)
+	_, nodeErrors, _ := rp.GetResultsDetail()
+	count := 0
+	for _, nodeError := range nodeErrors {
+		if common.IsNotFoundAnswer(family, nodeError.JSONRPCErrorCode, nodeError.RouterError) {
+			count++
+		}
+	}
+	return count
 }
 
 func (rp *RelayProcessor) HasRequiredNodeResults(tries int) (bool, int) {

@@ -80,6 +80,14 @@ func (apip *RestChainParser) ParseMsg(urlPath string, data []byte, connectionTyp
 	if err != nil {
 		return nil, err
 	}
+	// The sender resolves the path's dot segments before it joins the path to the node url, plain or
+	// percent-encoded (common.JoinURLPath). The spec api, the broadcast check, the requested block and
+	// the path the message carries are all read off that resolved path, so the router handles the
+	// request as the api the node is asked for.
+	if resolved := common.ResolveDotSegments(urlObj.Path); resolved != urlObj.Path {
+		urlObj.Path, urlObj.RawPath = resolved, ""
+		urlPath = urlObj.String()
+	}
 	urlWithNoQuery := urlObj.Path
 
 	// Check api is supported and save it in nodeMsg
@@ -108,6 +116,9 @@ func (apip *RestChainParser) ParseMsg(urlPath string, data []byte, connectionTyp
 	}
 	// add spec path to rest message so we can extract the requested block.
 	restMessage.SpecPath = apiCont.api.Name
+	// Set before newParsedChainMessage below: it keeps restMessage.CheckResponseError as a method
+	// value, which copies restMessage at that point.
+	restMessage.IsWrite = api.Category.Stateful == common.CONSISTENCY_SELECT_ALL_PROVIDERS
 	parsedInput := parser.NewParsedInput()
 	if overwriteReqBlock == "" {
 		// Fetch requested block, it is used for data reliability
