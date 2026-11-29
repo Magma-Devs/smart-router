@@ -2097,10 +2097,11 @@ func (csm *ConsumerSessionManager) GetSessions(ctx context.Context, wantedProvid
 			sessionEpoch := sessionWithProvider.CurrentEpoch
 
 			// Get a valid Endpoint from the provider chosen. A provider the blocked-list fallback handed
-			// out as this request's last chance, or one of a write's broadcast past its ejected
-			// primaries, is lent a disabled endpoint instead of skipping it.
+			// out as this request's last chance, or an ejected primary of a write's broadcast past its
+			// ejected primaries, is lent a disabled endpoint instead of skipping it. A backup of that
+			// broadcast is not: its copy goes to an enabled endpoint, and a backup with none gets no copy.
 			pickMode := endpointPickSkipDisabled
-			if sessionWithProvider.lastChance || sessionWithProvider.writeBroadcast {
+			if sessionWithProvider.lastChance || sessionWithProvider.ejectedPrimary {
 				pickMode = endpointPickLendDisabled
 			}
 			connected, endpoints, _, err := consumerSessionsWithProvider.fetchEndpointConnectionFromConsumerSessionWithProvider(ctx, pickMode, false, addon, extensionNames, internalPath, csm.urlHeldOff(providerAddress))
@@ -2130,9 +2131,9 @@ func (csm *ConsumerSessionManager) GetSessions(ctx context.Context, wantedProvid
 			endpoint := endpoints[0]
 			if pickMode == endpointPickLendDisabled {
 				if snap := endpoint.endpoint.HealthSnapshot(); !snap.Enabled {
-					// A write's broadcast lends every provider of it its endpoint: it is the write's
-					// one send, and nothing follows it.
-					if !usedProviders.TakeLastChance() && !sessionWithProvider.writeBroadcast {
+					// An ejected primary of a write's broadcast is lent its endpoint whatever this
+					// request was lent before: the broadcast is the write's one send.
+					if !usedProviders.TakeLastChance() && !sessionWithProvider.ejectedPrimary {
 						// This request was already lent a disabled endpoint once; never a second.
 						tempIgnoredProviders.providers[providerAddress] = struct{}{}
 						continue
@@ -2300,8 +2301,10 @@ func (csm *ConsumerSessionManager) getProvidersForStatefulCalls(ctx context.Cont
 // walking the fallback chain (MAG-5232 Expected 10, Part I R-Q step 6): a write that is broadcast
 // at all (stateful, and not under the cost strategy, which sends a write to one provider), pinned
 // to no provider, not cross-validated, and with every primary of its route ejected: blocked, or out
-// of rotation. A write whose primaries are only all taken by this request, one of them having
-// failed to connect at selection, keeps the fallback chain.
+// of rotation. A route needs a primary for that: one that no primary serves at all has nothing
+// ejected, and keeps the fallback chain, which sends the write to one backup. A write whose
+// primaries are only all taken by this request, one of them having failed to connect at selection,
+// keeps the fallback chain too.
 func (csm *ConsumerSessionManager) writeBroadcastsPastEjectedPrimaries(ctx context.Context, stateful uint32, selectedProvider, stickiness string, ignored *ignoredProviders, addon string, extensions []string) bool {
 	if stateful != common.CONSISTENCY_SELECT_ALL_PROVIDERS || csm.providerOptimizer.Strategy() == provideroptimizer.StrategyCost {
 		return false
@@ -2309,7 +2312,23 @@ func (csm *ConsumerSessionManager) writeBroadcastsPastEjectedPrimaries(ctx conte
 	if selectedProvider != "" || stickiness != "" || ignored.crossValidation {
 		return false
 	}
-	return len(csm.cacheAddonAddresses(addon, extensions, ctx)) == 0
+	if len(csm.cacheAddonAddresses(addon, extensions, ctx)) != 0 {
+		return false
+	}
+	return csm.routeHasPrimary(ctx, addon, extensions)
+}
+
+// routeHasPrimary reports whether a primary provider serves the route, the add-on and the
+// extensions, whether or not it is valid now.
+func (csm *ConsumerSessionManager) routeHasPrimary(ctx context.Context, addon string, extensions []string) bool {
+	csm.lock.RLock()
+	defer csm.lock.RUnlock()
+	for _, provider := range csm.pairing {
+		if provider != nil && provider.IsSupportingAddon(addon) && provider.IsSupportingExtensions(extensions, ctx) {
+			return true
+		}
+	}
+	return false
 }
 
 // writeBroadcastLimit caps a write's broadcast past its ejected primaries, every tier together.
@@ -2325,9 +2344,11 @@ const writeBroadcastLimit = statefulFanoutPerTier
 //
 // The order decides who survives the cap: the backups in rotation first, the ones most likely to
 // answer, ranked by compute units served; then the ejected primaries, in the blocked list's order;
-// then the backups that are out themselves. A provider out of rotation is lent its disabled endpoint
-// for this one copy (writeBroadcast), and one blocked is marked so that a copy it serves returns it
-// to the pool, as the last chance does. A provider this request already tried is left out.
+// then the backups that are out themselves. An ejected primary is lent its disabled endpoint for
+// this one copy (ejectedPrimary). A backup is not: its copy goes to an enabled endpoint, and a
+// backup whose endpoints are all switched off gets no copy. A provider blocked is marked so that a
+// copy it serves returns it to the pool, as the last chance does. A provider this request already
+// tried is left out.
 func (csm *ConsumerSessionManager) everyPrimaryEjectedWriteBroadcast(ctx context.Context, ignored *ignoredProviders, cuNeededForSession uint64, addon string, extensions []string, virtualEpoch uint64, usedProviders UsedProvidersInf) (SessionWithProviderMap, error) {
 	csm.lock.RLock()
 	defer csm.lock.RUnlock()
@@ -2384,7 +2405,8 @@ func (csm *ConsumerSessionManager) everyPrimaryEjectedWriteBroadcast(ctx context
 		if _, isOut := out[address]; isOut {
 			provider.atomicWriteBlockedStatus(BlockedProviderSessionUsedStatus) // returned to the pool if its copy is served
 		}
-		broadcast[address] = &SessionWithProvider{SessionsWithProvider: provider, CurrentEpoch: currentEpoch, writeBroadcast: true}
+		_, isPrimary := csm.pairing[address]
+		broadcast[address] = &SessionWithProvider{SessionsWithProvider: provider, CurrentEpoch: currentEpoch, writeBroadcast: true, ejectedPrimary: isPrimary}
 	}
 	if len(broadcast) == 0 {
 		return nil, utils.FormatDebugErr("every primary is ejected and no backup or ejected primary is left for this write", PairingListEmptyError, utils.LogAttr("GUID", ctx))

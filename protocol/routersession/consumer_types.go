@@ -684,10 +684,12 @@ type SessionWithProvider struct {
 	// disabled endpoint is lent for this request instead of skipped.
 	lastChance bool
 	// writeBroadcast marks a provider of a write's broadcast with every primary ejected
-	// (everyPrimaryEjectedWriteBroadcast). Its disabled endpoint is lent as the last chance lends
-	// one, but without the last chance's once-per-request limit: every provider of the broadcast
-	// gets its one copy, and nothing is sent after it.
+	// (everyPrimaryEjectedWriteBroadcast). Nothing is sent after the broadcast.
 	writeBroadcast bool
+	// ejectedPrimary marks an ejected primary of that broadcast. Its disabled endpoint is lent as
+	// the last chance lends one, but without the last chance's once-per-request limit: it may only
+	// have been switched off for a burst of failures. A backup of the broadcast is not lent one.
+	ejectedPrimary bool
 }
 
 // endpointPickMode says what fetchEndpointConnectionFromConsumerSessionWithProvider does with an
