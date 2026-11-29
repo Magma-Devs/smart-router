@@ -21,7 +21,7 @@ import (
 // method no provider knows could take healthy endpoints out.
 func TestSendGRPCRelay_NoMethodDefinitionIsNotTheEndpointsFault(t *testing.T) {
 	sender := &DirectRPCRelaySender{
-		directConnection: &fakeDirectConn{err: fmt.Errorf("failed to get method descriptor: %w", routersession.ErrNoMethodDefinition)},
+		directConnection: &fakeDirectConn{err: fmt.Errorf("failed to get method descriptor: %w", routersession.ErrNoMethodDescriptor)},
 		endpointName:     "grpc-endpoint",
 		chainFamily:      common.ChainFamily(-1),
 	}
@@ -31,7 +31,7 @@ func TestSendGRPCRelay_NoMethodDefinitionIsNotTheEndpointsFault(t *testing.T) {
 	}}
 
 	_, err := sender.sendGRPCRelay(context.Background(), chainMessage, time.Second)
-	require.ErrorIs(t, err, routersession.ErrNoMethodDefinition)
+	require.ErrorIs(t, err, routersession.ErrNoMethodDescriptor)
 
 	verdict := healthVerdict(err, common.ChainFamily(-1), common.TransportGRPC)
 	require.Equal(t, common.RouterErrorNodeUnimplemented, verdict)
@@ -84,7 +84,7 @@ func TestRelay_NoMethodDefinitionIsNotScoredAgainstTheProvider(t *testing.T) {
 		require.NoError(t, relayGRPCBody(t, server, string([]byte{0x08, 0x01})), "a binary request needs no definition and is served")
 		start := providerAvailability(server, provider)
 		for i := 0; i < relays; i++ {
-			require.ErrorContains(t, relayGRPCBody(t, server, `{}`), routersession.ErrNoMethodDefinition.Error())
+			require.ErrorContains(t, relayGRPCBody(t, server, `{}`), routersession.ErrNoMethodDescriptor.Error())
 		}
 		require.Never(t, func() bool { return providerAvailability(server, provider) < start },
 			2*time.Second, 20*time.Millisecond, "a request the router never sent lowered the provider's availability")

@@ -76,11 +76,11 @@ func TestGrpcChainProxy_ResolveMethod_FallsBackToAnotherProvidersDefinition(t *t
 	require.Equal(t, "bank.ParamsResponse", found.GetFullyQualifiedName())
 }
 
-// With no definition from anyone, verification gets ErrNoMethodDefinition, which it reads as a check
+// With no definition from anyone, verification gets ErrNoMethodDescriptor, which it reads as a check
 // it could not run rather than one the node failed.
 func TestGrpcChainProxy_ResolveMethod_NoneAnywhereIsNoMethodDefinition(t *testing.T) {
 	_, _, err := chainProxyWithStore(routersession.NewChainDescriptors(), 0).resolveMethod(context.Background(), emptySource(t), "bank.Query/Params")
-	require.ErrorIs(t, err, routersession.ErrNoMethodDefinition)
+	require.ErrorIs(t, err, routersession.ErrNoMethodDescriptor)
 	require.True(t, noMethodDefinition(err))
 	require.True(t, stopValidateRetries(err), "asking again in the same pass cannot help")
 }
@@ -96,7 +96,7 @@ func TestGrpcChainProxy_ResolveMethod_LookupIsBoundedByReflectionTimeout(t *test
 	start := time.Now()
 	_, _, err := cp.resolveMethod(context.Background(), blockingSource{DescriptorSource: emptySource(t), release: release}, "bank.Query/Params")
 	took := time.Since(start)
-	require.ErrorIs(t, err, routersession.ErrNoMethodDefinition)
+	require.ErrorIs(t, err, routersession.ErrNoMethodDescriptor)
 	require.Contains(t, err.Error(), "reflection-timeout")
 	require.Less(t, took, 10*reflectionTimeout, "returned at the reflection-timeout, not at the attempt's deadline")
 }
@@ -106,7 +106,7 @@ func TestGrpcChainProxy_ResolveMethod_LookupIsBoundedByReflectionTimeout(t *test
 // it left a node that offers no lookup unable to serve at all (MAG-5134). A plain failure still
 // refuses it.
 func TestValidate_CheckWithoutMethodDefinitionIsSkipped(t *testing.T) {
-	cf := newEthChainFetcherWithRouterErr(t, fmt.Errorf("verify: %w", routersession.ErrNoMethodDefinition))
+	cf := newEthChainFetcherWithRouterErr(t, fmt.Errorf("verify: %w", routersession.ErrNoMethodDescriptor))
 	cf.endpoint.NodeUrls = []common.NodeUrl{{Url: "http://127.0.0.1:1"}}
 	results, admissionErr := cf.ValidateReport(context.Background())
 	require.NoError(t, admissionErr, "every check was skipped, none failed")

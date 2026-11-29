@@ -219,13 +219,13 @@ func (r *GRPCDescriptorResolver) MethodDescriptor(
 }
 
 // fromChain returns the definition another provider of the chain gave for service.method, when
-// this provider's own lookup gave none, and otherwise ErrNoMethodDefinition with cause, the reason
+// this provider's own lookup gave none, and otherwise ErrNoMethodDescriptor with cause, the reason
 // this provider gave none.
 func (r *GRPCDescriptorResolver) fromChain(service, method string, cause error) (*desc.MethodDescriptor, error) {
 	if methodDescriptor, ok := r.ChainMethod(service, method); ok {
 		return methodDescriptor, nil
 	}
-	return nil, fmt.Errorf("%w: %w", ErrNoMethodDefinition, cause)
+	return nil, fmt.Errorf("%w: %w", ErrNoMethodDescriptor, cause)
 }
 
 // recentFailure returns the error of the last lookup of service while that lookup is still

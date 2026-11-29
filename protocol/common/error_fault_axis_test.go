@@ -61,10 +61,13 @@ var faultAxisTable = []faultAxisCase{
 	{3303, "CHAIN_SOLANA_LEDGER_JUMP", SubCategoryDataScope, true, "missing due to ledger jump/snapshot"},
 	{3309, "CHAIN_SOLANA_BLOCK_STATUS_UNAVAILABLE", SubCategoryDataScope, true, ""},
 	{3311, "CHAIN_SOLANA_MIN_CONTEXT_SLOT_NOT_REACHED", SubCategoryDataScope, true, "this node's ledger does not reach that slot"},
+	{3348, "CHAIN_BITCOIN_TYPE_ERROR", SubCategoryDataScope, true, "bitcoind -3: versions disagree on some parameter types (MAG-5674)"},
 	{3331, "CHAIN_STARKNET_BLOCK_NOT_FOUND", SubCategoryDataScope, true, ""},
 	{3332, "CHAIN_STARKNET_TX_HASH_NOT_FOUND", SubCategoryDataScope, true, ""},
 	{3360, "CHAIN_NEAR_UNKNOWN_BLOCK", SubCategoryDataScope, true, "not found or garbage-collected"},
 	{3361, "CHAIN_NEAR_UNKNOWN_CHUNK", SubCategoryDataScope, true, ""},
+	{3345, "CHAIN_BITCOIN_INVALID_PARAMETER", SubCategoryDataScope, true, "bitcoind -8: the caller's parameter or this node's own state (MAG-4448)"},
+	{3346, "CHAIN_BITCOIN_INVALID_ADDRESS_OR_KEY", SubCategoryDataScope, true, "bitcoind -5: the caller's key or an object this node does not hold (MAG-4448)"},
 
 	// The endpoint's fault — it is telling us it is broken or not ready.
 	{2003, "NODE_INTERNAL_ERROR", SubCategoryNone, true, ""},
@@ -98,6 +101,7 @@ var faultAxisTable = []faultAxisCase{
 	{2019, "NODE_ABORTED", SubCategoryNone, false, "validators' verdict on a Sui write; resubmitting is the client's call"},
 	{2020, "NODE_UNRECOGNIZED_ERROR", SubCategoryNodeCapability, true, "GraphQL: an error no row reads; when unsure, retry without blame (MAG-5121)"},
 	{2021, "NODE_URL_REFUSED", SubCategoryNone, true, "GraphQL: 404/405/redirect on the one url; the config is wrong (MAG-5121)"},
+	{2022, "NODE_UNLISTED_SERVER_ERROR", SubCategoryNone, true, "REST: a 5xx no status row names; a provider fault (MAG-5490)"},
 	{3001, "CHAIN_NONCE_TOO_LOW", SubCategoryNone, false, ""},
 	{3002, "CHAIN_NONCE_TOO_HIGH", SubCategoryNone, false, ""},
 	{3003, "CHAIN_INSUFFICIENT_FUNDS", SubCategoryNone, false, ""},
@@ -147,6 +151,7 @@ var faultAxisTable = []faultAxisCase{
 	{3342, "CHAIN_BITCOIN_VERIFY_REJECTED", SubCategoryNone, false, ""},
 	{3343, "CHAIN_BITCOIN_ALREADY_IN_CHAIN", SubCategoryNone, false, ""},
 	{3344, "CHAIN_BITCOIN_WALLET_INSUFFICIENT_FUNDS", SubCategoryNone, false, ""},
+	{3347, "CHAIN_BITCOIN_DESERIALIZATION_ERROR", SubCategoryNone, false, "bitcoind -22: every node decodes the same bytes the same way (MAG-5674)"},
 	{3362, "CHAIN_NEAR_INVALID_SHARD_ID", SubCategoryNone, false, ""},
 }
 

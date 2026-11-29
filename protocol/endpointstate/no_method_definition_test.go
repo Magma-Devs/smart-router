@@ -26,13 +26,13 @@ func TestPollObservation_NoMethodDefinitionIsFlagged(t *testing.T) {
 		return obs.LastPollNoDefinition
 	}
 
-	m.recordPollObservation(url, gen, 0, 0, fmt.Errorf("poll: %w", routersession.ErrNoMethodDefinition), at(0))
+	m.recordPollObservation(url, gen, 0, 0, fmt.Errorf("poll: %w", routersession.ErrNoMethodDescriptor), at(0))
 	require.True(t, flagged())
 
 	m.recordPollObservation(url, gen, 0, 0, errors.New("503"), at(1))
 	require.False(t, flagged(), "a failure of any other kind is the endpoint's again")
 
-	m.recordPollObservation(url, gen, 0, 0, fmt.Errorf("poll: %w", routersession.ErrNoMethodDefinition), at(2))
+	m.recordPollObservation(url, gen, 0, 0, fmt.Errorf("poll: %w", routersession.ErrNoMethodDescriptor), at(2))
 	m.recordPollObservation(url, gen, 100, time.Millisecond, nil, at(3))
 	require.False(t, flagged(), "an answered poll clears it")
 }

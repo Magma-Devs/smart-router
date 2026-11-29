@@ -125,6 +125,7 @@ type SmartRouterMetricsManager struct {
 	csmBlockedProvidersByReason    *prometheus.GaugeVec   // smartrouter_csm_blocked_providers_by_reason
 	csmBlockedBackupProvidersCount *prometheus.GaugeVec   // smartrouter_csm_blocked_backup_providers
 	endpointServingTier            *prometheus.GaugeVec   // smartrouter_endpoint_serving_tier
+	specLockEnforced               *prometheus.GaugeVec   // smartrouter_spec_lock_enforced
 	providerVerificationFailed     *prometheus.GaugeVec   // smartrouter_provider_verification_failed
 	csmStickySessionsCount         *prometheus.GaugeVec   // smartrouter_csm_sticky_sessions
 	csmStickyClaims                *prometheus.CounterVec // smartrouter_csm_sticky_claims_total
@@ -458,10 +459,10 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 
 	// Counts the chain tip moving DOWN (MAG-4153). smartrouter_latest_block is a per-pod gauge that
 	// is also written on every relay, so a drop in it cannot be told apart from a pod restart; this
-	// counter is the alertable signal. reason is chainstate.RegressionReason* — a closed set of two.
+	// counter is the alertable signal. reason is chainstate.RegressionReason* — a closed set of three.
 	m.routerLatestBlockRegressions = registerOrReuse(prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "smartrouter_latest_block_regressions_total",
-		Help: "Times the router's latest block for this chain/interface moved backwards, by reason (consensus, stale_tip).",
+		Help: "Times the router's latest block for this chain/interface moved backwards, by reason (consensus, stale_tip, unconfirmed_start).",
 	}, []string{"spec", "apiInterface", "reason"}))
 
 	// Idle mode per chain/interface: 1 while the chain has served no client relay for the idle
@@ -670,6 +671,10 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 		Name: "smartrouter_endpoint_serving_tier",
 		Help: "Which provider tier an endpoint is serving from: 2=primaries, 1=DEGRADED (backups only), 0=DARK (no healthy providers). Since MAG-2525 a dark chain no longer crash-loops, so this gauge — not pod restarts — is the signal that a chain cannot serve. While a chain is dark, at boot or after the epoch re-verifier demoted its last provider, its providers are retried from ~2s (doubling to a 3m ceiling). Size alert windows for the 3m ceiling.",
 	}, csmStateLabels))
+	m.specLockEnforced = registerOrReuse(prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "smartrouter_spec_lock_enforced",
+		Help: "How many of the chain's apis the router loaded under a rule the spec did not satisfy, as state since boot. rule=stateful: the write methods (eth_sendRawTransaction and its kin on every interface, utils/keeper/write_methods_table.go) the spec cleared or omitted stateful on, which the router relays stateful anyway (MAG-5593). Written at boot for every chain and interface, 0 included, so an alert reads the value rather than increase(): the enforcement happens before the first scrape. Non-zero means the spec is wrong: fix the spec and restart.",
+	}, []string{"spec", "apiInterface", "rule"}))
 	m.providerVerificationFailed = registerOrReuse(prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "smartrouter_provider_verification_failed",
 		Help: "While a configured provider is failing a verification: the unix time in seconds the failure started, labelled with the check it fails. A provider that moves to another check in the same scope and service keeps its start. scope=provider: the provider is out of the pairing (failed at boot, or demoted by the epoch re-verifier). scope=service: the provider still serves but lost one add-on or extension (service) to that check; service=websocket: it serves no subscriptions, every ws(s) url refused or none configured (check missing-url). scope=url: the provider still serves but one of its node urls was refused, whole (no service) or for one service another url still serves; a refused ws(s) url is service=websocket. scope=none: a check the spec gives severity Warning is failing, and nothing was switched off. severity: Fail when the failure takes an http(s) url or the provider out, PartialFail when it switches off only that service (a ws(s) url carries only the websocket), Warning when it switches off nothing. The series exists only while the failure lasts. check is the spec verification's name, or latest-block, unsupported-addon, connect, config, missing-url, not-run, rate-limited, unknown. A failing provider, service or url (not missing-url, which only a config change fixes) is retried from --verification-retry-delay (30s), doubling to --verification-retry-max-delay (15m), and from 2s doubling to 3m while its chain is dark; a Warning check is re-checked every 15m epoch. Size alert windows above 15m.",
@@ -718,7 +723,7 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 	}, routerRequestLabels))
 	m.extensionUnavailableTotal = registerOrReuse(prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "smartrouter_extension_unavailable_total",
-		Help: "Requests served without an extension the caller asked for with lava-extension, because no node on this router offers it, per extension. Counted once per request per such extension, on the same replies that carry the Lava-Extension-Unavailable response header. An extension the router adds on its own (archive for a deep eth_call) is never counted. Non-zero means callers depend on an extension this deployment has no node for.",
+		Help: "Requests served without an extension the caller asked for with router-extension, because no node on this router offers it, per extension. Counted once per request per such extension, on the same replies that carry the Router-Extension-Unavailable response header. An extension the router adds on its own (archive for a deep eth_call) is never counted. Non-zero means callers depend on an extension this deployment has no node for.",
 	}, []string{"spec", "apiInterface", "extension"}))
 
 	m.batchSize = registerOrReuse(prometheus.NewHistogramVec(prometheus.HistogramOpts{
@@ -1350,7 +1355,7 @@ func (m *SmartRouterMetricsManager) resolveProviderNames(urlOrName string) []str
 	}
 	// Unregistered input is either a provider name (passed straight through by
 	// callers that already resolved it) or a url that never reached
-	// RegisterEndpoint. RedactIfURL leaves the name alone — a lava address is not
+	// RegisterEndpoint. RedactIfURL leaves the name alone — a provider address is not
 	// a url — and keeps a node-url's api key out of a scraped, retained label.
 	return []string{utils.RedactIfURL(urlOrName)}
 }
@@ -1680,7 +1685,7 @@ func (m *SmartRouterMetricsManager) RecordCacheResult(chainId, apiInterface, met
 // extension no node on this router offers (MAG-3935). The extension label is bounded without a
 // registry of its own: only names the spec defines as extensions (plus "websocket") survive
 // SeparateAddonsExtensions before they can be recorded as unavailable, so a caller cannot mint
-// series by sending arbitrary lava-extension values.
+// series by sending arbitrary router-extension values.
 func (m *SmartRouterMetricsManager) RecordExtensionUnavailable(chainId, apiInterface, extension string) {
 	if m == nil {
 		return
@@ -1944,6 +1949,19 @@ func ServingTier(healthyStatic, healthyBackup int) int {
 	default:
 		return ServingTierDark
 	}
+}
+
+// SpecLockRuleStateful is the rule label of smartrouter_spec_lock_enforced for the write-method lock
+// (utils/keeper enforceWriteMethods).
+const SpecLockRuleStateful = "stateful"
+
+// SetSpecLockEnforced publishes how many apis the lock named by rule forced on the endpoint's spec, 0
+// included: the gauge is the value an alert reads, so every chain and interface has a series.
+func (m *SmartRouterMetricsManager) SetSpecLockEnforced(chainId, apiInterface, rule string, forced int) {
+	if m == nil {
+		return
+	}
+	setGauge(m.specLockEnforced, float64(forced), chainId, apiInterface, rule)
 }
 
 // SetEndpointServingTier publishes which provider tier an endpoint is serving

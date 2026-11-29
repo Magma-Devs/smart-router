@@ -63,7 +63,7 @@ func TestChainDescriptors_ProviderWithoutLookupUsesAnotherProvidersDefinition(t 
 	withoutLookup.SetChainDescriptors(chain)
 
 	_, err := resolve(t, withoutLookup)
-	require.ErrorIs(t, err, ErrNoMethodDefinition, "no provider has given a definition yet")
+	require.ErrorIs(t, err, ErrNoMethodDescriptor, "no provider has given a definition yet")
 	require.Nil(t, withoutLookup.GetCachedMethodDescriptor(healthCheckPath))
 
 	shared, err := resolve(t, withLookup)
@@ -112,18 +112,18 @@ func TestResolver_FailedLookupIsHeldOffThenRetried(t *testing.T) {
 	g.SetReflectionObserver(lookups.observe)
 
 	_, err := resolve(t, g)
-	require.ErrorIs(t, err, ErrNoMethodDefinition)
+	require.ErrorIs(t, err, ErrNoMethodDescriptor)
 	require.EqualValues(t, 1, lookups.n.Load())
 
 	for i := 0; i < 3; i++ {
 		_, err = resolve(t, g)
-		require.ErrorIs(t, err, ErrNoMethodDefinition)
+		require.ErrorIs(t, err, ErrNoMethodDescriptor)
 	}
 	require.EqualValues(t, 1, lookups.n.Load(), "held off: no lookup within the window")
 
 	now = now.Add(reflectionSnapshotRetry)
 	_, err = resolve(t, g)
-	require.ErrorIs(t, err, ErrNoMethodDefinition)
+	require.ErrorIs(t, err, ErrNoMethodDescriptor)
 	require.EqualValues(t, 2, lookups.n.Load(), "looked up again once the window passed")
 }
 
@@ -147,7 +147,7 @@ func TestResolver_RateLimitedLookupIsHeldOffForTheWaitItNamed(t *testing.T) {
 	g.SetReflectionObserver(lookups.observe)
 
 	_, err := resolve(t, g)
-	require.ErrorIs(t, err, ErrNoMethodDefinition)
+	require.ErrorIs(t, err, ErrNoMethodDescriptor)
 	require.True(t, errors.Is(err, common.StatusCodeError429), "the refusal is typed as a rate limit")
 	require.EqualValues(t, 1, lookups.n.Load())
 

@@ -239,7 +239,7 @@ func TestHandleGRPCError_KeepsDetailsAndTrailers(t *testing.T) {
 	header := metadata.Pairs("x-node-height", "1")
 	trailer := metadata.Pairs("x-node-checkpoint", "2", grpcStatusDetailsTrailer, "raw-details-bytes")
 
-	resp, callErr := (&GRPCDirectRPCConnection{}).handleGRPCError(context.Background(), sent.Err(), header, trailer, true)
+	resp, callErr := (&GRPCDirectRPCConnection{}).handleGRPCError(context.Background(), sent.Err(), header, trailer, grpcCallAnswered)
 
 	require.Error(t, callErr)
 	require.NotNil(t, resp)

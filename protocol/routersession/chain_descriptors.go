@@ -1,18 +1,9 @@
 package routersession
 
 import (
-	"errors"
-
 	"github.com/jhump/protoreflect/desc"
 	"github.com/magma-Devs/smart-router/protocol/common"
 )
-
-// ErrNoMethodDefinition is the router holding no definition of a gRPC method: the provider's own
-// lookup failed, or is waiting out an earlier failure (GRPCDescriptorResolver), and no other
-// provider of the chain has given one either. It is not the provider's failure. Verification skips
-// a check that needs the definition, and the tracker reports the provider's height unknown, not the
-// provider down (MAG-5134).
-var ErrNoMethodDefinition = errors.New("no definition of the gRPC method from any provider of the chain")
 
 // ChainDescriptors holds the gRPC method definitions the router has learned from any provider of
 // one chain (MAG-5134). A definition describes the chain's API, not the node that served it, so a
