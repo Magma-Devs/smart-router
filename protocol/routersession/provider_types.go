@@ -146,20 +146,40 @@ func ValidateUniqueProviderNames(lists ...[]*RPCStaticProviderEndpoint) error {
 	)
 }
 
-// ValidateGRPCConfigs checks the grpc-config of every gRPC node url across the lists a router loads
-// (MAG-5134). Each must be valid on its own (common.GrpcConfig.Validate: a known descriptor-source,
-// a descriptor-set-path where file or hybrid needs one, a reflection-timeout within bounds), and
-// every gRPC node url of one chain must declare the same descriptor-source and
-// descriptor-set-path, across providers and tiers.
+// GRPCConfigRefusal is a gRPC node url the router does not use, for its grpc-config (MAG-5134).
+type GRPCConfigRefusal struct {
+	ChainID  string
+	Provider string
+	// URL is the node url, redacted (utils.RedactURL).
+	URL string
+	// Reason says what is wrong with the url's grpc-config.
+	Reason string
+
+	endpoint *RPCStaticProviderEndpoint
+	index    int
+}
+
+// GRPCConfigRefusals returns the gRPC node urls of lists the router refuses for their grpc-config
+// (MAG-5134), across providers and tiers, in the order the lists give them:
+//   - a url whose grpc-config is not valid on its own (common.GrpcConfig.Validate: an unknown
+//     descriptor-source, file or hybrid without a descriptor-set-path, a reflection-timeout out of
+//     bounds);
+//   - a url whose descriptor resolution, as it behaves (common.GrpcConfig.EffectiveDescriptorConfig),
+//     differs from the chain's: the first valid gRPC url of the chain, in list order, sets it. The
+//     chain's method definitions are shared by all its providers and its block parsing resolves
+//     through one registry, so urls that disagree parsed against a different descriptor set from one
+//     run to the next.
 //
-// The chain's method definitions are shared by all its providers and its block parsing resolves
-// through one registry, so node urls that disagree parsed against a different descriptor set from
-// one run to the next; and a hybrid url with no path ran as reflection-only with nothing said.
-// Checked at boot over every list, like ValidateUniqueProviderNames, and every problem is reported,
-// sorted, so one edit to the config fixes them all.
-func ValidateGRPCConfigs(lists ...[]*RPCStaticProviderEndpoint) error {
-	var problems []string
-	sources := map[string]map[string][]string{} // chain -> "source (path)" -> urls
+// Only the url is refused: the router boots, and serves the chain from its other urls. A path a
+// reflection url leaves behind is not read, and the same file written two ways is one path, so
+// neither is a disagreement.
+func GRPCConfigRefusals(lists ...[]*RPCStaticProviderEndpoint) []GRPCConfigRefusal {
+	type chainConfig struct {
+		effective common.GrpcDescriptorConfig
+		url       string
+	}
+	chains := map[string]chainConfig{}
+	var refusals []GRPCConfigRefusal
 	for _, list := range lists {
 		for _, ext := range list {
 			if ext == nil || ext.ApiInterface != spectypes.APIInterfaceGrpc {
@@ -168,40 +188,57 @@ func ValidateGRPCConfigs(lists ...[]*RPCStaticProviderEndpoint) error {
 			for i := range ext.NodeUrls {
 				url := &ext.NodeUrls[i]
 				redacted := utils.RedactURL(url.Url)
+				refuse := func(reason string) {
+					refusals = append(refusals, GRPCConfigRefusal{ChainID: ext.ChainID, Provider: ext.Name, URL: redacted, Reason: reason, endpoint: ext, index: i})
+				}
 				if err := url.GrpcConfig.Validate(); err != nil {
-					problems = append(problems, fmt.Sprintf("%s on chain %s: %s", redacted, ext.ChainID, err))
+					refuse(err.Error())
+					continue
 				}
-				declared := url.GrpcConfig.GetDescriptorSource()
-				if url.GrpcConfig.DescriptorSetPath != "" {
-					declared += " (" + url.GrpcConfig.DescriptorSetPath + ")"
+				effective := url.GrpcConfig.EffectiveDescriptorConfig()
+				chain, seen := chains[ext.ChainID]
+				if !seen {
+					chains[ext.ChainID] = chainConfig{effective: effective, url: redacted}
+					continue
 				}
-				if sources[ext.ChainID] == nil {
-					sources[ext.ChainID] = map[string][]string{}
+				if effective != chain.effective {
+					refuse(fmt.Sprintf("descriptor-source %s differs from the chain's, %s, which %s declared first: every gRPC node url of a chain must declare the same descriptor-source and descriptor-set-path", effective, chain.effective, chain.url))
 				}
-				sources[ext.ChainID][declared] = append(sources[ext.ChainID][declared], redacted)
 			}
 		}
 	}
-	for chainID, byDeclared := range sources {
-		if len(byDeclared) < 2 {
+	return refusals
+}
+
+// WithoutGRPCConfigRefusals returns list without the node urls refusals name: each provider that
+// had one is a copy without it, and a provider left with no url is left out.
+func WithoutGRPCConfigRefusals(list []*RPCStaticProviderEndpoint, refusals []GRPCConfigRefusal) []*RPCStaticProviderEndpoint {
+	refused := map[*RPCStaticProviderEndpoint]map[int]bool{}
+	for _, refusal := range refusals {
+		if refused[refusal.endpoint] == nil {
+			refused[refusal.endpoint] = map[int]bool{}
+		}
+		refused[refusal.endpoint][refusal.index] = true
+	}
+	kept := make([]*RPCStaticProviderEndpoint, 0, len(list))
+	for _, ext := range list {
+		indices, hasRefusal := refused[ext]
+		if !hasRefusal {
+			kept = append(kept, ext)
 			continue
 		}
-		declarations := make([]string, 0, len(byDeclared))
-		for declared, urls := range byDeclared {
-			sort.Strings(urls)
-			declarations = append(declarations, fmt.Sprintf("%s by %s", declared, strings.Join(urls, ", ")))
+		remaining := *ext
+		remaining.NodeUrls = nil
+		for i, url := range ext.NodeUrls {
+			if !indices[i] {
+				remaining.NodeUrls = append(remaining.NodeUrls, url)
+			}
 		}
-		sort.Strings(declarations)
-		problems = append(problems, fmt.Sprintf("chain %s mixes descriptor-source: %s", chainID, strings.Join(declarations, "; ")))
+		if len(remaining.NodeUrls) > 0 {
+			kept = append(kept, &remaining)
+		}
 	}
-	if len(problems) == 0 {
-		return nil
-	}
-	sort.Strings(problems)
-	return fmt.Errorf(
-		"invalid gRPC grpc-config: %s — every gRPC node url of a chain must declare one valid descriptor-source and descriptor-set-path, since the chain's providers share their method definitions",
-		strings.Join(problems, "; "),
-	)
+	return kept
 }
 
 func (endpoint *RPCProviderEndpoint) UrlsString() string {

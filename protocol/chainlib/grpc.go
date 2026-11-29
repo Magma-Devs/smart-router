@@ -55,7 +55,7 @@ type GrpcChainParser struct {
 	// descriptorConfig records which node-url's grpc-config produced registry/codec,
 	// so a second node-url asking for a different one is caught rather than silently
 	// winning. See setupForProvider.
-	descriptorConfig *grpcDescriptorConfig
+	descriptorConfig *common.GrpcDescriptorConfig
 
 	// descriptors is the chain's method definitions from any of its providers
 	// (MAG-5134), shared by every gRPC connection and stream pool of the chain and by
@@ -91,19 +91,6 @@ func GrpcChainDescriptors(parser ChainParser) *routersession.ChainDescriptors {
 		return grpcParser.descriptors
 	}
 	return nil
-}
-
-// grpcDescriptorConfig is the descriptor resolution a single node-url asks for.
-type grpcDescriptorConfig struct {
-	source string
-	path   string
-}
-
-func (c grpcDescriptorConfig) String() string {
-	if c.path == "" {
-		return c.source
-	}
-	return c.source + " (" + c.path + ")"
 }
 
 // NewGrpcChainParser creates a new instance of GrpcChainParser
@@ -218,7 +205,10 @@ func (apip *GrpcChainParser) setupForProvider(reflectionConnection *grpc.ClientC
 	// order, so node-urls that disagree would parse blocks against a different
 	// descriptor set on each run: refuse that rather than pick one at random
 	// (MAG-2350). Verification builds each connection's proxy on a clone of its own.
-	wanted := grpcDescriptorConfig{source: grpcConfig.GetDescriptorSource(), path: grpcConfig.DescriptorSetPath}
+	// Compared as each behaves (EffectiveDescriptorConfig), as the router's refusal of a url compares
+	// them (routersession.GRPCConfigRefusals): a path reflection does not read, or one file written
+	// two ways, is no conflict.
+	wanted := grpcConfig.EffectiveDescriptorConfig()
 	if apip.descriptorConfig != nil && *apip.descriptorConfig != wanted {
 		return utils.FormatError("conflicting gRPC descriptor-source across a chain's node-urls", nil,
 			utils.LogAttr("configured", apip.descriptorConfig.String()),

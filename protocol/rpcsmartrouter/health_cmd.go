@@ -281,9 +281,14 @@ func collectHealthProviders(args []string, includeBackup bool, inlineAuth common
 	if err := routersession.ValidateUniqueProviderNames(lists...); err != nil {
 		utils.FormatWarning("the router will REFUSE TO START on this config — probing it anyway", err)
 	}
-	// So does a gRPC grpc-config boot refuses (MAG-5134): reported the same way, and probed.
-	if err := routersession.ValidateGRPCConfigs(lists...); err != nil {
-		utils.FormatWarning("the router will REFUSE TO START on this config — probing it anyway", err)
+	// A gRPC node url whose grpc-config the router refuses (MAG-5134) is reported the same way, and
+	// probed: the router boots without the url and serves its chain from the others.
+	for _, refusal := range routersession.GRPCConfigRefusals(lists...) {
+		utils.FormatWarning("the router will refuse this gRPC node url for its grpc-config — probing it anyway", nil,
+			utils.LogAttr("chainID", refusal.ChainID),
+			utils.LogAttr("provider", refusal.Provider),
+			utils.LogAttr("url", refusal.URL),
+			utils.LogAttr("reason", refusal.Reason))
 	}
 
 	var providers []healthProvider

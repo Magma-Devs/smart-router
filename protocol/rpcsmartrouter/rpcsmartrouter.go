@@ -3662,10 +3662,11 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 			if err := routersession.ValidateUniqueProviderNames(directRPCEndpoints, backupDirectRPCEndpoints); err != nil {
 				return utils.FormatError("invalid direct-rpc endpoints definition", err)
 			}
-			// Same reasoning for gRPC grpc-config: each node url's must be valid, and a chain's
-			// must agree across both lists (MAG-5134).
-			if err := routersession.ValidateGRPCConfigs(directRPCEndpoints, backupDirectRPCEndpoints); err != nil {
-				return utils.FormatError("invalid direct-rpc endpoints definition", err)
+			// A gRPC node url whose grpc-config the router cannot run as written is refused on its
+			// own, and the rest of the config boots (MAG-5134). See refuseGRPCConfigs.
+			rpcEndpoints, directRPCEndpoints, backupDirectRPCEndpoints, err = refuseGRPCConfigs(rpcEndpoints, directRPCEndpoints, backupDirectRPCEndpoints)
+			if err != nil {
+				return err
 			}
 
 			if len(directRPCEndpoints) == 0 {

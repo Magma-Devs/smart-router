@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -473,6 +474,37 @@ func (gc *GrpcConfig) GetReflectionTimeout() time.Duration {
 	return gc.ReflectionTimeout
 }
 
+// GrpcDescriptorConfig is the descriptor resolution a gRPC node url's grpc-config asks for, as it
+// behaves: its descriptor source, and the descriptor set it reads, if any.
+type GrpcDescriptorConfig struct {
+	Source string
+	Path   string
+}
+
+func (c GrpcDescriptorConfig) String() string {
+	if c.Path == "" {
+		return c.Source
+	}
+	return c.Source + " (" + c.Path + ")"
+}
+
+// EffectiveDescriptorConfig is the descriptor resolution this grpc-config behaves as: its source,
+// and the descriptor set path only where the source reads one ("file" and "hybrid"), cleaned and
+// made absolute, so the same file written two ways ("./x.protoset", "/etc/router/x.protoset" run
+// from /etc/router) is one config. A path a "reflection" url leaves behind is not read, and is
+// not part of it.
+func (gc *GrpcConfig) EffectiveDescriptorConfig() GrpcDescriptorConfig {
+	effective := GrpcDescriptorConfig{Source: gc.GetDescriptorSource()}
+	if gc == nil || !gc.NeedsDescriptorFile() || gc.DescriptorSetPath == "" {
+		return effective
+	}
+	effective.Path = filepath.Clean(gc.DescriptorSetPath)
+	if absolute, err := filepath.Abs(effective.Path); err == nil {
+		effective.Path = absolute
+	}
+	return effective
+}
+
 // NeedsDescriptorFile returns true if descriptor source requires a file path
 func (gc *GrpcConfig) NeedsDescriptorFile() bool {
 	if gc == nil {
@@ -521,7 +553,7 @@ func (gc *GrpcConfig) Validate() error {
 // lookup on the endpoint, and a multi-minute one holds a pooled client for that
 // long. Validate as a whole cannot stand in here — it also requires a descriptor-set
 // path for "hybrid", which DescriptorSourceForNode tolerates by degrading to
-// reflection. Boot refuses that config (routersession.ValidateGRPCConfigs); the
+// reflection. The router refuses a url with that config (routersession.GRPCConfigRefusals); the
 // connection path, which tests and tools also build, keeps to this narrower check.
 func (gc *GrpcConfig) ValidateReflectionTimeout() error {
 	// Bound what GetReflectionTimeout will actually return, which is the 5s default
