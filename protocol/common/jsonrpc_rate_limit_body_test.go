@@ -1,6 +1,8 @@
 package common
 
 import (
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -143,5 +145,38 @@ func TestRateLimitWording(t *testing.T) {
 	}
 	for _, message := range []string{"", "50/second request limit reached", "enhance_your_calm", "ratelimit", "limit exceeded", "execution reverted"} {
 		require.False(t, RateLimitWording(message), message)
+	}
+}
+
+// A batch reply carries no one code, so a batch is a rate limit when every element is one by its own
+// code and message: the 429 a gateway mirrors into each, or a provider's row (MAG-5487). A batch with
+// an answer, another error, or an element with no code in it is not, whatever its words say.
+func TestJSONRPCBatchRateLimit(t *testing.T) {
+	element := func(code int, message string) string {
+		return `{"jsonrpc":"2.0","id":1,"error":{"code":` + strconv.Itoa(code) + `,"message":"` + message + `"}}`
+	}
+	batch := func(elements ...string) []byte { return []byte("[" + strings.Join(elements, ",") + "]") }
+	for _, tc := range []struct {
+		name   string
+		family ChainFamily
+		status int
+		body   []byte
+		want   *RouterError
+	}{
+		{"every element a mirrored 429", ChainFamilyEVM, 200, batch(element(429, "Too Many Requests"), element(429, "Too Many Requests")), RouterErrorNodeRateLimited},
+		{"every element Ankr's refusal", ChainFamilyEVM, 200, batch(element(-32090, "Too many requests"), element(-32090, "Too many requests")), RouterErrorNodeRateLimited},
+		{"QuickNode's and a mirrored 429", ChainFamilyUnknown, 200, batch(element(-32007, "50/second request limit reached"), element(429, "Too Many Requests")), RouterErrorNodeRateLimited},
+		{"under a 4xx, read as the sender reads it", ChainFamilyEVM, 400, batch(element(429, "Too Many Requests")), RouterErrorNodeRateLimited},
+		{"one element answered", ChainFamilyEVM, 200, batch(element(429, "Too Many Requests"), `{"jsonrpc":"2.0","id":2,"result":"0x1"}`), nil},
+		{"one element another error", ChainFamilyEVM, 200, batch(element(429, "Too Many Requests"), element(-32601, "method not found")), nil},
+		{"elements with no code", ChainFamilyEVM, 200, []byte(`[{"jsonrpc":"2.0","id":1,"error":{"message":"Too Many Requests"}}]`), nil},
+		{"wording under -32000", ChainFamilyEVM, 200, batch(element(-32000, "rate limit exceeded"), element(-32000, "Too many requests")), nil},
+		{"a request-shape limit is not retryable", ChainFamilyEVM, 200, batch(element(-32005, "Limit exceeded")), nil},
+		{"Solana's -32007 is its ledger jump", ChainFamilySolana, 200, batch(element(-32007, "50/second request limit reached")), nil},
+		{"an empty batch", ChainFamilyEVM, 200, []byte(`[]`), nil},
+		{"a single reply is no batch", ChainFamilyEVM, 200, []byte(element(429, "Too Many Requests")), nil},
+		{"a body that is not JSON", ChainFamilyEVM, 200, []byte(`[{"jsonrpc"`), nil},
+	} {
+		require.Same(t, tc.want, JSONRPCBatchRateLimit(tc.family, "jsonrpc", tc.status, tc.body), tc.name)
 	}
 }

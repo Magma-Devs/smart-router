@@ -2,16 +2,19 @@ package rpcsmartrouter
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/net/http2"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
@@ -26,16 +29,83 @@ import (
 // MAG-5487: a server that asks the router to slow down at the HTTP/2 layer, with a stream reset or a
 // GOAWAY carrying ENHANCE_YOUR_CALM, ends a JSON-RPC or REST attempt with an error Go's HTTP/2 stack
 // words, and no status or body carries it. It is a rate limit: the provider is held off and not
-// scored. And it may have reached the node, since the server had taken the stream: a write whose
-// every copy ended this way is unclear, and is not sent again.
+// scored. Whether it may have reached the node depends on the stream: a reset, or a GOAWAY that
+// closed the connection with the stream in flight, came on a stream the server took, so a write
+// whose every copy ended this way is unclear. A GOAWAY for a stream above its last id is one the
+// server never received, so that write is a plain failure. Either way it is not sent again.
 
-// http2SlowDowns are the errors the senders get from Go's HTTP/2 transport for it.
+// http2SlowDowns are the three ways a server asks the router to slow down once it has read the
+// request's headers, the verdict each one gets, and whether it may have reached the node.
 var http2SlowDowns = []struct {
-	name string
-	err  error
+	name           string
+	answer         func(framer *http2.Framer)
+	verdict        *common.RouterError
+	mayHaveReached bool
 }{
-	{"stream reset", errors.New(`Post "https://node.example/": stream error: stream ID 3; ENHANCE_YOUR_CALM; received from peer`)},
-	{"GOAWAY", errors.New(`Post "https://node.example/": http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=ENHANCE_YOUR_CALM, debug=""`)},
+	{"stream reset", func(framer *http2.Framer) { _ = framer.WriteRSTStream(1, http2.ErrCodeEnhanceYourCalm) }, common.RouterErrorNodeHTTP2RateLimited, true},
+	{"GOAWAY with the stream received", func(framer *http2.Framer) { _ = framer.WriteGoAway(1, http2.ErrCodeEnhanceYourCalm, nil) }, common.RouterErrorNodeHTTP2RateLimited, true},
+	{"GOAWAY with the stream never received", func(framer *http2.Framer) { _ = framer.WriteGoAway(0, http2.ErrCodeEnhanceYourCalm, nil) }, common.RouterErrorNodeRateLimited, false},
+}
+
+// realHTTP2SlowDown is the error Go's own HTTP/2 client returns for a POST to a server that answers
+// the request's headers with answer and closes the connection: the text the senders get, not one
+// written by hand.
+func realHTTP2SlowDown(t *testing.T, answer func(framer *http2.Framer)) error {
+	t.Helper()
+	certificateServer := httptest.NewUnstartedServer(nil)
+	certificateServer.EnableHTTP2 = true
+	certificateServer.StartTLS() // only for its certificate
+	tlsConfig := certificateServer.TLS.Clone()
+	certificateServer.Close()
+	tlsConfig.NextProtos = []string{"h2"}
+	listener, err := tls.Listen("tcp", "127.0.0.1:0", tlsConfig)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		if _, err := io.ReadFull(conn, make([]byte, len(http2.ClientPreface))); err != nil {
+			return
+		}
+		framer := http2.NewFramer(conn, conn)
+		if err := framer.WriteSettings(); err != nil {
+			return
+		}
+		for {
+			frame, err := framer.ReadFrame()
+			if err != nil {
+				return
+			}
+			switch frame := frame.(type) {
+			case *http2.SettingsFrame:
+				if !frame.IsAck() {
+					_ = framer.WriteSettingsAck()
+				}
+			case *http2.HeadersFrame:
+				answer(framer)
+				time.Sleep(50 * time.Millisecond) // the client reads the frame before the connection closes
+				return
+			}
+		}
+	}()
+
+	transport := &http.Transport{ForceAttemptHTTP2: true, TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
+	response, err := client.Post("https://"+listener.Addr().String()+"/", "application/json",
+		strings.NewReader(`{"jsonrpc":"2.0","method":"eth_sendRawTransaction","params":["0x01"],"id":1}`))
+	if response != nil {
+		_ = response.Body.Close()
+	}
+	require.Error(t, err, "the server asked the client to slow down, so the request must fail")
+	<-served
+	return err
 }
 
 // slowDownConnection is an HTTP upstream connection whose every request ends with err, and which
@@ -135,16 +205,21 @@ func (r *slowDownRouter) requireHeldOffUnscored(t *testing.T, registry *holdoff.
 	}
 }
 
-// The sender reads the slow-down as a rate limit that may have reached the node.
-func TestClassifyAndWrap_HTTP2SlowDownIsARateLimitThatMayHaveReachedTheNode(t *testing.T) {
+// The sender reads each slow-down as a rate limit, released as one, that may have reached the node
+// unless the server never received the stream. Never a request the router did not send
+// (requestNeverSent): the server got it and refused it for rate, which is worth a hold-off, not a
+// session released as if nothing had been asked.
+func TestClassifyAndWrap_HTTP2SlowDownIsARateLimit(t *testing.T) {
 	for _, slowDown := range http2SlowDowns {
+		realErr := realHTTP2SlowDown(t, slowDown.answer)
 		for _, transport := range []common.TransportType{common.TransportJsonRPC, common.TransportREST} {
-			wrapped := classifyAndWrap(slowDown.err, common.ChainFamilyEVM, transport)
+			wrapped := classifyAndWrap(realErr, common.ChainFamilyEVM, transport)
 			verdict := common.AsRouterError(wrapped)
-			require.Same(t, common.RouterErrorNodeHTTP2RateLimited, verdict, slowDown.name)
+			require.Same(t, slowDown.verdict, verdict, "%s: %v", slowDown.name, realErr)
 			require.True(t, verdict.IsRateLimited(), slowDown.name)
-			require.True(t, verdict.MayHaveReachedNode, slowDown.name)
+			require.Equal(t, slowDown.mayHaveReached, verdict.MayHaveReachedNode, slowDown.name)
 			require.True(t, isRateLimitedRelayOutcome(wrapped, &common.RelayResult{}), "%s: released as a rate limit", slowDown.name)
+			require.False(t, requestNeverSent(wrapped), "%s: the server received the request's headers", slowDown.name)
 		}
 	}
 }
@@ -158,7 +233,7 @@ func TestJSONRPCRead_HTTP2SlowDownHoldsTheProviderOffUnscored_MAG5487(t *testing
 		t.Run(slowDown.name, func(t *testing.T) {
 			registry := withFreshRelayHoldoff(t)
 			chainParser := tc.parser(t)
-			router := newSlowDownRouter(t, tc, chainParser, slowDown.err, 1, refusalPeerAnswer)
+			router := newSlowDownRouter(t, tc, chainParser, realHTTP2SlowDown(t, slowDown.answer), 1, refusalPeerAnswer)
 
 			result, err := sendRefusalTestRequest(t, context.Background(), chainParser, router.server)
 			require.NoError(t, err)
@@ -169,22 +244,28 @@ func TestJSONRPCRead_HTTP2SlowDownHoldsTheProviderOffUnscored_MAG5487(t *testing
 	}
 }
 
-// A write whose every copy got a slow-down is reported unclear, as a lost answer, and is not sent to
-// the backup: the server had taken each copy's stream, so the transaction may be on its way. Each
-// primary is held off and not scored.
-func TestWrite_HTTP2SlowDownOnEveryCopyIsUnclear_MAG5487(t *testing.T) {
+// A write whose every copy got a slow-down is not sent to the backup, and each primary is held off
+// and not scored. When the server took each copy's stream the transaction may be on its way, so the
+// write is reported unclear, as a lost answer. When it received none, the write did not run, and the
+// failure is the answer.
+func TestWrite_HTTP2SlowDownOnEveryCopy_MAG5487(t *testing.T) {
 	rand.InitRandomSeed()
 	for _, tc := range writeInterfaceCases[:2] {
 		for _, slowDown := range http2SlowDowns {
 			t.Run(tc.name+"/"+slowDown.name, func(t *testing.T) {
 				registry := withFreshRelayHoldoff(t)
 				chainParser := tc.parser(t)
-				router := newSlowDownRouter(t, tc, chainParser, slowDown.err, 2, tc.success)
+				router := newSlowDownRouter(t, tc, chainParser, realHTTP2SlowDown(t, slowDown.answer), 2, tc.success)
 
 				_, err := sendWrite(t, tc, chainParser, router.server)
 				var unclear *unclearWriteError
-				require.ErrorAs(t, err, &unclear)
-				require.Same(t, errUnclearWriteAnswerLost, unclear)
+				if slowDown.mayHaveReached {
+					require.ErrorAs(t, err, &unclear)
+					require.Same(t, errUnclearWriteAnswerLost, unclear)
+				} else {
+					require.Error(t, err)
+					require.False(t, errors.As(err, &unclear), "no copy reached the server, so the outcome is known: %v", err)
+				}
 				time.Sleep(100 * time.Millisecond)
 				require.Zero(t, router.backupHits.Load(), "the write was sent again, to the backup")
 				router.requireHeldOffUnscored(t, registry, tc)

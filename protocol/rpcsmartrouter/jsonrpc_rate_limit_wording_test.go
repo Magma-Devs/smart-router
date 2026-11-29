@@ -3,6 +3,7 @@ package rpcsmartrouter
 import (
 	"context"
 	"net/http"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -123,6 +124,67 @@ func TestJSONRPCRead_ProviderRateLimitCodeHoldsTheProviderOff_MAG5487(t *testing
 			for _, endpoint := range endpoints {
 				require.Equal(t, endpoint.ProviderAddress == "refuser", registry.HeldOff(endpoint.HoldoffKey, endpoint.Endpoint.NetworkAddress),
 					"only the provider that refused for rate is held off: %s", endpoint.ProviderAddress)
+			}
+		})
+	}
+}
+
+// TestJSONRPCReadBatch_EveryElementARateLimitIsOne_MAG5487 sends a read batch to a provider that
+// answers it inside an HTTP 200, with a peer behind it. A batch reply carries no one code, so it is a
+// rate limit when every element is one by its own code and message (common.JSONRPCBatchRateLimit):
+// the peer is asked, the client gets its data and the refusing provider is held off. Elements with
+// no code are read by their joined text: proxyd's sentence on an EVM chain is a rate limit, the
+// reason phrase is not. A batch with another error in it is no proof the upstream refused the batch.
+// Batch retries are off by default, so a batch that is not a rate limit is not asked again.
+func TestJSONRPCReadBatch_EveryElementARateLimitIsOne_MAG5487(t *testing.T) {
+	rand.InitRandomSeed()
+	ctx := context.Background()
+	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	require.NoError(t, err)
+
+	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, "ETH1", spectypes.APIInterfaceJsonRPC, noop, nil, "../../", nil)
+	if closeServer != nil {
+		defer closeServer()
+	}
+	require.NoError(t, err)
+
+	request := []byte(`[{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]},{"jsonrpc":"2.0","id":2,"method":"eth_chainId","params":[]}]`)
+	peerAnswer := `[{"jsonrpc":"2.0","id":1,"result":"0x10"},{"jsonrpc":"2.0","id":2,"result":"0x1"}]`
+	errorElement := func(id int, inner string) string {
+		return `{"jsonrpc":"2.0","id":` + strconv.Itoa(id) + `,"error":{` + inner + `}}`
+	}
+	for _, tc := range []struct {
+		name        string
+		first       string
+		second      string
+		rateLimited bool
+	}{
+		{"every element a mirrored 429", `"code":429,"message":"Too Many Requests"`, `"code":429,"message":"Too Many Requests"`, true},
+		{"every element Ankr's refusal", `"code":-32090,"message":"Too many requests"`, `"code":-32090,"message":"Too many requests"`, true},
+		{"every element QuickNode's refusal", `"code":-32007,"message":"50/second request limit reached"`, `"code":-32007,"message":"50/second request limit reached"`, true},
+		{"no code, proxyd's sentence", `"message":"over rate limit"`, `"message":"over rate limit"`, true},
+		{"no code, the reason phrase", `"message":"Too Many Requests"`, `"message":"Too Many Requests"`, false},
+		{"a mirrored 429 beside another error", `"code":429,"message":"Too Many Requests"`, `"code":-32601,"message":"the method eth_chainId does not exist/is not available"`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			registry := withFreshRelayHoldoff(t)
+			refusal := "[" + errorElement(1, tc.first) + "," + errorElement(2, tc.second) + "]"
+			hits, server := newRefusalTestServer(t, chainParser, logs, refusalReply{http.StatusOK, refusal}, refusalReply{http.StatusOK, peerAnswer})
+
+			result, sendErr := sendRefusalTestRequestBody(t, ctx, chainParser, server, request)
+			require.NoError(t, sendErr)
+			require.NotNil(t, result)
+			if tc.rateLimited {
+				require.JSONEq(t, peerAnswer, string(result.Reply.Data), "the batch is asked of the peer")
+				require.Equal(t, [2]int64{1, 1}, loadRefusalHits(hits))
+			} else {
+				require.JSONEq(t, refusal, string(result.Reply.Data), "the client gets the provider's batch")
+				require.Equal(t, [2]int64{1, 0}, loadRefusalHits(hits))
+			}
+			for _, endpoint := range server.sessionManager.GetAllDirectRPCEndpoints() {
+				require.Equal(t, tc.rateLimited && endpoint.ProviderAddress == "refuser", registry.HeldOff(endpoint.HoldoffKey, endpoint.Endpoint.NetworkAddress),
+					"only a provider that refused the whole batch for rate is held off: %s", endpoint.ProviderAddress)
 			}
 		})
 	}

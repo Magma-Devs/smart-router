@@ -75,12 +75,15 @@ another registry, and tests use `NewRegistry` or the jitter-free `NewRegistryWit
   RESOURCE_EXHAUSTED with a retry delay: on the request path read from the reply's header or
   trailer metadata, since a status-only reply has no header block; on a streaming
   subscription from the stream's trailer only), a server's HTTP/2 stream reset or GOAWAY with
-  ENHANCE_YOUR_CALM on JSON-RPC and REST (`NODE_HTTP2_RATE_LIMITED`, which may have reached
-  the node, so a write cut off by it is unclear), and a JSON-RPC error body with code 429 or a
-  provider's own rate-limit code and sentence (Ankr's -32090 "too many requests", QuickNode's
-  -32007 "request limit reached", proxyd's "over rate limit" on EVM chains) — the shape a
-  gateway answers with on an open WebSocket connection or inside a 200, where no status
-  reaches the transport layer (`common/error_classifier.go`, JSON-RPC table). A node's wording
+  ENHANCE_YOUR_CALM on JSON-RPC and REST (`NODE_HTTP2_RATE_LIMITED` on a stream the server
+  received, which may have reached the node, so a write cut off by it is unclear;
+  `NODE_RATE_LIMITED` for a GOAWAY on a stream it never received), and a JSON-RPC error body
+  with code 429 or a provider's own rate-limit code and sentence (Ankr's -32090 "too many
+  requests", QuickNode's -32007 "request limit reached", proxyd's "over rate limit" on EVM
+  chains) — the shape a gateway answers with on an open WebSocket connection or inside a 200,
+  where no status reaches the transport layer (`common/error_classifier.go`, JSON-RPC table).
+  A batch reply carries no one code: it is a rate limit when every element is one by its own
+  code and message (`common.JSONRPCBatchRateLimit`). A node's wording
   alone ("rate limit", "too many requests") is no rate limit on a client relay (MAG-5487). The
   router's own head and block-hash reads still take it where no row named the error
   (`common.RateLimitWording`): a hold-off recorded by mistake there costs a poll. On GraphQL, an error coded

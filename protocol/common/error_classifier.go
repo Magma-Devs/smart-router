@@ -1550,7 +1550,9 @@ func (r stringConnectionFallback) matches(msg string) bool {
 //     match here — those carry a *remote* deadline and must fall through to
 //     transport-scoped Tier-1 classification.
 //  2. ENHANCE_YOUR_CALM is read first among the HTTP/2 rows, ahead of GOAWAY and "stream
-//     error", which read a reset; GOAWAY is checked before the broader "connection reset" catch.
+//     error", which read a reset, and a GOAWAY for a stream the server never received ahead of
+//     any other ENHANCE_YOUR_CALM. GOAWAY is checked before the broader "connection reset"
+//     catch, and leaves ENHANCE_YOUR_CALM out, so a reply that quotes it is no connection fault.
 //  3. Refused / unreachable / reset / termination are mutually exclusive in
 //     practice — each maps a distinct proxy/sidecar shape — but ordering is
 //     preserved explicitly here so a future contributor doesn't have to infer
@@ -1590,14 +1592,26 @@ var stringConnectionFallbacks = []stringConnectionFallback{
 		result:         RouterErrorContextCanceled,
 	},
 	// HTTP/2 GOAWAY or RST_STREAM with ENHANCE_YOUR_CALM is the server telling us to slow down: a
-	// rate refusal on every interface, held off and not scored, as gRPC reads it
-	// (GRPCRateLimitTexts). Go's HTTP/2 stack words it, so no node reply reaches this row
-	// (transportOnly). Ahead of the GOAWAY and "stream error" rows, which read a reset. Its own
-	// verdict keeps a reset's MayHaveReachedNode: the server had taken the stream, so a write cut
-	// off this way may have run and its outcome is unclear (MAG-5487).
+	// rate refusal, held off and not scored, as gRPC reads it (GRPCRateLimitTexts). Go's HTTP/2 stack
+	// words it, so no node reply reaches these rows (transportOnly). Ahead of the GOAWAY and "stream
+	// error" rows, which read a reset (MAG-5487).
+	//
+	// "Transport received GOAWAY from server" is what Go writes for a stream above the GOAWAY's last
+	// stream id, one the server never received (net/http, http2ClientConn.setGoAway): no node saw the
+	// request, so a write refused this way did not run. Any other ENHANCE_YOUR_CALM, a stream reset or
+	// a GOAWAY that closed the connection with the stream in flight, arrives on a stream the server
+	// took, and its own verdict keeps a reset's MayHaveReachedNode: a write cut off this way may have
+	// run, and its outcome is unclear.
+	{mustContain: []string{"transport received goaway from server", "enhance_your_calm"}, result: RouterErrorNodeRateLimited, transportOnly: true},
 	{mustContain: []string{"enhance_your_calm"}, result: RouterErrorNodeHTTP2RateLimited, transportOnly: true},
-	// HTTP/2 GOAWAY closes the whole connection. ENHANCE_YOUR_CALM is read by the row above.
-	{mustContain: []string{"goaway"}, result: RouterErrorConnectionReset},
+	// HTTP/2 GOAWAY closes the whole connection. ENHANCE_YOUR_CALM is left out: the rows above read
+	// it from the transport, and a node's reply that quotes it, which DetectConnectionErrorInReplyText
+	// reads without them, names no connection fault.
+	{
+		mustContain:    []string{"goaway"},
+		mustNotContain: []string{"enhance_your_calm"},
+		result:         RouterErrorConnectionReset,
+	},
 	// HTTP/2 RST_STREAM appears as "stream error: stream ID ...; ...".
 	// This is a narrow hazard — "stream error" could in principle appear in
 	// unrelated messages — but in practice the gRPC/HTTP2 stack is the only

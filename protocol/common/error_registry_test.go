@@ -818,26 +818,36 @@ func TestDetectConnectionError_NeverProducesUnknown(t *testing.T) {
 }
 
 // Go's HTTP/2 stack telling us to slow down, a GOAWAY or a RST_STREAM with ENHANCE_YOUR_CALM, is a
-// rate limit on every interface: held off and not scored, as gRPC reads it (MAG-5487). Its verdict
-// keeps a reset's MayHaveReachedNode: the server had taken the stream, so a write cut off this way may
-// have run. A node's reply that says the words is no such signal: the reply proves the connection
-// worked.
+// rate limit: held off and not scored, as gRPC reads it (MAG-5487). On a stream the server received,
+// a reset or a GOAWAY that closed the connection with the stream in flight, it keeps a reset's
+// MayHaveReachedNode, so a write cut off this way may have run. Go writes "Transport received GOAWAY
+// from server" for a stream the server never received: that write did not run. A node's reply that
+// quotes any of them is no such signal, and keeps the reading it had before (main): the reply
+// proves the connection worked.
 func TestDetectConnectionError_EnhanceYourCalmIsARateLimit(t *testing.T) {
-	for _, message := range []string{
-		`http2: server sent GOAWAY and closed the connection; LastStreamID=7, ErrCode=ENHANCE_YOUR_CALM, debug=""`,
-		`Post "https://base.example.com/": stream error: stream ID 3; ENHANCE_YOUR_CALM; received from peer`,
+	for _, tc := range []struct {
+		message        string
+		want           *RouterError
+		mayHaveReached bool
+		inReply        *RouterError
+	}{
+		{`http2: server sent GOAWAY and closed the connection; LastStreamID=7, ErrCode=ENHANCE_YOUR_CALM, debug=""`, RouterErrorNodeHTTP2RateLimited, true, nil},
+		{`Post "https://base.example.com/": stream error: stream ID 3; ENHANCE_YOUR_CALM; received from peer`, RouterErrorNodeHTTP2RateLimited, true, RouterErrorConnectionReset},
+		{`Post "https://base.example.com/": http2: Transport received GOAWAY from server ErrCode:ENHANCE_YOUR_CALM`, RouterErrorNodeRateLimited, false, nil},
 	} {
-		connErr := DetectConnectionError(errors.New(message))
-		assert.Same(t, RouterErrorNodeHTTP2RateLimited, connErr, message)
-		assert.True(t, connErr.IsRateLimited(), "held off, not scored: %s", message)
-		assert.True(t, connErr.MayHaveReachedNode, "a write cut off this way may have run: %s", message)
-		assert.False(t, connErr.EndpointAtFault(), "not the endpoint's fault: %s", message)
-		assert.NotSame(t, RouterErrorNodeHTTP2RateLimited, DetectConnectionErrorInReplyText(message), "a node's reply is never our rate limit: %s", message)
-		assert.Same(t, RouterErrorNodeHTTP2RateLimited, ClassifyError(connErr, ChainFamilyEVM, TransportJsonRPC, 0, message), "JSON-RPC: %s", message)
-		assert.Same(t, RouterErrorNodeHTTP2RateLimited, ClassifyError(DetectConnectionError(errors.New(message)), ChainFamilyCosmosSDK, TransportREST, 0, message), "REST: %s", message)
+		connErr := DetectConnectionError(errors.New(tc.message))
+		assert.Same(t, tc.want, connErr, tc.message)
+		assert.True(t, connErr.IsRateLimited(), "held off, not scored: %s", tc.message)
+		assert.Equal(t, tc.mayHaveReached, connErr.MayHaveReachedNode, "whether a write cut off this way may have run: %s", tc.message)
+		assert.False(t, connErr.EndpointAtFault(), "not the endpoint's fault: %s", tc.message)
+		assert.Same(t, tc.inReply, DetectConnectionErrorInReplyText(tc.message), "a node's reply that quotes it: %s", tc.message)
+		assert.Same(t, tc.want, ClassifyError(connErr, ChainFamilyEVM, TransportJsonRPC, 0, tc.message), "JSON-RPC: %s", tc.message)
+		assert.Same(t, tc.want, ClassifyError(DetectConnectionError(errors.New(tc.message)), ChainFamilyCosmosSDK, TransportREST, 0, tc.message), "REST: %s", tc.message)
 	}
 	assert.Same(t, RouterErrorConnectionReset, DetectConnectionError(errors.New(`http2: server sent GOAWAY and closed the connection; ErrCode=NO_ERROR, debug=""`)),
 		"any other GOAWAY is still a reset")
+	assert.Same(t, RouterErrorConnectionReset, DetectConnectionErrorInReplyText(`http2: server sent GOAWAY and closed the connection; ErrCode=NO_ERROR, debug=""`),
+		"and so is a reply that quotes one, as before")
 }
 
 // TestDetectConnectionError_StringFallbackTable exercises every row in
@@ -862,6 +872,8 @@ func TestDetectConnectionError_StringFallbackTable(t *testing.T) {
 		// ENHANCE_YOUR_CALM, on a GOAWAY or a RST_STREAM, is read ahead of both as a rate limit
 		{"goaway enhance_your_calm", `http2: server sent goaway; errcode=enhance_your_calm`, RouterErrorNodeHTTP2RateLimited},
 		{"rst_stream enhance_your_calm", "stream error: stream id 3; enhance_your_calm; received from peer", RouterErrorNodeHTTP2RateLimited},
+		// ... and the GOAWAY Go writes for a stream the server never received, ahead of both
+		{"goaway enhance_your_calm, stream never received", "http2: transport received goaway from server errcode:enhance_your_calm", RouterErrorNodeRateLimited},
 		// Row 4: HTTP/2 RST_STREAM
 		{"stream error", "stream error: stream id 77; internal_error; received from peer", RouterErrorConnectionReset},
 		// Row 5: connection refused (envoy wrap)
