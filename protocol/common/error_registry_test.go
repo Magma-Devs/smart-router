@@ -1381,8 +1381,10 @@ func TestClassifyError_GenericGRPCMappings(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestClassifyError_NoShadowedMatchers(t *testing.T) {
-	// Tier 1: generic matchers, partitioned by transport
-	for transport, mappings := range genericErrorMappings {
+	// Tier 1: generic matchers, partitioned by transport, as a chain that serves EVM JSON-RPC reads
+	// them: every row in order, the onlyWhereEVMJSONRPC rows unwrapped. Any other chain reads the
+	// same rows without those.
+	for transport, mappings := range genericErrorMappingsWhereEVMJSONRPC {
 		t.Run(transport.String(), func(t *testing.T) {
 			checkMappingsForShadows(t, mappings)
 		})
@@ -1412,31 +1414,19 @@ func checkMappingsForShadows(t *testing.T, mappings []errorMapping) {
 	}
 }
 
-// unscopedMatcher is the matcher a scoped row wraps (onlyOn, onlyWhereEVMJSONRPC), or m itself.
+// unscopedMatcher is the matcher a family-scoped row wraps, or m itself.
 func unscopedMatcher(m ErrorMatcher) ErrorMatcher {
-	switch scoped := m.(type) {
-	case familyScopedMatcher:
-		return scoped.ErrorMatcher
-	case evmJSONRPCScopedMatcher:
+	if scoped, ok := m.(familyScopedMatcher); ok {
 		return scoped.ErrorMatcher
 	}
 	return m
 }
 
-// A scoped row is checked for shadows by the matcher it wraps, whichever scope wraps it: a row the
-// check cannot see through is never checked (e5d39aed found three such rows shadowed).
-func TestUnscopedMatcherSeesThroughEveryScope(t *testing.T) {
-	inner := MessageContains("already known")
-	assert.Equal(t, inner, unscopedMatcher(onlyOn(inner, ChainFamilyEVM)))
-	assert.Equal(t, inner, unscopedMatcher(onlyWhereEVMJSONRPC(inner)))
-	assert.Equal(t, inner, unscopedMatcher(inner))
-}
-
 func checkShadow(t *testing.T, i, j int, a, b errorMapping) {
 	t.Helper()
 	// We can't generically test all possible inputs, but we can check
-	// specific known-ambiguous patterns. A scoped row is checked by the matcher
-	// it wraps: on its chains it shadows, and is shadowed, like any row.
+	// specific known-ambiguous patterns. A family-scoped row is checked by the
+	// matcher it wraps: on its families it shadows, and is shadowed, like any row.
 	a.Matcher, b.Matcher = unscopedMatcher(a.Matcher), unscopedMatcher(b.Matcher)
 
 	// MessageContains shadowing: if a.substring is a substring of b.substring

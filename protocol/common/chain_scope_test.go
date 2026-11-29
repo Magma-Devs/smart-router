@@ -1,6 +1,7 @@
 package common
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -82,4 +83,42 @@ func TestFamilyScope_EVMAndQuaiServeEVMJSONRPC(t *testing.T) {
 	for _, family := range []ChainFamily{ChainFamilySolana, ChainFamilyCosmosSDK, ChainFamilySubstrate, ChainFamilyTron, ChainFamilyVeChain, ChainFamilyUnknown} {
 		assert.Equal(t, ChainScope{Family: family}, FamilyScope(family), "%s", family)
 	}
+}
+
+// init builds the generic table twice. A chain that serves EVM JSON-RPC reads every row in its place,
+// each onlyWhereEVMJSONRPC row as the matcher it wraps; any other chain reads the same rows without
+// those. Neither holds a wrapper: ClassifyErrorIn checks no row's scope, and the shadow check, which
+// reads the first table, sees each row's own matcher.
+func TestGenericErrorMappings_ReadWithAndWithoutTheEVMJSONRPCRows(t *testing.T) {
+	scopedRows := 0
+	for transport, source := range genericErrorMappings {
+		served, other := genericErrorMappingsWhereEVMJSONRPC[transport], genericErrorMappingsElsewhere[transport]
+		if !assert.Len(t, served, len(source), "%s: a chain that serves EVM JSON-RPC reads every row", transport) {
+			continue
+		}
+		var withoutScoped []errorMapping
+		for i, mapping := range source {
+			if scoped, ok := mapping.Matcher.(evmJSONRPCScopedMatcher); ok {
+				scopedRows++
+				assert.Equal(t, errorMapping{Matcher: scoped.ErrorMatcher, RouterError: mapping.RouterError}, served[i], "%s row %d, unwrapped in its place", transport, i)
+				continue
+			}
+			assert.Equal(t, mapping, served[i], "%s row %d", transport, i)
+			withoutScoped = append(withoutScoped, mapping)
+		}
+		assert.Equal(t, withoutScoped, other, "%s: any other chain reads the rows without the scoped ones", transport)
+		for _, mapping := range slices.Concat(served, other) {
+			_, wrapped := mapping.Matcher.(evmJSONRPCScopedMatcher)
+			assert.False(t, wrapped, "%s: %v is still wrapped", transport, mapping.RouterError.Name)
+		}
+	}
+	assert.Equal(t, 4, scopedRows, `the three "already known" rows and -32000`)
+}
+
+// The shadow check reads a family-scoped row by the matcher it wraps (onlyOn), so on its families it
+// shadows and is shadowed like any row.
+func TestUnscopedMatcherReadsThroughOnlyOn(t *testing.T) {
+	inner := MessageContains("over rate limit")
+	assert.Equal(t, inner, unscopedMatcher(onlyOn(inner, ChainFamilyEVM)))
+	assert.Equal(t, inner, unscopedMatcher(inner))
 }
