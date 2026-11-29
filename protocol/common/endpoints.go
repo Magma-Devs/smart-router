@@ -758,10 +758,16 @@ func (rr *RelayResult) ReplyCheckedClean() bool {
 // but never assigned on the direct-RPC path — reachable in the registry, dead in production.
 // Adding a flag to the set means adding it here, once, and every transport picks it up.
 func (rr *RelayResult) ApplyNodeErrorClassification(family ChainFamily, transport TransportType, errorCode int, message string) {
+	rr.ApplyNodeErrorClassificationIn(FamilyScope(family), transport, errorCode, message)
+}
+
+// ApplyNodeErrorClassificationIn is ApplyNodeErrorClassification for a chain known by its scope
+// (ChainScopeOf).
+func (rr *RelayResult) ApplyNodeErrorClassificationIn(scope ChainScope, transport TransportType, errorCode int, message string) {
 	if rr == nil {
 		return
 	}
-	rr.applyClassification(ClassifyNodeErrorForRetry(family, transport, errorCode, message))
+	rr.applyClassification(ClassifyNodeErrorForRetryIn(scope, transport, errorCode, message))
 }
 
 // ApplyRouterErrorClassification sets the same flags from a verdict the caller already holds, for a
