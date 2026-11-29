@@ -36,8 +36,12 @@
 #
 # All of a chain's gRPC node-urls must agree on descriptor-source and
 # descriptor-set-path. Block parsing resolves through one registry per chain, not
-# one per node-url, so a chain whose node-urls disagree is rejected at boot rather
-# than served by whichever one happened to be applied last.
+# one per node-url. At boot the chain's setting is the one most of its gRPC
+# node-urls declare, whatever their order, and a node-url that declares another
+# is refused and logged; the chain is served from the rest. When two settings are
+# declared equally often, none is the chain's, and all of its gRPC node-urls are
+# refused. "hybrid" with no descriptor-set-path runs as "reflection", with a
+# warning; "file" with no descriptor-set-path is refused.
 #
 # Run it:
 #   smartrouter config/smartrouter_examples/smartrouter_cosmos.yml --use-static-spec specs/
