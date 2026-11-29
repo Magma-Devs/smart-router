@@ -133,6 +133,36 @@ func TestChainDescriptors_OnlyAConnectionThatSharesAddsItsNodesDefinitions(t *te
 	require.Same(t, shared, read)
 }
 
+// What an admitted url's connection added to the chain's store goes when the connection closes: a
+// url refused, held or demoted later is closed and rebuilt or removed, and the chain stops reading
+// what its node gave (MAG-5134). Another provider's definition of the same method stays.
+func TestChainDescriptors_AClosedConnectionsDefinitionsAreForgotten(t *testing.T) {
+	chain := NewChainDescriptors()
+	first := directConnOver(t, startHealthNode(t, true))
+	second := directConnOver(t, startHealthNode(t, true))
+	first.SetChainDescriptors(chain, true)
+	second.SetChainDescriptors(chain, true)
+	firstDefinition, err := resolve(t, first)
+	require.NoError(t, err)
+	secondDefinition, err := resolve(t, second)
+	require.NoError(t, err)
+	got, ok := chain.Method("grpc.health.v1.Health", "Check")
+	require.True(t, ok)
+	require.Same(t, secondDefinition, got, "the latest definition is read")
+
+	require.NoError(t, second.Close())
+	require.Eventually(t, func() bool {
+		got, ok := chain.Method("grpc.health.v1.Health", "Check")
+		return ok && got == firstDefinition
+	}, 5*time.Second, 10*time.Millisecond, "the closed connection's definition goes; the other provider's stays")
+
+	require.NoError(t, first.Close())
+	require.Eventually(t, func() bool {
+		_, ok := chain.Method("grpc.health.v1.Health", "Check")
+		return !ok
+	}, 5*time.Second, 10*time.Millisecond, "with no connection left that gave it, the chain has no definition")
+}
+
 // A failed lookup is not run again for reflectionSnapshotRetry: a node that offers no lookup is
 // asked once per window, not on every request (MAG-5134). After the window it is asked again.
 func TestResolver_FailedLookupIsHeldOffThenRetried(t *testing.T) {
@@ -224,7 +254,7 @@ func TestChainDescriptors_ConcurrentUse(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
 		wg.Add(2)
-		go func() { defer wg.Done(); chain.AddService(service) }()
+		go func() { defer wg.Done(); chain.AddService(g.resolver, service) }()
 		go func() {
 			defer wg.Done()
 			got, ok := chain.Method("grpc.health.v1.Health", "Check")
@@ -238,7 +268,8 @@ func TestChainDescriptors_ConcurrentUse(t *testing.T) {
 	var none *ChainDescriptors
 	_, ok := none.Method("grpc.health.v1.Health", "Check")
 	require.False(t, ok, "a nil store shares nothing")
-	none.AddService(service)
+	none.AddService(g.resolver, service)
+	none.Forget(g.resolver)
 }
 
 // The warm-up sweep, the snapshot it takes and each on-demand lookup are reported to the reflection

@@ -122,7 +122,7 @@ func TestGrpcChainProxy_ResolveMethod_FallsBackToAnotherProvidersDefinition(t *t
 			require.NoError(t, err)
 			serviceDescriptor, isService := service.(*desc.ServiceDescriptor)
 			require.True(t, isService)
-			chain.AddService(serviceDescriptor) // an admitted url's connection gave it
+			chain.AddService("admitted url", serviceDescriptor) // an admitted url's connection gave it
 
 			methodDescriptor, source, err := chainProxyWithStore(chain, time.Second).resolveMethod(context.Background(), node(t), "bank.Query/Params")
 			require.NoError(t, err)

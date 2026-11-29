@@ -88,6 +88,10 @@ type GRPCDescriptorResolver struct {
 	// shares nothing.
 	chain atomic.Pointer[ChainDescriptors]
 	share atomic.Bool
+	// shareMu orders adding to the chain's store against forgetting what this resolver added, once
+	// its owner's lifetime ends (SetChainDescriptors): a lookup that finishes as the connection
+	// closes cannot add after the forget.
+	shareMu sync.Mutex
 
 	// onLookup, when set, is told how each lookup this resolver ran ended, for the router's
 	// internal-operations metric (MAG-4563).
@@ -165,9 +169,21 @@ func NewGRPCDescriptorResolver(
 // gave (MAG-5134), and with share adds its own node's to them. Only an admitted url's resolver
 // shares: a url verification holds out of rotation, or has not settled on, may be a node of
 // another chain, and its definitions would then be read for every provider of this one.
+//
+// What a sharing resolver added is dropped from the store when its owner's lifetime ends (the
+// connection closes): a url refused, held or demoted later is rebuilt or removed, and the chain
+// stops reading what its node gave.
 func (r *GRPCDescriptorResolver) SetChainDescriptors(chain *ChainDescriptors, share bool) {
 	r.share.Store(share)
 	r.chain.Store(chain)
+	if share && chain != nil {
+		go func() {
+			<-r.lifetime.Done()
+			r.shareMu.Lock()
+			defer r.shareMu.Unlock()
+			chain.Forget(r)
+		}()
+	}
 }
 
 // SetLookupObserver sets the function told how each lookup this resolver runs ended.
@@ -557,7 +573,11 @@ func (r *GRPCDescriptorResolver) cacheServiceMethods(serviceDescriptor *desc.Ser
 		r.cache.Store(service+"."+method.GetName(), method)
 	}
 	if r.share.Load() {
-		r.chain.Load().AddService(serviceDescriptor)
+		r.shareMu.Lock()
+		if r.lifetime.Err() == nil {
+			r.chain.Load().AddService(r, serviceDescriptor)
+		}
+		r.shareMu.Unlock()
 	}
 
 	// After the methods, so a reader that sees the service as read finds every method it has.
