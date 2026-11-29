@@ -196,7 +196,7 @@ func xrplMessageStartsWith(alternatives ...string) ErrorMatcher {
 // restNodeSentence matches a REST node's own sentence at the start of the message, where the node
 // writes it, with or without the direct-RPC sender's "HTTP <status>: " prefix. A node that quotes
 // the request in an error, as the gRPC gateway's 400 for a path parameter does, writes the quote
-// after its own words, so the sentence inside a quote is not read as the node's (MAG-5760).
+// after its own words, so the sentence inside a quote is not read as the node's.
 //
 // A Cosmos gateway that reaches its gRPC service through an ABCI query (Cosmos SDK v0.45, and a
 // later node with its gRPC server off) writes the service's status as grpc-go renders it, so its
@@ -366,7 +366,7 @@ var genericErrorMappings = map[TransportType][]errorMapping{
 		{cometBFTInternalError(`height \d+ must be less than or equal to the current blockchain height`), RouterErrorChainBlockNotFound},
 		{cometBFTInternalError(`tx \([0-9A-Fa-f]*\) not found`), RouterErrorChainTxNotFound},
 		{cometBFTInternalError(`timed out waiting for tx to be included in a block`), RouterErrorNodeAborted},
-		// A request CometBFT cannot serve as asked (MAG-5760; rpc/core, the same sentences in v0.37,
+		// A request CometBFT cannot serve as asked (rpc/core, the same sentences in v0.37,
 		// v0.38 and v1.0). A height below 1, negative bounds, a page below 1, an order_by, a search
 		// query that is too long or does not parse, and evidence that does not validate are wrong on
 		// every node: the caller's mistake, answered by the first node and blamed on none. A
@@ -1030,7 +1030,7 @@ func ClassifyError(connectionError *RouterError, chainFamily ChainFamily, transp
 	loweredMessage := strings.ToLower(errorMessage)
 
 	// An application's own text, such as a failed abci_query's log, never takes a verdict about the
-	// node: it can say anything (applicationText, MAG-5760).
+	// node: it can say anything (applicationText).
 	fromApplication := applicationText(errorMessage)
 
 	// Step 1: Check chain-specific mappings (Tier 2)

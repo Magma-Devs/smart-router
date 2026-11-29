@@ -45,7 +45,7 @@ type TendermintMessageResponse struct {
 // which knows no element's method, so a refusal inside one keeps the batch rule.
 //
 // A failed abci_query is written as common.ABCIQueryFailureMessage, so its log, the application's
-// own text, is read as such and never as the node's words (MAG-5760).
+// own text, is read as such and never as the node's words.
 func (jm TendermintrpcMessage) CheckResponseError(data []byte, httpStatusCode int) (hasError bool, errorMessage string) {
 	hasErr, msg, resultBytes := checkJsonrpcEnvelope(data, "Tendermint RPC")
 	if hasErr || resultBytes == nil {

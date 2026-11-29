@@ -12,7 +12,7 @@ import (
 	"github.com/magma-Devs/smart-router/utils/rand"
 )
 
-// MAG-5760 end to end, through the real Tendermint parser (the COSMOSHUB spec), sender and session
+// End to end, through the real Tendermint parser (the COSMOSHUB spec), sender and session
 // manager, with three providers that all answer alike.
 
 // threeCometBFTNodes starts three nodes that answer every request with body under HTTP 200, and

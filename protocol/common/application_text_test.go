@@ -6,7 +6,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// MAG-5760: a failed abci_query's log is the application's text, not the node's. Whatever it says,
+// A failed abci_query's log is the application's text, not the node's. Whatever it says,
 // it takes no verdict about the node: no hold-off, no strike. A verdict about the request or the
 // chain still applies.
 func TestApplicationTextTakesNoVerdictAboutTheNode(t *testing.T) {

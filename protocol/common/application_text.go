@@ -31,8 +31,8 @@ func ABCIQueryFailureMessage(codespace string, code int, log string) string {
 var applicationTextInMessage = regexp.MustCompile(`(?:^(?:HTTP \d+: )?|,-,)` + regexp.QuoteMeta(abciQueryFailurePrefix) + `-?\d+`)
 
 // applicationText reports whether errorMessage holds an application's own text, which can say
-// anything, the node's words included (MAG-5760). The same move as for a revert's reason
-// (MAG-5385): such text is kept away from the rows that speak about the node.
+// anything, the node's words included. The same move as for a revert's reason: such text is
+// kept away from the rows that speak about the node.
 func applicationText(errorMessage string) bool {
 	return applicationTextInMessage.MatchString(errorMessage)
 }

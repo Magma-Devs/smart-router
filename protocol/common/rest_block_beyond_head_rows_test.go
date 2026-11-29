@@ -6,7 +6,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// MAG-5760: the sidecar's and the gRPC gateway's "beyond my head" rows read the node's own sentence
+// The sidecar's and the gRPC gateway's "beyond my head" rows read the node's own sentence
 // at the start of the message, where the node writes it. A node's 400 that quotes the request (the
 // gateway's for a path parameter that does not parse) keeps the 400's verdict.
 func TestRESTBlockBeyondHeadRows(t *testing.T) {

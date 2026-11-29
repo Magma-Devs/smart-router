@@ -6,7 +6,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// MAG-5760: CometBFT answers a request it cannot serve as asked with -32603 "Internal error" and its
+// CometBFT answers a request it cannot serve as asked with -32603 "Internal error" and its
 // reason in data (rpc/core, the same sentences in v0.37, v0.38 and v1.0). The rows read who the
 // reason is about. A request no node can serve is the caller's: it ends at the first node, and no
 // endpoint is blamed. A range a node clamps to its own base and height, and a page count from its
