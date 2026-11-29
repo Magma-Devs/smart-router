@@ -337,9 +337,9 @@ type familyScopedMatcher struct {
 	families []ChainFamily
 }
 
-// evmOnly scopes a generic row to EVM chains.
-func evmOnly(m ErrorMatcher) ErrorMatcher {
-	return familyScopedMatcher{ErrorMatcher: m, families: []ChainFamily{ChainFamilyEVM}}
+// onlyOn scopes a generic row to the chains of families.
+func onlyOn(m ErrorMatcher, families ...ChainFamily) ErrorMatcher {
+	return familyScopedMatcher{ErrorMatcher: m, families: families}
 }
 
 // ---------------------------------------------------------------------------
@@ -615,17 +615,18 @@ var genericErrorMappings = map[TransportType][]errorMapping{
 		{MessageContains("transaction underpriced"), RouterErrorChainTxUnderpriced},                  // Geth
 		{MessageContains("underpriced"), RouterErrorChainTxUnderpriced},                              // Erigon: bare "underpriced"
 		{MessageContains("fee too low"), RouterErrorChainTxUnderpriced},                              // Erigon: "fee too low"
-		// A duplicate submission, in the EVM node software's words, so read on EVM chains only
-		// (rulebook R-0.2, R-L). Read on every chain, any chain's -32000 that said "already known"
-		// was a duplicate: a read ended on the first node and the node was never blamed (MAG-5489).
-		// Another chain's duplicate is its own row (XRPL tefALREADY, Bitcoin -27, Starknet 59).
-		{evmOnly(MessageContains("already known")), RouterErrorChainTxAlreadyKnown}, // Geth + Erigon
-		{evmOnly(MessageContains("alreadyknown")), RouterErrorChainTxAlreadyKnown},  // Nethermind PascalCase
+		// A duplicate submission, in the EVM node software's words, so read on EVM chains and on
+		// Quai, whose go-quai keeps geth's ErrAlreadyKnown at -32000 (rulebook R-0.2, R-L). Read on
+		// every chain, any chain's -32000 that said "already known" was a duplicate: a read ended on
+		// the first node and the node was never blamed (MAG-5489). Another chain's duplicate is its
+		// own row (XRPL tefALREADY, Bitcoin -27, Starknet 59).
+		{onlyOn(MessageContains("already known"), ChainFamilyEVM, ChainFamilyQuai), RouterErrorChainTxAlreadyKnown}, // Geth + Erigon, go-quai
+		{onlyOn(MessageContains("alreadyknown"), ChainFamilyEVM, ChainFamilyQuai), RouterErrorChainTxAlreadyKnown},  // Nethermind PascalCase
 		// Besu answers a duplicate submission with -32000 "Known transaction", which otherwise falls
 		// to the -32000 code as a retryable NODE_SERVER_ERROR and blames a healthy node for every
 		// broadcast it loses (MAG-4032). Word-bounded, so "unknown transaction ..." is not read as a
 		// duplicate.
-		{evmOnly(MessageRegex(`(?i)\bknown transaction\b`)), RouterErrorChainTxAlreadyKnown},
+		{onlyOn(MessageRegex(`(?i)\bknown transaction\b`), ChainFamilyEVM, ChainFamilyQuai), RouterErrorChainTxAlreadyKnown},
 		{MessageContains("txpool is full"), RouterErrorChainMempoolFull},
 		{MessageContains("max fee per gas less than block base fee"), RouterErrorChainMaxFeeBelowBase},
 		// Node is still catching up to the chain head. NEAR carries its own

@@ -1116,14 +1116,16 @@ func TestClassifyError_GenericJsonRPCMappings(t *testing.T) {
 	}
 }
 
-// The generic duplicate rows are the EVM node software's words, read on EVM chains only (rulebook
-// R-0.2, R-L). On any other chain, any -32000 that said "already known" was a duplicate: a read ended
-// on the first node and the node was never blamed (MAG-5489). There the -32000 row decides, and a
-// chain's own duplicate row still does.
-func TestClassifyError_AlreadyKnownRowsAreEVMOnly(t *testing.T) {
+// The generic duplicate rows are the EVM node software's words, read on EVM chains and on Quai, whose
+// go-quai keeps geth's ErrAlreadyKnown at -32000 (rulebook R-0.2, R-L). On any other chain, any
+// -32000 that said "already known" was a duplicate: a read ended on the first node and the node was
+// never blamed (MAG-5489). There the -32000 row decides, and a chain's own duplicate row still does.
+func TestClassifyError_AlreadyKnownRowsAreEVMAndQuaiOnly(t *testing.T) {
 	messages := []string{"already known", "AlreadyKnown", "known transaction: 0xabc"}
 	for _, message := range messages {
 		assert.Same(t, RouterErrorChainTxAlreadyKnown, ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, -32000, message), "EVM, %q", message)
+		// A Quai duplicate stays a duplicate: not the node's fault, and read-your-writes pins it.
+		assert.Same(t, RouterErrorChainTxAlreadyKnown, ClassifyError(nil, ChainFamilyQuai, TransportJsonRPC, -32000, message), "Quai, %q", message)
 		for _, family := range []ChainFamily{
 			ChainFamilySolana, ChainFamilyBitcoin, ChainFamilyStarknet, ChainFamilyNEAR, ChainFamilyXRP,
 			ChainFamilyCosmosSDK, ChainFamilySubstrate, ChainFamilyUnknown,
