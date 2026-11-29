@@ -2,6 +2,7 @@ package routersession
 
 import (
 	"context"
+	"errors"
 	"net"
 	"strings"
 	"sync"
@@ -107,14 +108,14 @@ func TestSendRequest_InputConversionThatCannotReachTheNodeCarriesNoAddress(t *te
 			namesTheNode := func(text string) bool {
 				return strings.Contains(text, "[address]") || addressInText.MatchString(text) || strings.Contains(text, "localhost")
 			}
-			keptOnlyTheStatus := func(text string) bool {
-				return strings.Contains(text, "the node's lookup of a type the request names failed (Unavailable)")
+			keptOnlyTheStatus := func(err error) bool {
+				return errors.Is(err, ErrTypeLookupFailed) && strings.HasSuffix(err.Error(), "(Unavailable) {method:routertest.anyinput.v1.Node/[redacted]}")
 			}
 			var errs []error
 			for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
 				_, err := conn.SendRequest(context.Background(), body, headers)
 				errs = append(errs, err)
-				if err != nil && (namesTheNode(err.Error()) || keptOnlyTheStatus(err.Error())) {
+				if err != nil && (namesTheNode(err.Error()) || keptOnlyTheStatus(err)) {
 					break
 				}
 				require.True(t, time.Now().Before(deadline), "no conversion failed on the node's address: %v", err)
