@@ -1325,8 +1325,8 @@ func (dgm *DirectGRPCSubscriptionManager) cleanupSubscription(hashedParams strin
 // it was created for, or one of its own when a displaced subscription still holds that; either
 // way this subscription becomes the one a client arriving with these params joins.
 //
-// Both entries are written here, together, so the pair cannot come apart. Mirrors the
-// WebSocket manager's registerSubscriptionLocked. Caller holds dgm.lock.
+// Every entry is written here, together, so they cannot come apart. Mirrors the WebSocket
+// manager's registerSubscriptionLocked. Caller holds dgm.lock.
 func (dgm *DirectGRPCSubscriptionManager) registerSubscriptionLocked(hashedParams string, activeSub *grpcActiveSubscription) string {
 	key := hashedParams
 	if _, taken := dgm.activeSubscriptions[key]; taken {

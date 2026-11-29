@@ -102,6 +102,36 @@ func TestOutOfRotationWhileOneIsLeft(t *testing.T) {
 	}
 }
 
+// TestSelectionOrderNamesTheUrlSelectEndpointPicks pins the one place selection's walk is
+// restated. The last chance and the return to rotation choose among live subscriptions by
+// selectionOrder, so it must name the url selectEndpoint itself would pick, over every ranking
+// of two primaries and a backup; otherwise a client would be attached to a different node than
+// the one selection chose.
+func TestSelectionOrderNamesTheUrlSelectEndpointPicks(t *testing.T) {
+	withFreshRelayHoldoff(t)
+	ranks := []int{inRotationRank, 1, 2}
+	for _, manager := range subscriptionManagerCases() {
+		for _, first := range ranks {
+			for _, second := range ranks {
+				for _, backupRank := range ranks {
+					primary := []*common.NodeUrl{{Url: manager.url("primary-1")}, {Url: manager.url("primary-2")}}
+					backup := []*common.NodeUrl{{Url: manager.url("backup-1")}}
+					cascade := manager.build(primary, backup, nil)
+					byURL := map[string]int{primary[0].Url: first, primary[1].Url: second, backup[0].Url: backupRank}
+					cascade.setURLLendRank(func(url string) int { return byURL[url] })
+
+					selected, err := cascade.selectEndpoint(context.Background(), "")
+					require.NoError(t, err)
+					urls := []string{primary[0].Url, primary[1].Url, backup[0].Url}
+					best, found := bestBySelectionOrder(cascade.endpoints, urls, func(url string) string { return url }, nil)
+					require.True(t, found)
+					require.Equal(t, selected.Url, best, "%s: ranks primary-1=%d primary-2=%d backup-1=%d", manager.name, first, second, backupRank)
+				}
+			}
+		}
+	}
+}
+
 // TestDisplacedSubscriptionKeyCannotBeAParamsKey pins what makes displacement safe: the key a
 // subscription takes when the params key is held must be one no client can ever arrive with,
 // or a client would find a subscription the manager has decided it may not join.

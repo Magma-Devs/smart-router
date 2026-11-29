@@ -2161,10 +2161,10 @@ func (dwsm *DirectWSSubscriptionManager) retireSubscriptionLocked(hashedParams s
 // that; either way this subscription becomes the one a client arriving with these params
 // joins.
 //
-// Both entries are written here, together, so the pair cannot come apart: a subscription in
-// activeSubscriptions alone would serve its clients and never be found by an arriving one, and
-// one in joinableSubscriptions alone would collect clients nothing could ever release.
-// Caller holds dwsm.lock.
+// Every entry is written here, together, so they cannot come apart: a subscription in
+// activeSubscriptions alone would serve its clients and never be found by an arriving one, one
+// in joinableSubscriptions alone would collect clients nothing could ever release, and one
+// missing from liveSubscriptions would be out of reach once displaced. Caller holds dwsm.lock.
 func (dwsm *DirectWSSubscriptionManager) registerSubscriptionLocked(hashedParams string, activeSub *directActiveSubscription) string {
 	key := hashedParams
 	if _, taken := dwsm.activeSubscriptions[key]; taken {

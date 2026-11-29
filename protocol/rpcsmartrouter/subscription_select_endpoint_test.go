@@ -33,6 +33,8 @@ type subscriptionCascade struct {
 	// outOfRotationWhileOneIsLeft is the question a join asks of the same ranking selection
 	// reads, so both are exercised against each manager as constructed.
 	outOfRotationWhileOneIsLeft func(url string) bool
+	// endpoints is the manager's own tiers and ranking, for the helpers that read them directly.
+	endpoints *subscriptionEndpoints
 }
 
 func subscriptionManagerCases() []subscriptionManagerCase {
@@ -44,7 +46,7 @@ func subscriptionManagerCases() []subscriptionManagerCase {
 				manager := NewDirectWSSubscriptionManager(getTestMetricsManager(), "jsonrpc", "ETH", "jsonrpc", primary, backup, optimizer, nil)
 				return subscriptionCascade{
 					manager.selectEndpoint, manager.stickyStore, manager.endpointsByURL,
-					manager.SetURLLendRank, manager.outOfRotationWhileOneIsLeft,
+					manager.SetURLLendRank, manager.outOfRotationWhileOneIsLeft, &manager.subscriptionEndpoints,
 				}
 			},
 			exhausted: "no WebSocket endpoints available (primary and backup both exhausted)",
@@ -56,7 +58,7 @@ func subscriptionManagerCases() []subscriptionManagerCase {
 				manager := NewDirectGRPCSubscriptionManager(nil, "ETH", "grpc", primary, backup, optimizer, nil)
 				return subscriptionCascade{
 					manager.selectEndpoint, manager.stickyStore, manager.endpointsByURL,
-					manager.SetURLLendRank, manager.outOfRotationWhileOneIsLeft,
+					manager.SetURLLendRank, manager.outOfRotationWhileOneIsLeft, &manager.subscriptionEndpoints,
 				}
 			},
 			exhausted: "no gRPC endpoints available",

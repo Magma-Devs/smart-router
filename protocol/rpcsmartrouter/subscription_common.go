@@ -281,12 +281,13 @@ func (se *subscriptionEndpoints) rankURLs(byURL map[string]*common.NodeUrl) map[
 // outOfRotationWhileOneIsLeft reports whether url is one the router has taken out of rotation
 // while a url in rotation is left in either tier.
 //
-// A live subscription on such a url takes no new clients. The clients it has stay on it —
-// moving a live subscription is separate work — but a client arriving now would be attached
-// to a node relay selection has stopped using, and because the managers look for a matching
-// live subscription before they pick a url at all, the placement MAG-4161 added would almost
-// never run: on the most common subscriptions, newHeads above all, some client nearly always
-// holds one already (MAG-5405).
+// A live subscription on such a url takes no new clients, unless a client cannot open one of its
+// own on a url in rotation: then it is the last chance (the managers' openFailed). The clients it
+// has stay on it — moving a live subscription is separate work — but a client arriving now would
+// be attached to a node relay selection has stopped using, and because the managers look for a
+// matching live subscription before they pick a url at all, the placement MAG-4161 added would
+// almost never run: on the most common subscriptions, newHeads above all, some client nearly
+// always holds one already (MAG-5405).
 //
 // When nothing in rotation is left, joining stays allowed. That is the same last chance
 // selectEndpoint gives a new subscription: a node behind the chain, or one that kept failing,
