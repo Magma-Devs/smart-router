@@ -175,7 +175,7 @@ func TestRestMessageGetParamsReadsTheBody(t *testing.T) {
 
 // TestCheckResponseError_CosmosTransaction_Success tests successful Cosmos transaction (code=0)
 func TestCheckResponseError_CosmosTransaction_Success(t *testing.T) {
-	restMsg := RestMessage{}
+	restMsg := RestMessage{Broadcast: true}
 
 	// Cosmos SDK transaction success response (HTTP 200 + code=0)
 	successResponse := `{
@@ -204,7 +204,7 @@ func TestCheckResponseError_CosmosTransaction_Success(t *testing.T) {
 
 // TestCheckResponseError_CosmosTransaction_SequenceMismatch tests sequence mismatch error (code=32)
 func TestCheckResponseError_CosmosTransaction_SequenceMismatch(t *testing.T) {
-	restMsg := RestMessage{}
+	restMsg := RestMessage{Broadcast: true}
 
 	// Cosmos SDK transaction error (HTTP 200 + code=32)
 	errorResponse := `{
@@ -285,7 +285,7 @@ func TestCheckResponseError_CosmosTransaction_VariousErrorCodes(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			restMsg := RestMessage{}
+			restMsg := RestMessage{Broadcast: true}
 
 			response := fmt.Sprintf(`{
 				"tx_response": {
@@ -377,7 +377,7 @@ func TestCheckResponseError_HTTPStatusCodeVariations(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			restMsg := RestMessage{}
+			restMsg := RestMessage{Broadcast: true}
 
 			hasError, errorMessage := restMsg.CheckResponseError([]byte(tc.response), tc.httpStatus)
 
@@ -415,6 +415,23 @@ func TestCheckResponseError_NonTransactionCalls(t *testing.T) {
 				"tx_response": {
 					"code": 0,
 					"txhash": "ABC123"
+				}
+			}`,
+			httpStatus:    200,
+			expectedError: false,
+		},
+		{
+			// MAG-5326: a transaction that was included and failed. The non-zero code is the
+			// transaction's record, the same from every provider, not the node refusing the read.
+			name: "Query TX by Hash - included but failed (out of gas)",
+			response: `{
+				"tx": {},
+				"tx_response": {
+					"height": "17",
+					"txhash": "ABC123",
+					"codespace": "sdk",
+					"code": 11,
+					"raw_log": "out of gas in location: WriteFlat; gasWanted: 200000, gasUsed: 200524: out of gas"
 				}
 			}`,
 			httpStatus:    200,
@@ -528,7 +545,7 @@ func TestCheckResponseError_EdgeCases(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			restMsg := RestMessage{}
+			restMsg := RestMessage{Broadcast: true}
 
 			hasError, _ := restMsg.CheckResponseError([]byte(tc.response), tc.httpStatus)
 
@@ -633,7 +650,7 @@ func TestCheckResponseError_RealWorldScenarios(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			restMsg := RestMessage{}
+			restMsg := RestMessage{Broadcast: true}
 
 			hasError, errorMessage := restMsg.CheckResponseError([]byte(tc.response), tc.httpStatus)
 
@@ -745,9 +762,11 @@ func TestCheckResponseError_ServerErrors(t *testing.T) {
 }
 
 // TestCheckResponseError_AnyNonSuccessIsANodeError pins the rule: every status outside 2xx is a
-// node error whatever the body says, a 2xx is a success unless it carries a Cosmos transaction
-// error, and a status of 0 is "not set" and reads as a success. The bodies are what real nodes
-// and gateways answered with on 2026-09-27 (docs/ERROR-REGISTRY-DESIGN.md, "REST replies").
+// node error whatever the body says, a 2xx is a success unless it answers a broadcast with a Cosmos
+// transaction error, and a status of 0 is "not set" and reads as a success. The bodies are what
+// real nodes and gateways answered with on 2026-09-27 (docs/ERROR-REGISTRY-DESIGN.md, "REST
+// replies"). Every case is read as a broadcast's reply; only the Cosmos one depends on it, and
+// TestCheckResponseError_NonTransactionCalls has the same shape answering a read.
 func TestCheckResponseError_AnyNonSuccessIsANodeError(t *testing.T) {
 	testCases := []struct {
 		name          string
@@ -790,10 +809,148 @@ func TestCheckResponseError_AnyNonSuccessIsANodeError(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			hasError, errorMessage := RestMessage{}.CheckResponseError([]byte(tc.response), tc.httpStatus)
+			hasError, errorMessage := RestMessage{Broadcast: true}.CheckResponseError([]byte(tc.response), tc.httpStatus)
 			require.Equal(t, tc.expectedError, hasError)
 			if tc.msgContains != "" {
 				require.Contains(t, errorMessage, tc.msgContains)
+			}
+		})
+	}
+}
+
+// TestCheckResponseError_TronServletError pins MAG-5449: java-tron answers an exception its
+// servlet could not process with a 2xx and a JSON object whose single member is "Error" — the
+// rate limiter's own IllegalAccessException included. That is a node error on reads and writes
+// alike, never the chain's answer.
+func TestCheckResponseError_TronServletError(t *testing.T) {
+	testCases := []struct {
+		name          string
+		response      string
+		httpStatus    int
+		expectedError bool
+		errorMessage  string
+	}{
+		{
+			name:          "rate limiter's own exception",
+			response:      `{"Error":"class java.lang.IllegalAccessException : lack of computing resources"}`,
+			httpStatus:    200,
+			expectedError: true,
+			errorMessage:  "class java.lang.IllegalAccessException : lack of computing resources",
+		},
+		{
+			name:          "a node-local exception on a broadcast",
+			response:      `{"Error":"class java.lang.NullPointerException : null"}`,
+			httpStatus:    200,
+			expectedError: true,
+			errorMessage:  "class java.lang.NullPointerException : null",
+		},
+		{
+			name:          "getblockbalance on a node without balance history",
+			response:      `{"Error":"... This block does not exist"}`,
+			httpStatus:    200,
+			expectedError: true,
+			errorMessage:  "... This block does not exist",
+		},
+		{
+			name:          "Error beside another member is left alone",
+			response:      `{"Error":"x","code":1}`,
+			httpStatus:    200,
+			expectedError: false,
+		},
+		{
+			name:          "lowercase error is not java-tron's shape",
+			response:      `{"error":"x"}`,
+			httpStatus:    200,
+			expectedError: false,
+		},
+		{
+			name:          "a non-string Error member does not match",
+			response:      `{"Error":404}`,
+			httpStatus:    200,
+			expectedError: false,
+		},
+		{
+			name:          "an ordinary Tron reply with a count",
+			response:      `{"count":0}`,
+			httpStatus:    200,
+			expectedError: false,
+		},
+		{
+			name:          "empty object",
+			response:      `{}`,
+			httpStatus:    200,
+			expectedError: false,
+		},
+		{
+			name:          "the shape still applies beside a non-2xx status",
+			response:      `{"Error":"class java.lang.IllegalAccessException : lack of computing resources"}`,
+			httpStatus:    503,
+			expectedError: true,
+			errorMessage:  `{"Error":"class java.lang.IllegalAccessException : lack of computing resources"}`,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			restMsg := RestMessage{Path: "/wallet/getaccount", SpecPath: "/wallet/getaccount"}
+			hasError, errorMessage := restMsg.CheckResponseError([]byte(tc.response), tc.httpStatus)
+			require.Equal(t, tc.expectedError, hasError)
+			if tc.errorMessage != "" {
+				require.Equal(t, tc.errorMessage, errorMessage)
+			}
+		})
+	}
+}
+
+// TestRestMessage_IsTronServletError pins the sender's narrower question: which 2xx replies are
+// java-tron's servlet-error shape, as opposed to any other reply CheckResponseError flags on a 2xx
+// (a Cosmos tx_response error keeps its old place at the sender — not this).
+func TestRestMessage_IsTronServletError(t *testing.T) {
+	testCases := []struct {
+		name     string
+		response string
+		want     bool
+	}{
+		{"tron servlet error", `{"Error":"class java.lang.IllegalAccessException : lack of computing resources"}`, true},
+		{"cosmos tx error is not this shape", `{"tx_response":{"code":32,"raw_log":"account sequence mismatch"}}`, false},
+		{"Error beside another member is not this shape", `{"Error":"x","code":1}`, false},
+		{"an ordinary success", `{"balances":[]}`, false},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, RestMessage{Path: "/wallet/getaccount"}.IsTronServletError([]byte(tc.response)))
+		})
+	}
+}
+
+// TestTronServletErrorIsReadOnJavaTronPathsOnly: the shape is java-tron's on java-tron's HTTP API
+// paths only. Another chain's 2xx object whose one member is "Error" is that endpoint's answer, as
+// any other 2xx is.
+func TestTronServletErrorIsReadOnJavaTronPathsOnly(t *testing.T) {
+	const reply = `{"Error":"class java.lang.NullPointerException : null"}`
+	for _, tc := range []struct {
+		name          string
+		msg           RestMessage
+		wantNodeError bool
+	}{
+		{name: "full node", msg: RestMessage{Path: "/wallet/getaccount", SpecPath: "/wallet/getaccount"}, wantNodeError: true},
+		{name: "full node, with a query", msg: RestMessage{Path: "/wallet/getblockbynum?num=1&visible=true", SpecPath: "/wallet/getblockbynum"}, wantNodeError: true},
+		{name: "solidity node", msg: RestMessage{Path: "/walletsolidity/getaccount"}, wantNodeError: true},
+		{name: "PBFT interface", msg: RestMessage{Path: "/walletpbft/getnowblock"}, wantNodeError: true},
+		{name: "a path the spec does not list", msg: RestMessage{Path: "/wallet/getnewapi", SpecPath: "Default-/wallet/getnewapi"}, wantNodeError: true},
+		{name: "built from the spec api only", msg: RestMessage{SpecPath: "/wallet/getaccount"}, wantNodeError: true},
+		{name: "another chain's REST path", msg: RestMessage{Path: "/cosmos/bank/v1beta1/balances/cosmos1x", SpecPath: "/cosmos/bank/v1beta1/balances/{address}"}},
+		{name: "a path that only starts with wallet", msg: RestMessage{Path: "/walletInformation?address=x", SpecPath: "/walletInformation"}},
+		{name: "no path at all", msg: RestMessage{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hasError, message := tc.msg.CheckResponseError([]byte(reply), 200)
+			require.Equal(t, tc.wantNodeError, hasError)
+			require.Equal(t, tc.wantNodeError, tc.msg.IsTronServletError([]byte(reply)))
+			if tc.wantNodeError {
+				require.Equal(t, "class java.lang.NullPointerException : null", message)
+			} else {
+				require.Empty(t, message)
 			}
 		})
 	}
@@ -816,11 +973,86 @@ func TestServerErrorIsNodeReply(t *testing.T) {
 		{"JSON 502 — may have forwarded the request", 502, `{"message":"bad gateway"}`, false},
 		{"JSON 504 — Horizon timeout, the tx may still apply", 504, `{"type":"https://stellar.org/horizon-errors/timeout","status":504}`, false},
 		{"JSON 524 — Cloudflare timeout", 524, `{"message":"timeout"}`, false},
+		{"JSON 507 — a 5xx no row names may have forwarded the request (MAG-5490)", 507, `{"message":"insufficient storage"}`, false},
+		{"JSON 599", 599, `{"message":"network connect timeout"}`, false},
 		{"not a 5xx", 404, `{"message":"not found"}`, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.want, ServerErrorIsNodeReply(tc.status, []byte(tc.body)))
 		})
+	}
+}
+
+// TestRestMessage_RefusesTransaction pins MAG-5451's gate: only a refusal on the broadcast path is
+// the node refusing the transaction. A GET of an already-broadcast transaction answers the same
+// tx_response shape, and stays out (MAG-5326).
+func TestRestMessage_RefusesTransaction(t *testing.T) {
+	refused := `{"tx_response":{"height":"0","txhash":"5C504ED4","codespace":"sdk","code":19,"raw_log":""}}`
+	accepted := `{"tx_response":{"height":"0","txhash":"5C504ED4","codespace":"","code":0,"raw_log":"[]"}}`
+
+	cases := []struct {
+		name     string
+		specPath string
+		path     string
+		body     string
+		want     bool
+	}{
+		{"broadcast refused", "/cosmos/tx/v1beta1/txs", "/cosmos/tx/v1beta1/txs", refused, true},
+		{"broadcast accepted", "/cosmos/tx/v1beta1/txs", "/cosmos/tx/v1beta1/txs", accepted, false},
+		{"broadcast refused, no spec path, query on the url", "", "/cosmos/tx/v1beta1/txs?x=1", refused, true},
+		{"GET of a failed transaction (MAG-5326)", "/cosmos/tx/v1beta1/txs/{hash}", "/cosmos/tx/v1beta1/txs/5C504ED4", refused, false},
+		{"broadcast path, not a tx_response", "/cosmos/tx/v1beta1/txs", "/cosmos/tx/v1beta1/txs", `{"message":"ok"}`, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			msg := RestMessage{SpecPath: tc.specPath, Path: tc.path}
+			require.Equal(t, tc.want, msg.RefusesTransaction([]byte(tc.body)))
+		})
+	}
+}
+
+// TestCheckResponseError_CosmosRefusal_EmptyLogKeepsCode is the hash case from MAG-5451: an empty
+// raw_log used to give an empty message, so the metric fell back to the whole body, where the tx
+// hash's digits matched the HTTP status rows. On the broadcast the message now always carries the
+// code. A GET of a transaction that was included and failed is no refusal, and no error at all: its
+// tx_response is the answer (MAG-5326).
+func TestCheckResponseError_CosmosRefusal_EmptyLogKeepsCode(t *testing.T) {
+	refused := `{"tx_response":{"height":"0","txhash":"5C504ED4AA429502","codespace":"sdk","code":19,"raw_log":""}}`
+	broadcast := RestMessage{SpecPath: "/cosmos/tx/v1beta1/txs", Path: "/cosmos/tx/v1beta1/txs", Broadcast: true}
+	hasError, message := broadcast.CheckResponseError([]byte(refused), 200)
+	require.True(t, hasError)
+	require.Equal(t, "cosmos tx refused: code 19, codespace sdk", message)
+	require.NotContains(t, message, "5C504ED4", "the tx hash must never reach the message the registry reads")
+
+	failed := `{"tx_response":{"height":"17","txhash":"5C504ED4AA429502","codespace":"sdk","code":11,"raw_log":"out of gas"}}`
+	read := RestMessage{SpecPath: "/cosmos/tx/v1beta1/txs/{hash}", Path: "/cosmos/tx/v1beta1/txs/5C504ED4AA429502"}
+	hasError, message = read.CheckResponseError([]byte(failed), 200)
+	require.False(t, hasError, "a read's tx_response is the answer")
+	require.Empty(t, message)
+}
+
+// TestRestMessage_BlockModeOutcomeIsNoRefusal: BROADCAST_MODE_BLOCK, which Cosmos SDK served before
+// v0.47, answers the broadcast once the transaction is in a block, with the block's height and the
+// execution's code. A non-zero code there is the transaction's outcome, not the node refusing it: it
+// keeps its raw_log message and is not flagged. A refusal at CheckTx has height 0, in every mode, and
+// still is one. The gateway writes the int64 height as a string; a number is read too.
+func TestRestMessage_BlockModeOutcomeIsNoRefusal(t *testing.T) {
+	broadcast := RestMessage{SpecPath: "/cosmos/tx/v1beta1/txs", Path: "/cosmos/tx/v1beta1/txs", Broadcast: true}
+	const ranAndFailed = "out of gas in location: ReadFlat; gasWanted: 200000, gasUsed: 200345: out of gas"
+
+	for _, height := range []string{`"1234"`, `1234`} {
+		ran := `{"tx_response":{"height":` + height + `,"txhash":"5C504ED4","codespace":"sdk","code":11,"raw_log":"` + ranAndFailed + `"}}`
+		require.False(t, broadcast.RefusesTransaction([]byte(ran)), "height %s: the transaction ran", height)
+		hasError, message := broadcast.CheckResponseError([]byte(ran), 200)
+		require.True(t, hasError, "height %s: the outcome keeps its old flag", height)
+		require.Equal(t, ranAndFailed, message, "height %s: the outcome keeps its raw_log", height)
+	}
+
+	for _, height := range []string{`"0"`, `0`, `null`} {
+		refused := `{"tx_response":{"height":` + height + `,"txhash":"5C504ED4","codespace":"sdk","code":32,"raw_log":"account sequence mismatch, expected 7, got 6: incorrect account sequence"}}`
+		require.True(t, broadcast.RefusesTransaction([]byte(refused)), "height %s: refused at CheckTx", height)
+		_, message := broadcast.CheckResponseError([]byte(refused), 200)
+		require.Equal(t, "cosmos tx refused: code 32, codespace sdk: account sequence mismatch, expected 7, got 6: incorrect account sequence", message)
 	}
 }
