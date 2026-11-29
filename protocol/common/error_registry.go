@@ -172,6 +172,15 @@ type RouterError struct {
 	// reset or EOF leaves the upstream possibly holding the request. Matters for writes, where a
 	// transaction we cannot prove undelivered may already be broadcast.
 	MayHaveReachedNode bool
+
+	// Class and Reason are a chain's own verdict's rulebook class and, on C3, its reason (PRD §2.3,
+	// §4.1, §7 Step 1): set where the verdict is registered, on a verdict that one family's table
+	// names and no other router code does, and the class this verdict's flags give (C2 not
+	// retryable, C3 data scope, C5 the node at fault). A spec row naming the verdict gives exactly
+	// these. Empty on a verdict the router itself relies on, which a row names without a class.
+	// TestFamilyOnlyVerdictsDeclareTheirClass holds both to the router's code.
+	Class  string
+	Reason string
 }
 
 func (le *RouterError) String() string {
@@ -371,8 +380,8 @@ var rootChainFamilies = map[string]ChainFamily{
 	"IBC": ChainFamilyCosmosSDK, "TENDERMINT": ChainFamilyCosmosSDK, "ETHERMINT": ChainFamilyCosmosSDK,
 	"COSMOSWASM": ChainFamilyCosmosSDK, "COSMOSSDK45DEP": ChainFamilyCosmosSDK,
 
-	// Starknet — starknet.json declares its testnet without importing the mainnet
-	"STRK": ChainFamilyStarknet, "STRKS": ChainFamilyStarknet,
+	// Starknet — STRKS imports STRK, so it is Starknet through its import
+	"STRK": ChainFamilyStarknet,
 
 	// Aptos
 	"APT1": ChainFamilyAptos,
@@ -833,6 +842,14 @@ func registerError(le *RouterError) *RouterError {
 	errorRegistry[le.Code] = le
 	errorRegistryName[le.Name] = le
 	return le
+}
+
+// RouterErrorByName is the registry's error of that name ("NODE_RATE_LIMITED"), which a spec row's
+// `error` names (PRD §2.2; MAG-5597). ok is false for a name the registry does not have. Lock-free:
+// the registry is read-only after package init (see the INVARIANT above).
+func RouterErrorByName(name string) (*RouterError, bool) {
+	routerError, ok := errorRegistryName[name]
+	return routerError, ok
 }
 
 // RouterWrappedError wraps a RouterError with context, supporting errors.Is matching.

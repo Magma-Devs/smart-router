@@ -1904,8 +1904,9 @@ func buildDebugMux(deps debugMuxDeps) *http.ServeMux {
 				"EndpointsScored":     s.EndpointsScored,
 				"ReEnabledCount":      s.ReEnabledCount,
 				"SyncOmittedCount":    s.SyncOmittedCount,
-				// Idle mode: the last cycle withheld its QoS feed / skipped the head-stall step
-				// because the chain was idle or a wake burst was still re-polling.
+				// Idle mode: the last cycle withheld its QoS feed / ran the head-stall step
+				// remove-only (no new marks, releases still run) because the chain was idle or a
+				// wake burst was still re-polling.
 				"QoSFeedPausedIdle":   s.QoSFeedPausedIdle,
 				"HeadStallPausedIdle": s.HeadStallPausedIdle,
 				// MAG-3986 head-stall transitions, cumulative since process start.
@@ -2993,6 +2994,7 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 					// names no add-on collection.
 					StandaloneAddons:  standaloneAddons,
 					InternalPath:      url.InternalPath,
+					Methods:           nodeUrlMethods(url),
 					Connections:       nil,
 					DirectConnections: []routersession.DirectRPCConnection{directConn}, // Smart router uses direct RPC
 				}
@@ -3016,6 +3018,7 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 				)
 				continue
 			}
+			warnMethodOnlyPaths(provider.Name, endpoints)
 
 			// Create provider session with static configuration.
 			// If stake is specified in the static provider config, use it.

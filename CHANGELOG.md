@@ -8,6 +8,231 @@ Versions follow [Semantic Versioning](https://semver.org/). Commit hashes
 in `### Changes` link to the canonical commit on GitHub via reference-style
 links collected at the bottom of each section.
 
+## v1.7.2 — 2026-11-29
+
+### Highlights
+
+Version 1.7.2 introduces several breaking changes to error handling and protocol strictness, starting with Stellar RPC `sendTransaction` broadcasts: refusals are now treated as node errors rather than successful answers, meaning clients will now see `router-identified-node-error: true` in the response, and ambiguous refusals alongside disconnected nodes now return HTTP 500 "transaction status unclear" instead of HTTP 200. Additionally, gRPC error reporting is strictly overhauled so that malformed JSON gRPC requests are rejected immediately with `INVALID_ARGUMENT` and the request ID in `router-guid` before any provider is selected, requiring clients to send strictly valid JSON instead of relying on the router to pass through malformed bodies that previously returned `Unknown` or falsely reported a write as submitted. Furthermore, gRPC subscriptions that fail to start now return the router's own status codes—such as `RESOURCE_EXHAUSTED` for limits or `UNIMPLEMENTED` for non-streaming methods—instead of raw error text, and CometBFT request errors now correctly map to `USER_INVALID_PARAMS` or `CHAIN_DATA_NOT_AVAILABLE` in metrics and logs instead of `NODE_INTERNAL_ERROR`, requiring operators to update any alerts depending on the old error codes. Beyond these breaking protocol corrections, this release refines upstream routing by ensuring bitcoind errors (`-8`, `-5`, `-22`, `-3`), java-tron `{"Error"}` 2xx responses, and Aptos HTTP 507 `mempool_is_full` replies correctly trigger provider failover rather than blaming the endpoint. Caching behavior is also tightened to never cache `null`, empty arrays `[]`, single-element batches, or pinned requests, while a new performance optimization caches gRPC reflection misses for one `reflection-timeout` to eliminate redundant node lookups. Finally, routing precision is improved by restricting running routers to the exact methods listed in a node URL's configuration, properly appending client REST paths under the node's configured path, and allowing head-stalled URLs to recover during idle chain periods.
+
+### Changes
+
+#### ⚠ Breaking changes
+- fix(chainlib)!: treat a Stellar RPC sendTransaction refusal as the node's error, not the answer (MAG-5448) ([#784]) [`a82a793f`]
+  - on Stellar RPC (XLM, XLMT) sendTransaction, a broadcast returns another node's PENDING or DUPLICATE instead of a TRY_AGAIN_LATER or ERROR that arrived first, and a refusal that reaches the client carries router-identified-node-error: true. A refusal next to a node whose connection was cut, or that never answered, now gets HTTP 500 "transaction status unclear" instead of the refusal with 200.
+- fix(chainlib,rpcsmartrouter)!: a gRPC subscription that cannot start gets the router's own status, and an undelivered call's error writes the node's address as [address] (MAG-5697) ([#820]) [`17ed31a4`]
+  - a gRPC client whose subscription cannot start gets the router's own status with router-guid, instead of the router's error text: RESOURCE_EXHAUSTED "subscription limit reached" at a subscription limit; INVALID_ARGUMENT for a request the method's input message does not read (JSON) or does not decode (binary); UNIMPLEMENTED "the method is not a server-streaming method" for a method the node does not describe as server-streaming; and UNAVAILABLE "subscription could not be started" otherwise.
+- fix(routersession,chainlib,rpcsmartrouter)!: refuse a JSON gRPC request the method's message cannot read as the caller's mistake (MAG-5676) ([#791]) [`d22460c5`]
+  - a gRPC request with a JSON body that is cut short, does not parse, or puts { or [ in front of other bytes gets INVALID_ARGUMENT, "the request message is not valid JSON for the method", with the request id in router-guid, before any provider is picked. A unary request whose JSON value does not fit the method's message gets the same answer, and no provider receives it. Before, such requests got Unknown, or UNAVAILABLE for a cut-short read, and a write was reported as possibly submitted.
+- fix(common,chainlib)!: read CometBFT's request errors, a failed abci_query's log and the REST block-beyond-head sentences by who they are about (MAG-5829) ([#821]) [`41d037cd`]
+  - the error code of these replies' metrics, log lines and relay_end moves. CometBFT's request errors move from NODE_INTERNAL_ERROR to USER_INVALID_PARAMS or CHAIN_DATA_NOT_AVAILABLE. A failed abci_query's log no longer takes an at-fault or rate-limit code. A REST 400 that quotes a beyond-head sentence moves from CHAIN_BLOCK_NOT_FOUND to USER_INVALID_REQUEST. relay_end's error for a failed abci_query is "abci query failed: code <code>, codespace <codespace>: <log>". A caller's mistake is answered by the first node. The client's body is unchanged.
+
+#### Dependency updates
+- fix(deps): bump fasthttp to v1.80.0 so GO-2026-4950 leaves the SBOM (MAG-5794) ([#824]) [`06d90c6f`]
+
+#### New Features
+- feat(specvalidate): the spec validator's per-section rules, the errors schema and the write-method export (MAG-5604) ([#828]) [`bda1e2b0`]
+
+#### Bug fixes
+- fix(rpcsmartrouter): never cache a result of null or [], a batch with one, or a pinned request's answer (MAG-5249) ([#819]) [`501e6be5`]
+- fix(common,rpcsmartrouter): send a client's REST path under the node url's own path, and the node url's parameters as configured (MAG-5699) ([#825]) [`f2768a21`]
+- fix(chainlib)!: treat a Stellar RPC sendTransaction refusal as the node's error, not the answer (MAG-5448) ([#784]) [`a82a793f`]
+- fix(chainlib,rpcsmartrouter): treat java-tron's single-member {"Error"} 2xx as a node error (MAG-5449) ([#781]) [`5ede8284`]
+- fix(common): read bitcoind's -8 and -5 by their own rows, so another provider is asked and the endpoint is not blamed (MAG-4448) ([#748]) [`113dede4`]
+- fix(common,rpcsmartrouter): read bitcoind's -22 and -3 by their own rows, and score a JSON-RPC 5xx by the answer in its body (MAG-5674) ([#789]) [`e63b8954`]
+- fix(rpcsmartrouter): let a head-stalled url come back while its chain is idle (MAG-5742) ([#816]) [`8854ad67`]
+- fix(chainlib,rpcsmartrouter): treat an HTML 2xx reply to a REST write as a node error (MAG-3971) ([#796]) [`916fe549`]
+- fix(common): STRKS is Starknet through its import of STRK, not a family root of its own (MAG-5607) ([#838]) [`9f4447b9`]
+- fix(routersession): remember for one reflection-timeout what a node does not describe, so a JSON gRPC request for it costs the node one lookup (MAG-5831) ([#823]) [`e735a5f2`]
+- fix(utils,parser,chainlib,rpcsmartrouter): redact a log field before it is cut, a node's message in the head read's error and the health rows, and a quoted url query value (MAG-5698) ([#826]) [`16715b70`]
+- fix(chainlib,rpcsmartrouter)!: a gRPC subscription that cannot start gets the router's own status, and an undelivered call's error writes the node's address as [address] (MAG-5697) ([#820]) [`17ed31a4`]
+- fix(routersession,chainlib,rpcsmartrouter)!: refuse a JSON gRPC request the method's message cannot read as the caller's mistake (MAG-5676) ([#791]) [`d22460c5`]
+- fix(common,chainlib)!: read CometBFT's request errors, a failed abci_query's log and the REST block-beyond-head sentences by who they are about (MAG-5829) ([#821]) [`41d037cd`]
+- fix(routersession,rpcsmartrouter): a node url's methods list restricts what a running router sends it (MAG-5667) ([#787]) [`9ca7fdd2`]
+- fix(routersession,rpcsmartrouter): match the node's NotFound by its whole text, and give a failed type lookup its own error (MAG-5676) ([#843]) [`1946d2bf`]
+- fix(common,chainlib,rpcsmartrouter): read Aptos's 507 mempool_is_full as the node's refusal of the transaction, not a provider fault (MAG-5832) ([#829]) [`1caa90cb`]
+
+#### Other work
+- perf(chainlib,relaycore): scan a JSON-RPC batch element once, and read a clean reply for a node error once (MAG-5810) ([#831]) [`71cc58a3`]
+
+[#748]: https://github.com/magma-Devs/smart-router/pull/748
+[#781]: https://github.com/magma-Devs/smart-router/pull/781
+[#784]: https://github.com/magma-Devs/smart-router/pull/784
+[#787]: https://github.com/magma-Devs/smart-router/pull/787
+[#789]: https://github.com/magma-Devs/smart-router/pull/789
+[#791]: https://github.com/magma-Devs/smart-router/pull/791
+[#796]: https://github.com/magma-Devs/smart-router/pull/796
+[#816]: https://github.com/magma-Devs/smart-router/pull/816
+[#819]: https://github.com/magma-Devs/smart-router/pull/819
+[#820]: https://github.com/magma-Devs/smart-router/pull/820
+[#821]: https://github.com/magma-Devs/smart-router/pull/821
+[#823]: https://github.com/magma-Devs/smart-router/pull/823
+[#824]: https://github.com/magma-Devs/smart-router/pull/824
+[#825]: https://github.com/magma-Devs/smart-router/pull/825
+[#826]: https://github.com/magma-Devs/smart-router/pull/826
+[#828]: https://github.com/magma-Devs/smart-router/pull/828
+[#829]: https://github.com/magma-Devs/smart-router/pull/829
+[#831]: https://github.com/magma-Devs/smart-router/pull/831
+[#838]: https://github.com/magma-Devs/smart-router/pull/838
+[#843]: https://github.com/magma-Devs/smart-router/pull/843
+[`06d90c6f`]: https://github.com/magma-Devs/smart-router/commit/06d90c6fbb2d9154bdc1c8a958a74fd760625ecc
+[`113dede4`]: https://github.com/magma-Devs/smart-router/commit/113dede4ae286645fa961d137f1f6fc0f9d89fef
+[`16715b70`]: https://github.com/magma-Devs/smart-router/commit/16715b70be91af523f3136380fdbcc5ae39d7a95
+[`17ed31a4`]: https://github.com/magma-Devs/smart-router/commit/17ed31a49ee12e53222bf836610284a5b275400d
+[`1946d2bf`]: https://github.com/magma-Devs/smart-router/commit/1946d2bf449ecb919a94138a56186dba365ac7c6
+[`1caa90cb`]: https://github.com/magma-Devs/smart-router/commit/1caa90cb18a1511b254acb83385ad070176f901b
+[`41d037cd`]: https://github.com/magma-Devs/smart-router/commit/41d037cd7da4686dca3da6937fc0782defb62db6
+[`501e6be5`]: https://github.com/magma-Devs/smart-router/commit/501e6be5357cde810f8d5a6028915edd660a117a
+[`5ede8284`]: https://github.com/magma-Devs/smart-router/commit/5ede828439f03f63e7dc0e71732456f3e1e4e227
+[`71cc58a3`]: https://github.com/magma-Devs/smart-router/commit/71cc58a37e170c227a7594b4c01222c4acb513bb
+[`8854ad67`]: https://github.com/magma-Devs/smart-router/commit/8854ad67ddb9b377bf5db40594d965f5b325c080
+[`916fe549`]: https://github.com/magma-Devs/smart-router/commit/916fe549ee0f2259e8496a06a8bf793f0ef4d783
+[`9ca7fdd2`]: https://github.com/magma-Devs/smart-router/commit/9ca7fdd25f72a15a1c03304575f090141a334793
+[`9f4447b9`]: https://github.com/magma-Devs/smart-router/commit/9f4447b9d77d110f89667ad4b0982a83aed47889
+[`a82a793f`]: https://github.com/magma-Devs/smart-router/commit/a82a793f9d74390c3131dd4d17bb94801c0b3f75
+[`bda1e2b0`]: https://github.com/magma-Devs/smart-router/commit/bda1e2b0ba07477362a954f6ddc9328cfcbb83bc
+[`d22460c5`]: https://github.com/magma-Devs/smart-router/commit/d22460c54f17af9dc1e8e4711c7c37a3a0d14ef4
+[`e63b8954`]: https://github.com/magma-Devs/smart-router/commit/e63b89546ab0608d767dcfad9faa8ab602d55e0d
+[`e735a5f2`]: https://github.com/magma-Devs/smart-router/commit/e735a5f22eac0f223675b399834a5dabf70dd5f9
+[`f2768a21`]: https://github.com/magma-Devs/smart-router/commit/f2768a2126979215af82533c227f48fccaef517a
+
+## v1.7.1 — 2026-11-26
+
+### Highlights
+
+Version 1.7.1 introduces several breaking changes that require operator action, starting with the removal of the bundled `LAVA` chain specification from the `specs/` directory; configurations serving LAVA must now explicitly load it via `--use-static-spec https://github.com/Magma-Devs/lava-specs`. Additionally, requests directed by the `router-select-provider` header no longer fail over to other nodes by default, and the `router-select-provider-strict` header is completely removed; clients must now send `router-select-provider-allow-retry: true` to retain the previous hedging and retry behavior. gRPC error handling is also strictly overhauled: unserved methods and bidirectional streams now return `UNIMPLEMENTED` instead of `UNKNOWN` or hanging, unanswered calls return `UNAVAILABLE` or `DEADLINE_EXCEEDED` rather than `UNKNOWN`, and the `grpc.health.v1` endpoint now correctly answers instead of returning `INTERNAL`. Furthermore, refused transaction broadcasts on Tendermint, Cosmos, and Tron—along with CometBFT errors parsed from `error.data`—are now treated as node errors rather than successful answers, injecting `router-identified-node-error: true` into the response and logging the exact refusal code in the `smartrouter_errors_total` metric instead of `UNKNOWN_ERROR` or `NODE_INTERNAL_ERROR`. Beyond these strict protocol corrections, this release stabilizes stateful write methods so that a `slot-already-used` reply never triggers a retry, flattens XRP Ledger WebSocket requests for `rippled` compatibility, and ensures that node-cancelled WebSocket subscriptions correctly terminate the client connection.
+
+### Changes
+
+#### ⚠ Breaking changes
+- fix(routersession,chainlib)!: a gRPC connection cut during the call is no reply, and the client gets the router's own status without addresses (MAG-5130) ([#810]) [`b2118372`]
+  - a gRPC caller whose call no provider answered gets UNAVAILABLE (DEADLINE_EXCEEDED when a provider timed out and none answered) with the router's sentence and router-guid, instead of UNKNOWN with the {"Error_GUID","Error"} text. A connection cut during the call gives that reply, or the next provider's answer, instead of status 14 with grpc-go's text.
+- fix(chainlib)!: treat a refused broadcast as the node's error on Tendermint, Cosmos gRPC and Tron, not the answer (MAG-5323) (#769) ([#811]) [`5e4fc577`]
+  - on Tendermint RPC broadcast_tx_sync and broadcast_tx_commit, Cosmos gRPC BroadcastTx, and Tron /wallet/broadcasttransaction and /wallet/broadcasthex, a broadcast returns another node's acceptance instead of a refusal that arrived first, and a refusal that reaches the client carries router-identified-node-error: true. A refusal next to a node that did not answer (silent, timed out, or cut off after the request was sent) now ends as "transaction status unclear" with HTTP 500, not as the refusal; with a silent node that comes when the write's budget runs out. smartrouter_errors_total counts each refusal under its code, and relay_end reports it as node_error. A Tron NO_CONNECTION, or a NOT_ENOUGH_EFFECTIVE_CONNECTION before the node took the transaction, now counts toward --bench-after and the availability score. A Tron SERVER_BUSY holds the endpoint off.
+- fix(chainlib,rpcsmartrouter)!: refuse the gRPC calls the router does not serve before any provider, and answer the gRPC health check (MAG-5133) ([#764]) [`7909b9c0`]
+  - a gRPC caller now gets UNIMPLEMENTED for a method the chain spec switched off (was UNKNOWN), for a server stream the spec does not name (was UNKNOWN), and for a client stream or a two-way stream (were relayed as a single-reply call, or hung). The grpc.health.v1 service now answers (it failed with INTERNAL).
+- chore!: drop the bundled Lava chain spec and the remaining Lava names (MAG-5749) ([#818]) [`91d14eac`]
+  - the bundled specs/ directory no longer holds the LAVA chain. A config that serves LAVA loads its spec from the lava-specs catalog (--use-static-spec https://github.com/Magma-Devs/lava-specs).
+- fix(chainlib,common)!: read CometBFT's error.data, so a duplicate, a full mempool or a pruned height is not the endpoint's fault (MAG-5325) ([#794]) [`4d65bde5`]
+  - the error-code label of these replies' metrics and log lines moves from NODE_INTERNAL_ERROR to the codes above, and the logged message carries the data. The client's body is unchanged.
+- fix(chainlib)!: flag a refused Cosmos REST broadcast as the node's error and classify it by its code (MAG-5451) ([#783]) [`b2040a3a`]
+  - a Cosmos REST broadcast that every node refuses now carries router-identified-node-error: true. Its smartrouter_errors_total label is the refusal's code instead of UNKNOWN_ERROR or an HTTP status row. When nodes refuse with different codes, the client gets the first refusal, not the one the old rows called non-retryable. A refusal that arrives after a sibling's acceptance no longer resets the refuser's failure count. relay_end's error and error_code name the refusal and its code row.
+- fix(protocol)!: a router-select-provider request is answered by the named node or fails; router-select-provider-allow-retry opts in to failover (MAG-5711) ([#802]) [`5fd3f4a8`]
+  - a request with router-select-provider is no longer retried or hedged on another node, and is no longer served by a fresher node when the named node lags the chain tip. Send router-select-provider-allow-retry: true with it to keep the previous behaviour. router-select-provider-strict is removed and has no effect.
+
+#### Dependency updates
+- fix(deps): bump gorilla/websocket to the commit that fixes GO-2026-6278 (MAG-5732) ([#808]) [`556d077b`]
+- chore(deps): bump the github-actions group across 1 directory with 2 updates ([#836]) [`00f1b29c`]
+- chore(deps): bump github.com/tidwall/gjson from 1.20.3 to 1.20.6 ([#834]) [`55cce94a`]
+- chore(deps): bump github.com/tidwall/sjson from 1.2.9 to 1.2.11 ([#832]) [`336cbfe0`]
+- chore(deps): bump github.com/klauspost/compress from 1.20.4 to 1.20.5 ([#833]) [`d8850ab5`]
+- chore(deps): bump golang.org/x/net from 0.62.0 to 0.63.0 ([#835]) [`f45706c2`]
+
+#### New Features
+- feat(chainlib,rpcsmartrouter): read each copy of a Sui gRPC send by Sui's rows, and record its digest (MAG-5186) ([#767]) [`44ad6d55`]
+- feat(keeper,relaycore): write methods stay stateful whatever the spec says, and a slot-already-used reply never refuses a write or sends it again (MAG-5593) ([#812]) [`550ad9e0`]
+- feat(common,chainlib,relaycore): the error record every reader builds, the shapes engine, the answer rows and replies as fixtures per interface (MAG-5595) ([#814]) [`76c23d20`]
+- feat(common,relaycore): the classification order — the prefix ahead of spec rows, and the XRP rows that stay in code (MAG-5597) ([#815]) [`8abd9576`]
+
+#### Bug fixes
+- fix(chainlib): publish the gRPC listener's address once its parser is set up, and skip one allocation count under -race (MAG-5710) ([#799]) [`1b393242`]
+- fix(release): list breaking chore commits and chore(deps) bumps in the generated changelog (MAG-5733) ([#809]) [`3e2d2e5b`]
+- fix(routersession,chainlib)!: a gRPC connection cut during the call is no reply, and the client gets the router's own status without addresses (MAG-5130) ([#810]) [`b2118372`]
+- fix(chainlib)!: treat a refused broadcast as the node's error on Tendermint, Cosmos gRPC and Tron, not the answer (MAG-5323) (#769) ([#811]) [`5e4fc577`]
+- fix(chainlib,rpcsmartrouter)!: refuse the gRPC calls the router does not serve before any provider, and answer the gRPC health check (MAG-5133) ([#764]) [`7909b9c0`]
+- fix(routersession,chainlib): stop four unit tests flaking under load, at their causes (MAG-4919) ([#771]) [`2631e5ea`]
+- fix(routersession): keep the blocks an add-on release does not readmit, and never claim a sticky session to a dead primary (MAG-5078) ([#749]) [`eacb8cdc`]
+- fix(routersession): flatten XRP Ledger WebSocket requests so rippled reads them (MAG-5452) ([#782]) [`18e9a1aa`]
+- fix(rpcsmartrouter): a gRPC RESOURCE_EXHAUSTED that asks for a wait is a rate limit (MAG-5488) ([#777]) [`de0fb8e8`]
+- fix(routersession,rpcsmartrouter): release a JSON gRPC relay this node gave no method definition for without scoring or benching its endpoint (MAG-5675) ([#790]) [`ae305470`]
+- fix(common): file a REST 5xx no status row names as a provider fault (MAG-5490) ([#779]) [`54cabc56`]
+- fix(common): read an HTTP status only where the router wrote it, not inside a node's own text (MAG-5324) ([#795]) [`59252ced`]
+- fix(chainlib,common)!: read CometBFT's error.data, so a duplicate, a full mempool or a pruned height is not the endpoint's fault (MAG-5325) ([#794]) [`4d65bde5`]
+- fix(chainstate): keep a load balancer's bad backend from moving a single-endpoint tip (MAG-5080) ([#766]) [`a49ffa1b`]
+- fix(chainlib)!: flag a refused Cosmos REST broadcast as the node's error and classify it by its code (MAG-5451) ([#783]) [`b2040a3a`]
+- fix(chainlib): read a Cosmos tx_response code as a node error on the broadcast only, not on a read (MAG-5326) ([#792]) [`16cee79c`]
+- fix(chainstate): let a single-url tip that starts on a load balancer's absurd block give way to the honest head (MAG-5450) ([#785]) [`b64640e5`]
+- fix(tracing): record a gRPC relay's status code as rpc.grpc.status_code, not http.status_code (MAG-5444) ([#805]) [`1a91a755`]
+- fix(chainlib,grpcproxy): answer a request whose body does not decode with an error, and keep serving when a handler fails (MAG-5673) ([#786]) [`aaf35420`]
+- fix(chainlib,rpcsmartrouter): run a url's own checks before its add-ons', and make a check the deadline cut off cost nothing (MAG-3950) ([#801]) [`8d2aede8`]
+- fix(protocol)!: a router-select-provider request is answered by the named node or fails; router-select-provider-allow-retry opts in to failover (MAG-5711) ([#802]) [`5fd3f4a8`]
+- fix(rpcsmartrouter,relaycore): name a request on the cross-validation events and /debug/relay-errors as relay_end names it (MAG-5422) ([#793]) [`6f91c6b3`]
+- fix(rpcsmartrouter): advance the rs_ subscription id counter by a random stride, like the numeric ids (MAG-5438) ([#804]) [`65f74295`]
+- fix(chainlib): end a WebSocket subscription the node cancels, instead of dropping the cancel frame (MAG-5327) ([#807]) [`7dc62a37`]
+
+#### Other work
+- chore!: drop the bundled Lava chain spec and the remaining Lava names (MAG-5749) ([#818]) [`91d14eac`]
+
+[#749]: https://github.com/magma-Devs/smart-router/pull/749
+[#764]: https://github.com/magma-Devs/smart-router/pull/764
+[#766]: https://github.com/magma-Devs/smart-router/pull/766
+[#767]: https://github.com/magma-Devs/smart-router/pull/767
+[#771]: https://github.com/magma-Devs/smart-router/pull/771
+[#777]: https://github.com/magma-Devs/smart-router/pull/777
+[#779]: https://github.com/magma-Devs/smart-router/pull/779
+[#782]: https://github.com/magma-Devs/smart-router/pull/782
+[#783]: https://github.com/magma-Devs/smart-router/pull/783
+[#785]: https://github.com/magma-Devs/smart-router/pull/785
+[#786]: https://github.com/magma-Devs/smart-router/pull/786
+[#790]: https://github.com/magma-Devs/smart-router/pull/790
+[#792]: https://github.com/magma-Devs/smart-router/pull/792
+[#793]: https://github.com/magma-Devs/smart-router/pull/793
+[#794]: https://github.com/magma-Devs/smart-router/pull/794
+[#795]: https://github.com/magma-Devs/smart-router/pull/795
+[#799]: https://github.com/magma-Devs/smart-router/pull/799
+[#801]: https://github.com/magma-Devs/smart-router/pull/801
+[#802]: https://github.com/magma-Devs/smart-router/pull/802
+[#804]: https://github.com/magma-Devs/smart-router/pull/804
+[#805]: https://github.com/magma-Devs/smart-router/pull/805
+[#807]: https://github.com/magma-Devs/smart-router/pull/807
+[#808]: https://github.com/magma-Devs/smart-router/pull/808
+[#809]: https://github.com/magma-Devs/smart-router/pull/809
+[#810]: https://github.com/magma-Devs/smart-router/pull/810
+[#811]: https://github.com/magma-Devs/smart-router/pull/811
+[#812]: https://github.com/magma-Devs/smart-router/pull/812
+[#814]: https://github.com/magma-Devs/smart-router/pull/814
+[#815]: https://github.com/magma-Devs/smart-router/pull/815
+[#818]: https://github.com/magma-Devs/smart-router/pull/818
+[#832]: https://github.com/magma-Devs/smart-router/pull/832
+[#833]: https://github.com/magma-Devs/smart-router/pull/833
+[#834]: https://github.com/magma-Devs/smart-router/pull/834
+[#835]: https://github.com/magma-Devs/smart-router/pull/835
+[#836]: https://github.com/magma-Devs/smart-router/pull/836
+[`00f1b29c`]: https://github.com/magma-Devs/smart-router/commit/00f1b29c873cbb8af45158dfb73f2f99e76a3a7f
+[`16cee79c`]: https://github.com/magma-Devs/smart-router/commit/16cee79cde192d433d2fed3e51e42592a2ddd963
+[`18e9a1aa`]: https://github.com/magma-Devs/smart-router/commit/18e9a1aa3d0c4f54b721dc1fe48d1eecd2a0dc20
+[`1a91a755`]: https://github.com/magma-Devs/smart-router/commit/1a91a75522e22eb653a8d528029a1e5b588dfafe
+[`1b393242`]: https://github.com/magma-Devs/smart-router/commit/1b393242769691f8d7ae6a0b889bc334e68a72bd
+[`2631e5ea`]: https://github.com/magma-Devs/smart-router/commit/2631e5eae86d38510019d724543d6bea13f4d8eb
+[`336cbfe0`]: https://github.com/magma-Devs/smart-router/commit/336cbfe04a7aa9fc512dd6ce6fbc53017ed419bc
+[`3e2d2e5b`]: https://github.com/magma-Devs/smart-router/commit/3e2d2e5b27bfe32ff92f584fbc3eb8083e0ebfb3
+[`44ad6d55`]: https://github.com/magma-Devs/smart-router/commit/44ad6d55f35985a05a4df15ef9172f2f6843d1eb
+[`4d65bde5`]: https://github.com/magma-Devs/smart-router/commit/4d65bde5271de61da51013bf2d16ba8d48d01113
+[`54cabc56`]: https://github.com/magma-Devs/smart-router/commit/54cabc56a2415e7fae61584c5807498bd71a1c91
+[`550ad9e0`]: https://github.com/magma-Devs/smart-router/commit/550ad9e0cd0f03682564e86367f1ece2da3bb64f
+[`556d077b`]: https://github.com/magma-Devs/smart-router/commit/556d077bfedd23ce97b664b3a97c51d67ce8f726
+[`55cce94a`]: https://github.com/magma-Devs/smart-router/commit/55cce94a80760db7c9532693a19743364a9e5342
+[`59252ced`]: https://github.com/magma-Devs/smart-router/commit/59252ced3086b72d8d49609ea7a0755259fc17db
+[`5e4fc577`]: https://github.com/magma-Devs/smart-router/commit/5e4fc577c4cc6dfb414d5383f0f2371fdba5ea80
+[`5fd3f4a8`]: https://github.com/magma-Devs/smart-router/commit/5fd3f4a8b20dc877c7f2367e5643185a56befe3a
+[`65f74295`]: https://github.com/magma-Devs/smart-router/commit/65f74295138428431b1313e0dd3409a919949064
+[`6f91c6b3`]: https://github.com/magma-Devs/smart-router/commit/6f91c6b3f7bba3c41d00825cc0bb961a1984cf54
+[`76c23d20`]: https://github.com/magma-Devs/smart-router/commit/76c23d20417cd8a7d457035e0ea8c1b248f128b1
+[`7909b9c0`]: https://github.com/magma-Devs/smart-router/commit/7909b9c077669882971b1f70b1550c58de78bcfd
+[`7dc62a37`]: https://github.com/magma-Devs/smart-router/commit/7dc62a37ae9c9ab9dbd2b833d4d6309939ad8403
+[`8abd9576`]: https://github.com/magma-Devs/smart-router/commit/8abd95764b034e00a88daf4648732fc7eff8d4cc
+[`8d2aede8`]: https://github.com/magma-Devs/smart-router/commit/8d2aede8402eb25287412be261499a03f0a42c69
+[`91d14eac`]: https://github.com/magma-Devs/smart-router/commit/91d14eac5ab347cba325f801a248059b5eecb2c6
+[`a49ffa1b`]: https://github.com/magma-Devs/smart-router/commit/a49ffa1b3f216e83f714bfd9b3aeb4b654f46361
+[`aaf35420`]: https://github.com/magma-Devs/smart-router/commit/aaf35420d83dd53bb80a2e10b585219adb4d9072
+[`ae305470`]: https://github.com/magma-Devs/smart-router/commit/ae3054704b908f49989932fb9ad2144db2315aba
+[`b2040a3a`]: https://github.com/magma-Devs/smart-router/commit/b2040a3af119ef0c7d1caa6fae68d421eb83125b
+[`b2118372`]: https://github.com/magma-Devs/smart-router/commit/b211837200af382b3a0f21dade25690f38939e94
+[`b64640e5`]: https://github.com/magma-Devs/smart-router/commit/b64640e58c78332d935f068d7e37cf2a49a44054
+[`d8850ab5`]: https://github.com/magma-Devs/smart-router/commit/d8850ab510e62f5442b7a6efe1b380de0d4092ef
+[`de0fb8e8`]: https://github.com/magma-Devs/smart-router/commit/de0fb8e88bc89155e5658128c277dd6c78d7edab
+[`eacb8cdc`]: https://github.com/magma-Devs/smart-router/commit/eacb8cdcf700c04e269b32d34b3cac25dd01d513
+[`f45706c2`]: https://github.com/magma-Devs/smart-router/commit/f45706c27009d97ca70022b0871b82d51039b3e7
+
 ## v1.7.0 — 2026-11-23
 
 ### Highlights

@@ -662,8 +662,6 @@ func (rp *RelayProcessor) GetResultsSummary() ResultsSummary {
 		}
 	}
 
-	notFoundAnswers, resultsAfterNotFound := rp.NotFoundAnswers()
-
 	return ResultsSummary{
 		SuccessCount:              resultsCount,
 		NodeErrors:                nodeErrors,
@@ -676,9 +674,38 @@ func (rp *RelayProcessor) GetResultsSummary() ResultsSummary {
 		HasEpochMismatch:          hasEpochMismatch,
 		OnlyRateLimited:           onlyRateLimited(nodeErrorResults, protocolErrorResults),
 		SlotAlreadyUsed:           slotAlreadyUsed(nodeErrorResults, protocolErrorResults),
-		NotFoundAnswers:           notFoundAnswers,
-		ResultsAfterNotFound:      resultsAfterNotFound,
+		NotFoundAnswers:           rp.notFoundAnswers(),
 	}
+}
+
+// notFoundAnswers counts the node errors that answer a single stateless read with a not-found the
+// not-found rule treats as the answer (rulebook R-F): bitcoind's -5 transaction and block not-found
+// (common.IsNotFoundAnswer, MAG-4448) and a null Sui transaction looked up by its digest
+// (common.RelayResult.IsNotFoundAnswer, MAG-4909 R23). bitcoind
+// answers a JSON-RPC 1.0 request's not-found with HTTP 500, and the direct dispatcher files that
+// reply as the node's too (rpcsmartrouter's notFoundAnswerInStatusError), so it is counted with the
+// same reply inside a 200.
+func (rp *RelayProcessor) notFoundAnswers() int {
+	if rp.selection != Stateless || rp.RelayStateMachine == nil {
+		return 0
+	}
+	protocolMessage := rp.RelayStateMachine.GetProtocolMessage()
+	if protocolMessage == nil || isWrite(protocolMessage) || protocolMessage.IsBatch() {
+		return 0
+	}
+	chainID, _ := rp.chainIdAndApiInterfaceGetter.GetChainIdAndApiInterface()
+	family := common.GetChainFamilyOrDefault(chainID)
+	_, nodeErrors, _ := rp.GetResultsDetail()
+	count := 0
+	for _, nodeError := range nodeErrors {
+		// A null Sui transaction looked up by its digest (MAG-4909 R23) is filed as a node error so
+		// that another provider is asked, and its sender marks it a not-found answer.
+		suiNull := nodeError.Response != nil && nodeError.Response.RelayResult.IsNotFoundAnswer
+		if suiNull || common.IsNotFoundAnswer(family, nodeError.JSONRPCErrorCode, nodeError.RouterError) {
+			count++
+		}
+	}
+	return count
 }
 
 func (rp *RelayProcessor) HasRequiredNodeResults(tries int) (bool, int) {

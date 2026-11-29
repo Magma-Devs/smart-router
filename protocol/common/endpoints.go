@@ -403,7 +403,14 @@ func (ac *AuthConfig) AddAuthPath(url string) string {
 type GrpcConfig struct {
 	// DescriptorSource specifies how to obtain protobuf descriptors for dynamic message handling.
 	// Options:
-	//   - "reflection" (default): Use gRPC server reflection to auto-discover proto definitions
+	//   - "reflection" (default): Use gRPC server reflection to auto-discover proto definitions.
+	//     The node's own service list answers, with no lookup, for services it does not list.
+	//     After each read of the list, the first lookup of a service the list leaves out asks the
+	//     node for it all the same, so a service the node serves and describes but leaves out of
+	//     its list is still found. Another such service asked for before the next read gets no
+	//     definition from that node until then, at most one ReflectionTimeout (a JSON request is
+	//     tried on another provider meanwhile). "hybrid" with no usable descriptor-set-path falls
+	//     back to reflection, and the list is used the same way.
 	//   - "file": Load from a pre-compiled FileDescriptorSet (.pb file). Reflection is
 	//     never queried, so this works against nodes that do not serve it at all.
 	//   - "hybrid": Resolve from the file first, fall back to reflection for symbols the
@@ -425,9 +432,16 @@ type GrpcConfig struct {
 	// and commit when building, and version the file next to the config referencing it.
 	DescriptorSetPath string `yaml:"descriptor-set-path,omitempty" json:"descriptor-set-path,omitempty" mapstructure:"descriptor-set-path"`
 
-	// ReflectionTimeout is the timeout for gRPC reflection queries.
-	// Only used when DescriptorSource is "reflection" or "hybrid".
+	// ReflectionTimeout is the timeout for each gRPC reflection query, when DescriptorSource is
+	// "reflection" or "hybrid".
 	// Default: 5s
+	//
+	// It is also how long the router remembers what the node does not describe: a service the
+	// node said it does not describe ("reflection" and "hybrid"), and a method missing from a
+	// service the router has read (every mode, "file" included). Where the node's reflection is
+	// its whole descriptor source, it is also how long a read of the node's service list is used
+	// (see DescriptorSource). A service the node starts describing is found within about one
+	// reflection-timeout.
 	ReflectionTimeout time.Duration `yaml:"reflection-timeout,omitempty" json:"reflection-timeout,omitempty" mapstructure:"reflection-timeout"`
 
 	// AllowInsecure permits grpc:// (non-TLS) connections.
@@ -669,16 +683,27 @@ type RelayResult struct {
 	// opposed to answering truthfully about a request it cannot satisfy. This is what the
 	// endpoint-health counter reads; see RouterError.EndpointAtFault for why it is not Retryable.
 	IsNodeAtFault bool
-	// IsOwnVerdict — the sender filed this reply by its interface's own rows (a GraphQL read or
-	// a Sui write): the flags above are that verdict, read from the body, so a status-only step must
-	// not decide the reply again by its status (sendRelayToDirectEndpoints).
+	// IsOwnVerdict — the sender filed this reply by rows that read its body: its interface's own
+	// rows (a GraphQL read, MAG-5121), a chain's write rows (a Sui write, MAG-4909), or a chain's
+	// row that claims a REST 5xx no status row names (ChainClaimsServerErrorReply). The flags above
+	// are that verdict, so a status-only step must not decide the reply again by its status
+	// (sendRelayToDirectEndpoints).
 	IsOwnVerdict bool
+	// IsChainClaimedServerError — a chain's own row claimed this REST reply under a 5xx no status row
+	// names (ChainClaimsServerErrorReply). The session is then scored by the row's verdict,
+	// as the same answer inside a 2xx would be, not by the status (shouldFailSessionForResult).
+	IsChainClaimedServerError bool
 	// IsSlotAlreadyUsed — the reply says the write's nonce or sequence is already used, read by the
 	// slot-already-used signatures (IsSlotAlreadyUsed in slot_already_used.go; PRD §5.2, MAG-5593)
 	// beside the row above, not from it: this very transaction may be what used the slot, so the copy
 	// may have run, is never refused, and the write is not sent again. Set on a write's copies only;
 	// a read keeps its verdict and never reads it.
 	IsSlotAlreadyUsed bool
+	// ErrorRecords are the reply's errors as the rows see them (ErrorRecord, PRD §3.1; MAG-5595),
+	// one per batch element or GraphQL error, built by the reader that classified the reply from the
+	// same body and status. Nil on an answer and on a result no reader built one for. The flags
+	// above are today's verdict from the same reading; the spec rows (MAG-5606) match these.
+	ErrorRecords []ErrorRecord
 	// ClientFacing is what the listener shows the caller when the relay ends in a protocol error:
 	// the upstream's own answer when it gave one, else the leaf cause (MAG-4218).
 	ClientFacing *ClientFacingError
@@ -691,6 +716,44 @@ type RelayResult struct {
 	// AttemptLatency is how long the upstream attempt behind this result took; zero when no
 	// upstream was asked (a cache hit, a result the router built itself).
 	AttemptLatency time.Duration
+	// ReplyCheck is the sender's record that it read Reply.Data for a node error and found none,
+	// so the results manager does not read a multi-megabyte reply a second time (MAG-5810). Set it
+	// with MarkReplyCheckedClean and read it with ReplyCheckedClean; a code path that copies a
+	// result field by field copies this one with the reply.
+	ReplyCheck CleanReplyCheck
+}
+
+// CleanReplyCheck names the reply a sender checked: the bytes by their address and length, and the
+// status code they were checked under. It holds for those exact bytes only, so a reply that is
+// replaced afterwards (a node error's reply is redacted, a cached reply gets its ids restored) is
+// checked again. The record compares where the bytes are, not what they hold, so it cannot see an
+// edit made in place: code that changes a reply's bytes assigns Reply.Data a new slice, as
+// utils.RedactSecretsBytes returns one, and never writes into the slice it was handed. The zero
+// value names no reply.
+type CleanReplyCheck struct {
+	first      *byte
+	length     int
+	statusCode int
+}
+
+// MarkReplyCheckedClean records that the request's CheckResponseError read this result's reply
+// under this result's status code and found no error. An empty reply is not recorded.
+func (rr *RelayResult) MarkReplyCheckedClean() {
+	if rr == nil || rr.Reply == nil || len(rr.Reply.Data) == 0 {
+		return
+	}
+	rr.ReplyCheck = CleanReplyCheck{first: &rr.Reply.Data[0], length: len(rr.Reply.Data), statusCode: rr.StatusCode}
+}
+
+// ReplyCheckedClean reports whether the reply and status code this result holds now are the ones
+// MarkReplyCheckedClean recorded.
+func (rr *RelayResult) ReplyCheckedClean() bool {
+	if rr == nil || rr.ReplyCheck.first == nil || rr.Reply == nil || len(rr.Reply.Data) == 0 {
+		return false
+	}
+	return &rr.Reply.Data[0] == rr.ReplyCheck.first &&
+		len(rr.Reply.Data) == rr.ReplyCheck.length &&
+		rr.StatusCode == rr.ReplyCheck.statusCode
 }
 
 // ApplyNodeErrorClassification stamps every registry-derived policy flag onto a node-error

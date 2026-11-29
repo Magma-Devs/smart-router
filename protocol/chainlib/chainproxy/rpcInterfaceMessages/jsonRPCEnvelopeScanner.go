@@ -22,49 +22,73 @@ type jsonrpcScanResult struct {
 // string-aware: braces inside string values do not affect nesting.
 //
 // Returns a non-nil error when the input is not a syntactically well-formed
-// JSON object (truncated bytes, top-level array/scalar, structural break).
+// JSON object (truncated bytes, top-level array/scalar, structural break), or
+// holds anything but whitespace after it (expectEndOfInput).
 // Keys are matched by literal byte comparison against the raw bytes inside
 // the quotes — JSON-escape-encoded spellings of the same key (e.g. the
 // "result" key written with each character as a six-byte hex escape) are
 // spec-legal but will not be recognized. No production upstream is known
 // to emit them.
 func scanJsonrpcEnvelope(data []byte) (jsonrpcScanResult, error) {
-	var res jsonrpcScanResult
+	res, end, err := scanJsonrpcEnvelopePrefix(data)
+	if err != nil {
+		return res, err
+	}
+	return res, expectEndOfInput(data, end)
+}
+
+// expectEndOfInput returns an error when data holds anything but whitespace from pos on. A reply
+// is one JSON value, so a body that goes on after it (a page a proxy appended, a second value) is
+// not a reply, whatever its first value says. The sender's json.Valid refuses such a body under a
+// 2xx status only; this is the rule on every status (MAG-5819).
+func expectEndOfInput(data []byte, pos int) error {
+	pos = SkipJSONWhitespace(data, pos)
+	if pos < len(data) {
+		return fmt.Errorf("expected end of input at position %d, got %q", pos, data[pos])
+	}
+	return nil
+}
+
+// scanJsonrpcEnvelopePrefix is scanJsonrpcEnvelope for an object that data starts with and may
+// run past: it also returns the index just past the object's closing brace. A batch walk scans
+// each element with it in place, so the element's end comes from the same pass that reads its
+// "error" and "result" (MAG-5810). Positions in its errors count from the start of data.
+func scanJsonrpcEnvelopePrefix(data []byte) (res jsonrpcScanResult, end int, err error) {
 	pos := SkipJSONWhitespace(data, 0)
 	if pos >= len(data) {
-		return res, errors.New("empty input")
+		return res, 0, errors.New("empty input")
 	}
 	if data[pos] != '{' {
-		return res, fmt.Errorf("expected '{' at position %d, got %q", pos, data[pos])
+		return res, 0, fmt.Errorf("expected '{' at position %d, got %q", pos, data[pos])
 	}
 	pos++
 	pos = SkipJSONWhitespace(data, pos)
 	if pos < len(data) && data[pos] == '}' {
-		return res, nil
+		return res, pos + 1, nil
 	}
 	for {
 		if pos >= len(data) {
-			return res, errors.New("truncated: expected key")
+			return res, 0, errors.New("truncated: expected key")
 		}
 		if data[pos] != '"' {
-			return res, fmt.Errorf("expected string key at position %d, got %q", pos, data[pos])
+			return res, 0, fmt.Errorf("expected string key at position %d, got %q", pos, data[pos])
 		}
 		keyStart := pos + 1
 		keyEnd, next, err := scanString(data, pos)
 		if err != nil {
-			return res, fmt.Errorf("key: %w", err)
+			return res, 0, fmt.Errorf("key: %w", err)
 		}
 		pos = next
 		pos = SkipJSONWhitespace(data, pos)
 		if pos >= len(data) || data[pos] != ':' {
-			return res, fmt.Errorf("expected ':' at position %d", pos)
+			return res, 0, fmt.Errorf("expected ':' at position %d", pos)
 		}
 		pos++
 		pos = SkipJSONWhitespace(data, pos)
 		valueStart := pos
 		valueEnd, err := skipValue(data, pos)
 		if err != nil {
-			return res, fmt.Errorf("value: %w", err)
+			return res, 0, fmt.Errorf("value: %w", err)
 		}
 		key := data[keyStart:keyEnd]
 		// The string(key) == "literal" pattern is optimized to a direct
@@ -78,26 +102,32 @@ func scanJsonrpcEnvelope(data []byte) (jsonrpcScanResult, error) {
 		}
 		pos = SkipJSONWhitespace(data, valueEnd)
 		if pos >= len(data) {
-			return res, errors.New("truncated: expected ',' or '}'")
+			return res, 0, errors.New("truncated: expected ',' or '}'")
 		}
 		if data[pos] == '}' {
-			return res, nil
+			return res, pos + 1, nil
 		}
 		if data[pos] != ',' {
-			return res, fmt.Errorf("expected ',' or '}' at position %d, got %q", pos, data[pos])
+			return res, 0, fmt.Errorf("expected ',' or '}' at position %d, got %q", pos, data[pos])
 		}
 		pos++
 		pos = SkipJSONWhitespace(data, pos)
 	}
 }
 
-// scanJsonrpcBatchElements walks data as a JSON array and invokes fn once
-// for each element with the element's byte range (a sub-slice of data).
-// If fn returns false, iteration stops without error.
+// scanJsonrpcBatchEnvelopes walks data as a JSON array and invokes fn once for each element with
+// the element's envelope scan, the error of that scan, and the element's bytes (a sub-slice of
+// data). If fn returns false, iteration stops and the walk returns nil: the rest of the array and
+// the bytes after it are not read, so a caller that stops early gets no verdict on them.
 //
-// Returns a non-nil error when data is not a syntactically well-formed
-// JSON array.
-func scanJsonrpcBatchElements(data []byte, fn func(elementBytes []byte) bool) error {
+// An element is read once: its envelope scan also finds where it ends. Only an element the scan
+// refuses (not an object, or broken inside) is walked a second time, to find its end by its
+// brackets, and fn then gets the scan's error for it.
+//
+// Returns a non-nil error when data is not a syntactically well-formed JSON array, or holds
+// anything but whitespace after it (expectEndOfInput). Every element is handed to fn before the
+// bytes after the array are read.
+func scanJsonrpcBatchEnvelopes(data []byte, fn func(scan jsonrpcScanResult, scanErr error, element []byte) bool) error {
 	pos := SkipJSONWhitespace(data, 0)
 	if pos >= len(data) {
 		return errors.New("empty input")
@@ -108,18 +138,24 @@ func scanJsonrpcBatchElements(data []byte, fn func(elementBytes []byte) bool) er
 	pos++
 	pos = SkipJSONWhitespace(data, pos)
 	if pos < len(data) && data[pos] == ']' {
-		return nil
+		return expectEndOfInput(data, pos+1)
 	}
 	for {
 		if pos >= len(data) {
 			return errors.New("truncated: expected element")
 		}
 		elementStart := pos
-		elementEnd, err := skipValue(data, pos)
-		if err != nil {
-			return fmt.Errorf("element: %w", err)
+		scan, length, scanErr := scanJsonrpcEnvelopePrefix(data[pos:])
+		elementEnd := pos + length
+		if scanErr != nil {
+			var err error
+			elementEnd, err = skipValue(data, pos)
+			if err != nil {
+				return fmt.Errorf("element: %w", err)
+			}
+			scan = jsonrpcScanResult{}
 		}
-		if !fn(data[elementStart:elementEnd]) {
+		if !fn(scan, scanErr, data[elementStart:elementEnd]) {
 			return nil
 		}
 		pos = SkipJSONWhitespace(data, elementEnd)
@@ -127,7 +163,7 @@ func scanJsonrpcBatchElements(data []byte, fn func(elementBytes []byte) bool) er
 			return errors.New("truncated: expected ',' or ']'")
 		}
 		if data[pos] == ']' {
-			return nil
+			return expectEndOfInput(data, pos+1)
 		}
 		if data[pos] != ',' {
 			return fmt.Errorf("expected ',' or ']' at position %d, got %q", pos, data[pos])
@@ -140,15 +176,14 @@ func scanJsonrpcBatchElements(data []byte, fn func(elementBytes []byte) bool) er
 // IsJsonrpcReply reports whether data is a JSON-RPC reply: an object whose "error" is an error
 // object or that carries a "result", or a non-empty batch of only such objects. A JSON-RPC node
 // answers in JSON-RPC, so a body that is not one (a gateway's HTML page, an empty body, plain
-// text, {}, {"error":"invalid api key"}) is not the node's answer, whatever the router read it as
-// (MAG-5072).
+// text, {}, {"error":"invalid api key"}, a reply followed by other bytes) is not the node's answer,
+// whatever the router read it as (MAG-5072).
 func IsJsonrpcReply(data []byte) bool {
 	if scan, err := scanJsonrpcEnvelope(data); err == nil {
 		return carriesJsonrpcAnswer(scan)
 	}
 	replies := 0
-	err := scanJsonrpcBatchElements(data, func(element []byte) bool {
-		scan, err := scanJsonrpcEnvelope(element)
+	err := scanJsonrpcBatchEnvelopes(data, func(scan jsonrpcScanResult, err error, _ []byte) bool {
 		if err != nil || !carriesJsonrpcAnswer(scan) {
 			replies = -1
 			return false
@@ -182,6 +217,13 @@ func SkipJSONWhitespace(data []byte, pos int) int {
 		}
 	}
 	return pos
+}
+
+// SkipJSONValue consumes one JSON value starting at data[pos], with leading whitespace already
+// skipped, and returns the index just past it. Shared with the router's own top-level JSON scanners,
+// beside SkipJSONWhitespace, so a batch reply can be walked element by element without a decode.
+func SkipJSONValue(data []byte, pos int) (int, error) {
+	return skipValue(data, pos)
 }
 
 // scanString consumes a JSON string starting at data[pos] (which must be
