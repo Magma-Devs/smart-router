@@ -15,6 +15,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
 	"github.com/magma-Devs/smart-router/protocol/relaycore"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils/rand"
 	"github.com/stretchr/testify/require"
@@ -455,6 +456,130 @@ func TestSelectEndpoint_HeldOffEndpointIsTriedOnceTheReadyOneFailed(t *testing.T
 			ep, err = cascade.selectUntriedEndpoint(context.Background(), "client-1", map[string]struct{}{ready: {}})
 			require.NoError(t, err)
 			require.Equal(t, heldOff, ep.Url, "with the ready primary tried, the held-off primary is next")
+		})
+	}
+}
+
+// The urls a subscribe already tried are taken out at the top of selection, before the sticky
+// check, the rotation ranks and the hold-off read anything, so each of them ranks only what is
+// left (MAG-4730). Taken out later, the url that ranked best would still set the bar: a sticky url
+// out of rotation would be passed over for an in-rotation url this subscribe had already failed
+// on, and the last chance would give the client another url instead of its own.
+func TestSelectUntriedEndpoint_ReadsTheStickyAndTheRanksAmongTheUntried(t *testing.T) {
+	for _, manager := range subscriptionManagerCases() {
+		t.Run(manager.name, func(t *testing.T) {
+			for _, sc := range []struct {
+				name            string
+				primary, backup []string
+				stalled, off    []string
+				sticky          string
+				tried           []string
+				want            string // "" is the manager's error
+			}{
+				{
+					name:    "a sticky url out of rotation is kept once the url that ranked better was tried",
+					primary: []string{"primary-1", "primary-2", "sticky"}, stalled: []string{"primary-2", "sticky"},
+					sticky: "sticky", tried: []string{"primary-1"}, want: "sticky",
+				},
+				{
+					name:    "an in-rotation backup goes before a switched-off primary",
+					primary: []string{"primary-1", "primary-2"}, backup: []string{"backup-1"}, off: []string{"primary-2"},
+					tried: []string{"primary-1"}, want: "backup-1",
+				},
+				{
+					name:    "a tried sticky url is passed over",
+					primary: []string{"sticky", "primary-2"},
+					sticky:  "sticky", tried: []string{"sticky"}, want: "primary-2",
+				},
+				{
+					name:    "with every url tried, the manager's error comes back",
+					primary: []string{"primary-1", "primary-2"}, backup: []string{"backup-1"},
+					tried: []string{"primary-1", "primary-2", "backup-1"},
+				},
+			} {
+				t.Run(sc.name, func(t *testing.T) {
+					withFreshRelayHoldoff(t) // before the build: the gRPC manager keeps the registry it was built with
+					nodes := func(names []string) []*common.NodeUrl {
+						urls := make([]*common.NodeUrl, 0, len(names))
+						for _, name := range names {
+							urls = append(urls, &common.NodeUrl{Url: manager.url(name)})
+						}
+						return urls
+					}
+					cascade := manager.build(nodes(sc.primary), nodes(sc.backup), nil)
+					rankOf := map[string]int{}
+					for _, name := range sc.stalled {
+						rankOf[manager.url(name)] = 1
+					}
+					for _, name := range sc.off {
+						rankOf[manager.url(name)] = 2
+					}
+					cascade.setURLLendRank(func(url string) int { return rankOf[url] })
+					if sc.sticky != "" {
+						cascade.stickyStore.Set("client-1", &routersession.StickySession{Provider: manager.url(sc.sticky)})
+					}
+					tried := map[string]struct{}{}
+					for _, name := range sc.tried {
+						tried[manager.url(name)] = struct{}{}
+					}
+
+					ep, err := cascade.selectUntriedEndpoint(context.Background(), "client-1", tried)
+					if sc.want == "" {
+						require.EqualError(t, err, manager.exhausted)
+						return
+					}
+					require.NoError(t, err)
+					require.Equal(t, manager.url(sc.want), ep.Url)
+				})
+			}
+		})
+	}
+}
+
+// An endpoint that fails a client's subscribe stops being the client's affinity, so the client's
+// next subscribe does not start on it again (MAG-4730). Selection leaves a tried url out from the
+// start, which holds within one walk; the walk drops the affinity itself. It stays when the
+// failure was not the endpoint's: a refusal every node would give, or a client that left. An
+// affinity that names another endpoint stays too.
+func TestSubscribeWithFailover_DropsTheAffinityToAnEndpointThatFailed(t *testing.T) {
+	const client = "client-1"
+	primary := []*common.NodeUrl{{Url: "wss://primary-1"}, {Url: "wss://primary-2"}}
+	refused := fmt.Errorf("failed to get WebSocket connection: %w", errors.New("websocket: bad handshake (HTTP status 503 Service Unavailable)"))
+	invalidParams := fmt.Errorf("failed to create upstream subscription: %w", &rpcclient.JsonError{Code: -32602, Message: "invalid params"})
+	for _, tc := range []struct {
+		name      string
+		sticky    string
+		failure   error
+		clientCtx func() context.Context
+		wantKept  bool
+	}{
+		{name: "a refused connect drops it", sticky: "wss://primary-1", failure: refused},
+		{name: "a refusal every node would give keeps it", sticky: "wss://primary-1", failure: invalidParams, wantKept: true},
+		{name: "a client that left keeps it", sticky: "wss://primary-1", failure: refused, wantKept: true,
+			clientCtx: func() context.Context {
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+				return ctx
+			}},
+		{name: "an affinity naming another endpoint stays", sticky: "wss://primary-2", failure: refused, wantKept: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withFreshRelayHoldoff(t)
+			endpoints := newSubscriptionEndpoints("test", "no endpoints", wsFailoverChainID, primary, nil, nil)
+			endpoints.relayRetryLimit = func() int { return 0 } // one attempt: the walk ends on the failure
+			endpoints.stickyStore.Set(client, &routersession.StickySession{Provider: tc.sticky})
+			ctx := context.Background()
+			if tc.clientCtx != nil {
+				ctx = tc.clientCtx()
+			}
+
+			_, err := endpoints.subscribeWithFailover(ctx, client, primary[0], func(*common.NodeUrl) error { return tc.failure })
+			require.Error(t, err)
+			affinity, kept := endpoints.stickyStore.Get(client)
+			require.Equal(t, tc.wantKept, kept)
+			if kept {
+				require.Equal(t, tc.sticky, affinity.Provider)
+			}
 		})
 	}
 }

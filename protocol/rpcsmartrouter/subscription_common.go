@@ -523,7 +523,12 @@ func (se *subscriptionEndpoints) selectFromTiers(ctx context.Context, primary, b
 // limit, as an HTTP relay does, primaries and backups alike: the first attempt and at most
 // --set-relay-retry-limit more (MAG-5092). It returns the endpoint subscribe succeeded on, or
 // the error of the last one tried. A node's refusal that every endpoint would repeat ends the
-// walk at once, as it ends an HTTP relay's retries (everyEndpointWouldRefuse).
+// walk at once, as it ends an HTTP relay's retries (everyEndpointWouldRefuse). Any other failure
+// also ends the client's affinity to that endpoint.
+//
+// The urls already tried reach selection at one place: selectUntriedEndpoint takes them out of
+// the tiers before anything reads them, so the sticky check, the rotation ranks and the hold-off
+// all see only what is left.
 //
 // A subscribe used to try the one endpoint only, so a single refused connect failed it while
 // a healthy primary or backup went untried, until re-verification demoted the dead endpoint
@@ -540,10 +545,19 @@ func (se *subscriptionEndpoints) subscribeWithFailover(ctx context.Context, clie
 		// A client that left, or ran out of time, is served by no endpoint, and the next one
 		// would be charged with a failure it did not cause. So would every endpoint asked
 		// again with a request the node refused for good: one malformed subscribe would cost
-		// each of them a round trip and a failure in its score. The retry limit bounds the
-		// rest: without it one subscribe could reach every paid backup, and a client whose
-		// endpoints drop packets would wait a connect timeout for each of them.
-		if ctx.Err() != nil || attempt >= retries || se.everyEndpointWouldRefuse(err) {
+		// each of them a round trip and a failure in its score.
+		if ctx.Err() != nil || se.everyEndpointWouldRefuse(err) {
+			return nil, err
+		}
+		// The endpoint failed this client, so it is no longer the client's affinity. Selection
+		// leaves a tried url out from the start, sticky one included, which holds within this
+		// walk only: left in place, the affinity would put the failed endpoint first again for
+		// the client's next subscribe, at the cost of one of that walk's attempts. A success
+		// rewrites the affinity to the endpoint that took the subscription.
+		se.stickyStore.DeleteProvider(clientKey, endpoint.Url)
+		// The retry limit bounds the walk: without it one subscribe could reach every paid
+		// backup, and a client whose endpoints drop packets would wait a connect timeout for each.
+		if attempt >= retries {
 			return nil, err
 		}
 		tried[endpoint.Url] = struct{}{}
