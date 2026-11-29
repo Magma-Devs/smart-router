@@ -56,16 +56,20 @@ func startReflectionCountingNode(t *testing.T) (addr string, reflectionStreams *
 }
 
 // requireNoDefinitionFromTheNode requires that a request ended on the node's missing definition: one
-// relay_end, NODE_UNIMPLEMENTED, with one attempt. That verdict comes only from the method
-// definition lookup, so the request reached it and was not refused before.
+// relay_end with one attempt, not sent for want of the method's definition (ErrNoMethodDescriptor).
+// That attempt comes only from the method definition lookup, so the request reached it and was not
+// refused before.
 func requireNoDefinitionFromTheNode(t *testing.T, read func() []string, seen int) {
 	t.Helper()
 	events := newRelayEndsSince(read, seen)
 	require.Len(t, events, 1, "one relay_end")
-	require.Equal(t, common.RouterErrorNodeUnimplemented.Name, relayEndField(t, events[0], "error_code"), "the method definition lookup answered")
 	attempts, isList := relayEndField(t, events[0], "attempts").([]any)
 	require.True(t, isList)
 	require.Len(t, attempts, 1, "one attempt, on the one provider")
+	attempt, isObject := attempts[0].(map[string]any)
+	require.True(t, isObject)
+	require.Equal(t, attemptOutcomeNotSent, attempt["outcome"], "the method definition lookup answered")
+	require.Contains(t, attempt["message"], routersession.ErrNoMethodDescriptor.Error(), "for want of the method's definition")
 }
 
 // settled waits until counter has not moved for quiet, so what the router does at startup (the
