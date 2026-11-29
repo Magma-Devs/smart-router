@@ -346,6 +346,19 @@ func restNodeSentence(sentence string) ErrorMatcher {
 	return MessageRegex(`(?i)^(?:HTTP \d+: )?(?:rpc error: code = [A-Za-z]+ desc = )?` + regexp.QuoteMeta(sentence))
 }
 
+// familyScopedMatcher is a generic row read only on the chains of some families: one node
+// software's wording, kept in the generic table so it keeps its place in the match order.
+// ClassifyError skips it on a chain of any other family.
+type familyScopedMatcher struct {
+	ErrorMatcher
+	families []ChainFamily
+}
+
+// onlyOn scopes a generic row to the chains of families.
+func onlyOn(m ErrorMatcher, families ...ChainFamily) ErrorMatcher {
+	return familyScopedMatcher{ErrorMatcher: m, families: families}
+}
+
 // ---------------------------------------------------------------------------
 // A node's refusal of a broadcast transaction, inside an ordinary reply (MAG-5323, MAG-5451)
 // ---------------------------------------------------------------------------
@@ -468,7 +481,22 @@ var tronTxRefusalRows = []errorMapping{
 // Tier 1: Generic error mappings, partitioned by transport type.
 // Evaluated in declaration order — first match wins.
 // Matchers MUST be ordered most-specific first.
+// A row in one node software's words is read only on the chains whose nodes write them:
+// onlyOn scopes it to families, onlyWhereEVMJSONRPC to the chains that serve EVM JSON-RPC.
 // ---------------------------------------------------------------------------
+
+// evmJSONRPCScopedMatcher is a generic row in the EVM node software's words (geth and its forks,
+// Erigon, Nethermind, Besu), read only on a chain that serves EVM JSON-RPC
+// (ChainScope.ServesEVMJSONRPC), where it keeps its place in the match order. The scope is the
+// chain's, not its family's: Sei's node writes geth's words on a chain of the Cosmos SDK family.
+type evmJSONRPCScopedMatcher struct {
+	ErrorMatcher
+}
+
+// onlyWhereEVMJSONRPC scopes a generic row to the chains that serve EVM JSON-RPC.
+func onlyWhereEVMJSONRPC(m ErrorMatcher) ErrorMatcher {
+	return evmJSONRPCScopedMatcher{ErrorMatcher: m}
+}
 
 // INVARIANT: genericErrorMappings is populated at package-init time — first by
 // this literal, then extended by the init() function below which appends
@@ -641,13 +669,20 @@ var genericErrorMappings = map[TransportType][]errorMapping{
 		{MessageContains("transaction underpriced"), RouterErrorChainTxUnderpriced},                  // Geth
 		{MessageContains("underpriced"), RouterErrorChainTxUnderpriced},                              // Erigon: bare "underpriced"
 		{MessageContains("fee too low"), RouterErrorChainTxUnderpriced},                              // Erigon: "fee too low"
-		{MessageContains("already known"), RouterErrorChainTxAlreadyKnown},                           // Geth + Erigon
-		{MessageContains("alreadyknown"), RouterErrorChainTxAlreadyKnown},                            // Nethermind PascalCase
+		// A duplicate submission, in the EVM node software's words, so read on a chain that serves EVM
+		// JSON-RPC (rulebook R-0.2, R-L): an EVM chain, Quai (go-quai keeps geth's ErrAlreadyKnown at
+		// -32000), and a chain of another family whose spec enables eth_sendRawTransaction, such as
+		// Sei, whose node sends geth's -32000 "already known". Read on every chain, any chain's error
+		// that said "already known" was a duplicate: a read ended on the first node and the node was
+		// never blamed (MAG-5489). Another chain's duplicate is its own row (XRPL tefALREADY, Bitcoin
+		// -27, Starknet 59).
+		{onlyWhereEVMJSONRPC(MessageContains("already known")), RouterErrorChainTxAlreadyKnown}, // Geth + Erigon, go-quai, Sei
+		{onlyWhereEVMJSONRPC(MessageContains("alreadyknown")), RouterErrorChainTxAlreadyKnown},  // Nethermind PascalCase
 		// Besu answers a duplicate submission with -32000 "Known transaction", which otherwise falls
 		// to the -32000 code as a retryable NODE_SERVER_ERROR and blames a healthy node for every
 		// broadcast it loses (MAG-4032). Word-bounded, so "unknown transaction ..." is not read as a
 		// duplicate.
-		{MessageRegex(`(?i)\bknown transaction\b`), RouterErrorChainTxAlreadyKnown},
+		{onlyWhereEVMJSONRPC(MessageRegex(`(?i)\bknown transaction\b`)), RouterErrorChainTxAlreadyKnown},
 		{MessageContains("txpool is full"), RouterErrorChainMempoolFull},
 		{MessageContains("max fee per gas less than block base fee"), RouterErrorChainMaxFeeBelowBase},
 		// Node is still catching up to the chain head. NEAR carries its own
@@ -703,7 +738,11 @@ var genericErrorMappings = map[TransportType][]errorMapping{
 
 		// Node server/generic errors — broadest matchers last
 		{MessageContains("all attempts exhausted"), RouterErrorNodeServerError},
-		{CodeEquals(-32000), RouterErrorNodeServerError},
+		// -32000 is the EVM node software's server error. Another chain's node gives it meanings of
+		// its own, which that chain's rows read. One no row reads is unknown there: retried and not
+		// blamed under a 2xx, and read by its status under any other (MAG-5248 items 2 and 3,
+		// MAG-5489).
+		{onlyWhereEVMJSONRPC(CodeEquals(-32000)), RouterErrorNodeServerError},
 
 		// HTTP status matchers are appended by init() via httpStatusMessageMappings()
 	},
@@ -996,6 +1035,42 @@ func init() {
 	genericErrorMappings[TransportGRPC] = append(genericErrorMappings[TransportGRPC], httpStatusMessageMappings()...)
 	// Last, so no text row above changes its verdict; see grpcProviderFaultMappings.
 	genericErrorMappings[TransportGRPC] = append(genericErrorMappings[TransportGRPC], grpcProviderFaultMappings()...)
+
+	// Once every row is in: the generic table as each chain reads it (genericErrorMappingsFor).
+	genericErrorMappingsWhereEVMJSONRPC, genericErrorMappingsElsewhere = splitEVMJSONRPCRows(genericErrorMappings)
+}
+
+// genericErrorMappingsWhereEVMJSONRPC and genericErrorMappingsElsewhere are genericErrorMappings as a
+// chain that serves EVM JSON-RPC reads it and as any other chain does. init builds both, so
+// ClassifyErrorIn picks a table by the chain's scope and checks no onlyWhereEVMJSONRPC row on the
+// classification path. Like genericErrorMappings, they are never written after init.
+var genericErrorMappingsWhereEVMJSONRPC, genericErrorMappingsElsewhere map[TransportType][]errorMapping
+
+// splitEVMJSONRPCRows returns tables as a chain that serves EVM JSON-RPC reads them, each
+// onlyWhereEVMJSONRPC row its own matcher in its place, and as any other chain does, without those
+// rows.
+func splitEVMJSONRPCRows(tables map[TransportType][]errorMapping) (whereEVMJSONRPC, elsewhere map[TransportType][]errorMapping) {
+	whereEVMJSONRPC = make(map[TransportType][]errorMapping, len(tables))
+	elsewhere = make(map[TransportType][]errorMapping, len(tables))
+	for transport, mappings := range tables {
+		for _, mapping := range mappings {
+			if scoped, ok := mapping.Matcher.(evmJSONRPCScopedMatcher); ok {
+				whereEVMJSONRPC[transport] = append(whereEVMJSONRPC[transport], errorMapping{Matcher: scoped.ErrorMatcher, RouterError: mapping.RouterError})
+				continue
+			}
+			whereEVMJSONRPC[transport] = append(whereEVMJSONRPC[transport], mapping)
+			elsewhere[transport] = append(elsewhere[transport], mapping)
+		}
+	}
+	return whereEVMJSONRPC, elsewhere
+}
+
+// genericErrorMappingsFor is the generic table a chain of scope reads.
+func genericErrorMappingsFor(scope ChainScope) map[TransportType][]errorMapping {
+	if scope.ServesEVMJSONRPC {
+		return genericErrorMappingsWhereEVMJSONRPC
+	}
+	return genericErrorMappingsElsewhere
 }
 
 // ---------------------------------------------------------------------------
@@ -1019,12 +1094,9 @@ func init() {
 // prefer threading the real transport through from the call site over
 // changing the iteration order here.
 func classifySubCategoryAcrossTransports(chainID string, statusCode int, message string) ErrorSubCategory {
-	family := ChainFamilyUnknown
-	if chainID != "" {
-		family = GetChainFamilyOrDefault(chainID)
-	}
+	scope := ChainScopeOf(chainID)
 	for _, transport := range []TransportType{TransportJsonRPC, TransportREST, TransportGRPC} {
-		if c := ClassifyError(nil, family, transport, statusCode, message); c != RouterErrorUnknown {
+		if c := ClassifyErrorIn(nil, scope, transport, statusCode, message); c != RouterErrorUnknown {
 			return c.SubCategory
 		}
 	}
@@ -1047,12 +1119,9 @@ func IsUnsupportedMethodError(chainID string, statusCode int, message string) bo
 // IsNonRetryableNodeError returns true when the classified RouterError for the
 // given node-error response has Retryable=false.
 func IsNonRetryableNodeError(chainID string, statusCode int, message string) bool {
-	family := ChainFamilyUnknown
-	if chainID != "" {
-		family = GetChainFamilyOrDefault(chainID)
-	}
+	scope := ChainScopeOf(chainID)
 	for _, transport := range []TransportType{TransportJsonRPC, TransportREST, TransportGRPC} {
-		c := ClassifyError(nil, family, transport, statusCode, message)
+		c := ClassifyErrorIn(nil, scope, transport, statusCode, message)
 		if c == nil || c == RouterErrorUnknown {
 			continue
 		}
@@ -1117,7 +1186,13 @@ type NodeErrorClassification struct {
 // and callers that treat a false flag as an affirmative classification will
 // misread every novel error body.
 func ClassifyNodeErrorForRetry(family ChainFamily, transport TransportType, errorCode int, message string) NodeErrorClassification {
-	return nodeErrorClassificationOf(ClassifyError(nil, family, transport, errorCode, message))
+	return ClassifyNodeErrorForRetryIn(FamilyScope(family), transport, errorCode, message)
+}
+
+// ClassifyNodeErrorForRetryIn is ClassifyNodeErrorForRetry for a chain known by its scope
+// (ChainScopeOf), as ClassifyErrorIn is ClassifyError's.
+func ClassifyNodeErrorForRetryIn(scope ChainScope, transport TransportType, errorCode int, message string) NodeErrorClassification {
+	return nodeErrorClassificationOf(ClassifyErrorIn(nil, scope, transport, errorCode, message))
 }
 
 // nodeErrorClassificationOf derives the policy flags of one registry verdict.
@@ -1148,16 +1223,27 @@ func ApiInterfaceToTransport(apiInterface string) TransportType {
 	}
 }
 
-// ClassifyError classifies an error into a RouterError for internal use (logging, metrics, endpoint health).
+// ClassifyError is ClassifyErrorIn for a chain known by its family alone (FamilyScope). A caller that
+// knows the chain classifies with ChainScopeOf instead, so a chain of another family that serves EVM
+// JSON-RPC reads the EVM node software's rows.
+func ClassifyError(connectionError *RouterError, chainFamily ChainFamily, transport TransportType, errorCode int, errorMessage string) *RouterError {
+	return ClassifyErrorIn(connectionError, FamilyScope(chainFamily), transport, errorCode, errorMessage)
+}
+
+// ClassifyErrorIn classifies an error into a RouterError for internal use (logging, metrics, endpoint health).
 // The original error always passes through unchanged to the user (transparent hop).
 //
 // Parameters:
 //   - connectionError: pre-detected connection-level error (timeout, refused, etc.), or nil
-//   - chainFamily: the chain family for Tier 2 lookups, use -1 if unknown
+//   - scope: the chain the error came from. Its family picks the chain rows (Tier 2) and the generic
+//     rows scoped to families (onlyOn), ChainFamilyUnknown if unknown; whether it serves EVM JSON-RPC
+//     picks the generic rows in the EVM node software's words (onlyWhereEVMJSONRPC)
 //   - transport: the transport type for Tier 1 generic matcher partitioning
 //   - errorCode: the numeric error code (e.g., JSON-RPC error code), or 0 if not applicable
 //   - errorMessage: the error message string for substring/regex matching
-func ClassifyError(connectionError *RouterError, chainFamily ChainFamily, transport TransportType, errorCode int, errorMessage string) *RouterError {
+func ClassifyErrorIn(connectionError *RouterError, scope ChainScope, transport TransportType, errorCode int, errorMessage string) *RouterError {
+	chainFamily := scope.Family
+
 	// Step 0: If caller already identified a connection-level error, use it
 	if connectionError != nil {
 		return connectionError
@@ -1196,12 +1282,19 @@ func ClassifyError(connectionError *RouterError, chainFamily ChainFamily, transp
 	}
 
 	// Step 2: Fall back to generic semantic mappings (Tier 1), scoped by transport
-	if transportMappings, ok := genericErrorMappings[transport]; ok {
+	if transportMappings, ok := genericErrorMappingsFor(scope)[transport]; ok {
 		for _, mapping := range transportMappings {
+			matcher := mapping.Matcher
+			if scoped, ok := matcher.(familyScopedMatcher); ok {
+				if !slices.Contains(scoped.families, chainFamily) {
+					continue
+				}
+				matcher = scoped.ErrorMatcher
+			}
 			if fromApplication && speaksForTheNode(mapping.RouterError) {
 				continue
 			}
-			if matchMapping(mapping.Matcher, errorCode, errorMessage, loweredMessage) {
+			if matchMapping(matcher, errorCode, errorMessage, loweredMessage) {
 				return mapping.RouterError
 			}
 		}
