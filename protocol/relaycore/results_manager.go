@@ -1,6 +1,7 @@
 package relaycore
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -10,16 +11,60 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	common "github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/parser"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils"
 )
 
 // transportFromProtocolMessage derives the TransportType from the protocol message's API collection.
 func transportFromProtocolMessage(pm chainlib.ProtocolMessage) common.TransportType {
+	return common.ApiInterfaceToTransport(apiInterfaceOf(pm))
+}
+
+// apiInterfaceOf is the protocol message's api interface, "" when it has no collection.
+func apiInterfaceOf(pm chainlib.ProtocolMessage) string {
 	if collection := pm.GetApiCollection(); collection != nil {
-		return common.ApiInterfaceToTransport(collection.CollectionData.ApiInterface)
+		return collection.CollectionData.ApiInterface
 	}
-	return common.TransportJsonRPC
+	return ""
+}
+
+// apiNameOf is the api identity the rows filter by (methods), "" when the message has no api.
+func apiNameOf(pm chainlib.ProtocolMessage) string {
+	if pm == nil || pm.GetApi() == nil {
+		return ""
+	}
+	return pm.GetApi().Name
+}
+
+// firstRecord is the record the prefix reads (common.ClassifyPrefix): the first of the reply's
+// records, which share its status (a batch's elements, a GraphQL reply's errors), or a bare record of
+// the status when the reader built none.
+func firstRecord(result common.RelayResult, apiInterface string) common.ErrorRecord {
+	if len(result.ErrorRecords) > 0 {
+		return result.ErrorRecords[0]
+	}
+	return common.ErrorRecord{Interface: apiInterface, Status: result.StatusCode}
+}
+
+// isWrite reports whether protocolMessage is a stateful request: a write, relayed to every provider
+// at once and never again.
+func isWrite(protocolMessage chainlib.ProtocolMessage) bool {
+	return protocolMessage != nil && chainlib.GetStateful(protocolMessage) == common.CONSISTENCY_SELECT_ALL_PROVIDERS
+}
+
+// upstreamAnswerBody is the body an upstream answered a failed attempt with: the one the attempt's
+// error carries (routersession.HTTPStatusError, a 429 or 5xx the sender failed the attempt on), else
+// the result's own reply; nil when the attempt got no answer.
+func upstreamAnswerBody(response *RelayResponse) []byte {
+	var httpErr *routersession.HTTPStatusError
+	if errors.As(response.Err, &httpErr) && len(httpErr.Body) > 0 {
+		return httpErr.Body
+	}
+	if reply := response.RelayResult.Reply; reply != nil {
+		return reply.Data
+	}
+	return nil
 }
 
 // replyStatusClassifier is a request message whose interface answers its errors inside a 2xx and
@@ -36,6 +81,13 @@ type replyStatusClassifier interface {
 // chainRowVerdictReader is a request whose chain's list files some node errors under a verdict of its
 // own (rpcInterfaceMessages.GrpcMessage, a copy of the chain's write: MAG-5186). The sender applied
 // the same verdict to the attempt, so the record and the endpoint's health agree.
+// graphQLOccurrences is a GraphQL request's root fields with the aliases its reply answers under
+// (rpcInterfaceMessages.GraphQLMessage): an error's path starts at an alias, and the record reads it
+// at the field's name (common.ReadGraphQLPathsAsFields).
+type graphQLOccurrences interface {
+	Occurrences() []common.GraphQLOccurrence
+}
+
 type chainRowVerdictReader interface {
 	ChainRowVerdict(data []byte) *common.RouterError
 }
@@ -73,15 +125,43 @@ func NewResultsManager(guid uint64, chainID string) ResultsManager {
 	}
 }
 
-func (rp *ResultsManagerInst) setErrorResponse(response *RelayResponse) {
+func (rp *ResultsManagerInst) setErrorResponse(response *RelayResponse, protocolMessage chainlib.ProtocolMessage) {
 	rp.lock.Lock()
 	defer rp.lock.Unlock()
 	// Protocol errors are plain Go errors (nothing in this fork carries an sdkerrors ABCI code any
 	// more), so they are classified by connection shape and message text. TransportGRPC is the
 	// historical choice for the message-based fallback and is kept so the verdicts do not move.
+	//
+	// One exception, for what that text cannot name: a REST attempt that failed on the upstream's
+	// own status (relayInnerDirect's status branch: a 5xx not read as the node's reply). Its text is
+	// "HTTP 507 Insufficient Storage", and the text rows name only the statuses httpStatusRows lists,
+	// so a 505 to 599 was UNKNOWN_ERROR here while the sender and the health gate filed it as
+	// NODE_UNLISTED_SERVER_ERROR. Such an error is read by its status on the REST table, which is
+	// what the log line, the error metric and relay_end report (MAG-5490). Only an UNKNOWN_ERROR
+	// verdict is re-read, so every status the text rows name keeps its name.
 	var classified *common.RouterError
 	if response.Err != nil {
 		classified = common.ClassifyError(common.DetectConnectionError(response.Err), common.ChainFamilyUnknown, common.TransportGRPC, 0, response.Err.Error())
+		if status, ok := restUpstreamStatus(response.Err, protocolMessage); ok && classified == common.RouterErrorUnknown {
+			classified = common.ClassifyError(nil, common.GetChainFamilyOrDefault(rp.chainID), common.TransportREST, status, "")
+		}
+	}
+	// A write's copy the sender failed on an upstream's status still carries the upstream's answer,
+	// and that answer is read for the slot-already-used signatures (PRD §5.2, MAG-5593): a gateway's
+	// 503 or a 429 can wrap the node's own "nonce too low", which says this very transaction may have
+	// landed. The code is the body's JSON-RPC error code when it has one; the text rows read the body
+	// wherever the words sit.
+	// An upstream's answer the attempt failed on (a 429 or 5xx the sender kept on the error) as the
+	// rows see it (PRD §3.1, MAG-5595): the status it failed on and the error the body carries, a
+	// JSON-RPC 5xx body read as the node's error. A transport failure has no answer and no record.
+	var httpErr *routersession.HTTPStatusError
+	if errors.As(response.Err, &httpErr) && len(httpErr.Body) > 0 && protocolMessage != nil {
+		response.RelayResult.ErrorRecords = chainlib.RecordsFromUpstreamBody(nil, apiInterfaceOf(protocolMessage), apiNameOf(protocolMessage), httpErr.StatusCode, httpErr.Body)
+	}
+	if isWrite(protocolMessage) {
+		if body := upstreamAnswerBody(response); len(body) > 0 {
+			response.RelayResult.IsSlotAlreadyUsed = common.IsSlotAlreadyUsed(common.GetChainFamilyOrDefault(rp.chainID), apiInterfaceOf(protocolMessage), common.ExtractJSONRPCErrorCode(body), string(body))
+		}
 	}
 	// This is a protocol-layer error (session not found, consumer blocked, etc.),
 	// not a node-side error. Pass "" as chainErrorMessage so the chain_error_message
@@ -94,6 +174,23 @@ func (rp *ResultsManagerInst) setErrorResponse(response *RelayResponse) {
 		utils.Attribute{Key: "providerTrailer", Value: response.RelayResult.ProviderTrailer},
 	)
 	rp.protocolResponseErrors.AddError(RelayError{Err: response.Err, ProviderInfo: response.RelayResult.ProviderInfo, Response: response, RouterError: classified})
+}
+
+// restUpstreamStatus is the status a REST upstream answered with, when err is a REST attempt's
+// failure on that status (routersession.HTTPStatusError). GraphQL, which classifies by the REST
+// table too, is left out: a write's failure on its status has the same gap, outside MAG-5490.
+func restUpstreamStatus(err error, protocolMessage chainlib.ProtocolMessage) (int, bool) {
+	if protocolMessage == nil {
+		return 0, false
+	}
+	if collection := protocolMessage.GetApiCollection(); collection == nil || collection.CollectionData.ApiInterface != spectypes.APIInterfaceRest {
+		return 0, false
+	}
+	var statusErr *routersession.HTTPStatusError
+	if !errors.As(err, &statusErr) || statusErr == nil {
+		return 0, false
+	}
+	return statusErr.StatusCode, true
 }
 
 // only when locked
@@ -148,6 +245,10 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 	// check response error
 	foundError, errorMessage := protocolMessage.CheckResponseError(response.RelayResult.Reply.Data, response.RelayResult.StatusCode)
 	if foundError {
+		// The checker's own words, before the fallbacks below stand the body in for a missing message:
+		// the record reads the body itself, so a body is never its text. A gRPC checker names no
+		// message, and the body is then the router's JSON rendering of the node's status, not the node's.
+		checkerMessage := errorMessage
 		// this is a node error, meaning we still didn't get a good response.
 		// we may choose to wait until there will be a response or timeout happens
 		// if we decide to wait and timeout happens we will take the majority of response messages
@@ -215,13 +316,44 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 		// through the JSON-RPC generic bucket as NODE_METHOD_NOT_SUPPORTED
 		// (zero CU, no retry) — a silent retry-starvation bug.
 		chainFamily := common.GetChainFamilyOrDefault(rp.chainID)
-		// err is the node's reply text, so the transport-only rows stay out of it (MAG-4242).
+		// The reply as the rows see it (common.ErrorRecord, PRD §3.1; MAG-5595): one record per batch
+		// element or GraphQL error, from the same body and status the verdict below is read from. The
+		// spec rows (MAG-5606) match these.
+		response.RelayResult.ErrorRecords = chainlib.RecordsFromReply(nil, apiInterfaceOf(protocolMessage), apiNameOf(protocolMessage), response.RelayResult.StatusCode, response.RelayResult.Reply.Data, checkerMessage)
+		if request, ok := protocolMessage.GetRPCMessage().(graphQLOccurrences); ok {
+			common.ReadGraphQLPathsAsFields(response.RelayResult.ErrorRecords, request.Occurrences())
+		}
+		// The order (PRD §3.2; MAG-5597). The interface's own rows (OwnClassification, MAG-5121) decide
+		// first, as today. Then the prefix, steps 1 to 3, reads the record ahead of every row: a
+		// connection fault in the reply's text is no reply, a 429 is a rate limit whatever the body (no
+		// direct sender files a 429 as a node error, MAG-3030, so this is the verdict those replies get
+		// already). Then the router's rows, with the inputs they read today: err is the node's reply
+		// text, so the transport-only rows stay out of it (MAG-4242); giving them the record instead is
+		// MAG-5248's (JSON-RPC), MAG-5254's (REST) and MAG-5132's (gRPC). The chain's policy (nil here)
+		// arrives with MAG-5606 and MAG-5609.
 		nodeClassified := ownClassification
 		if rowReader, ok := protocolMessage.GetRPCMessage().(chainRowVerdictReader); ok && nodeClassified == nil {
 			nodeClassified = rowReader.ChainRowVerdict(response.RelayResult.Reply.Data)
 		}
 		if nodeClassified == nil {
-			nodeClassified = common.ClassifyError(common.DetectConnectionErrorInReplyText(errorMessage), chainFamily, transport, errorCode, err.Error())
+			replyContext := common.ReplyContext{
+				Method:          apiNameOf(protocolMessage),
+				IsWrite:         isWrite(protocolMessage),
+				Body:            response.RelayResult.Reply.Data,
+				ConnectionError: common.DetectConnectionErrorInReplyText(errorMessage),
+			}
+			if verdict, ok := common.ClassifyPrefix(nil, chainFamily, firstRecord(response.RelayResult, apiInterfaceOf(protocolMessage)), replyContext); ok {
+				nodeClassified = verdict.Classified()
+			} else {
+				nodeClassified = common.ClassifyError(nil, chainFamily, transport, errorCode, err.Error())
+			}
+		}
+		// A write's copy whose reply says the slot is already used may be this very transaction landed
+		// (PRD §5.2, MAG-5593). Read beside the row, not from it: whatever the row says, the copy is
+		// never refused and the write is not sent again (relaypolicy.Decide). The client still gets the
+		// node's reply as it came: a match never by itself makes the router speak (PRD §5.2).
+		if isWrite(protocolMessage) {
+			response.RelayResult.IsSlotAlreadyUsed = common.IsSlotAlreadyUsed(chainFamily, apiInterfaceOf(protocolMessage), errorCode, err.Error())
 		}
 		// ERROR only when the endpoint is to blame. A not-found, a pruned height, a rejected
 		// transaction is the node answering the question it was asked, and on REST those are
@@ -328,7 +460,7 @@ func (rp *ResultsManagerInst) SetResponse(response *RelayResponse, protocolMessa
 		return nil
 	}
 	if response.Err != nil {
-		rp.setErrorResponse(response)
+		rp.setErrorResponse(response, protocolMessage)
 	} else {
 		return rp.setValidResponse(response, protocolMessage)
 	}

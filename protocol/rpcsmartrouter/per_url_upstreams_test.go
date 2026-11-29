@@ -42,7 +42,15 @@ const (
 	upWrongChain = "wrongchain"
 	// pruned ETH1 node that answers another chain's id: fails chain-id and archive
 	upPrunedWrongChain = "prunedwrongchain"
+	// full ETH1 node that serves the debug add-on, but holds the debug check's request
+	// until the caller gives up
+	upDebugHang = "debughang"
+	// full ETH1 node that holds every eth_blockNumber until the caller gives up
+	upHeadHang = "headhang"
 )
+
+// heldMethod is the one method a personality holds until the caller gives up.
+var heldMethod = map[string]string{upDebugHang: "debug_getRawHeader", upHeadHang: "eth_blockNumber"}
 
 const upLatest = 0x1400000
 
@@ -190,6 +198,16 @@ func (u *fakeUpstreams) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			_, _ = w.Write([]byte(`{"error":"too many requests"}`))
 			return
 		}
+	case upDebugHang, upHeadHang:
+		var request map[string]any
+		if json.Unmarshal(raw, &request) == nil && request["method"] == heldMethod[u.personalityOf(r.URL.Path)] {
+			u.record("http", r.URL.Path, raw)
+			select {
+			case <-r.Context().Done():
+			case <-time.After(time.Minute):
+			}
+			return
+		}
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write(u.answer("http", r.URL.Path, raw))
@@ -294,7 +312,8 @@ func liveParser(t *testing.T, chainID string, skipWebsocket bool) chainlib.Chain
 	require.NoError(t, err)
 	parser.SetSkipWebsocketVerification(skipWebsocket)
 	endpoint := routersession.RPCEndpoint{ChainID: chainID, ApiInterface: "jsonrpc"}
-	require.NoError(t, staticspec.Load(t.Context(), parser, []string{"../../specs/"}, endpoint, "", ""))
+	_, err = staticspec.Load(t.Context(), parser, []string{"../../specs/"}, endpoint, "", "")
+	require.NoError(t, err)
 	return parser
 }
 

@@ -96,7 +96,7 @@ func TestTendermintBroadcastRefusal(t *testing.T) {
 			// The envelope rule still comes first.
 			name: "sync, an error object", method: "broadcast_tx_sync",
 			reply:     `{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"Internal error","data":"tx already exists in cache"}}`,
-			wantError: true, wantMessage: "Internal error",
+			wantError: true, wantMessage: "Internal error: tx already exists in cache",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -162,6 +162,7 @@ func TestTronBroadcastRefusal(t *testing.T) {
 		name, specPath, path, reply string
 		wantError                   bool
 		wantMessage                 string
+		servletError                bool
 	}{
 		{name: "accepted", specPath: tx, reply: `{"result":true,"txid":"77dd"}`},
 		{name: "broadcasthex accepted", specPath: hex, reply: `{"result":true,"code":"SUCCESS","message":"","txid":"77dd"}`},
@@ -186,7 +187,12 @@ func TestTronBroadcastRefusal(t *testing.T) {
 		},
 		{name: "a read of the same shape", specPath: "/wallet/getnowblock", reply: `{"code":"OTHER_ERROR","message":"x"}`},
 		{name: "a read on /walletsolidity", specPath: "/walletsolidity/broadcasttransaction", reply: `{"code":"OTHER_ERROR","message":"x"}`},
-		{name: "the servlet's own error", specPath: tx, reply: `{"Error":"class java.lang.NullPointerException : null"}`},
+		{
+			// java-tron's servlet error is a node error since MAG-5449 (checkTronServletError, read on
+			// java-tron's paths), not a refusal: RefusesTransaction stays false.
+			name: "the servlet's own error", specPath: tx, reply: `{"Error":"class java.lang.NullPointerException : null"}`,
+			wantError: true, wantMessage: "class java.lang.NullPointerException : null", servletError: true,
+		},
 		{name: "result true wins", specPath: tx, reply: `{"result":true,"code":"OTHER_ERROR"}`},
 		{name: "code SUCCESS without result true", specPath: hex, reply: `{"code":"SUCCESS","message":"","txid":"77dd"}`},
 		{name: "a code that is not a name", specPath: tx, reply: `{"code":5,"txid":"77dd"}`},
@@ -196,16 +202,16 @@ func TestTronBroadcastRefusal(t *testing.T) {
 			hasError, message := msg.CheckResponseError([]byte(tc.reply), http.StatusOK)
 			require.Equal(t, tc.wantError, hasError)
 			require.Equal(t, tc.wantMessage, message)
-			require.Equal(t, tc.wantError, msg.RefusesTransaction([]byte(tc.reply)))
+			require.Equal(t, tc.wantError && !tc.servletError, msg.RefusesTransaction([]byte(tc.reply)))
 		})
 	}
-	// A Cosmos tx_response error is still the Cosmos rule's, and the sender keeps its old flag.
-	cosmos := RestMessage{SpecPath: "/cosmos/tx/v1beta1/txs"}
+	// The Cosmos REST broadcast is a refusal too (MAG-5451): the code-prefixed message, and flagged.
+	cosmos := RestMessage{SpecPath: "/cosmos/tx/v1beta1/txs", Broadcast: true}
 	refusal := []byte(`{"tx_response":{"code":32,"raw_log":"account sequence mismatch"}}`)
 	hasError, message := cosmos.CheckResponseError(refusal, http.StatusOK)
 	require.True(t, hasError)
-	require.Equal(t, "account sequence mismatch", message)
-	require.False(t, cosmos.RefusesTransaction(refusal))
+	require.Equal(t, "cosmos tx refused: code 32: account sequence mismatch", message)
+	require.True(t, cosmos.RefusesTransaction(refusal))
 }
 
 // Every refusal a reader flags reaches a named verdict on the transport it runs on, whatever the

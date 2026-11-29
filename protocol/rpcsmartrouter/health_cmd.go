@@ -407,7 +407,7 @@ func probeProvider(ctx context.Context, provider healthProvider, opts healthOpti
 	chainParser.SetSkipWebsocketVerification(opts.skipWebsocket)
 
 	rpcEndpoint := routersession.RPCEndpoint{ChainID: provider.chainID, ApiInterface: provider.apiInterface}
-	if err := staticspec.Load(ctx, chainParser, opts.staticSpecPaths, rpcEndpoint, opts.githubToken, opts.gitlabToken); err != nil {
+	if _, err := staticspec.Load(ctx, chainParser, opts.staticSpecPaths, rpcEndpoint, opts.githubToken, opts.gitlabToken); err != nil {
 		return rowsFromError(fmt.Errorf("load spec: %w", err))
 	}
 
@@ -553,7 +553,7 @@ func routerVerdict(v chainlib.NodeURLValidation, providerExcluded error) healthR
 		reasons = append(reasons, "not defined by this spec, ignored: "+strings.Join(v.UnknownServices, ", "))
 	}
 	if len(v.ThrottledServices) > 0 {
-		reasons = append(reasons, "rate-limited, not verified: "+strings.Join(v.ThrottledServices, ", "))
+		reasons = append(reasons, "rate-limited or cut off by the deadline, not verified: "+strings.Join(v.ThrottledServices, ", "))
 	}
 	verdict.Reason = strings.Join(reasons, "; ")
 	return verdict

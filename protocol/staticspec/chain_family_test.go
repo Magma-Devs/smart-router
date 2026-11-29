@@ -33,7 +33,7 @@ func TestStaticSpecLoadGivesANewChainItsParentsFamily(t *testing.T) {
 
 	chainParser, err := chainlib.NewChainParser(spectypes.APIInterfaceJsonRPC)
 	require.NoError(t, err)
-	err = Load(
+	_, err = Load(
 		context.Background(),
 		chainParser,
 		[]string{"../../specs/", dir},

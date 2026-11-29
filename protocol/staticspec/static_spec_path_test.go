@@ -15,7 +15,7 @@ import (
 // false for it), so os.Stat alone decides this — and chainParser is only touched on the success
 // path, so nil is safe here.
 func TestLoad_MisconfiguredPathFailsFast(t *testing.T) {
-	err := Load(
+	_, err := Load(
 		context.Background(),
 		nil,
 		[]string{"/nonexistent/path/mag-1881-does-not-exist"},
@@ -27,7 +27,7 @@ func TestLoad_MisconfiguredPathFailsFast(t *testing.T) {
 }
 
 func TestLoad_NoPathsFailsFast(t *testing.T) {
-	err := Load(
+	_, err := Load(
 		context.Background(),
 		nil,
 		nil,

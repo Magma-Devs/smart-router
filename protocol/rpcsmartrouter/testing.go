@@ -57,7 +57,7 @@ func startTesting(ctx context.Context, rpcEndpoints []*routersession.RPCProvider
 				ChainID:      rpcProviderEndpoint.ChainID,
 				ApiInterface: rpcProviderEndpoint.ApiInterface,
 			}
-			if err := staticspec.Load(
+			if _, err := staticspec.Load(
 				ctx, chainParser, staticSpecPaths, rpcEndpoint,
 				githubToken,
 				gitlabToken,
