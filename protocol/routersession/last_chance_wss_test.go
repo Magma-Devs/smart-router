@@ -38,7 +38,7 @@ func TestLastChance_AWssURLDoesNotHideAProviderFromTheLastChance(t *testing.T) {
 
 	csm.lock.RLock()
 	var candidates []string
-	for _, candidate := range csm.lastChanceCandidatesLocked() {
+	for _, candidate := range csm.lastChanceCandidatesLocked("", nil, nil) {
 		candidates = append(candidates, candidate.PublicAddress)
 	}
 	csm.lock.RUnlock()
