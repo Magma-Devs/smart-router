@@ -93,9 +93,7 @@ func TestSubscriptionErrorFrameIsCountedAsTheSubscriptions(t *testing.T) {
 	require.Equal(t, common.ErrorSourceSubscription, got.source)
 	require.Equal(t, spectypes.APIInterfaceJsonRPC, got.apiInterface)
 	require.Equal(t, "ETH1", got.chainID)
-	want := subscriptionNodeErrorVerdict("ETH1", spectypes.APIInterfaceJsonRPC, "eth_subscribe", false,
-		&rpcclient.JsonError{Code: -32000, Message: "subscription ended by the node"})
-	require.Equal(t, want.Name, got.name, "the verdict the order gives the frame's record")
+	require.Equal(t, "NODE_SERVER_ERROR", got.name, "the verdict the order gives the frame's record: a -32000 server error")
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -104,13 +102,14 @@ func TestSubscriptionErrorFrameIsCountedAsTheSubscriptions(t *testing.T) {
 }
 
 // PRD §5.7: a subscribe the node refuses is counted with source="subscription", once, and the url's
-// health counts the refusal as before (noteSubscribeFailure, unchanged).
+// health counts the refusal as before (noteSubscribeFailure, unchanged): one failure for its url.
 func TestRefusedSubscribeIsCountedAsTheSubscriptions(t *testing.T) {
 	srv := newMockSubscriptionServer()
 	srv.rejectSubscribes.Store(true)
 	t.Cleanup(srv.Close)
+	optimizer := &recordingOptimizer{}
 	manager := NewDirectWSSubscriptionManager(getTestMetricsManager(), "jsonrpc", "ETH1", "jsonrpc",
-		[]*common.NodeUrl{{Url: srv.URL()}}, nil, nil, nil)
+		[]*common.NodeUrl{{Url: srv.URL()}}, nil, optimizer, nil)
 	t.Cleanup(manager.Close)
 	client := dialIngress(t, manager)
 	counted := captureCountedErrors(t)
@@ -125,9 +124,37 @@ func TestRefusedSubscribeIsCountedAsTheSubscriptions(t *testing.T) {
 
 	require.Eventually(t, func() bool { return len(counted()) == 1 }, 2*time.Second, 5*time.Millisecond)
 	got := counted()[0]
-	want := subscriptionNodeErrorVerdict("ETH1", spectypes.APIInterfaceJsonRPC, "eth_subscribe", false,
-		&rpcclient.JsonError{Code: -32601, Message: "the method eth_subscribe does not exist"})
-	require.Equal(t, countedError{name: want.Name, chainID: "ETH1", apiInterface: spectypes.APIInterfaceJsonRPC, source: common.ErrorSourceSubscription}, got)
+	require.Equal(t, countedError{name: "NODE_METHOD_NOT_FOUND", chainID: "ETH1", apiInterface: spectypes.APIInterfaceJsonRPC, source: common.ErrorSourceSubscription}, got)
+	require.Equal(t, []string{srv.URL()}, optimizer.snapshotFailures(), "the url's health counts the refusal once, as before")
+}
+
+// PRD §5.7: the restore's re-subscribe is a subscribe too. When the node drops the socket and then
+// refuses the re-subscribe, the refusal is counted with source="subscription", once, and the
+// subscription is cleaned up as before.
+func TestRefusedRestoreIsCountedAsTheSubscriptions(t *testing.T) {
+	srv := newMockSubscriptionServer()
+	srv.messageInterval = time.Hour
+	t.Cleanup(srv.Close)
+	manager := NewDirectWSSubscriptionManager(getTestMetricsManager(), "jsonrpc", "ETH1", "jsonrpc",
+		[]*common.NodeUrl{{Url: srv.URL()}}, nil, nil, nil)
+	t.Cleanup(manager.Close)
+	h := &releaseHarness{t: t, srv: srv, manager: manager}
+	client := dialIngress(t, manager)
+	counted := captureCountedErrors(t)
+
+	subscribeOverSocket(t, client, 1, "newHeads")
+	require.Equal(t, 1, h.activeSubscriptionCount())
+	require.Empty(t, counted(), "a subscribe the node acknowledged counts nothing")
+
+	srv.rejectSubscribes.Store(true)
+	srv.dropConnections()
+	require.Eventually(t, func() bool { return h.upstreamCalls("eth_subscribe") >= 2 }, 15*time.Second, 10*time.Millisecond,
+		"the router re-subscribed after the drop")
+	require.Eventually(t, func() bool { return h.activeSubscriptionCount() == 0 }, 15*time.Second, 10*time.Millisecond,
+		"the refused restore cleans the subscription up")
+
+	require.Eventually(t, func() bool { return len(counted()) == 1 }, 2*time.Second, 5*time.Millisecond)
+	require.Equal(t, []countedError{{name: "NODE_METHOD_NOT_FOUND", chainID: "ETH1", apiInterface: spectypes.APIInterfaceJsonRPC, source: common.ErrorSourceSubscription}}, counted())
 }
 
 // The relay_end of an error frame: no request is in flight, so it names no GUID; the provider that
@@ -136,6 +163,7 @@ func TestRelayEnd_SubscriptionErrorFrame(t *testing.T) {
 	server := newRelayEndServer(t, "ETH1", spectypes.APIInterfaceJsonRPC, ethJsonRPCParser(t))
 	nodeErr := &rpcclient.JsonError{Code: -32000, Message: "subscription ended by the node"}
 	routerError := subscriptionNodeErrorVerdict("ETH1", spectypes.APIInterfaceJsonRPC, "eth_subscribe", false, nodeErr)
+	require.Equal(t, "NODE_SERVER_ERROR", routerError.Name)
 
 	end := server.buildSubscriptionErrorFrameRelayEnd("eth_subscribe", "node-ws", nodeErr, routerError)
 	require.Empty(t, end.guid)
@@ -242,23 +270,34 @@ func TestTendermintSubscriptionErrorFrameIsCountedAsTheSubscriptions(t *testing.
 	_, stillOpen := manager.activeSubscriptions[hp]
 	manager.lock.RUnlock()
 	require.False(t, stillOpen, "the node ended it: cleaned up, not restored")
-	want := subscriptionNodeErrorVerdict("COSMOSHUB", spectypes.APIInterfaceTendermintRPC, "subscribe", false, nodeErr)
-	require.Equal(t, []countedError{{name: want.Name, chainID: "COSMOSHUB", apiInterface: spectypes.APIInterfaceTendermintRPC, source: common.ErrorSourceSubscription}}, counted())
-	require.Equal(t, []reportedFrame{{method: "subscribe", nodeCode: -32000, errorName: want.Name}}, reported)
+	require.Equal(t, []countedError{{name: "NODE_SERVER_ERROR", chainID: "COSMOSHUB", apiInterface: spectypes.APIInterfaceTendermintRPC, source: common.ErrorSourceSubscription}}, counted())
+	require.Equal(t, []reportedFrame{{method: "subscribe", nodeCode: -32000, errorName: "NODE_SERVER_ERROR"}}, reported)
 }
 
-// A subscribe a CometBFT node refuses with a JSON-RPC error is counted under tendermintrpc; one the
-// transport failed is the connection's and is not counted (PRD §5.7).
+// A subscribe a CometBFT node refuses with a JSON-RPC error is counted under tendermintrpc, through
+// StartSubscription as a client's subscribe reaches it (PRD §5.7).
 func TestTendermintRefusedSubscribeIsCountedAsTheSubscriptions(t *testing.T) {
+	node := newCometBFTWSNode(t)
+	node.refuse(-32603, "max_subscriptions_per_client 5 reached")
+	manager := NewDirectWSSubscriptionManager(getTestMetricsManager(), "tendermintrpc", "COSMOSHUB", "tendermintrpc",
+		[]*common.NodeUrl{{Url: node.url()}}, nil, nil, nil)
+	t.Cleanup(manager.Close)
+	counted := captureCountedErrors(t)
+
+	_, _, err := manager.StartSubscription(t.Context(), tendermintSubscribe("tm.event='NewBlock'"), "dapp", "1.1.1.1", "client-a", nil)
+	require.ErrorContains(t, err, "max_subscriptions_per_client", "the client is refused with the node's error")
+
+	require.Equal(t, []countedError{{name: "NODE_INTERNAL_ERROR", chainID: "COSMOSHUB", apiInterface: spectypes.APIInterfaceTendermintRPC, source: common.ErrorSourceSubscription}}, counted())
+}
+
+// A subscribe the transport failed is the connection's (PRD §5.7): countRefusedSubscribe counts only
+// a node's JSON-RPC error.
+func TestSubscribeTransportFailureIsNotCounted(t *testing.T) {
 	manager := NewDirectWSSubscriptionManager(getTestMetricsManager(), "tendermintrpc", "COSMOSHUB", "tendermintrpc",
 		[]*common.NodeUrl{{Url: "wss://cometbft.example/websocket"}}, nil, nil, nil)
 	t.Cleanup(manager.Close)
 	counted := captureCountedErrors(t)
 
-	refusal := &rpcclient.JsonError{Code: -32603, Message: "max_subscriptions_per_client 5 reached"}
-	manager.countRefusedSubscribe("subscribe", false, fmt.Errorf("upstream rejected subscribe: %w", refusal))
 	manager.countRefusedSubscribe("subscribe", false, fmt.Errorf("upstream subscribe failed: %w", errors.New("websocket: close 1006 (abnormal closure)")))
-
-	want := subscriptionNodeErrorVerdict("COSMOSHUB", spectypes.APIInterfaceTendermintRPC, "subscribe", false, refusal)
-	require.Equal(t, []countedError{{name: want.Name, chainID: "COSMOSHUB", apiInterface: spectypes.APIInterfaceTendermintRPC, source: common.ErrorSourceSubscription}}, counted())
+	require.Empty(t, counted())
 }
