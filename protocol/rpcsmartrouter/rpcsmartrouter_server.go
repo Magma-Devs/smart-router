@@ -7779,7 +7779,7 @@ func redactNodeReply(reply *pairingtypes.RelayReply) {
 // message, whose strings are framed by their lengths, so rewriting one breaks the message and the
 // client cannot read the refusal at all. A failed gRPC status's reply is the router's JSON, which
 // is. The exemption is keyed on the refusal, not on "the body is not JSON", so a node error that
-// carries a node's own bytes any other way is redacted rather than let through (MAG-5698).
+// carries a node's own bytes any other way is redacted rather than let through.
 func isRefusedGRPCBroadcast(connection routersession.DirectRPCConnection, chainMessage chainlib.ChainMessage, result *common.RelayResult) bool {
 	if connection == nil || connection.GetProtocol() != routersession.DirectRPCProtocolGRPC || result.StatusCode != http.StatusOK {
 		return false

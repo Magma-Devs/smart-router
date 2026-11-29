@@ -1214,7 +1214,7 @@ func (o nodeUrlOutcome) report(index int, admission ProviderAdmission) NodeURLVa
 // reportText is an error's text as a health row carries it: redacted, as a log line is
 // (utils.RedactSecrets). `smartrouter health` prints the report, and an error a debug-level log
 // line returned when debug was off is the error as it was built, with whatever the node or the
-// transport said in it (MAG-5698).
+// transport said in it.
 func reportText(err error) string {
 	return utils.RedactSecrets(err.Error())
 }
@@ -2364,7 +2364,7 @@ func RateLimitedErrorBody(chainID string, code int, message string) error {
 // which hid what the node said: a node that refuses a verification's method read as a router
 // that cannot parse the chain's replies (MAG-5002).
 //
-// The node's message is redacted here, as a logged one is (MAG-5698): the head and block-hash
+// The node's message is redacted here, as a logged one is: the head and block-hash
 // reads return this error through FormatDebugErr, which hands an error back as it is when debug
 // is off, and `smartrouter health` prints what they return.
 func grpcNodeErrorReply(reply *RelayReplyWrapper, chainMessage ChainMessageForSend) error {

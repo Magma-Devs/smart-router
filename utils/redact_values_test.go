@@ -141,7 +141,7 @@ func TestRedactSecretsBytes_LeavesACleanBodyAlone(t *testing.T) {
 	require.Same(t, &body[0], &out[0], "the same slice, not a copy")
 }
 
-// MAG-5698: Tendermint RPC takes a string parameter JSON-quoted, and clients send the quotes raw.
+// Tendermint RPC takes a string parameter JSON-quoted, and clients send the quotes raw.
 // The url pass ended at the opening quote, and the query past the closing one stood. The key is not
 // registered: the url pass alone must take it, as it must for a value the router never knew.
 func TestRedactSecrets_AQuotedQueryValueDoesNotEndTheURL(t *testing.T) {

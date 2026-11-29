@@ -149,7 +149,7 @@ func (*grpcFakeConn) GetProtocol() routersession.DirectRPCProtocol {
 
 // The one node error reply the redaction leaves alone is a Cosmos BroadcastTx refusing the
 // transaction under gRPC OK (MAG-5323), read by the method and the status its sender read it by.
-// Every other gRPC node error is redacted, whatever its body looks like (MAG-5698).
+// Every other gRPC node error is redacted, whatever its body looks like.
 func TestIsRefusedGRPCBroadcast(t *testing.T) {
 	grpcRequest := func(path string) chainlib.ChainMessage {
 		return &mockChainMessage{rpcMessage: &rpcInterfaceMessages.GrpcMessage{Path: path}}

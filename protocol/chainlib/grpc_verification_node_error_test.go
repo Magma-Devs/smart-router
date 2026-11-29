@@ -126,7 +126,7 @@ func TestGrpcNodeErrorReply(t *testing.T) {
 			body:       []byte{0x08, 0x2a},
 		},
 		{
-			// The message is written as a log line writes it (MAG-5698), and to the url pass a
+			// The message is written as a log line writes it, and to the url pass a
 			// gRPC method path is a scheme-less url with a path: the method's name is withheld, as
 			// it is in the log line and in the verification row of `smartrouter health` already.
 			name:        "a node error",
@@ -136,7 +136,7 @@ func TestGrpcNodeErrorReply(t *testing.T) {
 			wantErrText: "gRPC status Unknown: Method /routertest.v1.BlockService/[redacted] is not allowed",
 		},
 		{
-			// MAG-5698: the message is the node's own text, redacted here as a logged one is.
+			// The message is the node's own text, redacted here as a logged one is.
 			name:        "a node error naming a registered value writes it as [redacted]",
 			rpcMessage:  grpcMessage,
 			statusCode:  int(codes.PermissionDenied),

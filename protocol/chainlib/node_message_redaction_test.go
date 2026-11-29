@@ -30,7 +30,7 @@ func (s keyEchoingBlockService) GetLatestBlock(context.Context, *dynamicpb.Messa
 	return nil, status.Error(codes.PermissionDenied, "invalid api key "+s.key)
 }
 
-// MAG-5698: the head read returns the node's error through a debug-level log line, which hands an
+// The head read returns the node's error through a debug-level log line, which hands an
 // error back as it was built when debug is off, and `smartrouter health` prints what it returns.
 // At info, the router's default, the head read's error and the health row it becomes name a
 // registered value as [redacted].
@@ -81,7 +81,7 @@ func TestGrpcHeadRead_AtInfoTheNodesMessageNamesTheKeyAsRedacted(t *testing.T) {
 	})
 }
 
-// MAG-5698: every text in a health row is redacted, as a log line is. An error a debug-level log
+// Every text in a health row is redacted, as a log line is. An error a debug-level log
 // line returned when debug was off is the error as it was built: a transport error names the url
 // it was sent to, and a node's error names what the node said.
 func TestReport_EveryTextIsRedacted(t *testing.T) {
@@ -125,7 +125,7 @@ func (m notAnAnswerMessage) CheckResponseError([]byte, int) (bool, string) {
 	return true, m.message
 }
 
-// MAG-5698: NotAnAnswerReplyError's message is the node's own text, on the same way out as
+// NotAnAnswerReplyError's message is the node's own text, on the same way out as
 // grpcNodeErrorReply's.
 func TestNotAnAnswerReplyError_NamesARegisteredValueAsRedacted(t *testing.T) {
 	const key = "MAG5698NotAnAnswerKey0123456789"
