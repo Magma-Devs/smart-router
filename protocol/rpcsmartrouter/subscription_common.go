@@ -543,9 +543,13 @@ func (se *subscriptionEndpoints) selectFromTiers(ctx context.Context, primary, b
 // all see only what is left.
 //
 // The walk has no time budget of its own. A node that refuses or closes the connection costs an
-// attempt one connection try on both transports (on gRPC, withDialGivingUpOnFailure). An endpoint
-// that drops packets costs the pool's dial timeout (30 s) per attempt, up to four of them at the
-// default limit, and a WebSocket client's connection reads nothing else meanwhile, since the
+// attempt one connection try while another endpoint is left to try (on gRPC,
+// withDialGivingUpOnFailure); the last attempt waits for the node as a restore does, so a node that
+// comes back within the connect timeout still takes the subscription. An endpoint that drops
+// packets costs the pool's dial timeout (30 s) per attempt. On WebSocket, a node that accepts the
+// connection and never answers the subscribe holds the attempt until the connection's liveness
+// check ends it: about 90 s when the node stops answering pings too, with no bound while it keeps
+// answering them. A WebSocket client's connection reads nothing else meanwhile, since the
 // subscribe runs on its read loop. ctx ends a walk mid-way only where the client's context ends
 // while the client is still subscribing: a gRPC stream's does, a WebSocket connection's ends only
 // after its read loop has returned.
@@ -554,11 +558,22 @@ func (se *subscriptionEndpoints) selectFromTiers(ctx context.Context, primary, b
 // a healthy primary or backup went untried, until re-verification demoted the dead endpoint
 // about two epochs later, long after HTTP relays had failed over (MAG-4730). subscribe records
 // each failure against its own endpoint, as it did when it was the only attempt.
-func (se *subscriptionEndpoints) subscribeWithFailover(ctx context.Context, clientKey string, endpoint *common.NodeUrl, isWrite bool, subscribe func(*common.NodeUrl) error) (*common.NodeUrl, error) {
+//
+// subscribe gets each attempt's context: ctx, marked so that a gRPC dial gives up on its first
+// failed connection attempt while another endpoint is left to try (withDialGivingUpOnFailure).
+func (se *subscriptionEndpoints) subscribeWithFailover(ctx context.Context, clientKey string, endpoint *common.NodeUrl, isWrite bool, subscribe func(attemptCtx context.Context, endpoint *common.NodeUrl) error) (*common.NodeUrl, error) {
 	retries := se.retryLimit()
 	tried := make(map[string]struct{}, retries+1)
 	for attempt := 0; ; attempt++ {
-		err := subscribe(endpoint)
+		tried[endpoint.Url] = struct{}{}
+		// A node that refuses the connection gives way to the next endpoint at once. The last
+		// attempt, the only one when no other endpoint is left or the limit allows no retry, waits
+		// for the node instead, as a subscribe with one attempt always did.
+		attemptCtx := ctx
+		if attempt < retries && se.untriedEndpointLeft(tried) {
+			attemptCtx = withDialGivingUpOnFailure(ctx)
+		}
+		err := subscribe(attemptCtx, endpoint)
 		if err == nil {
 			return endpoint, nil
 		}
@@ -589,7 +604,6 @@ func (se *subscriptionEndpoints) subscribeWithFailover(ctx context.Context, clie
 		if attempt >= retries {
 			return nil, err
 		}
-		tried[endpoint.Url] = struct{}{}
 		next, selectErr := se.selectUntriedEndpoint(ctx, clientKey, tried)
 		if selectErr != nil {
 			// Every endpoint failed. The client gets the last one's error, which is also the
@@ -605,6 +619,12 @@ func (se *subscriptionEndpoints) subscribeWithFailover(ctx context.Context, clie
 		)
 		endpoint = next
 	}
+}
+
+// untriedEndpointLeft reports whether an endpoint not in tried is left for selectUntriedEndpoint to
+// pick, in rotation or not.
+func (se *subscriptionEndpoints) untriedEndpointLeft(tried map[string]struct{}) bool {
+	return len(se.endpointsSnapshot().without(tried).byURL) > 0
 }
 
 // retryLimit is the number of retries a new subscription gets after its first attempt fails.
@@ -660,14 +680,15 @@ func (se *subscriptionEndpoints) nodeAnswerVerdict(err error) (common.NodeErrorC
 //     stops retrying on (invalid params).
 //
 // Anything else may succeed on another endpoint: a dial, handshake or transport failure, a
-// timeout, an answer the registry rates retryable (a rate limit, an unavailable node, a method
+// timeout, a rate limit (whatever the registry says of its retry, such as EVM's -32005, which is
+// this endpoint's limit), an answer the registry rates retryable (an unavailable node, a method
 // this node does not offer), or one it does not know.
 func (se *subscriptionEndpoints) everyEndpointWouldRefuse(err error) bool {
 	if requestFault(err) {
 		return true
 	}
 	verdict, answered := se.nodeAnswerVerdict(err)
-	return answered && verdict.IsNonRetryable
+	return answered && verdict.IsNonRetryable && !verdict.IsRateLimited
 }
 
 // requestFault reports whether err, a failed gRPC subscribe attempt, is the request's own fault:
@@ -684,8 +705,12 @@ func requestFault(err error) bool {
 // endpointFailed reports whether err, a failed subscribe attempt, is the endpoint's own failure:
 // no answer came back (a dial, handshake or transport failure, a timeout), or the node answered
 // and the registry puts the endpoint at fault. An answer that is not its fault (a rate limit,
-// data it does not hold, one the registry does not know) may come from every endpoint alike.
+// data it does not hold, one the registry does not know) may come from every endpoint alike. A
+// WebSocket upgrade answered with 429 is a rate limit too, though no JSON-RPC answer came back.
 func (se *subscriptionEndpoints) endpointFailed(err error) bool {
+	if errors.Is(err, common.StatusCodeError429) {
+		return false
+	}
 	verdict, answered := se.nodeAnswerVerdict(err)
 	return !answered || verdict.IsNodeAtFault
 }

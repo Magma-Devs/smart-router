@@ -13,6 +13,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/connectivity"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 func TestNewUpstreamGRPCPool(t *testing.T) {
@@ -613,12 +615,12 @@ func (l *comingBackListener) Accept() (net.Conn, error) {
 	}
 }
 
-func startComingBackNode(t *testing.T) (*comingBackListener, *common.NodeUrl) {
+func startComingBackNode(t *testing.T, options ...grpc.ServerOption) (*comingBackListener, *common.NodeUrl) {
 	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	node := &comingBackListener{Listener: listener}
-	server := grpc.NewServer()
+	server := grpc.NewServer(options...)
 	go func() { _ = server.Serve(node) }()
 	t.Cleanup(server.Stop)
 	return node, &common.NodeUrl{Url: "grpc://" + listener.Addr().String(), GrpcConfig: common.GrpcConfig{AllowInsecure: true}}
@@ -665,12 +667,64 @@ func TestConnectAttemptFailure_NamesTheFailureWithoutTheNodesText(t *testing.T) 
 		{`connection error: desc = "transport: Error while dialing: dial tcp 10.0.0.7:9090: connect: network is unreachable"`, common.RouterErrorNetworkUnreachable},
 		{`connection error: desc = "transport: Error while dialing: dial tcp: lookup node.example on 10.0.0.53:53: no such host"`, common.RouterErrorDNSFailure},
 		{`connection error: desc = "error reading server preface: EOF"`, common.RouterErrorConnectionClosed},
+		// No row names these: still a connection fault, as an undelivered gRPC call is.
+		{`connection error: desc = "transport: authentication handshake failed: tls: failed to verify certificate: x509: certificate signed by unknown authority"`, common.RouterErrorProviderUnavailable},
+		{`connection error: desc = "transport: Error while dialing: dial tcp: lookup tcp/9090/sub-key: unknown port"`, common.RouterErrorProviderUnavailable},
 	} {
 		err := connectAttemptFailure(tc.reason)
 		require.Equal(t, tc.want, common.DetectConnectionError(err), "%s -> %v", tc.reason, err)
 		require.NotContains(t, err.Error(), "10.0.0", "%v", err)
 		require.NotContains(t, err.Error(), "node.example", "%v", err)
+		require.NotContains(t, err.Error(), "sub-key", "%v", err)
+		require.NotContains(t, err.Error(), "x509", "%v", err)
 	}
-	require.EqualError(t, connectAttemptFailure(`connection error: desc = "transport: Error while dialing: dial tcp: lookup tcp/9090/sub-key: unknown port"`),
-		"the connection attempt failed", "a reason no row names keeps none of its words")
+}
+
+// The probe that reads why a connection attempt failed never reaches a node (MAG-4730). On a channel
+// that is up, its credentials refuse before anything is written, so the node sees no call; on a
+// channel in TRANSIENT_FAILURE it fails at once with the attempt's reason.
+func TestTransientFailureReason_NeverSendsTheProbe(t *testing.T) {
+	t.Run("a channel that is up", func(t *testing.T) {
+		var calls atomic.Int32
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		server := grpc.NewServer(grpc.UnknownServiceHandler(func(any, grpc.ServerStream) error {
+			calls.Add(1)
+			return nil
+		}))
+		go func() { _ = server.Serve(listener) }()
+		t.Cleanup(server.Stop)
+		conn, err := NewUpstreamGRPCStreamConnection(context.Background(), &common.NodeUrl{Url: "grpc://" + listener.Addr().String(), GrpcConfig: common.GrpcConfig{AllowInsecure: true}}, 5*time.Second, grpcChannelLiveness{}, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = conn.Close() })
+
+		_, failed := transientFailureReason(context.Background(), conn.GetConn())
+		require.False(t, failed, "the channel is up")
+		// Control: a call without the probe's credentials reaches the node.
+		stream, err := conn.GetConn().NewStream(context.Background(), &grpc.StreamDesc{ServerStreams: true}, "/grpc.health.v1.Health/Check")
+		require.NoError(t, err)
+		require.NoError(t, stream.CloseSend())
+		require.Eventually(t, func() bool { return calls.Load() >= 1 }, 5*time.Second, 10*time.Millisecond, "the node counts the calls it gets")
+		require.Never(t, func() bool { return calls.Load() > 1 }, 200*time.Millisecond, 10*time.Millisecond, "the probe, sent first, never reached the node")
+	})
+
+	t.Run("a channel whose connection attempt failed", func(t *testing.T) {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		addr := listener.Addr().String()
+		require.NoError(t, listener.Close())
+		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = conn.Close() })
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		conn.Connect()
+		for state := conn.GetState(); state != connectivity.TransientFailure; state = conn.GetState() {
+			require.True(t, conn.WaitForStateChange(ctx, state), "the attempt fails")
+		}
+
+		reason, failed := transientFailureReason(ctx, conn)
+		require.True(t, failed)
+		require.Contains(t, reason, "connection refused")
+	})
 }

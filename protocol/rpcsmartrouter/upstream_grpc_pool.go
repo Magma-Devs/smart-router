@@ -16,6 +16,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	"github.com/magma-Devs/smart-router/utils"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/status"
@@ -315,10 +316,10 @@ type dialGivesUpOnFailureKey struct{}
 
 // withDialGivingUpOnFailure returns ctx marked so that a gRPC channel dialed under it gives up as
 // soon as the channel reports TRANSIENT_FAILURE: the node refused or closed the connection, the TLS
-// handshake failed, or the name did not resolve. A new subscription's walk dials this way, so a node
-// that refuses costs it one connection attempt instead of the whole connect timeout, and the walk
-// reaches the next endpoint within the client's deadline, as an HTTP relay's dial fails at once on a
-// refused connection.
+// handshake failed, or the name did not resolve. A new subscription's walk dials this way while
+// another endpoint is left to try (subscribeWithFailover), so a node that refuses costs it one
+// connection attempt instead of the whole connect timeout, and the walk reaches the next endpoint
+// within the client's deadline, as an HTTP relay's dial fails at once on a refused connection.
 //
 // Every other dial waits for READY until its timeout, as a blocking dial does, and grpc-go retries
 // the connection meanwhile. A restore dials once and gives the subscription up when that dial fails
@@ -334,18 +335,32 @@ func dialGivesUpOnFailure(ctx context.Context) bool {
 
 // transientFailureReason returns why conn's last connection attempt failed, as grpc-go words it,
 // and false when conn connected meanwhile. A channel in TRANSIENT_FAILURE fails a call at once,
-// without the network, with that reason. grpc-go waits its reconnect backoff (about a second)
-// before it tries again, so the call cannot reach the node; if it ever did, the channel is up and
-// the call is cancelled unsent.
+// without the network, with UNAVAILABLE and that reason. The call never reaches a node: it carries
+// probeCredentials, which grpc-go asks for the call's metadata after it picks a connection and
+// before it writes anything, and which refuse. So on a channel that connected meanwhile the call
+// fails on the router's side, with another code.
 func transientFailureReason(ctx context.Context, conn *grpc.ClientConn) (reason string, failed bool) {
 	probeCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	_, err := conn.NewStream(probeCtx, &grpc.StreamDesc{}, "/grpc.health.v1.Health/Check")
-	if err == nil {
+	_, err := conn.NewStream(probeCtx, &grpc.StreamDesc{}, "/grpc.health.v1.Health/Check", grpc.PerRPCCredentials(probeCredentials{}))
+	if status.Code(err) != codes.Unavailable {
 		return "", false
 	}
 	return status.Convert(err).Message(), true
 }
+
+// errProbeNotSent is what probeCredentials refuse a call with.
+var errProbeNotSent = errors.New("the connection probe is never sent")
+
+// probeCredentials are per-call credentials that refuse to give a call metadata, so a call that
+// carries them fails before anything is written to its connection (transientFailureReason).
+type probeCredentials struct{}
+
+func (probeCredentials) GetRequestMetadata(context.Context, ...string) (map[string]string, error) {
+	return nil, errProbeNotSent
+}
+
+func (probeCredentials) RequireTransportSecurity() bool { return false }
 
 // connectAttemptFailures name a failed connection attempt by the words grpc-go's reason holds, in
 // the router's own words, which the connection classifier reads (common.DetectConnectionError). The
@@ -368,18 +383,24 @@ var connectAttemptFailures = []struct {
 // reason itself is not kept: it names the address dialed, and with it whatever of the node's URL
 // reached the dial target, which the node-address redaction cannot know to remove. A reason no row
 // names is "the connection attempt failed".
+//
+// The error is a call never delivered to the node (common.GRPCCallUndeliveredError): the
+// classifier reads a row's words first, and a reason no row names, such as a failed TLS handshake,
+// is still a connection fault rather than nobody's.
 func connectAttemptFailure(reason string) error {
 	lowered := strings.ToLower(reason)
+	failure := errors.New("the connection attempt failed")
 	for _, row := range connectAttemptFailures {
 		matched := true
 		for _, word := range row.words {
 			matched = matched && strings.Contains(lowered, word)
 		}
 		if matched {
-			return fmt.Errorf("the connection attempt failed: %s", row.reason)
+			failure = fmt.Errorf("the connection attempt failed: %s", row.reason)
+			break
 		}
 	}
-	return errors.New("the connection attempt failed")
+	return &common.GRPCCallUndeliveredError{Err: failure}
 }
 
 // GetConn returns the underlying grpc.ClientConn for stream operations

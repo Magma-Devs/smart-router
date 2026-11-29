@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -261,6 +263,12 @@ func TestWSSubscribe_FailsOverOnlyPastRefusalsAnotherEndpointCouldServe(t *testi
 			refusal: rpcclient.JsonError{Code: 429, Message: "Too Many Requests"},
 		},
 		{
+			// The registry rates EVM's -32005 non-retryable, but it is a rate limit: this endpoint's
+			// limit, which another endpoint does not share.
+			name:    "a rate limit as -32005: another endpoint is not limited",
+			refusal: rpcclient.JsonError{Code: -32005, Message: "Limit exceeded"},
+		},
+		{
 			// CometBFT answers -32603 "Internal error" and puts the reason in data. Read from the
 			// message alone, the refusal was the node's internal error, and the walk asked every
 			// node and charged each.
@@ -273,7 +281,7 @@ func TestWSSubscribe_FailsOverOnlyPastRefusalsAnotherEndpointCouldServe(t *testi
 		t.Run(sc.name, func(t *testing.T) {
 			text := common.JSONRPCErrorText(sc.refusal.Code, sc.refusal.Message, sc.refusal.Data)
 			verdict := common.ClassifyNodeErrorForRetry(common.GetChainFamilyOrDefault(wsFailoverChainID), common.TransportJsonRPC, sc.refusal.Code, text)
-			require.Equal(t, sc.endsFailover, verdict.IsNonRetryable, "precondition: the registry's verdict on the answer as a relay reads it, the one an HTTP relay stops on")
+			require.Equal(t, sc.endsFailover, verdict.IsNonRetryable && !verdict.IsRateLimited, "precondition: the registry's verdict on the answer as a relay reads it, the one an HTTP relay stops on, a rate limit aside")
 
 			optimizer := &chargingOptimizer{charged: map[string]int{}}
 			manager, nodes := newWSFailoverManager(t, optimizer)
@@ -329,6 +337,7 @@ func TestEveryEndpointWouldRefuse_ReadsTheErrorRegistry(t *testing.T) {
 		{"JSON-RPC invalid request", jsonRPCAnswer(-32600, "invalid request"), true},
 		{"JSON-RPC method this node does not offer", jsonRPCAnswer(-32601, "the method eth_subscribe does not exist/is not available"), false},
 		{"JSON-RPC rate limit", jsonRPCAnswer(429, "Too Many Requests"), false},
+		{"EVM rate limit as -32005, which the registry rates non-retryable", jsonRPCAnswer(-32005, "Limit exceeded"), false},
 		{"JSON-RPC answer the registry does not know", jsonRPCAnswer(-31999, "the node says something new"), false},
 		{"CometBFT internal error whose data is a query that does not parse", jsonRPCAnswerWithData(-32603, "Internal error", "failed to parse query: offset 3: unexpected operator ="), true},
 		{"CometBFT internal error whose data is a query too long", jsonRPCAnswerWithData(-32603, "Internal error", "maximum query length exceeded"), true},
@@ -601,6 +610,7 @@ func TestSubscribeWithFailover_DropsTheAffinityToAnEndpointThatFailed(t *testing
 		require.False(t, verdict.IsNonRetryable || verdict.IsNodeAtFault, "precondition: %v is retryable and not the endpoint's fault", answer)
 	}
 	dropped := fmt.Errorf("failed to create upstream subscription: %w", errors.New("websocket: close 1006 (abnormal closure): unexpected EOF"))
+	upgradeRateLimited := fmt.Errorf("failed to get WebSocket connection: %w", &common.RateLimitedError{})
 	for _, tc := range []struct {
 		name      string
 		sticky    string
@@ -615,6 +625,7 @@ func TestSubscribeWithFailover_DropsTheAffinityToAnEndpointThatFailed(t *testing
 		{name: "a write that stops on a dropped connection drops it", sticky: "wss://primary-1", failure: dropped, write: true, retries: 3},
 		{name: "a refusal every node would give keeps it", sticky: "wss://primary-1", failure: invalidParams, wantKept: true},
 		{name: "a rate limit, not the endpoint's fault, keeps it", sticky: "wss://primary-1", failure: rateLimited, wantKept: true},
+		{name: "a 429 on the WebSocket upgrade keeps it", sticky: "wss://primary-1", failure: upgradeRateLimited, wantKept: true},
 		{name: "an answer the registry does not know keeps it", sticky: "wss://primary-1", failure: unknownAnswer, wantKept: true},
 		{
 			name: "a client that left keeps it", sticky: "wss://primary-1", failure: refused, wantKept: true,
@@ -637,7 +648,7 @@ func TestSubscribeWithFailover_DropsTheAffinityToAnEndpointThatFailed(t *testing
 			}
 
 			asked := 0
-			_, err := endpoints.subscribeWithFailover(ctx, client, primary[0], tc.write, func(*common.NodeUrl) error {
+			_, err := endpoints.subscribeWithFailover(ctx, client, primary[0], tc.write, func(_ context.Context, _ *common.NodeUrl) error {
 				asked++
 				return tc.failure
 			})
@@ -687,7 +698,7 @@ func TestSubscribeWithFailover_StopsAtTheRelayRetryLimit(t *testing.T) {
 			first, err := endpoints.selectEndpoint(context.Background(), "client-1")
 			require.NoError(t, err)
 			var asked []string
-			ep, err := endpoints.subscribeWithFailover(context.Background(), "client-1", first, false, func(endpoint *common.NodeUrl) error {
+			ep, err := endpoints.subscribeWithFailover(context.Background(), "client-1", first, false, func(_ context.Context, endpoint *common.NodeUrl) error {
 				asked = append(asked, endpoint.Url)
 				return fmt.Errorf("failed to get WebSocket connection: %w on %s", errors.New("websocket: bad handshake (HTTP status 503 Service Unavailable)"), endpoint.Url)
 			})
@@ -913,7 +924,7 @@ func TestSubscribeWithFailover_EndsWhenTheClientLeavesMidWalk(t *testing.T) {
 	defer leave()
 
 	var asked []string
-	_, err := endpoints.subscribeWithFailover(ctx, "client-1", primary[0], false, func(endpoint *common.NodeUrl) error {
+	_, err := endpoints.subscribeWithFailover(ctx, "client-1", primary[0], false, func(_ context.Context, endpoint *common.NodeUrl) error {
 		asked = append(asked, endpoint.Url)
 		leave() // the client goes away while this attempt is out
 		return errors.New("websocket: bad handshake (HTTP status 503 Service Unavailable)")
@@ -1032,7 +1043,7 @@ func TestSubscribeWithFailover_TheWarningForAnEarlierAttemptCarriesTheGUID(t *te
 	endpoints := newSubscriptionEndpoints("test", "no endpoints", wsFailoverChainID, primary, nil, nil)
 	ctx := utils.WithUniqueIdentifier(context.Background(), 424242)
 
-	_, err := endpoints.subscribeWithFailover(ctx, "client-1", primary[0], false, func(endpoint *common.NodeUrl) error {
+	_, err := endpoints.subscribeWithFailover(ctx, "client-1", primary[0], false, func(_ context.Context, endpoint *common.NodeUrl) error {
 		if endpoint.Url == primary[0].Url {
 			return fmt.Errorf("failed to get WebSocket connection: %w", errors.New("websocket: bad handshake (HTTP status 503 Service Unavailable)"))
 		}
@@ -1059,12 +1070,7 @@ func TestGRPCSubscribe_ARefusingNodeCostsOneConnectionAttempt(t *testing.T) {
 	config := DefaultGRPCStreamingConfig()
 	require.Equal(t, 30*time.Second, config.ConnectionTimeout, "premise: the production connect timeout")
 	closing, backup := startRefusingGRPCEndpoint(t), startRestoreUpstream(t)
-	manager, endpoints := newUnseededGRPCFailoverManagerWithConfig(t, []string{"127.0.0.1:" + closedPort(t), closing.addr}, []string{backup.addr}, config)
-	for _, endpoint := range endpoints {
-		pool, err := manager.getOrCreatePool(endpoint)
-		require.NoError(t, err)
-		pool.descriptors.cache.Store("grpc.reflection.v1.ServerReflection.ServerReflectionInfo", streamingMethodDescriptor(t))
-	}
+	manager := newGRPCFailoverManagerWithConfig(t, []string{"127.0.0.1:" + closedPort(t), closing.addr}, []string{backup.addr}, config)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	start := time.Now()
@@ -1074,4 +1080,104 @@ func TestGRPCSubscribe_ARefusingNodeCostsOneConnectionAttempt(t *testing.T) {
 	require.Less(t, time.Since(start), 2*time.Second, "each refusing primary cost one attempt")
 	require.Equal(t, int32(1), closing.dials.Load(), "the closing primary is dialed once")
 	require.Eventually(t, func() bool { return backup.totalOpened() == 1 }, 5*time.Second, 10*time.Millisecond, "the backup opens the stream")
+}
+
+// newGRPCFailoverManagerWithConfig is newGRPCFailoverManager with config, the method descriptor
+// seeded into each endpoint's cache.
+func newGRPCFailoverManagerWithConfig(t *testing.T, primary, backup []string, config *GRPCStreamingConfig) *DirectGRPCSubscriptionManager {
+	t.Helper()
+	manager, endpoints := newUnseededGRPCFailoverManagerWithConfig(t, primary, backup, config)
+	for _, endpoint := range endpoints {
+		pool, err := manager.getOrCreatePool(endpoint)
+		require.NoError(t, err)
+		pool.descriptors.cache.Store("grpc.reflection.v1.ServerReflection.ServerReflectionInfo", streamingMethodDescriptor(t))
+	}
+	return manager
+}
+
+// startComingBackStreamNode is a gRPC node that is down until its listener's up is set, then holds
+// every stream open until the router ends it. opened counts the streams it opened.
+func startComingBackStreamNode(t *testing.T) (node *comingBackListener, addr string, opened *atomic.Int32) {
+	t.Helper()
+	opened = &atomic.Int32{}
+	node, nodeURL := startComingBackNode(t, grpc.ForceServerCodec(grpcproxy.RawBytesCodec{}), grpc.UnknownServiceHandler(func(_ any, stream grpc.ServerStream) error {
+		opened.Add(1)
+		<-stream.Context().Done()
+		return nil
+	}))
+	return node, strings.TrimPrefix(nodeURL.Url, "grpc://"), opened
+}
+
+// The walk's last attempt waits for its node as a subscribe with one attempt always did (MAG-4730):
+// a node that is down for a moment and back within the connect timeout takes the subscription.
+// Only an attempt with another endpoint left to try gives up on a refused connection. That holds
+// for the only endpoint, for the last one after another refused, and for every attempt when the
+// retry limit allows none after the first.
+func TestGRPCSubscribe_TheLastAttemptWaitsForANodeThatComesBack(t *testing.T) {
+	config := DefaultGRPCStreamingConfig()
+	config.ConnectionTimeout = 10 * time.Second
+	subscribe := func(t *testing.T, manager *DirectGRPCSubscriptionManager) error {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		_, _, err := manager.StartSubscription(ctx, newGrpcSubscriptionMessageWithRequest(t, []byte(`{"host":"h"}`)), "dapp", "1.1.1.1", "conn-1", nil)
+		return err
+	}
+
+	t.Run("the only endpoint", func(t *testing.T) {
+		node, addr, opened := startComingBackStreamNode(t)
+		manager := newGRPCFailoverManagerWithConfig(t, []string{addr}, nil, config)
+		time.AfterFunc(300*time.Millisecond, func() { node.up.Store(true) })
+
+		require.NoError(t, subscribe(t, manager), "the node came back within the connect timeout")
+		require.Positive(t, node.refused.Load(), "premise: an attempt failed before the node came back")
+		require.Eventually(t, func() bool { return opened.Load() == 1 }, 5*time.Second, 10*time.Millisecond)
+	})
+
+	t.Run("the last endpoint, after one that refused", func(t *testing.T) {
+		node, addr, opened := startComingBackStreamNode(t)
+		manager := newGRPCFailoverManagerWithConfig(t, []string{"127.0.0.1:" + closedPort(t), addr}, nil, config)
+		time.AfterFunc(300*time.Millisecond, func() { node.up.Store(true) })
+
+		require.NoError(t, subscribe(t, manager), "the first primary gave way at once, and the second came back")
+		require.Positive(t, node.refused.Load(), "premise: an attempt failed before the node came back")
+		require.Eventually(t, func() bool { return opened.Load() == 1 }, 5*time.Second, 10*time.Millisecond)
+	})
+
+	t.Run("a retry limit of 0: the one attempt is the last", func(t *testing.T) {
+		node, addr, opened := startComingBackStreamNode(t)
+		other := startRestoreUpstream(t)
+		manager := newGRPCFailoverManagerWithConfig(t, []string{addr, other.addr}, nil, config)
+		manager.relayRetryLimit = func() int { return 0 }
+		time.AfterFunc(300*time.Millisecond, func() { node.up.Store(true) })
+
+		require.NoError(t, subscribe(t, manager), "the first primary came back within the connect timeout")
+		require.Eventually(t, func() bool { return opened.Load() == 1 }, 5*time.Second, 10*time.Millisecond)
+		require.Zero(t, other.totalOpened(), "no retry: the second primary is never asked")
+	})
+}
+
+// A node that answers the WebSocket upgrade with 429 is rate limited, not failed: the client's
+// affinity to it stays, as after a JSON-RPC 429 (MAG-4730). The walk moves on past it all the same.
+func TestWSSubscribe_AnUpgradeRateLimitKeepsTheAffinity(t *testing.T) {
+	limited := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
+	}))
+	t.Cleanup(limited.Close)
+	limitedURL := "ws" + strings.TrimPrefix(limited.URL, "http")
+	node := newMockSubscriptionServer()
+	node.messageInterval = time.Hour
+	t.Cleanup(node.Close)
+	manager := NewDirectWSSubscriptionManager(getTestMetricsManager(), "jsonrpc", wsFailoverChainID, "jsonrpc",
+		[]*common.NodeUrl{{Url: limitedURL}, {Url: node.URL()}}, nil, nil, nil)
+	t.Cleanup(manager.Close)
+	manager.relayRetryLimit = func() int { return 0 } // one attempt: the walk ends on the 429
+	key := manager.CreateWebSocketConnectionUniqueKey("dapp", "10.0.0.1", "ws-1")
+	manager.stickyStore.Set(key, &routersession.StickySession{Provider: limitedURL})
+
+	err := wsSubscribeLogs(t, manager, "ws-1", "0x01")
+	require.ErrorIs(t, err, common.StatusCodeError429, "premise: the upgrade was answered 429")
+	affinity, kept := manager.stickyStore.Get(key)
+	require.True(t, kept, "a rate limit is not the endpoint's failure")
+	require.Equal(t, limitedURL, affinity.Provider)
 }

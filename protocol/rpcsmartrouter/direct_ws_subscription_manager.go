@@ -689,7 +689,7 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 		firstMsg    *rpcclient.JsonrpcMessage
 		msgChan     chan *rpcclient.JsonrpcMessage
 	)
-	selectedEndpoint, err = dwsm.subscribeWithFailover(ctx, clientKey, selectedEndpoint, isWrite, func(endpoint *common.NodeUrl) (err error) {
+	selectedEndpoint, err = dwsm.subscribeWithFailover(ctx, clientKey, selectedEndpoint, isWrite, func(_ context.Context, endpoint *common.NodeUrl) (err error) {
 		utils.FormatTrace("DirectWS: creating new upstream subscription",
 			utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
 			utils.LogAttr("endpoint", sanitizeEndpointURL(endpoint.Url)),

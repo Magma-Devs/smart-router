@@ -632,7 +632,7 @@ func (dgm *DirectGRPCSubscriptionManager) createNewSubscription(
 	// A write moves on only past an attempt that got no connection to its endpoint, the one failure
 	// marked as sending nothing below. Restoring a dropped subscription does not read isWrite yet:
 	// no catalogue method streams a write's outcome over gRPC.
-	endpoint, err = dgm.subscribeWithFailover(ctx, clientKey, endpoint, isWrite, func(endpoint *common.NodeUrl) (err error) {
+	endpoint, err = dgm.subscribeWithFailover(ctx, clientKey, endpoint, isWrite, func(attemptCtx context.Context, endpoint *common.NodeUrl) (err error) {
 		// From here on the request goes to the endpoint: its pool dials it, reflection asks it for the
 		// method, and the stream opens on it.
 		sentAt := time.Now()
@@ -650,10 +650,10 @@ func (dgm *DirectGRPCSubscriptionManager) createNewSubscription(
 		}
 
 		// Get a connection, with this stream's slot counted on it already (see
-		// ReserveConnectionForStream); every failure below releases the slot. A dial this needs
-		// gives up on the first failed connection attempt, so a node that refuses costs the walk
-		// one attempt, not the connect timeout (withDialGivingUpOnFailure).
-		conn, err = pool.ReserveConnectionForStream(withDialGivingUpOnFailure(ctx))
+		// ReserveConnectionForStream); every failure below releases the slot. While another
+		// endpoint is left, a dial this needs gives up on its first failed connection attempt, so
+		// a node that refuses costs the walk one attempt, not the connect timeout (attemptCtx).
+		conn, err = pool.ReserveConnectionForStream(attemptCtx)
 		if err != nil {
 			return attemptNotSent(fmt.Errorf("failed to get connection: %w", err))
 		}
