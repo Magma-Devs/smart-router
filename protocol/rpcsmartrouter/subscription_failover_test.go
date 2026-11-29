@@ -555,12 +555,14 @@ func TestSubscribeWithFailover_DropsTheAffinityToAnEndpointThatFailed(t *testing
 	}{
 		{name: "a refused connect drops it", sticky: "wss://primary-1", failure: refused},
 		{name: "a refusal every node would give keeps it", sticky: "wss://primary-1", failure: invalidParams, wantKept: true},
-		{name: "a client that left keeps it", sticky: "wss://primary-1", failure: refused, wantKept: true,
+		{
+			name: "a client that left keeps it", sticky: "wss://primary-1", failure: refused, wantKept: true,
 			clientCtx: func() context.Context {
 				ctx, cancel := context.WithCancel(context.Background())
 				cancel()
 				return ctx
-			}},
+			},
+		},
 		{name: "an affinity naming another endpoint stays", sticky: "wss://primary-2", failure: refused, wantKept: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
