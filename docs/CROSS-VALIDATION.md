@@ -6,6 +6,10 @@ answer once a **quorum** of providers agree on the same hash — optionally requ
 agreeing providers to span multiple distinct vendor **groups**. It defends against a single
 compromised or buggy provider returning a wrong-but-well-formed answer.
 
+Providers that return the same data with different fields still agree: when no hash reaches
+the quorum, a reply that enough providers contain in full forms it. See
+[Replies that differ in shape](../protocol/rpcsmartrouter/README.md#replies-that-differ-in-shape).
+
 This page is the **operator-facing setup guide**: how to wire it from a config file, with
 two ready-to-run example configs. For the full knob/header/failure-reason reference and the
 internals (outlier handling, per-group quorum selection, gRPC trailers), see the in-package
@@ -239,6 +243,12 @@ on regardless of `--log-level` — see
     client following the head under cross-validation gets that failure, not a validated `null`,
     for the next block.
 - **Cost & latency.** N relays per request. Scope policies to the methods that warrant it.
+- **A field only some providers send can be missing from the reply.** When providers differ only
+  by a field some of them add, the delivered reply is the one every counted provider sent in
+  full, so the added field is absent unless enough providers send it. A client that needs such a
+  field asks for a quorum among providers that all send it. Two providers that each add a field
+  of their own do not agree. See
+  [Replies that differ in shape](../protocol/rpcsmartrouter/README.md#replies-that-differ-in-shape).
 - **A group smaller than the agreement threshold is an availability risk.** Cross-validation
   does not retry or hedge, and a backup joins a request only when it is selected (see
   `max-participants: all` above): none stands in for a provider that goes quiet. With
@@ -560,8 +570,8 @@ The same single divergence, under two policies:
     failure-reason                         no-agreement
 ```
 
-There is no separate outlier-detection step. An outlier is just a successful response whose
-hash differs from the reached consensus: it forms its own bucket of one and loses the vote.
+There is no separate outlier-detection step. An outlier is just a successful response that holds
+a different value from the reached consensus: it forms its own bucket of one and loses the vote.
 It never becomes the answer (`0x0`, not the injected value) and it is never silently dropped —
 it is named in `disagreeing-providers` and counted on the mismatch metric.
 

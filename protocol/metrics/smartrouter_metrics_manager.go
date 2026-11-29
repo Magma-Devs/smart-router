@@ -86,6 +86,7 @@ type SmartRouterMetricsManager struct {
 	crossValidationProviderDisagreementsTotalMetric *prometheus.CounterVec // smartrouter_cross_validation_provider_disagreements_total {spec, apiInterface, method, provider_address}
 	crossValidationMismatchTotalMetric              *prometheus.CounterVec // smartrouter_cross_validation_mismatch_total {spec, apiInterface, method, group, finality} — bounded alerting surface
 	crossValidationFailuresTotalMetric              *prometheus.CounterVec // smartrouter_cross_validation_failures_total {spec, apiInterface, method, reason} — bounded by the CrossValidationReason* enum
+	crossValidationContainedTotalMetric             *prometheus.CounterVec // smartrouter_cross_validation_contained_agreement_total {spec, apiInterface, method} — a consensus no response hash reached, formed by the providers that contain the delivered reply
 	crossValidationStragglerTotalMetric             *prometheus.CounterVec // smartrouter_cross_validation_straggler_total {spec, apiInterface, method, outcome} — bounded by the CrossValidationStragglerOutcome* enum
 	crossValidationRecordDroppedTotalMetric         *prometheus.CounterVec // smartrouter_cross_validation_record_dropped_total {spec, apiInterface} — the async compliance-record write queue was full; the same gap is independently visible as a hole in the record Seq sequence itself (MAG-2787)
 
@@ -521,6 +522,13 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 		Name: "smartrouter_cross_validation_straggler_total",
 		Help: "Cross-validation straggler resolutions (responses that arrived after the quorum early-exit reply), by outcome (agreed, disagreed, node-error, protocol-error, not-received). Bounded — the outcome set is a closed enum.",
 	}, []string{"spec", "apiInterface", "method", "outcome"}))
+	// A consensus that no response hash reached: the delivered reply is one that enough providers
+	// contain in full (they carry fields it does not). A rising rate on a chain names providers whose
+	// replies differ in shape there.
+	m.crossValidationContainedTotalMetric = registerOrReuse(prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "smartrouter_cross_validation_contained_agreement_total",
+		Help: "Successful cross-validations that no response hash reached: the delivered reply is one that enough providers contain in full, while they carry fields it does not.",
+	}, []string{"spec", "apiInterface", "method"}))
 	// The structured compliance record (MAG-2787) is written off an async, bounded queue so a slow or
 	// unavailable log pipeline can never fail a relay. A full queue drops the record rather than
 	// blocking; this counter makes that drop visible without needing to notice a gap in the record's
@@ -1746,6 +1754,15 @@ func (m *SmartRouterMetricsManager) SetCrossValidationStragglerMetric(chainId, a
 		return
 	}
 	incCounter(m.crossValidationStragglerTotalMetric, chainId, apiInterface, m.normalizeMethodLabel(chainId, method), outcome)
+}
+
+// SetCrossValidationContainedAgreementMetric records one successful cross-validation whose consensus
+// no response hash reached: the delivered reply is one that enough providers contain in full.
+func (m *SmartRouterMetricsManager) SetCrossValidationContainedAgreementMetric(chainId, apiInterface, method string) {
+	if m == nil {
+		return
+	}
+	incCounter(m.crossValidationContainedTotalMetric, chainId, apiInterface, m.normalizeMethodLabel(chainId, method))
 }
 
 // SetCrossValidationRecordDroppedMetric records one structured compliance record (MAG-2787) lost

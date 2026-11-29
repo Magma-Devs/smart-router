@@ -123,6 +123,9 @@ type crossValidationRecord struct {
 	// ServedDigest is which answer was served — "" on failure, where there was no winner (see the
 	// digest-ambiguity note above; this is never a stand-in zero hash).
 	ServedDigest string `json:"servedDigest,omitempty"`
+	// Contained marks a consensus no response hash reached: the served reply is one that enough
+	// providers contain in full, so an agreed endpoint's digest may differ from ServedDigest.
+	Contained bool `json:"contained,omitempty"`
 	// PluralitySize/PluralityProviders are the largest agreeing group's composition on a FAILED quorum
 	// (relaycore.CrossValidationPlurality, the same computation the response's plurality headers use),
 	// so a failure record still names who the odd one out was.
@@ -165,6 +168,11 @@ type crossValidationRecordInputs struct {
 	CVSuccess     bool
 	FailureReason string
 	ConsensusHash [32]byte
+	// Contained is the consensus result's CrossValidationContained.
+	Contained bool
+	// Agrees is the rule a successful result is held to against the consensus
+	// (RelayProcessor.CrossValidationAgrees). Nil compares the response hashes.
+	Agrees func(result common.RelayResult) bool
 
 	SuccessResults       []common.RelayResult
 	NodeErrorResults     []common.RelayResult
@@ -211,6 +219,7 @@ func buildCrossValidationRecord(in crossValidationRecordInputs) *crossValidation
 	if in.CVSuccess {
 		rec.Status = "success"
 		rec.ServedDigest = crossValidationHashHex(in.ConsensusHash)
+		rec.Contained = in.Contained
 	} else {
 		rec.Status = "failed"
 		rec.FailureReason = in.FailureReason
@@ -225,7 +234,7 @@ func buildCrossValidationRecord(in crossValidationRecordInputs) *crossValidation
 		}
 		accounted[addr] = struct{}{}
 		outcome := common.CrossValidationStragglerOutcomeDisagreed
-		if in.CVSuccess && result.ResponseHash == in.ConsensusHash {
+		if in.CVSuccess && crossValidationResultAgrees(in.Agrees, in.ConsensusHash, result) {
 			outcome = common.CrossValidationStragglerOutcomeAgreed
 		}
 		rec.Endpoints = append(rec.Endpoints, crossValidationEndpointOutcome{

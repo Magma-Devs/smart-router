@@ -87,6 +87,11 @@ func (m *MockRelayProcessorForHeaders) GetDegradedExtensions() []string {
 	return nil
 }
 
+// CrossValidationAgrees compares response hashes: the mock holds no delivered reply to compare against.
+func (m *MockRelayProcessorForHeaders) CrossValidationAgrees(consensusHash [32]byte, result common.RelayResult) bool {
+	return result.ResponseHash == consensusHash
+}
+
 // Integration tests that actually call appendHeadersToRelayResult
 func TestAppendHeadersToRelayResultIntegration(t *testing.T) {
 	ctx := context.Background()

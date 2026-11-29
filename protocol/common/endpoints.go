@@ -624,6 +624,9 @@ type RelayResult struct {
 	// CrossValidationFailureReason distinguishes WHY cross-validation failed, surfaced to the client via
 	// the router-cross-validation-failure-reason header. One of CrossValidationReason* ("" on success).
 	CrossValidationFailureReason string
+	// CrossValidationContained is set on a cross-validation consensus that no response hash reached:
+	// the reply was chosen because enough providers contain all of it.
+	CrossValidationContained bool
 	// IsNonRetryable is the umbrella flag the retry state machine consults:
 	// it's true whenever the matched registry RouterError has Retryable=false,
 	// which covers execution reverted, out of gas, invalid signature, double

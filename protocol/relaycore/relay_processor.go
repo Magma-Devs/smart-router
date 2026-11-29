@@ -1,14 +1,12 @@
 package relaycore
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"slices"
 	"sort"
@@ -63,6 +61,9 @@ type RelayProcessor struct {
 	crossValidationProviderGroups     map[string]string
 	crossValidationUnderstaffedGroups map[string]struct{}
 	crossValidationAnswered           map[string]struct{}
+	// crossValidationConsensus is the delivered reply, kept for the comparisons made against it
+	// after the decision. It has its own lock.
+	crossValidationConsensus crossValidationConsensus
 
 	// stopReason is why the state machine stopped this request ("Stateful", "MaxRetriesReached",
 	// "ProcessingTimeout", "Success", …), so the request's final log line can say why there was
@@ -799,14 +800,9 @@ func (rp *RelayProcessor) HasRequiredNodeResults(tries int) (bool, int) {
 // (e.g. "{...}A" vs "{...}B") would collapse into one bucket — a false agreement
 // that the raw-byte hash would otherwise have caught.
 func canonicalResponseHash(data []byte) [32]byte {
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.UseNumber()
-	var v interface{}
-	if err := dec.Decode(&v); err != nil {
-		return sha256.Sum256(data)
-	}
-	// Reject trailing data: a canonical response must be exactly one JSON value.
-	if _, err := dec.Token(); err != io.EOF {
+	// Not exactly one JSON value (invalid, trailing bytes, concatenated documents): hash the raw bytes.
+	v, ok := decodeSingleJSONValue(data)
+	if !ok {
 		return sha256.Sum256(data)
 	}
 	canonical, err := json.Marshal(v)
@@ -988,6 +984,14 @@ func (rp *RelayProcessor) WatchCrossValidationStragglers(ctx context.Context, pe
 		}
 		delete(pending, addr)
 		outcome, responseHash := classifyStragglerResponse(response, consensusHash, protocolMessage)
+		if outcome == common.CrossValidationStragglerOutcomeDisagreed {
+			// A reply read off the channel was not hashed by handleResponse; the classifier just did.
+			late := response.RelayResult
+			late.ResponseHash = responseHash
+			if rp.CrossValidationAgrees(consensusHash, late) {
+				outcome = common.CrossValidationStragglerOutcomeAgreed
+			}
+		}
 		record(CrossValidationStragglerResult{
 			ProviderAddress: addr,
 			ProviderGroup:   response.RelayResult.ProviderInfo.ProviderGroup,
@@ -1028,7 +1032,7 @@ func (rp *RelayProcessor) WatchCrossValidationStragglers(ctx context.Context, pe
 			// handleResponse cached ResponseHash via responseContentHash (zero for empty replies),
 			// so this is the same comparison classifyStragglerResponse would have made.
 			outcome := common.CrossValidationStragglerOutcomeDisagreed
-			if result.ResponseHash == consensusHash {
+			if rp.CrossValidationAgrees(consensusHash, result) {
 				outcome = common.CrossValidationStragglerOutcomeAgreed
 			}
 			resolveOne(result.ProviderInfo.ProviderAddress, result.ProviderInfo.ProviderGroup, outcome, result.ResponseHash)
@@ -1364,6 +1368,31 @@ func (rp *RelayProcessor) responsesCrossValidation(results []common.RelayResult,
 
 	winner := selectQuorumWinner(rp.guid, countMap, results, nilReplies, nilReplyIdx, nilReplyGroups, crossValidationSize, minGroups, perGroup)
 
+	// No response hash reached the quorum (the winner, if any, is the empty-reply fallback): look for
+	// a reply that enough providers contain. It ranks below an exact agreement and above the fallback.
+	var contained containedWinner
+	if !winner.found || winner.hash == ([32]byte{}) {
+		contained = selectContainedWinner(results, func(count int, groupCounts map[string]int) bool {
+			return rp.hashQuorumReached(count, groupCounts, crossValidationSize, minGroups)
+		})
+		if contained.found {
+			winner.found = true
+			winner.result = contained.result
+			winner.hash = contained.hash
+			winner.count = contained.count
+			winner.distinctGroups = len(contained.groupCounts)
+			winner.qualifyingGroups = 0
+			if perGroup {
+				winner.qualifyingGroups = QualifyingGroupCount(contained.groupCounts, crossValidationSize)
+			}
+		} else if !winner.found && (contained.conflictPath != "" || len(contained.oneSidedPaths) > 0) {
+			utils.FormatInfo("cross-validation replies differ",
+				utils.LogAttr("GUID", rp.guid),
+				utils.LogAttr("conflictPath", contained.conflictPath),
+				utils.LogAttr("oneSidedPaths", formatReplyPaths(contained.oneSidedPaths)))
+		}
+	}
+
 	if !winner.found {
 		if perGroup {
 			// Per-group mode: either too few groups reached their own internal quorum, or the per-group
@@ -1408,6 +1437,18 @@ func (rp *RelayProcessor) responsesCrossValidation(results []common.RelayResult,
 	mostCommonResult := winner.result
 	mostCommonResult.CrossValidation = winner.count
 	mostCommonResult.ResponseHash = winner.hash // ensure the returned consensus carries the winning hash
+	mostCommonResult.CrossValidationContained = contained.found
+	if mostCommonResult.Reply != nil {
+		rp.crossValidationConsensus.set(winner.hash, mostCommonResult.Reply.Data)
+	}
+	if contained.found {
+		utils.FormatInfo("cross-validation agreed on a contained reply",
+			utils.LogAttr("GUID", rp.guid),
+			utils.LogAttr("consensusProvider", mostCommonResult.ProviderInfo.ProviderAddress),
+			utils.LogAttr("agreementCount", winner.count),
+			utils.LogAttr("shareOfFullestReply", contained.share),
+			utils.LogAttr("fieldsOnlyInFullerReplies", formatReplyPaths(contained.toleratedPaths)))
+	}
 
 	// Log successful quorum consensus
 	utils.FormatInfo("✅ [Quorum] CONSENSUS REACHED",
