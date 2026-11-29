@@ -84,7 +84,7 @@ func TestGRPCParseInputMessage_ALookupTheDeadlineCutOffIsNotTheCallersMistake(t 
 // A conversion that fails because the node's reflection failed the lookup of the type a body's Any
 // names is that node's gap, not the caller's mistake (MAG-5676). The library reports the failure only
 // as an unknown type, so it read as the caller's and ended the relay, though a node whose reflection
-// answers could serve the request. It is ErrNoMethodDescriptor, which is tried on another provider.
+// answers could serve the request. It is ErrTypeLookupFailed, which is tried on another provider.
 // The error keeps the lookup's status and none of the node's text.
 func TestGRPCParseInputMessage_ALookupTheNodeFailedIsNotTheCallersMistake(t *testing.T) {
 	body := []byte(`{"detail":{"@type":"type.googleapis.com/routertest.anyholder.v1.Unknown","a":1}}`)
@@ -95,7 +95,7 @@ func TestGRPCParseInputMessage_ALookupTheNodeFailedIsNotTheCallersMistake(t *tes
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			err := g.parseInputMessage(ctx, body, dynamic.NewMessage(anyHolder()), conn)
-			require.ErrorIs(t, err, ErrNoMethodDescriptor)
+			require.ErrorIs(t, err, ErrTypeLookupFailed)
 			require.NotErrorIs(t, err, ErrGRPCRequestNotValidJSON)
 			require.NotContains(t, err.Error(), "node-text", "the node's own text is not kept")
 		})
@@ -247,14 +247,22 @@ func TestGRPCParseInputMessage_TheFailureIsTheNodesOnlyWhenItsLookupCausedIt(t *
 	})
 	t.Run("a node whose reflection lacks an import the type's file needs", func(t *testing.T) {
 		err := convert(t, g, startPayloadReflectionServer(t, true), payload)
-		require.ErrorIs(t, err, ErrNoMethodDescriptor)
+		require.ErrorIs(t, err, ErrTypeLookupFailed)
 		require.NotErrorIs(t, err, ErrGRPCRequestNotValidJSON)
+	})
+	t.Run("a type name that carries the words of a missing import, answered NotFound", func(t *testing.T) {
+		// The caller names the type, and the NotFound text repeats it: words in the name that look
+		// like grpcreflect's cause line are still the node saying it does not describe the type.
+		crafted := []byte(`{"detail":{"@type":"type.googleapis.com/x caused by: File not found: y","a":1}}`)
+		err := convert(t, g, startSlowReflectionServer(t, 0).conn, crafted)
+		require.ErrorIs(t, err, ErrGRPCRequestNotValidJSON)
+		require.NotErrorIs(t, err, ErrTypeLookupFailed)
 	})
 	t.Run("a well-known type with a wrong value, while the node's reflection fails", func(t *testing.T) {
 		wrongValue := []byte(`{"detail":{"@type":"type.googleapis.com/google.protobuf.Duration","value":5}}`)
 		err := convert(t, g, startFailingReflectionServer(t, codes.ResourceExhausted), wrongValue)
 		require.ErrorIs(t, err, ErrGRPCRequestNotValidJSON, "the parser read the type locally, so the value is the caller's")
-		require.NotErrorIs(t, err, ErrNoMethodDescriptor)
+		require.NotErrorIs(t, err, ErrTypeLookupFailed)
 	})
 	t.Run("hybrid mode, whose source folds the node's failure into its own miss", func(t *testing.T) {
 		protoset := filepath.Join(t.TempDir(), "anyholder.pb")
@@ -271,13 +279,13 @@ func TestGRPCParseInputMessage_TheFailureIsTheNodesOnlyWhenItsLookupCausedIt(t *
 		}}}
 		unknown := []byte(`{"detail":{"@type":"type.googleapis.com/routertest.anyholder.v1.Unknown","a":1}}`)
 		err = convert(t, hybrid, startFailingReflectionServer(t, codes.Unavailable), unknown)
-		require.ErrorIs(t, err, ErrNoMethodDescriptor)
+		require.ErrorIs(t, err, ErrTypeLookupFailed)
 
 		// The node answering that it does not describe the type is still the caller's in hybrid mode:
 		// the source's own miss, which names both halves, is not taken for the node's failure.
 		err = convert(t, hybrid, startSlowReflectionServer(t, 0).conn, unknown)
 		require.ErrorIs(t, err, ErrGRPCRequestNotValidJSON)
-		require.NotErrorIs(t, err, ErrNoMethodDescriptor)
+		require.NotErrorIs(t, err, ErrTypeLookupFailed)
 	})
 }
 
