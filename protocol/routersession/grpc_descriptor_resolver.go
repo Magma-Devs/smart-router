@@ -120,7 +120,8 @@ func NewGRPCDescriptorResolver(
 
 // MethodDescriptor retrieves the method descriptor from cache, or waits on a
 // lookup against the node's configured descriptor source (reflection, file, or
-// hybrid).
+// hybrid). What the node said it does not describe is answered from memory for
+// one reflection-timeout, without asking the node again (answerFromMemory).
 //
 // The WAIT is bounded by the caller's ctx. The LOOKUP is not (MAG-2860): it runs
 // on its own budget and caches what it finds even if this caller has already given
