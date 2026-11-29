@@ -1921,7 +1921,9 @@ func (g *GRPCDirectRPCConnection) readReflectionSnapshot() (*GRPCReflectionSnaps
 }
 
 // lookupReflectionSymbol finds the file declaring name through one session of the
-// node's configured descriptor source, within the reflection timeout.
+// node's configured descriptor source, within the reflection timeout. Its error is
+// the router's reflection answer for name, so it writes the node's address as
+// [address], as the router's other gRPC errors do.
 func (g *GRPCDirectRPCConnection) lookupReflectionSymbol(ctx context.Context, name string) (protoreflect.FileDescriptor, error) {
 	ctx, cancel := context.WithTimeout(ctx, g.nodeUrl.GrpcConfig.GetReflectionTimeout())
 	defer cancel()
@@ -1935,7 +1937,7 @@ func (g *GRPCDirectRPCConnection) lookupReflectionSymbol(ctx context.Context, na
 		fd = d.GetFile().UnwrapFile()
 		return nil
 	})
-	return fd, err
+	return fd, common.WithoutNodeAddress(err, g.nodeUrl.Url)
 }
 
 // withDescriptorSource runs use on one session of the node's configured descriptor
