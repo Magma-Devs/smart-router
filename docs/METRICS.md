@@ -112,7 +112,7 @@ They split into **endpoint-scoped** (`rpc_endpoint_*`) and **router-scoped**
 | --- | --- | --- | --- |
 | `rpc_endpoint_total_relays_serviced` | Counter | `spec`, `apiInterface`, `endpoint_id`, `function` | Relays this endpoint answered. An answer that carries a node error counts here too (and on `smartrouter_node_errors_total`): only a transport failure or timeout goes to `rpc_endpoint_total_errored`. Whether the endpoint answers clients' reads with results is `smartrouter_node_results_total`. |
 | `rpc_endpoint_total_errored` | Counter | `spec`, `apiInterface`, `endpoint_id`, `function` | Errored relays for this endpoint. Excludes relays the router itself cancelled — see `rpc_endpoint_total_cancelled`. |
-| `rpc_endpoint_total_cancelled` | Counter | `spec`, `apiInterface`, `endpoint_id`, `function` | Relays the router aborted before completion: the losing side of a hedged read, a broadcast delivery still running 5 s after the caller was answered, and client disconnects. **Not an endpoint fault** — excluded from `rpc_endpoint_total_errored` and from QoS/availability scoring. |
+| `rpc_endpoint_total_cancelled` | Counter | `spec`, `apiInterface`, `endpoint_id`, `function` | Relays the router aborted before completion: the losing side of a hedged read, a broadcast delivery still running 5 s after the caller was answered, client disconnects, and gRPC attempts given up before anything was sent (see below). **Not an endpoint fault** — excluded from `rpc_endpoint_total_errored` and from QoS/availability scoring. |
 | `rpc_endpoint_requests_in_flight` | Gauge | `spec`, `apiInterface`, `endpoint_id`, `function` | Relays currently in flight to this endpoint. |
 | `rpc_endpoint_end_to_end_latency_milliseconds` | Histogram | `spec`, `apiInterface`, `endpoint_id`, `function` | End-to-end latency per function for this endpoint. |
 | `rpc_endpoint_overall_health_breakdown` | Gauge | `spec`, `apiInterface` | Aggregate health per chain/interface. |
@@ -165,8 +165,9 @@ They split into **endpoint-scoped** (`rpc_endpoint_*`) and **router-scoped**
 > `IdleSince` and `WakeInProgress` per row. The next client request ends it: every endpoint is
 > polled once (a burst of `requests_total`), and `/debug/probe-loop` shows `QoSFeedPausedIdle`
 > and `HeadStallPausedIdle` flipping back to `false` once the burst is done — while idle the prober
-> withholds its QoS feed rather than score every provider unavailable for being unpolled, and skips
-> the head-stall step rather than mark a url stuck for not having been polled yet.
+> withholds its QoS feed rather than score every provider unavailable for being unpolled, and marks
+> no url head-stalled rather than mark one stuck for not having been polled yet. It still releases a
+> head-stalled url as soon as a poll (an idle heartbeat included) shows it above its stuck block.
 >
 > `peer` stuck at zero has several unrelated causes. `rpc_endpoint_tracker_gate_errors_total`
 > narrows it to two groups, and the log separates the pair that share a metric shape:
@@ -211,6 +212,10 @@ They split into **endpoint-scoped** (`rpc_endpoint_*`) and **router-scoped**
 > hedged read, whose other attempt answered first; a broadcast delivery still running 5 s after the
 > caller was answered (below); or a relay whose client hung up. It is not a fault signal.
 >
+> A gRPC attempt the router gave up on before sending anything is counted here too: a JSON request
+> the picked node gave no definition for (of the method, or of a type the request names), and one
+> the method's message cannot read. Nothing reached the node, so the attempt says nothing about it.
+>
 > A stateful method (`stateful: 1` in the spec — e.g. `eth_sendRawTransaction`, Solana
 > `sendTransaction`) is broadcast to *every* endpoint. The caller gets the first acceptance, and
 > since MAG-4032 the other deliveries keep running for up to 5 s after that answer, so that every
@@ -253,6 +258,7 @@ They split into **endpoint-scoped** (`rpc_endpoint_*`) and **router-scoped**
 | `smartrouter_latest_block` | Gauge | `spec`, `apiInterface` | Latest block known to the router. |
 | `smartrouter_latest_block_regressions_total` | Counter | `spec`, `apiInterface`, `reason` | Times the router's latest block moved backwards; each one also logs `chain latest block went backwards` at ERROR. `reason="consensus"`: the tip led the endpoint majority by more than the outlier threshold and was snapped down to it. `reason="stale_tip"`: nothing re-confirmed the tip for a TTL and a lower observation was adopted. `reason="unconfirmed_start"`: the tip was taken with nothing to check it against (the first observation, or one over a stale tip with no majority) and went three block times without advancing, and a url's head far below it moved forward: a load balancer's bad backend answered first. Alert on `increase(...) > 0`. |
 | `smartrouter_chain_idle` | Gauge | `spec`, `apiInterface` | Idle mode state: `1` while the chain has served no client request within `--chain-tracker-idle-after` and its tracker polls are paused, `0` while active. Absent when idle mode is off. Published by the probe loop every cycle (5 s), not on transitions. The infra `sr-tip-frozen` alert skips a router whose every pod reads `1`. |
+| `smartrouter_spec_lock_enforced` | Gauge | `spec`, `apiInterface`, `rule` | How many of the chain's apis the router loaded under a rule the spec did not satisfy, as state since boot. `rule="stateful"`: the write methods (`eth_sendRawTransaction` and its kin on every interface, the table in `utils/keeper/write_methods_table.go`) the spec cleared or omitted `stateful` on, which the router relays stateful anyway — to every provider at once and never again (MAG-5593). Written at boot for every chain and interface, `0` included, so an alert reads the value (`> bool 0`), not `increase()`: the enforcement happens before the first scrape. Non-zero means the spec is wrong: fix the spec and restart. |
 | `smartrouter_protocol_version` | Gauge | `version` | Encoded protocol version. |
 
 #### WebSocket

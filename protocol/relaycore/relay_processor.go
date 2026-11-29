@@ -673,7 +673,34 @@ func (rp *RelayProcessor) GetResultsSummary() ResultsSummary {
 		HasPermanentProtocolError: hasPermanentProtocolError,
 		HasEpochMismatch:          hasEpochMismatch,
 		OnlyRateLimited:           onlyRateLimited(nodeErrorResults, protocolErrorResults),
+		SlotAlreadyUsed:           slotAlreadyUsed(nodeErrorResults, protocolErrorResults),
+		NotFoundAnswers:           rp.notFoundAnswers(),
 	}
+}
+
+// notFoundAnswers counts the node errors that answer a single stateless read with a not-found the
+// not-found rule treats as the answer (common.IsNotFoundAnswer; rulebook R-F, MAG-4448). bitcoind
+// answers a JSON-RPC 1.0 request's not-found with HTTP 500, and the direct dispatcher files that
+// reply as the node's too (rpcsmartrouter's notFoundAnswerInStatusError), so it is counted with the
+// same reply inside a 200.
+func (rp *RelayProcessor) notFoundAnswers() int {
+	if rp.selection != Stateless || rp.RelayStateMachine == nil {
+		return 0
+	}
+	protocolMessage := rp.RelayStateMachine.GetProtocolMessage()
+	if protocolMessage == nil || isWrite(protocolMessage) || protocolMessage.IsBatch() {
+		return 0
+	}
+	chainID, _ := rp.chainIdAndApiInterfaceGetter.GetChainIdAndApiInterface()
+	family := common.GetChainFamilyOrDefault(chainID)
+	_, nodeErrors, _ := rp.GetResultsDetail()
+	count := 0
+	for _, nodeError := range nodeErrors {
+		if common.IsNotFoundAnswer(family, nodeError.JSONRPCErrorCode, nodeError.RouterError) {
+			count++
+		}
+	}
+	return count
 }
 
 func (rp *RelayProcessor) HasRequiredNodeResults(tries int) (bool, int) {
@@ -1555,6 +1582,23 @@ func onlyRateLimited(nodeErrorResults []common.RelayResult, protocolErrorResults
 		}
 	}
 	return true
+}
+
+// slotAlreadyUsed reports whether a failed copy's reply carries a slot-already-used signature
+// (common.RelayResult.IsSlotAlreadyUsed, set by the results manager on a write's node errors and on
+// the upstream answers its protocol errors carry). Pure over the slices, like onlyRateLimited.
+func slotAlreadyUsed(nodeErrorResults []common.RelayResult, protocolErrorResults []RelayError) bool {
+	for _, result := range nodeErrorResults {
+		if result.IsSlotAlreadyUsed {
+			return true
+		}
+	}
+	for _, protocolError := range protocolErrorResults {
+		if protocolError.Response != nil && protocolError.Response.RelayResult.IsSlotAlreadyUsed {
+			return true
+		}
+	}
+	return false
 }
 
 // buildFailureResult constructs an error result when no consensus can be reached. It returns the best

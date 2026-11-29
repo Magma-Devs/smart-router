@@ -403,7 +403,14 @@ func (ac *AuthConfig) AddAuthPath(url string) string {
 type GrpcConfig struct {
 	// DescriptorSource specifies how to obtain protobuf descriptors for dynamic message handling.
 	// Options:
-	//   - "reflection" (default): Use gRPC server reflection to auto-discover proto definitions
+	//   - "reflection" (default): Use gRPC server reflection to auto-discover proto definitions.
+	//     The node's own service list answers, with no lookup, for services it does not list.
+	//     After each read of the list, the first lookup of a service the list leaves out asks the
+	//     node for it all the same, so a service the node serves and describes but leaves out of
+	//     its list is still found. Another such service asked for before the next read gets no
+	//     definition from that node until then, at most one ReflectionTimeout (a JSON request is
+	//     tried on another provider meanwhile). "hybrid" with no usable descriptor-set-path falls
+	//     back to reflection, and the list is used the same way.
 	//   - "file": Load from a pre-compiled FileDescriptorSet (.pb file). Reflection is
 	//     never queried, so this works against nodes that do not serve it at all.
 	//   - "hybrid": Resolve from the file first, fall back to reflection for symbols the
@@ -425,9 +432,16 @@ type GrpcConfig struct {
 	// and commit when building, and version the file next to the config referencing it.
 	DescriptorSetPath string `yaml:"descriptor-set-path,omitempty" json:"descriptor-set-path,omitempty" mapstructure:"descriptor-set-path"`
 
-	// ReflectionTimeout is the timeout for gRPC reflection queries.
-	// Only used when DescriptorSource is "reflection" or "hybrid".
+	// ReflectionTimeout is the timeout for each gRPC reflection query, when DescriptorSource is
+	// "reflection" or "hybrid".
 	// Default: 5s
+	//
+	// It is also how long the router remembers what the node does not describe: a service the
+	// node said it does not describe ("reflection" and "hybrid"), and a method missing from a
+	// service the router has read (every mode, "file" included). Where the node's reflection is
+	// its whole descriptor source, it is also how long a read of the node's service list is used
+	// (see DescriptorSource). A service the node starts describing is found within about one
+	// reflection-timeout.
 	ReflectionTimeout time.Duration `yaml:"reflection-timeout,omitempty" json:"reflection-timeout,omitempty" mapstructure:"reflection-timeout"`
 
 	// AllowInsecure permits grpc:// (non-TLS) connections.
@@ -669,6 +683,17 @@ type RelayResult struct {
 	// names (ChainClaimsServerErrorReply). The session is then scored by the row's verdict,
 	// as the same answer inside a 2xx would be, not by the status (shouldFailSessionForResult).
 	IsChainClaimedServerError bool
+	// IsSlotAlreadyUsed — the reply says the write's nonce or sequence is already used, read by the
+	// slot-already-used signatures (IsSlotAlreadyUsed in slot_already_used.go; PRD §5.2, MAG-5593)
+	// beside the row above, not from it: this very transaction may be what used the slot, so the copy
+	// may have run, is never refused, and the write is not sent again. Set on a write's copies only;
+	// a read keeps its verdict and never reads it.
+	IsSlotAlreadyUsed bool
+	// ErrorRecords are the reply's errors as the rows see them (ErrorRecord, PRD §3.1; MAG-5595),
+	// one per batch element or GraphQL error, built by the reader that classified the reply from the
+	// same body and status. Nil on an answer and on a result no reader built one for. The flags
+	// above are today's verdict from the same reading; the spec rows (MAG-5606) match these.
+	ErrorRecords []ErrorRecord
 	// ClientFacing is what the listener shows the caller when the relay ends in a protocol error:
 	// the upstream's own answer when it gave one, else the leaf cause (MAG-4218).
 	ClientFacing *ClientFacingError
