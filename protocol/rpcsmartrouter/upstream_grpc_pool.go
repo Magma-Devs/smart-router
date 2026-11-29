@@ -2,6 +2,7 @@ package rpcsmartrouter
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"slices"
@@ -17,6 +18,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/keepalive"
+	"google.golang.org/grpc/status"
 )
 
 // grpcChannelLiveness is the part of GRPCStreamingConfig every pooled channel dials with.
@@ -263,7 +265,9 @@ func (c *UpstreamGRPCStreamConnection) connect(ctx context.Context, timeout time
 	// WaitForStateChange returns on ANY state transition (including
 	// Connecting → TransientFailure), so a single call would accept a
 	// channel that's failing. Loop until we either reach Ready or the
-	// timeout fires — matching WithBlock semantics.
+	// timeout fires — matching WithBlock semantics — unless the caller
+	// asked to give up on the first failed attempt (withDialGivingUpOnFailure).
+	giveUpOnFailure := dialGivesUpOnFailure(ctx)
 	for {
 		state := grpcConn.GetState()
 		if state == connectivity.Ready {
@@ -275,6 +279,16 @@ func (c *UpstreamGRPCStreamConnection) connect(ctx context.Context, timeout time
 			c.healthy.Store(false)
 			c.lastError.Store(err)
 			return fmt.Errorf("failed to dial gRPC %s: %w", c.sanitizedURL, err)
+		}
+		if state == connectivity.TransientFailure && giveUpOnFailure {
+			if reason, failed := transientFailureReason(connectCtx, grpcConn); failed {
+				_ = grpcConn.Close()
+				err := connectAttemptFailure(reason)
+				c.healthy.Store(false)
+				c.lastError.Store(err)
+				return fmt.Errorf("failed to dial gRPC %s: %w", c.sanitizedURL, err)
+			}
+			continue // the channel connected meanwhile
 		}
 		if !grpcConn.WaitForStateChange(connectCtx, state) {
 			_ = grpcConn.Close()
@@ -293,6 +307,79 @@ func (c *UpstreamGRPCStreamConnection) connect(ctx context.Context, timeout time
 	)
 
 	return nil
+}
+
+// dialGivesUpOnFailureKey marks a context whose gRPC dial gives up on the first failed connection
+// attempt (withDialGivingUpOnFailure).
+type dialGivesUpOnFailureKey struct{}
+
+// withDialGivingUpOnFailure returns ctx marked so that a gRPC channel dialed under it gives up as
+// soon as the channel reports TRANSIENT_FAILURE: the node refused or closed the connection, the TLS
+// handshake failed, or the name did not resolve. A new subscription's walk dials this way, so a node
+// that refuses costs it one connection attempt instead of the whole connect timeout, and the walk
+// reaches the next endpoint within the client's deadline, as an HTTP relay's dial fails at once on a
+// refused connection.
+//
+// Every other dial waits for READY until its timeout, as a blocking dial does, and grpc-go retries
+// the connection meanwhile. A restore dials once and gives the subscription up when that dial fails
+// (handleUpstreamDisconnect), so it must still catch a node that comes back within the timeout.
+func withDialGivingUpOnFailure(ctx context.Context) context.Context {
+	return context.WithValue(ctx, dialGivesUpOnFailureKey{}, true)
+}
+
+func dialGivesUpOnFailure(ctx context.Context) bool {
+	giveUp, _ := ctx.Value(dialGivesUpOnFailureKey{}).(bool)
+	return giveUp
+}
+
+// transientFailureReason returns why conn's last connection attempt failed, as grpc-go words it,
+// and false when conn connected meanwhile. A channel in TRANSIENT_FAILURE fails a call at once,
+// without the network, with that reason. grpc-go waits its reconnect backoff (about a second)
+// before it tries again, so the call cannot reach the node; if it ever did, the channel is up and
+// the call is cancelled unsent.
+func transientFailureReason(ctx context.Context, conn *grpc.ClientConn) (reason string, failed bool) {
+	probeCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	_, err := conn.NewStream(probeCtx, &grpc.StreamDesc{}, "/grpc.health.v1.Health/Check")
+	if err == nil {
+		return "", false
+	}
+	return status.Convert(err).Message(), true
+}
+
+// connectAttemptFailures name a failed connection attempt by the words grpc-go's reason holds, in
+// the router's own words, which the connection classifier reads (common.DetectConnectionError). The
+// first row whose words the reason holds wins.
+var connectAttemptFailures = []struct {
+	words  []string
+	reason string
+}{
+	{[]string{"connection refused"}, "connection refused"},
+	{[]string{"connection reset"}, "connection reset by peer"},
+	{[]string{"network is unreachable"}, "network is unreachable"},
+	{[]string{"no route to host"}, "no route to host"},
+	{[]string{"no such host"}, "dns resolution failed"},
+	{[]string{"produced zero addresses"}, "dns resolution failed"},
+	{[]string{"server preface", "eof"}, "the node closed the connection before the HTTP/2 handshake: unexpected EOF"},
+	{[]string{"authentication handshake failed"}, "the TLS handshake failed"},
+}
+
+// connectAttemptFailure is the error of a connection attempt that failed for grpc-go's reason. The
+// reason itself is not kept: it names the address dialed, and with it whatever of the node's URL
+// reached the dial target, which the node-address redaction cannot know to remove. A reason no row
+// names is "the connection attempt failed".
+func connectAttemptFailure(reason string) error {
+	lowered := strings.ToLower(reason)
+	for _, row := range connectAttemptFailures {
+		matched := true
+		for _, word := range row.words {
+			matched = matched && strings.Contains(lowered, word)
+		}
+		if matched {
+			return fmt.Errorf("the connection attempt failed: %s", row.reason)
+		}
+	}
+	return errors.New("the connection attempt failed")
 }
 
 // GetConn returns the underlying grpc.ClientConn for stream operations

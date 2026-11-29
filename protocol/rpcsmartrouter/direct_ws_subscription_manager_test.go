@@ -197,10 +197,14 @@ func (ms *mockSubscriptionServer) handleWS(w http.ResponseWriter, r *http.Reques
 		}
 
 		if refusal := ms.subscribeRefusal.Load(); refusal != nil {
+			errorObject := map[string]interface{}{"code": refusal.Code, "message": refusal.Message}
+			if refusal.Data != nil {
+				errorObject["data"] = refusal.Data
+			}
 			response := map[string]interface{}{
 				"jsonrpc": "2.0",
 				"id":      req.ID,
-				"error":   map[string]interface{}{"code": refusal.Code, "message": refusal.Message},
+				"error":   errorObject,
 			}
 			respBytes, _ := json.Marshal(response)
 			ms.safeWriteMessage(conn, websocket.TextMessage, respBytes)

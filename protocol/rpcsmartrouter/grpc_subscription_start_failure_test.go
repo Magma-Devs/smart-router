@@ -123,16 +123,31 @@ func TestGRPCSubscriptionStart_TheReasonCarriesNoNodeAddress(t *testing.T) {
 			},
 		},
 		{
+			// The dial gives up on the refused attempt (withDialGivingUpOnFailure), and grpc-go's
+			// reason names the address it resolved localhost to, which the reason does not keep.
 			name: "a node the router never reached, configured by name",
+			upstream: func(t *testing.T) (*DirectGRPCSubscriptionManager, []string) {
+				port := closedPort(t)
+				endpoint := &common.NodeUrl{Url: "grpc://localhost:" + port, GrpcConfig: common.GrpcConfig{AllowInsecure: true}}
+				manager := NewDirectGRPCSubscriptionManager(nil, "SUI", spectypes.APIInterfaceGrpc, []*common.NodeUrl{endpoint}, nil, nil, nil)
+				return manager, []string{"localhost", ":" + port, "127.0.0.1", "::1"}
+			},
+			check: func(t *testing.T, err error) {
+				require.Equal(t, common.RouterErrorConnectionRefused, common.DetectConnectionError(err), "%v", err)
+			},
+		},
+		{
+			// The url's path reaches the dial target, so grpc-go's reason names it: a credential
+			// there must not reach the log or relay_end either.
+			name: "a node whose url carries a path",
 			upstream: func(t *testing.T) (*DirectGRPCSubscriptionManager, []string) {
 				port := closedPort(t)
 				endpoint := &common.NodeUrl{Url: "grpc://localhost:" + port + "/sub-key", GrpcConfig: common.GrpcConfig{AllowInsecure: true}}
 				manager := NewDirectGRPCSubscriptionManager(nil, "SUI", spectypes.APIInterfaceGrpc, []*common.NodeUrl{endpoint}, nil, nil, nil)
-				manager.config.ConnectionTimeout = 300 * time.Millisecond
 				return manager, []string{"localhost", ":" + port, "sub-key"}
 			},
 			check: func(t *testing.T, err error) {
-				require.ErrorIs(t, err, context.DeadlineExceeded, "the cause is still there to classify")
+				require.ErrorContains(t, err, "the connection attempt failed")
 			},
 		},
 	} {

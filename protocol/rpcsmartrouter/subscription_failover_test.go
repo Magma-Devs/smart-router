@@ -260,11 +260,20 @@ func TestWSSubscribe_FailsOverOnlyPastRefusalsAnotherEndpointCouldServe(t *testi
 			name:    "rate limited: another endpoint is not",
 			refusal: rpcclient.JsonError{Code: 429, Message: "Too Many Requests"},
 		},
+		{
+			// CometBFT answers -32603 "Internal error" and puts the reason in data. Read from the
+			// message alone, the refusal was the node's internal error, and the walk asked every
+			// node and charged each.
+			name:         "CometBFT: a subscribe query that does not parse, the reason in data",
+			refusal:      rpcclient.JsonError{Code: -32603, Message: "Internal error", Data: "failed to parse query: offset 3: unexpected operator ="},
+			endsFailover: true,
+		},
 	}
 	for _, sc := range scenarios {
 		t.Run(sc.name, func(t *testing.T) {
-			verdict := common.ClassifyNodeErrorForRetry(common.GetChainFamilyOrDefault(wsFailoverChainID), common.TransportJsonRPC, sc.refusal.Code, sc.refusal.Message)
-			require.Equal(t, sc.endsFailover, verdict.IsNonRetryable, "precondition: the registry's verdict, the one an HTTP relay stops on")
+			text := common.JSONRPCErrorText(sc.refusal.Code, sc.refusal.Message, sc.refusal.Data)
+			verdict := common.ClassifyNodeErrorForRetry(common.GetChainFamilyOrDefault(wsFailoverChainID), common.TransportJsonRPC, sc.refusal.Code, text)
+			require.Equal(t, sc.endsFailover, verdict.IsNonRetryable, "precondition: the registry's verdict on the answer as a relay reads it, the one an HTTP relay stops on")
 
 			optimizer := &chargingOptimizer{charged: map[string]int{}}
 			manager, nodes := newWSFailoverManager(t, optimizer)
@@ -303,10 +312,11 @@ func TestWSSubscribe_FailsOverOnlyPastRefusalsAnotherEndpointCouldServe(t *testi
 // on the stream, where the listener ends the client's stream with it.
 func TestEveryEndpointWouldRefuse_ReadsTheErrorRegistry(t *testing.T) {
 	endpoints := newSubscriptionEndpoints("test", "no endpoints", wsFailoverChainID, nil, nil, nil)
-	jsonRPCAnswer := func(code int, message string) error {
+	jsonRPCAnswerWithData := func(code int, message string, data any) error {
 		return fmt.Errorf("failed to create upstream subscription: %w",
-			fmt.Errorf("upstream rejected subscribe: %w", &rpcclient.JsonError{Code: code, Message: message}))
+			fmt.Errorf("upstream rejected subscribe: %w", &rpcclient.JsonError{Code: code, Message: message, Data: data}))
 	}
+	jsonRPCAnswer := func(code int, message string) error { return jsonRPCAnswerWithData(code, message, nil) }
 	grpcAnswer := func(code codes.Code, message string) error {
 		return fmt.Errorf("failed to create stream: %w", status.Error(code, message))
 	}
@@ -320,6 +330,9 @@ func TestEveryEndpointWouldRefuse_ReadsTheErrorRegistry(t *testing.T) {
 		{"JSON-RPC method this node does not offer", jsonRPCAnswer(-32601, "the method eth_subscribe does not exist/is not available"), false},
 		{"JSON-RPC rate limit", jsonRPCAnswer(429, "Too Many Requests"), false},
 		{"JSON-RPC answer the registry does not know", jsonRPCAnswer(-31999, "the node says something new"), false},
+		{"CometBFT internal error whose data is a query that does not parse", jsonRPCAnswerWithData(-32603, "Internal error", "failed to parse query: offset 3: unexpected operator ="), true},
+		{"CometBFT internal error whose data is a query too long", jsonRPCAnswerWithData(-32603, "Internal error", "maximum query length exceeded"), true},
+		{"CometBFT internal error whose data is the node's own failure", jsonRPCAnswerWithData(-32603, "Internal error", "failed to subscribe: context deadline exceeded"), false},
 		{"gRPC InvalidArgument", grpcAnswer(codes.InvalidArgument, "invalid request"), true},
 		{"gRPC Aborted", grpcAnswer(codes.Aborted, "transaction aborted"), true},
 		{"gRPC Unavailable", grpcAnswer(codes.Unavailable, "connection refused"), false},
@@ -348,11 +361,10 @@ func redactedAttemptError(err error) error {
 	return redacted
 }
 
-// grpcFailoverDialTimeout bounds each gRPC dial in these tests. A dial to an endpoint that never
-// reaches READY waits the whole connect timeout out (NewUpstreamGRPCStreamConnection keeps the
-// WithBlock semantics of the dial it replaced), so every failover off a dead gRPC endpoint costs
-// one of these: the 30s default would make each scenario minutes long, and a loopback endpoint
-// is READY in a few milliseconds.
+// grpcFailoverDialTimeout bounds each gRPC dial in these tests. A subscribe's dial gives up on a
+// refused or closed connection at once (withDialGivingUpOnFailure), so a refusing endpoint costs
+// none of it; it bounds a dial that hangs instead, and a loopback endpoint is READY in a few
+// milliseconds.
 const grpcFailoverDialTimeout = 250 * time.Millisecond
 
 // refusingGRPCEndpoint accepts every TCP connection and closes it before the HTTP/2 handshake,
@@ -402,6 +414,14 @@ func newGRPCFailoverManager(t *testing.T, primary, backup []string) *DirectGRPCS
 // endpoints, primaries first.
 func newUnseededGRPCFailoverManager(t *testing.T, primary, backup []string) (*DirectGRPCSubscriptionManager, []*common.NodeUrl) {
 	t.Helper()
+	config := DefaultGRPCStreamingConfig()
+	config.ConnectionTimeout = grpcFailoverDialTimeout
+	return newUnseededGRPCFailoverManagerWithConfig(t, primary, backup, config)
+}
+
+// newUnseededGRPCFailoverManagerWithConfig is newUnseededGRPCFailoverManager with config.
+func newUnseededGRPCFailoverManagerWithConfig(t *testing.T, primary, backup []string, config *GRPCStreamingConfig) (*DirectGRPCSubscriptionManager, []*common.NodeUrl) {
+	t.Helper()
 	tier := func(addrs []string) []*common.NodeUrl {
 		endpoints := make([]*common.NodeUrl, 0, len(addrs))
 		for _, addr := range addrs {
@@ -410,8 +430,6 @@ func newUnseededGRPCFailoverManager(t *testing.T, primary, backup []string) (*Di
 		return endpoints
 	}
 	primaryTier, backupTier := tier(primary), tier(backup)
-	config := DefaultGRPCStreamingConfig()
-	config.ConnectionTimeout = grpcFailoverDialTimeout
 	manager := NewDirectGRPCSubscriptionManager(nil, "SUI", spectypes.APIInterfaceGrpc, primaryTier, backupTier, nil, config)
 	// Stopped before the upstreams, which were started first.
 	t.Cleanup(manager.Stop)
@@ -1029,4 +1047,31 @@ func TestSubscribeWithFailover_TheWarningForAnEarlierAttemptCarriesTheGUID(t *te
 		}
 	}
 	require.True(t, warned, "the walk warns about the attempt it moved past")
+}
+
+// A node that refuses the connection costs a new gRPC subscription one connection attempt, not the
+// connect timeout (MAG-4730). The walk's dial gives up on the failed attempt, so with the
+// production timeout of 30 s a client whose deadline is 5 s is still served by the backup after
+// two refusing primaries: one with nothing listening, one that closes the connection before the
+// handshake. Waiting the timeout out, the walk spent the client's deadline on the first primary and
+// never reached the backup.
+func TestGRPCSubscribe_ARefusingNodeCostsOneConnectionAttempt(t *testing.T) {
+	config := DefaultGRPCStreamingConfig()
+	require.Equal(t, 30*time.Second, config.ConnectionTimeout, "premise: the production connect timeout")
+	closing, backup := startRefusingGRPCEndpoint(t), startRestoreUpstream(t)
+	manager, endpoints := newUnseededGRPCFailoverManagerWithConfig(t, []string{"127.0.0.1:" + closedPort(t), closing.addr}, []string{backup.addr}, config)
+	for _, endpoint := range endpoints {
+		pool, err := manager.getOrCreatePool(endpoint)
+		require.NoError(t, err)
+		pool.descriptors.cache.Store("grpc.reflection.v1.ServerReflection.ServerReflectionInfo", streamingMethodDescriptor(t))
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	start := time.Now()
+
+	_, _, err := manager.StartSubscription(ctx, newGrpcSubscriptionMessageWithRequest(t, []byte(`{"host":"h"}`)), "dapp", "1.1.1.1", "conn-1", nil)
+	require.NoError(t, err, "the backup serves within the client's deadline")
+	require.Less(t, time.Since(start), 2*time.Second, "each refusing primary cost one attempt")
+	require.Equal(t, int32(1), closing.dials.Load(), "the closing primary is dialed once")
+	require.Eventually(t, func() bool { return backup.totalOpened() == 1 }, 5*time.Second, 10*time.Millisecond, "the backup opens the stream")
 }

@@ -542,11 +542,13 @@ func (se *subscriptionEndpoints) selectFromTiers(ctx context.Context, primary, b
 // the tiers before anything reads them, so the sticky check, the rotation ranks and the hold-off
 // all see only what is left.
 //
-// The walk has no time budget of its own: an endpoint that drops packets costs the pool's dial
-// timeout (30 s) per attempt, up to four of them at the default limit, and a WebSocket client's
-// connection reads nothing else meanwhile, since the subscribe runs on its read loop. ctx ends a
-// walk mid-way only where the client's context ends while the client is still subscribing: a
-// gRPC stream's does, a WebSocket connection's ends only after its read loop has returned.
+// The walk has no time budget of its own. A node that refuses or closes the connection costs an
+// attempt one connection try on both transports (on gRPC, withDialGivingUpOnFailure). An endpoint
+// that drops packets costs the pool's dial timeout (30 s) per attempt, up to four of them at the
+// default limit, and a WebSocket client's connection reads nothing else meanwhile, since the
+// subscribe runs on its read loop. ctx ends a walk mid-way only where the client's context ends
+// while the client is still subscribing: a gRPC stream's does, a WebSocket connection's ends only
+// after its read loop has returned.
 //
 // A subscribe used to try the one endpoint only, so a single refused connect failed it while
 // a healthy primary or backup went untried, until re-verification demoted the dead endpoint
@@ -632,12 +634,16 @@ func (e attemptNotSentError) Is(target error) bool { return target == errSubscri
 // nodeAnswerVerdict returns the error registry's verdict on the node's own answer that err, a
 // failed subscribe attempt, carries, and whether it carries one: a JSON-RPC error object
 // (WebSocket) or a gRPC status. The answer's type names its transport, whose registry rows read
-// it. The status's own message is read, not err's text: the wrapping is ours, not the node's.
+// it. The answer's own text is read, not err's: the wrapping is ours, not the node's. A JSON-RPC
+// answer is read as the relay path reads it (common.JSONRPCErrorText): an internal error's data
+// is part of its text, which is where CometBFT puts the reason, a subscribe query that does not
+// parse included.
 func (se *subscriptionEndpoints) nodeAnswerVerdict(err error) (common.NodeErrorClassification, bool) {
 	family := common.GetChainFamilyOrDefault(se.chainID)
 	var jsonRPCAnswer *rpcclient.JsonError
 	if errors.As(err, &jsonRPCAnswer) {
-		return common.ClassifyNodeErrorForRetry(family, common.TransportJsonRPC, jsonRPCAnswer.Code, jsonRPCAnswer.Message), true
+		text := common.JSONRPCErrorText(jsonRPCAnswer.Code, jsonRPCAnswer.Message, jsonRPCAnswer.Data)
+		return common.ClassifyNodeErrorForRetry(family, common.TransportJsonRPC, jsonRPCAnswer.Code, text), true
 	}
 	var grpcAnswer interface{ GRPCStatus() *status.Status }
 	if errors.As(err, &grpcAnswer) {

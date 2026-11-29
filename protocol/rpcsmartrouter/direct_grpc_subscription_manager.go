@@ -650,8 +650,10 @@ func (dgm *DirectGRPCSubscriptionManager) createNewSubscription(
 		}
 
 		// Get a connection, with this stream's slot counted on it already (see
-		// ReserveConnectionForStream); every failure below releases the slot.
-		conn, err = pool.ReserveConnectionForStream(ctx)
+		// ReserveConnectionForStream); every failure below releases the slot. A dial this needs
+		// gives up on the first failed connection attempt, so a node that refuses costs the walk
+		// one attempt, not the connect timeout (withDialGivingUpOnFailure).
+		conn, err = pool.ReserveConnectionForStream(withDialGivingUpOnFailure(ctx))
 		if err != nil {
 			return attemptNotSent(fmt.Errorf("failed to get connection: %w", err))
 		}

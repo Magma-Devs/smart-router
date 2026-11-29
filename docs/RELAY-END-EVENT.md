@@ -202,7 +202,7 @@ any relay, and its fields from what the subscription manager did:
 | answered from a subscription already open upstream: a second client's identical subscribe | `ok` | the open subscription's upstream | none |
 | answered itself: an unsubscribe while other clients share the subscription, an unsubscribe-all | `ok` | `""` | none |
 | sent the request and it failed upstream, including a node's JSON-RPC refusal, which the router does not pass through | `no_answer` | `""` | one, with the failure |
-| sent nothing: its rate limit or subscription caps, no WebSocket upstream configured, an unknown subscription id | `rejected_before_dispatch` | `""` | none |
+| sent nothing: its rate limit or subscription caps, no WebSocket upstream configured, an unknown subscription id, a WebSocket subscribe whose params cannot be built into a request (a params object with no `query`, a value that is neither an array nor an object) | `rejected_before_dispatch` | `""` | none |
 | got an answer upstream and then failed to set the subscription up | `router_error`, `PROTOCOL_SUBSCRIPTION_INIT_FAILED` | `""` | one |
 | failed to tear a client's subscriptions down for an unsubscribe-all | `router_error`, `PROTOCOL_SUBSCRIPTION_CLEANUP_FAILED` | `""` | none |
 
@@ -213,8 +213,9 @@ the subscribe failed: every endpoint it could try failed, or it reached the rela
 attempts are in the router's warning log ("subscribe failed on an endpoint, trying the next"), not
 in the event. Each of those lines carries the request's `GUID`, the event's own. A failure every
 endpoint would repeat ends the subscribe at the endpoint that gave it: a node's refusal the error
-registry rates non-retryable, or a gRPC request that is its own fault (JSON or a binary body the
-method's input message does not read, or a method that is not server-streaming).
+registry rates non-retryable, read with its `data` as a relay's is (a CometBFT subscribe query that
+does not parse is one), or a gRPC request that is its own fault (JSON or a binary body the method's
+input message does not read, or a method that is not server-streaming).
 
 The upstream is named by provider, as on every relay; the manager picks it by node URL, which may
 carry a credential. The messages a subscription pushes afterwards, and a subscription restored after
