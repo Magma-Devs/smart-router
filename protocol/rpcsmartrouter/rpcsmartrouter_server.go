@@ -5810,6 +5810,21 @@ func crossValidationOverridesPin(crossValidationEnabled bool, selectedProvider, 
 	return crossValidationEnabled && (selectedProvider != "" || stickiness != "")
 }
 
+// noProvidersForAddonError is the error an add-on request gets when selection hands it no
+// provider. The error is the same either way; only the line differs. The line is written when the
+// request has found no provider at all: nothing was sent and nothing was passed over for lag, so no
+// provider here can take the add-on right now. A request that already has an attempt out, or that
+// passed its providers over for lag, has only run out of further providers to add, and the attempts
+// it has may still answer. It gets the error without the line, so the line counts requests the
+// add-on had no provider for and not hedge rounds that found everyone busy (MAG-5843).
+func noProvidersForAddonError(ctx context.Context, err error, usedProviders *routersession.UsedProviders, addon string, extensions []*spectypes.Extension, consumerIP string) error {
+	format := utils.FormatError
+	if usedProviders.SessionsDispatched() > 0 || len(usedProviders.ConsistencySkips()) > 0 {
+		format = utils.FormatErrorSilent
+	}
+	return format("No Providers For Addon", err, utils.LogAttr("addon", addon), utils.LogAttr("extensions", extensions), utils.LogAttr("userIp", consumerIP), utils.LogAttr("GUID", ctx))
+}
+
 func (rpcss *RPCSmartRouterServer) sendRelayToEndpoint(
 	ctx context.Context,
 	numOfEndpoints int,
@@ -6218,7 +6233,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToEndpoint(
 	if err != nil {
 		if errors.Is(err, routersession.PairingListEmptyError) {
 			if addon != "" {
-				return outOfProviders(utils.FormatError("No Providers For Addon", err, utils.LogAttr("addon", addon), utils.LogAttr("extensions", extensions), utils.LogAttr("userIp", userData.ConsumerIp), utils.LogAttr("GUID", ctx)))
+				return outOfProviders(noProvidersForAddonError(ctx, err, usedProviders, addon, extensions, userData.ConsumerIp))
 			} else if len(extensions) > 0 && relayProcessor.GetAllowSessionDegradation() { // if we have no providers for that extension, use a regular provider, otherwise return the extension results
 				sessions, err = rpcss.sessionManager.GetSessions(ctx, numOfEndpoints, chainlib.GetComputeUnits(protocolMessage), usedProviders, reqBlock, addon, []*spectypes.Extension{}, chainlib.GetStateful(protocolMessage), virtualEpoch, stickiness, selectedProvider, sessionOpts)
 				if err != nil {
