@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -1346,14 +1347,35 @@ func RedactNodeAddress(text, nodeURL string) string {
 // it. A host with a dot in its name is matched wherever it stands as a whole word. A single-label
 // host, such as a compose service's name, is a word other text may use too: a gRPC package in the
 // caller's method name, or a word the error rows read, such as "host" in "no such host". It is
-// matched only where a dial names a host: after "lookup " or "://", and in front of its port.
+// matched only where a dial or a TLS check names a host: after "lookup " or "://", in front of its
+// port, and where Go's certificate check names the host it wanted ("…, not <host>", "…wanted to
+// match <host>"). A certificate's own names, which that check lists ("valid for a, b"), are the
+// certificate's and are kept.
+//
+// Each host's pattern is compiled once: the hosts are the configured node urls', so the cache is as
+// small as the configuration.
 func nodeHostInText(host string) *regexp.Regexp {
-	quoted := regexp.QuoteMeta(host)
-	if strings.Contains(host, ".") {
-		return regexp.MustCompile(`(?i)()\b` + quoted + `\b(?:\.?:\d+\b)?`)
+	if cached, found := nodeHostPatterns.Load(host); found {
+		if pattern, isPattern := cached.(*regexp.Regexp); isPattern {
+			return pattern
+		}
 	}
-	return regexp.MustCompile(`(?i)(\blookup |://)` + quoted + `\b\.?(?::\d+\b)?|\b` + quoted + `\.?:\d+\b`)
+	quoted := regexp.QuoteMeta(host)
+	var pattern *regexp.Regexp
+	if strings.Contains(host, ".") {
+		pattern = regexp.MustCompile(`(?i)()\b` + quoted + `\b(?:\.?:\d+\b)?`)
+	} else {
+		pattern = regexp.MustCompile(`(?i)(\blookup |://|, not |wanted to match )` + quoted + `\b\.?(?::\d+\b)?|\b` + quoted + `\.?:\d+\b`)
+	}
+	stored, _ := nodeHostPatterns.LoadOrStore(host, pattern)
+	if storedPattern, isPattern := stored.(*regexp.Regexp); isPattern {
+		return storedPattern
+	}
+	return pattern
 }
+
+// nodeHostPatterns holds nodeHostInText's pattern for each host.
+var nodeHostPatterns sync.Map
 
 // nodeHostName is the host nodeURL names, read as utils.RedactURL reads it, with or without a
 // scheme, and without the dot that ends a fully qualified name. It is "" for an IP address, which

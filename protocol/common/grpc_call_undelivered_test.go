@@ -120,6 +120,18 @@ func TestRedactNodeAddress(t *testing.T) {
 			want:    "dial tcp: lookup [address]: no such host",
 		},
 		{
+			name:    "a single-label host where Go's certificate check names the host it wanted, and not in the certificate's names",
+			nodeURL: "grpcs://sui-node:9090",
+			text:    "tls: failed to verify certificate: x509: certificate is valid for sui-node.internal.example, not sui-node",
+			want:    "tls: failed to verify certificate: x509: certificate is valid for sui-node.internal.example, not [address]",
+		},
+		{
+			name:    "a single-label host a certificate with no names was checked against",
+			nodeURL: "grpcs://sui-node:9090",
+			text:    "x509: certificate is not valid for any names, but wanted to match sui-node",
+			want:    "x509: certificate is not valid for any names, but wanted to match [address]",
+		},
+		{
 			name:    "an IPv6 node with a zone",
 			nodeURL: "grpc://[fe80::1%25en0]:9090",
 			text:    "dial tcp [fe80::1%en0]:9090: connect: connection refused",
@@ -214,4 +226,12 @@ func TestWithoutNodeAddress_LeavesAnErrorWithNothingToReplace(t *testing.T) {
 	err := errors.New("waiting for a free grpc client: context deadline exceeded")
 	require.Same(t, err, WithoutNodeAddress(err, "grpc://node.example:9090"))
 	require.NoError(t, WithoutNodeAddress(nil, "grpc://node.example:9090"))
+}
+
+// A host's pattern is compiled once, not for each error: every failed call to a node redacts its
+// error, so during an outage each one paid for a compile.
+func TestNodeHostInText_CompilesEachHostOnce(t *testing.T) {
+	for _, host := range []string{"node.example.com", "node"} {
+		require.Same(t, nodeHostInText(host), nodeHostInText(host), host)
+	}
 }

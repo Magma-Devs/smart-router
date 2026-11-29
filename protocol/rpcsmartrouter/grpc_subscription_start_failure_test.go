@@ -201,7 +201,6 @@ func TestGRPCSubscriptionStart_ARequestTheMethodCannotReadIsInvalidArgument(t *t
 		reason  string
 	}{
 		{"a JSON value of the wrong type", []byte(`{"host":5}`), "the request message is not valid JSON for the method", "failed to parse JSON request"},
-		{"a JSON field the input does not have", []byte(`{"no_such_field":"g"}`), "the request message is not valid JSON for the method", "failed to parse JSON request"},
 		{"a JSON array", []byte(`["g"]`), "the request message is not valid JSON for the method", "failed to parse JSON request"},
 		{"binary bytes that are not the input message", []byte{0x08, 0x01}, "the request message is not a valid protobuf message", "failed to parse proto request"},
 	} {
@@ -236,9 +235,10 @@ func TestGRPCSubscriptionStart_ARequestTheMethodCannotReadIsInvalidArgument(t *t
 	}
 }
 
-// The parser's error is kept in the reason as text: a message cut short inside the request reads
-// "unexpected EOF" to the parser, which is not a connection that closed.
-func TestGRPCSubscriptionStart_TheParsersErrorIsNotAConnectionError(t *testing.T) {
+// The parser's reason is kept as text, for the log, and is not wrapped: a message cut short inside
+// the request reads "unexpected EOF" to the parser, and errors.Is finds no io sentinel in the error.
+// relay_end still reads the words and books them as a closed connection (MAG-5835).
+func TestGRPCSubscriptionStart_TheParsersReasonIsKeptAsText(t *testing.T) {
 	upstream := startRestoreUpstream(t)
 	manager := newManagerAgainstUpstream(t, upstream.addr)
 	defer manager.Stop()
@@ -249,6 +249,19 @@ func TestGRPCSubscriptionStart_TheParsersErrorIsNotAConnectionError(t *testing.T
 	require.ErrorIs(t, err, chainlib.GrpcRequestNotProtobufError)
 	require.Contains(t, err.Error(), "unexpected EOF", "the parser's reason, for the log")
 	require.NotErrorIs(t, err, io.ErrUnexpectedEOF)
+}
+
+// A JSON field the subscription's input message does not have is skipped, as the single-reply path
+// skips it: the subscription starts, and the client gets the stream. Refused, the client was told
+// its request is invalid for a body the router's own single-reply path accepts.
+func TestGRPCSubscriptionStart_AJSONFieldTheInputDoesNotHaveIsSkipped(t *testing.T) {
+	upstream := startRestoreUpstream(t)
+	manager := newManagerAgainstUpstream(t, upstream.addr)
+	defer manager.Stop()
+	conn := dialRestoreListener(t, manager)
+
+	var payload []byte
+	require.NoError(t, openClientStreamWithBody(t, conn, []byte(`{"host":"good","no_such_field":"g"}`)).RecvMsg(&payload))
 }
 
 // A method the spec names as a subscription, which the node describes as a single-reply call, has

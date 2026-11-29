@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/golang/protobuf/jsonpb" //nolint:staticcheck // SA1019: jhump's dynamic.Message takes this package's Unmarshaler, which carries AllowUnknownFields
 	"github.com/golang/protobuf/proto"
 	"github.com/jhump/protoreflect/desc"
 	"github.com/jhump/protoreflect/dynamic"
@@ -758,9 +759,12 @@ func (dgm *DirectGRPCSubscriptionManager) createUpstreamStream(
 	if len(requestData) > 0 {
 		// Detect format and parse request data. A request the method's input message does not read
 		// is the client's to fix, and the client is told so (chainlib.grpcSubscriptionStartStatus).
-		// The parser's error is kept as text only: none of it is a fault of the connection.
+		// A JSON field the input message does not have is skipped, as the single-reply path's
+		// conversion skips it (routersession parseInputMessage), so a body that path accepts is not
+		// refused here. The parser's error is kept as text only, so errors.Is finds no transport
+		// sentinel in it; relay_end still reads its words (MAG-5835).
 		if requestData[0] == '{' || requestData[0] == '[' {
-			if err := inputMsg.UnmarshalJSON(requestData); err != nil {
+			if err := inputMsg.UnmarshalJSONPB(&jsonpb.Unmarshaler{AllowUnknownFields: true}, requestData); err != nil {
 				stream.CloseSend()
 				return nil, fmt.Errorf("failed to parse JSON request: %w: %v", chainlib.ErrSubscriptionRequestNotValidJSON, err)
 			}
