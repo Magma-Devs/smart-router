@@ -172,6 +172,15 @@ type RouterError struct {
 	// reset or EOF leaves the upstream possibly holding the request. Matters for writes, where a
 	// transaction we cannot prove undelivered may already be broadcast.
 	MayHaveReachedNode bool
+
+	// Class and Reason are a chain's own verdict's rulebook class and, on C3, its reason (PRD §2.3,
+	// §4.1, §7 Step 1): set where the verdict is registered, on a verdict that one family's table
+	// names and no other router code does, and the class this verdict's flags give (C2 not
+	// retryable, C3 data scope, C5 the node at fault). A spec row naming the verdict gives exactly
+	// these. Empty on a verdict the router itself relies on, which a row names without a class.
+	// TestFamilyOnlyVerdictsDeclareTheirClass holds both to the router's code.
+	Class  string
+	Reason string
 }
 
 func (le *RouterError) String() string {
