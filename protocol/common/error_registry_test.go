@@ -1144,6 +1144,59 @@ func TestClassifyError_GenericJsonRPCMappings(t *testing.T) {
 	}
 }
 
+// The generic duplicate rows are the EVM node software's words, read on a chain that serves EVM
+// JSON-RPC (rulebook R-0.2, R-L): one of the EVM or Quai family, whose go-quai keeps geth's
+// ErrAlreadyKnown at -32000, or one of any family whose spec enables eth_sendRawTransaction. Sei's
+// node, on a chain of the Cosmos SDK family, sends geth's -32000 "already known". Read on every chain,
+// any error that said "already known" was a duplicate: a read ended on the first node and the node
+// was never blamed (MAG-5489). On another chain the -32000 is unknown, and a chain's own duplicate
+// row still decides.
+func TestClassifyError_AlreadyKnownRowsAreReadWhereTheChainServesEVMJSONRPC(t *testing.T) {
+	messages := []string{"already known", "AlreadyKnown", "known transaction: 0xabc"}
+	for _, message := range messages {
+		assert.Same(t, RouterErrorChainTxAlreadyKnown, ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, -32000, message), "EVM, %q", message)
+		// A Quai duplicate stays a duplicate: not the node's fault.
+		assert.Same(t, RouterErrorChainTxAlreadyKnown, ClassifyError(nil, ChainFamilyQuai, TransportJsonRPC, -32000, message), "Quai, %q", message)
+		for _, family := range []ChainFamily{
+			ChainFamilySolana, ChainFamilyBitcoin, ChainFamilyStarknet, ChainFamilyNEAR, ChainFamilyXRP,
+			ChainFamilyCosmosSDK, ChainFamilySubstrate, ChainFamilyTron, ChainFamilyUnknown,
+		} {
+			assert.Same(t, RouterErrorUnknown, ClassifyError(nil, family, TransportJsonRPC, -32000, message), "%s, %q", family, message)
+		}
+		// A chain of another family, or of none, whose spec serves EVM JSON-RPC: Sei and Evmos
+		// (Cosmos SDK), the Substrate chains with an EVM, VeChain, a chain no family covers.
+		for _, family := range []ChainFamily{ChainFamilyCosmosSDK, ChainFamilySubstrate, ChainFamilyVeChain, ChainFamilyUnknown} {
+			scope := ChainScope{Family: family, ServesEVMJSONRPC: true}
+			assert.Same(t, RouterErrorChainTxAlreadyKnown, ClassifyErrorIn(nil, scope, TransportJsonRPC, -32000, message), "%s serving EVM JSON-RPC, %q", family, message)
+		}
+	}
+	assert.Same(t, RouterErrorChainTxAlreadyKnown, ClassifyError(nil, ChainFamilyXRP, TransportJsonRPC, 0, "tefALREADY"))
+	assert.Same(t, RouterErrorChainBitcoinAlreadyInChain, ClassifyError(nil, ChainFamilyBitcoin, TransportJsonRPC, -27, "Transaction already in block chain"))
+	assert.Same(t, RouterErrorChainStarknetDuplicateTx, ClassifyError(nil, ChainFamilyStarknet, TransportJsonRPC, 59, "A transaction with the same hash already exists in the mempool"))
+	assert.Same(t, RouterErrorChainExecutionReverted, ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, 3, "execution reverted: already known"),
+		"where the rows are read they keep their place: a revert is still read first")
+}
+
+// -32000 is the EVM node software's server error, NODE_SERVER_ERROR on a chain that serves EVM
+// JSON-RPC. On any other chain a -32000 no row reads is unknown under a 2xx, retried and not
+// blamed, and is read by its status under any other (MAG-5248 items 2 and 3, MAG-5489). It was
+// NODE_SERVER_ERROR on every chain: blamed on the node whatever the node meant by it.
+func TestClassifyError_UnmatchedMinus32000IsTheEVMNodeSoftwaresServerError(t *testing.T) {
+	const message = "some other server error"
+	assert.Same(t, RouterErrorNodeServerError, ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, -32000, message), "EVM")
+	assert.Same(t, RouterErrorNodeServerError, ClassifyError(nil, ChainFamilyQuai, TransportJsonRPC, -32000, message), "Quai")
+	assert.Same(t, RouterErrorNodeServerError, ClassifyErrorIn(nil, ChainScope{Family: ChainFamilyCosmosSDK, ServesEVMJSONRPC: true}, TransportJsonRPC, -32000, message),
+		"a Cosmos SDK chain that serves EVM JSON-RPC")
+	for _, family := range []ChainFamily{
+		ChainFamilySolana, ChainFamilyBitcoin, ChainFamilyStarknet, ChainFamilyNEAR, ChainFamilyXRP,
+		ChainFamilyCosmosSDK, ChainFamilySubstrate, ChainFamilyTron, ChainFamilyUnknown,
+	} {
+		assert.Same(t, RouterErrorUnknown, ClassifyError(nil, family, TransportJsonRPC, -32000, message), "%s, under a 2xx", family)
+		assert.Same(t, ClassifyError(nil, family, TransportJsonRPC, 503, "HTTP 503: "), ClassifyError(nil, family, TransportJsonRPC, -32000, "HTTP 503: "+message),
+			"%s, under a 503: the status decides", family)
+	}
+}
+
 // Besu's duplicate-submission wording is matched on whole words: "unknown transaction" is not a
 // duplicate, and reading it as one would stop the retry and pin a wallet to a node that never
 // took its transaction (MAG-4032).
@@ -1356,8 +1409,10 @@ func TestClassifyError_GenericGRPCMappings(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestClassifyError_NoShadowedMatchers(t *testing.T) {
-	// Tier 1: generic matchers, partitioned by transport
-	for transport, mappings := range genericErrorMappings {
+	// Tier 1: generic matchers, partitioned by transport, as a chain that serves EVM JSON-RPC reads
+	// them: every row in order, the onlyWhereEVMJSONRPC rows unwrapped. Any other chain reads the
+	// same rows without those.
+	for transport, mappings := range genericErrorMappingsWhereEVMJSONRPC {
 		t.Run(transport.String(), func(t *testing.T) {
 			checkMappingsForShadows(t, mappings)
 		})

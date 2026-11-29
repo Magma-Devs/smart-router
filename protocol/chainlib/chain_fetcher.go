@@ -2312,7 +2312,7 @@ func rateLimitedClassifiedReply(chainID string, chainMessage ChainMessageForSend
 		transport = common.ApiInterfaceToTransport(collection.CollectionData.ApiInterface)
 	}
 	if classified == nil {
-		classified = common.ClassifyError(nil, common.GetChainFamilyOrDefault(chainID), transport, status, message)
+		classified = common.ClassifyErrorIn(nil, common.ChainScopeOf(chainID), transport, status, message)
 	}
 	if classified == nil || !classified.Retryable || !classified.SubCategory.IsRateLimit() {
 		return nil
@@ -2356,7 +2356,7 @@ func NotAnAnswerReplyError(chainMessage ChainMessageForSend, data []byte, httpSt
 // a rate refusal it misses refuses the url at verification and has the tracker fail every poll
 // (MAG-4165). Client relays decide a rate limit by a 429 or a row only (MAG-5487).
 func RateLimitedErrorBody(chainID string, code int, message string) error {
-	classified := common.ClassifyError(nil, common.GetChainFamilyOrDefault(chainID), common.TransportJsonRPC, code, message)
+	classified := common.ClassifyErrorIn(nil, common.ChainScopeOf(chainID), common.TransportJsonRPC, code, message)
 	if classified == nil || !classified.Retryable || !classified.SubCategory.IsRateLimit() {
 		if !headReadWordingDecides(classified) || !common.RateLimitWording(message) {
 			return nil

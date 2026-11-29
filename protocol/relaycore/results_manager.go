@@ -350,7 +350,7 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 			if verdict, ok := common.ClassifyPrefix(nil, chainFamily, firstRecord(response.RelayResult, apiInterfaceOf(protocolMessage)), replyContext); ok {
 				nodeClassified = verdict.Classified()
 			} else {
-				nodeClassified = common.ClassifyError(nil, chainFamily, transport, errorCode, err.Error())
+				nodeClassified = common.ClassifyErrorIn(nil, common.ChainScopeOf(rp.chainID), transport, errorCode, err.Error())
 			}
 		}
 		// A batch whose every element is a rate limit by its own code and message is one, as the

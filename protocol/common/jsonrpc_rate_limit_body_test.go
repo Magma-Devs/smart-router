@@ -46,22 +46,25 @@ func TestJSONRPC_RateLimitBodyRowsStayNarrow(t *testing.T) {
 // "rate limit" and "enhance_your_calm" in a JSON-RPC error are no rate limit on any chain: wording
 // decides only through a chain row (rulebook Part IV 3.3), and a rate limit is an HTTP 429 or a
 // chain's own rate-limit or quota row. Read on every chain, a write whose every copy said so was
-// sent again (MAG-5487). Under -32000 the error is the -32000 row's; with no code it is unknown.
+// sent again (MAG-5487). The words change nothing: the error is what its code with any other text
+// is, the -32000 row's where the chain serves EVM JSON-RPC and unknown elsewhere (MAG-5489).
 func TestJSONRPC_RateLimitWordingIsNoRateLimit(t *testing.T) {
 	families := []ChainFamily{ChainFamilyEVM, ChainFamilySolana, ChainFamilyBitcoin, ChainFamilyUnknown}
 	// The 429 reason phrase alone is wording too: only a 429 the router wrote, or the 429 code a
 	// gateway mirrors into the body, decides a rate limit.
 	messages := []string{"rate limit exceeded", "Rate limit reached for requests", "enhance_your_calm", "Too many requests, please slow down", "TOO MANY REQUESTS"}
-	want := map[int]*RouterError{-32000: RouterErrorNodeServerError, 0: RouterErrorUnknown}
 	for _, family := range families {
-		for code, verdict := range want {
+		for _, code := range []int{-32000, 0} {
+			withOtherWords := ClassifyError(nil, family, TransportJsonRPC, code, "something went wrong")
 			for _, message := range messages {
 				got := ClassifyError(nil, family, TransportJsonRPC, code, message)
-				require.Same(t, verdict, got, "family %d, code %d, %q", family, code, message)
+				require.Same(t, withOtherWords, got, "family %d, code %d, %q", family, code, message)
 				require.False(t, got.SubCategory.IsRateLimit(), "family %d, code %d, %q", family, code, message)
 			}
 		}
 	}
+	require.Same(t, RouterErrorNodeServerError, ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, -32000, "rate limit exceeded"))
+	require.Same(t, RouterErrorUnknown, ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, 0, "rate limit exceeded"))
 }
 
 // What still decides a rate limit on JSON-RPC: a chain's own row (XRPL tooBusy) and the HTTP status.
