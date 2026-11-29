@@ -404,16 +404,19 @@ func TestSendRequest_DescriptorLookupThatCannotReachTheNodeCarriesNoAddress(t *t
 
 			// The router's connection may not have seen the node go yet, and a lookup on it then fails
 			// without naming the node. A failed lookup is not kept, so the next one asks again: retry
-			// until a lookup fails where the node is named, written as [address] or not, and check
-			// every error on the way.
+			// until a lookup fails where the node is named, written as [address] or not, or fails to
+			// borrow a client, which names nothing of the node; and check every error on the way.
 			namesTheNode := func(text string) bool {
 				return strings.Contains(text, "[address]") || addressInText.MatchString(text) || strings.Contains(text, "localhost")
+			}
+			borrowFailed := func(text string) bool {
+				return strings.Contains(text, "waiting for a free grpc client")
 			}
 			var errs []error
 			for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
 				_, err := conn.SendRequest(context.Background(), []byte(`{"value": 1}`), headers)
 				errs = append(errs, err)
-				if err != nil && namesTheNode(err.Error()) {
+				if err != nil && (namesTheNode(err.Error()) || borrowFailed(err.Error())) {
 					break
 				}
 				require.True(t, time.Now().Before(deadline), "no lookup failed on the node's address: %v", err)
