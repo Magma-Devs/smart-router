@@ -28,6 +28,11 @@ var jsonrpcChainFamilyRules = map[common.ChainFamily]struct {
 			return msg.CheckStellarResponseError
 		},
 	},
+	common.ChainFamilyNEAR: {
+		responseErrorChecker: func(msg *JsonrpcMessage) func(data []byte, httpStatusCode int) (bool, string) {
+			return msg.CheckNEARResponseError
+		},
+	},
 }
 
 // JsonrpcResponseErrorChecker returns the classifier for a single JSON-RPC reply on a chain of the
