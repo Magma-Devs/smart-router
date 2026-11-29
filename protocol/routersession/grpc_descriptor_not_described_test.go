@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -11,10 +12,12 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/fullstorydev/grpcurl"
 	"github.com/jhump/protoreflect/desc"
 	"github.com/jhump/protoreflect/grpcreflect"
+	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/utils"
 	"github.com/stretchr/testify/require"
@@ -145,6 +148,77 @@ func TestDescriptorResolver_TheMemoryDropsWhatHasLapsed(t *testing.T) {
 	require.Equal(t, 1, held(), "the 20 names that lapsed are dropped; the one just asked for is kept")
 	require.Error(t, resolver.rememberedNotDescribed("routertest.fresh.v1.Query", "Get"), "the name just asked for is still answered")
 	require.NoError(t, resolver.rememberedNotDescribed("routertest.lapsed0.v1.Query", "Get"), "a lapsed name is asked of the node again")
+}
+
+// The memory of undescribed services takes its names from requests, so it is bounded in size, not
+// only in time: at most undescribedLimit keys, each at most undescribedNameLimit bytes and held as
+// a copy. However many names it is given, and however long, it holds no more than that, and a name
+// cut from a request's method path does not keep that path alive.
+func TestDescriptorResolver_TheMemoryOfUndescribedNamesIsBounded(t *testing.T) {
+	resolver := NewGRPCDescriptorResolver(context.Background(), &common.GrpcConfig{ReflectionTimeout: time.Minute}, "grpc://node.example.com:9090",
+		&common.SafeSyncMap[string, *desc.MethodDescriptor]{},
+		func(context.Context) (*grpc.ClientConn, func(), error) { return nil, nil, errors.New("not used") })
+	held := func() map[string]time.Time {
+		resolver.memoryMu.Lock()
+		defer resolver.memoryMu.Unlock()
+		return maps.Clone(resolver.undescribed)
+	}
+
+	// More names than the record holds, all within one memory span.
+	for i := range 3 * undescribedLimit {
+		resolver.rememberNotDescribed(fmt.Sprintf("routertest.bounded%d.v1.Query", i))
+	}
+	require.LessOrEqual(t, len(held()), undescribedLimit)
+	require.Error(t, resolver.rememberedNotDescribed(fmt.Sprintf("routertest.bounded%d.v1.Query", 3*undescribedLimit-1), "Get"), "the latest name is remembered")
+
+	// A name longer than any service's is remembered by a digest of it.
+	long := "routertest." + strings.Repeat("x", undescribedNameLimit) + ".v1.Query"
+	resolver.rememberNotDescribed(long)
+	require.Error(t, resolver.rememberedNotDescribed(long, "Get"), "a long name is remembered too")
+	for name := range held() {
+		require.LessOrEqual(t, len(name), undescribedNameLimit, "no key is longer than the limit")
+	}
+
+	// The send path cuts the service out of the request's method path; the record keeps a copy.
+	path := "routertest.cut.v1.Query/" + strings.Repeat("m", 1<<20)
+	service, _ := rpcInterfaceMessages.ParseSymbol(path)
+	resolver.rememberNotDescribed(service)
+	require.Error(t, resolver.rememberedNotDescribed(service, "Get"))
+	for name := range held() {
+		if name == service {
+			require.NotSame(t, unsafe.StringData(path), unsafe.StringData(name), "the remembered name does not keep the request's method path alive")
+		}
+	}
+}
+
+// A name longer than any service's is remembered as well, by its digest: repeated requests for it
+// cost a node that serves no reflection one lookup, as any other name does.
+func TestDescriptorResolver_ALongNameTheNodeDoesNotDescribeCostsOneLookup(t *testing.T) {
+	var reflectionStreams atomic.Int32
+	lis := bufconn.Listen(1024 * 1024)
+	srv := grpc.NewServer(grpc.UnknownServiceHandler(func(_ any, stream grpc.ServerStream) error {
+		if method, _ := grpc.MethodFromServerStream(stream); strings.Contains(method, "ServerReflectionInfo") {
+			reflectionStreams.Add(1)
+		}
+		return status.Error(codes.Unimplemented, "unknown service")
+	}))
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(srv.Stop)
+	conn, err := grpc.NewClient("passthrough:///bufnet",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	g := newGRPCConnOverServer(t, &slowReflectionServer{conn: conn})
+
+	long := "routertest." + strings.Repeat("x", 4*undescribedNameLimit) + ".v1.Query"
+	requireNotDescribed(t, g, long, "Get")
+	first := reflectionStreams.Load()
+	require.Positive(t, first)
+	for range 10 {
+		requireNotDescribed(t, g, long, "Get")
+	}
+	require.Equal(t, first, reflectionStreams.Load(), "no reflection stream after the first answer for the long name")
 }
 
 // The warm-up sweep reads the node's service list. Like any read of the list, it allows one lookup

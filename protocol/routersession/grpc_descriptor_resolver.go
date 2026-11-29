@@ -2,8 +2,10 @@ package routersession
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -76,7 +78,9 @@ type GRPCDescriptorResolver struct {
 	// longer: a service the node starts describing is found within about one reflection-timeout.
 	// memoryMu guards every field below.
 	memoryMu sync.Mutex
-	// undescribed is when the node last said it does not describe a service.
+	// undescribed is when the node last said it does not describe a service, keyed by
+	// undescribedKey. Its names come from requests, so rememberNotDescribed bounds how many it holds
+	// and how long each key may be.
 	undescribed map[string]time.Time
 	// described is when a service's descriptor was last read. A method it lacks is not described:
 	// cacheServiceMethods stores every method of the service at that moment.
@@ -413,7 +417,7 @@ func (r *GRPCDescriptorResolver) cacheServiceMethods(serviceDescriptor *desc.Ser
 	r.memoryMu.Lock()
 	defer r.memoryMu.Unlock()
 	r.described[service] = time.Now()
-	delete(r.undescribed, service)
+	delete(r.undescribed, undescribedKey(service))
 }
 
 // memoryFor is how long the resolver remembers what the node does not describe: one
@@ -444,12 +448,12 @@ func (r *GRPCDescriptorResolver) answerFromMemory(service, methodName string) (m
 // missing from its service list read within the memory, once that read's one lookup of a service
 // the list leaves out has been made. nil when memory has no answer, and the caller asks the node.
 func (r *GRPCDescriptorResolver) rememberedNotDescribed(service, methodName string) error {
-	now, memory, listDecides := time.Now(), r.memoryFor(), r.listDecides()
+	key, now, memory, listDecides := undescribedKey(service), time.Now(), r.memoryFor(), r.listDecides()
 	r.memoryMu.Lock()
 	defer r.memoryMu.Unlock()
 	r.pruneLocked(now, memory)
 
-	if at, found := r.undescribed[service]; found && now.Sub(at) < memory {
+	if at, found := r.undescribed[key]; found && now.Sub(at) < memory {
 		return fmt.Errorf("%w: service %s", errNotDescribed, service)
 	}
 	if at, found := r.described[service]; found && now.Sub(at) < memory {
@@ -463,19 +467,47 @@ func (r *GRPCDescriptorResolver) rememberedNotDescribed(service, methodName stri
 	return nil
 }
 
-// rememberNotDescribed records that the node does not describe service.
+// undescribedLimit bounds how many service names the resolver remembers as undescribed. The record
+// starts over once it is full, as the reflection snapshot's record of missed names does: a name it
+// dropped is asked of the node again.
+const undescribedLimit = 1024
+
+// undescribedNameLimit is the longest service name the resolver keeps as it is, far longer than any
+// service's fully-qualified name. A longer name is kept as a digest of it (undescribedKey).
+const undescribedNameLimit = 512
+
+// undescribedKey is service's key in the record: the name itself, or, for a name longer than
+// undescribedNameLimit, a fixed-size digest of it. So a long name is remembered too, but the record
+// never holds more than undescribedNameLimit bytes of one. The digest starts with a NUL byte, which
+// no service name has, so it cannot be another name's key.
+func undescribedKey(service string) string {
+	if len(service) <= undescribedNameLimit {
+		return service
+	}
+	digest := sha256.Sum256([]byte(service))
+	return "\x00" + string(digest[:])
+}
+
+// rememberNotDescribed records that the node does not describe service. The names come from
+// requests, so the record is bounded in size as well as in time (pruneLocked): at most
+// undescribedLimit keys of at most undescribedNameLimit bytes each, held as copies, since a name cut
+// from a request's method path would keep the whole path alive.
 func (r *GRPCDescriptorResolver) rememberNotDescribed(service string) {
+	key := undescribedKey(service)
 	now, memory := time.Now(), r.memoryFor()
 	r.memoryMu.Lock()
 	defer r.memoryMu.Unlock()
 	r.pruneLocked(now, memory)
-	r.undescribed[service] = now
+	if _, found := r.undescribed[key]; !found && len(r.undescribed) >= undescribedLimit {
+		r.undescribed = make(map[string]time.Time)
+	}
+	r.undescribed[strings.Clone(key)] = now
 }
 
 // pruneLocked drops what has lapsed, at most once per memory span. An entry older than the memory is
 // never used, and it is dropped by the first read or write of the memory after a span has passed,
 // so the memory holds the names asked for within about two spans, whether or not new names keep
-// arriving. How many names a span can hold is not bounded here. memoryMu is held.
+// arriving. How many names a span can hold is bounded by rememberNotDescribed. memoryMu is held.
 func (r *GRPCDescriptorResolver) pruneLocked(now time.Time, memory time.Duration) {
 	if now.Sub(r.prunedAt) < memory {
 		return
@@ -543,7 +575,7 @@ func (r *GRPCDescriptorResolver) noteServiceList(services []string) {
 	defer r.memoryMu.Unlock()
 	r.listed, r.listedAt, r.listKnown, r.listAsked = listed, time.Now(), true, false
 	for service := range listed {
-		delete(r.undescribed, service)
+		delete(r.undescribed, undescribedKey(service))
 	}
 }
 
