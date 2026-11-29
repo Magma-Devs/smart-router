@@ -163,9 +163,11 @@ type DecisionInput struct {
 	IsDefaultApi bool
 	// Pinned is true when the request is a strict pin (PinnedByDirectives): router-stickiness, or
 	// router-select-provider without router-select-provider-allow-retry: true. A pinned request is
-	// answered by that upstream or not at all: Decide never retries or hedges it on another one
-	// (MAG-2280, MAG-4123). A router-select-provider sent with the allow-retry header is not Pinned
-	// and keeps its failover (MAG-5711).
+	// answered by the upstream selection holds it to, or not at all: Decide never retries or hedges it
+	// on another one (MAG-2280, MAG-4123). For a sticky request that upstream is the session's node for
+	// the request's method: its pin, or its gap pin for a method the pinned provider has no url for
+	// (MAG-5857). A router-select-provider sent with the allow-retry header is not Pinned and keeps its
+	// failover (MAG-5711).
 	Pinned bool
 	// IsGraphQLWrite is true when the request is a GraphQL mutation (MAG-5122). It turns off the
 	// Stateful rate-limit carve-out below: a GraphQL write is never re-sent, including when every

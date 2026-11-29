@@ -115,6 +115,13 @@ type CrossValidationPolicyResolver struct {
 	// (allCount - primaryCount), so the startup prediction counts the same backups that policy's count
 	// includes (MAG-2783). 0 until SetParticipantCounts runs.
 	backups int
+	// primaries is the primary count SetParticipantCounts resolved max-participants: primary against.
+	primaries int
+	// methodGaps, once SetMethodGaps wires it, counts the primaries (by group) and the backups with no
+	// url for a method in their config (node url methods lists), so "primary" and "all" resolve per
+	// request to the providers that can take its method (maxParticipantsBound), and the startup
+	// prediction counts per method (crossValidationShortfall).
+	methodGaps func(method string) (primariesByGroup map[string]int, backups int)
 }
 
 // policyKeySeparator joins the three identifiers in a policy key. NUL is used because it cannot appear in a
@@ -178,6 +185,7 @@ func (r *CrossValidationPolicyResolver) SetParticipantCounts(primaryCount, allCo
 		return
 	}
 	r.backups = max(allCount-primaryCount, 0)
+	r.primaries = primaryCount
 	for key, p := range r.policies {
 		switch p.MaxParticipants.Participants {
 		case participantsPrimary:
@@ -196,6 +204,50 @@ func (r *CrossValidationPolicyResolver) SetParticipantCounts(primaryCount, allCo
 		// resolveKnob/Resolve/the capacity guards only ever read Floor/Cap, so leaving it behind
 		// changes nothing for them.
 	}
+}
+
+// SetMethodGaps wires the count of providers with no url for a method in their config. With it,
+// max-participants: primary and all are the providers that can take the request's method: a provider a
+// node url methods list keeps the method off is left out of the policy's count, as it is left out of the
+// request's candidates, so the policy can be met whenever the providers that can take the method are up.
+// Without it, the counts SetParticipantCounts recorded apply to every method. Must be called once,
+// before the resolver serves any request; gaps is called per request and must be safe for concurrent use.
+func (r *CrossValidationPolicyResolver) SetMethodGaps(gaps func(method string) (primariesByGroup map[string]int, backups int)) {
+	if r == nil {
+		return
+	}
+	r.methodGaps = gaps
+}
+
+// methodGapCounts is methodGaps for method, or nothing when SetMethodGaps has not run.
+func (r *CrossValidationPolicyResolver) methodGapCounts(method string) (primariesByGroup map[string]int, backups int) {
+	if r == nil || r.methodGaps == nil {
+		return nil, 0
+	}
+	return r.methodGaps(method)
+}
+
+// maxParticipantsBound is a policy's max-participants bound for a request of method. A "primary" or
+// "all" bound counts only the providers that have a url for the method (SetMethodGaps); any other bound
+// is returned as configured.
+func (r *CrossValidationPolicyResolver) maxParticipantsBound(b Bound, method string) Bound {
+	if b.Participants != participantsPrimary && b.Participants != participantsAll {
+		return b
+	}
+	gapsByGroup, gapBackups := r.methodGapCounts(method)
+	if len(gapsByGroup) == 0 && gapBackups == 0 {
+		return b
+	}
+	gapPrimaries := 0
+	for _, n := range gapsByGroup {
+		gapPrimaries += n
+	}
+	n := max(r.primaries-gapPrimaries, 0)
+	if b.Participants == participantsAll {
+		n += max(r.backups-gapBackups, 0)
+	}
+	b.Floor = &n
+	return b
 }
 
 // participantBackups returns the backup count SetParticipantCounts recorded, 0 for a nil resolver.
@@ -565,7 +617,7 @@ func (r *CrossValidationPolicyResolver) Resolve(chainID, apiInterface, method st
 	}
 
 	eff := common.CrossValidationParams{
-		MaxParticipants:    resolveKnob(callerParams.MaxParticipants, callerPresent, policy.MaxParticipants, defaultEnabledMaxParticipants),
+		MaxParticipants:    resolveKnob(callerParams.MaxParticipants, callerPresent, r.maxParticipantsBound(policy.MaxParticipants, method), defaultEnabledMaxParticipants),
 		AgreementThreshold: resolveKnob(callerParams.AgreementThreshold, callerPresent, policy.AgreementThreshold, defaultEnabledAgreementThreshold),
 		// There is no caller header for min-groups, so it is resolved purely from the policy.
 		MinGroups: resolveKnob(0, false, policy.MinGroups, defaultEnabledMinGroups),
@@ -608,23 +660,40 @@ func (r *CrossValidationPolicyResolver) Resolve(chainID, apiInterface, method st
 	return eff, true
 }
 
-// headerlessParams returns what Resolve gives a request that sends no cross-validation headers, for every
-// ENABLED policy of the given chain/api: the shape the request-time capacity guard holds such a request to.
-// Its one caller is the startup prediction in crossValidationShortfall.
-func (r *CrossValidationPolicyResolver) headerlessParams(chainID, apiInterface string) []common.CrossValidationParams {
+// headerlessShape is one ENABLED policy's method and what Resolve gives a request of it that sends no
+// cross-validation headers: the shape the request-time capacity guard holds such a request to.
+type headerlessShape struct {
+	method string
+	params common.CrossValidationParams
+}
+
+// headerlessShapes returns the headerlessShape of every ENABLED policy of the given chain/api. Its callers
+// are the startup prediction in crossValidationShortfall and the boot advisory.
+func (r *CrossValidationPolicyResolver) headerlessShapes(chainID, apiInterface string) []headerlessShape {
 	if r == nil {
 		return nil
 	}
 	prefix := policyKeyPrefix(chainID, apiInterface)
-	var shapes []common.CrossValidationParams
+	var shapes []headerlessShape
 	for key, policy := range r.policies {
 		if !policy.Enabled || !strings.HasPrefix(key, prefix) {
 			continue
 		}
-		params, _ := r.Resolve(chainID, apiInterface, strings.TrimPrefix(key, prefix), common.CrossValidationParams{}, false)
-		shapes = append(shapes, params)
+		method := strings.TrimPrefix(key, prefix)
+		params, _ := r.Resolve(chainID, apiInterface, method, common.CrossValidationParams{}, false)
+		shapes = append(shapes, headerlessShape{method: method, params: params})
 	}
 	return shapes
+}
+
+// headerlessParams is headerlessShapes without the methods.
+func (r *CrossValidationPolicyResolver) headerlessParams(chainID, apiInterface string) []common.CrossValidationParams {
+	shapes := r.headerlessShapes(chainID, apiInterface)
+	params := make([]common.CrossValidationParams, 0, len(shapes))
+	for _, shape := range shapes {
+		params = append(params, shape.params)
+	}
+	return params
 }
 
 // resolveKnob computes one knob's effective value: start from the caller value (if present), else the

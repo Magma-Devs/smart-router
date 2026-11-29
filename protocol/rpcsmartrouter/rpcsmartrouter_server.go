@@ -214,6 +214,9 @@ func (rpcss *RPCSmartRouterServer) ServeRPCRequests(
 		primaryCount += len(group)
 	}
 	cvResolver.SetParticipantCounts(primaryCount, primaryCount+sessionManager.BackupProviderCount())
+	// A provider whose node urls' methods lists keep a method off is left out of "primary"/"all" for
+	// that method, as the request-time guard leaves it out of the method's candidates (MAG-5857).
+	cvResolver.SetMethodGaps(sessionManager.ProvidersLackingURLForMethod)
 	// Scoped to this endpoint: a policy for another chain or interface is not this endpoint's to check or
 	// to report (MAG-3604).
 	if len(cvResolver.PolicyRefs(listenEndpoint.ChainID, listenEndpoint.ApiInterface)) > 0 {
@@ -727,16 +730,17 @@ func (a *crossValidationFleetAdvisory) log() {
 	if len(a.unavailable) > 0 {
 		attrs = append(attrs, utils.LogAttr("unavailableProviders", a.unavailable))
 	}
-	// crossValidationShortfall counts every verified primary; the request-time guard counts only the
-	// candidates that serve the request's addon and extensions, so it can refuse with fewer.
-	const scope = "the count covers every verified primary; a request that needs an addon or extension draws only on the primaries serving it and can be refused with fewer"
+	// crossValidationShortfall counts every verified primary with a url for the policy's method; the
+	// request-time guard counts only the candidates that also serve the request's addon and extensions,
+	// so it can refuse with fewer.
+	const scope = "the count covers every verified primary that has a url for the policy's method (node url methods lists); a request that needs an addon or extension draws only on the primaries serving it and can be refused with fewer"
 	switch {
 	case len(a.configuredSizes) == 0:
 		utils.FormatWarning("ATTENTION: this endpoint has no configured primary, and cross-validation never draws on backup providers — the requests its cross-validation policies govern can never be met", nil,
 			append(attrs, utils.LogAttr("hint", "add primaries to the endpoint or remove its policies; requests without cross-validation are served from the backups"))...)
 	case a.configuredShort:
 		utils.FormatWarning("ATTENTION: the configured primaries cannot meet a cross-validation policy — the requests it governs are refused until the policy or the fleet changes", nil,
-			append(attrs, utils.LogAttr("hint", "a max-participants above the configured primaries is not a startup error: lower it or add primaries; "+scope))...)
+			append(attrs, utils.LogAttr("hint", "a max-participants above the configured primaries that can take the policy's method is not a startup error: lower it, add primaries, or give more primaries a node url for the method; "+scope))...)
 	default:
 		utils.FormatWarning("ATTENTION: the providers that passed startup verification cannot meet a cross-validation policy — the requests it governs are refused until the failed providers recover", nil,
 			append(attrs, utils.LogAttr("hint", "providers that failed verification are retried in the background; requests without cross-validation are served meanwhile; "+scope))...)
@@ -749,25 +753,37 @@ func (a *crossValidationFleetAdvisory) log() {
 // max-participants and the largest min-groups among the enabled policies it would refuse for that reason,
 // each 0 when none. Groups are judged by crossValidationGroupShortfall, the guards' own test.
 //
+// Each policy is judged by its own method's candidates, as the guard counts them: a provider whose node
+// urls' methods lists keep the method off is left out (SetMethodGaps, MAG-5857), so a numeric
+// max-participants or a min-groups that only the providers with a url for the method cannot meet is
+// predicted. Those providers are counted among the ones that passed verification; a configured primary
+// that failed it is counted as able to take every method until it is admitted.
+//
 // The prediction is for a request of the base collection. groupSizes counts every primary, while the guard
 // counts only the candidates that support the request's addon and extensions
 // (ProviderAndGroupCountsForRequest), a subset. A request scoped to an addon or extension can therefore be
 // refused when this predicts nothing; never the other way round.
 func crossValidationShortfall(resolver *CrossValidationPolicyResolver, chainID, apiInterface string, groupSizes map[string]int) (requiredProviders, requiredGroups int) {
-	providers := 0
-	for _, size := range groupSizes {
-		providers += size
-	}
-	for _, params := range resolver.headerlessParams(chainID, apiInterface) {
+	for _, shape := range resolver.headerlessShapes(chainID, apiInterface) {
+		params := shape.params
+		gapsByGroup, gapBackups := resolver.methodGapCounts(shape.method)
+		methodGroups := make(map[string]int, len(groupSizes))
+		providers := 0
+		for label, size := range groupSizes {
+			if size -= gapsByGroup[label]; size > 0 {
+				methodGroups[label] = size
+				providers += size
+			}
+		}
 		candidates := providers
 		if params.IncludeBackups {
 			// max-participants: all counts the backups as well, the way the request-time guard does (MAG-2783).
-			candidates += resolver.participantBackups()
+			candidates += max(resolver.participantBackups()-gapBackups, 0)
 		}
 		if params.MaxParticipants > candidates {
 			requiredProviders = max(requiredProviders, params.MaxParticipants)
 		}
-		if _, reason := crossValidationGroupShortfall(groupSizes, &params); reason != "" {
+		if _, reason := crossValidationGroupShortfall(methodGroups, &params); reason != "" {
 			requiredGroups = max(requiredGroups, params.MinGroups)
 		}
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -57,6 +58,15 @@ func StickyServiceScope(addon string, extensions []string) string {
 	sorted := append([]string(nil), extensions...)
 	sort.Strings(sorted)
 	return addon + "+" + strings.Join(sorted, ",")
+}
+
+// StickyGapScope names a session's gap pin, the pin for the methods its own pin's provider has no url
+// for in its config (node url methods lists). slot numbers the session's gap pins from 1, in the order
+// they are walked: a later slot holds a provider for a method no earlier slot's provider has a url for.
+// It is scope with a marker no service scope contains ("/" never appears in an add-on or extension
+// name), so every pod derives the same fleet key, and the same local key, for one session and slot.
+func StickyGapScope(scope string, slot int) string {
+	return scope + "/gap" + strconv.Itoa(slot)
 }
 
 // StickyLocalKey scopes the POD-LOCAL pin table the same way the fleet key is scoped. Without

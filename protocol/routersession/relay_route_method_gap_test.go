@@ -2,12 +2,14 @@ package routersession
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 )
 
@@ -43,6 +45,7 @@ func TestMethodGap_AStickySessionKeepsTheProviderThatHoldsItsFilter(t *testing.T
 	sessions, err = methodGapGet(t, csm, "eth_getFilterChanges", "session", "", GetSessionsOptions{})
 	require.NoError(t, err)
 	require.Equal(t, "filters", relayRouteProvider(t, sessions), "the filter is read on the node that created it")
+	require.Equal(t, "catchall", gapPinProvider(t, csm, "session", 1), "the eth_blockNumber node is the session's gap pin")
 }
 
 // A fleet-wide claim on a provider with no url for the request's method is not enforced for that
@@ -164,9 +167,10 @@ func TestMethodGap_AConfigWithoutListsIsJudgedAsBefore(t *testing.T) {
 
 	csm.stickySessions.Set("session", &StickySession{Provider: "first", Epoch: csm.atomicReadCurrentEpoch()})
 	root := ""
-	sessions, _ := csm.GetSessions(context.Background(), 1, 10, NewUsedProviders(nil), spectypes.LATEST_BLOCK, "", []*spectypes.Extension{{Name: "archive"}}, common.NO_STATE, 0, "session", "",
+	sessions, err := csm.GetSessions(context.Background(), 1, 10, NewUsedProviders(nil), spectypes.LATEST_BLOCK, "", []*spectypes.Extension{{Name: "archive"}}, common.NO_STATE, 0, "session", "",
 		GetSessionsOptions{InternalPath: &root, Method: "eth_getBalance"})
-	require.NotContains(t, sessions, "second", "methods lists do not move the session")
+	require.ErrorIs(t, err, SelectedProviderUnavailableError, "the session's provider cannot take the archive request, and a sticky request is not served by another provider")
+	require.Empty(t, sessions)
 	pin, ok := csm.stickySessions.Get("session")
 	require.True(t, ok)
 	require.Equal(t, "first", pin.Provider)
@@ -204,4 +208,230 @@ func TestMethodGap_AWebsocketUrlDoesNotGiveItsProviderAUrlForAMethod(t *testing.
 	pin, ok := csm.stickySessions.Get("session")
 	require.True(t, ok)
 	require.Equal(t, "callws", pin.Provider)
+}
+
+// gapPinProvider is the provider of the session's pod-local gap pin in slot (base collection), "" when
+// the slot is free.
+func gapPinProvider(t *testing.T, csm *ConsumerSessionManager, stickiness string, slot int) string {
+	t.Helper()
+	pin, ok := csm.stickySessions.Get(StickyLocalKey(StickyGapScope(StickyServiceScope("", nil), slot), stickiness))
+	if !ok {
+		return ""
+	}
+	return pin.Provider
+}
+
+// gapFleet is a pairing of a provider whose only url lists the filter methods, and three providers with
+// no list. names gives every provider's name; a session pinned to "filters" sends every other method to
+// one of the three.
+func gapFleet(t *testing.T) []*ConsumerSessionsWithProvider {
+	t.Helper()
+	providers := []*ConsumerSessionsWithProvider{
+		urlPickProvider("filters", methodsEndpoint(t, "http://127.0.0.1:1", "", "eth_newFilter", "eth_getFilterChanges")),
+	}
+	for i := 2; i <= 4; i++ {
+		providers = append(providers, urlPickProvider(fmt.Sprintf("full%d", i), methodsEndpoint(t, fmt.Sprintf("http://127.0.0.1:%d", i), "")))
+	}
+	return providers
+}
+
+// methodGapServedBy runs one GetSessions of method for the session and returns the provider that took it.
+func methodGapServedBy(t *testing.T, csm *ConsumerSessionManager, method, stickiness string) string {
+	t.Helper()
+	sessions, err := methodGapGet(t, csm, method, stickiness, "", GetSessionsOptions{})
+	require.NoError(t, err, method)
+	return relayRouteProvider(t, sessions)
+}
+
+// fleetClaimKey is the fake fleet store's key for the session's claim under scope.
+func fleetClaimKey(csm *ConsumerSessionManager, scope, stickiness string) string {
+	return csm.rpcEndpoint.ChainID + "|" + csm.rpcEndpoint.ApiInterface + "|" + scope + "|" + StickyIDDigest(stickiness)
+}
+
+// A session pinned to a provider with no url for some of its methods sends every such method to one
+// node, its gap pin, with three providers that could take them. A head read and the fetch of the block
+// it named are therefore answered by the same node, and the filter is still read where it was created.
+// Served by ordinary selection each time instead, the two scattered across the three providers.
+func TestMethodGap_ASessionsHeadReadAndFetchLandOnOneNode(t *testing.T) {
+	csm := lcCSM(t, gapFleet(t), nil)
+	for i := range 40 {
+		session := fmt.Sprintf("session-%d", i)
+		csm.stickySessions.Set(session, &StickySession{Provider: "filters", Epoch: csm.atomicReadCurrentEpoch()})
+		head := methodGapServedBy(t, csm, "eth_blockNumber", session)
+		require.NotEqual(t, "filters", head)
+		for range 3 {
+			require.Equal(t, head, methodGapServedBy(t, csm, "eth_getBlockByNumber", session), "session %d: the fetch goes to the head read's node", i)
+			require.Equal(t, head, methodGapServedBy(t, csm, "eth_blockNumber", session), "session %d", i)
+		}
+		require.Equal(t, "filters", methodGapServedBy(t, csm, "eth_getFilterChanges", session), "session %d: the filter is read where it was created", i)
+		pin, ok := csm.stickySessions.Get(session)
+		require.True(t, ok)
+		require.Equal(t, "filters", pin.Provider, "session %d keeps its pin", i)
+		require.Equal(t, head, gapPinProvider(t, csm, session, 1))
+	}
+}
+
+// The same with --shared-state: the session's claim names the filters provider, and its gap claim, a
+// claim of its own in the fleet store, takes every other method.
+func TestMethodGap_AFleetSessionsHeadReadAndFetchLandOnOneNode(t *testing.T) {
+	csm := lcCSM(t, gapFleet(t), nil)
+	store := newFakeSharedSticky()
+	csm.SetSharedStickyStore(store, 15*time.Minute)
+	heads := map[string]string{}
+	for i := range 40 {
+		session := fmt.Sprintf("session-%d", i)
+		store.claims[fleetClaimKey(csm, StickyServiceScope("", nil), session)] = StickySession{Provider: "filters", Epoch: csm.atomicReadCurrentEpoch()}
+		head := methodGapServedBy(t, csm, "eth_blockNumber", session)
+		require.NotEqual(t, "filters", head)
+		for range 3 {
+			require.Equal(t, head, methodGapServedBy(t, csm, "eth_getBlockByNumber", session), "session %d: the fetch goes to the head read's node", i)
+		}
+		require.Equal(t, "filters", methodGapServedBy(t, csm, "eth_getFilterChanges", session), "session %d", i)
+		heads[session] = head
+	}
+	for session, head := range heads {
+		require.Equal(t, "filters", store.claims[fleetClaimKey(csm, StickyServiceScope("", nil), session)].Provider, "%s: the claim stays", session)
+		require.Equal(t, head, store.claims[fleetClaimKey(csm, StickyGapScope(StickyServiceScope("", nil), 1), session)].Provider, "%s: the gap claim names the node", session)
+	}
+}
+
+// Two pods sharing a fleet store agree on a session's gap upstream: the first to need it claims it, and
+// the other adopts the claim. Without a shared gap claim, each pod picked its own.
+func TestMethodGap_TwoPodsAgreeOnTheGapClaim(t *testing.T) {
+	store := newFakeSharedSticky()
+	podA, podB := lcCSM(t, gapFleet(t), nil), lcCSM(t, gapFleet(t), nil)
+	podA.SetSharedStickyStore(store, 15*time.Minute)
+	podB.SetSharedStickyStore(store, 15*time.Minute)
+	for i := range 30 {
+		session := fmt.Sprintf("session-%d", i)
+		store.claims[fleetClaimKey(podA, StickyServiceScope("", nil), session)] = StickySession{Provider: "filters", Epoch: podA.atomicReadCurrentEpoch()}
+		head := methodGapServedBy(t, podA, "eth_blockNumber", session)
+		require.Equal(t, head, methodGapServedBy(t, podB, "eth_getBlockByNumber", session), "session %d: the other pod sends the fetch to the same node", i)
+		require.Equal(t, head, methodGapServedBy(t, podB, "eth_blockNumber", session), "session %d", i)
+	}
+}
+
+// A method the gap pin's provider has no url for either gets the next gap pin, and each method then keeps
+// its node: the second gap pin does not replace the first. g1 alone has eth_blockNumber and
+// eth_getBlockByNumber, and g2 alone has eth_call, so neither gap pin can take the other's methods.
+func TestMethodGap_AMethodTheGapPinCannotTakeGetsTheNextGapPin(t *testing.T) {
+	fleet := func(t *testing.T) []*ConsumerSessionsWithProvider {
+		return []*ConsumerSessionsWithProvider{
+			urlPickProvider("filters", methodsEndpoint(t, "http://127.0.0.1:1", "", "eth_newFilter", "eth_getFilterChanges")),
+			urlPickProvider("g1", methodsEndpoint(t, "http://127.0.0.1:2", "", "eth_blockNumber", "eth_getBlockByNumber")),
+			urlPickProvider("g2", methodsEndpoint(t, "http://127.0.0.1:3", "", "eth_call")),
+		}
+	}
+	walk := func(t *testing.T, csm *ConsumerSessionManager) {
+		t.Helper()
+		for range 3 {
+			require.Equal(t, "g1", methodGapServedBy(t, csm, "eth_blockNumber", "session"))
+			require.Equal(t, "g2", methodGapServedBy(t, csm, "eth_call", "session"))
+			require.Equal(t, "g1", methodGapServedBy(t, csm, "eth_getBlockByNumber", "session"))
+			require.Equal(t, "filters", methodGapServedBy(t, csm, "eth_getFilterChanges", "session"))
+		}
+	}
+	t.Run("pod-local", func(t *testing.T) {
+		csm := lcCSM(t, fleet(t), nil)
+		csm.stickySessions.Set("session", &StickySession{Provider: "filters", Epoch: csm.atomicReadCurrentEpoch()})
+		walk(t, csm)
+		require.Equal(t, [2]string{"g1", "g2"}, [2]string{gapPinProvider(t, csm, "session", 1), gapPinProvider(t, csm, "session", 2)})
+	})
+	t.Run("--shared-state", func(t *testing.T) {
+		csm := lcCSM(t, fleet(t), nil)
+		store := newFakeSharedSticky()
+		csm.SetSharedStickyStore(store, 15*time.Minute)
+		store.claims[fleetClaimKey(csm, StickyServiceScope("", nil), "session")] = StickySession{Provider: "filters", Epoch: csm.atomicReadCurrentEpoch()}
+		walk(t, csm)
+		require.Equal(t, "g1", store.claims[fleetClaimKey(csm, StickyGapScope(StickyServiceScope("", nil), 1), "session")].Provider)
+		require.Equal(t, "g2", store.claims[fleetClaimKey(csm, StickyGapScope(StickyServiceScope("", nil), 2), "session")].Provider)
+	})
+}
+
+// A write in a sticky session goes to the node that answers the session's requests for its method, and to
+// no other: for a method the session's provider has no url for, the gap pin's node. That holds for the
+// write that creates the gap pin and for one that follows a read, with and without --shared-state. Served
+// unpinned, a write was broadcast to every provider.
+func TestMethodGap_AStickyWriteGoesToTheGapNodeOnly(t *testing.T) {
+	write := func(t *testing.T, csm *ConsumerSessionManager, session string) string {
+		t.Helper()
+		root := ""
+		sessions, err := csm.GetSessions(context.Background(), 4, 10, NewUsedProviders(nil), spectypes.LATEST_BLOCK, "", nil, common.CONSISTENCY_SELECT_ALL_PROVIDERS, 0, session, "",
+			GetSessionsOptions{InternalPath: &root, Method: "eth_sendRawTransaction"})
+		require.NoError(t, err)
+		return relayRouteProvider(t, sessions)
+	}
+	modes := map[string]func(t *testing.T, csm *ConsumerSessionManager, session string){
+		"pod-local": func(t *testing.T, csm *ConsumerSessionManager, session string) {
+			csm.stickySessions.Set(session, &StickySession{Provider: "filters", Epoch: csm.atomicReadCurrentEpoch()})
+		},
+		"--shared-state": func(t *testing.T, csm *ConsumerSessionManager, session string) {
+			store := newFakeSharedSticky()
+			csm.SetSharedStickyStore(store, 15*time.Minute)
+			store.claims[fleetClaimKey(csm, StickyServiceScope("", nil), session)] = StickySession{Provider: "filters", Epoch: csm.atomicReadCurrentEpoch()}
+		},
+	}
+	for name, pin := range modes {
+		t.Run(name, func(t *testing.T) {
+			for i := range 10 {
+				csm := lcCSM(t, gapFleet(t), nil)
+				pin(t, csm, "write-first")
+				node := write(t, csm, "write-first")
+				require.Equal(t, node, write(t, csm, "write-first"), "run %d: the next write goes to the same node", i)
+				require.Equal(t, node, methodGapServedBy(t, csm, "eth_getTransactionReceipt", "write-first"), "run %d: the receipt is read where the write went", i)
+
+				csm = lcCSM(t, gapFleet(t), nil)
+				pin(t, csm, "read-first")
+				head := methodGapServedBy(t, csm, "eth_blockNumber", "read-first")
+				require.Equal(t, head, write(t, csm, "read-first"), "run %d: the write goes to the gap pin's node", i)
+			}
+		})
+	}
+}
+
+// A gap pin is a pin. Its node behind the block a request needs refuses the request, with no other
+// provider asked, as the session's own pin's node does (the consistency gate). Its node out of rotation
+// moves the gap pin, as it moves the session's own pin (MAG-4826).
+func TestMethodGap_AGapPinIsAPin(t *testing.T) {
+	csm := lcCSM(t, gapFleet(t), nil)
+	csm.stickySessions.Set("session", &StickySession{Provider: "filters", Epoch: csm.atomicReadCurrentEpoch()})
+	gap := methodGapServedBy(t, csm, "eth_blockNumber", "session")
+
+	csm.providerOptimizer.AppendSyncData(gap, uint64(behindBlock), provideroptimizer.SyncReference{})
+	_, err := methodGapGet(t, csm, "eth_getBlockByNumber", "session", "", GetSessionsOptions{RequiredBlock: requiredBlock})
+	require.ErrorIs(t, err, SelectedProviderUnavailableError, "the gap pin's node is behind the block, and the request is not served elsewhere")
+	require.Equal(t, gap, gapPinProvider(t, csm, "session", 1), "the gap pin stays")
+
+	for _, provider := range csm.pairing {
+		if provider.PublicAddress == gap {
+			for _, endpoint := range provider.Endpoints {
+				switchOff(t, endpoint)
+			}
+		}
+	}
+	moved := methodGapServedBy(t, csm, "eth_blockNumber", "session")
+	require.NotEqual(t, gap, moved, "the gap pin's node is out of rotation, so the gap pin moves")
+	require.NotEqual(t, "filters", moved)
+	require.Equal(t, moved, gapPinProvider(t, csm, "session", 1))
+	require.Equal(t, moved, methodGapServedBy(t, csm, "eth_getBlockByNumber", "session"))
+	require.Equal(t, "filters", methodGapServedBy(t, csm, "eth_getFilterChanges", "session"), "the session's own pin stays")
+}
+
+// router-select-provider with router-select-provider-allow-retry next to router-stickiness: a selected
+// provider with no url for the method is passed over, and the session's pin for the method decides, its
+// gap pin here. The request is never served by whichever provider the pool would pick. A strict selection
+// of that provider is refused.
+func TestMethodGap_AnAllowRetrySelectionInAStickySessionFollowsTheSession(t *testing.T) {
+	providers := append(gapFleet(t), urlPickProvider("callonly", methodsEndpoint(t, "http://127.0.0.1:5", "", "eth_call")))
+	csm := lcCSM(t, providers, nil)
+	csm.stickySessions.Set("session", &StickySession{Provider: "filters", Epoch: csm.atomicReadCurrentEpoch()})
+	gap := methodGapServedBy(t, csm, "eth_blockNumber", "session")
+
+	for range 10 {
+		sessions, err := methodGapGet(t, csm, "eth_getBlockByNumber", "session", "callonly", GetSessionsOptions{SelectedProviderMayFailOver: true})
+		require.NoError(t, err)
+		require.Equal(t, gap, relayRouteProvider(t, sessions), "the session's gap pin takes the request")
+	}
+	_, err := methodGapGet(t, csm, "eth_getBlockByNumber", "session", "callonly", GetSessionsOptions{})
+	require.ErrorIs(t, err, SelectedProviderUnavailableError, "a strict selection is refused")
 }

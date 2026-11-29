@@ -423,6 +423,41 @@ func (csm *ConsumerSessionManager) BackupCountForRequest(addon string, extension
 	return len(csm.eligibleBackupAddresses(addon, extensions, newRelayRoute(nil, method), nil, ctx))
 }
 
+// ProvidersLackingURLForMethod counts the primaries, by cross-validation group (an empty label folds
+// into common.DefaultProviderGroup, as in ProviderGroupAssignments), and the backups this session
+// manager holds that have no url for method in their config (lacksURLForMethod, for a request of the
+// base collection). Cross-validation's max-participants: primary and all leave them out, so the policy
+// asks for the providers that can take the request's method, and the startup prediction counts the
+// candidates the request-time guard counts. Health plays no part: a provider counts by its node urls'
+// methods lists alone. method "" counts none.
+func (csm *ConsumerSessionManager) ProvidersLackingURLForMethod(method string) (primariesByGroup map[string]int, backups int) {
+	route := newRelayRoute(nil, method)
+	if route.method() == "" {
+		return nil, 0
+	}
+	csm.lock.RLock()
+	defer csm.lock.RUnlock()
+	for _, provider := range csm.pairing {
+		if provider == nil || !provider.lacksURLForMethod("", nil, route) {
+			continue
+		}
+		label := common.DefaultProviderGroup
+		if provider.GroupLabel != "" {
+			label = provider.GroupLabel
+		}
+		if primariesByGroup == nil {
+			primariesByGroup = map[string]int{}
+		}
+		primariesByGroup[label]++
+	}
+	for _, provider := range csm.backupProviders {
+		if provider != nil && provider.lacksURLForMethod("", nil, route) {
+			backups++
+		}
+	}
+	return primariesByGroup, backups
+}
+
 // ProviderAndGroupCountsForRequest returns the number of providers and the number of distinct group
 // labels among the providers that actually support the request's addon + extensions and have a url
 // for its method in their config — i.e. the concrete candidate set selection offers, not all valid
@@ -2081,8 +2116,10 @@ func (csm *ConsumerSessionManager) GetSessions(ctx context.Context, wantedProvid
 	// A resolved claim is then carried as selectedProvider rather than as stickiness. That is
 	// not a shortcut: under the fail-closed contract a fleet claim and a header-pinned provider
 	// have identical semantics — route here or fail — so reusing that path gives the guarantee
-	// exactly, and leaves the locked selection code untouched. With no store wired, stickiness
-	// passes through unchanged and keeps its pod-local meaning.
+	// exactly, and leaves the locked selection code untouched. For a method the claim's provider
+	// has no url for in its config, the claim carried is the session's gap claim
+	// (resolveStickyGapClaim), with the same semantics. With no store wired, stickiness passes
+	// through unchanged and keeps its pod-local meaning, gap pins included (stickyGapPinLocked).
 	//
 	// selectedProvider WINS over a sticky claim when both are present. That order predates this
 	// feature — getValidProviderAddresses handles selectedProvider and returns before it ever
@@ -2091,11 +2128,21 @@ func (csm *ConsumerSessionManager) GetSessions(ctx context.Context, wantedProvid
 	// deployments running --shared-state.
 	if stickiness != "" && selectedProvider == "" && csm.sharedSticky != nil {
 		resolved, localKey, stickyErr := csm.resolveStickyPin(ctx, stickiness, cuNeededForSession, requestedBlock, addon, common.GetExtensionNames(extensions), relayRoute, stateful)
+		if stickyErr == nil && csm.providerLacksURLForMethod(resolved, addon, common.GetExtensionNames(extensions), relayRoute) {
+			// The claim's provider has no url for this request's method in its config, so its node
+			// never answers this method. A claim is scoped by add-on and extensions, not by method:
+			// enforced here, it would refuse this method on the session for as long as it lives. The
+			// claim stays for the methods its provider serves, and this request is held to the
+			// session's gap claim instead, which every pod resolves to the same upstream.
+			resolved, localKey, stickyErr = csm.resolveStickyGapClaim(ctx, stickiness, cuNeededForSession, requestedBlock, addon, common.GetExtensionNames(extensions), relayRoute, stateful)
+		}
 		switch {
 		case errors.Is(stickyErr, PairingListEmptyError):
-			// This pod has no PRIMARY upstream to claim. Claims only ever name primaries today,
-			// so there is nothing here to be consistent with — and failing closed would buy the
-			// caller nothing while costing it the backup tier that ordinary traffic still gets.
+			// This pod has no PRIMARY upstream to claim (for a gap claim: none that has a url for
+			// the request's method, or every gap claim names one without). Claims only ever name
+			// primaries today, so there is nothing here to be consistent with — and failing closed
+			// would buy the caller nothing while costing it the backup tier that ordinary traffic
+			// still gets.
 			//
 			// Without this, an all-primaries-blocked incident hard-failed every NEW sticky
 			// session while identical traffic without the header was served from backups. Fail
@@ -2110,18 +2157,6 @@ func (csm *ConsumerSessionManager) GetSessions(ctx context.Context, wantedProvid
 			stickiness = ""
 		case stickyErr != nil:
 			return nil, stickyErr
-		case csm.providerLacksURLForMethod(resolved, addon, common.GetExtensionNames(extensions), relayRoute):
-			// The claim's provider has no url for this request's method in its config, so its node
-			// never answers this method. A claim is scoped by add-on and extensions, not by method:
-			// enforced, it would refuse this method on the session for as long as it lives. This
-			// request is served unpinned by a provider that can take it, and the claim stays for the
-			// methods its provider serves.
-			utils.FormatDebug("sticky session: the claimed provider has no url for the method, serving this request unpinned",
-				utils.LogAttr("provider", resolved),
-				utils.LogAttr("method", relayRoute.method()),
-				utils.LogAttr("chainID", csm.rpcEndpoint.ChainID),
-				utils.LogAttr("GUID", ctx))
-			stickiness = ""
 		default:
 			selectedProvider = resolved
 			stickiness = ""
@@ -2828,79 +2863,24 @@ func (csm *ConsumerSessionManager) selectProviderAddresses(ctx context.Context, 
 		return addresses, nil
 	}
 
-	// keepPin is set when this request is served by ordinary selection while the session keeps its
-	// provider (the sticky block below). The tail then does not re-pin the session.
-	keepPin := false
+	// pinKey is where the tail pins the provider ordinary selection picks for this sticky request: the
+	// session's own pin, one of its gap pins (stickyGapPinLocked), or nowhere ("").
+	pinKey := stickiness
 	if stickysession, ok := csm.stickySessions.Get(stickiness); ok {
-		// A sticky provider that already failed THIS request is not replaced (MAG-2280). The retry
-		// policy never retries a pinned request, so selection only sees this on a path nobody meant
-		// to take; falling through to ordinary selection here would be the silent substitution the
-		// pin exists to prevent. Refuse the way router-select-provider does, and keep the session's
-		// choice: the provider answered, it is not unusable.
-		if _, failedThisRequest := triedByThisRequest[stickysession.Provider]; failedThisRequest {
-			return nil, utils.FormatWarning(
-				"Sticky session provider cannot be retried",
-				SelectedProviderAlreadyFailedError,
-				utils.LogAttr("provider", stickysession.Provider),
-				utils.LogAttr("id", stickiness),
-				utils.LogAttr("addon", addon),
-				utils.LogAttr("extensions", extensions),
-				utils.LogAttr("GUID", ctx),
-			)
-		}
+		key, slot, pin := stickiness, 0, stickysession
 		if csm.providerLacksURLForMethodLocked(stickysession.Provider, addon, extensions, relayRoute) {
 			// The session's provider has no url for this request's method in its config, so its node
-			// never answers this method. This request goes to ordinary selection, and the session
-			// keeps its provider for the methods that provider serves: a filter created there is
-			// still read there. Moving the session would send its next request to a node that does
-			// not hold its state.
-			utils.FormatTrace("sticky session provider has no url for the method, serving this request elsewhere",
-				utils.LogAttr("provider", stickysession.Provider),
-				utils.LogAttr("id", stickiness),
-				utils.LogAttr("method", relayRoute.method()),
-				utils.LogAttr("GUID", ctx))
-			keepPin = true
-		} else if slices.Contains(validAddresses, stickysession.Provider) && !csm.methodURLsOutLocked(stickysession.Provider, addon, extensions, relayRoute) {
-			// A provider that is still a valid address but was set aside during this GetSessions
-			// call is BUSY, not unhealthy: its compute units for the epoch are spent, its session
-			// cap is reached, or its connection is not up. The session is not moved for that
-			// (MAG-4826): a sticky request is answered by its node or fails, so this one fails
-			// and the session keeps its node for the next request.
-			//
-			// Returning an error here is also what bounds the caller's refill loop. The caller adds
-			// a provider that cannot take the relay to ignoredProvidersList and calls back here for
-			// a replacement; handing the same provider back every time would be an unbounded spin
-			// under csm.lock.RLock that pegs a core and starves the next UpdateAllProviders writer,
-			// wedging the whole chain. The router-select-provider branch above carries the same guard.
-			// When the caller already holds a session (a refill after a success), it keeps that
-			// session and ignores this error.
-			if _, setAside := ignoredProvidersList[stickysession.Provider]; setAside {
-				return nil, utils.FormatWarning(
-					"Sticky session provider cannot take this request; a sticky request is not served by another provider",
-					SelectedProviderUnavailableError,
-					utils.LogAttr("provider", stickysession.Provider),
-					utils.LogAttr("id", stickiness),
-					utils.LogAttr("addon", addon),
-					utils.LogAttr("extensions", extensions),
-					utils.LogAttr("GUID", ctx),
-				)
+			// never answers this method. The session keeps that pin for the methods its provider
+			// serves (a filter created there is still read there), and this request goes to the
+			// session's gap pin: one node for every such method, so a head read and the fetch that
+			// follows it are answered by the same node.
+			key, slot, pin = csm.stickyGapPinLocked(stickiness, addon, extensions, relayRoute)
+			pinKey = key
+		}
+		if pin != nil {
+			if addresses, decided, err := csm.applyStickyPinLocked(ctx, key, stickiness, slot, pin, validAddresses, ignoredProvidersList, triedByThisRequest, addon, extensions, relayRoute); decided {
+				return addresses, err
 			}
-			addresses = []string{stickysession.Provider}
-			utils.FormatTrace("returning sticky session", utils.LogAttr("provider", stickysession.Provider), utils.LogAttr("id", stickiness), utils.LogAttr("GUID", ctx))
-			return addresses, nil
-		} else {
-			// No longer a valid address here: blocked by the health machinery (all endpoints
-			// disabled, consecutive failures), removed from the config, or not serving this
-			// request's addon or extension. Or every url it has for this request's method is out,
-			// which leaves it out of rotation for the request though another method keeps it
-			// unblocked (methodURLsOut, MAG-5667). That is the one case a sticky session moves
-			// (MAG-4826 D1): fall through to ordinary selection, and the tail of this function
-			// re-pins the session to whatever is chosen.
-			utils.FormatTrace("sticky session provider no longer valid, re-selecting",
-				utils.LogAttr("provider", stickysession.Provider),
-				utils.LogAttr("id", stickiness),
-				utils.LogAttr("GUID", ctx))
-			csm.stickySessions.Delete(stickiness)
 		}
 	}
 
@@ -3010,9 +2990,9 @@ func (csm *ConsumerSessionManager) selectProviderAddresses(ctx context.Context, 
 
 	// If stickiness is requested, store the first provider for future use
 	if stickiness != "" {
-		if !keepPin {
-			utils.FormatTrace("setting sticky session", utils.LogAttr("provider", providers[0]), utils.LogAttr("id", stickiness), utils.LogAttr("GUID", ctx))
-			csm.stickySessions.Set(stickiness, &StickySession{
+		if pinKey != "" {
+			utils.FormatTrace("setting sticky session", utils.LogAttr("provider", providers[0]), utils.LogAttr("id", stickiness), utils.LogAttr("gapPin", pinKey != stickiness), utils.LogAttr("GUID", ctx))
+			csm.stickySessions.Set(pinKey, &StickySession{
 				Provider: providers[0],
 				Epoch:    csm.atomicReadCurrentEpoch(),
 			})
@@ -3020,6 +3000,98 @@ func (csm *ConsumerSessionManager) selectProviderAddresses(ctx context.Context, 
 		return []string{providers[0]}, nil
 	}
 	return providers, nil
+}
+
+// applyStickyPinLocked serves one request on a pod-local sticky pin, stored under key: the session's
+// own pin (slot 0) or one of its gap pins. Either the pinned provider takes the request (addresses), or
+// the request fails without another provider being asked (err), or the pin no longer applies, so it is
+// dropped and decided is false: ordinary selection picks a provider, and the caller pins it under key.
+// csm.lock must be held.
+func (csm *ConsumerSessionManager) applyStickyPinLocked(ctx context.Context, key, stickiness string, slot int, pin *StickySession, validAddresses []string, ignoredProvidersList, triedByThisRequest map[string]struct{}, addon string, extensions []string, relayRoute *RelayRoute) (addresses []string, decided bool, err error) {
+	// A sticky provider that already failed THIS request is not replaced (MAG-2280). The retry
+	// policy never retries a pinned request, so selection only sees this on a path nobody meant
+	// to take; falling through to ordinary selection here would be the silent substitution the
+	// pin exists to prevent. Refuse the way router-select-provider does, and keep the session's
+	// choice: the provider answered, it is not unusable.
+	if _, failedThisRequest := triedByThisRequest[pin.Provider]; failedThisRequest {
+		return nil, true, utils.FormatWarning(
+			"Sticky session provider cannot be retried",
+			SelectedProviderAlreadyFailedError,
+			utils.LogAttr("provider", pin.Provider),
+			utils.LogAttr("id", stickiness),
+			utils.LogAttr("gapSlot", slot),
+			utils.LogAttr("addon", addon),
+			utils.LogAttr("extensions", extensions),
+			utils.LogAttr("GUID", ctx),
+		)
+	}
+	if slices.Contains(validAddresses, pin.Provider) && !csm.methodURLsOutLocked(pin.Provider, addon, extensions, relayRoute) {
+		// A provider that is still a valid address but was set aside during this GetSessions
+		// call is BUSY, not unhealthy: its compute units for the epoch are spent, its session
+		// cap is reached, its connection is not up, or it is behind the block the request needs.
+		// The session is not moved for that (MAG-4826): a sticky request is answered by the
+		// session's node for its method (the pinned one, or the gap pin's for a method the pinned
+		// provider has no url for) or fails, so this one fails and the session keeps its node for
+		// the next request.
+		//
+		// Returning an error here is also what bounds the caller's refill loop. The caller adds
+		// a provider that cannot take the relay to ignoredProvidersList and calls back here for
+		// a replacement; handing the same provider back every time would be an unbounded spin
+		// under csm.lock.RLock that pegs a core and starves the next UpdateAllProviders writer,
+		// wedging the whole chain. The router-select-provider branch carries the same guard.
+		// When the caller already holds a session (a refill after a success), it keeps that
+		// session and ignores this error.
+		if _, setAside := ignoredProvidersList[pin.Provider]; setAside {
+			return nil, true, utils.FormatWarning(
+				"Sticky session provider cannot take this request; a sticky request is not served by another provider",
+				SelectedProviderUnavailableError,
+				utils.LogAttr("provider", pin.Provider),
+				utils.LogAttr("id", stickiness),
+				utils.LogAttr("gapSlot", slot),
+				utils.LogAttr("addon", addon),
+				utils.LogAttr("extensions", extensions),
+				utils.LogAttr("GUID", ctx),
+			)
+		}
+		utils.FormatTrace("returning sticky session", utils.LogAttr("provider", pin.Provider), utils.LogAttr("id", stickiness), utils.LogAttr("gapSlot", slot), utils.LogAttr("GUID", ctx))
+		return []string{pin.Provider}, true, nil
+	}
+	// No longer a valid address here: blocked by the health machinery (all endpoints disabled,
+	// consecutive failures), removed from the config, or not serving this request's addon or
+	// extension. Or every url it has for this request's method is out, which leaves it out of
+	// rotation for the request though another method keeps it unblocked (methodURLsOut, MAG-5667).
+	// That is the one case a sticky pin moves (MAG-4826 D1): the caller falls through to ordinary
+	// selection and re-pins key to whatever is chosen.
+	utils.FormatTrace("sticky session provider no longer valid, re-selecting",
+		utils.LogAttr("provider", pin.Provider),
+		utils.LogAttr("id", stickiness),
+		utils.LogAttr("gapSlot", slot),
+		utils.LogAttr("GUID", ctx))
+	csm.stickySessions.Delete(key)
+	return nil, false, nil
+}
+
+// stickyGapPinLocked finds the gap pin a request of relayRoute's method uses, in a session whose own
+// pin names a provider with no url for that method in its config. The session's gap pins are walked
+// in slot order (StickyGapScope): the first one whose provider has a url for the method answers the
+// request. A free slot ends the walk (pin nil) and ordinary selection fills it, so a method no gap
+// pin's provider can take gets a gap pin of its own, and the methods already pinned stay where they
+// are. A slot is filled only for a method no earlier slot's provider has a url for, so each slot
+// names a different primary and the walk never needs more slots than there are primaries. key is ""
+// when every slot holds a provider with no url for the method. csm.lock must be held.
+func (csm *ConsumerSessionManager) stickyGapPinLocked(stickiness, addon string, extensions []string, relayRoute *RelayRoute) (key string, slot int, pin *StickySession) {
+	scope := StickyServiceScope(addon, extensions)
+	for slot = 1; slot <= len(csm.pairing); slot++ {
+		key = StickyLocalKey(StickyGapScope(scope, slot), stickiness)
+		gapPin, pinned := csm.stickySessions.Get(key)
+		if !pinned {
+			return key, slot, nil
+		}
+		if !csm.providerLacksURLForMethodLocked(gapPin.Provider, addon, extensions, relayRoute) {
+			return key, slot, gapPin
+		}
+	}
+	return "", 0, nil
 }
 
 // lastChanceCandidatesLocked is what the blocked-list fallback walks, in order: the blocked primaries
@@ -4972,7 +5044,37 @@ func (csm *ConsumerSessionManager) stickyCandidate(ctx context.Context, cuNeeded
 // find out" would let this pod invent its own upstream while a peer routes the same session
 // elsewhere, which is the split cross-pod stickiness exists to remove.
 func (csm *ConsumerSessionManager) resolveStickyPin(ctx context.Context, stickiness string, cuNeededForSession uint64, requestedBlock int64, addon string, extensions []string, relayRoute *RelayRoute, stateful uint32) (provider string, localKey string, err error) {
+	return csm.resolveStickyClaim(ctx, StickyServiceScope(addon, extensions), stickiness, cuNeededForSession, requestedBlock, addon, extensions, relayRoute, stateful)
+}
+
+// resolveStickyGapClaim resolves the session's gap claim for a request of relayRoute's method, when its
+// claim (resolveStickyPin) names a provider with no url for that method in its config. The gap claims
+// are walked in slot order (StickyGapScope), as the pod-local gap pins are (stickyGapPinLocked): the
+// first one whose provider has a url for the method is the request's upstream. A free slot gets this
+// pod's proposal, settled first-writer-wins like any claim; a proposal that loses to a peer's claim
+// for a provider without a url for the method moves the walk to the next slot. Every pod walks the
+// same keys in the same order and the store settles each slot once, so the fleet agrees on the gap
+// upstream as it agrees on the session's own. PairingListEmptyError when no slot can be used.
+func (csm *ConsumerSessionManager) resolveStickyGapClaim(ctx context.Context, stickiness string, cuNeededForSession uint64, requestedBlock int64, addon string, extensions []string, relayRoute *RelayRoute, stateful uint32) (provider string, localKey string, err error) {
 	scope := StickyServiceScope(addon, extensions)
+	csm.lock.RLock()
+	slots := len(csm.pairing)
+	csm.lock.RUnlock()
+	for slot := 1; slot <= slots; slot++ {
+		provider, localKey, err = csm.resolveStickyClaim(ctx, StickyGapScope(scope, slot), stickiness, cuNeededForSession, requestedBlock, addon, extensions, relayRoute, stateful)
+		if err != nil {
+			return "", localKey, err
+		}
+		if !csm.providerLacksURLForMethod(provider, addon, extensions, relayRoute) {
+			return provider, localKey, nil
+		}
+	}
+	return "", "", fmt.Errorf("%w: every gap claim of the sticky session names a provider with no url for the method", PairingListEmptyError)
+}
+
+// resolveStickyClaim resolves the fleet claim stored under scope for a sticky id: the session's own
+// claim (resolveStickyPin) or one of its gap claims (resolveStickyGapClaim).
+func (csm *ConsumerSessionManager) resolveStickyClaim(ctx context.Context, scope, stickiness string, cuNeededForSession uint64, requestedBlock int64, addon string, extensions []string, relayRoute *RelayRoute, stateful uint32) (provider string, localKey string, err error) {
 	localKey = StickyLocalKey(scope, stickiness)
 
 	if pin, ok := csm.stickySessions.Get(localKey); ok && pin.Confirmed && csm.stickyEpochValid(pin.Epoch) {
