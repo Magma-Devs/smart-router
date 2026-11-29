@@ -102,6 +102,30 @@ func TestRedactNodeAddress(t *testing.T) {
 			want:    "dial tcp: lookup [address]: no such host; nodes and fullnode stay",
 		},
 		{
+			name:    "a single-label host in a url and in front of its port",
+			nodeURL: "grpc://node:9090/node-key",
+			text:    "failed to create gRPC connector {url:grpc://node:9090/node-key}; failed to dial gRPC node:9090",
+			want:    "failed to create gRPC connector {url:grpc://[address]/[redacted]}; failed to dial gRPC [address]",
+		},
+		{
+			name:    "a single-label host that is also a package in the caller's method name",
+			nodeURL: "grpc://cosmos:9090",
+			text:    "no definition of cosmos.bank.v1beta1.Query from this node: dial tcp: lookup cosmos on 127.0.0.11:53: no such host",
+			want:    "no definition of cosmos.bank.v1beta1.Query from this node: dial tcp: lookup [address] on [address]: no such host",
+		},
+		{
+			name:    "a single-label host that is also a word of the fault",
+			nodeURL: "grpc://host:9090",
+			text:    "dial tcp: lookup host: no such host",
+			want:    "dial tcp: lookup [address]: no such host",
+		},
+		{
+			name:    "an IPv6 node with a zone",
+			nodeURL: "grpc://[fe80::1%25en0]:9090",
+			text:    "dial tcp [fe80::1%en0]:9090: connect: connection refused",
+			want:    "dial tcp [address]: connect: connection refused",
+		},
+		{
 			name:    "an IPv6 node",
 			nodeURL: "grpc://[2001:db8::7]:9090",
 			text:    "dial tcp [2001:db8::7]:9090: connect: connection refused",
@@ -163,6 +187,25 @@ func TestNewGRPCCallUndeliveredError_ReplacesTheNodesAddress(t *testing.T) {
 				require.Equal(t, wantCode, st.Code())
 				require.NotContains(t, st.Message(), "node.example", "the status message is the replaced text")
 			}
+		})
+	}
+}
+
+// A single-label host that is also a word the error rows read leaves that word in the text, so the
+// fault still classifies.
+func TestWithoutNodeAddress_ASingleLabelHostLeavesTheFaultsWords(t *testing.T) {
+	for _, tc := range []struct {
+		host, text string
+		want       *RouterError
+	}{
+		{"host", "dial tcp: lookup host: no such host", RouterErrorDNSFailure},
+		{"connection", `connection error: desc = "transport: Error while dialing: dial tcp 10.0.0.7:9090: connect: connection refused"`, RouterErrorConnectionRefused},
+		{"refused", `connection error: desc = "transport: Error while dialing: dial tcp 10.0.0.7:9090: connect: connection refused"`, RouterErrorConnectionRefused},
+	} {
+		t.Run(tc.host, func(t *testing.T) {
+			err := WithoutNodeAddress(errors.New(tc.text), "grpc://"+tc.host+":9090")
+			require.NotContains(t, err.Error(), "10.0.0.7")
+			require.Equal(t, tc.want, DetectConnectionError(err), "%v", err)
 		})
 	}
 }

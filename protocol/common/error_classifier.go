@@ -1318,8 +1318,10 @@ func (e *GRPCReplyLostError) Error() string {
 func (e *GRPCReplyLostError) Unwrap() error { return e.Err }
 
 // socketAddressInText is an IP address in a socket error, with its port when it has one: IPv4,
-// or IPv6 in brackets, the way Go's net package writes a connection's two ends.
-var socketAddressInText = regexp.MustCompile(`\[[0-9A-Fa-f:.%]*:[0-9A-Fa-f:.%]*\](?::\d+)?|\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b`)
+// or IPv6 in brackets, with its zone when it has one, the way Go's net package writes a
+// connection's two ends. An IPv6 address written without brackets, as in a certificate's names, is
+// not matched: without them it cannot be told from other text with colons.
+var socketAddressInText = regexp.MustCompile(`\[[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*(?:%[0-9A-Za-z._~%-]*)?\](?::\d+)?|\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b`)
 
 // RedactSocketAddresses replaces each IP address in text, and its port, with "[address]".
 func RedactSocketAddresses(text string) string {
@@ -1334,9 +1336,22 @@ func RedactSocketAddresses(text string) string {
 func RedactNodeAddress(text, nodeURL string) string {
 	text = utils.RedactSecrets(text)
 	if host := nodeHostName(nodeURL); host != "" {
-		text = regexp.MustCompile(`(?i)\b`+regexp.QuoteMeta(host)+`\b(?:\.?:\d+\b)?`).ReplaceAllString(text, "[address]")
+		text = nodeHostInText(host).ReplaceAllString(text, "${1}[address]")
 	}
 	return RedactSocketAddresses(text)
+}
+
+// nodeHostInText matches host where text names the node by it; group 1 is the text kept in front of
+// it. A host with a dot in its name is matched wherever it stands as a whole word. A single-label
+// host, such as a compose service's name, is a word other text may use too: a gRPC package in the
+// caller's method name, or a word the error rows read, such as "host" in "no such host". It is
+// matched only where a dial names a host: after "lookup " or "://", and in front of its port.
+func nodeHostInText(host string) *regexp.Regexp {
+	quoted := regexp.QuoteMeta(host)
+	if strings.Contains(host, ".") {
+		return regexp.MustCompile(`(?i)()\b` + quoted + `\b(?:\.?:\d+\b)?`)
+	}
+	return regexp.MustCompile(`(?i)(\blookup |://)` + quoted + `\b\.?(?::\d+\b)?|\b` + quoted + `\.?:\d+\b`)
 }
 
 // nodeHostName is the host nodeURL names, read as utils.RedactURL reads it, with or without a
