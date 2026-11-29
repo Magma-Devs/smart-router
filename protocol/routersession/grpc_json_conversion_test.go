@@ -2,9 +2,11 @@ package routersession
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -33,12 +35,26 @@ import (
 // anyHolder is a request message with a google.protobuf.Any field. A JSON body's Any names its type
 // in @type, and the conversion asks the node's reflection for that type.
 var anyHolder = sync.OnceValue(func() *desc.MessageDescriptor {
-	fdp := &descriptorpb.FileDescriptorProto{}
-	if err := prototext.Unmarshal([]byte(`
+	return holderMessage(`
 name: "routertest/any_holder.proto" package: "routertest.anyholder.v1" syntax: "proto3"
 dependency: "google/protobuf/any.proto"
 message_type { name: "Holder" field { name: "detail" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".google.protobuf.Any" } }
-`), fdp); err != nil {
+`)
+})
+
+// anyAndFlagHolder is a request message with a google.protobuf.Any field and a bool field.
+var anyAndFlagHolder = sync.OnceValue(func() *desc.MessageDescriptor {
+	return holderMessage(`
+name: "routertest/any_flag_holder.proto" package: "routertest.anyflag.v1" syntax: "proto3"
+dependency: "google/protobuf/any.proto"
+message_type { name: "Holder" field { name: "detail" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".google.protobuf.Any" } field { name: "flag" number: 2 label: LABEL_OPTIONAL type: TYPE_BOOL } }
+`)
+})
+
+// holderMessage is the message named Holder in the file fileText describes.
+func holderMessage(fileText string) *desc.MessageDescriptor {
+	fdp := &descriptorpb.FileDescriptorProto{}
+	if err := prototext.Unmarshal([]byte(fileText), fdp); err != nil {
 		panic(err)
 	}
 	fd, err := protodesc.NewFile(fdp, protoregistry.GlobalFiles)
@@ -50,7 +66,7 @@ message_type { name: "Holder" field { name: "detail" number: 1 label: LABEL_OPTI
 		panic(err)
 	}
 	return md
-})
+}
 
 // A conversion that fails because the attempt's own deadline cut off a lookup it needed ends as that
 // deadline, not as the caller's mistake (MAG-5676). The body's Any names a type only the node's
@@ -253,8 +269,8 @@ func TestGRPCParseInputMessage_TheFailureIsTheNodesOnlyWhenItsLookupCausedIt(t *
 	t.Run("a type name that carries the words of a missing import, answered NotFound", func(t *testing.T) {
 		// The caller names the type, and the NotFound text repeats it: words in the name that look
 		// like grpcreflect's cause line are still the node saying it does not describe the type.
-		crafted := []byte(`{"detail":{"@type":"type.googleapis.com/x caused by: File not found: y","a":1}}`)
-		err := convert(t, g, startSlowReflectionServer(t, 0).conn, crafted)
+		causeWordsName := []byte(`{"detail":{"@type":"type.googleapis.com/x caused by: File not found: y","a":1}}`)
+		err := convert(t, g, startSlowReflectionServer(t, 0).conn, causeWordsName)
 		require.ErrorIs(t, err, ErrGRPCRequestNotValidJSON)
 		require.NotErrorIs(t, err, ErrTypeLookupFailed)
 	})
@@ -289,6 +305,64 @@ func TestGRPCParseInputMessage_TheFailureIsTheNodesOnlyWhenItsLookupCausedIt(t *
 	})
 }
 
+// A value with the wrong type for its field is the caller's mistake, whatever its text says
+// (MAG-5676). The parser's error repeats the value, so a value can read like the parser's own
+// sentence for a type it could not resolve. A lookup the node failed decides only when the parser's
+// error is that sentence, alone or after the prefix an Any adds for what is nested in it.
+func TestGRPCParseInputMessage_AWrongValueIsTheCallersWhateverItsText(t *testing.T) {
+	g := &GRPCDirectRPCConnection{}
+	convert := func(t *testing.T, body string) error {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return g.parseInputMessage(ctx, []byte(body), dynamic.NewMessage(anyAndFlagHolder()), startFailingReflectionServer(t, codes.ResourceExhausted))
+	}
+	// unresolvedSentence is the parser's sentence for a type it could not resolve, as a JSON string.
+	unresolvedSentence := func(name string) string {
+		return strconv.Quote(fmt.Sprintf("unknown message type %q", name))
+	}
+	// The node's reflection fails every lookup, the well-known type's too; the parser reads that type
+	// without the node.
+	const duration = `"detail":{"@type":"type.googleapis.com/google.protobuf.Duration","value":"1s"}`
+
+	t.Run("control: a wrong value beside a well-known type the node failed to look up", func(t *testing.T) {
+		require.ErrorIs(t, convert(t, `{`+duration+`,"flag":"yes"}`), ErrGRPCRequestNotValidJSON)
+	})
+	t.Run("the same wrong value, worded as the parser's sentence for that type", func(t *testing.T) {
+		err := convert(t, `{`+duration+`,"flag":`+unresolvedSentence("google.protobuf.Duration")+`}`)
+		require.ErrorIs(t, err, ErrGRPCRequestNotValidJSON)
+		require.NotErrorIs(t, err, ErrTypeLookupFailed)
+	})
+	t.Run("a wrong value in an Any, worded as the parser's sentence for the Any's type", func(t *testing.T) {
+		// The Any names the request's own type, which the parser reads from the request's file once
+		// the node fails the lookup. The value's error comes after the Any's prefix.
+		err := convert(t, `{"detail":{"@type":"type.googleapis.com/routertest.anyflag.v1.Holder","flag":`+unresolvedSentence("routertest.anyflag.v1.Holder")+`}}`)
+		require.ErrorIs(t, err, ErrGRPCRequestNotValidJSON)
+		require.NotErrorIs(t, err, ErrTypeLookupFailed)
+	})
+	t.Run("a type only the node could describe, in an Any inside an Any", func(t *testing.T) {
+		err := convert(t, `{"detail":{"@type":"type.googleapis.com/google.protobuf.Any","value":{"@type":"type.googleapis.com/routertest.anyflag.v1.Unknown","a":1}}}`)
+		require.ErrorIs(t, err, ErrTypeLookupFailed)
+		require.NotErrorIs(t, err, ErrGRPCRequestNotValidJSON)
+	})
+}
+
+// A type name that is not a protobuf full name is the caller's mistake on every node (MAG-5676). No
+// node can describe it, so whether this node's reflection answered changes nothing.
+func TestGRPCParseInputMessage_ANameThatIsNoTypeNameIsTheCallersOnEveryNode(t *testing.T) {
+	g := &GRPCDirectRPCConnection{}
+	for _, name := range []string{"not a type name!", "x caused by: File not found: y"} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			body := []byte(`{"detail":{"@type":"type.googleapis.com/` + name + `","a":1}}`)
+			err := g.parseInputMessage(ctx, body, dynamic.NewMessage(anyHolder()), startFailingReflectionServer(t, codes.ResourceExhausted))
+			require.ErrorIs(t, err, ErrGRPCRequestNotValidJSON)
+			require.NotErrorIs(t, err, ErrTypeLookupFailed)
+		})
+	}
+}
+
 // deadlinePassedTimerPending is a context whose deadline has passed while its own timer has not fired
 // yet, so Err is still nil. A node that enforces the deadline a call carries can end a lookup with
 // DEADLINE_EXCEEDED in that window.
@@ -309,6 +383,6 @@ func TestGRPCParseInputMessage_ALookupEndedAtThePassedDeadlineIsThatDeadline(t *
 	g := &GRPCDirectRPCConnection{}
 	err := g.parseInputMessage(deadlinePassedTimerPending{context.Background()}, body, dynamic.NewMessage(anyHolder()), node.conn)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.NotErrorIs(t, err, ErrNoMethodDescriptor, "the deadline, not the node's gap")
+	require.NotErrorIs(t, err, ErrTypeLookupFailed, "the deadline, not the node's gap")
 	require.NotErrorIs(t, err, ErrGRPCRequestNotValidJSON)
 }

@@ -595,9 +595,9 @@ var ErrNoMethodDescriptor = errors.New("no definition of the gRPC method from th
 
 // ErrTypeLookupFailed is a JSON gRPC request the router could not convert to the method's message
 // because this node failed the lookup of a type the request names, such as a google.protobuf.Any's:
-// its reflection was throttled, unavailable, broken or incomplete. Nothing was sent to the node, and
-// another node may describe the type, so it is the node's gap, read as ErrNoMethodDescriptor is
-// (MAG-5676).
+// its reflection was throttled, unavailable, broken or incomplete, or the node does not serve
+// reflection. Nothing was sent to the node, and another node may describe the type, so it is the
+// node's gap, read as ErrNoMethodDescriptor is (MAG-5676).
 var ErrTypeLookupFailed = errors.New("this node's lookup of a type the request names failed")
 
 // ErrGRPCRequestNotValidJSON is a JSON gRPC request that is not JSON the method's message reads: it
@@ -2179,7 +2179,9 @@ func conversionContextErr(ctx context.Context) error {
 // FindSymbol, and the library reports a failure there only as an unknown type. Every failure is
 // kept except the node's answer that it does not describe the symbol at all (NotFound for the symbol
 // itself): a throttled, unavailable or broken reflection service, one the node does not serve, a
-// reply that does not parse, and a file the node serves without a file it imports.
+// reply that does not parse, and a file the node serves without a file it imports. A name that is
+// not a protobuf full name is not kept either: no node describes it, so the failure is the request's
+// whatever the node answered.
 type reflectionLookups struct {
 	grpcurl.DescriptorSource
 	failed map[string]error
@@ -2187,7 +2189,7 @@ type reflectionLookups struct {
 
 func (r *reflectionLookups) FindSymbol(fullyQualifiedName string) (desc.Descriptor, error) {
 	descriptor, err := r.DescriptorSource.FindSymbol(fullyQualifiedName)
-	if err != nil && !nodeDoesNotDescribe(err, fullyQualifiedName) {
+	if err != nil && protoreflect.FullName(fullyQualifiedName).IsValid() && !nodeDoesNotDescribe(err, fullyQualifiedName) {
 		if r.failed == nil {
 			r.failed = map[string]error{}
 		}
@@ -2196,18 +2198,37 @@ func (r *reflectionLookups) FindSymbol(fullyQualifiedName string) (desc.Descript
 	return descriptor, err
 }
 
-// failedLookupBehind returns the failed lookup the conversion's error came from, or nil: the parser
-// reported the looked-up type as unknown, or passed the lookup's own error on. A lookup that failed
-// while the parser found the type elsewhere (a well-known type) did not cause the failure, which is
-// then the request's.
+// failedLookupBehind returns the failed lookup the conversion's error came from, or nil. The parser
+// reports a type it could not resolve with its own sentence, `unknown message type "<name>"`: the
+// whole error, or the error after one nestedAnyPrefix for each Any the type sits in. The sentence is
+// compared whole. A value in the body reaches the parser's error only inside another sentence ("bad
+// input: …"), so a part of the text proves nothing. A lookup that failed while the parser found the
+// type elsewhere (a well-known type) did not cause the failure, which is then the request's.
 func (r *reflectionLookups) failedLookupBehind(conversionErr error) error {
+	sentence := withoutNestedAnyPrefixes(conversionErr.Error())
 	for name, lookupErr := range r.failed {
-		if errors.Is(conversionErr, lookupErr) || strings.Contains(conversionErr.Error(), fmt.Sprintf("unknown message type %q", name)) ||
-			strings.Contains(conversionErr.Error(), lookupErr.Error()) {
+		if errors.Is(conversionErr, lookupErr) || sentence == fmt.Sprintf("unknown message type %q", name) {
 			return lookupErr
 		}
 	}
 	return nil
+}
+
+// nestedAnyPrefix begins the error golang/protobuf's jsonpb gives for a message nested in a
+// google.protobuf.Any: "can't unmarshal Any nested proto <type url>: <the nested message's error>".
+const nestedAnyPrefix = "can't unmarshal Any nested proto "
+
+// withoutNestedAnyPrefixes is text without its leading nestedAnyPrefix and type url, as often as
+// they repeat.
+func withoutNestedAnyPrefixes(text string) string {
+	for strings.HasPrefix(text, nestedAnyPrefix) {
+		_, nested, found := strings.Cut(strings.TrimPrefix(text, nestedAnyPrefix), ": ")
+		if !found {
+			break
+		}
+		text = nested
+	}
+	return text
 }
 
 // nodeDoesNotDescribe reports whether err is the node's reflection answering that it does not describe

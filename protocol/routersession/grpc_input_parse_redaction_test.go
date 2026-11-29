@@ -109,7 +109,7 @@ func TestSendRequest_InputConversionThatCannotReachTheNodeCarriesNoAddress(t *te
 				return strings.Contains(text, "[address]") || addressInText.MatchString(text) || strings.Contains(text, "localhost")
 			}
 			keptOnlyTheStatus := func(err error) bool {
-				return errors.Is(err, ErrTypeLookupFailed) && strings.HasSuffix(err.Error(), "(Unavailable) {method:routertest.anyinput.v1.Node/[redacted]}")
+				return errors.Is(err, ErrTypeLookupFailed) && strings.Contains(err.Error(), ErrTypeLookupFailed.Error()+" (Unavailable)")
 			}
 			var errs []error
 			for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
