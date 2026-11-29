@@ -143,11 +143,16 @@ func (bcp *BaseChainProxy) CapTimeoutForSend(ctx context.Context, chainMessage C
 // head and tail, relayMsgLogMaxChars bytes in all, cut on rune boundaries. A body holds what the
 // client sends, signed transactions included, and the request line is written at info, so the whole
 // body is logged only when --debug-relays asks for it.
+//
+// A body the cut shortens is redacted before it is cut, as parser.CapStringLen's field is: the log
+// layer replaces a registered value whole, so a value the cut had split would leave the part it kept.
+// utils.FormatLongStringRedacted redacts only the parts the cut keeps, so a long body costs every
+// request what a short one does.
 func relayBodyForLog(body string, debugRelays bool) string {
 	if debugRelays {
 		return body
 	}
-	return utils.FormatLongString(body, relayMsgLogMaxChars)
+	return utils.FormatLongStringRedacted(body, relayMsgLogMaxChars)
 }
 
 func extractDappIDFromFiberContext(c *fiber.Ctx) (dappID string) {

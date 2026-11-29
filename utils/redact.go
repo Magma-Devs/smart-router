@@ -19,6 +19,11 @@ const RedactedURLMark = "/" + RedactedMark
 // follows it, and the host — all this needs to identify — always precedes them.
 // A query is the exception for ";": Go's HTTP client sends "?a=1;apikey=<key>"
 // as is, so inside a query ";" is part of the url (MAG-4863).
+//
+// CutMiddleRedacted redacts the parts of a text apart, cut where these patterns cannot reach. It
+// reads two things off them: no match holds whitespace, "," or a brace, the quoted query value
+// included (cutSplit), and every match holds a scheme's or a port's ":", a dot between host labels,
+// or "localhost" (anchorAt). A pattern that breaks either must be reflected there.
 const (
 	urlStop   = `\s"'` + "`" + `<>\\^{}|\[\],;)`
 	queryStop = `\s"'` + "`" + `<>\\^{}|\[\],)`
@@ -27,9 +32,9 @@ const (
 // queryChar matches one character of a query, or a quoted query value whole. Tendermint RPC takes
 // a string parameter JSON-quoted ("abci_query?path="/store/acc/key"&apikey=<key>"), and clients
 // send the quotes raw, so a quote that follows "=" opens a value and the next one closes it: the
-// match stopped at the opening quote, as at any other, and the query past the closing one stood
-// (MAG-5698). A value holds no space, because a url holds no raw space; a quote that never closes
-// still ends the url. The quoted form is the first alternative because the match is leftmost-first:
+// match stopped at the opening quote, as at any other, and the query past the closing one stood.
+// A value holds no space, because a url holds no raw space; a quote that never closes still ends
+// the url. The quoted form is the first alternative because the match is leftmost-first:
 // the single-character form would take the "=" alone, and the quote would end the match.
 //
 // A quoted value holds none of ",{}[]" either. A url at the end of a JSON string whose query ends
@@ -113,7 +118,13 @@ func RedactIfURL(s string) string {
 // The delimiter check keeps the url pass near-free for the log lines that hold
 // no url, which is nearly all of them.
 func RedactSecrets(s string) string {
-	s = redactConfiguredSecrets(s)
+	return redactSecretsWith(configuredSecrets.Load(), s)
+}
+
+// redactSecretsWith is RedactSecrets with the registered values r holds, so the parts of one text
+// that CutMiddleRedacted redacts apart all see the same values.
+func redactSecretsWith(r *secretRedactor, s string) string {
+	s = r.replace(s)
 	if !strings.Contains(s, "://") && !strings.ContainsAny(s, "/?#") {
 		return s
 	}
