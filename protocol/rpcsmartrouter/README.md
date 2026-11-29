@@ -536,7 +536,7 @@ still served, from a node without it, and the reply says so:
 
 | Header | Value |
 | --- | --- |
-| `Router-Extension-Unavailable` | The extensions the caller asked for with `router-extension` that no node on this router offers, comma-separated. The answer came from a node without them, so a caller that needs one of them should not trust it. |
+| `Router-Extension-Unavailable` | The extensions the caller asked for with `router-extension` that no node on this router offers, or that the request does not take, comma-separated. The answer came from a node without them, so a caller that needs one of them should not trust it. A write, and a batch whose every request is a write, takes none: extensions describe the blocks a request reads. A batch that holds a read keeps them. |
 
 The header is absent when every requested extension was applied, so its presence alone means the
 request was served without something the caller asked for. It only ever names extensions the
@@ -554,7 +554,8 @@ reply reports it, naming the extension, chain and interface, and counts every su
 `smartrouter_extension_unavailable_total{spec, apiInterface, extension}`
 ([METRICS.md](../../docs/METRICS.md#extensions-no-node-offers)). The WARN says a gap exists; the
 counter says how much traffic depends on it. Its `extension` label only takes names the spec
-defines, so a caller sending made-up values cannot grow it.
+defines, so a caller sending made-up values cannot grow it. Neither covers an extension a write does
+not take: the deployment lacks nothing.
 
 ## Upstream response headers
 

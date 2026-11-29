@@ -68,67 +68,99 @@ func TestProtocolErrorEvidence(t *testing.T) {
 	}
 }
 
-// A copy's reply is the node's own JSON-RPC answer under a 2xx, and under any status that is neither a
-// refusal nor a throttle when the registry does not put the endpoint at fault for its body and reads
-// no throttle in it (main's rule for an answer inside a status error; MAG-5593): bitcoind sends every
-// error to a legacy JSON-RPC request under a 500, and a gateway passes a node's "nonce too low" on
-// under a 5xx. A gateway's own JSON-RPC error under a 5xx is the endpoint's fault, not the node's
-// answer, and a throttle in the body is read as a 429 is. A 401, 402, 403 or 429 is read by its
-// status, whatever its body says, and a reply that is not JSON-RPC is not the node's answer under any
-// status.
-func TestNodesJSONRPCAnswer(t *testing.T) {
+// A copy's JSON-RPC reply is the node's answer under a 2xx, and when flagged as saying the slot is used
+// (MAG-5593): both keep main's handling. Under any other status but 401, 402, 403 and 429 it is the
+// node's own answer when it shows the node did not run the write (writeNotRunBy): the
+// chain's or the caller's verdict (bitcoind sends every error to a legacy JSON-RPC request under a
+// 500, and a gateway passes a node's "nonce too low" on under a 5xx; Solana's -32002 is its failed
+// preflight), a chain's own "not held" (bitcoind's -5 transaction not found), or a method the node
+// does not serve (-32601 under a 404 or a 405, -32004). These are not: a gateway's own JSON-RPC error
+// under a 5xx, a throttle in the body, CometBFT's commit timeout (the transaction passed CheckTx and
+// may still land), the transaction already in the mempool or on chain, and EIP-1474's generic -32001
+// and -32002, which say nothing of the transaction. A 401, 402, 403 or 429 is read by its status,
+// whatever its body says, and a reply that is not JSON-RPC is not the node's answer under any status.
+func TestReadJSONRPCAnswer(t *testing.T) {
 	const (
-		ethNonce       = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"nonce too low"}}`
-		bitcoinError   = `{"result":null,"error":{"code":-26,"message":"txn-mempool-conflict"},"id":1}`
-		stringError    = `{"error":"rate limited"}`
-		gatewayError   = `{"jsonrpc":"2.0","id":77,"error":{"code":-32000,"message":"Internal error"}}`
-		gatewayObject  = `{"error":{"code":503,"message":"Service Unavailable"}}`
-		gatewayTimeout = `{"jsonrpc":"2.0","id":77,"error":{"code":-32603,"message":"upstream request timeout"}}`
-		xrpPastSeq     = `{"result":{"engine_result":"tefPAST_SEQ","engine_result_code":-190,"engine_result_message":"This sequence number has already passed.","status":"success","tx_blob":"1200"}}`
-		throttleCode   = `{"jsonrpc":"2.0","id":77,"error":{"code":429,"message":"Too Many Requests"}}`
-		throttleText   = `{"jsonrpc":"2.0","id":77,"error":{"code":-32005,"message":"rate limited"}}`
+		ethNonce        = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"nonce too low"}}`
+		ethFunds        = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"insufficient funds for gas * price + value"}}`
+		bitcoinError    = `{"result":null,"error":{"code":-26,"message":"txn-mempool-conflict"},"id":1}`
+		stringError     = `{"error":"rate limited"}`
+		gatewayError    = `{"jsonrpc":"2.0","id":77,"error":{"code":-32000,"message":"Internal error"}}`
+		gatewayObject   = `{"error":{"code":503,"message":"Service Unavailable"}}`
+		gatewayTimeout  = `{"jsonrpc":"2.0","id":77,"error":{"code":-32603,"message":"upstream request timeout"}}`
+		xrpPastSeq      = `{"result":{"engine_result":"tefPAST_SEQ","engine_result_code":-190,"engine_result_message":"This sequence number has already passed.","status":"success","tx_blob":"1200"}}`
+		throttleCode    = `{"jsonrpc":"2.0","id":77,"error":{"code":429,"message":"Too Many Requests"}}`
+		throttleText    = `{"jsonrpc":"2.0","id":77,"error":{"code":-32005,"message":"rate limited"}}`
+		notFound        = `{"jsonrpc":"2.0","id":77,"error":{"code":-32001,"message":"Request timeout"}}`
+		unavailable     = `{"jsonrpc":"2.0","id":77,"error":{"code":-32002,"message":"Resource unavailable"}}`
+		notSupported    = `{"jsonrpc":"2.0","id":77,"error":{"code":-32004,"message":"Method not supported"}}`
+		noMethod        = `{"jsonrpc":"2.0","id":77,"error":{"code":-32601,"message":"Method not found"}}`
+		bitcoinNoTx     = `{"result":null,"error":{"code":-5,"message":"No such mempool or blockchain transaction. Use gettransaction for wallet transactions."},"id":1}`
+		solanaPreflight = `{"jsonrpc":"2.0","id":1,"error":{"code":-32002,"message":"Transaction simulation failed: Blockhash not found"}}`
+		commitTimeout   = `{"jsonrpc":"2.0","id":-1,"error":{"code":-32603,"message":"Internal error","data":"timed out waiting for tx to be included in a block"}}`
+		inCache         = `{"jsonrpc":"2.0","id":-1,"error":{"code":-32603,"message":"Internal error","data":"tx already exists in cache"}}`
+		alreadyKnown    = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"already known"}}`
+		bitcoinInChain  = `{"result":null,"error":{"code":-27,"message":"Transaction already in block chain"},"id":1}`
 	)
-	evm, bitcoin, xrp := common.ChainFamilyEVM, common.ChainFamilyBitcoin, common.ChainFamilyXRP
+	cosmos := common.ChainFamilyCosmosSDK
+	evm, bitcoin, xrp, solana := common.ChainFamilyEVM, common.ChainFamilyBitcoin, common.ChainFamilyXRP, common.ChainFamilySolana
+	keeps, verdict, not := answerKeepsMainsHandling, nodesVerdictUnderStatus, notTheNodesAnswer
 	for _, c := range []struct {
 		name   string
 		family common.ChainFamily
 		status int
 		body   string
 		slot   bool // the results manager flagged the reply as saying the slot is used
-		want   bool
+		want   jsonRPCAnswer
 	}{
-		{"a JSON-RPC error under a 200", evm, http.StatusOK, ethNonce, false, true},
-		{"bitcoind's JSON-RPC 1.0 error under a 500", bitcoin, http.StatusInternalServerError, bitcoinError, false, true},
-		{"a node's nonce too low under a 503", evm, http.StatusServiceUnavailable, ethNonce, false, true},
-		{"a node's nonce too low under a 400", evm, http.StatusBadRequest, ethNonce, false, true},
-		{"rippled's tefPAST_SEQ under a 503, flagged slot-already-used", xrp, http.StatusServiceUnavailable, xrpPastSeq, true, true},
-		{"rippled's result under a 503, not flagged", xrp, http.StatusServiceUnavailable, xrpPastSeq, false, false},
-		{"a gateway's JSON-RPC Internal error under a 503", evm, http.StatusServiceUnavailable, gatewayError, false, false},
-		{"a gateway's JSON-RPC Internal error under a 500", evm, http.StatusInternalServerError, gatewayError, false, false},
-		{"a gateway's error object under a 503", evm, http.StatusServiceUnavailable, gatewayObject, false, false},
-		{"a gateway's upstream request timeout under a 504", evm, http.StatusGatewayTimeout, gatewayTimeout, false, false},
-		{"a gateway's text under a 503", evm, http.StatusServiceUnavailable, "no healthy upstream", false, false},
-		{"a throttle's code inside a 503", evm, http.StatusServiceUnavailable, throttleCode, false, false},
-		{"a throttle's words inside a 503", evm, http.StatusServiceUnavailable, throttleText, false, false},
-		{"a string error under a 200", evm, http.StatusOK, stringError, false, false},
-		{"a JSON-RPC error under a 401", evm, http.StatusUnauthorized, ethNonce, false, false},
-		{"a JSON-RPC error under a 402", evm, http.StatusPaymentRequired, ethNonce, false, false},
-		{"a JSON-RPC error under a 403", evm, http.StatusForbidden, ethNonce, false, false},
-		{"a JSON-RPC error under a 429", evm, http.StatusTooManyRequests, ethNonce, false, false},
-		{"a slot-already-used reply under a 429 is still read by its status", evm, http.StatusTooManyRequests, ethNonce, true, false},
+		{"a JSON-RPC error under a 200", evm, http.StatusOK, ethNonce, false, keeps},
+		{"a node's method not found under a 200", evm, http.StatusOK, noMethod, false, keeps},
+		{"bitcoind's JSON-RPC 1.0 error under a 500", bitcoin, http.StatusInternalServerError, bitcoinError, false, verdict},
+		{"bitcoind's -5 transaction not found under a 500", bitcoin, http.StatusInternalServerError, bitcoinNoTx, false, verdict},
+		{"Solana's -32002, its failed preflight, under a 500", solana, http.StatusInternalServerError, solanaPreflight, false, verdict},
+		{"a node's nonce too low under a 503", evm, http.StatusServiceUnavailable, ethNonce, false, verdict},
+		{"a node's insufficient funds under a 503", evm, http.StatusServiceUnavailable, ethFunds, false, verdict},
+		{"a node's nonce too low under a 400", evm, http.StatusBadRequest, ethNonce, false, verdict},
+		{"a nonce too low under a 503, flagged slot-already-used", evm, http.StatusServiceUnavailable, ethNonce, true, keeps},
+		{"rippled's tefPAST_SEQ under a 503, flagged slot-already-used", xrp, http.StatusServiceUnavailable, xrpPastSeq, true, keeps},
+		{"rippled's result under a 503, not flagged", xrp, http.StatusServiceUnavailable, xrpPastSeq, false, not},
+		{"a gateway's JSON-RPC Internal error under a 503", evm, http.StatusServiceUnavailable, gatewayError, false, not},
+		{"a gateway's JSON-RPC Internal error under a 500", evm, http.StatusInternalServerError, gatewayError, false, not},
+		{"a gateway's error object under a 503", evm, http.StatusServiceUnavailable, gatewayObject, false, not},
+		{"a gateway's upstream request timeout under a 504", evm, http.StatusGatewayTimeout, gatewayTimeout, false, not},
+		{"a gateway's text under a 503", evm, http.StatusServiceUnavailable, "no healthy upstream", false, not},
+		{"a throttle's code inside a 503", evm, http.StatusServiceUnavailable, throttleCode, false, not},
+		{"a throttle's words inside a 503", evm, http.StatusServiceUnavailable, throttleText, false, not},
+		{"CometBFT's commit timeout under a 500: it passed CheckTx and may still land", cosmos, http.StatusInternalServerError, commitTimeout, false, not},
+		{"CometBFT's tx already in the cache under a 500", cosmos, http.StatusInternalServerError, inCache, false, not},
+		{"geth's already known under a 503", evm, http.StatusServiceUnavailable, alreadyKnown, false, not},
+		{"bitcoind's -27 already in the chain under a 500", bitcoin, http.StatusInternalServerError, bitcoinInChain, false, not},
+		{"-32001 under a 503", evm, http.StatusServiceUnavailable, notFound, false, not},
+		{"-32001 under a 500", evm, http.StatusInternalServerError, notFound, false, not},
+		{"-32002 under a 503", evm, http.StatusServiceUnavailable, unavailable, false, not},
+		{"-32004 under a 503", evm, http.StatusServiceUnavailable, notSupported, false, verdict},
+		{"-32601 under a 404", evm, http.StatusNotFound, noMethod, false, verdict},
+		{"-32601 under a 405", evm, http.StatusMethodNotAllowed, noMethod, false, verdict},
+		{"-32601 under a 503", evm, http.StatusServiceUnavailable, noMethod, false, verdict},
+		{"a string error under a 200", evm, http.StatusOK, stringError, false, not},
+		{"a JSON-RPC error under a 401", evm, http.StatusUnauthorized, ethNonce, false, not},
+		{"a JSON-RPC error under a 402", evm, http.StatusPaymentRequired, ethNonce, false, not},
+		{"a JSON-RPC error under a 403", evm, http.StatusForbidden, ethNonce, false, not},
+		{"a JSON-RPC error under a 429", evm, http.StatusTooManyRequests, ethNonce, false, not},
+		{"a slot-already-used reply under a 429 is still read by its status", evm, http.StatusTooManyRequests, ethNonce, true, not},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			require.Equal(t, c.want, nodesJSONRPCAnswer(c.status, []byte(c.body), c.family, c.slot))
+			require.Equal(t, c.want, readJSONRPCAnswer(c.status, []byte(c.body), common.FamilyScope(c.family), c.slot))
 			// The same reply kept on a status error, as the JSON-RPC sender keeps a non-2xx reply, with
 			// the flag the results manager sets on a write's copy.
 			statusErr := relaycore.RelayError{
 				Err:      fmt.Errorf("wrapped: %w", &routersession.HTTPStatusError{StatusCode: c.status, Body: []byte(c.body)}),
 				Response: &relaycore.RelayResponse{RelayResult: common.RelayResult{IsSlotAlreadyUsed: c.slot}},
 			}
-			require.Equal(t, c.want, answeredInJSONRPCUnderStatus(statusErr, c.family))
+			require.Equal(t, c.want, protocolErrorAnswer(statusErr, common.FamilyScope(c.family)))
 		})
 	}
-	require.False(t, answeredInJSONRPCUnderStatus(relaycore.RelayError{Err: errors.New("connection reset")}, evm), "a failure with no status carries no answer")
+	require.Equal(t, notTheNodesAnswer, protocolErrorAnswer(relaycore.RelayError{Err: errors.New("connection reset")}, common.FamilyScope(evm)), "a failure with no status carries no answer")
 }
 
 // Solana writes ids in base58, Bitcoin's alphabet: the standard vectors, leading zeros included.
