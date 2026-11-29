@@ -515,6 +515,11 @@ type GRPCDirectRPCConnection struct {
 	// to pin down the Close-during-initialization ordering. It is read under initMu
 	// and must be set before the first request.
 	newConnector grpcConnectorFactory
+
+	// onReflection, when set, is told how each reflection session this connection runs
+	// ended: the warm-up sweep, a snapshot read, a lookup of a name the snapshot lacks, and
+	// each resolver lookup. It feeds the router's internal-operations metric (MAG-4563).
+	onReflection atomic.Pointer[func(error)]
 }
 
 // SetChainDescriptors lets this connection use the method definitions the other providers of its
@@ -522,6 +527,18 @@ type GRPCDirectRPCConnection struct {
 // an admitted url's connection shares (GRPCDescriptorResolver.SetChainDescriptors).
 func (g *GRPCDirectRPCConnection) SetChainDescriptors(chain *ChainDescriptors, share bool) {
 	g.resolver.SetChainDescriptors(chain, share)
+}
+
+// SetReflectionObserver sets the function told how each reflection session ended.
+func (g *GRPCDirectRPCConnection) SetReflectionObserver(observe func(error)) {
+	g.onReflection.Store(&observe)
+	g.resolver.SetLookupObserver(observe)
+}
+
+func (g *GRPCDirectRPCConnection) observeReflection(err error) {
+	if observe := g.onReflection.Load(); observe != nil && *observe != nil {
+		(*observe)(err)
+	}
 }
 
 // newGRPCDirectRPCConnection builds a gRPC connection with its descriptor cache in
@@ -1636,6 +1653,7 @@ func (g *GRPCDirectRPCConnection) warmDescriptorCache() {
 	defer cl.Reset()
 
 	services, err := cl.ListServices()
+	g.observeReflection(err)
 	if err != nil {
 		// Not an error: a node that does not serve reflection is a supported
 		// configuration ("file"/"hybrid" with a protoset), and one that is merely
@@ -1969,6 +1987,7 @@ func (g *GRPCDirectRPCConnection) readReflectionSnapshot() (*GRPCReflectionSnaps
 		snapshot, err = buildReflectionSnapshot(source)
 		return err
 	})
+	g.observeReflection(err)
 	if err != nil {
 		return nil, utils.FormatWarning("gRPC reflection snapshot failed", err,
 			utils.LogAttr("url", g.nodeUrl.Url))
@@ -1999,6 +2018,7 @@ func (g *GRPCDirectRPCConnection) lookupReflectionSymbol(ctx context.Context, na
 		fd = d.GetFile().UnwrapFile()
 		return nil
 	})
+	g.observeReflection(err)
 	return fd, common.WithoutNodeAddress(err, g.nodeUrl.Url)
 }
 

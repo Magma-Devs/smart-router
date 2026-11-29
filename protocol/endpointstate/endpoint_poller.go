@@ -40,12 +40,13 @@ type EndpointPoller struct {
 	onPollObservation func(block int64, latency time.Duration, err error, at time.Time)
 
 	// onTrackerRequest, if set, is invoked ONCE for every upstream request this poller
-	// actually sends, with the request's kind (metrics.TrackerRequestKind*). The
-	// EndpointMonitor wires it to the tracker request counter. Called from sendRawRequest —
-	// the single transport chokepoint all three request paths funnel through — so it counts
-	// requests the node received, never poll ticks that returned early or were gated away.
+	// actually sends, with the request's kind (metrics.TrackerRequestKind*) and how the send
+	// ended (nil on success). The EndpointMonitor wires it to the tracker request counter and
+	// the internal-operations counter (MAG-4563). Called from sendRawRequest — the single
+	// transport chokepoint all three request paths funnel through — so it counts requests the
+	// node received, never poll ticks that returned early or were gated away.
 	// Nil in standalone/test use.
-	onTrackerRequest func(kind string)
+	onTrackerRequest func(kind string, err error)
 }
 
 // NewEndpointPoller creates a new ChainFetcher for a direct RPC endpoint.
@@ -488,9 +489,9 @@ func (ecf *EndpointPoller) sendRawRequest(ctx context.Context, requestData []byt
 		return nil, fmt.Errorf("no direct connection for endpoint %s", utils.RedactURL(ecf.endpointURL))
 	}
 	// Counted for every request that goes out, so the number matches what the upstream
-	// node was actually asked for. Deliberately AFTER the no-connection guard above (nothing
-	// was sent, so nothing is counted); a request that fails or times out still reached the
-	// node and still cost it work, and counts.
+	// node was actually asked for, with how the send ended. Deliberately AFTER the
+	// no-connection guard above (nothing was sent, so nothing is counted); a request that
+	// fails or times out still reached the node and still cost it work, and counts as failed.
 	//
 	// A gRPC poll the router could not build, for want of a method definition no provider of the
 	// chain has given, never left the router (routersession.ErrNoMethodDescriptor): the node was
@@ -500,7 +501,7 @@ func (ecf *EndpointPoller) sendRawRequest(ctx context.Context, requestData []byt
 			if errors.Is(err, routersession.ErrNoMethodDescriptor) {
 				return
 			}
-			ecf.onTrackerRequest(kind)
+			ecf.onTrackerRequest(kind, err)
 		}()
 	}
 

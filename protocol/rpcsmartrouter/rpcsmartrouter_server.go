@@ -332,8 +332,11 @@ func (rpcss *RPCSmartRouterServer) ServeRPCRequests(
 		// effect of --enable-fork-detection visible: rpc_endpoint_fetch_latest_{success,fails}
 		// count EVENTS (new block detected / latest-block fetch failed), not requests, so
 		// neither of them moves when request volume changes.
-		OnTrackerRequest: func(endpointURL, kind string) {
+		// rpc_endpoint_internal_operations_total counts the same requests by outcome, and replaces
+		// the tracker metric after a release of both (MAG-4563).
+		OnTrackerRequest: func(endpointURL, kind string, err error) {
 			rpcss.smartRouterEndpointMetrics.RecordTrackerRequest(listenEndpoint.ChainID, listenEndpoint.ApiInterface, endpointURL, kind)
+			rpcss.smartRouterEndpointMetrics.RecordInternalOperation(listenEndpoint.ChainID, listenEndpoint.ApiInterface, endpointURL, kind, err)
 		},
 		OnNewBlock: func(endpointURL string, fromBlock, toBlock int64) {
 			utils.FormatTrace("endpoint ChainTracker detected new block",

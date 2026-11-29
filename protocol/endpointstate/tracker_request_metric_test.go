@@ -57,7 +57,7 @@ func TestSendRawRequest_CountsRequestsThatReachTheTransport(t *testing.T) {
 		&routersession.Endpoint{NetworkAddress: "http://node.example", Enabled: true},
 		conn, nil, "ETH1", spectypes.APIInterfaceJsonRPC,
 	)
-	poller.onTrackerRequest = func(kind string) { rec.record("http://node.example", kind) }
+	poller.onTrackerRequest = func(kind string, _ error) { rec.record("http://node.example", kind) }
 
 	for i := 0; i < 3; i++ {
 		_, err := poller.sendRawRequest(context.Background(), []byte("{}"), "POST", "eth_blockNumber", metrics.TrackerRequestKindLatestBlock)
@@ -71,12 +71,34 @@ func TestSendRawRequest_CountsRequestsThatReachTheTransport(t *testing.T) {
 		"block-hash requests must be counted separately — this is the series that goes to zero when fork detection is off")
 }
 
+// The hook is told how each send ended, for rpc_endpoint_internal_operations_total's outcome
+// label (MAG-4563): nil for an answered request, the error for a failed one, which still counts.
+func TestSendRawRequest_ReportsHowTheSendEnded(t *testing.T) {
+	var outcomes []error
+	conn := &recordingConnection{url: "http://node.example", respBody: []byte(`{"ok":true}`)}
+	poller := NewEndpointPoller(
+		&routersession.Endpoint{NetworkAddress: "http://node.example", Enabled: true},
+		conn, nil, "ETH1", spectypes.APIInterfaceJsonRPC,
+	)
+	poller.onTrackerRequest = func(_ string, err error) { outcomes = append(outcomes, err) }
+
+	_, err := poller.sendRawRequest(context.Background(), []byte("{}"), "POST", "eth_blockNumber", metrics.TrackerRequestKindLatestBlock)
+	require.NoError(t, err)
+	conn.err = errors.New("connection reset")
+	_, err = poller.sendRawRequest(context.Background(), []byte("{}"), "POST", "eth_blockNumber", metrics.TrackerRequestKindLatestBlock)
+	require.Error(t, err)
+
+	require.Len(t, outcomes, 2, "both requests went out")
+	require.NoError(t, outcomes[0])
+	require.ErrorIs(t, outcomes[1], conn.err)
+}
+
 // TestSendRawRequest_NotCountedWhenNothingIsSent: with no connection the request never
 // leaves, so counting it would over-report load the customer's node never saw.
 func TestSendRawRequest_NotCountedWhenNothingIsSent(t *testing.T) {
 	rec := &requestRecorder{}
 	poller := &EndpointPoller{endpointURL: "http://node.example"}
-	poller.onTrackerRequest = func(kind string) { rec.record("http://node.example", kind) }
+	poller.onTrackerRequest = func(kind string, _ error) { rec.record("http://node.example", kind) }
 
 	_, err := poller.sendRawRequest(context.Background(), []byte("{}"), "POST", "eth_blockNumber", metrics.TrackerRequestKindLatestBlock)
 	require.Error(t, err, "no direct connection is wired")
@@ -88,22 +110,22 @@ func TestSendRawRequest_NotCountedWhenNothingIsSent(t *testing.T) {
 // has given, never left the router, so it is not counted (MAG-5134): the counter is the load the
 // node saw. A poll that failed on the wire still counts.
 func TestSendRawRequest_NotCountedWhenTheRouterCouldNotBuildIt(t *testing.T) {
-	counted := 0
+	var outcomes []error
 	conn := &recordingConnection{url: "node.example:9090", err: fmt.Errorf("convert: %w", routersession.ErrNoMethodDescriptor)}
 	poller := NewEndpointPoller(
 		&routersession.Endpoint{NetworkAddress: "node.example:9090", Enabled: true},
 		conn, nil, "GRPCTEST", spectypes.APIInterfaceGrpc,
 	)
-	poller.onTrackerRequest = func(string) { counted++ }
+	poller.onTrackerRequest = func(_ string, err error) { outcomes = append(outcomes, err) }
 
 	_, err := poller.sendRawRequest(context.Background(), []byte("{}"), "", "routertest.v1.BlockService/GetLatestBlock", metrics.TrackerRequestKindLatestBlock)
 	require.ErrorIs(t, err, routersession.ErrNoMethodDescriptor)
-	require.Zero(t, counted, "a poll that never left the router is no request the node received")
+	require.Empty(t, outcomes, "a poll that never left the router is no request the node received")
 
 	conn.err = errors.New("connection reset")
 	_, err = poller.sendRawRequest(context.Background(), []byte("{}"), "", "routertest.v1.BlockService/GetLatestBlock", metrics.TrackerRequestKindLatestBlock)
 	require.Error(t, err)
-	require.Equal(t, 1, counted, "a poll that failed on the wire still counts")
+	require.Len(t, outcomes, 1, "a poll that failed on the wire still counts")
 }
 
 // TestSendRawRequest_NoHookIsSafe: the hook is only set when a consumer is wired.
@@ -158,7 +180,7 @@ func TestTrackerRequestCounter_ByKind_EndToEnd(t *testing.T) {
 			AverageBlockTime:    100 * time.Millisecond,
 			BlocksToSave:        1,
 			EnableForkDetection: enableForkDetection,
-			OnTrackerRequest: func(endpointURL, kind string) {
+			OnTrackerRequest: func(endpointURL, kind string, _ error) {
 				mu.Lock()
 				defer mu.Unlock()
 				counts[kind]++

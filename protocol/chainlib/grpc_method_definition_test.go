@@ -12,6 +12,7 @@ import (
 	"github.com/jhump/protoreflect/desc"
 	"github.com/jhump/protoreflect/grpcreflect"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
+	"github.com/magma-Devs/smart-router/protocol/chainlib/grpcproxy/dyncodec"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	"github.com/stretchr/testify/require"
@@ -256,4 +257,25 @@ func TestProviderAdmission_AHeldURLMovesTheSessionAndOutlivesARateLimit(t *testi
 	throttled.throttleURL(0, common.NodeUrl{Url: "http://127.0.0.1:1"}, errors.New("429"))
 	require.True(t, throttled.KeepingThrottledFrom(held).URLHeld(0), "a url only rate-limited stays held")
 	require.False(t, throttled.KeepingThrottledFrom(ProviderAdmission{}).URLHeld(0))
+}
+
+// A client request whose block the parser cannot read for want of a method definition is reported
+// once, with its reason, however many times its block is parsed (MAG-4563).
+func TestGrpcMessage_UnreadBlockIsReportedOncePerRequest(t *testing.T) {
+	parser, err := NewGrpcChainParser()
+	require.NoError(t, err)
+	var reasons []string
+	parser.SetUnreadBlockObserver(func(reason string) { reasons = append(reasons, reason) })
+
+	registry := dyncodec.NewRegistry(dyncodec.NewSnapshotRemote(nil))
+	message := rpcInterfaceMessages.GrpcMessage{
+		Msg:           []byte{0x08, 0x01},
+		Path:          "bank.Query/Params",
+		Registry:      registry,
+		Codec:         dyncodec.NewCodec(registry),
+		OnUnreadBlock: parser.unreadBlockOnce(),
+	}
+	require.Nil(t, message.GetParams())
+	require.Nil(t, message.GetParams())
+	require.Equal(t, []string{dyncodec.UnreadBlockNoSnapshot}, reasons, "no snapshot held, reported once")
 }

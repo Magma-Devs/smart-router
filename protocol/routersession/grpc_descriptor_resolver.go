@@ -93,6 +93,10 @@ type GRPCDescriptorResolver struct {
 	// closes cannot add after the forget.
 	shareMu sync.Mutex
 
+	// onLookup, when set, is told how each lookup this resolver ran ended, for the router's
+	// internal-operations metric (MAG-4563).
+	onLookup atomic.Pointer[func(error)]
+
 	// now is the clock failed is kept on; nil is time.Now. Tests substitute it.
 	now func() time.Time
 
@@ -180,6 +184,11 @@ func (r *GRPCDescriptorResolver) SetChainDescriptors(chain *ChainDescriptors, sh
 			chain.Forget(r)
 		}()
 	}
+}
+
+// SetLookupObserver sets the function told how each lookup this resolver runs ended.
+func (r *GRPCDescriptorResolver) SetLookupObserver(observe func(error)) {
+	r.onLookup.Store(&observe)
 }
 
 // ChainMethod returns the definition another provider of the chain gave for service.method.
@@ -375,6 +384,13 @@ func (r *GRPCDescriptorResolver) clock() time.Time {
 	return time.Now()
 }
 
+// observeLookup tells the lookup observer how one lookup ended.
+func (r *GRPCDescriptorResolver) observeLookup(err error) {
+	if observe := r.onLookup.Load(); observe != nil && *observe != nil {
+		(*observe)(err)
+	}
+}
+
 // resolveService starts — or joins — the one running lookup of `service` on this
 // endpoint, and returns the handle to wait on.
 //
@@ -450,6 +466,7 @@ func (r *GRPCDescriptorResolver) runServiceResolution(service string, resolution
 
 	serviceDescriptor, err := r.lookupService(service)
 	r.noteLookupOutcome(service, err)
+	r.observeLookup(err)
 	if err == nil {
 		// Cache before publishing: a waiter woken by the close below re-checks the
 		// cache, and finding it already filled is one less way to race.
