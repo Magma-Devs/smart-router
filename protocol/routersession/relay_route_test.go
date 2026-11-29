@@ -212,6 +212,11 @@ func TestRelayRoute_StickySessionOnAProviderWithNoUrlForTheMethodMoves(t *testin
 	sessions, err = relayRouteGet(t, csm, "eth_call", "eth-call-session")
 	require.NoError(t, err, "the eth_call url still takes its method")
 	require.Contains(t, []string{"catchall", "callonly"}, relayRouteProvider(t, sessions))
+
+	root := ""
+	_, err = csm.GetSessions(context.Background(), 1, 10, NewUsedProviders(nil), spectypes.LATEST_BLOCK, "", nil, common.NO_STATE, 0, "", "callonly",
+		GetSessionsOptions{InternalPath: &root, Method: "eth_getBalance"})
+	require.ErrorIs(t, err, SelectedProviderUnavailableError, "a router-select-provider pin on it is refused as unavailable")
 }
 
 // The rate-limit hold-off reads the urls that can take the method (MAG-4732): a held eth_call url

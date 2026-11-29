@@ -2924,9 +2924,9 @@ func (csm *ConsumerSessionManager) selectProviderAddresses(ctx context.Context, 
 
 // lastChanceCandidatesLocked is what the blocked-list fallback walks, in order: the blocked primaries
 // (the list is kept in compute-units-served order by sortBlockedProviderListByCuServed), the other
-// primaries out of rotation (no url a relay can use is usable, inRotation), then the same two groups
-// of backups, the blocked ones by compute units served this epoch, highest first. csm.lock must be
-// held.
+// primaries out of rotation for this request (no url a relay can use is usable, inRotation; or none
+// of the urls for the request's method is, methodURLsOut), then the same two groups of backups, the
+// blocked ones by compute units served this epoch, highest first. csm.lock must be held.
 //
 // The blocked list alone does not name every provider that is out (MAG-4829). Under concurrent
 // traffic a provider whose endpoints are all out flips in and out of that list many times while one
@@ -2997,8 +2997,8 @@ func (csm *ConsumerSessionManager) lastChanceCandidatesLocked(addon string, exte
 // the list will be sorted by most cu served giving the best provider that was blocked a second chance to get back to valid addresses.
 //
 // This is the request's last chance before "No pairings available" (MAG-4232). It walks the
-// primaries, then the backups, that are blocked or have every endpoint out
-// (lastChanceCandidatesLocked). Such a provider has no endpoint normal selection can use, so the
+// primaries, then the backups, that are blocked, have every endpoint out, or have every url for the
+// request's method out (lastChanceCandidatesLocked). Such a provider has no endpoint normal selection can use, so the
 // provider handed out here is marked
 // lastChance: GetSessions lends it one of those disabled endpoints for this request instead of
 // skipping them. It skips only the providers this request already tried (triedByThisRequest), not
@@ -4832,6 +4832,8 @@ func (csm *ConsumerSessionManager) stickyClaimTTL() time.Duration {
 //
 // A session for an add-on or extension is served only by the urls that carry it (relayURLs), so a
 // primary whose plain url is up but whose urls for that scope are all out is no candidate either.
+// Nor is a primary whose urls for the request's method are all out (methodURLsOut), or one with no
+// url for the method at all, which selectProviderAddresses does not offer (MAG-5667).
 func (csm *ConsumerSessionManager) stickyCandidate(ctx context.Context, cuNeededForSession uint64, requestedBlock int64, addon string, extensions []string, relayRoute *RelayRoute, stateful uint32) (string, error) {
 	csm.lock.RLock()
 	defer csm.lock.RUnlock()
