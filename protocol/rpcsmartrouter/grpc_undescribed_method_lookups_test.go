@@ -91,6 +91,28 @@ func TestGRPCListener_RepeatedJSONRequestsForAnUndescribedMethodCostTheNodeOneLo
 		"%d requests for a method the node does not describe cost it at most one reflection lookup", requests)
 }
 
+// A method missing from a service the node describes and lists: the service list cannot answer for
+// it, so only the memory of the service's last read keeps repeated requests from each asking the
+// node again. At most one lookup: the read the warm-up sweep or the first request made can lapse
+// (one reflection-timeout) while the requests run, and then one more read is made.
+func TestGRPCListener_RepeatedJSONRequestsForAMethodADescribedServiceLacksCostTheNodeOneLookup(t *testing.T) {
+	const requests = 20
+	const missingMethod = "routertest.reflected.v1.Query/Nope"
+	addr, reflectionStreams := startReflectionCountingNode(t)
+	client, _, _ := startProtobufCheckRouterServing(t, missingMethod, reflectedWriteMethod, addr)
+
+	_, _, err := invokeRaw(t, client, missingMethod, []byte(`{"id":"7"}`))
+	require.Error(t, err)
+	before := settled(t, reflectionStreams, 300*time.Millisecond)
+
+	for range requests {
+		_, _, err := invokeRaw(t, client, missingMethod, []byte(`{"id":"7"}`))
+		require.Error(t, err, "the service has no such method, so the request is not sent")
+	}
+	require.LessOrEqual(t, reflectionStreams.Load()-before, int32(1),
+		"%d requests for a method a described service lacks cost the node at most one reflection lookup", requests)
+}
+
 // A relay the router has ended, for a method whose "not described" answer is remembered, is a
 // cancellation and not the endpoint's fault, as it was before the answer was remembered. Without
 // the sentinel the answer is an unclassified error, which marks the endpoint unhealthy.

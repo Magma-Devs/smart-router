@@ -36,10 +36,23 @@ import (
 // undescribedService is a service the fixture's node does not serve.
 const undescribedService = "routertest.undescribed.v1.Query"
 
+// requireNotDescribed asks for a method and requires the answer that the node's descriptor source
+// does not describe it, the kind of answer the resolver remembers: a timeout, an unreachable node or
+// the caller's own cancellation is not that answer.
 func requireNotDescribed(t *testing.T, g *GRPCDirectRPCConnection, service, method string) {
 	t.Helper()
 	_, err := g.resolver.MethodDescriptor(context.Background(), service, method)
 	require.Error(t, err)
+	require.True(t, definitelyNotDescribed(err), "%s/%s: not described by the node, got: %v", service, method, err)
+}
+
+// requireLookupFailed asks for a method and requires a failure that says nothing about what the
+// node describes, such as a timed-out lookup.
+func requireLookupFailed(t *testing.T, g *GRPCDirectRPCConnection, service, method string) {
+	t.Helper()
+	_, err := g.resolver.MethodDescriptor(context.Background(), service, method)
+	require.Error(t, err)
+	require.False(t, definitelyNotDescribed(err), "%s/%s: the lookup failed without an answer, got: %v", service, method, err)
 }
 
 func TestDescriptorResolver_AServiceTheNodeDoesNotDescribeCostsOneLookup(t *testing.T) {
@@ -84,8 +97,8 @@ func TestDescriptorResolver_ALookupThatTimedOutIsNotRemembered(t *testing.T) {
 	g := newGRPCConnOverServer(t, s)
 	g.nodeUrl.GrpcConfig.ReflectionTimeout = 100 * time.Millisecond
 
-	requireNotDescribed(t, g, undescribedService, "Get")
-	requireNotDescribed(t, g, undescribedService, "Get")
+	requireLookupFailed(t, g, undescribedService, "Get")
+	requireLookupFailed(t, g, undescribedService, "Get")
 	require.Equal(t, int32(2), s.reflectionStream.Load(), "each request after a timed-out lookup asks again")
 }
 
@@ -101,6 +114,32 @@ func TestDescriptorResolver_WhatTheNodeDidNotDescribeIsAskedAgainAfterOneReflect
 	time.Sleep(150 * time.Millisecond)
 	requireNotDescribed(t, g, undescribedService, "Get")
 	require.Equal(t, int32(2), s.reflectionStream.Load(), "asked again once the memory lapsed")
+}
+
+// The memory of undescribed services drops what has lapsed, at most once per reflection-timeout, so
+// it holds the names asked for within about two reflection-timeouts and no more: names asked for
+// once are not kept for good.
+func TestDescriptorResolver_TheMemoryDropsWhatHasLapsed(t *testing.T) {
+	const memory = 100 * time.Millisecond
+	resolver := NewGRPCDescriptorResolver(context.Background(), &common.GrpcConfig{ReflectionTimeout: memory}, "grpc://node.example.com:9090",
+		&common.SafeSyncMap[string, *desc.MethodDescriptor]{},
+		func(context.Context) (*grpc.ClientConn, func(), error) { return nil, nil, errors.New("not used") })
+	held := func() int {
+		resolver.memoryMu.Lock()
+		defer resolver.memoryMu.Unlock()
+		return len(resolver.undescribed)
+	}
+
+	for i := range 20 {
+		resolver.rememberNotDescribed(fmt.Sprintf("routertest.lapsed%d.v1.Query", i))
+	}
+	require.Equal(t, 20, held())
+
+	time.Sleep(memory + 50*time.Millisecond)
+	resolver.rememberNotDescribed("routertest.fresh.v1.Query")
+	require.Equal(t, 1, held(), "the 20 names that lapsed are dropped; the one just asked for is kept")
+	require.Error(t, resolver.rememberedNotDescribed("routertest.fresh.v1.Query", "Get"), "the name just asked for is still answered")
+	require.NoError(t, resolver.rememberedNotDescribed("routertest.lapsed0.v1.Query", "Get"), "a lapsed name is asked of the node again")
 }
 
 // The warm-up sweep reads the node's service list, so right after it a service the node does not
