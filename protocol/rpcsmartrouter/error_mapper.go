@@ -22,6 +22,12 @@ import (
 // classification is the body's, for endpoint health, and the wrapped error carries the retry
 // verdict (see retryVerdict).
 func classifyDirectRPCError(err error, chainFamily common.ChainFamily, transport common.TransportType) (*common.RouterError, error) {
+	return classifyDirectRPCErrorIn(err, common.FamilyScope(chainFamily), transport)
+}
+
+// classifyDirectRPCErrorIn is classifyDirectRPCError for a chain known by its scope
+// (common.ChainScopeOf), as the JSON-RPC sender classifies its chain's replies.
+func classifyDirectRPCErrorIn(err error, scope common.ChainScope, transport common.TransportType) (*common.RouterError, error) {
 	if err == nil {
 		return common.RouterErrorUnknown, nil
 	}
@@ -44,13 +50,13 @@ func classifyDirectRPCError(err error, chainFamily common.ChainFamily, transport
 
 	// The one classification pipeline every node-error path uses: connection shape first, then
 	// the JSON-RPC / gRPC / HTTP code and message, then the registry.
-	classified, _, _ := chainlib.ClassifyNodeErrorWithDetails(err, chainFamily, transport)
+	classified, _, _ := chainlib.ClassifyNodeErrorWithDetailsIn(err, scope, transport)
 
 	// Wrap rather than flatten: the returned error must keep the original reachable so
 	// errors.Is still resolves its sentinel downstream. Flattening to err.Error() here
 	// is what severed context.Canceled and left the relay-race carve-out at the endpoint
 	// health decision permanently false (MAG-2648).
-	return classified, common.NewRouterErrorWrapping(retryVerdict(err, classified, chainFamily, transport), err)
+	return classified, common.NewRouterErrorWrapping(retryVerdict(err, classified, scope, transport), err)
 }
 
 // retryVerdict is the verdict an attempt's error carries into retry, failover and the client
@@ -66,7 +72,7 @@ func classifyDirectRPCError(err error, chainFamily common.ChainFamily, transport
 // a well-formed JSON-RPC error in the body decides whatever the status, and only 429, 401, 402 and
 // 403 are read by their status alone (Part I, "Which decides the class"; Part IV, 3.1 P5). A
 // gateway's own error page carries no JSON-RPC error, so its status decides it.
-func retryVerdict(err error, classified *common.RouterError, chainFamily common.ChainFamily, transport common.TransportType) *common.RouterError {
+func retryVerdict(err error, classified *common.RouterError, scope common.ChainScope, transport common.TransportType) *common.RouterError {
 	httpErr, ok := err.(*routersession.HTTPStatusError)
 	if !ok || httpErr == nil || len(httpErr.Body) == 0 || !endsRelay(classified, err) {
 		return classified
@@ -74,8 +80,8 @@ func retryVerdict(err error, classified *common.RouterError, chainFamily common.
 	if callersMistake(classified, httpErr.Body) {
 		return classified
 	}
-	statusOnly, _, _ := chainlib.ClassifyNodeErrorWithDetails(
-		&routersession.HTTPStatusError{StatusCode: httpErr.StatusCode, Status: httpErr.Status}, chainFamily, transport)
+	statusOnly, _, _ := chainlib.ClassifyNodeErrorWithDetailsIn(
+		&routersession.HTTPStatusError{StatusCode: httpErr.StatusCode, Status: httpErr.Status}, scope, transport)
 	if endsRelay(statusOnly, err) {
 		return classified
 	}
@@ -121,16 +127,21 @@ func endsRelay(verdict *common.RouterError, err error) bool {
 // the JSON-RPC sender produces a status error, and it classifies one on the JSON-RPC table, so
 // that table is used here too, whatever the endpoint's transport.
 func healthVerdict(err error, chainFamily common.ChainFamily, transport common.TransportType) *common.RouterError {
+	return healthVerdictIn(err, common.FamilyScope(chainFamily), transport)
+}
+
+// healthVerdictIn is healthVerdict for a chain known by its scope (common.ChainScopeOf).
+func healthVerdictIn(err error, scope common.ChainScope, transport common.TransportType) *common.RouterError {
 	var httpErr *routersession.HTTPStatusError
 	if errors.As(err, &httpErr) && httpErr != nil {
-		classified, _ := classifyDirectRPCError(httpErr, chainFamily, common.TransportJsonRPC)
+		classified, _ := classifyDirectRPCErrorIn(httpErr, scope, common.TransportJsonRPC)
 		return classified
 	}
 	if classified := common.AsRouterError(err); classified != nil {
 		return classified
 	}
 	// Not classified by the sender: classify from scratch through the same pipeline.
-	classified, _, _ := chainlib.ClassifyNodeErrorWithDetails(err, chainFamily, transport)
+	classified, _, _ := chainlib.ClassifyNodeErrorWithDetailsIn(err, scope, transport)
 	return classified
 }
 
@@ -159,13 +170,13 @@ func requestNeverSent(err error) bool {
 // error, so the retry and the client's reply do not change. Only the sender's 5xx qualifies: it is
 // the error the sender classified (classifyAndWrap), while the status errors relayInnerDirect makes
 // for a REST 5xx and for any 429 are not, and a 429 is read by its status alone.
-func answerInsideStatusError(err error, chainFamily common.ChainFamily) (answer *common.RelayResult, status int) {
+func answerInsideStatusError(err error, scope common.ChainScope) (answer *common.RelayResult, status int) {
 	var httpErr *routersession.HTTPStatusError
 	if common.AsRouterError(err) == nil || !errors.As(err, &httpErr) || httpErr == nil ||
 		httpErr.StatusCode < http.StatusInternalServerError || len(httpErr.Body) == 0 {
 		return nil, 0
 	}
-	verdict := healthVerdict(err, chainFamily, common.TransportJsonRPC)
+	verdict := healthVerdictIn(err, scope, common.TransportJsonRPC)
 	if verdict == nil || verdict == common.RouterErrorUnknown || verdict.EndpointAtFault() {
 		return nil, 0
 	}
@@ -177,10 +188,15 @@ func answerInsideStatusError(err error, chainFamily common.ChainFamily) (answer 
 // classifyAndWrap is a convenience that calls classifyDirectRPCError and returns
 // only the wrapped error (discarding the *RouterError for call sites that don't need it).
 func classifyAndWrap(err error, chainFamily common.ChainFamily, transport common.TransportType) error {
+	return classifyAndWrapIn(err, common.FamilyScope(chainFamily), transport)
+}
+
+// classifyAndWrapIn is classifyAndWrap for a chain known by its scope (common.ChainScopeOf).
+func classifyAndWrapIn(err error, scope common.ChainScope, transport common.TransportType) error {
 	if err == nil {
 		return nil
 	}
-	_, wrapped := classifyDirectRPCError(err, chainFamily, transport)
+	_, wrapped := classifyDirectRPCErrorIn(err, scope, transport)
 	return wrapped
 }
 
