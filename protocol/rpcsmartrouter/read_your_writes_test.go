@@ -142,7 +142,7 @@ func TestReadYourWrites_OffIsANoOp(t *testing.T) {
 	var off *readYourWrites
 	chainParser := ethJsonRPCParser(t)
 	write := ethProtocolMessage(t, chainParser, rywSendRawTx(rywGethVectors[4].raw), 0)
-	require.NotPanics(t, func() { off.recordWrite(write, rywServed("vendor-a", rywGethVectors[4].hash), common.ChainFamilyEVM) })
+	require.NotPanics(t, func() { off.recordWrite(write, rywServed("vendor-a", rywGethVectors[4].hash), common.FamilyScope(common.ChainFamilyEVM)) })
 	require.Empty(t, off.pinFor(ethProtocolMessage(t, chainParser, rywNonceRead(rywTestSender, "pending"), 0)))
 }
 
@@ -153,7 +153,7 @@ func TestReadYourWrites_WriteThenRead(t *testing.T) {
 	pins.now = func() time.Time { return now }
 
 	dynamicFee := rywGethVectors[4]
-	pins.recordWrite(ethProtocolMessage(t, chainParser, rywSendRawTx(dynamicFee.raw), 0), rywServed("vendor-a", dynamicFee.hash), common.ChainFamilyEVM)
+	pins.recordWrite(ethProtocolMessage(t, chainParser, rywSendRawTx(dynamicFee.raw), 0), rywServed("vendor-a", dynamicFee.hash), common.FamilyScope(common.ChainFamilyEVM))
 
 	read := func(body string) string {
 		return pins.pinFor(ethProtocolMessage(t, chainParser, body, 0))
@@ -175,7 +175,7 @@ func TestReadYourWrites_WriteThenRead(t *testing.T) {
 	// A later write from the same sender moves the pin: the newest acceptance is the one the
 	// next nonce read must see.
 	now = now.Add(10 * time.Second)
-	pins.recordWrite(ethProtocolMessage(t, chainParser, rywSendRawTx(rywGethVectors[0].raw), 0), rywServed("vendor-b", rywGethVectors[0].hash), common.ChainFamilyEVM)
+	pins.recordWrite(ethProtocolMessage(t, chainParser, rywSendRawTx(rywGethVectors[0].raw), 0), rywServed("vendor-b", rywGethVectors[0].hash), common.FamilyScope(common.ChainFamilyEVM))
 	require.Equal(t, "vendor-b", read(rywNonceRead(checksummedSender, "pending")))
 	require.Equal(t, "vendor-a", read(rywByHash("eth_getTransactionByHash", dynamicFee.hash)), "each hash keeps its own acceptor")
 
@@ -194,19 +194,19 @@ func TestReadYourWrites_WhatAWriteMustBeToPin(t *testing.T) {
 
 	t.Run("a raw transaction the rule cannot read still pins its hash from the reply", func(t *testing.T) {
 		pins := newReadYourWrites(time.Minute)
-		pins.recordWrite(ethProtocolMessage(t, chainParser, rywSendRawTx("0x02f8"), 0), rywServed("vendor-a", dynamicFee.hash), common.ChainFamilyEVM)
+		pins.recordWrite(ethProtocolMessage(t, chainParser, rywSendRawTx("0x02f8"), 0), rywServed("vendor-a", dynamicFee.hash), common.FamilyScope(common.ChainFamilyEVM))
 		require.Equal(t, "vendor-a", pins.pinFor(ethProtocolMessage(t, chainParser, rywByHash("eth_getTransactionByHash", dynamicFee.hash), 0)))
 		require.Empty(t, pins.pinFor(nonceRead))
 	})
 	t.Run("a reply without a hash still pins what the transaction names", func(t *testing.T) {
 		pins := newReadYourWrites(time.Minute)
-		pins.recordWrite(ethProtocolMessage(t, chainParser, rywSendRawTx(dynamicFee.raw), 0), rywServedReply("vendor-a", `{"jsonrpc":"2.0","id":1,"result":null}`), common.ChainFamilyEVM)
+		pins.recordWrite(ethProtocolMessage(t, chainParser, rywSendRawTx(dynamicFee.raw), 0), rywServedReply("vendor-a", `{"jsonrpc":"2.0","id":1,"result":null}`), common.FamilyScope(common.ChainFamilyEVM))
 		require.Equal(t, "vendor-a", pins.pinFor(nonceRead))
 		require.Equal(t, "vendor-a", pins.pinFor(ethProtocolMessage(t, chainParser, rywByHash("eth_getTransactionByHash", dynamicFee.hash), 0)))
 	})
 	t.Run("only eth_sendRawTransaction pins", func(t *testing.T) {
 		pins := newReadYourWrites(time.Minute)
-		pins.recordWrite(ethProtocolMessage(t, chainParser, `{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0x1111111111111111111111111111111111111111","data":"`+dynamicFee.raw+`"},"latest"]}`, 0), rywServed("vendor-a", dynamicFee.hash), common.ChainFamilyEVM)
+		pins.recordWrite(ethProtocolMessage(t, chainParser, `{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0x1111111111111111111111111111111111111111","data":"`+dynamicFee.raw+`"},"latest"]}`, 0), rywServed("vendor-a", dynamicFee.hash), common.FamilyScope(common.ChainFamilyEVM))
 		require.Empty(t, pins.pinFor(nonceRead))
 	})
 	// A resubmission — the same raw transaction sent again after a client-side timeout — is
@@ -226,7 +226,7 @@ func TestReadYourWrites_WhatAWriteMustBeToPin(t *testing.T) {
 	} {
 		t.Run("a rejection: "+tc.name, func(t *testing.T) {
 			pins := newReadYourWrites(time.Minute)
-			pins.recordWrite(ethProtocolMessage(t, chainParser, rywSendRawTx(dynamicFee.raw), 0), rywRejected("vendor-a", tc.code, tc.message), common.ChainFamilyEVM)
+			pins.recordWrite(ethProtocolMessage(t, chainParser, rywSendRawTx(dynamicFee.raw), 0), rywRejected("vendor-a", tc.code, tc.message), common.FamilyScope(common.ChainFamilyEVM))
 			if tc.pins {
 				require.Equal(t, "vendor-a", pins.pinFor(nonceRead), "tc #%d", tcIndex)
 			} else {
@@ -236,7 +236,7 @@ func TestReadYourWrites_WhatAWriteMustBeToPin(t *testing.T) {
 	}
 	t.Run("a write nobody is named as having accepted pins nothing", func(t *testing.T) {
 		pins := newReadYourWrites(time.Minute)
-		pins.recordWrite(ethProtocolMessage(t, chainParser, rywSendRawTx(dynamicFee.raw), 0), rywServed("", dynamicFee.hash), common.ChainFamilyEVM)
+		pins.recordWrite(ethProtocolMessage(t, chainParser, rywSendRawTx(dynamicFee.raw), 0), rywServed("", dynamicFee.hash), common.FamilyScope(common.ChainFamilyEVM))
 		require.Empty(t, pins.pinFor(nonceRead))
 	})
 }

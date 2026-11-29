@@ -58,7 +58,7 @@ Errors returned by the blockchain node itself (not execution/state errors).
 | 2001 | `NODE_METHOD_NOT_FOUND` | Node reports the method is not on its surface; another provider may serve it (SubCategoryNodeCapability, MAG-2771) | Yes | JSON-RPC -32601 |
 | 2002 | `NODE_METHOD_NOT_SUPPORTED` | Method exists but is DISABLED on this specific node (provider tier / policy / admin config), or a part of it is, such as the pending block tag (MAG-5021). Retryable on a different provider (SubCategoryNodeCapability) | Yes | JSON-RPC -32004 / MessageContains("method not supported" / "pending state is not supported") |
 | 2003 | `NODE_INTERNAL_ERROR` | Internal node error. CometBFT's -32603 is read with its `data` first, and the reasons rule 3 below names get their own codes (MAG-5325) | Yes | JSON-RPC -32603 |
-| 2004 | `NODE_SERVER_ERROR` | Generic server error | Yes | JSON-RPC -32000 |
+| 2004 | `NODE_SERVER_ERROR` | Generic server error | Yes | JSON-RPC -32000, on a chain that serves EVM JSON-RPC (§3, scoped generic rows); elsewhere a -32000 no row reads is `UNKNOWN_ERROR` |
 | 2005 | `NODE_RATE_LIMITED` | Rate limited by node (SubCategoryRateLimit) | Yes | HTTP 429 / JSON-RPC code 429 / MessageContains("rate limit", "too many requests") / Tron: the rate limiter's whole servlet-error message (§9.4) |
 | 2006 | `NODE_SERVICE_UNAVAILABLE` | Node temporarily unavailable | Yes | HTTP 503 |
 | 2007 | `NODE_SYNCING` | Node is syncing/catching up | Yes | MessageContains("node is syncing" / "catching up to the chain") |
@@ -94,7 +94,7 @@ Errors returned by the blockchain node itself (not execution/state errors).
 Errors from the blockchain execution/state layer — transaction failures, state queries, etc.
 
 Uses a **tiered classification system** (see Section 3 for details):
-- **Tier 1 (Generic):** Semantic codes covering all chains (e.g., `CHAIN_NONCE_TOO_LOW`)
+- **Tier 1 (Generic):** Semantic codes covering all chains (e.g., `CHAIN_NONCE_TOO_LOW`), except the rows in one node software's words, which read only the chains that run it (§3, scoped generic rows)
 - **Tier 2 (Chain-specific):** Distinct codes ONLY where retryability differs from the generic pattern
 
 | Code | Name | Description | Retryable | Chains |
@@ -266,9 +266,18 @@ func ClassifyError(connectionError *RouterError, chainFamily ChainFamily, transp
 
     // Step 2: Fall back to generic semantic mappings (Tier 1)
     // Only check matchers applicable to this transport type
-    // (e.g., EVM/JSON-RPC chains skip gRPC matchers, Cosmos/gRPC chains skip HTTP matchers)
-    for _, mapping := range GenericErrorMappings[transport] {
-        if mapping.Matcher.Matches(errorCode, errorMessage) {
+    // (e.g., EVM/JSON-RPC chains skip gRPC matchers, Cosmos/gRPC chains skip HTTP matchers),
+    // and of the rows in one node software's words only those the chain reads (scoped generic
+    // rows, below). ClassifyErrorIn takes the chain's scope; ClassifyError, the family's.
+    for _, mapping := range GenericErrorMappingsFor(FamilyScope(chainFamily))[transport] {
+        matcher := mapping.Matcher
+        if scoped, ok := matcher.(familyScopedMatcher); ok { // an onlyOn row
+            if !slices.Contains(scoped.families, chainFamily) {
+                continue
+            }
+            matcher = scoped.ErrorMatcher
+        }
+        if matcher.Matches(errorCode, errorMessage) {
             return mapping.RouterError
         }
     }
@@ -290,6 +299,23 @@ func ClassifyMessage(code int, message string) *RouterError {
     return RouterErrorUnknown
 }
 ```
+
+**Scoped generic rows.** A generic row in one node software's words reads only the chains that run
+it, and keeps its place in the match order there. `onlyWhereEVMJSONRPC` scopes a row to the chains
+that serve EVM JSON-RPC (`ChainScope.ServesEVMJSONRPC`): those of the `EVM` and `Quai` families, and
+any chain whose spec enables `eth_sendRawTransaction` in an enabled JSON-RPC collection, whatever its
+family. The router records the second when it loads the chain's spec (`RegisterEVMJSONRPCChain`), so a
+chain that adds EVM JSON-RPC in lava-specs reads these rows with no list to update. Sei and Evmos (Cosmos
+SDK), the Substrate chains with an EVM and VeChain serve it; TRX's spec disables
+`eth_sendRawTransaction`, so TRX does not. `init` builds the generic table twice, with these rows and
+without them, and `ClassifyErrorIn` picks one by the chain's scope (`genericErrorMappingsFor`). A caller
+that knows the chain classifies with `ChainScopeOf(chainID)`; one that knows only the family gets
+`FamilyScope`, which serves EVM JSON-RPC on `EVM` and `Quai` alone. `onlyOn` scopes a row to families.
+
+| row | read on | elsewhere |
+| --- | --- | --- |
+| "already known", "AlreadyKnown", "known transaction" → `CHAIN_TX_ALREADY_KNOWN` | chains that serve EVM JSON-RPC | the chain's own duplicate row (XRPL `tefALREADY`, Bitcoin -27, Starknet 59), else no verdict from these words (MAG-5489) |
+| -32000 → `NODE_SERVER_ERROR` | chains that serve EVM JSON-RPC | `UNKNOWN_ERROR` under a 2xx, retried and not blamed; under any other status the status decides (MAG-5248 items 2 and 3) |
 
 ### Transport Types
 
@@ -403,7 +429,7 @@ var GenericErrorMappings = map[TransportType][]GenericMapping{
         {MessageContains("nonce too low"),          CHAIN_NONCE_TOO_LOW},
         {MessageContains("insufficient funds"),     CHAIN_INSUFFICIENT_FUNDS},
         {MessageContains("execution reverted"),     CHAIN_EXECUTION_REVERTED},
-        {MessageContains("already known"),          CHAIN_TX_ALREADY_KNOWN},
+        {onlyWhereEVMJSONRPC(MessageContains("already known")), CHAIN_TX_ALREADY_KNOWN}, // scoped: see §3
         {MessageContains("missing trie node"),      CHAIN_STATE_PRUNED},
         {MessageContains("historical state"),       CHAIN_STATE_PRUNED},
         {MessageContains("block not found"),        CHAIN_BLOCK_NOT_FOUND},
@@ -411,7 +437,7 @@ var GenericErrorMappings = map[TransportType][]GenericMapping{
         {CodeEquals(-32601),                        NODE_METHOD_NOT_FOUND},
         {CodeEquals(-32602),                        USER_INVALID_PARAMS},
         {CodeEquals(-32700),                        USER_PARSE_ERROR},
-        {CodeEquals(-32000),                        NODE_SERVER_ERROR},   // generic fallback — specific messages matched above
+        {onlyWhereEVMJSONRPC(CodeEquals(-32000)),   NODE_SERVER_ERROR},   // generic fallback — specific messages matched above
         // ...
     },
     TransportREST: {
@@ -645,7 +671,7 @@ _Blocked on protocol upgrade: sdkerrors carry ABCI codes used in the gRPC wire f
 
 5. **`RouterError` is a classification struct that also implements `error`.** It implements `Error()`, `Is()`, and `ABCICode()`. It is metadata *about* an error — used for logging, metrics, and retry decisions — but it can also participate in `errors.Is` chains. To attach classification to a real error (so both the original message and the classification travel together), use `RouterWrappedError` via `NewRouterError(classified, originalErr.Error())`. Callers use `errors.As(err, &RouterWrappedError{})` to extract the `*RouterError` from a wrapped error. _(Updated in Phase 7 — original design had RouterError as pure metadata; reversed to enable retry/health decisions via errors.Is.)_
 
-6. **Transport-scoped generic matching**: `ClassifyError` accepts a `TransportType` parameter. Generic (Tier 1) matchers are partitioned by transport (JSON-RPC, REST, gRPC) so that EVM/JSON-RPC chains never evaluate gRPC matchers and vice versa.
+6. **Transport-scoped generic matching**: `ClassifyError` accepts a `TransportType` parameter. Generic (Tier 1) matchers are partitioned by transport (JSON-RPC, REST, gRPC) so that EVM/JSON-RPC chains never evaluate gRPC matchers and vice versa. Within a transport, a row in one node software's words reads only the chains that run it (§3, scoped generic rows): the EVM node software's duplicate rows and its -32000 read the chains that serve EVM JSON-RPC, by family or by spec (MAG-5489).
 
 7. **Unsupported methods use `SubCategoryUnsupportedMethod`.** Codes 2001, 2008, 2009, and 2010 have `SubCategory: SubCategoryUnsupportedMethod`. This replaces the current pattern-matching approach (`IsUnsupportedMethodError`, `IsUnsupportedMethodMessage`) with a subcategory check via `RouterError.SubCategory.IsUnsupportedMethod()`. The special behavior (zero CU, cached response, no provider scoring) is derived from the subcategory. The retry short-circuit itself runs off the registry's `Retryable` flag — see Decision 10. _(Note: 2002 `NODE_METHOD_NOT_SUPPORTED` was removed from this list during Phase 7 review — it represents a method that exists but is disabled on this node, which is a retryable condition on a different provider. It has `Retryable: true` and no subcategory.)_ _(Superseded by decision 11: no registered code carries `SubCategoryUnsupportedMethod` any more.)_
 

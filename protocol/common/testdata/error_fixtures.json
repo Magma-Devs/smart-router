@@ -405,9 +405,9 @@
       "transport": "jsonrpc",
       "error_code": -32000,
       "error_message": "Slot was skipped",
-      "expected_error_code": 2004,
-      "expected_name": "NODE_SERVER_ERROR",
-      "_note": "Generic -32000 without chain-specific Tier 2 match falls to Tier 1"
+      "expected_error_code": 0,
+      "expected_name": "UNKNOWN_ERROR",
+      "_note": "-32000 is the EVM node software's server error: on a chain that does not serve EVM JSON-RPC, one no chain row reads is unknown (MAG-5248 item 2, MAG-5489)"
     },
     {
       "name": "solana_missing_long_term",

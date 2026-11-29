@@ -345,7 +345,7 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 			if verdict, ok := common.ClassifyPrefix(nil, chainFamily, firstRecord(response.RelayResult, apiInterfaceOf(protocolMessage)), replyContext); ok {
 				nodeClassified = verdict.Classified()
 			} else {
-				nodeClassified = common.ClassifyError(nil, chainFamily, transport, errorCode, err.Error())
+				nodeClassified = common.ClassifyErrorIn(nil, common.ChainScopeOf(rp.chainID), transport, errorCode, err.Error())
 			}
 		}
 		// A write's copy whose reply says the slot is already used may be this very transaction landed

@@ -96,9 +96,9 @@ func newReadYourWrites(window time.Duration) *readYourWrites {
 // when the answer shows that upstream holds the transaction: a result (the hash), or a rejection
 // saying it already has it. The second is how a resubmission is answered — a wallet that timed out
 // and sent the same raw transaction again — and is as good evidence as the first. Any other
-// rejection pins nothing. chainFamily is the listener's, so a rejection is read the way the relay
+// rejection pins nothing. chainScope is the listener's, so a rejection is read the way the relay
 // path read it.
-func (r *readYourWrites) recordWrite(protocolMessage chainlib.ProtocolMessage, result *common.RelayResult, chainFamily common.ChainFamily) {
+func (r *readYourWrites) recordWrite(protocolMessage chainlib.ProtocolMessage, result *common.RelayResult, chainScope common.ChainScope) {
 	if r == nil || result == nil || result.Reply == nil || protocolMessage.GetApi().GetName() != rywWriteMethod {
 		return
 	}
@@ -106,7 +106,7 @@ func (r *readYourWrites) recordWrite(protocolMessage chainlib.ProtocolMessage, r
 	if provider == "" {
 		return
 	}
-	if result.IsNodeError && !rywReplyIsAlreadyKnown(result.Reply.Data, chainFamily) {
+	if result.IsNodeError && !rywReplyIsAlreadyKnown(result.Reply.Data, chainScope) {
 		return
 	}
 	replyData := result.Reply.Data
@@ -217,7 +217,7 @@ func firstStringParam(protocolMessage chainlib.ProtocolMessage) (string, bool) {
 
 // rywReplyIsAlreadyKnown reports whether an error reply is the upstream saying it already holds the
 // transaction, in any wording the error registry maps to CHAIN_TX_ALREADY_KNOWN.
-func rywReplyIsAlreadyKnown(replyData []byte, chainFamily common.ChainFamily) bool {
+func rywReplyIsAlreadyKnown(replyData []byte, chainScope common.ChainScope) bool {
 	var reply struct {
 		Error *struct {
 			Code    int    `json:"code"`
@@ -227,7 +227,7 @@ func rywReplyIsAlreadyKnown(replyData []byte, chainFamily common.ChainFamily) bo
 	if json.Unmarshal(replyData, &reply) != nil || reply.Error == nil {
 		return false
 	}
-	return common.ClassifyError(nil, chainFamily, common.TransportJsonRPC, reply.Error.Code, reply.Error.Message) == common.RouterErrorChainTxAlreadyKnown
+	return common.ClassifyErrorIn(nil, chainScope, common.TransportJsonRPC, reply.Error.Code, reply.Error.Message) == common.RouterErrorChainTxAlreadyKnown
 }
 
 // rywReplyTxHash reads the transaction hash out of an eth_sendRawTransaction reply, lowercased, or
