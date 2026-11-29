@@ -439,3 +439,65 @@ func TestProbeCycle_IdleReleasesARecoveredStalledURL(t *testing.T) {
 	require.True(t, f.server.probeStats.snapshot().HeadStallPausedIdle, "adding is still paused")
 	require.Equal(t, uint64(1), f.server.probeStats.snapshot().StalledRemoved)
 }
+
+// TestRunHeadStall_IdlePausesAddAndTheWakeResumesIt (MAG-5742): the server's head-stall step reads
+// the idle state itself. A url behind the tip with N same-block cycles, past the grace, is the add
+// shape, yet while the chain is idle it is not marked, because idle heartbeats poll one url at a
+// time. After the wake the same evidence marks it. The step runs at now+grace, so the url's own
+// stamp from this test's polls is old enough to judge; IdleAfter is an hour so that time stays awake.
+func TestRunHeadStall_IdlePausesAddAndTheWakeResumesIt(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var headA, headC atomic.Int64
+	headA.Store(1100)
+	headC.Store(1000)
+	nodeA, nodeC := blockNode(&headA), blockNode(&headC)
+	defer nodeA.Close()
+	defer nodeC.Close()
+
+	f := newReconcileFixtureWith(t, ctx, func(cfg *endpointstate.EndpointChainTrackerConfig) {
+		cfg.IdleAfter = time.Hour
+		cfg.PollIntervalDivisor = 0.25 // N = 3, and the trackers' own timer stays minutes away
+	})
+	n := f.monitor.StallCycleThreshold()
+	f.admit(t, ctx, nodeA.URL, nodeC.URL)
+	go f.server.initializeChainTrackers(ctx)
+	for _, url := range []string{nodeA.URL, nodeC.URL} {
+		require.Eventually(t, func() bool {
+			state, _, _ := f.monitor.GetTrackerState(url)
+			return state == endpointstate.EndpointChainTrackerPolling
+		}, 10*time.Second, 20*time.Millisecond)
+	}
+	_, _, err := f.monitor.PollNow(ctx, nodeA.URL)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		_, _, _ = f.monitor.PollNow(ctx, nodeC.URL)
+		obs, _ := f.monitor.GetObservation(nodeC.URL)
+		return obs.SameBlockCycles >= n
+	}, 10*time.Second, 20*time.Millisecond)
+	stalledURL := func(url string) bool {
+		for _, e := range f.csm.GetAllDirectRPCEndpoints() {
+			if e.Endpoint.NetworkAddress == url {
+				_, held := e.Endpoint.StateReason(routersession.EndpointDisableHeadStalled)
+				return held
+			}
+		}
+		t.Fatalf("no endpoint for %s", url)
+		return false
+	}
+	judgeAt := func() time.Time { return time.Now().Add(f.monitor.StallGrace() + time.Second) }
+
+	// The last client relay was two hours ago: the chain is idle.
+	require.Nil(t, f.monitor.NoteClientRelay(time.Now().Add(-2*time.Hour)))
+	require.True(t, f.monitor.IsIdle(time.Now()))
+	require.True(t, f.server.runHeadStall(f.csm.GetAllDirectRPCEndpoints(), judgeAt()), "add is paused while idle")
+	require.False(t, stalledURL(nodeC.URL), "behind the tip with N cycles, but the chain is idle")
+
+	// A relay ends the idle period; once the wake burst is done the same evidence marks C.
+	require.NotNil(t, f.monitor.NoteClientRelay(time.Now()))
+	require.Eventually(t, func() bool { return !f.monitor.IdleOrWaking(time.Now()) }, 15*time.Second, 50*time.Millisecond)
+	require.False(t, f.server.runHeadStall(f.csm.GetAllDirectRPCEndpoints(), judgeAt()), "add runs on an active chain")
+	require.True(t, stalledURL(nodeC.URL), "the first step after the wake marks it")
+	require.False(t, stalledURL(nodeA.URL), "the url at the tip is not marked")
+}

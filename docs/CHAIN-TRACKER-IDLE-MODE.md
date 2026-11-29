@@ -56,10 +56,12 @@ is merged; it skips routers whose every pod is idle (`smartrouter_chain_idle`) a
   would otherwise be taken out of rotation for not having answered yet. Marking resumes on the
   first probe cycle after the burst, together with the never-empty pass.
 - **A recovered url comes back while idle.** Releasing does not pause (MAG-5742). A url that was
-  head-stalled before or during the idle period is back in rotation on the first probe cycle after
-  a poll shows it above the block it was stuck on, and its provider is released with it. With
-  `--chain-tracker-idle-poll-interval` set, that poll is the next heartbeat; without it nothing is
-  polled while idle, so the url waits for the wake burst as before.
+  head-stalled before the idle period is back in rotation on the first probe cycle after a poll
+  shows it above the block it was stuck on, and its provider is released with it. A url that moved
+  but is again N cycles behind the tip, past the grace, stays out: the add rule would take it out
+  again on the first cycle after the wake. With `--chain-tracker-idle-poll-interval` set, that poll
+  is the next heartbeat; without it nothing is polled while idle, so the url waits for the wake
+  burst.
 
 ## Settings
 

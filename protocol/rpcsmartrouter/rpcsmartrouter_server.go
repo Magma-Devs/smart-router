@@ -4219,7 +4219,6 @@ func (rpcss *RPCSmartRouterServer) runProbeCycle(appender probeQoSAppender, cfg 
 	startedAt := time.Now()
 	endpoints := rpcss.sessionManager.GetAllDirectRPCEndpoints()
 	feedPaused := rpcss.qosFeedPaused(startedAt)
-	stallAddPaused := rpcss.headStallAddPaused(startedAt)
 	rpcss.publishChainIdle(startedAt)
 	scored, reEnabled, syncOmitted := runProbeCycleCore(
 		probeScoredEndpoints(endpoints, rpcss.endpointChainTrackerManager.IsUntrackedByDesign),
@@ -4229,7 +4228,7 @@ func (rpcss *RPCSmartRouterServer) runProbeCycle(appender probeQoSAppender, cfg 
 	)
 	// MAG-3986: after the re-enable pass, so an endpoint the probe just returned to rotation is
 	// counted as usable by never-empty. While idle it still runs, removing only (MAG-5742).
-	rpcss.runHeadStall(endpoints, startedAt, stallAddPaused)
+	stallAddPaused := rpcss.runHeadStall(endpoints, startedAt)
 	// MAG-5244: last, so the per-url gauge shows what the re-enable pass and the head-stall step left.
 	rpcss.publishURLsOutOfRotation(endpoints)
 	rpcss.probeStats.recordCycle(startedAt, time.Since(startedAt), scored, reEnabled, syncOmitted, feedPaused, stallAddPaused)
@@ -4294,8 +4293,7 @@ func (rpcss *RPCSmartRouterServer) qosFeedPaused(now time.Time) bool {
 // marked then.
 //
 // Removing keeps running (MAG-5742): a url whose highest block went above the one it was stuck on has
-// moved, however late it was polled. Pausing that too held a url that recovered during idle out of
-// rotation until the next client request, while the heartbeat polls already showed it moving.
+// moved, however late it was polled, so it comes back without waiting for a client request.
 //
 // Its own function, not a shared flag: it must not follow reasons that pause scoring
 // (qosFeedPaused), which have nothing to do with whether an endpoint is stuck.

@@ -631,15 +631,15 @@ func TestHeadStall_InsideTheGraceIsNotKeptByNeverEmpty(t *testing.T) {
 	require.Equal(t, headStallResult{kept: 1}, h.step(t, stallNow.Add(20*time.Second), primary, deadBackup), "kept once the grace has passed")
 }
 
-// MAG-5742, the production case: a url went head-stalled, the chain went idle, the url recovered
+// MAG-5742: a url went head-stalled, the chain went idle, the url recovered
 // during idle and the idle heartbeat recorded it above its stuck block. It comes back on that cycle,
 // and its provider returns to the valid list, instead of waiting for the next client request.
 func TestHeadStall_Idle_RecoveredURLComesBackWithoutAWake(t *testing.T) {
 	h := newStallHarness()
-	primary := ep("https://primary", "tatum", true)
-	backup := backupEp("https://backup", "blockdaemon")
-	h.obs["https://backup"] = stuckAt(25934760, 0)
-	h.obs["https://primary"] = stuckAt(25934737, stallN)
+	primary := ep("https://primary", "vendor-primary", true)
+	backup := backupEp("https://backup", "vendor-backup")
+	h.obs["https://backup"] = stuckAt(5060, 0)
+	h.obs["https://primary"] = stuckAt(5037, stallN)
 	require.Equal(t, headStallResult{added: 1}, h.step(t, stallNow, primary, backup))
 	require.True(t, stalled(t, primary))
 
@@ -648,12 +648,35 @@ func TestHeadStall_Idle_RecoveredURLComesBackWithoutAWake(t *testing.T) {
 	require.True(t, stalled(t, primary))
 
 	// The heartbeat polls it: it answers above the block it was stuck on.
-	h.obs["https://primary"] = stuckAt(25934790, 0)
+	h.obs["https://primary"] = stuckAt(5090, 0)
 	require.Equal(t, headStallResult{removed: 1}, h.stepIdle(t, stallNow.Add(5*time.Minute), primary, backup))
 	require.False(t, stalled(t, primary))
 	require.True(t, primary.Endpoint.IsUsable())
-	require.Equal(t, []string{"tatum"}, h.recovered)
+	require.Equal(t, []string{"vendor-primary"}, h.recovered)
 	require.False(t, h.state.isStalled("https://primary"), "the tip-vote filter forgets it too")
+}
+
+// A url that moved one block and froze again behind the tip stays out while idle: add would mark it
+// again on the same evidence, but only after the wake, and the relays of the wake would reach it
+// first. A url that moved and is not behind comes back.
+func TestHeadStall_Idle_AURLThatFrozeAgainBehindTheTipStaysOut(t *testing.T) {
+	h := newStallHarness()
+	a := ep("https://a", "vendor-a", true)
+	b := backupEp("https://b", "vendor-b")
+	h.obs["https://a"] = stuckAt(1000, stallN)
+	h.obs["https://b"] = stuckAt(1100, 0)
+	require.Equal(t, headStallResult{added: 1}, h.step(t, stallNow, a, b))
+
+	// It moved to 1001 and has answered 1001 for N cycles since: still behind 1100.
+	h.obs["https://a"] = stuckAt(1001, stallN)
+	require.Equal(t, headStallResult{}, h.stepIdle(t, stallNow.Add(5*time.Minute), a, b))
+	require.True(t, stalled(t, a))
+	require.Empty(t, h.recovered)
+
+	// It caught up with the tip: nothing is ahead of it, so it comes back while idle.
+	h.obs["https://a"] = stuckAt(1100, stallN)
+	require.Equal(t, headStallResult{removed: 1}, h.stepIdle(t, stallNow.Add(10*time.Minute), a, b))
+	require.False(t, stalled(t, a))
 }
 
 // While idle the step never adds: a url that only looks behind because the heartbeat has not polled
