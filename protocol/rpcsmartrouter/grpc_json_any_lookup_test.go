@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -160,4 +161,35 @@ func TestGRPCListener_AJSONRequestWhoseTypeOneNodeFailsToLookUpIsServedByAnother
 		require.True(t, endpoint.IsEnabled(), "endpoint %d switched off", i)
 		require.Zero(t, endpoint.ConnectionRefusals, "endpoint %d marked unhealthy", i)
 	}
+}
+
+// A JSON request whose type lookup the node failed (ErrTypeLookupFailed, MAG-5676) was never sent
+// either, so relay_end records its attempt not_sent, with no send and no code against the upstream,
+// and the relay rejected before dispatch (MAG-5134). The node received nothing.
+func TestGRPCListener_AJSONRequestWhoseTypeLookupFailedIsRecordedNotSent(t *testing.T) {
+	read := captureRelayEnds(t)
+	throttled, calls := startAnyRequestNode(t, true)
+	client, _, _ := startProtobufCheckRouterServing(t, anyRequestReadMethod, anyRequestWriteMethod, throttled)
+
+	body := []byte(`{"payload":{"@type":"type.googleapis.com/` + anyPayloadType + `","note":"x"}}`)
+	seen := len(read())
+	_, _, err := invokeRaw(t, client, anyRequestReadMethod, body)
+	require.Error(t, err, "the only node failed the type lookup")
+
+	events := newRelayEndsSince(read, seen)
+	require.Len(t, events, 1, "one relay_end")
+	require.Equal(t, relayOutcomeRejectedBeforeDispatch, relayEndField(t, events[0], "outcome"), "no upstream was asked")
+	attempts, isList := relayEndField(t, events[0], "attempts").([]any)
+	require.True(t, isList)
+	require.NotEmpty(t, attempts)
+	for _, raw := range attempts {
+		attempt, isObject := raw.(map[string]any)
+		require.True(t, isObject)
+		require.Equal(t, attemptOutcomeNotSent, attempt["outcome"], "never sent")
+		require.Equal(t, "", attempt["error_code"], "no error code against the upstream")
+		require.NotContains(t, attempt, "batch")
+		require.NotContains(t, attempt, "sent_ms")
+		require.Contains(t, attempt["message"], routersession.ErrTypeLookupFailed.Error(), "the message says why")
+	}
+	require.Zero(t, calls.Load(), "the node received nothing")
 }

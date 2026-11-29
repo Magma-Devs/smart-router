@@ -52,10 +52,11 @@ const (
 	attemptOutcomeCancelled      = "cancelled"
 	// attemptOutcomeNotSent is an attempt the router gave up on before the request reached the
 	// upstream (requestNeverSent): no provider of the chain has given a definition of the gRPC method
-	// the request needs (routersession.ErrNoMethodDescriptor, MAG-5134), or the request is not JSON
-	// the method's message reads (routersession.ErrGRPCRequestNotValidJSON, MAG-5676). The request
-	// never reached the upstream, and nothing counts against it: the attempt has no batch, no
-	// sent_ms, and no error_code that names the upstream.
+	// the request needs (routersession.ErrNoMethodDescriptor, MAG-5134), the upstream's lookup of a
+	// type the request names failed (routersession.ErrTypeLookupFailed, MAG-5676), or the request is
+	// not JSON the method's message reads (routersession.ErrGRPCRequestNotValidJSON, MAG-5676). The
+	// request never reached the upstream, and nothing counts against it: the attempt has no batch,
+	// no sent_ms, and no error_code that names the upstream.
 	attemptOutcomeNotSent = "not_sent"
 )
 
@@ -587,8 +588,9 @@ func relayEndProtocolErrorAttempt(protocolError relaycore.RelayError, ranOutOfRo
 	// The router gave up on the request before it reached the upstream (requestNeverSent): no
 	// transport fault, and nothing against the upstream. Read by type, since the error's text names
 	// no cause the shape rows read. A request it could not build for want of a method definition
-	// (MAG-5134) carries no error_code: the router's verdict on it, NODE_UNIMPLEMENTED, reads "not
-	// implemented on this node", and the message says why. A request that is not JSON the method's
+	// (MAG-5134), or of a type the upstream's lookup failed (MAG-5676), carries no error_code: the
+	// router's verdict on it, NODE_UNIMPLEMENTED, reads "not implemented on this node", and the
+	// message says why. A request that is not JSON the method's
 	// message reads carries the sender's verdict, the caller's mistake (MAG-5676), which the shape
 	// rows cannot read from its text.
 	if err := protocolError.GetError(); requestNeverSent(err) {
