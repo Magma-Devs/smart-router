@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -231,4 +232,43 @@ func TestGRPCNodeReplyTrailersReachTheClientAsTrailers(t *testing.T) {
 	require.Empty(t, gotHeader.Get(nodeListedTrailer), "a trailer is not moved into the header block")
 	require.Empty(t, gotHeader.Get(nodeUnlistedName))
 	require.Empty(t, gotTrailer.Get(nodeUnlistedName))
+}
+
+// Ticket test 12: every provider fails, each with details of its own. The client gets one node's
+// reply whole: that node's code, message and details together, never details of two nodes mixed.
+// Each node answers UNAVAILABLE, which the router tries on the next provider, so every node's
+// answer is in the relay when it picks one.
+func TestGRPCNodeErrorFromEveryProviderReachesTheClientAsOneNodesReply(t *testing.T) {
+	answers := map[string]*status.Status{}
+	var nodes []grpcReplyLostNode
+	var calls []*atomic.Int32
+	for _, name := range []string{"node-a", "node-b", "node-c"} {
+		answer := nodeStatus(t, codes.Unavailable, name+" is behind the chain tip",
+			&errdetails.ErrorInfo{Reason: "BEHIND_TIP", Domain: name + ".example", Metadata: map[string]string{"node": name}},
+			&errdetails.ResourceInfo{ResourceType: "checkpoint", ResourceName: name + "/latest", Owner: name})
+		answers[answer.Message()] = answer
+		asked := &atomic.Int32{}
+		calls = append(calls, asked)
+		addr := startStalledReflectionNodeAnswering(t, func(string, []byte) ([]byte, error) {
+			asked.Add(1)
+			return nil, answer.Err()
+		})
+		nodes = append(nodes, grpcReplyLostNode{name, addr})
+	}
+	client := startGRPCRouterOverNodes(t, replyLostAPI(common.NO_STATE), nodes...)
+
+	_, _, err := callRouter(t, client, "")
+
+	got := status.Convert(err)
+	want, oneNodes := answers[got.Message()]
+	require.True(t, oneNodes, "the message is one node's: %q", got.Message())
+	require.Equal(t, want.Code(), got.Code())
+	requireSameDetails(t, want, got)
+	providersAsked := 0
+	for _, asked := range calls {
+		if asked.Load() > 0 {
+			providersAsked++
+		}
+	}
+	require.Equal(t, len(nodes), providersAsked, "every provider answered, so there were details of three nodes to mix")
 }
