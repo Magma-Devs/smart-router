@@ -167,3 +167,62 @@ func alreadyKnownTestServer(t *testing.T, chainID string, chainParser chainlib.C
 		readYourWrites:     newReadYourWrites(time.Minute),
 	}, endpoint
 }
+
+// TestStatusErrorDuplicate_IsNotTheEndpointsFaultWhereTheChainServesEVMJSONRPC_MAG5489 sends a write to
+// an upstream that answers 503 with geth's -32000 "already known". The endpoint's health reads that
+// body in the chain's scope (healthVerdictIn), as the sender does: on a chain that serves EVM
+// JSON-RPC it is the node's duplicate, whatever the chain's family, and the endpoint is not struck.
+// Read by the family alone, COSMOSEVM's and NEWEVMRPC's 503 was the status's fault: one strike, and
+// the endpoint was disabled.
+func TestStatusErrorDuplicate_IsNotTheEndpointsFaultWhereTheChainServesEVMJSONRPC_MAG5489(t *testing.T) {
+	rand.InitRandomSeed()
+	ctx := context.Background()
+	parsers := evmJSONRPCTestParsers(t)
+	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	require.NoError(t, err)
+
+	const alreadyKnown = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"already known"}}`
+	write := []byte(rywSendRawTx(rywGethVectors[4].raw))
+	for _, chainID := range []string{"COSMOSEVM", "NEWEVMRPC", "ETH1"} {
+		t.Run(chainID, func(t *testing.T) {
+			benchAfter(t, 1) // one strike would disable the endpoint
+			chainParser := parsers[chainID]
+			_, server, endpoints := newRefusalTestServerForChain(t, chainID, chainParser, logs,
+				refusalReply{http.StatusServiceUnavailable, alreadyKnown}, refusalReply{http.StatusOK, refusalPeerAnswer})
+
+			_, _ = sendRefusalTestRequestBody(t, ctx, chainParser, server, write)
+			require.Zero(t, endpoints[0].ConnectionRefusals, "the node's duplicate under a 503 is not the endpoint's fault")
+			require.True(t, endpoints[0].IsEnabled())
+		})
+	}
+}
+
+// TestResentWrite_TheErrorMetricNamesTheDuplicateWhereTheChainServesEVMJSONRPC_MAG5489: the results
+// manager names a node error in the chain's scope, so the error metric and log line of a re-sent write
+// answered with geth's -32000 "already known" say CHAIN_TX_ALREADY_KNOWN on a chain of another family
+// that serves EVM JSON-RPC, as on ETH1: on those chains no error code moves. Named by the family alone,
+// COSMOSEVM's and NEWEVMRPC's said UNKNOWN_ERROR.
+func TestResentWrite_TheErrorMetricNamesTheDuplicateWhereTheChainServesEVMJSONRPC_MAG5489(t *testing.T) {
+	rand.InitRandomSeed()
+	parsers := evmJSONRPCTestParsers(t)
+
+	const alreadyKnown = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"already known"}}`
+	write := rywGethVectors[4]
+	for _, chainID := range []string{"COSMOSEVM", "NEWEVMRPC", "ETH1"} {
+		t.Run(chainID, func(t *testing.T) {
+			verdicts := captureErrorVerdicts(t, chainID)
+			chainParser := parsers[chainID]
+			server, _ := alreadyKnownTestServer(t, chainID, chainParser, alreadyKnown)
+
+			callCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			_, err := server.SendParsedRelay(callCtx, nil, ethProtocolMessage(t, chainParser, rywSendRawTx(write.raw), 0))
+			require.NoError(t, err)
+			names := verdicts()
+			require.NotEmpty(t, names, "the node error is counted")
+			for _, name := range names {
+				require.Equal(t, common.RouterErrorChainTxAlreadyKnown.Name, name)
+			}
+		})
+	}
+}
