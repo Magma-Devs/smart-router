@@ -20,13 +20,17 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
+	"github.com/magma-Devs/smart-router/utils"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
+	spb "google.golang.org/genproto/googleapis/rpc/status"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/reflection/grpc_reflection_v1"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/anypb"
 )
 
 // restoreUpstream serves the streaming method to any number of subscriptions, told apart by
@@ -39,6 +43,7 @@ type restoreUpstream struct {
 	opened       map[string]int
 	failFirst    map[string]chan struct{} // ends that host's first stream with Internal
 	rejected     map[string]codes.Code    // answers every stream of that host with this code
+	details      map[string][]*anypb.Any  // status details sent with that host's rejection
 	pushback     map[string]string        // grpc-retry-pushback-ms trailer sent with that host's rejection
 	quietReopens bool                     // a reopened stream sends nothing
 	failReopens  bool                     // a reopened stream fails at once with Internal
@@ -57,6 +62,7 @@ func startRestoreUpstream(t *testing.T) *restoreUpstream {
 		opened:    map[string]int{},
 		failFirst: map[string]chan struct{}{},
 		rejected:  map[string]codes.Code{},
+		details:   map[string][]*anypb.Any{},
 		pushback:  map[string]string{},
 		refuse:    make(chan struct{}),
 	}
@@ -80,6 +86,7 @@ func startRestoreUpstream(t *testing.T) *restoreUpstream {
 			fail = upstream.failFirst[host]
 		}
 		code, rejected := upstream.rejected[host]
+		details := upstream.details[host]
 		pushback := upstream.pushback[host]
 		quiet := upstream.quietReopens && opened > 1
 		failNow := upstream.failReopens && opened > 1
@@ -91,7 +98,7 @@ func startRestoreUpstream(t *testing.T) *restoreUpstream {
 			if pushback != "" {
 				stream.SetTrailer(metadata.Pairs("grpc-retry-pushback-ms", pushback))
 			}
-			return status.Error(code, "the upstream rejected "+host)
+			return status.FromProto(&spb.Status{Code: int32(code), Message: "the upstream rejected " + host, Details: details}).Err()
 		case upstream.refusing.Load():
 			return status.Error(codes.PermissionDenied, restoreKeyText)
 		case failNow:
@@ -138,10 +145,11 @@ func (u *restoreUpstream) endFirstStreamOf(host string) func() {
 	return func() { close(ch) }
 }
 
-func (u *restoreUpstream) reject(host string, code codes.Code) {
+func (u *restoreUpstream) reject(host string, code codes.Code, details ...*anypb.Any) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.rejected[host] = code
+	u.details[host] = details
 }
 
 // rateLimit answers every stream of host with RESOURCE_EXHAUSTED and, unless pushback is 0, the
@@ -757,6 +765,48 @@ func TestGRPCSubscriptionRestore_TheClientSeesTheRefusalStatus(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("the client's stream did not end within 1s")
 	}
+}
+
+// TestGRPCSubscriptionRestore_TheClientSeesTheRefusalsDetails drives a real gRPC client through the
+// real listener: the node's status details reach the client with a refusal that ends its stream, as
+// on a unary call (MAG-5129). sui-rust-sdk's checkpoint stream retries on an ErrorInfo whose reason is
+// ABOVE_LATEST_AVAILABLE, so without the details it cannot tell that refusal from any other. The
+// operator's key is withheld from them, and nothing else changes.
+func TestGRPCSubscriptionRestore_TheClientSeesTheRefusalsDetails(t *testing.T) {
+	const key = "mag5129-stream-key-7c3e19"
+	utils.RegisterSecrets(key)
+	reason, err := anypb.New(&errdetails.ErrorInfo{Reason: "ABOVE_LATEST_AVAILABLE", Domain: "sui.io",
+		Metadata: map[string]string{"latest_checkpoint": "123", "method": "sui.rpc.v2.SubscriptionService/SubscribeCheckpoints"}})
+	require.NoError(t, err)
+	withKey, err := anypb.New(&errdetails.DebugInfo{Detail: "called with key " + key})
+	require.NoError(t, err)
+	upstream := startRestoreUpstream(t)
+	upstream.reject("ahead", codes.OutOfRange, reason, withKey)
+	manager := newManagerAgainstUpstream(t, upstream.addr)
+	defer manager.Stop()
+	conn := dialRestoreListener(t, manager)
+
+	ahead := openClientStream(t, conn, "ahead")
+	received := make(chan error, 1)
+	go func() {
+		var reply []byte
+		received <- ahead.RecvMsg(&reply)
+	}()
+	var got *status.Status
+	select {
+	case err := <-received:
+		got = status.Convert(err)
+	case <-time.After(time.Second):
+		t.Fatal("the client's stream did not end within 1s")
+	}
+	require.Equal(t, codes.OutOfRange, got.Code())
+	require.Equal(t, "the upstream rejected ahead", got.Message())
+	details := got.Proto().GetDetails()
+	require.Len(t, details, 2, "the node's details reach the client")
+	require.True(t, proto.Equal(reason, details[0]), "a detail with no credential is as the node sent it")
+	var debug errdetails.DebugInfo
+	require.NoError(t, details[1].UnmarshalTo(&debug))
+	require.Equal(t, "called with key "+utils.RedactedMark, debug.GetDetail(), "the operator's key is withheld")
 }
 
 // TestGRPCSubscriptionRestore_TheClientSeesWhyItWasGivenUp drives each way the router gives a

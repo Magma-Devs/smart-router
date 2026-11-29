@@ -912,8 +912,9 @@ func (dgm *DirectGRPCSubscriptionManager) listenForUpstreamMessages(
 // which a restore would only repeat, and the status its clients' streams end with.
 //
 // An error about the request itself (InvalidArgument, NotFound, OutOfRange, AlreadyExists,
-// FailedPrecondition, Unimplemented) passes through with the upstream's code and message:
-// the client sent that request and can fix it. An error about the router's own credentials
+// FailedPrecondition, Unimplemented) passes through with the upstream's code, message and details
+// (routersession.ClientStatus: the secrets withheld, as on a unary call, MAG-5129): the client sent
+// that request and can fix it, or retry on what the details say (an ErrorInfo reason). An error about the router's own credentials
 // or quota (PermissionDenied, Unauthenticated, ResourceExhausted) ends the client's stream
 // with Unavailable instead: the client can do nothing about it, and the upstream's text can
 // describe the router's key. Any other error is not a refusal and goes to a restore.
@@ -925,7 +926,7 @@ func upstreamRefusal(err error) (error, bool) {
 	switch st.Code() {
 	case codes.InvalidArgument, codes.NotFound, codes.OutOfRange, codes.AlreadyExists,
 		codes.FailedPrecondition, codes.Unimplemented:
-		return status.Error(st.Code(), st.Message()), true
+		return routersession.ClientStatus(st).Err(), true
 	case codes.PermissionDenied, codes.Unauthenticated, codes.ResourceExhausted:
 		return errUpstreamRefused, true
 	default:
