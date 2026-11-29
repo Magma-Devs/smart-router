@@ -55,7 +55,18 @@ func newStallHarness() *stallHarness {
 
 func (h *stallHarness) step(t *testing.T, now time.Time, endpoints ...*routersession.EndpointWithDirectConnection) headStallResult {
 	t.Helper()
-	return runHeadStallStep(endpoints, h.obs.get, stallN, h.grace, now,
+	return h.run(t, now, false, endpoints...)
+}
+
+// stepIdle runs the step the way the probe loop does while the chain is idle or waking: remove only.
+func (h *stallHarness) stepIdle(t *testing.T, now time.Time, endpoints ...*routersession.EndpointWithDirectConnection) headStallResult {
+	t.Helper()
+	return h.run(t, now, true, endpoints...)
+}
+
+func (h *stallHarness) run(t *testing.T, now time.Time, addPaused bool, endpoints ...*routersession.EndpointWithDirectConnection) headStallResult {
+	t.Helper()
+	return runHeadStallStep(endpoints, h.obs.get, stallN, h.grace, now, addPaused,
 		func(p string) { h.recovered = append(h.recovered, p) },
 		&h.state, nil)
 }
@@ -618,4 +629,86 @@ func TestHeadStall_InsideTheGraceIsNotKeptByNeverEmpty(t *testing.T) {
 
 	require.Equal(t, headStallResult{}, h.step(t, stallNow, primary, deadBackup))
 	require.Equal(t, headStallResult{kept: 1}, h.step(t, stallNow.Add(20*time.Second), primary, deadBackup), "kept once the grace has passed")
+}
+
+// MAG-5742: a url went head-stalled, the chain went idle, the url recovered
+// during idle and the idle heartbeat recorded it above its stuck block. It comes back on that cycle,
+// and its provider returns to the valid list, instead of waiting for the next client request.
+func TestHeadStall_Idle_RecoveredURLComesBackWithoutAWake(t *testing.T) {
+	h := newStallHarness()
+	primary := ep("https://primary", "vendor-primary", true)
+	backup := backupEp("https://backup", "vendor-backup")
+	h.obs["https://backup"] = stuckAt(5060, 0)
+	h.obs["https://primary"] = stuckAt(5037, stallN)
+	require.Equal(t, headStallResult{added: 1}, h.step(t, stallNow, primary, backup))
+	require.True(t, stalled(t, primary))
+
+	// Idle, and the heartbeat has not reached the url yet: nothing to release on.
+	require.Equal(t, headStallResult{}, h.stepIdle(t, stallNow.Add(5*time.Second), primary, backup))
+	require.True(t, stalled(t, primary))
+
+	// The heartbeat polls it: it answers above the block it was stuck on.
+	h.obs["https://primary"] = stuckAt(5090, 0)
+	require.Equal(t, headStallResult{removed: 1}, h.stepIdle(t, stallNow.Add(5*time.Minute), primary, backup))
+	require.False(t, stalled(t, primary))
+	require.True(t, primary.Endpoint.IsUsable())
+	require.Equal(t, []string{"vendor-primary"}, h.recovered)
+	require.False(t, h.state.isStalled("https://primary"), "the tip-vote filter forgets it too")
+}
+
+// A url that moved one block and froze again behind the tip stays out while idle: add would mark it
+// again on the same evidence, but only after the wake, and the relays of the wake would reach it
+// first. A url that moved and is not behind comes back.
+func TestHeadStall_Idle_AURLThatFrozeAgainBehindTheTipStaysOut(t *testing.T) {
+	h := newStallHarness()
+	a := ep("https://a", "vendor-a", true)
+	b := backupEp("https://b", "vendor-b")
+	h.obs["https://a"] = stuckAt(1000, stallN)
+	h.obs["https://b"] = stuckAt(1100, 0)
+	require.Equal(t, headStallResult{added: 1}, h.step(t, stallNow, a, b))
+
+	// It moved to 1001 and has answered 1001 for N cycles since: still behind 1100.
+	h.obs["https://a"] = stuckAt(1001, stallN)
+	require.Equal(t, headStallResult{}, h.stepIdle(t, stallNow.Add(5*time.Minute), a, b))
+	require.True(t, stalled(t, a))
+	require.Empty(t, h.recovered)
+
+	// It caught up with the tip: nothing is ahead of it, so it comes back while idle.
+	h.obs["https://a"] = stuckAt(1100, stallN)
+	require.Equal(t, headStallResult{removed: 1}, h.stepIdle(t, stallNow.Add(10*time.Minute), a, b))
+	require.False(t, stalled(t, a))
+}
+
+// While idle the step never adds: a url that only looks behind because the heartbeat has not polled
+// it yet keeps its place. The same evidence marks it on the first cycle after the wake.
+func TestHeadStall_Idle_AddsNothing(t *testing.T) {
+	h := newStallHarness()
+	a := ep("https://a", "vendor-a", true)
+	b := backupEp("https://b", "vendor-b")
+	h.obs["https://a"] = stuckAt(1000, stallN)
+	h.obs["https://b"] = stuckAt(1100, 0)
+	require.Equal(t, headStallResult{}, h.stepIdle(t, stallNow, a, b))
+	require.False(t, stalled(t, a))
+	require.False(t, h.state.isStalled("https://a"))
+
+	require.Equal(t, headStallResult{added: 1}, h.step(t, stallNow.Add(5*time.Second), a, b))
+	require.True(t, stalled(t, a))
+}
+
+// While idle never-empty does not act either: it judges the current pool, which is only as fresh as
+// each url's last heartbeat. It resumes with add on the first cycle after the wake.
+func TestHeadStall_Idle_NeverEmptyWaitsForTheWake(t *testing.T) {
+	h := newStallHarness()
+	a := ep("https://a", "pa", true)
+	c := backupEp("https://c", "pc")
+	h.obs["https://a"] = stuckAt(1000, stallN)
+	h.obs["https://c"] = stuckAt(9000, 0)
+	require.Equal(t, headStallResult{added: 1}, h.step(t, stallNow, a, c))
+
+	c.Endpoint.Enabled = false // the pool empties during idle
+	require.Equal(t, headStallResult{}, h.stepIdle(t, stallNow.Add(5*time.Second), a, c))
+	require.True(t, stalled(t, a))
+
+	require.Equal(t, headStallResult{released: 1}, h.step(t, stallNow.Add(10*time.Second), a, c))
+	require.True(t, a.Endpoint.IsUsable())
 }

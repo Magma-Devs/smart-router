@@ -818,6 +818,144 @@ func TestCheckResponseError_AnyNonSuccessIsANodeError(t *testing.T) {
 	}
 }
 
+// TestCheckResponseError_TronServletError pins MAG-5449: java-tron answers an exception its
+// servlet could not process with a 2xx and a JSON object whose single member is "Error" — the
+// rate limiter's own IllegalAccessException included. That is a node error on reads and writes
+// alike, never the chain's answer.
+func TestCheckResponseError_TronServletError(t *testing.T) {
+	testCases := []struct {
+		name          string
+		response      string
+		httpStatus    int
+		expectedError bool
+		errorMessage  string
+	}{
+		{
+			name:          "rate limiter's own exception",
+			response:      `{"Error":"class java.lang.IllegalAccessException : lack of computing resources"}`,
+			httpStatus:    200,
+			expectedError: true,
+			errorMessage:  "class java.lang.IllegalAccessException : lack of computing resources",
+		},
+		{
+			name:          "a node-local exception on a broadcast",
+			response:      `{"Error":"class java.lang.NullPointerException : null"}`,
+			httpStatus:    200,
+			expectedError: true,
+			errorMessage:  "class java.lang.NullPointerException : null",
+		},
+		{
+			name:          "getblockbalance on a node without balance history",
+			response:      `{"Error":"... This block does not exist"}`,
+			httpStatus:    200,
+			expectedError: true,
+			errorMessage:  "... This block does not exist",
+		},
+		{
+			name:          "Error beside another member is left alone",
+			response:      `{"Error":"x","code":1}`,
+			httpStatus:    200,
+			expectedError: false,
+		},
+		{
+			name:          "lowercase error is not java-tron's shape",
+			response:      `{"error":"x"}`,
+			httpStatus:    200,
+			expectedError: false,
+		},
+		{
+			name:          "a non-string Error member does not match",
+			response:      `{"Error":404}`,
+			httpStatus:    200,
+			expectedError: false,
+		},
+		{
+			name:          "an ordinary Tron reply with a count",
+			response:      `{"count":0}`,
+			httpStatus:    200,
+			expectedError: false,
+		},
+		{
+			name:          "empty object",
+			response:      `{}`,
+			httpStatus:    200,
+			expectedError: false,
+		},
+		{
+			name:          "the shape still applies beside a non-2xx status",
+			response:      `{"Error":"class java.lang.IllegalAccessException : lack of computing resources"}`,
+			httpStatus:    503,
+			expectedError: true,
+			errorMessage:  `{"Error":"class java.lang.IllegalAccessException : lack of computing resources"}`,
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			restMsg := RestMessage{Path: "/wallet/getaccount", SpecPath: "/wallet/getaccount"}
+			hasError, errorMessage := restMsg.CheckResponseError([]byte(tc.response), tc.httpStatus)
+			require.Equal(t, tc.expectedError, hasError)
+			if tc.errorMessage != "" {
+				require.Equal(t, tc.errorMessage, errorMessage)
+			}
+		})
+	}
+}
+
+// TestRestMessage_IsTronServletError pins the sender's narrower question: which 2xx replies are
+// java-tron's servlet-error shape, as opposed to any other reply CheckResponseError flags on a 2xx
+// (a Cosmos tx_response error keeps its old place at the sender — not this).
+func TestRestMessage_IsTronServletError(t *testing.T) {
+	testCases := []struct {
+		name     string
+		response string
+		want     bool
+	}{
+		{"tron servlet error", `{"Error":"class java.lang.IllegalAccessException : lack of computing resources"}`, true},
+		{"cosmos tx error is not this shape", `{"tx_response":{"code":32,"raw_log":"account sequence mismatch"}}`, false},
+		{"Error beside another member is not this shape", `{"Error":"x","code":1}`, false},
+		{"an ordinary success", `{"balances":[]}`, false},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, RestMessage{Path: "/wallet/getaccount"}.IsTronServletError([]byte(tc.response)))
+		})
+	}
+}
+
+// TestTronServletErrorIsReadOnJavaTronPathsOnly: the shape is java-tron's on java-tron's HTTP API
+// paths only. Another chain's 2xx object whose one member is "Error" is that endpoint's answer, as
+// any other 2xx is.
+func TestTronServletErrorIsReadOnJavaTronPathsOnly(t *testing.T) {
+	const reply = `{"Error":"class java.lang.NullPointerException : null"}`
+	for _, tc := range []struct {
+		name          string
+		msg           RestMessage
+		wantNodeError bool
+	}{
+		{name: "full node", msg: RestMessage{Path: "/wallet/getaccount", SpecPath: "/wallet/getaccount"}, wantNodeError: true},
+		{name: "full node, with a query", msg: RestMessage{Path: "/wallet/getblockbynum?num=1&visible=true", SpecPath: "/wallet/getblockbynum"}, wantNodeError: true},
+		{name: "solidity node", msg: RestMessage{Path: "/walletsolidity/getaccount"}, wantNodeError: true},
+		{name: "PBFT interface", msg: RestMessage{Path: "/walletpbft/getnowblock"}, wantNodeError: true},
+		{name: "a path the spec does not list", msg: RestMessage{Path: "/wallet/getnewapi", SpecPath: "Default-/wallet/getnewapi"}, wantNodeError: true},
+		{name: "built from the spec api only", msg: RestMessage{SpecPath: "/wallet/getaccount"}, wantNodeError: true},
+		{name: "another chain's REST path", msg: RestMessage{Path: "/cosmos/bank/v1beta1/balances/cosmos1x", SpecPath: "/cosmos/bank/v1beta1/balances/{address}"}},
+		{name: "a path that only starts with wallet", msg: RestMessage{Path: "/walletInformation?address=x", SpecPath: "/walletInformation"}},
+		{name: "no path at all", msg: RestMessage{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hasError, message := tc.msg.CheckResponseError([]byte(reply), 200)
+			require.Equal(t, tc.wantNodeError, hasError)
+			require.Equal(t, tc.wantNodeError, tc.msg.IsTronServletError([]byte(reply)))
+			if tc.wantNodeError {
+				require.Equal(t, "class java.lang.NullPointerException : null", message)
+			} else {
+				require.Empty(t, message)
+			}
+		})
+	}
+}
+
 // TestServerErrorIsNodeReply pins which REST 5xx replies keep their body for the client.
 func TestServerErrorIsNodeReply(t *testing.T) {
 	cases := []struct {
@@ -916,5 +1054,53 @@ func TestRestMessage_BlockModeOutcomeIsNoRefusal(t *testing.T) {
 		require.True(t, broadcast.RefusesTransaction([]byte(refused)), "height %s: refused at CheckTx", height)
 		_, message := broadcast.CheckResponseError([]byte(refused), 200)
 		require.Equal(t, "cosmos tx refused: code 32, codespace sdk: account sequence mismatch, expected 7, got 6: incorrect account sequence", message)
+	}
+}
+
+// TestCheckResponseError_WriteReplyIsHTMLPage pins MAG-3971: on a write, a 2xx whose body is an HTML
+// page is a node error. Every other 2xx body stays a success, a binary one that starts with `<`, an empty one included (the normal
+// success of Ethereum Beacon's writes and Algorand's async submit), and a read is not affected.
+func TestCheckResponseError_WriteReplyIsHTMLPage(t *testing.T) {
+	cases := []struct {
+		name      string
+		status    int
+		body      string
+		writeErr  bool
+		readError bool
+	}{
+		{"empty 200 (Beacon, Algorand async success)", 200, "", false, false},
+		{"empty 201", 201, "", false, false},
+		{"empty 202", 202, "", false, false},
+		{"whitespace 200", 200, " \n\t ", false, false},
+		{"html 200", 200, "<html><body>Please enable cookies.</body></html>", true, false},
+		{"doctype 200", 200, "<!DOCTYPE html><title>Just a moment...</title>", true, false},
+		{"html after whitespace", 200, "\r\n <html></html>", true, false},
+		{"html in capitals", 200, "<HTML><BODY>Service Unavailable</BODY></HTML>", true, false},
+		{"head first", 200, "<head><title>Maintenance</title></head>", true, false},
+		{"comment first", 200, "<!-- maintenance --><html></html>", true, false},
+		{"byte order mark, then html", 200, "\xef\xbb\xbf<html></html>", true, false},
+		{"plain text OK (Arweave)", 200, "OK", false, false},
+		{"plain text txid (Esplora)", 200, "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b", false, false},
+		{"bare JSON string (Stacks, Tezos, Cardano)", 202, `"0x5a3e"`, false, false},
+		{"JSON object", 201, `{"tx_status":"PENDING","hash":"ab"}`, false, false},
+		{"binary (Aptos BCS)", 202, "\x00\x01\xff", false, false},
+		{"binary that starts with '<' (an address byte 0x3c)", 202, "<\x01\xff\x00", false, false},
+		{"status 0 empty (not set: cache entry, fixture)", 0, "", false, false},
+		{"cosmos code 5: an error on a broadcast, the answer on a read (MAG-5326)", 200, `{"tx_response":{"code":5,"raw_log":"insufficient funds"}}`, true, false},
+		{"non-2xx keeps its own rule", 503, "", true, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			write := RestMessage{IsWrite: true, Broadcast: true}
+			hasError, message := write.CheckResponseError([]byte(tc.body), tc.status)
+			require.Equal(t, tc.writeErr, hasError, "write")
+			if hasError {
+				require.NotEmpty(t, message)
+			}
+
+			read := RestMessage{}
+			hasError, _ = read.CheckResponseError([]byte(tc.body), tc.status)
+			require.Equal(t, tc.readError, hasError, "read")
+		})
 	}
 }

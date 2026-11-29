@@ -409,16 +409,18 @@ var (
 	})
 
 	// NODE_UNRECOGNIZED_ERROR (MAG-5121): the node answered with an error the router has no row
-	// for, on GraphQL, which reads its replies by its own rows only: an error with no code or an
-	// unknown code inside a 200, or a 4xx status no row names (400, 413, 415, 422, ...). The router
-	// cannot tell whether the caller or this provider is wrong, so it asks another provider and
-	// does not blame this one: when unsure, retry without blame. The not-at-fault part rides on
-	// SubCategoryNodeCapability; UNKNOWN_ERROR cannot carry it, because the availability gate still
-	// counts that against the endpoint.
+	// for. On GraphQL, which reads its replies by its own rows only: an error with no code or an
+	// unknown code inside a 200, or a 4xx status no row names (400, 413, 415, 422, ...). On Tron
+	// (MAG-5449): a java-tron servlet error whose exception class no Tron row names, and
+	// GetBlockServlet's "id must be legal block hash.", which a node behind the others also answers
+	// for a new block. The router cannot tell whether the caller or this provider is wrong, so it
+	// asks another provider and does not blame this one: when unsure, retry without blame. The
+	// not-at-fault part rides on SubCategoryNodeCapability; UNKNOWN_ERROR cannot carry it, because
+	// the availability gate still counts that against the endpoint.
 	RouterErrorNodeUnrecognizedError = registerError(&RouterError{
 		Code: 2020, Name: "NODE_UNRECOGNIZED_ERROR", Category: CategoryExternal,
 		SubCategory: SubCategoryNodeCapability,
-		Description: "Node answered an error the router has no row for (GraphQL); another provider may serve it", Retryable: true,
+		Description: "Node answered an error the router has no row for (GraphQL, a Tron servlet error); another provider may serve it", Retryable: true,
 	})
 	// NODE_URL_REFUSED (MAG-5121): the endpoint's url does not serve the interface. GraphQL sends
 	// every request to one url, so an HTTP 404 or 405 there, or a redirect, says the url is wrong
@@ -737,6 +739,49 @@ var (
 	RouterErrorChainBitcoinWalletInsufficientFunds = registerError(&RouterError{
 		Code: 3344, Name: "CHAIN_BITCOIN_WALLET_INSUFFICIENT_FUNDS", Category: CategoryExternal,
 		Description: "Wallet UTXO coin selection failed (RPC_WALLET_INSUFFICIENT_FUNDS, Bitcoin -6). Distinct from EVM CHAIN_INSUFFICIENT_FUNDS (3003) which is a tx submission failure.", Retryable: false,
+	})
+	// CHAIN_BITCOIN_INVALID_PARAMETER: an RPC_INVALID_PARAMETER (-8) that no narrower Bitcoin row
+	// reads (MAG-4448). bitcoind raises -8 for a parameter the caller got wrong and for this node's
+	// own state, such as an index it was not started with, and the code alone cannot tell them
+	// apart. So another provider is asked and the endpoint is not blamed, the data-scope axis. A row
+	// that makes a -8 message the caller's needs a production example (rulebook Q229).
+	RouterErrorChainBitcoinInvalidParameter = registerError(&RouterError{
+		Code: 3345, Name: "CHAIN_BITCOIN_INVALID_PARAMETER", Category: CategoryExternal,
+		SubCategory: SubCategoryDataScope,
+		Description: "Invalid parameter, or a parameter this node cannot serve (RPC_INVALID_PARAMETER, Bitcoin -8); another provider may answer", Retryable: true,
+	})
+	// CHAIN_BITCOIN_INVALID_ADDRESS_OR_KEY: an RPC_INVALID_ADDRESS_OR_KEY (-5) that no narrower
+	// Bitcoin row reads (MAG-4448). bitcoind raises -5 for a key or descriptor the caller got wrong
+	// and for an object this node does not hold, so it is read as -8 is: another provider is asked
+	// and the endpoint is not blamed. Its Description must not hold a phrase a caller's-mistake text
+	// row matches ("invalid address"): ShouldRetryError re-reads a wrapped error's text, which
+	// carries the Description, and would end the relay.
+	RouterErrorChainBitcoinInvalidAddressOrKey = registerError(&RouterError{
+		Code: 3346, Name: "CHAIN_BITCOIN_INVALID_ADDRESS_OR_KEY", Category: CategoryExternal,
+		SubCategory: SubCategoryDataScope,
+		Description: "A key, address or object this node rejects or does not hold (RPC_INVALID_ADDRESS_OR_KEY, Bitcoin -5); another provider may answer", Retryable: true,
+	})
+	// CHAIN_BITCOIN_DESERIALIZATION_ERROR: RPC_DESERIALIZATION_ERROR (-22), raw data the request
+	// carries that bitcoind cannot decode: a transaction ("TX decode failed"), a PSBT, a block or a
+	// header (MAG-5674). Every node decodes the same bytes the same way, so it is the request's
+	// answer, as -25 to -27 are, and not the endpoint's fault. It is not retried inside a 2xx or for
+	// a write; a read inside a 500 is still retried, as before. Inside a 5xx, a body that would end
+	// the relay keeps the status's verdict for the retry unless it is the caller's own request
+	// (rpcsmartrouter's retryVerdict and callersMistake), and this one is not.
+	RouterErrorChainBitcoinDeserializationError = registerError(&RouterError{
+		Code: 3347, Name: "CHAIN_BITCOIN_DESERIALIZATION_ERROR", Category: CategoryExternal,
+		Description: "Raw data in the request could not be decoded (RPC_DESERIALIZATION_ERROR, Bitcoin -22)", Retryable: false,
+	})
+	// CHAIN_BITCOIN_TYPE_ERROR: RPC_TYPE_ERROR (-3), a parameter whose JSON type the method does not
+	// take (MAG-5674). bitcoind versions disagree on some of them, so another provider is asked and
+	// the endpoint is not blamed: the data-scope axis. The second parameter of sendrawtransaction and
+	// testmempoolaccept, for example, was the boolean allowhighfees up to v0.18 and is the amount
+	// maxfeerate since v0.19: a newer node refuses the boolean with -3 "Amount is not a number or
+	// string", and an older one reads it.
+	RouterErrorChainBitcoinTypeError = registerError(&RouterError{
+		Code: 3348, Name: "CHAIN_BITCOIN_TYPE_ERROR", Category: CategoryExternal,
+		SubCategory: SubCategoryDataScope,
+		Description: "A parameter of a type this node does not take (RPC_TYPE_ERROR, Bitcoin -3); another provider may answer", Retryable: true,
 	})
 
 	// NEAR-specific (3360-3379) — Tier 2
