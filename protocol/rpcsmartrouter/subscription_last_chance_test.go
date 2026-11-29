@@ -3,6 +3,8 @@ package rpcsmartrouter
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -45,9 +47,14 @@ func lastChanceWSManager(t *testing.T, nodeA, nodeB string) (*DirectWSSubscripti
 }
 
 func lastChanceSubscribe(ctx context.Context, manager *DirectWSSubscriptionManager, uid string) lastChanceResult {
-	body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": "eth_subscribe", "params": []any{"newHeads"}, "id": 1})
+	return lastChanceSubscribeTo(ctx, manager, uid, []any{"newHeads"})
+}
+
+// lastChanceSubscribeTo is lastChanceSubscribe for the feed params names.
+func lastChanceSubscribeTo(ctx context.Context, manager *DirectWSSubscriptionManager, uid string, params []any) lastChanceResult {
+	body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": "eth_subscribe", "params": params, "id": 1})
 	msg := &mockWSProtocolMessageWithRawData{
-		mockWSProtocolMessage: mockWSProtocolMessage{method: "eth_subscribe", params: []any{"newHeads"}},
+		mockWSProtocolMessage: mockWSProtocolMessage{method: "eth_subscribe", params: params},
 		rawData:               body,
 	}
 	ctx = chainlib.WithSubscriptionUpstream(ctx)
@@ -184,7 +191,7 @@ func TestWSJoin_WaitersTakeTheLastChanceWhenTheUrlInRotationHangs(t *testing.T) 
 	require.Equal(t, 1, subscribeCalls(nodeA), "every client shares the one subscription out of rotation")
 }
 
-// The node in rotation upgrades the WebSocket and never answers the subscribe. The subscribe is
+// The node in rotation upgrades the WebSocket and never answers the subscribe. The attempt is
 // bounded by the pool's dial timeout, the only budget the pool gives a node to answer, so the
 // client attempting it takes the last chance when it runs out, and the clients waiting on it with
 // it. Before, the subscribe waited on the client's context alone, which the ingress gives no
@@ -218,7 +225,7 @@ func TestWSJoin_WaitersTakeTheLastChanceWhenTheUrlInRotationNeverAnswersTheSubsc
 	case <-time.After(20 * budget): // the test's own watchdog, far past the bound
 		t.Fatal("the clients were still waiting on the node in rotation's subscribe")
 	}
-	requireServedByTheLastChance(t, results, nodeA.URL(), 2*budget) // a dial, then the subscribe
+	requireServedByTheLastChance(t, results, nodeA.URL(), budget) // the dial and the subscribe share it
 	require.Equal(t, int32(1), requests.Load(), "only the first client's subscribe went to the node in rotation")
 }
 
@@ -332,12 +339,13 @@ func TestWSJoin_TheFailedAttemptBeforeTheLastChanceIsRecorded(t *testing.T) {
 	require.Error(t, joiner.record.Err)
 }
 
-// With nothing in rotation left, a client goes where selection would put a new subscription: the
-// best-ranked url out of rotation. It joins the live subscription on that url when there is one,
-// displaced or not, and opens one there when there is none. The first node is switched off and
-// holds a displaced subscription; the second is head-stalled, which selection reaches first, so a
-// new client opens a subscription there rather than join the one on the switched-off node.
-func TestWSJoin_WithNothingInRotationANewClientGoesWhereSelectionPutsASubscription(t *testing.T) {
+// With nothing usable in rotation, a client joins a live subscription for its params rather than
+// open one on a url out of rotation: a join costs nothing and sends nothing upstream, as on main.
+// It is the one whose url selection's walk reaches first, whether it was displaced or not, so the
+// answer does not depend on which subscription happened to be the joinable one. A feed with no
+// live subscription opens where selection puts it: the head-stalled url, which the walk reaches
+// before the switched-off one.
+func TestWSJoin_WithNothingUsableInRotationAClientJoinsALiveSubscription(t *testing.T) {
 	nodeA := newMockSubscriptionServer()
 	nodeA.messageInterval = 20 * time.Millisecond
 	t.Cleanup(nodeA.Close)
@@ -358,6 +366,525 @@ func TestWSJoin_WithNothingInRotationANewClientGoesWhereSelectionPutsASubscripti
 	ranks.Store(&map[string]int{nodeA.URL(): 2, nodeB.URL(): 1})
 	third := lastChanceSubscribe(context.Background(), manager, "third")
 	require.NoError(t, third.err)
-	require.Equal(t, nodeB.URL(), third.servedFrom, "selection reaches the head-stalled url before the switched-off one")
-	require.Equal(t, 1, subscribeCalls(nodeB))
+	require.Equal(t, nodeA.URL(), third.servedFrom, "the live subscription takes the client, displaced or not")
+	require.Equal(t, 1, subscribeCalls(nodeA))
+	require.Zero(t, subscribeCalls(nodeB), "no subscription was opened on a url out of rotation for a feed that has one")
+
+	newFeed := lastChanceSubscribeTo(context.Background(), manager, "new-feed", []any{"newPendingTransactions"})
+	require.NoError(t, newFeed.err)
+	require.Equal(t, nodeB.URL(), newFeed.servedFrom, "selection reaches the head-stalled url before the switched-off one")
+}
+
+// lastChanceFeeds are five different subscriptions, each its own params key.
+var lastChanceFeeds = [][]any{
+	{"newHeads"},
+	{"logs", map[string]any{"address": "0x0000000000000000000000000000000000000001"}},
+	{"logs", map[string]any{"address": "0x0000000000000000000000000000000000000002"}},
+	{"logs", map[string]any{"address": "0x0000000000000000000000000000000000000003"}},
+	{"newPendingTransactions"},
+}
+
+// Five different feeds are live on the node out of rotation, and the node in rotation takes the
+// TCP connection and never answers the upgrade. A client arrives for each feed at once. Their
+// attempts at the node in rotation share one dial, so every client is served within one dial
+// timeout and the node is dialed once. Before, the pool dialed under its lock, so the five feeds'
+// attempts ran one after another: the last client waited five dial timeouts (2.5 minutes at the
+// 30s default), and each feed dialed the node.
+func TestWSJoin_SubscriptionsToDifferentFeedsShareOneAttemptAtAUrlThatHangs(t *testing.T) {
+	nodeA := newMockSubscriptionServer()
+	nodeA.messageInterval = 20 * time.Millisecond
+	t.Cleanup(nodeA.Close)
+	hangAddr, dials := hangingListener(t)
+	hang := "ws://" + hangAddr
+	manager, ranks := lastChanceWSManager(t, nodeA.URL(), hang)
+
+	for i, feed := range lastChanceFeeds {
+		first := lastChanceSubscribeTo(context.Background(), manager, "first-"+string(rune('a'+i)), feed)
+		require.NoError(t, first.err)
+		require.Equal(t, nodeA.URL(), first.servedFrom)
+	}
+
+	ranks.Store(&map[string]int{nodeA.URL(): 2})
+	const dialTimeout = 300 * time.Millisecond
+	manager.GetOrCreatePool(&common.NodeUrl{Url: hang}).dialTimeout = dialTimeout
+
+	results := concurrentLastChance(len(lastChanceFeeds), func(i int) lastChanceResult {
+		return lastChanceSubscribeTo(context.Background(), manager, "joiner-"+string(rune('a'+i)), lastChanceFeeds[i])
+	})
+	requireServedByTheLastChance(t, results, nodeA.URL(), dialTimeout)
+	require.Equal(t, int32(1), dials.Load(), "the feeds' attempts shared one dial at the hanging url")
+}
+
+// The gRPC half: three streams with different requests are live on the node out of rotation, and
+// the node in rotation takes the TCP connection and never speaks HTTP/2. One new client per request
+// arrives at once; all are served within one ConnectionTimeout, from one dial.
+func TestGRPCJoin_StreamsForDifferentRequestsShareOneAttemptAtAUrlThatHangs(t *testing.T) {
+	nodeA := startFakeStreamingUpstream(t)
+	hang, dials := hangingListener(t)
+	cfg := DefaultGRPCStreamingConfig()
+	cfg.ConnectionTimeout = 300 * time.Millisecond
+	endpoints := []*common.NodeUrl{
+		{Url: "grpc://" + nodeA.addr, GrpcConfig: common.GrpcConfig{AllowInsecure: true}},
+		{Url: "grpc://" + hang, GrpcConfig: common.GrpcConfig{AllowInsecure: true}},
+	}
+	manager := NewDirectGRPCSubscriptionManager(nil, "SUI", spectypes.APIInterfaceGrpc, endpoints, nil, nil, cfg)
+	defer manager.Stop()
+	pool, err := manager.getOrCreatePool(endpoints[0])
+	require.NoError(t, err)
+	conn, err := pool.take(context.Background(), false)
+	require.NoError(t, err)
+	conn.descriptors.cache.Store("grpc.reflection.v1.ServerReflection.ServerReflectionInfo", streamingMethodDescriptor(t))
+
+	requests := []string{`{"host":"a"}`, `{"host":"b"}`, `{"host":"c"}`}
+	for i, request := range requests {
+		_, _, err := manager.StartSubscription(context.Background(), newGrpcSubscriptionMessageWithRequest(t, []byte(request)),
+			"dapp", "1.1.1.1", "stream-first-"+string(rune('a'+i)), nil)
+		require.NoError(t, err)
+		requireUpstreamStreamOpened(t, nodeA)
+	}
+	ranks := map[string]int{endpoints[0].Url: 2}
+	manager.SetURLLendRank(func(url string) int { return ranks[url] })
+
+	results := concurrentLastChance(len(requests), func(i int) lastChanceResult {
+		message := newGrpcSubscriptionMessageWithRequest(t, []byte(requests[i]))
+		start := time.Now()
+		_, _, err := manager.StartSubscription(context.Background(), message, "dapp", "2.2.2.2", "stream-joiner-"+string(rune('a'+i)), nil)
+		return lastChanceResult{latency: time.Since(start), err: err}
+	})
+	for i, result := range results {
+		require.NoError(t, result.err, "client %d", i)
+		require.Less(t, result.latency, 2*cfg.ConnectionTimeout, "client %d waited for more than the one dial at the node in rotation", i)
+	}
+	require.Equal(t, int32(1), dials.Load(), "the streams' attempts shared one dial at the hanging url")
+}
+
+// slowSilentWSNode accepts the WebSocket upgrade after upgradeDelay and never answers a request on
+// it. requests counts the frames it read.
+func slowSilentWSNode(t *testing.T, upgradeDelay time.Duration) (url string, requests *atomic.Int32) {
+	t.Helper()
+	requests = &atomic.Int32{}
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(upgradeDelay)
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+			requests.Add(1)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return "ws" + strings.TrimPrefix(srv.URL, "http"), requests
+}
+
+// The attempt at the url in rotation has one budget, the pool's dial timeout, for the dial and the
+// node's answer to the subscribe together. The node here takes most of it to accept the upgrade
+// and never answers the subscribe. Before, the subscribe got a budget of its own once the dial was
+// done, so the attempt took the dial's time and a whole budget more.
+func TestWSJoin_OneAttemptSpendsOneBudget(t *testing.T) {
+	nodeA := newMockSubscriptionServer()
+	nodeA.messageInterval = 20 * time.Millisecond
+	t.Cleanup(nodeA.Close)
+	const budget, upgradeDelay = 600 * time.Millisecond, 400 * time.Millisecond
+	slow, requests := slowSilentWSNode(t, upgradeDelay)
+	manager, ranks := lastChanceWSManager(t, nodeA.URL(), slow)
+
+	first := lastChanceSubscribe(context.Background(), manager, "first")
+	require.NoError(t, first.err)
+	ranks.Store(&map[string]int{nodeA.URL(): 2})
+	manager.GetOrCreatePool(&common.NodeUrl{Url: slow}).dialTimeout = budget
+
+	client := lastChanceSubscribe(context.Background(), manager, "client")
+	require.NoError(t, client.err)
+	require.Equal(t, nodeA.URL(), client.servedFrom)
+	require.Equal(t, int32(1), requests.Load(), "the subscribe reached the node in rotation")
+	// One budget, and some room for the machine. Two would be the upgrade's 400ms and 600ms more.
+	require.Less(t, client.latency, budget+250*time.Millisecond, "the attempt spent more than one budget")
+}
+
+// slowHandshakeWSNode is node, reached through an upgrade that takes delay.
+func slowHandshakeWSNode(t *testing.T, node *mockSubscriptionServer, delay time.Duration) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(delay)
+		node.handleWS(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	return "ws" + strings.TrimPrefix(srv.URL, "http")
+}
+
+// waitersParked waits until n clients wait on the one pending subscription.
+func waitersParked(t *testing.T, waiting func() int, n int) {
+	t.Helper()
+	require.Eventually(t, func() bool { return waiting() == n }, 5*time.Second, 5*time.Millisecond,
+		"the clients never parked on the attempt in flight")
+}
+
+// The node in rotation is healthy but slow to accept the upgrade. The client attempting it leaves
+// while its dial is out, and the three clients waiting on that attempt try the node in rotation
+// themselves: one opens a subscription there and the others join it. The client that left says
+// nothing about the url. Before, its waiters were told the attempt had failed, and every one of
+// them took the last chance on the node out of rotation, for as long as they stayed.
+func TestWSJoin_WaitersOfAClientThatLeftTryTheUrlInRotationThemselves(t *testing.T) {
+	nodeA := newMockSubscriptionServer()
+	nodeA.messageInterval = 20 * time.Millisecond
+	t.Cleanup(nodeA.Close)
+	nodeB := newMockSubscriptionServer()
+	nodeB.messageInterval = 20 * time.Millisecond
+	nodeB.subscriptionID = "0x" + strings.Repeat("b", 32)
+	t.Cleanup(nodeB.Close)
+	slowB := slowHandshakeWSNode(t, nodeB, 400*time.Millisecond)
+	manager, ranks := lastChanceWSManager(t, nodeA.URL(), slowB)
+
+	first := lastChanceSubscribe(context.Background(), manager, "first")
+	require.NoError(t, first.err)
+	ranks.Store(&map[string]int{nodeA.URL(): 2})
+
+	leaverCtx, leave := context.WithCancel(context.Background())
+	leaverDone := make(chan lastChanceResult, 1)
+	go func() { leaverDone <- lastChanceSubscribe(leaverCtx, manager, "leaver") }()
+	pending := func() int {
+		manager.lock.RLock()
+		defer manager.lock.RUnlock()
+		for _, entry := range manager.pendingSubscriptions {
+			return len(entry.broadcastChannelList)
+		}
+		return -1
+	}
+	waitersParked(t, pending, 0) // the leaver holds the pending entry and is dialing
+
+	const waiters = 3
+	done := make(chan []lastChanceResult, 1)
+	go func() {
+		done <- concurrentLastChance(waiters, func(i int) lastChanceResult {
+			return lastChanceSubscribe(context.Background(), manager, "waiter-"+string(rune('a'+i)))
+		})
+	}()
+	waitersParked(t, pending, waiters)
+	leave()
+	require.ErrorIs(t, (<-leaverDone).err, context.Canceled)
+
+	for i, result := range <-done {
+		require.NoError(t, result.err, "waiter %d", i)
+		require.Equal(t, slowB, result.servedFrom, "waiter %d is on the node in rotation", i)
+	}
+	require.Equal(t, 1, subscribeCalls(nodeB), "one waiter opened the subscription and the others joined it")
+	require.Equal(t, 1, subscribeCalls(nodeA))
+}
+
+// slowAcceptProxy forwards every TCP connection to target once delay has passed since it was
+// accepted, so a dial through it completes, late.
+func slowAcceptProxy(t *testing.T, target string, delay time.Duration) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	var mu sync.Mutex
+	var conns []net.Conn
+	track := func(conn net.Conn) {
+		mu.Lock()
+		defer mu.Unlock()
+		conns = append(conns, conn)
+	}
+	go func() {
+		for {
+			client, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			track(client)
+			go func() {
+				time.Sleep(delay)
+				upstream, err := net.Dial("tcp", target)
+				if err != nil {
+					_ = client.Close()
+					return
+				}
+				track(upstream)
+				go func() { _, _ = io.Copy(upstream, client) }()
+				_, _ = io.Copy(client, upstream)
+			}()
+		}
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		mu.Lock()
+		defer mu.Unlock()
+		for _, conn := range conns {
+			_ = conn.Close()
+		}
+	})
+	return ln.Addr().String()
+}
+
+// The gRPC half: the node in rotation is reached through a connection that takes a while to come
+// up. The client attempting it leaves while its dial is out; the clients waiting on it open their
+// stream on the node in rotation rather than join the one out of rotation.
+func TestGRPCJoin_WaitersOfAClientThatLeftTryTheUrlInRotationThemselves(t *testing.T) {
+	nodeA, nodeB := startFakeStreamingUpstream(t), startFakeStreamingUpstream(t)
+	slowB := slowAcceptProxy(t, nodeB.addr, 400*time.Millisecond)
+	endpoints := []*common.NodeUrl{
+		{Url: "grpc://" + nodeA.addr, GrpcConfig: common.GrpcConfig{AllowInsecure: true}},
+		{Url: "grpc://" + slowB, GrpcConfig: common.GrpcConfig{AllowInsecure: true}},
+	}
+	manager := NewDirectGRPCSubscriptionManager(nil, "SUI", spectypes.APIInterfaceGrpc, endpoints, nil, nil, nil)
+	defer manager.Stop()
+	for _, endpoint := range endpoints {
+		pool, err := manager.getOrCreatePool(endpoint)
+		require.NoError(t, err)
+		pool.descriptors.cache.Store("grpc.reflection.v1.ServerReflection.ServerReflectionInfo", streamingMethodDescriptor(t))
+	}
+
+	message := newGrpcSubscriptionMessage(t)
+	_, _, err := manager.StartSubscription(context.Background(), message, "dapp", "1.1.1.1", "stream-first", nil)
+	require.NoError(t, err)
+	requireUpstreamStreamOpened(t, nodeA)
+	ranks := map[string]int{endpoints[0].Url: 2}
+	manager.SetURLLendRank(func(url string) int { return ranks[url] })
+
+	leaverCtx, leave := context.WithCancel(context.Background())
+	leaverDone := make(chan error, 1)
+	go func() {
+		_, _, err := manager.StartSubscription(leaverCtx, message, "dapp", "2.2.2.2", "stream-leaver", nil)
+		leaverDone <- err
+	}()
+	pending := func() int {
+		manager.lock.RLock()
+		defer manager.lock.RUnlock()
+		for _, entry := range manager.pendingSubscriptions {
+			return len(entry.broadcastChannelList)
+		}
+		return -1
+	}
+	waitersParked(t, pending, 0)
+
+	const waiters = 3
+	done := make(chan []lastChanceResult, 1)
+	go func() {
+		done <- concurrentLastChance(waiters, func(i int) lastChanceResult {
+			uid := "stream-waiter-" + string(rune('a'+i))
+			_, _, err := manager.StartSubscription(context.Background(), message, "dapp", "3.3.3.3", uid, nil)
+			return lastChanceResult{err: err, servedFrom: grpcEndpointOfClient(manager, manager.ClientKey("dapp", "3.3.3.3", uid))}
+		})
+	}()
+	waitersParked(t, pending, waiters)
+	leave()
+	require.ErrorIs(t, <-leaverDone, context.Canceled)
+
+	for i, result := range <-done {
+		require.NoError(t, result.err, "waiter %d", i)
+		require.Equal(t, endpoints[1].Url, result.servedFrom, "waiter %d is on the node in rotation", i)
+	}
+	requireUpstreamStreamOpened(t, nodeB)
+	select {
+	case <-nodeB.streamsOpen:
+		t.Fatal("more than one stream opened on the node in rotation")
+	case <-nodeA.streamsOpen:
+		t.Fatal("a stream opened on the node out of rotation")
+	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+// The only url in rotation answers every upgrade with 429 and a Retry-After of a minute, and a
+// feed is live on the node out of rotation. The first client tries the url in rotation, is refused,
+// and takes the last chance. The clients after it join the live subscription without dialing the
+// url during its hold-off: it asked to be spared. Before, every new client dialed it first.
+func TestWSJoin_AUrlHeldOffAfterA429IsNotDialedWhileALiveSubscriptionIsLeft(t *testing.T) {
+	withFreshRelayHoldoff(t)
+	nodeA := newMockSubscriptionServer()
+	nodeA.messageInterval = 20 * time.Millisecond
+	t.Cleanup(nodeA.Close)
+	var upgrades atomic.Int32
+	limited := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upgrades.Add(1)
+		w.Header().Set("Retry-After", "60")
+		http.Error(w, "rate limited", http.StatusTooManyRequests)
+	}))
+	t.Cleanup(limited.Close)
+	nodeB := "ws" + strings.TrimPrefix(limited.URL, "http")
+	manager, ranks := lastChanceWSManager(t, nodeA.URL(), nodeB)
+
+	first := lastChanceSubscribe(context.Background(), manager, "first")
+	require.NoError(t, first.err)
+	ranks.Store(&map[string]int{nodeA.URL(): 2})
+
+	for i := 0; i < 5; i++ {
+		client := lastChanceSubscribe(context.Background(), manager, "client-"+string(rune('a'+i)))
+		require.NoError(t, client.err, "client %d", i)
+		require.Equal(t, nodeA.URL(), client.servedFrom, "client %d", i)
+	}
+	require.True(t, manager.holdoffs().HeldOff(nodeB, nodeB))
+	require.Equal(t, int32(1), upgrades.Load(), "only the client that learned of the 429 dialed the url")
+}
+
+// lateWSNode upgrades at once and answers each eth_subscribe after delay, then pushes on the
+// subscription until it is unsubscribed or its socket closes: a node drops every subscription a
+// socket holds when the socket closes. live counts the subscriptions it holds, unsubscribes the
+// eth_unsubscribe calls it got.
+type lateWSNode struct {
+	url          string
+	live         atomic.Int32
+	unsubscribes atomic.Int32
+}
+
+func startLateWSNode(t *testing.T, delay time.Duration) *lateWSNode {
+	t.Helper()
+	node := &lateWSNode{}
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	var seq atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		socketDone := make(chan struct{})
+		var writeMu, subsMu sync.Mutex
+		subs := map[string]chan struct{}{}
+		write := func(v any) error {
+			b, _ := json.Marshal(v)
+			writeMu.Lock()
+			defer writeMu.Unlock()
+			return conn.WriteMessage(websocket.TextMessage, b)
+		}
+		defer func() {
+			close(socketDone)
+			subsMu.Lock()
+			for id, stop := range subs {
+				close(stop)
+				delete(subs, id)
+				node.live.Add(-1)
+			}
+			subsMu.Unlock()
+			_ = conn.Close()
+		}()
+		for {
+			_, frame, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var request struct {
+				ID     json.RawMessage `json:"id"`
+				Method string          `json:"method"`
+				Params []any           `json:"params"`
+			}
+			if json.Unmarshal(frame, &request) != nil {
+				continue
+			}
+			switch request.Method {
+			case "eth_unsubscribe":
+				node.unsubscribes.Add(1)
+				if len(request.Params) > 0 {
+					id, _ := request.Params[0].(string)
+					subsMu.Lock()
+					if stop, held := subs[id]; held {
+						close(stop)
+						delete(subs, id)
+						node.live.Add(-1)
+					}
+					subsMu.Unlock()
+				}
+				_ = write(map[string]any{"jsonrpc": "2.0", "id": request.ID, "result": true})
+			case "eth_subscribe":
+				go func(requestID json.RawMessage) {
+					select {
+					case <-time.After(delay):
+					case <-socketDone:
+						return
+					}
+					id := fmt.Sprintf("0x%032x", seq.Add(1))
+					stop := make(chan struct{})
+					subsMu.Lock()
+					select {
+					case <-socketDone:
+						subsMu.Unlock()
+						return
+					default:
+					}
+					subs[id] = stop
+					node.live.Add(1)
+					subsMu.Unlock()
+					if write(map[string]any{"jsonrpc": "2.0", "id": requestID, "result": id}) != nil {
+						return
+					}
+					ticker := time.NewTicker(20 * time.Millisecond)
+					defer ticker.Stop()
+					for {
+						select {
+						case <-stop:
+							return
+						case <-ticker.C:
+							push := map[string]any{"subscription": id, "result": map[string]any{"number": "0x1"}}
+							_ = write(map[string]any{"jsonrpc": "2.0", "method": "eth_subscription", "params": push})
+						}
+					}
+				}(request.ID)
+			}
+		}
+	}))
+	t.Cleanup(srv.Close)
+	node.url = "ws" + strings.TrimPrefix(srv.URL, "http")
+	return node
+}
+
+// The node in rotation answers a subscribe only after the attempt's budget has run out. The client
+// takes the last chance when it does, and the subscription the node opens afterwards does not stay
+// on it: the connection carried nothing else, so it is closed, which ends everything the node held
+// on it. Before, rpcclient dropped the late answer, and the node went on publishing a subscription
+// per attempt to the router, every frame dropped.
+func TestWSJoin_ASubscribeAnsweredPastTheBudgetLeavesNothingOnTheNode(t *testing.T) {
+	nodeA := newMockSubscriptionServer()
+	nodeA.messageInterval = 20 * time.Millisecond
+	t.Cleanup(nodeA.Close)
+	late := startLateWSNode(t, 500*time.Millisecond)
+	manager, ranks := lastChanceWSManager(t, nodeA.URL(), late.url)
+
+	first := lastChanceSubscribe(context.Background(), manager, "first")
+	require.NoError(t, first.err)
+	ranks.Store(&map[string]int{nodeA.URL(): 2})
+	pool := manager.GetOrCreatePool(&common.NodeUrl{Url: late.url})
+	pool.dialTimeout = 300 * time.Millisecond
+
+	for i := 0; i < 2; i++ {
+		client := lastChanceSubscribe(context.Background(), manager, "client-"+string(rune('a'+i)))
+		require.NoError(t, client.err, "client %d", i)
+		require.Equal(t, nodeA.URL(), client.servedFrom, "client %d", i)
+	}
+	require.Eventually(t, func() bool { return pool.ConnectionCount() == 0 }, 5*time.Second, 10*time.Millisecond,
+		"the connections the abandoned subscribes went out on were kept")
+	require.Never(t, func() bool { return late.live.Load() > 0 }, time.Second, 10*time.Millisecond,
+		"the node holds a subscription the router does not track")
+}
+
+// The client leaves before the node answers its subscribe, on a connection that carries another
+// subscription. The connection stays, and the subscription the answer names is ended as soon as
+// the answer comes: the node is told to drop it. Before, the subscribe was abandoned with the
+// client, rpcclient dropped the answer, and the node kept the subscription for as long as the
+// connection lived.
+func TestWSJoin_ASubscribeAnsweredAfterTheClientLeftIsEnded(t *testing.T) {
+	late := startLateWSNode(t, 300*time.Millisecond)
+	manager := NewDirectWSSubscriptionManager(getTestMetricsManager(), "jsonrpc", "ETH", "jsonrpc",
+		[]*common.NodeUrl{{Url: late.url}}, nil, nil, nil)
+	t.Cleanup(manager.Close)
+
+	staying := lastChanceSubscribe(context.Background(), manager, "staying")
+	require.NoError(t, staying.err)
+	require.Equal(t, int32(1), late.live.Load())
+
+	ctx, leave := context.WithCancel(context.Background())
+	left := make(chan lastChanceResult, 1)
+	go func() {
+		left <- lastChanceSubscribeTo(ctx, manager, "leaver", []any{"newPendingTransactions"})
+	}()
+	time.Sleep(100 * time.Millisecond) // the subscribe is at the node
+	leave()
+	require.ErrorIs(t, (<-left).err, context.Canceled)
+
+	require.Eventually(t, func() bool { return late.unsubscribes.Load() == 1 }, 5*time.Second, 10*time.Millisecond,
+		"the node was never told to drop the subscription it opened for the client that left")
+	require.Equal(t, int32(1), late.live.Load(), "the staying client's subscription is all the node holds")
+	require.Equal(t, 1, manager.GetOrCreatePool(&common.NodeUrl{Url: late.url}).ConnectionCount(), "the connection stays")
 }

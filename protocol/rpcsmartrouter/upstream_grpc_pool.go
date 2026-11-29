@@ -86,10 +86,10 @@ type grpcEndpointDescriptors struct {
 
 	// channels is every open channel of the endpoint, in dial order: the ones a lookup may
 	// borrow. It is kept here, under its own lock, rather than read from the pool's
-	// connection list, because the pool holds its lock across a dial when it scales up (up
-	// to connectTimeout). A lookup that waited on that lock ran past its reflection-timeout
-	// and its callers' deadlines while the channel its caller held was up all along. A
-	// channel joins once its dial succeeds and leaves as it closes.
+	// connection list, so a lookup never waits on the pool lock. When the pool held that lock
+	// across a scale-up dial (up to connectTimeout), a lookup that waited on it ran past its
+	// reflection-timeout and its callers' deadlines while the channel its caller held was up
+	// all along. A channel joins once its dial succeeds and leaves as it closes.
 	channelsMu sync.Mutex
 	channels   []*UpstreamGRPCStreamConnection
 }
@@ -438,7 +438,7 @@ func NewUpstreamGRPCPool(nodeUrl *common.NodeUrl) *UpstreamGRPCPool {
 // The channels come from the endpoint descriptors' own list, never from the pool's, so a
 // lookup neither holds the pool lock nor waits on it. Holding it would deadlock a caller
 // that waits on the lookup under that lock. Waiting on it stalled every lookup behind a
-// scale-up dial, which runs under the pool lock for up to connectTimeout, while the
+// scale-up dial while the pool dialed under its lock (up to connectTimeout), and the
 // channel the caller already held was up.
 func (p *UpstreamGRPCPool) borrowAnyChannel(ctx context.Context) (*grpc.ClientConn, func(), error) {
 	if p.closed.Load() {

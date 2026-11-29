@@ -278,37 +278,47 @@ func (se *subscriptionEndpoints) rankURLs(byURL map[string]*common.NodeUrl) map[
 	return ranks
 }
 
-// outOfRotationWhileOneIsLeft reports whether url is one the router has taken out of rotation
-// while a url in rotation is left in either tier.
+// usableURLBefore reports whether selection's walk reaches a usable url before url: one in either
+// tier, ranked in rotation, and not held off after a 429. A new subscription would be opened
+// there, so a live subscription on url takes no new client, which opens one of its own instead
+// (MAG-5405). The clients the subscription has stay on it: moving a live subscription is
+// separate work.
 //
-// A live subscription on such a url takes no new clients, unless a client cannot open one of its
-// own on a url in rotation: then it is the last chance (the managers' openFailed). The clients it
-// has stay on it — moving a live subscription is separate work — but a client arriving now would
-// be attached to a node relay selection has stopped using, and because the managers look for a
-// matching live subscription before they pick a url at all, the placement MAG-4161 added would
-// almost never run: on the most common subscriptions, newHeads above all, some client nearly
-// always holds one already (MAG-5405).
+// That is the case for a url out of rotation (switched off after node errors, or head-stalled)
+// while a usable url is left: the managers look for a matching live subscription before they
+// pick a url at all, so without this the placement MAG-4161 added would almost never run on the
+// most common subscriptions, newHeads above all. It is the case too for a backup url, in rotation
+// or not, while a primary is usable: selection uses the backup tier only when no primary is in
+// rotation, so a client that arrived while the primaries were briefly out would otherwise send
+// every later client of its feed to the backup for as long as anyone held it.
 //
-// When nothing in rotation is left, joining stays allowed. That is the same last chance
-// selectEndpoint gives a new subscription: a node behind the chain, or one that kept failing,
-// beats no subscription at all. A url held off after a 429 is still in rotation, as it is for
-// selection, so a hold-off never displaces anything.
+// A url held off after a 429 is not usable: while a live subscription is left elsewhere, a client
+// joins it rather than send the url the attempt it asked to be spared. When no usable url comes
+// before url, the client joins, wherever url ranks: with nothing usable in rotation, a live
+// subscription is the last chance, a node behind the chain or one that kept failing beats no
+// subscription at all, and a join sends nothing upstream.
 //
-// A url in neither tier is out of rotation whatever it ranks. It left the live pairing (a failed
-// re-verification, a pairing reset), so selection never places a new subscription on it, and the
-// session manager, which holds no endpoint for it any more, ranks it in rotation.
-func (se *subscriptionEndpoints) outOfRotationWhileOneIsLeft(url string) bool {
+// A url in neither tier comes after every url in them, whatever it ranks. It left the live
+// pairing (a failed re-verification, a pairing reset), so selection never places a new
+// subscription on it, and the session manager, which holds no endpoint for it any more, ranks it
+// in rotation.
+//
+// With no ranking wired, nothing is ever displaced.
+func (se *subscriptionEndpoints) usableURLBefore(url string) bool {
 	lendRank := se.lendRank.Load()
 	if lendRank == nil || *lendRank == nil {
 		return false
 	}
+	order := se.selectionOrder(url)
 	snapshot := se.endpointsSnapshot()
-	if _, inTiers := snapshot.byURL[url]; inTiers && (*lendRank)(url) == inRotationRank {
-		return false
-	}
-	for _, tier := range [][]*common.NodeUrl{snapshot.primary, snapshot.backup} {
-		for _, ep := range tier {
-			if (*lendRank)(ep.Url) == inRotationRank {
+	registry := se.holdoffs()
+	for tier, endpoints := range [][]*common.NodeUrl{snapshot.primary, snapshot.backup} {
+		if order[0] == 0 && tier >= order[1] {
+			// url is in rotation, and the walk reaches no url of its own tier or a later one first.
+			break
+		}
+		for _, ep := range endpoints {
+			if ep.Url != url && (*lendRank)(ep.Url) == inRotationRank && !registry.HeldOff(ep.Url, ep.Url) {
 				return true
 			}
 		}
@@ -316,13 +326,24 @@ func (se *subscriptionEndpoints) outOfRotationWhileOneIsLeft(url string) bool {
 	return false
 }
 
-// inRotation reports whether url is one selection places a new subscription on before anything
-// else: in either tier, and ranked in rotation.
-func (se *subscriptionEndpoints) inRotation(url string) bool {
-	if _, inTiers := se.endpointsSnapshot().byURL[url]; !inTiers {
-		return false
+// takesNewClients reports whether a live subscription on url takes a client arriving now: no
+// usable url comes before url in selection's walk (usableURLBefore).
+func (se *subscriptionEndpoints) takesNewClients(url string) bool {
+	return !se.usableURLBefore(url)
+}
+
+// joinableNow returns the live subscription a client arriving now joins, found false when it is
+// to open one of its own: among the live subscriptions for its params that take new clients, the
+// one whose url selection's walk reaches first. joinable, the one the manager offers by default,
+// is listed first, so it wins a tie: the walk does not tell apart two urls at the same place in
+// it, and the joinable one is the newest.
+func joinableNow[S comparable](se *subscriptionEndpoints, joinable S, live []S, urlOf func(S) string) (S, bool) {
+	var none S
+	candidates := live
+	if joinable != none {
+		candidates = append([]S{joinable}, live...)
 	}
-	return se.rankOf(url) == inRotationRank
+	return bestBySelectionOrder(se, candidates, urlOf, se.takesNewClients)
 }
 
 // rankOf is the router's rank for url, in rotation when no ranking is wired.
@@ -358,6 +379,10 @@ func (se *subscriptionEndpoints) selectionOrder(url string) [3]int {
 // bestBySelectionOrder returns the subscription among subs whose url selection reaches first,
 // the earliest in subs on a tie, considering only the urls keep accepts (every url when keep is
 // nil). found is false when there is none.
+//
+// A tie is two urls at the same place in the walk: the same tier and rank. selectEndpoint gives
+// a new subscription the optimizer's pick among them, or the tier's first url, which a live
+// subscription need not be on; either serves the client as selection would.
 func bestBySelectionOrder[S any](se *subscriptionEndpoints, subs []S, urlOf func(S) string, keep func(url string) bool) (best S, found bool) {
 	var bestOrder [3]int
 	for _, sub := range subs {
