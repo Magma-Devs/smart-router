@@ -95,6 +95,11 @@ type GRPCDescriptorResolver struct {
 	// closes cannot add after the forget.
 	shareMu sync.Mutex
 
+	// onLookup, when set, is told how each lookup this resolver ran on its node ended, for the
+	// router's internal-operations metric (MAG-4563). A lookup that asked the node nothing is not
+	// told (lookupService).
+	onLookup atomic.Pointer[func(error)]
+
 	// now is the clock failed is kept on; nil is time.Now. Tests substitute it.
 	now func() time.Time
 
@@ -207,6 +212,11 @@ func (r *GRPCDescriptorResolver) SetChainDescriptors(chain *ChainDescriptors, sh
 			chain.Forget(r)
 		}()
 	}
+}
+
+// SetLookupObserver sets the function told how each lookup this resolver runs on its node ended.
+func (r *GRPCDescriptorResolver) SetLookupObserver(observe func(error)) {
+	r.onLookup.Store(&observe)
 }
 
 // ChainMethod returns the definition another provider of the chain gave for service.method.
@@ -434,6 +444,13 @@ func (r *GRPCDescriptorResolver) clock() time.Time {
 	return time.Now()
 }
 
+// observeLookup tells the lookup observer how one lookup ended.
+func (r *GRPCDescriptorResolver) observeLookup(err error) {
+	if observe := r.onLookup.Load(); observe != nil && *observe != nil {
+		(*observe)(err)
+	}
+}
+
 // resolveService starts — or joins — the one running lookup of `service` on this
 // endpoint, and returns the handle to wait on.
 //
@@ -545,7 +562,7 @@ func (r *GRPCDescriptorResolver) runServiceResolution(service string, resolution
 // initialize, but the subscription stream pool has no such step. Without the check
 // a unitless "reflection-timeout: 5" (5ns) times out every reflection lookup on the
 // stream path, where the unary path refuses the value and names the config.
-func (r *GRPCDescriptorResolver) lookupService(service string) (*desc.ServiceDescriptor, error) {
+func (r *GRPCDescriptorResolver) lookupService(service string) (serviceDescriptor *desc.ServiceDescriptor, err error) {
 	if err := r.grpcConfig.ValidateReflectionTimeout(); err != nil {
 		return nil, err
 	}
@@ -578,6 +595,13 @@ func (r *GRPCDescriptorResolver) lookupService(service string) (*desc.ServiceDes
 	trailers := &reflectionTrailers{ClientConnInterface: conn}
 	cl := grpcreflect.NewClientAuto(ctx, trailers)
 	defer cl.Reset()
+	// The lookup is the router's own request to the node only when it opened a stream (MAG-4563):
+	// one the node's remembered service list answered, or a protoset answered, asked it nothing.
+	defer func() {
+		if trailers.opened() {
+			r.observeLookup(err)
+		}
+	}()
 
 	descriptorSource, err := rpcInterfaceMessages.DescriptorSourceForGrpcConfig(r.grpcConfig, rpcInterfaceMessages.DescriptorSourceFromServer(cl))
 	if err != nil {
@@ -596,7 +620,7 @@ func (r *GRPCDescriptorResolver) lookupService(service string) (*desc.ServiceDes
 		}
 	}
 
-	serviceDescriptor, err := resolveServiceFrom(descriptorSource, service)
+	serviceDescriptor, err = resolveServiceFrom(descriptorSource, service)
 	if err != nil {
 		err = rateLimitedLookup(err, trailers.last())
 		// The service is the caller's name, cut as the record keeps it: the error is held off with
@@ -642,7 +666,8 @@ func (r *GRPCDescriptorResolver) cacheServiceMethods(serviceDescriptor *desc.Ser
 
 // reflectionTrailers is the client connection a reflection session runs on. It keeps the trailer
 // of the last stream it opened, where a node that limits reflection names its wait
-// (grpc-retry-pushback-ms, or retry-after from a fronting proxy).
+// (grpc-retry-pushback-ms, or retry-after from a fronting proxy), and so whether the session
+// opened a stream at all (opened).
 type reflectionTrailers struct {
 	grpc.ClientConnInterface
 
@@ -656,6 +681,13 @@ func (t *reflectionTrailers) NewStream(ctx context.Context, streamDesc *grpc.Str
 	t.trailer = trailer
 	t.mu.Unlock()
 	return t.ClientConnInterface.NewStream(ctx, streamDesc, method, append(opts, grpc.Trailer(trailer))...)
+}
+
+// opened reports whether the session opened a stream: one that opened none asked the node nothing.
+func (t *reflectionTrailers) opened() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.trailer != nil
 }
 
 // last returns the trailer of the last stream, filled once that stream has ended.

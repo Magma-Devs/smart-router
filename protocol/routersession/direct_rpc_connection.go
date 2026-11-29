@@ -521,6 +521,12 @@ type GRPCDirectRPCConnection struct {
 	// to pin down the Close-during-initialization ordering. It is read under initMu
 	// and must be set before the first request.
 	newConnector grpcConnectorFactory
+
+	// onReflection, when set, is told how each reflection session this connection runs on its
+	// node ended: the warm-up sweep, a snapshot read, a lookup of a name the snapshot lacks, and
+	// each resolver lookup. A session that asked the node nothing (a protoset answered, or no
+	// connection) is not told. It feeds the router's internal-operations metric (MAG-4563).
+	onReflection atomic.Pointer[func(error)]
 }
 
 // SetChainDescriptors lets this connection use the method definitions the other providers of its
@@ -528,6 +534,19 @@ type GRPCDirectRPCConnection struct {
 // an admitted url's connection shares (GRPCDescriptorResolver.SetChainDescriptors).
 func (g *GRPCDirectRPCConnection) SetChainDescriptors(chain *ChainDescriptors, share bool) {
 	g.resolver.SetChainDescriptors(chain, share)
+}
+
+// SetReflectionObserver sets the function told how each reflection session that asked the node
+// ended.
+func (g *GRPCDirectRPCConnection) SetReflectionObserver(observe func(error)) {
+	g.onReflection.Store(&observe)
+	g.resolver.SetLookupObserver(observe)
+}
+
+func (g *GRPCDirectRPCConnection) observeReflection(err error) {
+	if observe := g.onReflection.Load(); observe != nil && *observe != nil {
+		(*observe)(err)
+	}
 }
 
 // newGRPCDirectRPCConnection builds a gRPC connection with its descriptor cache in
@@ -1671,10 +1690,15 @@ func (g *GRPCDirectRPCConnection) warmDescriptorCache() {
 	// their imports, so resolving them together costs roughly one descriptor set
 	// rather than one per service — which matters on the gateways that throttle
 	// reflection in the first place.
-	cl := grpcreflect.NewClientAuto(ctx, conn)
+	session := &reflectionTrailers{ClientConnInterface: conn}
+	cl := grpcreflect.NewClientAuto(ctx, session)
 	defer cl.Reset()
 
 	services, err := cl.ListServices()
+	// The sweep is one session, counted once as the router's own request (MAG-4563).
+	if session.opened() {
+		g.observeReflection(err)
+	}
 	if err != nil {
 		// Not an error: a node that does not serve reflection is a supported
 		// configuration ("file"/"hybrid" with a protoset), and one that is merely
@@ -2073,8 +2097,9 @@ func (g *GRPCDirectRPCConnection) lookupReflectionSymbol(ctx context.Context, na
 
 // withDescriptorSource runs use on one session of the node's configured descriptor
 // source over a pooled client. The session ends with ctx or the connection, and
-// never dials: it needs a connection a relay or prewarm has initialized.
-func (g *GRPCDirectRPCConnection) withDescriptorSource(ctx context.Context, use func(grpcurl.DescriptorSource) error) error {
+// never dials: it needs a connection a relay or prewarm has initialized. A session
+// that asked the node is told to the reflection observer with how it ended (MAG-4563).
+func (g *GRPCDirectRPCConnection) withDescriptorSource(ctx context.Context, use func(grpcurl.DescriptorSource) error) (err error) {
 	if !g.initialized.Load() {
 		return errNotInitialized
 	}
@@ -2094,8 +2119,14 @@ func (g *GRPCDirectRPCConnection) withDescriptorSource(ctx context.Context, use 
 	}
 	defer release()
 
-	cl := grpcreflect.NewClientAuto(ctx, conn)
+	session := &reflectionTrailers{ClientConnInterface: conn}
+	cl := grpcreflect.NewClientAuto(ctx, session)
 	defer cl.Reset()
+	defer func() {
+		if session.opened() {
+			g.observeReflection(err)
+		}
+	}()
 	source, err := rpcInterfaceMessages.DescriptorSourceForGrpcConfig(&g.nodeUrl.GrpcConfig, rpcInterfaceMessages.DescriptorSourceFromServer(cl))
 	if err != nil {
 		return err

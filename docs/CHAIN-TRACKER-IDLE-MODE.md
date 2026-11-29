@@ -118,7 +118,7 @@ also fetches block hashes, so it costs more per endpoint.
 | --- | --- |
 | `smartrouter_chain_idle{spec,apiInterface}` | 1 idle, 0 active, absent when idle mode is off. Published every 5 s (probe cycle), so it is at most one cycle behind. `sr-tip-frozen` skips a router whose every pod reads 1; the fleet war room's "Chain Idle" panel shows it |
 | `rpc_endpoint_tracker_gate_skips_total{source="idle"}` | one per skipped cycle |
-| `rpc_endpoint_tracker_requests_total` | flat while idle, one per endpoint at each wake |
+| `rpc_endpoint_internal_operations_total{operation=~"latest_block\|block_hash"}` (and the deprecated `rpc_endpoint_tracker_requests_total`) | flat while idle, one per endpoint at each wake |
 | `/debug/endpoint-state` | `IdleMode` (`off` / `active` / `idle`), `LastClientRelay`, `IdleSince`, `WakeInProgress` |
 | `/debug/probe-loop` | `QoSFeedPausedIdle` (QoS feed withheld) and `HeadStallPausedIdle` (head-stall marking paused; releases still run), for the last cycle |
 | Log | `chain tracker idle mode enabled`, `chain idle`, `chain awake`; at debug, `wake burst finished` and `routing before the first poll landed` |

@@ -208,6 +208,23 @@
       "notes": ""
     },
     {
+      "name": "rpc_endpoint_internal_operations_total",
+      "type": "counter",
+      "help": "Total requests the router sent an upstream on its own behalf, by operation (latest_block, block_hash, reflection) and outcome (success, failed).",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "endpoint_id",
+        "operation",
+        "outcome"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
       "name": "rpc_endpoint_latest_block",
       "type": "gauge",
       "help": "Latest block known by this RPC endpoint.",
@@ -1073,6 +1090,21 @@
         "spec",
         "apiInterface",
         "extension"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_grpc_request_block_unread_total",
+      "type": "counter",
+      "help": "Total client gRPC requests whose block the router could not read for want of a method definition, by reason (no_snapshot, not_in_snapshot, upstream_lookup_failed).",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "reason"
       ],
       "unit": "",
       "unitless": "count",
