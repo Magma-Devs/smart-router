@@ -2083,7 +2083,7 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 
 	// MAG-4032: pin what a served write names to the upstream that holds it, before the caller can
 	// read it back. recordWrite decides which answers show that: a result, or "already known".
-	rpcss.readYourWrites.recordWrite(protocolMessage, returnedResult, rpcss.directRelayChainFamily())
+	rpcss.readYourWrites.recordWrite(protocolMessage, returnedResult, rpcss.directRelayChainScope())
 
 	if analytics != nil {
 		currentLatency := time.Since(relaySentTime)
@@ -2452,7 +2452,7 @@ func (rpcss *RPCSmartRouterServer) classifyCachedNodeError(protocolMessage chain
 	if !hasError {
 		return
 	}
-	classifyJSONRPCNodeError(result, rpcss.directRelayChainFamily(), statusCode, result.Reply.Data, errorMessage)
+	classifyJSONRPCNodeError(result, rpcss.directRelayChainScope(), statusCode, result.Reply.Data, errorMessage)
 	// A cached node error is served without the results manager, so its record is built here, from
 	// the same bytes and status the verdict above read (PRD §3.1, MAG-5595).
 	result.ErrorRecords = chainlib.RecordsFromReply(nil, apiCollection.CollectionData.ApiInterface, protocolMessage.GetApi().GetName(), statusCode, result.Reply.Data, errorMessage)
@@ -3449,7 +3449,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 			// what the release below reads. The relay itself still fails with err.
 			statusCode := localRelayResult.StatusCode
 			scoredErr, scored := err, localRelayResult
-			if answer, status := answerInsideStatusError(err, rpcss.directRelayChainFamily()); answer != nil {
+			if answer, status := answerInsideStatusError(err, rpcss.directRelayChainScope()); answer != nil {
 				scoredErr, scored, statusCode = nil, answer, status
 			}
 			shouldFailSession := shouldFailSessionForResult(scoredErr, scored)
@@ -6377,6 +6377,7 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 		directConnection:      directConnection,
 		endpointName:          endpointName,
 		originalRequestData:   originalRequestData,
+		chainID:               rpcss.listenEndpoint.ChainID,
 		chainFamily:           senderChainFamily,
 		groupLabel:            singleConsumerSession.Parent.GroupLabel,
 		replyHeaderDirectives: rpcss.replyHeaderDirectives(),
@@ -6410,7 +6411,7 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 
 		// Classify error using the error registry and decide on health tracking. A status error
 		// is judged by its body here, while the verdict it carries decides retry (healthVerdict).
-		classified := healthVerdict(err, rpcss.directRelayChainFamily(), rpcss.directRelayTransport(directConnection))
+		classified := healthVerdictIn(err, rpcss.directRelayChainScope(), rpcss.directRelayTransport(directConnection))
 
 		// PROTOCOL_CONTEXT_CANCELED is expected in two cases:
 		// 1. Relay race: multiple goroutines race in parallel; when one wins, ProcessRelaySend
@@ -7698,6 +7699,12 @@ func (rpcss *RPCSmartRouterServer) directRelayChainFamily() common.ChainFamily {
 		return family
 	}
 	return common.ChainFamily(-1)
+}
+
+// directRelayChainScope is the listener's chain as the classifier reads its JSON-RPC replies: its
+// family, and whether it serves EVM JSON-RPC (common.ChainScopeOf), as the sender reads them.
+func (rpcss *RPCSmartRouterServer) directRelayChainScope() common.ChainScope {
+	return common.ChainScopeOf(rpcss.listenEndpoint.ChainID)
 }
 
 // classifyHTTPStatus decides endpoint health for a bare HTTP status. classified is the registry's

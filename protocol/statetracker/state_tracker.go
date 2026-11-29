@@ -133,6 +133,10 @@ func LoadStaticSpecs(ctx context.Context, chainParser chainlib.ChainParser, spec
 		utils.FormatWarning("Chain has no chain family: no family's own error rows apply to its replies, and its REST replies are read by every node software's REST rows", nil,
 			utils.LogAttr("chain_id", rpcEndpoint.ChainID))
 	}
+	// Beside its family, whether the chain serves EVM JSON-RPC, from its spec as the parser reads it:
+	// a chain of any family whose spec enables eth_sendRawTransaction reads the EVM node software's
+	// rows (MAG-5489).
+	common.RegisterEVMJSONRPCChain(*spec)
 
 	chainParser.SetSpec(*spec)
 	return writeLock, nil
