@@ -108,6 +108,12 @@ const (
 	MAXIMUM_ALLOWED_TIMEOUT_EXTEND_MULTIPLIER_BY_THE_CONSUMER = 4
 )
 
+// FORCE_CACHE_REFRESH_SKIPS names what a request carrying FORCE_CACHE_REFRESH_HEADER_NAME skips: the
+// cache lookup and the cache write, so a refresh changes nothing another caller is served
+// (MAG-1765). Nothing in the router reads it. A test suite reads its declaration in a router's
+// source to tell a build with this contract from an older one, whose refresh still wrote.
+const FORCE_CACHE_REFRESH_SKIPS = "lookup and write"
+
 // Legacy cached node-error marker. Cache writers from the upstream lineage embed this exact JSON
 // fragment as the Error_GUID value when storing a node-error payload; on a cache hit
 // the router substitutes the current request's GUID for the placeholder before
