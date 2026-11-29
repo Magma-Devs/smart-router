@@ -351,7 +351,7 @@ func DetectConnectionError(err error) *RouterError {
 
 `ClassifyError` Step 0 returns `connectionError` immediately if non-nil — so a detected connection error **always** takes precedence and can never produce `UNKNOWN_ERROR`.
 
-A gRPC status needs the wrapper because grpc-go words a connection it could not use as `UNAVAILABLE`, the code a node also sends when it is shutting down; the code alone cannot tell the two apart. `routersession.GRPCDirectRPCConnection` reads the stream instead (`grpc.Peer` is set only once a stream to the node is open) and wraps the status in `GRPCCallUndeliveredError` when there was none, so a refused gRPC dial disables its endpoint as `unreachable`, as a refused JSON-RPC dial does. A node's own `UNAVAILABLE` arrives on an open stream and stays `NODE_SERVICE_UNAVAILABLE` (2006).
+A gRPC status needs the wrapper because grpc-go words a connection it could not use as `UNAVAILABLE`, the code a node also sends when it is shutting down; the code alone cannot tell the two apart. `routersession.GRPCDirectRPCConnection` reads the stream instead (`grpc.Peer` is set only once a stream to the node is open) and wraps the status in `GRPCCallUndeliveredError` when there was none, so a refused gRPC dial disables its endpoint as `unreachable`, as a refused JSON-RPC dial does. The wrapper's text has the node's address replaced (`common.NewGRPCCallUndeliveredError`); the rows still read the fault from it. A node's own `UNAVAILABLE` arrives on an open stream and stays `NODE_SERVICE_UNAVAILABLE` (2006).
 
 An open stream is not enough on its own: grpc-go also writes `UNAVAILABLE` when the connection breaks during the call ("error reading from server: ... connection reset by peer"). The connection's stats handler records whether the node's status frame arrived (`common.GRPCStatusFrame`). When it did not, a status grpc-go writes for a broken call (`UNAVAILABLE`, a stream reset, a stream closed without a status) is wrapped in `GRPCReplyLostError`: no reply, `PROTOCOL_CONNECTION_RESET` (1005) or `PROTOCOL_CONNECTION_CLOSED` (1006), so another provider is asked, the endpoint is counted, and a write it carried may have run (MAG-5130). A status that names `ENHANCE_YOUR_CALM` is not wrapped: a server asking the router to slow down, by a stream reset or by a GOAWAY before it closed the connection, stays a rate limit, and the endpoint is held off, not counted. The wrapper's text has the socket's addresses replaced. A gateway's non-gRPC HTTP reply stays a reply. When no provider answered, the gRPC listener replies `UNAVAILABLE` (`DEADLINE_EXCEEDED` when a provider timed out and none answered) with "no provider answered the request" and the guid in `router-guid`, never the transport error.
 
@@ -986,7 +986,8 @@ is not that: java-tron sends it after it took the transaction into its pending p
 had already announced the transaction, so the node holds it and is not blamed. Every refusal sets
 `router-identified-node-error: true` when it reaches the client, and is counted in
 `smartrouter_errors_total` under its code. A gRPC refusal is the node's protobuf message, so it is
-not redacted: a rewritten string would break it.
+not redacted: a rewritten string would break it. It is the one node error reply that is not, read by
+its method and status; the router's JSON for a failed gRPC status is redacted like any other.
 
 A Cosmos REST `POST /cosmos/tx/v1beta1/txs` refusal was already a node error to the relay processor
 (§9). The sender now flags it too, and it is classified by its code, because the `raw_log` alone is

@@ -9,10 +9,12 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
+	"github.com/magma-Devs/smart-router/utils"
 	"google.golang.org/grpc/status"
 )
 
@@ -1332,8 +1334,16 @@ func DetectConnectionError(err error) *RouterError {
 // `node-error` through the registry's row for a node-sent UNAVAILABLE.
 type GRPCCallUndeliveredError struct {
 	// Err is the status grpc-go returned, or the error that kept the connection from being set
-	// up, kept for logs and for the text rows above.
+	// up, kept for logs and for the text rows above. NewGRPCCallUndeliveredError replaces the
+	// node's address in its text.
 	Err error
+}
+
+// NewGRPCCallUndeliveredError wraps the error of a call that never reached the node at nodeURL.
+// Its text has the node's address replaced (WithoutNodeAddress), as GRPCReplyLostError's has the
+// socket's, so neither relay_end nor a log line built from the error carries it.
+func NewGRPCCallUndeliveredError(err error, nodeURL string) *GRPCCallUndeliveredError {
+	return &GRPCCallUndeliveredError{Err: WithoutNodeAddress(err, nodeURL)}
 }
 
 func (e *GRPCCallUndeliveredError) Error() string {
@@ -1371,13 +1381,110 @@ func (e *GRPCReplyLostError) Error() string {
 func (e *GRPCReplyLostError) Unwrap() error { return e.Err }
 
 // socketAddressInText is an IP address in a socket error, with its port when it has one: IPv4,
-// or IPv6 in brackets, the way Go's net package writes a connection's two ends.
-var socketAddressInText = regexp.MustCompile(`\[[0-9A-Fa-f:.%]*:[0-9A-Fa-f:.%]*\](?::\d+)?|\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b`)
+// or IPv6 in brackets, with its zone when it has one, the way Go's net package writes a
+// connection's two ends. An IPv6 address written without brackets, as in a certificate's names, is
+// not matched: without them it cannot be told from other text with colons.
+var socketAddressInText = regexp.MustCompile(`\[[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*(?:%[0-9A-Za-z._~%-]*)?\](?::\d+)?|\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b`)
 
 // RedactSocketAddresses replaces each IP address in text, and its port, with "[address]".
 func RedactSocketAddresses(text string) string {
 	return socketAddressInText.ReplaceAllString(text, "[address]")
 }
+
+// RedactNodeAddress replaces the address of the node at nodeURL in text with "[address]": the url's
+// host where text names the node by it (nodeHostInText), with its port when one follows, and each
+// IP address with its port (RedactSocketAddresses), which is how a dial names the address a host
+// resolved to. A url's path, query and user info are
+// withheld first (utils.RedactSecrets). A host is matched with or without the dot that ends a fully
+// qualified name, since a dial writes the name as it was configured.
+func RedactNodeAddress(text, nodeURL string) string {
+	text = utils.RedactSecrets(text)
+	if host := nodeHostName(nodeURL); host != "" {
+		text = nodeHostInText(host).ReplaceAllString(text, "${1}[address]")
+	}
+	return RedactSocketAddresses(text)
+}
+
+// nodeHostInText matches host where text names the node by it; group 1 is the text kept in front of
+// it. A host with a dot in its name is matched wherever it stands as a whole word. A single-label
+// host, such as a compose service's name, is a word other text may use too: a gRPC package in the
+// caller's method name, or a word the error rows read, such as "host" in "no such host". It is
+// matched only where a dial or a TLS check names a host: after "lookup " or "://", in front of its
+// port, and where Go's certificate check names the host it wanted ("…, not <host>", "…wanted to
+// match <host>"). A certificate's own names, which that check lists ("valid for a, b"), are the
+// certificate's and are kept.
+//
+// Each host's pattern is compiled once: the hosts are the configured node urls', so the cache is as
+// small as the configuration.
+func nodeHostInText(host string) *regexp.Regexp {
+	if cached, found := nodeHostPatterns.Load(host); found {
+		if pattern, isPattern := cached.(*regexp.Regexp); isPattern {
+			return pattern
+		}
+	}
+	quoted := regexp.QuoteMeta(host)
+	var pattern *regexp.Regexp
+	if strings.Contains(host, ".") {
+		pattern = regexp.MustCompile(`(?i)()\b` + quoted + `\b(?:\.?:\d+\b)?`)
+	} else {
+		pattern = regexp.MustCompile(`(?i)(\blookup |://|, not |wanted to match )` + quoted + `\b\.?(?::\d+\b)?|\b` + quoted + `\.?:\d+\b`)
+	}
+	stored, _ := nodeHostPatterns.LoadOrStore(host, pattern)
+	if storedPattern, isPattern := stored.(*regexp.Regexp); isPattern {
+		return storedPattern
+	}
+	return pattern
+}
+
+// nodeHostPatterns holds nodeHostInText's pattern for each host.
+var nodeHostPatterns sync.Map
+
+// nodeHostName is the host nodeURL names, read as utils.RedactURL reads it, with or without a
+// scheme, and without the dot that ends a fully qualified name. It is "" for an IP address, which
+// RedactSocketAddresses replaces wherever it appears.
+func nodeHostName(nodeURL string) string {
+	host := nodeURL
+	if i := strings.Index(host, "://"); i >= 0 {
+		host = host[i+3:]
+	}
+	if i := strings.IndexAny(host, "/?#"); i >= 0 {
+		host = host[:i]
+	}
+	if i := strings.LastIndex(host, "@"); i >= 0 {
+		host = host[i+1:]
+	}
+	if name, _, err := net.SplitHostPort(host); err == nil {
+		host = name
+	}
+	if net.ParseIP(strings.Trim(host, "[]")) != nil {
+		return ""
+	}
+	return strings.TrimSuffix(host, ".")
+}
+
+// WithoutNodeAddress returns err with its text passed through RedactNodeAddress, or err itself when
+// there is nothing to replace. errors.Is and errors.As still reach err, and status.FromError its gRPC
+// code, with the replaced text as the message.
+func WithoutNodeAddress(err error, nodeURL string) error {
+	if err == nil {
+		return nil
+	}
+	text := err.Error()
+	if redacted := RedactNodeAddress(text, nodeURL); redacted != text {
+		return &nodeAddressRedactedError{text: redacted, cause: err}
+	}
+	return err
+}
+
+// nodeAddressRedactedError is an error whose text WithoutNodeAddress replaced.
+type nodeAddressRedactedError struct {
+	text  string
+	cause error
+}
+
+func (e *nodeAddressRedactedError) Error() string { return e.text }
+
+func (e *nodeAddressRedactedError) Unwrap() error { return e.cause }
 
 // stringConnectionFallback is one row of the string-fallback table used by
 // detectConnectionErrorFromString. The first matching row wins, so ordering
