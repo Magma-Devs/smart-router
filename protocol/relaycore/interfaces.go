@@ -48,9 +48,10 @@ type ChainIdAndApiInterfaceGetter interface {
 
 // NodeErrorRecorder is implemented by a ChainIdAndApiInterfaceGetter that keeps the router's own
 // count of node errors (RelayErrorTally, MAG-4718). handleResponse records each node error it
-// meters through it, beside the metric rather than inside it.
+// meters through it, beside the metric rather than inside it. It is given the request, not a
+// method name, so the recorder names the request as its other debug routes do (MAG-5422).
 type NodeErrorRecorder interface {
-	RecordNodeError(chainID, apiInterface, providerAddress, method string)
+	RecordNodeError(chainID, apiInterface, providerAddress string, protocolMessage chainlib.ProtocolMessage)
 }
 
 // RelayStateSendInstructions struct for relay instructions
@@ -97,6 +98,15 @@ type ResultsSummary struct {
 	// an upstream rate limit — the one failure that is safe to retry even for a stateful
 	// relay or a batch, because the upstream refused before executing anything.
 	OnlyRateLimited bool
+	// SlotAlreadyUsed is true when a failed copy's reply says the write's nonce or sequence is
+	// already used (common.RelayResult.IsSlotAlreadyUsed; MAG-5593): this very transaction may be
+	// what used it, so the write is not sent again, whatever else the copies answered, and even
+	// when every one of them also read as a rate limit.
+	SlotAlreadyUsed bool
+	// NotFoundAnswers counts the node errors that answer a single read with a not-found the
+	// not-found rule treats as the answer (common.IsNotFoundAnswer; rulebook R-F, MAG-4448). The
+	// policy asks one more provider after the first, then stops.
+	NotFoundAnswers int
 }
 
 // Action represents the post-relay decision action.
@@ -136,6 +146,9 @@ const (
 type DecisionOutput struct {
 	Action Action
 	Reason string
+	// Answered is set on a stop whose request already has its answer, so it ends now rather than
+	// waiting for an attempt still out: the not-found rule's second not-found (MAG-4448).
+	Answered bool
 }
 
 // DecisionInput is assembled by the state machine for the policy engine.
@@ -149,9 +162,10 @@ type DecisionInput struct {
 	// forwarded it as a Default- API only because the spec cannot rule it out.
 	IsDefaultApi bool
 	// Pinned is true when the request is a strict pin (PinnedByDirectives): router-stickiness, or
-	// router-select-provider with router-select-provider-strict: true. A pinned request is answered by
-	// that upstream or not at all: Decide never retries or hedges it on another one (MAG-2280,
-	// MAG-4123). A plain router-select-provider is not Pinned and keeps its failover (MAG-4826).
+	// router-select-provider without router-select-provider-allow-retry: true. A pinned request is
+	// answered by that upstream or not at all: Decide never retries or hedges it on another one
+	// (MAG-2280, MAG-4123). A router-select-provider sent with the allow-retry header is not Pinned
+	// and keeps its failover (MAG-5711).
 	Pinned bool
 	// IsGraphQLWrite is true when the request is a GraphQL mutation (MAG-5122). It turns off the
 	// Stateful rate-limit carve-out below: a GraphQL write is never re-sent, including when every
@@ -163,6 +177,17 @@ type DecisionInput struct {
 	// each copy (MAG-5186, Sui). That list files a throttle as a rate limit the client retries after,
 	// and the router never re-sends the write, so the carve-out is off for it as for a GraphQL write.
 	IsChainListWrite bool
+	// AttemptsInFlight is how many of the request's attempts are still out: dispatched and not yet
+	// released (UsedProviders.CurrentlyUsed). Once one attempt has answered not-found, an attempt
+	// still out is the one more provider the not-found rule asks, so no other is sent (MAG-4448).
+	AttemptsInFlight int
+	// AttemptsInFlightWithinWindow is how many of those went out less than one attempt window ago,
+	// by their dispatch time. An attempt out longer is silent: after a not-found, the ticker may send
+	// one hedge in its place (MAG-4448).
+	AttemptsInFlightWithinWindow int
+	// NotFoundHedges is how many hedges the ticker has sent in place of a silent one more provider,
+	// after a not-found (MAG-4448).
+	NotFoundHedges int
 }
 
 // RelayPolicyInf is the interface that the policy engine must implement.

@@ -302,8 +302,8 @@ func CreateMockCosmosBroadcastSpec(index, apiInterface string) spectypes.Spec {
 
 // CreateMockTronSpec returns the part of a Tron spec a transaction broadcast needs: the REST POST
 // collection holding /wallet/broadcasttransaction and /wallet/broadcasthex, stateful as in the
-// catalog's tron.json, beside one read (/wallet/getnowblock). The chain imports TRX, so it is a Tron
-// chain.
+// catalog's tron.json, beside two reads (/wallet/getnowblock, /wallet/getaccount); java-tron serves
+// them all as POST. The chain imports TRX, so it is a Tron chain.
 func CreateMockTronSpec(index string) spectypes.Spec {
 	common.RegisterChainFamilies(map[string]spectypes.Spec{
 		"TRX": {Index: "TRX"},
@@ -315,8 +315,29 @@ func CreateMockTronSpec(index string) spectypes.Spec {
 		mockSpecApi("/wallet/broadcasttransaction", write),
 		mockSpecApi("/wallet/broadcasthex", write),
 		mockSpecApi("/wallet/getnowblock", spectypes.SpecCategory{}),
+		mockSpecApi("/wallet/getaccount", spectypes.SpecCategory{}),
+		mockSpecApi("/wallet/getblock", spectypes.SpecCategory{}),
 	)
 	spec.AverageBlockTime = 3000
+	return spec
+}
+
+// CreateMockStellarSpec returns the part of a Stellar RPC spec a transaction submission needs: one
+// JSON-RPC collection holding sendTransaction, stateful and hanging as in the catalog's
+// stellar.json, beside one read (getTransaction). The router's bundled specs carry no Stellar
+// chain, so it registers stellar.json's families itself, as loading the catalog would: XLMT takes
+// the Stellar family from its import of XLM.
+func CreateMockStellarSpec(index string) spectypes.Spec {
+	common.RegisterChainFamilies(map[string]spectypes.Spec{
+		"XLM":  {Index: "XLM"},
+		"XLMT": {Index: "XLMT", Imports: []string{"XLM"}},
+	})
+	submission := spectypes.SpecCategory{Stateful: common.CONSISTENCY_SELECT_ALL_PROVIDERS, HangingApi: true}
+	spec := newMockSpec(index,
+		spectypes.CollectionData{ApiInterface: spectypes.APIInterfaceJsonRPC, Type: http.MethodPost},
+		mockSpecApi("sendTransaction", submission), mockSpecApi("getTransaction", spectypes.SpecCategory{}),
+	)
+	spec.AverageBlockTime = 5000
 	return spec
 }
 
