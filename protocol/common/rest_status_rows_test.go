@@ -399,6 +399,60 @@ func TestRESTChainRowsByChain(t *testing.T) {
 		"and not Hedera's REST reply")
 }
 
+// TestFamilyWideRowsLeaveAnotherNodeSoftwaresRESTReplies guards what keying by interface protects
+// (MAG-5253). A row in chainErrorMappings reads every reply of its family, on every interface. Some
+// families' chains serve REST through node software other than the one such a row is written for:
+// EVM's HEDERA (the mirror node), ETHBEACON (a beacon node), EOS (nodeos) and CANTO (the Cosmos
+// gRPC-gateway); Stellar's XLM (Horizon). No family-wide row may read one of their replies. A row
+// written for one interface belongs in chainInterfaceErrorMappings, keyed by that transport. The
+// bodies are the ones the reply readers' tests use (restMessage_test.go, rest_status_rows_test.go).
+func TestFamilyWideRowsLeaveAnotherNodeSoftwaresRESTReplies(t *testing.T) {
+	type reply struct {
+		software string
+		status   int
+		body     string
+		message  string // the text the REST reader takes from the body; "" when it reads the body
+	}
+	replies := map[ChainFamily][]reply{
+		ChainFamilyEVM: {
+			{"HEDERA's mirror node", 404, `{"_status":{"messages":[{"message":"Not found"}]}}`, "Not found"},
+			{"HEDERA's mirror node", 400, `{"_status":{"messages":[{"message":"Invalid parameter: account.id"}]}}`, "Invalid parameter: account.id"},
+			{"HEDERA's mirror node", 400, `{"_status":{"messages":[{"message":"CONTRACT_REVERT_EXECUTED","detail":"","data":"0x"}]}}`, "CONTRACT_REVERT_EXECUTED"},
+			{"ETHBEACON's beacon node", 404, `{"code":404,"message":"NOT_FOUND: beacon block at slot 9","stacktraces":[]}`, "NOT_FOUND: beacon block at slot 9"},
+			{"ETHBEACON's beacon node", 400, `{"code":400,"message":"BAD_REQUEST: Invalid block ID: head2","stacktraces":[]}`, "BAD_REQUEST: Invalid block ID: head2"},
+			{"EOS's nodeos", 400, `{"code":400,"message":"Unknown Block","error":{"code":3100002,"name":"unknown_block_exception","what":"Unknown block","details":[]}}`, "Unknown Block"},
+			{"EOS's nodeos", 500, `{"code":500,"message":"Internal Service Error","error":{"code":3040005,"name":"expired_tx_exception","what":"Expired Transaction","details":[]}}`, "Internal Service Error"},
+			{"CANTO's Cosmos gateway", 500, `{"code":2,"message":"height 1 is not available, lowest height is 25280088","details":[]}`, "height 1 is not available, lowest height is 25280088"},
+			{"CANTO's Cosmos gateway", 400, `{"code":3,"message":"requested block height is bigger then the chain length","details":[]}`, "requested block height is bigger then the chain length"},
+		},
+		ChainFamilyStellar: {
+			{"XLM's Horizon", 404, `{"type":"https://stellar.org/horizon-errors/not_found","title":"Resource Missing","status":404}`, ""},
+			{"XLM's Horizon", 400, `{"type":"https://stellar.org/horizon-errors/transaction_failed","status":400,"extras":{"result_codes":{"transaction":"tx_bad_seq"}}}`, ""},
+			{"XLM's Horizon", 410, `{"type":"https://stellar.org/horizon-errors/before_history","status":410}`, ""},
+			{"XLM's Horizon", 400, `{"tx_status":"ERROR","error_result_xdr":"AAAA","hash":"0367"}`, ""},
+		},
+	}
+	for family, familyReplies := range replies {
+		for _, r := range familyReplies {
+			texts := []string{r.body}
+			if r.message != "" {
+				texts = append(texts, r.message, fmt.Sprintf("HTTP %d: %s", r.status, r.message))
+			}
+			for _, text := range texts {
+				lowered := strings.ToLower(text)
+				for i, mapping := range chainErrorMappings[family] {
+					if matchMapping(mapping.Matcher, r.status, text, lowered) {
+						t.Errorf("chainErrorMappings[%s][%d] (%+v -> %s) reads %s's REST reply %q (status %d). A family-wide row "+
+							"reads every interface of the family; key this row by the transport it was written for, in "+
+							"chainInterfaceErrorMappings[%s][<transport>] (MAG-5253)", family, i, mapping.Matcher, mapping.RouterError.Name,
+							r.software, text, r.status, family)
+					}
+				}
+			}
+		}
+	}
+}
+
 // TestRESTChainRowsLeaveARefusedBroadcastToItsCode: a refused broadcast's message carries the
 // node's log, which is free text. The broadcast-refusal rows read it before any row that reads
 // words, at the head of the generic REST table. The REST chain rows run before that table, so they

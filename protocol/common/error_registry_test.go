@@ -1341,6 +1341,15 @@ func TestClassifyError_NoShadowedMatchers(t *testing.T) {
 			checkMappingsForShadows(t, mappings)
 		})
 	}
+
+	// Tier 2b: chain rows keyed by interface, partitioned by family and transport (MAG-5253)
+	for family, transports := range chainInterfaceErrorMappings {
+		for transport, mappings := range transports {
+			t.Run(family.String()+"/"+transport.String(), func(t *testing.T) {
+				checkMappingsForShadows(t, mappings)
+			})
+		}
+	}
 }
 
 func checkMappingsForShadows(t *testing.T, mappings []errorMapping) {

@@ -732,8 +732,13 @@ nodeos and MultiversX each word their errors their own way, so their rows are ke
 and transport (`chainInterfaceErrorMappings`) and run after the family's own rows and before the
 generic table (MAG-5253). Each family's list opens with the broadcast-refusal rows (§10), as the
 generic table does, so a refused transaction's log is never read by a chain row. They classify the
-chains that run that software, on REST only; the same body from any other chain is read by the
-generic rows below, which means by its status. CANTO
+chains that run that software, on the REST transport; the same body from any other chain is read by
+the generic rows below, which means by its status. The REST transport includes a GraphQL write,
+which `ApiInterfaceToTransport` classifies as REST; no chain with these rows serves GraphQL today.
+The family's own rows (`chainErrorMappings`) stay family-wide and read every interface, so
+`TestFamilyWideRowsLeaveAnotherNodeSoftwaresRESTReplies` checks that none of them reads the REST
+replies of another node software on that family's chains (HEDERA's mirror node, ETHBEACON's beacon
+node, EOS's nodeos, CANTO's gateway, XLM's Horizon). CANTO
 imports ETH1 before the Cosmos SDK specs and EOS imports ETH1, so both are `EVM` and the `EVM` REST
 rows are the gateway's and nodeos's.
 

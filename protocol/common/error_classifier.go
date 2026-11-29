@@ -162,7 +162,11 @@ var chainErrorMappings = map[ChainFamily][]errorMapping{
 	// blames none. A contract that fails validation is the chain's answer about the transaction.
 	// Any other servlet error is NODE_UNRECOGNIZED_ERROR: another provider is asked and none is
 	// blamed or scored, since the router cannot tell whether the request or the node is wrong.
-	// These rows can move to the chain's REST interface keying when #813 (MAG-5253) lands.
+	// These rows stay family-wide for now. Only the REST reader (checkTronServletError) writes a
+	// servlet error today, but java-tron answers TRX's JSON-RPC interface too, and whether it can do
+	// so in the servlet shape is not probed; keyed to REST (chainInterfaceErrorMappings), they would
+	// stop reading such a reply there. java-tron is the software behind both interfaces, so
+	// TestFamilyWideRowsLeaveAnotherNodeSoftwaresRESTReplies has no Tron replies to guard.
 	ChainFamilyTron: {
 		{MessageRegex(`^(?:HTTP \d+: )?` + regexp.QuoteMeta(tronRateLimiterMessage) + `$`), RouterErrorNodeRateLimited},
 		// The request's body does not parse: JsonFormat.merge (services/http/JsonFormat.java), and
