@@ -106,13 +106,20 @@ left to give once every configured upstream is already in the fan-out. `primary`
 same `direct-rpc` providers the group-diversity fan-out already draws on; `all` adds
 `backup-direct-rpc` on top.
 
-Both count only the providers that can take the request's method. A provider whose node urls'
-`methods` lists leave the method out is not one of the request's candidates, so `primary` and `all`
-leave it out as well. With three primaries and one restricted to `eth_call`, `primary` is 2 for an
-`eth_getBalance` and 3 for an `eth_call`, and the policy can be met whenever the providers that can
-take the method are up. A number is the operator's: `max-participants: 3` on a method only two
-providers have a url for is refused with `insufficient-capacity`, and the startup check predicts it
-(below).
+Both count only the providers that can take the request's method on its add-on and extensions. A
+provider whose node urls' `methods` lists leave the method out of that route is not one of the
+request's candidates, so `primary` and `all` leave it out as well. With three primaries and one
+restricted to `eth_call`, `primary` is 2 for an `eth_getBalance` and 3 for an `eth_call`. The same
+holds per add-on: when one primary's archive url lists other methods, `primary` is 2 for an archive
+`eth_call` and 3 for a plain one.
+
+A methods list alone therefore never leaves `primary` or `all` unmet while every configured provider
+is up. A configured provider that is down still refuses the policy, as before. One that failed its
+startup verification is counted as able to take every method until it is admitted, even when its
+lists would leave it out, so the policy is refused while it is out.
+
+A number is the operator's: `max-participants: 3` on a method only two providers have a url for is
+refused with `insufficient-capacity`, and the startup check predicts it (below).
 
 **A backup that `all` folds in is a group in the quorum.** When the quorum counts groups for
 `min-groups`, a backup's answer counts under its own `group-label`, or under the implicit
@@ -642,5 +649,6 @@ policy floor instead.
 | Startup logs `ATTENTION: the providers that passed startup verification cannot meet a cross-validation policy` | A primary failed its startup verification (it is named in `unavailableProviders`), and the primaries left cannot meet a policy: fewer groups than its `min-groups` (`requiredGroups`), or fewer providers than its `max-participants` (`requiredProviders`). The router is serving: requests without cross-validation are answered, and requests under that policy fail fast with `insufficient-groups` or `insufficient-capacity` until the background retry re-admits the provider, which happens at most 3 minutes after it recovers. `configuredGroupSizes` is the configured layout and `verifiedGroupSizes` the one serving now. |
 | Startup logs `ATTENTION: the configured primaries cannot meet a cross-validation policy` | The configured primaries themselves are too few for a policy's `max-participants` (`requiredProviders`), so no recovery closes the gap: lower the bound, add primaries, or give more primaries a node url for the policy's method. Each policy is counted by the primaries that can take its method: a primary whose node urls' `methods` lists leave the method out does not count. A `max-participants` above the fleet is reported here rather than refused at startup. `unavailableProviders` may name a primary that is out as well; re-admitting it still leaves the policy unmet. |
 | Startup logs `ATTENTION: this endpoint has no configured primary, and cross-validation never draws on backup providers` | The endpoint is configured with backup providers only. Its plain requests are served from them, but cross-validation selects among primaries, so every request one of its policies governs is refused. Add primaries or remove the policies. |
-| A request is refused with `insufficient-capacity` / `insufficient-groups` and no `ATTENTION` line was logged | The startup prediction counts every verified primary that can take the policy's method; the request-time guard counts only the primaries that also serve the request's addon and extensions (`archive`, `debug`, …). A request scoped that way can be refused with fewer candidates than the startup line accounts for. The refusal's own log line carries `candidateEndpoints` / `candidateProviderGroups` with the addon and extensions it counted. |
+| Startup logs `ATTENTION: the verified primaries that can take a cross-validation policy's method on this add-on or extension cannot meet the policy` | A policy falls short on one add-on or extension (`addon` / `extensions`), counted the way the request-time guard counts it: only the primaries that serve the add-on or extension with a url for the policy's `method` (node url `addons` and `methods` lists). `primary` and `all` resolve for that route too. Requests of the method on that route are refused with `insufficient-capacity` or `insufficient-groups`; other routes are served. Lower the policy, or give more primaries such a url. |
+| A request is refused with `insufficient-capacity` / `insufficient-groups` and no `ATTENTION` line was logged | The startup check judges the base collection, and each add-on and each extension alone, on the primaries that passed verification. A request can still be refused without a warning: it carries an add-on together with an extension, a primary is down or out of rotation now, or the request's headers raised `max-participants`. The refusal's own log line names the `method`, `addon` and `extensions` it counted, with `candidateEndpoints` / `candidateProviderGroups`. |
 | `/debug/cross-validation-events` is refused / connection reset | The router was started without `--debug-address`, so there is no debug listener at all. A **503** is a different state — the listener is up but the recorder was never installed — and it is not an empty result: "nothing was recorded" and "nothing dissented" are opposite answers. |

@@ -9,7 +9,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/magma-Devs/smart-router/protocol/common"
-	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 )
 
@@ -389,18 +388,13 @@ func TestMethodGap_AStickyWriteGoesToTheGapNodeOnly(t *testing.T) {
 	}
 }
 
-// A gap pin is a pin. Its node behind the block a request needs refuses the request, with no other
-// provider asked, as the session's own pin's node does (the consistency gate). Its node out of rotation
-// moves the gap pin, as it moves the session's own pin (MAG-4826).
-func TestMethodGap_AGapPinIsAPin(t *testing.T) {
+// A gap pin's node out of rotation moves the gap pin, as it moves the session's own pin (MAG-4826), and the
+// session keeps its own pin. The consistency gate's refusal of a gap node behind the chain tip is
+// TestConsistencyGate_RefusesAStickyRequestWhoseGapNodeLags in rpcsmartrouter.
+func TestMethodGap_AGapPinsNodeOutOfRotationMovesTheGapPin(t *testing.T) {
 	csm := lcCSM(t, gapFleet(t), nil)
 	csm.stickySessions.Set("session", &StickySession{Provider: "filters", Epoch: csm.atomicReadCurrentEpoch()})
 	gap := methodGapServedBy(t, csm, "eth_blockNumber", "session")
-
-	csm.providerOptimizer.AppendSyncData(gap, uint64(behindBlock), provideroptimizer.SyncReference{})
-	_, err := methodGapGet(t, csm, "eth_getBlockByNumber", "session", "", GetSessionsOptions{RequiredBlock: requiredBlock})
-	require.ErrorIs(t, err, SelectedProviderUnavailableError, "the gap pin's node is behind the block, and the request is not served elsewhere")
-	require.Equal(t, gap, gapPinProvider(t, csm, "session", 1), "the gap pin stays")
 
 	for _, provider := range csm.pairing {
 		if provider.PublicAddress == gap {
@@ -415,6 +409,72 @@ func TestMethodGap_AGapPinIsAPin(t *testing.T) {
 	require.Equal(t, moved, gapPinProvider(t, csm, "session", 1))
 	require.Equal(t, moved, methodGapServedBy(t, csm, "eth_getBlockByNumber", "session"))
 	require.Equal(t, "filters", methodGapServedBy(t, csm, "eth_getFilterChanges", "session"), "the session's own pin stays")
+}
+
+// A busy gap node refuses the request rather than the request moving, as the session's own busy node
+// does (MAG-4826): its compute units for the epoch are spent, and no other provider is handed the
+// request. The gap pin stays, and once the budget is back the node serves the session again.
+func TestMethodGap_ABusyGapNodeRefusesTheRequest(t *testing.T) {
+	csm := lcCSM(t, gapFleet(t), nil)
+	csm.stickySessions.Set("session", &StickySession{Provider: "filters", Epoch: csm.atomicReadCurrentEpoch()})
+	gap := methodGapServedBy(t, csm, "eth_blockNumber", "session")
+
+	csm.lock.RLock()
+	busy := csm.pairing[gap]
+	csm.lock.RUnlock()
+	busy.Lock.Lock()
+	spent := busy.UsedComputeUnits
+	busy.UsedComputeUnits = busy.MaxComputeUnits
+	busy.Lock.Unlock()
+
+	sessions, err := methodGapGet(t, csm, "eth_getBlockByNumber", "session", "", GetSessionsOptions{})
+	require.ErrorIs(t, err, SelectedProviderUnavailableError, "the gap node is busy, and the request is not served elsewhere")
+	require.Empty(t, sessions)
+	require.Equal(t, gap, gapPinProvider(t, csm, "session", 1), "the gap pin stays")
+
+	busy.Lock.Lock()
+	busy.UsedComputeUnits = spent
+	busy.Lock.Unlock()
+	require.Equal(t, gap, methodGapServedBy(t, csm, "eth_getBlockByNumber", "session"))
+}
+
+// A freed gap pin does not move a later gap pin's method. Slot 1 is free (its pin expired, or its node
+// went out of rotation and the request it failed was lent a node instead of pinning one) while slot 2
+// still names the eth_call node, g2 or g3: eth_call stays on slot 2's node, and slot 1 stays free for a
+// method no gap pin's node can take. Ending the walk at the first free slot sent eth_call to whichever
+// of g2 and g3 selection picked for slot 1.
+func TestMethodGap_AFreedGapPinDoesNotMoveALaterGapPinsMethod(t *testing.T) {
+	for i := range 20 {
+		csm := lcCSM(t, []*ConsumerSessionsWithProvider{
+			urlPickProvider("filters", methodsEndpoint(t, "http://127.0.0.1:1", "", "eth_newFilter", "eth_getFilterChanges")),
+			urlPickProvider("g1", methodsEndpoint(t, "http://127.0.0.1:2", "", "eth_blockNumber")),
+			urlPickProvider("g2", methodsEndpoint(t, "http://127.0.0.1:3", "", "eth_call")),
+			urlPickProvider("g3", methodsEndpoint(t, "http://127.0.0.1:4", "", "eth_call")),
+		}, nil)
+		callNode := []string{"g2", "g3"}[i%2]
+		csm.stickySessions.Set("session", &StickySession{Provider: "filters", Epoch: csm.atomicReadCurrentEpoch()})
+		csm.stickySessions.Set(StickyLocalKey(StickyGapScope(StickyServiceScope("", nil), 2), "session"), &StickySession{Provider: callNode, Epoch: csm.atomicReadCurrentEpoch()})
+
+		require.Equal(t, callNode, methodGapServedBy(t, csm, "eth_call", "session"), "session %d: eth_call keeps slot 2's node", i)
+		require.Empty(t, gapPinProvider(t, csm, "session", 1), "session %d: slot 1 stays free", i)
+		require.Equal(t, "g1", methodGapServedBy(t, csm, "eth_blockNumber", "session"), "session %d: a method no gap pin's node can take fills the free slot", i)
+		require.Equal(t, "g1", gapPinProvider(t, csm, "session", 1))
+		require.Equal(t, callNode, methodGapServedBy(t, csm, "eth_call", "session"), "session %d", i)
+	}
+}
+
+// ServedCollections lists each add-on and each extension a relay url of a primary serves, sorted. A
+// websocket url answers no relay, so its add-ons are not listed.
+func TestServedCollections_ListsTheRelayUrlsAddOnsAndExtensions(t *testing.T) {
+	archive := methodsEndpoint(t, "http://127.0.0.1:1", "")
+	archive.Extensions = map[string]struct{}{"archive": {}}
+	debug := methodsEndpoint(t, "http://127.0.0.1:2", "")
+	debug.Addons = map[string]struct{}{"debug": {}, "trace": {}}
+	ws := methodsEndpoint(t, "ws://127.0.0.1:3", "")
+	ws.Addons = map[string]struct{}{"wsonly": {}}
+	csm := lcCSM(t, []*ConsumerSessionsWithProvider{urlPickProvider("p1", archive, ws), urlPickProvider("p2", debug)}, nil)
+
+	require.Equal(t, []ServedCollection{{Addon: "debug"}, {Addon: "trace"}, {Extensions: []string{"archive"}}}, csm.ServedCollections())
 }
 
 // router-select-provider with router-select-provider-allow-retry next to router-stickiness: a selected

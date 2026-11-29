@@ -16,7 +16,8 @@ import (
 
 // MAG-5857: a node url's methods list keeps a method off a provider, and the request-time capacity guard
 // counts only the providers with a url for the request's method. max-participants: primary and all count
-// the same providers, so they can be met, and the startup prediction counts per method.
+// the same providers, so a methods list alone never leaves them unmet, and the startup prediction counts
+// per method.
 
 // restrictedPrimary is fleetTestPrimary whose only url lists methods.
 func restrictedPrimary(name, url string, methods ...string) *routersession.RPCStaticProviderEndpoint {
@@ -100,7 +101,7 @@ func TestCrossValidationResolver_PrimaryAndAllResolvePerMethod(t *testing.T) {
 	}
 	require.Equal(t, [3]int{4, 6, 4}, [3]int{resolve("eth_getBalance"), resolve("eth_getCode"), resolve("eth_call")}, "before SetMethodGaps")
 
-	resolver.SetMethodGaps(func(method string) (map[string]int, int) {
+	resolver.SetMethodGaps(func(method, _ string, _ []string) (map[string]int, int) {
 		switch method {
 		case "eth_getBalance":
 			return map[string]int{"eu": 1}, 0
@@ -121,8 +122,8 @@ func TestCrossValidationResolver_PrimaryAndAllResolvePerMethod(t *testing.T) {
 // groups with a url for the method cannot meet. primary is met.
 func TestCrossValidationShortfall_CountsTheMethodsCandidates(t *testing.T) {
 	parser := fleetTestParser(t)
-	balanceGap := func(byGroup map[string]int) func(string) (map[string]int, int) {
-		return func(method string) (map[string]int, int) {
+	balanceGap := func(byGroup map[string]int) func(string, string, []string) (map[string]int, int) {
+		return func(method, _ string, _ []string) (map[string]int, int) {
 			if method == "eth_getBalance" {
 				return byGroup, 0
 			}
@@ -160,7 +161,7 @@ func TestCrossValidationShortfall_CountsTheMethodsCandidates(t *testing.T) {
 		verified := map[string][]string{common.DefaultProviderGroup: {"sim-1", "sim-2"}}
 		resolver := fleetTestResolver(t, fleetTestPolicy("eth_getBalance", CrossValidationPolicy{Enabled: true, MaxParticipants: Bound{Participants: participantsAll}}))
 		resolver.SetParticipantCounts(3, 5)
-		resolver.SetMethodGaps(func(method string) (map[string]int, int) {
+		resolver.SetMethodGaps(func(method, _ string, _ []string) (map[string]int, int) {
 			if method == "eth_getBalance" {
 				return nil, 1
 			}

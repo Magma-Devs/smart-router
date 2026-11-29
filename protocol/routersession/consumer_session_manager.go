@@ -425,12 +425,14 @@ func (csm *ConsumerSessionManager) BackupCountForRequest(addon string, extension
 
 // ProvidersLackingURLForMethod counts the primaries, by cross-validation group (an empty label folds
 // into common.DefaultProviderGroup, as in ProviderGroupAssignments), and the backups this session
-// manager holds that have no url for method in their config (lacksURLForMethod, for a request of the
-// base collection). Cross-validation's max-participants: primary and all leave them out, so the policy
-// asks for the providers that can take the request's method, and the startup prediction counts the
-// candidates the request-time guard counts. Health plays no part: a provider counts by its node urls'
-// methods lists alone. method "" counts none.
-func (csm *ConsumerSessionManager) ProvidersLackingURLForMethod(method string) (primariesByGroup map[string]int, backups int) {
+// manager holds that have no url for a request of method on addon and extensions in their config
+// (lacksURLForMethod). Cross-validation's max-participants: primary and all leave them out, so the
+// policy asks for the providers that can take the request's route, the ones the request-time guard
+// counts (ProviderAndGroupCountsForRequest). A provider with no url for the add-on or extensions at
+// all is not counted: the guard leaves it out on that account, as it always has. Health plays no part:
+// a provider counts by its node urls alone. Only the providers held here are counted, which leaves out
+// a configured provider that failed verification until it is admitted. method "" counts none.
+func (csm *ConsumerSessionManager) ProvidersLackingURLForMethod(method, addon string, extensions []string) (primariesByGroup map[string]int, backups int) {
 	route := newRelayRoute(nil, method)
 	if route.method() == "" {
 		return nil, 0
@@ -438,7 +440,7 @@ func (csm *ConsumerSessionManager) ProvidersLackingURLForMethod(method string) (
 	csm.lock.RLock()
 	defer csm.lock.RUnlock()
 	for _, provider := range csm.pairing {
-		if provider == nil || !provider.lacksURLForMethod("", nil, route) {
+		if provider == nil || !provider.lacksURLForMethod(addon, extensions, route) {
 			continue
 		}
 		label := common.DefaultProviderGroup
@@ -451,11 +453,53 @@ func (csm *ConsumerSessionManager) ProvidersLackingURLForMethod(method string) (
 		primariesByGroup[label]++
 	}
 	for _, provider := range csm.backupProviders {
-		if provider != nil && provider.lacksURLForMethod("", nil, route) {
+		if provider != nil && provider.lacksURLForMethod(addon, extensions, route) {
 			backups++
 		}
 	}
 	return primariesByGroup, backups
+}
+
+// ServedCollection is one add-on, or one extension, that a request can carry.
+type ServedCollection struct {
+	Addon      string
+	Extensions []string
+}
+
+// ServedCollections lists the add-ons and the extensions, each alone, that a relay url of a primary
+// held here serves, sorted. The startup prediction for cross-validation judges each of them beside the
+// base collection, since the request-time guard counts a request's candidates by its add-on and
+// extensions.
+func (csm *ConsumerSessionManager) ServedCollections() []ServedCollection {
+	csm.lock.RLock()
+	defer csm.lock.RUnlock()
+	addons, extensions := map[string]struct{}{}, map[string]struct{}{}
+	for _, provider := range csm.pairing {
+		if provider == nil {
+			continue
+		}
+		provider.Lock.RLock()
+		for _, endpoint := range provider.Endpoints {
+			if !endpoint.ServesDirectRelays() {
+				continue
+			}
+			for addon := range endpoint.Addons {
+				addons[addon] = struct{}{}
+			}
+			for extension := range endpoint.Extensions {
+				extensions[extension] = struct{}{}
+			}
+		}
+		provider.Lock.RUnlock()
+	}
+	collections := make([]ServedCollection, 0, len(addons)+len(extensions))
+	for _, addon := range slices.Sorted(maps.Keys(addons)) {
+		collections = append(collections, ServedCollection{Addon: addon})
+	}
+	for _, extension := range slices.Sorted(maps.Keys(extensions)) {
+		collections = append(collections, ServedCollection{Extensions: []string{extension}})
+	}
+	return collections
 }
 
 // ProviderAndGroupCountsForRequest returns the number of providers and the number of distinct group
@@ -3072,26 +3116,31 @@ func (csm *ConsumerSessionManager) applyStickyPinLocked(ctx context.Context, key
 }
 
 // stickyGapPinLocked finds the gap pin a request of relayRoute's method uses, in a session whose own
-// pin names a provider with no url for that method in its config. The session's gap pins are walked
-// in slot order (StickyGapScope): the first one whose provider has a url for the method answers the
-// request. A free slot ends the walk (pin nil) and ordinary selection fills it, so a method no gap
-// pin's provider can take gets a gap pin of its own, and the methods already pinned stay where they
-// are. A slot is filled only for a method no earlier slot's provider has a url for, so each slot
-// names a different primary and the walk never needs more slots than there are primaries. key is ""
-// when every slot holds a provider with no url for the method. csm.lock must be held.
+// pin names a provider with no url for that method in its config. The session's gap pins are read in
+// slot order (StickyGapScope): the first one whose provider has a url for the method answers the
+// request, wherever it is. With none, the first free slot is returned (pin nil) for ordinary
+// selection to fill, so a method no gap pin's provider can take gets a gap pin of its own, and the
+// methods already pinned stay where they are, also when an earlier slot was freed (its pin expired,
+// or its node went out of rotation and the request it failed was lent a node instead of pinning
+// one). A slot is filled only for a method no other slot's provider has a url for, so each slot
+// names a different primary and there are never more slots than primaries. key is "" when every
+// slot holds a provider with no url for the method. csm.lock must be held.
 func (csm *ConsumerSessionManager) stickyGapPinLocked(stickiness, addon string, extensions []string, relayRoute *RelayRoute) (key string, slot int, pin *StickySession) {
 	scope := StickyServiceScope(addon, extensions)
-	for slot = 1; slot <= len(csm.pairing); slot++ {
-		key = StickyLocalKey(StickyGapScope(scope, slot), stickiness)
-		gapPin, pinned := csm.stickySessions.Get(key)
-		if !pinned {
-			return key, slot, nil
-		}
-		if !csm.providerLacksURLForMethodLocked(gapPin.Provider, addon, extensions, relayRoute) {
-			return key, slot, gapPin
+	freeKey, freeSlot := "", 0
+	for candidate := 1; candidate <= len(csm.pairing); candidate++ {
+		candidateKey := StickyLocalKey(StickyGapScope(scope, candidate), stickiness)
+		gapPin, pinned := csm.stickySessions.Get(candidateKey)
+		switch {
+		case !pinned:
+			if freeSlot == 0 {
+				freeKey, freeSlot = candidateKey, candidate
+			}
+		case !csm.providerLacksURLForMethodLocked(gapPin.Provider, addon, extensions, relayRoute):
+			return candidateKey, candidate, gapPin
 		}
 	}
-	return "", 0, nil
+	return freeKey, freeSlot, nil
 }
 
 // lastChanceCandidatesLocked is what the blocked-list fallback walks, in order: the blocked primaries

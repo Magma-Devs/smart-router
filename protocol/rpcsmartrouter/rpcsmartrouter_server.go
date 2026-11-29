@@ -228,6 +228,14 @@ func (rpcss *RPCSmartRouterServer) ServeRPCRequests(
 			return cvStartupErr
 		}
 		advisory.log()
+		// The advisory judges the base collection; each add-on and extension the primaries serve is a
+		// route of its own, counted by the request-time guard's rule (MAG-5857).
+		for _, shortfall := range crossValidationRouteShortfalls(cvResolver, listenEndpoint.ChainID, listenEndpoint.ApiInterface, sessionManager.ServedCollections(),
+			func(method, addon string, extensions []string) (map[string]int, int) {
+				return sessionManager.GroupCountsForRequest(addon, extensions, method, ctx), sessionManager.BackupCountForRequest(addon, extensions, method, ctx)
+			}) {
+			shortfall.log(listenEndpoint.ChainID, listenEndpoint.ApiInterface)
+		}
 		// Recorded only here, beside the SPOF warning, so the attempt-window stop (MAG-3993) is
 		// scoped to policy-driven cross-validation; see the field comment for the header-only case.
 		// The configured layout, as the SPOF warning reads it: a group is under-staffed by its
@@ -766,7 +774,7 @@ func (a *crossValidationFleetAdvisory) log() {
 func crossValidationShortfall(resolver *CrossValidationPolicyResolver, chainID, apiInterface string, groupSizes map[string]int) (requiredProviders, requiredGroups int) {
 	for _, shape := range resolver.headerlessShapes(chainID, apiInterface) {
 		params := shape.params
-		gapsByGroup, gapBackups := resolver.methodGapCounts(shape.method)
+		gapsByGroup, gapBackups := resolver.methodGapCounts(shape.method, "", nil)
 		methodGroups := make(map[string]int, len(groupSizes))
 		providers := 0
 		for label, size := range groupSizes {
@@ -788,6 +796,83 @@ func crossValidationShortfall(resolver *CrossValidationPolicyResolver, chainID, 
 		}
 	}
 	return requiredProviders, requiredGroups
+}
+
+// crossValidationRouteShortfall is one enabled policy that the providers able to take its method on one
+// add-on or extension cannot meet, as the request-time guard counts them: its primaries by group, and
+// for max-participants: all its backups, serving the route with a url for the method.
+type crossValidationRouteShortfall struct {
+	method                       string
+	collection                   routersession.ServedCollection
+	requiredProviders, available int // the policy's max-participants and the candidates, when they fall short
+	requiredGroups, groups       int // the policy's min-groups and the candidate groups, when they fall short
+}
+
+// crossValidationRouteShortfalls predicts what the request-time guard (validateCrossValidationCapacity)
+// does with a request that sends no cross-validation headers, for each enabled policy's method on each
+// add-on and extension in collections: the routes crossValidationShortfall, which judges the base
+// collection, does not count. A policy's max-participants: primary or all is resolved for the route
+// (ResolveForRequest), and candidates is the guard's own count for it, so the two count the same
+// providers. A route no primary with a url for the method serves is reported too: its requests are
+// refused.
+func crossValidationRouteShortfalls(resolver *CrossValidationPolicyResolver, chainID, apiInterface string, collections []routersession.ServedCollection, candidates func(method, addon string, extensions []string) (groupCounts map[string]int, backups int)) []crossValidationRouteShortfall {
+	var shortfalls []crossValidationRouteShortfall
+	for _, shape := range resolver.headerlessShapes(chainID, apiInterface) {
+		for _, collection := range collections {
+			params, applies := resolver.ResolveForRequest(chainID, apiInterface, shape.method, collection.Addon, collection.Extensions, common.CrossValidationParams{}, false)
+			if !applies {
+				continue
+			}
+			groupCounts, backups := candidates(shape.method, collection.Addon, collection.Extensions)
+			available := 0
+			for _, n := range groupCounts {
+				available += n
+			}
+			if params.IncludeBackups {
+				available += backups
+			}
+			shortfall := crossValidationRouteShortfall{method: shape.method, collection: collection}
+			if params.MaxParticipants > available {
+				shortfall.requiredProviders, shortfall.available = params.MaxParticipants, available
+			}
+			if qualifying, reason := crossValidationGroupShortfall(groupCounts, &params); reason != "" {
+				shortfall.requiredGroups, shortfall.groups = params.MinGroups, qualifying
+			}
+			if shortfall.requiredProviders > 0 || shortfall.requiredGroups > 0 {
+				shortfalls = append(shortfalls, shortfall)
+			}
+		}
+	}
+	sort.Slice(shortfalls, func(i, j int) bool {
+		a, b := shortfalls[i], shortfalls[j]
+		if a.method != b.method {
+			return a.method < b.method
+		}
+		if a.collection.Addon != b.collection.Addon {
+			return a.collection.Addon < b.collection.Addon
+		}
+		return strings.Join(a.collection.Extensions, ",") < strings.Join(b.collection.Extensions, ",")
+	})
+	return shortfalls
+}
+
+// log writes the ATTENTION line for one route the providers serving it cannot meet.
+func (s crossValidationRouteShortfall) log(chainID, apiInterface string) {
+	attrs := []utils.Attribute{
+		utils.LogAttr("chainID", chainID),
+		utils.LogAttr("apiInterface", apiInterface),
+		utils.LogAttr("method", s.method),
+		utils.LogAttr("addon", s.collection.Addon),
+		utils.LogAttr("extensions", s.collection.Extensions),
+	}
+	if s.requiredProviders > 0 {
+		attrs = append(attrs, utils.LogAttr("requiredProviders", s.requiredProviders), utils.LogAttr("candidateEndpoints", s.available))
+	}
+	if s.requiredGroups > 0 {
+		attrs = append(attrs, utils.LogAttr("requiredGroups", s.requiredGroups), utils.LogAttr("candidateProviderGroups", s.groups))
+	}
+	utils.FormatWarning("ATTENTION: the verified primaries that can take a cross-validation policy's method on this add-on or extension cannot meet the policy — such requests are refused", nil,
+		append(attrs, utils.LogAttr("hint", "only the primaries serving the add-on or extension with a url for the method count (node url addons and methods lists): lower the policy, or give more primaries such a url"))...)
 }
 
 // staticProviderGroupAssignments maps configured providers onto their cross-validation groups (label ->
@@ -996,6 +1081,7 @@ func (rpcss *RPCSmartRouterServer) validateCrossValidationCapacity(ctx context.C
 			routersession.PairingListEmptyError,
 			utils.LogAttr("maxParticipants", params.MaxParticipants),
 			utils.LogAttr("candidateEndpoints", candidateProviders),
+			utils.LogAttr("method", method),
 			utils.LogAttr("addon", addon),
 			utils.LogAttr("extensions", extensions),
 			utils.LogAttr("GUID", ctx))
@@ -1005,6 +1091,7 @@ func (rpcss *RPCSmartRouterServer) validateCrossValidationCapacity(ctx context.C
 			routersession.PairingListEmptyError,
 			utils.LogAttr("minGroups", params.MinGroups),
 			utils.LogAttr("candidateProviderGroups", candidateGroups),
+			utils.LogAttr("method", method),
 			utils.LogAttr("addon", addon),
 			utils.LogAttr("extensions", extensions),
 			utils.LogAttr("GUID", ctx))
@@ -1024,6 +1111,7 @@ func (rpcss *RPCSmartRouterServer) validateCrossValidationCapacity(ctx context.C
 				utils.LogAttr("minGroups", params.MinGroups),
 				utils.LogAttr("agreementThreshold", params.AgreementThreshold),
 				utils.LogAttr("needed", needed),
+				utils.LogAttr("method", method),
 				utils.LogAttr("GUID", ctx))
 		}
 		groupCounts := rpcss.sessionManager.GroupCountsForRequest(addon, extensions, method, ctx)
@@ -1035,6 +1123,7 @@ func (rpcss *RPCSmartRouterServer) validateCrossValidationCapacity(ctx context.C
 				utils.LogAttr("agreementThreshold", params.AgreementThreshold),
 				utils.LogAttr("groupsWithEnoughProviders", adequateGroups),
 				utils.LogAttr("candidateGroupCounts", groupCounts),
+				utils.LogAttr("method", method),
 				utils.LogAttr("addon", addon),
 				utils.LogAttr("extensions", extensions),
 				utils.LogAttr("GUID", ctx))
