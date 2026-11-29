@@ -158,6 +158,11 @@ func TestRedactSecrets_AQuotedQueryValueDoesNotEndTheURL(t *testing.T) {
 			`dial rpc.example.com/[redacted] failed`,
 		},
 		{
+			"scheme-less, a query and no path",
+			`dial rpc.example.com:26657?path="/store/acc/key"&apikey=KEY123SECRET failed`,
+			`dial rpc.example.com:26657/[redacted] failed`,
+		},
+		{
 			"in a log attribute list",
 			`{url:https://rpc.example.com/abci_query?path="/store/acc/key"&apikey=KEY123SECRET,method:abci_query}`,
 			`{url:https://rpc.example.com/[redacted],method:abci_query}`,
