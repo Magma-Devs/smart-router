@@ -114,7 +114,7 @@ func TestRedactStatusDetails_MasksTheDetailsADetailWraps(t *testing.T) {
 	var gotInner errdetails.ErrorInfo
 	require.NoError(t, outer.GetDetails()[0].UnmarshalTo(&gotInner))
 	require.Equal(t, "UPSTREAM", gotInner.GetReason())
-	require.Equal(t, map[string]string{"url": "https://node.example" + utils.RedactedURLMark}, gotInner.GetMetadata())
+	require.Equal(t, map[string]string{"url": "https://node.example/v2/" + utils.RedactedMark}, gotInner.GetMetadata())
 	require.True(t, proto.Equal(clean, outer.GetDetails()[1]), "a wrapped detail with nothing to mask is kept as sent")
 }
 
@@ -133,7 +133,7 @@ func TestRedactStatusDetails_ReadsThroughADetailOfTypeAny(t *testing.T) {
 	require.Equal(t, "type.googleapis.com/google.rpc.DebugInfo", carried.GetTypeUrl())
 	var debug errdetails.DebugInfo
 	require.NoError(t, carried.UnmarshalTo(&debug))
-	require.Equal(t, "GET https://node.example"+utils.RedactedURLMark, debug.GetDetail())
+	require.Equal(t, "GET https://node.example/v2/"+utils.RedactedMark, debug.GetDetail())
 	require.Same(t, clean, got[1])
 }
 
@@ -203,6 +203,25 @@ func TestRedactStatusDetails_UnknownTypeKeptOnlyWithoutASecret(t *testing.T) {
 
 	require.Len(t, got, 1)
 	require.Same(t, clean, got[0])
+}
+
+// Text that only reads like a url is not a credential: a gRPC method name in a detail and the type
+// url inside a vendor detail that wraps a standard one come back as sent (MAG-5129). utils.RedactSecrets
+// cut the first to ".../[redacted]" and left the second off, since its bytes read as a url.
+func TestRedactStatusDetails_KeepsMethodNamesAndTypeURLs(t *testing.T) {
+	withMethod := mustAny(t, &errdetails.ErrorInfo{Reason: "ABOVE_LATEST_AVAILABLE", Domain: "sui.io", Metadata: map[string]string{"method": "sui.rpc.v2.LedgerService/GetCheckpoint"}})
+	wrapped := mustAny(t, &errdetails.ErrorInfo{Reason: "UPSTREAM"})
+	wrappedBytes, err := proto.Marshal(wrapped)
+	require.NoError(t, err)
+	vendor := &anypb.Any{TypeUrl: "type.googleapis.com/vendor.v1.Wrapped", Value: protowire.AppendBytes(protowire.AppendTag(nil, 1, protowire.BytesType), wrappedBytes)}
+	help := mustAny(t, &errdetails.Help{Links: []*errdetails.Help_Link{{Description: "errors", Url: "https://docs.sui.io/guides/errors#above-latest"}}})
+
+	got := redactStatusDetails([]*anypb.Any{withMethod, vendor, help})
+
+	require.Len(t, got, 3, "every detail is kept")
+	require.Same(t, withMethod, got[0], "a method name is not a credential")
+	require.Same(t, vendor, got[1], "nor is a type url in a detail of a type the router does not know")
+	require.Same(t, help, got[2], "nor a help link with none in it")
 }
 
 // A details-bearing reply survives the JSON it crosses the relay in, and the listener rebuilds

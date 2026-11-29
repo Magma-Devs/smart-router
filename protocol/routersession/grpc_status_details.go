@@ -36,6 +36,17 @@ func (r *GRPCNodeErrorResponse) Status() *status.Status {
 	return status.FromProto(withDetails)
 }
 
+// ClientStatus is the status a client gets for st, a node's status the router passes on: st's code,
+// its message with the router's secrets withheld (utils.RedactSecrets), and its details with their
+// credentials withheld (redactStatusDetails), as a unary node error's are (MAG-5129). The streaming
+// path ends a client's stream with it when the node refuses the request.
+func ClientStatus(st *status.Status) *status.Status {
+	passed := st.Proto()
+	passed.Message = utils.RedactSecrets(passed.GetMessage())
+	passed.Details = redactStatusDetails(passed.GetDetails())
+	return status.FromProto(passed)
+}
+
 // marshalStatusDetails serializes details as a google.rpc.Status holding only them, the shape
 // GRPCNodeErrorResponse.ErrorDetails carries. nil when there are none.
 func marshalStatusDetails(details []*anypb.Any) []byte {
@@ -49,15 +60,18 @@ func marshalStatusDetails(details []*anypb.Any) []byte {
 	return encoded
 }
 
-// redactStatusDetails withholds the router's secrets in the details a node attached to its
-// status, as the status message has them withheld (utils.RedactSecrets): a node that repeats the
-// url it was called on, or the key, must not hand the operator's key to the caller (MAG-4863).
+// redactStatusDetails withholds the credentials in the details a node attached to its status: a node
+// that repeats the url it was called on, or the key, must not hand the operator's key to the caller
+// (MAG-4863). It removes credentials only (utils.RedactCredentials: the configured secrets, a url's
+// userinfo, and a url part that looks like a key) and changes nothing else, so a gRPC method name or
+// a type url in a detail reaches the caller as the node wrote it, which utils.RedactSecrets, the
+// message's masking, would cut as if it were a url (MAG-5129).
 //
 // A detail of a type the router knows has every string in it masked in place (redactMessage), and
 // is encoded again only when one changed. What cannot be read as text — bytes, a field the
 // router's copy of the type does not know, a detail of a type it does not know at all — is kept as
 // sent when masking its bytes as text changes nothing, and the detail is left off otherwise. A
-// detail that holds no secret comes back byte for byte.
+// detail that holds no credential comes back byte for byte.
 func redactStatusDetails(details []*anypb.Any) []*anypb.Any {
 	if len(details) == 0 {
 		return nil
@@ -161,7 +175,7 @@ func redactMap(field protoreflect.FieldDescriptor, entries protoreflect.Map, any
 		}
 		key := e.key
 		if field.MapKey().Kind() == protoreflect.StringKind {
-			if text := utils.RedactSecrets(key.String()); text != key.String() {
+			if text := utils.RedactCredentials(key.String()); text != key.String() {
 				entries.Clear(key)
 				key = protoreflect.ValueOfString(text).MapKey()
 				entryChanged = true
@@ -175,13 +189,13 @@ func redactMap(field protoreflect.FieldDescriptor, entries protoreflect.Map, any
 	return changed, true
 }
 
-// redactValue masks one value of field: a string through utils.RedactSecrets, a message in place
+// redactValue masks one value of field: a string through utils.RedactCredentials, a message in place
 // (redactMessage, so masked is the value itself). changed reports a change, and keep false a secret
 // that cannot be masked in place: bytes are not text, so bytes that hold one leave the detail off.
 func redactValue(field protoreflect.FieldDescriptor, value protoreflect.Value, anyDepth int) (masked protoreflect.Value, changed, keep bool) {
 	switch field.Kind() {
 	case protoreflect.StringKind:
-		if text := utils.RedactSecrets(value.String()); text != value.String() {
+		if text := utils.RedactCredentials(value.String()); text != value.String() {
 			return protoreflect.ValueOfString(text), true, true
 		}
 	case protoreflect.BytesKind:
@@ -220,10 +234,12 @@ func redactNestedAny(m protoreflect.Message, anyDepth int) (changed, keep bool) 
 	return true, true
 }
 
-// bytesHoldNoSecret reports whether masking b as text (utils.RedactSecretsBytes) would leave it as
-// it is. Bytes cannot be masked in place, since the text in them cannot be told from the rest.
+// bytesHoldNoSecret reports whether masking b as text (utils.RedactCredentialsBytes) would leave it
+// as it is. Bytes cannot be masked in place, since the text in them cannot be told from the rest. A
+// type url inside them ("type.googleapis.com/google.rpc.ErrorInfo", as a vendor detail wrapping a
+// standard one carries) is not a credential, and keeps the detail.
 func bytesHoldNoSecret(b []byte) bool {
-	return bytes.Equal(utils.RedactSecretsBytes(b), b)
+	return bytes.Equal(utils.RedactCredentialsBytes(b), b)
 }
 
 var anyFullName = (&anypb.Any{}).ProtoReflect().Descriptor().FullName()

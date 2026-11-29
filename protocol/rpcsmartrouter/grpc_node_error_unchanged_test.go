@@ -13,12 +13,15 @@ import (
 	"github.com/magma-Devs/smart-router/utils"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
+	spb "google.golang.org/genproto/googleapis/rpc/status"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/protoadapt"
+	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/emptypb"
 )
 
@@ -185,6 +188,31 @@ func TestGRPCNodeErrorMasksTheKeyInMessageAndDetails(t *testing.T) {
 	require.True(t, ok, "detail 1 is %T", details[1])
 	require.Equal(t, "auth", badRequest.GetFieldViolations()[0].GetField())
 	require.Equal(t, "unknown key "+utils.RedactedMark, badRequest.GetFieldViolations()[0].GetDescription())
+}
+
+// Details that hold no credential reach the client exactly as the node sent them (ticket test 10,
+// "nothing else changes"): a gRPC method name in an ErrorInfo, a help link, and a vendor detail of a
+// type the router does not know that wraps a standard one, whose bytes hold a type url. The
+// masking cut the first two as urls and left the third off (MAG-5129).
+func TestGRPCNodeErrorKeepsDetailsThatHoldNoCredential(t *testing.T) {
+	wrapped, err := anypb.New(&errdetails.ErrorInfo{Reason: "UPSTREAM", Domain: "vendor.example"})
+	require.NoError(t, err)
+	wrappedBytes, err := proto.Marshal(wrapped)
+	require.NoError(t, err)
+	info, err := anypb.New(&errdetails.ErrorInfo{Reason: "ABOVE_LATEST_AVAILABLE", Domain: "sui.io",
+		Metadata: map[string]string{"method": "sui.rpc.v2.LedgerService/GetCheckpoint", "latest_checkpoint": "123"}})
+	require.NoError(t, err)
+	help, err := anypb.New(&errdetails.Help{Links: []*errdetails.Help_Link{{Description: "errors", Url: "https://docs.sui.io/guides/errors#above-latest"}}})
+	require.NoError(t, err)
+	vendor := &anypb.Any{TypeUrl: "type.googleapis.com/vendor.v1.Wrapped", Value: protowire.AppendBytes(protowire.AppendTag(nil, 1, protowire.BytesType), wrappedBytes)}
+	answer := status.FromProto(&spb.Status{Code: int32(codes.OutOfRange), Message: "checkpoint 200 is above the latest, 123", Details: []*anypb.Any{info, help, vendor}})
+
+	_, _, callErr := callRouterOverGRPC(t, startAnsweringGRPCNode(t, answer, nil, nil))
+
+	got := status.Convert(callErr)
+	require.Equal(t, codes.OutOfRange, got.Code())
+	require.Equal(t, answer.Message(), got.Message())
+	requireSameDetails(t, answer, got)
 }
 
 // On a success the node's headers come back as headers and its trailers as trailers, each block
