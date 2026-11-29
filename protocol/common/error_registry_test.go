@@ -817,12 +817,23 @@ func TestDetectConnectionError_NeverProducesUnknown(t *testing.T) {
 	}
 }
 
-func TestDetectConnectionError_GOAWAYEnhanceYourCalmNotCaught(t *testing.T) {
-	// gRPC reads an ENHANCE_YOUR_CALM GOAWAY as a rate limit — DetectConnectionError must NOT catch
-	// it, so the gRPC table's rate-limit texts (GRPCRateLimitTexts) can.
-	err := fmt.Errorf(`http2: server sent GOAWAY and closed the connection; ErrCode=ENHANCE_YOUR_CALM, debug=""`)
-	connErr := DetectConnectionError(err)
-	assert.Nil(t, connErr, "ENHANCE_YOUR_CALM GOAWAY should not be caught by DetectConnectionError")
+// Go's HTTP/2 stack telling us to slow down, a GOAWAY or a RST_STREAM with ENHANCE_YOUR_CALM, is a
+// rate limit on every interface: held off and not scored, as gRPC reads it (MAG-5487). A node's reply
+// that says the words is no such signal: the reply proves the connection worked.
+func TestDetectConnectionError_EnhanceYourCalmIsARateLimit(t *testing.T) {
+	for _, message := range []string{
+		`http2: server sent GOAWAY and closed the connection; LastStreamID=7, ErrCode=ENHANCE_YOUR_CALM, debug=""`,
+		`Post "https://base.example.com/": stream error: stream ID 3; ENHANCE_YOUR_CALM; received from peer`,
+	} {
+		connErr := DetectConnectionError(errors.New(message))
+		assert.Same(t, RouterErrorNodeRateLimited, connErr, message)
+		assert.True(t, connErr.IsRateLimited(), "held off, not scored: %s", message)
+		assert.NotSame(t, RouterErrorNodeRateLimited, DetectConnectionErrorInReplyText(message), "a node's reply is never our rate limit: %s", message)
+		assert.Same(t, RouterErrorNodeRateLimited, ClassifyError(connErr, ChainFamilyEVM, TransportJsonRPC, 0, message), "JSON-RPC: %s", message)
+		assert.Same(t, RouterErrorNodeRateLimited, ClassifyError(DetectConnectionError(errors.New(message)), ChainFamilyCosmosSDK, TransportREST, 0, message), "REST: %s", message)
+	}
+	assert.Same(t, RouterErrorConnectionReset, DetectConnectionError(errors.New(`http2: server sent GOAWAY and closed the connection; ErrCode=NO_ERROR, debug=""`)),
+		"any other GOAWAY is still a reset")
 }
 
 // TestDetectConnectionError_StringFallbackTable exercises every row in
@@ -844,8 +855,9 @@ func TestDetectConnectionError_StringFallbackTable(t *testing.T) {
 		{"remote grpc canceled", "rpc error: code = Canceled desc = context canceled", nil},
 		// Row 3: HTTP/2 GOAWAY → connection reset
 		{"goaway protocol_error", `http2: server sent goaway and closed the connection; errcode=protocol_error`, RouterErrorConnectionReset},
-		// Row 3 carve-out: ENHANCE_YOUR_CALM → falls through (gRPC reads it as a rate limit)
-		{"goaway enhance_your_calm", `http2: server sent goaway; errcode=enhance_your_calm`, nil},
+		// ENHANCE_YOUR_CALM, on a GOAWAY or a RST_STREAM, is read ahead of both as a rate limit
+		{"goaway enhance_your_calm", `http2: server sent goaway; errcode=enhance_your_calm`, RouterErrorNodeRateLimited},
+		{"rst_stream enhance_your_calm", "stream error: stream id 3; enhance_your_calm; received from peer", RouterErrorNodeRateLimited},
 		// Row 4: HTTP/2 RST_STREAM
 		{"stream error", "stream error: stream id 77; internal_error; received from peer", RouterErrorConnectionReset},
 		// Row 5: connection refused (envoy wrap)

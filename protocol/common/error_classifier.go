@@ -329,6 +329,19 @@ func xrplMessageStartsWith(alternatives ...string) ErrorMatcher {
 	return MessageRegex(`^(?:HTTP \d+: )?(?:` + strings.Join(alternatives, "|") + `)\b`)
 }
 
+// familyScopedMatcher is a generic row read only on the chains of some families: one node
+// software's wording, kept in the generic table so it keeps its place in the match order.
+// ClassifyError skips it on a chain of any other family.
+type familyScopedMatcher struct {
+	ErrorMatcher
+	families []ChainFamily
+}
+
+// onlyOn scopes a generic row to the chains of families.
+func onlyOn(m ErrorMatcher, families ...ChainFamily) ErrorMatcher {
+	return familyScopedMatcher{ErrorMatcher: m, families: families}
+}
+
 // ---------------------------------------------------------------------------
 // A node's refusal of a broadcast transaction, inside an ordinary reply (MAG-5323, MAG-5451)
 // ---------------------------------------------------------------------------
@@ -581,9 +594,15 @@ var genericErrorMappings = map[TransportType][]errorMapping{
 		// A 429 a gateway mirrors into the error body — of a 200, or of a reply on an open
 		// WebSocket connection, where no HTTP status reaches the transport layer. JSON-RPC's
 		// standard codes are negative and no chain this router serves defines 429, so the code
-		// is that mirror; "Too Many Requests" is its reason phrase (MAG-4165).
+		// is that mirror (MAG-4165). Its reason phrase alone, "too many requests", is wording and
+		// decides nothing (MAG-5487).
 		{CodeEquals(429), RouterErrorNodeRateLimited},
-		{MessageContains("too many requests"), RouterErrorNodeRateLimited},
+		// proxyd, the gateway in front of many public OP-stack and Base endpoints, refuses a caller
+		// over its limit with -32016 "over rate limit" or -32017 "sender is over rate limit" inside
+		// an HTTP 200, also as a batch element or a WebSocket message, where no code reaches the
+		// classifier. Its own sentence, anchored at the start and read on EVM chains only, since
+		// Solana owns -32016 (MAG-5487).
+		{onlyOn(MessageRegex(`^(?:HTTP \d+: )?(?:sender is )?over rate limit\b`), ChainFamilyEVM), RouterErrorNodeRateLimited},
 
 		// Chain transaction errors — matchers cover Geth, Erigon, and Nethermind variants
 		{MessageContains("nonce too low"), RouterErrorChainNonceTooLow},
@@ -1152,7 +1171,14 @@ func ClassifyError(connectionError *RouterError, chainFamily ChainFamily, transp
 	// Step 2: Fall back to generic semantic mappings (Tier 1), scoped by transport
 	if transportMappings, ok := genericErrorMappings[transport]; ok {
 		for _, mapping := range transportMappings {
-			if matchMapping(mapping.Matcher, errorCode, errorMessage, loweredMessage) {
+			matcher := mapping.Matcher
+			if scoped, ok := matcher.(familyScopedMatcher); ok {
+				if !slices.Contains(scoped.families, chainFamily) {
+					continue
+				}
+				matcher = scoped.ErrorMatcher
+			}
+			if matchMapping(matcher, errorCode, errorMessage, loweredMessage) {
 				return mapping.RouterError
 			}
 		}
@@ -1397,9 +1423,12 @@ var stringConnectionFallbacks = []stringConnectionFallback{
 		mustNotContain: []string{"rpc error"},
 		result:         RouterErrorContextCanceled,
 	},
-	// HTTP/2 GOAWAY closes the whole connection. Exclude ENHANCE_YOUR_CALM —
-	// gRPC reads it as a rate limit (GRPCRateLimitTexts). The JSON-RPC and REST
-	// tables have no row for it, so there it is an unclassified failure (MAG-5487).
+	// HTTP/2 GOAWAY or RST_STREAM with ENHANCE_YOUR_CALM is the server telling us to slow down: a
+	// rate refusal on every interface, held off and not scored, as gRPC reads it
+	// (GRPCRateLimitTexts). Go's HTTP/2 stack words it, so no node reply reaches this row
+	// (transportOnly). Ahead of the GOAWAY and "stream error" rows, which read a reset (MAG-5487).
+	{mustContain: []string{"enhance_your_calm"}, result: RouterErrorNodeRateLimited, transportOnly: true},
+	// HTTP/2 GOAWAY closes the whole connection. ENHANCE_YOUR_CALM is read above.
 	{
 		mustContain:    []string{"goaway"},
 		mustNotContain: []string{"enhance_your_calm"},

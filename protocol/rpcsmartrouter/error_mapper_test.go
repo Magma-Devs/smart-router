@@ -123,10 +123,11 @@ func TestClassifyDirectRPCError_InternalVsExternal(t *testing.T) {
 }
 
 func TestClassifyError_MatchOrdering(t *testing.T) {
-	// No row reads "rate limit" (MAG-5487); the 429 in the text is the status row's
-	err := "rate limit 429"
-	result := common.ClassifyError(nil, common.ChainFamilyEVM, common.TransportJsonRPC, 0, err)
-	assert.Equal(t, common.RouterErrorNodeRateLimited, result)
+	// No row reads "rate limit" (MAG-5487), and the status rows read a status only where the router
+	// wrote it, "HTTP 429: …" (MAG-5490): a 429 inside the node's own text is wording.
+	assert.Equal(t, common.RouterErrorNodeRateLimited, common.ClassifyError(nil, common.ChainFamilyEVM, common.TransportJsonRPC, 0, "HTTP 429: rate limit"))
+	assert.Equal(t, common.RouterErrorUnknown, common.ClassifyError(nil, common.ChainFamilyEVM, common.TransportJsonRPC, 0, "rate limit 429"))
+	assert.Equal(t, common.RouterErrorUnknown, common.ClassifyError(nil, common.ChainFamilyEVM, common.TransportJsonRPC, 0, "rate limit exceeded"))
 }
 
 func TestClassifyDirectRPCError_MethodNotFoundAndNotSupported(t *testing.T) {

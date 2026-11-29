@@ -197,11 +197,12 @@ func TestClassifyDirectRPCError_A5xxTheBodyDoesNotExplainIsJudgedByItsStatus(t *
 }
 
 // A body whose verdict still fails over is carried as is: a 503 around a rate limit is a rate
-// limit for retry as well as for health.
+// limit for retry as well as for health. The rate limit is the 429 code a gateway mirrors into the
+// body; the reason phrase alone is no row of its own (MAG-5487).
 func TestClassifyDirectRPCError_A5xxWithARetryableBodyKeepsTheBodysVerdict(t *testing.T) {
 	httpErr := &routersession.HTTPStatusError{
 		StatusCode: 503,
-		Body:       []byte(`{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"too many requests"}}`),
+		Body:       []byte(`{"jsonrpc":"2.0","id":1,"error":{"code":429,"message":"Too Many Requests"}}`),
 	}
 
 	classified, wrapped := classifyDirectRPCError(httpErr, common.ChainFamilyUnknown, common.TransportJsonRPC)

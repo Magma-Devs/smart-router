@@ -18,8 +18,6 @@ func TestJSONRPC_RateLimitBodyIsRateLimited(t *testing.T) {
 	}{
 		{"mirrored HTTP code with its reason phrase", 429, "Too Many Requests"},
 		{"mirrored HTTP code with a vendor message", 429, "Your app has exceeded its capacity"},
-		{"reason phrase under a generic server code", -32000, "Too many requests, please slow down"},
-		{"reason phrase, mixed case, no code", 0, "TOO MANY REQUESTS"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -49,7 +47,9 @@ func TestJSONRPC_RateLimitBodyRowsStayNarrow(t *testing.T) {
 // sent again (MAG-5487). Under -32000 the error is the -32000 row's; with no code it is unknown.
 func TestJSONRPC_RateLimitWordingIsNoRateLimit(t *testing.T) {
 	families := []ChainFamily{ChainFamilyEVM, ChainFamilySolana, ChainFamilyBitcoin, ChainFamilyUnknown}
-	messages := []string{"rate limit exceeded", "Rate limit reached for requests", "enhance_your_calm"}
+	// The 429 reason phrase alone is wording too: only a 429 the router wrote, or the 429 code a
+	// gateway mirrors into the body, decides a rate limit.
+	messages := []string{"rate limit exceeded", "Rate limit reached for requests", "enhance_your_calm", "Too many requests, please slow down", "TOO MANY REQUESTS"}
 	want := map[int]*RouterError{-32000: RouterErrorNodeServerError, 0: RouterErrorUnknown}
 	for _, family := range families {
 		for code, verdict := range want {
@@ -66,4 +66,31 @@ func TestJSONRPC_RateLimitWordingIsNoRateLimit(t *testing.T) {
 func TestJSONRPC_RateLimitStillDecidedByChainRowAndStatus(t *testing.T) {
 	require.Same(t, RouterErrorNodeRateLimited, ClassifyError(nil, ChainFamilyXRP, TransportJsonRPC, 0, "tooBusy"))
 	require.Same(t, RouterErrorNodeRateLimited, ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, 0, "HTTP 429: rate limit exceeded"))
+}
+
+// proxyd, in front of many public OP-stack and Base endpoints, refuses a caller over its limit with
+// -32016 "over rate limit" or -32017 "sender is over rate limit" inside an HTTP 200, also as a batch
+// element or a WebSocket message, which carry no code. On EVM chains its sentence, at the start, is a
+// rate limit: held off and not scored. Elsewhere it decides nothing (Solana owns -32016), and the
+// words inside another sentence are not proxyd's (MAG-5487).
+func TestJSONRPC_ProxydOverRateLimitIsAnEVMRateLimit(t *testing.T) {
+	for _, tc := range []struct {
+		code    int
+		message string
+	}{
+		{-32016, "over rate limit"},
+		{-32017, "sender is over rate limit"},
+		{0, "over rate limit"},
+		{0, "sender is over rate limit"},
+		{0, "HTTP 200: over rate limit"},
+	} {
+		got := ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, tc.code, tc.message)
+		require.Same(t, RouterErrorNodeRateLimited, got, "EVM, code %d, %q", tc.code, tc.message)
+		require.True(t, got.IsRateLimited())
+		require.NotSame(t, RouterErrorNodeRateLimited, ClassifyError(nil, ChainFamilySolana, TransportJsonRPC, tc.code, tc.message), "Solana, code %d, %q", tc.code, tc.message)
+		require.NotSame(t, RouterErrorNodeRateLimited, ClassifyError(nil, ChainFamilyUnknown, TransportJsonRPC, tc.code, tc.message), "no family, code %d, %q", tc.code, tc.message)
+	}
+	for _, message := range []string{"the sender is over rate limit", "user over rate limit"} {
+		require.NotSame(t, RouterErrorNodeRateLimited, ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, 0, message), "EVM, %q is not proxyd's sentence", message)
+	}
 }
