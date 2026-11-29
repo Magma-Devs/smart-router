@@ -32,6 +32,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
+	reflectionv1 "google.golang.org/grpc/reflection/grpc_reflection_v1"
 	"google.golang.org/grpc/status"
 	protov2 "google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
@@ -1286,25 +1287,26 @@ func (g *GRPCDirectRPCConnection) SendRequest(
 			utils.LogAttr("method", methodPath)), g.nodeUrl.Url)
 	}
 
-	// Create dynamic message factory
-	msgFactory := dynamic.NewMessageFactoryWithDefaults()
-
-	// Create input message
-	inputMsg := msgFactory.NewMessage(methodDescriptor.GetInputType())
+	// dynamic.NewMessage, not the message factory, as the stream path does: the factory hands back
+	// the linked Go type for a message the router links (google.protobuf.Any among them), and the
+	// JSON parser then reads that message's Anys with the descriptor source alone. A dynamic message
+	// reads every Any the same way, whatever the method's input type, so a conversion's failure
+	// reads the same for every method (parseInputMessage).
+	inputMsg := dynamic.NewMessage(methodDescriptor.GetInputType())
 
 	// Parse input data (JSON or binary proto)
 	if len(data) > 0 {
 		if err := g.parseInputMessage(ctx, data, inputMsg, conn); err != nil {
 			// The conversion can ask the node too, for a type a google.protobuf.Any in the body
-			// names, and the parser of a well-known type passes that lookup's error on as it came:
-			// a dial that was refused names the node. The line logged here names it; the error,
-			// which relay_end records, does not.
+			// names. The line logged here names the node; the error, which relay_end records,
+			// does not.
 			return nil, common.WithoutNodeAddress(utils.FormatError("failed to parse input message", err,
 				utils.LogAttr("method", methodPath)), g.nodeUrl.Url)
 		}
 	}
 
 	// Create output message
+	msgFactory := dynamic.NewMessageFactoryWithDefaults()
 	outputMsg := msgFactory.NewMessage(methodDescriptor.GetOutputType())
 
 	// Invoke gRPC method - capture response headers/metadata, and the trailer a failed call's
@@ -2179,17 +2181,23 @@ func conversionContextErr(ctx context.Context) error {
 // FindSymbol, and the library reports a failure there only as an unknown type. Every failure is
 // kept except the node's answer that it does not describe the symbol at all (NotFound for the symbol
 // itself): a throttled, unavailable or broken reflection service, one the node does not serve, a
-// reply that does not parse, and a file the node serves without a file it imports. A name that is
-// not a protobuf full name is not kept either: no node describes it, so the failure is the request's
-// whatever the node answered.
+// reply that does not parse, and a file the node serves without a file it imports. A name no node
+// can describe (nodeMayDescribe) is answered here, without asking the node.
 type reflectionLookups struct {
 	grpcurl.DescriptorSource
 	failed map[string]error
 }
 
+// errNoNodeDescribesTypeName is reflectionLookups' answer, given without asking the node, for a type
+// name no node can describe (nodeMayDescribe).
+var errNoNodeDescribesTypeName = errors.New("no node describes a type by this name")
+
 func (r *reflectionLookups) FindSymbol(fullyQualifiedName string) (desc.Descriptor, error) {
+	if !nodeMayDescribe(fullyQualifiedName) {
+		return nil, errNoNodeDescribesTypeName
+	}
 	descriptor, err := r.DescriptorSource.FindSymbol(fullyQualifiedName)
-	if err != nil && protoreflect.FullName(fullyQualifiedName).IsValid() && !nodeDoesNotDescribe(err, fullyQualifiedName) {
+	if err != nil && !nodeDoesNotDescribe(err, fullyQualifiedName) {
 		if r.failed == nil {
 			r.failed = map[string]error{}
 		}
@@ -2198,16 +2206,32 @@ func (r *reflectionLookups) FindSymbol(fullyQualifiedName string) (desc.Descript
 	return descriptor, err
 }
 
-// failedLookupBehind returns the failed lookup the conversion's error came from, or nil. The parser
-// reports a type it could not resolve with its own sentence, `unknown message type "<name>"`: the
-// whole error, or the error after one nestedAnyPrefix for each Any the type sits in. The sentence is
-// compared whole. A value in the body reaches the parser's error only inside another sentence ("bad
-// input: …"), so a part of the text proves nothing. A lookup that failed while the parser found the
-// type elsewhere (a well-known type) did not cause the failure, which is then the request's.
+// defaultGRPCServerMaxReceiveMessageSize is the largest message a gRPC server accepts unless it is
+// configured otherwise: 4 MiB in grpc-go (defaultServerMaxReceiveMessageSize in its server.go), and
+// the same in grpc-java and tonic. A node with the default refuses a larger request with
+// RESOURCE_EXHAUSTED.
+const defaultGRPCServerMaxReceiveMessageSize = 4 * 1024 * 1024
+
+// nodeMayDescribe reports whether asking a node's reflection about a type by this name can tell
+// anything: the name is a protobuf full name, and the reflection request that asks for it fits the
+// message size a gRPC server accepts by default. No node describes another name, and a node with the
+// default refuses a larger request whatever it describes, which would read as its failed lookup.
+func nodeMayDescribe(name string) bool {
+	request := &reflectionv1.ServerReflectionRequest{
+		MessageRequest: &reflectionv1.ServerReflectionRequest_FileContainingSymbol{FileContainingSymbol: name},
+	}
+	return protov2.Size(request) <= defaultGRPCServerMaxReceiveMessageSize && protoreflect.FullName(name).IsValid()
+}
+
+// failedLookupBehind returns the failed lookup the conversion's error came from, or nil: the error
+// wraps the lookup's own error, or it is the parser's report that it could not resolve the looked-up
+// type, `unknown message type "<name>"`, compared whole after one nestedAnyPrefix for each Any the
+// type sits in. A lookup that failed while the parser found the type elsewhere (a well-known type)
+// did not cause the failure, which is then the request's.
 func (r *reflectionLookups) failedLookupBehind(conversionErr error) error {
-	sentence := withoutNestedAnyPrefixes(conversionErr.Error())
+	report := withoutNestedAnyPrefixes(conversionErr.Error())
 	for name, lookupErr := range r.failed {
-		if errors.Is(conversionErr, lookupErr) || sentence == fmt.Sprintf("unknown message type %q", name) {
+		if errors.Is(conversionErr, lookupErr) || report == fmt.Sprintf("unknown message type %q", name) {
 			return lookupErr
 		}
 	}
@@ -2234,8 +2258,8 @@ func withoutNestedAnyPrefixes(text string) string {
 // nodeDoesNotDescribe reports whether err is the node's reflection answering that it does not describe
 // symbol: NotFound for the symbol itself. grpcreflect reports a file the symbol's file imports and the
 // node could not give as the same error type with that file as its cause, which is the node's
-// reflection being incomplete, not an answer about the symbol. The error's text is matched whole: the
-// symbol is the request's own @type, so a part of the text proves nothing.
+// reflection being incomplete, not an answer about the symbol. The error is compared whole with the
+// text grpcreflect gives for the symbol itself.
 func nodeDoesNotDescribe(err error, symbol string) bool {
 	if st, isStatus := status.FromError(err); isStatus {
 		return st.Code() == codes.NotFound

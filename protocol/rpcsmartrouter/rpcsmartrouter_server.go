@@ -3489,10 +3489,10 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 				// The JSON request could not be converted for this node, for want of the gRPC
 				// method's definition (MAG-5675) or of a type the request names, or because it is not
 				// JSON the method's message reads (MAG-5676), so nothing was sent and the endpoint's
-				// availability was never tested. The failure arm below would score it 0 and count a consecutive error
-				// against an endpoint that was never asked. Released like a session that was
-				// selected and not used. A cancelled relay keeps its own release: the error carries
-				// either only when the conversion ended with the relay's context still live.
+				// availability was never tested. The failure arm below would score it 0 and count a
+				// consecutive error against an endpoint that was never asked. Released like a session
+				// that was selected and not used. A cancelled relay keeps its own release: the error
+				// carries either only when the conversion ended with the relay's context still live.
 				if errSession := rpcss.sessionManager.OnSessionDiscarded(singleConsumerSession, err); errSession != nil {
 					utils.FormatWarning("OnSessionDiscarded failed for direct RPC", errSession,
 						utils.LogAttr("GUID", goroutineCtx),
