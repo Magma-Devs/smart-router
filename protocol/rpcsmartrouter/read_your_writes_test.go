@@ -142,7 +142,9 @@ func TestReadYourWrites_OffIsANoOp(t *testing.T) {
 	var off *readYourWrites
 	chainParser := ethJsonRPCParser(t)
 	write := ethProtocolMessage(t, chainParser, rywSendRawTx(rywGethVectors[4].raw), 0)
-	require.NotPanics(t, func() { off.recordWrite(write, rywServed("vendor-a", rywGethVectors[4].hash), common.FamilyScope(common.ChainFamilyEVM)) })
+	require.NotPanics(t, func() {
+		off.recordWrite(write, rywServed("vendor-a", rywGethVectors[4].hash), common.FamilyScope(common.ChainFamilyEVM))
+	})
 	require.Empty(t, off.pinFor(ethProtocolMessage(t, chainParser, rywNonceRead(rywTestSender, "pending"), 0)))
 }
 
