@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/golang/protobuf/jsonpb" //nolint:staticcheck // SA1019: jhump's dynamic.Message takes this package's Unmarshaler, which carries AllowUnknownFields
 	"github.com/golang/protobuf/proto"
 	"github.com/jhump/protoreflect/desc"
 	"github.com/jhump/protoreflect/dynamic"
@@ -757,6 +758,9 @@ func (dgm *DirectGRPCSubscriptionManager) createNewSubscription(
 	defer func() {
 		chainlib.SubscriptionUpstreamFrom(ctx).Sent(dgm.endpointNames.name(endpoint.Url), sentAt, time.Since(sentAt), err)
 	}()
+	// Runs ahead of the record above. relay_end names the endpoint by provider, so the reason, which
+	// it records and the listener logs, carries the node's address as [address].
+	defer func() { err = common.WithoutNodeAddress(err, endpoint.Url) }()
 
 	// Get or create pool
 	pool, err := dgm.getOrCreatePool(endpoint)
@@ -792,7 +796,7 @@ func (dgm *DirectGRPCSubscriptionManager) createNewSubscription(
 	// Verify it's a server-streaming method
 	if !methodDesc.IsServerStreaming() {
 		pool.NotifyStreamRemoved(conn)
-		return nil, nil, fmt.Errorf("method %s is not a server-streaming method", methodPath)
+		return nil, nil, fmt.Errorf("%w: %s", chainlib.ErrSubscriptionMethodNotServerStreaming, methodPath)
 	}
 
 	// The subscription context is rooted in the manager, NOT in ctx. conn.NewStream
@@ -893,17 +897,24 @@ func (dgm *DirectGRPCSubscriptionManager) createUpstreamStream(
 	inputMsg := dynamic.NewMessage(methodDesc.GetInputType())
 
 	if len(requestData) > 0 {
-		// Detect format and parse request data
+		// Detect format and parse request data. A request the method's input message does not read
+		// is the client's to fix, and the client is told so (chainlib.grpcSubscriptionStartStatus).
+		// A JSON field the input message does not have is skipped, as the single-reply path's
+		// conversion skips it (routersession parseInputMessage), so a body that path accepts is not
+		// refused here. The parser's error is kept as text only, so errors.Is finds no transport
+		// sentinel in it; relay_end still reads its words.
 		if requestData[0] == '{' || requestData[0] == '[' {
-			if err := inputMsg.UnmarshalJSON(requestData); err != nil {
+			if err := inputMsg.UnmarshalJSONPB(&jsonpb.Unmarshaler{AllowUnknownFields: true}, requestData); err != nil {
 				stream.CloseSend()
-				return nil, fmt.Errorf("failed to parse JSON request: %w", err)
+				return nil, fmt.Errorf("failed to parse JSON request: %w: %v", chainlib.ErrSubscriptionRequestNotValidJSON, err)
 			}
 		} else {
-			// Binary proto input
+			// Binary proto input, decoded with the method's definition before it is sent. That
+			// decoder is stricter than the listener's check of the wire format, so its refusal is
+			// told as such, with its reason kept as text for the log and relay_end.
 			if err := proto.Unmarshal(requestData, inputMsg); err != nil {
 				stream.CloseSend()
-				return nil, fmt.Errorf("failed to parse proto request: %w", err)
+				return nil, fmt.Errorf("failed to parse proto request: %w: %v", chainlib.ErrSubscriptionRequestDoesNotDecode, err)
 			}
 		}
 	}
@@ -1602,7 +1613,7 @@ func (dgm *DirectGRPCSubscriptionManager) checkClientSubscriptionLimit(clientKey
 
 	if count >= dgm.config.MaxSubscriptionsPerClient {
 		if dgm.config.ShouldRejectOnClientLimit() {
-			return fmt.Errorf("client subscription limit reached (%d)", dgm.config.MaxSubscriptionsPerClient)
+			return fmt.Errorf("client %w (%d)", chainlib.ErrSubscriptionLimitReached, dgm.config.MaxSubscriptionsPerClient)
 		}
 		utils.FormatWarning("DirectGRPC: client near subscription limit",
 			nil,
@@ -1617,7 +1628,7 @@ func (dgm *DirectGRPCSubscriptionManager) checkGlobalSubscriptionLimit() error {
 	total := dgm.totalSubscriptions.Load()
 	if total >= int64(dgm.config.MaxTotalSubscriptions) {
 		if dgm.config.ShouldRejectOnTotalLimit() {
-			return fmt.Errorf("global subscription limit reached (%d)", dgm.config.MaxTotalSubscriptions)
+			return fmt.Errorf("global %w (%d)", chainlib.ErrSubscriptionLimitReached, dgm.config.MaxTotalSubscriptions)
 		}
 		utils.FormatWarning("DirectGRPC: approaching global subscription limit",
 			nil,

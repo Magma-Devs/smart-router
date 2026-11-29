@@ -12,6 +12,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcclient"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/utils"
 )
 
 const (
@@ -308,11 +309,9 @@ func extractErrorMessage(data []byte, httpStatusCode int) string {
 		}
 	}
 
-	// Fallback: use raw body (truncated to 1KB)
-	bodyStr := string(data)
-	if len(bodyStr) > 1024 {
-		bodyStr = bodyStr[:1024] + "..."
-	}
+	// Fallback: use raw body. A body over 1 KB is cut to its first 1 KB, redacted before the cut so no
+	// part of a secret survives it (utils.CutHeadRedacted); a shorter one is left to its reader to redact.
+	bodyStr := utils.CutHeadRedacted(string(data), 1024, "...")
 	if bodyStr != "" {
 		return bodyStr
 	}
