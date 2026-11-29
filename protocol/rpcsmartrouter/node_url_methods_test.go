@@ -234,3 +234,50 @@ func TestNodeUrlMethodsListNeverPinsAStickySessionWhereTheMethodHasNoUrl(t *test
 	}
 	require.Equal(t, beforeB, b.counts()["eth_getBalance"], "the eth_call url never takes eth_getBalance")
 }
+
+// MAG-5857, through the real boot: a router-select-provider sent with
+// router-select-provider-allow-retry: true names a first choice. When the named provider's only url
+// lists other methods, the request goes to the rest of the pool and is answered. A strict selection
+// of the same provider is refused, and neither node is asked.
+func TestNodeUrlMethodsListAnAllowRetrySelectionFailsOverWhereTheMethodHasNoUrl(t *testing.T) {
+	a, b := newMethodNode(t), newMethodNode(t)
+	server := bootETH1Endpoint(t, []*routersession.RPCStaticProviderEndpoint{
+		{Name: "fakeprovider1", ChainID: "ETH1", ApiInterface: "jsonrpc", NodeUrls: []common.NodeUrl{{Url: a.url}}},
+		{Name: "fakeprovider2", ChainID: "ETH1", ApiInterface: "jsonrpc", NodeUrls: []common.NodeUrl{{Url: b.url, Methods: []string{"eth_call"}}}},
+	}, nil, nil)
+	pin := map[string]string{common.SELECT_PROVIDER_HEADER_NAME: "fakeprovider2"}
+	allowRetry := map[string]string{common.SELECT_PROVIDER_HEADER_NAME: "fakeprovider2", common.SELECT_PROVIDER_ALLOW_RETRY_HEADER_NAME: "true"}
+
+	beforeA, beforeB := a.counts()["eth_getBalance"], b.counts()["eth_getBalance"]
+	require.Equal(t, http.StatusOK, relayMethodStatus(t, server, "eth_getBalance", methodsTestBalanceParams, allowRetry))
+	require.Equal(t, beforeA+1, a.counts()["eth_getBalance"], "the rest of the pool answers")
+	require.Equal(t, beforeB, b.counts()["eth_getBalance"], "the eth_call url never takes eth_getBalance")
+
+	require.NotEqual(t, http.StatusOK, relayMethodStatus(t, server, "eth_getBalance", methodsTestBalanceParams, pin), "a strict selection is refused")
+	require.Equal(t, beforeA+1, a.counts()["eth_getBalance"], "a strict selection is not served by another provider")
+}
+
+// MAG-5857, through the real boot: the second provider's only url lists eth_newFilter and
+// eth_getFilterChanges. A sticky session that creates its filter there and then sends eth_blockNumber,
+// which that provider has no url for, still reads its filter there: the eth_blockNumber is served by
+// the other provider and the session keeps its node. When the session moved instead, every such
+// session read its filter on the node that never created it.
+func TestNodeUrlMethodsListAStickySessionReadsItsFilterWhereItCreatedIt(t *testing.T) {
+	const sessions = 16
+	a, b := newMethodNode(t), newMethodNode(t)
+	server := bootETH1Endpoint(t, []*routersession.RPCStaticProviderEndpoint{
+		{Name: "fakeprovider1", ChainID: "ETH1", ApiInterface: "jsonrpc", NodeUrls: []common.NodeUrl{{Url: a.url}}},
+		{Name: "fakeprovider2", ChainID: "ETH1", ApiInterface: "jsonrpc", NodeUrls: []common.NodeUrl{{Url: b.url, Methods: []string{"eth_newFilter", "eth_getFilterChanges"}}}},
+	}, nil, nil)
+	before := b.counts()
+	for i := range sessions {
+		headers := map[string]string{common.STICKINESS_HEADER_NAME: fmt.Sprintf("filter-session-%d", i)}
+		require.Equal(t, http.StatusOK, relayMethodStatus(t, server, "eth_newFilter", `[{}]`, headers), "session %d", i)
+		require.Equal(t, http.StatusOK, relayMethodStatus(t, server, "eth_blockNumber", `[]`, headers), "session %d", i)
+		require.Equal(t, http.StatusOK, relayMethodStatus(t, server, "eth_getFilterChanges", `["0x1"]`, headers), "session %d", i)
+	}
+	after := b.counts()
+	created := after["eth_newFilter"] - before["eth_newFilter"]
+	require.Positive(t, created, "premise: some sessions created their filter on the second provider")
+	require.Equal(t, created, after["eth_getFilterChanges"]-before["eth_getFilterChanges"], "each of those sessions read its filter there")
+}

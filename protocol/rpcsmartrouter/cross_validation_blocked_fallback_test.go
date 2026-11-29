@@ -148,3 +148,49 @@ func newBlockedFallbackServer(t *testing.T, chainParser chainlib.ChainParser, lo
 		rpcSmartRouterLogs:      logs,
 	}
 }
+
+// MAG-5857: the request-time capacity guard counts the providers selection offers the request, so a
+// provider whose only url lists other methods is not a candidate. With the enabled defaults (three
+// participants, agreement two) and one of three providers restricted to eth_call, an eth_getBalance
+// fails insufficient-capacity before any relay, as it does on a router of two providers.
+func TestCrossValidation_TheCapacityGuardCountsOnlyProvidersWithAUrlForTheMethod(t *testing.T) {
+	rand.InitRandomSeed()
+	ctx := context.Background()
+	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	require.NoError(t, err)
+	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, "ETH1", spectypes.APIInterfaceJsonRPC, noop, nil, "../../", nil)
+	if closeServer != nil {
+		defer closeServer()
+	}
+	require.NoError(t, err)
+
+	hits, server := newBlockedFallbackServer(t, chainParser, logs, true, nil)
+	restricted := false
+	for _, direct := range server.sessionManager.GetAllDirectRPCEndpoints() {
+		if direct.ProviderAddress == "carol" {
+			direct.Endpoint.Methods = map[string]struct{}{"eth_call": {}}
+			restricted = true
+		}
+	}
+	require.True(t, restricted, "premise: carol's endpoint is found")
+
+	body := []byte(`{"jsonrpc":"2.0","method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001","latest"],"id":1}`)
+	chainMessage, err := chainParser.ParseMsg("", body, http.MethodPost, nil, extensionslib.ExtensionInfo{LatestBlock: 0})
+	require.NoError(t, err)
+	relayData := relayprotocol.NewRelayData(ctx, http.MethodPost, "", body, 0, spectypes.LATEST_BLOCK, spectypes.APIInterfaceJsonRPC,
+		chainMessage.GetRPCMessage().GetHeaders(), chainlib.GetAddon(chainMessage), common.GetExtensionNames(chainMessage.GetExtensions()))
+	protocolMessage := chainlib.NewProtocolMessage(chainMessage, nil, relayData, "dapp", "1.2.3.4")
+
+	callCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	result, err := server.SendParsedRelay(callCtx, nil, protocolMessage)
+	require.Error(t, err)
+	require.NotNil(t, result)
+	require.Equal(t, common.CrossValidationReasonInsufficientCapacity, result.CrossValidationFailureReason)
+	var total int64
+	for _, name := range blockedFallbackUpstreams {
+		total += hits[name].Load()
+	}
+	require.Zero(t, total, "the guard refuses before any relay")
+}

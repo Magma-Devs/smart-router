@@ -964,16 +964,16 @@ func crossValidationFinality(requestedBlock, latestBlock, finalizationDistance i
 // The returned string is the structured cross-validation failure reason (one of the
 // CrossValidationReasonInsufficient* request-time values), so the caller can surface it to the client via
 // the failure-reason header; it is "" when there is no error.
-func (rpcss *RPCSmartRouterServer) validateCrossValidationCapacity(ctx context.Context, selection relaycore.Selection, params *common.CrossValidationParams, addon string, extensions []string) (string, error) {
+func (rpcss *RPCSmartRouterServer) validateCrossValidationCapacity(ctx context.Context, selection relaycore.Selection, params *common.CrossValidationParams, addon string, extensions []string, method string) (string, error) {
 	if selection != relaycore.CrossValidation || params == nil {
 		return "", nil
 	}
-	candidateProviders, candidateGroups := rpcss.sessionManager.ProviderAndGroupCountsForRequest(addon, extensions, ctx)
+	candidateProviders, candidateGroups := rpcss.sessionManager.ProviderAndGroupCountsForRequest(addon, extensions, method, ctx)
 	if params.IncludeBackups {
 		// max-participants: all (MAG-2783) fans out to the backup tier too, so a backup that can serve the
 		// request is a candidate as well. The group check below still counts the primaries' groups alone,
 		// as the selection does, although the quorum counts a backup's answer under its group-label.
-		candidateProviders += rpcss.sessionManager.BackupCountForRequest(addon, extensions, ctx)
+		candidateProviders += rpcss.sessionManager.BackupCountForRequest(addon, extensions, method, ctx)
 	}
 	if params.MaxParticipants > candidateProviders {
 		return common.CrossValidationReasonInsufficientCapacity, utils.FormatError("requested cross-validation maxParticipants exceeds available candidate endpoints",
@@ -1010,7 +1010,7 @@ func (rpcss *RPCSmartRouterServer) validateCrossValidationCapacity(ctx context.C
 				utils.LogAttr("needed", needed),
 				utils.LogAttr("GUID", ctx))
 		}
-		groupCounts := rpcss.sessionManager.GroupCountsForRequest(addon, extensions, ctx)
+		groupCounts := rpcss.sessionManager.GroupCountsForRequest(addon, extensions, method, ctx)
 		adequateGroups := relaycore.QualifyingGroupCount(groupCounts, params.AgreementThreshold)
 		if adequateGroups < params.MinGroups {
 			return common.CrossValidationReasonInsufficientGroups, utils.FormatError("per-group cross-validation: too few candidate groups have enough providers to each reach the agreement threshold",
@@ -1171,7 +1171,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayWithRetries(ctx context.Context, ret
 	// for any other, so this cannot fail today. It stays because the alternative is a silent
 	// hole if this path ever gains a selection that does cross-validate. Readiness deliberately
 	// does not attest a policied method's quorum capacity — see internalRelayStateMachine.
-	if _, err := rpcss.validateCrossValidationCapacity(ctx, stateMachine.GetSelection(), crossValidationParams, chainlib.GetAddon(protocolMessage), common.GetExtensionNames(protocolMessage.GetExtensions())); err != nil {
+	if _, err := rpcss.validateCrossValidationCapacity(ctx, stateMachine.GetSelection(), crossValidationParams, chainlib.GetAddon(protocolMessage), common.GetExtensionNames(protocolMessage.GetExtensions()), protocolMessage.GetApi().GetName()); err != nil {
 		return metrics.ProbeUnreachable, err
 	}
 
@@ -2250,7 +2250,7 @@ func (rpcss *RPCSmartRouterServer) ProcessRelaySend(ctx context.Context, protoco
 	// never reach the constructor. The ordering was copied from the initial/health relay path in
 	// sendRelayWithRetries (MAG-2796), where the same call now cannot fire — that path stopped being
 	// able to select CrossValidation (MAG-3746) — so this is the only place the bound is enforced.
-	if reason, err := rpcss.validateCrossValidationCapacity(ctx, stateMachine.GetSelection(), crossValidationParams, chainlib.GetAddon(protocolMessage), common.GetExtensionNames(protocolMessage.GetExtensions())); err != nil {
+	if reason, err := rpcss.validateCrossValidationCapacity(ctx, stateMachine.GetSelection(), crossValidationParams, chainlib.GetAddon(protocolMessage), common.GetExtensionNames(protocolMessage.GetExtensions()), protocolMessage.GetApi().GetName()); err != nil {
 		// Nothing will be relayed on this path, so the processor exists only to carry the structured reason
 		// back to SendParsedRelay. Build it with the single-relay defaults rather than the caller's params:
 		// a request rejected for asking too many endpoints must not size an allocation from the very value
@@ -6116,6 +6116,9 @@ func (rpcss *RPCSmartRouterServer) sendRelayToEndpoint(
 	// Which api this is, so selection keeps it off a url restricted to other methods and sends
 	// it to the urls restricted to it (a node url's `methods` list, MAG-5667).
 	sessionOpts.Method = protocolMessage.GetApi().GetName()
+	// With router-select-provider-allow-retry the selection is a first choice: a selected provider
+	// with no url for the method is passed over for the rest of the pool (MAG-5857).
+	sessionOpts.SelectedProviderMayFailOver = selectedProvider != "" && relaycore.SelectProviderAllowsRetry(directiveHeaders)
 	if cvp := relayProcessor.GetCrossValidationParams(); cvp != nil {
 		if cvp.MinGroups > 1 {
 			sessionOpts.MinGroups = cvp.MinGroups
