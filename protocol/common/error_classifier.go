@@ -348,8 +348,9 @@ func xrplMessageStartsWith(alternatives ...string) ErrorMatcher {
 // The tier is REST's only (REST and GraphQL, which ApiInterfaceToTransport reads as REST):
 // chainInterfaceVerdict reads no other transport. A JSON-RPC or gRPC row here would run ahead of
 // every generic row of its transport, the code rows and the refusal rows included. A row written for
-// one node software's JSON-RPC belongs with the chains that run it: a chain list, or a row scoped to
-// its families in place.
+// one node software's JSON-RPC or gRPC replies belongs in the generic table of that transport, scoped
+// to the chains that run it, where it keeps its place after that table's refusal and code rows:
+// onlyOn for its families, or onlyWhereEVMJSONRPC for the EVM node software's words.
 //
 // A chain with no family keeps every node software's REST rows (ChainFamilyUnknown below), as every
 // chain had them before MAG-5253. Its node software is not known, so no row can be ruled out, and a
@@ -1372,26 +1373,36 @@ func ClassifyErrorIn(connectionError *RouterError, scope ChainScope, transport T
 	}
 
 	// Step 2: Fall back to generic semantic mappings (Tier 1), scoped by transport
-	if transportMappings, ok := genericErrorMappingsFor(scope)[transport]; ok {
-		for _, mapping := range transportMappings {
-			matcher := mapping.Matcher
-			if scoped, ok := matcher.(familyScopedMatcher); ok {
-				if !slices.Contains(scoped.families, chainFamily) {
-					continue
-				}
-				matcher = scoped.ErrorMatcher
-			}
-			if fromApplication && speaksForTheNode(mapping.RouterError) {
-				continue
-			}
-			if matchMapping(matcher, errorCode, errorMessage, loweredMessage) {
-				return mapping.RouterError
-			}
-		}
+	if mapped := genericVerdictIn(scope, transport, errorCode, errorMessage, loweredMessage, fromApplication); mapped != nil {
+		return mapped
 	}
 
 	// Step 3: Unknown
 	return RouterErrorUnknown
+}
+
+// genericVerdictIn is the first generic row of transport that a chain of scope reads and that matches
+// the error, or nil when none does: ClassifyErrorIn's step 2. A row scoped to families (onlyOn) is
+// read on their chains only, a row in the EVM node software's words on the chains that serve EVM
+// JSON-RPC only (genericErrorMappingsFor), and for an application's text (fromApplication) the rows
+// that speak for the node are skipped.
+func genericVerdictIn(scope ChainScope, transport TransportType, errorCode int, errorMessage, loweredMessage string, fromApplication bool) *RouterError {
+	for _, mapping := range genericErrorMappingsFor(scope)[transport] {
+		matcher := mapping.Matcher
+		if scoped, ok := matcher.(familyScopedMatcher); ok {
+			if !slices.Contains(scoped.families, scope.Family) {
+				continue
+			}
+			matcher = scoped.ErrorMatcher
+		}
+		if fromApplication && speaksForTheNode(mapping.RouterError) {
+			continue
+		}
+		if matchMapping(matcher, errorCode, errorMessage, loweredMessage) {
+			return mapping.RouterError
+		}
+	}
+	return nil
 }
 
 // matchMapping dispatches to the loweredMessageMatcher fast path when available,

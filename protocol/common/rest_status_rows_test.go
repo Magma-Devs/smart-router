@@ -272,16 +272,15 @@ func TestRESTNodeSoftwareRowsStayWithTheirChains(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			generic := genericVerdict(TransportREST, tc.status, tc.body)
-			require.NotSame(t, tc.want, generic, "the generic REST table no longer carries the row")
-
 			owners := append([]ChainFamily{ChainFamilyUnknown}, tc.owners...)
 			for _, family := range everyChainFamily() {
+				generic := genericVerdict(family, TransportREST, tc.status, tc.body)
+				require.NotSame(t, tc.want, generic, "%s: the generic REST table no longer carries the row", family)
 				got := ClassifyError(nil, family, TransportREST, tc.status, tc.body)
 				if slices.Contains(owners, family) {
 					require.Same(t, tc.want, got, "%s's REST interface runs this node software, or may", family)
 					for _, transport := range []TransportType{TransportJsonRPC, TransportGRPC} {
-						require.Same(t, genericVerdict(transport, tc.status, tc.body),
+						require.Same(t, genericVerdict(family, transport, tc.status, tc.body),
 							ClassifyError(nil, family, transport, tc.status, tc.body),
 							"%s's %s errors do not see a REST body's row", family, transport)
 					}
@@ -316,14 +315,12 @@ func everyChainFamily() []ChainFamily {
 	return families
 }
 
-// genericVerdict is how a reply is read when no chain row reads it: the generic table of its
-// transport, ClassifyError's step 2, else UNKNOWN_ERROR.
-func genericVerdict(transport TransportType, status int, message string) *RouterError {
-	lowered := strings.ToLower(message)
-	for _, mapping := range genericErrorMappings[transport] {
-		if matchMapping(mapping.Matcher, status, message, lowered) {
-			return mapping.RouterError
-		}
+// genericVerdict is how a chain of family reads a reply when no chain row reads it: the generic
+// table of its transport as that chain reads it (genericVerdictIn, ClassifyError's step 2), else
+// UNKNOWN_ERROR.
+func genericVerdict(family ChainFamily, transport TransportType, status int, message string) *RouterError {
+	if verdict := genericVerdictIn(FamilyScope(family), transport, status, message, strings.ToLower(message), applicationText(message)); verdict != nil {
+		return verdict
 	}
 	return RouterErrorUnknown
 }
@@ -410,7 +407,7 @@ func TestRESTChainRowsByChain(t *testing.T) {
 			continue
 		}
 		for _, text := range r.texts() {
-			require.Same(t, genericVerdict(TransportREST, r.status, text), classify("HEDERA", r.status, text),
+			require.Same(t, genericVerdict(ChainFamilyEVM, TransportREST, r.status, text), classify("HEDERA", r.status, text),
 				"no EVM row reads %s's REST reply %q", r.software, text)
 		}
 	}
@@ -487,14 +484,16 @@ func TestFamilyWideRowsLeaveAnotherNodeSoftwaresRESTReplies(t *testing.T) {
 				for i, mapping := range chainErrorMappings[family] {
 					if matchMapping(mapping.Matcher, r.status, text, lowered) {
 						t.Errorf("chainErrorMappings[%s][%d] (%+v -> %s) reads %s's REST reply %q (status %d). A family-wide row "+
-							"reads every interface of the family. Scope it to the chains whose node software writes it: a chain "+
-							"list, or a row scoped to its families in place. Do not move it into chainInterfaceErrorMappings "+
-							"unless it is a REST body's row: that tier is REST's only and runs ahead of the generic table (MAG-5253)",
-							family, i, mapping.Matcher, mapping.RouterError.Name, r.software, text, r.status)
+							"reads every interface of the family. Move it to the generic table of the transport it was written "+
+							"for, scoped with onlyOn(<matcher>, %s) (onlyWhereEVMJSONRPC for the EVM node software's words), "+
+							"where it keeps its place after that table's refusal and code rows. Do not move it into "+
+							"chainInterfaceErrorMappings unless it is a REST body's row: that tier is REST's only and runs ahead "+
+							"of the generic table (MAG-5253)",
+							family, i, mapping.Matcher, mapping.RouterError.Name, r.software, text, r.status, family)
 					}
 				}
 				if !r.owned {
-					require.Same(t, genericVerdict(TransportREST, r.status, text), ClassifyError(nil, family, TransportREST, r.status, text),
+					require.Same(t, genericVerdict(family, TransportREST, r.status, text), ClassifyError(nil, family, TransportREST, r.status, text),
 						"%s: no row reads %s's REST reply %q", family, r.software, text)
 				}
 			}
@@ -513,7 +512,8 @@ func TestChainInterfaceRowsAreRESTOnly(t *testing.T) {
 		for transport := range byTransport {
 			require.Equal(t, TransportREST, transport,
 				"chainInterfaceErrorMappings[%s] has a %s list, but the tier is REST's only. A row written for one node software's "+
-					"%s replies belongs with the chains that run it: a chain list, or a row scoped to its families in place", family, transport, transport)
+					"%s replies belongs in the generic table of that transport, scoped to the chains that run it (onlyOn, or "+
+					"onlyWhereEVMJSONRPC for the EVM node software's words)", family, transport, transport)
 		}
 	}
 
@@ -552,7 +552,7 @@ func TestRESTChainRowsLeaveARefusedBroadcastToItsCode(t *testing.T) {
 			for _, message := range []string{CosmosTxRefusalMessage("sdk", 2, text), TronTxRefusalMessage("SIGERROR", text)} {
 				// 0 and 200 are how a refusal reaches the REST rows; 400 and 500 cover the gated rows.
 				for _, status := range []int{0, 200, 400, 500} {
-					want := genericVerdict(TransportREST, status, message)
+					want := genericVerdict(family, TransportREST, status, message)
 					require.Contains(t, []*RouterError{RouterErrorChainTxRejected, RouterErrorChainInvalidSignature}, want,
 						"the refusal rows decide %q", message)
 					require.Same(t, want, ClassifyError(nil, family, TransportREST, status, message),

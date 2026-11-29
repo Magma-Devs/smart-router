@@ -220,7 +220,8 @@ Errors are classified in three tiers, by the chain's family and the reply's tran
 2. on REST only, the rows of the node software behind the family's REST interface
    (`chainInterfaceErrorMappings`, Tier 2b, §9.1). A chain with no family gets every node
    software's REST rows;
-3. the transport's generic rows (`genericErrorMappings`, Tier 1).
+3. the transport's generic rows (`genericErrorMappings`, Tier 1), of which a row in one node
+   software's words reads only the chains that run it (scoped generic rows, below).
 
 The first row that matches decides; a reply no row matches is `UNKNOWN_ERROR`.
 
@@ -791,8 +792,9 @@ generic row of its transport, and only the REST lists open with the broadcast-re
 `EVM` row keyed to JSON-RPC would read a CANTO Tendermint RPC broadcast refusal's log ("account …
 not found") as `CHAIN_TX_NOT_FOUND`, which is retried, where the refusal's code makes it
 `CHAIN_ACCOUNT_NOT_FOUND`, which is not. A row written for one node software's JSON-RPC or gRPC
-replies belongs with the chains that run it: a chain list, or a generic row scoped to those chains
-in place.
+replies belongs in the generic table of that transport, scoped to the chains that run it (§3, scoped
+generic rows): `onlyOn` for its families, `onlyWhereEVMJSONRPC` for the EVM node software's words.
+There it keeps its place after that table's refusal and code rows.
 
 **A chain with no family keeps every node software's REST rows.** Its node software is not known,
 so no row can be ruled out, and a root spec missing from `rootChainFamilies` or a custom static spec
