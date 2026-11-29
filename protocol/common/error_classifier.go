@@ -21,6 +21,22 @@ import (
 // Tier 2: Chain-specific error mappings (checked first, overrides generic)
 // ---------------------------------------------------------------------------
 
+// tronServletErrorClass matches java-tron's servlet error for one of the exception classes given:
+// "class <name> : " at the start of the message, where services/http/Util.java printErrorMsg writes
+// it, with or without the direct-RPC sender's "HTTP <status>: " prefix (MAG-5449).
+func tronServletErrorClass(classes ...string) ErrorMatcher {
+	quoted := make([]string, len(classes))
+	for i, class := range classes {
+		quoted[i] = regexp.QuoteMeta(class)
+	}
+	return MessageRegex(`^(?:HTTP \d+: )?class (?:` + strings.Join(quoted, "|") + `) : `)
+}
+
+// tronRateLimiterMessage is the message java-tron's RateLimiterServlet answers a request it has no
+// capacity for, inside {"Error": ...} with HTTP 200: Util.printErrorMsg of an IllegalAccessException
+// (MAG-5449).
+const tronRateLimiterMessage = "class java.lang.IllegalAccessException : lack of computing resources"
+
 // INVARIANT: chainErrorMappings is populated exclusively at package-init time
 // via this literal declaration. It is never mutated at runtime, which is what
 // lets ClassifyError read it lock-free on the hot classification path. If you
@@ -57,6 +73,43 @@ var chainErrorMappings = map[ChainFamily][]errorMapping{
 		{CodeEquals(-26), RouterErrorChainBitcoinVerifyRejected},         // RPC_VERIFY_REJECTED
 		{CodeEquals(-27), RouterErrorChainBitcoinAlreadyInChain},         // RPC_VERIFY_ALREADY_IN_CHAIN
 		{CodeEquals(-6), RouterErrorChainBitcoinWalletInsufficientFunds}, // RPC_WALLET_INSUFFICIENT_FUNDS
+		// The request's own bytes and types (MAG-5674). bitcoind answers a JSON-RPC 1.0 request's error
+		// with HTTP 500, and without these rows the 500 decided them: NODE_INTERNAL_ERROR, a strike on
+		// every endpoint asked. Matched by code, so a fork's wording lands on the same row, and above
+		// the double-spend text rows below, so a message that names a double spend does too.
+		{CodeEquals(-22), RouterErrorChainBitcoinDeserializationError}, // RPC_DESERIALIZATION_ERROR: "TX decode failed"
+		{CodeEquals(-3), RouterErrorChainBitcoinTypeError},             // RPC_TYPE_ERROR: "JSON value of type string is not of expected type number"
+		// RPC_INVALID_PARAMETER (-8) and RPC_INVALID_ADDRESS_OR_KEY (-5) each carry several meanings
+		// (MAG-4448; bitcoind src/rpc/blockchain.cpp, rawtransaction.cpp, mempool.cpp). None of these
+		// rows makes either the caller's: another provider is asked and the endpoint is not blamed,
+		// whatever the HTTP status (bitcoind answers a JSON-RPC 1.0 request's error with 500). A row
+		// that makes one of their messages the caller's needs a production example (rulebook Q229).
+		//
+		// A height this node does not have: the "behind" row (rulebook Reference Q146). A node that
+		// is behind says it, and so does every node for a height past the chain's tip. getblockhash
+		// gives the same message to a negative height, which every node refuses, so the ticket's
+		// getblockhash -1 reaches each provider up to the error limit; no endpoint is blamed for it.
+		{CodeAndMessage(-8, "block height out of range"), RouterErrorChainBlockNotFound}, // getblockhash
+		{CodeAndMessage(-8, "after current tip"), RouterErrorChainBlockNotFound},         // the hash_or_height RPCs
+		// Zebra (Zcash) answers getblock and getblockhash for a block it does not have with -8. The
+		// generic "block not found" row labelled it so before the catch-all below existed.
+		{CodeAndMessage(-8, "block not found"), RouterErrorChainBlockNotFound},
+		{CodeEquals(-8), RouterErrorChainBitcoinInvalidParameter},
+		// A transaction this node cannot look up because it keeps no transaction index, or has not
+		// finished building it: a node started with -txindex may answer.
+		{CodeAndMessage(-5, "use -txindex"), RouterErrorNodeDataNotHeld},
+		{CodeAndMessage(-5, "still in the process of being indexed"), RouterErrorNodeDataNotHeld},
+		{CodeAndMessage(-5, "block not found"), RouterErrorChainBlockNotFound},
+		{CodeAndMessage(-5, "block hash not found"), RouterErrorChainBlockNotFound}, // getrawtransaction with a block hash
+		{CodeAndMessage(-5, "no such"), RouterErrorChainTxNotFound},                 // getrawtransaction
+		{CodeAndMessage(-5, "transaction not in mempool"), RouterErrorChainTxNotFound},
+		// Zebra (Zcash) getrawtransaction: "Transaction not found in mempool or best chain". The
+		// generic "transaction not found" row labelled it so before the catch-all below existed.
+		{CodeAndMessage(-5, "transaction not found"), RouterErrorChainTxNotFound},
+		// The one -5 the generic table already read as the caller's ("invalid address", e.g.
+		// verifymessage), kept as it was so this row changes nothing for it.
+		{CodeAndMessage(-5, "invalid address"), RouterErrorUserInvalidAddress},
+		{CodeEquals(-5), RouterErrorChainBitcoinInvalidAddressOrKey},
 		// Message-based: UTXO already spent / double-spend detection.
 		// Bitcoin Core returns these through sendrawtransaction rejections.
 		{MessageContains("already spent"), RouterErrorChainDoubleSpend},
@@ -98,12 +151,66 @@ var chainErrorMappings = map[ChainFamily][]errorMapping{
 		{CodeEquals(61), RouterErrorChainStarknetTxVersionUnsupported},
 		{CodeEquals(63), RouterErrorChainStarknetUnexpectedError},
 	},
+	// Source: java-tron services/http/Util.java and RateLimiterServlet (MAG-5449). A servlet
+	// exception is a 2xx {"Error": "<class> : <message>"}; checkTronServletError flags it. The
+	// first row names the one message that is capacity, not a fault: RateLimiterServlet's own
+	// IllegalAccessException. It matches that whole message, as the broadcast refusal rows match
+	// theirs, so another exception whose message holds the same words is not read as a rate limit.
+	//
+	// The rows after it read the exception class, which printErrorMsg writes first, and never the
+	// message after it: java-tron copies the request into many of its messages. A class that says
+	// the request is wrong is answered the same by every node, so it ends at the first one and
+	// blames none. A contract that fails validation is the chain's answer about the transaction.
+	// Any other servlet error is NODE_UNRECOGNIZED_ERROR: another provider is asked and none is
+	// blamed or scored, since the router cannot tell whether the request or the node is wrong.
+	// These rows can move to the chain's REST interface keying when #813 (MAG-5253) lands.
+	ChainFamilyTron: {
+		{MessageRegex(`^(?:HTTP \d+: )?` + regexp.QuoteMeta(tronRateLimiterMessage) + `$`), RouterErrorNodeRateLimited},
+		// The request's body does not parse: JsonFormat.merge (services/http/JsonFormat.java), and
+		// JSON.parseObject, java-tron's own JSON since #6701 (org.tron.json) and fastjson before it.
+		{tronServletErrorClass("org.tron.core.services.http.JsonFormat$ParseException", "org.tron.json.JSONException", "com.alibaba.fastjson.JSONException"), RouterErrorUserParseError},
+		// A parameter is not what it must be: a transaction's bytes that are not a protobuf
+		// message, a number that does not parse (Long.parseLong in the GET servlets), hex that does
+		// not decode (ByteArray.fromHexString), a field Util requires and the request lacks, and an
+		// argument Util refuses (rejectIfEventsPresent).
+		{tronServletErrorClass("com.google.protobuf.InvalidProtocolBufferException", "java.lang.NumberFormatException", "org.bouncycastle.util.encoders.DecoderException", "java.security.InvalidParameterException", "java.lang.IllegalArgumentException"), RouterErrorUserInvalidParams},
+		// The transaction a servlet builds fails its contract's validation (Wallet.createTransactionCapsule,
+		// CreateCommonTransactionServlet).
+		{tronServletErrorClass("org.tron.core.exception.ContractValidateException"), RouterErrorChainTxRejected},
+		// GetBlockServlet writes its IllegalArgumentException's message alone, with no class
+		// (fillResponse): Wallet.getBlock's two fixed sentences, matched whole. "num must be
+		// non-positive number." is a negative block number, the request's mistake. "id must be legal
+		// block hash." is an id that is not a block hash, or a well-formed hash whose block number
+		// (its first 8 bytes, BlockId) is above this node's head: a node behind the others, asked for
+		// a new block. The router cannot tell which, so another provider is asked and none is blamed.
+		{MessageRegex(`^(?:HTTP \d+: )?num must be non-positive number\.$`), RouterErrorUserInvalidParams},
+		{MessageRegex(`^(?:HTTP \d+: )?id must be legal block hash\.$`), RouterErrorNodeUnrecognizedError},
+		{MessageRegex(`^(?:HTTP \d+: )?class [\w.$]+ : `), RouterErrorNodeUnrecognizedError},
+	},
 	ChainFamilyNEAR: {
 		// Source: NEAR RPC docs — matched by error.cause.name in message
 		{MessageContains("UNKNOWN_BLOCK"), RouterErrorChainNEARUnknownBlock},
 		{MessageContains("UNKNOWN_CHUNK"), RouterErrorChainNEARUnknownChunk},
 		{MessageContains("INVALID_SHARD_ID"), RouterErrorChainNEARInvalidShardID},
 		{MessageContains("NOT_SYNCED_YET"), RouterErrorChainNEARNotSyncedYet},
+	},
+	// Source: Stellar RPC's sendTransaction result.status (stellar-rpc methods/send_transaction.go,
+	// stellar-core TransactionQueue::canAdd), read by rpcInterfaceMessages.CheckStellarResponseError
+	// (MAG-5448), which writes StellarSendTransactionVerdict. Each row matches that whole message,
+	// so a Stellar node's own error text ("internal error", "duplicate key") never reaches them.
+	ChainFamilyStellar: {
+		// DUPLICATE is a success and never reaches these rows: the transaction is in the network.
+		//
+		// TRY_AGAIN_LATER: stellar-core's queue declined this transaction now (its account already
+		// has one pending, a full queue's fee floor, or a hash applied within the last ten ledgers).
+		// That is the network's state, shared by every node, not this node's health or a limit on
+		// the router's requests: not at fault, not held off, and not retried, since a broadcast
+		// already asks every node.
+		{stellarVerdictIs("TRY_AGAIN_LATER"), RouterErrorChainMempoolFull},
+		// ERROR, errorResultXdr decoding as txBAD_SEQ: the one result code MAG-5448 names explicitly.
+		{stellarVerdictIs("ERROR txBAD_SEQ"), RouterErrorChainInvalidSequence},
+		// ERROR, any other or undecodable result code: a generic chain-rules rejection.
+		{stellarVerdictIs("ERROR"), RouterErrorChainTxRejected},
 	},
 	// Source: rippled (src/libxrpl/protocol/ErrorCodes.cpp, transaction results in TER.cpp).
 	// rippled reports a failed call inside an ordinary HTTP 200 result, as an API error in
@@ -112,6 +219,8 @@ var chainErrorMappings = map[ChainFamily][]errorMapping{
 	// both and starts the message with the name or the code; the direct-RPC sender adds an
 	// "HTTP <status>: " prefix to a non-2xx reply. Matched as the message's first token,
 	// case-sensitive, as rippled writes them. An API error not listed here is UNKNOWN_ERROR.
+	// Three rows (tefALREADY, tooBusy/slowDown, noPermission/forbidden) are xrpFirstRows, run ahead
+	// of this table and of the chain's spec rows (PRD §5.5).
 	ChainFamilyXRP: {
 		// Engine results (submit, submit_multisigned): what happened to the transaction, never that
 		// the node is broken, so each is a non-retryable chain error that keeps the availability gate
@@ -120,9 +229,8 @@ var chainErrorMappings = map[ChainFamily][]errorMapping{
 		// hint, a provider-supplied body) is better labelled a rejection, non-retryable and not at
 		// fault, than left UNKNOWN_ERROR, which is retryable and scored
 		// (TestXRPLTerQueuedRowKeepsTheGateOff).
-		{xrplMessageStartsWith("tefPAST_SEQ"), RouterErrorChainNonceTooLow},   // sequence used, often by this very transaction arriving by gossip
-		{xrplMessageStartsWith("tefALREADY"), RouterErrorChainTxAlreadyKnown}, // this exact transaction is already in the ledger
-		{xrplMessageStartsWith("terPRE_SEQ"), RouterErrorChainNonceTooHigh},   // an earlier sequence has not been applied yet
+		{xrplMessageStartsWith("tefPAST_SEQ"), RouterErrorChainNonceTooLow}, // sequence used, often by this very transaction arriving by gossip
+		{xrplMessageStartsWith("terPRE_SEQ"), RouterErrorChainNonceTooHigh}, // an earlier sequence has not been applied yet
 		{xrplMessageStartsWith(xrplRejectionCode), RouterErrorChainTxRejected},
 		// API errors, by what each says about the node.
 		// The node cannot serve yet; another can. That is the node's own state.
@@ -130,8 +238,6 @@ var chainErrorMappings = map[ChainFamily][]errorMapping{
 		// The node runs a version the network has amended past, or holds an expired validator list
 		// (unlBlocked): this node cannot serve now; another can.
 		{xrplMessageStartsWith("amendmentBlocked", "unlBlocked"), RouterErrorNodeServiceUnavailable},
-		// Healthy but busy, and nothing was executed: the hold-off applies and the score does not move.
-		{xrplMessageStartsWith("tooBusy", "slowDown"), RouterErrorNodeRateLimited},
 		// The node failed on its side: dbDeserialization is tx unable to read its own stored copy;
 		// json_rpc is rippled's transport error.
 		{xrplMessageStartsWith("internal", "internalJson", "internalSubmit", "internalTransaction", "dbDeserialization", "json_rpc"), RouterErrorNodeInternalError},
@@ -152,10 +258,6 @@ var chainErrorMappings = map[ChainFamily][]errorMapping{
 		// The node has the command switched off (notEnabled: no transaction tables) or its version
 		// does not implement the request (notImpl: simulate of a Batch); another node may serve it.
 		{xrplMessageStartsWith("notEnabled", "notImpl"), RouterErrorNodeUnimplemented},
-		// This node refuses the caller: an admin-only command or option (noPermission), or the
-		// router's address is barred (forbidden). Another node may allow it; it says nothing about
-		// this node's health.
-		{xrplMessageStartsWith("noPermission", "forbidden"), RouterErrorNodeAccessDenied},
 		// The request itself, which every node answers the same way. notSupported is how a public
 		// node answers a sign-and-submit; wrongNetwork is tx given a CTID from another network;
 		// badFeature is feature given an unknown amendment name.
@@ -171,6 +273,40 @@ var chainErrorMappings = map[ChainFamily][]errorMapping{
 			"badSeed", "masterDisabled", "alreadyMultisig", "alreadySingleSig",
 		), RouterErrorUserInvalidParams},
 	},
+}
+
+// stellarSendTransactionVerdictPrefix keeps the Stellar rows off any text a node writes itself.
+const stellarSendTransactionVerdictPrefix = "stellar sendTransaction: "
+
+// StellarSendTransactionVerdict is the message rpcInterfaceMessages.CheckStellarResponseError
+// writes for a sendTransaction reply that did not queue the transaction: TRY_AGAIN_LATER,
+// "ERROR txBAD_SEQ" or ERROR. The Stellar rows above match exactly these.
+func StellarSendTransactionVerdict(verdict string) string {
+	return stellarSendTransactionVerdictPrefix + verdict
+}
+
+// stellarVerdictIs matches StellarSendTransactionVerdict(verdict) as the whole message, with or
+// without the direct-RPC sender's "HTTP <status>: " prefix.
+func stellarVerdictIs(verdict string) ErrorMatcher {
+	return MessageRegex(`^(?:HTTP \d+: )?` + regexp.QuoteMeta(StellarSendTransactionVerdict(verdict)) + `$`)
+}
+
+// xrpFirstRows are the XRP rows that run ahead of the family table and of the chain's spec rows
+// (PRD §5.5, §3.2 step 4.1; MAG-5597): the rulebook decides a rate limit, a duplicate and an access
+// refusal before any chain row, and XRPL says these inside a 200 result, where no status can. The
+// te[fmlr] catch-all stays in the table above and runs after the spec rows, where tefPAST_SEQ and
+// terPRE_SEQ move with the XRP chapter. Each row's first token is its own, so running them first
+// changes no verdict the table gave. ClassifyError runs them for the XRP family; ClassifyInOrder runs
+// them at their stage.
+var xrpFirstRows = []errorMapping{
+	// This exact transaction is already in the ledger: a duplicate, took it.
+	{xrplMessageStartsWith("tefALREADY"), RouterErrorChainTxAlreadyKnown},
+	// Healthy but busy, and nothing was executed: the hold-off applies and the score does not move.
+	{xrplMessageStartsWith("tooBusy", "slowDown"), RouterErrorNodeRateLimited},
+	// This node refuses the caller: an admin-only command or option (noPermission), or the
+	// router's address is barred (forbidden). Another node may allow it; it says nothing about
+	// this node's health.
+	{xrplMessageStartsWith("noPermission", "forbidden"), RouterErrorNodeAccessDenied},
 }
 
 // xrplRejectionCode is the shape of an XRPL engine result that refuses the transaction: tef
@@ -993,6 +1129,16 @@ func ClassifyError(connectionError *RouterError, chainFamily ChainFamily, transp
 	// on the hot retry path. The loweredMessageMatcher fast path lets matchers
 	// consume the pre-lowered form directly.
 	loweredMessage := strings.ToLower(errorMessage)
+
+	// The XRP rows that come first (xrpFirstRows, PRD §5.5): ahead of the family table here, and of
+	// the chain's spec rows in ClassifyInOrder.
+	if chainFamily == ChainFamilyXRP {
+		for _, mapping := range xrpFirstRows {
+			if matchMapping(mapping.Matcher, errorCode, errorMessage, loweredMessage) {
+				return mapping.RouterError
+			}
+		}
+	}
 
 	// Step 1: Check chain-specific mappings (Tier 2)
 	if chainMappings, ok := chainErrorMappings[chainFamily]; ok {

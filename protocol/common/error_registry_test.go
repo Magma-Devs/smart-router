@@ -1026,6 +1026,26 @@ func TestClassifyError_ChainSpecificMappings(t *testing.T) {
 		{"Bitcoin verify rejected -26", ChainFamilyBitcoin, -26, "", RouterErrorChainBitcoinVerifyRejected},
 		{"Bitcoin already in chain -27", ChainFamilyBitcoin, -27, "", RouterErrorChainBitcoinAlreadyInChain},
 		{"Bitcoin wallet insufficient funds -6", ChainFamilyBitcoin, -6, "", RouterErrorChainBitcoinWalletInsufficientFunds},
+		// Bitcoin -8 and -5 (MAG-4448), with bitcoind's own messages (src/rpc/blockchain.cpp,
+		// rawtransaction.cpp, mempool.cpp). A height above this node's tip is the behind row.
+		{"Bitcoin -8 getblockhash past this node's tip", ChainFamilyBitcoin, -8, "Block height out of range", RouterErrorChainBlockNotFound},
+		{"Bitcoin -8 hash_or_height past this node's tip", ChainFamilyBitcoin, -8, "Target block height 900000 after current tip 870000", RouterErrorChainBlockNotFound},
+		{"Bitcoin -8 a parameter", ChainFamilyBitcoin, -8, "Invalid parameter, vout cannot be negative", RouterErrorChainBitcoinInvalidParameter},
+		{"Bitcoin -8 an index this node lacks", ChainFamilyBitcoin, -8, "Querying specific block heights requires coinstatsindex", RouterErrorChainBitcoinInvalidParameter},
+		{"Bitcoin -8 with no message", ChainFamilyBitcoin, -8, "", RouterErrorChainBitcoinInvalidParameter},
+		{"Bitcoin -8 block not found (Zebra)", ChainFamilyBitcoin, -8, "Block not found", RouterErrorChainBlockNotFound},
+		{"Bitcoin -5 no txindex", ChainFamilyBitcoin, -5, "No such mempool transaction. Use -txindex or provide a block hash to enable blockchain transaction queries. Use gettransaction for wallet transactions.", RouterErrorNodeDataNotHeld},
+		{"Bitcoin -5 txindex still building", ChainFamilyBitcoin, -5, "No such mempool transaction. Blockchain transactions are still in the process of being indexed. Use gettransaction for wallet transactions.", RouterErrorNodeDataNotHeld},
+		{"Bitcoin -5 block not found", ChainFamilyBitcoin, -5, "Block not found", RouterErrorChainBlockNotFound},
+		{"Bitcoin -5 block hash not found", ChainFamilyBitcoin, -5, "Block hash not found", RouterErrorChainBlockNotFound},
+		{"Bitcoin -5 transaction not found", ChainFamilyBitcoin, -5, "No such mempool or blockchain transaction. Use gettransaction for wallet transactions.", RouterErrorChainTxNotFound},
+		{"Bitcoin -5 not in mempool", ChainFamilyBitcoin, -5, "Transaction not in mempool", RouterErrorChainTxNotFound},
+		{"Bitcoin -5 transaction not found (Zebra)", ChainFamilyBitcoin, -5, "Transaction not found in mempool or best chain", RouterErrorChainTxNotFound},
+		{"Bitcoin -5 invalid address stays the caller's", ChainFamilyBitcoin, -5, "Invalid address", RouterErrorUserInvalidAddress},
+		{"Bitcoin -5 a key or descriptor", ChainFamilyBitcoin, -5, "Unknown filtertype", RouterErrorChainBitcoinInvalidAddressOrKey},
+		{"Bitcoin -5 with no message", ChainFamilyBitcoin, -5, "", RouterErrorChainBitcoinInvalidAddressOrKey},
+		// The rows are Bitcoin's: on another family -8 and -5 stay unread.
+		{"EVM -8 is not a Bitcoin row", ChainFamilyEVM, -8, "Block height out of range", RouterErrorUnknown},
 		// Starknet Tier 2
 		{"Starknet failed to receive tx", ChainFamilyStarknet, 1, "", RouterErrorChainStarknetFailedToReceiveTx},
 		{"Starknet contract not found", ChainFamilyStarknet, 20, "", RouterErrorChainStarknetContractNotFound},
@@ -1526,5 +1546,111 @@ func TestXRPLRowsWinOverARealHTTPStatus(t *testing.T) {
 	} {
 		msg := fmt.Sprintf("HTTP %d: %s: detail", tc.status, tc.name)
 		require.Equal(t, tc.want.Name, ClassifyError(nil, ChainFamilyXRP, TransportJsonRPC, tc.status, msg).Name, msg)
+	}
+}
+
+// --- Tron rows (ChainFamilyTron in error_classifier.go) ---
+
+// TestTronServletErrorRows pins MAG-5449: the rate limiter's own exception is capacity, held off
+// but not scored. Every other servlet-error message is read by its exception class (see
+// TestTronServletErrorClassRows); a text that is not a servlet error stays UNKNOWN_ERROR.
+func TestTronServletErrorRows(t *testing.T) {
+	rateLimited := ClassifyError(nil, ChainFamilyTron, TransportREST, 200,
+		"class java.lang.IllegalAccessException : lack of computing resources")
+	require.Equal(t, RouterErrorNodeRateLimited.Name, rateLimited.Name)
+
+	retry := ClassifyNodeErrorForRetry(ChainFamilyTron, TransportREST, 200,
+		"class java.lang.IllegalAccessException : lack of computing resources")
+	require.True(t, retry.IsRateLimited, "held off, not scored")
+
+	require.Equal(t, RouterErrorUnknown.Name, ClassifyError(nil, ChainFamilyTron, TransportREST, 200, "... This block does not exist").Name)
+}
+
+// TestTronServletErrorClassRows pins MAG-5449's verdicts by exception class. java-tron writes the
+// class first ("class <name> : <message>", services/http/Util.java printErrorMsg), so the rows read
+// the class token at the start and never the message after it. A class that is the request's own
+// mistake ends at the first node and blames none; a contract that fails validation is the chain's
+// answer; any other servlet error is retried on another provider and blames none.
+func TestTronServletErrorClassRows(t *testing.T) {
+	for _, tc := range []struct {
+		message string
+		want    *RouterError
+	}{
+		{"class org.tron.core.services.http.JsonFormat$ParseException : 1:12: Expected identifier. Found '}'", RouterErrorUserParseError},
+		{"class org.tron.json.JSONException : Unexpected character ('}' (code 125))", RouterErrorUserParseError},
+		{"class com.alibaba.fastjson.JSONException : syntax error, pos 1, line 1, column 2", RouterErrorUserParseError},
+		{"class com.google.protobuf.InvalidProtocolBufferException : While parsing a protocol message, the input ended unexpectedly in the middle of a field.", RouterErrorUserInvalidParams},
+		{`class java.lang.NumberFormatException : For input string: "abc"`, RouterErrorUserInvalidParams},
+		{"class org.bouncycastle.util.encoders.DecoderException : exception decoding Hex string: invalid characters encountered in Hex string", RouterErrorUserInvalidParams},
+		{"class java.security.InvalidParameterException : owner_address isn't set.", RouterErrorUserInvalidParams},
+		{"class java.lang.IllegalArgumentException : events is deprecated", RouterErrorUserInvalidParams},
+		{"class org.tron.core.exception.ContractValidateException : Validate TransferContract error, balance is not sufficient.", RouterErrorChainTxRejected},
+		// GetBlockServlet's own two sentences, written without a class (Wallet.getBlock). A negative
+		// block number is the request's mistake. The hash sentence is also what a node behind the
+		// others answers for a new block's hash, so it is asked of another provider.
+		{"num must be non-positive number.", RouterErrorUserInvalidParams},
+		{"id must be legal block hash.", RouterErrorNodeUnrecognizedError},
+		{"class java.lang.NullPointerException : null", RouterErrorNodeUnrecognizedError},
+		{"class org.tron.core.exception.StoreException : leveldb closed", RouterErrorNodeUnrecognizedError},
+	} {
+		for _, message := range []string{tc.message, "HTTP 200: " + tc.message} {
+			got := ClassifyError(nil, ChainFamilyTron, TransportREST, 200, message)
+			require.Equal(t, tc.want.Name, got.Name, message)
+			require.False(t, got.EndpointAtFault(), "no servlet error blames the endpoint: %s", message)
+			require.False(t, got.IsRateLimited(), message)
+		}
+	}
+	require.False(t, RouterErrorUserParseError.Retryable, "the request's own mistake ends at the first node")
+	require.False(t, RouterErrorUserInvalidParams.Retryable)
+	require.True(t, RouterErrorNodeUnrecognizedError.Retryable, "another provider is asked")
+}
+
+// The class is read where java-tron writes it, first. The message after it is the request's text
+// as often as not, and decides nothing: not another class named in it, and not the words the
+// generic rows read.
+func TestTronServletErrorClassRowsReadTheClassToken(t *testing.T) {
+	for _, message := range []string{
+		"class java.lang.NullPointerException : class java.lang.NumberFormatException : x",
+		"class java.lang.NullPointerException : rate limit exceeded",
+		"class java.lang.NullPointerException : method not allowed",
+		"class java.lang.NullPointerException : Too many requests",
+	} {
+		got := ClassifyError(nil, ChainFamilyTron, TransportREST, 200, message)
+		require.Equal(t, RouterErrorNodeUnrecognizedError.Name, got.Name, message)
+		require.False(t, got.IsRateLimited(), message)
+	}
+	require.Equal(t, RouterErrorUnknown.Name,
+		ClassifyError(nil, ChainFamilyTron, TransportREST, 200, `{"x":"class java.lang.NumberFormatException : y"}`).Name,
+		"a class quoted inside other text is not a servlet error")
+	require.Equal(t, RouterErrorUnknown.Name,
+		ClassifyError(nil, ChainFamilyTron, TransportREST, 200, "the id must be legal block hash. or not").Name,
+		"GetBlockServlet's sentences are matched whole")
+}
+
+// TestTronRateLimitRowIsTheRateLimitersWholeMessage: the rate limiter writes one message, and only
+// that message is a rate limit. Another exception's message that holds the same words is not.
+func TestTronRateLimitRowIsTheRateLimitersWholeMessage(t *testing.T) {
+	for _, msg := range []string{
+		"class java.lang.IllegalAccessException : lack of computing resources",
+		"HTTP 200: class java.lang.IllegalAccessException : lack of computing resources",
+	} {
+		require.Equal(t, RouterErrorNodeRateLimited.Name, ClassifyError(nil, ChainFamilyTron, TransportREST, 200, msg).Name, msg)
+	}
+	for _, msg := range []string{
+		"class java.lang.IllegalStateException : lack of computing resources",
+		"class java.lang.Exception : not a lack of computing resources",
+		"class java.lang.IllegalAccessException : lack of computing resources for this one",
+	} {
+		require.Equal(t, RouterErrorNodeUnrecognizedError.Name, ClassifyError(nil, ChainFamilyTron, TransportREST, 200, msg).Name, msg)
+		require.False(t, ClassifyNodeErrorForRetry(ChainFamilyTron, TransportREST, 200, msg).IsRateLimited, msg)
+	}
+}
+
+// The Tron row is Tier-2: another family's node error that happens to contain the same words is
+// not classified by it.
+func TestTronRowsAreTronOnly(t *testing.T) {
+	for _, family := range []ChainFamily{ChainFamilyEVM, ChainFamilyCosmosSDK, ChainFamilyUnknown} {
+		require.NotEqual(t, RouterErrorNodeRateLimited.Name,
+			ClassifyError(nil, family, TransportREST, 200, "lack of computing resources").Name, family.String())
 	}
 }
