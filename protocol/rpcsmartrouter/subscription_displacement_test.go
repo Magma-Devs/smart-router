@@ -64,7 +64,7 @@ func TestOutOfRotationWhileOneIsLeft(t *testing.T) {
 			url:   "primary-1",
 		},
 		{
-			name:  "a url that is not in the tiers at all is judged by its own rank",
+			name:  "a url that is not in the tiers, ranked switched off, is out of rotation",
 			ranks: map[string]int{"departed": switchedOff, "primary-1": inRotation},
 			url:   "departed", want: true,
 		},

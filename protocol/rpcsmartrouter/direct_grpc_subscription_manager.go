@@ -472,11 +472,17 @@ func (dgm *DirectGRPCSubscriptionManager) StartSubscription(
 	// overwrite — stranding the first stream on the upstream with a client that could never
 	// unsubscribe it (MAG-4242). The first client through becomes the creator and settles the
 	// entry for the others on its way out, success or failure.
+	//
+	// What the creator settles is opened: whether it left a stream the others may join, not
+	// whether its own request succeeded. A creator that took the last chance (openFailed) opened
+	// none, and told that it had, every client waiting on it went on to try the same url in
+	// rotation again, one attempt after another (MAG-5405).
+	opened := false
 	if dgm.config.SubscriptionSharingEnabled {
 		for {
 			pendingChan, foundPending := dgm.checkAndAddPendingSubscription(hashedParams, refused)
 			if !foundPending {
-				defer func() { dgm.settlePendingSubscription(hashedParams, err == nil) }()
+				defer func() { dgm.settlePendingSubscription(hashedParams, opened) }()
 				break
 			}
 			var created bool
@@ -501,6 +507,12 @@ func (dgm *DirectGRPCSubscriptionManager) StartSubscription(
 					}
 					refused = existingSub
 				}
+			} else if ack, replies, _, joined := dgm.joinLastChance(ctx, hashedParams, clientKey); joined {
+				// The creator could not open a stream on the url in rotation, and joined a live one
+				// instead (openFailed). A client that waited on it does the same rather than repeat
+				// the attempt: each waiter repeating it queued the clients one attempt apart, a
+				// connection timeout each for a url that hangs. With none live, it tries for itself.
+				return ack, replies, nil
 			}
 			// The creator failed, or its subscription is already gone: try to become the creator.
 		}
@@ -518,18 +530,18 @@ func (dgm *DirectGRPCSubscriptionManager) StartSubscription(
 	if onURL := dgm.liveSubscriptionOn(hashedParams, endpoint.Url); onURL != nil && onURL != refused {
 		ack, replies, joinErr := dgm.joinExistingSubscription(ctx, onURL, clientKey, hashedParams)
 		if !errors.Is(joinErr, errSubscriptionUnavailable) {
+			opened = joinErr == nil
 			return ack, replies, joinErr
 		}
 	}
 
-	// Check client subscription limit
+	// The limits count streams. A refusal stops this client opening one, not joining a live one,
+	// which opens none, so it takes the last chance as a failed open does.
 	if err = dgm.checkClientSubscriptionLimit(clientKey); err != nil {
-		return nil, nil, err
+		return dgm.openFailed(ctx, hashedParams, clientKey, err)
 	}
-
-	// Check global subscription limit
 	if err = dgm.checkGlobalSubscriptionLimit(); err != nil {
-		return nil, nil, err
+		return dgm.openFailed(ctx, hashedParams, clientKey, err)
 	}
 
 	// Create new subscription
@@ -537,6 +549,7 @@ func (dgm *DirectGRPCSubscriptionManager) StartSubscription(
 	if err != nil {
 		return dgm.openFailed(ctx, hashedParams, clientKey, err)
 	}
+	opened = true
 	return firstReply, repliesChan, nil
 }
 
@@ -565,17 +578,8 @@ func (dgm *DirectGRPCSubscriptionManager) liveSubscriptionOn(hashedParams, url s
 // getting err: the WebSocket manager's last chance (openFailed there), for the same reasons. It
 // is the one whose url selection's walk reaches first.
 func (dgm *DirectGRPCSubscriptionManager) openFailed(ctx context.Context, hashedParams, clientKey string, err error) (*pairingtypes.RelayReply, <-chan *pairingtypes.RelayReply, error) {
-	if !dgm.config.SubscriptionSharingEnabled {
-		return nil, nil, err
-	}
-	dgm.lock.RLock()
-	fallback, found := bestBySelectionOrder(&dgm.subscriptionEndpoints, dgm.liveSubscriptions[hashedParams], grpcEndpointURLOf, nil)
-	dgm.lock.RUnlock()
-	if !found {
-		return nil, nil, err
-	}
-	ack, replies, joinErr := dgm.joinExistingSubscription(ctx, fallback, clientKey, hashedParams)
-	if joinErr != nil {
+	ack, replies, fallback, joined := dgm.joinLastChance(ctx, hashedParams, clientKey)
+	if !joined {
 		return nil, nil, err
 	}
 	utils.FormatInfo("DirectGRPC: could not open a stream of the client's own, so it joined a live one",
@@ -584,6 +588,27 @@ func (dgm *DirectGRPCSubscriptionManager) openFailed(ctx context.Context, hashed
 		utils.LogAttr("reason", err.Error()),
 	)
 	return ack, replies, nil
+}
+
+// joinLastChance joins the client to the live stream for these params whose url selection's walk
+// reaches first, displaced or not: the last chance when the url in rotation cannot take a stream,
+// for the client whose attempt failed (openFailed) and for each client that waited on that attempt.
+// joined is false when sharing is off, when none is live, or when the one found is going away.
+func (dgm *DirectGRPCSubscriptionManager) joinLastChance(ctx context.Context, hashedParams, clientKey string) (ack *pairingtypes.RelayReply, replies <-chan *pairingtypes.RelayReply, fallback *grpcActiveSubscription, joined bool) {
+	if !dgm.config.SubscriptionSharingEnabled {
+		return nil, nil, nil, false
+	}
+	dgm.lock.RLock()
+	fallback, found := bestBySelectionOrder(&dgm.subscriptionEndpoints, dgm.liveSubscriptions[hashedParams], grpcEndpointURLOf, nil)
+	dgm.lock.RUnlock()
+	if !found {
+		return nil, nil, nil, false
+	}
+	ack, replies, joinErr := dgm.joinExistingSubscription(ctx, fallback, clientKey, hashedParams)
+	if joinErr != nil {
+		return nil, nil, nil, false
+	}
+	return ack, replies, fallback, true
 }
 
 // grpcEndpointURLOf is the url sub's upstream stream is open on.

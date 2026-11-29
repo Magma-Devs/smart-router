@@ -198,6 +198,7 @@ any relay, and its fields from what the subscription manager did:
 | --- | --- | --- | --- |
 | sent the request upstream and it answered: a new subscription, the last client's unsubscribe | `ok` | that upstream | one, the request it sent |
 | answered from a subscription already open upstream: a second client's identical subscribe | `ok` | the open subscription's upstream | none |
+| sent the request, which failed upstream, and then answered from a subscription already open on another node: the last chance when the url in rotation cannot take the subscription | `ok` | the open subscription's upstream | one, with the failure, not returned to the client |
 | answered itself: an unsubscribe while other clients share the subscription, an unsubscribe-all | `ok` | `""` | none |
 | sent the request and it failed upstream, including a node's JSON-RPC refusal, which the router does not pass through | `no_answer` | `""` | one, with the failure |
 | sent nothing: its rate limit or subscription caps, no WebSocket upstream configured, an unknown subscription id | `rejected_before_dispatch` | `""` | none |

@@ -684,6 +684,13 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 					safeChannelSender.Close()
 					return existingReply, nil, nil
 				}
+			} else if joinedReply := dwsm.joinLastChance(ctx, hashedParams, clientKey, safeChannelSender, requestID); joinedReply != nil {
+				// The creator could not open a subscription on the url in rotation, and joined a live
+				// one instead (openFailed). A client that waited on it does the same rather than
+				// repeat the attempt: each waiter repeating it queued the clients one attempt apart, a
+				// dial timeout each for a url that hangs (MAG-5405). With none live, it tries for
+				// itself, as before.
+				return joinedReply, repliesChannel, nil
 			}
 			// Failed, retry
 			utils.FormatDebug("DirectWS: pending subscription failed, retrying")
@@ -728,8 +735,14 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 			fmt.Errorf("failed to get WebSocket connection: %w", err))
 	}
 
-	// Create upstream subscription
-	upstreamSub, firstMsg, msgChan, err := dwsm.createUpstreamSubscription(ctx, conn, subscriptionParams, subscribeMethod)
+	// Create upstream subscription. The node answers the subscribe within the budget the pool gives
+	// it to answer a dial (dialTimeout), as no budget of its own exists: a node that took the
+	// connection and never answers would otherwise hold this client, and every client waiting on
+	// it, for as long as its socket lasts, the ingress's frame context having no deadline. Bounded,
+	// the attempt fails like a refusal, and the client takes the last chance (openFailed).
+	subscribeCtx, cancelSubscribe := context.WithTimeout(ctx, pool.dialTimeout)
+	upstreamSub, firstMsg, msgChan, err := dwsm.createUpstreamSubscription(subscribeCtx, conn, subscriptionParams, subscribeMethod)
+	cancelSubscribe()
 	chainlib.SubscriptionUpstreamFrom(ctx).Sent(dwsm.endpointNames.name(selectedEndpoint.Url), startTime, time.Since(startTime), err)
 	if err != nil {
 		pool.NotifySubscriptionRemoved(conn)
@@ -1336,7 +1349,8 @@ func (dwsm *DirectWSSubscriptionManager) joinLiveSubscriptionOn(
 }
 
 // openFailed ends a client's attempt to open a subscription of its own that failed. Its pending
-// entry is settled first, so the clients waiting on it try for themselves.
+// entry is settled first, as failed, so the clients waiting on it take the last chance too rather
+// than repeat the attempt.
 //
 // Then, when a live subscription for these params is left, displaced or not, the client joins it
 // rather than getting err: the url in rotation could not take the subscription, so the last
@@ -1356,11 +1370,7 @@ func (dwsm *DirectWSSubscriptionManager) openFailed(
 	dwsm.settlePendingSubscription(hashedParams, false)
 
 	dwsm.lock.Lock()
-	var joinedReply *pairingtypes.RelayReply
-	fallback, found := bestBySelectionOrder(&dwsm.subscriptionEndpoints, dwsm.liveSubscriptions[hashedParams], upstreamURLOf, nil)
-	if found {
-		joinedReply = dwsm.joinSubscriptionLocked(ctx, fallback, clientKey, safeChannelSender, requestID)
-	}
+	joinedReply, fallback := dwsm.joinLastChanceLocked(ctx, hashedParams, clientKey, safeChannelSender, requestID)
 	dwsm.lock.Unlock()
 
 	if joinedReply == nil {
@@ -1373,6 +1383,39 @@ func (dwsm *DirectWSSubscriptionManager) openFailed(
 		utils.LogAttr("reason", err.Error()),
 	)
 	return joinedReply, repliesChannel, nil
+}
+
+// joinLastChance attaches the client to the live subscription for these params whose url
+// selection's walk reaches first, displaced or not, and returns its subscribe reply; nil when none
+// is live. It is the last chance when the url in rotation cannot take a subscription: for the
+// client whose attempt failed (openFailed), and for each client that waited on that attempt.
+func (dwsm *DirectWSSubscriptionManager) joinLastChance(
+	ctx context.Context,
+	hashedParams string,
+	clientKey string,
+	safeChannelSender *common.SafeChannelSender[*pairingtypes.RelayReply],
+	requestID json.RawMessage,
+) *pairingtypes.RelayReply {
+	dwsm.lock.Lock()
+	defer dwsm.lock.Unlock()
+	joinedReply, _ := dwsm.joinLastChanceLocked(ctx, hashedParams, clientKey, safeChannelSender, requestID)
+	return joinedReply
+}
+
+// joinLastChanceLocked is joinLastChance, also returning the subscription joined. Caller holds
+// dwsm.lock.
+func (dwsm *DirectWSSubscriptionManager) joinLastChanceLocked(
+	ctx context.Context,
+	hashedParams string,
+	clientKey string,
+	safeChannelSender *common.SafeChannelSender[*pairingtypes.RelayReply],
+	requestID json.RawMessage,
+) (*pairingtypes.RelayReply, *directActiveSubscription) {
+	fallback, found := bestBySelectionOrder(&dwsm.subscriptionEndpoints, dwsm.liveSubscriptions[hashedParams], upstreamURLOf, nil)
+	if !found {
+		return nil, nil
+	}
+	return dwsm.joinSubscriptionLocked(ctx, fallback, clientKey, safeChannelSender, requestID), fallback
 }
 
 // joinSubscriptionLocked attaches clientKey to activeSub under a router id of its own and returns

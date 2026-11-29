@@ -30,13 +30,15 @@ func (rpcss *RPCSmartRouterServer) ReportSubscriptionRelay(ctx context.Context, 
 
 // buildSubscriptionRelayEnd reads the manager's record of what it did upstream: a request it sent is
 // the event's one attempt, one answered from a subscription already open has none and names that
-// subscription's upstream, and one the router answered itself names no upstream.
+// subscription's upstream, and one the router answered itself names no upstream. A request that was
+// sent, failed, and was then answered by joining a subscription open on another node (the last
+// chance) has its failed attempt, not returned to the client, and names the joined one's upstream.
 func (rpcss *RPCSmartRouterServer) buildSubscriptionRelayEnd(ctx context.Context, protocolMessage chainlib.ProtocolMessage, start time.Time, err error) *relayEnd {
 	end := rpcss.newRelayEnd(ctx, protocolMessage, start, err)
 	end.selection = relayEndSelectionSubscription
 	upstream := chainlib.SubscriptionUpstreamFrom(ctx).Record()
 	if upstream.Sent {
-		end.attempts = relayEndAttempts{rpcss.subscriptionAttempt(upstream, start, err == nil)}
+		end.attempts = relayEndAttempts{rpcss.subscriptionAttempt(upstream, start, err == nil && !upstream.Joined)}
 	}
 	if err == nil {
 		end.outcome = relayOutcomeOK
@@ -64,7 +66,7 @@ func (rpcss *RPCSmartRouterServer) buildSubscriptionRelayEnd(ctx context.Context
 // that answers with a JSON-RPC error refused the request; any other failure is the transport's.
 func (rpcss *RPCSmartRouterServer) subscriptionAttempt(upstream chainlib.SubscriptionUpstreamRecord, start time.Time, returned bool) relayEndAttempt {
 	attempt := relayEndAttempt{
-		upstream:         upstream.Upstream,
+		upstream:         upstream.SentTo,
 		outcome:          attemptOutcomeOK,
 		latency:          upstream.Latency,
 		returnedToClient: returned,
