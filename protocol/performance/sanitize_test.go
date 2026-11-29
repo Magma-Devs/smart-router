@@ -146,13 +146,13 @@ func TestSanitizeForeignCacheReplyFiltersTrailersLikeHeaders(t *testing.T) {
 	reply := &pairingtypes.RelayReply{
 		Trailers: []pairingtypes.Metadata{
 			{Name: "x-sui-checkpoint-height", Value: "346536121"},
-			{Name: "lava-provider-address", Value: "provider@provider1"},
+			{Name: "router-provider-address", Value: "provider@provider1"},
 			{Name: "x-backend", Value: "fullnode-fra-03"},
 		},
 	}
 	directives := []*spectypes.Header{
 		{Name: "x-sui-checkpoint-height", Kind: spectypes.Header_pass_reply},
-		{Name: "lava-provider-address", Kind: spectypes.Header_pass_reply},
+		{Name: "router-provider-address", Kind: spectypes.Header_pass_reply},
 	}
 
 	SanitizeForeignCacheReply(reply, directives)
