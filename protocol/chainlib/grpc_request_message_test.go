@@ -671,8 +671,21 @@ func TestDecodeAsMessage_AllocatesNothing(t *testing.T) {
 		"a packed list of one-byte varints": wire(nil).bytes(10, packed),
 	} {
 		require.NoError(t, decodeAsMessage(md, body), name)
-		require.Zero(t, testing.AllocsPerRun(5, func() { _ = decodeAsMessage(md, body) }), name)
+		require.Zero(t, leastAllocsPerRun(func() { _ = decodeAsMessage(md, body) }), name)
 	}
+}
+
+// leastAllocsPerRun is the fewest allocations testing.AllocsPerRun reads for f over a few
+// measurements. AllocsPerRun reads the process's malloc count, so work another test left running in
+// the background (a lookup finishing after its test returned) lands in whichever measurement it
+// overlaps. A function that allocates does so in every measurement, so the least of them is its
+// own count.
+func leastAllocsPerRun(f func()) float64 {
+	least := testing.AllocsPerRun(5, f)
+	for attempt := 1; attempt < 5 && least > 0; attempt++ {
+		least = min(least, testing.AllocsPerRun(5, f))
+	}
+	return least
 }
 
 func BenchmarkCheckGrpcRequestMessage(b *testing.B) {
