@@ -1204,6 +1204,51 @@ func (cswp *ConsumerSessionsWithProvider) relayURLs(addon string, extensions []s
 	return urls
 }
 
+// lacksURLForMethod reports whether no url of this provider may take a relay of relayRoute's method
+// by its configuration, health aside: every url that answers relays and serves the add-on and
+// extensions has a methods list, and none names the method. Such a provider cannot serve the
+// request at all, so selection does not offer it, as it does not offer one without the add-on
+// (MAG-5667). A provider with no url for the request's collection is left to the checks that judge
+// it today. Methods lists are set at construction and never written, so no endpoint lock is taken.
+func (cswp *ConsumerSessionsWithProvider) lacksURLForMethod(addon string, extensions []string, relayRoute *RelayRoute) bool {
+	method := relayRoute.method()
+	if method == "" {
+		return false
+	}
+	cswp.Lock.RLock()
+	defer cswp.Lock.RUnlock()
+	listed := false
+	for _, endpoint := range cswp.Endpoints {
+		if !endpoint.ServesDirectRelays() || !endpoint.CheckSupportForServices(addon, extensions) {
+			continue
+		}
+		if _, named := endpoint.Methods[method]; len(endpoint.Methods) == 0 || named {
+			return false
+		}
+		listed = true
+	}
+	return listed
+}
+
+// methodURLsOut reports whether this provider has urls for relayRoute's method, decided by methods
+// lists, and none of them can take the request now. It stays in rotation through urls restricted to
+// other methods, so normal selection passes it over for the request without blocking it. For the
+// request it is out of rotation as a provider whose every url is out is: a last-chance candidate
+// (lastChanceCandidatesLocked), and a sticky session on it moves (MAG-5667). A provider whose urls
+// have no methods lists is judged by inRotation alone, as before.
+func (cswp *ConsumerSessionsWithProvider) methodURLsOut(addon string, extensions []string, relayRoute *RelayRoute) bool {
+	if relayRoute.method() == "" || cswp.lacksURLForMethod(addon, extensions, relayRoute) {
+		return false
+	}
+	cswp.Lock.RLock()
+	listed := false
+	for _, endpoint := range cswp.Endpoints {
+		listed = listed || len(endpoint.Methods) > 0
+	}
+	cswp.Lock.RUnlock()
+	return listed && len(cswp.relayURLs(addon, extensions, relayRoute)) == 0
+}
+
 // endpointsInPickOrderLocked is cswp.Endpoints in the order the url walk tries them.
 //
 // Every url held off after a rate limit moves to the back (heldOff says which); both groups keep

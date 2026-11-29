@@ -941,6 +941,37 @@ func (csm *ConsumerSessionManager) getValidAddresses(addon string, extensions []
 	return csm.addonAddresses[routerKeyString]
 }
 
+// withoutProvidersLackingMethodLocked is addresses without the providers that have no url for
+// relayRoute's method by their configuration (lacksURLForMethod). addresses is not modified: it can
+// be the list getValidAddresses keeps per add-on. csm.lock must be held.
+func (csm *ConsumerSessionManager) withoutProvidersLackingMethodLocked(addresses []string, addon string, extensions []string, relayRoute *RelayRoute) []string {
+	if relayRoute.method() == "" {
+		return addresses
+	}
+	var kept []string
+	for i, address := range addresses {
+		provider := csm.pairing[address]
+		lacks := provider != nil && provider.lacksURLForMethod(addon, extensions, relayRoute)
+		switch {
+		case lacks && kept == nil:
+			kept = append(make([]string, 0, len(addresses)-1), addresses[:i]...)
+		case !lacks && kept != nil:
+			kept = append(kept, address)
+		}
+	}
+	if kept == nil {
+		return addresses
+	}
+	return kept
+}
+
+// methodURLsOutLocked is ConsumerSessionsWithProvider.methodURLsOut for the provider at address in
+// the pairing. csm.lock must be held.
+func (csm *ConsumerSessionManager) methodURLsOutLocked(address string, addon string, extensions []string, relayRoute *RelayRoute) bool {
+	provider := csm.pairing[address]
+	return provider != nil && provider.methodURLsOut(addon, extensions, relayRoute)
+}
+
 // After 2 epochs we need to close all open connections.
 // otherwise golang garbage collector is not closing network connections and they
 // will remain open forever.
@@ -2632,7 +2663,10 @@ func (csm *ConsumerSessionManager) getValidProviderAddresses(ctx context.Context
 func (csm *ConsumerSessionManager) selectProviderAddresses(ctx context.Context, wantedProviders int, ignoredProvidersList map[string]struct{}, triedByThisRequest map[string]struct{}, cu uint64, requestedBlock int64, addon string, extensions []string, relayRoute *RelayRoute, stateful uint32, stickiness string, selectedProvider string, pickOne bool) (addresses []string, err error) {
 	// cs.Lock must be Rlocked here.
 	ignoredProvidersListLength := len(ignoredProvidersList)
-	validAddresses := csm.getValidAddresses(addon, extensions, ctx)
+	// A provider with no url the request's method may take by its configuration cannot serve it, as
+	// one without the add-on cannot: it is not offered, a router-select-provider pin on it is refused
+	// as unavailable, and a sticky session on it moves (MAG-5667).
+	validAddresses := csm.withoutProvidersLackingMethodLocked(csm.getValidAddresses(addon, extensions, ctx), addon, extensions, relayRoute)
 	validAddressesLength := len(validAddresses)
 	totalValidLength := validAddressesLength - ignoredProvidersListLength
 
@@ -2729,7 +2763,7 @@ func (csm *ConsumerSessionManager) selectProviderAddresses(ctx context.Context, 
 				utils.LogAttr("GUID", ctx),
 			)
 		}
-		if slices.Contains(validAddresses, stickysession.Provider) {
+		if slices.Contains(validAddresses, stickysession.Provider) && !csm.methodURLsOutLocked(stickysession.Provider, addon, extensions, relayRoute) {
 			// A provider that is still a valid address but was set aside during this GetSessions
 			// call is BUSY, not unhealthy: its compute units for the epoch are spent, its session
 			// cap is reached, or its connection is not up. The session is not moved for that
@@ -2760,7 +2794,9 @@ func (csm *ConsumerSessionManager) selectProviderAddresses(ctx context.Context, 
 		}
 		// No longer a valid address here: blocked by the health machinery (all endpoints
 		// disabled, consecutive failures), removed from the config, or not serving this request's
-		// addon or extension. That is the one case a sticky session moves (MAG-4826 D1): fall
+		// addon, extension or method. Or every url it has for this request's method is out, which
+		// leaves it out of rotation for the request though another method keeps it unblocked
+		// (methodURLsOut, MAG-5667). That is the one case a sticky session moves (MAG-4826 D1): fall
 		// through to ordinary selection, and the tail of this function re-pins the session to
 		// whatever is chosen.
 		utils.FormatTrace("sticky session provider no longer valid, re-selecting",
@@ -2900,7 +2936,7 @@ func (csm *ConsumerSessionManager) selectProviderAddresses(ctx context.Context, 
 // endpoints do not flip, so they decide here. A provider with a usable endpoint is left to normal
 // selection: one passed over for a failed dial or a session ceiling, or one that already holds a
 // session of this request.
-func (csm *ConsumerSessionManager) lastChanceCandidatesLocked() []*ConsumerSessionsWithProvider {
+func (csm *ConsumerSessionManager) lastChanceCandidatesLocked(addon string, extensions []string, relayRoute *RelayRoute) []*ConsumerSessionsWithProvider {
 	allEndpointsOut := func(pool map[string]*ConsumerSessionsWithProvider, listed func(string) bool) []*ConsumerSessionsWithProvider {
 		var found []*ConsumerSessionsWithProvider
 		for address, provider := range pool {
@@ -2913,7 +2949,11 @@ func (csm *ConsumerSessionManager) lastChanceCandidatesLocked() []*ConsumerSessi
 			// provider it flips in and out of the blocked list like any other. inRotation counts
 			// only the urls a relay can use, the rule the per-provider blocked gauge reads
 			// (MAG-4735), and keeps a websocket-only provider out while its url is up.
-			if provider.inRotation() {
+			//
+			// A provider in rotation whose every url for this request's method is out is out for
+			// the request: normal selection passes it over and nothing blocks it (methodURLsOut,
+			// MAG-5667).
+			if provider.inRotation() && !provider.methodURLsOut(addon, extensions, relayRoute) {
 				continue
 			}
 			found = append(found, provider)
@@ -2997,7 +3037,7 @@ func (csm *ConsumerSessionManager) tryGetConsumerSessionWithProviderFromBlockedP
 		// gets the last chance below: lastChanceCandidatesLocked finds it by its endpoints.
 		// With nothing out to lend, normal selection's answer stands as it was.
 		csm.lock.RLock()
-		if csm.atomicReadCurrentEpoch() != currentEpoch || len(csm.lastChanceCandidatesLocked()) == 0 {
+		if csm.atomicReadCurrentEpoch() != currentEpoch || len(csm.lastChanceCandidatesLocked(addon, extensions, relayRoute)) == 0 {
 			csm.lock.RUnlock()
 			return nil, err
 		}
@@ -3008,7 +3048,7 @@ func (csm *ConsumerSessionManager) tryGetConsumerSessionWithProviderFromBlockedP
 
 	routerKey := NewRouterKey(extensions)
 	// Highest cu used this epoch first: that provider probably has the highest success ratio.
-	for _, consumerSessionsWithProvider := range csm.lastChanceCandidatesLocked() {
+	for _, consumerSessionsWithProvider := range csm.lastChanceCandidatesLocked(addon, extensions, relayRoute) {
 		providerAddress := consumerSessionsWithProvider.PublicAddress
 		// check if we have this provider already.
 		if _, tried := ignoredProviders.triedByThisRequest[providerAddress]; tried {
@@ -4799,7 +4839,7 @@ func (csm *ConsumerSessionManager) stickyCandidate(ctx context.Context, cuNeeded
 	outOfRotation := map[string]struct{}{}
 	for _, address := range csm.getValidAddresses(addon, extensions, ctx) {
 		provider := csm.pairing[address]
-		if provider == nil || !provider.inRotation() || (scoped && len(provider.relayURLs(addon, extensions, relayRoute)) == 0) {
+		if provider == nil || !provider.inRotation() || (scoped && len(provider.relayURLs(addon, extensions, relayRoute)) == 0) || provider.methodURLsOut(addon, extensions, relayRoute) {
 			outOfRotation[address] = struct{}{}
 		}
 	}

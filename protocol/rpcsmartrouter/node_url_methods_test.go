@@ -129,3 +129,108 @@ func TestNodeUrlMethodsListPartitionsRelaysByMethod(t *testing.T) {
 		})
 	}
 }
+
+// relayMethodStatus sends method through the listener with headers, as a client would, and returns
+// the reply's HTTP status.
+func relayMethodStatus(t *testing.T, server *RPCSmartRouterServer, method, params string, headers map[string]string) int {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	body := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":%q,"params":%s}`, method, params)
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+server.GetListeningAddress()+"/", strings.NewReader(body))
+	require.NoError(t, err)
+	request.Header.Set("Content-Type", "application/json")
+	for name, value := range headers {
+		request.Header.Set(name, value)
+	}
+	response, err := http.DefaultClient.Do(request)
+	require.NoError(t, err)
+	_, err = io.Copy(io.Discard, response.Body)
+	require.NoError(t, err)
+	require.NoError(t, response.Body.Close())
+	return response.StatusCode
+}
+
+// switchOffURL takes the booted endpoint for url out of rotation, as repeated relay failures do.
+func switchOffURL(t *testing.T, server *RPCSmartRouterServer, url string) *routersession.Endpoint {
+	t.Helper()
+	for _, direct := range server.sessionManager.GetAllDirectRPCEndpoints() {
+		if direct.Endpoint.NetworkAddress != url {
+			continue
+		}
+		for range routersession.MaxConsecutiveConnectionAttempts {
+			direct.Endpoint.MarkUnhealthy(routersession.EndpointDisableUnreachable)
+		}
+		require.False(t, direct.Endpoint.IsEnabled())
+		return direct.Endpoint
+	}
+	require.Failf(t, "no booted endpoint", "url %s", url)
+	return nil
+}
+
+const methodsTestBalanceParams = `["0x1111111111111111111111111111111111111111","latest"]`
+
+// 787-1, through the real boot: one provider, A with no list switched off, B restricted to
+// eth_call. eth_getBalance has no url in rotation on the provider, and B keeps it unblocked. The
+// last chance lends A, which answers (and its answer brings A back, as any lent url's does). Before,
+// the client got HTTP 500 "No pairings available." and no node was asked.
+func TestNodeUrlMethodsListLendsAMethodWhoseUrlsAreOut(t *testing.T) {
+	a, b := newMethodNode(t), newMethodNode(t)
+	server := bootETH1Endpoint(t, []*routersession.RPCStaticProviderEndpoint{{
+		Name: "fakeprovider1", ChainID: "ETH1", ApiInterface: "jsonrpc",
+		NodeUrls: []common.NodeUrl{{Url: a.url}, {Url: b.url, Methods: []string{"eth_call"}}},
+	}}, nil, nil)
+	catchAll := switchOffURL(t, server, a.url)
+	beforeA, beforeB := a.counts()["eth_getBalance"], b.counts()["eth_getBalance"]
+	require.False(t, catchAll.IsEnabled(), "premise: A is still off when the request arrives, so only a lend reaches it")
+
+	require.Equal(t, http.StatusOK, relayMethodStatus(t, server, "eth_getBalance", methodsTestBalanceParams, nil))
+	require.Equal(t, beforeA+1, a.counts()["eth_getBalance"], "A is lent the request")
+	require.Equal(t, beforeB, b.counts()["eth_getBalance"], "B takes only eth_call")
+}
+
+// 787-1 with stickiness, through the real boot: sessions are pinned while every url is up, then the
+// first provider's url for eth_getBalance goes out. A session pinned to it moves to the second
+// provider, as from a blocked provider. Before, every eth_getBalance of those sessions got HTTP 500.
+func TestNodeUrlMethodsListMovesAStickySessionWhoseUrlsForTheMethodAreOut(t *testing.T) {
+	const sessions = 16
+	a, b, c := newMethodNode(t), newMethodNode(t), newMethodNode(t)
+	server := bootETH1Endpoint(t, []*routersession.RPCStaticProviderEndpoint{
+		{Name: "fakeprovider1", ChainID: "ETH1", ApiInterface: "jsonrpc", NodeUrls: []common.NodeUrl{{Url: a.url}, {Url: b.url, Methods: []string{"eth_call"}}}},
+		{Name: "fakeprovider2", ChainID: "ETH1", ApiInterface: "jsonrpc", NodeUrls: []common.NodeUrl{{Url: c.url}}},
+	}, nil, nil)
+	sticky := func(i int) map[string]string {
+		return map[string]string{common.STICKINESS_HEADER_NAME: fmt.Sprintf("session-%d", i)}
+	}
+	beforeA := a.counts()["eth_getBalance"]
+	for i := range sessions {
+		require.Equal(t, http.StatusOK, relayMethodStatus(t, server, "eth_getBalance", methodsTestBalanceParams, sticky(i)))
+	}
+	require.Positive(t, a.counts()["eth_getBalance"]-beforeA, "premise: some sessions are pinned to the first provider")
+
+	switchOffURL(t, server, a.url)
+	for i := range sessions {
+		require.Equal(t, http.StatusOK, relayMethodStatus(t, server, "eth_getBalance", methodsTestBalanceParams, sticky(i)), "session %d", i)
+	}
+}
+
+// 787-2, through the real boot: the second provider's only url is restricted to eth_call, so it has
+// no url for eth_getBalance at all. A sticky session is never pinned to it for eth_getBalance, and
+// every request is served. Before, about half the sessions were pinned to it and failed both
+// requests with HTTP 500.
+func TestNodeUrlMethodsListNeverPinsAStickySessionWhereTheMethodHasNoUrl(t *testing.T) {
+	const sessions = 16
+	a, b := newMethodNode(t), newMethodNode(t)
+	server := bootETH1Endpoint(t, []*routersession.RPCStaticProviderEndpoint{
+		{Name: "fakeprovider1", ChainID: "ETH1", ApiInterface: "jsonrpc", NodeUrls: []common.NodeUrl{{Url: a.url}}},
+		{Name: "fakeprovider2", ChainID: "ETH1", ApiInterface: "jsonrpc", NodeUrls: []common.NodeUrl{{Url: b.url, Methods: []string{"eth_call"}}}},
+	}, nil, nil)
+	beforeB := b.counts()["eth_getBalance"]
+	for i := range sessions {
+		headers := map[string]string{common.STICKINESS_HEADER_NAME: fmt.Sprintf("session-%d", i)}
+		for request := range 2 {
+			require.Equal(t, http.StatusOK, relayMethodStatus(t, server, "eth_getBalance", methodsTestBalanceParams, headers), "session %d, request %d", i, request)
+		}
+	}
+	require.Equal(t, beforeB, b.counts()["eth_getBalance"], "the eth_call url never takes eth_getBalance")
+}
