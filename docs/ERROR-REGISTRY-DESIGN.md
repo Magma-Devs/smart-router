@@ -230,7 +230,7 @@ A chain's family comes from its spec's imports. `protocol/common/error_registry.
 | `Solana` | SOLANA |
 | `Bitcoin` | BTC |
 | `CosmosSDK` | IBC, TENDERMINT, ETHERMINT, COSMOSWASM, COSMOSSDK45DEP |
-| `Starknet` | STRK, STRKS |
+| `Starknet` | STRK |
 | `Aptos` | APT1 |
 | `Sui` | SUI |
 | `NEAR` | NEAR |
