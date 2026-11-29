@@ -1,5 +1,7 @@
 package common
 
+import spectypes "github.com/magma-Devs/smart-router/types/spec"
+
 // ---------------------------------------------------------------------------
 // Layer A: Protocol Errors (Internal) — range 1000-1999
 // Errors raised from within the router itself — not from nodes or chains.
@@ -470,20 +472,24 @@ var (
 	RouterErrorNodeBitcoinWarmup = registerError(&RouterError{
 		Code: 2101, Name: "NODE_BITCOIN_WARMUP", Category: CategoryExternal,
 		Description: "Node still warming up (RPC_IN_WARMUP, Bitcoin -28)", Retryable: true,
+		Class: spectypes.ErrorClassC5,
 	})
 	RouterErrorNodeBitcoinInitialDownload = registerError(&RouterError{
 		Code: 2102, Name: "NODE_BITCOIN_INITIAL_DOWNLOAD", Category: CategoryExternal,
 		Description: "Node in initial block download (RPC_CLIENT_IN_INITIAL_DOWNLOAD, Bitcoin -10)", Retryable: true,
+		Class: spectypes.ErrorClassC5,
 	})
 	RouterErrorNodeBitcoinNotConnected = registerError(&RouterError{
 		Code: 2103, Name: "NODE_BITCOIN_NOT_CONNECTED", Category: CategoryExternal,
 		Description: "Node not connected / shutting down (RPC_CLIENT_NOT_CONNECTED, Bitcoin -9)", Retryable: true,
+		Class: spectypes.ErrorClassC5,
 	})
 
 	// Solana node errors (2150-2169)
 	RouterErrorNodeSolanaUnhealthy = registerError(&RouterError{
 		Code: 2150, Name: "NODE_SOLANA_UNHEALTHY", Category: CategoryExternal,
 		Description: "Solana node behind/unhealthy (-32005)", Retryable: true,
+		Class: spectypes.ErrorClassC5,
 	})
 )
 
@@ -639,40 +645,49 @@ var (
 		Code: 3303, Name: "CHAIN_SOLANA_LEDGER_JUMP", Category: CategoryExternal,
 		SubCategory: SubCategoryDataScope,
 		Description: "Missing due to ledger jump/snapshot (-32007)", Retryable: true,
+		Class: spectypes.ErrorClassC3, Reason: spectypes.ErrorReasonPruned,
 	})
 	RouterErrorChainSolanaBlockhashNotFound = registerError(&RouterError{
 		Code: 3304, Name: "CHAIN_SOLANA_BLOCKHASH_NOT_FOUND", Category: CategoryExternal,
 		Description: "Blockhash not found/expired", Retryable: false,
+		Class: spectypes.ErrorClassC2,
 	})
 	RouterErrorChainSolanaSimulationFailed = registerError(&RouterError{
 		Code: 3305, Name: "CHAIN_SOLANA_SIMULATION_FAILED", Category: CategoryExternal,
 		Description: "Transaction simulation failed (-32002)", Retryable: false,
+		Class: spectypes.ErrorClassC2,
 	})
 	RouterErrorChainSolanaSignatureVerifyFailed = registerError(&RouterError{
 		Code: 3306, Name: "CHAIN_SOLANA_SIGNATURE_VERIFY_FAILED", Category: CategoryExternal,
 		Description: "Signature verification failure (-32003)", Retryable: false,
+		Class: spectypes.ErrorClassC2,
 	})
 	RouterErrorChainSolanaExcludedFromIndex = registerError(&RouterError{
 		Code: 3307, Name: "CHAIN_SOLANA_EXCLUDED_FROM_INDEX", Category: CategoryExternal,
 		Description: "Excluded from account secondary indexes (-32010)", Retryable: false,
+		Class: spectypes.ErrorClassC2,
 	})
 	RouterErrorChainSolanaSignatureLengthMismatch = registerError(&RouterError{
 		Code: 3308, Name: "CHAIN_SOLANA_SIGNATURE_LENGTH_MISMATCH", Category: CategoryExternal,
 		Description: "Incorrectly formatted signature (-32013)", Retryable: false,
+		Class: spectypes.ErrorClassC2,
 	})
 	RouterErrorChainSolanaBlockStatusUnavailable = registerError(&RouterError{
 		Code: 3309, Name: "CHAIN_SOLANA_BLOCK_STATUS_UNAVAILABLE", Category: CategoryExternal,
 		SubCategory: SubCategoryDataScope,
 		Description: "Block status unavailable (-32014)", Retryable: true,
+		Class: spectypes.ErrorClassC3, Reason: spectypes.ErrorReasonBehind,
 	})
 	RouterErrorChainSolanaTxVersionUnsupported = registerError(&RouterError{
 		Code: 3310, Name: "CHAIN_SOLANA_TX_VERSION_UNSUPPORTED", Category: CategoryExternal,
 		Description: "Transaction version not supported (-32015)", Retryable: false,
+		Class: spectypes.ErrorClassC2,
 	})
 	RouterErrorChainSolanaMinContextSlotNotReached = registerError(&RouterError{
 		Code: 3311, Name: "CHAIN_SOLANA_MIN_CONTEXT_SLOT_NOT_REACHED", Category: CategoryExternal,
 		SubCategory: SubCategoryDataScope,
 		Description: "Minimum context slot not reached (-32016)", Retryable: true,
+		Class: spectypes.ErrorClassC3, Reason: spectypes.ErrorReasonBehind,
 	})
 
 	// Starknet-specific (3320-3349) — Tier 2
@@ -680,68 +695,84 @@ var (
 	RouterErrorChainStarknetFailedToReceiveTx = registerError(&RouterError{
 		Code: 3320, Name: "CHAIN_STARKNET_FAILED_TO_RECEIVE_TX", Category: CategoryExternal,
 		Description: "Sequencer rejected transaction (code 1)", Retryable: false,
+		Class: spectypes.ErrorClassC2,
 	})
 	RouterErrorChainStarknetClassNotFound = registerError(&RouterError{
 		Code: 3321, Name: "CHAIN_STARKNET_CLASS_NOT_FOUND", Category: CategoryExternal,
 		Description: "Class hash not found (code 28)", Retryable: false,
+		Class: spectypes.ErrorClassC2,
 	})
 	RouterErrorChainStarknetCompilationFailed = registerError(&RouterError{
 		Code: 3322, Name: "CHAIN_STARKNET_COMPILATION_FAILED", Category: CategoryExternal,
 		Description: "Sierra to CASM compilation failed (code 56)", Retryable: false,
+		Class: spectypes.ErrorClassC2,
 	})
 	RouterErrorChainStarknetClassAlreadyDeclared = registerError(&RouterError{
 		Code: 3323, Name: "CHAIN_STARKNET_CLASS_ALREADY_DECLARED", Category: CategoryExternal,
 		Description: "Class already declared (code 51)", Retryable: false,
+		Class: spectypes.ErrorClassC2,
 	})
 	RouterErrorChainStarknetContractError = registerError(&RouterError{
 		Code: 3324, Name: "CHAIN_STARKNET_CONTRACT_ERROR", Category: CategoryExternal,
 		Description: "Contract error during execution (code 40)", Retryable: false,
+		Class: spectypes.ErrorClassC2,
 	})
 	RouterErrorChainStarknetTxExecError = registerError(&RouterError{
 		Code: 3325, Name: "CHAIN_STARKNET_TX_EXEC_ERROR", Category: CategoryExternal,
 		Description: "Transaction execution error (code 41)", Retryable: false,
+		Class: spectypes.ErrorClassC2,
 	})
 	RouterErrorChainStarknetInvalidNonce = registerError(&RouterError{
 		Code: 3326, Name: "CHAIN_STARKNET_INVALID_NONCE", Category: CategoryExternal,
 		Description: "Invalid transaction nonce (code 52)", Retryable: false,
+		Class: spectypes.ErrorClassC2,
 	})
 	RouterErrorChainStarknetInsufficientFee = registerError(&RouterError{
 		Code: 3327, Name: "CHAIN_STARKNET_INSUFFICIENT_FEE", Category: CategoryExternal,
 		Description: "Insufficient max fee (code 53)", Retryable: false,
+		Class: spectypes.ErrorClassC2,
 	})
 	RouterErrorChainStarknetInsufficientBalance = registerError(&RouterError{
 		Code: 3328, Name: "CHAIN_STARKNET_INSUFFICIENT_BALANCE", Category: CategoryExternal,
 		Description: "Insufficient account balance (code 54)", Retryable: false,
+		Class: spectypes.ErrorClassC2,
 	})
 	RouterErrorChainStarknetValidationFailure = registerError(&RouterError{
 		Code: 3329, Name: "CHAIN_STARKNET_VALIDATION_FAILURE", Category: CategoryExternal,
 		Description: "Account validation failed (code 55)", Retryable: false,
+		Class: spectypes.ErrorClassC2,
 	})
 	RouterErrorChainStarknetContractNotFound = registerError(&RouterError{
 		Code: 3330, Name: "CHAIN_STARKNET_CONTRACT_NOT_FOUND", Category: CategoryExternal,
 		Description: "Contract address not found (code 20)", Retryable: false,
+		Class: spectypes.ErrorClassC2,
 	})
 	RouterErrorChainStarknetBlockNotFound = registerError(&RouterError{
 		Code: 3331, Name: "CHAIN_STARKNET_BLOCK_NOT_FOUND", Category: CategoryExternal,
 		SubCategory: SubCategoryDataScope,
 		Description: "Block not found (code 24)", Retryable: true,
+		Class: spectypes.ErrorClassC3, Reason: spectypes.ErrorReasonNotFound,
 	})
 	RouterErrorChainStarknetTxHashNotFound = registerError(&RouterError{
 		Code: 3332, Name: "CHAIN_STARKNET_TX_HASH_NOT_FOUND", Category: CategoryExternal,
 		SubCategory: SubCategoryDataScope,
 		Description: "Transaction hash not found (code 29)", Retryable: true,
+		Class: spectypes.ErrorClassC3, Reason: spectypes.ErrorReasonNotFound,
 	})
 	RouterErrorChainStarknetDuplicateTx = registerError(&RouterError{
 		Code: 3333, Name: "CHAIN_STARKNET_DUPLICATE_TX", Category: CategoryExternal,
 		Description: "Duplicate transaction in mempool (code 59)", Retryable: false,
+		Class: spectypes.ErrorClassC2,
 	})
 	RouterErrorChainStarknetTxVersionUnsupported = registerError(&RouterError{
 		Code: 3334, Name: "CHAIN_STARKNET_TX_VERSION_UNSUPPORTED", Category: CategoryExternal,
 		Description: "Unsupported transaction version (code 61)", Retryable: false,
+		Class: spectypes.ErrorClassC2,
 	})
 	RouterErrorChainStarknetUnexpectedError = registerError(&RouterError{
 		Code: 3335, Name: "CHAIN_STARKNET_UNEXPECTED_ERROR", Category: CategoryExternal,
 		Description: "Unexpected server error (code 63)", Retryable: true,
+		Class: spectypes.ErrorClassC5,
 	})
 
 	// Bitcoin/UTXO-specific (3340-3359) — Tier 2
@@ -749,18 +780,22 @@ var (
 	RouterErrorChainBitcoinVerifyError = registerError(&RouterError{
 		Code: 3341, Name: "CHAIN_BITCOIN_VERIFY_ERROR", Category: CategoryExternal,
 		Description: "Transaction/block verification failed (RPC_VERIFY_ERROR, Bitcoin -25)", Retryable: false,
+		Class: spectypes.ErrorClassC2,
 	})
 	RouterErrorChainBitcoinVerifyRejected = registerError(&RouterError{
 		Code: 3342, Name: "CHAIN_BITCOIN_VERIFY_REJECTED", Category: CategoryExternal,
 		Description: "Transaction rejected by network rules (RPC_VERIFY_REJECTED, Bitcoin -26)", Retryable: false,
+		Class: spectypes.ErrorClassC2,
 	})
 	RouterErrorChainBitcoinAlreadyInChain = registerError(&RouterError{
 		Code: 3343, Name: "CHAIN_BITCOIN_ALREADY_IN_CHAIN", Category: CategoryExternal,
 		Description: "Transaction already confirmed (RPC_VERIFY_ALREADY_IN_CHAIN, Bitcoin -27)", Retryable: false,
+		Class: spectypes.ErrorClassC2,
 	})
 	RouterErrorChainBitcoinWalletInsufficientFunds = registerError(&RouterError{
 		Code: 3344, Name: "CHAIN_BITCOIN_WALLET_INSUFFICIENT_FUNDS", Category: CategoryExternal,
 		Description: "Wallet UTXO coin selection failed (RPC_WALLET_INSUFFICIENT_FUNDS, Bitcoin -6). Distinct from EVM CHAIN_INSUFFICIENT_FUNDS (3003) which is a tx submission failure.", Retryable: false,
+		Class: spectypes.ErrorClassC2,
 	})
 	// CHAIN_BITCOIN_INVALID_PARAMETER: an RPC_INVALID_PARAMETER (-8) that no narrower Bitcoin row
 	// reads (MAG-4448). bitcoind raises -8 for a parameter the caller got wrong and for this node's
@@ -771,6 +806,7 @@ var (
 		Code: 3345, Name: "CHAIN_BITCOIN_INVALID_PARAMETER", Category: CategoryExternal,
 		SubCategory: SubCategoryDataScope,
 		Description: "Invalid parameter, or a parameter this node cannot serve (RPC_INVALID_PARAMETER, Bitcoin -8); another provider may answer", Retryable: true,
+		Class: spectypes.ErrorClassC3, Reason: spectypes.ErrorReasonMethodOff,
 	})
 	// CHAIN_BITCOIN_INVALID_ADDRESS_OR_KEY: an RPC_INVALID_ADDRESS_OR_KEY (-5) that no narrower
 	// Bitcoin row reads (MAG-4448). bitcoind raises -5 for a key or descriptor the caller got wrong
@@ -782,6 +818,7 @@ var (
 		Code: 3346, Name: "CHAIN_BITCOIN_INVALID_ADDRESS_OR_KEY", Category: CategoryExternal,
 		SubCategory: SubCategoryDataScope,
 		Description: "A key, address or object this node rejects or does not hold (RPC_INVALID_ADDRESS_OR_KEY, Bitcoin -5); another provider may answer", Retryable: true,
+		Class: spectypes.ErrorClassC3, Reason: spectypes.ErrorReasonNotFound,
 	})
 	// CHAIN_BITCOIN_DESERIALIZATION_ERROR: RPC_DESERIALIZATION_ERROR (-22), raw data the request
 	// carries that bitcoind cannot decode: a transaction ("TX decode failed"), a PSBT, a block or a
@@ -793,6 +830,7 @@ var (
 	RouterErrorChainBitcoinDeserializationError = registerError(&RouterError{
 		Code: 3347, Name: "CHAIN_BITCOIN_DESERIALIZATION_ERROR", Category: CategoryExternal,
 		Description: "Raw data in the request could not be decoded (RPC_DESERIALIZATION_ERROR, Bitcoin -22)", Retryable: false,
+		Class: spectypes.ErrorClassC2,
 	})
 	// CHAIN_BITCOIN_TYPE_ERROR: RPC_TYPE_ERROR (-3), a parameter whose JSON type the method does not
 	// take (MAG-5674). bitcoind versions disagree on some of them, so another provider is asked and
@@ -804,6 +842,7 @@ var (
 		Code: 3348, Name: "CHAIN_BITCOIN_TYPE_ERROR", Category: CategoryExternal,
 		SubCategory: SubCategoryDataScope,
 		Description: "A parameter of a type this node does not take (RPC_TYPE_ERROR, Bitcoin -3); another provider may answer", Retryable: true,
+		Class: spectypes.ErrorClassC3, Reason: spectypes.ErrorReasonVersion,
 	})
 
 	// NEAR-specific (3360-3379) — Tier 2
@@ -812,19 +851,23 @@ var (
 		Code: 3360, Name: "CHAIN_NEAR_UNKNOWN_BLOCK", Category: CategoryExternal,
 		SubCategory: SubCategoryDataScope,
 		Description: "Block not found or garbage-collected (UNKNOWN_BLOCK)", Retryable: true,
+		Class: spectypes.ErrorClassC3, Reason: spectypes.ErrorReasonNotFound,
 	})
 	RouterErrorChainNEARUnknownChunk = registerError(&RouterError{
 		Code: 3361, Name: "CHAIN_NEAR_UNKNOWN_CHUNK", Category: CategoryExternal,
 		SubCategory: SubCategoryDataScope,
 		Description: "Chunk not found (UNKNOWN_CHUNK)", Retryable: true,
+		Class: spectypes.ErrorClassC3, Reason: spectypes.ErrorReasonNotFound,
 	})
 	RouterErrorChainNEARInvalidShardID = registerError(&RouterError{
 		Code: 3362, Name: "CHAIN_NEAR_INVALID_SHARD_ID", Category: CategoryExternal,
 		Description: "Shard ID does not exist (INVALID_SHARD_ID)", Retryable: false,
+		Class: spectypes.ErrorClassC2,
 	})
 	RouterErrorChainNEARNotSyncedYet = registerError(&RouterError{
 		Code: 3363, Name: "CHAIN_NEAR_NOT_SYNCED_YET", Category: CategoryExternal,
 		Description: "Node still syncing (NOT_SYNCED_YET)", Retryable: true,
+		Class: spectypes.ErrorClassC5,
 	})
 )
 
