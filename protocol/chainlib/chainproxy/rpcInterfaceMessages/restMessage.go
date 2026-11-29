@@ -111,7 +111,7 @@ var aptosSubmitPaths = map[string]struct{}{"/transactions": {}, "/transactions/b
 
 // aptosServerErrorMessage writes a 5xx on an Aptos transaction submit whose body is an Aptos API
 // error, {"message", "error_code"}, as common.AptosErrorMessage, so the registry reads it by its
-// error_code and not by its free text (MAG-5760). Aptos refuses a transaction its mempool does not
+// error_code and not by its free text. Aptos refuses a transaction its mempool does not
 // take with such a body under 507, and the Aptos rows claim that reply as the node's answer
 // (common.ChainClaimsServerErrorReply). The reader does not know the chain, so it reads the shape on
 // the submit paths only, as checkTronServletError reads java-tron's on java-tron's paths. Any other

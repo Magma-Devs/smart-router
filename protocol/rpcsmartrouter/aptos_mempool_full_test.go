@@ -24,7 +24,7 @@ import (
 	"github.com/magma-Devs/smart-router/utils/rand"
 )
 
-// MAG-5760 end to end: Aptos refuses a submitted transaction its mempool will not take with HTTP 507
+// End to end: Aptos refuses a submitted transaction its mempool will not take with HTTP 507
 // and its own error body, error_code mempool_is_full (aptos-core api/src/transactions.rs). That body
 // is the node's answer, read by the Aptos row, so the submit is a node error the broadcast waits
 // past, and no endpoint is blamed for it. A 507 no Aptos row claims stays a provider fault.

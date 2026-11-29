@@ -3,7 +3,7 @@ package common
 import "regexp"
 
 // ---------------------------------------------------------------------------
-// A chain's own error under a REST 5xx that no status row names (MAG-5760)
+// A chain's own error under a REST 5xx that no status row names
 // ---------------------------------------------------------------------------
 //
 // A REST 5xx that no status row names (505-511, 528, 529, 531-599) is NODE_UNLISTED_SERVER_ERROR:

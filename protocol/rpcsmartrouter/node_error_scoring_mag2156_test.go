@@ -119,7 +119,7 @@ func TestShouldFailSessionForResult_MAG2156(t *testing.T) {
 	}
 }
 
-// MAG-5760: a chain's own error claimed under a REST 5xx no status row names is scored by its row's
+// A chain's own error claimed under a REST 5xx no status row names is scored by its row's
 // verdict, as the same answer inside a 2xx would be; a bare 5xx is still a failure, and a GraphQL
 // read's own verdict under a 5xx keeps the status scoring it had.
 func TestShouldFailSessionForResult_AChainClaimedServerError(t *testing.T) {

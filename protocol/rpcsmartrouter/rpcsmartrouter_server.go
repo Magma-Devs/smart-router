@@ -2785,8 +2785,8 @@ func shouldFailSessionForResult(err error, relayResult *common.RelayResult) bool
 	// clause that 13/14/15 are "gRPC 5xx" and 8 is "gRPC 429" would re-score them ahead of the
 	// carve-outs and undo the rate-limit exemption that direct_rpc_relay.go just classified.
 	//
-	// A chain's own error claimed under a REST 5xx no status row names (IsChainClaimedServerError,
-	// MAG-5760) is scored by its row's verdict, through the node-error carve-outs below, as the same
+	// A chain's own error claimed under a REST 5xx no status row names (IsChainClaimedServerError)
+	// is scored by its row's verdict, through the node-error carve-outs below, as the same
 	// answer inside a 2xx would be. A verdict that puts the endpoint at fault is retryable and still
 	// scored there.
 	if (relayResult.StatusCode >= 500 && !relayResult.IsChainClaimedServerError) || relayResult.StatusCode == 429 {
@@ -6393,7 +6393,7 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 	// same body under a 500 or a 503 already was. A fault verdict still marks the endpoint
 	// unhealthy, through the IsNodeAtFault arm below. A 429 still takes this branch. So is a REST
 	// reply under a 5xx no status row names whose body its chain's own row reads as the node's
-	// error, such as Aptos's 507 mempool_is_full (common.ChainClaimsServerErrorReply, MAG-5760).
+	// error, such as Aptos's 507 mempool_is_full (common.ChainClaimsServerErrorReply).
 	statusCode := result.StatusCode
 	carriesNodeReply := result.IsNodeError &&
 		(result.IsOwnVerdict || rpcInterfaceMessages.ServerErrorIsNodeReply(statusCode, result.Reply.GetData()))
@@ -6519,7 +6519,7 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 	relayResult.IsNodeCapability = result.IsNodeCapability
 	relayResult.IsNodeAtFault = result.IsNodeAtFault
 	// The session release reads it: a chain's error claimed under a REST 5xx is scored by its row's
-	// verdict, not by its status (shouldFailSessionForResult, MAG-5760).
+	// verdict, not by its status (shouldFailSessionForResult).
 	relayResult.IsChainClaimedServerError = result.IsChainClaimedServerError
 	relayResult.ProviderInfo = result.ProviderInfo
 	if relayResult.Reply != nil {

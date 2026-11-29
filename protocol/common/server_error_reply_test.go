@@ -6,7 +6,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// MAG-5760: Aptos answers a transaction its mempool does not take with 507 and error_code
+// Aptos answers a transaction its mempool does not take with 507 and error_code
 // mempool_is_full. The Aptos row reads it by that error_code, and claims the reply as the node's
 // answer, since 507 is a 5xx no status row names.
 func TestAptosMempoolFullRow(t *testing.T) {

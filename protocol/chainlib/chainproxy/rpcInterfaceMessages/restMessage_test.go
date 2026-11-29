@@ -921,7 +921,7 @@ func TestRestMessage_BlockModeOutcomeIsNoRefusal(t *testing.T) {
 	}
 }
 
-// MAG-5760: a 5xx on an Aptos transaction submit whose body is an Aptos API error is read with its
+// A 5xx on an Aptos transaction submit whose body is an Aptos API error is read with its
 // error_code, so the registry reads it by that code. Any other path or body, and an Aptos error
 // under a status below 500, keep extractErrorMessage's reading.
 func TestRestMessage_CheckResponseError_AptosServerError(t *testing.T) {
