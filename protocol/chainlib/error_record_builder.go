@@ -6,6 +6,7 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/common"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
+	"google.golang.org/protobuf/encoding/protojson"
 )
 
 // RecordsFromReply builds the error records (common.ErrorRecord, PRD §3.1; MAG-5595) of a reply the
@@ -59,8 +60,9 @@ func RecordsFromReply(policy *spectypes.ErrorsSection, apiInterface, method stri
 		return []common.ErrorRecord{{Interface: spectypes.APIInterfaceGraphQL, Status: status, Text: firstNonEmpty(checkerText, bareBodyText(records))}}
 	case spectypes.APIInterfaceGrpc:
 		// status is the gRPC status code. The body is the router's own rendering of the node's
-		// status ({"error_message", "error_code"}, routersession.GRPCNodeErrorResponse); the text is
-		// the node's message. Details reach the record once MAG-5129 carries them.
+		// status ({"error_message", "error_code", "error_details"}, routersession.GRPCNodeErrorResponse);
+		// the text is the node's message, and the detail the node's status details (MAG-5129), which a
+		// spec row reads with field: detail (grpcErrorDetails).
 		text := checkerText
 		if text == "" {
 			text = grpcErrorMessage(body)
@@ -71,7 +73,7 @@ func RecordsFromReply(policy *spectypes.ErrorsSection, apiInterface, method stri
 		if status == 0 || status == http.StatusOK {
 			return []common.ErrorRecord{{Interface: spectypes.APIInterfaceGrpc, Text: text, InSuccess: true}}
 		}
-		_, records := common.ReadGRPCReply(status, text, nil, false)
+		_, records := common.ReadGRPCReply(status, text, grpcErrorDetails(body), false)
 		return records
 	default:
 		return []common.ErrorRecord{{Interface: apiInterface, Status: status, Text: checkerText}}
@@ -112,6 +114,45 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
+}
+
+// grpcErrorDetails is the node's status details out of the router's gRPC node-error body, as the
+// JSON array a record's detail holds for gRPC: each detail as protojson writes an Any, its type url
+// under "@type" beside its fields, for a type the router links (the google.rpc details); a detail
+// of a type it does not link as its type url and its value (base64). nil when the body carries none.
+// The details were masked before they were written (routersession.redactStatusDetails).
+func grpcErrorDetails(body []byte) json.RawMessage {
+	var rendered GrpcNodeErrorResponse
+	if json.Unmarshal(body, &rendered) != nil || len(rendered.ErrorDetails) == 0 {
+		return nil
+	}
+	details := rendered.Status().Proto().GetDetails()
+	if len(details) == 0 {
+		return nil
+	}
+	items := make([]json.RawMessage, 0, len(details))
+	for _, detail := range details {
+		if item, err := protojson.Marshal(detail); err == nil {
+			items = append(items, item)
+			continue
+		}
+		item, err := json.Marshal(struct {
+			Type  string `json:"@type"`
+			Value []byte `json:"value"`
+		}{detail.GetTypeUrl(), detail.GetValue()})
+		if err != nil {
+			continue
+		}
+		items = append(items, item)
+	}
+	if len(items) == 0 {
+		return nil
+	}
+	encoded, err := json.Marshal(items)
+	if err != nil {
+		return nil
+	}
+	return encoded
 }
 
 // grpcErrorMessage is the node's status message out of the router's gRPC node-error body.
