@@ -23,6 +23,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
 	"github.com/magma-Devs/smart-router/protocol/relaycore"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils/rand"
 )
 
@@ -246,8 +247,8 @@ func TestJSONRPCRead_HTTP2SlowDownHoldsTheProviderOffUnscored_MAG5487(t *testing
 
 // A write whose every copy got a slow-down is not sent to the backup, and each primary is held off
 // and not scored. When the server took each copy's stream the transaction may be on its way, so the
-// write is reported unclear, as a lost answer. When it received none, the write did not run, and the
-// failure is the answer.
+// write is reported unclear, as a lost answer. When it received none, the write did not run: the
+// failure is the answer, and on JSON-RPC the router says the write was not sent (MAG-5232).
 func TestWrite_HTTP2SlowDownOnEveryCopy_MAG5487(t *testing.T) {
 	rand.InitRandomSeed()
 	for _, tc := range writeInterfaceCases[:2] {
@@ -257,7 +258,7 @@ func TestWrite_HTTP2SlowDownOnEveryCopy_MAG5487(t *testing.T) {
 				chainParser := tc.parser(t)
 				router := newSlowDownRouter(t, tc, chainParser, realHTTP2SlowDown(t, slowDown.answer), 2, tc.success)
 
-				_, err := sendWrite(t, tc, chainParser, router.server)
+				result, err := sendWrite(t, tc, chainParser, router.server)
 				var unclear *unclearWriteError
 				if slowDown.mayHaveReached {
 					require.ErrorAs(t, err, &unclear)
@@ -265,6 +266,11 @@ func TestWrite_HTTP2SlowDownOnEveryCopy_MAG5487(t *testing.T) {
 				} else {
 					require.Error(t, err)
 					require.False(t, errors.As(err, &unclear), "no copy reached the server, so the outcome is known: %v", err)
+					if tc.apiInterface == spectypes.APIInterfaceJsonRPC {
+						require.NotNil(t, result)
+						outcome, _ := replyHeader(result.GetReply().GetMetadata(), common.WRITE_OUTCOME_HEADER_NAME)
+						require.Equal(t, writeOutcomeNotSent, outcome, "the server received no copy, so the write was not sent")
+					}
 				}
 				time.Sleep(100 * time.Millisecond)
 				require.Zero(t, router.backupHits.Load(), "the write was sent again, to the backup")
