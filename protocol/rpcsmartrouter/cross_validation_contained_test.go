@@ -261,6 +261,7 @@ func TestCrossValidationContainedConsensus_ThroughTheRelayPath(t *testing.T) {
 	}
 
 	t.Run("one upstream adds a field to every transaction", func(t *testing.T) {
+		relayEnds := captureRelayEnds(t)
 		plain := containedTestBlock(t, "", "")
 		result, err := send(t, 582_000_101, containedTestBlock(t, "blockTimestamp", ""), plain)
 		require.NoError(t, err)
@@ -270,6 +271,16 @@ func TestCrossValidationContainedConsensus_ThroughTheRelayPath(t *testing.T) {
 		require.Equal(t, "success", header(result, common.CROSS_VALIDATION_STATUS_HEADER_NAME))
 		require.Equal(t, "node-1,node-2", header(result, common.CROSS_VALIDATION_AGREEING_PROVIDERS_HEADER))
 		require.Equal(t, "", header(result, common.CROSS_VALIDATION_DISAGREEING_PROVIDERS_HEADER))
+
+		// The request's relay_end line is a plain success. Its stop reason is the one a
+		// cross-validated request has when no response hash ended the wait.
+		event := normalizeRelayEnd(t, onlyRelayEnd(t, relayEnds(), 582_000_101), true)
+		require.Equal(t, "ok", event["outcome"])
+		require.EqualValues(t, http.StatusOK, event["status"])
+		require.Equal(t, true, event["has_reply"])
+		require.Equal(t, "", event["error_code"])
+		require.Equal(t, "node-2", event["served_by"])
+		require.Equal(t, "CrossValidation", event["stop_reason"])
 	})
 
 	t.Run("control: a value both carry differs", func(t *testing.T) {
