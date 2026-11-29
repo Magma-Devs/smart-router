@@ -38,6 +38,9 @@ const (
 var nodeReplyDirectives = []*spectypes.Header{
 	{Name: nodeListedHeader, Kind: spectypes.Header_pass_reply},
 	{Name: nodeListedTrailer, Kind: spectypes.Header_pass_reply},
+	// A spec that lists the router's own provider header: the reply filter must still drop the
+	// node's copy of it (common.IsRouterOwnedHeader), whatever the spec passes.
+	{Name: common.PROVIDER_ADDRESS_HEADER_NAME, Kind: spectypes.Header_pass_reply},
 }
 
 // startAnsweringGRPCNode answers every call with answer (an empty message when answer is OK),
@@ -120,7 +123,8 @@ func TestGRPCNodeErrorReachesTheClientUnchanged(t *testing.T) {
 	answer := nodeStatus(t, codes.InvalidArgument, "invalid transaction: signature does not match", suiStyleDetails(t, "signature 0 does not verify")...)
 	header := metadata.Pairs(nodeListedHeader, "123", nodeUnlistedName, "header-value")
 	trailer := metadata.Pairs(nodeListedTrailer, "456", nodeUnlistedName, "trailer-value",
-		// A node that names itself like the router does is never believed.
+		// A node that names itself like the router does is never believed, even under a spec
+		// that lists the name (nodeReplyDirectives).
 		common.PROVIDER_ADDRESS_HEADER_NAME, "spoofed-by-the-node")
 
 	_, gotTrailer, callErr := callRouterOverGRPC(t, startAnsweringGRPCNode(t, answer, header, trailer))
