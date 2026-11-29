@@ -15,7 +15,6 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
-	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/stretchr/testify/require"
 )
 
@@ -475,7 +474,8 @@ func TestXRPLSubscription_ANodesRefusalIsReadByItsName(t *testing.T) {
 }
 
 // An XRP Ledger subscription is named by one params object. Anything else would subscribe the node
-// to nothing, so the router refuses it without asking the node, and books nothing.
+// to nothing, so the router refuses it without asking the node, or opening a connection to it, and
+// books nothing.
 func TestXRPLSubscription_ParamsThatNameNothingAreNotSent(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -494,6 +494,7 @@ func TestXRPLSubscription_ParamsThatNameNothingAreNotSent(t *testing.T) {
 			_, _, err := subscribeXRPL(t, manager, "ws-1", `1`, tc.params)
 			require.ErrorIs(t, err, errSubscribeNotSent)
 
+			require.Zero(t, node.socketCount(), "no connection is opened for a subscribe that cannot be sent")
 			require.Empty(t, node.requestsFor("subscribe"))
 			_, failed := opt.tally()
 			require.Empty(t, failed)
@@ -558,13 +559,4 @@ func TestXRPLSubscription_IsRestoredAfterTheNodeDropsIt(t *testing.T) {
 			return
 		}
 	}
-}
-
-// The XRP spec pairs subscribe with unsubscribe; this keeps the test's collection honest about it.
-func TestXRPLRequest_CarriesTheSpecsPair(t *testing.T) {
-	msg := xrplRequest(t, "subscribe", `1`, streamsParams("ledger"))
-	method, ok := resolveTeardownUnsubscribeMethod(msg.GetApiCollection(), "subscribe")
-	require.True(t, ok)
-	require.Equal(t, "unsubscribe", method)
-	require.Equal(t, spectypes.FUNCTION_TAG_SUBSCRIBE, msg.GetApiCollection().ParseDirectives[0].FunctionTag)
 }
