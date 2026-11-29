@@ -1419,6 +1419,16 @@ func (rpcss *RPCSmartRouterServer) ParseRelay(
 		tracing.RecordError(span, err)
 		return nil, err
 	}
+	// A write takes no extension the request's router-extension names: extensions describe the
+	// blocks a request reads, and a write reads none. Its route is the one any write of its add-on
+	// takes, so it goes to the providers every write goes to.
+	if (len(extensions.AdditionalExtensions) > 0 || extensions.ExtensionOverride != nil) && chainlib.GetStateful(chainMessage) == common.CONSISTENCY_SELECT_ALL_PROVIDERS {
+		chainMessage, err = rpcss.chainParser.ParseMsg(url, []byte(req), connectionType, metadata, extensionslib.ExtensionInfo{LatestBlock: extensions.LatestBlock})
+		if err != nil {
+			tracing.RecordError(span, err)
+			return nil, err
+		}
+	}
 
 	rpcss.HandleDirectiveHeadersForMessage(chainMessage, directiveHeaders)
 
