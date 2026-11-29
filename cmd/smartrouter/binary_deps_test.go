@@ -2,9 +2,13 @@ package main
 
 import (
 	"os/exec"
+	"slices"
 	"strings"
 	"testing"
 )
+
+// routerPackage is the package main hands the command to.
+const routerPackage = "github.com/magma-Devs/smart-router/protocol/rpcsmartrouter"
 
 // testOnlyPackages are packages only tests may link. The router's binary carried gomock, httptest
 // and its testcert until MAG-4876 moved the test code out of the production packages; the shared
@@ -29,8 +33,10 @@ func TestBinary_LinksNoTestOnlyPackage(t *testing.T) {
 		t.Fatalf("go list -deps: %v", err)
 	}
 	deps := strings.Fields(string(out))
-	if len(deps) < 100 {
-		t.Fatalf("go list -deps listed %d packages; the router links several hundred, so the listing is broken", len(deps))
+	// The router runs rpcsmartrouter, so a listing without it is not the router's, and an empty
+	// one would pass every check below.
+	if !slices.Contains(deps, routerPackage) {
+		t.Fatalf("go list -deps listed %d packages, and not %s, which the router runs", len(deps), routerPackage)
 	}
 	for _, dep := range deps {
 		for _, testOnly := range testOnlyPackages {

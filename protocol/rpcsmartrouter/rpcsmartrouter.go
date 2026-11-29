@@ -3405,8 +3405,9 @@ func ParseEndpoints(viper_endpoints *viper.Viper) (endpoints []*routersession.RP
 
 // bindFlagsToViper binds every flag of cmd to viper, so viper.Get* reads a flag's value, or its
 // registered default, under the flag's name. RunE calls it before it reads any setting, and it is
-// the only bind for the keys that once carried their own viper.BindPFlag (MAG-4876): bench-after
-// set in the config file, for one, would otherwise read 0, which SetBenchAfter rejects.
+// the only bind for the keys that once carried their own viper.BindPFlag (MAG-4876). Without it,
+// viper would see only the config file: a key left unset, or set on the command line, would read
+// its zero value. An unset bench-after, for one, would read 0, which SetBenchAfter rejects.
 func bindFlagsToViper(cmd *cobra.Command) error {
 	return viper.BindPFlags(cmd.Flags())
 }

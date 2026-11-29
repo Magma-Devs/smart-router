@@ -849,8 +849,11 @@ func (m *SmartRouterMetricsManager) registerHTTPHandlers(mux *http.ServeMux) {
 // =============================================================================
 
 // The setters below share one shape: name a series, then touch one collector. The helpers carry
-// the collector's nil guard, so a partially-built manager (test fixtures build only the
-// collectors they assert on) never panics in a setter; the setters keep the manager's own guard.
+// the collector's nil guard, so a manager without some collector never panics in a setter. Only a
+// test that clears one (TestRecordTrackerRequest_PartialManagerIsSafe) leaves a collector nil:
+// NewSmartRouterMetricsManager builds them all, and
+// TestMetricsManager_EveryCollectorIsOnTheGivenRegistry fails on one it does not build. The
+// setters keep the manager's own guard.
 
 func incCounter(vec *prometheus.CounterVec, labels ...string) {
 	if vec != nil {
@@ -1528,9 +1531,9 @@ const (
 // AddEndpointTrackerRequest increments the tracker upstream-request counter.
 //
 // Guards the counter itself, not just the manager: prometheus.CounterVec.WithLabelValues
-// dereferences its receiver, so a nil counter panics, and partially-built managers exist (test
-// fixtures construct only the counters they assert on); incCounter carries that guard. A metric
-// must never be the thing that takes the poll goroutine down.
+// dereferences its receiver, so a nil counter panics; incCounter carries that guard (the setter
+// helpers above say when a collector is nil). A metric must never be the thing that takes the
+// poll goroutine down.
 func (m *SmartRouterMetricsManager) AddEndpointTrackerRequest(spec, apiInterface, endpointID, kind string) {
 	if m == nil {
 		return
