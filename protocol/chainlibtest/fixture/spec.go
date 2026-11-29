@@ -157,6 +157,7 @@ func LoadSpec(getToTopMostPath, specIndex, apiInterface string) (spectypes.Spec,
 		return spectypes.Spec{}, "", err
 	}
 	common.RegisterChainFamilies(catalog)
+	common.RegisterEVMJSONRPCChain(spec)
 	index, err := strconv.Atoi(apiInterface)
 	if err == nil && index < len(spec.ApiCollections) {
 		apiInterface = spec.ApiCollections[index].CollectionData.ApiInterface
