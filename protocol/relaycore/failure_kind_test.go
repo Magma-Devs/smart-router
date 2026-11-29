@@ -147,3 +147,33 @@ func TestFailureKind(t *testing.T) {
 	require.Greater(t, kindProviderFault, kindThrottled)
 	require.Greater(t, kindThrottled, kindRefusesUs)
 }
+
+// A cache entry served as a node error loses a tie to a provider's answer of the same kind, whichever
+// came first (MAG-5326): the provider answered this request. A higher kind still wins wherever it came
+// from, and among providers the first to arrive still wins.
+func TestBestNodeError_AProvidersAnswerWinsATieWithTheCache(t *testing.T) {
+	nodeError := func(provider string, routerError *common.RouterError) RelayError {
+		return RelayError{
+			RouterError: routerError,
+			Response:    &RelayResponse{RelayResult: common.RelayResult{StatusCode: http.StatusOK, ProviderInfo: common.ProviderInfo{ProviderAddress: provider}}},
+		}
+	}
+	const cached = "" // a cache answer names no provider
+	refusal := common.RouterErrorChainInvalidSequence
+	fault := common.RouterErrorNodeInternalError
+	for _, c := range []struct {
+		name      string
+		errors    []RelayError
+		wantIndex int
+	}{
+		{"the cache first, then a provider, same kind: the provider", []RelayError{nodeError(cached, refusal), nodeError("provider@a", refusal)}, 1},
+		{"a provider first, then the cache, same kind: the provider", []RelayError{nodeError("provider@a", refusal), nodeError(cached, refusal)}, 0},
+		{"the cache's higher kind beats a provider's lower one", []RelayError{nodeError(cached, refusal), nodeError("provider@a", fault)}, 0},
+		{"two providers, same kind: the first", []RelayError{nodeError("provider@a", refusal), nodeError("provider@b", refusal)}, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			index, _ := bestNodeError(c.errors)
+			require.Equal(t, c.wantIndex, index)
+		})
+	}
+}

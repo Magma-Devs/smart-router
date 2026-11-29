@@ -83,18 +83,29 @@ func upstreamAnswerKind(protocolError RelayError) (kind failureKind, answered bo
 }
 
 // bestNodeError is the index of the node error of the highest kind, the first to arrive among
-// equals, and its kind; -1 when there is none.
+// equals, and its kind; -1 when there is none. A cache entry served as a node error loses a tie to a
+// provider's answer, whichever arrived first: the provider answered this request, and the entry may
+// be a refusal another node would not give (MAG-5326).
 func bestNodeError(nodeErrors []RelayError) (index int, kind failureKind) {
 	index = -1
 	for i := range nodeErrors {
 		if nodeErrors[i].Response == nil {
 			continue
 		}
-		if k := nodeErrorKind(nodeErrors[i]); index < 0 || k > kind {
+		k := nodeErrorKind(nodeErrors[i])
+		switch {
+		case index < 0 || k > kind:
 			index, kind = i, k
+		case k == kind && servedFromCache(nodeErrors[index]) && !servedFromCache(nodeErrors[i]):
+			index = i
 		}
 	}
 	return index, kind
+}
+
+// servedFromCache reports whether a node error is a cache entry's: a cache answer names no provider.
+func servedFromCache(nodeError RelayError) bool {
+	return nodeError.Response != nil && nodeError.Response.RelayResult.ProviderInfo.ProviderAddress == ""
 }
 
 // bestUpstreamAnswerKind is the highest kind among the protocol errors that carry an upstream's
