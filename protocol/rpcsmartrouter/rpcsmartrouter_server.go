@@ -1292,8 +1292,8 @@ func (rpcss *RPCSmartRouterServer) sendCraftedRelays(retries int, initialRelays 
 	// Cancellable, so the RelayProcessor built from it has a Done to give up on. Without one, an
 	// attempt that finishes after this function returns can park forever in SetResponse — the
 	// internal path has no client to disconnect and no deadline of its own to close the context.
-	// The router's own relays: the first ones, before the endpoint serves, are boot's; the relays
-	// monitor's later ones are probes (MAG-5598).
+	// The router's own relays: the ones until the relays monitor's first healthy verdict are
+	// boot's, the later ones probes (MAG-5598).
 	source := common.ErrorSourceProbe
 	if initialRelays {
 		source = common.ErrorSourceBoot
