@@ -260,7 +260,9 @@ func TestRESTNodeSoftwareRowsStayWithTheirChains(t *testing.T) {
 		body   string
 		want   *RouterError
 	}{
-		{"Sidecar beyond head", []ChainFamily{ChainFamilySubstrate}, 400, `{"code":400,"message":"Specified block number is larger than the current largest block. The largest known block number is 21144972."}`, RouterErrorChainBlockNotFound},
+		// The beyond-head rows read the node's sentence at the start of the message (restNodeSentence),
+		// so their cases are the message the REST reader takes from the body.
+		{"Sidecar beyond head", []ChainFamily{ChainFamilySubstrate}, 400, "Specified block number is larger than the current largest block. The largest known block number is 21144972.", RouterErrorChainBlockNotFound},
 		{"Sidecar unknown block hash", []ChainFamily{ChainFamilySubstrate}, 500, `{"code":500,"message":"Unable to retrieve header and parent from supplied hash"}`, RouterErrorChainBlockNotFound},
 		{"Cosmos gateway beyond head", cosmosGateway, 400, "requested block height is bigger then the chain length", RouterErrorChainBlockNotFound},
 		{"Cosmos gateway pruned height", cosmosGateway, 500, `{"code":2,"message":"height 1 is not available, lowest height is 25280088","details":[]}`, RouterErrorChainStatePruned},
@@ -393,7 +395,7 @@ func TestRESTChainRowsByChain(t *testing.T) {
 		return ClassifyError(nil, GetChainFamilyOrDefault(chainID), TransportREST, status, body)
 	}
 
-	sidecarBehind := `{"code":400,"message":"Specified block number is larger than the current largest block. The largest known block number is 21144972."}`
+	sidecarBehind := "Specified block number is larger than the current largest block. The largest known block number is 21144972." // the reader's message
 	require.Same(t, RouterErrorChainBlockNotFound, classify("POLKADOTASSETHUB", 400, sidecarBehind))
 
 	cosmosPruned := `{"code":2,"message":"height 1 is not available, lowest height is 25280088","details":[]}`
