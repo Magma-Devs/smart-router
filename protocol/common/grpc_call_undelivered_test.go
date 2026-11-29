@@ -96,7 +96,7 @@ func TestRedactNodeAddress(t *testing.T) {
 			want:    "lookup [address]: no such host",
 		},
 		{
-			name:    "a single-label host is replaced as a whole word only",
+			name:    "a single-label host is replaced where a lookup names it, and not inside another word",
 			nodeURL: "grpc://node:9090",
 			text:    "dial tcp: lookup node: no such host; nodes and fullnode stay",
 			want:    "dial tcp: lookup [address]: no such host; nodes and fullnode stay",

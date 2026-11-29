@@ -1329,8 +1329,9 @@ func RedactSocketAddresses(text string) string {
 }
 
 // RedactNodeAddress replaces the address of the node at nodeURL in text with "[address]": the url's
-// host, with its port when one follows, and each IP address with its port (RedactSocketAddresses),
-// which is how a dial names the address a host resolved to. A url's path, query and user info are
+// host where text names the node by it (nodeHostInText), with its port when one follows, and each
+// IP address with its port (RedactSocketAddresses), which is how a dial names the address a host
+// resolved to. A url's path, query and user info are
 // withheld first (utils.RedactSecrets). A host is matched with or without the dot that ends a fully
 // qualified name, since a dial writes the name as it was configured.
 func RedactNodeAddress(text, nodeURL string) string {
