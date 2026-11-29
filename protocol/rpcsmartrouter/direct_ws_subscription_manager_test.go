@@ -77,6 +77,10 @@ type mockSubscriptionServer struct {
 	// gateways do: the router's call runs out its deadline.
 	unsubscribeUnanswered atomic.Bool
 
+	// unsubscribeRejected makes the node apply an unsubscribe and answer it with a JSON-RPC
+	// error, as a node that already dropped the subscription does.
+	unsubscribeRejected atomic.Bool
+
 	// rejectSubscribes makes the node answer every subscribe with a JSON-RPC error, which is
 	// a failed subscribe rather than a subscription that ends later (MAG-2685).
 	rejectSubscribes atomic.Bool
@@ -153,6 +157,16 @@ func (ms *mockSubscriptionServer) handleWS(w http.ResponseWriter, r *http.Reques
 		if subID, ok := ms.firstSubscriptionParam(req.Params); ok && ms.hasSubscription(subID) {
 			ms.closeSubscription(subID)
 			if ms.unsubscribeUnanswered.Load() {
+				continue
+			}
+			if ms.unsubscribeRejected.Load() {
+				response := map[string]interface{}{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"error":   map[string]interface{}{"code": -32000, "message": "subscription not found"},
+				}
+				respBytes, _ := json.Marshal(response)
+				ms.safeWriteMessage(conn, websocket.TextMessage, respBytes)
 				continue
 			}
 			response := map[string]interface{}{
@@ -1999,12 +2013,12 @@ func TestTendermintSubscriptionEndToEnd(t *testing.T) {
 // (the interface is shared across both subscription managers despite its name).
 // It returns a configurable address from ChooseUpstream; relay-data callbacks are no-ops.
 type fakeSubscriptionOptimizer struct {
-	chooseFn func(allAddresses []string, ignored map[string]struct{}) []string
+	chooseFn func(allAddresses []string) []string
 }
 
-func (f *fakeSubscriptionOptimizer) ChooseUpstream(_ context.Context, allAddresses []string, ignored map[string]struct{}, _ uint64, _ int64) []string {
+func (f *fakeSubscriptionOptimizer) ChooseUpstream(_ context.Context, allAddresses []string, _ map[string]struct{}, _ uint64, _ int64) []string {
 	if f.chooseFn != nil {
-		return f.chooseFn(allAddresses, ignored)
+		return f.chooseFn(allAddresses)
 	}
 	return nil
 }

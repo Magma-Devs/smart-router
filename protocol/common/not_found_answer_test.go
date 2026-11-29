@@ -1,0 +1,51 @@
+package common
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+// MAG-4448: which bitcoind replies the not-found rule answers with, read through the classifier as a
+// reply is, with bitcoind's own messages (src/rpc/rawtransaction.cpp, blockchain.cpp, mempool.cpp).
+func TestIsNotFoundAnswer_BitcoindMinus5NotFoundRowsOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		family  ChainFamily
+		code    int
+		message string
+		want    bool
+	}{
+		{"-5 transaction not found", ChainFamilyBitcoin, -5, "No such mempool or blockchain transaction. Use gettransaction for wallet transactions.", true},
+		{"-5 transaction not in the mempool", ChainFamilyBitcoin, -5, "Transaction not in mempool", true},
+		{"-5 block not found", ChainFamilyBitcoin, -5, "Block not found", true},
+		{"-5 block hash not found", ChainFamilyBitcoin, -5, "Block hash not found", true},
+		{"-5 transaction not found (Zebra)", ChainFamilyBitcoin, -5, "Transaction not found in mempool or best chain", true},
+
+		// The other -5 and -8 rows keep failing over up to the error limit.
+		{"-5 no transaction index", ChainFamilyBitcoin, -5, "No such mempool transaction. Use -txindex or provide a block hash to enable blockchain transaction queries. Use gettransaction for wallet transactions.", false},
+		{"-5 a key or descriptor", ChainFamilyBitcoin, -5, "Unknown filtertype", false},
+		{"-5 invalid address", ChainFamilyBitcoin, -5, "Invalid address", false},
+		{"-8 height past this node's tip, the behind row", ChainFamilyBitcoin, -8, "Block height out of range", false},
+		{"-8 target height after the tip", ChainFamilyBitcoin, -8, "Target block height 900000 after current tip 870000", false},
+		{"-8 block not found (Zebra)", ChainFamilyBitcoin, -8, "Block not found", false},
+		{"-8 a parameter", ChainFamilyBitcoin, -8, "Invalid parameter, vout cannot be negative", false},
+
+		// Other chains are not decided here.
+		{"EVM block not found", ChainFamilyEVM, -32000, "block not found", false},
+		{"EVM -5 is not bitcoind's", ChainFamilyEVM, -5, "Block not found", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			verdict := ClassifyError(nil, tc.family, TransportJsonRPC, tc.code, tc.message)
+			require.Equal(t, tc.want, IsNotFoundAnswer(tc.family, tc.code, verdict), "verdict %s", verdict.Name)
+		})
+	}
+}
+
+func TestIsNotFoundAnswer_ReadsTheVerdictItIsGiven(t *testing.T) {
+	require.True(t, IsNotFoundAnswer(ChainFamilyBitcoin, -5, RouterErrorChainTxNotFound))
+	require.True(t, IsNotFoundAnswer(ChainFamilyBitcoin, -5, RouterErrorChainBlockNotFound))
+	require.False(t, IsNotFoundAnswer(ChainFamilyBitcoin, -5, RouterErrorChainBitcoinInvalidAddressOrKey))
+	require.False(t, IsNotFoundAnswer(ChainFamilyBitcoin, -5, nil))
+	require.False(t, IsNotFoundAnswer(ChainFamilyBitcoin, 0, RouterErrorChainTxNotFound), "a reply with no JSON-RPC code")
+}

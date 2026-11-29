@@ -30,6 +30,14 @@ func (r *recordingOptimizer) AppendRelayFailure(providerAddress string) {
 	r.failures = append(r.failures, providerAddress)
 }
 
+// snapshotFailures returns a copy of the recorded failures, safe to call while the
+// manager's goroutines may still be appending.
+func (r *recordingOptimizer) snapshotFailures() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.failures...)
+}
+
 // A rate-limited subscribe is held off, not scored: no availability sample, a registry
 // hold-off with the upstream's Retry-After as the floor.
 func TestWSNoteSubscribeFailure_RateLimitHoldsOffInsteadOfScoring(t *testing.T) {
@@ -59,16 +67,16 @@ func TestWSNoteSubscribeFailure_GenuineFailureStillScores(t *testing.T) {
 // tier when nothing does — a subscription must still be served.
 func TestWSSelectFromTier_SkipsHeldOffEndpoints(t *testing.T) {
 	reg := withFreshRelayHoldoff(t)
-	dwsm := &DirectWSSubscriptionManager{} // no optimizer: first-non-ignored selection
+	dwsm := &DirectWSSubscriptionManager{} // no optimizer: first-available selection
 	tier := []*common.NodeUrl{{Url: "wss://a.example/ws"}, {Url: "wss://b.example/ws"}}
 
 	reg.RecordRateLimit("wss://a.example/ws", "wss://a.example/ws", time.Minute)
-	ep, err := dwsm.selectFromTier(context.Background(), tier, nil, nil)
+	ep, err := dwsm.selectFromTier(context.Background(), tier, nil)
 	require.NoError(t, err)
 	require.Equal(t, "wss://b.example/ws", ep.Url, "the held-off endpoint must not be picked")
 
 	reg.RecordRateLimit("wss://b.example/ws", "wss://b.example/ws", time.Minute)
-	ep, err = dwsm.selectFromTier(context.Background(), tier, nil, nil)
+	ep, err = dwsm.selectFromTier(context.Background(), tier, nil)
 	require.NoError(t, err)
 	require.NotNil(t, ep, "with everything held off the tier still serves")
 }
