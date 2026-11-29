@@ -94,3 +94,54 @@ func TestJSONRPC_ProxydOverRateLimitIsAnEVMRateLimit(t *testing.T) {
 		require.NotSame(t, RouterErrorNodeRateLimited, ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, 0, message), "EVM, %q is not proxyd's sentence", message)
 	}
 }
+
+// Providers that refuse a caller over its limit inside an HTTP 200 under a code of their own: Ankr's
+// -32090 "Too many requests", and QuickNode's -32007 "<n>/second request limit reached". The code and
+// the provider's sentence decide together, on any chain whose own rows leave the code alone. Either
+// alone is no rate limit: -32090 is also the router's own refusal (MAG-5247), and Solana's -32007 is
+// its family's ledger jump (MAG-5487).
+func TestJSONRPC_ProviderRateLimitCodesAreRateLimits(t *testing.T) {
+	for _, tc := range []struct {
+		code    int
+		message string
+	}{
+		{-32090, "Too many requests"},
+		{-32090, "too many requests, please slow down"},
+		{-32007, "50/second request limit reached"},
+		{-32007, "15/second request limit reached - reduce calls per second or upgrade your account"},
+	} {
+		for _, family := range []ChainFamily{ChainFamilyEVM, ChainFamilyCosmosSDK, ChainFamilyUnknown} {
+			got := ClassifyError(nil, family, TransportJsonRPC, tc.code, tc.message)
+			require.Same(t, RouterErrorNodeRateLimited, got, "family %d, code %d, %q", family, tc.code, tc.message)
+			require.False(t, got.EndpointAtFault(), "family %d, code %d, %q", family, tc.code, tc.message)
+		}
+	}
+	for _, tc := range []struct {
+		code    int
+		message string
+	}{
+		{-32090, "request refused: the batch is over the router's limit"},
+		{-32090, ""},
+		{0, "Too many requests"},
+		{-32007, "Slot 1234 was skipped, or missing due to ledger jump to recent snapshot"},
+		{0, "50/second request limit reached"},
+		{-32000, "50/second request limit reached"},
+	} {
+		got := ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, tc.code, tc.message)
+		require.False(t, got.IsRateLimited(), "code %d, %q: %s", tc.code, tc.message, got.Name)
+	}
+	require.Same(t, RouterErrorChainSolanaLedgerJump, ClassifyError(nil, ChainFamilySolana, TransportJsonRPC, -32007, "50/second request limit reached"),
+		"Solana's -32007 is decided by its family's rows")
+}
+
+// RateLimitWording is the wording the router's own head and block-hash reads still take
+// (chainlib.RateLimitedErrorBody): "rate limit" or "too many requests", in any case, anywhere in
+// the message. HTTP/2's ENHANCE_YOUR_CALM is a transport signal, never a node's words (MAG-5487).
+func TestRateLimitWording(t *testing.T) {
+	for _, message := range []string{"rate limit exceeded", "Rate limit reached for requests", "Too many requests", "TOO MANY REQUESTS", "sender is over rate limit"} {
+		require.True(t, RateLimitWording(message), message)
+	}
+	for _, message := range []string{"", "50/second request limit reached", "enhance_your_calm", "ratelimit", "limit exceeded", "execution reverted"} {
+		require.False(t, RateLimitWording(message), message)
+	}
+}

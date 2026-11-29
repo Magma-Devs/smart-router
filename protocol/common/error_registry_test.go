@@ -818,19 +818,23 @@ func TestDetectConnectionError_NeverProducesUnknown(t *testing.T) {
 }
 
 // Go's HTTP/2 stack telling us to slow down, a GOAWAY or a RST_STREAM with ENHANCE_YOUR_CALM, is a
-// rate limit on every interface: held off and not scored, as gRPC reads it (MAG-5487). A node's reply
-// that says the words is no such signal: the reply proves the connection worked.
+// rate limit on every interface: held off and not scored, as gRPC reads it (MAG-5487). Its verdict
+// keeps a reset's MayHaveReachedNode: the server had taken the stream, so a write cut off this way may
+// have run. A node's reply that says the words is no such signal: the reply proves the connection
+// worked.
 func TestDetectConnectionError_EnhanceYourCalmIsARateLimit(t *testing.T) {
 	for _, message := range []string{
 		`http2: server sent GOAWAY and closed the connection; LastStreamID=7, ErrCode=ENHANCE_YOUR_CALM, debug=""`,
 		`Post "https://base.example.com/": stream error: stream ID 3; ENHANCE_YOUR_CALM; received from peer`,
 	} {
 		connErr := DetectConnectionError(errors.New(message))
-		assert.Same(t, RouterErrorNodeRateLimited, connErr, message)
+		assert.Same(t, RouterErrorNodeHTTP2RateLimited, connErr, message)
 		assert.True(t, connErr.IsRateLimited(), "held off, not scored: %s", message)
-		assert.NotSame(t, RouterErrorNodeRateLimited, DetectConnectionErrorInReplyText(message), "a node's reply is never our rate limit: %s", message)
-		assert.Same(t, RouterErrorNodeRateLimited, ClassifyError(connErr, ChainFamilyEVM, TransportJsonRPC, 0, message), "JSON-RPC: %s", message)
-		assert.Same(t, RouterErrorNodeRateLimited, ClassifyError(DetectConnectionError(errors.New(message)), ChainFamilyCosmosSDK, TransportREST, 0, message), "REST: %s", message)
+		assert.True(t, connErr.MayHaveReachedNode, "a write cut off this way may have run: %s", message)
+		assert.False(t, connErr.EndpointAtFault(), "not the endpoint's fault: %s", message)
+		assert.NotSame(t, RouterErrorNodeHTTP2RateLimited, DetectConnectionErrorInReplyText(message), "a node's reply is never our rate limit: %s", message)
+		assert.Same(t, RouterErrorNodeHTTP2RateLimited, ClassifyError(connErr, ChainFamilyEVM, TransportJsonRPC, 0, message), "JSON-RPC: %s", message)
+		assert.Same(t, RouterErrorNodeHTTP2RateLimited, ClassifyError(DetectConnectionError(errors.New(message)), ChainFamilyCosmosSDK, TransportREST, 0, message), "REST: %s", message)
 	}
 	assert.Same(t, RouterErrorConnectionReset, DetectConnectionError(errors.New(`http2: server sent GOAWAY and closed the connection; ErrCode=NO_ERROR, debug=""`)),
 		"any other GOAWAY is still a reset")
@@ -856,8 +860,8 @@ func TestDetectConnectionError_StringFallbackTable(t *testing.T) {
 		// Row 3: HTTP/2 GOAWAY → connection reset
 		{"goaway protocol_error", `http2: server sent goaway and closed the connection; errcode=protocol_error`, RouterErrorConnectionReset},
 		// ENHANCE_YOUR_CALM, on a GOAWAY or a RST_STREAM, is read ahead of both as a rate limit
-		{"goaway enhance_your_calm", `http2: server sent goaway; errcode=enhance_your_calm`, RouterErrorNodeRateLimited},
-		{"rst_stream enhance_your_calm", "stream error: stream id 3; enhance_your_calm; received from peer", RouterErrorNodeRateLimited},
+		{"goaway enhance_your_calm", `http2: server sent goaway; errcode=enhance_your_calm`, RouterErrorNodeHTTP2RateLimited},
+		{"rst_stream enhance_your_calm", "stream error: stream id 3; enhance_your_calm; received from peer", RouterErrorNodeHTTP2RateLimited},
 		// Row 4: HTTP/2 RST_STREAM
 		{"stream error", "stream error: stream id 77; internal_error; received from peer", RouterErrorConnectionReset},
 		// Row 5: connection refused (envoy wrap)
@@ -1371,10 +1375,20 @@ func checkMappingsForShadows(t *testing.T, mappings []errorMapping) {
 	}
 }
 
+// unscopedMatcher is the matcher a family-scoped row wraps, or m itself.
+func unscopedMatcher(m ErrorMatcher) ErrorMatcher {
+	if scoped, ok := m.(familyScopedMatcher); ok {
+		return scoped.ErrorMatcher
+	}
+	return m
+}
+
 func checkShadow(t *testing.T, i, j int, a, b errorMapping) {
 	t.Helper()
 	// We can't generically test all possible inputs, but we can check
-	// specific known-ambiguous patterns:
+	// specific known-ambiguous patterns. A family-scoped row is checked by the
+	// matcher it wraps: on its families it shadows, and is shadowed, like any row.
+	a.Matcher, b.Matcher = unscopedMatcher(a.Matcher), unscopedMatcher(b.Matcher)
 
 	// MessageContains shadowing: if a.substring is a substring of b.substring
 	aMsg, aIsMsg := a.Matcher.(messageContainsMatcher)

@@ -247,6 +247,17 @@ var (
 		SubCategory: SubCategoryRateLimit,
 		Description: "Rate limited by node", Retryable: true,
 	})
+	// The server told the router to slow down at the HTTP/2 layer: a GOAWAY or a stream reset with
+	// ENHANCE_YOUR_CALM, which Go's HTTP/2 stack words. A rate refusal, held off and not scored, as
+	// NODE_RATE_LIMITED is. Unlike that verdict it may have reached the node: a reset arrives on a
+	// stream the server already took, and a GOAWAY says the streams up to its last id were received,
+	// so a write cut off this way may have run and reports its outcome as unclear (MAG-5487).
+	RouterErrorNodeHTTP2RateLimited = registerError(&RouterError{
+		Code: 2024, Name: "NODE_HTTP2_RATE_LIMITED", Category: CategoryExternal,
+		SubCategory: SubCategoryRateLimit,
+		Description: "Server told the router to slow down on its HTTP/2 connection (ENHANCE_YOUR_CALM)", Retryable: true,
+		MayHaveReachedNode: true,
+	})
 	RouterErrorNodeServiceUnavailable = registerError(&RouterError{
 		Code: 2006, Name: "NODE_SERVICE_UNAVAILABLE", Category: CategoryExternal,
 		Description: "Node temporarily unavailable", Retryable: true,

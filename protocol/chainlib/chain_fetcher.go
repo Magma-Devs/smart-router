@@ -2346,12 +2346,26 @@ func NotAnAnswerReplyError(chainMessage ChainMessageForSend, data []byte, httpSt
 // RateLimitedErrorBody is RateLimitedReplyError for a caller holding the JSON-RPC error's code
 // and message rather than a parsed reply: endpointstate.EndpointPoller.CustomMessage, behind the
 // SVM tracker's latest-slot poll, which reads the raw reply and never builds an RPCInput.
+//
+// Unlike a client relay, a head or block-hash read also takes rate-limit wording that no row
+// decided otherwise (common.RateLimitWording): a hold-off it records by mistake costs a poll, while
+// a rate refusal it misses refuses the url at verification and has the tracker fail every poll
+// (MAG-4165). Client relays decide a rate limit by a 429 or a row only (MAG-5487).
 func RateLimitedErrorBody(chainID string, code int, message string) error {
 	classified := common.ClassifyError(nil, common.GetChainFamilyOrDefault(chainID), common.TransportJsonRPC, code, message)
 	if classified == nil || !classified.Retryable || !classified.SubCategory.IsRateLimit() {
-		return nil
+		if !headReadWordingDecides(classified) || !common.RateLimitWording(message) {
+			return nil
+		}
 	}
 	return common.RateLimited(fmt.Errorf("json-rpc error %d: %s", code, message), 0)
+}
+
+// headReadWordingDecides reports whether a head read's error is one no specific row decided: no
+// verdict, an unknown one, or JSON-RPC's -32000 catch-all. A revert, a chain's own row or any other
+// named verdict keeps its reading whatever its words say.
+func headReadWordingDecides(classified *common.RouterError) bool {
+	return classified == nil || classified == common.RouterErrorUnknown || classified == common.RouterErrorNodeServerError
 }
 
 // grpcNodeErrorReply returns the error a gRPC node answered with, or nil when reply is the method's

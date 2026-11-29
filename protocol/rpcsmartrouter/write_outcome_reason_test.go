@@ -315,6 +315,9 @@ func TestUnclearWriteOutcomeFor_ReasonFollowsTheFailure(t *testing.T) {
 	dialTimeout := &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded}
 	reset := errors.New("read tcp 127.0.0.1:443: connection reset by peer")
 	unclassified := errors.New("zork")
+	// A server's HTTP/2 slow-down, as the JSON-RPC sender wraps it (MAG-5487).
+	calmReset := classifyAndWrap(errors.New(`Post "https://node.example/": stream error: stream ID 3; ENHANCE_YOUR_CALM; received from peer`), common.ChainFamilyEVM, common.TransportJsonRPC)
+	calmGoAway := classifyAndWrap(errors.New(`Post "https://node.example/": http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=ENHANCE_YOUR_CALM, debug=""`), common.ChainFamilyEVM, common.TransportJsonRPC)
 	type failure struct {
 		err  error
 		code *common.RouterError
@@ -346,6 +349,12 @@ func TestUnclearWriteOutcomeFor_ReasonFollowsTheFailure(t *testing.T) {
 		{
 			name:       "an unclassified error beside a reset: the lost answer wins",
 			failures:   []failure{{unclassified, common.RouterErrorUnknown}, {reset, common.RouterErrorConnectionReset}},
+			wantReason: answerLost,
+		},
+		// A rate limit, but the server had taken the stream: the copies may have run (MAG-5487).
+		{
+			name:       "every copy reset or GOAWAY'd with ENHANCE_YOUR_CALM",
+			failures:   []failure{{calmReset, common.RouterErrorNodeHTTP2RateLimited}, {calmGoAway, common.RouterErrorNodeHTTP2RateLimited}},
 			wantReason: answerLost,
 		},
 	} {
@@ -429,6 +438,7 @@ func TestWriteCutOffs_Classification(t *testing.T) {
 		{name: "connection reset", routerError: common.RouterErrorConnectionReset, err: plain, relayEnd: attemptOutcomeTransportError, want: writeCutOffs{lost: 1}},
 		{name: "EOF", routerError: common.RouterErrorConnectionClosed, err: plain, relayEnd: attemptOutcomeTransportError, want: writeCutOffs{lost: 1}},
 		{name: "bad gateway", routerError: common.RouterErrorNodeBadGateway, err: plain, relayEnd: attemptOutcomeTransportError, want: writeCutOffs{lost: 1}},
+		{name: "HTTP/2 ENHANCE_YOUR_CALM", routerError: common.RouterErrorNodeHTTP2RateLimited, err: plain, relayEnd: attemptOutcomeRateLimited, want: writeCutOffs{lost: 1}},
 		{name: "unclassified", routerError: common.RouterErrorUnknown, err: plain, relayEnd: attemptOutcomeTransportError},
 		{name: "connection refused", routerError: common.RouterErrorConnectionRefused, err: plain, relayEnd: attemptOutcomeTransportError},
 	} {

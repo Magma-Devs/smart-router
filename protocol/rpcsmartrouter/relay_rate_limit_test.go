@@ -42,6 +42,14 @@ func TestIsRateLimitedRelayOutcome(t *testing.T) {
 	t.Run("plain transport error is not a rate limit", func(t *testing.T) {
 		require.False(t, isRateLimitedRelayOutcome(errors.New("connection refused"), &common.RelayResult{}))
 	})
+	t.Run("a server's HTTP/2 slow-down, read by the sender", func(t *testing.T) {
+		err := classifyAndWrap(errors.New("stream error: stream ID 3; ENHANCE_YOUR_CALM; received from peer"), common.ChainFamilyEVM, common.TransportJsonRPC)
+		require.True(t, isRateLimitedRelayOutcome(err, &common.RelayResult{}))
+	})
+	t.Run("any other stream reset is not a rate limit", func(t *testing.T) {
+		err := classifyAndWrap(errors.New("stream error: stream ID 3; INTERNAL_ERROR; received from peer"), common.ChainFamilyEVM, common.TransportJsonRPC)
+		require.False(t, isRateLimitedRelayOutcome(err, &common.RelayResult{}))
+	})
 	t.Run("clean result is not a rate limit", func(t *testing.T) {
 		require.False(t, isRateLimitedRelayOutcome(nil, &common.RelayResult{StatusCode: 200}))
 	})
