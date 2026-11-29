@@ -73,7 +73,11 @@ func TestAnswerInsideStatusError(t *testing.T) {
 		{"bitcoind -5 invalid address inside a 500", btc, senderErr(btc, 500, invalidAddress), &answer{nonRetryable: true}},
 		{"-32602 inside a 500", btc, senderErr(btc, 500, invalidParams), &answer{nonRetryable: true}},
 		{"a method this node lacks inside a 500", btc, senderErr(btc, 500, bitcoindError(-32601, "Method not found")), &answer{capability: true}},
-		{"a not-found body inside a 503", evm, senderErr(evm, 503, `{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"block not found"}}`), &answer{dataScope: true}},
+		// EIP-1474's generic -32001 inside a 503 is no answer of the node's: a gateway sends the code
+		// for its own timeout too (nodesOwnAnswerUnderStatus), and a write reads it the same way.
+		{"a generic not-found body inside a 503", evm, senderErr(evm, 503, `{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"block not found"}}`), nil},
+		{"a gateway's request timeout as -32001 inside a 503", evm, senderErr(evm, 503, `{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"Request timeout"}}`), nil},
+		{"a method this node lacks inside a 503", evm, senderErr(evm, 503, `{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Method not found"}}`), &answer{capability: true}},
 		// bitcoind's -8 and -5 data-scope rows, inside the 500 bitcoind answers a JSON-RPC 1.0 request with.
 		{"bitcoind -8 inside a 500", btc, senderErr(btc, 500, bitcoindError(-8, "Block height out of range")), &answer{dataScope: true}},
 		{"bitcoind -5 not found inside a 500", btc, senderErr(btc, 500, bitcoindError(-5, "Transaction not in mempool")), &answer{dataScope: true}},

@@ -25,10 +25,11 @@ type RouterReplyCode struct {
 }
 
 var (
-	// RouterReplyRequestRefused: the router refused the request itself (its shape, a batch limit,
-	// a disabled method, an unknown named provider). Reserved: today such a refusal is the
-	// listener's, an HTTP 400 with -32000 (an unknown named provider: "Selected provider is not
-	// configured").
+	// RouterReplyRequestRefused: the router refused the request itself. Reserved: today each such
+	// refusal is the listener's own, with a code of its own: an unknown named provider is an HTTP 400
+	// with -32000 ("Selected provider is not configured"), a batch over the size limit a 429 with code
+	// 429, a batch the chain cannot take a 400 with -32600, a disabled method a 500 with -32000, and a
+	// method the spec does not declare -32601.
 	RouterReplyRequestRefused = RouterReplyCode{Name: "REQUEST_REFUSED", Code: -32090}
 	// RouterReplyProviderUnavailable: the provider the request named cannot be asked.
 	RouterReplyProviderUnavailable = RouterReplyCode{Name: "PROVIDER_UNAVAILABLE", Code: -32091}
@@ -56,70 +57,82 @@ var RouterReplyCodes = []RouterReplyCode{
 	RouterReplyOutcomeUnknown,
 }
 
-// ConvertToJsonRpcRouterError is the router's own reply on JSON-RPC and Tendermint RPC: a JSON-RPC
-// 2.0 error object with code's code, message, and data carrying router_error (code's name) and
-// fields. The id is the caller's: requestBody's id, null for a body with none, and -1 for a
-// Tendermint GET, which has no body and no id (Part I R-C). A batch gets a batch reply: an array
-// holding that object once for each request in the batch that has an id, under its id, in the
-// batch's order (batchReplyIDs).
-func ConvertToJsonRpcRouterError(requestBody []byte, code RouterReplyCode, message string, fields map[string]string) []byte {
-	data := make(map[string]string, len(fields)+1)
-	for name, value := range fields {
+// RouterReplyElement is the router's own error for one request: code, the sentence, and the fields
+// error.data carries beside router_error (code's name). An empty field is left out.
+type RouterReplyElement struct {
+	Code    RouterReplyCode
+	Message string
+	Fields  map[string]string
+}
+
+// errorObject is the JSON-RPC 2.0 error object of e.
+func (e RouterReplyElement) errorObject() fiber.Map {
+	data := make(map[string]string, len(e.Fields)+1)
+	for name, value := range e.Fields {
 		if value != "" {
 			data[name] = value
 		}
 	}
-	data["router_error"] = code.Name
-	errorObject := fiber.Map{
-		"code":    code.Code,
-		"message": message,
-		"data":    data,
-	}
-	const marshalFailed = `{"jsonrpc":"2.0","id":null,"error":{"code":-32094,"message":"Failed to marshal error response"}}`
-	if ids, isBatch := batchReplyIDs(requestBody); isBatch && len(ids) > 0 {
-		replies := make([]fiber.Map, 0, len(ids))
-		for _, id := range ids {
-			replies = append(replies, fiber.Map{"jsonrpc": "2.0", "id": id, "error": errorObject})
-		}
-		return marshalOr(replies, marshalFailed)
-	}
-	return marshalOr(fiber.Map{
-		"jsonrpc": "2.0",
-		"id":      routerReplyID(requestBody),
-		"error":   errorObject,
-	}, marshalFailed)
+	data["router_error"] = e.Code.Name
+	return fiber.Map{"code": e.Code.Code, "message": e.Message, "data": data}
 }
 
-// batchReplyIDs reports whether requestBody is a batch and, when it is, the ids its batch reply
-// answers, in the batch's order: the id of every request in it that has one, null included. A
-// notification, a request with no id, gets no reply (JSON-RPC 2.0, sections 4.1 and 6).
-func batchReplyIDs(requestBody []byte) (ids []json.RawMessage, isBatch bool) {
+// routerReplyMarshalFailed is every router reply's fallback, for a reply it could not encode.
+const routerReplyMarshalFailed = `{"jsonrpc":"2.0","id":null,"error":{"code":-32094,"message":"Failed to marshal error response"}}`
+
+// ConvertToJsonRpcRouterError is the router's own reply on JSON-RPC and Tendermint RPC: a JSON-RPC
+// 2.0 error object with code's code, message, and data carrying router_error (code's name) and
+// fields. The id is the caller's: requestBody's id, null for a body with none, and -1 for a
+// Tendermint GET, which has no body and no id (Part I R-C). A batch gets the same error once for each
+// of its requests (jsonRPCReplyTo); ConvertToJsonRpcRouterBatchReply answers each one by its kind.
+func ConvertToJsonRpcRouterError(requestBody []byte, code RouterReplyCode, message string, fields map[string]string) []byte {
+	element := RouterReplyElement{Code: code, Message: message, Fields: fields}
+	return jsonRPCReplyTo(requestBody, func([]byte) any { return element.errorObject() }, routerReplyMarshalFailed)
+}
+
+// ConvertToJsonRpcRouterBatchReply is the router's own reply to a JSON-RPC or Tendermint RPC batch:
+// the error replyFor gives each request of the batch that has an id, under that id, in the batch's
+// order (jsonRPCReplyTo). A batch of notifications gets no reply: nil.
+func ConvertToJsonRpcRouterBatchReply(requestBody []byte, replyFor func(request []byte) RouterReplyElement) []byte {
+	return jsonRPCReplyTo(requestBody, func(request []byte) any { return replyFor(request).errorObject() }, routerReplyMarshalFailed)
+}
+
+// jsonRPCReplyTo is the JSON-RPC 2.0 reply to requestBody that carries the error object errorFor
+// gives: one object under the request's id (routerReplyID), or, for a batch, a batch reply (section
+// 6): an array with one object for each request in the batch that has an id, under that id, in the
+// batch's order. A notification, a request with no id, gets none (section 4.1), and a batch of
+// notifications gets no reply at all: nil. A batch that does not parse gets one object with id null.
+func jsonRPCReplyTo(requestBody []byte, errorFor func(request []byte) any, fallback string) []byte {
 	trimmed := bytes.TrimSpace(requestBody)
 	if len(trimmed) == 0 || trimmed[0] != '[' {
-		return nil, false
+		return marshalOr(fiber.Map{"jsonrpc": "2.0", "id": routerReplyID(requestBody), "error": errorFor(trimmed)}, fallback)
 	}
-	var requests []map[string]json.RawMessage
+	var requests []json.RawMessage
 	if json.Unmarshal(trimmed, &requests) != nil {
-		return nil, true
+		return marshalOr(fiber.Map{"jsonrpc": "2.0", "id": json.RawMessage("null"), "error": errorFor(nil)}, fallback)
 	}
+	replies := make([]fiber.Map, 0, len(requests))
 	for _, request := range requests {
-		if id, hasID := request["id"]; hasID {
-			ids = append(ids, id)
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(request, &fields) != nil {
+			continue
+		}
+		if id, hasID := fields["id"]; hasID {
+			replies = append(replies, fiber.Map{"jsonrpc": "2.0", "id": id, "error": errorFor(request)})
 		}
 	}
-	return ids, true
+	if len(replies) == 0 {
+		return nil
+	}
+	return marshalOr(replies, fallback)
 }
 
-// routerReplyID is the id of the router's own reply to requestBody when that reply is one object: -1
-// when there is no body (a Tendermint GET), the body's own id, or null when it has none. A batch gets
-// one object only when no request in it has an id, or it does not parse, and then null.
+// routerReplyID is the id of the router's own reply to a single request: -1 when there is no body (a
+// Tendermint GET), the body's own id, or null when it has none.
 func routerReplyID(requestBody []byte) json.RawMessage {
 	trimmed := bytes.TrimSpace(requestBody)
 	if len(trimmed) == 0 {
 		return json.RawMessage("-1")
-	}
-	if trimmed[0] == '[' {
-		return json.RawMessage("null")
 	}
 	return requestIDOrNull(trimmed)
 }

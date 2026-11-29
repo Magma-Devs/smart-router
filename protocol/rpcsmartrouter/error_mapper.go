@@ -154,11 +154,15 @@ func requestNeverSent(err error) bool {
 // under a 500, so a request the node refused as malformed did that to every provider asked, while
 // the same reply inside a 200 scored as an answer.
 //
-// What stays a failure: a body the classifier reads as the endpoint's fault or cannot read, and a
-// status error with no body, such as a gateway's own page. The relay still fails with the status
-// error, so the retry and the client's reply do not change. Only the sender's 5xx qualifies: it is
-// the error the sender classified (classifyAndWrap), while the status errors relayInnerDirect makes
-// for a REST 5xx and for any 429 are not, and a 429 is read by its status alone.
+// The body is the node's answer when nodesOwnAnswerUnderStatus says so, the rule a write's verdict
+// reads the same body by (readJSONRPCAnswer), or when it is a throttle: the session holds the provider
+// off for it, while a write reads it as a 429 under its own status is. What stays a failure: a body
+// the classifier reads as the endpoint's fault or cannot read, EIP-1474's generic "resource not
+// found" and "resource unavailable" (a gateway's own timeout wears them too), and a status error with
+// no body, such as a gateway's own page. The relay still fails with the status error, so the retry
+// and the client's reply do not change. Only the sender's 5xx qualifies: it is the error the sender
+// classified (classifyAndWrap), while the status errors relayInnerDirect makes for a REST 5xx and for
+// any 429 are not, and a 429 is read by its status alone.
 func answerInsideStatusError(err error, chainFamily common.ChainFamily) (answer *common.RelayResult, status int) {
 	var httpErr *routersession.HTTPStatusError
 	if common.AsRouterError(err) == nil || !errors.As(err, &httpErr) || httpErr == nil ||
@@ -166,12 +170,31 @@ func answerInsideStatusError(err error, chainFamily common.ChainFamily) (answer 
 		return nil, 0
 	}
 	verdict := healthVerdict(err, chainFamily, common.TransportJsonRPC)
-	if verdict == nil || verdict == common.RouterErrorUnknown || verdict.EndpointAtFault() {
+	if !nodesOwnAnswerUnderStatus(verdict) && !verdict.IsRateLimited() {
 		return nil, 0
 	}
 	answer = &common.RelayResult{StatusCode: http.StatusOK, IsNodeError: true}
 	answer.ApplyRouterErrorClassification(verdict)
 	return answer, httpErr.StatusCode
+}
+
+// nodesOwnAnswerUnderStatus reports whether verdict, the registry's reading of a JSON-RPC body that
+// came under a status error, is the node's own answer and not the endpoint's failure: the chain's
+// verdict on the request or the caller's (the rulebook's C2), a chain's own "not held" (a block or a
+// transaction not found, by the chain family's rows, such as bitcoind's -5 and -8 under its 500), or
+// the node's word that it does not serve the method (-32601, -32004). It is not when the registry puts
+// the endpoint at fault or cannot read the body, for a throttle, for the catch-all of what no row
+// recognizes, nor for EIP-1474's generic "resource not found" and "resource unavailable" (-32001,
+// -32002), which a gateway in front of the node also sends for its own timeout. A write's verdict
+// (readJSONRPCAnswer) and the session's score (answerInsideStatusError) read a status error's body by
+// it, so they agree.
+func nodesOwnAnswerUnderStatus(verdict *common.RouterError) bool {
+	switch verdict {
+	case nil, common.RouterErrorUnknown, common.RouterErrorNodeUnrecognizedError,
+		common.RouterErrorNodeResourceNotFound, common.RouterErrorNodeResourceUnavailable:
+		return false
+	}
+	return !verdict.EndpointAtFault() && !verdict.IsRateLimited()
 }
 
 // classifyAndWrap is a convenience that calls classifyDirectRPCError and returns

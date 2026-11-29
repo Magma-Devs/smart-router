@@ -276,9 +276,9 @@ func TestBitcoindNotFound_TheAnswerIsRedacted(t *testing.T) {
 }
 
 // A write is a stateful broadcast with its own rules: its not-found inside a 500 is not handed over
-// as the node's answer, and the relay still fails. A not-found is no verdict on the transaction, so
-// under a 500 the copy may have run, and the client gets the router's OUTCOME_UNKNOWN reply
-// (MAG-5232).
+// as the node's answer, and the relay still fails with the node's reply forwarded. The not-found is
+// bitcoind's own -5 (CHAIN_TX_NOT_FOUND, the chain family's row), which says the node did not take
+// the transaction: on every copy no copy may have run, so the write states no outcome (MAG-5232).
 func TestBitcoindNotFound_AWriteIsNotAnsweredWithIt(t *testing.T) {
 	rand.InitRandomSeed()
 	const sendRawTransaction = `{"jsonrpc":"1.0","id":"rf","method":"sendrawtransaction","params":["0200000001aa"]}`
@@ -291,7 +291,8 @@ func TestBitcoindNotFound_AWriteIsNotAnsweredWithIt(t *testing.T) {
 	require.Equal(t, int64(3), hits.Load(), "setup: the write goes to every provider at once")
 	require.Error(t, err, "a write's not-found is not the answer")
 	require.False(t, analytics.Success)
-	requireUnknownWriteResult(t, result)
+	require.NotNil(t, result.GetClientFacing(), "the client gets the node's reply as a failed relay")
+	require.Equal(t, http.StatusInternalServerError, result.GetClientFacing().UpstreamStatus)
 }
 
 // Every other -5 and -8 reply keeps #748's handling: asked of every provider up to the error limit,

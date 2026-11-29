@@ -70,30 +70,34 @@ func TestProtocolErrorEvidence(t *testing.T) {
 
 // A copy's JSON-RPC reply is the node's answer under a 2xx, and when flagged as saying the slot is used
 // (MAG-5593): both keep main's handling. Under any other status but 401, 402, 403 and 429 it is the
-// node's verdict only when the registry reads it as the chain's or the caller's: bitcoind sends every
-// error to a legacy JSON-RPC request under a 500, and a gateway passes a node's "nonce too low" on
-// under a 5xx. A gateway's own JSON-RPC error under a 5xx, a throttle in the body, and a node's "not
-// here" (EIP-1474's -32001, -32002 and -32004, -32601), which the registry reads by code alone, are not
-// the node's answer. A 401, 402, 403 or 429 is read by its status, whatever its body says, and a reply
-// that is not JSON-RPC is not the node's answer under any status.
+// node's own answer when it says the node did not run the request (nodesOwnAnswerUnderStatus): the
+// chain's or the caller's verdict (bitcoind sends every error to a legacy JSON-RPC request under a
+// 500, and a gateway passes a node's "nonce too low" on under a 5xx; Solana's -32002 is its failed
+// preflight), a chain's own "not held" (bitcoind's -5 transaction not found), or a method the node
+// does not serve (-32601 under a 404 or a 405, -32004). A gateway's own JSON-RPC error under a 5xx, a
+// throttle in the body, and EIP-1474's generic -32001 and -32002, which a gateway sends for its own
+// timeout too, are not. A 401, 402, 403 or 429 is read by its status, whatever its body says, and a
+// reply that is not JSON-RPC is not the node's answer under any status.
 func TestReadJSONRPCAnswer(t *testing.T) {
 	const (
-		ethNonce       = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"nonce too low"}}`
-		ethFunds       = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"insufficient funds for gas * price + value"}}`
-		bitcoinError   = `{"result":null,"error":{"code":-26,"message":"txn-mempool-conflict"},"id":1}`
-		stringError    = `{"error":"rate limited"}`
-		gatewayError   = `{"jsonrpc":"2.0","id":77,"error":{"code":-32000,"message":"Internal error"}}`
-		gatewayObject  = `{"error":{"code":503,"message":"Service Unavailable"}}`
-		gatewayTimeout = `{"jsonrpc":"2.0","id":77,"error":{"code":-32603,"message":"upstream request timeout"}}`
-		xrpPastSeq     = `{"result":{"engine_result":"tefPAST_SEQ","engine_result_code":-190,"engine_result_message":"This sequence number has already passed.","status":"success","tx_blob":"1200"}}`
-		throttleCode   = `{"jsonrpc":"2.0","id":77,"error":{"code":429,"message":"Too Many Requests"}}`
-		throttleText   = `{"jsonrpc":"2.0","id":77,"error":{"code":-32005,"message":"rate limited"}}`
-		notFound       = `{"jsonrpc":"2.0","id":77,"error":{"code":-32001,"message":"Request timeout"}}`
-		unavailable    = `{"jsonrpc":"2.0","id":77,"error":{"code":-32002,"message":"Resource unavailable"}}`
-		notSupported   = `{"jsonrpc":"2.0","id":77,"error":{"code":-32004,"message":"Method not supported"}}`
-		noMethod       = `{"jsonrpc":"2.0","id":77,"error":{"code":-32601,"message":"Method not found"}}`
+		ethNonce        = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"nonce too low"}}`
+		ethFunds        = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"insufficient funds for gas * price + value"}}`
+		bitcoinError    = `{"result":null,"error":{"code":-26,"message":"txn-mempool-conflict"},"id":1}`
+		stringError     = `{"error":"rate limited"}`
+		gatewayError    = `{"jsonrpc":"2.0","id":77,"error":{"code":-32000,"message":"Internal error"}}`
+		gatewayObject   = `{"error":{"code":503,"message":"Service Unavailable"}}`
+		gatewayTimeout  = `{"jsonrpc":"2.0","id":77,"error":{"code":-32603,"message":"upstream request timeout"}}`
+		xrpPastSeq      = `{"result":{"engine_result":"tefPAST_SEQ","engine_result_code":-190,"engine_result_message":"This sequence number has already passed.","status":"success","tx_blob":"1200"}}`
+		throttleCode    = `{"jsonrpc":"2.0","id":77,"error":{"code":429,"message":"Too Many Requests"}}`
+		throttleText    = `{"jsonrpc":"2.0","id":77,"error":{"code":-32005,"message":"rate limited"}}`
+		notFound        = `{"jsonrpc":"2.0","id":77,"error":{"code":-32001,"message":"Request timeout"}}`
+		unavailable     = `{"jsonrpc":"2.0","id":77,"error":{"code":-32002,"message":"Resource unavailable"}}`
+		notSupported    = `{"jsonrpc":"2.0","id":77,"error":{"code":-32004,"message":"Method not supported"}}`
+		noMethod        = `{"jsonrpc":"2.0","id":77,"error":{"code":-32601,"message":"Method not found"}}`
+		bitcoinNoTx     = `{"result":null,"error":{"code":-5,"message":"No such mempool or blockchain transaction. Use gettransaction for wallet transactions."},"id":1}`
+		solanaPreflight = `{"jsonrpc":"2.0","id":1,"error":{"code":-32002,"message":"Transaction simulation failed: Blockhash not found"}}`
 	)
-	evm, bitcoin, xrp := common.ChainFamilyEVM, common.ChainFamilyBitcoin, common.ChainFamilyXRP
+	evm, bitcoin, xrp, solana := common.ChainFamilyEVM, common.ChainFamilyBitcoin, common.ChainFamilyXRP, common.ChainFamilySolana
 	keeps, verdict, not := answerKeepsMainsHandling, nodesVerdictUnderStatus, notTheNodesAnswer
 	for _, c := range []struct {
 		name   string
@@ -106,6 +110,8 @@ func TestReadJSONRPCAnswer(t *testing.T) {
 		{"a JSON-RPC error under a 200", evm, http.StatusOK, ethNonce, false, keeps},
 		{"a node's method not found under a 200", evm, http.StatusOK, noMethod, false, keeps},
 		{"bitcoind's JSON-RPC 1.0 error under a 500", bitcoin, http.StatusInternalServerError, bitcoinError, false, verdict},
+		{"bitcoind's -5 transaction not found under a 500", bitcoin, http.StatusInternalServerError, bitcoinNoTx, false, verdict},
+		{"Solana's -32002, its failed preflight, under a 500", solana, http.StatusInternalServerError, solanaPreflight, false, verdict},
 		{"a node's nonce too low under a 503", evm, http.StatusServiceUnavailable, ethNonce, false, verdict},
 		{"a node's insufficient funds under a 503", evm, http.StatusServiceUnavailable, ethFunds, false, verdict},
 		{"a node's nonce too low under a 400", evm, http.StatusBadRequest, ethNonce, false, verdict},
@@ -120,10 +126,12 @@ func TestReadJSONRPCAnswer(t *testing.T) {
 		{"a throttle's code inside a 503", evm, http.StatusServiceUnavailable, throttleCode, false, not},
 		{"a throttle's words inside a 503", evm, http.StatusServiceUnavailable, throttleText, false, not},
 		{"-32001 under a 503", evm, http.StatusServiceUnavailable, notFound, false, not},
+		{"-32001 under a 500", evm, http.StatusInternalServerError, notFound, false, not},
 		{"-32002 under a 503", evm, http.StatusServiceUnavailable, unavailable, false, not},
-		{"-32004 under a 503", evm, http.StatusServiceUnavailable, notSupported, false, not},
-		{"-32601 under a 503", evm, http.StatusServiceUnavailable, noMethod, false, not},
-		{"-32601 under a 500", evm, http.StatusInternalServerError, noMethod, false, not},
+		{"-32004 under a 503", evm, http.StatusServiceUnavailable, notSupported, false, verdict},
+		{"-32601 under a 404", evm, http.StatusNotFound, noMethod, false, verdict},
+		{"-32601 under a 405", evm, http.StatusMethodNotAllowed, noMethod, false, verdict},
+		{"-32601 under a 503", evm, http.StatusServiceUnavailable, noMethod, false, verdict},
 		{"a string error under a 200", evm, http.StatusOK, stringError, false, not},
 		{"a JSON-RPC error under a 401", evm, http.StatusUnauthorized, ethNonce, false, not},
 		{"a JSON-RPC error under a 402", evm, http.StatusPaymentRequired, ethNonce, false, not},
