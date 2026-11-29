@@ -56,8 +56,12 @@ func CutHeadRedacted(msg string, maxBytes int, marker string) string {
 	}
 	r := configuredSecrets.Load()
 	front, _, p := headPart(r, msg, maxBytes, min(len(msg), maxBytes+1+cutReach(r, maxBytes, 0)))
-	if p == len(msg) && len(front) <= maxBytes {
-		return front
+	// A head that read msg to its end is no longer than the reach, so msg is redacted whole: whole
+	// when its redaction fits, and with the marker after the head when the head had to cut it.
+	if p == len(msg) {
+		if whole := redactSecretsWith(r, msg); len(whole) <= maxBytes {
+			return whole
+		}
 	}
 	return front + marker
 }
