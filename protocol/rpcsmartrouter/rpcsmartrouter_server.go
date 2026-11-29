@@ -1865,7 +1865,7 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 	var hasWriteVerdict bool
 	verdictOfWrite := func() (writeVerdict, bool) {
 		writeVerdictOnce.Do(func() {
-			writeVerdictAnswer, hasWriteVerdict = writeVerdictFor(protocolMessage, relayProcessor)
+			writeVerdictAnswer, hasWriteVerdict = writeVerdictFor(protocolMessage, relayProcessor, rpcss.directRelayChainFamily())
 		})
 		return writeVerdictAnswer, hasWriteVerdict
 	}

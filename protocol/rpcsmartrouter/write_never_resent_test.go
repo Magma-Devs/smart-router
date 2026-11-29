@@ -4,12 +4,17 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
@@ -56,6 +61,81 @@ func TestWrite_NeverResentWhenEveryCopyIsRateLimited(t *testing.T) {
 					require.Equal(t, int64(1), atomic.LoadInt64(&hits[i]), "each primary got the broadcast once")
 				}
 				requireNoSendAfterTheBroadcast(t, &hits[primaries])
+			})
+		}
+	}
+}
+
+// startThrottlingGRPCNode answers every call with RESOURCE_EXHAUSTED and message, as a vendor that
+// refuses a client for rate does, and counts the calls it receives. Reflection is refused.
+func startThrottlingGRPCNode(t *testing.T, message string) (string, *atomic.Int64) {
+	t.Helper()
+	calls := &atomic.Int64{}
+	addr := startGRPCNode(t, func(stream grpc.ServerStream) error {
+		if method, _ := grpc.MethodFromServerStream(stream); strings.Contains(method, "ServerReflection") {
+			return status.Error(codes.Unimplemented, "no reflection")
+		}
+		var body []byte
+		if err := stream.RecvMsg(&body); err != nil {
+			return err
+		}
+		calls.Add(1)
+		return status.Error(codes.ResourceExhausted, message)
+	})
+	return addr, calls
+}
+
+// A gRPC write is never sent again either, with a backup present so a re-send would land on it: not
+// when every primary asked the router to slow down, in either of grpc-go's forms, and not when every
+// primary answered RESOURCE_EXHAUSTED for rate. Sui's write is the one the policy used to single out
+// (MAG-5186): Sui's rows file every RESOURCE_EXHAUSTED on it as a throttle. Main sent the others again,
+// to the backup, when every copy so far had been refused for rate.
+func TestGRPCListener_WriteIsNeverResentWhenEveryCopyIsRateLimited(t *testing.T) {
+	throttled := func(message string) func(t *testing.T) (string, func() int64) {
+		return func(t *testing.T) (string, func() int64) {
+			addr, calls := startThrottlingGRPCNode(t, message)
+			return addr, calls.Load
+		}
+	}
+	slowedDown := func(goAway bool) func(t *testing.T) (string, func() int64) {
+		return func(t *testing.T) (string, func() int64) {
+			addr, node := startSlowDownNode(t, goAway)
+			return addr, func() int64 { return int64(node.calls.Load()) }
+		}
+	}
+	for _, c := range []struct {
+		name    string
+		chainID string
+		method  string
+		primary func(t *testing.T) (addr string, calls func() int64)
+	}{
+		{"a stream reset with ENHANCE_YOUR_CALM", "GRPCTEST", replyLostMethod, slowedDown(false)},
+		{"a GOAWAY with ENHANCE_YOUR_CALM, then a close", "GRPCTEST", replyLostMethod, slowedDown(true)},
+		{"RESOURCE_EXHAUSTED saying too many requests", "GRPCTEST", replyLostMethod, throttled("too many requests")},
+		{"Sui's write, RESOURCE_EXHAUSTED from the validators", "SUI", suiGRPCExecuteMethod, throttled("Validators overloaded")},
+	} {
+		for _, primaries := range []int{1, 2} {
+			t.Run(c.name+"/"+[]string{"", "one primary", "two primaries"}[primaries], func(t *testing.T) {
+				var nodes []grpcReplyLostNode
+				var calls []func() int64
+				for i := 0; i < primaries; i++ {
+					addr, primaryCalls := c.primary(t)
+					nodes = append(nodes, grpcReplyLostNode{fmt.Sprintf("primary-%d", i), addr})
+					calls = append(calls, primaryCalls)
+				}
+				backupAddr, backupCalls := startGRPCNodeAnsweringAfter(t, 0)
+				api := fmt.Sprintf(`{"name": %q, "enabled": true, "compute_units": 10, "category": {"deterministic": false, "stateful": %d}}`, c.method, common.CONSISTENCY_SELECT_ALL_PROVIDERS)
+				client := startGRPCRouterOverTiers(t, c.chainID, api, nodes, []grpcReplyLostNode{{"backup", backupAddr}})
+
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				err := client.Invoke(ctx, "/"+c.method, wrapperspb.Int64(5), &wrapperspb.Int64Value{})
+				require.Error(t, err, "no copy was accepted")
+				require.Never(t, func() bool { return backupCalls.Load() > 0 }, 200*time.Millisecond, 10*time.Millisecond,
+					"the write was sent again, to the backup, after the broadcast")
+				for i, primaryCalls := range calls {
+					require.Equal(t, int64(1), primaryCalls(), "primary %d got the broadcast once", i)
+				}
 			})
 		}
 	}

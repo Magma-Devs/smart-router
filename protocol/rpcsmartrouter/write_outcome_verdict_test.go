@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/stretchr/testify/require"
 
@@ -68,40 +69,60 @@ func TestProtocolErrorEvidence(t *testing.T) {
 }
 
 // A copy's reply is the node's own JSON-RPC answer under a 2xx, and under any status that is neither a
-// refusal nor a throttle (MAG-5674, MAG-5593): bitcoind sends every error to a legacy JSON-RPC request
-// under a 500. A 401, 402, 403 or 429 is read by its status, whatever its body says, and a reply that
-// is not JSON-RPC is not the node's answer under any status.
+// refusal nor a throttle when the registry does not put the endpoint at fault for its body (main's
+// MAG-5674 rule; MAG-5593): bitcoind sends every error to a legacy JSON-RPC request under a 500, and a
+// gateway passes a node's "nonce too low" on under a 5xx. A gateway's own JSON-RPC error under a 5xx
+// is the endpoint's fault, not the node's answer. A 401, 402, 403 or 429 is read by its status,
+// whatever its body says, and a reply that is not JSON-RPC is not the node's answer under any status.
 func TestNodesJSONRPCAnswer(t *testing.T) {
 	const (
-		ethNonce     = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"nonce too low"}}`
-		bitcoinError = `{"result":null,"error":{"code":-26,"message":"txn-mempool-conflict"},"id":1}`
-		stringError  = `{"error":"rate limited"}`
+		ethNonce       = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"nonce too low"}}`
+		bitcoinError   = `{"result":null,"error":{"code":-26,"message":"txn-mempool-conflict"},"id":1}`
+		stringError    = `{"error":"rate limited"}`
+		gatewayError   = `{"jsonrpc":"2.0","id":77,"error":{"code":-32000,"message":"Internal error"}}`
+		gatewayObject  = `{"error":{"code":503,"message":"Service Unavailable"}}`
+		gatewayTimeout = `{"jsonrpc":"2.0","id":77,"error":{"code":-32603,"message":"upstream request timeout"}}`
+		xrpPastSeq     = `{"result":{"engine_result":"tefPAST_SEQ","engine_result_code":-190,"engine_result_message":"This sequence number has already passed.","status":"success","tx_blob":"1200"}}`
 	)
+	evm, bitcoin, xrp := common.ChainFamilyEVM, common.ChainFamilyBitcoin, common.ChainFamilyXRP
 	for _, c := range []struct {
 		name   string
+		family common.ChainFamily
 		status int
 		body   string
+		slot   bool // the results manager flagged the reply as saying the slot is used
 		want   bool
 	}{
-		{"a JSON-RPC error under a 200", http.StatusOK, ethNonce, true},
-		{"bitcoind's JSON-RPC 1.0 error under a 500", http.StatusInternalServerError, bitcoinError, true},
-		{"a JSON-RPC error under a 503", http.StatusServiceUnavailable, ethNonce, true},
-		{"a JSON-RPC error under a 400", http.StatusBadRequest, ethNonce, true},
-		{"a gateway's text under a 503", http.StatusServiceUnavailable, "no healthy upstream", false},
-		{"a string error under a 200", http.StatusOK, stringError, false},
-		{"a JSON-RPC error under a 401", http.StatusUnauthorized, ethNonce, false},
-		{"a JSON-RPC error under a 402", http.StatusPaymentRequired, ethNonce, false},
-		{"a JSON-RPC error under a 403", http.StatusForbidden, ethNonce, false},
-		{"a JSON-RPC error under a 429", http.StatusTooManyRequests, ethNonce, false},
+		{"a JSON-RPC error under a 200", evm, http.StatusOK, ethNonce, false, true},
+		{"bitcoind's JSON-RPC 1.0 error under a 500", bitcoin, http.StatusInternalServerError, bitcoinError, false, true},
+		{"a node's nonce too low under a 503", evm, http.StatusServiceUnavailable, ethNonce, false, true},
+		{"a node's nonce too low under a 400", evm, http.StatusBadRequest, ethNonce, false, true},
+		{"rippled's tefPAST_SEQ under a 503, flagged slot-already-used", xrp, http.StatusServiceUnavailable, xrpPastSeq, true, true},
+		{"rippled's result under a 503, not flagged", xrp, http.StatusServiceUnavailable, xrpPastSeq, false, false},
+		{"a gateway's JSON-RPC Internal error under a 503", evm, http.StatusServiceUnavailable, gatewayError, false, false},
+		{"a gateway's JSON-RPC Internal error under a 500", evm, http.StatusInternalServerError, gatewayError, false, false},
+		{"a gateway's error object under a 503", evm, http.StatusServiceUnavailable, gatewayObject, false, false},
+		{"a gateway's upstream request timeout under a 504", evm, http.StatusGatewayTimeout, gatewayTimeout, false, false},
+		{"a gateway's text under a 503", evm, http.StatusServiceUnavailable, "no healthy upstream", false, false},
+		{"a string error under a 200", evm, http.StatusOK, stringError, false, false},
+		{"a JSON-RPC error under a 401", evm, http.StatusUnauthorized, ethNonce, false, false},
+		{"a JSON-RPC error under a 402", evm, http.StatusPaymentRequired, ethNonce, false, false},
+		{"a JSON-RPC error under a 403", evm, http.StatusForbidden, ethNonce, false, false},
+		{"a JSON-RPC error under a 429", evm, http.StatusTooManyRequests, ethNonce, false, false},
+		{"a slot-already-used reply under a 429 is still read by its status", evm, http.StatusTooManyRequests, ethNonce, true, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			require.Equal(t, c.want, nodesJSONRPCAnswer(c.status, []byte(c.body)))
-			// The same reply kept on a status error, as the JSON-RPC sender keeps a non-2xx reply.
-			statusErr := relaycore.RelayError{Err: fmt.Errorf("wrapped: %w", &routersession.HTTPStatusError{StatusCode: c.status, Body: []byte(c.body)})}
-			require.Equal(t, c.want, answeredInJSONRPCUnderStatus(statusErr))
+			require.Equal(t, c.want, nodesJSONRPCAnswer(c.status, []byte(c.body), c.family, c.slot))
+			// The same reply kept on a status error, as the JSON-RPC sender keeps a non-2xx reply, with
+			// the flag the results manager sets on a write's copy.
+			statusErr := relaycore.RelayError{
+				Err:      fmt.Errorf("wrapped: %w", &routersession.HTTPStatusError{StatusCode: c.status, Body: []byte(c.body)}),
+				Response: &relaycore.RelayResponse{RelayResult: common.RelayResult{IsSlotAlreadyUsed: c.slot}},
+			}
+			require.Equal(t, c.want, answeredInJSONRPCUnderStatus(statusErr, c.family))
 		})
 	}
-	require.False(t, answeredInJSONRPCUnderStatus(relaycore.RelayError{Err: errors.New("connection reset")}), "a failure with no status carries no answer")
+	require.False(t, answeredInJSONRPCUnderStatus(relaycore.RelayError{Err: errors.New("connection reset")}, evm), "a failure with no status carries no answer")
 }
 
 // Solana writes ids in base58, Bitcoin's alphabet: the standard vectors, leading zeros included.
@@ -264,4 +285,75 @@ func TestWriteTxHash_IsTheHashTheNodesReport(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, rywGethVectors[5].hash, hashOf(hexutil.Encode(append([]byte{0x03}, wrapped...))), name)
 	}
+}
+
+// Two transactions sent to ZKsync Era mainnet (chain 324), as zks_getRawBlockTransactions returns
+// them, and the hash the chain gives each (eth_getTransactionByHash): an EIP-712 transaction (type
+// 0x71, block 73147152) and an EIP-1559 one (block 73147159).
+const (
+	zkSyncEraEIP712Raw   = "0x71f88c83017ede8402b275d08402b275d08302b31094e1e6ea0bb9d542eb548fffc494bf966aaa0b2c160180820144808082014494e1e6ea0bb9d542eb548fffc494bf966aaa0b2c1604c0b8414cb84c475a663c622e615510eb8b784b500a2a8dc8abaa96c025ed6f7461cda74dcb05089f7e1bedef575c6b13984e8ef3658a866b20d888e204a8c8f504bb7f1bc0"
+	zkSyncEraEIP712Hash  = "0x1d460c8016d6c5165524fc5926ebcb8682a096a6609f2e4a7f8c2218536caea6"
+	zkSyncEraEIP1559Raw  = "0x02f8b38201448201ed838a17908404657d008303b9a0943355df6d4c9c3035724fd0e3914de96a5a83aaf480b844095ea7b30000000000000000000000007c99ced6d8011af8a52488884f7ba2c61b0fa57d00000000000000000000000000000000000000000000000000000000000f67bcc001a0604de7739e331cd95f2f04d856d23eae5294f7710fef46af93b74743afd11ccba069f588c5cd9db836d2b2cfd89619c44eea642d874cbf73132ca45cfe2ab2f876"
+	zkSyncEraEIP1559Hash = "0x2f0b626427ccd27bfdb0d06e648a11893af8b3b0245e9e6ae95dab9ac62f98e4"
+)
+
+// zkSyncEIP712TxHash is ZKsync's hash of an EIP-712 transaction (zksync-era,
+// core/lib/types/src/transaction_request.rs, get_tx_hash_with_signed_message): keccak-256 of the
+// transaction's EIP-712 digest, under the domain {name "zkSync", version "2", chainId}, followed by
+// keccak-256 of its signature, its custom signature when it carries one. It reads a transaction
+// with no factory dependency and no paymaster, as the vector is.
+func zkSyncEIP712TxHash(t *testing.T, raw []byte) string {
+	t.Helper()
+	// nonce, max priority fee, max fee, gas limit, to, value, data, v, r, s, chain id, from, gas per
+	// pubdata byte, factory dependencies, custom signature, paymaster
+	var items []rlp.RawValue
+	require.NoError(t, rlp.DecodeBytes(raw[1:], &items))
+	require.Len(t, items, 16)
+	field := func(i int) []byte {
+		var value []byte
+		require.NoError(t, rlp.DecodeBytes(items[i], &value))
+		return value
+	}
+	var factoryDeps, paymaster [][]byte
+	require.NoError(t, rlp.DecodeBytes(items[13], &factoryDeps))
+	require.NoError(t, rlp.DecodeBytes(items[15], &paymaster))
+	require.Empty(t, factoryDeps, "setup: a factory dependency is hashed with ZKsync's bytecode hash, which this does not compute")
+	require.Empty(t, paymaster, "setup: no paymaster")
+	signature := field(14)
+	require.NotEmpty(t, signature, "setup: the vector is signed with a custom signature")
+
+	word := func(value []byte) []byte { return append(make([]byte, 32-len(value)), value...) }
+	transaction := crypto.Keccak256(
+		crypto.Keccak256([]byte("Transaction(uint256 txType,uint256 from,uint256 to,uint256 gasLimit,uint256 gasPerPubdataByteLimit,uint256 maxFeePerGas,uint256 maxPriorityFeePerGas,uint256 paymaster,uint256 nonce,uint256 value,bytes data,bytes32[] factoryDeps,bytes paymasterInput)")),
+		word(raw[:1]), word(field(11)), word(field(4)), word(field(3)), word(field(12)), word(field(2)), word(field(1)),
+		word(nil), word(field(0)), word(field(5)), crypto.Keccak256(field(6)), crypto.Keccak256(), crypto.Keccak256(),
+	)
+	domain := crypto.Keccak256(
+		crypto.Keccak256([]byte("EIP712Domain(string name,string version,uint256 chainId)")),
+		crypto.Keccak256([]byte("zkSync")), crypto.Keccak256([]byte("2")), word(field(10)),
+	)
+	digest := crypto.Keccak256([]byte{0x19, 0x01}, domain, transaction)
+	return hexutil.Encode(crypto.Keccak256(digest, crypto.Keccak256(signature)))
+}
+
+// A ZKsync EIP-712 transaction (type 0x71) gets no hash in the write's reply. ZKsync does not hash its
+// bytes but its EIP-712 digest and its signature, the formula zkSyncEIP712TxHash checks against a
+// transaction from ZKsync Era mainnet. keccak-256 of the bytes named a transaction no node knows, and
+// the client was told to look it up before signing anything new. The chain's Ethereum types keep
+// their hash, which is Ethereum's.
+func TestWriteTxHash_ZKsyncEIP712TransactionHasNone(t *testing.T) {
+	eip712 := hexutil.MustDecode(zkSyncEraEIP712Raw)
+	require.Equal(t, zkSyncEraEIP712Hash, zkSyncEIP712TxHash(t, eip712), "ZKsync's formula gives the hash the chain reports")
+	require.NotEqual(t, zkSyncEraEIP712Hash, hexutil.Encode(crypto.Keccak256(eip712)), "keccak-256 of the bytes is not that hash")
+
+	tc := writeInterfaceCases[0]
+	chainParser := tc.parser(t)
+	server := &RPCSmartRouterServer{listenEndpoint: &routersession.RPCEndpoint{ChainID: tc.chainID, ApiInterface: tc.apiInterface}}
+	hashOf := func(raw string) string {
+		write := tc
+		write.body = `{"jsonrpc":"2.0","method":"eth_sendRawTransaction","params":["` + raw + `"],"id":1}`
+		return server.writeTxHash(parsedWrite(t, write, chainParser))
+	}
+	require.Empty(t, hashOf(zkSyncEraEIP712Raw))
+	require.Equal(t, zkSyncEraEIP1559Hash, hashOf(zkSyncEraEIP1559Raw), "an EIP-1559 transaction on ZKsync Era")
 }

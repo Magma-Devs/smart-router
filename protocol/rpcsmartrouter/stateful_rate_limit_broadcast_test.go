@@ -79,6 +79,17 @@ func restWriteParser(t *testing.T) chainlib.ChainParser {
 	return chainParser
 }
 
+func tendermintWriteParser(t *testing.T) chainlib.ChainParser {
+	t.Helper()
+	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(context.Background(), "COSMOSHUB", spectypes.APIInterfaceTendermintRPC, noop, nil, "../../", nil)
+	if closeServer != nil {
+		t.Cleanup(closeServer)
+	}
+	require.NoError(t, err)
+	return chainParser
+}
+
 // suiGraphQLWriteParser is a Sui-shaped GraphQL spec with one read and the stateful mutation Sui
 // submits transactions with.
 func suiGraphQLWriteParser(t *testing.T) chainlib.ChainParser {
@@ -128,6 +139,12 @@ var writeInterfaceCases = []writeInterfaceCase{
 		method: http.MethodPost, nodeURLPath: "/graphql",
 		body:    `{"query":"mutation { executeTransaction(transactionDataBcs: \"x\", signatures: [\"y\"]) { digest } }"}`,
 		success: `{"data":{"executeTransaction":{"digest":"D1"}}}`,
+	},
+	{
+		// No method: the Tendermint listener parses a POST body with no connection type.
+		name: "tendermintrpc", chainID: "COSMOSHUB", apiInterface: spectypes.APIInterfaceTendermintRPC, parser: tendermintWriteParser,
+		body:    `{"jsonrpc":"2.0","method":"broadcast_tx_sync","params":{"tx":"dHg="},"id":1}`,
+		success: `{"jsonrpc":"2.0","id":1,"result":{"code":0,"data":"","log":"","codespace":"","hash":"ABC"}}`,
 	},
 }
 

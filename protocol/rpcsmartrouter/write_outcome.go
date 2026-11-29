@@ -43,10 +43,12 @@ import (
 // reply (relaycore.failureKind), and with neither it was not sent.
 //
 // A copy that answered with the node's own JSON-RPC reply ("nonce too low", "already known",
-// "insufficient funds"), under a 2xx or under any status but 401, 402, 403 and 429 (bitcoind sends
-// every error under a 500), is out of this until the chain's write rows ship: its reply is forwarded
-// as today with no Router-Write-Outcome, and beside a copy that may have run main's handling stays
-// (unclearWriteOutcomeFor, nodesJSONRPCAnswer).
+// "insufficient funds"), under a 2xx, or under any status but 401, 402, 403 and 429 when the registry
+// does not put the endpoint at fault for it (bitcoind sends every error under a 500), is out of this
+// until the chain's write rows ship: its reply is forwarded as today with no Router-Write-Outcome, and
+// beside a copy that may have run main's handling stays (unclearWriteOutcomeFor, nodesJSONRPCAnswer).
+// A gateway's own JSON-RPC error under a 5xx ("Internal error", "upstream request timeout") is the
+// endpoint's fault, not the node's answer: that copy may have run.
 
 // The Router-Write-Outcome values (Part I R-L point 4: accepted > unknown > rejected > not_sent).
 const (
@@ -99,7 +101,8 @@ const (
 // writeVerdictFor is the verdict of a JSON-RPC or Tendermint RPC write that no copy served. ok is
 // false when there is none to state: not such a write, a copy served it, or a copy answered with the
 // node's own JSON-RPC reply and the outcome is not unknown (that reply is forwarded as today).
-func writeVerdictFor(protocolMessage chainlib.ProtocolMessage, relayProcessor *relaycore.RelayProcessor) (verdict writeVerdict, ok bool) {
+// chainFamily is the chain's, which the registry reads a reply under a status with.
+func writeVerdictFor(protocolMessage chainlib.ProtocolMessage, relayProcessor *relaycore.RelayProcessor, chainFamily common.ChainFamily) (verdict writeVerdict, ok bool) {
 	if !statesWriteOutcome(protocolMessage) || relayProcessor == nil {
 		return writeVerdict{}, false
 	}
@@ -109,10 +112,10 @@ func writeVerdictFor(protocolMessage chainlib.ProtocolMessage, relayProcessor *r
 	}
 	nodeAnswered := false
 	for _, nodeError := range nodeErrors {
-		nodeAnswered = nodeAnswered || answeredInJSONRPC(nodeError)
+		nodeAnswered = nodeAnswered || answeredInJSONRPC(nodeError, chainFamily)
 	}
 	for _, protocolError := range protocolErrors {
-		nodeAnswered = nodeAnswered || answeredInJSONRPCUnderStatus(protocolError)
+		nodeAnswered = nodeAnswered || answeredInJSONRPCUnderStatus(protocolError, chainFamily)
 	}
 	if nodeAnswered {
 		if unclear := unclearWriteOutcomeFor(protocolMessage, relayProcessor); unclear != nil {
@@ -156,35 +159,52 @@ func writeVerdictFor(protocolMessage chainlib.ProtocolMessage, relayProcessor *r
 
 // answeredInJSONRPC reports whether a node error is the node's own JSON-RPC answer
 // (nodesJSONRPCAnswer).
-func answeredInJSONRPC(nodeError relaycore.RelayError) bool {
+func answeredInJSONRPC(nodeError relaycore.RelayError, chainFamily common.ChainFamily) bool {
 	if nodeError.Response == nil {
 		return false
 	}
 	result := nodeError.Response.RelayResult
-	return nodesJSONRPCAnswer(result.StatusCode, result.Reply.GetData())
+	return nodesJSONRPCAnswer(result.StatusCode, result.Reply.GetData(), chainFamily, result.IsSlotAlreadyUsed)
 }
 
 // answeredInJSONRPCUnderStatus reports whether a copy that failed on an upstream's status carries the
 // node's own JSON-RPC answer in the body the JSON-RPC sender kept on the error (nodesJSONRPCAnswer).
-func answeredInJSONRPCUnderStatus(protocolError relaycore.RelayError) bool {
+func answeredInJSONRPCUnderStatus(protocolError relaycore.RelayError, chainFamily common.ChainFamily) bool {
 	var httpErr *routersession.HTTPStatusError
 	if !errors.As(protocolError.Err, &httpErr) || httpErr == nil {
 		return false
 	}
-	return nodesJSONRPCAnswer(httpErr.StatusCode, httpErr.Body)
+	slotAlreadyUsed := protocolError.Response != nil && protocolError.Response.RelayResult.IsSlotAlreadyUsed
+	return nodesJSONRPCAnswer(httpErr.StatusCode, httpErr.Body, chainFamily, slotAlreadyUsed)
 }
 
-// nodesJSONRPCAnswer reports whether a reply is the node's own JSON-RPC answer: a JSON-RPC reply under
-// a 2xx, or under any status that is neither a refusal nor a throttle. bitcoind answers every error to
-// a legacy JSON-RPC request under HTTP 500, and a gateway can pass a node's JSON-RPC error on under a
-// 5xx; the reply is the node's answer all the same (MAG-5674), and goes back as it came, as the one
-// inside a 2xx does (MAG-5593: a slot-already-used reply never by itself makes the router speak). A
-// 401, 402, 403 or 429 is read by its status (statusEvidence), whatever its body says.
-func nodesJSONRPCAnswer(status int, body []byte) bool {
+// nodesJSONRPCAnswer reports whether a reply is the node's own JSON-RPC answer, which goes back as it
+// came (MAG-5593: a slot-already-used reply never by itself makes the router speak):
+//
+//   - a JSON-RPC reply under a 2xx;
+//   - one under any other status but 401, 402, 403 and 429 that the registry does not put the
+//     endpoint at fault for, main's rule for an answer inside a status error (answerInsideStatusError,
+//     MAG-5674). bitcoind answers every error to a legacy JSON-RPC request under HTTP 500, and a
+//     gateway can pass a node's "nonce too low" on under a 5xx. A gateway's own JSON-RPC error under a
+//     5xx ("Internal error", "upstream request timeout", {"error":{"code":503,...}}) is the endpoint's
+//     fault, or one the registry cannot read: that copy may have run;
+//   - one the results manager flagged as saying the transaction's slot is used (slotAlreadyUsed:
+//     rippled's tefPAST_SEQ, a nonce too low), under any status but those four: the node's word on
+//     this very transaction, whatever the registry reads of the status.
+//
+// A 401, 402, 403 or 429 is read by its status (statusEvidence), whatever its body says.
+func nodesJSONRPCAnswer(status int, body []byte, chainFamily common.ChainFamily, slotAlreadyUsed bool) bool {
 	if status == http.StatusTooManyRequests || statusEvidence(status) == copyRefused {
 		return false
 	}
-	return rpcInterfaceMessages.IsJsonrpcReply(body)
+	if !rpcInterfaceMessages.IsJsonrpcReply(body) {
+		return false
+	}
+	if status >= http.StatusOK && status < http.StatusMultipleChoices || slotAlreadyUsed {
+		return true
+	}
+	verdict, _ := classifyDirectRPCError(&routersession.HTTPStatusError{StatusCode: status, Body: body}, chainFamily, common.TransportJsonRPC)
+	return verdict != nil && verdict != common.RouterErrorUnknown && !verdict.EndpointAtFault()
 }
 
 // nodeErrorEvidence reads a node error that is not a 2xx JSON-RPC reply (answeredInJSONRPC).
@@ -340,7 +360,8 @@ var evmRawTxMethods = map[string]struct{}{
 // R-L, MAG-5232 Expected 7), or "" when the chain has none or the request carries no single
 // transaction (a batch):
 //
-//   - EVM, evmRawTxMethods: keccak-256 of the raw transaction, 0x-hex, as the node reports it;
+//   - EVM, evmRawTxMethods: keccak-256 of the raw transaction, 0x-hex, as the node reports it, and
+//     none for a ZKsync EIP-712 transaction, whose hash is not that (zkSyncEIP712TxType);
 //   - Solana, sendTransaction: the transaction's first signature, in base58.
 //
 // Every other chain has no formula here yet, and its reply carries the no-hash sentence.
@@ -363,16 +384,24 @@ func (rpcss *RPCSmartRouterServer) writeTxHash(protocolMessage chainlib.Protocol
 	}
 }
 
+// zkSyncEIP712TxType is the type of a ZKsync EIP-712 transaction, on ZKsync Era and the chains built
+// on its stack. Its hash is not keccak-256 of its bytes: ZKsync hashes the transaction's EIP-712
+// digest followed by keccak-256 of its signature (zksync-era, core/lib/types/src/transaction_request.rs,
+// get_tx_hash_with_signed_message). Such a chain's Ethereum types hash as Ethereum's do.
+const zkSyncEIP712TxType = 0x71
+
 // evmRawTxHash is the hash of the transaction an EVM raw-transaction submit sends, "" when its first
 // parameter is not hex: keccak-256 of the signed transaction (evmSignedTransaction), the hash the
-// nodes report and relay_end computes (evmTxHash).
+// nodes report and relay_end computes (evmTxHash). A ZKsync EIP-712 transaction gets "" too: keccak-256
+// of its bytes names a transaction no node knows, which the client would be told to look up before
+// signing anything new.
 func evmRawTxHash(protocolMessage chainlib.ProtocolMessage) string {
 	rawHex, ok := firstStringParam(protocolMessage)
 	if !ok {
 		return ""
 	}
 	raw, err := hexutil.Decode(rawHex)
-	if err != nil || len(raw) == 0 {
+	if err != nil || len(raw) == 0 || raw[0] == zkSyncEIP712TxType {
 		return ""
 	}
 	return hexutil.Encode(crypto.Keccak256(evmSignedTransaction(raw)))

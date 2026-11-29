@@ -165,6 +165,52 @@ func TestJSONRPCWrite_UnknownOutcomeIsTheRoutersReply(t *testing.T) {
 	}
 }
 
+// A gateway's own JSON-RPC error under a 5xx is not the node's answer, so it makes the outcome
+// unknown as any 5xx does (MAG-5232 Expected 1; tests 1 to 3). The provider simulator renders every
+// error-mode 5xx this way, and the registry puts the endpoint at fault for each body here. Read as the
+// node's answer whatever the registry said of it, such a reply went back as the node's 5xx, the reply
+// the ticket exists to replace. A node's own answer under a 5xx ("nonce too low", bitcoind's -26)
+// still goes back as it came (TestStatefulWrite5xxSlotAlreadyUsedReplyIsForwardedAsIs).
+func TestJSONRPCWrite_AGatewaysJSONRPCErrorUnderA5xxIsNotTheNodesAnswer(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	shortWriteBudget(t)
+	const (
+		gatewayError  = `{"jsonrpc":"2.0","id":77,"error":{"code":-32000,"message":"Internal error"}}`
+		gatewayObject = `{"error":{"code":503,"message":"Service Unavailable"}}`
+		down          = `{"message":"no healthy upstream"}`
+	)
+	upstream := func(status int, body string) func(t *testing.T) string {
+		return func(t *testing.T) string { return answeringUpstream(t, status, body, "application/json") }
+	}
+	for _, c := range []struct {
+		name      string
+		iface     failedReplyInterface
+		hashed    bool
+		upstreams []func(t *testing.T) string
+	}{
+		{"jsonrpc: every copy 503 with a JSON-RPC error", evmWrite, true, []func(t *testing.T) string{upstream(503, gatewayError), upstream(503, gatewayError)}},
+		{"jsonrpc: every copy 500 with a JSON-RPC error", evmWrite, true, []func(t *testing.T) string{upstream(500, gatewayError), upstream(500, gatewayError)}},
+		{"jsonrpc: every copy 503 with an error object", evmWrite, true, []func(t *testing.T) string{upstream(503, gatewayObject), upstream(503, gatewayObject)}},
+		{"jsonrpc: a 503 JSON-RPC error and a 503 page", evmWrite, true, []func(t *testing.T) string{upstream(503, gatewayError), upstream(503, down)}},
+		{"jsonrpc: a 503 JSON-RPC error and a 403", evmWrite, true, []func(t *testing.T) string{upstream(503, gatewayError), upstream(403, `{"message":"forbidden"}`)}},
+		{"tendermintrpc: every copy 503 with a JSON-RPC error", tendermintPostWrite, false, []func(t *testing.T) string{upstream(503, gatewayError), upstream(503, gatewayError)}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			upstreams := make([]string, len(c.upstreams))
+			for i, start := range c.upstreams {
+				upstreams[i] = start(t)
+			}
+			txHash := ""
+			if c.hashed {
+				txHash = evmRawTxKeccak(t)
+			}
+			requireUnknownWrite(t, startFailedReplyRouter(t, c.iface, upstreams...)(), `77`, txHash)
+		})
+	}
+}
+
 // Masked mode keeps the unknown reply's sentence and fields (MAG-5061 item 5, MAG-5232 test 5):
 // they are the advice the client acts on. Main replaced them with "Internal server error".
 func TestJSONRPCWrite_MaskedModeKeepsTheUnknownReply(t *testing.T) {
@@ -262,6 +308,59 @@ func TestJSONRPCWrite_NotSentWhenEveryPortRefused(t *testing.T) {
 	require.Equal(t, "No provider answered - this transaction was not sent.", reply.Error.Message)
 }
 
+// A JSON-RPC or Tendermint RPC write that was not sent is logged with the status its client gets,
+// 200, whether copies went out (every port refused: no_answer) or none did (no provider can serve
+// it, or the provider router-select-provider named cannot be asked: rejected_before_dispatch).
+func TestWrite_NotSentIsLoggedWithTheStatusTheClientGets(t *testing.T) {
+	rand.InitRandomSeed()
+	read := captureRelayEnds(t)
+	for _, tc := range writeInterfaceCases {
+		if !writeOutcomeStatedOn(tc.apiInterface) {
+			continue
+		}
+		for _, c := range []struct {
+			name      string
+			primaries []writeUpstream
+			pin       string
+			outcome   string
+			code      chainlib.RouterReplyCode
+		}{
+			{"every port refused", []writeUpstream{{refuse: true}, {refuse: true}}, "", relayOutcomeNoAnswer, chainlib.RouterReplyNoProviderAnswer},
+			{"no provider", nil, "", relayOutcomeRejectedBeforeDispatch, chainlib.RouterReplyNoProviders},
+			{"the pinned provider cannot be asked", []writeUpstream{{status: http.StatusOK, body: tc.success}}, "node-y", relayOutcomeRejectedBeforeDispatch, chainlib.RouterReplyProviderUnavailable},
+		} {
+			t.Run(tc.name+"/"+c.name, func(t *testing.T) {
+				chainParser := tc.parser(t)
+				primaries := append([]writeUpstream{}, c.primaries...)
+				var names []string
+				for i := range primaries {
+					primaries[i].name = string(rune('a'+i)) + "-" + t.Name()
+					names = append(names, primaries[i].name)
+				}
+				server := newWriteServer(t, tc, chainParser, primaries, nil, make([]int64, len(primaries)))
+				var directives map[string]string
+				if c.pin != "" {
+					// Configured but in no pool: the pin is the provider-unavailable reply, not a
+					// refused name (MAG-3800).
+					server.sessionManager.SetConfiguredProviderNames(append(names, c.pin))
+					directives = map[string]string{common.SELECT_PROVIDER_HEADER_NAME: c.pin}
+				}
+
+				seen := len(read())
+				result, err := sendWriteWithDirectives(t, tc, chainParser, server, directives)
+				require.Error(t, err)
+				require.Equal(t, http.StatusOK, result.GetStatusCode())
+				require.Contains(t, string(result.GetClientFacing().UpstreamBody), `"router_error":"`+c.code.Name+`"`)
+				require.Equal(t, writeOutcomeNotSent, writeOutcomeHeader(t, result))
+				events := newRelayEndsSince(read, seen)
+				require.Len(t, events, 1)
+				require.Equal(t, c.outcome, relayEndField(t, events[0], "outcome"))
+				require.EqualValues(t, http.StatusOK, relayEndField(t, events[0], "status"))
+			})
+		}
+	}
+}
+
 // The hash is computed with the chain's formula (MAG-5232 Expected 7, test 9): Solana's is the
 // transaction's first signature. A chain with no formula here, Bitcoin, gets no Router-Tx-Hash and the
 // sentence that tells the client how to find the hash.
@@ -302,6 +401,14 @@ func TestJSONRPCWrite_TxHashByChainFormula(t *testing.T) {
 		read := startFailedReplyRouter(t, iface,
 			answeringUpstream(t, 503, "down", "text/plain"), answeringUpstream(t, 503, "down", "text/plain"))()
 		requireUnknownWrite(t, read, `77`, rywGethVectors[5].hash)
+	})
+	t.Run("evm: a ZKsync EIP-712 transaction, whose hash is not of its bytes, gets none", func(t *testing.T) {
+		iface := writeIface("zksync eip-712", "ETH1", spectypes.APIInterfaceJsonRPC, http.MethodPost, "/",
+			`{"jsonrpc":"2.0","id":77,"method":"eth_sendRawTransaction","params":["`+zkSyncEraEIP712Raw+`"]}`)
+		read := startFailedReplyRouter(t, iface,
+			answeringUpstream(t, 503, "down", "text/plain"), answeringUpstream(t, 503, "down", "text/plain"))()
+		requireUnknownWrite(t, read, `77`, "")
+		require.Contains(t, read.body, "Look up this transaction by the hash of your signed bytes before signing anything new.")
 	})
 	t.Run("bitcoin: no formula, no hash", func(t *testing.T) {
 		read := startFailedReplyRouter(t, bitcoinWrite,
