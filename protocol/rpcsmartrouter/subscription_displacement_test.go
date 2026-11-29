@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcclient"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
@@ -472,6 +473,172 @@ func TestWSJoin_DisplacedSubscriptionAnswersItsOwnClientsUnsubscribe(t *testing.
 	require.True(t, h.attached(second.clientKey))
 }
 
+// setRanks ranks each node's url as given, every other url in rotation.
+func (h *displacementHarness) setRanks(ranks map[*mockSubscriptionServer]int) {
+	byURL := map[string]int{}
+	for node, rank := range ranks {
+		byURL[node.URL()] = rank
+	}
+	h.ranks.Store(&byURL)
+}
+
+// TestWSJoin_JoinsTheDisplacedSubscriptionWhenTheUrlInRotationCannotTakeIt: the first node is out
+// of rotation and holds a live subscription; the second is the only url in rotation, and its
+// WebSocket refuses every connection. A client that cannot open a subscription on the url in
+// rotation joins the live one out of rotation, the last chance a node behind the chain is, rather
+// than getting the error. The live subscription was dropped before any replacement existed,
+// which on its own left every such client with nothing at all.
+//
+// It is also the state in which a walk over the endpoints would land each client on the url out
+// of rotation: every client joins the one subscription there, so the node holds one subscription
+// for the feed, not one per client.
+func TestWSJoin_JoinsTheDisplacedSubscriptionWhenTheUrlInRotationCannotTakeIt(t *testing.T) {
+	h := newDisplacementHarness(t)
+
+	first := h.subscribe("ws-first")
+	t.Cleanup(first.disconnect)
+	h.takeOutOfRotation(h.first)
+	h.second.setRefusing(true)
+
+	const joiners = 5
+	for i := 0; i < joiners; i++ {
+		joiner := h.subscribe("ws-joiner-" + string(rune('a'+i)))
+		t.Cleanup(joiner.disconnect)
+		require.Equal(t, h.first.URL(), h.urlOfSubscriptionFor(joiner.clientKey), "a joiner is on the live subscription out of rotation")
+		requirePush(t, joiner.replies, "a joiner")
+	}
+
+	require.Positive(t, h.second.refusedDials.Load(), "the url in rotation was tried first")
+	require.Equal(t, 0, subscribeCalls(h.second))
+	require.Equal(t, 1, subscribeCalls(h.first), "one subscription on the node out of rotation, whatever the number of clients")
+	require.Equal(t, 1, h.first.liveSubscriptions())
+	require.Equal(t, 1, h.activeSubscriptionCountLocked())
+	require.Equal(t, int64(1), h.manager.totalSubscriptions.Load())
+	require.Equal(t, 0, h.joinableSubscriptionCount(), "it stays displaced: the next client tries the url in rotation again")
+	requirePush(t, first.replies, "the client already on the subscription")
+
+	// The url in rotation recovers: the next client opens a subscription there.
+	h.second.setRefusing(false)
+	recovered := h.subscribe("ws-after-recovery")
+	t.Cleanup(recovered.disconnect)
+	require.Equal(t, 1, subscribeCalls(h.second))
+	require.Equal(t, h.second.URL(), h.urlOfSubscriptionFor(recovered.clientKey))
+}
+
+// TestWSJoin_DisplacedSubscriptionTakesClientsAgainOnceItsUrlIsBackInRotation: whether a client may
+// join a subscription is read off its url when the client arrives, as selection reads a url, so a
+// displaced subscription whose url is back in rotation takes clients again.
+//
+// The first node leaves rotation, so a second client opens a subscription on the second, then
+// leaves. The first node comes back, and selection would now pick the second (it comes first in
+// the tier). A third client joins the live subscription on the first node rather than opening one
+// on the second: a url in rotation already carries the feed, and each rotation change would
+// otherwise leave one more upstream subscription for it.
+func TestWSJoin_DisplacedSubscriptionTakesClientsAgainOnceItsUrlIsBackInRotation(t *testing.T) {
+	h := newDisplacementHarness(t)
+
+	first := h.subscribe("ws-first")
+	t.Cleanup(first.disconnect)
+	h.takeOutOfRotation(h.first)
+	second := h.subscribe("ws-second")
+	t.Cleanup(second.disconnect)
+	require.Equal(t, h.second.URL(), h.urlOfSubscriptionFor(second.clientKey))
+	h.connectionClosed(second)
+	require.Eventually(t, func() bool { return h.activeSubscriptionCountLocked() == 1 },
+		5*time.Second, 10*time.Millisecond)
+
+	h.setRanks(map[*mockSubscriptionServer]int{})
+	h.manager.SetEndpoints([]*common.NodeUrl{{Url: h.second.URL()}, {Url: h.first.URL()}}, nil)
+
+	third := h.subscribe("ws-third")
+	t.Cleanup(third.disconnect)
+	require.Equal(t, h.first.URL(), h.urlOfSubscriptionFor(third.clientKey), "the third client joins the subscription back in rotation")
+	require.Equal(t, 1, subscribeCalls(h.second), "no subscription is opened on the url selection would have picked")
+	require.Equal(t, 1, subscribeCalls(h.first))
+	require.Equal(t, 1, h.activeSubscriptionCountLocked())
+	require.Equal(t, 1, h.joinableSubscriptionCount(), "it is the one a further client joins")
+	requirePush(t, third.replies, "the client that joined the subscription back in rotation")
+}
+
+// TestWSJoin_JoinsTheLiveSubscriptionOnTheUrlSelectionPicks: with nothing in rotation left,
+// selection places a new subscription on the best url out of rotation, and a displaced
+// subscription for the same params can be live there. The client joins it rather than opening a
+// second subscription for one feed on that node.
+func TestWSJoin_JoinsTheLiveSubscriptionOnTheUrlSelectionPicks(t *testing.T) {
+	h := newDisplacementHarness(t)
+
+	first := h.subscribe("ws-first")
+	t.Cleanup(first.disconnect)
+	h.takeOutOfRotation(h.first)
+	second := h.subscribe("ws-second")
+	t.Cleanup(second.disconnect)
+
+	// The subscription the second client opened goes with it, so none is joinable any more, and
+	// then nothing is in rotation: the first node head-stalled, the second switched off, so
+	// selection's last chance is the first.
+	h.connectionClosed(second)
+	require.Eventually(t, func() bool { return h.activeSubscriptionCountLocked() == 1 },
+		5*time.Second, 10*time.Millisecond)
+	require.Equal(t, 0, h.joinableSubscriptionCount())
+	h.setRanks(map[*mockSubscriptionServer]int{h.first: 1, h.second: 2})
+
+	third := h.subscribe("ws-third")
+	t.Cleanup(third.disconnect)
+	require.Equal(t, h.first.URL(), h.urlOfSubscriptionFor(third.clientKey))
+	require.Equal(t, 1, subscribeCalls(h.first), "no second subscription is opened on the node selection picked")
+	require.Equal(t, 1, h.activeSubscriptionCountLocked())
+	require.Equal(t, 1, h.joinableSubscriptionCount(), "it is the one a further client joins")
+	requirePush(t, third.replies, "the client that joined")
+}
+
+// TestWSJoin_ClientOnADisplacedSubscriptionGetsItsOwnReplyBack: a client re-sending a subscribe it
+// already holds gets its own id back even once that subscription is displaced. It is already
+// attached, and joining the subscription that replaced it would give it two ids for one feed.
+func TestWSJoin_ClientOnADisplacedSubscriptionGetsItsOwnReplyBack(t *testing.T) {
+	h := newDisplacementHarness(t)
+
+	first := h.subscribe("ws-first")
+	t.Cleanup(first.disconnect)
+	h.takeOutOfRotation(h.first)
+	second := h.subscribe("ws-second")
+	t.Cleanup(second.disconnect)
+
+	body, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "method": "eth_subscribe", "params": []any{"newHeads"}, "id": 7,
+	})
+	require.NoError(t, err)
+	reply, replies, err := h.manager.StartSubscription(first.ctx, &mockWSProtocolMessageWithRawData{
+		mockWSProtocolMessage: mockWSProtocolMessage{method: "eth_subscribe", params: []any{"newHeads"}},
+		rawData:               body,
+	}, "dapp", "10.0.0.1", "ws-first", nil)
+	require.NoError(t, err)
+	require.Nil(t, replies, "the client is not attached a second time")
+	var answer struct {
+		Result string `json:"result"`
+	}
+	require.NoError(t, json.Unmarshal(reply.Data, &answer))
+	require.Equal(t, first.routerID, answer.Result, "the client gets the id it already holds")
+	require.Equal(t, h.first.URL(), h.urlOfSubscriptionFor(first.clientKey))
+
+	h.manager.lock.RLock()
+	successor := h.manager.joinableSubscriptions[onlyJoinableKey(t, h.manager)]
+	_, onSuccessor := successor.connectedClients[first.clientKey]
+	h.manager.lock.RUnlock()
+	require.False(t, onSuccessor, "the client was attached to the subscription that replaced its own")
+}
+
+// onlyJoinableKey returns the params key of the one joinable subscription.
+func onlyJoinableKey(t *testing.T, manager *DirectWSSubscriptionManager) string {
+	t.Helper()
+	manager.lock.RLock()
+	defer manager.lock.RUnlock()
+	require.Len(t, manager.joinableSubscriptions, 1)
+	for key := range manager.joinableSubscriptions {
+		return key
+	}
+	return ""
+}
+
 // --- gRPC --------------------------------------------------------------------
 
 // newGRPCManagerAgainstUpstreams points a manager at several fake upstreams, seeding each
@@ -711,4 +878,208 @@ func TestGRPCJoin_ClientJoiningTheSuccessorIsReleased(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the client on the successor was never released from it")
 	}
+}
+
+// TestGRPCJoin_JoinsTheDisplacedStreamWhenTheUrlInRotationCannotTakeIt is the gRPC half of the last
+// chance after a failed open: the first node is out of rotation and holds a live stream, and the
+// second, the only url in rotation, cannot open one (it describes the method as unary). The client
+// joins the live stream rather than getting the error.
+func TestGRPCJoin_JoinsTheDisplacedStreamWhenTheUrlInRotationCannotTakeIt(t *testing.T) {
+	firstNode, secondNode := startFakeStreamingUpstream(t), startFakeStreamingUpstream(t)
+	manager, endpoints := newGRPCManagerAgainstUpstreams(t, firstNode.addr, secondNode.addr)
+	defer manager.Stop()
+
+	ctx := context.Background()
+	message := newGrpcSubscriptionMessage(t)
+
+	_, firstReplies, err := manager.StartSubscription(ctx, message, "dapp", "1.1.1.1", "stream-1", nil)
+	require.NoError(t, err)
+	requireUpstreamStreamOpened(t, firstNode)
+
+	ranks := map[string]int{endpoints[0].Url: 2}
+	manager.SetURLLendRank(func(url string) int { return ranks[url] })
+	describeAsUnary(t, manager, endpoints[1])
+
+	_, joinerReplies, err := manager.StartSubscription(ctx, message, "dapp", "2.2.2.2", "stream-2", nil)
+	require.NoError(t, err, "the client joins the live stream instead of getting the failure")
+
+	manager.lock.RLock()
+	active, joinable := len(manager.activeSubscriptions), len(manager.joinableSubscriptions)
+	manager.lock.RUnlock()
+	require.Equal(t, 1, active)
+	require.Equal(t, 0, joinable, "it stays displaced: the next client tries the url in rotation again")
+	require.Equal(t, int64(1), manager.totalSubscriptions.Load())
+
+	firstNode.messages <- marshalStreamPayload(t, "shared")
+	require.Equal(t, "shared", awaitStreamPayload(t, firstReplies))
+	require.Equal(t, "shared", awaitStreamPayload(t, joinerReplies))
+	select {
+	case <-secondNode.streamsOpen:
+		t.Fatal("a stream opened on the node that cannot serve the method as a stream")
+	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+// TestGRPCJoin_DisplacedStreamTakesClientsAgainOnceItsUrlIsBackInRotation is the gRPC half: the
+// first node leaves rotation, a second client opens a stream on the second and leaves, then the
+// first comes back while selection would pick the second. A third client joins the stream on the
+// first node rather than opening one on the second.
+func TestGRPCJoin_DisplacedStreamTakesClientsAgainOnceItsUrlIsBackInRotation(t *testing.T) {
+	firstNode, secondNode := startFakeStreamingUpstream(t), startFakeStreamingUpstream(t)
+	manager, endpoints := newGRPCManagerAgainstUpstreams(t, firstNode.addr, secondNode.addr)
+	defer manager.Stop()
+
+	ctx := context.Background()
+	message := newGrpcSubscriptionMessage(t)
+	secondKey := manager.ClientKey("dapp", "2.2.2.2", "stream-2")
+
+	_, _, err := manager.StartSubscription(ctx, message, "dapp", "1.1.1.1", "stream-1", nil)
+	require.NoError(t, err)
+	requireUpstreamStreamOpened(t, firstNode)
+
+	ranks := atomic.Pointer[map[string]int]{}
+	ranks.Store(&map[string]int{endpoints[0].Url: 2})
+	manager.SetURLLendRank(func(url string) int { return (*ranks.Load())[url] })
+
+	_, _, err = manager.StartSubscription(ctx, message, "dapp", "2.2.2.2", "stream-2", nil)
+	require.NoError(t, err)
+	requireUpstreamStreamOpened(t, secondNode)
+	require.NoError(t, manager.UnsubscribeAll(ctx, secondKey))
+	require.Eventually(t, func() bool {
+		manager.lock.RLock()
+		defer manager.lock.RUnlock()
+		return len(manager.activeSubscriptions) == 1
+	}, 5*time.Second, 10*time.Millisecond)
+
+	ranks.Store(&map[string]int{})
+	manager.SetEndpoints([]*common.NodeUrl{endpoints[1], endpoints[0]}, nil)
+
+	_, thirdReplies, err := manager.StartSubscription(ctx, message, "dapp", "3.3.3.3", "stream-3", nil)
+	require.NoError(t, err)
+
+	manager.lock.RLock()
+	active := len(manager.activeSubscriptions)
+	manager.lock.RUnlock()
+	require.Equal(t, 1, active, "the third client joined the stream back in rotation")
+	select {
+	case <-secondNode.streamsOpen:
+		t.Fatal("a stream opened on the url selection would have picked")
+	case <-firstNode.streamsOpen:
+		t.Fatal("a second stream opened on the node back in rotation")
+	case <-time.After(300 * time.Millisecond):
+	}
+	firstNode.messages <- marshalStreamPayload(t, "back-in-rotation")
+	require.Equal(t, "back-in-rotation", awaitStreamPayload(t, thirdReplies))
+}
+
+// TestGRPCJoin_JoinsTheLiveStreamOnTheUrlSelectionPicks is the gRPC half of the join on the url
+// selection picks: with nothing in rotation left and no stream joinable, selection's last chance
+// is the first node, where a displaced stream for the same params is live.
+func TestGRPCJoin_JoinsTheLiveStreamOnTheUrlSelectionPicks(t *testing.T) {
+	firstNode, secondNode := startFakeStreamingUpstream(t), startFakeStreamingUpstream(t)
+	manager, endpoints := newGRPCManagerAgainstUpstreams(t, firstNode.addr, secondNode.addr)
+	defer manager.Stop()
+
+	ctx := context.Background()
+	message := newGrpcSubscriptionMessage(t)
+	secondKey := manager.ClientKey("dapp", "2.2.2.2", "stream-2")
+
+	_, _, err := manager.StartSubscription(ctx, message, "dapp", "1.1.1.1", "stream-1", nil)
+	require.NoError(t, err)
+	requireUpstreamStreamOpened(t, firstNode)
+
+	ranks := atomic.Pointer[map[string]int]{}
+	ranks.Store(&map[string]int{endpoints[0].Url: 2})
+	manager.SetURLLendRank(func(url string) int { return (*ranks.Load())[url] })
+
+	_, _, err = manager.StartSubscription(ctx, message, "dapp", "2.2.2.2", "stream-2", nil)
+	require.NoError(t, err)
+	requireUpstreamStreamOpened(t, secondNode)
+	require.NoError(t, manager.UnsubscribeAll(ctx, secondKey))
+	require.Eventually(t, func() bool {
+		manager.lock.RLock()
+		defer manager.lock.RUnlock()
+		return len(manager.activeSubscriptions) == 1
+	}, 5*time.Second, 10*time.Millisecond)
+
+	ranks.Store(&map[string]int{endpoints[0].Url: 1, endpoints[1].Url: 2})
+
+	_, thirdReplies, err := manager.StartSubscription(ctx, message, "dapp", "3.3.3.3", "stream-3", nil)
+	require.NoError(t, err)
+	manager.lock.RLock()
+	active := len(manager.activeSubscriptions)
+	manager.lock.RUnlock()
+	require.Equal(t, 1, active, "the third client joined the live stream on the url selection picked")
+	select {
+	case <-firstNode.streamsOpen:
+		t.Fatal("a second stream opened on the node selection picked")
+	case <-time.After(300 * time.Millisecond):
+	}
+	firstNode.messages <- marshalStreamPayload(t, "last-chance")
+	require.Equal(t, "last-chance", awaitStreamPayload(t, thirdReplies))
+}
+
+// TestGRPCJoin_WaiterAsksTheRotationQuestion: a client that waited for another client's creation
+// looks again once the creator settles, and that look asks whether the stream's url is still in
+// rotation, as the first one does. Here the stream the creator registered is on a url that left
+// rotation while the client waited, so the client opens a stream of its own on the url in rotation
+// rather than being handed that one.
+func TestGRPCJoin_WaiterAsksTheRotationQuestion(t *testing.T) {
+	firstNode, secondNode := startFakeStreamingUpstream(t), startFakeStreamingUpstream(t)
+	manager, endpoints := newGRPCManagerAgainstUpstreams(t, firstNode.addr, secondNode.addr)
+	defer manager.Stop()
+
+	ctx := context.Background()
+	message := newGrpcSubscriptionMessage(t)
+	grpcMessage, ok := message.GetRPCMessage().(*rpcInterfaceMessages.GrpcMessage)
+	require.True(t, ok)
+	paramsKey := manager.hashSubscriptionParams(grpcMessage.Path, grpcMessage.Msg)
+
+	// A creator is opening a stream for these params, so the arriving client waits on it.
+	manager.lock.Lock()
+	manager.pendingSubscriptions[paramsKey] = &pendingSubscriptionsBroadcastManager{}
+	manager.lock.Unlock()
+	waiterDone := make(chan error, 1)
+	go func() {
+		_, _, waitErr := manager.StartSubscription(ctx, message, "dapp", "2.2.2.2", "stream-2", nil)
+		waiterDone <- waitErr
+	}()
+	require.Eventually(t, func() bool {
+		manager.lock.RLock()
+		defer manager.lock.RUnlock()
+		pending := manager.pendingSubscriptions[paramsKey]
+		return pending != nil && len(pending.broadcastChannelList) == 1
+	}, 5*time.Second, 10*time.Millisecond, "the arriving client never waited on the creator")
+
+	// The creator's stream opens on the first node, which then leaves rotation, and the creator settles.
+	_, _, err := manager.createNewSubscription(ctx, endpoints[0], grpcMessage.Path, grpcMessage.Msg, paramsKey,
+		manager.ClientKey("dapp", "1.1.1.1", "stream-1"))
+	require.NoError(t, err)
+	requireUpstreamStreamOpened(t, firstNode)
+	ranks := map[string]int{endpoints[0].Url: 2}
+	manager.SetURLLendRank(func(url string) int { return ranks[url] })
+	manager.settlePendingSubscription(paramsKey, true)
+
+	select {
+	case waitErr := <-waiterDone:
+		require.NoError(t, waitErr)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the waiting client never returned")
+	}
+	requireUpstreamStreamOpened(t, secondNode)
+	manager.lock.RLock()
+	active := len(manager.activeSubscriptions)
+	manager.lock.RUnlock()
+	require.Equal(t, 2, active, "the waiter opened a stream of its own on the url in rotation")
+}
+
+// describeAsUnary makes endpoint's node describe the subscription's method as unary, so opening a
+// stream on it fails before anything is sent.
+func describeAsUnary(t *testing.T, manager *DirectGRPCSubscriptionManager, endpoint *common.NodeUrl) {
+	t.Helper()
+	pool, err := manager.getOrCreatePool(endpoint)
+	require.NoError(t, err)
+	conn, err := pool.take(context.Background(), false)
+	require.NoError(t, err)
+	conn.descriptors.cache.Store("grpc.reflection.v1.ServerReflection.ServerReflectionInfo", unaryMethodDescriptor(t))
 }

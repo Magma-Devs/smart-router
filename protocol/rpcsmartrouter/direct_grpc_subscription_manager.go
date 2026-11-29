@@ -159,6 +159,13 @@ type DirectGRPCSubscriptionManager struct {
 	// own. Guarded by lock.
 	displacedSubscriptions uint64
 
+	// liveSubscriptions is every live subscription by the hash of the method and request params a
+	// client sends for it, oldest first: the one joinableSubscriptions holds and every displaced
+	// one. Same role as the WebSocket manager's: it keeps a displaced subscription within reach of
+	// a join (MAG-5405). Written only where a subscription is registered and cleaned up. Guarded
+	// by lock.
+	liveSubscriptions map[string][]*grpcActiveSubscription
+
 	// endpointNames names each endpoint's provider for relay_end (SetEndpointNames).
 	endpointNames subscriptionEndpointNames
 
@@ -243,6 +250,7 @@ func NewDirectGRPCSubscriptionManager(
 	manager := &DirectGRPCSubscriptionManager{
 		activeSubscriptions:   make(map[string]*grpcActiveSubscription),
 		joinableSubscriptions: make(map[string]*grpcActiveSubscription),
+		liveSubscriptions:     make(map[string][]*grpcActiveSubscription),
 		pendingSubscriptions:  make(map[string]*pendingSubscriptionsBroadcastManager),
 		upstreamPools:         make(map[string]*UpstreamGRPCPool),
 		idMapper:              NewSubscriptionIDMapper(),
@@ -312,6 +320,7 @@ func (dgm *DirectGRPCSubscriptionManager) Stop() {
 	}
 	dgm.activeSubscriptions = make(map[string]*grpcActiveSubscription)
 	dgm.joinableSubscriptions = make(map[string]*grpcActiveSubscription)
+	dgm.liveSubscriptions = make(map[string][]*grpcActiveSubscription)
 
 	// Close all pools
 	for _, pool := range dgm.upstreamPools {
@@ -430,27 +439,20 @@ func (dgm *DirectGRPCSubscriptionManager) StartSubscription(
 	// Create hash for deduplication
 	hashedParams := dgm.hashSubscriptionParams(methodPath, requestData)
 
-	// Check for existing subscription to join.
-	//
-	// A subscription on a url the router took out of rotation while a url in rotation is left
-	// is not one a new client may join, and it is dropped from joinableSubscriptions here so
-	// the next client does not have to look again. The clients it has stay on it; this client
-	// creates a subscription of its own below (MAG-5405). A client whose lookup read the
-	// subscription just before it was displaced still joins it, the same one-instant window a
-	// client joining a subscription whose last client is leaving already has.
+	// Check for existing subscription to join (joinableNowLocked: a subscription on a url out of
+	// rotation while a url in rotation is left is displaced, and a displaced one back in rotation
+	// takes clients again, MAG-5405). A client whose lookup read the subscription just before it
+	// was displaced still joins it, the same one-instant window a client joining a subscription
+	// whose last client is leaving already has.
 	dgm.lock.Lock()
-	existingSub, exists := dgm.joinableSubscriptions[hashedParams]
-	if exists && dgm.outOfRotationWhileOneIsLeft(existingSub.endpointURL) {
-		dgm.displaceSubscriptionLocked(existingSub)
-		exists = false
-	}
+	existingSub := dgm.joinableNowLocked(hashedParams)
 	dgm.lock.Unlock()
 
 	// refused is a subscription the join turned away: dead, but still registered under the
 	// key until its listener gets round to releasing it. The dedup below must not read it as
 	// the live subscription to wait for or join, or this client would spin on it.
 	var refused *grpcActiveSubscription
-	if exists && dgm.config.SubscriptionSharingEnabled {
+	if existingSub != nil && dgm.config.SubscriptionSharingEnabled {
 		ack, replies, joinErr := dgm.joinExistingSubscription(ctx, existingSub, clientKey, hashedParams)
 		if !errors.Is(joinErr, errSubscriptionUnavailable) {
 			return ack, replies, joinErr
@@ -484,14 +486,15 @@ func (dgm *DirectGRPCSubscriptionManager) StartSubscription(
 				return nil, nil, ctx.Err()
 			}
 			if created {
-				// joinableSubscriptions, as the first lookup above: a displaced subscription
-				// still holds the params key in activeSubscriptions, and reading that here
-				// would hand this client the very subscription the creator was displaced
-				// from (MAG-5405).
-				dgm.lock.RLock()
-				existingSub, exists = dgm.joinableSubscriptions[hashedParams]
-				dgm.lock.RUnlock()
-				if exists && existingSub != refused {
+				// The question the first lookup above asks, not a bare read: a displaced
+				// subscription still holds the params key in activeSubscriptions, and the url
+				// of the one the creator registered may have left rotation while this client
+				// waited, so either way this client would be handed a stream on a url out of
+				// rotation (MAG-5405).
+				dgm.lock.Lock()
+				existingSub = dgm.joinableNowLocked(hashedParams)
+				dgm.lock.Unlock()
+				if existingSub != nil && existingSub != refused {
 					ack, replies, joinErr := dgm.joinExistingSubscription(ctx, existingSub, clientKey, hashedParams)
 					if !errors.Is(joinErr, errSubscriptionUnavailable) {
 						return ack, replies, joinErr
@@ -500,6 +503,22 @@ func (dgm *DirectGRPCSubscriptionManager) StartSubscription(
 				}
 			}
 			// The creator failed, or its subscription is already gone: try to become the creator.
+		}
+	}
+
+	endpoint, err := dgm.selectEndpoint(ctx, clientKey)
+	if err != nil {
+		return dgm.openFailed(ctx, hashedParams, clientKey, fmt.Errorf("failed to select endpoint: %w", err))
+	}
+
+	// A live stream for these params already open on the url selection picked is the one this
+	// client joins, as on the WebSocket path: selection picks such a url when nothing in
+	// rotation is left, where a displaced stream can be. A join opens no stream, so the limits
+	// below, which count streams, do not apply to it, as they do not to the join above.
+	if onURL := dgm.liveSubscriptionOn(hashedParams, endpoint.Url); onURL != nil && onURL != refused {
+		ack, replies, joinErr := dgm.joinExistingSubscription(ctx, onURL, clientKey, hashedParams)
+		if !errors.Is(joinErr, errSubscriptionUnavailable) {
+			return ack, replies, joinErr
 		}
 	}
 
@@ -514,8 +533,61 @@ func (dgm *DirectGRPCSubscriptionManager) StartSubscription(
 	}
 
 	// Create new subscription
-	return dgm.createNewSubscription(ctx, methodPath, requestData, hashedParams, clientKey)
+	firstReply, repliesChan, err = dgm.createNewSubscription(ctx, endpoint, methodPath, requestData, hashedParams, clientKey)
+	if err != nil {
+		return dgm.openFailed(ctx, hashedParams, clientKey, err)
+	}
+	return firstReply, repliesChan, nil
 }
+
+// liveSubscriptionOn returns the live stream for these params open on url, nil when there is none
+// or sharing is off. A displaced stream found this way becomes the joinable one when no other is:
+// url is where selection would have placed a new stream for these params just now.
+func (dgm *DirectGRPCSubscriptionManager) liveSubscriptionOn(hashedParams, url string) *grpcActiveSubscription {
+	if !dgm.config.SubscriptionSharingEnabled {
+		return nil
+	}
+	dgm.lock.Lock()
+	defer dgm.lock.Unlock()
+	onURL, found := bestBySelectionOrder(&dgm.subscriptionEndpoints, dgm.liveSubscriptions[hashedParams], grpcEndpointURLOf,
+		func(subscriptionURL string) bool { return subscriptionURL == url })
+	if !found {
+		return nil
+	}
+	if dgm.joinableSubscriptions[hashedParams] == nil {
+		dgm.reinstateSubscriptionLocked(onURL)
+	}
+	return onURL
+}
+
+// openFailed ends a client's attempt to open a stream of its own that failed. With sharing on,
+// when a live stream for these params is left, displaced or not, the client joins it rather than
+// getting err: the WebSocket manager's last chance (openFailed there), for the same reasons. It
+// is the one whose url selection's walk reaches first.
+func (dgm *DirectGRPCSubscriptionManager) openFailed(ctx context.Context, hashedParams, clientKey string, err error) (*pairingtypes.RelayReply, <-chan *pairingtypes.RelayReply, error) {
+	if !dgm.config.SubscriptionSharingEnabled {
+		return nil, nil, err
+	}
+	dgm.lock.RLock()
+	fallback, found := bestBySelectionOrder(&dgm.subscriptionEndpoints, dgm.liveSubscriptions[hashedParams], grpcEndpointURLOf, nil)
+	dgm.lock.RUnlock()
+	if !found {
+		return nil, nil, err
+	}
+	ack, replies, joinErr := dgm.joinExistingSubscription(ctx, fallback, clientKey, hashedParams)
+	if joinErr != nil {
+		return nil, nil, err
+	}
+	utils.FormatInfo("DirectGRPC: could not open a stream of the client's own, so it joined a live one",
+		utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
+		utils.LogAttr("endpoint", sanitizeEndpointURL(fallback.endpointURL)),
+		utils.LogAttr("reason", err.Error()),
+	)
+	return ack, replies, nil
+}
+
+// grpcEndpointURLOf is the url sub's upstream stream is open on.
+func grpcEndpointURLOf(sub *grpcActiveSubscription) string { return sub.endpointURL }
 
 // checkAndAddPendingSubscription mirrors the WebSocket manager's: a creator registers under
 // hashedParams before it opens the upstream stream, and every client arriving with the same
@@ -527,7 +599,9 @@ func (dgm *DirectGRPCSubscriptionManager) checkAndAddPendingSubscription(hashedP
 	dgm.lock.Lock()
 	defer dgm.lock.Unlock()
 
-	if active, found := dgm.joinableSubscriptions[hashedParams]; found && active != refused {
+	// The join path's question (joinableNowLocked), so a stream on a url out of rotation is not
+	// reported as one to join (MAG-5405).
+	if active := dgm.joinableNowLocked(hashedParams); active != nil && active != refused {
 		settled := make(chan bool, 1)
 		settled <- true
 		return settled, true
@@ -643,19 +717,15 @@ func (dgm *DirectGRPCSubscriptionManager) joinExistingSubscription(
 	return dgm.createStreamAcknowledgement(routerID, methodPath), replyChan, nil
 }
 
-// createNewSubscription creates a new upstream subscription
+// createNewSubscription creates a new upstream subscription on endpoint, which selection picked.
 func (dgm *DirectGRPCSubscriptionManager) createNewSubscription(
 	ctx context.Context,
+	endpoint *common.NodeUrl,
 	methodPath string,
 	requestData []byte,
 	hashedParams string,
 	clientKey string,
 ) (reply *pairingtypes.RelayReply, replies <-chan *pairingtypes.RelayReply, err error) {
-	// Select endpoint
-	endpoint, err := dgm.selectEndpoint(ctx, clientKey)
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to select endpoint: %w", err)
-	}
 	// From here on the request goes to the endpoint: its pool dials it, reflection asks it for the
 	// method, and the stream opens on it.
 	sentAt := time.Now()
@@ -1216,6 +1286,10 @@ func (dgm *DirectGRPCSubscriptionManager) cleanupSubscription(hashedParams strin
 	if dgm.joinableSubscriptions[activeSub.paramsHash] == activeSub {
 		delete(dgm.joinableSubscriptions, activeSub.paramsHash)
 	}
+	dgm.liveSubscriptions[activeSub.paramsHash] = removeSubscription(dgm.liveSubscriptions[activeSub.paramsHash], activeSub)
+	if len(dgm.liveSubscriptions[activeSub.paramsHash]) == 0 {
+		delete(dgm.liveSubscriptions, activeSub.paramsHash)
+	}
 	// Decremented per subscription object, not per map entry: createNewSubscription
 	// increments once when it registers, and the cleanedUp latch above makes this the
 	// matching decrement. Gating it on the identity check instead would strand the slot
@@ -1263,20 +1337,55 @@ func (dgm *DirectGRPCSubscriptionManager) registerSubscriptionLocked(hashedParam
 	activeSub.paramsHash = hashedParams
 	dgm.activeSubscriptions[key] = activeSub
 	dgm.joinableSubscriptions[hashedParams] = activeSub
+	dgm.liveSubscriptions[hashedParams] = append(dgm.liveSubscriptions[hashedParams], activeSub)
 	return key
 }
 
-// displaceSubscriptionLocked stops a live subscription taking new clients. The clients it has
-// stay on it, and it keeps its entry in activeSubscriptions, so it is still swept, still
-// restored, still torn down by its own key when its last client goes; it is only unreachable
-// to a client arriving with its params, which creates a subscription of its own instead.
-// Caller holds dgm.lock.
+// joinableNowLocked returns the live stream a client arriving with these params joins, or nil when
+// the client is to open one of its own: the WebSocket manager's joinableNowLocked. A stream on a
+// url out of rotation while a url in rotation is left is displaced, and a displaced stream whose
+// url is back in rotation is the one the client joins when the joinable one is out. Caller holds
+// dgm.lock.
+func (dgm *DirectGRPCSubscriptionManager) joinableNowLocked(hashedParams string) *grpcActiveSubscription {
+	if activeSub := dgm.joinableSubscriptions[hashedParams]; activeSub != nil {
+		if !dgm.outOfRotationWhileOneIsLeft(activeSub.endpointURL) {
+			return activeSub
+		}
+		dgm.displaceSubscriptionLocked(activeSub)
+	}
+	activeSub, found := bestBySelectionOrder(&dgm.subscriptionEndpoints, dgm.liveSubscriptions[hashedParams], grpcEndpointURLOf, dgm.inRotation)
+	if !found {
+		return nil
+	}
+	dgm.reinstateSubscriptionLocked(activeSub)
+	return activeSub
+}
+
+// displaceSubscriptionLocked stops a live subscription taking new clients while its url is out
+// of rotation. The clients it has stay on it, and it keeps its entry in activeSubscriptions, so
+// it is still swept, still restored, still torn down by its own key when its last client goes;
+// a client arriving with its params opens a subscription of its own instead. It stays in
+// liveSubscriptions, so it takes clients again once its url is back in rotation, and is the last
+// chance when the url in rotation cannot take a subscription. Caller holds dgm.lock.
 func (dgm *DirectGRPCSubscriptionManager) displaceSubscriptionLocked(activeSub *grpcActiveSubscription) {
 	if dgm.joinableSubscriptions[activeSub.paramsHash] != activeSub {
 		return
 	}
 	delete(dgm.joinableSubscriptions, activeSub.paramsHash)
 	utils.FormatInfo("DirectGRPC: subscription is on a url out of rotation, so it takes no new clients",
+		utils.LogAttr("hashedParams", utils.ToHexString(activeSub.hashedParams)),
+		utils.LogAttr("endpoint", sanitizeEndpointURL(activeSub.endpointURL)),
+	)
+}
+
+// reinstateSubscriptionLocked makes a displaced subscription the one a client arriving with its
+// params joins again. Caller holds dgm.lock.
+func (dgm *DirectGRPCSubscriptionManager) reinstateSubscriptionLocked(activeSub *grpcActiveSubscription) {
+	if dgm.joinableSubscriptions[activeSub.paramsHash] == activeSub {
+		return
+	}
+	dgm.joinableSubscriptions[activeSub.paramsHash] = activeSub
+	utils.FormatInfo("DirectGRPC: subscription takes new clients again",
 		utils.LogAttr("hashedParams", utils.ToHexString(activeSub.hashedParams)),
 		utils.LogAttr("endpoint", sanitizeEndpointURL(activeSub.endpointURL)),
 	)

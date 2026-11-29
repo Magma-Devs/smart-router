@@ -315,6 +315,68 @@ func (se *subscriptionEndpoints) outOfRotationWhileOneIsLeft(url string) bool {
 	return false
 }
 
+// inRotation reports whether url is one selection places a new subscription on before anything
+// else: in either tier, and ranked in rotation.
+func (se *subscriptionEndpoints) inRotation(url string) bool {
+	if _, inTiers := se.endpointsSnapshot().byURL[url]; !inTiers {
+		return false
+	}
+	return se.rankOf(url) == inRotationRank
+}
+
+// rankOf is the router's rank for url, in rotation when no ranking is wired.
+func (se *subscriptionEndpoints) rankOf(url string) int {
+	if lendRank := se.lendRank.Load(); lendRank != nil && *lendRank != nil {
+		return (*lendRank)(url)
+	}
+	return inRotationRank
+}
+
+// selectionOrder is where selectEndpoint's walk reaches url: the urls in rotation first, the
+// primaries' then the backups', then its last chance, the primaries' urls out of rotation by rank
+// then the backups', and a url in neither tier, which the walk never reaches, after all of them.
+// A lower value is reached earlier.
+func (se *subscriptionEndpoints) selectionOrder(url string) [3]int {
+	snapshot := se.endpointsSnapshot()
+	tier := -1
+	for i, endpoints := range [][]*common.NodeUrl{snapshot.primary, snapshot.backup} {
+		if slices.ContainsFunc(endpoints, func(ep *common.NodeUrl) bool { return ep.Url == url }) {
+			tier = i
+			break
+		}
+	}
+	if tier < 0 {
+		return [3]int{2, 0, 0}
+	}
+	if rank := se.rankOf(url); rank != inRotationRank {
+		return [3]int{1, tier, rank}
+	}
+	return [3]int{0, tier, 0}
+}
+
+// bestBySelectionOrder returns the subscription among subs whose url selection reaches first,
+// the earliest in subs on a tie, considering only the urls keep accepts (every url when keep is
+// nil). found is false when there is none.
+func bestBySelectionOrder[S any](se *subscriptionEndpoints, subs []S, urlOf func(S) string, keep func(url string) bool) (best S, found bool) {
+	var bestOrder [3]int
+	for _, sub := range subs {
+		url := urlOf(sub)
+		if keep != nil && !keep(url) {
+			continue
+		}
+		order := se.selectionOrder(url)
+		if !found || slices.Compare(order[:], bestOrder[:]) < 0 {
+			best, bestOrder, found = sub, order, true
+		}
+	}
+	return best, found
+}
+
+// removeSubscription returns subs without sub, the order of the rest kept.
+func removeSubscription[S comparable](subs []S, sub S) []S {
+	return slices.DeleteFunc(subs, func(candidate S) bool { return candidate == sub })
+}
+
 // displacedSubscriptionKeyPrefix marks the key a subscription keeps once it has been
 // displaced, or the key a subscription created while a displaced one holds the params key
 // takes instead. Such a key must be one no client can arrive with, or a client would find a
