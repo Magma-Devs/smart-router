@@ -171,7 +171,7 @@ otherwise. Its upstream may still act on the request: a stateful write keeps del
 For `node_error`, the code of the node error the client got. For `write_unknown`, the first of:
 `PROTOCOL_CONTEXT_DEADLINE` when the budget ran out; the code of the first transport error that may
 have reached the node after the request went out (a node's reply settles its upstream, as in
-`writeOutcomeIsUnknown`); the connection-level code of the relay's error.
+`unclearWriteOutcomeFor`); the connection-level code of the relay's error.
 
 For `no_answer`, `rejected_before_dispatch` and `router_error`, the first rule that applies:
 

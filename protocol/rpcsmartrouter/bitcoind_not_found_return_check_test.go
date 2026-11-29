@@ -19,14 +19,6 @@ import (
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 )
 
-// btcChainGetter names BTC over JSON-RPC to a relay processor, so its results are read with the
-// Bitcoin rows.
-type btcChainGetter struct{}
-
-func (btcChainGetter) GetChainIdAndApiInterface() (string, string) {
-	return "BTC", spectypes.APIInterfaceJsonRPC
-}
-
 // MAG-4448: the not-found rule's stop while the one more provider is still out is the first stop
 // that a later answer can turn into a retry: that provider fails without answering, and another is
 // asked. The return check the stop armed must then not end the request while that retry is still
@@ -49,7 +41,9 @@ func TestBitcoindNotFound_ARetryAfterTheOneMoreProviderFailsIsNotCutOff(t *testi
 	usedProviders := routersession.NewUsedProviders(nil)
 	stateMachine, err := NewSmartRouterRelayStateMachine(ctx, usedProviders, &SmartRouterRelaySenderMock{tickerValue: window}, protocolMessage, nil, false)
 	require.NoError(t, err)
-	relayProcessor := relaycore.NewRelayProcessor(ctx, nil, relaycoretest.RelayProcessorMetrics, btcChainGetter{}, stateMachine)
+	relayProcessor := relaycore.NewRelayProcessor(ctx, nil, relaycoretest.RelayProcessorMetrics,
+		// BTC over JSON-RPC, so the results are read with the Bitcoin rows.
+		&relaycoretest.RelayProcessorMetricsMock{ChainID: "BTC", APIInterface: spectypes.APIInterfaceJsonRPC}, stateMachine)
 	relayTaskChannel, err := relayProcessor.GetRelayTaskChannel()
 	require.NoError(t, err)
 

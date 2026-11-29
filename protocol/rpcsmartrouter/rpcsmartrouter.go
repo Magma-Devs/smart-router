@@ -3401,6 +3401,14 @@ func ParseEndpoints(viper_endpoints *viper.Viper) (endpoints []*routersession.RP
 	return endpoints, err
 }
 
+// bindFlagsToViper binds every flag of cmd to viper, so viper.Get* reads a flag's value, or its
+// registered default, under the flag's name. RunE calls it before it reads any setting, and it is
+// the only bind for the keys that once carried their own viper.BindPFlag (MAG-4876): bench-after
+// set in the config file, for one, would otherwise read 0, which SetBenchAfter rejects.
+func bindFlagsToViper(cmd *cobra.Command) error {
+	return viper.BindPFlags(cmd.Flags())
+}
+
 func CreateRPCSmartRouterCobraCommand() *cobra.Command {
 	cmdRPCSmartRouter := &cobra.Command{
 		Use:   "rpcsmartrouter [config-file] | { {listen-ip:listen-port spec-chain-id api-interface} ... }",
@@ -3449,7 +3457,7 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 
 			// Bind all cobra flags to viper so viper.GetString/GetBool works.
 			// Previously Cosmos SDK's AddTxFlagsToCmd did this automatically.
-			if err := viper.BindPFlags(cmd.Flags()); err != nil {
+			if err := bindFlagsToViper(cmd); err != nil {
 				return err
 			}
 
