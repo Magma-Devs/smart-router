@@ -1904,8 +1904,9 @@ func buildDebugMux(deps debugMuxDeps) *http.ServeMux {
 				"EndpointsScored":     s.EndpointsScored,
 				"ReEnabledCount":      s.ReEnabledCount,
 				"SyncOmittedCount":    s.SyncOmittedCount,
-				// Idle mode: the last cycle withheld its QoS feed / skipped the head-stall step
-				// because the chain was idle or a wake burst was still re-polling.
+				// Idle mode: the last cycle withheld its QoS feed / ran the head-stall step
+				// remove-only (no new marks, releases still run) because the chain was idle or a
+				// wake burst was still re-polling.
 				"QoSFeedPausedIdle":   s.QoSFeedPausedIdle,
 				"HeadStallPausedIdle": s.HeadStallPausedIdle,
 				// MAG-3986 head-stall transitions, cumulative since process start.
@@ -2702,12 +2703,15 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 	// Smart router queries spec once during initialization (no ongoing updates)
 	if len(options.cmdFlags.StaticSpecPaths) > 0 {
 		// Load spec from static file/directory/URL sources
-		err = statetracker.RegisterForSpecUpdatesOrSetStaticSpecsWithToken(ctx, chainParser, options.cmdFlags.StaticSpecPaths, *rpcEndpoint, options.cmdFlags.GitHubToken, options.cmdFlags.GitLabToken)
-		if err != nil {
-			err = utils.FormatError("failed loading static spec", err, utils.Attribute{Key: "endpoint", Value: rpcEndpoint})
+		writeLock, loadErr := statetracker.LoadStaticSpecs(ctx, chainParser, options.cmdFlags.StaticSpecPaths, *rpcEndpoint, options.cmdFlags.GitHubToken, options.cmdFlags.GitLabToken)
+		if loadErr != nil {
+			err = utils.FormatError("failed loading static spec", loadErr, utils.Attribute{Key: "endpoint", Value: rpcEndpoint})
 			errCh <- err
 			return err
 		}
+		// The write-method lock's gauge, written for every endpoint, 0 included (MAG-5593): the lock ran
+		// before the first scrape, so an alert reads the value, not an increase.
+		smartRouterMetricsManager.SetSpecLockEnforced(chainID, rpcEndpoint.ApiInterface, metrics.SpecLockRuleStateful, writeLock.Count(rpcEndpoint.ApiInterface))
 	} else {
 		err = utils.FormatError("no spec source configured; smart router requires --"+common.UseStaticSpecFlag+" to load chain specs", nil, utils.Attribute{Key: "chainID", Value: chainID})
 		errCh <- err
@@ -2733,7 +2737,7 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 	}
 
 	// Filter the relevant static providers.
-	// IMPORTANT: filter on both ChainID *and* ApiInterface. A single chain (e.g. LAVA)
+	// IMPORTANT: filter on both ChainID *and* ApiInterface. A single chain (e.g. COSMOSHUB)
 	// can expose several api-interfaces (rest, grpc, tendermintrpc); selecting only by
 	// ChainID would let, say, the grpc endpoint pick a rest provider as its chain
 	// tracker source. The chain tracker would then craft a grpc-shaped GET_BLOCKNUM
@@ -2968,6 +2972,15 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 					utils.LogAttr("protocol", directConn.GetProtocol()),
 					utils.LogAttr("provider", provider.Name),
 				)
+
+				// rippled's WebSocket API ignores a nested "params"; it reads a request's
+				// fields from the top level (MAG-5452). The chain family is only known here,
+				// not inside NewDirectRPCConnection, so the WS connection opts in after the fact.
+				if wsConn, ok := directConn.(*routersession.WebSocketDirectRPCConnection); ok &&
+					common.GetChainFamilyOrDefault(provider.ChainID) == common.ChainFamilyXRP {
+					wsConn.SetXRPLWebSocketFlattening()
+				}
+
 				createdConnections = append(createdConnections, directConn)
 
 				endpoint := &routersession.Endpoint{
@@ -3006,7 +3019,7 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 			}
 
 			// Create provider session with static configuration.
-			// If stake is specified in the static provider config, use it (ulava).
+			// If stake is specified in the static provider config, use it.
 			// Otherwise keep stake=0 so CalcWeightsByStake applies the legacy static-provider boost.
 			stake := provider.Stake
 			if stake < 0 {

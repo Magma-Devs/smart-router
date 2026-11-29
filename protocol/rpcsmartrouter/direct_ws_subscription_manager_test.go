@@ -77,6 +77,10 @@ type mockSubscriptionServer struct {
 	// gateways do: the router's call runs out its deadline.
 	unsubscribeUnanswered atomic.Bool
 
+	// unsubscribeRejected makes the node apply an unsubscribe and answer it with a JSON-RPC
+	// error, as a node that already dropped the subscription does.
+	unsubscribeRejected atomic.Bool
+
 	// rejectSubscribes makes the node answer every subscribe with a JSON-RPC error, which is
 	// a failed subscribe rather than a subscription that ends later (MAG-2685).
 	rejectSubscribes atomic.Bool
@@ -158,6 +162,16 @@ func (ms *mockSubscriptionServer) handleWS(w http.ResponseWriter, r *http.Reques
 		if subID, ok := ms.firstSubscriptionParam(req.Params); ok && ms.hasSubscription(subID) {
 			ms.closeSubscription(subID)
 			if ms.unsubscribeUnanswered.Load() {
+				continue
+			}
+			if ms.unsubscribeRejected.Load() {
+				response := map[string]interface{}{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"error":   map[string]interface{}{"code": -32000, "message": "subscription not found"},
+				}
+				respBytes, _ := json.Marshal(response)
+				ms.safeWriteMessage(conn, websocket.TextMessage, respBytes)
 				continue
 			}
 			response := map[string]interface{}{
