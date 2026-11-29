@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"regexp/syntax"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,8 +24,9 @@ import (
 
 // The reasons a section is dropped for (PRD §5.6, smartrouter_spec_errors_section_dropped_total).
 const (
-	ReasonSchemaUnknown = "schema_unknown"
-	ReasonRuleViolation = "rule_violation"
+	ReasonSchemaUnknown     = "schema_unknown"
+	ReasonRuleViolation     = "rule_violation"
+	ReasonDependencyInvalid = "dependency_invalid"
 )
 
 // SchemaVersion is the `errors` format this router reads.
@@ -37,7 +39,8 @@ type Finding struct {
 	Item string `json:"item,omitempty"`
 	// Rule names the PRD rule, e.g. "4.1/class".
 	Rule string `json:"rule"`
-	// Reason is the drop reason a boot check counts: schema_unknown or rule_violation.
+	// Reason is the drop reason a boot check counts (PRD §5.6): schema_unknown, rule_violation, or
+	// dependency_invalid for a spec whose imports were not all read.
 	Reason string `json:"reason"`
 	Detail string `json:"detail"`
 }
@@ -82,6 +85,12 @@ func Section(spec spectypes.Spec, served map[string]bool) []Finding {
 		return nil
 	}
 	v := &validator{spec: spec.Index, served: served, names: ownNamePattern()}
+	// A section of this version the router could not decode is dropped whole at boot (PRD §5.6),
+	// whatever its fields say: report it rather than check the empty struct it decoded to.
+	if err := section.DecodeError(); err != nil {
+		v.add("", "4.1/schema", ReasonSchemaUnknown, "the router cannot decode the section: %v", err)
+		return v.findings
+	}
 	if section.SchemaVersion != SchemaVersion {
 		v.add("", "4.1/schema_version", ReasonSchemaUnknown, "schema_version %d: this router reads %d", section.SchemaVersion, SchemaVersion)
 		return v.findings
@@ -89,6 +98,8 @@ func Section(spec spectypes.Spec, served map[string]bool) []Finding {
 	for _, apiInterface := range section.WriteRows {
 		v.checkInterface("", "2.1/write_rows", apiInterface)
 	}
+	v.unique("", "2.1/write_rows", section.WriteRows)
+	v.unique("", "2.1/plain_text", section.PlainText)
 	shapeIDs := map[string]bool{}
 	for _, shape := range section.Shapes {
 		if shape == nil {
@@ -114,12 +125,15 @@ func Section(spec spectypes.Spec, served map[string]bool) []Finding {
 	return v.findings
 }
 
-// ServedInterfaces is every interface the spec index serves: its own collections' and, through its
-// imports, theirs. ok is false when an import is missing from specs.
-func ServedInterfaces(specs map[string]spectypes.Spec, index string) (served map[string]bool, ok bool) {
+// ServedInterfaces is every interface the spec index serves: an enabled collection of its own or,
+// through its imports, of theirs. A collection a spec declares replaces the same collection of its
+// imports, as spec expansion combines them, so one the spec disables is not served whatever its
+// parent says; a disabled collection is never served. missing names the imports specs lacks, whose
+// collections are then unknown.
+func ServedInterfaces(specs map[string]spectypes.Spec, index string) (served map[string]bool, missing []string) {
 	served = map[string]bool{}
-	ok = true
 	seen := map[string]bool{}
+	declared := map[spectypes.CollectionData]bool{}
 	var walk func(string)
 	walk = func(index string) {
 		if seen[index] {
@@ -128,11 +142,15 @@ func ServedInterfaces(specs map[string]spectypes.Spec, index string) (served map
 		seen[index] = true
 		spec, found := specs[index]
 		if !found {
-			ok = false
+			missing = append(missing, index)
 			return
 		}
 		for _, collection := range spec.ApiCollections {
-			if collection != nil && collection.CollectionData.ApiInterface != "" {
+			if collection == nil || declared[collection.CollectionData] {
+				continue
+			}
+			declared[collection.CollectionData] = true
+			if collection.Enabled && collection.CollectionData.ApiInterface != "" {
 				served[collection.CollectionData.ApiInterface] = true
 			}
 		}
@@ -141,7 +159,7 @@ func ServedInterfaces(specs map[string]spectypes.Spec, index string) (served map
 		}
 	}
 	walk(index)
-	return served, ok
+	return served, missing
 }
 
 type validator struct {
@@ -165,6 +183,18 @@ func (v *validator) checkInterface(item, rule, apiInterface string) {
 	}
 }
 
+// unique reports the first value that repeats in a list the schema declares unique.
+func (v *validator) unique(item, rule string, values []string) {
+	seen := map[string]bool{}
+	for _, value := range values {
+		if seen[value] {
+			v.add(item, rule, ReasonRuleViolation, "%q appears twice", value)
+			return
+		}
+		seen[value] = true
+	}
+}
+
 func (v *validator) shape(shape *spectypes.ErrorShape) {
 	// A disabled shape removes the inherited shape with its id, so it needs one as much as any
 	// shape does (the schema requires it too).
@@ -175,6 +205,21 @@ func (v *validator) shape(shape *spectypes.ErrorShape) {
 		return
 	}
 	v.checkInterface(shape.ID, "4.1/shape_interface", shape.Interface)
+	v.unique(shape.ID, "2.4/methods", shape.Methods)
+	if shape.Code == "" {
+		v.add(shape.ID, "2.4/code", ReasonRuleViolation, "a shape points at the chain's code")
+	}
+	if shape.When != nil {
+		equals, not := len(shape.When.Equals) > 0, len(shape.When.Not) > 0
+		if equals == not {
+			v.add(shape.ID, "2.4/when", ReasonRuleViolation, "when takes one check, equals or not")
+		}
+		for _, value := range []json.RawMessage{shape.When.Equals, shape.When.Not} {
+			if !isMatchValue(value) {
+				v.add(shape.ID, "2.4/when", ReasonRuleViolation, "%s: a check's value is a number, string, boolean or null", string(value))
+			}
+		}
+	}
 	pointers := []string{shape.Code, shape.Space, shape.Message}
 	if shape.When != nil {
 		pointers = append(pointers, shape.When.At)
@@ -202,6 +247,11 @@ func (v *validator) row(row *spectypes.ErrorRow) {
 	}
 	for _, apiInterface := range row.Interface {
 		v.checkInterface(id, "2.2/interface", apiInterface)
+	}
+	v.unique(id, "2.2/interface", []string(row.Interface))
+	v.unique(id, "2.2/methods", row.Methods)
+	if row.Source == "" {
+		v.add(id, "2.2/source", ReasonRuleViolation, "a row names its source: the node software's definition, pinned (§4.4)")
 	}
 	if row.Scope != "" && !oneOf(row.Scope, scopes) {
 		v.add(id, "2.2/scope", ReasonRuleViolation, "scope %q: read, write or both", row.Scope)
@@ -244,6 +294,9 @@ func (v *validator) matchers(row *spectypes.ErrorRow) {
 	if len(row.Status) > 0 {
 		v.status(row)
 	}
+	if row.HasCode() && !isMatchValue(row.Code) {
+		v.add(id, "2.2/code", ReasonRuleViolation, "code %s: a number, string, boolean or null", string(row.Code))
+	}
 	if row.HasCode() && is429(row.Code) {
 		v.add(id, "4.3/code", ReasonRuleViolation, "code 429: a 429 code inside a 2xx body is unknown (Part IV decision 1)")
 	}
@@ -253,7 +306,7 @@ func (v *validator) matchers(row *spectypes.ErrorRow) {
 			c := strings.ToLower(row.Contains)
 			return strings.Contains(lower, c) || strings.Contains(c, lower)
 		}
-		return re != nil && re.MatchString(text)
+		return re != nil && regexReaches(row.Regex, text)
 	}
 	if row.Contains == "" && re == nil {
 		return
@@ -263,7 +316,7 @@ func (v *validator) matchers(row *spectypes.ErrorRow) {
 			v.add(id, "4.3/text", ReasonRuleViolation, "matches the router's %q prefix: the status %d decides", prefix, status)
 		}
 	}
-	if matches(common.GRPCGatewayStatusText) {
+	if appliesToAny(row, spectypes.APIInterfaceGrpc) && matches(common.GRPCGatewayStatusText) {
 		v.add(id, "4.3/text", ReasonRuleViolation, "matches grpc-go's %q: a gateway's status, not the node's answer", common.GRPCGatewayStatusText)
 	}
 	if appliesToAny(row, spectypes.APIInterfaceRest, spectypes.APIInterfaceGraphQL) {
@@ -287,11 +340,10 @@ func (v *validator) status(row *spectypes.ErrorRow) {
 		}
 	}
 	for _, apiInterface := range row.Interface {
-		if apiInterface == spectypes.APIInterfaceGrpc {
-			if name == "" {
-				v.add(id, "4.3/status", ReasonRuleViolation, "status %s is not a gRPC status: a gRPC row names one (\"NOT_FOUND\")", string(row.Status))
-				continue
-			}
+		// On grpc a number is an HTTP status too: a gateway's, which a record carries when grpc-go
+		// reports "unexpected HTTP status code received from server: NNN" (PRD §3.1, Part III D12),
+		// and which the matcher reads as such (statusMatches).
+		if apiInterface == spectypes.APIInterfaceGrpc && name != "" {
 			if _, ok := common.GRPCStatusCodeNamed(name); !ok {
 				v.add(id, "4.3/status", ReasonRuleViolation, "%q is not a gRPC status", name)
 				continue
@@ -349,14 +401,37 @@ func (v *validator) verdict(row *spectypes.ErrorRow) {
 		if reason := forbiddenVerdict(routerError, row); reason != "" {
 			v.add(id, "4.2/error", ReasonRuleViolation, "%s: %s", row.Error, reason)
 		}
+		v.registeredClass(row, routerError)
 		return
 	}
 	// The chain's own verdict: named for its family, with a class (and a C3's reason).
 	if !v.names.MatchString(row.Error) {
-		v.add(id, "4.1/error", ReasonRuleViolation, "%s: a chain's own verdict is CHAIN_<FAMILY>_* or NODE_<FAMILY>_*", row.Error)
+		v.add(id, "4.1/error", ReasonRuleViolation, "%s: a chain's own verdict is CHAIN_<TOKEN>_* or NODE_<TOKEN>_*, TOKEN its family's (COSMOS for Cosmos SDK)", row.Error)
 	}
 	if row.Class == "" {
 		v.add(id, "4.1/class", ReasonRuleViolation, "%s is the chain's own verdict: the row gives its class", row.Error)
+	}
+}
+
+// registeredClass checks a row naming a registered verdict against the class the router declares
+// for it (§4.1): a chain's own verdict declares its class, and a C3 its reason, where it is
+// registered (common.RouterError.Class), and a row naming it gives exactly those; a verdict the
+// router relies on declares none, and an error row naming it gives none. An answer row's not-found
+// keeps the C3 and not_found answerRow requires, whatever verdict it names.
+func (v *validator) registeredClass(row *spectypes.ErrorRow, routerError *common.RouterError) {
+	id := row.ID
+	if routerError.Class == "" {
+		if !row.Answer && (row.Class != "" || row.Reason != "") {
+			v.add(id, "4.1/class", ReasonRuleViolation, "%s declares no class where it is registered (the router relies on it, or its family's table has not moved): a row naming it gives none", row.Error)
+		}
+		return
+	}
+	if row.Class != routerError.Class {
+		v.add(id, "4.1/class", ReasonRuleViolation, "%s is a chain's own verdict, registered as class %s: the row gives %q", row.Error, routerError.Class, row.Class)
+		return
+	}
+	if routerError.Reason != "" && row.Reason != routerError.Reason {
+		v.add(id, "4.1/reason", ReasonRuleViolation, "%s is registered as %s %s: the row gives reason %q", row.Error, routerError.Class, routerError.Reason, row.Reason)
 	}
 }
 
@@ -425,15 +500,77 @@ func (v *validator) errorRow(row *spectypes.ErrorRow) {
 	}
 }
 
-// ownNamePattern is CHAIN_<FAMILY>_* / NODE_<FAMILY>_* over the registry's families.
+// ownNamePattern is CHAIN_<TOKEN>_* / NODE_<TOKEN>_* over the registry's families' tokens.
 func ownNamePattern() *regexp.Regexp {
 	families := common.ChainFamilies()
 	names := make([]string, 0, len(families))
 	for _, family := range families {
-		names = append(names, regexp.QuoteMeta(strings.ToUpper(family.String())))
+		names = append(names, regexp.QuoteMeta(common.ChainFamilyToken(family)))
 	}
 	sort.Sort(sort.Reverse(sort.StringSlice(names)))
 	return regexp.MustCompile(`^(CHAIN|NODE)_(` + strings.Join(names, "|") + `)_[A-Z0-9]+(_[A-Z0-9]+)*$`)
+}
+
+// isMatchValue reports whether raw, a match value (a row's code, a check's equals or not), is a
+// number, string, boolean or null, or absent: never an object or array (PRD §2.2).
+func isMatchValue(raw json.RawMessage) bool {
+	trimmed := strings.TrimSpace(string(raw))
+	return trimmed == "" || (trimmed[0] != '{' && trimmed[0] != '[')
+}
+
+// regexReaches reports whether a row's regex can match text as a reply carries it: in any casing,
+// since the record keeps the node's casing and the router's own rows read these texts
+// case-insensitively, or followed by more, when a literal run of the pattern holds the text
+// ("route not found: /v1" holds "route not found"; "^HTTP 429: Too Many" holds "HTTP 429: ").
+func regexReaches(pattern, text string) bool {
+	if folded, err := regexp.Compile("(?i)" + pattern); err == nil && folded.MatchString(text) {
+		return true
+	}
+	lower := strings.ToLower(text)
+	for _, literal := range regexLiterals(pattern) {
+		if strings.Contains(strings.ToLower(literal), lower) {
+			return true
+		}
+	}
+	return false
+}
+
+// regexLiterals are the runs of literal text a pattern requires, each as written.
+func regexLiterals(pattern string) []string {
+	parsed, err := syntax.Parse(pattern, syntax.Perl)
+	if err != nil {
+		return nil
+	}
+	var runs []string
+	var walk func(*syntax.Regexp)
+	walk = func(re *syntax.Regexp) {
+		switch re.Op {
+		case syntax.OpLiteral:
+			runs = append(runs, string(re.Rune))
+		case syntax.OpConcat:
+			var run []rune
+			for _, sub := range re.Sub {
+				if sub.Op == syntax.OpLiteral {
+					run = append(run, sub.Rune...)
+					continue
+				}
+				if len(run) > 0 {
+					runs = append(runs, string(run))
+					run = nil
+				}
+				walk(sub)
+			}
+			if len(run) > 0 {
+				runs = append(runs, string(run))
+			}
+		default:
+			for _, sub := range re.Sub {
+				walk(sub)
+			}
+		}
+	}
+	walk(parsed.Simplify())
+	return runs
 }
 
 func is429(raw json.RawMessage) bool {

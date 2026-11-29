@@ -11,13 +11,32 @@ import (
 // with no second edit.
 
 // ChainFamilies is every chain family the registry names, in declaration order: a chain's own
-// verdict is CHAIN_<FAMILY>_* or NODE_<FAMILY>_*, FAMILY being one of these upper-cased (PRD §2.2).
+// verdict is CHAIN_<TOKEN>_* or NODE_<TOKEN>_*, TOKEN being one of these families' ChainFamilyToken
+// (PRD §2.2).
 func ChainFamilies() []ChainFamily {
 	var families []ChainFamily
 	for family := ChainFamilyEVM; !strings.HasPrefix(family.String(), "ChainFamily("); family++ {
 		families = append(families, family)
 	}
 	return families
+}
+
+// chainFamilyTokens are the families whose verdict names don't carry their name upper-cased: PRD
+// §2.7 names a Cosmos SDK chain's own verdict CHAIN_COSMOS_*, and the registry names Polygon zkEVM's
+// CHAIN_ZKEVM_*.
+var chainFamilyTokens = map[ChainFamily]string{
+	ChainFamilyCosmosSDK:    "COSMOS",
+	ChainFamilyPolygonZkEVM: "ZKEVM",
+}
+
+// ChainFamilyToken is the token a family's own verdict names carry, CHAIN_<TOKEN>_* or
+// NODE_<TOKEN>_*: the family's name upper-cased ("SOLANA", "STARKNET"), except where
+// chainFamilyTokens says otherwise.
+func ChainFamilyToken(family ChainFamily) string {
+	if token, ok := chainFamilyTokens[family]; ok {
+		return token
+	}
+	return strings.ToUpper(family.String())
 }
 
 // RegisteredRouterErrors is every verdict the registry holds, UNKNOWN_ERROR included, by code.

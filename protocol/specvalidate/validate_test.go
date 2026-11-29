@@ -54,6 +54,13 @@ func TestSectionAcceptsThePRDExamples(t *testing.T) {
 		`{"schema_version": 1, "rows": [{"id": "sui.tx_not_found", "interface": "graphql", "methods": ["transaction"], "answer": true,
 			"at": "/data/transaction", "code": null, "error": "CHAIN_SUI_TX_NOT_FOUND", "class": "C3", "reason": "not_found", "source": "s"}]}`: {"graphql"},
 		`{"schema_version": 1, "rows": [{"id": "cosmossdk.account_not_found", "disabled": true}]}`: {"rest"},
+		// On grpc a number is a gateway's HTTP status (PRD §3.1, Part III D12), as the matcher reads it.
+		`{"schema_version": 1, "rows": [{"id": "sui.gateway_unavailable", "interface": "grpc", "status": 503, "error": "CHAIN_SUI_GATEWAY_DOWN", "class": "C5", "source": "s"}]}`: {"grpc"},
+		// grpc-go's gateway text is checked on grpc rows only: on GraphQL a short contains is no gateway text.
+		`{"schema_version": 1, "rows": [{"id": "sui.x", "interface": "graphql", "contains": "x", "error": "CHAIN_SUI_X", "class": "C2", "source": "s"}]}`: {"graphql"},
+		// A not-found answer row naming a verdict the router relies on keeps the C3 an answer row gives.
+		`{"schema_version": 1, "rows": [{"id": "bitcoin.tx_not_found", "interface": "jsonrpc", "methods": ["getrawtransaction"], "answer": true,
+			"at": "/result", "code": null, "error": "CHAIN_TX_NOT_FOUND", "class": "C3", "reason": "not_found", "source": "s"}]}`: {"jsonrpc"},
 	}
 	for raw, served := range examples {
 		require.Empty(t, section(t, "CHAIN", served, raw), raw)
@@ -82,7 +89,7 @@ func TestSectionReportsEachRule(t *testing.T) {
 		{"a status the status decides", `{"schema_version":1,"rows":[{"id":"x.a","interface":"rest","status":403,"contains":"nope","error":"CHAIN_SOLANA_A","class":"C2"}]}`, "4.3/status", nil},
 		{"a gRPC status the status decides", `{"schema_version":1,"rows":[{"id":"x.a","interface":"grpc","status":"PERMISSION_DENIED","error":"CHAIN_SOLANA_A","class":"C2"}]}`, "4.3/status", nil},
 		{"RESOURCE_EXHAUSTED on a C5 row", `{"schema_version":1,"rows":[{"id":"x.a","interface":"grpc","status":"RESOURCE_EXHAUSTED","error":"CHAIN_SOLANA_A","class":"C5"}]}`, "4.3/status", nil},
-		{"an HTTP status on a gRPC row", `{"schema_version":1,"rows":[{"id":"x.a","interface":"grpc","status":404,"error":"CHAIN_SOLANA_A","class":"C2"}]}`, "4.3/status", nil},
+		{"an HTTP status the status decides on a gRPC row", `{"schema_version":1,"rows":[{"id":"x.a","interface":"grpc","status":403,"error":"CHAIN_SOLANA_A","class":"C2"}]}`, "4.3/status", nil},
 		{"code 429", `{"schema_version":1,"rows":[{"id":"x.a","interface":"jsonrpc","code":"429","error":"CHAIN_SOLANA_A","class":"C4"}]}`, "4.3/code", nil},
 		{"the router's status prefix", `{"schema_version":1,"rows":[{"id":"x.a","interface":"jsonrpc","contains":"HTTP 429","error":"CHAIN_SOLANA_A","class":"C4"}]}`, "4.3/text", nil},
 		{"grpc-go's gateway text", `{"schema_version":1,"rows":[{"id":"x.a","interface":"grpc","regex":"(?i)unexpected http status code","error":"CHAIN_SOLANA_A","class":"C5"}]}`, "4.3/text", nil},
@@ -116,6 +123,29 @@ func TestSectionReportsEachRule(t *testing.T) {
 		{"an answer row's at that isn't a pointer", `{"schema_version":1,"rows":[{"id":"x.a","interface":"rest","methods":["GET /a"],"answer":true,"at":"a","code":0,"write":"took_it"}]}`, "4.1/answer", nil},
 		{"an answer row's at without code or present", `{"schema_version":1,"rows":[{"id":"x.a","interface":"rest","methods":["GET /a"],"answer":true,"at":"/a","write":"took_it"}]}`, "4.1/answer", nil},
 		{"an error row without a verdict", `{"schema_version":1,"rows":[{"id":"x.a","interface":"jsonrpc","code":1}]}`, "2.2/error", nil},
+		{"a chain's own registered verdict with another class", `{"schema_version":1,"rows":[{"id":"x.a","interface":"jsonrpc","code":-32005,"error":"NODE_SOLANA_UNHEALTHY","class":"C2"}]}`, "4.1/class", nil},
+		{"a chain's own registered verdict without its class", `{"schema_version":1,"rows":[{"id":"x.a","interface":"jsonrpc","code":-32005,"error":"NODE_SOLANA_UNHEALTHY"}]}`, "4.1/class", nil},
+		{"a chain's own C3 verdict with another reason", `{"schema_version":1,"rows":[{"id":"x.a","interface":"jsonrpc","code":-32007,"error":"CHAIN_SOLANA_LEDGER_JUMP","class":"C3","reason":"behind"}]}`, "4.1/reason", nil},
+		{"a router-owned verdict with a class", `{"schema_version":1,"rows":[{"id":"x.a","interface":"jsonrpc","code":-32004,"error":"CHAIN_BLOCK_NOT_FOUND","class":"C3","reason":"not_found"}]}`, "4.1/class", nil},
+		// Without the class rule this row beats the status: step 3 lets an over_limit row decide a RESOURCE_EXHAUSTED.
+		{"a router-owned verdict on RESOURCE_EXHAUSTED as C2 over_limit", `{"schema_version":1,"rows":[{"id":"x.a","interface":"grpc","status":"RESOURCE_EXHAUSTED","error":"NODE_SERVICE_UNAVAILABLE","class":"C2","reason":"over_limit"}]}`, "4.1/class", nil},
+		{"a regex with grpc-go's gateway text in its own casing", `{"schema_version":1,"rows":[{"id":"x.a","interface":"grpc","regex":"unexpected HTTP status code received from server","error":"CHAIN_SOLANA_A","class":"C5"}]}`, "4.3/text", nil},
+		{"a regex with a route phrase in the reply's casing", `{"schema_version":1,"rows":[{"id":"x.a","interface":"rest","regex":"Method Not Allowed","error":"CHAIN_SOLANA_A","class":"C2"}]}`, "4.3/text", nil},
+		{"a regex that reaches a route phrase only in another casing", `{"schema_version":1,"rows":[{"id":"x.a","interface":"rest","regex":"(Method|METHOD) Not Allowed","error":"CHAIN_SOLANA_A","class":"C2"}]}`, "4.3/text", nil},
+		{"a regex with a route phrase and more after it", `{"schema_version":1,"rows":[{"id":"x.a","interface":"rest","regex":"(?i)route not found: /v1","error":"CHAIN_SOLANA_A","class":"C2"}]}`, "4.3/text", nil},
+		{"a regex with the router's status prefix and more after it", `{"schema_version":1,"rows":[{"id":"x.a","interface":"jsonrpc","regex":"^HTTP 429: Too Many","error":"CHAIN_SOLANA_A","class":"C4"}]}`, "4.3/text", nil},
+		{"a row without its source", `{"schema_version":1,"rows":[{"id":"x.a","interface":"jsonrpc","code":1,"error":"CHAIN_SOLANA_A","class":"C2"}]}`, "2.2/source", nil},
+		{"a code that is an object", `{"schema_version":1,"rows":[{"id":"x.a","interface":"jsonrpc","code":{"a":1},"error":"CHAIN_SOLANA_A","class":"C2"}]}`, "2.2/code", nil},
+		{"a code that is an array", `{"schema_version":1,"rows":[{"id":"x.a","interface":"jsonrpc","code":[1],"error":"CHAIN_SOLANA_A","class":"C2"}]}`, "2.2/code", nil},
+		{"a shape without its code", `{"schema_version":1,"shapes":[{"id":"x.s","interface":"rest","message":"/m"}]}`, "2.4/code", nil},
+		{"a when with both checks", `{"schema_version":1,"shapes":[{"id":"x.s","interface":"rest","code":"/c","when":{"at":"/c","equals":1,"not":0}}]}`, "2.4/when", nil},
+		{"a when with no check", `{"schema_version":1,"shapes":[{"id":"x.s","interface":"rest","code":"/c","when":{"at":"/c"}}]}`, "2.4/when", nil},
+		{"a when whose value is an object", `{"schema_version":1,"shapes":[{"id":"x.s","interface":"rest","code":"/c","when":{"at":"/c","not":{}}}]}`, "2.4/when", nil},
+		{"an interface named twice", `{"schema_version":1,"rows":[{"id":"x.a","interface":["rest","rest"],"code":1,"error":"CHAIN_SOLANA_A","class":"C2"}]}`, "2.2/interface", nil},
+		{"a method named twice", `{"schema_version":1,"rows":[{"id":"x.a","interface":"rest","methods":["GET /a","GET /a"],"code":1,"error":"CHAIN_SOLANA_A","class":"C2"}]}`, "2.2/methods", nil},
+		{"a shape's method named twice", `{"schema_version":1,"shapes":[{"id":"x.s","interface":"rest","methods":["GET /a","GET /a"],"code":"/c"}]}`, "2.4/methods", nil},
+		{"write_rows naming an interface twice", `{"schema_version":1,"write_rows":["rest","rest"]}`, "2.1/write_rows", nil},
+		{"plain_text naming a method twice", `{"schema_version":1,"plain_text":["GET /a","GET /a"]}`, "2.1/plain_text", nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -129,14 +159,55 @@ func TestSectionReportsEachRule(t *testing.T) {
 	}
 }
 
-// The own-name families are the registry's names, upper-cased. PRD §2.7's Cosmos write-rows
-// example names CHAIN_COSMOS_*, while the registry calls the family CosmosSDK: that example is
-// reported until the PRD and the registry agree on the family's token.
-func TestOwnNamesFollowTheRegistrysFamilies(t *testing.T) {
+// Every route-refusal phrase the router reads is refused on rest and graphql, as a contains and as a
+// regex in the casing a reply carries it.
+func TestEveryRouteRefusalPhraseIsRefused(t *testing.T) {
+	phrases := common.RouteRefusalPhrases()
+	require.NotEmpty(t, phrases)
+	for _, phrase := range phrases {
+		for _, apiInterface := range []string{"rest", "graphql"} {
+			for _, matcher := range []string{`"contains":"` + phrase + `"`, `"regex":"` + strings.ToUpper(phrase[:1]) + phrase[1:] + `"`} {
+				raw := `{"schema_version":1,"rows":[{"id":"x.a","interface":"` + apiInterface + `",` + matcher + `,"error":"CHAIN_SOLANA_A","class":"C2","source":"s"}]}`
+				require.Equal(t, []string{"4.3/text"}, rules(section(t, "SOLANA", []string{apiInterface}, raw)), raw)
+			}
+		}
+	}
+}
+
+// A section of schema version 1 the router could not decode is reported, not passed as the empty
+// section it decoded to.
+func TestASectionTheRouterCannotDecodeIsReported(t *testing.T) {
+	var spec spectypes.Spec
+	require.NoError(t, json.Unmarshal([]byte(`{"index":"SOLANA","errors":{"schema_version":1,"rows":"not a list"}}`), &spec))
+	require.Error(t, spec.Errors.DecodeError())
+	findings := Section(spec, nil)
+	require.Equal(t, []string{"4.1/schema"}, rules(findings))
+	require.Equal(t, ReasonSchemaUnknown, findings[0].Reason)
+}
+
+// A key in another casing than the router's is a schema mismatch, at every level: encoding/json
+// alone would decode "Class" as class.
+func TestAKeyInAnotherCasingIsASchemaMismatch(t *testing.T) {
+	for _, raw := range []string{
+		`{"schema_version":1,"Rows":[]}`,
+		`{"schema_version":1,"rows":[{"id":"x.a","interface":"jsonrpc","code":1,"error":"CHAIN_SOLANA_A","Class":"C2","source":"s"}]}`,
+		`{"schema_version":1,"shapes":[{"id":"x.s","interface":"rest","code":"/c","when":{"At":"/c","not":0}}]}`,
+	} {
+		_, err := DecodeSectionStrict(json.RawMessage(raw))
+		require.Error(t, err, raw)
+		require.Contains(t, err.Error(), "case-sensitive", raw)
+	}
+}
+
+// Own names carry the family's token (common.ChainFamilyToken): PRD §2.7's Cosmos write-rows example
+// names CHAIN_COSMOS_*, the CosmosSDK family's token, and the family's name upper-cased is not one.
+func TestOwnNamesUseTheFamilysToken(t *testing.T) {
 	raw := `{"schema_version":1,"rows":[{"id":"cosmos.insufficient_funds","interface":"rest","methods":["POST /cosmos/tx/v1beta1/txs"],"code":"sdk/5",
 		"error":"%s","class":"C2","write":"refused_it","source":"s"}]}`
-	require.Empty(t, section(t, "COSMOSSDK", []string{"rest"}, strings.Replace(raw, "%s", "CHAIN_COSMOSSDK_INSUFFICIENT_FUNDS", 1)))
-	require.Equal(t, []string{"4.1/error"}, rules(section(t, "COSMOSSDK", []string{"rest"}, strings.Replace(raw, "%s", "CHAIN_COSMOS_INSUFFICIENT_FUNDS", 1))))
+	require.Empty(t, section(t, "COSMOSSDK", []string{"rest"}, strings.Replace(raw, "%s", "CHAIN_COSMOS_INSUFFICIENT_FUNDS", 1)))
+	require.Equal(t, []string{"4.1/error"}, rules(section(t, "COSMOSSDK", []string{"rest"}, strings.Replace(raw, "%s", "CHAIN_COSMOSSDK_INSUFFICIENT_FUNDS", 1))))
+	require.True(t, ownNamePattern().MatchString("CHAIN_ZKEVM_OUT_OF_COUNTERS"), "Polygon zkEVM's token is the registry's ZKEVM")
+	require.True(t, ownNamePattern().MatchString("NODE_STARKNET_A"), "any other family's token is its name upper-cased")
 }
 
 // A key this router version doesn't know is a schema mismatch, which drops the section as
@@ -157,17 +228,69 @@ func TestAnUnknownKeyIsASchemaMismatch(t *testing.T) {
 // An interface a spec serves through its imports is one it serves.
 func TestServedInterfacesFollowImports(t *testing.T) {
 	specs := map[string]spectypes.Spec{
-		"COSMOSSDK": {Index: "COSMOSSDK", ApiCollections: []*spectypes.ApiCollection{{CollectionData: spectypes.CollectionData{ApiInterface: "rest"}}}},
-		"COSMOSHUB": {Index: "COSMOSHUB", Imports: []string{"COSMOSSDK"}, ApiCollections: []*spectypes.ApiCollection{{CollectionData: spectypes.CollectionData{ApiInterface: "grpc"}}}},
+		"COSMOSSDK": {Index: "COSMOSSDK", ApiCollections: []*spectypes.ApiCollection{{Enabled: true, CollectionData: spectypes.CollectionData{ApiInterface: "rest"}}}},
+		"COSMOSHUB": {Index: "COSMOSHUB", Imports: []string{"COSMOSSDK"}, ApiCollections: []*spectypes.ApiCollection{{Enabled: true, CollectionData: spectypes.CollectionData{ApiInterface: "grpc"}}}},
 	}
-	served, ok := ServedInterfaces(specs, "COSMOSHUB")
-	require.True(t, ok)
+	served, missing := ServedInterfaces(specs, "COSMOSHUB")
+	require.Empty(t, missing)
 	require.Equal(t, map[string]bool{"rest": true, "grpc": true}, served)
-	_, ok = ServedInterfaces(map[string]spectypes.Spec{"COSMOSHUB": specs["COSMOSHUB"]}, "COSMOSHUB")
-	require.False(t, ok, "an import the caller didn't load")
+	_, missing = ServedInterfaces(map[string]spectypes.Spec{"COSMOSHUB": specs["COSMOSHUB"]}, "COSMOSHUB")
+	require.Equal(t, []string{"COSMOSSDK"}, missing, "an import the caller didn't load")
 }
 
-// Router CI runs the validator over every bundled section (PRD §6).
+// A disabled collection is never served, and a collection a spec disables is not served through
+// an import that enables it: the spec's own declaration replaces its import's, as expansion does.
+func TestServedInterfacesSkipDisabledCollections(t *testing.T) {
+	rest := spectypes.CollectionData{ApiInterface: "rest"}
+	specs := map[string]spectypes.Spec{
+		"PARENT": {Index: "PARENT", ApiCollections: []*spectypes.ApiCollection{
+			{Enabled: true, CollectionData: rest},
+			{Enabled: false, CollectionData: spectypes.CollectionData{ApiInterface: "grpc"}},
+		}},
+		"CHILD": {Index: "CHILD", Imports: []string{"PARENT"}, ApiCollections: []*spectypes.ApiCollection{{Enabled: false, CollectionData: rest}}},
+	}
+	served, _ := ServedInterfaces(specs, "PARENT")
+	require.Equal(t, map[string]bool{"rest": true}, served)
+	served, _ = ServedInterfaces(specs, "CHILD")
+	require.Empty(t, served)
+}
+
+// A spec whose imports were not all read is reported, so its interface check is never skipped
+// without a word.
+func TestAMissingImportIsReported(t *testing.T) {
+	dir := t.TempDir()
+	proposal := `{"proposal":{"specs":[{"index":"COSMOSHUB","imports":["COSMOSSDK"],"api_collections":[{"enabled":true,"collection_data":{"api_interface":"grpc"}}],
+		"errors":{"schema_version":1,"rows":[{"id":"cosmos.a","interface":"rest","code":1,"error":"CHAIN_COSMOS_A","class":"C2","source":"s"}]}}]}}`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "cosmoshub.json"), []byte(proposal), 0o600))
+	loaded, err := LoadPath(dir)
+	require.NoError(t, err)
+	findings := Validate(loaded)
+	require.Equal(t, []string{"4.1/imports"}, rules(findings))
+	require.Equal(t, ReasonDependencyInvalid, findings[0].Reason)
+}
+
+// The fixture is a spec with an errors section, so this test reads a section the bundled specs
+// don't yet carry: it passes as written, and fails once a row breaks a rule.
+func TestAFixtureSectionIsReadAndChecked(t *testing.T) {
+	loaded, err := LoadPath("testdata/specs")
+	require.NoError(t, err)
+	sections := 0
+	for _, entry := range loaded {
+		if entry.Spec.Errors != nil && len(entry.Spec.Errors.Rows) > 0 {
+			sections++
+		}
+	}
+	require.NotZero(t, sections, "the fixture carries an errors section")
+	require.Empty(t, Validate(loaded))
+
+	broken := loaded["SOLANA"]
+	broken.Spec.Errors.Rows[1].Class = spectypes.ErrorClassC2 // NODE_SOLANA_UNHEALTHY is registered as C5
+	loaded["SOLANA"] = broken
+	require.Equal(t, []string{"4.1/class"}, rules(Validate(loaded)))
+}
+
+// Router CI runs the validator over every bundled section (PRD §6). No bundled spec carries one
+// yet, so the fixture test above is the one that reads a section today.
 func TestBundledSpecsPassTheValidator(t *testing.T) {
 	loaded, err := LoadPath("../../specs")
 	require.NoError(t, err)

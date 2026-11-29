@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 
@@ -35,8 +36,71 @@ func DecodeSectionStrict(raw json.RawMessage) (*spectypes.ErrorsSection, error) 
 	if err := decoder.Decode(&section); err != nil {
 		return nil, err
 	}
+	// encoding/json matches a key to a field case-insensitively, so "Class" or "Rows" decodes as if
+	// it were "class" or "rows" while the schema refuses it: hold the keys to the router's exact names.
+	if err := exactKeys(raw, reflect.TypeOf(spectypes.ErrorsSection{}), "errors"); err != nil {
+		return nil, err
+	}
 	decoded := spectypes.ErrorsSection(section)
 	return &decoded, nil
+}
+
+// exactKeys reports a key of the JSON object raw that names one of typ's fields in another casing,
+// recursing into the fields that hold objects or lists of them (rows, shapes, when).
+func exactKeys(raw json.RawMessage, typ reflect.Type, where string) error {
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &object); err != nil {
+		return nil //nolint:nilerr // not an object: the strict decoder before this already reported what it is
+	}
+	fields := map[string]reflect.Type{}
+	for i := 0; i < typ.NumField(); i++ {
+		field := typ.Field(i)
+		if name, _, _ := strings.Cut(field.Tag.Get("json"), ","); name != "" && name != "-" {
+			fields[name] = field.Type
+		}
+	}
+	for key, value := range object {
+		fieldType, exact := fields[key]
+		if !exact {
+			for name := range fields {
+				if strings.EqualFold(name, key) {
+					return fmt.Errorf("%s: key %q: the field is %q (keys are case-sensitive)", where, key, name)
+				}
+			}
+			continue
+		}
+		for fieldType.Kind() == reflect.Pointer {
+			fieldType = fieldType.Elem()
+		}
+		switch {
+		case fieldType.Kind() == reflect.Struct:
+			if err := exactKeys(value, fieldType, where+"."+key); err != nil {
+				return err
+			}
+		case fieldType.Kind() == reflect.Slice && elemStruct(fieldType) != nil:
+			var items []json.RawMessage
+			if json.Unmarshal(value, &items) == nil {
+				for i, item := range items {
+					if err := exactKeys(item, elemStruct(fieldType), fmt.Sprintf("%s.%s[%d]", where, key, i)); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// elemStruct is the struct a slice's elements are or point to, nil when they are neither.
+func elemStruct(slice reflect.Type) reflect.Type {
+	elem := slice.Elem()
+	for elem.Kind() == reflect.Pointer {
+		elem = elem.Elem()
+	}
+	if elem.Kind() == reflect.Struct {
+		return elem
+	}
+	return nil
 }
 
 // LoadPath reads every spec in path, a proposal file or a directory of them (its top-level *.json
@@ -97,9 +161,17 @@ func Validate(loaded map[string]Loaded) []Finding {
 			findings = append(findings, *entry.Strict)
 			continue
 		}
-		served, ok := ServedInterfaces(specs, index)
-		if !ok {
+		served, missing := ServedInterfaces(specs, index)
+		if len(missing) > 0 {
+			// Its interfaces can't be known, so §2.2's interface check can't run: say so rather than
+			// pass the section unchecked.
 			served = nil
+			if entry.Spec.Errors != nil {
+				findings = append(findings, Finding{
+					Spec: index, Rule: "4.1/imports", Reason: ReasonDependencyInvalid,
+					Detail: fmt.Sprintf("imports %s, which is not among the specs read: validate the spec with its imports", strings.Join(missing, ", ")),
+				})
+			}
 		}
 		findings = append(findings, Section(entry.Spec, served)...)
 	}
