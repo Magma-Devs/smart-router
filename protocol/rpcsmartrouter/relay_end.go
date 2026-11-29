@@ -50,7 +50,16 @@ const (
 	attemptOutcomeTimeout        = "timeout"
 	attemptOutcomeRateLimited    = "rate_limited"
 	attemptOutcomeCancelled      = "cancelled"
+	// attemptOutcomeNotSent is an attempt the router gave up on before the request reached the
+	// upstream: no provider of the chain has given a definition of the gRPC method the request needs
+	// (routersession.ErrNoMethodDescriptor). The upstream was never asked, and nothing counts
+	// against it (MAG-5134).
+	attemptOutcomeNotSent = "not_sent"
 )
+
+// writeOutcomeNotSent is the write_outcome of a write's copy the router never sent (MAG-5134): the
+// transaction ran nowhere through it. The GraphQL write outcome uses the same word.
+const writeOutcomeNotSent = "not_sent"
 
 // relayEndTextLimit caps error and attempts[].message: a node may answer with a whole body.
 const relayEndTextLimit = 512
@@ -354,7 +363,10 @@ func (rpcss *RPCSmartRouterServer) buildRelayEnd(ctx context.Context, in relayEn
 		dispatched = len(dispatches)
 		successes, nodeErrors, protocolErrors := in.processor.GetResultsDetail()
 		end.attempts = relayEndAttemptsOf(dispatches, in.start, successes, nodeErrors, protocolErrors, requestRanOutOfRoad(end.stopReason))
-		end.attempts.readWriteOutcomes(in.protocolMessage)
+		end.attempts.readWriteOutcomes(in.protocolMessage, end.stateful)
+		// An attempt the router never sent asked no upstream, so a relay whose every attempt is one
+		// was rejected before dispatch, not answered by no one (MAG-5134).
+		dispatched = max(0, dispatched-end.attempts.notSent())
 	}
 
 	served := in.err == nil && in.result != nil && in.result.Reply != nil
@@ -488,7 +500,15 @@ func relayEndAttemptsOf(dispatched []routersession.Dispatch, start time.Time, su
 // write on a chain whose list reads each copy (MAG-5186): a copy that succeeded ran; a node error is
 // read by the chain's write rows. An attempt with no reply has its outcome (timeout, transport_error,
 // cancelled) and no reading.
-func (attempts relayEndAttempts) readWriteOutcomes(protocolMessage chainlib.ProtocolMessage) {
+func (attempts relayEndAttempts) readWriteOutcomes(protocolMessage chainlib.ProtocolMessage, stateful bool) {
+	// A copy the router never sent ran nowhere, on any write (MAG-5134).
+	if stateful {
+		for i := range attempts {
+			if attempts[i].outcome == attemptOutcomeNotSent {
+				attempts[i].writeOutcome = writeOutcomeNotSent
+			}
+		}
+	}
 	if protocolMessage == nil {
 		return
 	}
@@ -498,13 +518,24 @@ func (attempts relayEndAttempts) readWriteOutcomes(protocolMessage chainlib.Prot
 	}
 	for i := range attempts {
 		attempt := &attempts[i]
-		if attempt.reply == nil || attempt.transport {
+		if attempt.reply == nil || attempt.transport || attempt.outcome == attemptOutcomeNotSent {
 			continue
 		}
 		if reading, known := grpcMessage.WriteCopyOfReply(attempt.reply.Data, attempt.outcome != attemptOutcomeOK); known {
 			attempt.writeOutcome = reading.Outcome.String()
 		}
 	}
+}
+
+// notSent counts the attempts the router never sent (attemptOutcomeNotSent).
+func (attempts relayEndAttempts) notSent() int {
+	count := 0
+	for _, attempt := range attempts {
+		if attempt.outcome == attemptOutcomeNotSent {
+			count++
+		}
+	}
+	return count
 }
 
 // retryable is the router's verdict on the attempt's error, the registry's Retryable flag the
@@ -546,6 +577,12 @@ func relayEndProtocolErrorAttempt(protocolError relaycore.RelayError, ranOutOfRo
 		attempt.latency = protocolError.Response.RelayResult.AttemptLatency
 	}
 	attempt.outcome = protocolErrorOutcome(protocolError, ranOutOfRoad)
+	// The router could not build the request for want of a method definition no provider of the
+	// chain has given, so it never left the router: no transport fault, and nothing against the
+	// upstream (MAG-5134). Read by type, since the error's text names no cause the shape rows read.
+	if errors.Is(protocolError.GetError(), routersession.ErrNoMethodDescriptor) {
+		attempt.outcome, attempt.transport = attemptOutcomeNotSent, false
+	}
 	attempt.errorCode = relayEndCode(protocolError.RouterError)
 	if err := protocolError.GetError(); err != nil {
 		attempt.message = relayEndText(err.Error())

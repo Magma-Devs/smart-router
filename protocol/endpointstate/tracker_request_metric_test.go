@@ -11,6 +11,7 @@ package endpointstate
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -103,6 +104,28 @@ func TestSendRawRequest_NotCountedWhenNothingIsSent(t *testing.T) {
 	require.Error(t, err, "no direct connection is wired")
 	require.Zero(t, rec.count(metrics.TrackerRequestKindLatestBlock),
 		"a request that never left must not be counted as upstream load")
+}
+
+// A gRPC poll the router could not build, for want of a method definition no provider of the chain
+// has given, never left the router, so it is not counted (MAG-5134): the counter is the load the
+// node saw. A poll that failed on the wire still counts.
+func TestSendRawRequest_NotCountedWhenTheRouterCouldNotBuildIt(t *testing.T) {
+	var outcomes []error
+	conn := &recordingConnection{url: "node.example:9090", err: fmt.Errorf("convert: %w", routersession.ErrNoMethodDescriptor)}
+	poller := NewEndpointPoller(
+		&routersession.Endpoint{NetworkAddress: "node.example:9090", Enabled: true},
+		conn, nil, "GRPCTEST", spectypes.APIInterfaceGrpc,
+	)
+	poller.onTrackerRequest = func(_ string, err error) { outcomes = append(outcomes, err) }
+
+	_, err := poller.sendRawRequest(context.Background(), []byte("{}"), "", "routertest.v1.BlockService/GetLatestBlock", metrics.TrackerRequestKindLatestBlock)
+	require.ErrorIs(t, err, routersession.ErrNoMethodDescriptor)
+	require.Empty(t, outcomes, "a poll that never left the router is no request the node received")
+
+	conn.err = errors.New("connection reset")
+	_, err = poller.sendRawRequest(context.Background(), []byte("{}"), "", "routertest.v1.BlockService/GetLatestBlock", metrics.TrackerRequestKindLatestBlock)
+	require.Error(t, err)
+	require.Len(t, outcomes, 1, "a poll that failed on the wire still counts")
 }
 
 // TestSendRawRequest_NoHookIsSafe: the hook is only set when a consumer is wired.

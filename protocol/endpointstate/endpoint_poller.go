@@ -3,6 +3,7 @@ package endpointstate
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"sync/atomic"
@@ -491,8 +492,17 @@ func (ecf *EndpointPoller) sendRawRequest(ctx context.Context, requestData []byt
 	// node was actually asked for, with how the send ended. Deliberately AFTER the
 	// no-connection guard above (nothing was sent, so nothing is counted); a request that
 	// fails or times out still reached the node and still cost it work, and counts as failed.
+	//
+	// A gRPC poll the router could not build, for want of a method definition no provider of the
+	// chain has given, never left the router (routersession.ErrNoMethodDescriptor): the node was
+	// asked nothing, so it is not counted either (MAG-5134).
 	if ecf.onTrackerRequest != nil {
-		defer func() { ecf.onTrackerRequest(kind, err) }()
+		defer func() {
+			if errors.Is(err, routersession.ErrNoMethodDescriptor) {
+				return
+			}
+			ecf.onTrackerRequest(kind, err)
+		}()
 	}
 
 	// REST GET: requestData is a URL path (e.g. "/cosmos/base/tendermint/v1beta1/blocks/latest")
