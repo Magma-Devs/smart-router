@@ -74,9 +74,9 @@ func (rpcss *RPCSmartRouterServer) subscriptionAttempt(upstream chainlib.Subscri
 	if upstream.Err == nil {
 		return attempt
 	}
-	family, transport := common.ChainFamilyUnknown, common.TransportJsonRPC
+	scope, transport := common.FamilyScope(common.ChainFamilyUnknown), common.TransportJsonRPC
 	if rpcss.listenEndpoint != nil {
-		family = common.GetChainFamilyOrDefault(rpcss.listenEndpoint.ChainID)
+		scope = common.ChainScopeOf(rpcss.listenEndpoint.ChainID)
 		if rpcss.listenEndpoint.ApiInterface == spectypes.APIInterfaceGrpc {
 			transport = common.TransportGRPC
 		}
@@ -88,11 +88,11 @@ func (rpcss *RPCSmartRouterServer) subscriptionAttempt(upstream chainlib.Subscri
 		text := common.JSONRPCErrorText(nodeError.Code, nodeError.Message, nodeError.Data)
 		attempt.outcome = attemptOutcomeNodeError
 		attempt.nodeCode = nodeError.Code
-		attempt.routerError = common.ClassifyError(nil, family, transport, nodeError.Code, text)
+		attempt.routerError = common.ClassifyErrorIn(nil, scope, transport, nodeError.Code, text)
 		attempt.message = relayEndText(text)
 	} else {
 		attempt.transport = true
-		attempt.routerError = common.ClassifyError(common.DetectConnectionError(upstream.Err), family, transport, 0, upstream.Err.Error())
+		attempt.routerError = common.ClassifyErrorIn(common.DetectConnectionError(upstream.Err), scope, transport, 0, upstream.Err.Error())
 		attempt.outcome = subscriptionTransportOutcome(attempt.routerError)
 		attempt.message = relayEndText(upstream.Err.Error())
 	}

@@ -566,8 +566,9 @@ func subscribeNeverSent(err error) bool {
 }
 
 // subscribeRefusalVerdict classifies a subscribe the node answered with a JSON-RPC error, as the
-// relay path classifies a node error: by the chain's family, on the JSON-RPC table, from the
-// error's code and its text (common.JSONRPCErrorText, which reads a CometBFT -32603's data).
+// relay path classifies a node error: in the chain's scope (common.ChainScopeOf), on the JSON-RPC
+// table, from the error's code and its text (common.JSONRPCErrorText, which reads a CometBFT
+// -32603's data).
 // refused is false for a failure that carries no such answer.
 func (dwsm *DirectWSSubscriptionManager) subscribeRefusalVerdict(err error) (verdict *common.RouterError, refused bool) {
 	var nodeError *rpcclient.JsonError
@@ -575,7 +576,7 @@ func (dwsm *DirectWSSubscriptionManager) subscribeRefusalVerdict(err error) (ver
 		return nil, false
 	}
 	text := common.JSONRPCErrorText(nodeError.Code, nodeError.Message, nodeError.Data)
-	return common.ClassifyError(nil, common.GetChainFamilyOrDefault(dwsm.chainID), common.TransportJsonRPC, nodeError.Code, text), true
+	return common.ClassifyErrorIn(nil, common.ChainScopeOf(dwsm.chainID), common.TransportJsonRPC, nodeError.Code, text), true
 }
 
 // holdOffSubscribeEndpoint holds url off for subscriptions after a rate-limited subscribe,
