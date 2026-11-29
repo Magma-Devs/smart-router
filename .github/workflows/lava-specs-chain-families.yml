@@ -63,11 +63,14 @@ jobs:
       # Each chain's lava-specs error rows, through every import, give the verdicts its family's
       # rows on main give it (PRD §8.2 "Families", MAG-5607), apart from the rows that stay in
       # router code. A lava-specs change that adds or takes away a chain's rows fails here.
+      # Each step runs whatever the one before it found: a red check never hides another.
       - name: Check every lava-specs chain's error rows give its family's verdicts
+        if: ${{ !cancelled() }}
         run: go test ./protocol/common -run '^TestLavaSpecRowsMatchTheRouterFamilies$' -count=1 -v
 
       # The write-method lock's table (utils/keeper/write_methods_table.go, MAG-5593) covers every
       # api lava-specs marks stateful, and forces nothing on the catalog as it stands. A new write
       # in lava-specs fails here until scripts/gen-write-methods.sh is rerun.
       - name: Check the write-method table covers every stateful api in lava-specs
+        if: ${{ !cancelled() }}
         run: go test ./utils/keeper -run '^TestWriteMethodsTableCoversLavaSpecs$' -count=1 -v
