@@ -25,10 +25,11 @@ import (
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils"
 	"github.com/tidwall/gjson"
+	"google.golang.org/grpc/codes"
 )
 
 // DirectRPCRelaySender handles sending relay requests directly to RPC endpoints
-// (bypassing the Lava provider-relay protocol)
+// (bypassing the provider-relay protocol)
 type DirectRPCRelaySender struct {
 	directConnection    routersession.DirectRPCConnection
 	endpointName        string             // Sanitized endpoint name (no API keys)
@@ -659,14 +660,14 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 	latestBlockFromResponse := extractBlockHeightFromJSONResponse(responseData, chainMessage)
 
 	// Convert response headers to metadata (same as REST path)
-	// This enables Provider-Latest-Block, lava-identified-node-error, and upstream hints
+	// This enables Provider-Latest-Block, router-identified-node-error, and upstream hints
 	responseMetadata := convertHTTPHeadersToMetadata(response.Headers)
 
 	// A 429 is not a node error whatever its body says, as on REST and GraphQL: the upstream refused
 	// for rate before any node answered, and relayInnerDirect fails the attempt on the status alone.
 	// CheckResponseError reads the body only, as its other callers need, and finds a prose or HTML
 	// 429 a malformed reply, so the flag rode the failed relay out to the client as
-	// lava-identified-node-error: true on a request no node answered (MAG-3030). The classification
+	// router-identified-node-error: true on a request no node answered (MAG-3030). The classification
 	// below still runs on hasError, so the rate limit keeps its flags.
 	isNodeError := hasError && statusCode != http.StatusTooManyRequests
 
@@ -805,9 +806,10 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	// Extract headers as Metadata (preserves delete semantics)
 	headers := restMessage.GetHeaders()
 
-	// Robust URL joining
-	baseURL := d.directConnection.GetURL()
-	fullURL, err := common.JoinURLPath(baseURL, restPath)
+	// The client's path goes under the node url's own path and its query after the node url's own,
+	// with the node url's parameters, auth-query included, as configured (MAG-5699). DoHTTPRequest
+	// adds the auth-query itself.
+	fullURL, err := nodeUrl.RequestURL(restPath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to build REST URL: %w", err)
 	}
@@ -875,12 +877,26 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	// own it, and the flag stays false so the availability gate reads the carve-out), and a 2xx
 	// carrying an application error in its body (a Cosmos tx_response.code) is a
 	// request/application error, not a node error at the transport level.
+	//
+	// A 2xx that is the node refusing the broadcast transaction the request sent (Tron's, MAG-5323;
+	// a Cosmos tx_response.code, MAG-5451) is a node error, as on JSON-RPC and gRPC: the reply says
+	// the node answered with an error, and it is no proof the endpoint is healthy.
+	//
+	// A 2xx that is java-tron's servlet-error shape (restMessage.IsTronServletError, MAG-5449) is
+	// a node error at the transport level too: unlike the Cosmos carve-out for a read, it is never
+	// the chain's answer about anything, on a read or a write, so the broadcast waits for a sibling
+	// and the reply never reaches the cache (tryCacheWriteResolved's node-error gate).
+	//
+	// A 2xx that is an HTML page answering a write (restMessage.IsHTMLPageInPlaceOfAWriteReply,
+	// MAG-3971) is a node error too: it is not the node's answer at all, and must not count as proof
+	// the endpoint served.
 	var isNodeError bool
 	switch {
 	case response.StatusCode == 429:
 		isNodeError = false
 	case response.StatusCode == 0 || (response.StatusCode >= 200 && response.StatusCode < 300):
-		isNodeError = false
+		isNodeError = hasError && (restMessage.RefusesTransaction(response.Body) || restMessage.IsTronServletError(response.Body) ||
+			restMessage.IsHTMLPageInPlaceOfAWriteReply(response.Body))
 	default:
 		isNodeError = hasError
 	}
@@ -908,7 +924,7 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 		IsNodeError: isNodeError, // Correct transport-level classification
 	}
 	if hasError {
-		result.ApplyNodeErrorClassification(d.chainFamily, common.TransportREST, response.StatusCode, errorMessage)
+		result.ApplyNodeErrorClassificationForInterface(d.chainFamily, spectypes.APIInterfaceRest, response.StatusCode, errorMessage)
 	}
 
 	utils.FormatTrace("REST request completed",
@@ -1042,7 +1058,7 @@ func (d *DirectRPCRelaySender) sendGraphQLRelay(
 	case hasError:
 		// A write is still filed by the shared rows under the status its verdict stands for (a
 		// caller's error as a 400), until the write verdicts land (MAG-5122).
-		result.ApplyNodeErrorClassification(d.chainFamily, common.TransportREST, classificationStatus, errorMessage)
+		result.ApplyNodeErrorClassificationForInterface(d.chainFamily, spectypes.APIInterfaceGraphQL, classificationStatus, errorMessage)
 	}
 
 	utils.FormatTrace("GraphQL request completed",
@@ -1145,12 +1161,10 @@ func (d *DirectRPCRelaySender) sendGRPCRelay(
 			// steps every other node-error path uses — CheckResponseError, StatusCode,
 			// ApplyNodeErrorClassification — rather than applying a separate rule here.
 			//
-			// Note this arm is the ONLY one that classifies a gRPC node error. The
-			// success path 40 lines below runs the same three steps, but its
-			// CheckResponseError can never report an error: it is reached only with
-			// StatusCode = http.StatusOK, which GrpcMessage.CheckResponseError treats
-			// as "no error" by definition. Its shape is the model to copy; its
-			// hasError branch is unreachable on this transport.
+			// The success path below runs the same three steps. It is reached only
+			// with StatusCode = http.StatusOK, which GrpcMessage.CheckResponseError
+			// treats as "no error" except on a BroadcastTx reply that refuses the
+			// transaction: the one node error a gRPC OK carries (MAG-5323).
 			//
 			// This arm previously left StatusCode at its 0 default and derived
 			// IsNodeError from `Code >= 13`. Both were wrong, independently:
@@ -1161,7 +1175,7 @@ func (d *DirectRPCRelaySender) sendGRPCRelay(
 			//     was served to the client as a success and was cacheable (MAG-2549).
 			//   - `Code >= 13` additionally left DeadlineExceeded (4) and every other
 			//     sub-13 code marked as not-a-node-error, which is what gates the
-			//     cache write and the lava-identified-node-error header.
+			//     cache write and the router-identified-node-error header.
 			//
 			// response.StatusCode is the same value the error carried (handleGRPCError
 			// builds both from one errorCode), so this loses nothing.
@@ -1210,19 +1224,31 @@ func (d *DirectRPCRelaySender) sendGRPCRelay(
 			// IsUnsupportedMethod is what gates the zero-CU carve-out — setting only
 			// IsNonRetryable is how both ended up classified but never assigned before.
 			if hasError {
-				result.ApplyNodeErrorClassification(d.chainFamily, common.TransportGRPC, response.StatusCode, errorMessage)
-				// RESOURCE_EXHAUSTED with a retry delay and no rate-limit text is a rate limit only
-				// the metadata shows. The transport typed it (GRPCStatusError.RateLimited); the
-				// registry sees a code and a message and has no row for it, so without this it was
-				// UNKNOWN_ERROR and scored against the endpoint (MAG-4278 item 5). A verdict the
-				// registry did give is left alone.
-				if grpcErr.RateLimited() && common.ClassifyError(nil, d.chainFamily, common.TransportGRPC, response.StatusCode, errorMessage) == common.RouterErrorUnknown {
-					result.ApplyRouterErrorClassification(common.RouterErrorNodeRateLimited)
-				}
+				result.ApplyNodeErrorClassificationForInterface(d.chainFamily, spectypes.APIInterfaceGrpc, response.StatusCode, errorMessage)
 				// The wait the node asked for rides on err, which this branch does not return, so the
 				// hold-off read 0 and held the endpoint off for its default whatever was asked: a vendor
 				// that asked for ten minutes was asked again after about 30 s (MAG-4914).
 				result.RetryAfter, _ = common.RetryAfterFrom(err)
+				// A rate limit the transport typed (GRPCStatusError.RateLimited) that the registry
+				// cannot see: the registry reads a code and a message, not the metadata.
+				//   - RESOURCE_EXHAUSTED that asks for a wait (grpc-retry-pushback-ms or retry-after)
+				//     is a rate limit whatever its message says (rulebook Part I 1; Part III). Only a
+				//     chain's over-limit row would beat it, and no chain has one on gRPC. A row used to
+				//     win here, so "limit 500 requests per minute" was read as an HTTP 500: the
+				//     endpoint was blamed and the wait never applied (MAG-5488).
+				//   - Any other typed rate limit applies only where the registry found nothing; without
+				//     it the reply was UNKNOWN_ERROR and scored against the endpoint (MAG-4278 item 5).
+				asksForAWait := grpcErr.Code == uint32(codes.ResourceExhausted) && result.RetryAfter > 0
+				if grpcErr.RateLimited() && (asksForAWait ||
+					common.ClassifyReply(d.chainFamily, spectypes.APIInterfaceGrpc, response.StatusCode, errorMessage) == common.RouterErrorUnknown) {
+					result.ApplyRouterErrorClassification(common.RouterErrorNodeRateLimited)
+				}
+				// A copy of the chain's write is read by the chain's own list (MAG-5186), which files
+				// some statuses unlike the status table: on Sui, RESOURCE_EXHAUSTED is a throttle with
+				// or without a wait, and FAILED_PRECONDITION is a lock conflict the caller caused.
+				if copyReading, known := grpcMessage.WriteCopy(grpcErr.Code, grpcErr.Message); known && copyReading.Verdict != nil {
+					result.ApplyRouterErrorClassification(copyReading.Verdict)
+				}
 			}
 			return result, nil
 		}
@@ -1237,7 +1263,8 @@ func (d *DirectRPCRelaySender) sendGRPCRelay(
 		utils.LogAttr("response_size", len(response.Data)),
 	)
 
-	// Check for errors in response using chainMessage
+	// Check for errors in response using chainMessage. Under gRPC OK that is a BroadcastTx refusing
+	// the transaction (MAG-5323), with its message, which the registry's refusal rows classify.
 	hasError, errorMessage := chainMessage.CheckResponseError(response.Data, response.StatusCode)
 	if hasError {
 		utils.FormatDebug("gRPC response contains error",
