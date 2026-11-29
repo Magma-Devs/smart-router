@@ -1203,7 +1203,7 @@ func (g *GRPCDirectRPCConnection) SendRequest(
 		if errors.Is(err, ErrGRPCConnectionClosed) {
 			return nil, err
 		}
-		return nil, &common.GRPCCallUndeliveredError{Err: err}
+		return nil, common.NewGRPCCallUndeliveredError(err, g.nodeUrl.Url)
 	}
 
 	// Hold connMu in read mode across the whole checkout, not just the field read.
@@ -1229,8 +1229,9 @@ func (g *GRPCDirectRPCConnection) SendRequest(
 	g.connMu.RUnlock()
 
 	if err != nil {
-		return nil, utils.FormatError("gRPC get connection failed", err,
-			utils.LogAttr("url", g.nodeUrl.Url))
+		// The line logged here names the node; the error, which relay_end records, does not.
+		return nil, common.WithoutNodeAddress(utils.FormatError("gRPC get connection failed", err,
+			utils.LogAttr("url", g.nodeUrl.Url)), g.nodeUrl.Url)
 	}
 
 	// Return the conn to the same connector that issued it. Go evaluates and saves
@@ -1272,8 +1273,11 @@ func (g *GRPCDirectRPCConnection) SendRequest(
 		if ctx.Err() == nil {
 			err = fmt.Errorf("%w: %w", ErrNoMethodDescriptor, err)
 		}
-		return nil, utils.FormatError("failed to get method descriptor", err,
-			utils.LogAttr("method", methodPath))
+		// The lookup asks the node, so its failure can name the node: a dial that was refused, or
+		// the url of a client it could not borrow. The line logged here names it; the error, which
+		// relay_end records, does not.
+		return nil, common.WithoutNodeAddress(utils.FormatError("failed to get method descriptor", err,
+			utils.LogAttr("method", methodPath)), g.nodeUrl.Url)
 	}
 
 	// Create dynamic message factory
@@ -1285,8 +1289,12 @@ func (g *GRPCDirectRPCConnection) SendRequest(
 	// Parse input data (JSON or binary proto)
 	if len(data) > 0 {
 		if err := g.parseInputMessage(ctx, data, inputMsg, conn); err != nil {
-			return nil, utils.FormatError("failed to parse input message", err,
-				utils.LogAttr("method", methodPath))
+			// The conversion can ask the node too, for a type a google.protobuf.Any in the body
+			// names, and the parser of a well-known type passes that lookup's error on as it came:
+			// a dial that was refused names the node. The line logged here names it; the error,
+			// which relay_end records, does not.
+			return nil, common.WithoutNodeAddress(utils.FormatError("failed to parse input message", err,
+				utils.LogAttr("method", methodPath)), g.nodeUrl.Url)
 		}
 	}
 
@@ -1598,6 +1606,8 @@ func (g *GRPCDirectRPCConnection) warmDescriptorCache() {
 			utils.LogAttr("url", g.nodeUrl.Url))
 		return
 	}
+	// The node's own list answers, for one reflection-timeout, every service it does not list.
+	g.resolver.noteServiceList(services)
 
 	descriptorSource, err := rpcInterfaceMessages.DescriptorSourceForGrpcConfig(&g.nodeUrl.GrpcConfig, rpcInterfaceMessages.DescriptorSourceFromServer(cl))
 	if err != nil {
@@ -1699,7 +1709,7 @@ func resolveServiceFrom(descriptorSource grpcurl.DescriptorSource, service strin
 
 	serviceDescriptor, ok := descriptor.(*desc.ServiceDescriptor)
 	if !ok {
-		return nil, utils.FormatError("descriptor is not a ServiceDescriptor", nil,
+		return nil, utils.FormatError("descriptor is not a ServiceDescriptor", errNotDescribed,
 			utils.LogAttr("service", service))
 	}
 
@@ -1925,7 +1935,9 @@ func (g *GRPCDirectRPCConnection) readReflectionSnapshot() (*GRPCReflectionSnaps
 }
 
 // lookupReflectionSymbol finds the file declaring name through one session of the
-// node's configured descriptor source, within the reflection timeout.
+// node's configured descriptor source, within the reflection timeout. Its error is
+// the router's reflection answer for name, so it writes the node's address as
+// [address], as the router's other gRPC errors do.
 func (g *GRPCDirectRPCConnection) lookupReflectionSymbol(ctx context.Context, name string) (protoreflect.FileDescriptor, error) {
 	ctx, cancel := context.WithTimeout(ctx, g.nodeUrl.GrpcConfig.GetReflectionTimeout())
 	defer cancel()
@@ -1939,7 +1951,7 @@ func (g *GRPCDirectRPCConnection) lookupReflectionSymbol(ctx context.Context, na
 		fd = d.GetFile().UnwrapFile()
 		return nil
 	})
-	return fd, err
+	return fd, common.WithoutNodeAddress(err, g.nodeUrl.Url)
 }
 
 // withDescriptorSource runs use on one session of the node's configured descriptor
@@ -2406,7 +2418,7 @@ func (g *GRPCDirectRPCConnection) handleGRPCError(ctx context.Context, err error
 	// classifier reads the wrapper as a connection fault, which disables the endpoint as
 	// `unreachable`, as the same fault on JSON-RPC does (MAG-4355).
 	if reach == grpcCallUndelivered {
-		return nil, &common.GRPCCallUndeliveredError{Err: err}
+		return nil, common.NewGRPCCallUndeliveredError(err, g.nodeUrl.Url)
 	}
 
 	// The stream was open, and the connection or the stream ended before the node sent its status:
