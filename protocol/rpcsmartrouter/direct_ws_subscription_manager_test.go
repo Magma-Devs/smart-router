@@ -89,6 +89,13 @@ type mockSubscriptionServer struct {
 	// with instead: which refusal it is decides whether the router may try another endpoint
 	// (MAG-4730).
 	subscribeRefusal atomic.Pointer[rpcclient.JsonError]
+
+	// dropSubscribes makes the node read a subscribe and drop the socket without answering it,
+	// as a node that crashes or a proxy that cuts the connection does: the request reached it.
+	dropSubscribes atomic.Bool
+
+	// acceptedDials counts the connections the node accepted.
+	acceptedDials atomic.Int32
 }
 
 // setRefusing turns the node's outage on or off.
@@ -128,6 +135,7 @@ func (ms *mockSubscriptionServer) handleWS(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	defer conn.Close()
+	ms.acceptedDials.Add(1)
 	ms.lock.Lock()
 	ms.conns = append(ms.conns, conn)
 	ms.lock.Unlock()
@@ -182,6 +190,10 @@ func (ms *mockSubscriptionServer) handleWS(w http.ResponseWriter, r *http.Reques
 			respBytes, _ := json.Marshal(response)
 			ms.safeWriteMessage(conn, websocket.TextMessage, respBytes)
 			continue
+		}
+
+		if ms.dropSubscribes.Load() {
+			return // the subscribe arrived; the deferred close drops the socket unanswered
 		}
 
 		if refusal := ms.subscribeRefusal.Load(); refusal != nil {

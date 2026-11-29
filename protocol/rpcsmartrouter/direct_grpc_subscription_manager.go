@@ -623,7 +623,9 @@ func (dgm *DirectGRPCSubscriptionManager) createNewSubscription(
 		subCtx     context.Context
 		subCancel  context.CancelFunc
 	)
-	endpoint, err = dgm.subscribeWithFailover(ctx, clientKey, endpoint, func(endpoint *common.NodeUrl) (err error) {
+	// No gRPC subscribe is a write: the manager has no write path (no catalogue method streams a
+	// write's outcome over gRPC), so the walk may move on past any failure it reads as retryable.
+	endpoint, err = dgm.subscribeWithFailover(ctx, clientKey, endpoint, false, func(endpoint *common.NodeUrl) (err error) {
 		// From here on the request goes to the endpoint: its pool dials it, reflection asks it for the
 		// method, and the stream opens on it.
 		sentAt := time.Now()
@@ -641,7 +643,7 @@ func (dgm *DirectGRPCSubscriptionManager) createNewSubscription(
 		// ReserveConnectionForStream); every failure below releases the slot.
 		conn, err = pool.ReserveConnectionForStream(ctx)
 		if err != nil {
-			return fmt.Errorf("failed to get connection: %w", err)
+			return attemptNotSent(fmt.Errorf("failed to get connection: %w", err))
 		}
 
 		// Connection established — pin client to this endpoint for future

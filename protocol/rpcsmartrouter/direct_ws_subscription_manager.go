@@ -521,6 +521,13 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 		return nil, nil, utils.FormatError("could not marshal params", err)
 	}
 
+	// A subscribe rpcclient cannot build is the same on every endpoint: refused here, before an
+	// endpoint is selected, dialed or charged a failure for it (subscribeParamsError).
+	if err := subscribeParamsError(subscriptionParams); err != nil {
+		dwsm.metricsManager.SetFailedWsSubscriptionRequestMetric(dwsm.chainID, dwsm.apiInterface)
+		return nil, nil, fmt.Errorf("the subscribe request cannot be built: %w", err)
+	}
+
 	// Extract the subscription method from the API definition
 	// - EVM chains use "eth_subscribe"
 	// - Tendermint uses "subscribe"
@@ -682,7 +689,7 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 		firstMsg    *rpcclient.JsonrpcMessage
 		msgChan     chan *rpcclient.JsonrpcMessage
 	)
-	selectedEndpoint, err = dwsm.subscribeWithFailover(ctx, clientKey, selectedEndpoint, func(endpoint *common.NodeUrl) (err error) {
+	selectedEndpoint, err = dwsm.subscribeWithFailover(ctx, clientKey, selectedEndpoint, isWrite, func(endpoint *common.NodeUrl) (err error) {
 		utils.FormatTrace("DirectWS: creating new upstream subscription",
 			utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
 			utils.LogAttr("endpoint", sanitizeEndpointURL(endpoint.Url)),
@@ -698,7 +705,8 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 		if err != nil {
 			chainlib.SubscriptionUpstreamFrom(ctx).Sent(dwsm.endpointNames.name(endpoint.Url), startTime, time.Since(startTime), err)
 			dwsm.noteSubscribeFailure(endpoint.Url, err)
-			return fmt.Errorf("failed to get WebSocket connection: %w", err)
+			// No connection, so the subscribe was never sent: a write may go to the next endpoint.
+			return attemptNotSent(fmt.Errorf("failed to get WebSocket connection: %w", err))
 		}
 
 		// Create upstream subscription
@@ -1384,6 +1392,29 @@ func (dwsm *DirectWSSubscriptionManager) createUpstreamSubscription(
 	}
 
 	return sub, firstMsg, msgChan, nil
+}
+
+// subscribeParamsError returns why rpcclient.Subscribe refuses params before it sends anything,
+// or nil: params that do not parse, an object without a string "query" (the shape Tendermint
+// names a subscription by), or a value that is neither an array, an object nor absent. Such a
+// subscribe is the same on every endpoint. It follows Subscribe's own checks, and
+// TestSubscribeParamsError_AgreesWithRPCClient pins the two together.
+func subscribeParamsError(params []byte) error {
+	var value interface{}
+	if err := json.Unmarshal(params, &value); err != nil {
+		return fmt.Errorf("params do not parse: %w", err)
+	}
+	switch p := value.(type) {
+	case nil, []interface{}:
+		return nil
+	case map[string]interface{}:
+		if _, named := p["query"].(string); !named {
+			return errors.New(`a params object names its subscription with a string "query"`)
+		}
+		return nil
+	default:
+		return fmt.Errorf("params of type %T", value)
+	}
 }
 
 // upstreamErrSource is the minimal slice of *rpcclient.ClientSubscription that

@@ -416,7 +416,7 @@ func TestGRPCSubscribe_FailsOverPastRefusingEndpoints(t *testing.T) {
 
 		require.Zero(t, grpcOpenFailoverSubscribes(t, manager, failoverSubscribes),
 			"subscribes failed while the second primary and the backup were healthy")
-		require.LessOrEqual(t, int(refusing.dials.Load()), failoverSubscribes, "the refusing primary is tried at most once per subscribe")
+		require.Equal(t, int32(failoverSubscribes), refusing.dials.Load(), "first-available tries the refusing primary once on every subscribe")
 		require.Eventually(t, func() bool { return primary2.totalOpened() == failoverSubscribes },
 			5*time.Second, 10*time.Millisecond, "the second primary serves every stream")
 		require.Zero(t, backup.totalOpened(), "the backup tier is for when every primary failed")
@@ -433,8 +433,8 @@ func TestGRPCSubscribe_FailsOverPastRefusingEndpoints(t *testing.T) {
 		require.Zero(t, grpcOpenFailoverSubscribes(t, manager, subscribes), "subscribes failed while the backup was healthy")
 		require.Eventually(t, func() bool { return backup.totalOpened() == subscribes },
 			5*time.Second, 10*time.Millisecond, "the backup serves every stream")
-		require.LessOrEqual(t, int(refusing1.dials.Load()), subscribes, "each primary is tried at most once per subscribe")
-		require.LessOrEqual(t, int(refusing2.dials.Load()), subscribes, "each primary is tried at most once per subscribe")
+		require.Equal(t, int32(subscribes), refusing1.dials.Load(), "each primary is tried once on every subscribe, before the backup")
+		require.Equal(t, int32(subscribes), refusing2.dials.Load(), "each primary is tried once on every subscribe, before the backup")
 	})
 }
 
@@ -546,6 +546,14 @@ func TestSubscribeWithFailover_DropsTheAffinityToAnEndpointThatFailed(t *testing
 	primary := []*common.NodeUrl{{Url: "wss://primary-1"}, {Url: "wss://primary-2"}}
 	refused := fmt.Errorf("failed to get WebSocket connection: %w", errors.New("websocket: bad handshake (HTTP status 503 Service Unavailable)"))
 	invalidParams := fmt.Errorf("failed to create upstream subscription: %w", &rpcclient.JsonError{Code: -32602, Message: "invalid params"})
+	rateLimited := fmt.Errorf("failed to create upstream subscription: %w", &rpcclient.JsonError{Code: 429, Message: "Too Many Requests"})
+	unknownAnswer := fmt.Errorf("failed to create upstream subscription: %w", &rpcclient.JsonError{Code: 1013, Message: "Transaction Already Imported"})
+	for _, answer := range []error{rateLimited, unknownAnswer} {
+		var node *rpcclient.JsonError
+		require.ErrorAs(t, answer, &node)
+		verdict := common.ClassifyNodeErrorForRetry(common.GetChainFamilyOrDefault(wsFailoverChainID), common.TransportJsonRPC, node.Code, node.Message)
+		require.False(t, verdict.IsNonRetryable || verdict.IsNodeAtFault, "precondition: %v is retryable and not the endpoint's fault", answer)
+	}
 	for _, tc := range []struct {
 		name      string
 		sticky    string
@@ -555,6 +563,8 @@ func TestSubscribeWithFailover_DropsTheAffinityToAnEndpointThatFailed(t *testing
 	}{
 		{name: "a refused connect drops it", sticky: "wss://primary-1", failure: refused},
 		{name: "a refusal every node would give keeps it", sticky: "wss://primary-1", failure: invalidParams, wantKept: true},
+		{name: "a rate limit, not the endpoint's fault, keeps it", sticky: "wss://primary-1", failure: rateLimited, wantKept: true},
+		{name: "an answer the registry does not know keeps it", sticky: "wss://primary-1", failure: unknownAnswer, wantKept: true},
 		{
 			name: "a client that left keeps it", sticky: "wss://primary-1", failure: refused, wantKept: true,
 			clientCtx: func() context.Context {
@@ -575,7 +585,7 @@ func TestSubscribeWithFailover_DropsTheAffinityToAnEndpointThatFailed(t *testing
 				ctx = tc.clientCtx()
 			}
 
-			_, err := endpoints.subscribeWithFailover(ctx, client, primary[0], func(*common.NodeUrl) error { return tc.failure })
+			_, err := endpoints.subscribeWithFailover(ctx, client, primary[0], false, func(*common.NodeUrl) error { return tc.failure })
 			require.Error(t, err)
 			affinity, kept := endpoints.stickyStore.Get(client)
 			require.Equal(t, tc.wantKept, kept)
@@ -621,7 +631,7 @@ func TestSubscribeWithFailover_StopsAtTheRelayRetryLimit(t *testing.T) {
 			first, err := endpoints.selectEndpoint(context.Background(), "client-1")
 			require.NoError(t, err)
 			var asked []string
-			ep, err := endpoints.subscribeWithFailover(context.Background(), "client-1", first, func(endpoint *common.NodeUrl) error {
+			ep, err := endpoints.subscribeWithFailover(context.Background(), "client-1", first, false, func(endpoint *common.NodeUrl) error {
 				asked = append(asked, endpoint.Url)
 				return fmt.Errorf("failed to get WebSocket connection: %w on %s", errors.New("websocket: bad handshake (HTTP status 503 Service Unavailable)"), endpoint.Url)
 			})
@@ -680,4 +690,178 @@ func TestGRPCSubscribe_StopsAtTheRelayRetryLimit(t *testing.T) {
 	require.Positive(t, refusing1.dials.Load(), "the first primary is asked")
 	require.Positive(t, refusing2.dials.Load(), "the second primary is the one retry")
 	require.Zero(t, backup.totalOpened(), "the backup is past the limit")
+}
+
+// A subscribe whose params are a write, the client's signed transaction (Substrate's
+// author_submitAndWatchExtrinsic, a stateful method in the spec), is sent to one node: once an
+// attempt may have reached it, asking another would submit the transaction a second time. A
+// relay of a write is not retried for the same reason (relaypolicy's stateful guard), and a
+// dropped write subscription is never restored (MAG-5331). Only an attempt that sent nothing, a
+// connection the node refused, lets a write move on to the next endpoint.
+func TestWSSubscribe_AWriteIsSentToOneNode(t *testing.T) {
+	internalError := rpcclient.JsonError{Code: -32603, Message: "Internal error"}
+	alreadyImported := rpcclient.JsonError{Code: 1013, Message: "Transaction Already Imported"}
+	verdict := common.ClassifyNodeErrorForRetry(common.GetChainFamilyOrDefault(wsFailoverChainID), common.TransportJsonRPC, internalError.Code, internalError.Message)
+	require.False(t, verdict.IsNonRetryable, "precondition: a read would be tried on the next endpoint after this answer")
+
+	submit := func(t *testing.T, manager *DirectWSSubscriptionManager) error {
+		t.Helper()
+		params := []interface{}{"0x2d0284d43593c715fdd31c61141abd04a99fd6822c8558854ccde39a5684e7a56da27d01"}
+		body, err := json.Marshal(map[string]interface{}{"jsonrpc": "2.0", "method": "author_submitAndWatchExtrinsic", "params": params, "id": 1})
+		require.NoError(t, err)
+		msg := &mockWSProtocolMessageWithRawData{
+			mockWSProtocolMessage: mockWSProtocolMessage{method: "author_submitAndWatchExtrinsic", params: params, stateful: true},
+			rawData:               body,
+		}
+		ctx, disconnect := context.WithCancel(context.Background())
+		t.Cleanup(disconnect)
+		_, _, err = manager.StartSubscription(ctx, msg, "dapp", "10.0.0.1", "ws-write", nil)
+		return err
+	}
+	submitsSeen := func(node *mockSubscriptionServer) int {
+		seen := 0
+		for _, method := range node.ObservedMethods() {
+			if method == "author_submitAndWatchExtrinsic" {
+				seen++
+			}
+		}
+		return seen
+	}
+
+	t.Run("the first node answers with an error another node might not give", func(t *testing.T) {
+		manager, nodes := newWSFailoverManager(t, nil)
+		nodes.primary1.subscribeRefusal.Store(&internalError)
+
+		err := submit(t, manager)
+		var answer *rpcclient.JsonError
+		require.ErrorAs(t, err, &answer, "the client gets the node's answer")
+		require.Equal(t, internalError, *answer)
+		require.Equal(t, 1, submitsSeen(nodes.primary1))
+		require.Zero(t, submitsSeen(nodes.primary2)+submitsSeen(nodes.backup), "the transaction reaches no other node")
+	})
+
+	t.Run("the first node reads it and drops the connection", func(t *testing.T) {
+		manager, nodes := newWSFailoverManager(t, nil)
+		nodes.primary1.dropSubscribes.Store(true)
+
+		require.Error(t, submit(t, manager))
+		require.Equal(t, 1, submitsSeen(nodes.primary1))
+		require.Zero(t, submitsSeen(nodes.primary2)+submitsSeen(nodes.backup), "the transaction reaches no other node")
+	})
+
+	t.Run("the first node drops it, and the others would say it is already imported", func(t *testing.T) {
+		manager, nodes := newWSFailoverManager(t, nil)
+		nodes.primary1.dropSubscribes.Store(true)
+		nodes.primary2.subscribeRefusal.Store(&alreadyImported)
+		nodes.backup.subscribeRefusal.Store(&alreadyImported)
+
+		err := submit(t, manager)
+		require.Error(t, err)
+		var answer *rpcclient.JsonError
+		require.False(t, errors.As(err, &answer), "the client gets the first node's dropped connection, not another node's answer: %v", err)
+		require.Zero(t, submitsSeen(nodes.primary2)+submitsSeen(nodes.backup), "the transaction reaches no other node")
+	})
+
+	t.Run("control: a node that refused the connection was sent nothing, so the next one takes it", func(t *testing.T) {
+		manager, nodes := newWSFailoverManager(t, nil)
+		nodes.primary1.setRefusing(true)
+
+		require.NoError(t, submit(t, manager))
+		require.Equal(t, int32(1), nodes.primary1.refusedDials.Load())
+		require.Zero(t, submitsSeen(nodes.primary1))
+		require.Equal(t, 1, submitsSeen(nodes.primary2), "the second primary takes the write")
+		require.Zero(t, submitsSeen(nodes.backup))
+	})
+}
+
+// With the default retry limit, a refusal every node gives that the registry rates retryable is
+// asked of every node on a chain with two primaries and one backup, and charged to each: the
+// limit is the relay's (Omer on MAG-4730), and the default of 3 reaches up to four endpoints.
+func TestWSSubscribe_TheDefaultLimitAsksEveryNodeOfTwoPrimariesAndABackup(t *testing.T) {
+	require.GreaterOrEqual(t, relaycore.RelayRetryLimit, 2, "precondition: the default limit reaches the third node")
+	optimizer := &chargingOptimizer{charged: map[string]int{}}
+	manager, nodes := newWSFailoverManager(t, optimizer) // relayRetryLimit nil: the flag's value
+	refusal := rpcclient.JsonError{Code: -32601, Message: `no "typo" subscription in eth namespace`}
+	for _, node := range []*mockSubscriptionServer{nodes.primary1, nodes.primary2, nodes.backup} {
+		node.subscribeRefusal.Store(&refusal)
+	}
+
+	require.Error(t, wsSubscribeLogs(t, manager, "ws-1", "0x01"))
+	require.Equal(t, 1, subscribesSeen(nodes.primary1))
+	require.Equal(t, 1, subscribesSeen(nodes.primary2))
+	require.Equal(t, 1, subscribesSeen(nodes.backup), "the backup is within the default limit")
+	require.Equal(t, map[string]int{nodes.primary1.URL(): 1, nodes.primary2.URL(): 1, nodes.backup.URL(): 1}, optimizer.failures())
+}
+
+// A subscribe rpcclient cannot build is refused before an endpoint is selected: no node is
+// dialed, asked or charged. It used to go to the first endpoint, fail there before anything was
+// sent, and be tried and charged on every endpoint the walk could reach.
+func TestWSSubscribe_ASubscribeThatCannotBeBuiltReachesNoNode(t *testing.T) {
+	optimizer := &chargingOptimizer{charged: map[string]int{}}
+	manager, nodes := newWSFailoverManager(t, optimizer)
+	params := map[string]interface{}{"address": "0x01"} // an object, but no "query" names the subscription
+	body, err := json.Marshal(map[string]interface{}{"jsonrpc": "2.0", "method": "eth_subscribe", "params": params, "id": 1})
+	require.NoError(t, err)
+	msg := &mockWSProtocolMessageWithRawData{
+		mockWSProtocolMessage: mockWSProtocolMessage{method: "eth_subscribe", params: params},
+		rawData:               body,
+	}
+	ctx, disconnect := context.WithCancel(context.Background())
+	t.Cleanup(disconnect)
+
+	_, _, err = manager.StartSubscription(ctx, msg, "dapp", "10.0.0.1", "ws-1", nil)
+	require.ErrorContains(t, err, "cannot be built")
+	for _, node := range []*mockSubscriptionServer{nodes.primary1, nodes.primary2, nodes.backup} {
+		require.Zero(t, node.acceptedDials.Load(), "no node is dialed")
+	}
+	require.Empty(t, optimizer.failures(), "no node is charged")
+}
+
+// subscribeParamsError refuses exactly the params rpcclient.Subscribe refuses before sending
+// anything, so the up-front check neither lets through a subscribe that fails on every endpoint
+// nor turns away one rpcclient would send.
+func TestSubscribeParamsError_AgreesWithRPCClient(t *testing.T) {
+	node := newMockSubscriptionServer()
+	node.messageInterval = time.Hour
+	t.Cleanup(node.Close)
+	client, err := rpcclient.DialWebsocket(context.Background(), node.URL(), nil)
+	require.NoError(t, err)
+	t.Cleanup(client.Close)
+
+	refused := 0
+	for _, params := range []string{`["newHeads"]`, `[]`, `null`, `{"query":"tm.event='NewBlock'"}`, `{"address":"0x01"}`, `{"query":5}`, `"newHeads"`, `5`, `true`} {
+		t.Run(params, func(t *testing.T) {
+			var value interface{}
+			require.NoError(t, json.Unmarshal([]byte(params), &value))
+			before := len(node.ObservedMethods())
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, _, subscribeErr := client.Subscribe(ctx, nil, "eth_subscribe", make(chan *rpcclient.JsonrpcMessage, 1), value)
+			refusedUnsent := subscribeErr != nil && len(node.ObservedMethods()) == before
+			if refusedUnsent {
+				refused++
+			}
+			require.Equal(t, refusedUnsent, subscribeParamsError([]byte(params)) != nil, "rpcclient: %v", subscribeErr)
+		})
+	}
+	require.Positive(t, refused, "the table holds params rpcclient refuses")
+}
+
+// A client that leaves while the walk is out ends it: the next endpoint is not asked, and so
+// not charged with a failure it did not cause.
+func TestSubscribeWithFailover_EndsWhenTheClientLeavesMidWalk(t *testing.T) {
+	withFreshRelayHoldoff(t)
+	primary := []*common.NodeUrl{{Url: "wss://primary-1"}, {Url: "wss://primary-2"}}
+	endpoints := newSubscriptionEndpoints("test", "no endpoints", wsFailoverChainID, primary, nil, nil)
+	ctx, leave := context.WithCancel(context.Background())
+	defer leave()
+
+	var asked []string
+	_, err := endpoints.subscribeWithFailover(ctx, "client-1", primary[0], false, func(endpoint *common.NodeUrl) error {
+		asked = append(asked, endpoint.Url)
+		leave() // the client goes away while this attempt is out
+		return errors.New("websocket: bad handshake (HTTP status 503 Service Unavailable)")
+	})
+	require.Error(t, err)
+	require.Equal(t, []string{primary[0].Url}, asked, "the second primary is not asked")
 }

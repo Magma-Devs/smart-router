@@ -208,8 +208,8 @@ type subscriptionEndpoints struct {
 	chainID string
 
 	// relayRetryLimit is the retry limit a new subscription's walk stops at
-	// (subscribeWithFailover). Nil reads relaycore.RelayRetryLimit, the
-	// --set-relay-retry-limit flag, at the time of the call.
+	// (subscribeWithFailover). A test seam: production leaves it nil, which reads
+	// relaycore.RelayRetryLimit, the --set-relay-retry-limit flag, at the time of the call.
 	relayRetryLimit func() int
 
 	optimizer   WebSocketEndpointOptimizer // can be nil: first-available selection
@@ -521,20 +521,36 @@ func (se *subscriptionEndpoints) selectFromTiers(ctx context.Context, primary, b
 // cascade selects with every endpoint already tried left out: past a dead sticky endpoint,
 // through the rest of the primary tier, then the backup tier. It stops at the relay retry
 // limit, as an HTTP relay does, primaries and backups alike: the first attempt and at most
-// --set-relay-retry-limit more (MAG-5092). It returns the endpoint subscribe succeeded on, or
-// the error of the last one tried. A node's refusal that every endpoint would repeat ends the
-// walk at once, as it ends an HTTP relay's retries (everyEndpointWouldRefuse). Any other failure
-// also ends the client's affinity to that endpoint.
+// --set-relay-retry-limit more (MAG-5092). With the default limit of 3 that is up to four
+// endpoints, so on a chain with two primaries and one backup a failure every node gives is asked
+// of all three. It returns the endpoint subscribe succeeded on, or the error of the last one
+// tried. A node's refusal that every endpoint would repeat ends the walk at once, as it ends an
+// HTTP relay's retries (everyEndpointWouldRefuse).
+//
+// isWrite marks a subscribe whose params are a write, the client's signed transaction
+// (Substrate's author_submitAndWatchExtrinsic). It moves on only past an attempt that sent the
+// endpoint nothing (errSubscribeAttemptNotSent): any other attempt may have reached the node,
+// and asking a second one would submit the transaction twice.
+//
+// The client's affinity to an endpoint ends when that endpoint failed it: no answer came back,
+// or the node's answer is the endpoint's fault (endpointFailed). An answer another endpoint would
+// give too leaves the affinity alone.
 //
 // The urls already tried reach selection at one place: selectUntriedEndpoint takes them out of
 // the tiers before anything reads them, so the sticky check, the rotation ranks and the hold-off
 // all see only what is left.
 //
+// The walk has no time budget of its own: an endpoint that drops packets costs the pool's dial
+// timeout (30 s) per attempt, up to four of them at the default limit, and a WebSocket client's
+// connection reads nothing else meanwhile, since the subscribe runs on its read loop. ctx ends a
+// walk mid-way only where the client's context ends while the client is still subscribing: a
+// gRPC stream's does, a WebSocket connection's ends only after its read loop has returned.
+//
 // A subscribe used to try the one endpoint only, so a single refused connect failed it while
 // a healthy primary or backup went untried, until re-verification demoted the dead endpoint
 // about two epochs later, long after HTTP relays had failed over (MAG-4730). subscribe records
 // each failure against its own endpoint, as it did when it was the only attempt.
-func (se *subscriptionEndpoints) subscribeWithFailover(ctx context.Context, clientKey string, endpoint *common.NodeUrl, subscribe func(*common.NodeUrl) error) (*common.NodeUrl, error) {
+func (se *subscriptionEndpoints) subscribeWithFailover(ctx context.Context, clientKey string, endpoint *common.NodeUrl, isWrite bool, subscribe func(*common.NodeUrl) error) (*common.NodeUrl, error) {
 	retries := se.retryLimit()
 	tried := make(map[string]struct{}, retries+1)
 	for attempt := 0; ; attempt++ {
@@ -549,12 +565,21 @@ func (se *subscriptionEndpoints) subscribeWithFailover(ctx context.Context, clie
 		if ctx.Err() != nil || se.everyEndpointWouldRefuse(err) {
 			return nil, err
 		}
-		// The endpoint failed this client, so it is no longer the client's affinity. Selection
-		// leaves a tried url out from the start, sticky one included, which holds within this
-		// walk only: left in place, the affinity would put the failed endpoint first again for
-		// the client's next subscribe, at the cost of one of that walk's attempts. A success
-		// rewrites the affinity to the endpoint that took the subscription.
-		se.stickyStore.DeleteProvider(clientKey, endpoint.Url)
+		// A write moves on only past an attempt that sent nothing. A relay of a write is not
+		// retried once it may have reached the node (relaypolicy's stateful guard), and a write
+		// subscription that drops is never restored (MAG-5331): either would be a second
+		// submission of a transaction that may already have executed.
+		if isWrite && !errors.Is(err, errSubscribeAttemptNotSent) {
+			return nil, err
+		}
+		// An endpoint that failed this client is no longer its affinity. Selection leaves a
+		// tried url out from the start, sticky one included, which holds within this walk only:
+		// left in place, the affinity would put the failed endpoint first again for the client's
+		// next subscribe, at the cost of one of that walk's attempts. A success rewrites the
+		// affinity to the endpoint that took the subscription.
+		if se.endpointFailed(err) {
+			se.stickyStore.DeleteProvider(clientKey, endpoint.Url)
+		}
 		// The retry limit bounds the walk: without it one subscribe could reach every paid
 		// backup, and a client whose endpoints drop packets would wait a connect timeout for each.
 		if attempt >= retries {
@@ -587,25 +612,56 @@ func (se *subscriptionEndpoints) retryLimit() int {
 	return max(limit, 0)
 }
 
-// everyEndpointWouldRefuse reports whether err, a failed subscribe attempt, carries the node's
-// own answer and the error registry rates that answer non-retryable: the verdict an HTTP relay
-// stops retrying on, because every endpoint answers the same request the same way (invalid
-// params). The answer's type names its transport, whose registry rows read it: a JSON-RPC
-// error object (WebSocket), a gRPC status. Anything else may succeed on another endpoint: a
-// dial, handshake or transport failure, a timeout, an answer the registry rates retryable (a
-// rate limit, an unavailable node, a method this node does not offer), or one it does not know.
-func (se *subscriptionEndpoints) everyEndpointWouldRefuse(err error) bool {
+// errSubscribeAttemptNotSent is what a failed subscribe attempt's error Is when the attempt sent
+// the endpoint nothing: the router got no connection to it. The node cannot hold such a request,
+// so a write may be tried on another endpoint after it (subscribeWithFailover).
+var errSubscribeAttemptNotSent = errors.New("subscribe attempt not sent")
+
+// attemptNotSent marks err, a failed attempt that sent nothing, with errSubscribeAttemptNotSent,
+// keeping its text and its chain.
+func attemptNotSent(err error) error { return attemptNotSentError{err} }
+
+type attemptNotSentError struct{ error }
+
+func (e attemptNotSentError) Unwrap() error        { return e.error }
+func (e attemptNotSentError) Is(target error) bool { return target == errSubscribeAttemptNotSent }
+
+// nodeAnswerVerdict returns the error registry's verdict on the node's own answer that err, a
+// failed subscribe attempt, carries, and whether it carries one: a JSON-RPC error object
+// (WebSocket) or a gRPC status. The answer's type names its transport, whose registry rows read
+// it. The status's own message is read, not err's text: the wrapping is ours, not the node's.
+func (se *subscriptionEndpoints) nodeAnswerVerdict(err error) (common.NodeErrorClassification, bool) {
+	family := common.GetChainFamilyOrDefault(se.chainID)
 	var jsonRPCAnswer *rpcclient.JsonError
 	if errors.As(err, &jsonRPCAnswer) {
-		return common.ClassifyNodeErrorForRetry(common.GetChainFamilyOrDefault(se.chainID), common.TransportJsonRPC, jsonRPCAnswer.Code, jsonRPCAnswer.Message).IsNonRetryable
+		return common.ClassifyNodeErrorForRetry(family, common.TransportJsonRPC, jsonRPCAnswer.Code, jsonRPCAnswer.Message), true
 	}
-	// The status's own message, not err's text: the wrapping is ours, not the node's evidence.
 	var grpcAnswer interface{ GRPCStatus() *status.Status }
 	if errors.As(err, &grpcAnswer) {
 		answer := grpcAnswer.GRPCStatus()
-		return common.ClassifyNodeErrorForRetry(common.GetChainFamilyOrDefault(se.chainID), common.TransportGRPC, int(answer.Code()), answer.Message()).IsNonRetryable
+		return common.ClassifyNodeErrorForRetry(family, common.TransportGRPC, int(answer.Code()), answer.Message()), true
 	}
-	return false
+	return common.NodeErrorClassification{}, false
+}
+
+// everyEndpointWouldRefuse reports whether err, a failed subscribe attempt, carries the node's
+// own answer and the error registry rates that answer non-retryable: the verdict an HTTP relay
+// stops retrying on, because every endpoint answers the same request the same way (invalid
+// params). Anything else may succeed on another endpoint: a dial, handshake or transport failure,
+// a timeout, an answer the registry rates retryable (a rate limit, an unavailable node, a method
+// this node does not offer), or one it does not know.
+func (se *subscriptionEndpoints) everyEndpointWouldRefuse(err error) bool {
+	verdict, answered := se.nodeAnswerVerdict(err)
+	return answered && verdict.IsNonRetryable
+}
+
+// endpointFailed reports whether err, a failed subscribe attempt, is the endpoint's own failure:
+// no answer came back (a dial, handshake or transport failure, a timeout), or the node answered
+// and the registry puts the endpoint at fault. An answer that is not its fault (a rate limit,
+// data it does not hold, one the registry does not know) may come from every endpoint alike.
+func (se *subscriptionEndpoints) endpointFailed(err error) bool {
+	verdict, answered := se.nodeAnswerVerdict(err)
+	return !answered || verdict.IsNodeAtFault
 }
 
 // notHeldOff returns the endpoints of tier that registry is not currently holding off for a
