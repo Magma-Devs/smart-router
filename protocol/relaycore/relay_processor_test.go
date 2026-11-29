@@ -116,7 +116,10 @@ func TestRelayProcessorHappyFlow(t *testing.T) {
 		require.Zero(t, usedProviders.SessionsLatestBatch())
 		consumerSessionsMap := routersession.ConsumerSessionsMap{"provider@test": &routersession.SessionInfo{}, "provider@test2": &routersession.SessionInfo{}}
 		usedProviders.AddUsed(consumerSessionsMap, nil)
-		ctx, cancel = context.WithTimeout(context.Background(), time.Millisecond*10)
+		// The deadline is the wait for a response that lands at 5 ms, not what is under test: at
+		// 10 ms a 5 ms stall of a loaded machine failed the test, about once in a hundred runs.
+		// WaitForResults returns when the response lands, so the wider deadline costs no time.
+		ctx, cancel = context.WithTimeout(context.Background(), time.Millisecond*200)
 		defer cancel()
 		go SendSuccessResp(relayProcessor, "provider@test", time.Millisecond*5)
 		err = relayProcessor.WaitForResults(ctx)
