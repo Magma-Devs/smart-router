@@ -18,4 +18,11 @@ var (
 	// never retried, and no provider is blamed for it. Its text is the whole sentence the gRPC
 	// listener gives the caller, with status UNIMPLEMENTED.
 	UnservedGRPCCallError = errors.New("The router does not serve this gRPC call type: it serves single-reply calls, and the server streams the chain spec names as subscriptions")
+
+	// GRPCRequestNotSentError marks a JSON gRPC request the router sent to no node: every provider
+	// it asked gave no definition of the method, or of a type the request names, to build it with
+	// (MAG-5134). No node received it, so a write can be sent again. The want is often a lookup held
+	// off for a while, so its text is the whole sentence the gRPC listener gives the caller, with
+	// status UNAVAILABLE, the status a caller retries.
+	GRPCRequestNotSentError = errors.New("The request was not sent: no provider gave the router the definitions needed to build it")
 )

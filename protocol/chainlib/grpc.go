@@ -462,6 +462,16 @@ func (apil *GrpcChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 				replyMetadata.Set(common.GUID_HEADER_NAME, msgSeed)
 				return nil, replyMetadata, nil, status.Error(codes.Unimplemented, message)
 			}
+			if errors.Is(err, common.GRPCRequestNotSentError) {
+				// A JSON request the router could build for no provider reached no node (MAG-5134):
+				// UNAVAILABLE with one fixed sentence. The reply's headers say what the router knows,
+				// a write's Router-Write-Outcome: not_sent among them.
+				message := common.GRPCRequestNotSentError.Error()
+				apil.logger.LogRequestAndResponse("grpc in/out", true, method, relayBodyForLog(string(reqBody), cmdFlags.DebugRelays), "", message, msgSeed, time.Since(startTime), err)
+				replyMetadata := convertRelayMetaDataToMDMetaData(relayReply.GetMetadata())
+				replyMetadata.Set(common.GUID_HEADER_NAME, msgSeed)
+				return nil, replyMetadata, nil, status.Error(codes.Unavailable, message)
+			}
 			if noAnswer, ok := grpcNoAnswerStatus(relayResult); ok {
 				// No provider answered: the router's own status and sentence, never the transport
 				// error, which can hold the router's and a provider's addresses (MAG-5130). The

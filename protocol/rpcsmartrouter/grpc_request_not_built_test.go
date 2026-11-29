@@ -1,13 +1,23 @@
 package rpcsmartrouter
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
+	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
+	"github.com/magma-Devs/smart-router/protocol/relaycore"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
+	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
 )
 
 // grpcTestCounter sums the counter name over the test chain's series, every provider and method.
@@ -38,8 +48,11 @@ func grpcTestCounter(t *testing.T, name string) float64 {
 // node-error counter moves, and relay_end reads it rejected before dispatch, every attempt not_sent,
 // every copy of the write not_sent. A not_sent attempt names nothing against its upstream: no
 // error_code (the router's verdict, NODE_UNIMPLEMENTED, reads "not implemented on this node"), and no
-// batch or sent_ms, since nothing went out; its message says why. A binary request for the same
-// method is sent as it is, and does count: the control that the counters are read.
+// batch or sent_ms, since nothing went out; its message says why. The client gets the router's own
+// status, UNAVAILABLE with one sentence, in place of the router's raw error under Unknown, and a
+// reply that names no node, no retry and no participant, since no node received the request; a
+// write's says Router-Write-Outcome: not_sent. A binary request for the same method is sent as it
+// is, and does count: the control that the counters are read.
 func TestGRPCListener_ARequestTheRouterCouldNotBuildCountsAgainstNoProvider(t *testing.T) {
 	const providers = 3
 	mm := metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{})
@@ -62,8 +75,19 @@ func TestGRPCListener_ARequestTheRouterCouldNotBuildCountsAgainstNoProvider(t *t
 	for _, method := range []string{undescribedReadMethod, undescribedWriteMethod} {
 		before := counters()
 		seen := len(read())
-		_, _, err := invokeRaw(t, client, method, []byte(`{"id":"7"}`))
+		_, trailer, err := invokeRaw(t, client, method, []byte(`{"id":"7"}`))
 		require.Error(t, err, "%s: no provider can convert the request", method)
+		require.Equal(t, codes.Unavailable, status.Code(err), "%s: %v", method, err)
+		require.Equal(t, common.GRPCRequestNotSentError.Error(), status.Convert(err).Message(), method)
+		require.NotEmpty(t, trailer.Get(common.GUID_HEADER_NAME), "%s: the reply carries the request id", method)
+		require.Empty(t, trailer.Get(common.PROVIDER_ADDRESS_HEADER_NAME), "%s: no node received it", method)
+		require.Empty(t, trailer.Get(common.RETRY_COUNT_HEADER_NAME), "%s: nothing went out, so nothing was retried", method)
+		require.Empty(t, trailer.Get(common.STATEFUL_ALL_PROVIDERS_HEADER_NAME), "%s: no node took part", method)
+		if method == undescribedWriteMethod {
+			require.Equal(t, []string{writeOutcomeNotSent}, trailer.Get(common.WRITE_OUTCOME_HEADER_NAME), "%s: the write was not sent", method)
+		} else {
+			require.Empty(t, trailer.Get(common.WRITE_OUTCOME_HEADER_NAME), "%s: a read has no write outcome", method)
+		}
 
 		events := newRelayEndsSince(read, seen)
 		require.Len(t, events, 1, "%s: one relay_end", method)
@@ -97,4 +121,72 @@ func TestGRPCListener_ARequestTheRouterCouldNotBuildCountsAgainstNoProvider(t *t
 	require.Error(t, err)
 	require.Eventually(t, func() bool { return counters()[0] > before[0] }, 5*time.Second, 20*time.Millisecond,
 		"a request sent to a provider counts for it")
+}
+
+// An attempt the router never sent asked no node, so the reply's headers leave it out (MAG-5134). A
+// read whose first attempt was never sent and whose second was answered reports no retry and names
+// the provider that answered alone; a failed attempt that went out is still a retry, named as one;
+// and a provider with an attempt still out was sent something, whatever its other attempt was. A
+// write's router-fast-tx-participants names the copies that went out, not one the router never sent.
+func TestReplyHeaders_LeaveOutAnAttemptNeverSent(t *testing.T) {
+	const neverAsked, failed, answered = "grpc-node-0", "grpc-node-1", "grpc-node-2"
+	neverSent := relaycore.RelayError{
+		Err:          fmt.Errorf("%w: not described by the node", routersession.ErrNoMethodDescriptor),
+		ProviderInfo: common.ProviderInfo{ProviderAddress: neverAsked},
+	}
+	wentOut := relaycore.RelayError{Err: errors.New("connection reset by peer"), ProviderInfo: common.ProviderInfo{ProviderAddress: failed}}
+	answer := common.RelayResult{ProviderInfo: common.ProviderInfo{ProviderAddress: answered}, Reply: &pairingtypes.RelayReply{}}
+	headersFor := func(processor *MockRelayProcessorForHeaders, stateful uint32, result common.RelayResult) []pairingtypes.Metadata {
+		result.Reply = nil
+		if result.ProviderInfo.ProviderAddress != "" {
+			result.Reply = &pairingtypes.RelayReply{}
+		}
+		message := &MockProtocolMessage{api: &spectypes.Api{Name: "Get", Category: spectypes.SpecCategory{Stateful: stateful}}}
+		(&RPCSmartRouterServer{}).appendHeadersToRelayResult(context.Background(), &result, uint64(len(processor.protocolErrors)), processor, message, "Get", nil, true)
+		return result.Reply.Metadata
+	}
+
+	t.Run("read", func(t *testing.T) {
+		metadata := headersFor(&MockRelayProcessorForHeaders{
+			selection:      relaycore.Stateless,
+			usedProviders:  dispatchedTo(neverAsked, answered),
+			successResults: []common.RelayResult{answer},
+			protocolErrors: []relaycore.RelayError{neverSent},
+		}, common.NO_STATE, answer)
+		require.Empty(t, headerValues(metadata, common.RETRY_COUNT_HEADER_NAME), "the attempt never sent is no retry")
+		require.Equal(t, []string{answered}, headerValues(metadata, common.PROVIDER_ADDRESS_HEADER_NAME))
+	})
+
+	t.Run("read with a failure that went out", func(t *testing.T) {
+		metadata := headersFor(&MockRelayProcessorForHeaders{
+			selection:      relaycore.Stateless,
+			usedProviders:  dispatchedTo(neverAsked, failed, answered),
+			successResults: []common.RelayResult{answer},
+			protocolErrors: []relaycore.RelayError{neverSent, wentOut},
+		}, common.NO_STATE, answer)
+		require.Equal(t, []string{"1"}, headerValues(metadata, common.RETRY_COUNT_HEADER_NAME), "the failed attempt went out")
+		require.Equal(t, []string{failed + "," + answered}, headerValues(metadata, common.PROVIDER_ADDRESS_HEADER_NAME))
+	})
+
+	t.Run("nothing answered, an attempt still out", func(t *testing.T) {
+		metadata := headersFor(&MockRelayProcessorForHeaders{
+			selection:      relaycore.Stateless,
+			usedProviders:  dispatchedTo(neverAsked, neverAsked),
+			protocolErrors: []relaycore.RelayError{neverSent},
+		}, common.NO_STATE, common.RelayResult{})
+		require.Equal(t, []string{neverAsked}, headerValues(metadata, common.PROVIDER_ADDRESS_HEADER_NAME),
+			"its second attempt went out")
+	})
+
+	t.Run("write", func(t *testing.T) {
+		metadata := headersFor(&MockRelayProcessorForHeaders{
+			selection:            relaycore.Stateful,
+			usedProviders:        dispatchedTogether(answered, neverAsked),
+			statefulRelayTargets: []string{answered, neverAsked},
+			successResults:       []common.RelayResult{answer},
+			protocolErrors:       []relaycore.RelayError{neverSent},
+		}, common.CONSISTENCY_SELECT_ALL_PROVIDERS, answer)
+		require.Equal(t, []string{fmt.Sprintf("%v", []string{answered})}, headerValues(metadata, common.STATEFUL_ALL_PROVIDERS_HEADER_NAME),
+			"the copy never sent took no part")
+	})
 }

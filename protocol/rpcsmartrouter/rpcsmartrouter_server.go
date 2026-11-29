@@ -912,6 +912,39 @@ func attemptsWithoutResult(dispatched []string, successResults, nodeErrorResults
 	return withoutResult
 }
 
+// sentNothingTo names the providers a relay dispatched attempts to without sending any: each of
+// their attempts is one the router gave up on before sending the request (requestNeverSent), which
+// relay_end reads not_sent (MAG-5134). notSent counts those attempts. Such an attempt asked no node,
+// so the reply's headers count it as no retry and name its provider neither among the attempts nor
+// among a write's participants. A provider with an attempt still out, or any other result, was sent
+// something.
+func sentNothingTo(dispatched []string, successResults, nodeErrorResults []common.RelayResult, protocolErrorResults []relaycore.RelayError) (providers map[string]struct{}, notSent int) {
+	sent := make(map[string]struct{}, len(dispatched))
+	for _, result := range successResults {
+		sent[result.ProviderInfo.ProviderAddress] = struct{}{}
+	}
+	for _, result := range nodeErrorResults {
+		sent[result.ProviderInfo.ProviderAddress] = struct{}{}
+	}
+	for _, addr := range attemptsWithoutResult(dispatched, successResults, nodeErrorResults, protocolErrorResults) {
+		sent[addr] = struct{}{}
+	}
+	providers = map[string]struct{}{}
+	for _, protocolError := range protocolErrorResults {
+		addr := protocolError.ProviderInfo.ProviderAddress
+		if !requestNeverSent(protocolError.Err) {
+			sent[addr] = struct{}{}
+			continue
+		}
+		notSent++
+		providers[addr] = struct{}{}
+	}
+	for addr := range sent {
+		delete(providers, addr)
+	}
+	return providers, notSent
+}
+
 // preferStructuralFailureReason overwrites a cross-validation FAILURE result's reason with a structural
 // request-time fail-fast reason (insufficient-capacity / insufficient-groups) when one was set. The
 // structural reason means the fleet cannot satisfy the policy at all — strictly more actionable for the
@@ -1496,6 +1529,30 @@ func conversionRefusal(relayProcessor *relaycore.RelayProcessor) error {
 	return nil
 }
 
+// attemptsSent is how many of the attempts relayProcessor dispatched went out to a node: every one
+// but those the router gave up on before sending the request (requestNeverSent), which relay_end
+// reads not_sent (MAG-5134). An attempt still out counts as sent.
+func attemptsSent(relayProcessor *relaycore.RelayProcessor) int {
+	_, _, protocolErrors := relayProcessor.GetResultsData()
+	notSent := 0
+	for _, protocolError := range protocolErrors {
+		if requestNeverSent(protocolError.Err) {
+			notSent++
+		}
+	}
+	return max(0, relayProcessor.GetUsedProviders().SessionsDispatched()-notSent)
+}
+
+// isGRPCWrite reports whether protocolMessage is a write on gRPC, sent to every provider. Of its
+// outcomes the router states one, not_sent (refusedBeforeDispatch); the others are MAG-5128's.
+func isGRPCWrite(protocolMessage chainlib.ProtocolMessage) bool {
+	if chainlib.GetStateful(protocolMessage) != common.CONSISTENCY_SELECT_ALL_PROVIDERS {
+		return false
+	}
+	collection := protocolMessage.GetApiCollection()
+	return collection != nil && collection.CollectionData.ApiInterface == spectypes.APIInterfaceGrpc
+}
+
 // writeOutcomeIsUnknown reports whether a failed request was a write whose outcome we do not know.
 // unclearWriteOutcomeFor is the same verdict with its reason.
 //
@@ -1897,6 +1954,32 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 		})
 		return writeVerdictAnswer, hasWriteVerdict
 	}
+	// A request that ended before any provider was asked: a pin on a provider the router cannot use,
+	// no provider to ask, a deadline before the first dispatch. The listener writes the router's
+	// error, and this reply carries the request's own headers on it, Router-Guid and
+	// router-user-request-type among them, as every other failed reply does (MAG-5076; Part I §1:
+	// Router-Guid on every reply). Returning nil sent the error with none. No attempt went out, so
+	// the reply names no provider and no retry. Only the attempts that went out count: one the
+	// router gave up on before sending it asked no node (requestNeverSent, MAG-5134), so a relay
+	// whose every attempt is one gets this reply too. A gRPC write's says it was not sent
+	// (Router-Write-Outcome: not_sent), as JSON-RPC's and Tendermint RPC's do (MAG-5232). A
+	// cross-validated request is left out: the header builder would count a round that never ran.
+	// ok is false for any other request.
+	refusedBeforeDispatch := func() (refused *common.RelayResult, ok bool) {
+		if relayProcessor == nil || relayProcessor.GetSelection() == relaycore.CrossValidation || attemptsSent(relayProcessor) != 0 {
+			return nil, false
+		}
+		// A write's targets are recorded when selection picks them. The consistency gate can then
+		// turn every one away, as it does a strict pin on a node too far behind the chain tip. No
+		// node received this write, so router-fast-tx-participants must name none.
+		relayProcessor.SetStatefulRelayTargets(nil)
+		refused = &common.RelayResult{}
+		rpcss.appendHeadersToRelayResult(ctx, refused, relayProcessor.ProtocolErrors(), relayProcessor, protocolMessage, protocolMessage.GetApi().GetName(), analytics, false)
+		if isGRPCWrite(protocolMessage) {
+			ensureWriteOutcomeHeader(refused, writeOutcomeNotSent)
+		}
+		return refused, true
+	}
 	if err != nil && (relayProcessor == nil || !relayProcessor.HasResults()) {
 		// we can't send anymore, and we don't have any responses
 		cause = err
@@ -1911,26 +1994,6 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 				rpcss.recordCrossValidationFailFast(ctx, relayProcessor, protocolMessage, analytics, reason, failFast)
 				return failFast, err
 			}
-		}
-
-		// A request that ended before any provider was asked: a pin on a provider the router cannot
-		// use, no provider to ask, a deadline before the first dispatch. The listener writes the
-		// router's error, and this reply carries the request's own headers on it, Router-Guid and
-		// router-user-request-type among them, as every other failed reply does (MAG-5076; Part I §1:
-		// Router-Guid on every reply). Returning nil sent the error with none. No attempt went out, so
-		// the reply names no provider and no retry. A cross-validated request is left out: the header
-		// builder would count a round that never ran. ok is false for any other request.
-		refusedBeforeDispatch := func() (refused *common.RelayResult, ok bool) {
-			if relayProcessor == nil || relayProcessor.GetSelection() == relaycore.CrossValidation || relayProcessor.GetUsedProviders().SessionsDispatched() != 0 {
-				return nil, false
-			}
-			// A write's targets are recorded when selection picks them. The consistency gate can then
-			// turn every one away, as it does a strict pin on a node too far behind the chain tip. No
-			// node received this write, so router-fast-tx-participants must name none.
-			relayProcessor.SetStatefulRelayTargets(nil)
-			refused = &common.RelayResult{}
-			rpcss.appendHeadersToRelayResult(ctx, refused, relayProcessor.ProtocolErrors(), relayProcessor, protocolMessage, protocolMessage.GetApi().GetName(), analytics, false)
-			return refused, true
 		}
 
 		// A write pinned to a router-select-provider name the router does not have is refused before
@@ -2030,6 +2093,20 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 		}
 	}
 	cause = err
+
+	// Every attempt was one the router gave up on before sending it (requestNeverSent): no node
+	// received the request (MAG-5134). The reply is the one a request that dispatched nothing gets.
+	// A request whose JSON the method's message does not read stays the caller's mistake, refused
+	// INVALID_ARGUMENT (conversionRefusal); any other is GRPCRequestNotSentError, which the listener
+	// answers UNAVAILABLE in place of the router's raw error under Unknown.
+	if err != nil {
+		if refused, ok := refusedBeforeDispatch(); ok {
+			if errors.Is(err, routersession.ErrGRPCRequestNotValidJSON) {
+				return refused, err
+			}
+			return refused, fmt.Errorf("%w: %w", common.GRPCRequestNotSentError, err)
+		}
+	}
 
 	// A request-time cross-validation fail-fast (a capacity/diversity guard that aborted a LATER batch)
 	// may have set a structural reason on the shared processor even though an EARLIER batch produced a
@@ -7367,6 +7444,9 @@ func (rpcss *RPCSmartRouterServer) appendHeadersToRelayResult(ctx context.Contex
 		// only grows, so the larger of the two is the snapshot's own count.
 		protocolErrorCount := max(protocolErrors, uint64(len(protocolErrorResults)))
 		totalAttempts := uint64(len(successResults)) + uint64(len(nodeErrorResults)) + protocolErrorCount + uint64(len(unfinished))
+		// An attempt the router never sent is not one it sent (MAG-5134).
+		notSentTo, notSent := sentNothingTo(dispatched, successResults, nodeErrorResults, protocolErrorResults)
+		totalAttempts -= min(uint64(notSent), totalAttempts)
 
 		// Stateful selection fans out to all top providers in a single batch and
 		// never retries (relaypolicy.Decide returns Stop for Stateful). Failures
@@ -7426,6 +7506,9 @@ func (rpcss *RPCSmartRouterServer) appendHeadersToRelayResult(ctx context.Contex
 			allProvidersList := make([]string, 0)
 			addEarlierAttempt := func(addr string) {
 				if addr == "" || addr == providerAddress {
+					return
+				}
+				if _, nothingSent := notSentTo[addr]; nothingSent {
 					return
 				}
 				if _, ok := seen[addr]; ok {
@@ -7546,8 +7629,18 @@ func (rpcss *RPCSmartRouterServer) appendHeadersToRelayResult(ctx context.Contex
 				Value: "true",
 			})
 
-		// add all providers that received the stateful relay
+		// add all providers that received the stateful relay: a target the router sent nothing to
+		// did not (sentNothingTo, MAG-5134). A write goes out once to each target, in one batch, so
+		// its results alone say which target got nothing.
 		statefulRelayTargets := relayProcessor.GetStatefulRelayTargets()
+		if len(statefulRelayTargets) > 0 {
+			successResults, nodeErrorResults, protocolErrorResults := relayProcessor.GetResultsData()
+			notSentTo, _ := sentNothingTo(nil, successResults, nodeErrorResults, protocolErrorResults)
+			statefulRelayTargets = slices.DeleteFunc(slices.Clone(statefulRelayTargets), func(target string) bool {
+				_, nothingSent := notSentTo[target]
+				return nothingSent
+			})
+		}
 		if len(statefulRelayTargets) > 0 {
 			allProvidersString := fmt.Sprintf("%v", statefulRelayTargets)
 			metadataReply = append(metadataReply,
