@@ -3,6 +3,8 @@ package routersession
 import (
 	"context"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -11,17 +13,21 @@ import (
 	"github.com/jhump/protoreflect/desc"
 	"github.com/jhump/protoreflect/dynamic"
 	"github.com/stretchr/testify/require"
+
+	"github.com/magma-Devs/smart-router/protocol/common"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/reflection"
+	reflectionv1 "google.golang.org/grpc/reflection/grpc_reflection_v1"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/encoding/prototext"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/types/descriptorpb"
-	_ "google.golang.org/protobuf/types/known/anypb" // registers google/protobuf/any.proto, which anyHolder imports
+	"google.golang.org/protobuf/types/known/anypb"
 )
 
 // anyHolder is a request message with a google.protobuf.Any field. A JSON body's Any names its type
@@ -117,4 +123,160 @@ func startFailingReflectionServer(t *testing.T, code codes.Code) *grpc.ClientCon
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
 	return conn
+}
+
+// incompleteReflectionFiles are a payload type in a file that imports another, as a node describes
+// them: routertest.anyholder.v1.Payload has a field of a type from the imported file.
+var incompleteReflectionFiles = sync.OnceValue(func() *protoregistry.Files {
+	files := new(protoregistry.Files)
+	for _, text := range []string{`
+name: "routertest/anyholder_note.proto" package: "routertest.anyholder.v1" syntax: "proto3"
+message_type { name: "Note" field { name: "text" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING } }
+`, `
+name: "routertest/anyholder_payload.proto" package: "routertest.anyholder.v1" syntax: "proto3"
+dependency: "routertest/anyholder_note.proto"
+message_type { name: "Payload" field { name: "note" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".routertest.anyholder.v1.Note" } }
+`} {
+		fdp := &descriptorpb.FileDescriptorProto{}
+		if err := prototext.Unmarshal([]byte(text), fdp); err != nil {
+			panic(err)
+		}
+		fd, err := protodesc.NewFile(fdp, files)
+		if err != nil {
+			panic(err)
+		}
+		if err := files.RegisterFile(fd); err != nil {
+			panic(err)
+		}
+	}
+	return files
+})
+
+// startPayloadReflectionServer starts a node whose reflection describes incompleteReflectionFiles.
+// With incomplete set, it gives the payload's file without the file that file imports, and answers
+// NotFound when asked for that import, as a node whose reflection lacks a dependency does.
+func startPayloadReflectionServer(t *testing.T, incomplete bool) *grpc.ClientConn {
+	t.Helper()
+	var options []grpc.ServerOption
+	if incomplete {
+		options = append(options, grpc.StreamInterceptor(func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, next grpc.StreamHandler) error {
+			if info.FullMethod != reflectionv1.ServerReflection_ServerReflectionInfo_FullMethodName {
+				return next(srv, ss)
+			}
+			return next(srv, &importWithheld{ServerStream: ss, withheld: "routertest/anyholder_note.proto"})
+		}))
+	}
+	lis := bufconn.Listen(1 << 20)
+	srv := grpc.NewServer(options...)
+	reflectionv1.RegisterServerReflectionServer(srv, reflection.NewServerV1(reflection.ServerOptions{
+		Services:           srv,
+		DescriptorResolver: incompleteReflectionFiles(),
+		ExtensionResolver:  new(protoregistry.Types),
+	}))
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(srv.Stop)
+	conn, err := grpc.NewClient("passthrough:///bufnet",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	return conn
+}
+
+// importWithheld is a reflection stream that leaves the withheld file out of every answer, and answers
+// a request for it with NotFound.
+type importWithheld struct {
+	grpc.ServerStream
+	withheld     string
+	askedForFile bool
+}
+
+func (s *importWithheld) RecvMsg(m any) error {
+	if err := s.ServerStream.RecvMsg(m); err != nil {
+		return err
+	}
+	request, isRequest := m.(*reflectionv1.ServerReflectionRequest)
+	s.askedForFile = isRequest && request.GetFileByFilename() == s.withheld
+	return nil
+}
+
+func (s *importWithheld) SendMsg(m any) error {
+	response, isResponse := m.(*reflectionv1.ServerReflectionResponse)
+	if !isResponse {
+		return s.ServerStream.SendMsg(m)
+	}
+	if s.askedForFile {
+		response.MessageResponse = &reflectionv1.ServerReflectionResponse_ErrorResponse{
+			ErrorResponse: &reflectionv1.ErrorResponse{ErrorCode: int32(codes.NotFound), ErrorMessage: "file not found"},
+		}
+		return s.ServerStream.SendMsg(response)
+	}
+	if files := response.GetFileDescriptorResponse(); files != nil {
+		kept := make([][]byte, 0, len(files.GetFileDescriptorProto()))
+		for _, raw := range files.GetFileDescriptorProto() {
+			fdp := &descriptorpb.FileDescriptorProto{}
+			if err := proto.Unmarshal(raw, fdp); err == nil && fdp.GetName() == s.withheld {
+				continue
+			}
+			kept = append(kept, raw)
+		}
+		files.FileDescriptorProto = kept
+	}
+	return s.ServerStream.SendMsg(response)
+}
+
+// The conversion's failure is the node's only when it came from a lookup the node failed (MAG-5676).
+// A node whose reflection gives the payload type's file but not a file it imports has an incomplete
+// reflection, which is that node's gap, not the caller's: grpcreflect reports it as the symbol not
+// found, caused by the missing file. A lookup that failed while the parser found the type elsewhere
+// (a well-known type) did not cause the failure, which is then the request's own. And the node's
+// failed lookup is seen in hybrid mode too, where the descriptor source folds it into its own miss.
+func TestGRPCParseInputMessage_TheFailureIsTheNodesOnlyWhenItsLookupCausedIt(t *testing.T) {
+	g := &GRPCDirectRPCConnection{}
+	payload := []byte(`{"detail":{"@type":"type.googleapis.com/routertest.anyholder.v1.Payload","note":{"text":"x"}}}`)
+	convert := func(t *testing.T, g *GRPCDirectRPCConnection, conn *grpc.ClientConn, body []byte) error {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return g.parseInputMessage(ctx, body, dynamic.NewMessage(anyHolder()), conn)
+	}
+
+	t.Run("control: a node whose reflection is complete converts the body", func(t *testing.T) {
+		require.NoError(t, convert(t, g, startPayloadReflectionServer(t, false), payload))
+	})
+	t.Run("a node whose reflection lacks an import the type's file needs", func(t *testing.T) {
+		err := convert(t, g, startPayloadReflectionServer(t, true), payload)
+		require.ErrorIs(t, err, ErrNoMethodDescriptor)
+		require.NotErrorIs(t, err, ErrGRPCRequestNotValidJSON)
+	})
+	t.Run("a well-known type with a wrong value, while the node's reflection fails", func(t *testing.T) {
+		wrongValue := []byte(`{"detail":{"@type":"type.googleapis.com/google.protobuf.Duration","value":5}}`)
+		err := convert(t, g, startFailingReflectionServer(t, codes.ResourceExhausted), wrongValue)
+		require.ErrorIs(t, err, ErrGRPCRequestNotValidJSON, "the parser read the type locally, so the value is the caller's")
+		require.NotErrorIs(t, err, ErrNoMethodDescriptor)
+	})
+	t.Run("hybrid mode, whose source folds the node's failure into its own miss", func(t *testing.T) {
+		protoset := filepath.Join(t.TempDir(), "anyholder.pb")
+		set := &descriptorpb.FileDescriptorSet{File: []*descriptorpb.FileDescriptorProto{
+			protodesc.ToFileDescriptorProto(anypb.File_google_protobuf_any_proto),
+			protodesc.ToFileDescriptorProto(anyHolder().UnwrapMessage().ParentFile()),
+		}}
+		raw, err := proto.Marshal(set)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(protoset, raw, 0o600))
+		hybrid := &GRPCDirectRPCConnection{nodeUrl: common.NodeUrl{GrpcConfig: common.GrpcConfig{
+			DescriptorSource:  common.GrpcDescriptorSourceHybrid,
+			DescriptorSetPath: protoset,
+		}}}
+		unknown := []byte(`{"detail":{"@type":"type.googleapis.com/routertest.anyholder.v1.Unknown","a":1}}`)
+		err = convert(t, hybrid, startFailingReflectionServer(t, codes.Unavailable), unknown)
+		require.ErrorIs(t, err, ErrNoMethodDescriptor)
+
+		// The node answering that it does not describe the type is still the caller's in hybrid mode:
+		// the source's own miss, which names both halves, is not taken for the node's failure.
+		err = convert(t, hybrid, startSlowReflectionServer(t, 0).conn, unknown)
+		require.ErrorIs(t, err, ErrGRPCRequestNotValidJSON)
+		require.NotErrorIs(t, err, ErrNoMethodDescriptor)
+	})
 }

@@ -18,13 +18,12 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 )
 
-// MAG-5676's done-when, through the router's gRPC listener with nodes that describe the method: a
-// burst of JSON requests that are not JSON the method's message reads, as reads and as writes, is
-// answered INVALID_ARGUMENT with one sentence, reaches no node, leaves every endpoint on and every
-// provider's score as it was at a --bench-after of 3, and never reports a write as possibly
-// submitted. A body that does not parse, is cut short, or puts a { or [ in front of binary bytes is
-// refused before a provider is picked; a value of the wrong type is found by the conversion when
-// the request is sent, and then nothing is sent either.
+// Through the router's gRPC listener with nodes that describe the method (MAG-5676): JSON requests
+// the method's message cannot read, as reads and as writes, are answered INVALID_ARGUMENT with one
+// sentence, reach no node, change no endpoint's health or provider's score, and are never reported
+// as a write that may have been submitted. A body that does not parse, is cut short, or puts a { or
+// [ in front of binary bytes is refused before a provider is picked; a value of the wrong type is
+// found by the conversion when the request is sent, and then nothing is sent either.
 func TestGRPCListener_JSONRequestsTheMethodCannotReadAreRefusedAndLeaveEveryProviderOn(t *testing.T) {
 	const providers, rounds = 3, 3
 	benchAfter(t, 3)

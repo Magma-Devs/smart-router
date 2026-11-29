@@ -2117,13 +2117,14 @@ func (g *GRPCDirectRPCConnection) parseInputMessage(
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return fmt.Errorf("failed to parse JSON input: %w", ctxErr)
 			}
-			// The node failed a lookup the conversion needed, such as the type a google.protobuf.Any in
-			// the body names: its reflection was throttled, unavailable or broken. The parser reports
-			// only that the type is unknown, so without this the request read as the caller's mistake
-			// and was refused, though a node whose reflection answers could serve it (MAG-5676). It is
-			// that node's gap, as a missing method definition is: tried on another provider. Only the
-			// lookup's status is kept, since the node's text can name its address.
-			if failed := lookups.failed; failed != nil {
+			// The conversion failed for want of a lookup the node failed, such as the type a
+			// google.protobuf.Any in the body names: its reflection was throttled, unavailable, broken
+			// or incomplete. The parser reports only that the type is unknown, so without this the
+			// request read as the caller's mistake and was refused, though a node whose reflection
+			// answers could serve it (MAG-5676). It is that node's gap, as a missing method definition
+			// is: tried on another provider. Only the lookup's status is kept, since the node's text
+			// can name its address.
+			if failed := lookups.failedLookupBehind(err); failed != nil {
 				return fmt.Errorf("%w: the node's lookup of a type the request names failed (%s)", ErrNoMethodDescriptor, status.Code(failed))
 			}
 			// The caller's mistake (MAG-5676). The parser's error is kept as text only: a cut-short
@@ -2140,22 +2141,51 @@ func (g *GRPCDirectRPCConnection) parseInputMessage(
 	return nil
 }
 
-// reflectionLookups is the node's reflection as a JSON request's conversion reads it, keeping the
-// first lookup the node failed: a status other than NotFound, such as a throttled, unavailable or
-// broken reflection service, or one the node does not serve. A NotFound answer is the node saying it
-// does not describe the type, and is not kept. The JSON parser resolves each google.protobuf.Any in
-// the body through FindSymbol, and the library reports any failure there only as an unknown type.
+// reflectionLookups is the node's reflection as a JSON request's conversion reads it, keeping each
+// lookup the node failed. The JSON parser resolves each google.protobuf.Any in the body through
+// FindSymbol, and the library reports a failure there only as an unknown type. Every failure is
+// kept except the node's answer that it does not describe the symbol at all (NotFound for the symbol
+// itself): a throttled, unavailable or broken reflection service, one the node does not serve, a
+// reply that does not parse, and a file the node serves without a file it imports.
 type reflectionLookups struct {
 	grpcurl.DescriptorSource
-	failed error
+	failed map[string]error
 }
 
 func (r *reflectionLookups) FindSymbol(fullyQualifiedName string) (desc.Descriptor, error) {
 	descriptor, err := r.DescriptorSource.FindSymbol(fullyQualifiedName)
-	if st, isStatus := status.FromError(err); err != nil && isStatus && st.Code() != codes.NotFound && r.failed == nil {
-		r.failed = err
+	if err != nil && !nodeDoesNotDescribe(err) {
+		if r.failed == nil {
+			r.failed = map[string]error{}
+		}
+		r.failed[fullyQualifiedName] = err
 	}
 	return descriptor, err
+}
+
+// failedLookupBehind returns the failed lookup the conversion's error came from, or nil: the parser
+// reported the looked-up type as unknown, or passed the lookup's own error on. A lookup that failed
+// while the parser found the type elsewhere (a well-known type) did not cause the failure, which is
+// then the request's.
+func (r *reflectionLookups) failedLookupBehind(conversionErr error) error {
+	for name, lookupErr := range r.failed {
+		if errors.Is(conversionErr, lookupErr) || strings.Contains(conversionErr.Error(), fmt.Sprintf("unknown message type %q", name)) ||
+			strings.Contains(conversionErr.Error(), lookupErr.Error()) {
+			return lookupErr
+		}
+	}
+	return nil
+}
+
+// nodeDoesNotDescribe reports whether err is the node's reflection answering that it does not describe
+// the symbol: NotFound for the symbol itself. grpcreflect reports a file the symbol's file imports and
+// the node could not give as the same error type with that file as its cause, which is the node's
+// reflection being incomplete, not an answer about the symbol.
+func nodeDoesNotDescribe(err error) bool {
+	if st, isStatus := status.FromError(err); isStatus {
+		return st.Code() == codes.NotFound
+	}
+	return grpcreflect.IsElementNotFoundError(err) && !strings.Contains(err.Error(), "caused by:")
 }
 
 // isJSONRequest reports whether a gRPC request body is JSON rather than binary

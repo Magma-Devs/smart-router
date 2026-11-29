@@ -34,9 +34,8 @@ func classifyDirectRPCError(err error, chainFamily common.ChainFamily, transport
 		return common.RouterErrorNodeUnimplemented, common.NewRouterErrorWrapping(common.RouterErrorNodeUnimplemented, err)
 	}
 	// A JSON gRPC request that is not JSON the method's message reads was never sent either, and
-	// every node refuses it the same way (MAG-5676). USER_INVALID_PARAMS is the caller's mistake: not
-	// retried, and not the endpoint's fault. Unrecognised, a cut-short body read as a dropped
-	// connection and anything else as an unknown error, and either marked the endpoint unhealthy.
+	// every node that describes the method refuses it the same way (MAG-5676). USER_INVALID_PARAMS is
+	// the caller's mistake: not retried, and not the endpoint's fault.
 	if errors.Is(err, routersession.ErrGRPCRequestNotValidJSON) {
 		return common.RouterErrorUserInvalidParams, common.NewRouterErrorWrapping(common.RouterErrorUserInvalidParams, err)
 	}
