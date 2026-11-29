@@ -166,11 +166,13 @@ func (v *validator) checkInterface(item, rule, apiInterface string) {
 }
 
 func (v *validator) shape(shape *spectypes.ErrorShape) {
-	if shape.Disabled {
-		return
-	}
+	// A disabled shape removes the inherited shape with its id, so it needs one as much as any
+	// shape does (the schema requires it too).
 	if shape.ID == "" {
 		v.add("", "2.4/id", ReasonRuleViolation, "a shape without an id")
+	}
+	if shape.Disabled {
+		return
 	}
 	v.checkInterface(shape.ID, "4.1/shape_interface", shape.Interface)
 	pointers := []string{shape.Code, shape.Space, shape.Message}

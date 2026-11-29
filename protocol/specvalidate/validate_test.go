@@ -97,6 +97,25 @@ func TestSectionReportsEachRule(t *testing.T) {
 		{"a shape pointer that isn't one", `{"schema_version":1,"shapes":[{"id":"x.s","interface":"rest","code":"code"}]}`, "4.1/shape_pointer", nil},
 		{"two rows with one id", `{"schema_version":1,"rows":[{"id":"x.a","interface":"rest","code":1,"error":"CHAIN_SOLANA_A","class":"C2"},{"id":"x.a","interface":"rest","code":2,"error":"CHAIN_SOLANA_B","class":"C2"}]}`, "2.2/id", nil},
 		{"a disabled row with more than its id", `{"schema_version":1,"rows":[{"id":"x.a","disabled":true,"code":1}]}`, "2.2/disabled", nil},
+		{"two shapes with one id", `{"schema_version":1,"shapes":[{"id":"x.s","interface":"rest","code":"/code"},{"id":"x.s","interface":"rest","code":"/c"}]}`, "2.4/id", nil},
+		{"a shape without an id", `{"schema_version":1,"shapes":[{"interface":"rest","code":"/code"}]}`, "2.4/id", nil},
+		{"a disabled shape without an id", `{"schema_version":1,"shapes":[{"disabled":true}]}`, "2.4/id", nil},
+		{"a value that is not an interface", `{"schema_version":1,"rows":[{"id":"x.a","interface":"soap","code":1,"error":"CHAIN_SOLANA_A","class":"C2"}]}`, "2.2/interface", nil},
+		{"a row without an interface", `{"schema_version":1,"rows":[{"id":"x.a","code":1,"error":"CHAIN_SOLANA_A","class":"C2"}]}`, "2.2/interface", nil},
+		{"an id that isn't <family>.<snake_case>", `{"schema_version":1,"rows":[{"id":"Solana-A","interface":"jsonrpc","code":1,"error":"CHAIN_SOLANA_A","class":"C2"}]}`, "2.2/id", nil},
+		{"a scope that isn't read, write or both", `{"schema_version":1,"rows":[{"id":"x.a","interface":"jsonrpc","scope":"always","code":1,"error":"CHAIN_SOLANA_A","class":"C2"}]}`, "2.2/scope", nil},
+		{"contains and regex together", `{"schema_version":1,"rows":[{"id":"x.a","interface":"jsonrpc","contains":"a","regex":"b","error":"CHAIN_SOLANA_A","class":"C2"}]}`, "2.2/regex", nil},
+		{"a field that isn't text or detail", `{"schema_version":1,"rows":[{"id":"x.a","interface":"jsonrpc","field":"body","contains":"a","error":"CHAIN_SOLANA_A","class":"C2"}]}`, "2.2/field", nil},
+		{"field without contains or regex", `{"schema_version":1,"rows":[{"id":"x.a","interface":"jsonrpc","field":"detail","code":1,"error":"CHAIN_SOLANA_A","class":"C2"}]}`, "2.2/field", nil},
+		{"a status that is neither a number nor a name", `{"schema_version":1,"rows":[{"id":"x.a","interface":"rest","status":true,"code":1,"error":"CHAIN_SOLANA_A","class":"C2"}]}`, "2.2/status", nil},
+		{"a gRPC status name that isn't one", `{"schema_version":1,"rows":[{"id":"x.a","interface":"grpc","status":"MOSTLY_FINE","code":1,"error":"CHAIN_SOLANA_A","class":"C2"}]}`, "4.3/status", nil},
+		{"a gRPC status name on a rest row", `{"schema_version":1,"rows":[{"id":"x.a","interface":"rest","status":"NOT_FOUND","contains":"a","error":"CHAIN_SOLANA_A","class":"C2"}]}`, "4.3/status", nil},
+		{"a reason without a class", `{"schema_version":1,"rows":[{"id":"x.a","interface":"jsonrpc","code":1,"error":"CHAIN_STATE_PRUNED","reason":"pruned"}]}`, "4.1/reason", nil},
+		{"an answer row matching by contains", `{"schema_version":1,"rows":[{"id":"x.a","interface":"rest","methods":["GET /a"],"answer":true,"at":"/a","code":0,"contains":"a","write":"took_it"}]}`, "4.1/answer", nil},
+		{"an answer row's code without at", `{"schema_version":1,"rows":[{"id":"x.a","interface":"rest","methods":["GET /a"],"answer":true,"code":0,"write":"took_it"}]}`, "4.1/answer", nil},
+		{"an answer row's at that isn't a pointer", `{"schema_version":1,"rows":[{"id":"x.a","interface":"rest","methods":["GET /a"],"answer":true,"at":"a","code":0,"write":"took_it"}]}`, "4.1/answer", nil},
+		{"an answer row's at without code or present", `{"schema_version":1,"rows":[{"id":"x.a","interface":"rest","methods":["GET /a"],"answer":true,"at":"/a","write":"took_it"}]}`, "4.1/answer", nil},
+		{"an error row without a verdict", `{"schema_version":1,"rows":[{"id":"x.a","interface":"jsonrpc","code":1}]}`, "2.2/error", nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -179,6 +198,42 @@ func TestTheSchemaNamesEveryFieldTheRouterDecodes(t *testing.T) {
 	}
 	require.Equal(t, jsonFields(reflect.TypeOf(spectypes.ErrorShape{})), keys(shapeProperties))
 	require.Equal(t, jsonFields(reflect.TypeOf(spectypes.ShapeWhen{})), keys(schema.Defs["shape"].Properties["when"].Properties))
+}
+
+// The schema's enums and row id pattern are the validator's own vocabulary, so a class, reason,
+// write verdict, scope, field or interface added to one cannot be missing from the other.
+func TestTheSchemaEnumsAreTheValidatorsVocabulary(t *testing.T) {
+	var schema struct {
+		Defs struct {
+			Interface struct {
+				Enum []string `json:"enum"`
+			} `json:"interface"`
+			Row struct {
+				Properties map[string]struct {
+					Enum    []string `json:"enum"`
+					Pattern string   `json:"pattern"`
+				} `json:"properties"`
+			} `json:"row"`
+		} `json:"$defs"`
+	}
+	require.NoError(t, json.Unmarshal(Schema, &schema))
+	copyOf := func(values []string) []string { return sorted(append([]string(nil), values...)) }
+	var interfaces, classNames, reasons []string
+	for apiInterface := range apiInterfaces {
+		interfaces = append(interfaces, apiInterface)
+	}
+	for class, classReasons := range classes {
+		classNames = append(classNames, class)
+		reasons = append(reasons, classReasons...)
+	}
+	row := schema.Defs.Row.Properties
+	require.Equal(t, sorted(interfaces), copyOf(schema.Defs.Interface.Enum))
+	require.Equal(t, sorted(classNames), copyOf(row["class"].Enum))
+	require.Equal(t, sorted(reasons), copyOf(row["reason"].Enum))
+	require.Equal(t, copyOf(writeVerdicts), copyOf(row["write"].Enum))
+	require.Equal(t, copyOf(scopes), copyOf(row["scope"].Enum))
+	require.Equal(t, copyOf(fields), copyOf(row["field"].Enum))
+	require.Equal(t, rowIDPattern.String(), row["id"].Pattern)
 }
 
 // The lists the validator enforces are the router's own.
