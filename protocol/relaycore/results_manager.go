@@ -364,15 +364,20 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 				common.LogCodedError(description, err, routerError, chainID, chainErrorCode, chainErrorMessage, attributes...)
 			}
 		}
+		// The payloads are built only for a line that is written: a node's answer is a debug line.
+		var payload, requestPayload string
+		if nodeClassified.EndpointAtFault() || utils.IsDebugEnabled() {
+			payload, requestPayload = parser.CapStringLen(string(response.RelayResult.Reply.Data)), parser.CapStringLen(reqPayload)
+		}
 		logNodeError("received node error reply from provider", err, nodeClassified, rp.chainID, errorCode, err.Error(),
 			utils.LogAttr("GUID", rp.guid),
 			utils.LogAttr("provider", response.RelayResult.ProviderInfo),
 			utils.LogAttr("statusCode", response.RelayResult.StatusCode),
 			utils.LogAttr("api", protocolMessage.GetApi().Name),
 			utils.LogAttr("requestUrl", requestUrl),
-			utils.LogAttr("payload", parser.CapStringLen(string(response.RelayResult.Reply.Data))),
+			utils.LogAttr("payload", payload),
 			utils.LogAttr("headers", common.RedactMetadata(response.RelayResult.Reply.Metadata)),
-			utils.LogAttr("requestPayload", parser.CapStringLen(reqPayload)),
+			utils.LogAttr("requestPayload", requestPayload),
 			utils.LogAttr("requestHeaders", reqHeaders),
 		)
 		rp.nodeResponseErrors.AddError(RelayError{Err: err, ProviderInfo: response.RelayResult.ProviderInfo, Response: response, RouterError: nodeClassified, JSONRPCErrorCode: jsonRPCErrorCode, GRPCStatus: grpcStatus})

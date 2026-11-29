@@ -2,21 +2,37 @@ package routersession
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/fullstorydev/grpcurl"
 	"github.com/jhump/protoreflect/desc"
 	"github.com/jhump/protoreflect/grpcreflect"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/utils"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
+
+// errNotDescribed marks an answer that the node's descriptor source does not describe a service or
+// a method: the symbol is not there, it is not a service, the service lacks the method, the node
+// does not serve reflection at all, or the node's service list leaves the service out (where the
+// list decides, and once that list read's one lookup of such a service has been made). It is what
+// the resolver remembers; any other failure of a lookup (a timeout, an unreachable node, a closed
+// connection) is not.
+var errNotDescribed = errors.New("not described by the node")
+
+// errDescriptorBorrowFailed is a lookup that could not borrow a connection of the router's own: it
+// says nothing about the node, so it is neither remembered nor held off.
+var errDescriptorBorrowFailed = errors.New("gRPC get connection failed")
 
 // descriptorResolution is a single in-flight service-descriptor lookup, shared by
 // every relay that asks for the same service while it runs.
@@ -77,6 +93,41 @@ type GRPCDescriptorResolver struct {
 
 	// now is the clock failed is kept on; nil is time.Now. Tests substitute it.
 	now func() time.Time
+
+	// What the node does not describe, remembered for one reflection-timeout. The in-flight dedup
+	// above shares a lookup's answer with everyone who asks while it runs; this shares a "not
+	// described" answer for one more lookup budget after it, so repeated requests for a method the
+	// node lacks cost it one lookup per reflection-timeout, not one per request. It is never
+	// longer: a service the node starts describing is found within about one reflection-timeout.
+	// memoryMu guards every field below.
+	memoryMu sync.Mutex
+	// undescribed is when the node last said it does not describe a service, keyed by
+	// undescribedKey. Its names come from requests, so rememberNotDescribed bounds how many it holds
+	// and how long each key may be.
+	undescribed map[string]time.Time
+	// described is when a service's descriptor was last read. A method it lacks is not described:
+	// cacheServiceMethods stores every method of the service at that moment.
+	described map[string]time.Time
+	// listed is the node's own service list, read at listedAt (listKnown is false when the read
+	// failed), used where the node's reflection is its whole descriptor source (listDecides). A
+	// service the node does not list is not described, so names it has never heard of cost no
+	// lookup of their own. Each read of the list, by a lookup or by the warm-up sweep, lets one
+	// lookup of a service the list leaves out ask the node for it all the same (listAsked records
+	// that it has been made), so a service the node serves and describes but leaves out of its list
+	// is still found. Between them, the names a list leaves out cost the node at most one list read
+	// and one symbol lookup per reflection-timeout; any other such name asked for before the next
+	// read is answered without asking the node. listing is closed when the running list read ends,
+	// and nil when none runs.
+	listed    map[string]struct{}
+	listedAt  time.Time
+	listKnown bool
+	listAsked bool
+	listing   chan struct{}
+	// prunedAt is when lapsed entries were last dropped.
+	prunedAt time.Time
+
+	listDecidesOnce  sync.Once
+	listDecidesValue bool
 }
 
 // lookupFailure is a failed lookup and the time the service may be looked up again.
@@ -96,13 +147,15 @@ func NewGRPCDescriptorResolver(
 	borrow func(ctx context.Context) (*grpc.ClientConn, func(), error),
 ) *GRPCDescriptorResolver {
 	return &GRPCDescriptorResolver{
-		grpcConfig: grpcConfig,
-		url:        url,
-		lifetime:   lifetime,
-		borrow:     borrow,
-		cache:      cache,
-		inflight:   map[string]*descriptorResolution{},
-		failed:     map[string]lookupFailure{},
+		grpcConfig:  grpcConfig,
+		url:         url,
+		lifetime:    lifetime,
+		borrow:      borrow,
+		cache:       cache,
+		inflight:    map[string]*descriptorResolution{},
+		undescribed: map[string]time.Time{},
+		described:   map[string]time.Time{},
+		failed:      map[string]lookupFailure{},
 	}
 }
 
@@ -124,7 +177,8 @@ func (r *GRPCDescriptorResolver) ChainMethod(service, method string) (*desc.Meth
 
 // MethodDescriptor retrieves the method descriptor from cache, or waits on a
 // lookup against the node's configured descriptor source (reflection, file, or
-// hybrid).
+// hybrid). What the node said it does not describe is answered from memory for
+// one reflection-timeout, without asking the node again (answerFromMemory).
 //
 // The WAIT is bounded by the caller's ctx. The LOOKUP is not (MAG-2860): it runs
 // on its own budget and caches what it finds even if this caller has already given
@@ -139,6 +193,21 @@ func (r *GRPCDescriptorResolver) MethodDescriptor(
 	// Check cache first
 	if methodDesc, found, _ := r.cache.Load(fullMethodName); found {
 		return methodDesc, nil
+	}
+
+	// What the node said it does not describe is answered without asking it again. The caller's
+	// own context still wins over that answer, for the reason given below: a relay the router has
+	// ended must keep its cancellation, and the send path adds ErrNoMethodDescriptor only to a
+	// live relay's error, so without the sentinel the answer would be scored as the endpoint's.
+	if methodDesc, answered, err := r.answerFromMemory(service, methodName); answered {
+		if err == nil {
+			return methodDesc, nil
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, fmt.Errorf("gRPC descriptor not looked up, the relay had ended: %w", ctxErr)
+		}
+		// Another provider of the chain may describe it (MAG-5134).
+		return r.fromChain(service, methodName, err)
 	}
 
 	// A service whose lookup failed lately is not looked up again yet: the method comes from
@@ -172,7 +241,14 @@ func (r *GRPCDescriptorResolver) MethodDescriptor(
 	if finished && resolution.err == nil {
 		methodDescriptor := resolution.svc.FindMethodByName(methodName)
 		if methodDescriptor == nil {
-			return r.fromChain(service, methodName, fmt.Errorf("method %s not found in service %s", methodName, service))
+			// The caller's own context wins over this answer too, as it does over a remembered one
+			// (above) and over a lookup's error (below).
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, fmt.Errorf("gRPC method definition not used, the relay had ended: %w", ctxErr)
+			}
+			return r.fromChain(service, methodName, utils.FormatError("method not found in service", errNotDescribed,
+				utils.LogAttr("service", service),
+				utils.LogAttr("method", methodName)))
 		}
 		return methodDescriptor, nil
 	}
@@ -207,10 +283,14 @@ func (r *GRPCDescriptorResolver) MethodDescriptor(
 		// The lookup itself is NOT abandoned here — it runs on its own budget and
 		// caches what it finds, so the next caller on this endpoint is not cold. That
 		// is what stops one slow endpoint being permanently unusable (MAG-2860).
-		return nil, utils.FormatWarning("gRPC descriptor lookup outlived the relay, continuing in background", ctxErr,
+		//
+		// The log line names the node; the error does not, since a relay's error can
+		// reach its caller.
+		utils.FormatWarning("gRPC descriptor lookup outlived the relay, continuing in background", ctxErr,
 			utils.LogAttr("service", service),
 			utils.LogAttr("method", methodName),
 			utils.LogAttr("url", r.url))
+		return nil, fmt.Errorf("gRPC descriptor lookup outlived the relay, continuing in background: %w", ctxErr)
 	}
 
 	// Unreachable unless the lookup finished: the select above only returns on one
@@ -247,9 +327,9 @@ func (r *GRPCDescriptorResolver) recentFailure(service string) error {
 // noteLookupOutcome records how a lookup of service ended. A success clears an earlier failure.
 // A failure holds the service off for reflectionSnapshotRetry, the spacing the reflection
 // snapshot keeps after a failure, or for the wait the node named when it limited the lookup,
-// whichever is longer (MAG-5134). A lookup the connection's closing ended is not the node's
-// doing and is not held. The record starts over once it holds reflectionLookupMisses services,
-// as the snapshot's does: a client can name any service.
+// whichever is longer (MAG-5134). A lookup the connection's closing ended, or that could not
+// borrow a connection, is not the node's doing and is not held. The record starts over once it
+// holds reflectionLookupMisses services, as the snapshot's does: a client can name any service.
 func (r *GRPCDescriptorResolver) noteLookupOutcome(service string, err error) {
 	r.resolveMu.Lock()
 	defer r.resolveMu.Unlock()
@@ -257,7 +337,13 @@ func (r *GRPCDescriptorResolver) noteLookupOutcome(service string, err error) {
 		delete(r.failed, service)
 		return
 	}
-	if errors.Is(err, ErrGRPCConnectionClosed) || r.lifetime.Err() != nil {
+	// The node saying it lacks the service is not a failure: the memory of what it does not describe
+	// answers for it (rememberNotDescribed).
+	if nodeSaysNotDescribed(err) {
+		delete(r.failed, service)
+		return
+	}
+	if errors.Is(err, ErrGRPCConnectionClosed) || errors.Is(err, errDescriptorBorrowFailed) || r.lifetime.Err() != nil {
 		return
 	}
 	wait := reflectionSnapshotRetry
@@ -331,6 +417,12 @@ func (r *GRPCDescriptorResolver) publishServiceResolution(
 	err error,
 ) {
 	resolution.svc, resolution.err = serviceDescriptor, err
+	// Only the node's own answer that it lacks the service is remembered here. A node that serves no
+	// reflection is held off as a failed lookup (noteLookupOutcome), and its methods may come from
+	// another provider of the chain, since it can still serve them.
+	if nodeSaysNotDescribed(err) {
+		r.rememberNotDescribed(service)
+	}
 
 	// Drop the entry BEFORE publishing, so a caller that arrives after the lookup
 	// does not join a finished one. Once a failure has been held off
@@ -404,9 +496,12 @@ func (r *GRPCDescriptorResolver) lookupService(service string) (*desc.ServiceDes
 		if errors.Is(err, ErrGRPCConnectionClosed) {
 			return nil, err
 		}
-		return nil, utils.FormatError("gRPC get connection failed for descriptor lookup", err,
+		// The log line names the node; the error does not, since a relay's error can reach
+		// its caller.
+		utils.FormatError("gRPC get connection failed for descriptor lookup", err,
 			utils.LogAttr("service", service),
 			utils.LogAttr("url", r.url))
+		return nil, fmt.Errorf("%w for descriptor lookup of %s: %w", errDescriptorBorrowFailed, service, err)
 	}
 	defer release()
 
@@ -421,6 +516,18 @@ func (r *GRPCDescriptorResolver) lookupService(service string) (*desc.ServiceDes
 	descriptorSource, err := rpcInterfaceMessages.DescriptorSourceForGrpcConfig(r.grpcConfig, rpcInterfaceMessages.DescriptorSourceFromServer(cl))
 	if err != nil {
 		return nil, err
+	}
+
+	// Where the node's reflection is its whole descriptor source (listDecides), the node's own
+	// service list says whether it describes the service. The list is read on this same reflection
+	// stream, so a cold lookup still opens one stream, and reused for one reflection-timeout. The
+	// first lookup of a service the list leaves out after each read still asks the node for it
+	// (claimUnlistedLookup), so a service the node describes but leaves out of its list is found;
+	// any other such lookup before the next read is answered without asking the node.
+	if r.listDecides() {
+		if listed, known := r.nodeListsService(ctx, cl, service); known && !listed && !r.claimUnlistedLookup() {
+			return nil, fmt.Errorf("%w: service %s is not in the node's service list", errNotDescribed, service)
+		}
 	}
 
 	serviceDescriptor, err := resolveServiceFrom(descriptorSource, service)
@@ -444,6 +551,12 @@ func (r *GRPCDescriptorResolver) cacheServiceMethods(serviceDescriptor *desc.Ser
 		r.cache.Store(service+"."+method.GetName(), method)
 	}
 	r.chain.Load().AddService(serviceDescriptor)
+
+	// After the methods, so a reader that sees the service as read finds every method it has.
+	r.memoryMu.Lock()
+	defer r.memoryMu.Unlock()
+	r.described[service] = time.Now()
+	delete(r.undescribed, undescribedKey(service))
 }
 
 // reflectionTrailers is the client connection a reflection session runs on. It keeps the trailer
@@ -486,4 +599,282 @@ func rateLimitedLookup(err error, trailer metadata.MD) error {
 		return common.RateLimited(err, wait)
 	}
 	return err
+}
+
+// memoryFor is how long the resolver remembers what the node does not describe: one
+// reflection-timeout, the budget of the lookup that found it out.
+func (r *GRPCDescriptorResolver) memoryFor() time.Duration {
+	return r.grpcConfig.GetReflectionTimeout()
+}
+
+// answerFromMemory answers a method whose cache check missed from what the resolver remembers.
+// answered is false when memory has no answer, and the caller asks the node. Otherwise err is the
+// node's "not described", or nil with the method's descriptor: a lookup that ended after the
+// caller's cache check stored it. cacheServiceMethods stores a service's methods before it marks
+// the service read, so once memory has been read the cache is definitive, and a method of a
+// service just read is not refused as one the service lacks.
+func (r *GRPCDescriptorResolver) answerFromMemory(service, methodName string) (methodDesc *desc.MethodDescriptor, answered bool, err error) {
+	notDescribed := r.rememberedNotDescribed(service, methodName)
+	if notDescribed == nil {
+		return nil, false, nil
+	}
+	if methodDesc, found, _ := r.cache.Load(service + "." + methodName); found {
+		return methodDesc, true, nil
+	}
+	return nil, true, notDescribed
+}
+
+// rememberedNotDescribed answers, from memory, a method the node does not describe: a service it
+// said it does not describe, a method missing from a service read within the memory, or a service
+// missing from its service list read within the memory, once that read's one lookup of a service
+// the list leaves out has been made. nil when memory has no answer, and the caller asks the node.
+func (r *GRPCDescriptorResolver) rememberedNotDescribed(service, methodName string) error {
+	key, now, memory, listDecides := undescribedKey(service), time.Now(), r.memoryFor(), r.listDecides()
+	r.memoryMu.Lock()
+	defer r.memoryMu.Unlock()
+	r.pruneLocked(now, memory)
+
+	if at, found := r.undescribed[key]; found && now.Sub(at) < memory {
+		return fmt.Errorf("%w: service %s", errNotDescribed, service)
+	}
+	if at, found := r.described[service]; found && now.Sub(at) < memory {
+		return fmt.Errorf("%w: method %s of service %s", errNotDescribed, methodName, service)
+	}
+	if listDecides && r.listKnown && r.listAsked && now.Sub(r.listedAt) < memory {
+		if _, listed := r.listed[service]; !listed {
+			return fmt.Errorf("%w: service %s is not in the node's service list", errNotDescribed, service)
+		}
+	}
+	return nil
+}
+
+// undescribedLimit bounds how many service names the resolver remembers as undescribed. The record
+// starts over once it is full, as the reflection snapshot's record of missed names does: a name it
+// dropped is asked of the node again.
+const undescribedLimit = 1024
+
+// undescribedNameLimit is the longest service name the resolver keeps as it is, far longer than any
+// service's fully-qualified name. A longer name is kept as a digest of it (undescribedKey).
+const undescribedNameLimit = 512
+
+// undescribedKey is service's key in the record: the name itself, or, for a name longer than
+// undescribedNameLimit, a fixed-size digest of it. So a long name is remembered too, but the record
+// never holds more than undescribedNameLimit bytes of one. The digest starts with a NUL byte, which
+// no service name has, so it cannot be another name's key.
+func undescribedKey(service string) string {
+	if len(service) <= undescribedNameLimit {
+		return service
+	}
+	digest := sha256.Sum256([]byte(service))
+	return "\x00" + string(digest[:])
+}
+
+// rememberNotDescribed records that the node does not describe service. The names come from
+// requests, so the record is bounded in size as well as in time (pruneLocked): at most
+// undescribedLimit keys of at most undescribedNameLimit bytes each, held as copies, since a name cut
+// from a request's method path would keep the whole path alive.
+func (r *GRPCDescriptorResolver) rememberNotDescribed(service string) {
+	key := undescribedKey(service)
+	now, memory := time.Now(), r.memoryFor()
+	r.memoryMu.Lock()
+	defer r.memoryMu.Unlock()
+	r.pruneLocked(now, memory)
+	if _, found := r.undescribed[key]; !found && len(r.undescribed) >= undescribedLimit {
+		r.undescribed = make(map[string]time.Time)
+	}
+	r.undescribed[strings.Clone(key)] = now
+}
+
+// pruneLocked drops what has lapsed, at most once per memory span. An entry older than the memory is
+// never used, and it is dropped by the first read or write of the memory after a span has passed,
+// so the memory holds the names asked for within about two spans, whether or not new names keep
+// arriving. How many names a span can hold is bounded by rememberNotDescribed. memoryMu is held.
+func (r *GRPCDescriptorResolver) pruneLocked(now time.Time, memory time.Duration) {
+	if now.Sub(r.prunedAt) < memory {
+		return
+	}
+	for name, at := range r.undescribed {
+		if now.Sub(at) >= memory {
+			delete(r.undescribed, name)
+		}
+	}
+	for name, at := range r.described {
+		if now.Sub(at) >= memory {
+			delete(r.described, name)
+		}
+	}
+	r.prunedAt = now
+}
+
+// claimUnlistedLookup claims the one lookup of a service the node's list leaves out that the list
+// read held allows, and reports whether this caller has it.
+func (r *GRPCDescriptorResolver) claimUnlistedLookup() bool {
+	r.memoryMu.Lock()
+	defer r.memoryMu.Unlock()
+	if r.listAsked {
+		return false
+	}
+	r.listAsked = true
+	return true
+}
+
+// listDecides reports whether the node's service list decides which services are looked up: the
+// node's config resolves its descriptor source to its reflection alone. That is "reflection" mode,
+// and "hybrid" mode with no descriptor set or one that cannot be read, which falls back to
+// reflection. With a descriptor set, the set can describe a service the node's reflection leaves
+// out of its list, which is what "hybrid" is for, and the list read here is the node's own
+// (ListServices on its reflection), never the merged one; "file" mode never asks the node.
+func (r *GRPCDescriptorResolver) listDecides() bool {
+	r.listDecidesOnce.Do(func() {
+		source, err := rpcInterfaceMessages.DescriptorSourceForGrpcConfig(r.grpcConfig, reflectionAlone{})
+		r.listDecidesValue = err == nil && source == grpcurl.DescriptorSource(reflectionAlone{})
+	})
+	return r.listDecidesValue
+}
+
+// reflectionAlone stands in for the node's reflection when listDecides asks what the node's config
+// resolves to: it resolves to the node's reflection alone exactly when it hands this value back.
+type reflectionAlone struct{}
+
+func (reflectionAlone) ListServices() ([]string, error) { return nil, errNotDescribed }
+
+func (reflectionAlone) FindSymbol(string) (desc.Descriptor, error) { return nil, errNotDescribed }
+
+func (reflectionAlone) AllExtensionsForType(string) ([]*desc.FieldDescriptor, error) {
+	return nil, errNotDescribed
+}
+
+// noteServiceList records the node's service list, read by a lookup or by the warm-up sweep. A
+// listed service is no longer remembered as undescribed.
+func (r *GRPCDescriptorResolver) noteServiceList(services []string) {
+	listed := make(map[string]struct{}, len(services))
+	for _, service := range services {
+		listed[service] = struct{}{}
+	}
+
+	r.memoryMu.Lock()
+	defer r.memoryMu.Unlock()
+	r.listed, r.listedAt, r.listKnown, r.listAsked = listed, time.Now(), true, false
+	for service := range listed {
+		delete(r.undescribed, undescribedKey(service))
+	}
+}
+
+// nodeListsService reports whether the node's service list holds service, reading the list on cl
+// when the one held is older than the memory. One read runs at a time; a lookup that arrives while
+// it runs waits for it rather than opening its own. known is false when the list could not be read,
+// and a failed read is not retried within the memory either: the lookup then asks for the symbol
+// itself, as it did before the list was used.
+func (r *GRPCDescriptorResolver) nodeListsService(ctx context.Context, cl *grpcreflect.Client, service string) (listed, known bool) {
+	for {
+		memory := r.memoryFor()
+		r.memoryMu.Lock()
+		if !r.listedAt.IsZero() && time.Since(r.listedAt) < memory {
+			_, listed = r.listed[service]
+			known = r.listKnown
+			r.memoryMu.Unlock()
+			return listed, known
+		}
+		if running := r.listing; running != nil {
+			r.memoryMu.Unlock()
+			select {
+			case <-running:
+				continue
+			case <-ctx.Done():
+				return false, false
+			}
+		}
+		running := make(chan struct{})
+		r.listing = running
+		r.memoryMu.Unlock()
+
+		services, err := cl.ListServices()
+
+		if err == nil {
+			r.noteServiceList(services)
+		}
+		r.memoryMu.Lock()
+		if err != nil {
+			r.listed, r.listedAt, r.listKnown = nil, time.Now(), false
+		}
+		r.listing = nil
+		r.memoryMu.Unlock()
+		close(running)
+
+		if err != nil {
+			utils.FormatDebug("gRPC service list not read, looking the symbol up instead",
+				utils.LogAttr("error", err.Error()),
+				utils.LogAttr("url", r.url))
+			return false, false
+		}
+	}
+}
+
+// nodeSaysNotDescribed reports whether a lookup's error is the node answering that it does not
+// describe the symbol (definitelyNotDescribed), and not a node that serves no reflection at all. The
+// first is the node's answer about the symbol; the second says nothing about it, and the node may
+// still serve the method (MAG-5134).
+func nodeSaysNotDescribed(err error) bool {
+	return definitelyNotDescribed(err) && !servesNoReflection(err)
+}
+
+// servesNoReflection reports whether err is a node that does not serve reflection: grpcurl's
+// ErrReflectionNotSupported, or an Unimplemented status anywhere in the chain.
+func servesNoReflection(err error) bool {
+	if errors.Is(err, grpcurl.ErrReflectionNotSupported) {
+		return true
+	}
+	pending := []error{err}
+	for len(pending) > 0 {
+		e := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		if withStatus, ok := e.(interface{ GRPCStatus() *status.Status }); ok && withStatus.GRPCStatus().Code() == codes.Unimplemented {
+			return true
+		}
+		switch wrapped := e.(type) {
+		case interface{ Unwrap() []error }:
+			pending = append(pending, wrapped.Unwrap()...)
+		case interface{ Unwrap() error }:
+			if next := wrapped.Unwrap(); next != nil {
+				pending = append(pending, next)
+			}
+		}
+	}
+	return false
+}
+
+// definitelyNotDescribed reports whether a lookup's error is the node's descriptor source saying it
+// does not describe the symbol: errNotDescribed, reflection's "not found" (a NotFound status, or
+// grpcreflect's own not-found error), or a node that does not serve reflection (an Unimplemented
+// status: a lookup makes no call but reflection's). A timeout, an unreachable node, a closed
+// connection or a borrow that failed is none of these.
+func definitelyNotDescribed(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, errNotDescribed) || errors.Is(err, grpcurl.ErrReflectionNotSupported) {
+		return true
+	}
+	pending := []error{err}
+	for len(pending) > 0 {
+		e := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		if grpcreflect.IsElementNotFoundError(e) {
+			return true
+		}
+		if withStatus, ok := e.(interface{ GRPCStatus() *status.Status }); ok {
+			if code := withStatus.GRPCStatus().Code(); code == codes.NotFound || code == codes.Unimplemented {
+				return true
+			}
+		}
+		switch wrapped := e.(type) {
+		case interface{ Unwrap() []error }:
+			pending = append(pending, wrapped.Unwrap()...)
+		case interface{ Unwrap() error }:
+			if next := wrapped.Unwrap(); next != nil {
+				pending = append(pending, next)
+			}
+		}
+	}
+	return false
 }

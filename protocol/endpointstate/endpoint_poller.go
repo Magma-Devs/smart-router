@@ -210,7 +210,7 @@ func (ecf *EndpointPoller) FetchLatestBlockNum(ctx context.Context) (blockNum in
 			utils.LogAttr("chainID", ecf.chainID),
 			utils.LogAttr("endpoint", ecf.endpointURL),
 			utils.LogAttr("method", parsing.ApiName),
-			utils.LogAttr("response", parser.CapStringLen(string(responseData))),
+			utils.LogAttr("response", parser.CapForDebugLine(responseData)),
 			utils.LogAttr("error", err),
 		)
 	}
@@ -235,7 +235,7 @@ func (ecf *EndpointPoller) FetchLatestBlockNum(ctx context.Context) (blockNum in
 			utils.LogAttr("chainID", ecf.chainID),
 			utils.LogAttr("endpoint", ecf.endpointURL),
 			utils.LogAttr("method", parsing.ApiName),
-			utils.LogAttr("response", parser.CapStringLen(string(responseData))),
+			utils.LogAttr("response", parser.CapForDebugLine(responseData)),
 		)
 	}
 
@@ -246,7 +246,7 @@ func (ecf *EndpointPoller) FetchLatestBlockNum(ctx context.Context) (blockNum in
 			utils.LogAttr("chainID", ecf.chainID),
 			utils.LogAttr("endpoint", ecf.endpointURL),
 			utils.LogAttr("method", parsing.ApiName),
-			utils.LogAttr("response", parser.CapStringLen(string(responseData))),
+			utils.LogAttr("response", parser.CapForDebugLine(responseData)),
 		)
 	}
 
@@ -364,7 +364,7 @@ func (ecf *EndpointPoller) fetchSingleBlockHash(
 			utils.LogAttr("chainID", ecf.chainID),
 			utils.LogAttr("endpoint", ecf.endpointURL),
 			utils.LogAttr("method", parsing.ApiName),
-			utils.LogAttr("response", parser.CapStringLen(string(responseData))),
+			utils.LogAttr("response", parser.CapForDebugLine(responseData)),
 		)
 	}
 
@@ -384,7 +384,7 @@ func (ecf *EndpointPoller) fetchSingleBlockHash(
 			utils.LogAttr("chainID", ecf.chainID),
 			utils.LogAttr("endpoint", ecf.endpointURL),
 			utils.LogAttr("method", parsing.ApiName),
-			utils.LogAttr("response", parser.CapStringLen(string(responseData))),
+			utils.LogAttr("response", parser.CapForDebugLine(responseData)),
 		)
 	}
 
