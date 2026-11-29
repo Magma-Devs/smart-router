@@ -105,8 +105,12 @@ type ConsumerSessionManager struct {
 	// manager serves exactly one chain + api-interface: a customer who wants transaction
 	// broadcast mirrored to an expensive backup on one chain rarely wants it on all of them.
 	//
-	// The zero value is the safe one. Left unset, a stateful relay reaches primaries only,
-	// which is the behaviour of every release before this field existed.
+	// The zero value is the safe one. Left unset, a stateful relay reaches primaries only while a
+	// primary of its route can take it. A write whose route's primaries are all ejected is broadcast
+	// to every backup and every ejected primary whatever this says (everyPrimaryEjectedWriteBroadcast,
+	// MAG-5232), unless it is under the cost strategy, pinned, sticky or cross-validated
+	// (writeBroadcastsPastEjectedPrimaries), and one whose route no primary serves at all falls back
+	// to one backup.
 	statefulToBackup bool
 
 	// contains a sorted list of blocked addresses, sorted by their cu used this epoch for higher chance of response
@@ -2340,7 +2344,8 @@ func (csm *ConsumerSessionManager) getProvidersForStatefulCalls(ctx context.Cont
 // of rotation. A route needs a primary for that: one that no primary serves at all has nothing
 // ejected, and keeps the fallback chain, which sends the write to one backup. A write whose
 // primaries are only all taken by this request, one of them having failed to connect at selection,
-// keeps the fallback chain too.
+// keeps the fallback chain too. A write's route carries no extension the caller names, unless a
+// read shares its batch (ParseRelay): extensions describe the blocks a request reads.
 func (csm *ConsumerSessionManager) writeBroadcastsPastEjectedPrimaries(ctx context.Context, stateful uint32, selectedProvider, stickiness string, ignored *ignoredProviders, addon string, extensions []string) bool {
 	if stateful != common.CONSISTENCY_SELECT_ALL_PROVIDERS || csm.providerOptimizer.Strategy() == provideroptimizer.StrategyCost {
 		return false
@@ -2380,8 +2385,10 @@ const writeBroadcastLimit = statefulFanoutPerTier
 //
 // The order decides who survives the cap: the backups in rotation first, the ones most likely to
 // answer, ranked by compute units served; then the ejected primaries, in the blocked list's order;
-// then the backups that are out themselves. An ejected primary is lent its disabled endpoint for
-// this one copy (ejectedPrimary). A backup is not: its copy goes to an enabled endpoint, and a
+// then the backups that are out themselves. The backup tier joins this broadcast whether or not
+// --stateful-to-backup is set: that flag widens every write to the backups, this broadcast only the
+// write whose primaries are all gone. An ejected primary is lent its disabled endpoint for this one
+// copy (ejectedPrimary). A backup is not, blocked or not: its copy goes to an enabled endpoint, and a
 // backup whose endpoints are all switched off gets no copy. A provider blocked is marked so that a
 // copy it serves returns it to the pool, as the last chance does. A provider this request already
 // tried is left out.
