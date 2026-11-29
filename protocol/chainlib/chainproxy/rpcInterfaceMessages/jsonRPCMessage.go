@@ -67,11 +67,14 @@ func isZeroErrorCode(code json.RawMessage) bool {
 // would otherwise saturate the log pipeline.
 const maxLoggedBodyBytes = 2048
 
+// truncateForLog is a malformed reply as the warning carries it: its first maxLoggedBodyBytes bytes,
+// redacted before the cut so no part of a secret survives it (utils.CutHeadRedacted). A shorter one
+// is left to the log layer to redact.
 func truncateForLog(data []byte) string {
 	if len(data) <= maxLoggedBodyBytes {
 		return string(data)
 	}
-	return string(data[:maxLoggedBodyBytes]) + "...[truncated]"
+	return utils.CutHeadRedacted(string(data), maxLoggedBodyBytes, "...[truncated]")
 }
 
 // checkJsonrpcEnvelope runs the JSON-RPC envelope shape check shared by both
