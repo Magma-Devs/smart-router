@@ -1590,8 +1590,7 @@ func (g *GRPCDirectRPCConnection) warmDescriptorCache() {
 			utils.LogAttr("url", g.nodeUrl.Url))
 		return
 	}
-	// The node's own list answers, for one reflection-timeout, every service it does not list
-	// (MAG-5760).
+	// The node's own list answers, for one reflection-timeout, every service it does not list.
 	g.resolver.noteServiceList(services)
 
 	descriptorSource, err := rpcInterfaceMessages.DescriptorSourceForGrpcConfig(&g.nodeUrl.GrpcConfig, rpcInterfaceMessages.DescriptorSourceFromServer(cl))

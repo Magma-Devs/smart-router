@@ -17,8 +17,8 @@ import (
 	"google.golang.org/protobuf/types/dynamicpb"
 )
 
-// MAG-5760 end to end, through the router's gRPC listener: repeated JSON requests for a method the
-// node does not describe cost it one reflection lookup, not one per request.
+// End to end, through the router's gRPC listener: repeated JSON requests for a method the node does
+// not describe cost it one reflection lookup, not one per request.
 
 // startReflectionCountingNode is startReflectingNode, counting the reflection streams it serves.
 func startReflectionCountingNode(t *testing.T) (addr string, reflectionStreams *atomic.Int32) {

@@ -431,8 +431,16 @@ type GrpcConfig struct {
 	//
 	// It is also how long the router remembers that the node does not describe a service or a
 	// method, and, in "reflection" mode, how long it uses the node's service list to answer for
-	// the services the node does not list. A service the node starts serving is found within one
-	// reflection-timeout (MAG-5760).
+	// the services the node does not list. A service the node starts describing is found within
+	// one reflection-timeout; in "reflection" mode, once the node lists it.
+	//
+	// In "reflection" mode the node's service list decides which services the router looks up. A
+	// service the node serves but leaves out of its list gets no definition from that node for as
+	// long as the list leaves it out. A JSON request or a subscription for it fails on that node (a
+	// JSON request is then tried on another provider); a binary request needs no definition and is
+	// sent as before. grpc-go's and tonic's reflection list every service they register. For a
+	// node whose list leaves services out, use "hybrid" or "file" with a descriptor-set-path: they
+	// do not read the list.
 	ReflectionTimeout time.Duration `yaml:"reflection-timeout,omitempty" json:"reflection-timeout,omitempty" mapstructure:"reflection-timeout"`
 
 	// AllowInsecure permits grpc:// (non-TLS) connections.

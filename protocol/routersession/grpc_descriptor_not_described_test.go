@@ -12,17 +12,22 @@ import (
 
 	"github.com/fullstorydev/grpcurl"
 	"github.com/jhump/protoreflect/desc"
+	"github.com/jhump/protoreflect/grpcreflect"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/utils"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/health"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/reflection"
+	reflectionv1 "google.golang.org/grpc/reflection/grpc_reflection_v1"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 )
 
-// MAG-5760: what a node's descriptor source says it does not describe is remembered for one
+// What a node's descriptor source says it does not describe is remembered for one
 // reflection-timeout, the way a running lookup's answer is already shared with everyone who asks
 // while it runs. The node's own service list answers for every service it does not list. So
 // repeated JSON requests for a method the node does not describe cost it one reflection lookup,
@@ -217,4 +222,137 @@ func TestDescriptorResolver_ARelayThatHasEndedGetsItsOwnContextNotARememberedAns
 	// A live relay still gets the remembered answer.
 	requireNotDescribed(t, g, undescribedService, "Get")
 	require.Equal(t, streams, s.reflectionStream.Load())
+}
+
+// A lookup can end between a request's cache check and its memory check: it stores the service's
+// methods, then marks the service read. The memory then says the service was read, and the request
+// must find the method in the cache rather than be told the service lacks it. This is the state such
+// a request finds once the lookup has ended.
+func TestDescriptorResolver_AMethodALookupCachedAfterTheCacheCheckIsNotRefused(t *testing.T) {
+	s := startSlowReflectionServer(t, 0)
+	g := newGRPCConnOverServer(t, s)
+	check, err := g.resolver.MethodDescriptor(context.Background(), "grpc.health.v1.Health", "Check")
+	require.NoError(t, err)
+
+	methodDesc, answered, err := g.resolver.answerFromMemory("grpc.health.v1.Health", "Check")
+	require.True(t, answered, "the memory says the service was read")
+	require.NoError(t, err, "a method of the service read is served from the cache")
+	require.Same(t, check, methodDesc)
+
+	_, answered, err = g.resolver.answerFromMemory("grpc.health.v1.Health", "Nope")
+	require.True(t, answered)
+	require.ErrorIs(t, err, errNotDescribed, "a method the service lacks is still not described")
+}
+
+// listOmittingNode serves health and reflection, and its reflection describes both, but the service
+// list its reflection answers leaves health out while omit is set: a node that answers reflection's
+// list for a subset of what it serves. It counts its list reads and the symbol lookups for health.
+type listOmittingNode struct {
+	conn          *grpc.ClientConn
+	omit          atomic.Bool
+	listReads     atomic.Int32
+	healthLookups atomic.Int32
+}
+
+// listLeavingOut is the node's service list: every service it serves, less health while omit is set.
+type listLeavingOut struct {
+	srv  *grpc.Server
+	node *listOmittingNode
+}
+
+func (l listLeavingOut) GetServiceInfo() map[string]grpc.ServiceInfo {
+	services := l.srv.GetServiceInfo()
+	if l.node.omit.Load() {
+		delete(services, "grpc.health.v1.Health")
+	}
+	return services
+}
+
+// reflectionRequestsCounted counts what the node's reflection is asked for.
+type reflectionRequestsCounted struct {
+	grpc.ServerStream
+	node *listOmittingNode
+}
+
+func (s reflectionRequestsCounted) RecvMsg(m any) error {
+	err := s.ServerStream.RecvMsg(m)
+	if request, ok := m.(*reflectionv1.ServerReflectionRequest); ok && err == nil {
+		switch {
+		case request.GetListServices() != "":
+			s.node.listReads.Add(1)
+		case request.GetFileContainingSymbol() == "grpc.health.v1.Health":
+			s.node.healthLookups.Add(1)
+		}
+	}
+	return err
+}
+
+func startListOmittingNode(t *testing.T) *listOmittingNode {
+	t.Helper()
+	node := &listOmittingNode{}
+	node.omit.Store(true)
+
+	lis := bufconn.Listen(1024 * 1024)
+	srv := grpc.NewServer(grpc.StreamInterceptor(func(sr any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		if strings.Contains(info.FullMethod, "ServerReflectionInfo") {
+			ss = reflectionRequestsCounted{ServerStream: ss, node: node}
+		}
+		return handler(sr, ss)
+	}))
+	healthpb.RegisterHealthServer(srv, health.NewServer())
+	reflectionv1.RegisterServerReflectionServer(srv, reflection.NewServerV1(reflection.ServerOptions{Services: listLeavingOut{srv: srv, node: node}}))
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(srv.Stop)
+
+	conn, err := grpc.NewClient("passthrough:///bufnet",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	node.conn = conn
+	return node
+}
+
+// In "reflection" mode the node's service list decides which services the router looks up. A
+// service the node serves and describes, but leaves out of its list, gets no definition from that
+// node for as long as the list leaves it out: the node is not asked for it, and a JSON request for
+// it is one this node gave no definition for, which the router tries on another provider. Once the
+// node lists it, it is found. grpc-go's and tonic's reflection list every service they register;
+// for a node whose list does not, "hybrid" and "file" modes do not read the list.
+func TestDescriptorResolver_AServiceTheNodeLeavesOutOfItsListGetsNoDefinitionUntilItIsListed(t *testing.T) {
+	node := startListOmittingNode(t)
+
+	// The node serves health, and its reflection describes it.
+	reply, err := healthpb.NewHealthClient(node.conn).Check(context.Background(), &healthpb.HealthCheckRequest{})
+	require.NoError(t, err)
+	require.Equal(t, healthpb.HealthCheckResponse_SERVING, reply.GetStatus())
+	cl := grpcreflect.NewClientAuto(context.Background(), node.conn)
+	_, err = cl.ResolveService("grpc.health.v1.Health")
+	cl.Reset()
+	require.NoError(t, err, "the node describes the service its list leaves out")
+	lookups := node.healthLookups.Load()
+	require.Positive(t, lookups)
+
+	g := newGRPCConnOverServer(t, &slowReflectionServer{conn: node.conn})
+	g.nodeUrl.GrpcConfig.ReflectionTimeout = 100 * time.Millisecond
+
+	// Refused while the list is read three times: once, then twice more after the one held lapsed,
+	// each time still leaving the service out.
+	listReads := node.listReads.Load()
+	deadline := time.Now().Add(10 * time.Second)
+	for node.listReads.Load() < listReads+3 {
+		require.True(t, time.Now().Before(deadline), "the list is read again once the one held lapses")
+		_, err := g.SendRequest(context.Background(), []byte("{}"), healthCheckHeaders())
+		require.ErrorIs(t, err, ErrNoMethodDescriptor, "no definition from this node while its list leaves the service out")
+		time.Sleep(10 * time.Millisecond)
+	}
+	require.Equal(t, lookups, node.healthLookups.Load(), "the node is not asked for a service its list leaves out")
+
+	// Once the node lists the service, a lookup after the list lapses finds it.
+	node.omit.Store(false)
+	require.Eventually(t, func() bool {
+		_, err := g.SendRequest(context.Background(), []byte("{}"), healthCheckHeaders())
+		return err == nil
+	}, 10*time.Second, 10*time.Millisecond, "served once the node lists the service")
+	require.Greater(t, node.healthLookups.Load(), lookups, "found by asking the node for it")
 }

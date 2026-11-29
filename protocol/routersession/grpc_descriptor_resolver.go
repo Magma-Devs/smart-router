@@ -19,9 +19,10 @@ import (
 )
 
 // errNotDescribed marks an answer that the node's descriptor source does not describe a service or
-// a method: the symbol is not there, it is not a service, the service lacks the method, or the node
-// does not serve reflection at all. It is what the resolver remembers (MAG-5760); any other failure
-// of a lookup (a timeout, an unreachable node, a closed connection) is not.
+// a method: the symbol is not there, it is not a service, the service lacks the method, the node
+// does not serve reflection at all, or, in "reflection" mode, the node's service list leaves the
+// service out. It is what the resolver remembers; any other failure of a lookup (a timeout, an
+// unreachable node, a closed connection) is not.
 var errNotDescribed = errors.New("not described by the node")
 
 // descriptorResolution is a single in-flight service-descriptor lookup, shared by
@@ -67,12 +68,12 @@ type GRPCDescriptorResolver struct {
 	resolveMu sync.Mutex
 	inflight  map[string]*descriptorResolution
 
-	// What the node does not describe, remembered for one reflection-timeout (MAG-5760). The
-	// in-flight dedup above shares a lookup's answer with everyone who asks while it runs; this
-	// shares a "not described" answer for one more lookup budget after it, so repeated requests
-	// for a method the node lacks cost it one lookup per reflection-timeout, not one per request.
-	// It is never longer: a service the node starts serving is found within one reflection-timeout.
-	// memoryMu guards every field below.
+	// What the node does not describe, remembered for one reflection-timeout. The in-flight dedup
+	// above shares a lookup's answer with everyone who asks while it runs; this shares a "not
+	// described" answer for one more lookup budget after it, so repeated requests for a method the
+	// node lacks cost it one lookup per reflection-timeout, not one per request. It is never
+	// longer: a service the node starts describing (in "reflection" mode, starts listing) is found
+	// within one reflection-timeout. memoryMu guards every field below.
 	memoryMu sync.Mutex
 	// undescribed is when the node last said it does not describe a service.
 	undescribed map[string]time.Time
@@ -82,7 +83,11 @@ type GRPCDescriptorResolver struct {
 	// listed is the node's own service list in "reflection" mode, read at listedAt (listKnown is
 	// false when the read failed). A service the node does not list is not described, so names it
 	// has never heard of cost no lookup of their own: at most one list read per reflection-timeout.
-	// listing is closed when the running list read ends, and nil when none runs.
+	// The list decides: a service the node serves and describes but leaves out of its list gets no
+	// definition for as long as the list leaves it out, since no lookup asks the node for it
+	// (grpc-go's and tonic's reflection list every service they register; "hybrid" and "file"
+	// modes do not read the list). listing is closed when the running list read ends, and nil when
+	// none runs.
 	listed    map[string]struct{}
 	listedAt  time.Time
 	listKnown bool
@@ -136,7 +141,10 @@ func (r *GRPCDescriptorResolver) MethodDescriptor(
 	// own context still wins over that answer, for the reason given below: a relay the router has
 	// ended must keep its cancellation, and the send path adds ErrNoMethodDescriptor only to a
 	// live relay's error, so without the sentinel the answer would be scored as the endpoint's.
-	if err := r.rememberedNotDescribed(service, methodName); err != nil {
+	if methodDesc, answered, err := r.answerFromMemory(service, methodName); answered {
+		if err == nil {
+			return methodDesc, nil
+		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, fmt.Errorf("gRPC descriptor not looked up, the relay had ended: %w", ctxErr)
 		}
@@ -359,8 +367,10 @@ func (r *GRPCDescriptorResolver) lookupService(service string) (*desc.ServiceDes
 
 	// In "reflection" mode the node's own service list says whether it describes the service at
 	// all. It is read on this same reflection stream, so a cold lookup still opens one stream, and
-	// reused for one reflection-timeout. Hybrid mode does not use it: its list can come back from
-	// the protoset alone when the node's reflection fails, which proves nothing about the node.
+	// reused for one reflection-timeout. A service the list leaves out is not asked for, on this
+	// read or the next, so it stays without a definition while the list leaves it out. Hybrid mode
+	// does not use it: its list can come back from the protoset alone when the node's reflection
+	// fails, which proves nothing about the node.
 	if r.grpcConfig.GetDescriptorSource() == common.GrpcDescriptorSourceReflection {
 		if listed, known := r.nodeListsService(ctx, cl, service); known && !listed {
 			return nil, fmt.Errorf("%w: service %s is not in the node's service list", errNotDescribed, service)
@@ -394,9 +404,26 @@ func (r *GRPCDescriptorResolver) cacheServiceMethods(serviceDescriptor *desc.Ser
 }
 
 // memoryFor is how long the resolver remembers what the node does not describe: one
-// reflection-timeout, the budget of the lookup that found it out (MAG-5760).
+// reflection-timeout, the budget of the lookup that found it out.
 func (r *GRPCDescriptorResolver) memoryFor() time.Duration {
 	return r.grpcConfig.GetReflectionTimeout()
+}
+
+// answerFromMemory answers a method whose cache check missed from what the resolver remembers.
+// answered is false when memory has no answer, and the caller asks the node. Otherwise err is the
+// node's "not described", or nil with the method's descriptor: a lookup that ended after the
+// caller's cache check stored it. cacheServiceMethods stores a service's methods before it marks
+// the service read, so once memory has been read the cache is definitive, and a method of a
+// service just read is not refused as one the service lacks.
+func (r *GRPCDescriptorResolver) answerFromMemory(service, methodName string) (methodDesc *desc.MethodDescriptor, answered bool, err error) {
+	notDescribed := r.rememberedNotDescribed(service, methodName)
+	if notDescribed == nil {
+		return nil, false, nil
+	}
+	if methodDesc, found, _ := r.cache.Load(service + "." + methodName); found {
+		return methodDesc, true, nil
+	}
+	return nil, true, notDescribed
 }
 
 // rememberedNotDescribed answers, from memory, a method the node does not describe: a service it
