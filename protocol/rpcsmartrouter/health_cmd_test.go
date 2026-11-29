@@ -238,10 +238,10 @@ func TestCollectHealthProviders_InlineNameIsRedacted(t *testing.T) {
 	assert.True(t, providers[0].nodeUrls[0].AuthConfig.AllowInsecure)
 }
 
-// This command is what an operator reaches for when a config will not boot, so a gRPC
-// grpc-config the router refuses at boot (MAG-5134) is reported, as a duplicate provider name is,
-// and the config is still probed.
-func TestCollectHealthProviders_WarnsOfAGRPCConfigBootRefuses(t *testing.T) {
+// This command is what an operator reaches for when a config misbehaves, so a gRPC node url the
+// router refuses for its grpc-config (MAG-5134) is reported, and still probed. The router boots
+// without the url, so nothing says it refuses to start.
+func TestCollectHealthProviders_WarnsOfAGRPCNodeURLTheRouterRefuses(t *testing.T) {
 	config := filepath.Join(t.TempDir(), "router.yml")
 	require.NoError(t, os.WriteFile(config, []byte(`direct-rpc:
   - name: "cosmos-grpc"
@@ -259,8 +259,9 @@ func TestCollectHealthProviders_WarnsOfAGRPCConfigBootRefuses(t *testing.T) {
 
 	require.NoError(t, err)
 	require.Len(t, providers, 1, "the config is probed anyway")
-	require.Contains(t, logged.String(), "REFUSE TO START")
+	require.Contains(t, logged.String(), "the router will refuse this gRPC node url for its grpc-config")
 	require.Contains(t, logged.String(), "descriptor-set-path is required")
+	require.NotContains(t, logged.String(), "REFUSE TO START", "the router boots; only the url is refused")
 }
 
 // --- the per-url probe, against local upstreams ---------------------------------

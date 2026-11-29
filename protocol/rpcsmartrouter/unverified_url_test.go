@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -21,6 +22,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	"github.com/magma-Devs/smart-router/utils"
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -395,14 +397,33 @@ func TestBoot_AURLWhoseCheckCannotRunIsHeldOutOfRotation(t *testing.T) {
 	require.Equal(t, int32(1), firstCalls.Load()+secondCalls.Load(), "one held url answered the request")
 }
 
+// lockedLog collects log lines written from many goroutines at once.
+type lockedLog struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (l *lockedLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.lines = append(l.lines, string(p))
+	return len(p), nil
+}
+
+func (l *lockedLog) snapshot() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.lines...)
+}
+
 // A url held for a check that could not run is "unknown, not down" (MAG-5134, rule 13): its tracker's
 // polls and the resolver's lookups fail for as long as it is held, and none of that is an error line.
 // The hold is logged once, when the endpoint is built.
 func TestBoot_AHeldURLLogsNoErrorWhileHeld(t *testing.T) {
-	utils.EnableDebugLogBuffer(200000)
-	t.Cleanup(utils.DisableDebugLogBuffer)
 	first, _ := startChainNode(t, false)
 	second, _ := startChainNode(t, false)
+	captured := &lockedLog{}
+	t.Cleanup(utils.SetStdLogger(zerolog.New(captured).Level(zerolog.TraceLevel)))
 	server := bootEndpoint(t, "GRPCHELD", "grpc", heldSpecFile(t), []*routersession.RPCStaticProviderEndpoint{
 		{Name: "primary-1", ChainID: "GRPCHELD", ApiInterface: "grpc", NodeUrls: []common.NodeUrl{first}},
 		{Name: "primary-2", ChainID: "GRPCHELD", ApiInterface: "grpc", NodeUrls: []common.NodeUrl{second}},
@@ -414,17 +435,17 @@ func TestBoot_AHeldURLLogsNoErrorWhileHeld(t *testing.T) {
 	// Each tracker polls every flat interval (3 s on this spec) while it tries to start, and each
 	// poll fails for want of a definition.
 	time.Sleep(8 * time.Second)
-	polled, errorLines := false, []string{}
-	for _, record := range utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 200000) {
-		line := string(record)
-		if strings.Contains(line, "no definition of the gRPC method, request not sent") {
-			polled = true
+
+	looked, errorLines := false, []string{}
+	for _, line := range captured.snapshot() {
+		if strings.Contains(line, "failed to find service descriptor") {
+			looked = true
 		}
 		if strings.Contains(line, `"level":"error"`) {
 			errorLines = append(errorLines, line)
 		}
 	}
-	require.True(t, polled, "the held urls' trackers polled")
+	require.True(t, looked, "the held urls' lookups failed while the log was read")
 	require.Empty(t, errorLines, "no error line while the urls are held")
 }
 

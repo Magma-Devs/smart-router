@@ -6470,13 +6470,23 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 		// doing parallel races, the race-loser count would otherwise swamp the
 		// real error count.
 		isClientCancel := common.IsClientCancellation(err, ctx)
-		if isClientCancel {
+		switch {
+		case isClientCancel:
 			utils.FormatDebug("direct RPC relay cancelled by client (race loser or client disconnect)",
 				utils.LogAttr("endpoint", singleConsumerSession.Parent.PublicAddress),
 				utils.LogAttr("ctx_err", ctx.Err()),
 				utils.LogAttr("GUID", ctx),
 			)
-		} else {
+		case requestNeverSent(err):
+			// The request never reached the node (a missing method definition, a failed type lookup,
+			// JSON the method's message does not read): no fault of the endpoint, and one per client
+			// request and per tracker poll of a url held for it, so debug (MAG-5134). The metric still
+			// counts it.
+			common.LogCodedNodeAnswer("direct RPC relay not sent", err, classified,
+				rpcss.listenEndpoint.ChainID, 0, err.Error(),
+				utils.LogAttr("endpoint", singleConsumerSession.Parent.PublicAddress),
+			)
+		default:
 			common.LogCodedError("direct RPC relay error", err, classified,
 				rpcss.listenEndpoint.ChainID, 0, err.Error(),
 				utils.LogAttr("endpoint", singleConsumerSession.Parent.PublicAddress),
