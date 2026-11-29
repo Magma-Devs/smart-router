@@ -206,6 +206,7 @@ func TestUnclearWriteOutcomeFor_AnAttemptNeverSentSettlesItsEndpoint(t *testing.
 		wantUnclear bool
 	}{
 		{"no definition of the method", fmt.Errorf("failed to get method descriptor: %w", fmt.Errorf("%w: %w", routersession.ErrNoMethodDescriptor, errors.New("symbol routertest.v1.Tx"))), false},
+		{"a type lookup the node failed", fmt.Errorf("failed to parse input message: %w", fmt.Errorf("%w (%s)", routersession.ErrTypeLookupFailed, "ResourceExhausted")), false},
 		{"a request the method's message cannot read", fmt.Errorf("failed to parse input message: %w", fmt.Errorf("%w: %v", routersession.ErrGRPCRequestNotValidJSON, errors.New("expecting message, got number"))), false},
 		{"control: an error nothing classifies", errors.New("zork"), true},
 	} {
@@ -276,4 +277,15 @@ func TestConversionRefusal_OnlyWhenNoAttemptGotAnAnswer(t *testing.T) {
 		})
 	}
 	require.NoError(t, conversionRefusal(nil), "a request that failed before a processor existed")
+}
+
+// A type lookup the node failed is read as a missing method definition is (MAG-5676): the node's gap,
+// retried on another provider, not the endpoint's fault, and never sent.
+func TestClassifyDirectRPCError_ATypeLookupTheNodeFailedIsTheNodesGap(t *testing.T) {
+	err := fmt.Errorf("failed to parse input message: %w", fmt.Errorf("%w (%s)", routersession.ErrTypeLookupFailed, "Unavailable"))
+	verdict, _ := classifyDirectRPCError(err, common.ChainFamily(-1), common.TransportGRPC)
+	require.Equal(t, common.RouterErrorNodeUnimplemented, verdict)
+	require.True(t, verdict.Retryable, "another provider may describe the type")
+	require.False(t, verdict.EndpointAtFault(), "nothing was sent to the endpoint")
+	require.True(t, requestNeverSent(err))
 }
