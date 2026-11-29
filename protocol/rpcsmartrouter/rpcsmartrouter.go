@@ -856,7 +856,9 @@ func resetEndpointHealthLocked(router *RPCSmartRouter) int {
 
 		// The operator reset is the one route allowed to clear STATE reasons too (MAG-3986, D8).
 		// The stall counters go with them, or the next probe cycle would re-add head-stalled from
-		// the evidence the operator just discarded (H11).
+		// the evidence the operator just discarded (H11). verification-inconclusive stays: the reset
+		// runs no check, so a url verification held is still held, and its replies are still never
+		// cached (MAG-5134).
 		for _, ep := range csm.GetAllDirectRPCEndpoints() {
 			if ep != nil && ep.Endpoint != nil {
 				ep.Endpoint.ClearStateReasons()

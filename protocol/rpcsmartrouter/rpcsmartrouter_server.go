@@ -2035,8 +2035,9 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 	// returnedResult.Reply.Metadata, so the cached entry (a snapshot of the reply taken here, see
 	// cacheWriteReplySnapshot) does not carry per-request CV/GUID headers that would then be
 	// replayed verbatim to unrelated stateless requests on a cache hit. A winner served after
-	// the request degraded is not written either (skipCacheWriteAfterDegrade, MAG-4729).
-	if err == nil && relayProcessor.GetSelection() == relaycore.CrossValidation && returnedResult != nil && returnedResult.Reply != nil &&
+	// the request degraded is not written either (skipCacheWriteAfterDegrade, MAG-4729), nor one
+	// a url held out of rotation gave (writesCrossValidationWinner, MAG-5134).
+	if err == nil && writesCrossValidationWinner(relayProcessor.GetSelection(), returnedResult) &&
 		!skipCacheWriteAfterDegrade(ctx, relayProcessor) {
 		rpcss.tryCacheWrite(ctx, protocolMessage, returnedResult)
 	}
@@ -3305,6 +3306,9 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 				targetEndpoint = drsc.Endpoint
 				directConn = drsc.DirectConnection
 			}
+			// Set once, from the endpoint the attempt went to, and read by both cache writes: the one
+			// below and the cross-validation write after the quorum, away from that endpoint (MAG-5134).
+			localRelayResult.FromUnverifiedURL = unverifiedURL(targetEndpoint)
 			var harvestGen uint64
 			if targetEndpoint != nil && directConn != nil {
 				rpcss.ensureEndpointChainTracker(singleConsumerSession.Parent.PublicAddress, targetEndpoint, directConn)
@@ -3434,8 +3438,8 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 				// written once the request degraded (skipCacheWriteAfterDegrade, MAG-4729).
 				// Nor is a reply from a url held out of rotation because verification could not run a
 				// check on it (MAG-5134): nothing proves it serves the chain, so its answer is served
-				// to this caller alone (unverifiedURL).
-				if selection != relaycore.CrossValidation && !skipCacheWriteAfterDegrade(goroutineCtx, relayProcessor) && !unverifiedURL(targetEndpoint) {
+				// to this caller alone (FromUnverifiedURL).
+				if selection != relaycore.CrossValidation && !skipCacheWriteAfterDegrade(goroutineCtx, relayProcessor) && !localRelayResult.FromUnverifiedURL {
 					rpcss.tryCacheWrite(goroutineCtx, protocolMessage, localRelayResult)
 				}
 			}
@@ -5249,18 +5253,6 @@ func cacheAnsweredEarlierAttempt(relayProcessor *relaycore.RelayProcessor) bool 
 // Router-Extension-Unavailable, since a cache hit never reaches the degrade path that records it,
 // and still after a node serving the extension is back. Not caching costs only the hits the
 // request would have had while degraded.
-// unverifiedURL reports whether endpoint is held out of rotation because verification could not run
-// a check on its url, for want of a method definition no provider of the chain has given (MAG-5134).
-// It serves only as a route's last url, and its replies are never cached: nothing proves it serves
-// the chain, and a cached reply would answer other callers.
-func unverifiedURL(endpoint *routersession.Endpoint) bool {
-	if endpoint == nil {
-		return false
-	}
-	_, held := endpoint.StateReason(routersession.EndpointDisableVerificationInconclusive)
-	return held
-}
-
 func skipCacheWriteAfterDegrade(ctx context.Context, relayProcessor *relaycore.RelayProcessor) bool {
 	degraded := relayProcessor.GetDegradedExtensions()
 	if len(degraded) == 0 {
@@ -5271,6 +5263,26 @@ func skipCacheWriteAfterDegrade(ctx context.Context, relayProcessor *relaycore.R
 		utils.LogAttr("GUID", ctx),
 	)
 	return true
+}
+
+// writesCrossValidationWinner reports whether returned, a cross-validated request's winner, is
+// written to the cache after the quorum. A winner a url held out of rotation gave is not
+// (FromUnverifiedURL, MAG-5134), as no reply of such a url is. A cross-validated request never takes
+// the last chance, so selection lends it no held url today; the rule holds should that change.
+func writesCrossValidationWinner(selection relaycore.Selection, returned *common.RelayResult) bool {
+	return selection == relaycore.CrossValidation && returned != nil && returned.Reply != nil && !returned.FromUnverifiedURL
+}
+
+// unverifiedURL reports whether endpoint is held out of rotation because verification could not run
+// a check on its url, for want of a method definition no provider of the chain has given (MAG-5134).
+// It serves only as a route's last url, and its replies are never cached: nothing proves it serves
+// the chain, and a cached reply would answer other callers.
+func unverifiedURL(endpoint *routersession.Endpoint) bool {
+	if endpoint == nil {
+		return false
+	}
+	_, held := endpoint.StateReason(routersession.EndpointDisableVerificationInconclusive)
+	return held
 }
 
 // tryCacheWrite attempts to write a successful relay response to the cache.

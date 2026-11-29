@@ -17,7 +17,10 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/relaycore"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
+	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -49,21 +52,25 @@ func relayBody(t *testing.T, server *RPCSmartRouterServer, body string) *http.Re
 
 // A url verification could not run a check on, for want of a method definition no provider of the
 // chain has given, is held out of rotation (MAG-5134). It still serves, as a route's last url, and
-// its reply is never cached: nothing proves the url serves the chain, and a cached reply would
-// answer other callers. The control is the same url in rotation, whose reply is cached.
+// its reply is never cached: nothing proves it serves the chain, and a cached reply would answer
+// other callers. The operator reset (/debug/reset-all, /debug/reset-endpoint-health) runs no check,
+// so the url stays held, and its reply is still never cached. The control is the same url in
+// rotation, whose reply is cached.
 func TestUnverifiedURL_ServesAsTheLastURLAndIsNeverCached(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		hold       bool
+		reset      bool
 		wantCached bool
 	}{
-		{"held: served as the route's last url, never cached", true, false},
-		{"control: in rotation, cached", false, true},
+		{"held: served as the route's last url, never cached", true, false, false},
+		{"held, then the operator reset: still held, never cached", true, true, false},
+		{"control: in rotation, cached", false, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			u := newFakeUpstreams(t)
 			cache := &recordingCacheBackend{}
-			server := bootETH1Endpoint(t, []*routersession.RPCStaticProviderEndpoint{{
+			router, server := bootEndpointRouter(t, "ETH1", "jsonrpc", "../../specs/ethereum.json", []*routersession.RPCStaticProviderEndpoint{{
 				Name: "primary-1", ChainID: "ETH1", ApiInterface: "jsonrpc",
 				NodeUrls: []common.NodeUrl{{Url: u.httpURL("/primary/" + upArchive)}},
 			}}, nil, cache)
@@ -73,6 +80,12 @@ func TestUnverifiedURL_ServesAsTheLastURLAndIsNeverCached(t *testing.T) {
 				endpoints[0].Endpoint.AddStateReason(routersession.EndpointDisableVerificationInconclusive, time.Now(), 0)
 				require.False(t, endpoints[0].Endpoint.IsUsable(), "held out of rotation")
 				require.Equal(t, 1, server.sessionManager.URLLendRank(endpoints[0].Endpoint.NetworkAddress), "lent only on the last chance")
+			}
+			if tc.reset {
+				router.mu.Lock()
+				resetEndpointHealthLocked(router)
+				router.mu.Unlock()
+				requireHeld(t, server, endpoints[0].Endpoint)
 			}
 
 			block := int64(upLatest - 10)
@@ -104,6 +117,92 @@ func TestUnverifiedURL_ServesAsTheLastURLAndIsNeverCached(t *testing.T) {
 			require.Never(t, written, capTestNoWriteWindow, 20*time.Millisecond, "an answer from an unverified url is never cached")
 		})
 	}
+}
+
+// A cross-validated request never takes the last chance (MAG-2785), so it is never lent a url held
+// out of rotation (MAG-5134), and its winner, which SendParsedRelay writes once after the quorum, never
+// carries a held url's reply. With one of the two urls held, the request is refused for capacity and
+// nothing is cached; the control, both urls in rotation, agrees and its winner is cached. The write
+// skips a held url's winner all the same (writesCrossValidationWinner), should selection change.
+func TestUnverifiedURL_ACrossValidatedRequestIsNeverLentAHeldURL(t *testing.T) {
+	crossValidated := map[string]string{
+		common.CROSS_VALIDATION_HEADER_MAX_PARTICIPANTS:    "2",
+		common.CROSS_VALIDATION_HEADER_AGREEMENT_THRESHOLD: "2",
+	}
+	for _, tc := range []struct {
+		name string
+		hold bool
+	}{
+		{"one url held: refused for capacity, nothing cached", true},
+		{"control: in rotation, the winner is cached", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			primaryCache, _ := startCacheServerForTest(t)
+			cache := &writeRecordingCache{CacheBackend: primaryCache}
+			u := newFakeUpstreams(t)
+			primary := func(name string) *routersession.RPCStaticProviderEndpoint {
+				return &routersession.RPCStaticProviderEndpoint{
+					Name: name, ChainID: "ETH1", ApiInterface: "jsonrpc",
+					NodeUrls: []common.NodeUrl{{Url: u.httpURL("/" + name + "/" + upArchive)}},
+				}
+			}
+			server := bootETH1Endpoint(t, []*routersession.RPCStaticProviderEndpoint{primary("primary-1"), primary("primary-2")}, nil, cache)
+			held := "/primary-2/"
+			if tc.hold {
+				for _, endpoint := range server.sessionManager.GetAllDirectRPCEndpoints() {
+					if endpoint.ProviderAddress == "primary-2" {
+						endpoint.Endpoint.AddStateReason(routersession.EndpointDisableVerificationInconclusive, time.Now(), 0)
+					}
+				}
+			}
+			before := getCodeHits(u, held+upArchive)
+
+			response := relayGetCodeAnyStatus(t, server, "latest", crossValidated)
+			if tc.hold {
+				require.Equal(t, http.StatusInternalServerError, response.StatusCode)
+				require.Equal(t, common.CrossValidationReasonInsufficientCapacity, response.Header.Get(common.CROSS_VALIDATION_FAILURE_REASON_HEADER))
+				require.Equal(t, before, getCodeHits(u, held+upArchive), "the held url was not asked")
+				assert.Never(t, func() bool { return cache.emptyCodeWrites() > 0 }, capTestNoWriteWindow, 20*time.Millisecond, "nothing is cached")
+				return
+			}
+			require.Equal(t, http.StatusOK, response.StatusCode)
+			require.Equal(t, "primary-1,primary-2", response.Header.Get(common.CROSS_VALIDATION_AGREEING_PROVIDERS_HEADER))
+			require.Eventually(t, func() bool { return cache.emptyCodeWrites() == 1 }, 3*time.Second, 20*time.Millisecond,
+				"the winner is written to the cache")
+		})
+	}
+}
+
+// relayGetCodeAnyStatus is relayGetCodeWithHeaders for a request that may fail: it returns the
+// response whatever its status.
+func relayGetCodeAnyStatus(t *testing.T, server *RPCSmartRouterServer, block string, headers map[string]string) *http.Response {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	body := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"eth_getCode","params":["0x1111111111111111111111111111111111111111",%q]}`, block)
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+server.GetListeningAddress()+"/", strings.NewReader(body))
+	require.NoError(t, err)
+	request.Header.Set("Content-Type", "application/json")
+	for name, value := range headers {
+		request.Header.Set(name, value)
+	}
+	response, err := http.DefaultClient.Do(request)
+	require.NoError(t, err)
+	_, err = io.Copy(io.Discard, response.Body)
+	require.NoError(t, err)
+	require.NoError(t, response.Body.Close())
+	return response
+}
+
+// The cross-validation write skips a winner a held url gave (MAG-5134): it reads the result's own
+// flag, which the relay set from the endpoint it went to.
+func TestWritesCrossValidationWinner(t *testing.T) {
+	reply := &pairingtypes.RelayReply{Data: []byte(`{"result":"0x"}`)}
+	require.True(t, writesCrossValidationWinner(relaycore.CrossValidation, &common.RelayResult{Reply: reply}))
+	require.False(t, writesCrossValidationWinner(relaycore.CrossValidation, &common.RelayResult{Reply: reply, FromUnverifiedURL: true}), "a held url's winner")
+	require.False(t, writesCrossValidationWinner(relaycore.Stateless, &common.RelayResult{Reply: reply}), "not cross-validated: the relay wrote it")
+	require.False(t, writesCrossValidationWinner(relaycore.CrossValidation, &common.RelayResult{}), "no reply")
+	require.False(t, writesCrossValidationWinner(relaycore.CrossValidation, nil))
 }
 
 // heldSpecFile writes GRPCTEST's spec under the index GRPCHELD, with one check that calls a gRPC

@@ -60,6 +60,13 @@ func bootETH1Endpoint(t *testing.T, primaries, backups []*routersession.RPCStati
 // server once it listens.
 func bootEndpoint(t *testing.T, chainID, apiInterface, specPath string, primaries, backups []*routersession.RPCStaticProviderEndpoint, cache performance.CacheBackend) *RPCSmartRouterServer {
 	t.Helper()
+	_, server := bootEndpointRouter(t, chainID, apiInterface, specPath, primaries, backups, cache)
+	return server
+}
+
+// bootEndpointRouter is bootEndpoint returning the router too.
+func bootEndpointRouter(t *testing.T, chainID, apiInterface, specPath string, primaries, backups []*routersession.RPCStaticProviderEndpoint, cache performance.CacheBackend) (*RPCSmartRouter, *RPCSmartRouterServer) {
+	t.Helper()
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
 	}
@@ -90,7 +97,7 @@ func bootEndpoint(t *testing.T, chainID, apiInterface, specPath string, primarie
 	server := rpsr.rpcServers[(&routersession.RPCEndpoint{ChainID: chainID, ApiInterface: apiInterface}).Key()]
 	require.NotNil(t, server)
 	require.Eventually(t, func() bool { return server.GetListeningAddress() != "" }, 5*time.Second, 10*time.Millisecond)
-	return server
+	return rpsr, server
 }
 
 // relayGetCode sends one eth_getCode at block through the listener, as a client would, naming

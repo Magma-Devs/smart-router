@@ -98,7 +98,8 @@ const (
 	// route's last url, and its replies are never cached.
 	//
 	// Like head-stalled it is a STATE reason, and verification alone owns it: the endpoint is built
-	// with it, and a later pass that runs the check builds the endpoint without it.
+	// with it, and a later pass that runs the check builds the endpoint without it. The operator
+	// reset leaves it in place (ClearStateReasons): it runs no check.
 	//
 	// Actionable as a lookup problem: the provider, or another provider of the chain, has to serve
 	// server reflection, or the url needs descriptor-source file.
