@@ -1,6 +1,8 @@
 package rpcsmartrouter
 
 import (
+	"errors"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -11,6 +13,8 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
+	"github.com/magma-Devs/smart-router/protocol/relaycore"
+	relaycoretest "github.com/magma-Devs/smart-router/protocol/relaycoretest"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 )
 
@@ -72,6 +76,17 @@ func TestGRPCListener_JSONRequestsTheMethodCannotReadAreRefusedAndLeaveEveryProv
 				require.NotEqual(t, relayOutcomeWriteUnknown, outcome, "%s %s: the request never left the router", method, name)
 				if tc.refusedAtParse {
 					require.Equal(t, relayOutcomeRejectedBeforeDispatch, outcome, "%s %s", method, name)
+				} else {
+					// Refused when it is sent, and not retried: every node that describes the method
+					// refuses it the same way. A read ends on its one attempt; a write is sent to every
+					// provider once, as any write is.
+					attempts, isList := relayEndField(t, events[0], "attempts").([]any)
+					require.True(t, isList, "%s %s: relay_end lists the attempts", method, name)
+					want := 1
+					if method == reflectedWriteMethod {
+						want = providers
+					}
+					require.Len(t, attempts, want, "%s %s: the refusal is not retried", method, name)
 				}
 			}
 		}
@@ -93,6 +108,27 @@ func TestGRPCListener_JSONRequestsTheMethodCannotReadAreRefusedAndLeaveEveryProv
 	_, _, err = invokeRaw(t, client, reflectedReadMethod, []byte(`{"id":"8"}`))
 	require.NoError(t, err)
 	require.Equal(t, int32(2), served())
+}
+
+// The refusal is the answer whatever else an attempt failed with (MAG-5676). A node that gives no
+// definition of the method fails a request before anything is sent, and the request is retried on a
+// node that describes the method, whose conversion refuses the body and ends the relay. A write is
+// sent to both and fails on both every time. The relay's error was picked from the two in no order,
+// and the lookup failure, when picked, reached the client as Unknown.
+func TestGRPCListener_AConversionRefusalIsTheAnswerBesideANodeWithNoMethodDefinition(t *testing.T) {
+	const calls = 20
+	undescribing, _ := startDecodingNode(t)
+	describing, _ := startReflectingNode(t)
+	client, _, _ := startProtobufCheckRouterServing(t, reflectedReadMethod, reflectedWriteMethod, undescribing, describing)
+
+	for _, method := range []string{reflectedReadMethod, reflectedWriteMethod} {
+		for i := range calls {
+			_, trailer, err := invokeRaw(t, client, method, []byte(`{"inner":5}`))
+			require.Equal(t, codes.InvalidArgument, status.Code(err), "%s call %d: %v", method, i, err)
+			require.Equal(t, routersession.ErrGRPCRequestNotValidJSON.Error(), status.Convert(err).Message(), "%s call %d", method, i)
+			require.NotEmpty(t, trailer.Get(common.GUID_HEADER_NAME), "%s call %d: the refusal carries the request id", method, i)
+		}
+	}
 }
 
 // A JSON write that no provider could convert for want of the method's definition (MAG-5675) also
@@ -146,4 +182,88 @@ func TestGRPCListener_JSONRequestsTheConversionCannotReadAreNotCountedAsEndpoint
 				"%s %s: no attempt counts as an endpoint error", method, name)
 		}
 	}
+}
+
+// A write's attempt the router gave up on before the request reached the node settles that endpoint,
+// for either error that stops it there: no definition of the method (MAG-5675), or a request the
+// method's message cannot read (MAG-5676). Each is read by the error itself: the relay processor
+// files a protocol error by its text, and texts like these read UNKNOWN_ERROR, which may have reached
+// the node. An error nothing classifies still leaves the write's outcome unknown.
+func TestUnclearWriteOutcomeFor_AnAttemptNeverSentSettlesItsEndpoint(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		err         error
+		wantUnclear bool
+	}{
+		{"no definition of the method", fmt.Errorf("failed to get method descriptor: %w", fmt.Errorf("%w: %w", routersession.ErrNoMethodDescriptor, errors.New("symbol routertest.v1.Tx"))), false},
+		{"a request the method's message cannot read", fmt.Errorf("failed to parse input message: %w", fmt.Errorf("%w: %v", routersession.ErrGRPCRequestNotValidJSON, errors.New("expecting message, got number"))), false},
+		{"control: an error nothing classifies", errors.New("zork"), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			msg := writeMessage(common.CONSISTENCY_SELECT_ALL_PROVIDERS)
+			processor := newWriteOutcomeProcessor(t, msg, 1)
+			relaycoretest.SendProtocolError(processor, "provider@a", 0, tc.err)
+			drain(t, processor)
+
+			_, _, protocolErrors := processor.GetResultsData()
+			require.Len(t, protocolErrors, 1)
+			require.Same(t, common.RouterErrorUnknown, protocolErrors[0].RouterError, "the text alone reads UNKNOWN_ERROR")
+			require.True(t, protocolErrors[0].RouterError.MayHaveReachedNode, "which may have reached the node")
+
+			unclear := unclearWriteOutcomeFor(msg, processor)
+			if tc.wantUnclear {
+				require.NotNil(t, unclear)
+			} else {
+				require.Nil(t, unclear, "nothing was sent, so nothing can have been submitted: %v", unclear)
+			}
+		})
+	}
+}
+
+// conversionRefusal answers only a relay no attempt got an answer from. A node's answer, or a node's
+// error, beside a refusal is still the reply; without one, the refusal is the reply in whichever
+// order the attempts came back.
+func TestConversionRefusal_OnlyWhenNoAttemptGotAnAnswer(t *testing.T) {
+	refusal := fmt.Errorf("failed to parse input message: %w", fmt.Errorf("%w: %v", routersession.ErrGRPCRequestNotValidJSON, errors.New("expecting message, got number")))
+	lookup := fmt.Errorf("failed to get method descriptor: %w", routersession.ErrNoMethodDescriptor)
+	for _, tc := range []struct {
+		name        string
+		send        func(p *relaycore.RelayProcessor)
+		attempts    int
+		wantRefusal bool
+	}{
+		{"a lookup failure, then the refusal", func(p *relaycore.RelayProcessor) {
+			relaycoretest.SendProtocolError(p, "provider@a", 0, lookup)
+			relaycoretest.SendProtocolError(p, "provider@b", 0, refusal)
+		}, 2, true},
+		{"the refusal, then a lookup failure", func(p *relaycore.RelayProcessor) {
+			relaycoretest.SendProtocolError(p, "provider@a", 0, refusal)
+			relaycoretest.SendProtocolError(p, "provider@b", 0, lookup)
+		}, 2, true},
+		{"no refusal", func(p *relaycore.RelayProcessor) {
+			relaycoretest.SendProtocolError(p, "provider@a", 0, lookup)
+		}, 1, false},
+		{"an answer beside the refusal", func(p *relaycore.RelayProcessor) {
+			relaycoretest.SendSuccessResp(p, "provider@a", 0)
+			relaycoretest.SendProtocolError(p, "provider@b", 0, refusal)
+		}, 2, false},
+		{"a node's error beside the refusal", func(p *relaycore.RelayProcessor) {
+			relaycoretest.SendNodeError(p, "provider@a", 0)
+			relaycoretest.SendProtocolError(p, "provider@b", 0, refusal)
+		}, 2, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			processor := newWriteOutcomeProcessor(t, writeMessage(common.CONSISTENCY_SELECT_ALL_PROVIDERS), tc.attempts)
+			tc.send(processor)
+			drain(t, processor)
+
+			got := conversionRefusal(processor)
+			if tc.wantRefusal {
+				require.ErrorIs(t, got, routersession.ErrGRPCRequestNotValidJSON)
+			} else {
+				require.NoError(t, got)
+			}
+		})
+	}
+	require.NoError(t, conversionRefusal(nil), "a request that failed before a processor existed")
 }

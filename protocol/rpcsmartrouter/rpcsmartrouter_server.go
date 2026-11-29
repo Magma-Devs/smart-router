@@ -1475,6 +1475,28 @@ var (
 	errUnclearWriteNoAnswer = &unclearWriteError{reason: "a request to a node ended without an answer"}
 )
 
+// conversionRefusal returns the error of an attempt whose JSON gRPC request the method's message
+// could not read, when no attempt got an answer; nil otherwise. That refusal is the caller's mistake
+// and ends the relay (MAG-5676), so it is the reply: the listener answers it INVALID_ARGUMENT. The
+// error the processor picks among failed attempts is not ordered, and another attempt can sit beside
+// the refusal, such as one on a node that gave no definition of the method (MAG-5675), which is
+// retried and so comes first. Picked, that error reached the client as Unknown.
+func conversionRefusal(relayProcessor *relaycore.RelayProcessor) error {
+	if relayProcessor == nil {
+		return nil
+	}
+	successResults, nodeErrors, protocolErrors := relayProcessor.GetResultsData()
+	if len(successResults) > 0 || len(nodeErrors) > 0 {
+		return nil
+	}
+	for _, protocolError := range protocolErrors {
+		if errors.Is(protocolError.Err, routersession.ErrGRPCRequestNotValidJSON) {
+			return protocolError.Err
+		}
+	}
+	return nil
+}
+
 // writeOutcomeIsUnknown reports whether a failed request was a write whose outcome we do not know.
 // unclearWriteOutcomeFor is the same verdict with its reason.
 //
@@ -1978,6 +2000,11 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 		}
 		return r, e
 	}()
+	if err != nil {
+		if refusal := conversionRefusal(relayProcessor); refusal != nil {
+			err = refusal
+		}
+	}
 	cause = err
 
 	// A request-time cross-validation fail-fast (a capacity/diversity guard that aborted a LATER batch)
