@@ -662,6 +662,12 @@ func (se *subscriptionEndpoints) subscribeWithFailover(ctx context.Context, clie
 			// attempt its relay record names.
 			return nil, err
 		}
+		// A url in rotation that refused for room answers the subscription itself rather than
+		// hand it to a url out of rotation, as selection places such a url before one out of
+		// rotation (refusing): the last chance is for when no url in rotation is left.
+		if se.refusedForRoom(endpoint.Url, err) && se.urlInRotation(endpoint.Url) && !se.urlInRotation(next.Url) {
+			return nil, err
+		}
 		utils.FormatWarning(se.logPrefix+": subscribe failed on an endpoint, trying the next", err,
 			utils.LogAttr("GUID", ctx),
 			utils.LogAttr("endpoint", sanitizeEndpointURL(endpoint.Url)),
@@ -671,6 +677,20 @@ func (se *subscriptionEndpoints) subscribeWithFailover(ctx context.Context, clie
 		)
 		endpoint = next
 	}
+}
+
+// refusedForRoom reports whether err, url's failed subscribe attempt, was refused for room: url's
+// pool had no connection free for it (ErrNoFreeUpstreamConnection), or url would refuse a new
+// subscription now (refusing), as a node at its subscriber limit does.
+func (se *subscriptionEndpoints) refusedForRoom(url string, err error) bool {
+	return errors.Is(err, ErrNoFreeUpstreamConnection) || (se.refusing != nil && se.refusing(url))
+}
+
+// urlInRotation reports whether url ranks in rotation now (SetURLLendRank); without a ranking every
+// url does.
+func (se *subscriptionEndpoints) urlInRotation(url string) bool {
+	lendRank := se.lendRank.Load()
+	return lendRank == nil || *lendRank == nil || (*lendRank)(url) == inRotationRank
 }
 
 // untriedEndpointLeft reports whether an endpoint not in tried is left for selectUntriedEndpoint to

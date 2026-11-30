@@ -1182,3 +1182,42 @@ func TestWSSubscribe_AnUpgradeRateLimitKeepsTheAffinity(t *testing.T) {
 	require.True(t, kept, "a rate limit is not the endpoint's failure")
 	require.Equal(t, limitedURL, affinity.Provider)
 }
+
+// A url in rotation that refuses a subscription for room answers it itself: the walk does not hand
+// the subscription to a url out of rotation, which selection places after a url in rotation that
+// would refuse it. A CometBFT node at its subscriber limit is such a url once it said so; a full
+// XRP Ledger pool is the other (TestXRPLSubscription_AFullURLInRotationComesBeforeOneOutOfRotation).
+func TestWSSubscribe_AURLInRotationAtItsSubscriberLimitIsNotPassedForOneOutOfRotation(t *testing.T) {
+	withFreshRelayHoldoff(t)
+	full := newMockSubscriptionServer()
+	full.messageInterval = time.Hour
+	t.Cleanup(full.Close)
+	full.rejectSubscribes.Store(true)
+	refusal := map[string]interface{}{"code": -32603, "message": "Internal error", "data": "max_subscription_clients 100 reached"}
+	full.rejectWith.Store(&refusal)
+	switchedOff := newCometBFTWSNode(t)
+	manager := NewDirectWSSubscriptionManager(getTestMetricsManager(), "tendermintrpc", "COSMOSHUB", "tendermintrpc",
+		[]*common.NodeUrl{{Url: full.URL()}, {Url: switchedOff.url()}}, nil, nil, nil)
+	t.Cleanup(manager.Close)
+	manager.SetURLLendRank(func(url string) int {
+		if url == switchedOff.url() {
+			return inRotationRank + 2
+		}
+		return inRotationRank
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	_, _, err := manager.StartSubscription(ctx, tendermintSubscribe("tm.event='NewBlock'"), "dapp", "1.1.1.1", "client-a", nil)
+	require.Error(t, err, "the url in rotation answers the subscription itself")
+	require.True(t, manager.subscriptionHoldoffs().HeldOff(full.URL(), full.URL()), "precondition: the url said it is at its subscriber limit")
+	require.Zero(t, switchedOff.subscribeCount("tm.event='NewBlock'"), "the url out of rotation is not given the subscription")
+
+	// Control: a refusal that is not for room still moves the walk on to the last chance.
+	notOffered := map[string]interface{}{"code": -32601, "message": "Method not found"}
+	full.rejectWith.Store(&notOffered)
+	manager.subscriptionHoldoffs().RecordAnswer(full.URL(), full.URL())
+	_, _, err = manager.StartSubscription(ctx, tendermintSubscribe("tm.event='Tx'"), "dapp", "1.1.1.1", "client-b", nil)
+	require.NoError(t, err, "a method the node does not offer is not a refusal for room: the last chance takes the subscription")
+	require.Equal(t, 1, switchedOff.subscribeCount("tm.event='Tx'"))
+}
