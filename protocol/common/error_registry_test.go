@@ -850,6 +850,20 @@ func TestDetectConnectionError_EnhanceYourCalmIsARateLimit(t *testing.T) {
 		"and so is a reply that quotes one, as before")
 }
 
+// The HTTP/2 rows read net/http's own words only. grpc-go words the same frames its own way, and
+// gRPC reads them as it did (MAG-5865): bare, no connection fault; on a call the router never
+// delivered (GRPCCallUndeliveredError), the client's UNAVAILABLE, PROTOCOL_PROVIDER_UNAVAILABLE,
+// never a rate limit that may have reached the node.
+func TestDetectConnectionError_GRPCWordsForEnhanceYourCalmAreGRPCs(t *testing.T) {
+	for _, message := range []string{
+		`rpc error: code = Unavailable desc = received prior goaway: code: ENHANCE_YOUR_CALM, debug data: "too_many_pings"`,
+		"rpc error: code = ResourceExhausted desc = stream terminated by RST_STREAM with error code: ENHANCE_YOUR_CALM",
+	} {
+		assert.Nil(t, DetectConnectionError(errors.New(message)), message)
+		assert.Same(t, RouterErrorProviderUnavailable, DetectConnectionError(NewGRPCCallUndeliveredError(errors.New(message), "")), "undelivered: %s", message)
+	}
+}
+
 // TestDetectConnectionError_StringFallbackTable exercises every row in
 // stringConnectionFallbacks to lock in precedence order and the carve-outs.
 // Each case lists the input message and the expected RouterError (or nil).
@@ -869,11 +883,16 @@ func TestDetectConnectionError_StringFallbackTable(t *testing.T) {
 		{"remote grpc canceled", "rpc error: code = Canceled desc = context canceled", nil},
 		// Row 3: HTTP/2 GOAWAY → connection reset
 		{"goaway protocol_error", `http2: server sent goaway and closed the connection; errcode=protocol_error`, RouterErrorConnectionReset},
-		// ENHANCE_YOUR_CALM, on a GOAWAY or a RST_STREAM, is read ahead of both as a rate limit
-		{"goaway enhance_your_calm", `http2: server sent goaway; errcode=enhance_your_calm`, RouterErrorNodeHTTP2RateLimited},
+		// ENHANCE_YOUR_CALM, in net/http's own words for a GOAWAY or a RST_STREAM, is read ahead of
+		// both as a rate limit
+		{"goaway enhance_your_calm", `http2: server sent goaway and closed the connection; laststreamid=1, errcode=enhance_your_calm, debug=""`, RouterErrorNodeHTTP2RateLimited},
 		{"rst_stream enhance_your_calm", "stream error: stream id 3; enhance_your_calm; received from peer", RouterErrorNodeHTTP2RateLimited},
-		// ... and the GOAWAY Go writes for a stream the server never received, ahead of both
+		{"rst_stream enhance_your_calm, no cause", "stream error: stream id 3; enhance_your_calm", RouterErrorNodeHTTP2RateLimited},
+		// ... and the GOAWAY net/http writes for a stream the server never received, ahead of both
 		{"goaway enhance_your_calm, stream never received", "http2: transport received goaway from server errcode:enhance_your_calm", RouterErrorNodeRateLimited},
+		// grpc-go's words for the same frames are not net/http's: gRPC reads them as it did (MAG-5865)
+		{"grpc-go goaway enhance_your_calm", `rpc error: code = unavailable desc = received prior goaway: code: enhance_your_calm, debug data: "too_many_pings"`, nil},
+		{"grpc-go rst_stream enhance_your_calm", "rpc error: code = resourceexhausted desc = stream terminated by rst_stream with error code: enhance_your_calm", nil},
 		// Row 4: HTTP/2 RST_STREAM
 		{"stream error", "stream error: stream id 77; internal_error; received from peer", RouterErrorConnectionReset},
 		// Row 5: connection refused (envoy wrap)
@@ -1130,7 +1149,7 @@ func TestClassifyError_GenericJsonRPCMappings(t *testing.T) {
 		{"execution reverted", 0, "execution reverted", RouterErrorChainExecutionReverted},
 		{"already known", 0, "already known", RouterErrorChainTxAlreadyKnown},
 		{"out of gas", 0, "out of gas", RouterErrorChainOutOfGas},
-		{"rate limit wording is no row (MAG-5487)", 0, "rate limit exceeded", RouterErrorUnknown},
+		{"rate limit message", 0, "rate limit exceeded", RouterErrorNodeRateLimited},
 		{"missing trie node", 0, "missing trie node abcdef", RouterErrorChainStatePruned},
 		{"block not found", 0, "block not found", RouterErrorChainBlockNotFound},
 		{"underpriced", 0, "transaction underpriced", RouterErrorChainTxUnderpriced},

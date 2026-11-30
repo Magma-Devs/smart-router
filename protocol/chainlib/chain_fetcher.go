@@ -2252,9 +2252,8 @@ func NewChainFetcher(ctx context.Context, options *ChainFetcherOptions) *ChainFe
 // is not a reason to hold the endpoint off (MAG-4165).
 //
 // Two body forms. A JSON-RPC error envelope is read through input (RateLimitedErrorBody, which also
-// takes the rate-limit wording no row named, where a client relay does not: MAG-5487). An interface
-// that answers its errors inside a 2xx in its own shape is read by its request message
-// (replyStatusClassifier):
+// takes the rate-limit wording no row named, MAG-5487). An interface that answers its errors inside
+// a 2xx in its own shape is read by its request message (replyStatusClassifier):
 // Sui's GraphQL server answers a rate or query-cost limit as an error coded RESOURCE_EXHAUSTED in
 // a 200, which carries no JSON-RPC envelope, so the head poll failed as "failed to parse
 // response", recorded no hold-off and counted a poll failure every cycle (MAG-4378).
@@ -2291,8 +2290,8 @@ type replyStatusClassifier interface {
 // classifies itself. It classifies the reply the way the relay sender classifies the same reply
 // (sendGraphQLRelay): the message's own error verdict and status, on the transport the collection
 // maps to, so on GraphQL a poll and a relay never disagree about whether an answer is a rate limit.
-// A JSON-RPC head read differs from a relay on purpose: it also takes rate-limit wording no row
-// named (RateLimitedErrorBody, MAG-5487).
+// A JSON-RPC head read also takes rate-limit wording no row named (RateLimitedErrorBody, MAG-5487),
+// which a relay will not once the generic wording rows go (MAG-5248).
 func rateLimitedClassifiedReply(chainID string, chainMessage ChainMessageForSend, data []byte, httpStatusCode int) error {
 	if chainMessage == nil {
 		return nil
@@ -2351,10 +2350,10 @@ func NotAnAnswerReplyError(chainMessage ChainMessageForSend, data []byte, httpSt
 // and message rather than a parsed reply: endpointstate.EndpointPoller.CustomMessage, behind the
 // SVM tracker's latest-slot poll, which reads the raw reply and never builds an RPCInput.
 //
-// Unlike a client relay, a head or block-hash read also takes rate-limit wording that no row
-// decided otherwise (common.RateLimitWording): a hold-off it records by mistake costs a poll, while
-// a rate refusal it misses refuses the url at verification and has the tracker fail every poll
-// (MAG-4165). Client relays decide a rate limit by a 429 or a row only (MAG-5487).
+// A head or block-hash read also takes rate-limit wording that no row decided otherwise
+// (common.RateLimitWording), so it keeps reading it once the generic wording rows go, which waits
+// for MAG-5248 items 2 and 3 (MAG-5487): a hold-off it records by mistake costs a poll, while a rate
+// refusal it misses refuses the url at verification and has the tracker fail every poll (MAG-4165).
 func RateLimitedErrorBody(chainID string, code int, message string) error {
 	classified := common.ClassifyErrorIn(nil, common.ChainScopeOf(chainID), common.TransportJsonRPC, code, message)
 	if classified == nil || !classified.Retryable || !classified.SubCategory.IsRateLimit() {

@@ -37,15 +37,12 @@ func TestApplicationTextTakesNoVerdictAboutTheNode(t *testing.T) {
 	}
 }
 
-// The node's own words keep their verdicts: only the application's text is kept from those rows. A
-// node's rate-limit wording alone is no rate limit (MAG-5487), so the rate-limit cases read a
-// provider's own code and sentence, which a row still reads as one.
+// The node's own words keep their verdicts: only the application's text is kept from those rows.
 func TestApplicationText_LeavesTheNodesOwnWordsAlone(t *testing.T) {
-	require.Equal(t, RouterErrorNodeRateLimited, ClassifyError(nil, ChainFamilyCosmosSDK, TransportJsonRPC, -32090, "Too many requests"))
+	require.Equal(t, RouterErrorNodeRateLimited, ClassifyError(nil, ChainFamilyCosmosSDK, TransportJsonRPC, 200, "rate limit exceeded"))
 	require.Equal(t, RouterErrorNodeServerError, ClassifyError(nil, ChainFamilyCosmosSDK, TransportJsonRPC, 200, "all attempts exhausted"))
 	// The prefix counts only where the reader writes it, not quoted inside other text.
-	require.Equal(t, RouterErrorNodeRateLimited, ClassifyError(nil, ChainFamilyCosmosSDK, TransportJsonRPC, -32090, "too many requests for abci query failed: code 6"))
-	require.Equal(t, RouterErrorUnknown, ClassifyError(nil, ChainFamilyCosmosSDK, TransportJsonRPC, 200, "rate limit exceeded"))
+	require.Equal(t, RouterErrorNodeRateLimited, ClassifyError(nil, ChainFamilyCosmosSDK, TransportJsonRPC, 200, "rate limit for abci query failed: code 6"))
 }
 
 func TestABCIQueryFailureMessage(t *testing.T) {

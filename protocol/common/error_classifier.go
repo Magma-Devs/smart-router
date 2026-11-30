@@ -641,24 +641,24 @@ var genericErrorMappings = map[TransportType][]errorMapping{
 		{MessageContains("hex string has odd length"), RouterErrorUserInvalidHex}, // Geth
 		{MessageContains("invalid hex"), RouterErrorUserInvalidHex},
 
-		// Rate limiting. No row here reads "rate limit" or "enhance_your_calm" in the text: wording
-		// decides only through a chain row (rulebook Part IV 3.3), and a rate limit is an HTTP 429, a
-		// chain's own rate-limit or quota row, or a provider's own code and sentence below. Read on
-		// every chain, those two phrases made any error that said them a rate limit, and a write whose
-		// every copy said so was sent again (MAG-5487). gRPC's rows still read GRPCRateLimitTexts, and
-		// the router's own head reads still take the words where no row named the error
-		// (RateLimitWording).
+		// Rate limiting. The two wording rows, "rate limit" and "too many requests" anywhere in a
+		// node's message on every chain, stay until the release that ships MAG-5248 items 2 and 3, so
+		// a vendor that words its rate limit so and has no row of its own is not scored or blamed for
+		// it in the meantime (MAG-5487). A node's "enhance_your_calm" is no rate limit: that HTTP/2
+		// signal is the transport's, read by the connection rows (stringConnectionFallbacks).
+		{MessageContains("rate limit"), RouterErrorNodeRateLimited},
 		// A 429 a gateway mirrors into the error body — of a 200, or of a reply on an open
 		// WebSocket connection, where no HTTP status reaches the transport layer. JSON-RPC's
 		// standard codes are negative and no chain this router serves defines 429, so the code
-		// is that mirror (MAG-4165). Its reason phrase alone, "too many requests", is wording and
-		// decides nothing (MAG-5487).
+		// is that mirror; "Too Many Requests" is its reason phrase (MAG-4165).
 		{CodeEquals(429), RouterErrorNodeRateLimited},
+		{MessageContains("too many requests"), RouterErrorNodeRateLimited},
 		// proxyd, the gateway in front of many public OP-stack and Base endpoints, refuses a caller
 		// over its limit with -32016 "over rate limit" or -32017 "sender is over rate limit" inside
 		// an HTTP 200, also as a batch element or a WebSocket message, where no code reaches the
 		// classifier. Its own sentence, anchored at the start and read on EVM chains only, since
-		// Solana owns -32016 (MAG-5487).
+		// Solana owns -32016 (MAG-5487). The wording rows above read it first while they stand; this
+		// row, and Ankr's below, decide once they go (MAG-5248).
 		{onlyOn(MessageRegex(`^(?:HTTP \d+: )?(?:sender is )?over rate limit\b`), ChainFamilyEVM), RouterErrorNodeRateLimited},
 		// Providers that refuse a caller over its limit inside an HTTP 200 under a code of their own,
 		// read by the code and the provider's own sentence together, so neither decides alone
@@ -1665,18 +1665,21 @@ var stringConnectionFallbacks = []stringConnectionFallback{
 		result:         RouterErrorContextCanceled,
 	},
 	// HTTP/2 GOAWAY or RST_STREAM with ENHANCE_YOUR_CALM is the server telling us to slow down: a
-	// rate refusal, held off and not scored, as gRPC reads it (GRPCRateLimitTexts). Go's HTTP/2 stack
-	// words it, so no node reply reaches these rows (transportOnly). Ahead of the GOAWAY and "stream
-	// error" rows, which read a reset (MAG-5487).
+	// rate refusal, held off and not scored. These rows read net/http's own three texts for it, so no
+	// node reply reaches them (transportOnly), and neither does grpc-go's wording of the same frame
+	// ("received prior goaway: code: ENHANCE_YOUR_CALM", "stream terminated by RST_STREAM with error
+	// code: ENHANCE_YOUR_CALM"), which gRPC reads as it did (MAG-5865). Ahead of the GOAWAY and
+	// "stream error" rows, which read a reset (MAG-5487).
 	//
-	// "Transport received GOAWAY from server" is what Go writes for a stream above the GOAWAY's last
-	// stream id, one the server never received (net/http, http2ClientConn.setGoAway): no node saw the
-	// request, so a write refused this way did not run. Any other ENHANCE_YOUR_CALM, a stream reset or
-	// a GOAWAY that closed the connection with the stream in flight, arrives on a stream the server
-	// took, and its own verdict keeps a reset's MayHaveReachedNode: a write cut off this way may have
-	// run, and its outcome is unclear.
-	{mustContain: []string{"transport received goaway from server", "enhance_your_calm"}, result: RouterErrorNodeRateLimited, transportOnly: true},
-	{mustContain: []string{"enhance_your_calm"}, result: RouterErrorNodeHTTP2RateLimited, transportOnly: true},
+	// "Transport received GOAWAY from server" is what net/http writes for a stream above the GOAWAY's
+	// last stream id, one the server never received (http2ClientConn.setGoAway): no node saw the
+	// request, so a write refused this way did not run. A stream reset, or a GOAWAY that closed the
+	// connection with the stream in flight, arrives on a stream the server took, and its own verdict
+	// keeps a reset's MayHaveReachedNode: a write cut off this way may have run, and its outcome is
+	// unclear.
+	{mustContain: []string{"transport received goaway from server", "errcode:enhance_your_calm"}, result: RouterErrorNodeRateLimited, transportOnly: true},
+	{mustContain: []string{"server sent goaway and closed the connection", "errcode=enhance_your_calm"}, result: RouterErrorNodeHTTP2RateLimited, transportOnly: true},
+	{mustContain: []string{"stream error: stream id", "; enhance_your_calm"}, result: RouterErrorNodeHTTP2RateLimited, transportOnly: true},
 	// HTTP/2 GOAWAY closes the whole connection. ENHANCE_YOUR_CALM is left out: the rows above read
 	// it from the transport, and a node's reply that quotes it, which DetectConnectionErrorInReplyText
 	// reads without them, names no connection fault.
@@ -1788,8 +1791,9 @@ func IsClientCancellation(err error, ctx context.Context) bool {
 }
 
 // RateLimitWording reports whether message says "rate limit" or "too many requests", in any case:
-// the node's words the generic JSON-RPC table read as a rate limit on every chain until MAG-5487. No
-// client relay reads them. Only the router's own head and block-hash reads do
+// the node's words the generic JSON-RPC wording rows read as a rate limit on every chain. Those rows
+// go in the release that ships MAG-5248 items 2 and 3 (MAG-5487); the router's own head and
+// block-hash reads keep reading the words where no row named the error
 // (chainlib.RateLimitedErrorBody), where a hold-off recorded by mistake costs a poll and a rate
 // refusal missed refuses the url at verification (MAG-4165).
 func RateLimitWording(message string) bool {

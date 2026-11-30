@@ -83,10 +83,12 @@ another registry, and tests use `NewRegistry` or the jitter-free `NewRegistryWit
   chains) — the shape a gateway answers with on an open WebSocket connection or inside a 200,
   where no status reaches the transport layer (`common/error_classifier.go`, JSON-RPC table).
   A batch reply carries no one code: it is a rate limit when every element is one by its own
-  code and message (`common.JSONRPCBatchRateLimit`). A node's wording
-  alone ("rate limit", "too many requests") is no rate limit on a client relay (MAG-5487). The
-  router's own head and block-hash reads still take it where no row named the error
-  (`common.RateLimitWording`): a hold-off recorded by mistake there costs a poll. On GraphQL, an error coded
+  code and message (`common.JSONRPCBatchRateLimit`). A node's wording ("rate limit", "too many
+  requests") is still a rate limit on JSON-RPC, on every chain, until the release that ships
+  MAG-5248 items 2 and 3; the provider rows decide once it goes (MAG-5487). A node's
+  "enhance_your_calm" is not: the HTTP/2 signal is read from the transport's own error. The
+  router's own head and block-hash reads take the wording where no row named the error
+  (`common.RateLimitWording`), so they keep it when the rows go. On GraphQL, an error coded
   RESOURCE_EXHAUSTED inside a 200 (Sui's rate and query-cost limit), read through the request
   message's own classification on the relay path and by both head-poll fetchers alike
   (MAG-4378). On a read only one without a `path` holds off: with a `path` it is a limit on one

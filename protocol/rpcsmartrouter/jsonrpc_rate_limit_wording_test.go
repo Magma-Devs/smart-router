@@ -2,7 +2,9 @@ package rpcsmartrouter
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -11,60 +13,87 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
+	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
+	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
+	"github.com/magma-Devs/smart-router/protocol/relaycore"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils/rand"
 )
 
-// rateLimitWordingBody is a node's JSON-RPC error that says it rate-limited us, with no HTTP 429
-// and no chain row behind it.
-func rateLimitWordingBody(message string) string {
-	return `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"` + message + `"}}`
-}
-
-// rateLimitWordings are messages a node's -32000 error said it rate-limited us with: no rate limit on
-// a client relay.
-var rateLimitWordings = []string{"rate limit exceeded", "Too many requests", "enhance_your_calm"}
-
-// TestJSONRPCWrite_RateLimitWordingIsNotSentAgain_MAG5487 broadcasts a write to two primaries that
-// both answer it inside an HTTP 200 with a JSON-RPC error saying they rate-limited us, with a backup
-// standing by. The wording is no rate limit (a rate limit is an HTTP 429 or a chain's own row), so
-// the all-rate-limited exception does not apply and the write goes out once per primary, never to
-// the backup. Read as a rate limit, every copy was one, and the write was sent again.
-func TestJSONRPCWrite_RateLimitWordingIsNotSentAgain_MAG5487(t *testing.T) {
-	rand.InitRandomSeed()
-	tc := writeInterfaceCases[0]
-	require.Equal(t, spectypes.APIInterfaceJsonRPC, tc.apiInterface, "setup: the JSON-RPC write case")
-	for _, message := range rateLimitWordings {
-		t.Run(message, func(t *testing.T) {
-			chainParser := tc.parser(t)
-			limited := writeUpstream{status: http.StatusOK, body: rateLimitWordingBody(message)}
-			first, second := limited, limited
-			first.name, second.name = "a-"+t.Name(), "b-"+t.Name()
-			backup := writeUpstream{name: "backup-" + t.Name(), status: http.StatusOK, body: tc.success}
-			hits := make([]int64, 3)
-			server := newWriteServer(t, tc, chainParser, []writeUpstream{first, second}, []writeUpstream{backup}, hits)
-
-			_, _ = sendWrite(t, tc, chainParser, server)
-			// Both copies were answered before the reply; a second send would have been decided
-			// before it too.
-			time.Sleep(100 * time.Millisecond)
-			require.Equal(t, int64(1), atomic.LoadInt64(&hits[0]), "the first primary received the write once")
-			require.Equal(t, int64(1), atomic.LoadInt64(&hits[1]), "the second primary received the write once")
-			require.Zero(t, atomic.LoadInt64(&hits[2]), "the write was sent again, to the backup")
-		})
+// newScoredRefusalTestServer is newRefusalTestServer that also returns the two providers, refuser
+// and peer, whose sessions a test reads for what they were scored.
+func newScoredRefusalTestServer(t *testing.T, chainParser chainlib.ChainParser, logs *metrics.RPCConsumerLogs, refuser, peer refusalReply) (*[2]int64, *RPCSmartRouterServer, [2]*routersession.ConsumerSessionsWithProvider) {
+	t.Helper()
+	ctx := context.Background()
+	hits := &[2]int64{}
+	var providers [2]*routersession.ConsumerSessionsWithProvider
+	rpcEndpoint := &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: spectypes.APIInterfaceJsonRPC}
+	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "ETH1")
+	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	tiers := []map[uint64]*routersession.ConsumerSessionsWithProvider{{}, {}}
+	for i, upstreamCfg := range []struct {
+		name  string
+		reply refusalReply
+	}{{"refuser", refuser}, {"peer", peer}} {
+		counter, reply := &hits[i], upstreamCfg.reply
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			atomic.AddInt64(counter, 1)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(reply.status)
+			_, _ = w.Write([]byte(reply.body))
+		}))
+		t.Cleanup(upstream.Close)
+		connection, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstream.URL}, 5, "")
+		require.NoError(t, err)
+		endpoint := &routersession.Endpoint{NetworkAddress: upstream.URL, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}
+		providers[i] = routersession.NewConsumerSessionWithProvider(upstreamCfg.name, []*routersession.Endpoint{endpoint}, 100000, 1, 1)
+		providers[i].StaticProvider = true
+		tiers[i][uint64(i)] = providers[i]
 	}
+	require.NoError(t, csm.UpdateAllProviders(1, tiers[0], tiers[1]))
+	return hits, &RPCSmartRouterServer{
+		listenEndpoint:     rpcEndpoint,
+		chainParser:        chainParser,
+		consistencyConfig:  relaycore.DefaultConsistencyValidationConfig(),
+		sessionManager:     csm,
+		rpcSmartRouterLogs: logs,
+	}, providers
 }
 
-// TestJSONRPCRead_RateLimitWordingHoldsNoProviderOff_MAG5487 sends a read to an upstream that
-// answers it inside an HTTP 200 with a JSON-RPC error saying it rate-limited us. The read still
-// goes to the peer, but the provider is not held off as if it had: the wording is no rate limit.
-func TestJSONRPCRead_RateLimitWordingHoldsNoProviderOff_MAG5487(t *testing.T) {
+// relayEndAttemptOutcome is the outcome relay_end gave the attempt asked of upstream, "" when none.
+func relayEndAttemptOutcome(t *testing.T, lines []string, upstream string) string {
+	t.Helper()
+	for _, line := range lines {
+		var event struct {
+			Attempts []struct {
+				Upstream string `json:"upstream"`
+				Outcome  string `json:"outcome"`
+			} `json:"attempts"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(line), &event))
+		for _, attempt := range event.Attempts {
+			if attempt.Upstream == upstream {
+				return attempt.Outcome
+			}
+		}
+	}
+	return ""
+}
+
+// TestJSONRPCRead_VendorRateLimitWordingIsHeldOffNotScored_MAG5487 sends a read to a vendor that
+// refuses it inside an HTTP 200 in words of its own, with no row of its own: Tatum's -16429 "Too many
+// requests to upstream", and an EVM provider's -32000 "Rate limit exceeded". The two wording rows
+// read them as rate limits until the release that ships MAG-5248 items 2 and 3, so the vendor is
+// held off, its attempt is rate_limited and its session takes no failure; the read goes to the peer.
+// Without the rows, the first was UNKNOWN_ERROR and scored, toward the session block, and the second
+// the -32000 row's NODE_SERVER_ERROR, which blames the endpoint.
+func TestJSONRPCRead_VendorRateLimitWordingIsHeldOffNotScored_MAG5487(t *testing.T) {
 	rand.InitRandomSeed()
 	ctx := context.Background()
 	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
 	require.NoError(t, err)
-
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, "ETH1", spectypes.APIInterfaceJsonRPC, noop, nil, "../../", nil)
 	if closeServer != nil {
@@ -72,21 +101,64 @@ func TestJSONRPCRead_RateLimitWordingHoldsNoProviderOff_MAG5487(t *testing.T) {
 	}
 	require.NoError(t, err)
 
-	for _, message := range rateLimitWordings {
-		t.Run(message, func(t *testing.T) {
+	for _, body := range []string{
+		`{"jsonrpc":"2.0","id":1,"error":{"code":-16429,"message":"Too many requests to upstream"}}`,
+		`{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"Rate limit exceeded"}}`,
+	} {
+		t.Run(body, func(t *testing.T) {
 			registry := withFreshRelayHoldoff(t)
-			refuser := refusalReply{http.StatusOK, rateLimitWordingBody(message)}
-			hits, server := newRefusalTestServer(t, chainParser, logs, refuser, refusalReply{http.StatusOK, refusalPeerAnswer})
+			read := captureRelayEnds(t)
+			hits, server, providers := newScoredRefusalTestServer(t, chainParser, logs, refusalReply{http.StatusOK, body}, refusalReply{http.StatusOK, refusalPeerAnswer})
 
 			result, sendErr := sendRefusalTestRequest(t, ctx, chainParser, server)
 			require.NoError(t, sendErr)
-			require.JSONEq(t, refusalPeerAnswer, string(result.Reply.Data), "the read is still retried on the peer")
+			require.JSONEq(t, refusalPeerAnswer, string(result.Reply.Data), "the read is answered by the peer")
 			require.Equal(t, [2]int64{1, 1}, loadRefusalHits(hits))
+			require.Equal(t, attemptOutcomeRateLimited, relayEndAttemptOutcome(t, read(), "refuser"))
 			for _, endpoint := range server.sessionManager.GetAllDirectRPCEndpoints() {
-				require.False(t, registry.HeldOff(endpoint.HoldoffKey, endpoint.Endpoint.NetworkAddress),
-					"%s was held off for wording that is no rate limit", endpoint.ProviderAddress)
+				require.Equal(t, endpoint.ProviderAddress == "refuser", registry.HeldOff(endpoint.HoldoffKey, endpoint.Endpoint.NetworkAddress),
+					"only the vendor that refused for rate is held off: %s", endpoint.ProviderAddress)
+			}
+			refuser := providers[0]
+			refuser.Lock.RLock()
+			defer refuser.Lock.RUnlock()
+			for _, session := range refuser.Sessions {
+				require.Empty(t, session.ConsecutiveErrors, "the vendor took a failure for its rate limit")
+			}
+			for _, endpoint := range refuser.Endpoints {
+				require.True(t, endpoint.HealthSnapshot().Enabled, "the vendor's endpoint was switched off")
 			}
 		})
+	}
+}
+
+// TestJSONRPCRead_ANodesEnhanceYourCalmHoldsNoProviderOff_MAG5487 sends a read to an upstream whose
+// JSON-RPC error inside an HTTP 200 says "enhance_your_calm". The read still goes to the peer, but the
+// provider is not held off: that HTTP/2 signal is the transport's, read from Go's own error, and a
+// node's words that quote it are no rate limit (MAG-5487). It was one until this change.
+func TestJSONRPCRead_ANodesEnhanceYourCalmHoldsNoProviderOff_MAG5487(t *testing.T) {
+	rand.InitRandomSeed()
+	ctx := context.Background()
+	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	require.NoError(t, err)
+	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, "ETH1", spectypes.APIInterfaceJsonRPC, noop, nil, "../../", nil)
+	if closeServer != nil {
+		defer closeServer()
+	}
+	require.NoError(t, err)
+
+	registry := withFreshRelayHoldoff(t)
+	refuser := refusalReply{http.StatusOK, `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"enhance_your_calm"}}`}
+	hits, server := newRefusalTestServer(t, chainParser, logs, refuser, refusalReply{http.StatusOK, refusalPeerAnswer})
+
+	result, sendErr := sendRefusalTestRequest(t, ctx, chainParser, server)
+	require.NoError(t, sendErr)
+	require.JSONEq(t, refusalPeerAnswer, string(result.Reply.Data), "the read is still retried on the peer")
+	require.Equal(t, [2]int64{1, 1}, loadRefusalHits(hits))
+	for _, endpoint := range server.sessionManager.GetAllDirectRPCEndpoints() {
+		require.False(t, registry.HeldOff(endpoint.HoldoffKey, endpoint.Endpoint.NetworkAddress),
+			"%s was held off for a node's words that quote an HTTP/2 signal", endpoint.ProviderAddress)
 	}
 }
 
@@ -133,9 +205,9 @@ func TestJSONRPCRead_ProviderRateLimitCodeHoldsTheProviderOff_MAG5487(t *testing
 // answers it inside an HTTP 200, with a peer behind it. A batch reply carries no one code, so it is a
 // rate limit when every element is one by its own code and message (common.JSONRPCBatchRateLimit):
 // the peer is asked, the client gets its data and the refusing provider is held off. Elements with
-// no code are read by their joined text: proxyd's sentence on an EVM chain is a rate limit, the
-// reason phrase is not. A batch with another error in it is no proof the upstream refused the batch.
-// Batch retries are off by default, so a batch that is not a rate limit is not asked again.
+// no code are read by their joined text. A batch with another error in it is no proof the upstream
+// refused the batch. Batch retries are off by default, so a batch that is not a rate limit is not
+// asked again.
 func TestJSONRPCReadBatch_EveryElementARateLimitIsOne_MAG5487(t *testing.T) {
 	rand.InitRandomSeed()
 	ctx := context.Background()
@@ -160,12 +232,15 @@ func TestJSONRPCReadBatch_EveryElementARateLimitIsOne_MAG5487(t *testing.T) {
 		second      string
 		rateLimited bool
 	}{
-		{"every element a mirrored 429", `"code":429,"message":"Too Many Requests"`, `"code":429,"message":"Too Many Requests"`, true},
-		{"every element Ankr's refusal", `"code":-32090,"message":"Too many requests"`, `"code":-32090,"message":"Too many requests"`, true},
+		// Read by the batch rule: no element's message has the words the wording rows read.
+		{"every element a mirrored 429", `"code":429,"message":"Your app has exceeded its capacity"`, `"code":429,"message":"Your app has exceeded its capacity"`, true},
 		{"every element QuickNode's refusal", `"code":-32007,"message":"50/second request limit reached"`, `"code":-32007,"message":"50/second request limit reached"`, true},
+		{"every element Ankr's refusal", `"code":-32090,"message":"Too many requests"`, `"code":-32090,"message":"Too many requests"`, true},
+		// No code: read by the batch's joined text, by the wording rows while they stand (MAG-5248).
 		{"no code, proxyd's sentence", `"message":"over rate limit"`, `"message":"over rate limit"`, true},
-		{"no code, the reason phrase", `"message":"Too Many Requests"`, `"message":"Too Many Requests"`, false},
-		{"a mirrored 429 beside another error", `"code":429,"message":"Too Many Requests"`, `"code":-32601,"message":"the method eth_chainId does not exist/is not available"`, false},
+		{"no code, the reason phrase", `"message":"Too Many Requests"`, `"message":"Too Many Requests"`, true},
+		// Not every element a rate limit, and no wording in the joined text: not one.
+		{"a mirrored 429 beside another error", `"code":429,"message":"Your app has exceeded its capacity"`, `"code":-32601,"message":"the method eth_chainId does not exist/is not available"`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			registry := withFreshRelayHoldoff(t)

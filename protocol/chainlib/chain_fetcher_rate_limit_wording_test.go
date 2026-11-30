@@ -11,11 +11,12 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// headReadRateLimitBodies are the replies measured in review, each inside an HTTP 200. Ankr's
-// -32090 "Too many requests" is decided by its provider row, the two -32000 bodies by their wording.
-// A client relay takes no wording (MAG-5487), but the router's own head and block-hash reads still
-// do (common.RateLimitWording): a hold-off recorded by mistake costs a poll, while a rate refusal
-// missed refuses the url at verification and fails every poll of its tracker (MAG-4165).
+// headReadRateLimitBodies are the replies measured in review, each inside an HTTP 200: Ankr's
+// -32090 "Too many requests" and two -32000 bodies in a node's words. The generic wording rows read
+// all three as rate limits until they go with MAG-5248 items 2 and 3 (MAG-5487); the router's own
+// head and block-hash reads keep reading the words then (common.RateLimitWording): a hold-off
+// recorded by mistake costs a poll, while a rate refusal missed refuses the url at verification
+// and fails every poll of its tracker (MAG-4165).
 var headReadRateLimitBodies = []string{
 	`{"jsonrpc":"2.0","id":1,"error":{"code":-32090,"message":"Too many requests"}}`,
 	`{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"Too many requests"}}`,
