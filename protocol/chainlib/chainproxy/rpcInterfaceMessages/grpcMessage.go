@@ -20,6 +20,7 @@ import (
 	"github.com/magma-Devs/smart-router/utils"
 
 	"google.golang.org/grpc/codes"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/types/dynamicpb"
 )
@@ -50,6 +51,18 @@ func (jm GrpcMessage) CheckResponseError(data []byte, httpStatusCode int) (hasEr
 	// grpc status code different than OK or 0 is a node error.
 	if httpStatusCode != 0 && httpStatusCode != http.StatusOK {
 		return true, ""
+	}
+	switch strings.TrimPrefix(jm.Path, "/") {
+	case CosmosGRPCBroadcastMethod:
+		if tx, ok := ReadCosmosBroadcastTx(data); !ok {
+			return true, "write reply does not decode as BroadcastTxResponse"
+		} else if tx.Code == 19 && tx.Codespace == "sdk" {
+			return false, ""
+		}
+	case "sui.rpc.v2.TransactionExecutionService/ExecuteTransaction":
+		if jm.IsChainListWrite() && !ProtoWireFields(data, func(protowire.Number, protowire.Type, uint64, []byte) {}) {
+			return true, "write reply does not decode as ExecuteTransactionResponse"
+		}
 	}
 	return checkGRPCBroadcast(jm.Path, data)
 }

@@ -1,6 +1,7 @@
 package rpcsmartrouter
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -361,7 +362,8 @@ func (rpcss *RPCSmartRouterServer) buildRelayEnd(ctx context.Context, in relayEn
 	var returned *relayEndAttempt
 	if served {
 		for i := range end.attempts {
-			if end.attempts[i].reply == in.result.Reply {
+			if end.attempts[i].reply == in.result.Reply ||
+				(end.apiInterface == spectypes.APIInterfaceGrpc && end.stateful && end.attempts[i].upstream == in.result.GetProvider() && end.attempts[i].reply != nil && bytes.Equal(end.attempts[i].reply.Data, in.result.Reply.Data)) {
 				end.attempts[i].returnedToClient = true
 				returned = &end.attempts[i]
 				break
@@ -379,12 +381,20 @@ func (rpcss *RPCSmartRouterServer) buildRelayEnd(ctx context.Context, in relayEn
 		end.replyBytes = len(reply)
 	}
 	end.readTransaction(in.protocolMessage, reply)
+	if end.apiInterface == spectypes.APIInterfaceGrpc && end.stateful {
+		for _, md := range in.result.GetReply().GetMetadata() {
+			if strings.EqualFold(md.Name, common.TX_HASH_HEADER_NAME) && end.txHash == "" {
+				end.txHash = md.Value
+			}
+		}
+	}
 	end.status = in.result.GetStatusCode()
 
 	// Every reason a write's outcome is unclear is one unclearWriteError, so match the type, not one value.
 	var unclearWrite *unclearWriteError
+	var grpcUnclear *common.GRPCWriteOutcomeUnknownError
 	switch {
-	case errors.As(in.err, &unclearWrite):
+	case errors.As(in.err, &unclearWrite) || errors.As(in.err, &grpcUnclear):
 		end.outcome = relayOutcomeWriteUnknown
 	case in.err == nil && !served:
 		end.outcome = relayOutcomeRouterError // neither an answer nor an error: the router lost the result
@@ -418,7 +428,12 @@ func (rpcss *RPCSmartRouterServer) buildRelayEnd(ctx context.Context, in relayEn
 		end.errorCode = relayEndWriteUnknownCode(in.cause, end.attempts, requestRanOutOfRoad(end.stopReason))
 		// Why the outcome is unknown (MAG-4380). REST's client reads this message; JSON-RPC's and
 		// Tendermint's read Part I's sentence, and this is the router's own account of it.
-		end.errorText = relayEndText(unclearWrite.Error())
+		if grpcUnclear != nil {
+			end.status = 2 // gRPC UNKNOWN, never UNAVAILABLE for a possibly submitted write.
+			end.errorText = relayEndText(grpcUnclear.Message)
+		} else {
+			end.errorText = relayEndText(unclearWrite.Error())
+		}
 	default:
 		cause := in.cause
 		if cause == nil {

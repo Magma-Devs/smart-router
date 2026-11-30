@@ -250,3 +250,21 @@ a value to `outcome` or to an attempt's `outcome` bumps it.
 | --- | --- |
 | 1 | First version (MAG-4400). |
 | 2 | `status` on a failed relay is the status the client gets: the upstream's own status when an upstream answered, `502` when every attempt failed in transport. Schema 1 wrote `0` when every attempt failed in transport (MAG-4218). |
+
+### gRPC write verdicts
+
+For a unary transaction send, `Router-Write-Outcome` reports `accepted`, `unknown`,
+`rejected`, or `not_sent` across the single provider fan-out. An accepted copy wins;
+otherwise any copy that may have run makes the verdict unknown. Only transport
+proof that no stream opened permits `not_sent`. The router never resends a write.
+An ambiguous write returns gRPC `UNKNOWN` with `OUTCOME_UNKNOWN` and lookup advice,
+including `Router-Tx-Hash` when available. The audit event records `write_unknown`
+and status `2`, while each attempt retains the node's original status and message.
+
+Sui uses its bundled write rows and an 80-second attempt budget. Its hash comes
+from the selected reply or the request's BCS transaction bytes; structured requests
+without BCS can have no computed hash. Cosmos `BroadcastTx` reads `tx_response`
+without reflection and falls back to SHA-256 of the request's `tx_bytes` for its hash.
+An in-block response, code 0, or code 19 is accepted; SDK code 5 is rejected;
+other nonzero codes remain unknown. Without a matching chain status row,
+`INVALID_ARGUMENT` retains the upstream response without an outcome header.
