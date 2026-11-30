@@ -1657,7 +1657,10 @@ func (c *writeCutOffs) add(protocolError relaycore.RelayError, ranOutOfRoad bool
 		c.timedOut++
 	case protocolError.RouterError == common.RouterErrorConnectionReset,
 		protocolError.RouterError == common.RouterErrorConnectionClosed,
-		protocolError.RouterError == common.RouterErrorNodeBadGateway:
+		protocolError.RouterError == common.RouterErrorNodeBadGateway,
+		// The server reset the stream or closed the connection to slow us down (ENHANCE_YOUR_CALM),
+		// after it had taken the request (MAG-5487).
+		protocolError.RouterError == common.RouterErrorNodeHTTP2RateLimited:
 		c.lost++
 	}
 }
@@ -2265,6 +2268,8 @@ func (rpcss *RPCSmartRouterServer) ProcessRelaySend(ctx context.Context, protoco
 	// make sure all of the child contexts are cancelled when we exit
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	// One holder for the request's GraphQL read faults, shared by all its attempts (MAG-5417).
+	ctx = withReadFaultHolder(ctx)
 	usedProviders := routersession.NewUsedProviders(protocolMessage)
 	usedProviders.SetChainID(rpcss.listenEndpoint.ChainID)
 
@@ -6619,8 +6624,20 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 		// 429, took the transport branch before this point. So the node replied and the reply carried
 		// its own failure: that is the definition of node-error, and unreachable is unrepresentable
 		// here by construction — a stronger guarantee than the category check the other arms need.
-		targetEndpoint.MarkUnhealthy(routersession.EndpointDisableNodeError)
+		//
+		// A GraphQL read's fault read from an errors document is held until another provider
+		// answers the same request, and counts only then (MAG-5417, readFaultHolder). The router's
+		// own health check is not a client request, and counts at once as before.
+		strike := func() { targetEndpoint.MarkUnhealthy(routersession.EndpointDisableNodeError) }
+		if routerHealthCheck || !readFaultInErrorsDocument(chainMessage, result) || !readFaultHolderOf(ctx).hold(strike) {
+			strike()
+		}
 	} else if targetEndpoint != nil && relayProvesEndpointHealthy(result) {
+		// This answer settles the faults other providers gave the same request: each held strike
+		// now counts (readFaultHolder).
+		if !routerHealthCheck {
+			readFaultHolderOf(ctx).answer()
+		}
 		// Reset only on POSITIVE proof the endpoint served — see relayProvesEndpointHealthy for why
 		// this is no longer the negation of the failure gate.
 		//
@@ -7802,13 +7819,15 @@ func (rpcss *RPCSmartRouterServer) holdoffProviderKey(provider string) string {
 }
 
 // isRateLimitedRelayOutcome reports whether the relay attempt was refused for rate, in
-// either shape it arrives: a typed HTTP 429 error, or a 2xx-body / gRPC classification
-// that set IsRateLimited.
+// any shape it arrives: a typed HTTP 429 error, a 2xx-body / gRPC classification that set
+// IsRateLimited, or the transport's own rate refusal, a server's HTTP/2 ENHANCE_YOUR_CALM, which
+// has neither: it ends the attempt as a transport error the connection rows read as a rate limit
+// (common.DetectConnectionError, MAG-5487).
 func isRateLimitedRelayOutcome(err error, relayResult *common.RelayResult) bool {
 	if relayResult != nil && relayResult.IsRateLimited {
 		return true
 	}
-	return err != nil && errors.Is(err, common.StatusCodeError429)
+	return err != nil && (errors.Is(err, common.StatusCodeError429) || common.DetectConnectionError(err).IsRateLimited())
 }
 
 // isDataScopeRelayOutcome reports an answer that the endpoint does not hold the requested data

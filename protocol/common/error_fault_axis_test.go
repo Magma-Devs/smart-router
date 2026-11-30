@@ -46,6 +46,7 @@ var faultAxisTable = []faultAxisCase{
 	// Not the endpoint's fault — healthy, just busy. Layer 6 owns these.
 	{2005, "NODE_RATE_LIMITED", SubCategoryRateLimit, true, "retryable AND rate limited"},
 	{2011, "NODE_LIMIT_EXCEEDED", SubCategoryRateLimit, false, "non-retryable AND rate limited"},
+	{2025, "NODE_HTTP2_RATE_LIMITED", SubCategoryRateLimit, true, "HTTP/2 ENHANCE_YOUR_CALM: held off, and a write cut off by it may have run (MAG-5487)"},
 
 	// Not the endpoint's fault — it answered truthfully about what it holds.
 	{2012, "NODE_RESOURCE_NOT_FOUND", SubCategoryDataScope, true, ""},
