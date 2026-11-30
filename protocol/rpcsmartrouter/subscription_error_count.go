@@ -35,7 +35,7 @@ func subscriptionNodeErrorVerdict(chainID, apiInterface, method string, isWrite 
 			record = records[0]
 		}
 	}
-	verdict := common.ClassifyInOrder(nil, common.GetChainFamilyOrDefault(chainID), record, common.ReplyContext{Method: method, IsWrite: isWrite})
+	verdict := common.ClassifyInOrderIn(nil, common.ChainScopeOf(chainID), record, common.ReplyContext{Method: method, IsWrite: isWrite})
 	return verdict.Classified()
 }
 

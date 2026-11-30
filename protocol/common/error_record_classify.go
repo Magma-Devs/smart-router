@@ -43,6 +43,13 @@ func (rr *RelayResult) ApplyNodeErrorClassificationForInterface(family ChainFami
 //   - GraphQL rows read the HTTP status; the interface's own rows (OwnClassification, MAG-5121)
 //     decide before this is asked, as today.
 func ClassifyRecord(family ChainFamily, record ErrorRecord) *RouterError {
+	return ClassifyRecordIn(FamilyScope(family), record)
+}
+
+// ClassifyRecordIn is ClassifyRecord in the chain's scope, as ClassifyErrorIn is ClassifyError's: a
+// caller that knows the chain passes ChainScopeOf, so a chain of another family that serves EVM
+// JSON-RPC reads the EVM node software's rows.
+func ClassifyRecordIn(scope ChainScope, record ErrorRecord) *RouterError {
 	transport := ApiInterfaceToTransport(record.Interface)
 	code := record.Status
 	if transport == TransportGRPC && record.GRPCCode != 0 {
@@ -64,7 +71,7 @@ func ClassifyRecord(family ChainFamily, record ErrorRecord) *RouterError {
 			message = fmt.Sprintf("HTTP %d: %s", record.Status, message)
 		}
 	}
-	return ClassifyError(nil, family, transport, code, message)
+	return ClassifyErrorIn(nil, scope, transport, code, message)
 }
 
 // RecordInterfaceOf is the api interface a classifier transport stands for when a reader knows only

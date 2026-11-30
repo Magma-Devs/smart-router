@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcclient"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
@@ -302,4 +303,35 @@ func TestSubscribeTransportFailureIsNotCounted(t *testing.T) {
 
 	manager.countRefusedSubscribe("subscribe", false, fmt.Errorf("upstream subscribe failed: %w", errors.New("websocket: close 1006 (abnormal closure)")))
 	require.Empty(t, counted())
+}
+
+// A subscription's node error is read in the chain's scope (common.ChainScopeOf), as a relay's reply
+// is (MAG-5489): on a chain that serves EVM JSON-RPC, whatever its family, geth's -32000 is the EVM
+// node software's server error and "already known" its duplicate. COSMOSEVM imports COSMOSSDK50 and
+// then ETH1, as Sei does; NEWEVMRPC is ETH1's spec under a name no family covers. Read by the family
+// alone, both were UNKNOWN_ERROR. The counter and relay_end name the same verdict. COSMOSHUB serves
+// no EVM JSON-RPC and reads neither row.
+func TestSubscriptionNodeErrorIsReadInTheChainsScope(t *testing.T) {
+	evmJSONRPCTestParsers(t)
+	for _, tc := range []struct {
+		chainID, message, want string
+	}{
+		{"COSMOSEVM", "already known", "CHAIN_TX_ALREADY_KNOWN"},
+		{"COSMOSEVM", "subscription ended by the node", "NODE_SERVER_ERROR"},
+		{"NEWEVMRPC", "already known", "CHAIN_TX_ALREADY_KNOWN"},
+		{"NEWEVMRPC", "subscription ended by the node", "NODE_SERVER_ERROR"},
+		{"COSMOSHUB", "already known", "UNKNOWN_ERROR"},
+		{"COSMOSHUB", "subscription ended by the node", "UNKNOWN_ERROR"},
+	} {
+		t.Run(tc.chainID+"/"+tc.message, func(t *testing.T) {
+			nodeErr := &rpcclient.JsonError{Code: -32000, Message: tc.message}
+			counted := captureCountedErrors(t)
+			require.Equal(t, tc.want, countSubscriptionNodeError(tc.chainID, spectypes.APIInterfaceJsonRPC, "eth_subscribe", false, nodeErr).Name)
+			require.Equal(t, []countedError{{name: tc.want, chainID: tc.chainID, apiInterface: spectypes.APIInterfaceJsonRPC, source: common.ErrorSourceSubscription}}, counted())
+
+			server := &RPCSmartRouterServer{listenEndpoint: &routersession.RPCEndpoint{ChainID: tc.chainID, ApiInterface: spectypes.APIInterfaceJsonRPC}}
+			attempt := server.subscriptionAttempt(chainlib.SubscriptionUpstreamRecord{Upstream: "node-ws", Sent: true, Err: nodeErr}, time.Now(), true, nil)
+			require.Equal(t, tc.want, attempt.routerError.Name, "relay_end names the counted verdict")
+		})
+	}
 }
