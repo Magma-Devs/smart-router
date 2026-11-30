@@ -220,7 +220,7 @@ func TestDirectRPCRelaySender_BroadcastRefusalVerdicts(t *testing.T) {
 		{name: "broadcast_tx_commit ran and failed", path: commitPath, reply: []byte(tmCommitRanOut), wantHealthy: true},
 		{name: "broadcast_tx_commit check_tx code 32", path: commitPath, reply: []byte(tmCommitRefused), wantNodeError: true},
 		{name: "BroadcastTx accepted", path: grpcBroadcast(), reply: grpcBroadcastAccepted, wantHealthy: true},
-		{name: "BroadcastTx code 19", path: grpcBroadcast(), reply: grpcBroadcastInMempool, wantNodeError: false},
+		{name: "BroadcastTx code 19", path: grpcBroadcast(), reply: grpcBroadcastInMempool, wantNodeError: false, wantHealthy: true},
 		{name: "BroadcastTx code 32", path: grpcBroadcast(), reply: grpcBroadcastSequence, wantNodeError: true},
 		{name: "BroadcastTx in a block, failed", path: grpcBroadcast(), reply: grpcBroadcastRanOut, wantHealthy: true},
 		{name: "broadcasttransaction accepted", path: tronTx, reply: []byte(tronTxAccepted), wantHealthy: true},

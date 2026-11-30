@@ -108,10 +108,6 @@ func broadcastRefusalCases() []broadcastRefusalCase {
 			refusal: []byte(tendermintCommitRefused), acceptance: []byte(tendermintCommitApplied),
 		},
 		{
-			name: "BroadcastTx, code 19", spec: grpcSpec, apiInterface: spectypes.APIInterfaceGrpc, url: grpcBroadcast, body: grpcRequest,
-			refusal: cosmosBroadcastTxReply(0, "sdk", 19, ""), acceptance: cosmosBroadcastTxReply(0, "", 0, "[]"),
-		},
-		{
 			name: "BroadcastTx, code 32", spec: grpcSpec, apiInterface: spectypes.APIInterfaceGrpc, url: grpcBroadcast, body: grpcRequest,
 			refusal:    cosmosBroadcastTxReply(0, "sdk", 32, "account sequence mismatch, expected 7, got 6: incorrect account sequence"),
 			acceptance: cosmosBroadcastTxReply(0, "", 0, "[]"),
@@ -214,4 +210,19 @@ func TestStatefulBroadcastTxCommitThatRanIsTheAnswer(t *testing.T) {
 // status each of these nodes answers a refusal with.
 func deliverReply(relayProcessor *RelayProcessor, provider string, body []byte) {
 	deliverJsonrpcReply(relayProcessor, provider, string(body))
+}
+
+// Code 19 is an accepted transaction already in the mempool, so no sibling needs to finish.
+func TestStatefulBroadcastAlreadyInMempoolIsAccepted(t *testing.T) {
+	spec := chainlib.CreateMockCosmosBroadcastSpec("COSMOSBCASTG", spectypes.APIInterfaceGrpc)
+	processor := newStatefulBroadcastProcessor(t, spec, spectypes.APIInterfaceGrpc, "cosmos.tx.v1beta1.Service/BroadcastTx", string([]byte{10, 2, 1, 2, 16, 2}), "")
+	reply := cosmosBroadcastTxReply(0, "sdk", 19, "")
+	deliverReply(processor, refusingNode, reply)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	require.NoError(t, processor.WaitForResults(ctx))
+	result, err := processor.ProcessingResult()
+	require.NoError(t, err)
+	require.False(t, result.IsNodeError)
+	require.Equal(t, reply, result.Reply.Data)
 }

@@ -268,3 +268,13 @@ without reflection and falls back to SHA-256 of the request's `tx_bytes` for its
 An in-block response, code 0, or code 19 is accepted; SDK code 5 is rejected;
 other nonzero codes remain unknown. Without a matching chain status row,
 `INVALID_ARGUMENT` retains the upstream response without an outcome header.
+
+Concordium `SendBlockItem` also falls back to SHA-256 of `raw_block_item` (field 5),
+the canonical block-item bytes emitted by Concordium SDKs. Both binary requests
+and protobuf JSON byte fields are supported. Legacy structured Concordium fields
+are not hashed as protobuf: that would produce an id the chain does not recognize.
+They require canonical chain serialization before a request-derived hash can be
+reported. The router leaves the hash empty when no such bytes or reply hash exist.
+
+Upstream gRPC nodes can optionally set `grpc-config.max-receive-message-size` in
+bytes; zero retains the default 512 MiB limit.

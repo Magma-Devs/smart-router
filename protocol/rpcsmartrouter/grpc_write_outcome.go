@@ -2,6 +2,7 @@ package rpcsmartrouter
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"strings"
@@ -186,12 +187,10 @@ func (rpcss *RPCSmartRouterServer) finishGRPCWrite(msg chainlib.ProtocolMessage,
 	event := relayEnd{apiInterface: spectypes.APIInterfaceGrpc, stateful: true}
 	event.readTransaction(msg, stamped.Reply.Data)
 	hash := event.txHash
-	if hash == "" && strings.TrimPrefix(gm.Path, "/") == cosmosGRPCBroadcastMethod {
-		if tx, found := protoWireBytesField(gm.Msg, 1); found {
-			sum := sha256.Sum256(tx)
-			hash = strings.ToUpper(hex.EncodeToString(sum[:]))
-		}
+	if hash == "" {
+		hash = grpcWriteRequestHash(gm)
 	}
+
 	metadata := stamped.Reply.Metadata[:0]
 	for _, md := range stamped.Reply.Metadata {
 		if !strings.EqualFold(md.Name, common.WRITE_OUTCOME_HEADER_NAME) && !strings.EqualFold(md.Name, common.TX_HASH_HEADER_NAME) {
@@ -205,4 +204,73 @@ func (rpcss *RPCSmartRouterServer) finishGRPCWrite(msg chainlib.ProtocolMessage,
 		return &stamped, &common.GRPCWriteOutcomeUnknownError{Message: "OUTCOME_UNKNOWN: " + unknownWriteMessage(hash)}
 	}
 	return &stamped, cause
+}
+
+// grpcWriteRequestHash hashes the signed bytes, never the protobuf envelope. Concordium's
+// raw_block_item already includes the block-item kind (SDK Transaction.serializeBlockItem);
+// its transaction id is SHA-256 of those bytes. JSON byte fields use protobuf base64.
+func grpcWriteRequestHash(gm *rpcInterfaceMessages.GrpcMessage) string {
+	method := strings.TrimPrefix(gm.Path, "/")
+	field := protowire.Number(1)
+	key, camel := "tx_bytes", "txBytes"
+	if method == concordiumGRPCSendMethod {
+		field = 5
+		key = "raw_block_item"
+		camel = "rawBlockItem"
+	} else if method != cosmosGRPCBroadcastMethod {
+		return ""
+	}
+	var raw []byte
+	if routersession.GRPCRequestNeedsDescriptor(gm.Msg) {
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(gm.Msg, &fields) != nil {
+			return ""
+		}
+		encoded := fields[key]
+		if encoded == nil {
+			encoded = fields[camel]
+		}
+		var value string
+		if json.Unmarshal(encoded, &value) != nil {
+			return ""
+		}
+		var err error
+		raw, err = base64.StdEncoding.DecodeString(value)
+		if err != nil {
+			raw, err = base64.RawStdEncoding.DecodeString(value)
+		}
+		if err != nil {
+			raw, err = base64.URLEncoding.DecodeString(value)
+		}
+		if err != nil {
+			raw, err = base64.RawURLEncoding.DecodeString(value)
+		}
+		if err != nil {
+			return ""
+		}
+	} else {
+		if method == concordiumGRPCSendMethod {
+			if !rpcInterfaceMessages.ProtoWireFields(gm.Msg, func(num protowire.Number, typ protowire.Type, _ uint64, value []byte) {
+				if num >= 1 && num <= 5 {
+					raw = nil
+					if num == 5 && typ == protowire.BytesType {
+						raw = value
+					}
+				}
+			}) {
+				return ""
+			}
+		} else {
+			raw, _ = protoWireBytesField(gm.Msg, field)
+		}
+	}
+	if len(raw) == 0 {
+		return ""
+	}
+	sum := sha256.Sum256(raw)
+	hash := hex.EncodeToString(sum[:])
+	if method == cosmosGRPCBroadcastMethod {
+		hash = strings.ToUpper(hash)
+	}
+	return hash
 }

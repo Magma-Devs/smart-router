@@ -107,7 +107,11 @@ func (ac *AuthConfig) GRPCTransportCredentials(secure bool) grpc.DialOption {
 func (nodeUrl *NodeUrl) GRPCDialOptions(transport grpc.DialOption, extra ...grpc.DialOption) []grpc.DialOption {
 	authOpts := nodeUrl.GrpcAuthDialOptions()
 	opts := make([]grpc.DialOption, 0, 2+len(authOpts)+len(extra))
-	opts = append(opts, transport, grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(GRPCMaxCallRecvMsgSize)))
+	limit := GRPCMaxCallRecvMsgSize
+	if nodeUrl.GrpcConfig.MaxReceiveMessageSize > 0 {
+		limit = nodeUrl.GrpcConfig.MaxReceiveMessageSize
+	}
+	opts = append(opts, transport, grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(limit)))
 	opts = append(opts, authOpts...)
 	return append(opts, extra...)
 }

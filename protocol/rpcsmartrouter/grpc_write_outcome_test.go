@@ -10,6 +10,7 @@ import (
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/stretchr/testify/require"
+	"strings"
 	"testing"
 )
 
@@ -100,4 +101,29 @@ func TestFinishGRPCWriteAcceptedBeatsRefusal(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, relayEndHexBytes(t, suiGRPCExecutedSuccess), result.Reply.Data)
 	require.Contains(t, result.Reply.Metadata, pairingtypes.Metadata{Name: common.WRITE_OUTCOME_HEADER_NAME, Value: writeOutcomeAccepted})
+}
+
+func TestGRPCWriteRequestHash(t *testing.T) {
+	// SHA-256("abc"), independent of the protobuf envelope and its field order.
+	const lower = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+	for _, tc := range []struct {
+		name, method string
+		body         []byte
+		want         string
+	}{
+		{"Concordium wire", concordiumGRPCSendMethod, []byte{42, 3, 'a', 'b', 'c'}, lower},
+		{"Concordium protojson", concordiumGRPCSendMethod, []byte(`{"rawBlockItem":"YWJj"}`), lower},
+		{"Concordium snake case", concordiumGRPCSendMethod, []byte(`{"raw_block_item":"YWJj"}`), lower},
+		{"Cosmos wire", cosmosGRPCBroadcastMethod, []byte{10, 3, 'a', 'b', 'c', 16, 2}, strings.ToUpper(lower)},
+		{"Cosmos protojson", cosmosGRPCBroadcastMethod, []byte(`{"txBytes":"YWJj","mode":"BROADCAST_MODE_SYNC"}`), strings.ToUpper(lower)},
+		{"later structured oneof replaces raw", concordiumGRPCSendMethod, []byte{42, 3, 'a', 'b', 'c', 10, 0}, ""},
+		{"empty", concordiumGRPCSendMethod, []byte{42, 0}, ""},
+		{"invalid base64", concordiumGRPCSendMethod, []byte(`{"rawBlockItem":"?"}`), ""},
+		{"structured is not serialized bytes", concordiumGRPCSendMethod, []byte{10, 2, 8, 1}, ""},
+		{"malformed wire", concordiumGRPCSendMethod, []byte{42, 10, 1}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, grpcWriteRequestHash(&rpcInterfaceMessages.GrpcMessage{Path: tc.method, Msg: tc.body}))
+		})
+	}
 }

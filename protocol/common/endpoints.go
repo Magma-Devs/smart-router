@@ -407,6 +407,9 @@ func (ac *AuthConfig) AddAuthPath(url string) string {
 // GrpcConfig holds gRPC-specific configuration for direct gRPC connections.
 // Used by the smart router for direct connections to gRPC endpoints (Cosmos SDK, Solana, etc.)
 type GrpcConfig struct {
+	// MaxReceiveMessageSize overrides the upstream response limit in bytes. Zero keeps 512 MiB.
+	MaxReceiveMessageSize int `yaml:"max-receive-message-size,omitempty" json:"max-receive-message-size,omitempty" mapstructure:"max-receive-message-size"`
+
 	// DescriptorSource specifies how to obtain protobuf descriptors for dynamic message handling.
 	// Options:
 	//   - "reflection" (default): Use gRPC server reflection to auto-discover proto definitions.
@@ -494,6 +497,9 @@ func (gc *GrpcConfig) Validate() error {
 		return nil
 	}
 
+	if gc.MaxReceiveMessageSize < 0 {
+		return fmt.Errorf("grpc-config.max-receive-message-size must not be negative")
+	}
 	// Validate descriptor source
 	source := gc.GetDescriptorSource()
 	switch source {
