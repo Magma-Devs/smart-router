@@ -335,9 +335,13 @@ func TestStatefulBroadcastWaitsThroughARateLimit(t *testing.T) {
 				result, err := sendWrite(t, tc, chainParser, server)
 				require.Error(t, err, "no provider executed the write")
 				require.NotNil(t, result)
-				if writeOutcomeStatedOn(tc.apiInterface) {
+				switch {
+				case writeOutcomeStatedOn(tc.apiInterface):
 					requireUnknownWriteResult(t, result)
-				} else {
+				case tc.apiInterface == spectypes.APIInterfaceGraphQL:
+					// A 429 does not prove the node did not run the write (MAG-5122).
+					requireGraphQLUnknownWriteResult(t, result)
+				default:
 					require.Equal(t, http.StatusTooManyRequests, result.StatusCode,
 						"every provider refused for rate: the client gets the node's own 429, not a router-made 503 (MAG-4481)")
 				}
