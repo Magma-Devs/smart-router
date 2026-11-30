@@ -195,7 +195,9 @@ var chainErrorMappings = map[ChainFamily][]errorMapping{
 		{MessageRegex(`^(?:HTTP \d+: )?class [\w.$]+ : `), RouterErrorNodeUnrecognizedError},
 	},
 	ChainFamilyNEAR: {
-		// Source: NEAR RPC docs — matched by error.cause.name in message
+		// Source: NEAR RPC docs. nearcore names the error in error.cause.name and writes only
+		// "Server error" in error.message; rpcInterfaceMessages.CheckNEARResponseError adds the name
+		// to the text these rows read: "Server error: UNKNOWN_BLOCK" (MAG-4253).
 		{MessageContains("UNKNOWN_BLOCK"), RouterErrorChainNEARUnknownBlock},
 		{MessageContains("UNKNOWN_CHUNK"), RouterErrorChainNEARUnknownChunk},
 		{MessageContains("INVALID_SHARD_ID"), RouterErrorChainNEARInvalidShardID},

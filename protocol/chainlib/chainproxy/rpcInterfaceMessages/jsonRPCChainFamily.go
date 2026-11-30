@@ -14,8 +14,9 @@ var ErrJsonrpcBatchRefused = errors.New("this chain does not accept that request
 // the families the error registry uses, so the JSON-RPC parser stays chain-agnostic. A family
 // without an entry gets the envelope rule and accepts any batch.
 var jsonrpcChainFamilyRules = map[common.ChainFamily]struct {
-	responseErrorChecker func(msg *JsonrpcMessage) func(data []byte, httpStatusCode int) (hasError bool, errorMessage string)
-	checkBatch           func(msgs []JsonrpcMessage) error
+	responseErrorChecker      func(msg *JsonrpcMessage) func(data []byte, httpStatusCode int) (hasError bool, errorMessage string)
+	batchResponseErrorChecker func(data []byte, httpStatusCode int) (bool, string)
+	checkBatch                func(msgs []JsonrpcMessage) error
 }{
 	common.ChainFamilyXRP: {
 		responseErrorChecker: func(msg *JsonrpcMessage) func(data []byte, httpStatusCode int) (bool, string) {
@@ -28,6 +29,12 @@ var jsonrpcChainFamilyRules = map[common.ChainFamily]struct {
 			return msg.CheckStellarResponseError
 		},
 	},
+	common.ChainFamilyNEAR: {
+		responseErrorChecker: func(msg *JsonrpcMessage) func(data []byte, httpStatusCode int) (bool, string) {
+			return msg.CheckNEARResponseError
+		},
+		batchResponseErrorChecker: checkNEARBatchResponseError,
+	},
 }
 
 // JsonrpcResponseErrorChecker returns the classifier for a single JSON-RPC reply on a chain of the
@@ -37,6 +44,14 @@ func JsonrpcResponseErrorChecker(family common.ChainFamily, msg *JsonrpcMessage)
 		return rules.responseErrorChecker(msg)
 	}
 	return msg.CheckResponseError
+}
+
+// JsonrpcBatchResponseErrorChecker selects the family's element semantics for batch replies.
+func JsonrpcBatchResponseErrorChecker(family common.ChainFamily) func([]byte, int) (bool, string) {
+	if check := jsonrpcChainFamilyRules[family].batchResponseErrorChecker; check != nil {
+		return check
+	}
+	return CheckResponseErrorForJsonRpcBatch
 }
 
 // CheckJsonrpcBatch returns an error wrapping ErrJsonrpcBatchRefused when a chain of the given family
