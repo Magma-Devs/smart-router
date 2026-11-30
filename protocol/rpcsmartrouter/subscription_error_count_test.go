@@ -223,7 +223,9 @@ func relayGetBalance(t *testing.T, server *RPCSmartRouterServer) {
 
 // PRD §8.2's WebSocket gate on tendermintrpc: the error frame is injected into the subscription's
 // error channel, as a CometBFT node ending the subscription delivers it, and is counted under the
-// manager's own interface with source="subscription"; the subscription still ends.
+// manager's own interface with source="subscription"; the subscription still ends. -32000 is the EVM
+// node software's server error, and COSMOSHUB serves no EVM JSON-RPC, so no row reads CometBFT's
+// -32000: UNKNOWN_ERROR, as a relay's reply reads on such a chain (MAG-5489).
 func TestTendermintSubscriptionErrorFrameIsCountedAsTheSubscriptions(t *testing.T) {
 	manager := NewDirectWSSubscriptionManager(getTestMetricsManager(), "tendermintrpc", "COSMOSHUB", "tendermintrpc",
 		[]*common.NodeUrl{{Url: "wss://cometbft.example/websocket"}}, nil, nil, nil)
@@ -270,8 +272,8 @@ func TestTendermintSubscriptionErrorFrameIsCountedAsTheSubscriptions(t *testing.
 	_, stillOpen := manager.activeSubscriptions[hp]
 	manager.lock.RUnlock()
 	require.False(t, stillOpen, "the node ended it: cleaned up, not restored")
-	require.Equal(t, []countedError{{name: "NODE_SERVER_ERROR", chainID: "COSMOSHUB", apiInterface: spectypes.APIInterfaceTendermintRPC, source: common.ErrorSourceSubscription}}, counted())
-	require.Equal(t, []reportedFrame{{method: "subscribe", nodeCode: -32000, errorName: "NODE_SERVER_ERROR"}}, reported)
+	require.Equal(t, []countedError{{name: "UNKNOWN_ERROR", chainID: "COSMOSHUB", apiInterface: spectypes.APIInterfaceTendermintRPC, source: common.ErrorSourceSubscription}}, counted())
+	require.Equal(t, []reportedFrame{{method: "subscribe", nodeCode: -32000, errorName: "UNKNOWN_ERROR"}}, reported)
 }
 
 // A subscribe a CometBFT node refuses with a JSON-RPC error is counted under tendermintrpc, through
