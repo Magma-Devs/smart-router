@@ -1123,14 +1123,19 @@ func (w *WebSocketDirectRPCConnection) SetXRPLWebSocketFlattening() {
 // callUpstream sends reqMsg over client, flattening it first when this connection is talking to
 // an XRP Ledger node over wss:// (see SetXRPLWebSocketFlattening) and the request has rippled's
 // usual single params object. Every other request — including XRP's own no-argument commands —
-// goes out the ordinary nested-params path unchanged.
+// goes out the ordinary nested-params path unchanged, and on an XRP Ledger connection its reply's
+// error is read as rippled writes it, as the flattened path reads it (rpcclient.ReadRippledError).
 func (w *WebSocketDirectRPCConnection) callUpstream(ctx context.Context, client *rpcclient.Client, wireID json.RawMessage, reqMsg rpcInterfaceMessages.JsonrpcMessage) (*rpcclient.JsonrpcMessage, error) {
 	if w.xrplWebSocketFlattening {
 		if fields, ok := rpcInterfaceMessages.FlattenXRPLWebSocketParams(reqMsg.Params); ok {
 			return client.CallContextFlat(ctx, wireID, reqMsg.Method, fields)
 		}
 	}
-	return client.CallContext(ctx, wireID, reqMsg.Method, reqMsg.Params, w.isJsonRPC, false)
+	resp, err := client.CallContext(ctx, wireID, reqMsg.Method, reqMsg.Params, w.isJsonRPC, false)
+	if err == nil && w.xrplWebSocketFlattening {
+		resp = rpcclient.ReadRippledError(resp)
+	}
+	return resp, err
 }
 
 // ensureClient lazily dials the WebSocket on first use and caches the resulting

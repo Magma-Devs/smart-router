@@ -202,7 +202,7 @@ any relay, and its fields from what the subscription manager did:
 | answered from a subscription already open upstream: a second client's identical subscribe | `ok` | the open subscription's upstream | none |
 | answered itself: an unsubscribe while other clients share the subscription, an unsubscribe-all | `ok` | `""` | none |
 | sent the request and it failed upstream, including a node's JSON-RPC refusal, which the router does not pass through | `no_answer` | `""` | one, with the failure |
-| sent nothing: its rate limit or subscription caps, no WebSocket upstream configured, an unknown subscription id | `rejected_before_dispatch` | `""` | none |
+| sent nothing: its rate limit or subscription caps, no WebSocket upstream configured, an unknown subscription id; on an XRP Ledger chain also params it would not send (that name nothing to follow, or what no node reads), a client's cap on XRP Ledger subscriptions, and a url whose every connection carries a subscription | `rejected_before_dispatch` | `""` | none |
 | got an answer upstream and then failed to set the subscription up | `router_error`, `PROTOCOL_SUBSCRIPTION_INIT_FAILED` | `""` | one |
 | failed to tear a client's subscriptions down for an unsubscribe-all | `router_error`, `PROTOCOL_SUBSCRIPTION_CLEANUP_FAILED` | `""` | none |
 

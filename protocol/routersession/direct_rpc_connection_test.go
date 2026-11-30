@@ -950,3 +950,122 @@ func TestHTTPStatusError_UnwrapIsScopedToRateLimits(t *testing.T) {
 	_, ok = common.RetryAfterFrom(noHeader)
 	require.False(t, ok, "no header means no opinion, not zero delay")
 }
+
+// A rippled error over wss:// reaches the relay as a JSON-RPC error that carries rippled's name and
+// detail. rippled puts an error's name at the reply's top level as a string, where a
+// JSON-RPC error is an object: decoded as one, it came out empty, so the relay's reply carried an
+// error with no code and no message, and the registry read nothing in it. The XRP rows read the
+// name: an account this node does not hold is a data-scope answer, retried and not blamed.
+func TestWebSocketSendRequest_XRPLErrorFrameKeepsRippledsError(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		for {
+			_, msg, err := c.ReadMessage()
+			if err != nil {
+				return
+			}
+			var req struct {
+				ID json.RawMessage `json:"id"`
+			}
+			if err := json.Unmarshal(msg, &req); err != nil {
+				return
+			}
+			frame := fmt.Sprintf(`{"error":"actNotFound","error_code":19,"error_message":"Account not found.","id":%s,"status":"error","type":"response"}`, string(req.ID))
+			if err := c.WriteMessage(websocket.TextMessage, []byte(frame)); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := NewDirectRPCConnection(ctx, common.NodeUrl{Url: "ws" + strings.TrimPrefix(srv.URL, "http")}, 5, "")
+	require.NoError(t, err)
+	defer conn.Close()
+	wsConn, ok := conn.(*WebSocketDirectRPCConnection)
+	require.True(t, ok)
+	wsConn.SetXRPLWebSocketFlattening()
+
+	resp, err := conn.SendRequest(ctx, []byte(`{"jsonrpc":"2.0","id":7,"method":"account_info","params":[{"account":"rAccount"}]}`), nil)
+	require.NoError(t, err)
+	var reply struct {
+		ID    json.RawMessage `json:"id"`
+		Error *struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	require.NoError(t, json.Unmarshal(resp.Data, &reply), string(resp.Data))
+	require.JSONEq(t, `7`, string(reply.ID), "the caller's id")
+	require.NotNil(t, reply.Error, string(resp.Data))
+	require.Equal(t, "actNotFound: Account not found.", reply.Error.Message, "rippled's name and detail")
+	require.Zero(t, reply.Error.Code, "rippled's error_code is its own numbering, not a JSON-RPC code")
+	require.Same(t, common.RouterErrorNodeResourceNotFound,
+		common.ClassifyError(nil, common.ChainFamilyXRP, common.TransportJsonRPC, reply.Error.Code, reply.Error.Message),
+		"the XRP rows read the name")
+}
+
+// An XRP Ledger command sent without a params object, as one that takes no arguments is
+// (server_info with [] or no params), goes out with JSON-RPC params, and its reply's error is still
+// read as rippled writes it: the name, then the detail. It came back as an error with no code and
+// no message, which the registry read as an unknown error.
+func TestWebSocketSendRequest_XRPLErrorFrameForACommandWithoutAParamsObject(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		for {
+			_, msg, err := c.ReadMessage()
+			if err != nil {
+				return
+			}
+			var req struct {
+				ID json.RawMessage `json:"id"`
+			}
+			if err := json.Unmarshal(msg, &req); err != nil {
+				return
+			}
+			frame := fmt.Sprintf(`{"error":"tooBusy","error_code":9,"error_message":"The server is too busy to help you now.","id":%s,"status":"error","type":"response"}`, string(req.ID))
+			if err := c.WriteMessage(websocket.TextMessage, []byte(frame)); err != nil {
+				return
+			}
+		}
+	}))
+	defer srv.Close()
+
+	for _, body := range []string{
+		`{"jsonrpc":"2.0","id":7,"method":"server_info","params":[]}`,
+		`{"jsonrpc":"2.0","id":7,"method":"server_info"}`,
+	} {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		conn, err := NewDirectRPCConnection(ctx, common.NodeUrl{Url: "ws" + strings.TrimPrefix(srv.URL, "http")}, 5, "")
+		require.NoError(t, err)
+		wsConn, ok := conn.(*WebSocketDirectRPCConnection)
+		require.True(t, ok)
+		wsConn.SetXRPLWebSocketFlattening()
+		resp, err := conn.SendRequest(ctx, []byte(body), nil)
+		require.NoError(t, err)
+		var reply struct {
+			Error *struct {
+				Code    int    `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		require.NoError(t, json.Unmarshal(resp.Data, &reply), string(resp.Data))
+		require.NotNil(t, reply.Error, body)
+		require.Equal(t, "tooBusy: The server is too busy to help you now.", reply.Error.Message, body)
+		verdict := common.ClassifyError(nil, common.ChainFamilyXRP, common.TransportJsonRPC, reply.Error.Code, reply.Error.Message)
+		require.Equal(t, common.RouterErrorNodeRateLimited, verdict, body)
+		conn.Close()
+		cancel()
+	}
+}
