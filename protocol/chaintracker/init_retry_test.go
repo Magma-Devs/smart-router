@@ -161,3 +161,34 @@ func TestFetchInitDataWithRetry_CancelBetweenAttempts(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	require.Equal(t, int32(1), fetcher.headCalls.Load(), "the cancelled wait makes no further attempt")
 }
+
+// lastAttemptCancelFetcher fails every head fetch, and ends the start's context during the last
+// attempt the step gets.
+type lastAttemptCancelFetcher struct {
+	advancingFetcher
+	cancel context.CancelFunc
+	calls  atomic.Int32
+}
+
+func (f *lastAttemptCancelFetcher) FetchLatestBlockNum(context.Context) (int64, error) {
+	if f.calls.Add(1) == initRetriesCount+1 {
+		f.cancel()
+	}
+	return 0, fmt.Errorf("head fetch refused")
+}
+
+// The spacing runs between attempts only: a step whose last attempt failed returns its own
+// failure at once, not one interval later. The context ends during that last attempt, so a wait
+// after it would return the context's error instead of the step's (MAG-5022).
+func TestFetchInitDataWithRetry_NoWaitAfterTheLastAttempt(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	fetcher := &lastAttemptCancelFetcher{cancel: cancel}
+	ct := newInitRetryTracker(t, fetcher)
+	ct.flatPollInterval = 20 * time.Millisecond
+
+	err := ct.fetchInitDataWithRetry(ctx)
+	require.NotErrorIs(t, err, context.Canceled, "the step waited after its last attempt")
+	require.ErrorContains(t, err, fmt.Sprintf("head fetch failed after %d attempts", initRetriesCount+1))
+	require.Equal(t, int32(initRetriesCount+1), fetcher.calls.Load())
+}
