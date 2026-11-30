@@ -46,6 +46,7 @@ var faultAxisTable = []faultAxisCase{
 	// Not the endpoint's fault — healthy, just busy. Layer 6 owns these.
 	{2005, "NODE_RATE_LIMITED", SubCategoryRateLimit, true, "retryable AND rate limited"},
 	{2011, "NODE_LIMIT_EXCEEDED", SubCategoryRateLimit, false, "non-retryable AND rate limited"},
+	{2025, "NODE_HTTP2_RATE_LIMITED", SubCategoryRateLimit, true, "HTTP/2 ENHANCE_YOUR_CALM: held off, and a write cut off by it may have run (MAG-5487)"},
 
 	// Not the endpoint's fault — it answered truthfully about what it holds.
 	{2012, "NODE_RESOURCE_NOT_FOUND", SubCategoryDataScope, true, ""},
@@ -102,6 +103,8 @@ var faultAxisTable = []faultAxisCase{
 	{2020, "NODE_UNRECOGNIZED_ERROR", SubCategoryNodeCapability, true, "GraphQL: an error no row reads; when unsure, retry without blame (MAG-5121)"},
 	{2021, "NODE_URL_REFUSED", SubCategoryNone, true, "GraphQL: 404/405/redirect on the one url; the config is wrong (MAG-5121)"},
 	{2022, "NODE_UNLISTED_SERVER_ERROR", SubCategoryNone, true, "REST: a 5xx no status row names; a provider fault (MAG-5490)"},
+	{2023, "NODE_SUBSCRIPTION_LIMIT", SubCategoryNodeCapability, true, "CometBFT subscribe: the connection's cap, or already subscribed; the node's truthful limit"},
+	{2024, "NODE_SUBSCRIPTION_CAPACITY", SubCategoryNodeCapability, true, "CometBFT subscribe: the node serves as many subscribing clients as it allows; held off for subscriptions only"},
 	{3001, "CHAIN_NONCE_TOO_LOW", SubCategoryNone, false, ""},
 	{3002, "CHAIN_NONCE_TOO_HIGH", SubCategoryNone, false, ""},
 	{3003, "CHAIN_INSUFFICIENT_FUNDS", SubCategoryNone, false, ""},

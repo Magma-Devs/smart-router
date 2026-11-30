@@ -32,6 +32,8 @@ func TestRealCommand_WebsocketTunablesDefaultWhenUnset(t *testing.T) {
 		"--%s must fall back to its registered default; 0 would disable the idle reaper", common.LimitWebsocketIdleTimeFlag)
 	require.Equal(t, chainlib.DefaultWebSocketWriteTimeout, viper.GetDuration(common.WebsocketWriteTimeoutFlag),
 		"--%s must fall back to its registered default; 0 would remove the write deadline", common.WebsocketWriteTimeoutFlag)
+	require.Equal(t, 10, viper.GetInt(common.WebsocketUpstreamConnectionsPerURLFlag),
+		"--%s must fall back to its registered default; 0 would stop the router from starting", common.WebsocketUpstreamConnectionsPerURLFlag)
 }
 
 // Both flags are registered on the shipped command and reach viper. Parse would
@@ -41,11 +43,13 @@ func TestRealCommand_WebsocketTunablesFromFlags(t *testing.T) {
 		"--"+common.WebsocketKeepAliveIntervalFlag, "5s",
 		"--"+common.LimitWebsocketIdleTimeFlag, "90",
 		"--"+common.WebsocketWriteTimeoutFlag, "3s",
+		"--"+common.WebsocketUpstreamConnectionsPerURLFlag, "4",
 	)
 
 	require.Equal(t, 5*time.Second, viper.GetDuration(common.WebsocketKeepAliveIntervalFlag))
 	require.Equal(t, int64(90), viper.GetInt64(common.LimitWebsocketIdleTimeFlag))
 	require.Equal(t, 3*time.Second, viper.GetDuration(common.WebsocketWriteTimeoutFlag))
+	require.Equal(t, 4, viper.GetInt(common.WebsocketUpstreamConnectionsPerURLFlag))
 }
 
 // Operators configure the router from a YAML file far more often than from the
@@ -53,11 +57,13 @@ func TestRealCommand_WebsocketTunablesFromFlags(t *testing.T) {
 func TestRealCommand_WebsocketTunablesFromYAML(t *testing.T) {
 	wireLikeRunE(t, common.WebsocketKeepAliveIntervalFlag+": 45s\n"+
 		common.LimitWebsocketIdleTimeFlag+": 120\n"+
-		common.WebsocketWriteTimeoutFlag+": 7s\n")
+		common.WebsocketWriteTimeoutFlag+": 7s\n"+
+		common.WebsocketUpstreamConnectionsPerURLFlag+": 6\n")
 
 	require.Equal(t, 45*time.Second, viper.GetDuration(common.WebsocketKeepAliveIntervalFlag))
 	require.Equal(t, int64(120), viper.GetInt64(common.LimitWebsocketIdleTimeFlag))
 	require.Equal(t, 7*time.Second, viper.GetDuration(common.WebsocketWriteTimeoutFlag))
+	require.Equal(t, 6, viper.GetInt(common.WebsocketUpstreamConnectionsPerURLFlag))
 }
 
 // A bare number in YAML is read as nanoseconds, so `websocket-keep-alive-interval: 30`

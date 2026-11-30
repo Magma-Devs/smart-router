@@ -353,6 +353,11 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 	// gofiber/websocket copies the handshake headers onto the conn before the
 	// upgrade; one value for every relay on this connection.
 	origin := websocketConn.Headers(metrics.OriginHeaderKey)
+	// The client's address as the per-client connection limit reads it, through a trusted
+	// gateway's X-Forwarded-For and without a port: every subscribe carries it, and names the
+	// client by it on every connection it opens (WithSubscriptionClientAddress).
+	forwardedFor, _ := websocketConn.Locals(common.IP_FORWARDING_HEADER_NAME).(string)
+	clientAddress := websocketClientAddress(websocketConn.RemoteAddr(), forwardedFor, GetWebSocketTrustedProxies())
 
 	webSocketCtx, cancelWebSocketCtx := context.WithCancel(context.Background())
 	guid := utils.GenerateUniqueIdentifier()
@@ -621,7 +626,7 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 		// Subscription flow
 		outputFormatter := subscriptionReplyFormatter(protocolMessage.GetApiCollection().CollectionData.ApiInterface, protocolMessage.RelayPrivateData().Data)
 
-		subscriptionCtx := WithSubscriptionUpstream(frameCtx)
+		subscriptionCtx := WithSubscriptionClientAddress(WithSubscriptionUpstream(frameCtx), clientAddress)
 		reply, subscriptionMsgsChan, err := cwm.wsSubscriptionManager.StartSubscription(subscriptionCtx, protocolMessage, dappID, userIp, cwm.WebsocketConnectionUID, metricsData)
 		cwm.reportSubscriptionRelay(subscriptionCtx, protocolMessage, parseStart, err)
 		// A subscribe never passes SendParsedRelay, which stamps these for a normal request.

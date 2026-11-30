@@ -100,7 +100,7 @@ func newRippledLikeNode(t *testing.T, tip int64) *httptest.Server {
 				if json.Unmarshal(msg, &request) != nil {
 					return
 				}
-				method, _ := request["method"].(string)
+				method, _ := request["command"].(string)
 				reply := map[string]any{"id": request["id"], "type": "response"}
 				if result, errName := answer(method, request); errName != "" {
 					reply["status"], reply["error"], reply["request"] = "error", errName, request

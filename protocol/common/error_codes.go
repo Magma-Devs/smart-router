@@ -444,6 +444,42 @@ var (
 		Description: "HTTP 5xx from provider that no status row names (REST)", Retryable: true,
 		MayHaveReachedNode: true,
 	})
+	// The server told the router to slow down at the HTTP/2 layer, on a stream it had received: a
+	// stream reset with ENHANCE_YOUR_CALM, or a GOAWAY with it that closed the connection while the
+	// stream, at or below the GOAWAY's last stream id, was in flight. Go's HTTP/2 stack words both. A
+	// rate refusal, held off and not scored, as NODE_RATE_LIMITED is. Unlike that verdict it may have
+	// reached the node, so a write cut off this way may have run and reports its outcome as unclear
+	// (MAG-5487). A GOAWAY for a stream above its last id, which the server never received, is
+	// NODE_RATE_LIMITED.
+	RouterErrorNodeHTTP2RateLimited = registerError(&RouterError{
+		Code: 2025, Name: "NODE_HTTP2_RATE_LIMITED", Category: CategoryExternal,
+		SubCategory: SubCategoryRateLimit,
+		Description: "Server told the router to slow down on its HTTP/2 connection (ENHANCE_YOUR_CALM)", Retryable: true,
+		MayHaveReachedNode: true,
+	})
+
+	// NODE_SUBSCRIPTION_LIMIT: a node turning down one more subscription for the
+	// connection that asked, because that connection already holds as many as the node allows one
+	// client (CometBFT's max_subscriptions_per_client), or already holds this very one ("already
+	// subscribed"). Neither is the endpoint failing: the node answered truthfully about what it
+	// allows one connection, which the router's own pooling of many clients' subscriptions on one
+	// upstream connection reaches. It is no rate limit either, so the url is not held off.
+	RouterErrorNodeSubscriptionLimit = registerError(&RouterError{
+		Code: 2023, Name: "NODE_SUBSCRIPTION_LIMIT", Category: CategoryExternal,
+		SubCategory: SubCategoryNodeCapability,
+		Description: "Node holds as many subscriptions for this connection as it allows, or already holds this one (CometBFT max_subscriptions_per_client, already subscribed)", Retryable: true,
+	})
+	// NODE_SUBSCRIPTION_CAPACITY: a node turning down a subscription because it already
+	// serves as many subscribing clients as it allows (CometBFT's max_subscription_clients), from
+	// whichever connection it comes. The node is not failing, so it is not blamed; and it says
+	// nothing of the node's other requests, so it is no rate limit either, which would hold the url
+	// off for its relays and its chain tracker's poll. The WebSocket manager holds the url off for
+	// subscriptions alone.
+	RouterErrorNodeSubscriptionCapacity = registerError(&RouterError{
+		Code: 2024, Name: "NODE_SUBSCRIPTION_CAPACITY", Category: CategoryExternal,
+		SubCategory: SubCategoryNodeCapability,
+		Description: "Node serves as many subscribing clients as it allows (CometBFT max_subscription_clients)", Retryable: true,
+	})
 
 	// Bitcoin/UTXO node errors (2100-2149)
 	// Source: Bitcoin Core src/rpc/protocol.h
@@ -502,9 +538,13 @@ var (
 		Code: 3006, Name: "CHAIN_TX_UNDERPRICED", Category: CategoryExternal,
 		Description: "Transaction gas price too low", Retryable: false,
 	})
+	// MayHaveReachedNode on the already-known verdicts (this one, Starknet's duplicate and Bitcoin's
+	// already in chain): the transaction is in the node's mempool or on chain, and it may be this very
+	// write, landed through another copy (MAG-5232). A write answered so under a status may have run.
 	RouterErrorChainTxAlreadyKnown = registerError(&RouterError{
 		Code: 3007, Name: "CHAIN_TX_ALREADY_KNOWN", Category: CategoryExternal,
 		Description: "Transaction already in mempool", Retryable: false,
+		MayHaveReachedNode: true,
 	})
 	RouterErrorChainTxReplacementUnderpriced = registerError(&RouterError{
 		Code: 3008, Name: "CHAIN_TX_REPLACEMENT_UNDERPRICED", Category: CategoryExternal,
@@ -740,7 +780,8 @@ var (
 	RouterErrorChainStarknetDuplicateTx = registerError(&RouterError{
 		Code: 3333, Name: "CHAIN_STARKNET_DUPLICATE_TX", Category: CategoryExternal,
 		Description: "Duplicate transaction in mempool (code 59)", Retryable: false,
-		Class: spectypes.ErrorClassC2,
+		MayHaveReachedNode: true,
+		Class:              spectypes.ErrorClassC2,
 	})
 	RouterErrorChainStarknetTxVersionUnsupported = registerError(&RouterError{
 		Code: 3334, Name: "CHAIN_STARKNET_TX_VERSION_UNSUPPORTED", Category: CategoryExternal,
@@ -768,7 +809,8 @@ var (
 	RouterErrorChainBitcoinAlreadyInChain = registerError(&RouterError{
 		Code: 3343, Name: "CHAIN_BITCOIN_ALREADY_IN_CHAIN", Category: CategoryExternal,
 		Description: "Transaction already confirmed (RPC_VERIFY_ALREADY_IN_CHAIN, Bitcoin -27)", Retryable: false,
-		Class: spectypes.ErrorClassC2,
+		MayHaveReachedNode: true,
+		Class:              spectypes.ErrorClassC2,
 	})
 	RouterErrorChainBitcoinWalletInsufficientFunds = registerError(&RouterError{
 		Code: 3344, Name: "CHAIN_BITCOIN_WALLET_INSUFFICIENT_FUNDS", Category: CategoryExternal,
