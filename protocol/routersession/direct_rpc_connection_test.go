@@ -1012,7 +1012,7 @@ func TestWebSocketSendRequest_XRPLErrorFrameKeepsRippledsError(t *testing.T) {
 }
 
 // An XRP Ledger command sent without a params object, as one that takes no arguments is
-// (server_info with [] or no params), goes out with JSON-RPC params, and its reply's error is still
+// (server_info with [] or no params), goes out as a native command, and its reply's error is still
 // read as rippled writes it: the name, then the detail. It came back as an error with no code and
 // no message, which the registry read as an unknown error.
 func TestWebSocketSendRequest_XRPLErrorFrameForACommandWithoutAParamsObject(t *testing.T) {
