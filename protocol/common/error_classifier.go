@@ -558,6 +558,10 @@ var genericErrorMappings = map[TransportType][]errorMapping{
 		{cometBFTInternalError("(?:expected order_by to be either `asc` or `desc` or empty|invalid order_by: expected )"), RouterErrorUserInvalidParams},
 		{cometBFTInternalError(`maximum query length exceeded`), RouterErrorUserInvalidParams},
 		{cometBFTInternalError(`(?:failed to parse query: )?(?:offset \d+: |invalid input (?s:.) at offset \d+)`), RouterErrorUserInvalidParams},
+		// The same mistake as v0.37 words it: its query parser (libs/pubsub/query, a PEG parser)
+		// starts its error on a line of its own, behind subscribe's "failed to parse query: ", and
+		// bare from tx_search and block_search.
+		{cometBFTInternalError(`(?:failed to parse query: )?\nparse error near `), RouterErrorUserInvalidParams},
 		{cometBFTInternalError(`compile .*: (?:missing argument for|unknown argument type|invalid op/arg combination)`), RouterErrorUserInvalidParams},
 		{cometBFTInternalError(`(?:no evidence was provided|evidence\.ValidateBasic failed: |failed to add evidence: Invalid evidence: )`), RouterErrorUserInvalidParams},
 		// A tx_search whose tx.hash is not hex (state/txindex/kv lookForHash), and a genesis_chunked
