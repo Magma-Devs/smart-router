@@ -431,6 +431,7 @@ func (a ProviderAdmission) URLRefusalRan(index int) bool {
 // (URLRefusalRan answers for those), yet it serves nothing, and servingError counts it
 // against its path as it does a refused one (MAG-5855). The same verdicts are no strike
 // here as there: one a retry kept, one a rate limit or the deadline kept from answering,
+// one that could not run for want of a method definition (noMethodDefinition, MAG-5134),
 // and a Warning, which switches nothing off.
 func (a ProviderAdmission) urlKeptNothingRan(index int) bool {
 	if index >= len(a.pass) {
@@ -444,7 +445,8 @@ func (a ProviderAdmission) urlKeptNothingRan(index int) bool {
 		return false
 	}
 	for _, check := range outcome.checks {
-		if check.err == nil || check.kept || inconclusive(check.err) || EffectiveSeverity(check.verification) == spectypes.ParseValue_Warning {
+		if check.err == nil || check.kept || inconclusive(check.err) || noMethodDefinition(check.err) ||
+			EffectiveSeverity(check.verification) == spectypes.ParseValue_Warning {
 			continue
 		}
 		if _, refused := a.refused[serviceKey(outcome.served, refusedServiceFor(check.verification))]; refused {

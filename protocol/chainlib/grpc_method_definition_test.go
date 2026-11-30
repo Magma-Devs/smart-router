@@ -257,3 +257,21 @@ func TestProviderAdmission_AHeldURLMovesTheSessionAndOutlivesARateLimit(t *testi
 	require.True(t, throttled.KeepingThrottledFrom(held).URLHeld(0), "a url only rate-limited stays held")
 	require.False(t, throttled.KeepingThrottledFrom(ProviderAdmission{}).URLHeld(0))
 }
+
+// A check that could not run for want of a method definition decided nothing this pass, so it is
+// no strike, as URLRefusalRan already reads it: a url that serves only its add-ons, whose add-on a
+// retry kept refused, does not advance the provider's demote grace because a second check of that
+// add-on could not run (urlKeptNothingRan, MAG-5134).
+func TestRefusalRan_ACheckThatCouldNotRunBesideAKeptRefusalIsNoStrike(t *testing.T) {
+	debugOnly := common.NodeUrl{Url: "https://a", Addons: []string{"debug"}, StandaloneAddons: true}
+	kept := checkOutcome{verification: addonScoped("enabled", "debug"), err: errors.New("debug_traceTransaction is not available"), kept: true}
+	couldNotRun := checkOutcome{verification: addonScoped("trace", "debug"), err: fmt.Errorf("%w: the node serves no reflection", routersession.ErrNoMethodDescriptor)}
+
+	keptOnly, err := admissionFrom([]nodeUrlOutcome{{url: debugOnly, served: debugOnly, checks: []checkOutcome{kept}}})
+	require.ErrorIs(t, err, errKeepsNothing)
+	require.False(t, keptOnly.RefusalRan(), "a verdict a retry kept was already counted")
+
+	both, err := admissionFrom([]nodeUrlOutcome{{url: debugOnly, served: debugOnly, checks: []checkOutcome{kept, couldNotRun}}})
+	require.ErrorIs(t, err, errKeepsNothing)
+	require.False(t, both.RefusalRan(), "a check that could not run is no strike either")
+}
