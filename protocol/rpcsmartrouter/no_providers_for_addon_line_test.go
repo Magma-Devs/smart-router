@@ -3,9 +3,11 @@ package rpcsmartrouter
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 
+	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils"
@@ -100,6 +102,123 @@ func TestNoProvidersForAddonLine(t *testing.T) {
 			require.Contains(t, err.Error(), noProvidersForAddonLine, "the caller reads the same error with or without the line")
 			require.Contains(t, err.Error(), "addon:debug")
 			require.Equal(t, tc.wantLines, countNoProvidersForAddonLines())
+		})
+	}
+}
+
+// A cross-validated add-on request for a block height (MAG-2786) sets aside, inside selection, every
+// provider known to be below that block. When those are all the add-on's providers, selection comes
+// back empty with nothing sent and nothing passed over by the consistency check. The add-on has
+// providers, they are only behind, so the line must not be written. The caller gets
+// insufficient-capacity as before (MAG-5843).
+//
+// A cross-validated request for an add-on no provider serves never reaches the line: the capacity
+// check refuses it first ("requested cross-validation maxParticipants exceeds available candidate
+// endpoints"). A missing add-on writes the line on a plain request, which TestNoProvidersForAddonLine
+// and TestGetSessions_RequiredBlockRecordsOnlyAddonProvidersSetAside cover.
+func TestNoProvidersForAddonLine_CrossValidatedBlockBelowTheAddonProviders(t *testing.T) {
+	const (
+		requested = 1000
+		behind    = 940
+	)
+	params := fmt.Sprintf(`["0x%x",{"tracer":"callTracer"}]`, requested)
+	debug := []string{"debug"}
+
+	// relayEndSkipReasons returns, by upstream, the reason the request's relay_end line gives for
+	// passing it over.
+	relayEndSkipReasons := func(t *testing.T) map[string]string {
+		t.Helper()
+		reasons := map[string]string{}
+		for _, raw := range utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 100000) {
+			record := struct {
+				Message string `json:"message"`
+				Skipped []struct {
+					Upstream string `json:"upstream"`
+					Reason   string `json:"reason"`
+				} `json:"skipped"`
+			}{}
+			if json.Unmarshal(raw, &record) != nil || record.Message != "relay_end" {
+				continue
+			}
+			for _, skip := range record.Skipped {
+				reasons[skip.Upstream] = skip.Reason
+			}
+		}
+		return reasons
+	}
+
+	for _, tc := range []struct {
+		name      string
+		upstreams []requiredBlockUpstream
+		addons    map[string][]string
+		wantLines int
+		wantSkips map[string]string
+		wantOK    bool
+	}{
+		{
+			// The review's case: the add-on's providers exist and are behind the block.
+			name: "every debug provider is below the block, a base-only provider holds it",
+			upstreams: []requiredBlockUpstream{
+				{"debug-1", behind, requiredBlockNull},
+				{"debug-2", behind, requiredBlockNull},
+				{"debug-3", behind, requiredBlockNull},
+				{"base-only", requested, requiredBlockData},
+			},
+			addons:    map[string][]string{"debug-1": debug, "debug-2": debug, "debug-3": debug},
+			wantLines: 0,
+			wantSkips: map[string]string{"debug-1": "below-requested-block", "debug-2": "below-requested-block", "debug-3": "below-requested-block"},
+		},
+		{
+			name: "control: the debug providers hold the block",
+			upstreams: []requiredBlockUpstream{
+				{"debug-1", requested, requiredBlockData},
+				{"debug-2", requested, requiredBlockData},
+				{"debug-3", requested, requiredBlockData},
+				{"base-only", requested, requiredBlockData},
+			},
+			addons:    map[string][]string{"debug-1": debug, "debug-2": debug, "debug-3": debug},
+			wantLines: 0,
+			wantSkips: map[string]string{},
+			wantOK:    true,
+		},
+		{
+			// A base-only provider below the block is set aside too, but height is not why it was not
+			// asked: it has no debug. It is not on the record.
+			name: "a base-only provider below the block is not on the record",
+			upstreams: []requiredBlockUpstream{
+				{"debug-1", behind, requiredBlockNull},
+				{"debug-2", behind, requiredBlockNull},
+				{"debug-3", behind, requiredBlockNull},
+				{"base-behind", behind, requiredBlockNull},
+			},
+			addons:    map[string][]string{"debug-1": debug, "debug-2": debug, "debug-3": debug},
+			wantLines: 0,
+			wantSkips: map[string]string{"debug-1": "below-requested-block", "debug-2": "below-requested-block", "debug-3": "below-requested-block"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			utils.EnableDebugLogBuffer(100000)
+			t.Cleanup(utils.DisableDebugLogBuffer)
+			utils.ClearDebugLogBuffer()
+
+			hits, result, err := sendRequiredBlockRequestWithAddons(t, "debug_traceBlockByNumber", params, 0, tc.upstreams, nil, tc.addons)
+
+			if tc.wantOK {
+				require.NoError(t, err)
+				require.Equal(t, "success", pinOverrideReplyHeader(result, common.CROSS_VALIDATION_STATUS_HEADER_NAME))
+			} else {
+				require.Error(t, err)
+				require.NotNil(t, result)
+				require.Equal(t, common.CrossValidationReasonInsufficientCapacity, result.CrossValidationFailureReason, "the caller's answer does not change")
+				for _, upstream := range tc.upstreams {
+					require.Zero(t, hits[upstream.name].Load(), "%s was asked although nothing could serve the request", upstream.name)
+				}
+			}
+			require.Equal(t, tc.wantLines, countNoProvidersForAddonLines())
+			require.Eventually(t, func() bool {
+				reasons := relayEndSkipReasons(t)
+				return len(reasons) == len(tc.wantSkips) && fmt.Sprint(reasons) == fmt.Sprint(tc.wantSkips)
+			}, 5*time.Second, 20*time.Millisecond, "relay_end skipped: got %v, want %v", relayEndSkipReasons(t), tc.wantSkips)
 		})
 	}
 }

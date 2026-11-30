@@ -100,10 +100,26 @@ type Dispatch struct {
 	StaleFallback bool
 }
 
-// ConsistencySkip is a provider the consistency check passed over before sending: it was Lag blocks
-// behind the chain tip, more than the Threshold allowed, in batch Batch. It got no request then.
+// SkipReason says why a provider that could have served a request was passed over before sending.
+type SkipReason string
+
+const (
+	// SkipBehindChainTip: the consistency check found the provider more blocks behind the chain tip
+	// than its threshold allows.
+	SkipBehindChainTip SkipReason = "behind-chain-tip"
+	// SkipBelowRequestedBlock: selection set the provider aside because its last known block is below
+	// the block a cross-validated request names (MAG-2786). It has no lag or threshold: the block it
+	// is held to is the request's own.
+	SkipBelowRequestedBlock SkipReason = "below-requested-block"
+)
+
+// ConsistencySkip is a provider that could have served the request and was passed over before
+// sending, in batch Batch, for Reason. It got no request then. For SkipBehindChainTip it was Lag
+// blocks behind the chain tip, more than the Threshold allowed; for SkipBelowRequestedBlock both
+// are 0.
 type ConsistencySkip struct {
 	Provider  string
+	Reason    SkipReason
 	Lag       int64
 	Threshold int64
 	Batch     int
@@ -224,10 +240,29 @@ func (up *UsedProviders) RecordConsistencySkip(provider string, lag, threshold i
 	}
 	up.lock.Lock()
 	defer up.lock.Unlock()
-	up.consistencySkips = append(up.consistencySkips, ConsistencySkip{Provider: provider, Lag: lag, Threshold: threshold, Batch: max(up.batchNumber-1, 0)})
+	up.consistencySkips = append(up.consistencySkips, ConsistencySkip{Provider: provider, Reason: SkipBehindChainTip, Lag: lag, Threshold: threshold, Batch: max(up.batchNumber-1, 0)})
 }
 
-// ConsistencySkips returns every skip RecordConsistencySkip recorded, in order.
+// RecordBelowRequestedBlock records that selection set provider aside, for the batch being taken,
+// because it is below the block the request names. Every selection of the request sets the same
+// provider aside again, so it is recorded once, at the first batch it missed. Call it before the
+// batch is added (AddUsed), while the batch number is still this batch's.
+func (up *UsedProviders) RecordBelowRequestedBlock(provider string) {
+	if up == nil {
+		return
+	}
+	up.lock.Lock()
+	defer up.lock.Unlock()
+	for _, skip := range up.consistencySkips {
+		if skip.Provider == provider && skip.Reason == SkipBelowRequestedBlock {
+			return
+		}
+	}
+	up.consistencySkips = append(up.consistencySkips, ConsistencySkip{Provider: provider, Reason: SkipBelowRequestedBlock, Batch: up.batchNumber})
+}
+
+// ConsistencySkips returns every skip RecordConsistencySkip and RecordBelowRequestedBlock recorded,
+// in order.
 func (up *UsedProviders) ConsistencySkips() []ConsistencySkip {
 	if up == nil {
 		return nil

@@ -98,6 +98,7 @@ type UsedProvidersInf interface {
 	AddUnwantedAddresses(address string, routerKey RouterKey)
 	CurrentlyUsed() int
 	TakeLastChance() bool
+	RecordBelowRequestedBlock(provider string)
 }
 
 type SessionInfo struct {
@@ -141,6 +142,10 @@ type ignoredProviders struct {
 	// requiredBlock is this request's GetSessionsOptions.RequiredBlock, carried here for the same
 	// reason as preferredProvider.
 	requiredBlock int64
+	// belowRequiredBlock is every provider that serves the request's add-on and extensions and was
+	// set aside because it is below requiredBlock: height was the only reason it was not asked.
+	// GetSessions puts them on the request's record. A provider can appear more than once.
+	belowRequiredBlock []string
 }
 
 // markTried adds a provider to triedByThisRequest.
