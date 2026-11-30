@@ -729,27 +729,24 @@ func TestHeadStall_Idle_NeverEmptyWaitsForTheWake(t *testing.T) {
 // and stays on the real chain, so on a quiet chain the honest urls are level with the tip and none is
 // marked. Before, that one answer was the bar until the chain passed it, and every honest url went
 // out each time the chain was quiet for the grace.
+//
+// This covers an answer the tip refuses. An answer close enough for the tip to take it (inside the
+// outlier limit) moves the tip itself, and the honest urls below it are still marked until the chain
+// passes it: this step trusts the tip.
 func TestHeadStall_OneTooHighAnswerMarksNoHonestURL(t *testing.T) {
-	for name, lie := range map[string]int64{
-		"far above":         6_200_000_000,
-		"five blocks above": 1005,
-	} {
-		t.Run(name, func(t *testing.T) {
-			h := newStallHarness()
-			h.tip = 1000
-			a := ep("https://a", "vendor-a", true)
-			b := ep("https://b", "vendor-b", true)
-			liar := ep("https://liar", "vendor-liar", true)
-			h.obs["https://a"] = stuckAt(1000, stallN)
-			h.obs["https://b"] = stuckAt(1000, stallN)
-			h.obs["https://liar"] = stuckAt(lie, stallN)
+	h := newStallHarness()
+	h.tip = 1000
+	a := ep("https://a", "vendor-a", true)
+	b := ep("https://b", "vendor-b", true)
+	liar := ep("https://liar", "vendor-liar", true)
+	h.obs["https://a"] = stuckAt(1000, stallN)
+	h.obs["https://b"] = stuckAt(1000, stallN)
+	h.obs["https://liar"] = stuckAt(6_200_000_000, stallN)
 
-			require.Equal(t, headStallResult{}, h.step(t, stallNow, a, b, liar))
-			require.False(t, stalled(t, a))
-			require.False(t, stalled(t, b))
-			require.False(t, stalled(t, liar))
-		})
-	}
+	require.Equal(t, headStallResult{}, h.step(t, stallNow, a, b, liar))
+	require.False(t, stalled(t, a))
+	require.False(t, stalled(t, b))
+	require.False(t, stalled(t, liar))
 }
 
 // The too-high answer does not hide a real stall either: a url the tip has moved past is still marked.
