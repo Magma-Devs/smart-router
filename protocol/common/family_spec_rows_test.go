@@ -80,6 +80,23 @@ func routerStageRow(family ChainFamily, mapping errorMapping) bool {
 // unit tests, when main gains a family table listed in neither this nor stepOneFamilies.
 var familiesNotYetInSpecs = []ChainFamily{ChainFamilyTron, ChainFamilyStellar, ChainFamilyAptos}
 
+// interfaceTablesNotYetInSpecs are the family tables keyed by interface on main
+// (chainInterfaceErrorMappings) that are not in lava-specs, each with what it holds. #813 made them
+// from the generic REST table's node-software rows, after Step 1's baseline, so no Step 1 root
+// carries them. The check doesn't compare them against spec rows: no reply is built from them, and a
+// spec row is not required for one of their rows (the CosmosSDK family table is, but not its REST
+// list). Both sides of every comparison still read them, so a spec row that gives one of their
+// replies another verdict shows on the replies built from that row.
+// TestFamilyCheck_EveryFamilyTableIsComparedOrDeclared fails, in the required unit tests, when main
+// gains a list keyed by interface that isn't named here, or loses one that is.
+var interfaceTablesNotYetInSpecs = map[ChainFamily]map[TransportType]string{
+	ChainFamilySubstrate:  {TransportREST: "the Substrate API Sidecar's REST rows"},
+	ChainFamilyCosmosSDK:  {TransportREST: "the Cosmos SDK gRPC-gateway's REST rows"},
+	ChainFamilyEVM:        {TransportREST: "nodeos's REST row and the gRPC-gateway's REST rows, for EOS and CANTO"},
+	ChainFamilyMultiversX: {TransportREST: "the MultiversX gateway's REST row"},
+	ChainFamilyUnknown:    {TransportREST: "every node software's REST rows, for a chain with no family"},
+}
+
 // declaredDifferences are the differences PRD §8.2 lets stand once declared, keyed by the start of
 // the difference's line, with the reason (Appendix B's row) as the value. Appendix B's differences
 // are closed at Step 1 (STRKS imports STRK; NAMTSE, THORCHAIN and the four jsonrpc Cosmos chains
@@ -1202,8 +1219,9 @@ func TestRegexSamplesMatchTheirPattern(t *testing.T) {
 	}
 }
 
-// Every family table on main is compared against spec rows or listed as not yet moved there, so a
-// table added later can't go unchecked without a line here saying so.
+// Every family table on main, the ones keyed by interface included, is compared against spec rows or
+// listed as not yet moved there, so a table added later can't go unchecked without a line here
+// saying so.
 func TestFamilyCheck_EveryFamilyTableIsComparedOrDeclared(t *testing.T) {
 	for family := range chainErrorMappings {
 		compared, declared := slices.Contains(stepOneFamilies, family), slices.Contains(familiesNotYetInSpecs, family)
@@ -1212,6 +1230,21 @@ func TestFamilyCheck_EveryFamilyTableIsComparedOrDeclared(t *testing.T) {
 	}
 	for _, family := range familiesNotYetInSpecs {
 		assert.NotEmpty(t, chainErrorMappings[family], "%s is listed as not yet in lava-specs but has no family table on main", family)
+	}
+	// The check compares no list keyed by interface yet, so each one on main is declared.
+	for family, lists := range chainInterfaceErrorMappings {
+		for transport, rows := range lists {
+			if len(rows) > 0 {
+				assert.NotEmpty(t, interfaceTablesNotYetInSpecs[family][transport],
+					"the %s family's %s table (chainInterfaceErrorMappings) is compared nowhere: say what it holds in interfaceTablesNotYetInSpecs, or have familyRowDifferences compare it", family, transport)
+			}
+		}
+	}
+	for family, lists := range interfaceTablesNotYetInSpecs {
+		for transport := range lists {
+			assert.NotEmpty(t, chainInterfaceErrorMappings[family][transport],
+				"the %s family's %s table is declared in interfaceTablesNotYetInSpecs, but main has no such list", family, transport)
+		}
 	}
 }
 
