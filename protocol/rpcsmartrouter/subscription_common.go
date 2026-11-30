@@ -190,6 +190,9 @@ func subscriptionClientKey(dappID, consumerIp, connectionUniqueId string) string
 //  3. Backup tier, urls in rotation (optimizer or first-available) — only when primary is exhausted
 //  4. Last chance: the primary tier's urls out of rotation, then the backup tier's, each by rank
 //
+// Within the urls in rotation, and within the last chance's, a url that would refuse the
+// subscription (refusing) comes after every one that would not.
+//
 // This mirrors the HTTP backup model (ConsumerSessionManager.getSessionWithProviderOrError).
 // Sticky entries are written by the managers once the upstream answered, not here, so a
 // primary that fails to connect does not pin the client and block the cascade.
@@ -207,6 +210,11 @@ type subscriptionEndpoints struct {
 
 	// lendRank ranks a url for selection (SetURLLendRank). Unset ranks every url in rotation.
 	lendRank atomic.Pointer[func(url string) int]
+
+	// refusing reports a url that would refuse a new subscription now, which selection tries
+	// after the urls of its rotation rank that would not (selectEndpoint). Set by a manager that
+	// can tell, before its first selection; nil reports none.
+	refusing func(url string) bool
 
 	// The tiers are mutable: SetEndpoints swaps them (copy-on-write) whenever the live
 	// pairing changes, so a provider that was down at boot joins the tier once it recovers.
@@ -405,12 +413,28 @@ func (se *subscriptionEndpoints) selectEndpoint(ctx context.Context, clientKey s
 	// ranks in rotation and this is the cascade as it always was.
 	ranks := se.rankURLs(snapshot.byURL)
 	candidates := candidateRanks(ranks)
+	// And one reading of which urls would refuse the subscription (refusing): asked once a url.
+	open := se.openURLs(snapshot.byURL)
 
 	// Tier 0: sticky session for this client (resolves across both tiers).
 	if clientKey != "" {
 		if stickySession, exists := se.stickyStore.Get(clientKey); exists {
 			if stickyEndpoint, found := snapshot.byURL[stickySession.Provider]; found {
-				if ranks[stickySession.Provider] == candidates[0] {
+				switch {
+				case ranks[stickySession.Provider] != candidates[0]:
+					// Out of rotation while a better url is left (MAG-4161). The affinity stays:
+					// the manager rewrites it once the subscription is up on another endpoint.
+					utils.FormatDebug(se.logPrefix+": sticky endpoint out of rotation, skipping it",
+						utils.LogAttr("clientKey", clientKey),
+						utils.LogAttr("endpoint", sanitizeEndpointURL(stickySession.Provider)),
+						utils.LogAttr("rank", ranks[stickySession.Provider]),
+					)
+				case !open[stickySession.Provider]:
+					utils.FormatDebug(se.logPrefix+": sticky endpoint would refuse the subscription, skipping it",
+						utils.LogAttr("clientKey", clientKey),
+						utils.LogAttr("endpoint", sanitizeEndpointURL(stickySession.Provider)),
+					)
+				default:
 					// No url ranks better: in rotation, or as good as anything left.
 					utils.FormatDebug(se.logPrefix+": using sticky session endpoint",
 						utils.LogAttr("clientKey", clientKey),
@@ -418,47 +442,75 @@ func (se *subscriptionEndpoints) selectEndpoint(ctx context.Context, clientKey s
 					)
 					return stickyEndpoint, nil
 				}
-				// Out of rotation while a better url is left (MAG-4161). The affinity stays:
-				// the manager rewrites it once the subscription is up on another endpoint.
-				utils.FormatDebug(se.logPrefix+": sticky endpoint out of rotation, skipping it",
-					utils.LogAttr("clientKey", clientKey),
-					utils.LogAttr("endpoint", sanitizeEndpointURL(stickySession.Provider)),
-					utils.LogAttr("rank", ranks[stickySession.Provider]),
-				)
 			}
 		}
 	}
 
 	// Tiers 1 and 2 over the urls in rotation. A url the router took out for relays (switched
 	// off after node errors, head-stalled) is left out of them as relay selection leaves it out
-	// (MAG-4161).
+	// (MAG-4161). Within them, a url that would refuse the subscription comes after every one
+	// that would not, the backup tier's included, so a primary tier with no room spills to a
+	// backup with room; but before any url out of rotation, as a url held off comes before a
+	// ready one out of rotation. Chosen when every url in rotation would refuse, it answers the
+	// subscription itself.
 	inRotation := func(tier []*common.NodeUrl) []*common.NodeUrl { return atRank(tier, ranks, inRotationRank) }
-	if ep, err := se.selectFromTiers(ctx, inRotation(snapshot.primary), inRotation(snapshot.backup), snapshot.byURL); err == nil {
+	primary, backup := inRotation(snapshot.primary), inRotation(snapshot.backup)
+	if ep, err := se.selectFromTiers(ctx, onlyOpen(primary, open), onlyOpen(backup, open), snapshot.byURL); err == nil {
+		return ep, nil
+	}
+	if ep, err := se.selectFromTiers(ctx, primary, backup, snapshot.byURL); err == nil {
 		return ep, nil
 	}
 
 	// Last chance: no url in rotation is left. A node behind the chain, or one that kept
 	// failing, beats no subscription at all, and relay selection lends such a url the same way
 	// on its last chance: the primaries before the backups, and within a tier a head-stalled
-	// url, still answering, before a switched-off one (lendRankLocked).
-	for _, tier := range [][]*common.NodeUrl{snapshot.primary, snapshot.backup} {
-		for _, rank := range candidates {
-			if rank == inRotationRank {
-				continue
+	// url, still answering, before a switched-off one (lendRankLocked). Here too a url that would
+	// refuse the subscription comes after every one that would not.
+	for _, keep := range []func([]*common.NodeUrl) []*common.NodeUrl{
+		func(group []*common.NodeUrl) []*common.NodeUrl { return onlyOpen(group, open) },
+		func(group []*common.NodeUrl) []*common.NodeUrl { return group },
+	} {
+		for _, tier := range [][]*common.NodeUrl{snapshot.primary, snapshot.backup} {
+			for _, rank := range candidates {
+				if rank == inRotationRank {
+					continue
+				}
+				ep, err := se.selectFromTier(ctx, keep(atRank(tier, ranks, rank)), snapshot.byURL)
+				if err != nil {
+					continue
+				}
+				utils.FormatInfo(se.logPrefix+": no endpoint in rotation left, placing the subscription on one out of rotation",
+					utils.LogAttr("endpoint", sanitizeEndpointURL(ep.Url)),
+					utils.LogAttr("rank", rank),
+				)
+				return ep, nil
 			}
-			ep, err := se.selectFromTier(ctx, atRank(tier, ranks, rank), snapshot.byURL)
-			if err != nil {
-				continue
-			}
-			utils.FormatInfo(se.logPrefix+": no endpoint in rotation left, placing the subscription on one out of rotation",
-				utils.LogAttr("endpoint", sanitizeEndpointURL(ep.Url)),
-				utils.LogAttr("rank", rank),
-			)
-			return ep, nil
 		}
 	}
 
 	return nil, fmt.Errorf("%s", se.exhausted)
+}
+
+// openURLs reports, for each url of byURL, whether it would take a new subscription now: every url
+// does when the manager tells of none that would refuse one (refusing).
+func (se *subscriptionEndpoints) openURLs(byURL map[string]*common.NodeUrl) map[string]bool {
+	open := make(map[string]bool, len(byURL))
+	for url := range byURL {
+		open[url] = se.refusing == nil || !se.refusing(url)
+	}
+	return open
+}
+
+// onlyOpen returns the endpoints of tier that open says would take a new subscription.
+func onlyOpen(tier []*common.NodeUrl, open map[string]bool) []*common.NodeUrl {
+	kept := make([]*common.NodeUrl, 0, len(tier))
+	for _, ep := range tier {
+		if open[ep.Url] {
+			kept = append(kept, ep)
+		}
+	}
+	return kept
 }
 
 // selectFromTiers runs tier 1 then tier 2: the backup tier is consulted only when the primary

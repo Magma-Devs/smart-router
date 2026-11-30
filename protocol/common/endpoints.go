@@ -36,22 +36,30 @@ const (
 	// R-L). On GraphQL (MAG-5122): accepted, unknown, rejected or not_sent; the one GraphQL write
 	// reply without it is a node's reply forwarded on a chain whose write rows have not shipped
 	// (MAG-4909 ships Sui's). On JSON-RPC and Tendermint RPC (MAG-5232): "unknown" when a copy may
-	// have run, "rejected" when every copy was refused by status (401, 402, 403, 429), and
-	// "not_sent" when no byte of it left the router. A node's 2xx reply carries none, until the
-	// chain's write rows ship. Absent on a read and on a REST write (MAG-5256).
+	// have run (a 429 among them), "rejected" when every copy was refused by status (401, 402,
+	// 403), and "not_sent" when no byte of it left the router. A node's own JSON-RPC answer that is
+	// forwarded carries none, until the chain's write rows ship. Absent on a read and on a REST
+	// write (MAG-5256).
 	WRITE_OUTCOME_HEADER_NAME = "Router-Write-Outcome"
 	// TX_HASH_HEADER_NAME carries the transaction's hash beside Router-Write-Outcome, when the router
 	// can compute it from the request with the chain's formula: EVM's keccak-256 of the raw
 	// transaction, Solana's first signature (MAG-5232), Sui's digest (MAG-5122).
-	TX_HASH_HEADER_NAME              = "Router-Tx-Hash"
+	TX_HASH_HEADER_NAME = "Router-Tx-Hash"
+	// WRITE_REPLY_PER_REQUEST names the shape of the router's own reply to a JSON-RPC or Tendermint
+	// RPC batch that holds a write (MAG-5232): a batch reply, each request with an id answered under
+	// its id by its kind, a write with the outcome reply and a read with the router's no-answer error.
+	// No reply carries the value: a router source that declares it is a build that answers a batch so,
+	// which a test suite reading this file can tell apart from one that does not.
+	WRITE_REPLY_PER_REQUEST          = "per-request"
 	IDENTIFIED_NODE_ERROR_HEADER     = "router-identified-node-error"
 	HEDGE_TRIGGERED_HEADER           = "router-hedge-triggered"
 	SMART_ROUTER_VERSION_HEADER_NAME = "Router-Version"
 	// EXTENSION_UNAVAILABLE_HEADER_NAME lists, comma-separated, the extensions the caller asked for
-	// with router-extension that no node on this router offers. The request was served WITHOUT them
-	// — e.g. from a non-archive node — so a caller that needs the extension must not trust the
-	// answer (MAG-3935). An extension the router adds on its own, such as archive for an eth_call
-	// deep behind the head, is never listed: the caller did not ask for it.
+	// with router-extension that no node on this router offers, or that the request does not take (a
+	// write, and a batch of writes, takes none). The request was served WITHOUT them — e.g. from a
+	// non-archive node — so a caller that needs the extension must not trust the answer (MAG-3935).
+	// An extension the router adds on its own, such as archive for an eth_call deep behind the head,
+	// is never listed: the caller did not ask for it.
 	EXTENSION_UNAVAILABLE_HEADER_NAME = "Router-Extension-Unavailable"
 	// RELAY_TIMEOUT_APPLIED_HEADER_NAME answers a request that carried router-relay-timeout with the
 	// attempt window the router actually used, as a Go duration (MAG-3600). See
