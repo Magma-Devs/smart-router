@@ -50,9 +50,9 @@ service { name: "Node" method { name: "Call" input_type: ".google.protobuf.Any" 
 
 // A JSON request whose method takes a google.protobuf.Any is converted with the type the Any names,
 // which the router asks the node for. When the node went down after the router read the method's
-// definition, that lookup cannot reach it, and the parser of a well-known type passes its error on
-// as it came: a refused dial, naming the node. The error, which relay_end records, carries the
-// node's address as [address], as the checkout's and the method lookup's do.
+// definition, that lookup fails with a refused dial, which names the node. The conversion's error,
+// which relay_end records, keeps only the failed lookup's status, so none of the node's text reaches
+// it: neither its address nor [address].
 func TestSendRequest_InputConversionThatCannotReachTheNodeCarriesNoAddress(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -101,30 +101,26 @@ func TestSendRequest_InputConversionThatCannotReachTheNodeCarriesNoAddress(t *te
 			require.NoError(t, err)
 			srv.Stop()
 
-			// The router's connection may not have seen the node go yet, and a lookup on it then fails
-			// without naming the node: retry until a conversion fails on the node's own refusal, and
-			// check every error on the way. That error names the node, written as [address] or not,
-			// unless the conversion keeps only the failed lookup's status, which names nothing.
-			namesTheNode := func(text string) bool {
-				return strings.Contains(text, "[address]") || addressInText.MatchString(text) || strings.Contains(text, "localhost")
-			}
-			keptOnlyTheStatus := func(err error) bool {
-				return errors.Is(err, ErrTypeLookupFailed) && strings.HasSuffix(err.Error(), "(Unavailable) {method:routertest.anyinput.v1.Node/[redacted]}")
+			// The router's connection may not have seen the node go yet: retry until a conversion fails
+			// on the lookup the node could not take, and check every error on the way.
+			failedOnTheLookup := func(err error) bool {
+				return errors.Is(err, ErrTypeLookupFailed) && strings.Contains(err.Error(), ErrTypeLookupFailed.Error()+" (Unavailable)")
 			}
 			var errs []error
 			for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
 				_, err := conn.SendRequest(context.Background(), body, headers)
 				errs = append(errs, err)
-				if err != nil && (namesTheNode(err.Error()) || keptOnlyTheStatus(err)) {
+				if failedOnTheLookup(err) {
 					break
 				}
-				require.True(t, time.Now().Before(deadline), "no conversion failed on the node's address: %v", err)
+				require.True(t, time.Now().Before(deadline), "no conversion failed on the lookup the node could not take: %v", err)
 			}
 			for _, err := range errs {
 				require.Error(t, err)
 				require.Contains(t, err.Error(), "failed to parse input message", "the conversion's failure, not the method lookup's: %v", err)
-				require.NotRegexp(t, addressInText, err.Error(), "relay_end and the logs get the node's address as [address]")
+				require.NotRegexp(t, addressInText, err.Error(), "the node's address does not reach the error")
 				require.NotContains(t, err.Error(), "localhost")
+				require.NotContains(t, err.Error(), "[address]", "none of the node's text reaches the error")
 			}
 		})
 	}

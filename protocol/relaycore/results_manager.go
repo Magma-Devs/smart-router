@@ -353,6 +353,13 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 				nodeClassified = common.ClassifyErrorIn(nil, common.ChainScopeOf(rp.chainID), transport, errorCode, err.Error())
 			}
 		}
+		// A batch whose every element is a rate limit by its own code and message is one, as the
+		// sender read it (common.JSONRPCBatchRateLimit, MAG-5487): its joined text keeps no code.
+		if transport == common.TransportJsonRPC && !nodeClassified.IsRateLimited() {
+			if verdict := common.JSONRPCBatchRateLimit(chainFamily, apiInterfaceOf(protocolMessage), response.RelayResult.StatusCode, response.RelayResult.Reply.Data); verdict != nil {
+				nodeClassified = verdict
+			}
+		}
 		// A write's copy whose reply says the slot is already used may be this very transaction landed
 		// (PRD §5.2, MAG-5593). Read beside the row, not from it: whatever the row says, the copy is
 		// never refused and the write is not sent again (relaypolicy.Decide). The client still gets the
