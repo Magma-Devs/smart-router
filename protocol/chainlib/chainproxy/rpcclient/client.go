@@ -354,7 +354,7 @@ func (c *Client) CallContext(ctx context.Context, id json.RawMessage, method str
 
 // CallContextFlat is CallContext for a server that reads a request's arguments from its own
 // top-level fields instead of a nested "params" — rippled's WebSocket API convention (MAG-5452).
-// fields are merged into the outgoing message beside "id" and "method"; "params" is never sent.
+// fields are merged into the outgoing message beside "id" and "command"; "params" is never sent.
 // The same convention puts an error at the reply's top level as a name, which the reply's Error
 // carries as rippledError reads it. WebSocket-only: nothing needs this shape over HTTP today.
 func (c *Client) CallContextFlat(ctx context.Context, id json.RawMessage, method string, fields map[string]interface{}) (*JsonrpcMessage, error) {
@@ -386,14 +386,15 @@ func (c *Client) CallContextFlat(ctx context.Context, id json.RawMessage, method
 }
 
 // flatMessage builds a request in rippled's WebSocket convention: fields at the top level,
-// beside "id" and "method".
+// beside "id" and "command".
 func flatMessage(wireID json.RawMessage, method string, fields map[string]interface{}) map[string]interface{} {
 	msg := make(map[string]interface{}, len(fields)+2)
 	for k, v := range fields {
 		msg[k] = v
 	}
 	msg["id"] = wireID
-	msg["method"] = method
+	delete(msg, "method")
+	msg["command"] = method
 	return msg
 }
 

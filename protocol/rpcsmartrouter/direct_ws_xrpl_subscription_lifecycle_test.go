@@ -139,7 +139,7 @@ func bookKey(book map[string]interface{}) string {
 
 func (n *streamingRippled) answer(sock *streamingSocket, req map[string]json.RawMessage) {
 	var method string
-	_ = json.Unmarshal(req["method"], &method)
+	_ = json.Unmarshal(req["command"], &method)
 	id := string(req["id"])
 	var streams, accounts []string
 	var books []map[string]interface{}

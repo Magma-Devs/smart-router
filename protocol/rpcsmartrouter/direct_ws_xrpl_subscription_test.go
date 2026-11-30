@@ -106,7 +106,7 @@ func (n *rippledNode) serve(w http.ResponseWriter, r *http.Request) {
 
 func (n *rippledNode) answer(sock *rippledSocket, req map[string]json.RawMessage) {
 	var method string
-	_ = json.Unmarshal(req["method"], &method)
+	_ = json.Unmarshal(req["command"], &method)
 	id := string(req["id"])
 	reply := func(result string) {
 		sock.write(`{"id":` + id + `,"result":` + result + `,"status":"success","type":"response"}`)
@@ -195,7 +195,7 @@ func (n *rippledNode) requestsFor(method string) []map[string]json.RawMessage {
 	var out []map[string]json.RawMessage
 	for _, req := range n.requests {
 		var m string
-		_ = json.Unmarshal(req["method"], &m)
+		_ = json.Unmarshal(req["command"], &m)
 		if m == method {
 			out = append(out, req)
 		}

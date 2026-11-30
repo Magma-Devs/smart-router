@@ -56,7 +56,7 @@ func newRippledLikeServer(t *testing.T, ledgerFrames ...string) *rippledLikeServ
 			rs.frames = append(rs.frames, req)
 			rs.mu.Unlock()
 			var method string
-			_ = json.Unmarshal(req["method"], &method)
+			_ = json.Unmarshal(req["command"], &method)
 			if method == "" {
 				continue // the client answering something; rippled would answer it with an error
 			}
@@ -131,7 +131,7 @@ func TestSubscribeFlat_OpensAStreamTheNodeNamesNowhere(t *testing.T) {
 
 	sent := rs.received()
 	require.Len(t, sent, 1)
-	require.JSONEq(t, `"subscribe"`, string(sent[0]["method"]))
+	require.JSONEq(t, `"subscribe"`, string(sent[0]["command"]))
 	require.JSONEq(t, `["ledger"]`, string(sent[0]["streams"]), "the arguments travel as top-level fields")
 	require.NotContains(t, sent[0], "params", "rippled ignores a nested params")
 
