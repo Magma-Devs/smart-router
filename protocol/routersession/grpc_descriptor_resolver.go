@@ -323,14 +323,15 @@ func (r *GRPCDescriptorResolver) fromChain(service, method string, cause error) 
 // recentFailure returns the error of the last lookup of service while that lookup is still
 // held against it, and nil once it may be looked up again.
 func (r *GRPCDescriptorResolver) recentFailure(service string) error {
+	key := undescribedKey(service)
 	r.resolveMu.Lock()
 	defer r.resolveMu.Unlock()
-	failure, ok := r.failed[service]
+	failure, ok := r.failed[key]
 	if !ok {
 		return nil
 	}
 	if !r.clock().Before(failure.retryAt) {
-		delete(r.failed, service)
+		delete(r.failed, key)
 		return nil
 	}
 	return failure.err
@@ -340,32 +341,46 @@ func (r *GRPCDescriptorResolver) recentFailure(service string) error {
 // A failure holds the service off for reflectionSnapshotRetry, the spacing the reflection
 // snapshot keeps after a failure, or for the wait the node named when it limited the lookup,
 // whichever is longer (MAG-5134). A lookup the connection's closing ended, or that could not
-// borrow a connection, is not the node's doing and is not held. The record starts over once it
-// holds reflectionLookupMisses services, as the snapshot's does: a client can name any service.
+// borrow a connection, is not the node's doing and is not held.
+//
+// The names come from requests, so the record is bounded as the memory of what the node does not
+// describe is (rememberNotDescribed): keys of at most undescribedNameLimit bytes, held as copies
+// (undescribedKey), and at most reflectionLookupMisses of them. Once it is full, what has lapsed is
+// dropped, and only if that frees nothing does it start over, as the snapshot's does: a client can
+// name any service.
 func (r *GRPCDescriptorResolver) noteLookupOutcome(service string, err error) {
+	key := undescribedKey(service)
 	r.resolveMu.Lock()
 	defer r.resolveMu.Unlock()
 	if err == nil {
-		delete(r.failed, service)
+		delete(r.failed, key)
 		return
 	}
 	// The node saying it lacks the service is not a failure: the memory of what it does not describe
 	// answers for it (rememberNotDescribed).
 	if NodeSaysNotDescribed(err) {
-		delete(r.failed, service)
+		delete(r.failed, key)
 		return
 	}
 	if errors.Is(err, ErrGRPCConnectionClosed) || errors.Is(err, errDescriptorBorrowFailed) || r.lifetime.Err() != nil {
 		return
 	}
+	now := r.clock()
 	wait := reflectionSnapshotRetry
 	if named, ok := common.RetryAfterFrom(err); ok && named > wait {
 		wait = named
 	}
-	if len(r.failed) >= reflectionLookupMisses {
-		r.failed = map[string]lookupFailure{}
+	if _, found := r.failed[key]; !found && len(r.failed) >= reflectionLookupMisses {
+		for name, failure := range r.failed {
+			if !now.Before(failure.retryAt) {
+				delete(r.failed, name)
+			}
+		}
+		if len(r.failed) >= reflectionLookupMisses {
+			r.failed = map[string]lookupFailure{}
+		}
 	}
-	r.failed[service] = lookupFailure{err: err, retryAt: r.clock().Add(wait)}
+	r.failed[strings.Clone(key)] = lookupFailure{err: err, retryAt: now.Add(wait)}
 }
 
 func (r *GRPCDescriptorResolver) clock() time.Time {
@@ -537,8 +552,10 @@ func (r *GRPCDescriptorResolver) lookupService(service string) (*desc.ServiceDes
 	serviceDescriptor, err := resolveServiceFrom(descriptorSource, service)
 	if err != nil {
 		err = rateLimitedLookup(err, trailers.last())
+		// The service is the caller's name, cut as the record keeps it: the error is held off with
+		// the service (noteLookupOutcome), and a long name must not be held whole in it.
 		return nil, utils.FormatWarning("failed to find service descriptor", err,
-			utils.LogAttr("service", service),
+			utils.LogAttr("service", utils.FormatLongString(service, undescribedNameLimit)),
 			utils.LogAttr("descriptor-source", r.grpcConfig.GetDescriptorSource()),
 			utils.LogAttr("reflection-timeout", r.grpcConfig.GetReflectionTimeout()))
 	}

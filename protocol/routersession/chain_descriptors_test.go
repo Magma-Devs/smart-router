@@ -3,14 +3,17 @@ package routersession
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/jhump/protoreflect/desc"
+	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -271,6 +274,78 @@ func TestResolver_FailureRecordIsBounded(t *testing.T) {
 
 	r.noteLookupOutcome("svc"+strconv.Itoa(reflectionLookupMisses), nil)
 	require.Empty(t, r.failed, "a success clears the service")
+}
+
+// The record of failed lookups holds the names requests carry, as the memory of what the node does
+// not describe does, and is bounded the same way: a key of at most undescribedNameLimit bytes, a
+// copy that does not keep the request's method path alive, and an error that does not carry the
+// name whole. A long name is still held off.
+func TestResolver_TheFailureRecordHoldsNoLongNameWhole(t *testing.T) {
+	node, streams := startCountingHealthNode(t, false)
+	g := directConnOver(t, node)
+	settledStreams(t, streams)
+
+	ask := func(path string) {
+		t.Helper()
+		service, method := rpcInterfaceMessages.ParseSymbol(path)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, err := g.resolver.MethodDescriptor(ctx, service, method)
+		require.ErrorIs(t, err, ErrNoMethodDescriptor)
+	}
+	paths := []string{
+		// A short service cut from a long method path.
+		"routertest.cut.v1.Query/" + strings.Repeat("m", 1<<20),
+	}
+	for i := range 8 {
+		paths = append(paths, fmt.Sprintf("routertest.long%d.%s.v1.Query/Get", i, strings.Repeat("x", 64<<10)))
+	}
+	for _, path := range paths {
+		ask(path)
+	}
+
+	g.resolver.resolveMu.Lock()
+	require.Len(t, g.resolver.failed, len(paths), "every name is held off")
+	for key, failure := range g.resolver.failed {
+		require.LessOrEqual(t, len(key), undescribedNameLimit, "no key is longer than the limit")
+		require.LessOrEqual(t, len(failure.err.Error()), 4*undescribedNameLimit, "the held error does not carry the name whole")
+		for _, path := range paths {
+			require.NotSame(t, unsafe.StringData(path), unsafe.StringData(key), "a key does not keep the request's method path alive")
+		}
+	}
+	g.resolver.resolveMu.Unlock()
+
+	looked := settledStreams(t, streams)
+	ask(paths[len(paths)-1])
+	require.Equal(t, looked, settledStreams(t, streams), "a long name is held off: no lookup within the window")
+}
+
+// A full failure record drops what has lapsed before it starts over, and noting a service it holds
+// again does not start it over: a service still held off, such as the one a tracker polls, stays
+// held off while a client's made-up names fill the record.
+func TestResolver_AFullFailureRecordDropsWhatHasLapsedFirst(t *testing.T) {
+	r := NewGRPCDescriptorResolver(context.Background(), &common.GrpcConfig{}, "grpc://node", &common.SafeSyncMap[string, *desc.MethodDescriptor]{}, nil)
+	now := time.Now()
+	r.now = func() time.Time { return now }
+	failed := errors.New("unavailable")
+	const polled = "routertest.polled.v1.Query"
+
+	for i := 0; i < reflectionLookupMisses-1; i++ {
+		r.noteLookupOutcome("made.up"+strconv.Itoa(i), failed)
+	}
+	now = now.Add(reflectionSnapshotRetry)
+	r.noteLookupOutcome(polled, failed)
+	require.Len(t, r.failed, reflectionLookupMisses)
+
+	r.noteLookupOutcome("made.up.again", failed)
+	require.Error(t, r.recentFailure(polled), "a service still held off stays held off")
+	require.Len(t, r.failed, 2, "what had lapsed was dropped")
+
+	for i := 0; len(r.failed) < reflectionLookupMisses; i++ {
+		r.noteLookupOutcome("made.up.live"+strconv.Itoa(i), failed)
+	}
+	r.noteLookupOutcome(polled, failed)
+	require.Len(t, r.failed, reflectionLookupMisses, "noting a service the record holds does not start it over")
 }
 
 // A lookup the connection's closing ended is not the node's doing and is not held against it.
