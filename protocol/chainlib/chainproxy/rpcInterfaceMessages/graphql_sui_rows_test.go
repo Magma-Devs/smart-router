@@ -168,8 +168,9 @@ func TestSuiGraphQLWriteRows(t *testing.T) {
 		{"W2 only below the write field", write, 200, `{"data":{"executeTransaction":{"effects":null}},"errors":[{"message":"Failed to execute transaction","path":["other","effects"],"extensions":{"code":"INTERNAL_SERVER_ERROR"}}]}`, GraphQLWriteMayHaveRun, effectFault},
 		// A path alone is no run: Sui's query-limit refusals carry the query's path, with data null.
 		{"a limit refusal with a path below the field did not run", write, 200, `{"data":null,"errors":[{"message":"Query nesting is over 20","path":["executeTransaction","effects","objectChanges"],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]}`, GraphQLWriteRejected, effectElsewhere},
-		// W3 (chapter 5.2): refused by status.
-		{"W3 a bare 429", write, 429, `{"message":"Too many requests"}`, GraphQLWriteRejected, effectThrottled},
+		// W3 (chapter 5.2): refused by status. A 429 may have run: a gateway can throttle after it
+		// passed the write on (MAG-5122).
+		{"W3 a bare 429", write, 429, `{"message":"Too many requests"}`, GraphQLWriteMayHaveRun, effectThrottled},
 		{"W3 a bare 403", write, 403, `forbidden`, GraphQLWriteRejected, graphQLEffect{nodeError: true, retried: true}},
 		// W4-W8, W12: refused before anything reached the network, by this provider, or by a vendor.
 		{"W4 this provider takes no writes", write, 200, `{"data":null,"errors":[{"message":"executing transactions not available","path":["executeTransaction"],"extensions":{"code":"FEATURE_UNAVAILABLE"}}]}`, GraphQLWriteRejected, effectElsewhere},

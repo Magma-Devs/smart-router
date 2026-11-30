@@ -1640,7 +1640,7 @@ func unclearWriteOutcomeFor(protocolMessage chainlib.ProtocolMessage, relayProce
 			if known && outcome == rpcInterfaceMessages.GraphQLWriteRejected {
 				continue // an explicit refusal settles this copy even under a gateway error status
 			}
-			if known && outcome == rpcInterfaceMessages.GraphQLWriteMayHaveRun {
+			if (known && outcome == rpcInterfaceMessages.GraphQLWriteMayHaveRun) || graphQLWriteCopyThrottled(protocolMessage, httpErr.StatusCode) {
 				cutOffMidDelivery = true
 				cutOffs.mayHaveRun++
 			}
@@ -1664,7 +1664,7 @@ func unclearWriteOutcomeFor(protocolMessage chainlib.ProtocolMessage, relayProce
 	// A node error settles its endpoint unless the chain's write rows say the transaction may have
 	// run through that copy (MAG-4909): a reply came back, but it does not say whether it ran.
 	for _, nodeError := range nodeErrors {
-		if nodeError.Reply != nil && writeCopyMayHaveRun(protocolMessage, nodeError.Reply.Data, nodeError.StatusCode) {
+		if (nodeError.Reply != nil && writeCopyMayHaveRun(protocolMessage, nodeError.Reply.Data, nodeError.StatusCode)) || graphQLWriteCopyThrottled(protocolMessage, nodeError.StatusCode) {
 			cutOffMidDelivery = true
 			cutOffs.mayHaveRun++
 		}
@@ -1786,16 +1786,28 @@ func graphQLWriteHasRows(message chainlib.ChainMessageForSend) bool {
 
 // graphQLWriteCopyRefused reports whether one copy's reply refused a GraphQL write (Part I R-L
 // "refused it"): by the chain's write rows where they exist (on Sui, W3-W8 and W12), and otherwise
-// by status alone, the vendor speaking about our traffic or our access: 429, 401, 402, 403.
+// by status alone, the vendor speaking about our access: 401, 402, 403.
 func graphQLWriteCopyRefused(message chainlib.ChainMessageForSend, body []byte, statusCode int) bool {
 	if outcome, known := graphQLWriteCopyOutcome(message, body, statusCode); known {
 		return outcome == rpcInterfaceMessages.GraphQLWriteRejected
 	}
 	switch statusCode {
-	case http.StatusTooManyRequests, http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden:
+	case http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden:
 		return true
 	}
 	return false
+}
+
+// graphQLWriteCopyThrottled reports whether a copy of a GraphQL write on a chain whose write rows have
+// not shipped was answered 429. A gateway can throttle after it passed the write on, so a 429 does
+// not prove the node did not run it: the copy may have run (MAG-5122, as JSON-RPC and Tendermint RPC
+// read a 429). A chain with write rows reads its 429 by them (Sui: W3).
+func graphQLWriteCopyThrottled(message chainlib.ChainMessageForSend, statusCode int) bool {
+	if statusCode != http.StatusTooManyRequests || message == nil {
+		return false
+	}
+	graphQLMessage, ok := message.GetRPCMessage().(*rpcInterfaceMessages.GraphQLMessage)
+	return ok && graphQLMessage != nil && !graphQLMessage.HasWriteRows()
 }
 
 // writeCopyNotSent reports whether the router's own transport proves that no byte of a write copy
@@ -2004,8 +2016,8 @@ func (rpcss *RPCSmartRouterServer) setGraphQLWriteAccepted(result *common.RelayR
 
 // withSettledGraphQLWriteOutcome answers a GraphQL write that no copy took and none may have run by
 // settledGraphQLWriteOutcome (MAG-5122, Part I R-L):
-//   - rejected: the best-ranked refusal the relay already chose goes back as is, a vendor's 429
-//     included, with Router-Write-Outcome: rejected;
+//   - rejected: the best-ranked refusal the relay already chose goes back as is (a 401, 402 or 403,
+//     or a refusal row), with Router-Write-Outcome: rejected;
 //   - not_sent: there is no node reply, so the router speaks (graphQLNotSentWriteStatus).
 //
 // A write with no verdict, a node's reply forwarded on a chain whose write rows have not shipped,

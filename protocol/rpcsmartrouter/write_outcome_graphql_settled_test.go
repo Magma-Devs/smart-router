@@ -46,16 +46,17 @@ func settledClientReply(t *testing.T, result *common.RelayResult) (int, []byte) 
 }
 
 // TestGraphQLWrite_EveryCopyRefusedByStatusIsRejected is MAG-5122 T15: when every copy is refused by
-// the vendor's status (429, 401, 402, 403), the client gets the vendor's reply as is, with
-// Router-Write-Outcome: rejected. The status rows apply on a chain without write rows too.
+// the vendor's status (401, 402, 403), the client gets the vendor's reply as is, with
+// Router-Write-Outcome: rejected. The status rows apply on a chain without write rows too. A 429 is
+// not a refusal (TestGraphQLWrite_EveryCopyRateLimitedIsUnknown).
 func TestGraphQLWrite_EveryCopyRefusedByStatusIsRejected(t *testing.T) {
 	rand.InitRandomSeed()
-	const vendorRefusal = `{"message":"Too Many Requests"}`
+	const vendorRefusal = `{"message":"Forbidden"}`
 	for _, tc := range []writeInterfaceCase{suiWriteOf(t, suiEffectsQuery), noRowsGraphQLWriteCase(t)} {
 		for _, statuses := range [][2]int{
-			{http.StatusTooManyRequests, http.StatusTooManyRequests},
+			{http.StatusForbidden, http.StatusForbidden},
 			{http.StatusUnauthorized, http.StatusForbidden},
-			{http.StatusPaymentRequired, http.StatusTooManyRequests},
+			{http.StatusPaymentRequired, http.StatusUnauthorized},
 		} {
 			t.Run(fmt.Sprintf("%s/%d and %d", tc.name, statuses[0], statuses[1]), func(t *testing.T) {
 				chainParser := tc.parser(t)
@@ -70,6 +71,53 @@ func TestGraphQLWrite_EveryCopyRefusedByStatusIsRejected(t *testing.T) {
 				require.Equal(t, vendorRefusal, string(body), "and its own body")
 				require.Equal(t, "rejected", writeOutcomeHeader(t, result))
 				if tc.chainID == "SUI" {
+					require.Equal(t, suiSnapshotDigest, resultHeader(result, common.TX_HASH_HEADER_NAME))
+				} else {
+					require.Empty(t, resultHeader(result, common.TX_HASH_HEADER_NAME), "no digest formula, so no Router-Tx-Hash")
+				}
+			})
+		}
+	}
+}
+
+// TestGraphQLWrite_EveryCopyRateLimitedIsUnknown: a 429 does not prove the node did not run the write,
+// since a gateway can throttle after it passed the write on (MAG-5122, decided on 29 Nov, as JSON-RPC
+// and Tendermint RPC read a 429). A write every copy answered with 429, or a 429 beside a 403, is
+// unknown: HTTP 200, the router's GraphQL document with write_outcome: unknown, never the vendor's
+// 429, and one copy per provider. On a chain without write rows as on Sui.
+func TestGraphQLWrite_EveryCopyRateLimitedIsUnknown(t *testing.T) {
+	rand.InitRandomSeed()
+	const vendorThrottle = `{"message":"Too Many Requests"}`
+	for _, tc := range []writeInterfaceCase{suiWriteOf(t, suiEffectsQuery), noRowsGraphQLWriteCase(t)} {
+		for _, statuses := range [][2]int{
+			{http.StatusTooManyRequests, http.StatusTooManyRequests},
+			{http.StatusTooManyRequests, http.StatusForbidden},
+			{http.StatusPaymentRequired, http.StatusTooManyRequests},
+		} {
+			t.Run(fmt.Sprintf("%s/%d and %d", tc.name, statuses[0], statuses[1]), func(t *testing.T) {
+				chainParser := tc.parser(t)
+				a := writeUpstream{name: "a-" + t.Name(), status: statuses[0], body: vendorThrottle}
+				b := writeUpstream{name: "b-" + t.Name(), status: statuses[1], body: vendorThrottle}
+				hits, server := newTwoPrimaryWriteServer(t, tc, chainParser, [2]writeUpstream{a, b})
+
+				result, err := sendWrite(t, tc, chainParser, server)
+				require.Error(t, err)
+				require.Equal(t, [2]int64{1, 1}, [2]int64{atomic.LoadInt64(&hits[0]), atomic.LoadInt64(&hits[1])}, "one copy per provider, never re-sent")
+				status, body := settledClientReply(t, result)
+				require.Equal(t, http.StatusOK, status, "never the vendor's 429, which a client reads as failed")
+				var document struct {
+					Data   json.RawMessage `json:"data"`
+					Errors []struct {
+						Extensions map[string]string `json:"extensions"`
+					} `json:"errors"`
+				}
+				require.NoError(t, json.Unmarshal(body, &document), string(body))
+				require.Nil(t, document.Data, "a router reply has no data key")
+				require.Len(t, document.Errors, 1)
+				require.Equal(t, "unknown", document.Errors[0].Extensions["write_outcome"])
+				require.Equal(t, "unknown", writeOutcomeHeader(t, result))
+				if tc.chainID == "SUI" {
+					require.Equal(t, suiSnapshotDigest, document.Errors[0].Extensions["tx_hash"])
 					require.Equal(t, suiSnapshotDigest, resultHeader(result, common.TX_HASH_HEADER_NAME))
 				} else {
 					require.Empty(t, resultHeader(result, common.TX_HASH_HEADER_NAME), "no digest formula, so no Router-Tx-Hash")
@@ -132,9 +180,10 @@ func TestGraphQLWrite_NoCopySentIsNotSent(t *testing.T) {
 // rejected > not_sent) on the copies a write can mix.
 func TestGraphQLWrite_OutcomeAcrossCopies(t *testing.T) {
 	rand.InitRandomSeed()
-	const vendorRefusal = `{"message":"Too Many Requests"}`
+	const vendorRefusal = `{"message":"Forbidden"}`
 	refused := writeUpstream{refuse: true}
-	rateLimited := writeUpstream{status: http.StatusTooManyRequests, body: vendorRefusal}
+	forbidden := writeUpstream{status: http.StatusForbidden, body: vendorRefusal}
+	rateLimited := writeUpstream{status: http.StatusTooManyRequests, body: `{"message":"Too Many Requests"}`}
 	unavailable := writeUpstream{status: http.StatusServiceUnavailable, body: "upstream down"}
 	nodeAnswer := writeUpstream{status: http.StatusOK, body: `{"data":null,"errors":[{"message":"cannot submit"}]}`}
 	for _, c := range []struct {
@@ -143,14 +192,16 @@ func TestGraphQLWrite_OutcomeAcrossCopies(t *testing.T) {
 		a, b   writeUpstream
 		header string
 	}{
-		{name: "a refusal beside a copy not sent is rejected", tc: suiWriteOf(t, suiEffectsQuery), a: rateLimited, b: refused, header: "rejected"},
+		{name: "a refusal beside a copy not sent is rejected", tc: suiWriteOf(t, suiEffectsQuery), a: forbidden, b: refused, header: "rejected"},
+		{name: "a 429 beside a copy not sent is unknown", tc: suiWriteOf(t, suiEffectsQuery), a: rateLimited, b: refused, header: "unknown"},
 		{name: "a copy not sent beside one that may have run is unknown", tc: suiWriteOf(t, suiEffectsQuery), a: refused, b: unavailable, header: "unknown"},
 		// The handshake failed, but the router reads that only from Go's text, which proves nothing:
 		// with write rows, a failure the transport cannot prove happened before any byte left may
 		// have run, though it carries no MayHaveReachedNode flag.
 		{name: "a failed TLS handshake with no proof may have run", tc: suiWriteOf(t, suiEffectsQuery), a: writeUpstream{overTLS: true}, b: writeUpstream{overTLS: true}, header: "unknown"},
 		{name: "without write rows, a failed TLS handshake keeps today's reply, with no outcome", tc: noRowsGraphQLWriteCase(t), a: writeUpstream{overTLS: true}, b: writeUpstream{overTLS: true}},
-		{name: "without write rows, a refusal beside a copy not sent is rejected", tc: noRowsGraphQLWriteCase(t), a: rateLimited, b: refused, header: "rejected"},
+		{name: "without write rows, a refusal beside a copy not sent is rejected", tc: noRowsGraphQLWriteCase(t), a: forbidden, b: refused, header: "rejected"},
+		{name: "without write rows, a 429 beside a copy not sent is unknown", tc: noRowsGraphQLWriteCase(t), a: rateLimited, b: refused, header: "unknown"},
 		{name: "without write rows, a 5xx keeps today's reply, with no outcome", tc: noRowsGraphQLWriteCase(t), a: refused, b: unavailable},
 		{name: "without write rows, a node's 2xx body is forwarded as is, with no outcome", tc: noRowsGraphQLWriteCase(t), a: nodeAnswer, b: nodeAnswer},
 		{name: "without write rows, a served write is forwarded as is, with no outcome", tc: noRowsGraphQLWriteCase(t), a: writeUpstream{status: http.StatusOK, body: noRowsGraphQLWriteCase(t).success}, b: refused},
@@ -166,7 +217,7 @@ func TestGraphQLWrite_OutcomeAcrossCopies(t *testing.T) {
 			require.Equal(t, c.header, writeOutcomeHeader(t, result))
 			if c.header == "rejected" {
 				status, body := settledClientReply(t, result)
-				require.Equal(t, http.StatusTooManyRequests, status, "the refusal goes back as is")
+				require.Equal(t, http.StatusForbidden, status, "the refusal goes back as is")
 				require.Equal(t, vendorRefusal, string(body))
 			}
 		})
