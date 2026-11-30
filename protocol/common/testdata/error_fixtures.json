@@ -8,7 +8,7 @@
       "transport": "jsonrpc",
       "error_code": -32601,
       "error_message": "Method not found",
-      "expected_lava_code": 2001,
+      "expected_error_code": 2001,
       "expected_name": "NODE_METHOD_NOT_FOUND"
     },
     {
@@ -17,8 +17,18 @@
       "transport": "jsonrpc",
       "error_code": -32601,
       "error_message": "The method eth_someUnsupportedMethod does not exist/is not available. See available methods at https://docs.example.com/api",
-      "expected_lava_code": 2001,
+      "expected_error_code": 2001,
       "expected_name": "NODE_METHOD_NOT_FOUND"
+    },
+    {
+      "_comment": "Tatum on Hoodi, eth_call with the pending block tag (MAG-5021): the node serves eth_call, not pending state. A capability answer, not a fault. The message is the one reported; the code is not confirmed, -32000 is assumed.",
+      "name": "tatum_hoodi_pending_state_not_supported",
+      "chain_family": "EVM",
+      "transport": "jsonrpc",
+      "error_code": -32000,
+      "error_message": "pending state is not supported",
+      "expected_error_code": 2002,
+      "expected_name": "NODE_METHOD_NOT_SUPPORTED"
     },
     {
       "name": "geth_nonce_too_low",
@@ -26,7 +36,7 @@
       "transport": "jsonrpc",
       "error_code": -32000,
       "error_message": "nonce too low",
-      "expected_lava_code": 3001,
+      "expected_error_code": 3001,
       "expected_name": "CHAIN_NONCE_TOO_LOW"
     },
     {
@@ -35,7 +45,7 @@
       "transport": "jsonrpc",
       "error_code": -32000,
       "error_message": "nonce too low: next nonce 5, tx nonce 3",
-      "expected_lava_code": 3001,
+      "expected_error_code": 3001,
       "expected_name": "CHAIN_NONCE_TOO_LOW"
     },
     {
@@ -44,7 +54,7 @@
       "transport": "jsonrpc",
       "error_code": -32000,
       "error_message": "insufficient funds for gas * price + value",
-      "expected_lava_code": 3003,
+      "expected_error_code": 3003,
       "expected_name": "CHAIN_INSUFFICIENT_FUNDS"
     },
     {
@@ -53,7 +63,7 @@
       "transport": "jsonrpc",
       "error_code": 3,
       "error_message": "execution reverted",
-      "expected_lava_code": 3101,
+      "expected_error_code": 3101,
       "expected_name": "CHAIN_EXECUTION_REVERTED"
     },
     {
@@ -62,7 +72,7 @@
       "transport": "jsonrpc",
       "error_code": 3,
       "error_message": "execution reverted: NFT not found",
-      "expected_lava_code": 3101,
+      "expected_error_code": 3101,
       "expected_name": "CHAIN_EXECUTION_REVERTED"
     },
     {
@@ -71,7 +81,7 @@
       "transport": "jsonrpc",
       "error_code": -32000,
       "error_message": "already known",
-      "expected_lava_code": 3007,
+      "expected_error_code": 3007,
       "expected_name": "CHAIN_TX_ALREADY_KNOWN"
     },
     {
@@ -80,7 +90,7 @@
       "transport": "jsonrpc",
       "error_code": -32000,
       "error_message": "intrinsic gas too low",
-      "expected_lava_code": 3004,
+      "expected_error_code": 3004,
       "expected_name": "CHAIN_GAS_TOO_LOW"
     },
     {
@@ -89,7 +99,7 @@
       "transport": "jsonrpc",
       "error_code": -32000,
       "error_message": "transaction underpriced",
-      "expected_lava_code": 3006,
+      "expected_error_code": 3006,
       "expected_name": "CHAIN_TX_UNDERPRICED"
     },
     {
@@ -98,7 +108,7 @@
       "transport": "jsonrpc",
       "error_code": -32000,
       "error_message": "replacement transaction underpriced",
-      "expected_lava_code": 3008,
+      "expected_error_code": 3008,
       "expected_name": "CHAIN_TX_REPLACEMENT_UNDERPRICED"
     },
     {
@@ -107,7 +117,7 @@
       "transport": "jsonrpc",
       "error_code": -32000,
       "error_message": "txpool is full",
-      "expected_lava_code": 3009,
+      "expected_error_code": 3009,
       "expected_name": "CHAIN_MEMPOOL_FULL"
     },
     {
@@ -116,7 +126,7 @@
       "transport": "jsonrpc",
       "error_code": -32000,
       "error_message": "max fee per gas less than block base fee",
-      "expected_lava_code": 3011,
+      "expected_error_code": 3011,
       "expected_name": "CHAIN_MAX_FEE_BELOW_BASE"
     },
     {
@@ -125,7 +135,7 @@
       "transport": "jsonrpc",
       "error_code": -32000,
       "error_message": "out of gas",
-      "expected_lava_code": 3102,
+      "expected_error_code": 3102,
       "expected_name": "CHAIN_OUT_OF_GAS"
     },
     {
@@ -134,7 +144,7 @@
       "transport": "jsonrpc",
       "error_code": -32000,
       "error_message": "missing trie node 0a1b2c3d (path )",
-      "expected_lava_code": 3204,
+      "expected_error_code": 3204,
       "expected_name": "CHAIN_STATE_PRUNED"
     },
     {
@@ -143,7 +153,7 @@
       "transport": "jsonrpc",
       "error_code": -32700,
       "error_message": "Parse error",
-      "expected_lava_code": 4001,
+      "expected_error_code": 4001,
       "expected_name": "USER_PARSE_ERROR"
     },
     {
@@ -152,7 +162,7 @@
       "transport": "jsonrpc",
       "error_code": -32602,
       "error_message": "invalid argument 0: hex string without 0x prefix",
-      "expected_lava_code": 4003,
+      "expected_error_code": 4003,
       "expected_name": "USER_INVALID_PARAMS"
     },
     {
@@ -161,7 +171,7 @@
       "transport": "jsonrpc",
       "error_code": -32603,
       "error_message": "Internal error",
-      "expected_lava_code": 2003,
+      "expected_error_code": 2003,
       "expected_name": "NODE_INTERNAL_ERROR"
     },
     {
@@ -170,7 +180,7 @@
       "transport": "jsonrpc",
       "error_code": 0,
       "error_message": "rate limit exceeded",
-      "expected_lava_code": 2005,
+      "expected_error_code": 2005,
       "expected_name": "NODE_RATE_LIMITED"
     },
     {
@@ -179,7 +189,7 @@
       "transport": "jsonrpc",
       "error_code": -32000,
       "error_message": "Server error",
-      "expected_lava_code": 2004,
+      "expected_error_code": 2004,
       "expected_name": "NODE_SERVER_ERROR"
     },
     {
@@ -188,7 +198,7 @@
       "transport": "jsonrpc",
       "error_code": -32005,
       "error_message": "query returned more than 10000 results",
-      "expected_lava_code": 2011,
+      "expected_error_code": 2011,
       "expected_name": "NODE_LIMIT_EXCEEDED"
     },
     {
@@ -197,7 +207,7 @@
       "transport": "jsonrpc",
       "error_code": 0,
       "error_message": "block not found",
-      "expected_lava_code": 3201,
+      "expected_error_code": 3201,
       "expected_name": "CHAIN_BLOCK_NOT_FOUND"
     },
     {
@@ -206,7 +216,7 @@
       "transport": "jsonrpc",
       "error_code": 0,
       "error_message": "HTTP status 429: Too Many Requests",
-      "expected_lava_code": 2005,
+      "expected_error_code": 2005,
       "expected_name": "NODE_RATE_LIMITED"
     },
     {
@@ -216,7 +226,7 @@
       "transport": "jsonrpc",
       "error_code": -32001,
       "error_message": "Resource not found",
-      "expected_lava_code": 2012,
+      "expected_error_code": 2012,
       "expected_name": "NODE_RESOURCE_NOT_FOUND"
     },
     {
@@ -225,7 +235,7 @@
       "transport": "jsonrpc",
       "error_code": -32002,
       "error_message": "Resource unavailable",
-      "expected_lava_code": 2013,
+      "expected_error_code": 2013,
       "expected_name": "NODE_RESOURCE_UNAVAILABLE"
     },
     {
@@ -234,7 +244,7 @@
       "transport": "jsonrpc",
       "error_code": -32003,
       "error_message": "Transaction rejected",
-      "expected_lava_code": 3014,
+      "expected_error_code": 3014,
       "expected_name": "CHAIN_TX_REJECTED"
     },
     {
@@ -243,7 +253,7 @@
       "transport": "jsonrpc",
       "error_code": -32004,
       "error_message": "Method not supported",
-      "expected_lava_code": 2002,
+      "expected_error_code": 2002,
       "expected_name": "NODE_METHOD_NOT_SUPPORTED"
     },
     {
@@ -252,7 +262,7 @@
       "transport": "jsonrpc",
       "error_code": 3,
       "error_message": "execution reverted: ERC20: transfer amount exceeds balance",
-      "expected_lava_code": 3101,
+      "expected_error_code": 3101,
       "expected_name": "CHAIN_EXECUTION_REVERTED"
     },
     {
@@ -261,7 +271,7 @@
       "transport": "jsonrpc",
       "error_code": 0,
       "error_message": "HTTP status 503: Service Unavailable",
-      "expected_lava_code": 2006,
+      "expected_error_code": 2006,
       "expected_name": "NODE_SERVICE_UNAVAILABLE"
     },
 
@@ -272,7 +282,7 @@
       "transport": "jsonrpc",
       "error_code": -32000,
       "error_message": "insufficient funds",
-      "expected_lava_code": 3003,
+      "expected_error_code": 3003,
       "expected_name": "CHAIN_INSUFFICIENT_FUNDS"
     },
     {
@@ -281,7 +291,7 @@
       "transport": "jsonrpc",
       "error_code": -32000,
       "error_message": "IntrinsicGas",
-      "expected_lava_code": 3004,
+      "expected_error_code": 3004,
       "expected_name": "CHAIN_GAS_TOO_LOW"
     },
     {
@@ -290,7 +300,7 @@
       "transport": "jsonrpc",
       "error_code": -32000,
       "error_message": "underpriced",
-      "expected_lava_code": 3006,
+      "expected_error_code": 3006,
       "expected_name": "CHAIN_TX_UNDERPRICED"
     },
     {
@@ -299,7 +309,7 @@
       "transport": "jsonrpc",
       "error_code": -32000,
       "error_message": "fee too low",
-      "expected_lava_code": 3006,
+      "expected_error_code": 3006,
       "expected_name": "CHAIN_TX_UNDERPRICED"
     },
     {
@@ -308,7 +318,7 @@
       "transport": "jsonrpc",
       "error_code": -32000,
       "error_message": "could not replace existing tx",
-      "expected_lava_code": 3008,
+      "expected_error_code": 3008,
       "expected_name": "CHAIN_TX_REPLACEMENT_UNDERPRICED"
     },
 
@@ -319,7 +329,7 @@
       "transport": "jsonrpc",
       "error_code": -32000,
       "error_message": "InsufficientFunds",
-      "expected_lava_code": 3003,
+      "expected_error_code": 3003,
       "expected_name": "CHAIN_INSUFFICIENT_FUNDS"
     },
     {
@@ -328,7 +338,7 @@
       "transport": "jsonrpc",
       "error_code": -32000,
       "error_message": "insufficient MaxFeePerGas for sender balance",
-      "expected_lava_code": 3003,
+      "expected_error_code": 3003,
       "expected_name": "CHAIN_INSUFFICIENT_FUNDS"
     },
     {
@@ -337,7 +347,7 @@
       "transport": "jsonrpc",
       "error_code": -32000,
       "error_message": "AlreadyKnown",
-      "expected_lava_code": 3007,
+      "expected_error_code": 3007,
       "expected_name": "CHAIN_TX_ALREADY_KNOWN"
     },
     {
@@ -346,7 +356,7 @@
       "transport": "jsonrpc",
       "error_code": -32000,
       "error_message": "Known transaction",
-      "expected_lava_code": 3007,
+      "expected_error_code": 3007,
       "expected_name": "CHAIN_TX_ALREADY_KNOWN",
       "_note": "Besu's duplicate-submission rejection (MAG-4032). Without its matcher the -32000 code classified it NODE_SERVER_ERROR, retryable and at fault."
     },
@@ -356,7 +366,7 @@
       "transport": "jsonrpc",
       "error_code": -32002,
       "error_message": "Transaction simulation failed: This transaction has already been processed",
-      "expected_lava_code": 3305,
+      "expected_error_code": 3305,
       "expected_name": "CHAIN_SOLANA_SIMULATION_FAILED",
       "_note": "Solana's duplicate-submission rejection. The -32002 code already makes it non-retryable, so it is not scored against the node (MAG-4032)."
     },
@@ -366,7 +376,7 @@
       "transport": "jsonrpc",
       "error_code": -32000,
       "error_message": "gas limit below intrinsic gas",
-      "expected_lava_code": 3004,
+      "expected_error_code": 3004,
       "expected_name": "CHAIN_GAS_TOO_LOW"
     },
     {
@@ -375,7 +385,7 @@
       "transport": "jsonrpc",
       "error_code": -32000,
       "error_message": "nonce too low",
-      "expected_lava_code": 3001,
+      "expected_error_code": 3001,
       "expected_name": "CHAIN_NONCE_TOO_LOW"
     },
     {
@@ -384,7 +394,7 @@
       "transport": "jsonrpc",
       "error_code": -32000,
       "error_message": "transaction nonce is too low",
-      "expected_lava_code": 3001,
+      "expected_error_code": 3001,
       "expected_name": "CHAIN_NONCE_TOO_LOW"
     },
 
@@ -395,9 +405,9 @@
       "transport": "jsonrpc",
       "error_code": -32000,
       "error_message": "Slot was skipped",
-      "expected_lava_code": 2004,
-      "expected_name": "NODE_SERVER_ERROR",
-      "_note": "Generic -32000 without chain-specific Tier 2 match falls to Tier 1"
+      "expected_error_code": 0,
+      "expected_name": "UNKNOWN_ERROR",
+      "_note": "-32000 is the EVM node software's server error: on a chain that does not serve EVM JSON-RPC, one no chain row reads is unknown (MAG-5248 item 2, MAG-5489)"
     },
     {
       "name": "solana_missing_long_term",
@@ -405,7 +415,7 @@
       "transport": "jsonrpc",
       "error_code": -32009,
       "error_message": "Slot 1234 was skipped, or missing in long-term storage",
-      "expected_lava_code": 3302,
+      "expected_error_code": 3302,
       "expected_name": "CHAIN_SOLANA_MISSING_LONG_TERM"
     },
     {
@@ -414,7 +424,7 @@
       "transport": "jsonrpc",
       "error_code": -32007,
       "error_message": "Slot 124 was skipped, or missing due to ledger jump to recent snapshot",
-      "expected_lava_code": 3303,
+      "expected_error_code": 3303,
       "expected_name": "CHAIN_SOLANA_LEDGER_JUMP"
     },
     {
@@ -423,7 +433,7 @@
       "transport": "jsonrpc",
       "error_code": -32005,
       "error_message": "Node is unhealthy",
-      "expected_lava_code": 2150,
+      "expected_error_code": 2150,
       "expected_name": "NODE_SOLANA_UNHEALTHY"
     },
     {
@@ -432,7 +442,7 @@
       "transport": "jsonrpc",
       "error_code": -32005,
       "error_message": "Node is behind by 42 slots",
-      "expected_lava_code": 2150,
+      "expected_error_code": 2150,
       "expected_name": "NODE_SOLANA_UNHEALTHY"
     },
     {
@@ -441,7 +451,7 @@
       "transport": "jsonrpc",
       "error_code": -32004,
       "error_message": "Block not available for slot 12345",
-      "expected_lava_code": 3201,
+      "expected_error_code": 3201,
       "expected_name": "CHAIN_BLOCK_NOT_FOUND"
     },
     {
@@ -450,7 +460,7 @@
       "transport": "jsonrpc",
       "error_code": -32001,
       "error_message": "Block 12345 cleaned up, does not exist on node. First available block: 10000",
-      "expected_lava_code": 3204,
+      "expected_error_code": 3204,
       "expected_name": "CHAIN_STATE_PRUNED"
     },
     {
@@ -459,7 +469,7 @@
       "transport": "jsonrpc",
       "error_code": -32002,
       "error_message": "Transaction simulation failed: Blockhash not found",
-      "expected_lava_code": 3305,
+      "expected_error_code": 3305,
       "expected_name": "CHAIN_SOLANA_SIMULATION_FAILED"
     },
     {
@@ -468,7 +478,7 @@
       "transport": "jsonrpc",
       "error_code": -32003,
       "error_message": "Signature verification failure",
-      "expected_lava_code": 3306,
+      "expected_error_code": 3306,
       "expected_name": "CHAIN_SOLANA_SIGNATURE_VERIFY_FAILED"
     },
     {
@@ -477,7 +487,7 @@
       "transport": "jsonrpc",
       "error_code": -32010,
       "error_message": "Excluded from account secondary indexes",
-      "expected_lava_code": 3307,
+      "expected_error_code": 3307,
       "expected_name": "CHAIN_SOLANA_EXCLUDED_FROM_INDEX"
     },
     {
@@ -486,7 +496,7 @@
       "transport": "jsonrpc",
       "error_code": -32013,
       "error_message": "Incorrectly formatted signature",
-      "expected_lava_code": 3308,
+      "expected_error_code": 3308,
       "expected_name": "CHAIN_SOLANA_SIGNATURE_LENGTH_MISMATCH"
     },
     {
@@ -495,7 +505,7 @@
       "transport": "jsonrpc",
       "error_code": -32014,
       "error_message": "Block status unavailable",
-      "expected_lava_code": 3309,
+      "expected_error_code": 3309,
       "expected_name": "CHAIN_SOLANA_BLOCK_STATUS_UNAVAILABLE"
     },
     {
@@ -504,7 +514,7 @@
       "transport": "jsonrpc",
       "error_code": -32015,
       "error_message": "Transaction version not supported",
-      "expected_lava_code": 3310,
+      "expected_error_code": 3310,
       "expected_name": "CHAIN_SOLANA_TX_VERSION_UNSUPPORTED"
     },
     {
@@ -513,7 +523,7 @@
       "transport": "jsonrpc",
       "error_code": -32016,
       "error_message": "Minimum context slot not reached",
-      "expected_lava_code": 3311,
+      "expected_error_code": 3311,
       "expected_name": "CHAIN_SOLANA_MIN_CONTEXT_SLOT_NOT_REACHED"
     },
     {
@@ -522,7 +532,7 @@
       "transport": "jsonrpc",
       "error_code": -32602,
       "error_message": "Invalid params: bad input values",
-      "expected_lava_code": 4003,
+      "expected_error_code": 4003,
       "expected_name": "USER_INVALID_PARAMS"
     },
 
@@ -533,7 +543,7 @@
       "transport": "jsonrpc",
       "error_code": -28,
       "error_message": "Loading block index...",
-      "expected_lava_code": 2101,
+      "expected_error_code": 2101,
       "expected_name": "NODE_BITCOIN_WARMUP"
     },
     {
@@ -542,7 +552,7 @@
       "transport": "jsonrpc",
       "error_code": -28,
       "error_message": "Verifying blocks...",
-      "expected_lava_code": 2101,
+      "expected_error_code": 2101,
       "expected_name": "NODE_BITCOIN_WARMUP"
     },
     {
@@ -551,7 +561,7 @@
       "transport": "jsonrpc",
       "error_code": -10,
       "error_message": "Bitcoin Core is in initial sync and waiting for blocks...",
-      "expected_lava_code": 2102,
+      "expected_error_code": 2102,
       "expected_name": "NODE_BITCOIN_INITIAL_DOWNLOAD"
     },
     {
@@ -560,8 +570,28 @@
       "transport": "jsonrpc",
       "error_code": -9,
       "error_message": "Shutting down",
-      "expected_lava_code": 2103,
+      "expected_error_code": 2103,
       "expected_name": "NODE_BITCOIN_NOT_CONNECTED"
+    },
+    {
+      "name": "bitcoin_tx_decode_failed",
+      "chain_family": "Bitcoin",
+      "transport": "jsonrpc",
+      "error_code": -22,
+      "error_message": "TX decode failed",
+      "expected_error_code": 3347,
+      "expected_name": "CHAIN_BITCOIN_DESERIALIZATION_ERROR",
+      "_note": "Bitcoin -22 (RPC_DESERIALIZATION_ERROR), sendrawtransaction of bytes that do not decode: the request's answer, not retried, not the endpoint's fault (MAG-5674)"
+    },
+    {
+      "name": "bitcoin_type_error",
+      "chain_family": "Bitcoin",
+      "transport": "jsonrpc",
+      "error_code": -3,
+      "error_message": "JSON value of type string is not of expected type number",
+      "expected_error_code": 3348,
+      "expected_name": "CHAIN_BITCOIN_TYPE_ERROR",
+      "_note": "Bitcoin -3 (RPC_TYPE_ERROR), getblockhash of a string: another provider is asked, the endpoint is not blamed (MAG-5674)"
     },
     {
       "name": "bitcoin_verify_error",
@@ -569,7 +599,7 @@
       "transport": "jsonrpc",
       "error_code": -25,
       "error_message": "TestBlockValidity failed: bad-txns-inputs-missingorspent",
-      "expected_lava_code": 3341,
+      "expected_error_code": 3341,
       "expected_name": "CHAIN_BITCOIN_VERIFY_ERROR"
     },
     {
@@ -578,7 +608,7 @@
       "transport": "jsonrpc",
       "error_code": -26,
       "error_message": "non-mandatory-script-verify-flag",
-      "expected_lava_code": 3342,
+      "expected_error_code": 3342,
       "expected_name": "CHAIN_BITCOIN_VERIFY_REJECTED"
     },
     {
@@ -587,7 +617,7 @@
       "transport": "jsonrpc",
       "error_code": -27,
       "error_message": "transaction already in block chain",
-      "expected_lava_code": 3343,
+      "expected_error_code": 3343,
       "expected_name": "CHAIN_BITCOIN_ALREADY_IN_CHAIN"
     },
     {
@@ -596,7 +626,7 @@
       "transport": "jsonrpc",
       "error_code": -6,
       "error_message": "Insufficient funds",
-      "expected_lava_code": 3344,
+      "expected_error_code": 3344,
       "expected_name": "CHAIN_BITCOIN_WALLET_INSUFFICIENT_FUNDS"
     },
     {
@@ -605,9 +635,49 @@
       "transport": "jsonrpc",
       "error_code": -8,
       "error_message": "Block height out of range",
-      "expected_lava_code": 0,
-      "expected_name": "UNKNOWN_ERROR",
-      "_note": "Bitcoin -8 (RPC_INVALID_PARAMETER) not mapped — falls to unknown"
+      "expected_error_code": 3201,
+      "expected_name": "CHAIN_BLOCK_NOT_FOUND",
+      "_note": "Bitcoin -8 (RPC_INVALID_PARAMETER) for a height above this node's tip: the behind row, another provider is asked (MAG-4448, rulebook Reference Q146)"
+    },
+    {
+      "name": "bitcoin_invalid_parameter",
+      "chain_family": "Bitcoin",
+      "transport": "jsonrpc",
+      "error_code": -8,
+      "error_message": "Invalid parameter, vout cannot be negative",
+      "expected_error_code": 3345,
+      "expected_name": "CHAIN_BITCOIN_INVALID_PARAMETER",
+      "_note": "Bitcoin -8 that no narrower row reads: another provider is asked, the endpoint is not blamed (MAG-4448)"
+    },
+    {
+      "name": "bitcoin_no_txindex",
+      "chain_family": "Bitcoin",
+      "transport": "jsonrpc",
+      "error_code": -5,
+      "error_message": "No such mempool transaction. Use -txindex or provide a block hash to enable blockchain transaction queries. Use gettransaction for wallet transactions.",
+      "expected_error_code": 2017,
+      "expected_name": "NODE_DATA_NOT_HELD",
+      "_note": "Bitcoin -5 (RPC_INVALID_ADDRESS_OR_KEY) from a node without -txindex: a node with it may answer (MAG-4448)"
+    },
+    {
+      "name": "bitcoin_transaction_not_found",
+      "chain_family": "Bitcoin",
+      "transport": "jsonrpc",
+      "error_code": -5,
+      "error_message": "No such mempool or blockchain transaction. Use gettransaction for wallet transactions.",
+      "expected_error_code": 3202,
+      "expected_name": "CHAIN_TX_NOT_FOUND",
+      "_note": "Bitcoin -5 (getrawtransaction): not found on this node (MAG-4448)"
+    },
+    {
+      "name": "bitcoin_invalid_address_or_key",
+      "chain_family": "Bitcoin",
+      "transport": "jsonrpc",
+      "error_code": -5,
+      "error_message": "Unknown filtertype",
+      "expected_error_code": 3346,
+      "expected_name": "CHAIN_BITCOIN_INVALID_ADDRESS_OR_KEY",
+      "_note": "Bitcoin -5 that no narrower row reads: another provider is asked, the endpoint is not blamed (MAG-4448)"
     },
 
     {
@@ -617,7 +687,7 @@
       "transport": "jsonrpc",
       "error_code": 28,
       "error_message": "Class hash not found",
-      "expected_lava_code": 3321,
+      "expected_error_code": 3321,
       "expected_name": "CHAIN_STARKNET_CLASS_NOT_FOUND"
     },
     {
@@ -626,7 +696,7 @@
       "transport": "jsonrpc",
       "error_code": 40,
       "error_message": "Contract error",
-      "expected_lava_code": 3324,
+      "expected_error_code": 3324,
       "expected_name": "CHAIN_STARKNET_CONTRACT_ERROR"
     },
     {
@@ -635,7 +705,7 @@
       "transport": "jsonrpc",
       "error_code": 56,
       "error_message": "Compilation failed",
-      "expected_lava_code": 3322,
+      "expected_error_code": 3322,
       "expected_name": "CHAIN_STARKNET_COMPILATION_FAILED"
     },
     {
@@ -644,7 +714,7 @@
       "transport": "jsonrpc",
       "error_code": 1,
       "error_message": "Failed to receive transaction",
-      "expected_lava_code": 3320,
+      "expected_error_code": 3320,
       "expected_name": "CHAIN_STARKNET_FAILED_TO_RECEIVE_TX"
     },
     {
@@ -653,7 +723,7 @@
       "transport": "jsonrpc",
       "error_code": 20,
       "error_message": "Contract not found",
-      "expected_lava_code": 3330,
+      "expected_error_code": 3330,
       "expected_name": "CHAIN_STARKNET_CONTRACT_NOT_FOUND"
     },
     {
@@ -662,7 +732,7 @@
       "transport": "jsonrpc",
       "error_code": 24,
       "error_message": "Block not found",
-      "expected_lava_code": 3331,
+      "expected_error_code": 3331,
       "expected_name": "CHAIN_STARKNET_BLOCK_NOT_FOUND"
     },
     {
@@ -671,7 +741,7 @@
       "transport": "jsonrpc",
       "error_code": 29,
       "error_message": "Transaction hash not found",
-      "expected_lava_code": 3332,
+      "expected_error_code": 3332,
       "expected_name": "CHAIN_STARKNET_TX_HASH_NOT_FOUND"
     },
     {
@@ -680,7 +750,7 @@
       "transport": "jsonrpc",
       "error_code": 41,
       "error_message": "Transaction execution error",
-      "expected_lava_code": 3325,
+      "expected_error_code": 3325,
       "expected_name": "CHAIN_STARKNET_TX_EXEC_ERROR"
     },
     {
@@ -689,7 +759,7 @@
       "transport": "jsonrpc",
       "error_code": 52,
       "error_message": "Invalid transaction nonce",
-      "expected_lava_code": 3326,
+      "expected_error_code": 3326,
       "expected_name": "CHAIN_STARKNET_INVALID_NONCE"
     },
     {
@@ -698,7 +768,7 @@
       "transport": "jsonrpc",
       "error_code": 53,
       "error_message": "Insufficient max fee",
-      "expected_lava_code": 3327,
+      "expected_error_code": 3327,
       "expected_name": "CHAIN_STARKNET_INSUFFICIENT_FEE"
     },
     {
@@ -707,7 +777,7 @@
       "transport": "jsonrpc",
       "error_code": 54,
       "error_message": "Insufficient account balance",
-      "expected_lava_code": 3328,
+      "expected_error_code": 3328,
       "expected_name": "CHAIN_STARKNET_INSUFFICIENT_BALANCE"
     },
     {
@@ -716,7 +786,7 @@
       "transport": "jsonrpc",
       "error_code": 59,
       "error_message": "Duplicate transaction",
-      "expected_lava_code": 3333,
+      "expected_error_code": 3333,
       "expected_name": "CHAIN_STARKNET_DUPLICATE_TX"
     },
     {
@@ -725,7 +795,7 @@
       "transport": "jsonrpc",
       "error_code": 61,
       "error_message": "Unsupported transaction version",
-      "expected_lava_code": 3334,
+      "expected_error_code": 3334,
       "expected_name": "CHAIN_STARKNET_TX_VERSION_UNSUPPORTED"
     },
     {
@@ -734,7 +804,7 @@
       "transport": "jsonrpc",
       "error_code": 63,
       "error_message": "Unexpected error",
-      "expected_lava_code": 3335,
+      "expected_error_code": 3335,
       "expected_name": "CHAIN_STARKNET_UNEXPECTED_ERROR"
     },
 
@@ -743,36 +813,36 @@
       "name": "near_unknown_block",
       "chain_family": "NEAR",
       "transport": "jsonrpc",
-      "error_code": 0,
-      "error_message": "UNKNOWN_BLOCK: Block not found",
-      "expected_lava_code": 3360,
+      "error_code": -32000,
+      "error_message": "Server error: UNKNOWN_BLOCK",
+      "expected_error_code": 3360,
       "expected_name": "CHAIN_NEAR_UNKNOWN_BLOCK"
     },
     {
       "name": "near_unknown_chunk",
       "chain_family": "NEAR",
       "transport": "jsonrpc",
-      "error_code": 0,
-      "error_message": "UNKNOWN_CHUNK: Chunk not found in database",
-      "expected_lava_code": 3361,
+      "error_code": -32000,
+      "error_message": "Server error: UNKNOWN_CHUNK",
+      "expected_error_code": 3361,
       "expected_name": "CHAIN_NEAR_UNKNOWN_CHUNK"
     },
     {
       "name": "near_invalid_shard_id",
       "chain_family": "NEAR",
       "transport": "jsonrpc",
-      "error_code": 0,
-      "error_message": "INVALID_SHARD_ID: Shard ID 99 does not exist",
-      "expected_lava_code": 3362,
+      "error_code": -32000,
+      "error_message": "Server error: INVALID_SHARD_ID",
+      "expected_error_code": 3362,
       "expected_name": "CHAIN_NEAR_INVALID_SHARD_ID"
     },
     {
       "name": "near_not_synced_yet",
       "chain_family": "NEAR",
       "transport": "jsonrpc",
-      "error_code": 0,
-      "error_message": "NOT_SYNCED_YET: Node still syncing",
-      "expected_lava_code": 3363,
+      "error_code": -32000,
+      "error_message": "Server error: NOT_SYNCED_YET",
+      "expected_error_code": 3363,
       "expected_name": "CHAIN_NEAR_NOT_SYNCED_YET"
     },
 
@@ -783,7 +853,7 @@
       "transport": "jsonrpc",
       "error_code": 200,
       "error_message": "tefPAST_SEQ: This sequence number has already passed.",
-      "expected_lava_code": 3001,
+      "expected_error_code": 3001,
       "expected_name": "CHAIN_NONCE_TOO_LOW"
     },
     {
@@ -792,7 +862,7 @@
       "transport": "jsonrpc",
       "error_code": 200,
       "error_message": "tefALREADY: The exact transaction was already in this ledger.",
-      "expected_lava_code": 3007,
+      "expected_error_code": 3007,
       "expected_name": "CHAIN_TX_ALREADY_KNOWN"
     },
     {
@@ -801,7 +871,7 @@
       "transport": "jsonrpc",
       "error_code": 200,
       "error_message": "terPRE_SEQ: Missing/inapplicable prior transaction.",
-      "expected_lava_code": 3002,
+      "expected_error_code": 3002,
       "expected_name": "CHAIN_NONCE_TOO_HIGH"
     },
     {
@@ -810,7 +880,7 @@
       "transport": "jsonrpc",
       "error_code": 200,
       "error_message": "temBAD_FEE: Invalid fee, negative or not XRP.",
-      "expected_lava_code": 3014,
+      "expected_error_code": 3014,
       "expected_name": "CHAIN_TX_REJECTED"
     },
     {
@@ -819,7 +889,7 @@
       "transport": "jsonrpc",
       "error_code": 200,
       "error_message": "telINSUF_FEE_P: Fee insufficient.",
-      "expected_lava_code": 3014,
+      "expected_error_code": 3014,
       "expected_name": "CHAIN_TX_REJECTED"
     },
     {
@@ -829,7 +899,7 @@
       "transport": "jsonrpc",
       "error_code": 200,
       "error_message": "noNetwork: Not synced to the network.",
-      "expected_lava_code": 2007,
+      "expected_error_code": 2007,
       "expected_name": "NODE_SYNCING"
     },
     {
@@ -838,7 +908,7 @@
       "transport": "jsonrpc",
       "error_code": 200,
       "error_message": "tooBusy: The server is too busy to help you now.",
-      "expected_lava_code": 2005,
+      "expected_error_code": 2005,
       "expected_name": "NODE_RATE_LIMITED"
     },
     {
@@ -847,7 +917,7 @@
       "transport": "jsonrpc",
       "error_code": 429,
       "error_message": "HTTP 429: slowDown: You are placing too much load on the server.",
-      "expected_lava_code": 2005,
+      "expected_error_code": 2005,
       "expected_name": "NODE_RATE_LIMITED"
     },
     {
@@ -856,7 +926,7 @@
       "transport": "jsonrpc",
       "error_code": 200,
       "error_message": "invalidTransaction: Transaction length invalid",
-      "expected_lava_code": 4003,
+      "expected_error_code": 4003,
       "expected_name": "USER_INVALID_PARAMS"
     },
 
@@ -867,7 +937,7 @@
       "transport": "grpc",
       "error_code": 14,
       "error_message": "connection refused",
-      "expected_lava_code": 2006,
+      "expected_error_code": 2006,
       "expected_name": "NODE_SERVICE_UNAVAILABLE"
     },
     {
@@ -876,7 +946,7 @@
       "transport": "grpc",
       "error_code": 12,
       "error_message": "unknown service cosmos.bank.v1beta1.Query",
-      "expected_lava_code": 2008,
+      "expected_error_code": 2008,
       "expected_name": "NODE_UNIMPLEMENTED"
     },
 
@@ -887,7 +957,7 @@
       "transport": "rest",
       "error_code": 0,
       "error_message": "HTTP 404: Not Found",
-      "expected_lava_code": 2009,
+      "expected_error_code": 2009,
       "expected_name": "NODE_ENDPOINT_NOT_FOUND"
     },
     {
@@ -896,7 +966,7 @@
       "transport": "rest",
       "error_code": 0,
       "error_message": "HTTP 429: Too Many Requests",
-      "expected_lava_code": 2005,
+      "expected_error_code": 2005,
       "expected_name": "NODE_RATE_LIMITED"
     },
     {
@@ -905,7 +975,7 @@
       "transport": "rest",
       "error_code": 0,
       "error_message": "HTTP 503: Service Unavailable",
-      "expected_lava_code": 2006,
+      "expected_error_code": 2006,
       "expected_name": "NODE_SERVICE_UNAVAILABLE"
     },
 
@@ -916,7 +986,7 @@
       "transport": "jsonrpc",
       "error_code": -32002,
       "error_message": "Transaction simulation failed: Blockhash not found",
-      "expected_lava_code": 3305,
+      "expected_error_code": 3305,
       "expected_name": "CHAIN_SOLANA_SIMULATION_FAILED",
       "_note": "With the -32002 code present the Tier-2 code matcher wins (SimulationFailed). The blockhash-specific fixture below uses the message path."
     },
@@ -926,7 +996,7 @@
       "transport": "jsonrpc",
       "error_code": 0,
       "error_message": "Blockhash not found",
-      "expected_lava_code": 3304,
+      "expected_error_code": 3304,
       "expected_name": "CHAIN_SOLANA_BLOCKHASH_NOT_FOUND"
     },
     {
@@ -936,7 +1006,7 @@
       "transport": "jsonrpc",
       "error_code": 0,
       "error_message": "some completely unknown error from the node",
-      "expected_lava_code": 0,
+      "expected_error_code": 0,
       "expected_name": "UNKNOWN_ERROR"
     }
   ]

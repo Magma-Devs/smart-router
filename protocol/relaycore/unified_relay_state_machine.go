@@ -6,12 +6,13 @@ import (
 	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	common "github.com/magma-Devs/smart-router/protocol/common"
-	lavasession "github.com/magma-Devs/smart-router/protocol/lavasession"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
+	routersession "github.com/magma-Devs/smart-router/protocol/routersession"
 	"github.com/magma-Devs/smart-router/utils"
 )
 
@@ -27,7 +28,7 @@ type UnifiedRelayStateMachine struct {
 	crossValidationParams *common.CrossValidationParams
 	debugRelays           bool
 	batchUpdate           chan error
-	usedProviders         *lavasession.UsedProviders
+	usedProviders         *routersession.UsedProviders
 	relayState            []*RelayState
 	protocolMessage       chainlib.ProtocolMessage
 	relayStateLock        sync.RWMutex
@@ -59,6 +60,12 @@ type UnifiedRelayStateMachine struct {
 	hedgePending       bool
 	pairingEmptyWarned bool
 	pendingStopReason  string
+
+	// attemptWindow is the request's attempt window, set when GetRelayTaskChannel starts, and
+	// notFoundHedges counts the hedges the ticker sent in place of a silent one more provider after
+	// a not-found (MAG-4448). Both are the select loop's, like the three above.
+	attemptWindow  time.Duration
+	notFoundHedges int
 }
 
 // setStopReason records why the state machine is stopping. Last writer wins: a request that
@@ -127,7 +134,7 @@ func (sm *UnifiedRelayStateMachine) settleStopReason() string {
 
 func NewUnifiedRelayStateMachine(
 	ctx context.Context,
-	usedProviders *lavasession.UsedProviders,
+	usedProviders *routersession.UsedProviders,
 	relaySender RelaySenderInf,
 	protocolMessage chainlib.ProtocolMessage,
 	analytics *metrics.RelayMetrics,
@@ -140,7 +147,7 @@ func NewUnifiedRelayStateMachine(
 	// methods only: a write routes as a write whatever headers arrive with it (MAG-3603).
 	cvOverride *common.CrossValidationParams,
 	// forbidCallerCrossValidation, when true, suppresses the caller-header-driven CrossValidation decision
-	// for this method: the request's lava-cross-validation-* headers are ignored entirely (not even
+	// for this method: the request's router-cross-validation-* headers are ignored entirely (not even
 	// validated) and the method routes by its normal stateful/stateless category. It is what an operator
 	// reaches for on a STATELESS method, since a write now ignores those headers on its own account
 	// (MAG-3603) and needs no policy written for it. The rpcsmartrouter layer
@@ -158,7 +165,7 @@ func NewUnifiedRelayStateMachine(
 		// policy-enabled method is never silently routed to Stateful (Finding A).
 		selection = CrossValidation
 		cvParams = cvOverride
-		utils.LavaFormatDebug("[StateMachine] CrossValidation mode enabled (policy-resolved)",
+		utils.FormatDebug("[StateMachine] CrossValidation mode enabled (policy-resolved)",
 			utils.LogAttr("maxParticipants", cvOverride.MaxParticipants),
 			utils.LogAttr("agreementThreshold", cvOverride.AgreementThreshold),
 			utils.LogAttr("minGroups", cvOverride.MinGroups),
@@ -173,7 +180,7 @@ func NewUnifiedRelayStateMachine(
 		if reason == "" {
 			reason = "forbidden by per-method policy"
 		}
-		utils.LavaFormatDebug("[StateMachine] caller cross-validation headers ignored",
+		utils.FormatDebug("[StateMachine] caller cross-validation headers ignored",
 			utils.LogAttr("reason", reason),
 			utils.LogAttr("GUID", ctx))
 		if chainlib.GetStateful(protocolMessage) == common.CONSISTENCY_SELECT_ALL_PROVIDERS {
@@ -215,11 +222,11 @@ func NewUnifiedRelayStateMachine(
 		// would otherwise be resolved into one.
 		selection = Stateful
 	} else if crossValidationParams, headersPresent, err := protocolMessage.GetCrossValidationParameters(); headersPresent && err != nil {
-		return nil, utils.LavaFormatError("invalid cross-validation headers", err, utils.LogAttr("GUID", ctx))
+		return nil, utils.FormatError("invalid cross-validation headers", err, utils.LogAttr("GUID", ctx))
 	} else if headersPresent {
 		selection = CrossValidation
 		cvParams = &crossValidationParams
-		utils.LavaFormatDebug("[StateMachine] CrossValidation mode enabled",
+		utils.FormatDebug("[StateMachine] CrossValidation mode enabled",
 			utils.LogAttr("maxParticipants", crossValidationParams.MaxParticipants),
 			utils.LogAttr("agreementThreshold", crossValidationParams.AgreementThreshold),
 			utils.LogAttr("GUID", ctx))
@@ -251,7 +258,7 @@ func (sm *UnifiedRelayStateMachine) SetResultsChecker(resultsChecker ResultsChec
 	sm.resultsChecker = resultsChecker
 }
 
-func (sm *UnifiedRelayStateMachine) GetUsedProviders() *lavasession.UsedProviders {
+func (sm *UnifiedRelayStateMachine) GetUsedProviders() *routersession.UsedProviders {
 	return sm.usedProviders
 }
 
@@ -325,41 +332,72 @@ func (sm *UnifiedRelayStateMachine) buildDecisionInput(isTickerHedge bool) Decis
 		IsTickerHedge: isTickerHedge,
 		IsDefaultApi:  sm.protocolMessage.IsDefaultApi(),
 		Pinned:        PinnedByDirectives(sm.protocolMessage.GetDirectiveHeaders()),
+		// An attempt is released before its answer reaches the processor, so the one that just
+		// answered is not counted here (MAG-4448).
+		AttemptsInFlight:             sm.usedProviders.CurrentlyUsed(),
+		AttemptsInFlightWithinWindow: sm.attemptsOutWithinWindow(time.Now()),
+		NotFoundHedges:               sm.notFoundHedges,
 	}
+}
+
+// attemptsOutWithinWindow counts the attempts still out that went out less than one attempt window
+// before now, by their dispatch time. With no window known every attempt still out counts, so none
+// is ever taken for silent.
+func (sm *UnifiedRelayStateMachine) attemptsOutWithinWindow(now time.Time) int {
+	stillOut := sm.usedProviders.CurrentlyUsedAddresses()
+	if len(stillOut) == 0 || sm.attemptWindow <= 0 {
+		return len(stillOut)
+	}
+	sentAt := map[string]time.Time{}
+	for _, dispatch := range sm.usedProviders.Dispatches() {
+		sentAt[dispatch.Provider] = dispatch.At // the latest dispatch of a provider wins
+	}
+	within := 0
+	for _, provider := range stillOut {
+		at, ok := sentAt[provider]
+		if !ok || now.Sub(at) < sm.attemptWindow {
+			within++
+		}
+	}
+	return within
 }
 
 // PinnedByDirectives reports whether the request is a strict pin: answered by one upstream or not
 // at all, never retried, hedged or rerouted by the consistency gate onto another one (MAG-2280,
-// MAG-4123). Two ways in (MAG-4826):
+// MAG-4123). Two ways in:
 //
-//   - lava-stickiness, always. A sticky session that straddles two nodes is the false gap the
+//   - router-stickiness, always. A sticky session that straddles two nodes is the false gap the
 //     header exists to prevent, and the sticky-sessions docs promise "route to the session's node,
-//     or fail". This holds whatever else the request sends, so adding lava-select-provider to a
-//     sticky request can never make it leak.
-//   - lava-select-provider with lava-select-provider-strict: true (SelectProviderStrict). A plain
-//     lava-select-provider keeps its documented behaviour: the named upstream gets the first
-//     attempt, and failover may use the rest of the pool.
+//     or fail". This holds whatever else the request sends, so adding router-select-provider, with
+//     or without router-select-provider-allow-retry, to a sticky request can never make it leak.
+//   - router-select-provider, unless the caller also sent router-select-provider-allow-retry: true
+//     (SelectProviderAllowsRetry). The header names one upstream, so that upstream answers or the
+//     request fails (MAG-5711). With the allow-retry header the selection is not a strict pin: the
+//     named upstream gets the first attempt, and failover may use the rest of the pool.
 //
 // Read from the request's ORIGINAL headers: the pin is a property of the request, not of one
 // attempt, and a message rebuilt for an archive toggle carries every directive header over
 // (metadataFromDirectiveHeaders). It must also be read here, from headers, and not from what
-// lavasession selects on: lavasession turns a cross-pod sticky claim into a selected provider,
-// which would otherwise look like a plain, non-strict selection. Presence of a pin header is what counts, as in
-// resolvePinDirectives. A request that cross-validation overrides is not pinned in effect, so
-// callers check the selection first.
+// routersession selects on: routersession turns a cross-pod sticky claim into a selected provider,
+// and the allow-retry header must never loosen that claim. For router-stickiness the presence of
+// the header is what counts, as in resolvePinDirectives. A router-select-provider with an empty
+// value names no upstream, and selection treats it as no selection at all, so it is not a pin:
+// now that a selection is strict by default, calling it one would take the failover away from a
+// request that chose nobody. A request that cross-validation overrides is not pinned in effect,
+// so callers check the selection first.
 func PinnedByDirectives(directiveHeaders map[string]string) bool {
 	if _, sticky := directiveHeaders[common.STICKINESS_HEADER_NAME]; sticky {
 		return true
 	}
-	_, selected := directiveHeaders[common.SELECT_PROVIDER_HEADER_NAME]
-	return selected && SelectProviderStrict(directiveHeaders)
+	return directiveHeaders[common.SELECT_PROVIDER_HEADER_NAME] != "" && !SelectProviderAllowsRetry(directiveHeaders)
 }
 
-// SelectProviderStrict reports whether the caller sent lava-select-provider-strict: true. Only the
-// value "true" (any case) turns it on, unlike the presence-only lava-force-cache-refresh: "false"
-// must not silently mean yes. It only matters next to lava-select-provider; alone it pins nothing.
-func SelectProviderStrict(directiveHeaders map[string]string) bool {
-	return strings.EqualFold(strings.TrimSpace(directiveHeaders[common.SELECT_PROVIDER_STRICT_HEADER_NAME]), "true")
+// SelectProviderAllowsRetry reports whether the caller sent router-select-provider-allow-retry:
+// true. Only the value "true" (any case) turns it on, unlike the presence-only
+// router-force-cache-refresh: "false" must not silently mean yes. It only matters next to
+// router-select-provider; alone it changes nothing, and it never loosens router-stickiness.
+func SelectProviderAllowsRetry(directiveHeaders map[string]string) bool {
+	return strings.EqualFold(strings.TrimSpace(directiveHeaders[common.SELECT_PROVIDER_ALLOW_RETRY_HEADER_NAME]), "true")
 }
 
 // PinnedUpstreamUnservable reports a selection error that names the pin: the pinned upstream is
@@ -368,7 +406,7 @@ func SelectProviderStrict(directiveHeaders map[string]string) bool {
 // SendRelayAttempts identical refusals, and, for the consistency case, before a resend could run
 // selection without the pin.
 func PinnedUpstreamUnservable(err error) bool {
-	return errors.Is(err, lavasession.SelectedProviderUnavailableError) || errors.Is(err, lavasession.SelectedProviderAlreadyFailedError)
+	return errors.Is(err, routersession.SelectedProviderUnavailableError) || errors.Is(err, routersession.SelectedProviderAlreadyFailedError)
 }
 
 func (sm *UnifiedRelayStateMachine) GetDebugState() bool {
@@ -399,6 +437,22 @@ func (sm *UnifiedRelayStateMachine) endOfRoadReason(err error) string {
 	return sm.stopReasonOr(StopReasonCallerGone)
 }
 
+// processingEndReason is endOfRoadReason for processingCtx once it has ended. processingCtx is bounded
+// by the router's processing timeout and by the caller's own deadline, whichever is earlier. When the
+// caller's grpc-timeout was the earlier one, the request ended from outside, as a hang-up does: it is
+// not the budget running out, and no endpoint still working on it is blamed (rulebook D10).
+//
+// A write keeps the processing timeout's reading. Its deliveries are detached from the caller and run
+// on after the request ends, until the router cuts them off (statefulDeliveryLinger in rpcsmartrouter),
+// so the caller's deadline ends none of them. A delivery still silent at that cut-off is a hang, and
+// the write's outcome is unknown, as before. A write whose caller hung up still stops as CallerGone.
+func (sm *UnifiedRelayStateMachine) processingEndReason(processingCtx context.Context) string {
+	if sm.selection != Stateful && common.CallerDeadlinePassed(processingCtx, time.Now()) {
+		return sm.stopReasonOr(StopReasonCallerGone)
+	}
+	return sm.endOfRoadReason(processingCtx.Err())
+}
+
 // checkAndHandleTimeout checks if processingCtx has expired and handles cleanup if so.
 func (sm *UnifiedRelayStateMachine) checkAndHandleTimeout(
 	processingCtx context.Context,
@@ -411,7 +465,7 @@ func (sm *UnifiedRelayStateMachine) checkAndHandleTimeout(
 	}
 
 	userData := sm.GetProtocolMessage().GetUserData()
-	utils.LavaFormatWarning("Relay processing timeout expired",
+	utils.FormatWarning("Relay processing timeout expired",
 		nil,
 		utils.LogAttr("location", location),
 		utils.LogAttr("processingTimeout", processingTimeout),
@@ -423,13 +477,13 @@ func (sm *UnifiedRelayStateMachine) checkAndHandleTimeout(
 		utils.LogAttr("consecutiveBatchErrors", sm.policy.GetConsecutiveBatchErrors()),
 	)
 
-	relayTaskChannel <- RelayStateSendInstructions{Err: processingCtx.Err(), Done: true, StopReason: sm.endOfRoadReason(processingCtx.Err())}
+	relayTaskChannel <- RelayStateSendInstructions{Err: processingCtx.Err(), Done: true, StopReason: sm.processingEndReason(processingCtx)}
 	return true
 }
 
 func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendInstructions, error) {
 	if !sm.Initialized() {
-		return nil, utils.LavaFormatError("UnifiedRelayStateMachine was not initialized properly", nil)
+		return nil, utils.FormatError("UnifiedRelayStateMachine was not initialized properly", nil)
 	}
 
 	relayTaskChannel := make(chan RelayStateSendInstructions, 1)
@@ -437,25 +491,33 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 		gotResults := make(chan bool, 1)
 		processingTimeout, relayTimeout := sm.relaySender.GetProcessingTimeout(sm.GetProtocolMessage())
 		if sm.debugRelays {
-			utils.LavaFormatDebug("Relay initiated with the following timeout schedule", utils.LogAttr("processingTimeout", processingTimeout), utils.LogAttr("attemptWindow", relayTimeout), utils.LogAttr("GUID", sm.ctx))
+			utils.FormatDebug("Relay initiated with the following timeout schedule", utils.LogAttr("processingTimeout", processingTimeout), utils.LogAttr("attemptWindow", relayTimeout), utils.LogAttr("GUID", sm.ctx))
 		}
 		processingCtx, processingCtxCancel := context.WithTimeout(sm.ctx, processingTimeout)
 		defer processingCtxCancel()
 
 		readResultsFromProcessor := func() {
-			utils.LavaFormatTrace("[StateMachine] Waiting for results", utils.LogAttr("batch", sm.usedProviders.BatchNumber()), utils.LogAttr("GUID", sm.ctx))
+			utils.FormatTrace("[StateMachine] Waiting for results", utils.LogAttr("batch", sm.usedProviders.BatchNumber()), utils.LogAttr("GUID", sm.ctx))
 			sm.resultsChecker.WaitForResults(processingCtx)
 			metRequiredNodeResults, _ := sm.resultsChecker.HasRequiredNodeResults(sm.usedProviders.BatchNumber())
 			gotResults <- metRequiredNodeResults
 		}
 		go readResultsFromProcessor()
 		returnCondition := make(chan error, 1)
-		validateReturnCondition := func(err error) {
+		// retriesAfterAnswers counts the retries decided after an attempt came back (the gotResults
+		// arm). A return check armed before one of them stands down: that retry's attempt may not be
+		// selected yet, so neither the batch number nor CurrentlyUsed shows it. A stop with an attempt
+		// still out can be followed by such a retry: the not-found rule's stop while the one more
+		// provider is out is, when that provider fails without answering (MAG-4448). The check it had
+		// armed then ended the request while the retry was being dispatched. The ticker's hedges are
+		// not counted, so a window shorter than the check's wait cannot keep the check from firing.
+		var retriesAfterAnswers atomic.Int64
+		validateReturnCondition := func(err error, retriesOnStop int64) {
 			batchOnStart := sm.usedProviders.BatchNumber()
 			time.Sleep(15 * time.Millisecond)
-			utils.LavaFormatTrace("[StateMachine] validating return condition", utils.LogAttr("batch", sm.usedProviders.BatchNumber()), utils.LogAttr("GUID", sm.ctx))
-			if batchOnStart == sm.usedProviders.BatchNumber() && sm.usedProviders.CurrentlyUsed() == 0 {
-				utils.LavaFormatTrace("[StateMachine] return condition triggered", utils.LogAttr("batch", sm.usedProviders.BatchNumber()), utils.LogAttr("err", err), utils.LogAttr("GUID", sm.ctx))
+			utils.FormatTrace("[StateMachine] validating return condition", utils.LogAttr("batch", sm.usedProviders.BatchNumber()), utils.LogAttr("GUID", sm.ctx))
+			if batchOnStart == sm.usedProviders.BatchNumber() && retriesOnStop == retriesAfterAnswers.Load() && sm.usedProviders.CurrentlyUsed() == 0 {
+				utils.FormatTrace("[StateMachine] return condition triggered", utils.LogAttr("batch", sm.usedProviders.BatchNumber()), utils.LogAttr("err", err), utils.LogAttr("GUID", sm.ctx))
 				signalReturnCondition(returnCondition, err)
 			}
 		}
@@ -486,12 +548,13 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 		// returns one, but the window arrives through an interface, so the line is held here too.
 		// A window that means nothing means no hedging, not a crash and not a hedge storm.
 		if relayTimeout <= 0 {
-			utils.LavaFormatWarning("[StateMachine] non-positive attempt window, this relay will not hedge", nil,
+			utils.FormatWarning("[StateMachine] non-positive attempt window, this relay will not hedge", nil,
 				utils.LogAttr("attemptWindow", relayTimeout),
 				utils.LogAttr("GUID", sm.ctx),
 			)
 			relayTimeout = time.Duration(math.MaxInt64) // never fires within the request
 		}
+		sm.attemptWindow = relayTimeout
 		startNewBatchTicker := time.NewTicker(relayTimeout)
 		defer startNewBatchTicker.Stop()
 
@@ -506,7 +569,7 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 
 			select {
 			case err := <-sm.batchUpdate:
-				isPairingListEmpty := err != nil && errors.Is(err, lavasession.PairingListEmptyError)
+				isPairingListEmpty := err != nil && errors.Is(err, routersession.PairingListEmptyError)
 				result := sm.policy.OnSendRelayResult(err, isPairingListEmpty, sm.selection)
 
 				switch result {
@@ -538,13 +601,13 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 						// Repeats carry no new information: the same pool is still empty for the same
 						// reason. The trace keeps them available when debugging a single relay.
 						if sm.pairingEmptyWarned {
-							utils.LavaFormatTrace("[StateMachine] circuit breaker: pool still empty",
+							utils.FormatTrace("[StateMachine] circuit breaker: pool still empty",
 								utils.LogAttr("GUID", sm.ctx),
 								utils.LogAttr("stillInFlight", stillInFlight),
 							)
 						} else {
 							sm.pairingEmptyWarned = true
-							utils.LavaFormatWarning("Circuit breaker: all providers exhausted, stopping new attempts — relays already in flight may still answer",
+							utils.FormatWarning("Circuit breaker: all providers exhausted, stopping new attempts — relays already in flight may still answer",
 								nil,
 								utils.LogAttr("GUID", sm.ctx),
 								utils.LogAttr("batchNumber", sm.usedProviders.BatchNumber()),
@@ -557,27 +620,27 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 						sm.recordStopReason("PinnedProviderUnavailable")
 					} else if sm.usedProviders.BatchNumber() == 0 && sm.policy.GetConsecutiveBatchErrors() == sm.config.SendRelayAttempts+1 {
 						sm.recordStopReason("FirstMessageFailed")
-						utils.LavaFormatWarning("Failed Sending First Message", err, utils.LogAttr("consecutive errors", sm.policy.GetConsecutiveBatchErrors()), utils.LogAttr("GUID", sm.ctx))
+						utils.FormatWarning("Failed Sending First Message", err, utils.LogAttr("consecutive errors", sm.policy.GetConsecutiveBatchErrors()), utils.LogAttr("GUID", sm.ctx))
 					} else {
 						sm.recordStopReason("BatchSendFailed")
 					}
 					// The request is ending; a hedge the ticker asked for will never go out.
 					sm.hedgePending = false
-					go validateReturnCondition(err)
+					go validateReturnCondition(err, retriesAfterAnswers.Load())
 				case SendRetry:
 					if sm.config.EnableTimeoutPriority {
 						if sm.checkAndHandleTimeout(processingCtx, relayTaskChannel, processingTimeout, "batchUpdate_error") {
 							return
 						}
 					}
-					utils.LavaFormatTrace("[StateMachine] batchUpdate - send retry", utils.LogAttr("batch", sm.usedProviders.BatchNumber()), utils.LogAttr("GUID", sm.ctx))
+					utils.FormatTrace("[StateMachine] batchUpdate - send retry", utils.LogAttr("batch", sm.usedProviders.BatchNumber()), utils.LogAttr("GUID", sm.ctx))
 					relayTaskChannel <- RelayStateSendInstructions{RelayState: sm.getLatestState(), NumOfProviders: 1}
 				}
 
 			case success := <-gotResults:
-				utils.LavaFormatTrace("[StateMachine] success := <-gotResults", utils.LogAttr("batch", sm.usedProviders.BatchNumber()), utils.LogAttr("GUID", sm.ctx))
+				utils.FormatTrace("[StateMachine] success := <-gotResults", utils.LogAttr("batch", sm.usedProviders.BatchNumber()), utils.LogAttr("GUID", sm.ctx))
 				if success {
-					utils.LavaFormatTrace("[StateMachine] successfully sent message", utils.LogAttr("GUID", sm.ctx))
+					utils.FormatTrace("[StateMachine] successfully sent message", utils.LogAttr("GUID", sm.ctx))
 					relayTaskChannel <- RelayStateSendInstructions{Done: true, StopReason: "Success"}
 					return
 				}
@@ -593,9 +656,9 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 				// stops — and it is the one an operator needs in order to explain a slow or
 				// multi-provider relay from production INFO logs. Log those at INFO; leave the
 				// ordinary Stop at DEBUG so steady-state traffic stays quiet.
-				logDecision := utils.LavaFormatDebug
+				logDecision := utils.FormatDebug
 				if output.Action != ActionStop {
-					logDecision = utils.LavaFormatInfo
+					logDecision = utils.FormatInfo
 				}
 				logDecision("[StateMachine] policy.Decide",
 					utils.LogAttr("GUID", sm.ctx),
@@ -604,10 +667,19 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 					utils.LogAttr("batchNumber", sm.usedProviders.BatchNumber()),
 				)
 
+				// The request has its answer (the not-found rule's second not-found): it ends now, as
+				// on a success, and an attempt still out is cut off rather than waited for.
+				if output.Action == ActionStop && output.Answered {
+					sm.setStopReason(output.Reason)
+					relayTaskChannel <- RelayStateSendInstructions{Done: true, StopReason: output.Reason}
+					return
+				}
+
 				if output.Action == ActionRetry {
 					// A retry after a completed attempt, not a hedge. Clear any hedge the ticker asked
 					// for and never got out, so this dispatch is not counted as that hedge firing.
 					sm.hedgePending = false
+					retriesAfterAnswers.Add(1)
 					sm.stateTransition(sm.getLatestState())
 					relayTaskChannel <- RelayStateSendInstructions{RelayState: sm.getLatestState(), NumOfProviders: 1}
 				} else {
@@ -619,7 +691,7 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 					// Don't return immediately — in-flight relays from earlier batches
 					// may still succeed. validateReturnCondition waits 15ms and checks
 					// whether any relays are still CurrentlyUsed before concluding.
-					go validateReturnCondition(nil)
+					go validateReturnCondition(nil, retriesAfterAnswers.Load())
 				}
 				go readResultsFromProcessor()
 
@@ -637,7 +709,7 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 				// request. So stop here and let the final evaluation report the unmet quorum (MAG-3993).
 				// While a provider from any other group could still complete a quorum, keep waiting.
 				if sm.selection == CrossValidation && sm.resultsChecker != nil && sm.resultsChecker.CrossValidationMissingOnlyGroups() {
-					utils.LavaFormatInfo("[StateMachine] cross-validation stopped at the attempt window: agreement reached, but the providers from the missing groups have not answered",
+					utils.FormatInfo("[StateMachine] cross-validation stopped at the attempt window: agreement reached, but the providers from the missing groups have not answered",
 						utils.LogAttr("GUID", sm.ctx),
 						utils.LogAttr("attemptWindow", relayTimeout),
 						utils.LogAttr("processingTimeout", processingTimeout),
@@ -646,9 +718,15 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 					return
 				}
 
-				output := sm.policy.Decide(sm.buildDecisionInput(true))
+				input := sm.buildDecisionInput(true)
+				output := sm.policy.Decide(input)
 				if output.Action == ActionRetry {
-					utils.LavaFormatTrace("[StateMachine] ticker triggered", utils.LogAttr("batch", sm.usedProviders.BatchNumber()), utils.LogAttr("GUID", sm.ctx))
+					utils.FormatTrace("[StateMachine] ticker triggered", utils.LogAttr("batch", sm.usedProviders.BatchNumber()), utils.LogAttr("GUID", sm.ctx))
+					// A hedge after a not-found while an attempt is still out replaces that silent one
+					// more provider; the policy allows one (MAG-4448).
+					if input.Summary.NotFoundAnswers > 0 && input.AttemptsInFlight > 0 {
+						sm.notFoundHedges++
+					}
 					sm.stateTransition(sm.getLatestState())
 					relayTaskChannel <- RelayStateSendInstructions{RelayState: sm.getLatestState(), NumOfProviders: 1}
 					// Counted when the dispatch is confirmed, in the batchUpdate arm — asking for a
@@ -657,7 +735,7 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 				}
 
 			case returnErr := <-returnCondition:
-				utils.LavaFormatTrace("[StateMachine] returnErr := <-returnCondition", utils.LogAttr("batch", sm.usedProviders.BatchNumber()), utils.LogAttr("GUID", sm.ctx))
+				utils.FormatTrace("[StateMachine] returnErr := <-returnCondition", utils.LogAttr("batch", sm.usedProviders.BatchNumber()), utils.LogAttr("GUID", sm.ctx))
 				// validateReturnCondition only fires with nothing in flight, so this is the moment a
 				// reason held back by recordStopReason becomes the truth about the whole request.
 				relayTaskChannel <- RelayStateSendInstructions{Err: returnErr, Done: true, StopReason: sm.settleStopReason()}
@@ -668,7 +746,7 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 					sm.checkAndHandleTimeout(processingCtx, relayTaskChannel, processingTimeout, "processingCtx_done_backup")
 				} else {
 					userData := sm.GetProtocolMessage().GetUserData()
-					utils.LavaFormatWarning("Relay Got processingCtx timeout", nil,
+					utils.FormatWarning("Relay Got processingCtx timeout", nil,
 						utils.LogAttr("processingTimeout", processingTimeout),
 						utils.LogAttr("dappId", userData.DappId),
 						utils.LogAttr("consumerIp", userData.ConsumerIp),
@@ -677,7 +755,7 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 						utils.LogAttr("batchNumber", sm.usedProviders.BatchNumber()),
 						utils.LogAttr("consecutiveBatchErrors", sm.policy.GetConsecutiveBatchErrors()),
 					)
-					relayTaskChannel <- RelayStateSendInstructions{Err: processingCtx.Err(), Done: true, StopReason: sm.endOfRoadReason(processingCtx.Err())}
+					relayTaskChannel <- RelayStateSendInstructions{Err: processingCtx.Err(), Done: true, StopReason: sm.processingEndReason(processingCtx)}
 				}
 				return
 			}

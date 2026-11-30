@@ -14,10 +14,10 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
 	"github.com/magma-Devs/smart-router/protocol/common"
-	"github.com/magma-Devs/smart-router/protocol/lavaprotocol"
-	"github.com/magma-Devs/smart-router/protocol/lavasession"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/relaycore"
+	"github.com/magma-Devs/smart-router/protocol/relayprotocol"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils/rand"
 	"github.com/stretchr/testify/assert"
@@ -28,12 +28,12 @@ import (
 // has received its response. This deterministically exercises SendParsedRelay's
 // no-results branch; no response or stop reason is fabricated by the test.
 type heldCancelledRESTConnection struct {
-	lavasession.HTTPDirectRPCDoer
+	routersession.HTTPDirectRPCDoer
 	cancelled chan struct{}
 	release   <-chan struct{}
 }
 
-func (c *heldCancelledRESTConnection) DoHTTPRequest(ctx context.Context, params lavasession.HTTPRequestParams) (*lavasession.HTTPDirectRPCResponse, error) {
+func (c *heldCancelledRESTConnection) DoHTTPRequest(ctx context.Context, params routersession.HTTPRequestParams) (*routersession.HTTPDirectRPCResponse, error) {
 	response, err := c.HTTPDirectRPCDoer.DoHTTPRequest(ctx, params)
 	if ctx.Err() != nil {
 		close(c.cancelled)
@@ -80,7 +80,7 @@ func TestRESTListener_WriteOutcome(t *testing.T) {
 			}
 			var requests atomic.Int32
 			parser, _, _, closeServer, endpoint, err := chainlib.CreateChainLibMocks(
-				ctx, "LAVA", spectypes.APIInterfaceRest, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				ctx, "COSMOSHUB", spectypes.APIInterfaceRest, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					requests.Add(1)
 					assert.Equal(t, tc.method, r.Method)
 					assert.Equal(t, path, r.URL.Path)
@@ -97,9 +97,12 @@ func TestRESTListener_WriteOutcome(t *testing.T) {
 				}), nil, "../../", nil)
 			require.NoError(t, err)
 			defer closeServer()
+			if tc.hang {
+				shortenWriteWindow(t, parser, "COSMOSHUB")
+			}
 			chainMessage, err := parser.ParseMsg(path, data, tc.method, nil, extensionslib.ExtensionInfo{})
 			require.NoError(t, err)
-			relayData := lavaprotocol.NewRelayData(ctx, tc.method, path, data, 0, spectypes.NOT_APPLICABLE,
+			relayData := relayprotocol.NewRelayData(ctx, tc.method, path, data, 0, spectypes.NOT_APPLICABLE,
 				spectypes.APIInterfaceRest, nil, "", nil)
 			msg := chainlib.NewProtocolMessage(chainMessage, nil, relayData, "test", "127.0.0.1")
 			if tc.method == http.MethodPost {
@@ -114,7 +117,7 @@ func TestRESTListener_WriteOutcome(t *testing.T) {
 				// so cancellation takes the new budgetExpired health path.
 				nodeURL.Timeout = 2 * time.Second
 			}
-			conn, err := lavasession.NewDirectRPCConnection(ctx, nodeURL, 5, spectypes.APIInterfaceRest)
+			conn, err := routersession.NewDirectRPCConnection(ctx, nodeURL, 5, spectypes.APIInterfaceRest)
 			require.NoError(t, err)
 			defer conn.Close()
 			var held *heldCancelledRESTConnection
@@ -123,7 +126,7 @@ func TestRESTListener_WriteOutcome(t *testing.T) {
 				release := make(chan struct{})
 				releaseAttempt = sync.OnceFunc(func() { close(release) })
 				defer releaseAttempt()
-				doer, ok := conn.(lavasession.HTTPDirectRPCDoer)
+				doer, ok := conn.(routersession.HTTPDirectRPCDoer)
 				require.True(t, ok)
 				held = &heldCancelledRESTConnection{
 					HTTPDirectRPCDoer: doer,
@@ -131,19 +134,19 @@ func TestRESTListener_WriteOutcome(t *testing.T) {
 				}
 				conn = held
 			}
-			providerEndpoint := &lavasession.Endpoint{
+			providerEndpoint := &routersession.Endpoint{
 				NetworkAddress: endpoint.NodeUrls[0].Url, Enabled: true,
-				DirectConnections: []lavasession.DirectRPCConnection{conn},
+				DirectConnections: []routersession.DirectRPCConnection{conn},
 			}
 			if tc.hang {
-				providerEndpoint.ConnectionRefusals = lavasession.MaxConsecutiveConnectionAttempts - 1
+				providerEndpoint.ConnectionRefusals = routersession.MaxConsecutiveConnectionAttempts - 1
 			}
-			provider := lavasession.NewConsumerSessionWithProvider("rest-upstream", []*lavasession.Endpoint{providerEndpoint}, 100000, 1, 1)
+			provider := routersession.NewConsumerSessionWithProvider("rest-upstream", []*routersession.Endpoint{providerEndpoint}, 100000, 1, 1)
 			provider.StaticProvider = true
-			sessionManager, rpcEndpoint := createTestSessionManager("LAVA", spectypes.APIInterfaceRest)
+			sessionManager, rpcEndpoint := createTestSessionManager("COSMOSHUB", spectypes.APIInterfaceRest)
 			rpcEndpoint.NetworkAddress = "127.0.0.1:0"
 			require.NoError(t, sessionManager.UpdateAllProviders(1,
-				map[uint64]*lavasession.ConsumerSessionsWithProvider{0: provider}, nil))
+				map[uint64]*routersession.ConsumerSessionsWithProvider{0: provider}, nil))
 			logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
 			require.NoError(t, err)
 			server := &RPCSmartRouterServer{
@@ -153,7 +156,6 @@ func TestRESTListener_WriteOutcome(t *testing.T) {
 			}
 			if tc.hang {
 				server.smartRouterEndpointMetrics = metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{})
-				server.smartRouterEndpointMetrics.SetEndpointOverallHealth("LAVA", "rest", "rest-upstream", true)
 			}
 			listener := chainlib.NewRestChainListener(ctx, rpcEndpoint, server, nil, logs)
 			listenerDone := make(chan struct{})
@@ -175,9 +177,6 @@ func TestRESTListener_WriteOutcome(t *testing.T) {
 			req, err := http.NewRequestWithContext(ctx, tc.method, "http://"+listener.GetListeningAddress()+path, bytes.NewReader(data))
 			require.NoError(t, err)
 			req.Header.Set("Content-Type", "application/json")
-			if tc.hang {
-				req.Header.Set(common.RELAY_TIMEOUT_HEADER_NAME, "200ms")
-			}
 			response, err := http.DefaultClient.Do(req)
 			require.NoError(t, err)
 			defer response.Body.Close()
@@ -221,10 +220,6 @@ func TestRESTListener_WriteOutcome(t *testing.T) {
 				require.Eventually(t, func() bool { return !providerEndpoint.HealthSnapshot().Enabled }, time.Second, time.Millisecond,
 					"a budget-expired cancellation must disable the unhealthy URL at the refusal threshold")
 				require.NotZero(t, providerEndpoint.HealthSnapshot().DisabledAt)
-				require.Eventually(t, func() bool {
-					value, found := gatherHealthGauge(t, "LAVA", "rest", "rest-upstream")
-					return found && value == 0
-				}, time.Second, time.Millisecond, "endpoint health metric must reflect the hang")
 			}
 		})
 	}

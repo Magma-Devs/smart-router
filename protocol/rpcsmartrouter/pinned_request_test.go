@@ -10,27 +10,27 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
 	common "github.com/magma-Devs/smart-router/protocol/common"
-	lavasession "github.com/magma-Devs/smart-router/protocol/lavasession"
 	"github.com/magma-Devs/smart-router/protocol/relaycore"
 	"github.com/magma-Devs/smart-router/protocol/relaycoretest"
+	routersession "github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/stretchr/testify/require"
 )
 
-// newPinnedHarness is newStopReasonHarness with the request pinned by lava-stickiness: the real
+// newPinnedHarness is newStopReasonHarness with the request pinned by router-stickiness: the real
 // state machine and policy over the REST mock chain, with a hedge window long enough never to fire.
-func newPinnedHarness(t *testing.T) (*relaycore.RelayProcessor, *lavasession.UsedProviders) {
+func newPinnedHarness(t *testing.T) (*relaycore.RelayProcessor, *routersession.UsedProviders) {
 	t.Helper()
 	return newPinnedHarnessWith(t, map[string]string{common.STICKINESS_HEADER_NAME: "ingest-42"})
 }
 
-func newPinnedHarnessWith(t *testing.T, directives map[string]string) (*relaycore.RelayProcessor, *lavasession.UsedProviders) {
+func newPinnedHarnessWith(t *testing.T, directives map[string]string) (*relaycore.RelayProcessor, *routersession.UsedProviders) {
 	t.Helper()
 	ctx := context.Background()
 	serverHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
-	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, "LAVA", spectypes.APIInterfaceRest, serverHandler, nil, "../../", nil)
+	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, "COSMOSHUB", spectypes.APIInterfaceRest, serverHandler, nil, "../../", nil)
 	if closeServer != nil {
 		t.Cleanup(closeServer)
 	}
@@ -38,24 +38,39 @@ func newPinnedHarnessWith(t *testing.T, directives map[string]string) (*relaycor
 	chainMsg, err := chainParser.ParseMsg("/cosmos/base/tendermint/v1beta1/blocks/17", nil, http.MethodGet, nil, extensionslib.ExtensionInfo{LatestBlock: 0})
 	require.NoError(t, err)
 	protocolMessage := chainlib.NewProtocolMessage(chainMsg, directives, nil, "dapp", "123.11")
-	usedProviders := lavasession.NewUsedProviders(nil)
+	usedProviders := routersession.NewUsedProviders(nil)
 	stateMachine, err := NewSmartRouterRelayStateMachine(ctx, usedProviders, &SmartRouterRelaySenderMock{retValue: nil, tickerValue: 10 * time.Second}, protocolMessage, nil, false)
 	require.NoError(t, err)
 	return relaycore.NewRelayProcessor(ctx, &common.DefaultCrossValidationParams, relaycoretest.RelayProcessorMetrics, relaycoretest.RelayProcessorMetrics, stateMachine), usedProviders
 }
 
-// strictPinShapes are the header sets that make a request a strict pin (MAG-4826): sticky (D1),
-// select-provider with the strict header (D3), and sticky next to select-provider (D4).
+// strictPinShapes are the header sets that make a request a strict pin (MAG-5711): sticky,
+// select-provider, select-provider whose allow-retry header is anything but "true", and sticky
+// next to select-provider, which the allow-retry header does not loosen.
 var strictPinShapes = map[string]map[string]string{
-	"sticky": {common.STICKINESS_HEADER_NAME: "ingest-42"},
-	"select-provider strict": {
-		common.SELECT_PROVIDER_HEADER_NAME:        "lava@pinned",
-		common.SELECT_PROVIDER_STRICT_HEADER_NAME: "true",
+	"sticky":          {common.STICKINESS_HEADER_NAME: "ingest-42"},
+	"select-provider": {common.SELECT_PROVIDER_HEADER_NAME: "provider@pinned"},
+	"select-provider, allow-retry false": {
+		common.SELECT_PROVIDER_HEADER_NAME:             "provider@pinned",
+		common.SELECT_PROVIDER_ALLOW_RETRY_HEADER_NAME: "false",
 	},
 	"sticky with select-provider": {
 		common.STICKINESS_HEADER_NAME:      "ingest-42",
-		common.SELECT_PROVIDER_HEADER_NAME: "lava@pinned",
+		common.SELECT_PROVIDER_HEADER_NAME: "provider@pinned",
 	},
+	"sticky with select-provider and allow-retry": {
+		common.STICKINESS_HEADER_NAME:                  "ingest-42",
+		common.SELECT_PROVIDER_HEADER_NAME:             "provider@pinned",
+		common.SELECT_PROVIDER_ALLOW_RETRY_HEADER_NAME: "true",
+	},
+}
+
+// allowRetrySelection is a router-select-provider the caller loosened to the first attempt only.
+func allowRetrySelection(provider string) map[string]string {
+	return map[string]string{
+		common.SELECT_PROVIDER_HEADER_NAME:             provider,
+		common.SELECT_PROVIDER_ALLOW_RETRY_HEADER_NAME: "true",
+	}
 }
 
 // A strict-pinned request whose upstream answers with a retryable node error ends there
@@ -65,7 +80,7 @@ func TestPinnedRequest_NodeErrorEndsTheRequestOnThePinnedUpstream(t *testing.T) 
 	for name, directives := range strictPinShapes {
 		t.Run(name, func(t *testing.T) {
 			relayProcessor, usedProviders := newPinnedHarnessWith(t, directives)
-			sessions := lavasession.ConsumerSessionsMap{"lava@pinned": &lavasession.SessionInfo{}}
+			sessions := routersession.ConsumerSessionsMap{"provider@pinned": &routersession.SessionInfo{}}
 
 			relayTaskChannel, err := relayProcessor.GetRelayTaskChannel()
 			require.NoError(t, err)
@@ -79,7 +94,7 @@ func TestPinnedRequest_NodeErrorEndsTheRequestOnThePinnedUpstream(t *testing.T) 
 				batches++
 				usedProviders.AddUsed(sessions, nil)
 				relayProcessor.UpdateBatch(nil)
-				relaycoretest.SendNodeError(relayProcessor, "lava@pinned", time.Millisecond)
+				relaycoretest.SendNodeError(relayProcessor, "provider@pinned", time.Millisecond)
 			}
 			t.Fatal("channel closed without a Done instruction")
 		})
@@ -98,12 +113,12 @@ func TestPinnedRequest_UnservableUpstreamStopsOnTheFirstRefusal(t *testing.T) {
 	for task := range relayTaskChannel {
 		if task.IsDone() {
 			require.Equal(t, "PinnedProviderUnavailable", task.StopReason)
-			require.ErrorIs(t, task.Err, lavasession.SelectedProviderUnavailableError)
+			require.ErrorIs(t, task.Err, routersession.SelectedProviderUnavailableError)
 			require.Equal(t, 1, sends, "one refusal is final for a pinned request")
 			return
 		}
 		sends++
-		relayProcessor.UpdateBatch(fmt.Errorf("pinned provider is 15 blocks behind the chain tip: %w", lavasession.SelectedProviderUnavailableError))
+		relayProcessor.UpdateBatch(fmt.Errorf("pinned provider is 15 blocks behind the chain tip: %w", routersession.SelectedProviderUnavailableError))
 	}
 	t.Fatal("channel closed without a Done instruction")
 }
@@ -112,28 +127,28 @@ func TestPinnedRequest_UnservableUpstreamStopsOnTheFirstRefusal(t *testing.T) {
 // (MAG-4123): it carries the sentinel the send stage stops on at once, so the resend that used to
 // drop the pin and serve the request from a fresher node never runs, and the lag is named.
 func TestPinnedConsistencyRejection_IsTerminalAndNamesTheLag(t *testing.T) {
-	failed := lavasession.ConsumerSessionsMap{"chain-evm-1-erigon-active-0": &lavasession.SessionInfo{}}
+	failed := routersession.ConsumerSessionsMap{"chain-evm-1-erigon-active-0": &routersession.SessionInfo{}}
 	lags := map[string]consistencyLag{"chain-evm-1-erigon-active-0": {lag: 15, threshold: 10}}
 
 	err := pinnedConsistencyRejection(context.Background(), failed, lags)
 
-	require.ErrorIs(t, err, lavasession.SelectedProviderUnavailableError)
+	require.ErrorIs(t, err, routersession.SelectedProviderUnavailableError)
 	require.True(t, relaycore.PinnedUpstreamUnservable(err), "the send stage must stop on it at once")
 	require.Contains(t, err.Error(), "too far behind the chain tip")
 }
 
 // The gate in sendRelayToDirectEndpoints returns that terminal error only for a strict pin
-// (MAG-4123, MAG-4826). Every session is far behind the chain tip, so the gate rejects them all: a
-// strict pin fails there, naming the lag, while a plain selection and an unpinned request keep
-// the error that starts a retry on a fresher node.
+// (MAG-4123, MAG-5711). Every session is far behind the chain tip, so the gate rejects them all: a
+// strict pin fails there, naming the lag, while a selection sent with the allow-retry header and
+// an unpinned request keep the error that starts a retry on a fresher node.
 func TestConsistencyGate_RejectsAStrictPinAndRetriesTheRest(t *testing.T) {
 	type gateCase struct {
 		directives map[string]string
 		strict     bool
 	}
 	cases := map[string]gateCase{
-		"plain select-provider": {map[string]string{common.SELECT_PROVIDER_HEADER_NAME: "lava@pinned"}, false},
-		"unpinned":              {nil, false},
+		"select-provider with allow-retry": {allowRetrySelection("provider@pinned"), false},
+		"unpinned":                         {nil, false},
 	}
 	for name, directives := range strictPinShapes {
 		cases[name] = gateCase{directives, true}
@@ -148,23 +163,23 @@ func TestConsistencyGate_RejectsAStrictPinAndRetriesTheRest(t *testing.T) {
 			}})
 			if tc.strict {
 				require.True(t, relaycore.PinnedUpstreamUnservable(err), "a strict pin must stop here, not retry: %v", err)
-				require.NotErrorIs(t, err, lavasession.ConsistencyPreValidationError)
+				require.NotErrorIs(t, err, routersession.ConsistencyPreValidationError)
 				require.Contains(t, err.Error(), "too far behind the chain tip")
 				return
 			}
-			require.ErrorIs(t, err, lavasession.ConsistencyPreValidationError, "the gate must keep its retry")
+			require.ErrorIs(t, err, routersession.ConsistencyPreValidationError, "the gate must keep its retry")
 			require.False(t, relaycore.PinnedUpstreamUnservable(err))
 		})
 	}
 }
 
-// A plain lava-select-provider keeps its documented failover (MAG-4826 D2): the same node error
-// is retried, so the state machine asks for a second batch instead of stopping on "Pinned". So is
-// a select-provider whose strict header is anything but "true".
-func TestPinnedRequest_PlainSelectProviderRetriesANodeError(t *testing.T) {
+// A router-select-provider sent with router-select-provider-allow-retry: true keeps the failover
+// (MAG-5711): the same node error is retried, so the state machine asks for a second batch
+// instead of stopping on "Pinned". The value is read in any letter case.
+func TestPinnedRequest_SelectProviderWithAllowRetryRetriesANodeError(t *testing.T) {
 	for name, directives := range map[string]map[string]string{
-		"plain select-provider": {common.SELECT_PROVIDER_HEADER_NAME: "lava@1"},
-		"strict false":          {common.SELECT_PROVIDER_HEADER_NAME: "lava@1", common.SELECT_PROVIDER_STRICT_HEADER_NAME: "false"},
+		"allow-retry true": allowRetrySelection("provider@1"),
+		"allow-retry TRUE": {common.SELECT_PROVIDER_HEADER_NAME: "provider@1", common.SELECT_PROVIDER_ALLOW_RETRY_HEADER_NAME: "TRUE"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			relayProcessor, usedProviders := newPinnedHarnessWith(t, directives)
@@ -178,8 +193,8 @@ func TestPinnedRequest_PlainSelectProviderRetriesANodeError(t *testing.T) {
 					return
 				}
 				batches++
-				provider := fmt.Sprintf("lava@%d", batches)
-				usedProviders.AddUsed(lavasession.ConsumerSessionsMap{provider: &lavasession.SessionInfo{}}, nil)
+				provider := fmt.Sprintf("provider@%d", batches)
+				usedProviders.AddUsed(routersession.ConsumerSessionsMap{provider: &routersession.SessionInfo{}}, nil)
 				relayProcessor.UpdateBatch(nil)
 				if batches == 1 {
 					relaycoretest.SendNodeError(relayProcessor, provider, time.Millisecond)

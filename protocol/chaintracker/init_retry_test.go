@@ -121,7 +121,7 @@ func (f *deadlineFetcher) FetchLatestBlockNum(context.Context) (int64, error) {
 }
 
 // At the router's default --log-level (info) the spent failure still names its step and its
-// attempts, and a timeout still carries the suggestion. Built by a debug-level LavaFormat call,
+// attempts, and a timeout still carries the suggestion. Built by a debug-level Format call,
 // it came back as the bare cause whenever debug was off, so the start loop's WARN printed only
 // "head fetch refused" (MAG-5022).
 func TestFetchInitDataWithRetry_SpentFailureNamesItsStepAtTheDefaultLogLevel(t *testing.T) {

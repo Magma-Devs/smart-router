@@ -10,9 +10,9 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
-	"github.com/magma-Devs/smart-router/protocol/lavasession"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/relaycore"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	specutils "github.com/magma-Devs/smart-router/utils/keeper"
 	"github.com/magma-Devs/smart-router/utils/rand"
@@ -20,7 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// restBodyMethodPath is the route the test adds to the LAVA spec under PUT and PATCH. It has
+// restBodyMethodPath is the route the test adds to the COSMOSHUB spec under PUT and PATCH. It has
 // the shape of Concordium's wallet-proxy submissions: a stateful write whose body is opaque bytes.
 const restBodyMethodPath = "/v0/submitRawTransaction"
 
@@ -45,7 +45,7 @@ func TestRESTListener_PutAndPatchBodiesReachTheNode(t *testing.T) {
 
 			received := make(chan nodeRequest, 1)
 			parser, _, _, closeServer, endpoint, err := chainlib.CreateChainLibMocks(
-				ctx, "LAVA", spectypes.APIInterfaceRest, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				ctx, "COSMOSHUB", spectypes.APIInterfaceRest, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					data, readErr := io.ReadAll(r.Body)
 					assert.NoError(t, readErr)
 					select {
@@ -59,7 +59,7 @@ func TestRESTListener_PutAndPatchBodiesReachTheNode(t *testing.T) {
 			defer closeServer()
 
 			// No bundled spec has a PUT or PATCH collection, so add one.
-			spec, err := specutils.GetSpecFromLocalDirs([]string{"../../specs/"}, "LAVA")
+			spec, err := specutils.GetSpecFromLocalDirs([]string{"../../specs/"}, "COSMOSHUB")
 			require.NoError(t, err)
 			spec.ApiCollections = append(spec.ApiCollections, &spectypes.ApiCollection{
 				Enabled:        true,
@@ -74,18 +74,18 @@ func TestRESTListener_PutAndPatchBodiesReachTheNode(t *testing.T) {
 			})
 			parser.SetSpec(spec)
 
-			conn, err := lavasession.NewDirectRPCConnection(ctx, endpoint.NodeUrls[0], 5, spectypes.APIInterfaceRest)
+			conn, err := routersession.NewDirectRPCConnection(ctx, endpoint.NodeUrls[0], 5, spectypes.APIInterfaceRest)
 			require.NoError(t, err)
 			defer conn.Close()
-			provider := lavasession.NewConsumerSessionWithProvider("rest-upstream", []*lavasession.Endpoint{{
+			provider := routersession.NewConsumerSessionWithProvider("rest-upstream", []*routersession.Endpoint{{
 				NetworkAddress: endpoint.NodeUrls[0].Url, Enabled: true,
-				DirectConnections: []lavasession.DirectRPCConnection{conn},
+				DirectConnections: []routersession.DirectRPCConnection{conn},
 			}}, 100000, 1, 1)
 			provider.StaticProvider = true
-			sessionManager, rpcEndpoint := createTestSessionManager("LAVA", spectypes.APIInterfaceRest)
+			sessionManager, rpcEndpoint := createTestSessionManager("COSMOSHUB", spectypes.APIInterfaceRest)
 			rpcEndpoint.NetworkAddress = "127.0.0.1:0"
 			require.NoError(t, sessionManager.UpdateAllProviders(1,
-				map[uint64]*lavasession.ConsumerSessionsWithProvider{0: provider}, nil))
+				map[uint64]*routersession.ConsumerSessionsWithProvider{0: provider}, nil))
 			logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
 			require.NoError(t, err)
 			server := &RPCSmartRouterServer{

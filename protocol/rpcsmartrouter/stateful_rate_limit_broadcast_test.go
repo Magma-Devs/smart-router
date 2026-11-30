@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -16,18 +17,20 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/holdoff"
-	"github.com/magma-Devs/smart-router/protocol/lavaprotocol"
-	"github.com/magma-Devs/smart-router/protocol/lavasession"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
 	"github.com/magma-Devs/smart-router/protocol/relaycore"
+	"github.com/magma-Devs/smart-router/protocol/relayprotocol"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils/rand"
 )
 
 // writeUpstream is one upstream of a two-provider write broadcast: what it answers and how long it
 // takes to answer. firstStatus and firstBody, when set, are what it answers its first request
-// with instead.
+// with instead. refuse makes it an address whose port refuses every connection, so no byte of a
+// request sent to it leaves the router. disabled switches its url off, as the router does after
+// consecutive failures, so selection ejects the provider.
 type writeUpstream struct {
 	name        string
 	status      int
@@ -35,6 +38,8 @@ type writeUpstream struct {
 	delay       time.Duration
 	firstStatus int
 	firstBody   string
+	refuse      bool
+	disabled    bool
 }
 
 // writeInterfaceCase is one api interface's write: the request that is stateful on it, and the parser
@@ -63,10 +68,21 @@ func eth1WriteParser(t *testing.T) chainlib.ChainParser {
 	return chainParser
 }
 
-func lavaRESTWriteParser(t *testing.T) chainlib.ChainParser {
+func restWriteParser(t *testing.T) chainlib.ChainParser {
 	t.Helper()
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(context.Background(), "LAVA", spectypes.APIInterfaceRest, noop, nil, "../../", nil)
+	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(context.Background(), "COSMOSHUB", spectypes.APIInterfaceRest, noop, nil, "../../", nil)
+	if closeServer != nil {
+		t.Cleanup(closeServer)
+	}
+	require.NoError(t, err)
+	return chainParser
+}
+
+func tendermintWriteParser(t *testing.T) chainlib.ChainParser {
+	t.Helper()
+	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(context.Background(), "COSMOSHUB", spectypes.APIInterfaceTendermintRPC, noop, nil, "../../", nil)
 	if closeServer != nil {
 		t.Cleanup(closeServer)
 	}
@@ -114,7 +130,7 @@ var writeInterfaceCases = []writeInterfaceCase{
 		success: `{"jsonrpc":"2.0","id":1,"result":"0xabc"}`,
 	},
 	{
-		name: "rest", chainID: "LAVA", apiInterface: spectypes.APIInterfaceRest, parser: lavaRESTWriteParser,
+		name: "rest", chainID: "COSMOSHUB", apiInterface: spectypes.APIInterfaceRest, parser: restWriteParser,
 		method: http.MethodPost, path: "/cosmos/tx/v1beta1/txs", body: `{"tx_bytes":"dHg=","mode":"BROADCAST_MODE_SYNC"}`,
 		success: `{"tx_response":{"code":0,"txhash":"ABC"}}`,
 	},
@@ -123,6 +139,12 @@ var writeInterfaceCases = []writeInterfaceCase{
 		method: http.MethodPost, nodeURLPath: "/graphql",
 		body:    `{"query":"mutation { executeTransaction(transactionDataBcs: \"x\", signatures: [\"y\"]) { digest } }"}`,
 		success: `{"data":{"executeTransaction":{"digest":"D1"}}}`,
+	},
+	{
+		// No method: the Tendermint listener parses a POST body with no connection type.
+		name: "tendermintrpc", chainID: "COSMOSHUB", apiInterface: spectypes.APIInterfaceTendermintRPC, parser: tendermintWriteParser,
+		body:    `{"jsonrpc":"2.0","method":"broadcast_tx_sync","params":{"tx":"dHg="},"id":1}`,
+		success: `{"jsonrpc":"2.0","id":1,"result":{"code":0,"data":"","log":"","codespace":"","hash":"ABC"}}`,
 	},
 }
 
@@ -134,14 +156,23 @@ var writeInterfaceCases = []writeInterfaceCase{
 // the write and neither order nor weighting decides who is asked.
 func newTwoPrimaryWriteServer(t *testing.T, tc writeInterfaceCase, chainParser chainlib.ChainParser, upstreams [2]writeUpstream) (*[2]int64, *RPCSmartRouterServer) {
 	t.Helper()
-	ctx := context.Background()
 	hits := &[2]int64{}
-	rpcEndpoint := &lavasession.RPCEndpoint{ChainID: tc.chainID, ApiInterface: tc.apiInterface}
-	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, tc.chainID)
-	csm := lavasession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", lavasession.NewActiveSubscriptionProvidersStorage())
+	return hits, newWriteServer(t, tc, chainParser, upstreams[:], nil, hits[:])
+}
 
-	primaries := map[uint64]*lavasession.ConsumerSessionsWithProvider{}
-	for i, upstreamCfg := range upstreams {
+// newWriteServer is newTwoPrimaryWriteServer with any number of primaries and backups. hits holds
+// one counter per upstream, primaries first and then backups, in the order given.
+func newWriteServer(t *testing.T, tc writeInterfaceCase, chainParser chainlib.ChainParser, primaryUpstreams, backupUpstreams []writeUpstream, hits []int64) *RPCSmartRouterServer {
+	t.Helper()
+	require.Len(t, hits, len(primaryUpstreams)+len(backupUpstreams), "setup: one hit counter per upstream")
+	ctx := context.Background()
+	rpcEndpoint := &routersession.RPCEndpoint{ChainID: tc.chainID, ApiInterface: tc.apiInterface}
+	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, tc.chainID)
+	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+
+	primaries := map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	var backups map[uint64]*routersession.ConsumerSessionsWithProvider
+	for i, upstreamCfg := range append(append([]writeUpstream{}, primaryUpstreams...), backupUpstreams...) {
 		counter, reply := &hits[i], upstreamCfg
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_, _ = io.ReadAll(r.Body)
@@ -162,23 +193,34 @@ func newTwoPrimaryWriteServer(t *testing.T, tc writeInterfaceCase, chainParser c
 			_, _ = w.Write([]byte(body))
 		}))
 		t.Cleanup(upstream.Close)
+		upstreamURL := upstream.URL
+		if upstreamCfg.refuse {
+			upstreamURL = refusingUpstream(t)
+		}
 		// The relay path records a 429 on the process-wide registry, keyed on the provider and the
 		// url it dialed. Clear it, or this upstream's hold-off outlives the test.
-		name, url := upstreamCfg.name, upstream.URL+tc.nodeURLPath
+		name, url := upstreamCfg.name, upstreamURL+tc.nodeURLPath
 		t.Cleanup(func() { holdoff.Shared.RecordAnswer(name, url) })
 
-		connection, err := lavasession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: url}, 5, "")
+		connection, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: url}, 5, "")
 		require.NoError(t, err)
-		endpoint := &lavasession.Endpoint{NetworkAddress: url, Enabled: true, DirectConnections: []lavasession.DirectRPCConnection{connection}}
-		provider := lavasession.NewConsumerSessionWithProvider(upstreamCfg.name, []*lavasession.Endpoint{endpoint}, 100000, 1, 1)
+		endpoint := &routersession.Endpoint{NetworkAddress: url, Enabled: !upstreamCfg.disabled, DirectConnections: []routersession.DirectRPCConnection{connection}}
+		provider := routersession.NewConsumerSessionWithProvider(upstreamCfg.name, []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 		provider.StaticProvider = true
-		primaries[uint64(i)] = provider
+		if i < len(primaryUpstreams) {
+			primaries[uint64(i)] = provider
+			continue
+		}
+		if backups == nil {
+			backups = map[uint64]*routersession.ConsumerSessionsWithProvider{}
+		}
+		backups[uint64(i)] = provider
 	}
-	require.NoError(t, csm.UpdateAllProviders(1, primaries, nil))
+	require.NoError(t, csm.UpdateAllProviders(1, primaries, backups))
 
 	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
 	require.NoError(t, err)
-	return hits, &RPCSmartRouterServer{
+	return &RPCSmartRouterServer{
 		listenEndpoint:     rpcEndpoint,
 		chainParser:        chainParser,
 		consistencyConfig:  relaycore.DefaultConsistencyValidationConfig(),
@@ -189,12 +231,20 @@ func newTwoPrimaryWriteServer(t *testing.T, tc writeInterfaceCase, chainParser c
 
 func sendWrite(t *testing.T, tc writeInterfaceCase, chainParser chainlib.ChainParser, server *RPCSmartRouterServer) (*common.RelayResult, error) {
 	t.Helper()
+	return sendWriteWithDirectives(t, tc, chainParser, server, nil)
+}
+
+// sendWriteWithDirectives is sendWrite with the request's router-* directive headers, such as a
+// router-select-provider pin or router-relay-timeout, applied as ParseRelay applies them.
+func sendWriteWithDirectives(t *testing.T, tc writeInterfaceCase, chainParser chainlib.ChainParser, server *RPCSmartRouterServer, directives map[string]string) (*common.RelayResult, error) {
+	t.Helper()
 	ctx := context.Background()
 	chainMessage, err := chainParser.ParseMsg(tc.path, []byte(tc.body), tc.method, nil, extensionslib.ExtensionInfo{LatestBlock: 0})
 	require.NoError(t, err)
-	relayData := lavaprotocol.NewRelayData(ctx, tc.method, tc.path, []byte(tc.body), 0, spectypes.NOT_APPLICABLE, tc.apiInterface,
+	server.HandleDirectiveHeadersForMessage(chainMessage, directives)
+	relayData := relayprotocol.NewRelayData(ctx, tc.method, tc.path, []byte(tc.body), 0, spectypes.NOT_APPLICABLE, tc.apiInterface,
 		chainMessage.GetRPCMessage().GetHeaders(), chainlib.GetAddon(chainMessage), common.GetExtensionNames(chainMessage.GetExtensions()))
-	protocolMessage := chainlib.NewProtocolMessage(chainMessage, nil, relayData, "dapp", "1.2.3.4")
+	protocolMessage := chainlib.NewProtocolMessage(chainMessage, directives, relayData, "dapp", "1.2.3.4")
 	require.Equal(t, uint32(common.CONSISTENCY_SELECT_ALL_PROVIDERS), chainlib.GetStateful(protocolMessage),
 		"setup: the request must be a write on this interface, or this measures nothing")
 
@@ -207,7 +257,9 @@ func sendWrite(t *testing.T, tc writeInterfaceCase, chainParser chainlib.ChainPa
 // not the answer, so the broadcast keeps waiting for the sibling that is still executing the
 // transaction, and returns that sibling's reply. Every interface turns the upstream's 429 into a
 // failed attempt rather than a result (relayInnerDirect), and an in-body RESOURCE_EXHAUSTED is a
-// node error, so neither can win the broadcast. When every provider answers 429 the client gets 503.
+// node error, so neither can win the broadcast. When every provider answers 429, a JSON-RPC or
+// Tendermint RPC write's outcome is unknown (a 429 does not prove the node did not run it), and a
+// REST or GraphQL write gets the node's own 429.
 //
 // This is the premise of sending a write to a provider that is held off after a 429 (MAG-4388): if
 // a still-limited provider's instant 429 could end the broadcast, broadcasting to it would hand
@@ -267,8 +319,12 @@ func TestStatefulBroadcastWaitsThroughARateLimit(t *testing.T) {
 				result, err := sendWrite(t, tc, chainParser, server)
 				require.Error(t, err, "no provider executed the write")
 				require.NotNil(t, result)
-				require.Equal(t, http.StatusTooManyRequests, result.StatusCode,
-					"every provider refused for rate: the client gets the node's own 429, not a router-made 503 (MAG-4481)")
+				if writeOutcomeStatedOn(tc.apiInterface) {
+					requireUnknownWriteResult(t, result)
+				} else {
+					require.Equal(t, http.StatusTooManyRequests, result.StatusCode,
+						"every provider refused for rate: the client gets the node's own 429, not a router-made 503 (MAG-4481)")
+				}
 				require.Equal(t, int64(1), atomic.LoadInt64(&hits[0]))
 				require.Equal(t, int64(1), atomic.LoadInt64(&hits[1]))
 			})
@@ -295,7 +351,7 @@ func TestStatefulBroadcastReachesAProviderHeldOffAfterARateLimit(t *testing.T) {
 
 			_, err := sendWrite(t, tc, chainParser, server)
 			require.NoError(t, err, "setup: the healthy provider executed the first write")
-			_, held := holdoff.Shared.ProviderReadyAt(limitedOnce.name)
+			held := slices.ContainsFunc(server.sessionManager.ProviderRoutingSnapshot().HeldOff, func(p routersession.HeldOffProviderInfo) bool { return p.Address == limitedOnce.name })
 			require.True(t, held, "setup: the 429 must have held the provider off, or this measures nothing")
 
 			_, err = sendWrite(t, tc, chainParser, server)

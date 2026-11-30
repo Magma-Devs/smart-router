@@ -12,8 +12,8 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
-	"github.com/magma-Devs/smart-router/protocol/lavasession"
 	"github.com/magma-Devs/smart-router/protocol/parser"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	"github.com/magma-Devs/smart-router/utils"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
@@ -80,6 +80,14 @@ func (apip *RestChainParser) ParseMsg(urlPath string, data []byte, connectionTyp
 	if err != nil {
 		return nil, err
 	}
+	// The sender resolves the path's dot segments before it joins the path to the node url, plain or
+	// percent-encoded (common.JoinURLPath). The spec api, the broadcast check, the requested block and
+	// the path the message carries are all read off that resolved path, so the router handles the
+	// request as the api the node is asked for.
+	if resolved := common.ResolveDotSegments(urlObj.Path); resolved != urlObj.Path {
+		urlObj.Path, urlObj.RawPath = resolved, ""
+		urlPath = urlObj.String()
+	}
 	urlWithNoQuery := urlObj.Path
 
 	// Check api is supported and save it in nodeMsg
@@ -103,10 +111,14 @@ func (apip *RestChainParser) ParseMsg(urlPath string, data []byte, connectionTyp
 	restMessage := rpcInterfaceMessages.RestMessage{
 		Msg:         data,
 		Path:        urlPath,
+		Broadcast:   isRESTBroadcast(api, connectionType, urlWithNoQuery),
 		BaseMessage: chainproxy.BaseMessage{Headers: metadata, LatestBlockHeaderSetter: settingHeaderDirective},
 	}
 	// add spec path to rest message so we can extract the requested block.
 	restMessage.SpecPath = apiCont.api.Name
+	// Set before newParsedChainMessage below: it keeps restMessage.CheckResponseError as a method
+	// value, which copies restMessage at that point.
+	restMessage.IsWrite = api.Category.Stateful == common.CONSISTENCY_SELECT_ALL_PROVIDERS
 	parsedInput := parser.NewParsedInput()
 	if overwriteReqBlock == "" {
 		// Fetch requested block, it is used for data reliability
@@ -115,7 +127,7 @@ func (apip *RestChainParser) ParseMsg(urlPath string, data []byte, connectionTyp
 		parsedBlock, err := restMessage.ParseBlock(overwriteReqBlock)
 		parsedInput.SetBlock(parsedBlock)
 		if err != nil {
-			utils.LavaFormatError("failed parsing block from an overwrite header", err,
+			utils.FormatError("failed parsing block from an overwrite header", err,
 				utils.LogAttr("chain", apip.spec.Name),
 				utils.LogAttr("overwriteRequestedBlock", overwriteReqBlock),
 			)
@@ -129,6 +141,19 @@ func (apip *RestChainParser) ParseMsg(urlPath string, data []byte, connectionTyp
 	nodeMsg.applyParsedRange(parsedInput)
 	apip.BaseChainParser.ExtensionParsing(apiCollection.CollectionData.AddOn, nodeMsg, extensionInfo)
 	return nodeMsg, nil
+}
+
+// isRESTBroadcast reports whether a REST request broadcasts a transaction, so that a tx_response.code
+// in its reply is the node's verdict on it (RestMessage.Broadcast, MAG-5326): an api the spec marks
+// stateful, or a POST to Cosmos SDK's broadcast path, whether the spec lists it or not. A spec that
+// does not list it relays it as an unlisted read (defaultApiContainer). Without this, a node's
+// refusal there would be read as the answer, and the client would get it while another node would
+// take the transaction.
+func isRESTBroadcast(api *spectypes.Api, connectionType, path string) bool {
+	if api.Category.Stateful == common.CONSISTENCY_SELECT_ALL_PROVIDERS {
+		return true
+	}
+	return connectionType == http.MethodPost && strings.TrimSuffix(path, "/") == rpcInterfaceMessages.CosmosRESTBroadcastPath
 }
 
 func (apip *RestChainParser) getApiCollection(connectionType, internalPath, addon string) (*spectypes.ApiCollection, error) {
@@ -204,7 +229,6 @@ func (apip *RestChainParser) ChainBlockStats() (allowedBlockLagForQosSync int64,
 
 type RestChainListener struct {
 	chainListenerBase
-	app *fiber.App // captured during Serve so Shutdown can drain HTTP
 }
 
 // RestMethodCarriesBody reports whether the REST listener relays the request body for
@@ -234,7 +258,7 @@ func restRequestPath(fiberCtx *fiber.Ctx) string {
 }
 
 // NewRestChainListener creates a new instance of RestChainListener
-func NewRestChainListener(ctx context.Context, listenEndpoint *lavasession.RPCEndpoint,
+func NewRestChainListener(ctx context.Context, listenEndpoint *routersession.RPCEndpoint,
 	relaySender RelaySender, healthReporter HealthReporter,
 	rpcConsumerLogs *metrics.RPCConsumerLogs,
 ) (chainListener *RestChainListener) {
@@ -262,8 +286,7 @@ func (apil *RestChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 	// false: rest serves no websockets and registers no GET route, so the next
 	// handler after the health route is the relay catch-all below. Handing an
 	// upgrade on here would turn a health probe into a chain request.
-	app := createAndSetupBaseAppListener(cmdFlags, apil.endpoint.HealthCheckPath, apil.healthReporter, false)
-	apil.app = app
+	app := createAndSetupBaseAppListener(cmdFlags, apil.endpoint.HealthCheckPath, apil.healthReporter, false, false)
 
 	chainID := apil.endpoint.ChainID
 	// A verb the spec does not declare is a 501, not a masked 500, on both handlers.
@@ -271,7 +294,7 @@ func (apil *RestChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 		if !errors.Is(err, common.APINotSupportedError) {
 			return false, nil
 		}
-		utils.LavaFormatError("api method is not supported", err, utils.LogAttr("GUID", ctx))
+		utils.FormatError("api method is not supported", err, utils.LogAttr("GUID", ctx))
 		return true, common.CreateRestMethodNotFoundError(fiberCtx, chainID)
 	}
 	errorBody := func(_ *fiber.Ctx, _ *common.RelayResult, errMasking, _ string) []byte {
@@ -315,7 +338,7 @@ func (apil *RestChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 			}
 		},
 		logReceived: func(ctx context.Context, guid uint64, msgSeed, dappID string, req httpRelayRequest, headers []pairingtypes.Metadata) {
-			utils.LavaFormatInfo("Consumer received a new REST non-POST request", receivedAttrs(ctx, guid,
+			utils.FormatInfo("Consumer received a new REST non-POST request", receivedAttrs(ctx, guid,
 				utils.LogAttr("path", req.path),
 				utils.LogAttr("seed", msgSeed),
 				utils.LogAttr("dappID", dappID),
@@ -336,7 +359,7 @@ type RestChainProxy struct {
 	BaseChainProxy
 }
 
-func NewRestChainProxy(ctx context.Context, nConns uint, rpcProviderEndpoint lavasession.RPCProviderEndpoint, chainParser ChainParser) (ChainProxy, error) {
+func NewRestChainProxy(ctx context.Context, nConns uint, rpcProviderEndpoint routersession.RPCProviderEndpoint, chainParser ChainParser) (ChainProxy, error) {
 	if err := requireNodeUrl(rpcProviderEndpoint); err != nil {
 		return nil, err
 	}
@@ -359,7 +382,7 @@ func (rcp *RestChainProxy) SendNodeMsg(ctx context.Context, chainMessage ChainMe
 	rpcInputMessage := chainMessage.GetRPCMessage()
 	nodeMessage, ok := rpcInputMessage.(*rpcInterfaceMessages.RestMessage)
 	if !ok {
-		return nil, utils.LavaFormatError("invalid message type in rest, failed to cast RPCInput from chainMessage", nil, traceAttrs(ctx, utils.Attribute{Key: "rpcMessage", Value: rpcInputMessage})...)
+		return nil, utils.FormatError("invalid message type in rest, failed to cast RPCInput from chainMessage", nil, traceAttrs(ctx, utils.Attribute{Key: "rpcMessage", Value: rpcInputMessage})...)
 	}
 	var connectionTypeSlected string = http.MethodGet
 	// if ConnectionType is default value or empty we will choose http.MethodGet otherwise choosing the header type provided
@@ -385,7 +408,7 @@ func (rcp *RestChainProxy) SendNodeMsg(ctx context.Context, chainMessage ChainMe
 	}
 
 	res, err := rcp.doHTTP(ctx, req, nodeMessage.GetHeaders(), nodeMessage.GetDisableErrorHandling(), chainMessage.GetApi().Name, func(header http.Header) {
-		utils.LavaFormatInfo("Sending request to node from provider",
+		utils.FormatInfo("Sending request to node from provider",
 			utils.LogAttr("_method", nodeMessage.Path),
 			utils.LogAttr("headers", utils.RedactHeaders(header)),
 			utils.LogAttr("apiInterface", spectypes.APIInterfaceRest),
@@ -407,7 +430,7 @@ func (rcp *RestChainProxy) SendNodeMsg(ctx context.Context, chainMessage ChainMe
 		// checking if rest reply data is in json format
 		err = rcp.HandleJSONFormatError(reply.RelayReply.Data)
 		if err != nil {
-			return nil, utils.LavaFormatError("Rest reply is neither a JSON object nor a JSON array of objects", nil, utils.Attribute{Key: "reply.Data", Value: string(reply.RelayReply.Data)})
+			return nil, utils.FormatError("Rest reply is neither a JSON object nor a JSON array of objects", nil, utils.Attribute{Key: "reply.Data", Value: string(reply.RelayReply.Data)})
 		}
 	}
 
@@ -417,8 +440,8 @@ func (rcp *RestChainProxy) SendNodeMsg(ctx context.Context, chainMessage ChainMe
 // Shutdown drains in-flight HTTP requests and closes the listener.
 // REST has no client-facing WebSockets, so no 1001 close frames are needed.
 func (apil *RestChainListener) Shutdown(ctx context.Context) error {
-	if apil == nil || apil.app == nil {
+	if apil == nil {
 		return nil
 	}
-	return apil.app.ShutdownWithContext(ctx)
+	return apil.gate.close(ctx)
 }

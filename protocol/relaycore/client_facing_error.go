@@ -5,7 +5,7 @@ import (
 	"net/http"
 
 	"github.com/magma-Devs/smart-router/protocol/common"
-	"github.com/magma-Devs/smart-router/protocol/lavasession"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	"github.com/magma-Devs/smart-router/utils"
 )
 
@@ -21,22 +21,23 @@ var transportFailureCodes = map[uint32]bool{
 	1006: false, // connection closed
 	1007: true,  // context deadline
 	1009: false, // network or host unreachable
+	1012: false, // gRPC call the router's own client could not deliver (MAG-4355)
 }
 
 // clientFacingFromProtocolError decides what the caller should read for a failed relay. Two
 // shapes qualify: the upstream answered with an error status (forward status and body as is), or
 // the transport failed before any answer (502, or 504 for a timeout, and the leaf cause). Any other
 // protocol error keeps today's reply. The classification travels as metadata only.
-func clientFacingFromProtocolError(err error, lavaErr *common.LavaError) *common.ClientFacingError {
+func clientFacingFromProtocolError(err error, routerErr *common.RouterError) *common.ClientFacingError {
 	if err == nil {
 		return nil
 	}
 	cf := &common.ClientFacingError{}
-	if lavaErr != nil {
-		cf.RouterErrorCode = lavaErr.Code
-		cf.RouterErrorName = lavaErr.Name
+	if routerErr != nil {
+		cf.RouterErrorCode = routerErr.Code
+		cf.RouterErrorName = routerErr.Name
 	}
-	var httpErr *lavasession.HTTPStatusError
+	var httpErr *routersession.HTTPStatusError
 	if errors.As(err, &httpErr) && httpErr.StatusCode >= 400 {
 		cf.UpstreamStatus = httpErr.StatusCode
 		cf.UpstreamStatusText = httpErr.Status
@@ -46,8 +47,8 @@ func clientFacingFromProtocolError(err error, lavaErr *common.LavaError) *common
 		cf.UpstreamContentType = httpErr.ContentType
 		return cf
 	}
-	if lavaErr != nil {
-		if timedOut, isTransport := transportFailureCodes[lavaErr.Code]; isTransport {
+	if routerErr != nil {
+		if timedOut, isTransport := transportFailureCodes[routerErr.Code]; isTransport {
 			cf.Cause = leafCause(err)
 			cf.TimedOut = timedOut
 			return cf
@@ -66,10 +67,11 @@ func NoAnswerStatus(cf *common.ClientFacingError) int {
 }
 
 // replyProtocolError chooses the error the client's reply is built from (MAG-4218). An upstream's
-// answer beats any other error, a fault beats a throttle (a 503 next to two 429s is the 503), and
-// a transport failure is used only when every attempt failed in transport. Among transport
-// failures a timeout wins, so a refused connection next to a timeout is always the 504, never a
-// 502 on some runs: the majority pick breaks a tie at random (MAG-4481). Within a rank the
+// answer beats any other error, and answers rank by kind (failureKind, Part I R-K): a fault beats a
+// throttle (a 503 next to two 429s is the 503), and a throttle beats a refusal (a 429 next to a 403
+// is the 429). A transport failure is used only when every attempt failed in transport. Among
+// transport failures a timeout wins, so a refused connection next to a timeout is always the 504,
+// never a 502 on some runs: the majority pick breaks a tie at random (MAG-4481). Within a rank the
 // majority pick stands; a higher rank takes the first such error.
 func replyProtocolError(picked RelayError, all []RelayError) RelayError {
 	best, bestRank := picked, replyRank(picked)
@@ -82,17 +84,14 @@ func replyProtocolError(picked RelayError, all []RelayError) RelayError {
 }
 
 func replyRank(relayError RelayError) int {
-	cf := clientFacingFromProtocolError(relayError.Err, relayError.LavaError)
+	// An upstream's answer ranks above every other error, by its kind.
+	if kind, answered := upstreamAnswerKind(relayError); answered {
+		return answeredRank + int(kind)
+	}
+	cf := clientFacingFromProtocolError(relayError.Err, relayError.RouterError)
 	switch {
 	case cf == nil:
 		return 2 // today's reply
-	case cf.UpstreamStatus == http.StatusTooManyRequests:
-		// The upstream answered, but only to say it is throttling us. Before MAG-4481 a 429
-		// carried no body and ranked as today's reply, so another upstream's fault won; keeping
-		// the body must not change that.
-		return 3
-	case cf.UpstreamStatus != 0:
-		return 4 // the upstream answered
 	case cf.TimedOut:
 		return 1 // no upstream answered in time: 504
 	default:
@@ -100,12 +99,16 @@ func replyRank(relayError RelayError) int {
 	}
 }
 
+// answeredRank is where the upstreams' answers start in replyRank, above the errors no upstream
+// answered with.
+const answeredRank = 3
+
 // leafCause returns the innermost error's text, skipping the registry wrapper's own description.
 func leafCause(err error) string {
-	var wrapped *common.LavaWrappedError
+	var wrapped *common.RouterWrappedError
 	if errors.As(err, &wrapped) {
 		if cause := wrapped.Unwrap(); cause != nil {
-			if _, isRegistry := cause.(*common.LavaError); !isRegistry {
+			if _, isRegistry := cause.(*common.RouterError); !isRegistry {
 				return cause.Error()
 			}
 		}

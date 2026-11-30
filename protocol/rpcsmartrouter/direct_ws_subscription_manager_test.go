@@ -77,9 +77,16 @@ type mockSubscriptionServer struct {
 	// gateways do: the router's call runs out its deadline.
 	unsubscribeUnanswered atomic.Bool
 
+	// unsubscribeRejected makes the node apply an unsubscribe and answer it with a JSON-RPC
+	// error, as a node that already dropped the subscription does.
+	unsubscribeRejected atomic.Bool
+
 	// rejectSubscribes makes the node answer every subscribe with a JSON-RPC error, which is
 	// a failed subscribe rather than a subscription that ends later (MAG-2685).
 	rejectSubscribes atomic.Bool
+	// rejectWith is the error object a rejected subscribe is answered with; nil keeps the
+	// default, -32601 naming the method.
+	rejectWith atomic.Pointer[map[string]interface{}]
 }
 
 // setRefusing turns the node's outage on or off.
@@ -155,6 +162,16 @@ func (ms *mockSubscriptionServer) handleWS(w http.ResponseWriter, r *http.Reques
 			if ms.unsubscribeUnanswered.Load() {
 				continue
 			}
+			if ms.unsubscribeRejected.Load() {
+				response := map[string]interface{}{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"error":   map[string]interface{}{"code": -32000, "message": "subscription not found"},
+				}
+				respBytes, _ := json.Marshal(response)
+				ms.safeWriteMessage(conn, websocket.TextMessage, respBytes)
+				continue
+			}
 			response := map[string]interface{}{
 				"jsonrpc": "2.0",
 				"id":      req.ID,
@@ -166,10 +183,14 @@ func (ms *mockSubscriptionServer) handleWS(w http.ResponseWriter, r *http.Reques
 		}
 
 		if ms.rejectSubscribes.Load() {
+			errorObject := map[string]interface{}{"code": -32601, "message": "the method " + req.Method + " does not exist"}
+			if with := ms.rejectWith.Load(); with != nil {
+				errorObject = *with
+			}
 			response := map[string]interface{}{
 				"jsonrpc": "2.0",
 				"id":      req.ID,
-				"error":   map[string]interface{}{"code": -32601, "message": "the method " + req.Method + " does not exist"},
+				"error":   errorObject,
 			}
 			respBytes, _ := json.Marshal(response)
 			ms.safeWriteMessage(conn, websocket.TextMessage, respBytes)
@@ -375,10 +396,19 @@ type mockWSProtocolMessage struct {
 	// is told on teardown (MAG-4278 item 1), so a test that exercises a teardown has to carry
 	// the pairs its chain declares. Nil leaves the collection with none, as before.
 	parseDirectives []*spectypes.ParseDirective
+
+	// stateful marks this message's API a write, the same way a spec's Category.Stateful
+	// does for Substrate's submit-and-watch methods (MAG-5331). False (the default) is an
+	// ordinary read subscription, as every test before this one assumed.
+	stateful bool
 }
 
 func (m *mockWSProtocolMessage) GetApi() *spectypes.Api {
-	return &spectypes.Api{Name: m.method}
+	api := &spectypes.Api{Name: m.method}
+	if m.stateful {
+		api.Category.Stateful = common.CONSISTENCY_SELECT_ALL_PROVIDERS
+	}
+	return api
 }
 
 func (m *mockWSProtocolMessage) GetUnavailableExtensions() []string { return nil }
@@ -452,6 +482,8 @@ func (m *mockWSProtocolMessage) SetExtension(extension *spectypes.Extension)    
 func (m *mockWSProtocolMessage) GetUsedDefaultValue() bool                           { return false }
 func (m *mockWSProtocolMessage) GetParseDirective() *spectypes.ParseDirective        { return nil }
 func (m *mockWSProtocolMessage) IsBatch() bool                                       { return false }
+
+func (m *mockWSProtocolMessage) HasBlocklessElement() bool { return false }
 
 func (m *mockWSProtocolMessage) CheckResponseError(data []byte, httpStatusCode int) (bool, string) {
 	return false, ""
@@ -986,7 +1018,7 @@ func TestMultiClientJoinExistingSubscription(t *testing.T) {
 	// Call checkForActiveSubscriptionAndConnect for client 2
 	// Use a different request ID to verify proper ID handling
 	client2RequestID := json.RawMessage("2")
-	reply, joined := manager.checkForActiveSubscriptionAndConnect(subCtx, hashedParams, client2Key, client2Sender, client2RequestID)
+	reply, joined := manager.checkForActiveSubscriptionAndConnect(subCtx, hashedParams, client2Key, subscriptionHolder(subCtx, "10.0.0.2"), client2Sender, client2RequestID)
 
 	// Verify client 2 joined successfully
 	assert.True(t, joined, "Client 2 should have joined existing subscription")
@@ -1988,12 +2020,12 @@ func TestTendermintSubscriptionEndToEnd(t *testing.T) {
 // (the interface is shared across both subscription managers despite its name).
 // It returns a configurable address from ChooseUpstream; relay-data callbacks are no-ops.
 type fakeSubscriptionOptimizer struct {
-	chooseFn func(allAddresses []string, ignored map[string]struct{}) []string
+	chooseFn func(allAddresses []string) []string
 }
 
-func (f *fakeSubscriptionOptimizer) ChooseUpstream(_ context.Context, allAddresses []string, ignored map[string]struct{}, _ uint64, _ int64) []string {
+func (f *fakeSubscriptionOptimizer) ChooseUpstream(_ context.Context, allAddresses []string, _ map[string]struct{}, _ uint64, _ int64) []string {
 	if f.chooseFn != nil {
-		return f.chooseFn(allAddresses, ignored)
+		return f.chooseFn(allAddresses)
 	}
 	return nil
 }

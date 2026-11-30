@@ -9,8 +9,8 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
 	"github.com/magma-Devs/smart-router/protocol/chainstate"
 	"github.com/magma-Devs/smart-router/protocol/endpointstate"
-	"github.com/magma-Devs/smart-router/protocol/lavasession"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	rand "github.com/magma-Devs/smart-router/utils/rand"
@@ -51,7 +51,7 @@ func TestGetLatestBlock_ColdStartAndStale(t *testing.T) {
 	}, clk.now)
 
 	rpcss := &RPCSmartRouterServer{
-		listenEndpoint: &lavasession.RPCEndpoint{ChainID: "ETH1", ApiInterface: "jsonrpc"},
+		listenEndpoint: &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: "jsonrpc"},
 		chainState:     cs,
 	}
 
@@ -75,7 +75,7 @@ func TestGetLatestBlock_ColdStartAndStale(t *testing.T) {
 // TestGetLatestBlock_NilChainState is the defensive path: with no ChainState wired, getLatestBlock
 // reports unknown (0). The bootstrap atomic that used to answer here is retired (T3).
 func TestGetLatestBlock_NilChainState(t *testing.T) {
-	rpcss := &RPCSmartRouterServer{listenEndpoint: &lavasession.RPCEndpoint{ChainID: "ETH1", ApiInterface: "jsonrpc"}}
+	rpcss := &RPCSmartRouterServer{listenEndpoint: &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: "jsonrpc"}}
 	require.Equal(t, uint64(0), rpcss.getLatestBlock(), "no chainState → unknown")
 }
 
@@ -92,7 +92,7 @@ func TestGetLatestBlockAllowStale_ServesStaleAndHeals(t *testing.T) {
 		TTL:              10 * time.Second,
 	}, clk.now)
 	rpcss := &RPCSmartRouterServer{
-		listenEndpoint: &lavasession.RPCEndpoint{ChainID: "ETH1", ApiInterface: "jsonrpc"},
+		listenEndpoint: &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: "jsonrpc"},
 		chainState:     cs,
 	}
 
@@ -132,7 +132,7 @@ func TestGetLatestBlock_GatedTipForFinalization(t *testing.T) {
 	}, clk.now)
 
 	rpcss := &RPCSmartRouterServer{
-		listenEndpoint: &lavasession.RPCEndpoint{ChainID: "ETH1", ApiInterface: "jsonrpc"},
+		listenEndpoint: &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: "jsonrpc"},
 		chainState:     cs,
 	}
 
@@ -166,7 +166,7 @@ func TestGetLatestBlock_GatedTipForFinalization(t *testing.T) {
 		TTL:              10 * time.Second,
 	}, clkSnap.now)
 	rpcssSnap := &RPCSmartRouterServer{
-		listenEndpoint: &lavasession.RPCEndpoint{ChainID: "ETH1", ApiInterface: "jsonrpc"},
+		listenEndpoint: &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: "jsonrpc"},
 		chainState:     csSnap,
 	}
 	csSnap.SetLatestBlock(1200) // accepted raw: first observation, no reference to reject against
@@ -197,7 +197,7 @@ func TestRecomputeChainStateConsensus_EmptySnapshotClearsBaseline(t *testing.T) 
 	m := newHarvestMonitor(t)
 	cs := chainstate.New("ETH1", chainstate.DefaultConfig(200*time.Millisecond))
 	rpcss := &RPCSmartRouterServer{
-		listenEndpoint:              &lavasession.RPCEndpoint{ChainID: "ETH1", ApiInterface: "jsonrpc"},
+		listenEndpoint:              &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: "jsonrpc"},
 		endpointChainTrackerManager: m,
 		chainState:                  cs,
 	}
@@ -239,14 +239,14 @@ func TestRecomputeChainStateConsensus_PopulatedSnapshotSetsBaseline(t *testing.T
 
 	cs := chainstate.New("ETH1", chainstate.DefaultConfig(200*time.Millisecond))
 	rpcss := &RPCSmartRouterServer{
-		listenEndpoint:              &lavasession.RPCEndpoint{ChainID: "ETH1", ApiInterface: "jsonrpc"},
+		listenEndpoint:              &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: "jsonrpc"},
 		endpointChainTrackerManager: m,
 		chainState:                  cs,
 	}
 
 	// Two endpoints report the same tip via relay harvest → a strict majority.
 	for _, url := range []string{"http://a:8545", "http://b:8545"} {
-		ep := &lavasession.Endpoint{NetworkAddress: url, Enabled: true}
+		ep := &routersession.Endpoint{NetworkAddress: url, Enabled: true}
 		_, err := m.GetOrCreateTracker("", ep, nil)
 		require.NoError(t, err)
 		gen, ok := m.ObservationGeneration(url)
@@ -283,14 +283,14 @@ func TestSiteB_ObservationFresherThanTrackerAtomic(t *testing.T) {
 	t.Cleanup(m.Stop)
 
 	url := "http://ep:8545"
-	ep := &lavasession.Endpoint{NetworkAddress: url, Enabled: true}
+	ep := &routersession.Endpoint{NetworkAddress: url, Enabled: true}
 	_, err := m.GetOrCreateTracker("", ep, nil) // tracker exists, but its poll atomic stays 0 (nil conn)
 	require.NoError(t, err)
 	gen, ok := m.ObservationGeneration(url)
 	require.True(t, ok)
 
 	rpcss := &RPCSmartRouterServer{
-		listenEndpoint:              &lavasession.RPCEndpoint{ChainID: "ETH1", ApiInterface: "jsonrpc"},
+		listenEndpoint:              &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: "jsonrpc"},
 		endpointChainTrackerManager: m,
 	}
 	rpcss.recordRelayBlockObservation(ep, gen, 4242)
@@ -329,7 +329,7 @@ func TestCacheServedReply_DoesNotMoveTip(t *testing.T) {
 
 	cs := chainstate.New("ETH1", chainstate.DefaultConfig(200*time.Millisecond))
 	rpcss := &RPCSmartRouterServer{
-		listenEndpoint: &lavasession.RPCEndpoint{ChainID: "ETH1", ApiInterface: "jsonrpc"},
+		listenEndpoint: &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: "jsonrpc"},
 		chainState:     cs,
 	}
 	require.Equal(t, int64(0), cs.GetLatestBlockAllowStale(), "fresh tip starts at 0")
@@ -391,7 +391,7 @@ func TestHarvest_ArchiveRoutingTipGuardedByChainState(t *testing.T) {
 	t.Cleanup(m.Stop)
 
 	rpcss := &RPCSmartRouterServer{
-		listenEndpoint:              &lavasession.RPCEndpoint{ChainID: "ETH1", ApiInterface: "jsonrpc"},
+		listenEndpoint:              &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: "jsonrpc"},
 		chainParser:                 parser,
 		endpointChainTrackerManager: m,
 		chainState:                  cs,
@@ -399,7 +399,7 @@ func TestHarvest_ArchiveRoutingTipGuardedByChainState(t *testing.T) {
 	}
 
 	url := "http://ep:8545"
-	ep := &lavasession.Endpoint{NetworkAddress: url, Enabled: true}
+	ep := &routersession.Endpoint{NetworkAddress: url, Enabled: true}
 	_, err := m.GetOrCreateTracker("", ep, nil)
 	require.NoError(t, err)
 	gen, ok := m.ObservationGeneration(url)
@@ -551,7 +551,7 @@ func TestEndpointSyncGap_NoBaselinePodFallsBackToObservedTip(t *testing.T) {
 	t.Cleanup(m.Stop)
 
 	rpcss := &RPCSmartRouterServer{
-		listenEndpoint:              &lavasession.RPCEndpoint{ChainID: "ETH1", ApiInterface: "jsonrpc"},
+		listenEndpoint:              &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: "jsonrpc"},
 		chainParser:                 parser,
 		endpointChainTrackerManager: m,
 		chainState:                  cs,
@@ -560,7 +560,7 @@ func TestEndpointSyncGap_NoBaselinePodFallsBackToObservedTip(t *testing.T) {
 	leaderURL, laggardURL := "http://leader:8545", "http://laggard:8545"
 	cm := &mockChainMessage{api: &spectypes.Api{Name: "eth_blockNumber"}, requestedBlock: spectypes.LATEST_BLOCK}
 	for _, url := range []string{leaderURL, laggardURL} {
-		ep := &lavasession.Endpoint{NetworkAddress: url, Enabled: true}
+		ep := &routersession.Endpoint{NetworkAddress: url, Enabled: true}
 		_, err := m.GetOrCreateTracker("", ep, nil)
 		require.NoError(t, err)
 		gen, ok := m.ObservationGeneration(url)
@@ -569,7 +569,7 @@ func TestEndpointSyncGap_NoBaselinePodFallsBackToObservedTip(t *testing.T) {
 		if url == laggardURL {
 			block = 900 // 100 behind → beyond BucketWidth, destroys the 2-node majority by itself
 		}
-		rpcss.harvestAndUpdateTipFromRelay(&lavasession.Endpoint{NetworkAddress: url, Enabled: true}, cm, &pairingtypes.RelayReply{LatestBlock: block}, gen, url)
+		rpcss.harvestAndUpdateTipFromRelay(&routersession.Endpoint{NetworkAddress: url, Enabled: true}, cm, &pairingtypes.RelayReply{LatestBlock: block}, gen, url)
 	}
 
 	// The two nodes are 100 apart → no strict-majority cluster forms.
@@ -681,7 +681,7 @@ func TestOnTipObservation_GaugeAdvancesUnderPollOnlyTraffic(t *testing.T) {
 	rpcss := &RPCSmartRouterServer{
 		chainState:                 cs,
 		smartRouterEndpointMetrics: mm,
-		listenEndpoint:             &lavasession.RPCEndpoint{ChainID: "ETH1", ApiInterface: "jsonrpc"},
+		listenEndpoint:             &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: "jsonrpc"},
 	}
 
 	// Two consecutive poll observations — no relay anywhere in this test — must move the gauge.
@@ -707,6 +707,44 @@ func TestOnTipObservation_GaugeAdvancesUnderPollOnlyTraffic(t *testing.T) {
 	// from tracker callbacks and must never panic on such a server.
 	(&RPCSmartRouterServer{}).onTipObservation("https://poll.example", 1, false)
 	(&RPCSmartRouterServer{chainState: cs}).onTipObservation("https://poll.example", 1, false)
+}
+
+// MAG-5080: onEndpointAnswer hands ChainState the answers a url's tip store dropped, here every one of
+// them (a load balancer's bad backend holds the url's stored block), so OnTipObservation never fires. They
+// still move the tip and keep it fresh, and the router-wide gauge follows. A head-stalled url's answers
+// are left out, like its repeat votes in onTipObservation: they must not keep a wrong tip fresh (MAG-3986).
+func TestOnEndpointAnswer_FeedsTheTipAndSkipsAStalledURL(t *testing.T) {
+	mm := metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{})
+	clk := &manualClock{t: time.Unix(1_758_784_000, 0)}
+	cs := chainstate.NewWithClock("ETH1", chainstate.Config{
+		BucketWidth: 5, OutlierThreshold: 512, StalenessWindow: 10 * time.Second, TTL: 10 * time.Second,
+	}, clk.now)
+	rpcss := &RPCSmartRouterServer{
+		chainState:                 cs,
+		smartRouterEndpointMetrics: mm,
+		listenEndpoint:             &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: "jsonrpc"},
+	}
+	const head = int64(25_000_000)
+	rpcss.onTipObservation("https://lb", head, false)
+
+	for i := int64(1); i <= 15; i++ { // 15 s of answers: past the 10 s TTL
+		clk.advance(time.Second)
+		rpcss.onEndpointAnswer("https://lb", head+i)
+	}
+	tip, fresh := cs.GetLatestBlock()
+	require.True(t, fresh, "answers the url's store dropped keep the tip fresh")
+	require.Equal(t, head+15, tip)
+	require.Equal(t, float64(head+15), readRouterLatestBlockGauge(t), "the gauge follows a tip an answer moved")
+
+	rpcss.headStall.sync(map[string]struct{}{"https://stuck": {}}, nil)
+	for i := 0; i < 15; i++ {
+		clk.advance(time.Second)
+		rpcss.onEndpointAnswer("https://stuck", head+15)
+	}
+	_, fresh = cs.GetLatestBlock()
+	require.False(t, fresh, "a head-stalled url's answers do not keep the tip fresh")
+
+	(&RPCSmartRouterServer{}).onEndpointAnswer("https://lb", 1) // no ChainState wired: no panic
 }
 
 // readBlockRegressions reads smartrouter_latest_block_regressions_total for ETH1/jsonrpc and one
@@ -740,7 +778,7 @@ func TestChainBlockRegression_CountedAndGaugeFollows(t *testing.T) {
 	mm := metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{})
 	rpcss := &RPCSmartRouterServer{
 		smartRouterEndpointMetrics: mm,
-		listenEndpoint:             &lavasession.RPCEndpoint{ChainID: "ETH1", ApiInterface: "jsonrpc"},
+		listenEndpoint:             &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: "jsonrpc"},
 	}
 	rpcss.chainState = rpcss.newChainState(12 * time.Second)
 
@@ -763,4 +801,32 @@ func TestChainBlockRegression_CountedAndGaugeFollows(t *testing.T) {
 	rpcss.chainState.SetLatestBlock(19_999_990)
 	require.Equal(t, staleBefore+1, readBlockRegressions(t, chainstate.RegressionReasonStaleTip))
 	require.Equal(t, float64(19_999_990), readRouterLatestBlockGauge(t))
+}
+
+// MAG-5450: a load balancer's bad backend answers first, so its absurd block is the tip before anything
+// can check it. The good backend's head, far below, takes the tip once it moves forward; the move is
+// counted under unconfirmed_start and the gauge follows it down. Built through newChainState, so
+// dropping the regression hook from production wiring fails this test.
+func TestOnEndpointAnswer_ColdStartLieCountedAndGaugeFollows(t *testing.T) {
+	mm := metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{})
+	rpcss := &RPCSmartRouterServer{
+		smartRouterEndpointMetrics: mm,
+		listenEndpoint:             &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: "jsonrpc"},
+	}
+	rpcss.chainState = rpcss.newChainState(12 * time.Second)
+	before := readBlockRegressions(t, chainstate.RegressionReasonUnconfirmedStart)
+
+	const absurd, head = int64(1) << 50, int64(20_000_000)
+	rpcss.onTipObservation("https://lb", absurd, false) // the bad backend answers first
+	rpcss.onEndpointAnswer("https://lb", head)          // the good one: far below, not moving yet
+	require.Equal(t, before, readBlockRegressions(t, chainstate.RegressionReasonUnconfirmedStart))
+
+	// Three block times on: the absurd block has not advanced, and the good backend's head moved forward.
+	rpcss.chainState.SetDebugClockOffset(36 * time.Second)
+	rpcss.onEndpointAnswer("https://lb", head+1)
+	tip, fresh := rpcss.chainState.GetLatestBlock()
+	require.True(t, fresh)
+	require.Equal(t, head+1, tip)
+	require.Equal(t, before+1, readBlockRegressions(t, chainstate.RegressionReasonUnconfirmedStart))
+	require.Equal(t, float64(head+1), readRouterLatestBlockGauge(t), "the gauge follows the tip down")
 }

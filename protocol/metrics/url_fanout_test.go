@@ -23,7 +23,6 @@ func newSmartRouterForURLFanoutTest() *SmartRouterMetricsManager {
 		endpointFetchLatestFails:   prometheus.NewCounterVec(prometheus.CounterOpts{Name: "t_sr_endpoint_fetch_latest_fails"}, endpointLabels),
 		endpointFetchBlockSuccess:  prometheus.NewCounterVec(prometheus.CounterOpts{Name: "t_sr_endpoint_fetch_block_success"}, endpointLabels),
 		endpointFetchBlockFails:    prometheus.NewCounterVec(prometheus.CounterOpts{Name: "t_sr_endpoint_fetch_block_fails"}, endpointLabels),
-		endpointOverallHealth:      prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "t_sr_endpoint_overall_health"}, endpointLabels),
 		urlToProviderNames:         make(map[string][]string),
 	}
 }
@@ -33,13 +32,13 @@ func newSmartRouterForURLFanoutTest() *SmartRouterMetricsManager {
 // to return both, so URL-keyed metric emissions reach every provider.
 func TestResolveProviderNames_FansOutAcrossSharedURL(t *testing.T) {
 	m := newSmartRouterForURLFanoutTest()
-	const sharedURL = "https://base.lava.build:443/"
+	const sharedURL = "https://base.example.com:443/"
 
-	m.RegisterEndpoint("BASE", "jsonrpc", sharedURL, "lava1")
-	m.RegisterEndpoint("BASE", "jsonrpc", sharedURL, "lava2")
+	m.RegisterEndpoint("BASE", "jsonrpc", sharedURL, "endpoint1")
+	m.RegisterEndpoint("BASE", "jsonrpc", sharedURL, "endpoint2")
 
 	names := m.resolveProviderNames(sharedURL)
-	require.ElementsMatch(t, []string{"lava1", "lava2"}, names,
+	require.ElementsMatch(t, []string{"endpoint1", "endpoint2"}, names,
 		"both providers on a shared URL must resolve together")
 }
 
@@ -80,18 +79,18 @@ func TestResolveProviderNames_FallsBackToInput(t *testing.T) {
 // last-registered provider got the metric — the rest stayed at zero.
 func TestSetEndpointLatestBlock_FansOutAcrossSharedURL(t *testing.T) {
 	m := newSmartRouterForURLFanoutTest()
-	const sharedURL = "https://base.lava.build:443/"
+	const sharedURL = "https://base.example.com:443/"
 	const block int64 = 44615090
 
-	m.RegisterEndpoint("BASE", "jsonrpc", sharedURL, "lava1")
-	m.RegisterEndpoint("BASE", "jsonrpc", sharedURL, "lava2")
+	m.RegisterEndpoint("BASE", "jsonrpc", sharedURL, "endpoint1")
+	m.RegisterEndpoint("BASE", "jsonrpc", sharedURL, "endpoint2")
 
 	m.SetEndpointLatestBlock("BASE", "jsonrpc", sharedURL, block)
 
-	lava1 := testutil.ToFloat64(m.endpointLatestBlock.WithLabelValues("BASE", "jsonrpc", "lava1"))
-	lava2 := testutil.ToFloat64(m.endpointLatestBlock.WithLabelValues("BASE", "jsonrpc", "lava2"))
-	require.Equal(t, float64(block), lava1, "lava1 must receive the block update from the shared URL")
-	require.Equal(t, float64(block), lava2, "lava2 must receive the block update from the shared URL")
+	endpoint1 := testutil.ToFloat64(m.endpointLatestBlock.WithLabelValues("BASE", "jsonrpc", "endpoint1"))
+	endpoint2 := testutil.ToFloat64(m.endpointLatestBlock.WithLabelValues("BASE", "jsonrpc", "endpoint2"))
+	require.Equal(t, float64(block), endpoint1, "endpoint1 must receive the block update from the shared URL")
+	require.Equal(t, float64(block), endpoint2, "endpoint2 must receive the block update from the shared URL")
 }
 
 // TestRecordBlockFetch_FansOutAcrossSharedURL covers the other URL-keyed emitter

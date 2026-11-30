@@ -24,40 +24,34 @@ func (p *Policy) Decide(input relaycore.DecisionInput) relaycore.DecisionOutput 
 	if input.Selection == relaycore.CrossValidation {
 		return relaycore.DecisionOutput{Action: relaycore.ActionStop, Reason: "CrossValidation"}
 	}
-	// A pinned request (a strict pin: lava-stickiness, or lava-select-provider with
-	// lava-select-provider-strict: true; see relaycore.PinnedByDirectives) is served by the pinned
-	// upstream or not at all (MAG-2280, MAG-4123, MAG-4826). The caller chose the node; a retry or
+	// A pinned request (a strict pin: router-stickiness, or router-select-provider without
+	// router-select-provider-allow-retry: true; see relaycore.PinnedByDirectives) is served by the
+	// pinned upstream or not at all (MAG-2280, MAG-4123, MAG-5711). The caller chose the node; a retry or
 	// a hedge on another one would be the silent substitution the pin exists to prevent. For the
 	// sequence a sticky session protects, read the head then
 	// fetch that block, it is exactly how a false gap is produced: nothing here checks that the
 	// other node has reached the block. The pinned node's own answer, error included, goes back
-	// to the caller with Lava-Retries 0. Checked before the stateful rate-limit carve-out, so a
-	// pinned write refused for rate is not broadcast elsewhere either. Cross-validation overrides
-	// pins and stopped above.
+	// to the caller with Router-Retries 0. Cross-validation overrides pins and stopped above.
 	if input.Pinned {
 		return relaycore.DecisionOutput{Action: relaycore.ActionStop, Reason: "Pinned"}
 	}
-	// A stateful relay is not retried because a possibly-executed write must not run
-	// twice. A rate limit is the one failure that concern does not cover: the upstream
-	// refused before executing anything, so the retry lands on a different endpoint
-	// with nothing at risk. The limit checks below still bound it.
-	//
-	// That is a claim about attempts that have COMPLETED, and only the gotResults path
-	// guarantees it — the ticker fires on a timer with a relay still in flight, which may
-	// already have broadcast. So the carve-out does not extend to a hedge.
-	rateLimitRetrySafe := input.Summary.OnlyRateLimited && !input.IsTickerHedge
-	// A batch node error is not proof that nothing ran. Under --batch-node-error-on-any one failed
-	// element makes the whole reply a node error, classified by the failed elements' text alone, so a
-	// rate-limited sibling can stand for a batch whose eth_sendRawTransaction was accepted. Only a
-	// refusal of the whole batch at the transport (a protocol error) proves a stateful batch is safe
-	// to send again.
-	if input.Selection == relaycore.Stateful && input.IsBatch && input.Summary.NodeErrors+input.Summary.SpecialNodeErrors > 0 {
-		rateLimitRetrySafe = false
-	}
-
-	if input.Selection == relaycore.Stateful && !rateLimitRetrySafe {
+	// A write (a stateful relay) is sent once to each provider, all at once, and never again
+	// (MAG-5232, Part I R-L; MAG-5061 item 4), on every interface, single write or batch: not after
+	// every copy answered 429, and not after a refused connection. A 429 from a gateway in front of
+	// the node does not prove the node did not run the transaction, and a second send can come back
+	// as a refusal of bytes that already ran ("nonce too low"), which the client reads as "failed"
+	// and answers by signing a new transaction. Main used to send a write again, to a provider not
+	// yet used, when every copy so far had been refused for rate; MAG-5122 had already removed that
+	// for GraphQL writes, and MAG-5186 for Sui's gRPC write.
+	if input.Selection == relaycore.Stateful {
 		return relaycore.DecisionOutput{Action: relaycore.ActionStop, Reason: "Stateful"}
 	}
+
+	// A batch of reads that every upstream refused for rate executed nothing, so it may be sent again
+	// even with batch retries off. That is a claim about attempts that have COMPLETED, and only the
+	// gotResults path guarantees it: the ticker fires on a timer with a relay still in flight, so the
+	// carve-out does not extend to a hedge. The limit checks below still bound it.
+	rateLimitRetrySafe := input.Summary.OnlyRateLimited && !input.IsTickerHedge
 
 	// 2. PERMANENT FAILURE CHECKS
 	// HasNonRetryableNodeError is the umbrella flag — covers unsupported method,
@@ -76,13 +70,31 @@ func (p *Policy) Decide(input relaycore.DecisionInput) relaycore.DecisionOutput 
 	if input.IsDefaultApi && input.Summary.HasNodeCapabilityRefusal {
 		return relaycore.DecisionOutput{Action: relaycore.ActionStop, Reason: "UnlistedMethodRefused"}
 	}
+	// The not-found rule (rulebook R-F; MAG-4448): a not-found it treats as the answer
+	// (common.IsNotFoundAnswer: bitcoind's -5 transaction and block not-found) is asked of one more
+	// provider, then the node's reply is the answer.
+	//   - Two not-founds answer the request: it ends now, without waiting for an attempt still out.
+	//   - After one, an attempt still out is the one more provider, and no other is sent: neither a
+	//     retry nor a hedge.
+	//   - Except when every attempt still out has been out a whole attempt window: that silence is
+	//     a failure without an answer, so the ticker may send one hedge in its place. A retry after
+	//     an answer still waits for it, so a slow first provider and its hedge stay two calls.
+	//   - An attempt that fails without answering is not the one more provider: the request goes on
+	//     to another, within the limits below.
+	if input.Summary.NotFoundAnswers >= 2 {
+		return relaycore.DecisionOutput{Action: relaycore.ActionStop, Reason: "NotFound", Answered: true}
+	}
+	if input.Summary.NotFoundAnswers == 1 && input.AttemptsInFlight > 0 {
+		replacesSilentAttempt := input.IsTickerHedge && input.AttemptsInFlightWithinWindow == 0 && input.NotFoundHedges == 0
+		if !replacesSilentAttempt {
+			return relaycore.DecisionOutput{Action: relaycore.ActionStop, Reason: "NotFound"}
+		}
+	}
 
 	// 3. LIMIT CHECKS
 	if input.AttemptNumber >= p.config.MaxRetries {
 		return relaycore.DecisionOutput{Action: relaycore.ActionStop, Reason: "MaxRetriesReached"}
 	}
-	// Same reasoning for batches: a rate-limited batch executed nothing — and the same
-	// in-flight caveat, since a batch can carry an eth_sendRawTransaction.
 	if input.IsBatch && p.config.DisableBatchRetry && !rateLimitRetrySafe {
 		return relaycore.DecisionOutput{Action: relaycore.ActionStop, Reason: "BatchDisabled"}
 	}
@@ -132,7 +144,7 @@ func (p *Policy) Decide(input relaycore.DecisionInput) relaycore.DecisionOutput 
 	//   - EIP-1898 block objects, {"blockHash": ...} AND {"blockNumber": ...}, on eth_call,
 	//     eth_getBalance, eth_getStorageAt, eth_getTransactionCount, eth_getCode and eth_getProof.
 	// A rule.block change cannot fix either. For the forms that name a hash, the caller sends
-	// `lava-extension: archive`: by product decision (MAG-4142) that header is the supported
+	// `router-extension: archive`: by product decision (MAG-4142) that header is the supported
 	// route and no automatic one is planned. The {"blockNumber": ...} form is a parser fix (MAG-4758).
 	//
 	// Adding it anyway inverted the retry: the extension filter dropped every endpoint without
@@ -168,7 +180,7 @@ func (p *Policy) OnSendRelayResult(err error, isPairingListEmpty bool, selection
 	// upstream is unknown, blocked, busy, or too far behind the chain tip, and a resend of the same
 	// pinned request changes none of that. Stop now, before a resend could run selection without
 	// the pin, and without SendRelayAttempts identical refusals first. This also covers a plain
-	// lava-select-provider: nothing has been dispatched, so its resend would keep the pin and be
+	// router-select-provider: nothing has been dispatched, so its resend would keep the pin and be
 	// refused again; the outcome is the same, only sooner.
 	if relaycore.PinnedUpstreamUnservable(err) {
 		return relaycore.SendStop

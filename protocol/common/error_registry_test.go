@@ -2,6 +2,7 @@ package common
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -59,8 +60,8 @@ func TestRegistry_CodeRanges(t *testing.T) {
 func TestRegistry_AllErrorCodesRegistered(t *testing.T) {
 	// Spot-check that key error codes are in the registry
 	// Verify UNKNOWN_ERROR is registered at code 0
-	assert.Equal(t, LavaErrorUnknown, getLavaError(0))
-	assert.Equal(t, "UNKNOWN_ERROR", getLavaError(0).Name)
+	assert.Equal(t, RouterErrorUnknown, getRouterError(0))
+	assert.Equal(t, "UNKNOWN_ERROR", getRouterError(0).Name)
 
 	codes := []uint32{
 		1001, // CONNECTION_TIMEOUT
@@ -72,23 +73,23 @@ func TestRegistry_AllErrorCodesRegistered(t *testing.T) {
 		4001, // PARSE_ERROR
 	}
 	for _, code := range codes {
-		le := getLavaError(code)
-		assert.NotEqual(t, LavaErrorUnknown, le, "code %d should be registered", code)
+		le := getRouterError(code)
+		assert.NotEqual(t, RouterErrorUnknown, le, "code %d should be registered", code)
 		assert.Equal(t, code, le.Code)
 	}
 }
 
 func TestRegisterError_RejectsReservedCodeZero(t *testing.T) {
 	assert.PanicsWithValue(t,
-		"error code 0 is reserved for LavaErrorUnknown; MY_NEW_ERROR must use a non-zero code",
+		"error code 0 is reserved for RouterErrorUnknown; MY_NEW_ERROR must use a non-zero code",
 		func() {
-			registerError(&LavaError{Code: 0, Name: "MY_NEW_ERROR"})
+			registerError(&RouterError{Code: 0, Name: "MY_NEW_ERROR"})
 		},
 	)
 }
 
 func TestRegisterError_DuplicateCodeMentionsExistingName(t *testing.T) {
-	// LavaErrorConnectionTimeout has code 1001 — re-registering under the same
+	// RouterErrorConnectionTimeout has code 1001 — re-registering under the same
 	// code but a different name must panic with a message that names the existing
 	// owner so the offender can find the collision fast.
 	defer func() {
@@ -104,7 +105,7 @@ func TestRegisterError_DuplicateCodeMentionsExistingName(t *testing.T) {
 		assert.Contains(t, msg, "PROTOCOL_CONNECTION_TIMEOUT") // existing owner
 		assert.Contains(t, msg, "COLLIDING_NAME")              // new entrant
 	}()
-	registerError(&LavaError{Code: 1001, Name: "COLLIDING_NAME"})
+	registerError(&RouterError{Code: 1001, Name: "COLLIDING_NAME"})
 }
 
 func TestRegisterError_DuplicateNameMentionsExistingCode(t *testing.T) {
@@ -120,27 +121,27 @@ func TestRegisterError_DuplicateNameMentionsExistingCode(t *testing.T) {
 		assert.Contains(t, msg, "duplicate error name: PROTOCOL_CONNECTION_TIMEOUT")
 		assert.Contains(t, msg, "existing code 1001")
 	}()
-	registerError(&LavaError{Code: 99999, Name: "PROTOCOL_CONNECTION_TIMEOUT"})
+	registerError(&RouterError{Code: 99999, Name: "PROTOCOL_CONNECTION_TIMEOUT"})
 }
 
 // ---------------------------------------------------------------------------
 // Lookup helper tests
 // ---------------------------------------------------------------------------
 
-func TestErrorRegistry_GetLavaErrorByCode(t *testing.T) {
-	le := getLavaError(1001)
+func TestErrorRegistry_GetRouterErrorByCode(t *testing.T) {
+	le := getRouterError(1001)
 	assert.Equal(t, "PROTOCOL_CONNECTION_TIMEOUT", le.Name)
 
-	le = getLavaError(99999)
-	assert.Equal(t, LavaErrorUnknown, le)
+	le = getRouterError(99999)
+	assert.Equal(t, RouterErrorUnknown, le)
 }
 
-func TestErrorRegistry_GetLavaErrorByName(t *testing.T) {
-	le := getLavaErrorByName("PROTOCOL_CONNECTION_TIMEOUT")
+func TestErrorRegistry_GetRouterErrorByName(t *testing.T) {
+	le := getRouterErrorByName("PROTOCOL_CONNECTION_TIMEOUT")
 	assert.Equal(t, uint32(1001), le.Code)
 
-	le = getLavaErrorByName("NONEXISTENT")
-	assert.Equal(t, LavaErrorUnknown, le)
+	le = getRouterErrorByName("NONEXISTENT")
+	assert.Equal(t, RouterErrorUnknown, le)
 }
 
 func TestErrorRegistry_IsRetryableStates(t *testing.T) {
@@ -163,61 +164,61 @@ func TestErrorRegistry_IsInternalExternalFlags(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// LavaError as error interface + errors.Is tests
+// RouterError as error interface + errors.Is tests
 // ---------------------------------------------------------------------------
 
-func TestLavaError_String(t *testing.T) {
-	assert.Equal(t, "[3001] CHAIN_NONCE_TOO_LOW", LavaErrorChainNonceTooLow.String())
+func TestRouterError_String(t *testing.T) {
+	assert.Equal(t, "[3001] CHAIN_NONCE_TOO_LOW", RouterErrorChainNonceTooLow.String())
 }
 
-func TestLavaError_ABCICode(t *testing.T) {
-	assert.Equal(t, uint32(3001), LavaErrorChainNonceTooLow.ABCICode())
-	assert.Equal(t, uint32(1001), LavaErrorConnectionTimeout.ABCICode())
-	assert.Equal(t, uint32(0), LavaErrorUnknown.ABCICode())
+func TestRouterError_ABCICode(t *testing.T) {
+	assert.Equal(t, uint32(3001), RouterErrorChainNonceTooLow.ABCICode())
+	assert.Equal(t, uint32(1001), RouterErrorConnectionTimeout.ABCICode())
+	assert.Equal(t, uint32(0), RouterErrorUnknown.ABCICode())
 }
 
-func TestLavaError_IsNonMatch(t *testing.T) {
-	// Is returns false for non-LavaError targets
-	assert.False(t, LavaErrorChainNonceTooLow.Is(errors.New("not a LavaError")))
+func TestRouterError_IsNonMatch(t *testing.T) {
+	// Is returns false for non-RouterError targets
+	assert.False(t, RouterErrorChainNonceTooLow.Is(errors.New("not a RouterError")))
 }
 
-func TestLavaWrappedError_EmptyContext(t *testing.T) {
-	wrapped := NewLavaError(LavaErrorChainNonceTooLow, "")
+func TestRouterWrappedError_EmptyContext(t *testing.T) {
+	wrapped := NewRouterError(RouterErrorChainNonceTooLow, "")
 	assert.Contains(t, wrapped.Error(), "CHAIN_NONCE_TOO_LOW")
 }
 
-func TestLavaWrappedError_IsNonMatch(t *testing.T) {
-	wrapped := NewLavaError(LavaErrorChainNonceTooLow, "context")
-	// Is returns false for non-LavaError targets
-	assert.False(t, errors.Is(wrapped, errors.New("not a LavaError")))
+func TestRouterWrappedError_IsNonMatch(t *testing.T) {
+	wrapped := NewRouterError(RouterErrorChainNonceTooLow, "context")
+	// Is returns false for non-RouterError targets
+	assert.False(t, errors.Is(wrapped, errors.New("not a RouterError")))
 }
 
-func TestLavaWrappedError_Unwrap(t *testing.T) {
-	wrapped := NewLavaError(LavaErrorChainNonceTooLow, "context")
+func TestRouterWrappedError_Unwrap(t *testing.T) {
+	wrapped := NewRouterError(RouterErrorChainNonceTooLow, "context")
 	unwrapped := errors.Unwrap(wrapped)
 	require.NotNil(t, unwrapped)
-	assert.Equal(t, LavaErrorChainNonceTooLow, unwrapped)
+	assert.Equal(t, RouterErrorChainNonceTooLow, unwrapped)
 }
 
-func TestLavaError_ErrorInterface(t *testing.T) {
-	var err error = LavaErrorChainNonceTooLow
+func TestRouterError_ErrorInterface(t *testing.T) {
+	var err error = RouterErrorChainNonceTooLow
 	assert.Contains(t, err.Error(), "CHAIN_NONCE_TOO_LOW")
 }
 
-func TestLavaError_ErrorsIs(t *testing.T) {
+func TestRouterError_ErrorsIs(t *testing.T) {
 	// Direct match
-	assert.True(t, errors.Is(LavaErrorChainNonceTooLow, LavaErrorChainNonceTooLow))
-	assert.False(t, errors.Is(LavaErrorChainNonceTooLow, LavaErrorConnectionTimeout))
+	assert.True(t, errors.Is(RouterErrorChainNonceTooLow, RouterErrorChainNonceTooLow))
+	assert.False(t, errors.Is(RouterErrorChainNonceTooLow, RouterErrorConnectionTimeout))
 
-	// Wrapped with NewLavaError
-	wrapped := NewLavaError(LavaErrorChainNonceTooLow, "tx failed")
-	assert.True(t, errors.Is(wrapped, LavaErrorChainNonceTooLow))
-	assert.False(t, errors.Is(wrapped, LavaErrorConnectionTimeout))
+	// Wrapped with NewRouterError
+	wrapped := NewRouterError(RouterErrorChainNonceTooLow, "tx failed")
+	assert.True(t, errors.Is(wrapped, RouterErrorChainNonceTooLow))
+	assert.False(t, errors.Is(wrapped, RouterErrorConnectionTimeout))
 	assert.Contains(t, wrapped.Error(), "tx failed")
 
 	// Wrapped with fmt.Errorf %w
 	doubleWrapped := fmt.Errorf("relay error: %w", wrapped)
-	assert.True(t, errors.Is(doubleWrapped, LavaErrorChainNonceTooLow))
+	assert.True(t, errors.Is(doubleWrapped, RouterErrorChainNonceTooLow))
 }
 
 // ---------------------------------------------------------------------------
@@ -240,8 +241,8 @@ func TestErrorSubCategory_NodeRefusalTagging(t *testing.T) {
 	// never the router-terminal unsupported-method subcategory.
 	nodeRefusalCodes := []uint32{2001, 2002, 2008, 2009, 2010, 2016, 2018}
 	for _, code := range nodeRefusalCodes {
-		le := getLavaError(code)
-		require.NotEqual(t, LavaErrorUnknown, le, "code %d not registered", code)
+		le := getRouterError(code)
+		require.NotEqual(t, RouterErrorUnknown, le, "code %d not registered", code)
 		assert.True(t, le.SubCategory.IsNodeCapability(),
 			"code %d (%s) should be SubCategoryNodeCapability", code, le.Name)
 		assert.True(t, le.Retryable, "code %d (%s) should be retryable on another provider", code, le.Name)
@@ -252,7 +253,7 @@ func TestErrorSubCategory_NodeRefusalTagging(t *testing.T) {
 	// Non-unsupported codes should not be
 	normalCodes := []uint32{1001, 2003, 2005, 3001, 4001}
 	for _, code := range normalCodes {
-		le := getLavaError(code)
+		le := getRouterError(code)
 		assert.False(t, le.SubCategory.IsUnsupportedMethod(),
 			"code %d (%s) should NOT be SubCategoryUnsupportedMethod", code, le.Name)
 	}
@@ -279,10 +280,10 @@ func TestLayerDErrors_NoSpecialSubCategory(t *testing.T) {
 // TestErrorSubCategory_RateLimitTagging enforces that every rate-limit code carries the
 // unified subcategory, and that IsRateLimited() is driven by it.
 func TestErrorSubCategory_RateLimitTagging(t *testing.T) {
-	rateLimitCodes := []*LavaError{
-		LavaErrorRateLimited,       // 1020 protocol
-		LavaErrorNodeRateLimited,   // 2005 node
-		LavaErrorNodeLimitExceeded, // 2011 node limit (eth_getLogs range, etc.)
+	rateLimitCodes := []*RouterError{
+		RouterErrorRateLimited,       // 1020 protocol
+		RouterErrorNodeRateLimited,   // 2005 node
+		RouterErrorNodeLimitExceeded, // 2011 node limit (eth_getLogs range, etc.)
 	}
 	for _, le := range rateLimitCodes {
 		assert.True(t, le.SubCategory.IsRateLimit(),
@@ -292,10 +293,10 @@ func TestErrorSubCategory_RateLimitTagging(t *testing.T) {
 	}
 
 	// Exclusion spot-checks
-	exclusions := []*LavaError{
-		LavaErrorConnectionTimeout, // internal transport
-		LavaErrorNodeInternalError, // retryable but not rate-limit
-		LavaErrorUserParseError,    // user-input, not rate-limit
+	exclusions := []*RouterError{
+		RouterErrorConnectionTimeout, // internal transport
+		RouterErrorNodeInternalError, // retryable but not rate-limit
+		RouterErrorUserParseError,    // user-input, not rate-limit
 	}
 	for _, le := range exclusions {
 		assert.False(t, le.SubCategory.IsRateLimit(),
@@ -312,18 +313,18 @@ func TestClassifyError_UserInputMatchers(t *testing.T) {
 	tests := []struct {
 		name     string
 		message  string
-		expected *LavaError
+		expected *RouterError
 	}{
 		// USER_INVALID_BLOCK_FORMAT
-		{"geth hex without 0x", "hex string without 0x prefix", LavaErrorUserInvalidBlockFormat},
-		{"invalid block number", "invalid block number: expected hex", LavaErrorUserInvalidBlockFormat},
-		{"invalid block hash", "invalid block hash: wrong length", LavaErrorUserInvalidBlockFormat},
+		{"geth hex without 0x", "hex string without 0x prefix", RouterErrorUserInvalidBlockFormat},
+		{"invalid block number", "invalid block number: expected hex", RouterErrorUserInvalidBlockFormat},
+		{"invalid block hash", "invalid block hash: wrong length", RouterErrorUserInvalidBlockFormat},
 		// USER_INVALID_ADDRESS
-		{"bad checksum", "bad address checksum: 0xDEADbeef", LavaErrorUserInvalidAddress},
-		{"bare invalid address", "invalid address: too short", LavaErrorUserInvalidAddress},
+		{"bad checksum", "bad address checksum: 0xDEADbeef", RouterErrorUserInvalidAddress},
+		{"bare invalid address", "invalid address: too short", RouterErrorUserInvalidAddress},
 		// USER_INVALID_HEX
-		{"geth odd length", "hex string has odd length", LavaErrorUserInvalidHex},
-		{"bare invalid hex", "invalid hex encoding in parameter", LavaErrorUserInvalidHex},
+		{"geth odd length", "hex string has odd length", RouterErrorUserInvalidHex},
+		{"bare invalid hex", "invalid hex encoding in parameter", RouterErrorUserInvalidHex},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -339,31 +340,31 @@ func TestClassifyError_UserInputMatchers(t *testing.T) {
 func TestClassifyError_ChainExecutionMatchers(t *testing.T) {
 	t.Run("contract size exceeded (EVM Tier-1)", func(t *testing.T) {
 		result := ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, 0, "max code size exceeded")
-		assert.Equal(t, LavaErrorChainContractSizeExceeded, result)
+		assert.Equal(t, RouterErrorChainContractSizeExceeded, result)
 	})
 
 	t.Run("account not found (Cosmos Tier-2)", func(t *testing.T) {
-		result := ClassifyError(nil, ChainFamilyCosmosSDK, TransportJsonRPC, 0, "account not found: lava1abc")
-		assert.Equal(t, LavaErrorChainAccountNotFound, result)
+		result := ClassifyError(nil, ChainFamilyCosmosSDK, TransportJsonRPC, 0, "account not found: cosmos1abc")
+		assert.Equal(t, RouterErrorChainAccountNotFound, result)
 	})
 
 	t.Run("account not found does NOT match on EVM (Cosmos-scoped)", func(t *testing.T) {
 		// Cosmos Tier-2 scoping must not leak into EVM, where "account not
 		// found" would collide with unfunded-address contract calls.
 		result := ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, 0, "account not found")
-		assert.Equal(t, LavaErrorUnknown, result)
+		assert.Equal(t, RouterErrorUnknown, result)
 	})
 
 	t.Run("zkevm out of counters (generic Tier-1, EVM-routed)", func(t *testing.T) {
 		result := ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, 0, "batch: out of counters: arithmetic")
-		assert.Equal(t, LavaErrorChainZkEVMOutOfCounters, result)
+		assert.Equal(t, RouterErrorChainZkEVMOutOfCounters, result)
 	})
 
 	t.Run("bitcoin wallet insufficient funds by code", func(t *testing.T) {
 		// Code 3344 is the stable identity; the Name disambiguates from EVM
 		// CHAIN_INSUFFICIENT_FUNDS (3003) which is a tx submission failure.
 		result := ClassifyError(nil, ChainFamilyBitcoin, TransportJsonRPC, -6, "")
-		assert.Equal(t, LavaErrorChainBitcoinWalletInsufficientFunds, result)
+		assert.Equal(t, RouterErrorChainBitcoinWalletInsufficientFunds, result)
 		assert.Equal(t, uint32(3344), result.Code)
 		assert.Equal(t, "CHAIN_BITCOIN_WALLET_INSUFFICIENT_FUNDS", result.Name)
 	})
@@ -380,7 +381,7 @@ func TestClassifyError_NodeSyncingMatcher(t *testing.T) {
 	for _, msg := range cases {
 		t.Run(msg, func(t *testing.T) {
 			result := ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, 0, msg)
-			assert.Equal(t, LavaErrorNodeSyncing, result)
+			assert.Equal(t, RouterErrorNodeSyncing, result)
 		})
 	}
 }
@@ -390,7 +391,7 @@ func TestClassifyError_NodeSyncingMatcher(t *testing.T) {
 // not a node-level internal error.
 func TestClassifyError_UnexpectedEndOfJSONInputIsConnectionReset(t *testing.T) {
 	result := ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, 0, "unexpected end of JSON input")
-	assert.Equal(t, LavaErrorConnectionReset, result)
+	assert.Equal(t, RouterErrorConnectionReset, result)
 }
 
 // TestClassifyError_ChainMatchers asserts Layer C (chain) matchers classify
@@ -401,16 +402,16 @@ func TestClassifyError_ChainMatchers(t *testing.T) {
 	evmCases := []struct {
 		name     string
 		message  string
-		expected *LavaError
+		expected *RouterError
 	}{
-		{"geth oversized data", "oversized data", LavaErrorChainTxTooLarge},
-		{"erigon tx size exceeds", "transaction size exceeds 128 kB", LavaErrorChainTxTooLarge},
-		{"tx too large", "tx too large", LavaErrorChainTxTooLarge},
-		{"invalid signature bare", "invalid signature: recovery failed", LavaErrorChainInvalidSignature},
-		{"signature verification failed", "signature verification failed", LavaErrorChainInvalidSignature},
+		{"geth oversized data", "oversized data", RouterErrorChainTxTooLarge},
+		{"erigon tx size exceeds", "transaction size exceeds 128 kB", RouterErrorChainTxTooLarge},
+		{"tx too large", "tx too large", RouterErrorChainTxTooLarge},
+		{"invalid signature bare", "invalid signature: recovery failed", RouterErrorChainInvalidSignature},
+		{"signature verification failed", "signature verification failed", RouterErrorChainInvalidSignature},
 		// Layer C state
-		{"transaction not found", "transaction not found: 0xabcd", LavaErrorChainTxNotFound},
-		{"receipt not found", "receipt not found for hash 0xabcd", LavaErrorChainReceiptNotFound},
+		{"transaction not found", "transaction not found: 0xabcd", RouterErrorChainTxNotFound},
+		{"receipt not found", "receipt not found for hash 0xabcd", RouterErrorChainReceiptNotFound},
 	}
 	for _, tt := range evmCases {
 		t.Run("EVM/"+tt.name, func(t *testing.T) {
@@ -423,11 +424,11 @@ func TestClassifyError_ChainMatchers(t *testing.T) {
 	cosmosCases := []struct {
 		name     string
 		message  string
-		expected *LavaError
+		expected *RouterError
 	}{
-		{"account sequence mismatch", "account sequence mismatch, expected 7, got 5", LavaErrorChainInvalidSequence},
-		{"insufficient fees (plural)", "insufficient fees; got: 100ulava required: 200ulava", LavaErrorChainInsufficientFee},
-		{"insufficient fee (singular)", "insufficient fee for tx", LavaErrorChainInsufficientFee},
+		{"account sequence mismatch", "account sequence mismatch, expected 7, got 5", RouterErrorChainInvalidSequence},
+		{"insufficient fees (plural)", "insufficient fees; got: 100uatom required: 200uatom", RouterErrorChainInsufficientFee},
+		{"insufficient fee (singular)", "insufficient fee for tx", RouterErrorChainInsufficientFee},
 	}
 	for _, tt := range cosmosCases {
 		t.Run("Cosmos/"+tt.name, func(t *testing.T) {
@@ -440,11 +441,11 @@ func TestClassifyError_ChainMatchers(t *testing.T) {
 	btcCases := []struct {
 		name     string
 		message  string
-		expected *LavaError
+		expected *RouterError
 	}{
-		{"already spent", "utxo already spent", LavaErrorChainDoubleSpend},
-		{"double spend", "double spend detected", LavaErrorChainDoubleSpend},
-		{"txn-mempool-conflict", "txn-mempool-conflict: input already spent in mempool", LavaErrorChainDoubleSpend},
+		{"already spent", "utxo already spent", RouterErrorChainDoubleSpend},
+		{"double spend", "double spend detected", RouterErrorChainDoubleSpend},
+		{"txn-mempool-conflict", "txn-mempool-conflict: input already spent in mempool", RouterErrorChainDoubleSpend},
 	}
 	for _, tt := range btcCases {
 		t.Run("Bitcoin/"+tt.name, func(t *testing.T) {
@@ -456,7 +457,7 @@ func TestClassifyError_ChainMatchers(t *testing.T) {
 	// Solana Tier-2 — blockhash expiry
 	t.Run("Solana/blockhash not found", func(t *testing.T) {
 		result := ClassifyError(nil, ChainFamilySolana, TransportJsonRPC, 0, "Blockhash not found")
-		assert.Equal(t, LavaErrorChainSolanaBlockhashNotFound, result)
+		assert.Equal(t, RouterErrorChainSolanaBlockhashNotFound, result)
 	})
 
 	// Cross-family precedence: Solana's own "invalid signature" code (3306) must
@@ -464,7 +465,7 @@ func TestClassifyError_ChainMatchers(t *testing.T) {
 	// "invalid signature" matcher.
 	t.Run("Solana signature code wins over generic message", func(t *testing.T) {
 		result := ClassifyError(nil, ChainFamilySolana, TransportJsonRPC, -32003, "signature verification failed")
-		assert.Equal(t, LavaErrorChainSolanaSignatureVerifyFailed, result,
+		assert.Equal(t, RouterErrorChainSolanaSignatureVerifyFailed, result,
 			"Tier-2 Solana mapping must win over Tier-1 generic 'invalid signature'")
 	})
 }
@@ -514,13 +515,13 @@ func TestClassifyError_LayerDCodesHaveMatchers(t *testing.T) {
 func TestLayerDErrors_AreNonRetryable(t *testing.T) {
 	// JSON-RPC parse error code → USER_PARSE_ERROR → non-retryable
 	le := ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, -32700, "parse error")
-	assert.Equal(t, LavaErrorUserParseError, le)
+	assert.Equal(t, RouterErrorUserParseError, le)
 	assert.False(t, le.Retryable)
 	assert.False(t, le.SubCategory.IsUnsupportedMethod())
 
 	// JSON-RPC invalid params → USER_INVALID_PARAMS → non-retryable
 	le = ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, -32602, "invalid params")
-	assert.Equal(t, LavaErrorUserInvalidParams, le)
+	assert.Equal(t, RouterErrorUserInvalidParams, le)
 	assert.False(t, le.Retryable)
 	assert.False(t, le.SubCategory.IsUnsupportedMethod())
 }
@@ -638,6 +639,13 @@ func TestIsNonRetryableNodeErrorWithContext_JSONRPCBodyCode(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestChainFamily_GetByChainID(t *testing.T) {
+	// The child chains below take their family from their imports, which the router learns when it
+	// loads the catalog.
+	RegisterChainFamilies(specsImporting(map[string][]string{
+		"ARBITRUM": {"ETH1"}, "SOLANAT": {"SOLANA"}, "BTCT": {"BTC"}, "NEART": {"NEAR"},
+		"COSMOSSDK": {"IBC", "TENDERMINT"}, "COSMOSSDK50": {"COSMOSSDK"},
+		"COSMOSHUB": {"COSMOSSDK50", "COSMOSWASM"}, "EVMOS": {"COSMOSSDK50", "ETHERMINT", "ETH1"},
+	}))
 	tests := []struct {
 		chainID  string
 		expected ChainFamily
@@ -713,6 +721,33 @@ func TestMatcher_HTTPStatusContains(t *testing.T) {
 	assert.False(t, m500.Matches(0, "error code 5001"), "should not match 500 with trailing digit")
 	assert.False(t, m500.Matches(0, "tx 1500 confirmed"), "should not match 500 with leading digit")
 	assert.False(t, m500.Matches(0, "slot 15003 was skipped"), "should not match 500 embedded in 15003")
+
+	// MAG-5324: a number in the node's own text is not a status, whatever bounds it.
+	assert.False(t, m500.Matches(0, "spendable balance 100uatom is smaller than 500uatom: insufficient funds"), "a letter after it")
+	assert.False(t, m500.Matches(0, "invalid address 0x500"), "a letter before it")
+	assert.False(t, m500.Matches(0, "tx 500 failed"), "a word around it")
+	assert.False(t, m500.Matches(0, "500uatom is not enough"), "a letter after it, at the start")
+	assert.False(t, m.Matches(0, "port transfer, channel-429: channel not found"), "a hyphen before it")
+	assert.False(t, m.Matches(0, "failed to load state at height 429"), "at the end of the text")
+	assert.False(t, m.Matches(0, "upstream answered HTTP 429"), "HTTP inside the node's text")
+	assert.False(t, HTTPStatusContains(502).Matches(0, "osmo1qq502pkxyz"), "inside a bech32 address")
+
+	// Where the router writes a status.
+	assert.True(t, m.Matches(0, "HTTP 429: Too Many Requests"), "the JSON-RPC sender's prefix")
+	assert.True(t, m.Matches(0, "HTTP 429 Too Many Requests"), "routersession.HTTPStatusError")
+	assert.True(t, m.Matches(0, "HTTP 429"), "the REST fallback message")
+	assert.True(t, m.Matches(0, "429 Too Many Requests: {\"error\":\"slow down\"}"), "rpcclient.HTTPError's status line")
+	assert.True(t, m.Matches(0, "Disallowed status code error (429): websocket: bad handshake"), "StatusCodeError429")
+	// A status inside the text is not read, not even in parentheses: a node can write "(HTTP 500)" too.
+	assert.False(t, m.Matches(0, "websocket: bad handshake (HTTP status 429)"), "in parentheses, inside the text")
+	assert.False(t, m500.Matches(0, "upstream returned a node error (HTTP 500)"), "in parentheses, at the end")
+	assert.False(t, m500.Matches(0, "failed to execute message; message index: 0: dependency check failed (HTTP 500)"), "in parentheses, in a node's log")
+	assert.True(t, m500.Matches(0, "unexpected HTTP status code received from server: 500 (Internal Server Error)"), "grpc-go's gateway status")
+	assert.True(t, m500.Matches(0, `{"error_message":"unexpected HTTP status code received from server: 500 (Internal Server Error)","error_code":2}`),
+		"grpc-go's gateway status in the router's record of a gRPC node error")
+	assert.False(t, m500.Matches(0, `{"error_message":"spendable balance 100uatom is smaller than 500uatom","error_code":2}`),
+		"a node's own text in the router's record of a gRPC node error")
+	assert.False(t, m.Matches(0, "HTTP 4290: x"), "a longer number")
 }
 
 func TestMatcher_GRPCCodeEquals(t *testing.T) {
@@ -732,23 +767,23 @@ func (e *timeoutNetError) Timeout() bool   { return true }
 func (e *timeoutNetError) Temporary() bool { return true }
 
 func TestClassifyError_ConnectionErrorTakesPrecedence(t *testing.T) {
-	result := ClassifyError(LavaErrorConnectionTimeout, ChainFamilyEVM, TransportJsonRPC, -32601, "method not found")
-	assert.Equal(t, LavaErrorConnectionTimeout, result, "connection error should take precedence over message match")
+	result := ClassifyError(RouterErrorConnectionTimeout, ChainFamilyEVM, TransportJsonRPC, -32601, "method not found")
+	assert.Equal(t, RouterErrorConnectionTimeout, result, "connection error should take precedence over message match")
 }
 
 func TestClassifyError_ConnectionErrorNeverUnknown(t *testing.T) {
-	// A non-nil connectionError must NEVER produce LavaErrorUnknown, regardless
+	// A non-nil connectionError must NEVER produce RouterErrorUnknown, regardless
 	// of what the message/code matchers would return for the same input.
-	connectionErrors := []*LavaError{
-		LavaErrorConnectionTimeout,
-		LavaErrorConnectionRefused,
-		LavaErrorContextDeadline,
-		LavaErrorContextCanceled,
+	connectionErrors := []*RouterError{
+		RouterErrorConnectionTimeout,
+		RouterErrorConnectionRefused,
+		RouterErrorContextDeadline,
+		RouterErrorContextCanceled,
 	}
 	for _, connErr := range connectionErrors {
 		result := ClassifyError(connErr, ChainFamilyEVM, TransportJsonRPC, 0, "some unrecognized error message")
-		assert.NotEqual(t, LavaErrorUnknown, result,
-			"ClassifyError with connectionError=%s must not return LavaErrorUnknown", connErr.Name)
+		assert.NotEqual(t, RouterErrorUnknown, result,
+			"ClassifyError with connectionError=%s must not return RouterErrorUnknown", connErr.Name)
 		assert.Equal(t, connErr, result,
 			"ClassifyError must return the connectionError unchanged")
 	}
@@ -756,7 +791,7 @@ func TestClassifyError_ConnectionErrorNeverUnknown(t *testing.T) {
 
 func TestDetectConnectionError_NeverProducesUnknown(t *testing.T) {
 	// For any error that DetectConnectionError recognises, the full classification
-	// pipeline must not produce LavaErrorUnknown.
+	// pipeline must not produce RouterErrorUnknown.
 	testCases := []struct {
 		name string
 		err  error
@@ -766,7 +801,7 @@ func TestDetectConnectionError_NeverProducesUnknown(t *testing.T) {
 		{"string: context deadline exceeded", fmt.Errorf("http request failed: context deadline exceeded: Context deadline exceeded")},
 		{"string: context canceled", fmt.Errorf("operation failed: context canceled")},
 		{"net.Error timeout", &timeoutNetError{}},
-		{"http2 GOAWAY PROTOCOL_ERROR", fmt.Errorf(`http request failed: Post "https://base.lava.build:443/": http2: server sent GOAWAY and closed the connection; LastStreamID=1857, ErrCode=PROTOCOL_ERROR, debug=""`)},
+		{"http2 GOAWAY PROTOCOL_ERROR", fmt.Errorf(`http request failed: Post "https://base.example.com:443/": http2: server sent GOAWAY and closed the connection; LastStreamID=1857, ErrCode=PROTOCOL_ERROR, debug=""`)},
 		{"http2 GOAWAY INTERNAL_ERROR", fmt.Errorf(`http2: server sent GOAWAY and closed the connection; ErrCode=INTERNAL_ERROR, debug=""`)},
 		{"http2 RST_STREAM INTERNAL_ERROR", fmt.Errorf(`failed reading response: stream error: stream ID 77; INTERNAL_ERROR; received from peer`)},
 		{"503 envoy connection refused", fmt.Errorf(`503 Service Unavailable: {"error":{"code":503,"message":"upstream connect error or disconnect/reset before headers. retried and the latest reset reason: remote connection failure, transport failure reason: delayed connect error: Connection refused","status":"UNAVAILABLE"}}`)},
@@ -776,68 +811,115 @@ func TestDetectConnectionError_NeverProducesUnknown(t *testing.T) {
 			connErr := DetectConnectionError(tc.err)
 			require.NotNil(t, connErr, "DetectConnectionError should recognise this error")
 			result := ClassifyError(connErr, ChainFamilyEVM, TransportJsonRPC, 0, tc.err.Error())
-			assert.NotEqual(t, LavaErrorUnknown, result,
+			assert.NotEqual(t, RouterErrorUnknown, result,
 				"classification pipeline must not produce UNKNOWN_ERROR for a recognised connection error")
 		})
 	}
 }
 
-func TestDetectConnectionError_GOAWAYEnhanceYourCalmNotCaught(t *testing.T) {
-	// ENHANCE_YOUR_CALM GOAWAY is a rate-limit signal — DetectConnectionError must NOT catch it
-	// so that transport-specific matchers can classify it as LavaErrorNodeRateLimited.
-	err := fmt.Errorf(`http2: server sent GOAWAY and closed the connection; ErrCode=ENHANCE_YOUR_CALM, debug=""`)
-	connErr := DetectConnectionError(err)
-	assert.Nil(t, connErr, "ENHANCE_YOUR_CALM GOAWAY should not be caught by DetectConnectionError")
+// Go's HTTP/2 stack telling us to slow down, a GOAWAY or a RST_STREAM with ENHANCE_YOUR_CALM, is a
+// rate limit: held off and not scored, as gRPC reads it (MAG-5487). On a stream the server received,
+// a reset or a GOAWAY that closed the connection with the stream in flight, it keeps a reset's
+// MayHaveReachedNode, so a write cut off this way may have run. Go writes "Transport received GOAWAY
+// from server" for a stream the server never received: that write did not run. A node's reply that
+// quotes any of them is no such signal, and keeps the reading it had before (main): the reply
+// proves the connection worked.
+func TestDetectConnectionError_EnhanceYourCalmIsARateLimit(t *testing.T) {
+	for _, tc := range []struct {
+		message        string
+		want           *RouterError
+		mayHaveReached bool
+		inReply        *RouterError
+	}{
+		{`http2: server sent GOAWAY and closed the connection; LastStreamID=7, ErrCode=ENHANCE_YOUR_CALM, debug=""`, RouterErrorNodeHTTP2RateLimited, true, nil},
+		{`Post "https://base.example.com/": stream error: stream ID 3; ENHANCE_YOUR_CALM; received from peer`, RouterErrorNodeHTTP2RateLimited, true, RouterErrorConnectionReset},
+		{`Post "https://base.example.com/": http2: Transport received GOAWAY from server ErrCode:ENHANCE_YOUR_CALM`, RouterErrorNodeRateLimited, false, nil},
+	} {
+		connErr := DetectConnectionError(errors.New(tc.message))
+		assert.Same(t, tc.want, connErr, tc.message)
+		assert.True(t, connErr.IsRateLimited(), "held off, not scored: %s", tc.message)
+		assert.Equal(t, tc.mayHaveReached, connErr.MayHaveReachedNode, "whether a write cut off this way may have run: %s", tc.message)
+		assert.False(t, connErr.EndpointAtFault(), "not the endpoint's fault: %s", tc.message)
+		assert.Same(t, tc.inReply, DetectConnectionErrorInReplyText(tc.message), "a node's reply that quotes it: %s", tc.message)
+		assert.Same(t, tc.want, ClassifyError(connErr, ChainFamilyEVM, TransportJsonRPC, 0, tc.message), "JSON-RPC: %s", tc.message)
+		assert.Same(t, tc.want, ClassifyError(DetectConnectionError(errors.New(tc.message)), ChainFamilyCosmosSDK, TransportREST, 0, tc.message), "REST: %s", tc.message)
+	}
+	assert.Same(t, RouterErrorConnectionReset, DetectConnectionError(errors.New(`http2: server sent GOAWAY and closed the connection; ErrCode=NO_ERROR, debug=""`)),
+		"any other GOAWAY is still a reset")
+	assert.Same(t, RouterErrorConnectionReset, DetectConnectionErrorInReplyText(`http2: server sent GOAWAY and closed the connection; ErrCode=NO_ERROR, debug=""`),
+		"and so is a reply that quotes one, as before")
+}
+
+// The HTTP/2 rows read net/http's own words only. grpc-go words the same frames its own way, and
+// gRPC reads them as it did (MAG-5865): bare, no connection fault; on a call the router never
+// delivered (GRPCCallUndeliveredError), the client's UNAVAILABLE, PROTOCOL_PROVIDER_UNAVAILABLE,
+// never a rate limit that may have reached the node.
+func TestDetectConnectionError_GRPCWordsForEnhanceYourCalmAreGRPCs(t *testing.T) {
+	for _, message := range []string{
+		`rpc error: code = Unavailable desc = received prior goaway: code: ENHANCE_YOUR_CALM, debug data: "too_many_pings"`,
+		"rpc error: code = ResourceExhausted desc = stream terminated by RST_STREAM with error code: ENHANCE_YOUR_CALM",
+	} {
+		assert.Nil(t, DetectConnectionError(errors.New(message)), message)
+		assert.Same(t, RouterErrorProviderUnavailable, DetectConnectionError(NewGRPCCallUndeliveredError(errors.New(message), "")), "undelivered: %s", message)
+	}
 }
 
 // TestDetectConnectionError_StringFallbackTable exercises every row in
 // stringConnectionFallbacks to lock in precedence order and the carve-outs.
-// Each case lists the input message and the expected LavaError (or nil).
+// Each case lists the input message and the expected RouterError (or nil).
 func TestDetectConnectionError_StringFallbackTable(t *testing.T) {
 	tests := []struct {
 		name     string
 		message  string
-		expected *LavaError
+		expected *RouterError
 	}{
 		// Layer 2 row 1: local context deadline (wrapped without %w)
-		{"local context deadline", "operation failed: context deadline exceeded", LavaErrorContextDeadline},
+		{"local context deadline", "operation failed: context deadline exceeded", RouterErrorContextDeadline},
 		// Layer 2 row 1 carve-out: remote gRPC DeadlineExceeded MUST NOT be caught
 		{"remote grpc deadline exceeded", "rpc error: code = DeadlineExceeded desc = context deadline exceeded", nil},
 		// Layer 2 row 2: local context cancel
-		{"local context canceled", "operation failed: context canceled", LavaErrorContextCanceled},
+		{"local context canceled", "operation failed: context canceled", RouterErrorContextCanceled},
 		// Layer 2 row 2 carve-out: remote gRPC Canceled MUST NOT be caught
 		{"remote grpc canceled", "rpc error: code = Canceled desc = context canceled", nil},
 		// Row 3: HTTP/2 GOAWAY → connection reset
-		{"goaway protocol_error", `http2: server sent goaway and closed the connection; errcode=protocol_error`, LavaErrorConnectionReset},
-		// Row 3 carve-out: ENHANCE_YOUR_CALM → falls through (rate-limit, not connection)
-		{"goaway enhance_your_calm", `http2: server sent goaway; errcode=enhance_your_calm`, nil},
+		{"goaway protocol_error", `http2: server sent goaway and closed the connection; errcode=protocol_error`, RouterErrorConnectionReset},
+		// ENHANCE_YOUR_CALM, in net/http's own words for a GOAWAY or a RST_STREAM, is read ahead of
+		// both as a rate limit
+		{"goaway enhance_your_calm", `http2: server sent goaway and closed the connection; laststreamid=1, errcode=enhance_your_calm, debug=""`, RouterErrorNodeHTTP2RateLimited},
+		{"rst_stream enhance_your_calm", "stream error: stream id 3; enhance_your_calm; received from peer", RouterErrorNodeHTTP2RateLimited},
+		{"rst_stream enhance_your_calm, no cause", "stream error: stream id 3; enhance_your_calm", RouterErrorNodeHTTP2RateLimited},
+		// ... and the GOAWAY net/http writes for a stream the server never received, ahead of both
+		{"goaway enhance_your_calm, stream never received", "http2: transport received goaway from server errcode:enhance_your_calm", RouterErrorNodeRateLimited},
+		// grpc-go's words for the same frames are not net/http's: gRPC reads them as it did (MAG-5865)
+		{"grpc-go goaway enhance_your_calm", `rpc error: code = unavailable desc = received prior goaway: code: enhance_your_calm, debug data: "too_many_pings"`, nil},
+		{"grpc-go rst_stream enhance_your_calm", "rpc error: code = resourceexhausted desc = stream terminated by rst_stream with error code: enhance_your_calm", nil},
 		// Row 4: HTTP/2 RST_STREAM
-		{"stream error", "stream error: stream id 77; internal_error; received from peer", LavaErrorConnectionReset},
+		{"stream error", "stream error: stream id 77; internal_error; received from peer", RouterErrorConnectionReset},
 		// Row 5: connection refused (envoy wrap)
-		{"connection refused", "upstream: delayed connect error: connection refused", LavaErrorConnectionRefused},
+		{"connection refused", "upstream: delayed connect error: connection refused", RouterErrorConnectionRefused},
 		// Rows 6–8: network unreachable variants
-		{"network is unreachable", "dial tcp 1.2.3.4:443: connect: network is unreachable", LavaErrorNetworkUnreachable},
-		{"host is unreachable", "dial tcp 1.2.3.4:443: connect: host is unreachable", LavaErrorNetworkUnreachable},
-		{"no route to host", "dial tcp 1.2.3.4:443: connect: no route to host", LavaErrorNetworkUnreachable},
+		{"network is unreachable", "dial tcp 1.2.3.4:443: connect: network is unreachable", RouterErrorNetworkUnreachable},
+		{"host is unreachable", "dial tcp 1.2.3.4:443: connect: host is unreachable", RouterErrorNetworkUnreachable},
+		{"no route to host", "dial tcp 1.2.3.4:443: connect: no route to host", RouterErrorNetworkUnreachable},
 		// Row 9: connection reset (generic)
-		{"connection reset", "read tcp: connection reset by peer", LavaErrorConnectionReset},
+		{"connection reset", "read tcp: connection reset by peer", RouterErrorConnectionReset},
 		// Row 10: envoy connection termination (distinct from refused)
-		{"connection termination", "upstream: connection termination", LavaErrorConnectionReset},
+		{"connection termination", "upstream: connection termination", RouterErrorConnectionReset},
 		// Rows 11–17: DNS, http-served-as-https and EOF, in the resolver's, net/http's and io's
 		// wording and in the node error handler's rewording.
-		{"no such host", `post "https://rpc.example/": dial tcp: lookup rpc.example: no such host`, LavaErrorDNSFailure},
-		{"server misbehaving", "lookup rpc.example on 10.0.0.2:53: server misbehaving", LavaErrorDNSFailure},
-		{"dns resolution failed (rewritten)", "provider side failed sending message, reason: dns resolution failed", LavaErrorDNSFailure},
-		{"http served as https", `post "https://rpc.example/": http: server gave http response to https client`, LavaErrorTLSMismatch},
-		{"http served as https (rewritten)", "provider side failed sending message, reason: misconfigured http endpoint as https", LavaErrorTLSMismatch},
-		{"unexpected eof", "failed reading response: unexpected eof", LavaErrorConnectionClosed},
-		{"eof (rewritten)", "provider side failed sending message, reason: end of input stream reached", LavaErrorConnectionClosed},
+		{"no such host", `post "https://rpc.example/": dial tcp: lookup rpc.example: no such host`, RouterErrorDNSFailure},
+		{"server misbehaving", "lookup rpc.example on 10.0.0.2:53: server misbehaving", RouterErrorDNSFailure},
+		{"dns resolution failed (rewritten)", "provider side failed sending message, reason: dns resolution failed", RouterErrorDNSFailure},
+		{"http served as https", `post "https://rpc.example/": http: server gave http response to https client`, RouterErrorTLSMismatch},
+		{"http served as https (rewritten)", "provider side failed sending message, reason: misconfigured http endpoint as https", RouterErrorTLSMismatch},
+		{"unexpected eof", "failed reading response: unexpected eof", RouterErrorConnectionClosed},
+		{"eof (rewritten)", "provider side failed sending message, reason: end of input stream reached", RouterErrorConnectionClosed},
 		// Negative case: nothing matches
 		{"unrelated error", "some unrelated node error", nil},
 
 		// Precedence: "connection refused" and "connection reset" both present —
 		// the "refused" row comes first in the table, so refused wins.
-		{"refused+reset both present", "connection refused; connection reset", LavaErrorConnectionRefused},
+		{"refused+reset both present", "connection refused; connection reset", RouterErrorConnectionRefused},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -851,51 +933,122 @@ func TestDetectConnectionError_StringFallbackTable(t *testing.T) {
 func TestClassifyError_Tier2BeforeTier1(t *testing.T) {
 	// Solana -32005 should match Tier 2 (NODE_SOLANA_UNHEALTHY) not Tier 1 (NODE_LIMIT_EXCEEDED)
 	result := ClassifyError(nil, ChainFamilySolana, TransportJsonRPC, -32005, "Node is unhealthy")
-	assert.Equal(t, LavaErrorNodeSolanaUnhealthy, result)
+	assert.Equal(t, RouterErrorNodeSolanaUnhealthy, result)
 }
 
 func TestClassifyError_Tier1Fallback(t *testing.T) {
 	// Non-Solana chain with -32601 should match Tier 1 generic
 	result := ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, -32601, "method not found")
-	assert.Equal(t, LavaErrorNodeMethodNotFound, result)
+	assert.Equal(t, RouterErrorNodeMethodNotFound, result)
 }
 
 func TestClassifyError_UnknownFallback(t *testing.T) {
 	result := ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, 0, "some random error")
-	assert.Equal(t, LavaErrorUnknown, result)
+	assert.Equal(t, RouterErrorUnknown, result)
 }
 
 func TestClassifyError_TransportScoping(t *testing.T) {
 	// HTTP 429 in JSON-RPC transport should match (we added HTTP matchers to JSON-RPC)
 	result := ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, 0, "HTTP status 429")
-	assert.Equal(t, LavaErrorNodeRateLimited, result)
+	assert.Equal(t, RouterErrorNodeRateLimited, result)
 
 	// HTTP 429 in REST transport should also match
 	result = ClassifyError(nil, ChainFamilyAptos, TransportREST, 0, "HTTP status 429")
-	assert.Equal(t, LavaErrorNodeRateLimited, result)
+	assert.Equal(t, RouterErrorNodeRateLimited, result)
 
 	// gRPC code 14 (Unavailable) should match in gRPC transport
 	result = ClassifyError(nil, ChainFamilyCosmosSDK, TransportGRPC, 14, "service unavailable")
-	assert.Equal(t, LavaErrorNodeServiceUnavailable, result)
+	assert.Equal(t, RouterErrorNodeServiceUnavailable, result)
 
 	// gRPC code should NOT match in JSON-RPC transport
 	result = ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, 14, "service unavailable")
-	assert.NotEqual(t, LavaErrorNodeServiceUnavailable, result)
+	assert.NotEqual(t, RouterErrorNodeServiceUnavailable, result)
 
 	// MAG-3995: gRPC ABORTED (10) is a node error with its own name. On Sui it is the validators'
 	// answer to a submitted transaction, so it is non-retryable and not the endpoint's fault. It
 	// is not the internal PROTOCOL_PROVIDER_ABORTED code.
 	result = ClassifyError(nil, ChainFamilyCosmosSDK, TransportGRPC, 10, "")
-	assert.Equal(t, LavaErrorNodeAborted, result)
+	assert.Equal(t, RouterErrorNodeAborted, result)
 	assert.Equal(t, CategoryExternal, result.Category, "the node answered; internal would read as unreachable")
 	assert.False(t, result.Retryable, "resubmitting is the client's call; the flag keeps the answer off the endpoint")
 	assert.True(t, result.MayHaveReachedNode, "Sui's already-finalized case can mean the transaction is on chain")
 	assert.False(t, result.EndpointAtFault())
-	assert.NotEqual(t, LavaErrorNodeAborted, ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, 10, ""),
+	assert.NotEqual(t, RouterErrorNodeAborted, ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, 10, ""),
 		"JSON-RPC 10 is not a gRPC status")
 
-	// DATA_LOSS (15) stays unregistered: no node we route to sends it.
-	assert.Equal(t, LavaErrorUnknown, ClassifyError(nil, ChainFamilyCosmosSDK, TransportGRPC, 15, ""))
+	// MAG-3564: the rulebook's other provider faults, 13, 15, and 1 and 4 sent by the node, count
+	// against the endpoint as 14 does.
+	for code, want := range map[int]*RouterError{
+		13: RouterErrorNodeInternalError,
+		15: RouterErrorNodeInternalError,
+		4:  RouterErrorNodeGatewayTimeout,
+		1:  RouterErrorNodeServerError,
+	} {
+		result = ClassifyError(nil, ChainFamilyCosmosSDK, TransportGRPC, code, "node said so")
+		assert.Equal(t, want, result, "gRPC %d", code)
+		assert.True(t, result.EndpointAtFault(), "gRPC %d must count toward --bench-after", code)
+		assert.NotEqual(t, want, ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, code, "node said so"),
+			"JSON-RPC %d is not a gRPC status", code)
+	}
+}
+
+// MAG-3564: grpc-go makes up INTERNAL for a gateway's plain HTTP 400. No node answered it, so the
+// INTERNAL row must not blame the node for it (rulebook decision D12 reads it by the HTTP status).
+func TestClassifyError_GRPCGatewayStatusIsNotTheNodes(t *testing.T) {
+	gateway400 := `unexpected HTTP status code received from server: 400 (Bad Request); transport: received unexpected content-type "text/html"`
+	result := ClassifyError(nil, ChainFamilyCosmosSDK, TransportGRPC, 13, gateway400)
+	assert.Equal(t, RouterErrorUnknown, result)
+	assert.False(t, result.EndpointAtFault())
+
+	assert.True(t, GRPCNodeCodeEquals(13).Matches(13, "stream terminated by RST_STREAM with error code: INTERNAL_ERROR"),
+		"a node that resets the stream did answer")
+	assert.False(t, GRPCNodeCodeEquals(13).Matches(13, "Unexpected HTTP Status Code Received From Server: 400 (Bad Request)"),
+		"the gateway text is matched case-insensitively")
+	assert.False(t, GRPCNodeCodeEquals(13).Matches(14, "internal"), "a different code is not 13")
+}
+
+// MAG-3564: INTERNAL is also a gRPC server's answer to a request message it cannot decode. That
+// answer is about the request's bytes, which every provider refuses the same way: the caller's,
+// not retried and not counted. Any other INTERNAL stays the node's.
+func TestClassifyError_GRPCRequestTheNodeCannotDecodeIsTheCallers(t *testing.T) {
+	for _, message := range []string{
+		"grpc: error unmarshalling request: unexpected EOF",                                            // grpc-go up to v1.82
+		"grpc: failed to unmarshal the received message: proto: cannot parse invalid wire-format data", // grpc-go from v1.82
+		"GRPC: Failed To Unmarshal The Received Message: string field contains invalid UTF-8",          // matched case-insensitively
+		"failed to decode Protobuf message: buffer underflow",                                          // tonic, a Sui fullnode
+		"failed to decode Protobuf message: invalid wire type value: 7",                                // tonic, a Sui fullnode
+	} {
+		result := ClassifyError(nil, ChainFamilyCosmosSDK, TransportGRPC, 13, message)
+		assert.Equal(t, RouterErrorUserInvalidRequest, result, message)
+		assert.False(t, result.EndpointAtFault(), "%q must not count toward --bench-after", message)
+		assert.False(t, result.Retryable, "%q: every provider refuses the same bytes", message)
+	}
+
+	assert.Equal(t, RouterErrorNodeInternalError, ClassifyError(nil, ChainFamilyCosmosSDK, TransportGRPC, 13, "failed to load the latest block"),
+		"any other INTERNAL is still the node's")
+	assert.NotEqual(t, RouterErrorUserInvalidRequest, ClassifyError(nil, ChainFamilyCosmosSDK, TransportGRPC, 14, "grpc: failed to unmarshal the received message"),
+		"only an INTERNAL carries the decode text")
+}
+
+// MAG-3564: the provider-fault rows are the last gRPC rows, so every text row that decided one of
+// these statuses before still decides it. Only a reply that ended UNKNOWN_ERROR changes.
+func TestClassifyError_GRPCProviderFaultRowsComeAfterTheTextRows(t *testing.T) {
+	for _, tc := range []struct {
+		code    int
+		message string
+		want    *RouterError
+	}{
+		{13, "rate limit exceeded", RouterErrorNodeRateLimited},
+		{4, "too many requests", RouterErrorNodeRateLimited},
+		{13, "method not implemented", RouterErrorNodeUnimplemented},
+		{15, "service not found", RouterErrorNodeUnimplemented},
+		// A status the router wrote (MAG-5324); one inside the node's own text decides nothing.
+		{13, "HTTP 401: upstream answered", RouterErrorNodeUnauthorized},
+		{1, "HTTP 500: upstream answered", RouterErrorNodeInternalError},
+	} {
+		assert.Equal(t, tc.want, ClassifyError(nil, ChainFamilyUnknown, TransportGRPC, tc.code, tc.message),
+			"gRPC %d %q", tc.code, tc.message)
+	}
 }
 
 func TestClassifyError_ChainSpecificMappings(t *testing.T) {
@@ -904,44 +1057,64 @@ func TestClassifyError_ChainSpecificMappings(t *testing.T) {
 		family   ChainFamily
 		code     int
 		message  string
-		expected *LavaError
+		expected *RouterError
 	}{
 		// Solana Tier 2 — source: agave rpc-client-api/src/custom_error.rs
-		{"Solana -32009", ChainFamilySolana, -32009, "", LavaErrorChainSolanaMissingLongTerm},
-		{"Solana -32007", ChainFamilySolana, -32007, "", LavaErrorChainSolanaLedgerJump},
-		{"Solana -32005", ChainFamilySolana, -32005, "", LavaErrorNodeSolanaUnhealthy},
-		{"Solana -32004", ChainFamilySolana, -32004, "", LavaErrorChainBlockNotFound},
-		{"Solana -32001", ChainFamilySolana, -32001, "", LavaErrorChainStatePruned},
+		{"Solana -32009", ChainFamilySolana, -32009, "", RouterErrorChainSolanaMissingLongTerm},
+		{"Solana -32007", ChainFamilySolana, -32007, "", RouterErrorChainSolanaLedgerJump},
+		{"Solana -32005", ChainFamilySolana, -32005, "", RouterErrorNodeSolanaUnhealthy},
+		{"Solana -32004", ChainFamilySolana, -32004, "", RouterErrorChainBlockNotFound},
+		{"Solana -32001", ChainFamilySolana, -32001, "", RouterErrorChainStatePruned},
 		// Bitcoin Tier 2 — source: Bitcoin Core src/rpc/protocol.h
-		{"Bitcoin warmup -28", ChainFamilyBitcoin, -28, "", LavaErrorNodeBitcoinWarmup},
-		{"Bitcoin initial download -10", ChainFamilyBitcoin, -10, "", LavaErrorNodeBitcoinInitialDownload},
-		{"Bitcoin not connected -9", ChainFamilyBitcoin, -9, "", LavaErrorNodeBitcoinNotConnected},
-		{"Bitcoin verify error -25", ChainFamilyBitcoin, -25, "", LavaErrorChainBitcoinVerifyError},
-		{"Bitcoin verify rejected -26", ChainFamilyBitcoin, -26, "", LavaErrorChainBitcoinVerifyRejected},
-		{"Bitcoin already in chain -27", ChainFamilyBitcoin, -27, "", LavaErrorChainBitcoinAlreadyInChain},
-		{"Bitcoin wallet insufficient funds -6", ChainFamilyBitcoin, -6, "", LavaErrorChainBitcoinWalletInsufficientFunds},
+		{"Bitcoin warmup -28", ChainFamilyBitcoin, -28, "", RouterErrorNodeBitcoinWarmup},
+		{"Bitcoin initial download -10", ChainFamilyBitcoin, -10, "", RouterErrorNodeBitcoinInitialDownload},
+		{"Bitcoin not connected -9", ChainFamilyBitcoin, -9, "", RouterErrorNodeBitcoinNotConnected},
+		{"Bitcoin verify error -25", ChainFamilyBitcoin, -25, "", RouterErrorChainBitcoinVerifyError},
+		{"Bitcoin verify rejected -26", ChainFamilyBitcoin, -26, "", RouterErrorChainBitcoinVerifyRejected},
+		{"Bitcoin already in chain -27", ChainFamilyBitcoin, -27, "", RouterErrorChainBitcoinAlreadyInChain},
+		{"Bitcoin wallet insufficient funds -6", ChainFamilyBitcoin, -6, "", RouterErrorChainBitcoinWalletInsufficientFunds},
+		// Bitcoin -8 and -5 (MAG-4448), with bitcoind's own messages (src/rpc/blockchain.cpp,
+		// rawtransaction.cpp, mempool.cpp). A height above this node's tip is the behind row.
+		{"Bitcoin -8 getblockhash past this node's tip", ChainFamilyBitcoin, -8, "Block height out of range", RouterErrorChainBlockNotFound},
+		{"Bitcoin -8 hash_or_height past this node's tip", ChainFamilyBitcoin, -8, "Target block height 900000 after current tip 870000", RouterErrorChainBlockNotFound},
+		{"Bitcoin -8 a parameter", ChainFamilyBitcoin, -8, "Invalid parameter, vout cannot be negative", RouterErrorChainBitcoinInvalidParameter},
+		{"Bitcoin -8 an index this node lacks", ChainFamilyBitcoin, -8, "Querying specific block heights requires coinstatsindex", RouterErrorChainBitcoinInvalidParameter},
+		{"Bitcoin -8 with no message", ChainFamilyBitcoin, -8, "", RouterErrorChainBitcoinInvalidParameter},
+		{"Bitcoin -8 block not found (Zebra)", ChainFamilyBitcoin, -8, "Block not found", RouterErrorChainBlockNotFound},
+		{"Bitcoin -5 no txindex", ChainFamilyBitcoin, -5, "No such mempool transaction. Use -txindex or provide a block hash to enable blockchain transaction queries. Use gettransaction for wallet transactions.", RouterErrorNodeDataNotHeld},
+		{"Bitcoin -5 txindex still building", ChainFamilyBitcoin, -5, "No such mempool transaction. Blockchain transactions are still in the process of being indexed. Use gettransaction for wallet transactions.", RouterErrorNodeDataNotHeld},
+		{"Bitcoin -5 block not found", ChainFamilyBitcoin, -5, "Block not found", RouterErrorChainBlockNotFound},
+		{"Bitcoin -5 block hash not found", ChainFamilyBitcoin, -5, "Block hash not found", RouterErrorChainBlockNotFound},
+		{"Bitcoin -5 transaction not found", ChainFamilyBitcoin, -5, "No such mempool or blockchain transaction. Use gettransaction for wallet transactions.", RouterErrorChainTxNotFound},
+		{"Bitcoin -5 not in mempool", ChainFamilyBitcoin, -5, "Transaction not in mempool", RouterErrorChainTxNotFound},
+		{"Bitcoin -5 transaction not found (Zebra)", ChainFamilyBitcoin, -5, "Transaction not found in mempool or best chain", RouterErrorChainTxNotFound},
+		{"Bitcoin -5 invalid address stays the caller's", ChainFamilyBitcoin, -5, "Invalid address", RouterErrorUserInvalidAddress},
+		{"Bitcoin -5 a key or descriptor", ChainFamilyBitcoin, -5, "Unknown filtertype", RouterErrorChainBitcoinInvalidAddressOrKey},
+		{"Bitcoin -5 with no message", ChainFamilyBitcoin, -5, "", RouterErrorChainBitcoinInvalidAddressOrKey},
+		// The rows are Bitcoin's: on another family -8 and -5 stay unread.
+		{"EVM -8 is not a Bitcoin row", ChainFamilyEVM, -8, "Block height out of range", RouterErrorUnknown},
 		// Starknet Tier 2
-		{"Starknet failed to receive tx", ChainFamilyStarknet, 1, "", LavaErrorChainStarknetFailedToReceiveTx},
-		{"Starknet contract not found", ChainFamilyStarknet, 20, "", LavaErrorChainStarknetContractNotFound},
-		{"Starknet block not found", ChainFamilyStarknet, 24, "", LavaErrorChainStarknetBlockNotFound},
-		{"Starknet class not found", ChainFamilyStarknet, 28, "", LavaErrorChainStarknetClassNotFound},
-		{"Starknet tx hash not found", ChainFamilyStarknet, 29, "", LavaErrorChainStarknetTxHashNotFound},
-		{"Starknet contract error", ChainFamilyStarknet, 40, "", LavaErrorChainStarknetContractError},
-		{"Starknet tx exec error", ChainFamilyStarknet, 41, "", LavaErrorChainStarknetTxExecError},
-		{"Starknet class declared", ChainFamilyStarknet, 51, "", LavaErrorChainStarknetClassAlreadyDeclared},
-		{"Starknet invalid nonce", ChainFamilyStarknet, 52, "", LavaErrorChainStarknetInvalidNonce},
-		{"Starknet insufficient fee", ChainFamilyStarknet, 53, "", LavaErrorChainStarknetInsufficientFee},
-		{"Starknet insufficient balance", ChainFamilyStarknet, 54, "", LavaErrorChainStarknetInsufficientBalance},
-		{"Starknet validation failure", ChainFamilyStarknet, 55, "", LavaErrorChainStarknetValidationFailure},
-		{"Starknet compilation", ChainFamilyStarknet, 56, "", LavaErrorChainStarknetCompilationFailed},
-		{"Starknet duplicate tx", ChainFamilyStarknet, 59, "", LavaErrorChainStarknetDuplicateTx},
-		{"Starknet tx version unsupported", ChainFamilyStarknet, 61, "", LavaErrorChainStarknetTxVersionUnsupported},
-		{"Starknet unexpected error", ChainFamilyStarknet, 63, "", LavaErrorChainStarknetUnexpectedError},
+		{"Starknet failed to receive tx", ChainFamilyStarknet, 1, "", RouterErrorChainStarknetFailedToReceiveTx},
+		{"Starknet contract not found", ChainFamilyStarknet, 20, "", RouterErrorChainStarknetContractNotFound},
+		{"Starknet block not found", ChainFamilyStarknet, 24, "", RouterErrorChainStarknetBlockNotFound},
+		{"Starknet class not found", ChainFamilyStarknet, 28, "", RouterErrorChainStarknetClassNotFound},
+		{"Starknet tx hash not found", ChainFamilyStarknet, 29, "", RouterErrorChainStarknetTxHashNotFound},
+		{"Starknet contract error", ChainFamilyStarknet, 40, "", RouterErrorChainStarknetContractError},
+		{"Starknet tx exec error", ChainFamilyStarknet, 41, "", RouterErrorChainStarknetTxExecError},
+		{"Starknet class declared", ChainFamilyStarknet, 51, "", RouterErrorChainStarknetClassAlreadyDeclared},
+		{"Starknet invalid nonce", ChainFamilyStarknet, 52, "", RouterErrorChainStarknetInvalidNonce},
+		{"Starknet insufficient fee", ChainFamilyStarknet, 53, "", RouterErrorChainStarknetInsufficientFee},
+		{"Starknet insufficient balance", ChainFamilyStarknet, 54, "", RouterErrorChainStarknetInsufficientBalance},
+		{"Starknet validation failure", ChainFamilyStarknet, 55, "", RouterErrorChainStarknetValidationFailure},
+		{"Starknet compilation", ChainFamilyStarknet, 56, "", RouterErrorChainStarknetCompilationFailed},
+		{"Starknet duplicate tx", ChainFamilyStarknet, 59, "", RouterErrorChainStarknetDuplicateTx},
+		{"Starknet tx version unsupported", ChainFamilyStarknet, 61, "", RouterErrorChainStarknetTxVersionUnsupported},
+		{"Starknet unexpected error", ChainFamilyStarknet, 63, "", RouterErrorChainStarknetUnexpectedError},
 		// NEAR Tier 2 (message-based)
-		{"NEAR unknown block", ChainFamilyNEAR, 0, "UNKNOWN_BLOCK", LavaErrorChainNEARUnknownBlock},
-		{"NEAR unknown chunk", ChainFamilyNEAR, 0, "UNKNOWN_CHUNK", LavaErrorChainNEARUnknownChunk},
-		{"NEAR invalid shard", ChainFamilyNEAR, 0, "INVALID_SHARD_ID", LavaErrorChainNEARInvalidShardID},
-		{"NEAR not synced", ChainFamilyNEAR, 0, "NOT_SYNCED_YET", LavaErrorChainNEARNotSyncedYet},
+		{"NEAR unknown block", ChainFamilyNEAR, 0, "UNKNOWN_BLOCK", RouterErrorChainNEARUnknownBlock},
+		{"NEAR unknown chunk", ChainFamilyNEAR, 0, "UNKNOWN_CHUNK", RouterErrorChainNEARUnknownChunk},
+		{"NEAR invalid shard", ChainFamilyNEAR, 0, "INVALID_SHARD_ID", RouterErrorChainNEARInvalidShardID},
+		{"NEAR not synced", ChainFamilyNEAR, 0, "NOT_SYNCED_YET", RouterErrorChainNEARNotSyncedYet},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -956,37 +1129,90 @@ func TestClassifyError_GenericJsonRPCMappings(t *testing.T) {
 		name     string
 		code     int
 		message  string
-		expected *LavaError
+		expected *RouterError
 	}{
 		// JSON-RPC error codes
-		{"method not found code", -32601, "", LavaErrorNodeMethodNotFound},
-		{"parse error code", -32700, "", LavaErrorUserParseError},
-		{"invalid request code", -32600, "", LavaErrorUserInvalidRequest},
-		{"invalid request with message", -32600, "Invalid request", LavaErrorUserInvalidRequest},
-		{"alchemy unsupported method", -32600, "Unsupported method: bb_getaddress on BITCOIN_TESTNET4", LavaErrorNodeMethodNotSupported},
-		{"invalid params code", -32602, "", LavaErrorUserInvalidParams},
-		{"internal error code", -32603, "", LavaErrorNodeInternalError},
-		{"server error code", -32000, "some error", LavaErrorNodeServerError},
-		{"limit exceeded code", -32005, "query limit", LavaErrorNodeLimitExceeded},
+		{"method not found code", -32601, "", RouterErrorNodeMethodNotFound},
+		{"parse error code", -32700, "", RouterErrorUserParseError},
+		{"invalid request code", -32600, "", RouterErrorUserInvalidRequest},
+		{"invalid request with message", -32600, "Invalid request", RouterErrorUserInvalidRequest},
+		{"alchemy unsupported method", -32600, "Unsupported method: bb_getaddress on BITCOIN_TESTNET4", RouterErrorNodeMethodNotSupported},
+		{"invalid params code", -32602, "", RouterErrorUserInvalidParams},
+		{"internal error code", -32603, "", RouterErrorNodeInternalError},
+		{"server error code", -32000, "some error", RouterErrorNodeServerError},
+		{"limit exceeded code", -32005, "query limit", RouterErrorNodeLimitExceeded},
 
 		// Message-based matchers
-		{"nonce too low", 0, "nonce too low", LavaErrorChainNonceTooLow},
-		{"nonce too high", 0, "nonce too high", LavaErrorChainNonceTooHigh},
-		{"insufficient funds", 0, "insufficient funds for gas", LavaErrorChainInsufficientFunds},
-		{"execution reverted", 0, "execution reverted", LavaErrorChainExecutionReverted},
-		{"already known", 0, "already known", LavaErrorChainTxAlreadyKnown},
-		{"out of gas", 0, "out of gas", LavaErrorChainOutOfGas},
-		{"rate limit message", 0, "rate limit exceeded", LavaErrorNodeRateLimited},
-		{"missing trie node", 0, "missing trie node abcdef", LavaErrorChainStatePruned},
-		{"block not found", 0, "block not found", LavaErrorChainBlockNotFound},
-		{"underpriced", 0, "transaction underpriced", LavaErrorChainTxUnderpriced},
-		{"replacement underpriced", 0, "replacement transaction underpriced", LavaErrorChainTxReplacementUnderpriced},
+		{"nonce too low", 0, "nonce too low", RouterErrorChainNonceTooLow},
+		{"nonce too high", 0, "nonce too high", RouterErrorChainNonceTooHigh},
+		{"insufficient funds", 0, "insufficient funds for gas", RouterErrorChainInsufficientFunds},
+		{"execution reverted", 0, "execution reverted", RouterErrorChainExecutionReverted},
+		{"already known", 0, "already known", RouterErrorChainTxAlreadyKnown},
+		{"out of gas", 0, "out of gas", RouterErrorChainOutOfGas},
+		{"rate limit message", 0, "rate limit exceeded", RouterErrorNodeRateLimited},
+		{"missing trie node", 0, "missing trie node abcdef", RouterErrorChainStatePruned},
+		{"block not found", 0, "block not found", RouterErrorChainBlockNotFound},
+		{"underpriced", 0, "transaction underpriced", RouterErrorChainTxUnderpriced},
+		{"replacement underpriced", 0, "replacement transaction underpriced", RouterErrorChainTxReplacementUnderpriced},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			result := ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, tt.code, tt.message)
 			assert.Equal(t, tt.expected, result, "expected %s but got %s", tt.expected.Name, result.Name)
 		})
+	}
+}
+
+// The generic duplicate rows are the EVM node software's words, read on a chain that serves EVM
+// JSON-RPC (rulebook R-0.2, R-L): one of the EVM or Quai family, whose go-quai keeps geth's
+// ErrAlreadyKnown at -32000, or one of any family whose spec enables eth_sendRawTransaction. Sei's
+// node, on a chain of the Cosmos SDK family, sends geth's -32000 "already known". Read on every chain,
+// any error that said "already known" was a duplicate: a read ended on the first node and the node
+// was never blamed (MAG-5489). On another chain the -32000 is unknown, and a chain's own duplicate
+// row still decides.
+func TestClassifyError_AlreadyKnownRowsAreReadWhereTheChainServesEVMJSONRPC(t *testing.T) {
+	messages := []string{"already known", "AlreadyKnown", "known transaction: 0xabc"}
+	for _, message := range messages {
+		assert.Same(t, RouterErrorChainTxAlreadyKnown, ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, -32000, message), "EVM, %q", message)
+		// A Quai duplicate stays a duplicate: not the node's fault.
+		assert.Same(t, RouterErrorChainTxAlreadyKnown, ClassifyError(nil, ChainFamilyQuai, TransportJsonRPC, -32000, message), "Quai, %q", message)
+		for _, family := range []ChainFamily{
+			ChainFamilySolana, ChainFamilyBitcoin, ChainFamilyStarknet, ChainFamilyNEAR, ChainFamilyXRP,
+			ChainFamilyCosmosSDK, ChainFamilySubstrate, ChainFamilyTron, ChainFamilyUnknown,
+		} {
+			assert.Same(t, RouterErrorUnknown, ClassifyError(nil, family, TransportJsonRPC, -32000, message), "%s, %q", family, message)
+		}
+		// A chain of another family, or of none, whose spec serves EVM JSON-RPC: Sei and Evmos
+		// (Cosmos SDK), the Substrate chains with an EVM, VeChain, a chain no family covers.
+		for _, family := range []ChainFamily{ChainFamilyCosmosSDK, ChainFamilySubstrate, ChainFamilyVeChain, ChainFamilyUnknown} {
+			scope := ChainScope{Family: family, ServesEVMJSONRPC: true}
+			assert.Same(t, RouterErrorChainTxAlreadyKnown, ClassifyErrorIn(nil, scope, TransportJsonRPC, -32000, message), "%s serving EVM JSON-RPC, %q", family, message)
+		}
+	}
+	assert.Same(t, RouterErrorChainTxAlreadyKnown, ClassifyError(nil, ChainFamilyXRP, TransportJsonRPC, 0, "tefALREADY"))
+	assert.Same(t, RouterErrorChainBitcoinAlreadyInChain, ClassifyError(nil, ChainFamilyBitcoin, TransportJsonRPC, -27, "Transaction already in block chain"))
+	assert.Same(t, RouterErrorChainStarknetDuplicateTx, ClassifyError(nil, ChainFamilyStarknet, TransportJsonRPC, 59, "A transaction with the same hash already exists in the mempool"))
+	assert.Same(t, RouterErrorChainExecutionReverted, ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, 3, "execution reverted: already known"),
+		"where the rows are read they keep their place: a revert is still read first")
+}
+
+// -32000 is the EVM node software's server error, NODE_SERVER_ERROR on a chain that serves EVM
+// JSON-RPC. On any other chain a -32000 no row reads is unknown under a 2xx, retried and not
+// blamed, and is read by its status under any other (MAG-5248 items 2 and 3, MAG-5489). It was
+// NODE_SERVER_ERROR on every chain: blamed on the node whatever the node meant by it.
+func TestClassifyError_UnmatchedMinus32000IsTheEVMNodeSoftwaresServerError(t *testing.T) {
+	const message = "some other server error"
+	assert.Same(t, RouterErrorNodeServerError, ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, -32000, message), "EVM")
+	assert.Same(t, RouterErrorNodeServerError, ClassifyError(nil, ChainFamilyQuai, TransportJsonRPC, -32000, message), "Quai")
+	assert.Same(t, RouterErrorNodeServerError, ClassifyErrorIn(nil, ChainScope{Family: ChainFamilyCosmosSDK, ServesEVMJSONRPC: true}, TransportJsonRPC, -32000, message),
+		"a Cosmos SDK chain that serves EVM JSON-RPC")
+	for _, family := range []ChainFamily{
+		ChainFamilySolana, ChainFamilyBitcoin, ChainFamilyStarknet, ChainFamilyNEAR, ChainFamilyXRP,
+		ChainFamilyCosmosSDK, ChainFamilySubstrate, ChainFamilyTron, ChainFamilyUnknown,
+	} {
+		assert.Same(t, RouterErrorUnknown, ClassifyError(nil, family, TransportJsonRPC, -32000, message), "%s, under a 2xx", family)
+		assert.Same(t, ClassifyError(nil, family, TransportJsonRPC, 503, "HTTP 503: "), ClassifyError(nil, family, TransportJsonRPC, -32000, "HTTP 503: "+message),
+			"%s, under a 503: the status decides", family)
 	}
 }
 
@@ -1007,9 +1233,9 @@ func TestClassifyError_KnownTransactionIsWordBounded(t *testing.T) {
 	for tcIndex, tc := range tests {
 		result := ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, -32000, tc.message)
 		if tc.duplicate {
-			assert.Equal(t, LavaErrorChainTxAlreadyKnown, result, "tc #%d %q", tcIndex, tc.message)
+			assert.Equal(t, RouterErrorChainTxAlreadyKnown, result, "tc #%d %q", tcIndex, tc.message)
 		} else {
-			assert.NotEqual(t, LavaErrorChainTxAlreadyKnown, result, "tc #%d %q", tcIndex, tc.message)
+			assert.NotEqual(t, RouterErrorChainTxAlreadyKnown, result, "tc #%d %q", tcIndex, tc.message)
 		}
 	}
 }
@@ -1021,32 +1247,32 @@ func TestClassifyError_UnsupportedMethodMatchersAreNarrow(t *testing.T) {
 	tests := []struct {
 		name     string
 		message  string
-		expected *LavaError
+		expected *RouterError
 	}{
 		// "<keyword> ... is not available" — must match only when a method-ish
 		// keyword is present in the same clause.
-		{"method is not available (bare)", "method eth_getProof is not available", LavaErrorNodeMethodNotSupported},
-		{"rpc is not available", "the rpc method eth_getLogs is not available on this node", LavaErrorNodeMethodNotSupported},
-		{"data is not available — must NOT match", "data is not available for this block", LavaErrorUnknown},
-		{"feature is not available — must NOT match", "feature is not available on this plan", LavaErrorUnknown},
-		{"block is not available (Solana) — must NOT match", "Block is not available for slot 1234567", LavaErrorUnknown},
+		{"method is not available (bare)", "method eth_getProof is not available", RouterErrorNodeMethodNotSupported},
+		{"rpc is not available", "the rpc method eth_getLogs is not available on this node", RouterErrorNodeMethodNotSupported},
+		{"data is not available — must NOT match", "data is not available for this block", RouterErrorUnknown},
+		{"feature is not available — must NOT match", "feature is not available on this plan", RouterErrorUnknown},
+		{"block is not available (Solana) — must NOT match", "Block is not available for slot 1234567", RouterErrorUnknown},
 
 		// "invalid method" — must match only when terminal, colon/quote-followed,
 		// or followed by "name".
-		{"invalid method (bare)", "invalid method", LavaErrorNodeMethodNotFound},
-		{"invalid method colon", "invalid method: eth_foo", LavaErrorNodeMethodNotFound},
-		{"invalid method single-quote", "invalid method 'eth_foo'", LavaErrorNodeMethodNotFound},
-		{"invalid method double-quote", `invalid method "eth_foo"`, LavaErrorNodeMethodNotFound},
-		{"invalid method name", "invalid method name: eth_foo", LavaErrorNodeMethodNotFound},
-		{"invalid method argument — must NOT match", "invalid method argument at position 2", LavaErrorUnknown},
-		{"invalid method parameters — must NOT match", "invalid method parameters for call", LavaErrorUnknown},
-		{"invalid method signature — must NOT match", "invalid method signature: expected 3 got 2", LavaErrorUnknown},
+		{"invalid method (bare)", "invalid method", RouterErrorNodeMethodNotFound},
+		{"invalid method colon", "invalid method: eth_foo", RouterErrorNodeMethodNotFound},
+		{"invalid method single-quote", "invalid method 'eth_foo'", RouterErrorNodeMethodNotFound},
+		{"invalid method double-quote", `invalid method "eth_foo"`, RouterErrorNodeMethodNotFound},
+		{"invalid method name", "invalid method name: eth_foo", RouterErrorNodeMethodNotFound},
+		{"invalid method argument — must NOT match", "invalid method argument at position 2", RouterErrorUnknown},
+		{"invalid method parameters — must NOT match", "invalid method parameters for call", RouterErrorUnknown},
+		{"invalid method signature — must NOT match", "invalid method signature: expected 3 got 2", RouterErrorUnknown},
 
 		// "blocked" provider-tier gating — must require method/rpc proximity.
-		{"blocked method", "method eth_traceCall is blocked on your plan", LavaErrorNodeMethodNotSupported},
-		{"blocked rpc", "blocked rpc eth_traceCall, upgrade required", LavaErrorNodeMethodNotSupported},
-		{"blocked external request — must NOT match", "blocked external request by firewall", LavaErrorUnknown},
-		{"blocked by policy request — must NOT match", "blocked by policy: request denied", LavaErrorUnknown},
+		{"blocked method", "method eth_traceCall is blocked on your plan", RouterErrorNodeMethodNotSupported},
+		{"blocked rpc", "blocked rpc eth_traceCall, upgrade required", RouterErrorNodeMethodNotSupported},
+		{"blocked external request — must NOT match", "blocked external request by firewall", RouterErrorUnknown},
+		{"blocked by policy request — must NOT match", "blocked by policy: request denied", RouterErrorUnknown},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1056,21 +1282,55 @@ func TestClassifyError_UnsupportedMethodMatchersAreNarrow(t *testing.T) {
 	}
 }
 
+// TestClassifyError_PendingStateNotSupportedIsANodeCapability pins MAG-5021. On Hoodi, Tatum
+// answers eth_call with the "pending" block tag with this message. Its code is not confirmed; the
+// reply below assumes -32000. Under -32603, -32602 or -32005 that code's row would win over the
+// text (code rows run first), so the verdict here would not hold. The node serves eth_call;
+// what it does not offer is pending state, so the answer is "can't serve here" — the verdict the
+// Sui FEATURE_UNAVAILABLE ruling gets: retried on another provider, not evidence against the
+// endpoint. Read as a bare -32000 it was NODE_SERVER_ERROR, at fault, and each such call walked
+// the refusal counter until the URL was switched off for every method. Clients differ on the code
+// (-32000, -32601), so the row matches the text. Under -32601 the same verdict comes from the
+// -32601 row, which runs first; under -32000 and with no code the text row decides.
+func TestClassifyError_PendingStateNotSupportedIsANodeCapability(t *testing.T) {
+	const reply = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"pending state is not supported"}}`
+	var body struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(reply), &body))
+	require.Equal(t, -32000, ExtractJSONRPCErrorCode([]byte(reply)), "the code classifyJSONRPCNodeError hands the classifier")
+
+	for _, code := range []int{-32000, -32601, 0} {
+		t.Run(fmt.Sprintf("code %d", code), func(t *testing.T) {
+			verdict := ClassifyNodeErrorForRetry(ChainFamilyEVM, TransportJsonRPC, code, body.Error.Message)
+			require.False(t, verdict.IsNodeAtFault, "a node that cannot serve pending state is not broken; blaming it is what switched the URL off")
+			require.True(t, verdict.IsNodeCapability, "the availability gate's carve-out, so the answer is not scored either")
+			require.False(t, verdict.IsNonRetryable, "another provider may serve pending state")
+		})
+	}
+	// Under the -32000 catch-all, and with no code at all, the text alone decides.
+	for _, code := range []int{-32000, 0} {
+		require.Same(t, RouterErrorNodeMethodNotSupported, ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, code, body.Error.Message), "code %d", code)
+	}
+}
+
 func TestClassifyError_GenericRESTMappings(t *testing.T) {
 	tests := []struct {
 		name     string
 		message  string
-		expected *LavaError
+		expected *RouterError
 	}{
-		{"404 not found", "HTTP 404: Not Found", LavaErrorNodeEndpointNotFound},
-		{"405 method not allowed", "HTTP 405: Method Not Allowed", LavaErrorNodeMethodNotAllowed},
-		{"413 too large", "HTTP 413: Request Entity Too Large", LavaErrorUserRequestTooLarge},
-		{"429 rate limit", "HTTP 429: Too Many Requests", LavaErrorNodeRateLimited},
-		{"500 internal", "HTTP 500: Internal Server Error", LavaErrorNodeInternalError},
-		{"501 not implemented", "HTTP 501: Not Implemented", LavaErrorNodeUnimplemented},
-		{"502 bad gateway", "HTTP 502: Bad Gateway", LavaErrorNodeBadGateway},
-		{"503 unavailable", "HTTP 503: Service Unavailable", LavaErrorNodeServiceUnavailable},
-		{"504 timeout", "HTTP 504: Gateway Timeout", LavaErrorNodeGatewayTimeout},
+		{"404 not found", "HTTP 404: Not Found", RouterErrorNodeEndpointNotFound},
+		{"405 method not allowed", "HTTP 405: Method Not Allowed", RouterErrorNodeMethodNotAllowed},
+		{"413 too large", "HTTP 413: Request Entity Too Large", RouterErrorUserRequestTooLarge},
+		{"429 rate limit", "HTTP 429: Too Many Requests", RouterErrorNodeRateLimited},
+		{"500 internal", "HTTP 500: Internal Server Error", RouterErrorNodeInternalError},
+		{"501 not implemented", "HTTP 501: Not Implemented", RouterErrorNodeUnimplemented},
+		{"502 bad gateway", "HTTP 502: Bad Gateway", RouterErrorNodeBadGateway},
+		{"503 unavailable", "HTTP 503: Service Unavailable", RouterErrorNodeServiceUnavailable},
+		{"504 timeout", "HTTP 504: Gateway Timeout", RouterErrorNodeGatewayTimeout},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1092,7 +1352,7 @@ func TestClassifyError_GenericRESTMappings(t *testing.T) {
 func TestClassifyError_REST501NotImplemented(t *testing.T) {
 	// Code-based path: the REST relay forwards errorCode = HTTP status (501).
 	result := ClassifyError(nil, ChainFamilyCosmosSDK, TransportREST, 501, "Not Implemented")
-	assert.Equal(t, LavaErrorNodeUnimplemented, result,
+	assert.Equal(t, RouterErrorNodeUnimplemented, result,
 		"REST 501 must classify as NODE_UNIMPLEMENTED, got %s", result.Name)
 	assert.True(t, result.Retryable, "NODE_UNIMPLEMENTED is retryable on another provider")
 	assert.False(t, result.EndpointAtFault(), "NODE_UNIMPLEMENTED must not blame the endpoint")
@@ -1123,17 +1383,17 @@ func TestClassifyError_GenericJsonRPCHTTPStatusMappings(t *testing.T) {
 	tests := []struct {
 		name     string
 		message  string
-		expected *LavaError
+		expected *RouterError
 	}{
-		{"404 not found", "HTTP 404: Not Found", LavaErrorNodeEndpointNotFound},
-		{"405 method not allowed", "HTTP 405: Method Not Allowed", LavaErrorNodeMethodNotAllowed},
-		{"413 too large", "HTTP 413: Request Entity Too Large", LavaErrorUserRequestTooLarge},
-		{"429 rate limit", "HTTP 429: Too Many Requests", LavaErrorNodeRateLimited},
-		{"500 internal", "HTTP 500: Internal Server Error", LavaErrorNodeInternalError},
-		{"501 not implemented", "HTTP 501: Not Implemented", LavaErrorNodeUnimplemented},
-		{"502 bad gateway", "HTTP 502: Bad Gateway", LavaErrorNodeBadGateway},
-		{"503 unavailable", "HTTP 503: Service Unavailable", LavaErrorNodeServiceUnavailable},
-		{"504 timeout", "HTTP 504: Gateway Timeout", LavaErrorNodeGatewayTimeout},
+		{"404 not found", "HTTP 404: Not Found", RouterErrorNodeEndpointNotFound},
+		{"405 method not allowed", "HTTP 405: Method Not Allowed", RouterErrorNodeMethodNotAllowed},
+		{"413 too large", "HTTP 413: Request Entity Too Large", RouterErrorUserRequestTooLarge},
+		{"429 rate limit", "HTTP 429: Too Many Requests", RouterErrorNodeRateLimited},
+		{"500 internal", "HTTP 500: Internal Server Error", RouterErrorNodeInternalError},
+		{"501 not implemented", "HTTP 501: Not Implemented", RouterErrorNodeUnimplemented},
+		{"502 bad gateway", "HTTP 502: Bad Gateway", RouterErrorNodeBadGateway},
+		{"503 unavailable", "HTTP 503: Service Unavailable", RouterErrorNodeServiceUnavailable},
+		{"504 timeout", "HTTP 504: Gateway Timeout", RouterErrorNodeGatewayTimeout},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1150,10 +1410,10 @@ func TestClassifyError_GenericGRPCMappings(t *testing.T) {
 	tests := []struct {
 		name     string
 		code     int
-		expected *LavaError
+		expected *RouterError
 	}{
-		{"unimplemented", 12, LavaErrorNodeUnimplemented},
-		{"unavailable", 14, LavaErrorNodeServiceUnavailable},
+		{"unimplemented", 12, RouterErrorNodeUnimplemented},
+		{"unavailable", 14, RouterErrorNodeServiceUnavailable},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1168,8 +1428,10 @@ func TestClassifyError_GenericGRPCMappings(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestClassifyError_NoShadowedMatchers(t *testing.T) {
-	// Tier 1: generic matchers, partitioned by transport
-	for transport, mappings := range genericErrorMappings {
+	// Tier 1: generic matchers, partitioned by transport, as a chain that serves EVM JSON-RPC reads
+	// them: every row in order, the onlyWhereEVMJSONRPC rows unwrapped. Any other chain reads the
+	// same rows without those.
+	for transport, mappings := range genericErrorMappingsWhereEVMJSONRPC {
 		t.Run(transport.String(), func(t *testing.T) {
 			checkMappingsForShadows(t, mappings)
 		})
@@ -1181,6 +1443,15 @@ func TestClassifyError_NoShadowedMatchers(t *testing.T) {
 			checkMappingsForShadows(t, mappings)
 		})
 	}
+
+	// Tier 2b: chain rows keyed by interface, partitioned by family and transport (MAG-5253)
+	for family, transports := range chainInterfaceErrorMappings {
+		for transport, mappings := range transports {
+			t.Run(family.String()+"/"+transport.String(), func(t *testing.T) {
+				checkMappingsForShadows(t, mappings)
+			})
+		}
+	}
 }
 
 func checkMappingsForShadows(t *testing.T, mappings []errorMapping) {
@@ -1191,7 +1462,7 @@ func checkMappingsForShadows(t *testing.T, mappings []errorMapping) {
 			b := mappings[j]
 			// If both matchers would match the same input AND map to different errors,
 			// the later one is shadowed.
-			if a.LavaError == b.LavaError {
+			if a.RouterError == b.RouterError {
 				continue // same target — not a shadow, just redundancy
 			}
 			checkShadow(t, i, j, a, b)
@@ -1199,10 +1470,20 @@ func checkMappingsForShadows(t *testing.T, mappings []errorMapping) {
 	}
 }
 
+// unscopedMatcher is the matcher a family-scoped row wraps, or m itself.
+func unscopedMatcher(m ErrorMatcher) ErrorMatcher {
+	if scoped, ok := m.(familyScopedMatcher); ok {
+		return scoped.ErrorMatcher
+	}
+	return m
+}
+
 func checkShadow(t *testing.T, i, j int, a, b errorMapping) {
 	t.Helper()
 	// We can't generically test all possible inputs, but we can check
-	// specific known-ambiguous patterns:
+	// specific known-ambiguous patterns. A family-scoped row is checked by the
+	// matcher it wraps: on its families it shadows, and is shadowed, like any row.
+	a.Matcher, b.Matcher = unscopedMatcher(a.Matcher), unscopedMatcher(b.Matcher)
 
 	// MessageContains shadowing: if a.substring is a substring of b.substring
 	aMsg, aIsMsg := a.Matcher.(messageContainsMatcher)
@@ -1212,7 +1493,7 @@ func checkShadow(t *testing.T, i, j int, a, b errorMapping) {
 		if len(aMsg.substring) < len(bMsg.substring) &&
 			strings.Contains(bMsg.substring, aMsg.substring) {
 			t.Errorf("matcher[%d] MessageContains(%q) shadows matcher[%d] MessageContains(%q) → %s would never match",
-				i, aMsg.substring, j, bMsg.substring, b.LavaError.Name)
+				i, aMsg.substring, j, bMsg.substring, b.RouterError.Name)
 		}
 	}
 
@@ -1221,46 +1502,297 @@ func checkShadow(t *testing.T, i, j int, a, b errorMapping) {
 	bCode, bIsCode := b.Matcher.(codeEqualsMatcher)
 	if aIsCode && bIsCode && aCode.code == bCode.code {
 		t.Errorf("matcher[%d] CodeEquals(%d)→%s shadows matcher[%d] CodeEquals(%d)→%s",
-			i, aCode.code, a.LavaError.Name, j, bCode.code, b.LavaError.Name)
+			i, aCode.code, a.RouterError.Name, j, bCode.code, b.RouterError.Name)
+	}
+
+	// CodeAndMessage shadowing: b reads one code and a substring. An earlier row matches every error
+	// b does when it reads that code with a substring b's contains, reads that code alone, or reads
+	// a substring b's contains at any code.
+	bCodeMsg, bIsCodeMsg := b.Matcher.(codeAndMessageMatcher)
+	if !bIsCodeMsg {
+		return
+	}
+	shadows := false
+	switch aMatcher := a.Matcher.(type) {
+	case codeAndMessageMatcher:
+		shadows = aMatcher.code == bCodeMsg.code && strings.Contains(bCodeMsg.substring, aMatcher.substring)
+	case codeEqualsMatcher:
+		shadows = aMatcher.code == bCodeMsg.code
+	case messageContainsMatcher:
+		shadows = strings.Contains(bCodeMsg.substring, aMatcher.substring)
+	}
+	if shadows {
+		t.Errorf("matcher[%d] %+v→%s shadows matcher[%d] CodeAndMessage(%d, %q)→%s, which would never match",
+			i, a.Matcher, a.RouterError.Name, j, bCodeMsg.code, bCodeMsg.substring, b.RouterError.Name)
 	}
 }
 
 // TestSuiNetworksAllMapToSuiFamily guards the gap this test was added for: sui.json declares
 // SUI (mainnet), SUIT (testnet) and SUID (devnet), but only the testnet was registered, so
 // mainnet and devnet traffic fell through to ChainFamilyUnknown and skipped every family-scoped
-// matcher — on the network customers actually run.
+// matcher — on the network customers actually run. SUIT and SUID import SUI, and now take its
+// family from that.
 func TestSuiNetworksAllMapToSuiFamily(t *testing.T) {
+	RegisterChainFamilies(specsImporting(map[string][]string{"SUI": nil, "SUIT": {"SUI"}, "SUID": {"SUI"}}))
 	for _, chainID := range []string{"SUI", "SUIT", "SUID"} {
 		family, registered := GetChainFamily(chainID)
-		require.True(t, registered, "chain %s is not registered in chainFamilyMap", chainID)
+		require.True(t, registered, "chain %s has no chain family", chainID)
 		require.Equal(t, ChainFamilySui, family, "chain %s should map to the Sui family", chainID)
 	}
 }
 
 // Registry lookup helpers used only by tests; the binary classifies through ClassifyError.
 
-func getLavaError(code uint32) *LavaError {
+func getRouterError(code uint32) *RouterError {
 	if le, ok := errorRegistry[code]; ok {
 		return le
 	}
-	return LavaErrorUnknown
+	return RouterErrorUnknown
 }
 
-func getLavaErrorByName(name string) *LavaError {
+func getRouterErrorByName(name string) *RouterError {
 	if le, ok := errorRegistryName[name]; ok {
 		return le
 	}
-	return LavaErrorUnknown
+	return RouterErrorUnknown
 }
 
 func isRetryable(code uint32) bool {
-	return getLavaError(code).Retryable
+	return getRouterError(code).Retryable
 }
 
 func IsInternal(code uint32) bool {
-	return getLavaError(code).Category == CategoryInternal
+	return getRouterError(code).Category == CategoryInternal
 }
 
 func IsExternal(code uint32) bool {
-	return getLavaError(code).Category == CategoryExternal
+	return getRouterError(code).Category == CategoryExternal
+}
+
+// --- XRP Ledger rows (ChainFamilyXRP in error_classifier.go) ---
+
+func TestIsXRPLRejection(t *testing.T) {
+	for engineResult, want := range map[string]bool{
+		"tefPAST_SEQ": true, "tefALREADY": true, "temBAD_FEE": true, "telINSUF_FEE_P": true, "terPRE_SEQ": true,
+		"terQUEUED": false, "tesSUCCESS": false, "tecUNFUNDED_PAYMENT": false,
+		"ERROR": false, "unknown": false, "tefpast_seq": false, "tef": false, "": false, "xtefPAST_SEQ": false,
+	} {
+		require.Equal(t, want, IsXRPLRejection(engineResult), "%q", engineResult)
+	}
+	// Kept out of the map literal above: gocritic's mapKey check reads a trailing space in a key
+	// as a typo, and the whole point of this case is that the space is there on purpose.
+	require.False(t, IsXRPLRejection("tefPAST_SEQ "), "a trailing space is not a ledger code")
+}
+
+// Every listed API error is classified by its row, on both message forms the classifier and the
+// direct-RPC sender write, and an unlisted one is UNKNOWN_ERROR.
+func TestXRPLAPIErrorRows(t *testing.T) {
+	rows := map[*RouterError][]string{
+		RouterErrorNodeSyncing:            {"noNetwork", "noCurrent", "noClosed", "notSynced", "notReady"},
+		RouterErrorNodeServiceUnavailable: {"amendmentBlocked", "unlBlocked"},
+		RouterErrorNodeRateLimited:        {"tooBusy", "slowDown"},
+		RouterErrorNodeInternalError:      {"internal", "internalJson", "internalSubmit", "internalTransaction", "dbDeserialization", "json_rpc"},
+		RouterErrorChainBlockNotFound:     {"lgrNotFound", "lgrNotValidated"},
+		RouterErrorChainTxNotFound:        {"txnNotFound"},
+		RouterErrorNodeResourceNotFound:   {"actNotFound", "srcActNotFound", "dstActNotFound", "delegateActNotFound", "entryNotFound", "objectNotFound", "badCredentials"},
+		RouterErrorNodeMethodNotFound:     {"unknownCmd"},
+		RouterErrorNodeUnimplemented:      {"notEnabled", "notImpl"},
+		RouterErrorNodeAccessDenied:       {"noPermission", "forbidden"},
+		RouterErrorUserInvalidParams: {
+			"invalidParams", "invalidTransaction", "badSyntax", "notSupported", "highFee", "badSecret",
+			"actMalformed", "badIssuer", "badKeyType", "channelAmtMalformed", "channelMalformed", "commandMissing",
+			"domainMalformed", "dstActMalformed", "dstActMissing", "dstAmtMalformed", "dstAmtMissing", "dstIsrMalformed",
+			"excessiveLgrRange", "invalidLgrRange", "issueMalformed", "lgrIdxMalformed", "lgrIdxsInvalid",
+			"malformedStream", "oracleMalformed", "publicMalformed", "sendMaxMalformed", "signingMalformed",
+			"srcActMalformed", "srcActMissing", "srcCurMalformed", "srcIsrMalformed", "transactionSigned",
+			"unexpectedLedgerType",
+			"wrongNetwork", "badFeature", "noEvents", "badMarket", "noPathRequest", "deprecated", "invalidHotWallet",
+			"badSeed", "masterDisabled", "alreadyMultisig", "alreadySingleSig",
+		},
+	}
+	for routerError, names := range rows {
+		for _, name := range names {
+			for _, msg := range []string{name, name + ": detail", "HTTP 429: " + name + ": detail"} {
+				require.Equal(t, routerError.Name, ClassifyError(nil, ChainFamilyXRP, TransportJsonRPC, 200, msg).Name, msg)
+			}
+		}
+	}
+	require.Equal(t, RouterErrorUnknown.Name, ClassifyError(nil, ChainFamilyXRP, TransportJsonRPC, 200, "gatewayHiccup: detail").Name)
+	require.Equal(t, RouterErrorUnknown.Name, ClassifyError(nil, ChainFamilyXRP, TransportJsonRPC, 200, "NoNetwork: detail").Name, "names are case-sensitive, as rippled writes them")
+
+	// A name must be the message's first token: the rows do not reach into the detail text, and an
+	// API error name never takes a longer name's row.
+	require.Equal(t, RouterErrorNodeInternalError.Name, ClassifyError(nil, ChainFamilyXRP, TransportJsonRPC, 200, "internalJson: bad").Name)
+	require.NotEqual(t, RouterErrorNodeSyncing.Name, ClassifyError(nil, ChainFamilyXRP, TransportJsonRPC, 200, "tefFAILURE: noNetwork in the detail").Name)
+	require.Equal(t, RouterErrorChainTxRejected.Name, ClassifyError(nil, ChainFamilyXRP, TransportJsonRPC, 200, "tefFAILURE: noNetwork in the detail").Name)
+}
+
+// The XRP rows are Tier-2: another family's node error that happens to start with an XRPL token is
+// not classified by them.
+func TestXRPLRowsAreXRPOnly(t *testing.T) {
+	for _, family := range []ChainFamily{ChainFamilyEVM, ChainFamilySolana, ChainFamilyUnknown} {
+		require.NotEqual(t, RouterErrorChainNonceTooLow.Name, ClassifyError(nil, family, TransportJsonRPC, 200, "tefPAST_SEQ: This sequence number has already passed.").Name, family.String())
+		require.NotEqual(t, RouterErrorNodeSyncing.Name, ClassifyError(nil, family, TransportJsonRPC, 200, "noNetwork: Not synced to the network.").Name, family.String())
+	}
+}
+
+// terQUEUED is carved out of IsXRPLRejection but still matches the catch-all row. That is the
+// deliberate trade documented at the XRP rows in error_classifier.go: a queued verdict arriving
+// from some other path is better labelled a rejection, which is non-retryable and not at fault,
+// than left UNKNOWN_ERROR, which is retryable and does cost the node its score.
+func TestXRPLTerQueuedRowKeepsTheGateOff(t *testing.T) {
+	require.False(t, IsXRPLRejection("terQUEUED"), "the classifier must never flag a queued verdict")
+
+	queued := ClassifyNodeErrorForRetry(ChainFamilyXRP, TransportJsonRPC, 0, "terQUEUED: Held until escalated fee drops.")
+	require.True(t, queued.IsNonRetryable, "a queued verdict must not be retried")
+	require.False(t, queued.IsDataScope)
+
+	// Control: an XRP message that matches no row at all is the outcome this trade avoids.
+	unmatched := ClassifyNodeErrorForRetry(ChainFamilyXRP, TransportJsonRPC, 0, "zzNOTAVERDICT: detail")
+	require.False(t, unmatched.IsNonRetryable, "an unmatched message is retryable and scored")
+}
+
+// The "not found" errors split by whose data is missing (MAG-4817). A node that does not hold the
+// ledger or the transaction is retried elsewhere without losing its score; an account or object
+// missing from a ledger the node holds is the chain's answer, neither retried nor blamed.
+func TestXRPLNotFoundRows(t *testing.T) {
+	// Every "not found" is this node's answer, not the chain's: retried on another node, and the
+	// node keeps its score (MAG-4817 rule 2).
+	for _, name := range []string{
+		"lgrNotFound", "lgrNotValidated", "txnNotFound",
+		"actNotFound", "srcActNotFound", "dstActNotFound", "delegateActNotFound", "entryNotFound", "objectNotFound", "badCredentials",
+	} {
+		c := ClassifyNodeErrorForRetry(ChainFamilyXRP, TransportJsonRPC, 200, name+": detail")
+		require.False(t, c.IsNonRetryable, name)
+		require.True(t, c.IsDataScope, name)
+		require.False(t, c.IsNodeAtFault, name)
+	}
+}
+
+// A client that asks for ripplerpc 3.0 gets rippled's real HTTP status instead of 200. The XRP row
+// still decides, ahead of the generic status rows.
+func TestXRPLRowsWinOverARealHTTPStatus(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		name   string
+		want   *RouterError
+	}{
+		{404, "lgrNotFound", RouterErrorChainBlockNotFound},
+		{404, "txnNotFound", RouterErrorChainTxNotFound},
+		{404, "actNotFound", RouterErrorNodeResourceNotFound},
+		{429, "tooBusy", RouterErrorNodeRateLimited},
+		{503, "noNetwork", RouterErrorNodeSyncing},
+		{503, "wrongNetwork", RouterErrorUserInvalidParams},
+		{400, "actMalformed", RouterErrorUserInvalidParams},
+		{500, "badFeature", RouterErrorUserInvalidParams},
+	} {
+		msg := fmt.Sprintf("HTTP %d: %s: detail", tc.status, tc.name)
+		require.Equal(t, tc.want.Name, ClassifyError(nil, ChainFamilyXRP, TransportJsonRPC, tc.status, msg).Name, msg)
+	}
+}
+
+// --- Tron rows (ChainFamilyTron in error_classifier.go) ---
+
+// TestTronServletErrorRows pins MAG-5449: the rate limiter's own exception is capacity, held off
+// but not scored. Every other servlet-error message is read by its exception class (see
+// TestTronServletErrorClassRows); a text that is not a servlet error stays UNKNOWN_ERROR.
+func TestTronServletErrorRows(t *testing.T) {
+	rateLimited := ClassifyError(nil, ChainFamilyTron, TransportREST, 200,
+		"class java.lang.IllegalAccessException : lack of computing resources")
+	require.Equal(t, RouterErrorNodeRateLimited.Name, rateLimited.Name)
+
+	retry := ClassifyNodeErrorForRetry(ChainFamilyTron, TransportREST, 200,
+		"class java.lang.IllegalAccessException : lack of computing resources")
+	require.True(t, retry.IsRateLimited, "held off, not scored")
+
+	require.Equal(t, RouterErrorUnknown.Name, ClassifyError(nil, ChainFamilyTron, TransportREST, 200, "... This block does not exist").Name)
+}
+
+// TestTronServletErrorClassRows pins MAG-5449's verdicts by exception class. java-tron writes the
+// class first ("class <name> : <message>", services/http/Util.java printErrorMsg), so the rows read
+// the class token at the start and never the message after it. A class that is the request's own
+// mistake ends at the first node and blames none; a contract that fails validation is the chain's
+// answer; any other servlet error is retried on another provider and blames none.
+func TestTronServletErrorClassRows(t *testing.T) {
+	for _, tc := range []struct {
+		message string
+		want    *RouterError
+	}{
+		{"class org.tron.core.services.http.JsonFormat$ParseException : 1:12: Expected identifier. Found '}'", RouterErrorUserParseError},
+		{"class org.tron.json.JSONException : Unexpected character ('}' (code 125))", RouterErrorUserParseError},
+		{"class com.alibaba.fastjson.JSONException : syntax error, pos 1, line 1, column 2", RouterErrorUserParseError},
+		{"class com.google.protobuf.InvalidProtocolBufferException : While parsing a protocol message, the input ended unexpectedly in the middle of a field.", RouterErrorUserInvalidParams},
+		{`class java.lang.NumberFormatException : For input string: "abc"`, RouterErrorUserInvalidParams},
+		{"class org.bouncycastle.util.encoders.DecoderException : exception decoding Hex string: invalid characters encountered in Hex string", RouterErrorUserInvalidParams},
+		{"class java.security.InvalidParameterException : owner_address isn't set.", RouterErrorUserInvalidParams},
+		{"class java.lang.IllegalArgumentException : events is deprecated", RouterErrorUserInvalidParams},
+		{"class org.tron.core.exception.ContractValidateException : Validate TransferContract error, balance is not sufficient.", RouterErrorChainTxRejected},
+		// GetBlockServlet's own two sentences, written without a class (Wallet.getBlock). A negative
+		// block number is the request's mistake. The hash sentence is also what a node behind the
+		// others answers for a new block's hash, so it is asked of another provider.
+		{"num must be non-positive number.", RouterErrorUserInvalidParams},
+		{"id must be legal block hash.", RouterErrorNodeUnrecognizedError},
+		{"class java.lang.NullPointerException : null", RouterErrorNodeUnrecognizedError},
+		{"class org.tron.core.exception.StoreException : leveldb closed", RouterErrorNodeUnrecognizedError},
+	} {
+		for _, message := range []string{tc.message, "HTTP 200: " + tc.message} {
+			got := ClassifyError(nil, ChainFamilyTron, TransportREST, 200, message)
+			require.Equal(t, tc.want.Name, got.Name, message)
+			require.False(t, got.EndpointAtFault(), "no servlet error blames the endpoint: %s", message)
+			require.False(t, got.IsRateLimited(), message)
+		}
+	}
+	require.False(t, RouterErrorUserParseError.Retryable, "the request's own mistake ends at the first node")
+	require.False(t, RouterErrorUserInvalidParams.Retryable)
+	require.True(t, RouterErrorNodeUnrecognizedError.Retryable, "another provider is asked")
+}
+
+// The class is read where java-tron writes it, first. The message after it is the request's text
+// as often as not, and decides nothing: not another class named in it, and not the words the
+// generic rows read.
+func TestTronServletErrorClassRowsReadTheClassToken(t *testing.T) {
+	for _, message := range []string{
+		"class java.lang.NullPointerException : class java.lang.NumberFormatException : x",
+		"class java.lang.NullPointerException : rate limit exceeded",
+		"class java.lang.NullPointerException : method not allowed",
+		"class java.lang.NullPointerException : Too many requests",
+	} {
+		got := ClassifyError(nil, ChainFamilyTron, TransportREST, 200, message)
+		require.Equal(t, RouterErrorNodeUnrecognizedError.Name, got.Name, message)
+		require.False(t, got.IsRateLimited(), message)
+	}
+	require.Equal(t, RouterErrorUnknown.Name,
+		ClassifyError(nil, ChainFamilyTron, TransportREST, 200, `{"x":"class java.lang.NumberFormatException : y"}`).Name,
+		"a class quoted inside other text is not a servlet error")
+	require.Equal(t, RouterErrorUnknown.Name,
+		ClassifyError(nil, ChainFamilyTron, TransportREST, 200, "the id must be legal block hash. or not").Name,
+		"GetBlockServlet's sentences are matched whole")
+}
+
+// TestTronRateLimitRowIsTheRateLimitersWholeMessage: the rate limiter writes one message, and only
+// that message is a rate limit. Another exception's message that holds the same words is not.
+func TestTronRateLimitRowIsTheRateLimitersWholeMessage(t *testing.T) {
+	for _, msg := range []string{
+		"class java.lang.IllegalAccessException : lack of computing resources",
+		"HTTP 200: class java.lang.IllegalAccessException : lack of computing resources",
+	} {
+		require.Equal(t, RouterErrorNodeRateLimited.Name, ClassifyError(nil, ChainFamilyTron, TransportREST, 200, msg).Name, msg)
+	}
+	for _, msg := range []string{
+		"class java.lang.IllegalStateException : lack of computing resources",
+		"class java.lang.Exception : not a lack of computing resources",
+		"class java.lang.IllegalAccessException : lack of computing resources for this one",
+	} {
+		require.Equal(t, RouterErrorNodeUnrecognizedError.Name, ClassifyError(nil, ChainFamilyTron, TransportREST, 200, msg).Name, msg)
+		require.False(t, ClassifyNodeErrorForRetry(ChainFamilyTron, TransportREST, 200, msg).IsRateLimited, msg)
+	}
+}
+
+// The Tron row is Tier-2: another family's node error that happens to contain the same words is
+// not classified by it.
+func TestTronRowsAreTronOnly(t *testing.T) {
+	for _, family := range []ChainFamily{ChainFamilyEVM, ChainFamilyCosmosSDK, ChainFamilyUnknown} {
+		require.NotEqual(t, RouterErrorNodeRateLimited.Name,
+			ClassifyError(nil, family, TransportREST, 200, "lack of computing resources").Name, family.String())
+	}
 }

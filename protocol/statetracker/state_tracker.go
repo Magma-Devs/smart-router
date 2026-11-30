@@ -5,7 +5,8 @@ import (
 	"strings"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
-	"github.com/magma-Devs/smart-router/protocol/lavasession"
+	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils"
 	speckeeper "github.com/magma-Devs/smart-router/utils/keeper"
@@ -47,7 +48,8 @@ func expandCommaSeparatedPaths(specPaths []string) []string {
 	return expanded
 }
 
-// RegisterForSpecUpdatesOrSetStaticSpecsWithToken loads specs from multiple sources and aggregates them.
+// LoadStaticSpecs loads specs from multiple sources and aggregates them, expands the endpoint's spec with
+// the write-method lock applied (speckeeper.ExpandSpecWithWriteLock) and reports what the lock forced.
 // Sources are processed in order; later sources override earlier ones for the same chain ID.
 //
 // It supports:
@@ -62,9 +64,9 @@ func expandCommaSeparatedPaths(specPaths []string) []string {
 //
 // For remote repositories, the appropriate token (githubToken or gitlabToken) is used for authentication.
 // smart-router loads specs statically; empty specPaths is an error (there is no live blockchain fallback).
-func RegisterForSpecUpdatesOrSetStaticSpecsWithToken(ctx context.Context, chainParser chainlib.ChainParser, specPaths []string, rpcEndpoint lavasession.RPCEndpoint, githubToken string, gitlabToken string) error {
+func LoadStaticSpecs(ctx context.Context, chainParser chainlib.ChainParser, specPaths []string, rpcEndpoint routersession.RPCEndpoint, githubToken string, gitlabToken string) (speckeeper.WriteLockReport, error) {
 	if len(specPaths) == 0 {
-		return utils.LavaFormatError("no spec paths provided", nil,
+		return speckeeper.WriteLockReport{}, utils.FormatError("no spec paths provided", nil,
 			utils.LogAttr("chain_id", rpcEndpoint.ChainID))
 	}
 
@@ -72,7 +74,7 @@ func RegisterForSpecUpdatesOrSetStaticSpecsWithToken(ctx context.Context, chainP
 	expandedPaths := expandCommaSeparatedPaths(specPaths)
 
 	if len(expandedPaths) == 0 {
-		return utils.LavaFormatError("no valid spec paths after expansion", nil,
+		return speckeeper.WriteLockReport{}, utils.FormatError("no valid spec paths after expansion", nil,
 			utils.LogAttr("chain_id", rpcEndpoint.ChainID))
 	}
 
@@ -80,14 +82,14 @@ func RegisterForSpecUpdatesOrSetStaticSpecsWithToken(ctx context.Context, chainP
 	aggregatedSpecs := make(map[string]spectypes.Spec)
 
 	for i, specPath := range expandedPaths {
-		utils.LavaFormatInfo("Loading specs from source",
+		utils.FormatInfo("Loading specs from source",
 			utils.LogAttr("source_index", i+1),
 			utils.LogAttr("total_sources", len(expandedPaths)),
 			utils.LogAttr("source", specPath))
 
 		specs, err := loadAllSpecsFromSource(ctx, specPath, githubToken, gitlabToken)
 		if err != nil {
-			return utils.LavaFormatError("failed loading specs from source", err,
+			return speckeeper.WriteLockReport{}, utils.FormatError("failed loading specs from source", err,
 				utils.LogAttr("source_index", i+1),
 				utils.LogAttr("source", specPath))
 		}
@@ -95,7 +97,7 @@ func RegisterForSpecUpdatesOrSetStaticSpecsWithToken(ctx context.Context, chainP
 		// Merge into aggregated specs (later sources override earlier)
 		for chainID, spec := range specs {
 			if _, exists := aggregatedSpecs[chainID]; exists {
-				utils.LavaFormatInfo("Overriding spec from later source",
+				utils.FormatInfo("Overriding spec from later source",
 					utils.LogAttr("chain_id", chainID),
 					utils.LogAttr("source", specPath))
 			}
@@ -104,25 +106,47 @@ func RegisterForSpecUpdatesOrSetStaticSpecsWithToken(ctx context.Context, chainP
 	}
 
 	if len(aggregatedSpecs) == 0 {
-		return utils.LavaFormatError("no specs loaded from any source", nil,
+		return speckeeper.WriteLockReport{}, utils.FormatError("no specs loaded from any source", nil,
 			utils.LogAttr("sources", expandedPaths))
 	}
 
 	// Expand the requested spec with its dependencies
-	spec, err := speckeeper.ExpandSpecWithDependencies(aggregatedSpecs, rpcEndpoint.ChainID)
+	spec, writeLock, err := speckeeper.ExpandSpecWithWriteLock(aggregatedSpecs, rpcEndpoint.ChainID)
 	if err != nil {
-		return utils.LavaFormatError("failed expanding spec", err,
+		return speckeeper.WriteLockReport{}, utils.FormatError("failed expanding spec", err,
 			utils.LogAttr("chain_id", rpcEndpoint.ChainID),
 			utils.LogAttr("available_specs", len(aggregatedSpecs)))
 	}
 
-	utils.LavaFormatInfo("Successfully loaded and expanded spec from aggregated sources",
+	utils.FormatInfo("Successfully loaded and expanded spec from aggregated sources",
 		utils.LogAttr("chain_id", spec.Index),
 		utils.LogAttr("total_sources", len(specPaths)),
 		utils.LogAttr("total_specs_loaded", len(aggregatedSpecs)))
 
+	// A chain takes its family from its spec's imports, so the families are registered from the
+	// catalog just loaded, before the parser reads its own (SetSpec) and before any reply is
+	// classified (MAG-5246).
+	common.RegisterChainFamilies(aggregatedSpecs)
+	if _, ok := common.GetChainFamily(rpcEndpoint.ChainID); !ok {
+		// No family's own rows apply to its replies. Its REST replies are still read by every node
+		// software's REST rows, as every chain's were before MAG-5253 (chainInterfaceErrorMappings).
+		utils.FormatWarning("Chain has no chain family: no family's own error rows apply to its replies, and its REST replies are read by every node software's REST rows", nil,
+			utils.LogAttr("chain_id", rpcEndpoint.ChainID))
+	}
+	// Beside its family, whether the chain serves EVM JSON-RPC, from its spec as the parser reads it:
+	// a chain of any family whose spec enables eth_sendRawTransaction reads the EVM node software's
+	// rows (MAG-5489).
+	common.RegisterEVMJSONRPCChain(*spec)
+
 	chainParser.SetSpec(*spec)
-	return nil
+	return writeLock, nil
+}
+
+// RegisterForSpecUpdatesOrSetStaticSpecsWithToken is LoadStaticSpecs for a caller that does not publish
+// the write-method lock's gauge: the health command and the tests.
+func RegisterForSpecUpdatesOrSetStaticSpecsWithToken(ctx context.Context, chainParser chainlib.ChainParser, specPaths []string, rpcEndpoint routersession.RPCEndpoint, githubToken string, gitlabToken string) error {
+	_, err := LoadStaticSpecs(ctx, chainParser, specPaths, rpcEndpoint, githubToken, gitlabToken)
+	return err
 }
 
 // loadAllSpecsFromSource loads all specs from a single source without expansion.
@@ -149,7 +173,7 @@ func loadAllSpecsFromRemoteRepo(ctx context.Context, repoURL, githubToken, gitla
 
 	specs, err := specfetcher.FetchAllSpecsFromRemote(ctx, repoURL, token)
 	if err != nil {
-		return nil, utils.LavaFormatError("failed fetching specs from remote repository", err,
+		return nil, utils.FormatError("failed fetching specs from remote repository", err,
 			utils.LogAttr("repo_url", repoURL))
 	}
 

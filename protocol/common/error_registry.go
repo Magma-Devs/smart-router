@@ -3,20 +3,25 @@ package common
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"regexp"
 	"strings"
+	"sync"
+	"sync/atomic"
+
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
 )
 
 // ---------------------------------------------------------------------------
 // Core types
 // ---------------------------------------------------------------------------
 
-// ErrorCategory — top-level grouping: internal (Lava-introduced) vs external (pass-through)
+// ErrorCategory — top-level grouping: internal (router-introduced) vs external (pass-through)
 type ErrorCategory int
 
 const (
-	CategoryInternal ErrorCategory = iota // Errors introduced by Lava — user would never see these without Lava
+	CategoryInternal ErrorCategory = iota // Errors introduced by the router — user would never see these without it
 	CategoryExternal                      // Pass-through errors — user would get the same error talking to the node directly
 )
 
@@ -133,8 +138,8 @@ func (sc ErrorSubCategory) IsNodeCapability() bool {
 //
 // Defined here rather than at the call sites so the endpoint counter, the relay result's
 // IsNodeAtFault flag and anything added later cannot drift apart.
-func (le *LavaError) EndpointAtFault() bool {
-	if le == nil || le == LavaErrorUnknown {
+func (le *RouterError) EndpointAtFault() bool {
+	if le == nil || le == RouterErrorUnknown {
 		return false
 	}
 	// The four "not the endpoint's fault" axes: it answered truthfully about what it serves,
@@ -151,10 +156,10 @@ func (le *LavaError) EndpointAtFault() bool {
 	return le.Category == CategoryExternal && le.Retryable
 }
 
-// LavaError is the central error definition — a classification struct, not a Go error.
+// RouterError is the central error definition — a classification struct, not a Go error.
 // It is metadata *about* an error, used for logging, metrics, and retry decisions.
 // The original error always passes through unchanged to the user (transparent hop).
-type LavaError struct {
+type RouterError struct {
 	Code        uint32
 	Name        string
 	Category    ErrorCategory
@@ -167,31 +172,40 @@ type LavaError struct {
 	// reset or EOF leaves the upstream possibly holding the request. Matters for writes, where a
 	// transaction we cannot prove undelivered may already be broadcast.
 	MayHaveReachedNode bool
+
+	// Class and Reason are a chain's own verdict's rulebook class and, on C3, its reason (PRD §2.3,
+	// §4.1, §7 Step 1): set where the verdict is registered, on a verdict that one family's table
+	// names and no other router code does, and the class this verdict's flags give (C2 not
+	// retryable, C3 data scope, C5 the node at fault). A spec row naming the verdict gives exactly
+	// these. Empty on a verdict the router itself relies on, which a row names without a class.
+	// TestFamilyOnlyVerdictsDeclareTheirClass holds both to the router's code.
+	Class  string
+	Reason string
 }
 
-func (le *LavaError) String() string {
+func (le *RouterError) String() string {
 	return fmt.Sprintf("[%d] %s", le.Code, le.Name)
 }
 
-// Error implements the error interface so LavaError can be used directly as an error
+// Error implements the error interface so RouterError can be used directly as an error
 // and checked with errors.Is().
-func (le *LavaError) Error() string {
+func (le *RouterError) Error() string {
 	return fmt.Sprintf("%s: %s", le.Name, le.Description)
 }
 
 // Is implements errors.Is matching by error code.
-// This allows errors.Is(err, LavaErrorSomething) to work when err wraps a LavaError.
-func (le *LavaError) Is(target error) bool {
-	if t, ok := target.(*LavaError); ok {
+// This allows errors.Is(err, RouterErrorSomething) to work when err wraps a RouterError.
+func (le *RouterError) Is(target error) bool {
+	if t, ok := target.(*RouterError); ok {
 		return le.Code == t.Code
 	}
 	return false
 }
 
 // ABCICode returns the error code for gRPC wire protocol compatibility.
-// This replaces the sdkerrors.ABCICode() method so LavaError can be used
+// This replaces the sdkerrors.ABCICode() method so RouterError can be used
 // in status.Error(codes.Code(err.ABCICode()), ...) calls.
-func (le *LavaError) ABCICode() uint32 {
+func (le *RouterError) ABCICode() uint32 {
 	return le.Code
 }
 
@@ -199,7 +213,7 @@ func (le *LavaError) ABCICode() uint32 {
 // signal from any layer (protocol, node, or node-specific limit exceeded).
 // Driven by SubCategoryRateLimit rather than a hardcoded code comparison so
 // new rate-limit codes only need to be tagged at registration time.
-func (le *LavaError) IsRateLimited() bool {
+func (le *RouterError) IsRateLimited() bool {
 	return le != nil && le.SubCategory.IsRateLimit()
 }
 
@@ -209,9 +223,11 @@ func (le *LavaError) IsRateLimited() bool {
 
 type ChainFamily int
 
-// ChainFamilyUnknown is a sentinel returned for chains not registered in chainFamilyMap.
+// ChainFamilyUnknown is a sentinel returned for chains with no chain family (GetChainFamily).
 // Tier-2 lookups against this value intentionally miss so classification falls through
 // to transport-scoped Tier-1 matchers instead of inheriting another family's semantics.
+// The REST chain rows are the exception: a chain with no family reads every node software's
+// (chainInterfaceErrorMappings), as every chain did before MAG-5253.
 // Defined explicitly as -1 to avoid colliding with the iota-numbered real families below.
 const ChainFamilyUnknown ChainFamily = -1
 
@@ -230,6 +246,34 @@ const (
 	ChainFamilyCardano
 	ChainFamilyTron
 	ChainFamilySui
+	ChainFamilyTezos
+	// Substrate: Polkadot, Kusama, their parachains and other chains built on the Substrate
+	// framework, which answer the same JSON-RPC methods and Sidecar REST routes.
+	ChainFamilySubstrate
+	// One chain each: a root spec with its own node software and no rows yet. Each is its own
+	// family so a row written for one never reaches another chain.
+	ChainFamilyAleo
+	ChainFamilyAlgorand
+	ChainFamilyArweave
+	ChainFamilyAvalancheP
+	ChainFamilyCanton
+	ChainFamilyCasper
+	ChainFamilyConcordium
+	ChainFamilyDecred
+	ChainFamilyFuel
+	ChainFamilyICP
+	ChainFamilyION
+	ChainFamilyIOTA
+	ChainFamilyKaspa
+	ChainFamilyMina
+	ChainFamilyMonero
+	ChainFamilyMoralis
+	ChainFamilyMultiversX
+	ChainFamilyQuai
+	ChainFamilySia
+	ChainFamilyStacks
+	ChainFamilySubsquid
+	ChainFamilyVeChain
 )
 
 func (cf ChainFamily) String() string {
@@ -264,113 +308,201 @@ func (cf ChainFamily) String() string {
 		return "Tron"
 	case ChainFamilySui:
 		return "Sui"
+	case ChainFamilyTezos:
+		return "Tezos"
+	case ChainFamilySubstrate:
+		return "Substrate"
+	case ChainFamilyAleo:
+		return "Aleo"
+	case ChainFamilyAlgorand:
+		return "Algorand"
+	case ChainFamilyArweave:
+		return "Arweave"
+	case ChainFamilyAvalancheP:
+		return "AvalancheP"
+	case ChainFamilyCanton:
+		return "Canton"
+	case ChainFamilyCasper:
+		return "Casper"
+	case ChainFamilyConcordium:
+		return "Concordium"
+	case ChainFamilyDecred:
+		return "Decred"
+	case ChainFamilyFuel:
+		return "Fuel"
+	case ChainFamilyICP:
+		return "ICP"
+	case ChainFamilyION:
+		return "ION"
+	case ChainFamilyIOTA:
+		return "IOTA"
+	case ChainFamilyKaspa:
+		return "Kaspa"
+	case ChainFamilyMina:
+		return "Mina"
+	case ChainFamilyMonero:
+		return "Monero"
+	case ChainFamilyMoralis:
+		return "Moralis"
+	case ChainFamilyMultiversX:
+		return "MultiversX"
+	case ChainFamilyQuai:
+		return "Quai"
+	case ChainFamilySia:
+		return "Sia"
+	case ChainFamilyStacks:
+		return "Stacks"
+	case ChainFamilySubsquid:
+		return "Subsquid"
+	case ChainFamilyVeChain:
+		return "VeChain"
 	default:
 		return fmt.Sprintf("ChainFamily(%d)", int(cf))
 	}
 }
 
-// chainFamilyMap maps chain ID strings (from spec JSON files) to their chain family.
-// Sourced from specs/mainnet-1/specs/ and specs/testnet-2/specs/.
-//
-// INVARIANT: populated at package-init time and never mutated at runtime.
-// Read paths (GetChainFamily, GetChainFamilyOrDefault, ClassifyError) rely on
-// this for lock-free concurrent access. If a future change needs dynamic
-// registration, it must introduce explicit synchronisation — do NOT mutate
-// this map from anywhere other than its literal declaration below.
-var chainFamilyMap = map[string]ChainFamily{
+// rootChainFamilies names the family of each spec that imports nothing, and so has no parent to
+// take one from. Every other spec takes its family from its imports when the router loads its
+// catalog (RegisterChainFamilies): HOD1 and AVALANCHEC import ETH1, so they are EVM; PEP imports
+// DOGE, which imports BTC, so it is Bitcoin. A spec with imports is never listed here, so its family
+// cannot disagree with them: AGR and MOVEMENT once sat here as EVM while importing Cosmos SDK and
+// Aptos, and three hand-kept lists drifted from lava-specs (MAG-3077, Sui mainnet, MAG-5246).
+// TestEveryLavaSpecHasAChainFamily holds lava-specs to both rules.
+var rootChainFamilies = map[string]ChainFamily{
 	// EVM — all jsonrpc chains with EVM execution semantics
-	"ETH1": ChainFamilyEVM, "SEP1": ChainFamilyEVM, "HOL1": ChainFamilyEVM,
-	"ARBITRUM": ChainFamilyEVM, "ARBITRUMN": ChainFamilyEVM, "ARBITRUMS": ChainFamilyEVM,
-	"POLYGON": ChainFamilyEVM, "POLYGONA": ChainFamilyEVM,
-	"BASE": ChainFamilyEVM, "BASES": ChainFamilyEVM,
-	"OPTM": ChainFamilyEVM, "OPTMS": ChainFamilyEVM,
-	"AVAX": ChainFamilyEVM, "AVAXT": ChainFamilyEVM,
-	"AVAXC": ChainFamilyEVM, "AVAXCT": ChainFamilyEVM,
-	"AVAXP": ChainFamilyEVM, "AVAXPT": ChainFamilyEVM,
-	"BSC": ChainFamilyEVM, "BSCT": ChainFamilyEVM,
-	"BLAST": ChainFamilyEVM, "BLASTSP": ChainFamilyEVM,
-	"FTM250": ChainFamilyEVM, "FTM4002": ChainFamilyEVM,
-	"SONIC": ChainFamilyEVM, "SONICT": ChainFamilyEVM,
-	"CELO": ChainFamilyEVM, "ALFAJORES": ChainFamilyEVM,
-	"FUSE": ChainFamilyEVM,
-	"FVM":  ChainFamilyEVM, "FVMT": ChainFamilyEVM,
-	"HEDERA": ChainFamilyEVM, "HEDERAT": ChainFamilyEVM,
-	"HYPERLIQUID": ChainFamilyEVM, "HYPERLIQUIDT": ChainFamilyEVM,
-	"WORLDCHAIN": ChainFamilyEVM, "WORLDCHAINS": ChainFamilyEVM,
-	"AGR": ChainFamilyEVM, "AGRT": ChainFamilyEVM,
-	"BERA": ChainFamilyEVM, "BERAT": ChainFamilyEVM, "BERAT2": ChainFamilyEVM,
-	"CANTO":     ChainFamilyEVM,
-	"KAKAROTT":  ChainFamilyEVM,
-	"SPARK":     ChainFamilyEVM,
-	"ETHBEACON": ChainFamilyEVM,
-	"MOVEMENT":  ChainFamilyEVM, "MOVEMENTT": ChainFamilyEVM,
+	"ETH1": ChainFamilyEVM, "HYPERLIQUID": ChainFamilyEVM, "ETHBEACON": ChainFamilyEVM,
 
 	// Solana
-	"SOLANA": ChainFamilySolana, "SOLANAT": ChainFamilySolana,
+	"SOLANA": ChainFamilySolana,
 
 	// Bitcoin/UTXO
-	"BTC": ChainFamilyBitcoin, "BTCT": ChainFamilyBitcoin,
-	"LTC": ChainFamilyBitcoin, "LTCT": ChainFamilyBitcoin,
-	"DOGE": ChainFamilyBitcoin, "DOGET": ChainFamilyBitcoin,
-	"BCH": ChainFamilyBitcoin, "BCHT": ChainFamilyBitcoin,
+	"BTC": ChainFamilyBitcoin,
 
-	// Cosmos SDK — chains with grpc/rest/tendermintrpc interfaces
-	"COSMOSHUB": ChainFamilyCosmosSDK, "COSMOSHUBT": ChainFamilyCosmosSDK,
-	"LAVA": ChainFamilyCosmosSDK, "LAV1": ChainFamilyCosmosSDK,
-	"AXELAR": ChainFamilyCosmosSDK, "AXELART": ChainFamilyCosmosSDK,
-	"EVMOS": ChainFamilyCosmosSDK, "EVMOST": ChainFamilyCosmosSDK,
-	"OSMOSIS": ChainFamilyCosmosSDK, "OSMOSIST": ChainFamilyCosmosSDK,
-	"JUN1": ChainFamilyCosmosSDK, "JUNT1": ChainFamilyCosmosSDK,
-	"CELESTIA": ChainFamilyCosmosSDK, "CELESTIATA": ChainFamilyCosmosSDK, "CELESTIATM": ChainFamilyCosmosSDK,
-	"STRGZ": ChainFamilyCosmosSDK, "STRGZT": ChainFamilyCosmosSDK,
-	"SECRET": ChainFamilyCosmosSDK, "SECRETP": ChainFamilyCosmosSDK,
-	"IBC":       ChainFamilyCosmosSDK,
-	"COSMOSSDK": ChainFamilyCosmosSDK, "COSMOSSDK50": ChainFamilyCosmosSDK,
-	"COSMOSSDK45DEP": ChainFamilyCosmosSDK, "COSMOSSDKFULL": ChainFamilyCosmosSDK,
-	"COSMOSWASM": ChainFamilyCosmosSDK,
-	"ETHERMINT":  ChainFamilyCosmosSDK,
-	"TENDERMINT": ChainFamilyCosmosSDK,
-	"UNIONT":     ChainFamilyCosmosSDK,
+	// Cosmos SDK — the base specs every Cosmos chain imports
+	"IBC": ChainFamilyCosmosSDK, "TENDERMINT": ChainFamilyCosmosSDK, "ETHERMINT": ChainFamilyCosmosSDK,
+	"COSMOSWASM": ChainFamilyCosmosSDK, "COSMOSSDK45DEP": ChainFamilyCosmosSDK,
 
-	// Starknet
-	"STRK": ChainFamilyStarknet, "STRKS": ChainFamilyStarknet,
+	// Starknet — STRKS imports STRK, so it is Starknet through its import
+	"STRK": ChainFamilyStarknet,
 
 	// Aptos
 	"APT1": ChainFamilyAptos,
 
 	// Sui — shares Move heritage with Aptos but has a distinct JSON-RPC surface
-	// and error taxonomy, so it gets its own family. SUI is mainnet, SUIT testnet,
-	// SUID devnet; sui.json declares all three. Listing only the testnet left
-	// mainnet traffic falling through to ChainFamilyUnknown, which skips every
-	// family-scoped matcher — on the network customers actually run.
-	"SUI": ChainFamilySui, "SUIT": ChainFamilySui, "SUID": ChainFamilySui,
+	// and error taxonomy, so it gets its own family.
+	"SUI": ChainFamilySui,
 
 	// NEAR
-	"NEAR": ChainFamilyNEAR, "NEART": ChainFamilyNEAR,
+	"NEAR": ChainFamilyNEAR,
 
 	// XRP
-	"XRP": ChainFamilyXRP, "XRPT": ChainFamilyXRP,
+	"XRP": ChainFamilyXRP,
 
 	// Stellar
-	"XLM": ChainFamilyStellar, "XLMT": ChainFamilyStellar,
+	"XLM": ChainFamilyStellar,
 
 	// TON
-	"TON": ChainFamilyTON, "TONT": ChainFamilyTON,
+	"TON": ChainFamilyTON,
 
 	// Tron — REST-based with own error format (string enums like CONTRACT_EXE_ERROR)
-	"TRX": ChainFamilyTron, "TRXT": ChainFamilyTron,
+	"TRX": ChainFamilyTron,
 
 	// Cardano
-	"CARDANO": ChainFamilyCardano, "CARDANOT": ChainFamilyCardano,
+	"CARDANO": ChainFamilyCardano,
 
-	// Koii
-	"KOII": ChainFamilySolana, "KOIIT": ChainFamilySolana,
+	// Tezos — REST (Octez RPC)
+	"TEZOS": ChainFamilyTezos,
+
+	// Substrate — relay chains, asset hubs and parachains, each its own spec
+	"POLKADOT": ChainFamilySubstrate, "POLKADOTASSETHUB": ChainFamilySubstrate,
+	"KUSAMA": ChainFamilySubstrate, "KUSAMAASSETHUB": ChainFamilySubstrate,
+	"POLYMESH": ChainFamilySubstrate, "ACA": ChainFamilySubstrate, "AVT": ChainFamilySubstrate,
+	"BITTENSOR": ChainFamilySubstrate, "BSX": ChainFamilySubstrate, "ENJ": ChainFamilySubstrate,
+	"ENJIN": ChainFamilySubstrate, "HYDRATION": ChainFamilySubstrate, "LIT": ChainFamilySubstrate,
+	"TRAC": ChainFamilySubstrate, "XRT": ChainFamilySubstrate,
+
+	// One chain each
+	"ALEO": ChainFamilyAleo, "ALGORAND": ChainFamilyAlgorand, "ARWEAVE": ChainFamilyArweave,
+	"CANTON": ChainFamilyCanton, "CASPER": ChainFamilyCasper, "CONCORDIUM": ChainFamilyConcordium,
+	"DCR": ChainFamilyDecred, "FUELNETWORK": ChainFamilyFuel, "ICP": ChainFamilyICP,
+	"ION": ChainFamilyION, "IOTA": ChainFamilyIOTA, "KASPA": ChainFamilyKaspa,
+	"MINA": ChainFamilyMina, "MORALIS": ChainFamilyMoralis, "MULTIVERSX": ChainFamilyMultiversX,
+	"QUAI": ChainFamilyQuai, "SC": ChainFamilySia, "SQDSUBGRAPH": ChainFamilySubsquid,
+	"STACKS": ChainFamilyStacks, "VECHAIN": ChainFamilyVeChain,
+	// The P-Chain's platform.* API; the EVM C-Chain is AVALANCHEC, which imports ETH1.
+	"AVALANCHEP": ChainFamilyAvalancheP,
+	// monero.json imports nothing and monerod speaks JSON-RPC 2.0: not a Bitcoin Core derivative.
+	"MONERO": ChainFamilyMonero,
+}
+
+// chainFamilies is the family of every chain id the router can classify: rootChainFamilies, plus
+// every spec of each catalog the router has loaded. It is nil until the first catalog loads, and
+// GetChainFamily reads rootChainFamilies until then.
+//
+// Thread safety: readers load the map without a lock on the classification path, so a published
+// map is never written. RegisterChainFamilies builds a new map and swaps it in, and
+// chainFamiliesWriteMu keeps two registrations from losing each other's chains.
+var (
+	chainFamilies        atomic.Pointer[map[string]ChainFamily]
+	chainFamiliesWriteMu sync.Mutex
+)
+
+// RegisterChainFamilies gives every spec in specs its family, so a chain is classified by its
+// family's rows from the moment its spec loads, with no list to update when lava-specs adds one. A
+// spec in rootChainFamilies keeps that family. Any other takes the family of its first import that
+// has one, following the imports' own imports: CANTO imports ETH1 first and is EVM, EVMOS imports
+// COSMOSSDK50 first and is Cosmos SDK. A spec none of whose ancestors has a family is left out and
+// reads as ChainFamilyUnknown, as an unlisted chain always has. The same catalog registered twice
+// changes nothing, so every endpoint registers the catalog it loaded.
+func RegisterChainFamilies(specs map[string]spectypes.Spec) {
+	resolved := make(map[string]ChainFamily, len(specs))
+	for index := range specs {
+		if family, ok := resolveChainFamily(index, specs, map[string]bool{}); ok {
+			resolved[index] = family
+		}
+	}
+
+	chainFamiliesWriteMu.Lock()
+	defer chainFamiliesWriteMu.Unlock()
+	var families map[string]ChainFamily
+	if registered := chainFamilies.Load(); registered != nil {
+		families = maps.Clone(*registered)
+	} else {
+		families = maps.Clone(rootChainFamilies)
+	}
+	maps.Copy(families, resolved)
+	chainFamilies.Store(&families)
+}
+
+// resolveChainFamily is index's family: its rootChainFamilies entry, else the family of the first of
+// its imports that resolves to one. visiting holds the specs being followed, so an import loop, which
+// spec expansion refuses anyway, ends here instead of recursing forever.
+func resolveChainFamily(index string, specs map[string]spectypes.Spec, visiting map[string]bool) (ChainFamily, bool) {
+	if family, ok := rootChainFamilies[index]; ok {
+		return family, true
+	}
+	spec, ok := specs[index]
+	if !ok || visiting[index] {
+		return ChainFamilyUnknown, false
+	}
+	visiting[index] = true
+	defer delete(visiting, index)
+	for _, parent := range spec.Imports {
+		if family, ok := resolveChainFamily(parent, specs, visiting); ok {
+			return family, true
+		}
+	}
+	return ChainFamilyUnknown, false
 }
 
 // GetChainFamily returns the chain family for a given chain ID.
 // Returns ok=false for unknown chains; the caller is responsible for handling that case.
 func GetChainFamily(chainID string) (ChainFamily, bool) {
-	family, ok := chainFamilyMap[chainID]
+	families := rootChainFamilies
+	if registered := chainFamilies.Load(); registered != nil {
+		families = *registered
+	}
+	family, ok := families[chainID]
 	return family, ok
 }
 
@@ -378,12 +510,79 @@ func GetChainFamily(chainID string) (ChainFamily, bool) {
 // or ChainFamilyUnknown if the chain is not registered. Defaulting to a concrete
 // family (e.g. EVM) would silently inherit that family's Tier-2 matchers for
 // unregistered chains — the sentinel ensures Tier-2 lookups miss and classification
-// falls back to transport-scoped Tier-1 matchers instead.
+// falls back to transport-scoped Tier-1 matchers instead. On REST the sentinel reads every
+// node software's REST chain rows first (chainInterfaceErrorMappings).
 func GetChainFamilyOrDefault(chainID string) ChainFamily {
-	if family, ok := chainFamilyMap[chainID]; ok {
+	if family, ok := GetChainFamily(chainID); ok {
 		return family
 	}
 	return ChainFamilyUnknown
+}
+
+// ChainScope is what the classifier knows about the chain a reply came from (ClassifyErrorIn): its
+// family, and whether it serves EVM JSON-RPC.
+type ChainScope struct {
+	// Family picks the chain rows read first, and the generic rows scoped to families (onlyOn).
+	Family ChainFamily
+	// ServesEVMJSONRPC picks the generic rows in the EVM node software's words (onlyWhereEVMJSONRPC).
+	// It holds on a chain of the EVM or Quai family, and on any chain whose spec enables
+	// eth_sendRawTransaction (RegisterEVMJSONRPCChain): such a chain's node writes those words,
+	// whatever its family. Sei's node, on a chain of the Cosmos SDK family, answers a duplicate with
+	// geth's -32000 "already known".
+	ServesEVMJSONRPC bool
+}
+
+// FamilyScope is the scope of a chain known by its family alone: it serves EVM JSON-RPC when the
+// family is EVM or Quai.
+func FamilyScope(family ChainFamily) ChainScope {
+	return ChainScope{Family: family, ServesEVMJSONRPC: family == ChainFamilyEVM || family == ChainFamilyQuai}
+}
+
+// ChainScopeOf is chainID's scope: its family, and whether it serves EVM JSON-RPC by its family or by
+// its spec. A chain whose spec has not loaded is scoped by its family alone.
+func ChainScopeOf(chainID string) ChainScope {
+	scope := FamilyScope(GetChainFamilyOrDefault(chainID))
+	if registered := evmJSONRPCChains.Load(); registered != nil && (*registered)[chainID] {
+		scope.ServesEVMJSONRPC = true
+	}
+	return scope
+}
+
+// evmJSONRPCWriteMethod is the method whose place in a chain's spec says the chain serves EVM
+// JSON-RPC.
+const evmJSONRPCWriteMethod = "eth_sendRawTransaction"
+
+// evmJSONRPCChains says, for each chain whose spec the router has loaded, whether that spec enables
+// eth_sendRawTransaction. Readers load it without a lock on the classification path, as they do
+// chainFamilies, so a published map is never written.
+var (
+	evmJSONRPCChains        atomic.Pointer[map[string]bool]
+	evmJSONRPCChainsWriteMu sync.Mutex
+)
+
+// RegisterEVMJSONRPCChain records whether spec, expanded with its imports as the chain parser reads
+// it, enables eth_sendRawTransaction in an enabled JSON-RPC collection. The router registers each
+// spec it loads, so a chain that adds EVM JSON-RPC in lava-specs reads the EVM node software's rows
+// from then on, with no list to update.
+func RegisterEVMJSONRPCChain(spec spectypes.Spec) {
+	serves := false
+	for _, collection := range spec.ApiCollections {
+		if !collection.Enabled || collection.CollectionData.ApiInterface != spectypes.APIInterfaceJsonRPC {
+			continue
+		}
+		for _, api := range collection.Apis {
+			serves = serves || (api.Enabled && api.Name == evmJSONRPCWriteMethod)
+		}
+	}
+
+	evmJSONRPCChainsWriteMu.Lock()
+	defer evmJSONRPCChainsWriteMu.Unlock()
+	chains := map[string]bool{}
+	if registered := evmJSONRPCChains.Load(); registered != nil {
+		chains = maps.Clone(*registered)
+	}
+	chains[spec.Index] = serves
+	evmJSONRPCChains.Store(&chains)
 }
 
 // ---------------------------------------------------------------------------
@@ -440,6 +639,19 @@ func (m codeEqualsMatcher) Matches(errorCode int, _ string) bool {
 
 func CodeEquals(code int) ErrorMatcher {
 	return codeEqualsMatcher{code: code}
+}
+
+// CodeInRange matches an error code from low to high, both included (e.g., any HTTP 5xx).
+type codeInRangeMatcher struct {
+	low, high int
+}
+
+func (m codeInRangeMatcher) Matches(errorCode int, _ string) bool {
+	return errorCode >= m.low && errorCode <= m.high
+}
+
+func CodeInRange(low, high int) ErrorMatcher {
+	return codeInRangeMatcher{low: low, high: high}
 }
 
 // MessageContains matches a case-insensitive substring in the error message.
@@ -499,34 +711,66 @@ func CodeAndMessage(code int, substring string) ErrorMatcher {
 	return codeAndMessageMatcher{code: code, substring: strings.ToLower(substring)}
 }
 
-// HTTPStatusContains matches an HTTP status code in the error message with non-digit
-// boundary checks. This prevents false positives like "500" matching inside "25001500".
-// Prefer structured status codes (CodeEquals) when the HTTP status is available as an int.
+// HTTPStatusContains matches an HTTP status in an error message where the router wrote it, and
+// nowhere else. A number inside the node's own text is not a status: a Cosmos log's "500uatom" or
+// "channel-429", a sequence number or a height read as one blamed the endpoint or held every
+// provider off (MAG-5324). Prefer structured status codes (CodeEquals) when the HTTP status is
+// available as an int.
+//
+// The status must follow one of httpStatusLeads at the start of the message, and end at a character
+// that is neither a letter nor a digit. A status anywhere else is not read, not even one in
+// parentheses: a node's text can say "(HTTP 503)" as well, and read there it blamed the endpoint as
+// "500uatom" did. The router writes one only in a refused WebSocket upgrade's text ("websocket: bad
+// handshake (HTTP status 503)") and in the reasons it releases a session with ("upstream returned a
+// node error (HTTP 503)"). The reasons reach only UsedProviders.RemoveUsed, which decides the same
+// either way, and the upgrade's text only relay_end's record of a subscription attempt, which keeps
+// a 429 by its "Too Many Requests" and records a refused 5xx as UNKNOWN_ERROR.
 type httpStatusMatcher struct {
 	status string
 }
 
-func (m httpStatusMatcher) Matches(_ int, errorMessage string) bool {
-	target := m.status
-	msg := errorMessage
-	for {
-		idx := strings.Index(msg, target)
-		if idx < 0 {
-			return false
+// httpStatusLeads are what the router writes right before a status at the start of a message,
+// lowercase:
+//   - "http " and "http status ": the prefix the JSON-RPC sender and ExtractNodeErrorDetails put on
+//     the message of a non-2xx reply ("HTTP 503: …"), and routersession.HTTPStatusError's own text
+//     ("HTTP 503 Service Unavailable");
+//   - GRPCGatewayStatusText: grpc-go's status for a gateway's plain HTTP reply;
+//   - StatusCodeError429's and StatusCodeError504's text, which RateLimited puts in front of the
+//     error it types;
+//   - nothing: the status line Go's HTTP client reads, as rpcclient.HTTPError prints it ("503
+//     Service Unavailable: <body>").
+var httpStatusLeads = []string{"http status ", "http ", GRPCGatewayStatusText + ": ", "disallowed status code error (", ""}
+
+// grpcNodeErrorRecordLead opens the JSON the direct gRPC sender keeps as the reply to a node's status
+// (routersession.GRPCNodeErrorResponse), lowercase. The results manager classifies that JSON as the
+// reply's text, since a gRPC node error carries no message of its own. The status message follows
+// it, so the leads above apply after it as they do at the start of the message the sender
+// classifies: a gateway's HTTP 500 is read as a 500 in the record too, not only by the sender.
+const grpcNodeErrorRecordLead = `{"error_message":"`
+
+func (m httpStatusMatcher) Matches(errorCode int, errorMessage string) bool {
+	return m.matchesLowered(errorCode, strings.ToLower(errorMessage))
+}
+
+func (m httpStatusMatcher) matchesLowered(_ int, loweredMessage string) bool {
+	start := strings.TrimPrefix(loweredMessage, grpcNodeErrorRecordLead)
+	for _, lead := range httpStatusLeads {
+		if rest, ok := strings.CutPrefix(start, lead); ok && m.startsWithStatus(rest) {
+			return true
 		}
-		// Check that the character before the match (if any) is not a digit
-		if idx > 0 && msg[idx-1] >= '0' && msg[idx-1] <= '9' {
-			msg = msg[idx+len(target):]
-			continue
-		}
-		// Check that the character after the match (if any) is not a digit
-		end := idx + len(target)
-		if end < len(msg) && msg[end] >= '0' && msg[end] <= '9' {
-			msg = msg[end:]
-			continue
-		}
-		return true
 	}
+	return false
+}
+
+// startsWithStatus reports whether text opens with the status as a whole word: "503", "503:" or
+// "503 Service Unavailable", never "5030" or "500uatom".
+func (m httpStatusMatcher) startsWithStatus(text string) bool {
+	rest, ok := strings.CutPrefix(text, m.status)
+	if !ok || rest == "" {
+		return ok
+	}
+	c := rest[0]
+	return !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z')
 }
 
 func HTTPStatusContains(status int) ErrorMatcher {
@@ -549,20 +793,61 @@ func GRPCCodeEquals(code uint32) ErrorMatcher {
 	return grpcCodeMatcher{code: code}
 }
 
+// GRPCGatewayStatusText is the text grpc-go writes into a status it made up itself, for a reply that
+// was not gRPC at all: a gateway's plain HTTP error in front of the node (grpc-go
+// internal/transport/http2_client.go, the branch for a non-gRPC reply). The code of such a status is
+// grpc-go's reading of the HTTP status (a 400 becomes INTERNAL), not one the node sent. Lowercase.
+const GRPCGatewayStatusText = "unexpected http status code received from server"
+
+// GRPCRequestDecodeTexts are the texts a node's gRPC server writes into the INTERNAL it answers when
+// it cannot decode the request message:
+//   - grpc-go: "grpc: error unmarshalling request" up to v1.82 (server.go), and "grpc: failed to
+//     unmarshal the received message" from v1.82 on (rpc_util.go, recv).
+//   - tonic, the Rust server Sui and Concordium nodes run: prost's decode error, "failed to decode
+//     Protobuf message: <reason>". Read from a Sui fullnode and a Concordium node on 19 Nov 2026,
+//     for a cut-off field ("buffer underflow") and a wire type that does not exist ("invalid wire
+//     type value: 7").
+//
+// The router's own gRPC client never decodes a reply (it carries the wire bytes), so on the direct
+// relay path each text is the node's server refusing the request's bytes. Lowercase.
+var GRPCRequestDecodeTexts = []string{
+	"grpc: error unmarshalling request",
+	"grpc: failed to unmarshal the received message",
+	"failed to decode protobuf message",
+}
+
+// GRPCNodeCodeEquals matches a gRPC status code the node sent: GRPCCodeEquals, except for a status
+// grpc-go made up from a gateway's HTTP reply (GRPCGatewayStatusText). No node answered that reply.
+type grpcNodeCodeMatcher struct {
+	code uint32
+}
+
+func (m grpcNodeCodeMatcher) Matches(errorCode int, errorMessage string) bool {
+	return m.matchesLowered(errorCode, strings.ToLower(errorMessage))
+}
+
+func (m grpcNodeCodeMatcher) matchesLowered(errorCode int, loweredMessage string) bool {
+	return grpcCodeMatcher(m).Matches(errorCode, "") && !strings.Contains(loweredMessage, GRPCGatewayStatusText)
+}
+
+func GRPCNodeCodeEquals(code uint32) ErrorMatcher {
+	return grpcNodeCodeMatcher{code: code}
+}
+
 // ---------------------------------------------------------------------------
 // Error mapping entry
 // ---------------------------------------------------------------------------
 
 type errorMapping struct {
-	Matcher   ErrorMatcher
-	LavaError *LavaError
+	Matcher     ErrorMatcher
+	RouterError *RouterError
 }
 
 // ---------------------------------------------------------------------------
 // Reserved error codes
 // ---------------------------------------------------------------------------
 
-// LavaErrorUnknown is the fallback for unclassified errors.
+// RouterErrorUnknown is the fallback for unclassified errors.
 // Category is External because unmatched errors are node pass-throughs.
 //
 // Retryable is intentionally TRUE: retrying unknowns is the deliberate
@@ -586,7 +871,7 @@ type errorMapping struct {
 // production, the right response is to add a matcher for it in
 // error_classifier.go (demoting it from Unknown to a specific code with
 // the appropriate Retryable flag), not to flip this default.
-var LavaErrorUnknown = &LavaError{
+var RouterErrorUnknown = &RouterError{
 	Code: 0, Name: "UNKNOWN_ERROR", Category: CategoryExternal,
 	Description: "Unclassified error — no matcher matched", Retryable: true,
 	// An error nobody matched proves nothing about whether the request left this process, and for
@@ -601,21 +886,21 @@ var LavaErrorUnknown = &LavaError{
 
 // INVARIANT: errorRegistry and errorRegistryName are populated exclusively at
 // package-init time via registerError() calls from the var declarations in
-// error_codes.go. After init, they are read-only — getLavaError() and
-// getLavaErrorByName() access them without locking and rely on this invariant.
+// error_codes.go. After init, they are read-only — getRouterError() and
+// getRouterErrorByName() access them without locking and rely on this invariant.
 // Do NOT introduce runtime mutations without adding explicit synchronisation.
 var (
-	errorRegistry     = map[uint32]*LavaError{LavaErrorUnknown.Code: LavaErrorUnknown}
-	errorRegistryName = map[string]*LavaError{LavaErrorUnknown.Name: LavaErrorUnknown}
+	errorRegistry     = map[uint32]*RouterError{RouterErrorUnknown.Code: RouterErrorUnknown}
+	errorRegistryName = map[string]*RouterError{RouterErrorUnknown.Name: RouterErrorUnknown}
 )
 
-func registerError(le *LavaError) *LavaError {
-	// Code 0 is reserved for LavaErrorUnknown, which is wired into the registry
+func registerError(le *RouterError) *RouterError {
+	// Code 0 is reserved for RouterErrorUnknown, which is wired into the registry
 	// directly (not via registerError). Rejecting Code 0 here with an explicit
 	// message avoids a confusing "duplicate error code: 0 (UNKNOWN_ERROR)" panic
 	// when a new error is accidentally declared with Code: 0.
 	if le.Code == 0 {
-		panic(fmt.Sprintf("error code 0 is reserved for LavaErrorUnknown; %s must use a non-zero code", le.Name))
+		panic(fmt.Sprintf("error code 0 is reserved for RouterErrorUnknown; %s must use a non-zero code", le.Name))
 	}
 	if existing, exists := errorRegistry[le.Code]; exists {
 		panic(fmt.Sprintf("duplicate error code: %d — %s conflicts with existing %s", le.Code, le.Name, existing.Name))
@@ -628,116 +913,124 @@ func registerError(le *LavaError) *LavaError {
 	return le
 }
 
-// LavaWrappedError wraps a LavaError with context, supporting errors.Is matching.
-type LavaWrappedError struct {
-	LavaErr *LavaError
-	Context string
+// RouterErrorByName is the registry's error of that name ("NODE_RATE_LIMITED"), which a spec row's
+// `error` names (PRD §2.2; MAG-5597). ok is false for a name the registry does not have. Lock-free:
+// the registry is read-only after package init (see the INVARIANT above).
+func RouterErrorByName(name string) (*RouterError, bool) {
+	routerError, ok := errorRegistryName[name]
+	return routerError, ok
+}
+
+// RouterWrappedError wraps a RouterError with context, supporting errors.Is matching.
+type RouterWrappedError struct {
+	RouterErr *RouterError
+	Context   string
 	// cause is the error this classification was derived from, retained so sentinel
 	// checks (errors.Is(err, context.Canceled), net.Error, syscall errnos) still work
-	// on the far side of classification. Constructing with NewLavaError leaves it nil
+	// on the far side of classification. Constructing with NewRouterError leaves it nil
 	// and only the Context string survives — which is exactly how the relay-race
-	// cancellation carve-out silently died (MAG-2648). Prefer NewLavaErrorWrapping
+	// cancellation carve-out silently died (MAG-2648). Prefer NewRouterErrorWrapping
 	// whenever the original error is in hand.
 	cause error
 }
 
-// Every method below guards e.LavaErr. The constructors always set it today, so these are
+// Every method below guards e.RouterErr. The constructors always set it today, so these are
 // latent — but a nil there fails in three different ways (Error panics inside a logging
 // call, Is silently mismatches, As hands back a nil AND halts the walk), and this type's
 // whole reason for existing is that a quietly unreachable resolution path is expensive.
 
-func (e *LavaWrappedError) Error() string {
+func (e *RouterWrappedError) Error() string {
 	if e == nil {
 		return ""
 	}
-	if e.LavaErr == nil {
+	if e.RouterErr == nil {
 		return e.Context
 	}
 	if e.Context != "" {
-		return fmt.Sprintf("%s: %s", e.Context, e.LavaErr.Description)
+		return fmt.Sprintf("%s: %s", e.Context, e.RouterErr.Description)
 	}
-	return e.LavaErr.Error()
+	return e.RouterErr.Error()
 }
 
-func (e *LavaWrappedError) Is(target error) bool {
-	if e == nil || e.LavaErr == nil {
+func (e *RouterWrappedError) Is(target error) bool {
+	if e == nil || e.RouterErr == nil {
 		return false
 	}
-	if t, ok := target.(*LavaError); ok {
-		return e.LavaErr.Code == t.Code
+	if t, ok := target.(*RouterError); ok {
+		return e.RouterErr.Code == t.Code
 	}
 	return false
 }
 
 // Unwrap returns the original cause when one was retained, else the classification.
 //
-// Returning e.LavaErr unconditionally was the MAG-2648 bug: the cause's sentinel
+// Returning e.RouterErr unconditionally was the MAG-2648 bug: the cause's sentinel
 // (context.Canceled) became unreachable, so the relay-race carve-out could never fire.
 //
 // The multi-error form (Unwrap() []error) looks like the tidier fix and is NOT used
 // here on purpose: errors.Unwrap — the singular one — is documented to return nil for
 // multi-unwrap types, which would silently break every caller walking a chain with it,
 // including the sentinel walker in utils/score/score_errors.go. Keeping the singular
-// form preserves that traversal; the LavaErr branch it displaces stays reachable
+// form preserves that traversal; the RouterErr branch it displaces stays reachable
 // through Is and As below, so nothing loses a path.
-func (e *LavaWrappedError) Unwrap() error {
+func (e *RouterWrappedError) Unwrap() error {
 	if e == nil {
 		return nil
 	}
 	if e.cause != nil {
 		return e.cause
 	}
-	if e.LavaErr == nil {
+	if e.RouterErr == nil {
 		// Returning a typed nil here would hand back a non-nil error interface holding a
-		// nil *LavaError, and the next errors.Is would call LavaError.Is on a nil receiver.
+		// nil *RouterError, and the next errors.Is would call RouterError.Is on a nil receiver.
 		return nil
 	}
-	return e.LavaErr
+	return e.RouterErr
 }
 
-// As keeps the *LavaError reachable via errors.As even when Unwrap yields the cause
+// As keeps the *RouterError reachable via errors.As even when Unwrap yields the cause
 // instead. Without this, retaining a cause would quietly remove a resolution path that
 // worked before — the same species of silent reachability loss this fix exists to undo.
 // Guarding on nil is load-bearing, not defensive noise: returning true with a nil
-// *LavaError would both hand the caller a nil AND stop errors.As walking to a real one
+// *RouterError would both hand the caller a nil AND stop errors.As walking to a real one
 // deeper in the chain — strictly worse than never matching.
-func (e *LavaWrappedError) As(target any) bool {
-	if e == nil || e.LavaErr == nil {
+func (e *RouterWrappedError) As(target any) bool {
+	if e == nil || e.RouterErr == nil {
 		return false
 	}
-	if t, ok := target.(**LavaError); ok {
-		*t = e.LavaErr
+	if t, ok := target.(**RouterError); ok {
+		*t = e.RouterErr
 		return true
 	}
 	return false
 }
 
-// NewLavaError creates an error that wraps a LavaError with optional context.
-// Supports errors.Is(err, LavaErrorSomething) matching by code.
+// NewRouterError creates an error that wraps a RouterError with optional context.
+// Supports errors.Is(err, RouterErrorSomething) matching by code.
 //
 // This constructor keeps no cause, so sentinel checks against the underlying error
-// will NOT match. Use NewLavaErrorWrapping when the original error is available.
-func NewLavaError(lavaErr *LavaError, context string) error {
-	return &LavaWrappedError{LavaErr: lavaErr, Context: context}
+// will NOT match. Use NewRouterErrorWrapping when the original error is available.
+func NewRouterError(routerErr *RouterError, context string) error {
+	return &RouterWrappedError{RouterErr: routerErr, Context: context}
 }
 
-// NewLavaErrorWrapping is NewLavaError that retains the original error, so both
-// errors.Is(err, LavaErrorSomething) and errors.Is(err, <sentinel of the cause>)
+// NewRouterErrorWrapping is NewRouterError that retains the original error, so both
+// errors.Is(err, RouterErrorSomething) and errors.Is(err, <sentinel of the cause>)
 // resolve. The Context string is derived from the cause, preserving the message
-// shape NewLavaError(classified, err.Error()) produced.
-func NewLavaErrorWrapping(lavaErr *LavaError, cause error) error {
+// shape NewRouterError(classified, err.Error()) produced.
+func NewRouterErrorWrapping(routerErr *RouterError, cause error) error {
 	if cause == nil {
-		return &LavaWrappedError{LavaErr: lavaErr}
+		return &RouterWrappedError{RouterErr: routerErr}
 	}
-	return &LavaWrappedError{LavaErr: lavaErr, Context: cause.Error(), cause: cause}
+	return &RouterWrappedError{RouterErr: routerErr, Context: cause.Error(), cause: cause}
 }
 
-// AsLavaError extracts the *LavaError from the first LavaWrappedError in err's chain, or
-// returns nil if there is none. A bare *LavaError in the chain does not count.
-func AsLavaError(err error) *LavaError {
-	var wrapped *LavaWrappedError
+// AsRouterError extracts the *RouterError from the first RouterWrappedError in err's chain, or
+// returns nil if there is none. A bare *RouterError in the chain does not count.
+func AsRouterError(err error) *RouterError {
+	var wrapped *RouterWrappedError
 	if errors.As(err, &wrapped) {
-		return wrapped.LavaErr
+		return wrapped.RouterErr
 	}
 	return nil
 }

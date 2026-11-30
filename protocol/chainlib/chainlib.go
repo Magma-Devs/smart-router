@@ -2,14 +2,15 @@ package chainlib
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
 	"github.com/magma-Devs/smart-router/protocol/common"
-	"github.com/magma-Devs/smart-router/protocol/lavasession"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 )
@@ -32,7 +33,7 @@ func NewChainParser(apiInterface string) (chainParser ChainParser, err error) {
 
 func NewChainListener(
 	ctx context.Context,
-	listenEndpoint *lavasession.RPCEndpoint,
+	listenEndpoint *routersession.RPCEndpoint,
 	relaySender RelaySender,
 	healthReporter HealthReporter,
 	rpcConsumerLogs *metrics.RPCConsumerLogs,
@@ -59,6 +60,9 @@ type ChainParser interface {
 	ParseMsg(url string, data []byte, connectionType string, metadata []pairingtypes.Metadata, extensionInfo extensionslib.ExtensionInfo) (ChainMessage, error)
 	SetSpec(spec spectypes.Spec)
 	ChainBlockStats() (allowedBlockLagForQosSync int64, averageBlockTime time.Duration, blockDistanceForFinalizedData, blocksInFinalizationProof uint32)
+	// FinalityField is the reply field by which the chain's nodes say whether an answer is
+	// final, and the raw JSON value that means final; both empty when the spec names none.
+	FinalityField() (path, finalValue string)
 	GetParsingByTag(tag spectypes.FUNCTION_TAG) (parsing *spectypes.ParseDirective, apiCollection *spectypes.ApiCollection, existed bool)
 	GetParsingByTagForCollection(tag spectypes.FUNCTION_TAG, addons []string, internalPath string, allowBaseFallback bool) (parsing *spectypes.ParseDirective, apiCollection *spectypes.ApiCollection, existed bool)
 	IsTagInCollection(tag spectypes.FUNCTION_TAG, collectionKey CollectionKey) bool
@@ -112,6 +116,11 @@ type ChainMessage interface {
 	UpdateEarliestInMessage(incomingEarliest int64) bool
 	SetExtension(extension *spectypes.Extension)
 	GetUsedDefaultValue() bool
+	// HasBlocklessElement reports whether an element of the request names no block and so took
+	// no part in its requested block: a gas price batched with a read of block N asks for block
+	// N, but N being final says nothing about the gas price. The cache never writes such a request
+	// as final (MAG-4650).
+	HasBlocklessElement() bool
 	// IsBatch returns true if this is a batch request (e.g., JSON-RPC batch)
 	IsBatch() bool
 
@@ -145,6 +154,13 @@ type GRPCSubscriptionManager interface {
 	// firstReply is the router's acknowledgement, carrying the assigned subscription
 	// id in its metadata. Its payload is deliberately not forwarded on the wire —
 	// see grpcproxy.StreamResponse.Metadata.
+	//
+	// err is for the router's log and relay_end: the client gets the listener's own
+	// status (grpcSubscriptionStartStatus). A subscription turned away at a limit wraps
+	// ErrSubscriptionLimitReached. A request the method's input message does not read wraps
+	// ErrSubscriptionRequestNotValidJSON, or GrpcRequestNotProtobufError for a binary one, and a
+	// method the node does not describe as server-streaming wraps
+	// ErrSubscriptionMethodNotServerStreaming.
 	StartSubscription(
 		ctx context.Context,
 		chainMessage ChainMessage,
@@ -161,6 +177,30 @@ type GRPCSubscriptionManager interface {
 	// so the listener never has to reproduce the manager's key format.
 	ClientKey(dappID, consumerIp, connectionUniqueId string) string
 }
+
+// ErrSubscriptionLimitReached is what a GRPCSubscriptionManager wraps when it turns a
+// subscription away at its per-client or its global limit.
+var ErrSubscriptionLimitReached = errors.New("subscription limit reached")
+
+// ErrSubscriptionRequestNotValidJSON is what a GRPCSubscriptionManager wraps when a JSON request is
+// not JSON the method's input message reads: a value of the wrong type, a field the message does
+// not have, or a body that does not parse. A binary request the input message does not read wraps
+// GrpcRequestNotProtobufError instead. Either is the client's to fix, so the client gets
+// INVALID_ARGUMENT with the sentence, and is not asked to resubscribe with the same request.
+var ErrSubscriptionRequestNotValidJSON = errors.New("the request message is not valid JSON for the method")
+
+// ErrSubscriptionMethodNotServerStreaming is what a GRPCSubscriptionManager wraps when the node
+// does not describe the method as server-streaming, so there is no stream to subscribe to. The
+// client gets UNIMPLEMENTED with the sentence.
+var ErrSubscriptionMethodNotServerStreaming = errors.New("the method is not a server-streaming method")
+
+// ErrSubscriptionRequestDoesNotDecode is a gRPC subscription whose binary request the method's
+// input message does not decode with the method's definition: a field sent with another wire type
+// than its type has, a proto2 required field missing, or bytes cut short. The listener's check of a
+// binary body reads its wire format, which a body like this can pass, so it is not "not a valid
+// protobuf message"; the subscription's request is decoded before it is sent, and the decoder's
+// reason goes to the log and relay_end. The listener answers it INVALID_ARGUMENT with this sentence.
+var ErrSubscriptionRequestDoesNotDecode = errors.New("the request message does not decode as the method's input message")
 
 // GRPCSubscriptionEndReporter is an optional interface on GRPCSubscriptionManager. A
 // manager that gives up on a subscription, rather than seeing its upstream end, reports
@@ -183,6 +223,16 @@ type GRPCSubscriptionProvider interface {
 	// rather than a nil concrete pointer, which would satisfy the interface and slip
 	// past the caller's nil check.
 	GetGRPCSubscriptionManager() GRPCSubscriptionManager
+}
+
+// GRPCCallShapes is an optional interface on RelaySender, like GRPCSubscriptionProvider. The gRPC
+// listener asks it the shape of each call before reading the call's first message, to refuse the
+// shapes the router does not serve before any provider is asked (MAG-5133).
+type GRPCCallShapes interface {
+	// GRPCCallShape reads the shape of method ("service/method") from a definition the router
+	// already holds, without asking any node and without waiting. known is false when it holds
+	// none.
+	GRPCCallShape(method string) (clientStreams, serverStreams, known bool)
 }
 
 type RelaySender interface {
@@ -240,7 +290,7 @@ type ChainProxy interface {
 	SendNodeMsg(ctx context.Context, chainMessage ChainMessageForSend) (relayReply *RelayReplyWrapper, err error) // has to be thread safe, reuse code within ParseMsg as common functionality
 }
 
-func GetChainRouter(ctx context.Context, nConns uint, rpcProviderEndpoint *lavasession.RPCProviderEndpoint, chainParser ChainParser) (ChainRouter, error) {
+func GetChainRouter(ctx context.Context, nConns uint, rpcProviderEndpoint *routersession.RPCProviderEndpoint, chainParser ChainParser) (ChainRouter, error) {
 	proxyConstructor, err := chainProxyConstructor(rpcProviderEndpoint.ApiInterface)
 	if err != nil {
 		return nil, err

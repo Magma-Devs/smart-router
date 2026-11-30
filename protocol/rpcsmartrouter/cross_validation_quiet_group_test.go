@@ -11,12 +11,12 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
 	"github.com/magma-Devs/smart-router/protocol/common"
-	"github.com/magma-Devs/smart-router/protocol/lavaprotocol"
-	"github.com/magma-Devs/smart-router/protocol/lavasession"
 	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
 	"github.com/magma-Devs/smart-router/protocol/qos"
 	"github.com/magma-Devs/smart-router/protocol/relaycore"
 	"github.com/magma-Devs/smart-router/protocol/relaycoretest"
+	"github.com/magma-Devs/smart-router/protocol/relayprotocol"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/stretchr/testify/require"
@@ -38,6 +38,9 @@ type quietGroupRequest struct {
 	processor  *relaycore.RelayProcessor
 	tasks      chan relaycore.RelayStateSendInstructions
 	nodeGroups map[string]string
+	// started is read before the state machine starts, so it is never later than the clocks of the
+	// budget and the attempt window.
+	started time.Time
 }
 
 // startQuietGroupRequest starts a request under a policy of agreement 2 and min-groups 2 that is sent to every
@@ -69,30 +72,33 @@ func startQuietGroupRequest(t *testing.T, budget, window time.Duration, nodeGrou
 	}}})
 	require.NoError(t, err)
 
-	usedProviders := lavasession.NewUsedProviders(nil)
+	usedProviders := routersession.NewUsedProviders(nil)
 	stateMachine, err := NewSmartRouterRelayStateMachineWithPolicy(ctx, usedProviders,
 		&quietGroupSender{budget: budget, window: window}, protocolMessage, nil, false, resolver, "ETH1", "jsonrpc")
 	require.NoError(t, err)
 	require.Equal(t, relaycore.CrossValidation, stateMachine.GetSelection())
 	relayProcessor := relaycore.NewRelayProcessor(ctx, stateMachine.GetCrossValidationParams(),
 		relaycoretest.RelayProcessorMetrics, relaycoretest.RelayProcessorMetrics, stateMachine)
+	// The state machine starts the attempt window's ticker as soon as it has queued the first batch,
+	// and the channel is buffered, so the ticker can start before this test even reads that batch.
+	started := time.Now()
 	relayTaskChannel, err := relayProcessor.GetRelayTaskChannel()
 	require.NoError(t, err)
 
 	first := <-relayTaskChannel
 	require.False(t, first.IsDone())
 	require.Equal(t, len(nodeGroups), first.NumOfProviders)
-	sessions := lavasession.ConsumerSessionsMap{}
+	sessions := routersession.ConsumerSessionsMap{}
 	queried := make([]string, 0, len(nodeGroups))
 	for node := range nodeGroups {
-		sessions[node] = &lavasession.SessionInfo{}
+		sessions[node] = &routersession.SessionInfo{}
 		queried = append(queried, node)
 	}
 	usedProviders.AddUsed(sessions, nil)
 	relayProcessor.SetCrossValidationQueriedProviders(queried)
 	relayProcessor.SetCrossValidationGroupLayout(nodeGroups, groupsBelowThreshold(groupSizes, agreementThreshold))
 	relayProcessor.UpdateBatch(nil)
-	return &quietGroupRequest{processor: relayProcessor, tasks: relayTaskChannel, nodeGroups: nodeGroups}
+	return &quietGroupRequest{processor: relayProcessor, tasks: relayTaskChannel, nodeGroups: nodeGroups, started: started}
 }
 
 func (r *quietGroupRequest) answer(node, data string) {
@@ -147,7 +153,6 @@ func TestCrossValidation_QuietSoleGroupMemberStopsAtTheAttemptWindow(t *testing.
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			request := startQuietGroupRequest(t, budget, window, nodeGroups, groupSizes)
-			started := time.Now()
 
 			// Every node but the quiet one answers at once, and they all agree.
 			for node := range nodeGroups {
@@ -157,9 +162,9 @@ func TestCrossValidation_QuietSoleGroupMemberStopsAtTheAttemptWindow(t *testing.
 			}
 
 			done := request.waitDone(t, budget)
-			elapsed := time.Since(started)
-			// Half the budget, not the budget: started is taken after the budget's clock, so a request
-			// that did wait it out could still measure just under it.
+			// Measured from before the state machine started. Taken after the setup instead, it could
+			// read just under the window when the ticker had started first (MAG-4919).
+			elapsed := time.Since(request.started)
 			require.Less(t, elapsed, budget/2,
 				"with %s quiet the request must not wait out its %s budget", tc.quiet, budget)
 
@@ -264,20 +269,20 @@ func TestSendRelayToDirectEndpoints_RecordsTheCrossValidationGroupLayout(t *test
 
 			noopHandler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 			chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(
-				ctx, "LAVA", spectypes.APIInterfaceRest, noopHandler, nil, "../../", nil)
+				ctx, "COSMOSHUB", spectypes.APIInterfaceRest, noopHandler, nil, "../../", nil)
 			if closeServer != nil {
 				t.Cleanup(closeServer)
 			}
 			require.NoError(t, err)
 			chainMessage, err := chainParser.ParseMsg(restPath, nil, http.MethodGet, nil, extensionslib.ExtensionInfo{LatestBlock: 0})
 			require.NoError(t, err)
-			relayData := lavaprotocol.NewRelayData(ctx, http.MethodGet, restPath, nil, 0, spectypes.LATEST_BLOCK,
+			relayData := relayprotocol.NewRelayData(ctx, http.MethodGet, restPath, nil, 0, spectypes.LATEST_BLOCK,
 				"rest", chainMessage.GetRPCMessage().GetHeaders(), chainlib.GetAddon(chainMessage),
 				common.GetExtensionNames(chainMessage.GetExtensions()))
 			protocolMsg := chainlib.NewProtocolMessage(chainMessage, nil, relayData, "test", "1.2.3.4")
 
-			usedProviders := lavasession.NewUsedProviders(nil)
-			sessionsMap := lavasession.ConsumerSessionsMap{}
+			usedProviders := routersession.NewUsedProviders(nil)
+			sessionsMap := routersession.ConsumerSessionsMap{}
 			// Each session gets its own id, as GetSessions gives every real session a random one. The
 			// session manager keys QoS reports by (epoch, session id), so with every id left at zero
 			// node-1 and node-2, answering together, would share one report, and -race flags the
@@ -290,17 +295,17 @@ func TestSendRelayToDirectEndpoints_RecordsTheCrossValidationGroupLayout(t *test
 				"node-2": {answering.URL, "group-1", 2},
 				"node-3": {hanging.URL, "group-2", 3},
 			} {
-				endpoint := &lavasession.Endpoint{NetworkAddress: upstream.url}
-				directConn, err := lavasession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstream.url}, 5, "")
+				endpoint := &routersession.Endpoint{NetworkAddress: upstream.url}
+				directConn, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstream.url}, 5, "")
 				require.NoError(t, err)
-				session := &lavasession.SingleConsumerSession{
+				session := &routersession.SingleConsumerSession{
 					SessionId: upstream.sessionID,
-					Parent: &lavasession.ConsumerSessionsWithProvider{
-						PublicLavaAddress: node,
-						Endpoints:         []*lavasession.Endpoint{endpoint},
-						GroupLabel:        upstream.group,
+					Parent: &routersession.ConsumerSessionsWithProvider{
+						PublicAddress: node,
+						Endpoints:     []*routersession.Endpoint{endpoint},
+						GroupLabel:    upstream.group,
 					},
-					Connection: &lavasession.DirectRPCSessionConnection{
+					Connection: &routersession.DirectRPCSessionConnection{
 						DirectConnection: directConn,
 						EndpointAddress:  upstream.url,
 						Endpoint:         endpoint,
@@ -309,11 +314,11 @@ func TestSendRelayToDirectEndpoints_RecordsTheCrossValidationGroupLayout(t *test
 				}
 				_, ok := session.TryUseSession()
 				require.True(t, ok, "setup: failed to lock session")
-				sessionsMap[node] = &lavasession.SessionInfo{Session: session}
+				sessionsMap[node] = &routersession.SessionInfo{Session: session}
 			}
 			usedProviders.AddUsed(sessionsMap, nil)
 			for _, sessionInfo := range sessionsMap {
-				require.NoError(t, sessionInfo.Session.SetUsageForSession(0, nil, usedProviders, lavasession.NewRouterKey(nil)))
+				require.NoError(t, sessionInfo.Session.SetUsageForSession(0, nil, usedProviders, routersession.NewRouterKey(nil)))
 			}
 
 			cvParams := &common.CrossValidationParams{MaxParticipants: 3, AgreementThreshold: 2, MinGroups: 2}
@@ -324,15 +329,15 @@ func TestSendRelayToDirectEndpoints_RecordsTheCrossValidationGroupLayout(t *test
 			metricsStub := cvGuardMetrics{}
 			relayProcessor := relaycore.NewRelayProcessor(ctx, cvParams, metricsStub, metricsStub, sm)
 
-			rpcEndpoint := &lavasession.RPCEndpoint{ChainID: "LAVA", ApiInterface: "rest"}
-			optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "LAVA")
+			rpcEndpoint := &routersession.RPCEndpoint{ChainID: "COSMOSHUB", ApiInterface: "rest"}
+			optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "COSMOSHUB")
 			rpcss := &RPCSmartRouterServer{
 				listenEndpoint:    rpcEndpoint,
 				chainParser:       chainParser,
 				consistencyConfig: relaycore.DefaultConsistencyValidationConfig(),
-				sessionManager: lavasession.NewConsumerSessionManager(
+				sessionManager: routersession.NewConsumerSessionManager(
 					rpcEndpoint, optimizer, nil, "test-router",
-					lavasession.NewActiveSubscriptionProvidersStorage()),
+					routersession.NewActiveSubscriptionProvidersStorage()),
 				crossValidationGroupSizes: tc.groupSizes,
 			}
 			callCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
