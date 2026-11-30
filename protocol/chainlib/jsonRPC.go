@@ -3,7 +3,6 @@ package chainlib
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -17,7 +16,6 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
-	"github.com/magma-Devs/smart-router/protocol/parser"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy"
@@ -107,144 +105,17 @@ func (apip *JsonRPCChainParser) ParseMsg(url string, data []byte, connectionType
 			return nil, utils.FormatWarning("JSON-RPC batch refused", err, utils.LogAttr("batchSize", len(msgs)))
 		}
 	}
-	var api *spectypes.Api
-	var apiCollection *spectypes.ApiCollection
-	var blockFold requestedBlockFold
-	blockHashes := []string{}
-	parsedDefault := true
-	// This batch walk and TendermintChainParser.ParseMsg's share two blocks, an element's requested
-	// block and the batch's combined api, and stay two walks until an owner question is answered: a
-	// one-element batch gets its api's parse directive on Tendermint and none here (each parser's
-	// newBatchChainMessage). One walk would have to pick an answer.
-	for idx, msg := range msgs {
-		parsedInput := parser.NewParsedInput()
-		internalPath := ""
-		if apip.isValidInternalPath(url) {
-			internalPath = url
-		}
-		// Check api is supported and save it in nodeMsg
-		apiCont, err := apip.getSupportedApi(msg.Method, connectionType, internalPath)
-		if err != nil {
-			utils.FormatError("getSupportedApi jsonrpc failed",
-				err,
-				utils.LogAttr("method", msg.Method),
-				utils.LogAttr("connectionType", connectionType),
-				utils.LogAttr("internalPath", internalPath),
-				utils.LogAttr("error", err),
-			)
-
-			return nil, err
-		}
-
-		apiCollectionForMessage, err := apip.getApiCollection(connectionType, apiCont.collectionKey.InternalPath, apiCont.collectionKey.Addon)
-		if err != nil {
-			return nil, fmt.Errorf("could not find the interface %s in the service %s, %w", connectionType, apiCont.api.Name, err)
-		}
-
-		metadata, overwriteReqBlock, _ := apip.HandleHeaders(metadata, apiCollectionForMessage, spectypes.Header_pass_send)
-		settingHeaderDirective, _, _ := apip.GetParsingByTag(spectypes.FUNCTION_TAG_SET_LATEST_IN_METADATA)
-		// msg is a copy of msgs[idx], and the message sent to the node is built from msgs, so the
-		// headers go onto the element itself; written to the copy alone, they never reached the
-		// node (MAG-3079). The copy keeps them too, for the reads below.
-		msgs[idx].BaseMessage = jsonrpcBaseMessage(metadata, settingHeaderDirective)
-		msg.BaseMessage = msgs[idx].BaseMessage
-
-		if overwriteReqBlock == "" { //nolint:dupl // kept twin of the Tendermint batch walk; see the comment above the walk
-			// Fetch requested block, it is used for data reliability
-			parsedInput = parser.ParseBlockFromParams(msg, apiCont.api.BlockParsing, apiCont.api.Parsers)
-			if hashes, err := parsedInput.GetBlockHashes(); err == nil {
-				blockHashes = append(blockHashes, hashes...)
-			}
-			if !parsedInput.UsedDefaultValue {
-				parsedDefault = false
-			}
-		} else {
-			parsedBlock, err := msg.ParseBlock(overwriteReqBlock)
-			parsedInput.SetBlock(parsedBlock)
-			if err != nil {
-				utils.FormatError("failed parsing block from an overwrite header", err,
-					utils.LogAttr("chain", apip.spec.Name),
-					utils.LogAttr("overwriteReqBlock", overwriteReqBlock),
-				)
-				parsedInput.SetBlock(spectypes.NOT_APPLICABLE)
-			} else {
-				parsedInput.UsedDefaultValue = false
-			}
-		}
-
-		parsedBlock := parsedInput.GetBlock()
-
-		// Route eth_call requests for blocks deeper than ethCallArchiveBlockDepth behind the head to
-		// archive. Guard the subtraction: when the head is unknown (LatestBlock == 0) or the chain is
-		// younger than the depth, LatestBlock-ethCallArchiveBlockDepth would underflow (uint64) and force
-		// archive for EVERY eth_call. Negative parsedBlock values are latest/pending sentinels, never
-		// historical, so they are excluded too.
-		if msg.Method == "eth_call" && parsedBlock >= 0 &&
-			extensionInfo.LatestBlock > ethCallArchiveBlockDepth &&
-			uint64(parsedBlock) < extensionInfo.LatestBlock-ethCallArchiveBlockDepth {
-			utils.FormatInfo("adding extension requirement to archive since block is 127 before lastest block")
-			// change to archive. The router asks for it, not the caller, so a fleet without an
-			// archive node serves the call without it and does not report it back (MAG-3935).
-			extensionInfo.RouterExtensions = append(extensionInfo.RouterExtensions, extensionslib.ArchiveExtension)
-		}
-
-		// What this element adds to a batch's earliest block. RequestedBlock reads an earliest block
-		// of 0 as "unset", so an element at block 0, the chain's first block, joins it as
-		// EARLIEST_BLOCK, as a range lower bound of 0 does in foldParsedEarliest. Kept as 0, it
-		// either lowered the earliest block to "unset" or lost to a "latest"-style sentinel, and
-		// the archive rule judged the batch without its genesis element.
-		elementEarliest := parsedBlock
-		if isBatch && elementEarliest == 0 {
-			elementEarliest = spectypes.EARLIEST_BLOCK
-		}
-
-		// The earliest block starts at the first element that names a block, not at the "unset" 0:
-		// CompareRequestedBlockInBatch only lowers it, and 0 made every later combination come out
-		// 0, so RequestedBlock reported the newest block as the earliest and the archive rule never
-		// saw a batch's deep element (MAG-4242). An element that names no block (eth_chainId) does
-		// not decide the batch's block at all; see requestedBlockFold (MAG-4381).
-		blockFold.add(parsedBlock, elementEarliest, parsedInput, overwriteReqBlock == "" && apiNamesNoBlock(apiCont.api))
-
-		if idx == 0 { //nolint:dupl // kept twin of the Tendermint batch walk; see the comment above the walk
-			// on the first entry store them.
-			api = apiCont.api
-			apiCollection = apiCollectionForMessage
-		} else {
-			// on next entries we need to compare to existing data
-			if api == nil {
-				utils.FormatFatal("invalid parsing, api is nil", nil)
-			}
-			// on a batch request we need to do the following:
-			// 1. create a new api object, since it's not a single one
-			// 2. we need to add the compute units
-			// 3. we need to set the requested block to be the latest of them all or not_applicable
-			// 4. we need to take the most comprehensive apiCollection (addon)
-			// 5. take the strictest category
-			category := api.GetCategory()
-			category = category.Combine(apiCont.api.GetCategory())
-			if apiCollectionForMessage.CollectionData.AddOn != "" && apiCollectionForMessage.CollectionData.AddOn != apiCollection.CollectionData.AddOn {
-				if apiCollection.CollectionData.AddOn != "" {
-					return nil, utils.FormatError("unable to parse batch request with api from multiple addons", nil,
-						utils.Attribute{Key: "first addon", Value: apiCollection.CollectionData.AddOn},
-						utils.Attribute{Key: "second addon", Value: apiCollectionForMessage.CollectionData.AddOn})
-				}
-				apiCollection = apiCollectionForMessage // overwrite apiColleciton to take the addon
-			}
-			api = &spectypes.Api{
-				Enabled:      api.Enabled && apiCont.api.Enabled,
-				Name:         api.Name + SEP + apiCont.api.Name,
-				ComputeUnits: api.ComputeUnits + apiCont.api.ComputeUnits,
-				Category:     category,
-				BlockParsing: spectypes.BlockParser{
-					ParserArg:    []string{},
-					ParserFunc:   spectypes.PARSER_FUNC_EMPTY,
-					DefaultValue: "",
-					Encoding:     "",
-				},
-			}
-		}
+	internalPath := ""
+	if apip.isValidInternalPath(url) {
+		internalPath = url
 	}
-	latestRequestedBlock, earliestRequestedBlock := blockFold.blocks()
+	walk, err := apip.BaseChainParser.walkRPCMessages(msgs, connectionType, internalPath, metadata, isBatch, true, &extensionInfo)
+	if err != nil {
+		return nil, err
+	}
+	api, apiCollection := walk.api, walk.collection
+	latestRequestedBlock, earliestRequestedBlock := walk.latest, walk.earliest
+	blockHashes, parsedDefault := walk.hashes, walk.usedDefault
 
 	var nodeMsg *baseChainMessageContainer
 	if len(msgs) == 1 && !isBatch {
@@ -261,29 +132,13 @@ func (apip *JsonRPCChainParser) ParseMsg(url string, data []byte, connectionType
 		}
 	}
 	// The cache never writes the request as final when the fold left an element out (MAG-4650).
-	nodeMsg.blocklessElement = blockFold.skippedBlocklessElement()
+	nodeMsg.blocklessElement = walk.blockless
 	apip.BaseChainParser.ExtensionParsing(apiCollection.CollectionData.AddOn, nodeMsg, extensionInfo)
 	return nodeMsg, nil
 }
 
 func (apip *JsonRPCChainParser) newBatchChainMessage(serviceApi *spectypes.Api, requestedBlock int64, earliestRequestedBlock int64, requestedBlockHashes []string, msgs []rpcInterfaceMessages.JsonrpcMessage, apiCollection *spectypes.ApiCollection, usedDefaultValue bool, baseMessage chainproxy.BaseMessage) (*baseChainMessageContainer, error) {
-	batchMessage, err := rpcInterfaceMessages.NewBatchMessage(msgs)
-	if err != nil {
-		return nil, err
-	}
-	batchMessage.BaseMessage = baseMessage
-	nodeMsg := &baseChainMessageContainer{
-		api:                      serviceApi,
-		apiCollection:            apiCollection,
-		latestRequestedBlock:     requestedBlock,
-		requestedBlockHashes:     requestedBlockHashes,
-		msg:                      &batchMessage,
-		earliestRequestedBlock:   earliestRequestedBlock,
-		resultErrorParsingMethod: rpcInterfaceMessages.JsonrpcBatchResponseErrorChecker(apip.chainFamily()),
-		parseDirective:           nil,
-		usedDefaultValue:         usedDefaultValue,
-	}
-	return nodeMsg, err
+	return newRPCBatchChainMessage(serviceApi, requestedBlock, earliestRequestedBlock, requestedBlockHashes, msgs, apiCollection, usedDefaultValue, baseMessage, rpcInterfaceMessages.JsonrpcBatchResponseErrorChecker(apip.chainFamily()), nil)
 }
 
 func (apip *JsonRPCChainParser) newChainMessage(serviceApi *spectypes.Api, requestedBlock int64, requestedBlockHashes []string, msg *rpcInterfaceMessages.JsonrpcMessage, apiCollection *spectypes.ApiCollection, usedDefaultValue bool) *baseChainMessageContainer {
