@@ -142,7 +142,10 @@ type ignoredProviders struct {
 	// requiredBlock is this request's GetSessionsOptions.RequiredBlock, carried here for the same
 	// reason as preferredProvider.
 	requiredBlock int64
-	// belowRequiredBlock is every provider that serves the request's add-on and extensions and was
+	// relayRoute is this request's internal path and method (GetSessionsOptions), carried here for
+	// the same reason as preferredProvider.
+	relayRoute *RelayRoute
+	// belowRequiredBlock is every provider with a url for the request (hasURLForRequest) that was
 	// set aside because it is below requiredBlock: height was the only reason it was not asked.
 	// GetSessions puts them on the request's record. A provider can appear more than once.
 	belowRequiredBlock []string
@@ -1214,6 +1217,24 @@ func (cswp *ConsumerSessionsWithProvider) relayURLs(addon string, extensions []s
 		urls = append(urls, endpoint.NetworkAddress)
 	}
 	return urls
+}
+
+// hasURLForRequest reports whether one url of this provider can take a relay of this collection and
+// method by its configuration, health aside: the rule the url walk and relayURLs apply
+// (servesRequest), asked of every url whether or not it is usable now. One url must pass all of
+// it: a provider with the add-on on one url and an extension on another has no url for a request
+// of both. The method restriction reads health, but only to choose between a url that names the
+// method and one without a list, and either one is a url for the request.
+func (cswp *ConsumerSessionsWithProvider) hasURLForRequest(addon string, extensions []string, relayRoute *RelayRoute) bool {
+	cswp.Lock.RLock()
+	defer cswp.Lock.RUnlock()
+	restriction := cswp.routeRestrictionLocked(addon, extensions, relayRoute)
+	for _, endpoint := range cswp.Endpoints {
+		if endpoint.servesRequest(addon, extensions, restriction, relayRoute) {
+			return true
+		}
+	}
+	return false
 }
 
 // lacksURLForMethod reports whether no url of this provider may take a relay of relayRoute's method

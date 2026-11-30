@@ -2093,6 +2093,7 @@ func (csm *ConsumerSessionManager) GetSessions(ctx context.Context, wantedProvid
 		triedByThisRequest: maps.Clone(initUnwantedProviders),
 		currentEpoch:       csm.atomicReadCurrentEpoch(),
 		crossValidation:    len(opts) > 0 && opts[0].CrossValidation,
+		relayRoute:         relayRoute,
 	}
 	if len(opts) > 0 {
 		tempIgnoredProviders.requiredBlock = opts[0].RequiredBlock
@@ -3398,8 +3399,9 @@ func (csm *ConsumerSessionManager) topUpWithBackups(ctx context.Context, base Se
 // A provider one of whose urls has already been seen at or above the block is not set aside,
 // whatever the optimizer holds (endpointTipReaches).
 //
-// A provider set aside that serves addon and extensions is noted in belowRequiredBlock: for it,
-// height is the reason it is not asked. One that does not serve them would not be asked anyway.
+// A provider set aside that has a url for the request (hasURLForRequest) is noted in
+// belowRequiredBlock: for it, height is the reason it is not asked. One without such a url would
+// not be asked anyway.
 func (csm *ConsumerSessionManager) ignoreProvidersBelowRequiredBlock(ctx context.Context, ignoredProviders *ignoredProviders, addon string, extensions []string) {
 	if ignoredProviders.requiredBlock <= 0 {
 		return
@@ -3413,7 +3415,7 @@ func (csm *ConsumerSessionManager) ignoreProvidersBelowRequiredBlock(ctx context
 			if csm.providerOptimizer.KnownBelowBlock(address, ignoredProviders.requiredBlock) && !csm.endpointTipReaches(provider, ignoredProviders.requiredBlock) {
 				ignoredProviders.providers[address] = struct{}{}
 				setAside = append(setAside, address)
-				if provider.IsSupportingAddon(addon) && provider.IsSupportingExtensions(extensions, ctx) {
+				if provider.hasURLForRequest(addon, extensions, ignoredProviders.relayRoute) {
 					ignoredProviders.belowRequiredBlock = append(ignoredProviders.belowRequiredBlock, address)
 				}
 			}
