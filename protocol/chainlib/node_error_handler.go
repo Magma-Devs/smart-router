@@ -120,12 +120,18 @@ func ClassifyNodeError(nodeError error, chainFamily common.ChainFamily, transpor
 // emit structured logs should prefer this so they don't lose the precise code/message
 // that classification already computed. Returns (nil, 0, "") when nodeError is nil.
 func ClassifyNodeErrorWithDetails(nodeError error, chainFamily common.ChainFamily, transport common.TransportType) (*common.RouterError, int, string) {
+	return ClassifyNodeErrorWithDetailsIn(nodeError, common.FamilyScope(chainFamily), transport)
+}
+
+// ClassifyNodeErrorWithDetailsIn is ClassifyNodeErrorWithDetails for a chain known by its scope
+// (common.ChainScopeOf), as common.ClassifyErrorIn is common.ClassifyError's.
+func ClassifyNodeErrorWithDetailsIn(nodeError error, scope common.ChainScope, transport common.TransportType) (*common.RouterError, int, string) {
 	if nodeError == nil {
 		return nil, 0, ""
 	}
 	connError := common.DetectConnectionError(nodeError)
 	errorCode, errorMessage := ExtractNodeErrorDetails(nodeError)
-	return common.ClassifyError(connError, chainFamily, transport, errorCode, errorMessage), errorCode, errorMessage
+	return common.ClassifyErrorIn(connError, scope, transport, errorCode, errorMessage), errorCode, errorMessage
 }
 
 // IsUnsupportedMethodError checks if an error indicates an unsupported method.

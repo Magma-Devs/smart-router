@@ -2,6 +2,7 @@ package statetracker
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -50,4 +51,55 @@ func TestStaticSpecLoadGivesANewChainItsParentsFamily(t *testing.T) {
 	// The rest of the catalog loaded beside it is registered too.
 	require.Equal(t, common.ChainFamilyEVM, common.GetChainFamilyOrDefault("ARBITRUMN"), "ARBITRUMN imports ARBITRUM, which imports ETH1")
 	require.Equal(t, common.ChainFamilyCosmosSDK, common.GetChainFamilyOrDefault("COSMOSHUBT"), "COSMOSHUBT reaches IBC through COSMOSHUB")
+}
+
+// A chain whose spec enables eth_sendRawTransaction serves EVM JSON-RPC from the moment its spec
+// loads, whatever its family: its node writes the EVM node software's words, so the generic rows in
+// them are read on it (MAG-5489). EVMONCOSMOS imports COSMOSSDK50 and then ETH1, as Sei does, so it
+// is of the Cosmos SDK family and takes ETH1's eth_sendRawTransaction. NEWEVMRPC has no family and
+// declares the method itself. EVMWRITESOFF imports the same specs and disables the method, as TRX's
+// spec does, so it does not.
+func TestStaticSpecLoadRegistersAChainThatServesEVMJSONRPC(t *testing.T) {
+	dir := t.TempDir()
+	const sendRawTransaction = `{"name": "eth_sendRawTransaction", "enabled": %t, "compute_units": 10,
+		"block_parsing": {"parser_arg": ["latest"], "parser_func": "DEFAULT"},
+		"category": {"deterministic": false, "stateful": 1, "hanging_api": true}}`
+	jsonRPCCollection := func(enabled bool) string {
+		return `{"enabled": true, "collection_data": {"api_interface": "jsonrpc", "internal_path": "", "type": "POST", "add_on": ""},
+			"apis": [` + fmt.Sprintf(sendRawTransaction, enabled) + `]}`
+	}
+	specs := `{"proposal": {"specs": [
+		{"index": "EVMONCOSMOS", "name": "evm on cosmos", "enabled": true, "imports": ["COSMOSSDK50", "ETH1"],
+		 "average_block_time": 400, "api_collections": []},
+		{"index": "NEWEVMRPC", "name": "new evm rpc", "enabled": true, "average_block_time": 1000,
+		 "api_collections": [` + jsonRPCCollection(true) + `]},
+		{"index": "EVMWRITESOFF", "name": "evm writes off", "enabled": true, "imports": ["COSMOSSDK50", "ETH1"],
+		 "average_block_time": 400, "api_collections": [` + jsonRPCCollection(false) + `]}
+	]}}`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "evmrpc.json"), []byte(specs), 0o600))
+
+	for _, tc := range []struct {
+		chainID string
+		want    common.ChainScope
+	}{
+		{"EVMONCOSMOS", common.ChainScope{Family: common.ChainFamilyCosmosSDK, ServesEVMJSONRPC: true}},
+		{"NEWEVMRPC", common.ChainScope{Family: common.ChainFamilyUnknown, ServesEVMJSONRPC: true}},
+		{"EVMWRITESOFF", common.ChainScope{Family: common.ChainFamilyCosmosSDK, ServesEVMJSONRPC: false}},
+	} {
+		// The registry is the process's: forget what an earlier run of this test recorded (a spec with no
+		// collection serves nothing), so the load below is what makes the chain serve EVM JSON-RPC.
+		common.RegisterEVMJSONRPCChain(spectypes.Spec{Index: tc.chainID})
+		require.False(t, common.ChainScopeOf(tc.chainID).ServesEVMJSONRPC, "%s serves EVM JSON-RPC before its spec loads", tc.chainID)
+		chainParser, err := chainlib.NewChainParser(spectypes.APIInterfaceJsonRPC)
+		require.NoError(t, err)
+		err = RegisterForSpecUpdatesOrSetStaticSpecsWithToken(
+			context.Background(),
+			chainParser,
+			[]string{"../../specs/", dir},
+			routersession.RPCEndpoint{ChainID: tc.chainID, ApiInterface: spectypes.APIInterfaceJsonRPC},
+			"", "",
+		)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, common.ChainScopeOf(tc.chainID), tc.chainID)
+	}
 }

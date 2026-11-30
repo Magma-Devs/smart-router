@@ -172,6 +172,15 @@ type RouterError struct {
 	// reset or EOF leaves the upstream possibly holding the request. Matters for writes, where a
 	// transaction we cannot prove undelivered may already be broadcast.
 	MayHaveReachedNode bool
+
+	// Class and Reason are a chain's own verdict's rulebook class and, on C3, its reason (PRD §2.3,
+	// §4.1, §7 Step 1): set where the verdict is registered, on a verdict that one family's table
+	// names and no other router code does, and the class this verdict's flags give (C2 not
+	// retryable, C3 data scope, C5 the node at fault). A spec row naming the verdict gives exactly
+	// these. Empty on a verdict the router itself relies on, which a row names without a class.
+	// TestFamilyOnlyVerdictsDeclareTheirClass holds both to the router's code.
+	Class  string
+	Reason string
 }
 
 func (le *RouterError) String() string {
@@ -217,6 +226,8 @@ type ChainFamily int
 // ChainFamilyUnknown is a sentinel returned for chains with no chain family (GetChainFamily).
 // Tier-2 lookups against this value intentionally miss so classification falls through
 // to transport-scoped Tier-1 matchers instead of inheriting another family's semantics.
+// The REST chain rows are the exception: a chain with no family reads every node software's
+// (chainInterfaceErrorMappings), as every chain did before MAG-5253.
 // Defined explicitly as -1 to avoid colliding with the iota-numbered real families below.
 const ChainFamilyUnknown ChainFamily = -1
 
@@ -499,12 +510,79 @@ func GetChainFamily(chainID string) (ChainFamily, bool) {
 // or ChainFamilyUnknown if the chain is not registered. Defaulting to a concrete
 // family (e.g. EVM) would silently inherit that family's Tier-2 matchers for
 // unregistered chains — the sentinel ensures Tier-2 lookups miss and classification
-// falls back to transport-scoped Tier-1 matchers instead.
+// falls back to transport-scoped Tier-1 matchers instead. On REST the sentinel reads every
+// node software's REST chain rows first (chainInterfaceErrorMappings).
 func GetChainFamilyOrDefault(chainID string) ChainFamily {
 	if family, ok := GetChainFamily(chainID); ok {
 		return family
 	}
 	return ChainFamilyUnknown
+}
+
+// ChainScope is what the classifier knows about the chain a reply came from (ClassifyErrorIn): its
+// family, and whether it serves EVM JSON-RPC.
+type ChainScope struct {
+	// Family picks the chain rows read first, and the generic rows scoped to families (onlyOn).
+	Family ChainFamily
+	// ServesEVMJSONRPC picks the generic rows in the EVM node software's words (onlyWhereEVMJSONRPC).
+	// It holds on a chain of the EVM or Quai family, and on any chain whose spec enables
+	// eth_sendRawTransaction (RegisterEVMJSONRPCChain): such a chain's node writes those words,
+	// whatever its family. Sei's node, on a chain of the Cosmos SDK family, answers a duplicate with
+	// geth's -32000 "already known".
+	ServesEVMJSONRPC bool
+}
+
+// FamilyScope is the scope of a chain known by its family alone: it serves EVM JSON-RPC when the
+// family is EVM or Quai.
+func FamilyScope(family ChainFamily) ChainScope {
+	return ChainScope{Family: family, ServesEVMJSONRPC: family == ChainFamilyEVM || family == ChainFamilyQuai}
+}
+
+// ChainScopeOf is chainID's scope: its family, and whether it serves EVM JSON-RPC by its family or by
+// its spec. A chain whose spec has not loaded is scoped by its family alone.
+func ChainScopeOf(chainID string) ChainScope {
+	scope := FamilyScope(GetChainFamilyOrDefault(chainID))
+	if registered := evmJSONRPCChains.Load(); registered != nil && (*registered)[chainID] {
+		scope.ServesEVMJSONRPC = true
+	}
+	return scope
+}
+
+// evmJSONRPCWriteMethod is the method whose place in a chain's spec says the chain serves EVM
+// JSON-RPC.
+const evmJSONRPCWriteMethod = "eth_sendRawTransaction"
+
+// evmJSONRPCChains says, for each chain whose spec the router has loaded, whether that spec enables
+// eth_sendRawTransaction. Readers load it without a lock on the classification path, as they do
+// chainFamilies, so a published map is never written.
+var (
+	evmJSONRPCChains        atomic.Pointer[map[string]bool]
+	evmJSONRPCChainsWriteMu sync.Mutex
+)
+
+// RegisterEVMJSONRPCChain records whether spec, expanded with its imports as the chain parser reads
+// it, enables eth_sendRawTransaction in an enabled JSON-RPC collection. The router registers each
+// spec it loads, so a chain that adds EVM JSON-RPC in lava-specs reads the EVM node software's rows
+// from then on, with no list to update.
+func RegisterEVMJSONRPCChain(spec spectypes.Spec) {
+	serves := false
+	for _, collection := range spec.ApiCollections {
+		if !collection.Enabled || collection.CollectionData.ApiInterface != spectypes.APIInterfaceJsonRPC {
+			continue
+		}
+		for _, api := range collection.Apis {
+			serves = serves || (api.Enabled && api.Name == evmJSONRPCWriteMethod)
+		}
+	}
+
+	evmJSONRPCChainsWriteMu.Lock()
+	defer evmJSONRPCChainsWriteMu.Unlock()
+	chains := map[string]bool{}
+	if registered := evmJSONRPCChains.Load(); registered != nil {
+		chains = maps.Clone(*registered)
+	}
+	chains[spec.Index] = serves
+	evmJSONRPCChains.Store(&chains)
 }
 
 // ---------------------------------------------------------------------------

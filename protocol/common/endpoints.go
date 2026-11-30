@@ -32,12 +32,18 @@ const (
 	STATEFUL_API_HEADER                             = "router-stateful-api"
 	STATEFUL_ALL_PROVIDERS_HEADER_NAME              = "router-fast-tx-participants"
 	REQUESTED_BLOCK_HEADER_NAME                     = "router-parsed-requested-block"
-	// WRITE_OUTCOME_HEADER_NAME names a GraphQL write's verdict across the copies it was sent to
-	// (MAG-5122): "accepted" on the chain's success row (Sui: effects with SUCCESS or FAILURE) or
-	// "unknown" today; "rejected" and "not_sent" need the chain's refusal rows (MAG-4909, MAG-5121),
-	// and any other reply carries no header. Absent on a read and on every other interface's
-	// write, which this ticket does not change.
-	WRITE_OUTCOME_HEADER_NAME        = "Router-Write-Outcome"
+	// WRITE_OUTCOME_HEADER_NAME names a write's verdict across the copies it was sent to (Part I
+	// R-L). On GraphQL (MAG-5122): "accepted" on the chain's success row (Sui: effects with SUCCESS
+	// or FAILURE) or "unknown"; "rejected" and "not_sent" there need the chain's refusal rows
+	// (MAG-4909, MAG-5121). On JSON-RPC and Tendermint RPC (MAG-5232): "unknown" when a copy may
+	// have run, "rejected" when every copy was refused by status (401, 402, 403, 429), and
+	// "not_sent" when no byte of it left the router. A node's 2xx reply carries none, until the
+	// chain's write rows ship. Absent on a read and on a REST write (MAG-5256).
+	WRITE_OUTCOME_HEADER_NAME = "Router-Write-Outcome"
+	// TX_HASH_HEADER_NAME carries the transaction's hash beside Router-Write-Outcome, when the router
+	// can compute it from the request with the chain's formula (MAG-5232): EVM's keccak-256 of the
+	// raw transaction, Solana's first signature.
+	TX_HASH_HEADER_NAME              = "Router-Tx-Hash"
 	IDENTIFIED_NODE_ERROR_HEADER     = "router-identified-node-error"
 	HEDGE_TRIGGERED_HEADER           = "router-hedge-triggered"
 	SMART_ROUTER_VERSION_HEADER_NAME = "Router-Version"
@@ -403,7 +409,14 @@ func (ac *AuthConfig) AddAuthPath(url string) string {
 type GrpcConfig struct {
 	// DescriptorSource specifies how to obtain protobuf descriptors for dynamic message handling.
 	// Options:
-	//   - "reflection" (default): Use gRPC server reflection to auto-discover proto definitions
+	//   - "reflection" (default): Use gRPC server reflection to auto-discover proto definitions.
+	//     The node's own service list answers, with no lookup, for services it does not list.
+	//     After each read of the list, the first lookup of a service the list leaves out asks the
+	//     node for it all the same, so a service the node serves and describes but leaves out of
+	//     its list is still found. Another such service asked for before the next read gets no
+	//     definition from that node until then, at most one ReflectionTimeout (a JSON request is
+	//     tried on another provider meanwhile). "hybrid" with no usable descriptor-set-path falls
+	//     back to reflection, and the list is used the same way.
 	//   - "file": Load from a pre-compiled FileDescriptorSet (.pb file). Reflection is
 	//     never queried, so this works against nodes that do not serve it at all.
 	//   - "hybrid": Resolve from the file first, fall back to reflection for symbols the
@@ -425,9 +438,16 @@ type GrpcConfig struct {
 	// and commit when building, and version the file next to the config referencing it.
 	DescriptorSetPath string `yaml:"descriptor-set-path,omitempty" json:"descriptor-set-path,omitempty" mapstructure:"descriptor-set-path"`
 
-	// ReflectionTimeout is the timeout for gRPC reflection queries.
-	// Only used when DescriptorSource is "reflection" or "hybrid".
+	// ReflectionTimeout is the timeout for each gRPC reflection query, when DescriptorSource is
+	// "reflection" or "hybrid".
 	// Default: 5s
+	//
+	// It is also how long the router remembers what the node does not describe: a service the
+	// node said it does not describe ("reflection" and "hybrid"), and a method missing from a
+	// service the router has read (every mode, "file" included). Where the node's reflection is
+	// its whole descriptor source, it is also how long a read of the node's service list is used
+	// (see DescriptorSource). A service the node starts describing is found within about one
+	// reflection-timeout.
 	ReflectionTimeout time.Duration `yaml:"reflection-timeout,omitempty" json:"reflection-timeout,omitempty" mapstructure:"reflection-timeout"`
 
 	// AllowInsecure permits grpc:// (non-TLS) connections.
@@ -660,10 +680,15 @@ type RelayResult struct {
 	// opposed to answering truthfully about a request it cannot satisfy. This is what the
 	// endpoint-health counter reads; see RouterError.EndpointAtFault for why it is not Retryable.
 	IsNodeAtFault bool
-	// IsOwnVerdict — the sender filed this reply by its interface's own rows (a GraphQL read,
-	// MAG-5121): the flags above are that verdict, read from the body, so a status-only step must
-	// not decide the reply again by its status (sendRelayToDirectEndpoints).
+	// IsOwnVerdict — the sender filed this reply by rows that read its body: its interface's own
+	// rows (a GraphQL read, MAG-5121), or a chain's row that claims a REST 5xx no status row names
+	// (ChainClaimsServerErrorReply). The flags above are that verdict, so a status-only
+	// step must not decide the reply again by its status (sendRelayToDirectEndpoints).
 	IsOwnVerdict bool
+	// IsChainClaimedServerError — a chain's own row claimed this REST reply under a 5xx no status row
+	// names (ChainClaimsServerErrorReply). The session is then scored by the row's verdict,
+	// as the same answer inside a 2xx would be, not by the status (shouldFailSessionForResult).
+	IsChainClaimedServerError bool
 	// IsSlotAlreadyUsed — the reply says the write's nonce or sequence is already used, read by the
 	// slot-already-used signatures (IsSlotAlreadyUsed in slot_already_used.go; PRD §5.2, MAG-5593)
 	// beside the row above, not from it: this very transaction may be what used the slot, so the copy
@@ -687,6 +712,44 @@ type RelayResult struct {
 	// AttemptLatency is how long the upstream attempt behind this result took; zero when no
 	// upstream was asked (a cache hit, a result the router built itself).
 	AttemptLatency time.Duration
+	// ReplyCheck is the sender's record that it read Reply.Data for a node error and found none,
+	// so the results manager does not read a multi-megabyte reply a second time (MAG-5810). Set it
+	// with MarkReplyCheckedClean and read it with ReplyCheckedClean; a code path that copies a
+	// result field by field copies this one with the reply.
+	ReplyCheck CleanReplyCheck
+}
+
+// CleanReplyCheck names the reply a sender checked: the bytes by their address and length, and the
+// status code they were checked under. It holds for those exact bytes only, so a reply that is
+// replaced afterwards (a node error's reply is redacted, a cached reply gets its ids restored) is
+// checked again. The record compares where the bytes are, not what they hold, so it cannot see an
+// edit made in place: code that changes a reply's bytes assigns Reply.Data a new slice, as
+// utils.RedactSecretsBytes returns one, and never writes into the slice it was handed. The zero
+// value names no reply.
+type CleanReplyCheck struct {
+	first      *byte
+	length     int
+	statusCode int
+}
+
+// MarkReplyCheckedClean records that the request's CheckResponseError read this result's reply
+// under this result's status code and found no error. An empty reply is not recorded.
+func (rr *RelayResult) MarkReplyCheckedClean() {
+	if rr == nil || rr.Reply == nil || len(rr.Reply.Data) == 0 {
+		return
+	}
+	rr.ReplyCheck = CleanReplyCheck{first: &rr.Reply.Data[0], length: len(rr.Reply.Data), statusCode: rr.StatusCode}
+}
+
+// ReplyCheckedClean reports whether the reply and status code this result holds now are the ones
+// MarkReplyCheckedClean recorded.
+func (rr *RelayResult) ReplyCheckedClean() bool {
+	if rr == nil || rr.ReplyCheck.first == nil || rr.Reply == nil || len(rr.Reply.Data) == 0 {
+		return false
+	}
+	return &rr.Reply.Data[0] == rr.ReplyCheck.first &&
+		len(rr.Reply.Data) == rr.ReplyCheck.length &&
+		rr.StatusCode == rr.ReplyCheck.statusCode
 }
 
 // ApplyNodeErrorClassification stamps every registry-derived policy flag onto a node-error
@@ -697,10 +760,16 @@ type RelayResult struct {
 // but never assigned on the direct-RPC path — reachable in the registry, dead in production.
 // Adding a flag to the set means adding it here, once, and every transport picks it up.
 func (rr *RelayResult) ApplyNodeErrorClassification(family ChainFamily, transport TransportType, errorCode int, message string) {
+	rr.ApplyNodeErrorClassificationIn(FamilyScope(family), transport, errorCode, message)
+}
+
+// ApplyNodeErrorClassificationIn is ApplyNodeErrorClassification for a chain known by its scope
+// (ChainScopeOf).
+func (rr *RelayResult) ApplyNodeErrorClassificationIn(scope ChainScope, transport TransportType, errorCode int, message string) {
 	if rr == nil {
 		return
 	}
-	rr.applyClassification(ClassifyNodeErrorForRetry(family, transport, errorCode, message))
+	rr.applyClassification(ClassifyNodeErrorForRetryIn(scope, transport, errorCode, message))
 }
 
 // ApplyRouterErrorClassification sets the same flags from a verdict the caller already holds, for a

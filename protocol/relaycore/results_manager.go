@@ -261,8 +261,13 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 		return nil
 	}
 
-	// check response error
-	foundError, errorMessage := protocolMessage.CheckResponseError(response.RelayResult.Reply.Data, response.RelayResult.StatusCode)
+	// check response error. A reply its sender already read under this status code and found clean
+	// is not read again: the check walks the whole reply, and both ask the request's own rule about
+	// the same bytes (common.CleanReplyCheck).
+	foundError, errorMessage := false, ""
+	if !response.RelayResult.ReplyCheckedClean() {
+		foundError, errorMessage = protocolMessage.CheckResponseError(response.RelayResult.Reply.Data, response.RelayResult.StatusCode)
+	}
 	if foundError {
 		// The checker's own words, before the fallbacks below stand the body in for a missing message:
 		// the record reads the body itself, so a body is never its text. A gRPC checker names no
@@ -364,7 +369,7 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 			if verdict, ok := common.ClassifyPrefix(nil, chainFamily, firstRecord(response.RelayResult, apiInterfaceOf(protocolMessage)), replyContext); ok {
 				nodeClassified = verdict.Classified()
 			} else {
-				nodeClassified = common.ClassifyError(nil, chainFamily, transport, errorCode, err.Error())
+				nodeClassified = common.ClassifyErrorIn(nil, common.ChainScopeOf(rp.chainID), transport, errorCode, err.Error())
 			}
 		}
 		// A write's copy whose reply says the slot is already used may be this very transaction landed
@@ -383,15 +388,20 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 				common.LogCodedError(description, err, routerError, chainID, origin, chainErrorCode, chainErrorMessage, attributes...)
 			}
 		}
+		// The payloads are built only for a line that is written: a node's answer is a debug line.
+		var payload, requestPayload string
+		if nodeClassified.EndpointAtFault() || utils.IsDebugEnabled() {
+			payload, requestPayload = parser.CapStringLen(string(response.RelayResult.Reply.Data)), parser.CapStringLen(reqPayload)
+		}
 		logNodeError("received node error reply from provider", err, nodeClassified, rp.chainID, rp.origin(protocolMessage), errorCode, err.Error(),
 			utils.LogAttr("GUID", rp.guid),
 			utils.LogAttr("provider", response.RelayResult.ProviderInfo),
 			utils.LogAttr("statusCode", response.RelayResult.StatusCode),
 			utils.LogAttr("api", protocolMessage.GetApi().Name),
 			utils.LogAttr("requestUrl", requestUrl),
-			utils.LogAttr("payload", parser.CapStringLen(string(response.RelayResult.Reply.Data))),
+			utils.LogAttr("payload", payload),
 			utils.LogAttr("headers", common.RedactMetadata(response.RelayResult.Reply.Metadata)),
-			utils.LogAttr("requestPayload", parser.CapStringLen(reqPayload)),
+			utils.LogAttr("requestPayload", requestPayload),
 			utils.LogAttr("requestHeaders", reqHeaders),
 		)
 		rp.nodeResponseErrors.AddError(RelayError{Err: err, ProviderInfo: response.RelayResult.ProviderInfo, Response: response, RouterError: nodeClassified, JSONRPCErrorCode: jsonRPCErrorCode, GRPCStatus: grpcStatus})

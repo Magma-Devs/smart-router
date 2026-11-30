@@ -19,15 +19,32 @@ const RedactedURLMark = "/" + RedactedMark
 // follows it, and the host — all this needs to identify — always precedes them.
 // A query is the exception for ";": Go's HTTP client sends "?a=1;apikey=<key>"
 // as is, so inside a query ";" is part of the url (MAG-4863).
+//
+// CutMiddleRedacted redacts the parts of a text apart, cut where these patterns cannot reach. It
+// reads two things off them: no match holds whitespace, "," or a brace, the quoted query value
+// included (cutSplit), and every match holds a scheme's or a port's ":", a dot between host labels,
+// or "localhost" (anchorAt). A pattern that breaks either must be reflected there.
 const (
 	urlStop   = `\s"'` + "`" + `<>\\^{}|\[\],;)`
 	queryStop = `\s"'` + "`" + `<>\\^{}|\[\],)`
 )
 
+// queryChar matches one character of a query, or a quoted query value whole: a quote that follows
+// "=" opens a value and the next one closes it, as when a client sends a JSON-quoted string parameter
+// raw ("abci_query?path="/store/acc/key"&key=v"). A value holds no space, because a url holds no raw
+// space; a quote that never closes still ends the url. The quoted form is the first alternative
+// because the match is leftmost-first: the single-character form would take the "=" alone, and the
+// quote would end the match.
+//
+// A quoted value holds none of ",{}[]" either: a url at the end of a JSON string whose query ends in
+// "=" (an empty value, base64 padding) is followed by the string's closing quote, and the next quote
+// is the next key's, which a quoted value must not reach, or a redacted JSON body would lose that key.
+const queryChar = `(?:="[^"\s,{}\[\]]*"|[^` + queryStop + `])`
+
 // urlInText matches a scheme-qualified url inside arbitrary text. Anchoring on
 // "://" keeps prose and scheme-less identifiers — a host:port listen address, a
 // provider name, a "dial tcp 10.0.0.1:443" — untouched.
-var urlInText = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.\-]*://[^` + urlStop + `?]+(?:\?[^` + queryStop + `]*)?`)
+var urlInText = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.\-]*://[^` + urlStop + `?]+(?:\?` + queryChar + `*)?`)
 
 // escapedURLInText matches a url whose slashes are escaped, as JSON allows
 // ("https:\/\/host\/v2\/<key>"). A backslash is part of the match only in "\/",
@@ -37,7 +54,7 @@ var escapedURLInText = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.\-]*:\\/\\/(?:[^`
 // schemeLessURLInText matches a credential-bearing scheme-less node url while
 // requiring a recognizable host. That keeps ordinary prose, provider names,
 // provider addresses and bare host:port values untouched.
-var schemeLessURLInText = regexp.MustCompile(`\b(?:(?:localhost|(?:[a-zA-Z0-9-]+\.)+[a-zA-Z0-9-]+)(?::[0-9]+)?|[a-zA-Z0-9-]+:[0-9]+)(?:[/#][^` + urlStop + `?]*(?:\?[^` + queryStop + `]*)?|\?[^` + queryStop + `]+)`)
+var schemeLessURLInText = regexp.MustCompile(`\b(?:(?:localhost|(?:[a-zA-Z0-9-]+\.)+[a-zA-Z0-9-]+)(?::[0-9]+)?|[a-zA-Z0-9-]+:[0-9]+)(?:[/#][^` + urlStop + `?]*(?:\?` + queryChar + `*)?|\?` + queryChar + `+)`)
 
 // RedactURL reduces one url to scheme://host[:port]. Upstream vendors carry the
 // api key in the userinfo, the path (".../v2/<key>") or the query
@@ -99,7 +116,13 @@ func RedactIfURL(s string) string {
 // The delimiter check keeps the url pass near-free for the log lines that hold
 // no url, which is nearly all of them.
 func RedactSecrets(s string) string {
-	s = redactConfiguredSecrets(s)
+	return redactSecretsWith(configuredSecrets.Load(), s)
+}
+
+// redactSecretsWith is RedactSecrets with the registered values r holds, so the parts of one text
+// that CutMiddleRedacted redacts apart all see the same values.
+func redactSecretsWith(r *secretRedactor, s string) string {
+	s = r.replace(s)
 	if !strings.Contains(s, "://") && !strings.ContainsAny(s, "/?#") {
 		return s
 	}

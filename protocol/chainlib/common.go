@@ -143,11 +143,15 @@ func (bcp *BaseChainProxy) CapTimeoutForSend(ctx context.Context, chainMessage C
 // head and tail, relayMsgLogMaxChars bytes in all, cut on rune boundaries. A body holds what the
 // client sends, signed transactions included, and the request line is written at info, so the whole
 // body is logged only when --debug-relays asks for it.
+//
+// A body the cut shortens is redacted before it is cut, as parser.CapStringLen's field is, so no part
+// of a secret survives the cut. utils.FormatLongStringRedacted redacts only a bounded way past the
+// parts the cut keeps, so a body's size does not set what the line costs.
 func relayBodyForLog(body string, debugRelays bool) string {
 	if debugRelays {
 		return body
 	}
-	return utils.FormatLongString(body, relayMsgLogMaxChars)
+	return utils.FormatLongStringRedacted(body, relayMsgLogMaxChars)
 }
 
 func extractDappIDFromFiberContext(c *fiber.Ctx) (dappID string) {
@@ -751,8 +755,15 @@ func CombineEarliestRequestedBlock(currentEarliest, parsedBlock int64) int64 {
 // (common.BoundCallerRelayTimeout), and a bounded value is always positive. The window feeds
 // time.NewTicker, and the processing budget is never shorter than it, so this is the one place both
 // hazards of an unchecked header are closed for every consumer of the window (MAG-3600).
+//
+// A write ignores router-relay-timeout (MAG-5232, Part I): its window is always its own. A shorter
+// value can only cut off a copy that may already have broadcast, which turns a write that landed into
+// an unknown outcome, and a longer one would hold the request past the write's own budget.
 func GetRelayTimeout(chainMessage ChainMessageForSend, averageBlockTime time.Duration) time.Duration {
 	ownWindow := routerRelayTimeout(chainMessage, averageBlockTime)
+	if GetStateful(chainMessage) == common.CONSISTENCY_SELECT_ALL_PROVIDERS {
+		return ownWindow
+	}
 	if override := chainMessage.TimeoutOverride(); override != 0 {
 		if window, ok := common.BoundCallerRelayTimeout(override, ownWindow, GetTimeoutInfo(chainMessage)); ok {
 			return window

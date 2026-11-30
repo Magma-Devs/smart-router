@@ -34,6 +34,7 @@ type DirectRPCRelaySender struct {
 	directConnection    routersession.DirectRPCConnection
 	endpointName        string             // Sanitized endpoint name (no API keys)
 	originalRequestData []byte             // Original request bytes (for batch support)
+	chainID             string             // The listener's chain, for its scope on the JSON-RPC path (chainScope)
 	chainFamily         common.ChainFamily // Chain family for Tier 2 classification (-1 if unknown)
 	groupLabel          string             // Cross-validation group label of this provider (may be empty)
 	// replyHeaderDirectives is the reply-direction header directives of the relay's API
@@ -469,6 +470,16 @@ func sanitizeEndpointURL(rawURL string) string {
 	return host
 }
 
+// chainScope is the scope the JSON-RPC path classifies a reply in: the chain's (common.ChainScopeOf),
+// so a chain of another family that serves EVM JSON-RPC reads the EVM node software's rows. A sender
+// built without a chain id (tests) is scoped by its family.
+func (d *DirectRPCRelaySender) chainScope() common.ChainScope {
+	if d.chainID == "" {
+		return common.FamilyScope(d.chainFamily)
+	}
+	return common.ChainScopeOf(d.chainID)
+}
+
 // SendDirectRelay sends a relay request directly to an RPC endpoint
 // SendDirectRelay routes to the appropriate protocol handler (JSON-RPC or REST)
 //
@@ -591,7 +602,7 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 			utils.LogAttr("error", err.Error()),
 			utils.LogAttr("latency", latency),
 		)
-		return nil, classifyAndWrap(err, d.chainFamily, common.TransportJsonRPC)
+		return nil, classifyAndWrapIn(err, d.chainScope(), common.TransportJsonRPC)
 	}
 
 	statusCode := response.StatusCode
@@ -610,7 +621,7 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 			Body:        responseData,
 			ContentType: http.Header(response.Headers).Get("Content-Type"),
 		}
-		return nil, classifyAndWrap(httpErr, d.chainFamily, common.TransportJsonRPC)
+		return nil, classifyAndWrapIn(httpErr, d.chainScope(), common.TransportJsonRPC)
 	}
 
 	utils.FormatTrace("direct RPC request succeeded",
@@ -633,9 +644,9 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 			utils.LogAttr("status_code", statusCode),
 			utils.LogAttr("response_size", len(responseData)),
 		)
-		return nil, classifyAndWrap(
+		return nil, classifyAndWrapIn(
 			fmt.Errorf("malformed JSON-RPC response: body is not valid JSON"),
-			d.chainFamily, common.TransportJsonRPC,
+			d.chainScope(), common.TransportJsonRPC,
 		)
 	}
 
@@ -686,7 +697,11 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 		IsNodeError: isNodeError,
 	}
 	if hasError {
-		classifyJSONRPCNodeError(result, d.chainFamily, statusCode, responseData, errorMessage)
+		classifyJSONRPCNodeError(result, d.chainScope(), statusCode, responseData, errorMessage)
+	} else {
+		// The results manager asks the same question of the same bytes, and a block reply is
+		// megabytes: it takes this answer instead of reading the reply again (MAG-5810).
+		result.MarkReplyCheckedClean()
 	}
 
 	return result, nil
@@ -696,7 +711,7 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 // CheckResponseError judged a node error. statusCode is the reply's HTTP status, responseData its
 // body, and errorMessage the text CheckResponseError found. The live sender and both cache tiers
 // (classifyCachedNodeError) call it, so a node error gets the same verdict from either source.
-func classifyJSONRPCNodeError(result *common.RelayResult, family common.ChainFamily, statusCode int, responseData []byte, errorMessage string) {
+func classifyJSONRPCNodeError(result *common.RelayResult, scope common.ChainScope, statusCode int, responseData []byte, errorMessage string) {
 	// JSON-RPC node errors come back as HTTP 200 with the real code inside
 	// error.code. Prefer the body code over the HTTP status so registry
 	// code-based matchers (e.g. -32700, -32602) fire.
@@ -718,7 +733,7 @@ func classifyJSONRPCNodeError(result *common.RelayResult, family common.ChainFam
 	if statusCode < 200 || statusCode >= 300 {
 		classifierMessage = fmt.Sprintf("HTTP %d: %s", statusCode, errorMessage)
 	}
-	result.ApplyNodeErrorClassification(family, common.TransportJsonRPC, errorCode, classifierMessage)
+	result.ApplyNodeErrorClassificationIn(scope, common.TransportJsonRPC, errorCode, classifierMessage)
 
 	// MAG-1870 — HTTP status must be authoritative for 4xx-class transport
 	// errors. The single-pass classification above iterates matchers in
@@ -758,7 +773,7 @@ func classifyJSONRPCNodeError(result *common.RelayResult, family common.ChainFam
 	// carve-out is what keeps the reply out of the score now, so the
 	// endpoint is scored exactly as it was before.
 	if !result.IsNonRetryable && (statusCode < 200 || statusCode >= 300) && statusCode != errorCode {
-		statusVerdict := common.ClassifyNodeErrorForRetry(family, common.TransportJsonRPC, statusCode, classifierMessage)
+		statusVerdict := common.ClassifyNodeErrorForRetryIn(scope, common.TransportJsonRPC, statusCode, classifierMessage)
 		result.IsNonRetryable = statusVerdict.IsNonRetryable
 		if statusVerdict.IsNodeCapability {
 			result.IsNodeCapability = true
@@ -925,6 +940,13 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	}
 	if hasError {
 		result.ApplyNodeErrorClassificationForInterface(d.chainFamily, spectypes.APIInterfaceRest, response.StatusCode, errorMessage)
+		// A 5xx no status row names whose body the chain's own row reads as the node's error is the
+		// node's answer, filed by that row: the relay path serves it rather than taking the status
+		// as a transport failure (common.ChainClaimsServerErrorReply).
+		if common.ChainClaimsServerErrorReply(d.chainFamily, response.StatusCode, errorMessage) {
+			result.IsOwnVerdict = true
+			result.IsChainClaimedServerError = true
+		}
 	}
 
 	utils.FormatTrace("REST request completed",

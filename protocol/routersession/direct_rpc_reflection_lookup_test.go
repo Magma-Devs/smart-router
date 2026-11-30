@@ -2,6 +2,8 @@ package routersession
 
 import (
 	"context"
+	"fmt"
+	"net"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -11,8 +13,11 @@ import (
 	"github.com/jhump/protoreflect/desc"
 	"github.com/jhump/protoreflect/dynamic"
 	"github.com/jhump/protoreflect/grpcreflect"
+	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/health"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/reflection"
 	reflectionv1 "google.golang.org/grpc/reflection/grpc_reflection_v1"
 	"google.golang.org/protobuf/proto"
@@ -153,4 +158,86 @@ func TestReflectionSnapshot_ALookupThatDisagreesWithTheSnapshotAddsNothing(t *te
 	_, err = snapshot.LookupDescriptor(ctx, "grpc.reflection.v1.ServerReflection")
 	require.Error(t, err)
 	require.Equal(t, int32(2), lookups.Load(), "a name held, and the router's reflection services, are never looked up")
+}
+
+// The router's reflection answer for a name its snapshot does not hold comes from a lookup on the
+// snapshot's node. When that lookup cannot reach the node, the answer writes the node's address as
+// [address], as the router's other gRPC errors do, for a node configured by IP and by name.
+func TestReflectionSnapshot_ALookupThatCannotReachTheNodeWritesItsAddressAsAddress(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		url  func(addr string) string
+	}{
+		{"a node configured by IP", func(addr string) string { return "grpc://" + addr }},
+		{"a node configured by name", func(addr string) string {
+			_, port, _ := net.SplitHostPort(addr)
+			return "grpc://localhost:" + port
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lis, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			node := grpc.NewServer()
+			healthpb.RegisterHealthServer(node, health.NewServer())
+			reflection.Register(node)
+			go func() { _ = node.Serve(lis) }()
+			t.Cleanup(node.Stop)
+
+			nodeURL := common.NodeUrl{Url: tc.url(lis.Addr().String()), GrpcConfig: common.GrpcConfig{AllowInsecure: true, ReflectionTimeout: time.Second}}
+			conn, err := NewDirectRPCConnection(context.Background(), nodeURL, 1, "")
+			require.NoError(t, err)
+			g, ok := conn.(*GRPCDirectRPCConnection)
+			require.True(t, ok)
+			t.Cleanup(func() { _ = g.Close() })
+
+			// The connection is set up, and the snapshot taken, while the node is up.
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			require.NoError(t, g.Prewarm(ctx))
+			require.NotNil(t, g.PeekReflectionSnapshot())
+			router := serveSnapshotReflection(t, g.AwaitReflectionSnapshot)
+			node.Stop()
+
+			// The connection may not have seen the node go yet, and a lookup on it then fails
+			// without naming the node. A name not added is not looked up again for a while, so each
+			// question names a new one, until a lookup fails where the node is named, written as
+			// [address] or not. Every answer on the way is checked.
+			namesTheNode := func(text string) bool {
+				return strings.Contains(text, "[address]") || addressInText.MatchString(text) || strings.Contains(text, "localhost")
+			}
+			var answers []string
+			for i, deadline := 0, time.Now().Add(10*time.Second); ; i++ {
+				answer := reflectionErrorFor(t, router, fmt.Sprintf("test.v1.Missing%d", i))
+				answers = append(answers, answer)
+				if namesTheNode(answer) {
+					break
+				}
+				require.True(t, time.Now().Before(deadline), "no lookup failed on the node's address: %q", answer)
+				time.Sleep(50 * time.Millisecond)
+			}
+			for _, answer := range answers {
+				require.NotRegexp(t, addressInText, answer, "the client gets the node's address as [address]")
+				require.NotContains(t, answer, "localhost")
+			}
+		})
+	}
+}
+
+// reflectionErrorFor asks the router's reflection for the file that declares name, and returns the
+// error message it answers with.
+func reflectionErrorFor(t *testing.T, router *grpc.ClientConn, name string) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	stream, err := reflectionv1.NewServerReflectionClient(router).ServerReflectionInfo(ctx)
+	require.NoError(t, err)
+	defer func() { _ = stream.CloseSend() }()
+	require.NoError(t, stream.Send(&reflectionv1.ServerReflectionRequest{
+		MessageRequest: &reflectionv1.ServerReflectionRequest_FileContainingSymbol{FileContainingSymbol: name},
+	}))
+	response, err := stream.Recv()
+	require.NoError(t, err)
+	failure := response.GetErrorResponse()
+	require.NotNil(t, failure, "nothing describes %s", name)
+	return failure.GetErrorMessage()
 }
