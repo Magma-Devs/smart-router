@@ -160,6 +160,7 @@ func TestGraphQLWrite_NoCopySentIsNotSent(t *testing.T) {
 			require.Len(t, document.Errors, 1)
 			require.Equal(t, "no answer from upstream: not sent", document.Errors[0].Message)
 			require.Equal(t, "not_sent", document.Errors[0].Extensions["write_outcome"])
+			require.Equal(t, "NO_PROVIDER_ANSWER", document.Errors[0].Extensions["code"], "the router's reply when no provider answered")
 			for _, leak := range []string{"127.0.0.1", "http://", "dial", "refused"} {
 				require.NotContains(t, string(body), leak)
 			}

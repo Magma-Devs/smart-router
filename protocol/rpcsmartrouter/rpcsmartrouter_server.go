@@ -2043,7 +2043,7 @@ const graphQLNotSentWriteMessage = "no answer from upstream: not sent"
 
 // graphQLNotSentWriteStatus answers a GraphQL write whose copies the transport proved were not sent
 // (Part I R-L, not_sent; GraphQL chapter T16): HTTP 502, the router's GraphQL error document with
-// write_outcome: not_sent, and tx_hash when the digest can be computed. Masked mode leaves it as is,
+// the code NO_PROVIDER_ANSWER, write_outcome: not_sent, and tx_hash when the digest can be computed. Masked mode leaves it as is,
 // as it does the unknown reply: write_outcome, tx_hash and guid are the client's safety signals, and
 // the sentence holds nothing to mask. result may be nil.
 func (rpcss *RPCSmartRouterServer) graphQLNotSentWriteStatus(ctx context.Context, result *common.RelayResult, protocolMessage chainlib.ProtocolMessage) *common.RelayResult {
@@ -2054,7 +2054,7 @@ func (rpcss *RPCSmartRouterServer) graphQLNotSentWriteStatus(ctx context.Context
 	stamped.StatusCode = http.StatusBadGateway
 	stamped.ClientFacing = &common.ClientFacingError{
 		UpstreamStatus:      http.StatusBadGateway,
-		UpstreamBody:        chainlib.ConvertToGraphQLWriteOutcomeError(graphQLNotSentWriteMessage, requestGUID(ctx), writeOutcomeNotSent, graphQLWriteDigest(protocolMessage)),
+		UpstreamBody:        chainlib.ConvertToGraphQLNotSentWriteError(graphQLNotSentWriteMessage, requestGUID(ctx), graphQLWriteDigest(protocolMessage)),
 		UpstreamContentType: common.JSONContentType,
 	}
 	return &stamped
