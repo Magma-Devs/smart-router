@@ -11,7 +11,8 @@ import (
 // spec row, whatever a row's text says, with the two exceptions the rulebook sets, a write's success
 // and duplicate rows (step 2) and the chain's over-limit row on gRPC RESOURCE_EXHAUSTED (step 3).
 // Then the router-owned XRP rows that come first (§5.5), the chain's spec rows, and the router's own
-// tables (the XRP catch-all, the family rows, the transport rows, the bare status) last.
+// tables (the XRP catch-all, the family rows, the family's rows keyed by interface, the transport
+// rows, the bare status) last.
 //
 // The status a stage reads is the record's Status (§3.1), never a number inside the body: the
 // HTTPStatusContains text rows (httpStatusMessageMappings) are transport rows at the last stage,
@@ -41,7 +42,8 @@ const (
 	// StageSpecRow is step 4.2: one of the chain's spec rows.
 	StageSpecRow
 	// StageRouterRows is steps 4.3 and 6: the router's own tables, the XRP catch-all, the family
-	// rows and the transport rows with their status rows (ClassifyRecord).
+	// rows, the family's rows keyed by interface (chainInterfaceErrorMappings), and the transport
+	// rows with their status rows (ClassifyRecord).
 	StageRouterRows
 )
 

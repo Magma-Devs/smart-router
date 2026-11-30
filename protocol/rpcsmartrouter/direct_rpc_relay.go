@@ -734,6 +734,12 @@ func classifyJSONRPCNodeError(result *common.RelayResult, scope common.ChainScop
 		classifierMessage = fmt.Sprintf("HTTP %d: %s", statusCode, errorMessage)
 	}
 	result.ApplyNodeErrorClassificationIn(scope, common.TransportJsonRPC, errorCode, classifierMessage)
+	// A batch reply carries no one code: the rows above read its elements' joined messages under the
+	// batch's status. When every element is a rate limit by its own code and message, so is the batch
+	// (common.JSONRPCBatchRateLimit, MAG-5487): it is held off and asked of another provider.
+	if verdict := common.JSONRPCBatchRateLimit(scope.Family, spectypes.APIInterfaceJsonRPC, statusCode, responseData); verdict != nil {
+		result.ApplyRouterErrorClassification(verdict)
+	}
 
 	// MAG-1870 — HTTP status must be authoritative for 4xx-class transport
 	// errors. The single-pass classification above iterates matchers in
