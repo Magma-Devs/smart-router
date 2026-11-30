@@ -197,7 +197,8 @@ var chainErrorMappings = map[ChainFamily][]errorMapping{
 	ChainFamilyNEAR: {
 		// Source: NEAR RPC docs. nearcore names the error in error.cause.name and writes only
 		// "Server error" in error.message; rpcInterfaceMessages.CheckNEARResponseError adds the name
-		// to the text these rows read: "Server error: UNKNOWN_BLOCK" (MAG-4253).
+		// to the text these rows read: "Server error: UNKNOWN_BLOCK" (MAG-4253). It adds only the
+		// names these rows read, listed there, so a new row's name goes there too.
 		{MessageContains("UNKNOWN_BLOCK"), RouterErrorChainNEARUnknownBlock},
 		{MessageContains("UNKNOWN_CHUNK"), RouterErrorChainNEARUnknownChunk},
 		{MessageContains("INVALID_SHARD_ID"), RouterErrorChainNEARInvalidShardID},
