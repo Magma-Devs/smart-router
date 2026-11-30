@@ -8,15 +8,16 @@ import (
 
 // graphQLSignedBytesRun is a run of base64 text longer than 66 characters: the signed bytes a GraphQL
 // write carries, in the encoding the chain's list names for them (MAG-4909, Sui data 4: base64). A
-// JSON-escaped slash ("\/") is part of the run, so a client that escapes slashes does not split the
-// bytes into pieces short enough to stay.
+// JSON escape of a base64 character is part of the run, so a client whose encoder escapes them does
+// not split the bytes into pieces short enough to stay: a slash as "\/" or "\u002F", a plus as
+// "\u002B" (.NET's default encoder writes every + so), an equals sign as "\u003D", in either case.
 //
 // 66 characters is the longest id the logs must keep: a Sui address or object id is 0x and 64 hex
 // digits, and a digest is 44 base58 characters at most. The shortest signed bytes are longer: a Sui
 // signature is 97 bytes, 132 characters in base64. Hex is part of the base64 alphabet, so a
 // transaction a chain signs in 0x-hex is cut by the same rule, as Part I R-L cuts a 0x-hex run longer
 // than 66 characters.
-var graphQLSignedBytesRun = regexp.MustCompile(`(?:[A-Za-z0-9+/=]|\\/){67,}`)
+var graphQLSignedBytesRun = regexp.MustCompile(`(?:[A-Za-z0-9+/=]|\\/|\\u00(?:2[bBfF]|3[dD])){67,}`)
 
 // RedactGraphQLSignedBytes replaces the signed bytes in text, a GraphQL request or reply a log line
 // carries, with [REDACTED:<n>], n the number of characters taken out (MAG-5122; Part I R-L logs,

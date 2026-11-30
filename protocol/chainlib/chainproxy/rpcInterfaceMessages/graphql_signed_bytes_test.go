@@ -62,6 +62,20 @@ func TestRedactGraphQLSignedBytes(t *testing.T) {
 		escaped := strings.ReplaceAll(suiSnapshotTransaction, "/", `\/`)
 		require.Equal(t, `"[REDACTED:`+strconv.Itoa(len(escaped))+`]"`, RedactGraphQLSignedBytes(`"`+escaped+`"`))
 	})
+	t.Run("JSON escapes of +, / and = do not split the bytes", func(t *testing.T) {
+		// .NET's default encoder writes every + as \u002B; other encoders escape / or =.
+		for _, escape := range []struct{ char, escaped string }{
+			{"+", `\u002B`}, {"+", `\u002b`}, {"/", `\u002F`}, {"/", `\u002f`}, {"=", `\u003D`}, {"=", `\u003d`},
+		} {
+			for _, secret := range []string{suiSnapshotTransaction, signature} {
+				require.Contains(t, secret, escape.char, "setup: the bytes hold the escaped character")
+				escaped := strings.ReplaceAll(secret, escape.char, escape.escaped)
+				redacted := RedactGraphQLSignedBytes(`{"variables":{"tx":"` + escaped + `"}}`)
+				require.Equal(t, `{"variables":{"tx":"[REDACTED:`+strconv.Itoa(len(escaped))+`]"}}`, redacted, escape.escaped)
+				requireNoPieceOf(t, redacted, secret)
+			}
+		}
+	})
 	t.Run("a transaction signed in 0x-hex", func(t *testing.T) {
 		signedHex := "0x" + strings.Repeat("0a1b2c3d", 20)
 		require.Equal(t, `"[REDACTED:162]"`, RedactGraphQLSignedBytes(`"`+signedHex+`"`))
