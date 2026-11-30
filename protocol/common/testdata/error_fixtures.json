@@ -813,8 +813,8 @@
       "name": "near_unknown_block",
       "chain_family": "NEAR",
       "transport": "jsonrpc",
-      "error_code": 0,
-      "error_message": "UNKNOWN_BLOCK: Block not found",
+      "error_code": -32000,
+      "error_message": "Server error: UNKNOWN_BLOCK",
       "expected_error_code": 3360,
       "expected_name": "CHAIN_NEAR_UNKNOWN_BLOCK"
     },
@@ -822,8 +822,8 @@
       "name": "near_unknown_chunk",
       "chain_family": "NEAR",
       "transport": "jsonrpc",
-      "error_code": 0,
-      "error_message": "UNKNOWN_CHUNK: Chunk not found in database",
+      "error_code": -32000,
+      "error_message": "Server error: UNKNOWN_CHUNK",
       "expected_error_code": 3361,
       "expected_name": "CHAIN_NEAR_UNKNOWN_CHUNK"
     },
@@ -831,8 +831,8 @@
       "name": "near_invalid_shard_id",
       "chain_family": "NEAR",
       "transport": "jsonrpc",
-      "error_code": 0,
-      "error_message": "INVALID_SHARD_ID: Shard ID 99 does not exist",
+      "error_code": -32000,
+      "error_message": "Server error: INVALID_SHARD_ID",
       "expected_error_code": 3362,
       "expected_name": "CHAIN_NEAR_INVALID_SHARD_ID"
     },
@@ -840,8 +840,8 @@
       "name": "near_not_synced_yet",
       "chain_family": "NEAR",
       "transport": "jsonrpc",
-      "error_code": 0,
-      "error_message": "NOT_SYNCED_YET: Node still syncing",
+      "error_code": -32000,
+      "error_message": "Server error: NOT_SYNCED_YET",
       "expected_error_code": 3363,
       "expected_name": "CHAIN_NEAR_NOT_SYNCED_YET"
     },
