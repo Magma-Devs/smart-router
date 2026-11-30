@@ -104,7 +104,7 @@ func TestResentWrite_AlreadyKnownWhereTheChainServesEVMJSONRPC_MAG5489(t *testin
 }
 
 // evmJSONRPCTestParsers loads the router's bundled specs with two more, as the router loads a
-// catalog (statetracker.LoadStaticSpecs): COSMOSEVM, which imports COSMOSSDK50 and then ETH1 as Sei
+// catalog (staticspec.Load): COSMOSEVM, which imports COSMOSSDK50 and then ETH1 as Sei
 // does, and NEWEVMRPC, ETH1's spec under a name no family covers. It registers the families and each
 // chain's EVM JSON-RPC, and returns a JSON-RPC parser for each of those chains and ETH1.
 func evmJSONRPCTestParsers(t *testing.T) map[string]chainlib.ChainParser {
