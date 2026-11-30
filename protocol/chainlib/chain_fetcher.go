@@ -412,15 +412,51 @@ func (a ProviderAdmission) URLRefusalRan(index int) bool {
 	return false
 }
 
-// RefusalRan reports whether this pass itself found a refusal of one of the provider's
-// node urls (URLRefusalRan). A provider refused only on verdicts a retry kept has failed
-// no check this time, so its demote grace must not advance.
+// urlKeptNothingRan reports whether this pass itself took the last service from the node
+// url at this position: a url that serves only its add-ons, left with none (errKeepsNothing),
+// one of them refused by a check it ran this time. Such a url is not refused as a url
+// (URLRefusalRan answers for those), yet it serves nothing, and servingError counts it
+// against its path as it does a refused one (MAG-5855). The same verdicts are no strike
+// here as there: one a retry kept, one a rate limit or the deadline kept from answering,
+// and a Warning, which switches nothing off.
+func (a ProviderAdmission) urlKeptNothingRan(index int) bool {
+	if index >= len(a.pass) {
+		return false
+	}
+	outcome := a.pass[index]
+	if _, refused := a.refusedURLs[index]; refused || IsWebSocketURL(outcome.served.Url) {
+		return false
+	}
+	if _, keep := a.AdmittedServices(outcome.served); keep {
+		return false
+	}
+	for _, check := range outcome.checks {
+		if check.err == nil || check.kept || inconclusive(check.err) || EffectiveSeverity(check.verification) == spectypes.ParseValue_Warning {
+			continue
+		}
+		if _, refused := a.refused[serviceKey(outcome.served, refusedServiceFor(check.verification))]; refused {
+			return true
+		}
+	}
+	return false
+}
+
+// RefusalRan reports whether this pass itself found what leaves one of the provider's
+// node urls serving nothing: a refusal of the url (URLRefusalRan), or of the last service
+// of a url that serves only its add-ons (urlKeptNothingRan). A provider refused only on
+// verdicts a retry kept has failed no check this time, so its demote grace must not
+// advance.
 func (a ProviderAdmission) RefusalRan() bool {
 	if a.pass == nil {
 		return true
 	}
 	for index := range a.refusedURLs {
 		if a.URLRefusalRan(index) {
+			return true
+		}
+	}
+	for index := range a.pass {
+		if a.urlKeptNothingRan(index) {
 			return true
 		}
 	}
