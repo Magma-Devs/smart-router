@@ -2344,8 +2344,8 @@ func (csm *ConsumerSessionManager) getProvidersForStatefulCalls(ctx context.Cont
 // of rotation. A route needs a primary for that: one that no primary serves at all has nothing
 // ejected, and keeps the fallback chain, which sends the write to one backup. A write whose
 // primaries are only all taken by this request, one of them having failed to connect at selection,
-// keeps the fallback chain too. A write's route carries no extension the caller names, unless a
-// read shares its batch (ParseRelay): extensions describe the blocks a request reads.
+// keeps the fallback chain too. A write's route carries no extension the caller names (ParseRelay):
+// extensions describe the blocks a request reads.
 func (csm *ConsumerSessionManager) writeBroadcastsPastEjectedPrimaries(ctx context.Context, stateful uint32, selectedProvider, stickiness string, ignored *ignoredProviders, addon string, extensions []string) bool {
 	if stateful != common.CONSISTENCY_SELECT_ALL_PROVIDERS || csm.providerOptimizer.Strategy() == provideroptimizer.StrategyCost {
 		return false
