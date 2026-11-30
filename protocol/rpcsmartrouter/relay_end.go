@@ -210,7 +210,7 @@ func (e *relayEnd) listsAttempts() bool {
 	return len(e.attempts) == 1 && e.attempts[0].outcome != attemptOutcomeOK
 }
 
-// relayEndSkips are the upstreams the consistency check passed over.
+// relayEndSkips are the upstreams passed over before sending, each with its reason.
 type relayEndSkips []routersession.ConsistencySkip
 
 func (skips relayEndSkips) MarshalZerologArray(array *zerolog.Array) {
@@ -222,10 +222,11 @@ func (skips relayEndSkips) MarshalZerologArray(array *zerolog.Array) {
 type relayEndSkip routersession.ConsistencySkip
 
 func (s relayEndSkip) MarshalZerologObject(event *zerolog.Event) {
-	event.Str("upstream", s.Provider).
-		Int64("lag", s.Lag).
-		Int64("threshold", s.Threshold).
-		Int("batch", s.Batch)
+	event.Str("upstream", s.Provider).Str("reason", string(s.Reason))
+	if s.Reason == routersession.SkipBehindChainTip {
+		event.Int64("lag", s.Lag).Int64("threshold", s.Threshold)
+	}
+	event.Int("batch", s.Batch)
 }
 
 func (attempts relayEndAttempts) MarshalZerologArray(array *zerolog.Array) {

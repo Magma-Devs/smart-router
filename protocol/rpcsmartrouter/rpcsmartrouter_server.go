@@ -5814,8 +5814,9 @@ func crossValidationOverridesPin(crossValidationEnabled bool, selectedProvider, 
 // provider. The error is the same either way; only the line differs. The line is written when the
 // request has found no provider at all: nothing was sent and nothing was passed over for lag, so no
 // provider here can take the add-on right now. A request that already sent an attempt, or that
-// passed its providers over for lag, has providers for the add-on: they are busy, failing or
-// behind, and it has only run out of further ones to add. It gets the error without the line, so
+// passed over a provider serving the add-on because it was behind (the chain tip, or the block a
+// cross-validated request names), has providers for the add-on: they are busy, failing or behind,
+// and it has only run out of further ones to add. It gets the error without the line, so
 // the line is written only for a request the add-on had no provider for, once per selection that
 // came back empty, and not for a hedge round that found everyone busy (MAG-5843).
 func noProvidersForAddonError(ctx context.Context, err error, usedProviders *routersession.UsedProviders, addon string, extensions []*spectypes.Extension, consumerIP string) error {
