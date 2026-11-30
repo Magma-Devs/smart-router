@@ -774,10 +774,12 @@ caller's bad request instead of going to another provider.
 **What one node software writes is a chain row.** The Substrate sidecar, the Cosmos gRPC-gateway,
 nodeos and MultiversX each word their errors their own way, so their rows are keyed by chain family
 and transport (`chainInterfaceErrorMappings`) and run after the family's own rows and before the
-generic table (MAG-5253). No chain row reads a refused transaction's message, which the generic
-table's broadcast-refusal rows read by its code (§10): the REST reader writes one for a 2xx reply,
-starting with its own prefix, and each chain row is anchored at the start of the message or gated on
-a 400 or 500. `TestRESTChainRowsLeaveARefusedBroadcastToItsCode` fails on a row that would read one.
+generic table (MAG-5253). A refused transaction's message carries the node's log, which is free
+text, so the broadcast-refusal rows (§10) read it by its code before any chain row does:
+`chainInterfaceVerdict` runs them ahead of a family's list, as they open the generic REST table, and
+`ClassifyErrorIn` then reads that table from past them, so they run once.
+`TestRESTChainRowsLeaveARefusedBroadcastToItsCode` walks every row of every list and checks that a
+refusal carrying its text keeps the refusal's verdict.
 They classify the chains that run that software, on the REST transport; the same body from any other
 chain, including a chain of a family that owns other rows here, is read by the generic rows below,
 which means by its status: a Substrate chain's 400 "unknown block" is `USER_INVALID_REQUEST`, as

@@ -3,6 +3,7 @@ package common
 import (
 	"fmt"
 	"maps"
+	"regexp/syntax"
 	"slices"
 	"strings"
 	"testing"
@@ -319,7 +320,7 @@ func everyChainFamily() []ChainFamily {
 // table of its transport as that chain reads it (genericVerdictIn, ClassifyError's step 2), else
 // UNKNOWN_ERROR.
 func genericVerdict(family ChainFamily, transport TransportType, status int, message string) *RouterError {
-	if verdict := genericVerdictIn(FamilyScope(family), transport, status, message, strings.ToLower(message), applicationText(message)); verdict != nil {
+	if verdict := genericVerdictIn(FamilyScope(family), transport, 0, status, message, strings.ToLower(message), applicationText(message)); verdict != nil {
 		return verdict
 	}
 	return RouterErrorUnknown
@@ -525,47 +526,95 @@ func TestChainInterfaceRowsAreRESTOnly(t *testing.T) {
 	row := errorMapping{MessageContains("not found"), RouterErrorChainTxNotFound}
 	require.True(t, matchMapping(row.Matcher, 200, refusal, strings.ToLower(refusal)), "the row reads the refusal's log")
 	evmJSONRPCRow := map[ChainFamily]map[TransportType][]errorMapping{ChainFamilyEVM: {TransportJsonRPC: {row}}}
-	require.Nil(t, chainInterfaceVerdict(evmJSONRPCRow, ChainFamilyEVM, TransportJsonRPC, 200, refusal, strings.ToLower(refusal), false),
-		"but a row keyed to JSON-RPC decides no JSON-RPC reply")
+	verdict, _ := chainInterfaceVerdict(evmJSONRPCRow, ChainFamilyEVM, TransportJsonRPC, 200, refusal, strings.ToLower(refusal), false)
+	require.Nil(t, verdict, "but a row keyed to JSON-RPC decides no JSON-RPC reply")
 }
 
 // TestRESTChainRowsLeaveARefusedBroadcastToItsCode: a refused broadcast's message carries the
-// node's log, which is free text. The broadcast-refusal rows read it before any row that reads
-// words, at the head of the generic REST table. The REST chain rows run before that table and do not
-// open with those rows, so none of them may read a refusal's message either: on every family that
-// has them, the refusal is decided as the generic table decides it (MAG-5253). Each row today is
-// anchored at the start of the message or gated on a 400 or 500, which a refusal is never written
-// with. A row that reads words anywhere fails this test: an unanchored gateway beyond-head row read
-// CANTO's refused broadcast as block-not-found (CANTO is EVM and serves the Cosmos REST broadcast).
+// node's log, which is free text, and a REST chain row may read words anywhere in a message. So the
+// broadcast-refusal rows run ahead of every family's REST chain rows (chainInterfaceVerdict), as
+// they open the generic REST table, and a refusal is read by its code (MAG-5253). The test walks
+// every row of every list, the no-family fallback included, puts the text the row reads into a
+// Cosmos and a Tron refusal, and expects the refusal's verdict at no status, at 200 (how a refusal
+// comes) and at the status the row is gated on. Without the refusal rows ahead of the chain rows,
+// CANTO's refused broadcast (CANTO is EVM) whose log held the words of a row that reads them
+// anywhere was read by that row.
 func TestRESTChainRowsLeaveARefusedBroadcastToItsCode(t *testing.T) {
-	// What the REST chain rows read.
-	words := []string{
-		"Specified block number is larger than the current largest block.",
-		"Unable to retrieve header and parent from supplied hash",
-		"requested block height is bigger then the chain length",
-		"height 1 is not available, lowest height is 25280088",
-		"decoding bech32 failed: invalid character not part of charset: 111",
-		"Unknown Block",
-		"transaction not found",
-	}
+	families := slices.Collect(maps.Keys(chainInterfaceErrorMappings))
+	require.Contains(t, families, ChainFamilyUnknown)
 	for family, transports := range chainInterfaceErrorMappings {
-		if len(transports[TransportREST]) == 0 {
-			continue
-		}
-		for _, text := range words {
+		for i, row := range transports[TransportREST] {
+			text, code, ok := rowSample(row.Matcher)
+			require.True(t, ok, "%s REST chain row %d (%+v): no sample text for its matcher; teach rowSample its kind", family, i, row.Matcher)
+			statuses := []int{0, 200}
+			if code != 0 {
+				statuses = append(statuses, code)
+				require.True(t, row.Matcher.Matches(code, text), "%s REST chain row %d reads its sample %q at %d", family, i, text, code)
+			} else {
+				require.True(t, row.Matcher.Matches(400, text), "%s REST chain row %d reads its sample %q", family, i, text)
+			}
 			for _, message := range []string{CosmosTxRefusalMessage("sdk", 2, text), TronTxRefusalMessage("SIGERROR", text)} {
-				// The REST reader writes a refusal's message for a 2xx reply only (CheckResponseError);
-				// 0 is a reply with no status, as a cached one is classified.
-				for _, status := range []int{0, 200} {
-					want := genericVerdict(family, TransportREST, status, message)
-					require.Contains(t, []*RouterError{RouterErrorChainTxRejected, RouterErrorChainInvalidSignature}, want,
-						"the refusal rows decide %q", message)
+				for _, status := range statuses {
+					want := refusalVerdict(status, message)
+					require.NotNil(t, want, "the refusal rows read %q", message)
 					require.Same(t, want, ClassifyError(nil, family, TransportREST, status, message),
-						"%s, status %d: %q", family, status, message)
+						"%s, status %d: a refusal carrying row %d's text %q", family, status, i, text)
 				}
 			}
 		}
 	}
+}
+
+// refusalVerdict is how the broadcast-refusal rows read a message, or nil when none does.
+func refusalVerdict(status int, message string) *RouterError {
+	lowered := strings.ToLower(message)
+	for _, mapping := range restRefusalRows {
+		if matchMapping(mapping.Matcher, status, message, lowered) {
+			return mapping.RouterError
+		}
+	}
+	return nil
+}
+
+// rowSample is a text the matcher reads, and the status it is gated on (0 when it reads any). A
+// regex row's text is built from its pattern: the first branch of each alternation, no optional
+// part, one of each repeated part.
+func rowSample(matcher ErrorMatcher) (text string, code int, ok bool) {
+	switch m := matcher.(type) {
+	case messageContainsMatcher:
+		return m.substring, 0, true
+	case codeAndMessageMatcher:
+		return m.substring, m.code, true
+	case messageRegexMatcher:
+		parsed, err := syntax.Parse(m.re.String(), syntax.Perl)
+		if err != nil {
+			return "", 0, false
+		}
+		return regexSample(parsed), 0, true
+	}
+	return "", 0, false
+}
+
+func regexSample(re *syntax.Regexp) string {
+	switch re.Op {
+	case syntax.OpLiteral:
+		return string(re.Rune)
+	case syntax.OpConcat:
+		var b strings.Builder
+		for _, sub := range re.Sub {
+			b.WriteString(regexSample(sub))
+		}
+		return b.String()
+	case syntax.OpCapture, syntax.OpPlus, syntax.OpAlternate:
+		return regexSample(re.Sub[0])
+	case syntax.OpRepeat:
+		return strings.Repeat(regexSample(re.Sub[0]), re.Min)
+	case syntax.OpCharClass:
+		return string(re.Rune[0])
+	case syntax.OpAnyChar, syntax.OpAnyCharNotNL:
+		return "x"
+	}
+	return "" // an empty match, an anchor, a word boundary, or an optional or starred part
 }
 
 // TestRESTAccessDeniedIsRetriedButNotBlamed is the registry half of the endpoint-disable fix: a 401
@@ -583,24 +632,48 @@ func TestRESTAccessDeniedIsRetriedButNotBlamed(t *testing.T) {
 	}
 }
 
-// An application's own text takes no verdict about the node in the REST chain rows either, as in the
-// family's rows and the generic table (applicationText). No row of the tier speaks for the node today
-// (none blames it or holds it off), and no REST reply carries such a text, so the table here has one
-// row that would: a 500 the node is blamed for.
+// An application's own text takes no verdict about the node in step 1b either, as in the family's
+// rows and the generic table (applicationText). No REST chain row speaks for the node today, but the
+// broadcast-refusal rows step 1b runs ahead of them do: Tron's SERVER_BUSY (a rate limit) and
+// NO_CONNECTION. No REST reply carries an application's text, so the text here is made to reach the
+// SERVER_BUSY row, joined as a batch element is; and a table with a chain row that blames the node
+// shows the skip reaches the chain rows too.
 func TestRESTChainRowsGiveAnApplicationsTextNoVerdictAboutTheNode(t *testing.T) {
+	refusal := TronTxRefusalMessage("SERVER_BUSY", "server busy")
+	require.Same(t, RouterErrorNodeRateLimited, ClassifyError(nil, ChainFamilyUnknown, TransportREST, 200, refusal),
+		"the refusal alone speaks for the node")
+	text := refusal + ",-," + ABCIQueryFailureMessage("sdk", 5, "insufficient funds")
+	require.True(t, applicationText(text))
+	for family := range chainInterfaceErrorMappings {
+		got := ClassifyError(nil, family, TransportREST, 200, text)
+		require.False(t, speaksForTheNode(got), "%s: an application's text took %s", family, got.Name)
+	}
+
 	for family, transports := range chainInterfaceErrorMappings {
 		for _, row := range transports[TransportREST] {
-			require.False(t, speaksForTheNode(row.RouterError), "%s: a REST chain row speaks for the node (%s); give it a test of this skip through ClassifyError", family, row.RouterError.Name)
+			require.False(t, speaksForTheNode(row.RouterError), "%s: a REST chain row speaks for the node (%s); give it a case here through ClassifyError", family, row.RouterError.Name)
 		}
 	}
-	text := ABCIQueryFailureMessage("sdk", 5, "node unavailable")
-	require.True(t, applicationText(text))
+	blamed := ABCIQueryFailureMessage("sdk", 5, "node unavailable")
 	blames := map[ChainFamily]map[TransportType][]errorMapping{
 		ChainFamilyCosmosSDK: {TransportREST: {{CodeAndMessage(500, "node unavailable"), RouterErrorNodeInternalError}}},
 	}
-	lowered := strings.ToLower(text)
-	require.Same(t, RouterErrorNodeInternalError, chainInterfaceVerdict(blames, ChainFamilyCosmosSDK, TransportREST, 500, text, lowered, false),
-		"the row reads the node's own text")
-	require.Nil(t, chainInterfaceVerdict(blames, ChainFamilyCosmosSDK, TransportREST, 500, text, lowered, true),
-		"and skips an application's")
+	lowered := strings.ToLower(blamed)
+	verdict, _ := chainInterfaceVerdict(blames, ChainFamilyCosmosSDK, TransportREST, 500, blamed, lowered, false)
+	require.Same(t, RouterErrorNodeInternalError, verdict, "the row reads the node's own text")
+	verdict, _ = chainInterfaceVerdict(blames, ChainFamilyCosmosSDK, TransportREST, 500, blamed, lowered, true)
+	require.Nil(t, verdict, "and skips an application's")
+}
+
+// After a family's REST chain rows, which run behind the broadcast-refusal rows, ClassifyErrorIn reads
+// the generic REST table from past its first len(restRefusalRows) rows. Those must be the refusal
+// rows, in both tables a chain can read (genericErrorMappingsFor), or a row would be skipped unread.
+func TestTheGenericRESTTableOpensWithTheRefusalRowsStep1bRuns(t *testing.T) {
+	for _, scope := range []ChainScope{FamilyScope(ChainFamilyEVM), FamilyScope(ChainFamilyCosmosSDK)} {
+		table := genericErrorMappingsFor(scope)[TransportREST]
+		require.GreaterOrEqual(t, len(table), len(restRefusalRows))
+		for i, refusal := range restRefusalRows {
+			require.Equal(t, refusal, table[i], "serves EVM JSON-RPC %t: row %d", scope.ServesEVMJSONRPC, i)
+		}
+	}
 }

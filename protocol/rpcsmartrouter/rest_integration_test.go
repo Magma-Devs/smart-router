@@ -219,7 +219,8 @@ func TestRESTRelay_404_NotFound(t *testing.T) {
 
 // sendRESTThroughMockUpstream drives the real REST sender against a mock upstream that answers
 // every request with the given status and body, for a POST to a stateful path. The sender
-// classifies as a chain with no family, so only the generic rows apply.
+// classifies as a chain with no family: no family's own rows apply, and every node software's REST
+// chain rows run before the generic rows (common's no-family fallback).
 func sendRESTThroughMockUpstream(t *testing.T, status int, body string) *common.RelayResult {
 	t.Helper()
 	return sendRESTThroughMockUpstreamAs(t, common.ChainFamilyUnknown, status, body)

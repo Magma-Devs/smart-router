@@ -346,10 +346,11 @@ func xrplMessageStartsWith(alternatives ...string) ErrorMatcher {
 // reads its own node software's REST rows only, and loses the other node softwares' rows it read
 // before.
 //
-// No row here reads a refused broadcast's message, which the generic table's refusal rows read by
-// its code: the REST reader writes one for a 2xx reply, starting with its own prefix, and each row
-// here is anchored at the start of the message (restNodeSentence) or gated on a 400 or 500.
-// TestRESTChainRowsLeaveARefusedBroadcastToItsCode fails on a row that would read one.
+// A refused broadcast's message carries the node's log, which is free text, so it is read by its code
+// before any row here reads it: chainInterfaceVerdict runs the broadcast-refusal rows
+// (restRefusalRows) ahead of a family's list, as the generic REST table opens with them. A row here
+// can then read words anywhere in a message without misreading a refusal.
+// TestRESTChainRowsLeaveARefusedBroadcastToItsCode checks it for every row of every list.
 //
 // The tier is REST's only (REST and GraphQL, which ApiInterfaceToTransport reads as REST):
 // chainInterfaceVerdict reads no other transport. A JSON-RPC or gRPC row here would run ahead of
@@ -417,23 +418,37 @@ var cosmosGatewayRESTRows = []errorMapping{
 	{CodeAndMessage(500, "decoding bech32 failed"), RouterErrorUserInvalidParams},                               // malformed address
 }
 
+// restRefusalRows are the broadcast-refusal rows the REST reader's messages can carry, Cosmos's and
+// Tron's. They open the generic REST table (init), and chainInterfaceVerdict runs them ahead of a
+// family's REST chain rows.
+var restRefusalRows = slices.Concat(cosmosTxRefusalRows, tronTxRefusalRows)
+
 // chainInterfaceVerdict is the first row of table's family and transport that matches the error,
 // or nil when none does. Only REST is read (see chainInterfaceErrorMappings), so a row keyed by
-// another transport never decides anything. For an application's text (fromApplication) it skips
-// the rows that speak for the node, as ClassifyError's other tiers do.
-func chainInterfaceVerdict(table map[ChainFamily]map[TransportType][]errorMapping, family ChainFamily, transport TransportType, errorCode int, errorMessage, loweredMessage string, fromApplication bool) *RouterError {
+// another transport never decides anything. When the family has a list, the broadcast-refusal rows
+// run first (restRefusalRows), so a refusal's log is read by its code and not by a chain row;
+// refusalsRead reports that they ran, so ClassifyErrorIn reads the generic REST table from past
+// them. For an application's text (fromApplication) it skips the rows that speak for the node, as
+// ClassifyError's other tiers do.
+func chainInterfaceVerdict(table map[ChainFamily]map[TransportType][]errorMapping, family ChainFamily, transport TransportType, errorCode int, errorMessage, loweredMessage string, fromApplication bool) (verdict *RouterError, refusalsRead bool) {
 	if transport != TransportREST {
-		return nil
+		return nil, false
 	}
-	for _, mapping := range table[family][transport] {
-		if fromApplication && speaksForTheNode(mapping.RouterError) {
-			continue
-		}
-		if matchMapping(mapping.Matcher, errorCode, errorMessage, loweredMessage) {
-			return mapping.RouterError
+	rows := table[family][transport]
+	if len(rows) == 0 {
+		return nil, false
+	}
+	for _, list := range [2][]errorMapping{restRefusalRows, rows} {
+		for _, mapping := range list {
+			if fromApplication && speaksForTheNode(mapping.RouterError) {
+				continue
+			}
+			if matchMapping(mapping.Matcher, errorCode, errorMessage, loweredMessage) {
+				return mapping.RouterError, true
+			}
 		}
 	}
-	return nil
+	return nil, true
 }
 
 // restNodeSentence matches a REST node's own sentence at the start of the message, where the node
@@ -1098,10 +1113,10 @@ func init() {
 	// A broadcast's refusal opens the table of each transport its reader runs on: Tendermint RPC
 	// (JSON-RPC) and gRPC for Cosmos, REST for Cosmos and Tron. Their messages start with a prefix no
 	// node writes, so they shadow no row below, and first, no row below reads the node's free text.
-	// The REST chain rows run before this table and read no refusal (chainInterfaceErrorMappings).
+	// The REST chain rows run before this table, behind the same refusal rows (chainInterfaceVerdict).
 	genericErrorMappings[TransportJsonRPC] = slices.Concat(cosmosTxRefusalRows, genericErrorMappings[TransportJsonRPC])
 	genericErrorMappings[TransportGRPC] = slices.Concat(cosmosTxRefusalRows, genericErrorMappings[TransportGRPC])
-	genericErrorMappings[TransportREST] = slices.Concat(cosmosTxRefusalRows, tronTxRefusalRows, genericErrorMappings[TransportREST])
+	genericErrorMappings[TransportREST] = slices.Concat(restRefusalRows, genericErrorMappings[TransportREST])
 
 	// Append shared HTTP status message matchers to JSON-RPC transport
 	genericErrorMappings[TransportJsonRPC] = append(genericErrorMappings[TransportJsonRPC], httpStatusMessageMappings()...)
@@ -1195,7 +1210,8 @@ func classifySubCategoryAcrossTransports(chainID string, statusCode int, message
 // messages like Solana's "Block is not available for slot N" don't accidentally
 // match a broad Tier-1 substring rule (e.g. "is not available") and get pinned as
 // unsupported-method — which would skip retries and zero out CU charging.
-// Pass "" when the chain is genuinely unknown; Tier-2 is then skipped.
+// Pass "" when the chain is genuinely unknown: no family's own rows apply, and the REST pass reads
+// every node software's REST chain rows, as a chain with no family does (chainInterfaceErrorMappings).
 func IsUnsupportedMethodError(chainID string, statusCode int, message string) bool {
 	return classifySubCategoryAcrossTransports(chainID, statusCode, message).IsUnsupportedMethod()
 }
@@ -1365,14 +1381,21 @@ func ClassifyErrorIn(connectionError *RouterError, scope ChainScope, transport T
 		}
 	}
 
-	// Step 1b: the family's REST chain rows, what the node software behind its REST interface says.
-	// REST replies only (chainInterfaceErrorMappings). An application's text skips the same rows here.
-	if mapped := chainInterfaceVerdict(chainInterfaceErrorMappings, chainFamily, transport, errorCode, errorMessage, loweredMessage, fromApplication); mapped != nil {
+	// Step 1b: the family's REST chain rows, what the node software behind its REST interface says,
+	// behind the broadcast-refusal rows. REST replies only (chainInterfaceErrorMappings). An
+	// application's text skips the same rows here.
+	mapped, refusalsRead := chainInterfaceVerdict(chainInterfaceErrorMappings, chainFamily, transport, errorCode, errorMessage, loweredMessage, fromApplication)
+	if mapped != nil {
 		return mapped
 	}
 
-	// Step 2: Fall back to generic semantic mappings (Tier 1), scoped by transport
-	if mapped := genericVerdictIn(scope, transport, errorCode, errorMessage, loweredMessage, fromApplication); mapped != nil {
+	// Step 2: Fall back to generic semantic mappings (Tier 1), scoped by transport. The generic REST
+	// table opens with the refusal rows step 1b just ran, so it is read from past them.
+	from := 0
+	if refusalsRead {
+		from = len(restRefusalRows)
+	}
+	if mapped := genericVerdictIn(scope, transport, from, errorCode, errorMessage, loweredMessage, fromApplication); mapped != nil {
 		return mapped
 	}
 
@@ -1380,13 +1403,13 @@ func ClassifyErrorIn(connectionError *RouterError, scope ChainScope, transport T
 	return RouterErrorUnknown
 }
 
-// genericVerdictIn is the first generic row of transport that a chain of scope reads and that matches
-// the error, or nil when none does: ClassifyErrorIn's step 2. A row scoped to families (onlyOn) is
-// read on their chains only, a row in the EVM node software's words on the chains that serve EVM
-// JSON-RPC only (genericErrorMappingsFor), and for an application's text (fromApplication) the rows
-// that speak for the node are skipped.
-func genericVerdictIn(scope ChainScope, transport TransportType, errorCode int, errorMessage, loweredMessage string, fromApplication bool) *RouterError {
-	for _, mapping := range genericErrorMappingsFor(scope)[transport] {
+// genericVerdictIn is the first generic row of transport, from the row at index from on, that a chain
+// of scope reads and that matches the error, or nil when none does: ClassifyErrorIn's step 2. A row
+// scoped to families (onlyOn) is read on their chains only, a row in the EVM node software's words on
+// the chains that serve EVM JSON-RPC only (genericErrorMappingsFor), and for an application's text
+// (fromApplication) the rows that speak for the node are skipped.
+func genericVerdictIn(scope ChainScope, transport TransportType, from, errorCode int, errorMessage, loweredMessage string, fromApplication bool) *RouterError {
+	for _, mapping := range genericErrorMappingsFor(scope)[transport][from:] {
 		matcher := mapping.Matcher
 		if scoped, ok := matcher.(familyScopedMatcher); ok {
 			if !slices.Contains(scoped.families, scope.Family) {
