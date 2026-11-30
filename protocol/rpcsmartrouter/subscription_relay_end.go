@@ -83,10 +83,13 @@ func (rpcss *RPCSmartRouterServer) subscriptionAttempt(upstream chainlib.Subscri
 	}
 	var nodeError *rpcclient.JsonError
 	if errors.As(upstream.Err, &nodeError) {
+		// Read as the manager read it to book the refusal (subscribeRefusalVerdict): a CometBFT
+		// -32603 names its reason in data, so the code and the message alone name a different one.
+		text := common.JSONRPCErrorText(nodeError.Code, nodeError.Message, nodeError.Data)
 		attempt.outcome = attemptOutcomeNodeError
 		attempt.nodeCode = nodeError.Code
-		attempt.routerError = common.ClassifyErrorIn(nil, scope, transport, nodeError.Code, nodeError.Message)
-		attempt.message = relayEndText(nodeError.Message)
+		attempt.routerError = common.ClassifyErrorIn(nil, scope, transport, nodeError.Code, text)
+		attempt.message = relayEndText(text)
 	} else {
 		attempt.transport = true
 		attempt.routerError = common.ClassifyErrorIn(common.DetectConnectionError(upstream.Err), scope, transport, 0, upstream.Err.Error())

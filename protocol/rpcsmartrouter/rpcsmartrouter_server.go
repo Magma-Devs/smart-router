@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -1419,6 +1420,15 @@ func (rpcss *RPCSmartRouterServer) ParseRelay(
 		tracing.RecordError(span, err)
 		return nil, err
 	}
+	// A write takes no extension the request's router-extension names (takesNoExtension), and its
+	// reply names the ones it did not take (extensionsNotTaken).
+	if (len(extensions.AdditionalExtensions) > 0 || extensions.ExtensionOverride != nil) && rpcss.takesNoExtension(url, req, connectionType, chainMessage) {
+		chainMessage, err = rpcss.chainParser.ParseMsg(url, []byte(req), connectionType, metadata, extensionslib.ExtensionInfo{LatestBlock: extensions.LatestBlock})
+		if err != nil {
+			tracing.RecordError(span, err)
+			return nil, err
+		}
+	}
 
 	rpcss.HandleDirectiveHeadersForMessage(chainMessage, directiveHeaders)
 
@@ -1436,6 +1446,62 @@ func (rpcss *RPCSmartRouterServer) ParseRelay(
 	relayRequestData := relayprotocol.NewRelayData(ctx, connectionType, url, []byte(req), seenBlock, reqBlock, rpcss.listenEndpoint.ApiInterface, chainMessage.GetRPCMessage().GetHeaders(), chainlib.GetAddon(chainMessage), common.GetExtensionNames(chainMessage.GetExtensions()))
 	protocolMessage = chainlib.NewProtocolMessage(chainMessage, directiveHeaders, relayRequestData, dappID, consumerIp)
 	return protocolMessage, nil
+}
+
+// takesNoExtension reports whether a request takes no extension its router-extension names: a write,
+// or a batch whose every request is a write. Extensions describe the blocks a request reads, and a
+// write reads none, so its route is the one any write of its add-on takes. A batch that holds a read
+// keeps them, for its reads.
+func (rpcss *RPCSmartRouterServer) takesNoExtension(url, req, connectionType string, chainMessage chainlib.ChainMessage) bool {
+	if chainlib.GetStateful(chainMessage) != common.CONSISTENCY_SELECT_ALL_PROVIDERS {
+		return false
+	}
+	if !chainMessage.IsBatch() {
+		return true
+	}
+	var requests []json.RawMessage
+	if json.Unmarshal([]byte(req), &requests) != nil {
+		return false
+	}
+	for _, request := range requests {
+		if isWrite, read := rpcss.requestIsWrite(url, connectionType, request); !read || !isWrite {
+			return false
+		}
+	}
+	return true
+}
+
+// requestIsWrite reports whether one request is a write by the spec, read as the listener reads it,
+// and whether the parser could read it at all.
+func (rpcss *RPCSmartRouterServer) requestIsWrite(url, connectionType string, request []byte) (isWrite, read bool) {
+	if rpcss.chainParser == nil {
+		return false, false
+	}
+	chainMessage, err := rpcss.chainParser.ParseMsg(url, request, connectionType, nil, extensionslib.ExtensionInfo{})
+	if err != nil {
+		return false, false
+	}
+	return chainlib.GetStateful(chainMessage) == common.CONSISTENCY_SELECT_ALL_PROVIDERS, true
+}
+
+// extensionsNotTaken lists the extensions the request's router-extension named that it was served
+// without and that no node's absence explains: the ones a write does not take (takesNoExtension).
+// The reply names them in Router-Extension-Unavailable, as it names an extension no node offers, so
+// a write's reply never reads as if it had taken them.
+func (rpcss *RPCSmartRouterServer) extensionsNotTaken(protocolMessage chainlib.ProtocolMessage) []string {
+	if chainlib.GetStateful(protocolMessage) != common.CONSISTENCY_SELECT_ALL_PROVIDERS {
+		return nil
+	}
+	named := rpcss.getExtensionsFromDirectiveHeaders(protocolMessage.GetDirectiveHeaders()).AdditionalExtensions
+	taken := common.GetExtensionNames(protocolMessage.GetExtensions())
+	unavailable := protocolMessage.GetUnavailableExtensions()
+	var notTaken []string
+	for _, name := range named {
+		if !slices.Contains(taken, name) && !slices.Contains(unavailable, name) && !slices.Contains(notTaken, name) {
+			notTaken = append(notTaken, name)
+		}
+	}
+	return notTaken
 }
 
 // unclearWriteError is what a write whose outcome we do not know ends with. "Failed" would be a
@@ -1984,7 +2050,7 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 	var hasWriteVerdict bool
 	verdictOfWrite := func() (writeVerdict, bool) {
 		writeVerdictOnce.Do(func() {
-			writeVerdictAnswer, hasWriteVerdict = writeVerdictFor(protocolMessage, relayProcessor, rpcss.directRelayChainFamily())
+			writeVerdictAnswer, hasWriteVerdict = writeVerdictFor(protocolMessage, relayProcessor, rpcss.directRelayChainScope())
 		})
 		return writeVerdictAnswer, hasWriteVerdict
 	}
@@ -2027,8 +2093,10 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 		// A write pinned to a router-select-provider name the router does not have is refused before
 		// any provider is asked, so its reply says the write was never sent, as the listener's other
 		// refusals of a GraphQL write do (MAG-3800; Part I R-Q, Part II Q8). The listener writes the
-		// refusal, REQUEST_REFUSED, the one router reply to a write that is not HTTP 200 (MAG-5232),
-		// and passes this reply's headers on; only this function knows the request is a write.
+		// refusal, an HTTP 400 (GraphQL's REQUEST_REFUSED; on JSON-RPC and Tendermint RPC, -32000
+		// "Selected provider is not configured"), the one router reply to a write that is not HTTP 200
+		// (MAG-5232), and passes this reply's headers on; only this function knows the request is a
+		// write.
 		if (isGraphQLWrite(protocolMessage) || statesWriteOutcome(protocolMessage)) && errors.Is(err, routersession.SelectedProviderNotConfiguredError) {
 			refused, ok := refusedBeforeDispatch()
 			if !ok {
@@ -7572,13 +7640,16 @@ func (rpcss *RPCSmartRouterServer) appendHeadersToRelayResult(ctx context.Contex
 	// finds the ones no node declares; the degrade path records the ones a node declares but none
 	// could take this request (MAG-4729). The two never share a name: parsing never applies the
 	// first, so no attempt can have dropped them.
-	if unavailable := slices.Concat(protocolMessage.GetUnavailableExtensions(), relayProcessor.GetDegradedExtensions()); len(unavailable) > 0 {
+	// A write served without the extensions it named, which it does not take, says so the same way
+	// (extensionsNotTaken); the operator's WARN and counter are only for an extension no node offers.
+	offeredByNone := slices.Concat(protocolMessage.GetUnavailableExtensions(), relayProcessor.GetDegradedExtensions())
+	if unavailable := slices.Concat(offeredByNone, rpcss.extensionsNotTaken(protocolMessage)); len(unavailable) > 0 {
 		metadataReply = append(metadataReply, pairingtypes.Metadata{
 			Name:  common.EXTENSION_UNAVAILABLE_HEADER_NAME,
 			Value: strings.Join(unavailable, ","),
 		})
-		rpcss.warnUnavailableExtensions(ctx, unavailable)
-		rpcss.countUnavailableExtensions(unavailable)
+		rpcss.warnUnavailableExtensions(ctx, offeredByNone)
+		rpcss.countUnavailableExtensions(offeredByNone)
 	}
 
 	// Add selection stats header if feature is enabled
