@@ -94,3 +94,41 @@ func TestAdmissionFrom_AServiceCheckTheDeadlineCutOffKeepsItsLastVerdict(t *test
 		cutOff.KeepingThrottledFrom(pass(errors.New("trace_block is not available"))).Refused(), "trace stays off if the last pass refused it")
 	require.Equal(t, debugOff, cutOff.KeepingThrottledFrom(pass(nil)).Refused(), "and on if it served")
 }
+
+// A url that serves only its add-ons and lost the last of them to a check this pass ran
+// serves nothing, and the pass found that itself: a strike, like a refused url
+// (MAG-5855). A verdict a retry kept, one the deadline cut off, a Warning, or a url
+// that still serves something is none.
+func TestRefusalRan_AStandaloneUrlThatLostItsLastService(t *testing.T) {
+	debugOnly := common.NodeUrl{Url: "https://a", Addons: []string{"debug"}, StandaloneAddons: true}
+	withBase := common.NodeUrl{Url: "https://b", Addons: []string{"debug"}}
+	failedDebug := checkOutcome{verification: addonScoped("enabled", "debug"), err: errors.New("context deadline exceeded")}
+	pass := func(url common.NodeUrl, checks ...checkOutcome) (ProviderAdmission, error) {
+		return admissionFrom([]nodeUrlOutcome{{url: url, served: url, checks: checks}})
+	}
+
+	ran, err := pass(debugOnly, failedDebug)
+	require.ErrorIs(t, err, errKeepsNothing, "the provider has nothing left to serve from")
+	require.False(t, ran.URLRefused(0), "the url itself is not refused, only its service")
+	require.True(t, ran.RefusalRan(), "a check that ran took the url's last service")
+
+	kept := failedDebug
+	kept.kept = true
+	keptPass, err := pass(debugOnly, kept)
+	require.ErrorIs(t, err, errKeepsNothing)
+	require.False(t, keptPass.RefusalRan(), "a verdict a retry kept was already counted")
+
+	cutOff, err := pass(debugOnly, checkOutcome{verification: addonScoped("enabled", "debug"), err: errCheckNotRun})
+	require.NoError(t, err, "a check the deadline cut off refuses no service")
+	require.False(t, cutOff.RefusalRan())
+
+	warning := failedDebug
+	warning.verification.Severity = spectypes.ParseValue_Warning
+	warned, err := pass(debugOnly, warning)
+	require.NoError(t, err, "a Warning switches nothing off")
+	require.False(t, warned.RefusalRan())
+
+	serving, err := pass(withBase, failedDebug)
+	require.NoError(t, err, "the url still serves the base collection")
+	require.False(t, serving.RefusalRan())
+}

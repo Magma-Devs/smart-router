@@ -9,6 +9,7 @@ import (
 
 	commonlib "github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/stretchr/testify/require"
 )
 
@@ -190,4 +191,71 @@ func TestFailedReverification(t *testing.T) {
 		{provider: provider("overtaken"), started: started, err: errors.New("connection refused")},
 	}), "overtaken")
 	require.Nil(t, failedReverification(inputs, reverifyTierStatic, nil))
+}
+
+// The same, verified for real, for a provider whose one url serves only its debug add-on
+// (review of MAG-5855). The epoch's debug check hangs, so the url is not refused as a url:
+// it loses its last service, and the provider has nothing left to serve from. That is a
+// failed re-verify like any other. The url stays disabled, the release pass that follows
+// leaves the provider blocked, and the second pass in a row demotes it.
+//
+// The sessions are built by hand on direct connections, as the release pass only reads a
+// direct-RPC provider's urls. A second, healthy provider is paired too: a request lends
+// the last provider it has a disabled url, and would not block it. The provider is blocked
+// the way the relay path blocks it: a request picks it and finds every url disabled.
+func TestUpdateEpoch_AStandaloneUrlThatLosesItsLastAddonStaysOut(t *testing.T) {
+	shortenRetryIntervals(t)
+	shortenVerifyDeadlines(t, time.Second)
+	up := newFakeUpstreams(t)
+	const path, healthyPath = "/sa/a/node", "/sa/b/node"
+	up.become(path, upDebug)
+	up.become(healthyPath, upDebug)
+	nodeURL := commonlib.NodeUrl{Url: up.httpURL(path), Addons: []string{"debug"}, StandaloneAddons: true}
+	healthyURL := commonlib.NodeUrl{Url: up.httpURL(healthyPath)}
+	provider, healthy := staticProvider("ETH1", nodeURL), staticProvider("ETH1", healthyURL)
+	healthy.Name = provider.Name + "-healthy"
+	rig := newPairedRetryRig(t, provider, healthy)
+	csm := rig.rpsr.sessionManagers[rig.chainKey]
+
+	directSession := func(name string, url commonlib.NodeUrl, enabled bool) (*routersession.ConsumerSessionsWithProvider, *routersession.Endpoint) {
+		conn, err := routersession.NewDirectRPCConnection(context.Background(), url, 1, spectypes.APIInterfaceJsonRPC)
+		require.NoError(t, err)
+		endpoint := &routersession.Endpoint{NetworkAddress: url.Url, Enabled: enabled, DirectConnections: []routersession.DirectRPCConnection{conn}}
+		if !enabled {
+			endpoint.ConnectionRefusals = routersession.MaxConsecutiveConnectionAttempts
+		}
+		session := routersession.NewConsumerSessionWithProvider(name, []*routersession.Endpoint{endpoint}, 999999999, uint64(1), StaticProviderDummyStake)
+		session.StaticProvider = true
+		return session, endpoint
+	}
+	session, endpoint := directSession(provider.Name, nodeURL, false)
+	healthySession, _ := directSession(healthy.Name, healthyURL, true)
+	sessions := map[uint64]*routersession.ConsumerSessionsWithProvider{0: session, 1: healthySession}
+	rig.rpsr.mu.Lock()
+	rig.rpsr.providerSessions[rig.chainKey] = sessions
+	rig.rpsr.mu.Unlock()
+	require.NoError(t, csm.UpdateAllProviders(1, sessions, nil))
+
+	blocked := func() []string { return csm.ProviderRoutingSnapshot().CurrentlyBlockedProviderAddresses }
+	for attempt := 0; attempt < 200 && len(blocked()) == 0; attempt++ {
+		picked, err := csm.GetSessions(context.Background(), 1, 10, routersession.NewUsedProviders(nil), spectypes.LATEST_BLOCK, "", nil, commonlib.NO_STATE, 0, "", "")
+		require.NoError(t, err, "the healthy provider serves")
+		for _, one := range picked {
+			require.NoError(t, csm.OnSessionDone(one.Session, spectypes.LATEST_BLOCK, 10, time.Millisecond, time.Millisecond, 1, 1, 1, false, nil))
+		}
+	}
+	require.Equal(t, []string{provider.Name}, blocked(), "a request that picked the provider found its only url disabled, and blocked it")
+
+	up.become(path, upDebugHang)
+	rig.rpsr.updateEpoch(context.Background(), uint64(2))
+
+	require.False(t, endpoint.IsUsable(), "the pass that took the url's last add-on leaves it disabled")
+	require.NotNil(t, rig.session(t, provider.Name), "one failed pass does not demote the provider")
+	// The release pass runs up to 500ms after the pairing is committed.
+	require.Never(t, func() bool { return len(blocked()) == 0 }, 1500*time.Millisecond, 50*time.Millisecond,
+		"the release pass finds no usable url and leaves the provider blocked")
+
+	rig.rpsr.updateEpoch(context.Background(), uint64(3))
+	require.Nil(t, rig.session(t, provider.Name), "the second failed pass in a row demotes it")
+	require.NotNil(t, rig.session(t, healthy.Name), "the healthy provider keeps its place")
 }
