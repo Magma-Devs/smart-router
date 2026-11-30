@@ -463,6 +463,45 @@ func TestMethodGap_AFreedGapPinDoesNotMoveALaterGapPinsMethod(t *testing.T) {
 	}
 }
 
+// The same with --shared-state. Slot 1's claim expired (it was made an epoch before slot 2's, so it
+// expires first) while slot 2's still names the eth_call node, g2 or g3. eth_call stays on slot 2's
+// node, on a pod that holds a copy of the claim and on one that holds none, and slot 1 is claimed only
+// for a method no gap claim's node can take. Proposing on the first free slot sent eth_call to
+// whichever of g2 and g3 the proposal picked.
+func TestMethodGap_AFreedGapClaimDoesNotMoveALaterGapClaimsMethod(t *testing.T) {
+	providers := func(t *testing.T) []*ConsumerSessionsWithProvider {
+		return []*ConsumerSessionsWithProvider{
+			urlPickProvider("filters", methodsEndpoint(t, "http://127.0.0.1:1", "", "eth_newFilter", "eth_getFilterChanges")),
+			urlPickProvider("g1", methodsEndpoint(t, "http://127.0.0.1:2", "", "eth_blockNumber")),
+			urlPickProvider("g2", methodsEndpoint(t, "http://127.0.0.1:3", "", "eth_call")),
+			urlPickProvider("g3", methodsEndpoint(t, "http://127.0.0.1:4", "", "eth_call")),
+		}
+	}
+	scope := StickyServiceScope("", nil)
+	for i := range 20 {
+		store := newFakeSharedSticky()
+		podA, podB := lcCSM(t, providers(t), nil), lcCSM(t, providers(t), nil)
+		podA.SetSharedStickyStore(store, 15*time.Minute)
+		podB.SetSharedStickyStore(store, 15*time.Minute)
+		callNode := []string{"g2", "g3"}[i%2]
+		store.claims[fleetClaimKey(podA, scope, "session")] = StickySession{Provider: "filters", Epoch: podA.atomicReadCurrentEpoch()}
+		store.claims[fleetClaimKey(podA, StickyGapScope(scope, 2), "session")] = StickySession{Provider: callNode, Epoch: podA.atomicReadCurrentEpoch()}
+		slot1 := fleetClaimKey(podA, StickyGapScope(scope, 1), "session")
+
+		require.Equal(t, callNode, methodGapServedBy(t, podA, "eth_call", "session"), "run %d: eth_call keeps slot 2's node", i)
+		require.Equal(t, callNode, methodGapServedBy(t, podA, "eth_call", "session"), "run %d: from this pod's copy of the claim", i)
+		require.Equal(t, callNode, methodGapServedBy(t, podB, "eth_call", "session"), "run %d: and on a pod that holds no copy", i)
+		_, claimed := store.claims[slot1]
+		require.False(t, claimed, "run %d: slot 1 stays free", i)
+
+		require.Equal(t, "g1", methodGapServedBy(t, podB, "eth_blockNumber", "session"), "run %d: a method no gap claim's node can take fills the free slot", i)
+		require.Equal(t, "g1", store.claims[slot1].Provider)
+		require.Equal(t, "g1", methodGapServedBy(t, podA, "eth_blockNumber", "session"), "run %d: the other pod adopts it", i)
+		require.Equal(t, callNode, methodGapServedBy(t, podA, "eth_call", "session"), "run %d", i)
+		require.Equal(t, callNode, methodGapServedBy(t, podB, "eth_call", "session"), "run %d", i)
+	}
+}
+
 // ServedCollections lists each add-on and each extension a relay url of a primary serves, sorted. A
 // websocket url answers no relay, so its add-ons are not listed.
 func TestServedCollections_ListsTheRelayUrlsAddOnsAndExtensions(t *testing.T) {

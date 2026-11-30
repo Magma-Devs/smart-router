@@ -5249,18 +5249,52 @@ func (csm *ConsumerSessionManager) resolveStickyPin(ctx context.Context, stickin
 
 // resolveStickyGapClaim resolves the session's gap claim for a request of relayRoute's method, when its
 // claim (resolveStickyPin) names a provider with no url for that method in its config. The gap claims
-// are walked in slot order (StickyGapScope), as the pod-local gap pins are (stickyGapPinLocked): the
-// first one whose provider has a url for the method is the request's upstream. A free slot gets this
-// pod's proposal, settled first-writer-wins like any claim; a proposal that loses to a peer's claim
-// for a provider without a url for the method moves the walk to the next slot. Every pod walks the
-// same keys in the same order and the store settles each slot once, so the fleet agrees on the gap
-// upstream as it agrees on the session's own. PairingListEmptyError when no slot can be used.
+// are walked in slot order (StickyGapScope), as the pod-local gap pins are (stickyGapPinLocked): any
+// live one whose provider has a url for the method is the request's upstream, wherever it is. This
+// pod's confirmed copies are read first, so a request whose slot is known here costs no round trip,
+// then the store for the slots this pod holds no copy of. Only when no slot's provider can take the
+// method does the first free slot get this pod's proposal, settled first-writer-wins like any claim; a
+// proposal that loses to a peer's claim for a provider without a url for the method moves the walk to
+// the next slot. A slot freed while a later one holds (its claim made, and so expiring, an epoch
+// earlier) is therefore left for a method no slot takes, and the later slot's method stays on its
+// node. Every pod walks the same keys in the same order and the store settles each slot once, so the
+// fleet agrees on the gap upstream as it agrees on the session's own. PairingListEmptyError when no
+// slot can be used.
 func (csm *ConsumerSessionManager) resolveStickyGapClaim(ctx context.Context, stickiness string, cuNeededForSession uint64, requestedBlock int64, addon string, extensions []string, relayRoute *RelayRoute, stateful uint32) (provider string, localKey string, err error) {
 	scope := StickyServiceScope(addon, extensions)
 	csm.lock.RLock()
 	slots := len(csm.pairing)
 	csm.lock.RUnlock()
+	known := make([]bool, slots+1)
 	for slot := 1; slot <= slots; slot++ {
+		claimed, key, found, _ := csm.readStickyClaim(ctx, StickyGapScope(scope, slot), stickiness, false)
+		if !found {
+			continue
+		}
+		known[slot] = true
+		if !csm.providerLacksURLForMethod(claimed, addon, extensions, relayRoute) {
+			return claimed, key, nil
+		}
+	}
+	firstFree := 0
+	for slot := 1; slot <= slots; slot++ {
+		if known[slot] {
+			continue
+		}
+		claimed, key, found, readErr := csm.readStickyClaim(ctx, StickyGapScope(scope, slot), stickiness, true)
+		if readErr != nil {
+			return "", key, readErr
+		}
+		switch {
+		case !found:
+			if firstFree == 0 {
+				firstFree = slot
+			}
+		case !csm.providerLacksURLForMethod(claimed, addon, extensions, relayRoute):
+			return claimed, key, nil
+		}
+	}
+	for slot := firstFree; slot >= 1 && slot <= slots; slot++ {
 		provider, localKey, err = csm.resolveStickyClaim(ctx, StickyGapScope(scope, slot), stickiness, cuNeededForSession, requestedBlock, addon, extensions, relayRoute, stateful)
 		if err != nil {
 			return "", localKey, err
@@ -5272,33 +5306,49 @@ func (csm *ConsumerSessionManager) resolveStickyGapClaim(ctx context.Context, st
 	return "", "", fmt.Errorf("%w: every gap claim of the sticky session names a provider with no url for the method", PairingListEmptyError)
 }
 
-// resolveStickyClaim resolves the fleet claim stored under scope for a sticky id: the session's own
-// claim (resolveStickyPin) or one of its gap claims (resolveStickyGapClaim).
-func (csm *ConsumerSessionManager) resolveStickyClaim(ctx context.Context, scope, stickiness string, cuNeededForSession uint64, requestedBlock int64, addon string, extensions []string, relayRoute *RelayRoute, stateful uint32) (provider string, localKey string, err error) {
+// readStickyClaim reads the live fleet claim stored under scope for a sticky id, and proposes none:
+// this pod's confirmed copy, else, when fetch is set, the store's claim, which is then kept as this
+// pod's copy. found is false when there is no live claim (or, without fetch, no live copy here). An
+// error means the store could not be read, never "no claim".
+func (csm *ConsumerSessionManager) readStickyClaim(ctx context.Context, scope, stickiness string, fetch bool) (provider string, localKey string, found bool, err error) {
 	localKey = StickyLocalKey(scope, stickiness)
 
 	if pin, ok := csm.stickySessions.Get(localKey); ok && pin.Confirmed && csm.stickyEpochValid(pin.Epoch) {
 		csm.recordStickyOutcome(stickyOutcomeLocalHit)
-		return pin.Provider, localKey, nil
+		return pin.Provider, localKey, true, nil
+	}
+	if !fetch {
+		return "", localKey, false, nil
+	}
+
+	chainID := csm.rpcEndpoint.ChainID
+	fetchCtx, cancelFetch := context.WithTimeout(ctx, stickyStoreTimeout)
+	claimed, epoch, claimFound, fetchErr := csm.sharedSticky.Fetch(fetchCtx, chainID, csm.rpcEndpoint.ApiInterface, scope, StickyIDDigest(stickiness))
+	cancelFetch()
+	if fetchErr != nil {
+		csm.recordStickyOutcome(stickyOutcomeError)
+		return "", localKey, false, utils.FormatWarning("sticky session: could not read the fleet claim", ErrStickyUnavailable,
+			utils.LogAttr("error", fetchErr), utils.LogAttr("chainID", chainID), utils.LogAttr("GUID", ctx))
+	}
+	if claimFound && csm.stickyEpochValid(epoch) {
+		csm.stickySessions.Set(localKey, &StickySession{Provider: claimed, Epoch: epoch, Confirmed: true})
+		csm.recordStickyOutcome(stickyOutcomeAdopted)
+		return claimed, localKey, true, nil
+	}
+	return "", localKey, false, nil
+}
+
+// resolveStickyClaim resolves the fleet claim stored under scope for a sticky id: the session's own
+// claim (resolveStickyPin) or one of its gap claims (resolveStickyGapClaim).
+func (csm *ConsumerSessionManager) resolveStickyClaim(ctx context.Context, scope, stickiness string, cuNeededForSession uint64, requestedBlock int64, addon string, extensions []string, relayRoute *RelayRoute, stateful uint32) (provider string, localKey string, err error) {
+	provider, localKey, found, err := csm.readStickyClaim(ctx, scope, stickiness, true)
+	if err != nil || found {
+		return provider, localKey, err
 	}
 
 	digest := StickyIDDigest(stickiness)
 	chainID := csm.rpcEndpoint.ChainID
 	apiInterface := csm.rpcEndpoint.ApiInterface
-
-	fetchCtx, cancelFetch := context.WithTimeout(ctx, stickyStoreTimeout)
-	claimed, epoch, found, fetchErr := csm.sharedSticky.Fetch(fetchCtx, chainID, apiInterface, scope, digest)
-	cancelFetch()
-	if fetchErr != nil {
-		csm.recordStickyOutcome(stickyOutcomeError)
-		return "", localKey, utils.FormatWarning("sticky session: could not read the fleet claim", ErrStickyUnavailable,
-			utils.LogAttr("error", fetchErr), utils.LogAttr("chainID", chainID), utils.LogAttr("GUID", ctx))
-	}
-	if found && csm.stickyEpochValid(epoch) {
-		csm.stickySessions.Set(localKey, &StickySession{Provider: claimed, Epoch: epoch, Confirmed: true})
-		csm.recordStickyOutcome(stickyOutcomeAdopted)
-		return claimed, localKey, nil
-	}
 
 	// Nobody holds a live claim, so this pod proposes one. The claim is what makes the choice
 	// fleet-wide; the local pick alone would only be this pod's opinion.
