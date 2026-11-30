@@ -123,6 +123,7 @@ func TestNoProvidersForAddonLine_CrossValidatedBlockBelowTheAddonProviders(t *te
 	)
 	params := fmt.Sprintf(`["0x%x",{"tracer":"callTracer"}]`, requested)
 	debug := []string{"debug"}
+	otherMethod := []string{"debug_traceTransaction"}
 
 	// relayEndSkipReasons returns, by upstream, the reason the request's relay_end line gives for
 	// passing it over.
@@ -151,6 +152,7 @@ func TestNoProvidersForAddonLine_CrossValidatedBlockBelowTheAddonProviders(t *te
 		name      string
 		upstreams []requiredBlockUpstream
 		addons    map[string][]string
+		methods   map[string][]string
 		wantLines int
 		wantSkips map[string]string
 		wantOK    bool
@@ -195,13 +197,39 @@ func TestNoProvidersForAddonLine_CrossValidatedBlockBelowTheAddonProviders(t *te
 			wantLines: 0,
 			wantSkips: map[string]string{"debug-1": "below-requested-block", "debug-2": "below-requested-block", "debug-3": "below-requested-block"},
 		},
+		{
+			// Every provider has debug, on a url restricted to another method. No url can take the
+			// request, so the add-on is missing for it, below the block or not: the line is written.
+			name: "the debug urls are restricted to another method and below the block",
+			upstreams: []requiredBlockUpstream{
+				{"debug-1", behind, requiredBlockNull},
+				{"debug-2", behind, requiredBlockNull},
+				{"debug-3", behind, requiredBlockNull},
+			},
+			addons:    map[string][]string{"debug-1": debug, "debug-2": debug, "debug-3": debug},
+			methods:   map[string][]string{"debug-1": otherMethod, "debug-2": otherMethod, "debug-3": otherMethod},
+			wantLines: 1,
+			wantSkips: map[string]string{},
+		},
+		{
+			name: "control: the debug urls are restricted to another method and hold the block",
+			upstreams: []requiredBlockUpstream{
+				{"debug-1", requested, requiredBlockData},
+				{"debug-2", requested, requiredBlockData},
+				{"debug-3", requested, requiredBlockData},
+			},
+			addons:    map[string][]string{"debug-1": debug, "debug-2": debug, "debug-3": debug},
+			methods:   map[string][]string{"debug-1": otherMethod, "debug-2": otherMethod, "debug-3": otherMethod},
+			wantLines: 1,
+			wantSkips: map[string]string{},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			utils.EnableDebugLogBuffer(100000)
 			t.Cleanup(utils.DisableDebugLogBuffer)
 			utils.ClearDebugLogBuffer()
 
-			hits, result, err := sendRequiredBlockRequestWithAddons(t, "debug_traceBlockByNumber", params, 0, tc.upstreams, nil, tc.addons)
+			hits, result, err := sendRequiredBlockRequestWithAddons(t, "debug_traceBlockByNumber", params, 0, tc.upstreams, nil, tc.addons, tc.methods)
 
 			if tc.wantOK {
 				require.NoError(t, err)
