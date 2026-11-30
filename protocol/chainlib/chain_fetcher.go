@@ -425,15 +425,51 @@ func (a ProviderAdmission) URLRefusalRan(index int) bool {
 	return false
 }
 
-// RefusalRan reports whether this pass itself found a refusal of one of the provider's
-// node urls (URLRefusalRan). A provider refused only on verdicts a retry kept has failed
-// no check this time, so its demote grace must not advance.
+// urlKeptNothingRan reports whether this pass itself took the last service from the node
+// url at this position: a url that serves only its add-ons, left with none (errKeepsNothing),
+// one of them refused by a check it ran this time. Such a url is not refused as a url
+// (URLRefusalRan answers for those), yet it serves nothing, and servingError counts it
+// against its path as it does a refused one (MAG-5855). The same verdicts are no strike
+// here as there: one a retry kept, one a rate limit or the deadline kept from answering,
+// and a Warning, which switches nothing off.
+func (a ProviderAdmission) urlKeptNothingRan(index int) bool {
+	if index >= len(a.pass) {
+		return false
+	}
+	outcome := a.pass[index]
+	if _, refused := a.refusedURLs[index]; refused || IsWebSocketURL(outcome.served.Url) {
+		return false
+	}
+	if _, keep := a.AdmittedServices(outcome.served); keep {
+		return false
+	}
+	for _, check := range outcome.checks {
+		if check.err == nil || check.kept || inconclusive(check.err) || EffectiveSeverity(check.verification) == spectypes.ParseValue_Warning {
+			continue
+		}
+		if _, refused := a.refused[serviceKey(outcome.served, refusedServiceFor(check.verification))]; refused {
+			return true
+		}
+	}
+	return false
+}
+
+// RefusalRan reports whether this pass itself found what leaves one of the provider's
+// node urls serving nothing: a refusal of the url (URLRefusalRan), or of the last service
+// of a url that serves only its add-ons (urlKeptNothingRan). A provider refused only on
+// verdicts a retry kept has failed no check this time, so its demote grace must not
+// advance.
 func (a ProviderAdmission) RefusalRan() bool {
 	if a.pass == nil {
 		return true
 	}
 	for index := range a.refusedURLs {
 		if a.URLRefusalRan(index) {
+			return true
+		}
+	}
+	for index := range a.pass {
+		if a.urlKeptNothingRan(index) {
 			return true
 		}
 	}
@@ -2339,8 +2375,9 @@ func NewChainFetcher(ctx context.Context, options *ChainFetcherOptions) *ChainFe
 // healthy but busy. A non-retryable limit (NODE_LIMIT_EXCEEDED, a request shape the node refuses)
 // is not a reason to hold the endpoint off (MAG-4165).
 //
-// Two body forms. A JSON-RPC error envelope is read through input. An interface that answers its
-// errors inside a 2xx in its own shape is read by its request message (replyStatusClassifier):
+// Two body forms. A JSON-RPC error envelope is read through input (RateLimitedErrorBody, which also
+// takes the rate-limit wording no row named, MAG-5487). An interface that answers its errors inside
+// a 2xx in its own shape is read by its request message (replyStatusClassifier):
 // Sui's GraphQL server answers a rate or query-cost limit as an error coded RESOURCE_EXHAUSTED in
 // a 200, which carries no JSON-RPC envelope, so the head poll failed as "failed to parse
 // response", recorded no hold-off and counted a poll failure every cycle (MAG-4378).
@@ -2376,7 +2413,9 @@ type replyStatusClassifier interface {
 // rateLimitedClassifiedReply is RateLimitedReplyError's reading of an error the request message
 // classifies itself. It classifies the reply the way the relay sender classifies the same reply
 // (sendGraphQLRelay): the message's own error verdict and status, on the transport the collection
-// maps to, so a poll and a relay can never disagree about whether an answer is a rate limit.
+// maps to, so on GraphQL a poll and a relay never disagree about whether an answer is a rate limit.
+// A JSON-RPC head read also takes rate-limit wording no row named (RateLimitedErrorBody, MAG-5487),
+// which a relay will not once the generic wording rows go (MAG-5248).
 func rateLimitedClassifiedReply(chainID string, chainMessage ChainMessageForSend, data []byte, httpStatusCode int) error {
 	if chainMessage == nil {
 		return nil
@@ -2434,12 +2473,26 @@ func NotAnAnswerReplyError(chainMessage ChainMessageForSend, data []byte, httpSt
 // RateLimitedErrorBody is RateLimitedReplyError for a caller holding the JSON-RPC error's code
 // and message rather than a parsed reply: endpointstate.EndpointPoller.CustomMessage, behind the
 // SVM tracker's latest-slot poll, which reads the raw reply and never builds an RPCInput.
+//
+// A head or block-hash read also takes rate-limit wording that no row decided otherwise
+// (common.RateLimitWording), so it keeps reading it once the generic wording rows go, which waits
+// for MAG-5248 items 2 and 3 (MAG-5487): a hold-off it records by mistake costs a poll, while a rate
+// refusal it misses refuses the url at verification and has the tracker fail every poll (MAG-4165).
 func RateLimitedErrorBody(chainID string, code int, message string) error {
 	classified := common.ClassifyErrorIn(nil, common.ChainScopeOf(chainID), common.TransportJsonRPC, code, message)
 	if classified == nil || !classified.Retryable || !classified.SubCategory.IsRateLimit() {
-		return nil
+		if !headReadWordingDecides(classified) || !common.RateLimitWording(message) {
+			return nil
+		}
 	}
 	return common.RateLimited(fmt.Errorf("json-rpc error %d: %s", code, message), 0)
+}
+
+// headReadWordingDecides reports whether a head read's error is one no specific row decided: no
+// verdict, an unknown one, or JSON-RPC's -32000 catch-all. A revert, a chain's own row or any other
+// named verdict keeps its reading whatever its words say.
+func headReadWordingDecides(classified *common.RouterError) bool {
+	return classified == nil || classified == common.RouterErrorUnknown || classified == common.RouterErrorNodeServerError
 }
 
 // grpcNodeErrorReply returns the error a gRPC node answered with, or nil when reply is the method's

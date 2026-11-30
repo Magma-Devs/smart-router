@@ -57,6 +57,11 @@ func TestProtocolErrorEvidence(t *testing.T) {
 		{"timeout", wrapped(common.RouterErrorConnectionTimeout), copyMayHaveRun},
 		{"deadline", wrapped(common.RouterErrorContextDeadline), copyMayHaveRun},
 		{"unclassified", relaycore.RelayError{Err: errors.New("something")}, copyMayHaveRun},
+		// A server's HTTP/2 slow-down (MAG-5487): a stream it reset, or one in flight when its GOAWAY
+		// closed the connection, it had received; a stream above the GOAWAY's last id it never did.
+		{"ENHANCE_YOUR_CALM stream reset", http2SlowDownCopy("stream error: stream ID 1; ENHANCE_YOUR_CALM; received from peer"), copyMayHaveRun},
+		{"ENHANCE_YOUR_CALM GOAWAY, stream received", http2SlowDownCopy(`http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=ENHANCE_YOUR_CALM, debug=""`), copyMayHaveRun},
+		{"ENHANCE_YOUR_CALM GOAWAY, stream never received", http2SlowDownCopy("http2: Transport received GOAWAY from server ErrCode:ENHANCE_YOUR_CALM"), copyNotSent},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			require.Equal(t, c.want, protocolErrorEvidence(c.error))
@@ -362,4 +367,11 @@ func TestWriteTxHash_ZKsyncEIP712TransactionHasNone(t *testing.T) {
 	}
 	require.Empty(t, hashOf(zkSyncEraEIP712Raw))
 	require.Equal(t, zkSyncEraEIP1559Hash, hashOf(zkSyncEraEIP1559Raw), "an EIP-1559 transaction on ZKsync Era")
+}
+
+// http2SlowDownCopy is a write copy the JSON-RPC sender failed with Go's HTTP/2 text, as the results
+// manager files it.
+func http2SlowDownCopy(text string) relaycore.RelayError {
+	err := classifyAndWrap(errors.New(`Post "https://node.example/": `+text), common.ChainFamilyEVM, common.TransportJsonRPC)
+	return relaycore.RelayError{Err: err, RouterError: common.ClassifyError(common.DetectConnectionError(err), common.ChainFamilyUnknown, common.TransportGRPC, 0, err.Error())}
 }

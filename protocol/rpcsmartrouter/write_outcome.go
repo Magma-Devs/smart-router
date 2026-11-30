@@ -229,6 +229,12 @@ func protocolErrorEvidence(protocolError relaycore.RelayError) copyEvidence {
 		// as a 429 under a status, it does not prove the node did not run the transaction.
 		return copyMayHaveRun
 	}
+	// The transport's own rate refusal on a stream the server never received: Go's "Transport
+	// received GOAWAY from server" with ENHANCE_YOUR_CALM is written only for a stream above the
+	// GOAWAY's last stream id, which the server did not process (MAG-5487).
+	if refusal := common.DetectConnectionError(protocolError.Err); refusal.IsRateLimited() && !refusal.MayHaveReachedNode {
+		return copyNotSent
+	}
 	switch protocolError.RouterError {
 	case common.RouterErrorConnectionRefused, common.RouterErrorDNSFailure, common.RouterErrorTLSMismatch, common.RouterErrorNetworkUnreachable:
 		// Connect-phase failures: the request was never written (MayHaveReachedNode is false).

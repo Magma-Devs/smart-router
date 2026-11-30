@@ -16,18 +16,22 @@ import (
 	reflectionv1 "google.golang.org/grpc/reflection/grpc_reflection_v1"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/prototext"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
 	"google.golang.org/protobuf/types/descriptorpb"
 	"google.golang.org/protobuf/types/dynamicpb"
-	_ "google.golang.org/protobuf/types/known/anypb" // registers google/protobuf/any.proto, which anyRequestFiles imports
+	"google.golang.org/protobuf/types/known/anypb"
 )
 
-// The methods the test below serves, and the type their request's Any names.
+// The methods the tests below serve, and the type their request's Any names. The anyBody methods
+// take a google.protobuf.Any as the request itself.
 const (
 	anyRequestReadMethod  = "routertest.anyrequest.v1.Query/Get"
 	anyRequestWriteMethod = "routertest.anyrequest.v1.Tx/Broadcast"
+	anyBodyReadMethod     = "routertest.anybody.v1.Raw/Get"
+	anyBodyWriteMethod    = "routertest.anybody.v1.Raw/Put"
 	anyPayloadType        = "routertest.anypayload.v1.Payload"
 )
 
@@ -54,6 +58,10 @@ message_type { name: "Request" field { name: "payload" number: 1 label: LABEL_OP
 message_type { name: "Reply" }
 service { name: "Query" method { name: "Get" input_type: ".routertest.anyrequest.v1.Request" output_type: ".routertest.anyrequest.v1.Reply" } }
 service { name: "Tx" method { name: "Broadcast" input_type: ".routertest.anyrequest.v1.Request" output_type: ".routertest.anyrequest.v1.Reply" } }
+`, `
+name: "routertest/any_body.proto" package: "routertest.anybody.v1" syntax: "proto3"
+dependency: "google/protobuf/any.proto"
+service { name: "Raw" method { name: "Get" input_type: ".google.protobuf.Any" output_type: ".google.protobuf.Any" } method { name: "Put" input_type: ".google.protobuf.Any" output_type: ".google.protobuf.Any" } }
 `} {
 		fdp := &descriptorpb.FileDescriptorProto{}
 		if err := prototext.Unmarshal([]byte(text), fdp); err != nil {
@@ -112,6 +120,20 @@ func startAnyRequestNode(t *testing.T, throttled bool) (addr string, calls *atom
 			Metadata:    "routertest/any_request.proto",
 		}, struct{}{})
 	}
+	anyBodyHandler := func(_ any, _ context.Context, decode func(any) error, _ grpc.UnaryServerInterceptor) (any, error) {
+		calls.Add(1)
+		request := &anypb.Any{}
+		if err := decode(request); err != nil {
+			return nil, err
+		}
+		return request, nil
+	}
+	srv.RegisterService(&grpc.ServiceDesc{
+		ServiceName: "routertest.anybody.v1.Raw",
+		HandlerType: (*any)(nil),
+		Methods:     []grpc.MethodDesc{{MethodName: "Get", Handler: anyBodyHandler}, {MethodName: "Put", Handler: anyBodyHandler}},
+		Metadata:    "routertest/any_body.proto",
+	}, struct{}{})
 	reflectionv1.RegisterServerReflectionServer(srv, reflection.NewServerV1(reflection.ServerOptions{
 		Services:           srv,
 		DescriptorResolver: files,
@@ -192,4 +214,64 @@ func TestGRPCListener_AJSONRequestWhoseTypeLookupFailedIsRecordedNotSent(t *test
 		require.Contains(t, attempt["message"], routersession.ErrTypeLookupFailed.Error(), "the message says why")
 	}
 	require.Zero(t, calls.Load(), "the node received nothing")
+}
+
+// A JSON request whose method takes a google.protobuf.Any, with the payload in an Any inside it, is
+// served when one node's reflection fails the payload's lookup and another's answers it (MAG-5676).
+// The node that failed the lookup is sent nothing and is not marked unhealthy.
+func TestGRPCListener_AnAnyRequestWhosePayloadOneNodeFailsToLookUpIsServedByAnother(t *testing.T) {
+	const reads = 20
+	payload := `{"@type":"type.googleapis.com/` + anyPayloadType + `","note":"x"}`
+	for _, tc := range []struct{ name, body string }{
+		{"the payload is the request's Any", payload},
+		{"the payload is in an Any inside the request's Any", `{"@type":"type.googleapis.com/google.protobuf.Any","value":` + payload + `}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			answering, answered := startAnyRequestNode(t, false)
+			throttled, throttledCalls := startAnyRequestNode(t, true)
+			client, endpoints, _ := startProtobufCheckRouterServing(t, anyBodyReadMethod, anyBodyWriteMethod, answering, throttled)
+
+			for i := range reads {
+				_, _, err := invokeRaw(t, client, anyBodyReadMethod, []byte(tc.body))
+				require.NoError(t, err, "read %d", i)
+			}
+			require.Equal(t, int32(reads), answered.Load(), "the node whose reflection answers served every read")
+			require.Zero(t, throttledCalls.Load(), "the node that failed the lookup was sent nothing")
+			time.Sleep(200 * time.Millisecond) // a strike would land asynchronously
+			for i, endpoint := range endpoints {
+				require.True(t, endpoint.IsEnabled(), "endpoint %d switched off", i)
+				require.Zero(t, endpoint.ConnectionRefusals, "endpoint %d marked unhealthy", i)
+			}
+		})
+	}
+}
+
+// A JSON request whose method takes a google.protobuf.Any, naming a type the router links (here
+// google.rpc.Status) and the nodes do not describe, is converted with the router's own definition of
+// that type and sent, a read and a write alike (MAG-5676). It is the node's to answer.
+func TestGRPCListener_AnAnyNamingATypeTheRouterLinksIsConvertedAndSent(t *testing.T) {
+	body := []byte(`{"@type":"type.googleapis.com/google.rpc.Status","code":3,"message":"m"}`)
+	first, firstCalls := startAnyRequestNode(t, false)
+	second, secondCalls := startAnyRequestNode(t, false)
+	client, _, _ := startProtobufCheckRouterServing(t, anyBodyReadMethod, anyBodyWriteMethod, first, second)
+
+	for _, method := range []string{anyBodyReadMethod, anyBodyWriteMethod} {
+		t.Run(method, func(t *testing.T) {
+			before := firstCalls.Load() + secondCalls.Load()
+			reply, _, err := invokeRaw(t, client, method, body)
+			require.NoError(t, err)
+			require.Positive(t, firstCalls.Load()+secondCalls.Load()-before, "a node was sent the request")
+
+			// The node echoes the request's Any: it holds the type the body named, as the router's
+			// definition of it encodes the body's fields.
+			echoed := &anypb.Any{}
+			require.NoError(t, proto.Unmarshal(reply, echoed))
+			require.Equal(t, "type.googleapis.com/google.rpc.Status", echoed.GetTypeUrl())
+			payload, err := echoed.UnmarshalNew()
+			require.NoError(t, err)
+			fields := payload.ProtoReflect().Descriptor().Fields()
+			require.Equal(t, int64(3), payload.ProtoReflect().Get(fields.ByName("code")).Int())
+			require.Equal(t, "m", payload.ProtoReflect().Get(fields.ByName("message")).String())
+		})
+	}
 }

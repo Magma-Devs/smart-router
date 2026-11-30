@@ -4191,19 +4191,6 @@ func (rpsr *RPCSmartRouter) updateEpoch(ctx context.Context, epoch uint64) {
 		oldProviderSessions := rpsr.providerSessions[chainKey]
 		oldBackupSessions := rpsr.backupProviderSessions[chainKey]
 
-		// Create FRESH ConsumerSessionsWithProvider objects to avoid session accumulation
-		// This is critical: reusing the same objects causes sessions to accumulate in the Sessions map
-		// until hitting the 1000-session limit, causing "No pairings available" errors
-		freshProviderSessions := freshenTier(oldProviderSessions, epoch, "Created fresh provider session for epoch", chainKeyLog)
-		freshBackupSessions := freshenTier(oldBackupSessions, epoch, "Created fresh backup provider session for epoch", chainKeyLog)
-
-		// Reconcile the probes against the fresh maps: drop entries whose provider
-		// failed validation (demote), and append new sessions for configured
-		// providers that pass but weren't active (promote — recovering from
-		// failed-init). Demoted sessions are collected and their direct connections
-		// closed *after* UpdateAllProviders below — closing earlier would race
-		// in-flight relays still holding pointers to the prior pairing.
-		//
 		// A /debug/reset-pairing that ran while the probes did stands: it re-admits what
 		// the re-verifier demoted, and these verdicts were probed before it, so they are
 		// dropped and the pass only freshens the pairing the reset left (MAG-5318).
@@ -4214,6 +4201,29 @@ func (rpsr *RPCSmartRouter) updateEpoch(ctx context.Context, epoch uint64) {
 				utils.LogAttr("chainKey", chainKeyLog),
 			)
 		}
+
+		// Create FRESH ConsumerSessionsWithProvider objects to avoid session accumulation
+		// This is critical: reusing the same objects causes sessions to accumulate in the Sessions map
+		// until hitting the 1000-session limit, causing "No pairings available" errors
+		//
+		// A provider this pass just found failing keeps the url health it has: the re-verify
+		// is the one real request the epoch sends it, and resetting its urls regardless let
+		// the release pass that follows put a blocked, still-dead provider back in rotation
+		// (MAG-5855). Read before the verdicts are applied, which is what marks them applied.
+		var failedStatic, failedBackup map[string]struct{}
+		if inputs != nil && !reset {
+			failedStatic = failedReverification(inputs, reverifyTierStatic, probedStatic)
+			failedBackup = failedReverification(inputs, reverifyTierBackup, probedBackup)
+		}
+		freshProviderSessions := freshenTier(oldProviderSessions, epoch, failedStatic, "Created fresh provider session for epoch", chainKeyLog)
+		freshBackupSessions := freshenTier(oldBackupSessions, epoch, failedBackup, "Created fresh backup provider session for epoch", chainKeyLog)
+
+		// Reconcile the probes against the fresh maps: drop entries whose provider
+		// failed validation (demote), and append new sessions for configured
+		// providers that pass but weren't active (promote — recovering from
+		// failed-init). Demoted sessions are collected and their direct connections
+		// closed *after* UpdateAllProviders below — closing earlier would race
+		// in-flight relays still holding pointers to the prior pairing.
 		var demotedSessions []*routersession.ConsumerSessionsWithProvider
 		if inputs != nil && !reset {
 			var demotedStatic, demotedBackup []*routersession.ConsumerSessionsWithProvider
@@ -4324,15 +4334,31 @@ func withoutFailed(providers []*routersession.RPCStaticProviderEndpoint, failed 
 // otherwise trigger ResetHealth, and backups rarely receive one at all (#2256).
 // The cross-validation group label, and the internal paths the provider lost at
 // admission (MAG-4214), must survive the refresh.
+//
+// A provider in failedReverify gets no reset (MAG-5855): this pass's re-verify sent it a
+// real request and it failed, so its urls keep the state the relay path left them in. A
+// reset there hands a provider blocked for having no usable url a usable one, and the
+// release pass, which sends a direct-RPC provider nothing and only reads that state,
+// puts it back in rotation while it is still down. Its urls come back at the first pass
+// it verifies in, or sooner through the health probe. Nothing is disabled here.
 func freshenTier(
 	old map[uint64]*routersession.ConsumerSessionsWithProvider,
 	epoch uint64,
+	failedReverify map[string]struct{},
 	debugMessage, chainKey string,
 ) map[uint64]*routersession.ConsumerSessionsWithProvider {
 	fresh := make(map[uint64]*routersession.ConsumerSessionsWithProvider)
 	for idx, oldSession := range old {
-		for _, endpoint := range oldSession.Endpoints {
-			endpoint.ResetHealth()
+		if _, failed := failedReverify[oldSession.PublicAddress]; failed {
+			utils.FormatInfo("epoch: url health not reset, the provider failed this pass's re-verify",
+				utils.LogAttr("provider", oldSession.PublicAddress),
+				utils.LogAttr("epoch", epoch),
+				utils.LogAttr("chainKey", chainKey),
+			)
+		} else {
+			for _, endpoint := range oldSession.Endpoints {
+				endpoint.ResetHealth()
+			}
 		}
 		freshSession := routersession.NewConsumerSessionWithProvider(
 			oldSession.PublicAddress,

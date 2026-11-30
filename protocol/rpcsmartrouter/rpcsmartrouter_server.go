@@ -1714,7 +1714,10 @@ func (c *writeCutOffs) add(protocolError relaycore.RelayError, ranOutOfRoad bool
 		c.timedOut++
 	case protocolError.RouterError == common.RouterErrorConnectionReset,
 		protocolError.RouterError == common.RouterErrorConnectionClosed,
-		protocolError.RouterError == common.RouterErrorNodeBadGateway:
+		protocolError.RouterError == common.RouterErrorNodeBadGateway,
+		// The server reset the stream or closed the connection to slow us down (ENHANCE_YOUR_CALM),
+		// after it had taken the request (MAG-5487).
+		protocolError.RouterError == common.RouterErrorNodeHTTP2RateLimited:
 		c.lost++
 	}
 }
@@ -3483,9 +3486,10 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 			// call's, not the endpoint's, so the endpoint is released with no score, as a cancel is.
 			unservedCall := err != nil && errors.Is(err, common.UnservedGRPCCallError)
 			// A JSON gRPC request the router could not convert for this node was never sent: the
-			// node's lookup gave no method definition, or the request is not JSON the method's
-			// message reads (MAG-5676). The endpoint is released with no score below, and the metric
-			// does not count it as the endpoint's error either. One flag decides both.
+			// node's lookup gave no definition of the method or of a type the request names, or the
+			// request is not JSON the method's message reads (MAG-5676). The endpoint is released with
+			// no score below, and the metric does not count it as the endpoint's error either. One
+			// flag decides both.
 			neverSent := err != nil && requestNeverSent(err)
 
 			if rpcss.smartRouterEndpointMetrics != nil {
@@ -3610,12 +3614,12 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 				}
 			} else if neverSent {
 				// The JSON request could not be converted for this node, for want of the gRPC
-				// method's definition (MAG-5675) or because it is not JSON the method's message
-				// reads (MAG-5676), so nothing was sent and the endpoint's availability was never
-				// tested. The failure arm below would score it 0 and count a consecutive error
-				// against an endpoint that was never asked. Released like a session that was
-				// selected and not used. A cancelled relay keeps its own release: the error carries
-				// either only when the conversion ended with the relay's context still live.
+				// method's definition (MAG-5675) or of a type the request names, or because it is not
+				// JSON the method's message reads (MAG-5676), so nothing was sent and the endpoint's
+				// availability was never tested. The failure arm below would score it 0 and count a
+				// consecutive error against an endpoint that was never asked. Released like a session
+				// that was selected and not used. A cancelled relay keeps its own release: the error
+				// carries either only when the conversion ended with the relay's context still live.
 				if errSession := rpcss.sessionManager.OnSessionDiscarded(singleConsumerSession, err); errSession != nil {
 					utils.FormatWarning("OnSessionDiscarded failed for direct RPC", errSession,
 						utils.LogAttr("GUID", goroutineCtx),
@@ -7939,13 +7943,15 @@ func (rpcss *RPCSmartRouterServer) holdoffProviderKey(provider string) string {
 }
 
 // isRateLimitedRelayOutcome reports whether the relay attempt was refused for rate, in
-// either shape it arrives: a typed HTTP 429 error, or a 2xx-body / gRPC classification
-// that set IsRateLimited.
+// any shape it arrives: a typed HTTP 429 error, a 2xx-body / gRPC classification that set
+// IsRateLimited, or the transport's own rate refusal, a server's HTTP/2 ENHANCE_YOUR_CALM, which
+// has neither: it ends the attempt as a transport error the connection rows read as a rate limit
+// (common.DetectConnectionError, MAG-5487).
 func isRateLimitedRelayOutcome(err error, relayResult *common.RelayResult) bool {
 	if relayResult != nil && relayResult.IsRateLimited {
 		return true
 	}
-	return err != nil && errors.Is(err, common.StatusCodeError429)
+	return err != nil && (errors.Is(err, common.StatusCodeError429) || common.DetectConnectionError(err).IsRateLimited())
 }
 
 // isDataScopeRelayOutcome reports an answer that the endpoint does not hold the requested data
