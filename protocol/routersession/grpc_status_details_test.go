@@ -279,3 +279,23 @@ func TestHandleGRPCError_KeepsDetailsAndTrailers(t *testing.T) {
 	require.Equal(t, "auth", badRequest.GetFieldViolations()[0].GetField())
 	require.Equal(t, utils.RedactedMark, badRequest.GetFieldViolations()[0].GetDescription())
 }
+
+// ClientStatus, the status a client's stream ends with when the node refuses the request, keeps the
+// node's code and masks the router's key in the message as well as in the details, as a unary node
+// error's are masked.
+func TestClientStatus_MasksTheKeyInTheMessageAndTheDetails(t *testing.T) {
+	sent, err := status.New(codes.InvalidArgument, "key "+detailsTestKey+" is not valid for this stream").WithDetails(
+		&errdetails.ErrorInfo{Reason: "API_KEY_INVALID", Domain: "node.example", Metadata: map[string]string{"key": detailsTestKey}})
+	require.NoError(t, err)
+
+	got := ClientStatus(sent)
+
+	require.Equal(t, codes.InvalidArgument, got.Code())
+	require.NotContains(t, got.Message(), detailsTestKey, "the message is masked")
+	require.Contains(t, got.Message(), "is not valid for this stream", "and keeps the rest of its text")
+	require.Len(t, got.Details(), 1)
+	info, isInfo := got.Details()[0].(*errdetails.ErrorInfo)
+	require.True(t, isInfo)
+	require.Equal(t, "API_KEY_INVALID", info.GetReason())
+	require.Equal(t, utils.RedactedMark, info.GetMetadata()["key"], "the details are masked")
+}
