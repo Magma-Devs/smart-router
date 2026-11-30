@@ -303,7 +303,7 @@ func TestWSSubscribe_FailsOverOnlyPastRefusalsAnotherEndpointCouldServe(t *testi
 				require.ErrorAs(t, err, &answer, "the client gets the node's own answer")
 				require.Equal(t, sc.refusal, *answer)
 				require.Zero(t, subscribesSeen(nodes.primary2)+subscribesSeen(nodes.backup), "no other endpoint is asked")
-				require.Equal(t, map[string]int{nodes.primary1.URL(): 1}, optimizer.failures(), "only the endpoint that answered is charged")
+				require.Empty(t, optimizer.failures(), "the node answered, and the refusal is not the endpoint's fault: no endpoint is charged")
 				return
 			}
 			require.NoError(t, err, "another endpoint serves what this one refused")
@@ -712,7 +712,8 @@ func TestSubscribeWithFailover_StopsAtTheRelayRetryLimit(t *testing.T) {
 // The limit holds end to end on both managers, and it bounds the backup tier too: with one
 // retry and both primaries refusing, the subscribe fails without the backup being asked. It also
 // bounds a refusal every node gives that the registry rates retryable (a method no node offers):
-// limit+1 endpoints are asked and charged, not every one (Anna's note 677-2 on #677).
+// limit+1 endpoints are asked, not every one (Anna's note 677-2 on #677), and none is charged,
+// since the refusal is not the endpoint's fault (noteSubscribeFailure).
 func TestWSSubscribe_StopsAtTheRelayRetryLimit(t *testing.T) {
 	t.Run("dial refusals", func(t *testing.T) {
 		manager, nodes := newWSFailoverManager(t, nil)
@@ -742,8 +743,7 @@ func TestWSSubscribe_StopsAtTheRelayRetryLimit(t *testing.T) {
 		require.Equal(t, 1, subscribesSeen(nodes.primary1))
 		require.Equal(t, 1, subscribesSeen(nodes.primary2))
 		require.Zero(t, subscribesSeen(nodes.backup), "the backup is past the limit")
-		require.Equal(t, map[string]int{nodes.primary1.URL(): 1, nodes.primary2.URL(): 1}, optimizer.failures(),
-			"only the endpoints asked are charged")
+		require.Empty(t, optimizer.failures(), "the refusal is not the endpoint's fault: no endpoint is charged")
 	})
 }
 
@@ -842,8 +842,9 @@ func TestWSSubscribe_AWriteIsSentToOneNode(t *testing.T) {
 }
 
 // With the default retry limit, a refusal every node gives that the registry rates retryable is
-// asked of every node on a chain with two primaries and one backup, and charged to each: the
-// limit is the relay's (Omer on MAG-4730), and the default of 3 reaches up to four endpoints.
+// asked of every node on a chain with two primaries and one backup: the limit is the relay's (Omer
+// on MAG-4730), and the default of 3 reaches up to four endpoints. None is charged: the refusal is
+// not the endpoint's fault (noteSubscribeFailure).
 func TestWSSubscribe_TheDefaultLimitAsksEveryNodeOfTwoPrimariesAndABackup(t *testing.T) {
 	require.GreaterOrEqual(t, relaycore.RelayRetryLimit, 2, "precondition: the default limit reaches the third node")
 	optimizer := &chargingOptimizer{charged: map[string]int{}}
@@ -857,7 +858,7 @@ func TestWSSubscribe_TheDefaultLimitAsksEveryNodeOfTwoPrimariesAndABackup(t *tes
 	require.Equal(t, 1, subscribesSeen(nodes.primary1))
 	require.Equal(t, 1, subscribesSeen(nodes.primary2))
 	require.Equal(t, 1, subscribesSeen(nodes.backup), "the backup is within the default limit")
-	require.Equal(t, map[string]int{nodes.primary1.URL(): 1, nodes.primary2.URL(): 1, nodes.backup.URL(): 1}, optimizer.failures())
+	require.Empty(t, optimizer.failures(), "the refusal is not the endpoint's fault: no endpoint is charged")
 }
 
 // A subscribe rpcclient cannot build is refused before an endpoint is selected: no node is

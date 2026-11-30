@@ -2,6 +2,7 @@ package rpcsmartrouter
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
@@ -141,6 +142,31 @@ func hasWriteOutcomeHeader(result *common.RelayResult) bool {
 	return false
 }
 
+// writeOutcomeStatedOn reports whether a write on apiInterface gets the router's write-outcome replies
+// (statesWriteOutcome): JSON-RPC and Tendermint RPC.
+func writeOutcomeStatedOn(apiInterface string) bool {
+	return apiInterface == spectypes.APIInterfaceJsonRPC || apiInterface == spectypes.APIInterfaceTendermintRPC
+}
+
+// requireUnknownWriteResult asserts the router's OUTCOME_UNKNOWN reply on a write's result, as the
+// listener sends it: HTTP 200, the router's code, write_outcome unknown, and Router-Write-Outcome.
+func requireUnknownWriteResult(t *testing.T, result *common.RelayResult) {
+	t.Helper()
+	status, body := clientReply(result)
+	require.Equal(t, http.StatusOK, status, body)
+	var reply routerWriteReply
+	require.NoError(t, json.Unmarshal([]byte(body), &reply), body)
+	require.Equal(t, chainlib.RouterReplyOutcomeUnknown.Code, reply.Error.Code, body)
+	require.Equal(t, writeOutcomeUnknown, reply.Error.Data["write_outcome"], body)
+	outcome := ""
+	for _, md := range result.Reply.GetMetadata() {
+		if md.Name == common.WRITE_OUTCOME_HEADER_NAME {
+			outcome = md.Value
+		}
+	}
+	require.Equal(t, writeOutcomeUnknown, outcome)
+}
+
 // clientReply is the status and body the listener sends the client for result (relayHTTP in
 // chainlib/listener_http.go): a failed relay's upstream answer as it came when it carries one
 // (buildFailedRelayReply), and otherwise the reply under its status.
@@ -151,12 +177,12 @@ func clientReply(result *common.RelayResult) (int, string) {
 	return result.StatusCode, string(result.Reply.GetData())
 }
 
-// A write whose every copy was refused for rate is the one write main sends again, to a provider not
+// A write whose every copy was refused for rate was the one write main sent again, to a provider not
 // yet used (a backup). When one of those refusals carries a slot-already-used reply, this very
 // transaction may be what used the slot, and the write is not sent again: the second send is the
-// double-spend the rule exists to prevent. The client still gets the node's own 429, as before. Main
-// sends the REST, Bitcoin, XRP and Starknet writes here to the backup; ETH1's reply already ends the
-// write there through its row, and GraphQL has no re-send.
+// double-spend the rule exists to prevent. No write is sent again now (MAG-5232). A JSON-RPC or
+// Tendermint RPC write every copy answered with 429 is unknown, as a 429 does not prove the node did
+// not run it; a REST or GraphQL write gets the node's own 429, as before.
 func TestStatefulBroadcastIsNotSentAgainAfterASlotAlreadyUsedReply(t *testing.T) {
 	rand.InitRandomSeed()
 	for _, tc := range slotWriteCases() {
@@ -171,7 +197,11 @@ func TestStatefulBroadcastIsNotSentAgainAfterASlotAlreadyUsedReply(t *testing.T)
 			result, err := sendWrite(t, tc.writeInterfaceCase, chainParser, server)
 			require.Error(t, err, "no provider executed the write")
 			require.NotNil(t, result)
-			require.Equal(t, http.StatusTooManyRequests, result.StatusCode, "the client gets the node's own 429, as before")
+			if writeOutcomeStatedOn(tc.apiInterface) {
+				requireUnknownWriteResult(t, result)
+			} else {
+				require.Equal(t, http.StatusTooManyRequests, result.StatusCode, "the client gets the node's own 429, as before")
+			}
 			require.Equal(t, int64(1), atomic.LoadInt64(&hits[0]), "the slot-already-used provider received the write once")
 			require.Equal(t, int64(1), atomic.LoadInt64(&hits[1]), "the rate-limited provider received the write once")
 			// A re-send would have landed before the reply, as a retry round; the wait only catches one
