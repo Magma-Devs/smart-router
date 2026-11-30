@@ -2267,6 +2267,8 @@ func (rpcss *RPCSmartRouterServer) ProcessRelaySend(ctx context.Context, protoco
 	// make sure all of the child contexts are cancelled when we exit
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	// One holder for the request's GraphQL read faults, shared by all its attempts (MAG-5417).
+	ctx = withReadFaultHolder(ctx)
 	usedProviders := routersession.NewUsedProviders(protocolMessage)
 	usedProviders.SetChainID(rpcss.listenEndpoint.ChainID)
 
@@ -6621,8 +6623,20 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 		// 429, took the transport branch before this point. So the node replied and the reply carried
 		// its own failure: that is the definition of node-error, and unreachable is unrepresentable
 		// here by construction — a stronger guarantee than the category check the other arms need.
-		targetEndpoint.MarkUnhealthy(routersession.EndpointDisableNodeError)
+		//
+		// A GraphQL read's fault read from an errors document is held until another provider
+		// answers the same request, and counts only then (MAG-5417, readFaultHolder). The router's
+		// own health check is not a client request, and counts at once as before.
+		strike := func() { targetEndpoint.MarkUnhealthy(routersession.EndpointDisableNodeError) }
+		if routerHealthCheck || !readFaultInErrorsDocument(chainMessage, result) || !readFaultHolderOf(ctx).hold(strike) {
+			strike()
+		}
 	} else if targetEndpoint != nil && relayProvesEndpointHealthy(result) {
+		// This answer settles the faults other providers gave the same request: each held strike
+		// now counts (readFaultHolder).
+		if !routerHealthCheck {
+			readFaultHolderOf(ctx).answer()
+		}
 		// Reset only on POSITIVE proof the endpoint served — see relayProvesEndpointHealthy for why
 		// this is no longer the negation of the failure gate.
 		//
