@@ -3,6 +3,8 @@ package rpcsmartrouter
 import (
 	"context"
 	"errors"
+	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -436,4 +438,122 @@ func TestConnPool_AReplacementDialsAgainAfterAFailedDial(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, 3, dials.Load(), "dialed again after the failed dial")
 	require.EqualValues(t, 1, replacement.slots())
+}
+
+// windowConn is a pooledConn whose slot release can be held open: addSlots(-1) signals inWindow and
+// waits for resume, so a take can be run while a release is under way.
+type windowConn struct {
+	healthy  atomic.Bool
+	closed   atomic.Bool
+	count    atomic.Int32
+	inWindow chan struct{}
+	resume   chan struct{}
+}
+
+func newWindowConn() *windowConn {
+	conn := &windowConn{}
+	conn.healthy.Store(true)
+	return conn
+}
+
+func (c *windowConn) IsHealthy() bool { return c.healthy.Load() && !c.closed.Load() }
+func (c *windowConn) Close() error    { c.closed.Store(true); return nil }
+func (c *windowConn) slots() int32    { return c.count.Load() }
+func (c *windowConn) addSlots(delta int32) int32 {
+	n := c.count.Add(delta)
+	if delta < 0 && c.inWindow != nil {
+		close(c.inWindow)
+		<-c.resume
+	}
+	return n
+}
+
+// A take that runs while a release of an exclusive pool's connection is under way waits for it, and
+// never gets that connection: the release counts the slot off and takes the connection out of the
+// pool in one step, so the place is free only once the connection is out. A take in between was
+// handed the connection the release then closed, with the new subscription's slot on it.
+func TestConnPool_ATakeDuringAnExclusiveReleaseNeverGetsTheConnectionLeaving(t *testing.T) {
+	pool := newConnPool(poolVocabulary{name: "test", slotAttr: "existingSlots"}, "ws://upstream.test",
+		func(context.Context) (*windowConn, error) { return newWindowConn(), nil }, wsReconnectPolicy, 1, 1, 100)
+	pool.exclusive = true
+	ctx := context.Background()
+
+	old, err := pool.take(ctx, true)
+	require.NoError(t, err)
+	old.inWindow = make(chan struct{})
+	old.resume = make(chan struct{})
+	released := make(chan struct{})
+	go func() { pool.release(old); close(released) }()
+	<-old.inWindow // the release is under way
+
+	taken := make(chan *windowConn, 1)
+	go func() {
+		conn, err := pool.take(ctx, true)
+		assert.NoError(t, err)
+		taken <- conn
+	}()
+	select {
+	case next := <-taken:
+		t.Fatalf("a take completed while the release was under way, with the connection leaving (%v)", next == old)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(old.resume)
+	<-released
+	next := <-taken
+	require.NotSame(t, old, next, "the new slot was handed the connection leaving the pool")
+	require.False(t, next.closed.Load())
+	require.Eventually(t, old.closed.Load, time.Second, time.Millisecond)
+	require.Equal(t, 1, pool.ConnectionCount())
+}
+
+// An exclusive pool never hands out a connection it holds, one that carries no slot included: each
+// is added with its slot counted and leaves the pool with it, so one without a slot is leaving.
+func TestConnPool_AnExclusivePoolNeverHandsOutAConnectionItHolds(t *testing.T) {
+	pool := newExclusiveTestPool(2, func(context.Context) (*fakePooledConn, error) { return newFakePooledConn(), nil })
+	leaving := newFakePooledConn()
+	pool.lock.Lock()
+	pool.connections = append(pool.connections, leaving)
+	pool.lock.Unlock()
+
+	conn, err := pool.take(context.Background(), true)
+	require.NoError(t, err)
+	require.NotSame(t, leaving, conn)
+	require.Zero(t, leaving.slots())
+}
+
+// Under takes and releases racing on one exclusive pool, no slot is handed a connection that a
+// release closes while the slot is held.
+func TestConnPool_NoExclusiveSlotIsClosedUnderItsHolder(t *testing.T) {
+	pool := newExclusiveTestPool(4, func(context.Context) (*fakePooledConn, error) { return newFakePooledConn(), nil })
+	ctx := context.Background()
+	var closedWhileHeld, takes atomic.Int64
+	deadline := time.Now().Add(2 * time.Second)
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for time.Now().Before(deadline) {
+				conn, err := pool.take(ctx, true)
+				if errors.Is(err, ErrNoFreeUpstreamConnection) {
+					runtime.Gosched()
+					continue
+				}
+				if !assert.NoError(t, err) {
+					return
+				}
+				takes.Add(1)
+				for range 50 {
+					runtime.Gosched()
+				}
+				if conn.closed.Load() {
+					closedWhileHeld.Add(1)
+				}
+				pool.release(conn)
+			}
+		}()
+	}
+	wg.Wait()
+	require.Positive(t, takes.Load())
+	require.Zero(t, closedWhileHeld.Load(), "of %d slots, some were closed under their holders", takes.Load())
 }

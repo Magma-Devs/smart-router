@@ -367,8 +367,10 @@ func TestXRPLSubscription_TheNextSubscriptionNeverGetsTheLastOnesStream(t *testi
 			first := node.socketFollowing("transactions")
 			require.NotNil(t, first)
 
+			// The next client subscribes as soon as the last one has left, while the pool may still
+			// be releasing the last subscription's connection: whenever it comes, it never gets that
+			// connection (TestConnPool_ATakeDuringAnExclusiveReleaseNeverGetsTheConnectionLeaving).
 			tc.leave(t, manager)
-			require.Eventually(t, func() bool { return poolSlotsOf(manager, node.URL()) == 0 }, 5*time.Second, 10*time.Millisecond)
 
 			_, bPushes, err := subscribeXRPL(t, manager, "ws-b", `1`, streamsParams("ledger"))
 			require.NoError(t, err)

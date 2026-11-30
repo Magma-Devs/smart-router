@@ -631,3 +631,129 @@ func TestXRPLSubscription_ABookIsUnsubscribedByItsSides(t *testing.T) {
 	_, err = manager.Unsubscribe(ctx, xrplRequest(t, "unsubscribe", `3`, other), "dapp", "10.0.0.1", "ws-a", nil)
 	require.ErrorIs(t, err, common.SubscriptionNotFoundError)
 }
+
+// rippled reads a book's "state_now" as "snapshot", its old name: a subscribe that asks for the
+// book's state either way gets an upstream subscription and an answer of its own.
+func TestXRPLSubscription_ABookAskedForItsStateNowIsNeverShared(t *testing.T) {
+	withFreshRelayHoldoff(t)
+	node := newStreamingRippled(t, "ok")
+	manager := streamingManager(t, nil, node.URL())
+	stateNow := []interface{}{map[string]interface{}{"books": []interface{}{map[string]interface{}{
+		"taker_pays": map[string]interface{}{"currency": "XRP"},
+		"taker_gets": map[string]interface{}{"currency": "USD", "issuer": "rIssuer"},
+		"state_now":  true,
+	}}}}
+	for i := range 2 {
+		client := fmt.Sprintf("10.0.0.%d", i+1)
+		_, pushes, err := subscribeXRPLFrom(t, manager, client, "ws-"+client, `1`, stateNow)
+		require.NoError(t, err)
+		drainPushes(pushes)
+	}
+	require.Equal(t, 2, node.subscribeCount(), "each asked the node")
+	require.Equal(t, 2, node.socketCount())
+}
+
+// rippled's unsubscribe names a book by its taker_pays, its taker_gets, its domain, and both or
+// both_sides, its old name: a book of one domain is not another domain's, and both_sides is both.
+func TestXRPLSubscription_ABookIsNamedByItsDomainAndBothSides(t *testing.T) {
+	withFreshRelayHoldoff(t)
+	node := newStreamingRippled(t, "ok")
+	manager := streamingManager(t, nil, node.URL())
+	const domain = "5F6C94B11B3FCB3B9E2F1E5C7D4B1A0E6F9C8D7B6A5F4E3D2C1B0A9F8E7D6C5B"
+	book := func(fields map[string]interface{}) interface{} {
+		entry := map[string]interface{}{
+			"taker_pays": map[string]interface{}{"currency": "XRP"},
+			"taker_gets": map[string]interface{}{"currency": "USD", "issuer": "rIssuer"},
+		}
+		for name, value := range fields {
+			entry[name] = value
+		}
+		return []interface{}{map[string]interface{}{"books": []interface{}{entry}}}
+	}
+	_, pushes, err := subscribeXRPLFrom(t, manager, "10.0.0.1", "ws-a", `1`, book(map[string]interface{}{"domain": domain, "both_sides": true}))
+	require.NoError(t, err)
+	log := drainPushes(pushes)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	unsubscribe := func(fields map[string]interface{}) error {
+		_, err := manager.Unsubscribe(ctx, xrplRequest(t, "unsubscribe", `2`, book(fields)), "dapp", "10.0.0.1", "ws-a", nil)
+		return err
+	}
+	require.ErrorIs(t, unsubscribe(map[string]interface{}{"both": true}), common.SubscriptionNotFoundError, "a book without the domain is another book")
+	require.ErrorIs(t, unsubscribe(map[string]interface{}{"domain": domain}), common.SubscriptionNotFoundError, "one side is not both")
+	require.NoError(t, unsubscribe(map[string]interface{}{"domain": domain, "both": true}))
+	require.Eventually(t, log.wasClosed, 5*time.Second, 10*time.Millisecond)
+}
+
+// account_history_tx_stream follows one account's transactions from its first. It is a subscription
+// in its own right, alone or beside other fields, and an unsubscribe names it by its account.
+func TestXRPLSubscription_AnAccountHistoryStreamIsServed(t *testing.T) {
+	withFreshRelayHoldoff(t)
+	node := newRippledNode(t)
+	manager := newXRPLManager(t, node, &tallyOptimizer{}, nil)
+	history := map[string]interface{}{"account": "rHistory"}
+
+	_, _, err := subscribeXRPLFrom(t, manager, "10.0.0.1", "ws-a", `1`, []interface{}{map[string]interface{}{"account_history_tx_stream": history}})
+	require.NoError(t, err, "alone")
+	_, _, err = subscribeXRPLFrom(t, manager, "10.0.0.2", "ws-b", `1`, []interface{}{map[string]interface{}{"account_history_tx_stream": history, "streams": []interface{}{"ledger"}}})
+	require.NoError(t, err, "beside a stream")
+	subscribes := node.requestsFor("subscribe")
+	require.Len(t, subscribes, 2)
+	for i, subscribe := range subscribes {
+		require.JSONEq(t, `{"account":"rHistory"}`, string(subscribe["account_history_tx_stream"]), "subscribe %d", i)
+	}
+
+	_, _, err = subscribeXRPLFrom(t, manager, "10.0.0.3", "ws-c", `1`, []interface{}{map[string]interface{}{"account_history_tx_stream": map[string]interface{}{}}})
+	require.ErrorIs(t, err, errSubscribeNotSent, "a stream that names no account")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err = manager.Unsubscribe(ctx, xrplRequest(t, "unsubscribe", `2`,
+		[]interface{}{map[string]interface{}{"account_history_tx_stream": map[string]interface{}{"account": "rHistory", "stop_history_tx_only": false}}}),
+		"dapp", "10.0.0.1", "ws-a", nil)
+	require.NoError(t, err)
+}
+
+// An IPv6 client is its /64, the block one subscriber is given: the addresses of one /64 are one
+// client for the cap, and another /64 is another client.
+func TestXRPLSubscription_TheCapCountsAnIPv6ClientByItsSlash64(t *testing.T) {
+	withFreshRelayHoldoff(t)
+	node := newStreamingRippled(t, "ok")
+	manager := streamingManager(t, nil, node.URL())
+	limit := manager.subscriptionsPerHolder()
+
+	for i := range limit {
+		_, err := subscribeXRPLVia(t, manager, fmt.Sprintf("2001:db8:1:2::%x", i+1), "10.1.0.1:443", fmt.Sprintf("ws-%d", i), accountParams(fmt.Sprintf("rA%d", i)))
+		require.NoError(t, err, "subscribe %d", i)
+	}
+	_, err := subscribeXRPLVia(t, manager, "2001:db8:1:2:ffff::1", "10.1.0.1:443", "ws-more", accountParams("rMore"))
+	require.ErrorIs(t, err, errTooManyXRPLSubscriptions, "another address of the same /64")
+	_, err = subscribeXRPLVia(t, manager, "2001:db8:1:3::1", "10.1.0.1:443", "ws-other", accountParams("rOther"))
+	require.NoError(t, err, "another /64 is another client")
+}
+
+// --websocket-upstream-connections-per-url sets how many connections the manager opens to a url,
+// and so how many XRP Ledger subscriptions a url serves and a client holds. It was fixed at 10.
+func TestWebsocketUpstreamConnectionsPerURLSetsThePool(t *testing.T) {
+	previous := websocketUpstreamConnectionsPerURL.Load()
+	t.Cleanup(func() { websocketUpstreamConnectionsPerURL.Store(previous) })
+
+	require.Error(t, setWebsocketUpstreamConnectionsPerURL(0))
+	require.NoError(t, setWebsocketUpstreamConnectionsPerURL(4))
+	config := directWSConfig()
+	require.Equal(t, 4, config.UpstreamPoolMaxConnections)
+
+	withFreshRelayHoldoff(t)
+	node := newStreamingRippled(t, "ok")
+	manager := streamingManager(t, config, node.URL())
+	require.Equal(t, 2, manager.subscriptionsPerHolder())
+	for i := range 4 {
+		client := fmt.Sprintf("10.0.0.%d", i+1)
+		_, pushes, err := subscribeXRPLFrom(t, manager, client, "ws-"+client, `1`, accountParams(fmt.Sprintf("rA%d", i)))
+		require.NoError(t, err, "subscribe %d", i)
+		drainPushes(pushes)
+	}
+	_, _, err := subscribeXRPLFrom(t, manager, "10.0.0.9", "ws-9", `1`, accountParams("rFull"))
+	require.ErrorIs(t, err, ErrNoFreeUpstreamConnection, "the url's 4 connections are taken")
+}

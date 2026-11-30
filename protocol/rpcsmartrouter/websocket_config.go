@@ -1,6 +1,8 @@
 package rpcsmartrouter
 
 import (
+	"fmt"
+	"sync/atomic"
 	"time"
 )
 
@@ -46,4 +48,28 @@ func DefaultWebsocketConfig() *WebsocketConfig {
 // NewClientRateLimiter creates a new rate limiter based on config
 func NewClientRateLimiter(config *WebsocketConfig) *ClientRateLimiter {
 	return newClientRateLimiter(config.SubscriptionLimits)
+}
+
+// websocketUpstreamConnectionsPerURL is --websocket-upstream-connections-per-url: the most WebSocket
+// connections the router opens to one node url for its subscriptions (UpstreamPoolMaxConnections).
+var websocketUpstreamConnectionsPerURL atomic.Int64
+
+// setWebsocketUpstreamConnectionsPerURL sets websocketUpstreamConnectionsPerURL, which must be at
+// least one connection.
+func setWebsocketUpstreamConnectionsPerURL(connections int) error {
+	if connections < 1 {
+		return fmt.Errorf("--websocket-upstream-connections-per-url must be at least 1, got %d", connections)
+	}
+	websocketUpstreamConnectionsPerURL.Store(int64(connections))
+	return nil
+}
+
+// directWSConfig is the WebSocket subscription manager's configuration: the defaults, with as many
+// connections a url as --websocket-upstream-connections-per-url names.
+func directWSConfig() *WebsocketConfig {
+	config := DefaultWebsocketConfig()
+	if connections := websocketUpstreamConnectionsPerURL.Load(); connections > 0 {
+		config.UpstreamPoolMaxConnections = int(connections)
+	}
+	return config
 }

@@ -194,9 +194,10 @@ func (p *connPool[C]) takeReplacement(ctx context.Context) (C, error) {
 	return p.take(ctx, true)
 }
 
-// takeExclusive is take for an exclusive pool, which always reserves. It hands out a healthy
-// connection that carries no slot (one a reconnect dialed) or dials a new one, and refuses with
-// ErrNoFreeUpstreamConnection when every place in the pool is taken. A place is a slot held, on a
+// takeExclusive is take for an exclusive pool, which always reserves. It dials a new connection for
+// every slot, and refuses with ErrNoFreeUpstreamConnection when every place in the pool is taken. It
+// never hands out a connection the pool holds: each is added with its slot counted, and leaves the
+// pool when the slot is released (retire), so one that carries no slot is one leaving. A place is a slot held, on a
 // connection the pool still has or on one it dropped as dead while its subscription restores, or
 // a dial in flight; maxConnections bounds them.
 //
@@ -234,15 +235,6 @@ func (p *connPool[C]) takeExclusive(ctx context.Context, replacing bool) (C, err
 			utils.LogAttr("maxConnections", p.maxConnections),
 		)
 		return none, ErrNoFreeUpstreamConnection
-	}
-	for _, conn := range p.connections {
-		if conn.IsHealthy() && conn.slots() == 0 {
-			conn.addSlots(1)
-			p.slotsHeld.Add(1)
-			p.lock.Unlock()
-			closeConns(dropped)
-			return conn, nil
-		}
 	}
 	if !replacing {
 		p.exclusiveDials++
@@ -435,26 +427,29 @@ func (p *connPool[C]) release(conn C) {
 		return
 	}
 
-	conn.addSlots(-1)
-	p.slotsHeld.Add(-1)
-
 	if p.exclusive {
 		p.retire(conn)
 		return
 	}
 
+	conn.addSlots(-1)
+	p.slotsHeld.Add(-1)
+
 	// Consider scaling down if we have excess connections with no slots
 	p.maybeScaleDown()
 }
 
-// retire takes conn out of an exclusive pool and closes it, once its one slot is released. Nothing
-// in a push on it says which subscription it is for, so a connection handed to the next
-// subscription delivers whatever the node still sends on it for the last one: a stream the node
-// went on with after it refused the unsubscribe or never answered it, or frames it queued before
-// it applied one. Closing the socket ends every subscription the node held on it. The next slot
-// dials a connection of its own (takeExclusive), the pool's first one included.
+// retire releases the one slot of an exclusive pool's conn and takes conn out of the pool, in one
+// step under the pool lock, then closes it. Nothing in a push on it says which subscription it is
+// for, so a connection handed to the next subscription delivers whatever the node still sends on it
+// for the last one: a stream the node went on with after it refused the unsubscribe or never
+// answered it, or frames it queued before it applied one. Closing the socket ends every
+// subscription the node held on it. The slot's place is free only once conn is out of the pool,
+// and the next slot dials a connection of its own (takeExclusive), the pool's first one included.
 func (p *connPool[C]) retire(conn C) {
 	p.lock.Lock()
+	conn.addSlots(-1)
+	p.slotsHeld.Add(-1)
 	kept := make([]C, 0, len(p.connections))
 	for _, held := range p.connections {
 		if held != conn {

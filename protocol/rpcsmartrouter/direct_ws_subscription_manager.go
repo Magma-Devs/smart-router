@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"net/netip"
 	"sort"
 	"strconv"
 	"strings"
@@ -695,21 +696,35 @@ var rippledStreams = map[string]bool{
 }
 
 // rippledSubscribeFields are the fields an XRP Ledger subscription is opened with, and kept and
-// named by: the ones that say what it follows (rippledSubscriptionFields), and api_version, which
-// sets the shape of what the node sends on it. Every other top-level field is dropped. rippled's
+// named by: the ones that say what it follows (rippledSubscriptionFields and
+// rippledAccountHistoryField), and api_version, which sets the shape of what the node sends on it. Every other top-level field is dropped. rippled's
 // subscribe reads none of them for a subscription of the connection, so subscribes that differ
 // only in them are one subscription.
 func rippledSubscribeFields(fields map[string]interface{}) map[string]interface{} {
 	kept := make(map[string]interface{}, len(fields))
-	for _, name := range rippledSubscriptionFields {
+	for _, name := range append([]string{rippledAccountHistoryField, "api_version"}, rippledSubscriptionFields...) {
 		if value, present := fields[name]; present {
 			kept[name] = value
 		}
 	}
-	if version, present := fields["api_version"]; present {
-		kept["api_version"] = version
-	}
 	return kept
+}
+
+// rippledAccountHistoryField is the subscribe field that follows one account's transactions from
+// its first, an object naming the account: {"account": "r..."}. rippled marks it experimental and
+// serves it only where it keeps transaction tables.
+const rippledAccountHistoryField = "account_history_tx_stream"
+
+// rippledAccountHistoryAccount returns the account a subscribe's account_history_tx_stream names, and
+// whether the field is present at all.
+func rippledAccountHistoryAccount(fields map[string]interface{}) (account string, present bool) {
+	value, present := fields[rippledAccountHistoryField]
+	if !present {
+		return "", false
+	}
+	stream, _ := value.(map[string]interface{})
+	account, _ = stream["account"].(string)
+	return account, true
 }
 
 // rippledSubscriptionParams reads an XRP Ledger subscribe's or unsubscribe's JSON-RPC params into
@@ -754,6 +769,12 @@ func rippledSubscribeRefusal(fields map[string]interface{}) error {
 		}
 		follows = follows || len(list) > 0
 	}
+	if account, present := rippledAccountHistoryAccount(fields); present {
+		if account == "" {
+			return fmt.Errorf("%w: an XRP Ledger subscribe's %s names no account", errSubscribeNotSent, rippledAccountHistoryField)
+		}
+		follows = true
+	}
 	if !follows {
 		return fmt.Errorf("%w: an XRP Ledger subscribe names no stream, account or book to follow", errSubscribeNotSent)
 	}
@@ -781,6 +802,11 @@ func rippledEntryRefusal(name string, entry interface{}) error {
 		if !isObject || !pays || !gets {
 			return fmt.Errorf("%w: an XRP Ledger subscribe names a book without its taker_pays and taker_gets", errSubscribeNotSent)
 		}
+		if domain, present := book["domain"]; present {
+			if _, isString := domain.(string); !isString {
+				return fmt.Errorf("%w: an XRP Ledger subscribe names a book whose domain is not a ledger entry id", errSubscribeNotSent)
+			}
+		}
 	default:
 		if account, isString := entry.(string); !isString || account == "" {
 			return fmt.Errorf("%w: an XRP Ledger subscribe's %s holds an entry that is not an account", errSubscribeNotSent, name)
@@ -790,10 +816,10 @@ func rippledEntryRefusal(name string, entry interface{}) error {
 }
 
 // rippledIdentity is what a subscription with fields follows, as an unsubscribe names it: each list
-// of rippledSubscriptionFields as a set, and a book by its identity alone, its taker_pays, its
-// taker_gets and both, which is how rippled's unsubscribe names one. A book's snapshot and taker
-// shape the subscribe's answer and its offers, not the book it follows, and api_version the shape
-// of what is sent.
+// of rippledSubscriptionFields as a set, the account of its account_history_tx_stream, and a book by
+// what rippled's unsubscribe names one by: its taker_pays, its taker_gets, its domain, and both (or
+// both_sides, its old name). A book's snapshot and taker shape the subscribe's answer and its
+// offers, not the book it follows, and api_version the shape of what is sent.
 func rippledIdentity(fields map[string]interface{}) string {
 	identity := make(map[string][]string, len(rippledSubscriptionFields))
 	for _, name := range rippledSubscriptionFields {
@@ -801,8 +827,10 @@ func rippledIdentity(fields map[string]interface{}) string {
 		entries := make([]string, 0, len(list))
 		for _, entry := range list {
 			if book, isBook := entry.(map[string]interface{}); isBook && name == "books" {
-				both, _ := book["both"].(bool)
-				entry = map[string]interface{}{"taker_pays": book["taker_pays"], "taker_gets": book["taker_gets"], "both": both}
+				entry = map[string]interface{}{
+					"taker_pays": book["taker_pays"], "taker_gets": book["taker_gets"], "domain": book["domain"],
+					"both": rippledBookFlag(book, "both", "both_sides"),
+				}
 			}
 			encoded, err := gojson.Marshal(entry)
 			if err != nil {
@@ -814,6 +842,9 @@ func rippledIdentity(fields map[string]interface{}) string {
 			sort.Strings(entries)
 			identity[name] = entries
 		}
+	}
+	if account, present := rippledAccountHistoryAccount(fields); present {
+		identity[rippledAccountHistoryField] = []string{account}
 	}
 	encoded, err := gojson.Marshal(identity)
 	if err != nil {
@@ -840,18 +871,24 @@ type rippledMatch struct {
 }
 
 // rippledAsksForSnapshot reports whether a subscribe asks for an order book's current state in its
-// answer: a book with "snapshot": true. That answer is the book as it stood when this subscribe
+// answer: a book with "snapshot": true, or "state_now", its old name. That answer is the book as it stood when this subscribe
 // reached the node, so it is never handed to a client who joins later.
 func rippledAsksForSnapshot(fields map[string]interface{}) bool {
 	books, _ := fields["books"].([]interface{})
 	for _, book := range books {
-		if entry, isObject := book.(map[string]interface{}); isObject {
-			if snapshot, _ := entry["snapshot"].(bool); snapshot {
-				return true
-			}
+		if entry, isObject := book.(map[string]interface{}); isObject && rippledBookFlag(entry, "snapshot", "state_now") {
+			return true
 		}
 	}
 	return false
+}
+
+// rippledBookFlag reports whether a book entry sets the flag name, or alias, its old name, which
+// rippled reads the same way.
+func rippledBookFlag(book map[string]interface{}, name, alias string) bool {
+	set, _ := book[name].(bool)
+	aliasSet, _ := book[alias].(bool)
+	return set || aliasSet
 }
 
 // ownSubscriptionKey is the key of a subscription no other client may join, made from its params'
@@ -863,17 +900,24 @@ func (dwsm *DirectWSSubscriptionManager) ownSubscriptionKey(hashedParams string)
 // subscriptionHolder is who a client's subscriptions are counted against for the per-client cap on
 // XRP Ledger subscriptions (reserveSubscriptionPlace): the client's address, without the port or
 // the connection's id, so a client is one holder on every connection it opens, whatever it sends.
-// The address is the one the ingress counted the connection against
+// An IPv6 client is its /64, the block one subscriber is given (RFC 6177), so it is one holder on
+// every address of it. The address is the one the ingress counted the connection against
 // (chainlib.SubscriptionClientAddressFrom), which a trusted gateway's X-Forwarded-For names;
 // without one, consumerIp's host.
 func subscriptionHolder(ctx context.Context, consumerIp string) string {
-	if address := chainlib.SubscriptionClientAddressFrom(ctx); address != "" {
-		return address
+	address := chainlib.SubscriptionClientAddressFrom(ctx)
+	if address == "" {
+		address = consumerIp
+		if host, _, err := net.SplitHostPort(consumerIp); err == nil {
+			address = host
+		}
 	}
-	if host, _, err := net.SplitHostPort(consumerIp); err == nil {
-		return host
+	if addr, err := netip.ParseAddr(address); err == nil && addr.Is6() && !addr.Is4In6() {
+		if block, err := addr.Prefix(64); err == nil {
+			return block.String()
+		}
 	}
-	return consumerIp
+	return address
 }
 
 // subscriptionsPerHolder is the per-client cap on XRP Ledger subscriptions: half of what one url's

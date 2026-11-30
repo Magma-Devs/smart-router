@@ -256,6 +256,24 @@ func (err *JsonError) isUnread() bool {
 	return err != nil && err.Code == 0 && err.Message == "" && err.Data == nil && err.Name == nil && err.Cause == nil
 }
 
+// ReadRippledError returns msg with the error rippled's WebSocket API put at the reply's top level
+// read into its Error (rippledError), when msg's error member could not carry it: a call that went
+// out with JSON-RPC params, such as an XRP Ledger command that takes no arguments, still gets
+// rippled's answer. Any other message is returned as it is. The caller decides that the connection
+// talks to an XRP Ledger node.
+func ReadRippledError(msg *JsonrpcMessage) *JsonrpcMessage {
+	if msg == nil || !msg.Error.isUnread() {
+		return msg
+	}
+	nodeError := rippledError(msg.frame)
+	if nodeError == nil {
+		return msg
+	}
+	read := *msg
+	read.Error = nodeError
+	return &read
+}
+
 // rippledError reads the error rippled's WebSocket API puts at a reply's top level:
 //
 //	{"error":"malformedStream","error_code":71,"error_message":"Stream malformed.","status":"error",...}
