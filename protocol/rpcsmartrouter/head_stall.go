@@ -26,7 +26,11 @@ import (
 //   - add at the first cycle that sees all three (MAG-5243, which revises D3):
 //     the url answered SameBlockCycles >= N times without moving (D11), N = StallCycleThreshold (D20);
 //     its highest block has stood still for the grace, StallGrace = 6 block times, at least 30 s;
-//     and another url of the chain has shown a higher block — a quiet chain marks nothing.
+//     and the chain tip is above its highest block (MAG-4632) — a quiet chain marks nothing.
+//     The tip is the one ChainState keeps, under its outlier guard and its freshness window, so
+//     one url answering a block far above the chain does not make every honest url look behind.
+//     Before, the bar was the highest block any url had ever answered, which nothing checked and
+//     nothing aged.
 //     The cycles prove the url kept answering, so it is never judged on silence. The grace is the
 //     clock: cycles alone are 5 minutes on Bitcoin, where every healthy url sits on one block for
 //     10, so the first url to report a new block had all the others marked;
@@ -111,6 +115,9 @@ type headStallResult struct {
 // and a fake observation getter. endpoints is the same slice the probe cycle scored: both tiers,
 // possibly listing one *Endpoint twice when a provider sits in both pools.
 //
+// chainTip is the chain tip, 0 when it is not known or not fresh (headStallChainTip). A url is only
+// marked when the tip is above its highest block, so with no tip nothing is marked.
+//
 // addPaused runs the remove half only (MAG-5742): step 1 releases every url that moved above its
 // stuck block, and steps 2 (add) and 3 (never-empty) are skipped. Never-empty stays paused only to
 // keep this change to the release the bug needed: while the chain is idle no client relay depends on
@@ -121,6 +128,7 @@ type headStallResult struct {
 func runHeadStallStep(
 	endpoints []*routersession.EndpointWithDirectConnection,
 	getObservation func(url string) (endpointstate.EndpointObservation, bool),
+	chainTip int64,
 	n int,
 	grace time.Duration,
 	now time.Time,
@@ -261,26 +269,23 @@ func runHeadStallStep(
 		return true
 	}
 
-	// chainHigh is the highest block any url of this chain and interface has shown. A url is only
-	// stalled when another one has gone above it: if nothing is ahead, the chain itself is quiet
-	// (a testnet with no traffic, a halt), every url answers the same block, and none of them is
-	// at fault. Marking them would take every url out of rotation for nothing.
-	// Every url counts as evidence the chain moved, including ws/wss urls that never serve a relay.
-	var chainHigh int64
-	for e := range seen {
-		if obs, _ := getObservation(e.NetworkAddress); obs.HighestBlockSeen > chainHigh {
-			chainHigh = obs.HighestBlockSeen
-		}
-	}
-
 	// wouldMark is the add rule of step 2: N cycles in a row without moving, for at least the
-	// grace, while another url is ahead. A url with no stamp has not answered yet, and is not judged.
+	// grace, while the chain tip is above the url's highest block. A url with no stamp has not
+	// answered yet, and is not judged.
+	//
+	// The tip is the bar, not the highest block another url has shown (MAG-4632). If the tip is not
+	// above the url, the chain itself is quiet (a testnet with no traffic, a halt), every url answers
+	// the same block, and none of them is at fault. A url's own highest block is not a safe bar: it
+	// only goes up and nothing checks it, so one answer far above the chain stayed the bar until the
+	// chain passed it, and every honest url was marked each time the chain was quiet for the grace.
+	// The tip refuses such an answer (ChainState's outlier guard) and ages out when nothing confirms
+	// it, and then chainTip is 0 and nothing is marked.
 	wouldMark := func(obs endpointstate.EndpointObservation) bool {
 		if obs.HighestBlockSince.IsZero() {
 			return false
 		}
 		return obs.SameBlockCycles >= n && now.Sub(obs.HighestBlockSince) >= grace &&
-			obs.HighestBlockSeen > 0 && obs.HighestBlockSeen < chainHigh
+			obs.HighestBlockSeen > 0 && obs.HighestBlockSeen < chainTip
 	}
 
 	// 1. Remove: the url answered above the block it was stuck on. Its highest block, not its last
@@ -313,7 +318,7 @@ func runHeadStallStep(
 
 	usable := countUsableURLs()
 
-	// 2. Add: N cycles in a row without moving, for at least the grace, while another url is ahead,
+	// 2. Add: N cycles in a row without moving, for at least the grace, while the chain tip is ahead,
 	// unless it is the last usable url. Every endpoint of the url goes out together, or none does.
 	for _, g := range groups {
 		var pending []*routersession.EndpointWithDirectConnection
@@ -371,7 +376,7 @@ func runHeadStallStep(
 			utils.LogAttr("backup", pending[0].Backup),
 			utils.LogAttr("entries", len(pending)),
 			utils.LogAttr("block", obs.HighestBlockSeen),
-			utils.LogAttr("chain_high", chainHigh),
+			utils.LogAttr("chain_tip", chainTip),
 			utils.LogAttr("same_block_cycles", obs.SameBlockCycles),
 			utils.LogAttr("threshold", n),
 			utils.LogAttr("same_block_for", sameBlockFor.String()),
@@ -424,9 +429,11 @@ func (rpcss *RPCSmartRouterServer) runHeadStall(endpoints []*routersession.Endpo
 	if rpcss.sessionManager != nil {
 		onRecover = rpcss.sessionManager.RestoreRecoveredProvider
 	}
+	chainTip := rpcss.headStallChainTip(addPaused)
 	res := runHeadStallStep(
 		endpoints,
 		rpcss.endpointChainTrackerManager.GetObservation,
+		chainTip,
 		rpcss.endpointChainTrackerManager.StallCycleThreshold(),
 		rpcss.endpointChainTrackerManager.StallGrace(),
 		now, addPaused, onRecover, &rpcss.headStall,
@@ -434,4 +441,25 @@ func (rpcss *RPCSmartRouterServer) runHeadStall(endpoints []*routersession.Endpo
 	)
 	rpcss.probeStats.recordHeadStall(res)
 	return addPaused
+}
+
+// headStallChainTip is the chain tip the head-stall step compares urls with (MAG-4632).
+//
+// While the step adds, it is the fresh tip only, 0 otherwise: a tip nothing confirmed inside its
+// freshness window is not evidence that the chain is ahead of a url, so nothing is marked on it.
+//
+// While add is paused (the chain is idle or waking) the step marks nothing, and the tip has one use
+// left: keeping out a url that moved once and froze again behind it (MAG-5742). Idle heartbeats can
+// be further apart than the freshness window, so the fresh tip would read 0 there and that url would
+// come back for the relays of the wake. The last accepted tip is used instead: it passed the same
+// outlier guard, and here it can only keep out a url that is already out, never take one out.
+func (rpcss *RPCSmartRouterServer) headStallChainTip(addPaused bool) int64 {
+	if rpcss.chainState == nil {
+		return 0
+	}
+	if addPaused {
+		return rpcss.chainState.GetLatestBlockAllowStale()
+	}
+	tip, _ := rpcss.chainState.GetLatestBlock()
+	return tip
 }

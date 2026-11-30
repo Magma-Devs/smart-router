@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/magma-Devs/smart-router/protocol/chainstate"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/endpointstate"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
@@ -476,6 +477,9 @@ func TestRunHeadStall_IdlePausesAddAndTheWakeResumesIt(t *testing.T) {
 		obs, _ := f.monitor.GetObservation(nodeC.URL)
 		return obs.SameBlockCycles >= n
 	}, 10*time.Second, 20*time.Millisecond)
+	// The step marks a url only below the chain tip (MAG-4632): the tip is at A's block.
+	f.server.chainState = chainstate.New("ETH1", chainstate.DefaultConfig(30*time.Second))
+	f.server.chainState.SetLatestBlock(headA.Load())
 	stalledURL := func(url string) bool {
 		for _, e := range f.csm.GetAllDirectRPCEndpoints() {
 			if e.Endpoint.NetworkAddress == url {

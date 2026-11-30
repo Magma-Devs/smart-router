@@ -43,7 +43,11 @@ func stuckSince(block int64, cycles int, since time.Time) endpointstate.Endpoint
 }
 
 type stallHarness struct {
-	obs       stallObs
+	obs stallObs
+	// tip is the chain tip the step is given. Left at 0, the harness gives the highest block in obs:
+	// what the tip is when every url is honest. A test of a wrong or missing tip sets tip or noTip.
+	tip       int64
+	noTip     bool
 	state     headStallState
 	recovered []string
 	grace     time.Duration
@@ -66,7 +70,13 @@ func (h *stallHarness) stepIdle(t *testing.T, now time.Time, endpoints ...*route
 
 func (h *stallHarness) run(t *testing.T, now time.Time, addPaused bool, endpoints ...*routersession.EndpointWithDirectConnection) headStallResult {
 	t.Helper()
-	return runHeadStallStep(endpoints, h.obs.get, stallN, h.grace, now, addPaused,
+	tip := h.tip
+	if tip == 0 && !h.noTip {
+		for _, o := range h.obs {
+			tip = max(tip, o.HighestBlockSeen)
+		}
+	}
+	return runHeadStallStep(endpoints, h.obs.get, tip, stallN, h.grace, now, addPaused,
 		func(p string) { h.recovered = append(h.recovered, p) },
 		&h.state, nil)
 }
@@ -711,4 +721,93 @@ func TestHeadStall_Idle_NeverEmptyWaitsForTheWake(t *testing.T) {
 
 	require.Equal(t, headStallResult{released: 1}, h.step(t, stallNow.Add(10*time.Second), a, c))
 	require.True(t, a.Endpoint.IsUsable())
+}
+
+// MAG-4632 — the bar is the chain tip, not the highest block a url has ever answered.
+
+// One url answered a block far above the chain once. The tip refused it (ChainState's outlier guard)
+// and stays on the real chain, so on a quiet chain the honest urls are level with the tip and none is
+// marked. Before, that one answer was the bar until the chain passed it, and every honest url went
+// out each time the chain was quiet for the grace.
+func TestHeadStall_OneTooHighAnswerMarksNoHonestURL(t *testing.T) {
+	for name, lie := range map[string]int64{
+		"far above":         6_200_000_000,
+		"five blocks above": 1005,
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newStallHarness()
+			h.tip = 1000
+			a := ep("https://a", "vendor-a", true)
+			b := ep("https://b", "vendor-b", true)
+			liar := ep("https://liar", "vendor-liar", true)
+			h.obs["https://a"] = stuckAt(1000, stallN)
+			h.obs["https://b"] = stuckAt(1000, stallN)
+			h.obs["https://liar"] = stuckAt(lie, stallN)
+
+			require.Equal(t, headStallResult{}, h.step(t, stallNow, a, b, liar))
+			require.False(t, stalled(t, a))
+			require.False(t, stalled(t, b))
+			require.False(t, stalled(t, liar))
+		})
+	}
+}
+
+// The too-high answer does not hide a real stall either: a url the tip has moved past is still marked.
+func TestHeadStall_RealStallStillMarkedBesideATooHighAnswer(t *testing.T) {
+	h := newStallHarness()
+	h.tip = 1100
+	a := ep("https://a", "vendor-a", true)
+	b := ep("https://b", "vendor-b", true)
+	liar := ep("https://liar", "vendor-liar", true)
+	h.obs["https://a"] = stuckAt(1000, stallN)
+	h.obs["https://b"] = stuckAt(1100, 0)
+	h.obs["https://liar"] = stuckAt(6_200_000_000, stallN)
+
+	require.Equal(t, headStallResult{added: 1}, h.step(t, stallNow, a, b, liar))
+	require.True(t, stalled(t, a))
+	require.False(t, stalled(t, b))
+	require.False(t, stalled(t, liar), "a url above the tip is not behind it")
+}
+
+// With no fresh tip there is no proof the chain is ahead of anyone, so nothing is marked, however far
+// apart the urls are. A url already out is still released by its own block going up.
+func TestHeadStall_NoFreshTipMarksNothing(t *testing.T) {
+	h := newStallHarness()
+	a := ep("https://a", "vendor-a", true)
+	b := backupEp("https://b", "vendor-b")
+	h.obs["https://a"] = stuckAt(1000, stallN)
+	h.obs["https://b"] = stuckAt(1100, 0)
+	require.Equal(t, headStallResult{added: 1}, h.step(t, stallNow, a, b))
+
+	h.noTip = true
+	c := ep("https://c", "vendor-c", true)
+	h.obs["https://c"] = stuckAt(900, stallN)
+	require.Equal(t, headStallResult{}, h.step(t, stallNow.Add(5*time.Second), a, b, c))
+	require.True(t, stalled(t, a), "a missing tip releases nothing")
+	require.False(t, stalled(t, c))
+
+	h.obs["https://a"] = stuckAt(1001, 1)
+	require.Equal(t, headStallResult{removed: 1}, h.step(t, stallNow.Add(10*time.Second), a, b, c))
+	require.False(t, stalled(t, a))
+}
+
+// The step that adds reads the fresh tip only. The step that only removes (idle or waking) reads the
+// last accepted tip even when it is no longer fresh: idle heartbeats can be further apart than the
+// freshness window, and without a tip a url that moved once and froze again behind it would come back.
+func TestHeadStallChainTip_FreshWhileAdding_LastAcceptedWhilePaused(t *testing.T) {
+	cs := chainstate.New("ETH1", chainstate.DefaultConfig(12*time.Second))
+	rpcss := &RPCSmartRouterServer{chainState: cs}
+	require.Zero(t, rpcss.headStallChainTip(false), "no tip yet")
+	require.Zero(t, rpcss.headStallChainTip(true), "no tip yet")
+
+	cs.SetLatestBlock(1100)
+	require.Equal(t, int64(1100), rpcss.headStallChainTip(false))
+	require.Equal(t, int64(1100), rpcss.headStallChainTip(true))
+
+	// An hour with nothing confirming it: far past the 120 s freshness window.
+	cs.SetDebugClockOffset(time.Hour)
+	require.Zero(t, rpcss.headStallChainTip(false), "a tip that is not fresh marks nothing")
+	require.Equal(t, int64(1100), rpcss.headStallChainTip(true), "the idle step still knows where the chain was")
+
+	require.Zero(t, (&RPCSmartRouterServer{}).headStallChainTip(true), "no ChainState wired")
 }
