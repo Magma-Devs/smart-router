@@ -1,9 +1,6 @@
 package rpcInterfaceMessages
 
-import (
-	"encoding/json"
-	"regexp"
-)
+import "encoding/json"
 
 // CheckNEARResponseError is CheckResponseError on a chain of the NEAR family (MAG-4253). nearcore
 // names its error in error.cause.name and writes only the error's kind in error.message: "Server
@@ -17,40 +14,37 @@ import (
 // synced yet was never blamed for it. The NEAR rows match the name, so the text is the message with
 // the name after it: "Server error: UNKNOWN_BLOCK". nearcore sends the same body under HTTP 200,
 // and under 422 for a height below its head; both reach this checker.
-//
-// Only a name in nearcore's form (upper case letters, digits and underscores) is added. A
-// provider's free text in that field never reaches the text rows: a rate-limit row, for one,
-// would hold every provider off.
-func (jm JsonrpcMessage) CheckNEARResponseError(data []byte, httpStatusCode int) (hasError bool, errorMessage string) {
-	hasError, errorMessage = jm.CheckResponseError(data, httpStatusCode)
-	if !hasError {
-		return false, errorMessage
-	}
-	if name := nearErrorCauseName(data); name != "" {
-		errorMessage += ": " + name
-	}
-	return true, errorMessage
+func (jm JsonrpcMessage) CheckNEARResponseError(data []byte, _ int) (bool, string) {
+	scan, err := scanJsonrpcEnvelope(data)
+	return classifyNEAREnvelope(scan, err, data, "JSON-RPC")
 }
 
-// nearErrorName is the form of nearcore's error names (UNKNOWN_BLOCK, NOT_SYNCED_YET).
-var nearErrorName = regexp.MustCompile(`^[A-Z][A-Z0-9_]*$`)
+func checkNEARBatchResponseError(data []byte, _ int) (bool, string) {
+	return checkResponseErrorForBatch(data, func(scan jsonrpcScanResult, err error, element []byte) (bool, string) {
+		return classifyNEAREnvelope(scan, err, element, "JSON-RPC batch element")
+	})
+}
 
-// nearErrorCauseName is the reply's error.cause.name when it is one of nearcore's names, "" when the
-// reply has none: not a single JSON object, no error or cause object, or a name that is not a
-// string in that form.
-func nearErrorCauseName(data []byte) string {
-	var reply struct {
-		Error struct {
-			Cause struct {
-				Name string `json:"name"`
-			} `json:"cause"`
-		} `json:"error"`
+func classifyNEAREnvelope(scan jsonrpcScanResult, scanErr error, data []byte, kind string) (bool, string) {
+	found, message, _ := classifyJsonrpcEnvelope(scan, scanErr, data, kind)
+	if !found || scanErr != nil || !scan.hasError {
+		return found, message
 	}
-	if err := json.Unmarshal(data, &reply); err != nil {
-		return ""
+	var rpcError struct {
+		Message string `json:"message"`
+		Cause   struct {
+			Name string `json:"name"`
+		} `json:"cause"`
 	}
-	if name := reply.Error.Cause.Name; nearErrorName.MatchString(name) {
-		return name
+	if err := json.Unmarshal(scan.errorBytes, &rpcError); err != nil || rpcError.Message == "" {
+		return true, message
 	}
-	return ""
+
+	// Only these exact cause names have NEAR rows. Other identifiers can match unrelated
+	// text rules, including the HTTP/2 rate-limit signal ENHANCE_YOUR_CALM.
+	switch rpcError.Cause.Name {
+	case "UNKNOWN_BLOCK", "UNKNOWN_CHUNK", "INVALID_SHARD_ID", "NOT_SYNCED_YET":
+		return true, message + ": " + rpcError.Cause.Name
+	}
+	return true, message
 }

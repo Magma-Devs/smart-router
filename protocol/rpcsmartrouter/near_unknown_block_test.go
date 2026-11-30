@@ -99,17 +99,21 @@ func TestNEARUnknownBlockIsNotTheEndpointsFault(t *testing.T) {
 	registerNEARFamilies(t)
 	for _, chainID := range []string{"NEAR", "NEART"} {
 		for _, status := range []int{http.StatusOK, http.StatusUnprocessableEntity} {
-			for _, request := range []struct{ method, body string }{{"block", nearBlockAt}, {"EXPERIMENTAL_changes_in_block", nearChangesInBlock}} {
+			for _, request := range []struct{ method, body, reply string }{
+				{"block", nearBlockAt, nearUnknownBlock},
+				{"EXPERIMENTAL_changes_in_block", nearChangesInBlock, nearUnknownBlock},
+				{"batched block", "[" + nearBlockAt + "]", "[" + nearUnknownBlock + "]"},
+			} {
 				t.Run(fmt.Sprintf("%s/%d/%s", chainID, status, request.method), func(t *testing.T) {
 					benchAfter(t, 1) // one strike would disable the endpoint
 					spy := newScoringSpy(chainID)
-					server, hits, endpoint := nearRouter(t, chainID, spy, upstreamReply{status, nearUnknownBlock})
+					server, hits, endpoint := nearRouter(t, chainID, spy, upstreamReply{status, request.reply})
 
 					result, _, _ := sendThroughRouter(t, server, chainID, request.body)
 
 					require.Positive(t, hits.Load())
 					require.NotNil(t, result)
-					require.Equal(t, nearUnknownBlock, string(result.GetReply().GetData()), "the client gets the node's body unchanged")
+					require.Equal(t, request.reply, string(result.GetReply().GetData()), "the client gets the node's body unchanged")
 					require.True(t, result.IsDataScope, "read as CHAIN_NEAR_UNKNOWN_BLOCK: the node does not hold the block")
 					require.False(t, result.IsNodeAtFault)
 					requireNoProviderBlamed(t, spy, []*routersession.Endpoint{endpoint})
@@ -124,15 +128,22 @@ func TestNEARUnknownBlockIsNotTheEndpointsFault(t *testing.T) {
 func TestNEARNotSyncedYetIsTheEndpointsFault(t *testing.T) {
 	rand.InitRandomSeed()
 	registerNEARFamilies(t)
-	benchAfter(t, 1)
-	spy := newScoringSpy("NEART")
-	server, hits, endpoint := nearRouter(t, "NEART", spy, upstreamReply{http.StatusOK, nearNotSyncedYet})
+	for _, tc := range []struct{ name, request, reply string }{
+		{"single", nearBlockAt, nearNotSyncedYet},
+		{"batch", "[" + nearBlockAt + "]", "[" + nearNotSyncedYet + "]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			benchAfter(t, 1)
+			spy := newScoringSpy("NEART")
+			server, hits, endpoint := nearRouter(t, "NEART", spy, upstreamReply{http.StatusOK, tc.reply})
 
-	result, _, _ := sendThroughRouter(t, server, "NEART", nearBlockAt)
+			result, _, _ := sendThroughRouter(t, server, "NEART", tc.request)
 
-	require.Positive(t, hits.Load())
-	require.NotNil(t, result)
-	require.True(t, result.IsNodeAtFault)
-	require.Equal(t, uint64(1), endpoint.ConnectionRefusals)
-	require.False(t, endpoint.IsEnabled())
+			require.Positive(t, hits.Load())
+			require.NotNil(t, result)
+			require.True(t, result.IsNodeAtFault)
+			require.Equal(t, uint64(1), endpoint.ConnectionRefusals)
+			require.False(t, endpoint.IsEnabled())
+		})
+	}
 }

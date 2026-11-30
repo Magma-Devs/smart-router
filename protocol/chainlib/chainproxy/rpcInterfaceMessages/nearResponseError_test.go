@@ -1,6 +1,7 @@
 package rpcInterfaceMessages
 
 import (
+	"fmt"
 	"net/http"
 	"testing"
 
@@ -31,30 +32,27 @@ func TestNEARCheckerNamesTheError(t *testing.T) {
 		reply    string
 		status   int
 		wantText string
-		wantRow  *common.RouterError // the verdict the NEAR rows give the text; nil when no NEAR row names it
+		wantRow  *common.RouterError
 	}{
 		{"UNKNOWN_BLOCK under 200", nearUnknownBlockReply, http.StatusOK, "Server error: UNKNOWN_BLOCK", common.RouterErrorChainNEARUnknownBlock},
 		{"UNKNOWN_BLOCK under 422", nearUnknownBlockReply, http.StatusUnprocessableEntity, "Server error: UNKNOWN_BLOCK", common.RouterErrorChainNEARUnknownBlock},
 		{"UNKNOWN_CHUNK", nearUnknownChunkReply, http.StatusOK, "Server error: UNKNOWN_CHUNK", common.RouterErrorChainNEARUnknownChunk},
 		{"INVALID_SHARD_ID", nearInvalidShardReply, http.StatusOK, "Server error: INVALID_SHARD_ID", common.RouterErrorChainNEARInvalidShardID},
 		{"NOT_SYNCED_YET, a unit variant with no info", nearNotSyncedYetReply, http.StatusOK, "Server error: NOT_SYNCED_YET", common.RouterErrorChainNEARNotSyncedYet},
-		{"INTERNAL_ERROR", nearInternalErrorReply, http.StatusInternalServerError, "Server error: INTERNAL_ERROR", nil},
-		{"PARSE_ERROR, a request validation error", nearParseErrorReply, http.StatusBadRequest, "Parse error: PARSE_ERROR", nil},
+		{"INTERNAL_ERROR", nearInternalErrorReply, http.StatusInternalServerError, "Server error", common.RouterErrorUnknown},
+		{"PARSE_ERROR, a request validation error", nearParseErrorReply, http.StatusBadRequest, "Parse error", common.RouterErrorUserParseError},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			hasError, text := checker([]byte(tc.reply), tc.status)
+			body := []byte(tc.reply)
+			hasError, text := checker(body, tc.status)
 			require.True(t, hasError)
 			require.Equal(t, tc.wantText, text)
-			if tc.wantRow != nil {
-				require.Equal(t, tc.wantRow, common.ClassifyError(nil, common.ChainFamilyNEAR, common.TransportJsonRPC, -32000, text))
-			}
+			require.Equal(t, tc.wantRow, common.ClassifyError(nil, common.ChainFamilyNEAR, common.TransportJsonRPC, common.ExtractJSONRPCErrorCode(body), text))
 		})
 	}
 }
 
-// A reply without a name in nearcore's form keeps the envelope's verdict and text unchanged: older
-// nodes, a cause that is not an object, a name that is not a string, and a provider's free text,
-// which must never reach the text rows (a rate-limit row would hold every provider off).
+// A malformed envelope or one without a recognized cause keeps the generic checker's verdict.
 func TestNEARCheckerKeepsTheEnvelopeWithoutAName(t *testing.T) {
 	checker := JsonrpcResponseErrorChecker(common.ChainFamilyNEAR, &JsonrpcMessage{})
 	envelope := (&JsonrpcMessage{}).CheckResponseError
@@ -68,6 +66,8 @@ func TestNEARCheckerKeepsTheEnvelopeWithoutAName(t *testing.T) {
 		{"name is empty", `{"jsonrpc":"2.0","error":{"name":"HANDLER_ERROR","cause":{"name":""},"code":-32000,"message":"Server error"},"id":"1"}`},
 		{"name is free text", `{"jsonrpc":"2.0","error":{"name":"HANDLER_ERROR","cause":{"name":"rate limit exceeded"},"code":-32000,"message":"Server error"},"id":"1"}`},
 		{"name in lower case", `{"jsonrpc":"2.0","error":{"name":"HANDLER_ERROR","cause":{"name":"unknown_block"},"code":-32000,"message":"Server error"},"id":"1"}`},
+		{"malformed message with a known cause", `{"jsonrpc":"2.0","error":{"message":{},"cause":{"name":"NOT_SYNCED_YET"}},"id":1}`},
+		{"missing error field", `{"jsonrpc":"2.0","Error":{"message":"Server error","cause":{"name":"UNKNOWN_BLOCK"}},"id":1}`},
 		{"not JSON", `<html>502 Bad Gateway</html>`},
 		{"an error that is not an object", `{"jsonrpc":"2.0","error":"UNKNOWN_BLOCK","id":"1"}`},
 		{"a batch", `[` + nearUnknownBlockReply + `]`},
@@ -89,4 +89,37 @@ func TestOnlyNEARReadsTheCauseName(t *testing.T) {
 		require.True(t, hasError, family)
 		require.Equal(t, "Server error", text, family)
 	}
+}
+
+func TestNEARUnrecognizedCauseKeepsTheEnvelopeClassification(t *testing.T) {
+	checker := JsonrpcResponseErrorChecker(common.ChainFamilyNEAR, &JsonrpcMessage{})
+	for _, cause := range []string{"ENHANCE_YOUR_CALM", "UNKNOWN_BLOCK_VERSION"} {
+		t.Run(cause, func(t *testing.T) {
+			reply := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"Server error","cause":{"name":%q}}}`, cause)
+			found, message := checker([]byte(reply), http.StatusOK)
+			require.True(t, found)
+			require.Equal(t, common.RouterErrorUnknown, common.ClassifyError(nil, common.ChainFamilyNEAR, common.TransportJsonRPC, -32000, message))
+		})
+	}
+}
+
+func TestNEARBatchCombinesElementVerdicts(t *testing.T) {
+	original := BatchNodeErrorOnAny
+	t.Cleanup(func() { BatchNodeErrorOnAny = original })
+	check := JsonrpcBatchResponseErrorChecker(common.ChainFamilyNEAR)
+	mixed := []byte(`[{"jsonrpc":"2.0","id":2,"result":null},` + nearUnknownBlockReply + "]")
+	BatchNodeErrorOnAny = false
+	found, message := check(mixed, http.StatusOK)
+	require.False(t, found)
+	require.Empty(t, message)
+
+	BatchNodeErrorOnAny = true
+	found, message = check(mixed, http.StatusOK)
+	require.True(t, found)
+	require.Equal(t, "Server error: UNKNOWN_BLOCK", message)
+
+	checkOtherFamily := JsonrpcBatchResponseErrorChecker(common.ChainFamilyEVM)
+	found, message = checkOtherFamily(mixed, http.StatusOK)
+	require.True(t, found)
+	require.Equal(t, "Server error", message)
 }
