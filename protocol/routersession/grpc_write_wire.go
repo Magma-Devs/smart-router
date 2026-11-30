@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
 	"fmt"
@@ -18,7 +17,6 @@ import (
 	"time"
 
 	"github.com/magma-Devs/smart-router/protocol/common"
-	"golang.org/x/net/http2"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
@@ -43,12 +41,15 @@ func (g *GRPCDirectRPCConnection) invokeTransaction(ctx context.Context, method 
 	if err != nil {
 		return nil, common.NewGRPCCallUndeliveredError(err, g.nodeUrl.Url)
 	}
-	secure := target.Scheme == "grpcs" || g.nodeUrl.AuthConfig.GetUseTls()
+	if target.Hostname() == "" {
+		return nil, common.NewGRPCCallUndeliveredError(fmt.Errorf("gRPC transaction target has no host"), g.nodeUrl.Url)
+	}
+	secure := strings.EqualFold(target.Scheme, "grpcs") || g.nodeUrl.AuthConfig.GetUseTls()
 	target.Scheme = "http"
 	if secure {
 		target.Scheme = "https"
 	}
-	// Match the grpc-go dialer's host-only target; credentials come from auth-config.
+	// Use the configured authority and the RPC path; auth-config supplies credentials.
 	target.User = nil
 	target.RawQuery = ""
 	target.Fragment = ""
@@ -62,26 +63,18 @@ func (g *GRPCDirectRPCConnection) invokeTransaction(ctx context.Context, method 
 		}
 		addr = net.JoinHostPort(target.Hostname(), port)
 	}
-	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
-	if err != nil {
-		return nil, common.NewGRPCCallUndeliveredError(err, g.nodeUrl.Url)
+	protocols := new(http.Protocols)
+	protocols.SetHTTP2(true)
+	protocols.SetUnencryptedHTTP2(true)
+	transport := &http.Transport{
+		Protocols:          protocols,
+		Proxy:              http.ProxyFromEnvironment,
+		TLSClientConfig:    g.nodeUrl.AuthConfig.TLSConfig(),
+		DisableCompression: true,
 	}
-	baseConn := conn
-	defer baseConn.Close()
-	stop := context.AfterFunc(ctx, func() { _ = baseConn.Close() })
-	defer stop()
-	if secure {
-		config := g.nodeUrl.AuthConfig.TLSConfig()
-		config.ServerName = target.Hostname()
-		config.NextProtos = []string{"h2"}
-		tlsConn := tls.Client(conn, config)
-		if err = tlsConn.HandshakeContext(ctx); err != nil {
-			return nil, common.NewGRPCCallUndeliveredError(err, g.nodeUrl.Url)
-		}
-		conn = tlsConn
-	}
-	transport := &http2.Transport{}
-	client, err := transport.NewClientConn(conn)
+	// Go 1.26's ClientConn sends exactly once, while the standard transport owns
+	// dialing, proxy CONNECT and TLS/mTLS negotiation. It is never pooled/replayed.
+	client, err := transport.NewClientConn(ctx, target.Scheme, addr)
 	if err != nil {
 		return nil, common.NewGRPCCallUndeliveredError(err, g.nodeUrl.Url)
 	}
@@ -92,7 +85,6 @@ func (g *GRPCDirectRPCConnection) invokeTransaction(ctx context.Context, method 
 	}
 	binary.BigEndian.PutUint32(frame[1:], uint32(len(body)))
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, target.String(), io.MultiReader(bytes.NewReader(frame[:]), bytes.NewReader(body)))
-
 	if err != nil {
 		return nil, common.NewGRPCCallUndeliveredError(err, g.nodeUrl.Url)
 	}

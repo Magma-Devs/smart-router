@@ -2,11 +2,12 @@ package routersession
 
 import (
 	"context"
+	"testing"
+
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"testing"
 )
 
 func TestGRPCWriteReceiveLimitProvenance(t *testing.T) {

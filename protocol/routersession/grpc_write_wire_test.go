@@ -150,7 +150,7 @@ func TestTransactionWireReplyProvenance(t *testing.T) {
 					w.Header().Set("Grpc-Encoding", tc.encoding)
 				}
 				w.WriteHeader(http.StatusOK)
-				w.(http.Flusher).Flush()
+				require.NoError(t, http.NewResponseController(w).Flush())
 				_, _ = w.Write(tc.body)
 				w.Header().Set("Grpc-Status", tc.status)
 				if tc.duplicateStatus {
@@ -199,7 +199,7 @@ func TestTransactionWireCancellationAndResetAreNotRetried(t *testing.T) {
 				}
 				w.Header().Set("Content-Type", "application/grpc+proto")
 				w.WriteHeader(200)
-				w.(http.Flusher).Flush()
+				require.NoError(t, http.NewResponseController(w).Flush())
 				<-r.Context().Done()
 			}, serverTLS)
 			connection := &GRPCDirectRPCConnection{nodeUrl: common.NodeUrl{Url: "grpcs" + strings.TrimPrefix(server.URL, "https"), AuthConfig: common.AuthConfig{CaCert: ca}}}

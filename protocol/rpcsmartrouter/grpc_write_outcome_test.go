@@ -2,6 +2,9 @@ package rpcsmartrouter
 
 import (
 	"errors"
+	"strings"
+	"testing"
+
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/common"
@@ -10,8 +13,6 @@ import (
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/stretchr/testify/require"
-	"strings"
-	"testing"
 )
 
 func TestGRPCWriteReplyOutcome(t *testing.T) {
