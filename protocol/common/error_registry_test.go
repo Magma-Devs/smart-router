@@ -1396,6 +1396,15 @@ func TestClassifyError_NoShadowedMatchers(t *testing.T) {
 			checkMappingsForShadows(t, mappings)
 		})
 	}
+
+	// Tier 2b: chain rows keyed by interface, partitioned by family and transport (MAG-5253)
+	for family, transports := range chainInterfaceErrorMappings {
+		for transport, mappings := range transports {
+			t.Run(family.String()+"/"+transport.String(), func(t *testing.T) {
+				checkMappingsForShadows(t, mappings)
+			})
+		}
+	}
 }
 
 func checkMappingsForShadows(t *testing.T, mappings []errorMapping) {
@@ -1447,6 +1456,27 @@ func checkShadow(t *testing.T, i, j int, a, b errorMapping) {
 	if aIsCode && bIsCode && aCode.code == bCode.code {
 		t.Errorf("matcher[%d] CodeEquals(%d)→%s shadows matcher[%d] CodeEquals(%d)→%s",
 			i, aCode.code, a.RouterError.Name, j, bCode.code, b.RouterError.Name)
+	}
+
+	// CodeAndMessage shadowing: b reads one code and a substring. An earlier row matches every error
+	// b does when it reads that code with a substring b's contains, reads that code alone, or reads
+	// a substring b's contains at any code.
+	bCodeMsg, bIsCodeMsg := b.Matcher.(codeAndMessageMatcher)
+	if !bIsCodeMsg {
+		return
+	}
+	shadows := false
+	switch aMatcher := a.Matcher.(type) {
+	case codeAndMessageMatcher:
+		shadows = aMatcher.code == bCodeMsg.code && strings.Contains(bCodeMsg.substring, aMatcher.substring)
+	case codeEqualsMatcher:
+		shadows = aMatcher.code == bCodeMsg.code
+	case messageContainsMatcher:
+		shadows = strings.Contains(bCodeMsg.substring, aMatcher.substring)
+	}
+	if shadows {
+		t.Errorf("matcher[%d] %+v→%s shadows matcher[%d] CodeAndMessage(%d, %q)→%s, which would never match",
+			i, a.Matcher, a.RouterError.Name, j, bCodeMsg.code, bCodeMsg.substring, b.RouterError.Name)
 	}
 }
 

@@ -23,7 +23,8 @@ var stepOneFamilies = []ChainFamily{
 
 // verdictUse is where the router's own code names a registered verdict.
 type verdictUse struct {
-	// tables are the families whose chainErrorMappings entry names the verdict.
+	// tables are the families whose own table names the verdict: their chainErrorMappings entry, or
+	// their chainInterfaceErrorMappings entry with the row lists it names (MAG-5253).
 	tables map[ChainFamily]bool
 	// outside are the other places that name it: transport rows, the XRP rows that stay in code, the
 	// Cosmos refusal rows, any other package's logic. Its registration is not one.
@@ -69,16 +70,19 @@ func verdictUses(t *testing.T) map[string]*verdictUse {
 	// The registered verdicts: RouterErrorX = registerError(&RouterError{Name: "X", ...}).
 	varToName := map[string]string{}
 	definitions := map[token.Pos]bool{}
-	// The family tables: each chainErrorMappings entry's source range.
+	// The family tables: each chainErrorMappings and chainInterfaceErrorMappings entry's source range,
+	// and the source range of each row list a chainInterfaceErrorMappings entry names.
 	type tableRange struct {
 		family     ChainFamily
 		start, end token.Pos
 	}
 	var tables []tableRange
-	familyByConst := map[string]ChainFamily{}
+	familyByConst := map[string]ChainFamily{"ChainFamilyUnknown": ChainFamilyUnknown}
 	for _, family := range ChainFamilies() {
 		familyByConst["ChainFamily"+family.String()] = family
 	}
+	rowListFamilies := map[string][]ChainFamily{} // a row list's name -> the families whose REST chain rows it is
+	rowListRanges := map[string][2]token.Pos{}
 	for _, file := range files {
 		for _, decl := range file.Decls {
 			gen, ok := decl.(*ast.GenDecl)
@@ -96,19 +100,31 @@ func verdictUses(t *testing.T) map[string]*verdictUse {
 						varToName[name.Name] = verdict
 						definitions[name.Pos()] = true
 					}
-					if name.Name != "chainErrorMappings" || file.Name.Name != "common" {
+					if file.Name.Name != "common" {
+						continue
+					}
+					rowListRanges[name.Name] = [2]token.Pos{valueSpec.Values[i].Pos(), valueSpec.Values[i].End()}
+					if name.Name != "chainErrorMappings" && name.Name != "chainInterfaceErrorMappings" {
 						continue
 					}
 					literal, ok := valueSpec.Values[i].(*ast.CompositeLit)
-					require.True(t, ok, "chainErrorMappings is a map literal")
+					require.True(t, ok, "%s is a map literal", name.Name)
 					for _, element := range literal.Elts {
 						entry, ok := element.(*ast.KeyValueExpr)
-						require.True(t, ok, "a chainErrorMappings entry is key: value")
+						require.True(t, ok, "a %s entry is key: value", name.Name)
 						key, ok := entry.Key.(*ast.Ident)
-						require.True(t, ok, "a chainErrorMappings key is a family constant")
+						require.True(t, ok, "a %s key is a family constant", name.Name)
 						family, ok := familyByConst[key.Name]
 						require.True(t, ok, "%s is a registered family", key.Name)
 						tables = append(tables, tableRange{family: family, start: entry.Value.Pos(), end: entry.Value.End()})
+						if name.Name == "chainInterfaceErrorMappings" {
+							ast.Inspect(entry.Value, func(node ast.Node) bool {
+								if ident, ok := node.(*ast.Ident); ok {
+									rowListFamilies[ident.Name] = append(rowListFamilies[ident.Name], family)
+								}
+								return true
+							})
+						}
 					}
 				}
 			}
@@ -116,6 +132,16 @@ func verdictUses(t *testing.T) map[string]*verdictUse {
 	}
 	require.NotEmpty(t, varToName, "no registered verdict found: the registration's shape changed")
 	require.NotEmpty(t, tables, "chainErrorMappings not found")
+	// A row list a REST chain table names is part of each such family's table.
+	for list, families := range rowListFamilies {
+		span, declared := rowListRanges[list]
+		if !declared {
+			continue // a constant, a type or a function, not a row list of this package
+		}
+		for _, family := range families {
+			tables = append(tables, tableRange{family: family, start: span[0], end: span[1]})
+		}
+	}
 
 	uses := map[string]*verdictUse{}
 	for _, verdict := range varToName {
@@ -251,6 +277,7 @@ func TestFamilyOnlyVerdictsDeclareTheirClass(t *testing.T) {
 	require.True(t, own, "only Starknet's table names CHAIN_STARKNET_BLOCK_NOT_FOUND")
 	require.NotEmpty(t, uses[RouterErrorChainBlockNotFound.Name].outside, "router code names CHAIN_BLOCK_NOT_FOUND outside the tables")
 	require.NotEmpty(t, uses[RouterErrorChainInvalidSequence.Name].outside, "the Cosmos refusal rows, transport rows too, name CHAIN_INVALID_SEQUENCE")
+	require.True(t, uses[RouterErrorChainTxNotFound.Name].tables[ChainFamilyMultiversX], "MultiversX's REST chain rows name CHAIN_TX_NOT_FOUND")
 }
 
 // Each family has its own token, and no registered verdict is named with a family's name where

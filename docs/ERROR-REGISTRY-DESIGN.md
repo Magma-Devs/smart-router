@@ -214,13 +214,22 @@ Router error codes are **internal only** — they live within the router protoco
 
 ## 3. Design: Tiered Error Classification System
 
-Errors are classified using a two-level lookup with chain-family awareness.
+Errors are classified in three tiers, by the chain's family and the reply's transport:
+
+1. the family's own rows (`chainErrorMappings`, Tier 2), which read every transport;
+2. on REST only, the rows of the node software behind the family's REST interface
+   (`chainInterfaceErrorMappings`, Tier 2b, §9.1). A chain with no family gets every node
+   software's REST rows;
+3. the transport's generic rows (`genericErrorMappings`, Tier 1), of which a row in one node
+   software's words reads only the chains that run it (scoped generic rows, below).
+
+The first row that matches decides; a reply no row matches is `UNKNOWN_ERROR`.
 
 ### Chain Families
 
 A chain's family comes from its spec's imports. `protocol/common/error_registry.go` names the family of each spec that imports nothing (`rootChainFamilies`); when the router loads its spec catalog (`statetracker.RegisterForSpecUpdatesOrSetStaticSpecsWithToken`), `RegisterChainFamilies` gives every other spec the family of its first import that has one, through the imports' own imports. HOD1 imports ETH1 and is `EVM`; PEP imports DOGE, which imports BTC, and is `Bitcoin`; CANTO imports ETH1 before the Cosmos SDK specs and is `EVM`, EVMOS imports COSMOSSDK50 first and is `CosmosSDK`. A spec added to lava-specs is classified with its parent's rows without a router release, and a spec with imports is never listed by hand, so its family cannot disagree with them (MAG-5246).
 
-`GetChainFamilyOrDefault` returns `ChainFamilyUnknown` (a dedicated sentinel, NOT `EVM`) when a chain has no family — Tier-2 lookups against the sentinel intentionally miss so classification falls through to transport-scoped Tier-1 matchers rather than silently inheriting another family's semantics.
+`GetChainFamilyOrDefault` returns `ChainFamilyUnknown` (a dedicated sentinel, NOT `EVM`) when a chain has no family — Tier-2 lookups against the sentinel intentionally miss so classification falls through to transport-scoped Tier-1 matchers rather than silently inheriting another family's semantics. The REST chain rows (Tier 2b) are the exception: a chain with no family keeps every node software's, as every chain had them before MAG-5253 (§9.1), and the router warns at startup that the chain has no family.
 
 `common.IsSolanaFamily` and chainlib's `isUTXOFamily` (the JSON-RPC 1.0 reply fixup) read the same families, so there is a single source of truth. `TestEveryLavaSpecHasAChainFamily` reads lava-specs main in the `lava-specs chain families` check (on every PR, on main and nightly) and fails when a spec gets no family, when a spec with imports is listed in `rootChainFamilies`, or when a chain is `Bitcoin` without importing BTC. That check is not required, so a spec merged in lava-specs never blocks a smart-router merge; the required unit-tests skip the test.
 
@@ -241,9 +250,9 @@ A chain's family comes from its spec's imports. `protocol/common/error_registry.
 | `Cardano` | CARDANO |
 | `Tezos` | TEZOS |
 | `Substrate` | POLKADOT, POLKADOTASSETHUB, KUSAMA, KUSAMAASSETHUB, POLYMESH, ACA, AVT, BITTENSOR, BSX, ENJ, ENJIN, HYDRATION, LIT, TRAC, XRT |
-| One chain each | ALEO, ALGORAND, ARWEAVE, AVALANCHEP, CANTON, CASPER, CONCORDIUM, DCR, FUELNETWORK, ICP, ION, IOTA, KASPA, MINA, MONERO, MORALIS, MULTIVERSX, QUAI, SC, SQDSUBGRAPH, STACKS, VECHAIN — no rows yet |
+| One chain each | ALEO, ALGORAND, ARWEAVE, AVALANCHEP, CANTON, CASPER, CONCORDIUM, DCR, FUELNETWORK, ICP, ION, IOTA, KASPA, MINA, MONERO, MORALIS, MULTIVERSX, QUAI, SC, SQDSUBGRAPH, STACKS, VECHAIN — no rows yet, except MULTIVERSX's one REST row (§9.1) |
 | `PolygonZkEVM` | (no chain IDs currently map to this family — matchers live in Tier-1 EVM) |
-| `Unknown` | sentinel — Tier-2 lookups miss and fall through to Tier-1 |
+| `Unknown` | sentinel — Tier-2 lookups miss and fall through to Tier-1; on REST, every node software's REST rows (§9.1) come first |
 
 ### Classification Logic
 
@@ -258,6 +267,16 @@ func ClassifyError(connectionError *RouterError, chainFamily ChainFamily, transp
     // These override generic mappings where retryability differs
     if chainMappings, ok := ChainErrorMappings[chainFamily]; ok {
         for _, mapping := range chainMappings {
+            if mapping.Matcher.Matches(errorCode, errorMessage) {
+                return mapping.RouterError
+            }
+        }
+    }
+
+    // Step 1b: REST replies only. What the node software behind the family's REST interface
+    // writes in its error body (§9.1)
+    if transport == TransportREST {
+        for _, mapping := range ChainInterfaceErrorMappings[chainFamily][TransportREST] {
             if mapping.Matcher.Matches(errorCode, errorMessage) {
                 return mapping.RouterError
             }
@@ -464,7 +483,10 @@ var GenericErrorMappings = map[TransportType][]GenericMapping{
 
 ### Adding a New Chain
 1. **If its spec imports one that has a family (an EVM chain importing ETH1, say):** it takes that family when the router loads the catalog. Zero code changes. **If its spec imports nothing:** name its family in `rootChainFamilies`; the `lava-specs chain families` check fails until it has one.
-2. **If it has unique errors with different retryability:** Add entries to `ChainErrorMappings` and define new `RouterError` constants in the registry.
+2. **If it has unique errors with different retryability:** add rows, and new `RouterError` constants in the registry if no verdict fits. Where a row goes depends on whose words it reads:
+   - what the family's node software says on every interface: `chainErrorMappings` (Tier 2). `TestFamilyWideRowsLeaveAnotherNodeSoftwaresRESTReplies` fails if such a row reads another node software's REST replies on the family's chains;
+   - what one node software writes in a REST error body: `chainInterfaceErrorMappings` (Tier 2b, REST only), under each family whose chains' REST interface runs it;
+   - what one node software says over JSON-RPC or gRPC: the generic table of that transport, scoped with `onlyOn` or `onlyWhereEVMJSONRPC` (§3, scoped generic rows). The JSON-RPC table also reads Tendermint RPC replies, so write the row in its node software's own shape (anchored, or gated on the node's code): CANTO serves both.
 
 ---
 
@@ -749,15 +771,73 @@ reclassified anything whose body carried a specific message under a generic stat
 "method not allowed" or "route not found" lost its route-refusal verdict and was returned as the
 caller's bad request instead of going to another provider.
 
+**What one node software writes is a chain row.** The Substrate sidecar, the Cosmos gRPC-gateway,
+nodeos and MultiversX each word their errors their own way, so their rows are keyed by chain family
+and transport (`chainInterfaceErrorMappings`) and run after the family's own rows and before the
+generic table (MAG-5253). A refused transaction's message carries the node's log, which is free
+text, so the broadcast-refusal rows (§10) read it by its code before any chain row does:
+`chainInterfaceVerdict` runs them ahead of a family's list, as they open the generic REST table, and
+`ClassifyErrorIn` then reads that table from past them, so they run once.
+`TestRESTChainRowsLeaveARefusedBroadcastToItsCode` walks every row of every list and checks that a
+refusal carrying its text keeps the refusal's verdict.
+They classify the chains that run that software, on the REST transport; the same body from any other
+chain, including a chain of a family that owns other rows here, is read by the generic rows below,
+which means by its status: a Substrate chain's 400 "unknown block" is `USER_INVALID_REQUEST`, as
+an Aptos chain's is. The REST transport includes a GraphQL write,
+which `ApiInterfaceToTransport` classifies as REST; no chain with these rows serves GraphQL today.
+The family's own rows (`chainErrorMappings`) stay family-wide and read every interface, so
+`TestFamilyWideRowsLeaveAnotherNodeSoftwaresRESTReplies` checks that none of them reads the REST
+replies of another node software on that family's chains (HEDERA's mirror node, ETHBEACON's beacon
+node, EOS's nodeos, CANTO's gateway, XLM's Horizon, and Blockdaemon's Universal API, the REST interface
+lava-specs gives BTC, which the other `Bitcoin` specs import). It also checks that a reply from software
+the family has no REST rows for is read as the generic table reads it. `EVM` has no family-wide
+rows today, so for `EVM` that second half is what it checks: the gateway's and nodeos's rows against
+the mirror node's and the beacon node's replies. CANTO imports ETH1 before the Cosmos SDK specs and
+EOS imports ETH1, so both are `EVM` and the `EVM` REST rows are the gateway's and nodeos's.
+
+**The tier is REST's only.** `chainInterfaceVerdict` reads no other transport, and
+`TestChainInterfaceRowsAreRESTOnly` fails if the table keys one. A row there runs ahead of every
+generic row of its transport, the broadcast-refusal rows included. A broad
+`EVM` row keyed to JSON-RPC would read a CANTO Tendermint RPC broadcast refusal's log ("account …
+not found") as `CHAIN_TX_NOT_FOUND`, which is retried, where the refusal's code makes it
+`CHAIN_ACCOUNT_NOT_FOUND`, which is not. A row written for one node software's JSON-RPC or gRPC
+replies belongs in the generic table of that transport, scoped to the chains that run it (§3, scoped
+generic rows): `onlyOn` for its families, `onlyWhereEVMJSONRPC` for the EVM node software's words.
+There it keeps its place after that table's refusal and code rows. The JSON-RPC table also reads
+Tendermint RPC replies (`ApiInterfaceToTransport` folds `tendermintrpc` into JSON-RPC), so such a row
+reads those of its chains too, CANTO's for an `EVM` row: write it in its node software's own shape
+(anchored, or gated on the node's code) so no Tendermint reply matches it.
+
+**A chain with no family keeps every node software's REST rows.** Its node software is not known,
+so no row can be ruled out, and a root spec missing from `rootChainFamilies` or a custom static spec
+would otherwise lose the seven rows below without a word. Such a chain's REST replies are read as
+every chain's were before MAG-5253, except that the rows now run ahead of the generic table, as a
+family's do.
+
+**The key is the family and the transport.** The router has no attribute that names a chain's node
+software, so the family stands in for it. Within a family the chains with a REST interface run the
+same software on it, except `EVM`. Its REST rows also read the REST replies of the other EVM chains
+with a REST interface: ETHBEACON and HEDERA, with their testnets. The gateway's rows read EOS's, and
+nodeos's row reads CANTO's. No reply from those chains is known to carry these words. If one turns up,
+the fallback is to scope the `EVM` REST rows by chain id: nodeos's to EOS and EOST, the gateway's to
+CANTO. That costs a list a new chain must be added to.
+
+| chains | matched on | code | retried | at fault |
+| --- | --- | --- | --- | --- |
+| Substrate (sidecar) | the sentence "Specified block number is larger than the current largest block", at the start of the message | `CHAIN_BLOCK_NOT_FOUND` | yes | no (data-scope) |
+| Substrate (sidecar) | `500` + "unable to retrieve header and parent" | `CHAIN_BLOCK_NOT_FOUND` | yes | no (data-scope) |
+| CosmosSDK, EVM (CANTO's gateway) | the sentence "requested block height is bigger then the chain length", at the start of the message | `CHAIN_BLOCK_NOT_FOUND` | yes | no (data-scope) |
+| CosmosSDK, EVM (CANTO's gateway) | `500` + "is not available, lowest height" | `CHAIN_STATE_PRUNED` | yes | no (data-scope) |
+| CosmosSDK, EVM (CANTO's gateway) | `500` + "decoding bech32 failed" | `USER_INVALID_PARAMS` | no | no |
+| EVM (EOS's nodeos) | `400` + "unknown block" | `CHAIN_BLOCK_NOT_FOUND` | yes | no (data-scope) |
+| MultiversX | `500` + "transaction not found" | `CHAIN_TX_NOT_FOUND` | yes | no (data-scope) |
+
+The generic REST rows, for every chain:
+
 | matched on | code | retried | at fault |
 | --- | --- | --- | --- |
 | body: "endpoint/route/path not found" | `NODE_ENDPOINT_NOT_FOUND` | yes | no (node-capability) |
 | body: "method not allowed" | `NODE_METHOD_NOT_ALLOWED` | yes | no (node-capability) |
-| body: the sidecar's or the gateway's "block beyond head" sentence, at the start of the message; `400` + "unknown block" | `CHAIN_BLOCK_NOT_FOUND` | yes | no (data-scope) |
-| `500` + "is not available, lowest height" (Cosmos) | `CHAIN_STATE_PRUNED` | yes | no (data-scope) |
-| `500` + "decoding bech32 failed" (Cosmos) | `USER_INVALID_PARAMS` | no | no |
-| `500` + "unable to retrieve header and parent" (sidecar) | `CHAIN_BLOCK_NOT_FOUND` | yes | no (data-scope) |
-| `500` + "transaction not found" (MultiversX) | `CHAIN_TX_NOT_FOUND` | yes | no (data-scope) |
 | `400` `406` `411` `412` `414`–`417` `428` `431` | `USER_INVALID_REQUEST` | no | no |
 | `401` `402` `403` `407` `426` `451` | `NODE_ACCESS_DENIED` (2018) | yes | no (node-capability) |
 | `404` | `NODE_DATA_NOT_HELD` | yes | no (data-scope) |
@@ -782,8 +862,8 @@ Two rules hold the "at fault" column together:
   serve (`401`–`451`), and neither is evidence it cannot serve. Blaming it walks the refusal
   counter and disables the URL for *every* path, which is how a vendor gating one path behind a
   plan, or one wrong shared credential, could take an endpoint out.
-- **A 5xx the router cannot read as the caller's answer still is.** The four `500` rows above are
-  gated on bodies probed live on 2026-09-27, so an empty, HTML or unexplained 500 stays
+- **A 5xx the router cannot read as the caller's answer still is.** The four `500` chain rows above
+  are gated on bodies probed live on 2026-09-27, so an empty, HTML or unexplained 500 stays
   `NODE_INTERNAL_ERROR` and at fault. Four families answer a caller's mistake with a 500 (finding
   3 of the research doc), and excusing *every* 500 to cover them would have thrown away the signal
   for a genuinely broken node.
