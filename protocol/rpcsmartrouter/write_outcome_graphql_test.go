@@ -142,7 +142,8 @@ func TestGraphQLWrite_UnknownReplyCarriesTheDigest(t *testing.T) {
 // have run". A copy that ran is the answer, with Router-Write-Outcome: accepted. With none, a copy that
 // may have run leaves the outcome unknown, and the client gets the router's unknown reply instead of
 // an error that would make it sign again. Copies that were all refused keep the node's reply as is,
-// with Router-Write-Outcome: rejected. Every one of those replies carries the digest in Router-Tx-Hash.
+// with Router-Write-Outcome: rejected. Every one of those replies carries the digest in Router-Tx-Hash
+// when the request names a transaction the router can hash.
 func TestGraphQLWrite_SuiWriteRowsDecideTheOutcome(t *testing.T) {
 	rand.InitRandomSeed()
 	const (
@@ -169,7 +170,8 @@ func TestGraphQLWrite_SuiWriteRowsDecideTheOutcome(t *testing.T) {
 		statusA, statusB int    // 200 when 0
 		served           string // the reply the client gets as is; "" for the router's unknown reply
 		header           string
-		servedStatus     int // defaults to HTTP 200
+		servedStatus     int  // defaults to HTTP 200
+		noDigest         bool // the request names no transaction the router can hash
 	}{
 		{name: "W1 effects SUCCESS", a: ran, b: ran, served: ran, header: "accepted"},
 		{name: "W1 effects FAILURE: it ran and paid gas", a: ranFailed, b: ranFailed, served: ranFailed, header: "accepted"},
@@ -186,10 +188,10 @@ func TestGraphQLWrite_SuiWriteRowsDecideTheOutcome(t *testing.T) {
 			name: "typename aliased to effects is a resolved write", query: `mutation($tx: Base64!) { ` + suiSnapshotWrite + ` { effects: __typename } }`,
 			a: `{"data":{"executeTransaction":{"effects":"ExecutionResult"}}}`, b: networkNo, served: `{"data":{"executeTransaction":{"effects":"ExecutionResult"}}}`, header: "accepted",
 		},
-		{name: "typename only", query: `mutation { __typename }`, a: `{"data":{"__typename":"Mutation"}}`, b: `{"data":{"__typename":"Mutation"}}`, served: `{"data":{"__typename":"Mutation"}}`},
+		{name: "typename only", query: `mutation { __typename }`, a: `{"data":{"__typename":"Mutation"}}`, b: `{"data":{"__typename":"Mutation"}}`, served: `{"data":{"__typename":"Mutation"}}`, noDigest: true},
 		{
 			name: "skipped transaction", query: `mutation($tx: Base64!, $skip: Boolean! = true) { ` + suiSnapshotWrite + ` @skip(if: $skip) { effects { status } } }`,
-			a: `{"data":{}}`, b: `{"data":{}}`, served: `{"data":{}}`,
+			a: `{"data":{}}`, b: `{"data":{}}`, served: `{"data":{}}`, noDigest: true,
 		},
 		{name: "W11 effects null may have run", a: noEffects, b: noEffects, header: "unknown"},
 		{name: "W9 the network refused it: may have run", a: networkNo, b: networkNo, header: "unknown"},
@@ -205,7 +207,7 @@ func TestGraphQLWrite_SuiWriteRowsDecideTheOutcome(t *testing.T) {
 		{name: "W6 gateway refusal beside an ambiguous copy", a: refusedBcs, statusA: 504, b: networkNo, header: "unknown"},
 		{
 			name: "W7 input coercion refused before submission", query: `mutation { executeTransaction(transactionDataBcs: 123, signatures: []) { __typename } }`,
-			a: inputTypeRefusal, b: inputTypeRefusal, served: inputTypeRefusal, header: "rejected",
+			a: inputTypeRefusal, b: inputTypeRefusal, served: inputTypeRefusal, header: "rejected", noDigest: true,
 		},
 		{name: "W12 every copy stopped by the vendor's quota: the node's reply as is", a: vendorStop, b: vendorStop, served: vendorStop, header: "rejected"},
 	} {
@@ -222,7 +224,11 @@ func TestGraphQLWrite_SuiWriteRowsDecideTheOutcome(t *testing.T) {
 				return atomic.LoadInt64(&hits[0]) == 1 && atomic.LoadInt64(&hits[1]) == 1
 			}, time.Second, time.Millisecond, "one copy per provider")
 			require.Equal(t, c.header, writeOutcomeHeader(t, result))
-			require.Equal(t, suiSnapshotDigest, resultHeader(result, common.TX_HASH_HEADER_NAME), "Router-Tx-Hash beside every outcome")
+			if c.noDigest {
+				require.Empty(t, resultHeader(result, common.TX_HASH_HEADER_NAME), "no transaction to hash, so no Router-Tx-Hash")
+			} else {
+				require.Equal(t, suiSnapshotDigest, resultHeader(result, common.TX_HASH_HEADER_NAME), "Router-Tx-Hash beside every outcome")
+			}
 			if c.served == "" {
 				_, extensions := unknownWriteReply(t, result)
 				require.Equal(t, "unknown", extensions["write_outcome"])
