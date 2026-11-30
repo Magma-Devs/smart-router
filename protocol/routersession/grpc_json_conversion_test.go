@@ -2,16 +2,20 @@ package routersession
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/jhump/protoreflect/desc"
 	"github.com/jhump/protoreflect/dynamic"
+	"github.com/jhump/protoreflect/grpcreflect"
 	"github.com/stretchr/testify/require"
 
 	"github.com/magma-Devs/smart-router/protocol/common"
@@ -23,6 +27,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/encoding/prototext"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoregistry"
@@ -91,10 +96,11 @@ func TestGRPCParseInputMessage_ALookupTheNodeFailedIsNotTheCallersMistake(t *tes
 	g := &GRPCDirectRPCConnection{}
 	for _, code := range []codes.Code{codes.ResourceExhausted, codes.Unavailable, codes.Internal, codes.Unimplemented} {
 		t.Run(code.String(), func(t *testing.T) {
-			conn := startFailingReflectionServer(t, code)
+			conn, asked := startFailingReflectionServer(t, code)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			err := g.parseInputMessage(ctx, body, dynamic.NewMessage(anyHolder()), conn)
+			require.Positive(t, asked.Load(), "the node's reflection was asked for the type, and failed")
 			require.ErrorIs(t, err, ErrTypeLookupFailed)
 			require.NotErrorIs(t, err, ErrGRPCRequestNotValidJSON)
 			require.NotContains(t, err.Error(), "node-text", "the node's own text is not kept")
@@ -103,12 +109,14 @@ func TestGRPCParseInputMessage_ALookupTheNodeFailedIsNotTheCallersMistake(t *tes
 }
 
 // startFailingReflectionServer starts a node over bufconn whose reflection streams all fail with
-// code, with a message the error must not carry.
-func startFailingReflectionServer(t *testing.T, code codes.Code) *grpc.ClientConn {
+// code, with a message the error must not carry. asked counts the reflection streams opened on it.
+func startFailingReflectionServer(t *testing.T, code codes.Code) (conn *grpc.ClientConn, asked *atomic.Int32) {
 	t.Helper()
+	asked = &atomic.Int32{}
 	lis := bufconn.Listen(1 << 20)
 	srv := grpc.NewServer(grpc.StreamInterceptor(func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
 		if strings.Contains(info.FullMethod, "ServerReflectionInfo") {
+			asked.Add(1)
 			return status.Error(code, "node-text at 10.0.0.1:9090")
 		}
 		return handler(srv, ss)
@@ -122,7 +130,7 @@ func startFailingReflectionServer(t *testing.T, code codes.Code) *grpc.ClientCon
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
-	return conn
+	return conn, asked
 }
 
 // incompleteReflectionFiles are a payload type in a file that imports another, as a node describes
@@ -250,17 +258,11 @@ func TestGRPCParseInputMessage_TheFailureIsTheNodesOnlyWhenItsLookupCausedIt(t *
 		require.ErrorIs(t, err, ErrTypeLookupFailed)
 		require.NotErrorIs(t, err, ErrGRPCRequestNotValidJSON)
 	})
-	t.Run("a type name that carries the words of a missing import, answered NotFound", func(t *testing.T) {
-		// The caller names the type, and the NotFound text repeats it: words in the name that look
-		// like grpcreflect's cause line are still the node saying it does not describe the type.
-		crafted := []byte(`{"detail":{"@type":"type.googleapis.com/x caused by: File not found: y","a":1}}`)
-		err := convert(t, g, startSlowReflectionServer(t, 0).conn, crafted)
-		require.ErrorIs(t, err, ErrGRPCRequestNotValidJSON)
-		require.NotErrorIs(t, err, ErrTypeLookupFailed)
-	})
 	t.Run("a well-known type with a wrong value, while the node's reflection fails", func(t *testing.T) {
 		wrongValue := []byte(`{"detail":{"@type":"type.googleapis.com/google.protobuf.Duration","value":5}}`)
-		err := convert(t, g, startFailingReflectionServer(t, codes.ResourceExhausted), wrongValue)
+		conn, asked := startFailingReflectionServer(t, codes.ResourceExhausted)
+		err := convert(t, g, conn, wrongValue)
+		require.Positive(t, asked.Load(), "the node's reflection was asked for the type, and failed")
 		require.ErrorIs(t, err, ErrGRPCRequestNotValidJSON, "the parser read the type locally, so the value is the caller's")
 		require.NotErrorIs(t, err, ErrTypeLookupFailed)
 	})
@@ -278,7 +280,9 @@ func TestGRPCParseInputMessage_TheFailureIsTheNodesOnlyWhenItsLookupCausedIt(t *
 			DescriptorSetPath: protoset,
 		}}}
 		unknown := []byte(`{"detail":{"@type":"type.googleapis.com/routertest.anyholder.v1.Unknown","a":1}}`)
-		err = convert(t, hybrid, startFailingReflectionServer(t, codes.Unavailable), unknown)
+		conn, asked := startFailingReflectionServer(t, codes.Unavailable)
+		err = convert(t, hybrid, conn, unknown)
+		require.Positive(t, asked.Load(), "the node's reflection was asked for the type, and failed")
 		require.ErrorIs(t, err, ErrTypeLookupFailed)
 
 		// The node answering that it does not describe the type is still the caller's in hybrid mode:
@@ -287,6 +291,356 @@ func TestGRPCParseInputMessage_TheFailureIsTheNodesOnlyWhenItsLookupCausedIt(t *
 		require.ErrorIs(t, err, ErrGRPCRequestNotValidJSON)
 		require.NotErrorIs(t, err, ErrTypeLookupFailed)
 	})
+}
+
+// A failed lookup decides a conversion's failure only through the error the lookup itself returned,
+// or through the parser's own report that it could not resolve the looked-up type, compared whole:
+// alone, or after the prefix jsonpb gives the error of a message nested in a google.protobuf.Any
+// (MAG-5676). The same report within other text, or for another type, does not.
+func TestReflectionLookups_AFailedLookupIsBehindOnlyItsOwnErrorOrTheParsersWholeReport(t *testing.T) {
+	lookupErr := status.Error(codes.ResourceExhausted, "reflection is rate limited")
+	lookups := &reflectionLookups{failed: map[string]error{"routertest.anyholder.v1.Payload": lookupErr}}
+	report := `unknown message type "routertest.anyholder.v1.Payload"`
+	nested := func(text string) string {
+		return "can't unmarshal Any nested proto type.googleapis.com/google.protobuf.Any: " + text
+	}
+	for _, tc := range []struct {
+		name   string
+		err    error
+		behind bool
+	}{
+		{"the parser's report of the type", errors.New(report), true},
+		{"the report for a type in an Any", errors.New(nested(report)), true},
+		{"the report for a type in an Any in an Any", errors.New(nested(nested(report))), true},
+		{"the lookup's own error, wrapped", fmt.Errorf("conversion: %w", lookupErr), true},
+		{"the report after other text", errors.New("other text: " + report), false},
+		{"the report before other text", errors.New(report + " other text"), false},
+		{"the report after other text, in an Any", errors.New(nested("other text: " + report)), false},
+		{"the report of another type", errors.New(`unknown message type "routertest.anyholder.v1.Other"`), false},
+		{"the lookup's text, not its error", errors.New(lookupErr.Error()), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.behind {
+				require.Equal(t, lookupErr, lookups.failedLookupBehind(tc.err))
+			} else {
+				require.Nil(t, lookups.failedLookupBehind(tc.err))
+			}
+		})
+	}
+}
+
+// A type only the node could describe, in an Any inside an Any, whose lookup the node failed, is the
+// node's gap (MAG-5676), whether the method's request holds the Any in a field or is an Any itself.
+func TestGRPCParseInputMessage_ATypeInAnAnyInsideAnAnyTheNodeFailedToLookUpIsTheNodesGap(t *testing.T) {
+	inAnAny := `{"@type":"type.googleapis.com/google.protobuf.Any","value":{"@type":"type.googleapis.com/routertest.anyholder.v1.Unknown","a":1}}`
+	anyMessage, err := desc.LoadMessageDescriptorForMessage(&anypb.Any{})
+	require.NoError(t, err)
+	g := &GRPCDirectRPCConnection{}
+	for _, tc := range []struct {
+		name  string
+		input *desc.MessageDescriptor
+		body  string
+	}{
+		{"the request holds the Any in a field", anyHolder(), `{"detail":` + inAnAny + `}`},
+		{"the request is an Any", anyMessage, inAnAny},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, asked := startFailingReflectionServer(t, codes.ResourceExhausted)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			err := g.parseInputMessage(ctx, []byte(tc.body), dynamic.NewMessage(tc.input), conn)
+			require.Positive(t, asked.Load(), "the node's reflection was asked for the type, and failed")
+			require.ErrorIs(t, err, ErrTypeLookupFailed)
+			require.NotErrorIs(t, err, ErrGRPCRequestNotValidJSON)
+			require.NotContains(t, err.Error(), "node-text", "the node's own text is not kept")
+		})
+	}
+}
+
+// nestedPayloadFiles are a node's own definitions of two payload types: routertest.nested.v1.Inner,
+// and routertest.nested.v1.Outer, which holds Anys in a field, a repeated field and a map.
+var nestedPayloadFiles = sync.OnceValue(func() *protoregistry.Files {
+	files := new(protoregistry.Files)
+	if err := files.RegisterFile(anypb.File_google_protobuf_any_proto); err != nil {
+		panic(err)
+	}
+	for _, text := range []string{`
+name: "routertest/nested_inner.proto" package: "routertest.nested.v1" syntax: "proto3"
+message_type { name: "Inner" field { name: "a" number: 1 label: LABEL_OPTIONAL type: TYPE_INT32 json_name: "a" } }
+`, `
+name: "routertest/nested_outer.proto" package: "routertest.nested.v1" syntax: "proto3"
+dependency: "google/protobuf/any.proto"
+message_type {
+  name: "Outer"
+  field { name: "inner" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".google.protobuf.Any" json_name: "inner" }
+  field { name: "items" number: 2 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".google.protobuf.Any" json_name: "items" }
+  field { name: "by_key" number: 3 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".routertest.nested.v1.Outer.ByKeyEntry" json_name: "byKey" }
+  nested_type {
+    name: "ByKeyEntry"
+    field { name: "key" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "key" }
+    field { name: "value" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".google.protobuf.Any" json_name: "value" }
+    options { map_entry: true }
+  }
+}
+`} {
+		fdp := &descriptorpb.FileDescriptorProto{}
+		if err := prototext.Unmarshal([]byte(text), fdp); err != nil {
+			panic(err)
+		}
+		fd, err := protodesc.NewFile(fdp, files)
+		if err != nil {
+			panic(err)
+		}
+		if err := files.RegisterFile(fd); err != nil {
+			panic(err)
+		}
+	}
+	return files
+})
+
+// anyShapesHolder is a request message that holds Anys in a repeated field, a map and a message
+// field. Its file imports neither of nestedPayloadFiles, so their types come from the node.
+var anyShapesHolder = sync.OnceValue(func() *desc.MessageDescriptor {
+	fdp := &descriptorpb.FileDescriptorProto{}
+	if err := prototext.Unmarshal([]byte(`
+name: "routertest/any_shapes_holder.proto" package: "routertest.anyshapes.v1" syntax: "proto3"
+dependency: "google/protobuf/any.proto"
+message_type {
+  name: "Holder"
+  field { name: "items" number: 1 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".google.protobuf.Any" json_name: "items" }
+  field { name: "by_key" number: 2 label: LABEL_REPEATED type: TYPE_MESSAGE type_name: ".routertest.anyshapes.v1.Holder.ByKeyEntry" json_name: "byKey" }
+  field { name: "sub" number: 3 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".routertest.anyshapes.v1.Sub" json_name: "sub" }
+  nested_type {
+    name: "ByKeyEntry"
+    field { name: "key" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING json_name: "key" }
+    field { name: "value" number: 2 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".google.protobuf.Any" json_name: "value" }
+    options { map_entry: true }
+  }
+}
+message_type { name: "Sub" field { name: "detail" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".google.protobuf.Any" json_name: "detail" } }
+`), fdp); err != nil {
+		panic(err)
+	}
+	fd, err := protodesc.NewFile(fdp, protoregistry.GlobalFiles)
+	if err != nil {
+		panic(err)
+	}
+	md, err := desc.WrapMessage(fd.Messages().ByName("Holder"))
+	if err != nil {
+		panic(err)
+	}
+	return md
+})
+
+// innerLookupFails is a reflection stream that ends with RESOURCE_EXHAUSTED when it is asked for
+// routertest.nested.v1.Inner, and answers every other lookup. failed counts those lookups.
+type innerLookupFails struct {
+	grpc.ServerStream
+	failed *atomic.Int32
+}
+
+func (s innerLookupFails) RecvMsg(m any) error {
+	if err := s.ServerStream.RecvMsg(m); err != nil {
+		return err
+	}
+	if request, isRequest := m.(*reflectionv1.ServerReflectionRequest); isRequest && request.GetFileContainingSymbol() == "routertest.nested.v1.Inner" {
+		s.failed.Add(1)
+		return status.Error(codes.ResourceExhausted, "reflection is rate limited")
+	}
+	return nil
+}
+
+// startNestedPayloadNode starts a node whose reflection describes nestedPayloadFiles. With failInner
+// set, its reflection fails the lookup of routertest.nested.v1.Inner (innerLookupFails), and
+// innerFailed counts those failures.
+func startNestedPayloadNode(t *testing.T, failInner bool) (conn *grpc.ClientConn, innerFailed *atomic.Int32) {
+	t.Helper()
+	innerFailed = &atomic.Int32{}
+	var options []grpc.ServerOption
+	if failInner {
+		options = append(options, grpc.StreamInterceptor(func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, next grpc.StreamHandler) error {
+			if info.FullMethod != reflectionv1.ServerReflection_ServerReflectionInfo_FullMethodName {
+				return next(srv, ss)
+			}
+			return next(srv, innerLookupFails{ServerStream: ss, failed: innerFailed})
+		}))
+	}
+	lis := bufconn.Listen(1 << 20)
+	srv := grpc.NewServer(options...)
+	reflectionv1.RegisterServerReflectionServer(srv, reflection.NewServerV1(reflection.ServerOptions{
+		Services:           srv,
+		DescriptorResolver: nestedPayloadFiles(),
+		ExtensionResolver:  new(protoregistry.Types),
+	}))
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(srv.Stop)
+	conn, err := grpc.NewClient("passthrough:///bufnet",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	return conn, innerFailed
+}
+
+// A type the node failed to look up is the node's gap wherever its Any sits (MAG-5676): in a payload
+// the node describes, in a repeated Any or a map of Any, in a message field, in an Any inside an Any,
+// and in a request that is an Any itself. The same body converts on a node whose reflection answers.
+func TestGRPCParseInputMessage_ATypeTheNodeFailedToLookUpIsTheNodesGapWhereverItsAnySits(t *testing.T) {
+	const inner = `{"@type":"type.googleapis.com/routertest.nested.v1.Inner","a":1}`
+	outer := func(field string) string {
+		return `{"@type":"type.googleapis.com/routertest.nested.v1.Outer",` + field + `}`
+	}
+	anyMessage, err := desc.LoadMessageDescriptorForMessage(&anypb.Any{})
+	require.NoError(t, err)
+	g := &GRPCDirectRPCConnection{}
+	for _, tc := range []struct {
+		name  string
+		input *desc.MessageDescriptor
+		body  string
+	}{
+		{"in a field of a payload the node describes", anyHolder(), `{"detail":` + outer(`"inner":`+inner) + `}`},
+		{"in a repeated Any of that payload", anyHolder(), `{"detail":` + outer(`"items":[`+inner+`]`) + `}`},
+		{"in a map of Any of that payload", anyHolder(), `{"detail":` + outer(`"byKey":{"k":`+inner+`}`) + `}`},
+		{"in the request's repeated Any", anyShapesHolder(), `{"items":[` + inner + `]}`},
+		{"in the request's map of Any", anyShapesHolder(), `{"byKey":{"k":` + inner + `}}`},
+		{"in a message field of the request", anyShapesHolder(), `{"sub":{"detail":` + inner + `}}`},
+		{"in a payload the node describes, in an Any inside an Any", anyHolder(), `{"detail":{"@type":"type.googleapis.com/google.protobuf.Any","value":` + outer(`"inner":`+inner) + `}}`},
+		{"in a payload the node describes, in a request that is an Any", anyMessage, outer(`"inner":` + inner)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			convert := func(conn *grpc.ClientConn) error {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				return g.parseInputMessage(ctx, []byte(tc.body), dynamic.NewMessage(tc.input), conn)
+			}
+			answering, _ := startNestedPayloadNode(t, false)
+			require.NoError(t, convert(answering), "a node whose reflection answers")
+
+			failing, innerFailed := startNestedPayloadNode(t, true)
+			err := convert(failing)
+			require.Positive(t, innerFailed.Load(), "the node's reflection was asked for the inner type, and failed")
+			require.ErrorIs(t, err, ErrTypeLookupFailed)
+			require.NotErrorIs(t, err, ErrGRPCRequestNotValidJSON)
+		})
+	}
+}
+
+// An Any that names a type the router links (here google.rpc.Status) and the node does not describe
+// is converted with the router's own definition of that type (MAG-5676), whether the method's request
+// holds the Any in a field or is an Any itself.
+func TestGRPCParseInputMessage_AnAnyNamingATypeTheRouterLinksIsConvertedWithItsDefinition(t *testing.T) {
+	const status = `{"@type":"type.googleapis.com/google.rpc.Status","code":3,"message":"m"}`
+	anyMessage, err := desc.LoadMessageDescriptorForMessage(&anypb.Any{})
+	require.NoError(t, err)
+	// typeURL is the type url of the converted Any, which the input holds as a generated or a
+	// dynamic message.
+	typeURL := func(t *testing.T, converted any) string {
+		switch message := converted.(type) {
+		case *anypb.Any:
+			return message.GetTypeUrl()
+		case *dynamic.Message:
+			url, isString := message.GetFieldByName("type_url").(string)
+			require.True(t, isString)
+			return url
+		}
+		require.Failf(t, "not an Any", "%T", converted)
+		return ""
+	}
+	g := &GRPCDirectRPCConnection{}
+	for _, tc := range []struct {
+		name      string
+		input     *desc.MessageDescriptor
+		body      string
+		converted func(*dynamic.Message) any
+	}{
+		{"the request holds the Any in a field", anyHolder(), `{"detail":` + status + `}`, func(m *dynamic.Message) any { return m.GetFieldByName("detail") }},
+		{"the request is an Any", anyMessage, status, func(m *dynamic.Message) any { return m }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			node, _ := startNestedPayloadNode(t, false) // its reflection does not describe google.rpc.Status
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			input := dynamic.NewMessage(tc.input)
+			require.NoError(t, g.parseInputMessage(ctx, []byte(tc.body), input, node))
+			require.Equal(t, "type.googleapis.com/google.rpc.Status", typeURL(t, tc.converted(input)))
+		})
+	}
+}
+
+// A type name no node can describe is the caller's mistake on every node, answered without asking
+// the node (MAG-5676): a name that is not a protobuf full name, and a full name whose reflection
+// request is larger than a gRPC server accepts by default.
+func TestGRPCParseInputMessage_ANameNoNodeCanDescribeIsTheCallersWithoutAskingTheNode(t *testing.T) {
+	answering := func(t *testing.T) (*grpc.ClientConn, *atomic.Int32) {
+		node := startSlowReflectionServer(t, 0)
+		return node.conn, &node.reflectionStream
+	}
+	failing := func(t *testing.T) (*grpc.ClientConn, *atomic.Int32) {
+		return startFailingReflectionServer(t, codes.ResourceExhausted)
+	}
+	g := &GRPCDirectRPCConnection{}
+	for _, name := range []struct{ label, name string }{
+		{"not a full name", "not a type name!"},
+		{"a full name too long to ask for", "routertest.anyholder.v1." + strings.Repeat("a", 5<<20)},
+	} {
+		for _, node := range []struct {
+			label string
+			start func(*testing.T) (*grpc.ClientConn, *atomic.Int32)
+		}{{"a node that answers its reflection", answering}, {"a node whose reflection fails", failing}} {
+			t.Run(name.label+", "+node.label, func(t *testing.T) {
+				conn, asked := node.start(t)
+				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				defer cancel()
+				body := []byte(`{"detail":{"@type":"type.googleapis.com/` + name.name + `","a":1}}`)
+				err := g.parseInputMessage(ctx, body, dynamic.NewMessage(anyHolder()), conn)
+				require.Zero(t, asked.Load(), "the node's reflection was not asked")
+				require.ErrorIs(t, err, ErrGRPCRequestNotValidJSON)
+				require.NotErrorIs(t, err, ErrTypeLookupFailed)
+			})
+		}
+	}
+}
+
+// nodeMayDescribe's size bound is a default gRPC server's (MAG-5676): such a node answers a
+// reflection request of exactly that size, and refuses one a byte larger with RESOURCE_EXHAUSTED.
+func TestNodeMayDescribe_TheSizeBoundIsADefaultGRPCServers(t *testing.T) {
+	requestSize := func(name string) int {
+		return proto.Size(&reflectionv1.ServerReflectionRequest{
+			MessageRequest: &reflectionv1.ServerReflectionRequest_FileContainingSymbol{FileContainingSymbol: name},
+		})
+	}
+	const prefix = "routertest.anyholder.v1."
+	nameLength := defaultGRPCServerMaxReceiveMessageSize - protowire.SizeTag(4) - protowire.SizeVarint(uint64(defaultGRPCServerMaxReceiveMessageSize))
+	atBound := prefix + strings.Repeat("a", nameLength-len(prefix))
+	overBound := atBound + "a"
+	require.Equal(t, defaultGRPCServerMaxReceiveMessageSize, requestSize(atBound))
+	require.True(t, nodeMayDescribe(atBound))
+	require.False(t, nodeMayDescribe(overBound))
+
+	// A node with grpc-go's defaults, dialed with the router's receive limit, as the router dials.
+	lis := bufconn.Listen(1 << 20)
+	srv := grpc.NewServer()
+	reflection.Register(srv)
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(srv.Stop)
+	conn, err := grpc.NewClient("passthrough:///bufnet",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return lis.DialContext(ctx) }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(common.GRPCMaxCallRecvMsgSize)),
+	)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	lookup := func(name string) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		client := grpcreflect.NewClientAuto(ctx, conn)
+		defer client.Reset()
+		_, err := client.FileContainingSymbol(name)
+		return err
+	}
+	require.True(t, grpcreflect.IsElementNotFoundError(lookup(atBound)), "the node answers a request of the bound's size")
+	require.Equal(t, codes.ResourceExhausted, status.Code(lookup(overBound)), "the node refuses a larger one")
 }
 
 // deadlinePassedTimerPending is a context whose deadline has passed while its own timer has not fired
@@ -309,6 +663,6 @@ func TestGRPCParseInputMessage_ALookupEndedAtThePassedDeadlineIsThatDeadline(t *
 	g := &GRPCDirectRPCConnection{}
 	err := g.parseInputMessage(deadlinePassedTimerPending{context.Background()}, body, dynamic.NewMessage(anyHolder()), node.conn)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.NotErrorIs(t, err, ErrNoMethodDescriptor, "the deadline, not the node's gap")
+	require.NotErrorIs(t, err, ErrTypeLookupFailed, "the deadline, not the node's gap")
 	require.NotErrorIs(t, err, ErrGRPCRequestNotValidJSON)
 }
