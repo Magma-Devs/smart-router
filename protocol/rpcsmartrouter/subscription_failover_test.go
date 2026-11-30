@@ -1221,3 +1221,20 @@ func TestWSSubscribe_AURLInRotationAtItsSubscriberLimitIsNotPassedForOneOutOfRot
 	require.NoError(t, err, "a method the node does not offer is not a refusal for room: the last chance takes the subscription")
 	require.Equal(t, 1, switchedOff.subscribeCount("tm.event='Tx'"))
 }
+
+// The walk reads a node's refusal in the chain's scope (common.ChainScopeOf), as the WebSocket
+// manager reads it to score the endpoint (subscribeRefusalVerdict). On a chain of another family
+// whose spec serves EVM JSON-RPC, as Sei's does, a -32000 is the EVM node software's server error:
+// the endpoint is at fault, so the walk drops its affinity as the score charges it. Read by the
+// chain's family alone, the answer was unknown and the affinity stayed on the endpoint charged.
+func TestSubscribeWithFailover_ReadsARefusalInTheChainsScope(t *testing.T) {
+	evmJSONRPCTestParsers(t) // registers COSMOSEVM: the Cosmos SDK family, serving EVM JSON-RPC
+	refusal := &rpcclient.JsonError{Code: -32000, Message: "subscription failed"}
+	err := fmt.Errorf("failed to create upstream subscription: upstream rejected subscribe: %w", refusal)
+	scored := common.ClassifyErrorIn(nil, common.ChainScopeOf("COSMOSEVM"), common.TransportJsonRPC, refusal.Code, refusal.Message)
+	require.True(t, scored.EndpointAtFault(), "precondition: the score reads the refusal as the endpoint's fault, %s", scored.Name)
+
+	endpoints := newSubscriptionEndpoints("test", "no endpoints", "COSMOSEVM", nil, nil, nil)
+	require.True(t, endpoints.endpointFailed(err), "the walk drops the affinity of the endpoint the score charges")
+	require.False(t, endpoints.everyEndpointWouldRefuse(err), "a node's server error is its own: another endpoint may serve")
+}

@@ -205,10 +205,10 @@ type subscriptionEndpoints struct {
 	logPrefix string // "DirectWS" or "DirectGRPC"
 	// exhausted is the error selectEndpoint returns when neither tier has an endpoint to give.
 	exhausted string
-	// chainID names the chain whose family the error registry reads a node's refusal of a
-	// subscribe by (everyEndpointWouldRefuse). The family is read at each refusal, not here:
-	// it is registered when the spec loads (RegisterChainFamilies), which can come after the
-	// manager is built.
+	// chainID names the chain whose scope the error registry reads a node's refusal of a
+	// subscribe in (nodeAnswerVerdict). The scope is read at each refusal, not here: it is
+	// registered when the spec loads (RegisterChainFamilies, RegisterEVMJSONRPCChain), which can
+	// come after the manager is built.
 	chainID string
 
 	// relayRetryLimit is the retry limit a new subscription's walk stops at
@@ -729,18 +729,20 @@ func (e attemptNotSentError) Is(target error) bool { return target == errSubscri
 // it. The answer's own text is read, not err's: the wrapping is ours, not the node's. A JSON-RPC
 // answer is read as the relay path reads it (common.JSONRPCErrorText): an internal error's data
 // is part of its text, which is where CometBFT puts the reason, a subscribe query that does not
-// parse included.
+// parse included. It is read in the chain's scope (common.ChainScopeOf), as the WebSocket manager
+// reads it to score the endpoint (subscribeRefusalVerdict), so the walk's end, the affinity and
+// the score agree.
 func (se *subscriptionEndpoints) nodeAnswerVerdict(err error) (common.NodeErrorClassification, bool) {
-	family := common.GetChainFamilyOrDefault(se.chainID)
+	scope := common.ChainScopeOf(se.chainID)
 	var jsonRPCAnswer *rpcclient.JsonError
 	if errors.As(err, &jsonRPCAnswer) {
 		text := common.JSONRPCErrorText(jsonRPCAnswer.Code, jsonRPCAnswer.Message, jsonRPCAnswer.Data)
-		return common.ClassifyNodeErrorForRetry(family, common.TransportJsonRPC, jsonRPCAnswer.Code, text), true
+		return common.ClassifyNodeErrorForRetryIn(scope, common.TransportJsonRPC, jsonRPCAnswer.Code, text), true
 	}
 	var grpcAnswer interface{ GRPCStatus() *status.Status }
 	if errors.As(err, &grpcAnswer) {
 		answer := grpcAnswer.GRPCStatus()
-		return common.ClassifyNodeErrorForRetry(family, common.TransportGRPC, int(answer.Code()), answer.Message()), true
+		return common.ClassifyNodeErrorForRetryIn(scope, common.TransportGRPC, int(answer.Code()), answer.Message()), true
 	}
 	return common.NodeErrorClassification{}, false
 }
