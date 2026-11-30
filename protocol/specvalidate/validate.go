@@ -322,7 +322,7 @@ func (v *validator) matchers(row *spectypes.ErrorRow) {
 	if appliesToAny(row, spectypes.APIInterfaceRest, spectypes.APIInterfaceGraphQL) {
 		for _, phrase := range common.RouteRefusalPhrases() {
 			if matches(phrase) {
-				v.add(id, "4.3/text", ReasonRuleViolation, "matches the route-refusal phrase %q the router's REST rows read (until MAG-5253)", phrase)
+				v.add(id, "4.3/text", ReasonRuleViolation, "matches the route-refusal phrase %q the router's REST rows read (until MAG-5840)", phrase)
 			}
 		}
 	}
