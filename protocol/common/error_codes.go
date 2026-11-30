@@ -515,9 +515,13 @@ var (
 		Code: 3006, Name: "CHAIN_TX_UNDERPRICED", Category: CategoryExternal,
 		Description: "Transaction gas price too low", Retryable: false,
 	})
+	// MayHaveReachedNode on the already-known verdicts (this one, Starknet's duplicate and Bitcoin's
+	// already in chain): the transaction is in the node's mempool or on chain, and it may be this very
+	// write, landed through another copy (MAG-5232). A write answered so under a status may have run.
 	RouterErrorChainTxAlreadyKnown = registerError(&RouterError{
 		Code: 3007, Name: "CHAIN_TX_ALREADY_KNOWN", Category: CategoryExternal,
 		Description: "Transaction already in mempool", Retryable: false,
+		MayHaveReachedNode: true,
 	})
 	RouterErrorChainTxReplacementUnderpriced = registerError(&RouterError{
 		Code: 3008, Name: "CHAIN_TX_REPLACEMENT_UNDERPRICED", Category: CategoryExternal,
@@ -753,7 +757,8 @@ var (
 	RouterErrorChainStarknetDuplicateTx = registerError(&RouterError{
 		Code: 3333, Name: "CHAIN_STARKNET_DUPLICATE_TX", Category: CategoryExternal,
 		Description: "Duplicate transaction in mempool (code 59)", Retryable: false,
-		Class: spectypes.ErrorClassC2,
+		MayHaveReachedNode: true,
+		Class:              spectypes.ErrorClassC2,
 	})
 	RouterErrorChainStarknetTxVersionUnsupported = registerError(&RouterError{
 		Code: 3334, Name: "CHAIN_STARKNET_TX_VERSION_UNSUPPORTED", Category: CategoryExternal,
@@ -781,7 +786,8 @@ var (
 	RouterErrorChainBitcoinAlreadyInChain = registerError(&RouterError{
 		Code: 3343, Name: "CHAIN_BITCOIN_ALREADY_IN_CHAIN", Category: CategoryExternal,
 		Description: "Transaction already confirmed (RPC_VERIFY_ALREADY_IN_CHAIN, Bitcoin -27)", Retryable: false,
-		Class: spectypes.ErrorClassC2,
+		MayHaveReachedNode: true,
+		Class:              spectypes.ErrorClassC2,
 	})
 	RouterErrorChainBitcoinWalletInsufficientFunds = registerError(&RouterError{
 		Code: 3344, Name: "CHAIN_BITCOIN_WALLET_INSUFFICIENT_FUNDS", Category: CategoryExternal,
