@@ -3,7 +3,11 @@ package rpcsmartrouter
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -133,6 +137,51 @@ func TestRestoreGivesUpWhenTheReconnectFails(t *testing.T) {
 	require.Equal(t, 1, h.upstreamCalls("eth_subscribe"), "no re-subscribe without a connection")
 	require.ErrorIs(t, h.manager.SubscriptionEndError("dapp", "10.0.0.1", sub.uid), chainlib.ErrSubscriptionUpstreamLost)
 	require.Eventually(t, func() bool { return h.activeSubscriptionCount() == 0 }, 10*time.Second, 10*time.Millisecond)
+}
+
+// TestRestoreGivesUpWhenAnExclusivePoolCannotDial: an exclusive pool (an XRP Ledger chain) skips
+// the pool-wide reconnect, and each restore dials a connection of its own when it reserves one.
+// With the node down past the pool's ladder that dial fails, and the subscription is given up
+// there, its client told so, as on every other exit of a failed restore (MAG-5022).
+func TestRestoreGivesUpWhenAnExclusivePoolCannotDial(t *testing.T) {
+	withFreshRelayHoldoff(t)
+	node := newRippledNode(t)
+	var down atomic.Bool
+	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if down.Load() {
+			http.Error(w, "restarting", http.StatusServiceUnavailable)
+			return
+		}
+		node.serve(w, r)
+	}))
+	t.Cleanup(front.Close)
+	nodeURL := "ws" + strings.TrimPrefix(front.URL, "http")
+	manager := NewDirectWSSubscriptionManager(getTestMetricsManager(), "jsonrpc", "XRP", "jsonrpc",
+		[]*common.NodeUrl{{Url: nodeURL}}, nil, &tallyOptimizer{}, nil)
+	t.Cleanup(manager.Close)
+
+	_, pushes, err := subscribeXRPLFrom(t, manager, "10.0.0.1", "ws-1", `1`, accountParams("rLost"))
+	require.NoError(t, err)
+	stream := drainPushes(pushes)
+
+	// A ladder of one short rung, so the restore's dial runs out in milliseconds, not minutes.
+	manager.lock.RLock()
+	pool := manager.upstreamPools[nodeURL]
+	manager.lock.RUnlock()
+	require.NotNil(t, pool)
+	require.True(t, pool.exclusive, "an XRP Ledger chain's pool is exclusive")
+	pool.lock.Lock()
+	pool.backoff = &ExponentialBackoff{InitialInterval: time.Millisecond, MaxInterval: time.Millisecond, Multiplier: 1, MaxRetries: 1}
+	pool.lock.Unlock()
+
+	down.Store(true)
+	node.dropAll()
+
+	require.Eventually(t, stream.wasClosed, 20*time.Second, 10*time.Millisecond,
+		"a restore that could not dial must give the subscription up")
+	require.Len(t, node.requestsFor("subscribe"), 1, "no re-subscribe without a connection")
+	require.ErrorIs(t, manager.SubscriptionEndError("dapp", "10.0.0.1", "ws-1"), chainlib.ErrSubscriptionUpstreamLost)
+	require.Eventually(t, func() bool { return activeXRPLSubscriptions(manager) == 0 }, 10*time.Second, 10*time.Millisecond)
 }
 
 // TestSubscribeReservesItsPoolSlot is MAG-4278 item 11's reserve-on-pick.

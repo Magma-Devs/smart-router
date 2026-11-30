@@ -160,6 +160,62 @@ func TestSlowWebSocketClientIsToldToReconnect(t *testing.T) {
 	require.EqualValues(t, 1, counter.dropped.Load())
 }
 
+// TestGivenUpWebSocketSubscriptionClosesTheSocket: a subscription the router lost and could not
+// restore, here because the node stayed down past the pool's reconnect ladder, reaches the client
+// through the real listener: its socket closes with 1013 (try again later) and the reason, and the
+// other subscription it had on that socket ends with it. Once the node is back, the client
+// resubscribes on a new socket and is served (MAG-5022).
+func TestGivenUpWebSocketSubscriptionClosesTheSocket(t *testing.T) {
+	srv := newMockSubscriptionServer()
+	srv.messageInterval = time.Hour // only the push below
+	t.Cleanup(srv.Close)
+	manager := NewDirectWSSubscriptionManager(getTestMetricsManager(), "jsonrpc", "ETH1", "jsonrpc",
+		[]*common.NodeUrl{{Url: srv.URL()}}, nil, nil, nil)
+	t.Cleanup(manager.Close)
+	h := &releaseHarness{t: t, srv: srv, manager: manager}
+	client := dialIngress(t, manager)
+
+	subscribeOverSocket(t, client, 1, "newHeads")
+	subscribeOverSocket(t, client, 2, "logs", map[string]interface{}{})
+	require.Equal(t, 2, h.activeSubscriptionCount())
+
+	// A ladder of one short rung, so the reconnect runs out in milliseconds, not minutes.
+	manager.lock.RLock()
+	pool := manager.upstreamPools[srv.URL()]
+	manager.lock.RUnlock()
+	require.NotNil(t, pool)
+	pool.lock.Lock()
+	pool.backoff = &ExponentialBackoff{InitialInterval: time.Millisecond, MaxInterval: time.Millisecond, Multiplier: 1, MaxRetries: 1}
+	pool.lock.Unlock()
+
+	srv.setRefusing(true)
+	srv.dropConnections()
+
+	for {
+		_ = client.SetReadDeadline(time.Now().Add(20 * time.Second))
+		_, _, err := client.ReadMessage()
+		if err == nil {
+			continue
+		}
+		var closeErr *websocket.CloseError
+		require.ErrorAs(t, err, &closeErr, "the client got %v instead of a close frame: nobody told it", err)
+		require.Equal(t, websocket.CloseTryAgainLater, closeErr.Code, "the close tells the client to reconnect")
+		require.Equal(t, chainlib.ErrSubscriptionUpstreamLost.Error(), closeErr.Text)
+		break
+	}
+	require.Eventually(t, func() bool { return h.activeSubscriptionCount() == 0 }, 10*time.Second, 5*time.Millisecond,
+		"closing the socket must end the client's other subscription on it")
+
+	srv.setRefusing(false)
+	again := dialIngress(t, manager)
+	subscribeOverSocket(t, again, 3, "newHeads") // the node's third subscription
+	srv.writeToRouter(t, func(write func([]byte)) { write(nodePush(t, srv.subscriptionID+"-3", 1)) })
+	_ = again.SetReadDeadline(time.Now().Add(10 * time.Second))
+	_, push, err := again.ReadMessage()
+	require.NoError(t, err, "the client resubscribes on a new socket and is served")
+	require.Contains(t, string(push), `"eth_subscription"`)
+}
+
 // TestWebSocketSubscriptionTheNodeEndsKeepsTheSocket: only the slow-consumer drop closes a
 // client's socket. A subscription that ends any other way, here the node ending it with an error,
 // stops as it always did, and the client keeps its socket: it subscribes again on it and is served.
