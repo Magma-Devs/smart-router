@@ -3,6 +3,7 @@ package rpcsmartrouter
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -63,10 +64,37 @@ func TestNoProvidersForAddonLine(t *testing.T) {
 			wantLines: 0,
 		},
 		{
-			name: "the only provider answered, and the retry finds nobody else",
+			name: "the only provider answered with a node error, and the retry finds nobody else",
 			prepare: func(up *routersession.UsedProviders) {
 				dispatchTo(up, "primary")
 				up.RemoveUsed("primary", routersession.NewRouterKey(nil), nil)
+			},
+			wantLines: 1,
+		},
+		{
+			name: "the only provider is down: its attempt failed, and the retry finds nobody else",
+			prepare: func(up *routersession.UsedProviders) {
+				dispatchTo(up, "primary")
+				up.RemoveUsed("primary", routersession.NewRouterKey(nil), errors.New("HTTP 503 Service Unavailable"))
+			},
+			wantLines: 1,
+		},
+		{
+			name: "the primary and the backup both failed, and the retry finds nobody else",
+			prepare: func(up *routersession.UsedProviders) {
+				dispatchTo(up, "primary")
+				dispatchTo(up, "backup")
+				up.RemoveUsed("primary", routersession.NewRouterKey(nil), errors.New("HTTP 429 Too Many Requests"))
+				up.RemoveUsed("backup", routersession.NewRouterKey(nil), errors.New("HTTP 503 Service Unavailable"))
+			},
+			wantLines: 1,
+		},
+		{
+			name: "one provider failed, the other is still in flight",
+			prepare: func(up *routersession.UsedProviders) {
+				dispatchTo(up, "primary")
+				dispatchTo(up, "backup")
+				up.RemoveUsed("primary", routersession.NewRouterKey(nil), errors.New("HTTP 503 Service Unavailable"))
 			},
 			wantLines: 0,
 		},
