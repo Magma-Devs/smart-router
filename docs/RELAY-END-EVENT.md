@@ -278,3 +278,17 @@ reported. The router leaves the hash empty when no such bytes or reply hash exis
 
 Upstream gRPC nodes can optionally set `grpc-config.max-receive-message-size` in
 bytes; zero retains the default 512 MiB limit.
+
+For the three bundled transaction methods, the upstream unary call reads the gRPC
+message envelope and the server's actual `grpc-status` separately over HTTP/2.
+A local receive/decompression limit is a lost reply and cannot become a node
+refusal, even when the node's OK trailer has already arrived. A node-sent status
+retains its provenance even when its text is identical to a local limit error.
+Both compressed and decompressed sizes are bounded by the configured receive
+limit. TLS, client certificates, auth headers, deadlines, and binary metadata
+follow the endpoint configuration.
+
+Each transaction copy uses a dedicated connection and one stream, with no
+transport reconnect/replay. This adds connection setup to a write's latency;
+reads and reflection retain the grpc-go pool. A reset or lost reply ends that
+copy as potentially submitted rather than replaying it on a replacement stream.

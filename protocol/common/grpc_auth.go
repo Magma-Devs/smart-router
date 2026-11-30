@@ -71,32 +71,32 @@ func isLegalGrpcHeaderName(name string) bool {
 // Header names are lowercased (grpc-go does this anyway) and screened; illegal names are
 // dropped with an error rather than being allowed to fail opaquely at call time.
 func (url *NodeUrl) GrpcAuthDialOptions() []grpc.DialOption {
+	headers := url.GRPCAuthHeaders()
+	if len(headers) == 0 {
+		return nil
+	}
+	return []grpc.DialOption{grpc.WithPerRPCCredentials(grpcAuthCredentials{headers: headers})}
+}
+
+// GRPCAuthHeaders returns the same validated endpoint credentials to both the grpc-go
+// dialer and the transaction wire client. Invalid keys are never forwarded.
+func (url *NodeUrl) GRPCAuthHeaders() map[string]string {
 	if url == nil {
 		return nil
 	}
 	configured := url.GetAuthHeaders()
-	if len(configured) == 0 {
-		return nil
-	}
-
 	headers := make(map[string]string, len(configured))
 	for name, value := range configured {
 		lowered := strings.ToLower(name)
 		if !isLegalGrpcHeaderName(lowered) {
 			utils.FormatError("dropping illegal gRPC auth-header name", nil,
-				utils.LogAttr("header", name),
-				utils.LogAttr("url", url.UrlStr()),
-				utils.LogAttr("hint", "gRPC metadata keys allow a-z, 0-9, '-', '_', '.' and must not end in -bin"),
-			)
+				utils.LogAttr("header", name), utils.LogAttr("url", url.UrlStr()),
+				utils.LogAttr("hint", "gRPC metadata keys allow a-z, 0-9, '-', '_', '.' and must not end in -bin"))
 			continue
 		}
 		headers[lowered] = value
 	}
-	if len(headers) == 0 {
-		return nil
-	}
-
-	return []grpc.DialOption{grpc.WithPerRPCCredentials(grpcAuthCredentials{headers: headers})}
+	return headers
 }
 
 // TokenOverInsecureWarning emits a one-line warning when auth headers are configured for

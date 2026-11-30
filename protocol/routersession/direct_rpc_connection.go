@@ -1305,6 +1305,13 @@ func (g *GRPCDirectRPCConnection) SendRequest(
 		}
 	}
 
+	if grpcTransactionMethod(methodPath) {
+		encoded, err := proto.Marshal(inputMsg)
+		if err != nil {
+			return nil, err
+		}
+		return g.invokeTransaction(ctx, methodPath, encoded)
+	}
 	// Create output message
 	msgFactory := dynamic.NewMessageFactoryWithDefaults()
 	outputMsg := msgFactory.NewMessage(methodDescriptor.GetOutputType())
@@ -2288,6 +2295,9 @@ func GRPCRequestNeedsDescriptor(data []byte) bool {
 // reply unchanged, with the response headers. It needs no descriptor, so it works
 // whether or not the node serves reflection.
 func (g *GRPCDirectRPCConnection) invokeRaw(ctx context.Context, conn *grpc.ClientConn, methodPath string, data []byte) (*DirectRPCResponse, error) {
+	if grpcTransactionMethod(methodPath) {
+		return g.invokeTransaction(ctx, methodPath, data)
+	}
 	var reply []byte
 	var respHeaders, respTrailers metadata.MD
 	var nodePeer peer.Peer
