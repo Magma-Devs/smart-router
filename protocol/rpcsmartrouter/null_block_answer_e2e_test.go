@@ -14,8 +14,8 @@ import (
 
 // MAG-5933 end to end: a read through the real JSON-RPC parser (the ETH1 spec), sender, relay state
 // machine, policy and session manager, with three providers. A provider that answers "result": null
-// for a block at or below the router's tip does not hold a block that exists: one more provider is
-// asked, then the null is the answer.
+// for a block named by its number may not hold a block the chain has: one more provider is asked,
+// then the null is the answer.
 
 const nullBlockTip = 1000
 
@@ -36,19 +36,22 @@ func withRouterTip(server *RPCSmartRouterServer, tip int64) {
 	server.chainState = state
 }
 
-// Every provider answers null for a block below the tip. One more provider is asked after the
-// first, not a third, and the client gets the null as an answer: no node-error flag, marked so it is
+// Every provider answers null for a block named by its number, wherever it is against the router's
+// tip. One more provider is asked after the first, not a third, and the client gets the null as an answer: no node-error flag, marked so it is
 // never cached, each attempt counted as an answer, and nothing held against any provider. Before,
 // the first provider's null was served at once and no other provider was asked.
-func TestNullBlockAtOrBelowTip_AskedOfOneMoreProviderThenAnswered(t *testing.T) {
+func TestNullForNamedBlock_AskedOfOneMoreProviderThenAnswered(t *testing.T) {
 	rand.InitRandomSeed()
 	for _, tc := range []struct {
 		name    string
 		request string
+		tip     int64
 	}{
-		{"receipts below the tip", nullBlockRequest("eth_getBlockReceipts", nullBlockTip-4)},
-		{"block below the tip", fmt.Sprintf(`{"jsonrpc":"2.0","id":7,"method":"eth_getBlockByNumber","params":["0x%x",false]}`, nullBlockTip-4)},
-		{"receipts at the tip", nullBlockRequest("eth_getBlockReceipts", nullBlockTip)},
+		{"receipts below the tip", nullBlockRequest("eth_getBlockReceipts", nullBlockTip-4), nullBlockTip},
+		{"block below the tip", fmt.Sprintf(`{"jsonrpc":"2.0","id":7,"method":"eth_getBlockByNumber","params":["0x%x",false]}`, nullBlockTip-4), nullBlockTip},
+		{"receipts at the tip", nullBlockRequest("eth_getBlockReceipts", nullBlockTip), nullBlockTip},
+		{"receipts two past the tip", nullBlockRequest("eth_getBlockReceipts", nullBlockTip+2), nullBlockTip},
+		{"receipts with no fresh tip", nullBlockRequest("eth_getBlockReceipts", nullBlockTip-4), 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			benchAfter(t, 1) // one strike would disable an endpoint
@@ -56,7 +59,9 @@ func TestNullBlockAtOrBelowTip_AskedOfOneMoreProviderThenAnswered(t *testing.T) 
 			server, hits, endpoints := threeProviderRouter(t, "ETH1", spy, func(int64) upstreamReply {
 				return upstreamReply{http.StatusOK, nullBlockReply}
 			})
-			withRouterTip(server, nullBlockTip)
+			if tc.tip > 0 {
+				withRouterTip(server, tc.tip)
+			}
 			servedBefore, failedBefore := attemptCounts(t, "ETH1")
 
 			result, analytics, err := sendThroughRouter(t, server, "ETH1", tc.request)
@@ -78,8 +83,9 @@ func TestNullBlockAtOrBelowTip_AskedOfOneMoreProviderThenAnswered(t *testing.T) 
 	}
 }
 
-// The first provider answers null and the one more provider holds the block: the client gets it.
-func TestNullBlockAtOrBelowTip_TheOneMoreProviderHasIt(t *testing.T) {
+// The first provider answers null and the one more provider holds the block: the client gets it. The
+// block one past the router's tip is the caller that read the head from the provider furthest ahead.
+func TestNullForNamedBlock_TheOneMoreProviderHasIt(t *testing.T) {
 	rand.InitRandomSeed()
 	for _, tc := range []struct {
 		name    string
@@ -88,6 +94,7 @@ func TestNullBlockAtOrBelowTip_TheOneMoreProviderHasIt(t *testing.T) {
 	}{
 		{"receipts", nullBlockRequest("eth_getBlockReceipts", nullBlockTip-4), nullBlockReceipts},
 		{"block", fmt.Sprintf(`{"jsonrpc":"2.0","id":7,"method":"eth_getBlockByNumber","params":["0x%x",false]}`, nullBlockTip-4), nullBlockFullBlock},
+		{"receipts one past the router's tip", nullBlockRequest("eth_getBlockReceipts", nullBlockTip+1), nullBlockReceipts},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			benchAfter(t, 1)
@@ -114,10 +121,9 @@ func TestNullBlockAtOrBelowTip_TheOneMoreProviderHasIt(t *testing.T) {
 	}
 }
 
-// A null the router cannot tell from the truth is served at once, from the first provider, as before:
-// above the tip the block may not be produced yet, with no fresh tip nothing is known about the
-// block, and a tag or a batch names no single block to compare.
-func TestNullBlock_ServedAtOnceWhenTheBlockIsNotKnownToExist(t *testing.T) {
+// A reply that is not a null for a block named by its number is served at once, from the first
+// provider, as before: a tag or a batch names no single block, and a block or an empty list is an answer.
+func TestNullForNamedBlock_OtherRepliesServedAtOnce(t *testing.T) {
 	rand.InitRandomSeed()
 	const batch = `[{"jsonrpc":"2.0","id":7,"method":"eth_getBlockReceipts","params":["0x3e4"]},{"jsonrpc":"2.0","id":8,"method":"eth_getBlockReceipts","params":["0x3e5"]}]`
 	for _, tc := range []struct {
@@ -126,8 +132,6 @@ func TestNullBlock_ServedAtOnceWhenTheBlockIsNotKnownToExist(t *testing.T) {
 		reply   string
 		tip     int64
 	}{
-		{"above the tip", nullBlockRequest("eth_getBlockReceipts", nullBlockTip+1), nullBlockReply, nullBlockTip},
-		{"no fresh tip", nullBlockRequest("eth_getBlockReceipts", nullBlockTip-4), nullBlockReply, 0},
 		{"the latest tag", `{"jsonrpc":"2.0","id":7,"method":"eth_getBlockReceipts","params":["latest"]}`, nullBlockReply, nullBlockTip},
 		{"a batch", batch, `[{"jsonrpc":"2.0","id":7,"result":null},{"jsonrpc":"2.0","id":8,"result":null}]`, nullBlockTip},
 		{"a held block", nullBlockRequest("eth_getBlockReceipts", nullBlockTip-4), nullBlockReceipts, nullBlockTip},

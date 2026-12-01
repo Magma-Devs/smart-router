@@ -16,7 +16,7 @@ import (
 
 const nullBlockReceiptsReply = `{"jsonrpc":"2.0","id":7,"result":null}`
 
-// nullBlockResponse is a JSON-RPC null for a block at or below the router's tip as the direct
+// nullBlockResponse is a JSON-RPC null for a block named by its number as the direct
 // dispatcher hands it over (MAG-5933): clean bytes the sender filed as a node error that is a
 // not-found answer, verdict NODE_DATA_NOT_HELD.
 func nullBlockResponse() *RelayResponse {

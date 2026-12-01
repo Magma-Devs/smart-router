@@ -275,8 +275,8 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 		foundError, errorMessage = protocolMessage.CheckResponseError(response.RelayResult.Reply.Data, response.RelayResult.StatusCode)
 	}
 	// A not-found answer (common.RelayResult.IsNotFoundAnswer) is an answer under cross-validation and
-	// a node error otherwise, so that one more provider is asked. A JSON-RPC null for a block at or below
-	// the router's tip (MAG-5933) is clean bytes that only its sender knows to be a not-found, so the
+	// a node error otherwise, so that one more provider is asked. A JSON-RPC null for a block named
+	// by its number (MAG-5933) is clean bytes that only its sender knows to be a not-found, so the
 	// flag decides there, and the verdict is the sender's: the provider does not hold the block.
 	nullNotFound := false
 	if response.RelayResult.IsNotFoundAnswer {
@@ -286,7 +286,7 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 			response.RelayResult.IsNodeError = false
 		case !foundError:
 			foundError, nullNotFound = true, true
-			errorMessage = "the provider answered null for a block at or below the router's tip"
+			errorMessage = "the provider answered null for a block named by its number"
 		}
 	}
 	if foundError {
