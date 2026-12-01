@@ -15,11 +15,12 @@ import (
 // rate limit). The signatures are read beside the rows, not from them, so a spec row cannot switch
 // them off; MAG-4898 completes the table per node software, each addition a write-safety change.
 //
-// A match decides nothing about what the client gets: under any status, the node's reply goes back
-// as it came, as PRD §5.2 says ("A match never by itself makes the router speak"). Another copy of the
-// same write can still make it speak: on JSON-RPC and Tendermint RPC, one that may have run makes the
-// outcome unknown under a status other than a 2xx (MAG-5232). On a read the same words keep their
-// verdict and the signatures are not consulted.
+// A match by itself never makes the router speak, as PRD §5.2 says. On JSON-RPC and Tendermint RPC
+// (MAG-5232) a write's outcome is still unknown when a copy may have run: another copy of the same
+// write under a status other than a 2xx, or this copy under a 429 or a status the registry reads as
+// may have reached the node (502, 504, 522, 524 and every 5xx no status row names), which is read by
+// its status whatever its words. Otherwise the node's reply goes back as it came. On a read the same
+// words keep their verdict and the signatures are not consulted.
 
 // slotSignature is one row of the table: the family and interface it applies to, and what it reads
 // in the reply's code and text.

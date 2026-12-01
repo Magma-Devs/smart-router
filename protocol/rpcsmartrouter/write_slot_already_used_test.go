@@ -238,7 +238,7 @@ func TestStatefulBroadcastIsNotSentAgainAfterASlotAlreadyUsedReply(t *testing.T)
 // a legacy JSON-RPC request so, with HTTP 500. Beside a copy that may have run (a 503 page), the
 // outcome on JSON-RPC and Tendermint RPC is unknown: that copy makes the router speak, not the match
 // (MAG-5232). The write is still not sent again, to the backup or anywhere else.
-func TestStatefulWrite5xxSlotAlreadyUsedReplyIsForwardedAsIs(t *testing.T) {
+func TestStatefulWrite5xxSlotAlreadyUsedReplyGoesBackOnlyWhenNoCopyMayHaveRun(t *testing.T) {
 	rand.InitRandomSeed()
 	for _, tc := range slotWriteCases() {
 		t.Run(tc.name, func(t *testing.T) {

@@ -1434,9 +1434,15 @@ func (rpcss *RPCSmartRouterServer) ParseRelay(
 		return nil, err
 	}
 	// A request that holds a write takes no extension, one its router-extension names or one the
-	// router would add (takesNoExtension), and its reply names the named ones it did not take
+	// router would add (takesNoExtension), and its reply names every one it would have taken
 	// (extensionsNotTaken).
+	var notTaken []string
 	if takesNoExtension(chainMessage) && (len(extensions.AdditionalExtensions) > 0 || extensions.ExtensionOverride != nil || len(chainMessage.GetExtensions()) > 0) {
+		for _, name := range slices.Concat(common.GetExtensionNames(chainMessage.GetExtensions()), chainMessage.GetUnavailableExtensions()) {
+			if !slices.Contains(notTaken, name) {
+				notTaken = append(notTaken, name)
+			}
+		}
 		// An empty override sets no extension: with no latest block, the archive rule would add one.
 		chainMessage, err = rpcss.chainParser.ParseMsg(url, []byte(req), connectionType, metadata, extensionslib.ExtensionInfo{ExtensionOverride: []string{}})
 		if err != nil {
@@ -1460,6 +1466,7 @@ func (rpcss *RPCSmartRouterServer) ParseRelay(
 
 	relayRequestData := relayprotocol.NewRelayData(ctx, connectionType, url, []byte(req), seenBlock, reqBlock, rpcss.listenEndpoint.ApiInterface, chainMessage.GetRPCMessage().GetHeaders(), chainlib.GetAddon(chainMessage), common.GetExtensionNames(chainMessage.GetExtensions()))
 	protocolMessage = chainlib.NewProtocolMessage(chainMessage, directiveHeaders, relayRequestData, dappID, consumerIp)
+	chainlib.SetExtensionsNotTaken(protocolMessage, notTaken)
 	return protocolMessage, nil
 }
 
@@ -1483,24 +1490,12 @@ func (rpcss *RPCSmartRouterServer) requestIsWrite(url, connectionType string, re
 	return chainlib.GetStateful(chainMessage) == common.CONSISTENCY_SELECT_ALL_PROVIDERS, true
 }
 
-// extensionsNotTaken lists the extensions the request's router-extension named that it was served
-// without and that no node's absence explains: the ones a request that holds a write does not take
-// (takesNoExtension). The reply names them in Router-Extension-Unavailable, as it names an extension
-// no node offers, so a write's reply never reads as if it had taken them.
+// extensionsNotTaken lists the extensions a request that holds a write was served without that it
+// would have taken, named by its router-extension or added by the router, as ParseRelay recorded
+// them. The reply names them in Router-Extension-Unavailable, as it names an extension no node
+// offers, so a write's reply never reads as if it had taken them.
 func (rpcss *RPCSmartRouterServer) extensionsNotTaken(protocolMessage chainlib.ProtocolMessage) []string {
-	if chainlib.GetStateful(protocolMessage) != common.CONSISTENCY_SELECT_ALL_PROVIDERS {
-		return nil
-	}
-	named := rpcss.getExtensionsFromDirectiveHeaders(protocolMessage.GetDirectiveHeaders()).AdditionalExtensions
-	taken := common.GetExtensionNames(protocolMessage.GetExtensions())
-	unavailable := protocolMessage.GetUnavailableExtensions()
-	var notTaken []string
-	for _, name := range named {
-		if !slices.Contains(taken, name) && !slices.Contains(unavailable, name) && !slices.Contains(notTaken, name) {
-			notTaken = append(notTaken, name)
-		}
-	}
-	return notTaken
+	return chainlib.ExtensionsNotTaken(protocolMessage)
 }
 
 // unclearWriteError is what a write whose outcome we do not know ends with. "Failed" would be a

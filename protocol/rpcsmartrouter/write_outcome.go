@@ -48,10 +48,12 @@ import (
 //   - under a 2xx ("nonce too low", "already known", "insufficient funds"): main's handling stays,
 //     beside a copy that may have run too (unclearWriteOutcomeFor; MAG-5232 test 10);
 //   - flagged as saying the transaction's slot is used (MAG-5593) under any other status but 401,
-//     402, 403 and 429: main's handling, only when no copy may have run;
-//   - under any other status but those four and the ones the registry reads as may have reached the
-//     node (statusMayHaveReachedNode: 502, 504, 522, 524 and every 5xx no status row names), when the
-//     registry flags its verdict as the node's answer (RouterError.WriteAnswerForwarded,
+//     402, 403, 429 and the statuses the registry reads as may have reached the node
+//     (rpcInterfaceMessages.ServerStatusMayHaveReachedNode: 502, 504, 522, 524 and every 5xx no
+//     status row names): main's handling, only when no copy may have run. Under those statuses, as
+//     under a 429, the copy may have run, a slot-used reply included;
+//   - under any other status but those, when the registry flags its verdict as the node's answer
+//     (RouterError.WriteAnswerForwarded,
 //     forwardsWriteAnswer): the caller's mistake, the
 //     node's word on a method (-32601, -32004), or the chain's own verdict ("insufficient funds", a
 //     nonce too low, bitcoind's errors under its 500, a transaction or block the node does not
@@ -232,19 +234,21 @@ func protocolErrorAnswer(protocolError relaycore.RelayError, scope common.ChainS
 //
 //   - a JSON-RPC reply under a 2xx keeps main's handling (answerUnder2xx);
 //   - one the results manager flagged as saying the transaction's slot is used (slotAlreadyUsed:
-//     rippled's tefPAST_SEQ, a nonce too low), under any other status but 401, 402, 403 and 429: the
-//     node's word on this very transaction, whatever the registry reads of the status (MAG-5593),
-//     which keeps main's handling when no copy may have run (slotUsedUnderStatus);
-//   - one under any other status but those four is the node's verdict when the registry flags it
+//     rippled's tefPAST_SEQ, a nonce too low), under any other status but 401, 402, 403, 429 and the
+//     statuses the registry reads as may have reached the node: the node's word on this very
+//     transaction (MAG-5593), which keeps main's handling when no copy may have run
+//     (slotUsedUnderStatus). Under those statuses it is read by its status, as under a 429;
+//   - one under any other status but those is the node's verdict when the registry flags it
 //     (forwardsWriteAnswer): bitcoind answers every error to a legacy JSON-RPC request under
 //     HTTP 500, a gateway can pass a node's "insufficient funds" on under a 5xx, and a node answers a
 //     method it does not serve with -32601 under a 404 or a 405;
 //   - anything else is not the node's answer, and that copy may have run.
 //
 // A 401, 402, 403 or 429 is read by its status (statusEvidence), whatever its body says, and so is a
-// status the registry reads as one that may have reached the node (statusMayHaveReachedNode).
+// status the registry reads as one that may have reached the node
+// (rpcInterfaceMessages.ServerStatusMayHaveReachedNode).
 func readJSONRPCAnswer(status int, body []byte, scope common.ChainScope, slotAlreadyUsed bool) jsonRPCAnswer {
-	if status == http.StatusTooManyRequests || statusEvidence(status) == copyRefused || statusMayHaveReachedNode(status) || !rpcInterfaceMessages.IsJsonrpcReply(body) {
+	if status == http.StatusTooManyRequests || statusEvidence(status) == copyRefused || rpcInterfaceMessages.ServerStatusMayHaveReachedNode(status) || !rpcInterfaceMessages.IsJsonrpcReply(body) {
 		return notTheNodesAnswer
 	}
 	if status >= http.StatusOK && status < http.StatusMultipleChoices {
@@ -258,15 +262,6 @@ func readJSONRPCAnswer(status int, body []byte, scope common.ChainScope, slotAlr
 		return nodesVerdictUnderStatus
 	}
 	return notTheNodesAnswer
-}
-
-// statusMayHaveReachedNode reports whether the registry reads status alone as a 5xx from in front of
-// the node that may have reached it, as rpcInterfaceMessages.ServerErrorIsNodeReply reads a REST
-// 5xx: a gateway's 502 and 504, Cloudflare's 522 and 524, and every 5xx no status row names. A copy
-// answered so may have run, whatever its body, as one answered 429 may.
-func statusMayHaveReachedNode(status int) bool {
-	return status >= http.StatusInternalServerError &&
-		common.ClassifyError(nil, common.ChainFamilyUnknown, common.TransportREST, status, "").MayHaveReachedNode
 }
 
 // forwardsWriteAnswer reports whether verdict, the registry's reading of a write copy's JSON-RPC

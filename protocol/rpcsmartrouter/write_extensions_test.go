@@ -115,7 +115,8 @@ func TestParseRelay_AWriteTakesNoExtensionOnEveryInterface(t *testing.T) {
 }
 
 // Nor does a request that holds a write take an extension the router would add: an old-block read in
-// its batch brings no archive with it, and the header names only what the caller asked for.
+// its batch brings no archive with it. The header names every extension the request would have
+// taken, the router's own included, so the client learns the read was served without it.
 func TestParseRelay_AWriteTakesNoExtensionTheRouterWouldAdd(t *testing.T) {
 	ctx := context.Background()
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
@@ -151,18 +152,14 @@ func TestParseRelay_AWriteTakesNoExtensionTheRouterWouldAdd(t *testing.T) {
 		directive []pairingtypes.Metadata
 		header    []string
 	}{
-		{"archive named by the caller", []pairingtypes.Metadata{{Name: common.EXTENSION_OVERRIDE_HEADER_NAME, Value: extensionslib.ArchiveExtension}}, []string{extensionslib.ArchiveExtension}},
-		{"no extension named", nil, nil},
+		{"archive named by the caller, and the router's own, named once", []pairingtypes.Metadata{{Name: common.EXTENSION_OVERRIDE_HEADER_NAME, Value: extensionslib.ArchiveExtension}}, []string{extensionslib.ArchiveExtension}},
+		{"no extension named: the router's own", nil, []string{extensionslib.ArchiveExtension}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			protocolMessage, err := srv.ParseRelay(ctx, "", "["+oldBalance+","+sendRawTx+"]", http.MethodPost, "test-dapp", "127.0.0.1", c.directive)
 			require.NoError(t, err)
 			require.Empty(t, common.GetExtensionNames(protocolMessage.GetExtensions()))
 			require.Empty(t, protocolMessage.RelayPrivateData().Extensions)
-			if c.header == nil {
-				require.Empty(t, unavailableHeader(protocolMessage), "the header names only what the caller asked for")
-				return
-			}
 			require.Equal(t, c.header, unavailableHeader(protocolMessage))
 		})
 	}

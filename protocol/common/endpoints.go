@@ -63,11 +63,11 @@ const (
 	HEDGE_TRIGGERED_HEADER           = "router-hedge-triggered"
 	SMART_ROUTER_VERSION_HEADER_NAME = "Router-Version"
 	// EXTENSION_UNAVAILABLE_HEADER_NAME lists, comma-separated, the extensions the caller asked for
-	// with router-extension that no node on this router offers, or that the request does not take (a
-	// request that holds a write takes none). The request was served WITHOUT them — e.g. from a
-	// non-archive node — so a caller that needs the extension must not trust the answer (MAG-3935).
-	// An extension the router adds on its own, such as archive for an eth_call deep behind the head,
-	// is never listed: the caller did not ask for it.
+	// with router-extension that no node on this router offers, and, on a request that holds a write,
+	// which takes none, every extension it would have taken, named or added by the router. The request
+	// was served WITHOUT them — e.g. from a non-archive node — so a caller that needs the extension
+	// must not trust the answer (MAG-3935). Otherwise an extension the router adds on its own, such as
+	// archive for an eth_call deep behind the head, is never listed: the caller did not ask for it.
 	EXTENSION_UNAVAILABLE_HEADER_NAME = "Router-Extension-Unavailable"
 	// RELAY_TIMEOUT_APPLIED_HEADER_NAME answers a request that carried router-relay-timeout with the
 	// attempt window the router actually used, as a Go duration (MAG-3600). See

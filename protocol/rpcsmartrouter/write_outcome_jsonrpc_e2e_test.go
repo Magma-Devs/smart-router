@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
+	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
@@ -587,9 +588,8 @@ func TestTendermintListenerError_ABatchGetsOneReply(t *testing.T) {
 		`[{"jsonrpc":"2.0","id":1,"method":"status","params":{}},{"jsonrpc":"2.0","method":"health","params":{}},{"jsonrpc":"2.0","id":"x","method":"health","params":{}}]`)
 	batch.headers = map[string]string{common.SELECT_PROVIDER_HEADER_NAME: "no-such-provider"}
 	read := startFailedReplyRouter(t, batch, answeringUpstream(t, http.StatusOK, `{"jsonrpc":"2.0","id":1,"result":{}}`, "application/json"))()
-	body := strings.TrimSpace(read.body)
-	require.NotEmpty(t, body)
-	require.NotEqual(t, byte('['), body[0], "one reply, not a batch reply: %s", read.body)
+	require.Equal(t, http.StatusInternalServerError, read.status, read.body)
+	require.Equal(t, chainproxy.InternalErrorString, read.body, "the listener's one reply to a batch it refuses")
 }
 
 // A status the registry reads as one that may have reached the node, a gateway's 502 or 504,
@@ -628,8 +628,9 @@ func TestJSONRPCWrite_AStatusThatMayHaveReachedTheNodeIsUnknown(t *testing.T) {
 	}
 }
 
-// A null member of a batch holding a write is skipped as the parser skips it: the batch is still a
-// batch, and each request with an id gets its reply under that id.
+// A regression pin, which main passes too: the parser keeps a null member of a batch, and the node
+// receives it. It has no id, so it gets no reply, and the batch is still answered as a batch, each
+// request with an id under its id.
 func TestJSONRPCWrite_ABatchWithANullMemberGetsABatchReply(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
@@ -645,6 +646,27 @@ func TestJSONRPCWrite_ABatchWithANullMemberGetsABatchReply(t *testing.T) {
 	require.Len(t, replies, 1, read.body)
 	require.JSONEq(t, `"w1"`, string(replies[0].ID))
 	require.Equal(t, chainlib.RouterReplyOutcomeUnknown.Code, replies[0].Error.Code)
+}
+
+// A batch with a UTF-8 byte order mark in front is read as the parser reads it, the mark dropped: a
+// batch reply, each request with an id under its id.
+func TestJSONRPCWrite_ABatchWithAByteOrderMarkGetsABatchReply(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	shortWriteBudget(t)
+	batch := writeIface("jsonrpc batch with a byte order mark", "ETH1", spectypes.APIInterfaceJsonRPC, http.MethodPost, "/",
+		"\xef\xbb\xbf"+`[{"jsonrpc":"2.0","id":"w1","method":"eth_sendRawTransaction","params":["`+evmRawTx+`"]},{"jsonrpc":"2.0","id":7,"method":"eth_blockNumber","params":[]}]`)
+	down := `{"message":"no healthy upstream"}`
+	read := startFailedReplyRouter(t, batch, answeringUpstream(t, 503, down, "application/json"), answeringUpstream(t, 503, down, "application/json"))()
+	require.Equal(t, http.StatusOK, read.status, read.body)
+	var replies []routerWriteReply
+	require.NoError(t, json.Unmarshal([]byte(read.body), &replies), "a batch reply is an array: %s", read.body)
+	require.Len(t, replies, 2, read.body)
+	require.JSONEq(t, `"w1"`, string(replies[0].ID))
+	require.Equal(t, chainlib.RouterReplyOutcomeUnknown.Code, replies[0].Error.Code)
+	require.JSONEq(t, `7`, string(replies[1].ID))
+	require.Equal(t, chainlib.RouterReplyNoProviderAnswer.Code, replies[1].Error.Code)
 }
 
 // What the ticket leaves as it is (MAG-5232 tests 10 and 11). A node's 2xx JSON-RPC reply is

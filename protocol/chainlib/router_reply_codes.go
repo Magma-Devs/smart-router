@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 
 	"github.com/gofiber/fiber/v2"
+
+	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 )
 
 // RouterReplyCode is one of the router's own errors on JSON-RPC and Tendermint RPC: its name, which
@@ -104,13 +106,13 @@ func ConvertToJsonRpcRouterBatchReply(requestBody []byte, replyFor func(request 
 // in the batch's order. A request with no id gets none, and a batch with no such request gets no
 // reply at all: nil. Any other body that opens an array gets one object with id null.
 func jsonRPCReplyTo(requestBody []byte, errorFor func(request []byte) any, fallback string) []byte {
-	trimmed := bytes.TrimSpace(requestBody)
+	trimmed := bytes.TrimSpace(rpcInterfaceMessages.TrimUTF8BOM(requestBody))
 	members, isBatch := batchMembers(trimmed)
 	if !isBatch {
 		if len(trimmed) > 0 && trimmed[0] == '[' {
 			return marshalOr(fiber.Map{"jsonrpc": "2.0", "id": json.RawMessage("null"), "error": errorFor(nil)}, fallback)
 		}
-		return marshalOr(fiber.Map{"jsonrpc": "2.0", "id": routerReplyID(requestBody), "error": errorFor(trimmed)}, fallback)
+		return marshalOr(fiber.Map{"jsonrpc": "2.0", "id": routerReplyID(trimmed), "error": errorFor(trimmed)}, fallback)
 	}
 	replies := make([]fiber.Map, 0, len(members))
 	for _, member := range members {
@@ -124,33 +126,22 @@ func jsonRPCReplyTo(requestBody []byte, errorFor func(request []byte) any, fallb
 	return marshalOr(replies, fallback)
 }
 
-// batchMembers is a batch's requests the way the parser reads a batch: the object members of a
-// non-empty array, in order, with a null member skipped. ok is false for any other body: a single
-// request, an empty array, one that does not parse, and one with a member that is neither an object
-// nor null.
+// batchMembers is a batch's members the way the parser reads a batch
+// (rpcInterfaceMessages.ParseJsonRPCMsgWithBatchFlag): a UTF-8 byte order mark dropped, and every
+// member of a non-empty array the parser accepts, in order, a null one included. ok is false for any
+// other body: a single request, an empty array, and one the parser refuses.
 func batchMembers(requestBody []byte) (members []json.RawMessage, ok bool) {
-	trimmed := bytes.TrimSpace(requestBody)
-	if len(trimmed) == 0 || trimmed[0] != '[' {
+	parsed, isBatch, err := rpcInterfaceMessages.ParseJsonRPCMsgWithBatchFlag(requestBody)
+	if err != nil || !isBatch || len(parsed) == 0 {
 		return nil, false
 	}
-	var all []json.RawMessage
-	if json.Unmarshal(trimmed, &all) != nil || len(all) == 0 {
+	if json.Unmarshal(rpcInterfaceMessages.TrimUTF8BOM(requestBody), &members) != nil || len(members) != len(parsed) {
 		return nil, false
-	}
-	for _, member := range all {
-		opening := bytes.TrimSpace(member)
-		if bytes.Equal(opening, []byte("null")) {
-			continue
-		}
-		if len(opening) == 0 || opening[0] != '{' {
-			return nil, false
-		}
-		members = append(members, member)
 	}
 	return members, true
 }
 
-// requestID is a batch member's id, and whether it has one.
+// requestID is a batch member's id, and whether it has one: a null member has none.
 func requestID(member []byte) (json.RawMessage, bool) {
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(member, &fields) != nil {
