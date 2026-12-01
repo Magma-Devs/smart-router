@@ -8,6 +8,20 @@ Versions follow [Semantic Versioning](https://semver.org/). Commit hashes
 in `### Changes` link to the canonical commit on GitHub via reference-style
 links collected at the bottom of each section.
 
+## v1.7.6 — 2026-12-01
+
+### Highlights
+
+Version 1.7.6 addresses connection lifecycle management within the RPC client and endpoint state tracker to prevent resource leaks during upstream instability. The router now actively preserves established JSON-RPC subscriptions when an upstream provider experiences temporary state changes or network interruptions. Alongside this subscription fix, the release corrects a bug that previously allowed interrupted requests to hang indefinitely. The gateway now explicitly finishes dropped calls, returning appropriate terminal states to the caller and freeing internal memory. For integrators, these fixes ensure more predictable client behavior and cleaner connection teardowns when upstream nodes fail.
+
+### Changes
+
+#### Bug fixes
+- fix(endpointstate,rpcclient): preserve subscriptions and finish dropped calls (MAG-5934) ([#867]) [`17c04841`]
+
+[#867]: https://github.com/magma-Devs/smart-router/pull/867
+[`17c04841`]: https://github.com/magma-Devs/smart-router/commit/17c04841e77ebd603a47281ab6a247a68317b404
+
 ## v1.7.5 — 2026-12-01
 
 ### Highlights
