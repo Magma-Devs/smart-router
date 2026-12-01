@@ -60,8 +60,6 @@ func TestStateReason_AddRemoveClearAndUsable(t *testing.T) {
 	require.Equal(t, 0, e.ClearStateReasons())
 }
 
-// ResetHealth is what a successful relay, the epoch tick and the old debug reset call. It owns the
-// event slot only.
 // The operator reset clears the probe loop's state reasons and keeps verification-inconclusive, which
 // verification alone owns: the reset runs no check, so a url held for want of one stays held
 // (MAG-5134).
@@ -78,6 +76,8 @@ func TestStateReason_OperatorResetKeepsVerificationInconclusive(t *testing.T) {
 	require.False(t, e.IsUsable(), "the url is still out of rotation")
 }
 
+// ResetHealth is what a successful relay, the epoch tick and the old debug reset call. It owns the
+// event slot only.
 func TestStateReason_SurvivesResetHealth(t *testing.T) {
 	e := stalledEndpoint(t)
 	e.ResetHealth()
