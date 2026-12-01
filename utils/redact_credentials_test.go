@@ -18,9 +18,9 @@ func TestRedactCredentials(t *testing.T) {
 		{"a registered key, anywhere", "api key " + key + " is not allowed", "api key " + RedactedMark + " is not allowed"},
 		{"a registered key in a scheme-less path", "node.example/v2/" + key, "node.example/v2/" + RedactedMark},
 		{"userinfo", "https://user:p4ssw0rd@node.example/v2/x", "https://node.example/v2/x"},
-		{"a key-like path segment", "https://mainnet.infura.io/v3/9aa3d95b3bc440fa88ea12eaa4456161", "https://mainnet.infura.io/v3/" + RedactedMark},
+		{"a key-like path segment", "https://node.example/v3/0123456789012345678901234567890123", "https://node.example/v3/" + RedactedMark},
 		{"a credential query parameter", "https://node.example/rpc?apikey=abc&chain=sui", "https://node.example/rpc?apikey=" + RedactedMark + "&chain=sui"},
-		{"a key-like query value", "https://node.example/rpc?k=9aa3d95b3bc4&chain=sui", "https://node.example/rpc?k=" + RedactedMark + "&chain=sui"},
+		{"a key-like query value", "https://node.example/rpc?k=aaaa1111bbbb&chain=sui", "https://node.example/rpc?k=" + RedactedMark + "&chain=sui"},
 		{"a url inside text", "called https://u:p@node.example/x?token=t1 and failed", "called https://node.example/x?token=" + RedactedMark + " and failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
