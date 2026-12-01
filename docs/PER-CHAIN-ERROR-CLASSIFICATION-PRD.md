@@ -499,10 +499,10 @@ Checked per interface the row applies to:
   or `C4` row.
 - `code: 429`, number or string: a 429 code inside a 2xx body is unknown (Part IV decision 1).
 - `contains`/`regex` matching an `HTTP <status>: ` prefix of a status the status decides, grpc-go's
-  "unexpected HTTP status code received from server", or, on `rest` and `graphql` until MAG-5253
-  removes the router's route rows, a route-refusal phrase ("endpoint not found", "route not found",
-  "path not found", "method not allowed", in `genericErrorMappings`), whatever status the row
-  names.
+  "unexpected HTTP status code received from server", or, on `rest` and `graphql` while the router's
+  generic REST table still holds its route rows (MAG-5253 kept them, #813), a route-refusal phrase
+  ("endpoint not found", "route not found", "path not found", "method not allowed", in
+  `genericErrorMappings`), whatever status the row names.
 
 ### 4.4 Source and evidence
 
@@ -898,7 +898,7 @@ there lands; until then they assert main's order with spec rows in place of the 
   Agave `-32005` "Node is behind by 429 slots"; a rate-limit phrase inside gRPC 3/5/10/11/12 stays
   with its code row. Fail validation: `{status: 402, contains}`, `{status: 429, code}`,
   `{status: "PERMISSION_DENIED", contains}`, `{status: "RESOURCE_EXHAUSTED", contains}` on a row
-  that isn't `C2` `over_limit` or `C4`, `{contains: "route not found"}` on `rest` before MAG-5253.
+  that isn't `C2` `over_limit` or `C4`, `{contains: "route not found"}` on `rest` while the route rows stay.
   Relay-policy: a stateful write whose every answer is the min-fee rejection stops after fan-out and
   holds nothing off; a stateful write whose every copy matches a spec `C4` row is not sent again,
   because the row acts on reads only until MAG-5232 lands (invariant 1), and after MAG-5232 no
