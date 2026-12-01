@@ -753,10 +753,11 @@ func (c *Client) reconnect(ctx context.Context) error {
 // and subscription notifications to registered subscriptions.
 func (c *Client) dispatch(codec ServerCodec) {
 	var (
-		lastOp      *requestOp  // tracks last send operation
-		reqInitLock = c.reqInit // nil while the send lock is held
-		conn        = c.newClientConn(codec)
-		reading     = true
+		lastOp          *requestOp  // tracks last send operation
+		pendingWriteErr error       // read failure while a still-pending write completes
+		reqInitLock     = c.reqInit // nil while the send lock is held
+		conn            = c.newClientConn(codec)
+		reading         = true
 	)
 	defer func() {
 		close(c.closing)
@@ -785,6 +786,17 @@ func (c *Client) dispatch(codec ServerCodec) {
 
 		case err := <-c.readErr:
 			conn.handler.log.Debug("RPC connection read error", "err", err)
+			// Preserve the in-flight operation for a possible write-side reconnect.
+			// If the write succeeds instead, reqSent must deliver this read error:
+			// close excludes lastOp, so otherwise its waiter would be orphaned.
+			if lastOp != nil {
+				for _, id := range lastOp.ids {
+					if conn.handler.respWait[string(id)] == lastOp {
+						pendingWriteErr = err
+						break
+					}
+				}
+			}
 			conn.close(err, lastOp)
 			reading = false
 
@@ -803,6 +815,7 @@ func (c *Client) dispatch(codec ServerCodec) {
 			go c.read(newcodec)
 			reading = true
 			conn = c.newClientConn(newcodec)
+			pendingWriteErr = nil
 			// Re-register the in-flight request on the new handler
 			// because that's where it will be sent.
 			conn.handler.addRequestOp(lastOp)
@@ -819,7 +832,11 @@ func (c *Client) dispatch(codec ServerCodec) {
 				// Remove response handlers for the last send. When the read loop
 				// goes down, it will signal all other current operations.
 				conn.handler.removeRequestOp(lastOp)
+			} else if pendingWriteErr != nil {
+				lastOp.err = pendingWriteErr
+				close(lastOp.resp)
 			}
+			pendingWriteErr = nil
 			// Let the next request in.
 			reqInitLock = c.reqInit
 			lastOp = nil
