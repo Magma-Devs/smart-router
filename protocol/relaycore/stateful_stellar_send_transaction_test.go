@@ -10,6 +10,7 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
+	"github.com/magma-Devs/smart-router/protocol/chainlibtest/fixture"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 )
 
@@ -30,7 +31,7 @@ func newStatefulStellarProcessor(t *testing.T, providers ...string) *RelayProces
 	ctx := context.Background()
 	chainParser, err := chainlib.NewChainParser("jsonrpc")
 	require.NoError(t, err)
-	chainParser.SetSpec(chainlib.CreateMockStellarSpec("XLMT"))
+	chainParser.SetSpec(fixture.CreateMockStellarSpec("XLMT"))
 	chainMsg, err := chainParser.ParseMsg("", []byte(`{"method":"sendTransaction","params":{"transaction":"AAAAAg=="}}`), http.MethodPost, nil, extensionslib.ExtensionInfo{})
 	require.NoError(t, err)
 	protocolMessage := chainlib.NewProtocolMessage(chainMsg, nil, nil, "dapp", "127.0.0.1")

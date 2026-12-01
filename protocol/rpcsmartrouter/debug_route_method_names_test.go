@@ -10,6 +10,7 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
+	"github.com/magma-Devs/smart-router/protocol/chainlibtest"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/relaycore"
 	"github.com/magma-Devs/smart-router/protocol/relaycoretest"
@@ -56,7 +57,7 @@ func TestRequestNamedByURL(t *testing.T) {
 func TestDebugRelayErrors_NameARequestAsRelayEndDoes(t *testing.T) {
 	rand.InitRandomSeed()
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(context.Background(), "COSMOSHUB", spectypes.APIInterfaceRest, noop, nil, "../../", nil)
+	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(context.Background(), "COSMOSHUB", spectypes.APIInterfaceRest, noop, nil, "../../", nil)
 	if closeServer != nil {
 		t.Cleanup(closeServer)
 	}
@@ -110,7 +111,7 @@ func TestDebugRelayErrors_KeepABodyNamedRequestsNameAsRelayEndDoes(t *testing.T)
 		{"ETH1", spectypes.APIInterfaceJsonRPC},
 		{"COSMOSHUB", spectypes.APIInterfaceTendermintRPC},
 	} {
-		chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(context.Background(), listener.chainID, listener.apiInterface, noop, nil, "../../", nil)
+		chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(context.Background(), listener.chainID, listener.apiInterface, noop, nil, "../../", nil)
 		if closeServer != nil {
 			t.Cleanup(closeServer)
 		}

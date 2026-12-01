@@ -202,6 +202,11 @@ func ShouldRetryErrorWithContext(err error, chainFamily common.ChainFamily, tran
 	if errors.Is(err, common.UnservedGRPCCallError) {
 		return false
 	}
+	// A refused HTTP request is a transport rate limit even when its JSON-RPC
+	// body reuses a permanent code such as -32005. Another provider may answer.
+	if errors.Is(err, common.StatusCodeError429) {
+		return true
+	}
 
 	// Check wrapped error types (these wrap the original error with retry intent)
 	if IsUnsupportedMethodErrorType(err) {

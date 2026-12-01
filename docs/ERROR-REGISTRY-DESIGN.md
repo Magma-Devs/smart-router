@@ -6,6 +6,11 @@ Four layers, each with a dedicated router error code range.
 
 > **Retryable** means: retrying the same relay (with the same parameters) to a different endpoint/provider has a chance of succeeding. `Yes` = retry on a different provider. `No` = do not retry.
 
+A typed upstream HTTP 429 permits another provider attempt within the configured
+retry limit. A JSON-RPC body inside that refused HTTP response can reuse a code
+such as `-32005`; it does not make the transport rate limit permanent. A JSON-RPC
+error in an HTTP 200 response keeps its registry retry verdict.
+
 ### Reserved Codes
 
 | Code | Name | Description | Retryable |
@@ -230,7 +235,7 @@ The first row that matches decides; a reply no row matches is `UNKNOWN_ERROR`.
 
 ### Chain Families
 
-A chain's family comes from its spec's imports. `protocol/common/error_registry.go` names the family of each spec that imports nothing (`rootChainFamilies`); when the router loads its spec catalog (`statetracker.RegisterForSpecUpdatesOrSetStaticSpecsWithToken`), `RegisterChainFamilies` gives every other spec the family of its first import that has one, through the imports' own imports. HOD1 imports ETH1 and is `EVM`; PEP imports DOGE, which imports BTC, and is `Bitcoin`; CANTO imports ETH1 before the Cosmos SDK specs and is `EVM`, EVMOS imports COSMOSSDK50 first and is `CosmosSDK`. A spec added to lava-specs is classified with its parent's rows without a router release, and a spec with imports is never listed by hand, so its family cannot disagree with them (MAG-5246).
+A chain's family comes from its spec's imports. `protocol/common/error_registry.go` names the family of each spec that imports nothing (`rootChainFamilies`); when the router loads its spec catalog (`staticspec.Load`), `RegisterChainFamilies` gives every other spec the family of its first import that has one, through the imports' own imports. HOD1 imports ETH1 and is `EVM`; PEP imports DOGE, which imports BTC, and is `Bitcoin`; CANTO imports ETH1 before the Cosmos SDK specs and is `EVM`, EVMOS imports COSMOSSDK50 first and is `CosmosSDK`. A spec added to lava-specs is classified with its parent's rows without a router release, and a spec with imports is never listed by hand, so its family cannot disagree with them (MAG-5246).
 
 `GetChainFamilyOrDefault` returns `ChainFamilyUnknown` (a dedicated sentinel, NOT `EVM`) when a chain has no family — Tier-2 lookups against the sentinel intentionally miss so classification falls through to transport-scoped Tier-1 matchers rather than silently inheriting another family's semantics. The REST chain rows (Tier 2b) are the exception: a chain with no family keeps every node software's, as every chain had them before MAG-5253 (§9.1), and the router warns at startup that the chain has no family.
 
@@ -718,6 +723,8 @@ _Blocked on protocol upgrade: sdkerrors carry ABCI codes used in the gRPC wire f
 
 12. **A Bitcoin not-found is asked of one more provider, then answered (MAG-4448).** bitcoind's -5 not-found replies, "No such mempool or blockchain transaction" and "Transaction not in mempool" (`CHAIN_TX_NOT_FOUND`), "Block not found" and "Block hash not found" (`CHAIN_BLOCK_NOT_FOUND`), follow the rulebook's not-found rule (`common.IsNotFoundAnswer`). On a single read, one more provider is asked after the first not-found. If it has the data, its answer goes to the client. If it also says not found, the request ends at once (`relaypolicy`, `NotFound`), without waiting for an attempt still out: the client gets the first not-found, inside the node's 500 for a JSON-RPC 1.0 request, and the request counts as a success. Each not-found attempt counts as an answer, and no provider takes a strike, an availability failure or an error mark: the direct dispatcher scores the attempt as data scope, then hands the relay processor the 500's body as the node's reply, as the same reply inside a 200 already is. After the first not-found, no attempt is sent while another is still out, neither a retry nor a hedge, so a third provider is not asked while the second may still answer. A provider that fails without answering is not the one more provider: the request goes on to another, within the error limit. Nor is one that stays silent for a whole attempt window, counted from its dispatch: the ticker then sends one hedge in its place, so a silent provider holds the read for at most about two windows, not the whole budget. A retry after an answer still waits for a silent provider, so a slow first provider and its hedge stay two calls. Only one such hedge is sent: if it too fails without answering while the silent provider is still out, the request waits for that one. Every other -5 and -8 reply still fails over up to the error limit, the -8 height past the tip (the behind row, rulebook Reference Q146) and Zebra's -8 "Block not found" included. Other chains' not-found replies are unchanged, and so are writes, which are stateful broadcasts.
 
+13. **A JSON-RPC null for a block named by its number is asked of one more provider, then answered (MAG-5933).** A single read that names a block by its number and is answered `"result": null` in a 2xx follows the same not-found rule as item 12. A load-balanced vendor whose nodes are not all at the head answers `eth_getBlockByNumber` and `eth_getBlockReceipts` with null for a block the chain has, and the router's own tip cannot tell that miss from the truth: a caller that reads the head from the provider furthest ahead names a block one or two past the router's tip, and the router has no fresh tip while its polls are stale. So every height is asked of one more provider. The direct dispatcher files the reply as `NODE_DATA_NOT_HELD` (data scope: no strike, no availability failure, no latency reward) and flags it a not-found answer (`RelayResult.IsNotFoundAnswer`). If the one more provider holds the block, its answer goes to the client. If it also answers null, the client gets the null as the answer, with no node-error header, and it is never cached. A null that is the truth, such as a block not produced yet, costs one extra call. Under cross-validation the null is an answer from the start and counts toward the quorum. A tag (`latest`, `safe`, `finalized`), a write, a batch and a subscription are served as before.
+
 ## 8. Chains Analyzed
 
 | Chain Family | Unique Error System? | Tier 2 Codes Needed? | Details |
@@ -1124,7 +1131,11 @@ body code or the status, the status put back ahead of the text on a JSON-RPC non
 `TestClassifyRecordKeepsTheLegacyFixturesVerdicts` holds every legacy fixture to it. The spec rows
 that match the record are MAG-5606's; the switch that lets them classify is MAG-5609's. The spec's
 `errors` section (`spectypes.ErrorsSection`: rows, shapes, `write_rows`, `plain_text`, `inherit`) is
-decoded and carried on `Spec.Errors`, not yet inherited or validated (MAG-5606, MAG-5604).
+decoded and carried on `Spec.Errors`, and validated at boot with `cmd/specvalidate`'s rules
+(lava-specs CI is to run them too): a section that fails, or one a chain imports, is replaced by a
+refused section, with no rows or shapes and none inherited, before the parser reads the spec
+(`specvalidate.Chain`, `smartrouter_spec_policy_fallback`; MAG-5847). It is not yet inherited
+(MAG-5606).
 
 **Answer rows** (`common.MatchAnswerRow`, PRD §2.2 `answer: true`) read a reply's answer rather than
 an error: a success row (`write: took_it`) or a not-found row (`C3 not_found`) names its methods and

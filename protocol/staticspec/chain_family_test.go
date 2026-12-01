@@ -1,4 +1,4 @@
-package statetracker
+package staticspec
 
 import (
 	"context"
@@ -34,7 +34,7 @@ func TestStaticSpecLoadGivesANewChainItsParentsFamily(t *testing.T) {
 
 	chainParser, err := chainlib.NewChainParser(spectypes.APIInterfaceJsonRPC)
 	require.NoError(t, err)
-	err = RegisterForSpecUpdatesOrSetStaticSpecsWithToken(
+	_, err = Load(
 		context.Background(),
 		chainParser,
 		[]string{"../../specs/", dir},
@@ -92,7 +92,7 @@ func TestStaticSpecLoadRegistersAChainThatServesEVMJSONRPC(t *testing.T) {
 		require.False(t, common.ChainScopeOf(tc.chainID).ServesEVMJSONRPC, "%s serves EVM JSON-RPC before its spec loads", tc.chainID)
 		chainParser, err := chainlib.NewChainParser(spectypes.APIInterfaceJsonRPC)
 		require.NoError(t, err)
-		err = RegisterForSpecUpdatesOrSetStaticSpecsWithToken(
+		_, err = Load(
 			context.Background(),
 			chainParser,
 			[]string{"../../specs/", dir},
