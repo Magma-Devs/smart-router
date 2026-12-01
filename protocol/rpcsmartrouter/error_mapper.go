@@ -150,10 +150,10 @@ func healthVerdictIn(err error, scope common.ChainScope, transport common.Transp
 // requestNeverSent reports whether err is a relay the router gave up on before the request reached
 // the node: a JSON gRPC request this node gave no method definition for (MAG-5675), one whose type
 // lookup this node failed, or one that is not JSON the method's message reads (MAG-5676). Such an
-// attempt tested nothing about the endpoint and cannot have delivered a write.
+// attempt tested nothing about the endpoint and cannot have delivered a write
+// (routersession.RequestNeverSent).
 func requestNeverSent(err error) bool {
-	return errors.Is(err, routersession.ErrNoMethodDescriptor) || errors.Is(err, routersession.ErrTypeLookupFailed) ||
-		errors.Is(err, routersession.ErrGRPCRequestNotValidJSON)
+	return routersession.RequestNeverSent(err)
 }
 
 // answerInsideStatusError returns the answer the JSON-RPC sender's 5xx carries in its body, flagged

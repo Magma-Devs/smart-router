@@ -621,6 +621,15 @@ var ErrTypeLookupFailed = errors.New("this node's lookup of a type the request n
 // send time finds the rest, and then nothing was sent to the node (MAG-5676).
 var ErrGRPCRequestNotValidJSON = errors.New("the request message is not valid JSON for the method")
 
+// RequestNeverSent reports whether err is an attempt the router gave up on before the request reached
+// the node: a JSON gRPC request this node gave no method definition for (ErrNoMethodDescriptor), one
+// whose type lookup this node failed (ErrTypeLookupFailed), or one that is not JSON the method's
+// message reads (ErrGRPCRequestNotValidJSON). Such an attempt tested nothing about the endpoint and
+// cannot have delivered a write (MAG-5134, MAG-5676).
+func RequestNeverSent(err error) bool {
+	return errors.Is(err, ErrNoMethodDescriptor) || errors.Is(err, ErrTypeLookupFailed) || errors.Is(err, ErrGRPCRequestNotValidJSON)
+}
+
 // DirectRPCPrewarmBudget bounds the readiness step that endpoint setup runs
 // before publishing connections.
 //

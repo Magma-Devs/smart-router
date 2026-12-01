@@ -149,8 +149,17 @@ func (rp *ResultsManagerInst) setErrorResponse(response *RelayResponse, protocol
 	// NODE_UNLISTED_SERVER_ERROR. Such an error is read by its status on the REST table, which is
 	// what the log line, the error metric and relay_end report (MAG-5490). Only an UNKNOWN_ERROR
 	// verdict is re-read, so every status the text rows name keeps its name.
+	//
+	// An attempt the router gave up on before sending the request (routersession.RequestNeverSent) is
+	// filed by the verdict its sender gave it (neverSentVerdict), before the text is read: its text
+	// names the router's own lookup or the request, so the rows read it as UNKNOWN_ERROR, or a
+	// lookup's timeout as the attempt's, and the endpoint was asked nothing (MAG-5134).
 	var classified *common.RouterError
-	if response.Err != nil {
+	neverSent := response.Err != nil && routersession.RequestNeverSent(response.Err)
+	switch {
+	case neverSent:
+		classified = neverSentVerdict(response.Err)
+	case response.Err != nil:
 		classified = common.ClassifyError(common.DetectConnectionError(response.Err), common.ChainFamilyUnknown, common.TransportGRPC, 0, response.Err.Error())
 		if status, ok := restUpstreamStatus(response.Err, protocolMessage); ok && classified == common.RouterErrorUnknown {
 			classified = common.ClassifyError(nil, common.GetChainFamilyOrDefault(rp.chainID), common.TransportREST, status, "")
@@ -177,13 +186,34 @@ func (rp *ResultsManagerInst) setErrorResponse(response *RelayResponse, protocol
 	// not a node-side error. Pass "" as chainErrorMessage so the chain_error_message
 	// structured field doesn't get polluted with sdkerrors strings. The full
 	// error still surfaces via the err argument.
-	common.LogCodedError("could not send relay to provider", response.Err, classified, rp.chainID, 0, "",
-		utils.Attribute{Key: "GUID", Value: rp.guid},
-		utils.Attribute{Key: "provider", Value: response.RelayResult.ProviderInfo.ProviderAddress},
-		utils.Attribute{Key: "statusCode", Value: response.RelayResult.StatusCode},
-		utils.Attribute{Key: "providerTrailer", Value: response.RelayResult.ProviderTrailer},
-	)
+	attributes := []utils.Attribute{
+		{Key: "GUID", Value: rp.guid},
+		{Key: "provider", Value: response.RelayResult.ProviderInfo.ProviderAddress},
+		{Key: "statusCode", Value: response.RelayResult.StatusCode},
+		{Key: "providerTrailer", Value: response.RelayResult.ProviderTrailer},
+	}
+	if neverSent {
+		// Nothing reached the provider: no fault of its own, and one line per request for a url held
+		// for want of a definition, so debug, under the sender's verdict (MAG-5134).
+		common.LogCodedNodeAnswer("relay not sent to provider", response.Err, classified, rp.chainID, 0, "", attributes...)
+	} else {
+		common.LogCodedError("could not send relay to provider", response.Err, classified, rp.chainID, 0, "", attributes...)
+	}
 	rp.protocolResponseErrors.AddError(RelayError{Err: response.Err, ProviderInfo: response.RelayResult.ProviderInfo, Response: response, RouterError: classified})
+}
+
+// neverSentVerdict is the verdict of an attempt the router never sent (routersession.RequestNeverSent):
+// the one its sender attached to the error, NODE_UNIMPLEMENTED for want of a method or type definition
+// and USER_INVALID_PARAMS for JSON the method's message does not read, or the same read from the
+// sentinel when the error carries none.
+func neverSentVerdict(err error) *common.RouterError {
+	if verdict := common.AsRouterError(err); verdict != nil {
+		return verdict
+	}
+	if errors.Is(err, routersession.ErrGRPCRequestNotValidJSON) {
+		return common.RouterErrorUserInvalidParams
+	}
+	return common.RouterErrorNodeUnimplemented
 }
 
 // restUpstreamStatus is the status a REST upstream answered with, when err is a REST attempt's

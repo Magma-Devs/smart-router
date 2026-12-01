@@ -134,6 +134,9 @@ type relayEndAttempt struct {
 	statusBody  []byte // the body of an upstream's error status on a transport attempt (a gateway's 503), read the same way
 	routerError *common.RouterError
 	transport   bool // a protocol error: no node reply came back
+	// notSentVerdict is the router's verdict on an attempt it never sent (requestNeverSent), which
+	// the attempt's own error_code leaves out: the relay's error_code reads it (notSentCode).
+	notSentVerdict *common.RouterError
 }
 
 type relayEndAttempts []relayEndAttempt
@@ -573,6 +576,22 @@ func (attempts relayEndAttempts) notSent() int {
 	return count
 }
 
+// notSentCode is the router's verdict on a relay none of whose attempts it sent (MAG-5134): the
+// verdict on its last attempt, NODE_UNIMPLEMENTED for want of a method or type definition from any
+// provider asked, USER_INVALID_PARAMS for JSON the method's message does not read. "" when an
+// attempt went out, or there is none.
+func (attempts relayEndAttempts) notSentCode() string {
+	if len(attempts) == 0 || attempts.notSent() != len(attempts) {
+		return ""
+	}
+	for i := len(attempts) - 1; i >= 0; i-- {
+		if verdict := attempts[i].notSentVerdict; verdict != nil {
+			return verdict.Name
+		}
+	}
+	return ""
+}
+
 // retryable is the router's verdict on the attempt's error, the registry's Retryable flag the
 // narrative lines print: whether another upstream may succeed where this one failed. An error the
 // registry did not classify takes UNKNOWN_ERROR's, as its error_code does.
@@ -632,6 +651,8 @@ func relayEndProtocolErrorAttempt(protocolError relaycore.RelayError, ranOutOfRo
 	// rows cannot read from its text.
 	if err := protocolError.GetError(); requestNeverSent(err) {
 		attempt.outcome, attempt.transport = attemptOutcomeNotSent, false
+		// The results manager files such an attempt by its sender's verdict (relaycore, MAG-5134).
+		attempt.notSentVerdict = protocolError.RouterError
 		attempt.routerError, attempt.errorCode = nil, ""
 		if verdict := common.AsRouterError(err); verdict != nil && errors.Is(err, routersession.ErrGRPCRequestNotValidJSON) {
 			attempt.routerError, attempt.errorCode = verdict, verdict.Name
@@ -691,6 +712,12 @@ func relayEndErrorCode(cause error, result *common.RelayResult, attempts relayEn
 		return common.RouterErrorBatchSizeExceeded.Name
 	case errors.Is(cause, common.SubscriptionNotFoundError):
 		return common.RouterErrorSubscriptionNotFound.Name
+	}
+	// A relay none of whose attempts went out failed on the router's verdict on them, which their
+	// own error_code leaves out (MAG-5134). Read before the cause's text, which can name a lookup's
+	// timeout the shape rows would read as the relay's.
+	if code := attempts.notSentCode(); code != "" {
+		return code
 	}
 	if connectionError := common.DetectConnectionError(cause); connectionError != nil {
 		return connectionError.Name

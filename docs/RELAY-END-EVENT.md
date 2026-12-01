@@ -188,9 +188,10 @@ For `no_answer`, `rejected_before_dispatch` and `router_error`, the first rule t
 | Pinned provider unavailable or already failed | `PROTOCOL_PROVIDER_UNAVAILABLE` |
 | Batch over the configured size (`chainlib.ErrBatchRequestSizeExceeded`) | `PROTOCOL_BATCH_SIZE_EXCEEDED` |
 | An unsubscribe of a subscription the client does not hold (`common.SubscriptionNotFoundError`) | `PROTOCOL_SUBSCRIPTION_NOT_FOUND` |
+| Every attempt is `not_sent` (MAG-5134) | the router's verdict on them: `NODE_UNIMPLEMENTED` for want of a gRPC method or type definition from any provider asked, `USER_INVALID_PARAMS` for JSON the method's message does not read. The attempts carry no code against their upstreams |
 | A connection-level error (deadline, cancel, refused, reset, DNS, TLS, EOF) | its code, e.g. `PROTOCOL_CONTEXT_DEADLINE` |
 | Otherwise, the last attempt that has a code (a cross-validation `insufficient-responses` lands here) | that attempt's `error_code` |
-| Nothing applies (a request that does not parse, or a relay whose every attempt is `not_sent` for want of a gRPC method or type definition) | `""`; `error` says why |
+| Nothing applies (a request that does not parse) | `""`; `error` says why |
 
 ## Subscription requests
 

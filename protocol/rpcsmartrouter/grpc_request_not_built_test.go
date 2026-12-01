@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -18,6 +21,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
+	"github.com/magma-Devs/smart-router/utils"
 )
 
 // grpcTestCounter sums the counter name over the test chain's series, every provider and method.
@@ -57,6 +61,16 @@ func TestGRPCListener_ARequestTheRouterCouldNotBuildCountsAgainstNoProvider(t *t
 	const providers = 3
 	mm := metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{})
 	withMetrics := func(server *RPCSmartRouterServer) { server.smartRouterEndpointMetrics = mm }
+	var codesMu sync.Mutex
+	codesCounted := map[string]int{}
+	common.SetErrorMetricsCallback(func(_ uint32, name, _ string, _ bool, _ string) {
+		codesMu.Lock()
+		defer codesMu.Unlock()
+		codesCounted[name]++
+	})
+	t.Cleanup(func() { common.SetErrorMetricsCallback(nil) })
+	captured := &lockedLog{}
+	t.Cleanup(utils.SetStdLogger(zerolog.New(captured).Level(zerolog.TraceLevel)))
 	read := captureRelayEnds(t)
 	var addrs []string
 	for range providers {
@@ -92,7 +106,8 @@ func TestGRPCListener_ARequestTheRouterCouldNotBuildCountsAgainstNoProvider(t *t
 		events := newRelayEndsSince(read, seen)
 		require.Len(t, events, 1, "%s: one relay_end", method)
 		require.Equal(t, relayOutcomeRejectedBeforeDispatch, relayEndField(t, events[0], "outcome"), "%s: no upstream was asked", method)
-		require.Equal(t, "", relayEndField(t, events[0], "error_code"), "%s: no code names an upstream", method)
+		require.Equal(t, common.RouterErrorNodeUnimplemented.Name, relayEndField(t, events[0], "error_code"),
+			"%s: the relay's code is the router's verdict on its attempts, which name none against their upstreams", method)
 		attempts, isList := relayEndField(t, events[0], "attempts").([]any)
 		require.True(t, isList, "%s: relay_end lists the attempts", method)
 		require.NotEmpty(t, attempts, method)
@@ -113,6 +128,15 @@ func TestGRPCListener_ARequestTheRouterCouldNotBuildCountsAgainstNoProvider(t *t
 		}
 		time.Sleep(200 * time.Millisecond) // a relay's counters are recorded asynchronously
 		require.Equal(t, before, counters(), "%s: [requests, failed, node errors] for the chain's providers", method)
+	}
+
+	// The attempts are filed by the sender's verdict, not by their text: nothing counts as
+	// UNKNOWN_ERROR, and no error line names a provider the router asked nothing (MAG-5134).
+	codesMu.Lock()
+	require.Zero(t, codesCounted[common.RouterErrorUnknown.Name], "counted %v", codesCounted)
+	codesMu.Unlock()
+	for _, line := range captured.snapshot() {
+		require.False(t, strings.Contains(line, `"level":"error"`) && strings.Contains(line, "grpc-node-"), "an error line names a provider: %s", line)
 	}
 
 	// The control: a binary request for the method is sent as it is, and the nodes refuse it.

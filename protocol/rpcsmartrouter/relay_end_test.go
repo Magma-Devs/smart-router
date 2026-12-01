@@ -721,6 +721,18 @@ func TestRelayEnd_ErrorCodeRules(t *testing.T) {
 		{"the budget ran out", context.DeadlineExceeded, nil, nil, common.RouterErrorContextDeadline.Name},
 		{"the last attempt's code", errors.New("failed relay, insufficient results"), nil, relayEndAttempts{{errorCode: "PROTOCOL_CONNECTION_REFUSED"}, {}, {errorCode: "PROTOCOL_CONNECTION_RESET"}, {}}, "PROTOCOL_CONNECTION_RESET"},
 		{"nothing to name", errors.New("invalid character"), nil, nil, ""},
+		// A relay none of whose attempts went out is the router's verdict on them (MAG-5134), even when
+		// the cause names a lookup's timeout; one attempt that went out leaves it to the rules after.
+		{
+			"every attempt not sent", fmt.Errorf("failed relay, insufficient results: %w", context.DeadlineExceeded), nil,
+			relayEndAttempts{{outcome: attemptOutcomeNotSent, notSentVerdict: common.RouterErrorNodeUnimplemented}, {outcome: attemptOutcomeNotSent, notSentVerdict: common.RouterErrorNodeUnimplemented}},
+			common.RouterErrorNodeUnimplemented.Name,
+		},
+		{
+			"one attempt went out", fmt.Errorf("failed relay, insufficient results: %w", context.DeadlineExceeded), nil,
+			relayEndAttempts{{outcome: attemptOutcomeNotSent, notSentVerdict: common.RouterErrorNodeUnimplemented}, {outcome: attemptOutcomeTimeout, errorCode: "PROTOCOL_CONTEXT_DEADLINE"}},
+			common.RouterErrorContextDeadline.Name,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
