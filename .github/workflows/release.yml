@@ -13,6 +13,9 @@ on:
         description: "Force-regenerate the CHANGELOG.md section for this version, replacing any existing one. Use when a tag was deleted and recreated from scratch so the stale section must be rebuilt from the new commit range."
         type: boolean
         default: false
+      lava_specs_ref:
+        description: "The lava-specs branch, tag or commit the image bundles (default main). A rebuild of a release passes the commit its release notes name."
+        default: main
 
 permissions:
   contents: read
@@ -214,6 +217,20 @@ jobs:
           # the tag, not at main+1.
           git checkout "${tag_commit}"
 
+      # The lava-specs commit the image bundles (MAG-5601): main, or the ref
+      # the dispatch names, resolved to one commit here so both platforms'
+      # images carry the same specs. Staged at lava-specs/ for dockers_v2's
+      # extra_files; gitignored, so goreleaser's clean-tree check still
+      # passes. Runs after the checkout back to the tag, which would reset an
+      # earlier stage, and names the pair in the release notes.
+      - name: Fetch the lava-specs commit the image bundles
+        id: lava_specs
+        env:
+          LAVA_SPECS_REF: ${{ inputs.lava_specs_ref || 'main' }}
+        run: |
+          commit="$(scripts/fetch-lava-specs.sh "$LAVA_SPECS_REF" lava-specs)"
+          printf '\n**Bundled lava-specs:** [Magma-Devs/lava-specs@%s](https://github.com/Magma-Devs/lava-specs/commit/%s)\n' "${commit:0:8}" "$commit" >> .release-notes/body.md
+
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
@@ -235,6 +252,7 @@ jobs:
           args: release --clean --timeout 90m --release-notes .release-notes/body.md
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LAVA_SPECS_COMMIT: ${{ steps.lava_specs.outputs.commit }}
 
       # Guard the SBOM integrity chain. GoReleaser 2.x folds sbom artifacts
       # into sha256sum.txt automatically, and cosign signs that file — so an

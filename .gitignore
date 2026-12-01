@@ -62,6 +62,8 @@ config/health_examples/health_template_gen.yml
 
 # Release notes extracted from CHANGELOG.md by the release workflow
 .release-notes/
+# The lava-specs commit an image build bundles, staged by scripts/fetch-lava-specs.sh (MAG-5601).
+/lava-specs/
 
 agent_docs/
 /readme-docs/
