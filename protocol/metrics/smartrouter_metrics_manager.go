@@ -126,6 +126,9 @@ type SmartRouterMetricsManager struct {
 	specLockEnforced               *prometheus.GaugeVec   // smartrouter_spec_lock_enforced
 	specPolicyFallback             *prometheus.GaugeVec   // smartrouter_spec_policy_fallback
 	specErrorsSectionDropped       *prometheus.CounterVec // smartrouter_spec_errors_section_dropped_total
+	specSourceInfo                 *prometheus.GaugeVec   // smartrouter_spec_source_info
+	specSourceFallback             *prometheus.GaugeVec   // smartrouter_spec_source_fallback
+	specSourceFallbackTotal        *prometheus.CounterVec // smartrouter_spec_source_fallback_total
 	providerVerificationFailed     *prometheus.GaugeVec   // smartrouter_provider_verification_failed
 	csmStickySessionsCount         *prometheus.GaugeVec   // smartrouter_csm_sticky_sessions
 	csmStickyClaims                *prometheus.CounterVec // smartrouter_csm_sticky_claims_total
@@ -658,12 +661,24 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 	}, []string{"spec", "apiInterface", "rule"}))
 	m.specPolicyFallback = registerOrReuse(prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "smartrouter_spec_policy_fallback",
-		Help: "1 while the chain runs on the router's own error rules (reduced coverage) because the boot check refused its spec's errors section or one it imports, 0 otherwise, per reason, as state since boot (PRD §5.6, MAG-5847). reason=schema_unknown: the router cannot read the section (an unknown schema_version or key). reason=rule_violation: the section breaks a validator rule (cmd/specvalidate, the validator lava-specs CI is to run as well, lava-specs #229). reason=dependency_invalid: a spec the chain imports, directly or not, has such a section, and its dependants fall back with it. reason=interface_not_bundled: the chain serves an interface its bundled spec does not declare (needs the bundled specs, MAG-5601; 0 until then). The section is dropped whole: the chain gets none of its spec rows or shapes, and the router's own rules decide. A chain with no errors section, its own or imported, is not reduced coverage and reads 0. Until the spec reader lands (MAG-5606) the router reads no chain's section at runtime, so a 1 changes no verdict yet: it says the section was refused, and the reader will start from that choice. Written at boot for every chain, interface and reason, 0 included, so an alert reads the value: the check runs before the first scrape. The log line \"Chain's errors section failed validation\" names each finding. Non-zero means the spec is wrong: fix the spec and restart.",
+		Help: "1 while the chain runs on the router's own error rules (reduced coverage) because the boot check refused its spec's errors section or one it imports, 0 otherwise, per reason, as state since boot (PRD §5.6, MAG-5847). reason=schema_unknown: the router cannot read the section (an unknown schema_version or key). reason=rule_violation: the section breaks a validator rule (cmd/specvalidate, the validator lava-specs CI is to run as well, lava-specs #229). reason=dependency_invalid: a spec the chain imports, directly or not, has such a section, and its dependants fall back with it. reason=interface_not_bundled: the chain serves an interface its bundled spec does not declare (needs the bundled specs, MAG-5601; 0 until then). reason=source_file_failed: the chain's file failed in a --use-static-spec source beside good ones, so the chain stays on its bundled spec, error rows included (MAG-5601). The section is dropped whole: the chain gets none of its spec rows or shapes, and the router's own rules decide. A chain with no errors section, its own or imported, is not reduced coverage and reads 0. Until the spec reader lands (MAG-5606) the router reads no chain's section at runtime, so a 1 changes no verdict yet: it says the section was refused, and the reader will start from that choice. Written at boot for every chain, interface and reason, 0 included, so an alert reads the value: the check runs before the first scrape. The log line \"Chain's errors section failed validation\" names each finding. Non-zero means the spec is wrong: fix the spec and restart.",
 	}, []string{"spec", "apiInterface", "reason"}))
 	m.specErrorsSectionDropped = registerOrReuse(prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "smartrouter_spec_errors_section_dropped_total",
-		Help: "Chains whose errors section the boot check dropped, once per chain and reason per process, whatever the number of interfaces it serves (PRD §5.6, MAG-5847). Reasons as smartrouter_spec_policy_fallback: schema_unknown, rule_violation, dependency_invalid, interface_not_bundled. Every reason is written at 0 for every chain at boot. The check runs once, before the first scrape, so read the value or smartrouter_spec_policy_fallback rather than increase().",
+		Help: "Chains whose errors section the boot check dropped, once per chain and reason per process, whatever the number of interfaces it serves (PRD §5.6, MAG-5847). Reasons as smartrouter_spec_policy_fallback: schema_unknown, rule_violation, dependency_invalid, interface_not_bundled, source_file_failed. Every reason is written at 0 for every chain at boot. The check runs once, before the first scrape, so read the value or smartrouter_spec_policy_fallback rather than increase().",
 	}, []string{"chain_id", "reason"}))
+	m.specSourceInfo = registerOrReuse(prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "smartrouter_spec_source_info",
+		Help: "1 for each spec source the router loaded at boot, as state since boot (PRD §6, MAG-5601). kind=bundled: the lava-specs commit the router's image bundles, which it boots on with no --use-static-spec and whose error rows it always uses. kind=url: a GitHub or GitLab repository given with --use-static-spec, loaded over the bundle for its api definitions; kind=folder: a folder or file given the same way. commit: the bundle's SPEC_COMMIT, the commit a repository archive names, or unknown (a folder without SPEC_COMMIT, a repository the listing API served). A source that failed is not named: smartrouter_spec_source_fallback says so, and the bundle is.",
+	}, []string{"kind", "source", "commit"}))
+	m.specSourceFallback = registerOrReuse(prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "smartrouter_spec_source_fallback",
+		Help: "1 while the --use-static-spec sources failed as a whole and the router runs on its bundled specs for every chain, 0 otherwise, per reason, as state since boot (PRD §5.6, MAG-5601). reason=host_unreachable: no answer from the host, or a status other than 404. reason=ref_not_found: a 404, or a local path that does not exist. reason=not_archive: what the host served is no archive. reason=no_spec_parsed: nothing in the source parsed. Written at boot for every reason, 0 included, so an alert reads the value. The log line \"Spec source failed\" names the source and the cause. Non-zero means the source is wrong or down: fix it and restart.",
+	}, []string{"reason"}))
+	m.specSourceFallbackTotal = registerOrReuse(prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "smartrouter_spec_source_fallback_total",
+		Help: "Times the --use-static-spec sources failed as a whole and the router fell back to its bundled specs, per reason (PRD §5.6, MAG-5601). Reasons as smartrouter_spec_source_fallback. Every reason is written at 0 at boot. The router loads its specs once, before the first scrape, so read the value or smartrouter_spec_source_fallback rather than increase().",
+	}, []string{"reason"}))
 	m.providerVerificationFailed = registerOrReuse(prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "smartrouter_provider_verification_failed",
 		Help: "While a configured provider is failing a verification: the unix time in seconds the failure started, labelled with the check it fails. A provider that moves to another check in the same scope and service keeps its start. scope=provider: the provider is out of the pairing (failed at boot, or demoted by the epoch re-verifier). scope=service: the provider still serves but lost one add-on or extension (service) to that check; service=websocket: it serves no subscriptions, every ws(s) url refused or none configured (check missing-url). scope=url: the provider still serves but one of its node urls was refused, whole (no service) or for one service another url still serves; a refused ws(s) url is service=websocket. scope=none: a check the spec gives severity Warning is failing, and nothing was switched off. severity: Fail when the failure takes an http(s) url or the provider out, PartialFail when it switches off only that service (a ws(s) url carries only the websocket), Warning when it switches off nothing. The series exists only while the failure lasts. check is the spec verification's name, or latest-block, unsupported-addon, connect, config, missing-url, not-run, rate-limited, unknown. A failing provider, service or url (not missing-url, which only a config change fixes) is retried from --verification-retry-delay (30s), doubling to --verification-retry-max-delay (15m), and from 2s doubling to 3m while its chain is dark; a Warning check is re-checked every 15m epoch. Size alert windows above 15m.",
@@ -1949,6 +1964,38 @@ func (m *SmartRouterMetricsManager) SetSpecPolicyFallback(chainId, apiInterface 
 	}
 	if _, counted := m.specSectionsDropped.LoadOrStore(chainId+"\x00"+fallback, true); !counted {
 		incCounter(m.specErrorsSectionDropped, chainId, fallback)
+	}
+}
+
+// SetSpecSourceInfo publishes one spec source the router loaded (PRD §6, MAG-5601):
+// smartrouter_spec_source_info{kind, source, commit} = 1.
+func (m *SmartRouterMetricsManager) SetSpecSourceInfo(kind, source, commit string) {
+	if m == nil {
+		return
+	}
+	setGauge(m.specSourceInfo, 1, kind, source, commit)
+}
+
+// SetSpecSourceFallback publishes whether the spec sources failed as a whole (PRD §5.6, MAG-5601):
+// smartrouter_spec_source_fallback is 1 for the reason the router runs on its bundled specs and 0 for
+// every other reason in reasons, all of them 0 when fallback is "".
+// smartrouter_spec_source_fallback_total counts the fallback, with every reason written at 0.
+func (m *SmartRouterMetricsManager) SetSpecSourceFallback(reasons []string, fallback string) {
+	if m == nil {
+		return
+	}
+	for _, reason := range reasons {
+		value := 0.0
+		if reason == fallback {
+			value = 1
+		}
+		setGauge(m.specSourceFallback, value, reason)
+		if m.specSourceFallbackTotal != nil {
+			m.specSourceFallbackTotal.WithLabelValues(reason).Add(0)
+		}
+	}
+	if fallback != "" {
+		incCounter(m.specSourceFallbackTotal, fallback)
 	}
 }
 
