@@ -1464,14 +1464,13 @@ func (g *GRPCDirectRPCConnection) initialize(ctx context.Context) error {
 	// Bound reflection-timeout before anything derives a context from it. It budgets
 	// every descriptor lookup (lookupService) and, multiplied, the warm-up sweep, so
 	// an out-of-bounds value is not cosmetic: a nanosecond fails every lookup on the
-	// endpoint for as long as it is configured, and there is no later check to catch
-	// it — common.GrpcConfig.Validate defines these bounds but has no caller on any
-	// path that reaches here, and the static-provider validation only checks the URL.
+	// endpoint for as long as it is configured.
 	//
-	// Only the timeout half of Validate is applied. The rest of it requires a
-	// descriptor-set path for "hybrid", which DescriptorSourceForNode deliberately
-	// tolerates by degrading to reflection, so running all of Validate here would
-	// reject configurations that work today.
+	// Boot checks the whole grpc-config (common.GrpcConfig.Validate, through
+	// GRPCConfigRefusals) and keeps an invalid url only where its chain has no valid
+	// static url. This is what fails such a url, and any connection a test or a tool
+	// builds, before it dials. The rest of Validate is the descriptor source's own
+	// load below.
 	if err := g.nodeUrl.GrpcConfig.ValidateReflectionTimeout(); err != nil {
 		return err
 	}

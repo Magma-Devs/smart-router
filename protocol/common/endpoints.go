@@ -573,14 +573,13 @@ func (gc *GrpcConfig) Validate() error {
 
 // ValidateReflectionTimeout checks the reflection-timeout bounds on their own.
 //
-// Split out of Validate because the request path needs exactly this check and
-// nothing else. GetReflectionTimeout is what budgets gRPC descriptor lookups, so
-// an out-of-bounds value there is not cosmetic: a nanosecond timeout fails every
-// lookup on the endpoint, and a multi-minute one holds a pooled client for that
-// long. Validate as a whole cannot stand in here — it also requires a descriptor-set
-// path for "hybrid", which DescriptorSourceForNode tolerates by degrading to
-// reflection. The router refuses a url with that config (routersession.GRPCConfigRefusals); the
-// connection path, which tests and tools also build, keeps to this narrower check.
+// Split out of Validate because the connection path needs exactly this check: the
+// rest of Validate, an unknown descriptor-source or "file" with no path, is what
+// loading the descriptor source rejects there (DescriptorSourceForNode).
+// GetReflectionTimeout is what budgets gRPC descriptor lookups, so an out-of-bounds
+// value there is not cosmetic: a nanosecond timeout fails every lookup on the
+// endpoint, and a multi-minute one holds a pooled client for that long. Boot checks
+// the whole of Validate for each gRPC node url (routersession.GRPCConfigRefusals).
 func (gc *GrpcConfig) ValidateReflectionTimeout() error {
 	// Bound what GetReflectionTimeout will actually return, which is the 5s default
 	// for anything <= 0. Rejecting a value the getter never yields would make a

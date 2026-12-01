@@ -35,8 +35,6 @@ func TestProbeVerdictConfigFor_SourcesLagToleranceFromConsistency(t *testing.T) 
 	})
 }
 
-// recordingAppender captures AppendProbeData calls so tests can assert the one-sample-per-provider
-// rule and the fed values.
 // A gRPC url whose poll fails only because no provider of the chain has given a definition of the
 // poll method has a height nobody can read; the url itself may be fine. Unknown is not dead: it is
 // left out of its provider's sample, as a held-off url is, instead of feeding the provider
@@ -71,6 +69,8 @@ func TestProbeCycle_EndpointWithNoMethodDefinitionIsNotScoredUnavailable(t *test
 	require.Equal(t, 0.0, calls[0].availability, "an endpoint whose polls fail for any other reason is still unavailable")
 }
 
+// recordingAppender captures AppendProbeData calls so tests can assert the one-sample-per-provider
+// rule and the fed values.
 type recordingAppender struct {
 	calls []probeCall
 }
