@@ -129,16 +129,7 @@ func LoadPath(path string) (map[string]Loaded, error) {
 			if err := json.Unmarshal(raw, &spec); err != nil {
 				return nil, fmt.Errorf("%s: %w", file, err)
 			}
-			entry := Loaded{Spec: spec, File: file}
-			var keys struct {
-				Errors json.RawMessage `json:"errors"`
-			}
-			if err := json.Unmarshal(raw, &keys); err == nil && len(keys.Errors) > 0 && string(keys.Errors) != "null" {
-				if _, err := DecodeSectionStrict(keys.Errors); err != nil {
-					entry.Strict = &Finding{Spec: spec.Index, Rule: "4.1/schema", Reason: ReasonSchemaUnknown, Detail: err.Error()}
-				}
-			}
-			loaded[spec.Index] = entry
+			loaded[spec.Index] = Loaded{Spec: spec, File: file, Strict: strictFinding(spec)}
 		}
 	}
 	return loaded, nil
@@ -154,26 +145,9 @@ func Validate(loaded map[string]Loaded) []Finding {
 		indexes = append(indexes, index)
 	}
 	sort.Strings(indexes)
-	var findings []Finding
+	findings := make([]Finding, 0, len(indexes))
 	for _, index := range indexes {
-		entry := loaded[index]
-		if entry.Strict != nil {
-			findings = append(findings, *entry.Strict)
-			continue
-		}
-		served, missing := ServedInterfaces(specs, index)
-		if len(missing) > 0 {
-			// Its interfaces can't be known, so §2.2's interface check can't run: say so rather than
-			// pass the section unchecked.
-			served = nil
-			if entry.Spec.Errors != nil {
-				findings = append(findings, Finding{
-					Spec: index, Rule: "4.1/imports", Reason: ReasonDependencyInvalid,
-					Detail: fmt.Sprintf("imports %s, which is not among the specs read: validate the spec with its imports", strings.Join(missing, ", ")),
-				})
-			}
-		}
-		findings = append(findings, Section(entry.Spec, served)...)
+		findings = append(findings, own(specs, index, loaded[index].Strict)...)
 	}
 	return findings
 }
