@@ -510,8 +510,9 @@ type UpstreamGRPCPool struct {
 	descriptors *grpcEndpointDescriptors
 }
 
-// grpcReconnectPolicy keeps the gRPC pool's reconnect as it was before the two pools shared
-// one implementation; see reconnectPolicy for what each field does.
+// grpcReconnectPolicy retains per-attempt reconnect results and replacement dials even
+// when another channel is healthy. gRPC channels recover internally and are not pruned
+// like dead WebSocket sockets. See docs/DEDUPLICATION-FOLLOWUPS.md (MAG-4924).
 var grpcReconnectPolicy = reconnectPolicy{}
 
 // NewUpstreamGRPCPool creates a new gRPC connection pool for streaming
