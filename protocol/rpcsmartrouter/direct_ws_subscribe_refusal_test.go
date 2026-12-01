@@ -214,7 +214,8 @@ func TestWSSubscribe_ACometBFTNodeAtItsSubscriberLimitIsHeldOffForSubscriptionsA
 	t.Cleanup(cancel)
 
 	_, _, err := manager.StartSubscription(ctx, tendermintSubscribe("tm.event='NewBlock'"), "dapp", "1.1.1.1", "client-a", nil)
-	require.Error(t, err, "the first url is chosen first, and refuses")
+	require.NoError(t, err, "the first url is chosen first, and refuses; the subscribe moves on to the other url")
+	require.Equal(t, 1, other.subscribeCount("tm.event='NewBlock'"), "the other url took the subscription")
 	require.True(t, manager.subscriptionHoldoffs().HeldOff(full.URL(), full.URL()), "held off for subscriptions")
 	require.False(t, registry.HeldOff(full.URL(), full.URL()), "and nowhere the url's relays or chain tracker read")
 	require.Empty(t, opt.snapshotFailures(), "the node answered; it is not scored")

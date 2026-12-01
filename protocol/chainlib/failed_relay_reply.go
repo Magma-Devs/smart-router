@@ -166,8 +166,8 @@ func sendFailedRelayReply(fiberCtx *fiber.Ctx, reply failedRelayReply, metadata 
 
 // loggedReply is the reply as the request log records it: capped, and redacted, as any other
 // log field. The cap redacts what it cuts (parser.CapStringLen); the log layer redacts the rest.
-func loggedReply(body []byte) string {
-	return parser.CapStringLen(string(body))
+func loggedReply(body string) string {
+	return parser.CapStringLen(body)
 }
 
 func marshalOr(value any, fallback string) []byte {

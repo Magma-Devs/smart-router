@@ -154,7 +154,7 @@ func NewRelayProcessor(
 		startedAt:                    time.Now(),
 		crossValidationParams:        crossValidationParams,
 		responses:                    make(chan *RelayResponse, responseBufferSize(selection, crossValidationParams)), // buffered to prevent blocking
-		ResultsManager:               NewResultsManager(guid, chainID),
+		ResultsManager:               newResultsManager(guid, chainID, selection == CrossValidation),
 		guid:                         guid,
 		debugRelay:                   relayStateMachine.GetDebugState(),
 		metricsInf:                   metricsInf,
@@ -679,7 +679,9 @@ func (rp *RelayProcessor) GetResultsSummary() ResultsSummary {
 }
 
 // notFoundAnswers counts the node errors that answer a single stateless read with a not-found the
-// not-found rule treats as the answer (common.IsNotFoundAnswer; rulebook R-F, MAG-4448). bitcoind
+// not-found rule treats as the answer (rulebook R-F): bitcoind's -5 transaction and block not-found
+// (common.IsNotFoundAnswer, MAG-4448) and a null Sui transaction looked up by its digest
+// (common.RelayResult.IsNotFoundAnswer, MAG-4909 R23). bitcoind
 // answers a JSON-RPC 1.0 request's not-found with HTTP 500, and the direct dispatcher files that
 // reply as the node's too (rpcsmartrouter's notFoundAnswerInStatusError), so it is counted with the
 // same reply inside a 200.
@@ -696,7 +698,10 @@ func (rp *RelayProcessor) notFoundAnswers() int {
 	_, nodeErrors, _ := rp.GetResultsDetail()
 	count := 0
 	for _, nodeError := range nodeErrors {
-		if common.IsNotFoundAnswer(family, nodeError.JSONRPCErrorCode, nodeError.RouterError) {
+		// A null Sui transaction looked up by its digest (MAG-4909 R23) is filed as a node error so
+		// that another provider is asked, and its sender marks it a not-found answer.
+		suiNull := nodeError.Response != nil && nodeError.Response.RelayResult.IsNotFoundAnswer
+		if suiNull || common.IsNotFoundAnswer(family, nodeError.JSONRPCErrorCode, nodeError.RouterError) {
 			count++
 		}
 	}
@@ -1096,7 +1101,8 @@ func classifyStragglerResponse(response *RelayResponse, consensusHash [32]byte, 
 		return common.CrossValidationStragglerOutcomeProtocolError, [32]byte{}
 	}
 	if protocolMessage != nil {
-		if foundError, _ := protocolMessage.CheckResponseError(reply.Data, response.RelayResult.StatusCode); foundError {
+		// A not-found answer is an answer under cross-validation, as at quorum time (notFoundIsAnswer).
+		if foundError, _ := protocolMessage.CheckResponseError(reply.Data, response.RelayResult.StatusCode); foundError && !response.RelayResult.IsNotFoundAnswer {
 			return common.CrossValidationStragglerOutcomeNodeError, [32]byte{}
 		}
 	}
@@ -1534,7 +1540,9 @@ func (rp *RelayProcessor) processCrossValidationResult(
 // item 2, MAG-5232 Expected 8; failureKind): C2 > C3 > C5 / unknown > C4 > C6, a node error and an
 // upstream's error status alike. A 429 beats a 403, and a revert beats the "method not found" of a
 // provider that refused first (MAG-2771). Among answers of one kind a node error comes first, then
-// the first to arrive. A transport failure is no provider's answer and has no kind: the router
+// the first to arrive. One exception: a provider's answer that it does not hold the record
+// (IsNotFoundAnswer, MAG-5121 P6) is the reply, as an answer, unless another answer is the caller's
+// mistake (C2). A transport failure is no provider's answer and has no kind: the router
 // speaks for itself only when no provider answered (buildFailureResult, MAG-4218).
 func (rp *RelayProcessor) processNonCrossValidationResult(
 	successResults []common.RelayResult,
@@ -1548,7 +1556,22 @@ func (rp *RelayProcessor) processNonCrossValidationResult(
 
 	best, nodeKind := bestNodeError(nodeErrors)
 	if best >= 0 {
-		if upstreamKind, answered := bestUpstreamAnswerKind(protocolErrors); !answered || nodeKind >= upstreamKind {
+		upstreamKind, answered := bestUpstreamAnswerKind(protocolErrors)
+		// No provider held the record, and one answered that it does not (MAG-5121 P6): that
+		// answer is the reply, as an answer (no node-error header), and it is never cached
+		// (IsNotFoundAnswer). It beats a fault, a limit or a refusal from another provider: those
+		// are claims about the provider, this one is about the record. Only the caller's mistake
+		// (C2), the same from every provider, still comes first.
+		if nodeKind < kindCallersMistake && (!answered || upstreamKind < kindCallersMistake) {
+			for i := range nodeErrors {
+				if nodeErrors[i].Response != nil && nodeErrors[i].Response.RelayResult.IsNotFoundAnswer {
+					result := nodeErrors[i].Response.RelayResult
+					result.IsNodeError = false
+					return &result, nil
+				}
+			}
+		}
+		if !answered || nodeKind >= upstreamKind {
 			result := nodeErrors[best].Response.RelayResult
 			return &result, nil
 		}
