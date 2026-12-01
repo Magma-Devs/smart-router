@@ -478,33 +478,79 @@ func TestXRPLSubscription_ARestoreKeepsItsPlaceInAFullPool(t *testing.T) {
 // A url can fill between selection choosing it and its pool taking the slot, when another
 // subscribe takes the last place in between. Nothing was sent, and the subscription is placed by
 // selection again, which now leaves the full url out. Here selection's first look at the urls is
-// the one from before the url filled.
+// the one from before the url filled. Moving past the full url spends no retry, so the subscription
+// goes on at every retry limit, 0 included (MAG-4730, 677-rr-3).
 func TestXRPLSubscription_AURLThatFilledAfterSelectionSendsTheSubscriptionOn(t *testing.T) {
-	withFreshRelayHoldoff(t)
-	nodeA := newStreamingRippled(t, "ok")
-	nodeB := newStreamingRippled(t, "ok")
-	config := DefaultWebsocketConfig()
-	config.UpstreamPoolMaxConnections = 1
-	manager := streamingManager(t, config, nodeA.URL(), nodeB.URL())
+	for _, tc := range []struct {
+		name string
+		// retryLimit overrides the flag; nil reads it.
+		retryLimit func() int
+	}{
+		{"a retry limit of 0", func() int { return 0 }},
+		{"a retry limit of 1", func() int { return 1 }},
+		{"the flag's value", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withFreshRelayHoldoff(t)
+			nodeA := newStreamingRippled(t, "ok")
+			nodeB := newStreamingRippled(t, "ok")
+			config := DefaultWebsocketConfig()
+			config.UpstreamPoolMaxConnections = 1
+			manager := streamingManager(t, config, nodeA.URL(), nodeB.URL())
+			manager.relayRetryLimit = tc.retryLimit
 
-	_, pushes, err := subscribeXRPLFrom(t, manager, "10.0.0.1", "ws-a", `1`, accountParams("rA"))
-	require.NoError(t, err)
-	drainPushes(pushes)
-	require.Equal(t, 1, nodeA.socketCount())
+			_, pushes, err := subscribeXRPLFrom(t, manager, "10.0.0.1", "ws-a", `1`, accountParams("rA"))
+			require.NoError(t, err)
+			drainPushes(pushes)
+			require.Equal(t, 1, nodeA.socketCount())
 
-	refusing := manager.refusing
-	var looks atomic.Int32
-	manager.refusing = func(url string) bool {
-		if looks.Add(1) <= 2 { // both urls, as they stood before the first filled
+			manager.refusing = filledAfterSelection(manager.refusing, 2) // both urls, as they stood before the first filled
+			_, pushes, err = subscribeXRPLFrom(t, manager, "10.0.0.2", "ws-b", `1`, accountParams("rB"))
+			require.NoError(t, err, "placed on the url with room")
+			drainPushes(pushes)
+			require.Equal(t, 1, nodeA.socketCount())
+			require.Equal(t, 1, nodeB.socketCount())
+		})
+	}
+}
+
+// filledAfterSelection is refusing as selection saw it before a url filled: open for the first
+// looks, then as refusing reads it now.
+func filledAfterSelection(refusing func(string) bool, looks int32) func(string) bool {
+	var seen atomic.Int32
+	return func(url string) bool {
+		if seen.Add(1) <= looks {
 			return false
 		}
 		return refusing(url)
 	}
-	_, pushes, err = subscribeXRPLFrom(t, manager, "10.0.0.2", "ws-b", `1`, accountParams("rB"))
-	require.NoError(t, err, "placed on the url with room")
+}
+
+// Moving past a url whose pool had no room spends none of the subscribe's retries (MAG-4730,
+// 677-rr-3): with a retry limit of 1, the subscription passes the full url, spends its retry on a
+// url that refuses the connection, and is placed on the third. Counted as a retry, the full url
+// left none for the third, and the client got the second url's error.
+func TestXRPLSubscription_AURLWithoutRoomSpendsNoRetry(t *testing.T) {
+	withFreshRelayHoldoff(t)
+	full := newStreamingRippled(t, "ok")
+	serving := newStreamingRippled(t, "ok")
+	refusingURL := "ws://127.0.0.1:" + closedPort(t)
+	config := DefaultWebsocketConfig()
+	config.UpstreamPoolMaxConnections = 1
+	manager := streamingManager(t, config, full.URL(), refusingURL, serving.URL())
+	manager.relayRetryLimit = func() int { return 1 }
+
+	_, pushes, err := subscribeXRPLFrom(t, manager, "10.0.0.1", "ws-a", `1`, accountParams("rA"))
+	require.NoError(t, err)
 	drainPushes(pushes)
-	require.Equal(t, 1, nodeA.socketCount())
-	require.Equal(t, 1, nodeB.socketCount())
+	require.Equal(t, 1, full.socketCount(), "premise: the first url is full")
+
+	manager.refusing = filledAfterSelection(manager.refusing, 3) // every url, as they stood before the first filled
+	_, pushes, err = subscribeXRPLFrom(t, manager, "10.0.0.2", "ws-b", `1`, accountParams("rB"))
+	require.NoError(t, err, "the full url spent no retry, so the third url was reached")
+	drainPushes(pushes)
+	require.Equal(t, 1, full.socketCount())
+	require.Equal(t, 1, serving.socketCount())
 }
 
 // A url in rotation that would refuse the subscription still comes before any url out of rotation,
