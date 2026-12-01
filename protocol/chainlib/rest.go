@@ -80,6 +80,14 @@ func (apip *RestChainParser) ParseMsg(urlPath string, data []byte, connectionTyp
 	if err != nil {
 		return nil, err
 	}
+	// The sender resolves the path's dot segments before it joins the path to the node url, plain or
+	// percent-encoded (common.JoinURLPath). The spec api, the broadcast check, the requested block and
+	// the path the message carries are all read off that resolved path, so the router handles the
+	// request as the api the node is asked for.
+	if resolved := common.ResolveDotSegments(urlObj.Path); resolved != urlObj.Path {
+		urlObj.Path, urlObj.RawPath = resolved, ""
+		urlPath = urlObj.String()
+	}
 	urlWithNoQuery := urlObj.Path
 
 	// Check api is supported and save it in nodeMsg
@@ -103,10 +111,14 @@ func (apip *RestChainParser) ParseMsg(urlPath string, data []byte, connectionTyp
 	restMessage := rpcInterfaceMessages.RestMessage{
 		Msg:         data,
 		Path:        urlPath,
+		Broadcast:   isRESTBroadcast(api, connectionType, urlWithNoQuery),
 		BaseMessage: chainproxy.BaseMessage{Headers: metadata, LatestBlockHeaderSetter: settingHeaderDirective},
 	}
 	// add spec path to rest message so we can extract the requested block.
 	restMessage.SpecPath = apiCont.api.Name
+	// Set before newParsedChainMessage below: it keeps restMessage.CheckResponseError as a method
+	// value, which copies restMessage at that point.
+	restMessage.IsWrite = api.Category.Stateful == common.CONSISTENCY_SELECT_ALL_PROVIDERS
 	parsedInput := parser.NewParsedInput()
 	if overwriteReqBlock == "" {
 		// Fetch requested block, it is used for data reliability
@@ -129,6 +141,19 @@ func (apip *RestChainParser) ParseMsg(urlPath string, data []byte, connectionTyp
 	nodeMsg.applyParsedRange(parsedInput)
 	apip.BaseChainParser.ExtensionParsing(apiCollection.CollectionData.AddOn, nodeMsg, extensionInfo)
 	return nodeMsg, nil
+}
+
+// isRESTBroadcast reports whether a REST request broadcasts a transaction, so that a tx_response.code
+// in its reply is the node's verdict on it (RestMessage.Broadcast, MAG-5326): an api the spec marks
+// stateful, or a POST to Cosmos SDK's broadcast path, whether the spec lists it or not. A spec that
+// does not list it relays it as an unlisted read (defaultApiContainer). Without this, a node's
+// refusal there would be read as the answer, and the client would get it while another node would
+// take the transaction.
+func isRESTBroadcast(api *spectypes.Api, connectionType, path string) bool {
+	if api.Category.Stateful == common.CONSISTENCY_SELECT_ALL_PROVIDERS {
+		return true
+	}
+	return connectionType == http.MethodPost && strings.TrimSuffix(path, "/") == rpcInterfaceMessages.CosmosRESTBroadcastPath
 }
 
 func (apip *RestChainParser) getApiCollection(connectionType, internalPath, addon string) (*spectypes.ApiCollection, error) {
@@ -345,7 +370,7 @@ func NewRestChainProxy(ctx context.Context, nConns uint, rpcProviderEndpoint rou
 	nodeUrl := rpcProviderEndpoint.NodeUrls[0]
 	nodeUrl.Url = strings.TrimSuffix(rpcProviderEndpoint.NodeUrls[0].Url, "/")
 	rcp := &RestChainProxy{
-		BaseChainProxy: BaseChainProxy{averageBlockTime: averageBlockTime, NodeUrl: rpcProviderEndpoint.NodeUrls[0], HashedNodeUrl: chainproxy.HashURL(nodeUrl.Url), ErrorHandler: newNodeErrorHandler(common.TransportREST, rpcProviderEndpoint.ChainID), ChainID: rpcProviderEndpoint.ChainID},
+		BaseChainProxy: BaseChainProxy{averageBlockTime: averageBlockTime, NodeUrl: rpcProviderEndpoint.NodeUrls[0], HashedNodeUrl: chainproxy.HashURL(nodeUrl.Url), ErrorHandler: newNodeErrorHandler(common.TransportREST, rpcProviderEndpoint.ChainID, rpcProviderEndpoint.ApiInterface), ChainID: rpcProviderEndpoint.ChainID},
 	}
 	return rcp, nil
 }

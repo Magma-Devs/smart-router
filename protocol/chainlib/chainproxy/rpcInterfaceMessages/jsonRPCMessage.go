@@ -3,12 +3,14 @@ package rpcInterfaceMessages
 import (
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/goccy/go-json"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcclient"
+	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/parser"
 	"github.com/magma-Devs/smart-router/utils"
 )
@@ -65,11 +67,14 @@ func isZeroErrorCode(code json.RawMessage) bool {
 // would otherwise saturate the log pipeline.
 const maxLoggedBodyBytes = 2048
 
+// truncateForLog is a malformed reply as the warning carries it: its first maxLoggedBodyBytes bytes,
+// redacted before the cut so no part of a secret survives it (utils.CutHeadRedacted). A shorter one
+// is left to the log layer to redact.
 func truncateForLog(data []byte) string {
 	if len(data) <= maxLoggedBodyBytes {
 		return string(data)
 	}
-	return string(data[:maxLoggedBodyBytes]) + "...[truncated]"
+	return utils.CutHeadRedacted(string(data), maxLoggedBodyBytes, "...[truncated]")
 }
 
 // checkJsonrpcEnvelope runs the JSON-RPC envelope shape check shared by both
@@ -100,6 +105,13 @@ func truncateForLog(data []byte) string {
 // error object like any other.
 func checkJsonrpcEnvelope(data []byte, kind string) (hasError bool, errorMessage string, resultBytes []byte) {
 	scan, err := scanJsonrpcEnvelope(data)
+	return classifyJsonrpcEnvelope(scan, err, data, kind)
+}
+
+// classifyJsonrpcEnvelope is checkJsonrpcEnvelope's verdict for an envelope that is already
+// scanned: scan and err are what scanJsonrpcEnvelope returned for data. The batch walk scans
+// each element as it finds its end, and hands the scan here.
+func classifyJsonrpcEnvelope(scan jsonrpcScanResult, err error, data []byte, kind string) (hasError bool, errorMessage string, resultBytes []byte) {
 	if err != nil {
 		utils.FormatWarning("malformed "+kind+" response", err, utils.LogAttr("data", truncateForLog(data)))
 		return true, fmt.Sprintf("malformed %s response: %v", kind, err), nil
@@ -111,17 +123,21 @@ func checkJsonrpcEnvelope(data []byte, kind string) (hasError bool, errorMessage
 	if !hasErr {
 		return false, "", scan.resultBytes
 	}
-	// Code stays raw: only whether it is zero is read, so an off-spec type (a
-	// string, a float) cannot turn a readable message into a decode failure.
+	// Code stays raw: only whether it is zero or -32603 is read, so an off-spec
+	// type (a string, a float) cannot turn a readable message into a decode
+	// failure. Data is any JSON value for the same reason.
 	var je struct {
 		Code    json.RawMessage `json:"code"`
 		Message string          `json:"message"`
+		Data    any             `json:"data"`
 	}
 	if err := json.Unmarshal(scan.errorBytes, &je); err != nil {
 		return true, fmt.Sprintf("malformed %s response: error field is not a valid object", kind), nil
 	}
 	if je.Message != "" {
-		return true, je.Message, nil
+		// CometBFT's reason for an internal error is in data (MAG-5325).
+		code, _ := strconv.Atoi(string(je.Code))
+		return true, common.JSONRPCErrorText(code, je.Message, je.Data), nil
 	}
 	if scan.hasResult && isZeroErrorCode(je.Code) {
 		return false, "", scan.resultBytes
@@ -328,11 +344,11 @@ func NewBatchMessage(msgs []JsonrpcMessage) (JsonrpcBatchMessage, error) {
 // is treated as a faulty element. A malformed top-level array (truncated, not
 // an array) is itself classified as a wrong-data verdict so the relay pipeline
 // can retry against another provider. Sub-element classification reuses
-// checkJsonrpcEnvelope so the rules stay in lockstep with the single path,
-// including the error:null edge case.
+// classifyJsonrpcEnvelope, the verdict of checkJsonrpcEnvelope, so the rules
+// stay in lockstep with the single path, including the error:null edge case.
 func CheckResponseErrorForJsonRpcBatch(data []byte, httpStatusCode int) (hasError bool, errorMessage string) {
-	return checkResponseErrorForBatch(data, httpStatusCode, func(element []byte, _ int) (bool, string) {
-		elemHasErr, elemMsg, _ := checkJsonrpcEnvelope(element, "JSON-RPC batch element")
+	return checkResponseErrorForBatch(data, func(scan jsonrpcScanResult, scanErr error, element []byte) (bool, string) {
+		elemHasErr, elemMsg, _ := classifyJsonrpcEnvelope(scan, scanErr, element, "JSON-RPC batch element")
 		return elemHasErr, elemMsg
 	})
 }
@@ -343,12 +359,13 @@ func CheckResponseErrorForJsonRpcBatch(data []byte, httpStatusCode int) (hasErro
 // JSON-RPC walker above only reads the envelope, which is right for EVM-shaped replies and wrong
 // for Tendermint's 200-with-app-error shape.
 func CheckResponseErrorForTendermintBatch(data []byte, httpStatusCode int) (hasError bool, errorMessage string) {
-	return checkResponseErrorForBatch(data, httpStatusCode, TendermintrpcMessage{}.CheckResponseError)
+	return checkResponseErrorForBatch(data, TendermintrpcMessage{}.checkScannedResponse)
 }
 
-// checkResponseErrorForBatch walks a batch reply and classifies every element with elementCheck.
+// checkResponseErrorForBatch walks a batch reply and classifies every element with elementCheck,
+// which gets the element's envelope scan from the walk and does not scan it again.
 // Default mode: a single success masks any sibling faults; BatchNodeErrorOnAny flips that.
-func checkResponseErrorForBatch(data []byte, httpStatusCode int, elementCheck func(element []byte, httpStatusCode int) (bool, string)) (hasError bool, errorMessage string) {
+func checkResponseErrorForBatch(data []byte, elementCheck func(scan jsonrpcScanResult, scanErr error, element []byte) (bool, string)) (hasError bool, errorMessage string) {
 	var (
 		hasAnySuccess bool
 		aggregated    strings.Builder
@@ -360,8 +377,8 @@ func checkResponseErrorForBatch(data []byte, httpStatusCode int, elementCheck fu
 		aggregated.WriteString(msg)
 	}
 
-	walkErr := scanJsonrpcBatchElements(data, func(element []byte) bool {
-		elemHasErr, elemMsg := elementCheck(element, httpStatusCode)
+	walkErr := scanJsonrpcBatchEnvelopes(data, func(scan jsonrpcScanResult, scanErr error, element []byte) bool {
+		elemHasErr, elemMsg := elementCheck(scan, scanErr, element)
 		if elemHasErr {
 			appendFault(elemMsg)
 			return true

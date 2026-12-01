@@ -2,6 +2,7 @@ package rpcsmartrouter
 
 import (
 	"context"
+	"errors"
 	"net"
 	"testing"
 	"time"
@@ -40,10 +41,13 @@ func TestSendGRPCRelay_RefusedConnectionIsUnreachable(t *testing.T) {
 
 	srv.Stop() // closes the listener and every connection: the port is now closed
 
+	// A call that went out on a connection the stop was still closing is cut during the call, which
+	// is a reset (MAG-5130); the next one finds the port closed.
 	var result *common.RelayResult
 	require.Eventually(t, func() bool {
 		result, err = sender.sendGRPCRelay(context.Background(), chainMessage, 5*time.Second)
-		return err != nil
+		var undelivered *common.GRPCCallUndeliveredError
+		return errors.As(err, &undelivered)
 	}, 10*time.Second, 50*time.Millisecond, "a call on the closed port must fail")
 
 	require.Nil(t, result, "a refused connection is not an answer from the node")
@@ -57,9 +61,11 @@ func TestSendGRPCRelay_RefusedConnectionIsUnreachable(t *testing.T) {
 	require.Equal(t, routersession.EndpointDisableUnreachable, endpointDisableReasonFor(common.AsRouterError(err)),
 		"a closed gRPC port gives the reason a closed JSON-RPC port gives")
 
-	attempt := relayEndProtocolErrorAttempt(relaycore.RelayError{Err: err, RouterError: common.AsRouterError(err)}, false)
+	attempt := relayEndProtocolErrorAttempt(relaycore.RelayError{Err: err, RouterError: common.AsRouterError(err)}, false, nil)
 	require.Equal(t, attemptOutcomeTransportError, attempt.outcome, "relay_end reads it as a transport error")
 	require.Equal(t, common.RouterErrorConnectionRefused.Name, attempt.errorCode)
+	require.NotRegexp(t, replyAddress, attempt.message, "no address in relay_end")
+	require.NotRegexp(t, replyAddress, err.Error(), "no address in the error a log line is built from")
 }
 
 // The guard on the other side: a node that answers UNAVAILABLE itself, on an open connection,

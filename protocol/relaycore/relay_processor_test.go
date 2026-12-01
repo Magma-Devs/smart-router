@@ -92,7 +92,7 @@ func TestRelayProcessorHappyFlow(t *testing.T) {
 			// Handle the incoming request and provide the desired response
 			w.WriteHeader(http.StatusOK)
 		})
-		specId := "LAVA"
+		specId := "COSMOSHUB"
 		chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, specId, spectypes.APIInterfaceRest, serverHandler, nil, "../../", nil)
 		if closeServer != nil {
 			defer closeServer()
@@ -115,7 +115,10 @@ func TestRelayProcessorHappyFlow(t *testing.T) {
 		require.Zero(t, usedProviders.SessionsLatestBatch())
 		consumerSessionsMap := routersession.ConsumerSessionsMap{"provider@test": &routersession.SessionInfo{}, "provider@test2": &routersession.SessionInfo{}}
 		usedProviders.AddUsed(consumerSessionsMap, nil)
-		ctx, cancel = context.WithTimeout(context.Background(), time.Millisecond*10)
+		// The deadline is the wait for a response that lands at 5 ms, not what is under test: at
+		// 10 ms a 5 ms stall of a loaded machine failed the test, about once in a hundred runs.
+		// WaitForResults returns when the response lands, so the wider deadline costs no time.
+		ctx, cancel = context.WithTimeout(context.Background(), time.Millisecond*200)
 		defer cancel()
 		go SendSuccessResp(relayProcessor, "provider@test", time.Millisecond*5)
 		err = relayProcessor.WaitForResults(ctx)
@@ -142,7 +145,7 @@ func TestRelayProcessorTimeout(t *testing.T) {
 			// Handle the incoming request and provide the desired response
 			w.WriteHeader(http.StatusOK)
 		})
-		specId := "LAVA"
+		specId := "COSMOSHUB"
 		chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, specId, spectypes.APIInterfaceRest, serverHandler, nil, "../../", nil)
 		if closeServer != nil {
 			defer closeServer()
@@ -195,7 +198,7 @@ func TestRelayProcessorRetry(t *testing.T) {
 			// Handle the incoming request and provide the desired response
 			w.WriteHeader(http.StatusOK)
 		})
-		specId := "LAVA"
+		specId := "COSMOSHUB"
 		chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, specId, spectypes.APIInterfaceRest, serverHandler, nil, "../../", nil)
 		if closeServer != nil {
 			defer closeServer()
@@ -235,15 +238,15 @@ func TestRelayProcessorRetry(t *testing.T) {
 
 // TestRelayProcessorExhaustedTransportErrors covers MAG-2351: when EVERY attempt fails at the
 // transport level, the failure result must carry the single provider whose error body is returned —
-// not the comma-joined attempted list, which the Lava-Provider-Address chain builder would append
-// wholesale as its resolver entry (doubling the header and disagreeing with Lava-Retries).
+// not the comma-joined attempted list, which the Router-Provider-Address chain builder would append
+// wholesale as its resolver entry (doubling the header and disagreeing with Router-Retries).
 func TestRelayProcessorExhaustedTransportErrors(t *testing.T) {
 	run := func(t *testing.T, selection Selection) {
 		ctx := context.Background()
 		serverHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
 		})
-		specId := "LAVA"
+		specId := "COSMOSHUB"
 		chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, specId, spectypes.APIInterfaceRest, serverHandler, nil, "../../", nil)
 		if closeServer != nil {
 			defer closeServer()
@@ -289,7 +292,7 @@ func TestRelayProcessorRetryNodeError(t *testing.T) {
 			// Handle the incoming request and provide the desired response
 			w.WriteHeader(http.StatusOK)
 		})
-		specId := "LAVA"
+		specId := "COSMOSHUB"
 		chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, specId, spectypes.APIInterfaceRest, serverHandler, nil, "../../", nil)
 		if closeServer != nil {
 			defer closeServer()
@@ -337,7 +340,7 @@ func TestRelayProcessorStatefulApi(t *testing.T) {
 			// Handle the incoming request and provide the desired response
 			w.WriteHeader(http.StatusOK)
 		})
-		specId := "LAVA"
+		specId := "COSMOSHUB"
 		chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, specId, spectypes.APIInterfaceRest, serverHandler, nil, "../../", nil)
 		if closeServer != nil {
 			defer closeServer()
@@ -392,7 +395,7 @@ func TestRelayProcessorStatefulApiErr(t *testing.T) {
 			// Handle the incoming request and provide the desired response
 			w.WriteHeader(http.StatusOK)
 		})
-		specId := "LAVA"
+		specId := "COSMOSHUB"
 		chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, specId, spectypes.APIInterfaceRest, serverHandler, nil, "../../", nil)
 		if closeServer != nil {
 			defer closeServer()
@@ -440,7 +443,7 @@ func TestRelayProcessorLatest(t *testing.T) {
 			// Handle the incoming request and provide the desired response
 			w.WriteHeader(http.StatusOK)
 		})
-		specId := "LAVA"
+		specId := "COSMOSHUB"
 		chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, specId, spectypes.APIInterfaceRest, serverHandler, nil, "../../", nil)
 		if closeServer != nil {
 			defer closeServer()
@@ -581,7 +584,7 @@ func TestHasRequiredNodeResultsCrossValidationScenarios(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := context.Background()
 			// Create a minimal protocol message to avoid nil pointer panic
-			chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, "LAVA", spectypes.APIInterfaceRest, nil, nil, "../../", nil)
+			chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, "COSMOSHUB", spectypes.APIInterfaceRest, nil, nil, "../../", nil)
 			if closeServer != nil {
 				defer closeServer()
 			}
@@ -665,7 +668,7 @@ func TestStatelessReturnsFirstNodeError(t *testing.T) {
 		serverHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
 		})
-		specId := "LAVA"
+		specId := "COSMOSHUB"
 		chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, specId, spectypes.APIInterfaceRest, serverHandler, nil, "../../", nil)
 		if closeServer != nil {
 			defer closeServer()
@@ -727,7 +730,7 @@ func TestStatelessReturnsTheNonRetryableNodeError_MAG2771(t *testing.T) {
 	serverHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
-	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, "LAVA", spectypes.APIInterfaceRest, serverHandler, nil, "../../", nil)
+	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, "COSMOSHUB", spectypes.APIInterfaceRest, serverHandler, nil, "../../", nil)
 	if closeServer != nil {
 		defer closeServer()
 	}
@@ -785,7 +788,7 @@ func TestNodeErrorCrossValidationNotMet(t *testing.T) {
 		serverHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
 		})
-		specId := "LAVA"
+		specId := "COSMOSHUB"
 		chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, specId, spectypes.APIInterfaceRest, serverHandler, nil, "../../", nil)
 		if closeServer != nil {
 			defer closeServer()
@@ -844,7 +847,7 @@ func TestStatelessReturnsNodeErrorOverProtocolError(t *testing.T) {
 		serverHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
 		})
-		specId := "LAVA"
+		specId := "COSMOSHUB"
 		chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, specId, spectypes.APIInterfaceRest, serverHandler, nil, "../../", nil)
 		if closeServer != nil {
 			defer closeServer()
@@ -907,7 +910,7 @@ func TestNodeErrorPrioritizedOverProtocolErrors(t *testing.T) {
 		serverHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
 		})
-		specId := "LAVA"
+		specId := "COSMOSHUB"
 		chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, specId, spectypes.APIInterfaceRest, serverHandler, nil, "../../", nil)
 		if closeServer != nil {
 			defer closeServer()
@@ -972,7 +975,7 @@ func TestNodeErrorPrioritizedOverProtocolErrors(t *testing.T) {
 		serverHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
 		})
-		specId := "LAVA"
+		specId := "COSMOSHUB"
 		chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, specId, spectypes.APIInterfaceRest, serverHandler, nil, "../../", nil)
 		if closeServer != nil {
 			defer closeServer()
@@ -1046,7 +1049,7 @@ func TestSuccessCrossValidationTakesPriorityOverNodeError(t *testing.T) {
 		serverHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
 		})
-		specId := "LAVA"
+		specId := "COSMOSHUB"
 		chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, specId, spectypes.APIInterfaceRest, serverHandler, nil, "../../", nil)
 		if closeServer != nil {
 			defer closeServer()
@@ -1115,7 +1118,7 @@ func TestNodeErrorCrossValidationWhenSuccessInsufficient(t *testing.T) {
 		serverHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
 		})
-		specId := "LAVA"
+		specId := "COSMOSHUB"
 		chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, specId, spectypes.APIInterfaceRest, serverHandler, nil, "../../", nil)
 		if closeServer != nil {
 			defer closeServer()
@@ -1182,7 +1185,7 @@ func TestSuccessCrossValidationIgnoresNodeErrors(t *testing.T) {
 		serverHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
 		})
-		specId := "LAVA"
+		specId := "COSMOSHUB"
 		chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, specId, spectypes.APIInterfaceRest, serverHandler, nil, "../../", nil)
 		if closeServer != nil {
 			defer closeServer()
@@ -1257,7 +1260,7 @@ func TestSuccessCrossValidationFailsWhenCrossValidationDisabled(t *testing.T) {
 		serverHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
 		})
-		specId := "LAVA"
+		specId := "COSMOSHUB"
 		chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, specId, spectypes.APIInterfaceRest, serverHandler, nil, "../../", nil)
 		if closeServer != nil {
 			defer closeServer()
@@ -1618,7 +1621,7 @@ func TestGetResultsSummary_NonRetryableFlag(t *testing.T) {
 			serverHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(http.StatusOK)
 			})
-			chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, "LAVA", spectypes.APIInterfaceRest, serverHandler, nil, "../../", nil)
+			chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, "COSMOSHUB", spectypes.APIInterfaceRest, serverHandler, nil, "../../", nil)
 			if closeServer != nil {
 				defer closeServer()
 			}
@@ -1686,7 +1689,7 @@ func TestCrossValidationEmptyArrayResponse(t *testing.T) {
 	serverHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
-	specId := "LAVA"
+	specId := "COSMOSHUB"
 	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, specId, spectypes.APIInterfaceRest, serverHandler, nil, "../../", nil)
 	if closeServer != nil {
 		defer closeServer()
@@ -1744,7 +1747,7 @@ func TestCrossValidationEmptyObjectResponse(t *testing.T) {
 	serverHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
-	specId := "LAVA"
+	specId := "COSMOSHUB"
 	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, specId, spectypes.APIInterfaceRest, serverHandler, nil, "../../", nil)
 	if closeServer != nil {
 		defer closeServer()
@@ -1813,7 +1816,7 @@ func TestCrossValidationUniformBehaviorDeterministicAndNonDeterministic(t *testi
 			serverHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(http.StatusOK)
 			})
-			specId := "LAVA"
+			specId := "COSMOSHUB"
 			chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, specId, spectypes.APIInterfaceRest, serverHandler, nil, "../../", nil)
 			if closeServer != nil {
 				defer closeServer()
@@ -1875,7 +1878,7 @@ func TestCrossValidationUniformBehaviorDeterministicAndNonDeterministic(t *testi
 			serverHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(http.StatusOK)
 			})
-			specId := "LAVA"
+			specId := "COSMOSHUB"
 			chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, specId, spectypes.APIInterfaceRest, serverHandler, nil, "../../", nil)
 			if closeServer != nil {
 				defer closeServer()
@@ -1947,7 +1950,7 @@ func TestCrossValidationMaxParticipantsFanOut(t *testing.T) {
 	serverHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
-	specId := "LAVA"
+	specId := "COSMOSHUB"
 	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, specId, spectypes.APIInterfaceRest, serverHandler, nil, "../../", nil)
 	if closeServer != nil {
 		defer closeServer()
@@ -2017,7 +2020,7 @@ func TestCrossValidationRequiresNonNilParams(t *testing.T) {
 	serverHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
-	specId := "LAVA"
+	specId := "COSMOSHUB"
 	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, specId, spectypes.APIInterfaceRest, serverHandler, nil, "../../", nil)
 	if closeServer != nil {
 		defer closeServer()
@@ -2087,7 +2090,7 @@ func TestHasRequiredNodeResults_RelayRetryLimit(t *testing.T) {
 			serverHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(http.StatusOK)
 			})
-			specId := "LAVA"
+			specId := "COSMOSHUB"
 			chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, specId, spectypes.APIInterfaceRest, serverHandler, nil, "../../", nil)
 			if closeServer != nil {
 				defer closeServer()
@@ -2169,7 +2172,7 @@ func TestHasRequiredNodeResults_RelayRetryLimitProtocolError(t *testing.T) {
 			serverHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(http.StatusOK)
 			})
-			specId := "LAVA"
+			specId := "COSMOSHUB"
 			chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, specId, spectypes.APIInterfaceRest, serverHandler, nil, "../../", nil)
 			if closeServer != nil {
 				defer closeServer()
@@ -2255,7 +2258,7 @@ func TestHasRequiredNodeResults_RelayRetryLimitMixed(t *testing.T) {
 			serverHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(http.StatusOK)
 			})
-			specId := "LAVA"
+			specId := "COSMOSHUB"
 			chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, specId, spectypes.APIInterfaceRest, serverHandler, nil, "../../", nil)
 			if closeServer != nil {
 				defer closeServer()
@@ -2309,7 +2312,7 @@ func TestCrossValidationAgreesOnDifferentKeyOrder(t *testing.T) {
 	serverHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
-	specId := "LAVA"
+	specId := "COSMOSHUB"
 	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, specId, spectypes.APIInterfaceRest, serverHandler, nil, "../../", nil)
 	if closeServer != nil {
 		defer closeServer()
@@ -2334,17 +2337,17 @@ func TestCrossValidationAgreesOnDifferentKeyOrder(t *testing.T) {
 	)
 
 	usedProviders.AddUsed(routersession.ConsumerSessionsMap{
-		"lavagateway": &routersession.SessionInfo{},
-		"tatum1":      &routersession.SessionInfo{},
+		"chainstack": &routersession.SessionInfo{},
+		"tatum1":     &routersession.SessionInfo{},
 	}, nil)
 
 	// Same result value, byte-different envelopes (key order differs).
-	lavaGatewayData := []byte(`{"jsonrpc":"2.0","id":1,"result":"5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"}`)
+	chainstackData := []byte(`{"jsonrpc":"2.0","id":1,"result":"5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"}`)
 	tatumData := []byte(`{"id":1,"jsonrpc":"2.0","result":"5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"}`)
 	// Guard the premise: the two envelopes really are byte-different.
-	require.NotEqual(t, lavaGatewayData, tatumData, "test payloads must differ at the byte level")
+	require.NotEqual(t, chainstackData, tatumData, "test payloads must differ at the byte level")
 
-	relayProcessor.SetResponse(createMockRelayResponseWithData("lavagateway", lavaGatewayData, nil))
+	relayProcessor.SetResponse(createMockRelayResponseWithData("chainstack", chainstackData, nil))
 	relayProcessor.SetResponse(createMockRelayResponseWithData("tatum1", tatumData, nil))
 
 	waitCtx, cancel := context.WithTimeout(context.Background(), time.Millisecond*100)
@@ -2358,7 +2361,7 @@ func TestCrossValidationAgreesOnDifferentKeyOrder(t *testing.T) {
 	// The returned bytes must be one of the verbatim provider envelopes — the
 	// fix changes only the bucket key, never the body returned to the client.
 	returned := result.Reply.Data
-	require.True(t, bytes.Equal(returned, lavaGatewayData) || bytes.Equal(returned, tatumData),
+	require.True(t, bytes.Equal(returned, chainstackData) || bytes.Equal(returned, tatumData),
 		"returned body must be a verbatim provider envelope, got: %s", string(returned))
 }
 

@@ -20,7 +20,7 @@ func TestRESTRelay_GET_PathParameters(t *testing.T) {
 	ctx := context.Background()
 	chainParser, _, _, closeServer, endpoint, err := chainlib.CreateChainLibMocks(
 		ctx,
-		"LAVA",
+		"COSMOSHUB",
 		spectypes.APIInterfaceRest,
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			assert.Equal(t, http.MethodGet, r.Method)
@@ -69,7 +69,7 @@ func TestRESTRelay_GET_QueryParameters(t *testing.T) {
 	ctx := context.Background()
 	chainParser, _, _, closeServer, endpoint, err := chainlib.CreateChainLibMocks(
 		ctx,
-		"LAVA",
+		"COSMOSHUB",
 		spectypes.APIInterfaceRest,
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			assert.Equal(t, http.MethodGet, r.Method)
@@ -119,7 +119,7 @@ func TestRESTRelay_POST_JSONBody(t *testing.T) {
 	ctx := context.Background()
 	chainParser, _, _, closeServer, endpoint, err := chainlib.CreateChainLibMocks(
 		ctx,
-		"LAVA",
+		"COSMOSHUB",
 		spectypes.APIInterfaceRest,
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			assert.Equal(t, http.MethodPost, r.Method)
@@ -168,7 +168,7 @@ func TestRESTRelay_404_NotFound(t *testing.T) {
 	ctx := context.Background()
 	chainParser, _, _, closeServer, endpoint, err := chainlib.CreateChainLibMocks(
 		ctx,
-		"LAVA",
+		"COSMOSHUB",
 		spectypes.APIInterfaceRest,
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusNotFound)
@@ -218,13 +218,29 @@ func TestRESTRelay_404_NotFound(t *testing.T) {
 }
 
 // sendRESTThroughMockUpstream drives the real REST sender against a mock upstream that answers
-// every request with the given status and body, for a POST to a stateful path.
+// every request with the given status and body, for a POST to a stateful path. The sender
+// classifies as a chain with no family: no family's own rows apply, and every node software's REST
+// chain rows run before the generic rows (common's no-family fallback).
 func sendRESTThroughMockUpstream(t *testing.T, status int, body string) *common.RelayResult {
+	t.Helper()
+	return sendRESTThroughMockUpstreamAs(t, common.ChainFamilyUnknown, status, body)
+}
+
+// sendRESTThroughMockUpstreamAs is sendRESTThroughMockUpstream for a chain of the given family,
+// whose own rows apply first.
+func sendRESTThroughMockUpstreamAs(t *testing.T, family common.ChainFamily, status int, body string) *common.RelayResult {
+	t.Helper()
+	return sendRESTThroughMockUpstreamAt(t, family, http.MethodPost, "/cosmos/tx/v1beta1/txs", []byte("data"), status, body)
+}
+
+// sendRESTThroughMockUpstreamAt is sendRESTThroughMockUpstreamAs for any method and path of the
+// COSMOSHUB spec: POST /cosmos/tx/v1beta1/txs is a write (stateful), a GET of a block is a read.
+func sendRESTThroughMockUpstreamAt(t *testing.T, family common.ChainFamily, method, path string, requestBody []byte, status int, body string) *common.RelayResult {
 	t.Helper()
 	ctx := context.Background()
 	chainParser, _, _, closeServer, endpoint, err := chainlib.CreateChainLibMocks(
 		ctx,
-		"LAVA",
+		"COSMOSHUB",
 		spectypes.APIInterfaceRest,
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(status)
@@ -239,17 +255,111 @@ func sendRESTThroughMockUpstream(t *testing.T, status int, body string) *common.
 	require.NoError(t, err)
 	t.Cleanup(closeServer)
 
-	chainMessage, err := chainParser.ParseMsg("/cosmos/tx/v1beta1/txs", []byte("data"), http.MethodPost, nil, extensionslib.ExtensionInfo{LatestBlock: 0})
+	chainMessage, err := chainParser.ParseMsg(path, requestBody, method, nil, extensionslib.ExtensionInfo{LatestBlock: 0})
 	require.NoError(t, err)
 
 	directConn, err := routersession.NewDirectRPCConnection(ctx, endpoint.NodeUrls[0], 5, "")
 	require.NoError(t, err)
-	sender := &DirectRPCRelaySender{directConnection: directConn, endpointName: "test-cosmos-lcd"}
+	sender := &DirectRPCRelaySender{directConnection: directConn, endpointName: "test-cosmos-lcd", chainFamily: family}
 
 	result, err := sender.SendDirectRelay(ctx, chainMessage, 5*time.Second)
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	return result
+}
+
+// sendRESTWriteAndCheck sends a write through the mock upstream and also returns the chain
+// message's own verdict on the reply. The results manager files a reply with that check, apart
+// from the sender's flag; for an HTML 2xx the two must agree, or a broadcast would end on a reply
+// the sender called a node error.
+func sendRESTWriteAndCheck(t *testing.T, status int, body string) (*common.RelayResult, bool) {
+	t.Helper()
+	result := sendRESTThroughMockUpstream(t, status, body)
+	return result, chainMessageCheck(t, http.MethodPost, "/cosmos/tx/v1beta1/txs", []byte("data"), result)
+}
+
+// chainMessageCheck is the chain message's own verdict on a reply, as the results manager reads
+// it, for a request parsed with the COSMOSHUB spec.
+func chainMessageCheck(t *testing.T, method, path string, requestBody []byte, result *common.RelayResult) bool {
+	t.Helper()
+	ctx := context.Background()
+	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, "COSMOSHUB", spectypes.APIInterfaceRest, http.HandlerFunc(http.NotFound), nil, "../../", nil)
+	require.NoError(t, err)
+	t.Cleanup(closeServer)
+	chainMessage, err := chainParser.ParseMsg(path, requestBody, method, nil, extensionslib.ExtensionInfo{LatestBlock: 0})
+	require.NoError(t, err)
+	hasError, _ := chainMessage.CheckResponseError(result.Reply.Data, result.StatusCode)
+	return hasError
+}
+
+// TestRESTRelay_Write_HTML200_IsANodeError pins MAG-3971: a 2xx that answers a write with an HTML
+// page (a CDN or WAF in front of the node) is not the node's answer. It is a node error, so a
+// broadcast keeps waiting for a sibling's real reply. It is not the endpoint's fault and never
+// proves the endpoint healthy. The body travels unchanged.
+func TestRESTRelay_Write_HTML200_IsANodeError(t *testing.T) {
+	for name, body := range map[string]string{
+		"html":             "<html><body>Please enable cookies. Cloudflare Ray ID: 123</body></html>",
+		"doctype":          "<!DOCTYPE html><html><title>Just a moment...</title></html>",
+		"html after space": "\n  <html><body>maintenance</body></html>",
+	} {
+		t.Run(name, func(t *testing.T) {
+			result, checkSaysError := sendRESTWriteAndCheck(t, http.StatusOK, body)
+
+			assert.Equal(t, http.StatusOK, result.StatusCode)
+			assert.True(t, result.IsNodeError)
+			assert.True(t, checkSaysError, "the results manager must file it as a node error too")
+			assert.False(t, result.IsNonRetryable)
+			assert.False(t, result.IsNodeAtFault)
+			assert.False(t, relayProvesEndpointHealthy(result), "no answer must not prove the endpoint healthy")
+			assert.Equal(t, body, string(result.Reply.Data), "the node's reply travels unchanged")
+		})
+	}
+}
+
+// TestRESTRelay_Write_OtherBodies200_AreSuccesses: every other 2xx body to a write stays a success,
+// because real chains answer a write with it: no body (Ethereum Beacon's block publish and
+// attestations, Algorand's async submit), plain text (Esplora's bare txid, Arweave's OK), a bare
+// JSON string (Stacks, Tezos, Cardano), a JSON object, or binary (Aptos BCS).
+func TestRESTRelay_Write_OtherBodies200_AreSuccesses(t *testing.T) {
+	for name, body := range map[string]string{
+		"empty":            "",
+		"whitespace":       " \r\n\t",
+		"text OK":          "OK",
+		"text txid":        "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b",
+		"json string":      `"0x5a3e2b4c1d"`,
+		"json object":      `{"tx_response":{"code":0,"txhash":"ABC"}}`,
+		"binary":           "\x00\x01\x02\xff",
+		"text then a less": "OK <done>",
+	} {
+		t.Run(name, func(t *testing.T) {
+			result, checkSaysError := sendRESTWriteAndCheck(t, http.StatusOK, body)
+
+			assert.Equal(t, http.StatusOK, result.StatusCode)
+			assert.False(t, result.IsNodeError)
+			assert.False(t, checkSaysError)
+			assert.True(t, relayProvesEndpointHealthy(result))
+			assert.Equal(t, body, string(result.Reply.Data))
+		})
+	}
+}
+
+// TestRESTRelay_Read_EmptyOrHTML200_StaysASuccess: the MAG-3971 rule is for writes only. A read's
+// HTML 2xx is read as today, and so is its empty 2xx.
+func TestRESTRelay_Read_EmptyOrHTML200_StaysASuccess(t *testing.T) {
+	for name, body := range map[string]string{
+		"empty": "",
+		"html":  "<html><body>Please enable cookies.</body></html>",
+	} {
+		t.Run(name, func(t *testing.T) {
+			const path = "/cosmos/base/tendermint/v1beta1/blocks/17"
+			result := sendRESTThroughMockUpstreamAt(t, common.ChainFamilyUnknown, http.MethodGet, path, nil, http.StatusOK, body)
+
+			assert.Equal(t, http.StatusOK, result.StatusCode)
+			assert.False(t, result.IsNodeError)
+			assert.False(t, chainMessageCheck(t, http.MethodGet, path, nil, result),
+				"the results manager must file a read's 2xx as a success too")
+		})
+	}
 }
 
 // TestRESTRelay_404_EmptyBody_IsANodeError pins the sender's side of MAG-3974: an empty 404
@@ -363,7 +473,7 @@ func TestRESTRelay_401_Unauthorized_IsRetriedButNotBlamed(t *testing.T) {
 // endpoint that answered honestly.
 func TestRESTRelay_500_CosmosPrunedHeight_IsNotBlamed(t *testing.T) {
 	body := `{"code":2,"message":"height 1 is not available, lowest height is 25280088","details":[]}`
-	result := sendRESTThroughMockUpstream(t, http.StatusInternalServerError, body)
+	result := sendRESTThroughMockUpstreamAs(t, common.ChainFamilyCosmosSDK, http.StatusInternalServerError, body)
 
 	assert.Equal(t, http.StatusInternalServerError, result.StatusCode)
 	assert.True(t, result.IsNodeError)
@@ -382,16 +492,37 @@ func TestRESTRelay_500_Opaque_StaysBlamed(t *testing.T) {
 	assert.True(t, result.IsNodeAtFault, "an unexplained 500 is still the endpoint's problem")
 }
 
-// TestRESTRelay_400_BeyondHead_IsRetriedElsewhere: a lagging sidecar answers "the block you asked
-// for is beyond my head" with a 400. A synced node has the block: retry, do not blame.
+// TestRESTRelay_400_BeyondHead_IsRetriedElsewhere: a lagging sidecar, Polkadot Asset Hub's REST
+// interface, answers "the block you asked for is beyond my head" with a 400. A synced node has the
+// block: retry, do not blame.
 func TestRESTRelay_400_BeyondHead_IsRetriedElsewhere(t *testing.T) {
-	result := sendRESTThroughMockUpstream(t, http.StatusBadRequest, `{"code":400,"message":"Specified block number is larger than the current largest block. The largest known block number is 21144972."}`)
+	family := common.GetChainFamilyOrDefault("POLKADOTASSETHUB")
+	result := sendRESTThroughMockUpstreamAs(t, family, http.StatusBadRequest, `{"code":400,"message":"Specified block number is larger than the current largest block. The largest known block number is 21144972."}`)
 
 	assert.True(t, result.IsNodeError)
 	assert.False(t, result.IsNonRetryable)
 	assert.True(t, result.IsDataScope)
 	assert.False(t, result.IsNodeAtFault)
 	assert.False(t, shouldFailSessionForResult(nil, result))
+}
+
+// TestRESTRelay_RefusedBroadcastIsReadByItsCodeOnEveryFamily: CANTO is an EVM chain and serves the
+// Cosmos REST broadcast. Through the REST sender, a refused broadcast is decided by its code whatever
+// its log says, here the Cosmos gateway's beyond-head words, on every family with REST chain rows
+// (MAG-5253). It stays a non-retryable rejection that blames nobody, as on a Cosmos chain. That no
+// REST chain row reads a refusal's message is common's TestRESTChainRowsLeaveARefusedBroadcastToItsCode.
+func TestRESTRelay_RefusedBroadcastIsReadByItsCodeOnEveryFamily(t *testing.T) {
+	body := `{"tx_response":{"height":"0","txhash":"0A1B","codespace":"sdk","code":2,"raw_log":"requested block height is bigger then the chain length"}}`
+	for _, family := range []common.ChainFamily{common.ChainFamilyCosmosSDK, common.ChainFamilyEVM, common.ChainFamilyUnknown} {
+		t.Run(family.String(), func(t *testing.T) {
+			result := sendRESTThroughMockUpstreamAs(t, family, http.StatusOK, body)
+
+			assert.True(t, result.IsNodeError, "a refused broadcast is the node's error")
+			assert.True(t, result.IsNonRetryable, "the refusal is the transaction's, the same on every node")
+			assert.False(t, result.IsDataScope, "not an answer about data the node does not hold")
+			assert.False(t, result.IsNodeAtFault)
+		})
+	}
 }
 
 // TestRESTRelay_410_Pruned_IsRetriedElsewhere: Aptos and Horizon answer 410 for data the node no
@@ -412,7 +543,7 @@ func TestRESTRelay_429_RateLimit(t *testing.T) {
 	ctx := context.Background()
 	chainParser, _, _, closeServer, endpoint, err := chainlib.CreateChainLibMocks(
 		ctx,
-		"LAVA",
+		"COSMOSHUB",
 		spectypes.APIInterfaceRest,
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusTooManyRequests)
@@ -457,7 +588,7 @@ func TestRESTRelay_503_ServiceUnavailable(t *testing.T) {
 	ctx := context.Background()
 	chainParser, _, _, closeServer, endpoint, err := chainlib.CreateChainLibMocks(
 		ctx,
-		"LAVA",
+		"COSMOSHUB",
 		spectypes.APIInterfaceRest,
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusServiceUnavailable)
@@ -498,7 +629,7 @@ func TestRESTRelay_503_ServiceUnavailable(t *testing.T) {
 	assert.True(t, result.IsNodeError)
 }
 
-// TestRESTRelay_ResponseHeaders pins, through the real LAVA REST spec, which upstream
+// TestRESTRelay_ResponseHeaders pins, through the real COSMOSHUB REST spec, which upstream
 // headers reach the reply (MAG-3104): the vendor's own header is dropped, Content-Type is
 // kept, and the block-height header the spec declares as a reply header (inherited from
 // cosmossdk as pass_both) is kept under the upstream's spelling.
@@ -506,7 +637,7 @@ func TestRESTRelay_ResponseHeaders(t *testing.T) {
 	ctx := context.Background()
 	chainParser, _, _, closeServer, endpoint, err := chainlib.CreateChainLibMocks(
 		ctx,
-		"LAVA",
+		"COSMOSHUB",
 		spectypes.APIInterfaceRest,
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
@@ -576,7 +707,7 @@ func TestRESTRelay_501_NotImplemented_relayInnerDirect(t *testing.T) {
 	ctx := context.Background()
 	chainParser, _, _, closeServer, endpoint, err := chainlib.CreateChainLibMocks(
 		ctx,
-		"LAVA",
+		"COSMOSHUB",
 		spectypes.APIInterfaceRest,
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			// Cosmos gRPC-gateway "not implemented" surfaces as HTTP 501.
@@ -619,7 +750,7 @@ func TestRESTRelay_501_NotImplemented_relayInnerDirect(t *testing.T) {
 	}
 
 	rpcss := &RPCSmartRouterServer{
-		listenEndpoint: &routersession.RPCEndpoint{ChainID: "LAVA", ApiInterface: "rest"},
+		listenEndpoint: &routersession.RPCEndpoint{ChainID: "COSMOSHUB", ApiInterface: "rest"},
 	}
 
 	relayResult := &common.RelayResult{}
@@ -651,7 +782,7 @@ func relayInnerDirectREST(t *testing.T, status int, body string) (*common.RelayR
 	ctx := context.Background()
 	chainParser, _, _, closeServer, endpoint, err := chainlib.CreateChainLibMocks(
 		ctx,
-		"LAVA",
+		"COSMOSHUB",
 		spectypes.APIInterfaceRest,
 		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(status)
@@ -680,7 +811,7 @@ func relayInnerDirectREST(t *testing.T, status int, body string) (*common.RelayR
 		},
 	}
 	rpcss := &RPCSmartRouterServer{
-		listenEndpoint: &routersession.RPCEndpoint{ChainID: "LAVA", ApiInterface: "rest"},
+		listenEndpoint: &routersession.RPCEndpoint{ChainID: "COSMOSHUB", ApiInterface: "rest"},
 	}
 	relayResult := &common.RelayResult{}
 	_, relayErr := rpcss.relayInnerDirect(ctx, session, relayResult, 5*time.Second, 5*time.Second, chainMessage, nil, nil, nil, false)

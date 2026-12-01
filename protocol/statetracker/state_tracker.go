@@ -7,6 +7,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
+	"github.com/magma-Devs/smart-router/protocol/specvalidate"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils"
 	speckeeper "github.com/magma-Devs/smart-router/utils/keeper"
@@ -48,7 +49,20 @@ func expandCommaSeparatedPaths(specPaths []string) []string {
 	return expanded
 }
 
-// RegisterForSpecUpdatesOrSetStaticSpecsWithToken loads specs from multiple sources and aggregates them.
+// LoadReport is what loading an endpoint's spec decided beside the spec itself, for the gauges the
+// router writes at boot.
+type LoadReport struct {
+	// WriteLock is what the write-method lock forced (smartrouter_spec_lock_enforced).
+	WriteLock speckeeper.WriteLockReport
+	// Policy is the boot check of the chain's `errors` section and the sections it imports
+	// (smartrouter_spec_policy_fallback, smartrouter_spec_errors_section_dropped_total).
+	Policy specvalidate.ChainResult
+}
+
+// LoadStaticSpecs loads specs from multiple sources and aggregates them, expands the endpoint's spec with
+// the write-method lock applied (speckeeper.ExpandSpecWithWriteLock), checks the chain's error policy
+// (specvalidate.Chain) and reports both. A chain whose policy fails loads without its `errors`
+// section: it runs on the router's own rules, logged as reduced coverage (PRD §5.6).
 // Sources are processed in order; later sources override earlier ones for the same chain ID.
 //
 // It supports:
@@ -63,9 +77,9 @@ func expandCommaSeparatedPaths(specPaths []string) []string {
 //
 // For remote repositories, the appropriate token (githubToken or gitlabToken) is used for authentication.
 // smart-router loads specs statically; empty specPaths is an error (there is no live blockchain fallback).
-func RegisterForSpecUpdatesOrSetStaticSpecsWithToken(ctx context.Context, chainParser chainlib.ChainParser, specPaths []string, rpcEndpoint routersession.RPCEndpoint, githubToken string, gitlabToken string) error {
+func LoadStaticSpecs(ctx context.Context, chainParser chainlib.ChainParser, specPaths []string, rpcEndpoint routersession.RPCEndpoint, githubToken string, gitlabToken string) (LoadReport, error) {
 	if len(specPaths) == 0 {
-		return utils.FormatError("no spec paths provided", nil,
+		return LoadReport{}, utils.FormatError("no spec paths provided", nil,
 			utils.LogAttr("chain_id", rpcEndpoint.ChainID))
 	}
 
@@ -73,7 +87,7 @@ func RegisterForSpecUpdatesOrSetStaticSpecsWithToken(ctx context.Context, chainP
 	expandedPaths := expandCommaSeparatedPaths(specPaths)
 
 	if len(expandedPaths) == 0 {
-		return utils.FormatError("no valid spec paths after expansion", nil,
+		return LoadReport{}, utils.FormatError("no valid spec paths after expansion", nil,
 			utils.LogAttr("chain_id", rpcEndpoint.ChainID))
 	}
 
@@ -88,7 +102,7 @@ func RegisterForSpecUpdatesOrSetStaticSpecsWithToken(ctx context.Context, chainP
 
 		specs, err := loadAllSpecsFromSource(ctx, specPath, githubToken, gitlabToken)
 		if err != nil {
-			return utils.FormatError("failed loading specs from source", err,
+			return LoadReport{}, utils.FormatError("failed loading specs from source", err,
 				utils.LogAttr("source_index", i+1),
 				utils.LogAttr("source", specPath))
 		}
@@ -105,14 +119,14 @@ func RegisterForSpecUpdatesOrSetStaticSpecsWithToken(ctx context.Context, chainP
 	}
 
 	if len(aggregatedSpecs) == 0 {
-		return utils.FormatError("no specs loaded from any source", nil,
+		return LoadReport{}, utils.FormatError("no specs loaded from any source", nil,
 			utils.LogAttr("sources", expandedPaths))
 	}
 
 	// Expand the requested spec with its dependencies
-	spec, err := speckeeper.ExpandSpecWithDependencies(aggregatedSpecs, rpcEndpoint.ChainID)
+	spec, writeLock, err := speckeeper.ExpandSpecWithWriteLock(aggregatedSpecs, rpcEndpoint.ChainID)
 	if err != nil {
-		return utils.FormatError("failed expanding spec", err,
+		return LoadReport{}, utils.FormatError("failed expanding spec", err,
 			utils.LogAttr("chain_id", rpcEndpoint.ChainID),
 			utils.LogAttr("available_specs", len(aggregatedSpecs)))
 	}
@@ -127,12 +141,44 @@ func RegisterForSpecUpdatesOrSetStaticSpecsWithToken(ctx context.Context, chainP
 	// classified (MAG-5246).
 	common.RegisterChainFamilies(aggregatedSpecs)
 	if _, ok := common.GetChainFamily(rpcEndpoint.ChainID); !ok {
-		utils.FormatWarning("Chain has no chain family: no chain-specific error row applies to its replies", nil,
+		// No family's own rows apply to its replies. Its REST replies are still read by every node
+		// software's REST rows, as every chain's were before MAG-5253 (chainInterfaceErrorMappings).
+		utils.FormatWarning("Chain has no chain family: no family's own error rows apply to its replies, and its REST replies are read by every node software's REST rows", nil,
 			utils.LogAttr("chain_id", rpcEndpoint.ChainID))
+	}
+	// Beside its family, whether the chain serves EVM JSON-RPC, from its spec as the parser reads it:
+	// a chain of any family whose spec enables eth_sendRawTransaction reads the EVM node software's
+	// rows (MAG-5489).
+	common.RegisterEVMJSONRPCChain(*spec)
+
+	// One choice per chain before it serves (PRD §5.6): a section that fails, its own or one it
+	// imports, never reaches the parser, and the chain runs on the router's own rules.
+	policy := specvalidate.Chain(aggregatedSpecs, rpcEndpoint.ChainID)
+	if policy.Fallback() {
+		findings := make([]string, 0, len(policy.Findings))
+		for _, finding := range policy.Findings {
+			findings = append(findings, finding.LogString())
+		}
+		utils.FormatWarning("Chain's errors section failed validation: the chain runs on the router's own error rules (reduced coverage)", nil,
+			utils.LogAttr("chain_id", rpcEndpoint.ChainID),
+			utils.LogAttr("api_interface", rpcEndpoint.ApiInterface),
+			utils.LogAttr("reason", policy.Reason),
+			utils.LogAttr("findings", strings.Join(findings, "; ")))
+		// Not nil: a nil section is "none of its own, inherit the parents'", and expansion leaves the
+		// chain's own section in place, so a reader resolving inheritance would bring the parents'
+		// rows back. The refused section inherits nothing, rows or shapes (MAG-5606 reads it).
+		spec.Errors = spectypes.RefusedErrorsSection()
 	}
 
 	chainParser.SetSpec(*spec)
-	return nil
+	return LoadReport{WriteLock: writeLock, Policy: policy}, nil
+}
+
+// RegisterForSpecUpdatesOrSetStaticSpecsWithToken is LoadStaticSpecs for a caller that does not publish
+// the boot gauges (the write-method lock's, the error policy's): the health command and the tests.
+func RegisterForSpecUpdatesOrSetStaticSpecsWithToken(ctx context.Context, chainParser chainlib.ChainParser, specPaths []string, rpcEndpoint routersession.RPCEndpoint, githubToken string, gitlabToken string) error {
+	_, err := LoadStaticSpecs(ctx, chainParser, specPaths, rpcEndpoint, githubToken, gitlabToken)
+	return err
 }
 
 // loadAllSpecsFromSource loads all specs from a single source without expansion.

@@ -32,6 +32,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
+	reflectionv1 "google.golang.org/grpc/reflection/grpc_reflection_v1"
 	"google.golang.org/grpc/status"
 	protov2 "google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
@@ -69,7 +70,7 @@ type DirectRPCResponse struct {
 }
 
 // DirectRPCConnection represents a direct connection to an RPC endpoint
-// (no Lava provider-relay protocol involved)
+// (no provider-relay protocol involved)
 type DirectRPCConnection interface {
 	// SendRequest sends the already-built raw request bytes and returns a response
 	// containing both data and metadata.
@@ -399,6 +400,14 @@ type WebSocketDirectRPCConnection struct {
 	// over a WebSocket frame it is currently ignored. Kept for forward-correctness.
 	isJsonRPC bool
 
+	// xrplWebSocketFlattening is set by SetXRPLWebSocketFlattening for an XRP Ledger node url.
+	// rippled's WebSocket API reads a request's fields from the top level and ignores a nested
+	// "params" (MAG-5452), unlike the standard JSON-RPC-over-WS this connection otherwise sends.
+	// The chain identity behind a url is known only to NewDirectRPCConnection's caller
+	// (routersession.RPCProviderEndpoint.ChainID), not to NewDirectRPCConnection itself, so it is
+	// set after construction instead of threading chain identity through every constructor call.
+	xrplWebSocketFlattening bool
+
 	mu     sync.Mutex
 	client *rpcclient.Client // lazily dialed on first SendRequest, then cached
 	closed bool              // set by Close(); prevents re-dialing a closed connection
@@ -579,6 +588,26 @@ func newGRPCConnector(lifetimeCtx, dialCtx context.Context, nConns uint, nodeUrl
 // relay failure and fail over, not as a fatal condition.
 var ErrGRPCConnectionClosed = errors.New("gRPC connection is closed")
 
+// ErrNoMethodDescriptor is a JSON gRPC request the router could not convert to the method's
+// message, because this node's lookup (server reflection) gave no definition of the method: it
+// failed, or it did not describe the method. Nothing was sent to the node, so the relay says nothing
+// about it (MAG-5675).
+var ErrNoMethodDescriptor = errors.New("no definition of the gRPC method from this node")
+
+// ErrTypeLookupFailed is a JSON gRPC request the router could not convert to the method's message
+// because this node failed the lookup of a type the request names, such as a google.protobuf.Any's:
+// its reflection was throttled, unavailable, broken or incomplete, or the node does not serve
+// reflection. Nothing was sent to the node, and another node may describe the type, so it is the
+// node's gap, read as ErrNoMethodDescriptor is (MAG-5676).
+var ErrTypeLookupFailed = errors.New("this node's lookup of a type the request names failed")
+
+// ErrGRPCRequestNotValidJSON is a JSON gRPC request that is not JSON the method's message reads: it
+// does not parse, it is cut short, or a value has the wrong type for its field. Every node refuses it
+// the same way, so it is the caller's to fix, and the listener answers INVALID_ARGUMENT with this
+// sentence. The chain parser refuses the first kinds before a provider is picked; the conversion at
+// send time finds the rest, and then nothing was sent to the node (MAG-5676).
+var ErrGRPCRequestNotValidJSON = errors.New("the request message is not valid JSON for the method")
+
 // DirectRPCPrewarmBudget bounds the readiness step that endpoint setup runs
 // before publishing connections.
 //
@@ -742,7 +771,7 @@ func NewDirectRPCConnection(
 //
 // Bare host:port is treated as gRPC for the "grpc" interface, HTTPS otherwise.
 func DetectProtocol(urlStr string, apiInterface string) (DirectRPCProtocol, error) {
-	// Handle bare host:port URLs (e.g. "lava-grpc.publicnode.com:443") before url.Parse.
+	// Handle bare host:port URLs (e.g. "cosmos-grpc.publicnode.com:443") before url.Parse.
 	// Go's url.Parse treats "word:" as scheme:opaque, so "host.com:443" becomes
 	// scheme="host.com", opaque="443" — the scheme == "" branch below is never reached.
 	// Checking for "://" is sufficient: all valid scheme URLs contain it.
@@ -887,6 +916,13 @@ const upstreamBodyLogCap = 256
 // (see there), so a log line that wants them asks for them here. The body is cut at 256 bytes and
 // redacted, as any other log field.
 func UpstreamAnswerLogAttrs(err error) []utils.Attribute {
+	return UpstreamAnswerLogAttrsLogged(err, nil)
+}
+
+// UpstreamAnswerLogAttrsLogged is UpstreamAnswerLogAttrs with the body rewritten by logged before
+// the cut, so a cut cannot leave a piece of what logged takes out: a GraphQL write's signed bytes
+// (MAG-5122). nil leaves the body as is.
+func UpstreamAnswerLogAttrsLogged(err error, logged func(string) string) []utils.Attribute {
 	var httpErr *HTTPStatusError
 	if !errors.As(err, &httpErr) {
 		return nil
@@ -896,6 +932,9 @@ func UpstreamAnswerLogAttrs(err error) []utils.Attribute {
 		status = strconv.Itoa(httpErr.StatusCode)
 	}
 	body := httpErr.Body
+	if logged != nil {
+		body = []byte(logged(string(body)))
+	}
 	if len(body) > upstreamBodyLogCap {
 		body = body[:upstreamBodyLogCap]
 	}
@@ -1062,7 +1101,7 @@ func (w *WebSocketDirectRPCConnection) SendRequest(
 	// requests cannot collide, then restore the caller's id on the reply.
 	wireID := json.RawMessage(strconv.FormatUint(w.wireID.Add(1), 10))
 
-	reply, err := client.CallContext(ctx, wireID, reqMsg.Method, reqMsg.Params, w.isJsonRPC, false)
+	reply, err := w.callUpstream(ctx, client, wireID, reqMsg)
 	if err != nil {
 		return nil, err
 	}
@@ -1082,6 +1121,31 @@ func (w *WebSocketDirectRPCConnection) SendRequest(
 		utils.LogAttr("responseBytes", len(respBytes)),
 	)
 	return &DirectRPCResponse{Data: respBytes, StatusCode: http.StatusOK}, nil
+}
+
+// SetXRPLWebSocketFlattening marks this connection as talking to an XRP Ledger node over
+// wss://, so SendRequest flattens a request's single params object to the message's top
+// level instead of sending it nested, as rippled's WebSocket API requires (MAG-5452).
+func (w *WebSocketDirectRPCConnection) SetXRPLWebSocketFlattening() {
+	w.xrplWebSocketFlattening = true
+}
+
+// callUpstream sends reqMsg over client, flattening it first when this connection is talking to
+// an XRP Ledger node over wss:// (see SetXRPLWebSocketFlattening) and the request has rippled's
+// usual single params object or no arguments. Malformed parameter shapes
+// use the ordinary nested-params path, and on an XRP Ledger connection the reply's
+// error is read as rippled writes it, as the flattened path reads it (rpcclient.ReadRippledError).
+func (w *WebSocketDirectRPCConnection) callUpstream(ctx context.Context, client *rpcclient.Client, wireID json.RawMessage, reqMsg rpcInterfaceMessages.JsonrpcMessage) (*rpcclient.JsonrpcMessage, error) {
+	if w.xrplWebSocketFlattening {
+		if fields, ok := rpcInterfaceMessages.FlattenXRPLWebSocketParams(reqMsg.Params); ok {
+			return client.CallContextFlat(ctx, wireID, reqMsg.Method, fields)
+		}
+	}
+	resp, err := client.CallContext(ctx, wireID, reqMsg.Method, reqMsg.Params, w.isJsonRPC, false)
+	if err == nil && w.xrplWebSocketFlattening {
+		resp = rpcclient.ReadRippledError(resp)
+	}
+	return resp, err
 }
 
 // ensureClient lazily dials the WebSocket on first use and caches the resulting
@@ -1152,9 +1216,16 @@ func (g *GRPCDirectRPCConnection) SendRequest(
 		return nil, fmt.Errorf("gRPC method path not provided in headers (expected %s header)", GRPCMethodHeader)
 	}
 
-	// Lazy initialization on first request
+	// Lazy initialization on first request. A connection that could not be set up opened no
+	// stream, so no node saw the call: it is undelivered, as a refused dial on a pooled
+	// connection is (MAG-5130). Unwrapped it was an error no row names, so the client got its
+	// text instead of the router's no-answer status. A connection this router closed keeps its
+	// own error.
 	if err := g.ensureInitialized(ctx); err != nil {
-		return nil, err
+		if errors.Is(err, ErrGRPCConnectionClosed) {
+			return nil, err
+		}
+		return nil, common.NewGRPCCallUndeliveredError(err, g.nodeUrl.Url)
 	}
 
 	// Hold connMu in read mode across the whole checkout, not just the field read.
@@ -1180,8 +1251,9 @@ func (g *GRPCDirectRPCConnection) SendRequest(
 	g.connMu.RUnlock()
 
 	if err != nil {
-		return nil, utils.FormatError("gRPC get connection failed", err,
-			utils.LogAttr("url", g.nodeUrl.Url))
+		// The line logged here names the node; the error, which relay_end records, does not.
+		return nil, common.WithoutNodeAddress(utils.FormatError("gRPC get connection failed", err,
+			utils.LogAttr("url", g.nodeUrl.Url)), g.nodeUrl.Url)
 	}
 
 	// Return the conn to the same connector that issued it. Go evaluates and saves
@@ -1219,36 +1291,49 @@ func (g *GRPCDirectRPCConnection) SendRequest(
 	// Get method descriptor (with caching)
 	methodDescriptor, err := g.resolver.MethodDescriptor(ctx, svc, methodName)
 	if err != nil {
-		return nil, utils.FormatError("failed to get method descriptor", err,
-			utils.LogAttr("method", methodPath))
+		// A lookup the relay's own context ended is left as the cancellation the resolver reports.
+		if ctx.Err() == nil {
+			err = fmt.Errorf("%w: %w", ErrNoMethodDescriptor, err)
+		}
+		// The lookup asks the node, so its failure can name the node: a dial that was refused, or
+		// the url of a client it could not borrow. The line logged here names it; the error, which
+		// relay_end records, does not.
+		return nil, common.WithoutNodeAddress(utils.FormatError("failed to get method descriptor", err,
+			utils.LogAttr("method", methodPath)), g.nodeUrl.Url)
 	}
 
-	// Create dynamic message factory
-	msgFactory := dynamic.NewMessageFactoryWithDefaults()
-
-	// Create input message
-	inputMsg := msgFactory.NewMessage(methodDescriptor.GetInputType())
+	// dynamic.NewMessage, not the message factory, as the stream path does: the factory hands back
+	// the linked Go type for a message the router links (google.protobuf.Any among them), and the
+	// JSON parser then reads that message's Anys with the descriptor source alone. A dynamic message
+	// reads every Any the same way, whatever the method's input type, so a conversion's failure
+	// reads the same for every method (parseInputMessage).
+	inputMsg := dynamic.NewMessage(methodDescriptor.GetInputType())
 
 	// Parse input data (JSON or binary proto)
 	if len(data) > 0 {
 		if err := g.parseInputMessage(ctx, data, inputMsg, conn); err != nil {
-			return nil, utils.FormatError("failed to parse input message", err,
-				utils.LogAttr("method", methodPath))
+			// The conversion can ask the node too, for a type a google.protobuf.Any in the body
+			// names. Its error keeps none of the node's text (parseInputMessage); the node's
+			// address is taken out here as well, as from the method lookup's error above.
+			return nil, common.WithoutNodeAddress(utils.FormatError("failed to parse input message", err,
+				utils.LogAttr("method", methodPath)), g.nodeUrl.Url)
 		}
 	}
 
 	// Create output message
+	msgFactory := dynamic.NewMessageFactoryWithDefaults()
 	outputMsg := msgFactory.NewMessage(methodDescriptor.GetOutputType())
 
 	// Invoke gRPC method - capture response headers/metadata, and the trailer a failed call's
-	// rate-limit wait may ride in (handleGRPCError). The peer is set only once a stream to the
-	// node is open; a call that failed with none never reached a node.
+	// rate-limit wait may ride in (handleGRPCError). The peer and the status frame say how far
+	// a failed call got (grpcCallReachOf).
 	var respHeaders, respTrailers metadata.MD
 	var nodePeer peer.Peer
-	err = conn.Invoke(ctx, "/"+methodPath, inputMsg, outputMsg, grpc.Header(&respHeaders), grpc.Trailer(&respTrailers), grpc.Peer(&nodePeer))
+	callCtx, statusFrame := common.WithGRPCStatusFrame(ctx)
+	err = conn.Invoke(callCtx, "/"+methodPath, inputMsg, outputMsg, grpc.Header(&respHeaders), grpc.Trailer(&respTrailers), grpc.Peer(&nodePeer))
 	if err != nil {
 		// Handle gRPC error - pass respHeaders for metadata in error response
-		return g.handleGRPCError(ctx, err, respHeaders, respTrailers, nodePeer.Addr != nil)
+		return g.handleGRPCError(ctx, err, respHeaders, respTrailers, grpcCallReachOf(&nodePeer, statusFrame))
 	}
 
 	// Marshal response to binary proto
@@ -1544,6 +1629,8 @@ func (g *GRPCDirectRPCConnection) warmDescriptorCache() {
 			utils.LogAttr("url", g.nodeUrl.Url))
 		return
 	}
+	// The node's own list answers, for one reflection-timeout, every service it does not list.
+	g.resolver.noteServiceList(services)
 
 	descriptorSource, err := rpcInterfaceMessages.DescriptorSourceForGrpcConfig(&g.nodeUrl.GrpcConfig, rpcInterfaceMessages.DescriptorSourceFromServer(cl))
 	if err != nil {
@@ -1645,7 +1732,7 @@ func resolveServiceFrom(descriptorSource grpcurl.DescriptorSource, service strin
 
 	serviceDescriptor, ok := descriptor.(*desc.ServiceDescriptor)
 	if !ok {
-		return nil, utils.FormatError("descriptor is not a ServiceDescriptor", nil,
+		return nil, utils.FormatError("descriptor is not a ServiceDescriptor", errNotDescribed,
 			utils.LogAttr("service", service))
 	}
 
@@ -1871,7 +1958,9 @@ func (g *GRPCDirectRPCConnection) readReflectionSnapshot() (*GRPCReflectionSnaps
 }
 
 // lookupReflectionSymbol finds the file declaring name through one session of the
-// node's configured descriptor source, within the reflection timeout.
+// node's configured descriptor source, within the reflection timeout. Its error is
+// the router's reflection answer for name, so it writes the node's address as
+// [address], as the router's other gRPC errors do.
 func (g *GRPCDirectRPCConnection) lookupReflectionSymbol(ctx context.Context, name string) (protoreflect.FileDescriptor, error) {
 	ctx, cancel := context.WithTimeout(ctx, g.nodeUrl.GrpcConfig.GetReflectionTimeout())
 	defer cancel()
@@ -1885,7 +1974,7 @@ func (g *GRPCDirectRPCConnection) lookupReflectionSymbol(ctx context.Context, na
 		fd = d.GetFile().UnwrapFile()
 		return nil
 	})
-	return fd, err
+	return fd, common.WithoutNodeAddress(err, g.nodeUrl.Url)
 }
 
 // withDescriptorSource runs use on one session of the node's configured descriptor
@@ -2036,7 +2125,10 @@ func (g *GRPCDirectRPCConnection) parseInputMessage(
 		// lookup did — reflection-only here would defeat "file" mode (MAG-2350).
 		cl := grpcreflect.NewClientAuto(ctx, conn)
 		defer cl.Reset()
-		descriptorSource, err := rpcInterfaceMessages.DescriptorSourceForGrpcConfig(&g.nodeUrl.GrpcConfig, rpcInterfaceMessages.DescriptorSourceFromServer(cl))
+		// The node's own lookups are watched below the descriptor source, so a hybrid source's miss,
+		// which folds the reflection error into its text, still shows that the node failed one.
+		lookups := &reflectionLookups{DescriptorSource: rpcInterfaceMessages.DescriptorSourceFromServer(cl)}
+		descriptorSource, err := rpcInterfaceMessages.DescriptorSourceForGrpcConfig(&g.nodeUrl.GrpcConfig, lookups)
 		if err != nil {
 			return err
 		}
@@ -2056,7 +2148,23 @@ func (g *GRPCDirectRPCConnection) parseInputMessage(
 		}
 
 		if err := rp.Next(msg); err != nil {
-			return fmt.Errorf("failed to parse JSON input: %w", err)
+			// A conversion the relay's own context ended is left as that cancellation.
+			if ctxErr := conversionContextErr(ctx); ctxErr != nil {
+				return fmt.Errorf("failed to parse JSON input: %w", ctxErr)
+			}
+			// The conversion failed for want of a lookup the node failed, such as the type a
+			// google.protobuf.Any in the body names: its reflection was throttled, unavailable, broken
+			// or incomplete. The parser reports only that the type is unknown, so without this the
+			// request read as the caller's mistake and was refused, though a node whose reflection
+			// answers could serve it (MAG-5676). It is that node's gap, as a missing method definition
+			// is: tried on another provider. Only the lookup's status is kept, since the node's text
+			// can name its address.
+			if failed := lookups.failedLookupBehind(err); failed != nil {
+				return fmt.Errorf("%w (%s)", ErrTypeLookupFailed, status.Code(failed))
+			}
+			// The caller's mistake (MAG-5676). The parser's error is kept as text only: a cut-short
+			// body's io.ErrUnexpectedEOF must not read as a connection the node dropped.
+			return fmt.Errorf("%w: %v", ErrGRPCRequestNotValidJSON, err)
 		}
 	} else {
 		// Binary proto input
@@ -2066,6 +2174,115 @@ func (g *GRPCDirectRPCConnection) parseInputMessage(
 	}
 
 	return nil
+}
+
+// conversionContextErr is the error of the context a JSON conversion ran under: ctx.Err(), or
+// context.DeadlineExceeded once ctx's deadline has passed. ctx.Err() alone is set by the context's
+// own timer, and a node that enforces the deadline the call carries can end a lookup with
+// DEADLINE_EXCEEDED before that timer has fired. Read as a lookup the node failed, the attempt
+// would be released as never sent, not as one its deadline cut off.
+func conversionContextErr(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+// reflectionLookups is the node's reflection as a JSON request's conversion reads it, keeping each
+// lookup the node failed. The JSON parser resolves each google.protobuf.Any in the body through
+// FindSymbol, and the library reports a failure there only as an unknown type. Every failure is
+// kept except the node's answer that it does not describe the symbol at all (NotFound for the symbol
+// itself): a throttled, unavailable or broken reflection service, one the node does not serve, a
+// reply that does not parse, and a file the node serves without a file it imports. A name no node
+// can describe (nodeMayDescribe) is answered here, without asking the node.
+type reflectionLookups struct {
+	grpcurl.DescriptorSource
+	failed map[string]error
+}
+
+// errNoNodeDescribesTypeName is reflectionLookups' answer, given without asking the node, for a type
+// name no node can describe (nodeMayDescribe).
+var errNoNodeDescribesTypeName = errors.New("no node describes a type by this name")
+
+func (r *reflectionLookups) FindSymbol(fullyQualifiedName string) (desc.Descriptor, error) {
+	if !nodeMayDescribe(fullyQualifiedName) {
+		return nil, errNoNodeDescribesTypeName
+	}
+	descriptor, err := r.DescriptorSource.FindSymbol(fullyQualifiedName)
+	if err != nil && !nodeDoesNotDescribe(err, fullyQualifiedName) {
+		if r.failed == nil {
+			r.failed = map[string]error{}
+		}
+		r.failed[fullyQualifiedName] = err
+	}
+	return descriptor, err
+}
+
+// defaultGRPCServerMaxReceiveMessageSize is the largest message a gRPC server accepts unless it is
+// configured otherwise: 4 MiB in grpc-go (defaultServerMaxReceiveMessageSize in its server.go), and
+// the same in grpc-java and tonic. A node with the default refuses a larger request with
+// RESOURCE_EXHAUSTED.
+const defaultGRPCServerMaxReceiveMessageSize = 4 * 1024 * 1024
+
+// nodeMayDescribe reports whether asking a node's reflection about a type by this name can tell
+// anything: the name is a protobuf full name, and the reflection request that asks for it fits the
+// message size a gRPC server accepts by default. No node describes another name, and a node with the
+// default refuses a larger request whatever it describes, which would read as its failed lookup.
+func nodeMayDescribe(name string) bool {
+	request := &reflectionv1.ServerReflectionRequest{
+		MessageRequest: &reflectionv1.ServerReflectionRequest_FileContainingSymbol{FileContainingSymbol: name},
+	}
+	return protov2.Size(request) <= defaultGRPCServerMaxReceiveMessageSize && protoreflect.FullName(name).IsValid()
+}
+
+// failedLookupBehind returns the failed lookup the conversion's error came from, or nil: the parser's
+// report that it could not resolve the looked-up type, `unknown message type "<name>"`, compared whole
+// after one nestedAnyPrefix for each Any the type sits in. A lookup that failed while the parser found
+// the type elsewhere (a well-known type) did not cause the failure, which is then the request's.
+//
+// The parser reads every Any of the dynamic input message (SendRequest) through jhump's resolver,
+// which reports a failed lookup only that way. An error that wraps the lookup's own error is matched
+// too, as a guard for a parser that passes the lookup's error on.
+func (r *reflectionLookups) failedLookupBehind(conversionErr error) error {
+	report := withoutNestedAnyPrefixes(conversionErr.Error())
+	for name, lookupErr := range r.failed {
+		if errors.Is(conversionErr, lookupErr) || report == fmt.Sprintf("unknown message type %q", name) {
+			return lookupErr
+		}
+	}
+	return nil
+}
+
+// nestedAnyPrefix begins the error golang/protobuf's jsonpb gives for a message nested in a
+// google.protobuf.Any: "can't unmarshal Any nested proto <type url>: <the nested message's error>".
+const nestedAnyPrefix = "can't unmarshal Any nested proto "
+
+// withoutNestedAnyPrefixes is text without its leading nestedAnyPrefix and type url, as often as
+// they repeat.
+func withoutNestedAnyPrefixes(text string) string {
+	for strings.HasPrefix(text, nestedAnyPrefix) {
+		_, nested, found := strings.Cut(strings.TrimPrefix(text, nestedAnyPrefix), ": ")
+		if !found {
+			break
+		}
+		text = nested
+	}
+	return text
+}
+
+// nodeDoesNotDescribe reports whether err is the node's reflection answering that it does not describe
+// symbol: NotFound for the symbol itself. grpcreflect reports a file the symbol's file imports and the
+// node could not give as the same error type with that file as its cause, which is the node's
+// reflection being incomplete, not an answer about the symbol. The error is compared whole with the
+// text grpcreflect gives for the symbol itself.
+func nodeDoesNotDescribe(err error, symbol string) bool {
+	if st, isStatus := status.FromError(err); isStatus {
+		return st.Code() == codes.NotFound
+	}
+	return grpcreflect.IsElementNotFoundError(err) && err.Error() == "Symbol not found: "+symbol
 }
 
 // isJSONRequest reports whether a gRPC request body is JSON rather than binary
@@ -2089,9 +2306,10 @@ func (g *GRPCDirectRPCConnection) invokeRaw(ctx context.Context, conn *grpc.Clie
 	var reply []byte
 	var respHeaders, respTrailers metadata.MD
 	var nodePeer peer.Peer
-	err := conn.Invoke(ctx, "/"+methodPath, data, &reply, grpc.ForceCodec(rawProtoCodec{}), grpc.Header(&respHeaders), grpc.Trailer(&respTrailers), grpc.Peer(&nodePeer))
+	callCtx, statusFrame := common.WithGRPCStatusFrame(ctx)
+	err := conn.Invoke(callCtx, "/"+methodPath, data, &reply, grpc.ForceCodec(rawProtoCodec{}), grpc.Header(&respHeaders), grpc.Trailer(&respTrailers), grpc.Peer(&nodePeer))
 	if err != nil {
-		return g.handleGRPCError(ctx, err, respHeaders, respTrailers, nodePeer.Addr != nil)
+		return g.handleGRPCError(ctx, err, respHeaders, respTrailers, grpcCallReachOf(&nodePeer, statusFrame))
 	}
 	return &DirectRPCResponse{
 		Data:       reply,
@@ -2125,15 +2343,82 @@ func (rawProtoCodec) Unmarshal(data []byte, v any) error {
 
 func (rawProtoCodec) Name() string { return "proto" }
 
+// grpcCallReach is how far a failed gRPC call got, which decides whose status grpc-go returned.
+type grpcCallReach int
+
+const (
+	// grpcCallUndelivered: no stream to the node was opened. grpc-go refused the call itself, and
+	// no node saw it (MAG-4355).
+	grpcCallUndelivered grpcCallReach = iota
+	// grpcCallUnanswered: the stream was open, and no status frame came back from the node.
+	grpcCallUnanswered
+	// grpcCallAnswered: the node's status frame arrived.
+	grpcCallAnswered
+)
+
+// grpcCallReachOf reads how far a failed call got. grpc-go sets the grpc.Peer call option only once
+// a stream to the node is open, and statusFrame records the frame that carries the node's status.
+func grpcCallReachOf(nodePeer *peer.Peer, statusFrame *common.GRPCStatusFrame) grpcCallReach {
+	switch {
+	case statusFrame.Received():
+		return grpcCallAnswered
+	case nodePeer.Addr != nil:
+		return grpcCallUnanswered
+	default:
+		return grpcCallUndelivered
+	}
+}
+
+// grpcNonGRPCReplyPrefixes start the status grpc-go writes for a reply that was not gRPC: a
+// gateway's HTTP error page, for example (internal/transport/http2_client.go, operateHeaders).
+// Something on the node's side did answer, so the status stays a reply.
+var grpcNonGRPCReplyPrefixes = []string{
+	"unexpected HTTP status code received from server",
+	"malformed header: missing HTTP",
+	"transport: received unexpected content-type",
+	"transport: malformed http-status",
+}
+
+// grpcLibraryEndedTheCall reports whether err is a status grpc-go wrote because the connection or
+// the stream ended, for a call whose node sent no status: UNAVAILABLE (a reset, a closed socket, a
+// failed keepalive, a draining connection), a stream the server reset without a status, or a
+// stream it closed without one (MAG-5130). A status that names ENHANCE_YOUR_CALM is left out: it
+// is the server asking the router to slow down, and the rate-limit rows read it, as before. That
+// is a stream reset with that code, and a call still in flight when the server sent a GOAWAY with
+// it and closed the connection ("received prior goaway: code: ENHANCE_YOUR_CALM"). The endpoint is
+// held off, not counted as unreachable.
+//
+// Statuses the client writes about a reply it did receive (too large, undecodable, a second
+// message for a one-reply call) are not on the list: the node answered.
+func grpcLibraryEndedTheCall(err error) bool {
+	st := status.Convert(err)
+	msg := st.Message()
+	for _, prefix := range grpcNonGRPCReplyPrefixes {
+		if strings.HasPrefix(msg, prefix) {
+			return false
+		}
+	}
+	if strings.Contains(msg, "ENHANCE_YOUR_CALM") {
+		return false
+	}
+	switch {
+	case strings.HasPrefix(msg, "stream terminated by RST_STREAM"):
+		return true
+	case msg == "server closed the stream without sending trailers":
+		return true
+	default:
+		return st.Code() == codes.Unavailable
+	}
+}
+
 // handleGRPCError handles gRPC errors and returns an appropriate response.
 //
-// nodeReached reports whether a stream to the node was open when the call failed: grpc-go sets
-// the grpc.Peer call option only then. It is false for a call grpc-go refused itself, before
-// any node saw it.
+// reach is how far the call got (grpcCallReachOf). A status is the node's answer only when the
+// node's status frame arrived, or when the status is not one grpc-go writes for a broken call.
 //
 // respHeaders and respTrailers are the reply's header and trailer metadata. Both are read to
 // recognise a rate limit; only the header block goes back in the response.
-func (g *GRPCDirectRPCConnection) handleGRPCError(ctx context.Context, err error, respHeaders, respTrailers metadata.MD, nodeReached bool) (*DirectRPCResponse, error) {
+func (g *GRPCDirectRPCConnection) handleGRPCError(ctx context.Context, err error, respHeaders, respTrailers metadata.MD, reach grpcCallReach) (*DirectRPCResponse, error) {
 	// A relay the router itself cancelled — a loser of a stateful fan-out race,
 	// or a client that disconnected — is not a node failure and must not be
 	// scored as one. grpc-go reports this as status.Error(codes.Canceled, ...),
@@ -2168,7 +2453,9 @@ func (g *GRPCDirectRPCConnection) handleGRPCError(ctx context.Context, err error
 	}
 
 	// The router's own deadline passed: a timeout, as on every HTTP transport, and the
-	// endpoint is still blamed for it. It is not the node's answer, so no response. A node
+	// endpoint is still blamed for it. It is not the node's answer, so no response. When the
+	// deadline bounding ctx is the caller's own grpc-timeout instead, the same error comes back,
+	// and common.IsClientCancellation is what keeps that one off the endpoint (D10). A node
 	// that sends DEADLINE_EXCEEDED or CANCELED itself, while the router's deadline is still
 	// open, did answer, and stays a node error below.
 	//
@@ -2180,6 +2467,19 @@ func (g *GRPCDirectRPCConnection) handleGRPCError(ctx context.Context, err error
 		return nil, fmt.Errorf("gRPC relay timed out: %w: %w", context.DeadlineExceeded, err)
 	}
 
+	// The node sent a second reply, or ended with OK and no reply at all, to a call the router made
+	// as a single-reply call: the method streams its replies, and no definition the router held
+	// said so. grpc-go ends such a call itself, with INTERNAL "cardinality violation". That is not
+	// the node's answer, nor its fault: the router asked the wrong way. So there is no response,
+	// and the error is the refusal the listener gives a stream it knows of (MAG-5133): never
+	// retried, no provider blamed. It is read before the call's reach: grpc-go ends the
+	// second-reply call without filling in the node's address, so it would otherwise pass for a
+	// call that never reached the node, and disable the endpoint. The empty stream does reach the
+	// node, and would otherwise be the node's INTERNAL, which counts toward --bench-after.
+	if singleReplyCallStreamed(err) {
+		return nil, fmt.Errorf("%w: %w", common.UnservedGRPCCallError, err)
+	}
+
 	// No stream to the node was ever opened: grpc-go refused the call itself, for a connection
 	// it could not use (a refused dial, a name that does not resolve, a failed TLS handshake),
 	// and worded it UNAVAILABLE, the code a node also sends when it is shutting down. The code
@@ -2187,8 +2487,19 @@ func (g *GRPCDirectRPCConnection) handleGRPCError(ctx context.Context, err error
 	// stays a node error below. No node saw this call, so it carries no response, and the
 	// classifier reads the wrapper as a connection fault, which disables the endpoint as
 	// `unreachable`, as the same fault on JSON-RPC does (MAG-4355).
-	if !nodeReached {
-		return nil, &common.GRPCCallUndeliveredError{Err: err}
+	if reach == grpcCallUndelivered {
+		return nil, common.NewGRPCCallUndeliveredError(err, g.nodeUrl.Url)
+	}
+
+	// The stream was open, and the connection or the stream ended before the node sent its status:
+	// grpc-go wrote the status, UNAVAILABLE "error reading from server: ... connection reset by
+	// peer", for example. The node said nothing, so this is "no reply", not the node's answer
+	// (MAG-5130), whether the cut came before any reply byte or after the reply's headers. Like an
+	// undelivered call it carries no response, and the classifier reads it as a connection fault,
+	// so another provider is asked and this endpoint is counted. Unlike one, the request may have
+	// reached the node: a write it carried may have run, and it is not sent again.
+	if reach == grpcCallUnanswered && grpcLibraryEndedTheCall(err) {
+		return nil, common.NewGRPCReplyLostError(err)
 	}
 
 	var errorCode uint32 = common.GRPCStatusCodeOnFailedMessages
@@ -2225,6 +2536,25 @@ func (g *GRPCDirectRPCConnection) handleGRPCError(ctx context.Context, err error
 	// node failure (MAG-4915). The trailer is read here only: the response keeps the header block,
 	// so the wait stays the router's own, as an HTTP Retry-After does.
 	return response, NewGRPCStatusError(errorCode, errorMessage, err, metadata.Join(respHeaders, respTrailers))
+}
+
+// grpcStreamedReplyText begins the status text grpc-go gives a single-reply call whose server sent
+// a second message (clientStreamWrapper.RecvMsg in grpc-go's stream.go).
+const grpcStreamedReplyText = "cardinality violation: expected <EOF> for non server-streaming RPCs"
+
+// grpcEmptyStreamText is the status text grpc-go gives a single-reply call whose server ended with
+// OK and sent no message (csAttempt.recvMsg in grpc-go's stream.go): a server stream with no item.
+const grpcEmptyStreamText = "cardinality violation: received no response message from non-server-streaming RPC"
+
+// singleReplyCallStreamed reports whether err is grpc-go's own end of a single-reply call whose
+// server streamed: more than one reply, or none.
+func singleReplyCallStreamed(err error) bool {
+	statusErr, ok := status.FromError(err)
+	if !ok || statusErr.Code() != codes.Internal {
+		return false
+	}
+	message := statusErr.Message()
+	return strings.HasPrefix(message, grpcStreamedReplyText) || strings.HasPrefix(message, grpcEmptyStreamText)
 }
 
 // NewGRPCStatusError builds the error for a status a node sent. A corroborated rate limit — a

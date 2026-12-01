@@ -36,8 +36,8 @@ const (
 	CustomerIDHeader           = "customer-id"
 	RetryListeningInterval     = 10 // seconds
 	relayMsgLogMaxChars        = 200
-	RPCProviderNodeAddressHash = "Lava-Provider-Node-Address-Hash"
-	RPCProviderNodeExtension   = "Lava-Provider-Node-Extension"
+	RPCProviderNodeAddressHash = "Router-Provider-Node-Address-Hash"
+	RPCProviderNodeExtension   = "Router-Provider-Node-Extension"
 	WebSocketExtension         = "websocket"
 )
 
@@ -143,11 +143,15 @@ func (bcp *BaseChainProxy) CapTimeoutForSend(ctx context.Context, chainMessage C
 // head and tail, relayMsgLogMaxChars bytes in all, cut on rune boundaries. A body holds what the
 // client sends, signed transactions included, and the request line is written at info, so the whole
 // body is logged only when --debug-relays asks for it.
+//
+// A body the cut shortens is redacted before it is cut, as parser.CapStringLen's field is, so no part
+// of a secret survives the cut. utils.FormatLongStringRedacted redacts only a bounded way past the
+// parts the cut keeps, so a body's size does not set what the line costs.
 func relayBodyForLog(body string, debugRelays bool) string {
 	if debugRelays {
 		return body
 	}
-	return utils.FormatLongString(body, relayMsgLogMaxChars)
+	return utils.FormatLongStringRedacted(body, relayMsgLogMaxChars)
 }
 
 func extractDappIDFromFiberContext(c *fiber.Ctx) (dappID string) {
@@ -411,6 +415,21 @@ func convertToGraphQLError(message, code, guid string) []byte {
 // for the one write-outcome case it answers with a client-error-free status (MAG-5122).
 func ConvertToGraphQLWriteOutcomeError(message, guid, writeOutcome, txHash string) []byte {
 	extensions := map[string]string{"write_outcome": writeOutcome}
+	if guid != "" {
+		extensions["guid"] = guid
+	}
+	if txHash != "" {
+		extensions["tx_hash"] = txHash
+	}
+	return graphQLErrorDocument(message, extensions)
+}
+
+// ConvertToGraphQLNotSentWriteError is the router's GraphQL error document for a write no copy of
+// which left it (MAG-5122 T16): the reply to a request no provider answered, with its code
+// NO_PROVIDER_ANSWER and the guid (MAG-5119), and write_outcome: not_sent, and tx_hash when the
+// digest is known, beside them.
+func ConvertToGraphQLNotSentWriteError(message, guid, txHash string) []byte {
+	extensions := map[string]string{"code": graphQLNoProviderAnswerCode, "write_outcome": "not_sent"}
 	if guid != "" {
 		extensions["guid"] = guid
 	}
@@ -747,12 +766,19 @@ func CombineEarliestRequestedBlock(currentEarliest, parsedBlock int64) int64 {
 // It is NOT how long an attempt may live — that is the processing budget, see
 // GetTimeoutForProcessing and sendRelayToDirectEndpoints.
 //
-// A caller's lava-relay-timeout replaces the computed window only once it has been bounded
+// A caller's router-relay-timeout replaces the computed window only once it has been bounded
 // (common.BoundCallerRelayTimeout), and a bounded value is always positive. The window feeds
 // time.NewTicker, and the processing budget is never shorter than it, so this is the one place both
 // hazards of an unchecked header are closed for every consumer of the window (MAG-3600).
+//
+// A write ignores router-relay-timeout (MAG-5232, Part I): its window is always its own. A shorter
+// value can only cut off a copy that may already have broadcast, which turns a write that landed into
+// an unknown outcome, and a longer one would hold the request past the write's own budget.
 func GetRelayTimeout(chainMessage ChainMessageForSend, averageBlockTime time.Duration) time.Duration {
 	ownWindow := routerRelayTimeout(chainMessage, averageBlockTime)
+	if GetStateful(chainMessage) == common.CONSISTENCY_SELECT_ALL_PROVIDERS {
+		return ownWindow
+	}
 	if override := chainMessage.TimeoutOverride(); override != 0 {
 		if window, ok := common.BoundCallerRelayTimeout(override, ownWindow, GetTimeoutInfo(chainMessage)); ok {
 			return window
@@ -933,11 +959,17 @@ func createAndSetupBaseAppListener(cmdFlags common.ConsumerCmdFlags, healthCheck
 	app.Use(favicon.New())
 	applyResponseCompression(app, cmdFlags.ResponseCompression)
 	app.Use(func(c *fiber.Ctx) error {
-		// we set up wild card by default.
-		c.Set("Access-Control-Allow-Origin", cmdFlags.OriginFlag)
+		// "*" by default; a --cors-origin list answers with the caller's own origin when listed.
+		origin, send, vary := common.CORSAllowOrigin(cmdFlags.OriginFlag, c.Get(fiber.HeaderOrigin))
+		if send {
+			c.Set("Access-Control-Allow-Origin", origin)
+		}
+		if vary {
+			c.Vary(fiber.HeaderOrigin)
+		}
 		// Expose selected response headers to browser JS. Access-Control-Expose-
 		// Headers must be present on the ACTUAL response (not just the preflight)
-		// for fetch() to read a non-simple header like Lava-Provider-Address.
+		// for fetch() to read a non-simple header like Router-Provider-Address.
 		// Empty flag => header omitted (only simple response headers readable).
 		if cmdFlags.ExposeHeadersFlag != "" {
 			c.Set("Access-Control-Expose-Headers", cmdFlags.ExposeHeadersFlag)

@@ -112,6 +112,7 @@ type relayEndAttempt struct {
 	message          string
 	nodeCode         int           // the code of the node's JSON-RPC error reply; 0 when there is none
 	grpcStatus       int           // the status of a gRPC node error; 0 when there is none
+	writeOutcome     string        // what the copy says of the transaction, on a write its chain's list reads
 	latency          time.Duration // zero when unknown
 	returnedToClient bool
 	sent             bool // went out as a dispatch, so batch and sentAfter are known
@@ -121,6 +122,8 @@ type relayEndAttempt struct {
 
 	// Not written: what the relay-level fields are derived from.
 	reply       *pairingtypes.RelayReply
+	statusCode  int    // the reply's HTTP status, which a GraphQL write's rows read beside its body
+	statusBody  []byte // the body of an upstream's error status on a transport attempt (a gateway's 503), read the same way
 	routerError *common.RouterError
 	transport   bool // a protocol error: no node reply came back
 }
@@ -244,6 +247,9 @@ func (a *relayEndAttempt) MarshalZerologObject(event *zerolog.Event) {
 	if a.grpcStatus != 0 {
 		event.Int("grpc_status", a.grpcStatus)
 	}
+	if a.writeOutcome != "" {
+		event.Str("write_outcome", a.writeOutcome)
+	}
 	if a.errorCode != "" {
 		event.Bool("retryable", a.retryable())
 	}
@@ -278,7 +284,7 @@ var _ chainlib.RelayRejectionReporter = (*RPCSmartRouterServer)(nil)
 
 // writeRelayEnd writes the relay's relay_end event. Each exit calls it once.
 func (rpcss *RPCSmartRouterServer) writeRelayEnd(ctx context.Context, in relayEndInput) {
-	utils.LogEvent(relayEndEvent, rpcss.buildRelayEnd(ctx, in))
+	emitRelayEnd(rpcss.buildRelayEnd(ctx, in))
 }
 
 // ReportRejectedRelay writes the relay_end of a request a listener parsed itself and could not hand
@@ -337,6 +343,8 @@ func (rpcss *RPCSmartRouterServer) buildRelayEnd(ctx context.Context, in relayEn
 	if in.protocolMessage == nil {
 		end.customer = relayEndCustomer(in.dappID)
 	}
+	// A write's signed bytes never reach the line (MAG-5122), whether an error echoes them or not.
+	logged := chainlib.SignedBytesRedactor(in.protocolMessage)
 
 	dispatched := 0
 	if in.processor != nil {
@@ -349,7 +357,8 @@ func (rpcss *RPCSmartRouterServer) buildRelayEnd(ctx context.Context, in relayEn
 		}
 		dispatched = len(dispatches)
 		successes, nodeErrors, protocolErrors := in.processor.GetResultsDetail()
-		end.attempts = relayEndAttemptsOf(dispatches, in.start, successes, nodeErrors, protocolErrors, requestRanOutOfRoad(end.stopReason))
+		end.attempts = relayEndAttemptsOf(dispatches, in.start, successes, nodeErrors, protocolErrors, requestRanOutOfRoad(end.stopReason), logged)
+		end.attempts.readWriteOutcomes(in.protocolMessage)
 	}
 
 	served := in.err == nil && in.result != nil && in.result.Reply != nil
@@ -402,15 +411,17 @@ func (rpcss *RPCSmartRouterServer) buildRelayEnd(ctx context.Context, in relayEn
 			end.errorCode, end.errorText = returned.errorCode, returned.message
 		}
 	case relayOutcomeWriteUnknown:
-		// What the listener sends, whether or not the router returned a result to carry it. A
-		// GraphQL write is the one exception (MAG-5122): graphQLUnclearWriteStatus answers it with
-		// HTTP 200, not 500, so the audit line has to read the status the client actually got.
+		// What the listener sends, whether or not the router returned a result to carry it: 500 on
+		// REST, and 200 on GraphQL (graphQLUnclearWriteStatus, MAG-5122), JSON-RPC and Tendermint
+		// RPC (writeOutcomeReply, MAG-5232), whose clients re-send a write on a 5xx. The audit line
+		// reads the status the client actually got.
 		end.status = http.StatusInternalServerError
-		if isGraphQLWrite(in.protocolMessage) {
+		if isGraphQLWrite(in.protocolMessage) || statesWriteOutcome(in.protocolMessage) {
 			end.status = http.StatusOK
 		}
 		end.errorCode = relayEndWriteUnknownCode(in.cause, end.attempts, requestRanOutOfRoad(end.stopReason))
-		// The message the client reads, with the reason it gives (MAG-4380).
+		// Why the outcome is unknown (MAG-4380). REST's client reads this message; JSON-RPC's and
+		// Tendermint's read Part I's sentence, and this is the router's own account of it.
 		end.errorText = relayEndText(unclearWrite.Error())
 	default:
 		cause := in.cause
@@ -419,7 +430,7 @@ func (rpcss *RPCSmartRouterServer) buildRelayEnd(ctx context.Context, in relayEn
 		}
 		end.errorCode = relayEndErrorCode(cause, in.result, end.attempts)
 		if cause != nil {
-			end.errorText = relayEndText(cause.Error())
+			end.errorText = relayEndTextOf(cause.Error(), logged)
 		}
 	}
 	return end
@@ -430,20 +441,21 @@ func (rpcss *RPCSmartRouterServer) buildRelayEnd(ctx context.Context, in relayEn
 // an attempt with no result has not answered by the time the relay ends. Results without a dispatch
 // (a cache hit) follow. Within one upstream, results pair in the header's order: protocol errors,
 // node errors, successes.
-func relayEndAttemptsOf(dispatched []routersession.Dispatch, start time.Time, successes []common.RelayResult, nodeErrors, protocolErrors []relaycore.RelayError, ranOutOfRoad bool) relayEndAttempts {
+func relayEndAttemptsOf(dispatched []routersession.Dispatch, start time.Time, successes []common.RelayResult, nodeErrors, protocolErrors []relaycore.RelayError, ranOutOfRoad bool, logged func(string) string) relayEndAttempts {
 	recorded := make([]relayEndAttempt, 0, len(successes)+len(nodeErrors)+len(protocolErrors))
 	for i := range protocolErrors {
-		recorded = append(recorded, relayEndProtocolErrorAttempt(protocolErrors[i], ranOutOfRoad))
+		recorded = append(recorded, relayEndProtocolErrorAttempt(protocolErrors[i], ranOutOfRoad, logged))
 	}
 	for i := range nodeErrors {
-		recorded = append(recorded, relayEndNodeErrorAttempt(nodeErrors[i]))
+		recorded = append(recorded, relayEndNodeErrorAttempt(nodeErrors[i], logged))
 	}
 	for i := range successes {
 		recorded = append(recorded, relayEndAttempt{
-			upstream: relayEndUpstream(&successes[i]),
-			outcome:  attemptOutcomeOK,
-			latency:  successes[i].AttemptLatency,
-			reply:    successes[i].Reply,
+			upstream:   relayEndUpstream(&successes[i]),
+			outcome:    attemptOutcomeOK,
+			latency:    successes[i].AttemptLatency,
+			reply:      successes[i].Reply,
+			statusCode: successes[i].StatusCode,
 		})
 	}
 
@@ -479,6 +491,54 @@ func relayEndAttemptsOf(dispatched []routersession.Dispatch, start time.Time, su
 	return attempts
 }
 
+// readWriteOutcomes fills each answered attempt's write_outcome when the request is its chain's
+// write on a chain whose list reads each copy: over gRPC (MAG-5186) a copy that succeeded ran and a
+// node error is read by the chain's write rows; over GraphQL (MAG-4909) every reply is read by them,
+// its body and its status, an upstream's error status with a body included. An attempt with no
+// reply has its outcome (timeout, transport_error, cancelled) and no reading.
+func (attempts relayEndAttempts) readWriteOutcomes(protocolMessage chainlib.ProtocolMessage) {
+	if protocolMessage == nil {
+		return
+	}
+	var read func(attempt *relayEndAttempt) (outcome string, known bool)
+	switch message := protocolMessage.GetRPCMessage().(type) {
+	case *rpcInterfaceMessages.GrpcMessage:
+		if !message.IsChainListWrite() {
+			return
+		}
+		read = func(attempt *relayEndAttempt) (string, bool) {
+			if attempt.transport || attempt.reply == nil {
+				return "", false
+			}
+			reading, known := message.WriteCopyOfReply(attempt.reply.Data, attempt.outcome != attemptOutcomeOK)
+			return reading.Outcome.String(), known
+		}
+	case *rpcInterfaceMessages.GraphQLMessage:
+		if message == nil {
+			return
+		}
+		read = func(attempt *relayEndAttempt) (string, bool) {
+			body := attempt.statusBody
+			if attempt.reply != nil {
+				body = attempt.reply.Data
+			}
+			outcome, known := message.WriteOutcome(body, attempt.statusCode)
+			return outcome.String(), known
+		}
+	default:
+		return
+	}
+	for i := range attempts {
+		attempt := &attempts[i]
+		if attempt.reply == nil && attempt.statusBody == nil {
+			continue
+		}
+		if outcome, known := read(attempt); known {
+			attempt.writeOutcome = outcome
+		}
+	}
+}
+
 // retryable is the router's verdict on the attempt's error, the registry's Retryable flag the
 // narrative lines print: whether another upstream may succeed where this one failed. An error the
 // registry did not classify takes UNKNOWN_ERROR's, as its error_code does.
@@ -489,13 +549,14 @@ func (a *relayEndAttempt) retryable() bool {
 	return a.routerError.Retryable
 }
 
-func relayEndNodeErrorAttempt(nodeError relaycore.RelayError) relayEndAttempt {
+func relayEndNodeErrorAttempt(nodeError relaycore.RelayError, logged func(string) string) relayEndAttempt {
 	attempt := relayEndAttempt{outcome: attemptOutcomeNodeError, routerError: nodeError.RouterError, nodeCode: nodeError.JSONRPCErrorCode, grpcStatus: nodeError.GRPCStatus}
 	if nodeError.Response != nil {
 		result := &nodeError.Response.RelayResult
 		attempt.upstream = relayEndUpstream(result)
 		attempt.latency = result.AttemptLatency
 		attempt.reply = result.Reply
+		attempt.statusCode = result.StatusCode
 		if result.IsRateLimited {
 			attempt.outcome = attemptOutcomeRateLimited
 		}
@@ -507,20 +568,28 @@ func relayEndNodeErrorAttempt(nodeError relaycore.RelayError) relayEndAttempt {
 	}
 	attempt.errorCode = relayEndCode(nodeError.RouterError)
 	if nodeError.Err != nil {
-		attempt.message = relayEndText(nodeError.Err.Error())
+		attempt.message = relayEndTextOf(nodeError.Err.Error(), logged)
 	}
 	return attempt
 }
 
-func relayEndProtocolErrorAttempt(protocolError relaycore.RelayError, ranOutOfRoad bool) relayEndAttempt {
+func relayEndProtocolErrorAttempt(protocolError relaycore.RelayError, ranOutOfRoad bool, logged func(string) string) relayEndAttempt {
 	attempt := relayEndAttempt{upstream: protocolError.ProviderInfo.ProviderAddress, routerError: protocolError.RouterError, transport: true}
 	if protocolError.Response != nil {
 		attempt.latency = protocolError.Response.RelayResult.AttemptLatency
 	}
 	attempt.outcome = protocolErrorOutcome(protocolError, ranOutOfRoad)
 	attempt.errorCode = relayEndCode(protocolError.RouterError)
+	// An upstream that answered with an error status came back without a node reply, but what it
+	// sent is what a GraphQL write's rows read (a gateway's 503 is "may have run", MAG-4909), so the
+	// attempt keeps the body beside the status.
+	var httpErr *routersession.HTTPStatusError
+	if errors.As(protocolError.Err, &httpErr) {
+		attempt.statusCode = httpErr.StatusCode
+		attempt.statusBody = httpErr.Body
+	}
 	if err := protocolError.GetError(); err != nil {
-		attempt.message = relayEndText(err.Error())
+		attempt.message = relayEndTextOf(err.Error(), logged)
 	}
 	return attempt
 }
@@ -586,15 +655,23 @@ func relayEndErrorCode(cause error, result *common.RelayResult, attempts relayEn
 }
 
 // relayEndWriteUnknownCode names why a write's outcome is unknown: the budget ran out with an
-// upstream still silent, or an upstream's connection died after the request went out.
+// upstream still silent, an upstream's connection died after the request went out, or an upstream
+// answered with an error its chain's write rows read as "may have run".
 func relayEndWriteUnknownCode(cause error, attempts relayEndAttempts, ranOutOfRoad bool) string {
 	if ranOutOfRoad {
 		return common.RouterErrorContextDeadline.Name
 	}
-	// Only a transport error can leave a write unsettled; a node's reply settles its upstream, as in
-	// writeOutcomeIsUnknown.
+	// A transport error may leave a write unsettled.
 	for i := range attempts {
 		if attempts[i].transport && attempts[i].routerError != nil && attempts[i].routerError.MayHaveReachedNode {
+			return attempts[i].errorCode
+		}
+	}
+	// A node's reply settles its upstream, unless its chain's write rows read it as "may have run"
+	// (MAG-4909, unclearWriteOutcomeFor): then the reply is why the outcome is open. The same for an
+	// upstream's error status whose body the rows read so, a gateway's 503.
+	for i := range attempts {
+		if attempts[i].writeOutcome == rpcInterfaceMessages.GraphQLWriteMayHaveRun.String() {
 			return attempts[i].errorCode
 		}
 	}
@@ -694,15 +771,13 @@ const relayEndMethodLimit = 256
 // a value that starts with "/" as /REDACTED, which would erase every REST path. A listed name is the
 // spec's. An unlisted one is what the client sent. When the request named its api by URL, that is
 // the client's path and query, which may carry a credential the "Default-" prefix would carry past
-// the collector, so it is withheld.
+// the collector, so it is withheld, and withheld whole: a request named by URL is one request, so no
+// part of its name is another api's.
 func relayEndMethod(apiName string, namedByURL bool) string {
-	members := strings.Split(apiName, chainlib.SEP)
-	for i, member := range members {
-		if namedByURL && strings.HasPrefix(member, chainlib.DefaultApiName) {
-			members[i] = chainlib.DefaultApiName + "REDACTED"
-		}
+	if namedByURL && strings.Contains(apiName, chainlib.DefaultApiName) {
+		return chainlib.DefaultApiName + "REDACTED"
 	}
-	method := strings.TrimLeft(strings.Join(members, chainlib.SEP), "/")
+	method := strings.TrimLeft(apiName, "/")
 	if method == "" && apiName != "" {
 		// The root path. The collector rewrites a slash only when something follows it, so a lone
 		// "/" survives, and "" stays reserved for a request that did not parse.
@@ -716,19 +791,31 @@ func relayEndMethod(apiName string, namedByURL bool) string {
 // with a body as JSON-RPC, over POST or WebSocket, and one without as a URI. REST, and any interface
 // not listed here, counts as a URL, so an interface added later withholds rather than leaks.
 func relayEndNamedByURL(protocolMessage chainlib.ProtocolMessage, apiInterface string) bool {
+	var requestBody []byte
+	if apiInterface == spectypes.APIInterfaceTendermintRPC && protocolMessage != nil {
+		requestBody = protocolMessage.RelayPrivateData().GetData()
+	}
+	return requestNamedByURL(apiInterface, requestBody)
+}
+
+// requestNamedByURL is relayEndNamedByURL for a caller that holds the request's body rather than
+// its protocol message, as a relay attempt does.
+func requestNamedByURL(apiInterface string, requestBody []byte) bool {
 	switch apiInterface {
 	case spectypes.APIInterfaceJsonRPC, spectypes.APIInterfaceGraphQL, spectypes.APIInterfaceGrpc:
 		return false
 	case spectypes.APIInterfaceTendermintRPC:
-		return len(protocolMessage.RelayPrivateData().GetData()) == 0
+		return len(requestBody) == 0
 	}
 	return true
 }
 
-// relayAnswerMethod names a request on the debug answer ring (GET /debug/relay-answers) the way
-// relay_end names it: without the leading slash, an unlisted api named by URL withheld, and capped
-// at relayEndMethodLimit. The ring keeps the last few thousand answers, so the raw api name would
-// put a caller's own path on the debug route and let one entry be as long as the request.
+// relayAnswerMethod names a request on a debug route the way relay_end names it: without the
+// leading slash, an unlisted api named by URL withheld, and capped at relayEndMethodLimit. The
+// answer ring (GET /debug/relay-answers) and the relay-error tally (GET /debug/relay-errors) read
+// it, and the cross-validation events (GET /debug/cross-validation-events) apply the same rule
+// (MAG-5422). The raw api name would put a caller's own path on the route and let one entry be as
+// long as the request.
 func relayAnswerMethod(protocolMessage chainlib.ProtocolMessage, apiInterface string) string {
 	if protocolMessage == nil || protocolMessage.GetApi() == nil {
 		return ""
@@ -750,6 +837,15 @@ func relayEndSelection(selection relaycore.Selection) string {
 
 func relayEndText(text string) string {
 	return utils.FormatLongString(utils.RedactSecrets(text), relayEndTextLimit)
+}
+
+// relayEndTextOf is relayEndText after logged, which rewrites the whole text before the cut; nil
+// leaves it as is.
+func relayEndTextOf(text string, logged func(string) string) string {
+	if logged != nil {
+		text = logged(text)
+	}
+	return relayEndText(text)
 }
 
 // relayEndIDLimit caps customer and the caller's ids, which are what the caller sent.

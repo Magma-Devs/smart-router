@@ -157,6 +157,9 @@ type requestOp struct {
 	resp  chan *JsonrpcMessage // receives up to len(ids) responses
 	sub   *ClientSubscription  // only set for EthSubscribe requests
 	subId string               // this is only set for tendermint subscription
+	// flat marks a request sent in rippled's WebSocket convention (CallContextFlat,
+	// SubscribeFlat): its error reply is read with rippledError.
+	flat bool
 }
 
 func (op *requestOp) wait(ctx context.Context, c *Client) (*JsonrpcMessage, error) {
@@ -349,6 +352,52 @@ func (c *Client) CallContext(ctx context.Context, id json.RawMessage, method str
 	return &out, nil
 }
 
+// CallContextFlat is CallContext for a server that reads a request's arguments from its own
+// top-level fields instead of a nested "params" — rippled's WebSocket API convention (MAG-5452).
+// fields are merged into the outgoing message beside "id" and "command"; "params" is never sent.
+// The same convention puts an error at the reply's top level as a name, which the reply's Error
+// carries as rippledError reads it. WebSocket-only: nothing needs this shape over HTTP today.
+func (c *Client) CallContextFlat(ctx context.Context, id json.RawMessage, method string, fields map[string]interface{}) (*JsonrpcMessage, error) {
+	if c.isHTTP {
+		return nil, fmt.Errorf("CallContextFlat is WebSocket-only, got an HTTP client")
+	}
+
+	// Mirrors CallContext: the wire id is always the client's own monotonic id, so concurrent
+	// calls on one socket cannot collide; the caller's id (or the wire id, if none given) comes
+	// back on the reply.
+	callerID := id
+	wireID := c.nextID()
+	if callerID == nil {
+		callerID = wireID
+	}
+
+	op := &requestOp{ids: []json.RawMessage{wireID}, resp: make(chan *JsonrpcMessage, 1), flat: true}
+	if err := c.send(ctx, op, flatMessage(wireID, method, fields)); err != nil {
+		return nil, err
+	}
+
+	resp, err := op.wait(ctx, c)
+	if err != nil {
+		return nil, err
+	}
+	out := *resp
+	out.ID = callerID
+	return &out, nil
+}
+
+// flatMessage builds a request in rippled's WebSocket convention: fields at the top level,
+// beside "id" and "command".
+func flatMessage(wireID json.RawMessage, method string, fields map[string]interface{}) map[string]interface{} {
+	msg := make(map[string]interface{}, len(fields)+2)
+	for k, v := range fields {
+		msg[k] = v
+	}
+	msg["id"] = wireID
+	delete(msg, "method")
+	msg["command"] = method
+	return msg
+}
+
 // BatchCall sends all given requests as a single batch and waits for the server
 // to return a response for all of them.
 //
@@ -499,14 +548,7 @@ func (c *Client) Notify(ctx context.Context, method string, args ...interface{})
 // ErrSubscriptionQueueOverflow. Use a sufficiently large buffer on the channel or ensure
 // that the channel usually has at least one reader to prevent this issue.
 func (c *Client) Subscribe(ctx context.Context, id json.RawMessage, method string, channel, params interface{}) (*ClientSubscription, *JsonrpcMessage, error) {
-	// Check type of channel first.
-	chanVal := reflect.ValueOf(channel)
-	if chanVal.Kind() != reflect.Chan || chanVal.Type().ChanDir()&reflect.SendDir == 0 {
-		panic(fmt.Sprintf("channel argument of Subscribe has type %T, need writable channel", channel))
-	}
-	if chanVal.IsNil() {
-		panic("channel given to Subscribe must not be nil")
-	}
+	chanVal := subscriptionChannel(channel)
 	if c.isHTTP {
 		return nil, nil, ErrNotificationsUnsupported
 	}
@@ -521,7 +563,7 @@ func (c *Client) Subscribe(ctx context.Context, id json.RawMessage, method strin
 		msg, err = c.newMessageMapWithID(method, id, p)
 		subId, ok = p["query"].(string)
 		if !ok {
-			return nil, nil, fmt.Errorf("Subscribe - p['query'].(string) - type assertion failed")
+			return nil, nil, notSentError{fmt.Errorf("Subscribe - p['query'].(string) - type assertion failed")}
 		}
 	case nil:
 		// Subscriptions whose request omits "params" (e.g. Solana slotSubscribe /
@@ -531,10 +573,10 @@ func (c *Client) Subscribe(ctx context.Context, id json.RawMessage, method strin
 		// subscription is rejected with "unknown parameters type".
 		msg, err = c.newMessageArrayWithID(method, id, nil)
 	default:
-		return nil, nil, fmt.Errorf("%s unknown parameters type %s", p, reflect.TypeOf(p))
+		return nil, nil, notSentError{fmt.Errorf("%s unknown parameters type %s", p, reflect.TypeOf(p))}
 	}
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, notSentError{err}
 	}
 
 	op := &requestOp{
@@ -560,6 +602,59 @@ func (c *Client) Subscribe(ctx context.Context, id json.RawMessage, method strin
 	}
 
 	return op.sub, resp, nil
+}
+
+// SubscribeFlat is Subscribe for a server that follows rippled's WebSocket API convention, as
+// CallContextFlat calls one: fields go at the request's top level, and an error comes back at the
+// reply's top level as a name, read with rippledError. A node's error is returned as resp with a
+// nil subscription and a nil error, as Subscribe returns one.
+//
+// The same convention opens a subscription the node names nowhere. rippled answers the subscribe
+// with a result that carries no subscription id ({} for most streams), then pushes frames that
+// carry no JSON-RPC members at all, such as {"type":"ledgerClosed","ledger_index":86043,...}. The
+// subscription receives every such push on this connection, each as a message whose Frame is the
+// push as it arrived. Nothing in a push says which subscription it is for, so a connection carrying
+// two of these delivers every push to both: a caller that needs them apart opens each on a
+// connection of its own.
+func (c *Client) SubscribeFlat(ctx context.Context, method string, channel interface{}, fields map[string]interface{}) (*ClientSubscription, *JsonrpcMessage, error) {
+	chanVal := subscriptionChannel(channel)
+	if c.isHTTP {
+		return nil, nil, ErrNotificationsUnsupported
+	}
+
+	wireID := c.nextID()
+	sub := newClientSubscription(c, method, chanVal)
+	sub.untagged = true
+	op := &requestOp{
+		ids:  []json.RawMessage{wireID},
+		resp: make(chan *JsonrpcMessage),
+		sub:  sub,
+		flat: true,
+	}
+	if err := c.send(ctx, op, flatMessage(wireID, method, fields)); err != nil {
+		return nil, nil, err
+	}
+	resp, err := op.wait(ctx, c)
+	if err != nil && resp != nil && resp.Error != nil {
+		return nil, resp, nil //nolint:nilerr // as in Subscribe: the node's error is the caller's answer, returned as resp with a nil err
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	return op.sub, resp, nil
+}
+
+// subscriptionChannel checks the channel a subscription delivers to: it must be a writable
+// channel, and not nil.
+func subscriptionChannel(channel interface{}) reflect.Value {
+	chanVal := reflect.ValueOf(channel)
+	if chanVal.Kind() != reflect.Chan || chanVal.Type().ChanDir()&reflect.SendDir == 0 {
+		panic(fmt.Sprintf("channel argument of Subscribe has type %T, need writable channel", channel))
+	}
+	if chanVal.IsNil() {
+		panic("channel given to Subscribe must not be nil")
+	}
+	return chanVal
 }
 
 // The three constructors below differ only in the static type of their params, and so in what

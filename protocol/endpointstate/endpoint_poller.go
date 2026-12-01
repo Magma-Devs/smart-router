@@ -117,11 +117,16 @@ func (ecf *EndpointPoller) hydrateGrpcChainMessage(chainMessage chainlib.ChainMe
 // being the same one every time — an alternating tip source reads as a flapping
 // node.
 func (ecf *EndpointPoller) collectionAddons() []string {
-	if ecf.endpoint == nil || len(ecf.endpoint.Addons) == 0 {
+	return sortedAddons(ecf.endpoint)
+}
+
+// sortedAddons is an endpoint's declared add-ons in a stable order (see collectionAddons).
+func sortedAddons(endpoint *routersession.Endpoint) []string {
+	if endpoint == nil || len(endpoint.Addons) == 0 {
 		return nil
 	}
-	addons := make([]string, 0, len(ecf.endpoint.Addons))
-	for addon := range ecf.endpoint.Addons {
+	addons := make([]string, 0, len(endpoint.Addons))
+	for addon := range endpoint.Addons {
 		addons = append(addons, addon)
 	}
 	sort.Strings(addons)
@@ -203,7 +208,7 @@ func (ecf *EndpointPoller) FetchLatestBlockNum(ctx context.Context) (blockNum in
 			utils.LogAttr("chainID", ecf.chainID),
 			utils.LogAttr("endpoint", ecf.endpointURL),
 			utils.LogAttr("method", parsing.ApiName),
-			utils.LogAttr("response", parser.CapStringLen(string(responseData))),
+			utils.LogAttr("response", parser.CapForDebugLine(responseData)),
 			utils.LogAttr("error", err),
 		)
 	}
@@ -221,6 +226,17 @@ func (ecf *EndpointPoller) FetchLatestBlockNum(ctx context.Context) (blockNum in
 		)
 	}
 
+	// A reply the interface itself reads as an error is not a healthy poll, whatever head sits
+	// beside the error (GraphQL answers its errors inside a 200; MAG-5124).
+	if notAnAnswer := chainlib.NotAnAnswerReplyError(chainMessage, responseData, 0); notAnAnswer != nil {
+		return spectypes.NOT_APPLICABLE, utils.FormatDebugErr(tagName+" reply carries an error", notAnAnswer,
+			utils.LogAttr("chainID", ecf.chainID),
+			utils.LogAttr("endpoint", ecf.endpointURL),
+			utils.LogAttr("method", parsing.ApiName),
+			utils.LogAttr("response", parser.CapForDebugLine(responseData)),
+		)
+	}
+
 	parsedInput := parser.ParseBlockFromReply(parserInput, parsing.ResultParsing, parsing.Parsers)
 	blockNum = parsedInput.GetBlock()
 	if blockNum == spectypes.NOT_APPLICABLE {
@@ -228,7 +244,7 @@ func (ecf *EndpointPoller) FetchLatestBlockNum(ctx context.Context) (blockNum in
 			utils.LogAttr("chainID", ecf.chainID),
 			utils.LogAttr("endpoint", ecf.endpointURL),
 			utils.LogAttr("method", parsing.ApiName),
-			utils.LogAttr("response", parser.CapStringLen(string(responseData))),
+			utils.LogAttr("response", parser.CapForDebugLine(responseData)),
 		)
 	}
 
@@ -346,7 +362,7 @@ func (ecf *EndpointPoller) fetchSingleBlockHash(
 			utils.LogAttr("chainID", ecf.chainID),
 			utils.LogAttr("endpoint", ecf.endpointURL),
 			utils.LogAttr("method", parsing.ApiName),
-			utils.LogAttr("response", parser.CapStringLen(string(responseData))),
+			utils.LogAttr("response", parser.CapForDebugLine(responseData)),
 		)
 	}
 
@@ -366,7 +382,7 @@ func (ecf *EndpointPoller) fetchSingleBlockHash(
 			utils.LogAttr("chainID", ecf.chainID),
 			utils.LogAttr("endpoint", ecf.endpointURL),
 			utils.LogAttr("method", parsing.ApiName),
-			utils.LogAttr("response", parser.CapStringLen(string(responseData))),
+			utils.LogAttr("response", parser.CapForDebugLine(responseData)),
 		)
 	}
 
@@ -455,6 +471,9 @@ func (ecf *EndpointPoller) ObserveLatestBlockPoll(block int64, transportLatency 
 // For REST/POST requests, requestData is the JSON body and apiName is the URL path.
 // For JSON-RPC/POST requests, requestData is the JSON body.
 func (ecf *EndpointPoller) sendRawRequest(ctx context.Context, requestData []byte, connectionType string, apiName string, kind string) (reply []byte, err error) {
+	// A poll's errors are the router's own (MAG-5598); one the probe loop asked for stays a probe.
+	// Reserved: a poll reaches no counted error today, so no series carries source="poll".
+	ctx = common.WithDefaultErrorSource(ctx, common.ErrorSourcePoll)
 	// Both pollers (JSON-RPC and REST) pass here. An upstream's error answer reaches the caller as
 	// an HTTPStatusError whose Error() is canonical, so its own status line and body are logged
 	// here, as fields (MAG-4481).

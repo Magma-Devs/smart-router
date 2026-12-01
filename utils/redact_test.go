@@ -49,8 +49,8 @@ func TestRedactSecrets_LeavesNonURLTextAlone(t *testing.T) {
 		"prometheus endpoint listening 0.0.0.0:7779",
 		"provider eth-primary-1 blocked",
 		"eth-primary-1",
-		"lava@harvestGenProvider",
-		"lava@1abcdefghijklmnop",
+		"provider@harvestGenProvider",
+		"cosmos1abcdefghijklmnop",
 		"ep:8545",
 		"",
 	} {
@@ -135,6 +135,7 @@ func TestRedactSecrets_Idempotent(t *testing.T) {
 		"https://node.example.com/v2/AbC123SecretKey",
 		"https://node.example.com:9090/rpc?apikey=AbC123SecretKey",
 		`Post "https://node.example.com/v2/AbC123SecretKey": connection reset`,
+		`https://node.example.com/abci_query?path="/store/acc/key"&apikey=AbC123SecretKey`,
 	} {
 		once := RedactSecrets(in)
 		assert.Equal(t, once, RedactSecrets(once), "second pass changed %q", once)
@@ -151,10 +152,10 @@ func TestRedactIfURL(t *testing.T) {
 		in   string
 		want string
 	}{
-		// Not urls — must survive byte-for-byte. A lava address carries an "@",
+		// Not urls — must survive byte-for-byte. A provider address carries an "@",
 		// which RedactURL would otherwise read as userinfo and strip.
-		{"provider address", "lava@harvestGenProvider", "lava@harvestGenProvider"},
-		{"lava bech32 address", "lava@1abcdefghijklmnop", "lava@1abcdefghijklmnop"},
+		{"provider address", "provider@harvestGenProvider", "provider@harvestGenProvider"},
+		{"cosmos bech32 address", "cosmos1abcdefghijklmnop", "cosmos1abcdefghijklmnop"},
 		{"provider name", "eth-primary-1", "eth-primary-1"},
 		{"host and port", "ep:8545", "ep:8545"},
 		{"empty", "", ""},

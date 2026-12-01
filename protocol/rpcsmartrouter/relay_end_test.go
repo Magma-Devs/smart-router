@@ -375,9 +375,9 @@ func TestRelayEnd_ExitPaths(t *testing.T) {
 			},
 		},
 		{
-			// Nothing comes back at all: the router answers for itself, and the client still gets
-			// 500. That reply carries the request's headers, as a write some upstream answered does
-			// (MAG-3980): the GUID, and every upstream the write went to.
+			// Nothing comes back at all: the router answers for itself, with its OUTCOME_UNKNOWN reply
+			// and HTTP 200 (MAG-5232). That reply carries the request's headers, as a write some
+			// upstream answered does (MAG-3980): the GUID, and every upstream the write went to.
 			name:   "write_unknown_every_upstream_silent",
 			fanOut: true,
 			nodes: func(*testing.T) []relayEndNode {
@@ -388,7 +388,9 @@ func TestRelayEnd_ExitPaths(t *testing.T) {
 			check: func(t *testing.T, result *common.RelayResult, err error) {
 				require.ErrorIs(t, err, errUnknownWriteOutcome)
 				require.NotNil(t, result, "the reply carries no headers")
-				require.Equal(t, http.StatusInternalServerError, result.StatusCode)
+				require.Equal(t, http.StatusOK, result.StatusCode)
+				outcome, _ := replyHeader(result.GetReply().GetMetadata(), common.WRITE_OUTCOME_HEADER_NAME)
+				require.Equal(t, writeOutcomeUnknown, outcome)
 				guid, _ := replyHeader(result.GetReply().GetMetadata(), common.GUID_HEADER_NAME)
 				require.Equal(t, strconv.FormatUint(relayEndCaseGUID("write_unknown_every_upstream_silent"), 10), guid)
 				providers, _ := replyHeader(result.GetReply().GetMetadata(), common.PROVIDER_ADDRESS_HEADER_NAME)
@@ -589,24 +591,25 @@ func TestRelayEnd_CosmosTxOutcome(t *testing.T) {
 }
 
 // A Cosmos node refuses a transaction with a normal reply that carries the refusal's code, which the
-// event reads, so a refused transaction is told from an accepted one.
+// event reads, so a refused transaction is told from an accepted one. The client still gets the
+// node's reply; the attempt is a node error (MAG-5323), named by the code.
 func TestRelayEnd_TendermintTxRefused(t *testing.T) {
 	rand.InitRandomSeed()
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(context.Background(), "LAVA", spectypes.APIInterfaceTendermintRPC, noop, nil, "../../", nil)
+	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(context.Background(), "COSMOSHUB", spectypes.APIInterfaceTendermintRPC, noop, nil, "../../", nil)
 	if closeServer != nil {
 		t.Cleanup(closeServer)
 	}
 	require.NoError(t, err)
 
 	read := captureRelayEnds(t)
-	const refused = `{"jsonrpc":"2.0","id":1,"result":{"code":5,"data":"","log":"insufficient funds: 10ulava is smaller than 20ulava","codespace":"sdk","hash":"5C504ED4"}}`
-	server := newRelayEndServer(t, "LAVA", spectypes.APIInterfaceTendermintRPC, chainParser, relayEndNode{"node-a", relayEndReply(200, refused, 0)})
+	const refused = `{"jsonrpc":"2.0","id":1,"result":{"code":5,"data":"","log":"insufficient funds: 10uatom is smaller than 20uatom","codespace":"sdk","hash":"5C504ED4"}}`
+	server := newRelayEndServer(t, "COSMOSHUB", spectypes.APIInterfaceTendermintRPC, chainParser, relayEndNode{"node-a", relayEndReply(200, refused, 0)})
 	guid := relayEndCaseGUID("tendermint_tx_refused")
 	ctx, cancel := context.WithTimeout(utils.WithUniqueIdentifier(context.Background(), guid), relayEndShortWait)
 	defer cancel()
 	_, err = server.SendRelay(ctx, "", `{"jsonrpc":"2.0","method":"broadcast_tx_sync","params":{"tx":"CpIBCo8B"},"id":1}`, "", relayEndNoCustomerID, "", nil, nil)
-	require.NoError(t, err, "the client gets the node's normal reply")
+	require.NoError(t, err, "the client gets the node's reply")
 	requireRelayEndGolden(t, "tendermint_tx_refused", normalizeRelayEnd(t, onlyRelayEnd(t, read(), guid), false))
 }
 
@@ -745,7 +748,7 @@ func TestRelayEnd_AttemptsFollowTheDispatchHistory(t *testing.T) {
 		{Provider: "node-b", Batch: 1, At: start.Add(30 * time.Millisecond)},
 		{Provider: "node-a", Batch: 2, At: start.Add(60 * time.Millisecond)},
 	}
-	attempts := relayEndAttemptsOf(dispatches, start, successes, nil, protocolErrors, false)
+	attempts := relayEndAttemptsOf(dispatches, start, successes, nil, protocolErrors, false, nil)
 	require.Len(t, attempts, 3)
 	require.Equal(t, []string{"node-a", "node-b", "node-a"}, []string{attempts[0].upstream, attempts[1].upstream, attempts[2].upstream})
 	require.Equal(t, attemptOutcomeTransportError, attempts[0].outcome)
@@ -760,11 +763,11 @@ func TestRelayEnd_AttemptsFollowTheDispatchHistory(t *testing.T) {
 		require.Equal(t, want, attempts[i].sentAfter, "silent or not, an attempt's send time is known")
 	}
 
-	cached := relayEndAttemptsOf(nil, start, []common.RelayResult{{Reply: reply, CacheLookup: common.CacheLookupReport{ServedTier: common.CacheTierPrimary}}}, nil, nil, false)
+	cached := relayEndAttemptsOf(nil, start, []common.RelayResult{{Reply: reply, CacheLookup: common.CacheLookupReport{ServedTier: common.CacheTierPrimary}}}, nil, nil, false, nil)
 	require.Len(t, cached, 1)
 	require.False(t, cached[0].sent, "a cache hit was never sent, so it has no batch")
 
-	ranOut := relayEndAttemptsOf([]routersession.Dispatch{{Provider: "node-a", At: start}}, start, nil, nil, nil, true)
+	ranOut := relayEndAttemptsOf([]routersession.Dispatch{{Provider: "node-a", At: start}}, start, nil, nil, nil, true, nil)
 	require.Equal(t, attemptOutcomeTimeout, ranOut[0].outcome, "silent when the budget ran out")
 }
 
@@ -774,12 +777,12 @@ func TestRelayEnd_WriteUnknownCodeComesFromATransportError(t *testing.T) {
 	nodeReply := relayEndNodeErrorAttempt(relaycore.RelayError{
 		Err: errors.New("something odd"), RouterError: common.RouterErrorUnknown,
 		Response: &relaycore.RelayResponse{RelayResult: common.RelayResult{ProviderInfo: common.ProviderInfo{ProviderAddress: "node-a"}}},
-	})
+	}, nil)
 	require.True(t, common.RouterErrorUnknown.MayHaveReachedNode, "the case under test")
 	reset := relayEndProtocolErrorAttempt(relaycore.RelayError{
 		Err: errors.New("connection reset by peer"), RouterError: common.RouterErrorConnectionReset,
 		ProviderInfo: common.ProviderInfo{ProviderAddress: "node-b"},
-	}, false)
+	}, false, nil)
 
 	require.Equal(t, common.RouterErrorConnectionReset.Name, relayEndWriteUnknownCode(nil, relayEndAttempts{nodeReply, reset}, false))
 	require.Equal(t, common.RouterErrorContextDeadline.Name, relayEndWriteUnknownCode(nil, relayEndAttempts{nodeReply, reset}, true))
@@ -789,11 +792,11 @@ func TestRelayEnd_AttemptOutcomes(t *testing.T) {
 	rateLimited := relayEndNodeErrorAttempt(relaycore.RelayError{
 		Err: errors.New("too many requests"), RouterError: common.RouterErrorNodeRateLimited,
 		Response: &relaycore.RelayResponse{RelayResult: common.RelayResult{ProviderInfo: common.ProviderInfo{ProviderAddress: "node-a"}, IsRateLimited: true}},
-	})
+	}, nil)
 	require.Equal(t, attemptOutcomeRateLimited, rateLimited.outcome)
 	require.Equal(t, "node-a", rateLimited.upstream)
 	require.Equal(t, common.RouterErrorNodeRateLimited.Retryable, rateLimited.retryable())
-	unclassified := relayEndNodeErrorAttempt(relaycore.RelayError{Err: errors.New("odd"), Response: &relaycore.RelayResponse{}})
+	unclassified := relayEndNodeErrorAttempt(relaycore.RelayError{Err: errors.New("odd"), Response: &relaycore.RelayResponse{}}, nil)
 	require.Equal(t, common.RouterErrorUnknown.Name, unclassified.errorCode)
 	require.Equal(t, common.RouterErrorUnknown.Retryable, unclassified.retryable(), "an unclassified error takes UNKNOWN_ERROR's verdict")
 
@@ -811,7 +814,7 @@ func TestRelayEnd_AttemptOutcomes(t *testing.T) {
 		{"a reset", errors.New("connection reset by peer"), common.RouterErrorConnectionReset, false, attemptOutcomeTransportError},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			attempt := relayEndProtocolErrorAttempt(relaycore.RelayError{Err: tc.err, RouterError: tc.routerError, ProviderInfo: common.ProviderInfo{ProviderAddress: "node-a"}}, tc.ranOutOfRoad)
+			attempt := relayEndProtocolErrorAttempt(relaycore.RelayError{Err: tc.err, RouterError: tc.routerError, ProviderInfo: common.ProviderInfo{ProviderAddress: "node-a"}}, tc.ranOutOfRoad, nil)
 			require.Equal(t, tc.want, attempt.outcome)
 			require.Equal(t, tc.routerError.Name, attempt.errorCode)
 			require.Equal(t, tc.routerError.Retryable, attempt.retryable(), "the registry's verdict, as the narrative lines print it")
@@ -859,6 +862,9 @@ func TestRelayEnd_MethodNeverStartsWithASlash(t *testing.T) {
 	require.Equal(t, "status&Default-not_a_method", relayEndMethod("status&Default-not_a_method", inRequest), "a batch is a body")
 	require.Equal(t, "Default-REDACTED", relayEndMethod("Default-/v1/AbC123SecretKey/status", byURL))
 	require.Equal(t, "Default-REDACTED", relayEndMethod("Default-AbC123SecretKey", byURL), "a single-segment URI path has no slash")
+	// A request named by URL is one request: its unlisted name is withheld whole, whatever the path holds.
+	require.Equal(t, "Default-REDACTED", relayEndMethod("Default-/v1/x&AbC123SecretKey/status", byURL))
+	require.Equal(t, "Default-REDACTED", relayEndMethod("Default-x&AbC123SecretKey", byURL), "a URI path")
 
 	capped := relayEndMethod(strings.Repeat("eth_getBalance&", 200), inRequest)
 	require.LessOrEqual(t, len(capped), relayEndMethodLimit+len("...truncated..."))
@@ -899,14 +905,14 @@ func TestRelayEnd_NamedByURL(t *testing.T) {
 func TestRelayEnd_TendermintUnlistedMethod(t *testing.T) {
 	rand.InitRandomSeed()
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(context.Background(), "LAVA", spectypes.APIInterfaceTendermintRPC, noop, nil, "../../", nil)
+	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(context.Background(), "COSMOSHUB", spectypes.APIInterfaceTendermintRPC, noop, nil, "../../", nil)
 	if closeServer != nil {
 		t.Cleanup(closeServer)
 	}
 	require.NoError(t, err)
 
 	read := captureRelayEnds(t)
-	server := newRelayEndServer(t, "LAVA", spectypes.APIInterfaceTendermintRPC, chainParser,
+	server := newRelayEndServer(t, "COSMOSHUB", spectypes.APIInterfaceTendermintRPC, chainParser,
 		relayEndNode{"node-a", relayEndReply(200, `{"jsonrpc":"2.0","id":1,"result":{}}`, 0)})
 
 	for _, tc := range []struct {

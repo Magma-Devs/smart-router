@@ -9,6 +9,8 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/parser"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	"github.com/magma-Devs/smart-router/utils"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // noAnswerShape is the error body a listener's router-made replies already use: a JSON-RPC 2.0
@@ -20,8 +22,8 @@ const (
 	noAnswerJsonRpc noAnswerShape = iota
 	noAnswerJsonError
 	// noAnswerGraphQL is the router's own GraphQL error (MAG-5119): one error with the code
-	// NO_PROVIDER_ANSWER, the guid in extensions and in Lava-Guid, no data key, and a sentence
-	// that names no provider (graphQLNoAnswerMessage).
+	// NO_PROVIDER_ANSWER, the guid in extensions and in Router-Guid, no data key, and a sentence
+	// that names no provider (noProviderAnswerMessage).
 	noAnswerGraphQL
 )
 
@@ -37,7 +39,7 @@ type failedRelayReply struct {
 	contentType string // empty: keep the listener's own Content-Type
 	// fromUpstream is true when the body is the upstream's answer rather than the router's text.
 	fromUpstream bool
-	// guid, when set, is also sent as Lava-Guid, after the relay's own reply headers, so the header
+	// guid, when set, is also sent as Router-Guid, after the relay's own reply headers, so the header
 	// always equals the guid the body carries (the GraphQL shape).
 	guid string
 }
@@ -47,7 +49,7 @@ type failedRelayReply struct {
 //
 //   - An upstream answered: its status and body go back as is, on every interface, in masked mode
 //     too. The body is not rewritten: no envelope, no added fields, and no GUID (that stays in
-//     the Lava-Guid reply header). The router forwards the caller's own request bytes, so the id
+//     the Router-Guid reply header). The router forwards the caller's own request bytes, so the id
 //     in a JSON-RPC body is already the caller's.
 //   - No upstream answered: the router's own 502 or 504 and one sentence, in the listener's own
 //     error shape. Masked mode (ReturnMaskedErrors) masks both: ok is false and the listener sends
@@ -76,7 +78,7 @@ func buildFailedRelayReply(relayResult *common.RelayResult, guid string, request
 		// it stays in the router's log line, under the same guid (MAG-5119).
 		return failedRelayReply{
 			status:      relayResult.GetStatusCode(),
-			body:        convertToGraphQLError(graphQLNoAnswerMessage(cf), graphQLNoProviderAnswerCode, guid),
+			body:        convertToGraphQLError(noProviderAnswerMessage(cf), graphQLNoProviderAnswerCode, guid),
 			contentType: fiber.MIMEApplicationJSONCharsetUTF8,
 			guid:        guid,
 		}, true
@@ -93,24 +95,37 @@ func buildFailedRelayReply(relayResult *common.RelayResult, guid string, request
 			data["router_error_code"] = cf.RouterErrorCode
 			data["router_error_name"] = cf.RouterErrorName
 		}
-		body = marshalOr(fiber.Map{
-			"jsonrpc": "2.0",
-			"id":      requestIDOrNull(requestBody),
-			"error": fiber.Map{
-				"code":    -32000,
-				"message": message,
-				"data":    data,
-			},
-		}, `{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"Failed to marshal error response"}}`)
+		// A batch gets the error once for each request that has an id (jsonRPCReplyTo).
+		errorObject := fiber.Map{"code": -32000, "message": message, "data": data}
+		body = jsonRPCReplyTo(requestBody, func([]byte) any { return errorObject },
+			`{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"Failed to marshal error response"}}`)
 	default:
 		body = convertToJsonError(message)
 	}
 	return failedRelayReply{status: relayResult.GetStatusCode(), body: body, contentType: fiber.MIMEApplicationJSONCharsetUTF8}, true
 }
 
-// graphQLNoAnswerMessage is the GraphQL no-answer sentence. It names the request's timeout when
-// every provider timed out, and nothing else: no provider, no address, no transport error.
-func graphQLNoAnswerMessage(cf *common.ClientFacingError) string {
+// grpcNoAnswerStatus is the router's own gRPC status when no provider answered (MAG-5130):
+// UNAVAILABLE, or DEADLINE_EXCEEDED when a provider timed out and none answered, with the GraphQL
+// sentence. Like the HTTP reply it names no provider, no address and no transport error, which stay
+// in the router's log under the request's guid. ok is false when the relay carries no such
+// verdict, and in masked mode, where the listener keeps its masked reply, as the HTTP listeners do.
+func grpcNoAnswerStatus(relayResult *common.RelayResult) (st *status.Status, ok bool) {
+	cf := relayResult.GetClientFacing()
+	if cf == nil || cf.UpstreamStatus != 0 || metrics.ReturnMaskedErrors != "false" {
+		return nil, false
+	}
+	code := codes.Unavailable
+	if cf.TimedOut {
+		code = codes.DeadlineExceeded
+	}
+	return status.New(code, noProviderAnswerMessage(cf)), true
+}
+
+// noProviderAnswerMessage is the router's no-answer sentence on GraphQL and gRPC. It names the
+// request's timeout when every provider timed out, and nothing else: no provider, no address, no
+// transport error.
+func noProviderAnswerMessage(cf *common.ClientFacingError) string {
 	if cf.TimedOut {
 		if cf.Timeout > 0 {
 			return "no provider answered within " + cf.Timeout.String()
@@ -143,16 +158,16 @@ func sendFailedRelayReply(fiberCtx *fiber.Ctx, reply failedRelayReply, metadata 
 		fiberCtx.Response().Header.Del(fiber.HeaderContentType)
 	}
 	if reply.guid != "" {
-		// Last, so it wins over a Lava-Guid among the relay's own reply headers.
+		// Last, so it wins over a Router-Guid among the relay's own reply headers.
 		metadata = append(append([]pairingtypes.Metadata(nil), metadata...), pairingtypes.Metadata{Name: common.GUID_HEADER_NAME, Value: reply.guid})
 	}
 	return addHeadersAndSendBytes(fiberCtx, metadata, reply.body)
 }
 
 // loggedReply is the reply as the request log records it: capped, and redacted, as any other
-// log field.
-func loggedReply(body []byte) string {
-	return utils.RedactSecrets(parser.CapStringLen(string(body)))
+// log field. The cap redacts what it cuts (parser.CapStringLen); the log layer redacts the rest.
+func loggedReply(body string) string {
+	return parser.CapStringLen(body)
 }
 
 func marshalOr(value any, fallback string) []byte {

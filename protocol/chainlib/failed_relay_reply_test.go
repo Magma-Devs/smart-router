@@ -124,6 +124,30 @@ func TestFailedRelayReply_NoAnswer(t *testing.T) {
 	require.NotContains(t, restError.Error, "SECRETKEY")
 }
 
+// A batch that no provider answered gets a batch reply: the router's no-answer error once for each
+// request that has an id, under that id. One object with id null matched none of the requests.
+func TestFailedRelayReply_NoAnswerToABatchIsABatchReply(t *testing.T) {
+	refused := common.ClientFacingError{Cause: "connection refused", RouterErrorCode: 1002, RouterErrorName: "PROTOCOL_CONNECTION_REFUSED"}
+	reply, ok := buildFailedRelayReply(noUpstreamAnswer(502, refused), "5907",
+		[]byte(`[{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber"},{"jsonrpc":"2.0","method":"eth_chainId"},{"jsonrpc":"2.0","id":"b","method":"eth_gasPrice"}]`), noAnswerJsonRpc)
+	require.True(t, ok)
+	require.Equal(t, 502, reply.status)
+	var replies []struct {
+		ID    json.RawMessage `json:"id"`
+		Error struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	require.NoError(t, json.Unmarshal(reply.body, &replies), string(reply.body))
+	require.Len(t, replies, 2, "the notification gets no reply")
+	for i, id := range []string{`1`, `"b"`} {
+		require.JSONEq(t, id, string(replies[i].ID))
+		require.Equal(t, -32000, replies[i].Error.Code)
+		require.True(t, strings.HasPrefix(replies[i].Error.Message, "no answer from upstream: "), replies[i].Error.Message)
+	}
+}
+
 // A timeout names the request's timeout and keeps the router's 504.
 func TestFailedRelayReply_TimeoutNamesTheRequestsTimeout(t *testing.T) {
 	timedOut := common.ClientFacingError{TimedOut: true, Timeout: 10 * time.Second, RouterErrorCode: 1007, RouterErrorName: "PROTOCOL_CONTEXT_DEADLINE"}
@@ -184,7 +208,7 @@ func TestFailedRelayReply_GraphQLNoAnswerIsTheRoutersGraphQLError(t *testing.T) 
 			require.True(t, ok)
 			require.Equal(t, tc.wantStatus, reply.status)
 			require.False(t, reply.fromUpstream)
-			require.Equal(t, "5907", reply.guid, "the reply also sends the guid as Lava-Guid")
+			require.Equal(t, "5907", reply.guid, "the reply also sends the guid as Router-Guid")
 			require.Equal(t, "application/json; charset=utf-8", reply.contentType)
 
 			var fields map[string]json.RawMessage

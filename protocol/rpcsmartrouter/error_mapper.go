@@ -2,6 +2,7 @@ package rpcsmartrouter
 
 import (
 	"errors"
+	"net/http"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
@@ -21,19 +22,41 @@ import (
 // classification is the body's, for endpoint health, and the wrapped error carries the retry
 // verdict (see retryVerdict).
 func classifyDirectRPCError(err error, chainFamily common.ChainFamily, transport common.TransportType) (*common.RouterError, error) {
+	return classifyDirectRPCErrorIn(err, common.FamilyScope(chainFamily), transport)
+}
+
+// classifyDirectRPCErrorIn is classifyDirectRPCError for a chain known by its scope
+// (common.ChainScopeOf), as the JSON-RPC sender classifies its chain's replies.
+func classifyDirectRPCErrorIn(err error, scope common.ChainScope, transport common.TransportType) (*common.RouterError, error) {
 	if err == nil {
 		return common.RouterErrorUnknown, nil
 	}
 
+	// A JSON gRPC request this node's lookup gave no definition for was never sent (MAG-5675).
+	// NODE_UNIMPLEMENTED is the method not being available here: retried on a provider that may
+	// describe it, and node-capability, which keeps the endpoint off MarkUnhealthy. As an
+	// unrecognised error it marked the endpoint unhealthy.
+	// A type the request names that this node's lookup failed is the node's gap the same way
+	// (MAG-5676): another node may describe it.
+	if errors.Is(err, routersession.ErrNoMethodDescriptor) || errors.Is(err, routersession.ErrTypeLookupFailed) {
+		return common.RouterErrorNodeUnimplemented, common.NewRouterErrorWrapping(common.RouterErrorNodeUnimplemented, err)
+	}
+	// A JSON gRPC request that is not JSON the method's message reads was never sent either, and
+	// every node that describes the method refuses it the same way (MAG-5676). USER_INVALID_PARAMS is
+	// the caller's mistake: not retried, and not the endpoint's fault.
+	if errors.Is(err, routersession.ErrGRPCRequestNotValidJSON) {
+		return common.RouterErrorUserInvalidParams, common.NewRouterErrorWrapping(common.RouterErrorUserInvalidParams, err)
+	}
+
 	// The one classification pipeline every node-error path uses: connection shape first, then
 	// the JSON-RPC / gRPC / HTTP code and message, then the registry.
-	classified, _, _ := chainlib.ClassifyNodeErrorWithDetails(err, chainFamily, transport)
+	classified, _, _ := chainlib.ClassifyNodeErrorWithDetailsIn(err, scope, transport)
 
 	// Wrap rather than flatten: the returned error must keep the original reachable so
 	// errors.Is still resolves its sentinel downstream. Flattening to err.Error() here
 	// is what severed context.Canceled and left the relay-race carve-out at the endpoint
 	// health decision permanently false (MAG-2648).
-	return classified, common.NewRouterErrorWrapping(retryVerdict(err, classified, chainFamily, transport), err)
+	return classified, common.NewRouterErrorWrapping(retryVerdict(err, classified, scope, transport), err)
 }
 
 // retryVerdict is the verdict an attempt's error carries into retry, failover and the client
@@ -49,7 +72,7 @@ func classifyDirectRPCError(err error, chainFamily common.ChainFamily, transport
 // a well-formed JSON-RPC error in the body decides whatever the status, and only 429, 401, 402 and
 // 403 are read by their status alone (Part I, "Which decides the class"; Part IV, 3.1 P5). A
 // gateway's own error page carries no JSON-RPC error, so its status decides it.
-func retryVerdict(err error, classified *common.RouterError, chainFamily common.ChainFamily, transport common.TransportType) *common.RouterError {
+func retryVerdict(err error, classified *common.RouterError, scope common.ChainScope, transport common.TransportType) *common.RouterError {
 	httpErr, ok := err.(*routersession.HTTPStatusError)
 	if !ok || httpErr == nil || len(httpErr.Body) == 0 || !endsRelay(classified, err) {
 		return classified
@@ -57,8 +80,8 @@ func retryVerdict(err error, classified *common.RouterError, chainFamily common.
 	if callersMistake(classified, httpErr.Body) {
 		return classified
 	}
-	statusOnly, _, _ := chainlib.ClassifyNodeErrorWithDetails(
-		&routersession.HTTPStatusError{StatusCode: httpErr.StatusCode, Status: httpErr.Status}, chainFamily, transport)
+	statusOnly, _, _ := chainlib.ClassifyNodeErrorWithDetailsIn(
+		&routersession.HTTPStatusError{StatusCode: httpErr.StatusCode, Status: httpErr.Status}, scope, transport)
 	if endsRelay(statusOnly, err) {
 		return classified
 	}
@@ -104,26 +127,76 @@ func endsRelay(verdict *common.RouterError, err error) bool {
 // the JSON-RPC sender produces a status error, and it classifies one on the JSON-RPC table, so
 // that table is used here too, whatever the endpoint's transport.
 func healthVerdict(err error, chainFamily common.ChainFamily, transport common.TransportType) *common.RouterError {
+	return healthVerdictIn(err, common.FamilyScope(chainFamily), transport)
+}
+
+// healthVerdictIn is healthVerdict for a chain known by its scope (common.ChainScopeOf).
+func healthVerdictIn(err error, scope common.ChainScope, transport common.TransportType) *common.RouterError {
 	var httpErr *routersession.HTTPStatusError
 	if errors.As(err, &httpErr) && httpErr != nil {
-		classified, _ := classifyDirectRPCError(httpErr, chainFamily, common.TransportJsonRPC)
+		classified, _ := classifyDirectRPCErrorIn(httpErr, scope, common.TransportJsonRPC)
 		return classified
 	}
 	if classified := common.AsRouterError(err); classified != nil {
 		return classified
 	}
 	// Not classified by the sender: classify from scratch through the same pipeline.
-	classified, _, _ := chainlib.ClassifyNodeErrorWithDetails(err, chainFamily, transport)
+	classified, _, _ := chainlib.ClassifyNodeErrorWithDetailsIn(err, scope, transport)
 	return classified
+}
+
+// requestNeverSent reports whether err is a relay the router gave up on before the request reached
+// the node: a JSON gRPC request this node gave no method definition for (MAG-5675), one whose type
+// lookup this node failed, or one that is not JSON the method's message reads (MAG-5676). Such an
+// attempt tested nothing about the endpoint and cannot have delivered a write.
+func requestNeverSent(err error) bool {
+	return errors.Is(err, routersession.ErrNoMethodDescriptor) || errors.Is(err, routersession.ErrTypeLookupFailed) ||
+		errors.Is(err, routersession.ErrGRPCRequestNotValidJSON)
+}
+
+// answerInsideStatusError returns the answer the JSON-RPC sender's 5xx carries in its body, flagged
+// as the same answer inside a 2xx is, with the 5xx's status, when the endpoint is not at fault for
+// it; nil otherwise. The session release reads that instead of the error (MAG-5674).
+//
+// The body already decides the endpoint's health (healthVerdict) and the retry (retryVerdict); this
+// makes it decide the session's score too, as the rulebook's order of checks has it (Part IV, 3.1
+// P5). Without it, every such 5xx scored as a failed relay: an availability sample of 0 and a
+// consecutive error for each provider asked. bitcoind sends every error to a JSON-RPC 1.0 request
+// under a 500, so a request the node refused as malformed did that to every provider asked, while
+// the same reply inside a 200 scored as an answer.
+//
+// What stays a failure: a body the classifier reads as the endpoint's fault or cannot read, and a
+// status error with no body, such as a gateway's own page. The relay still fails with the status
+// error, so the retry and the client's reply do not change. Only the sender's 5xx qualifies: it is
+// the error the sender classified (classifyAndWrap), while the status errors relayInnerDirect makes
+// for a REST 5xx and for any 429 are not, and a 429 is read by its status alone.
+func answerInsideStatusError(err error, scope common.ChainScope) (answer *common.RelayResult, status int) {
+	var httpErr *routersession.HTTPStatusError
+	if common.AsRouterError(err) == nil || !errors.As(err, &httpErr) || httpErr == nil ||
+		httpErr.StatusCode < http.StatusInternalServerError || len(httpErr.Body) == 0 {
+		return nil, 0
+	}
+	verdict := healthVerdictIn(err, scope, common.TransportJsonRPC)
+	if verdict == nil || verdict == common.RouterErrorUnknown || verdict.EndpointAtFault() {
+		return nil, 0
+	}
+	answer = &common.RelayResult{StatusCode: http.StatusOK, IsNodeError: true}
+	answer.ApplyRouterErrorClassification(verdict)
+	return answer, httpErr.StatusCode
 }
 
 // classifyAndWrap is a convenience that calls classifyDirectRPCError and returns
 // only the wrapped error (discarding the *RouterError for call sites that don't need it).
 func classifyAndWrap(err error, chainFamily common.ChainFamily, transport common.TransportType) error {
+	return classifyAndWrapIn(err, common.FamilyScope(chainFamily), transport)
+}
+
+// classifyAndWrapIn is classifyAndWrap for a chain known by its scope (common.ChainScopeOf).
+func classifyAndWrapIn(err error, scope common.ChainScope, transport common.TransportType) error {
 	if err == nil {
 		return nil
 	}
-	_, wrapped := classifyDirectRPCError(err, chainFamily, transport)
+	_, wrapped := classifyDirectRPCErrorIn(err, scope, transport)
 	return wrapped
 }
 
@@ -132,9 +205,8 @@ func classifyAndWrap(err error, chainFamily common.ChainFamily, transport common
 //
 // A relay-race loser and an endpoint still silent when the budget expired both arrive as a cancelled
 // context and are otherwise indistinguishable, so the exemption that protects the first was also
-// swallowing the second: a single bad URL behind a provider with several was never disabled, never
-// probed for recovery, and never moved the health metric, even though the provider's own QoS
-// availability did drop.
+// swallowing the second: a single bad URL behind a provider with several was never disabled and
+// never probed for recovery, even though the provider's own QoS availability did drop.
 //
 // Exactly one condition lifts the exemption — the REQUEST ran out of budget. Every other way an
 // attempt can be cut short stays exempt, unchanged. budgetExpired is a function because the answer is
