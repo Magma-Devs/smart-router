@@ -130,6 +130,19 @@ func TestStaticSpecLoadTakesADependantDownWithItsParent(t *testing.T) {
 	require.NotNil(t, spec.Errors)
 }
 
+// A chain with no section of its own is not a refused one: it reaches the parser with no section (nil),
+// which takes its parents' rows, whether it imports nothing or a parent whose section passes. Only a
+// chain the check refused gets the refused section.
+func TestStaticSpecLoadLeavesAChainWithoutASectionWithNone(t *testing.T) {
+	parentOK := policySpec("POLPARENTOK", "", validPolicy)
+	for _, chainID := range []string{"POLNONE", "POLKIDNONE"} {
+		report, spec := loadPolicy(t, chainID, policySpec("POLNONE", "", ""), parentOK, policySpec("POLKIDNONE", `"POLPARENTOK"`, ""))
+		require.False(t, report.Policy.Fallback(), chainID)
+		require.Nil(t, spec.Errors, "%s: no section, not a refused one", chainID)
+		require.True(t, spec.Errors.Inherits(), chainID)
+	}
+}
+
 // A real chain spec with an errors section (the validator's SOLANA fixture: three rows) loads through
 // the boot path with its policy standing and its rows intact.
 func TestStaticSpecLoadOfASpecWithASectionKeepsItsRows(t *testing.T) {
