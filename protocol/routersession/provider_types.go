@@ -163,14 +163,14 @@ type GRPCConfigRefusal struct {
 // GRPCConfigRefusals returns the gRPC node urls of static and backup the router refuses for their
 // grpc-config (MAG-5134), static first, each list in its order: a url whose grpc-config is not valid
 // on its own (common.GrpcConfig.Validate: an unknown descriptor-source, file without a
-// descriptor-set-path, a reflection-timeout out of bounds). Such a url cannot look up a method
-// definition at all.
+// descriptor-set-path, a reflection-timeout out of bounds). Its connection rejects that grpc-config
+// before it dials, on every request, as it always did (initialize), so such a url sends nothing.
 //
 // A url is never refused for resolving definitions differently from the chain's other urls: it
 // shares definitions only with the urls that resolve them as it does (ChainDescriptorGroups), so a
 // chain may mix descriptor sources, as it always could.
 //
-// The router always started such a url, and refusing it must not stop a router that started: a
+// The router always booted with such a url, and refusing it must not stop a router that started: a
 // chain every static gRPC url of which is invalid keeps them (GRPCConfigWarnings says so), since
 // refusing them would leave its listener nothing to serve with. Only the url is refused otherwise,
 // and the chain is served from its other urls.
@@ -184,7 +184,7 @@ func GRPCConfigRefusals(static, backup []*RPCStaticProviderEndpoint) []GRPCConfi
 //   - hybrid with no descriptor-set-path, which runs as reflection alone
 //     (common.GrpcConfig.HybridWithoutPath), as the router always ran it;
 //   - an invalid grpc-config kept because every static gRPC url of its chain is invalid
-//     (GRPCConfigRefusals): it runs as the router always ran it, and its method lookups fail.
+//     (GRPCConfigRefusals): it is kept, and fails every request before dialing, as it always did.
 //
 // They are warned of at boot, not refused.
 func GRPCConfigWarnings(static, backup []*RPCStaticProviderEndpoint) []GRPCConfigRefusal {
@@ -228,7 +228,7 @@ func grpcConfigVerdicts(static, backup []*RPCStaticProviderEndpoint) (refusals, 
 	}
 	for _, url := range invalid {
 		if url.static && !validStatic[url.verdict.ChainID] {
-			url.verdict.Reason = "every static gRPC node url of the chain has an invalid grpc-config, so the url runs as before and its method lookups fail: " + url.verdict.Reason
+			url.verdict.Reason = "every static gRPC node url of the chain has an invalid grpc-config, so the url is kept, and fails every request before dialing, as before: " + url.verdict.Reason
 			warnings = append(warnings, url.verdict)
 			continue
 		}

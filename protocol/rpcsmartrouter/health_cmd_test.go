@@ -274,8 +274,8 @@ direct-rpc:
 }
 
 // A chain every static gRPC url of which has an invalid grpc-config keeps them, as boot keeps them:
-// the router starts as it always did, and health says the url's method lookups fail rather than that
-// it is refused (MAG-5134).
+// the router starts as it always did, and health says the url fails every request before dialing
+// rather than that it is refused (MAG-5134).
 func TestCollectHealthProviders_AChainWhoseEveryStaticURLIsInvalidStarts(t *testing.T) {
 	logged := healthConfigWarnings(t, `endpoints:
   - chain-id: "COSMOSHUB"
@@ -291,7 +291,7 @@ direct-rpc:
           descriptor-source: "file"
 `)
 	require.Contains(t, logged, "the router runs this gRPC node url other than its grpc-config reads")
-	require.Contains(t, logged, "its method lookups fail")
+	require.Contains(t, logged, "fails every request before dialing")
 	require.NotContains(t, logged, "will refuse")
 }
 

@@ -84,7 +84,7 @@ func TestGRPCConfigRefusals_UrlsThatResolveDefinitionsDifferentlyAreAllKept(t *t
 
 // A chain every static gRPC url of which is invalid keeps them (MAG-5134): refusing them would
 // leave its listener nothing to start with, where the router always started it. Each is warned of,
-// runs as before, and its method lookups fail. A backup's invalid url is still refused.
+// is kept, and fails every request before dialing, as before. A backup's invalid url is still refused.
 func TestGRPCConfigRefusals_AChainWhoseEveryStaticURLIsInvalidKeepsThem(t *testing.T) {
 	invalid := common.GrpcConfig{ReflectionTimeout: time.Minute}
 	static := []*RPCStaticProviderEndpoint{grpcProvider("SUI", "p1", invalid), grpcProvider("SUI", "p2", invalid), grpcProvider("COSMOSHUB", "p3", invalid, common.GrpcConfig{})}
@@ -94,7 +94,7 @@ func TestGRPCConfigRefusals_AChainWhoseEveryStaticURLIsInvalidKeepsThem(t *testi
 		"refused where the chain keeps a valid static url, and on a backup")
 	warnings := GRPCConfigWarnings(static, backup)
 	require.Equal(t, []string{"grpcs://p1-a.example:443", "grpcs://p2-a.example:443"}, urlsOf(warnings), "SUI keeps both")
-	require.Contains(t, warnings[0].Reason, "runs as before and its method lookups fail: reflection-timeout too long")
+	require.Contains(t, warnings[0].Reason, "is kept, and fails every request before dialing, as before: reflection-timeout too long")
 }
 
 // Hybrid with no descriptor-set-path runs as reflection alone, as the router always ran it (MAG-5134):

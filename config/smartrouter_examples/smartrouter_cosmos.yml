@@ -40,9 +40,10 @@
 # whose grpc-config is invalid ("file" with no descriptor-set-path, an unknown
 # descriptor-source, a reflection-timeout outside 100ms..30s) is refused at boot
 # and logged, and the chain is served from the rest; when every static gRPC
-# node-url of the chain is invalid, they run as before, with a warning, and their
-# method lookups fail. "hybrid" with no descriptor-set-path runs as "reflection",
-# with a warning.
+# node-url of the chain is invalid, they are kept, with a warning. Such a
+# node-url fails every request before dialing, as it always did: its connection
+# rejects the grpc-config. "hybrid" with no descriptor-set-path runs as
+# "reflection", with a warning.
 #
 # Run it:
 #   smartrouter config/smartrouter_examples/smartrouter_cosmos.yml --use-static-spec specs/
