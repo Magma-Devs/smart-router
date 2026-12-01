@@ -45,6 +45,10 @@ func TestGRPCListener_RequestEndpointHealth(t *testing.T) {
 	}{
 		{"read with a successful retry", false, codes.OK},
 		{"read with two error replies", false, codes.Internal},
+		// Another provider's error reply did not serve the request, even when the fault is not
+		// that provider's, so the INTERNAL stays uncounted.
+		{"read with the caller's error from the other provider", false, codes.InvalidArgument},
+		{"read the other provider does not hold", false, codes.NotFound},
 		{"write with two error replies", true, codes.Internal},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
