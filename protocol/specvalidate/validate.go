@@ -6,7 +6,10 @@
 // rules, §4.2's verdicts, §4.3's matches, and §4.5's table. What reads a chain's effective
 // (inherited) rows waits on the spec reader's inheritance (MAG-5606): one name with two classes, a
 // migrated verdict's flags, the write-safety replay and a parent's matcher reaching a descendant's
-// stateful api. So do §4.4's source evidence, a gRPC shape's bundled method, and boot validation.
+// stateful api. So do §4.4's source evidence and a gRPC shape's bundled method (MAG-5848).
+//
+// The router runs the same rules at boot (Chain, PRD §5.6; MAG-5847): a chain whose section, or an
+// imported spec's section, breaks them runs on the router's own rules.
 package specvalidate
 
 import (
@@ -27,7 +30,16 @@ const (
 	ReasonSchemaUnknown     = "schema_unknown"
 	ReasonRuleViolation     = "rule_violation"
 	ReasonDependencyInvalid = "dependency_invalid"
+	// ReasonInterfaceNotBundled is a chain serving an interface its bundled spec doesn't declare. No
+	// check gives it yet: it compares the loaded spec with the bundled one, which arrives with the
+	// bundled specs (MAG-5601). The boot gauge writes it, at 0, beside the others.
+	ReasonInterfaceNotBundled = "interface_not_bundled"
 )
+
+// Reasons are the reasons a boot check writes smartrouter_spec_policy_fallback and
+// smartrouter_spec_errors_section_dropped_total with, each at boot, 0 included (PRD §5.6). The fifth,
+// source_file_failed, belongs to the loaded-source fallback (MAG-5601).
+var Reasons = []string{ReasonSchemaUnknown, ReasonRuleViolation, ReasonDependencyInvalid, ReasonInterfaceNotBundled}
 
 // SchemaVersion is the `errors` format this router reads.
 const SchemaVersion = 1

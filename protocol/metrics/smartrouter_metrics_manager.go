@@ -124,10 +124,15 @@ type SmartRouterMetricsManager struct {
 	csmBlockedBackupProvidersCount *prometheus.GaugeVec   // smartrouter_csm_blocked_backup_providers
 	endpointServingTier            *prometheus.GaugeVec   // smartrouter_endpoint_serving_tier
 	specLockEnforced               *prometheus.GaugeVec   // smartrouter_spec_lock_enforced
+	specPolicyFallback             *prometheus.GaugeVec   // smartrouter_spec_policy_fallback
+	specErrorsSectionDropped       *prometheus.CounterVec // smartrouter_spec_errors_section_dropped_total
 	providerVerificationFailed     *prometheus.GaugeVec   // smartrouter_provider_verification_failed
 	csmStickySessionsCount         *prometheus.GaugeVec   // smartrouter_csm_sticky_sessions
 	csmStickyClaims                *prometheus.CounterVec // smartrouter_csm_sticky_claims_total
 	csmReportedProvidersCount      *prometheus.GaugeVec   // smartrouter_csm_reported_providers
+	// specSectionsDropped holds the "<chain_id>\x00<reason>" drops already counted: a chain loads
+	// once per endpoint (chain × interface), and its section drops once.
+	specSectionsDropped sync.Map
 	// verificationFailuresMu guards verificationFailures, the failing series last
 	// published per provider with when each failure started, so a republish deletes
 	// only the ones that cleared and keeps each start.
@@ -651,6 +656,14 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 		Name: "smartrouter_spec_lock_enforced",
 		Help: "How many of the chain's apis the router loaded under a rule the spec did not satisfy, as state since boot. rule=stateful: the write methods (eth_sendRawTransaction and its kin on every interface, utils/keeper/write_methods_table.go) the spec cleared or omitted stateful on, which the router relays stateful anyway (MAG-5593). Written at boot for every chain and interface, 0 included, so an alert reads the value rather than increase(): the enforcement happens before the first scrape. Non-zero means the spec is wrong: fix the spec and restart.",
 	}, []string{"spec", "apiInterface", "rule"}))
+	m.specPolicyFallback = registerOrReuse(prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "smartrouter_spec_policy_fallback",
+		Help: "1 while the chain runs on the router's own error rules (reduced coverage) because the boot check refused its spec's errors section or one it imports, 0 otherwise, per reason, as state since boot (PRD §5.6, MAG-5847). reason=schema_unknown: the router cannot read the section (an unknown schema_version or key). reason=rule_violation: the section breaks a validator rule (cmd/specvalidate, the same rules lava-specs CI runs). reason=dependency_invalid: a spec the chain imports, directly or not, has such a section, and its dependants fall back with it. reason=interface_not_bundled: the chain serves an interface its bundled spec does not declare (needs the bundled specs, MAG-5601; 0 until then). The section is dropped whole: the chain gets none of its spec rows or shapes, and the router's own rules decide. A chain with no errors section, its own or imported, is not reduced coverage and reads 0. Written at boot for every chain, interface and reason, 0 included, so an alert reads the value: the check runs before the first scrape. The log line \"Chain's errors section failed validation\" names each finding. Non-zero means the spec is wrong: fix the spec and restart.",
+	}, []string{"spec", "apiInterface", "reason"}))
+	m.specErrorsSectionDropped = registerOrReuse(prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "smartrouter_spec_errors_section_dropped_total",
+		Help: "Chains whose errors section the boot check dropped, once per chain and reason per process, whatever the number of interfaces it serves (PRD §5.6, MAG-5847). Reasons as smartrouter_spec_policy_fallback: schema_unknown, rule_violation, dependency_invalid, interface_not_bundled. Every reason is written at 0 for every chain at boot. The check runs once, before the first scrape, so read the value or smartrouter_spec_policy_fallback rather than increase().",
+	}, []string{"chain_id", "reason"}))
 	m.providerVerificationFailed = registerOrReuse(prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "smartrouter_provider_verification_failed",
 		Help: "While a configured provider is failing a verification: the unix time in seconds the failure started, labelled with the check it fails. A provider that moves to another check in the same scope and service keeps its start. scope=provider: the provider is out of the pairing (failed at boot, or demoted by the epoch re-verifier). scope=service: the provider still serves but lost one add-on or extension (service) to that check; service=websocket: it serves no subscriptions, every ws(s) url refused or none configured (check missing-url). scope=url: the provider still serves but one of its node urls was refused, whole (no service) or for one service another url still serves; a refused ws(s) url is service=websocket. scope=none: a check the spec gives severity Warning is failing, and nothing was switched off. severity: Fail when the failure takes an http(s) url or the provider out, PartialFail when it switches off only that service (a ws(s) url carries only the websocket), Warning when it switches off nothing. The series exists only while the failure lasts. check is the spec verification's name, or latest-block, unsupported-addon, connect, config, missing-url, not-run, rate-limited, unknown. A failing provider, service or url (not missing-url, which only a config change fixes) is retried from --verification-retry-delay (30s), doubling to --verification-retry-max-delay (15m), and from 2s doubling to 3m while its chain is dark; a Warning check is re-checked every 15m epoch. Size alert windows above 15m.",
@@ -1910,6 +1923,33 @@ func (m *SmartRouterMetricsManager) SetSpecLockEnforced(chainId, apiInterface, r
 		return
 	}
 	setGauge(m.specLockEnforced, float64(forced), chainId, apiInterface, rule)
+}
+
+// SetSpecPolicyFallback publishes the boot check of the endpoint's error policy (PRD §5.6):
+// smartrouter_spec_policy_fallback is 1 for the reason the chain runs on the router's own rules and 0
+// for every other reason in reasons, all of them 0 when fallback is "" (the policy stands, or the
+// chain has none). smartrouter_spec_errors_section_dropped_total gets a series per reason for the
+// chain, and counts the drop once per chain and reason, however many of its interfaces load it.
+func (m *SmartRouterMetricsManager) SetSpecPolicyFallback(chainId, apiInterface string, reasons []string, fallback string) {
+	if m == nil {
+		return
+	}
+	for _, reason := range reasons {
+		value := 0.0
+		if reason == fallback {
+			value = 1
+		}
+		setGauge(m.specPolicyFallback, value, chainId, apiInterface, reason)
+		if m.specErrorsSectionDropped != nil {
+			m.specErrorsSectionDropped.WithLabelValues(chainId, reason).Add(0)
+		}
+	}
+	if fallback == "" {
+		return
+	}
+	if _, counted := m.specSectionsDropped.LoadOrStore(chainId+"\x00"+fallback, true); !counted {
+		incCounter(m.specErrorsSectionDropped, chainId, fallback)
+	}
 }
 
 // SetEndpointServingTier publishes which provider tier an endpoint is serving
