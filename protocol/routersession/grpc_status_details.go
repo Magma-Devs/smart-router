@@ -2,6 +2,7 @@ package routersession
 
 import (
 	"bytes"
+	"strings"
 
 	"github.com/magma-Devs/smart-router/utils"
 	// Registers the google.rpc detail types (ErrorInfo, BadRequest, RetryInfo, ...), so
@@ -54,16 +55,46 @@ const NodeThrottledMessage = "upstream is throttling requests"
 // A refusal of the router's credentials (PermissionDenied, Unauthenticated) is UNAVAILABLE, as on a
 // stream: the client can do nothing about it. A throttle (ResourceExhausted) keeps its code: a client
 // backs off on it, where it retries UNAVAILABLE at once, and a write's throttle may have run (Sui's
-// rows read "Validators overloaded" that way, MAG-5186).
-func RouterRefusalStatus(code codes.Code) (*status.Status, bool) {
-	switch code {
+// rows read "Validators overloaded" that way, MAG-5186). A ResourceExhausted that is grpc-go's own
+// refusal of a message over a size limit is no throttle, and passes on (overSizeLimit).
+func RouterRefusalStatus(answered *status.Status) (*status.Status, bool) {
+	switch answered.Code() {
 	case codes.PermissionDenied, codes.Unauthenticated:
 		return status.New(codes.Unavailable, RouterRefusedMessage), true
 	case codes.ResourceExhausted:
+		if overSizeLimit(answered) {
+			return nil, false
+		}
 		return status.New(codes.ResourceExhausted, NodeThrottledMessage), true
 	default:
 		return nil, false
 	}
+}
+
+// grpcSizeLimitTexts open the texts grpc-go gives, under ResourceExhausted, for a message over a size
+// limit, on the node's side or on the router's: a message larger than the receiver takes, before or
+// after decompression, or larger than the sender may send.
+var grpcSizeLimitTexts = []string{
+	"grpc: received message larger than max",
+	"grpc: received message after decompression larger than max",
+	"grpc: message after decompression larger than max",
+	"trying to send message larger than max",
+}
+
+// overSizeLimit reports whether st is grpc-go's refusal of a message over a size limit
+// (grpcSizeLimitTexts). It shares ResourceExhausted with a throttle but is not one: the same request
+// fails the same way however long the client backs off, and grpc-go's text, which names only the
+// sizes, says what to cut. So it reaches the client as grpc-go wrote it, as on main (MAG-5129).
+func overSizeLimit(st *status.Status) bool {
+	if st.Code() != codes.ResourceExhausted {
+		return false
+	}
+	for _, text := range grpcSizeLimitTexts {
+		if strings.HasPrefix(st.Message(), text) {
+			return true
+		}
+	}
+	return false
 }
 
 // NodeRefusesTheRouter reports whether a node's status refuses the router itself, its credentials or

@@ -304,3 +304,29 @@ func TestGRPCNodeErrorThatRefusesTheRouterReachesTheClientWithoutItsText(t *test
 		})
 	}
 }
+
+// A ResourceExhausted that is grpc-go's refusal of a message over a size limit is not a throttle
+// (MAG-5129): the same request fails the same way however long the client backs off, so it reaches
+// the client as grpc-go wrote it, with the sizes, as on main, and not as "upstream is throttling
+// requests". A node's grpc-go server answers a request larger than it takes this way, and the
+// router's own client a reply larger than it takes. A throttle beside it keeps the router's sentence.
+func TestGRPCNodeErrorOverASizeLimitReachesTheClientAsWritten(t *testing.T) {
+	for _, message := range []string{
+		"grpc: received message larger than max (5242880 vs. 4194304)",
+		"grpc: received message after decompression larger than max 4194304",
+		"trying to send message larger than max (5242880 vs. 4194304)",
+	} {
+		t.Run(message, func(t *testing.T) {
+			_, _, callErr := callRouterOverGRPC(t, startAnsweringGRPCNode(t, status.New(codes.ResourceExhausted, message), nil, nil))
+
+			got := status.Convert(callErr)
+			require.Equal(t, codes.ResourceExhausted, got.Code())
+			require.Equal(t, message, got.Message(), "grpc-go's text, which names the sizes")
+		})
+	}
+	t.Run("a throttle", func(t *testing.T) {
+		_, _, callErr := callRouterOverGRPC(t, startAnsweringGRPCNode(t, status.New(codes.ResourceExhausted, "Validators overloaded"), nil, nil))
+
+		require.Equal(t, routersession.NodeThrottledMessage, status.Convert(callErr).Message(), "a throttle still gets the router's sentence")
+	})
+}

@@ -525,7 +525,7 @@ func (apil *GrpcChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 			// router itself, its credentials or its quota, passes neither its message nor its details,
 			// as a stream the node ends that way does not (routersession.RouterRefusalStatus).
 			answered := nodeError.Status()
-			if refusal, refusesTheRouter := routersession.RouterRefusalStatus(answered.Code()); refusesTheRouter {
+			if refusal, refusesTheRouter := routersession.RouterRefusalStatus(answered); refusesTheRouter {
 				return nil, headersToReply, trailersToReply, refusal.Err()
 			}
 			return nil, headersToReply, trailersToReply, answered.Err()
