@@ -32,14 +32,7 @@ func grpcWriteReplyOutcome(gm *rpcInterfaceMessages.GrpcMessage, result *common.
 		if reading, known := gm.WriteCopy(node.ErrorCode, node.ErrorMessage); known {
 			return grpcCopyOutcome(reading.Outcome)
 		}
-		switch codes.Code(node.ErrorCode) {
-		case codes.ResourceExhausted, codes.PermissionDenied, codes.Unauthenticated:
-			return writeOutcomeRejected
-		case codes.InvalidArgument:
-			return "" // No chain refusal rows: preserve the node's answer.
-		default:
-			return writeOutcomeUnknown
-		}
+		return grpcStatusOutcome(node.ErrorCode, node.ErrorMessage)
 	}
 	switch strings.TrimPrefix(gm.Path, "/") {
 	case cosmosGRPCBroadcastMethod:
@@ -70,6 +63,33 @@ func grpcWriteReplyOutcome(gm *rpcInterfaceMessages.GrpcMessage, result *common.
 	return writeOutcomeUnknown
 }
 
+// grpcStatusOutcome reads a copy's gRPC status on a chain with no write rows for it. A refusal of
+// the call itself (PERMISSION_DENIED, UNAUTHENTICATED) and a request over the node's own receive
+// limit are rejected: the handler never saw the transaction. A rate limit (RESOURCE_EXHAUSTED) may
+// have run, as a 429 does on every interface: a gateway can throttle after it passed the write on,
+// and a gateway can answer RESOURCE_EXHAUSTED itself (Envoy's rate_limited_as_resource_exhausted).
+// The node's own INVALID_ARGUMENT goes back as it came (""). Any other status may have run.
+func grpcStatusOutcome(code uint32, message string) string {
+	switch codes.Code(code) {
+	case codes.PermissionDenied, codes.Unauthenticated:
+		return writeOutcomeRejected
+	case codes.ResourceExhausted:
+		if strings.HasPrefix(message, grpcRequestOverNodeLimit) {
+			return writeOutcomeRejected
+		}
+		return writeOutcomeUnknown
+	case codes.InvalidArgument:
+		return "" // No chain refusal rows: preserve the node's answer.
+	default:
+		return writeOutcomeUnknown
+	}
+}
+
+// grpcRequestOverNodeLimit opens the status a gRPC server answers a request larger than it accepts
+// with, before any handler runs. The transaction client tells the node's status from its own
+// receive limit on the reply, which may have run.
+const grpcRequestOverNodeLimit = "grpc: received message larger than max"
+
 func grpcCopyOutcome(outcome rpcInterfaceMessages.GRPCWriteOutcome) string {
 	switch outcome {
 	case rpcInterfaceMessages.GRPCWriteAccepted:
@@ -81,28 +101,84 @@ func grpcCopyOutcome(outcome rpcInterfaceMessages.GRPCWriteOutcome) string {
 	}
 }
 
+// grpcWriteMessage is msg's gRPC request when it is a transaction write the router reads the
+// outcome of: a fan-out to every provider of one of the three bundled transaction methods (Sui's
+// ExecuteTransaction only on a chain with Sui's list). nil for any other request.
+func grpcWriteMessage(msg chainlib.ProtocolMessage) *rpcInterfaceMessages.GrpcMessage {
+	if chainlib.GetStateful(msg) != common.CONSISTENCY_SELECT_ALL_PROVIDERS || msg.GetApiCollection() == nil || msg.GetApiCollection().CollectionData.ApiInterface != spectypes.APIInterfaceGrpc {
+		return nil
+	}
+	gm, ok := msg.GetRPCMessage().(*rpcInterfaceMessages.GrpcMessage)
+	if !ok {
+		return nil
+	}
+	switch strings.TrimPrefix(gm.Path, "/") {
+	case cosmosGRPCBroadcastMethod, concordiumGRPCSendMethod:
+		return gm
+	case suiGRPCExecuteMethod:
+		if gm.IsChainListWrite() {
+			return gm
+		}
+	}
+	return nil // No bundled transaction reply schema for this method.
+}
+
+// grpcAcceptedCopy is the reply to a gRPC write some copy shows the chain took, chosen before the
+// request's headers are built so they describe the copy the client gets: the relay's own result
+// when it is accepted, else the first accepted success, else the first accepted node copy. nil when
+// no copy was accepted.
+//
+// A Cosmos BroadcastTx code 19 ("tx already in mempool") is a refusal to the fan-out, so the
+// broadcast waits for a sibling that takes the transaction and the client gets that code 0 (#769).
+// The write is accepted either way: with no code 0, the client gets a code-19 copy, as the node's
+// answer and not as a node error.
+func grpcAcceptedCopy(gm *rpcInterfaceMessages.GrpcMessage, processor *relaycore.RelayProcessor, result *common.RelayResult) *common.RelayResult {
+	answer := func(candidate common.RelayResult) *common.RelayResult {
+		candidate.IsNodeError = false
+		return &candidate
+	}
+	if result != nil && grpcWriteReplyOutcome(gm, result) == writeOutcomeAccepted {
+		return answer(*result)
+	}
+	if processor == nil {
+		return nil
+	}
+	successes, nodes, _ := processor.GetResultsDetail()
+	for i := range successes {
+		if grpcWriteReplyOutcome(gm, &successes[i]) == writeOutcomeAccepted {
+			return answer(successes[i])
+		}
+	}
+	for _, node := range nodes {
+		if node.Response != nil && grpcWriteReplyOutcome(gm, &node.Response.RelayResult) == writeOutcomeAccepted {
+			return answer(node.Response.RelayResult)
+		}
+	}
+	return nil
+}
+
 // finishGRPCWrite aggregates evidence across the single fan-out. A node's error status alone
 // cannot settle a write: an accepted copy wins, then uncertainty, then refusal, then not sent.
 // It runs before relay_end so the log and the listener see the same verdict and hash.
 func (rpcss *RPCSmartRouterServer) finishGRPCWrite(msg chainlib.ProtocolMessage, processor *relaycore.RelayProcessor, result *common.RelayResult, cause error) (*common.RelayResult, error) {
-	if chainlib.GetStateful(msg) != common.CONSISTENCY_SELECT_ALL_PROVIDERS || msg.GetApiCollection() == nil || msg.GetApiCollection().CollectionData.ApiInterface != spectypes.APIInterfaceGrpc {
-		return result, cause
-	}
-	gm, ok := msg.GetRPCMessage().(*rpcInterfaceMessages.GrpcMessage)
-	if !ok {
-		return result, cause
-	}
-	switch strings.TrimPrefix(gm.Path, "/") {
-	case suiGRPCExecuteMethod, cosmosGRPCBroadcastMethod, concordiumGRPCSendMethod:
-	default:
-		return result, cause // No bundled transaction reply schema for this method.
-	}
-	if strings.TrimPrefix(gm.Path, "/") == suiGRPCExecuteMethod && !gm.IsChainListWrite() {
+	gm := grpcWriteMessage(msg)
+	if gm == nil {
 		return result, cause
 	}
 	outcome := writeOutcomeNotSent
 	answered := 0
+	// The copy the client gets when the write was accepted: the relay's own result when it is one
+	// (SendParsedRelay's grpcAcceptedCopy put it there, with this request's headers), else the
+	// first accepted success, else the first accepted node copy.
 	var accepted *common.RelayResult
+	if result != nil && grpcWriteReplyOutcome(gm, result) == writeOutcomeAccepted {
+		accepted = result
+	}
+	keep := func(candidate common.RelayResult) {
+		if accepted == nil {
+			accepted = &candidate
+		}
+	}
 	legacy := false
 	note := func(value string) {
 		if value == "" {
@@ -122,8 +198,7 @@ func (rpcss *RPCSmartRouterServer) finishGRPCWrite(msg chainlib.ProtocolMessage,
 			answered++
 			value := grpcWriteReplyOutcome(gm, &success)
 			if value == writeOutcomeAccepted {
-				saved := success
-				accepted = &saved
+				keep(success)
 			}
 			note(value)
 		}
@@ -134,8 +209,7 @@ func (rpcss *RPCSmartRouterServer) finishGRPCWrite(msg chainlib.ProtocolMessage,
 			} else {
 				value := grpcWriteReplyOutcome(gm, &node.Response.RelayResult)
 				if value == writeOutcomeAccepted {
-					saved := node.Response.RelayResult
-					accepted = &saved
+					keep(node.Response.RelayResult)
 				}
 				note(value)
 			}
@@ -152,14 +226,8 @@ func (rpcss *RPCSmartRouterServer) finishGRPCWrite(msg chainlib.ProtocolMessage,
 					note(grpcCopyOutcome(reading.Outcome))
 					continue
 				}
-				switch codes.Code(node.Code) {
-				case codes.ResourceExhausted, codes.PermissionDenied, codes.Unauthenticated:
-					note(writeOutcomeRejected)
-					continue
-				case codes.InvalidArgument:
-					note("")
-					continue
-				}
+				note(grpcStatusOutcome(node.Code, node.Message))
+				continue
 			}
 			note(writeOutcomeUnknown)
 		}
@@ -180,6 +248,9 @@ func (rpcss *RPCSmartRouterServer) finishGRPCWrite(msg chainlib.ProtocolMessage,
 	stamped := common.RelayResult{}
 	if result != nil {
 		stamped = *result
+	}
+	if accepted != nil {
+		stamped.IsNodeError = false // A Cosmos code 19 is a refusal to the fan-out only.
 	}
 	reply := pairingtypes.RelayReply{}
 	if stamped.Reply != nil {

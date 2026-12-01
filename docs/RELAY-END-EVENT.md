@@ -279,8 +279,18 @@ from the selected reply or the request's BCS transaction bytes; structured reque
 without BCS can have no computed hash. Cosmos `BroadcastTx` reads `tx_response`
 without reflection and falls back to SHA-256 of the request's `tx_bytes` for its hash.
 An in-block response, code 0, or code 19 is accepted; SDK code 5 is rejected;
-other nonzero codes remain unknown. Without a matching chain status row,
-`INVALID_ARGUMENT` retains the upstream response without an outcome header.
+other nonzero codes remain unknown. Code 19 (already in the mempool) still waits
+for the other copies, as a refusal does: the copy that takes the transaction
+(code 0) is the reply when one comes, and otherwise the client gets a code-19
+copy, with status OK and `accepted`. The reply's headers name the copy it carries.
+
+Without a matching chain status row, `PERMISSION_DENIED` and `UNAUTHENTICATED`
+are rejected, and so is `RESOURCE_EXHAUSTED` for a request over the node's own
+receive limit. Any other `RESOURCE_EXHAUSTED` is a rate limit and may have run,
+as a 429 does on every interface: a gateway can throttle after it passed the
+write on, and can answer `RESOURCE_EXHAUSTED` itself. Sui's rows read a vendor
+edge's HTTP 429 the same way. `INVALID_ARGUMENT` retains the upstream response
+without an outcome header.
 
 Concordium `SendBlockItem` also falls back to SHA-256 of `raw_block_item` (field 5),
 the canonical block-item bytes emitted by Concordium SDKs. Both binary requests

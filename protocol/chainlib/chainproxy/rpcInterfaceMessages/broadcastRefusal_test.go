@@ -122,7 +122,7 @@ func TestGRPCBroadcastRefusal(t *testing.T) {
 		{
 			name: "already in mempool, converted from CometBFT with no log", path: CosmosGRPCBroadcastMethod,
 			reply: broadcastTxReply(0, "sdk", 19, ""), status: http.StatusOK,
-			wantError: false,
+			wantError: true, wantMessage: "cosmos tx refused: code 19, codespace sdk",
 		},
 		{
 			name: "sequence mismatch", path: "/" + CosmosGRPCBroadcastMethod,
@@ -237,8 +237,8 @@ func TestBroadcastRefusalsAreClassified(t *testing.T) {
 			require.Equal(t, reply.want, common.ClassifyError(nil, family, common.TransportJsonRPC, http.StatusOK, message).Name, "%s: %s", family, message)
 		}
 		hasError, message := GrpcMessage{Path: CosmosGRPCBroadcastMethod}.CheckResponseError(broadcastTxReply(0, "sdk", 19, ""), http.StatusOK)
-		require.False(t, hasError, "already in the mempool is an accepted write")
-		require.Empty(t, message)
+		require.True(t, hasError)
+		require.Equal(t, "CHAIN_TX_ALREADY_KNOWN", common.ClassifyError(nil, family, common.TransportGRPC, http.StatusOK, message).Name, family.String())
 	}
 	for _, family := range []common.ChainFamily{common.ChainFamilyTron, common.ChainFamilyUnknown} {
 		hasError, message := RestMessage{SpecPath: "/wallet/broadcasttransaction"}.CheckResponseError([]byte(`{"code":"TAPOS_ERROR","message":"5461706f7320636865636b206572726f722e"}`), http.StatusOK)

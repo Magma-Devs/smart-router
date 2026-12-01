@@ -220,7 +220,7 @@ func TestDirectRPCRelaySender_BroadcastRefusalVerdicts(t *testing.T) {
 		{name: "broadcast_tx_commit ran and failed", path: commitPath, reply: []byte(tmCommitRanOut), wantHealthy: true},
 		{name: "broadcast_tx_commit check_tx code 32", path: commitPath, reply: []byte(tmCommitRefused), wantNodeError: true},
 		{name: "BroadcastTx accepted", path: grpcBroadcast(), reply: grpcBroadcastAccepted, wantHealthy: true},
-		{name: "BroadcastTx code 19", path: grpcBroadcast(), reply: grpcBroadcastInMempool, wantNodeError: false, wantHealthy: true},
+		{name: "BroadcastTx code 19", path: grpcBroadcast(), reply: grpcBroadcastInMempool, wantNodeError: true},
 		{name: "BroadcastTx code 32", path: grpcBroadcast(), reply: grpcBroadcastSequence, wantNodeError: true},
 		{name: "BroadcastTx in a block, failed", path: grpcBroadcast(), reply: grpcBroadcastRanOut, wantHealthy: true},
 		{name: "broadcasttransaction accepted", path: tronTx, reply: []byte(tronTxAccepted), wantHealthy: true},
@@ -413,7 +413,7 @@ func TestBroadcastRefusal_FanOut(t *testing.T) {
 	}{
 		{name: "broadcast_tx_sync code 32", path: syncPath, first: []byte(tmSyncSequence), later: []byte(tmSyncAccepted), wantReply: []byte(tmSyncAccepted), wantVerdict: "CHAIN_INVALID_SEQUENCE", wantFirstRefusals: 3},
 		{name: "broadcast_tx_commit check_tx code 32", path: commitPath, first: []byte(tmCommitRefused), later: []byte(tmCommitApplied), wantReply: []byte(tmCommitApplied), wantVerdict: "CHAIN_INVALID_SEQUENCE", wantFirstRefusals: 3},
-		{name: "BroadcastTx code 19", path: grpcBroadcast(), first: grpcBroadcastInMempool, later: grpcBroadcastAccepted, wantReply: grpcBroadcastInMempool, wantFirstRefusals: 0},
+		{name: "BroadcastTx code 19", path: grpcBroadcast(), first: grpcBroadcastInMempool, later: grpcBroadcastAccepted, wantReply: grpcBroadcastAccepted, wantVerdict: "CHAIN_TX_ALREADY_KNOWN", wantFirstRefusals: 3},
 		{name: "BroadcastTx code 32", path: grpcBroadcast(), first: grpcBroadcastSequence, later: grpcBroadcastAccepted, wantReply: grpcBroadcastAccepted, wantVerdict: "CHAIN_INVALID_SEQUENCE", wantFirstRefusals: 3},
 		{name: "broadcasttransaction DUP_TRANSACTION_ERROR", path: tronTx, first: []byte(tronTxDuplicate), later: []byte(tronTxAccepted), wantReply: []byte(tronTxAccepted), wantVerdict: "CHAIN_TX_ALREADY_KNOWN", wantFirstRefusals: 3},
 		{name: "broadcasttransaction SIGERROR", path: tronTx, first: []byte(tronTxSigError), later: []byte(tronTxAccepted), wantReply: []byte(tronTxAccepted), wantVerdict: "CHAIN_INVALID_SIGNATURE", wantFirstRefusals: 3},
@@ -428,8 +428,10 @@ func TestBroadcastRefusal_FanOut(t *testing.T) {
 		// Every node refuses: the client gets the first refusal as the node sent it, flagged.
 		{name: "every node refuses broadcast_tx_sync", path: syncPath, first: []byte(tmSyncSequence), later: []byte(tmSyncInMempool), wantReply: []byte(tmSyncSequence), wantNodeErrorFlag: true, wantVerdict: "CHAIN_INVALID_SEQUENCE", wantFirstRefusals: 3},
 		{name: "every node refuses broadcast_tx_commit", path: commitPath, first: []byte(tmCommitRefused), later: []byte(tmCommitRefused), wantReply: []byte(tmCommitRefused), wantNodeErrorFlag: true, wantVerdict: "CHAIN_INVALID_SEQUENCE", wantFirstRefusals: 3},
-		{name: "every node refuses BroadcastTx", path: grpcBroadcast(), first: grpcBroadcastSequence, later: grpcBroadcastInMempool, wantReply: grpcBroadcastInMempool, wantNodeErrorFlag: false, wantVerdict: "CHAIN_INVALID_SEQUENCE", wantFirstRefusals: 3},
-		{name: "every node refuses BroadcastTx, the log naming a url", path: grpcBroadcast(), first: grpcBroadcastNamingAURL, later: grpcBroadcastInMempool, wantReply: grpcBroadcastInMempool, wantNodeErrorFlag: false, wantVerdict: "CHAIN_INVALID_SIGNATURE", wantFirstRefusals: 3},
+		// A refusal beside a code 19 (already in the mempool): the write is accepted, so the client
+		// gets the code-19 copy, as the node's answer.
+		{name: "BroadcastTx refused, then code 19", path: grpcBroadcast(), first: grpcBroadcastSequence, later: grpcBroadcastInMempool, wantReply: grpcBroadcastInMempool, wantNodeErrorFlag: false, wantVerdict: "CHAIN_INVALID_SEQUENCE", wantFirstRefusals: 3},
+		{name: "BroadcastTx refused with the log naming a url, then code 19", path: grpcBroadcast(), first: grpcBroadcastNamingAURL, later: grpcBroadcastInMempool, wantReply: grpcBroadcastInMempool, wantNodeErrorFlag: false, wantVerdict: "CHAIN_INVALID_SIGNATURE", wantFirstRefusals: 3},
 		{name: "every node refuses broadcasttransaction", path: tronTx, first: []byte(tronTxSigError), later: []byte(tronTxDuplicate), wantReply: []byte(tronTxSigError), wantNodeErrorFlag: true, wantVerdict: "CHAIN_INVALID_SIGNATURE", wantFirstRefusals: 3},
 		{name: "every node refuses broadcasthex", path: tronHex, first: []byte(tronHexDuplicate), later: []byte(tronHexSigError), wantReply: []byte(tronHexDuplicate), wantNodeErrorFlag: true, wantVerdict: "CHAIN_TX_ALREADY_KNOWN", wantFirstRefusals: 3},
 		{name: "every node answers P2P broadcast failed", path: tronHex, first: []byte(tronHexP2PFailed), later: []byte(tronHexP2PFailed), wantReply: []byte(tronHexP2PFailed), wantNodeErrorFlag: true, wantVerdict: "CHAIN_TX_ALREADY_KNOWN", wantFirstRefusals: 3},

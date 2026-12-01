@@ -2394,6 +2394,14 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 		}
 		return r, e
 	}()
+	// A gRPC write a copy shows the chain took is answered with that copy (a Cosmos code 19 among
+	// them, which the fan-out read as a refusal), before the headers below describe the reply.
+	grpcWriteAccepted := false
+	if gm := grpcWriteMessage(protocolMessage); gm != nil {
+		if acceptedCopy := grpcAcceptedCopy(gm, relayProcessor, returnedResult); acceptedCopy != nil {
+			returnedResult, err, grpcWriteAccepted = acceptedCopy, nil, true
+		}
+	}
 	if err != nil {
 		if refusal := conversionRefusal(relayProcessor); refusal != nil {
 			err = refusal
@@ -2464,7 +2472,7 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 			stampWriteOutcome(reply, verdict.outcome, txHash)
 			return reply, writeOutcomeReplyError(verdict, err)
 		}
-	} else if unclear := unknownWrite(); unclear != nil {
+	} else if unclear := unknownWrite(); unclear != nil && !grpcWriteAccepted {
 		if analytics != nil {
 			analytics.Success = false
 		}

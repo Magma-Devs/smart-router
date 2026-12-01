@@ -54,10 +54,10 @@ func (jm GrpcMessage) CheckResponseError(data []byte, httpStatusCode int) (hasEr
 	}
 	switch strings.TrimPrefix(jm.Path, "/") {
 	case CosmosGRPCBroadcastMethod:
-		if tx, ok := ReadCosmosBroadcastTx(data); !ok {
+		// Code 19 (already in the mempool) stays a refusal here, so the broadcast waits for a
+		// sibling that takes the transaction (#769); the router reads it as accepted afterwards.
+		if _, ok := ReadCosmosBroadcastTx(data); !ok {
 			return true, "write reply does not decode as BroadcastTxResponse"
-		} else if tx.Code == 19 && tx.Codespace == "sdk" {
-			return false, ""
 		}
 	case "sui.rpc.v2.TransactionExecutionService/ExecuteTransaction":
 		if jm.IsChainListWrite() && !ProtoWireFields(data, func(protowire.Number, protowire.Type, uint64, []byte) {}) {
