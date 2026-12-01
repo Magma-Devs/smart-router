@@ -6977,6 +6977,13 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 		return relayLatency, httpStatusRelayError(statusCode, result.Reply)
 	}
 
+	// A JSON-RPC null for a block named by its number may be this provider not holding a block the
+	// chain has (MAG-5933): filed before the health arms below read the reply, so the endpoint is
+	// scored as data scope and one more provider is asked.
+	if !routerHealthCheck && nullForNamedBlock(rpcss.listenEndpoint.ApiInterface, chainMessage, result) {
+		markNullBlockNotFound(result)
+	}
+
 	// A node error delivered inside a 2xx body reaches here with err == nil and a 200 status, so it
 	// used to touch the endpoint counter in NEITHER direction: no MarkUnhealthy (the err arm above
 	// never ran) and no ResetHealth (the reset gate returned false). The counter FROZE.
