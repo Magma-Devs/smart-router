@@ -26,6 +26,7 @@ func TestWriteNotRunVerdictsAreRefusals(t *testing.T) {
 	for _, mayHaveRun := range []*RouterError{
 		RouterErrorUnknown, RouterErrorChainTxAlreadyKnown, RouterErrorChainNonceTooLow, RouterErrorChainInvalidSequence,
 		RouterErrorNodeAborted, RouterErrorNodeResourceNotFound, RouterErrorNodeResourceUnavailable, RouterErrorChainTxNotFound,
+		RouterErrorChainStarknetDuplicateTx, RouterErrorChainBitcoinAlreadyInChain,
 	} {
 		require.False(t, mayHaveRun.WriteNotRun, "%s may be this very write, landed or still landing", mayHaveRun.Name)
 	}

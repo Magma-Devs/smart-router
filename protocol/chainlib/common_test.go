@@ -1671,7 +1671,9 @@ func TestConvertToJsonRpcError_ABatchGetsTheErrorOncePerRequest(t *testing.T) {
 		require.Equal(t, "No pairings available.", r.Error.Message)
 	}
 	require.Nil(t, convertToJsonRpcError(rawErrMsg, []byte(`[{"jsonrpc":"2.0","method":"eth_chainId"}]`)), "a batch of notifications gets no body")
-	for _, body := range []string{`[]`, `[{"jsonrpc"`} {
+	// No batch of requests: an empty array, one that does not parse, and one with a member that is not
+	// an object, which a request in it does not make a batch either.
+	for _, body := range []string{`[]`, `[{"jsonrpc"`, `[1,2,3]`, `["a"]`, `[{"jsonrpc":"2.0","id":5,"method":"x"},7]`} {
 		var single struct {
 			ID json.RawMessage `json:"id"`
 		}
@@ -1698,4 +1700,9 @@ func TestPerRequestReply_TendermintError(t *testing.T) {
 	require.NotEmpty(t, replies[1].Error)
 	_, ok = perRequestReply([]byte(`{"jsonrpc":"2.0","id":1,"method":"status","params":{}}`), replyTo)
 	require.False(t, ok, "a single request gets the single reply")
+	for _, body := range []string{`[]`, `[1,2,3]`, `["a"]`, `[{"jsonrpc":"2.0","id":5,"method":"x"},7]`} {
+		_, ok = perRequestReply([]byte(body), replyTo)
+		require.False(t, ok, "%s is no batch of requests: the single reply", body)
+		require.NotEmpty(t, replyTo([]byte(body)), "%s gets a body", body)
+	}
 }

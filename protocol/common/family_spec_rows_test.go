@@ -98,7 +98,8 @@ var interfaceTablesNotYetInSpecs = map[ChainFamily]map[TransportType]string{
 }
 
 // declaredDifferences are the differences PRD §8.2 lets stand once declared, keyed by the start of
-// the difference's line, with the reason (Appendix B's row) as the value. Appendix B's differences
+// the difference's line, with the reason as the value: Appendix B's row, or the ticket that closes
+// the difference. Appendix B's differences
 // are closed at Step 1 (STRKS imports STRK; NAMTSE, THORCHAIN and the four jsonrpc Cosmos chains
 // carry their own rows; CANTO stops inheriting), except its five disabled Cosmos roots, which no
 // router serves and the check leaves out. A declaration that no longer matches a difference fails,

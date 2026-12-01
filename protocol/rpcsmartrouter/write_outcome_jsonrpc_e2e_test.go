@@ -613,6 +613,7 @@ func TestJSONRPCWrite_ANodesJSONRPCReplyIsForwardedAsToday(t *testing.T) {
 	const insufficientFunds = `{"jsonrpc":"2.0","id":77,"error":{"code":-32000,"message":"insufficient funds for gas * price + value"}}`
 	const methodNotFound = `{"jsonrpc":"2.0","id":77,"error":{"code":-32601,"message":"Method not found"}}`
 	const solanaPreflight = `{"jsonrpc":"2.0","id":77,"error":{"code":-32002,"message":"Transaction simulation failed: Blockhash not found"}}`
+	const invalidParams = `{"jsonrpc":"2.0","id":77,"error":{"code":-32602,"message":"invalid argument 0: hex string has odd length"}}`
 	everyCopy := func(status int, body string) func(t *testing.T) []string {
 		return func(t *testing.T) []string {
 			return []string{answeringUpstream(t, status, body, "application/json"), answeringUpstream(t, status, body, "application/json")}
@@ -635,6 +636,8 @@ func TestJSONRPCWrite_ANodesJSONRPCReplyIsForwardedAsToday(t *testing.T) {
 		{"-32601 under a 404 on every copy", evmWrite, everyCopy(404, methodNotFound), http.StatusNotFound, methodNotFound},
 		{"-32601 under a 405 on every copy", evmWrite, everyCopy(405, methodNotFound), http.StatusMethodNotAllowed, methodNotFound},
 		{"Solana's -32002 under a 500 on every copy", solanaWrite, everyCopy(500, solanaPreflight), http.StatusInternalServerError, solanaPreflight},
+		// Under a 502 too: the verdict states it, and REST's unclear reply never stands in for it.
+		{"the caller's invalid params under a 502 on every copy", evmWrite, everyCopy(502, invalidParams), http.StatusBadGateway, invalidParams},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			read := startFailedReplyRouter(t, c.iface, c.upstreams(t)...)()

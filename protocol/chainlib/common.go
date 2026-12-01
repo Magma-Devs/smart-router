@@ -1,7 +1,6 @@
 package chainlib
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -468,26 +467,17 @@ func graphQLErrorDocument(message string, extensions map[string]string) []byte {
 
 // perRequestReply is the listener's own reply to a JSON-RPC or Tendermint RPC batch (JSON-RPC 2.0
 // section 6): replyTo's reply to each request of the batch that has an id, in the batch's order. A
-// notification gets none, and a batch of notifications gets no body: nil. ok is false for a body that
-// is not a batch with at least one request, which gets one reply: a single request, an empty batch,
-// or one that does not parse.
+// notification gets none, and a batch of notifications gets no body: nil. ok is false for a body
+// that is no batch of requests (batchMembers), which gets one reply.
 func perRequestReply(requestBody []byte, replyTo func(request []byte) []byte) (reply []byte, ok bool) {
-	trimmed := bytes.TrimSpace(requestBody)
-	if len(trimmed) == 0 || trimmed[0] != '[' {
+	members, isBatch := batchMembers(requestBody)
+	if !isBatch {
 		return nil, false
 	}
-	var requests []json.RawMessage
-	if json.Unmarshal(trimmed, &requests) != nil || len(requests) == 0 {
-		return nil, false
-	}
-	replies := make([]json.RawMessage, 0, len(requests))
-	for _, request := range requests {
-		var fields map[string]json.RawMessage
-		if json.Unmarshal(request, &fields) != nil {
-			continue
-		}
-		if _, hasID := fields["id"]; hasID {
-			replies = append(replies, replyTo(request))
+	replies := make([]json.RawMessage, 0, len(members))
+	for _, member := range members {
+		if _, hasID := requestID(member); hasID {
+			replies = append(replies, replyTo(member))
 		}
 	}
 	if len(replies) == 0 {

@@ -2208,10 +2208,15 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 
 	// Both failure returns below ask the same question, and the answer cannot differ between them.
 	// Memoised so the results snapshot and its two locks are taken once.
-	// nil when the write's outcome is known, otherwise the error naming why it is not.
+	// nil when the write's outcome is known, otherwise the error naming why it is not. REST's and
+	// GraphQL's: a JSON-RPC or Tendermint RPC write states its verdict itself (verdictOfWrite), and a
+	// reply that verdict leaves to the node goes back as it came, never as the unclear reply.
 	var unknownWriteOnce sync.Once
 	var unknownWriteAnswer *unclearWriteError
 	unknownWrite := func() *unclearWriteError {
+		if statesWriteOutcome(protocolMessage) {
+			return nil
+		}
 		unknownWriteOnce.Do(func() {
 			unknownWriteAnswer = unclearWriteOutcomeFor(protocolMessage, relayProcessor)
 		})

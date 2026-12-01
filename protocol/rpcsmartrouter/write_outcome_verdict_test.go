@@ -83,6 +83,12 @@ func TestProtocolErrorEvidence(t *testing.T) {
 // reply under such a status is a copy that may have run: a gateway's own JSON-RPC error, a throttle in
 // the body, a data scope answer (-32001, -32002, bitcoind's -5), CometBFT's commit timeout, the
 // transaction already known or processed, a nonce already used, and what the registry cannot read.
+//
+// The rows read with slot=false pin readJSONRPCAnswer alone: in production the results manager flags
+// every write copy whose reply carries a slot signature (common.IsSlotAlreadyUsed), and "nonce too
+// low" is one on every family, so such a reply is read as slotUsedUnderStatus. bitcoind's -26
+// "txn-mempool-conflict" is one too: CHAIN_BITCOIN_VERIFY_REJECTED's WriteNotRun decides only for
+// -26's other texts.
 func TestReadJSONRPCAnswer(t *testing.T) {
 	const (
 		ethNonce        = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"nonce too low"}}`
@@ -125,9 +131,9 @@ func TestReadJSONRPCAnswer(t *testing.T) {
 		{"bitcoind's -5 transaction not found under a 500: data scope", bitcoin, http.StatusInternalServerError, bitcoinNoTx, false, not},
 		{"Solana's -32002, its failed preflight, under a 500", solana, http.StatusInternalServerError, solanaPreflight, false, verdict},
 		{"Solana's -32002 for a transaction already processed, under a 500", solana, http.StatusInternalServerError, solanaProcessed, false, not},
-		{"a nonce too low under a 503, not flagged: the slot may be this very write's", evm, http.StatusServiceUnavailable, ethNonce, false, not},
+		{"a nonce too low under a 503, read with slot=false", evm, http.StatusServiceUnavailable, ethNonce, false, not},
 		{"a node's insufficient funds under a 503", evm, http.StatusServiceUnavailable, ethFunds, false, verdict},
-		{"a nonce too low under a 400, not flagged", evm, http.StatusBadRequest, ethNonce, false, not},
+		{"a nonce too low under a 400, read with slot=false", evm, http.StatusBadRequest, ethNonce, false, not},
 		{"the caller's invalid params under a 400", evm, http.StatusBadRequest, invalidParams, false, verdict},
 		{"a nonce too low under a 503, flagged slot-already-used", evm, http.StatusServiceUnavailable, ethNonce, true, slotUsed},
 		{"rippled's tefPAST_SEQ under a 503, flagged slot-already-used", xrp, http.StatusServiceUnavailable, xrpPastSeq, true, slotUsed},

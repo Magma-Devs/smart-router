@@ -103,30 +103,57 @@ func ConvertToJsonRpcRouterBatchReply(requestBody []byte, replyFor func(request 
 // gives: one object under the request's id (routerReplyID), or, for a batch, a batch reply (section
 // 6): an array with one object for each request in the batch that has an id, under that id, in the
 // batch's order. A notification, a request with no id, gets none (section 4.1), and a batch of
-// notifications gets no reply at all: nil. A batch that does not parse gets one object with id null.
+// notifications gets no reply at all: nil. A body that is no batch of requests (batchMembers) but
+// opens an array gets one object with id null.
 func jsonRPCReplyTo(requestBody []byte, errorFor func(request []byte) any, fallback string) []byte {
 	trimmed := bytes.TrimSpace(requestBody)
-	if len(trimmed) == 0 || trimmed[0] != '[' {
+	members, isBatch := batchMembers(trimmed)
+	if !isBatch {
+		if len(trimmed) > 0 && trimmed[0] == '[' {
+			return marshalOr(fiber.Map{"jsonrpc": "2.0", "id": json.RawMessage("null"), "error": errorFor(nil)}, fallback)
+		}
 		return marshalOr(fiber.Map{"jsonrpc": "2.0", "id": routerReplyID(requestBody), "error": errorFor(trimmed)}, fallback)
 	}
-	var requests []json.RawMessage
-	if json.Unmarshal(trimmed, &requests) != nil {
-		return marshalOr(fiber.Map{"jsonrpc": "2.0", "id": json.RawMessage("null"), "error": errorFor(nil)}, fallback)
-	}
-	replies := make([]fiber.Map, 0, len(requests))
-	for _, request := range requests {
-		var fields map[string]json.RawMessage
-		if json.Unmarshal(request, &fields) != nil {
-			continue
-		}
-		if id, hasID := fields["id"]; hasID {
-			replies = append(replies, fiber.Map{"jsonrpc": "2.0", "id": id, "error": errorFor(request)})
+	replies := make([]fiber.Map, 0, len(members))
+	for _, member := range members {
+		if id, hasID := requestID(member); hasID {
+			replies = append(replies, fiber.Map{"jsonrpc": "2.0", "id": id, "error": errorFor(member)})
 		}
 	}
 	if len(replies) == 0 {
 		return nil
 	}
 	return marshalOr(replies, fallback)
+}
+
+// batchMembers is a JSON-RPC 2.0 batch's requests (section 6): the members of an array of one or
+// more JSON objects. ok is false for any other body, which gets one reply, not a batch reply: a
+// single request, an empty array, one that does not parse, and one with a member that is not an
+// object.
+func batchMembers(requestBody []byte) (members []json.RawMessage, ok bool) {
+	trimmed := bytes.TrimSpace(requestBody)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return nil, false
+	}
+	if json.Unmarshal(trimmed, &members) != nil || len(members) == 0 {
+		return nil, false
+	}
+	for _, member := range members {
+		if opening := bytes.TrimSpace(member); len(opening) == 0 || opening[0] != '{' {
+			return nil, false
+		}
+	}
+	return members, true
+}
+
+// requestID is a batch member's id, and whether it has one: a request, not a notification.
+func requestID(member []byte) (json.RawMessage, bool) {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(member, &fields) != nil {
+		return nil, false
+	}
+	id, hasID := fields["id"]
+	return id, hasID
 }
 
 // routerReplyID is the id of the router's own reply to a single request: -1 when there is no body (a
