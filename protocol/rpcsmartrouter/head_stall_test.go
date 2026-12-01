@@ -712,3 +712,35 @@ func TestHeadStall_Idle_NeverEmptyWaitsForTheWake(t *testing.T) {
 	require.Equal(t, headStallResult{released: 1}, h.step(t, stallNow.Add(10*time.Second), a, c))
 	require.True(t, a.Endpoint.IsUsable())
 }
+
+// A url verification holds out of rotation is no evidence the chain moved (MAG-5134), as its block
+// is no vote on the chain tip: on a quiet chain, a held url answering a higher block takes no
+// admitted url out. An admitted url ahead does, and so does a url one entry of which is admitted.
+func TestHeadStall_AHeldURLsBlockIsNoEvidenceTheChainMoved(t *testing.T) {
+	run := func(ahead ...*routersession.EndpointWithDirectConnection) (aOut, bOut bool) {
+		h := newStallHarness()
+		a := ep("grpc://a:9090", "provider-a", true)
+		b := ep("grpc://b:9090", "provider-b", true)
+		h.obs["grpc://a:9090"] = stuckAt(1000, stallN)
+		h.obs["grpc://b:9090"] = stuckAt(1000, stallN)
+		for _, e := range ahead {
+			h.obs[e.Endpoint.NetworkAddress] = stuckAt(5000, 0)
+		}
+		h.step(t, stallNow, append([]*routersession.EndpointWithDirectConnection{a, b}, ahead...)...)
+		return stalled(t, a), stalled(t, b)
+	}
+	held := func(url string) *routersession.EndpointWithDirectConnection {
+		e := ep(url, "provider-c", true)
+		e.Endpoint.AddStateReason(routersession.EndpointDisableVerificationInconclusive, stallNow, 0)
+		return e
+	}
+
+	aOut, bOut := run(held("grpc://c:9090"))
+	require.False(t, aOut || bOut, "a held url ahead takes no admitted url out")
+
+	aOut, bOut = run(ep("grpc://c:9090", "provider-c", true))
+	require.True(t, aOut && bOut, "control: an admitted url ahead does")
+
+	aOut, bOut = run(held("grpc://c:9090"), ep("grpc://c:9090", "provider-c", true))
+	require.True(t, aOut && bOut, "a url with an admitted entry is admitted")
+}

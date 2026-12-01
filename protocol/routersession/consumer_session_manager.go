@@ -848,23 +848,35 @@ func (csm *ConsumerSessionManager) PairingGeneration() uint64 {
 func (csm *ConsumerSessionManager) URLsWithStateReason(reason EndpointDisableReason) (urls map[string]struct{}, generation uint64) {
 	csm.lock.RLock()
 	defer csm.lock.RUnlock()
-	urls = map[string]struct{}{}
-	free := map[string]struct{}{}
+	var endpoints []*Endpoint
 	for _, providers := range []map[string]*ConsumerSessionsWithProvider{csm.pairing, csm.backupProviders} {
 		for _, cswp := range providers {
-			for _, endpoint := range cswp.Endpoints {
-				if _, carries := endpoint.StateReason(reason); carries {
-					urls[endpoint.NetworkAddress] = struct{}{}
-				} else {
-					free[endpoint.NetworkAddress] = struct{}{}
-				}
-			}
+			endpoints = append(endpoints, cswp.Endpoints...)
+		}
+	}
+	return URLsHeldAtEveryEndpoint(endpoints, reason), csm.pairingGeneration
+}
+
+// URLsHeldAtEveryEndpoint returns the urls of endpoints whose every endpoint in the list carries
+// reason. A url with an endpoint free of it is left out: that endpoint is the same node
+// (URLsWithStateReason reads the pairing so).
+func URLsHeldAtEveryEndpoint(endpoints []*Endpoint, reason EndpointDisableReason) map[string]struct{} {
+	urls := map[string]struct{}{}
+	free := map[string]struct{}{}
+	for _, endpoint := range endpoints {
+		if endpoint == nil {
+			continue
+		}
+		if _, carries := endpoint.StateReason(reason); carries {
+			urls[endpoint.NetworkAddress] = struct{}{}
+		} else {
+			free[endpoint.NetworkAddress] = struct{}{}
 		}
 	}
 	for url := range free {
 		delete(urls, url)
 	}
-	return urls, csm.pairingGeneration
+	return urls
 }
 
 // URLLendRank ranks url the way relay selection ranks a url on its last chance (lendRankLocked):
