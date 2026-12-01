@@ -598,6 +598,34 @@ func TestTendermintWrite_ABatchHoldingAWriteGetsABatchReply(t *testing.T) {
 	require.Equal(t, writeOutcomeUnknown, replies[1].Error.Data["write_outcome"])
 }
 
+// The Tendermint RPC listener's own error answers a batch once for each request that has an id, as
+// the JSON-RPC listener's does: here router-select-provider names no provider of this router, so the
+// listener answers before any provider is asked. The notification gets no reply.
+func TestTendermintListenerError_ABatchGetsItOncePerRequest(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	batch := writeIface("tendermintrpc batch", "COSMOSHUB", spectypes.APIInterfaceTendermintRPC, http.MethodPost, "/",
+		`[{"jsonrpc":"2.0","id":1,"method":"status","params":{}},{"jsonrpc":"2.0","method":"health","params":{}},{"jsonrpc":"2.0","id":"x","method":"health","params":{}}]`)
+	batch.headers = map[string]string{common.SELECT_PROVIDER_HEADER_NAME: "no-such-provider"}
+	read := startFailedReplyRouter(t, batch, answeringUpstream(t, http.StatusOK, `{"jsonrpc":"2.0","id":1,"result":{}}`, "application/json"))()
+	var replies []struct {
+		ID    json.RawMessage `json:"id"`
+		Error *struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(read.body), &replies), "a batch reply is an array: %s", read.body)
+	require.Len(t, replies, 2, "the notification gets no reply: %s", read.body)
+	require.JSONEq(t, `1`, string(replies[0].ID))
+	require.JSONEq(t, `"x"`, string(replies[1].ID))
+	for _, reply := range replies {
+		require.NotNil(t, reply.Error, read.body)
+		require.NotEmpty(t, reply.Error.Message, read.body)
+	}
+}
+
 // What the ticket leaves as it is (MAG-5232 tests 10 and 11). A node's 2xx JSON-RPC reply is
 // forwarded as today with no Router-Write-Outcome until the chain's write rows ship, and beside a 503
 // main's handling stays: the client gets "nonce too low" as the node sent it. A plain success is the
