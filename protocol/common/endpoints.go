@@ -51,14 +51,14 @@ const (
 	// No reply carries the value: a router source that declares it is a build that answers a batch so,
 	// which a test suite reading this file can tell apart from one that does not.
 	WRITE_REPLY_PER_REQUEST = "per-request"
-	// WRITE_ANSWER_ONLY_NOT_RUN names the rule that reads a JSON-RPC or Tendermint RPC write copy's
-	// reply under a status other than a 2xx, 401, 402, 403 and 429 (MAG-5232): it is the node's
-	// answer, which goes back as it came, only when the registry marks its verdict as a write the node
-	// did not run (RouterError.WriteNotRun), and a copy that may have run makes the outcome unknown
+	// WRITE_ANSWER_FORWARDED_ALLOWLIST names the rule that reads a JSON-RPC or Tendermint RPC write
+	// copy's reply under a status other than a 2xx, 401, 402, 403 and 429 (MAG-5232): it is the node's
+	// answer, which goes back as it came, only when the registry flags its verdict
+	// (RouterError.WriteAnswerForwarded), and a copy that may have run makes the outcome unknown
 	// before a reply that says the slot is used is read. No reply carries the value: a router source
 	// that declares it is a build that reads a write's replies so, which a test suite reading this
 	// file can tell apart from one that does not.
-	WRITE_ANSWER_ONLY_NOT_RUN        = "not-run"
+	WRITE_ANSWER_FORWARDED_ALLOWLIST = "allowlist"
 	IDENTIFIED_NODE_ERROR_HEADER     = "router-identified-node-error"
 	HEDGE_TRIGGERED_HEADER           = "router-hedge-triggered"
 	SMART_ROUTER_VERSION_HEADER_NAME = "Router-Version"

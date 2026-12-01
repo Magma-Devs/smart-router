@@ -49,19 +49,18 @@ import (
 //     beside a copy that may have run too (unclearWriteOutcomeFor; MAG-5232 test 10);
 //   - flagged as saying the transaction's slot is used (MAG-5593) under any other status but 401,
 //     402, 403 and 429: main's handling, only when no copy may have run;
-//   - under any other status but those four, when its verdict is one the registry marks as a write
-//     the node did not run (RouterError.WriteNotRun, writeNotRunBy): the caller's mistake, the node's
-//     word that it does not serve the method (-32601, -32004), or the chain's refusal before the
-//     network ("insufficient funds", Solana's failed preflight, bitcoind's -26 under its 500). Only
-//     when no copy may have run.
+//   - under any other status but those four, when the registry flags its verdict as the node's
+//     answer (RouterError.WriteAnswerForwarded, forwardsWriteAnswer): the caller's mistake, the
+//     node's word on a method (-32601, -32004), or the chain's own verdict ("insufficient funds", a
+//     nonce too low, bitcoind's errors under its 500, a transaction or block the node does not
+//     hold). Only when no copy may have run.
 //
 // A copy that may have run makes the outcome unknown first, whatever the others answered under a
 // status. Anything else under such a status is not the node's answer, and that copy may have run: a
 // gateway's own JSON-RPC error ("Internal error", "upstream request timeout"), a throttle in the body
-// (read as a 429 is), what the registry cannot read, a data scope verdict (EIP-1474's generic -32001
-// and -32002, a transaction or block not found), CometBFT's "timed out waiting for tx to be included
-// in a block", the transaction already known or processed, a nonce or sequence already used, and any
-// verdict the registry has not marked, a row added later included.
+// (read as a 429 is), what the registry cannot read, EIP-1474's generic -32001 and -32002, CometBFT's
+// "timed out waiting for tx to be included in a block", the transaction already known or processed,
+// and any verdict the registry has not flagged, a row added later included.
 
 // The Router-Write-Outcome values (Part I R-L point 4: accepted > unknown > rejected > not_sent).
 const (
@@ -123,8 +122,8 @@ const (
 	// slotUsedUnderStatus: the node's answer under a non-2xx status, flagged as saying the slot is
 	// used. The write keeps main's handling when no copy may have run.
 	slotUsedUnderStatus
-	// nodesVerdictUnderStatus: the node's own answer under a non-2xx status, one that shows it did not
-	// run the write (writeNotRunBy). It is forwarded as it came when no copy may have run.
+	// nodesVerdictUnderStatus: the node's own answer under a non-2xx status, one the registry flags
+	// (forwardsWriteAnswer). It is forwarded as it came when no copy may have run.
 	nodesVerdictUnderStatus
 )
 
@@ -233,8 +232,8 @@ func protocolErrorAnswer(protocolError relaycore.RelayError, scope common.ChainS
 //     rippled's tefPAST_SEQ, a nonce too low), under any other status but 401, 402, 403 and 429: the
 //     node's word on this very transaction, whatever the registry reads of the status (MAG-5593),
 //     which keeps main's handling when no copy may have run (slotUsedUnderStatus);
-//   - one under any other status but those four is the node's verdict when it shows the node did not
-//     run the write (writeNotRunBy): bitcoind answers every error to a legacy JSON-RPC request under
+//   - one under any other status but those four is the node's verdict when the registry flags it
+//     (forwardsWriteAnswer): bitcoind answers every error to a legacy JSON-RPC request under
 //     HTTP 500, a gateway can pass a node's "insufficient funds" on under a 5xx, and a node answers a
 //     method it does not serve with -32601 under a 404 or a 405;
 //   - anything else is not the node's answer, and that copy may have run.
@@ -251,23 +250,25 @@ func readJSONRPCAnswer(status int, body []byte, scope common.ChainScope, slotAlr
 		return slotUsedUnderStatus
 	}
 	verdict, _ := classifyDirectRPCErrorIn(&routersession.HTTPStatusError{StatusCode: status, Body: body}, scope, common.TransportJsonRPC)
-	if writeNotRunBy(verdict) {
+	if forwardsWriteAnswer(verdict) {
 		return nodesVerdictUnderStatus
 	}
 	return notTheNodesAnswer
 }
 
-// writeNotRunBy reports whether verdict, the registry's reading of a write copy's JSON-RPC reply under
-// a status other than a 2xx, 401, 402, 403 and 429, shows the node did not run the write: only a
-// verdict the registry marks so (RouterError.WriteNotRun). Every other verdict, or none, leaves the
-// copy one that may have run, a verdict the registry adds later included until it is marked.
+// forwardsWriteAnswer reports whether verdict, the registry's reading of a write copy's JSON-RPC
+// reply under a status other than a 2xx, 401, 402, 403 and 429, is the node's answer that goes back
+// as it came: only a verdict the registry flags (RouterError.WriteAnswerForwarded). Every other
+// verdict, or none, leaves the copy one that may have run, a verdict the registry adds later
+// included until it is flagged.
 //
 // The session's score reads the same body by its own rule (answerInsideStatusError), which takes
-// more of it as the node's answer: a throttle, a data scope answer such as EIP-1474's -32001 and
-// -32002 (geth answers a request of its own that timed out with -32002), and a verdict on a
-// transaction already known. A write reads each of them as a copy that may have run.
-func writeNotRunBy(verdict *common.RouterError) bool {
-	return verdict != nil && verdict.WriteNotRun
+// more of it as the node's answer: a throttle, a verdict that may have reached the node (CometBFT's
+// commit timeout), EIP-1474's generic -32001 and -32002 (geth answers a request of its own that
+// timed out with -32002), the catch-all for what no row recognizes, and a transaction already known.
+// A write reads each of them as a copy that may have run.
+func forwardsWriteAnswer(verdict *common.RouterError) bool {
+	return verdict != nil && verdict.WriteAnswerForwarded
 }
 
 // nodeErrorEvidence reads a node error that is not the node's JSON-RPC answer (nodeErrorAnswer).
