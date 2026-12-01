@@ -172,7 +172,7 @@ For `node_error`, the code of the node error the client got. For `write_unknown`
 `PROTOCOL_CONTEXT_DEADLINE` when the budget ran out; the code of the first transport error that may
 have reached the node after the request went out; the code of the first attempt whose
 `write_outcome` is `may_have_run`, a node error or an upstream's error status with a body (a node's reply settles its upstream, as in
-`writeOutcomeIsUnknown`, unless its chain's write rows read it so: Sui's GraphQL `executeTransaction`,
+`unclearWriteOutcomeFor`, unless its chain's write rows read it so: Sui's GraphQL `executeTransaction`,
 MAG-4909); the connection-level code of the relay's error.
 
 For `no_answer`, `rejected_before_dispatch` and `router_error`, the first rule that applies:

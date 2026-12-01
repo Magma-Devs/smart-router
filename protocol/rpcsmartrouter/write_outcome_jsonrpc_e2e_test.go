@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
+	"github.com/magma-Devs/smart-router/protocol/chainlibtest"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
@@ -43,7 +44,7 @@ func writeIface(name, chainID, apiInterface, method, path, body string) failedRe
 		name: name, chainID: chainID, apiInterface: apiInterface, method: method, path: path, body: body, jsonRpcShape: true,
 		parser: func(t *testing.T) chainlib.ChainParser {
 			t.Helper()
-			parser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(context.Background(), chainID, apiInterface,
+			parser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(context.Background(), chainID, apiInterface,
 				http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }), nil, "../../", nil)
 			require.NoError(t, err)
 			if closeServer != nil {
