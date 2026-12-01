@@ -838,22 +838,31 @@ func (csm *ConsumerSessionManager) PairingGeneration() uint64 {
 	return csm.installedGeneration.Load()
 }
 
-// URLsWithStateReason returns the urls of the endpoints the manager holds, in either tier, that carry
-// reason, and the pairing generation they were read at. A reason set when an endpoint is built, as
-// verification-inconclusive is (MAG-5134), changes only when UpdateAllProviders installs a rebuilt
-// endpoint, so a caller may keep the set while PairingGeneration still returns that generation.
+// URLsWithStateReason returns the urls whose every endpoint the manager holds, in either tier,
+// carries reason, and the pairing generation they were read at. One url can back several endpoints
+// (the chart lists an archive node url twice, once with the add-on, and verification decides each
+// entry on its own checks): a url with an endpoint free of reason is left out, since that endpoint is
+// the same node. A reason set when an endpoint is built, as verification-inconclusive is (MAG-5134),
+// changes only when UpdateAllProviders installs a rebuilt endpoint, so a caller may keep the set
+// while PairingGeneration still returns that generation.
 func (csm *ConsumerSessionManager) URLsWithStateReason(reason EndpointDisableReason) (urls map[string]struct{}, generation uint64) {
 	csm.lock.RLock()
 	defer csm.lock.RUnlock()
 	urls = map[string]struct{}{}
+	free := map[string]struct{}{}
 	for _, providers := range []map[string]*ConsumerSessionsWithProvider{csm.pairing, csm.backupProviders} {
 		for _, cswp := range providers {
 			for _, endpoint := range cswp.Endpoints {
 				if _, carries := endpoint.StateReason(reason); carries {
 					urls[endpoint.NetworkAddress] = struct{}{}
+				} else {
+					free[endpoint.NetworkAddress] = struct{}{}
 				}
 			}
 		}
+	}
+	for url := range free {
+		delete(urls, url)
 	}
 	return urls, csm.pairingGeneration
 }

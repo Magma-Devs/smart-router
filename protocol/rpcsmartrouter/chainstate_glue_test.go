@@ -889,3 +889,52 @@ func TestTipVotes_AHeldURLDoesNotVote(t *testing.T) {
 	tip, _ = cs.GetLatestBlock()
 	require.Equal(t, head+1, tip, "admitted and rebuilt, it votes again")
 }
+
+// One node url can back two endpoints: the chart lists an archive url twice, once with the add-on,
+// and verification decides each entry on its own checks. When only the archive entry's check could
+// not run, the plain entry's checks ran and passed on the same node, so the url still votes on the
+// chain tip (MAG-5134). A single-node router whose url did not vote had no chain tip at all. It
+// stops voting only when every endpoint of the url is held.
+func TestTipVotes_AURLWithAnEntryWhoseChecksRanVotes(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	const url = "grpc://node.example:9090"
+	rpcEndpoint := &routersession.RPCEndpoint{ChainID: "GRPCHELD", ApiInterface: "grpc"}
+	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "GRPCHELD")
+	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	install := func(epoch uint64, plainHeld bool) {
+		held := func(endpoint *routersession.Endpoint) *routersession.Endpoint {
+			require.True(t, endpoint.AddStateReason(routersession.EndpointDisableVerificationInconclusive, time.Now(), 0))
+			return endpoint
+		}
+		plain := &routersession.Endpoint{NetworkAddress: url, Enabled: true}
+		if plainHeld {
+			plain = held(plain)
+		}
+		archive := held(&routersession.Endpoint{NetworkAddress: url, Enabled: true})
+		providers := map[uint64]*routersession.ConsumerSessionsWithProvider{
+			0: routersession.NewConsumerSessionWithProvider("only", []*routersession.Endpoint{plain, archive}, 100000, epoch, 1),
+		}
+		require.NoError(t, csm.UpdateAllProviders(epoch, providers, nil))
+	}
+	install(1, false)
+
+	clk := &manualClock{t: time.Unix(1_758_784_000, 0)}
+	cs := chainstate.NewWithClock("GRPCHELD", chainstate.Config{
+		BucketWidth: 5, OutlierThreshold: 512, StalenessWindow: 10 * time.Second, TTL: 10 * time.Second,
+	}, clk.now)
+	rpcss := &RPCSmartRouterServer{chainState: cs, sessionManager: csm, listenEndpoint: rpcEndpoint}
+
+	const head = int64(1_000)
+	rpcss.onTipObservation(url, head, false)
+	tip, _ := cs.GetLatestBlock()
+	require.Equal(t, head, tip, "the plain entry's checks ran, so the url votes")
+	require.Len(t, consensusObservations(map[string]endpointstate.EndpointObservation{url: {LatestBlock: head}}, rpcss.excludedFromConsensus), 1,
+		"and casts its consensus vote")
+
+	install(2, true)
+	rpcss.onTipObservation(url, head+500, false)
+	tip, _ = cs.GetLatestBlock()
+	require.Equal(t, head, tip, "with every entry held, the url votes nothing")
+}

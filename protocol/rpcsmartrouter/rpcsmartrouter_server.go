@@ -4589,8 +4589,9 @@ type unverifiedVoters struct {
 // unverifiedVoter reports whether url is held out of rotation because verification could not run a
 // check on it (unverifiedURL, MAG-5134). Its blocks do not vote on the chain tip: nothing proves the
 // node serves this chain, and a node of another one, at a higher height, would move the tip every
-// route reads. The set is read once per pairing generation, since only an install of rebuilt
-// endpoints changes it (routersession.ConsumerSessionManager.URLsWithStateReason).
+// route reads. A url with another endpoint whose checks ran is that same node, proven, and votes.
+// The set is read once per pairing generation, since only an install of rebuilt endpoints changes it
+// (routersession.ConsumerSessionManager.URLsWithStateReason).
 func (rpcss *RPCSmartRouterServer) unverifiedVoter(url string) bool {
 	if rpcss.sessionManager == nil {
 		return false
