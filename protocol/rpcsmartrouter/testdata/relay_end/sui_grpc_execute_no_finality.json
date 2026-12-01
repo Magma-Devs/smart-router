@@ -18,7 +18,7 @@
   ],
   "chain": "SUI",
   "error": "OUTCOME_UNKNOWN: Status unknown - this transaction may have been broadcast. Look up gHrD7i4MD93GsSzM3ZYibg2CQpBCmZFnxGdANrXFYMP before signing anything new.",
-  "error_code": "",
+  "error_code": "NODE_SERVICE_UNAVAILABLE",
   "event": "relay_end",
   "has_reply": false,
   "is_batch": false,
