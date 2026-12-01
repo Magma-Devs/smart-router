@@ -501,11 +501,11 @@ func (apil *GrpcChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 		unMarshalingError := json.Unmarshal(relayReply.Data, nodeError)
 		if unMarshalingError == nil {
 			// The node's status as it answered: code, message and details (MAG-5129). A refusal of the
-			// router's own credentials or quota is not the client's to see: UNAVAILABLE with one
-			// sentence, as a stream it ends gets (routersession.NodeRefusesTheRouter).
+			// router itself, its credentials or its quota, passes neither its message nor its details,
+			// as a stream the node ends that way does not (routersession.RouterRefusalStatus).
 			answered := nodeError.Status()
-			if routersession.NodeRefusesTheRouter(answered.Code()) {
-				return nil, headersToReply, trailersToReply, status.Error(codes.Unavailable, routersession.RouterRefusedMessage)
+			if refusal, refusesTheRouter := routersession.RouterRefusalStatus(answered.Code()); refusesTheRouter {
+				return nil, headersToReply, trailersToReply, refusal.Err()
 			}
 			return nil, headersToReply, trailersToReply, answered.Err()
 		}

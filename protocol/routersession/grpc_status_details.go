@@ -37,9 +37,34 @@ func (r *GRPCNodeErrorResponse) Status() *status.Status {
 }
 
 // RouterRefusedMessage is the one sentence a client's single-reply call ends with, under UNAVAILABLE,
-// when the node refused the router itself (NodeRefusesTheRouter), as a stream the node ends that
-// way ends with its own.
+// when the node refused the router's credentials (RouterRefusalStatus), as a stream the node ends
+// that way ends with its own.
 const RouterRefusedMessage = "upstream refused the request"
+
+// NodeThrottledMessage is the one sentence a client's single-reply call ends with, under
+// RESOURCE_EXHAUSTED, when the node throttled it (RouterRefusalStatus).
+const NodeThrottledMessage = "upstream is throttling requests"
+
+// RouterRefusalStatus is the status a client's single-reply call ends with when the node's status
+// refuses the router itself (NodeRefusesTheRouter), and false for any other status, which passes on
+// as the node sent it (ClientStatus). Neither the node's message nor its details are passed on, as a
+// stream the node ends that way passes neither (MAG-5129): they can describe the router's key, which
+// the masking finds only where it is configured or sits in a url.
+//
+// A refusal of the router's credentials (PermissionDenied, Unauthenticated) is UNAVAILABLE, as on a
+// stream: the client can do nothing about it. A throttle (ResourceExhausted) keeps its code: a client
+// backs off on it, where it retries UNAVAILABLE at once, and a write's throttle may have run (Sui's
+// rows read "Validators overloaded" that way, MAG-5186).
+func RouterRefusalStatus(code codes.Code) (*status.Status, bool) {
+	switch code {
+	case codes.PermissionDenied, codes.Unauthenticated:
+		return status.New(codes.Unavailable, RouterRefusedMessage), true
+	case codes.ResourceExhausted:
+		return status.New(codes.ResourceExhausted, NodeThrottledMessage), true
+	default:
+		return nil, false
+	}
+}
 
 // NodeRefusesTheRouter reports whether a node's status refuses the router itself, its credentials or
 // its quota: PermissionDenied, Unauthenticated, ResourceExhausted. Such a status is not passed on to

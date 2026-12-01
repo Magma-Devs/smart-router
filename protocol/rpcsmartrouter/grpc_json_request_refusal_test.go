@@ -196,9 +196,10 @@ func TestGRPCListener_JSONRequestsTheConversionCannotReadAreNotCountedAsEndpoint
 
 // A write's attempt the router gave up on before the request reached the node settles that endpoint,
 // for either error that stops it there: no definition of the method (MAG-5675), or a request the
-// method's message cannot read (MAG-5676). Each is read by the error itself: the relay processor
-// files a protocol error by its text, and texts like these read UNKNOWN_ERROR, which may have reached
-// the node. An error nothing classifies still leaves the write's outcome unknown.
+// method's message cannot read (MAG-5676). Each is read by the error itself. The relay processor files
+// such an attempt by its sender's verdict, which says it did not reach the node (MAG-5134); its text
+// would read UNKNOWN_ERROR, which may have. An error nothing classifies still leaves the write's
+// outcome unknown.
 func TestUnclearWriteOutcomeFor_AnAttemptNeverSentSettlesItsEndpoint(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -218,8 +219,12 @@ func TestUnclearWriteOutcomeFor_AnAttemptNeverSentSettlesItsEndpoint(t *testing.
 
 			_, _, protocolErrors := processor.GetResultsData()
 			require.Len(t, protocolErrors, 1)
-			require.Same(t, common.RouterErrorUnknown, protocolErrors[0].RouterError, "the text alone reads UNKNOWN_ERROR")
-			require.True(t, protocolErrors[0].RouterError.MayHaveReachedNode, "which may have reached the node")
+			if tc.wantUnclear {
+				require.Same(t, common.RouterErrorUnknown, protocolErrors[0].RouterError, "the control's text reads UNKNOWN_ERROR")
+				require.True(t, protocolErrors[0].RouterError.MayHaveReachedNode, "which may have reached the node")
+			} else {
+				require.False(t, protocolErrors[0].RouterError.MayHaveReachedNode, "filed by its verdict, which did not reach the node")
+			}
 
 			unclear := unclearWriteOutcomeFor(msg, processor)
 			if tc.wantUnclear {
