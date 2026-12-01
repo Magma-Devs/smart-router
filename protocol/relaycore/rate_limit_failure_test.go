@@ -3,6 +3,7 @@ package relaycore
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"testing"
 	"time"
@@ -58,6 +59,25 @@ func startBatch(t *testing.T, usedProviders *routersession.UsedProviders, provid
 // unwrapping to the typed rate-limit sentinel.
 func upstream429Err(body string, retryAfter time.Duration) error {
 	return &routersession.HTTPStatusError{StatusCode: http.StatusTooManyRequests, Body: []byte(body), RetryAfter: retryAfter}
+}
+
+func TestRateLimitedJSONRPCBodyDoesNotStopFailover(t *testing.T) {
+	for _, code := range []int{-32005, -32601, -32602} {
+		t.Run(fmt.Sprint(code), func(t *testing.T) {
+			rp, _, closer := newTwoProviderProcessor(t)
+			defer closer()
+			body := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"error":{"code":%d,"message":"You've exceeded the RPS limit available on the current plan"}}`, code)
+			go SendProtocolError(rp, "provider@a", time.Millisecond, upstream429Err(body, time.Second))
+			go SendProtocolError(rp, "provider@b", 2*time.Millisecond, upstream429Err(body, time.Second))
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer cancel()
+			_ = rp.WaitForResults(ctx)
+
+			summary := rp.GetResultsSummary()
+			require.True(t, summary.OnlyRateLimited)
+			require.False(t, summary.HasPermanentProtocolError, "the next eligible provider must remain reachable")
+		})
+	}
 }
 
 // Every attempt refused for rate: the policy summary says the failures were only rate limits, and

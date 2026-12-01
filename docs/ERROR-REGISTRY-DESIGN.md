@@ -6,6 +6,11 @@ Four layers, each with a dedicated router error code range.
 
 > **Retryable** means: retrying the same relay (with the same parameters) to a different endpoint/provider has a chance of succeeding. `Yes` = retry on a different provider. `No` = do not retry.
 
+A typed upstream HTTP 429 permits another provider attempt within the configured
+retry limit. A JSON-RPC body inside that refused HTTP response can reuse a code
+such as `-32005`; it does not make the transport rate limit permanent. A JSON-RPC
+error in an HTTP 200 response keeps its registry retry verdict.
+
 ### Reserved Codes
 
 | Code | Name | Description | Retryable |
