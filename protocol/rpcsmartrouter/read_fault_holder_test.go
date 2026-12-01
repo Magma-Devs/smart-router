@@ -11,6 +11,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
@@ -72,14 +73,21 @@ func TestReadFaultHolder_ConcurrentAttemptsCountEachFaultOnce(t *testing.T) {
 }
 
 // newReadFaultTestServer wires two GraphQL upstreams, a primary and a backup, through the real relay
-// path, and returns their endpoints, whose counters --bench-after reads.
+// path, and returns their endpoints, whose counters --bench-after reads. The chain is SUI, whose
+// replies Sui's rows read.
 func newReadFaultTestServer(t *testing.T, primary, backup refusalReply) (*RPCSmartRouterServer, [2]*routersession.Endpoint) {
+	t.Helper()
+	return newReadFaultTestServerOn(t, "SUI", newGatewayTestGraphQLParser(t), primary, backup)
+}
+
+// newReadFaultTestServerOn is newReadFaultTestServer on the chain chainID, read by chainParser.
+func newReadFaultTestServerOn(t *testing.T, chainID string, chainParser chainlib.ChainParser, primary, backup refusalReply) (*RPCSmartRouterServer, [2]*routersession.Endpoint) {
 	t.Helper()
 	ctx := context.Background()
 	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
 	require.NoError(t, err)
-	rpcEndpoint := &routersession.RPCEndpoint{ChainID: "SUI", ApiInterface: spectypes.APIInterfaceGraphQL}
-	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "SUI")
+	rpcEndpoint := &routersession.RPCEndpoint{ChainID: chainID, ApiInterface: spectypes.APIInterfaceGraphQL}
+	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, chainID)
 	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
 
 	var endpoints [2]*routersession.Endpoint
@@ -101,7 +109,7 @@ func newReadFaultTestServer(t *testing.T, primary, backup refusalReply) (*RPCSma
 	require.NoError(t, csm.UpdateAllProviders(1, tiers[0], tiers[1]))
 	return &RPCSmartRouterServer{
 		listenEndpoint:     rpcEndpoint,
-		chainParser:        newGatewayTestGraphQLParser(t),
+		chainParser:        chainParser,
 		consistencyConfig:  relaycore.DefaultConsistencyValidationConfig(),
 		sessionManager:     csm,
 		rpcSmartRouterLogs: logs,
