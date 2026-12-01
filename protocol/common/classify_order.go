@@ -11,7 +11,8 @@ import (
 // spec row, whatever a row's text says, with the two exceptions the rulebook sets, a write's success
 // and duplicate rows (step 2) and the chain's over-limit row on gRPC RESOURCE_EXHAUSTED (step 3).
 // Then the router-owned XRP rows that come first (§5.5), the chain's spec rows, and the router's own
-// tables (the XRP catch-all, the family rows, the transport rows, the bare status) last.
+// tables (the XRP catch-all, the family rows, the family's rows keyed by interface, the transport
+// rows, the bare status) last.
 //
 // The status a stage reads is the record's Status (§3.1), never a number inside the body: the
 // HTTPStatusContains text rows (httpStatusMessageMappings) are transport rows at the last stage,
@@ -41,7 +42,8 @@ const (
 	// StageSpecRow is step 4.2: one of the chain's spec rows.
 	StageSpecRow
 	// StageRouterRows is steps 4.3 and 6: the router's own tables, the XRP catch-all, the family
-	// rows and the transport rows with their status rows (ClassifyRecord).
+	// rows, the family's rows keyed by interface (chainInterfaceErrorMappings), and the transport
+	// rows with their status rows (ClassifyRecord).
 	StageRouterRows
 )
 
@@ -102,6 +104,15 @@ func (v Verdict) Classified() *RouterError {
 // ClassifyInOrder runs the order on record, a reply to the request ctx describes, with the chain's
 // policy (nil for a chain without one) and family.
 func ClassifyInOrder(policy *spectypes.ErrorsSection, family ChainFamily, record ErrorRecord, ctx ReplyContext) Verdict {
+	return ClassifyInOrderIn(policy, FamilyScope(family), record, ctx)
+}
+
+// ClassifyInOrderIn is ClassifyInOrder in the chain's scope, as ClassifyErrorIn is ClassifyError's: a
+// caller that knows the chain passes ChainScopeOf, so the router's rows read the EVM node software's
+// words on a chain of another family that serves EVM JSON-RPC. The prefix and the XRP rows read the
+// family.
+func ClassifyInOrderIn(policy *spectypes.ErrorsSection, scope ChainScope, record ErrorRecord, ctx ReplyContext) Verdict {
+	family := scope.Family
 	if verdict, ok := ClassifyPrefix(policy, family, record, ctx); ok {
 		return verdict
 	}
@@ -113,7 +124,7 @@ func ClassifyInOrder(policy *spectypes.ErrorsSection, family ChainFamily, record
 			return specRowVerdict(StageSpecRow, row)
 		}
 	}
-	return Verdict{Stage: StageRouterRows, RouterError: ClassifyRecord(family, record)}
+	return Verdict{Stage: StageRouterRows, RouterError: ClassifyRecordIn(scope, record)}
 }
 
 // ClassifyPrefix is §3.2 steps 1 to 3 alone: ok is false when the prefix leaves the reply to the

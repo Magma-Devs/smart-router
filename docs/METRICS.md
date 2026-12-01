@@ -386,7 +386,7 @@ node on the router offers it, the request is still served without it and the rep
 
 | Metric | Type | Labels | Description |
 | --- | --- | --- | --- |
-| `smartrouter_extension_unavailable_total` | Counter | `spec`, `apiInterface`, `extension` | Requests served without an extension the caller asked for, once per request per such extension — the same replies that carry `Router-Extension-Unavailable`. Never counts an extension the router adds on its own (`archive` for a deep `eth_call`). `extension` is bounded by the spec: only names the spec defines as extensions (plus `websocket`) can be recorded, so arbitrary caller values do not create series. Non-zero means callers depend on an extension this deployment has no node for. |
+| `smartrouter_extension_unavailable_total` | Counter | `spec`, `apiInterface`, `extension` | Requests served without an extension the caller asked for, once per request per such extension — the same replies that carry `Router-Extension-Unavailable`, except for an extension a write does not take, which that header also names. Never counts an extension the router adds on its own (`archive` for a deep `eth_call`). `extension` is bounded by the spec: only names the spec defines as extensions (plus `websocket`) can be recorded, so arbitrary caller values do not create series. Non-zero means callers depend on an extension this deployment has no node for. |
 
 #### Errors
 
@@ -736,4 +736,4 @@ Defined in [`error_metrics.go`](../protocol/metrics/error_metrics.go).
 
 | Metric | Type | Labels | Description |
 | --- | --- | --- | --- |
-| `smartrouter_errors_total` | Counter | `error_name`, `error_category`, `retryable`, `chain_id` | Errors classified by name, category, retryability, and chain. |
+| `smartrouter_errors_total` | Counter | `error_name`, `error_category`, `retryable`, `chain_id`, `apiInterface`, `source` | Errors classified by name, category, retryability, chain, interface and who sent the attempt. `apiInterface` is the attempt's interface (`jsonrpc`, `tendermintrpc`, `rest`, `grpc`, `graphql`), as on `smartrouter_node_errors_total`. `source` is `client` for a client's request; `boot` for the boot checks and the relays monitor's crafted relays until its first healthy verdict; `probe` for its crafted relays after that; `reverify` for a provider verified again; `subscription` for a subscribe the node refused (on a client's subscribe or on a restore) or an error frame it sent on an open subscription. `poll` is reserved for the endpoint pollers, which reach no counted error today, so no series carries it yet. A client-facing number reads `source=~"client\|"`: the empty value matches a router from before the label. |

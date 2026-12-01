@@ -2,6 +2,7 @@ package rpcsmartrouter
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
@@ -69,12 +70,19 @@ func jsonRPCWriteParser(chainID, write string) func(t *testing.T) chainlib.Chain
 }
 
 // slotWriteCases are the writes of every interface and chain family the signatures read, each with its
-// node's slot-already-used reply: the EVM node's "nonce too low" (also a text row on Sui's GraphQL), the
-// Cosmos SDK's sequence mismatch on REST and Tendermint RPC, bitcoind's -26 and -25 in its legacy
-// JSON-RPC shape (HTTP 500 for an error), XRP's tefPAST_SEQ and Starknet's 52.
+// node's slot-already-used reply: the EVM node's "nonce too low" (the same text row reads it in a
+// GraphQL reply), the Cosmos SDK's sequence mismatch on REST and Tendermint RPC, bitcoind's -26 and -25
+// in its legacy JSON-RPC shape (HTTP 500 for an error), XRP's tefPAST_SEQ and Starknet's 52.
+//
+// The GraphQL write is on Fuel's index, a chain with no GraphQL write rows. On Sui, the chain's write
+// rows (MAG-4909) read a codeless error on a mutation as "may have run" and answer with the router's
+// unknown reply. The signature does not change that, and TestGraphQLWrite_SuiWriteRowsDecideTheOutcome
+// pins it.
 func slotWriteCases() []slotWriteCase {
 	ethNonce := `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"nonce too low"}}`
 	graphQLNonce := `{"errors":[{"message":"nonce too low"}]}`
+	fuelGraphQL := writeInterfaceCases[2]
+	fuelGraphQL.chainID, fuelGraphQL.parser = "FUELNETWORK", graphQLWriteParser("FUELNETWORK")
 	xrpPastSeq := `{"result":{"engine_result":"tefPAST_SEQ","engine_result_code":-190,"engine_result_message":"This sequence number has already passed.","status":"success","tx_blob":"1200"}}`
 	starknetNonce := `{"jsonrpc":"2.0","id":1,"error":{"code":52,"message":"Invalid transaction nonce"}}`
 	bitcoin := func(name string, code int, message string) slotWriteCase {
@@ -98,7 +106,7 @@ func slotWriteCases() []slotWriteCase {
 			status5xx:          http.StatusServiceUnavailable,
 			slot5xx:            `{"code":32,"message":"account sequence mismatch, expected 5, got 3: incorrect account sequence","details":[]}`,
 		},
-		{writeInterfaceCase: writeInterfaceCases[2], slot2xx: graphQLNonce, status5xx: http.StatusServiceUnavailable, slot5xx: graphQLNonce},
+		{writeInterfaceCase: fuelGraphQL, slot2xx: graphQLNonce, status5xx: http.StatusServiceUnavailable, slot5xx: graphQLNonce},
 		{
 			writeInterfaceCase: writeInterfaceCase{
 				name: "tendermintrpc", chainID: "COSMOSHUB", apiInterface: spectypes.APIInterfaceTendermintRPC, parser: lavaSpecWriteParser("COSMOSHUB", spectypes.APIInterfaceTendermintRPC),
@@ -141,6 +149,40 @@ func hasWriteOutcomeHeader(result *common.RelayResult) bool {
 	return false
 }
 
+// writeOutcomeStatedOn reports whether a write on apiInterface gets the router's write-outcome replies
+// (statesWriteOutcome): JSON-RPC and Tendermint RPC.
+func writeOutcomeStatedOn(apiInterface string) bool {
+	return apiInterface == spectypes.APIInterfaceJsonRPC || apiInterface == spectypes.APIInterfaceTendermintRPC
+}
+
+// requireUnknownWriteResult asserts the router's OUTCOME_UNKNOWN reply on a write's result, as the
+// listener sends it: HTTP 200, the router's code, write_outcome unknown, and Router-Write-Outcome.
+func requireUnknownWriteResult(t *testing.T, result *common.RelayResult) {
+	t.Helper()
+	status, body := clientReply(result)
+	require.Equal(t, http.StatusOK, status, body)
+	var reply routerWriteReply
+	require.NoError(t, json.Unmarshal([]byte(body), &reply), body)
+	require.Equal(t, chainlib.RouterReplyOutcomeUnknown.Code, reply.Error.Code, body)
+	require.Equal(t, writeOutcomeUnknown, reply.Error.Data["write_outcome"], body)
+	outcome := ""
+	for _, md := range result.Reply.GetMetadata() {
+		if md.Name == common.WRITE_OUTCOME_HEADER_NAME {
+			outcome = md.Value
+		}
+	}
+	require.Equal(t, writeOutcomeUnknown, outcome)
+}
+
+// requireGraphQLUnknownWriteResult asserts the router's unknown reply on a GraphQL write's result:
+// HTTP 200, the router's GraphQL document with write_outcome unknown, and Router-Write-Outcome.
+func requireGraphQLUnknownWriteResult(t *testing.T, result *common.RelayResult) {
+	t.Helper()
+	_, extensions := unknownWriteReply(t, result)
+	require.Equal(t, writeOutcomeUnknown, extensions["write_outcome"])
+	require.Equal(t, writeOutcomeUnknown, writeOutcomeHeader(t, result))
+}
+
 // clientReply is the status and body the listener sends the client for result (relayHTTP in
 // chainlib/listener_http.go): a failed relay's upstream answer as it came when it carries one
 // (buildFailedRelayReply), and otherwise the reply under its status.
@@ -151,12 +193,12 @@ func clientReply(result *common.RelayResult) (int, string) {
 	return result.StatusCode, string(result.Reply.GetData())
 }
 
-// A write whose every copy was refused for rate is the one write main sends again, to a provider not
+// A write whose every copy was refused for rate was the one write main sent again, to a provider not
 // yet used (a backup). When one of those refusals carries a slot-already-used reply, this very
 // transaction may be what used the slot, and the write is not sent again: the second send is the
-// double-spend the rule exists to prevent. The client still gets the node's own 429, as before. Main
-// sends the REST, Bitcoin, XRP and Starknet writes here to the backup; ETH1's reply already ends the
-// write there through its row, and GraphQL has no re-send.
+// double-spend the rule exists to prevent. No write is sent again now (MAG-5232). A JSON-RPC or
+// Tendermint RPC write every copy answered with 429 is unknown, as a 429 does not prove the node did
+// not run it, and so is a GraphQL write (MAG-5122); a REST write gets the node's own 429, as before.
 func TestStatefulBroadcastIsNotSentAgainAfterASlotAlreadyUsedReply(t *testing.T) {
 	rand.InitRandomSeed()
 	for _, tc := range slotWriteCases() {
@@ -171,7 +213,14 @@ func TestStatefulBroadcastIsNotSentAgainAfterASlotAlreadyUsedReply(t *testing.T)
 			result, err := sendWrite(t, tc.writeInterfaceCase, chainParser, server)
 			require.Error(t, err, "no provider executed the write")
 			require.NotNil(t, result)
-			require.Equal(t, http.StatusTooManyRequests, result.StatusCode, "the client gets the node's own 429, as before")
+			switch {
+			case writeOutcomeStatedOn(tc.apiInterface):
+				requireUnknownWriteResult(t, result)
+			case tc.apiInterface == spectypes.APIInterfaceGraphQL:
+				requireGraphQLUnknownWriteResult(t, result)
+			default:
+				require.Equal(t, http.StatusTooManyRequests, result.StatusCode, "the client gets the node's own 429, as before")
+			}
 			require.Equal(t, int64(1), atomic.LoadInt64(&hits[0]), "the slot-already-used provider received the write once")
 			require.Equal(t, int64(1), atomic.LoadInt64(&hits[1]), "the rate-limited provider received the write once")
 			// A re-send would have landed before the reply, as a retry round; the wait only catches one

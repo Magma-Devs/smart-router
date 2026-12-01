@@ -66,7 +66,8 @@ var StatusDecidedVerdicts = []*RouterError{RouterErrorNodeUnauthorized, RouterEr
 
 // RouteRefusalPhrases are the phrases the router's REST rows read as a node refusing the route
 // (genericErrorMappings), lower-cased. A spec row on rest or graphql may not match them until
-// MAG-5253 removes those rows (PRD §4.3).
+// MAG-5840 removes those rows (PRD §4.3). MAG-5253 moved the seven node-software REST rows and kept
+// these.
 func RouteRefusalPhrases() []string {
 	var phrases []string
 	for _, mapping := range genericErrorMappings[TransportREST] {

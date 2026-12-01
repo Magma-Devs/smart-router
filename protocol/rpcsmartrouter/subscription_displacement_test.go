@@ -1315,7 +1315,7 @@ func TestGRPCJoin_WaiterAsksTheRotationQuestion(t *testing.T) {
 
 	// The creator's stream opens on the first node, which then leaves rotation, and the creator settles.
 	_, _, err := manager.createNewSubscription(ctx, endpoints[0], grpcMessage.Path, grpcMessage.Msg, paramsKey,
-		manager.ClientKey("dapp", "1.1.1.1", "stream-1"))
+		manager.ClientKey("dapp", "1.1.1.1", "stream-1"), false)
 	require.NoError(t, err)
 	requireUpstreamStreamOpened(t, firstNode)
 	ranks := map[string]int{endpoints[0].Url: 2}

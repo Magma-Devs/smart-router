@@ -35,6 +35,8 @@ type subscriptionCascade struct {
 	usableURLBefore func(url string) bool
 	// endpoints is the manager's own tiers and ranking, for the helpers that read them directly.
 	endpoints *subscriptionEndpoints
+	// selectUntriedEndpoint is the selection a failed subscribe's next attempt makes.
+	selectUntriedEndpoint func(ctx context.Context, clientKey string, tried map[string]struct{}) (*common.NodeUrl, error)
 }
 
 func subscriptionManagerCases() []subscriptionManagerCase {
@@ -47,6 +49,7 @@ func subscriptionManagerCases() []subscriptionManagerCase {
 				return subscriptionCascade{
 					manager.selectEndpoint, manager.stickyStore, manager.endpointsByURL,
 					manager.SetURLLendRank, manager.usableURLBefore, &manager.subscriptionEndpoints,
+					manager.selectUntriedEndpoint,
 				}
 			},
 			exhausted: "no WebSocket endpoints available (primary and backup both exhausted)",
@@ -59,6 +62,7 @@ func subscriptionManagerCases() []subscriptionManagerCase {
 				return subscriptionCascade{
 					manager.selectEndpoint, manager.stickyStore, manager.endpointsByURL,
 					manager.SetURLLendRank, manager.usableURLBefore, &manager.subscriptionEndpoints,
+					manager.selectUntriedEndpoint,
 				}
 			},
 			exhausted: "no gRPC endpoints available",

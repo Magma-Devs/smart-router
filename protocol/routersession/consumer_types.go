@@ -204,6 +204,9 @@ type Endpoint struct {
 	DirectConnections []DirectRPCConnection // Direct RPC connections
 
 	ConnectionRefusals uint64
+	// healthResetGeneration identifies the current run of consecutive refusals.
+	// A failure awaiting confirmation belongs to the run in which it was observed.
+	healthResetGeneration uint64
 	// consecutiveHealthyProbes counts DISTINCT post-disable successful polls confirmed while the
 	// endpoint is DISABLED — the hysteresis used by the probe's proactive re-enable (Topic E / F1). It
 	// is reset on any non-recovery verdict (failed/stale/pre-disable poll) and on re-enable, and is
@@ -487,6 +490,7 @@ func (e *Endpoint) clearRecoveryTrackingLocked() {
 // MaxConsecutiveConnectionAttempts — bounding each flap cycle's client exposure (MAG-2550).
 // Caller must hold e.mu and logs the transition itself.
 func (e *Endpoint) reenableFromProbeLocked() {
+	e.healthResetGeneration++
 	e.Enabled = true
 	e.ConnectionRefusals = 0
 	if MaxConsecutiveConnectionAttempts > probeReenableTrialBudget {
@@ -553,7 +557,15 @@ func (e *Endpoint) disableLocked(at time.Time, reason EndpointDisableReason) {
 // must NOT push disabledAt forward, or it would silently invalidate post-disable poll evidence the
 // prober has already accumulated (F1).
 func (e *Endpoint) markUnhealthyAt(at time.Time, reason EndpointDisableReason) {
+	e.markUnhealthySince(at, reason, nil)
+}
+
+func (e *Endpoint) markUnhealthySince(at time.Time, reason EndpointDisableReason, reset *uint64) {
 	e.mu.Lock()
+	if reset != nil && *reset != e.healthResetGeneration {
+		e.mu.Unlock()
+		return
+	}
 	e.ConnectionRefusals++
 	wasEnabled := e.Enabled
 	disabled := e.ConnectionRefusals >= MaxConsecutiveConnectionAttempts
@@ -673,6 +685,7 @@ func (e *Endpoint) RecordProbeVerdict(recoveryPoll time.Time, recoveryHealthy bo
 // No-ops silently when the endpoint is already healthy to avoid log spam.
 func (e *Endpoint) ResetHealth() bool {
 	e.mu.Lock()
+	e.healthResetGeneration++
 	// A successful relay proves the endpoint healthy for REAL traffic (not just cheap polls), so it
 	// decays the flap escalation and clears the probe-grant flag — even on the already-healthy fast
 	// path below, where a clean success still counts as validation.
@@ -712,6 +725,13 @@ type SessionWithProvider struct {
 	// serve this request. GetSessions then picks its endpoint with endpointPickLendDisabled, so a
 	// disabled endpoint is lent for this request instead of skipped.
 	lastChance bool
+	// writeBroadcast marks a provider of a write's broadcast with every primary ejected
+	// (everyPrimaryEjectedWriteBroadcast). Nothing is sent after the broadcast.
+	writeBroadcast bool
+	// ejectedPrimary marks an ejected primary of that broadcast. Its disabled endpoint is lent as
+	// the last chance lends one, but without the last chance's once-per-request limit: it may only
+	// have been switched off for a burst of failures. A backup of the broadcast is not lent one.
+	ejectedPrimary bool
 }
 
 // endpointPickMode says what fetchEndpointConnectionFromConsumerSessionWithProvider does with an
@@ -1521,6 +1541,7 @@ func (cswp *ConsumerSessionsWithProvider) fetchEndpointConnectionFromConsumerSes
 					}
 					return nil, false
 				}
+				endpoint.healthResetGeneration++
 				endpoint.ConnectionRefusals = 0
 				newConnection := &EndpointConnection{connection: conn, Client: client, lbUniqueId: strconv.FormatUint(utils.GenerateUniqueIdentifier(), 10)}
 				endpoint.Connections = append(endpoint.Connections, newConnection)

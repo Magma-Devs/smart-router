@@ -2,6 +2,7 @@ package rpcsmartrouter
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -9,11 +10,15 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/magma-Devs/smart-router/protocol/chainlib"
+	rpcclient "github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcclient"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/holdoff"
+	"github.com/magma-Devs/smart-router/protocol/relaycore"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	"github.com/magma-Devs/smart-router/utils"
 	"golang.org/x/time/rate"
+	"google.golang.org/grpc/status"
 )
 
 // The WebSocket and gRPC subscription managers are one design with two transports. What
@@ -191,6 +196,9 @@ func subscriptionClientKey(dappID, consumerIp, connectionUniqueId string) string
 //  3. Backup tier, urls in rotation (optimizer or first-available) — only when primary is exhausted
 //  4. Last chance: the primary tier's urls out of rotation, then the backup tier's, each by rank
 //
+// Within the urls in rotation, and within the last chance's, a url that would refuse the
+// subscription (refusing) comes after every one that would not.
+//
 // This mirrors the HTTP backup model (ConsumerSessionManager.getSessionWithProviderOrError).
 // Sticky entries are written by the managers once the upstream answered, not here, so a
 // primary that fails to connect does not pin the client and block the cascade.
@@ -198,6 +206,16 @@ type subscriptionEndpoints struct {
 	logPrefix string // "DirectWS" or "DirectGRPC"
 	// exhausted is the error selectEndpoint returns when neither tier has an endpoint to give.
 	exhausted string
+	// chainID names the chain whose scope the error registry reads a node's refusal of a
+	// subscribe in (nodeAnswerVerdict). The scope is read at each refusal, not here: it is
+	// registered when the spec loads (RegisterChainFamilies, RegisterEVMJSONRPCChain), which can
+	// come after the manager is built.
+	chainID string
+
+	// relayRetryLimit is the retry limit a new subscription's walk stops at
+	// (subscribeWithFailover). A test seam: production leaves it nil, which reads
+	// relaycore.RelayRetryLimit, the --set-relay-retry-limit flag, at the time of the call.
+	relayRetryLimit func() int
 
 	optimizer   WebSocketEndpointOptimizer // can be nil: first-available selection
 	stickyStore *routersession.StickySessionStore
@@ -209,6 +227,11 @@ type subscriptionEndpoints struct {
 	// lendRank ranks a url for selection (SetURLLendRank). Unset ranks every url in rotation.
 	lendRank atomic.Pointer[func(url string) int]
 
+	// refusing reports a url that would refuse a new subscription now, which selection tries
+	// after the urls of its rotation rank that would not (selectEndpoint). Set by a manager that
+	// can tell, before its first selection; nil reports none.
+	refusing func(url string) bool
+
 	// The tiers are mutable: SetEndpoints swaps them (copy-on-write) whenever the live
 	// pairing changes, so a provider that was down at boot joins the tier once it recovers.
 	// Guarded by tiersLock — read them via endpointsSnapshot, never directly, or selection
@@ -219,10 +242,11 @@ type subscriptionEndpoints struct {
 	endpointsByURL map[string]*common.NodeUrl // Lookup by URL across both tiers (sticky-session uniformity)
 }
 
-func newSubscriptionEndpoints(logPrefix, exhausted string, primary, backup []*common.NodeUrl, optimizer WebSocketEndpointOptimizer) subscriptionEndpoints {
+func newSubscriptionEndpoints(logPrefix, exhausted, chainID string, primary, backup []*common.NodeUrl, optimizer WebSocketEndpointOptimizer) subscriptionEndpoints {
 	return subscriptionEndpoints{
 		logPrefix:      logPrefix,
 		exhausted:      exhausted,
+		chainID:        chainID,
 		optimizer:      optimizer,
 		stickyStore:    routersession.NewStickySessionStore(),
 		primary:        primary,
@@ -465,6 +489,24 @@ func (se *subscriptionEndpoints) endpointsSnapshot() endpointsSnapshot {
 	}
 }
 
+// without returns the snapshot with the endpoints in tried left out of both tiers and the index.
+func (snapshot endpointsSnapshot) without(tried map[string]struct{}) endpointsSnapshot {
+	if len(tried) == 0 {
+		return snapshot
+	}
+	untried := func(tier []*common.NodeUrl) []*common.NodeUrl {
+		kept := make([]*common.NodeUrl, 0, len(tier))
+		for _, ep := range tier {
+			if _, done := tried[ep.Url]; !done {
+				kept = append(kept, ep)
+			}
+		}
+		return kept
+	}
+	primary, backup := untried(snapshot.primary), untried(snapshot.backup)
+	return endpointsSnapshot{primary: primary, backup: backup, byURL: indexEndpoints(primary, backup)}
+}
+
 // setEndpoints replaces both tiers and reports whether anything changed.
 //
 // The tiers are built once at boot from the providers that passed verification, so
@@ -473,11 +515,10 @@ func (se *subscriptionEndpoints) endpointsSnapshot() endpointsSnapshot {
 // provider recovered, and a chain that booted on backups alone would never promote a
 // recovered primary back into tier 1 (MAG-2525).
 //
-// Callers pass only endpoints that are live in the pairing. Seeding a tier with
-// configured-but-dead endpoints would be worse than an empty tier: selectEndpoint is
-// called once per subscription with no retry loop, so a dead entry is handed straight
-// to the client, and a non-empty primary tier suppresses the primary→backup cascade
-// entirely.
+// Callers pass only endpoints that are live in the pairing. A configured-but-dead entry
+// would cost a new subscription one of the few attempts the retry limit gives it before
+// subscribeWithFailover moves past it, and where the endpoint drops packets rather than
+// refusing them, that attempt lasts the whole connect timeout.
 //
 // Existing upstream pools are not torn down here. A pool keyed by a URL that just left
 // the tiers still serves its live subscriptions until they close; tearing it down here
@@ -541,22 +582,46 @@ func sameEndpointURLs(a, b []*common.NodeUrl) bool {
 
 // selectEndpoint selects the endpoint a client's new subscription goes to.
 func (se *subscriptionEndpoints) selectEndpoint(ctx context.Context, clientKey string) (*common.NodeUrl, error) {
+	return se.selectUntriedEndpoint(ctx, clientKey, nil)
+}
+
+// selectUntriedEndpoint is selectEndpoint over the endpoints not in tried, the ones this
+// subscribe has not failed on (subscribeWithFailover). A tried endpoint is left out of every
+// step: a sticky one is passed over, and the ranks and the hold-off are read among the rest,
+// so a held-off endpoint is tried before the backup tier when the ready one has failed.
+func (se *subscriptionEndpoints) selectUntriedEndpoint(ctx context.Context, clientKey string, tried map[string]struct{}) (*common.NodeUrl, error) {
 	// One snapshot for the whole cascade: setEndpoints can swap the tiers underneath
 	// us, and re-reading between tiers could see primary from before the swap and
 	// backup from after.
-	snapshot := se.endpointsSnapshot()
+	snapshot := se.endpointsSnapshot().without(tried)
 
 	// One ranking for the whole selection too: a url's state can change while it runs, and the
 	// sticky check and every pass below must read the same one. Without a lookup every url
 	// ranks in rotation and this is the cascade as it always was.
 	ranks := se.rankURLs(snapshot.byURL)
 	candidates := candidateRanks(ranks)
+	// And one reading of which urls would refuse the subscription (refusing): asked once a url.
+	open := se.openURLs(snapshot.byURL)
 
 	// Tier 0: sticky session for this client (resolves across both tiers).
 	if clientKey != "" {
 		if stickySession, exists := se.stickyStore.Get(clientKey); exists {
 			if stickyEndpoint, found := snapshot.byURL[stickySession.Provider]; found {
-				if ranks[stickySession.Provider] == candidates[0] {
+				switch {
+				case ranks[stickySession.Provider] != candidates[0]:
+					// Out of rotation while a better url is left (MAG-4161). The affinity stays:
+					// the manager rewrites it once the subscription is up on another endpoint.
+					utils.FormatDebug(se.logPrefix+": sticky endpoint out of rotation, skipping it",
+						utils.LogAttr("clientKey", clientKey),
+						utils.LogAttr("endpoint", sanitizeEndpointURL(stickySession.Provider)),
+						utils.LogAttr("rank", ranks[stickySession.Provider]),
+					)
+				case !open[stickySession.Provider]:
+					utils.FormatDebug(se.logPrefix+": sticky endpoint would refuse the subscription, skipping it",
+						utils.LogAttr("clientKey", clientKey),
+						utils.LogAttr("endpoint", sanitizeEndpointURL(stickySession.Provider)),
+					)
+				default:
 					// No url ranks better: in rotation, or as good as anything left.
 					utils.FormatDebug(se.logPrefix+": using sticky session endpoint",
 						utils.LogAttr("clientKey", clientKey),
@@ -564,47 +629,75 @@ func (se *subscriptionEndpoints) selectEndpoint(ctx context.Context, clientKey s
 					)
 					return stickyEndpoint, nil
 				}
-				// Out of rotation while a better url is left (MAG-4161). The affinity stays:
-				// the manager rewrites it once the subscription is up on another endpoint.
-				utils.FormatDebug(se.logPrefix+": sticky endpoint out of rotation, skipping it",
-					utils.LogAttr("clientKey", clientKey),
-					utils.LogAttr("endpoint", sanitizeEndpointURL(stickySession.Provider)),
-					utils.LogAttr("rank", ranks[stickySession.Provider]),
-				)
 			}
 		}
 	}
 
 	// Tiers 1 and 2 over the urls in rotation. A url the router took out for relays (switched
 	// off after node errors, head-stalled) is left out of them as relay selection leaves it out
-	// (MAG-4161).
+	// (MAG-4161). Within them, a url that would refuse the subscription comes after every one
+	// that would not, the backup tier's included, so a primary tier with no room spills to a
+	// backup with room; but before any url out of rotation, as a url held off comes before a
+	// ready one out of rotation. Chosen when every url in rotation would refuse, it answers the
+	// subscription itself.
 	inRotation := func(tier []*common.NodeUrl) []*common.NodeUrl { return atRank(tier, ranks, inRotationRank) }
-	if ep, err := se.selectFromTiers(ctx, inRotation(snapshot.primary), inRotation(snapshot.backup), snapshot.byURL); err == nil {
+	primary, backup := inRotation(snapshot.primary), inRotation(snapshot.backup)
+	if ep, err := se.selectFromTiers(ctx, onlyOpen(primary, open), onlyOpen(backup, open), snapshot.byURL); err == nil {
+		return ep, nil
+	}
+	if ep, err := se.selectFromTiers(ctx, primary, backup, snapshot.byURL); err == nil {
 		return ep, nil
 	}
 
 	// Last chance: no url in rotation is left. A node behind the chain, or one that kept
 	// failing, beats no subscription at all, and relay selection lends such a url the same way
 	// on its last chance: the primaries before the backups, and within a tier a head-stalled
-	// url, still answering, before a switched-off one (lendRankLocked).
-	for _, tier := range [][]*common.NodeUrl{snapshot.primary, snapshot.backup} {
-		for _, rank := range candidates {
-			if rank == inRotationRank {
-				continue
+	// url, still answering, before a switched-off one (lendRankLocked). Here too a url that would
+	// refuse the subscription comes after every one that would not.
+	for _, keep := range []func([]*common.NodeUrl) []*common.NodeUrl{
+		func(group []*common.NodeUrl) []*common.NodeUrl { return onlyOpen(group, open) },
+		func(group []*common.NodeUrl) []*common.NodeUrl { return group },
+	} {
+		for _, tier := range [][]*common.NodeUrl{snapshot.primary, snapshot.backup} {
+			for _, rank := range candidates {
+				if rank == inRotationRank {
+					continue
+				}
+				ep, err := se.selectFromTier(ctx, keep(atRank(tier, ranks, rank)), snapshot.byURL)
+				if err != nil {
+					continue
+				}
+				utils.FormatInfo(se.logPrefix+": no endpoint in rotation left, placing the subscription on one out of rotation",
+					utils.LogAttr("endpoint", sanitizeEndpointURL(ep.Url)),
+					utils.LogAttr("rank", rank),
+				)
+				return ep, nil
 			}
-			ep, err := se.selectFromTier(ctx, atRank(tier, ranks, rank), snapshot.byURL)
-			if err != nil {
-				continue
-			}
-			utils.FormatInfo(se.logPrefix+": no endpoint in rotation left, placing the subscription on one out of rotation",
-				utils.LogAttr("endpoint", sanitizeEndpointURL(ep.Url)),
-				utils.LogAttr("rank", rank),
-			)
-			return ep, nil
 		}
 	}
 
 	return nil, fmt.Errorf("%s", se.exhausted)
+}
+
+// openURLs reports, for each url of byURL, whether it would take a new subscription now: every url
+// does when the manager tells of none that would refuse one (refusing).
+func (se *subscriptionEndpoints) openURLs(byURL map[string]*common.NodeUrl) map[string]bool {
+	open := make(map[string]bool, len(byURL))
+	for url := range byURL {
+		open[url] = se.refusing == nil || !se.refusing(url)
+	}
+	return open
+}
+
+// onlyOpen returns the endpoints of tier that open says would take a new subscription.
+func onlyOpen(tier []*common.NodeUrl, open map[string]bool) []*common.NodeUrl {
+	kept := make([]*common.NodeUrl, 0, len(tier))
+	for _, ep := range tier {
+		if open[ep.Url] {
+			kept = append(kept, ep)
+		}
+	}
+	return kept
 }
 
 // selectFromTiers runs tier 1 then tier 2: the backup tier is consulted only when the primary
@@ -620,6 +713,242 @@ func (se *subscriptionEndpoints) selectFromTiers(ctx context.Context, primary, b
 		utils.LogAttr("backupCount", len(backup)),
 	)
 	return se.selectFromTier(ctx, backup, byURL)
+}
+
+// subscribeWithFailover opens a new subscription with subscribe on endpoint, the one
+// selectEndpoint chose for clientKey, and while subscribe fails, on the next endpoint the
+// cascade selects with every endpoint already tried left out: past a dead sticky endpoint,
+// through the rest of the primary tier, then the backup tier. It stops at the relay retry
+// limit, as an HTTP relay does, primaries and backups alike: the first attempt and at most
+// --set-relay-retry-limit more (MAG-5092). With the default limit of 3 that is up to four
+// endpoints, so on a chain with two primaries and one backup a failure every node gives is asked
+// of all three. A url whose pool had no room for the subscription was sent nothing, so moving past
+// it spends no retry (reserveRefusedForRoom). It returns the endpoint subscribe succeeded on, or
+// the error of the last one tried. A refusal every endpoint would repeat ends the walk at once, as it ends an HTTP relay's
+// retries (everyEndpointWouldRefuse): the request's own fault, or the node's answer the error
+// registry rates non-retryable.
+//
+// isWrite marks a subscribe whose params are a write, the client's signed transaction
+// (Substrate's author_submitAndWatchExtrinsic). It moves on only past an attempt that sent the
+// endpoint nothing (errSubscribeAttemptNotSent): any other attempt may have reached the node,
+// and asking a second one would submit the transaction twice.
+//
+// The client's affinity to an endpoint ends when that endpoint failed it: no answer came back,
+// or the node's answer is the endpoint's fault (endpointFailed). An answer another endpoint would
+// give too leaves the affinity alone.
+//
+// The urls already tried reach selection at one place: selectUntriedEndpoint takes them out of
+// the tiers before anything reads them, so the sticky check, the rotation ranks and the hold-off
+// all see only what is left.
+//
+// The walk has no time budget of its own. A node that refuses or closes the connection costs an
+// attempt one connection try while another endpoint is left to try (on gRPC,
+// withDialGivingUpOnFailure); the last attempt waits for the node as a restore does, so a node that
+// comes back within the connect timeout still takes the subscription. An endpoint that drops
+// packets costs the pool's dial timeout (30 s) per attempt. On WebSocket, a node that accepts the
+// connection and never answers the subscribe holds the attempt until the connection's liveness
+// check ends it: about 90 s when the node stops answering pings too, with no bound while it keeps
+// answering them. A WebSocket client's connection reads nothing else meanwhile, since the
+// subscribe runs on its read loop. ctx ends a walk mid-way only where the client's context ends
+// while the client is still subscribing: a gRPC stream's does, a WebSocket connection's ends only
+// after its read loop has returned.
+//
+// A subscribe used to try the one endpoint only, so a single refused connect failed it while
+// a healthy primary or backup went untried, until re-verification demoted the dead endpoint
+// about two epochs later, long after HTTP relays had failed over (MAG-4730). subscribe records
+// each failure against its own endpoint, as it did when it was the only attempt.
+//
+// subscribe gets each attempt's context: ctx, marked so that a gRPC dial gives up on its first
+// failed connection attempt while another endpoint is left to try (withDialGivingUpOnFailure).
+func (se *subscriptionEndpoints) subscribeWithFailover(ctx context.Context, clientKey string, endpoint *common.NodeUrl, isWrite bool, subscribe func(attemptCtx context.Context, endpoint *common.NodeUrl) error) (*common.NodeUrl, error) {
+	retries := se.retryLimit()
+	used := 0 // the retries this walk has spent
+	tried := make(map[string]struct{}, retries+1)
+	for {
+		tried[endpoint.Url] = struct{}{}
+		// A node that refuses the connection gives way to the next endpoint at once. The last
+		// attempt, the only one when no other endpoint is left or the limit allows no retry, waits
+		// for the node instead, as a subscribe with one attempt always did.
+		attemptCtx := ctx
+		if used < retries && se.untriedEndpointLeft(tried) {
+			attemptCtx = withDialGivingUpOnFailure(ctx)
+		}
+		err := subscribe(attemptCtx, endpoint)
+		if err == nil {
+			return endpoint, nil
+		}
+		// A client that left, or ran out of time, is served by no endpoint, and the next one
+		// would be charged with a failure it did not cause. So would every endpoint asked
+		// again with a request the node refused for good: one malformed subscribe would cost
+		// each of them a round trip and a failure in its score.
+		if ctx.Err() != nil || se.everyEndpointWouldRefuse(err) {
+			return nil, err
+		}
+		// An endpoint that failed this client is no longer its affinity, whether or not the walk
+		// goes on. Selection leaves a tried url out from the start, sticky one included, which
+		// holds within this walk only: left in place, the affinity would put the failed endpoint
+		// first again for the client's next subscribe, at the cost of one of that walk's attempts.
+		// A success rewrites the affinity to the endpoint that took the subscription.
+		if se.endpointFailed(err) {
+			se.stickyStore.DeleteProvider(clientKey, endpoint.Url)
+		}
+		// A write moves on only past an attempt that sent nothing. A relay of a write is not
+		// retried once it may have reached the node (relaypolicy's stateful guard), and a write
+		// subscription that drops is never restored (MAG-5331): either would be a second
+		// submission of a transaction that may already have executed.
+		if isWrite && !errors.Is(err, errSubscribeAttemptNotSent) {
+			return nil, err
+		}
+		// The retry limit bounds the walk: without it one subscribe could reach every paid
+		// backup, and a client whose endpoints drop packets would wait a connect timeout for each.
+		// A url whose pool had no room for the subscription was sent nothing, so moving past it
+		// spends no retry: the subscription goes to the next url at every limit, 0 included, as it
+		// did before the walk, when a full url's subscribe went on to another url.
+		spendsRetry := !reserveRefusedForRoom(err)
+		if spendsRetry && used >= retries {
+			return nil, err
+		}
+		next, selectErr := se.selectUntriedEndpoint(ctx, clientKey, tried)
+		if selectErr != nil {
+			// Every endpoint failed. The client gets the last one's error, which is also the
+			// attempt its relay record names.
+			return nil, err
+		}
+		// A url in rotation that refused for room answers the subscription itself rather than
+		// hand it to a url out of rotation, as selection places such a url before one out of
+		// rotation (refusing): the last chance is for when no url in rotation is left.
+		if se.refusedForRoom(endpoint.Url, err) && se.urlInRotation(endpoint.Url) && !se.urlInRotation(next.Url) {
+			return nil, err
+		}
+		if spendsRetry {
+			used++
+		}
+		utils.FormatWarning(se.logPrefix+": subscribe failed on an endpoint, trying the next", err,
+			utils.LogAttr("GUID", ctx),
+			utils.LogAttr("endpoint", sanitizeEndpointURL(endpoint.Url)),
+			utils.LogAttr("next", sanitizeEndpointURL(next.Url)),
+			utils.LogAttr("retry", used),
+			utils.LogAttr("retryLimit", retries),
+		)
+		endpoint = next
+	}
+}
+
+// reserveRefusedForRoom reports whether err, a failed subscribe attempt, is its url's pool refusing
+// the subscription a connection: every connection the pool may open already carries one
+// (ErrNoFreeUpstreamConnection). Nothing was sent to the node.
+func reserveRefusedForRoom(err error) bool {
+	return errors.Is(err, ErrNoFreeUpstreamConnection)
+}
+
+// refusedForRoom reports whether err, url's failed subscribe attempt, was refused for room: url's
+// pool had no connection free for it (ErrNoFreeUpstreamConnection), or url would refuse a new
+// subscription now (refusing), as a node at its subscriber limit does.
+func (se *subscriptionEndpoints) refusedForRoom(url string, err error) bool {
+	return errors.Is(err, ErrNoFreeUpstreamConnection) || (se.refusing != nil && se.refusing(url))
+}
+
+// urlInRotation reports whether url ranks in rotation now (SetURLLendRank); without a ranking every
+// url does.
+func (se *subscriptionEndpoints) urlInRotation(url string) bool {
+	lendRank := se.lendRank.Load()
+	return lendRank == nil || *lendRank == nil || (*lendRank)(url) == inRotationRank
+}
+
+// untriedEndpointLeft reports whether an endpoint not in tried is left for selectUntriedEndpoint to
+// pick, in rotation or not.
+func (se *subscriptionEndpoints) untriedEndpointLeft(tried map[string]struct{}) bool {
+	return len(se.endpointsSnapshot().without(tried).byURL) > 0
+}
+
+// retryLimit is the number of retries a new subscription gets after its first attempt fails.
+// A negative limit gives none, as it gives a relay none.
+func (se *subscriptionEndpoints) retryLimit() int {
+	limit := relaycore.RelayRetryLimit
+	if se.relayRetryLimit != nil {
+		limit = se.relayRetryLimit()
+	}
+	return max(limit, 0)
+}
+
+// errSubscribeAttemptNotSent is what a failed subscribe attempt's error Is when the attempt sent
+// the endpoint nothing: the router got no connection to it. The node cannot hold such a request,
+// so a write may be tried on another endpoint after it (subscribeWithFailover).
+var errSubscribeAttemptNotSent = errors.New("subscribe attempt not sent")
+
+// attemptNotSent marks err, a failed attempt that sent nothing, with errSubscribeAttemptNotSent,
+// keeping its text and its chain.
+func attemptNotSent(err error) error { return attemptNotSentError{err} }
+
+type attemptNotSentError struct{ error }
+
+func (e attemptNotSentError) Unwrap() error        { return e.error }
+func (e attemptNotSentError) Is(target error) bool { return target == errSubscribeAttemptNotSent }
+
+// nodeAnswerVerdict returns the error registry's verdict on the node's own answer that err, a
+// failed subscribe attempt, carries, and whether it carries one: a JSON-RPC error object
+// (WebSocket) or a gRPC status. The answer's type names its transport, whose registry rows read
+// it. The answer's own text is read, not err's: the wrapping is ours, not the node's. A JSON-RPC
+// answer is read as the relay path reads it (common.JSONRPCErrorText): an internal error's data
+// is part of its text, which is where CometBFT puts the reason, a subscribe query that does not
+// parse included. It is read in the chain's scope (common.ChainScopeOf), as the WebSocket manager
+// reads it to score the endpoint (subscribeRefusalVerdict), so the walk's end, the affinity and
+// the score agree.
+func (se *subscriptionEndpoints) nodeAnswerVerdict(err error) (common.NodeErrorClassification, bool) {
+	scope := common.ChainScopeOf(se.chainID)
+	var jsonRPCAnswer *rpcclient.JsonError
+	if errors.As(err, &jsonRPCAnswer) {
+		text := common.JSONRPCErrorText(jsonRPCAnswer.Code, jsonRPCAnswer.Message, jsonRPCAnswer.Data)
+		return common.ClassifyNodeErrorForRetryIn(scope, common.TransportJsonRPC, jsonRPCAnswer.Code, text), true
+	}
+	var grpcAnswer interface{ GRPCStatus() *status.Status }
+	if errors.As(err, &grpcAnswer) {
+		answer := grpcAnswer.GRPCStatus()
+		return common.ClassifyNodeErrorForRetryIn(scope, common.TransportGRPC, int(answer.Code()), answer.Message()), true
+	}
+	return common.NodeErrorClassification{}, false
+}
+
+// everyEndpointWouldRefuse reports whether err, a failed subscribe attempt, is a refusal every
+// endpoint would give the same request:
+//   - the request's own fault (requestFault), which the client is told is its to fix;
+//   - the node's own answer that the error registry rates non-retryable: the verdict an HTTP relay
+//     stops retrying on (invalid params).
+//
+// Anything else may succeed on another endpoint: a dial, handshake or transport failure, a
+// timeout, a rate limit (whatever the registry says of its retry, such as EVM's -32005, which is
+// this endpoint's limit), an answer the registry rates retryable (an unavailable node, a method
+// this node does not offer), or one it does not know.
+func (se *subscriptionEndpoints) everyEndpointWouldRefuse(err error) bool {
+	if requestFault(err) {
+		return true
+	}
+	verdict, answered := se.nodeAnswerVerdict(err)
+	return answered && verdict.IsNonRetryable && !verdict.IsRateLimited
+}
+
+// requestFault reports whether err, a failed gRPC subscribe attempt, is the request's own fault:
+// JSON the method's input message does not read, a binary request it does not decode, or a method
+// the node does not describe as server-streaming. The listener answers each with its own status,
+// not UNAVAILABLE, because a client that resubscribes with the same request gets the same answer
+// (chainlib.grpcSubscriptionStartStatus). Another endpoint would give it too.
+func requestFault(err error) bool {
+	return errors.Is(err, chainlib.ErrSubscriptionRequestNotValidJSON) ||
+		errors.Is(err, chainlib.ErrSubscriptionRequestDoesNotDecode) ||
+		errors.Is(err, chainlib.ErrSubscriptionMethodNotServerStreaming)
+}
+
+// endpointFailed reports whether err, a failed subscribe attempt, is the endpoint's own failure:
+// no answer came back (a dial, handshake or transport failure, a timeout), or the node answered
+// and the registry puts the endpoint at fault. An answer that is not its fault (a rate limit,
+// data it does not hold, one the registry does not know) may come from every endpoint alike. A
+// WebSocket upgrade answered with 429 is a rate limit too, though no JSON-RPC answer came back.
+func (se *subscriptionEndpoints) endpointFailed(err error) bool {
+	if errors.Is(err, common.StatusCodeError429) {
+		return false
+	}
+	verdict, answered := se.nodeAnswerVerdict(err)
+	return !answered || verdict.IsNodeAtFault
 }
 
 // notHeldOff returns the endpoints of tier that registry is not currently holding off for a
