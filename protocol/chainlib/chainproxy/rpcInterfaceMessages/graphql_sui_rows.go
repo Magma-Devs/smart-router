@@ -235,7 +235,9 @@ func suiSimulateObjectNotYetApplied(request *GraphQLMessage, replyError graphQLR
 // R-L). In order:
 //
 //	W1, W2  the write field ran, under any status: accepted.
-//	W3      HTTP 429, 401, 402, 403 (chapter 5.2): rejected, under its own status.
+//	W3      HTTP 401, 402, 403 (chapter 5.2): rejected, under its own status. HTTP 429: may have
+//	        run, since a gateway can throttle after it passed the write on (MAG-5122, as JSON-RPC
+//	        and Tendermint RPC read a 429).
 //	        A reply that is not a GraphQL response, or one with no error that still shows no run:
 //	        may have run.
 //	W4-W12  each error through the write rows. The copy is rejected only when every error is a
@@ -248,8 +250,10 @@ func suiWriteCopy(field *graphQLMutationField, body []byte, httpStatusCode int) 
 
 	is2xx := httpStatusCode == 0 || (httpStatusCode >= 200 && httpStatusCode < 300)
 	switch httpStatusCode {
-	case http.StatusTooManyRequests, http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden:
+	case http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden:
 		return graphQLWriteCopy{outcome: GraphQLWriteRejected, verdict: statusTableVerdict(httpStatusCode, extractErrorMessage(body, httpStatusCode))}
+	case http.StatusTooManyRequests:
+		return graphQLWriteCopy{outcome: GraphQLWriteMayHaveRun, verdict: statusTableVerdict(httpStatusCode, extractErrorMessage(body, httpStatusCode))}
 	}
 	if !isResponse || len(reply.errors) == 0 {
 		// Nothing a node sends when it refused the transaction: a gateway's page, a bare status, or
