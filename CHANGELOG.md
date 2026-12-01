@@ -8,6 +8,23 @@ Versions follow [Semantic Versioning](https://semver.org/). Commit hashes
 in `### Changes` link to the canonical commit on GitHub via reference-style
 links collected at the bottom of each section.
 
+## v1.7.5 — 2026-12-01
+
+### Highlights
+
+Version 1.7.5 adjusts upstream routing behavior to improve JSON-RPC read reliability when querying specific block heights. If a JSON-RPC read requests a block by its number and receives a `null` response, the router no longer immediately returns this empty result to the caller. Instead, the gateway now triggers a failover to ask one additional provider before finalizing the response. This prevents false negatives caused by lagging upstream nodes that have not yet indexed the newly requested block. Beyond this routing fix, the release streamlines the compiled production binary by removing embedded test code, consolidating test fakes into a single implementation per role, and dropping the unused chain-tracker API to reduce the overall deployment footprint.
+
+### Changes
+
+#### Bug fixes
+- refactor: move test code out of the router binary, drop unused chain-tracker API, and keep one test fake per role (MAG-4879) ([#772]) [`a7459dfd`]
+- fix(rpcsmartrouter,relaycore): ask one more provider when a JSON-RPC read gets null for a block named by its number (MAG-5933) ([#866]) [`e4d9b732`]
+
+[#772]: https://github.com/magma-Devs/smart-router/pull/772
+[#866]: https://github.com/magma-Devs/smart-router/pull/866
+[`a7459dfd`]: https://github.com/magma-Devs/smart-router/commit/a7459dfd49da318a7075f623c348fbb864e4cb91
+[`e4d9b732`]: https://github.com/magma-Devs/smart-router/commit/e4d9b732ccdf2b96de3c027cbd3ef7870fc76946
+
 ## v1.7.4 — 2026-12-01
 
 ### Highlights

@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
+	"github.com/magma-Devs/smart-router/protocol/chainlibtest"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils/rand"
@@ -33,7 +34,7 @@ func lavaSpecWriteParser(chainID, apiInterface string) func(t *testing.T) chainl
 	return func(t *testing.T) chainlib.ChainParser {
 		t.Helper()
 		noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-		chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(context.Background(), chainID, apiInterface, noop, nil, "../../", nil)
+		chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(context.Background(), chainID, apiInterface, noop, nil, "../../", nil)
 		if closeServer != nil {
 			t.Cleanup(closeServer)
 		}

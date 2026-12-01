@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
+	"github.com/magma-Devs/smart-router/protocol/chainlibtest/fixture"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
@@ -39,7 +40,7 @@ func tronServletErrorRouterAnswering(t *testing.T, optimizer routersession.Provi
 	const chainID = "TRXT"
 	chainParser, err := chainlib.NewChainParser(spectypes.APIInterfaceRest)
 	require.NoError(t, err)
-	chainParser.SetSpec(chainlib.CreateMockTronSpec(chainID))
+	chainParser.SetSpec(fixture.CreateMockTronSpec(chainID))
 
 	rpcEndpoint := &routersession.RPCEndpoint{ChainID: chainID, ApiInterface: spectypes.APIInterfaceRest}
 	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
