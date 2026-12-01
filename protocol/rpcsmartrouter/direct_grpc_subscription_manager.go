@@ -938,10 +938,11 @@ func (dgm *DirectGRPCSubscriptionManager) listenForUpstreamMessages(
 // An error about the request itself (InvalidArgument, NotFound, OutOfRange, AlreadyExists,
 // FailedPrecondition, Unimplemented) passes through with the upstream's code, message and details
 // (routersession.ClientStatus: the secrets withheld, as on a unary call, MAG-5129): the client sent
-// that request and can fix it, or retry on what the details say (an ErrorInfo reason). An error about the router's own credentials
-// or quota (PermissionDenied, Unauthenticated, ResourceExhausted) ends the client's stream
-// with Unavailable instead: the client can do nothing about it, and the upstream's text can
-// describe the router's key. Any other error is not a refusal and goes to a restore.
+// that request and can fix it, or retry on what the details say (an ErrorInfo reason). An error
+// about the router's own credentials or quota (routersession.NodeRefusesTheRouter) ends the client's
+// stream with Unavailable instead, as it ends a unary call: the client can do nothing about it, and
+// the upstream's text can describe the router's key. Any other error is not a refusal and goes to a
+// restore.
 func upstreamRefusal(err error) (error, bool) {
 	st, ok := status.FromError(err)
 	if !ok {
@@ -951,11 +952,11 @@ func upstreamRefusal(err error) (error, bool) {
 	case codes.InvalidArgument, codes.NotFound, codes.OutOfRange, codes.AlreadyExists,
 		codes.FailedPrecondition, codes.Unimplemented:
 		return routersession.ClientStatus(st).Err(), true
-	case codes.PermissionDenied, codes.Unauthenticated, codes.ResourceExhausted:
-		return errUpstreamRefused, true
-	default:
-		return nil, false
 	}
+	if routersession.NodeRefusesTheRouter(st.Code()) {
+		return errUpstreamRefused, true
+	}
+	return nil, false
 }
 
 // noteStreamRateLimit holds endpointURL off when a stream error is the upstream refusing the

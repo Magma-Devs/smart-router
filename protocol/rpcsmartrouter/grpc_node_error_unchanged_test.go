@@ -164,11 +164,13 @@ func TestGRPCNodeErrorMessageReachesTheClientAsWritten(t *testing.T) {
 }
 
 // The operator's key is withheld wherever the node repeats it, in the message as in the details,
-// and nothing else of the answer changes.
+// and nothing else of the answer changes. A refusal of the request that echoes the key: a refusal
+// of the router itself is not passed on at all
+// (TestGRPCNodeErrorThatRefusesTheRouterReachesTheClientAsUnavailable).
 func TestGRPCNodeErrorMasksTheKeyInMessageAndDetails(t *testing.T) {
 	const key = "mag5129-endtoend-key-58c1f0"
 	utils.RegisterSecrets(key)
-	answer := nodeStatus(t, codes.PermissionDenied, "api key "+key+" is not allowed",
+	answer := nodeStatus(t, codes.InvalidArgument, "api key "+key+" is not allowed",
 		&errdetails.ErrorInfo{Reason: "API_KEY_INVALID", Domain: "node.example", Metadata: map[string]string{"api_key": key, "plan": "free"}},
 		&errdetails.BadRequest{FieldViolations: []*errdetails.BadRequest_FieldViolation{{Field: "auth", Description: "unknown key " + key}}},
 	)
@@ -176,7 +178,7 @@ func TestGRPCNodeErrorMasksTheKeyInMessageAndDetails(t *testing.T) {
 	_, _, callErr := callRouterOverGRPC(t, startAnsweringGRPCNode(t, answer, nil, nil))
 
 	got := status.Convert(callErr)
-	require.Equal(t, codes.PermissionDenied, got.Code())
+	require.Equal(t, codes.InvalidArgument, got.Code())
 	require.Equal(t, "api key "+utils.RedactedMark+" is not allowed", got.Message())
 	details := got.Details()
 	require.Len(t, details, 2)
@@ -271,4 +273,26 @@ func TestGRPCNodeErrorFromEveryProviderReachesTheClientAsOneNodesReply(t *testin
 		}
 	}
 	require.Equal(t, len(nodes), providersAsked, "every provider answered, so there were details of three nodes to mix")
+}
+
+// A node's refusal of the router itself, its credentials or its quota (PermissionDenied,
+// Unauthenticated, ResourceExhausted), reaches the client as UNAVAILABLE with the router's one
+// sentence, as a stream the node ends that way does (MAG-5129): the client can do nothing about it,
+// and the node's message and details can describe the router's key, which the masking finds only
+// where it is configured or sits in a url. Neither reaches the client. A refusal of the request
+// itself still passes through whole (TestGRPCNodeErrorReachesTheClientUnchanged).
+func TestGRPCNodeErrorThatRefusesTheRouterReachesTheClientAsUnavailable(t *testing.T) {
+	for _, code := range []codes.Code{codes.PermissionDenied, codes.Unauthenticated, codes.ResourceExhausted} {
+		t.Run(code.String(), func(t *testing.T) {
+			answer := nodeStatus(t, code, "key sk-unconfigured-4f1c is over its plan",
+				&errdetails.ErrorInfo{Reason: "PLAN_EXCEEDED", Domain: "node.example", Metadata: map[string]string{"key": "sk-unconfigured-4f1c"}})
+
+			_, _, callErr := callRouterOverGRPC(t, startAnsweringGRPCNode(t, answer, nil, nil))
+
+			got := status.Convert(callErr)
+			require.Equal(t, codes.Unavailable, got.Code())
+			require.Equal(t, routersession.RouterRefusedMessage, got.Message(), "not the node's text")
+			require.Empty(t, got.Details(), "nor its details")
+		})
+	}
 }
