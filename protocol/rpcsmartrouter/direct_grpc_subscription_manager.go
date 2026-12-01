@@ -583,6 +583,22 @@ func (dgm *DirectGRPCSubscriptionManager) liveSubscriptionOn(hashedParams, url s
 	return onURL
 }
 
+// liveStreamIsOn reports whether a live stream for these params is open on url, displaced or not,
+// with sharing on: with it off no client joins a stream.
+func (dgm *DirectGRPCSubscriptionManager) liveStreamIsOn(hashedParams, url string) bool {
+	if !dgm.config.SubscriptionSharingEnabled {
+		return false
+	}
+	dgm.lock.RLock()
+	defer dgm.lock.RUnlock()
+	for _, live := range dgm.liveSubscriptions[hashedParams] {
+		if grpcEndpointURLOf(live) == url {
+			return true
+		}
+	}
+	return false
+}
+
 // openFailed ends a client's attempt to open a stream of its own that failed. With sharing on,
 // when a live stream for these params is left, displaced or not, the client joins it rather than
 // getting err: the WebSocket manager's last chance (openFailed there), for the same reasons. It
@@ -794,7 +810,26 @@ func (dgm *DirectGRPCSubscriptionManager) createNewSubscription(
 	// A write moves on only past an attempt that got no connection to its endpoint, the one failure
 	// marked as sending nothing below. Restoring a dropped subscription does not read isWrite yet:
 	// no catalogue method streams a write's outcome over gRPC.
+	firstURL := endpoint.Url
+	liveOnURL := false
+	var lastAttemptErr error
 	endpoint, err = dgm.subscribeWithFailover(ctx, clientKey, endpoint, isWrite, func(attemptCtx context.Context, endpoint *common.NodeUrl) (err error) {
+		// The walk moves on past a url that could not take the subscription, and a url it moves to
+		// can hold a live subscription for these params already: a displaced one, on the url out of
+		// rotation the walk reaches once the ones in rotation failed. A second one there would be a
+		// second stream on one node for one feed. So the walk ends there, sending nothing, and the
+		// client takes the last chance, as a failed open does (openFailed): it joins the live stream
+		// selection's walk reaches first, which stays displaced, so the next client tries the url in
+		// rotation again (MAG-5405). Nothing was sent, so the attempt records nothing.
+		if endpoint.Url != firstURL && dgm.liveStreamIsOn(hashedParams, endpoint.Url) {
+			liveOnURL = true
+			return nil
+		}
+		defer func() {
+			if err != nil {
+				lastAttemptErr = err
+			}
+		}()
 		// From here on the request goes to the endpoint: its pool dials it, reflection asks it for the
 		// method, and the stream opens on it.
 		sentAt := time.Now()
@@ -872,6 +907,10 @@ func (dgm *DirectGRPCSubscriptionManager) createNewSubscription(
 	})
 	if err != nil {
 		return nil, nil, err
+	}
+	if liveOnURL {
+		// The caller takes the last chance (openFailed) with the failure that moved the walk on.
+		return nil, nil, lastAttemptErr
 	}
 
 	// Generate IDs

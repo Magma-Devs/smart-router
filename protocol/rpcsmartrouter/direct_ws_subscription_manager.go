@@ -1297,7 +1297,26 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 		firstMsg    *rpcclient.JsonrpcMessage
 		msgChan     chan *rpcclient.JsonrpcMessage
 	)
+	firstURL := selectedEndpoint.Url
+	liveOnURL := false
+	var lastAttemptErr error
 	selectedEndpoint, err = dwsm.subscribeWithFailover(ctx, clientKey, selectedEndpoint, isWrite, func(_ context.Context, endpoint *common.NodeUrl) (err error) {
+		// The walk moves on past a url that could not take the subscription, and a url it moves to
+		// can hold a live subscription for these params already: a displaced one, on the url out of
+		// rotation the walk reaches once the ones in rotation failed. A second one there would be a
+		// second subscription on one node for one feed. So the walk ends there, sending nothing, and the
+		// client takes the last chance, as a failed open does (openFailed): it joins the live subscription
+		// selection's walk reaches first, which stays displaced, so the next client tries the url in
+		// rotation again (MAG-5405). Nothing was sent, so the attempt records nothing.
+		if endpoint.Url != firstURL && dwsm.liveSubscriptionIsOn(hashedParams, endpoint.Url) {
+			liveOnURL = true
+			return nil
+		}
+		defer func() {
+			if err != nil {
+				lastAttemptErr = err
+			}
+		}()
 		utils.FormatTrace("DirectWS: creating new upstream subscription",
 			utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
 			utils.LogAttr("endpoint", sanitizeEndpointURL(endpoint.Url)),
@@ -1357,6 +1376,9 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 	})
 	if err != nil {
 		return dwsm.openFailed(ctx, hashedParams, clientKey, holder, safeChannelSender, repliesChannel, requestID, err)
+	}
+	if liveOnURL {
+		return dwsm.openFailed(ctx, hashedParams, clientKey, holder, safeChannelSender, repliesChannel, requestID, lastAttemptErr)
 	}
 
 	// Store sticky session for client affinity
@@ -2023,6 +2045,19 @@ func (dwsm *DirectWSSubscriptionManager) joinLiveSubscriptionOn(
 		dwsm.reinstateSubscriptionLocked(onURL)
 	}
 	return dwsm.joinSubscriptionLocked(ctx, onURL, clientKey, holder, safeChannelSender, requestID)
+}
+
+// liveSubscriptionIsOn reports whether a live subscription for these params is open on url,
+// displaced or not.
+func (dwsm *DirectWSSubscriptionManager) liveSubscriptionIsOn(hashedParams, url string) bool {
+	dwsm.lock.RLock()
+	defer dwsm.lock.RUnlock()
+	for _, live := range dwsm.liveSubscriptions[hashedParams] {
+		if upstreamURLOf(live) == url {
+			return true
+		}
+	}
+	return false
 }
 
 // openFailed ends a client's attempt to open a subscription of its own that failed. Its pending
