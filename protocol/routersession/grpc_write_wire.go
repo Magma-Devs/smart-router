@@ -44,7 +44,7 @@ func (g *GRPCDirectRPCConnection) invokeTransaction(ctx context.Context, method 
 	if target.Hostname() == "" {
 		return nil, common.NewGRPCCallUndeliveredError(fmt.Errorf("gRPC transaction target has no host"), g.nodeUrl.Url)
 	}
-	secure := strings.EqualFold(target.Scheme, "grpcs") || g.nodeUrl.AuthConfig.GetUseTls()
+	secure := strings.EqualFold(target.Scheme, "grpcs") || g.nodeUrl.AuthConfig.GetUseTls() || g.poolTransportIsSecure()
 	target.Scheme = "http"
 	if secure {
 		target.Scheme = "https"
@@ -217,6 +217,21 @@ func (g *GRPCDirectRPCConnection) invokeTransaction(ctx context.Context, method 
 		return nil, g.transactionReplyLost(ctx, status.Error(codes.Internal, "transaction reply has no message"))
 	}
 	return &DirectRPCResponse{Data: reply, Metadata: headers, StatusCode: http.StatusOK}, nil
+}
+
+// grpcPoolTransport is the pooled connector's transport choice (chainproxy.GRPCConnector).
+type grpcPoolTransport interface{ TransportIsSecure() bool }
+
+// poolTransportIsSecure reports whether the pooled connection to this node uses TLS. The pool
+// upgrades a grpc:// endpoint that serves TLS on its own (createConnection), so the scheme and
+// use-tls alone can say plaintext for a node that only speaks TLS. A transaction is sent only
+// after a pooled client was checked out, so the pool's choice is already made.
+func (g *GRPCDirectRPCConnection) poolTransportIsSecure() bool {
+	g.connMu.RLock()
+	connector := g.connector
+	g.connMu.RUnlock()
+	pool, ok := connector.(grpcPoolTransport)
+	return ok && pool.TransportIsSecure()
 }
 
 func grpcWireMetadata(header http.Header) metadata.MD {
