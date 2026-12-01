@@ -104,6 +104,15 @@ func (v Verdict) Classified() *RouterError {
 // ClassifyInOrder runs the order on record, a reply to the request ctx describes, with the chain's
 // policy (nil for a chain without one) and family.
 func ClassifyInOrder(policy *spectypes.ErrorsSection, family ChainFamily, record ErrorRecord, ctx ReplyContext) Verdict {
+	return ClassifyInOrderIn(policy, FamilyScope(family), record, ctx)
+}
+
+// ClassifyInOrderIn is ClassifyInOrder in the chain's scope, as ClassifyErrorIn is ClassifyError's: a
+// caller that knows the chain passes ChainScopeOf, so the router's rows read the EVM node software's
+// words on a chain of another family that serves EVM JSON-RPC. The prefix and the XRP rows read the
+// family.
+func ClassifyInOrderIn(policy *spectypes.ErrorsSection, scope ChainScope, record ErrorRecord, ctx ReplyContext) Verdict {
+	family := scope.Family
 	if verdict, ok := ClassifyPrefix(policy, family, record, ctx); ok {
 		return verdict
 	}
@@ -115,7 +124,7 @@ func ClassifyInOrder(policy *spectypes.ErrorsSection, family ChainFamily, record
 			return specRowVerdict(StageSpecRow, row)
 		}
 	}
-	return Verdict{Stage: StageRouterRows, RouterError: ClassifyRecord(family, record)}
+	return Verdict{Stage: StageRouterRows, RouterError: ClassifyRecordIn(scope, record)}
 }
 
 // ClassifyPrefix is §3.2 steps 1 to 3 alone: ok is false when the prefix leaves the reply to the

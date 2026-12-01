@@ -193,7 +193,7 @@ func (rpcss *RPCSmartRouterServer) ServeRPCRequests(
 	rpcss.rpcSmartRouterLogs = rpcSmartRouterLogs
 	rpcss.chainParser = chainParser
 	rpcss.sharedState = sharedState
-	rpcss.wsSubscriptionManager = wsSubscriptionManager
+	rpcss.setWSSubscriptionManager(wsSubscriptionManager)
 	rpcss.debugRelays = cmdFlags.DebugRelays
 	rpcss.enableSelectionStats = cmdFlags.EnableSelectionStats
 
@@ -1289,7 +1289,13 @@ func (rpcss *RPCSmartRouterServer) sendCraftedRelays(retries int, initialRelays 
 	// Cancellable, so the RelayProcessor built from it has a Done to give up on. Without one, an
 	// attempt that finishes after this function returns can park forever in SetResponse — the
 	// internal path has no client to disconnect and no deadline of its own to close the context.
-	ctx, cancel := context.WithCancel(utils.WithUniqueIdentifier(context.Background(), utils.GenerateUniqueIdentifier()))
+	// The router's own relays: the ones until the relays monitor's first healthy verdict are
+	// boot's, the later ones probes (MAG-5598).
+	source := common.ErrorSourceProbe
+	if initialRelays {
+		source = common.ErrorSourceBoot
+	}
+	ctx, cancel := context.WithCancel(common.WithErrorSource(utils.WithUniqueIdentifier(context.Background(), utils.GenerateUniqueIdentifier()), source))
 	defer cancel()
 	ok, relay, chainMessage, _ := rpcss.craftRelay(ctx)
 	if !ok {
@@ -4632,6 +4638,9 @@ func (rpcss *RPCSmartRouterServer) runProbeLoop(ctx context.Context, cadence tim
 	if rpcss.sessionManager == nil || rpcss.endpointChainTrackerManager == nil {
 		return
 	}
+	// What the loop meets is the router's own probe, never a client's (MAG-5598). A cycle sends
+	// nothing that reaches a counted error today; the tag keeps it so if one ever does.
+	ctx = common.WithErrorSource(ctx, common.ErrorSourceProbe)
 	if cadence <= 0 {
 		cadence = defaultProbeCadence
 	}
@@ -6862,7 +6871,7 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 			)
 		} else {
 			common.LogCodedError("direct RPC relay error", err, classified,
-				rpcss.listenEndpoint.ChainID, 0, err.Error(),
+				rpcss.listenEndpoint.ChainID, common.ErrorOriginOf(ctx, rpcss.listenEndpoint.ApiInterface), 0, err.Error(),
 				utils.LogAttr("endpoint", singleConsumerSession.Parent.PublicAddress),
 			)
 		}
