@@ -33,7 +33,7 @@ import (
 // gRPC test service — programmatic proto descriptors for unit testing
 // ---------------------------------------------------------------------------
 //
-// The test gRPC spec (specs/grpctest.json) references
+// The test gRPC spec (testdata/specs/grpctest.json) references
 // routertest.v1.BlockService/GetLatestBlock. For gRPC reflection to resolve
 // this service, we register a FileDescriptorProto in the global proto
 // registry at init time. The mock handler uses dynamicpb messages so that
@@ -372,8 +372,11 @@ func CreateChainLibMocks(
 	}
 
 	// Load specs from all directories so cross-directory imports (e.g. COSMOSHUB -> COSMOSSDK50) resolve.
+	// The test-only specs (GRPCTEST) sit in testdata/specs/, out of the example specs a local image
+	// copies (MAG-5601).
 	spec, err := specutils.GetSpecFromLocalDirs([]string{
 		getToTopMostPath + "specs/",
+		getToTopMostPath + "testdata/specs/",
 	}, specIndex)
 	if err != nil {
 		cancelConnector()
@@ -385,6 +388,14 @@ func CreateChainLibMocks(
 	if err != nil {
 		cancelConnector()
 		return nil, nil, nil, nil, nil, err
+	}
+	testSpecs, err := specutils.GetAllSpecsFromLocalDir(getToTopMostPath + "testdata/specs/")
+	if err != nil {
+		cancelConnector()
+		return nil, nil, nil, nil, nil, err
+	}
+	for index, testSpec := range testSpecs {
+		catalog[index] = testSpec
 	}
 	common.RegisterChainFamilies(catalog)
 	common.RegisterEVMJSONRPCChain(spec)

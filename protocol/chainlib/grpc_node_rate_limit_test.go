@@ -58,7 +58,7 @@ func TestGrpcChainProxy_RateLimitWaitIsReadFromHeaderOrTrailer(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			t.Cleanup(cancel)
 
-			spec, err := specutils.GetSpecFromLocalDirs([]string{"../../specs/"}, "GRPCTEST")
+			spec, err := specutils.GetSpecFromLocalDirs([]string{"../../testdata/specs/"}, "GRPCTEST")
 			require.NoError(t, err)
 			chainParser, err := NewChainParser(spectypes.APIInterfaceGrpc)
 			require.NoError(t, err)
