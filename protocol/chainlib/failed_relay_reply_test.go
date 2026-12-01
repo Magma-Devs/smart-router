@@ -124,6 +124,30 @@ func TestFailedRelayReply_NoAnswer(t *testing.T) {
 	require.NotContains(t, restError.Error, "SECRETKEY")
 }
 
+// MAG-5200: a reset names both ends of the connection. The reply keeps the node's host and
+// address and the kind of failure, so a caller can tell which vendor failed, and drops the
+// router's own address, on every shape that carries the sentence.
+func TestFailedRelayReply_NoAnswerHidesTheRoutersOwnAddress(t *testing.T) {
+	reset := common.ClientFacingError{
+		Cause:           `http request failed: Post "https://node.example.com/v2/SECRETKEY": read tcp 10.42.1.188:58708->203.0.113.7:443: read: connection reset by peer`,
+		RouterErrorCode: 1005,
+		RouterErrorName: "PROTOCOL_CONNECTION_RESET",
+	}
+	want := `no answer from upstream: http request failed: Post "https://node.example.com/[redacted]": read tcp 203.0.113.7:443: read: connection reset by peer`
+
+	reply, ok := buildFailedRelayReply(noUpstreamAnswer(502, reset), "5907", []byte(`{"jsonrpc":"2.0","id":1}`), noAnswerJsonRpc)
+	require.True(t, ok)
+	require.Equal(t, want, decodeEnvelope(t, reply.body).Error.Message)
+
+	reply, ok = buildFailedRelayReply(noUpstreamAnswer(502, reset), "5907", nil, noAnswerJsonError)
+	require.True(t, ok)
+	var restError struct {
+		Error string `json:"error"`
+	}
+	require.NoError(t, json.Unmarshal(reply.body, &restError))
+	require.Equal(t, want, restError.Error)
+}
+
 // A batch that no provider answered gets a batch reply: the router's no-answer error once for each
 // request that has an id, under that id. One object with id null matched none of the requests.
 func TestFailedRelayReply_NoAnswerToABatchIsABatchReply(t *testing.T) {

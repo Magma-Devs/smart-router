@@ -1628,6 +1628,20 @@ func RedactSocketAddresses(text string) string {
 	return socketAddressInText.ReplaceAllString(text, "[address]")
 }
 
+// localSocketAddressInText is the router's own end of a connection where Go's net package writes
+// both ends ("read tcp <router>-><node>: ..."): the address in front of "->", after the operation
+// and the network. Group 1 is the operation and the network, which are kept.
+var localSocketAddressInText = regexp.MustCompile(`\b((?:read|write|dial|close) (?:tcp|udp)[46]? )(?:\[[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*(?:%[0-9A-Za-z._~%-]*)?\]|\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?->`)
+
+// WithoutLocalSocketAddress removes the router's own end of a connection from text, and keeps the
+// node's end: "read tcp 10.42.1.188:58708->203.0.113.7:443" becomes "read tcp
+// 203.0.113.7:443". The node's host and address tell a caller which vendor failed; the router's
+// own address only tells them how the router is deployed (MAG-5200). A dial, which names only the
+// node's end, is not changed.
+func WithoutLocalSocketAddress(text string) string {
+	return localSocketAddressInText.ReplaceAllString(text, "${1}")
+}
+
 // RedactNodeAddress replaces the address of the node at nodeURL in text with "[address]": the url's
 // host where text names the node by it (nodeHostInText), with its port when one follows, and each
 // IP address with its port (RedactSocketAddresses), which is how a dial names the address a host
