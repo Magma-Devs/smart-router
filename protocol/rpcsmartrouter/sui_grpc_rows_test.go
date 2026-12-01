@@ -163,9 +163,6 @@ func TestRelayEnd_SuiGRPCWrites(t *testing.T) {
 		reply    string
 		nodeErr  error
 		wantCode codes.Code
-		// wantMessage is the message the client gets, when it is not the node's own: a throttle
-		// passes no node text (routersession.RouterRefusalStatus, MAG-5129).
-		wantMessage string
 	}{
 		{name: "sui_grpc_execute_accepted", reply: suiGRPCExecutedSuccess},
 		{name: "sui_grpc_execute_ran_and_failed", reply: suiGRPCExecutedFailure},
@@ -173,7 +170,7 @@ func TestRelayEnd_SuiGRPCWrites(t *testing.T) {
 		{name: "sui_grpc_execute_refused_before_submission", nodeErr: status.Error(codes.InvalidArgument, "invalid transaction: missing field `kind`"), wantCode: codes.InvalidArgument},
 		{name: "sui_grpc_execute_lock_conflict", nodeErr: status.Error(codes.FailedPrecondition, "Failed to sign transaction by a quorum of validators because of locked objects. Conflicting Transactions:\n{}"), wantCode: codes.FailedPrecondition},
 		{name: "sui_grpc_execute_no_finality", nodeErr: status.Error(codes.Unavailable, "timed-out before finality could be reached"), wantCode: codes.Unavailable},
-		{name: "sui_grpc_execute_throttled", nodeErr: status.Error(codes.ResourceExhausted, "Validators overloaded"), wantCode: codes.ResourceExhausted, wantMessage: routersession.NodeThrottledMessage},
+		{name: "sui_grpc_execute_throttled", nodeErr: status.Error(codes.ResourceExhausted, "Validators overloaded"), wantCode: codes.ResourceExhausted},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var reply []byte
@@ -191,11 +188,7 @@ func TestRelayEnd_SuiGRPCWrites(t *testing.T) {
 			err := client.Invoke(callCtx, "/"+suiGRPCExecuteMethod, request, &got, grpc.ForceCodec(stalledReflectionCodec{}))
 			if tc.nodeErr != nil {
 				require.Equal(t, tc.wantCode, status.Code(err), "the node's status reached the client")
-				wantMessage := status.Convert(tc.nodeErr).Message()
-				if tc.wantMessage != "" {
-					wantMessage = tc.wantMessage
-				}
-				require.Equal(t, wantMessage, status.Convert(err).Message(), "and its message, as the node wrote it unless it throttled")
+				require.Equal(t, status.Convert(tc.nodeErr).Message(), status.Convert(err).Message(), "and its message, as the node wrote it")
 			} else {
 				require.NoError(t, err)
 				require.Equal(t, reply, got, "the node's reply reached the client as it sent it")

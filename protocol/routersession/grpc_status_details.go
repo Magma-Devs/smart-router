@@ -41,41 +41,19 @@ func (r *GRPCNodeErrorResponse) Status() *status.Status {
 // that way ends with its own.
 const RouterRefusedMessage = "upstream refused the request"
 
-// NodeThrottledMessage is the one sentence a client's single-reply call ends with, under
-// RESOURCE_EXHAUSTED, when the node throttled it (RouterRefusalStatus).
-const NodeThrottledMessage = "upstream is throttling requests"
-
-// RouterRefusalStatus is the status a client's single-reply call ends with when the node's status
-// refuses the router itself (NodeRefusesTheRouter), and false for any other status, which passes on
-// as the node sent it (ClientStatus). Neither the node's message nor its details are passed on, as a
-// stream the node ends that way passes neither (MAG-5129): they can describe the router's key, which
-// the masking finds only where it is configured or sits in a url.
-//
-// A refusal of the router's credentials (PermissionDenied, Unauthenticated) is UNAVAILABLE, as on a
-// stream: the client can do nothing about it. A throttle (ResourceExhausted) keeps its code: a client
-// backs off on it, where it retries UNAVAILABLE at once, and a write's throttle may have run (Sui's
-// rows read "Validators overloaded" that way, MAG-5186).
-func RouterRefusalStatus(code codes.Code) (*status.Status, bool) {
+// RouterRefusalStatus is the status a client's single-reply call ends with when the node refused the
+// router's credentials (PermissionDenied, Unauthenticated): UNAVAILABLE with RouterRefusedMessage, as
+// on a stream, and none of the node's message or details, which can describe the router's key where
+// the masking does not find it (MAG-5129). The client can do nothing about such a refusal. ok is
+// false for any other status, which passes on as the node sent it (ClientStatus): ResourceExhausted
+// among them, a throttle the client backs off on, or grpc-go's own "received message larger than
+// max", which the client fixes by asking for less.
+func RouterRefusalStatus(code codes.Code) (st *status.Status, ok bool) {
 	switch code {
 	case codes.PermissionDenied, codes.Unauthenticated:
 		return status.New(codes.Unavailable, RouterRefusedMessage), true
-	case codes.ResourceExhausted:
-		return status.New(codes.ResourceExhausted, NodeThrottledMessage), true
 	default:
 		return nil, false
-	}
-}
-
-// NodeRefusesTheRouter reports whether a node's status refuses the router itself, its credentials or
-// its quota: PermissionDenied, Unauthenticated, ResourceExhausted. Such a status is not passed on to
-// the client: the client can do nothing about it, and the node's message and details can describe
-// the router's key, which the masking finds only where it is configured or sits in a url (MAG-5129).
-func NodeRefusesTheRouter(code codes.Code) bool {
-	switch code {
-	case codes.PermissionDenied, codes.Unauthenticated, codes.ResourceExhausted:
-		return true
-	default:
-		return false
 	}
 }
 

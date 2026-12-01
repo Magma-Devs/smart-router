@@ -165,8 +165,8 @@ func TestGRPCNodeErrorMessageReachesTheClientAsWritten(t *testing.T) {
 
 // The operator's key is withheld wherever the node repeats it, in the message as in the details,
 // and nothing else of the answer changes. A refusal of the request that echoes the key: a refusal
-// of the router itself passes no text at all
-// (TestGRPCNodeErrorThatRefusesTheRouterReachesTheClientWithoutItsText).
+// of the router's credentials passes no text at all
+// (TestGRPCNodeErrorThatRefusesTheRoutersCredentialsReachesTheClientWithoutItsText).
 func TestGRPCNodeErrorMasksTheKeyInMessageAndDetails(t *testing.T) {
 	const key = "mag5129-endtoend-key-58c1f0"
 	utils.RegisterSecrets(key)
@@ -275,32 +275,40 @@ func TestGRPCNodeErrorFromEveryProviderReachesTheClientAsOneNodesReply(t *testin
 	require.Equal(t, len(nodes), providersAsked, "every provider answered, so there were details of three nodes to mix")
 }
 
-// A node's refusal of the router itself, its credentials or its quota (PermissionDenied,
-// Unauthenticated, ResourceExhausted), reaches the client with neither the node's message nor its
-// details, as a stream the node ends that way does (MAG-5129): they can describe the router's key,
-// which the masking finds only where it is configured or sits in a url. A refusal of the router's
-// credentials is UNAVAILABLE, as on a stream; a throttle keeps its code, which a client backs off on.
-// A refusal of the request itself still passes through whole (TestGRPCNodeErrorReachesTheClientUnchanged).
-func TestGRPCNodeErrorThatRefusesTheRouterReachesTheClientWithoutItsText(t *testing.T) {
-	for _, tc := range []struct {
-		code        codes.Code
-		wantCode    codes.Code
-		wantMessage string
-	}{
-		{codes.PermissionDenied, codes.Unavailable, routersession.RouterRefusedMessage},
-		{codes.Unauthenticated, codes.Unavailable, routersession.RouterRefusedMessage},
-		{codes.ResourceExhausted, codes.ResourceExhausted, routersession.NodeThrottledMessage},
-	} {
-		t.Run(tc.code.String(), func(t *testing.T) {
-			answer := nodeStatus(t, tc.code, "key sk-unconfigured-4f1c is over its plan",
-				&errdetails.ErrorInfo{Reason: "PLAN_EXCEEDED", Domain: "node.example", Metadata: map[string]string{"key": "sk-unconfigured-4f1c"}})
+// A node's refusal of the router's credentials (PermissionDenied, Unauthenticated) reaches the client
+// as UNAVAILABLE with the router's sentence, and with neither the node's message nor its details, as
+// a stream the node ends that way does (MAG-5129): the client can do nothing about it, and the node's
+// text can describe the router's key, which the masking finds only where it is configured or sits in
+// a url. RESOURCE_EXHAUSTED passes through unchanged, as on main: a throttle the client backs off on,
+// or grpc-go's own "received message larger than max", which it fixes by asking for less. A refusal of
+// the request itself passes through whole too (TestGRPCNodeErrorReachesTheClientUnchanged).
+func TestGRPCNodeErrorThatRefusesTheRoutersCredentialsReachesTheClientWithoutItsText(t *testing.T) {
+	for _, code := range []codes.Code{codes.PermissionDenied, codes.Unauthenticated} {
+		t.Run(code.String(), func(t *testing.T) {
+			answer := nodeStatus(t, code, "key sk-unconfigured-4f1c is not allowed",
+				&errdetails.ErrorInfo{Reason: "KEY_REVOKED", Domain: "node.example", Metadata: map[string]string{"key": "sk-unconfigured-4f1c"}})
 
 			_, _, callErr := callRouterOverGRPC(t, startAnsweringGRPCNode(t, answer, nil, nil))
 
 			got := status.Convert(callErr)
-			require.Equal(t, tc.wantCode, got.Code())
-			require.Equal(t, tc.wantMessage, got.Message(), "not the node's text")
+			require.Equal(t, codes.Unavailable, got.Code())
+			require.Equal(t, routersession.RouterRefusedMessage, got.Message(), "not the node's text")
 			require.Empty(t, got.Details(), "nor its details")
+		})
+	}
+	for name, message := range map[string]string{
+		"a throttle":               "rate limit exceeded for this plan",
+		"a message over the limit": "grpc: received message larger than max (4194305 vs. 4194304)",
+	} {
+		t.Run(name, func(t *testing.T) {
+			answer := nodeStatus(t, codes.ResourceExhausted, message, &errdetails.QuotaFailure{Violations: []*errdetails.QuotaFailure_Violation{{Subject: "plan", Description: "per-second limit"}}})
+
+			_, _, callErr := callRouterOverGRPC(t, startAnsweringGRPCNode(t, answer, nil, nil))
+
+			got := status.Convert(callErr)
+			require.Equal(t, codes.ResourceExhausted, got.Code(), "%v", callErr)
+			require.Equal(t, message, got.Message(), "the node's text, as it wrote it")
+			requireSameDetails(t, answer, got)
 		})
 	}
 }
