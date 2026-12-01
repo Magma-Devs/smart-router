@@ -630,8 +630,8 @@ text, with the two exceptions step 2 and step 3 name.
 
 ### 5.4 Bundled policies only (v1)
 
-- The router reads error policies only from the specs it bundles: the lava-specs commit its release
-  names (`specs/SPEC_COMMIT`, §6). A loaded source (`--use-static-spec`, a URL or a folder)
+- The router reads error policies only from the specs it bundles: the lava-specs commit its image
+  carries (its `SPEC_COMMIT`, §6). A loaded source (`--use-static-spec`, a URL or a folder)
   supplies api definitions only. Its `errors` sections are ignored, and the router logs each chain
   whose loaded section differs from the bundled one.
 - The trade: a new or changed row reaches routers only with a release that bundles it (a lava-specs
@@ -702,18 +702,25 @@ keep the connection rules.
 - `schema_version` changes only when an older router can't read the format; the class vocabulary
   is part of the format. `compatibility.json` at the lava-specs root:
   `{ "schema_versions": { "1": { "min_router": "v1.8.0" } } }`.
-- Each router release names one lava-specs commit in `specs/SPEC_COMMIT` and ships its files.
-  `make specs` fills `specs/` from it; CI compares byte-for-byte. Router CI runs the validator over
-  every bundled section. `grpctest.json` moves to a test fixture directory. Release notes name the
-  pair.
+- Each router image bundles one lava-specs commit. Until MAG-2673's versioning lands, it is the
+  commit lava-specs main had when the image was built (Avi and Nimrod, 1 Dec), so nothing is
+  committed in this repository and nothing has to be kept in sync. `scripts/fetch-lava-specs.sh`
+  resolves the ref, a build input whose default is `main`, to one commit once per build, so every
+  platform's image carries the same specs, and stages its top-level files with a `SPEC_COMMIT`
+  naming it. The release and CI images hold them at `/smart-router/specs` (`--bundled-spec-dir`)
+  and carry the commit in the label `com.magmadevs.lava-specs.commit`; the release notes name the
+  pair. A rebuild of a release passes the commit its notes named. Router CI runs the validator over
+  lava-specs main, the specs the next image bundles (MAG-5604). `grpctest.json` moves to a test
+  fixture directory.
 - Tags, the change log per tag, pinned loading of a tenant's own source and the dashboard view of
   the loaded version are MAG-2673's (Nimrod, in the epic). Once it lands, `SPEC_COMMIT` is the
   commit of the tag the release names, and the release notes name the tag.
 - No `--use-static-spec` → bundled specs (today the router refuses to start,
   `CreateSmartRouterEndpoint`). `--use-static-spec` still takes any URL or folder, unpinned: its api
   definitions load as today under the write-method lock (§5.3), and its `errors` sections are
-  ignored (§5.4). So a spec PR's rows are tested against a router whose `specs/` holds the PR's
-  commit (`make specs` from it), never through `--use-static-spec`.
+  ignored (§5.4). So a spec PR's rows are tested against a router image built on the PR's commit
+  (`scripts/fetch-lava-specs.sh` with that commit), never through `--use-static-spec`. A router run
+  outside its image has no bundle: it needs `--use-static-spec`, as before.
 - At boot the router logs the spec source it loaded (bundled, a URL or a folder) and the commit it
   resolved to, and exports `smartrouter_spec_source_info{kind, source, commit}` = 1. The commit is
   the bundled `SPEC_COMMIT`, the commit a repository archive names, or `unknown` (a folder without
@@ -742,9 +749,9 @@ keep the connection rules.
    them): infra's SLA query (`docs/SLA-QUERIES.md`), its `scripts/investigate.py`, and the
    dashboard's error pivots (`apps/api/src/services/metrics-detail.ts`); otherwise probes, boot,
    polls and subscriptions land in the SLA's error number.
-3. Bundled specs and fallback: `compatibility.json`, `SPEC_COMMIT`, `make specs`,
-   folder-matches-commit check, bundled specs in the image, source fallback, the loaded-source log
-   and gauge (§6, §5.6); the Helm default and its fleet rollout (§6; MAG-5601).
+3. Bundled specs and fallback: `compatibility.json`, the image build pulling one lava-specs commit
+   with its `SPEC_COMMIT`, source fallback, the loaded-source log and gauge (§6, §5.6); the Helm
+   default and its fleet rollout (§6; MAG-5601).
 4. The validator: `cmd/specvalidate`, the schema, `spec_guards.yml` jobs, owner-review and evidence
    checks (§4, §8.1); the router-owned set exported with each verdict's class and reason, and the
    class checks (§4.1).
