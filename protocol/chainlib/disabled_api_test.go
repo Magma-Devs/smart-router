@@ -174,10 +174,10 @@ func TestDisabledApi_NameReadersSkipIt(t *testing.T) {
 // missed the lookup and was relayed as a Default- api, as a disabled api was before MAG-4185. Its
 // apis are now kept as disabled entries, and nothing else of the collection loads.
 
-// TEMPO's shape: an importing spec that disables ETH1's bundler collection without listing its
-// methods, built on the real ETH1 and expanded the way the router expands specs at boot. The
-// collection inherits ETH1's five enabled ERC-4337 apis, so only the collection says they are off.
-func TestDisabledCollection_InheritedCollectionIsRefused(t *testing.T) {
+// tempoCatalog is the real ETH1 plus TEMPO's shape: a spec that imports ETH1 and disables its
+// bundler collection without listing the methods. It returns that collection too.
+func tempoCatalog(t *testing.T) (map[string]spectypes.Spec, *spectypes.ApiCollection) {
+	t.Helper()
 	specs, err := specutils.GetAllSpecsFromFile("../../specs/ethereum.json")
 	require.NoError(t, err)
 	bundler := jsonrpcCollection("bundler")
@@ -189,6 +189,25 @@ func TestDisabledCollection_InheritedCollectionIsRefused(t *testing.T) {
 		Imports:        []string{"ETH1"},
 		ApiCollections: []*spectypes.ApiCollection{bundler, jsonrpcCollection("")},
 	}
+	return specs, bundler
+}
+
+// expandedJSONRPCParser expands index from specs the way the router does at boot and loads it in a JSON-RPC parser.
+func expandedJSONRPCParser(t *testing.T, specs map[string]spectypes.Spec, index string) *JsonRPCChainParser {
+	t.Helper()
+	spec, err := specutils.ExpandSpecWithDependencies(specs, index)
+	require.NoError(t, err)
+	parser, err := NewJrpcChainParser()
+	require.NoError(t, err)
+	parser.SetSpec(*spec)
+	return parser
+}
+
+// TEMPO's shape, built on the real ETH1 and expanded the way the router expands specs at boot. The
+// disabled collection inherits ETH1's five enabled ERC-4337 apis, so only the collection says they
+// are off.
+func TestDisabledCollection_InheritedCollectionIsRefused(t *testing.T) {
+	specs, bundler := tempoCatalog(t)
 	spec, err := specutils.ExpandSpecWithDependencies(specs, "TEMPO")
 	require.NoError(t, err)
 	require.False(t, bundler.Enabled)
@@ -219,6 +238,69 @@ func TestDisabledCollection_InheritedCollectionIsRefused(t *testing.T) {
 	require.False(t, ok)
 	_, ok = parser.verifications[VerificationKey{Addon: "bundler"}]
 	require.False(t, ok)
+}
+
+var erc4337Methods = []string{
+	"eth_sendUserOperation", "eth_estimateUserOperationGas", "eth_getUserOperationByHash",
+	"eth_getUserOperationReceipt", "eth_supportedEntryPoints",
+}
+
+// TEMPOT's shape: a spec that imports TEMPO and declares no bundler collection. Expansion dropped
+// TEMPO's disabled one, so TEMPOT relayed the ERC-4337 methods as Default- apis. It now carries the
+// collection, still disabled, and refuses them, while nothing else about TEMPOT changes.
+func TestDisabledCollection_ImportedCollectionIsRefused(t *testing.T) {
+	specs, _ := tempoCatalog(t)
+	specs["TEMPOT"] = spectypes.Spec{
+		Index:          "TEMPOT",
+		Name:           "tempo testnet",
+		Enabled:        true,
+		Imports:        []string{"TEMPO"},
+		ApiCollections: []*spectypes.ApiCollection{jsonrpcCollection("")},
+	}
+	parser := expandedJSONRPCParser(t, specs, "TEMPOT")
+
+	for _, method := range erc4337Methods {
+		_, err := parseJSONRPC(t, parser, method)
+		require.ErrorContains(t, err, "api is disabled", method)
+	}
+	msg, err := parseJSONRPC(t, parser, "eth_chainId")
+	require.NoError(t, err)
+	require.Equal(t, "eth_chainId", msg.GetApi().Name)
+	msg, err = parseJSONRPC(t, parser, "vendor_somethingElse")
+	require.NoError(t, err)
+	require.True(t, strings.HasPrefix(msg.GetApi().Name, DefaultApiName))
+	require.False(t, parser.isAddon("bundler"), "the carried collection is not served")
+}
+
+// A spec that imports TEMPO and declares the bundler collection enabled serves what it declares,
+// whatever TEMPO says. Expansion never fills an enabled collection from a disabled one, so a method
+// it does not declare again stays undeclared and is relayed as a Default- api, as before.
+func TestDisabledCollection_ReenabledByImporterIsServed(t *testing.T) {
+	specs, _ := tempoCatalog(t)
+	specs["TEMPOT"] = spectypes.Spec{
+		Index:   "TEMPOT",
+		Name:    "tempo testnet",
+		Enabled: true,
+		Imports: []string{"TEMPO"},
+		ApiCollections: []*spectypes.ApiCollection{
+			jsonrpcCollection("bundler", &spectypes.Api{
+				Name:         "eth_supportedEntryPoints",
+				Enabled:      true,
+				ComputeUnits: 10,
+				BlockParsing: spectypes.BlockParser{ParserArg: []string{""}, ParserFunc: spectypes.PARSER_FUNC_EMPTY},
+			}),
+			jsonrpcCollection(""),
+		},
+	}
+	parser := expandedJSONRPCParser(t, specs, "TEMPOT")
+
+	msg, err := parseJSONRPC(t, parser, "eth_supportedEntryPoints")
+	require.NoError(t, err)
+	require.Equal(t, "eth_supportedEntryPoints", msg.GetApi().Name)
+	require.True(t, parser.isAddon("bundler"))
+	msg, err = parseJSONRPC(t, parser, "eth_sendUserOperation")
+	require.NoError(t, err)
+	require.Equal(t, DefaultApiName+"eth_sendUserOperation", msg.GetApi().Name)
 }
 
 // A method that a disabled collection and an enabled one both declare is served whichever loads
