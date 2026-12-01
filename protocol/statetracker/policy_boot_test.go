@@ -2,10 +2,12 @@ package statetracker
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -13,6 +15,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	"github.com/magma-Devs/smart-router/protocol/specvalidate"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
+	"github.com/magma-Devs/smart-router/utils"
 )
 
 // recordingParser is a real parser that keeps the spec the boot path hands it.
@@ -86,7 +89,8 @@ func TestStaticSpecLoadDropsASectionThatFailsValidation(t *testing.T) {
 				rules = append(rules, finding.Rule)
 			}
 			require.Contains(t, rules, tc.rule)
-			require.Nil(t, spec.Errors, "the parser never sees a section the check refused")
+			require.True(t, spec.Errors.Refused(), "the parser never sees a section the check refused")
+			require.False(t, spec.Errors.Inherits(), "nor its parents' rows: refused is not \"no section\"")
 			require.NotEmpty(t, spec.ApiCollections, "the chain's apis load as before")
 		})
 	}
@@ -117,20 +121,50 @@ func TestStaticSpecLoadTakesADependantDownWithItsParent(t *testing.T) {
 	report, spec := loadPolicy(t, "POLCHILD", badParent, child, unrelated)
 	require.Equal(t, specvalidate.ReasonDependencyInvalid, report.Policy.Reason)
 	require.Equal(t, "POLPARENT", report.Policy.Findings[0].Spec, "the finding names the parent that failed")
-	require.Nil(t, spec.Errors, "one choice per chain: its own valid rows go with its parent's")
+	require.True(t, spec.Errors.Refused(), "one choice per chain: its own valid rows go with its parent's")
+	require.Empty(t, spec.Errors.Rows)
+	require.False(t, spec.Errors.Inherits(), "and the parent's failing rows don't come back through inheritance")
 
 	report, spec = loadPolicy(t, "POLOTHER", badParent, child, unrelated)
 	require.Empty(t, report.Policy.Reason)
 	require.NotNil(t, spec.Errors)
 }
 
-// The bundled specs carry no errors section, and a chain with none, its own or imported, is not a
-// fallback: ETH1 loads with no reason to report.
-func TestStaticSpecLoadOfABundledSpecWithoutASectionIsNoFallback(t *testing.T) {
+// A real chain spec with an errors section (the validator's SOLANA fixture: three rows) loads through
+// the boot path with its policy standing and its rows intact.
+func TestStaticSpecLoadOfASpecWithASectionKeepsItsRows(t *testing.T) {
 	chainParser, err := chainlib.NewChainParser(spectypes.APIInterfaceJsonRPC)
 	require.NoError(t, err)
-	report, err := LoadStaticSpecs(context.Background(), chainParser, []string{"../../specs/"},
-		routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: spectypes.APIInterfaceJsonRPC}, "", "")
+	parser := &recordingParser{ChainParser: chainParser}
+	report, err := LoadStaticSpecs(context.Background(), parser, []string{"../specvalidate/testdata/specs/solana.json"},
+		routersession.RPCEndpoint{ChainID: "SOLANA", ApiInterface: spectypes.APIInterfaceJsonRPC}, "", "")
 	require.NoError(t, err)
-	require.False(t, report.Policy.Fallback())
+	require.False(t, report.Policy.Fallback(), "%v", report.Policy.Findings)
+	require.Len(t, parser.set, 1)
+	require.False(t, parser.set[0].Errors.Refused())
+	require.Len(t, parser.set[0].Errors.Rows, 3)
+}
+
+// The warning names each finding with its rule. The log redacts anything shaped like a scheme-less
+// url, which a rule id written "4.1/class" is, so the line writes it "§4.1 class".
+func TestStaticSpecLoadLogsEachFindingWithItsRule(t *testing.T) {
+	utils.EnableDebugLogBuffer(256)
+	t.Cleanup(utils.DisableDebugLogBuffer)
+	utils.ClearDebugLogBuffer()
+
+	loadPolicy(t, "POLLOG", policySpec("POLLOG", "", `{"schema_version": 1, "rows": [{"id": "pol.a", "interface": "jsonrpc", "code": 1, "error": "CHAIN_SOLANA_A", "class": "C6", "source": "s"}]}`))
+
+	var findings string
+	for _, line := range utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 256) {
+		record := map[string]any{}
+		if json.Unmarshal(line, &record) != nil {
+			continue
+		}
+		if message, _ := record["message"].(string); strings.HasPrefix(message, "Chain's errors section failed validation") && record["chain_id"] == "POLLOG" {
+			findings, _ = record["findings"].(string)
+		}
+	}
+	require.NotEmpty(t, findings, "the warning is logged with its findings")
+	require.Contains(t, findings, "POLLOG pol.a: [§4.1 class]")
+	require.NotContains(t, findings, "redacted")
 }

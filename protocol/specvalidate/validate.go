@@ -57,6 +57,16 @@ type Finding struct {
 	Detail string `json:"detail"`
 }
 
+// LogString is String for a log line. The log redacts anything shaped like a scheme-less url, and a
+// rule id ("4.1/class") is one, so the rule is written "§4.1 class".
+func (f Finding) LogString() string {
+	rule := "§" + strings.Replace(f.Rule, "/", " ", 1)
+	if f.Item == "" {
+		return fmt.Sprintf("%s: [%s] %s", f.Spec, rule, f.Detail)
+	}
+	return fmt.Sprintf("%s %s: [%s] %s", f.Spec, f.Item, rule, f.Detail)
+}
+
 func (f Finding) String() string {
 	if f.Item == "" {
 		return fmt.Sprintf("%s: [%s] %s", f.Spec, f.Rule, f.Detail)

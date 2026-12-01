@@ -157,17 +157,17 @@ func LoadStaticSpecs(ctx context.Context, chainParser chainlib.ChainParser, spec
 	if policy.Fallback() {
 		findings := make([]string, 0, len(policy.Findings))
 		for _, finding := range policy.Findings {
-			findings = append(findings, finding.String())
+			findings = append(findings, finding.LogString())
 		}
 		utils.FormatWarning("Chain's errors section failed validation: the chain runs on the router's own error rules (reduced coverage)", nil,
 			utils.LogAttr("chain_id", rpcEndpoint.ChainID),
 			utils.LogAttr("api_interface", rpcEndpoint.ApiInterface),
 			utils.LogAttr("reason", policy.Reason),
 			utils.LogAttr("findings", strings.Join(findings, "; ")))
-		// The spec is already expanded, so nil here is the chain's whole policy gone, rows and shapes,
-		// not "no section of its own, inherit the parents'": a reader must take Policy.Fallback() as
-		// that choice and never resolve inheritance again from the nil (MAG-5606).
-		spec.Errors = nil
+		// Not nil: a nil section is "none of its own, inherit the parents'", and expansion leaves the
+		// chain's own section in place, so a reader resolving inheritance would bring the parents'
+		// rows back. The refused section inherits nothing, rows or shapes (MAG-5606 reads it).
+		spec.Errors = spectypes.RefusedErrorsSection()
 	}
 
 	chainParser.SetSpec(*spec)
