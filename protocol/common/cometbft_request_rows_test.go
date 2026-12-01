@@ -26,6 +26,9 @@ func TestCometBFTRequestRows(t *testing.T) {
 		{"query too long", "maximum query length exceeded", RouterErrorUserInvalidParams},
 		{"query syntax, tx_search", "offset 9: got TNumber, wanted TTag", RouterErrorUserInvalidParams},
 		{"query syntax, subscribe", "failed to parse query: offset 3: unexpected operator =", RouterErrorUserInvalidParams},
+		// v0.37 parses a query with a PEG parser, whose error starts on a line of its own.
+		{"query syntax, subscribe (v0.37)", "failed to parse query: \nparse error near Unknown (line 1 symbol 1 - line 1 symbol 11):\n\"\\\"tm.event==\\\"\"\n", RouterErrorUserInvalidParams},
+		{"query syntax, tx_search (v0.37)", "\nparse error near value (line 1 symbol 10 - line 1 symbol 11):\n\"=\"\n", RouterErrorUserInvalidParams},
 		{"query character", "invalid input ! at offset 4", RouterErrorUserInvalidParams},
 		{"query that does not compile", "compile tm.event > 'x': invalid op/arg combination (>, TString)", RouterErrorUserInvalidParams},
 		{"no evidence", "no evidence was provided", RouterErrorUserInvalidParams},

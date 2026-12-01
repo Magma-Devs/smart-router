@@ -226,6 +226,8 @@ type ChainFamily int
 // ChainFamilyUnknown is a sentinel returned for chains with no chain family (GetChainFamily).
 // Tier-2 lookups against this value intentionally miss so classification falls through
 // to transport-scoped Tier-1 matchers instead of inheriting another family's semantics.
+// The REST chain rows are the exception: a chain with no family reads every node software's
+// (chainInterfaceErrorMappings), as every chain did before MAG-5253.
 // Defined explicitly as -1 to avoid colliding with the iota-numbered real families below.
 const ChainFamilyUnknown ChainFamily = -1
 
@@ -508,7 +510,8 @@ func GetChainFamily(chainID string) (ChainFamily, bool) {
 // or ChainFamilyUnknown if the chain is not registered. Defaulting to a concrete
 // family (e.g. EVM) would silently inherit that family's Tier-2 matchers for
 // unregistered chains — the sentinel ensures Tier-2 lookups miss and classification
-// falls back to transport-scoped Tier-1 matchers instead.
+// falls back to transport-scoped Tier-1 matchers instead. On REST the sentinel reads every
+// node software's REST chain rows first (chainInterfaceErrorMappings).
 func GetChainFamilyOrDefault(chainID string) ChainFamily {
 	if family, ok := GetChainFamily(chainID); ok {
 		return family

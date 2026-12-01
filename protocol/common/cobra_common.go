@@ -119,6 +119,7 @@ const (
 	BanDurationForWebsocketRateLimitExceededFlag = "ban-duration-for-websocket-rate-limit-exceeded"
 	LimitParallelWebsocketConnectionsPerIpFlag   = "limit-parallel-websocket-connections-per-ip"
 	WebsocketTrustedProxiesFlag                  = "websocket-trusted-proxies"
+	WebsocketUpstreamConnectionsPerURLFlag       = "websocket-upstream-connections-per-url"
 	LimitWebsocketIdleTimeFlag                   = "limit-websocket-connection-idle-time"
 	WebsocketKeepAliveIntervalFlag               = "websocket-keep-alive-interval"
 	WebsocketWriteTimeoutFlag                    = "websocket-write-timeout"
