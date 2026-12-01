@@ -219,7 +219,9 @@ const (
 	// a chain that subscribes (MissingWebsocket). Nothing ran; no retry can fix it.
 	CheckMissingURL = "missing-url"
 	// CheckNotRun is a check its pass never started, because the provider's
-	// verification deadline had passed. It says nothing about the check itself.
+	// verification deadline had passed, or an add-on or extension check that could
+	// not run because no provider of the chain has given a definition of the method
+	// it calls (MAG-5134, R&D rule 7). It says nothing about the check itself.
 	CheckNotRun = "not-run"
 )
 
@@ -1401,7 +1403,8 @@ func admit(outcomes []nodeUrlOutcome, logRefusals bool) (ProviderAdmission, erro
 				case service == "" || severity == spectypes.ParseValue_Fail:
 					held = append(held, check.verification.Name)
 				default:
-					admission.fail(outcome.url, service, check.verification.Name)
+					// Refused as not run: it is no failed run of the check (R&D rule 7).
+					admission.fail(outcome.url, service, CheckNotRun)
 					if logRefusals {
 						utils.FormatWarning("refusing one service for this url until its check can run: no provider of the chain has given a definition of the method it calls", check.err,
 							utils.LogAttr("url", outcome.url.String()),

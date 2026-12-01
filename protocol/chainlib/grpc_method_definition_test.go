@@ -151,6 +151,7 @@ func TestGrpcChainProxy_ResolveMethod_NoneAnywhereIsInconclusiveOnlyWhenTheLooku
 		name             string
 		node             func(t *testing.T) grpcurl.DescriptorSource
 		descriptorSource string
+		descriptorSet    string
 		path             string
 		inconclusive     bool
 		rateLimited      bool
@@ -173,10 +174,16 @@ func TestGrpcChainProxy_ResolveMethod_NoneAnywhereIsInconclusiveOnlyWhenTheLooku
 		{name: "reflection without the service", node: func(t *testing.T) grpcurl.DescriptorSource { return reflectingNodeSource(t, true) }, path: "bank.Query/Params"},
 		{name: "reflection with the service, without the method", node: bank, path: "bank.Query/Missing"},
 		{name: "reflection: the symbol is not a service", node: bank, path: "bank.ParamsRequest/Params"},
+		// hybrid with no descriptor-set-path runs as reflection alone (HybridWithoutPath): its
+		// reflection is its whole descriptor source, and its answer decides, as reflection's does.
+		{name: "hybrid without a path, reflection without the service", node: func(t *testing.T) grpcurl.DescriptorSource { return reflectingNodeSource(t, true) }, descriptorSource: common.GrpcDescriptorSourceHybrid, path: "bank.Query/Params"},
+		{name: "hybrid without a path, reflection with the service, without the method", node: bank, descriptorSource: common.GrpcDescriptorSourceHybrid, path: "bank.Query/Missing"},
+		{name: "hybrid with a descriptor set: its reflection's miss does not decide", node: func(t *testing.T) grpcurl.DescriptorSource { return reflectingNodeSource(t, true) }, descriptorSource: common.GrpcDescriptorSourceHybrid, descriptorSet: "/etc/router/bank.protoset", path: "bank.Query/Params", inconclusive: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cp := chainProxyWithStore(routersession.NewChainDescriptors(), time.Second)
 			cp.NodeUrl.GrpcConfig.DescriptorSource = tc.descriptorSource
+			cp.NodeUrl.GrpcConfig.DescriptorSetPath = tc.descriptorSet
 			_, _, err := cp.resolveMethod(context.Background(), tc.node(t), tc.path)
 			require.Error(t, err)
 			if tc.rateLimited {
@@ -309,6 +316,7 @@ func TestAdmit_AnAddOnCheckThatCannotRunCostsOnlyItsAddOn(t *testing.T) {
 
 	fails := admitWith(errors.New("pruned: no state at block 0x0"))
 	require.False(t, servesArchive(fails), "a failed archive check refuses the archive service")
+	require.Equal(t, []RefusedService{{Service: "archive", Check: "pruning"}}, fails.Refused(), "under the check that failed")
 	require.False(t, fails.URLHeld(0), "and holds nothing")
 	require.False(t, fails.URLRefused(0), "base traffic stays")
 
@@ -322,6 +330,8 @@ func TestAdmit_AnAddOnCheckThatCannotRunCostsOnlyItsAddOn(t *testing.T) {
 	require.False(t, cannotRun.URLHeld(0), "and only that: the url is not held")
 	require.False(t, cannotRun.URLRefused(0), "base traffic stays in rotation")
 	require.False(t, cannotRun.RefusalRan(), "it is no strike")
+	require.Equal(t, []RefusedService{{Service: "archive", Check: CheckNotRun}}, cannotRun.Refused(),
+		"refused as a check that did not run, which no failed-check counter counts (R&D rule 7)")
 	require.True(t, cannotRun.AwaitsDefinition(), "the chain verifies it again once it gains the definition")
 	require.NotEmpty(t, cannotRun.Retries())
 
