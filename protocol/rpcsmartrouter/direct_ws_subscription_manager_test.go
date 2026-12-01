@@ -84,6 +84,19 @@ type mockSubscriptionServer struct {
 	// rejectSubscribes makes the node answer every subscribe with a JSON-RPC error, which is
 	// a failed subscribe rather than a subscription that ends later (MAG-2685).
 	rejectSubscribes atomic.Bool
+
+	// subscribeRefusal, when set, is the JSON-RPC error object the node answers every subscribe
+	// with instead: which refusal it is decides whether the router may try another endpoint
+	// (MAG-4730).
+	subscribeRefusal atomic.Pointer[rpcclient.JsonError]
+
+	// dropSubscribes makes the node read a subscribe and drop the socket without answering it,
+	// as a node that crashes or a proxy that cuts the connection does: the request reached it.
+	dropSubscribes atomic.Bool
+
+	// acceptedDials counts the connections the node accepted.
+	acceptedDials atomic.Int32
+
 	// rejectWith is the error object a rejected subscribe is answered with; nil keeps the
 	// default, -32601 naming the method.
 	rejectWith atomic.Pointer[map[string]interface{}]
@@ -126,6 +139,7 @@ func (ms *mockSubscriptionServer) handleWS(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	defer conn.Close()
+	ms.acceptedDials.Add(1)
 	ms.lock.Lock()
 	ms.conns = append(ms.conns, conn)
 	ms.lock.Unlock()
@@ -176,6 +190,25 @@ func (ms *mockSubscriptionServer) handleWS(w http.ResponseWriter, r *http.Reques
 				"jsonrpc": "2.0",
 				"id":      req.ID,
 				"result":  true,
+			}
+			respBytes, _ := json.Marshal(response)
+			ms.safeWriteMessage(conn, websocket.TextMessage, respBytes)
+			continue
+		}
+
+		if ms.dropSubscribes.Load() {
+			return // the subscribe arrived; the deferred close drops the socket unanswered
+		}
+
+		if refusal := ms.subscribeRefusal.Load(); refusal != nil {
+			errorObject := map[string]interface{}{"code": refusal.Code, "message": refusal.Message}
+			if refusal.Data != nil {
+				errorObject["data"] = refusal.Data
+			}
+			response := map[string]interface{}{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"error":   errorObject,
 			}
 			respBytes, _ := json.Marshal(response)
 			ms.safeWriteMessage(conn, websocket.TextMessage, respBytes)

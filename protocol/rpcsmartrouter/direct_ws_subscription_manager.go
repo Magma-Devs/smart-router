@@ -352,7 +352,7 @@ func NewDirectWSSubscriptionManager(
 		chainID:              chainID,
 		apiInterface:         apiInterface,
 		subscriptionEndpoints: newSubscriptionEndpoints("DirectWS",
-			"no WebSocket endpoints available (primary and backup both exhausted)",
+			"no WebSocket endpoints available (primary and backup both exhausted)", chainID,
 			wsEndpoints, wsBackupEndpoints, optimizer),
 		config:          config,
 		rateLimiter:     NewClientRateLimiter(config),
@@ -984,6 +984,17 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 		return nil, nil, utils.FormatError("could not marshal params", err)
 	}
 
+	// A subscribe rpcclient cannot build is the same on every endpoint: refused here, before an
+	// endpoint is selected, dialed or charged a failure for it (subscribeParamsError). An XRP Ledger
+	// subscribe is not built by rpcclient.Subscribe: its params are read and refused below
+	// (rippledSubscriptionParams, rippledSubscribeRefusal).
+	if !dwsm.rippledConvention() {
+		if err := subscribeParamsError(subscriptionParams); err != nil {
+			dwsm.metricsManager.SetFailedWsSubscriptionRequestMetric(dwsm.chainID, dwsm.apiInterface)
+			return nil, nil, fmt.Errorf("the subscribe request cannot be built: %w", err)
+		}
+	}
+
 	// Extract the subscription method from the API definition
 	// - EVM chains use "eth_subscribe"
 	// - Tendermint uses "subscribe"
@@ -1177,74 +1188,84 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 
 	// No active subscription found, create new one
 	// Select best endpoint using sticky session, optimizer, or first available
-	startTime := time.Now()
-	var selectedEndpoint *common.NodeUrl
-	var pool *UpstreamWSPool
-	var conn *UpstreamWSConnection
+	selectedEndpoint, err := dwsm.selectEndpoint(ctx, clientKey)
+	if err != nil {
+		dwsm.settlePendingSubscription(hashedParams, false)
+		dwsm.metricsManager.SetFailedWsSubscriptionRequestMetric(dwsm.chainID, dwsm.apiInterface)
+		return nil, nil, fmt.Errorf("failed to select WebSocket endpoint: %w", err)
+	}
+
+	// Subscribe upstream there, or on the next endpoint while one cannot take the
+	// subscription (subscribeWithFailover). Each attempt reports its outcome against its own
+	// endpoint, to the relay record, the optimizer and the hold-off.
+	//
 	// Selection leaves out a url that would refuse the subscription (refusesSubscription), an
 	// XRP Ledger url whose every connection is taken among them, so the subscription goes to a url
 	// with room, a backup's included, and past the client's affinity when that names the full url.
 	// The pool can still find its url full, when another subscribe took the last place after
-	// selection chose it. Nothing was sent (ErrNoFreeUpstreamConnection), and the subscription is
-	// placed by selection again, which now leaves that url out; a url it hands out again is one
-	// every url would refuse, and then the refusal stands.
-	refused := map[string]bool{}
-	for {
-		selectedEndpoint, err = dwsm.selectEndpoint(ctx, clientKey)
-		if err != nil {
-			dwsm.settlePendingSubscription(hashedParams, false)
-			dwsm.metricsManager.SetFailedWsSubscriptionRequestMetric(dwsm.chainID, dwsm.apiInterface)
-			return nil, nil, fmt.Errorf("failed to select WebSocket endpoint: %w", err)
-		}
-
+	// selection chose it. Nothing was sent (ErrNoFreeUpstreamConnection), so the walk moves on, as it
+	// does past any attempt that sent nothing, a write's included, and selection leaves the url out
+	// as one this subscribe tried.
+	var (
+		pool        *UpstreamWSPool
+		conn        *UpstreamWSConnection
+		upstreamSub *rpcclient.ClientSubscription
+		firstMsg    *rpcclient.JsonrpcMessage
+		msgChan     chan *rpcclient.JsonrpcMessage
+	)
+	selectedEndpoint, err = dwsm.subscribeWithFailover(ctx, clientKey, selectedEndpoint, isWrite, func(_ context.Context, endpoint *common.NodeUrl) (err error) {
 		utils.FormatTrace("DirectWS: creating new upstream subscription",
 			utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
-			utils.LogAttr("endpoint", sanitizeEndpointURL(selectedEndpoint.Url)),
+			utils.LogAttr("endpoint", sanitizeEndpointURL(endpoint.Url)),
 		)
+		startTime := time.Now()
 
-		// Get or create upstream pool for selected endpoint
-		pool = dwsm.GetOrCreatePool(selectedEndpoint)
+		// Get or create upstream pool for the endpoint
+		pool = dwsm.GetOrCreatePool(endpoint)
 
 		// Get a connection, with this subscription's slot counted on it already (see
 		// ReserveConnectionForSubscription); every failure below releases the slot.
 		conn, err = pool.ReserveConnectionForSubscription(ctx)
-		if err == nil {
-			break
+		if err != nil {
+			dwsm.noteSubscribeFailure(endpoint.Url, err)
+			// A subscribe the router refused itself sent nothing, so its record names no upstream.
+			if !subscribeNeverSent(err) {
+				chainlib.SubscriptionUpstreamFrom(ctx).Sent(dwsm.endpointNames.name(endpoint.Url), startTime, time.Since(startTime), err)
+			}
+			// No connection, so the subscribe was never sent: a write may go to the next endpoint.
+			return attemptNotSent(fmt.Errorf("failed to get WebSocket connection: %w", err))
 		}
-		dwsm.noteSubscribeFailure(selectedEndpoint.Url, err)
-		if errors.Is(err, ErrNoFreeUpstreamConnection) && !refused[selectedEndpoint.Url] {
-			refused[selectedEndpoint.Url] = true
-			continue
-		}
-		// A subscribe the router refused itself sent nothing, so its record names no upstream.
-		if !subscribeNeverSent(err) {
-			chainlib.SubscriptionUpstreamFrom(ctx).Sent(dwsm.endpointNames.name(selectedEndpoint.Url), startTime, time.Since(startTime), err)
-		}
-		dwsm.settlePendingSubscription(hashedParams, false)
-		dwsm.metricsManager.SetFailedWsSubscriptionRequestMetric(dwsm.chainID, dwsm.apiInterface)
-		return nil, nil, fmt.Errorf("failed to get WebSocket connection: %w", err)
-	}
 
-	// Create upstream subscription
-	upstreamSub, firstMsg, msgChan, err := dwsm.createUpstreamSubscription(ctx, conn, subscriptionParams, subscribeMethod)
-	if err == nil || !subscribeNeverSent(err) {
-		chainlib.SubscriptionUpstreamFrom(ctx).Sent(dwsm.endpointNames.name(selectedEndpoint.Url), startTime, time.Since(startTime), err)
-	}
+		// Create upstream subscription
+		upstreamSub, firstMsg, msgChan, err = dwsm.createUpstreamSubscription(ctx, conn, subscriptionParams, subscribeMethod)
+		if err == nil || !subscribeNeverSent(err) {
+			chainlib.SubscriptionUpstreamFrom(ctx).Sent(dwsm.endpointNames.name(endpoint.Url), startTime, time.Since(startTime), err)
+		}
+		if err != nil {
+			pool.NotifySubscriptionRemoved(conn)
+			dwsm.noteSubscribeFailure(endpoint.Url, err)
+			err = fmt.Errorf("failed to create upstream subscription: %w", err)
+			if subscribeNeverSent(err) {
+				// The router gave up before sending anything: a write may go to the next endpoint.
+				return attemptNotSent(err)
+			}
+			return err
+		}
+
+		// Report success to optimizer. The endpoint answered, so any standing rate-limit
+		// hold-off for it is stale, and so is one for subscriptions alone.
+		dwsm.holdoffs().RecordAnswer(endpoint.Url, endpoint.Url)
+		dwsm.subscriptionHoldoffs().RecordAnswer(endpoint.Url, endpoint.Url)
+		if dwsm.optimizer != nil {
+			latency := time.Since(startTime)
+			dwsm.optimizer.AppendRelayData(endpoint.Url, latency, 1, 0) // cu=1, syncBlock=0 (unknown)
+		}
+		return nil
+	})
 	if err != nil {
-		pool.NotifySubscriptionRemoved(conn)
-		dwsm.noteSubscribeFailure(selectedEndpoint.Url, err)
 		dwsm.settlePendingSubscription(hashedParams, false)
 		dwsm.metricsManager.SetFailedWsSubscriptionRequestMetric(dwsm.chainID, dwsm.apiInterface)
-		return nil, nil, fmt.Errorf("failed to create upstream subscription: %w", err)
-	}
-
-	// Report success to optimizer. The endpoint answered, so any standing rate-limit
-	// hold-off for it is stale, and so is one for subscriptions alone.
-	dwsm.holdoffs().RecordAnswer(selectedEndpoint.Url, selectedEndpoint.Url)
-	dwsm.subscriptionHoldoffs().RecordAnswer(selectedEndpoint.Url, selectedEndpoint.Url)
-	if dwsm.optimizer != nil {
-		latency := time.Since(startTime)
-		dwsm.optimizer.AppendRelayData(selectedEndpoint.Url, latency, 1, 0) // cu=1, syncBlock=0 (unknown)
+		return nil, nil, err
 	}
 
 	// Store sticky session for client affinity
@@ -1993,6 +2014,29 @@ func (dwsm *DirectWSSubscriptionManager) createUpstreamSubscription(
 	}
 
 	return sub, firstMsg, msgChan, nil
+}
+
+// subscribeParamsError returns why rpcclient.Subscribe refuses params before it sends anything,
+// or nil: params that do not parse, an object without a string "query" (the shape Tendermint
+// names a subscription by), or a value that is neither an array, an object nor absent. Such a
+// subscribe is the same on every endpoint. It follows Subscribe's own checks, and
+// TestSubscribeParamsError_AgreesWithRPCClient pins the two together.
+func subscribeParamsError(params []byte) error {
+	var value interface{}
+	if err := json.Unmarshal(params, &value); err != nil {
+		return fmt.Errorf("params do not parse: %w", err)
+	}
+	switch p := value.(type) {
+	case nil, []interface{}:
+		return nil
+	case map[string]interface{}:
+		if _, named := p["query"].(string); !named {
+			return errors.New(`a params object names its subscription with a string "query"`)
+		}
+		return nil
+	default:
+		return fmt.Errorf("params of type %T", value)
+	}
 }
 
 // upstreamErrSource is the minimal slice of *rpcclient.ClientSubscription that
