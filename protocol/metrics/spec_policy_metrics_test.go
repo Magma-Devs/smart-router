@@ -3,33 +3,18 @@ package metrics
 import (
 	"testing"
 
-	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
 
 var testPolicyReasons = []string{"schema_unknown", "rule_violation", "dependency_invalid", "interface_not_bundled"}
 
-func newSmartRouterForSpecPolicyTest() *SmartRouterMetricsManager {
-	return &SmartRouterMetricsManager{
-		specPolicyFallback: prometheus.NewGaugeVec(
-			prometheus.GaugeOpts{Name: "t_sr_spec_policy_fallback"},
-			[]string{"spec", "apiInterface", "reason"},
-		),
-		specErrorsSectionDropped: prometheus.NewCounterVec(
-			prometheus.CounterOpts{Name: "t_sr_spec_errors_section_dropped_total"},
-			[]string{"chain_id", "reason"},
-		),
-		urlToProviderNames: make(map[string][]string),
-	}
-}
-
 // The boot check's gauge reads 1 only for the chain, interface and reason that fell back, and 0 for
 // every other reason and every chain whose policy stands, all written at boot (PRD §5.6, §8.3;
 // MAG-5847). The counter counts a chain's drop once, however many of its interfaces load it, and
 // holds a 0 series for each reason of every chain.
 func TestSetSpecPolicyFallback_PublishesEveryReasonAndCountsADropOncePerChain(t *testing.T) {
-	m := newSmartRouterForSpecPolicyTest()
+	m := newTestMetricsManager(t)
 
 	m.SetSpecPolicyFallback("POLBAD", "jsonrpc", testPolicyReasons, "rule_violation")
 	m.SetSpecPolicyFallback("POLBAD", "rest", testPolicyReasons, "rule_violation")
