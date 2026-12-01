@@ -173,6 +173,18 @@ type RouterError struct {
 	// transaction we cannot prove undelivered may already be broadcast.
 	MayHaveReachedNode bool
 
+	// WriteNotRun reports that a node that answers a write with this verdict did not run it: the
+	// caller's mistake (a request the node cannot read), the node's word that it does not serve the
+	// method (-32601, -32004), or the chain's refusal of the transaction before it reaches the
+	// network (insufficient funds, an underpriced fee, a full mempool, a failed preflight). A write
+	// copy's JSON-RPC reply under a status other than a 2xx, 401, 402, 403 and 429 is the node's answer
+	// only with such a verdict (rpcsmartrouter's writeNotRunBy, MAG-5232). Every other verdict leaves
+	// that copy one that may have run, a row added later included until it is flagged here: a data
+	// scope or throttle verdict, what the registry cannot read, the transaction already known or
+	// processed, and a nonce or sequence already used, which may be this very transaction's, landed
+	// through another copy.
+	WriteNotRun bool
+
 	// Class and Reason are a chain's own verdict's rulebook class and, on C3, its reason (PRD §2.3,
 	// §4.1, §7 Step 1): set where the verdict is registered, on a verdict that one family's table
 	// names and no other router code does, and the class this verdict's flags give (C2 not

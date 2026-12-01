@@ -173,7 +173,9 @@ func TestJSONRPCWrite_UnknownOutcomeIsTheRoutersReply(t *testing.T) {
 // nothing of the transaction (geth answers a request of its own that timed out with -32002), a write's
 // conservatism the session's score does not share. A node's own answer under a 5xx ("insufficient funds",
 // bitcoind's -26) goes back as it came only when no copy may have run
-// (TestJSONRPCWrite_ANodesJSONRPCReplyIsForwardedAsToday): beside a 503 page the outcome is unknown.
+// (TestJSONRPCWrite_ANodesJSONRPCReplyIsForwardedAsToday): beside a 503 page the outcome is unknown. So
+// is a reply that says the transaction's slot is used ("nonce too low") under a 503 beside one: a copy
+// that may have run decides first, and main's handling of that reply holds only when none may have.
 func TestJSONRPCWrite_AGatewaysJSONRPCErrorUnderA5xxIsNotTheNodesAnswer(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
@@ -189,6 +191,8 @@ func TestJSONRPCWrite_AGatewaysJSONRPCErrorUnderA5xxIsNotTheNodesAnswer(t *testi
 		unavailable = `{"jsonrpc":"2.0","id":77,"error":{"code":-32002,"message":"request timed out"}}`
 		// The chain's verdict, which goes back as it came only when no copy may have run.
 		insufficientFunds = `{"jsonrpc":"2.0","id":77,"error":{"code":-32000,"message":"insufficient funds for gas * price + value"}}`
+		// A reply the results manager flags as saying the slot is used.
+		nonceTooLow = `{"jsonrpc":"2.0","id":77,"error":{"code":-32000,"message":"nonce too low"}}`
 	)
 	upstream := func(status int, body string) func(t *testing.T) string {
 		return func(t *testing.T) string { return answeringUpstream(t, status, body, "application/json") }
@@ -208,6 +212,7 @@ func TestJSONRPCWrite_AGatewaysJSONRPCErrorUnderA5xxIsNotTheNodesAnswer(t *testi
 		{"jsonrpc: every copy 503 with -32001", evmWrite, true, []func(t *testing.T) string{upstream(503, notFound), upstream(503, notFound)}},
 		{"jsonrpc: a 503 with -32002 beside a 503 page", evmWrite, true, []func(t *testing.T) string{upstream(503, unavailable), upstream(503, down)}},
 		{"jsonrpc: a node's insufficient funds under a 503 beside a 503 page", evmWrite, true, []func(t *testing.T) string{upstream(503, insufficientFunds), upstream(503, down)}},
+		{"jsonrpc: a nonce too low under a 503 beside a 503 page", evmWrite, true, []func(t *testing.T) string{upstream(503, nonceTooLow), upstream(503, down)}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			upstreams := make([]string, len(c.upstreams))
@@ -545,6 +550,52 @@ func TestTendermintWrite_ACommitThatMayStillLandIsUnknown(t *testing.T) {
 			requireUnknownWrite(t, read, `-1`, "")
 		})
 	}
+}
+
+// Solana answers a preflight that found the transaction already processed with its failed-preflight
+// code, -32002: "This transaction has already been processed". It may be this very write, landed
+// through another copy, so the write is unknown and the client is told to look the signature up, not
+// sent the node's 500.
+func TestSolanaWrite_ATransactionAlreadyProcessedIsUnknown(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	shortWriteBudget(t)
+	signature := make([]byte, solanaSignatureSize)
+	for i := range signature {
+		signature[i] = byte(i + 1)
+	}
+	raw := append(append([]byte{1}, signature...), []byte("message")...)
+	iface := writeIface("solana", "SOLANA", spectypes.APIInterfaceJsonRPC, http.MethodPost, "/",
+		`{"jsonrpc":"2.0","id":77,"method":"sendTransaction","params":["`+base58Encode(raw)+`"]}`)
+	const processed = `{"jsonrpc":"2.0","id":77,"error":{"code":-32002,"message":"Transaction simulation failed: This transaction has already been processed"}}`
+	read := startFailedReplyRouter(t, iface,
+		answeringUpstream(t, 500, processed, "application/json"), answeringUpstream(t, 500, processed, "application/json"))()
+	requireUnknownWrite(t, read, `77`, base58Encode(signature))
+}
+
+// A Tendermint RPC batch holding a write gets a batch reply as a JSON-RPC one does
+// (TestJSONRPCWrite_ABatchHoldingAWriteGetsABatchReply): each request under its own id, the write with
+// the outcome reply and the read with the router's no-answer error.
+func TestTendermintWrite_ABatchHoldingAWriteGetsABatchReply(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	batch := writeIface("tendermintrpc batch", "COSMOSHUB", spectypes.APIInterfaceTendermintRPC, http.MethodPost, "/",
+		`[{"jsonrpc":"2.0","id":7,"method":"status","params":{}},{"jsonrpc":"2.0","id":"w8","method":"broadcast_tx_sync","params":{"tx":"dHg="}}]`)
+	throttle := `{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"rate limited"}}`
+	read := startFailedReplyRouter(t, batch, answeringUpstream(t, 429, throttle, "application/json"), answeringUpstream(t, 429, throttle, "application/json"))()
+	require.Equal(t, http.StatusOK, read.status, read.body)
+	require.Equal(t, writeOutcomeUnknown, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
+	var replies []routerWriteReply
+	require.NoError(t, json.Unmarshal([]byte(read.body), &replies), "a batch reply is an array: %s", read.body)
+	require.Len(t, replies, 2)
+	require.JSONEq(t, `7`, string(replies[0].ID))
+	require.Equal(t, chainlib.RouterReplyNoProviderAnswer.Code, replies[0].Error.Code)
+	require.Equal(t, "No provider answered this request.", replies[0].Error.Message)
+	require.JSONEq(t, `"w8"`, string(replies[1].ID))
+	require.Equal(t, chainlib.RouterReplyOutcomeUnknown.Code, replies[1].Error.Code)
+	require.Equal(t, writeOutcomeUnknown, replies[1].Error.Data["write_outcome"])
 }
 
 // What the ticket leaves as it is (MAG-5232 tests 10 and 11). A node's 2xx JSON-RPC reply is

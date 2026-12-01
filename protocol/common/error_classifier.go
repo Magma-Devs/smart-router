@@ -48,7 +48,10 @@ var chainErrorMappings = map[ChainFamily][]errorMapping{
 	ChainFamilyAptos: aptosServerErrorRows,
 	ChainFamilySolana: {
 		// Source: Solana RPC custom error codes (agave rpc-client-api/src/custom_error.rs)
-		{CodeEquals(-32001), RouterErrorChainStatePruned},                                        // "Block cleaned up, does not exist on node"
+		{CodeEquals(-32001), RouterErrorChainStatePruned}, // "Block cleaned up, does not exist on node"
+		// A preflight that found the transaction already processed: it may be this very write,
+		// landed through another copy, so it is the already-known verdict, not a failed simulation.
+		{CodeAndMessage(-32002, "already been processed"), RouterErrorChainTxAlreadyKnown},       // "Transaction simulation failed: This transaction has already been processed"
 		{CodeEquals(-32002), RouterErrorChainSolanaSimulationFailed},                             // "Transaction simulation failed"
 		{CodeEquals(-32003), RouterErrorChainSolanaSignatureVerifyFailed},                        // "Signature verification failure"
 		{CodeEquals(-32004), RouterErrorChainBlockNotFound},                                      // "Block not available for slot N"

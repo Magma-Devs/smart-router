@@ -18,6 +18,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/relaycore"
 	"github.com/magma-Devs/smart-router/protocol/relayprotocol"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
+	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils/rand"
 )
@@ -73,17 +74,15 @@ func TestProtocolErrorEvidence(t *testing.T) {
 	}
 }
 
-// A copy's JSON-RPC reply is the node's answer under a 2xx, and when flagged as saying the slot is used
-// (MAG-5593): both keep main's handling. Under any other status but 401, 402, 403 and 429 it is the
-// node's own answer when it shows the node did not run the write (writeNotRunBy): the
-// chain's or the caller's verdict (bitcoind sends every error to a legacy JSON-RPC request under a
-// 500, and a gateway passes a node's "nonce too low" on under a 5xx; Solana's -32002 is its failed
-// preflight), a chain's own "not held" (bitcoind's -5 transaction not found), or a method the node
-// does not serve (-32601 under a 404 or a 405, -32004). These are not: a gateway's own JSON-RPC error
-// under a 5xx, a throttle in the body, CometBFT's commit timeout (the transaction passed CheckTx and
-// may still land), the transaction already in the mempool or on chain, and EIP-1474's generic -32001
-// and -32002, which say nothing of the transaction. A 401, 402, 403 or 429 is read by its status,
-// whatever its body says, and a reply that is not JSON-RPC is not the node's answer under any status.
+// A copy's JSON-RPC reply under a 2xx keeps main's handling, and so does one flagged as saying the
+// slot is used (MAG-5593) under any other status but 401, 402, 403 and 429, when no copy may have run.
+// Under such a status a reply is the node's own answer only when the registry marks its verdict as a
+// write the node did not run (writeNotRunBy, RouterError.WriteNotRun): the caller's mistake, a method
+// the node does not serve (-32601 under a 404 or a 405, -32004), or the chain's refusal before the
+// network (insufficient funds, bitcoind's -26 under its 500, Solana's failed preflight). Every other
+// reply under such a status is a copy that may have run: a gateway's own JSON-RPC error, a throttle in
+// the body, a data scope answer (-32001, -32002, bitcoind's -5), CometBFT's commit timeout, the
+// transaction already known or processed, a nonce already used, and what the registry cannot read.
 func TestReadJSONRPCAnswer(t *testing.T) {
 	const (
 		ethNonce        = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"nonce too low"}}`
@@ -106,10 +105,12 @@ func TestReadJSONRPCAnswer(t *testing.T) {
 		inCache         = `{"jsonrpc":"2.0","id":-1,"error":{"code":-32603,"message":"Internal error","data":"tx already exists in cache"}}`
 		alreadyKnown    = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"already known"}}`
 		bitcoinInChain  = `{"result":null,"error":{"code":-27,"message":"Transaction already in block chain"},"id":1}`
+		solanaProcessed = `{"jsonrpc":"2.0","id":1,"error":{"code":-32002,"message":"Transaction simulation failed: This transaction has already been processed"}}`
+		invalidParams   = `{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"invalid argument 0: hex string has odd length"}}`
 	)
 	cosmos := common.ChainFamilyCosmosSDK
 	evm, bitcoin, xrp, solana := common.ChainFamilyEVM, common.ChainFamilyBitcoin, common.ChainFamilyXRP, common.ChainFamilySolana
-	keeps, verdict, not := answerKeepsMainsHandling, nodesVerdictUnderStatus, notTheNodesAnswer
+	under2xx, slotUsed, verdict, not := answerUnder2xx, slotUsedUnderStatus, nodesVerdictUnderStatus, notTheNodesAnswer
 	for _, c := range []struct {
 		name   string
 		family common.ChainFamily
@@ -118,16 +119,18 @@ func TestReadJSONRPCAnswer(t *testing.T) {
 		slot   bool // the results manager flagged the reply as saying the slot is used
 		want   jsonRPCAnswer
 	}{
-		{"a JSON-RPC error under a 200", evm, http.StatusOK, ethNonce, false, keeps},
-		{"a node's method not found under a 200", evm, http.StatusOK, noMethod, false, keeps},
+		{"a JSON-RPC error under a 200", evm, http.StatusOK, ethNonce, false, under2xx},
+		{"a node's method not found under a 200", evm, http.StatusOK, noMethod, false, under2xx},
 		{"bitcoind's JSON-RPC 1.0 error under a 500", bitcoin, http.StatusInternalServerError, bitcoinError, false, verdict},
-		{"bitcoind's -5 transaction not found under a 500", bitcoin, http.StatusInternalServerError, bitcoinNoTx, false, verdict},
+		{"bitcoind's -5 transaction not found under a 500: data scope", bitcoin, http.StatusInternalServerError, bitcoinNoTx, false, not},
 		{"Solana's -32002, its failed preflight, under a 500", solana, http.StatusInternalServerError, solanaPreflight, false, verdict},
-		{"a node's nonce too low under a 503", evm, http.StatusServiceUnavailable, ethNonce, false, verdict},
+		{"Solana's -32002 for a transaction already processed, under a 500", solana, http.StatusInternalServerError, solanaProcessed, false, not},
+		{"a nonce too low under a 503, not flagged: the slot may be this very write's", evm, http.StatusServiceUnavailable, ethNonce, false, not},
 		{"a node's insufficient funds under a 503", evm, http.StatusServiceUnavailable, ethFunds, false, verdict},
-		{"a node's nonce too low under a 400", evm, http.StatusBadRequest, ethNonce, false, verdict},
-		{"a nonce too low under a 503, flagged slot-already-used", evm, http.StatusServiceUnavailable, ethNonce, true, keeps},
-		{"rippled's tefPAST_SEQ under a 503, flagged slot-already-used", xrp, http.StatusServiceUnavailable, xrpPastSeq, true, keeps},
+		{"a nonce too low under a 400, not flagged", evm, http.StatusBadRequest, ethNonce, false, not},
+		{"the caller's invalid params under a 400", evm, http.StatusBadRequest, invalidParams, false, verdict},
+		{"a nonce too low under a 503, flagged slot-already-used", evm, http.StatusServiceUnavailable, ethNonce, true, slotUsed},
+		{"rippled's tefPAST_SEQ under a 503, flagged slot-already-used", xrp, http.StatusServiceUnavailable, xrpPastSeq, true, slotUsed},
 		{"rippled's result under a 503, not flagged", xrp, http.StatusServiceUnavailable, xrpPastSeq, false, not},
 		{"a gateway's JSON-RPC Internal error under a 503", evm, http.StatusServiceUnavailable, gatewayError, false, not},
 		{"a gateway's JSON-RPC Internal error under a 500", evm, http.StatusInternalServerError, gatewayError, false, not},
@@ -406,4 +409,52 @@ func TestWriteTxHash_ZKsyncEIP712TransactionHasNone(t *testing.T) {
 func http2SlowDownCopy(text string) relaycore.RelayError {
 	err := classifyAndWrap(errors.New(`Post "https://node.example/": `+text), common.ChainFamilyEVM, common.TransportJsonRPC)
 	return relaycore.RelayError{Err: err, RouterError: common.ClassifyError(common.DetectConnectionError(err), common.ChainFamilyUnknown, common.TransportGRPC, 0, err.Error())}
+}
+
+// A read in a batch that holds a write is told about its own request, never about a transaction: the
+// not-sent write's code, or NO_PROVIDER_ANSWER when the write's outcome is unknown.
+func TestReadInBatchReply(t *testing.T) {
+	notSent, unknown := writeVerdict{outcome: writeOutcomeNotSent}, writeVerdict{outcome: writeOutcomeUnknown}
+	for _, c := range []struct {
+		name       string
+		verdict    writeVerdict
+		cause      error
+		dispatched int
+		code       chainlib.RouterReplyCode
+		message    string
+	}{
+		{"not sent: the named provider cannot be asked", notSent, fmt.Errorf("pin: %w", routersession.SelectedProviderUnavailableError), 0, chainlib.RouterReplyProviderUnavailable, "The selected provider cannot be asked."},
+		{"not sent: no provider serves the request", notSent, fmt.Errorf("pairing: %w", routersession.PairingListEmptyError), 0, chainlib.RouterReplyNoProviders, "No provider can serve this request."},
+		{"not sent: every copy failed before it left the router", notSent, errors.New("connection refused"), 2, chainlib.RouterReplyNoProviderAnswer, "No provider answered this request."},
+		{"unknown, whatever the cause", unknown, fmt.Errorf("pin: %w", routersession.SelectedProviderUnavailableError), 0, chainlib.RouterReplyNoProviderAnswer, "No provider answered this request."},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			code, message := readInBatchReply(c.verdict, c.cause, c.dispatched)
+			require.Equal(t, c.code, code)
+			require.Equal(t, c.message, message)
+		})
+	}
+}
+
+// A request of a batch is read as the listener reads it: a read is a read, and a write, or a request
+// the parser cannot read, is a write, whose reply tells the caller to look the transaction up rather
+// than that nothing happened.
+func TestBatchRequestIsWrite(t *testing.T) {
+	srv := &RPCSmartRouterServer{chainParser: relayEndSpecParser(t, "ETH1", spectypes.APIInterfaceJsonRPC)}
+	relayData := &pairingtypes.RelayPrivateData{ConnectionType: http.MethodPost}
+	for _, c := range []struct {
+		name, request string
+		write         bool
+	}{
+		{"a read", `{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}`, false},
+		{"a write", `{"jsonrpc":"2.0","id":2,"method":"eth_sendRawTransaction","params":["0x01"]}`, true},
+		{"a method the spec does not declare, which the listener reads as no write", `{"jsonrpc":"2.0","id":3,"method":"eth_noSuchMethod","params":[]}`, false},
+		{"a request that does not parse", `{"jsonrpc":`, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			require.Equal(t, c.write, srv.batchRequestIsWrite(relayData, []byte(c.request)))
+		})
+	}
+	require.True(t, srv.batchRequestIsWrite(nil, []byte(`{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}`)),
+		"with no request data to read it by, a request counts as a write")
 }

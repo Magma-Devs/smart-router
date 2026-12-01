@@ -17,6 +17,7 @@ import (
 	"github.com/gofiber/websocket/v2"
 	websocket2 "github.com/gorilla/websocket"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy"
+	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
@@ -1646,4 +1647,55 @@ func TestCreateAndSetupBaseAppListener_CORSOriginList(t *testing.T) {
 				"Vary = %q", resp.Header.Get(fiber.HeaderVary))
 		})
 	}
+}
+
+// A batch gets the router's error once for each of its requests that has an id, under that id, in
+// the batch's order (JSON-RPC 2.0 section 6). A notification gets none and a batch of notifications
+// no body. An empty batch, and one that does not parse, get one object with id null.
+func TestConvertToJsonRpcError_ABatchGetsTheErrorOncePerRequest(t *testing.T) {
+	const rawErrMsg = `{"Error_GUID":"g-1","Error":"No pairings available."}`
+	reply := convertToJsonRpcError(rawErrMsg, []byte(`[{"jsonrpc":"2.0","id":7,"method":"eth_blockNumber"},{"jsonrpc":"2.0","method":"eth_chainId"},{"jsonrpc":"2.0","id":"b","method":"eth_chainId"}]`))
+	var replies []struct {
+		ID    json.RawMessage `json:"id"`
+		Error struct {
+			Code    int    `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	require.NoError(t, json.Unmarshal(reply, &replies), string(reply))
+	require.Len(t, replies, 2, "the notification gets no reply")
+	require.JSONEq(t, `7`, string(replies[0].ID))
+	require.JSONEq(t, `"b"`, string(replies[1].ID))
+	for _, r := range replies {
+		require.Equal(t, -32000, r.Error.Code)
+		require.Equal(t, "No pairings available.", r.Error.Message)
+	}
+	require.Nil(t, convertToJsonRpcError(rawErrMsg, []byte(`[{"jsonrpc":"2.0","method":"eth_chainId"}]`)), "a batch of notifications gets no body")
+	for _, body := range []string{`[]`, `[{"jsonrpc"`} {
+		var single struct {
+			ID json.RawMessage `json:"id"`
+		}
+		require.NoError(t, json.Unmarshal(convertToJsonRpcError(rawErrMsg, []byte(body)), &single), body)
+		require.JSONEq(t, `null`, string(single.ID), body)
+	}
+}
+
+// The Tendermint RPC listener answers a batch the same way, each request with the Tendermint error.
+func TestPerRequestReply_TendermintError(t *testing.T) {
+	replyTo := func(request []byte) []byte {
+		return []byte(rpcInterfaceMessages.ConvertToTendermintError(`{"Error_GUID":"g-1","Error":"No pairings available."}`, request))
+	}
+	reply, ok := perRequestReply([]byte(`[{"jsonrpc":"2.0","id":1,"method":"status","params":{}},{"jsonrpc":"2.0","id":2,"method":"health","params":{}}]`), replyTo)
+	require.True(t, ok)
+	var replies []struct {
+		ID    json.RawMessage `json:"id"`
+		Error json.RawMessage `json:"error"`
+	}
+	require.NoError(t, json.Unmarshal(reply, &replies), string(reply))
+	require.Len(t, replies, 2)
+	require.JSONEq(t, `1`, string(replies[0].ID))
+	require.JSONEq(t, `2`, string(replies[1].ID))
+	require.NotEmpty(t, replies[1].Error)
+	_, ok = perRequestReply([]byte(`{"jsonrpc":"2.0","id":1,"method":"status","params":{}}`), replyTo)
+	require.False(t, ok, "a single request gets the single reply")
 }

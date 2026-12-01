@@ -532,11 +532,13 @@ inlinable no-op call and nothing else.
 
 A caller asks for an extension, such as `archive`, with the `router-extension` request header
 (comma-separated for several). When no node on the router offers one it asked for, the request is
-still served, from a node without it, and the reply says so:
+still served, from a node without it, and the reply says so. So does the reply to a request that
+holds a write, which takes no extension: extensions describe the blocks a request reads, and a write
+reads none, so it goes the route any write takes.
 
 | Header | Value |
 | --- | --- |
-| `Router-Extension-Unavailable` | The extensions the caller asked for with `router-extension` that no node on this router offers, or that the request does not take, comma-separated. The answer came from a node without them, so a caller that needs one of them should not trust it. A write, and a batch whose every request is a write, takes none: extensions describe the blocks a request reads. A batch that holds a read keeps them. |
+| `Router-Extension-Unavailable` | The extensions the caller asked for with `router-extension` that the request was served without, comma-separated: the ones no node on this router offers, and, on a request that holds a write, every one it named. The answer came from a node chosen without them, so a caller that needs one of them should not trust it. |
 
 The header is absent when every requested extension was applied, so its presence alone means the
 request was served without something the caller asked for. It only ever names extensions the

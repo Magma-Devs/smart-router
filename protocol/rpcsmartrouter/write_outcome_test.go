@@ -94,12 +94,6 @@ func TestMayHaveReachedNodeClassification(t *testing.T) {
 		// the request: the deadline case one hop further out.
 		{common.RouterErrorNodeGatewayTimeout, true},
 		{common.RouterErrorNodeBadGateway, true},
-		// The node's own answers that the transaction may still land, or is already in its mempool or
-		// on chain, which may be this very write (MAG-5232).
-		{common.RouterErrorNodeAborted, true},
-		{common.RouterErrorChainTxAlreadyKnown, true},
-		{common.RouterErrorChainStarknetDuplicateTx, true},
-		{common.RouterErrorChainBitcoinAlreadyInChain, true},
 
 		// Connect-phase failures do prove the request never left this process.
 		{common.RouterErrorConnectionRefused, false},

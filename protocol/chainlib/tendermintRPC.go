@@ -382,7 +382,14 @@ func (apil *TendermintRpcChainListener) Serve(ctx context.Context, cmdFlags comm
 			return answerJsonRpcMethodNotFound(fiberCtx, err, reply)
 		},
 		errorBody: func(fiberCtx *fiber.Ctx, _ *common.RelayResult, errMasking, _ string) []byte {
-			return []byte(rpcInterfaceMessages.ConvertToTendermintError(errMasking, fiberCtx.Body()))
+			// A batch gets the error once for each of its requests that has an id (perRequestReply).
+			replyTo := func(request []byte) []byte {
+				return []byte(rpcInterfaceMessages.ConvertToTendermintError(errMasking, request))
+			}
+			if reply, ok := perRequestReply(fiberCtx.Body(), replyTo); ok {
+				return reply
+			}
+			return replyTo(fiberCtx.Body())
 		},
 	})
 

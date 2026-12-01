@@ -16,8 +16,10 @@ import (
 // them off; MAG-4898 completes the table per node software, each addition a write-safety change.
 //
 // A match decides nothing about what the client gets: under any status, the node's reply goes back
-// as it came, as PRD §5.2 says ("A match never by itself makes the router speak"). On a read the same
-// words keep their verdict and the signatures are not consulted.
+// as it came, as PRD §5.2 says ("A match never by itself makes the router speak"). Another copy of the
+// same write can still make it speak: on JSON-RPC and Tendermint RPC, one that may have run makes the
+// outcome unknown under a status other than a 2xx (MAG-5232). On a read the same words keep their
+// verdict and the signatures are not consulted.
 
 // slotSignature is one row of the table: the family and interface it applies to, and what it reads
 // in the reply's code and text.

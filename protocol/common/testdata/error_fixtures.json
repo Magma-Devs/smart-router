@@ -366,9 +366,9 @@
       "transport": "jsonrpc",
       "error_code": -32002,
       "error_message": "Transaction simulation failed: This transaction has already been processed",
-      "expected_error_code": 3305,
-      "expected_name": "CHAIN_SOLANA_SIMULATION_FAILED",
-      "_note": "Solana's duplicate-submission rejection. The -32002 code already makes it non-retryable, so it is not scored against the node (MAG-4032)."
+      "expected_error_code": 3007,
+      "expected_name": "CHAIN_TX_ALREADY_KNOWN",
+      "_note": "Solana's duplicate-submission rejection: the transaction already processed, which may be this very write landed through another copy, so it is the already-known verdict and not a failed simulation (MAG-5232). Non-retryable either way, so it is not scored against the node (MAG-4032)."
     },
     {
       "name": "nethermind_gas_limit_below_intrinsic",

@@ -1,6 +1,7 @@
 package chainlib
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -465,6 +466,40 @@ func graphQLErrorDocument(message string, extensions map[string]string) []byte {
 	return jsonResponse
 }
 
+// perRequestReply is the listener's own reply to a JSON-RPC or Tendermint RPC batch (JSON-RPC 2.0
+// section 6): replyTo's reply to each request of the batch that has an id, in the batch's order. A
+// notification gets none, and a batch of notifications gets no body: nil. ok is false for a body that
+// is not a batch with at least one request, which gets one reply: a single request, an empty batch,
+// or one that does not parse.
+func perRequestReply(requestBody []byte, replyTo func(request []byte) []byte) (reply []byte, ok bool) {
+	trimmed := bytes.TrimSpace(requestBody)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return nil, false
+	}
+	var requests []json.RawMessage
+	if json.Unmarshal(trimmed, &requests) != nil || len(requests) == 0 {
+		return nil, false
+	}
+	replies := make([]json.RawMessage, 0, len(requests))
+	for _, request := range requests {
+		var fields map[string]json.RawMessage
+		if json.Unmarshal(request, &fields) != nil {
+			continue
+		}
+		if _, hasID := fields["id"]; hasID {
+			replies = append(replies, replyTo(request))
+		}
+	}
+	if len(replies) == 0 {
+		return nil, true
+	}
+	encoded, err := json.Marshal(replies)
+	if err != nil {
+		return nil, false
+	}
+	return encoded, true
+}
+
 // convertToJsonRpcError returns a JSON-RPC 2.0 §5.1 compliant error envelope:
 //
 //	{"jsonrpc":"2.0", "id": <reqID>, "error": {"code": -32000, "message": "...", "data": {...}}}
@@ -487,7 +522,12 @@ func graphQLErrorDocument(message string, extensions map[string]string) []byte {
 // range (-32000 to -32099). It is the appropriate code for router-synthesized
 // errors that are not parse/method/invalid-params/internal — e.g. "Selected
 // provider not available", retry exhaustion, consistency pre-validation, etc.
+//
+// A batch gets the error once for each of its requests that has an id (perRequestReply).
 func convertToJsonRpcError(rawErrorMsg string, requestBody []byte) []byte {
+	if reply, ok := perRequestReply(requestBody, func(request []byte) []byte { return convertToJsonRpcError(rawErrorMsg, request) }); ok {
+		return reply
+	}
 	// Extract id from the original request so the client can correlate.
 	// Fall back to JSON null if the body is malformed or id is absent —
 	// spec-compliant for notifications and unparseable requests.

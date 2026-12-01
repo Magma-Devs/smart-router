@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -1427,9 +1426,9 @@ func (rpcss *RPCSmartRouterServer) ParseRelay(
 		tracing.RecordError(span, err)
 		return nil, err
 	}
-	// A write takes no extension the request's router-extension names (takesNoExtension), and its
-	// reply names the ones it did not take (extensionsNotTaken).
-	if (len(extensions.AdditionalExtensions) > 0 || extensions.ExtensionOverride != nil) && rpcss.takesNoExtension(url, req, connectionType, chainMessage) {
+	// A request that holds a write takes no extension the request's router-extension names
+	// (takesNoExtension), and its reply names the ones it did not take (extensionsNotTaken).
+	if (len(extensions.AdditionalExtensions) > 0 || extensions.ExtensionOverride != nil) && takesNoExtension(chainMessage) {
 		chainMessage, err = rpcss.chainParser.ParseMsg(url, []byte(req), connectionType, metadata, extensionslib.ExtensionInfo{LatestBlock: extensions.LatestBlock})
 		if err != nil {
 			tracing.RecordError(span, err)
@@ -1455,27 +1454,11 @@ func (rpcss *RPCSmartRouterServer) ParseRelay(
 	return protocolMessage, nil
 }
 
-// takesNoExtension reports whether a request takes no extension its router-extension names: a write,
-// or a batch whose every request is a write. Extensions describe the blocks a request reads, and a
-// write reads none, so its route is the one any write of its add-on takes. A batch that holds a read
-// keeps them, for its reads.
-func (rpcss *RPCSmartRouterServer) takesNoExtension(url, req, connectionType string, chainMessage chainlib.ChainMessage) bool {
-	if chainlib.GetStateful(chainMessage) != common.CONSISTENCY_SELECT_ALL_PROVIDERS {
-		return false
-	}
-	if !chainMessage.IsBatch() {
-		return true
-	}
-	var requests []json.RawMessage
-	if json.Unmarshal([]byte(req), &requests) != nil {
-		return false
-	}
-	for _, request := range requests {
-		if isWrite, read := rpcss.requestIsWrite(url, connectionType, request); !read || !isWrite {
-			return false
-		}
-	}
-	return true
+// takesNoExtension reports whether a request takes no extension its router-extension names: one that
+// holds a write. Extensions describe the blocks a request reads, and a write reads none, so its route
+// is the one any write of its add-on takes.
+func takesNoExtension(chainMessage chainlib.ChainMessage) bool {
+	return chainlib.GetStateful(chainMessage) == common.CONSISTENCY_SELECT_ALL_PROVIDERS
 }
 
 // requestIsWrite reports whether one request is a write by the spec, read as the listener reads it,
@@ -1492,9 +1475,9 @@ func (rpcss *RPCSmartRouterServer) requestIsWrite(url, connectionType string, re
 }
 
 // extensionsNotTaken lists the extensions the request's router-extension named that it was served
-// without and that no node's absence explains: the ones a write does not take (takesNoExtension).
-// The reply names them in Router-Extension-Unavailable, as it names an extension no node offers, so
-// a write's reply never reads as if it had taken them.
+// without and that no node's absence explains: the ones a request that holds a write does not take
+// (takesNoExtension). The reply names them in Router-Extension-Unavailable, as it names an extension
+// no node offers, so a write's reply never reads as if it had taken them.
 func (rpcss *RPCSmartRouterServer) extensionsNotTaken(protocolMessage chainlib.ProtocolMessage) []string {
 	if chainlib.GetStateful(protocolMessage) != common.CONSISTENCY_SELECT_ALL_PROVIDERS {
 		return nil

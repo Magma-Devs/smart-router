@@ -30,7 +30,8 @@ var (
 	// refusal is the listener's own, with a code of its own: an unknown named provider is an HTTP 400
 	// with -32000 ("Selected provider is not configured"), a batch over the size limit a 429 with code
 	// 429, a batch the chain cannot take a 400 with -32600, a disabled method a 500 with -32000, and a
-	// method the spec does not declare -32601.
+	// method the spec does not declare -32601. The -32000 ones answer a batch once for each of its
+	// requests that has an id (perRequestReply); the two refusals of a batch answer it with one object.
 	RouterReplyRequestRefused = RouterReplyCode{Name: "REQUEST_REFUSED", Code: -32090}
 	// RouterReplyProviderUnavailable: the provider the request named cannot be asked.
 	RouterReplyProviderUnavailable = RouterReplyCode{Name: "PROVIDER_UNAVAILABLE", Code: -32091}
