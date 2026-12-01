@@ -226,8 +226,11 @@ func TestOrderSnapshotters_AHeldURLGivesNoSnapshotWhileAURLIsAdmitted(t *testing
 		if held {
 			e.AddStateReason(routersession.EndpointDisableVerificationInconclusive, time.Now(), 0)
 		}
-		return &routersession.EndpointWithDirectConnection{Endpoint: e, ProviderAddress: provider,
-			DirectConnection: snapshottingConn{fakeSnapshotter: &fakeSnapshotter{held: snapshotNamed(provider+"-"+address, true, 0)}}}
+		return &routersession.EndpointWithDirectConnection{
+			Endpoint:         e,
+			ProviderAddress:  provider,
+			DirectConnection: snapshottingConn{fakeSnapshotter: &fakeSnapshotter{held: snapshotNamed(provider+"-"+address, true, 0)}},
+		}
 	}
 	answeredFrom := func(endpoints ...*routersession.EndpointWithDirectConnection) []string {
 		primaries, backups := orderSnapshotters(endpoints)
