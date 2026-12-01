@@ -192,6 +192,28 @@ func (s *retrySchedule) ensure(tier reverifyTier, name string) {
 	s.signal()
 }
 
+// bringForward makes every check of a provider due now, or puts the provider on the schedule with
+// the whole pass, due now, when it has none. Each still counts as an attempt when its pass runs.
+func (s *retrySchedule) bringForward(tier reverifyTier, name string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	now, found := s.now(), false
+	for key, entry := range s.entries {
+		if key.tier == tier && key.name == name {
+			found = true
+			entry.due = now
+		}
+	}
+	s.mu.Unlock()
+	if !found {
+		s.ensure(tier, name)
+		return
+	}
+	s.signal()
+}
+
 // forget drops every check of a provider.
 func (s *retrySchedule) forget(tier reverifyTier, name string) {
 	if s == nil {
@@ -316,6 +338,11 @@ func (rpsr *RPCSmartRouter) runVerificationRetries(
 		// A chain whose inputs are not registered (unit tests) keeps its own.
 		schedule = newRetrySchedule()
 	}
+	// A url held for want of a method definition is verified again as soon as the chain's store
+	// gains one (MAG-5134), not on the held check's own backoff (30 s, doubling to 15 min): at boot
+	// verification runs before any connection exists, so a url whose node gives no definition is
+	// held even when a sibling's does, and the sibling's connection adds it only once built.
+	gained := chainlib.GrpcChainDescriptors(chainParser).Gained()
 	darkBackoff := retryDarkBaseInterval
 	timer := time.NewTimer(time.Hour)
 	timer.Stop()
@@ -332,6 +359,13 @@ func (rpsr *RPCSmartRouter) runVerificationRetries(
 			return
 		case <-schedule.wake:
 			timer.Stop()
+			continue
+		case <-gained:
+			timer.Stop()
+			if !definitionsSettled(ctx, gained) {
+				return
+			}
+			rpsr.bringForwardHeld(chainKey, schedule)
 			continue
 		case <-fire:
 		}
@@ -359,6 +393,62 @@ func (rpsr *RPCSmartRouter) runVerificationRetries(
 		if len(pairedStatic)+len(pairedBackup) > 0 {
 			rpsr.retryPaired(ctx, chainKey, pairedStatic, pairedBackup, due)
 		}
+	}
+}
+
+// heldVerifySettle is how long the chain's store must gain nothing before its held urls are verified
+// again: a connection's warm-up adds its node's services one by one, and one pass after they land
+// costs the held node one check, where a pass per service would cost it one each. heldVerifySettleMax
+// bounds the wait while services keep landing. Tests shorten both.
+var (
+	heldVerifySettle    = time.Second
+	heldVerifySettleMax = 5 * time.Second
+)
+
+// definitionsSettled waits until gained has been quiet for heldVerifySettle, or until
+// heldVerifySettleMax has passed. It is false when ctx ends first.
+func definitionsSettled(ctx context.Context, gained <-chan struct{}) bool {
+	quiet := time.NewTimer(heldVerifySettle)
+	defer quiet.Stop()
+	limit := time.NewTimer(heldVerifySettleMax)
+	defer limit.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-gained:
+			// Reset drops a firing not yet received (Go 1.23 timers).
+			quiet.Reset(heldVerifySettle)
+		case <-quiet.C:
+			return true
+		case <-limit.C:
+			return true
+		}
+	}
+}
+
+// bringForwardHeld makes due now the checks of every provider of the chain a url of which is held
+// for want of a method definition (MAG-5134), so a definition the chain's store gained is used on
+// the url's next pass.
+func (rpsr *RPCSmartRouter) bringForwardHeld(chainKey string, schedule *retrySchedule) {
+	type heldProvider struct {
+		tier reverifyTier
+		name string
+	}
+	var held []heldProvider
+	rpsr.mu.Lock()
+	if inputs := rpsr.reverifyInputs[chainKey]; inputs != nil && inputs.admissionFor != nil {
+		for _, tier := range []reverifyTier{reverifyTierStatic, reverifyTierBackup} {
+			for _, p := range inputs.configuredFor(tier) {
+				if inputs.admissionFor(p).HoldsAnyURL() {
+					held = append(held, heldProvider{tier: tier, name: p.Name})
+				}
+			}
+		}
+	}
+	rpsr.mu.Unlock()
+	for _, p := range held {
+		schedule.bringForward(p.tier, p.name)
 	}
 }
 

@@ -713,6 +713,9 @@ func (a ProviderAdmission) URLHeld(index int) bool {
 	return held
 }
 
+// HoldsAnyURL reports whether the pass held any of the provider's urls out of rotation (URLHeld).
+func (a ProviderAdmission) HoldsAnyURL() bool { return len(a.heldURLs) > 0 }
+
 // HoldsURL is URLHeld, found by value in the list the pass verified, as RefusesURL is.
 func (a ProviderAdmission) HoldsURL(url common.NodeUrl) bool {
 	for index, verified := range a.urls {
