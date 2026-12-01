@@ -144,8 +144,9 @@ func (apip *GrpcChainParser) getSupportedApi(name, connectionType string) (*ApiC
 }
 
 // methodInSpec reads what the chain spec says about a gRPC method before any of the call's
-// messages: switchedOff when the spec lists it with "enabled": false, subscription when a
-// SUBSCRIBE parse directive names it. A method the spec does not list is neither.
+// messages: switchedOff when the spec lists it with "enabled": false or only in a collection it
+// disables, subscription when a SUBSCRIBE parse directive names it. A method the spec does not
+// list is neither.
 func (apip *GrpcChainParser) methodInSpec(method string) (switchedOff, subscription bool) {
 	if apip == nil {
 		return false, false

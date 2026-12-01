@@ -169,3 +169,261 @@ func TestDisabledApi_NameReadersSkipIt(t *testing.T) {
 	require.Empty(t, parser.ApiNamesLike("ETH_SENDTRANSACTION"))
 	require.True(t, parser.ApiNameDefined("eth_chainId"))
 }
+
+// MAG-5931: a collection the spec disables was skipped whole, so a method that only it declares
+// missed the lookup and was relayed as a Default- api, as a disabled api was before MAG-4185. Its
+// apis are now kept as disabled entries, and nothing else of the collection loads.
+
+// TEMPO's shape: an importing spec that disables ETH1's bundler collection without listing its
+// methods, built on the real ETH1 and expanded the way the router expands specs at boot. The
+// collection inherits ETH1's five enabled ERC-4337 apis, so only the collection says they are off.
+func TestDisabledCollection_InheritedCollectionIsRefused(t *testing.T) {
+	specs, err := specutils.GetAllSpecsFromFile("../../specs/ethereum.json")
+	require.NoError(t, err)
+	bundler := jsonrpcCollection("bundler")
+	bundler.Enabled = false
+	specs["TEMPO"] = spectypes.Spec{
+		Index:          "TEMPO",
+		Name:           "tempo mainnet",
+		Enabled:        true,
+		Imports:        []string{"ETH1"},
+		ApiCollections: []*spectypes.ApiCollection{bundler, jsonrpcCollection("")},
+	}
+	spec, err := specutils.ExpandSpecWithDependencies(specs, "TEMPO")
+	require.NoError(t, err)
+	require.False(t, bundler.Enabled)
+	require.Len(t, bundler.Apis, 5, "the disabled collection inherits ETH1's bundler apis")
+
+	parser, err := NewJrpcChainParser()
+	require.NoError(t, err)
+	parser.SetSpec(*spec)
+
+	for _, api := range bundler.Apis {
+		_, err = parseJSONRPC(t, parser, api.Name)
+		require.ErrorContains(t, err, "api is disabled", api.Name)
+		// The table holds a disabled copy. The api itself is ETH1's enabled one and stays so.
+		require.True(t, api.Enabled, api.Name)
+	}
+	require.False(t, parser.ApiNameDefined("eth_supportedEntryPoints"))
+
+	msg, err := parseJSONRPC(t, parser, "eth_chainId")
+	require.NoError(t, err)
+	require.Equal(t, "eth_chainId", msg.GetApi().Name)
+	msg, err = parseJSONRPC(t, parser, "vendor_somethingElse")
+	require.NoError(t, err)
+	require.True(t, strings.HasPrefix(msg.GetApi().Name, DefaultApiName))
+
+	// The collection is still not served: no add-on, no verification, no collection entry.
+	require.False(t, parser.isAddon("bundler"))
+	_, ok := parser.apiCollections[CollectionKey{ConnectionType: http.MethodPost, Addon: "bundler"}]
+	require.False(t, ok)
+	_, ok = parser.verifications[VerificationKey{Addon: "bundler"}]
+	require.False(t, ok)
+}
+
+// A method that a disabled collection and an enabled one both declare is served whichever loads
+// first, on one key and across internal paths. Both collections hold the same *Api, as a disabled
+// collection holds the parent's apis it inherits, and it is not switched off in place.
+func TestDisabledCollection_EnabledEntryWinsInEitherOrder(t *testing.T) {
+	shared := &spectypes.Api{Name: "debug_traceCall", Enabled: true, ComputeUnits: 7}
+	for _, tc := range []struct {
+		name                      string
+		disabledPath, enabledPath string
+	}{
+		{name: "same key"},
+		{name: "other paths", disabledPath: "/a", enabledPath: "/b"},
+	} {
+		disabled := jsonrpcCollection("debug", shared)
+		disabled.Enabled = false
+		disabled.CollectionData.InternalPath = tc.disabledPath
+		enabled := jsonrpcCollection("", shared)
+		enabled.CollectionData.InternalPath = tc.enabledPath
+		for order, collections := range map[string][]*spectypes.ApiCollection{
+			"disabled first": {disabled, enabled},
+			"enabled first":  {enabled, disabled},
+		} {
+			t.Run(tc.name+", "+order, func(t *testing.T) {
+				parser, err := NewJrpcChainParser()
+				require.NoError(t, err)
+				parser.SetSpec(spectypes.Spec{Index: "TEST", Enabled: true, ApiCollections: collections})
+
+				apiCont, err := parser.getSupportedApi("debug_traceCall", http.MethodPost, "")
+				require.NoError(t, err)
+				require.True(t, apiCont.api.Enabled)
+				require.Empty(t, apiCont.collectionKey.Addon, "the enabled collection holds the key")
+				require.True(t, shared.Enabled, "the shared api is not switched off in place")
+
+				if tc.disabledPath != "" {
+					_, err = parser.getSupportedApi("debug_traceCall", http.MethodPost, tc.disabledPath)
+					require.ErrorContains(t, err, "api is disabled", "the disabled collection's own path")
+				}
+			})
+		}
+	}
+}
+
+// A disabled collection only fills keys that no enabled collection declares, so an entry an
+// enabled collection made stays as it was even when it is switched off, whichever loads first.
+// AVAX's shape: the root debug collection is a disabled template, and the /C/rpc one that
+// inherits it switches some of the same methods off itself.
+func TestDisabledCollection_FillsOnlyUndeclaredKeys(t *testing.T) {
+	ownOff := jsonrpcCollection("debug", &spectypes.Api{Name: "debug_getRawBlock", Enabled: false})
+	ownOff.CollectionData.InternalPath = "/C/rpc"
+	template := jsonrpcCollection("debug", &spectypes.Api{Name: "debug_getRawBlock", Enabled: true})
+	template.Enabled = false
+	for order, collections := range map[string][]*spectypes.ApiCollection{
+		"disabled collection first": {template, ownOff},
+		"disabled collection last":  {ownOff, template},
+	} {
+		t.Run(order, func(t *testing.T) {
+			spec := spectypes.Spec{Index: "TEST", Enabled: true, ApiCollections: collections}
+			_, serverApis, _, _, _, _ := getServiceApis(spec, spectypes.APIInterfaceJsonRPC)
+			for _, path := range []string{"", "/C/rpc"} {
+				apiCont, ok := serverApis[ApiKey{Name: "debug_getRawBlock", ConnectionType: http.MethodPost, InternalPath: path}]
+				require.True(t, ok, path)
+				require.Same(t, ownOff.Apis[0], apiCont.api, path)
+			}
+		})
+	}
+}
+
+// REST keys its table by path template and matches per request: a route that only a disabled
+// collection declares is refused, literal or templated, and a template that an enabled collection
+// also declares is served whichever loads first.
+func TestDisabledCollection_Rest(t *testing.T) {
+	restCollection := func(enabled bool, addon string, names ...string) *spectypes.ApiCollection {
+		apiCollection := &spectypes.ApiCollection{
+			Enabled:        enabled,
+			CollectionData: spectypes.CollectionData{ApiInterface: spectypes.APIInterfaceRest, Type: http.MethodGet, AddOn: addon},
+		}
+		for _, name := range names {
+			apiCollection.Apis = append(apiCollection.Apis, &spectypes.Api{Name: name, Enabled: true})
+		}
+		return apiCollection
+	}
+	base := restCollection(true, "", "/status", "/tx/{hash}")
+	off := restCollection(false, "debug", "/debug/vars", "/blocks/{height}", "/tx/{id}")
+	for name, collections := range map[string][]*spectypes.ApiCollection{
+		"disabled first": {off, base},
+		"enabled first":  {base, off},
+	} {
+		t.Run(name, func(t *testing.T) {
+			parser, err := NewRestChainParser()
+			require.NoError(t, err)
+			parser.SetSpec(spectypes.Spec{Index: "TEST", Enabled: true, ApiCollections: collections})
+
+			for _, path := range []string{"/debug/vars", "/blocks/42"} {
+				_, err = parser.getSupportedApi(path, http.MethodGet)
+				require.ErrorContains(t, err, "api is disabled", path)
+			}
+			apiCont, err := parser.getSupportedApi("/tx/0xabc", http.MethodGet)
+			require.NoError(t, err)
+			require.Equal(t, "/tx/{hash}", apiCont.api.Name)
+			apiCont, err = parser.getSupportedApi("/status", http.MethodGet)
+			require.NoError(t, err)
+			require.Equal(t, "/status", apiCont.api.Name)
+			apiCont, err = parser.getSupportedApi("/undeclared", http.MethodGet)
+			require.NoError(t, err)
+			require.Equal(t, DefaultApiName+"/undeclared", apiCont.api.Name)
+		})
+	}
+}
+
+// Every interface builds its table through getServiceApis, so each one refuses a method that only
+// a disabled collection declares, serves an enabled one, and still relays an undeclared one as a
+// Default- api.
+func TestDisabledCollection_EveryInterface(t *testing.T) {
+	interfaces := []string{spectypes.APIInterfaceGrpc, spectypes.APIInterfaceJsonRPC, spectypes.APIInterfaceRest, spectypes.APIInterfaceTendermintRPC, spectypes.APIInterfaceGraphQL}
+	for _, tc := range chainParserCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Contains(t, interfaces, tc.name, "the case names its api interface")
+			collection := func(enabled bool, addon string, api *spectypes.Api) *spectypes.ApiCollection {
+				return &spectypes.ApiCollection{
+					Enabled:        enabled,
+					CollectionData: spectypes.CollectionData{ApiInterface: tc.name, Type: connectionType_test, AddOn: addon},
+					Apis:           []*spectypes.Api{api},
+				}
+			}
+			spec := spectypes.Spec{Index: "TEST", Enabled: true, ApiCollections: []*spectypes.ApiCollection{
+				collection(false, "off", &spectypes.Api{Name: "API2", Enabled: true}),
+				collection(true, "", &spectypes.Api{Name: "API1", Enabled: true}),
+			}}
+			_, serverApis, _, _, _, _ := getServiceApis(spec, tc.name)
+
+			_, err := tc.getSupportedApi(serverApis, "API2")
+			require.ErrorContains(t, err, "api is disabled")
+			apiCont, err := tc.getSupportedApi(serverApis, "API1")
+			require.NoError(t, err)
+			require.Equal(t, "API1", apiCont.api.Name)
+			apiCont, err = tc.getSupportedApi(serverApis, "API3")
+			require.NoError(t, err)
+			require.Equal(t, DefaultApiName+"API3", apiCont.api.Name)
+		})
+	}
+}
+
+// The gRPC listener refuses a switched-off method before relaying it. A method that only a
+// disabled collection declares now reads as switched off, not as one the spec does not list.
+func TestDisabledCollection_GrpcMethodInSpec(t *testing.T) {
+	grpcCollection := func(enabled bool, addon, method string) *spectypes.ApiCollection {
+		return &spectypes.ApiCollection{
+			Enabled:        enabled,
+			CollectionData: spectypes.CollectionData{ApiInterface: spectypes.APIInterfaceGrpc, AddOn: addon},
+			Apis:           []*spectypes.Api{{Name: method, Enabled: true}},
+		}
+	}
+	parser, err := NewGrpcChainParser()
+	require.NoError(t, err)
+	parser.SetSpec(spectypes.Spec{Index: "TEST", Enabled: true, ApiCollections: []*spectypes.ApiCollection{
+		grpcCollection(false, "off", "example.off.v1.Query/Thing"),
+		grpcCollection(true, "", "cosmos.bank.v1beta1.Query/Balance"),
+	}})
+
+	switchedOff, _ := parser.methodInSpec("example.off.v1.Query/Thing")
+	require.True(t, switchedOff)
+	switchedOff, _ = parser.methodInSpec("cosmos.bank.v1beta1.Query/Balance")
+	require.False(t, switchedOff)
+	switchedOff, _ = parser.methodInSpec("example.undeclared.v1.Query/Nothing")
+	require.False(t, switchedOff)
+}
+
+// Nothing of a disabled collection loads but its apis: not its internal path, parse directives,
+// verifications, headers, extensions or add-on, and it stays out of the collection map. Its apis
+// are refused on the bare key and on the collection's own path.
+func TestDisabledCollection_OnlyItsApisLoad(t *testing.T) {
+	off := jsonrpcCollection("off", &spectypes.Api{Name: "off_method", Enabled: true})
+	off.Enabled = false
+	off.CollectionData.InternalPath = "/off"
+	off.ParseDirectives = []*spectypes.ParseDirective{{FunctionTag: spectypes.FUNCTION_TAG_GET_BLOCKNUM, ApiName: "off_method"}}
+	off.Verifications = []*spectypes.Verification{{
+		Name:           "off-check",
+		ParseDirective: &spectypes.ParseDirective{FunctionTag: spectypes.FUNCTION_TAG_VERIFICATION, ApiName: "off_method"},
+		Values:         []*spectypes.ParseValue{{ExpectedValue: "1"}},
+	}}
+	off.Headers = []*spectypes.Header{{Name: "x-off", Kind: spectypes.Header_pass_both}}
+	off.Extensions = []*spectypes.Extension{{Name: "off-extension"}}
+	parser, err := NewJrpcChainParser()
+	require.NoError(t, err)
+	parser.SetSpec(spectypes.Spec{Index: "TEST", Enabled: true, ApiCollections: []*spectypes.ApiCollection{
+		off,
+		jsonrpcCollection("", &spectypes.Api{Name: "eth_chainId", Enabled: true}),
+	}})
+
+	for _, path := range []string{"", "/off"} {
+		_, err = parser.getSupportedApi("off_method", http.MethodPost, path)
+		require.ErrorContains(t, err, "api is disabled", path)
+	}
+
+	_, _, found := parser.GetParsingByTag(spectypes.FUNCTION_TAG_GET_BLOCKNUM)
+	require.False(t, found, "parse directive")
+	require.Empty(t, parser.verifications, "verifications")
+	require.Empty(t, parser.headers, "headers")
+	require.Empty(t, parser.ReplyHeaderDirectives(), "reply headers")
+	require.False(t, parser.isAddon("off"), "add-on")
+	require.False(t, parser.isExtension("off-extension"), "extension")
+	require.False(t, parser.isValidInternalPath("/off"), "internal path")
+	require.Equal(t, []string{""}, parser.GetAllInternalPaths())
+	require.Len(t, parser.apiCollections, 1)
+	_, ok := parser.apiCollections[CollectionKey{ConnectionType: http.MethodPost, InternalPath: "/off", Addon: "off"}]
+	require.False(t, ok)
+}
