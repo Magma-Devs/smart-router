@@ -86,3 +86,53 @@ func TestDecide_NotFoundIsAskedOfOneMoreProvider(t *testing.T) {
 		require.Equal(t, "NonRetryableNodeError", out.Reason)
 	})
 }
+
+// TestDecide_NotFoundAnswerGetsOneMoreProvider pins MAG-4909 R23 (Omer, 4 Nov) on the not-found rule's
+// counter (rulebook R-F, MAG-4448): a Sui transaction looked up by its digest and answered null is a
+// not-found answer, so one more provider is asked, then the null is the answer. The policy reads
+// only the count (ResultsSummary.NotFoundAnswers), so a Sui null and a bitcoind -5 decide alike.
+// Two things follow R-F rather than #730's first tally: a one more provider that fails without
+// answering is not the one more, and another is asked within the error limit; and one hedge may
+// replace a one more provider that stays silent for a whole attempt window.
+func TestDecide_NotFoundAnswerGetsOneMoreProvider(t *testing.T) {
+	policy := NewPolicy(PolicyConfig{MaxRetries: 10, RelayRetryLimit: 3, SendRelayAttempts: 3, DisableBatchRetry: true})
+	decide := func(summary relaycore.ResultsSummary, attemptsInFlight, withinWindow, notFoundHedges int, hedge bool) relaycore.DecisionOutput {
+		return policy.Decide(relaycore.DecisionInput{
+			Selection: relaycore.Stateless, AttemptNumber: summary.NodeErrors + summary.ProtocolErrors + attemptsInFlight,
+			Summary: summary, AttemptsInFlight: attemptsInFlight, AttemptsInFlightWithinWindow: withinWindow,
+			NotFoundHedges: notFoundHedges, IsTickerHedge: hedge,
+		})
+	}
+
+	t.Run("the first null: one more provider", func(t *testing.T) {
+		require.Equal(t, relaycore.ActionRetry, decide(relaycore.ResultsSummary{NodeErrors: 1, NotFoundAnswers: 1}, 0, 0, 0, false).Action)
+	})
+	t.Run("a fault, then the first null: one more provider after it", func(t *testing.T) {
+		require.Equal(t, relaycore.ActionRetry, decide(relaycore.ResultsSummary{NodeErrors: 2, NotFoundAnswers: 1}, 0, 0, 0, false).Action)
+	})
+	t.Run("the provider after it said null too: the null is the answer", func(t *testing.T) {
+		out := decide(relaycore.ResultsSummary{NodeErrors: 2, NotFoundAnswers: 2}, 0, 0, 0, false)
+		require.Equal(t, relaycore.ActionStop, out.Action)
+		require.Equal(t, "NotFound", out.Reason)
+		require.True(t, out.Answered)
+	})
+	t.Run("the one more provider failed without answering: another is asked", func(t *testing.T) {
+		out := decide(relaycore.ResultsSummary{NodeErrors: 1, ProtocolErrors: 1, NotFoundAnswers: 1}, 0, 0, 0, false)
+		require.Equal(t, relaycore.ActionRetry, out.Action, "R-F: a failure is not the one more provider")
+		out = decide(relaycore.ResultsSummary{NodeErrors: 2, NotFoundAnswers: 1}, 0, 0, 0, false)
+		require.Equal(t, relaycore.ActionRetry, out.Action, "a fault after the null is not the one more either")
+	})
+	t.Run("no hedge while the one more provider is out", func(t *testing.T) {
+		out := decide(relaycore.ResultsSummary{NodeErrors: 1, NotFoundAnswers: 1}, 1, 1, 0, true)
+		require.Equal(t, relaycore.ActionStop, out.Action)
+		require.False(t, out.Answered, "the request waits for it")
+	})
+	t.Run("one hedge replaces a one more provider silent for a whole window, and only one", func(t *testing.T) {
+		require.Equal(t, relaycore.ActionRetry, decide(relaycore.ResultsSummary{NodeErrors: 1, NotFoundAnswers: 1}, 1, 0, 0, true).Action)
+		require.Equal(t, relaycore.ActionStop, decide(relaycore.ResultsSummary{NodeErrors: 1, NotFoundAnswers: 1}, 2, 0, 1, true).Action)
+	})
+	t.Run("without a null the budget is unchanged", func(t *testing.T) {
+		require.Equal(t, relaycore.ActionRetry, decide(relaycore.ResultsSummary{NodeErrors: 3}, 0, 0, 0, false).Action)
+		require.Equal(t, relaycore.ActionRetry, decide(relaycore.ResultsSummary{NodeErrors: 1}, 1, 1, 0, true).Action)
+	})
+}

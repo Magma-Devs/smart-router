@@ -79,12 +79,6 @@ linters:
         linters:
           - dupl
         source: '^func _\w+_Handler\('
-      # The JSON-RPC and Tendermint ParseMsg batch walks share an element's requested-block block and
-      # the batch's combined-api block. They stay two until the parse directive a one-element batch
-      # gets is decided, and each of the four blocks carries a //nolint:dupl on its first line rather
-      # than a rule here: a rule can only anchor on a line's text, and `if idx == 0 {` would hide a
-      # new pair across the two files that starts the same way. nolintlint (allow-unused: false)
-      # reports each directive once its copies go.
       - linters:
           - gocritic
         text: "singleCaseSwitch"

@@ -20,9 +20,16 @@ func TestFlattenXRPLWebSocketParams(t *testing.T) {
 			wantOk:     true,
 		},
 		{
-			name:   "no params (a no-argument command) does not flatten",
-			params: nil,
-			wantOk: false,
+			name:       "no params uses an empty native command",
+			params:     nil,
+			wantFields: map[string]interface{}{},
+			wantOk:     true,
+		},
+		{
+			name:       "empty params uses an empty native command",
+			params:     []interface{}{},
+			wantFields: map[string]interface{}{},
+			wantOk:     true,
 		},
 		{
 			name:   "more than one params element does not flatten",

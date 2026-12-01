@@ -6,6 +6,11 @@ Four layers, each with a dedicated router error code range.
 
 > **Retryable** means: retrying the same relay (with the same parameters) to a different endpoint/provider has a chance of succeeding. `Yes` = retry on a different provider. `No` = do not retry.
 
+A typed upstream HTTP 429 permits another provider attempt within the configured
+retry limit. A JSON-RPC body inside that refused HTTP response can reuse a code
+such as `-32005`; it does not make the transport rate limit permanent. A JSON-RPC
+error in an HTTP 200 response keeps its registry retry verdict.
+
 ### Reserved Codes
 
 | Code | Name | Description | Retryable |
@@ -59,7 +64,7 @@ Errors returned by the blockchain node itself (not execution/state errors).
 | 2002 | `NODE_METHOD_NOT_SUPPORTED` | Method exists but is DISABLED on this specific node (provider tier / policy / admin config), or a part of it is, such as the pending block tag (MAG-5021). Retryable on a different provider (SubCategoryNodeCapability) | Yes | JSON-RPC -32004 / MessageContains("method not supported" / "pending state is not supported") |
 | 2003 | `NODE_INTERNAL_ERROR` | Internal node error. CometBFT's -32603 is read with its `data` first, and the reasons rule 3 below names get their own codes (MAG-5325) | Yes | JSON-RPC -32603 |
 | 2004 | `NODE_SERVER_ERROR` | Generic server error | Yes | JSON-RPC -32000 |
-| 2005 | `NODE_RATE_LIMITED` | Rate limited by node (SubCategoryRateLimit) | Yes | HTTP 429 / JSON-RPC code 429 / MessageContains("rate limit", "too many requests") / Tron: the rate limiter's whole servlet-error message (§9.4) |
+| 2005 | `NODE_RATE_LIMITED` | Rate limited by node (SubCategoryRateLimit). On JSON-RPC the two wording rows still read "rate limit" and "too many requests" anywhere in a node's message, on every chain, until the release that ships MAG-5248 items 2 and 3; the provider rows decide once they go (MAG-5487). A node's "enhance_your_calm" is no rate limit: the HTTP/2 signal is read from the transport's error (2025). A JSON-RPC batch reply is one when every element is one by its own code and message (`common.JSONRPCBatchRateLimit`) | Yes | HTTP 429 / JSON-RPC code 429 / MessageContains("rate limit", "too many requests") on JSON-RPC, until MAG-5248 / a provider's code and sentence together: Ankr's -32090 "too many requests", QuickNode's -32007 "request limit reached" / proxyd's "over rate limit" on EVM / a chain's own row: XRPL `tooBusy`, Tron: the rate limiter's whole servlet-error message (§9.4) / gRPC: a status whose text names a rate limit / Go's HTTP/2 GOAWAY with ENHANCE_YOUR_CALM for a stream the server never received ("Transport received GOAWAY from server"), on JSON-RPC and REST |
 | 2006 | `NODE_SERVICE_UNAVAILABLE` | Node temporarily unavailable | Yes | HTTP 503 |
 | 2007 | `NODE_SYNCING` | Node is syncing/catching up | Yes | MessageContains("node is syncing" / "catching up to the chain") |
 | 2008 | `NODE_UNIMPLEMENTED` | Method not implemented on this node; another provider may serve it (SubCategoryNodeCapability, MAG-2771) | Yes | gRPC 12, HTTP 501 |
@@ -77,6 +82,9 @@ Errors returned by the blockchain node itself (not execution/state errors).
 | 2020 | `NODE_UNRECOGNIZED_ERROR` | An error the router has no row for. On GraphQL (MAG-5121): an error with no code or an unknown code inside a 200, or a 4xx status GraphQL's status table does not name (400, 409, 410, 413, 415, 422, ...). On Tron (MAG-5449): a java-tron servlet error whose exception class no Tron row names, and GetBlockServlet's `id must be legal block hash.` (§9.4). The router cannot tell whose mistake it is, so it asks another provider and does not blame this one; when every provider says the same, a provider's reply is served as is | Yes | GraphQL; Tron servlet error |
 | 2021 | `NODE_URL_REFUSED` | GraphQL only (MAG-5121): HTTP 404, 405 or a redirect on GraphQL's one url. Says the configured url is wrong, so every request to it fails the same way: retried and blamed on the endpoint | Yes | HTTP 404, 405, 3xx (GraphQL) |
 | 2022 | `NODE_UNLISTED_SERVER_ERROR` | REST (MAG-5490): a 5xx no status row names. A provider fault: retried and blamed. May have reached the node, like a 502 or 504. A body a chain's own row reads is the node's answer instead, with that row's verdict (§9.2) | Yes | HTTP 505–511, 528, 529, 531–599 (REST) |
+| 2025 | `NODE_HTTP2_RATE_LIMITED` | JSON-RPC and REST (MAG-5487): the server asked the router to slow down at the HTTP/2 layer on a stream it had received, a stream reset with ENHANCE_YOUR_CALM or a GOAWAY with it that closed the connection while the stream was in flight (SubCategoryRateLimit). Held off and not scored, as 2005 is. May have reached the node, so a write cut off this way is unclear. A GOAWAY for a stream the server never received is 2005. Read from the transport's error only, never from a node's reply. gRPC reads the same frame as the node's status, 2005 (MAG-5865) | Yes | Go's HTTP/2 transport: `stream error: ...; ENHANCE_YOUR_CALM`, `server sent GOAWAY and closed the connection; ... ErrCode=ENHANCE_YOUR_CALM` |
+| 2023 | `NODE_SUBSCRIPTION_LIMIT` | WebSocket subscribe: the connection already holds as many subscriptions as the node allows one client, or already holds this one. The router puts many clients' subscriptions on one upstream connection, so CometBFT's default of 5 per client is routine. The node's truthful limit: neither scored nor held off | Yes | CometBFT -32603 `max_subscriptions_per_client N reached`, `already subscribed` (the whole data) |
+| 2024 | `NODE_SUBSCRIPTION_CAPACITY` | WebSocket subscribe: the node serves as many subscribing clients as it allows, and refuses the next on any connection. Not the endpoint failing, so not scored; and it says nothing of the node's other requests, so no rate limit, which would hold the url off for its relays and its chain tracker's poll. The WebSocket manager holds the url off for subscriptions alone | Yes | CometBFT -32603 `max_subscription_clients N reached` (the whole data) |
 
 > **SubCategoryDataScope is no longer 2017 alone.** FAILOVER-TASKS section 2 extended it to every
 > "the answer you want is not here" code: 2012, 2013, 3201-3206, and the chain-specific not-found
@@ -231,7 +239,7 @@ A chain's family comes from its spec's imports. `protocol/common/error_registry.
 
 `GetChainFamilyOrDefault` returns `ChainFamilyUnknown` (a dedicated sentinel, NOT `EVM`) when a chain has no family — Tier-2 lookups against the sentinel intentionally miss so classification falls through to transport-scoped Tier-1 matchers rather than silently inheriting another family's semantics. The REST chain rows (Tier 2b) are the exception: a chain with no family keeps every node software's, as every chain had them before MAG-5253 (§9.1), and the router warns at startup that the chain has no family.
 
-`common.IsSolanaFamily` and chainlib's `isUTXOFamily` (the JSON-RPC 1.0 reply fixup) read the same families, so there is a single source of truth. `TestEveryLavaSpecHasAChainFamily` reads lava-specs main in the `lava-specs chain families` check (on every PR, on main and nightly) and fails when a spec gets no family, when a spec with imports is listed in `rootChainFamilies`, or when a chain is `Bitcoin` without importing BTC. That check is not required, so a spec merged in lava-specs never blocks a smart-router merge; the required unit-tests skip the test.
+`common.IsSolanaFamily` and chainlib's `isUTXOFamily` (the JSON-RPC 1.0 reply fixup) read the same families, so there is a single source of truth. `TestEveryLavaSpecHasAChainFamily` reads lava-specs main in the `lava-specs chain families` check (on every PR, on main and nightly) and fails when a spec gets no family, when a spec with imports is listed in `rootChainFamilies`, or when a chain is `Bitcoin` without importing BTC. The same check runs `TestLavaSpecRowsMatchTheRouterFamilies`, the family check of PRD §8.2 (MAG-5607): for every enabled chain and interface it serves, the error rows the chain gets from lava-specs (through every import, in §2.5's order) must give the verdicts its family's rows on main give it, apart from the rows that stay in router code (the ten Cosmos broadcast refusal rows and XRP's `te[fmlr]` catch-all). It fails on a lava-specs change that gives a chain rows its family doesn't have or takes some away, gives a write verdict, or leaves a section the router can't read, until the switch deletes the family tables. The Tron, Stellar and Aptos tables came after Step 1 and are not yet in lava-specs (`familiesNotYetInSpecs`); a family table in neither list fails the required unit-tests. So do the family tables keyed by interface (`chainInterfaceErrorMappings`, Tier 2b), which no root spec carries yet: the check compares none of them, each is named in `interfaceTablesNotYetInSpecs`, and one that isn't fails the required unit-tests. A difference PRD §8.2 lets stand is declared in `declaredDifferences`, and a declaration that no longer matches fails. Row classes are the validator's to check (`cmd/specvalidate`). That check is not required, so a spec merged in lava-specs never blocks a smart-router merge; the required unit-tests skip both tests, and run the family check's own cases on catalogs built in the test.
 
 | ChainFamily | Root specs (every spec importing one takes its family) |
 |-------------|-----------|
@@ -390,7 +398,11 @@ func DetectConnectionError(err error) *RouterError {
 
 A gRPC status needs the wrapper because grpc-go words a connection it could not use as `UNAVAILABLE`, the code a node also sends when it is shutting down; the code alone cannot tell the two apart. `routersession.GRPCDirectRPCConnection` reads the stream instead (`grpc.Peer` is set only once a stream to the node is open) and wraps the status in `GRPCCallUndeliveredError` when there was none, so a refused gRPC dial disables its endpoint as `unreachable`, as a refused JSON-RPC dial does. The wrapper's text has the node's address replaced (`common.NewGRPCCallUndeliveredError`); the rows still read the fault from it. A node's own `UNAVAILABLE` arrives on an open stream and stays `NODE_SERVICE_UNAVAILABLE` (2006).
 
-An open stream is not enough on its own: grpc-go also writes `UNAVAILABLE` when the connection breaks during the call ("error reading from server: ... connection reset by peer"). The connection's stats handler records whether the node's status frame arrived (`common.GRPCStatusFrame`). When it did not, a status grpc-go writes for a broken call (`UNAVAILABLE`, a stream reset, a stream closed without a status) is wrapped in `GRPCReplyLostError`: no reply, `PROTOCOL_CONNECTION_RESET` (1005) or `PROTOCOL_CONNECTION_CLOSED` (1006), so another provider is asked, the endpoint is counted, and a write it carried may have run (MAG-5130). A status that names `ENHANCE_YOUR_CALM` is not wrapped: a server asking the router to slow down, by a stream reset or by a GOAWAY before it closed the connection, stays a rate limit, and the endpoint is held off, not counted. The wrapper's text has the socket's addresses replaced. A gateway's non-gRPC HTTP reply stays a reply. When no provider answered, the gRPC listener replies `UNAVAILABLE` (`DEADLINE_EXCEEDED` when a provider timed out and none answered) with "no provider answered the request" and the guid in `router-guid`, never the transport error.
+An open stream is not enough on its own: grpc-go also writes `UNAVAILABLE` when the connection breaks during the call ("error reading from server: ... connection reset by peer"). The connection's stats handler records whether the node's status frame arrived (`common.GRPCStatusFrame`). When it did not, a status grpc-go writes for a broken call (`UNAVAILABLE`, a stream reset, a stream closed without a status) is wrapped in `GRPCReplyLostError`: no reply, `PROTOCOL_CONNECTION_RESET` (1005) or `PROTOCOL_CONNECTION_CLOSED` (1006), so another provider is asked, the endpoint is counted, and a write it carried may have run (MAG-5130). A status that names `ENHANCE_YOUR_CALM` is not wrapped: a server asking the router to slow down, by a stream reset or by a GOAWAY before it closed the connection, stays a rate limit, and the endpoint is held off, not counted. On gRPC that is `NODE_RATE_LIMITED`, a reply that settles the endpoint. JSON-RPC and REST read the same frame on a stream the server received as `NODE_HTTP2_RATE_LIMITED` (2025), which may have reached the node, so a write cut off this way is unclear there and not on gRPC (MAG-5865). The wrapper's text has the socket's addresses replaced. A gateway's non-gRPC HTTP reply stays a reply. When no provider answered, the gRPC listener replies `UNAVAILABLE` (`DEADLINE_EXCEEDED` when a provider timed out and none answered) with "no provider answered the request" and the guid in `router-guid`, never the transport error.
+
+Unary gRPC relays reconcile endpoint health across a request's attempts using
+the configured provider name as its identity across URLs. A successful relay
+starts a new sequence of consecutive failures for its endpoint.
 
 ### Matching Rules
 
@@ -763,7 +775,10 @@ Retried = the registry marks it retryable, so the relay policy has no stop reaso
 retry budget is spent (`relaycore.RelayRetryLimit`, default 3 ⇒ up to 4 upstream calls). At fault
 = `RouterError.EndpointAtFault`, which drives `MarkUnhealthy` and the endpoint's consecutive-refusal
 counter (`--bench-after`, default 50, reset only by a 2xx) — and, through
-`shouldFailSessionForResult`, the availability signal.
+`shouldFailSessionForResult`, the availability signal. One exception, GraphQL reads (MAG-5417): a
+read's fault read from a GraphQL errors list counts toward `--bench-after` only once another
+provider answers the same request, and not at all when none does (`readFaultHolder`); it is still
+retried and still lowers the provider's score.
 
 **Order is the contract.** Rows run specific-to-general: what the node *said*, then what status it
 used. A status code is the fallback, never the specialisation. The reverse order silently
@@ -1114,7 +1129,11 @@ body code or the status, the status put back ahead of the text on a JSON-RPC non
 `TestClassifyRecordKeepsTheLegacyFixturesVerdicts` holds every legacy fixture to it. The spec rows
 that match the record are MAG-5606's; the switch that lets them classify is MAG-5609's. The spec's
 `errors` section (`spectypes.ErrorsSection`: rows, shapes, `write_rows`, `plain_text`, `inherit`) is
-decoded and carried on `Spec.Errors`, not yet inherited or validated (MAG-5606, MAG-5604).
+decoded and carried on `Spec.Errors`, and validated at boot with `cmd/specvalidate`'s rules
+(lava-specs CI is to run them too): a section that fails, or one a chain imports, is replaced by a
+refused section, with no rows or shapes and none inherited, before the parser reads the spec
+(`specvalidate.Chain`, `smartrouter_spec_policy_fallback`; MAG-5847). It is not yet inherited
+(MAG-5606).
 
 **Answer rows** (`common.MatchAnswerRow`, PRD §2.2 `answer: true`) read a reply's answer rather than
 an error: a success row (`write: took_it`) or a not-found row (`C3 not_found`) names its methods and

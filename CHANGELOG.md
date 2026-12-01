@@ -8,6 +8,111 @@ Versions follow [Semantic Versioning](https://semver.org/). Commit hashes
 in `### Changes` link to the canonical commit on GitHub via reference-style
 links collected at the bottom of each section.
 
+## v1.7.4 — 2026-12-01
+
+### Highlights
+
+Version 1.7.4 introduces critical breaking changes to GraphQL write handling across all chains, requiring operators to update response parsing because writes refused by all upstream copies now return `Router-Write-Outcome: rejected`, while writes receiving only HTTP 429s—or 429s alongside 401, 402, or 403 statuses—now return HTTP 200 with an unknown reply instead of the vendor's 429. Furthermore, GraphQL writes that fail to send entirely now bypass masked mode to return HTTP 502 with `Router-Write-Outcome: not_sent` and a `NO_PROVIDER_ANSWER` code, and all GraphQL write replies now include a `Router-Tx-Hash` header when the digest is computable. Sui GraphQL error classification is also strictly overhauled: operators must adjust alerting because Sui writes that execute despite returning inside a 429 or 5xx now yield HTTP 200 with `Router-Write-Outcome: accepted`, while Sui read errors like version gaps or query timeouts now correctly trigger provider failover rather than failing the request, and parse failures or on-chain limits are now terminal caller errors. Beyond these breaking changes, observability and startup resilience are improved by expanding the `smartrouter_errors_total` metric to record the interface, sender, and subscription errors, and by automatically dropping chain error sections that fail validation at boot while incrementing a fallback gauge. Finally, this release stabilizes long-lived connections by failing new subscriptions over to the next endpoint up to the relay retry limit without penalizing URLs lacking subscription capacity, ensuring un-restorable WebSocket subscriptions receive a proper close frame, and correctly retrying HTTP rate limits that contain permanent JSON-RPC codes.
+
+### Changes
+
+#### ⚠ Breaking changes
+- feat(chainlib,rpcsmartrouter)!: read Sui's GraphQL replies by Sui's own rows, and give an unknown write its digest (MAG-4909) ([#730]) [`dc098a1f`]
+  - on Sui's GraphQL, a write copy that ran is served as HTTP 200 with its body and Router-Write-Outcome: accepted, also when it came back inside a 429 or a 5xx. A write that no copy ran, with a copy that may have run (a network refusal after submission, an object lock, an internal error, a timeout, no code, effects null, a bare 5xx), gets the router's unknown reply, HTTP 200 with write_outcome unknown and tx_hash, where it got the node's error or status. A Sui read error that the rows read as a provider behind or set lower, a simulate input not applied yet, a version gap, an operator limit or a query timeout is asked of another provider and not blamed: before, a BAD_USER_INPUT "behind" text and an operator limit or version gap were served as the caller's, and REQUEST_TIMEOUT and the internal error "Checkpoint in the future" were blamed on the provider. A codeless parse failure and an on-chain limit are served as the caller's, where they were retried, and so is an unsupported event filter, where it was asked of another provider. A null transaction or transactionEffects looked up by its digest is asked of one more provider, then served as an answer with no node-error header, and is never cached.
+- feat(rpcsmartrouter,chainlib)!: say rejected or not_sent on every GraphQL write, add Router-Tx-Hash, and keep signed bytes out of the logs (MAG-5122) ([#773]) [`b36fba8a`]
+  - a GraphQL write every copy refused gets Router-Write-Outcome: rejected. A GraphQL write every copy answered with 429, or with a 429 beside a 401, 402 or 403, gets HTTP 200 and the unknown reply in place of the vendor's 429, on every chain. A GraphQL write no copy of which was sent gets HTTP 502 with the message "no answer from upstream: not sent", write_outcome not_sent and tx_hash beside the code NO_PROVIDER_ANSWER, and masked mode no longer masks it. GraphQL write replies carry Router-Tx-Hash when the digest can be computed.
+
+#### New Features
+- feat(chainlib,rpcsmartrouter)!: read Sui's GraphQL replies by Sui's own rows, and give an unknown write its digest (MAG-4909) ([#730]) [`dc098a1f`]
+- feat(rpcsmartrouter,chainlib)!: say rejected or not_sent on every GraphQL write, add Router-Tx-Hash, and keep signed bytes out of the logs (MAG-5122) ([#773]) [`b36fba8a`]
+- feat(metrics,chainlib,relaycore,rpcsmartrouter): smartrouter_errors_total records the interface and who sent the attempt, and counts subscription errors (MAG-5598) ([#827]) [`ba34abb1`]
+- feat(specvalidate,statetracker,metrics,rpcsmartrouter): drop a chain's errors section that fails validation at boot, with the fallback gauge and counter (MAG-5847) ([#862]) [`8f8bb219`]
+
+#### Bug fixes
+- fix(rpcsmartrouter): fail a new subscription over to the next endpoint, up to the relay retry limit (MAG-4730) ([#677]) [`19763f33`]
+- fix: one init retry loop in the chain tracker, and a close frame for a WebSocket subscription the router could not restore (MAG-5022) ([#664]) [`e1010b1d`]
+- fix(rpcsmartrouter): moving past a url with no room for a subscription spends none of its retries (MAG-4730) ([#859]) [`ab3264cc`]
+- fix(rpcsmartrouter): reconcile gRPC endpoint health across relay attempts (MAG-5421) ([#852]) [`e9811162`]
+- refactor(chainlib): share RPC message walks and resolve deduplication follow-ups (MAG-4924) ([#855]) [`3d59fbc4`]
+- fix(relay): retry HTTP rate limits with permanent JSON-RPC codes ([#864]) [`dd93248d`]
+
+#### Documentation updates
+- docs(design): PRD for per-chain error classification in lava-specs (MAG-4910) ([#661]) [`935c0578`]
+
+[#661]: https://github.com/magma-Devs/smart-router/pull/661
+[#664]: https://github.com/magma-Devs/smart-router/pull/664
+[#677]: https://github.com/magma-Devs/smart-router/pull/677
+[#730]: https://github.com/magma-Devs/smart-router/pull/730
+[#773]: https://github.com/magma-Devs/smart-router/pull/773
+[#827]: https://github.com/magma-Devs/smart-router/pull/827
+[#852]: https://github.com/magma-Devs/smart-router/pull/852
+[#855]: https://github.com/magma-Devs/smart-router/pull/855
+[#859]: https://github.com/magma-Devs/smart-router/pull/859
+[#862]: https://github.com/magma-Devs/smart-router/pull/862
+[#864]: https://github.com/magma-Devs/smart-router/pull/864
+[`19763f33`]: https://github.com/magma-Devs/smart-router/commit/19763f33987c7548111874c1b4145af3a46ecad6
+[`3d59fbc4`]: https://github.com/magma-Devs/smart-router/commit/3d59fbc40d4d2044c366aa7ec0848434e3a9b143
+[`8f8bb219`]: https://github.com/magma-Devs/smart-router/commit/8f8bb219efb08b75e3fc840e9a709361ef8395d8
+[`935c0578`]: https://github.com/magma-Devs/smart-router/commit/935c057835c9ec8268c79d0967b24cbc2a48fbc3
+[`ab3264cc`]: https://github.com/magma-Devs/smart-router/commit/ab3264cc54c08e97f1cf4c4e1cbdcc14e4d4c04d
+[`b36fba8a`]: https://github.com/magma-Devs/smart-router/commit/b36fba8af10979a801c747fb40dda7a9ddbb6435
+[`ba34abb1`]: https://github.com/magma-Devs/smart-router/commit/ba34abb16bdf3b79c4efb2cfccc79cc78fbeed08
+[`dc098a1f`]: https://github.com/magma-Devs/smart-router/commit/dc098a1f8e126ff9e680383016edf9e4c906da75
+[`dd93248d`]: https://github.com/magma-Devs/smart-router/commit/dd93248d8aa3edc923cf625184eda25974757e0c
+[`e1010b1d`]: https://github.com/magma-Devs/smart-router/commit/e1010b1dc36f35c2beaf9252e08a145094370343
+[`e9811162`]: https://github.com/magma-Devs/smart-router/commit/e98111629729fa7c2b1cd3dc7314ec075b44dc15
+
+## v1.7.3 — 2026-11-30
+
+### Highlights
+
+Version 1.7.3 introduces critical breaking changes to write handling and error classification, most notably that unserved JSON-RPC and Tendermint RPC writes now return HTTP 200 alongside the `Router-Write-Outcome` header and specific router error codes (such as `-32096 OUTCOME_UNKNOWN` or `-32091 PROVIDER_UNAVAILABLE`) instead of HTTP 5xx or 429 statuses, requiring operators to parse the response body for write failures rather than relying on HTTP status codes. Furthermore, writes are no longer retried after their initial fan-out—ignoring `router-relay-timeout` entirely—and batch requests containing writes now strictly return an array of individual response objects with matching `id` fields rather than a single `id: null` object, while writes requesting extensions via the `router-extension` header will now route as standard requests and return `Router-Extension-Unavailable`. Error classification strictness is also overhauled so that REST chain rows are keyed exclusively by interface family, requiring operators to update routing expectations and alerts because a 400 beyond-head error on an inapplicable chain family now maps to `USER_INVALID_REQUEST` without retries instead of `CHAIN_BLOCK_NOT_FOUND`. Additionally, EVM "already known" transaction errors are now restricted to chains serving EVM JSON-RPC, while unmatched `-32000` errors on non-EVM chains now map to `UNKNOWN_ERROR` under HTTP 2xx and no longer penalize the endpoint. Beyond these breaking changes, this release refines upstream routing by properly reading rate limits from individual batch elements and HTTP/2 `ENHANCE_YOUR_CALM` frames, while also ensuring NEAR errors are classified by their specific cause name so the correct NEAR row evaluates them. Finally, provider failover and stability are improved by preserving a provider's URL health at the epoch when a re-verification fails, counting GraphQL read faults toward the `--bench-after` threshold only when another provider successfully answers the same request, and restoring support for XRP Ledger subscriptions.
+
+### Changes
+
+#### ⚠ Breaking changes
+- fix(common,rpcsmartrouter,statetracker)!: read the "already known" rows wherever the chain serves EVM JSON-RPC, and an unmatched -32000 elsewhere as unknown (MAG-5489) ([#778]) [`6efe8e34`]
+  - on a chain that serves no EVM JSON-RPC, the error code of these replies' metrics, log lines and relay_end moves. A JSON-RPC error that says "already known", "AlreadyKnown" or "known transaction" moves from CHAIN_TX_ALREADY_KNOWN to the chain's own row or UNKNOWN_ERROR. On a read it is tried on another provider, so the client gets that provider's answer where it used to get the first node's error. A -32000 no row reads moves from NODE_SERVER_ERROR to UNKNOWN_ERROR under a 2xx, and is no longer counted against the endpoint; under any other status it takes its status's code. A reply the router forwards still goes to the client as the node sent it.
+- fix!: tell a write's caller its outcome and hash in an HTTP 200 reply, and never send a write again (MAG-5232) ([#788]) [`b1f7db92`]
+  - on JSON-RPC and Tendermint RPC, a write that no provider served gets HTTP 200 with the router's JSON-RPC error (-32096 OUTCOME_UNKNOWN, -32093 NO_PROVIDER_ANSWER, -32092 NO_PROVIDERS, -32091 PROVIDER_UNAVAILABLE) and Router-Write-Outcome. It used to get the node's 5xx or 429, a 500 "transaction status unclear", a 502, or the 500 of a refused strict pin. A write every copy answered with 429 is unknown. A node's own answer under a 5xx, such as bitcoind's errors or a "nonce too low" a gateway passes on, still goes back as it came. relay_end logs these writes with status 200. A write is never sent again after its fan-out, and ignores router-relay-timeout. When every provider failed, a provider fault beats a throttle or a refusal and a 429 beats a 403, on reads too. With every primary of its route ejected, a write reaches every backup and every ejected primary.
+- fix(common)!: key chain rows by interface, so a node software's REST wording classifies its own chains only (MAG-5253) ([#813]) [`c294f583`]
+  - a REST reply whose body is in the words of a node software its chain's family does not run is read by its status, not by that software's row; so is a GraphQL write, which is read as REST. The seven rows now read Substrate chains (the sidecar's two), CosmosSDK chains (the gateway's three), EVM chains (nodeos's and the gateway's, for EOS and CANTO), MultiversX chains (its one) and a chain with no family (all seven, as before). So a Substrate chain loses the gateway's, nodeos's and MultiversX's rows; a CosmosSDK chain the sidecar's, nodeos's and MultiversX's; an EVM chain the sidecar's and MultiversX's; a MultiversX chain the sidecar's, the gateway's and nodeos's; every other family, Sui's GraphQL writes included, all seven. Where a row no longer applies, a 400 beyond-head or "unknown block" body is USER_INVALID_REQUEST, not retried, where it was CHAIN_BLOCK_NOT_FOUND, retried on another provider; a 404 beyond-head body is NODE_DATA_NOT_HELD; a 500 with a beyond-head sentence, a pruned height, a malformed address, an unknown block hash or a transaction not found is NODE_INTERNAL_ERROR, blamed on the endpoint, where it got the row's verdict. On a family that owns rows, and on a chain with no family, a body carrying both a route phrase and a row's words takes the row. The error-code labels on those replies move with them.
+- fix(rpcsmartrouter,chainlib)!: write replies under a status, per-request batch replies (MAG-5232) ([#850]) [`5badcf35`]
+  - on JSON-RPC and Tendermint RPC, a write with a copy that may have run gets HTTP 200 and OUTCOME_UNKNOWN even when another copy is the node's own answer under a 4xx or 5xx, and so does a write every copy answered with EIP-1474's -32001 or -32002, a commit timeout, or the transaction already known, under a status. A batch holding a write gets an array, one object per request with an id, in place of one object with id null; a batch that no provider answered gets an array of the router's no-answer errors, outside masked mode; a batch of notifications gets no body. On every interface, a write that names extensions in router-extension is routed as one that names none, and its reply lists them in Router-Extension-Unavailable.
+
+#### Bug fixes
+- fix(common,rpcsmartrouter,statetracker)!: read the "already known" rows wherever the chain serves EVM JSON-RPC, and an unmatched -32000 elsewhere as unknown (MAG-5489) ([#778]) [`6efe8e34`]
+- fix!: tell a write's caller its outcome and hash in an HTTP 200 reply, and never send a write again (MAG-5232) ([#788]) [`b1f7db92`]
+- fix(routersession): read a failed type lookup only from the parser's exact unknown-type error, for every method's JSON request (MAG-5676) ([#846]) [`f0dd44af`]
+- fix(chainlib,common): read a NEAR error by its cause name, so its own NEAR row classifies it (MAG-4253) ([#851]) [`11c4844c`]
+- fix(rpcsmartrouter): keep a provider's url health at the epoch when its re-verify just failed (MAG-5855) ([#847]) [`233a4e4e`]
+- fix(common)!: key chain rows by interface, so a node software's REST wording classifies its own chains only (MAG-5253) ([#813]) [`c294f583`]
+- fix(common,chainlib,relaycore,rpcsmartrouter): read rate limits by provider code, batch element and HTTP/2 ENHANCE_YOUR_CALM (MAG-5487) ([#776]) [`536ccd5c`]
+- fix(chainlib,rpcsmartrouter): count a GraphQL read's fault toward --bench-after only once another provider answers the same request (MAG-5417) ([#849]) [`10cddb9c`]
+- fix(rpcsmartrouter,chainlib)!: write replies under a status, per-request batch replies (MAG-5232) ([#850]) [`5badcf35`]
+- fix(rpcsmartrouter): serve XRP Ledger subscriptions (MAG-5830) ([#857]) [`5fa020a5`]
+
+[#776]: https://github.com/magma-Devs/smart-router/pull/776
+[#778]: https://github.com/magma-Devs/smart-router/pull/778
+[#788]: https://github.com/magma-Devs/smart-router/pull/788
+[#813]: https://github.com/magma-Devs/smart-router/pull/813
+[#846]: https://github.com/magma-Devs/smart-router/pull/846
+[#847]: https://github.com/magma-Devs/smart-router/pull/847
+[#849]: https://github.com/magma-Devs/smart-router/pull/849
+[#850]: https://github.com/magma-Devs/smart-router/pull/850
+[#851]: https://github.com/magma-Devs/smart-router/pull/851
+[#857]: https://github.com/magma-Devs/smart-router/pull/857
+[`10cddb9c`]: https://github.com/magma-Devs/smart-router/commit/10cddb9cf977d2d461e5a438f7d6590719c1949b
+[`11c4844c`]: https://github.com/magma-Devs/smart-router/commit/11c4844c54f1da20bddd1702f030b988db9efa19
+[`233a4e4e`]: https://github.com/magma-Devs/smart-router/commit/233a4e4e8ddf5f737e1ba4250581a8b2a8f9cb5e
+[`536ccd5c`]: https://github.com/magma-Devs/smart-router/commit/536ccd5cf00d356be9e368076d6ffd9d6e4f4753
+[`5badcf35`]: https://github.com/magma-Devs/smart-router/commit/5badcf3562c2a6d617b59720faa2c1b95e8c4586
+[`5fa020a5`]: https://github.com/magma-Devs/smart-router/commit/5fa020a5971ef5170f8c82fcbd9042c27e9e77c6
+[`6efe8e34`]: https://github.com/magma-Devs/smart-router/commit/6efe8e3445a1354ebbf65bfb216b73cb6fc6baec
+[`b1f7db92`]: https://github.com/magma-Devs/smart-router/commit/b1f7db927fdec55e9610420ff97a9b5952ac6bcf
+[`c294f583`]: https://github.com/magma-Devs/smart-router/commit/c294f583a3810936807579fa48918f6a8920c532
+[`f0dd44af`]: https://github.com/magma-Devs/smart-router/commit/f0dd44af3300bc2b86b9cdd2da218ba9f7459dfe
+
 ## v1.7.2 — 2026-11-29
 
 ### Highlights

@@ -3,10 +3,15 @@ package rpcsmartrouter
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/stretchr/testify/require"
 )
@@ -40,6 +45,10 @@ func TestRestoreBudget_GivesUpOnceTheBudgetIsSpent(t *testing.T) {
 
 	require.True(t, channelClosed(sub.replies, 20*time.Second),
 		"a subscription out of restores must be given up, not restored again")
+	// The client is told why, so the ingress closes its socket and it resubscribes, instead of
+	// keeping a socket nothing will push on again (MAG-5022). The reason is read once.
+	require.ErrorIs(t, h.manager.SubscriptionEndError("dapp", "10.0.0.1", sub.uid), chainlib.ErrSubscriptionUpstreamLost)
+	require.NoError(t, h.manager.SubscriptionEndError("dapp", "10.0.0.1", sub.uid), "a reason is read once")
 	require.Eventually(t, func() bool { return h.activeSubscriptionCount() == 0 }, 10*time.Second, 10*time.Millisecond)
 	require.Equal(t, 1, h.upstreamCalls("eth_subscribe"), "the node was asked to re-subscribe past the budget")
 	require.False(t, h.attached(sub.clientKey))
@@ -81,6 +90,98 @@ func TestRestoreBudget_RefillsAfterASubscriptionStaysUp(t *testing.T) {
 	require.True(t, h.attached(sub.clientKey))
 	require.Equal(t, int32(1), activeSub.restoresWithoutProgress.Load(),
 		"progress resets the count, and this restore is the first against it")
+	require.NoError(t, h.manager.SubscriptionEndError("dapp", "10.0.0.1", sub.uid), "a restored subscription ended nothing")
+}
+
+// TestRestoreGivesUpWhenTheNodeRefusesTheResubscribe: the socket drops, the reconnect lands, and
+// the node answers the restore's subscribe with an error. The subscription is given up, and its
+// client is told so, as on every other exit of a failed restore (MAG-5022).
+func TestRestoreGivesUpWhenTheNodeRefusesTheResubscribe(t *testing.T) {
+	h := newReleaseHarness(t)
+	sub := h.subscribe("ws-1")
+	t.Cleanup(sub.disconnect)
+	countReplies(sub)
+
+	h.srv.rejectSubscribes.Store(true)
+	h.srv.dropConnections()
+
+	require.True(t, channelClosed(sub.replies, 20*time.Second), "a restore the node refused must give the subscription up")
+	require.Equal(t, 2, h.upstreamCalls("eth_subscribe"), "the restore asked the node once")
+	require.ErrorIs(t, h.manager.SubscriptionEndError("dapp", "10.0.0.1", sub.uid), chainlib.ErrSubscriptionUpstreamLost)
+	require.Eventually(t, func() bool { return h.activeSubscriptionCount() == 0 }, 10*time.Second, 10*time.Millisecond)
+}
+
+// TestRestoreGivesUpWhenTheReconnectFails: the socket drops and the node stays down past the
+// pool's reconnect ladder. The subscription is given up, and its client is told so, as on every
+// other exit of a failed restore (MAG-5022).
+func TestRestoreGivesUpWhenTheReconnectFails(t *testing.T) {
+	h := newReleaseHarness(t)
+	sub := h.subscribe("ws-1")
+	t.Cleanup(sub.disconnect)
+	countReplies(sub)
+
+	// A ladder of one short rung, so the reconnect runs out in milliseconds, not minutes.
+	h.manager.lock.RLock()
+	pool := h.manager.upstreamPools[h.srv.URL()]
+	h.manager.lock.RUnlock()
+	require.NotNil(t, pool)
+	pool.lock.Lock()
+	pool.backoff = &ExponentialBackoff{InitialInterval: time.Millisecond, MaxInterval: time.Millisecond, Multiplier: 1, MaxRetries: 1}
+	pool.lock.Unlock()
+
+	h.srv.setRefusing(true)
+	h.srv.dropConnections()
+
+	require.True(t, channelClosed(sub.replies, 20*time.Second), "a restore whose reconnect failed must give the subscription up")
+	require.GreaterOrEqual(t, h.srv.refusedDials.Load(), int32(1), "the restore tried to reconnect")
+	require.Equal(t, 1, h.upstreamCalls("eth_subscribe"), "no re-subscribe without a connection")
+	require.ErrorIs(t, h.manager.SubscriptionEndError("dapp", "10.0.0.1", sub.uid), chainlib.ErrSubscriptionUpstreamLost)
+	require.Eventually(t, func() bool { return h.activeSubscriptionCount() == 0 }, 10*time.Second, 10*time.Millisecond)
+}
+
+// TestRestoreGivesUpWhenAnExclusivePoolCannotDial: an exclusive pool (an XRP Ledger chain) skips
+// the pool-wide reconnect, and each restore dials a connection of its own when it reserves one.
+// With the node down past the pool's ladder that dial fails, and the subscription is given up
+// there, its client told so, as on every other exit of a failed restore (MAG-5022).
+func TestRestoreGivesUpWhenAnExclusivePoolCannotDial(t *testing.T) {
+	withFreshRelayHoldoff(t)
+	node := newRippledNode(t)
+	var down atomic.Bool
+	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if down.Load() {
+			http.Error(w, "restarting", http.StatusServiceUnavailable)
+			return
+		}
+		node.serve(w, r)
+	}))
+	t.Cleanup(front.Close)
+	nodeURL := "ws" + strings.TrimPrefix(front.URL, "http")
+	manager := NewDirectWSSubscriptionManager(getTestMetricsManager(), "jsonrpc", "XRP", "jsonrpc",
+		[]*common.NodeUrl{{Url: nodeURL}}, nil, &tallyOptimizer{}, nil)
+	t.Cleanup(manager.Close)
+
+	_, pushes, err := subscribeXRPLFrom(t, manager, "10.0.0.1", "ws-1", `1`, accountParams("rLost"))
+	require.NoError(t, err)
+	stream := drainPushes(pushes)
+
+	// A ladder of one short rung, so the restore's dial runs out in milliseconds, not minutes.
+	manager.lock.RLock()
+	pool := manager.upstreamPools[nodeURL]
+	manager.lock.RUnlock()
+	require.NotNil(t, pool)
+	require.True(t, pool.exclusive, "an XRP Ledger chain's pool is exclusive")
+	pool.lock.Lock()
+	pool.backoff = &ExponentialBackoff{InitialInterval: time.Millisecond, MaxInterval: time.Millisecond, Multiplier: 1, MaxRetries: 1}
+	pool.lock.Unlock()
+
+	down.Store(true)
+	node.dropAll()
+
+	require.Eventually(t, stream.wasClosed, 20*time.Second, 10*time.Millisecond,
+		"a restore that could not dial must give the subscription up")
+	require.Len(t, node.requestsFor("subscribe"), 1, "no re-subscribe without a connection")
+	require.ErrorIs(t, manager.SubscriptionEndError("dapp", "10.0.0.1", "ws-1"), chainlib.ErrSubscriptionUpstreamLost)
+	require.Eventually(t, func() bool { return activeXRPLSubscriptions(manager) == 0 }, 10*time.Second, 10*time.Millisecond)
 }
 
 // TestSubscribeReservesItsPoolSlot is MAG-4278 item 11's reserve-on-pick.
