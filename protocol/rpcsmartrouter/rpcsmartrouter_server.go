@@ -1433,10 +1433,12 @@ func (rpcss *RPCSmartRouterServer) ParseRelay(
 		tracing.RecordError(span, err)
 		return nil, err
 	}
-	// A request that holds a write takes no extension the request's router-extension names
-	// (takesNoExtension), and its reply names the ones it did not take (extensionsNotTaken).
-	if (len(extensions.AdditionalExtensions) > 0 || extensions.ExtensionOverride != nil) && takesNoExtension(chainMessage) {
-		chainMessage, err = rpcss.chainParser.ParseMsg(url, []byte(req), connectionType, metadata, extensionslib.ExtensionInfo{LatestBlock: extensions.LatestBlock})
+	// A request that holds a write takes no extension, one its router-extension names or one the
+	// router would add (takesNoExtension), and its reply names the named ones it did not take
+	// (extensionsNotTaken).
+	if takesNoExtension(chainMessage) && (len(extensions.AdditionalExtensions) > 0 || extensions.ExtensionOverride != nil || len(chainMessage.GetExtensions()) > 0) {
+		// An empty override sets no extension: with no latest block, the archive rule would add one.
+		chainMessage, err = rpcss.chainParser.ParseMsg(url, []byte(req), connectionType, metadata, extensionslib.ExtensionInfo{ExtensionOverride: []string{}})
 		if err != nil {
 			tracing.RecordError(span, err)
 			return nil, err
@@ -1461,9 +1463,9 @@ func (rpcss *RPCSmartRouterServer) ParseRelay(
 	return protocolMessage, nil
 }
 
-// takesNoExtension reports whether a request takes no extension its router-extension names: one that
-// holds a write. Extensions describe the blocks a request reads, and a write reads none, so its route
-// is the one any write of its add-on takes.
+// takesNoExtension reports whether a request takes no extension, named by its router-extension or
+// added by the router: one that holds a write. Extensions describe the blocks a request reads, and a
+// write reads none.
 func takesNoExtension(chainMessage chainlib.ChainMessage) bool {
 	return chainlib.GetStateful(chainMessage) == common.CONSISTENCY_SELECT_ALL_PROVIDERS
 }

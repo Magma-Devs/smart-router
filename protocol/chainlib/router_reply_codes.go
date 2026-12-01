@@ -30,8 +30,7 @@ var (
 	// refusal is the listener's own, with a code of its own: an unknown named provider is an HTTP 400
 	// with -32000 ("Selected provider is not configured"), a batch over the size limit a 429 with code
 	// 429, a batch the chain cannot take a 400 with -32600, a disabled method a 500 with -32000, and a
-	// method the spec does not declare -32601. The -32000 ones answer a batch once for each of its
-	// requests that has an id (perRequestReply); the two refusals of a batch answer it with one object.
+	// method the spec does not declare -32601.
 	RouterReplyRequestRefused = RouterReplyCode{Name: "REQUEST_REFUSED", Code: -32090}
 	// RouterReplyProviderUnavailable: the provider the request named cannot be asked.
 	RouterReplyProviderUnavailable = RouterReplyCode{Name: "PROVIDER_UNAVAILABLE", Code: -32091}
@@ -99,12 +98,11 @@ func ConvertToJsonRpcRouterBatchReply(requestBody []byte, replyFor func(request 
 	return jsonRPCReplyTo(requestBody, func(request []byte) any { return replyFor(request).errorObject() }, routerReplyMarshalFailed)
 }
 
-// jsonRPCReplyTo is the JSON-RPC 2.0 reply to requestBody that carries the error object errorFor
-// gives: one object under the request's id (routerReplyID), or, for a batch, a batch reply (section
-// 6): an array with one object for each request in the batch that has an id, under that id, in the
-// batch's order. A notification, a request with no id, gets none (section 4.1), and a batch of
-// notifications gets no reply at all: nil. A body that is no batch of requests (batchMembers) but
-// opens an array gets one object with id null.
+// jsonRPCReplyTo is the JSON-RPC reply to requestBody that carries the error object errorFor gives:
+// one object under the request's id (routerReplyID), or, for a batch the parser reads as one
+// (batchMembers), an array with one object for each of its requests that has an id, under that id,
+// in the batch's order. A request with no id gets none, and a batch with no such request gets no
+// reply at all: nil. Any other body that opens an array gets one object with id null.
 func jsonRPCReplyTo(requestBody []byte, errorFor func(request []byte) any, fallback string) []byte {
 	trimmed := bytes.TrimSpace(requestBody)
 	members, isBatch := batchMembers(trimmed)
@@ -126,27 +124,33 @@ func jsonRPCReplyTo(requestBody []byte, errorFor func(request []byte) any, fallb
 	return marshalOr(replies, fallback)
 }
 
-// batchMembers is a JSON-RPC 2.0 batch's requests (section 6): the members of an array of one or
-// more JSON objects. ok is false for any other body, which gets one reply, not a batch reply: a
-// single request, an empty array, one that does not parse, and one with a member that is not an
-// object.
+// batchMembers is a batch's requests the way the parser reads a batch: the object members of a
+// non-empty array, in order, with a null member skipped. ok is false for any other body: a single
+// request, an empty array, one that does not parse, and one with a member that is neither an object
+// nor null.
 func batchMembers(requestBody []byte) (members []json.RawMessage, ok bool) {
 	trimmed := bytes.TrimSpace(requestBody)
 	if len(trimmed) == 0 || trimmed[0] != '[' {
 		return nil, false
 	}
-	if json.Unmarshal(trimmed, &members) != nil || len(members) == 0 {
+	var all []json.RawMessage
+	if json.Unmarshal(trimmed, &all) != nil || len(all) == 0 {
 		return nil, false
 	}
-	for _, member := range members {
-		if opening := bytes.TrimSpace(member); len(opening) == 0 || opening[0] != '{' {
+	for _, member := range all {
+		opening := bytes.TrimSpace(member)
+		if bytes.Equal(opening, []byte("null")) {
+			continue
+		}
+		if len(opening) == 0 || opening[0] != '{' {
 			return nil, false
 		}
+		members = append(members, member)
 	}
 	return members, true
 }
 
-// requestID is a batch member's id, and whether it has one: a request, not a notification.
+// requestID is a batch member's id, and whether it has one.
 func requestID(member []byte) (json.RawMessage, bool) {
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(member, &fields) != nil {

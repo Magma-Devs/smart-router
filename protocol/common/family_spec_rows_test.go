@@ -98,27 +98,12 @@ var interfaceTablesNotYetInSpecs = map[ChainFamily]map[TransportType]string{
 }
 
 // declaredDifferences are the differences PRD §8.2 lets stand once declared, keyed by the start of
-// the difference's line, with the reason as the value: Appendix B's row, or the ticket that closes
-// the difference. Appendix B's differences
+// the difference's line, with the reason (Appendix B's row) as the value. Appendix B's differences
 // are closed at Step 1 (STRKS imports STRK; NAMTSE, THORCHAIN and the four jsonrpc Cosmos chains
 // carry their own rows; CANTO stops inheriting), except its five disabled Cosmos roots, which no
 // router serves and the check leaves out. A declaration that no longer matches a difference fails,
 // so the list can't go stale.
-//
-// One more stands: the Solana family reads -32002 "This transaction has already been processed" as
-// CHAIN_TX_ALREADY_KNOWN, a transaction that may be this very write (MAG-5232), where the Solana
-// specs' -32002 row gives the failed simulation. A spec names CHAIN_TX_ALREADY_KNOWN only on a
-// duplicate write row (specvalidate), which Solana's specs get with their write rows (MAG-5242).
-var declaredDifferences = map[string]string{
-	"KOII jsonrpc: spec row solana.send_transaction_preflight_failure gives CHAIN_SOLANA_SIMULATION_FAILED where the Solana family gives CHAIN_TX_ALREADY_KNOWN":    solanaAlreadyProcessed,
-	"KOIIT jsonrpc: spec row solana.send_transaction_preflight_failure gives CHAIN_SOLANA_SIMULATION_FAILED where the Solana family gives CHAIN_TX_ALREADY_KNOWN":   solanaAlreadyProcessed,
-	"SOLANA jsonrpc: spec row solana.send_transaction_preflight_failure gives CHAIN_SOLANA_SIMULATION_FAILED where the Solana family gives CHAIN_TX_ALREADY_KNOWN":  solanaAlreadyProcessed,
-	"SOLANAD jsonrpc: spec row solana.send_transaction_preflight_failure gives CHAIN_SOLANA_SIMULATION_FAILED where the Solana family gives CHAIN_TX_ALREADY_KNOWN": solanaAlreadyProcessed,
-	"SOLANAT jsonrpc: spec row solana.send_transaction_preflight_failure gives CHAIN_SOLANA_SIMULATION_FAILED where the Solana family gives CHAIN_TX_ALREADY_KNOWN": solanaAlreadyProcessed,
-}
-
-// solanaAlreadyProcessed is the reason the Solana declarations stand, until Solana's write rows ship.
-const solanaAlreadyProcessed = "a transaction already processed is the already-known verdict, which a spec names only on a duplicate write row (MAG-5242)"
+var declaredDifferences = map[string]string{}
 
 // applyDeclaredDifferences drops the differences a declaration covers, and returns the declarations
 // that covered none.

@@ -49,18 +49,21 @@ import (
 //     beside a copy that may have run too (unclearWriteOutcomeFor; MAG-5232 test 10);
 //   - flagged as saying the transaction's slot is used (MAG-5593) under any other status but 401,
 //     402, 403 and 429: main's handling, only when no copy may have run;
-//   - under any other status but those four, when the registry flags its verdict as the node's
-//     answer (RouterError.WriteAnswerForwarded, forwardsWriteAnswer): the caller's mistake, the
+//   - under any other status but those four and the ones the registry reads as may have reached the
+//     node (statusMayHaveReachedNode: 502, 504, 522, 524 and every 5xx no status row names), when the
+//     registry flags its verdict as the node's answer (RouterError.WriteAnswerForwarded,
+//     forwardsWriteAnswer): the caller's mistake, the
 //     node's word on a method (-32601, -32004), or the chain's own verdict ("insufficient funds", a
 //     nonce too low, bitcoind's errors under its 500, a transaction or block the node does not
 //     hold). Only when no copy may have run.
 //
 // A copy that may have run makes the outcome unknown first, whatever the others answered under a
-// status. Anything else under such a status is not the node's answer, and that copy may have run: a
+// status. Anything else under such a status is not the node's answer, and that copy may have run: any
+// reply under a status the registry reads as may have reached the node, whatever its body, a
 // gateway's own JSON-RPC error ("Internal error", "upstream request timeout"), a throttle in the body
 // (read as a 429 is), what the registry cannot read, EIP-1474's generic -32001 and -32002, CometBFT's
 // "timed out waiting for tx to be included in a block", the transaction already known or processed,
-// and any verdict the registry has not flagged, a row added later included.
+// and any verdict the registry has not flagged, a verdict added later included.
 
 // The Router-Write-Outcome values (Part I R-L point 4: accepted > unknown > rejected > not_sent).
 const (
@@ -238,9 +241,10 @@ func protocolErrorAnswer(protocolError relaycore.RelayError, scope common.ChainS
 //     method it does not serve with -32601 under a 404 or a 405;
 //   - anything else is not the node's answer, and that copy may have run.
 //
-// A 401, 402, 403 or 429 is read by its status (statusEvidence), whatever its body says.
+// A 401, 402, 403 or 429 is read by its status (statusEvidence), whatever its body says, and so is a
+// status the registry reads as one that may have reached the node (statusMayHaveReachedNode).
 func readJSONRPCAnswer(status int, body []byte, scope common.ChainScope, slotAlreadyUsed bool) jsonRPCAnswer {
-	if status == http.StatusTooManyRequests || statusEvidence(status) == copyRefused || !rpcInterfaceMessages.IsJsonrpcReply(body) {
+	if status == http.StatusTooManyRequests || statusEvidence(status) == copyRefused || statusMayHaveReachedNode(status) || !rpcInterfaceMessages.IsJsonrpcReply(body) {
 		return notTheNodesAnswer
 	}
 	if status >= http.StatusOK && status < http.StatusMultipleChoices {
@@ -256,11 +260,20 @@ func readJSONRPCAnswer(status int, body []byte, scope common.ChainScope, slotAlr
 	return notTheNodesAnswer
 }
 
+// statusMayHaveReachedNode reports whether the registry reads status alone as a 5xx from in front of
+// the node that may have reached it, as rpcInterfaceMessages.ServerErrorIsNodeReply reads a REST
+// 5xx: a gateway's 502 and 504, Cloudflare's 522 and 524, and every 5xx no status row names. A copy
+// answered so may have run, whatever its body, as one answered 429 may.
+func statusMayHaveReachedNode(status int) bool {
+	return status >= http.StatusInternalServerError &&
+		common.ClassifyError(nil, common.ChainFamilyUnknown, common.TransportREST, status, "").MayHaveReachedNode
+}
+
 // forwardsWriteAnswer reports whether verdict, the registry's reading of a write copy's JSON-RPC
 // reply under a status other than a 2xx, 401, 402, 403 and 429, is the node's answer that goes back
 // as it came: only a verdict the registry flags (RouterError.WriteAnswerForwarded). Every other
 // verdict, or none, leaves the copy one that may have run, a verdict the registry adds later
-// included until it is flagged.
+// included until it is flagged. A row added later that names a flagged verdict is forwarded at once.
 //
 // The session's score reads the same body by its own rule (answerInsideStatusError), which takes
 // more of it as the node's answer: a throttle, a verdict that may have reached the node (CometBFT's

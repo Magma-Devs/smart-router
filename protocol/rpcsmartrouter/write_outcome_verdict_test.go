@@ -82,8 +82,9 @@ func TestProtocolErrorEvidence(t *testing.T) {
 // funds, a nonce too low, bitcoind's errors under its 500, Solana's failed preflight, a transaction
 // the node does not hold). Every other reply under such a status is a copy that may have run: a
 // gateway's own JSON-RPC error, a throttle in the body, EIP-1474's generic -32001 and -32002,
-// CometBFT's commit timeout, the transaction already known or processed, and what the registry
-// cannot read.
+// CometBFT's commit timeout, the transaction already known, and what the registry cannot read. A
+// status the registry reads as one that may have reached the node (502, 504, 522, 524 and every 5xx no
+// status row names) is read by its status, whatever the body, as a 429 is.
 //
 // The rows read with slot=false pin readJSONRPCAnswer alone: in production the results manager flags
 // every write copy whose reply carries a slot signature (common.IsSlotAlreadyUsed), and "nonce too
@@ -112,7 +113,6 @@ func TestReadJSONRPCAnswer(t *testing.T) {
 		inCache         = `{"jsonrpc":"2.0","id":-1,"error":{"code":-32603,"message":"Internal error","data":"tx already exists in cache"}}`
 		alreadyKnown    = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"already known"}}`
 		bitcoinInChain  = `{"result":null,"error":{"code":-27,"message":"Transaction already in block chain"},"id":1}`
-		solanaProcessed = `{"jsonrpc":"2.0","id":1,"error":{"code":-32002,"message":"Transaction simulation failed: This transaction has already been processed"}}`
 		invalidParams   = `{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"invalid argument 0: hex string has odd length"}}`
 	)
 	cosmos := common.ChainFamilyCosmosSDK
@@ -131,9 +131,14 @@ func TestReadJSONRPCAnswer(t *testing.T) {
 		{"bitcoind's JSON-RPC 1.0 error under a 500", bitcoin, http.StatusInternalServerError, bitcoinError, false, verdict},
 		{"bitcoind's -5 transaction not found under a 500", bitcoin, http.StatusInternalServerError, bitcoinNoTx, false, verdict},
 		{"Solana's -32002, its failed preflight, under a 500", solana, http.StatusInternalServerError, solanaPreflight, false, verdict},
-		{"Solana's -32002 for a transaction already processed, under a 500", solana, http.StatusInternalServerError, solanaProcessed, false, not},
 		{"a nonce too low under a 503, read with slot=false", evm, http.StatusServiceUnavailable, ethNonce, false, verdict},
 		{"a node's insufficient funds under a 503", evm, http.StatusServiceUnavailable, ethFunds, false, verdict},
+		{"a node's insufficient funds under a 502, read by its status", evm, http.StatusBadGateway, ethFunds, false, not},
+		{"a node's insufficient funds under a 504, read by its status", evm, http.StatusGatewayTimeout, ethFunds, false, not},
+		{"a node's insufficient funds under a 522, read by its status", evm, 522, ethFunds, false, not},
+		{"a node's insufficient funds under a 524, read by its status", evm, 524, ethFunds, false, not},
+		{"a node's insufficient funds under a 507, a 5xx no status row names", evm, http.StatusInsufficientStorage, ethFunds, false, not},
+		{"a nonce too low under a 502, flagged slot-already-used, read by its status", evm, http.StatusBadGateway, ethNonce, true, not},
 		{"a nonce too low under a 400, read with slot=false", evm, http.StatusBadRequest, ethNonce, false, verdict},
 		{"the caller's invalid params under a 400", evm, http.StatusBadRequest, invalidParams, false, verdict},
 		{"a nonce too low under a 503, flagged slot-already-used", evm, http.StatusServiceUnavailable, ethNonce, true, slotUsed},

@@ -552,28 +552,6 @@ func TestTendermintWrite_ACommitThatMayStillLandIsUnknown(t *testing.T) {
 	}
 }
 
-// Solana answers a preflight that found the transaction already processed with its failed-preflight
-// code, -32002: "This transaction has already been processed". It may be this very write, landed
-// through another copy, so the write is unknown and the client is told to look the signature up, not
-// sent the node's 500.
-func TestSolanaWrite_ATransactionAlreadyProcessedIsUnknown(t *testing.T) {
-	if !rand.Initialized() {
-		rand.InitRandomSeed()
-	}
-	shortWriteBudget(t)
-	signature := make([]byte, solanaSignatureSize)
-	for i := range signature {
-		signature[i] = byte(i + 1)
-	}
-	raw := append(append([]byte{1}, signature...), []byte("message")...)
-	iface := writeIface("solana", "SOLANA", spectypes.APIInterfaceJsonRPC, http.MethodPost, "/",
-		`{"jsonrpc":"2.0","id":77,"method":"sendTransaction","params":["`+base58Encode(raw)+`"]}`)
-	const processed = `{"jsonrpc":"2.0","id":77,"error":{"code":-32002,"message":"Transaction simulation failed: This transaction has already been processed"}}`
-	read := startFailedReplyRouter(t, iface,
-		answeringUpstream(t, 500, processed, "application/json"), answeringUpstream(t, 500, processed, "application/json"))()
-	requireUnknownWrite(t, read, `77`, base58Encode(signature))
-}
-
 // A Tendermint RPC batch holding a write gets a batch reply as a JSON-RPC one does
 // (TestJSONRPCWrite_ABatchHoldingAWriteGetsABatchReply): each request under its own id, the write with
 // the outcome reply and the read with the router's no-answer error.
@@ -598,10 +576,10 @@ func TestTendermintWrite_ABatchHoldingAWriteGetsABatchReply(t *testing.T) {
 	require.Equal(t, writeOutcomeUnknown, replies[1].Error.Data["write_outcome"])
 }
 
-// The Tendermint RPC listener's own error answers a batch once for each request that has an id, as
-// the JSON-RPC listener's does: here router-select-provider names no provider of this router, so the
-// listener answers before any provider is asked. The notification gets no reply.
-func TestTendermintListenerError_ABatchGetsItOncePerRequest(t *testing.T) {
+// The Tendermint RPC listener's own refusal of a batch is one reply, not a batch reply: here
+// router-select-provider names no provider of this router, so the listener answers before any
+// provider is asked.
+func TestTendermintListenerError_ABatchGetsOneReply(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
 	}
@@ -609,21 +587,64 @@ func TestTendermintListenerError_ABatchGetsItOncePerRequest(t *testing.T) {
 		`[{"jsonrpc":"2.0","id":1,"method":"status","params":{}},{"jsonrpc":"2.0","method":"health","params":{}},{"jsonrpc":"2.0","id":"x","method":"health","params":{}}]`)
 	batch.headers = map[string]string{common.SELECT_PROVIDER_HEADER_NAME: "no-such-provider"}
 	read := startFailedReplyRouter(t, batch, answeringUpstream(t, http.StatusOK, `{"jsonrpc":"2.0","id":1,"result":{}}`, "application/json"))()
-	var replies []struct {
-		ID    json.RawMessage `json:"id"`
-		Error *struct {
-			Code    int    `json:"code"`
-			Message string `json:"message"`
-		} `json:"error"`
+	body := strings.TrimSpace(read.body)
+	require.NotEmpty(t, body)
+	require.NotEqual(t, byte('['), body[0], "one reply, not a batch reply: %s", read.body)
+}
+
+// A status the registry reads as one that may have reached the node, a gateway's 502 or 504,
+// Cloudflare's 522 or 524, or a 5xx no status row names, is read by its status, whatever its body, as a
+// 429 is: the copy may have run. With every copy answered so, the write is unknown, and the client
+// gets the router's OUTCOME_UNKNOWN reply (MAG-5232 Expected 1 and 4), not the node's status. Under a
+// 500 or a 503 the node's own verdict goes back as it came
+// (TestJSONRPCWrite_ANodesJSONRPCReplyIsForwardedAsToday).
+func TestJSONRPCWrite_AStatusThatMayHaveReachedTheNodeIsUnknown(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
 	}
+	shortWriteBudget(t)
+	const (
+		insufficientFunds = `{"jsonrpc":"2.0","id":77,"error":{"code":-32000,"message":"insufficient funds for gas * price + value"}}`
+		invalidParams     = `{"jsonrpc":"2.0","id":77,"error":{"code":-32602,"message":"invalid argument 0: hex string has odd length"}}`
+	)
+	hash := evmRawTxKeccak(t)
+	for _, c := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"insufficient funds under a 502", http.StatusBadGateway, insufficientFunds},
+		{"insufficient funds under a 504", http.StatusGatewayTimeout, insufficientFunds},
+		{"insufficient funds under a 522", 522, insufficientFunds},
+		{"insufficient funds under a 524", 524, insufficientFunds},
+		{"insufficient funds under a 507, a 5xx no status row names", http.StatusInsufficientStorage, insufficientFunds},
+		{"the caller's invalid params under a 502", http.StatusBadGateway, invalidParams},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			read := startFailedReplyRouter(t, evmWrite,
+				answeringUpstream(t, c.status, c.body, "application/json"), answeringUpstream(t, c.status, c.body, "application/json"))()
+			requireUnknownWrite(t, read, `77`, hash)
+		})
+	}
+}
+
+// A null member of a batch holding a write is skipped as the parser skips it: the batch is still a
+// batch, and each request with an id gets its reply under that id.
+func TestJSONRPCWrite_ABatchWithANullMemberGetsABatchReply(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	shortWriteBudget(t)
+	batch := writeIface("jsonrpc batch with a null member", "ETH1", spectypes.APIInterfaceJsonRPC, http.MethodPost, "/",
+		`[{"jsonrpc":"2.0","id":"w1","method":"eth_sendRawTransaction","params":["`+evmRawTx+`"]},null]`)
+	down := `{"message":"no healthy upstream"}`
+	read := startFailedReplyRouter(t, batch, answeringUpstream(t, 503, down, "application/json"), answeringUpstream(t, 503, down, "application/json"))()
+	require.Equal(t, http.StatusOK, read.status, read.body)
+	var replies []routerWriteReply
 	require.NoError(t, json.Unmarshal([]byte(read.body), &replies), "a batch reply is an array: %s", read.body)
-	require.Len(t, replies, 2, "the notification gets no reply: %s", read.body)
-	require.JSONEq(t, `1`, string(replies[0].ID))
-	require.JSONEq(t, `"x"`, string(replies[1].ID))
-	for _, reply := range replies {
-		require.NotNil(t, reply.Error, read.body)
-		require.NotEmpty(t, reply.Error.Message, read.body)
-	}
+	require.Len(t, replies, 1, read.body)
+	require.JSONEq(t, `"w1"`, string(replies[0].ID))
+	require.Equal(t, chainlib.RouterReplyOutcomeUnknown.Code, replies[0].Error.Code)
 }
 
 // What the ticket leaves as it is (MAG-5232 tests 10 and 11). A node's 2xx JSON-RPC reply is
@@ -641,7 +662,6 @@ func TestJSONRPCWrite_ANodesJSONRPCReplyIsForwardedAsToday(t *testing.T) {
 	const insufficientFunds = `{"jsonrpc":"2.0","id":77,"error":{"code":-32000,"message":"insufficient funds for gas * price + value"}}`
 	const methodNotFound = `{"jsonrpc":"2.0","id":77,"error":{"code":-32601,"message":"Method not found"}}`
 	const solanaPreflight = `{"jsonrpc":"2.0","id":77,"error":{"code":-32002,"message":"Transaction simulation failed: Blockhash not found"}}`
-	const invalidParams = `{"jsonrpc":"2.0","id":77,"error":{"code":-32602,"message":"invalid argument 0: hex string has odd length"}}`
 	everyCopy := func(status int, body string) func(t *testing.T) []string {
 		return func(t *testing.T) []string {
 			return []string{answeringUpstream(t, status, body, "application/json"), answeringUpstream(t, status, body, "application/json")}
@@ -664,8 +684,7 @@ func TestJSONRPCWrite_ANodesJSONRPCReplyIsForwardedAsToday(t *testing.T) {
 		{"-32601 under a 404 on every copy", evmWrite, everyCopy(404, methodNotFound), http.StatusNotFound, methodNotFound},
 		{"-32601 under a 405 on every copy", evmWrite, everyCopy(405, methodNotFound), http.StatusMethodNotAllowed, methodNotFound},
 		{"Solana's -32002 under a 500 on every copy", solanaWrite, everyCopy(500, solanaPreflight), http.StatusInternalServerError, solanaPreflight},
-		// Under a 502 too: the verdict states it, and REST's unclear reply never stands in for it.
-		{"the caller's invalid params under a 502 on every copy", evmWrite, everyCopy(502, invalidParams), http.StatusBadGateway, invalidParams},
+		{"insufficient funds under a 500 on every copy", evmWrite, everyCopy(500, insufficientFunds), http.StatusInternalServerError, insufficientFunds},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			read := startFailedReplyRouter(t, c.iface, c.upstreams(t)...)()

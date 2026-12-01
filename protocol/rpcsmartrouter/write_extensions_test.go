@@ -4,11 +4,13 @@ import (
 	"context"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
+	"github.com/magma-Devs/smart-router/protocol/chainstate"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
@@ -17,9 +19,9 @@ import (
 )
 
 // Extensions describe the blocks a request reads, and a write reads none: a request that holds a write
-// takes no extension the request's router-extension names, so its route is the one any write takes,
-// and its reply names what it did not take in Router-Extension-Unavailable. A read keeps the extension
-// it names. The operator is neither warned of nor counted a write's extension: some node offers it.
+// takes no extension the request's router-extension names, and its reply names what it did not take in
+// Router-Extension-Unavailable. A read keeps the extension it names. The operator is neither warned of
+// nor counted a write's extension: some node offers it.
 func TestParseRelay_AWriteTakesNoExtensionTheDirectiveNames(t *testing.T) {
 	ctx := context.Background()
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
@@ -108,6 +110,60 @@ func TestParseRelay_AWriteTakesNoExtensionOnEveryInterface(t *testing.T) {
 			relayResult := &common.RelayResult{ProviderInfo: common.ProviderInfo{ProviderAddress: "provider@provider1"}, Reply: &pairingtypes.RelayReply{}}
 			srv.appendHeadersToRelayResult(ctx, relayResult, 0, &MockRelayProcessorForHeaders{}, protocolMessage, protocolMessage.GetApi().GetName(), nil, true)
 			require.Equal(t, []string{extensionslib.ArchiveExtension}, headerValues(relayResult.Reply.Metadata, common.EXTENSION_UNAVAILABLE_HEADER_NAME))
+		})
+	}
+}
+
+// Nor does a request that holds a write take an extension the router would add: an old-block read in
+// its batch brings no archive with it, and the header names only what the caller asked for.
+func TestParseRelay_AWriteTakesNoExtensionTheRouterWouldAdd(t *testing.T) {
+	ctx := context.Background()
+	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, "ETH1", spectypes.APIInterfaceJsonRPC, noop, nil, "../../", []string{extensionslib.ArchiveExtension})
+	if closeServer != nil {
+		t.Cleanup(closeServer)
+	}
+	require.NoError(t, err)
+	chainParser.SetPolicy(PolicySt{extensions: []string{extensionslib.ArchiveExtension}, apiInterface: spectypes.APIInterfaceJsonRPC}, "ETH1", spectypes.APIInterfaceJsonRPC)
+	chainState := chainstate.New("ETH1", chainstate.DefaultConfig(12*time.Second))
+	chainState.SetLatestBlock(1_000_000)
+	srv := &RPCSmartRouterServer{
+		chainParser:    chainParser,
+		chainState:     chainState,
+		listenEndpoint: &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: spectypes.APIInterfaceJsonRPC},
+	}
+	const (
+		oldBalance = `{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x1111111111111111111111111111111111111111","0x1"]}`
+		sendRawTx  = `{"jsonrpc":"2.0","id":2,"method":"eth_sendRawTransaction","params":["0x01"]}`
+	)
+	unavailableHeader := func(protocolMessage chainlib.ProtocolMessage) []string {
+		relayResult := &common.RelayResult{ProviderInfo: common.ProviderInfo{ProviderAddress: "provider@provider1"}, Reply: &pairingtypes.RelayReply{}}
+		srv.appendHeadersToRelayResult(ctx, relayResult, 0, &MockRelayProcessorForHeaders{}, protocolMessage, protocolMessage.GetApi().GetName(), nil, true)
+		return headerValues(relayResult.Reply.Metadata, common.EXTENSION_UNAVAILABLE_HEADER_NAME)
+	}
+
+	read, err := srv.ParseRelay(ctx, "", oldBalance, http.MethodPost, "test-dapp", "127.0.0.1", nil)
+	require.NoError(t, err)
+	require.Equal(t, []string{extensionslib.ArchiveExtension}, common.GetExtensionNames(read.GetExtensions()), "setup: the router adds archive to an old-block read")
+
+	for _, c := range []struct {
+		name      string
+		directive []pairingtypes.Metadata
+		header    []string
+	}{
+		{"archive named by the caller", []pairingtypes.Metadata{{Name: common.EXTENSION_OVERRIDE_HEADER_NAME, Value: extensionslib.ArchiveExtension}}, []string{extensionslib.ArchiveExtension}},
+		{"no extension named", nil, nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			protocolMessage, err := srv.ParseRelay(ctx, "", "["+oldBalance+","+sendRawTx+"]", http.MethodPost, "test-dapp", "127.0.0.1", c.directive)
+			require.NoError(t, err)
+			require.Empty(t, common.GetExtensionNames(protocolMessage.GetExtensions()))
+			require.Empty(t, protocolMessage.RelayPrivateData().Extensions)
+			if c.header == nil {
+				require.Empty(t, unavailableHeader(protocolMessage), "the header names only what the caller asked for")
+				return
+			}
+			require.Equal(t, c.header, unavailableHeader(protocolMessage))
 		})
 	}
 }

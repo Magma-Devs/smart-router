@@ -123,3 +123,26 @@ func TestConvertToJsonRpcRouterBatchReply_EachRequestByItsKind(t *testing.T) {
 	require.NoError(t, json.Unmarshal(ConvertToJsonRpcRouterBatchReply([]byte(`[{"jsonrpc":`), replyFor), &unparsed))
 	require.JSONEq(t, `null`, string(unparsed.ID), "a batch that does not parse gets one object")
 }
+
+// A batch is read the way the parser reads one: a null member is skipped, and gets no reply, while any
+// other member that is not an object makes the body one that gets a single object with id null, as
+// does an empty array.
+func TestConvertToJsonRpcRouterError_ReadsABatchAsTheParserDoes(t *testing.T) {
+	element := func(body string) []byte {
+		return ConvertToJsonRpcRouterError([]byte(body), RouterReplyNoProviderAnswer, "No provider answered this request.", nil)
+	}
+	var replies []struct {
+		ID json.RawMessage `json:"id"`
+	}
+	require.NoError(t, json.Unmarshal(element(`[{"jsonrpc":"2.0","id":"w1","method":"eth_sendRawTransaction","params":["0x01"]},null]`), &replies))
+	require.Len(t, replies, 1, "the null member gets no reply")
+	require.JSONEq(t, `"w1"`, string(replies[0].ID))
+	require.Nil(t, element(`[null]`), "no request with an id, so no reply")
+	for _, body := range []string{`[]`, `[1,{"jsonrpc":"2.0","id":1,"method":"x"}]`, `["a"]`} {
+		var single struct {
+			ID json.RawMessage `json:"id"`
+		}
+		require.NoError(t, json.Unmarshal(element(body), &single), body)
+		require.JSONEq(t, `null`, string(single.ID), body)
+	}
+}

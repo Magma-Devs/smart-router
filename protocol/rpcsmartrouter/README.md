@@ -533,8 +533,8 @@ inlinable no-op call and nothing else.
 A caller asks for an extension, such as `archive`, with the `router-extension` request header
 (comma-separated for several). When no node on the router offers one it asked for, the request is
 still served, from a node without it, and the reply says so. So does the reply to a request that
-holds a write, which takes no extension: extensions describe the blocks a request reads, and a write
-reads none, so it goes the route any write takes.
+holds a write, which takes no extension, named or added by the router: extensions describe the blocks
+a request reads, and a write reads none.
 
 | Header | Value |
 | --- | --- |
