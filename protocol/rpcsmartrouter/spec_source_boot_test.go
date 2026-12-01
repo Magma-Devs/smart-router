@@ -16,7 +16,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
-	"github.com/magma-Devs/smart-router/protocol/statetracker"
+	"github.com/magma-Devs/smart-router/protocol/staticspec"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	speckeeper "github.com/magma-Devs/smart-router/utils/keeper"
 	"github.com/magma-Devs/smart-router/utils/rand"
@@ -141,7 +141,7 @@ func specSourceSeries(t *testing.T, source string) (info map[string]float64, fal
 // default registry outlives a test.
 func TestPublishSpecSourceNamesTheBundleAndTheFallback(t *testing.T) {
 	bundle := ethereumBundle(t)
-	catalog, err := statetracker.LoadSpecCatalog(context.Background(), bundle, []string{filepath.Join(t.TempDir(), "nowhere")}, "", "")
+	catalog, err := staticspec.LoadSpecCatalog(context.Background(), bundle, []string{filepath.Join(t.TempDir(), "nowhere")}, "", "")
 	require.NoError(t, err)
 	metricsManager := metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{})
 
@@ -149,7 +149,7 @@ func TestPublishSpecSourceNamesTheBundleAndTheFallback(t *testing.T) {
 	publishSpecSource(metricsManager, catalog)
 
 	info, fallback, total := specSourceSeries(t, bundle)
-	require.Equal(t, map[string]float64{statetracker.SourceKindBundled + "/" + specSourceTestCommit: 1}, info)
+	require.Equal(t, map[string]float64{staticspec.SourceKindBundled + "/" + specSourceTestCommit: 1}, info)
 	for _, reason := range specfetcher.SourceFallbackReasons {
 		want := 0.0
 		if reason == specfetcher.ReasonRefNotFound {

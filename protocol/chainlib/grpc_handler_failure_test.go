@@ -22,13 +22,16 @@ import (
 
 // failingRelaySender stops while handling a request whose body is "fail", as a handler does when
 // something under it panics, and answers any other request.
-type failingRelaySender struct{ *stubRelaySender }
-
-func (failingRelaySender) SendRelay(_ context.Context, _, req, _, _, _ string, _ *metrics.RelayMetrics, _ []pairingtypes.Metadata) (*common.RelayResult, error) {
-	if req == "fail" {
-		panic("the handler failed")
+func failingRelaySender() *recordingRelaySender {
+	return &recordingRelaySender{
+		parser: grpcParserWithSubscription(),
+		send: func(call relayCall) (*common.RelayResult, error) {
+			if call.req == "fail" {
+				panic("the handler failed")
+			}
+			return &common.RelayResult{Reply: &pairingtypes.RelayReply{Data: []byte("ok")}}, nil
+		},
 	}
-	return &common.RelayResult{Reply: &pairingtypes.RelayReply{Data: []byte("ok")}}, nil
 }
 
 // A request whose handling stops is answered INTERNAL under the request id its own request line
@@ -36,7 +39,7 @@ func (failingRelaySender) SendRelay(_ context.Context, _, req, _, _, _ string, _
 func TestGrpcListener_AHandlerFailureIsAnsweredUnderTheRequestsID(t *testing.T) {
 	utils.EnableDebugLogBuffer(1000)
 	t.Cleanup(utils.DisableDebugLogBuffer)
-	sender := failingRelaySender{&stubRelaySender{parser: grpcParserWithSubscription()}}
+	sender := failingRelaySender()
 	newGrpc := func(ctx context.Context, endpoint *routersession.RPCEndpoint, relay RelaySender, logger *metrics.RPCConsumerLogs) ChainListener {
 		return NewGrpcChainListener(ctx, endpoint, relay, alwaysHealthyReporter{}, logger, sender.parser)
 	}

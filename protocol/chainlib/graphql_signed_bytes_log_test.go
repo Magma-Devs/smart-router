@@ -45,9 +45,9 @@ func TestGraphQLListener_NeverLogsSignedBytes(t *testing.T) {
 			name   string
 			sender RelaySender
 		}{
-			{"failed", failingRelay{}},
-			{"failed with an upstream's answer", upstreamAnswerRelay{status: http.StatusServiceUnavailable, body: []byte(echo)}},
-			{"served", &stubRelaySender{reply: []byte(echo)}},
+			{"failed", newFailingRelay()},
+			{"failed with an upstream's answer", failingWithUpstreamAnswer(http.StatusServiceUnavailable, []byte(echo))},
+			{"served", &recordingRelaySender{send: answeringWith(&common.RelayResult{Reply: &pairingtypes.RelayReply{Data: []byte(echo)}}, nil)}},
 		} {
 			name := relay.name
 			if debugRelays {
@@ -79,14 +79,10 @@ func TestGraphQLListener_NeverLogsSignedBytes(t *testing.T) {
 	}
 }
 
-// upstreamAnswerRelay fails every request with an upstream's own answer, which the listener sends
-// back as is (MAG-4481) and writes on its failure line.
-type upstreamAnswerRelay struct {
-	failingRelay
-	status int
-	body   []byte
-}
-
-func (r upstreamAnswerRelay) SendRelay(ctx context.Context, url, req, connectionType, dappID, consumerIp string, analytics *metrics.RelayMetrics, metadataValues []pairingtypes.Metadata) (*common.RelayResult, error) {
-	return &common.RelayResult{ClientFacing: &common.ClientFacingError{UpstreamStatus: r.status, UpstreamBody: r.body}}, errors.New("no upstream served the request")
+// failingWithUpstreamAnswer fails every request with an upstream's own answer, which the listener
+// sends back as is (MAG-4481) and writes on its failure line.
+func failingWithUpstreamAnswer(status int, body []byte) *recordingRelaySender {
+	relay := newFailingRelay()
+	relay.send = answeringWith(&common.RelayResult{ClientFacing: &common.ClientFacingError{UpstreamStatus: status, UpstreamBody: body}}, errors.New("no upstream served the request"))
+	return relay
 }

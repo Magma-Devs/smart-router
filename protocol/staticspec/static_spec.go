@@ -1,4 +1,4 @@
-package statetracker
+package staticspec
 
 import (
 	"context"
@@ -78,10 +78,10 @@ func (r LoadReport) PolicyFallbackReason() string {
 // boot, zeros included: the validator's, and a failed source file's.
 var PolicyFallbackReasons = append(append([]string(nil), specvalidate.Reasons...), ReasonSourceFileFailed)
 
-// LoadStaticSpecs loads specs from multiple sources and aggregates them, then loads the endpoint's
-// spec from them (LoadSpecFromCatalog). It has no bundle: the health and test commands, which take
-// their specs from --use-static-spec alone. Sources are processed in order; later sources override
-// earlier ones for the same chain ID.
+// Load sets chainParser's spec to rpcEndpoint's chain, loaded from specPaths and aggregated, then
+// expanded from them (LoadSpecFromCatalog). It has no bundle: the health and test commands, which
+// take their specs from --use-static-spec alone. Sources are processed in order; later sources
+// override earlier ones for the same chain ID.
 //
 // It supports:
 //   - Remote repositories (GitHub/GitLab) - detected automatically by URL pattern
@@ -94,7 +94,7 @@ var PolicyFallbackReasons = append(append([]string(nil), specvalidate.Reasons...
 //	--use-static-spec file1.json,file2.json
 //
 // For remote repositories, the appropriate token (githubToken or gitlabToken) is used for authentication.
-func LoadStaticSpecs(ctx context.Context, chainParser chainlib.ChainParser, specPaths []string, rpcEndpoint routersession.RPCEndpoint, githubToken string, gitlabToken string) (LoadReport, error) {
+func Load(ctx context.Context, chainParser chainlib.ChainParser, specPaths []string, rpcEndpoint routersession.RPCEndpoint, githubToken string, gitlabToken string) (LoadReport, error) {
 	if len(expandCommaSeparatedPaths(specPaths)) == 0 {
 		return LoadReport{}, utils.FormatError("no spec paths provided", nil,
 			utils.LogAttr("chain_id", rpcEndpoint.ChainID))
@@ -160,42 +160,4 @@ func LoadSpecFromCatalog(chainParser chainlib.ChainParser, catalog *SpecCatalog,
 
 	chainParser.SetSpec(*spec)
 	return LoadReport{WriteLock: writeLock, Policy: policy, SourceFileFailed: catalog.FailedFileChains[rpcEndpoint.ChainID]}, nil
-}
-
-// RegisterForSpecUpdatesOrSetStaticSpecsWithToken is LoadStaticSpecs for a caller that does not publish
-// the boot gauges (the write-method lock's, the error policy's): the health command and the tests.
-func RegisterForSpecUpdatesOrSetStaticSpecsWithToken(ctx context.Context, chainParser chainlib.ChainParser, specPaths []string, rpcEndpoint routersession.RPCEndpoint, githubToken string, gitlabToken string) error {
-	_, err := LoadStaticSpecs(ctx, chainParser, specPaths, rpcEndpoint, githubToken, gitlabToken)
-	return err
-}
-
-// loadAllSpecsFromSource loads all specs from a single source without expansion.
-// Returns a map of specs keyed by their chain ID.
-func loadAllSpecsFromSource(ctx context.Context, source, githubToken, gitlabToken string) (map[string]spectypes.Spec, error) {
-	// Check if it's a remote repository URL
-	if specfetcher.IsRemoteRepoURL(source) {
-		return loadAllSpecsFromRemoteRepo(ctx, source, githubToken, gitlabToken)
-	}
-
-	// Local file or directory
-	return speckeeper.GetAllSpecsFromPath(source)
-}
-
-// loadAllSpecsFromRemoteRepo fetches all specs from a GitHub or GitLab repository.
-func loadAllSpecsFromRemoteRepo(ctx context.Context, repoURL, githubToken, gitlabToken string) (map[string]spectypes.Spec, error) {
-	// Determine which token to use based on the provider
-	var token string
-	if specfetcher.IsGitHubURL(repoURL) {
-		token = githubToken
-	} else if specfetcher.IsGitLabURL(repoURL) {
-		token = gitlabToken
-	}
-
-	specs, err := specfetcher.FetchAllSpecsFromRemote(ctx, repoURL, token)
-	if err != nil {
-		return nil, utils.FormatError("failed fetching specs from remote repository", err,
-			utils.LogAttr("repo_url", repoURL))
-	}
-
-	return specs, nil
 }
