@@ -33,17 +33,17 @@ const (
 	STATEFUL_ALL_PROVIDERS_HEADER_NAME              = "router-fast-tx-participants"
 	REQUESTED_BLOCK_HEADER_NAME                     = "router-parsed-requested-block"
 	// WRITE_OUTCOME_HEADER_NAME names a write's verdict across the copies it was sent to (Part I
-	// R-L). On GraphQL (MAG-5122): "accepted" on the chain's success row (Sui: effects with SUCCESS
-	// or FAILURE) or "unknown"; "rejected" and "not_sent" there need the chain's refusal rows
-	// (MAG-4909, MAG-5121). On JSON-RPC and Tendermint RPC (MAG-5232): "unknown" when a copy may
+	// R-L). On GraphQL (MAG-5122): accepted, unknown, rejected or not_sent; the one GraphQL write
+	// reply without it is a node's reply forwarded on a chain whose write rows have not shipped
+	// (MAG-4909 ships Sui's). On JSON-RPC and Tendermint RPC (MAG-5232): "unknown" when a copy may
 	// have run (a 429 among them), "rejected" when every copy was refused by status (401, 402,
 	// 403), and "not_sent" when no byte of it left the router. A node's own JSON-RPC answer that is
 	// forwarded carries none, until the chain's write rows ship. Absent on a read and on a REST
 	// write (MAG-5256).
 	WRITE_OUTCOME_HEADER_NAME = "Router-Write-Outcome"
 	// TX_HASH_HEADER_NAME carries the transaction's hash beside Router-Write-Outcome, when the router
-	// can compute it from the request with the chain's formula (MAG-5232): EVM's keccak-256 of the
-	// raw transaction, Solana's first signature.
+	// can compute it from the request with the chain's formula: EVM's keccak-256 of the raw
+	// transaction, Solana's first signature (MAG-5232), Sui's digest (MAG-5122).
 	TX_HASH_HEADER_NAME = "Router-Tx-Hash"
 	// WRITE_REPLY_PER_REQUEST names the shape of the router's own reply to a JSON-RPC or Tendermint
 	// RPC batch that holds a write (MAG-5232): a batch reply, each request with an id answered under

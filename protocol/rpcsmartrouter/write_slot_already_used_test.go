@@ -174,6 +174,15 @@ func requireUnknownWriteResult(t *testing.T, result *common.RelayResult) {
 	require.Equal(t, writeOutcomeUnknown, outcome)
 }
 
+// requireGraphQLUnknownWriteResult asserts the router's unknown reply on a GraphQL write's result:
+// HTTP 200, the router's GraphQL document with write_outcome unknown, and Router-Write-Outcome.
+func requireGraphQLUnknownWriteResult(t *testing.T, result *common.RelayResult) {
+	t.Helper()
+	_, extensions := unknownWriteReply(t, result)
+	require.Equal(t, writeOutcomeUnknown, extensions["write_outcome"])
+	require.Equal(t, writeOutcomeUnknown, writeOutcomeHeader(t, result))
+}
+
 // clientReply is the status and body the listener sends the client for result (relayHTTP in
 // chainlib/listener_http.go): a failed relay's upstream answer as it came when it carries one
 // (buildFailedRelayReply), and otherwise the reply under its status.
@@ -189,7 +198,7 @@ func clientReply(result *common.RelayResult) (int, string) {
 // transaction may be what used the slot, and the write is not sent again: the second send is the
 // double-spend the rule exists to prevent. No write is sent again now (MAG-5232). A JSON-RPC or
 // Tendermint RPC write every copy answered with 429 is unknown, as a 429 does not prove the node did
-// not run it; a REST or GraphQL write gets the node's own 429, as before.
+// not run it, and so is a GraphQL write (MAG-5122); a REST write gets the node's own 429, as before.
 func TestStatefulBroadcastIsNotSentAgainAfterASlotAlreadyUsedReply(t *testing.T) {
 	rand.InitRandomSeed()
 	for _, tc := range slotWriteCases() {
@@ -204,9 +213,12 @@ func TestStatefulBroadcastIsNotSentAgainAfterASlotAlreadyUsedReply(t *testing.T)
 			result, err := sendWrite(t, tc.writeInterfaceCase, chainParser, server)
 			require.Error(t, err, "no provider executed the write")
 			require.NotNil(t, result)
-			if writeOutcomeStatedOn(tc.apiInterface) {
+			switch {
+			case writeOutcomeStatedOn(tc.apiInterface):
 				requireUnknownWriteResult(t, result)
-			} else {
+			case tc.apiInterface == spectypes.APIInterfaceGraphQL:
+				requireGraphQLUnknownWriteResult(t, result)
+			default:
 				require.Equal(t, http.StatusTooManyRequests, result.StatusCode, "the client gets the node's own 429, as before")
 			}
 			require.Equal(t, int64(1), atomic.LoadInt64(&hits[0]), "the slot-already-used provider received the write once")

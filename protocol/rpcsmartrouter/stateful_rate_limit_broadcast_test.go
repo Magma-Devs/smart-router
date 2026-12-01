@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -29,8 +30,9 @@ import (
 // writeUpstream is one upstream of a two-provider write broadcast: what it answers and how long it
 // takes to answer. firstStatus and firstBody, when set, are what it answers its first request
 // with instead. refuse makes it an address whose port refuses every connection, so no byte of a
-// request sent to it leaves the router. disabled switches its url off, as the router does after
-// consecutive failures, so selection ejects the provider.
+// request sent to it leaves the router. overTLS dials its plain-HTTP port over https, so the TLS
+// handshake fails. disabled switches its url off, as the router does after consecutive failures,
+// so selection ejects the provider.
 type writeUpstream struct {
 	name        string
 	status      int
@@ -39,6 +41,7 @@ type writeUpstream struct {
 	firstStatus int
 	firstBody   string
 	refuse      bool
+	overTLS     bool
 	disabled    bool
 }
 
@@ -210,6 +213,9 @@ func newWriteServer(t *testing.T, tc writeInterfaceCase, chainParser chainlib.Ch
 		// The relay path records a 429 on the process-wide registry, keyed on the provider and the
 		// url it dialed. Clear it, or this upstream's hold-off outlives the test.
 		name, url := upstreamCfg.name, upstreamURL+tc.nodeURLPath
+		if upstreamCfg.overTLS {
+			url = "https://" + strings.TrimPrefix(url, "http://")
+		}
 		t.Cleanup(func() { holdoff.Shared.RecordAnswer(name, url) })
 
 		connection, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: url}, 5, "")
@@ -329,9 +335,13 @@ func TestStatefulBroadcastWaitsThroughARateLimit(t *testing.T) {
 				result, err := sendWrite(t, tc, chainParser, server)
 				require.Error(t, err, "no provider executed the write")
 				require.NotNil(t, result)
-				if writeOutcomeStatedOn(tc.apiInterface) {
+				switch {
+				case writeOutcomeStatedOn(tc.apiInterface):
 					requireUnknownWriteResult(t, result)
-				} else {
+				case tc.apiInterface == spectypes.APIInterfaceGraphQL:
+					// A 429 does not prove the node did not run the write (MAG-5122).
+					requireGraphQLUnknownWriteResult(t, result)
+				default:
 					require.Equal(t, http.StatusTooManyRequests, result.StatusCode,
 						"every provider refused for rate: the client gets the node's own 429, not a router-made 503 (MAG-4481)")
 				}
