@@ -105,8 +105,9 @@ type ResultsSummary struct {
 	SlotAlreadyUsed bool
 	// NotFoundAnswers counts the node errors that answer a single read with a not-found the
 	// not-found rule treats as the answer (rulebook R-F): bitcoind's -5 transaction and block
-	// not-found (common.IsNotFoundAnswer, MAG-4448) and a null Sui transaction looked up by its
-	// digest (common.RelayResult.IsNotFoundAnswer, MAG-4909 R23). The policy asks one more provider
+	// not-found (common.IsNotFoundAnswer, MAG-4448), a null Sui transaction looked up by its digest
+	// (MAG-4909 R23) and a JSON-RPC null for a block named by its number (MAG-5933), the last
+	// two flagged by their sender (common.RelayResult.IsNotFoundAnswer). The policy asks one more provider
 	// after the first, then stops.
 	NotFoundAnswers int
 }
