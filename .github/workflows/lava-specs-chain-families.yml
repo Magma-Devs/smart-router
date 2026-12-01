@@ -3,7 +3,10 @@ name: lava-specs chain families
 # Holds every spec in lava-specs main to the router's chain families
 # (protocol/common TestEveryLavaSpecHasAChainFamily, MAG-5246). It fails when
 # a spec gets no family, when a spec with imports is named in
-# rootChainFamilies, or when a chain is Bitcoin without importing BTC.
+# rootChainFamilies, or when a chain is Bitcoin without importing BTC. It also
+# runs the family check (TestLavaSpecRowsMatchTheRouterFamilies, PRD §8.2,
+# MAG-5607): each chain's lava-specs error rows give the verdicts its family's
+# rows on main give it, until the switch deletes the family tables.
 #
 # Not a required check, on purpose. lava-specs main moves on its own: between
 # 2026-08-31 and 2026-11-08 it added 12 specs that import nothing (seven
@@ -57,9 +60,17 @@ jobs:
 
       - name: Check every lava-specs spec has a chain family
         run: go test ./protocol/common -run '^TestEveryLavaSpecHasAChainFamily$' -count=1 -v
+      # Each chain's lava-specs error rows, through every import, give the verdicts its family's
+      # rows on main give it (PRD §8.2 "Families", MAG-5607), apart from the rows that stay in
+      # router code. A lava-specs change that adds or takes away a chain's rows fails here.
+      # Each step runs whatever the one before it found: a red check never hides another.
+      - name: Check every lava-specs chain's error rows give its family's verdicts
+        if: ${{ !cancelled() }}
+        run: go test ./protocol/common -run '^TestLavaSpecRowsMatchTheRouterFamilies$' -count=1 -v
 
       # The write-method lock's table (utils/keeper/write_methods_table.go, MAG-5593) covers every
       # api lava-specs marks stateful, and forces nothing on the catalog as it stands. A new write
       # in lava-specs fails here until scripts/gen-write-methods.sh is rerun.
       - name: Check the write-method table covers every stateful api in lava-specs
+        if: ${{ !cancelled() }}
         run: go test ./utils/keeper -run '^TestWriteMethodsTableCoversLavaSpecs$' -count=1 -v

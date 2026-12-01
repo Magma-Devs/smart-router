@@ -95,15 +95,10 @@ func buildFailedRelayReply(relayResult *common.RelayResult, guid string, request
 			data["router_error_code"] = cf.RouterErrorCode
 			data["router_error_name"] = cf.RouterErrorName
 		}
-		body = marshalOr(fiber.Map{
-			"jsonrpc": "2.0",
-			"id":      requestIDOrNull(requestBody),
-			"error": fiber.Map{
-				"code":    -32000,
-				"message": message,
-				"data":    data,
-			},
-		}, `{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"Failed to marshal error response"}}`)
+		// A batch gets the error once for each request that has an id (jsonRPCReplyTo).
+		errorObject := fiber.Map{"code": -32000, "message": message, "data": data}
+		body = jsonRPCReplyTo(requestBody, func([]byte) any { return errorObject },
+			`{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"Failed to marshal error response"}}`)
 	default:
 		body = convertToJsonError(message)
 	}
@@ -171,8 +166,8 @@ func sendFailedRelayReply(fiberCtx *fiber.Ctx, reply failedRelayReply, metadata 
 
 // loggedReply is the reply as the request log records it: capped, and redacted, as any other
 // log field. The cap redacts what it cuts (parser.CapStringLen); the log layer redacts the rest.
-func loggedReply(body []byte) string {
-	return parser.CapStringLen(string(body))
+func loggedReply(body string) string {
+	return parser.CapStringLen(body)
 }
 
 func marshalOr(value any, fallback string) []byte {

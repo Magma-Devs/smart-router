@@ -194,13 +194,15 @@ func TestJrpcChainProxy_XRPLWebSocketSendsTopLevelFields(t *testing.T) {
 			mu.Lock()
 			frame := received[len(received)-1]
 			mu.Unlock()
-			require.Equal(t, "account_info", frame["method"])
 			if tc.wantFlat {
+				require.Equal(t, "account_info", frame["command"])
+				require.NotContains(t, frame, "method")
 				require.Equal(t, account, frame["account"], "the params object's fields go at the top level")
 				require.Equal(t, "validated", frame["ledger_index"])
 				require.NotContains(t, frame, "params")
 				require.Contains(t, string(reply.RelayReply.Data), account, "the node read the account")
 			} else {
+				require.Equal(t, "account_info", frame["method"])
 				require.NotContains(t, frame, "account")
 				require.Contains(t, frame, "params", "the request goes out as JSON-RPC")
 			}

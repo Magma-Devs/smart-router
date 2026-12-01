@@ -85,6 +85,10 @@ func (rpcss *RPCSmartRouterServer) subscriptionAttempt(upstream chainlib.Subscri
 	}
 	var nodeError *rpcclient.JsonError
 	if errors.As(upstream.Err, &nodeError) {
+		// The verdict is the one the error counter recorded for the refusal (MAG-5598), which reads
+		// the error as the manager read it to book the refusal (subscribeRefusalVerdict). A CometBFT
+		// -32603 names its reason in data, so the text carries it.
+		text := common.JSONRPCErrorText(nodeError.Code, nodeError.Message, nodeError.Data)
 		attempt.outcome = attemptOutcomeNodeError
 		attempt.nodeCode = nodeError.Code
 		chainID, apiInterface, method, isWrite := "", spectypes.APIInterfaceJsonRPC, "", false
@@ -98,7 +102,7 @@ func (rpcss *RPCSmartRouterServer) subscriptionAttempt(upstream chainlib.Subscri
 			isWrite = chainlib.GetStateful(protocolMessage) == common.CONSISTENCY_SELECT_ALL_PROVIDERS
 		}
 		attempt.routerError = subscriptionNodeErrorVerdict(chainID, apiInterface, method, isWrite, nodeError)
-		attempt.message = relayEndText(nodeError.Message)
+		attempt.message = relayEndText(text)
 	} else {
 		attempt.transport = true
 		attempt.routerError = common.ClassifyErrorIn(common.DetectConnectionError(upstream.Err), scope, transport, 0, upstream.Err.Error())

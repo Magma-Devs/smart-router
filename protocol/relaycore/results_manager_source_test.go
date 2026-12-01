@@ -19,7 +19,7 @@ func TestResultsManagerCountsTheRelaysSource(t *testing.T) {
 	})
 	t.Cleanup(func() { common.SetErrorMetricsCallback(nil) })
 
-	require.NoError(t, newResultsManager(1, "ETH1", common.ErrorSourceOf(common.WithErrorSource(context.Background(), common.ErrorSourceProbe))).SetResponse(&RelayResponse{Err: errors.New("connection refused")}, nil))
+	require.NoError(t, newResultsManager(1, "ETH1", common.ErrorSourceOf(common.WithErrorSource(context.Background(), common.ErrorSourceProbe)), false).SetResponse(&RelayResponse{Err: errors.New("connection refused")}, nil))
 	require.NoError(t, NewResultsManager(2, "ETH1").SetResponse(&RelayResponse{Err: errors.New("connection refused")}, nil))
 	require.Equal(t, []common.ErrorSource{common.ErrorSourceProbe, common.ErrorSourceClient}, sources)
 }

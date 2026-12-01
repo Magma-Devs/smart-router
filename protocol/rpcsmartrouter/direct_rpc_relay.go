@@ -734,6 +734,12 @@ func classifyJSONRPCNodeError(result *common.RelayResult, scope common.ChainScop
 		classifierMessage = fmt.Sprintf("HTTP %d: %s", statusCode, errorMessage)
 	}
 	result.ApplyNodeErrorClassificationIn(scope, common.TransportJsonRPC, errorCode, classifierMessage)
+	// A batch reply carries no one code: the rows above read its elements' joined messages under the
+	// batch's status. When every element is a rate limit by its own code and message, so is the batch
+	// (common.JSONRPCBatchRateLimit, MAG-5487): it is held off and asked of another provider.
+	if verdict := common.JSONRPCBatchRateLimit(scope.Family, spectypes.APIInterfaceJsonRPC, statusCode, responseData); verdict != nil {
+		result.ApplyRouterErrorClassification(verdict)
+	}
 
 	// MAG-1870 — HTTP status must be authoritative for 4xx-class transport
 	// errors. The single-pass classification above iterates matchers in
@@ -1035,7 +1041,7 @@ func (d *DirectRPCRelaySender) sendGraphQLRelay(
 	if hasError && errorMessage != "" {
 		utils.FormatDebug("GraphQL response contains error",
 			utils.LogAttr("endpoint", d.endpointName),
-			utils.LogAttr("error", errorMessage),
+			utils.LogAttr("error", rpcInterfaceMessages.RedactGraphQLSignedBytes(errorMessage)),
 		)
 	}
 
@@ -1071,15 +1077,17 @@ func (d *DirectRPCRelaySender) sendGraphQLRelay(
 			ProviderGroup:   d.groupLabel,
 		},
 		IsNodeError: isNodeError,
+		// A Sui transaction looked up by its digest and answered null (MAG-5121 P6, R23).
+		IsNotFoundAnswer: hasError && graphqlMessage.ReplyIsNotFound(response.Body, response.StatusCode),
 	}
 	switch {
 	case ownClassification != nil:
-		// A read is filed by GraphQL's own rows, never by the shared REST rows (MAG-5121).
+		// Preserve the body verdict from GraphQL's read or chain write rows even under a 5xx.
 		result.ApplyRouterErrorClassification(ownClassification)
 		result.IsOwnVerdict = true
 	case hasError:
-		// A write is still filed by the shared rows under the status its verdict stands for (a
-		// caller's error as a 400), until the write verdicts land (MAG-5122).
+		// A write without chain rows is still filed by the shared rows under the status its verdict
+		// stands for (a caller's error as a 400), until the write verdicts land (MAG-5122).
 		result.ApplyNodeErrorClassificationForInterface(d.chainFamily, spectypes.APIInterfaceGraphQL, classificationStatus, errorMessage)
 	}
 
