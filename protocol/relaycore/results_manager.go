@@ -114,14 +114,24 @@ type ResultsManagerInst struct {
 	lock                   sync.RWMutex
 	guid                   uint64
 	chainID                string
+	// notFoundIsAnswer files a not-found answer (common.RelayResult.IsNotFoundAnswer, MAG-5121 P6)
+	// as a success. A read with one provider at a time files it as a node error, so that another
+	// provider is asked. A cross-validated read has already asked several, and they agree on the
+	// null as on any other answer, so cross-validation sets it.
+	notFoundIsAnswer bool
 }
 
 func NewResultsManager(guid uint64, chainID string) ResultsManager {
+	return newResultsManager(guid, chainID, false)
+}
+
+func newResultsManager(guid uint64, chainID string, notFoundIsAnswer bool) *ResultsManagerInst {
 	return &ResultsManagerInst{
 		guid:                   guid,
 		chainID:                chainID,
 		nodeResponseErrors:     RelayErrors{RelayErrors: []RelayError{}},
 		protocolResponseErrors: RelayErrors{RelayErrors: []RelayError{}, OnFailureMergeAll: true},
+		notFoundIsAnswer:       notFoundIsAnswer,
 	}
 }
 
@@ -248,6 +258,10 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 	foundError, errorMessage := false, ""
 	if !response.RelayResult.ReplyCheckedClean() {
 		foundError, errorMessage = protocolMessage.CheckResponseError(response.RelayResult.Reply.Data, response.RelayResult.StatusCode)
+	}
+	if foundError && rp.notFoundIsAnswer && response.RelayResult.IsNotFoundAnswer {
+		foundError = false
+		response.RelayResult.IsNodeError = false
 	}
 	if foundError {
 		// The checker's own words, before the fallbacks below stand the body in for a missing message:
@@ -376,12 +390,20 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 				common.LogCodedError(description, err, routerError, chainID, chainErrorCode, chainErrorMessage, attributes...)
 			}
 		}
+		// A write's signed bytes never reach a log line (MAG-5122), whether the request carries them
+		// or the node's reply echoes them. They are taken out before any cut: CapStringLen keeps
+		// the request's tail, where a GraphQL write's variables are.
+		loggedErr, loggedMessage := err, chainlib.RedactSignedBytesForLog(protocolMessage, errorMessage)
+		if loggedMessage != errorMessage {
+			loggedErr = fmt.Errorf("%s", loggedMessage)
+		}
 		// The payloads are built only for a line that is written: a node's answer is a debug line.
 		var payload, requestPayload string
 		if nodeClassified.EndpointAtFault() || utils.IsDebugEnabled() {
-			payload, requestPayload = parser.CapStringLen(string(response.RelayResult.Reply.Data)), parser.CapStringLen(reqPayload)
+			payload = parser.CapStringLen(chainlib.RedactSignedBytesForLog(protocolMessage, string(response.RelayResult.Reply.Data)))
+			requestPayload = parser.CapStringLen(chainlib.RedactSignedBytesForLog(protocolMessage, reqPayload))
 		}
-		logNodeError("received node error reply from provider", err, nodeClassified, rp.chainID, errorCode, err.Error(),
+		logNodeError("received node error reply from provider", loggedErr, nodeClassified, rp.chainID, errorCode, loggedMessage,
 			utils.LogAttr("GUID", rp.guid),
 			utils.LogAttr("provider", response.RelayResult.ProviderInfo),
 			utils.LogAttr("statusCode", response.RelayResult.StatusCode),

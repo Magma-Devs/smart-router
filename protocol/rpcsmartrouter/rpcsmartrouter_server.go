@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"slices"
 	"sort"
@@ -1407,7 +1409,13 @@ func (rpcss *RPCSmartRouterServer) SendRelay(
 	guid, _ := utils.GetUniqueIdentifier(ctx)
 	tracing.RecordRelayAttributes(span, guid, chainId, apiInterface)
 	if tracing.IsTraceBodyEnabled() {
-		tracing.RecordBody(span, tracing.AttrRelayRequestBody, []byte(req))
+		// Not parsed yet, so the interface decides: a GraphQL write's signed bytes never leave the
+		// router in a span either (MAG-5122).
+		traced := req
+		if apiInterface == spectypes.APIInterfaceGraphQL {
+			traced = rpcInterfaceMessages.RedactGraphQLSignedBytes(req)
+		}
+		tracing.RecordBody(span, tracing.AttrRelayRequestBody, []byte(traced))
 	}
 
 	protocolMessage, err := rpcss.ParseRelay(ctx, url, req, connectionType, dappID, consumerIp, metadata)
@@ -1452,6 +1460,15 @@ func (rpcss *RPCSmartRouterServer) ParseRelay(
 		tracing.RecordError(span, err)
 		return nil, err
 	}
+	// A write takes no extension the request's router-extension names (takesNoExtension), and its
+	// reply names the ones it did not take (extensionsNotTaken).
+	if (len(extensions.AdditionalExtensions) > 0 || extensions.ExtensionOverride != nil) && rpcss.takesNoExtension(url, req, connectionType, chainMessage) {
+		chainMessage, err = rpcss.chainParser.ParseMsg(url, []byte(req), connectionType, metadata, extensionslib.ExtensionInfo{LatestBlock: extensions.LatestBlock})
+		if err != nil {
+			tracing.RecordError(span, err)
+			return nil, err
+		}
+	}
 
 	rpcss.HandleDirectiveHeadersForMessage(chainMessage, directiveHeaders)
 
@@ -1469,6 +1486,62 @@ func (rpcss *RPCSmartRouterServer) ParseRelay(
 	relayRequestData := relayprotocol.NewRelayData(ctx, connectionType, url, []byte(req), seenBlock, reqBlock, rpcss.listenEndpoint.ApiInterface, chainMessage.GetRPCMessage().GetHeaders(), chainlib.GetAddon(chainMessage), common.GetExtensionNames(chainMessage.GetExtensions()))
 	protocolMessage = chainlib.NewProtocolMessage(chainMessage, directiveHeaders, relayRequestData, dappID, consumerIp)
 	return protocolMessage, nil
+}
+
+// takesNoExtension reports whether a request takes no extension its router-extension names: a write,
+// or a batch whose every request is a write. Extensions describe the blocks a request reads, and a
+// write reads none, so its route is the one any write of its add-on takes. A batch that holds a read
+// keeps them, for its reads.
+func (rpcss *RPCSmartRouterServer) takesNoExtension(url, req, connectionType string, chainMessage chainlib.ChainMessage) bool {
+	if chainlib.GetStateful(chainMessage) != common.CONSISTENCY_SELECT_ALL_PROVIDERS {
+		return false
+	}
+	if !chainMessage.IsBatch() {
+		return true
+	}
+	var requests []json.RawMessage
+	if json.Unmarshal([]byte(req), &requests) != nil {
+		return false
+	}
+	for _, request := range requests {
+		if isWrite, read := rpcss.requestIsWrite(url, connectionType, request); !read || !isWrite {
+			return false
+		}
+	}
+	return true
+}
+
+// requestIsWrite reports whether one request is a write by the spec, read as the listener reads it,
+// and whether the parser could read it at all.
+func (rpcss *RPCSmartRouterServer) requestIsWrite(url, connectionType string, request []byte) (isWrite, read bool) {
+	if rpcss.chainParser == nil {
+		return false, false
+	}
+	chainMessage, err := rpcss.chainParser.ParseMsg(url, request, connectionType, nil, extensionslib.ExtensionInfo{})
+	if err != nil {
+		return false, false
+	}
+	return chainlib.GetStateful(chainMessage) == common.CONSISTENCY_SELECT_ALL_PROVIDERS, true
+}
+
+// extensionsNotTaken lists the extensions the request's router-extension named that it was served
+// without and that no node's absence explains: the ones a write does not take (takesNoExtension).
+// The reply names them in Router-Extension-Unavailable, as it names an extension no node offers, so
+// a write's reply never reads as if it had taken them.
+func (rpcss *RPCSmartRouterServer) extensionsNotTaken(protocolMessage chainlib.ProtocolMessage) []string {
+	if chainlib.GetStateful(protocolMessage) != common.CONSISTENCY_SELECT_ALL_PROVIDERS {
+		return nil
+	}
+	named := rpcss.getExtensionsFromDirectiveHeaders(protocolMessage.GetDirectiveHeaders()).AdditionalExtensions
+	taken := common.GetExtensionNames(protocolMessage.GetExtensions())
+	unavailable := protocolMessage.GetUnavailableExtensions()
+	var notTaken []string
+	for _, name := range named {
+		if !slices.Contains(taken, name) && !slices.Contains(unavailable, name) && !slices.Contains(notTaken, name) {
+			notTaken = append(notTaken, name)
+		}
+	}
+	return notTaken
 }
 
 // unclearWriteError is what a write whose outcome we do not know ends with. "Failed" would be a
@@ -1501,6 +1574,11 @@ var (
 	// at least one connection broke after it was established (a reset, an EOF, a gateway's 502), so
 	// that node may have executed the transaction and its answer was lost. Nothing timed out.
 	errUnclearWriteAnswerLost = &unclearWriteError{reason: "a node's answer was lost after the transaction was sent"}
+	// errUnclearWriteMayHaveRun: every endpoint came back before a deadline, none with an answer,
+	// and at least one answered with an error that the chain's write rows read as "may have run"
+	// (MAG-4909): the network refused it after submission, two transactions competed for an object,
+	// or the node failed after it may have sent it. Nothing timed out and no connection broke.
+	errUnclearWriteMayHaveRun = &unclearWriteError{reason: "a node's answer does not show whether the transaction ran"}
 	// errUnclearWriteNoAnswer: every endpoint came back before a deadline, none with an answer, and
 	// what leaves the outcome open is neither a timeout nor a broken connection: a cancellation, or
 	// an error nothing classifies. It claims neither a timeout nor a delivery.
@@ -1562,7 +1640,8 @@ func isGRPCWrite(protocolMessage chainlib.ProtocolMessage) bool {
 //
 // Silence is not the whole of it. An endpoint whose connection died after the request went out has
 // come back without answering, so when everyone came back we still ask whether any of them was cut
-// off mid-delivery. A node error is a real reply and passes through untouched.
+// off mid-delivery. A node error is a real reply and settles its endpoint, unless the chain's write
+// rows read it as "may have run" (MAG-4909: Sui's GraphQL write).
 //
 // No record at all means either an attempt still in flight (unknown) or a request that never
 // dispatched one (no pairings, everything filtered out, or a deadline before dispatch). An expired
@@ -1584,6 +1663,9 @@ func unclearWriteOutcomeFor(protocolMessage chainlib.ProtocolMessage, relayProce
 		// The request failed before a processor existed, so nothing was ever dispatched.
 		return nil
 	}
+	if message, ok := protocolMessage.GetRPCMessage().(*rpcInterfaceMessages.GraphQLMessage); ok && message.IsNoopMutation() {
+		return nil
+	}
 
 	successResults, nodeErrors, protocolErrors := relayProcessor.GetResultsData()
 	answered := len(successResults) + len(nodeErrors) + len(protocolErrors)
@@ -1595,9 +1677,10 @@ func unclearWriteOutcomeFor(protocolMessage chainlib.ProtocolMessage, relayProce
 
 	ranOutOfRoad := requestRanOutOfRoad(relayProcessor.GetStopReason())
 
-	// A node error is a reply, so it settles that endpoint. A transport error may not: an
-	// unclassified one proves nothing, and a reset, EOF or timeout can arrive after the request was
-	// already on the wire.
+	// A node error is a reply, so it settles that endpoint unless the chain's write rows read it as
+	// "may have run" (the node-error loop below). A transport error may not: an unclassified one
+	// proves nothing, and a reset, EOF or timeout can arrive after the request was already on the
+	// wire.
 	cutOffMidDelivery := false
 	var cutOffs writeCutOffs
 	for _, protocolError := range protocolErrors {
@@ -1607,12 +1690,41 @@ func unclearWriteOutcomeFor(protocolMessage chainlib.ProtocolMessage, relayProce
 		if requestNeverSent(protocolError.Err) {
 			continue
 		}
+		var httpErr *routersession.HTTPStatusError
+		isStatus := errors.As(protocolError.Err, &httpErr)
+		if isStatus {
+			outcome, known := graphQLWriteCopyOutcome(protocolMessage, httpErr.Body, httpErr.StatusCode)
+			if known && outcome == rpcInterfaceMessages.GraphQLWriteRejected {
+				continue // an explicit refusal settles this copy even under a gateway error status
+			}
+			if (known && outcome == rpcInterfaceMessages.GraphQLWriteMayHaveRun) || graphQLWriteCopyThrottled(protocolMessage, httpErr.StatusCode) {
+				cutOffMidDelivery = true
+				cutOffs.mayHaveRun++
+			}
+		}
 		// Unmatched errors classify as UNKNOWN_ERROR, which carries the flag for the same reason,
 		// so a nil check here would be dead code rather than a safety net.
 		if protocolError.RouterError != nil && protocolError.RouterError.MayHaveReachedNode {
 			cutOffMidDelivery = true
 		}
 		cutOffs.add(protocolError, ranOutOfRoad)
+		// On a chain whose write rows decide (MAG-4909), a copy's verdict is its own, never the
+		// read-side MayHaveReachedNode flag (Part I R-L): a failure with no status is the
+		// transport's, and only its proof that nothing left makes the copy not sent
+		// (writeCopyNotSent). Any other failure may have run, flag or not: a refused connection
+		// known only from text, an unreachable network on a connection that was already open, a
+		// failed TLS handshake.
+		if !isStatus && graphQLWriteHasRows(protocolMessage) && !writeCopyNotSent(protocolError.Err) {
+			cutOffMidDelivery = true
+		}
+	}
+	// A node error settles its endpoint unless the chain's write rows say the transaction may have
+	// run through that copy (MAG-4909): a reply came back, but it does not say whether it ran.
+	for _, nodeError := range nodeErrors {
+		if (nodeError.Reply != nil && writeCopyMayHaveRun(protocolMessage, nodeError.Reply.Data, nodeError.StatusCode)) || graphQLWriteCopyThrottled(protocolMessage, nodeError.StatusCode) {
+			cutOffMidDelivery = true
+			cutOffs.mayHaveRun++
+		}
 	}
 
 	if !unknownWriteOutcome(len(successResults), answered, dispatched, ranOutOfRoad, cutOffMidDelivery) {
@@ -1647,8 +1759,9 @@ func withUnclearWriteStatus(result *common.RelayResult) *common.RelayResult {
 // relayFailureLogAttrs adds to a failed attempt's log line its classification and, when an
 // upstream answered, the upstream's own status line and body (MAG-4481). The classification is
 // the one the results manager records for the attempt: the sender's own when it wrapped one,
-// otherwise the same message-based fallback.
-func relayFailureLogAttrs(err error, attrs ...utils.Attribute) []utils.Attribute {
+// otherwise the same message-based fallback. logged rewrites the upstream's body before its cut (a
+// GraphQL write's signed bytes, MAG-5122); nil leaves it as is.
+func relayFailureLogAttrs(err error, logged func(string) string, attrs ...utils.Attribute) []utils.Attribute {
 	classified := common.AsRouterError(err)
 	if classified == nil {
 		classified = common.ClassifyError(common.DetectConnectionError(err), common.ChainFamilyUnknown, common.TransportGRPC, 0, err.Error())
@@ -1657,7 +1770,7 @@ func relayFailureLogAttrs(err error, attrs ...utils.Attribute) []utils.Attribute
 		utils.LogAttr("error_code", classified.Code),
 		utils.LogAttr("error_name", classified.Name),
 	)
-	return append(attrs, routersession.UpstreamAnswerLogAttrs(err)...)
+	return append(attrs, routersession.UpstreamAnswerLogAttrsLogged(err, logged)...)
 }
 
 // withNoAnswerTimeout names the request's processing timeout in a 504 reply, which the relay
@@ -1692,11 +1805,134 @@ func unknownWriteOutcome(successes, answered, dispatched int, ranOutOfRoad, cutO
 		return true // someone we asked is still silent, however loudly the others failed
 	}
 	// Everyone came back — but "came back" is not the same as answered. A connection that died
-	// after the request went out settles nothing about whether the node received it.
+	// after the request went out settles nothing about whether the node received it, and neither
+	// does a reply the chain's write rows read as "may have run".
 	return cutOffMidDelivery
 }
 
-// writeCutOffs counts the transport failures of a write that its unclear reason tells apart.
+// writeCopyMayHaveRun reports whether one copy's reply to a write is one the chain's write rows read
+// as "may have run" (MAG-4909). A write on a chain with no write rows, and every other interface's
+// write, keep today's rule: a reply settles its endpoint.
+func writeCopyMayHaveRun(message chainlib.ChainMessageForSend, body []byte, statusCode int) bool {
+	outcome, known := graphQLWriteCopyOutcome(message, body, statusCode)
+	return known && outcome == rpcInterfaceMessages.GraphQLWriteMayHaveRun
+}
+
+// graphQLWriteCopyOutcome is one copy's outcome by the chain's write rows. known is false for a
+// read, a write on a chain without write rows, and every other interface.
+func graphQLWriteCopyOutcome(message chainlib.ChainMessageForSend, body []byte, statusCode int) (rpcInterfaceMessages.GraphQLWriteOutcome, bool) {
+	if message == nil {
+		return 0, false
+	}
+	graphQLMessage, ok := message.GetRPCMessage().(*rpcInterfaceMessages.GraphQLMessage)
+	if !ok || graphQLMessage == nil {
+		return 0, false
+	}
+	return graphQLMessage.WriteOutcome(body, statusCode)
+}
+
+// graphQLWriteHasRows reports whether message is a GraphQL write on a chain whose write rows read its
+// copies (MAG-4909).
+func graphQLWriteHasRows(message chainlib.ChainMessageForSend) bool {
+	if message == nil {
+		return false
+	}
+	graphQLMessage, ok := message.GetRPCMessage().(*rpcInterfaceMessages.GraphQLMessage)
+	return ok && graphQLMessage != nil && graphQLMessage.HasWriteRows()
+}
+
+// graphQLWriteCopyRefused reports whether one copy's reply refused a GraphQL write (Part I R-L
+// "refused it"): by the chain's write rows where they exist (on Sui, W3-W8 and W12), and otherwise
+// by status alone, the vendor speaking about our access: 401, 402, 403.
+func graphQLWriteCopyRefused(message chainlib.ChainMessageForSend, body []byte, statusCode int) bool {
+	if outcome, known := graphQLWriteCopyOutcome(message, body, statusCode); known {
+		return outcome == rpcInterfaceMessages.GraphQLWriteRejected
+	}
+	switch statusCode {
+	case http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden:
+		return true
+	}
+	return false
+}
+
+// graphQLWriteCopyThrottled reports whether a copy of a GraphQL write on a chain whose write rows have
+// not shipped was answered 429. A gateway can throttle after it passed the write on, so a 429 does
+// not prove the node did not run it: the copy may have run (MAG-5122, as JSON-RPC and Tendermint RPC
+// read a 429). A chain with write rows reads its 429 by them (Sui: W3).
+func graphQLWriteCopyThrottled(message chainlib.ChainMessageForSend, statusCode int) bool {
+	if statusCode != http.StatusTooManyRequests || message == nil {
+		return false
+	}
+	graphQLMessage, ok := message.GetRPCMessage().(*rpcInterfaceMessages.GraphQLMessage)
+	return ok && graphQLMessage != nil && !graphQLMessage.HasWriteRows()
+}
+
+// writeCopyNotSent reports whether the router's own transport proves that no byte of a write copy
+// left it (Part I R-L "not sent"): its dialer failed before a connection opened. The name did not
+// resolve, the connection was refused, the network or the host was unreachable, or a proxy's dial
+// failed. Never a timeout, since a timed-out dial and a timed-out reply read the same, and never
+// reply text, since a node's body can say anything.
+func writeCopyNotSent(err error) bool {
+	var netErr net.Error
+	if err == nil || (errors.As(err, &netErr) && netErr.Timeout()) {
+		return false
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && (opErr.Op == "dial" || opErr.Op == "proxyconnect") {
+		return true
+	}
+	var dnsErr *net.DNSError
+	return errors.As(err, &dnsErr)
+}
+
+// settledGraphQLWriteOutcome is the outcome of a GraphQL write that no copy took and none may have
+// run (unclearWriteOutcomeFor found none), across its copies (Part I R-L):
+//   - rejected: a copy refused it, and every other copy refused it too or was not sent;
+//   - not_sent: every copy was not sent, or none was sent at all.
+//
+// It is "" when a copy's reply is forwarded as today, without a verdict: on a chain whose write rows
+// have not shipped, a node's reply other than a refusal by status (GraphQL interface chapter, section
+// 5, "No write rows yet").
+func settledGraphQLWriteOutcome(protocolMessage chainlib.ProtocolMessage, relayProcessor *relaycore.RelayProcessor) string {
+	if relayProcessor == nil || relayProcessor.GetUsedProviders().SessionsDispatched() == 0 {
+		return writeOutcomeNotSent
+	}
+	successResults, nodeErrors, protocolErrors := relayProcessor.GetResultsData()
+	if len(successResults) > 0 {
+		// A served write on a chain with write rows took it; one on a chain without rows is a
+		// node's reply forwarded as is.
+		return ""
+	}
+	refused := false
+	for _, nodeError := range nodeErrors {
+		var body []byte
+		if nodeError.Reply != nil {
+			body = nodeError.Reply.Data
+		}
+		if !graphQLWriteCopyRefused(protocolMessage, body, nodeError.StatusCode) {
+			return ""
+		}
+		refused = true
+	}
+	for _, protocolError := range protocolErrors {
+		var httpErr *routersession.HTTPStatusError
+		switch {
+		case errors.As(protocolError.Err, &httpErr):
+			if !graphQLWriteCopyRefused(protocolMessage, httpErr.Body, httpErr.StatusCode) {
+				return ""
+			}
+			refused = true
+		case !writeCopyNotSent(protocolError.Err):
+			return ""
+		}
+	}
+	if refused {
+		return writeOutcomeRejected
+	}
+	return writeOutcomeNotSent
+}
+
+// writeCutOffs counts the failures of a write that its unclear reason tells apart.
 type writeCutOffs struct {
 	// timedOut: the endpoint did not answer before a deadline, whichever one ended it. That is what
 	// relay_end calls a timeout (the budget, the attempt's deadline, a dial or a response that timed
@@ -1705,6 +1941,9 @@ type writeCutOffs struct {
 	// lost: the connection broke after it was established — a reset, an EOF, a gateway's 502 — so
 	// the node may hold the transaction and its answer did not come back.
 	lost int
+	// mayHaveRun: the endpoint answered with an error the chain's write rows read as "may have run"
+	// (writeCopyMayHaveRun).
+	mayHaveRun int
 }
 
 func (c *writeCutOffs) add(protocolError relaycore.RelayError, ranOutOfRoad bool) {
@@ -1732,6 +1971,7 @@ func (c *writeCutOffs) add(protocolError relaycore.RelayError, ranOutOfRoad bool
 //     answer: the request spent its time waiting on the node that never answered, which is what
 //     the client lived through, and the advice is the same either way;
 //   - a connection broke after it was established: errUnclearWriteAnswerLost;
+//   - a node answered with an error its chain reads as "may have run": errUnclearWriteMayHaveRun;
 //   - anything else, a cancellation or an error nothing classifies: errUnclearWriteNoAnswer.
 func unclearWriteReason(answered, dispatched int, cutOffs writeCutOffs) *unclearWriteError {
 	notAnswered := min(max(dispatched-answered+cutOffs.timedOut, 0), dispatched)
@@ -1742,17 +1982,22 @@ func unclearWriteReason(answered, dispatched int, cutOffs writeCutOffs) *unclear
 		return errUnclearWriteNodeSilent
 	case cutOffs.lost > 0:
 		return errUnclearWriteAnswerLost
+	case cutOffs.mayHaveRun > 0:
+		return errUnclearWriteMayHaveRun
 	default:
 		return errUnclearWriteNoAnswer
 	}
 }
 
 // isGraphQLWrite reports whether protocolMessage is a GraphQL write. MAG-5122 states its write
-// outcome on its own rows: the HTTP 200 unclear-write reply, and Router-Write-Outcome accepted on the
-// chain's success row and unknown when unclearWriteOutcomeFor could not settle it; rejected and
-// not_sent read from a node's reply need the chain's refusal rows (MAG-4909, MAG-5121), and the
-// router's own refusal of a write before any provider is asked says not_sent (MAG-3800). JSON-RPC
-// and Tendermint RPC state theirs in write_outcome.go (MAG-5232).
+// outcome on its own rows, with write_outcome.go's Router-Write-Outcome values (Part I R-L:
+// accepted > unknown > rejected > not_sent): accepted on the chain's success row
+// (setGraphQLWriteAccepted), unknown when unclearWriteOutcomeFor could not settle it (the HTTP 200
+// unclear-write reply), rejected and not_sent from every copy's refusal or the transport's proof
+// that it was not sent (settledGraphQLWriteOutcome), and not_sent too from the router's own refusal
+// of a write before any provider is asked (MAG-3800). A node's reply forwarded on a chain whose write
+// rows have not shipped carries none. JSON-RPC and Tendermint RPC state theirs in write_outcome.go
+// (MAG-5232).
 func isGraphQLWrite(protocolMessage chainlib.ProtocolMessage) bool {
 	if chainlib.GetStateful(protocolMessage) != common.CONSISTENCY_SELECT_ALL_PROVIDERS {
 		return false
@@ -1761,21 +2006,33 @@ func isGraphQLWrite(protocolMessage chainlib.ProtocolMessage) bool {
 	return collection != nil && collection.CollectionData.ApiInterface == spectypes.APIInterfaceGraphQL
 }
 
-// ensureWriteOutcomeHeader adds Router-Write-Outcome to result's reply, unless it is already there:
-// a client reading a repeated header as a list would see the same verdict twice.
-func ensureWriteOutcomeHeader(result *common.RelayResult, outcome string) {
+// ensureReplyHeader adds a header to result's reply, unless it is already there: a client reading a
+// repeated header as a list would see the same value twice.
+func ensureReplyHeader(result *common.RelayResult, name, value string) {
 	if result.Reply == nil {
 		result.Reply = &pairingtypes.RelayReply{}
 	}
 	for _, md := range result.Reply.Metadata {
-		if md.Name == common.WRITE_OUTCOME_HEADER_NAME {
+		if md.Name == name {
 			return
 		}
 	}
-	result.Reply.Metadata = append(result.Reply.Metadata, pairingtypes.Metadata{
-		Name:  common.WRITE_OUTCOME_HEADER_NAME,
-		Value: outcome,
-	})
+	result.Reply.Metadata = append(result.Reply.Metadata, pairingtypes.Metadata{Name: name, Value: value})
+}
+
+// ensureWriteOutcomeHeader adds Router-Write-Outcome to result's reply, unless it is already there.
+func ensureWriteOutcomeHeader(result *common.RelayResult, outcome string) {
+	ensureReplyHeader(result, common.WRITE_OUTCOME_HEADER_NAME, outcome)
+}
+
+// ensureGraphQLWriteOutcomeHeaders puts a GraphQL write's outcome on its reply (MAG-5122, Part I
+// R-L): Router-Write-Outcome, and Router-Tx-Hash when the transaction's digest can be computed from the
+// request (graphQLWriteDigest), so a client can look the transaction up whatever the outcome.
+func ensureGraphQLWriteOutcomeHeaders(result *common.RelayResult, protocolMessage chainlib.ProtocolMessage, outcome string) {
+	ensureReplyHeader(result, common.WRITE_OUTCOME_HEADER_NAME, outcome)
+	if digest := graphQLWriteDigest(protocolMessage); digest != "" {
+		ensureReplyHeader(result, common.TX_HASH_HEADER_NAME, digest)
+	}
 }
 
 // appendGraphQLWriteOutcomeHeader adds Router-Write-Outcome: unknown (MAG-5122) to the reply of a
@@ -1784,49 +2041,116 @@ func (rpcss *RPCSmartRouterServer) appendGraphQLWriteOutcomeHeader(result *commo
 	if result == nil || unclear == nil || !isGraphQLWrite(protocolMessage) {
 		return
 	}
-	ensureWriteOutcomeHeader(result, writeOutcomeUnknown)
+	ensureGraphQLWriteOutcomeHeaders(result, protocolMessage, writeOutcomeUnknown)
 }
 
-// appendGraphQLWriteAcceptedHeader adds Router-Write-Outcome: accepted (MAG-5122) to a served GraphQL
-// write whose reply is the chain's success row: Sui's executeTransaction field carries effects with
-// a status, SUCCESS or FAILURE (a transaction that ran and paid gas counts as accepted, MAG-4742).
-// relay_end reads the same fields for tx_status, with suiGraphQLExecution. No other reply gets the
-// header: not a node error (a rejected transaction answers with a GraphQL error inside a 200, which
-// still returns err == nil), not a reply without effects, and not effects: null, which may have run
-// (MAG-4518).
-func (rpcss *RPCSmartRouterServer) appendGraphQLWriteAcceptedHeader(result *common.RelayResult, protocolMessage chainlib.ProtocolMessage) {
+// setGraphQLWriteAccepted sets the client HTTP status and outcome header on a served GraphQL
+// write whose reply the chain's write rows read as accepted (MAG-4909): on Sui, the write field ran
+// (W1: effects with SUCCESS or FAILURE, a transaction that ran and paid gas counting as accepted,
+// MAG-4742), with or without errors beside it and under any status, or an error below it (W2). No
+// other reply gets the header: not a node error (a refused transaction answers with a GraphQL error
+// inside a 200, which still returns err == nil), and no write on a chain without write rows.
+//
+// The status is HTTP 200 even when the copy that ran came back inside a 429 or a 5xx (MAG-5122 T14,
+// ruled on MAG-4909 on 18 Nov and confirmed on 23 Nov): most GraphQL clients read a 429 or a 5xx as
+// a failure without reading the body, so the app may sign the transaction again and pay twice. It
+// is the same reasoning as the unknown reply's 200 (graphQLUnclearWriteStatus).
+//
+// It reports whether it added the header.
+func (rpcss *RPCSmartRouterServer) setGraphQLWriteAccepted(result *common.RelayResult, protocolMessage chainlib.ProtocolMessage) bool {
 	if result == nil || result.IsNodeError || result.Reply == nil || !isGraphQLWrite(protocolMessage) {
-		return
+		return false
 	}
-	if api := protocolMessage.GetApi(); api == nil || api.Name != suiGraphQLExecuteRootField || len(result.Reply.Data) > relayEndTxReplyLimit {
-		return
+	if outcome, known := graphQLWriteCopyOutcome(protocolMessage, result.Reply.Data, result.StatusCode); known && outcome == rpcInterfaceMessages.GraphQLWriteAccepted {
+		// ProcessingResult returns a copy of the winning result. Keep the provider attempt's
+		// status for diagnostics and serve the finalized body to the client under HTTP 200.
+		result.StatusCode = http.StatusOK
+		ensureGraphQLWriteOutcomeHeaders(result, protocolMessage, writeOutcomeAccepted)
+		return true
 	}
-	if _, status, _ := suiGraphQLExecution(result.Reply.Data); status == relayEndTxSuccess || status == relayEndTxFailure {
-		ensureWriteOutcomeHeader(result, writeOutcomeAccepted)
+	return false
+}
+
+// withSettledGraphQLWriteOutcome answers a GraphQL write that no copy took and none may have run by
+// settledGraphQLWriteOutcome (MAG-5122, Part I R-L):
+//   - rejected: the best-ranked refusal the relay already chose goes back as is (a 401, 402 or 403,
+//     or a refusal row), with Router-Write-Outcome: rejected;
+//   - not_sent: there is no node reply, so the router speaks (graphQLNotSentWriteStatus).
+//
+// A write with no verdict, a node's reply forwarded on a chain whose write rows have not shipped,
+// comes back unchanged.
+func (rpcss *RPCSmartRouterServer) withSettledGraphQLWriteOutcome(ctx context.Context, result *common.RelayResult, protocolMessage chainlib.ProtocolMessage, relayProcessor *relaycore.RelayProcessor) *common.RelayResult {
+	switch settledGraphQLWriteOutcome(protocolMessage, relayProcessor) {
+	case writeOutcomeRejected:
+		if result == nil {
+			return nil
+		}
+		ensureGraphQLWriteOutcomeHeaders(result, protocolMessage, writeOutcomeRejected)
+	case writeOutcomeNotSent:
+		result = rpcss.graphQLNotSentWriteStatus(ctx, result, protocolMessage)
+		ensureGraphQLWriteOutcomeHeaders(result, protocolMessage, writeOutcomeNotSent)
 	}
+	return result
+}
+
+// graphQLNotSentWriteMessage is the sentence of the router's reply to a write no copy of which left
+// it (Part I R-L, not_sent). It names no provider, url, address or transport error: a caller learns
+// only that no provider received the transaction.
+const graphQLNotSentWriteMessage = "no answer from upstream: not sent"
+
+// graphQLNotSentWriteStatus answers a GraphQL write whose copies the transport proved were not sent
+// (Part I R-L, not_sent; GraphQL chapter T16): HTTP 502, the router's GraphQL error document with
+// the code NO_PROVIDER_ANSWER, write_outcome: not_sent, and tx_hash when the digest can be computed. Masked mode leaves it as is,
+// as it does the unknown reply: write_outcome, tx_hash and guid are the client's safety signals, and
+// the sentence holds nothing to mask. result may be nil.
+func (rpcss *RPCSmartRouterServer) graphQLNotSentWriteStatus(ctx context.Context, result *common.RelayResult, protocolMessage chainlib.ProtocolMessage) *common.RelayResult {
+	if result == nil {
+		result = &common.RelayResult{}
+	}
+	stamped := *result
+	stamped.StatusCode = http.StatusBadGateway
+	stamped.ClientFacing = &common.ClientFacingError{
+		UpstreamStatus:      http.StatusBadGateway,
+		UpstreamBody:        chainlib.ConvertToGraphQLNotSentWriteError(graphQLNotSentWriteMessage, requestGUID(ctx), graphQLWriteDigest(protocolMessage)),
+		UpstreamContentType: common.JSONContentType,
+	}
+	return &stamped
 }
 
 // graphQLUnknownWriteMessage is the ticket's required wording (MAG-5122, GraphQL interface
-// chapter section 5, point 2): the digest sentence, then the chain's own sentence. tx_hash is
-// always empty today (see graphQLUnclearWriteStatus), so this is the "can't be computed" variant
-// the ticket itself provides for that case, and the chain sentence is Sui's — the only chain this
-// interface serves right now.
-const graphQLUnknownWriteMessage = "Status unknown - this transaction may have been broadcast. " +
-	"Look up the transaction on chain before signing anything new. " +
-	"Re-sending the same signed bytes is safe. If you replace it, reuse the same input objects."
+// chapter section 5, point 2): the digest sentence, then the chain's own sentence, which is Sui's —
+// the only chain this interface serves right now. graphQLUnknownWriteLookUp is the digest sentence
+// when the digest is known; without it, the sentence says how to look the transaction up anyway.
+const (
+	graphQLUnknownWriteOpening   = "Status unknown - this transaction may have been broadcast. "
+	graphQLUnknownWriteLookUp    = "Look up %s before signing anything new. "
+	graphQLUnknownWriteNoDigest  = "Look up the transaction on chain before signing anything new. "
+	graphQLUnknownWriteSuiAdvice = "Re-sending the same signed bytes is safe. If you replace it, reuse the same input objects."
+)
+
+// graphQLUnknownWriteMessage is the unknown reply's message for a write whose transaction digest is
+// digest, or "" when it cannot be computed.
+func graphQLUnknownWriteMessage(digest string) string {
+	lookUp := graphQLUnknownWriteNoDigest
+	if digest != "" {
+		lookUp = fmt.Sprintf(graphQLUnknownWriteLookUp, digest)
+	}
+	return graphQLUnknownWriteOpening + lookUp + graphQLUnknownWriteSuiAdvice
+}
 
 // graphQLUnclearWriteStatus answers a GraphQL write whose outcome unclearWriteOutcomeFor could not
 // settle with HTTP 200 and a GraphQL error document, not withUnclearWriteStatus's 500 (MAG-5122,
 // GraphQL interface chapter section 5, changed 15 Nov in the chapter's change log): a GraphQL
 // client's retry link re-sends a mutation on a 5xx, which would double-send exactly the write this
 // subtask exists to protect. result may be nil (the early no-results branch in SendParsedRelay has
-// none to copy); the Router-Write-Outcome header is appendGraphQLWriteOutcomeHeader's job at the call
-// site, not this function's.
+// none to copy); the Router-Write-Outcome and Router-Tx-Hash headers are appendGraphQLWriteOutcomeHeader's
+// job at the call site, not this function's.
 //
-// extensions.tx_hash is left out: computing a Sui digest from the request's transaction bytes needs
-// the formula MAG-4909 delivers, which is not in the router yet. Omitting it is the ticket's own
-// fallback for "if it can't be computed".
-func (rpcss *RPCSmartRouterServer) graphQLUnclearWriteStatus(ctx context.Context, result *common.RelayResult) *common.RelayResult {
+// extensions.tx_hash is the transaction's digest by the chain's formula, computed from the
+// transaction bytes in the request (MAG-4909, Sui data 3), so the client can look the transaction up.
+// When the request does not let it be computed, tx_hash is left out and the message says how to look
+// the transaction up without it: the ticket's own fallback.
+func (rpcss *RPCSmartRouterServer) graphQLUnclearWriteStatus(ctx context.Context, result *common.RelayResult, protocolMessage chainlib.ProtocolMessage) *common.RelayResult {
 	if result == nil {
 		result = &common.RelayResult{}
 	}
@@ -1835,12 +2159,26 @@ func (rpcss *RPCSmartRouterServer) graphQLUnclearWriteStatus(ctx context.Context
 	// Router-authored, not an upstream's bytes: UpstreamStatus/Body/ContentType is the one channel
 	// the listener forwards verbatim — status included, no masking (chainlib.buildFailedRelayReply)
 	// — so it is reused here to carry this router-written GraphQL document.
+	digest := graphQLWriteDigest(protocolMessage)
 	stamped.ClientFacing = &common.ClientFacingError{
 		UpstreamStatus:      http.StatusOK,
-		UpstreamBody:        chainlib.ConvertToGraphQLWriteOutcomeError(graphQLUnknownWriteMessage, requestGUID(ctx), writeOutcomeUnknown, ""),
+		UpstreamBody:        chainlib.ConvertToGraphQLWriteOutcomeError(graphQLUnknownWriteMessage(digest), requestGUID(ctx), writeOutcomeUnknown, digest),
 		UpstreamContentType: common.JSONContentType,
 	}
 	return &stamped
+}
+
+// graphQLWriteDigest is the digest of the transaction a GraphQL write carries, by its chain's
+// formula, or "" when it cannot be computed.
+func graphQLWriteDigest(protocolMessage chainlib.ProtocolMessage) string {
+	if protocolMessage == nil {
+		return ""
+	}
+	graphQLMessage, ok := protocolMessage.GetRPCMessage().(*rpcInterfaceMessages.GraphQLMessage)
+	if !ok || graphQLMessage == nil {
+		return ""
+	}
+	return graphQLMessage.TransactionDigest()
 }
 
 // wakeWaitCap bounds how long a client relay that ends an idle period (or arrives while the wake
@@ -1953,7 +2291,7 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 	var hasWriteVerdict bool
 	verdictOfWrite := func() (writeVerdict, bool) {
 		writeVerdictOnce.Do(func() {
-			writeVerdictAnswer, hasWriteVerdict = writeVerdictFor(protocolMessage, relayProcessor, rpcss.directRelayChainFamily())
+			writeVerdictAnswer, hasWriteVerdict = writeVerdictFor(protocolMessage, relayProcessor, rpcss.directRelayChainScope())
 		})
 		return writeVerdictAnswer, hasWriteVerdict
 	}
@@ -2002,14 +2340,20 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 		// A write pinned to a router-select-provider name the router does not have is refused before
 		// any provider is asked, so its reply says the write was never sent, as the listener's other
 		// refusals of a GraphQL write do (MAG-3800; Part I R-Q, Part II Q8). The listener writes the
-		// refusal, REQUEST_REFUSED, the one router reply to a write that is not HTTP 200 (MAG-5232),
-		// and passes this reply's headers on; only this function knows the request is a write.
+		// refusal, an HTTP 400 (GraphQL's REQUEST_REFUSED; on JSON-RPC and Tendermint RPC, -32000
+		// "Selected provider is not configured"), the one router reply to a write that is not HTTP 200
+		// (MAG-5232), and passes this reply's headers on; only this function knows the request is a
+		// write.
 		if (isGraphQLWrite(protocolMessage) || statesWriteOutcome(protocolMessage)) && errors.Is(err, routersession.SelectedProviderNotConfiguredError) {
 			refused, ok := refusedBeforeDispatch()
 			if !ok {
 				refused = &common.RelayResult{}
 			}
-			ensureWriteOutcomeHeader(refused, writeOutcomeNotSent)
+			if isGraphQLWrite(protocolMessage) {
+				ensureGraphQLWriteOutcomeHeaders(refused, protocolMessage, writeOutcomeNotSent)
+			} else {
+				ensureWriteOutcomeHeader(refused, writeOutcomeNotSent)
+			}
 			return refused, err
 		}
 
@@ -2037,7 +2381,7 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 		if unclear := unknownWrite(); unclear != nil {
 			var unclearResult *common.RelayResult
 			if isGraphQLWrite(protocolMessage) {
-				unclearResult = rpcss.graphQLUnclearWriteStatus(ctx, nil)
+				unclearResult = rpcss.graphQLUnclearWriteStatus(ctx, nil, protocolMessage)
 			} else {
 				unclearResult = withUnclearWriteStatus(&common.RelayResult{})
 			}
@@ -2072,9 +2416,20 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 		}
 
 		// Any other request that ended before a provider was asked carries its own headers too
-		// (MAG-5076, refusedBeforeDispatch above).
+		// (MAG-5076, refusedBeforeDispatch above). A GraphQL write no copy of which left the router
+		// says so (MAG-5122, Part I R-L: not_sent); only this function knows the request is a write.
 		if refused, ok := refusedBeforeDispatch(); ok {
+			if isGraphQLWrite(protocolMessage) {
+				ensureGraphQLWriteOutcomeHeaders(refused, protocolMessage, writeOutcomeNotSent)
+			}
 			return refused, err
+		}
+		// A write no copy of which left the router keeps the router's own reply to a request it
+		// could not send, with Router-Write-Outcome: not_sent (MAG-5122, Part I R-L).
+		if isGraphQLWrite(protocolMessage) && relayProcessor == nil {
+			notSent := &common.RelayResult{}
+			ensureGraphQLWriteOutcomeHeaders(notSent, protocolMessage, writeOutcomeNotSent)
+			return notSent, err
 		}
 		return nil, err
 	}
@@ -2085,7 +2440,11 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 		r, e := relayProcessor.ProcessingResult()
 		if r != nil && r.Reply != nil {
 			if tracing.IsTraceBodyEnabled() {
-				tracing.RecordBody(processSpan, tracing.AttrRelayResponseBody, r.Reply.Data)
+				traced := r.Reply.Data
+				if redact := chainlib.SignedBytesRedactor(protocolMessage); redact != nil {
+					traced = []byte(redact(string(traced)))
+				}
+				tracing.RecordBody(processSpan, tracing.AttrRelayResponseBody, traced)
 			}
 		}
 		return r, e
@@ -2145,9 +2504,7 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 	}
 
 	pendingProviders := rpcss.appendHeadersToRelayResult(ctx, returnedResult, relayProcessor.ProtocolErrors(), relayProcessor, protocolMessage, protocolMessage.GetApi().GetName(), analytics, err == nil)
-	if err == nil {
-		rpcss.appendGraphQLWriteAcceptedHeader(returnedResult, protocolMessage)
-	}
+	accepted := err == nil && rpcss.setGraphQLWriteAccepted(returnedResult, protocolMessage)
 
 	// Start the async straggler watcher AFTER the headers snapshot (MAG-2187): it becomes the responses
 	// channel's sole reader and resolves the exact pending set the header just reported. No-op when
@@ -2190,11 +2547,17 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 		// (MAG-5122): a GraphQL client's retry link re-sends a mutation on a 5xx, which would
 		// double-send the write this subtask exists to protect against.
 		if isGraphQLWrite(protocolMessage) {
-			unclearResult := rpcss.graphQLUnclearWriteStatus(ctx, returnedResult)
+			unclearResult := rpcss.graphQLUnclearWriteStatus(ctx, returnedResult, protocolMessage)
 			rpcss.appendGraphQLWriteOutcomeHeader(unclearResult, protocolMessage, unclear)
 			return unclearResult, unclear
 		}
 		return withUnclearWriteStatus(returnedResult), unclear
+	}
+	// A GraphQL write that no copy took and none may have run: every copy refused it or was not
+	// sent (MAG-5122). Its outcome goes on the reply the relay chose, or, when no copy left, the
+	// router speaks.
+	if !accepted && isGraphQLWrite(protocolMessage) {
+		returnedResult = rpcss.withSettledGraphQLWriteOutcome(ctx, returnedResult, protocolMessage, relayProcessor)
 	}
 	if err != nil {
 		returnedResult = rpcss.withNoAnswerTimeout(returnedResult, protocolMessage)
@@ -3538,6 +3901,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 					logRelayFailure = utils.FormatDebug
 				}
 				logRelayFailure("direct RPC relay failed in goroutine", relayFailureLogAttrs(err,
+					chainlib.SignedBytesRedactor(protocolMessage),
 					utils.LogAttr("endpoint", endpointAddress),
 					utils.LogAttr("error", err.Error()),
 					utils.LogAttr("latency", relayLatency),
@@ -5483,6 +5847,15 @@ func (rpcss *RPCSmartRouterServer) tryCacheWriteResolved(
 		return
 	}
 
+	// A record no provider held (MAG-5121 P6): served as an answer, but a provider that holds it
+	// later must be asked again.
+	if relayResult.IsNotFoundAnswer {
+		utils.FormatDebug("cache write skipped: not-found answer",
+			utils.LogAttr("GUID", ctx),
+		)
+		return
+	}
+
 	// Skip if no reply data
 	if relayResult.Reply == nil {
 		utils.FormatDebug("cache write skipped: no reply data",
@@ -6675,10 +7048,19 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 	// unhealthy, through the IsNodeAtFault arm below. A 429 still takes this branch. So is a REST
 	// reply under a 5xx no status row names whose body its chain's own row reads as the node's
 	// error, such as Aptos's 507 mempool_is_full (common.ChainClaimsServerErrorReply).
+	//
+	// A write copy the chain's write rows read as run is excluded too, whatever its status (MAG-4909
+	// W1, W2): it is the write's answer, and failing it here would turn a transaction that ran into an
+	// unknown outcome.
 	statusCode := result.StatusCode
-	carriesNodeReply := result.IsNodeError &&
-		(result.IsOwnVerdict || rpcInterfaceMessages.ServerErrorIsNodeReply(statusCode, result.Reply.GetData()))
-	if (statusCode >= 500 && statusCode != http.StatusNotImplemented && !carriesNodeReply) || statusCode == 429 {
+	carriesNodeReply := result.IsNodeError && (result.IsOwnVerdict || rpcInterfaceMessages.ServerErrorIsNodeReply(statusCode, result.Reply.GetData()))
+	failsByStatus := (statusCode >= 500 && statusCode != http.StatusNotImplemented && !carriesNodeReply) || statusCode == 429
+	if failsByStatus && !result.IsNodeError && result.Reply != nil {
+		if outcome, known := graphQLWriteCopyOutcome(chainMessage, result.Reply.Data, statusCode); known && outcome == rpcInterfaceMessages.GraphQLWriteAccepted {
+			failsByStatus = false
+		}
+	}
+	if failsByStatus {
 		// Classify the status through the registry rather than deciding from the raw code. This
 		// branch is reached when the sender returned (result, nil) with an error status — REST's
 		// shape. The JSON-RPC sender wraps the same status into an HTTPStatusError that reaches the
@@ -6811,6 +7193,7 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 	relayResult.RetryAfter = result.RetryAfter
 	relayResult.IsDataScope = result.IsDataScope
 	relayResult.IsNodeCapability = result.IsNodeCapability
+	relayResult.IsNotFoundAnswer = result.IsNotFoundAnswer
 	relayResult.IsNodeAtFault = result.IsNodeAtFault
 	// The session release reads it: a chain's error claimed under a REST 5xx is scored by its row's
 	// verdict, not by its status (shouldFailSessionForResult).
@@ -7597,13 +7980,16 @@ func (rpcss *RPCSmartRouterServer) appendHeadersToRelayResult(ctx context.Contex
 	// finds the ones no node declares; the degrade path records the ones a node declares but none
 	// could take this request (MAG-4729). The two never share a name: parsing never applies the
 	// first, so no attempt can have dropped them.
-	if unavailable := slices.Concat(protocolMessage.GetUnavailableExtensions(), relayProcessor.GetDegradedExtensions()); len(unavailable) > 0 {
+	// A write served without the extensions it named, which it does not take, says so the same way
+	// (extensionsNotTaken); the operator's WARN and counter are only for an extension no node offers.
+	offeredByNone := slices.Concat(protocolMessage.GetUnavailableExtensions(), relayProcessor.GetDegradedExtensions())
+	if unavailable := slices.Concat(offeredByNone, rpcss.extensionsNotTaken(protocolMessage)); len(unavailable) > 0 {
 		metadataReply = append(metadataReply, pairingtypes.Metadata{
 			Name:  common.EXTENSION_UNAVAILABLE_HEADER_NAME,
 			Value: strings.Join(unavailable, ","),
 		})
-		rpcss.warnUnavailableExtensions(ctx, unavailable)
-		rpcss.countUnavailableExtensions(unavailable)
+		rpcss.warnUnavailableExtensions(ctx, offeredByNone)
+		rpcss.countUnavailableExtensions(offeredByNone)
 	}
 
 	// Add selection stats header if feature is enabled

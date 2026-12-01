@@ -140,7 +140,7 @@ func TestSendGRPCRelay_ConnectionCutDuringTheCallIsNoReply(t *testing.T) {
 			require.True(t, unhealthy, "the endpoint is counted, as for a reset on JSON-RPC")
 			require.Equal(t, routersession.EndpointDisableUnreachable, endpointDisableReasonFor(routerErr))
 
-			attempt := relayEndProtocolErrorAttempt(relaycore.RelayError{Err: err, RouterError: routerErr}, false)
+			attempt := relayEndProtocolErrorAttempt(relaycore.RelayError{Err: err, RouterError: routerErr}, false, nil)
 			require.Equal(t, attemptOutcomeTransportError, attempt.outcome, "relay_end reads no reply, not node_error")
 			require.Equal(t, tc.want.Name, attempt.errorCode)
 			require.NotRegexp(t, replyAddress, attempt.message, "no address in relay_end")

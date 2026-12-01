@@ -424,6 +424,21 @@ func ConvertToGraphQLWriteOutcomeError(message, guid, writeOutcome, txHash strin
 	return graphQLErrorDocument(message, extensions)
 }
 
+// ConvertToGraphQLNotSentWriteError is the router's GraphQL error document for a write no copy of
+// which left it (MAG-5122 T16): the reply to a request no provider answered, with its code
+// NO_PROVIDER_ANSWER and the guid (MAG-5119), and write_outcome: not_sent, and tx_hash when the
+// digest is known, beside them.
+func ConvertToGraphQLNotSentWriteError(message, guid, txHash string) []byte {
+	extensions := map[string]string{"code": graphQLNoProviderAnswerCode, "write_outcome": "not_sent"}
+	if guid != "" {
+		extensions["guid"] = guid
+	}
+	if txHash != "" {
+		extensions["tx_hash"] = txHash
+	}
+	return graphQLErrorDocument(message, extensions)
+}
+
 // graphQLErrorDocument is the one-error GraphQL response body convertToGraphQLError and
 // ConvertToGraphQLWriteOutcomeError share: no `data` key, one entry in `errors`, extensions
 // omitted when empty.

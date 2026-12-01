@@ -230,7 +230,7 @@ func NewDirectGRPCSubscriptionManager(
 		metricsManager:       metrics.SafeMetrics(metricsManager),
 		chainID:              chainID,
 		apiInterface:         apiInterface,
-		subscriptionEndpoints: newSubscriptionEndpoints("DirectGRPC", "no gRPC endpoints available",
+		subscriptionEndpoints: newSubscriptionEndpoints("DirectGRPC", "no gRPC endpoints available", chainID,
 			grpcEndpoints, grpcBackupEndpoints, optimizer),
 		config:              config,
 		rateLimiter:         NewGRPCClientRateLimiter(config),
@@ -486,8 +486,12 @@ func (dgm *DirectGRPCSubscriptionManager) StartSubscription(
 		return nil, nil, err
 	}
 
+	// A write subscription (the spec's stateful category) is sent to one node, as on WebSocket
+	// (subscribeWithFailover). No catalogue method streams a write's outcome over gRPC today.
+	isWrite := chainlib.GetStateful(chainMessage) == common.CONSISTENCY_SELECT_ALL_PROVIDERS
+
 	// Create new subscription
-	return dgm.createNewSubscription(ctx, methodPath, requestData, hashedParams, clientKey)
+	return dgm.createNewSubscription(ctx, methodPath, requestData, hashedParams, clientKey, isWrite)
 }
 
 // checkAndAddPendingSubscription mirrors the WebSocket manager's: a creator registers under
@@ -620,73 +624,96 @@ func (dgm *DirectGRPCSubscriptionManager) createNewSubscription(
 	requestData []byte,
 	hashedParams string,
 	clientKey string,
+	isWrite bool,
 ) (reply *pairingtypes.RelayReply, replies <-chan *pairingtypes.RelayReply, err error) {
 	// Select endpoint
 	endpoint, err := dgm.selectEndpoint(ctx, clientKey)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to select endpoint: %w", err)
 	}
-	// From here on the request goes to the endpoint: its pool dials it, reflection asks it for the
-	// method, and the stream opens on it.
-	sentAt := time.Now()
-	defer func() {
-		chainlib.SubscriptionUpstreamFrom(ctx).Sent(dgm.endpointNames.name(endpoint.Url), sentAt, time.Since(sentAt), err)
-	}()
-	// Runs ahead of the record above. relay_end names the endpoint by provider, so the reason, which
-	// it records and the listener logs, carries the node's address as [address].
-	defer func() { err = common.WithoutNodeAddress(err, endpoint.Url) }()
 
-	// Get or create pool
-	pool, err := dgm.getOrCreatePool(endpoint)
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to get pool: %w", err)
-	}
+	// Open the stream there, or on the next endpoint while one cannot take it
+	// (subscribeWithFailover). Each attempt reports its outcome against its own endpoint.
+	var (
+		pool       *UpstreamGRPCPool
+		conn       *UpstreamGRPCStreamConnection
+		methodDesc *desc.MethodDescriptor
+		stream     grpc.ClientStream
+		subCtx     context.Context
+		subCancel  context.CancelFunc
+	)
+	// A write moves on only past an attempt that got no connection to its endpoint, the one failure
+	// marked as sending nothing below. Restoring a dropped subscription does not read isWrite yet:
+	// no catalogue method streams a write's outcome over gRPC.
+	endpoint, err = dgm.subscribeWithFailover(ctx, clientKey, endpoint, isWrite, func(attemptCtx context.Context, endpoint *common.NodeUrl) (err error) {
+		// From here on the request goes to the endpoint: its pool dials it, reflection asks it for the
+		// method, and the stream opens on it.
+		sentAt := time.Now()
+		defer func() {
+			chainlib.SubscriptionUpstreamFrom(ctx).Sent(dgm.endpointNames.name(endpoint.Url), sentAt, time.Since(sentAt), err)
+		}()
+		// Runs ahead of the record above. relay_end names the endpoint by provider, so the reason, which
+		// it records and the listener logs, carries the node's address as [address].
+		defer func() { err = common.WithoutNodeAddress(err, endpoint.Url) }()
 
-	// Get a connection, with this stream's slot counted on it already (see
-	// ReserveConnectionForStream); every failure below releases the slot.
-	conn, err := pool.ReserveConnectionForStream(ctx)
-	if err != nil {
-		return nil, nil, fmt.Errorf("failed to get connection: %w", err)
-	}
+		// Get or create pool
+		pool, err = dgm.getOrCreatePool(endpoint)
+		if err != nil {
+			return fmt.Errorf("failed to get pool: %w", err)
+		}
 
-	// Connection established — pin client to this endpoint for future
-	// subscriptions. Mirrors DirectWSSubscriptionManager.startUpstreamSubscription
-	// (Epoch is unused for direct RPC — there's no provider rotation).
-	dgm.stickyStore.Set(clientKey, &routersession.StickySession{
-		Provider: endpoint.Url,
-		Epoch:    0,
+		// Get a connection, with this stream's slot counted on it already (see
+		// ReserveConnectionForStream); every failure below releases the slot. While another
+		// endpoint is left, a dial this needs gives up on its first failed connection attempt, so
+		// a node that refuses costs the walk one attempt, not the connect timeout (attemptCtx).
+		conn, err = pool.ReserveConnectionForStream(attemptCtx)
+		if err != nil {
+			return attemptNotSent(fmt.Errorf("failed to get connection: %w", err))
+		}
+
+		// Connection established — pin client to this endpoint for future
+		// subscriptions. Mirrors DirectWSSubscriptionManager.startUpstreamSubscription
+		// (Epoch is unused for direct RPC — there's no provider rotation).
+		dgm.stickyStore.Set(clientKey, &routersession.StickySession{
+			Provider: endpoint.Url,
+			Epoch:    0,
+		})
+
+		// Parse service and method
+		svc, methodName := rpcInterfaceMessages.ParseSymbol(methodPath)
+
+		// Get method descriptor
+		methodDesc, err = conn.GetMethodDescriptor(ctx, svc, methodName)
+		if err != nil {
+			pool.NotifyStreamRemoved(conn)
+			return fmt.Errorf("failed to get method descriptor: %w", err)
+		}
+
+		// Verify it's a server-streaming method
+		if !methodDesc.IsServerStreaming() {
+			pool.NotifyStreamRemoved(conn)
+			return fmt.Errorf("%w: %s", chainlib.ErrSubscriptionMethodNotServerStreaming, methodPath)
+		}
+
+		// The subscription context is rooted in the manager, NOT in ctx. conn.NewStream
+		// binds the upstream stream's whole life to the context it was created with, and
+		// with sharing enabled later clients join this same stream — so rooting it in the
+		// creating client's request context meant the first client to disconnect killed
+		// the stream for every joiner. Rooted here, only the subscription's own teardown
+		// ends it: the last client leaving (removeClientFromSubscription) or Stop.
+		subCtx, subCancel = context.WithCancel(dgm.ctx)
+
+		// Create the upstream stream
+		stream, err = dgm.createUpstreamStream(subCtx, conn.GetConn(), methodPath, requestData, methodDesc)
+		if err != nil {
+			subCancel()
+			pool.NotifyStreamRemoved(conn)
+			return fmt.Errorf("failed to create stream: %w", err)
+		}
+		return nil
 	})
-
-	// Parse service and method
-	svc, methodName := rpcInterfaceMessages.ParseSymbol(methodPath)
-
-	// Get method descriptor
-	methodDesc, err := conn.GetMethodDescriptor(ctx, svc, methodName)
 	if err != nil {
-		pool.NotifyStreamRemoved(conn)
-		return nil, nil, fmt.Errorf("failed to get method descriptor: %w", err)
-	}
-
-	// Verify it's a server-streaming method
-	if !methodDesc.IsServerStreaming() {
-		pool.NotifyStreamRemoved(conn)
-		return nil, nil, fmt.Errorf("%w: %s", chainlib.ErrSubscriptionMethodNotServerStreaming, methodPath)
-	}
-
-	// The subscription context is rooted in the manager, NOT in ctx. conn.NewStream
-	// binds the upstream stream's whole life to the context it was created with, and
-	// with sharing enabled later clients join this same stream — so rooting it in the
-	// creating client's request context meant the first client to disconnect killed
-	// the stream for every joiner. Rooted here, only the subscription's own teardown
-	// ends it: the last client leaving (removeClientFromSubscription) or Stop.
-	subCtx, subCancel := context.WithCancel(dgm.ctx)
-
-	// Create the upstream stream
-	stream, err := dgm.createUpstreamStream(subCtx, conn.GetConn(), methodPath, requestData, methodDesc)
-	if err != nil {
-		subCancel()
-		pool.NotifyStreamRemoved(conn)
-		return nil, nil, fmt.Errorf("failed to create stream: %w", err)
+		return nil, nil, err
 	}
 
 	// Generate IDs
