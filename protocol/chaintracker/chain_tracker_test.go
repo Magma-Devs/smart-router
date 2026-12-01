@@ -2,6 +2,7 @@ package chaintracker_test
 
 import (
 	"context"
+	"errors"
 	fmt "fmt"
 	"os"
 	"strconv"
@@ -513,53 +514,42 @@ func TestChainTrackerMaintainMemory(t *testing.T) {
 	})
 }
 
-// TestChainTrackerTickerCleanup verifies that the ticker is properly stopped when context is cancelled
+// TestChainTrackerTickerCleanup verifies that cancellation stops the poll goroutine.
 func TestChainTrackerTickerCleanup(t *testing.T) {
 	mockBlocks := int64(50)
-	fetcherBlocks := 10
 	mockChainFetcher := NewMockChainFetcher(1000, mockBlocks, nil)
 	mockChainFetcher.AdvanceBlock()
-
-	chainTrackerConfig := chaintracker.ChainTrackerConfig{
-		BlocksToSave:          uint64(fetcherBlocks),
+	config := chaintracker.ChainTrackerConfig{
+		BlocksToSave:          10,
 		AverageBlockTime:      TimeForPollingMock,
 		ServerBlockMemory:     uint64(mockBlocks),
 		ParseDirectiveEnabled: true,
 	}
-
-	// Create a cancellable context
 	ctx, cancel := context.WithCancel(context.Background())
-
-	chainTracker, err := chaintracker.NewChainTracker(ctx, mockChainFetcher, chainTrackerConfig)
+	t.Cleanup(cancel)
+	tracker, err := chaintracker.NewChainTracker(ctx, mockChainFetcher, config)
 	require.NoError(t, err)
+	require.NoError(t, tracker.StartAndServe(ctx))
 
-	// Start the chain tracker
-	go chainTracker.StartAndServe(ctx)
-
-	// Let it run for a bit
-	time.Sleep(TimeForPollingMock * 5)
-
-	// Advance some blocks
+	var head int64
 	for i := 0; i < 5; i++ {
-		mockChainFetcher.AdvanceBlock()
-		time.Sleep(SleepTime)
+		head = mockChainFetcher.AdvanceBlock()
 	}
-
-	// Verify chain tracker is working
-	latestBlock := chainTracker.GetAtomicLatestBlockNum()
-	require.Greater(t, latestBlock, int64(1000))
-
-	// Cancel the context - this should stop the ticker
+	// A pre-cancel snapshot could lag the last head and then legitimately change
+	// as an already-started poll completed. First observe that exact head.
+	require.Eventually(t, func() bool { return tracker.GetAtomicLatestBlockNum() == head }, trackerCatchUp, TimeForPollingMock)
 	cancel()
 
-	// Give it time to clean up
-	time.Sleep(TimeForPollingMock * 3)
-
-	// The test passes if we don't have goroutine leaks
-	// In a real scenario, you would use testing/goroutine leak detector
-	// For now, we verify the tracker continues to return the last known state
-	finalLatestBlock := chainTracker.GetAtomicLatestBlockNum()
-	require.Equal(t, latestBlock, finalLatestBlock, "Latest block should not change after context cancellation")
+	// A stopped poll goroutine cannot take a dedicated poll request. Allow a poll
+	// already in flight to finish; a leaked goroutine would keep accepting them.
+	require.Eventually(t, func() bool {
+		probeCtx, probeCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer probeCancel()
+		return errors.Is(tracker.PollNow(probeCtx), chaintracker.ErrorPollNowNotDelivered)
+	}, trackerCatchUp, TimeForPollingMock)
+	mockChainFetcher.AdvanceBlock()
+	require.Never(t, func() bool { return tracker.GetAtomicLatestBlockNum() != head }, TimeForPollingMock*10, TimeForPollingMock,
+		"a stopped tracker must retain its last head even when the upstream advances")
 }
 
 // TestChainTrackerMultipleInstancesNoLeaks tests that multiple chain tracker instances
