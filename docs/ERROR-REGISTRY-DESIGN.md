@@ -1124,7 +1124,11 @@ body code or the status, the status put back ahead of the text on a JSON-RPC non
 `TestClassifyRecordKeepsTheLegacyFixturesVerdicts` holds every legacy fixture to it. The spec rows
 that match the record are MAG-5606's; the switch that lets them classify is MAG-5609's. The spec's
 `errors` section (`spectypes.ErrorsSection`: rows, shapes, `write_rows`, `plain_text`, `inherit`) is
-decoded and carried on `Spec.Errors`, not yet inherited or validated (MAG-5606, MAG-5604).
+decoded and carried on `Spec.Errors`, and validated at boot with `cmd/specvalidate`'s rules
+(lava-specs CI is to run them too): a section that fails, or one a chain imports, is replaced by a
+refused section, with no rows or shapes and none inherited, before the parser reads the spec
+(`specvalidate.Chain`, `smartrouter_spec_policy_fallback`; MAG-5847). It is not yet inherited
+(MAG-5606).
 
 **Answer rows** (`common.MatchAnswerRow`, PRD §2.2 `answer: true`) read a reply's answer rather than
 an error: a success row (`write: took_it`) or a not-found row (`C3 not_found`) names its methods and
