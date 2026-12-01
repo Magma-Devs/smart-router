@@ -916,6 +916,13 @@ const upstreamBodyLogCap = 256
 // (see there), so a log line that wants them asks for them here. The body is cut at 256 bytes and
 // redacted, as any other log field.
 func UpstreamAnswerLogAttrs(err error) []utils.Attribute {
+	return UpstreamAnswerLogAttrsLogged(err, nil)
+}
+
+// UpstreamAnswerLogAttrsLogged is UpstreamAnswerLogAttrs with the body rewritten by logged before
+// the cut, so a cut cannot leave a piece of what logged takes out: a GraphQL write's signed bytes
+// (MAG-5122). nil leaves the body as is.
+func UpstreamAnswerLogAttrsLogged(err error, logged func(string) string) []utils.Attribute {
 	var httpErr *HTTPStatusError
 	if !errors.As(err, &httpErr) {
 		return nil
@@ -925,6 +932,9 @@ func UpstreamAnswerLogAttrs(err error) []utils.Attribute {
 		status = strconv.Itoa(httpErr.StatusCode)
 	}
 	body := httpErr.Body
+	if logged != nil {
+		body = []byte(logged(string(body)))
+	}
 	if len(body) > upstreamBodyLogCap {
 		body = body[:upstreamBodyLogCap]
 	}
@@ -1122,15 +1132,20 @@ func (w *WebSocketDirectRPCConnection) SetXRPLWebSocketFlattening() {
 
 // callUpstream sends reqMsg over client, flattening it first when this connection is talking to
 // an XRP Ledger node over wss:// (see SetXRPLWebSocketFlattening) and the request has rippled's
-// usual single params object. Every other request — including XRP's own no-argument commands —
-// goes out the ordinary nested-params path unchanged.
+// usual single params object or no arguments. Malformed parameter shapes
+// use the ordinary nested-params path, and on an XRP Ledger connection the reply's
+// error is read as rippled writes it, as the flattened path reads it (rpcclient.ReadRippledError).
 func (w *WebSocketDirectRPCConnection) callUpstream(ctx context.Context, client *rpcclient.Client, wireID json.RawMessage, reqMsg rpcInterfaceMessages.JsonrpcMessage) (*rpcclient.JsonrpcMessage, error) {
 	if w.xrplWebSocketFlattening {
 		if fields, ok := rpcInterfaceMessages.FlattenXRPLWebSocketParams(reqMsg.Params); ok {
 			return client.CallContextFlat(ctx, wireID, reqMsg.Method, fields)
 		}
 	}
-	return client.CallContext(ctx, wireID, reqMsg.Method, reqMsg.Params, w.isJsonRPC, false)
+	resp, err := client.CallContext(ctx, wireID, reqMsg.Method, reqMsg.Params, w.isJsonRPC, false)
+	if err == nil && w.xrplWebSocketFlattening {
+		resp = rpcclient.ReadRippledError(resp)
+	}
+	return resp, err
 }
 
 // ensureClient lazily dials the WebSocket on first use and caches the resulting

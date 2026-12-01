@@ -170,6 +170,12 @@ func TestWriteSubscriptionDrop_EndsInsteadOfResubscribing(t *testing.T) {
 
 	require.Nil(t, creator.ctx.Err(), "the client's own socket must stay open — only the subscription ends")
 	require.Nil(t, joiner.ctx.Err())
+	// What closes a client's socket is an end reason the ingress reads once the channel closes
+	// (SubscriptionEndError), as for a subscription the router gave up (MAG-5022). An ended write
+	// subscription leaves none.
+	require.NoError(t, h.manager.SubscriptionEndError("dapp", "10.0.0.1", creator.uid),
+		"an ended write subscription must not close the client's socket")
+	require.NoError(t, h.manager.SubscriptionEndError("dapp", "10.0.0.1", joiner.uid))
 }
 
 // TestWriteSubscriptionEndsForEveryDisconnectCause drives handleUpstreamDisconnect directly, the
