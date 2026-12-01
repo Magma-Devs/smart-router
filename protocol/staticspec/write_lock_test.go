@@ -27,7 +27,7 @@ func loadLockedSpec(t *testing.T, chainID, apiInterface, specJSON string) (chain
 	report, err := Load(context.Background(), chainParser, []string{"../../specs/", dir},
 		routersession.RPCEndpoint{ChainID: chainID, ApiInterface: apiInterface}, "", "")
 	require.NoError(t, err)
-	return chainParser, report
+	return chainParser, report.WriteLock
 }
 
 type writeLockReport interface {
@@ -128,5 +128,5 @@ func TestStaticSpecLoadReportsNothingForcedOnAWellMarkedSpec(t *testing.T) {
 	report, err := Load(context.Background(), chainParser, []string{"../../specs/"},
 		routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: spectypes.APIInterfaceJsonRPC}, "", "")
 	require.NoError(t, err)
-	require.Equal(t, 0, report.Count(spectypes.APIInterfaceJsonRPC))
+	require.Equal(t, 0, report.WriteLock.Count(spectypes.APIInterfaceJsonRPC))
 }
