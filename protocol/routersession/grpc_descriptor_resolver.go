@@ -146,8 +146,8 @@ type backgroundLookupKey struct{}
 // WithBackgroundLookup marks ctx's method lookups as the router's own (MAG-5134): a tracker poll, or
 // the lookup a binary request starts for the next call. Only such a lookup waits out the hold a
 // failed lookup of the service left on the node (reflectionSnapshotRetry, or the wait the node
-// named). A customer's request asks the node again, as it always has: whether to hold those too is
-// an owner's call (R&D rule 6, against MAG-5134's test 7).
+// named). A customer's request is not held: during the hold it reads the chain's store first, and
+// asks the node again only when the store lacks the method (MAG-5134 test 7).
 func WithBackgroundLookup(ctx context.Context) context.Context {
 	return context.WithValue(ctx, backgroundLookupKey{}, true)
 }
@@ -242,18 +242,26 @@ func (r *GRPCDescriptorResolver) MethodDescriptor(
 		return r.fromChain(service, methodName, err)
 	}
 
-	// For the router's own lookups (WithBackgroundLookup), a service whose lookup failed lately is
-	// not looked up again yet: the method comes from another provider of the chain, or not at all
-	// (MAG-5134). A customer's request asks the node again, and concurrent ones share one lookup
-	// (resolveService).
-	if IsBackgroundLookup(ctx) {
-		if lastErr := r.recentFailure(service); lastErr != nil {
+	// While a failed lookup of the service is held against the node (MAG-5134):
+	//   - the router's own lookups (WithBackgroundLookup) do not ask it again: the method comes from
+	//     another provider of the chain, or not at all;
+	//   - a customer's request reads the chain's store first, so a definition another provider gave
+	//     serves it at once rather than after another lookup of a node that just failed one (MAG-5134
+	//     test 7). Only when the store lacks the method does it ask the node again, as it always
+	//     has, and concurrent ones share one lookup (resolveService).
+	// Outside the hold the node's own definition comes first, so a sibling's build stands in for it
+	// for at most the hold.
+	if lastErr := r.recentFailure(service); lastErr != nil {
+		if IsBackgroundLookup(ctx) {
 			// The caller's own context wins over the held failure too, as it does over a remembered
 			// answer above: a poll the router has ended keeps its cancellation.
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return nil, fmt.Errorf("gRPC descriptor not looked up, the relay had ended: %w", ctxErr)
 			}
 			return r.fromChain(service, methodName, lastErr)
+		}
+		if methodDesc, ok := r.ChainMethod(service, methodName); ok {
+			return methodDesc, nil
 		}
 	}
 

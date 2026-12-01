@@ -287,10 +287,11 @@ func TestResolver_ACancelledBackgroundLookupOfAHeldServiceReadsCancelled(t *test
 	require.NotErrorIs(t, err, ErrNoMethodDescriptor)
 }
 
-// A customer's request is not held off (MAG-5134): after a failed lookup the next request asks the
-// node again, as it always has, while the router's own lookup in the same window is answered
-// without asking it. Requests that ask at once share one lookup. Whether to hold customers' lookups
-// too is an owner's call (R&D rule 6, against MAG-5134's test 7).
+// A customer's request is not held off (MAG-5134): after a failed lookup, with no other provider's
+// definition in the chain's store, the next request asks the node again, as it always has, while
+// the router's own lookup in the same window is answered without asking it. Requests that ask at
+// once share one lookup. With a definition in the store the request is served from it instead
+// (TestResolver_ACustomersRequestReadsTheChainsDefinitionWhileTheLookupIsHeld).
 func TestResolver_ACustomersRequestAsksAgainAfterAFailedLookup(t *testing.T) {
 	node, streams := startFailingReflectionNode(t, 150*time.Millisecond)
 	g := directConnOver(t, node)
@@ -322,6 +323,45 @@ func TestResolver_ACustomersRequestAsksAgainAfterAFailedLookup(t *testing.T) {
 	}
 	wg.Wait()
 	require.Equal(t, perLookup, settledStreams(t, streams)-again, "eight requests at once share one lookup")
+}
+
+// MAG-5134 test 7: a customer's request through a url whose lookup failed and is held is served at
+// once with the definition another provider of the chain gave, without asking the node again and
+// waiting out another lookup of it. Once the hold lapses the node's own definition comes first
+// again, so the request asks the node.
+func TestResolver_ACustomersRequestReadsTheChainsDefinitionWhileTheLookupIsHeld(t *testing.T) {
+	const lookupTakes = 300 * time.Millisecond // per reflection stream; a failed lookup opens several
+	chain := NewChainDescriptors()
+	node, streams := startFailingReflectionNode(t, lookupTakes)
+	slow := directConnOver(t, node)
+	slow.SetChainDescriptors(chain, true)
+	now := time.Now()
+	slow.resolver.now = func() time.Time { return now }
+
+	_, err := resolve(t, slow)
+	require.ErrorIs(t, err, ErrNoMethodDescriptor, "the lookup failed and no provider has given a definition")
+	looked := settledStreams(t, streams)
+	require.Positive(t, looked)
+
+	sibling := directConnOver(t, startHealthNode(t, true))
+	sibling.SetChainDescriptors(chain, true)
+	shared, err := resolve(t, sibling)
+	require.NoError(t, err)
+
+	for i := 0; i < 3; i++ {
+		start := time.Now()
+		got, err := resolve(t, slow)
+		require.NoError(t, err, "served with the other provider's definition")
+		require.Same(t, shared, got)
+		require.Less(t, time.Since(start), lookupTakes, "without waiting out a lookup of the node")
+	}
+	require.Equal(t, looked, settledStreams(t, streams), "the node is not asked while the lookup is held")
+
+	now = now.Add(reflectionSnapshotRetry)
+	got, err := resolve(t, slow)
+	require.NoError(t, err)
+	require.Same(t, shared, got, "the node's lookup fails again, and the other provider's definition serves")
+	require.Greater(t, settledStreams(t, streams), looked, "once the hold lapses the node is asked again")
 }
 
 // A node that limits reflection and names its wait is asked again by the router's own lookups only
