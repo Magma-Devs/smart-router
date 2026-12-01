@@ -2497,11 +2497,6 @@ func (g *GRPCDirectRPCConnection) handleGRPCError(ctx context.Context, err error
 	// stays a node error below. No node saw this call, so it carries no response, and the
 	// classifier reads the wrapper as a connection fault, which disables the endpoint as
 	// `unreachable`, as the same fault on JSON-RPC does (MAG-4355).
-	// A receive-limit error is generated locally after the request left. The same
-	// text in a server status is a node refusal; provenance, not text alone, distinguishes it.
-	if reach != grpcCallAnswered && status.Code(err) == codes.ResourceExhausted && strings.HasPrefix(status.Convert(err).Message(), "grpc: received message larger than max") {
-		return nil, common.NewGRPCReplyLostError(err)
-	}
 	if reach == grpcCallUndelivered {
 		return nil, common.NewGRPCCallUndeliveredError(err, g.nodeUrl.Url)
 	}

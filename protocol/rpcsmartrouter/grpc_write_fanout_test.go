@@ -153,3 +153,19 @@ func TestGRPCWriteInvalidArgumentBesideAMayHaveRunCopyIsUnknown(t *testing.T) {
 		})
 	}
 }
+
+// A read whose reply is over the receive limit is the node's answer, as grpc-go reports it: the
+// client gets RESOURCE_EXHAUSTED with grpc-go's text, not the router's no-answer UNAVAILABLE. Only
+// the three transaction methods read their replies with the transaction client.
+func TestGRPCReadReplyOverReceiveLimitIsTheNodesAnswer(t *testing.T) {
+	withFreshRelayHoldoff(t)
+	big := append([]byte{10, 0}, bytes.Repeat([]byte{16, 0}, 2<<20)...)
+	addr := startStalledReflectionNodeAnswering(t, func(string, []byte) ([]byte, error) { return big, nil })
+	client := startGRPCRouterWithReceiveLimit(t, "GRPCTEST", `{"name":"test.v1.Query/Read","enabled":true,"compute_units":10}`, []grpcReplyLostNode{{name: "node-0", addr: addr}}, nil, 1<<20)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var reply []byte
+	err := client.Invoke(ctx, "/test.v1.Query/Read", []byte{8, 1}, &reply, grpc.ForceCodec(stalledReflectionCodec{}))
+	require.Equal(t, codes.ResourceExhausted, status.Code(err), "%v", err)
+	require.Contains(t, status.Convert(err).Message(), "grpc: received message larger than max")
+}

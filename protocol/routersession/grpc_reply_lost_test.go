@@ -92,12 +92,6 @@ func TestHandleGRPCError_UnansweredCallKeepsRepliesTheClientRead(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			g := &GRPCDirectRPCConnection{}
 			resp, err := g.handleGRPCError(context.Background(), status.Error(tc.code, tc.msg), nil, nil, grpcCallUnanswered)
-			if tc.name == "reply too large" {
-				require.Nil(t, resp)
-				var lost *common.GRPCReplyLostError
-				require.ErrorAs(t, err, &lost, "the client dropped a reply after the request was sent")
-				return
-			}
 			require.NotNil(t, resp, "kept on the node-error arm, as before")
 			var lost *common.GRPCReplyLostError
 			require.False(t, errors.As(err, &lost))
