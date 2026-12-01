@@ -77,6 +77,8 @@ type ConsumerSessionManager struct {
 	// report throttles on: an empty pool is a property of the pairing, not of the request that
 	// tripped over it, so it is worth one WARN per pairing rather than one per relay.
 	pairingGeneration uint64
+	// installedGeneration is pairingGeneration, readable without the lock (PairingGeneration).
+	installedGeneration atomic.Uint64
 
 	// poolEmptyReportMu guards the two fields below. A dedicated mutex rather than csm.lock: this
 	// is taken on the failing-relay path, and that path must not contend the manager's central
@@ -725,6 +727,7 @@ func (csm *ConsumerSessionManager) UpdateAllProviders(epoch uint64, pairingList 
 	csm.lastPairingUpdate = time.Now()
 	csm.pairingGeneration++
 	generation = csm.pairingGeneration
+	csm.installedGeneration.Store(generation)
 
 	// The pairing inventory is the answer to "why was the primary not even a candidate?". A pool
 	// that never contained a provider and one that dropped it look identical from the selection
@@ -827,6 +830,32 @@ func (csm *ConsumerSessionManager) GetAllDirectRPCEndpoints() []*EndpointWithDir
 	collect(csm.backupProviders, true)
 
 	return results
+}
+
+// PairingGeneration is the generation of the last provider set UpdateAllProviders installed, read
+// without the manager's lock. It moves with every install.
+func (csm *ConsumerSessionManager) PairingGeneration() uint64 {
+	return csm.installedGeneration.Load()
+}
+
+// URLsWithStateReason returns the urls of the endpoints the manager holds, in either tier, that carry
+// reason, and the pairing generation they were read at. A reason set when an endpoint is built, as
+// verification-inconclusive is (MAG-5134), changes only when UpdateAllProviders installs a rebuilt
+// endpoint, so a caller may keep the set while PairingGeneration still returns that generation.
+func (csm *ConsumerSessionManager) URLsWithStateReason(reason EndpointDisableReason) (urls map[string]struct{}, generation uint64) {
+	csm.lock.RLock()
+	defer csm.lock.RUnlock()
+	urls = map[string]struct{}{}
+	for _, providers := range []map[string]*ConsumerSessionsWithProvider{csm.pairing, csm.backupProviders} {
+		for _, cswp := range providers {
+			for _, endpoint := range cswp.Endpoints {
+				if _, carries := endpoint.StateReason(reason); carries {
+					urls[endpoint.NetworkAddress] = struct{}{}
+				}
+			}
+		}
+	}
+	return urls, csm.pairingGeneration
 }
 
 // URLLendRank ranks url the way relay selection ranks a url on its last chance (lendRankLocked):

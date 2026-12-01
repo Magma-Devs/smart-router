@@ -10,6 +10,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainstate"
 	"github.com/magma-Devs/smart-router/protocol/endpointstate"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
+	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
@@ -829,4 +830,62 @@ func TestOnEndpointAnswer_ColdStartLieCountedAndGaugeFollows(t *testing.T) {
 	require.Equal(t, head+1, tip)
 	require.Equal(t, before+1, readBlockRegressions(t, chainstate.RegressionReasonUnconfirmedStart))
 	require.Equal(t, float64(head+1), readRouterLatestBlockGauge(t), "the gauge follows the tip down")
+}
+
+// A url verification holds out of rotation does not vote on the chain tip (MAG-5134): nothing proves
+// its node serves this chain, and a node of another one at a higher height would move the tip every
+// route reads. Its polls, its relay answers and its consensus vote are all left out, a higher block
+// as much as a repeat. Once a pass admits it and the rebuilt endpoint is installed, it votes again.
+func TestTipVotes_AHeldURLDoesNotVote(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	const held, verified = "grpc://held.example:9090", "grpc://verified.example:9090"
+	rpcEndpoint := &routersession.RPCEndpoint{ChainID: "GRPCHELD", ApiInterface: "grpc"}
+	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "GRPCHELD")
+	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	install := func(epoch uint64, heldReason bool) {
+		heldEndpoint := &routersession.Endpoint{NetworkAddress: held, Enabled: true}
+		if heldReason {
+			require.True(t, heldEndpoint.AddStateReason(routersession.EndpointDisableVerificationInconclusive, time.Now(), 0))
+		}
+		providers := map[uint64]*routersession.ConsumerSessionsWithProvider{
+			0: routersession.NewConsumerSessionWithProvider("held", []*routersession.Endpoint{heldEndpoint}, 100000, epoch, 1),
+			1: routersession.NewConsumerSessionWithProvider("verified", []*routersession.Endpoint{{NetworkAddress: verified, Enabled: true}}, 100000, epoch, 1),
+		}
+		require.NoError(t, csm.UpdateAllProviders(epoch, providers, nil))
+	}
+	install(1, true)
+
+	clk := &manualClock{t: time.Unix(1_758_784_000, 0)}
+	cs := chainstate.NewWithClock("GRPCHELD", chainstate.Config{
+		BucketWidth: 5, OutlierThreshold: 512, StalenessWindow: 10 * time.Second, TTL: 10 * time.Second,
+	}, clk.now)
+	rpcss := &RPCSmartRouterServer{chainState: cs, sessionManager: csm, listenEndpoint: rpcEndpoint}
+
+	const head = int64(1_000)
+	rpcss.onTipObservation(verified, head, false)
+	rpcss.onTipObservation(held, head+500, false)
+	rpcss.onEndpointAnswer(held, head+600)
+	tip, _ := cs.GetLatestBlock()
+	require.Equal(t, head, tip, "the held url's blocks move nothing")
+
+	votes := consensusObservations(map[string]endpointstate.EndpointObservation{
+		held:     {LatestBlock: head + 500},
+		verified: {LatestBlock: head},
+	}, rpcss.excludedFromConsensus)
+	require.Len(t, votes, 1, "the held url casts no consensus vote")
+	require.Equal(t, verified, votes[0].URL)
+
+	for range 15 { // past the 10 s TTL
+		clk.advance(time.Second)
+		rpcss.onEndpointAnswer(held, head)
+	}
+	_, fresh := cs.GetLatestBlock()
+	require.False(t, fresh, "the held url's answers do not keep the tip fresh")
+
+	install(2, false)
+	rpcss.onTipObservation(held, head+1, false)
+	tip, _ = cs.GetLatestBlock()
+	require.Equal(t, head+1, tip, "admitted and rebuilt, it votes again")
 }

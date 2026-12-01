@@ -148,6 +148,9 @@ type RPCSmartRouterServer struct {
 	// headStall is the head-stalled step's state (MAG-3986): which urls hold head-stalled, read by
 	// onTipObservation on every tip vote, and which stuck endpoints never-empty is keeping.
 	headStall headStallState
+	// unverifiedVoters is the urls verification holds out of rotation, which do not vote on the
+	// chain tip (MAG-5134), cached per pairing generation.
+	unverifiedVoters unverifiedVoters
 	// urlOutSeen is what the probe loop's last cycle saw of the urls out of rotation (MAG-5244,
 	// url_out_of_rotation.go). Touched only by the probe loop.
 	urlOutSeen urlOutSeen
@@ -4530,18 +4533,53 @@ func (rpcss *RPCSmartRouterServer) recomputeChainStateConsensus() {
 	// otherwise a pod that has lost all its endpoints keeps anti-lie-guarding against a baseline
 	// no live endpoint still supports. Recompute(empty) is the explicit "no consensus" signal.
 	snap := rpcss.endpointChainTrackerManager.SnapshotObservations()
-	rpcss.chainState.Recompute(consensusObservations(snap, rpcss.headStall.isStalled))
+	rpcss.chainState.Recompute(consensusObservations(snap, rpcss.excludedFromConsensus))
+}
+
+// excludedFromConsensus reports whether url's block is left out of the consensus baseline: a url held
+// as head-stalled (MAG-3986), or one verification holds out of rotation (unverifiedVoter, MAG-5134).
+func (rpcss *RPCSmartRouterServer) excludedFromConsensus(url string) bool {
+	return rpcss.headStall.isStalled(url) || rpcss.unverifiedVoter(url)
+}
+
+// unverifiedVoters caches the urls verification holds out of rotation, by pairing generation.
+type unverifiedVoters struct {
+	mu         sync.Mutex
+	generation uint64
+	read       bool
+	urls       map[string]struct{}
+}
+
+// unverifiedVoter reports whether url is held out of rotation because verification could not run a
+// check on it (unverifiedURL, MAG-5134). Its blocks do not vote on the chain tip: nothing proves the
+// node serves this chain, and a node of another one, at a higher height, would move the tip every
+// route reads. The set is read once per pairing generation, since only an install of rebuilt
+// endpoints changes it (routersession.ConsumerSessionManager.URLsWithStateReason).
+func (rpcss *RPCSmartRouterServer) unverifiedVoter(url string) bool {
+	if rpcss.sessionManager == nil {
+		return false
+	}
+	voters := &rpcss.unverifiedVoters
+	voters.mu.Lock()
+	defer voters.mu.Unlock()
+	if generation := rpcss.sessionManager.PairingGeneration(); !voters.read || generation != voters.generation {
+		voters.urls, voters.generation = rpcss.sessionManager.URLsWithStateReason(routersession.EndpointDisableVerificationInconclusive)
+		voters.read = true
+	}
+	_, held := voters.urls[url]
+	return held
 }
 
 // consensusObservations turns the monitor's snapshot into consensus votes. A url held as
 // head-stalled does not vote (MAG-3986): its repeated block keeps its own tip fresh, so with two
 // frozen urls out of three the frozen pair would form the majority baseline and the healthy url's
 // real head would be rejected as an outlier — the tip lock the onTipObservation filter alone only
-// prevents when there is no majority.
-func consensusObservations(snap map[string]endpointstate.EndpointObservation, isStalled func(url string) bool) []chainstate.BlockObservation {
+// prevents when there is no majority. Neither does a url verification holds out of rotation
+// (excludedFromConsensus, MAG-5134).
+func consensusObservations(snap map[string]endpointstate.EndpointObservation, excluded func(url string) bool) []chainstate.BlockObservation {
 	obs := make([]chainstate.BlockObservation, 0, len(snap))
 	for url, o := range snap {
-		if o.LatestBlock <= 0 || (isStalled != nil && isStalled(url)) {
+		if o.LatestBlock <= 0 || (excluded != nil && excluded(url)) {
 			continue
 		}
 		obs = append(obs, chainstate.BlockObservation{URL: url, Block: o.LatestBlock, ObservedAt: o.ObservedAt})
@@ -4999,8 +5037,9 @@ func (rpcss *RPCSmartRouterServer) onTipObservation(endpointURL string, block in
 	}
 	// A head-stalled endpoint repeating its block must not keep the tip fresh (MAG-3986): that
 	// repeat vote is what pinned the Plasma tip for 70 minutes. A HIGHER block still counts — it
-	// is real news, and the next probe cycle takes head-stalled off because of it.
-	if repeat && rpcss.headStall.isStalled(endpointURL) {
+	// is real news, and the next probe cycle takes head-stalled off because of it. A url
+	// verification holds out of rotation votes no block at all (unverifiedVoter, MAG-5134).
+	if (repeat && rpcss.headStall.isStalled(endpointURL)) || rpcss.unverifiedVoter(endpointURL) {
 		return
 	}
 	rpcss.chainState.SetLatestBlock(block)
@@ -5014,9 +5053,10 @@ func (rpcss *RPCSmartRouterServer) onTipObservation(endpointURL string, block in
 // a block storm before following a sole voter's jump. A url held as head-stalled is left out, as its
 // repeat votes are in onTipObservation: its answers at the tip are what kept a wrong tip fresh
 // (MAG-3986). A block that is news for it still reaches the tip through onTipObservation, because
-// its store takes a higher block. When the answer moves the tip up, the router-wide gauge follows.
+// its store takes a higher block. A url verification holds out of rotation is left out too
+// (unverifiedVoter, MAG-5134). When the answer moves the tip up, the router-wide gauge follows.
 func (rpcss *RPCSmartRouterServer) onEndpointAnswer(endpointURL string, block int64) {
-	if rpcss.chainState == nil || rpcss.headStall.isStalled(endpointURL) {
+	if rpcss.chainState == nil || rpcss.headStall.isStalled(endpointURL) || rpcss.unverifiedVoter(endpointURL) {
 		return
 	}
 	if rpcss.chainState.NoteAnswer(endpointURL, block) {
