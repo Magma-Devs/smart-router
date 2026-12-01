@@ -7,60 +7,42 @@ import (
 
 // grpcConfigVerdict is what boot does with a config's gRPC grpc-configs (MAG-5134): the node urls
 // it refuses (routersession.GRPCConfigRefusals), the ones it runs other than their config reads
-// (routersession.GRPCConfigWarnings), the listeners it does not start, and the listeners and
-// provider lists left. err is set when no listener is left, and the router refuses to start.
+// (routersession.GRPCConfigWarnings), and the provider lists left.
 type grpcConfigVerdict struct {
-	refusals         []routersession.GRPCConfigRefusal
-	warnings         []routersession.GRPCConfigRefusal
-	droppedListeners []*routersession.RPCEndpoint
-	listeners        []*routersession.RPCEndpoint
-	static, backup   []*routersession.RPCStaticProviderEndpoint
-	err              error
+	refusals       []routersession.GRPCConfigRefusal
+	warnings       []routersession.GRPCConfigRefusal
+	static, backup []*routersession.RPCStaticProviderEndpoint
 }
 
-// decideGRPCConfigs is what boot does with listeners and the provider lists' gRPC grpc-configs,
-// without doing it: smart-router health reports the same verdict the router boots with. Only a
-// refused url leaves its provider; a provider left with no url is left out. A listener needs a
-// static provider (the command's own check, after this): one whose chain had static gRPC providers
-// and has none left is not started. The router refuses to start only when no listener is left.
-func decideGRPCConfigs(listeners []*routersession.RPCEndpoint, static, backup []*routersession.RPCStaticProviderEndpoint) grpcConfigVerdict {
+// decideGRPCConfigs is what boot does with the provider lists' gRPC grpc-configs, without doing it:
+// smart-router health reports the same verdict the router boots with. Only a refused url leaves its
+// provider; a provider left with no url is left out. No chain loses every static gRPC url to a
+// refusal (routersession.GRPCConfigRefusals), so every listener the config has still starts.
+func decideGRPCConfigs(static, backup []*routersession.RPCStaticProviderEndpoint) grpcConfigVerdict {
 	verdict := grpcConfigVerdict{
-		warnings:  routersession.GRPCConfigWarnings(static, backup),
-		refusals:  routersession.GRPCConfigRefusals(static, backup),
-		listeners: listeners,
-		static:    static,
-		backup:    backup,
+		warnings: routersession.GRPCConfigWarnings(static, backup),
+		refusals: routersession.GRPCConfigRefusals(static, backup),
+		static:   static,
+		backup:   backup,
 	}
-	if len(verdict.refusals) == 0 {
-		return verdict
-	}
-	verdict.static = routersession.WithoutGRPCConfigRefusals(static, verdict.refusals)
-	verdict.backup = routersession.WithoutGRPCConfigRefusals(backup, verdict.refusals)
-	verdict.listeners = make([]*routersession.RPCEndpoint, 0, len(listeners))
-	for _, listener := range listeners {
-		if servesListener(static, listener) && !servesListener(verdict.static, listener) {
-			verdict.droppedListeners = append(verdict.droppedListeners, listener)
-			continue
-		}
-		verdict.listeners = append(verdict.listeners, listener)
-	}
-	if len(verdict.listeners) == 0 && len(listeners) > 0 {
-		verdict.err = utils.FormatErrorSilent("invalid direct-rpc endpoints definition: every listener's static gRPC node urls were refused for their grpc-config", nil)
+	if len(verdict.refusals) > 0 {
+		verdict.static = routersession.WithoutGRPCConfigRefusals(static, verdict.refusals)
+		verdict.backup = routersession.WithoutGRPCConfigRefusals(backup, verdict.refusals)
 	}
 	return verdict
 }
 
-// refuseGRPCConfigs is decideGRPCConfigs at boot: it logs each url refused and why, each url run
-// other than its config reads, and each listener not started, and returns what is left. One bad url
-// does not stop every chain, as with any provider config the router cannot use.
-func refuseGRPCConfigs(listeners []*routersession.RPCEndpoint, static, backup []*routersession.RPCStaticProviderEndpoint) ([]*routersession.RPCEndpoint, []*routersession.RPCStaticProviderEndpoint, []*routersession.RPCStaticProviderEndpoint, error) {
-	verdict := decideGRPCConfigs(listeners, static, backup)
+// refuseGRPCConfigs is decideGRPCConfigs at boot: it logs each url refused and why, and each url run
+// other than its config reads, and returns the lists left. One bad url does not stop a chain, as
+// with any provider config the router cannot use.
+func refuseGRPCConfigs(static, backup []*routersession.RPCStaticProviderEndpoint) ([]*routersession.RPCStaticProviderEndpoint, []*routersession.RPCStaticProviderEndpoint) {
+	verdict := decideGRPCConfigs(static, backup)
 	for _, warning := range verdict.warnings {
-		utils.FormatWarning("running a gRPC node url as reflection alone: its grpc-config's hybrid descriptor-source has no descriptor-set-path", nil,
+		utils.FormatWarning("running a gRPC node url other than its grpc-config reads", nil,
 			utils.LogAttr("chainID", warning.ChainID),
 			utils.LogAttr("provider", warning.Provider),
 			utils.LogAttr("url", warning.URL),
-			utils.LogAttr("hint", "add the descriptor-set-path, or declare descriptor-source reflection"),
+			utils.LogAttr("reason", warning.Reason),
 		)
 	}
 	for _, refusal := range verdict.refusals {
@@ -69,30 +51,20 @@ func refuseGRPCConfigs(listeners []*routersession.RPCEndpoint, static, backup []
 			utils.LogAttr("provider", refusal.Provider),
 			utils.LogAttr("url", refusal.URL),
 			utils.LogAttr("reason", refusal.Reason),
-			utils.LogAttr("hint", "give every gRPC node url of the chain one valid descriptor-source and descriptor-set-path"),
+			utils.LogAttr("hint", "give the url a valid descriptor-source, descriptor-set-path and reflection-timeout"),
 		)
 	}
-	for _, listener := range verdict.droppedListeners {
-		utils.FormatError("not serving a listener: every static gRPC node url of its chain was refused for its grpc-config", nil,
-			utils.LogAttr("chainID", listener.ChainID),
-			utils.LogAttr("apiInterface", listener.ApiInterface),
-			utils.LogAttr("address", listener.NetworkAddress),
-		)
-	}
-	if verdict.err != nil {
-		return nil, nil, nil, utils.FormatError("refusing to start", verdict.err)
-	}
-	return verdict.listeners, verdict.static, verdict.backup, nil
+	return verdict.static, verdict.backup
 }
 
-// servesListener reports whether a provider of list serves listener's chain and api interface.
-func servesListener(list []*routersession.RPCStaticProviderEndpoint, listener *routersession.RPCEndpoint) bool {
-	for _, provider := range list {
-		if provider.ChainID == listener.ChainID && provider.ApiInterface == listener.ApiInterface {
-			return true
-		}
-	}
-	return false
+// bootDirectRPCLists is what boot serves from the configured provider lists: the lists left once the
+// urls whose grpc-config the router cannot run are refused (refuseGRPCConfigs), and every provider
+// name as configured. The names are read first, so a router-select-provider name whose provider lost
+// every url to a refusal is unavailable, not unknown (Part I R-Q).
+func bootDirectRPCLists(static, backup []*routersession.RPCStaticProviderEndpoint) (keptStatic, keptBackup []*routersession.RPCStaticProviderEndpoint, names []string) {
+	names = configuredProviderNames(static, backup)
+	keptStatic, keptBackup = refuseGRPCConfigs(static, backup)
+	return keptStatic, keptBackup, names
 }
 
 // configuredProviderNames lists every provider name in the config as written, before any url is

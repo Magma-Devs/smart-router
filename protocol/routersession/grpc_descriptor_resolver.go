@@ -78,9 +78,10 @@ type GRPCDescriptorResolver struct {
 	inflight  map[string]*descriptorResolution
 
 	// failed holds each service whose last lookup failed, until it may be looked up again
-	// (MAG-5134): a node that offers no lookup, is slow, or limits it is asked again only
-	// after reflectionSnapshotRetry, or after the wait it named. Meanwhile the method comes
-	// from another provider of the chain, or not at all. resolveMu guards it.
+	// (MAG-5134): for the router's own lookups (WithBackgroundLookup), a node that offers no
+	// lookup, is slow, or limits it is asked again only after reflectionSnapshotRetry, or after
+	// the wait it named. Meanwhile the method comes from another provider of the chain, or not at
+	// all. A customer's request asks the node again. resolveMu guards it.
 	failed map[string]lookupFailure
 
 	// chain is the chain's shared store (MAG-5134): a method this resolver has no definition of
@@ -136,6 +137,25 @@ type GRPCDescriptorResolver struct {
 type lookupFailure struct {
 	err     error
 	retryAt time.Time
+}
+
+// backgroundLookupKey marks a context whose method lookups serve the router's own work, with no
+// customer's request waiting on them (WithBackgroundLookup).
+type backgroundLookupKey struct{}
+
+// WithBackgroundLookup marks ctx's method lookups as the router's own (MAG-5134): a tracker poll, or
+// the lookup a binary request starts for the next call. Only such a lookup waits out the hold a
+// failed lookup of the service left on the node (reflectionSnapshotRetry, or the wait the node
+// named). A customer's request asks the node again, as it always has: whether to hold those too is
+// an owner's call (R&D rule 6, against MAG-5134's test 7).
+func WithBackgroundLookup(ctx context.Context) context.Context {
+	return context.WithValue(ctx, backgroundLookupKey{}, true)
+}
+
+// IsBackgroundLookup reports whether ctx's lookups are the router's own (WithBackgroundLookup).
+func IsBackgroundLookup(ctx context.Context) bool {
+	background, _ := ctx.Value(backgroundLookupKey{}).(bool)
+	return background
 }
 
 // NewGRPCDescriptorResolver builds a resolver over cache, which the owner keeps a
@@ -222,10 +242,14 @@ func (r *GRPCDescriptorResolver) MethodDescriptor(
 		return r.fromChain(service, methodName, err)
 	}
 
-	// A service whose lookup failed lately is not looked up again yet: the method comes from
-	// another provider of the chain, or not at all (MAG-5134).
-	if lastErr := r.recentFailure(service); lastErr != nil {
-		return r.fromChain(service, methodName, lastErr)
+	// For the router's own lookups (WithBackgroundLookup), a service whose lookup failed lately is
+	// not looked up again yet: the method comes from another provider of the chain, or not at all
+	// (MAG-5134). A customer's request asks the node again, and concurrent ones share one lookup
+	// (resolveService).
+	if IsBackgroundLookup(ctx) {
+		if lastErr := r.recentFailure(service); lastErr != nil {
+			return r.fromChain(service, methodName, lastErr)
+		}
 	}
 
 	resolution := r.resolveService(service)
@@ -437,17 +461,19 @@ func (r *GRPCDescriptorResolver) publishServiceResolution(
 	err error,
 ) {
 	resolution.svc, resolution.err = serviceDescriptor, err
-	// Only the node's own answer that it lacks the service is remembered here. A node that serves no
-	// reflection is held off as a failed lookup (noteLookupOutcome), and its methods may come from
-	// another provider of the chain, since it can still serve them.
-	if NodeSaysNotDescribed(err) {
+	// What the node's descriptor source says it does not describe is remembered for one
+	// reflection-timeout: its own answer that it lacks the service, and its answer that it serves no
+	// reflection at all. Its methods may still come from another provider of the chain
+	// (fromChain), since it can still serve them. A node that serves no reflection is also held off
+	// as a failed lookup, for the router's own lookups (noteLookupOutcome).
+	if definitelyNotDescribed(err) {
 		r.rememberNotDescribed(service)
 	}
 
-	// Drop the entry BEFORE publishing, so a caller that arrives after the lookup
-	// does not join a finished one. Once a failure has been held off
-	// (noteLookupOutcome), a later caller starts a fresh lookup. Waiters already
-	// holding this resolution still get the real answer. The cost is a short window in which a second lookup can start while
+	// Drop the entry BEFORE publishing, so a caller that arrives after a failed
+	// lookup starts a fresh one instead of joining a finished one and being handed
+	// its stale error. Waiters already holding this resolution still get the real
+	// answer. The cost is a short window in which a second lookup can start while
 	// this one is finishing; the cache check in MethodDescriptor makes that a
 	// no-op as soon as one of them succeeds.
 	r.resolveMu.Lock()

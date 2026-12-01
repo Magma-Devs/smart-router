@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -87,11 +88,46 @@ func settledStreams(t *testing.T, streams *atomic.Int32) int32 {
 	return 0
 }
 
+// resolve is a customer's request for the health method's definition.
 func resolve(t *testing.T, g *GRPCDirectRPCConnection) (*desc.MethodDescriptor, error) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	return g.ResolveMethodDescriptor(ctx, healthCheckPath)
+}
+
+// resolveInBackground is resolve for the router's own lookup, a tracker poll's (WithBackgroundLookup).
+func resolveInBackground(t *testing.T, g *GRPCDirectRPCConnection) (*desc.MethodDescriptor, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(WithBackgroundLookup(context.Background()), 5*time.Second)
+	defer cancel()
+	return g.ResolveMethodDescriptor(ctx, healthCheckPath)
+}
+
+// startFailingReflectionNode serves the gRPC health service and answers every reflection stream
+// UNAVAILABLE after delay: a lookup that fails without saying anything about what the node
+// describes. It counts the reflection streams it is asked to open.
+func startFailingReflectionNode(t *testing.T, delay time.Duration) (*bufconn.Listener, *atomic.Int32) {
+	t.Helper()
+	streams := &atomic.Int32{}
+	lis := bufconn.Listen(1 << 20)
+	srv := grpc.NewServer(grpc.StreamInterceptor(func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		if !strings.Contains(info.FullMethod, "ServerReflectionInfo") {
+			return handler(srv, ss)
+		}
+		streams.Add(1)
+		select {
+		case <-time.After(delay):
+		case <-ss.Context().Done():
+			return ss.Context().Err()
+		}
+		return status.Error(codes.Unavailable, "reflection is restarting")
+	}))
+	healthpb.RegisterHealthServer(srv, health.NewServer())
+	reflection.Register(srv)
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(srv.Stop)
+	return lis, streams
 }
 
 // A provider whose node offers no lookup is read with the definition another provider of the chain
@@ -204,10 +240,39 @@ func TestChainDescriptors_AClosedConnectionsDefinitionsAreForgotten(t *testing.T
 	}, 5*time.Second, 10*time.Millisecond, "with no connection left that gave it, the chain has no definition")
 }
 
-// A failed lookup is not run again for reflectionSnapshotRetry: a node that offers no lookup is
-// asked once per window, not on every request (MAG-5134). After the window it is asked again.
+// A failed lookup holds the service off for the router's own lookups, a tracker poll's
+// (WithBackgroundLookup), for reflectionSnapshotRetry (MAG-5134): a node that is slow or fails its
+// lookups is asked once per window by the router's own work, not on every poll. After the window it
+// is asked again.
 func TestResolver_FailedLookupIsHeldOffThenRetried(t *testing.T) {
-	node, streams := startCountingHealthNode(t, false)
+	node, streams := startFailingReflectionNode(t, 0)
+	g := directConnOver(t, node)
+	now := time.Now()
+	g.resolver.now = func() time.Time { return now }
+
+	_, err := resolveInBackground(t, g)
+	require.ErrorIs(t, err, ErrNoMethodDescriptor)
+	looked := settledStreams(t, streams)
+	require.Positive(t, looked)
+
+	for i := 0; i < 3; i++ {
+		_, err = resolveInBackground(t, g)
+		require.ErrorIs(t, err, ErrNoMethodDescriptor)
+	}
+	require.Equal(t, looked, settledStreams(t, streams), "held off: no lookup within the window")
+
+	now = now.Add(reflectionSnapshotRetry)
+	_, err = resolveInBackground(t, g)
+	require.ErrorIs(t, err, ErrNoMethodDescriptor)
+	require.Greater(t, settledStreams(t, streams), looked, "looked up again once the window passed")
+}
+
+// A customer's request is not held off (MAG-5134): after a failed lookup the next request asks the
+// node again, as it always has, while the router's own lookup in the same window is answered
+// without asking it. Requests that ask at once share one lookup. Whether to hold customers' lookups
+// too is an owner's call (R&D rule 6, against MAG-5134's test 7).
+func TestResolver_ACustomersRequestAsksAgainAfterAFailedLookup(t *testing.T) {
+	node, streams := startFailingReflectionNode(t, 150*time.Millisecond)
 	g := directConnOver(t, node)
 	now := time.Now()
 	g.resolver.now = func() time.Time { return now }
@@ -217,21 +282,31 @@ func TestResolver_FailedLookupIsHeldOffThenRetried(t *testing.T) {
 	looked := settledStreams(t, streams)
 	require.Positive(t, looked)
 
-	for i := 0; i < 3; i++ {
-		_, err = resolve(t, g)
-		require.ErrorIs(t, err, ErrNoMethodDescriptor)
-	}
-	require.Equal(t, looked, settledStreams(t, streams), "held off: no lookup within the window")
+	_, err = resolveInBackground(t, g)
+	require.ErrorIs(t, err, ErrNoMethodDescriptor)
+	require.Equal(t, looked, settledStreams(t, streams), "the router's own lookup waits out the hold")
 
-	now = now.Add(reflectionSnapshotRetry)
 	_, err = resolve(t, g)
 	require.ErrorIs(t, err, ErrNoMethodDescriptor)
-	require.Greater(t, settledStreams(t, streams), looked, "looked up again once the window passed")
+	again := settledStreams(t, streams)
+	perLookup := again - looked
+	require.Positive(t, perLookup, "a customer's request asks the node again")
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = resolve(t, g)
+		}()
+	}
+	wg.Wait()
+	require.Equal(t, perLookup, settledStreams(t, streams)-again, "eight requests at once share one lookup")
 }
 
-// A node that limits reflection and names its wait is asked again only after that wait, when it is
-// longer than reflectionSnapshotRetry (MAG-5134). The wait is read from the reflection stream's
-// trailer, as a relay's is.
+// A node that limits reflection and names its wait is asked again by the router's own lookups only
+// after that wait, when it is longer than reflectionSnapshotRetry (MAG-5134). The wait is read from
+// the reflection stream's trailer, as a relay's is.
 func TestResolver_RateLimitedLookupIsHeldOffForTheWaitItNamed(t *testing.T) {
 	const named = 2 * time.Minute
 	lis := bufconn.Listen(1 << 20)
@@ -248,17 +323,17 @@ func TestResolver_RateLimitedLookupIsHeldOffForTheWaitItNamed(t *testing.T) {
 	now := time.Now()
 	g.resolver.now = func() time.Time { return now }
 
-	_, err := resolve(t, g)
+	_, err := resolveInBackground(t, g)
 	require.ErrorIs(t, err, ErrNoMethodDescriptor)
 	require.True(t, errors.Is(err, common.StatusCodeError429), "the refusal is typed as a rate limit")
 	looked := settledStreams(t, streams)
 
 	now = now.Add(reflectionSnapshotRetry)
-	_, _ = resolve(t, g)
+	_, _ = resolveInBackground(t, g)
 	require.Equal(t, looked, settledStreams(t, streams), "still within the wait the node named")
 
 	now = now.Add(named)
-	_, _ = resolve(t, g)
+	_, _ = resolveInBackground(t, g)
 	require.Greater(t, settledStreams(t, streams), looked, "asked again after the wait")
 }
 
@@ -383,4 +458,61 @@ func TestChainDescriptors_ConcurrentUse(t *testing.T) {
 	require.False(t, ok, "a nil store shares nothing")
 	none.AddService(g.resolver, service)
 	none.Forget(g.resolver)
+}
+
+// A chain's urls share definitions only with the urls that resolve them as they do (MAG-5134): one
+// store per descriptor config as it behaves, so a definition a reflecting node gave is never read for
+// a url that reads a protoset, nor the other way round. Configs that behave the same share a store:
+// reflection spelled out or by default, a path reflection leaves behind, hybrid with no path, and one
+// protoset written two ways. A store that gains a method signals the chain once; one that is given a
+// method it already defines does not.
+func TestChainDescriptorGroups_OneStorePerWayOfResolvingDefinitions(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	groups := NewChainDescriptorGroups()
+	reflectionStore := groups.For(common.GrpcConfig{})
+	for name, config := range map[string]common.GrpcConfig{
+		"reflection spelled out":       {DescriptorSource: common.GrpcDescriptorSourceReflection},
+		"a path reflection leaves":     {DescriptorSource: common.GrpcDescriptorSourceReflection, DescriptorSetPath: "/etc/old.protoset"},
+		"hybrid with no path":          {DescriptorSource: common.GrpcDescriptorSourceHybrid},
+		"a default reflection-timeout": {ReflectionTimeout: 2 * time.Second},
+	} {
+		require.Same(t, reflectionStore, groups.For(config), name)
+	}
+	fileStore := groups.For(common.GrpcConfig{DescriptorSource: common.GrpcDescriptorSourceFile, DescriptorSetPath: filepath.Join(dir, "x.protoset")})
+	require.NotSame(t, reflectionStore, fileStore)
+	require.Same(t, fileStore, groups.For(common.GrpcConfig{DescriptorSource: common.GrpcDescriptorSourceFile, DescriptorSetPath: "./x.protoset"}), "one protoset, written two ways")
+	require.NotSame(t, fileStore, groups.For(common.GrpcConfig{DescriptorSource: common.GrpcDescriptorSourceHybrid, DescriptorSetPath: "./x.protoset"}), "hybrid reads the node too")
+
+	healthFile, err := desc.WrapFile(healthpb.File_grpc_health_v1_health_proto)
+	require.NoError(t, err)
+	service := healthFile.FindService("grpc.health.v1.Health")
+	require.NotNil(t, service)
+	reflectionStore.AddService("a reflecting node", service)
+	_, inReflection := reflectionStore.Method("grpc.health.v1.Health", "Check")
+	_, inFile := fileStore.Method("grpc.health.v1.Health", "Check")
+	require.True(t, inReflection)
+	require.False(t, inFile, "a protoset url never reads what a reflecting node gave")
+
+	select {
+	case <-groups.Gained():
+	default:
+		t.Fatal("a store that gained a method signals the chain")
+	}
+	reflectionStore.AddService("another reflecting node", service)
+	select {
+	case <-groups.Gained():
+		t.Fatal("a method the store already defines is no gain")
+	default:
+	}
+	fileStore.AddService("a protoset node", service)
+	select {
+	case <-groups.Gained():
+	default:
+		t.Fatal("each store's gain signals")
+	}
+
+	var none *ChainDescriptorGroups
+	require.Nil(t, none.For(common.GrpcConfig{}), "no groups share nothing")
+	require.Nil(t, none.Gained())
 }

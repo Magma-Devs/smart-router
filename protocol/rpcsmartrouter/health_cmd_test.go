@@ -271,12 +271,12 @@ direct-rpc:
 `)
 	require.Contains(t, logged, "the router will refuse this gRPC node url for its grpc-config")
 	require.Contains(t, logged, "descriptor-set-path is required")
-	require.NotContains(t, logged, "REFUSE TO START", "the router starts on the other url")
 }
 
-// When boot would refuse to start, because no listener is left once the refused urls are out, the
-// health command says so, as it says for a duplicate provider name.
-func TestCollectHealthProviders_SaysTheRouterRefusesToStartWhenBootWould(t *testing.T) {
+// A chain every static gRPC url of which has an invalid grpc-config keeps them, as boot keeps them:
+// the router starts as it always did, and health says the url's method lookups fail rather than that
+// it is refused (MAG-5134).
+func TestCollectHealthProviders_AChainWhoseEveryStaticURLIsInvalidStarts(t *testing.T) {
 	logged := healthConfigWarnings(t, `endpoints:
   - chain-id: "COSMOSHUB"
     api-interface: "grpc"
@@ -290,8 +290,9 @@ direct-rpc:
         grpc-config:
           descriptor-source: "file"
 `)
-	require.Contains(t, logged, "REFUSE TO START")
-	require.Contains(t, logged, "the router will not start this listener")
+	require.Contains(t, logged, "the router runs this gRPC node url other than its grpc-config reads")
+	require.Contains(t, logged, "its method lookups fail")
+	require.NotContains(t, logged, "will refuse")
 }
 
 // Hybrid with no descriptor-set-path runs as reflection alone, as boot runs it: health warns of it and
@@ -310,9 +311,9 @@ direct-rpc:
         grpc-config:
           descriptor-source: "hybrid"
 `)
-	require.Contains(t, logged, "the router runs this gRPC node url as reflection alone")
+	require.Contains(t, logged, "the router runs this gRPC node url other than its grpc-config reads")
+	require.Contains(t, logged, "runs as reflection alone")
 	require.NotContains(t, logged, "refuse")
-	require.NotContains(t, logged, "REFUSE TO START")
 }
 
 // --- the per-url probe, against local upstreams ---------------------------------

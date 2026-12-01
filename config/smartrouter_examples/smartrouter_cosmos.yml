@@ -34,14 +34,15 @@
 # It is a static snapshot: rebuild it when a node upgrade adds rpcs or fields the
 # spec starts using, or those methods fail with "symbol not found" in file mode.
 #
-# All of a chain's gRPC node-urls must agree on descriptor-source and
-# descriptor-set-path. Block parsing resolves through one registry per chain, not
-# one per node-url. At boot the chain's setting is the one most of its gRPC
-# node-urls declare, whatever their order, and a node-url that declares another
-# is refused and logged; the chain is served from the rest. When two settings are
-# declared equally often, none is the chain's, and all of its gRPC node-urls are
-# refused. "hybrid" with no descriptor-set-path runs as "reflection", with a
-# warning; "file" with no descriptor-set-path is refused.
+# A chain's gRPC node-urls may resolve method definitions differently: one can
+# read a protoset while another asks its node. A node-url shares the definitions
+# it learns only with the node-urls that resolve them the same way. A node-url
+# whose grpc-config is invalid ("file" with no descriptor-set-path, an unknown
+# descriptor-source, a reflection-timeout outside 100ms..30s) is refused at boot
+# and logged, and the chain is served from the rest; when every static gRPC
+# node-url of the chain is invalid, they run as before, with a warning, and their
+# method lookups fail. "hybrid" with no descriptor-set-path runs as "reflection",
+# with a warning.
 #
 # Run it:
 #   smartrouter config/smartrouter_examples/smartrouter_cosmos.yml --use-static-spec specs/

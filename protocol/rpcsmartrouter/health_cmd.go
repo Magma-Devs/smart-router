@@ -302,9 +302,9 @@ func collectHealthProviders(args []string, includeBackup bool, inlineAuth common
 }
 
 // reportGRPCConfigVerdict warns of what the router's boot does with the config's gRPC grpc-configs
-// (decideGRPCConfigs): a refusal to start, a listener it does not start, a url it refuses, a url it
-// runs as reflection alone. lists are the provider lists read, the static one first, and the backup
-// one when includeBackup; the backup list is read here when it was not, since boot reads it.
+// (decideGRPCConfigs): a url it refuses, a url it runs other than its grpc-config reads. lists are
+// the provider lists read, the static one first, and the backup one when includeBackup; the backup
+// list is read here when it was not, since boot reads it.
 func reportGRPCConfigVerdict(lists [][]*routersession.RPCStaticProviderEndpoint, includeBackup bool) {
 	var static, backup []*routersession.RPCStaticProviderEndpoint
 	if len(lists) > 0 {
@@ -316,19 +316,7 @@ func reportGRPCConfigVerdict(lists [][]*routersession.RPCStaticProviderEndpoint,
 	case !includeBackup && viper.IsSet(commonlib.BackupDirectRPCConfigName):
 		backup, _ = ParseStaticProviderEndpoints(viper.GetViper(), commonlib.BackupDirectRPCConfigName)
 	}
-	var listeners []*routersession.RPCEndpoint
-	if viper.IsSet(commonlib.EndpointsConfigName) {
-		listeners, _ = ParseEndpoints(viper.GetViper())
-	}
-	verdict := decideGRPCConfigs(listeners, static, backup)
-	if verdict.err != nil {
-		utils.FormatWarning("the router will REFUSE TO START on this config — probing it anyway", verdict.err)
-	}
-	for _, listener := range verdict.droppedListeners {
-		utils.FormatWarning("the router will not start this listener: every static gRPC node url of its chain is refused for its grpc-config", nil,
-			utils.LogAttr("chainID", listener.ChainID),
-			utils.LogAttr("apiInterface", listener.ApiInterface))
-	}
+	verdict := decideGRPCConfigs(static, backup)
 	for _, refusal := range verdict.refusals {
 		utils.FormatWarning("the router will refuse this gRPC node url for its grpc-config — probing it anyway", nil,
 			utils.LogAttr("chainID", refusal.ChainID),
@@ -337,7 +325,7 @@ func reportGRPCConfigVerdict(lists [][]*routersession.RPCStaticProviderEndpoint,
 			utils.LogAttr("reason", refusal.Reason))
 	}
 	for _, warning := range verdict.warnings {
-		utils.FormatWarning("the router runs this gRPC node url as reflection alone", nil,
+		utils.FormatWarning("the router runs this gRPC node url other than its grpc-config reads", nil,
 			utils.LogAttr("chainID", warning.ChainID),
 			utils.LogAttr("provider", warning.Provider),
 			utils.LogAttr("url", warning.URL),

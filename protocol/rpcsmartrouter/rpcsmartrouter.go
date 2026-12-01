@@ -2703,8 +2703,8 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 		return err
 	}
 	chainID := rpcEndpoint.ChainID
-	// The chain's gRPC method definitions, from any of its providers (MAG-5134): nil on other
-	// interfaces.
+	// The chain's gRPC method definitions, from any of its providers, one store per way its urls
+	// resolve them (MAG-5134): nil on other interfaces.
 	chainDescriptors := chainlib.GrpcChainDescriptors(chainParser)
 
 	// Load spec from static file or query from blockchain
@@ -2988,11 +2988,12 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 				// runs the check moves the admission, and the rebuilt endpoint is not held.
 				held := admission.HoldsURL(url)
 				// A gRPC connection reads the method definitions the chain's other providers
-				// gave when its own node gives none (MAG-5134). Only an admitted url's connection
-				// adds its node's definitions for the others: a held url's node is not settled on.
-				// Set before the prewarm below runs its first lookup.
+				// gave when its own node gives none (MAG-5134), from the urls that resolve
+				// definitions as this one does. Only an admitted url's connection adds its node's
+				// definitions for the others: a held url's node is not settled on. Set before the
+				// prewarm below runs its first lookup.
 				if grpcConn, ok := directConn.(*routersession.GRPCDirectRPCConnection); ok {
-					grpcConn.SetChainDescriptors(chainDescriptors, !held)
+					grpcConn.SetChainDescriptors(chainDescriptors.For(url.GrpcConfig), !held)
 				}
 
 				// rippled's WebSocket API ignores a nested "params"; it reads a request's
@@ -3653,13 +3654,10 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 				return utils.FormatError("invalid direct-rpc endpoints definition", err)
 			}
 			// A gRPC node url whose grpc-config the router cannot run as written is refused on its
-			// own, and the rest of the config boots (MAG-5134). See refuseGRPCConfigs. The names as
+			// own, and the rest of the config boots (MAG-5134). See bootDirectRPCLists. The names as
 			// configured are kept, so a pinned provider that lost every url is unavailable, not unknown.
-			providerNames := configuredProviderNames(directRPCEndpoints, backupDirectRPCEndpoints)
-			rpcEndpoints, directRPCEndpoints, backupDirectRPCEndpoints, err = refuseGRPCConfigs(rpcEndpoints, directRPCEndpoints, backupDirectRPCEndpoints)
-			if err != nil {
-				return err
-			}
+			var providerNames []string
+			directRPCEndpoints, backupDirectRPCEndpoints, providerNames = bootDirectRPCLists(directRPCEndpoints, backupDirectRPCEndpoints)
 
 			if len(directRPCEndpoints) == 0 {
 				return utils.FormatError(

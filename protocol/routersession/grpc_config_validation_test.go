@@ -1,7 +1,6 @@
 package routersession
 
 import (
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -19,100 +18,95 @@ func grpcProvider(chainID, name string, configs ...common.GrpcConfig) *RPCStatic
 	return provider
 }
 
-// The router refuses a gRPC node url whose grpc-config it cannot run as written (MAG-5134): one
-// invalid on its own, or one whose descriptor resolution is not the chain's, the one most of its
-// valid gRPC urls declare, across providers and tiers. Only that url is refused.
+// urlsOf lists the urls of verdicts, in their order.
+func urlsOf(verdicts []GRPCConfigRefusal) []string {
+	urls := []string{}
+	for _, verdict := range verdicts {
+		urls = append(urls, verdict.URL)
+	}
+	return urls
+}
+
+// The router refuses a gRPC node url whose grpc-config is invalid on its own (MAG-5134), and only
+// that url, when its chain keeps a valid static gRPC url to serve from.
 func TestGRPCConfigRefusals(t *testing.T) {
 	reflection := common.GrpcConfig{}
 	file := common.GrpcConfig{DescriptorSource: common.GrpcDescriptorSourceFile, DescriptorSetPath: "/etc/cosmos.pb"}
-	urlsOf := func(refusals []GRPCConfigRefusal) []string {
-		urls := []string{}
-		for _, refusal := range refusals {
-			urls = append(urls, refusal.URL)
-		}
-		return urls
-	}
 
-	require.Empty(t, GRPCConfigRefusals(
-		[]*RPCStaticProviderEndpoint{grpcProvider("COSMOSHUB", "p1", reflection, common.GrpcConfig{DescriptorSource: common.GrpcDescriptorSourceReflection})},
-		[]*RPCStaticProviderEndpoint{grpcProvider("COSMOSHUB", "backup", reflection)},
-	), "reflection, spelled out or by default, is one source")
-	require.Empty(t, GRPCConfigRefusals(
-		[]*RPCStaticProviderEndpoint{grpcProvider("COSMOSHUB", "p1", file), grpcProvider("SUI", "p2", reflection)},
-	), "different chains may use different sources")
 	require.Empty(t, GRPCConfigRefusals([]*RPCStaticProviderEndpoint{{
 		ChainID: "ETH1", ApiInterface: spectypes.APIInterfaceJsonRPC, Name: "evm",
 		NodeUrls: []common.NodeUrl{{Url: "https://eth.example", GrpcConfig: common.GrpcConfig{DescriptorSource: "bogus"}}},
-	}}), "only gRPC node urls are checked")
+	}}, nil), "only gRPC node urls are checked")
 
-	refusals := GRPCConfigRefusals(
-		[]*RPCStaticProviderEndpoint{grpcProvider("COSMOSHUB", "p1", reflection)},
-		[]*RPCStaticProviderEndpoint{grpcProvider("COSMOSHUB", "backup", file)},
-	)
-	require.Equal(t, []string{"grpcs://p1-a.example:443", "grpcs://backup-a.example:443"}, urlsOf(refusals),
-		"two configs declared equally often: neither is the chain's, and both urls are refused")
-	require.Contains(t, refusals[0].Reason, "declare file (/etc/cosmos.pb) (1), reflection (1) equally often")
-
-	refusals = GRPCConfigRefusals([]*RPCStaticProviderEndpoint{grpcProvider("COSMOSHUB", "p1",
+	refusals := GRPCConfigRefusals([]*RPCStaticProviderEndpoint{grpcProvider("COSMOSHUB", "p1",
 		common.GrpcConfig{DescriptorSource: common.GrpcDescriptorSourceFile},
 		common.GrpcConfig{DescriptorSource: "reflect"},
 		common.GrpcConfig{ReflectionTimeout: time.Minute},
 		reflection,
-	)})
-	require.Equal(t, []string{"grpcs://p1-a.example:443", "grpcs://p1-b.example:443", "grpcs://p1-c.example:443"}, urlsOf(refusals),
-		"each invalid url is refused on its own; the valid one is not")
+	)}, []*RPCStaticProviderEndpoint{grpcProvider("COSMOSHUB", "backup", common.GrpcConfig{DescriptorSource: "reflect"}, file)})
+	require.Equal(t, []string{"grpcs://p1-a.example:443", "grpcs://p1-b.example:443", "grpcs://p1-c.example:443", "grpcs://backup-a.example:443"}, urlsOf(refusals),
+		"each invalid url is refused on its own, a backup's too; the valid ones are not")
 	require.Contains(t, refusals[0].Reason, "descriptor-set-path is required when descriptor-source is file")
 	require.Contains(t, refusals[1].Reason, "invalid gRPC descriptor source")
 	require.Contains(t, refusals[2].Reason, "reflection-timeout too long")
 }
 
-// The chain's config is the one most of its urls declare, so which urls are refused does not depend
-// on the order the config lists its providers in (MAG-5134).
-func TestGRPCConfigRefusals_TheMostDeclaredConfigWinsInEitherOrder(t *testing.T) {
+// A chain's gRPC urls may resolve method definitions differently (MAG-5134): a url shares
+// definitions only with the urls that resolve them as it does (ChainDescriptorGroups), so none is
+// refused for differing from the others, whatever the tier, the count or the order. These are the
+// configs the router used to refuse, each of which started before.
+func TestGRPCConfigRefusals_UrlsThatResolveDefinitionsDifferentlyAreAllKept(t *testing.T) {
 	reflection := common.GrpcConfig{}
 	file := common.GrpcConfig{DescriptorSource: common.GrpcDescriptorSourceFile, DescriptorSetPath: "/etc/cosmos.pb"}
-	fileFirst := []*RPCStaticProviderEndpoint{grpcProvider("COSMOSHUB", "odd", file), grpcProvider("COSMOSHUB", "a", reflection, reflection)}
-	reflectionFirst := []*RPCStaticProviderEndpoint{grpcProvider("COSMOSHUB", "a", reflection, reflection), grpcProvider("COSMOSHUB", "odd", file)}
-	for name, list := range map[string][]*RPCStaticProviderEndpoint{"the odd url first": fileFirst, "the odd url last": reflectionFirst} {
+	hybrid := common.GrpcConfig{DescriptorSource: common.GrpcDescriptorSourceHybrid, DescriptorSetPath: "/etc/cosmos.pb"}
+	for name, config := range map[string]struct{ static, backup []*RPCStaticProviderEndpoint }{
+		"a reflection primary, two file backups": {
+			static: []*RPCStaticProviderEndpoint{grpcProvider("COSMOSHUB", "primary", reflection)},
+			backup: []*RPCStaticProviderEndpoint{grpcProvider("COSMOSHUB", "backup", file, file)},
+		},
+		"a hybrid primary, a default backup": {
+			static: []*RPCStaticProviderEndpoint{grpcProvider("COSMOSHUB", "primary", hybrid)},
+			backup: []*RPCStaticProviderEndpoint{grpcProvider("COSMOSHUB", "backup", reflection)},
+		},
+		"two primaries, reflection and hybrid": {
+			static: []*RPCStaticProviderEndpoint{grpcProvider("COSMOSHUB", "p1", reflection), grpcProvider("COSMOSHUB", "p2", hybrid)},
+		},
+		"the same, listed the other way round": {
+			static: []*RPCStaticProviderEndpoint{grpcProvider("COSMOSHUB", "p2", hybrid), grpcProvider("COSMOSHUB", "p1", reflection)},
+		},
+	} {
 		t.Run(name, func(t *testing.T) {
-			refusals := GRPCConfigRefusals(list)
-			require.Len(t, refusals, 1)
-			require.Equal(t, "grpcs://odd-a.example:443", refusals[0].URL, "the url the fewest declare is refused, wherever it sits")
-			require.Contains(t, refusals[0].Reason, "differs from the chain's, reflection, which most of its gRPC node urls declare")
+			require.Empty(t, GRPCConfigRefusals(config.static, config.backup))
+			require.Empty(t, GRPCConfigWarnings(config.static, config.backup))
 		})
 	}
 }
 
+// A chain every static gRPC url of which is invalid keeps them (MAG-5134): refusing them would
+// leave its listener nothing to start with, where the router always started it. Each is warned of,
+// runs as before, and its method lookups fail. A backup's invalid url is still refused.
+func TestGRPCConfigRefusals_AChainWhoseEveryStaticURLIsInvalidKeepsThem(t *testing.T) {
+	invalid := common.GrpcConfig{ReflectionTimeout: time.Minute}
+	static := []*RPCStaticProviderEndpoint{grpcProvider("SUI", "p1", invalid), grpcProvider("SUI", "p2", invalid), grpcProvider("COSMOSHUB", "p3", invalid, common.GrpcConfig{})}
+	backup := []*RPCStaticProviderEndpoint{grpcProvider("SUI", "backup", invalid, common.GrpcConfig{})}
+
+	require.Equal(t, []string{"grpcs://p3-a.example:443", "grpcs://backup-a.example:443"}, urlsOf(GRPCConfigRefusals(static, backup)),
+		"refused where the chain keeps a valid static url, and on a backup")
+	warnings := GRPCConfigWarnings(static, backup)
+	require.Equal(t, []string{"grpcs://p1-a.example:443", "grpcs://p2-a.example:443"}, urlsOf(warnings), "SUI keeps both")
+	require.Contains(t, warnings[0].Reason, "runs as before and its method lookups fail: reflection-timeout too long")
+}
+
 // Hybrid with no descriptor-set-path runs as reflection alone, as the router always ran it (MAG-5134):
-// it is warned of, not refused, and agrees with the chain's reflection urls.
+// it is warned of, not refused.
 func TestGRPCConfigWarnings_HybridWithoutAPathRunsAsReflection(t *testing.T) {
 	hybridWithoutPath := common.GrpcConfig{DescriptorSource: common.GrpcDescriptorSourceHybrid}
 	list := []*RPCStaticProviderEndpoint{grpcProvider("SUI", "p1", hybridWithoutPath), grpcProvider("SUI", "p2", common.GrpcConfig{})}
-	require.Empty(t, GRPCConfigRefusals(list), "not refused, and no disagreement with reflection")
-	warnings := GRPCConfigWarnings(list)
+	require.Empty(t, GRPCConfigRefusals(list, nil), "not refused")
+	warnings := GRPCConfigWarnings(list, nil)
 	require.Len(t, warnings, 1)
 	require.Equal(t, "grpcs://p1-a.example:443", warnings[0].URL)
 	require.Contains(t, warnings[0].Reason, "runs as reflection alone")
-}
-
-// Two configs that behave the same are one config, so neither is refused (MAG-5134): a reflection url
-// that leaves a descriptor-set-path behind, which reflection never reads, beside one with the defaults;
-// and one protoset written as a relative and as an absolute path.
-func TestGRPCConfigRefusals_ConfigsThatBehaveTheSameAgree(t *testing.T) {
-	leftoverPath := common.GrpcConfig{DescriptorSource: common.GrpcDescriptorSourceReflection, DescriptorSetPath: "/etc/old.protoset"}
-	require.Empty(t, GRPCConfigRefusals([]*RPCStaticProviderEndpoint{
-		grpcProvider("SUI", "p1", common.GrpcConfig{}),
-		grpcProvider("SUI", "p2", leftoverPath),
-	}), "reflection reads no descriptor set")
-
-	dir := t.TempDir()
-	t.Chdir(dir)
-	absolute := common.GrpcConfig{DescriptorSource: common.GrpcDescriptorSourceFile, DescriptorSetPath: filepath.Join(dir, "x.protoset")}
-	relative := common.GrpcConfig{DescriptorSource: common.GrpcDescriptorSourceFile, DescriptorSetPath: "./x.protoset"}
-	require.Empty(t, GRPCConfigRefusals([]*RPCStaticProviderEndpoint{
-		grpcProvider("COSMOSHUB", "p1", absolute),
-		grpcProvider("COSMOSHUB", "p2", relative),
-	}), "one protoset, written two ways")
 }
 
 // The refused urls leave their providers; a provider left with none leaves the list.
@@ -124,7 +118,7 @@ func TestWithoutGRPCConfigRefusals(t *testing.T) {
 	clean := grpcProvider("COSMOSHUB", "clean", reflection)
 	list := []*RPCStaticProviderEndpoint{mixed, onlyInvalid, clean}
 
-	kept := WithoutGRPCConfigRefusals(list, GRPCConfigRefusals(list))
+	kept := WithoutGRPCConfigRefusals(list, GRPCConfigRefusals(list, nil))
 
 	require.Len(t, kept, 2)
 	require.Equal(t, "mixed", kept[0].Name)

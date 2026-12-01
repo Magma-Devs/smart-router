@@ -1383,7 +1383,10 @@ func grpcMethodIsServerStreaming(
 	if methodDesc := cachedGRPCMethodDescriptor(conn, methodPath); methodDesc != nil {
 		return methodDesc.IsServerStreaming()
 	}
-	go func() { _, _ = resolver.ResolveMethodDescriptor(context.Background(), methodPath) }()
+	// The router's own lookup: no request waits on it, so it waits out a failed lookup's hold.
+	go func() {
+		_, _ = resolver.ResolveMethodDescriptor(routersession.WithBackgroundLookup(context.Background()), methodPath)
+	}()
 	return false
 }
 

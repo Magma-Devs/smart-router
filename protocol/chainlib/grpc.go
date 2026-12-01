@@ -55,15 +55,15 @@ type GrpcChainParser struct {
 	// winning. See setupForProvider.
 	descriptorConfig *common.GrpcDescriptorConfig
 
-	// descriptors is the chain's method definitions from any of its providers
-	// (MAG-5134), shared by every gRPC connection and stream pool of the chain and by
-	// verification. A clone for validation keeps the same store.
-	descriptors *routersession.ChainDescriptors
+	// descriptors is the chain's method definitions from any of its providers, one store per
+	// way its urls resolve them (MAG-5134), shared by the gRPC connections and stream pools of
+	// the chain and by verification. A clone for validation keeps the same stores.
+	descriptors *routersession.ChainDescriptorGroups
 }
 
-// GrpcChainDescriptors returns the chain's shared method definitions when parser is a gRPC
-// chain's parser, and nil otherwise.
-func GrpcChainDescriptors(parser ChainParser) *routersession.ChainDescriptors {
+// GrpcChainDescriptors returns the chain's shared method definition stores when parser is a gRPC
+// chain's parser, and nil otherwise. A url reads and adds to the store For its grpc-config.
+func GrpcChainDescriptors(parser ChainParser) *routersession.ChainDescriptorGroups {
 	if grpcParser, ok := parser.(*GrpcChainParser); ok && grpcParser != nil {
 		return grpcParser.descriptors
 	}
@@ -72,7 +72,7 @@ func GrpcChainDescriptors(parser ChainParser) *routersession.ChainDescriptors {
 
 // NewGrpcChainParser creates a new instance of GrpcChainParser
 func NewGrpcChainParser() (chainParser *GrpcChainParser, err error) {
-	parser := &GrpcChainParser{descriptors: routersession.NewChainDescriptors()}
+	parser := &GrpcChainParser{descriptors: routersession.NewChainDescriptorGroups()}
 	parser.skipWebsocketVerification = SkipWebsocketVerificationDefault
 	return parser, nil
 }
@@ -182,9 +182,9 @@ func (apip *GrpcChainParser) setupForProvider(reflectionConnection *grpc.ClientC
 	// order, so node-urls that disagree would parse blocks against a different
 	// descriptor set on each run: refuse that rather than pick one at random
 	// (MAG-2350). Verification builds each connection's proxy on a clone of its own.
-	// Compared as each behaves (EffectiveDescriptorConfig), as the router's refusal of a url compares
-	// them (routersession.GRPCConfigRefusals): a path reflection does not read, or one file written
-	// two ways, is no conflict.
+	// Compared as each behaves (EffectiveDescriptorConfig), as the chain's definition stores are
+	// grouped (routersession.ChainDescriptorGroups): a path reflection does not read, or one file
+	// written two ways, is no conflict.
 	wanted := grpcConfig.EffectiveDescriptorConfig()
 	if apip.descriptorConfig != nil && *apip.descriptorConfig != wanted {
 		return utils.FormatError("conflicting gRPC descriptor-source across a chain's node-urls", nil,
@@ -908,9 +908,10 @@ type GrpcChainProxy struct {
 	BaseChainProxy
 	conn             chainproxy.GRPCConnectorInterface
 	descriptorsCache *common.SafeSyncMap[string, *desc.MethodDescriptor]
-	// chainDescriptors is the chain's shared store (GrpcChainDescriptors): a method this
-	// node gives no definition of is read with one another provider gave (MAG-5134). Nothing
-	// is added to it here: only an admitted url's connection adds its node's definitions.
+	// chainDescriptors is the chain's shared store for this url's grpc-config
+	// (GrpcChainDescriptors): a method this node gives no definition of is read with one another
+	// provider whose url resolves definitions the same way gave (MAG-5134). Nothing is added to it
+	// here: only an admitted url's connection adds its node's definitions.
 	chainDescriptors *routersession.ChainDescriptors
 }
 
@@ -938,7 +939,7 @@ func newGrpcChainProxy(ctx context.Context, averageBlockTime time.Duration, pars
 		// here no matter what the config says (MAG-2350).
 		BaseChainProxy:   BaseChainProxy{averageBlockTime: averageBlockTime, ErrorHandler: newNodeErrorHandler(common.TransportGRPC, rpcProviderEndpoint.ChainID), ChainID: rpcProviderEndpoint.ChainID, NodeUrl: rpcProviderEndpoint.NodeUrls[0], HashedNodeUrl: chainproxy.HashURL(rpcProviderEndpoint.NodeUrls[0].Url)},
 		descriptorsCache: &common.SafeSyncMap[string, *desc.MethodDescriptor]{},
-		chainDescriptors: GrpcChainDescriptors(parser),
+		chainDescriptors: GrpcChainDescriptors(parser).For(rpcProviderEndpoint.NodeUrls[0].GrpcConfig),
 	}
 	cp.conn = conn
 	if cp.conn == nil {

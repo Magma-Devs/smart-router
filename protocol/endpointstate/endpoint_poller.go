@@ -528,6 +528,9 @@ func (ecf *EndpointPoller) sendRawRequest(ctx context.Context, requestData []byt
 	// this header already; the poll path must too.
 	if ecf.apiInterface == spectypes.APIInterfaceGrpc {
 		headers[routersession.GRPCMethodHeader] = apiName
+		// A poll is the router's own request: its method lookup waits out the hold a failed
+		// lookup left on the node, where a customer's request asks again (MAG-5134).
+		ctx = routersession.WithBackgroundLookup(ctx)
 	}
 	response, err := ecf.directConnection.SendRequest(ctx, requestData, headers)
 	if err != nil {

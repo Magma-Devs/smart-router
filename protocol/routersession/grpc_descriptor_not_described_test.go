@@ -105,16 +105,9 @@ func TestDescriptorResolver_ALookupThatTimedOutIsNotRemembered(t *testing.T) {
 	g := newGRPCConnOverServer(t, s)
 	g.nodeUrl.GrpcConfig.ReflectionTimeout = 100 * time.Millisecond
 
-	// A timeout is not the node's answer about the service, so it is never remembered as one. It is a
-	// failed lookup, held off for reflectionSnapshotRetry (MAG-5134): the next request is answered
-	// without asking the node, still as a failed lookup, not as "not described".
 	requireLookupFailed(t, g, undescribedService, "Get")
 	requireLookupFailed(t, g, undescribedService, "Get")
-	require.Equal(t, int32(1), s.reflectionStream.Load(), "a timed-out lookup is held off, not asked again at once")
-	g.resolver.memoryMu.Lock()
-	remembered := len(g.resolver.undescribed)
-	g.resolver.memoryMu.Unlock()
-	require.Zero(t, remembered, "a timeout is never remembered as the node not describing the service")
+	require.Equal(t, int32(2), s.reflectionStream.Load(), "each request after a timed-out lookup asks again")
 }
 
 // Nothing is remembered for longer than one reflection-timeout: a service the node starts serving

@@ -470,7 +470,7 @@ func TestBoot_ANodeWhoseReflectionLacksTheChainsServiceIsRefused(t *testing.T) {
 	require.True(t, isGRPC)
 	require.Eventually(t, func() bool { return connection.GetCachedMethodDescriptor(reflectedReadMethod) != nil },
 		5*time.Second, 20*time.Millisecond, "the held url's warm-up read its node's services")
-	_, shared := chainlib.GrpcChainDescriptors(server.chainParser).Method("routertest.reflected.v1.Query", "Get")
+	_, shared := chainlib.GrpcChainDescriptors(server.chainParser).For(held.GrpcConfig).Method("routertest.reflected.v1.Query", "Get")
 	require.False(t, shared, "a held url adds nothing to the chain's store")
 
 	require.NoError(t, callHeldCheckMethod(t, server))

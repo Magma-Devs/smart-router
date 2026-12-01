@@ -106,6 +106,20 @@ func TestSendRawRequest_NotCountedWhenTheRouterCouldNotBuildIt(t *testing.T) {
 	require.Equal(t, 1, counted, "a poll that failed on the wire still counts")
 }
 
+// A gRPC poll is the router's own request (MAG-5134): its method lookup waits out the hold a
+// failed lookup of the service left on the node, where a customer's request asks the node again.
+func TestSendRawRequest_AGRPCPollsLookupIsTheRoutersOwn(t *testing.T) {
+	conn := &recordingConnection{url: "node.example:9090", respBody: []byte("{}")}
+	poller := NewEndpointPoller(
+		&routersession.Endpoint{NetworkAddress: "node.example:9090", Enabled: true},
+		conn, nil, "GRPCTEST", spectypes.APIInterfaceGrpc,
+	)
+	_, err := poller.sendRawRequest(context.Background(), []byte("{}"), "", "routertest.v1.BlockService/GetLatestBlock", metrics.TrackerRequestKindLatestBlock)
+	require.NoError(t, err)
+	require.Len(t, conn.sendCalls, 1)
+	require.True(t, conn.sendCalls[0].background)
+}
+
 // TestSendRawRequest_NoHookIsSafe: the hook is only set when a consumer is wired.
 func TestSendRawRequest_NoHookIsSafe(t *testing.T) {
 	poller := &EndpointPoller{endpointURL: "http://node.example"}
