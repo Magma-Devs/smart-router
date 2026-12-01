@@ -103,3 +103,25 @@ func TestValidateAndChainAgreeOnASpec(t *testing.T) {
 	require.Equal(t, ReasonDependencyInvalid, Chain(specs, "ORPHAN").Reason, "an import the router did not load leaves the interfaces unknown")
 	require.Equal(t, ReasonRuleViolation, Chain(specs, "ROOT").Reason)
 }
+
+// A chain whose own section fails and that imports one that fails too gets its own section's reason,
+// with its own findings: the description's "own section over imports", which no chain above has.
+func TestChainPutsItsOwnSectionBeforeItsImports(t *testing.T) {
+	failing := `{"schema_version": 1, "rows": [{"id": "x.a", "interface": "jsonrpc", "code": 1, "error": "CHAIN_SOLANA_A", "class": "C6", "source": "s"}]}`
+	specs := catalog(t,
+		chainSpec("ROOT", "", failing),
+		chainSpec("BOTH", `"ROOT"`, failing),
+		chainSpec("ODDBOTH", `"ROOT"`, `{"schema_version": 1, "colour": "red"}`),
+	)
+	result := Chain(specs, "BOTH")
+	require.Equal(t, ReasonRuleViolation, result.Reason)
+	require.Equal(t, "BOTH", result.Findings[0].Spec, "the chain's own findings, not its import's")
+	require.Equal(t, ReasonSchemaUnknown, Chain(specs, "ODDBOTH").Reason)
+}
+
+// The boot writes these reasons at 0 for every endpoint (PRD §5.6), and the alert and dashboards read
+// them by name: a reason left out of the list is never written, and the boot test, which ranges over
+// the list, would not notice.
+func TestReasonsAreTheBootReasons(t *testing.T) {
+	require.Equal(t, []string{"schema_unknown", "rule_violation", "dependency_invalid", "interface_not_bundled"}, Reasons)
+}
