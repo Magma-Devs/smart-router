@@ -20,7 +20,7 @@ func TestSetErrorResponse_AnAttemptNeverSentIsFiledByItsVerdict(t *testing.T) {
 	failed := func(err error) *RelayResponse {
 		return &RelayResponse{Err: err, RelayResult: common.RelayResult{ProviderInfo: common.ProviderInfo{ProviderAddress: "grpc-node-0"}}}
 	}
-	rm := newResultsManager(1, "GRPCTEST", false)
+	rm := newResultsManager(1, "GRPCTEST", common.ErrorSourceClient, false)
 	rm.setErrorResponse(failed(fmt.Errorf("failed to get method descriptor: %w: lookup: %w", routersession.ErrNoMethodDescriptor, context.DeadlineExceeded)), nil)
 	rm.setErrorResponse(failed(common.NewRouterErrorWrapping(common.RouterErrorUserInvalidParams, fmt.Errorf("convert: %w", routersession.ErrGRPCRequestNotValidJSON))), nil)
 	rm.setErrorResponse(failed(fmt.Errorf("convert: %w", routersession.ErrTypeLookupFailed)), nil)

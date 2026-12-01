@@ -63,10 +63,14 @@ func TestGRPCListener_ARequestTheRouterCouldNotBuildCountsAgainstNoProvider(t *t
 	withMetrics := func(server *RPCSmartRouterServer) { server.smartRouterEndpointMetrics = mm }
 	var codesMu sync.Mutex
 	codesCounted := map[string]int{}
-	common.SetErrorMetricsCallback(func(_ uint32, name, _ string, _ bool, _ string) {
+	common.SetErrorMetricsCallback(func(_ uint32, name, _ string, _ bool, _, apiInterface string, source common.ErrorSource) {
 		codesMu.Lock()
 		defer codesMu.Unlock()
 		codesCounted[name]++
+		// A client's request, counted under its interface (MAG-5598).
+		if source == common.ErrorSourceClient {
+			codesCounted["client/"+apiInterface]++
+		}
 	})
 	t.Cleanup(func() { common.SetErrorMetricsCallback(nil) })
 	captured := &lockedLog{}
@@ -134,6 +138,7 @@ func TestGRPCListener_ARequestTheRouterCouldNotBuildCountsAgainstNoProvider(t *t
 	// UNKNOWN_ERROR, and no error line names a provider the router asked nothing (MAG-5134).
 	codesMu.Lock()
 	require.Zero(t, codesCounted[common.RouterErrorUnknown.Name], "counted %v", codesCounted)
+	require.Positive(t, codesCounted["client/grpc"], "the attempts are counted as a client's, on grpc: %v", codesCounted)
 	codesMu.Unlock()
 	for _, line := range captured.snapshot() {
 		require.False(t, strings.Contains(line, `"level":"error"`) && strings.Contains(line, "grpc-node-"), "an error line names a provider: %s", line)
