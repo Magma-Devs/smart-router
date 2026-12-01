@@ -216,6 +216,13 @@ func (p *UpstreamWSPool) ReserveConnectionForSubscription(ctx context.Context) (
 	return p.take(ctx, true)
 }
 
+// ReserveReplacementConnection is ReserveConnectionForSubscription for a subscription that holds
+// a slot on this pool already and releases it once it has the new one, as a restore does. On an
+// exclusive pool the new connection takes the held slot's place, so a full pool still serves it.
+func (p *UpstreamWSPool) ReserveReplacementConnection(ctx context.Context) (*UpstreamWSConnection, error) {
+	return p.takeReplacement(ctx)
+}
+
 // NotifySubscriptionRemoved should be called when a subscription is removed from a connection.
 // This allows the pool to potentially scale down if connections are underutilized.
 func (p *UpstreamWSPool) NotifySubscriptionRemoved(conn *UpstreamWSConnection) {

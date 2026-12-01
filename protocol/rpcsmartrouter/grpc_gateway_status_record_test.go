@@ -43,7 +43,7 @@ func TestGRPCGatewayStatusIsRecordedAsTheSenderReadsIt(t *testing.T) {
 			record := recordGRPCNodeError(t, result)
 			require.Same(t, tc.want, record.RouterError, "the record reads the gateway's status, as the sender does")
 			require.Equal(t, result.IsNodeAtFault, record.RouterError.EndpointAtFault(), "the record and the endpoint's health agree")
-			require.Equal(t, relayEndCode(tc.want), relayEndNodeErrorAttempt(record).errorCode)
+			require.Equal(t, relayEndCode(tc.want), relayEndNodeErrorAttempt(record, nil).errorCode)
 		})
 	}
 

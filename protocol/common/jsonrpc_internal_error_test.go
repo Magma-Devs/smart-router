@@ -193,3 +193,33 @@ func TestCometBFTRowsReadOnlyTheirOwnCodes(t *testing.T) {
 	// Read where the readers write it: not in the middle of an element's text.
 	require.Same(t, RouterErrorUnknown, ClassifyError(nil, ChainFamilyUnknown, TransportJsonRPC, 200, "unknown query: "+text))
 }
+
+// CometBFT's refusals of a subscribe are read as a whole reply under -32603: the sentence is all of
+// the data. A refusal of another kind whose data quotes the caller's query, which can hold any
+// words, a batch's separator included, keeps the verdict the same refusal gets without them: the
+// rows matched their sentence after any ",-," in the text.
+func TestCometBFTSubscribeRefusalRowsReadTheWholeReply(t *testing.T) {
+	for _, family := range []ChainFamily{ChainFamilyCosmosSDK, ChainFamilyUnknown} {
+		for sentence, want := range map[string]*RouterError{
+			"max_subscription_clients 100 reached":   RouterErrorNodeSubscriptionCapacity,
+			"max_subscriptions_per_client 5 reached": RouterErrorNodeSubscriptionLimit,
+			"already subscribed":                     RouterErrorNodeSubscriptionLimit,
+		} {
+			text := JSONRPCErrorText(-32603, "Internal error", sentence)
+			require.Equal(t, want, ClassifyError(nil, family, TransportJsonRPC, -32603, text), "family %v, %q", family, sentence)
+
+			quoting := func(query string) string {
+				return JSONRPCErrorText(-32603, "Internal error", "failed to parse query: \nparse error near Unknown (line 1 symbol 1 - line 1 symbol 60):\n\""+query+"\"")
+			}
+			control := ClassifyError(nil, family, TransportJsonRPC, -32603, quoting("abc"))
+			for _, echo := range []string{"x,-,Internal error: " + sentence, "Internal error: " + sentence} {
+				require.Equal(t, control, ClassifyError(nil, family, TransportJsonRPC, -32603, quoting(echo)),
+					"family %v: a refusal quoting %q", family, echo)
+			}
+			require.NotEqual(t, want, ClassifyError(nil, family, TransportJsonRPC, -32603, text+" for this connection"), "family %v: more than the sentence", family)
+		}
+	}
+	capacity := ClassifyError(nil, ChainFamilyCosmosSDK, TransportJsonRPC, -32603, JSONRPCErrorText(-32603, "Internal error", "max_subscription_clients 100 reached"))
+	require.False(t, capacity.IsRateLimited(), "a node at its subscriber limit is no rate limit")
+	require.False(t, capacity.EndpointAtFault(), "nor the endpoint failing")
+}

@@ -230,6 +230,24 @@ func TestRelayEnd_SubscriptionOutcomes(t *testing.T) {
 		require.Equal(t, -32601, end.attempts[0].nodeCode, "the node's JSON-RPC error code")
 		require.Equal(t, end.attempts[0].errorCode, end.errorCode)
 	})
+	// A CometBFT -32603 names its reason in data, and the attempt is read as the manager read it
+	// to book the refusal: the connection's subscription cap, not the node's internal error.
+	t.Run("a CometBFT refusal is read by its data", func(t *testing.T) {
+		refusal := fmt.Errorf("upstream rejected subscribe: %w", &rpcclient.JsonError{Code: -32603, Message: "Internal error", Data: "max_subscriptions_per_client 5 reached"})
+		end := build(subscribe, func(u *chainlib.SubscriptionUpstream) { u.Sent("node-ws", start, 3*time.Millisecond, refusal) },
+			fmt.Errorf("failed to create upstream subscription: %w", refusal))
+		require.Len(t, end.attempts, 1)
+		require.Equal(t, common.RouterErrorNodeSubscriptionLimit.Name, end.attempts[0].errorCode)
+		require.Equal(t, "Internal error: max_subscriptions_per_client 5 reached", end.attempts[0].message)
+	})
+	// The node serving as many subscribing clients as it allows is its own code, not a rate limit.
+	t.Run("a CometBFT node at its subscriber limit", func(t *testing.T) {
+		refusal := fmt.Errorf("upstream rejected subscribe: %w", &rpcclient.JsonError{Code: -32603, Message: "Internal error", Data: "max_subscription_clients 100 reached"})
+		end := build(subscribe, func(u *chainlib.SubscriptionUpstream) { u.Sent("node-ws", start, 3*time.Millisecond, refusal) },
+			fmt.Errorf("failed to create upstream subscription: %w", refusal))
+		require.Len(t, end.attempts, 1)
+		require.Equal(t, common.RouterErrorNodeSubscriptionCapacity.Name, end.attempts[0].errorCode)
+	})
 	t.Run("the connection failed", func(t *testing.T) {
 		dial := errors.New("dial tcp 127.0.0.1:1: connect: connection refused")
 		end := build(subscribe, func(u *chainlib.SubscriptionUpstream) { u.Sent("node-ws", start, time.Millisecond, dial) },
