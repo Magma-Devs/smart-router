@@ -164,6 +164,9 @@ func LoadStaticSpecs(ctx context.Context, chainParser chainlib.ChainParser, spec
 			utils.LogAttr("api_interface", rpcEndpoint.ApiInterface),
 			utils.LogAttr("reason", policy.Reason),
 			utils.LogAttr("findings", strings.Join(findings, "; ")))
+		// The spec is already expanded, so nil here is the chain's whole policy gone, rows and shapes,
+		// not "no section of its own, inherit the parents'": a reader must take Policy.Fallback() as
+		// that choice and never resolve inheritance again from the nil (MAG-5606).
 		spec.Errors = nil
 	}
 

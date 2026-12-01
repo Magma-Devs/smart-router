@@ -124,8 +124,9 @@ func TestStaticSpecLoadTakesADependantDownWithItsParent(t *testing.T) {
 	require.NotNil(t, spec.Errors)
 }
 
-// Today's catalog has no errors section: every bundled chain loads with its policy standing.
-func TestStaticSpecLoadOfTheBundledETH1KeepsItsPolicy(t *testing.T) {
+// The bundled specs carry no errors section, and a chain with none, its own or imported, is not a
+// fallback: ETH1 loads with no reason to report.
+func TestStaticSpecLoadOfABundledSpecWithoutASectionIsNoFallback(t *testing.T) {
 	chainParser, err := chainlib.NewChainParser(spectypes.APIInterfaceJsonRPC)
 	require.NoError(t, err)
 	report, err := LoadStaticSpecs(context.Background(), chainParser, []string{"../../specs/"},
