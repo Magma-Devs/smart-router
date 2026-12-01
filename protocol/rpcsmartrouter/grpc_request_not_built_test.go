@@ -178,15 +178,43 @@ func TestGRPCListener_ARequestWhoseLookupFailedWithoutAnAnswerIsUnavailable(t *t
 	}
 }
 
+// A node that serves the method and no reflection says nothing about the method: a JSON request
+// through such nodes is a lookup that failed without the node's answer about the method,
+// UNAVAILABLE, while a binary call to the same method is served (MAG-5134). It reads the same once
+// the node's "no reflection" is remembered.
+func TestGRPCListener_AJSONRequestThroughNodesWithoutReflectionIsUnavailable(t *testing.T) {
+	var addrs []string
+	for range 2 {
+		addrs = append(addrs, startNodeWhoseReflectionAnswers(t, status.New(codes.Unimplemented, "unknown service grpc.reflection.v1.ServerReflection")))
+	}
+	client, _, _ := startProtobufCheckRouterConfigured(t, nil, undescribedReadMethod, undescribedWriteMethod, addrs...)
+	requireUnavailable := func(which string) {
+		t.Helper()
+		_, _, err := invokeRaw(t, client, undescribedReadMethod, []byte(`{"id":"7"}`))
+		require.Equal(t, codes.Unavailable, status.Code(err), "%s: %v", which, err)
+		require.Equal(t, common.GRPCRequestNotSentError.Error(), status.Convert(err).Message(), which)
+	}
+	requireUnavailable("the first JSON request")
+	_, _, err := invokeRaw(t, client, undescribedReadMethod, []byte{})
+	require.NoError(t, err, "the nodes serve the method")
+	requireUnavailable("a JSON request the remembered answer serves")
+}
+
 // startUnavailableReflectionNode starts a gRPC node whose reflection answers UNAVAILABLE, and every
 // other method of which answers SERVING.
 func startUnavailableReflectionNode(t *testing.T) string {
+	return startNodeWhoseReflectionAnswers(t, status.New(codes.Unavailable, "reflection is restarting"))
+}
+
+// startNodeWhoseReflectionAnswers starts a gRPC node whose reflection answers reflection, and every
+// other method of which answers SERVING.
+func startNodeWhoseReflectionAnswers(t *testing.T, reflection *status.Status) string {
 	t.Helper()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	srv := grpc.NewServer(grpc.UnknownServiceHandler(func(_ any, stream grpc.ServerStream) error {
 		if method, _ := grpc.MethodFromServerStream(stream); strings.HasPrefix(method, "/grpc.reflection.") {
-			return status.Error(codes.Unavailable, "reflection is restarting")
+			return reflection.Err()
 		}
 		request := &healthpb.HealthCheckRequest{}
 		if err := stream.RecvMsg(request); err != nil {

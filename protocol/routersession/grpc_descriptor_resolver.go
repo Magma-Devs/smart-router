@@ -108,6 +108,11 @@ type GRPCDescriptorResolver struct {
 	// undescribedKey. Its names come from requests, so rememberNotDescribed bounds how many it holds
 	// and how long each key may be.
 	undescribed map[string]time.Time
+	// noReflectionSince is when the node began answering that it serves no reflection, zero while its
+	// reflection answers. A service remembered as undescribed from then on is remembered for that
+	// reason (rememberedNotDescribed): a node that serves no reflection says nothing about a method,
+	// which it may still serve (MAG-5134).
+	noReflectionSince time.Time
 	// described is when a service's descriptor was last read. A method it lacks is not described:
 	// cacheServiceMethods stores every method of the service at that moment.
 	described map[string]time.Time
@@ -480,6 +485,7 @@ func (r *GRPCDescriptorResolver) publishServiceResolution(
 	// (fromChain), since it can still serve them. A node that serves no reflection is also held off
 	// as a failed lookup, for the router's own lookups (noteLookupOutcome).
 	if definitelyNotDescribed(err) {
+		r.noteReflectionServed(!servesNoReflection(err))
 		r.rememberNotDescribed(service)
 	}
 
@@ -623,6 +629,7 @@ func (r *GRPCDescriptorResolver) cacheServiceMethods(serviceDescriptor *desc.Ser
 	r.memoryMu.Lock()
 	defer r.memoryMu.Unlock()
 	r.described[service] = time.Now()
+	r.noReflectionSince = time.Time{}
 	delete(r.undescribed, undescribedKey(service))
 }
 
@@ -702,6 +709,9 @@ func (r *GRPCDescriptorResolver) rememberedNotDescribed(service, methodName stri
 	r.pruneLocked(now, memory)
 
 	if at, found := r.undescribed[key]; found && now.Sub(at) < memory {
+		if !r.noReflectionSince.IsZero() && !at.Before(r.noReflectionSince) {
+			return fmt.Errorf("%w: service %s: %w", errNotDescribed, service, grpcurl.ErrReflectionNotSupported)
+		}
 		return fmt.Errorf("%w: service %s", errNotDescribed, service)
 	}
 	if at, found := r.described[service]; found && now.Sub(at) < memory {
@@ -750,6 +760,20 @@ func (r *GRPCDescriptorResolver) rememberNotDescribed(service string) {
 		r.undescribed = make(map[string]time.Time)
 	}
 	r.undescribed[strings.Clone(key)] = now
+}
+
+// noteReflectionServed records whether the node's reflection answered a lookup (served), or answered
+// that the node serves no reflection: from the first such answer until reflection answers again, what
+// the resolver remembers as undescribed is remembered as the node serving no reflection.
+func (r *GRPCDescriptorResolver) noteReflectionServed(served bool) {
+	r.memoryMu.Lock()
+	defer r.memoryMu.Unlock()
+	switch {
+	case served:
+		r.noReflectionSince = time.Time{}
+	case r.noReflectionSince.IsZero():
+		r.noReflectionSince = time.Now()
+	}
 }
 
 // pruneLocked drops what has lapsed, at most once per memory span. An entry older than the memory is
@@ -822,6 +846,7 @@ func (r *GRPCDescriptorResolver) noteServiceList(services []string) {
 	r.memoryMu.Lock()
 	defer r.memoryMu.Unlock()
 	r.listed, r.listedAt, r.listKnown, r.listAsked = listed, time.Now(), true, false
+	r.noReflectionSince = time.Time{}
 	for service := range listed {
 		delete(r.undescribed, undescribedKey(service))
 	}
@@ -884,16 +909,6 @@ func (r *GRPCDescriptorResolver) nodeListsService(ctx context.Context, cl *grpcr
 // node whose reflection answers that it lacks the method a check calls fails the check.
 func NodeSaysNotDescribed(err error) bool {
 	return definitelyNotDescribed(err) && !servesNoReflection(err)
-}
-
-// LookupAnsweredNotDescribed reports whether a lookup's error is the node's descriptor source
-// answering that it does not describe the symbol: the node's own answer that it lacks the service or
-// the method, or its answer that it serves no reflection to describe anything with
-// (definitelyNotDescribed). A lookup that failed without an answer, a timeout, a rate limit, an
-// unavailable node, is not. A JSON request no node asked could be built for, for such answers alone,
-// is not served in JSON here (MAG-5134).
-func LookupAnsweredNotDescribed(err error) bool {
-	return definitelyNotDescribed(err)
 }
 
 // servesNoReflection reports whether err is a node that does not serve reflection: grpcurl's

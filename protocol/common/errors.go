@@ -21,15 +21,15 @@ var (
 
 	// GRPCRequestNotSentError marks a JSON gRPC request the router sent to no node because the lookup
 	// of a definition it needs failed on a provider it asked without the node answering that it lacks
-	// it: a timeout, a rate limit, a transport failure, or a type the request names that the node's
-	// lookup failed (MAG-5134). No node received it, so a write
+	// it: a node that serves no reflection, a timeout, a rate limit, a transport failure, or a type the
+	// request names that the node's lookup failed (MAG-5134). No node received it, so a write
 	// can be sent again, and another lookup may succeed: its text is the whole sentence the gRPC
 	// listener gives the caller, with status UNAVAILABLE, the status a caller retries.
 	GRPCRequestNotSentError = errors.New("The request was not sent: no provider gave the router the definitions needed to build it")
 
 	// GRPCMethodNotDescribedError marks a JSON gRPC request the router sent to no node because every
-	// provider it asked answered that it does not describe the method, or serves no reflection to
-	// describe it with (MAG-5134): another lookup would answer the same. No node received it,
+	// provider it asked answered, through its reflection, that it does not describe the method
+	// (MAG-5134): another lookup would answer the same. No node received it,
 	// so a write can be sent again. Its text is the whole sentence the gRPC listener gives the caller,
 	// with status UNIMPLEMENTED, the status a binary call to the same method gets from the node.
 	GRPCMethodNotDescribedError = errors.New("The request was not sent: no provider asked describes this method")

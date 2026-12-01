@@ -1632,16 +1632,17 @@ func attemptsSent(relayProcessor *relaycore.RelayProcessor) int {
 }
 
 // everyAttemptNotDescribed reports whether every attempt of relayProcessor was not sent because its
-// node's descriptor source answered that it does not describe the method, or serves no reflection to
-// describe it with (routersession.LookupAnsweredNotDescribed): an answer, not a lookup that failed
-// without one, so another lookup would answer the same (MAG-5134).
+// node's descriptor source answered that it does not describe the method
+// (routersession.NodeSaysNotDescribed): an answer, so another lookup would answer the same
+// (MAG-5134). A node that serves no reflection gave no such answer: it may serve the method, and a
+// binary call to it may succeed, so its attempt is a lookup that failed without an answer.
 func everyAttemptNotDescribed(relayProcessor *relaycore.RelayProcessor) bool {
 	_, _, protocolErrors := relayProcessor.GetResultsData()
 	if len(protocolErrors) == 0 {
 		return false
 	}
 	for _, protocolError := range protocolErrors {
-		if !requestNeverSent(protocolError.Err) || !routersession.LookupAnsweredNotDescribed(protocolError.Err) {
+		if !requestNeverSent(protocolError.Err) || !routersession.NodeSaysNotDescribed(protocolError.Err) {
 			return false
 		}
 	}

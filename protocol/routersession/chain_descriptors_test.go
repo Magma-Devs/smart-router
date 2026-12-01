@@ -576,3 +576,70 @@ func TestChainDescriptorGroups_OneStorePerWayOfResolvingDefinitions(t *testing.T
 	require.Nil(t, none.For(common.GrpcConfig{}), "no groups share nothing")
 	require.Nil(t, none.Gained())
 }
+
+// A node that serves no reflection says nothing about a method, which it may still serve: its
+// remembered answer reads so too, as its first answer did, and a JSON request through it is a lookup
+// that failed without an answer (MAG-5134). A node whose reflection answered that it lacks the
+// service is remembered as having said so.
+func TestResolver_ARememberedNoReflectionStillSaysNothingAboutTheMethod(t *testing.T) {
+	noReflection := directConnOver(t, startHealthNode(t, false))
+	for i := range 2 {
+		_, err := resolve(t, noReflection)
+		require.True(t, definitelyNotDescribed(err), "lookup %d: %v", i, err)
+		require.False(t, NodeSaysNotDescribed(err), "lookup %d says nothing about the method: %v", i, err)
+	}
+
+	reflecting := directConnOver(t, startHealthNode(t, true))
+	for i := range 2 {
+		_, err := reflecting.resolver.MethodDescriptor(context.Background(), "routertest.absent.v1.Query", "Get")
+		require.True(t, NodeSaysNotDescribed(err), "lookup %d: the node said it lacks the service: %v", i, err)
+	}
+}
+
+// MAG-5134 test 7, with Avi's option (c): while a failed lookup is held, a customer's request is
+// served from the chain's store at once. The lookup that starts a hold is not: the first request
+// through a url whose reflection hangs, and the first after each hold, wait up to one
+// reflection-timeout though another provider's definition is in the store, and a request that joins
+// that lookup waits out its remainder. That is the documented residual, pinned here.
+func TestResolver_Test7_OnlyTheLookupThatStartsAHoldWaits(t *testing.T) {
+	const reflectionTimeout = time.Second
+	chain := NewChainDescriptors()
+	sibling := directConnOver(t, startHealthNode(t, true))
+	sibling.SetChainDescriptors(chain, true)
+	shared, err := resolve(t, sibling)
+	require.NoError(t, err)
+
+	node, _ := startFailingReflectionNode(t, 10*time.Second)
+	slow := directConnOver(t, node)
+	slow.nodeUrl.GrpcConfig.ReflectionTimeout = reflectionTimeout
+	slow.SetChainDescriptors(chain, true)
+	now := time.Now()
+	slow.resolver.now = func() time.Time { return now }
+	type served struct {
+		took time.Duration
+		got  *desc.MethodDescriptor
+		err  error
+	}
+	request := func() served {
+		start := time.Now()
+		got, err := resolve(t, slow)
+		return served{time.Since(start), got, err}
+	}
+	took := func(r served) time.Duration {
+		t.Helper()
+		require.NoError(t, r.err)
+		require.Same(t, shared, r.got, "served with the other provider's definition")
+		return r.took
+	}
+
+	require.GreaterOrEqual(t, took(request()), reflectionTimeout*9/10, "residual: the lookup that starts the hold waits")
+	require.Less(t, took(request()), reflectionTimeout/2, "while the lookup is held, at once")
+
+	now = now.Add(reflectionSnapshotRetry)
+	first := make(chan served, 1)
+	go func() { first <- request() }()
+	time.Sleep(reflectionTimeout * 3 / 10)
+	joined := took(request())
+	require.GreaterOrEqual(t, took(<-first), reflectionTimeout*9/10, "residual: and the first after each hold")
+	require.GreaterOrEqual(t, joined, reflectionTimeout/2, "residual: a request that joins it waits out its remainder")
+}
