@@ -11,8 +11,8 @@ smart-router-infrastructure `7db44170`; code is cited by file and symbol. Rulebo
 edited 16 Nov 2026, the Reference page, and Parts II to V v1.0 (References). Part I §1 and its
 change log bind: where another Part I line, the Reference page or a chapter says otherwise, it
 yields (§10 lists those lines), and a later rulebook edit reaches this spec only through a new
-revision of it. The full reasoning and revision history are in this file's git history
-(`861d71a2`).
+revision of it. The full reasoning and revision history are in PR #661's commits; revision 5
+(`f5cb4f9b`) has the full reasoning.
 
 **Must-haves 1 and 2 stay in scope** (Omer, 17 Nov 2026): MAG-2673 (Nimrod, in the epic) delivers
 the tags, the change log per tag, pinned loading of a tenant's own source and the dashboard view of
