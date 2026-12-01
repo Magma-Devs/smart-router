@@ -428,9 +428,10 @@ func definitionsSettled(ctx context.Context, gained <-chan struct{}) bool {
 	}
 }
 
-// bringForwardHeld makes due now the checks of every provider of the chain a url of which is held
-// for want of a method definition (MAG-5134), so a definition the chain's store gained is used on
-// the url's next pass.
+// bringForwardHeld makes due now the checks of every provider of the chain a check of which could not
+// run for want of a method definition, holding a url or refusing a url's add-on service
+// (ProviderAdmission.AwaitsDefinition, MAG-5134), so a definition the chain's store gained is used
+// on its next pass.
 func (rpsr *RPCSmartRouter) bringForwardHeld(chainKey string, schedule *retrySchedule) {
 	type heldProvider struct {
 		tier reverifyTier
@@ -441,7 +442,7 @@ func (rpsr *RPCSmartRouter) bringForwardHeld(chainKey string, schedule *retrySch
 	if inputs := rpsr.reverifyInputs[chainKey]; inputs != nil && inputs.admissionFor != nil {
 		for _, tier := range []reverifyTier{reverifyTierStatic, reverifyTierBackup} {
 			for _, p := range inputs.configuredFor(tier) {
-				if inputs.admissionFor(p).HoldsAnyURL() {
+				if inputs.admissionFor(p).AwaitsDefinition() {
 					held = append(held, heldProvider{tier: tier, name: p.Name})
 				}
 			}

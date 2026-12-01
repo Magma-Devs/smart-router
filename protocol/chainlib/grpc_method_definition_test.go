@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"testing"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -274,4 +276,61 @@ func TestRefusalRan_ACheckThatCouldNotRunBesideAKeptRefusalIsNoStrike(t *testing
 	both, err := admissionFrom([]nodeUrlOutcome{{url: debugOnly, served: debugOnly, checks: []checkOutcome{kept, couldNotRun}}})
 	require.ErrorIs(t, err, errKeepsNothing)
 	require.False(t, both.RefusalRan(), "a check that could not run is no strike either")
+}
+
+// A check that cannot run costs what its failure would cost, no more (MAG-5134). With the base check
+// passing, an archive check (an extension check, PartialFail by default) that cannot run costs only
+// the url's archive service, as a failed one does: the url is not held, and base traffic stays in
+// rotation. Admission holds whole urls, not a service, so the service is refused until its check
+// runs; it is no strike, and the chain verifies the provider again once it gains the definition.
+// A basic check, or an add-on check the spec made mandatory, that cannot run still holds the url.
+func TestAdmit_AnAddOnCheckThatCannotRunCostsOnlyItsAddOn(t *testing.T) {
+	archiveURL := common.NodeUrl{Url: "https://node.example", Addons: []string{"archive"}}
+	chainID := checkOutcome{verification: baseCollectionOnly("chain-id")}
+	noDefinition := fmt.Errorf("verify: %w", routersession.ErrNoMethodDescriptor)
+	admitWith := func(archiveErr error) ProviderAdmission {
+		admission, err := admissionFrom([]nodeUrlOutcome{{url: archiveURL, served: archiveURL, checks: []checkOutcome{
+			chainID,
+			{verification: archiveOnBaseCollection(), err: archiveErr},
+		}}})
+		require.NoError(t, err)
+		return admission
+	}
+	servesArchive := func(admission ProviderAdmission) bool {
+		services, keep := admission.AdmittedServices(archiveURL)
+		require.True(t, keep)
+		return slices.Contains(services, "archive")
+	}
+
+	passes := admitWith(nil)
+	require.True(t, servesArchive(passes))
+	require.False(t, passes.URLHeld(0))
+	require.False(t, passes.AwaitsDefinition())
+
+	fails := admitWith(errors.New("pruned: no state at block 0x0"))
+	require.False(t, servesArchive(fails), "a failed archive check refuses the archive service")
+	require.False(t, fails.URLHeld(0), "and holds nothing")
+	require.False(t, fails.URLRefused(0), "base traffic stays")
+
+	rateLimited := admitWith(fmt.Errorf("verify: %w", common.StatusCodeError429))
+	require.False(t, rateLimited.URLHeld(0), "a rate limit holds nothing")
+	require.False(t, rateLimited.URLRefused(0))
+	require.Error(t, rateLimited.Throttled(), "and decided nothing: the service keeps what the last pass knew")
+
+	cannotRun := admitWith(noDefinition)
+	require.False(t, servesArchive(cannotRun), "an archive check that cannot run costs the archive service")
+	require.False(t, cannotRun.URLHeld(0), "and only that: the url is not held")
+	require.False(t, cannotRun.URLRefused(0), "base traffic stays in rotation")
+	require.False(t, cannotRun.RefusalRan(), "it is no strike")
+	require.True(t, cannotRun.AwaitsDefinition(), "the chain verifies it again once it gains the definition")
+	require.NotEmpty(t, cannotRun.Retries())
+
+	mandatory := archiveOnBaseCollection()
+	mandatory.Severity = spectypes.ParseValue_Fail
+	for name, verification := range map[string]VerificationContainer{"a basic check": baseCollectionOnly("chain-id"), "a mandatory add-on check": mandatory} {
+		admission, err := admissionFrom([]nodeUrlOutcome{{url: archiveURL, served: archiveURL, checks: []checkOutcome{{verification: verification, err: noDefinition}}}})
+		require.NoError(t, err)
+		require.True(t, admission.URLHeld(0), "%s that cannot run holds the url", name)
+		require.True(t, admission.AwaitsDefinition(), name)
+	}
 }

@@ -713,8 +713,23 @@ func (a ProviderAdmission) URLHeld(index int) bool {
 	return held
 }
 
-// HoldsAnyURL reports whether the pass held any of the provider's urls out of rotation (URLHeld).
-func (a ProviderAdmission) HoldsAnyURL() bool { return len(a.heldURLs) > 0 }
+// AwaitsDefinition reports whether a check of this pass could not run for want of a method
+// definition no provider of the chain has given, and cost something: a url it holds out of rotation
+// (URLHeld), or a url's add-on service it refused (MAG-5134). The chain's retry loop verifies such a
+// provider again as soon as the chain gains a definition.
+func (a ProviderAdmission) AwaitsDefinition() bool {
+	if len(a.heldURLs) > 0 {
+		return true
+	}
+	for _, outcome := range a.pass {
+		for _, check := range outcome.checks {
+			if noMethodDefinition(check.err) && EffectiveSeverity(check.verification) != spectypes.ParseValue_Warning {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 // HoldsURL is URLHeld, found by value in the list the pass verified, as RefusesURL is.
 func (a ProviderAdmission) HoldsURL(url common.NodeUrl) bool {
@@ -1371,16 +1386,32 @@ func admit(outcomes []nodeUrlOutcome, logRefusals bool) (ProviderAdmission, erro
 				continue
 			}
 			severity := EffectiveSeverity(check.verification)
+			service := refusedServiceFor(check.verification)
 			if noMethodDefinition(check.err) {
-				// Inconclusive: it decided nothing, so it refuses nothing. A check whose failure
-				// would cost something holds the url out of rotation instead (MAG-5134). A Warning
-				// check switches nothing off, failed or not.
-				if severity != spectypes.ParseValue_Warning {
+				// Inconclusive: it decided nothing (MAG-5134), and costs what its failure would cost,
+				// no more. A check whose failure costs the url, a basic one or an add-on check the spec
+				// made mandatory, holds the url out of rotation: asked only as a route's last url, and
+				// never cached. One whose failure costs only its add-on costs only that: admission holds
+				// whole urls, not one service of a url, so that add-on's service is refused on this url
+				// as a failed check refuses it, and the url's other traffic stays in rotation. Neither is
+				// a strike, and the chain's retry loop runs the check again as soon as the chain gains a
+				// definition (AwaitsDefinition). A Warning check switches nothing off, failed or not.
+				switch {
+				case severity == spectypes.ParseValue_Warning:
+				case service == "" || severity == spectypes.ParseValue_Fail:
 					held = append(held, check.verification.Name)
+				default:
+					admission.fail(outcome.url, service, check.verification.Name)
+					if logRefusals {
+						utils.FormatWarning("refusing one service for this url until its check can run: no provider of the chain has given a definition of the method it calls", check.err,
+							utils.LogAttr("url", outcome.url.String()),
+							utils.LogAttr("service", service),
+							utils.LogAttr("verification", check.verification.Name),
+						)
+					}
 				}
 				continue
 			}
-			service := refusedServiceFor(check.verification)
 			if severity == spectypes.ParseValue_Warning {
 				// Switches nothing off; published so it is seen (MAG-3950). A rate
 				// limit or the deadline decided nothing, so it is not a failure.
