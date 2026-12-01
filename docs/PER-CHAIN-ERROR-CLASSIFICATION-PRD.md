@@ -737,10 +737,11 @@ keep the connection rules.
    spec row (§3.2 steps 1 to 3; the status rules themselves are MAG-5248 item 1, MAG-5254 item 3
    and, on gRPC, MAG-5132) and the router-owned XRP rows (§5.5); per-interface fixtures (§8.2);
    subscription errors counted (§5.7). `smartrouter_errors_total` gains `apiInterface` and `source`
-   (§9). Before it does, the readers that sum it without a source filter add `source="client"`:
-   infra's SLA query (`docs/SLA-QUERIES.md`), its `scripts/investigate.py`, and the dashboard's
-   error pivots (`apps/api/src/services/metrics-detail.ts`); otherwise probes, boot, polls and
-   subscriptions land in the SLA's error number.
+   (§9). Before it does, the readers that sum it without a source filter add `source=~"client|"`,
+   which also matches the series from before the label (`source="client"` alone matches none of
+   them): infra's SLA query (`docs/SLA-QUERIES.md`), its `scripts/investigate.py`, and the
+   dashboard's error pivots (`apps/api/src/services/metrics-detail.ts`); otherwise probes, boot,
+   polls and subscriptions land in the SLA's error number.
 3. Bundled specs and fallback: `compatibility.json`, `SPEC_COMMIT`, `make specs`,
    folder-matches-commit check, bundled specs in the image, source fallback, the loaded-source log
    and gauge (§6, §5.6); the Helm default and its fleet rollout (§6; MAG-5601).
@@ -1028,7 +1029,7 @@ canary → previous router release; the next release bundles a fixed commit.
 | `smartrouter_spec_write_rows{spec, apiInterface}` (gauge) | 1 where the chain's write rows have shipped (`write_rows` at stage `all`); the unknown-write alert (R-L; MAG-5232) reads it |
 | `smartrouter_spec_error_rows_mismatch_total{…}`, `smartrouter_spec_error_rows_hits_total{…}` | switch criterion; which rows matter |
 | `smartrouter_spec_policy_fallback{spec, apiInterface, reason}`, `smartrouter_spec_source_fallback{reason}` | current fallback state; alerts read them |
-| `smartrouter_errors_total{error_name, error_category, retryable, chain_id, apiInterface, source}` | gains `apiInterface` (five values) and `source` (`client`, `probe`, `boot`, `reverify`, `poll`, `subscription`; R-G, Q183; dashboards read `source="client"`, and the three readers that don't filter today add it first, §7 Step 0); a chain's own verdicts appear as `error_name`; a child's class change means one name may carry different `retryable` per `chain_id`, so update the 1:1 comment and the "~100 codes" budget (`InitErrorMetrics`) and dashboards |
+| `smartrouter_errors_total{error_name, error_category, retryable, chain_id, apiInterface, source}` | gains `apiInterface` (five values) and `source` (`client`, `probe`, `boot`, `reverify`, `poll`, `subscription`; R-G, Q183; dashboards read `source="client"`, and the three readers that don't filter today add `source=~"client\|"` first, §7 Step 0); a chain's own verdicts appear as `error_name`; a child's class change means one name may carry different `retryable` per `chain_id`, so update the 1:1 comment and the "~100 codes" budget (`InitErrorMetrics`) and dashboards |
 
 Alert rules in smart-router-infrastructure `grafana/alert-rules/smart-router.yaml`, house style
 (`uid`, `title` and `summary` naming `{tenant}`, `for`, `== bool`/`> bool`, `severity` only label,
@@ -1062,7 +1063,7 @@ description names the rule (`stateful`).
 | Signing, so a policy can act from any source (§5.4): MAG-5612, a later ticket | rows must reach routers faster than releases |
 | The Helm default's fleet rollout (§6), MAG-5601's chart and infra steps: the chart-bump cadence, and the serving-probe catalog built at the bundled commit | Step 0's bundled specs reach the fleet |
 | MAG-2673 (Nimrod, in the epic): tags, a change log per tag, pinned loading of a tenant's own source and the dashboard view of the loaded version; a prerequisite for rows acting on live traffic (Omer, 17 Nov; §6) | Step 2 `reads` |
-| `source="client"` in infra's `docs/SLA-QUERIES.md` and `scripts/investigate.py` and in the dashboard's error pivots (§7 Step 0): MAG-5598's infra and dashboard steps, before its router step | Step 0's `source` label ships |
+| `source=~"client\|"` in infra's `docs/SLA-QUERIES.md` and `scripts/investigate.py` and in the dashboard's error pivots (§7 Step 0): MAG-5598's infra and dashboard steps, before its router step | Step 0's `source` label ships |
 | Signature, duplicate and shape candidates per interface (§5.2, §2.4): MAG-4898's evidence for each | each ships |
 | create-spec agent keeps unknown keys in update modes by construction; new-chain mode needs a template (MAG-4898 part 3); add a test in `scripts/test_*.sh` | Step 3 |
 | Effort: ticket said 6–8 engineer-weeks; revision 2 split ≈9; bundled-only (§5.4) drops the approval pipeline; the prefix, chain-defined verdicts, shapes, answer rows and write verdicts, and interface parity (record, per-interface fixtures) add to it | R&D sizes the epic |
