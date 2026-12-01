@@ -57,13 +57,31 @@ type LoadReport struct {
 	// Policy is the boot check of the chain's `errors` section and the sections it imports
 	// (smartrouter_spec_policy_fallback, smartrouter_spec_errors_section_dropped_total).
 	Policy specvalidate.ChainResult
+	// SourceFileFailed says the chain stays on its bundled spec because its file failed in a loaded
+	// source (PRD §5.6): the policy gauges carry ReasonSourceFileFailed for it.
+	SourceFileFailed bool
 }
 
-// LoadStaticSpecs loads specs from multiple sources and aggregates them, expands the endpoint's spec with
-// the write-method lock applied (speckeeper.ExpandSpecWithWriteLock), checks the chain's error policy
-// (specvalidate.Chain) and reports both. A chain whose policy fails loads without its `errors`
-// section: it runs on the router's own rules, logged as reduced coverage (PRD §5.6).
-// Sources are processed in order; later sources override earlier ones for the same chain ID.
+// PolicyFallbackReason is the reason smartrouter_spec_policy_fallback is 1 for the endpoint's chain:
+// the validator's, then a failed source file's, "" when neither.
+func (r LoadReport) PolicyFallbackReason() string {
+	if r.Policy.Fallback() {
+		return r.Policy.Reason
+	}
+	if r.SourceFileFailed {
+		return ReasonSourceFileFailed
+	}
+	return ""
+}
+
+// PolicyFallbackReasons are the reasons smartrouter_spec_policy_fallback writes for every chain at
+// boot, zeros included: the validator's, and a failed source file's.
+var PolicyFallbackReasons = append(append([]string(nil), specvalidate.Reasons...), ReasonSourceFileFailed)
+
+// LoadStaticSpecs loads specs from multiple sources and aggregates them, then loads the endpoint's
+// spec from them (LoadSpecFromCatalog). It has no bundle: the health and test commands, which take
+// their specs from --use-static-spec alone. Sources are processed in order; later sources override
+// earlier ones for the same chain ID.
 //
 // It supports:
 //   - Remote repositories (GitHub/GitLab) - detected automatically by URL pattern
@@ -76,70 +94,40 @@ type LoadReport struct {
 //	--use-static-spec file1.json,file2.json
 //
 // For remote repositories, the appropriate token (githubToken or gitlabToken) is used for authentication.
-// smart-router loads specs statically; empty specPaths is an error (there is no live blockchain fallback).
 func LoadStaticSpecs(ctx context.Context, chainParser chainlib.ChainParser, specPaths []string, rpcEndpoint routersession.RPCEndpoint, githubToken string, gitlabToken string) (LoadReport, error) {
-	if len(specPaths) == 0 {
+	if len(expandCommaSeparatedPaths(specPaths)) == 0 {
 		return LoadReport{}, utils.FormatError("no spec paths provided", nil,
 			utils.LogAttr("chain_id", rpcEndpoint.ChainID))
 	}
-
-	// Expand comma-separated paths (for local files)
-	expandedPaths := expandCommaSeparatedPaths(specPaths)
-
-	if len(expandedPaths) == 0 {
-		return LoadReport{}, utils.FormatError("no valid spec paths after expansion", nil,
-			utils.LogAttr("chain_id", rpcEndpoint.ChainID))
+	catalog, err := LoadSpecCatalog(ctx, "", specPaths, githubToken, gitlabToken)
+	if err != nil {
+		return LoadReport{}, err
 	}
+	return LoadSpecFromCatalog(chainParser, catalog, rpcEndpoint)
+}
 
-	// Aggregate all specs from all sources
-	aggregatedSpecs := make(map[string]spectypes.Spec)
-
-	for i, specPath := range expandedPaths {
-		utils.FormatInfo("Loading specs from source",
-			utils.LogAttr("source_index", i+1),
-			utils.LogAttr("total_sources", len(expandedPaths)),
-			utils.LogAttr("source", specPath))
-
-		specs, err := loadAllSpecsFromSource(ctx, specPath, githubToken, gitlabToken)
-		if err != nil {
-			return LoadReport{}, utils.FormatError("failed loading specs from source", err,
-				utils.LogAttr("source_index", i+1),
-				utils.LogAttr("source", specPath))
-		}
-
-		// Merge into aggregated specs (later sources override earlier)
-		for chainID, spec := range specs {
-			if _, exists := aggregatedSpecs[chainID]; exists {
-				utils.FormatInfo("Overriding spec from later source",
-					utils.LogAttr("chain_id", chainID),
-					utils.LogAttr("source", specPath))
-			}
-			aggregatedSpecs[chainID] = spec
-		}
-	}
-
-	if len(aggregatedSpecs) == 0 {
-		return LoadReport{}, utils.FormatError("no specs loaded from any source", nil,
-			utils.LogAttr("sources", expandedPaths))
-	}
-
+// LoadSpecFromCatalog expands the endpoint's spec from the catalog with the write-method lock applied
+// (speckeeper.ExpandSpecWithWriteLock), checks the chain's error policy (specvalidate.Chain) and
+// reports both. A chain whose policy fails loads without its `errors` section: it runs on the
+// router's own rules, logged as reduced coverage (PRD §5.6).
+func LoadSpecFromCatalog(chainParser chainlib.ChainParser, catalog *SpecCatalog, rpcEndpoint routersession.RPCEndpoint) (LoadReport, error) {
 	// Expand the requested spec with its dependencies
-	spec, writeLock, err := speckeeper.ExpandSpecWithWriteLock(aggregatedSpecs, rpcEndpoint.ChainID)
+	spec, writeLock, err := speckeeper.ExpandSpecWithWriteLock(catalog.Specs, rpcEndpoint.ChainID)
 	if err != nil {
 		return LoadReport{}, utils.FormatError("failed expanding spec", err,
 			utils.LogAttr("chain_id", rpcEndpoint.ChainID),
-			utils.LogAttr("available_specs", len(aggregatedSpecs)))
+			utils.LogAttr("available_specs", len(catalog.Specs)))
 	}
 
 	utils.FormatInfo("Successfully loaded and expanded spec from aggregated sources",
 		utils.LogAttr("chain_id", spec.Index),
-		utils.LogAttr("total_sources", len(specPaths)),
-		utils.LogAttr("total_specs_loaded", len(aggregatedSpecs)))
+		utils.LogAttr("total_sources", len(catalog.Sources)),
+		utils.LogAttr("total_specs_loaded", len(catalog.Specs)))
 
 	// A chain takes its family from its spec's imports, so the families are registered from the
 	// catalog just loaded, before the parser reads its own (SetSpec) and before any reply is
 	// classified (MAG-5246).
-	common.RegisterChainFamilies(aggregatedSpecs)
+	common.RegisterChainFamilies(catalog.Specs)
 	if _, ok := common.GetChainFamily(rpcEndpoint.ChainID); !ok {
 		// No family's own rows apply to its replies. Its REST replies are still read by every node
 		// software's REST rows, as every chain's were before MAG-5253 (chainInterfaceErrorMappings).
@@ -153,7 +141,7 @@ func LoadStaticSpecs(ctx context.Context, chainParser chainlib.ChainParser, spec
 
 	// One choice per chain before it serves (PRD §5.6): a section that fails, its own or one it
 	// imports, never reaches the parser, and the chain runs on the router's own rules.
-	policy := specvalidate.Chain(aggregatedSpecs, rpcEndpoint.ChainID)
+	policy := specvalidate.Chain(catalog.Specs, rpcEndpoint.ChainID)
 	if policy.Fallback() {
 		findings := make([]string, 0, len(policy.Findings))
 		for _, finding := range policy.Findings {
@@ -171,7 +159,7 @@ func LoadStaticSpecs(ctx context.Context, chainParser chainlib.ChainParser, spec
 	}
 
 	chainParser.SetSpec(*spec)
-	return LoadReport{WriteLock: writeLock, Policy: policy}, nil
+	return LoadReport{WriteLock: writeLock, Policy: policy, SourceFileFailed: catalog.FailedFileChains[rpcEndpoint.ChainID]}, nil
 }
 
 // RegisterForSpecUpdatesOrSetStaticSpecsWithToken is LoadStaticSpecs for a caller that does not publish
