@@ -194,6 +194,48 @@ func TestGRPCWriteCosmosAlreadyInMempoolIsAccepted(t *testing.T) {
 	}
 }
 
+// A Cosmos code 19 beside a copy whose connection broke after the request went out. The broken copy
+// may have run, so the relay's unclear-write check says unknown, but the code 19 shows the chain has
+// the transaction, so the write is accepted. relay_end reads the reply the client got, status 200,
+// never the router's unclear-write status.
+func TestGRPCWriteCosmosAlreadyInMempoolBesideALostReplyIsAccepted(t *testing.T) {
+	inMempool := []byte{10, 7, 26, 3, 's', 'd', 'k', 32, 19}
+	withFreshRelayHoldoff(t)
+	var calls atomic.Int64
+	inMempoolAddr := startStalledReflectionNodeAnswering(t, func(string, []byte) ([]byte, error) {
+		calls.Add(1)
+		return inMempool, nil
+	})
+	cutAddr, cut := startCuttingGRPCNode(t, replyLostCut{afterHeaders: true})
+	nodes := []grpcReplyLostNode{{name: "node-in-mempool", addr: inMempoolAddr}, {name: "node-cut", addr: cutAddr}}
+	apis := fmt.Sprintf(`{"name":%q,"enabled":true,"compute_units":10,"category":{"stateful":1}}`, cosmosGRPCBroadcastMethod)
+	client := startGRPCRouterWithReceiveLimit(t, "COSMOSHUB", apis, nodes, nil, 0)
+	read := captureRelayEnds(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var reply []byte
+	var header, trailer metadata.MD
+	err := client.Invoke(ctx, "/"+cosmosGRPCBroadcastMethod, []byte{10, 3, 1, 2, 3, 16, 2}, &reply, grpc.ForceCodec(stalledReflectionCodec{}), grpc.Header(&header), grpc.Trailer(&trailer))
+	require.NoError(t, err)
+	require.Equal(t, inMempool, reply)
+	md := metadata.Join(header, trailer)
+	require.Equal(t, []string{writeOutcomeAccepted}, md.Get(common.WRITE_OUTCOME_HEADER_NAME))
+	require.NotEmpty(t, md.Get(common.TX_HASH_HEADER_NAME))
+	require.Equal(t, []string{"node-in-mempool"}, md.Get(common.PROVIDER_ADDRESS_HEADER_NAME))
+	require.Empty(t, md.Get(common.IDENTIFIED_NODE_ERROR_HEADER))
+	var end struct {
+		Status   int    `json:"status"`
+		ServedBy string `json:"served_by"`
+	}
+	lines := read()
+	require.NotEmpty(t, lines)
+	require.NoError(t, json.Unmarshal([]byte(lines[len(lines)-1]), &end))
+	require.Equal(t, 200, end.Status, "the status the client got, not the unclear-write status")
+	require.Equal(t, "node-in-mempool", end.ServedBy)
+	require.EqualValues(t, 1, calls.Load())
+	require.EqualValues(t, 1, cut.calls.Load())
+}
+
 // A copy's INVALID_ARGUMENT beside a copy that may have run: the client gets UNKNOWN with the hash
 // and the outcome, never the node's INVALID_ARGUMENT, whichever copy answers first.
 func TestGRPCWriteInvalidArgumentBesideAMayHaveRunCopyIsUnknown(t *testing.T) {
