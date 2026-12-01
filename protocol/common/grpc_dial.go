@@ -101,9 +101,10 @@ func (ac *AuthConfig) GRPCTransportCredentials(secure bool) grpc.DialOption {
 // connector and the cache client dial blocking (grpc.WithBlock, they want a fast failure
 // for an unreachable endpoint), the stream pool dials lazily and adds the MAG-3887 idle
 // timeout and keepalive, which protect long-lived streams from a middlebox that forgot
-// the flow. Whether unary channels want the same keepalive is an open decision, not an
-// omission: a unary channel that sits idle is closed and redialled by the connector's
-// own retry, and a grpc-go server GOAWAYs a client that pings too often.
+// the flow. Unary channels deliberately do not inherit streaming keepalive (MAG-4924):
+// their calls have deadlines and the connector closes surplus clients handed back to it.
+// Unsolicited pings can make a grpc-go server GOAWAY a healthy channel. See
+// docs/DEDUPLICATION-FOLLOWUPS.md.
 func (nodeUrl *NodeUrl) GRPCDialOptions(transport grpc.DialOption, extra ...grpc.DialOption) []grpc.DialOption {
 	authOpts := nodeUrl.GrpcAuthDialOptions()
 	opts := make([]grpc.DialOption, 0, 2+len(authOpts)+len(extra))
