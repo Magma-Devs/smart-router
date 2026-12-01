@@ -128,3 +128,47 @@ func TestGRPCWriteRequestHash(t *testing.T) {
 		})
 	}
 }
+
+// The node's own INVALID_ARGUMENT goes back as it came only while no other copy may have run. Beside
+// a copy that is silent or answered a status that does not settle it, the write is unknown.
+func TestFinishGRPCWriteInvalidArgumentBesideAMayHaveRunCopy(t *testing.T) {
+	invalid := []byte(`{"error_code":3,"error_message":"tx parse error"}`)
+	for _, tc := range []struct {
+		name    string
+		sent    int
+		replies [][]byte
+		want    string
+	}{
+		{"beside a silent copy", 2, [][]byte{invalid}, writeOutcomeUnknown},
+		{"beside a node UNAVAILABLE", 2, [][]byte{invalid, []byte(`{"error_code":14,"error_message":"node is shutting down"}`)}, writeOutcomeUnknown},
+		{"alone", 1, [][]byte{invalid}, ""},
+		{"beside a refusal", 2, [][]byte{invalid, []byte(`{"error_code":7,"error_message":"access refused"}`)}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gm := &rpcInterfaceMessages.GrpcMessage{Path: cosmosGRPCBroadcastMethod, Msg: []byte{10, 3, 'a', 'b', 'c', 16, 2}}
+			msg := chainlib.NewProtocolMessage(&mockChainMessage{apiInterface: spectypes.APIInterfaceGrpc, api: &spectypes.Api{Name: cosmosGRPCBroadcastMethod, Category: spectypes.SpecCategory{Stateful: common.CONSISTENCY_SELECT_ALL_PROVIDERS}}, rpcMessage: gm}, nil, nil, "test", "127.0.0.1")
+			processor := newWriteOutcomeProcessor(t, msg, tc.sent)
+			for i, body := range tc.replies {
+				provider := "provider@" + string(rune('a'+i))
+				processor.GetUsedProviders().RemoveUsed(provider, routersession.NewRouterKey(nil), nil)
+				processor.SetResponse(&relaycore.RelayResponse{RelayResult: common.RelayResult{Reply: &pairingtypes.RelayReply{Data: body}, ProviderInfo: common.ProviderInfo{ProviderAddress: provider}, StatusCode: 200}})
+				drain(t, processor)
+			}
+			base := &common.RelayResult{Reply: &pairingtypes.RelayReply{Data: invalid}}
+			result, err := (&RPCSmartRouterServer{}).finishGRPCWrite(msg, processor, base, nil)
+			values := map[string]string{}
+			for _, md := range result.GetReply().GetMetadata() {
+				values[md.Name] = md.Value
+			}
+			require.Equal(t, tc.want, values[common.WRITE_OUTCOME_HEADER_NAME])
+			var unknown *common.GRPCWriteOutcomeUnknownError
+			if tc.want == writeOutcomeUnknown {
+				require.ErrorAs(t, err, &unknown)
+				require.Equal(t, strings.ToUpper("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"), values[common.TX_HASH_HEADER_NAME])
+				return
+			}
+			require.Same(t, base, result, "the node's reply goes back as it came")
+			require.NoError(t, err)
+		})
+	}
+}

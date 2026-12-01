@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -111,6 +112,44 @@ func TestGRPCWriteFanoutEvidence(t *testing.T) {
 			_ = client.Invoke(ctx, "/test.v1.Query/Read", []byte{8, 1}, &reply, grpc.ForceCodec(stalledReflectionCodec{}), grpc.Header(&header), grpc.Trailer(&trailer))
 			require.Empty(t, metadata.Join(header, trailer).Get(common.WRITE_OUTCOME_HEADER_NAME))
 			require.Empty(t, metadata.Join(header, trailer).Get(common.TX_HASH_HEADER_NAME))
+		})
+	}
+}
+
+// A copy's INVALID_ARGUMENT beside a copy that may have run: the client gets UNKNOWN with the hash
+// and the outcome, never the node's INVALID_ARGUMENT, whichever copy answers first.
+func TestGRPCWriteInvalidArgumentBesideAMayHaveRunCopyIsUnknown(t *testing.T) {
+	for _, invalidFirst := range []bool{true, false} {
+		t.Run(map[bool]string{true: "INVALID_ARGUMENT first", false: "UNAVAILABLE first"}[invalidFirst], func(t *testing.T) {
+			withFreshRelayHoldoff(t)
+			var calls [2]atomic.Int64
+			answers := []error{status.Error(codes.InvalidArgument, "tx parse error"), status.Error(codes.Unavailable, "node is shutting down")}
+			nodes := make([]grpcReplyLostNode, 2)
+			for i := range nodes {
+				index := i
+				addr := startStalledReflectionNodeAnswering(t, func(method string, body []byte) ([]byte, error) {
+					calls[index].Add(1)
+					if (index == 0) != invalidFirst {
+						time.Sleep(300 * time.Millisecond)
+					}
+					return nil, answers[index]
+				})
+				nodes[i] = grpcReplyLostNode{name: fmt.Sprintf("node-%d", i), addr: addr}
+			}
+			apis := fmt.Sprintf(`{"name":%q,"enabled":true,"compute_units":10,"category":{"stateful":1}}`, cosmosGRPCBroadcastMethod)
+			client := startGRPCRouterWithReceiveLimit(t, "COSMOSHUB", apis, nodes, nil, 0)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			var reply []byte
+			var header, trailer metadata.MD
+			err := client.Invoke(ctx, "/"+cosmosGRPCBroadcastMethod, []byte{10, 3, 1, 2, 3, 16, 2}, &reply, grpc.ForceCodec(stalledReflectionCodec{}), grpc.Header(&header), grpc.Trailer(&trailer))
+			require.Equal(t, codes.Unknown, status.Code(err), "%v", err)
+			require.Contains(t, status.Convert(err).Message(), "OUTCOME_UNKNOWN")
+			md := metadata.Join(header, trailer)
+			require.Equal(t, []string{writeOutcomeUnknown}, md.Get(common.WRITE_OUTCOME_HEADER_NAME))
+			require.NotEmpty(t, md.Get(common.TX_HASH_HEADER_NAME))
+			require.EqualValues(t, 1, calls[0].Load())
+			require.EqualValues(t, 1, calls[1].Load())
 		})
 	}
 }

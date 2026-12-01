@@ -167,7 +167,10 @@ func (rpcss *RPCSmartRouterServer) finishGRPCWrite(msg chainlib.ProtocolMessage,
 			note(writeOutcomeUnknown)
 		}
 	}
-	if legacy && outcome != writeOutcomeAccepted {
+	// The node's own INVALID_ARGUMENT goes back as it came only when no copy was accepted and none
+	// may have run. A copy that may have run makes the write unknown beside it, as the node's own
+	// answer beside such a copy does on JSON-RPC (writeVerdictFor).
+	if legacy && outcome != writeOutcomeAccepted && outcome != writeOutcomeUnknown {
 		return result, cause
 	}
 	if accepted != nil {
