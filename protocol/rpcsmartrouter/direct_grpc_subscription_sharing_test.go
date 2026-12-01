@@ -619,6 +619,13 @@ func newGrpcSubscriptionMessage(t *testing.T) chainlib.ChainMessage {
 // payload — an empty one is the ordinary case for a no-options subscribe.
 func newGrpcSubscriptionMessageWithRequest(t *testing.T, requestData []byte) chainlib.ChainMessage {
 	t.Helper()
+	return newGrpcSubscriptionMessageWithCategory(t, requestData, spectypes.SpecCategory{HangingApi: true})
+}
+
+// newGrpcSubscriptionMessageWithCategory is the same, with control over the API's spec category
+// too: a stateful one makes the subscription a write.
+func newGrpcSubscriptionMessageWithCategory(t *testing.T, requestData []byte, category spectypes.SpecCategory) chainlib.ChainMessage {
+	t.Helper()
 
 	parser, err := chainlib.NewChainParser(spectypes.APIInterfaceGrpc)
 	require.NoError(t, err)
@@ -633,7 +640,7 @@ func newGrpcSubscriptionMessageWithRequest(t *testing.T, requestData []byte) cha
 				Name:         streamingMethodPath,
 				Enabled:      true,
 				ComputeUnits: 10,
-				Category:     spectypes.SpecCategory{HangingApi: true},
+				Category:     category,
 			}},
 			ParseDirectives: []*spectypes.ParseDirective{{
 				FunctionTag: spectypes.FUNCTION_TAG_SUBSCRIBE,
