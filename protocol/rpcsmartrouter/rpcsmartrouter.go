@@ -43,6 +43,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
 	"github.com/magma-Devs/smart-router/protocol/relaycore"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
+	"github.com/magma-Devs/smart-router/protocol/specvalidate"
 	"github.com/magma-Devs/smart-router/protocol/statetracker"
 	"github.com/magma-Devs/smart-router/protocol/tracing"
 	epochstoragetypes "github.com/magma-Devs/smart-router/types/epoch"
@@ -2711,7 +2712,7 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 	// Smart router queries spec once during initialization (no ongoing updates)
 	if len(options.cmdFlags.StaticSpecPaths) > 0 {
 		// Load spec from static file/directory/URL sources
-		writeLock, loadErr := statetracker.LoadStaticSpecs(ctx, chainParser, options.cmdFlags.StaticSpecPaths, *rpcEndpoint, options.cmdFlags.GitHubToken, options.cmdFlags.GitLabToken)
+		loaded, loadErr := statetracker.LoadStaticSpecs(ctx, chainParser, options.cmdFlags.StaticSpecPaths, *rpcEndpoint, options.cmdFlags.GitHubToken, options.cmdFlags.GitLabToken)
 		if loadErr != nil {
 			err = utils.FormatError("failed loading static spec", loadErr, utils.Attribute{Key: "endpoint", Value: rpcEndpoint})
 			errCh <- err
@@ -2719,7 +2720,10 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 		}
 		// The write-method lock's gauge, written for every endpoint, 0 included (MAG-5593): the lock ran
 		// before the first scrape, so an alert reads the value, not an increase.
-		smartRouterMetricsManager.SetSpecLockEnforced(chainID, rpcEndpoint.ApiInterface, metrics.SpecLockRuleStateful, writeLock.Count(rpcEndpoint.ApiInterface))
+		smartRouterMetricsManager.SetSpecLockEnforced(chainID, rpcEndpoint.ApiInterface, metrics.SpecLockRuleStateful, loaded.WriteLock.Count(rpcEndpoint.ApiInterface))
+		// The error policy's boot check, the same way: every reason for every endpoint, 0 included
+		// (PRD §5.6, MAG-5847).
+		smartRouterMetricsManager.SetSpecPolicyFallback(chainID, rpcEndpoint.ApiInterface, specvalidate.Reasons, loaded.Policy.Reason)
 	} else {
 		err = utils.FormatError("no spec source configured; smart router requires --"+common.UseStaticSpecFlag+" to load chain specs", nil, utils.Attribute{Key: "chainID", Value: chainID})
 		errCh <- err
