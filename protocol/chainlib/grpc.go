@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/goccy/go-json"
@@ -47,6 +48,11 @@ type GrpcNodeErrorResponse = routersession.GRPCNodeErrorResponse
 type GrpcChainParser struct {
 	BaseChainParser
 
+	// codecMu orders the writes of registry and codec (setupForConsumer, setupForProvider) against
+	// their reads: the chain's verification retry loop can clone the parser (cloneForValidation)
+	// while its listener is still setting it up, as soon as the chain's store gains a definition a
+	// held url lacked (MAG-5134).
+	codecMu  sync.RWMutex
 	registry *dyncodec.Registry
 	codec    *dyncodec.Codec
 
@@ -105,6 +111,7 @@ func NewGrpcChainParser() (chainParser *GrpcChainParser, err error) {
 // the clone record what it is actually given, and still catches a conflict
 // within that set.
 func (apip *GrpcChainParser) cloneForValidation() *GrpcChainParser {
+	registry, codec := apip.codecs()
 	return &GrpcChainParser{
 		BaseChainParser: BaseChainParser{
 			internalPaths:     apip.internalPaths,
@@ -122,10 +129,25 @@ func (apip *GrpcChainParser) cloneForValidation() *GrpcChainParser {
 			// under the same ws policy as the parser it stands in for.
 			skipWebsocketVerification: apip.SkipWebsocketVerification(),
 		},
-		registry:    apip.registry,
-		codec:       apip.codec,
+		registry:    registry,
+		codec:       codec,
 		descriptors: apip.descriptors,
 	}
+}
+
+// codecs reads the registry and codec block parsing uses, as one pair.
+func (apip *GrpcChainParser) codecs() (*dyncodec.Registry, *dyncodec.Codec) {
+	apip.codecMu.RLock()
+	defer apip.codecMu.RUnlock()
+	return apip.registry, apip.codec
+}
+
+// setCodecs sets the registry block parsing uses, and its codec, as one pair.
+func (apip *GrpcChainParser) setCodecs(registry *dyncodec.Registry) {
+	codec := dyncodec.NewCodec(registry)
+	apip.codecMu.Lock()
+	defer apip.codecMu.Unlock()
+	apip.registry, apip.codec = registry, codec
 }
 
 func (apip *GrpcChainParser) getApiCollection(connectionType, internalPath, addon string) (*spectypes.ApiCollection, error) {
@@ -167,8 +189,7 @@ func (apip *GrpcChainParser) methodInSpec(method string) (switchedOff, subscript
 // it as a streaming method (MAG-4217). Without a source no descriptor resolves, and
 // binary requests parse as NOT_APPLICABLE.
 func (apip *GrpcChainParser) setupForConsumer(reflectionSource grpcproxy.ReflectionSource) {
-	apip.registry = dyncodec.NewRegistry(dyncodec.NewSnapshotRemote(reflectionSource))
-	apip.codec = dyncodec.NewCodec(apip.registry)
+	apip.setCodecs(dyncodec.NewRegistry(dyncodec.NewSnapshotRemote(reflectionSource)))
 }
 
 // setupForProvider builds the registry that backs GrpcMessage.dynamicResolve —
@@ -201,8 +222,7 @@ func (apip *GrpcChainParser) setupForProvider(reflectionConnection *grpc.ClientC
 	if err != nil {
 		return err
 	}
-	apip.registry = dyncodec.NewRegistry(remote)
-	apip.codec = dyncodec.NewCodec(apip.registry)
+	apip.setCodecs(dyncodec.NewRegistry(remote))
 	apip.descriptorConfig = &wanted
 	return nil
 }
@@ -286,7 +306,8 @@ func (apip *GrpcChainParser) ParseMsg(url string, data []byte, connectionType st
 	}
 
 	// A request no node can decode is refused here, once, before any provider is picked.
-	if err := checkGrpcRequestMessage(apip.registry, url, data); err != nil {
+	registry, codec := apip.codecs()
+	if err := checkGrpcRequestMessage(registry, url, data); err != nil {
 		return nil, err
 	}
 
@@ -303,8 +324,8 @@ func (apip *GrpcChainParser) ParseMsg(url string, data []byte, connectionType st
 	grpcMessage := rpcInterfaceMessages.GrpcMessage{
 		Msg:         data,
 		Path:        url,
-		Codec:       apip.codec,
-		Registry:    apip.registry,
+		Codec:       codec,
+		Registry:    registry,
 		BaseMessage: chainproxy.BaseMessage{Headers: metadata, LatestBlockHeaderSetter: settingHeaderDirective},
 	}
 	// The chain's list reads the replies to its write (MAG-5186): what a Sui status means is Sui's to say.
