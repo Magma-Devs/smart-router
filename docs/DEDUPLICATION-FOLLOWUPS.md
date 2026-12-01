@@ -19,8 +19,10 @@ Keep the transport policies separate:
   an individual stream failure does not make the whole channel disposable.
 
 The gRPC shared backoff ladder and WebSocket per-reconnect ladder remain distinct.
-Exhausting either ladder stops dialing; MAG-4873/#646 already fixed unbounded
-redialing. Departed pools and pending-wait cancellation were fixed in #746.
+A WebSocket reconnect gives up when its ladder runs out. A gRPC reconnect waits
+once and dials once; past the ladder's last rung it waits that rung before each
+dial, so running out of rungs does not stop it dialing. MAG-4873/#646 removed the
+redial with no wait. Departed pools and pending-wait cancellation were fixed in #746.
 The per-client WebSocket disconnect watcher remains as recorded in Jira comment
 32310: cancelling `StartSubscription` releases the client.
 
