@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcclient"
 	"github.com/magma-Devs/smart-router/protocol/common"
 )
@@ -13,11 +14,12 @@ import (
 // A subscribe the node refuses, and an error frame it sends on an open subscription, are node
 // errors the router counts like any other (PRD §5.7; MAG-5598): each builds an error record,
 // takes its verdict through the classification order (§3.2), and is counted in
-// smartrouter_errors_total with source="subscription" and in relay_end. Nothing else about the
-// subscription changes: selection, retry, restore, teardown and the url's health stay as they were
-// (every refusal but a 429 counts a failure, noteSubscribeFailure; an error frame ends the
-// subscription with no count). Connect, upgrade and transport failures keep the connection rules
-// and are not counted here.
+// smartrouter_errors_total with source="subscription" and in relay_end. Each endpoint a failover
+// walk asks that refuses is counted once; relay_end names the walk's last attempt, the one its
+// upstream record keeps. Nothing else about the subscription changes: selection, retry, restore,
+// teardown and the url's health stay as they were (noteSubscribeFailure scores a refusal by its
+// verdict; an error frame ends the subscription with no score). Connect, upgrade and transport
+// failures keep the connection rules and are not counted here.
 
 // subscriptionNodeErrorVerdict is the order's verdict on nodeErr: the JSON-RPC error a node answered
 // a subscription request with, or pushed on an open subscription. The record is the one the
@@ -51,6 +53,18 @@ func countSubscriptionNodeError(chainID, apiInterface, method string, isWrite bo
 // subscription: method is the subscribe method, upstream the subscription's provider.
 type subscriptionErrorFrameReporter func(method, upstream string, nodeErr *rpcclient.JsonError, routerError *common.RouterError)
 
+// setWSSubscriptionManager is the server's WebSocket subscription manager. A direct manager is
+// handed the server's error-frame reporter in the same step, so a server never holds one that
+// counts an error frame without writing its relay_end.
+func (rpcss *RPCSmartRouterServer) setWSSubscriptionManager(manager chainlib.WSSubscriptionManager) {
+	rpcss.wsSubscriptionManager = manager
+	if direct, ok := manager.(*DirectWSSubscriptionManager); ok {
+		// An error frame on an open subscription answers no request in flight: the manager
+		// hands it here for its relay_end (MAG-5598).
+		direct.SetErrorFrameReporter(rpcss.reportSubscriptionErrorFrame)
+	}
+}
+
 // reportSubscriptionErrorFrame is the server's subscriptionErrorFrameReporter. The frame answers no
 // request in flight, so the event names no GUID: it is the subscription's provider ending it with a
 // node error, one attempt that reached the client as the subscription's end.
@@ -65,12 +79,15 @@ func (rpcss *RPCSmartRouterServer) buildSubscriptionErrorFrameRelayEnd(method, u
 	end.outcome = relayOutcomeNodeError
 	end.servedBy = upstream
 	end.errorCode = relayEndCode(routerError)
-	end.errorText = relayEndText(nodeErr.Message)
+	// The text a refused subscribe's attempt writes (subscriptionAttempt): a CometBFT -32603 names
+	// its reason in data.
+	text := relayEndText(common.JSONRPCErrorText(nodeErr.Code, nodeErr.Message, nodeErr.Data))
+	end.errorText = text
 	end.attempts = relayEndAttempts{{
 		upstream:         upstream,
 		outcome:          attemptOutcomeNodeError,
 		errorCode:        relayEndCode(routerError),
-		message:          relayEndText(nodeErr.Message),
+		message:          text,
 		nodeCode:         nodeErr.Code,
 		returnedToClient: true,
 		routerError:      routerError,

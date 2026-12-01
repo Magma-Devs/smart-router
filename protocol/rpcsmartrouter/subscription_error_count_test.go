@@ -103,30 +103,55 @@ func TestSubscriptionErrorFrameIsCountedAsTheSubscriptions(t *testing.T) {
 }
 
 // PRD §5.7: a subscribe the node refuses is counted with source="subscription", once, and the url's
-// health counts the refusal as before (noteSubscribeFailure, unchanged): one failure for its url.
+// health counts the refusal as it did before the count (noteSubscribeFailure, unchanged): by its
+// verdict, a refusal that puts the endpoint at fault once, and one that does not (the node lacks the
+// method) not at all.
 func TestRefusedSubscribeIsCountedAsTheSubscriptions(t *testing.T) {
-	srv := newMockSubscriptionServer()
-	srv.rejectSubscribes.Store(true)
-	t.Cleanup(srv.Close)
-	optimizer := &recordingOptimizer{}
-	manager := NewDirectWSSubscriptionManager(getTestMetricsManager(), "jsonrpc", "ETH1", "jsonrpc",
-		[]*common.NodeUrl{{Url: srv.URL()}}, nil, optimizer, nil)
-	t.Cleanup(manager.Close)
-	client := dialIngress(t, manager)
-	counted := captureCountedErrors(t)
+	for _, tc := range []struct {
+		name     string
+		refusal  map[string]interface{}
+		verdict  string
+		failures func(url string) []string
+	}{
+		{
+			name:     "the node lacks the method: not at fault",
+			refusal:  map[string]interface{}{"code": -32601, "message": "the method eth_subscribe does not exist"},
+			verdict:  "NODE_METHOD_NOT_FOUND",
+			failures: func(string) []string { return nil },
+		},
+		{
+			name:     "the node fails it: at fault",
+			refusal:  map[string]interface{}{"code": -32603, "message": "Internal error"},
+			verdict:  "NODE_INTERNAL_ERROR",
+			failures: func(url string) []string { return []string{url} },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withFreshRelayHoldoff(t)
+			srv := newMockSubscriptionServer()
+			srv.rejectSubscribes.Store(true)
+			srv.rejectWith.Store(&tc.refusal)
+			t.Cleanup(srv.Close)
+			optimizer := &recordingOptimizer{}
+			manager := NewDirectWSSubscriptionManager(getTestMetricsManager(), "jsonrpc", "ETH1", "jsonrpc",
+				[]*common.NodeUrl{{Url: srv.URL()}}, nil, optimizer, nil)
+			t.Cleanup(manager.Close)
+			client := dialIngress(t, manager)
+			counted := captureCountedErrors(t)
 
-	request, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": "eth_subscribe", "params": []any{"newHeads"}, "id": 1})
-	require.NoError(t, err)
-	require.NoError(t, client.WriteMessage(websocket.TextMessage, request))
-	_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
-	_, reply, err := client.ReadMessage()
-	require.NoError(t, err)
-	require.Contains(t, string(reply), "upstream rejected subscribe", "the client is refused")
+			request, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": "eth_subscribe", "params": []any{"newHeads"}, "id": 1})
+			require.NoError(t, err)
+			require.NoError(t, client.WriteMessage(websocket.TextMessage, request))
+			_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
+			_, reply, err := client.ReadMessage()
+			require.NoError(t, err)
+			require.Contains(t, string(reply), "upstream rejected subscribe", "the client is refused")
 
-	require.Eventually(t, func() bool { return len(counted()) == 1 }, 2*time.Second, 5*time.Millisecond)
-	got := counted()[0]
-	require.Equal(t, countedError{name: "NODE_METHOD_NOT_FOUND", chainID: "ETH1", apiInterface: spectypes.APIInterfaceJsonRPC, source: common.ErrorSourceSubscription}, got)
-	require.Equal(t, []string{srv.URL()}, optimizer.snapshotFailures(), "the url's health counts the refusal once, as before")
+			require.Eventually(t, func() bool { return len(counted()) == 1 }, 2*time.Second, 5*time.Millisecond)
+			require.Equal(t, []countedError{{name: tc.verdict, chainID: "ETH1", apiInterface: spectypes.APIInterfaceJsonRPC, source: common.ErrorSourceSubscription}}, counted())
+			require.Equal(t, tc.failures(srv.URL()), optimizer.snapshotFailures(), "the url's health counts the refusal by its verdict, as before")
+		})
+	}
 }
 
 // PRD §5.7: the restore's re-subscribe is a subscribe too. When the node drops the socket and then
@@ -176,6 +201,45 @@ func TestRelayEnd_SubscriptionErrorFrame(t *testing.T) {
 	require.Equal(t, attemptOutcomeNodeError, end.attempts[0].outcome)
 	require.Equal(t, -32000, end.attempts[0].nodeCode)
 	require.Equal(t, routerError.Name, end.attempts[0].errorCode)
+	require.Equal(t, "subscription ended by the node", end.attempts[0].message)
+	require.Equal(t, "subscription ended by the node", end.errorText)
+}
+
+// A CometBFT node names its reason for a -32603 in data. The frame's relay_end writes it, as a
+// refused subscribe's attempt does (subscriptionAttempt).
+func TestRelayEnd_SubscriptionErrorFrameWritesCometBFTsReason(t *testing.T) {
+	server := newRelayEndServer(t, "COSMOSHUB", spectypes.APIInterfaceTendermintRPC, nil)
+	nodeErr := &rpcclient.JsonError{Code: -32603, Message: "Internal error", Data: "subscription was cancelled (reason: CometBFT exited)"}
+	routerError := subscriptionNodeErrorVerdict("COSMOSHUB", spectypes.APIInterfaceTendermintRPC, "subscribe", false, nodeErr)
+
+	end := server.buildSubscriptionErrorFrameRelayEnd("subscribe", "node-ws", nodeErr, routerError)
+	const want = "Internal error: subscription was cancelled (reason: CometBFT exited)"
+	require.Equal(t, want, end.errorText)
+	require.Len(t, end.attempts, 1)
+	require.Equal(t, want, end.attempts[0].message)
+}
+
+// The server hands a direct WebSocket manager its error-frame reporter when it takes the manager,
+// so an error frame the manager counts also writes a relay_end through the server (MAG-5598).
+func TestServerWritesTheRelayEndOfASubscriptionErrorFrame(t *testing.T) {
+	read := captureRelayEnds(t)
+	server := newRelayEndServer(t, "ETH1", spectypes.APIInterfaceJsonRPC, ethJsonRPCParser(t))
+	manager := NewDirectWSSubscriptionManager(getTestMetricsManager(), "jsonrpc", "ETH1", "jsonrpc",
+		[]*common.NodeUrl{{Url: "ws://node.example/ws"}}, nil, nil, nil)
+	t.Cleanup(manager.Close)
+
+	server.setWSSubscriptionManager(manager)
+	require.Same(t, manager, server.wsSubscriptionManager)
+	reporter := manager.errorFrameReporter.Load()
+	require.NotNil(t, reporter, "the server handed the manager its reporter")
+
+	nodeErr := &rpcclient.JsonError{Code: -32000, Message: "subscription ended by the node"}
+	(*reporter)("eth_subscribe", "node-ws", nodeErr, subscriptionNodeErrorVerdict("ETH1", spectypes.APIInterfaceJsonRPC, "eth_subscribe", false, nodeErr))
+	var lines []string
+	require.Eventually(t, func() bool { lines = read(); return len(lines) == 1 }, 2*time.Second, 5*time.Millisecond)
+	require.Contains(t, lines[0], `"selection":"subscription"`)
+	require.Contains(t, lines[0], `"served_by":"node-ws"`)
+	require.Contains(t, lines[0], `NODE_SERVER_ERROR`)
 }
 
 // The boot checks' errors are counted, as they were, but with source="boot", so the SLA's

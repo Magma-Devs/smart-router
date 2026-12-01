@@ -192,12 +192,7 @@ func (rpcss *RPCSmartRouterServer) ServeRPCRequests(
 	rpcss.rpcSmartRouterLogs = rpcSmartRouterLogs
 	rpcss.chainParser = chainParser
 	rpcss.sharedState = sharedState
-	rpcss.wsSubscriptionManager = wsSubscriptionManager
-	if direct, ok := wsSubscriptionManager.(*DirectWSSubscriptionManager); ok {
-		// An error frame on an open subscription answers no request in flight: the manager
-		// hands it here for its relay_end (MAG-5598).
-		direct.SetErrorFrameReporter(rpcss.reportSubscriptionErrorFrame)
-	}
+	rpcss.setWSSubscriptionManager(wsSubscriptionManager)
 	rpcss.debugRelays = cmdFlags.DebugRelays
 	rpcss.enableSelectionStats = cmdFlags.EnableSelectionStats
 
