@@ -248,6 +248,11 @@ func (r *GRPCDescriptorResolver) MethodDescriptor(
 	// (resolveService).
 	if IsBackgroundLookup(ctx) {
 		if lastErr := r.recentFailure(service); lastErr != nil {
+			// The caller's own context wins over the held failure too, as it does over a remembered
+			// answer above: a poll the router has ended keeps its cancellation.
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, fmt.Errorf("gRPC descriptor not looked up, the relay had ended: %w", ctxErr)
+			}
 			return r.fromChain(service, methodName, lastErr)
 		}
 	}
@@ -871,6 +876,16 @@ func (r *GRPCDescriptorResolver) nodeListsService(ctx context.Context, cl *grpcr
 // node whose reflection answers that it lacks the method a check calls fails the check.
 func NodeSaysNotDescribed(err error) bool {
 	return definitelyNotDescribed(err) && !servesNoReflection(err)
+}
+
+// LookupAnsweredNotDescribed reports whether a lookup's error is the node's descriptor source
+// answering that it does not describe the symbol: the node's own answer that it lacks the service or
+// the method, or its answer that it serves no reflection to describe anything with
+// (definitelyNotDescribed). A lookup that failed without an answer, a timeout, a rate limit, an
+// unavailable node, is not. A JSON request no node asked could be built for, for such answers alone,
+// is not served in JSON here (MAG-5134).
+func LookupAnsweredNotDescribed(err error) bool {
+	return definitelyNotDescribed(err)
 }
 
 // servesNoReflection reports whether err is a node that does not serve reflection: grpcurl's

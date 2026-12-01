@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"strings"
 	"sync"
 	"testing"
@@ -12,7 +13,9 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
 
 	"github.com/magma-Devs/smart-router/protocol/common"
@@ -53,7 +56,9 @@ func grpcTestCounter(t *testing.T, name string) float64 {
 // every copy of the write not_sent. A not_sent attempt names nothing against its upstream: no
 // error_code (the router's verdict, NODE_UNIMPLEMENTED, reads "not implemented on this node"), and no
 // batch or sent_ms, since nothing went out; its message says why. The client gets the router's own
-// status, UNAVAILABLE with one sentence, in place of the router's raw error under Unknown, and a
+// status, UNIMPLEMENTED with one sentence (every node asked answered that it does not describe the
+// method, as a binary call to it gets from the node), in place of the router's raw error under
+// Unknown, and a
 // reply that names no node, no retry and no participant, since no node received the request; a
 // write's says Router-Write-Outcome: not_sent. A binary request for the same method is sent as it
 // is, and does count: the control that the counters are read.
@@ -95,8 +100,8 @@ func TestGRPCListener_ARequestTheRouterCouldNotBuildCountsAgainstNoProvider(t *t
 		seen := len(read())
 		_, trailer, err := invokeRaw(t, client, method, []byte(`{"id":"7"}`))
 		require.Error(t, err, "%s: no provider can convert the request", method)
-		require.Equal(t, codes.Unavailable, status.Code(err), "%s: %v", method, err)
-		require.Equal(t, common.GRPCRequestNotSentError.Error(), status.Convert(err).Message(), method)
+		require.Equal(t, codes.Unimplemented, status.Code(err), "%s: %v", method, err)
+		require.Equal(t, common.GRPCMethodNotDescribedError.Error(), status.Convert(err).Message(), method)
 		require.NotEmpty(t, trailer.Get(common.GUID_HEADER_NAME), "%s: the reply carries the request id", method)
 		require.Empty(t, trailer.Get(common.PROVIDER_ADDRESS_HEADER_NAME), "%s: no node received it", method)
 		require.Empty(t, trailer.Get(common.RETRY_COUNT_HEADER_NAME), "%s: nothing went out, so nothing was retried", method)
@@ -150,6 +155,48 @@ func TestGRPCListener_ARequestTheRouterCouldNotBuildCountsAgainstNoProvider(t *t
 	require.Error(t, err)
 	require.Eventually(t, func() bool { return counters()[0] > before[0] }, 5*time.Second, 20*time.Millisecond,
 		"a request sent to a provider counts for it")
+}
+
+// A JSON request whose method definition no node asked could look up, for want of an answer rather
+// than for the node's answer that it lacks the method, reaches no node and gets UNAVAILABLE with the
+// router's sentence (MAG-5134): another lookup may succeed. Here every node's reflection is
+// unavailable. A write's reply says it was not sent, and names no node.
+func TestGRPCListener_ARequestWhoseLookupFailedWithoutAnAnswerIsUnavailable(t *testing.T) {
+	var addrs []string
+	for range 2 {
+		addrs = append(addrs, startUnavailableReflectionNode(t))
+	}
+	client, _, _ := startProtobufCheckRouterConfigured(t, nil, undescribedReadMethod, undescribedWriteMethod, addrs...)
+	for _, method := range []string{undescribedReadMethod, undescribedWriteMethod} {
+		_, trailer, err := invokeRaw(t, client, method, []byte(`{"id":"7"}`))
+		require.Equal(t, codes.Unavailable, status.Code(err), "%s: %v", method, err)
+		require.Equal(t, common.GRPCRequestNotSentError.Error(), status.Convert(err).Message(), method)
+		require.Empty(t, trailer.Get(common.PROVIDER_ADDRESS_HEADER_NAME), "%s: no node received it", method)
+		if method == undescribedWriteMethod {
+			require.Equal(t, []string{writeOutcomeNotSent}, trailer.Get(common.WRITE_OUTCOME_HEADER_NAME), "%s: the write was not sent", method)
+		}
+	}
+}
+
+// startUnavailableReflectionNode starts a gRPC node whose reflection answers UNAVAILABLE, and every
+// other method of which answers SERVING.
+func startUnavailableReflectionNode(t *testing.T) string {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	srv := grpc.NewServer(grpc.UnknownServiceHandler(func(_ any, stream grpc.ServerStream) error {
+		if method, _ := grpc.MethodFromServerStream(stream); strings.HasPrefix(method, "/grpc.reflection.") {
+			return status.Error(codes.Unavailable, "reflection is restarting")
+		}
+		request := &healthpb.HealthCheckRequest{}
+		if err := stream.RecvMsg(request); err != nil {
+			return err
+		}
+		return stream.SendMsg(&healthpb.HealthCheckResponse{Status: healthpb.HealthCheckResponse_SERVING})
+	}))
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(srv.Stop)
+	return lis.Addr().String()
 }
 
 // An attempt the router never sent asked no node, so the reply's headers leave it out (MAG-5134). A

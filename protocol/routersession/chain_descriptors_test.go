@@ -267,6 +267,26 @@ func TestResolver_FailedLookupIsHeldOffThenRetried(t *testing.T) {
 	require.Greater(t, settledStreams(t, streams), looked, "looked up again once the window passed")
 }
 
+// A background lookup the router has ended keeps its own cancellation while the service is held off,
+// as a remembered answer does (MAG-5134): a poll that was cancelled reads cancelled, not as a request
+// never sent for want of a definition, which the send path would record as such.
+func TestResolver_ACancelledBackgroundLookupOfAHeldServiceReadsCancelled(t *testing.T) {
+	node, streams := startFailingReflectionNode(t, 0)
+	g := directConnOver(t, node)
+	now := time.Now()
+	g.resolver.now = func() time.Time { return now }
+
+	_, err := resolveInBackground(t, g)
+	require.ErrorIs(t, err, ErrNoMethodDescriptor)
+	settledStreams(t, streams)
+
+	ctx, cancel := context.WithCancel(WithBackgroundLookup(context.Background()))
+	cancel()
+	_, err = g.ResolveMethodDescriptor(ctx, healthCheckPath)
+	require.ErrorIs(t, err, context.Canceled)
+	require.NotErrorIs(t, err, ErrNoMethodDescriptor)
+}
+
 // A customer's request is not held off (MAG-5134): after a failed lookup the next request asks the
 // node again, as it always has, while the router's own lookup in the same window is answered
 // without asking it. Requests that ask at once share one lookup. Whether to hold customers' lookups

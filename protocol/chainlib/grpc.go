@@ -483,6 +483,16 @@ func (apil *GrpcChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 				replyMetadata.Set(common.GUID_HEADER_NAME, msgSeed)
 				return nil, replyMetadata, nil, status.Error(codes.Unimplemented, message)
 			}
+			if errors.Is(err, common.GRPCMethodNotDescribedError) {
+				// A JSON request every provider asked said it does not describe reached no node
+				// (MAG-5134): UNIMPLEMENTED, as a binary call to the method gets from the node, with one
+				// fixed sentence. A write's Router-Write-Outcome: not_sent is among the reply's headers.
+				message := common.GRPCMethodNotDescribedError.Error()
+				apil.logger.LogRequestAndResponse("grpc in/out", true, method, relayBodyForLog(string(reqBody), cmdFlags.DebugRelays), "", message, msgSeed, time.Since(startTime), err)
+				replyMetadata := convertRelayMetaDataToMDMetaData(relayReply.GetMetadata())
+				replyMetadata.Set(common.GUID_HEADER_NAME, msgSeed)
+				return nil, replyMetadata, nil, status.Error(codes.Unimplemented, message)
+			}
 			if errors.Is(err, common.GRPCRequestNotSentError) {
 				// A JSON request the router could build for no provider reached no node (MAG-5134):
 				// UNAVAILABLE with one fixed sentence. The reply's headers say what the router knows,

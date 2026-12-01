@@ -1631,6 +1631,23 @@ func attemptsSent(relayProcessor *relaycore.RelayProcessor) int {
 	return max(0, relayProcessor.GetUsedProviders().SessionsDispatched()-notSent)
 }
 
+// everyAttemptNotDescribed reports whether every attempt of relayProcessor was not sent because its
+// node's descriptor source answered that it does not describe the method, or serves no reflection to
+// describe it with (routersession.LookupAnsweredNotDescribed): an answer, not a lookup that failed
+// without one, so another lookup would answer the same (MAG-5134).
+func everyAttemptNotDescribed(relayProcessor *relaycore.RelayProcessor) bool {
+	_, _, protocolErrors := relayProcessor.GetResultsData()
+	if len(protocolErrors) == 0 {
+		return false
+	}
+	for _, protocolError := range protocolErrors {
+		if !requestNeverSent(protocolError.Err) || !routersession.LookupAnsweredNotDescribed(protocolError.Err) {
+			return false
+		}
+	}
+	return true
+}
+
 // isGRPCWrite reports whether protocolMessage is a write on gRPC, sent to every provider. Of its
 // outcomes the router states one, not_sent (refusedBeforeDispatch); the others are MAG-5128's.
 func isGRPCWrite(protocolMessage chainlib.ProtocolMessage) bool {
@@ -2469,14 +2486,20 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 	// Every attempt was one the router gave up on before sending it (requestNeverSent): no node
 	// received the request (MAG-5134). The reply is the one a request that dispatched nothing gets.
 	// A request whose JSON the method's message does not read stays the caller's mistake, refused
-	// INVALID_ARGUMENT (conversionRefusal); any other is GRPCRequestNotSentError, which the listener
-	// answers UNAVAILABLE in place of the router's raw error under Unknown.
+	// INVALID_ARGUMENT (conversionRefusal). One every provider asked answered it does not describe is
+	// GRPCMethodNotDescribedError, which the listener answers UNIMPLEMENTED, as the node answers a
+	// binary call; any other, a lookup that failed without such an answer, is GRPCRequestNotSentError,
+	// which it answers UNAVAILABLE. Either replaces the router's raw error under Unknown.
 	if err != nil {
 		if refused, ok := refusedBeforeDispatch(); ok {
-			if errors.Is(err, routersession.ErrGRPCRequestNotValidJSON) {
+			switch {
+			case errors.Is(err, routersession.ErrGRPCRequestNotValidJSON):
 				return refused, err
+			case everyAttemptNotDescribed(relayProcessor):
+				return refused, fmt.Errorf("%w: %w", common.GRPCMethodNotDescribedError, err)
+			default:
+				return refused, fmt.Errorf("%w: %w", common.GRPCRequestNotSentError, err)
 			}
-			return refused, fmt.Errorf("%w: %w", common.GRPCRequestNotSentError, err)
 		}
 	}
 
@@ -4554,9 +4577,10 @@ func (rpcss *RPCSmartRouterServer) excludedFromConsensus(url string) bool {
 	return rpcss.headStall.isStalled(url) || rpcss.unverifiedVoter(url)
 }
 
-// unverifiedVoters caches the urls verification holds out of rotation, by pairing generation.
+// unverifiedVoters caches the urls verification holds out of rotation, by pairing generation. Read
+// under its read lock on every tip vote; written once per generation.
 type unverifiedVoters struct {
-	mu         sync.Mutex
+	mu         sync.RWMutex
 	generation uint64
 	read       bool
 	urls       map[string]struct{}
@@ -4572,9 +4596,17 @@ func (rpcss *RPCSmartRouterServer) unverifiedVoter(url string) bool {
 		return false
 	}
 	voters := &rpcss.unverifiedVoters
+	generation := rpcss.sessionManager.PairingGeneration()
+	voters.mu.RLock()
+	if voters.read && voters.generation == generation {
+		_, held := voters.urls[url]
+		voters.mu.RUnlock()
+		return held
+	}
+	voters.mu.RUnlock()
 	voters.mu.Lock()
 	defer voters.mu.Unlock()
-	if generation := rpcss.sessionManager.PairingGeneration(); !voters.read || generation != voters.generation {
+	if !voters.read || voters.generation != generation {
 		voters.urls, voters.generation = rpcss.sessionManager.URLsWithStateReason(routersession.EndpointDisableVerificationInconclusive)
 		voters.read = true
 	}
