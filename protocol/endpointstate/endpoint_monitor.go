@@ -60,8 +60,8 @@ const (
 	EndpointChainTrackerRetryingStart EndpointChainTrackerState = "retrying_start"
 	EndpointChainTrackerStopped       EndpointChainTrackerState = "stopped"
 	// EndpointChainTrackerNotTrackedByDesign is the state of a url that has no tracker on
-	// purpose: it serves only its add-on collections (standalone-addons) and none of them
-	// declares a way to read the head. See EndpointMonitor.untracked (MAG-5349).
+	// purpose: its add-on-only or explicit subscription-only collection has no way
+	// to read the head. See EndpointMonitor.untracked.
 	EndpointChainTrackerNotTrackedByDesign EndpointChainTrackerState = "not_tracked_by_design"
 )
 
@@ -90,8 +90,10 @@ type EndpointMonitor struct {
 	// GET_BLOCKNUM. Such a url has no head to read — a transaction-submit service is the
 	// case that forced this — and the base collection's head request is the very probe
 	// standalone-addons opted out of. A tracker for it could only fail its start and retry
-	// for the life of the url, so none is created. The entry is what makes the decision
-	// (and its one log line) happen once per url instead of once per relay. Guarded by mu;
+	// for the life of the url, so none is created.
+	// An explicit WS-ONLY connection on a custom-head chain is also held here: the
+	// fixed unary head request is outside its subscription-only surface (MAG-5934).
+	// The decision (and its one log line) happens once per url instead of once per relay. Guarded by mu;
 	// a url is in at most one of trackers and untracked.
 	//
 	// The key is the url alone, and two providers can list one url. The entry then stands only
@@ -498,7 +500,7 @@ func (m *EndpointMonitor) GetOrCreateTracker(
 		m.untracked[endpointURL] = map[string]struct{}{headlessShape(endpoint): {}}
 		m.trackerStates[endpointURL] = EndpointChainTrackerNotTrackedByDesign
 		delete(m.trackerLastErrors, endpointURL)
-		utils.FormatInfo("no ChainTracker for endpoint: it serves only add-on collections and none of them declares a way to read the head",
+		utils.FormatInfo("no ChainTracker for endpoint: its served collections declare no way to read the head",
 			utils.LogAttr("endpoint", endpointURL),
 			utils.LogAttr("chainID", m.chainID),
 			utils.LogAttr("apiInterface", m.apiInterface),
@@ -692,9 +694,25 @@ func (m *EndpointMonitor) GetOrCreateTracker(
 // Narrow on purpose. A url that serves the base collection and finds no GET_BLOCKNUM is a
 // broken spec, not a design, and keeps failing loudly through the tracker's start. A chain
 // with a custom wrapper (Solana) does not read the head through the directive at all, so the
-// directive's absence says nothing about it.
+// directive's absence says nothing about an ordinary RPC url. An explicit WS-ONLY
+// connection is different: its subscription ingredient can exclude that unary request.
 func (m *EndpointMonitor) hasNoHeadByDesign(endpoint *routersession.Endpoint) bool {
-	if endpoint == nil || m.chainParser == nil || endpoint.ServesBaseCollection() {
+	if endpoint == nil || m.chainParser == nil {
+		return false
+	}
+	if !chaintracker.PollsHeadBySpecDirective(m.chainID) && m.apiInterface == spectypes.APIInterfaceJsonRPC &&
+		endpoint.InternalPath == "WS-ONLY" && len(endpoint.Addons) == 0 &&
+		(strings.HasPrefix(endpoint.NetworkAddress, "ws://") || strings.HasPrefix(endpoint.NetworkAddress, "wss://")) {
+		// WS-ONLY may be a disabled inheritance ingredient, not an active API
+		// collection. Its SUBSCRIBE directive is inherited by the enabled root.
+		// Do not borrow the root's unary GET_BLOCKNUM for this explicit opt-out.
+		_, subscriptions, ok := m.chainParser.GetParsingByTag(spectypes.FUNCTION_TAG_SUBSCRIBE)
+		if ok && subscriptions != nil {
+			key := chainlib.CollectionKey{ConnectionType: subscriptions.CollectionData.Type, InternalPath: endpoint.InternalPath}
+			return !m.chainParser.IsTagInCollection(spectypes.FUNCTION_TAG_GET_BLOCKNUM, key)
+		}
+	}
+	if endpoint.ServesBaseCollection() {
 		return false
 	}
 	if !chaintracker.PollsHeadBySpecDirective(m.chainID) {
