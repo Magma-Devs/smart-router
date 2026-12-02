@@ -19,6 +19,9 @@ type BaseProtocolMessage struct {
 	directiveHeaders map[string]string
 	relayRequestData *pairingtypes.RelayPrivateData
 	userData         common.UserData
+	// extensionsNotTaken are the extensions a request that holds a write would have taken, named by
+	// its router-extension or added by the router, and was parsed without (SetExtensionsNotTaken).
+	extensionsNotTaken []string
 	// cacheKey memoises HashCacheRequest. The cache lookup and the cache write of one relay run on
 	// different goroutines and must agree on the key, so it is computed once, from the request as
 	// it was first asked for, and the same key is handed to both (MAG-4242).
@@ -166,6 +169,22 @@ func NewProtocolMessage(chainMessage ChainMessage, directiveHeaders map[string]s
 		relayRequestData: relayRequestData,
 		userData:         common.UserData{DappId: dappId, ConsumerIp: consumerIp},
 	}
+}
+
+// SetExtensionsNotTaken records the extensions a request that holds a write would have taken, named
+// by its router-extension or added by the router, and was parsed without (MAG-5232).
+func SetExtensionsNotTaken(protocolMessage ProtocolMessage, names []string) {
+	if bpm, ok := protocolMessage.(*BaseProtocolMessage); ok {
+		bpm.extensionsNotTaken = names
+	}
+}
+
+// ExtensionsNotTaken is what SetExtensionsNotTaken recorded: nil when nothing was.
+func ExtensionsNotTaken(protocolMessage ProtocolMessage) []string {
+	if bpm, ok := protocolMessage.(*BaseProtocolMessage); ok {
+		return bpm.extensionsNotTaken
+	}
+	return nil
 }
 
 // GetCrossValidationParameters parses cross-validation headers from the request.

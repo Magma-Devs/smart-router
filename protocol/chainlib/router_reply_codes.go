@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 
 	"github.com/gofiber/fiber/v2"
+
+	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 )
 
 // RouterReplyCode is one of the router's own errors on JSON-RPC and Tendermint RPC: its name, which
@@ -98,34 +100,55 @@ func ConvertToJsonRpcRouterBatchReply(requestBody []byte, replyFor func(request 
 	return jsonRPCReplyTo(requestBody, func(request []byte) any { return replyFor(request).errorObject() }, routerReplyMarshalFailed)
 }
 
-// jsonRPCReplyTo is the JSON-RPC 2.0 reply to requestBody that carries the error object errorFor
-// gives: one object under the request's id (routerReplyID), or, for a batch, a batch reply (section
-// 6): an array with one object for each request in the batch that has an id, under that id, in the
-// batch's order. A notification, a request with no id, gets none (section 4.1), and a batch of
-// notifications gets no reply at all: nil. A batch that does not parse gets one object with id null.
+// jsonRPCReplyTo is the JSON-RPC reply to requestBody that carries the error object errorFor gives:
+// one object under the request's id (routerReplyID), or, for a batch the parser reads as one
+// (batchMembers), an array with one object for each of its requests that has an id, under that id,
+// in the batch's order. A request with no id gets none, and a batch with no such request gets no
+// reply at all: nil. Any other body that opens an array gets one object with id null.
 func jsonRPCReplyTo(requestBody []byte, errorFor func(request []byte) any, fallback string) []byte {
-	trimmed := bytes.TrimSpace(requestBody)
-	if len(trimmed) == 0 || trimmed[0] != '[' {
-		return marshalOr(fiber.Map{"jsonrpc": "2.0", "id": routerReplyID(requestBody), "error": errorFor(trimmed)}, fallback)
-	}
-	var requests []json.RawMessage
-	if json.Unmarshal(trimmed, &requests) != nil {
-		return marshalOr(fiber.Map{"jsonrpc": "2.0", "id": json.RawMessage("null"), "error": errorFor(nil)}, fallback)
-	}
-	replies := make([]fiber.Map, 0, len(requests))
-	for _, request := range requests {
-		var fields map[string]json.RawMessage
-		if json.Unmarshal(request, &fields) != nil {
-			continue
+	trimmed := bytes.TrimSpace(rpcInterfaceMessages.TrimUTF8BOM(requestBody))
+	members, isBatch := batchMembers(trimmed)
+	if !isBatch {
+		if len(trimmed) > 0 && trimmed[0] == '[' {
+			return marshalOr(fiber.Map{"jsonrpc": "2.0", "id": json.RawMessage("null"), "error": errorFor(nil)}, fallback)
 		}
-		if id, hasID := fields["id"]; hasID {
-			replies = append(replies, fiber.Map{"jsonrpc": "2.0", "id": id, "error": errorFor(request)})
+		return marshalOr(fiber.Map{"jsonrpc": "2.0", "id": routerReplyID(trimmed), "error": errorFor(trimmed)}, fallback)
+	}
+	replies := make([]fiber.Map, 0, len(members))
+	for _, member := range members {
+		if id, hasID := requestID(member); hasID {
+			replies = append(replies, fiber.Map{"jsonrpc": "2.0", "id": id, "error": errorFor(member)})
 		}
 	}
 	if len(replies) == 0 {
 		return nil
 	}
 	return marshalOr(replies, fallback)
+}
+
+// batchMembers is a batch's members the way the parser reads a batch
+// (rpcInterfaceMessages.ParseJsonRPCMsgWithBatchFlag): a UTF-8 byte order mark dropped, and every
+// member of a non-empty array the parser accepts, in order, a null one included. ok is false for any
+// other body: a single request, an empty array, and one the parser refuses.
+func batchMembers(requestBody []byte) (members []json.RawMessage, ok bool) {
+	parsed, isBatch, err := rpcInterfaceMessages.ParseJsonRPCMsgWithBatchFlag(requestBody)
+	if err != nil || !isBatch || len(parsed) == 0 {
+		return nil, false
+	}
+	if json.Unmarshal(rpcInterfaceMessages.TrimUTF8BOM(requestBody), &members) != nil || len(members) != len(parsed) {
+		return nil, false
+	}
+	return members, true
+}
+
+// requestID is a batch member's id, and whether it has one: a null member has none.
+func requestID(member []byte) (json.RawMessage, bool) {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(member, &fields) != nil {
+		return nil, false
+	}
+	id, hasID := fields["id"]
+	return id, hasID
 }
 
 // routerReplyID is the id of the router's own reply to a single request: -1 when there is no body (a

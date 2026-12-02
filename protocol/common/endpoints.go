@@ -50,16 +50,24 @@ const (
 	// its id by its kind, a write with the outcome reply and a read with the router's no-answer error.
 	// No reply carries the value: a router source that declares it is a build that answers a batch so,
 	// which a test suite reading this file can tell apart from one that does not.
-	WRITE_REPLY_PER_REQUEST          = "per-request"
+	WRITE_REPLY_PER_REQUEST = "per-request"
+	// WRITE_ANSWER_FORWARDED_ALLOWLIST names the rule that reads a JSON-RPC or Tendermint RPC write
+	// copy's reply under a status other than a 2xx, 401, 402, 403 and 429 (MAG-5232): it is the node's
+	// answer, which goes back as it came, only when the registry flags its verdict
+	// (RouterError.WriteAnswerForwarded), and a copy that may have run makes the outcome unknown
+	// before a reply that says the slot is used is read. No reply carries the value: a router source
+	// that declares it is a build that reads a write's replies so, which a test suite reading this
+	// file can tell apart from one that does not.
+	WRITE_ANSWER_FORWARDED_ALLOWLIST = "allowlist"
 	IDENTIFIED_NODE_ERROR_HEADER     = "router-identified-node-error"
 	HEDGE_TRIGGERED_HEADER           = "router-hedge-triggered"
 	SMART_ROUTER_VERSION_HEADER_NAME = "Router-Version"
 	// EXTENSION_UNAVAILABLE_HEADER_NAME lists, comma-separated, the extensions the caller asked for
-	// with router-extension that no node on this router offers, or that the request does not take (a
-	// write, and a batch of writes, takes none). The request was served WITHOUT them — e.g. from a
-	// non-archive node — so a caller that needs the extension must not trust the answer (MAG-3935).
-	// An extension the router adds on its own, such as archive for an eth_call deep behind the head,
-	// is never listed: the caller did not ask for it.
+	// with router-extension that no node on this router offers, and, on a request that holds a write,
+	// which takes none, every extension it would have taken, named or added by the router. The request
+	// was served WITHOUT them — e.g. from a non-archive node — so a caller that needs the extension
+	// must not trust the answer (MAG-3935). Otherwise an extension the router adds on its own, such as
+	// archive for an eth_call deep behind the head, is never listed: the caller did not ask for it.
 	EXTENSION_UNAVAILABLE_HEADER_NAME = "Router-Extension-Unavailable"
 	// RELAY_TIMEOUT_APPLIED_HEADER_NAME answers a request that carried router-relay-timeout with the
 	// attempt window the router actually used, as a Go duration (MAG-3600). See
