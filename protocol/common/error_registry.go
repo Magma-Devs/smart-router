@@ -173,6 +173,15 @@ type RouterError struct {
 	// transaction we cannot prove undelivered may already be broadcast.
 	MayHaveReachedNode bool
 
+	// WriteAnswerForwarded reports that a write copy's JSON-RPC reply under a status other than a
+	// 2xx, 401, 402, 403 and 429 with this verdict is the node's answer, which goes back as it came
+	// when no copy may have run (rpcsmartrouter's forwardsWriteAnswer, MAG-5232): the caller's
+	// mistake, the node's word on a method, or the chain's own verdict. A verdict without it leaves
+	// that copy one that may have run, a verdict added later included until it is flagged: a throttle, a
+	// verdict that may have reached the node, EIP-1474's generic -32001 and -32002, what the registry
+	// cannot read, and the transaction already known.
+	WriteAnswerForwarded bool
+
 	// Class and Reason are a chain's own verdict's rulebook class and, on C3, its reason (PRD §2.3,
 	// §4.1, §7 Step 1): set where the verdict is registered, on a verdict that one family's table
 	// names and no other router code does, and the class this verdict's flags give (C2 not

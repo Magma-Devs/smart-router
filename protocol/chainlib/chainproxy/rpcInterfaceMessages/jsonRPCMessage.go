@@ -247,10 +247,7 @@ func (jm JsonrpcMessage) GetError() *rpcclient.JsonError {
 // like [{"id":1,"method":"getblockhash","params":[100]}] which must be treated as batch
 // requests and receive array responses per the JSON-RPC spec.
 func ParseJsonRPCMsgWithBatchFlag(data []byte) (msgRet []JsonrpcMessage, isBatch bool, err error) {
-	// Strip UTF-8 BOM if present — some clients/proxies prepend it.
-	if len(data) >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
-		data = data[3:]
-	}
+	data = TrimUTF8BOM(data)
 
 	// Check if the data is a JSON array (batch request) by looking at the first non-whitespace byte.
 	// This must be done before unmarshaling because json.Unmarshal into a single struct may
@@ -281,6 +278,15 @@ func ParseJsonRPCMsgWithBatchFlag(data []byte) (msgRet []JsonrpcMessage, isBatch
 		msg.ID = []byte("null")
 	}
 	return []JsonrpcMessage{msg}, false, nil
+}
+
+// TrimUTF8BOM drops a UTF-8 byte order mark at the start of data, which some clients and proxies
+// prepend to a request.
+func TrimUTF8BOM(data []byte) []byte {
+	if len(data) >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
+		return data[3:]
+	}
+	return data
 }
 
 // firstNonWhitespaceByte returns the first byte in data that is not
