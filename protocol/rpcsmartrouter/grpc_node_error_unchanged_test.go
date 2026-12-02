@@ -164,9 +164,8 @@ func TestGRPCNodeErrorMessageReachesTheClientAsWritten(t *testing.T) {
 }
 
 // The operator's key is withheld wherever the node repeats it, in the message as in the details,
-// and nothing else of the answer changes. A refusal of the request that echoes the key: a refusal
-// of the router's credentials passes no text at all
-// (TestGRPCNodeErrorThatRefusesTheRoutersCredentialsReachesTheClientWithoutItsText).
+// and nothing else of the answer changes. A refusal of the request that echoes the key; a refusal of
+// the router is masked the same way (TestGRPCNodeErrorThatRefusesTheRouterReachesTheClientUnchanged).
 func TestGRPCNodeErrorMasksTheKeyInMessageAndDetails(t *testing.T) {
 	const key = "mag5129-endtoend-key-58c1f0"
 	utils.RegisterSecrets(key)
@@ -275,25 +274,42 @@ func TestGRPCNodeErrorFromEveryProviderReachesTheClientAsOneNodesReply(t *testin
 	require.Equal(t, len(nodes), providersAsked, "every provider answered, so there were details of three nodes to mix")
 }
 
-// A node's refusal of the router's credentials (PermissionDenied, Unauthenticated) reaches the client
-// as UNAVAILABLE with the router's sentence, and with neither the node's message nor its details, as
-// a stream the node ends that way does (MAG-5129): the client can do nothing about it, and the node's
-// text can describe the router's key, which the masking finds only where it is configured or sits in
-// a url. RESOURCE_EXHAUSTED passes through unchanged, as on main: a throttle the client backs off on,
-// or grpc-go's own "received message larger than max", which it fixes by asking for less. A refusal of
-// the request itself passes through whole too (TestGRPCNodeErrorReachesTheClientUnchanged).
-func TestGRPCNodeErrorThatRefusesTheRoutersCredentialsReachesTheClientWithoutItsText(t *testing.T) {
+// A node's refusal of the router (PermissionDenied, Unauthenticated) reaches the client as the node
+// sent it: the same code, message and details, with the operator's key withheld wherever the node
+// repeats it, as any node error (MAG-5129). A node's reply is never rewritten, and a client asking
+// every provider gets the node's own status and message. RESOURCE_EXHAUSTED passes through unchanged
+// too: a throttle the client backs off on, or grpc-go's own "received message larger than max",
+// which it fixes by asking for less. A stream the node ends with one of these still ends UNAVAILABLE,
+// as on main (upstreamRefusal).
+func TestGRPCNodeErrorThatRefusesTheRouterReachesTheClientUnchanged(t *testing.T) {
+	const key = "mag5129-refused-router-key-7d2e"
+	utils.RegisterSecrets(key)
 	for _, code := range []codes.Code{codes.PermissionDenied, codes.Unauthenticated} {
 		t.Run(code.String(), func(t *testing.T) {
-			answer := nodeStatus(t, code, "key sk-unconfigured-4f1c is not allowed",
-				&errdetails.ErrorInfo{Reason: "KEY_REVOKED", Domain: "node.example", Metadata: map[string]string{"key": "sk-unconfigured-4f1c"}})
+			answer := nodeStatus(t, code, "this plan does not allow the method",
+				&errdetails.ErrorInfo{Reason: "PLAN_LIMIT", Domain: "node.example", Metadata: map[string]string{"plan": "free"}})
 
 			_, _, callErr := callRouterOverGRPC(t, startAnsweringGRPCNode(t, answer, nil, nil))
 
 			got := status.Convert(callErr)
-			require.Equal(t, codes.Unavailable, got.Code())
-			require.Equal(t, routersession.RouterRefusedMessage, got.Message(), "not the node's text")
-			require.Empty(t, got.Details(), "nor its details")
+			require.Equal(t, code, got.Code(), "the node's code, %v", callErr)
+			require.Equal(t, "this plan does not allow the method", got.Message(), "the node's text, as it wrote it")
+			requireSameDetails(t, answer, got)
+		})
+		t.Run(code.String()+" with the operator's key", func(t *testing.T) {
+			answer := nodeStatus(t, code, "api key "+key+" is revoked",
+				&errdetails.ErrorInfo{Reason: "API_KEY_REVOKED", Domain: "node.example", Metadata: map[string]string{"api_key": key}})
+
+			_, _, callErr := callRouterOverGRPC(t, startAnsweringGRPCNode(t, answer, nil, nil))
+
+			got := status.Convert(callErr)
+			require.Equal(t, code, got.Code())
+			require.Equal(t, "api key "+utils.RedactedMark+" is revoked", got.Message())
+			require.Len(t, got.Details(), 1)
+			info, ok := got.Details()[0].(*errdetails.ErrorInfo)
+			require.True(t, ok, "detail 0 is %T", got.Details()[0])
+			require.Equal(t, "API_KEY_REVOKED", info.GetReason())
+			require.Equal(t, map[string]string{"api_key": utils.RedactedMark}, info.GetMetadata())
 		})
 	}
 	for name, message := range map[string]string{

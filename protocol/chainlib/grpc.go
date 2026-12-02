@@ -535,14 +535,10 @@ func (apil *GrpcChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 		nodeError := &GrpcNodeErrorResponse{}
 		unMarshalingError := json.Unmarshal(relayReply.Data, nodeError)
 		if unMarshalingError == nil {
-			// The node's status as it answered: code, message and details (MAG-5129). A refusal of the
-			// router itself, its credentials or its quota, passes neither its message nor its details,
-			// as a stream the node ends that way does not (routersession.RouterRefusalStatus).
-			answered := nodeError.Status()
-			if refusal, refusesTheRouter := routersession.RouterRefusalStatus(answered.Code()); refusesTheRouter {
-				return nil, headersToReply, trailersToReply, refusal.Err()
-			}
-			return nil, headersToReply, trailersToReply, answered.Err()
+			// The node's status as it answered: code, message and details, the router's credentials
+			// withheld (MAG-5129). A node's refusal of the router (PermissionDenied, Unauthenticated)
+			// passes the same way: a node's reply is never rewritten.
+			return nil, headersToReply, trailersToReply, nodeError.Status().Err()
 		}
 		return relayReply.Data, headersToReply, trailersToReply, nil
 	}

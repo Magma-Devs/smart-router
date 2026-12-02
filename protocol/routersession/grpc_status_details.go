@@ -36,27 +36,6 @@ func (r *GRPCNodeErrorResponse) Status() *status.Status {
 	return status.FromProto(withDetails)
 }
 
-// RouterRefusedMessage is the one sentence a client's single-reply call ends with, under UNAVAILABLE,
-// when the node refused the router's credentials (RouterRefusalStatus), as a stream the node ends
-// that way ends with its own.
-const RouterRefusedMessage = "upstream refused the request"
-
-// RouterRefusalStatus is the status a client's single-reply call ends with when the node refused the
-// router's credentials (PermissionDenied, Unauthenticated): UNAVAILABLE with RouterRefusedMessage, as
-// on a stream, and none of the node's message or details, which can describe the router's key where
-// the masking does not find it (MAG-5129). The client can do nothing about such a refusal. ok is
-// false for any other status, which passes on as the node sent it (ClientStatus): ResourceExhausted
-// among them, a throttle the client backs off on, or grpc-go's own "received message larger than
-// max", which the client fixes by asking for less.
-func RouterRefusalStatus(code codes.Code) (st *status.Status, ok bool) {
-	switch code {
-	case codes.PermissionDenied, codes.Unauthenticated:
-		return status.New(codes.Unavailable, RouterRefusedMessage), true
-	default:
-		return nil, false
-	}
-}
-
 // ClientStatus is the status a client gets for st, a node's status the router passes on: st's code,
 // its message with the router's secrets withheld (utils.RedactSecrets), and its details with their
 // credentials withheld (redactStatusDetails), as a unary node error's are (MAG-5129). The streaming

@@ -941,9 +941,9 @@ func (dgm *DirectGRPCSubscriptionManager) listenForUpstreamMessages(
 // that request and can fix it, or retry on what the details say (an ErrorInfo reason). An error
 // about the router's own credentials or quota (PermissionDenied, Unauthenticated, ResourceExhausted)
 // ends the client's stream with Unavailable instead: the client can do nothing about it, and the
-// upstream's text can describe the router's key. A single-reply call ends that way for the
-// credentials alone (routersession.RouterRefusalStatus). Any other error is not a refusal and goes
-// to a restore.
+// upstream's text can describe the router's key. This is main's handling, kept until streams have
+// rules of their own; a single-reply call passes all three on as the node sent them, the router's
+// credentials withheld (MAG-5129). Any other error is not a refusal and goes to a restore.
 func upstreamRefusal(err error) (error, bool) {
 	st, ok := status.FromError(err)
 	if !ok {
