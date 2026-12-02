@@ -2,6 +2,8 @@ package routersession
 
 import (
 	"bytes"
+	"regexp"
+	"strings"
 
 	"github.com/magma-Devs/smart-router/utils"
 	// Registers the google.rpc detail types (ErrorInfo, BadRequest, RetryInfo, ...), so
@@ -37,13 +39,13 @@ func (r *GRPCNodeErrorResponse) Status() *status.Status {
 }
 
 // ClientStatus is the status a client gets for st, a node's status the router passes on: st's code,
-// its message with the router's secrets withheld (utils.RedactSecrets), and its details with their
-// credentials withheld (redactStatusDetails), as a unary node error's are (MAG-5129). The streaming
-// path ends a client's stream with it when the node refuses the request.
+// its message with the router's secrets withheld (utils.RedactSecrets), and its details masked for
+// st's code (redactStatusDetails), as a unary node error's are (MAG-5129). The streaming path ends a
+// client's stream with it when the node refuses the request.
 func ClientStatus(st *status.Status) *status.Status {
 	passed := st.Proto()
 	passed.Message = utils.RedactSecrets(passed.GetMessage())
-	passed.Details = redactStatusDetails(passed.GetDetails())
+	passed.Details = redactStatusDetails(st.Code(), passed.GetDetails())
 	return status.FromProto(passed)
 }
 
@@ -67,25 +69,31 @@ func marshalStatusDetails(details []*anypb.Any) []byte {
 // a type url in a detail reaches the caller as the node wrote it, which utils.RedactSecrets, the
 // message's masking, would cut as if it were a url (MAG-5129).
 //
+// On a status about the router's own account, PERMISSION_DENIED, UNAUTHENTICATED or
+// RESOURCE_EXHAUSTED (accountStatusCodes), the account the details name is masked the same way: a
+// project number, a consumer id, an account email (detailMasker.accounts). The code, the message and
+// the rest of the details pass as the node sent them (MAG-5134, Part III §4 and §6).
+//
 // A detail of a type the router knows has every string in it masked in place (redactMessage), and
 // is encoded again only when one changed. What cannot be read as text — bytes, a field the
 // router's copy of the type does not know, a detail of a type it does not know at all — is kept as
 // sent when masking its bytes as text changes nothing, and the detail is left off otherwise. A
-// detail that holds no credential comes back byte for byte.
-func redactStatusDetails(details []*anypb.Any) []*anypb.Any {
+// detail that holds nothing to mask comes back byte for byte.
+func redactStatusDetails(code codes.Code, details []*anypb.Any) []*anypb.Any {
 	if len(details) == 0 {
 		return nil
 	}
+	masker := detailMasker{accounts: accountStatusCodes[code]}
 	kept := make([]*anypb.Any, 0, len(details))
 	for _, detail := range details {
 		message, err := detail.UnmarshalNew()
 		if err != nil {
-			if value := detail.GetValue(); bytesHoldNoSecret(value) {
+			if value := detail.GetValue(); masker.bytesHoldNothing(value) {
 				kept = append(kept, detail)
 			}
 			continue
 		}
-		changed, keep := redactMessage(message.ProtoReflect(), 0)
+		changed, keep := masker.redactMessage(message.ProtoReflect(), 0)
 		if !keep {
 			continue
 		}
@@ -112,24 +120,24 @@ const maxNestedAnyDepth = 8
 // reports a change. keep is false when m holds a secret that cannot be masked in place — in bytes,
 // or in a field or a nested Any the router cannot read — or nests Anys deeper than
 // maxNestedAnyDepth; the detail is then left off.
-func redactMessage(m protoreflect.Message, anyDepth int) (changed, keep bool) {
-	if !bytesHoldNoSecret(m.GetUnknown()) {
+func (masker detailMasker) redactMessage(m protoreflect.Message, anyDepth int) (changed, keep bool) {
+	if !masker.bytesHoldNothing(m.GetUnknown()) {
 		return false, false
 	}
 	if m.Descriptor().FullName() == anyFullName {
-		return redactNestedAny(m, anyDepth+1)
+		return masker.redactNestedAny(m, anyDepth+1)
 	}
 	keep = true
 	m.Range(func(field protoreflect.FieldDescriptor, value protoreflect.Value) bool {
 		var fieldChanged bool
 		switch {
 		case field.IsList():
-			fieldChanged, keep = redactList(field, value.List(), anyDepth)
+			fieldChanged, keep = masker.redactList(field, value.List(), anyDepth)
 		case field.IsMap():
-			fieldChanged, keep = redactMap(field, value.Map(), anyDepth)
+			fieldChanged, keep = masker.redactMap(field, value.Map(), anyDepth)
 		default:
 			var masked protoreflect.Value
-			masked, fieldChanged, keep = redactValue(field, value, anyDepth)
+			masked, fieldChanged, keep = masker.redactValue(field, value, anyDepth)
 			if keep && fieldChanged {
 				m.Set(field, masked)
 			}
@@ -141,9 +149,9 @@ func redactMessage(m protoreflect.Message, anyDepth int) (changed, keep bool) {
 }
 
 // redactList masks every element of a repeated field (redactValue).
-func redactList(field protoreflect.FieldDescriptor, list protoreflect.List, anyDepth int) (changed, keep bool) {
+func (masker detailMasker) redactList(field protoreflect.FieldDescriptor, list protoreflect.List, anyDepth int) (changed, keep bool) {
 	for i := 0; i < list.Len(); i++ {
-		masked, elementChanged, elementKeep := redactValue(field, list.Get(i), anyDepth)
+		masked, elementChanged, elementKeep := masker.redactValue(field, list.Get(i), anyDepth)
 		if !elementKeep {
 			return changed, false
 		}
@@ -156,9 +164,11 @@ func redactList(field protoreflect.FieldDescriptor, list protoreflect.List, anyD
 }
 
 // redactMap masks every value of a map field (redactValue), and every string key: a node chooses
-// its keys as freely as its values (ErrorInfo.metadata). A masked key replaces the entry after the
-// walk, since a map may change only under its current key while it is ranged.
-func redactMap(field protoreflect.FieldDescriptor, entries protoreflect.Map, anyDepth int) (changed, keep bool) {
+// its keys as freely as its values (ErrorInfo.metadata). On a status about the router's account, an
+// ErrorInfo metadata value whose key names the account is masked whole (accountMetadataKey). A
+// masked key replaces the entry after the walk, since a map may change only under its current key
+// while it is ranged.
+func (masker detailMasker) redactMap(field protoreflect.FieldDescriptor, entries protoreflect.Map, anyDepth int) (changed, keep bool) {
 	type entry struct {
 		key   protoreflect.MapKey
 		value protoreflect.Value
@@ -169,13 +179,16 @@ func redactMap(field protoreflect.FieldDescriptor, entries protoreflect.Map, any
 		return true
 	})
 	for _, e := range all {
-		masked, entryChanged, entryKeep := redactValue(field.MapValue(), e.value, anyDepth)
+		masked, entryChanged, entryKeep := masker.redactValue(field.MapValue(), e.value, anyDepth)
 		if !entryKeep {
 			return changed, false
 		}
+		if masker.accounts && field.FullName() == errorInfoMetadata && accountMetadataKey(e.key.String()) && e.value.String() != utils.RedactedMark {
+			masked, entryChanged = protoreflect.ValueOfString(utils.RedactedMark), true
+		}
 		key := e.key
 		if field.MapKey().Kind() == protoreflect.StringKind {
-			if text := utils.RedactCredentials(key.String()); text != key.String() {
+			if text := masker.maskText(key.String()); text != key.String() {
 				entries.Clear(key)
 				key = protoreflect.ValueOfString(text).MapKey()
 				entryChanged = true
@@ -189,19 +202,19 @@ func redactMap(field protoreflect.FieldDescriptor, entries protoreflect.Map, any
 	return changed, true
 }
 
-// redactValue masks one value of field: a string through utils.RedactCredentials, a message in place
+// redactValue masks one value of field: a string through maskText, a message in place
 // (redactMessage, so masked is the value itself). changed reports a change, and keep false a secret
 // that cannot be masked in place: bytes are not text, so bytes that hold one leave the detail off.
-func redactValue(field protoreflect.FieldDescriptor, value protoreflect.Value, anyDepth int) (masked protoreflect.Value, changed, keep bool) {
+func (masker detailMasker) redactValue(field protoreflect.FieldDescriptor, value protoreflect.Value, anyDepth int) (masked protoreflect.Value, changed, keep bool) {
 	switch field.Kind() {
 	case protoreflect.StringKind:
-		if text := utils.RedactCredentials(value.String()); text != value.String() {
+		if text := masker.maskText(value.String()); text != value.String() {
 			return protoreflect.ValueOfString(text), true, true
 		}
 	case protoreflect.BytesKind:
-		return value, false, bytesHoldNoSecret(value.Bytes())
+		return value, false, masker.bytesHoldNothing(value.Bytes())
 	case protoreflect.MessageKind, protoreflect.GroupKind:
-		changed, keep := redactMessage(value.Message(), anyDepth)
+		changed, keep := masker.redactMessage(value.Message(), anyDepth)
 		return value, changed, keep
 	}
 	return value, false, true
@@ -211,7 +224,7 @@ func redactValue(field protoreflect.FieldDescriptor, value protoreflect.Value, a
 // type url. The type url is left as sent: it reads as a url ("type.googleapis.com/google.rpc.
 // ErrorInfo"), and masking would cut it. A message of a type the router cannot decode is kept only
 // when its bytes hold nothing to withhold.
-func redactNestedAny(m protoreflect.Message, anyDepth int) (changed, keep bool) {
+func (masker detailMasker) redactNestedAny(m protoreflect.Message, anyDepth int) (changed, keep bool) {
 	if anyDepth > maxNestedAnyDepth {
 		return false, false
 	}
@@ -220,9 +233,9 @@ func redactNestedAny(m protoreflect.Message, anyDepth int) (changed, keep bool) 
 	carried := &anypb.Any{TypeUrl: m.Get(typeURLField).String(), Value: m.Get(valueField).Bytes()}
 	inner, err := carried.UnmarshalNew()
 	if err != nil {
-		return false, bytesHoldNoSecret(carried.GetValue())
+		return false, masker.bytesHoldNothing(carried.GetValue())
 	}
-	innerChanged, innerKeep := redactMessage(inner.ProtoReflect(), anyDepth)
+	innerChanged, innerKeep := masker.redactMessage(inner.ProtoReflect(), anyDepth)
 	if !innerKeep || !innerChanged {
 		return false, innerKeep
 	}
@@ -234,12 +247,84 @@ func redactNestedAny(m protoreflect.Message, anyDepth int) (changed, keep bool) 
 	return true, true
 }
 
-// bytesHoldNoSecret reports whether masking b as text (utils.RedactCredentialsBytes) would leave it
-// as it is. Bytes cannot be masked in place, since the text in them cannot be told from the rest. A
-// type url inside them ("type.googleapis.com/google.rpc.ErrorInfo", as a vendor detail wrapping a
-// standard one carries) is not a credential, and keeps the detail.
-func bytesHoldNoSecret(b []byte) bool {
-	return bytes.Equal(utils.RedactCredentialsBytes(b), b)
+// bytesHoldNothing reports whether masking b as text (maskText) would leave it as it is. Bytes cannot
+// be masked in place, since the text in them cannot be told from the rest. A type url inside them
+// ("type.googleapis.com/google.rpc.ErrorInfo", as a vendor detail wrapping a standard one carries)
+// is not a credential, and keeps the detail.
+func (masker detailMasker) bytesHoldNothing(b []byte) bool {
+	if !bytes.Equal(utils.RedactCredentialsBytes(b), b) {
+		return false
+	}
+	return !masker.accounts || maskAccountText(string(b)) == string(b)
+}
+
+// detailMasker masks a node's status details for the client (redactStatusDetails): their credentials
+// always, and with accounts, the router's account they name as well.
+type detailMasker struct {
+	accounts bool
+}
+
+// maskText masks the credentials in s (utils.RedactCredentials) and, with accounts, the account
+// identifiers in it (maskAccountText).
+func (masker detailMasker) maskText(s string) string {
+	s = utils.RedactCredentials(s)
+	if masker.accounts {
+		s = maskAccountText(s)
+	}
+	return s
+}
+
+// accountStatusCodes are the codes whose status is about the router's own account: its credentials
+// refused, or its quota spent. Their details name the account (a project number, a consumer id, an
+// account email), which is the router's, and is masked as its credentials are (MAG-5134).
+var accountStatusCodes = map[codes.Code]bool{
+	codes.PermissionDenied:  true,
+	codes.Unauthenticated:   true,
+	codes.ResourceExhausted: true,
+}
+
+// errorInfoMetadata is ErrorInfo's metadata map, whose values accountMetadataKey reads by key.
+const errorInfoMetadata protoreflect.FullName = "google.rpc.ErrorInfo.metadata"
+
+// accountMetadataKey reports whether an ErrorInfo metadata key names the account its value holds:
+// "consumer", "project", "projectNumber", "containerInfo", "account", "serviceAccount", "email",
+// "principal", "owner", "customer", "billingAccount", in any case and spelling.
+func accountMetadataKey(key string) bool {
+	normalized := strings.Map(func(r rune) rune {
+		if r == '_' || r == '-' || r == '.' {
+			return -1
+		}
+		return r
+	}, strings.ToLower(key))
+	for _, word := range []string{"consumer", "project", "container", "account", "email", "principal", "owner", "customer", "billing"} {
+		if strings.Contains(normalized, word) {
+			return true
+		}
+	}
+	return false
+}
+
+var (
+	// accountEmail is an email address: an account's, in a detail about the router's account.
+	accountEmail = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}`)
+	// accountReference is an account named by its kind and id: "projects/123", "project:my-app",
+	// "project_number:123", a url's "?project=123", "consumers/…", "billingAccounts/…",
+	// "serviceAccounts/…", "organizations/…", "folders/…". The kind and its separator are kept, and
+	// the id is masked.
+	accountReference = regexp.MustCompile(`(?i)\b((?:projects?|project_?(?:number|id)|consumers?|accounts?|billing_?accounts?|service_?accounts?|organizations?|folders?)[/:=])([^/?#&\s'",;()\[\]{}<>]+)`)
+)
+
+// maskAccountText masks the account identifiers in s: every email address, and the id of every
+// account reference (accountReference). The rest of s is kept as written.
+func maskAccountText(s string) string {
+	s = accountEmail.ReplaceAllString(s, utils.RedactedMark)
+	return accountReference.ReplaceAllStringFunc(s, func(match string) string {
+		groups := accountReference.FindStringSubmatch(match)
+		if groups[2] == utils.RedactedMark {
+			return match
+		}
+		return groups[1] + utils.RedactedMark
+	})
 }
 
 var anyFullName = (&anypb.Any{}).ProtoReflect().Descriptor().FullName()

@@ -35,7 +35,7 @@ func mustAny(t *testing.T, m proto.Message) *anypb.Any {
 func TestRedactStatusDetails_CleanDetailsComeBackAsSent(t *testing.T) {
 	info := mustAny(t, &errdetails.ErrorInfo{Reason: "ABOVE_LATEST_AVAILABLE", Domain: "node.example", Metadata: map[string]string{"latest": "100"}})
 	retry := mustAny(t, &errdetails.RetryInfo{})
-	got := redactStatusDetails([]*anypb.Any{info, retry})
+	got := redactStatusDetails(codes.InvalidArgument, []*anypb.Any{info, retry})
 	require.Len(t, got, 2)
 	require.Same(t, info, got[0])
 	require.Same(t, retry, got[1])
@@ -51,7 +51,7 @@ func TestRedactStatusDetails_MasksTheKeyInEveryStringField(t *testing.T) {
 	info := &errdetails.ErrorInfo{Reason: "API_KEY_INVALID", Domain: "node.example", Metadata: map[string]string{"key": detailsTestKey, "plan": "free"}}
 	sent := []*anypb.Any{mustAny(t, badRequest), mustAny(t, info)}
 
-	got := redactStatusDetails(sent)
+	got := redactStatusDetails(codes.InvalidArgument, sent)
 
 	require.Len(t, got, 2)
 	require.Equal(t, sent[0].GetTypeUrl(), got[0].GetTypeUrl())
@@ -72,7 +72,7 @@ func TestRedactStatusDetails_LeavesANestedAnyWhole(t *testing.T) {
 	nested := mustAny(t, &errdetails.ErrorInfo{Reason: "INNER"})
 	sent := mustAny(t, &spb.Status{Message: "outer " + detailsTestKey, Details: []*anypb.Any{nested}})
 
-	got := redactStatusDetails([]*anypb.Any{sent})
+	got := redactStatusDetails(codes.InvalidArgument, []*anypb.Any{sent})
 
 	require.Len(t, got, 1)
 	var outer spb.Status
@@ -102,7 +102,7 @@ func TestRedactStatusDetails_MasksTheDetailsADetailWraps(t *testing.T) {
 	clean := mustAny(t, &errdetails.ErrorInfo{Reason: "CLEAN"})
 	sent := mustAny(t, &spb.Status{Message: "wrapped", Details: []*anypb.Any{inner, clean}})
 
-	got := redactStatusDetails([]*anypb.Any{sent})
+	got := redactStatusDetails(codes.InvalidArgument, []*anypb.Any{sent})
 
 	require.Len(t, got, 1)
 	require.False(t, holdsTheKey(t, got))
@@ -124,7 +124,7 @@ func TestRedactStatusDetails_ReadsThroughADetailOfTypeAny(t *testing.T) {
 	carriesKey := mustAny(t, mustAny(t, &errdetails.DebugInfo{Detail: "GET https://node.example/v2/" + detailsTestKey}))
 	clean := mustAny(t, mustAny(t, &errdetails.ErrorInfo{Reason: "CLEAN"}))
 
-	got := redactStatusDetails([]*anypb.Any{carriesKey, clean})
+	got := redactStatusDetails(codes.InvalidArgument, []*anypb.Any{carriesKey, clean})
 
 	require.Len(t, got, 2)
 	require.False(t, holdsTheKey(t, got))
@@ -141,7 +141,7 @@ func TestRedactStatusDetails_ReadsThroughADetailOfTypeAny(t *testing.T) {
 func TestRedactStatusDetails_MasksMapKeys(t *testing.T) {
 	sent := mustAny(t, &errdetails.ErrorInfo{Reason: "API_KEY_INVALID", Metadata: map[string]string{detailsTestKey: "unknown", "plan": "free"}})
 
-	got := redactStatusDetails([]*anypb.Any{sent})
+	got := redactStatusDetails(codes.InvalidArgument, []*anypb.Any{sent})
 
 	require.Len(t, got, 1)
 	var info errdetails.ErrorInfo
@@ -168,7 +168,7 @@ func TestRedactStatusDetails_LeavesOffWhatItCannotMask(t *testing.T) {
 		cleanUnknown,
 	}
 
-	got := redactStatusDetails(sent)
+	got := redactStatusDetails(codes.InvalidArgument, sent)
 
 	require.Len(t, got, 2)
 	require.Same(t, cleanBytes, got[0])
@@ -187,7 +187,7 @@ func TestRedactStatusDetails_ReadsNestedAnysToABound(t *testing.T) {
 	}
 	withinBound, beyondBound := nest(maxNestedAnyDepth), nest(maxNestedAnyDepth+1)
 
-	got := redactStatusDetails([]*anypb.Any{withinBound, beyondBound})
+	got := redactStatusDetails(codes.InvalidArgument, []*anypb.Any{withinBound, beyondBound})
 
 	require.Len(t, got, 1)
 	require.Same(t, withinBound, got[0])
@@ -199,7 +199,7 @@ func TestRedactStatusDetails_UnknownTypeKeptOnlyWithoutASecret(t *testing.T) {
 	clean := &anypb.Any{TypeUrl: "type.googleapis.com/vendor.v1.Opaque", Value: []byte{0x0a, 0x03, 'a', 'b', 'c'}}
 	withKey := &anypb.Any{TypeUrl: "type.googleapis.com/vendor.v1.Opaque", Value: append([]byte{0x0a, byte(len(detailsTestKey))}, detailsTestKey...)}
 
-	got := redactStatusDetails([]*anypb.Any{clean, withKey})
+	got := redactStatusDetails(codes.InvalidArgument, []*anypb.Any{clean, withKey})
 
 	require.Len(t, got, 1)
 	require.Same(t, clean, got[0])
@@ -216,7 +216,7 @@ func TestRedactStatusDetails_KeepsMethodNamesAndTypeURLs(t *testing.T) {
 	vendor := &anypb.Any{TypeUrl: "type.googleapis.com/vendor.v1.Wrapped", Value: protowire.AppendBytes(protowire.AppendTag(nil, 1, protowire.BytesType), wrappedBytes)}
 	help := mustAny(t, &errdetails.Help{Links: []*errdetails.Help_Link{{Description: "errors", Url: "https://docs.sui.io/guides/errors#above-latest"}}})
 
-	got := redactStatusDetails([]*anypb.Any{withMethod, vendor, help})
+	got := redactStatusDetails(codes.InvalidArgument, []*anypb.Any{withMethod, vendor, help})
 
 	require.Len(t, got, 3, "every detail is kept")
 	require.Same(t, withMethod, got[0], "a method name is not a credential")
@@ -298,4 +298,170 @@ func TestClientStatus_MasksTheKeyInTheMessageAndTheDetails(t *testing.T) {
 	require.True(t, isInfo)
 	require.Equal(t, "API_KEY_INVALID", info.GetReason())
 	require.Equal(t, utils.RedactedMark, info.GetMetadata()["key"], "the details are masked")
+}
+
+// accountDetails are the details a quota or credential refusal from a Google-style API carries: the
+// account they name (a project number, an account email) beside what the client needs to read the
+// refusal.
+func accountDetails(t *testing.T) []*anypb.Any {
+	t.Helper()
+	return []*anypb.Any{
+		mustAny(t, &errdetails.ErrorInfo{Reason: "RATE_LIMIT_EXCEEDED", Domain: "googleapis.com", Metadata: map[string]string{
+			"consumer":      "projects/123456789",
+			"containerInfo": "123456789",
+			"activationUrl": "https://console.developers.google.com/apis/api/node.googleapis.com/overview?project=123456789",
+			"quota_metric":  "node.googleapis.com/requests",
+			"quota_limit":   "RequestsPerMinutePerProject",
+			"service":       "node.googleapis.com",
+		}}),
+		mustAny(t, &errdetails.QuotaFailure{Violations: []*errdetails.QuotaFailure_Violation{
+			{Subject: "project:123456789", Description: "Requests per minute"},
+			{Subject: "plan", Description: "per-second limit"},
+		}}),
+		mustAny(t, &errdetails.ResourceInfo{ResourceType: "service", ResourceName: "node.googleapis.com", Owner: "user:ops@example.com", Description: "enabled by ops@example.com"}),
+		mustAny(t, &errdetails.Help{Links: []*errdetails.Help_Link{{Description: "quotas", Url: "https://console.cloud.google.com/iam-admin/quotas?project=123456789&service=node"}}}),
+		mustAny(t, &errdetails.RetryInfo{}),
+	}
+}
+
+// namesTheAccount reports whether the project number or the account email is anywhere in details as
+// the client receives them.
+func namesTheAccount(t *testing.T, details []*anypb.Any) bool {
+	t.Helper()
+	for _, detail := range details {
+		encoded, err := proto.Marshal(detail)
+		require.NoError(t, err)
+		if bytes.Contains(encoded, []byte("123456789")) || bytes.Contains(encoded, []byte("ops@example.com")) {
+			return true
+		}
+	}
+	return false
+}
+
+// A status about the router's own account, PERMISSION_DENIED, UNAUTHENTICATED or RESOURCE_EXHAUSTED,
+// has the account its details name masked as a credential is: the project number and the account
+// email, wherever a detail holds them. Every other field reaches the client as the node sent it, and
+// a detail that names no account comes back byte for byte (MAG-5134).
+func TestRedactStatusDetails_MasksTheAccountOnAStatusAboutTheRoutersAccount(t *testing.T) {
+	require.True(t, namesTheAccount(t, accountDetails(t)), "premise: the details name the account")
+	for _, code := range []codes.Code{codes.PermissionDenied, codes.Unauthenticated, codes.ResourceExhausted} {
+		t.Run(code.String(), func(t *testing.T) {
+			sent := accountDetails(t)
+			got := redactStatusDetails(code, sent)
+
+			require.Len(t, got, len(sent), "every detail is kept")
+			require.False(t, namesTheAccount(t, got))
+
+			var info errdetails.ErrorInfo
+			require.NoError(t, got[0].UnmarshalTo(&info))
+			require.Equal(t, "RATE_LIMIT_EXCEEDED", info.GetReason())
+			require.Equal(t, "googleapis.com", info.GetDomain())
+			require.Equal(t, map[string]string{
+				"consumer":      utils.RedactedMark,
+				"containerInfo": utils.RedactedMark,
+				"activationUrl": "https://console.developers.google.com/apis/api/node.googleapis.com/overview?project=" + utils.RedactedMark,
+				"quota_metric":  "node.googleapis.com/requests",
+				"quota_limit":   "RequestsPerMinutePerProject",
+				"service":       "node.googleapis.com",
+			}, info.GetMetadata())
+
+			var quota errdetails.QuotaFailure
+			require.NoError(t, got[1].UnmarshalTo(&quota))
+			require.Equal(t, "project:"+utils.RedactedMark, quota.GetViolations()[0].GetSubject())
+			require.Equal(t, "Requests per minute", quota.GetViolations()[0].GetDescription())
+			require.Equal(t, "plan", quota.GetViolations()[1].GetSubject(), "a subject that names no account is kept")
+
+			var resource errdetails.ResourceInfo
+			require.NoError(t, got[2].UnmarshalTo(&resource))
+			require.Equal(t, "service", resource.GetResourceType())
+			require.Equal(t, "node.googleapis.com", resource.GetResourceName())
+			require.Equal(t, "user:"+utils.RedactedMark, resource.GetOwner())
+			require.Equal(t, "enabled by "+utils.RedactedMark, resource.GetDescription())
+
+			var help errdetails.Help
+			require.NoError(t, got[3].UnmarshalTo(&help))
+			require.Equal(t, "quotas", help.GetLinks()[0].GetDescription())
+			require.Equal(t, "https://console.cloud.google.com/iam-admin/quotas?project="+utils.RedactedMark+"&service=node", help.GetLinks()[0].GetUrl())
+
+			require.Same(t, sent[4], got[4], "a detail that names no account comes back as sent")
+		})
+	}
+}
+
+// Any other status is about the request or the node, not the router's account: the account its
+// details name passes as the node sent it. Credentials are masked as on every status, and a detail
+// that holds none comes back byte for byte.
+func TestRedactStatusDetails_PassesTheAccountOnAnyOtherStatus(t *testing.T) {
+	for _, code := range []codes.Code{codes.InvalidArgument, codes.FailedPrecondition, codes.NotFound, codes.Unavailable, codes.Internal} {
+		sent := accountDetails(t)
+		got := redactStatusDetails(code, sent)
+		require.Len(t, got, len(sent), code.String())
+
+		var info errdetails.ErrorInfo
+		require.NoError(t, got[0].UnmarshalTo(&info))
+		require.Equal(t, "projects/123456789", info.GetMetadata()["consumer"], code.String())
+		require.Equal(t, "123456789", info.GetMetadata()["containerInfo"], code.String())
+		require.Same(t, sent[1], got[1], "%s: the quota violation's subject is kept", code)
+		require.Same(t, sent[2], got[2], "%s: the resource's owner and the email are kept", code)
+		require.Same(t, sent[4], got[4], code.String())
+	}
+}
+
+// A detail the router cannot read is kept only when its bytes hold nothing to mask: on a status about
+// the router's account, one whose bytes name the account is left off, as one holding a credential is.
+func TestRedactStatusDetails_LeavesOffAnUnreadableDetailNamingTheAccount(t *testing.T) {
+	naming := &anypb.Any{TypeUrl: "type.googleapis.com/vendor.v1.Opaque", Value: append([]byte{0x0a, 18}, "projects/123456789"...)}
+	clean := &anypb.Any{TypeUrl: "type.googleapis.com/vendor.v1.Opaque", Value: []byte{0x0a, 0x03, 'a', 'b', 'c'}}
+
+	got := redactStatusDetails(codes.ResourceExhausted, []*anypb.Any{naming, clean})
+	require.Len(t, got, 1)
+	require.Same(t, clean, got[0])
+
+	got = redactStatusDetails(codes.InvalidArgument, []*anypb.Any{naming, clean})
+	require.Len(t, got, 2, "on any other status it is kept")
+}
+
+// The unary reply (handleGRPCError) and a stream's ending status (ClientStatus) mask the account the
+// same way, and leave the node's code and message as sent.
+func TestNodeStatusAboutTheRoutersAccount_IsMaskedOnEveryPath(t *testing.T) {
+	sent, err := status.New(codes.ResourceExhausted, "Quota exceeded for quota metric 'Requests'").WithDetails(
+		&errdetails.ErrorInfo{Reason: "RATE_LIMIT_EXCEEDED", Domain: "googleapis.com", Metadata: map[string]string{"consumer": "projects/123456789", "service": "node.googleapis.com"}})
+	require.NoError(t, err)
+	readInfo := func(st *status.Status) *errdetails.ErrorInfo {
+		require.Equal(t, codes.ResourceExhausted, st.Code())
+		require.Equal(t, "Quota exceeded for quota metric 'Requests'", st.Message())
+		require.Len(t, st.Details(), 1)
+		info, isInfo := st.Details()[0].(*errdetails.ErrorInfo)
+		require.True(t, isInfo)
+		return info
+	}
+
+	resp, callErr := (&GRPCDirectRPCConnection{}).handleGRPCError(context.Background(), sent.Err(), nil, nil, grpcCallAnswered)
+	require.Error(t, callErr)
+	var body GRPCNodeErrorResponse
+	require.NoError(t, json.Unmarshal(resp.Data, &body))
+	unary := readInfo(body.Status())
+	require.Equal(t, map[string]string{"consumer": utils.RedactedMark, "service": "node.googleapis.com"}, unary.GetMetadata())
+
+	stream := readInfo(ClientStatus(sent))
+	require.Equal(t, map[string]string{"consumer": utils.RedactedMark, "service": "node.googleapis.com"}, stream.GetMetadata())
+}
+
+// maskAccountText masks an account's id where text names it, and leaves text that names none, a
+// method name or a type url among it, as written.
+func TestMaskAccountText(t *testing.T) {
+	for text, want := range map[string]string{
+		"projects/123456789":                         "projects/" + utils.RedactedMark,
+		"project:my-app-42":                          "project:" + utils.RedactedMark,
+		"consumer 'project_number:123456789'":        "consumer 'project_number:" + utils.RedactedMark + "'",
+		"https://x.example/v1?project=123&region=eu": "https://x.example/v1?project=" + utils.RedactedMark + "&region=eu",
+		"billingAccounts/0X0X0X-0X0X0X":              "billingAccounts/" + utils.RedactedMark,
+		"contact ops@example.com now":                "contact " + utils.RedactedMark + " now",
+		"sui.rpc.v2.LedgerService/GetCheckpoint":     "sui.rpc.v2.LedgerService/GetCheckpoint",
+		"type.googleapis.com/google.rpc.ErrorInfo":   "type.googleapis.com/google.rpc.ErrorInfo",
+		"Requests per minute":                        "Requests per minute",
+		"projects/" + utils.RedactedMark:             "projects/" + utils.RedactedMark,
+	} {
+		require.Equal(t, want, maskAccountText(text), text)
+	}
 }

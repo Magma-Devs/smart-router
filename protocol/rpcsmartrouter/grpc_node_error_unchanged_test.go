@@ -333,8 +333,8 @@ func TestGRPCNodeErrorThatRefusesTheRouterReachesTheClientUnchanged(t *testing.T
 // grpc-go wrote it, with the sizes, as on main (MAG-5129): the same request fails the same way however
 // long the client backs off, and the text says what to cut. A node's grpc-go server answers a request
 // larger than it takes this way, and the router's own client a reply larger than it takes. A throttle
-// beside it passes on as the node wrote it too (Avi's ruling of 12-01: every ResourceExhausted
-// passes through unchanged).
+// beside it passes on as the node wrote it too, as main and the rulebook pass every ResourceExhausted,
+// with the router's credentials and the account its details name masked (MAG-5134).
 func TestGRPCNodeErrorOverASizeLimitReachesTheClientAsWritten(t *testing.T) {
 	for _, message := range []string{
 		"grpc: received message larger than max (5242880 vs. 4194304)",

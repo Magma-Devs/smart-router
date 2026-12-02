@@ -2570,7 +2570,7 @@ func (g *GRPCDirectRPCConnection) handleGRPCError(ctx context.Context, err error
 	if statusErr, ok := status.FromError(err); ok {
 		errorCode = uint32(statusErr.Code())
 		errorMessage = statusErr.Message()
-		errorDetails = marshalStatusDetails(redactStatusDetails(statusErr.Proto().GetDetails()))
+		errorDetails = marshalStatusDetails(redactStatusDetails(statusErr.Code(), statusErr.Proto().GetDetails()))
 	} else {
 		errorMessage = err.Error()
 	}
