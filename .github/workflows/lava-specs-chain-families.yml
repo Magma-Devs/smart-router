@@ -6,7 +6,10 @@ name: lava-specs chain families
 # rootChainFamilies, or when a chain is Bitcoin without importing BTC. It also
 # runs the family check (TestLavaSpecRowsMatchTheRouterFamilies, PRD §8.2,
 # MAG-5607): each chain's lava-specs error rows give the verdicts its family's
-# rows on main give it, until the switch deletes the family tables.
+# rows on main give it, until the switch deletes the family tables. And it runs
+# the spec validator (cmd/specvalidate, PRD §4, MAG-5604) over lava-specs main:
+# the specs the next router image bundles (MAG-5601, #868), so a section the
+# router would refuse at boot shows here first.
 #
 # Not a required check, on purpose. lava-specs main moves on its own: between
 # 2026-08-31 and 2026-11-08 it added 12 specs that import nothing (seven
@@ -74,3 +77,19 @@ jobs:
       - name: Check the write-method table covers every stateful api in lava-specs
         if: ${{ !cancelled() }}
         run: go test ./utils/keeper -run '^TestWriteMethodsTableCoversLavaSpecs$' -count=1 -v
+
+      # The spec validator over lava-specs main, the specs the next router image bundles (MAG-5601):
+      # every chain's errors section, with the sections it imports, against the rules the router
+      # enforces at boot (PRD §4, MAG-5604). Each finding prints with its rule, once, on the spec
+      # whose section breaks it. The router refuses that section at boot and runs the chain on its
+      # own rules, and every chain that imports it with it (dependency_invalid). A 4.1/imports
+      # finding, an import that does not exist, stops those chains' boot instead.
+      #
+      # Built, then run: `go run` reports every non-zero exit as 1. Exit 1 is findings. Exit 2 is a
+      # spec file the validator could not read or decode (named on stderr; the other files are
+      # still validated and their findings printed), or no spec found at all.
+      - name: Validate lava-specs main's errors sections
+        if: ${{ !cancelled() }}
+        run: |
+          go build -o "$RUNNER_TEMP/specvalidate" ./cmd/specvalidate
+          "$RUNNER_TEMP/specvalidate" "$LAVA_SPECS_DIR"
