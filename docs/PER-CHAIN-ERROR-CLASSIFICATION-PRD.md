@@ -1,4 +1,4 @@
-# Per-chain error classification in lava-specs (MAG-4910, revision 13)
+# Per-chain error classification in lava-specs (MAG-4910, revision 14)
 
 Implementation spec. Approval, by Nimrod or Tom: the **contract**, which freezes `schema_version` 1
 so MAG-4898 can start on it: the `errors` section, rows, shapes, classes and reasons, write verdicts
@@ -18,7 +18,8 @@ revision of it. The full reasoning and revision history are in PR #661's commits
 the tags, the change log per tag, pinned loading of a tenant's own source and the dashboard view of
 the loaded version; this spec delivers the compatibility file, the release pair, the bundled commit
 and the loaded-source log and gauge (§6), and MAG-2673 is done before spec rows act on live traffic
-(§7 Step 2).
+(§7 Step 2). Until MAG-2673 lands, each router image bundles lava-specs main as of its build (Avi
+and Nimrod, 1 Dec 2026; §6).
 
 **Decisions that depart from the ticket** (MAG-4910 updated 17 and 24 Nov 2026):
 
@@ -630,10 +631,10 @@ text, with the two exceptions step 2 and step 3 name.
 
 ### 5.4 Bundled policies only (v1)
 
-- The router reads error policies only from the specs it bundles: the lava-specs commit its release
-  names (`specs/SPEC_COMMIT`, §6). A loaded source (`--use-static-spec`, a URL or a folder)
-  supplies api definitions only. Its `errors` sections are ignored, and the router logs each chain
-  whose loaded section differs from the bundled one.
+- The router reads error policies only from the specs it bundles: the lava-specs commit its image
+  was built with (`SPEC_COMMIT` in the image, §6). A loaded source (`--use-static-spec`, a URL or
+  a folder) supplies api definitions only. Its `errors` sections are ignored, and the router logs
+  each chain whose loaded section differs from the bundled one.
 - The trade: a new or changed row reaches routers only with a release that bundles it (a lava-specs
   PR, then the next router release; on-prem with the next pair). Over the boot validator, signing
   would prove product approved each write verdict in any source a router loads; bundling proves it
@@ -666,7 +667,8 @@ chain on its bundled spec. Error policies are the bundled ones in every case (§
   4.1, 4.3, 5 and 6), logged as reduced coverage; its dependants with it, unrelated chains
   untouched. A chain with no rows, its own or inherited, is not reduced coverage: it runs on the
   router's own rules with no gauge and no alert (CANTO in Step 1, and every chain outside the six
-  families). Release CI runs the same validation, so this is a guard, not a path.
+  families). lava-specs CI runs the same validation on every spec PR, and router CI runs it over
+  lava-specs main (§6), so this is a guard, not a path.
   The §5.2 signatures and the XRPL reader are router code and apply in every state, whole-source
   failure included; a write copy left without its chain's rows is judged by the day-one rules
   (§5.2), the safe direction.
@@ -702,18 +704,29 @@ keep the connection rules.
 - `schema_version` changes only when an older router can't read the format; the class vocabulary
   is part of the format. `compatibility.json` at the lava-specs root:
   `{ "schema_versions": { "1": { "min_router": "v1.8.0" } } }`.
-- Each router release names one lava-specs commit in `specs/SPEC_COMMIT` and ships its files.
-  `make specs` fills `specs/` from it; CI compares byte-for-byte. Router CI runs the validator over
-  every bundled section. `grpctest.json` moves to a test fixture directory. Release notes name the
-  pair.
+- Until MAG-2673 lands, each router image bundles lava-specs main as of its build (Avi and Nimrod,
+  1 Dec 2026). Both image builds pull it: the release image (`.goreleaser.yaml`'s `dockers_v2`,
+  `docker/Dockerfile.release`, linux/amd64 and linux/arm64) and the CI image (`smartrouter.yml`,
+  `docker/Dockerfile.ci`). The build resolves main to one commit and fetches that commit, so every
+  architecture's image carries the same one, and ships its files with a `SPEC_COMMIT` beside them.
+  The ref is a build argument, default `main`: a rebuild passes the commit its release named, and a
+  spec PR's commit can be bundled for a test. The image's label and the release notes name the
+  commit; the pair is the router version and that commit.
+- Nothing is committed in the router repo, so nothing has to match a commit. The repo's `specs/`
+  folder is not the bundle: it stays the test and example specs the local compose and tests use.
+- Router CI runs the validator over lava-specs main, beside the family check
+  (`lava-specs-chain-families.yml`), not required, for that workflow's reason: lava-specs main moves
+  on its own.
+- Graduation to `latest` re-tags the prerelease's image without rebuilding it
+  (`graduate-latest.yml`), so `latest` runs the commit the prerelease ran.
 - Tags, the change log per tag, pinned loading of a tenant's own source and the dashboard view of
-  the loaded version are MAG-2673's (Nimrod, in the epic). Once it lands, `SPEC_COMMIT` is the
-  commit of the tag the release names, and the release notes name the tag.
+  the loaded version are MAG-2673's (Nimrod, in the epic). Once it lands, the image build pulls the
+  tag the release names instead of main, and the release notes name the tag.
 - No `--use-static-spec` → bundled specs (today the router refuses to start,
   `CreateSmartRouterEndpoint`). `--use-static-spec` still takes any URL or folder, unpinned: its api
   definitions load as today under the write-method lock (§5.3), and its `errors` sections are
-  ignored (§5.4). So a spec PR's rows are tested against a router whose `specs/` holds the PR's
-  commit (`make specs` from it), never through `--use-static-spec`.
+  ignored (§5.4). So a spec PR's rows are tested against a router image built with the ref
+  argument set to the PR's commit, never through `--use-static-spec`.
 - At boot the router logs the spec source it loaded (bundled, a URL or a folder) and the commit it
   resolved to, and exports `smartrouter_spec_source_info{kind, source, commit}` = 1. The commit is
   the bundled `SPEC_COMMIT`, the commit a repository archive names, or `unknown` (a folder without
@@ -742,9 +755,9 @@ keep the connection rules.
    them): infra's SLA query (`docs/SLA-QUERIES.md`), its `scripts/investigate.py`, and the
    dashboard's error pivots (`apps/api/src/services/metrics-detail.ts`); otherwise probes, boot,
    polls and subscriptions land in the SLA's error number.
-3. Bundled specs and fallback: `compatibility.json`, `SPEC_COMMIT`, `make specs`,
-   folder-matches-commit check, bundled specs in the image, source fallback, the loaded-source log
-   and gauge (§6, §5.6); the Helm default and its fleet rollout (§6; MAG-5601).
+3. Bundled specs and fallback: `compatibility.json`, the image builds pulling lava-specs main
+   with its `SPEC_COMMIT`, source fallback, the loaded-source log and gauge (§6, §5.6); the Helm
+   default and its fleet rollout (§6; MAG-5601).
 4. The validator: `cmd/specvalidate`, the schema, `spec_guards.yml` jobs, owner-review and evidence
    checks (§4, §8.1); the router-owned set exported with each verdict's class and reason, and the
    class checks (§4.1).
@@ -1062,7 +1075,7 @@ description names the rule (`stateful`).
 | Source evidence and production examples for migrated rows; the R&D owners team for verdict, class, reason and shape review | Step 1 |
 | Signing, so a policy can act from any source (§5.4): MAG-5612, a later ticket | rows must reach routers faster than releases |
 | The Helm default's fleet rollout (§6), MAG-5601's chart and infra steps: the chart-bump cadence, and the serving-probe catalog built at the bundled commit | Step 0's bundled specs reach the fleet |
-| MAG-2673 (Nimrod, in the epic): tags, a change log per tag, pinned loading of a tenant's own source and the dashboard view of the loaded version; a prerequisite for rows acting on live traffic (Omer, 17 Nov; §6) | Step 2 `reads` |
+| MAG-2673 (Nimrod, in the epic): tags, a change log per tag, pinned loading of a tenant's own source and the dashboard view of the loaded version; until it lands, each image bundles lava-specs main as of its build (Avi and Nimrod, 1 Dec; §6); a prerequisite for rows acting on live traffic (Omer, 17 Nov; §6) | Step 2 `reads` |
 | `source=~"client\|"` in infra's `docs/SLA-QUERIES.md` and `scripts/investigate.py` and in the dashboard's error pivots (§7 Step 0): MAG-5598's infra and dashboard steps, before its router step | Step 0's `source` label ships |
 | Signature, duplicate and shape candidates per interface (§5.2, §2.4): MAG-4898's evidence for each | each ships |
 | create-spec agent keeps unknown keys in update modes by construction; new-chain mode needs a template (MAG-4898 part 3); add a test in `scripts/test_*.sh` | Step 3 |
@@ -1139,4 +1152,6 @@ MAG-5095 (GraphQL: MAG-5121 to MAG-5123); MAG-5232 (writes on every interface); 
 inside a node's text); MAG-5246 (chain families from imports, #734); MAG-4448 (a caller's mistake
 inside a 5xx, #723). The record (§3.1) takes whatever those tasks land. Revision 10 follows
 Nimrod's review of revision 9 (PR #661, 18 Nov): contract-first approval, bundled policies only,
-the loaded-commit log and gauge, and Step 0's order.
+the loaded-commit log and gauge, and Step 0's order. Revision 14 records the 1 Dec interim (Avi
+and Nimrod): until MAG-2673 lands, the image build pulls lava-specs main, in place of a
+`specs/SPEC_COMMIT` committed in the router repo (§5.4, §5.6, §6, §7).

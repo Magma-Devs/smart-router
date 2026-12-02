@@ -1,4 +1,4 @@
-package statetracker
+package staticspec
 
 import (
 	"context"
@@ -52,7 +52,7 @@ func loadPolicy(t *testing.T, chainID string, specs ...string) (LoadReport, spec
 	inner, err := chainlib.NewChainParser(spectypes.APIInterfaceJsonRPC)
 	require.NoError(t, err)
 	parser := &recordingParser{ChainParser: inner}
-	report, err := LoadStaticSpecs(context.Background(), parser, []string{dir},
+	report, err := Load(context.Background(), parser, []string{dir},
 		routersession.RPCEndpoint{ChainID: chainID, ApiInterface: spectypes.APIInterfaceJsonRPC}, "", "")
 	require.NoError(t, err, "a section that fails never fails the boot: the chain loads on the router's own rules")
 	require.Len(t, parser.set, 1)
@@ -149,7 +149,7 @@ func TestStaticSpecLoadOfASpecWithASectionKeepsItsRows(t *testing.T) {
 	chainParser, err := chainlib.NewChainParser(spectypes.APIInterfaceJsonRPC)
 	require.NoError(t, err)
 	parser := &recordingParser{ChainParser: chainParser}
-	report, err := LoadStaticSpecs(context.Background(), parser, []string{"../specvalidate/testdata/specs/solana.json"},
+	report, err := Load(context.Background(), parser, []string{"../specvalidate/testdata/specs/solana.json"},
 		routersession.RPCEndpoint{ChainID: "SOLANA", ApiInterface: spectypes.APIInterfaceJsonRPC}, "", "")
 	require.NoError(t, err)
 	require.False(t, report.Policy.Fallback(), "%v", report.Policy.Findings)

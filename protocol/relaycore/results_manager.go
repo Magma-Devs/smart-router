@@ -274,9 +274,20 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 	if !response.RelayResult.ReplyCheckedClean() {
 		foundError, errorMessage = protocolMessage.CheckResponseError(response.RelayResult.Reply.Data, response.RelayResult.StatusCode)
 	}
-	if foundError && rp.notFoundIsAnswer && response.RelayResult.IsNotFoundAnswer {
-		foundError = false
-		response.RelayResult.IsNodeError = false
+	// A not-found answer (common.RelayResult.IsNotFoundAnswer) is an answer under cross-validation and
+	// a node error otherwise, so that one more provider is asked. A JSON-RPC null for a block named
+	// by its number (MAG-5933) is clean bytes that only its sender knows to be a not-found, so the
+	// flag decides there, and the verdict is the sender's: the provider does not hold the block.
+	nullNotFound := false
+	if response.RelayResult.IsNotFoundAnswer {
+		switch {
+		case rp.notFoundIsAnswer:
+			foundError = false
+			response.RelayResult.IsNodeError = false
+		case !foundError:
+			foundError, nullNotFound = true, true
+			errorMessage = "the provider answered null for a block named by its number"
+		}
 	}
 	if foundError {
 		// The checker's own words, before the fallbacks below stand the body in for a missing message:
@@ -366,6 +377,9 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 		// MAG-5248's (JSON-RPC), MAG-5254's (REST) and MAG-5132's (gRPC). The chain's policy (nil here)
 		// arrives with MAG-5606 and MAG-5609.
 		nodeClassified := ownClassification
+		if nullNotFound {
+			nodeClassified = common.RouterErrorNodeDataNotHeld
+		}
 		if rowReader, ok := protocolMessage.GetRPCMessage().(chainRowVerdictReader); ok && nodeClassified == nil {
 			nodeClassified = rowReader.ChainRowVerdict(response.RelayResult.Reply.Data)
 		}

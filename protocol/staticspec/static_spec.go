@@ -1,4 +1,4 @@
-package statetracker
+package staticspec
 
 import (
 	"context"
@@ -59,7 +59,7 @@ type LoadReport struct {
 	Policy specvalidate.ChainResult
 }
 
-// LoadStaticSpecs loads specs from multiple sources and aggregates them, expands the endpoint's spec with
+// Load sets chainParser's spec to rpcEndpoint's chain, loaded from specPaths and aggregated, expanded with
 // the write-method lock applied (speckeeper.ExpandSpecWithWriteLock), checks the chain's error policy
 // (specvalidate.Chain) and reports both. A chain whose policy fails loads without its `errors`
 // section: it runs on the router's own rules, logged as reduced coverage (PRD §5.6).
@@ -77,7 +77,7 @@ type LoadReport struct {
 //
 // For remote repositories, the appropriate token (githubToken or gitlabToken) is used for authentication.
 // smart-router loads specs statically; empty specPaths is an error (there is no live blockchain fallback).
-func LoadStaticSpecs(ctx context.Context, chainParser chainlib.ChainParser, specPaths []string, rpcEndpoint routersession.RPCEndpoint, githubToken string, gitlabToken string) (LoadReport, error) {
+func Load(ctx context.Context, chainParser chainlib.ChainParser, specPaths []string, rpcEndpoint routersession.RPCEndpoint, githubToken string, gitlabToken string) (LoadReport, error) {
 	if len(specPaths) == 0 {
 		return LoadReport{}, utils.FormatError("no spec paths provided", nil,
 			utils.LogAttr("chain_id", rpcEndpoint.ChainID))
@@ -172,13 +172,6 @@ func LoadStaticSpecs(ctx context.Context, chainParser chainlib.ChainParser, spec
 
 	chainParser.SetSpec(*spec)
 	return LoadReport{WriteLock: writeLock, Policy: policy}, nil
-}
-
-// RegisterForSpecUpdatesOrSetStaticSpecsWithToken is LoadStaticSpecs for a caller that does not publish
-// the boot gauges (the write-method lock's, the error policy's): the health command and the tests.
-func RegisterForSpecUpdatesOrSetStaticSpecsWithToken(ctx context.Context, chainParser chainlib.ChainParser, specPaths []string, rpcEndpoint routersession.RPCEndpoint, githubToken string, gitlabToken string) error {
-	_, err := LoadStaticSpecs(ctx, chainParser, specPaths, rpcEndpoint, githubToken, gitlabToken)
-	return err
 }
 
 // loadAllSpecsFromSource loads all specs from a single source without expansion.

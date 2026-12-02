@@ -1,4 +1,4 @@
-package statetracker
+package staticspec
 
 import (
 	"context"
@@ -24,7 +24,7 @@ func loadLockedSpec(t *testing.T, chainID, apiInterface, specJSON string) (chain
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "locked.json"), []byte(specJSON), 0o600))
 	chainParser, err := chainlib.NewChainParser(apiInterface)
 	require.NoError(t, err)
-	report, err := LoadStaticSpecs(context.Background(), chainParser, []string{"../../specs/", dir},
+	report, err := Load(context.Background(), chainParser, []string{"../../specs/", dir},
 		routersession.RPCEndpoint{ChainID: chainID, ApiInterface: apiInterface}, "", "")
 	require.NoError(t, err)
 	return chainParser, report.WriteLock
@@ -125,7 +125,7 @@ func TestStaticSpecLoadForcesAClearedWriteStateful(t *testing.T) {
 func TestStaticSpecLoadReportsNothingForcedOnAWellMarkedSpec(t *testing.T) {
 	chainParser, err := chainlib.NewChainParser(spectypes.APIInterfaceJsonRPC)
 	require.NoError(t, err)
-	report, err := LoadStaticSpecs(context.Background(), chainParser, []string{"../../specs/"},
+	report, err := Load(context.Background(), chainParser, []string{"../../specs/"},
 		routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: spectypes.APIInterfaceJsonRPC}, "", "")
 	require.NoError(t, err)
 	require.Equal(t, 0, report.WriteLock.Count(spectypes.APIInterfaceJsonRPC))
