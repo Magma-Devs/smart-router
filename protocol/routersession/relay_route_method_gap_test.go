@@ -133,6 +133,30 @@ func TestMethodGap_TheCapacityGuardCountsOnlyPrimariesWithAUrlForTheMethod(t *te
 	require.Len(t, csm.GroupCountsForRequest("", nil, "eth_call", ctx), 2)
 }
 
+// ProvidersLackingURLForMethod counts each primary with no url for the method under its cross-validation
+// group, and one with no group label under the default group, as ProviderGroupAssignments counts it. The
+// startup prediction subtracts these counts from that layout label by label (crossValidationShortfall),
+// so an unlabelled provider counted under "" was never subtracted, and a policy that only the providers
+// with a url for the method cannot meet went unpredicted.
+func TestMethodGap_ProvidersLackingAUrlForTheMethodAreCountedByGroup(t *testing.T) {
+	catchAll := urlPickProvider("catchall", methodsEndpoint(t, "http://127.0.0.1:1", ""))
+	unlabelled := urlPickProvider("unlabelled", methodsEndpoint(t, "http://127.0.0.1:2", "", "eth_call"))
+	labelled := urlPickProvider("labelled", methodsEndpoint(t, "http://127.0.0.1:3", "", "eth_call"))
+	labelled.GroupLabel = "eu"
+	callBackup := urlPickProvider("callbackup", methodsEndpoint(t, "http://127.0.0.1:4", "", "eth_call"))
+	csm := lcCSM(t, []*ConsumerSessionsWithProvider{catchAll, unlabelled, labelled}, []*ConsumerSessionsWithProvider{callBackup})
+	require.Equal(t, map[string][]string{common.DefaultProviderGroup: {"catchall", "unlabelled"}, "eu": {"labelled"}}, csm.ProviderGroupAssignments(),
+		"premise: the layout counts an unlabelled provider under the default group")
+
+	byGroup, backups := csm.ProvidersLackingURLForMethod("eth_getBalance", "", nil)
+	require.Equal(t, map[string]int{common.DefaultProviderGroup: 1, "eu": 1}, byGroup)
+	require.Equal(t, 1, backups)
+
+	byGroup, backups = csm.ProvidersLackingURLForMethod("eth_call", "", nil)
+	require.Empty(t, byGroup)
+	require.Zero(t, backups)
+}
+
 // A read-your-writes preference for a provider with no url for the request's method is not used: the
 // request goes straight to ordinary selection rather than through a pass over that provider.
 func TestMethodGap_APreferredProviderWithNoUrlForTheMethodIsNotPreferred(t *testing.T) {
