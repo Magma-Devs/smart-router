@@ -883,7 +883,8 @@ Two rules hold the "at fault" column together:
   are gated on bodies probed live on 2026-09-27, so an empty, HTML or unexplained 500 stays
   `NODE_INTERNAL_ERROR` and at fault. Four families answer a caller's mistake with a 500 (finding
   3 of the research doc), and excusing *every* 500 to cover them would have thrown away the signal
-  for a genuinely broken node.
+  for a genuinely broken node. The same reading decides the session's score: a `500` one of these
+  rows reads is scored by the row's verdict, not by its status (§9.2, MAG-4061).
 
 These rows live in the REST-only table on purpose: on JSON-RPC and gRPC a bare 400 or 403 is a
 gateway or WAF in front of the node, where "unknown ⇒ retry elsewhere" stays the right call.
@@ -916,6 +917,17 @@ over its per-account capacity, is answered `507` with `error_code` `mempool_is_f
 row reads the code and not the free text. The transaction was not submitted: `CHAIN_MEMPOOL_FULL`,
 not at fault, and on a broadcast a sibling's acceptance still wins. A body no such row reads keeps
 `NODE_UNLISTED_SERVER_ERROR`.
+
+A `500` is claimed the same way, by the family's REST chain rows (§9.1, `chainInterfaceErrorMappings`)
+rather than by a list of its own (MAG-4061). Those rows already gave a Cosmos pruned height, a Cosmos
+malformed address, a Sidecar unknown block hash and a MultiversX missing transaction a verdict that
+does not blame the endpoint, so no strike was taken for them. But the session release read the `500`
+before that verdict and still scored the endpoint as failed, so it lost availability on every such
+answer, and a client asking for a pruned height lowered the score of every endpoint it reached. A
+claimed `500` is now scored by its row's verdict. A `500` no REST chain row reads (empty, HTML, or a
+body no row knows) is not claimed: it keeps `NODE_INTERNAL_ERROR` and is still scored. The claim is
+for the `500` only, the status those rows were written from; a `502`, `503` or `504` with the same body
+keeps its status's reading.
 
 An attempt that fails on that path is recorded (the coded log line, the error metric, relay_end's
 `error_code`, the unclear-write check) by `relaycore`'s `setErrorResponse`, which reads the error's

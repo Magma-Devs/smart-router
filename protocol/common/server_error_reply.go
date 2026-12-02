@@ -1,9 +1,12 @@
 package common
 
-import "regexp"
+import (
+	"regexp"
+	"strings"
+)
 
 // ---------------------------------------------------------------------------
-// A chain's own error under a REST 5xx that no status row names
+// A chain's own error under a REST 500, or a 5xx that no status row names
 // ---------------------------------------------------------------------------
 //
 // A REST 5xx that no status row names (505-511, 528, 529, 531-599) is NODE_UNLISTED_SERVER_ERROR:
@@ -17,6 +20,13 @@ import "regexp"
 //
 // Only the rows listed here claim a reply, each one a chain's structured error identified by its own
 // error code, never by free text. A body no row here reads keeps NODE_UNLISTED_SERVER_ERROR.
+//
+// A 500 is claimed the same way, by the family's REST chain rows (chainInterfaceErrorMappings): the
+// rows that read what one node software writes in its body. The Cosmos gateway, the Sidecar and
+// MultiversX answer a caller's mistake, or "I do not hold that", with a 500 (a pruned height, an
+// unknown block hash), and those rows already file it with a verdict that excuses the endpoint.
+// Unclaimed, the session release read the status and scored the endpoint for it anyway (MAG-4061).
+// A 500 no such row reads, empty, HTML or unexplained, keeps NODE_INTERNAL_ERROR and stays scored.
 
 // aptosErrorPrefix starts every message AptosErrorMessage writes.
 const aptosErrorPrefix = "aptos error "
@@ -68,10 +78,15 @@ var chainServerErrorReplyRows = map[ChainFamily][]errorMapping{
 }
 
 // ChainClaimsServerErrorReply reports whether a REST reply under statusCode, read as message, is the
-// node's own error by one of its chain's rows: statusCode is a 5xx no status row names, and a row in
-// chainServerErrorReplyRows matches. The relay path then serves the reply as the node's answer rather
-// than taking the status as a transport failure.
+// node's own error by one of its chain's rows: statusCode is a 500 and a REST chain row of the family
+// reads the message, or statusCode is a 5xx no status row names and a row in chainServerErrorReplyRows
+// matches. The relay path then serves the reply as the node's answer rather than taking the status as
+// a transport failure, and the session is scored by the row's verdict rather than by the status.
 func ChainClaimsServerErrorReply(family ChainFamily, statusCode int, message string) bool {
+	if statusCode == 500 {
+		verdict, _ := chainInterfaceVerdict(chainInterfaceErrorMappings, family, TransportREST, statusCode, message, strings.ToLower(message), applicationText(message))
+		return verdict != nil
+	}
 	rows, found := chainServerErrorReplyRows[family]
 	if !found || !isUnlistedServerStatus(statusCode) {
 		return false
