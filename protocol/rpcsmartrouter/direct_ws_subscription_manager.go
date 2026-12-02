@@ -603,7 +603,7 @@ var errSubscribeNotSent = errors.New("subscribe not sent")
 // or every connection the url's pool may open already carries a subscription
 // (ErrNoFreeUpstreamConnection).
 func subscribeNeverSent(err error) bool {
-	return errors.Is(err, errSubscribeNotSent) || errors.Is(err, rpcclient.ErrRequestNotSent) || errors.Is(err, ErrNoFreeUpstreamConnection)
+	return errors.Is(err, errSubscribeNotSent) || errors.Is(err, rpcclient.ErrRequestNotSent) || reserveRefusedForRoom(err)
 }
 
 // subscribeRefusalVerdict classifies a subscribe the node answered with a JSON-RPC error, as the
