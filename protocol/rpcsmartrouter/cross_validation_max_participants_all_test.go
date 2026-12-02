@@ -84,7 +84,7 @@ func TestCrossValidationAll_TheCapacityGuardCountsTheBackups(t *testing.T) {
 	require.Equal(t, 3, params.MaxParticipants, "all = 2 primaries + 1 backup")
 	require.True(t, params.IncludeBackups)
 
-	reason, err := server.validateCrossValidationCapacity(ctx, relaycore.CrossValidation, &params, "", nil)
+	reason, err := server.validateCrossValidationCapacity(ctx, relaycore.CrossValidation, &params, "", nil, "")
 	require.NoError(t, err, "every configured upstream is up, so the guard must let the request through")
 	require.Empty(t, reason)
 
@@ -92,7 +92,7 @@ func TestCrossValidationAll_TheCapacityGuardCountsTheBackups(t *testing.T) {
 	// because only "all" draws on backups.
 	numeric := params
 	numeric.IncludeBackups = false
-	reason, err = server.validateCrossValidationCapacity(ctx, relaycore.CrossValidation, &numeric, "", nil)
+	reason, err = server.validateCrossValidationCapacity(ctx, relaycore.CrossValidation, &numeric, "", nil, "")
 	require.Error(t, err)
 	require.Equal(t, common.CrossValidationReasonInsufficientCapacity, reason)
 }

@@ -2,6 +2,7 @@ package staticspec
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -25,8 +26,8 @@ func rowIDs(section *spectypes.ErrorsSection) []string {
 
 // The boot registers each chain's effective policy, its imports' rows included (PRD §2.5; MAG-5606).
 // A chain whose section the boot check refuses registers none and runs on the router's own rules, as
-// does a chain with no section anywhere. A loaded source's rows never act (PRD §5.4): the policy is
-// counted beside the router's own rows, never bundled.
+// does a chain with no section anywhere. Load has no bundle, so the policy is counted beside the
+// router's own rows and never acts (PRD §5.4).
 func TestStaticSpecLoadRegistersTheChainsEffectivePolicy(t *testing.T) {
 	t.Cleanup(func() {
 		for _, chainID := range []string{"POLREADCHILD", "POLREADBAD", "POLREADBARE"} {
@@ -42,7 +43,7 @@ func TestStaticSpecLoadRegistersTheChainsEffectivePolicy(t *testing.T) {
 	policy := common.ChainErrorPolicyOf("POLREADCHILD")
 	require.NotNil(t, policy)
 	require.Equal(t, []string{"solana.pol_own", "solana.node_unhealthy"}, rowIDs(policy.Section()), "its own row first, then its import's")
-	require.False(t, policy.Bundled(), "a loaded source's rows never act")
+	require.False(t, policy.Bundled(), "a router without a bundle never acts on its rows")
 	require.Contains(t, policy.OwnVerdicts(), "CHAIN_SOLANA_POL_OWN")
 
 	loadPolicy(t, "POLREADBAD", policySpec("POLREADBAD", "", `{"schema_version": 1, "rows": [{"id": "pol.a", "interface": "jsonrpc", "code": 1, "error": "CHAIN_SOLANA_A", "class": "C6", "source": "https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"}]}`))
@@ -98,4 +99,49 @@ func TestStaticSpecLoadAnOptedOutChainStillReadsItsImportsShapes(t *testing.T) {
 	// Without the shape the same 200 is the node's answer.
 	kind, _ := common.ReadRESTReply(nil, method, false, 200, body)
 	require.Equal(t, common.ReplyAnswer, kind)
+}
+
+// Only bundled rows may act (PRD §5.4): a router with a bundle registers every chain's policy as
+// bundled, from the bundled section whatever source its apis came from, so the switch can let it act.
+// A router without one (outside its image) counts its sources' rows and never uses them.
+func TestLoadSpecFromCatalogRegistersABundledPolicyOnlyFromTheBundle(t *testing.T) {
+	t.Cleanup(func() { common.RegisterChainErrorPolicy("SOLANA", nil) })
+	load := func(bundle string, sources ...string) *common.ChainErrorPolicy {
+		t.Helper()
+		catalog, err := LoadSpecCatalog(context.Background(), bundle, sources, "", "")
+		require.NoError(t, err)
+		parser, err := chainlib.NewChainParser(spectypes.APIInterfaceJsonRPC)
+		require.NoError(t, err)
+		_, err = LoadSpecFromCatalog(parser, catalog, routersession.RPCEndpoint{ChainID: "SOLANA", ApiInterface: spectypes.APIInterfaceJsonRPC})
+		require.NoError(t, err)
+		return common.ChainErrorPolicyOf("SOLANA")
+	}
+
+	bundled := load(solanaBundle(t))
+	require.NotNil(t, bundled)
+	require.True(t, bundled.Bundled(), "the bundle's rows may act")
+	require.Len(t, bundled.Section().Rows, 3)
+
+	// A source whose SOLANA has no rows: its apis load over the bundle, the bundled rows act.
+	var proposal struct {
+		Proposal struct {
+			Specs []map[string]json.RawMessage `json:"specs"`
+		} `json:"proposal"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(fixture(t, "../specvalidate/testdata/specs/solana.json")), &proposal))
+	require.Len(t, proposal.Proposal.Specs, 1)
+	proposal.Proposal.Specs[0]["errors"] = json.RawMessage(`{"schema_version": 1, "rows": []}`)
+	rowless, err := json.Marshal(proposal)
+	require.NoError(t, err)
+	overBundle := load(solanaBundle(t), specFolder(t, "", map[string]string{"solana.json": string(rowless)}))
+	require.NotNil(t, overBundle)
+	require.True(t, overBundle.Bundled())
+	require.Len(t, overBundle.Section().Rows, 3, "the bundled section, not the source's")
+
+	// No bundle: the source's own rows, counted and never used.
+	source := specFolder(t, "", map[string]string{"solana.json": fixture(t, "../specvalidate/testdata/specs/solana.json")})
+	unbundled := load(filepath.Join(t.TempDir(), "no-bundle"), source)
+	require.NotNil(t, unbundled)
+	require.False(t, unbundled.Bundled(), "a router without a bundle never acts on its rows")
+	require.Len(t, unbundled.Section().Rows, 3)
 }

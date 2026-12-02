@@ -139,13 +139,15 @@ func CreateMockStellarSpec(index string) spectypes.Spec {
 	return spec
 }
 
-// LoadSpec loads specIndex from the specs/ directory under getToTopMostPath, resolving its
-// imports across every file there (e.g. COSMOSHUB -> COSMOSSDK50). apiInterface is either an interface
+// LoadSpec loads specIndex from the specs/ directory under getToTopMostPath, and the test-only specs
+// in testdata/specs/ (GRPCTEST), resolving its imports across every file there (e.g. COSMOSHUB ->
+// COSMOSSDK50). apiInterface is either an interface
 // name, returned as is, or the index of one of the spec's api collections, returned as that
 // collection's interface.
 func LoadSpec(getToTopMostPath, specIndex, apiInterface string) (spectypes.Spec, string, error) {
 	spec, err := specutils.GetSpecFromLocalDirs([]string{
 		getToTopMostPath + "specs/",
+		getToTopMostPath + "testdata/specs/",
 	}, specIndex)
 	if err != nil {
 		return spectypes.Spec{}, "", err
@@ -155,6 +157,13 @@ func LoadSpec(getToTopMostPath, specIndex, apiInterface string) (spectypes.Spec,
 	catalog, err := specutils.GetAllSpecsFromLocalDir(getToTopMostPath + "specs/")
 	if err != nil {
 		return spectypes.Spec{}, "", err
+	}
+	testSpecs, err := specutils.GetAllSpecsFromLocalDir(getToTopMostPath + "testdata/specs/")
+	if err != nil {
+		return spectypes.Spec{}, "", err
+	}
+	for index, testSpec := range testSpecs {
+		catalog[index] = testSpec
 	}
 	common.RegisterChainFamilies(catalog)
 	common.RegisterEVMJSONRPCChain(spec)

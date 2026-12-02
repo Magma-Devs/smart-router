@@ -43,7 +43,6 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
 	"github.com/magma-Devs/smart-router/protocol/relaycore"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
-	"github.com/magma-Devs/smart-router/protocol/specvalidate"
 	"github.com/magma-Devs/smart-router/protocol/staticspec"
 	"github.com/magma-Devs/smart-router/protocol/tracing"
 	epochstoragetypes "github.com/magma-Devs/smart-router/types/epoch"
@@ -257,6 +256,9 @@ type rpcSmartRouterStartOptions struct {
 	// cross_validation_boot.go). Set by Start; nil when an endpoint is created on its own, in which case
 	// the check still runs and the endpoint waits for nobody.
 	bootBarrier *bootConfigBarrier
+	// specCatalog is the specs every endpoint loads from, loaded once by Start (MAG-5601). Nil when an
+	// endpoint is created on its own: it then loads its own from cmdFlags.
+	specCatalog *staticspec.SpecCatalog
 }
 
 // Start sets up the RPCSmartRouter and all its processes, then returns once
@@ -346,6 +348,15 @@ func (rpsr *RPCSmartRouter) Start(ctx context.Context, options *rpcSmartRouterSt
 	}
 
 	optimizers := &common.SafeSyncMap[string, *provideroptimizer.ProviderOptimizer]{}
+
+	// The specs every endpoint loads from, once for the process (MAG-5601): the bundle, with the
+	// --use-static-spec sources over it, or the bundle alone when they fail.
+	specCatalog, err := staticspec.LoadSpecCatalog(ctx, options.cmdFlags.BundledSpecDir, options.cmdFlags.StaticSpecPaths, options.cmdFlags.GitHubToken, options.cmdFlags.GitLabToken)
+	if err != nil {
+		return utils.FormatError("failed loading specs", err)
+	}
+	options.specCatalog = specCatalog
+	publishSpecSource(smartRouterMetricsManager, specCatalog)
 
 	var wg sync.WaitGroup
 	parallelJobs := len(options.rpcEndpoints)
@@ -2701,34 +2712,36 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 	}
 	chainID := rpcEndpoint.ChainID
 
-	// Load spec from static file or query from blockchain
-	// Smart router queries spec once during initialization (no ongoing updates)
-	if len(options.cmdFlags.StaticSpecPaths) > 0 {
-		// Load spec from static file/directory/URL sources
-		loaded, loadErr := staticspec.Load(ctx, chainParser, options.cmdFlags.StaticSpecPaths, *rpcEndpoint, options.cmdFlags.GitHubToken, options.cmdFlags.GitLabToken)
-		if loadErr != nil {
-			err = utils.FormatError("failed loading static spec", loadErr, utils.Attribute{Key: "endpoint", Value: rpcEndpoint})
+	// The spec, from the catalog Start loaded once (MAG-5601): the bundle, with the --use-static-spec
+	// sources over it. An endpoint created on its own loads its own catalog.
+	specCatalog := options.specCatalog
+	if specCatalog == nil {
+		specCatalog, err = staticspec.LoadSpecCatalog(ctx, options.cmdFlags.BundledSpecDir, options.cmdFlags.StaticSpecPaths, options.cmdFlags.GitHubToken, options.cmdFlags.GitLabToken)
+		if err != nil {
+			err = utils.FormatError("failed loading specs", err, utils.Attribute{Key: "endpoint", Value: rpcEndpoint})
 			errCh <- err
 			return err
 		}
-		// The write-method lock's gauge, written for every endpoint, 0 included (MAG-5593): the lock ran
-		// before the first scrape, so an alert reads the value, not an increase.
-		smartRouterMetricsManager.SetSpecLockEnforced(chainID, rpcEndpoint.ApiInterface, metrics.SpecLockRuleStateful, loaded.WriteLock.Count(rpcEndpoint.ApiInterface))
-		// The error policy's boot check, the same way: every reason for every endpoint, 0 included
-		// (PRD §5.6, MAG-5847).
-		smartRouterMetricsManager.SetSpecPolicyFallback(chainID, rpcEndpoint.ApiInterface, specvalidate.Reasons, loaded.Policy.Reason)
-		// Whether the chain's write rows act on this interface (PRD §2.1, MAG-5609), 0 included: the
-		// chain's unknown-write alert reads it.
-		chainPolicy := common.ChainErrorPolicyOf(chainID)
-		smartRouterMetricsManager.SetSpecWriteRows(chainID, rpcEndpoint.ApiInterface, chainPolicy.WriteRowsAct(rpcEndpoint.ApiInterface))
-		if stage := common.CurrentSpecRowsStage(); stage != common.SpecRowsStageShadow && chainPolicy != nil && !chainPolicy.Bundled() {
-			utils.FormatWarning("The spec error rows stage lets spec rows act, but this chain's rows come from a loaded source: they are counted, never used (bundled specs only)", nil,
-				utils.LogAttr("chain_id", chainID), utils.LogAttr("api_interface", rpcEndpoint.ApiInterface), utils.LogAttr("stage", string(stage)))
-		}
-	} else {
-		err = utils.FormatError("no spec source configured; smart router requires --"+common.UseStaticSpecFlag+" to load chain specs", nil, utils.Attribute{Key: "chainID", Value: chainID})
+	}
+	specLoad, err := staticspec.LoadSpecFromCatalog(chainParser, specCatalog, *rpcEndpoint)
+	if err != nil {
+		err = utils.FormatError("failed loading static spec", err, utils.Attribute{Key: "endpoint", Value: rpcEndpoint})
 		errCh <- err
 		return err
+	}
+	// The write-method lock's gauge, written for every endpoint, 0 included (MAG-5593): the lock ran
+	// before the first scrape, so an alert reads the value, not an increase.
+	smartRouterMetricsManager.SetSpecLockEnforced(chainID, rpcEndpoint.ApiInterface, metrics.SpecLockRuleStateful, specLoad.WriteLock.Count(rpcEndpoint.ApiInterface))
+	// The error policy's boot check, the same way: every reason for every endpoint, 0 included
+	// (PRD §5.6, MAG-5847), a failed source file's among them (MAG-5601).
+	smartRouterMetricsManager.SetSpecPolicyFallback(chainID, rpcEndpoint.ApiInterface, staticspec.PolicyFallbackReasons, specLoad.PolicyFallbackReason())
+	// Whether the chain's write rows act on this interface (PRD §2.1, MAG-5609), 0 included: the
+	// chain's unknown-write alert reads it.
+	chainPolicy := common.ChainErrorPolicyOf(chainID)
+	smartRouterMetricsManager.SetSpecWriteRows(chainID, rpcEndpoint.ApiInterface, chainPolicy.WriteRowsAct(rpcEndpoint.ApiInterface))
+	if stage := common.CurrentSpecRowsStage(); stage != common.SpecRowsStageShadow && chainPolicy != nil && !chainPolicy.Bundled() {
+		utils.FormatWarning("The spec error rows stage lets spec rows act, but this router has no bundled specs: the chain's rows, from --use-static-spec, are counted, never used", nil,
+			utils.LogAttr("chain_id", chainID), utils.LogAttr("api_interface", rpcEndpoint.ApiInterface), utils.LogAttr("stage", string(stage)))
 	}
 
 	// The spec is loaded: check the cross-validation policies this endpoint is held to against it, then
@@ -3884,6 +3897,7 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 				RelaysHealthUnhealthyIntervalFlag: viper.GetDuration(common.RelayHealthUnhealthyIntervalFlag),
 				DebugRelays:                       viper.GetBool(DebugRelaysFlagName),
 				StaticSpecPaths:                   viper.GetStringSlice(common.UseStaticSpecFlag),
+				BundledSpecDir:                    viper.GetString(common.BundledSpecDirFlag),
 				GitHubToken:                       viper.GetString(common.GitHubTokenFlag),
 				GitLabToken:                       viper.GetString(common.GitLabTokenFlag),
 				EpochDuration:                     epochDuration,
@@ -4022,13 +4036,14 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 	// the bound global at registration time, which raced probe goroutines reading it. Applied to the
 	// atomic global in RunE via routersession.SetDebugProbes.
 	cmdRPCSmartRouter.Flags().Bool(DebugProbesFlagName, false, "adding information to probes")
-	cmdRPCSmartRouter.Flags().StringArray(common.UseStaticSpecFlag, nil, "load specs from file, directory, or remote URL (GitHub/GitLab). Can be specified multiple times; later sources override earlier ones for same chain ID")
-	cmdRPCSmartRouter.Flags().String(common.SpecErrorRowsStageFlag, string(common.SpecRowsStageShadow), "which replies a chain's spec error rows decide (shadow|reads|all): shadow counts them beside the router's own rows (smartrouter_spec_error_rows_*), reads lets them decide reads, all reads and writes with each chain's write_rows. Only bundled specs act; rows from --use-static-spec are counted, never used")
+	cmdRPCSmartRouter.Flags().StringArray(common.UseStaticSpecFlag, nil, "load specs from file, directory, or remote URL (GitHub/GitLab) over the bundled specs: their api definitions only, the error rows stay the bundled ones. Can be specified multiple times; later sources override earlier ones for same chain ID. A source that fails leaves the bundled specs")
+	cmdRPCSmartRouter.Flags().String(common.BundledSpecDirFlag, common.DefaultBundledSpecDir, "folder of the lava-specs commit the image bundles, with its SPEC_COMMIT: the specs the router boots on with no --use-static-spec and falls back to. No folder there (outside the image) means no bundle")
+	cmdRPCSmartRouter.Flags().String(common.SpecErrorRowsStageFlag, string(common.SpecRowsStageShadow), "which replies a chain's spec error rows decide (shadow|reads|all): shadow counts them beside the router's own rows (smartrouter_spec_error_rows_*), reads lets them decide reads, all reads and writes with each chain's write_rows. Only the specs the image bundles act: a router without a bundle counts its --use-static-spec rows, never uses them")
 	cmdRPCSmartRouter.Flags().String(common.GitHubTokenFlag, "", "GitHub personal access token for accessing private repositories (public repos are fetched via unmetered tarball downloads and need no token)")
 	cmdRPCSmartRouter.Flags().String(common.GitLabTokenFlag, "", "GitLab personal access token for accessing private repositories (supports gitlab.com and self-hosted instances)")
 	cmdRPCSmartRouter.Flags().Duration(common.EpochDurationFlag, 0, "duration of each epoch for time-based epoch system (e.g., 30m, 1h). Epochs always run: unset or 0 uses the standalone default of 15m, and a negative value is refused at startup")
 	cmdRPCSmartRouter.Flags().Duration(common.ShutdownGracePeriodFlag, common.DefaultShutdownGracePeriod, "graceful shutdown deadline for in-flight requests and WebSocket clients")
-	cmdRPCSmartRouter.Flags().IntVar(&relaycore.RelayRetryLimit, common.SetRelayRetryLimitFlag, relaycore.DefaultRelayRetryLimit, "max total relay retry attempts across all error types (node and protocol errors combined; 0 disables retries). Also bounds a new WebSocket or gRPC subscription: it tries at most this many more endpoints after the first, so 0 means one endpoint per subscribe")
+	cmdRPCSmartRouter.Flags().IntVar(&relaycore.RelayRetryLimit, common.SetRelayRetryLimitFlag, relaycore.DefaultRelayRetryLimit, "max total relay retry attempts across all error types (node and protocol errors combined; 0 disables retries). Also bounds a new WebSocket or gRPC subscription: it tries at most this many more endpoints after the first, so 0 means one endpoint per subscribe. A url whose own pool has no room for the subscription is passed without spending a retry")
 	cmdRPCSmartRouter.Flags().Bool(common.StatefulToBackupFlag, false, "also broadcast stateful relays (transaction submission) to the backup tier. OFF by default: a stateful relay reaches every provider it selects, so this sends EVERY stateful request to the backup — including the ones the primaries serve fine — and a fast backup can answer the caller first. Turn it on to maximise the chance a transaction lands, accepting the backup spend. With it off, a write reaches the backup tier only when no primary of its route can take it: one copy to each backup and each ejected primary, 10 at most, when every primary of its route is ejected, and one backup when no primary serves its route at all. A write under the cost strategy, pinned with router-select-provider, sticky, or cross-validated is not broadcast that way")
 	cmdRPCSmartRouter.Flags().Duration(common.ReadYourWritesWindowFlag, common.DefaultReadYourWritesWindow, "how long an eth_sendRawTransaction's sender and hash stay pinned to the upstream that accepted it: the sender's pending-nonce reads and lookups of the hash go there, so a wallet reads back its own write instead of an upstream the write has not reached yet. Pod-local, and a preference — an upstream that cannot take the read gives way to ordinary selection. 0 turns it off")
 	cmdRPCSmartRouter.Flags().BoolVar(&rpcInterfaceMessages.BatchNodeErrorOnAny, common.BatchNodeErrorOnAnyFlag, false, "if true, batch requests are treated as node errors if ANY sub-request fails; if false (default), only if ALL fail")

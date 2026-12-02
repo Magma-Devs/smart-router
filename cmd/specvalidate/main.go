@@ -5,7 +5,9 @@
 //	specvalidate [-json] PATH...    every spec under PATH (a proposal file or a directory)
 //	specvalidate write-methods      the write-method table, as JSON
 //
-// Exit status: 0 clean, 1 findings, 2 a path that could not be read.
+// Exit status: 0 clean, 1 findings, 2 a path that could not be read, a spec file that could not be
+// read or decoded, or no spec at all. A file that does not decode is reported on stderr and the
+// others are still validated, so its siblings' findings print beside it, and the exit is 2.
 package main
 
 import (
@@ -14,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 
 	"github.com/magma-Devs/smart-router/protocol/specvalidate"
 	"github.com/magma-Devs/smart-router/utils/keeper"
@@ -44,15 +47,25 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	loaded := map[string]specvalidate.Loaded{}
+	unreadable := 0
 	for _, path := range flags.Args() {
-		specs, err := specvalidate.LoadPath(path)
+		specs, failed, err := specvalidate.LoadPathReporting(path)
 		if err != nil {
 			fmt.Fprintln(stderr, err)
 			return 2
 		}
+		for _, fileErr := range failed {
+			fmt.Fprintln(stderr, fileErr)
+		}
+		unreadable += len(failed)
 		for index, entry := range specs {
 			loaded[index] = entry
 		}
+	}
+	if len(loaded) == 0 && unreadable == 0 {
+		// A catalog that moved, or a checkout that left no spec: nothing validated is no pass.
+		fmt.Fprintln(stderr, "no spec found under", strings.Join(flags.Args(), ", "))
+		return 2
 	}
 	findings := specvalidate.Validate(loaded)
 	if *asJSON {
@@ -66,6 +79,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		for _, finding := range findings {
 			fmt.Fprintln(stdout, finding.String())
 		}
+	}
+	if unreadable > 0 {
+		fmt.Fprintf(stderr, "%d spec file(s) could not be read or decoded\n", unreadable)
+		return 2
 	}
 	if len(findings) > 0 {
 		return 1

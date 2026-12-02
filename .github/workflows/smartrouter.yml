@@ -178,6 +178,13 @@ jobs:
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
 
+      # The lava-specs commit the image bundles (MAG-5601): main, resolved to
+      # one commit here so both platforms' images carry the same specs, and
+      # staged at lava-specs/ for docker/Dockerfile.ci.
+      - name: Fetch the lava-specs commit the image bundles
+        id: lava_specs
+        run: scripts/fetch-lava-specs.sh main lava-specs
+
       - name: Build and push
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -187,6 +194,7 @@ jobs:
           platforms: linux/amd64,linux/arm64
           tags: ${{ steps.plan.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          build-args: LAVA_SPECS_COMMIT=${{ steps.lava_specs.outputs.commit }}
           push: ${{ steps.plan.outputs.push == 'true' }}
 
       - name: Report pushed image

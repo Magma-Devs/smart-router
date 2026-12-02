@@ -1259,6 +1259,7 @@ rows and acts on none; `reads` lets them decide reads, ahead of the family table
 manager and in each sender (the JSON-RPC status pass, MAG-1870, still runs after them); `all` reads
 and writes, and a chain's `write_rows` acts on the interfaces it declares
 (`smartrouter_spec_write_rows`). Only a policy from the specs the router's image bundles acts (PRD §5.4,
-MAG-5601): rows from `--use-static-spec` are counted, never used, and the boot warns when the stage is
-past `shadow` for such a chain. The family tables stay in code at every stage; they go in the release
+MAG-5601): with a bundle every chain's section is the bundled one, whatever `--use-static-spec` source
+its apis came from; a router without a bundle (outside its image) counts its sources' rows and never
+uses them, and its boot warns when the stage is past `shadow`. The family tables stay in code at every stage; they go in the release
 after `all` passes its canary.

@@ -104,35 +104,65 @@ func elemStruct(slice reflect.Type) reflect.Type {
 }
 
 // LoadPath reads every spec in path, a proposal file or a directory of them (its top-level *.json
-// files), keyed by index; a later file wins for the same index, as the router's loader does.
+// files), keyed by index; a later file wins for the same index, as the router's loader does. A file
+// that can't be read or decoded is an error; LoadPathReporting reads past it.
 func LoadPath(path string) (map[string]Loaded, error) {
-	files, err := specFiles(path)
+	loaded, failed, err := LoadPathReporting(path)
 	if err != nil {
 		return nil, err
 	}
-	loaded := map[string]Loaded{}
-	for _, file := range files {
-		contents, err := os.ReadFile(file)
-		if err != nil {
-			return nil, err
-		}
-		var proposal struct {
-			Proposal struct {
-				Specs []json.RawMessage `json:"specs"`
-			} `json:"proposal"`
-		}
-		if err := json.Unmarshal(contents, &proposal); err != nil {
-			return nil, fmt.Errorf("%s: %w", file, err)
-		}
-		for _, raw := range proposal.Proposal.Specs {
-			var spec spectypes.Spec
-			if err := json.Unmarshal(raw, &spec); err != nil {
-				return nil, fmt.Errorf("%s: %w", file, err)
-			}
-			loaded[spec.Index] = Loaded{Spec: spec, File: file, Strict: strictFinding(spec)}
-		}
+	if len(failed) > 0 {
+		return nil, failed[0]
 	}
 	return loaded, nil
+}
+
+// LoadPathReporting is LoadPath reading past a file that can't be read or decoded: each such file
+// is returned in failed, in file order, and the specs of the others load, as the router's loaders
+// skip it beside its siblings. err is a path that can't be listed.
+func LoadPathReporting(path string) (loaded map[string]Loaded, failed []error, err error) {
+	files, err := specFiles(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	loaded = map[string]Loaded{}
+	for _, file := range files {
+		specs, err := loadFile(file)
+		if err != nil {
+			failed = append(failed, err)
+			continue
+		}
+		for _, entry := range specs {
+			loaded[entry.Spec.Index] = entry
+		}
+	}
+	return loaded, failed, nil
+}
+
+// loadFile decodes one proposal file's specs, all or none: a spec that doesn't decode fails the
+// file, as it fails the router's decoding of it.
+func loadFile(file string) ([]Loaded, error) {
+	contents, err := os.ReadFile(file)
+	if err != nil {
+		return nil, err
+	}
+	var proposal struct {
+		Proposal struct {
+			Specs []json.RawMessage `json:"specs"`
+		} `json:"proposal"`
+	}
+	if err := json.Unmarshal(contents, &proposal); err != nil {
+		return nil, fmt.Errorf("%s: %w", file, err)
+	}
+	specs := make([]Loaded, 0, len(proposal.Proposal.Specs))
+	for _, raw := range proposal.Proposal.Specs {
+		var spec spectypes.Spec
+		if err := json.Unmarshal(raw, &spec); err != nil {
+			return nil, fmt.Errorf("%s: %w", file, err)
+		}
+		specs = append(specs, Loaded{Spec: spec, File: file, Strict: strictFinding(spec)})
+	}
+	return specs, nil
 }
 
 // Validate checks every loaded spec's `errors` section, the strict decoding first; findings are in

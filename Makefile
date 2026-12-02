@@ -94,11 +94,16 @@ setup:
 # image, checksums) under dist/ without publishing. Requires GoReleaser
 # (v2+) and Docker. Drives the same .goreleaser.yaml config CI uses, so
 # dist/ matches what a real release would produce for this commit.
+# The lava-specs ref the snapshot image bundles (MAG-5601): staged at
+# lava-specs/ and named in LAVA_SPECS_COMMIT, as release.yml does.
+LAVA_SPECS_REF ?= main
+
 snapshot: setup
 	# --skip=sign: cosign keyless signing requires GitHub Actions OIDC,
 	# which isn't available locally. CI (.github/workflows/release.yml)
 	# does sign — see signs: in .goreleaser.yaml.
-	IS_SNAPSHOT=1 goreleaser release --snapshot --clean --skip=publish --skip=sign
+	commit="$$(scripts/fetch-lava-specs.sh "$(LAVA_SPECS_REF)" lava-specs)" && \
+	  IS_SNAPSHOT=1 LAVA_SPECS_COMMIT="$$commit" goreleaser release --snapshot --clean --skip=publish --skip=sign
 
 # Prepend a new release section to CHANGELOG.md for VERSION. Groups
 # commits since the last v*.*.* tag by conventional-commit prefix and
