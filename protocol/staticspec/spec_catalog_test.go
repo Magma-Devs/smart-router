@@ -3,6 +3,9 @@ package staticspec
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io/fs"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
@@ -143,7 +146,7 @@ func TestSpecCatalog_ARepositoryNamesItsArchivesCommit(t *testing.T) {
 }
 
 // A file that fails beside good ones leaves the chains the bundle's file of the same name defines on
-// their bundled spec, and they carry source_file_failed (PRD §5.6).
+// the spec they had, here their bundled one, and they carry source_file_failed (PRD §5.6).
 func TestSpecCatalog_AFailedFileLeavesItsChainsOnTheirBundledSpec(t *testing.T) {
 	bundle := solanaBundle(t)
 	source := specFolder(t, "", map[string]string{
@@ -164,6 +167,89 @@ func TestSpecCatalog_AFailedFileLeavesItsChainsOnTheirBundledSpec(t *testing.T) 
 	require.True(t, report.SourceFileFailed)
 	require.Equal(t, ReasonSourceFileFailed, report.PolicyFallbackReason())
 	require.Contains(t, PolicyFallbackReasons, ReasonSourceFileFailed)
+}
+
+// A failed file's chains keep the spec they had before the source: an earlier source's, not the
+// bundled one, so a good override from that source is not lost.
+func TestSpecCatalog_AFailedFileKeepsAnEarlierSourcesSpec(t *testing.T) {
+	bundle := solanaBundle(t)
+	earlier := specFolder(t, "", map[string]string{
+		"solana.json": `{"proposal": {"specs": [{"index": "SOLANA", "name": "solana from the earlier source"}]}}`,
+	})
+	later := specFolder(t, "", map[string]string{
+		"solana.json": `{"proposal": `,
+		"other.json":  `{"proposal": {"specs": [{"index": "OTHER", "name": "other"}]}}`,
+	})
+
+	catalog, err := LoadSpecCatalog(context.Background(), bundle, []string{earlier, later}, "", "")
+	require.NoError(t, err)
+	require.Equal(t, "solana from the earlier source", catalog.Specs["SOLANA"].Name)
+	require.Len(t, catalog.Specs["SOLANA"].Errors.Rows, 3, "with the bundled section, as every source's chain")
+	require.Equal(t, map[string]bool{"SOLANA": true}, catalog.FailedFileChains, "the later source meant to change it")
+}
+
+// A chain another file of the same source loaded runs on that file's spec, and is not flagged; a
+// failed file in a subfolder is not the bundle's top-level file of the same name.
+func TestSpecCatalog_AFailedFileNamesOnlyTheChainsNoOtherFileLoaded(t *testing.T) {
+	bundle := specFolder(t, catalogTestCommit, map[string]string{
+		"solana.json":   `{"proposal": {"specs": [{"index": "SOLANA"}, {"index": "SOLANAT", "imports": ["SOLANA"]}]}}`,
+		"ethereum.json": `{"proposal": {"specs": [{"index": "ETH1"}]}}`,
+	})
+	source := specFolder(t, "", map[string]string{
+		"solana.json":   `{"proposal": `,
+		"solanat.json":  `{"proposal": {"specs": [{"index": "SOLANAT", "name": "solanat from another file", "imports": ["SOLANA"]}]}}`,
+		"ethereum.json": `{"proposal": {"specs": [{"index": "ETH1", "name": "eth from the source"}]}}`,
+	})
+	require.NoError(t, os.Mkdir(filepath.Join(source, "testnet"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(source, "testnet", "ethereum.json"), []byte(`{"proposal": `), 0o600))
+
+	catalog, err := LoadSpecCatalog(context.Background(), bundle, []string{source}, "", "")
+	require.NoError(t, err)
+	require.Equal(t, map[string]bool{"SOLANA": true}, catalog.FailedFileChains)
+	require.Equal(t, "solanat from another file", catalog.Specs["SOLANAT"].Name)
+	require.Equal(t, "eth from the source", catalog.Specs["ETH1"].Name, "testnet/ethereum.json is not ethereum.json")
+}
+
+// A later source that loads a chain an earlier source's failed file flagged clears the flag: the
+// chain runs on that source's spec.
+func TestSpecCatalog_ALaterSourceThatLoadsTheChainClearsTheFlag(t *testing.T) {
+	bundle := solanaBundle(t)
+	earlier := specFolder(t, "", map[string]string{
+		"solana.json": `{"proposal": `,
+		"other.json":  `{"proposal": {"specs": [{"index": "OTHER"}]}}`,
+	})
+	later := specFolder(t, "", map[string]string{
+		"solana.json": `{"proposal": {"specs": [{"index": "SOLANA", "name": "solana from the later source"}]}}`,
+	})
+
+	catalog, err := LoadSpecCatalog(context.Background(), bundle, []string{earlier, later}, "", "")
+	require.NoError(t, err)
+	require.Empty(t, catalog.FailedFileChains)
+	require.Equal(t, "solana from the later source", catalog.Specs["SOLANA"].Name)
+}
+
+// A --use-static-spec folder whose SPEC_COMMIT names no commit still loads; its commit reads unknown.
+func TestSpecCatalog_AFolderWhoseSpecCommitNamesNoCommitLoads(t *testing.T) {
+	bundle := solanaBundle(t)
+	source := specFolder(t, "5f5ed0b1", map[string]string{
+		"solana.json": `{"proposal": {"specs": [{"index": "SOLANA", "name": "solana from the source"}]}}`,
+	})
+
+	catalog, err := LoadSpecCatalog(context.Background(), bundle, []string{source}, "", "")
+	require.NoError(t, err)
+	require.Empty(t, catalog.SourceFallback)
+	require.Equal(t, "solana from the source", catalog.Specs["SOLANA"].Name)
+	require.Equal(t, SpecSourceInfo{Kind: SourceKindFolder, Source: source, Commit: UnknownCommit}, catalog.Sources[1])
+}
+
+// The reason a source that failed as a whole counts under, for the errors no SourceError names.
+func TestSourceFailureReason(t *testing.T) {
+	require.Equal(t, specfetcher.ReasonRefNotFound, sourceFailureReason(fs.ErrNotExist))
+	require.Equal(t, specfetcher.ReasonHostUnreachable, sourceFailureReason(fmt.Errorf("stat: %w", fs.ErrPermission)), "a path the router may not read")
+	require.Equal(t, specfetcher.ReasonHostUnreachable, sourceFailureReason(fmt.Errorf("fetch: %w", context.Canceled)))
+	require.Equal(t, specfetcher.ReasonHostUnreachable, sourceFailureReason(&net.OpError{Op: "dial", Err: errors.New("refused")}))
+	require.Equal(t, specfetcher.ReasonNotArchive, sourceFailureReason(specfetcher.NewSourceError(specfetcher.ReasonNotArchive, errors.New("html"))))
+	require.Equal(t, specfetcher.ReasonNoSpecParsed, sourceFailureReason(speckeeper.ErrNoSpecParsed))
 }
 
 // Without a bundle, a binary run outside its image, the sources load as they always have: a failed
@@ -190,4 +276,8 @@ func TestSpecCatalog_ABrokenBundleIsAnError(t *testing.T) {
 
 	_, err := LoadSpecCatalog(context.Background(), bundle, nil, "", "")
 	require.ErrorContains(t, err, "bundled spec files failed to load")
+
+	unnamed := specFolder(t, "main", map[string]string{"solana.json": `{"proposal": {"specs": [{"index": "SOLANA"}]}}`})
+	_, err = LoadSpecCatalog(context.Background(), unnamed, nil, "", "")
+	require.ErrorContains(t, err, "names no commit", "a bundle the router can't name")
 }

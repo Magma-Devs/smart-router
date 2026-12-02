@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"net"
 	"sort"
 	"strings"
 
@@ -25,8 +26,9 @@ const (
 	UnknownCommit = "unknown"
 )
 
-// ReasonSourceFileFailed is the policy-fallback reason of a chain left on its bundled spec because its
-// file failed in a loaded source (PRD §5.6): smartrouter_spec_policy_fallback and
+// ReasonSourceFileFailed is the policy-fallback reason of a chain whose file failed in a loaded source
+// (PRD §5.6): the chain kept the spec it had before that source, its bundled one or an earlier
+// source's, and with it the bundled errors section. smartrouter_spec_policy_fallback and
 // smartrouter_spec_errors_section_dropped_total carry it beside the validator's reasons.
 const ReasonSourceFileFailed = "source_file_failed"
 
@@ -49,8 +51,8 @@ type SpecCatalog struct {
 	// SourceFallback is why the sources were replaced by the bundle as a whole (a
 	// specfetcher.Reason*), "" when they loaded or there were none.
 	SourceFallback string
-	// FailedFileChains are the chains left on their bundled spec because their file failed in a
-	// loaded source.
+	// FailedFileChains are the chains whose file failed in a loaded source and that no later source
+	// loaded: each kept the spec it had before that source, its bundled one or an earlier source's.
 	FailedFileChains map[string]bool
 }
 
@@ -61,8 +63,9 @@ type SpecCatalog struct {
 //     never act (PRD §5.4): every chain keeps the bundled section, none for a chain the bundle
 //     lacks, and a chain whose loaded section differs from the bundled one is logged.
 //   - A source that fails as a whole: the bundle for every chain, with the reason (PRD §5.6).
-//   - A file that fails beside good ones: the chains the bundle's file of the same name defines stay
-//     on their bundled spec.
+//   - A file that fails beside good ones: the chains the bundle's file of the same path defines keep
+//     the spec they had before that source, the bundled one or an earlier source's, unless another
+//     file of the source loaded them, and carry source_file_failed until a later source loads them.
 //
 // Without a bundle, a router run outside its image, the sources load as they always have and a
 // failed source stops the boot: there is nothing to fall back to. With neither, the router can't
@@ -119,6 +122,8 @@ func LoadSpecCatalog(ctx context.Context, bundledDir string, sources []string, g
 			}
 			fromSource[chainID] = true
 			catalog.Specs[chainID] = spec
+			// The chain runs on this source's spec: an earlier source's failed file no longer holds it.
+			delete(catalog.FailedFileChains, chainID)
 		}
 		if len(loaded.failedFiles) == 0 {
 			continue
@@ -129,16 +134,23 @@ func LoadSpecCatalog(ctx context.Context, bundledDir string, sources []string, g
 				utils.LogAttr("files", strings.Join(loaded.failedFiles, ", ")))
 			continue
 		}
+		// A file that doesn't parse can't name its chains, so the bundle's file of the same path, relative
+		// to its folder, names them. Nothing of the failed file loaded, so each keeps the spec it had: the
+		// bundled one, or an earlier source's. A chain another file of this source loaded runs on that.
+		kept := map[string]bool{}
 		for _, file := range loaded.failedFiles {
 			for _, chainID := range bundle.FileChains[file] {
-				catalog.Specs[chainID] = bundle.Specs[chainID]
+				if _, loadedHere := loaded.specs[chainID]; loadedHere {
+					continue
+				}
 				catalog.FailedFileChains[chainID] = true
+				kept[chainID] = true
 			}
 		}
-		utils.FormatWarning("Spec files failed beside good ones: their chains stay on their bundled specs", nil,
+		utils.FormatWarning("Spec files failed beside good ones: their chains keep the spec they had before this source", nil,
 			utils.LogAttr("source", source),
 			utils.LogAttr("files", strings.Join(loaded.failedFiles, ", ")),
-			utils.LogAttr("chains", strings.Join(sortedKeys(catalog.FailedFileChains), ", ")))
+			utils.LogAttr("chains", strings.Join(sortedKeys(kept), ", ")))
 	}
 
 	if len(catalog.Specs) == 0 {
@@ -170,6 +182,10 @@ func loadBundle(bundledDir string) (*speckeeper.SpecSource, error) {
 	}
 	if err != nil {
 		return nil, utils.FormatError("failed loading the bundled specs", err,
+			utils.LogAttr("bundled_spec_dir", bundledDir))
+	}
+	if bundle.CommitErr != nil {
+		return nil, utils.FormatError("the bundled specs' SPEC_COMMIT names no commit", bundle.CommitErr,
 			utils.LogAttr("bundled_spec_dir", bundledDir))
 	}
 	if len(bundle.FailedFiles) > 0 {
@@ -259,16 +275,28 @@ func loadSource(ctx context.Context, source, githubToken, gitlabToken string) (l
 	if err != nil {
 		return loadedSource{}, err
 	}
+	if loaded.CommitErr != nil {
+		// The folder's specs loaded; only the name of their commit is wrong.
+		utils.FormatWarning("Spec folder's SPEC_COMMIT names no commit: its commit reads unknown", loaded.CommitErr,
+			utils.LogAttr("source", source))
+	}
 	return loadedSource{specs: loaded.Specs, failedFiles: loaded.FailedFiles, info: SpecSourceInfo{Kind: SourceKindFolder, Source: source, Commit: commitOrUnknown(loaded.Commit)}}, nil
 }
 
-// sourceFailureReason is the PRD §5.6 reason a source that failed as a whole counts under.
+// sourceFailureReason is the PRD §5.6 reason a source that failed as a whole counts under: the one a
+// specfetcher.SourceError names; ref_not_found for a local path that does not exist; host_unreachable
+// for one the router may not read, a network error or a cancelled load; no_spec_parsed otherwise (a
+// source that was read and in which nothing parsed).
 func sourceFailureReason(err error) string {
 	if reason := specfetcher.SourceFailureReason(err); reason != "" {
 		return reason
 	}
-	if errors.Is(err, fs.ErrNotExist) {
+	var netErr net.Error
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
 		return specfetcher.ReasonRefNotFound
+	case errors.Is(err, fs.ErrPermission), errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded), errors.As(err, &netErr):
+		return specfetcher.ReasonHostUnreachable
 	}
 	return specfetcher.ReasonNoSpecParsed
 }

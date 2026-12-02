@@ -48,16 +48,58 @@ func TestLoadSpecSource_AFolderWithoutSpecCommitNamesNone(t *testing.T) {
 	require.Empty(t, source.Commit)
 }
 
-// A SPEC_COMMIT that names no commit is an error: an image whose build broke does not boot on a
-// bundle it can't name.
-func TestLoadSpecSource_ASpecCommitThatNamesNoCommitIsAnError(t *testing.T) {
+// A SPEC_COMMIT that names no commit is reported beside the specs, which load: the caller decides
+// whether it stops it (the bundle: an image whose build broke does not boot on specs it can't name)
+// or only leaves the commit unknown (a --use-static-spec folder).
+func TestLoadSpecSource_ASpecCommitThatNamesNoCommitIsReported(t *testing.T) {
 	dir := writeSpecSourceFiles(t, map[string]string{
-		SpecCommitFile: "main\n",
+		SpecCommitFile: "5f5ed0b1\n",
 		"solana.json":  `{"proposal": {"specs": [{"index": "SOLANA"}]}}`,
 	})
 
-	_, err := LoadSpecSource(dir)
-	require.ErrorContains(t, err, "names no commit")
+	source, err := LoadSpecSource(dir)
+	require.NoError(t, err)
+	require.ErrorContains(t, source.CommitErr, "names no commit")
+	require.Empty(t, source.Commit)
+	require.Contains(t, source.Specs, "SOLANA")
+}
+
+// Files go by their path in the folder: a failed file in a subfolder is not the top-level file of the
+// same name, and the chains of each are named apart.
+func TestLoadSpecSource_FilesGoByTheirPathInTheFolder(t *testing.T) {
+	dir := writeSpecSourceFiles(t, map[string]string{
+		"ethereum.json": `{"proposal": {"specs": [{"index": "ETH1"}]}}`,
+	})
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "testnet"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "testnet", "ethereum.json"), []byte(`{"proposal": `), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "testnet", "solana.json"), []byte(`{"proposal": {"specs": [{"index": "SOLANAT"}]}}`), 0o600))
+
+	source, err := LoadSpecSource(dir)
+	require.NoError(t, err)
+	require.Equal(t, []string{"testnet/ethereum.json"}, source.FailedFiles)
+	require.Equal(t, []string{"ETH1"}, source.FileChains["ethereum.json"])
+	require.Equal(t, []string{"SOLANAT"}, source.FileChains["testnet/solana.json"])
+}
+
+// A subfolder that can't be read is a failure beside the rest, as GetAllSpecsFromLocalDir has it,
+// not of the whole folder.
+func TestLoadSpecSource_AnUnreadableSubfolderIsAFailureBesideTheRest(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a folder whatever its mode")
+	}
+	dir := writeSpecSourceFiles(t, map[string]string{
+		"solana.json": `{"proposal": {"specs": [{"index": "SOLANA"}]}}`,
+	})
+	locked := filepath.Join(dir, "lost+found")
+	require.NoError(t, os.Mkdir(locked, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(locked, "x.json"), []byte(`{}`), 0o600))
+	require.NoError(t, os.Chmod(locked, 0))
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o700) })
+
+	source, err := LoadSpecSource(dir)
+	require.NoError(t, err)
+	require.Contains(t, source.Specs, "SOLANA")
+	require.Equal(t, []string{"lost+found"}, source.FailedFiles)
 }
 
 func TestLoadSpecSource_AMissingPathIsNotExist(t *testing.T) {
