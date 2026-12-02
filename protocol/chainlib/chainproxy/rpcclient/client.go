@@ -753,17 +753,28 @@ func (c *Client) reconnect(ctx context.Context) error {
 // and subscription notifications to registered subscriptions.
 func (c *Client) dispatch(codec ServerCodec) {
 	var (
-		lastOp          *requestOp  // tracks last send operation
-		pendingWriteErr error       // read failure while a still-pending write completes
-		reqInitLock     = c.reqInit // nil while the send lock is held
-		conn            = c.newClientConn(codec)
-		reading         = true
+		lastOp         *requestOp  // tracks last send operation
+		reqInitLock    = c.reqInit // nil while the send lock is held
+		conn           = c.newClientConn(codec)
+		reading        = true
+		connReadErr    error
+		pendingReadErr error
 	)
+	failPreservedRequest := func() {
+		if lastOp != nil && pendingReadErr != nil {
+			conn.handler.removeRequestOp(lastOp)
+			lastOp.err = pendingReadErr
+			close(lastOp.resp)
+			pendingReadErr = nil
+		}
+	}
 	defer func() {
 		close(c.closing)
 		if reading {
 			conn.close(ErrClientQuit, nil)
 			c.drainRead()
+		} else {
+			failPreservedRequest()
 		}
 		close(c.didClose)
 	}()
@@ -786,13 +797,13 @@ func (c *Client) dispatch(codec ServerCodec) {
 
 		case err := <-c.readErr:
 			conn.handler.log.Debug("RPC connection read error", "err", err)
-			// Preserve the in-flight operation for a possible write-side reconnect.
-			// If the write succeeds instead, reqSent must deliver this read error:
-			// close excludes lastOp, so otherwise its waiter would be orphaned.
+			connReadErr = err
+			// close preserves a pending write for a possible reconnect. If the
+			// write succeeds instead, its waiter must receive this read error.
 			if lastOp != nil {
 				for _, id := range lastOp.ids {
 					if conn.handler.respWait[string(id)] == lastOp {
-						pendingWriteErr = err
+						pendingReadErr = err
 						break
 					}
 				}
@@ -814,8 +825,8 @@ func (c *Client) dispatch(codec ServerCodec) {
 			}
 			go c.read(newcodec)
 			reading = true
+			connReadErr, pendingReadErr = nil, nil
 			conn = c.newClientConn(newcodec)
-			pendingWriteErr = nil
 			// Re-register the in-flight request on the new handler
 			// because that's where it will be sent.
 			conn.handler.addRequestOp(lastOp)
@@ -825,6 +836,9 @@ func (c *Client) dispatch(codec ServerCodec) {
 			// Stop listening for further requests until the current one has been sent.
 			reqInitLock = nil
 			lastOp = op
+			if len(op.ids) > 0 {
+				pendingReadErr = connReadErr
+			}
 			conn.handler.addRequestOp(op)
 
 		case err := <-c.reqSent:
@@ -832,14 +846,13 @@ func (c *Client) dispatch(codec ServerCodec) {
 				// Remove response handlers for the last send. When the read loop
 				// goes down, it will signal all other current operations.
 				conn.handler.removeRequestOp(lastOp)
-			} else if pendingWriteErr != nil {
-				lastOp.err = pendingWriteErr
-				close(lastOp.resp)
+			} else {
+				failPreservedRequest()
 			}
-			pendingWriteErr = nil
 			// Let the next request in.
 			reqInitLock = c.reqInit
 			lastOp = nil
+			pendingReadErr = nil
 
 		case op := <-c.reqTimeout:
 			conn.handler.removeRequestOp(op)
