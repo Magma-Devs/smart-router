@@ -2,6 +2,7 @@ package staticspec
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
@@ -57,8 +58,8 @@ type LoadReport struct {
 	// Policy is the boot check of the chain's `errors` section and the sections it imports
 	// (smartrouter_spec_policy_fallback, smartrouter_spec_errors_section_dropped_total).
 	Policy specvalidate.ChainResult
-	// SourceFileFailed says the chain stays on its bundled spec because its file failed in a loaded
-	// source (PRD §5.6): the policy gauges carry ReasonSourceFileFailed for it.
+	// SourceFileFailed says the chain's file failed in a loaded source and no later source loaded it,
+	// so it kept the spec it had before (PRD §5.6): the policy gauges carry ReasonSourceFileFailed.
 	SourceFileFailed bool
 }
 
@@ -111,8 +112,14 @@ func Load(ctx context.Context, chainParser chainlib.ChainParser, specPaths []str
 // reports both. A chain whose policy fails loads without its `errors` section: it runs on the
 // router's own rules, logged as reduced coverage (PRD §5.6).
 func LoadSpecFromCatalog(chainParser chainlib.ChainParser, catalog *SpecCatalog, rpcEndpoint routersession.RPCEndpoint) (LoadReport, error) {
-	// Expand the requested spec with its dependencies
-	spec, writeLock, err := speckeeper.ExpandSpecWithWriteLock(catalog.Specs, rpcEndpoint.ChainID)
+	// Expand the requested spec with its dependencies, over a copy of the chain and the specs it
+	// imports: the router's endpoints boot at once from one catalog.
+	specs, err := expansionCopy(catalog.Specs, rpcEndpoint.ChainID)
+	if err != nil {
+		return LoadReport{}, utils.FormatError("failed copying spec for expansion", err,
+			utils.LogAttr("chain_id", rpcEndpoint.ChainID))
+	}
+	spec, writeLock, err := speckeeper.ExpandSpecWithWriteLock(specs, rpcEndpoint.ChainID)
 	if err != nil {
 		return LoadReport{}, utils.FormatError("failed expanding spec", err,
 			utils.LogAttr("chain_id", rpcEndpoint.ChainID),
@@ -160,4 +167,64 @@ func LoadSpecFromCatalog(chainParser chainlib.ChainParser, catalog *SpecCatalog,
 
 	chainParser.SetSpec(*spec)
 	return LoadReport{WriteLock: writeLock, Policy: policy, SourceFileFailed: catalog.FailedFileChains[rpcEndpoint.ChainID]}, nil
+}
+
+// expansionCopy is the specs one endpoint expands its chain over: the catalog's, with the api
+// collections of the chain and of every spec it imports, directly or not, copied. Expansion rewrites
+// the collections it walks in place (DoExpandSpec: Expand clears InheritanceApis, CombineWithOthers
+// rewrites Apis, Headers and the rest), and the router's endpoints boot at once from one catalog, so
+// each one expands its own copy and the catalog stays as it loaded. Before the catalog, each endpoint
+// decoded its own specs; this is the same copy, made from memory. The errors section is shared:
+// expansion leaves it as written.
+func expansionCopy(specs map[string]spectypes.Spec, chainID string) (map[string]spectypes.Spec, error) {
+	copied := make(map[string]spectypes.Spec, len(specs))
+	for index, spec := range specs {
+		copied[index] = spec
+	}
+	seen := map[string]bool{}
+	var walk func(index string) error
+	walk = func(index string) error {
+		if seen[index] {
+			return nil
+		}
+		seen[index] = true
+		spec, ok := specs[index]
+		if !ok {
+			return nil // expansion names the missing spec
+		}
+		collections, err := copyCollections(spec.ApiCollections)
+		if err != nil {
+			return utils.FormatError("failed copying api collections", err, utils.LogAttr("chain_id", index))
+		}
+		spec.ApiCollections = collections
+		spec.Imports = append([]string(nil), spec.Imports...)
+		copied[index] = spec
+		for _, imported := range spec.Imports {
+			if err := walk(imported); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := walk(chainID); err != nil {
+		return nil, err
+	}
+	return copied, nil
+}
+
+// copyCollections deep-copies api collections through their JSON form, the form the spec files
+// decode from: every field of an ApiCollection and of what it holds is a JSON field.
+func copyCollections(collections []*spectypes.ApiCollection) ([]*spectypes.ApiCollection, error) {
+	if collections == nil {
+		return nil, nil
+	}
+	raw, err := json.Marshal(collections)
+	if err != nil {
+		return nil, err
+	}
+	var copied []*spectypes.ApiCollection
+	if err := json.Unmarshal(raw, &copied); err != nil {
+		return nil, err
+	}
+	return copied, nil
 }
