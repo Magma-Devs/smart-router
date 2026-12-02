@@ -1,4 +1,4 @@
-# Per-chain error classification in lava-specs (MAG-4910, revision 14)
+# Per-chain error classification in lava-specs (MAG-4910, revision 15)
 
 Implementation spec. Approval, by Nimrod or Tom: the **contract**, which freezes `schema_version` 1
 so MAG-4898 can start on it: the `errors` section, rows, shapes, classes and reasons, write verdicts
@@ -17,9 +17,9 @@ revision of it. The full reasoning and revision history are in PR #661's commits
 **Must-haves 1 and 2 stay in scope** (Omer, 17 Nov 2026): MAG-2673 (Nimrod, in the epic) delivers
 the tags, the change log per tag, pinned loading of a tenant's own source and the dashboard view of
 the loaded version; this spec delivers the compatibility file, the release pair, the bundled commit
-and the loaded-source log and gauge (§6), and MAG-2673 is done before spec rows act on live traffic
-(§7 Step 2). Until MAG-2673 lands, each router image bundles lava-specs main as of its build (Avi
-and Nimrod, 1 Dec 2026; §6).
+and the loaded-source log and gauge (§6). Until MAG-2673 lands, each router image bundles
+lava-specs main as of its build (Avi and Nimrod, 1 Dec 2026; §6), and spec rows act on live traffic
+from that commit: MAG-2673 is not a prerequisite for §7 Step 2 (Avi, 2 Dec 2026).
 
 **Decisions that depart from the ticket** (MAG-4910 updated 17 and 24 Nov 2026):
 
@@ -822,8 +822,10 @@ coverage at the family stage as well as the final verdict, per interface.
 | tables deleted (next release) | prefix, spec rows and router-owned XRP rows (§3.2 step 4), transport | same |
 
 `all` decides which rows classify; it is not `write_rows`, which alone switches on write verdicts
-read from a body (§2.1). Before `reads`: the docs (§10) are out, and MAG-2673 is done (§6; Omer,
-17 Nov). Record the bundled commit, window start/end and observed
+read from a body (§2.1). Before `reads`: the docs (§10) are out. MAG-2673 is not a prerequisite
+(Avi, 2 Dec 2026): the rows act from the commit the image bundles, the lava-specs main commit until
+MAG-2673 lands (§6), and each window is recorded against that commit. Record the bundled commit,
+window start/end and observed
 coverage per chain, interface and scope (denominators: `smartrouter_requests_read_total` and
 `smartrouter_requests_write_total`, summed by `spec` and `apiInterface`); a new bundle or a
 mismatch restarts the window; exercise unused rows with fixtures. Rollback before deletion =
@@ -1075,7 +1077,7 @@ description names the rule (`stateful`).
 | Source evidence and production examples for migrated rows; the R&D owners team for verdict, class, reason and shape review | Step 1 |
 | Signing, so a policy can act from any source (§5.4): MAG-5612, a later ticket | rows must reach routers faster than releases |
 | The Helm default's fleet rollout (§6), MAG-5601's chart and infra steps: the chart-bump cadence, and the serving-probe catalog built at the bundled commit | Step 0's bundled specs reach the fleet |
-| MAG-2673 (Nimrod, in the epic): tags, a change log per tag, pinned loading of a tenant's own source and the dashboard view of the loaded version; until it lands, each image bundles lava-specs main as of its build (Avi and Nimrod, 1 Dec; §6); a prerequisite for rows acting on live traffic (Omer, 17 Nov; §6) | Step 2 `reads` |
+| MAG-2673 (Nimrod, in the epic): tags, a change log per tag, pinned loading of a tenant's own source and the dashboard view of the loaded version; until it lands, each image bundles lava-specs main as of its build (Avi and Nimrod, 1 Dec; §6); not a prerequisite for rows acting on live traffic (Avi, 2 Dec; §7 Step 2) | nothing in this epic |
 | `source=~"client\|"` in infra's `docs/SLA-QUERIES.md` and `scripts/investigate.py` and in the dashboard's error pivots (§7 Step 0): MAG-5598's infra and dashboard steps, before its router step | Step 0's `source` label ships |
 | Signature, duplicate and shape candidates per interface (§5.2, §2.4): MAG-4898's evidence for each | each ships |
 | create-spec agent keeps unknown keys in update modes by construction; new-chain mode needs a template (MAG-4898 part 3); add a test in `scripts/test_*.sh` | Step 3 |
@@ -1154,4 +1156,6 @@ inside a 5xx, #723). The record (§3.1) takes whatever those tasks land. Revisio
 Nimrod's review of revision 9 (PR #661, 18 Nov): contract-first approval, bundled policies only,
 the loaded-commit log and gauge, and Step 0's order. Revision 14 records the 1 Dec interim (Avi
 and Nimrod): until MAG-2673 lands, the image build pulls lava-specs main, in place of a
-`specs/SPEC_COMMIT` committed in the router repo (§5.4, §5.6, §6, §7).
+`specs/SPEC_COMMIT` committed in the router repo (§5.4, §5.6, §6, §7). Revision 15 (Avi, 2 Dec):
+MAG-2673 is no longer a prerequisite for Step 2 `reads`; rows act from the commit the image bundles
+(header, §7 Step 2, §10).
