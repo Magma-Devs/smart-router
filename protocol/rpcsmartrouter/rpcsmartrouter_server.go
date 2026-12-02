@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -1434,10 +1433,18 @@ func (rpcss *RPCSmartRouterServer) ParseRelay(
 		tracing.RecordError(span, err)
 		return nil, err
 	}
-	// A write takes no extension the request's router-extension names (takesNoExtension), and its
-	// reply names the ones it did not take (extensionsNotTaken).
-	if (len(extensions.AdditionalExtensions) > 0 || extensions.ExtensionOverride != nil) && rpcss.takesNoExtension(url, req, connectionType, chainMessage) {
-		chainMessage, err = rpcss.chainParser.ParseMsg(url, []byte(req), connectionType, metadata, extensionslib.ExtensionInfo{LatestBlock: extensions.LatestBlock})
+	// A request that holds a write takes no extension, one its router-extension names or one the
+	// router would add (takesNoExtension), and its reply names every one it would have taken
+	// (extensionsNotTaken).
+	var notTaken []string
+	if takesNoExtension(chainMessage) && (len(extensions.AdditionalExtensions) > 0 || extensions.ExtensionOverride != nil || len(chainMessage.GetExtensions()) > 0) {
+		for _, name := range slices.Concat(common.GetExtensionNames(chainMessage.GetExtensions()), chainMessage.GetUnavailableExtensions()) {
+			if !slices.Contains(notTaken, name) {
+				notTaken = append(notTaken, name)
+			}
+		}
+		// An empty override sets no extension: with no latest block, the archive rule would add one.
+		chainMessage, err = rpcss.chainParser.ParseMsg(url, []byte(req), connectionType, metadata, extensionslib.ExtensionInfo{ExtensionOverride: []string{}})
 		if err != nil {
 			tracing.RecordError(span, err)
 			return nil, err
@@ -1459,30 +1466,15 @@ func (rpcss *RPCSmartRouterServer) ParseRelay(
 
 	relayRequestData := relayprotocol.NewRelayData(ctx, connectionType, url, []byte(req), seenBlock, reqBlock, rpcss.listenEndpoint.ApiInterface, chainMessage.GetRPCMessage().GetHeaders(), chainlib.GetAddon(chainMessage), common.GetExtensionNames(chainMessage.GetExtensions()))
 	protocolMessage = chainlib.NewProtocolMessage(chainMessage, directiveHeaders, relayRequestData, dappID, consumerIp)
+	chainlib.SetExtensionsNotTaken(protocolMessage, notTaken)
 	return protocolMessage, nil
 }
 
-// takesNoExtension reports whether a request takes no extension its router-extension names: a write,
-// or a batch whose every request is a write. Extensions describe the blocks a request reads, and a
-// write reads none, so its route is the one any write of its add-on takes. A batch that holds a read
-// keeps them, for its reads.
-func (rpcss *RPCSmartRouterServer) takesNoExtension(url, req, connectionType string, chainMessage chainlib.ChainMessage) bool {
-	if chainlib.GetStateful(chainMessage) != common.CONSISTENCY_SELECT_ALL_PROVIDERS {
-		return false
-	}
-	if !chainMessage.IsBatch() {
-		return true
-	}
-	var requests []json.RawMessage
-	if json.Unmarshal([]byte(req), &requests) != nil {
-		return false
-	}
-	for _, request := range requests {
-		if isWrite, read := rpcss.requestIsWrite(url, connectionType, request); !read || !isWrite {
-			return false
-		}
-	}
-	return true
+// takesNoExtension reports whether a request takes no extension, named by its router-extension or
+// added by the router: one that holds a write. Extensions describe the blocks a request reads, and a
+// write reads none.
+func takesNoExtension(chainMessage chainlib.ChainMessage) bool {
+	return chainlib.GetStateful(chainMessage) == common.CONSISTENCY_SELECT_ALL_PROVIDERS
 }
 
 // requestIsWrite reports whether one request is a write by the spec, read as the listener reads it,
@@ -1498,24 +1490,12 @@ func (rpcss *RPCSmartRouterServer) requestIsWrite(url, connectionType string, re
 	return chainlib.GetStateful(chainMessage) == common.CONSISTENCY_SELECT_ALL_PROVIDERS, true
 }
 
-// extensionsNotTaken lists the extensions the request's router-extension named that it was served
-// without and that no node's absence explains: the ones a write does not take (takesNoExtension).
-// The reply names them in Router-Extension-Unavailable, as it names an extension no node offers, so
-// a write's reply never reads as if it had taken them.
+// extensionsNotTaken lists the extensions a request that holds a write was served without that it
+// would have taken, named by its router-extension or added by the router, as ParseRelay recorded
+// them. The reply names them in Router-Extension-Unavailable, as it names an extension no node
+// offers, so a write's reply never reads as if it had taken them.
 func (rpcss *RPCSmartRouterServer) extensionsNotTaken(protocolMessage chainlib.ProtocolMessage) []string {
-	if chainlib.GetStateful(protocolMessage) != common.CONSISTENCY_SELECT_ALL_PROVIDERS {
-		return nil
-	}
-	named := rpcss.getExtensionsFromDirectiveHeaders(protocolMessage.GetDirectiveHeaders()).AdditionalExtensions
-	taken := common.GetExtensionNames(protocolMessage.GetExtensions())
-	unavailable := protocolMessage.GetUnavailableExtensions()
-	var notTaken []string
-	for _, name := range named {
-		if !slices.Contains(taken, name) && !slices.Contains(unavailable, name) && !slices.Contains(notTaken, name) {
-			notTaken = append(notTaken, name)
-		}
-	}
-	return notTaken
+	return chainlib.ExtensionsNotTaken(protocolMessage)
 }
 
 // unclearWriteError is what a write whose outcome we do not know ends with. "Failed" would be a
@@ -2199,6 +2179,7 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 	var relayProcessor *relaycore.RelayProcessor
 	var cause error
 	defer func() {
+		relayResult, errRet = rpcss.finishGRPCWrite(protocolMessage, relayProcessor, relayResult, errRet)
 		rpcss.noteRelayHealth(ctx, relayProcessor, relayResult, errRet)
 		rpcss.writeRelayEnd(ctx, relayEndInput{
 			protocolMessage: protocolMessage,
@@ -2220,10 +2201,15 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 
 	// Both failure returns below ask the same question, and the answer cannot differ between them.
 	// Memoised so the results snapshot and its two locks are taken once.
-	// nil when the write's outcome is known, otherwise the error naming why it is not.
+	// nil when the write's outcome is known, otherwise the error naming why it is not. REST's and
+	// GraphQL's: a JSON-RPC or Tendermint RPC write states its verdict itself (verdictOfWrite), and a
+	// reply that verdict leaves to the node goes back as it came, never as the unclear reply.
 	var unknownWriteOnce sync.Once
 	var unknownWriteAnswer *unclearWriteError
 	unknownWrite := func() *unclearWriteError {
+		if statesWriteOutcome(protocolMessage) {
+			return nil
+		}
 		unknownWriteOnce.Do(func() {
 			unknownWriteAnswer = unclearWriteOutcomeFor(protocolMessage, relayProcessor)
 		})
@@ -2388,6 +2374,14 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 		}
 		return r, e
 	}()
+	// A gRPC write a copy shows the chain took is answered with that copy (a Cosmos code 19 among
+	// them, which the fan-out read as a refusal), before the headers below describe the reply.
+	grpcWriteAccepted := false
+	if gm := grpcWriteMessage(protocolMessage); gm != nil {
+		if acceptedCopy := grpcAcceptedCopy(gm, relayProcessor, returnedResult); acceptedCopy != nil {
+			returnedResult, err, grpcWriteAccepted = acceptedCopy, nil, true
+		}
+	}
 	if err != nil {
 		if refusal := conversionRefusal(relayProcessor); refusal != nil {
 			err = refusal
@@ -2458,7 +2452,7 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 			stampWriteOutcome(reply, verdict.outcome, txHash)
 			return reply, writeOutcomeReplyError(verdict, err)
 		}
-	} else if unclear := unknownWrite(); unclear != nil {
+	} else if unclear := unknownWrite(); unclear != nil && !grpcWriteAccepted {
 		if analytics != nil {
 			analytics.Success = false
 		}
@@ -7118,6 +7112,9 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 func (rpcss *RPCSmartRouterServer) GetProcessingTimeout(chainMessage chainlib.ChainMessage) (processingTimeout time.Duration, relayTimeout time.Duration) {
 	_, averageBlockTime, _, _ := rpcss.chainParser.ChainBlockStats()
 	relayTimeout = chainlib.GetRelayTimeout(chainMessage, averageBlockTime)
+	if gm, ok := chainMessage.GetRPCMessage().(*rpcInterfaceMessages.GrpcMessage); ok && gm.IsChainListWrite() && strings.TrimPrefix(gm.Path, "/") == suiGRPCExecuteMethod {
+		relayTimeout = 80 * time.Second
+	}
 	processingTimeout = common.GetTimeoutForProcessing(relayTimeout, chainlib.GetTimeoutInfo(chainMessage))
 	return processingTimeout, relayTimeout
 }

@@ -233,11 +233,13 @@ func TestStatefulBroadcastIsNotSentAgainAfterASlotAlreadyUsedReply(t *testing.T)
 	}
 }
 
-// A slot-already-used match never by itself makes the router speak (PRD §5.2): a copy answered under a
-// 5xx goes back to the client as the node sent it, its status and its body, with no Router-Write-Outcome,
-// on every interface and family. bitcoind answers sendrawtransaction's errors to a legacy JSON-RPC
-// request so, with HTTP 500. The write is still not sent again, to the backup or anywhere else.
-func TestStatefulWrite5xxSlotAlreadyUsedReplyIsForwardedAsIs(t *testing.T) {
+// A slot-already-used match never by itself makes the router speak (PRD §5.2): when every copy says so
+// under a 5xx, the reply goes back to the client as the node sent it, its status and its body, with no
+// Router-Write-Outcome, on every interface and family. bitcoind answers sendrawtransaction's errors to
+// a legacy JSON-RPC request so, with HTTP 500. Beside a copy that may have run (a 503 page), the
+// outcome on JSON-RPC and Tendermint RPC is unknown: that copy makes the router speak, not the match
+// (MAG-5232). The write is still not sent again, to the backup or anywhere else.
+func TestStatefulWrite5xxSlotAlreadyUsedReplyGoesBackOnlyWhenNoCopyMayHaveRun(t *testing.T) {
 	rand.InitRandomSeed()
 	for _, tc := range slotWriteCases() {
 		t.Run(tc.name, func(t *testing.T) {
@@ -258,17 +260,21 @@ func TestStatefulWrite5xxSlotAlreadyUsedReplyIsForwardedAsIs(t *testing.T) {
 					server := newWriteServer(t, tc.writeInterfaceCase, chainParser, []writeUpstream{first, second}, []writeUpstream{backup}, hits)
 
 					result, err := sendWrite(t, tc.writeInterfaceCase, chainParser, server)
-					var unclear *unclearWriteError
-					require.False(t, errors.As(err, &unclear), "the router spoke in the node's place: %v", err)
 					require.NotNil(t, result)
-					status, body := clientReply(result)
-					require.Equal(t, tc.status5xx, status, "the node's own status")
-					if copies.second == tc.slot5xx {
-						require.JSONEq(t, tc.slot5xx, body, "the node's own body")
+					if copies.second == down && writeOutcomeStatedOn(tc.apiInterface) {
+						requireUnknownWriteResult(t, result)
 					} else {
-						require.Contains(t, []string{tc.slot5xx, down}, body, "a node's own body")
+						var unclear *unclearWriteError
+						require.False(t, errors.As(err, &unclear), "the router spoke in the node's place: %v", err)
+						status, body := clientReply(result)
+						require.Equal(t, tc.status5xx, status, "the node's own status")
+						if copies.second == tc.slot5xx {
+							require.JSONEq(t, tc.slot5xx, body, "the node's own body")
+						} else {
+							require.Contains(t, []string{tc.slot5xx, down}, body, "a node's own body")
+						}
+						require.False(t, hasWriteOutcomeHeader(result), "no Router-Write-Outcome because of the match")
 					}
-					require.False(t, hasWriteOutcomeHeader(result), "no Router-Write-Outcome because of the match")
 					require.Equal(t, int64(1), atomic.LoadInt64(&hits[0]))
 					require.Equal(t, int64(1), atomic.LoadInt64(&hits[1]))
 					time.Sleep(100 * time.Millisecond)
