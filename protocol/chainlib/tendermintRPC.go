@@ -73,7 +73,8 @@ func (apip *TendermintChainParser) CraftMessage(parsing *spectypes.ParseDirectiv
 }
 
 // ErrTendermintURINamesNoMethod refuses a URI request whose path names no method: a GET of the root,
-// with or without a query, or a request with no body, which is how a POST without one parses.
+// or of a path whose dot segments resolve to it ("/./", "/x/..", "/%2e"), with or without a query,
+// or a request with no body, which is how a POST without one parses.
 // CometBFT answers one with its HTML list of endpoints, whose links name the host the router called
 // the node by: no reply the router can pass on, and an attempt that fails and is charged to the
 // endpoint. So the router answers the request itself, before asking any provider, as it answers an
@@ -105,6 +106,15 @@ func (apip *TendermintChainParser) ParseMsg(urlPath string, data []byte, connect
 		urlObj, err := url.Parse(urlPath)
 		if err != nil {
 			return nil, err
+		}
+		// The sender joins the client's path to the node url with its dot segments resolved, plain or
+		// percent-encoded (common.JoinURLPath), so the node is asked for the resolved path. The method,
+		// the root check below and the path the message carries are read off that same path, with no
+		// leading "/" as the listener hands a path over: "x/../block" is the block method, "//block"
+		// too, and "./" or "%2e" is the root (MAG-5267).
+		if clean := strings.TrimLeft(common.ResolveDotSegments(urlObj.Path), "/"); clean != urlObj.Path {
+			urlObj.Path, urlObj.RawPath = clean, ""
+			urlPath = urlObj.String()
 		}
 		if strings.Trim(urlObj.Path, "/") == "" { // the root, however many slashes the client sent
 			return nil, ErrTendermintURINamesNoMethod

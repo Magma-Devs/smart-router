@@ -308,21 +308,50 @@ func TestTendermintURIRPC(t *testing.T) {
 
 // A URI request that names no method does not parse (MAG-5267): a GET of the root, with or without
 // a query, which the GET handler hands over as "?" and "?height=5", a GET of "//", which it hands
-// over as "/?", and a request with no url and no body, as a POST without one is. It is refused as
-// an API the spec does not declare. A URI that names a method still parses.
+// over as "/?", a GET of a path whose dot segments resolve to the root ("/./", "/x/..", "/%2e",
+// "/.?height=5"), which the node would be asked for as the root, and a request with no url and no
+// body, as a POST without one is. It is refused as an API the spec does not declare. A URI that names
+// a method still parses.
 func TestTendermintURIThatNamesNoMethodDoesNotParse(t *testing.T) {
 	chainParser, _, _, closeServer, _, err := CreateChainLibMocks(context.Background(), "COSMOSHUB", spectypes.APIInterfaceTendermintRPC, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}), nil, "../../", nil)
 	if closeServer != nil {
 		t.Cleanup(closeServer)
 	}
 	require.NoError(t, err)
-	for _, url := range []string{"?", "?height=5", "/?", ""} {
+	for _, url := range []string{"?", "?height=5", "/?", "", "./?", "x/..?", "%2e?", ".?height=5"} {
 		_, err := chainParser.ParseMsg(url, nil, "", nil, extensionslib.ExtensionInfo{})
 		require.ErrorIs(t, err, ErrTendermintURINamesNoMethod, "url %q", url)
 		require.ErrorIs(t, err, common.APINotSupportedError, "url %q", url)
 	}
 	_, err = chainParser.ParseMsg("status?", nil, "", nil, extensionslib.ExtensionInfo{})
 	require.NoError(t, err)
+}
+
+// A URI path's dot segments and extra leading slashes are resolved before the method is read, as the
+// sender resolves them before it asks the node (MAG-5267). So the router handles the request as the
+// method the node is asked for, and the message carries that path to the sender.
+func TestTendermintURIParsesAsTheMethodTheNodeIsAskedFor(t *testing.T) {
+	chainParser, _, _, closeServer, _, err := CreateChainLibMocks(context.Background(), "COSMOSHUB", spectypes.APIInterfaceTendermintRPC, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}), nil, "../../", nil)
+	if closeServer != nil {
+		t.Cleanup(closeServer)
+	}
+	require.NoError(t, err)
+	for _, tc := range []struct{ url, method, uri string }{
+		{url: "block?height=5", method: "block", uri: "block?height=5"},
+		{url: "x/../block?height=5", method: "block", uri: "block?height=5"},
+		{url: "./status?", method: "status", uri: "status"},
+		{url: "%2e/status?", method: "status", uri: "status"},
+		{url: "/block?height=5", method: "block", uri: "block?height=5"}, // a GET of "//block?height=5"
+	} {
+		chainMessage, err := chainParser.ParseMsg(tc.url, nil, "", nil, extensionslib.ExtensionInfo{})
+		require.NoError(t, err, tc.url)
+		require.Equal(t, tc.method, chainMessage.GetApi().Name, tc.url)
+		message, ok := chainMessage.GetRPCMessage().(*rpcInterfaceMessages.TendermintrpcMessage)
+		require.True(t, ok, tc.url)
+		uri, fromURI := message.URIRequest()
+		require.True(t, fromURI, tc.url)
+		require.Equal(t, tc.uri, uri, tc.url)
+	}
 }
 
 // startTestTendermintListener spins up a TendermintRpcChainListener bound to 127.0.0.1:0

@@ -103,6 +103,7 @@ func newCometBFTURINode(t *testing.T) *cometBFTURINode {
 
 // tendermintRelayEnd is what these tests read of a relay_end event.
 type tendermintRelayEnd struct {
+	Method    string `json:"method"`
 	Outcome   string `json:"outcome"`
 	ServedBy  string `json:"served_by"`
 	Status    int    `json:"status"`
@@ -205,6 +206,22 @@ func TestTendermintGETReachesTheNodeAsAGET_MAG5267(t *testing.T) {
 			"a client pair the node url's query already sets is left out")
 	})
 
+	// The router reads the method off the path the node is asked for: the sender resolves dot
+	// segments, and the listener's path loses its leading slashes, so the node gets the resolved
+	// path in one request, and the router routes the request as that method.
+	for _, path := range []string{"/x/../block?height=5", "//block?height=5", "/./block?height=5"} {
+		t.Run("a GET of "+path+" reaches the node as GET /block", func(t *testing.T) {
+			relayEnds := captureRelayEnds(t)
+			url, received := recordingTendermintNode(t)
+			get := tendermint
+			get.method, get.path, get.body = http.MethodGet, path, ""
+			read := startFailedReplyRouter(t, get, url)()
+			require.Equal(t, http.StatusOK, read.status)
+			require.Equal(t, []receivedRequest{{method: http.MethodGet, path: "/block", query: "height=5"}}, received())
+			require.Equal(t, "block", relayEndOfRead(t, relayEnds, read).Method, "routed as the method the node was asked for")
+		})
+	}
+
 	t.Run("a JSON-RPC POST", func(t *testing.T) {
 		url, received := recordingTendermintNode(t)
 		read := startFailedReplyRouter(t, tendermint, url)()
@@ -226,6 +243,12 @@ func TestTendermintGETReachesTheNodeAsAGET_MAG5267(t *testing.T) {
 		{name: "a GET of the root", method: http.MethodGet, path: "/"},
 		{name: "a GET of the root with a query", method: http.MethodGet, path: "/?height=5"},
 		{name: "a GET of a path of slashes", method: http.MethodGet, path: "//"},
+		// The node would be asked for the root: the sender resolves dot segments, plain or
+		// percent-encoded, before it joins the path to the node url.
+		{name: "a GET of a dot segment", method: http.MethodGet, path: "/./"},
+		{name: "a GET of a segment and its parent", method: http.MethodGet, path: "/x/.."},
+		{name: "a GET of a percent-encoded dot segment", method: http.MethodGet, path: "/%2e"},
+		{name: "a GET of a dot segment with a query", method: http.MethodGet, path: "/.?height=5"},
 		{name: "a GET of the root with a body", method: http.MethodGet, path: "/", body: tendermint.body},
 		{name: "a POST with no body", method: http.MethodPost, path: "/"},
 	} {
