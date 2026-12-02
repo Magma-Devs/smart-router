@@ -138,8 +138,8 @@ func TestGRPCBroadcastRefusal(t *testing.T) {
 			name: "in a block, failed", path: CosmosGRPCBroadcastMethod, reply: broadcastTxReply(1234, "sdk", 11, "out of gas"), status: http.StatusOK,
 		},
 		{name: "a read of the same shape", path: "cosmos.tx.v1beta1.Service/Simulate", reply: broadcastTxReply(0, "sdk", 32, "x"), status: http.StatusOK},
-		{name: "a reply that does not decode", path: CosmosGRPCBroadcastMethod, reply: []byte{0x0a, 0x05, 0x01}, status: http.StatusOK},
-		{name: "no reply", path: CosmosGRPCBroadcastMethod, status: http.StatusOK},
+		{name: "a reply that does not decode", path: CosmosGRPCBroadcastMethod, reply: []byte{0x0a, 0x05, 0x01}, status: http.StatusOK, wantError: true, wantMessage: "write reply does not decode as BroadcastTxResponse"},
+		{name: "no reply", path: CosmosGRPCBroadcastMethod, status: http.StatusOK, wantError: true, wantMessage: "write reply does not decode as BroadcastTxResponse"},
 		{
 			// A failed status keeps its rule: a node error, the message read by the sender.
 			name: "a failed status", path: CosmosGRPCBroadcastMethod, reply: []byte(`{"error_message":"unauthorized","error_code":3}`), status: 3,

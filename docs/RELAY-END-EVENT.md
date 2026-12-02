@@ -124,7 +124,7 @@ does not answer too.
 | --- | --- | --- |
 | `ok` | An upstream's or the cache's reply that is not a node error | `SendParsedRelay` returns a reply and no error: the first success (stateless, stateful), the quorum winner (cross-validation), or a cache hit |
 | `node_error` | A node's error reply, passed through | `SendParsedRelay` returns a node error with no error: `processNonCrossValidationResult` when nothing succeeded, or a cached node error. A node's rate-limit reply is one too. |
-| `write_unknown` | REST: "transaction status unclear: …" with the reason, HTTP 500. JSON-RPC and Tendermint RPC: the router's `OUTCOME_UNKNOWN` reply, HTTP 200 (to a batch, a batch reply: each request with an id answered under its id, a write with this reply and a read with the router's no-answer error; a batch of notifications gets no body), with `Router-Write-Outcome: unknown` and the hash where the chain has a formula (MAG-5232). GraphQL: its own HTTP 200 reply (MAG-5122) | `SendParsedRelay` returns an `unclearWriteError` (`unclearWriteOutcomeFor`, and on JSON-RPC and Tendermint RPC `writeVerdictFor`): a stateful relay where no upstream accepted, and one was still silent when the budget ran out or its connection died after the request went out. On JSON-RPC and Tendermint RPC also any copy answered with a status other than 401, 402 and 403 (a 429 included, which a gateway can send after it passed the write on), or with a 2xx that is not JSON-RPC ("a node answered with an error that does not prove the transaction was refused"). A copy whose reply is the node's own JSON-RPC answer is left to the rule above: any JSON-RPC reply under a 2xx, and one that says the slot is already used under any status but 401, 402, 403 and 429. Under any other status but those four (any non-2xx, a 5xx above all), a JSON-RPC reply goes back as it came only when it shows the node did not run the write and no copy may have run: the chain's or the caller's verdict ("insufficient funds", Solana's -32002, bitcoind's errors under its 500), a chain's own "not held" (bitcoind's -5 transaction not found), or a method the node does not serve (-32601 under a 404 or a 405, -32004). Beside a copy that may have run the write is unknown. These are copies that may have run: a gateway's own JSON-RPC error under a 5xx ("Internal error"), a throttle in the body, a body the registry cannot read, a verdict the registry marks as one the transaction may have passed (CometBFT's "timed out waiting for tx to be included in a block"), the transaction already in the mempool or on chain ("tx already exists in cache", "already known"), and EIP-1474's generic -32001 and -32002, which say nothing of the transaction. The session's score reads the last three, and a throttle, as the node's answer. The reason says which, first match wins: no node answered before a deadline ("timeout reached before any node responded"), some did but not every one ("… before every node responded"), a connection broke after it was established (a reset, an EOF or a 502: "a node's answer was lost after the transaction was sent"), a node answered with an error its chain's write rows read as "may have run" (Sui's GraphQL `executeTransaction`, MAG-4909: "a node's answer does not show whether the transaction ran"), or anything else, such as a cancellation or an unclassified error ("a request to a node ended without an answer"). An attempt that timed out counts as not answered, whatever the deadline: the budget, the attempt's own, a dial or a response, or a gateway's 504 |
+| `write_unknown` | REST: "transaction status unclear: …" with the reason, HTTP 500. JSON-RPC and Tendermint RPC: the router's `OUTCOME_UNKNOWN` reply, HTTP 200 (to a batch, a batch reply: each request with an id answered under its id, a write with this reply and a read with the router's no-answer error; a batch of notifications gets no body), with `Router-Write-Outcome: unknown` and the hash where the chain has a formula (MAG-5232). GraphQL: its own HTTP 200 reply (MAG-5122) | `SendParsedRelay` returns an `unclearWriteError` (`unclearWriteOutcomeFor`, and on JSON-RPC and Tendermint RPC `writeVerdictFor`): a stateful relay where no upstream accepted, and one was still silent when the budget ran out or its connection died after the request went out. On JSON-RPC and Tendermint RPC also any copy answered with a status other than 401, 402 and 403 (a 429 included, which a gateway can send after it passed the write on), or with a 2xx that is not JSON-RPC ("a node answered with an error that does not prove the transaction was refused"). A copy whose reply is the node's own JSON-RPC answer is left to the rule above: any JSON-RPC reply under a 2xx, beside a copy that may have run too, and one that says the slot is already used under any other status but 401, 402, 403, 429 and the statuses the registry reads as may have reached the node, when no copy may have run. Under those statuses, as under a 429, a slot-used reply is a copy that may have run too. Under any other status but those four (any non-2xx, a 5xx above all), except one the registry reads as may have reached the node (502, 504, 522, 524 and every 5xx no status row names), which is read by its status whatever its body, as a 429 is, a JSON-RPC reply goes back as it came only when the registry flags its verdict (`WriteAnswerForwarded`) and no copy may have run: the caller's mistake, a method the node does not serve (-32601 under a 404 or a 405, -32004), or the chain's own verdict ("insufficient funds", a nonce too low, Solana's failed preflight, bitcoind's errors under its 500, a transaction or block the node does not hold). Beside a copy that may have run the write is unknown. Every other reply under such a status is a copy that may have run: a gateway's own JSON-RPC error under a 5xx ("Internal error"), a throttle in the body, a body the registry cannot read, EIP-1474's generic -32001 and -32002, CometBFT's "timed out waiting for tx to be included in a block", the transaction already known ("tx already exists in cache", "already known"), and any verdict the registry has not flagged, a verdict added later included. The session's score reads a throttle, the generic codes, a commit timeout and an already-known verdict as the node's answer. The reason says which, first match wins: no node answered before a deadline ("timeout reached before any node responded"), some did but not every one ("… before every node responded"), a connection broke after it was established (a reset, an EOF or a 502: "a node's answer was lost after the transaction was sent"), a node answered with an error its chain's write rows read as "may have run" (Sui's GraphQL `executeTransaction`, MAG-4909: "a node's answer does not show whether the transaction ran"), or anything else, such as a cancellation or an unclassified error ("a request to a node ended without an answer"). An attempt that timed out counts as not answered, whatever the deadline: the budget, the attempt's own, a dial or a response, or a gateway's 504 |
 | `no_answer` | An error, after at least one upstream was asked. A JSON-RPC or Tendermint RPC write each of whose copies failed before a byte of it left the router: the router's `NO_PROVIDER_ANSWER` reply, HTTP 200, `Router-Write-Outcome: not_sent` (MAG-5232); to a batch that holds a write, a batch reply with each request with an id under its id, a write with that reply and a read with `NO_PROVIDER_ANSWER` and a sentence about the request. A JSON-RPC batch that no provider answered gets the router's no-answer error once for each request with an id | `SendParsedRelay` returns an error with a dispatched attempt: every attempt failed in transport, timed out, was rate limited or answered an HTTP error status, or cross-validation found no quorum. When an upstream answered, the client gets its status and body as is, and `status` says which (MAG-4481) |
 | `rejected_before_dispatch` | An error; no upstream was asked. A JSON-RPC or Tendermint RPC write: the router's reply that it was not sent, HTTP 200, `Router-Write-Outcome: not_sent` (MAG-5232), with `NO_PROVIDERS`, `PROVIDER_UNAVAILABLE`, or `NO_PROVIDER_ANSWER` for any other reason; to a batch that holds a write, a batch reply in which each read gets the same code with a sentence about the request. A pin to a name the router does not have is the exception: the listener refuses it | `SendRelay` or the WebSocket manager: the request does not parse (unsupported shape, refused batch). `SendParsedRelay` with nothing dispatched: invalid cross-validation headers, the cross-validation capacity check, an empty provider pool, an unavailable pinned provider (the select-provider directive), every endpoint failing consistency pre-validation, or the deadline expiring before dispatch |
 | `router_error` | An error, or nothing usable | The router's own machinery failed (`routerFault`): its task loop could not start, the task channel closed without a final instruction, or a relay had no request data. Also `SendParsedRelay` returning neither a reply nor an error, which includes a panic inside it |
@@ -263,3 +263,55 @@ a value to `outcome` or to an attempt's `outcome` bumps it.
 | --- | --- |
 | 1 | First version (MAG-4400). |
 | 2 | `status` on a failed relay is the status the client gets: the upstream's own status when an upstream answered, `502` when every attempt failed in transport. Schema 1 wrote `0` when every attempt failed in transport (MAG-4218). |
+
+### gRPC write verdicts
+
+For a unary transaction send, `Router-Write-Outcome` reports `accepted`, `unknown`,
+`rejected`, or `not_sent` across the single provider fan-out. An accepted copy wins;
+otherwise any copy that may have run makes the verdict unknown. Only transport
+proof that no stream opened permits `not_sent`. The router never resends a write.
+An ambiguous write returns gRPC `UNKNOWN` with `OUTCOME_UNKNOWN` and lookup advice,
+including `Router-Tx-Hash` when available. The audit event records `write_unknown`
+and status `2`, while each attempt retains the node's original status and message.
+
+Sui uses its bundled write rows and an 80-second attempt budget. Its hash comes
+from the selected reply or the request's BCS transaction bytes; structured requests
+without BCS can have no computed hash. Cosmos `BroadcastTx` reads `tx_response`
+without reflection and falls back to SHA-256 of the request's `tx_bytes` for its hash.
+An in-block response, code 0, or code 19 is accepted; SDK code 5 is rejected;
+other nonzero codes remain unknown. Code 19 (already in the mempool) still waits
+for the other copies, as a refusal does: the copy that takes the transaction
+(code 0) is the reply when one comes, and otherwise the client gets a code-19
+copy, with status OK and `accepted`. The reply's headers name the copy it carries.
+
+Without a matching chain status row, `PERMISSION_DENIED` and `UNAUTHENTICATED`
+are rejected, and so is `RESOURCE_EXHAUSTED` for a request over the node's own
+receive limit. Any other `RESOURCE_EXHAUSTED` is a rate limit and may have run,
+as a 429 does on every interface: a gateway can throttle after it passed the
+write on, and can answer `RESOURCE_EXHAUSTED` itself. Sui's rows read a vendor
+edge's HTTP 429 the same way. `INVALID_ARGUMENT` retains the upstream response
+without an outcome header.
+
+Concordium `SendBlockItem` also falls back to SHA-256 of `raw_block_item` (field 5),
+the canonical block-item bytes emitted by Concordium SDKs. Both binary requests
+and protobuf JSON byte fields are supported. Legacy structured Concordium fields
+are not hashed as protobuf: that would produce an id the chain does not recognize.
+They require canonical chain serialization before a request-derived hash can be
+reported. The router leaves the hash empty when no such bytes or reply hash exist.
+
+Upstream gRPC nodes can optionally set `grpc-config.max-receive-message-size` in
+bytes; zero retains the default 512 MiB limit.
+
+For the three bundled transaction methods, the upstream unary call reads the gRPC
+message envelope and the server's actual `grpc-status` separately over HTTP/2.
+A local receive/decompression limit is a lost reply and cannot become a node
+refusal, even when the node's OK trailer has already arrived. A node-sent status
+retains its provenance even when its text is identical to a local limit error.
+Both compressed and decompressed sizes are bounded by the configured receive
+limit. TLS, client certificates, auth headers, deadlines, and binary metadata
+follow the endpoint configuration.
+
+Each transaction copy uses a dedicated connection and one stream, with no
+transport reconnect/replay. This adds connection setup to a write's latency;
+reads and reflection retain the grpc-go pool. A reset or lost reply ends that
+copy as potentially submitted rather than replaying it on a replacement stream.

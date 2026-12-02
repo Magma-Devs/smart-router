@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
+	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy"
 	"github.com/magma-Devs/smart-router/protocol/chainlibtest"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
@@ -174,7 +175,9 @@ func TestJSONRPCWrite_UnknownOutcomeIsTheRoutersReply(t *testing.T) {
 // nothing of the transaction (geth answers a request of its own that timed out with -32002), a write's
 // conservatism the session's score does not share. A node's own answer under a 5xx ("insufficient funds",
 // bitcoind's -26) goes back as it came only when no copy may have run
-// (TestJSONRPCWrite_ANodesJSONRPCReplyIsForwardedAsToday): beside a 503 page the outcome is unknown.
+// (TestJSONRPCWrite_ANodesJSONRPCReplyIsForwardedAsToday): beside a 503 page the outcome is unknown. So
+// is a reply that says the transaction's slot is used ("nonce too low") under a 503 beside one: a copy
+// that may have run decides first, and main's handling of that reply holds only when none may have.
 func TestJSONRPCWrite_AGatewaysJSONRPCErrorUnderA5xxIsNotTheNodesAnswer(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
@@ -190,6 +193,8 @@ func TestJSONRPCWrite_AGatewaysJSONRPCErrorUnderA5xxIsNotTheNodesAnswer(t *testi
 		unavailable = `{"jsonrpc":"2.0","id":77,"error":{"code":-32002,"message":"request timed out"}}`
 		// The chain's verdict, which goes back as it came only when no copy may have run.
 		insufficientFunds = `{"jsonrpc":"2.0","id":77,"error":{"code":-32000,"message":"insufficient funds for gas * price + value"}}`
+		// A reply the results manager flags as saying the slot is used.
+		nonceTooLow = `{"jsonrpc":"2.0","id":77,"error":{"code":-32000,"message":"nonce too low"}}`
 	)
 	upstream := func(status int, body string) func(t *testing.T) string {
 		return func(t *testing.T) string { return answeringUpstream(t, status, body, "application/json") }
@@ -209,6 +214,7 @@ func TestJSONRPCWrite_AGatewaysJSONRPCErrorUnderA5xxIsNotTheNodesAnswer(t *testi
 		{"jsonrpc: every copy 503 with -32001", evmWrite, true, []func(t *testing.T) string{upstream(503, notFound), upstream(503, notFound)}},
 		{"jsonrpc: a 503 with -32002 beside a 503 page", evmWrite, true, []func(t *testing.T) string{upstream(503, unavailable), upstream(503, down)}},
 		{"jsonrpc: a node's insufficient funds under a 503 beside a 503 page", evmWrite, true, []func(t *testing.T) string{upstream(503, insufficientFunds), upstream(503, down)}},
+		{"jsonrpc: a nonce too low under a 503 beside a 503 page", evmWrite, true, []func(t *testing.T) string{upstream(503, nonceTooLow), upstream(503, down)}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			upstreams := make([]string, len(c.upstreams))
@@ -548,6 +554,122 @@ func TestTendermintWrite_ACommitThatMayStillLandIsUnknown(t *testing.T) {
 	}
 }
 
+// A Tendermint RPC batch holding a write gets a batch reply as a JSON-RPC one does
+// (TestJSONRPCWrite_ABatchHoldingAWriteGetsABatchReply): each request under its own id, the write with
+// the outcome reply and the read with the router's no-answer error.
+func TestTendermintWrite_ABatchHoldingAWriteGetsABatchReply(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	batch := writeIface("tendermintrpc batch", "COSMOSHUB", spectypes.APIInterfaceTendermintRPC, http.MethodPost, "/",
+		`[{"jsonrpc":"2.0","id":7,"method":"status","params":{}},{"jsonrpc":"2.0","id":"w8","method":"broadcast_tx_sync","params":{"tx":"dHg="}}]`)
+	throttle := `{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"rate limited"}}`
+	read := startFailedReplyRouter(t, batch, answeringUpstream(t, 429, throttle, "application/json"), answeringUpstream(t, 429, throttle, "application/json"))()
+	require.Equal(t, http.StatusOK, read.status, read.body)
+	require.Equal(t, writeOutcomeUnknown, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
+	var replies []routerWriteReply
+	require.NoError(t, json.Unmarshal([]byte(read.body), &replies), "a batch reply is an array: %s", read.body)
+	require.Len(t, replies, 2)
+	require.JSONEq(t, `7`, string(replies[0].ID))
+	require.Equal(t, chainlib.RouterReplyNoProviderAnswer.Code, replies[0].Error.Code)
+	require.Equal(t, "No provider answered this request.", replies[0].Error.Message)
+	require.JSONEq(t, `"w8"`, string(replies[1].ID))
+	require.Equal(t, chainlib.RouterReplyOutcomeUnknown.Code, replies[1].Error.Code)
+	require.Equal(t, writeOutcomeUnknown, replies[1].Error.Data["write_outcome"])
+}
+
+// The Tendermint RPC listener's own refusal of a batch is one reply, not a batch reply: here
+// router-select-provider names no provider of this router, so the listener answers before any
+// provider is asked.
+func TestTendermintListenerError_ABatchGetsOneReply(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	batch := writeIface("tendermintrpc batch", "COSMOSHUB", spectypes.APIInterfaceTendermintRPC, http.MethodPost, "/",
+		`[{"jsonrpc":"2.0","id":1,"method":"status","params":{}},{"jsonrpc":"2.0","method":"health","params":{}},{"jsonrpc":"2.0","id":"x","method":"health","params":{}}]`)
+	batch.headers = map[string]string{common.SELECT_PROVIDER_HEADER_NAME: "no-such-provider"}
+	read := startFailedReplyRouter(t, batch, answeringUpstream(t, http.StatusOK, `{"jsonrpc":"2.0","id":1,"result":{}}`, "application/json"))()
+	require.Equal(t, http.StatusInternalServerError, read.status, read.body)
+	require.Equal(t, chainproxy.InternalErrorString, read.body, "the listener's one reply to a batch it refuses")
+}
+
+// A status the registry reads as one that may have reached the node, a gateway's 502 or 504,
+// Cloudflare's 522 or 524, or a 5xx no status row names, is read by its status, whatever its body, as a
+// 429 is: the copy may have run. With every copy answered so, the write is unknown, and the client
+// gets the router's OUTCOME_UNKNOWN reply (MAG-5232 Expected 1 and 4), not the node's status. Under a
+// 500 or a 503 the node's own verdict goes back as it came
+// (TestJSONRPCWrite_ANodesJSONRPCReplyIsForwardedAsToday).
+func TestJSONRPCWrite_AStatusThatMayHaveReachedTheNodeIsUnknown(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	shortWriteBudget(t)
+	const (
+		insufficientFunds = `{"jsonrpc":"2.0","id":77,"error":{"code":-32000,"message":"insufficient funds for gas * price + value"}}`
+		invalidParams     = `{"jsonrpc":"2.0","id":77,"error":{"code":-32602,"message":"invalid argument 0: hex string has odd length"}}`
+	)
+	hash := evmRawTxKeccak(t)
+	for _, c := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"insufficient funds under a 502", http.StatusBadGateway, insufficientFunds},
+		{"insufficient funds under a 504", http.StatusGatewayTimeout, insufficientFunds},
+		{"insufficient funds under a 522", 522, insufficientFunds},
+		{"insufficient funds under a 524", 524, insufficientFunds},
+		{"insufficient funds under a 507, a 5xx no status row names", http.StatusInsufficientStorage, insufficientFunds},
+		{"the caller's invalid params under a 502", http.StatusBadGateway, invalidParams},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			read := startFailedReplyRouter(t, evmWrite,
+				answeringUpstream(t, c.status, c.body, "application/json"), answeringUpstream(t, c.status, c.body, "application/json"))()
+			requireUnknownWrite(t, read, `77`, hash)
+		})
+	}
+}
+
+// A regression pin, which main passes too: the parser keeps a null member of a batch, and the node
+// receives it. It has no id, so it gets no reply, and the batch is still answered as a batch, each
+// request with an id under its id.
+func TestJSONRPCWrite_ABatchWithANullMemberGetsABatchReply(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	shortWriteBudget(t)
+	batch := writeIface("jsonrpc batch with a null member", "ETH1", spectypes.APIInterfaceJsonRPC, http.MethodPost, "/",
+		`[{"jsonrpc":"2.0","id":"w1","method":"eth_sendRawTransaction","params":["`+evmRawTx+`"]},null]`)
+	down := `{"message":"no healthy upstream"}`
+	read := startFailedReplyRouter(t, batch, answeringUpstream(t, 503, down, "application/json"), answeringUpstream(t, 503, down, "application/json"))()
+	require.Equal(t, http.StatusOK, read.status, read.body)
+	var replies []routerWriteReply
+	require.NoError(t, json.Unmarshal([]byte(read.body), &replies), "a batch reply is an array: %s", read.body)
+	require.Len(t, replies, 1, read.body)
+	require.JSONEq(t, `"w1"`, string(replies[0].ID))
+	require.Equal(t, chainlib.RouterReplyOutcomeUnknown.Code, replies[0].Error.Code)
+}
+
+// A batch with a UTF-8 byte order mark in front is read as the parser reads it, the mark dropped: a
+// batch reply, each request with an id under its id.
+func TestJSONRPCWrite_ABatchWithAByteOrderMarkGetsABatchReply(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	shortWriteBudget(t)
+	batch := writeIface("jsonrpc batch with a byte order mark", "ETH1", spectypes.APIInterfaceJsonRPC, http.MethodPost, "/",
+		"\xef\xbb\xbf"+`[{"jsonrpc":"2.0","id":"w1","method":"eth_sendRawTransaction","params":["`+evmRawTx+`"]},{"jsonrpc":"2.0","id":7,"method":"eth_blockNumber","params":[]}]`)
+	down := `{"message":"no healthy upstream"}`
+	read := startFailedReplyRouter(t, batch, answeringUpstream(t, 503, down, "application/json"), answeringUpstream(t, 503, down, "application/json"))()
+	require.Equal(t, http.StatusOK, read.status, read.body)
+	var replies []routerWriteReply
+	require.NoError(t, json.Unmarshal([]byte(read.body), &replies), "a batch reply is an array: %s", read.body)
+	require.Len(t, replies, 2, read.body)
+	require.JSONEq(t, `"w1"`, string(replies[0].ID))
+	require.Equal(t, chainlib.RouterReplyOutcomeUnknown.Code, replies[0].Error.Code)
+	require.JSONEq(t, `7`, string(replies[1].ID))
+	require.Equal(t, chainlib.RouterReplyNoProviderAnswer.Code, replies[1].Error.Code)
+}
+
 // What the ticket leaves as it is (MAG-5232 tests 10 and 11). A node's 2xx JSON-RPC reply is
 // forwarded as today with no Router-Write-Outcome until the chain's write rows ship, and beside a 503
 // main's handling stays: the client gets "nonce too low" as the node sent it. A plain success is the
@@ -585,6 +707,7 @@ func TestJSONRPCWrite_ANodesJSONRPCReplyIsForwardedAsToday(t *testing.T) {
 		{"-32601 under a 404 on every copy", evmWrite, everyCopy(404, methodNotFound), http.StatusNotFound, methodNotFound},
 		{"-32601 under a 405 on every copy", evmWrite, everyCopy(405, methodNotFound), http.StatusMethodNotAllowed, methodNotFound},
 		{"Solana's -32002 under a 500 on every copy", solanaWrite, everyCopy(500, solanaPreflight), http.StatusInternalServerError, solanaPreflight},
+		{"insufficient funds under a 500 on every copy", evmWrite, everyCopy(500, insufficientFunds), http.StatusInternalServerError, insufficientFunds},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			read := startFailedReplyRouter(t, c.iface, c.upstreams(t)...)()
