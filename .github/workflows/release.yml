@@ -14,7 +14,7 @@ on:
         type: boolean
         default: false
       lava_specs_ref:
-        description: "The lava-specs branch, tag or commit the image bundles (default main). A rebuild of a release passes the commit its release notes name."
+        description: "The lava-specs branch, tag or full 40-character commit the image bundles (default main). A rebuild of a release passes the commit its release notes name."
         default: main
 
 permissions:
@@ -42,6 +42,9 @@ jobs:
       # Without this scope, the API silently returns empty results
       # and only the subject-extracted PR refs appear in the changelog.
       pull-requests: read
+      # `actions: read` lets the lava-specs step read this run's creation
+      # time, so every attempt of the run bundles the same lava-specs commit.
+      actions: read
 
     env:
       # The pushed tag (e.g. v1.0.0) for tag-push triggers, or the
@@ -219,17 +222,33 @@ jobs:
 
       # The lava-specs commit the image bundles (MAG-5601): main, or the ref
       # the dispatch names, resolved to one commit here so both platforms'
-      # images carry the same specs. Staged at lava-specs/ for dockers_v2's
+      # images carry the same specs. The ref resolves as it stood when this
+      # run was created, so re-running a failed attempt bundles the commit
+      # the first attempt did, whatever lava-specs merged since. The script
+      # loads the staged specs as the router does and fails on a file the
+      # router could not load. Staged at lava-specs/ for dockers_v2's
       # extra_files; gitignored, so goreleaser's clean-tree check still
       # passes. Runs after the checkout back to the tag, which would reset an
-      # earlier stage, and names the pair in the release notes.
+      # earlier stage, and names the pair in the release notes, with the full
+      # commit a rebuild passes as lava_specs_ref.
+      #
+      # A tag cut before the bundled specs has no fetch script, and its image
+      # bundles nothing: the step skips, and GoReleaser runs as it did then.
       - name: Fetch the lava-specs commit the image bundles
         id: lava_specs
         env:
           LAVA_SPECS_REF: ${{ inputs.lava_specs_ref || 'main' }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          if [ ! -f scripts/fetch-lava-specs.sh ]; then
+            echo "::notice::${RELEASE_VERSION} predates the bundled lava-specs (MAG-5601): its image bundles none"
+            exit 0
+          fi
+          # created_at is the run's, the same on every attempt of it.
+          LAVA_SPECS_BEFORE="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" --jq .created_at)"
+          export LAVA_SPECS_BEFORE
           commit="$(scripts/fetch-lava-specs.sh "$LAVA_SPECS_REF" lava-specs)"
-          printf '\n**Bundled lava-specs:** [Magma-Devs/lava-specs@%s](https://github.com/Magma-Devs/lava-specs/commit/%s)\n' "${commit:0:8}" "$commit" >> .release-notes/body.md
+          printf '\n**Bundled lava-specs:** [Magma-Devs/lava-specs@%s](https://github.com/Magma-Devs/lava-specs/commit/%s)\n' "$commit" "$commit" >> .release-notes/body.md
 
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
