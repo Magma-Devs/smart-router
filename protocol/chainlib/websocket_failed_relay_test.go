@@ -299,3 +299,73 @@ func TestWithCallersID(t *testing.T) {
 		})
 	}
 }
+
+// MAG-4478: a batch no node answered gets, over WebSocket, the reply the POST handler gives: one
+// error per member under the member's own id, each carrying the guid; in masked mode one error
+// under null, since the batch has no id of its own, with the guid in error.data.
+func TestWebsocketFailedRelay_ABatchNoNodeAnswered(t *testing.T) {
+	batch := `[{"jsonrpc":"2.0","id":7,"method":"eth_call","params":[]},{"jsonrpc":"2.0","id":8,"method":"eth_call","params":[]}]`
+	noAnswer := wsFailedRelayCase{err: errors.New("all providers failed"), result: &common.RelayResult{
+		StatusCode:   http.StatusGatewayTimeout,
+		ClientFacing: &common.ClientFacingError{TimedOut: true, Timeout: 30 * time.Second, RouterErrorName: "PROTOCOL_CONTEXT_DEADLINE", RouterErrorCode: 1007},
+	}}
+	for _, masked := range []string{"false", "true"} {
+		t.Run("masked="+masked, func(t *testing.T) {
+			withMaskedErrors(t, masked)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+			require.NoError(t, err)
+			_, addr := startTestJsonRPCListenerWithOptions(t, ctx, common.DEFAULT_HEALTH_PATH, noAnswer.relaySender(), logger)
+
+			post := guidPattern.ReplaceAll(postBody(t, addr, batch), []byte("<GUID>"))
+			frame := guidPattern.ReplaceAll(wsFrame(t, addr, batch), []byte("<GUID>"))
+
+			if masked == "false" {
+				members := gjson.ParseBytes(frame).Array()
+				require.Len(t, members, 2, "%s", frame)
+				for i, id := range []string{"7", "8"} {
+					require.Equal(t, id, members[i].Get("id").Raw, "%s", frame)
+					require.Equal(t, "<GUID>", members[i].Get("error.data.guid").String(), "%s", frame)
+				}
+				require.JSONEq(t, string(post), string(frame))
+				return
+			}
+			require.Equal(t, "null", gjson.GetBytes(frame, "id").Raw, "%s", frame)
+			require.Equal(t, "<GUID>", gjson.GetBytes(frame, "error.data.guid").String(), "%s", frame)
+			require.JSONEq(t, string(post), string(frame))
+		})
+	}
+}
+
+// MAG-4478: a node's answer to a request with a string id goes back as is, under that string id, on
+// the JSON-RPC and the Tendermint RPC listener alike.
+func TestWebsocketFailedRelay_ANodeAnswerUnderAStringID(t *testing.T) {
+	request := `{"jsonrpc":"2.0","id":"abc","method":"eth_getBalance","params":["0x0","latest"]}`
+	nodeError := `{"jsonrpc":"2.0","id":"abc","error":{"code":-32005,"message":"limit exceeded"}}`
+	fromNode := wsFailedRelayCase{err: errors.New("all providers failed"), result: &common.RelayResult{
+		StatusCode:   http.StatusServiceUnavailable,
+		ClientFacing: &common.ClientFacingError{UpstreamStatus: http.StatusServiceUnavailable, UpstreamBody: []byte(nodeError), UpstreamContentType: common.JSONContentType},
+	}}
+	for _, listener := range []string{"jsonrpc", "tendermintrpc"} {
+		for _, masked := range []string{"false", "true"} {
+			t.Run(listener+"/masked="+masked, func(t *testing.T) {
+				withMaskedErrors(t, masked)
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				var addr string
+				if listener == "jsonrpc" {
+					logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+					require.NoError(t, err)
+					_, addr = startTestJsonRPCListenerWithOptions(t, ctx, common.DEFAULT_HEALTH_PATH, fromNode.relaySender(), logger)
+				} else {
+					_, addr = startTestTendermintListenerWithOptions(t, ctx, common.DEFAULT_HEALTH_PATH, fromNode.relaySender())
+				}
+
+				frame := wsFrame(t, addr, request)
+				require.JSONEq(t, nodeError, string(frame))
+				require.JSONEq(t, string(postBody(t, addr, request)), string(frame))
+			})
+		}
+	}
+}
