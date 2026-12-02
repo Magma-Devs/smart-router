@@ -173,6 +173,15 @@ type RouterError struct {
 	// transaction we cannot prove undelivered may already be broadcast.
 	MayHaveReachedNode bool
 
+	// WriteAnswerForwarded reports that a write copy's JSON-RPC reply under a status other than a
+	// 2xx, 401, 402, 403 and 429 with this verdict is the node's answer, which goes back as it came
+	// when no copy may have run (rpcsmartrouter's forwardsWriteAnswer, MAG-5232): the caller's
+	// mistake, the node's word on a method, or the chain's own verdict. A verdict without it leaves
+	// that copy one that may have run, a verdict added later included until it is flagged: a throttle, a
+	// verdict that may have reached the node, EIP-1474's generic -32001 and -32002, what the registry
+	// cannot read, and the transaction already known.
+	WriteAnswerForwarded bool
+
 	// Class and Reason are a chain's own verdict's rulebook class and, on C3, its reason (PRD §2.3,
 	// §4.1, §7 Step 1): set where the verdict is registered, on a verdict that one family's table
 	// names and no other router code does, and the class this verdict's flags give (C2 not
@@ -226,6 +235,8 @@ type ChainFamily int
 // ChainFamilyUnknown is a sentinel returned for chains with no chain family (GetChainFamily).
 // Tier-2 lookups against this value intentionally miss so classification falls through
 // to transport-scoped Tier-1 matchers instead of inheriting another family's semantics.
+// The REST chain rows are the exception: a chain with no family reads every node software's
+// (chainInterfaceErrorMappings), as every chain did before MAG-5253.
 // Defined explicitly as -1 to avoid colliding with the iota-numbered real families below.
 const ChainFamilyUnknown ChainFamily = -1
 
@@ -508,7 +519,8 @@ func GetChainFamily(chainID string) (ChainFamily, bool) {
 // or ChainFamilyUnknown if the chain is not registered. Defaulting to a concrete
 // family (e.g. EVM) would silently inherit that family's Tier-2 matchers for
 // unregistered chains — the sentinel ensures Tier-2 lookups miss and classification
-// falls back to transport-scoped Tier-1 matchers instead.
+// falls back to transport-scoped Tier-1 matchers instead. On REST the sentinel reads every
+// node software's REST chain rows first (chainInterfaceErrorMappings).
 func GetChainFamilyOrDefault(chainID string) ChainFamily {
 	if family, ok := GetChainFamily(chainID); ok {
 		return family

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
+	"github.com/magma-Devs/smart-router/protocol/chainlibtest"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/holdoff"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
@@ -29,8 +31,9 @@ import (
 // writeUpstream is one upstream of a two-provider write broadcast: what it answers and how long it
 // takes to answer. firstStatus and firstBody, when set, are what it answers its first request
 // with instead. refuse makes it an address whose port refuses every connection, so no byte of a
-// request sent to it leaves the router. disabled switches its url off, as the router does after
-// consecutive failures, so selection ejects the provider.
+// request sent to it leaves the router. overTLS dials its plain-HTTP port over https, so the TLS
+// handshake fails. disabled switches its url off, as the router does after consecutive failures,
+// so selection ejects the provider.
 type writeUpstream struct {
 	name        string
 	status      int
@@ -39,6 +42,7 @@ type writeUpstream struct {
 	firstStatus int
 	firstBody   string
 	refuse      bool
+	overTLS     bool
 	disabled    bool
 }
 
@@ -60,7 +64,7 @@ type writeInterfaceCase struct {
 func eth1WriteParser(t *testing.T) chainlib.ChainParser {
 	t.Helper()
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(context.Background(), "ETH1", spectypes.APIInterfaceJsonRPC, noop, nil, "../../", nil)
+	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(context.Background(), "ETH1", spectypes.APIInterfaceJsonRPC, noop, nil, "../../", nil)
 	if closeServer != nil {
 		t.Cleanup(closeServer)
 	}
@@ -71,7 +75,7 @@ func eth1WriteParser(t *testing.T) chainlib.ChainParser {
 func restWriteParser(t *testing.T) chainlib.ChainParser {
 	t.Helper()
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(context.Background(), "COSMOSHUB", spectypes.APIInterfaceRest, noop, nil, "../../", nil)
+	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(context.Background(), "COSMOSHUB", spectypes.APIInterfaceRest, noop, nil, "../../", nil)
 	if closeServer != nil {
 		t.Cleanup(closeServer)
 	}
@@ -82,7 +86,7 @@ func restWriteParser(t *testing.T) chainlib.ChainParser {
 func tendermintWriteParser(t *testing.T) chainlib.ChainParser {
 	t.Helper()
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(context.Background(), "COSMOSHUB", spectypes.APIInterfaceTendermintRPC, noop, nil, "../../", nil)
+	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(context.Background(), "COSMOSHUB", spectypes.APIInterfaceTendermintRPC, noop, nil, "../../", nil)
 	if closeServer != nil {
 		t.Cleanup(closeServer)
 	}
@@ -94,33 +98,43 @@ func tendermintWriteParser(t *testing.T) chainlib.ChainParser {
 // submits transactions with.
 func suiGraphQLWriteParser(t *testing.T) chainlib.ChainParser {
 	t.Helper()
-	chainParser, err := chainlib.NewGraphQLChainParser()
-	require.NoError(t, err)
-	chainParser.SetSpec(spectypes.Spec{
-		Index:            "SUI",
-		Enabled:          true,
-		AverageBlockTime: 400,
-		ApiCollections: []*spectypes.ApiCollection{{
-			Enabled:        true,
-			CollectionData: spectypes.CollectionData{ApiInterface: spectypes.APIInterfaceGraphQL, Type: http.MethodPost},
-			Apis: []*spectypes.Api{
-				{
-					Name:         "chainIdentifier",
-					Enabled:      true,
-					ComputeUnits: 10,
-					BlockParsing: spectypes.BlockParser{ParserArg: []string{""}, ParserFunc: spectypes.PARSER_FUNC_EMPTY},
+	return graphQLWriteParser("SUI")(t)
+}
+
+// graphQLWriteParser is suiGraphQLWriteParser's spec under the index chainID. The index sets the
+// chain family, and with it the GraphQL rows the replies are read by: only Sui has write rows
+// (MAG-4909), so on any other index a write's replies keep the handling of a chain without them.
+func graphQLWriteParser(chainID string) func(t *testing.T) chainlib.ChainParser {
+	return func(t *testing.T) chainlib.ChainParser {
+		t.Helper()
+		chainParser, err := chainlib.NewGraphQLChainParser()
+		require.NoError(t, err)
+		chainParser.SetSpec(spectypes.Spec{
+			Index:            chainID,
+			Enabled:          true,
+			AverageBlockTime: 400,
+			ApiCollections: []*spectypes.ApiCollection{{
+				Enabled:        true,
+				CollectionData: spectypes.CollectionData{ApiInterface: spectypes.APIInterfaceGraphQL, Type: http.MethodPost},
+				Apis: []*spectypes.Api{
+					{
+						Name:         "chainIdentifier",
+						Enabled:      true,
+						ComputeUnits: 10,
+						BlockParsing: spectypes.BlockParser{ParserArg: []string{""}, ParserFunc: spectypes.PARSER_FUNC_EMPTY},
+					},
+					{
+						Name:         "executeTransaction",
+						Enabled:      true,
+						ComputeUnits: 100,
+						Category:     spectypes.SpecCategory{Stateful: common.CONSISTENCY_SELECT_ALL_PROVIDERS},
+						BlockParsing: spectypes.BlockParser{ParserArg: []string{""}, ParserFunc: spectypes.PARSER_FUNC_EMPTY},
+					},
 				},
-				{
-					Name:         "executeTransaction",
-					Enabled:      true,
-					ComputeUnits: 100,
-					Category:     spectypes.SpecCategory{Stateful: common.CONSISTENCY_SELECT_ALL_PROVIDERS},
-					BlockParsing: spectypes.BlockParser{ParserArg: []string{""}, ParserFunc: spectypes.PARSER_FUNC_EMPTY},
-				},
-			},
-		}},
-	})
-	return chainParser
+			}},
+		})
+		return chainParser
+	}
 }
 
 var writeInterfaceCases = []writeInterfaceCase{
@@ -200,6 +214,9 @@ func newWriteServer(t *testing.T, tc writeInterfaceCase, chainParser chainlib.Ch
 		// The relay path records a 429 on the process-wide registry, keyed on the provider and the
 		// url it dialed. Clear it, or this upstream's hold-off outlives the test.
 		name, url := upstreamCfg.name, upstreamURL+tc.nodeURLPath
+		if upstreamCfg.overTLS {
+			url = "https://" + strings.TrimPrefix(url, "http://")
+		}
 		t.Cleanup(func() { holdoff.Shared.RecordAnswer(name, url) })
 
 		connection, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: url}, 5, "")
@@ -319,9 +336,13 @@ func TestStatefulBroadcastWaitsThroughARateLimit(t *testing.T) {
 				result, err := sendWrite(t, tc, chainParser, server)
 				require.Error(t, err, "no provider executed the write")
 				require.NotNil(t, result)
-				if writeOutcomeStatedOn(tc.apiInterface) {
+				switch {
+				case writeOutcomeStatedOn(tc.apiInterface):
 					requireUnknownWriteResult(t, result)
-				} else {
+				case tc.apiInterface == spectypes.APIInterfaceGraphQL:
+					// A 429 does not prove the node did not run the write (MAG-5122).
+					requireGraphQLUnknownWriteResult(t, result)
+				default:
 					require.Equal(t, http.StatusTooManyRequests, result.StatusCode,
 						"every provider refused for rate: the client gets the node's own 429, not a router-made 503 (MAG-4481)")
 				}

@@ -16,6 +16,7 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
+	"github.com/magma-Devs/smart-router/protocol/chainlibtest/fixture"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
@@ -41,7 +42,7 @@ func TestJsonRPCParser_XRPLSubmitRejection(t *testing.T) {
 		t.Run(tc.index, func(t *testing.T) {
 			apip, err := NewJrpcChainParser()
 			require.NoError(t, err)
-			apip.SetSpec(CreateMockXRPLSpec(tc.index))
+			apip.SetSpec(fixture.CreateMockXRPLSpec(tc.index))
 
 			chainMessage, err := apip.ParseMsg("", []byte(`{"method":"submit","params":[{"tx_blob":"1200002280000000"}]}`), http.MethodPost, nil, extensionslib.ExtensionInfo{})
 			require.NoError(t, err)
@@ -67,10 +68,10 @@ func TestJsonRPCParser_ChainFamilyResolvedPerSpec(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, common.ChainFamilyUnknown, apip.chainFamily())
 
-	apip.SetSpec(CreateMockXRPLSpec("XRPT"))
+	apip.SetSpec(fixture.CreateMockXRPLSpec("XRPT"))
 	require.Equal(t, common.ChainFamilyXRP, apip.chainFamily())
 
-	apip.SetSpec(CreateMockXRPLSpec("ETH1"))
+	apip.SetSpec(fixture.CreateMockXRPLSpec("ETH1"))
 	require.Equal(t, common.ChainFamilyEVM, apip.chainFamily(), "a spec update re-resolves the family")
 }
 
@@ -97,7 +98,7 @@ func TestJsonRPCParser_XRPLBatchedSubmitRefused(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			apip, err := NewJrpcChainParser()
 			require.NoError(t, err)
-			apip.SetSpec(CreateMockXRPLSpec(tc.index))
+			apip.SetSpec(fixture.CreateMockXRPLSpec(tc.index))
 
 			_, err = apip.ParseMsg("", []byte(tc.body), http.MethodPost, nil, extensionslib.ExtensionInfo{})
 			if tc.wantRefused {
@@ -180,7 +181,7 @@ func TestJrpcChainProxy_XRPLWebSocketSendsTopLevelFields(t *testing.T) {
 			defer cancel()
 			apip, err := NewJrpcChainParser()
 			require.NoError(t, err)
-			apip.SetSpec(CreateMockXRPLSpec(tc.chainID))
+			apip.SetSpec(fixture.CreateMockXRPLSpec(tc.chainID))
 			proxy, err := NewJrpcChainProxy(ctx, 1, routersession.RPCProviderEndpoint{
 				ChainID: tc.chainID, ApiInterface: spectypes.APIInterfaceJsonRPC, NodeUrls: []common.NodeUrl{{Url: tc.url}},
 			}, apip)
@@ -194,13 +195,15 @@ func TestJrpcChainProxy_XRPLWebSocketSendsTopLevelFields(t *testing.T) {
 			mu.Lock()
 			frame := received[len(received)-1]
 			mu.Unlock()
-			require.Equal(t, "account_info", frame["method"])
 			if tc.wantFlat {
+				require.Equal(t, "account_info", frame["command"])
+				require.NotContains(t, frame, "method")
 				require.Equal(t, account, frame["account"], "the params object's fields go at the top level")
 				require.Equal(t, "validated", frame["ledger_index"])
 				require.NotContains(t, frame, "params")
 				require.Contains(t, string(reply.RelayReply.Data), account, "the node read the account")
 			} else {
+				require.Equal(t, "account_info", frame["method"])
 				require.NotContains(t, frame, "account")
 				require.Contains(t, frame, "params", "the request goes out as JSON-RPC")
 			}

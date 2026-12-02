@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
+	"github.com/magma-Devs/smart-router/protocol/chainlibtest"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils"
@@ -68,7 +69,7 @@ func relayEndSuiGraphQLParser(t *testing.T) chainlib.ChainParser {
 func relayEndSpecParser(t *testing.T, chainID, apiInterface string) chainlib.ChainParser {
 	t.Helper()
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(context.Background(), chainID, apiInterface, noop, nil, "../../", nil)
+	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(context.Background(), chainID, apiInterface, noop, nil, "../../", nil)
 	if closeServer != nil {
 		t.Cleanup(closeServer)
 	}
@@ -146,7 +147,8 @@ func TestRelayEnd_TransactionFields(t *testing.T) {
 			body: relayEndSuiGraphQLAliasSubmit,
 		},
 		{
-			// The client selected no effects, so the reply says nothing the event could carry.
+			// The client selected no effects, so the reply names no digest and no status: tx_hash is
+			// computed from the transaction bytes in the request (MAG-4909), and tx_status is absent.
 			name: "sui_graphql_tx_no_effects", chainID: "SUI", apiInterface: spectypes.APIInterfaceGraphQL, parser: relayEndSuiGraphQLParser,
 			node: relayEndReply(200, `{"data":{"executeTransaction":{"__typename":"ExecutionResult"}}}`, 0),
 			body: `{"query":"mutation { executeTransaction(transactionDataBcs: \"AAACAAgA\", signatures: [\"AKsS\"]) { __typename } }"}`,

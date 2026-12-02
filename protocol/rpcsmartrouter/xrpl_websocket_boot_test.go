@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
-	"github.com/magma-Devs/smart-router/protocol/chainlib"
+	"github.com/magma-Devs/smart-router/protocol/chainlibtest/fixture"
 	commonlib "github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
@@ -55,7 +55,7 @@ const xrplTestSpec = `{"proposal":{"specs":[
 // no "ledger" field, as rippled answers it. tip is the validated ledger.
 func newRippledLikeNode(t *testing.T, tip int64) *httptest.Server {
 	t.Helper()
-	chainlib.UseMockLogLevel()
+	fixture.UseMockLogLevel()
 	ledger := func(n int64) map[string]any {
 		return map[string]any{"ledger_hash": fmt.Sprintf("%064X", n), "ledger_index": strconv.FormatInt(n, 10), "closed": true}
 	}
@@ -100,7 +100,7 @@ func newRippledLikeNode(t *testing.T, tip int64) *httptest.Server {
 				if json.Unmarshal(msg, &request) != nil {
 					return
 				}
-				method, _ := request["method"].(string)
+				method, _ := request["command"].(string)
 				reply := map[string]any{"id": request["id"], "type": "response"}
 				if result, errName := answer(method, request); errName != "" {
 					reply["status"], reply["error"], reply["request"] = "error", errName, request

@@ -42,14 +42,30 @@ import (
 // 429 beside a 403. Otherwise a refusal makes it rejected and the client gets the best-ranked node
 // reply (relaycore.failureKind), and with neither it was not sent.
 //
-// A copy that answered with the node's own JSON-RPC reply ("nonce too low", "already known",
-// "insufficient funds"), under a 2xx, or under any status but 401, 402, 403 and 429 when the registry
-// does not put the endpoint at fault for it and reads no throttle in it (bitcoind sends every error
-// under a 500), is out of this until the chain's write rows ship: its reply is forwarded as today with
-// no Router-Write-Outcome, and beside a copy that may have run main's handling stays
-// (unclearWriteOutcomeFor, nodesJSONRPCAnswer). A gateway's own JSON-RPC error under a 5xx ("Internal
-// error", "upstream request timeout") is the endpoint's fault, not the node's answer, and a throttle
-// in the body is read as a 429 is: that copy may have run.
+// A copy that answered with the node's own JSON-RPC reply is out of this until the chain's write rows
+// ship, and its reply is forwarded as today with no Router-Write-Outcome (readJSONRPCAnswer):
+//
+//   - under a 2xx ("nonce too low", "already known", "insufficient funds"): main's handling stays,
+//     beside a copy that may have run too (unclearWriteOutcomeFor; MAG-5232 test 10);
+//   - flagged as saying the transaction's slot is used (MAG-5593) under any other status but 401,
+//     402, 403, 429 and the statuses the registry reads as may have reached the node
+//     (rpcInterfaceMessages.ServerStatusMayHaveReachedNode: 502, 504, 522, 524 and every 5xx no
+//     status row names): main's handling, only when no copy may have run. Under those statuses, as
+//     under a 429, the copy may have run, a slot-used reply included;
+//   - under any other status but those, when the registry flags its verdict as the node's answer
+//     (RouterError.WriteAnswerForwarded,
+//     forwardsWriteAnswer): the caller's mistake, the
+//     node's word on a method (-32601, -32004), or the chain's own verdict ("insufficient funds", a
+//     nonce too low, bitcoind's errors under its 500, a transaction or block the node does not
+//     hold). Only when no copy may have run.
+//
+// A copy that may have run makes the outcome unknown first, whatever the others answered under a
+// status. Anything else under such a status is not the node's answer, and that copy may have run: any
+// reply under a status the registry reads as may have reached the node, whatever its body, a
+// gateway's own JSON-RPC error ("Internal error", "upstream request timeout"), a throttle in the body
+// (read as a 429 is), what the registry cannot read, EIP-1474's generic -32001 and -32002, CometBFT's
+// "timed out waiting for tx to be included in a block", the transaction already known or processed,
+// and any verdict the registry has not flagged, a verdict added later included.
 
 // The Router-Write-Outcome values (Part I R-L point 4: accepted > unknown > rejected > not_sent).
 const (
@@ -99,11 +115,28 @@ const (
 	copyNotSent
 )
 
+// jsonRPCAnswer is what a copy's JSON-RPC reply is to the write's verdict (readJSONRPCAnswer).
+type jsonRPCAnswer int
+
+const (
+	// notTheNodesAnswer: the reply is read by its status (statusEvidence) or its transport.
+	notTheNodesAnswer jsonRPCAnswer = iota
+	// answerUnder2xx: the node's answer under a 2xx. The write keeps main's handling, beside a copy
+	// that may have run too.
+	answerUnder2xx
+	// slotUsedUnderStatus: the node's answer under a non-2xx status, flagged as saying the slot is
+	// used. The write keeps main's handling when no copy may have run.
+	slotUsedUnderStatus
+	// nodesVerdictUnderStatus: the node's own answer under a non-2xx status, one the registry flags
+	// (forwardsWriteAnswer). It is forwarded as it came when no copy may have run.
+	nodesVerdictUnderStatus
+)
+
 // writeVerdictFor is the verdict of a JSON-RPC or Tendermint RPC write that no copy served. ok is
 // false when there is none to state: not such a write, a copy served it, or a copy answered with the
 // node's own JSON-RPC reply and the outcome is not unknown (that reply is forwarded as today).
-// chainFamily is the chain's, which the registry reads a reply under a status with.
-func writeVerdictFor(protocolMessage chainlib.ProtocolMessage, relayProcessor *relaycore.RelayProcessor, chainFamily common.ChainFamily) (verdict writeVerdict, ok bool) {
+// scope is the chain's, as the JSON-RPC sender reads its replies (common.ChainScopeOf).
+func writeVerdictFor(protocolMessage chainlib.ProtocolMessage, relayProcessor *relaycore.RelayProcessor, scope common.ChainScope) (verdict writeVerdict, ok bool) {
 	if !statesWriteOutcome(protocolMessage) || relayProcessor == nil {
 		return writeVerdict{}, false
 	}
@@ -111,24 +144,22 @@ func writeVerdictFor(protocolMessage chainlib.ProtocolMessage, relayProcessor *r
 	if len(successes) > 0 {
 		return writeVerdict{}, false
 	}
-	nodeAnswered := false
-	for _, nodeError := range nodeErrors {
-		nodeAnswered = nodeAnswered || answeredInJSONRPC(nodeError, chainFamily)
-	}
-	for _, protocolError := range protocolErrors {
-		nodeAnswered = nodeAnswered || answeredInJSONRPCUnderStatus(protocolError, chainFamily)
-	}
-	if nodeAnswered {
-		if unclear := unclearWriteOutcomeFor(protocolMessage, relayProcessor); unclear != nil {
-			return writeVerdict{outcome: writeOutcomeUnknown, unclear: unclear}, true
-		}
-		return writeVerdict{}, false
-	}
 
 	// A copy that never came back was dispatched and is silent: it may hold the transaction.
 	mayHaveRun := len(nodeErrors)+len(protocolErrors) < relayProcessor.GetUsedProviders().SessionsDispatched()
-	refused := false
-	note := func(evidence copyEvidence) {
+	under2xx, slotUsed, nodesVerdict, refused := false, false, false, false
+	note := func(answer jsonRPCAnswer, evidence copyEvidence) {
+		switch answer {
+		case answerUnder2xx:
+			under2xx = true
+			return
+		case slotUsedUnderStatus:
+			slotUsed = true
+			return
+		case nodesVerdictUnderStatus:
+			nodesVerdict = true
+			return
+		}
 		switch evidence {
 		case copyMayHaveRun:
 			mayHaveRun = true
@@ -137,19 +168,29 @@ func writeVerdictFor(protocolMessage chainlib.ProtocolMessage, relayProcessor *r
 		}
 	}
 	for _, nodeError := range nodeErrors {
-		note(nodeErrorEvidence(nodeError))
+		note(nodeErrorAnswer(nodeError, scope), nodeErrorEvidence(nodeError))
 	}
 	for _, protocolError := range protocolErrors {
-		note(protocolErrorEvidence(protocolError))
+		note(protocolErrorAnswer(protocolError, scope), protocolErrorEvidence(protocolError))
 	}
 
 	switch {
+	case under2xx:
+		// Main's handling, beside a copy that may have run too: the ticket leaves a node's 2xx reply as
+		// it is (MAG-5232 test 10).
+		return mainsHandling(protocolMessage, relayProcessor)
 	case mayHaveRun:
 		unclear := unclearWriteOutcomeFor(protocolMessage, relayProcessor)
 		if unclear == nil {
 			unclear = errUnclearWriteErrorAnswer
 		}
 		return writeVerdict{outcome: writeOutcomeUnknown, unclear: unclear}, true
+	case slotUsed:
+		// No copy may have run: main's handling of the slot-already-used reply (MAG-5593).
+		return mainsHandling(protocolMessage, relayProcessor)
+	case nodesVerdict:
+		// No copy may have run: the node's verdict goes back as it came.
+		return writeVerdict{}, false
 	case refused:
 		return writeVerdict{outcome: writeOutcomeRejected}, true
 	default:
@@ -158,59 +199,87 @@ func writeVerdictFor(protocolMessage chainlib.ProtocolMessage, relayProcessor *r
 	}
 }
 
-// answeredInJSONRPC reports whether a node error is the node's own JSON-RPC answer
-// (nodesJSONRPCAnswer).
-func answeredInJSONRPC(nodeError relaycore.RelayError, chainFamily common.ChainFamily) bool {
+// mainsHandling is main's verdict for a write a copy answered with the node's own reply: unknown when
+// main's rule finds the outcome unclear (unclearWriteOutcomeFor), else none, and that reply is
+// forwarded as it came.
+func mainsHandling(protocolMessage chainlib.ProtocolMessage, relayProcessor *relaycore.RelayProcessor) (writeVerdict, bool) {
+	if unclear := unclearWriteOutcomeFor(protocolMessage, relayProcessor); unclear != nil {
+		return writeVerdict{outcome: writeOutcomeUnknown, unclear: unclear}, true
+	}
+	return writeVerdict{}, false
+}
+
+// nodeErrorAnswer reads a node error's reply as the node's JSON-RPC answer (readJSONRPCAnswer).
+func nodeErrorAnswer(nodeError relaycore.RelayError, scope common.ChainScope) jsonRPCAnswer {
 	if nodeError.Response == nil {
-		return false
+		return notTheNodesAnswer
 	}
 	result := nodeError.Response.RelayResult
-	return nodesJSONRPCAnswer(result.StatusCode, result.Reply.GetData(), chainFamily, result.IsSlotAlreadyUsed)
+	return readJSONRPCAnswer(result.StatusCode, result.Reply.GetData(), scope, result.IsSlotAlreadyUsed)
 }
 
-// answeredInJSONRPCUnderStatus reports whether a copy that failed on an upstream's status carries the
-// node's own JSON-RPC answer in the body the JSON-RPC sender kept on the error (nodesJSONRPCAnswer).
-func answeredInJSONRPCUnderStatus(protocolError relaycore.RelayError, chainFamily common.ChainFamily) bool {
+// protocolErrorAnswer reads the body the JSON-RPC sender kept on a copy that failed on an upstream's
+// status as the node's JSON-RPC answer (readJSONRPCAnswer).
+func protocolErrorAnswer(protocolError relaycore.RelayError, scope common.ChainScope) jsonRPCAnswer {
 	var httpErr *routersession.HTTPStatusError
 	if !errors.As(protocolError.Err, &httpErr) || httpErr == nil {
-		return false
+		return notTheNodesAnswer
 	}
 	slotAlreadyUsed := protocolError.Response != nil && protocolError.Response.RelayResult.IsSlotAlreadyUsed
-	return nodesJSONRPCAnswer(httpErr.StatusCode, httpErr.Body, chainFamily, slotAlreadyUsed)
+	return readJSONRPCAnswer(httpErr.StatusCode, httpErr.Body, scope, slotAlreadyUsed)
 }
 
-// nodesJSONRPCAnswer reports whether a reply is the node's own JSON-RPC answer, which goes back as it
-// came (MAG-5593: a slot-already-used reply never by itself makes the router speak):
+// readJSONRPCAnswer reads a copy's reply, with HTTP status status, as the node's own JSON-RPC answer,
+// or not:
 //
-//   - a JSON-RPC reply under a 2xx;
-//   - one under any other status but 401, 402, 403 and 429 that the registry does not put the
-//     endpoint at fault for, main's rule for an answer inside a status error
-//     (answerInsideStatusError). bitcoind answers every error to a legacy JSON-RPC request under HTTP
-//     500, and a gateway can pass a node's "nonce too low" on under a 5xx. A gateway's own JSON-RPC
-//     error under a 5xx ("Internal error", "upstream request timeout", {"error":{"code":503,...}}) is
-//     the endpoint's fault, or one the registry cannot read: that copy may have run. So may one whose
-//     body is a throttle ({"code":429,...}, "rate limited"): it is read as a 429 under its own status
-//     is, since a gateway can throttle after it passed the transaction on;
+//   - a JSON-RPC reply under a 2xx keeps main's handling (answerUnder2xx);
 //   - one the results manager flagged as saying the transaction's slot is used (slotAlreadyUsed:
-//     rippled's tefPAST_SEQ, a nonce too low), under any status but those four: the node's word on
-//     this very transaction, whatever the registry reads of the status.
+//     rippled's tefPAST_SEQ, a nonce too low), under any other status but 401, 402, 403, 429 and the
+//     statuses the registry reads as may have reached the node: the node's word on this very
+//     transaction (MAG-5593), which keeps main's handling when no copy may have run
+//     (slotUsedUnderStatus). Under those statuses it is read by its status, as under a 429;
+//   - one under any other status but those is the node's verdict when the registry flags it
+//     (forwardsWriteAnswer): bitcoind answers every error to a legacy JSON-RPC request under
+//     HTTP 500, a gateway can pass a node's "insufficient funds" on under a 5xx, and a node answers a
+//     method it does not serve with -32601 under a 404 or a 405;
+//   - anything else is not the node's answer, and that copy may have run.
 //
-// A 401, 402, 403 or 429 is read by its status (statusEvidence), whatever its body says.
-func nodesJSONRPCAnswer(status int, body []byte, chainFamily common.ChainFamily, slotAlreadyUsed bool) bool {
-	if status == http.StatusTooManyRequests || statusEvidence(status) == copyRefused {
-		return false
+// A 401, 402, 403 or 429 is read by its status (statusEvidence), whatever its body says, and so is a
+// status the registry reads as one that may have reached the node
+// (rpcInterfaceMessages.ServerStatusMayHaveReachedNode).
+func readJSONRPCAnswer(status int, body []byte, scope common.ChainScope, slotAlreadyUsed bool) jsonRPCAnswer {
+	if status == http.StatusTooManyRequests || statusEvidence(status) == copyRefused || rpcInterfaceMessages.ServerStatusMayHaveReachedNode(status) || !rpcInterfaceMessages.IsJsonrpcReply(body) {
+		return notTheNodesAnswer
 	}
-	if !rpcInterfaceMessages.IsJsonrpcReply(body) {
-		return false
+	if status >= http.StatusOK && status < http.StatusMultipleChoices {
+		return answerUnder2xx
 	}
-	if status >= http.StatusOK && status < http.StatusMultipleChoices || slotAlreadyUsed {
-		return true
+	if slotAlreadyUsed {
+		return slotUsedUnderStatus
 	}
-	verdict, _ := classifyDirectRPCError(&routersession.HTTPStatusError{StatusCode: status, Body: body}, chainFamily, common.TransportJsonRPC)
-	return verdict != nil && verdict != common.RouterErrorUnknown && !verdict.EndpointAtFault() && !verdict.IsRateLimited()
+	verdict, _ := classifyDirectRPCErrorIn(&routersession.HTTPStatusError{StatusCode: status, Body: body}, scope, common.TransportJsonRPC)
+	if forwardsWriteAnswer(verdict) {
+		return nodesVerdictUnderStatus
+	}
+	return notTheNodesAnswer
 }
 
-// nodeErrorEvidence reads a node error that is not a 2xx JSON-RPC reply (answeredInJSONRPC).
+// forwardsWriteAnswer reports whether verdict, the registry's reading of a write copy's JSON-RPC
+// reply under a status other than a 2xx, 401, 402, 403 and 429, is the node's answer that goes back
+// as it came: only a verdict the registry flags (RouterError.WriteAnswerForwarded). Every other
+// verdict, or none, leaves the copy one that may have run, a verdict the registry adds later
+// included until it is flagged. A row added later that names a flagged verdict is forwarded at once.
+//
+// The session's score reads the same body by its own rule (answerInsideStatusError), which takes
+// more of it as the node's answer: a throttle, a verdict that may have reached the node (CometBFT's
+// commit timeout), EIP-1474's generic -32001 and -32002 (geth answers a request of its own that
+// timed out with -32002), the catch-all for what no row recognizes, and a transaction already known.
+// A write reads each of them as a copy that may have run.
+func forwardsWriteAnswer(verdict *common.RouterError) bool {
+	return verdict != nil && verdict.WriteAnswerForwarded
+}
+
+// nodeErrorEvidence reads a node error that is not the node's JSON-RPC answer (nodeErrorAnswer).
 func nodeErrorEvidence(nodeError relaycore.RelayError) copyEvidence {
 	if nodeError.Response == nil {
 		return copyMayHaveRun
@@ -228,6 +297,12 @@ func protocolErrorEvidence(protocolError relaycore.RelayError) copyEvidence {
 		// A throttle with no status to read (a WebSocket handshake's 429, a gRPC RESOURCE_EXHAUSTED):
 		// as a 429 under a status, it does not prove the node did not run the transaction.
 		return copyMayHaveRun
+	}
+	// The transport's own rate refusal on a stream the server never received: Go's "Transport
+	// received GOAWAY from server" with ENHANCE_YOUR_CALM is written only for a stream above the
+	// GOAWAY's last stream id, which the server did not process (MAG-5487).
+	if refusal := common.DetectConnectionError(protocolError.Err); refusal.IsRateLimited() && !refusal.MayHaveReachedNode {
+		return copyNotSent
 	}
 	switch protocolError.RouterError {
 	case common.RouterErrorConnectionRefused, common.RouterErrorDNSFailure, common.RouterErrorTLSMismatch, common.RouterErrorNetworkUnreachable:
@@ -272,11 +347,43 @@ func notSentWriteReply(cause error, dispatched int) (chainlib.RouterReplyCode, s
 	}
 }
 
+// readInBatchReply is the router's code and sentence for a read in a batch that holds a write, when
+// no provider served the batch: the not-sent write's router error, or NO_PROVIDER_ANSWER when the
+// write's outcome is unknown, with a sentence about a request, never about a transaction.
+func readInBatchReply(verdict writeVerdict, cause error, dispatched int) (chainlib.RouterReplyCode, string) {
+	code := chainlib.RouterReplyNoProviderAnswer
+	if verdict.outcome == writeOutcomeNotSent {
+		code, _ = notSentWriteReply(cause, dispatched)
+	}
+	switch code {
+	case chainlib.RouterReplyProviderUnavailable:
+		return code, "The selected provider cannot be asked."
+	case chainlib.RouterReplyNoProviders:
+		return code, "No provider can serve this request."
+	default:
+		return chainlib.RouterReplyNoProviderAnswer, "No provider answered this request."
+	}
+}
+
+// batchRequestIsWrite reports whether one request of a batch is a write by the spec, read as the
+// listener reads it (requestIsWrite). A request the parser cannot read counts as a write: its reply
+// then tells the caller to look the transaction up, never that nothing happened.
+func (rpcss *RPCSmartRouterServer) batchRequestIsWrite(relayData *pairingtypes.RelayPrivateData, request []byte) bool {
+	if relayData == nil {
+		return true
+	}
+	isWrite, read := rpcss.requestIsWrite(relayData.ApiUrl, relayData.ConnectionType, request)
+	return isWrite || !read
+}
+
 // writeOutcomeReply is the router's own reply to a write whose verdict is unknown or not sent (Part
 // IV sections 4 and 5): HTTP 200, a JSON-RPC error object with the router's code, the caller's id,
-// one sentence, and error.data with router_error, write_outcome, tx_hash and guid. It is carried as
-// an upstream's answer is (ClientFacing), the one reply the listener forwards as is, so masked mode
-// keeps the sentence and the fields (MAG-5061 item 5): they are the advice the client acts on.
+// one sentence, and error.data with router_error, write_outcome, tx_hash and guid. A batch holding a
+// write gets a batch reply, one object for each request in it with an id: that object for a write,
+// and for a read its own no-answer error (readInBatchReply); a batch of notifications gets no body.
+// It is carried as an upstream's answer is (ClientFacing), the one reply the listener forwards as is,
+// so masked mode keeps the sentence and the fields (MAG-5061 item 5): they are the advice the client
+// acts on.
 //
 // base is the result the reply is built on, nil for none: its reply headers are kept, except the
 // node-error flag, which a router-made reply does not carry. base is not changed: it can alias a
@@ -289,9 +396,25 @@ func (rpcss *RPCSmartRouterServer) writeOutcomeReply(guid string, protocolMessag
 	if verdict.outcome == writeOutcomeNotSent {
 		code, message = notSentWriteReply(cause, dispatched)
 	}
+	relayData := protocolMessage.RelayPrivateData()
 	var requestBody []byte
-	if relayData := protocolMessage.RelayPrivateData(); relayData != nil {
+	if relayData != nil {
 		requestBody = relayData.Data
+	}
+	writeFields := map[string]string{
+		"write_outcome": verdict.outcome,
+		"tx_hash":       txHash,
+		"guid":          guid,
+	}
+	body := chainlib.ConvertToJsonRpcRouterError(requestBody, code, message, writeFields)
+	if protocolMessage.IsBatch() {
+		readCode, readMessage := readInBatchReply(verdict, cause, dispatched)
+		body = chainlib.ConvertToJsonRpcRouterBatchReply(requestBody, func(request []byte) chainlib.RouterReplyElement {
+			if rpcss.batchRequestIsWrite(relayData, request) {
+				return chainlib.RouterReplyElement{Code: code, Message: message, Fields: writeFields}
+			}
+			return chainlib.RouterReplyElement{Code: readCode, Message: readMessage, Fields: map[string]string{"guid": guid}}
+		})
 	}
 
 	stamped := common.RelayResult{}
@@ -301,12 +424,8 @@ func (rpcss *RPCSmartRouterServer) writeOutcomeReply(guid string, protocolMessag
 	stamped.StatusCode = http.StatusOK
 	stamped.IsNodeError = false
 	stamped.ClientFacing = &common.ClientFacingError{
-		UpstreamStatus: http.StatusOK,
-		UpstreamBody: chainlib.ConvertToJsonRpcRouterError(requestBody, code, message, map[string]string{
-			"write_outcome": verdict.outcome,
-			"tx_hash":       txHash,
-			"guid":          guid,
-		}),
+		UpstreamStatus:      http.StatusOK,
+		UpstreamBody:        body,
 		UpstreamContentType: common.JSONContentType,
 	}
 	stamped.Reply = nil

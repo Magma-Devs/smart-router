@@ -289,6 +289,9 @@ func (h *handler) handleImmediate(msg *JsonrpcMessage) bool {
 		h.handleResponse(msg)
 		h.log.Trace("Handled RPC response", "reqid", idForLog{msg.ID}, "duration", time.Since(start))
 		return true
+	case msg.frame != nil && msg.namesNothing():
+		h.deliverUntaggedPush(msg)
+		return true
 	default:
 		return false
 	}
@@ -409,6 +412,11 @@ func (h *handler) handleResponse(msg *JsonrpcMessage) {
 		return
 	}
 	delete(h.respWait, string(msg.ID))
+	if op.flat && msg.Error.isUnread() {
+		if nodeError := rippledError(msg.frame); nodeError != nil {
+			msg.Error = nodeError
+		}
+	}
 	if op.sub == nil {
 		// Normal call response: forward the reply to Call/BatchCall. op.err stays nil.
 		op.resp <- msg
@@ -422,6 +430,12 @@ func (h *handler) handleResponse(msg *JsonrpcMessage) {
 	defer close(op.resp)
 	if msg.Error != nil {
 		op.err = msg.Error
+	} else if op.sub.untagged {
+		// The node names the subscription nowhere (SubscribeFlat), so it is registered under a
+		// key no node id can be, made unique by the request's id. Pushes find it by its flag;
+		// the key is what forgetClientSub removes it by.
+		op.sub.subid = untaggedSubscriptionKeyPrefix + string(msg.ID)
+		h.startClientSub(op.sub.subid, op.sub, msg.ID)
 	} else if op.subId != "" {
 		h.startClientSub(op.subId, op.sub, msg.ID)
 	} else if op.err = json.Unmarshal(msg.Result, &op.sub.subid); op.err == nil {
@@ -447,6 +461,33 @@ func (h *handler) startClientSub(key string, sub *ClientSubscription, requestID 
 	h.clientSubs[key] = sub
 	h.subsByRequestID[sub.requestID] = sub
 	go sub.run()
+}
+
+// untaggedSubscriptionKeyPrefix starts the key an untagged subscription (SubscribeFlat) is
+// registered under. A node's subscription id is decoded JSON text, which never holds a NUL, so
+// no id a node sends can be one of these keys.
+const untaggedSubscriptionKeyPrefix = "\x00untagged:"
+
+// deliverUntaggedPush hands a push that carries no JSON-RPC members (rippled's stream frames, see
+// SubscribeFlat) to every untagged subscription on this connection.
+//
+// A push no subscription takes is dropped. It has no method and no id, so it is no request and
+// there is nothing to answer; the call path would answer it with "invalid request" all the same,
+// and rippled answers each of those with an error frame of its own. A node goes on pushing a
+// stream for a moment after it is unsubscribed, so this is routine.
+func (h *handler) deliverUntaggedPush(msg *JsonrpcMessage) {
+	delivered := false
+	for _, sub := range h.clientSubs {
+		if sub.untagged {
+			sub.deliver(msg)
+			delivered = true
+		}
+	}
+	if !delivered {
+		utils.FormatTrace("Dropping a push that names no subscription, with no untagged subscription to take it",
+			utils.LogAttr("frameBytes", len(msg.frame)),
+		)
+	}
 }
 
 // tendermintEventIDSuffix is what older Tendermint appends to a subscribe request's id in the

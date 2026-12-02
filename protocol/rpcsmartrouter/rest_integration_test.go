@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
+	"github.com/magma-Devs/smart-router/protocol/chainlibtest"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
@@ -18,7 +18,7 @@ import (
 
 func TestRESTRelay_GET_PathParameters(t *testing.T) {
 	ctx := context.Background()
-	chainParser, _, _, closeServer, endpoint, err := chainlib.CreateChainLibMocks(
+	chainParser, _, _, closeServer, endpoint, err := chainlibtest.CreateChainLibMocks(
 		ctx,
 		"COSMOSHUB",
 		spectypes.APIInterfaceRest,
@@ -67,7 +67,7 @@ func TestRESTRelay_GET_PathParameters(t *testing.T) {
 
 func TestRESTRelay_GET_QueryParameters(t *testing.T) {
 	ctx := context.Background()
-	chainParser, _, _, closeServer, endpoint, err := chainlib.CreateChainLibMocks(
+	chainParser, _, _, closeServer, endpoint, err := chainlibtest.CreateChainLibMocks(
 		ctx,
 		"COSMOSHUB",
 		spectypes.APIInterfaceRest,
@@ -117,7 +117,7 @@ func TestRESTRelay_GET_QueryParameters(t *testing.T) {
 
 func TestRESTRelay_POST_JSONBody(t *testing.T) {
 	ctx := context.Background()
-	chainParser, _, _, closeServer, endpoint, err := chainlib.CreateChainLibMocks(
+	chainParser, _, _, closeServer, endpoint, err := chainlibtest.CreateChainLibMocks(
 		ctx,
 		"COSMOSHUB",
 		spectypes.APIInterfaceRest,
@@ -166,7 +166,7 @@ func TestRESTRelay_POST_JSONBody(t *testing.T) {
 
 func TestRESTRelay_404_NotFound(t *testing.T) {
 	ctx := context.Background()
-	chainParser, _, _, closeServer, endpoint, err := chainlib.CreateChainLibMocks(
+	chainParser, _, _, closeServer, endpoint, err := chainlibtest.CreateChainLibMocks(
 		ctx,
 		"COSMOSHUB",
 		spectypes.APIInterfaceRest,
@@ -218,18 +218,27 @@ func TestRESTRelay_404_NotFound(t *testing.T) {
 }
 
 // sendRESTThroughMockUpstream drives the real REST sender against a mock upstream that answers
-// every request with the given status and body, for a POST to a stateful path.
+// every request with the given status and body, for a POST to a stateful path. The sender
+// classifies as a chain with no family: no family's own rows apply, and every node software's REST
+// chain rows run before the generic rows (common's no-family fallback).
 func sendRESTThroughMockUpstream(t *testing.T, status int, body string) *common.RelayResult {
 	t.Helper()
-	return sendRESTThroughMockUpstreamAt(t, http.MethodPost, "/cosmos/tx/v1beta1/txs", []byte("data"), status, body)
+	return sendRESTThroughMockUpstreamAs(t, common.ChainFamilyUnknown, status, body)
 }
 
-// sendRESTThroughMockUpstreamAt is sendRESTThroughMockUpstream for any method and path of the
+// sendRESTThroughMockUpstreamAs is sendRESTThroughMockUpstream for a chain of the given family,
+// whose own rows apply first.
+func sendRESTThroughMockUpstreamAs(t *testing.T, family common.ChainFamily, status int, body string) *common.RelayResult {
+	t.Helper()
+	return sendRESTThroughMockUpstreamAt(t, family, http.MethodPost, "/cosmos/tx/v1beta1/txs", []byte("data"), status, body)
+}
+
+// sendRESTThroughMockUpstreamAt is sendRESTThroughMockUpstreamAs for any method and path of the
 // COSMOSHUB spec: POST /cosmos/tx/v1beta1/txs is a write (stateful), a GET of a block is a read.
-func sendRESTThroughMockUpstreamAt(t *testing.T, method, path string, requestBody []byte, status int, body string) *common.RelayResult {
+func sendRESTThroughMockUpstreamAt(t *testing.T, family common.ChainFamily, method, path string, requestBody []byte, status int, body string) *common.RelayResult {
 	t.Helper()
 	ctx := context.Background()
-	chainParser, _, _, closeServer, endpoint, err := chainlib.CreateChainLibMocks(
+	chainParser, _, _, closeServer, endpoint, err := chainlibtest.CreateChainLibMocks(
 		ctx,
 		"COSMOSHUB",
 		spectypes.APIInterfaceRest,
@@ -251,7 +260,7 @@ func sendRESTThroughMockUpstreamAt(t *testing.T, method, path string, requestBod
 
 	directConn, err := routersession.NewDirectRPCConnection(ctx, endpoint.NodeUrls[0], 5, "")
 	require.NoError(t, err)
-	sender := &DirectRPCRelaySender{directConnection: directConn, endpointName: "test-cosmos-lcd"}
+	sender := &DirectRPCRelaySender{directConnection: directConn, endpointName: "test-cosmos-lcd", chainFamily: family}
 
 	result, err := sender.SendDirectRelay(ctx, chainMessage, 5*time.Second)
 	require.NoError(t, err)
@@ -274,7 +283,7 @@ func sendRESTWriteAndCheck(t *testing.T, status int, body string) (*common.Relay
 func chainMessageCheck(t *testing.T, method, path string, requestBody []byte, result *common.RelayResult) bool {
 	t.Helper()
 	ctx := context.Background()
-	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, "COSMOSHUB", spectypes.APIInterfaceRest, http.HandlerFunc(http.NotFound), nil, "../../", nil)
+	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(ctx, "COSMOSHUB", spectypes.APIInterfaceRest, http.NotFound, nil, "../../", nil)
 	require.NoError(t, err)
 	t.Cleanup(closeServer)
 	chainMessage, err := chainParser.ParseMsg(path, requestBody, method, nil, extensionslib.ExtensionInfo{LatestBlock: 0})
@@ -343,7 +352,7 @@ func TestRESTRelay_Read_EmptyOrHTML200_StaysASuccess(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			const path = "/cosmos/base/tendermint/v1beta1/blocks/17"
-			result := sendRESTThroughMockUpstreamAt(t, http.MethodGet, path, nil, http.StatusOK, body)
+			result := sendRESTThroughMockUpstreamAt(t, common.ChainFamilyUnknown, http.MethodGet, path, nil, http.StatusOK, body)
 
 			assert.Equal(t, http.StatusOK, result.StatusCode)
 			assert.False(t, result.IsNodeError)
@@ -464,7 +473,7 @@ func TestRESTRelay_401_Unauthorized_IsRetriedButNotBlamed(t *testing.T) {
 // endpoint that answered honestly.
 func TestRESTRelay_500_CosmosPrunedHeight_IsNotBlamed(t *testing.T) {
 	body := `{"code":2,"message":"height 1 is not available, lowest height is 25280088","details":[]}`
-	result := sendRESTThroughMockUpstream(t, http.StatusInternalServerError, body)
+	result := sendRESTThroughMockUpstreamAs(t, common.ChainFamilyCosmosSDK, http.StatusInternalServerError, body)
 
 	assert.Equal(t, http.StatusInternalServerError, result.StatusCode)
 	assert.True(t, result.IsNodeError)
@@ -483,16 +492,37 @@ func TestRESTRelay_500_Opaque_StaysBlamed(t *testing.T) {
 	assert.True(t, result.IsNodeAtFault, "an unexplained 500 is still the endpoint's problem")
 }
 
-// TestRESTRelay_400_BeyondHead_IsRetriedElsewhere: a lagging sidecar answers "the block you asked
-// for is beyond my head" with a 400. A synced node has the block: retry, do not blame.
+// TestRESTRelay_400_BeyondHead_IsRetriedElsewhere: a lagging sidecar, Polkadot Asset Hub's REST
+// interface, answers "the block you asked for is beyond my head" with a 400. A synced node has the
+// block: retry, do not blame.
 func TestRESTRelay_400_BeyondHead_IsRetriedElsewhere(t *testing.T) {
-	result := sendRESTThroughMockUpstream(t, http.StatusBadRequest, `{"code":400,"message":"Specified block number is larger than the current largest block. The largest known block number is 21144972."}`)
+	family := common.GetChainFamilyOrDefault("POLKADOTASSETHUB")
+	result := sendRESTThroughMockUpstreamAs(t, family, http.StatusBadRequest, `{"code":400,"message":"Specified block number is larger than the current largest block. The largest known block number is 21144972."}`)
 
 	assert.True(t, result.IsNodeError)
 	assert.False(t, result.IsNonRetryable)
 	assert.True(t, result.IsDataScope)
 	assert.False(t, result.IsNodeAtFault)
 	assert.False(t, shouldFailSessionForResult(nil, result))
+}
+
+// TestRESTRelay_RefusedBroadcastIsReadByItsCodeOnEveryFamily: CANTO is an EVM chain and serves the
+// Cosmos REST broadcast. Through the REST sender, a refused broadcast is decided by its code whatever
+// its log says, here the Cosmos gateway's beyond-head words, on every family with REST chain rows
+// (MAG-5253). It stays a non-retryable rejection that blames nobody, as on a Cosmos chain. That no
+// REST chain row reads a refusal's message is common's TestRESTChainRowsLeaveARefusedBroadcastToItsCode.
+func TestRESTRelay_RefusedBroadcastIsReadByItsCodeOnEveryFamily(t *testing.T) {
+	body := `{"tx_response":{"height":"0","txhash":"0A1B","codespace":"sdk","code":2,"raw_log":"requested block height is bigger then the chain length"}}`
+	for _, family := range []common.ChainFamily{common.ChainFamilyCosmosSDK, common.ChainFamilyEVM, common.ChainFamilyUnknown} {
+		t.Run(family.String(), func(t *testing.T) {
+			result := sendRESTThroughMockUpstreamAs(t, family, http.StatusOK, body)
+
+			assert.True(t, result.IsNodeError, "a refused broadcast is the node's error")
+			assert.True(t, result.IsNonRetryable, "the refusal is the transaction's, the same on every node")
+			assert.False(t, result.IsDataScope, "not an answer about data the node does not hold")
+			assert.False(t, result.IsNodeAtFault)
+		})
+	}
 }
 
 // TestRESTRelay_410_Pruned_IsRetriedElsewhere: Aptos and Horizon answer 410 for data the node no
@@ -511,7 +541,7 @@ func TestRESTRelay_410_Pruned_IsRetriedElsewhere(t *testing.T) {
 
 func TestRESTRelay_429_RateLimit(t *testing.T) {
 	ctx := context.Background()
-	chainParser, _, _, closeServer, endpoint, err := chainlib.CreateChainLibMocks(
+	chainParser, _, _, closeServer, endpoint, err := chainlibtest.CreateChainLibMocks(
 		ctx,
 		"COSMOSHUB",
 		spectypes.APIInterfaceRest,
@@ -556,7 +586,7 @@ func TestRESTRelay_429_RateLimit(t *testing.T) {
 
 func TestRESTRelay_503_ServiceUnavailable(t *testing.T) {
 	ctx := context.Background()
-	chainParser, _, _, closeServer, endpoint, err := chainlib.CreateChainLibMocks(
+	chainParser, _, _, closeServer, endpoint, err := chainlibtest.CreateChainLibMocks(
 		ctx,
 		"COSMOSHUB",
 		spectypes.APIInterfaceRest,
@@ -605,7 +635,7 @@ func TestRESTRelay_503_ServiceUnavailable(t *testing.T) {
 // cosmossdk as pass_both) is kept under the upstream's spelling.
 func TestRESTRelay_ResponseHeaders(t *testing.T) {
 	ctx := context.Background()
-	chainParser, _, _, closeServer, endpoint, err := chainlib.CreateChainLibMocks(
+	chainParser, _, _, closeServer, endpoint, err := chainlibtest.CreateChainLibMocks(
 		ctx,
 		"COSMOSHUB",
 		spectypes.APIInterfaceRest,
@@ -675,7 +705,7 @@ func TestRESTRelay_ResponseHeaders(t *testing.T) {
 // NodeError the sender produced is preserved and returned to the client.
 func TestRESTRelay_501_NotImplemented_relayInnerDirect(t *testing.T) {
 	ctx := context.Background()
-	chainParser, _, _, closeServer, endpoint, err := chainlib.CreateChainLibMocks(
+	chainParser, _, _, closeServer, endpoint, err := chainlibtest.CreateChainLibMocks(
 		ctx,
 		"COSMOSHUB",
 		spectypes.APIInterfaceRest,
@@ -750,7 +780,7 @@ func TestRESTRelay_501_NotImplemented_relayInnerDirect(t *testing.T) {
 func relayInnerDirectREST(t *testing.T, status int, body string) (*common.RelayResult, error) {
 	t.Helper()
 	ctx := context.Background()
-	chainParser, _, _, closeServer, endpoint, err := chainlib.CreateChainLibMocks(
+	chainParser, _, _, closeServer, endpoint, err := chainlibtest.CreateChainLibMocks(
 		ctx,
 		"COSMOSHUB",
 		spectypes.APIInterfaceRest,
@@ -848,7 +878,7 @@ func TestRESTRelay_5xx_TransportPathUnchanged(t *testing.T) {
 // POST too: the directives are resolved for the whole API interface, and pass_ignore passes.
 func TestRESTRelay_AptosLedgerStateHeadersSurviveOnGETAndPOST(t *testing.T) {
 	ctx := context.Background()
-	chainParser, _, _, closeServer, endpoint, err := chainlib.CreateChainLibMocks(
+	chainParser, _, _, closeServer, endpoint, err := chainlibtest.CreateChainLibMocks(
 		ctx,
 		"APT1",
 		spectypes.APIInterfaceRest,

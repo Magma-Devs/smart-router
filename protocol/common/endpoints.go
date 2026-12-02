@@ -33,25 +33,41 @@ const (
 	STATEFUL_ALL_PROVIDERS_HEADER_NAME              = "router-fast-tx-participants"
 	REQUESTED_BLOCK_HEADER_NAME                     = "router-parsed-requested-block"
 	// WRITE_OUTCOME_HEADER_NAME names a write's verdict across the copies it was sent to (Part I
-	// R-L). On GraphQL (MAG-5122): "accepted" on the chain's success row (Sui: effects with SUCCESS
-	// or FAILURE) or "unknown"; "rejected" and "not_sent" there need the chain's refusal rows
-	// (MAG-4909, MAG-5121). On JSON-RPC and Tendermint RPC (MAG-5232): "unknown" when a copy may
-	// have run, "rejected" when every copy was refused by status (401, 402, 403, 429), and
-	// "not_sent" when no byte of it left the router. A node's 2xx reply carries none, until the
-	// chain's write rows ship. Absent on a read and on a REST write (MAG-5256).
+	// R-L). On GraphQL (MAG-5122): accepted, unknown, rejected or not_sent; the one GraphQL write
+	// reply without it is a node's reply forwarded on a chain whose write rows have not shipped
+	// (MAG-4909 ships Sui's). On JSON-RPC and Tendermint RPC (MAG-5232): "unknown" when a copy may
+	// have run (a 429 among them), "rejected" when every copy was refused by status (401, 402,
+	// 403), and "not_sent" when no byte of it left the router. A node's own JSON-RPC answer that is
+	// forwarded carries none, until the chain's write rows ship. Absent on a read and on a REST
+	// write (MAG-5256).
 	WRITE_OUTCOME_HEADER_NAME = "Router-Write-Outcome"
 	// TX_HASH_HEADER_NAME carries the transaction's hash beside Router-Write-Outcome, when the router
-	// can compute it from the request with the chain's formula (MAG-5232): EVM's keccak-256 of the
-	// raw transaction, Solana's first signature.
-	TX_HASH_HEADER_NAME              = "Router-Tx-Hash"
+	// can compute it from the request with the chain's formula: EVM's keccak-256 of the raw
+	// transaction, Solana's first signature (MAG-5232), Sui's digest (MAG-5122).
+	TX_HASH_HEADER_NAME = "Router-Tx-Hash"
+	// WRITE_REPLY_PER_REQUEST names the shape of the router's own reply to a JSON-RPC or Tendermint
+	// RPC batch that holds a write (MAG-5232): a batch reply, each request with an id answered under
+	// its id by its kind, a write with the outcome reply and a read with the router's no-answer error.
+	// No reply carries the value: a router source that declares it is a build that answers a batch so,
+	// which a test suite reading this file can tell apart from one that does not.
+	WRITE_REPLY_PER_REQUEST = "per-request"
+	// WRITE_ANSWER_FORWARDED_ALLOWLIST names the rule that reads a JSON-RPC or Tendermint RPC write
+	// copy's reply under a status other than a 2xx, 401, 402, 403 and 429 (MAG-5232): it is the node's
+	// answer, which goes back as it came, only when the registry flags its verdict
+	// (RouterError.WriteAnswerForwarded), and a copy that may have run makes the outcome unknown
+	// before a reply that says the slot is used is read. No reply carries the value: a router source
+	// that declares it is a build that reads a write's replies so, which a test suite reading this
+	// file can tell apart from one that does not.
+	WRITE_ANSWER_FORWARDED_ALLOWLIST = "allowlist"
 	IDENTIFIED_NODE_ERROR_HEADER     = "router-identified-node-error"
 	HEDGE_TRIGGERED_HEADER           = "router-hedge-triggered"
 	SMART_ROUTER_VERSION_HEADER_NAME = "Router-Version"
 	// EXTENSION_UNAVAILABLE_HEADER_NAME lists, comma-separated, the extensions the caller asked for
-	// with router-extension that no node on this router offers. The request was served WITHOUT them
-	// — e.g. from a non-archive node — so a caller that needs the extension must not trust the
-	// answer (MAG-3935). An extension the router adds on its own, such as archive for an eth_call
-	// deep behind the head, is never listed: the caller did not ask for it.
+	// with router-extension that no node on this router offers, and, on a request that holds a write,
+	// which takes none, every extension it would have taken, named or added by the router. The request
+	// was served WITHOUT them — e.g. from a non-archive node — so a caller that needs the extension
+	// must not trust the answer (MAG-3935). Otherwise an extension the router adds on its own, such as
+	// archive for an eth_call deep behind the head, is never listed: the caller did not ask for it.
 	EXTENSION_UNAVAILABLE_HEADER_NAME = "Router-Extension-Unavailable"
 	// RELAY_TIMEOUT_APPLIED_HEADER_NAME answers a request that carried router-relay-timeout with the
 	// attempt window the router actually used, as a Go duration (MAG-3600). See
@@ -407,6 +423,9 @@ func (ac *AuthConfig) AddAuthPath(url string) string {
 // GrpcConfig holds gRPC-specific configuration for direct gRPC connections.
 // Used by the smart router for direct connections to gRPC endpoints (Cosmos SDK, Solana, etc.)
 type GrpcConfig struct {
+	// MaxReceiveMessageSize overrides the upstream response limit in bytes. Zero keeps 512 MiB.
+	MaxReceiveMessageSize int `yaml:"max-receive-message-size,omitempty" json:"max-receive-message-size,omitempty" mapstructure:"max-receive-message-size"`
+
 	// DescriptorSource specifies how to obtain protobuf descriptors for dynamic message handling.
 	// Options:
 	//   - "reflection" (default): Use gRPC server reflection to auto-discover proto definitions.
@@ -494,6 +513,9 @@ func (gc *GrpcConfig) Validate() error {
 		return nil
 	}
 
+	if gc.MaxReceiveMessageSize < 0 {
+		return fmt.Errorf("grpc-config.max-receive-message-size must not be negative")
+	}
 	// Validate descriptor source
 	source := gc.GetDescriptorSource()
 	switch source {
@@ -676,14 +698,24 @@ type RelayResult struct {
 	// different tier may serve it — but the endpoint is healthy, so the direct-RPC
 	// availability gate excludes it. Same axis as IsDataScope, one level up.
 	IsNodeCapability bool
+	// IsNotFoundAnswer — the reply is an answer whose record this provider says it does not hold,
+	// sent in a 2xx (a GraphQL chain not-found row, MAG-5121: Sui's null transaction looked up by its
+	// digest; a JSON-RPC null for a block named by its number, MAG-5933). While a request is in
+	// flight it is a data-scope node error, so one more provider is asked (MAG-4909 R23, ResultsSummary.NotFoundAnswers). When that one does not hold the record
+	// either, it is served as an answer: no node-error header, and never cached, since a provider
+	// that holds the record later must be asked again. A cross-validated read has already asked
+	// several providers, so there it is an answer from the start, and counts toward the quorum as
+	// any other reply does.
+	IsNotFoundAnswer bool
 	// IsNodeAtFault — positive evidence the endpoint itself is broken or unable to serve, as
 	// opposed to answering truthfully about a request it cannot satisfy. This is what the
 	// endpoint-health counter reads; see RouterError.EndpointAtFault for why it is not Retryable.
 	IsNodeAtFault bool
 	// IsOwnVerdict — the sender filed this reply by rows that read its body: its interface's own
-	// rows (a GraphQL read, MAG-5121), or a chain's row that claims a REST 5xx no status row names
-	// (ChainClaimsServerErrorReply). The flags above are that verdict, so a status-only
-	// step must not decide the reply again by its status (sendRelayToDirectEndpoints).
+	// rows (a GraphQL read, MAG-5121), a chain's write rows (a Sui write, MAG-4909), or a chain's
+	// row that claims a REST 5xx no status row names (ChainClaimsServerErrorReply). The flags above
+	// are that verdict, so a status-only step must not decide the reply again by its status
+	// (sendRelayToDirectEndpoints).
 	IsOwnVerdict bool
 	// IsChainClaimedServerError — a chain's own row claimed this REST reply under a 5xx no status row
 	// names (ChainClaimsServerErrorReply). The session is then scored by the row's verdict,
