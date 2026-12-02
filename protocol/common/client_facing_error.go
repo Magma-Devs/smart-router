@@ -24,7 +24,8 @@ type ClientFacingError struct {
 
 // NoAnswerMessage is the router's one sentence when no upstream answered. It keeps the kind of
 // failure and the node's host and address, which tell the caller which vendor failed, and drops
-// the router's own end of the connection (MAG-5200). The full text stays in the router's log.
+// the router's own addresses: its end of the connection and its DNS server (MAG-5200). The full
+// text stays in the router's log.
 func (cf *ClientFacingError) NoAnswerMessage() string {
 	if cf.TimedOut {
 		if cf.Timeout > 0 {
@@ -32,7 +33,7 @@ func (cf *ClientFacingError) NoAnswerMessage() string {
 		}
 		return "no answer from upstream within the request's timeout"
 	}
-	return "no answer from upstream: " + WithoutLocalSocketAddress(cf.Cause)
+	return "no answer from upstream: " + WithoutRouterAddresses(cf.Cause)
 }
 
 // GetClientFacing is nil-safe, like the other RelayResult getters.
