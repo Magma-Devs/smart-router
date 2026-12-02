@@ -292,6 +292,14 @@ func (connector *GRPCConnector) getCredentials() credentials.TransportCredential
 	return connector.credentials
 }
 
+// TransportIsSecure reports whether the pool dials the node with TLS: the endpoint asked for it
+// (grpcs://, use-tls), or createConnection found a grpc:// endpoint that serves TLS and upgraded it.
+// A client that reaches the same node outside the pool (the gRPC transaction client) reads the
+// transport here, so it speaks what the node serves.
+func (connector *GRPCConnector) TransportIsSecure() bool {
+	return connector.getCredentials() != nil
+}
+
 func (connector *GRPCConnector) getTransportCredentials() grpc.DialOption {
 	creds := connector.getCredentials()
 	if creds != nil {

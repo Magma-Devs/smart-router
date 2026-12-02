@@ -45,21 +45,27 @@ import (
 // A copy that answered with the node's own JSON-RPC reply is out of this until the chain's write rows
 // ship, and its reply is forwarded as today with no Router-Write-Outcome (readJSONRPCAnswer):
 //
-//   - under a 2xx ("nonce too low", "already known", "insufficient funds"), or flagged as saying the
-//     transaction's slot is used (MAG-5593) under any status but 401, 402, 403 and 429: main's
-//     handling stays, beside a copy that may have run too (unclearWriteOutcomeFor);
-//   - under any other status but 401, 402, 403 and 429, when it shows the node did not run the write
-//     (writeNotRunBy): the chain's or the caller's verdict ("insufficient funds", bitcoind's -26 under
-//     its 500), a chain's own "not held" (bitcoind's -5 transaction not found), or the node's word that
-//     it does not serve the method (-32601, -32004). Only when no copy may have run: one that may have
-//     run makes the outcome unknown, as it does beside a refusal.
+//   - under a 2xx ("nonce too low", "already known", "insufficient funds"): main's handling stays,
+//     beside a copy that may have run too (unclearWriteOutcomeFor; MAG-5232 test 10);
+//   - flagged as saying the transaction's slot is used (MAG-5593) under any other status but 401,
+//     402, 403, 429 and the statuses the registry reads as may have reached the node
+//     (rpcInterfaceMessages.ServerStatusMayHaveReachedNode: 502, 504, 522, 524 and every 5xx no
+//     status row names): main's handling, only when no copy may have run. Under those statuses, as
+//     under a 429, the copy may have run, a slot-used reply included;
+//   - under any other status but those, when the registry flags its verdict as the node's answer
+//     (RouterError.WriteAnswerForwarded,
+//     forwardsWriteAnswer): the caller's mistake, the
+//     node's word on a method (-32601, -32004), or the chain's own verdict ("insufficient funds", a
+//     nonce too low, bitcoind's errors under its 500, a transaction or block the node does not
+//     hold). Only when no copy may have run.
 //
-// Anything else under such a status is not the node's answer, and that copy may have run: a gateway's
-// own JSON-RPC error ("Internal error", "upstream request timeout"), a throttle in the body (read as a
-// 429 is), what the registry cannot read, a verdict the registry marks as one the transaction may have
-// passed (CometBFT's "timed out waiting for tx to be included in a block"), the transaction already in
-// the mempool or on chain, and EIP-1474's generic -32001 and -32002, which say nothing of the
-// transaction.
+// A copy that may have run makes the outcome unknown first, whatever the others answered under a
+// status. Anything else under such a status is not the node's answer, and that copy may have run: any
+// reply under a status the registry reads as may have reached the node, whatever its body, a
+// gateway's own JSON-RPC error ("Internal error", "upstream request timeout"), a throttle in the body
+// (read as a 429 is), what the registry cannot read, EIP-1474's generic -32001 and -32002, CometBFT's
+// "timed out waiting for tx to be included in a block", the transaction already known or processed,
+// and any verdict the registry has not flagged, a verdict added later included.
 
 // The Router-Write-Outcome values (Part I R-L point 4: accepted > unknown > rejected > not_sent).
 const (
@@ -115,11 +121,14 @@ type jsonRPCAnswer int
 const (
 	// notTheNodesAnswer: the reply is read by its status (statusEvidence) or its transport.
 	notTheNodesAnswer jsonRPCAnswer = iota
-	// answerKeepsMainsHandling: the node's answer under a 2xx, or one flagged as saying the slot is
-	// used. The write keeps main's handling, beside a copy that may have run too.
-	answerKeepsMainsHandling
-	// nodesVerdictUnderStatus: the node's own answer under a non-2xx status, one that shows it did not
-	// run the write (writeNotRunBy). It is forwarded as it came when no copy may have run.
+	// answerUnder2xx: the node's answer under a 2xx. The write keeps main's handling, beside a copy
+	// that may have run too.
+	answerUnder2xx
+	// slotUsedUnderStatus: the node's answer under a non-2xx status, flagged as saying the slot is
+	// used. The write keeps main's handling when no copy may have run.
+	slotUsedUnderStatus
+	// nodesVerdictUnderStatus: the node's own answer under a non-2xx status, one the registry flags
+	// (forwardsWriteAnswer). It is forwarded as it came when no copy may have run.
 	nodesVerdictUnderStatus
 )
 
@@ -138,11 +147,14 @@ func writeVerdictFor(protocolMessage chainlib.ProtocolMessage, relayProcessor *r
 
 	// A copy that never came back was dispatched and is silent: it may hold the transaction.
 	mayHaveRun := len(nodeErrors)+len(protocolErrors) < relayProcessor.GetUsedProviders().SessionsDispatched()
-	keepsMainsHandling, nodesVerdict, refused := false, false, false
+	under2xx, slotUsed, nodesVerdict, refused := false, false, false, false
 	note := func(answer jsonRPCAnswer, evidence copyEvidence) {
 		switch answer {
-		case answerKeepsMainsHandling:
-			keepsMainsHandling = true
+		case answerUnder2xx:
+			under2xx = true
+			return
+		case slotUsedUnderStatus:
+			slotUsed = true
 			return
 		case nodesVerdictUnderStatus:
 			nodesVerdict = true
@@ -163,17 +175,19 @@ func writeVerdictFor(protocolMessage chainlib.ProtocolMessage, relayProcessor *r
 	}
 
 	switch {
-	case keepsMainsHandling:
-		if unclear := unclearWriteOutcomeFor(protocolMessage, relayProcessor); unclear != nil {
-			return writeVerdict{outcome: writeOutcomeUnknown, unclear: unclear}, true
-		}
-		return writeVerdict{}, false
+	case under2xx:
+		// Main's handling, beside a copy that may have run too: the ticket leaves a node's 2xx reply as
+		// it is (MAG-5232 test 10).
+		return mainsHandling(protocolMessage, relayProcessor)
 	case mayHaveRun:
 		unclear := unclearWriteOutcomeFor(protocolMessage, relayProcessor)
 		if unclear == nil {
 			unclear = errUnclearWriteErrorAnswer
 		}
 		return writeVerdict{outcome: writeOutcomeUnknown, unclear: unclear}, true
+	case slotUsed:
+		// No copy may have run: main's handling of the slot-already-used reply (MAG-5593).
+		return mainsHandling(protocolMessage, relayProcessor)
 	case nodesVerdict:
 		// No copy may have run: the node's verdict goes back as it came.
 		return writeVerdict{}, false
@@ -183,6 +197,16 @@ func writeVerdictFor(protocolMessage chainlib.ProtocolMessage, relayProcessor *r
 		// Every copy failed before a byte left the router, or none was dispatched at all.
 		return writeVerdict{outcome: writeOutcomeNotSent}, true
 	}
+}
+
+// mainsHandling is main's verdict for a write a copy answered with the node's own reply: unknown when
+// main's rule finds the outcome unclear (unclearWriteOutcomeFor), else none, and that reply is
+// forwarded as it came.
+func mainsHandling(protocolMessage chainlib.ProtocolMessage, relayProcessor *relaycore.RelayProcessor) (writeVerdict, bool) {
+	if unclear := unclearWriteOutcomeFor(protocolMessage, relayProcessor); unclear != nil {
+		return writeVerdict{outcome: writeOutcomeUnknown, unclear: unclear}, true
+	}
+	return writeVerdict{}, false
 }
 
 // nodeErrorAnswer reads a node error's reply as the node's JSON-RPC answer (readJSONRPCAnswer).
@@ -208,59 +232,51 @@ func protocolErrorAnswer(protocolError relaycore.RelayError, scope common.ChainS
 // readJSONRPCAnswer reads a copy's reply, with HTTP status status, as the node's own JSON-RPC answer,
 // or not:
 //
-//   - a JSON-RPC reply under a 2xx keeps main's handling;
-//   - so does one the results manager flagged as saying the transaction's slot is used
-//     (slotAlreadyUsed: rippled's tefPAST_SEQ, a nonce too low), under any status but 401, 402, 403
-//     and 429: the node's word on this very transaction, whatever the registry reads of the status
-//     (MAG-5593);
-//   - one under any other status but those four is the node's verdict when it shows the node did not
-//     run the write (writeNotRunBy): bitcoind answers every error to a legacy JSON-RPC request under
+//   - a JSON-RPC reply under a 2xx keeps main's handling (answerUnder2xx);
+//   - one the results manager flagged as saying the transaction's slot is used (slotAlreadyUsed:
+//     rippled's tefPAST_SEQ, a nonce too low), under any other status but 401, 402, 403, 429 and the
+//     statuses the registry reads as may have reached the node: the node's word on this very
+//     transaction (MAG-5593), which keeps main's handling when no copy may have run
+//     (slotUsedUnderStatus). Under those statuses it is read by its status, as under a 429;
+//   - one under any other status but those is the node's verdict when the registry flags it
+//     (forwardsWriteAnswer): bitcoind answers every error to a legacy JSON-RPC request under
 //     HTTP 500, a gateway can pass a node's "insufficient funds" on under a 5xx, and a node answers a
 //     method it does not serve with -32601 under a 404 or a 405;
-//   - anything else is not the node's answer, and that copy may have run (writeNotRunBy says which).
+//   - anything else is not the node's answer, and that copy may have run.
 //
-// A 401, 402, 403 or 429 is read by its status (statusEvidence), whatever its body says.
+// A 401, 402, 403 or 429 is read by its status (statusEvidence), whatever its body says, and so is a
+// status the registry reads as one that may have reached the node
+// (rpcInterfaceMessages.ServerStatusMayHaveReachedNode).
 func readJSONRPCAnswer(status int, body []byte, scope common.ChainScope, slotAlreadyUsed bool) jsonRPCAnswer {
-	if status == http.StatusTooManyRequests || statusEvidence(status) == copyRefused || !rpcInterfaceMessages.IsJsonrpcReply(body) {
+	if status == http.StatusTooManyRequests || statusEvidence(status) == copyRefused || rpcInterfaceMessages.ServerStatusMayHaveReachedNode(status) || !rpcInterfaceMessages.IsJsonrpcReply(body) {
 		return notTheNodesAnswer
 	}
-	if status >= http.StatusOK && status < http.StatusMultipleChoices || slotAlreadyUsed {
-		return answerKeepsMainsHandling
+	if status >= http.StatusOK && status < http.StatusMultipleChoices {
+		return answerUnder2xx
+	}
+	if slotAlreadyUsed {
+		return slotUsedUnderStatus
 	}
 	verdict, _ := classifyDirectRPCErrorIn(&routersession.HTTPStatusError{StatusCode: status, Body: body}, scope, common.TransportJsonRPC)
-	if writeNotRunBy(verdict) {
+	if forwardsWriteAnswer(verdict) {
 		return nodesVerdictUnderStatus
 	}
 	return notTheNodesAnswer
 }
 
-// writeNotRunBy reports whether verdict, the registry's reading of a write copy's JSON-RPC reply under
-// a status other than a 2xx, 401, 402, 403 and 429, shows the node did not run the write: the chain's
-// verdict on it or the caller's, a chain's own "not held" (a block or a transaction not found, by the
-// chain family's rows), or the node's word that it does not serve the method. Not when the registry
-// puts the endpoint at fault or cannot read the body, nor for its catch-all of what no row recognizes.
+// forwardsWriteAnswer reports whether verdict, the registry's reading of a write copy's JSON-RPC
+// reply under a status other than a 2xx, 401, 402, 403 and 429, is the node's answer that goes back
+// as it came: only a verdict the registry flags (RouterError.WriteAnswerForwarded). Every other
+// verdict, or none, leaves the copy one that may have run, a verdict the registry adds later
+// included until it is flagged. A row added later that names a flagged verdict is forwarded at once.
 //
-// It reads the body as the session's score does (answerInsideStatusError), with three differences, each
-// a write's own conservatism. Each of these the score reads as the node's answer, and a write reads as
-// a copy that may have run:
-//
-//   - a throttle: the score holds the provider off for it; a gateway can throttle after it passed the
-//     transaction on;
-//   - a verdict the registry marks MayHaveReachedNode: CometBFT's "timed out waiting for tx to be
-//     included in a block" (NODE_ABORTED) passed CheckTx and may still land, and the transaction
-//     already in the mempool or on chain (CometBFT's "tx already exists in cache", geth's "already
-//     known", Starknet's duplicate, bitcoind's -27) may be this very write, landed through another
-//     copy;
-//   - EIP-1474's generic -32001 and -32002 ("resource not found", "resource unavailable"): the score
-//     reads them as a data-scope answer, and neither says anything of the transaction (geth answers a
-//     request of its own that timed out with -32002).
-func writeNotRunBy(verdict *common.RouterError) bool {
-	switch verdict {
-	case nil, common.RouterErrorUnknown, common.RouterErrorNodeUnrecognizedError,
-		common.RouterErrorNodeResourceNotFound, common.RouterErrorNodeResourceUnavailable:
-		return false
-	}
-	return !verdict.EndpointAtFault() && !verdict.IsRateLimited() && !verdict.MayHaveReachedNode
+// The session's score reads the same body by its own rule (answerInsideStatusError), which takes
+// more of it as the node's answer: a throttle, a verdict that may have reached the node (CometBFT's
+// commit timeout), EIP-1474's generic -32001 and -32002 (geth answers a request of its own that
+// timed out with -32002), the catch-all for what no row recognizes, and a transaction already known.
+// A write reads each of them as a copy that may have run.
+func forwardsWriteAnswer(verdict *common.RouterError) bool {
+	return verdict != nil && verdict.WriteAnswerForwarded
 }
 
 // nodeErrorEvidence reads a node error that is not the node's JSON-RPC answer (nodeErrorAnswer).

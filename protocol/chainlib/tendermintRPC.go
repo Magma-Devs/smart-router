@@ -18,7 +18,6 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
-	"github.com/magma-Devs/smart-router/protocol/parser"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
@@ -73,6 +72,15 @@ func (apip *TendermintChainParser) CraftMessage(parsing *spectypes.ParseDirectiv
 	return apip.newChainMessage(apiCont.api, spectypes.NOT_APPLICABLE, nil, &tenderMsg, apiCollection, false), nil
 }
 
+// ErrTendermintURINamesNoMethod refuses a URI request whose path names no method: a GET of the root,
+// or of a path whose dot segments resolve to it ("/./", "/x/..", "/%2e"), with or without a query,
+// or a request with no body, which is how a POST without one parses.
+// CometBFT answers one with its HTML list of endpoints, whose links name the host the router called
+// the node by: no reply the router can pass on, and an attempt that fails and is charged to the
+// endpoint. So the router answers the request itself, before asking any provider, as it answers an
+// API the spec does not declare: with JSON-RPC's method-not-found (MAG-5267).
+var ErrTendermintURINamesNoMethod = fmt.Errorf("the request names no method: %w", common.APINotSupportedError)
+
 // ParseMsg parses message data into chain message object
 func (apip *TendermintChainParser) ParseMsg(urlPath string, data []byte, connectionType string, metadata []pairingtypes.Metadata, extensionInfo extensionslib.ExtensionInfo) (ChainMessage, error) {
 	utils.FormatTrace("[Archive Debug] TendermintChainParser.ParseMsg called", utils.LogAttr("urlPath", urlPath), utils.LogAttr("extensionInfo", extensionInfo))
@@ -98,6 +106,18 @@ func (apip *TendermintChainParser) ParseMsg(urlPath string, data []byte, connect
 		urlObj, err := url.Parse(urlPath)
 		if err != nil {
 			return nil, err
+		}
+		// The sender joins the client's path to the node url with its dot segments resolved, plain or
+		// percent-encoded (common.JoinURLPath), so the node is asked for the resolved path. The method,
+		// the root check below and the path the message carries are read off that same path, with no
+		// leading "/" as the listener hands a path over: "x/../block" is the block method, "//block"
+		// too, and "./" or "%2e" is the root (MAG-5267).
+		if clean := strings.TrimLeft(common.ResolveDotSegments(urlObj.Path), "/"); clean != urlObj.Path {
+			urlObj.Path, urlObj.RawPath = clean, ""
+			urlPath = urlObj.String()
+		}
+		if strings.Trim(urlObj.Path, "/") == "" { // the root, however many slashes the client sent
+			return nil, ErrTendermintURINamesNoMethod
 		}
 		urlObj.Query()
 
@@ -128,114 +148,20 @@ func (apip *TendermintChainParser) ParseMsg(urlPath string, data []byte, connect
 		)
 	}
 
-	var api *spectypes.Api
-	var apiCollection *spectypes.ApiCollection
-	var blockFold requestedBlockFold
-	blockHashes := []string{}
-	parsedDefault := true
-	// This batch walk and JsonRPCChainParser.ParseMsg's share two blocks, an element's requested
-	// block and the batch's combined api, and stay two walks until an owner question is answered: a
-	// one-element batch gets its api's parse directive here and none on JSON-RPC (each parser's
-	// newBatchChainMessage). One walk would have to pick an answer.
-	for idx, msg := range msgs {
-		parsedInput := parser.NewParsedInput()
-		// Check api is supported and save it in nodeMsg
-		apiCont, err := apip.getSupportedApi(msg.Method, connectionType)
-		if err != nil {
-			utils.FormatDebug("getSupportedApi tendermintrpc failed",
-				utils.LogAttr("method", msg.Method),
-				utils.LogAttr("connectionType", connectionType),
-				utils.LogAttr("error", err),
-			)
-			return nil, err
-		}
-
-		apiCollectionForMessage, err := apip.getApiCollection(connectionType, apiCont.collectionKey.InternalPath, apiCont.collectionKey.Addon)
-		if err != nil {
-			return nil, fmt.Errorf("could not find the interface %s in the service %s, %w", connectionType, apiCont.api.Name, err)
-		}
-
-		metadata, overwriteReqBlock, _ := apip.HandleHeaders(metadata, apiCollectionForMessage, spectypes.Header_pass_send)
-		settingHeaderDirective, _, _ := apip.GetParsingByTag(spectypes.FUNCTION_TAG_SET_LATEST_IN_METADATA)
-		// msg is a copy of msgs[idx], and the message sent to the node is built from msgs, so the
-		// headers go onto the element itself (MAG-3079). The copy keeps them too, for the reads below.
-		msgs[idx].BaseMessage = jsonrpcBaseMessage(metadata, settingHeaderDirective)
-		msg.BaseMessage = msgs[idx].BaseMessage
-
-		if overwriteReqBlock == "" { //nolint:dupl // kept twin of the JSON-RPC batch walk; see the comment above the walk
-			// Fetch requested block, it is used for data reliability
-			parsedInput = parser.ParseBlockFromParams(msg, apiCont.api.BlockParsing, apiCont.api.Parsers)
-			if hashes, err := parsedInput.GetBlockHashes(); err == nil {
-				blockHashes = append(blockHashes, hashes...)
-			}
-			if !parsedInput.UsedDefaultValue {
-				parsedDefault = false
-			}
-		} else {
-			parsedBlock, err := msg.ParseBlock(overwriteReqBlock)
-			parsedInput.SetBlock(parsedBlock)
-			if err != nil {
-				utils.FormatError("failed parsing block from an overwrite header", err,
-					utils.LogAttr("chain", apip.spec.Name),
-					utils.LogAttr("overwriteReqBlock", overwriteReqBlock),
-				)
-				parsedInput.SetBlock(spectypes.NOT_APPLICABLE)
-			} else {
-				parsedInput.UsedDefaultValue = false
-			}
-		}
-
-		// An element that names no block (status) does not decide the batch's block; see
-		// requestedBlockFold (MAG-4381).
-		parsedBlock := parsedInput.GetBlock()
-		blockFold.add(parsedBlock, parsedBlock, parsedInput, overwriteReqBlock == "" && apiNamesNoBlock(apiCont.api))
-
-		if idx == 0 { //nolint:dupl // kept twin of the JSON-RPC batch walk; see the comment above the walk
-			// on the first entry store them
-			api = apiCont.api
-			apiCollection = apiCollectionForMessage
-		} else {
-			// on next entries we need to compare to existing data
-			if api == nil {
-				utils.FormatFatal("invalid parsing, api is nil", nil)
-			}
-			// on a batch request we need to do the following:
-			// 1. create a new api object, since it's not a single one
-			// 2. we need to add the compute units
-			// 3. we need to set the requested block to be the latest of them all or not_applicable
-			// 4. we need to take the most comprehensive apiCollection (addon)
-			// 5. take the strictest category
-			category := api.GetCategory()
-			category = category.Combine(apiCont.api.GetCategory())
-			if apiCollectionForMessage.CollectionData.AddOn != "" && apiCollectionForMessage.CollectionData.AddOn != apiCollection.CollectionData.AddOn {
-				if apiCollection.CollectionData.AddOn != "" {
-					return nil, utils.FormatError("unable to parse batch request with api from multiple addons", nil,
-						utils.Attribute{Key: "first addon", Value: apiCollection.CollectionData.AddOn},
-						utils.Attribute{Key: "second addon", Value: apiCollectionForMessage.CollectionData.AddOn})
-				}
-				apiCollection = apiCollectionForMessage // overwrite apiColleciton to take the addon
-			}
-			api = &spectypes.Api{
-				Enabled:      api.Enabled && apiCont.api.Enabled,
-				Name:         api.Name + SEP + apiCont.api.Name,
-				ComputeUnits: api.ComputeUnits + apiCont.api.ComputeUnits,
-				Category:     category,
-				BlockParsing: spectypes.BlockParser{
-					ParserArg:    []string{},
-					ParserFunc:   spectypes.PARSER_FUNC_EMPTY,
-					DefaultValue: "",
-					Encoding:     "",
-				},
-			}
-		}
+	walk, err := apip.BaseChainParser.walkRPCMessages(msgs, connectionType, "", metadata, isBatch, false, &extensionInfo)
+	if err != nil {
+		return nil, err
 	}
-	latestRequestedBlock, earliestRequestedBlock := blockFold.blocks()
+	api, apiCollection := walk.api, walk.collection
+	latestRequestedBlock, earliestRequestedBlock := walk.latest, walk.earliest
+	blockHashes, parsedDefault := walk.hashes, walk.usedDefault
 
 	var nodeMsg *baseChainMessageContainer
 	if msgsLength == 1 && !isBatch {
 		tenderMsg := rpcInterfaceMessages.TendermintrpcMessage{JsonrpcMessage: msgs[0], Path: ""}
 		if !isJsonrpc {
 			tenderMsg.Path = urlPath // add path
+			tenderMsg.FromURI = true
 		}
 		nodeMsg = apip.newChainMessage(api, latestRequestedBlock, blockHashes, &tenderMsg, apiCollection, parsedDefault)
 		// A single request has no earliest of its own unless its parsers read a range lower bound;
@@ -252,30 +178,14 @@ func (apip *TendermintChainParser) ParseMsg(urlPath string, data []byte, connect
 	}
 
 	// The cache never writes the request as final when the fold left an element out (MAG-4650).
-	nodeMsg.blocklessElement = blockFold.skippedBlocklessElement()
+	nodeMsg.blocklessElement = walk.blockless
 	utils.FormatTrace("[Archive Debug] TendermintRPC ParseMsg calling ExtensionParsing", utils.LogAttr("addon", apiCollection.CollectionData.AddOn), utils.LogAttr("extensionInfo", extensionInfo), utils.LogAttr("urlPath", urlPath))
 	apip.BaseChainParser.ExtensionParsing(apiCollection.CollectionData.AddOn, nodeMsg, extensionInfo)
 	return nodeMsg, nil
 }
 
 func (*TendermintChainParser) newBatchChainMessage(serviceApi *spectypes.Api, requestedBlock int64, earliestRequestedBlock int64, requestedHashes []string, msgs []rpcInterfaceMessages.JsonrpcMessage, apiCollection *spectypes.ApiCollection, usedDefaultValue bool, baseMessage chainproxy.BaseMessage) (*baseChainMessageContainer, error) {
-	batchMessage, err := rpcInterfaceMessages.NewBatchMessage(msgs)
-	if err != nil {
-		return nil, err
-	}
-	batchMessage.BaseMessage = baseMessage
-	nodeMsg := &baseChainMessageContainer{
-		api:                      serviceApi,
-		apiCollection:            apiCollection,
-		latestRequestedBlock:     requestedBlock,
-		requestedBlockHashes:     requestedHashes,
-		msg:                      &batchMessage,
-		earliestRequestedBlock:   earliestRequestedBlock,
-		resultErrorParsingMethod: rpcInterfaceMessages.CheckResponseErrorForTendermintBatch,
-		parseDirective:           GetParseDirective(serviceApi, apiCollection),
-		usedDefaultValue:         usedDefaultValue,
-	}
-	return nodeMsg, err
+	return newRPCBatchChainMessage(serviceApi, requestedBlock, earliestRequestedBlock, requestedHashes, msgs, apiCollection, usedDefaultValue, baseMessage, rpcInterfaceMessages.CheckResponseErrorForTendermintBatch, GetParseDirective(serviceApi, apiCollection))
 }
 
 func (*TendermintChainParser) newChainMessage(serviceApi *spectypes.Api, requestedBlock int64, requestedHashes []string, msg *rpcInterfaceMessages.TendermintrpcMessage, apiCollection *spectypes.ApiCollection, usedDefaultValue bool) *baseChainMessageContainer {
@@ -403,6 +313,15 @@ func (apil *TendermintRpcChainListener) Serve(ctx context.Context, cmdFlags comm
 		},
 		logModule: "tendermint http in/out",
 		noAnswer:  noAnswerJsonError,
+		// A GET that names no method is refused before any provider is asked
+		// (ErrTendermintURINamesNoMethod), and answered with the method-not-found the POST handler
+		// gives an API the spec does not declare.
+		answerError: func(_ context.Context, fiberCtx *fiber.Ctx, err error, reply *pairingtypes.RelayReply) (bool, error) {
+			if !errors.Is(err, ErrTendermintURINamesNoMethod) {
+				return false, nil
+			}
+			return answerJsonRpcMethodNotFound(fiberCtx, err, reply)
+		},
 		errorBody: func(fiberCtx *fiber.Ctx, _ *common.RelayResult, errMasking, _ string) []byte {
 			if string(fiberCtx.Body()) != "" {
 				errMasking = addAttributeToError("recommendation", "For jsonRPC use POST", errMasking)
@@ -445,7 +364,7 @@ func NewtendermintRpcChainProxy(ctx context.Context, nConns uint, rpcProviderEnd
 			BaseChainProxy: BaseChainProxy{
 				averageBlockTime: averageBlockTime,
 				NodeUrl:          nodeUrl,
-				ErrorHandler:     newNodeErrorHandler(common.TransportJsonRPC, rpcProviderEndpoint.ChainID),
+				ErrorHandler:     newNodeErrorHandler(common.TransportJsonRPC, rpcProviderEndpoint.ChainID, rpcProviderEndpoint.ApiInterface),
 				ChainID:          rpcProviderEndpoint.ChainID,
 			},
 			conn: nil,

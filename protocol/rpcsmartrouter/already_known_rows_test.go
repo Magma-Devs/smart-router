@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
+	"github.com/magma-Devs/smart-router/protocol/chainlibtest"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
@@ -34,7 +35,7 @@ func TestNonEVMRead_AlreadyKnownWordingGoesToThePeer_MAG5489(t *testing.T) {
 	require.NoError(t, err)
 
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, "SOLANA", spectypes.APIInterfaceJsonRPC, noop, nil, "../../", nil)
+	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(ctx, "SOLANA", spectypes.APIInterfaceJsonRPC, noop, nil, "../../", nil)
 	if closeServer != nil {
 		defer closeServer()
 	}
@@ -103,7 +104,7 @@ func TestResentWrite_AlreadyKnownWhereTheChainServesEVMJSONRPC_MAG5489(t *testin
 }
 
 // evmJSONRPCTestParsers loads the router's bundled specs with two more, as the router loads a
-// catalog (statetracker.LoadStaticSpecs): COSMOSEVM, which imports COSMOSSDK50 and then ETH1 as Sei
+// catalog (staticspec.Load): COSMOSEVM, which imports COSMOSSDK50 and then ETH1 as Sei
 // does, and NEWEVMRPC, ETH1's spec under a name no family covers. It registers the families and each
 // chain's EVM JSON-RPC, and returns a JSON-RPC parser for each of those chains and ETH1.
 func evmJSONRPCTestParsers(t *testing.T) map[string]chainlib.ChainParser {

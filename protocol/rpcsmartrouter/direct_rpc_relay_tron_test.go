@@ -11,6 +11,8 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
+	"github.com/magma-Devs/smart-router/protocol/chainlibtest"
+	"github.com/magma-Devs/smart-router/protocol/chainlibtest/fixture"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
@@ -24,7 +26,7 @@ import (
 // classification call, as a real router would set it from the endpoint's chain.
 func newTestRESTRelaySender(t *testing.T, ctx context.Context, method, path, body string, status int) (*DirectRPCRelaySender, chainlib.ChainMessage) {
 	t.Helper()
-	parser, _, _, closeServer, endpoint, err := chainlib.CreateChainLibMocks(
+	parser, _, _, closeServer, endpoint, err := chainlibtest.CreateChainLibMocks(
 		ctx, "COSMOSHUB", spectypes.APIInterfaceRest, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(status)
@@ -61,7 +63,7 @@ func newTestTronRESTRelaySender(t *testing.T, ctx context.Context, path, body st
 
 	parser, err := chainlib.NewChainParser(spectypes.APIInterfaceRest)
 	require.NoError(t, err)
-	parser.SetSpec(chainlib.CreateMockTronSpec("TRXT"))
+	parser.SetSpec(fixture.CreateMockTronSpec("TRXT"))
 	chainMessage, err := parser.ParseMsg(path, []byte(`{"visible":true}`), http.MethodPost, nil, extensionslib.ExtensionInfo{})
 	require.NoError(t, err)
 
