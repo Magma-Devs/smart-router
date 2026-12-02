@@ -111,7 +111,8 @@ type GRPCDescriptorResolver struct {
 	// noReflectionSince is when the node began answering that it serves no reflection, zero while its
 	// reflection answers. A service remembered as undescribed from then on is remembered for that
 	// reason (rememberedNotDescribed): a node that serves no reflection says nothing about a method,
-	// which it may still serve (MAG-5134).
+	// which it may still serve (MAG-5134). Only the node's reflection moves it (noteReflectionServed,
+	// noteServiceList): a hybrid url's descriptor set answering a service says nothing about it.
 	noReflectionSince time.Time
 	// described is when a service's descriptor was last read. A method it lacks is not described:
 	// cacheServiceMethods stores every method of the service at that moment.
@@ -629,7 +630,6 @@ func (r *GRPCDescriptorResolver) cacheServiceMethods(serviceDescriptor *desc.Ser
 	r.memoryMu.Lock()
 	defer r.memoryMu.Unlock()
 	r.described[service] = time.Now()
-	r.noReflectionSince = time.Time{}
 	delete(r.undescribed, undescribedKey(service))
 }
 
