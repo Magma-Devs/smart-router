@@ -93,6 +93,12 @@ dockers_v2:
     extra_files:
       - dist/smartrouter_linux_amd64_v3/smartrouter
       - dist/smartrouter_linux_arm64_v8.2/smartrouter
+      # The lava-specs commit the image bundles (MAG-5601): release.yml
+      # stages it with scripts/fetch-lava-specs.sh, once for both
+      # platforms, and passes its commit as LAVA_SPECS_COMMIT.
+      - lava-specs
+    build_args:
+      LAVA_SPECS_COMMIT: "{{ .Env.LAVA_SPECS_COMMIT }}"
     # Bare platforms — NO CPU-variant suffix. The published index must
     # stay variant-free: containerd matches a node's default `linux/amd64`
     # against the index verbatim, and an entry tagged `linux/amd64/v3`
@@ -112,12 +118,14 @@ dockers_v2:
       "org.opencontainers.image.revision": "{{ .FullCommit }}"
       "org.opencontainers.image.version": "{{ .Tag }}"
       "org.opencontainers.image.source": "{{ .GitURL }}"
+      "com.magmadevs.lava-specs.commit": "{{ .Env.LAVA_SPECS_COMMIT }}"
     labels:
       "org.opencontainers.image.created": "{{ .Date }}"
       "org.opencontainers.image.title": "{{ .ProjectName }}"
       "org.opencontainers.image.revision": "{{ .FullCommit }}"
       "org.opencontainers.image.version": "{{ .Tag }}"
       "org.opencontainers.image.source": "{{ .GitURL }}"
+      "com.magmadevs.lava-specs.commit": "{{ .Env.LAVA_SPECS_COMMIT }}"
 
 checksum:
   name_template: "sha256sum.txt"

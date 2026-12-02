@@ -43,7 +43,6 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
 	"github.com/magma-Devs/smart-router/protocol/relaycore"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
-	"github.com/magma-Devs/smart-router/protocol/specvalidate"
 	"github.com/magma-Devs/smart-router/protocol/staticspec"
 	"github.com/magma-Devs/smart-router/protocol/tracing"
 	epochstoragetypes "github.com/magma-Devs/smart-router/types/epoch"
@@ -257,6 +256,9 @@ type rpcSmartRouterStartOptions struct {
 	// cross_validation_boot.go). Set by Start; nil when an endpoint is created on its own, in which case
 	// the check still runs and the endpoint waits for nobody.
 	bootBarrier *bootConfigBarrier
+	// specCatalog is the specs every endpoint loads from, loaded once by Start (MAG-5601). Nil when an
+	// endpoint is created on its own: it then loads its own from cmdFlags.
+	specCatalog *staticspec.SpecCatalog
 }
 
 // Start sets up the RPCSmartRouter and all its processes, then returns once
@@ -345,6 +347,15 @@ func (rpsr *RPCSmartRouter) Start(ctx context.Context, options *rpcSmartRouterSt
 	}
 
 	optimizers := &common.SafeSyncMap[string, *provideroptimizer.ProviderOptimizer]{}
+
+	// The specs every endpoint loads from, once for the process (MAG-5601): the bundle, with the
+	// --use-static-spec sources over it, or the bundle alone when they fail.
+	specCatalog, err := staticspec.LoadSpecCatalog(ctx, options.cmdFlags.BundledSpecDir, options.cmdFlags.StaticSpecPaths, options.cmdFlags.GitHubToken, options.cmdFlags.GitLabToken)
+	if err != nil {
+		return utils.FormatError("failed loading specs", err)
+	}
+	options.specCatalog = specCatalog
+	publishSpecSource(smartRouterMetricsManager, specCatalog)
 
 	var wg sync.WaitGroup
 	parallelJobs := len(options.rpcEndpoints)
@@ -2700,27 +2711,29 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 	}
 	chainID := rpcEndpoint.ChainID
 
-	// Load spec from static file or query from blockchain
-	// Smart router queries spec once during initialization (no ongoing updates)
-	if len(options.cmdFlags.StaticSpecPaths) > 0 {
-		// Load spec from static file/directory/URL sources
-		loaded, loadErr := staticspec.Load(ctx, chainParser, options.cmdFlags.StaticSpecPaths, *rpcEndpoint, options.cmdFlags.GitHubToken, options.cmdFlags.GitLabToken)
-		if loadErr != nil {
-			err = utils.FormatError("failed loading static spec", loadErr, utils.Attribute{Key: "endpoint", Value: rpcEndpoint})
+	// The spec, from the catalog Start loaded once (MAG-5601): the bundle, with the --use-static-spec
+	// sources over it. An endpoint created on its own loads its own catalog.
+	specCatalog := options.specCatalog
+	if specCatalog == nil {
+		specCatalog, err = staticspec.LoadSpecCatalog(ctx, options.cmdFlags.BundledSpecDir, options.cmdFlags.StaticSpecPaths, options.cmdFlags.GitHubToken, options.cmdFlags.GitLabToken)
+		if err != nil {
+			err = utils.FormatError("failed loading specs", err, utils.Attribute{Key: "endpoint", Value: rpcEndpoint})
 			errCh <- err
 			return err
 		}
-		// The write-method lock's gauge, written for every endpoint, 0 included (MAG-5593): the lock ran
-		// before the first scrape, so an alert reads the value, not an increase.
-		smartRouterMetricsManager.SetSpecLockEnforced(chainID, rpcEndpoint.ApiInterface, metrics.SpecLockRuleStateful, loaded.WriteLock.Count(rpcEndpoint.ApiInterface))
-		// The error policy's boot check, the same way: every reason for every endpoint, 0 included
-		// (PRD §5.6, MAG-5847).
-		smartRouterMetricsManager.SetSpecPolicyFallback(chainID, rpcEndpoint.ApiInterface, specvalidate.Reasons, loaded.Policy.Reason)
-	} else {
-		err = utils.FormatError("no spec source configured; smart router requires --"+common.UseStaticSpecFlag+" to load chain specs", nil, utils.Attribute{Key: "chainID", Value: chainID})
+	}
+	specLoad, err := staticspec.LoadSpecFromCatalog(chainParser, specCatalog, *rpcEndpoint)
+	if err != nil {
+		err = utils.FormatError("failed loading static spec", err, utils.Attribute{Key: "endpoint", Value: rpcEndpoint})
 		errCh <- err
 		return err
 	}
+	// The write-method lock's gauge, written for every endpoint, 0 included (MAG-5593): the lock ran
+	// before the first scrape, so an alert reads the value, not an increase.
+	smartRouterMetricsManager.SetSpecLockEnforced(chainID, rpcEndpoint.ApiInterface, metrics.SpecLockRuleStateful, specLoad.WriteLock.Count(rpcEndpoint.ApiInterface))
+	// The error policy's boot check, the same way: every reason for every endpoint, 0 included
+	// (PRD §5.6, MAG-5847), a failed source file's among them (MAG-5601).
+	smartRouterMetricsManager.SetSpecPolicyFallback(chainID, rpcEndpoint.ApiInterface, staticspec.PolicyFallbackReasons, specLoad.PolicyFallbackReason())
 
 	// The spec is loaded: check the cross-validation policies this endpoint is held to against it, then
 	// hold here until every endpoint has done the same (MAG-3604; see cross_validation_boot.go). A refusal
@@ -3869,6 +3882,7 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 				RelaysHealthUnhealthyIntervalFlag: viper.GetDuration(common.RelayHealthUnhealthyIntervalFlag),
 				DebugRelays:                       viper.GetBool(DebugRelaysFlagName),
 				StaticSpecPaths:                   viper.GetStringSlice(common.UseStaticSpecFlag),
+				BundledSpecDir:                    viper.GetString(common.BundledSpecDirFlag),
 				GitHubToken:                       viper.GetString(common.GitHubTokenFlag),
 				GitLabToken:                       viper.GetString(common.GitLabTokenFlag),
 				EpochDuration:                     epochDuration,
@@ -4007,7 +4021,8 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 	// the bound global at registration time, which raced probe goroutines reading it. Applied to the
 	// atomic global in RunE via routersession.SetDebugProbes.
 	cmdRPCSmartRouter.Flags().Bool(DebugProbesFlagName, false, "adding information to probes")
-	cmdRPCSmartRouter.Flags().StringArray(common.UseStaticSpecFlag, nil, "load specs from file, directory, or remote URL (GitHub/GitLab). Can be specified multiple times; later sources override earlier ones for same chain ID")
+	cmdRPCSmartRouter.Flags().StringArray(common.UseStaticSpecFlag, nil, "load specs from file, directory, or remote URL (GitHub/GitLab) over the bundled specs: their api definitions only, the error rows stay the bundled ones. Can be specified multiple times; later sources override earlier ones for same chain ID. A source that fails leaves the bundled specs")
+	cmdRPCSmartRouter.Flags().String(common.BundledSpecDirFlag, common.DefaultBundledSpecDir, "folder of the lava-specs commit the image bundles, with its SPEC_COMMIT: the specs the router boots on with no --use-static-spec and falls back to. No folder there (outside the image) means no bundle")
 	cmdRPCSmartRouter.Flags().String(common.GitHubTokenFlag, "", "GitHub personal access token for accessing private repositories (public repos are fetched via unmetered tarball downloads and need no token)")
 	cmdRPCSmartRouter.Flags().String(common.GitLabTokenFlag, "", "GitLab personal access token for accessing private repositories (supports gitlab.com and self-hosted instances)")
 	cmdRPCSmartRouter.Flags().Duration(common.EpochDurationFlag, 0, "duration of each epoch for time-based epoch system (e.g., 30m, 1h). Epochs always run: unset or 0 uses the standalone default of 15m, and a negative value is refused at startup")

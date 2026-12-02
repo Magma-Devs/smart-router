@@ -370,6 +370,8 @@ func (sm *UnifiedRelayStateMachine) attemptsOutWithinWindow(now time.Time) int {
 //     header exists to prevent, and the sticky-sessions docs promise "route to the session's node,
 //     or fail". This holds whatever else the request sends, so adding router-select-provider, with
 //     or without router-select-provider-allow-retry, to a sticky request can never make it leak.
+//     A request for a method the session's provider has no url for in its config is answered by
+//     the one provider selection hands it to, while the session keeps its node (MAG-5857).
 //   - router-select-provider, unless the caller also sent router-select-provider-allow-retry: true
 //     (SelectProviderAllowsRetry). The header names one upstream, so that upstream answers or the
 //     request fails (MAG-5711). With the allow-retry header the selection is not a strict pin: the
