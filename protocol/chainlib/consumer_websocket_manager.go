@@ -174,13 +174,13 @@ func NewConsumerWebsocketManager(options ConsumerWebsocketManagerOptions) *Consu
 // failedFrame is the frame that answers a request that failed with err, and it writes the
 // request's failure line. The answer is the one the listener's HTTP handler gives the same request
 // (failedRelayReplyFor), without its status and headers, which a frame does not have. relayResult
-// is nil for a request that failed before it was relayed. nil: no frame, for a notification, which
-// gets no reply.
+// is nil for a request that failed before it was relayed. nil when the reply is empty, so no empty
+// frame is sent.
 func (cwm *ConsumerWebsocketManager) failedFrame(relayResult *common.RelayResult, err error, msgSeed string, request []byte, loggedRequest string, timeTaken time.Duration) []byte {
 	failed := failedRelayReplyFor(relayResult, err, msgSeed, request, cwm.failedRelay, cwm.rpcConsumerLogs)
-	if !failed.listenerAnswer {
-		cwm.rpcConsumerLogs.LogRequestAndResponse(cwm.apiInterface+" ws msg", true, "ws", cwm.websocketConn.LocalAddr().String(), loggedRequest, loggedReply(string(failed.body)), msgSeed, timeTaken, err)
-	}
+	// Every failed frame writes its failure line, the listener's own answers too (a parse error, a
+	// method the spec does not declare), as the frame loop always has: unlike the HTTP handlers.
+	cwm.rpcConsumerLogs.LogRequestAndResponse(cwm.apiInterface+" ws msg", true, "ws", cwm.websocketConn.LocalAddr().String(), loggedRequest, loggedReply(string(failed.body)), msgSeed, timeTaken, err)
 	if len(failed.body) == 0 {
 		return nil
 	}

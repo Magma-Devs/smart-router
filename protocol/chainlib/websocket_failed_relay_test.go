@@ -21,8 +21,8 @@ import (
 )
 
 // wsFailedRelayRequest is the request every case sends, once as an HTTP POST and once as a
-// WebSocket frame. Its id is not the error templates' own (1, -1), so a reply under the caller's
-// id shows.
+// WebSocket frame. Its id is not the error templates' own (1, -1), so a frame under a template's id
+// fails the test.
 const wsFailedRelayRequest = `{"jsonrpc":"2.0","id":7,"method":"eth_getBalance","params":["0x0","latest"]}`
 
 // wsFailedRelayCase is one way a request fails: at the relay (result and err from the relay) or
@@ -146,12 +146,15 @@ func TestWebsocketFailedRelay_AnswersAsThePOSTHandlerDoes(t *testing.T) {
 					frame := guidPattern.ReplaceAll(wsFrame(t, addr, wsFailedRelayRequest), []byte("<GUID>"))
 
 					require.NotContains(t, string(frame), "Error_Received")
+					require.Equal(t, "7", gjson.GetBytes(frame, "id").Raw, "a frame answers under the caller's id: %s", frame)
 					if c.fromNode {
 						require.JSONEq(t, string(post), string(frame))
 						return
 					}
 					require.Equal(t, "<GUID>", gjson.GetBytes(frame, "error.data.guid").String(), "the router's own frame carries its guid")
-					require.JSONEq(t, string(withGUIDInErrorData(post, "<GUID>")), string(frame))
+					// The POST body, with the guid in error.data and under the caller's id: the HTTP
+					// templates (method not found, batch errors, parse error) keep their own id.
+					require.JSONEq(t, string(withCallersID(withGUIDInErrorData(post, "<GUID>"), []byte(wsFailedRelayRequest))), string(frame))
 				})
 			}
 		}
@@ -217,6 +220,82 @@ func TestWithGUIDInErrorData(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.JSONEq(t, tc.want, string(withGUIDInErrorData([]byte(tc.body), "42")))
+		})
+	}
+}
+
+// MAG-4478: a frame the router writes is always a JSON-RPC error object, with the request's guid in
+// error.data, under the caller's id, whatever the frame held: a string id comes back as that
+// string, and a frame with no id of its own (a batch, a body that is not JSON) gets null, never a
+// template's 1 or -1. The Tendermint error body is the bare text "Internal Error" for a batch or a
+// malformed frame; a frame gets the JSON-RPC error instead.
+func TestWebsocketFailedRelay_TheRoutersFrameIsJSONUnderTheCallersID(t *testing.T) {
+	_, _, parserSyntaxError := rpcInterfaceMessages.ParseJsonRPCMsgWithBatchFlag([]byte("{"))
+	batch := `[{"jsonrpc":"2.0","id":7,"method":"status","params":[]},{"jsonrpc":"2.0","id":8,"method":"status","params":[]}]`
+	cases := []struct {
+		name, request, wantID string
+		failure               wsFailedRelayCase
+	}{
+		{"string id, method not found", `{"jsonrpc":"2.0","id":"abc","method":"nope","params":[]}`, `"abc"`, wsFailedRelayCase{parseErr: common.APINotSupportedError}},
+		{"string id, relay error", `{"jsonrpc":"2.0","id":"abc","method":"status","params":[]}`, `"abc"`, wsFailedRelayCase{err: errors.New("all providers failed")}},
+		{"malformed frame", `{`, "null", wsFailedRelayCase{parseErr: parserSyntaxError}},
+		{"malformed frame, relay error", `{`, "null", wsFailedRelayCase{err: errors.New("all providers failed")}},
+		{"batch too large", batch, "null", wsFailedRelayCase{parseErr: ErrBatchRequestSizeExceeded}},
+		{"batch, relay error", batch, "null", wsFailedRelayCase{err: errors.New("all providers failed")}},
+	}
+	listeners := []struct {
+		name  string
+		start func(t *testing.T, ctx context.Context, relay RelaySender) string
+	}{
+		{"jsonrpc", func(t *testing.T, ctx context.Context, relay RelaySender) string {
+			logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+			require.NoError(t, err)
+			_, addr := startTestJsonRPCListenerWithOptions(t, ctx, common.DEFAULT_HEALTH_PATH, relay, logger)
+			return addr
+		}},
+		{"tendermintrpc", func(t *testing.T, ctx context.Context, relay RelaySender) string {
+			_, addr := startTestTendermintListenerWithOptions(t, ctx, common.DEFAULT_HEALTH_PATH, relay)
+			return addr
+		}},
+	}
+	for _, masked := range []string{"false", "true"} {
+		for _, listener := range listeners {
+			for _, c := range cases {
+				t.Run("masked="+masked+"/"+listener.name+"/"+c.name, func(t *testing.T) {
+					withMaskedErrors(t, masked)
+					ctx, cancel := context.WithCancel(context.Background())
+					defer cancel()
+					addr := listener.start(t, ctx, c.failure.relaySender())
+
+					frame := wsFrame(t, addr, c.request)
+					require.True(t, json.Valid(frame), "a frame is JSON: %q", frame)
+					require.True(t, gjson.GetBytes(frame, "error").IsObject(), "a frame is one JSON-RPC error: %s", frame)
+					require.Equal(t, c.wantID, gjson.GetBytes(frame, "id").Raw, "%s", frame)
+					require.NotEmpty(t, gjson.GetBytes(frame, "error.data.guid").String(), "%s", frame)
+				})
+			}
+		}
+	}
+}
+
+// MAG-4478: withCallersID puts the caller's id on the router's error, null when the request has none.
+func TestWithCallersID(t *testing.T) {
+	errorBody := `{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Method not found"}}`
+	withID := func(id string) string {
+		return `{"jsonrpc":"2.0","id":` + id + `,"error":{"code":-32601,"message":"Method not found"}}`
+	}
+	batchReply := `[{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"m"}}]`
+	for _, tc := range []struct{ name, body, request, want string }{
+		{"number id", errorBody, `{"id":7}`, withID("7")},
+		{"string id", errorBody, `{"id":"7"}`, withID(`"7"`)},
+		{"null id", errorBody, `{"id":null}`, withID("null")},
+		{"no id", errorBody, `{"method":"m"}`, withID("null")},
+		{"batch request", errorBody, `[{"id":7}]`, withID("null")},
+		{"malformed request", errorBody, `{`, withID("null")},
+		{"batch reply", batchReply, `[{"id":7}]`, batchReply},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.JSONEq(t, tc.want, string(withCallersID([]byte(tc.body), []byte(tc.request))))
 		})
 	}
 }

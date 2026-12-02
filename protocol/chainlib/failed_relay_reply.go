@@ -80,12 +80,13 @@ type failedRelayShape struct {
 //   - an upstream answered, or none did (buildFailedRelayReply);
 //   - anything else: the router's masked error envelope in the listener's error body.
 //
-// On WebSocket (shape.frameOnly) every error the router wrote itself carries the request's guid in
-// error.data (withGUIDInErrorData): a frame has no Router-Guid header to carry it.
+// On WebSocket (shape.frameOnly) every error the router wrote itself is a JSON-RPC error object
+// (jsonFrameErrorBody) under the caller's id (withCallersID), with the request's guid in error.data
+// (withGUIDInErrorData): a frame has no Router-Guid header to carry it.
 func failedRelayReplyFor(relayResult *common.RelayResult, err error, guid string, requestBody []byte, shape failedRelayShape, logger *metrics.RPCConsumerLogs) failedRelayReply {
 	reply := failedRelayReplyOf(relayResult, err, guid, requestBody, shape, logger)
 	if shape.frameOnly && !reply.fromUpstream {
-		reply.body = withGUIDInErrorData(reply.body, guid)
+		reply.body = withCallersID(withGUIDInErrorData(reply.body, guid), requestBody)
 	}
 	return reply
 }
@@ -96,8 +97,12 @@ func failedRelayReplyOf(relayResult *common.RelayResult, err error, guid string,
 			return failedRelayReply{status: status, body: body, listenerAnswer: true}
 		}
 	}
+	errorBody := shape.errorBody
+	if shape.frameOnly {
+		errorBody = jsonFrameErrorBody(shape.errorBody)
+	}
 	if message, ok := refusedRequestMessage(err); ok {
-		return failedRelayReply{status: fiber.StatusBadRequest, body: shape.errorBody(refusalEnvelope(message, guid), requestBody), guid: guid}
+		return failedRelayReply{status: fiber.StatusBadRequest, body: errorBody(refusalEnvelope(message, guid), requestBody), guid: guid}
 	}
 	errMasking := logger.GetUniqueGuidResponseForError(err, guid)
 	if reply, ok := buildFailedRelayReply(relayResult, guid, requestBody, shape.noAnswer); ok {
@@ -105,7 +110,41 @@ func failedRelayReplyOf(relayResult *common.RelayResult, err error, guid string,
 			return reply
 		}
 	}
-	return failedRelayReply{status: failedRelayStatus(relayResult), body: shape.errorBody(errMasking, requestBody)}
+	return failedRelayReply{status: failedRelayStatus(relayResult), body: errorBody(errMasking, requestBody)}
+}
+
+// jsonFrameErrorBody is errorBody for a WebSocket frame, which is always a JSON-RPC error object.
+// The Tendermint error body is the bare text "Internal Error" for a request that is not one JSON
+// object (a batch, a malformed frame), with no guid; a frame gets the JSON-RPC error instead.
+func jsonFrameErrorBody(errorBody func(errMasking string, requestBody []byte) []byte) func(errMasking string, requestBody []byte) []byte {
+	return func(errMasking string, requestBody []byte) []byte {
+		if body := errorBody(errMasking, requestBody); json.Valid(body) {
+			return body
+		}
+		return convertToJsonRpcError(errMasking, requestBody)
+	}
+}
+
+// withCallersID is body, a JSON-RPC error object the router wrote for a WebSocket frame, under the
+// caller's id (MAG-4478). Many requests share one socket, so the error templates' own id (1, -1)
+// would answer a different request the client may have sent with that id. A request with no id of
+// its own, a batch or a body that is not JSON, gets null (JSON-RPC 2.0 §5). Any other body (a batch
+// reply) is returned as is.
+func withCallersID(body, requestBody []byte) []byte {
+	if !gjson.GetBytes(body, "error").IsObject() {
+		return body
+	}
+	id := "null"
+	if request := gjson.ParseBytes(requestBody); request.IsObject() {
+		if requestID := request.Get("id"); requestID.Exists() {
+			id = requestID.Raw
+		}
+	}
+	out, err := sjson.SetRawBytes(body, "id", []byte(id))
+	if err != nil {
+		return body
+	}
+	return out
 }
 
 // withGUIDInErrorData is body, a JSON-RPC error object the router wrote, with guid in error.data,
