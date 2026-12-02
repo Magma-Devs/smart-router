@@ -2717,6 +2717,14 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 		// The error policy's boot check, the same way: every reason for every endpoint, 0 included
 		// (PRD §5.6, MAG-5847).
 		smartRouterMetricsManager.SetSpecPolicyFallback(chainID, rpcEndpoint.ApiInterface, specvalidate.Reasons, loaded.Policy.Reason)
+		// Whether the chain's write rows act on this interface (PRD §2.1, MAG-5609), 0 included: the
+		// chain's unknown-write alert reads it.
+		chainPolicy := common.ChainErrorPolicyOf(chainID)
+		smartRouterMetricsManager.SetSpecWriteRows(chainID, rpcEndpoint.ApiInterface, chainPolicy.WriteRowsAct(rpcEndpoint.ApiInterface))
+		if stage := common.CurrentSpecRowsStage(); stage != common.SpecRowsStageShadow && chainPolicy != nil && !chainPolicy.Bundled() {
+			utils.FormatWarning("The spec error rows stage lets spec rows act, but this chain's rows come from a loaded source: they are counted, never used (bundled specs only)", nil,
+				utils.LogAttr("chain_id", chainID), utils.LogAttr("api_interface", rpcEndpoint.ApiInterface), utils.LogAttr("stage", string(stage)))
+		}
 	} else {
 		err = utils.FormatError("no spec source configured; smart router requires --"+common.UseStaticSpecFlag+" to load chain specs", nil, utils.Attribute{Key: "chainID", Value: chainID})
 		errCh <- err
@@ -3843,6 +3851,12 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 				return err
 			}
 			chainlib.SetWebSocketTrustedProxies(trustedProxies)
+			specRowsStage, err := common.ParseSpecRowsStage(viper.GetString(common.SpecErrorRowsStageFlag))
+			if err != nil {
+				return utils.FormatError("invalid --"+common.SpecErrorRowsStageFlag, err)
+			}
+			common.SetSpecRowsStage(specRowsStage)
+			utils.FormatInfo("Spec error rows stage", utils.LogAttr("stage", string(specRowsStage)))
 			chainlib.SetWebSocketKeepAliveInterval(viper.GetDuration(common.WebsocketKeepAliveIntervalFlag))
 			chainlib.SetMaxIdleTimeInSeconds(viper.GetInt64(common.LimitWebsocketIdleTimeFlag))
 			chainlib.SetWebSocketWriteTimeout(viper.GetDuration(common.WebsocketWriteTimeoutFlag))
@@ -4009,6 +4023,7 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 	// atomic global in RunE via routersession.SetDebugProbes.
 	cmdRPCSmartRouter.Flags().Bool(DebugProbesFlagName, false, "adding information to probes")
 	cmdRPCSmartRouter.Flags().StringArray(common.UseStaticSpecFlag, nil, "load specs from file, directory, or remote URL (GitHub/GitLab). Can be specified multiple times; later sources override earlier ones for same chain ID")
+	cmdRPCSmartRouter.Flags().String(common.SpecErrorRowsStageFlag, string(common.SpecRowsStageShadow), "which replies a chain's spec error rows decide (shadow|reads|all): shadow counts them beside the router's own rows (smartrouter_spec_error_rows_*), reads lets them decide reads, all reads and writes with each chain's write_rows. Only bundled specs act; rows from --use-static-spec are counted, never used")
 	cmdRPCSmartRouter.Flags().String(common.GitHubTokenFlag, "", "GitHub personal access token for accessing private repositories (public repos are fetched via unmetered tarball downloads and need no token)")
 	cmdRPCSmartRouter.Flags().String(common.GitLabTokenFlag, "", "GitLab personal access token for accessing private repositories (supports gitlab.com and self-hosted instances)")
 	cmdRPCSmartRouter.Flags().Duration(common.EpochDurationFlag, 0, "duration of each epoch for time-based epoch system (e.g., 30m, 1h). Epochs always run: unset or 0 uses the standalone default of 15m, and a negative value is refused at startup")

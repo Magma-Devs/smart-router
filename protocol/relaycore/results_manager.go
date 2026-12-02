@@ -397,7 +397,12 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 				ConnectionError: common.DetectConnectionErrorInReplyText(errorMessage),
 			}
 			common.ObserveSpecRows(rp.chainID, response.RelayResult.ErrorRecords, replyContext)
-			if verdict, ok := common.ClassifyPrefix(nil, chainFamily, firstRecord(response.RelayResult, apiInterfaceOf(protocolMessage)), replyContext); ok {
+			record := firstRecord(response.RelayResult, apiInterfaceOf(protocolMessage))
+			if verdict, acts := common.ChainErrorPolicyOf(rp.chainID).ActingVerdict(common.ChainScopeOf(rp.chainID), record, replyContext); acts {
+				// The switch lets the chain's spec rows decide this reply (MAG-5609): the prefix ran
+				// first inside the order, and a spec row took the family rows' place.
+				nodeClassified = verdict.Classified()
+			} else if verdict, ok := common.ClassifyPrefix(nil, chainFamily, record, replyContext); ok {
 				nodeClassified = verdict.Classified()
 			} else {
 				nodeClassified = common.ClassifyErrorIn(nil, common.ChainScopeOf(rp.chainID), transport, errorCode, err.Error())

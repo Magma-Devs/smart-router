@@ -78,6 +78,12 @@ const (
 	// For private GitHub/GitLab repositories, use the corresponding token flag.
 	UseStaticSpecFlag = "use-static-spec"
 
+	// SpecErrorRowsStageFlag is the switch (PRD per-chain error classification §7 Step 2; MAG-5609):
+	// which replies a chain's spec rows decide. shadow (default): none, they are counted beside the
+	// router's own rows; reads: reads; all: reads and writes, and each chain's write_rows. Only the
+	// specs a router image bundles act; a --use-static-spec source's rows are counted, never used.
+	SpecErrorRowsStageFlag = "spec-error-rows-stage"
+
 	// GitHubTokenFlag is a GitHub personal access token for accessing private repositories.
 	// Public repositories need no token: specs are fetched via a codeload tarball
 	// download, which is not metered by the REST API rate limit. The token only

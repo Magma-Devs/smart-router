@@ -14,6 +14,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlibtest"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
+	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 )
 
@@ -72,4 +73,47 @@ func TestResultsManagerReadsANodeErrorThroughTheChainsPolicy(t *testing.T) {
 	require.Equal(t, "cosmossdk.insufficient_funds", seen[0].Row.ID)
 	require.Equal(t, common.SpecRowsScopeWrite, seen[0].Scope)
 	require.Equal(t, chainID, seen[0].ChainID)
+}
+
+// The switch in the results manager (MAG-5609): at shadow the router's own rows name a node error; at
+// reads a bundled spec row names a read's, the chain's own verdict included, which is what the logs,
+// smartrouter_errors_total and relay_end report. A loaded source's row never does.
+func TestResultsManagerNamesANodeErrorByTheSpecRowWhereTheSwitchLetsIt(t *testing.T) {
+	const chainID = "MAG5609RM"
+	common.RegisterChainFamilies(map[string]spectypes.Spec{chainID: {Index: chainID, Imports: []string{"COSMOSSDK"}}, "COSMOSSDK": {Index: "COSMOSSDK"}})
+	t.Cleanup(func() { common.RegisterChainErrorPolicy(chainID, nil) })
+	previous := common.CurrentSpecRowsStage()
+	t.Cleanup(func() { common.SetSpecRowsStage(previous) })
+	row := &spectypes.ErrorRow{
+		ID: "cosmossdk.balance_pruned", Interface: spectypes.InterfaceList{spectypes.APIInterfaceRest},
+		Contains: "height is pruned", Error: "CHAIN_COSMOS_RM_PRUNED", Class: spectypes.ErrorClassC3, Reason: spectypes.ErrorReasonPruned, Source: "s",
+	}
+	register := func(bundled bool) {
+		common.RegisterChainErrorPolicy(chainID, common.NewChainErrorPolicy(chainID, &spectypes.ErrorsSection{SchemaVersion: spectypes.ErrorsSchemaVersion, Rows: []*spectypes.ErrorRow{row}}, bundled))
+	}
+	fileNodeError := func(t *testing.T) *common.RouterError {
+		t.Helper()
+		rm := NewResultsManager(1, chainID)
+		require.Error(t, rm.SetResponse(&RelayResponse{RelayResult: common.RelayResult{
+			Reply: &pairingtypes.RelayReply{Data: []byte(`{"code":3,"message":"height is pruned: lowest height is 900"}`)}, StatusCode: http.StatusBadRequest, IsNodeError: true, Finalized: true,
+		}}, restProtocolMessage(t)))
+		inst, ok := rm.(*ResultsManagerInst)
+		require.True(t, ok)
+		require.Len(t, inst.nodeResponseErrors.RelayErrors, 1)
+		return inst.nodeResponseErrors.RelayErrors[0].RouterError
+	}
+
+	register(true)
+	common.SetSpecRowsStage(common.SpecRowsStageShadow)
+	main := fileNodeError(t)
+	require.NotEqual(t, "CHAIN_COSMOS_RM_PRUNED", main.Name)
+
+	common.SetSpecRowsStage(common.SpecRowsStageReads)
+	acted := fileNodeError(t)
+	require.Equal(t, "CHAIN_COSMOS_RM_PRUNED", acted.Name)
+	require.True(t, acted.ChainOwn())
+	require.True(t, acted.SubCategory.IsDataScope())
+
+	register(false)
+	require.Equal(t, main.Name, fileNodeError(t).Name, "a loaded source's row never names it")
 }

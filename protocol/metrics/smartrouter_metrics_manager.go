@@ -126,6 +126,7 @@ type SmartRouterMetricsManager struct {
 	specLockEnforced               *prometheus.GaugeVec   // smartrouter_spec_lock_enforced
 	specPolicyFallback             *prometheus.GaugeVec   // smartrouter_spec_policy_fallback
 	specErrorsSectionDropped       *prometheus.CounterVec // smartrouter_spec_errors_section_dropped_total
+	specWriteRows                  *prometheus.GaugeVec   // smartrouter_spec_write_rows
 	providerVerificationFailed     *prometheus.GaugeVec   // smartrouter_provider_verification_failed
 	csmStickySessionsCount         *prometheus.GaugeVec   // smartrouter_csm_sticky_sessions
 	csmStickyClaims                *prometheus.CounterVec // smartrouter_csm_sticky_claims_total
@@ -674,6 +675,10 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 		Name: "smartrouter_spec_errors_section_dropped_total",
 		Help: "Chains whose errors section the boot check dropped, once per chain and reason per process, whatever the number of interfaces it serves (PRD §5.6, MAG-5847). Reasons as smartrouter_spec_policy_fallback: schema_unknown, rule_violation, dependency_invalid, interface_not_bundled. Every reason is written at 0 for every chain at boot. The check runs once, before the first scrape, so read the value or smartrouter_spec_policy_fallback rather than increase().",
 	}, []string{"chain_id", "reason"}))
+	m.specWriteRows = registerOrReuse(registerer, prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "smartrouter_spec_write_rows",
+		Help: "1 where the chain's write rows have shipped and act: the spec error rows stage is all (--spec-error-rows-stage), the chain's policy comes from the specs the router's image bundles, and the chain's own write_rows names the interface (PRD §2.1, §9; MAG-5609). write_rows is never inherited, so a child of a declaring chain reads 0. The chain's unknown-write alert reads it. Written at boot for every chain and interface, 0 included.",
+	}, []string{"spec", "apiInterface"}))
 	m.providerVerificationFailed = registerOrReuse(registerer, prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "smartrouter_provider_verification_failed",
 		Help: "While a configured provider is failing a verification: the unix time in seconds the failure started, labelled with the check it fails. A provider that moves to another check in the same scope and service keeps its start. scope=provider: the provider is out of the pairing (failed at boot, or demoted by the epoch re-verifier). scope=service: the provider still serves but lost one add-on or extension (service) to that check; service=websocket: it serves no subscriptions, every ws(s) url refused or none configured (check missing-url). scope=url: the provider still serves but one of its node urls was refused, whole (no service) or for one service another url still serves; a refused ws(s) url is service=websocket. scope=none: a check the spec gives severity Warning is failing, and nothing was switched off. severity: Fail when the failure takes an http(s) url or the provider out, PartialFail when it switches off only that service (a ws(s) url carries only the websocket), Warning when it switches off nothing. The series exists only while the failure lasts. check is the spec verification's name, or latest-block, unsupported-addon, connect, config, missing-url, not-run, rate-limited, unknown. A failing provider, service or url (not missing-url, which only a config change fixes) is retried from --verification-retry-delay (30s), doubling to --verification-retry-max-delay (15m), and from 2s doubling to 3m while its chain is dark; a Warning check is re-checked every 15m epoch. Size alert windows above 15m.",
@@ -1963,6 +1968,19 @@ func (m *SmartRouterMetricsManager) SetSpecPolicyFallback(chainId, apiInterface 
 	if _, counted := m.specSectionsDropped.LoadOrStore(chainId+"\x00"+fallback, true); !counted {
 		incCounter(m.specErrorsSectionDropped, chainId, fallback)
 	}
+}
+
+// SetSpecWriteRows publishes whether the chain's write rows act on the endpoint's interface
+// (smartrouter_spec_write_rows), 0 included.
+func (m *SmartRouterMetricsManager) SetSpecWriteRows(chainId, apiInterface string, act bool) {
+	if m == nil {
+		return
+	}
+	value := 0.0
+	if act {
+		value = 1
+	}
+	setGauge(m.specWriteRows, value, chainId, apiInterface)
 }
 
 // SetEndpointServingTier publishes which provider tier an endpoint is serving
