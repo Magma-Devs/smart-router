@@ -2,13 +2,18 @@ package chainlib
 
 import (
 	"encoding/json"
+	"errors"
 
+	gojson "github.com/goccy/go-json"
 	"github.com/gofiber/fiber/v2"
+	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/parser"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	"github.com/magma-Devs/smart-router/utils"
+	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -40,8 +45,98 @@ type failedRelayReply struct {
 	// fromUpstream is true when the body is the upstream's answer rather than the router's text.
 	fromUpstream bool
 	// guid, when set, is also sent as Router-Guid, after the relay's own reply headers, so the header
-	// always equals the guid the body carries (the GraphQL shape).
+	// always equals the guid the body carries (the GraphQL shape, and a refused request).
 	guid string
+	// listenerAnswer is true when the listener's own requestError built the reply. The HTTP
+	// handlers write no failure line for it, as before MAG-4478.
+	listenerAnswer bool
+}
+
+// failedRelayShape is how a listener answers a request that failed. One value serves the
+// listener's HTTP handler and its WebSocket frames alike (MAG-4478), so a change to an answer is
+// made once and both transports get it.
+type failedRelayShape struct {
+	// requestError is the listener's own answer to an error it names (a batch over the size
+	// limit, a method the spec does not declare, a body that is not JSON); nil or ok false falls
+	// through to the shared rules.
+	requestError func(err error) (status int, body []byte, ok bool)
+	// noAnswer is the shape of the router's own 502/504 when no node answered (MAG-4481).
+	noAnswer noAnswerShape
+	// errorBody builds the listener's error body around the router's masked error envelope.
+	errorBody func(errMasking string, requestBody []byte) []byte
+	// frameOnly is set on WebSocket, where a reply is a frame with no status and no headers. An
+	// upstream answer that is not JSON-RPC (a bare 429, an HTML page) has no frame form there, so
+	// the router's masked error goes instead (MAG-4478, the known gap).
+	frameOnly bool
+}
+
+// failedRelayReplyFor is the reply to a request that failed with err, on every listener and every
+// transport that relays one. relayResult is nil when the request failed before it was relayed (a
+// parse error). In order:
+//
+//   - the listener's own answer to an error it names (shape.requestError);
+//   - the router refused the request itself (refusedRequestMessage): a 400 with one fixed sentence,
+//     never err's text, in masked mode too;
+//   - an upstream answered, or none did (buildFailedRelayReply);
+//   - anything else: the router's masked error envelope in the listener's error body.
+//
+// On WebSocket (shape.frameOnly) every error the router wrote itself carries the request's guid in
+// error.data (withGUIDInErrorData): a frame has no Router-Guid header to carry it.
+func failedRelayReplyFor(relayResult *common.RelayResult, err error, guid string, requestBody []byte, shape failedRelayShape, logger *metrics.RPCConsumerLogs) failedRelayReply {
+	reply := failedRelayReplyOf(relayResult, err, guid, requestBody, shape, logger)
+	if shape.frameOnly && !reply.fromUpstream {
+		reply.body = withGUIDInErrorData(reply.body, guid)
+	}
+	return reply
+}
+
+func failedRelayReplyOf(relayResult *common.RelayResult, err error, guid string, requestBody []byte, shape failedRelayShape, logger *metrics.RPCConsumerLogs) failedRelayReply {
+	if shape.requestError != nil {
+		if status, body, ok := shape.requestError(err); ok {
+			return failedRelayReply{status: status, body: body, listenerAnswer: true}
+		}
+	}
+	if message, ok := refusedRequestMessage(err); ok {
+		return failedRelayReply{status: fiber.StatusBadRequest, body: shape.errorBody(refusalEnvelope(message, guid), requestBody), guid: guid}
+	}
+	errMasking := logger.GetUniqueGuidResponseForError(err, guid)
+	if reply, ok := buildFailedRelayReply(relayResult, guid, requestBody, shape.noAnswer); ok {
+		if !shape.frameOnly || !reply.fromUpstream || rpcInterfaceMessages.IsJsonrpcReply(reply.body) {
+			return reply
+		}
+	}
+	return failedRelayReply{status: failedRelayStatus(relayResult), body: shape.errorBody(errMasking, requestBody)}
+}
+
+// withGUIDInErrorData is body, a JSON-RPC error object the router wrote, with guid in error.data,
+// where the WebSocket rule puts it (MAG-4478). An error.data object gets a guid member unless it
+// has one; a text error.data (the parse error's sentence) moves under error.data.error, the member
+// the router's masked error keeps its sentence in (convertToJsonRpcError); no error.data becomes
+// {"guid": ...}. Any other body (a batch reply, which carries its guid already) is returned as is.
+func withGUIDInErrorData(body []byte, guid string) []byte {
+	if guid == "" || !gjson.GetBytes(body, "error").IsObject() {
+		return body
+	}
+	data := gjson.GetBytes(body, "error.data")
+	var (
+		out []byte
+		err error
+	)
+	switch {
+	case data.IsObject():
+		if data.Get("guid").Exists() {
+			return body
+		}
+		out, err = sjson.SetBytes(body, "error.data.guid", guid)
+	case !data.Exists() || data.Type == gjson.Null:
+		out, err = sjson.SetBytes(body, "error.data", map[string]string{"guid": guid})
+	default:
+		out, err = sjson.SetBytes(body, "error.data", map[string]any{"error": data.Value(), "guid": guid})
+	}
+	if err != nil {
+		return body
+	}
+	return out
 }
 
 // buildFailedRelayReply decides the reply for a failed relay that carries a client-facing verdict
@@ -189,4 +284,83 @@ func requestIDOrNull(requestBody []byte) json.RawMessage {
 		}
 	}
 	return json.RawMessage("null")
+}
+
+// requestErrorAnswer is a listener's own answer to one error it names, for failedRelayShape's
+// requestError; ok false when err is not that error.
+type requestErrorAnswer func(err error) (status int, body []byte, ok bool)
+
+// firstRequestError is the first of answers that answers err.
+func firstRequestError(answers ...requestErrorAnswer) func(err error) (int, []byte, bool) {
+	return func(err error) (int, []byte, bool) {
+		for _, answer := range answers {
+			if status, body, ok := answer(err); ok {
+				return status, body, true
+			}
+		}
+		return 0, nil, false
+	}
+}
+
+// jsonRPCBatchTooLarge answers a batch over the operator's size limit with 429.
+func jsonRPCBatchTooLarge(err error) (int, []byte, bool) {
+	if !errors.Is(err, ErrBatchRequestSizeExceeded) {
+		return 0, nil, false
+	}
+	return fiber.StatusTooManyRequests, marshalOr(common.JsonRpcBatchSizeExceededError, ""), true
+}
+
+// jsonRPCBatchRefused answers a batch the chain cannot take (an XRPL submit inside one). The node
+// itself would refuse it with a 400, so the caller gets the same verdict, as a JSON-RPC invalid
+// request. JSON-RPC only: Tendermint batches carry no chain rule that refuses them.
+func jsonRPCBatchRefused(err error) (int, []byte, bool) {
+	if !errors.Is(err, rpcInterfaceMessages.ErrJsonrpcBatchRefused) {
+		return 0, nil, false
+	}
+	refused := common.JsonRpcInvalidRequestError
+	refused.Error.Data = rpcInterfaceMessages.ErrJsonrpcBatchRefused.Error()
+	return fiber.StatusBadRequest, marshalOr(refused, ""), true
+}
+
+// jsonRPCMethodNotFound answers an api the spec does not declare with JSON-RPC's method-not-found
+// error.
+func jsonRPCMethodNotFound(err error) (int, []byte, bool) {
+	if !errors.Is(err, common.APINotSupportedError) {
+		return 0, nil, false
+	}
+	return fiber.StatusOK, marshalOr(common.JsonRpcMethodNotFoundError, ""), true
+}
+
+// jsonRPCParseError answers a body the JSON-RPC parser could not read as JSON with JSON-RPC's parse
+// error. The parser reads with goccy/go-json, so its SyntaxError is that package's.
+func jsonRPCParseError(err error) (int, []byte, bool) {
+	if _, ok := err.(*gojson.SyntaxError); !ok {
+		return 0, nil, false
+	}
+	return fiber.StatusOK, marshalOr(common.JsonRpcParseError, ""), true
+}
+
+// jsonRPCFailedRelay is how the JSON-RPC listener answers a failed request, over POST and over
+// WebSocket. The error body is a JSON-RPC 2.0 error object under the caller's id
+// (convertToJsonRpcError).
+var jsonRPCFailedRelay = failedRelayShape{
+	requestError: firstRequestError(jsonRPCBatchTooLarge, jsonRPCBatchRefused, jsonRPCMethodNotFound, jsonRPCParseError),
+	noAnswer:     noAnswerJsonRpc,
+	errorBody:    convertToJsonRpcError,
+}
+
+// tendermintRPCFailedRelay is how the Tendermint RPC listener answers a failed JSON-RPC request,
+// over POST and over WebSocket.
+var tendermintRPCFailedRelay = failedRelayShape{
+	requestError: firstRequestError(jsonRPCBatchTooLarge, jsonRPCMethodNotFound),
+	noAnswer:     noAnswerJsonRpc,
+	errorBody: func(errMasking string, requestBody []byte) []byte {
+		return []byte(rpcInterfaceMessages.ConvertToTendermintError(errMasking, requestBody))
+	},
+}
+
+// jsonErrorBody is the {"error": "..."} error body of the REST, GraphQL and Tendermint GET
+// listeners (convertToJsonError).
+func jsonErrorBody(errMasking string, _ []byte) []byte {
+	return convertToJsonError(errMasking)
 }

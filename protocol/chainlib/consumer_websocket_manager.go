@@ -12,7 +12,6 @@ import (
 	"github.com/goccy/go-json"
 	"github.com/gofiber/websocket/v2"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/cacheformat"
-	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
@@ -129,6 +128,8 @@ type ConsumerWebsocketManager struct {
 	wsSubscriptionManager  WSSubscriptionManager
 	WebsocketConnectionUID string
 	headerRateLimit        uint64
+	// failedRelay is how the listener answers a failed request, with frameOnly set.
+	failedRelay failedRelayShape
 }
 
 type ConsumerWebsocketManagerOptions struct {
@@ -144,9 +145,14 @@ type ConsumerWebsocketManagerOptions struct {
 	WsSubscriptionManager  WSSubscriptionManager
 	WebsocketConnectionUID string
 	headerRateLimit        uint64
+	// FailedRelay is how the listener's HTTP handler answers a failed request; its frames use the
+	// same answers (MAG-4478).
+	FailedRelay failedRelayShape
 }
 
 func NewConsumerWebsocketManager(options ConsumerWebsocketManagerOptions) *ConsumerWebsocketManager {
+	failedRelay := options.FailedRelay
+	failedRelay.frameOnly = true
 	cwm := &ConsumerWebsocketManager{
 		websocketConn:          options.WebsocketConn,
 		relaySender:            options.RelaySender,
@@ -160,8 +166,25 @@ func NewConsumerWebsocketManager(options ConsumerWebsocketManagerOptions) *Consu
 		wsSubscriptionManager:  options.WsSubscriptionManager,
 		WebsocketConnectionUID: options.WebsocketConnectionUID,
 		headerRateLimit:        options.headerRateLimit,
+		failedRelay:            failedRelay,
 	}
 	return cwm
+}
+
+// failedFrame is the frame that answers a request that failed with err, and it writes the
+// request's failure line. The answer is the one the listener's HTTP handler gives the same request
+// (failedRelayReplyFor), without its status and headers, which a frame does not have. relayResult
+// is nil for a request that failed before it was relayed. nil: no frame, for a notification, which
+// gets no reply.
+func (cwm *ConsumerWebsocketManager) failedFrame(relayResult *common.RelayResult, err error, msgSeed string, request []byte, loggedRequest string, timeTaken time.Duration) []byte {
+	failed := failedRelayReplyFor(relayResult, err, msgSeed, request, cwm.failedRelay, cwm.rpcConsumerLogs)
+	if !failed.listenerAnswer {
+		cwm.rpcConsumerLogs.LogRequestAndResponse(cwm.apiInterface+" ws msg", true, "ws", cwm.websocketConn.LocalAddr().String(), loggedRequest, loggedReply(string(failed.body)), msgSeed, timeTaken, err)
+	}
+	if len(failed.body) == 0 {
+		return nil
+	}
+	return failed.body
 }
 
 // handleRateLimitReached builds the reply to a frame refused by the rate limit. Like every other
@@ -518,21 +541,9 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 			if reporter, ok := cwm.relaySender.(RelayRejectionReporter); ok {
 				reporter.ReportRejectedRelay(frameCtx, parseStart, dappID, err)
 			}
-			// A batch the chain cannot take is a request the caller can fix, so it gets the same
-			// -32600 the POST handler returns rather than the masked GUID the generic formatter
-			// writes. Without this the identical request shape yields an actionable error over
-			// HTTP and an opaque one here.
-			if errors.Is(err, rpcInterfaceMessages.ErrJsonrpcBatchRefused) {
-				refused := common.JsonRpcInvalidRequestError
-				refused.Error.Data = rpcInterfaceMessages.ErrJsonrpcBatchRefused.Error()
-				if msgData, marshalErr := json.Marshal(refused); marshalErr == nil {
-					sendWS(webSocketMsgWithType{messageType: messageType, msg: msgData})
-					continue
-				}
-			}
-			formatterMsg := logger.AnalyzeWebSocketErrorAndGetFormattedMessage(websocketConn.LocalAddr().String(), err, msgSeed, logFormattedMsg, cwm.apiInterface, time.Since(startTime))
-			if formatterMsg != nil {
-				sendWS(webSocketMsgWithType{messageType: messageType, msg: formatterMsg})
+			// The same answer the POST handler gives the same request (failedFrame).
+			if frame := cwm.failedFrame(nil, err, msgSeed, msg, logFormattedMsg, time.Since(startTime)); frame != nil {
+				sendWS(webSocketMsgWithType{messageType: messageType, msg: frame})
 			}
 			continue
 		}
@@ -604,9 +615,10 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 				// Normal relay over websocket. (not subscription related)
 				relayResult, err := cwm.relaySender.SendParsedRelay(frameCtx, metricsData, protocolMessage)
 				if err != nil {
-					formatterMsg := logger.AnalyzeWebSocketErrorAndGetFormattedMessage(websocketConn.LocalAddr().String(), utils.FormatError("could not send parsed relay", err), msgSeed, logFormattedMsg, cwm.apiInterface, time.Since(startTime))
-					if formatterMsg != nil {
-						sendWS(webSocketMsgWithType{messageType: messageType, msg: formatterMsg})
+					// The node's own answer as is, or the router's error under the caller's id
+					// (MAG-4478): the answer the POST handler gives the same request.
+					if frame := cwm.failedFrame(relayResult, err, msgSeed, msg, logFormattedMsg, time.Since(startTime)); frame != nil {
+						sendWS(webSocketMsgWithType{messageType: messageType, msg: frame})
 					}
 				} else if relayResultReply := relayResult.GetReply(); relayResultReply != nil {
 					// No need to verify signature since this is already happening inside the SendParsedRelay flow
