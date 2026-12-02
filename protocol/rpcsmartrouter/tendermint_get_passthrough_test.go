@@ -283,14 +283,15 @@ func TestTendermintGETReachesTheNodeAsAGET_MAG5267(t *testing.T) {
 		require.Equal(t, http.StatusInternalServerError, read.status, "the node's own status")
 		require.JSONEq(t, cometBFTPastTheHead, read.body, "the node's own body")
 		require.Equal(t, "true", read.nodeError, "a node answered with an error")
-		require.EqualValues(t, 2, first.hits.Load()+second.hits.Load(), "a node's internal error is asked of the other node, as over POST")
+		require.EqualValues(t, 2, first.hits.Load()+second.hits.Load(), "a height past one node's head is asked of the other node, as over POST")
 
 		end := relayEndOfRead(t, relayEnds, read)
 		require.Equal(t, "node_error", end.Outcome)
 		require.True(t, end.HasReply)
 		require.Contains(t, []string{"upstream-1", "upstream-2"}, end.ServedBy)
 		require.Equal(t, http.StatusInternalServerError, end.Status)
-		require.Equal(t, common.RouterErrorNodeInternalError.Name, end.ErrorCode)
+		// CometBFT's -32603 is read by the reason in its data, at a 500 as at a 200 (#794).
+		require.Equal(t, common.RouterErrorChainBlockNotFound.Name, end.ErrorCode)
 		require.Len(t, end.Attempts, 2)
 		for _, attempt := range end.Attempts {
 			require.Equal(t, "node_error", attempt.Outcome)
