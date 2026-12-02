@@ -229,8 +229,9 @@ func (p *connPool[C]) takeExclusive(ctx context.Context, replacing bool) (C, err
 	if !replacing && int(p.slotsHeld.Load())+p.exclusiveDials >= p.maxConnections {
 		p.lock.Unlock()
 		closeConns(dropped)
-		// The endpoint is logged, not put in the error: the error can reach the client.
-		utils.FormatWarning(p.logPrefix()+"every connection carries a subscription, refusing another", nil,
+		// The endpoint is logged, not put in the error: the error can reach the client. At debug:
+		// the subscribe that was refused warns once, with its request's GUID.
+		utils.FormatDebug(p.logPrefix()+"every connection carries a subscription, refusing another",
 			utils.LogAttr("endpoint", p.sanitizedURL),
 			utils.LogAttr("maxConnections", p.maxConnections),
 		)
