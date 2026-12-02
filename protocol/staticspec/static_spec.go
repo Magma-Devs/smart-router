@@ -2,6 +2,7 @@ package staticspec
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
@@ -57,13 +58,31 @@ type LoadReport struct {
 	// Policy is the boot check of the chain's `errors` section and the sections it imports
 	// (smartrouter_spec_policy_fallback, smartrouter_spec_errors_section_dropped_total).
 	Policy specvalidate.ChainResult
+	// SourceFileFailed says the chain's file failed in a loaded source and no later source loaded it,
+	// so it kept the spec it had before (PRD §5.6): the policy gauges carry ReasonSourceFileFailed.
+	SourceFileFailed bool
 }
 
-// Load sets chainParser's spec to rpcEndpoint's chain, loaded from specPaths and aggregated, expanded with
-// the write-method lock applied (speckeeper.ExpandSpecWithWriteLock), checks the chain's error policy
-// (specvalidate.Chain) and reports both. A chain whose policy fails loads without its `errors`
-// section: it runs on the router's own rules, logged as reduced coverage (PRD §5.6).
-// Sources are processed in order; later sources override earlier ones for the same chain ID.
+// PolicyFallbackReason is the reason smartrouter_spec_policy_fallback is 1 for the endpoint's chain:
+// the validator's, then a failed source file's, "" when neither.
+func (r LoadReport) PolicyFallbackReason() string {
+	if r.Policy.Fallback() {
+		return r.Policy.Reason
+	}
+	if r.SourceFileFailed {
+		return ReasonSourceFileFailed
+	}
+	return ""
+}
+
+// PolicyFallbackReasons are the reasons smartrouter_spec_policy_fallback writes for every chain at
+// boot, zeros included: the validator's, and a failed source file's.
+var PolicyFallbackReasons = append(append([]string(nil), specvalidate.Reasons...), ReasonSourceFileFailed)
+
+// Load sets chainParser's spec to rpcEndpoint's chain, loaded from specPaths and aggregated, then
+// expanded from them (LoadSpecFromCatalog). It has no bundle: the health and test commands, which
+// take their specs from --use-static-spec alone. Sources are processed in order; later sources
+// override earlier ones for the same chain ID.
 //
 // It supports:
 //   - Remote repositories (GitHub/GitLab) - detected automatically by URL pattern
@@ -76,70 +95,46 @@ type LoadReport struct {
 //	--use-static-spec file1.json,file2.json
 //
 // For remote repositories, the appropriate token (githubToken or gitlabToken) is used for authentication.
-// smart-router loads specs statically; empty specPaths is an error (there is no live blockchain fallback).
 func Load(ctx context.Context, chainParser chainlib.ChainParser, specPaths []string, rpcEndpoint routersession.RPCEndpoint, githubToken string, gitlabToken string) (LoadReport, error) {
-	if len(specPaths) == 0 {
+	if len(expandCommaSeparatedPaths(specPaths)) == 0 {
 		return LoadReport{}, utils.FormatError("no spec paths provided", nil,
 			utils.LogAttr("chain_id", rpcEndpoint.ChainID))
 	}
+	catalog, err := LoadSpecCatalog(ctx, "", specPaths, githubToken, gitlabToken)
+	if err != nil {
+		return LoadReport{}, err
+	}
+	return LoadSpecFromCatalog(chainParser, catalog, rpcEndpoint)
+}
 
-	// Expand comma-separated paths (for local files)
-	expandedPaths := expandCommaSeparatedPaths(specPaths)
-
-	if len(expandedPaths) == 0 {
-		return LoadReport{}, utils.FormatError("no valid spec paths after expansion", nil,
+// LoadSpecFromCatalog expands the endpoint's spec from the catalog with the write-method lock applied
+// (speckeeper.ExpandSpecWithWriteLock), checks the chain's error policy (specvalidate.Chain) and
+// reports both. A chain whose policy fails loads without its `errors` section: it runs on the
+// router's own rules, logged as reduced coverage (PRD §5.6).
+func LoadSpecFromCatalog(chainParser chainlib.ChainParser, catalog *SpecCatalog, rpcEndpoint routersession.RPCEndpoint) (LoadReport, error) {
+	// Expand the requested spec with its dependencies, over a copy of the chain and the specs it
+	// imports: the router's endpoints boot at once from one catalog.
+	specs, err := expansionCopy(catalog.Specs, rpcEndpoint.ChainID)
+	if err != nil {
+		return LoadReport{}, utils.FormatError("failed copying spec for expansion", err,
 			utils.LogAttr("chain_id", rpcEndpoint.ChainID))
 	}
-
-	// Aggregate all specs from all sources
-	aggregatedSpecs := make(map[string]spectypes.Spec)
-
-	for i, specPath := range expandedPaths {
-		utils.FormatInfo("Loading specs from source",
-			utils.LogAttr("source_index", i+1),
-			utils.LogAttr("total_sources", len(expandedPaths)),
-			utils.LogAttr("source", specPath))
-
-		specs, err := loadAllSpecsFromSource(ctx, specPath, githubToken, gitlabToken)
-		if err != nil {
-			return LoadReport{}, utils.FormatError("failed loading specs from source", err,
-				utils.LogAttr("source_index", i+1),
-				utils.LogAttr("source", specPath))
-		}
-
-		// Merge into aggregated specs (later sources override earlier)
-		for chainID, spec := range specs {
-			if _, exists := aggregatedSpecs[chainID]; exists {
-				utils.FormatInfo("Overriding spec from later source",
-					utils.LogAttr("chain_id", chainID),
-					utils.LogAttr("source", specPath))
-			}
-			aggregatedSpecs[chainID] = spec
-		}
-	}
-
-	if len(aggregatedSpecs) == 0 {
-		return LoadReport{}, utils.FormatError("no specs loaded from any source", nil,
-			utils.LogAttr("sources", expandedPaths))
-	}
-
-	// Expand the requested spec with its dependencies
-	spec, writeLock, err := speckeeper.ExpandSpecWithWriteLock(aggregatedSpecs, rpcEndpoint.ChainID)
+	spec, writeLock, err := speckeeper.ExpandSpecWithWriteLock(specs, rpcEndpoint.ChainID)
 	if err != nil {
 		return LoadReport{}, utils.FormatError("failed expanding spec", err,
 			utils.LogAttr("chain_id", rpcEndpoint.ChainID),
-			utils.LogAttr("available_specs", len(aggregatedSpecs)))
+			utils.LogAttr("available_specs", len(catalog.Specs)))
 	}
 
 	utils.FormatInfo("Successfully loaded and expanded spec from aggregated sources",
 		utils.LogAttr("chain_id", spec.Index),
-		utils.LogAttr("total_sources", len(specPaths)),
-		utils.LogAttr("total_specs_loaded", len(aggregatedSpecs)))
+		utils.LogAttr("total_sources", len(catalog.Sources)),
+		utils.LogAttr("total_specs_loaded", len(catalog.Specs)))
 
 	// A chain takes its family from its spec's imports, so the families are registered from the
 	// catalog just loaded, before the parser reads its own (SetSpec) and before any reply is
 	// classified (MAG-5246).
-	common.RegisterChainFamilies(aggregatedSpecs)
+	common.RegisterChainFamilies(catalog.Specs)
 	if _, ok := common.GetChainFamily(rpcEndpoint.ChainID); !ok {
 		// No family's own rows apply to its replies. Its REST replies are still read by every node
 		// software's REST rows, as every chain's were before MAG-5253 (chainInterfaceErrorMappings).
@@ -153,7 +148,7 @@ func Load(ctx context.Context, chainParser chainlib.ChainParser, specPaths []str
 
 	// One choice per chain before it serves (PRD §5.6): a section that fails, its own or one it
 	// imports, never reaches the parser, and the chain runs on the router's own rules.
-	policy := specvalidate.Chain(aggregatedSpecs, rpcEndpoint.ChainID)
+	policy := specvalidate.Chain(catalog.Specs, rpcEndpoint.ChainID)
 	if policy.Fallback() {
 		findings := make([]string, 0, len(policy.Findings))
 		for _, finding := range policy.Findings {
@@ -171,36 +166,65 @@ func Load(ctx context.Context, chainParser chainlib.ChainParser, specPaths []str
 	}
 
 	chainParser.SetSpec(*spec)
-	return LoadReport{WriteLock: writeLock, Policy: policy}, nil
+	return LoadReport{WriteLock: writeLock, Policy: policy, SourceFileFailed: catalog.FailedFileChains[rpcEndpoint.ChainID]}, nil
 }
 
-// loadAllSpecsFromSource loads all specs from a single source without expansion.
-// Returns a map of specs keyed by their chain ID.
-func loadAllSpecsFromSource(ctx context.Context, source, githubToken, gitlabToken string) (map[string]spectypes.Spec, error) {
-	// Check if it's a remote repository URL
-	if specfetcher.IsRemoteRepoURL(source) {
-		return loadAllSpecsFromRemoteRepo(ctx, source, githubToken, gitlabToken)
+// expansionCopy is the specs one endpoint expands its chain over: the catalog's, with the api
+// collections of the chain and of every spec it imports, directly or not, copied. Expansion rewrites
+// the collections it walks in place (DoExpandSpec: Expand clears InheritanceApis, CombineWithOthers
+// rewrites Apis, Headers and the rest), and the router's endpoints boot at once from one catalog, so
+// each one expands its own copy and the catalog stays as it loaded. Before the catalog, each endpoint
+// decoded its own specs; this is the same copy, made from memory. The errors section is shared:
+// expansion leaves it as written.
+func expansionCopy(specs map[string]spectypes.Spec, chainID string) (map[string]spectypes.Spec, error) {
+	copied := make(map[string]spectypes.Spec, len(specs))
+	for index, spec := range specs {
+		copied[index] = spec
 	}
-
-	// Local file or directory
-	return speckeeper.GetAllSpecsFromPath(source)
+	seen := map[string]bool{}
+	var walk func(index string) error
+	walk = func(index string) error {
+		if seen[index] {
+			return nil
+		}
+		seen[index] = true
+		spec, ok := specs[index]
+		if !ok {
+			return nil // expansion names the missing spec
+		}
+		collections, err := copyCollections(spec.ApiCollections)
+		if err != nil {
+			return utils.FormatError("failed copying api collections", err, utils.LogAttr("chain_id", index))
+		}
+		spec.ApiCollections = collections
+		spec.Imports = append([]string(nil), spec.Imports...)
+		copied[index] = spec
+		for _, imported := range spec.Imports {
+			if err := walk(imported); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := walk(chainID); err != nil {
+		return nil, err
+	}
+	return copied, nil
 }
 
-// loadAllSpecsFromRemoteRepo fetches all specs from a GitHub or GitLab repository.
-func loadAllSpecsFromRemoteRepo(ctx context.Context, repoURL, githubToken, gitlabToken string) (map[string]spectypes.Spec, error) {
-	// Determine which token to use based on the provider
-	var token string
-	if specfetcher.IsGitHubURL(repoURL) {
-		token = githubToken
-	} else if specfetcher.IsGitLabURL(repoURL) {
-		token = gitlabToken
+// copyCollections deep-copies api collections through their JSON form, the form the spec files
+// decode from: every field of an ApiCollection and of what it holds is a JSON field.
+func copyCollections(collections []*spectypes.ApiCollection) ([]*spectypes.ApiCollection, error) {
+	if collections == nil {
+		return nil, nil
 	}
-
-	specs, err := specfetcher.FetchAllSpecsFromRemote(ctx, repoURL, token)
+	raw, err := json.Marshal(collections)
 	if err != nil {
-		return nil, utils.FormatError("failed fetching specs from remote repository", err,
-			utils.LogAttr("repo_url", repoURL))
+		return nil, err
 	}
-
-	return specs, nil
+	var copied []*spectypes.ApiCollection
+	if err := json.Unmarshal(raw, &copied); err != nil {
+		return nil, err
+	}
+	return copied, nil
 }

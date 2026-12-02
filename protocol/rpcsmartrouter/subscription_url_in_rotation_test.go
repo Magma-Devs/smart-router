@@ -104,7 +104,7 @@ func TestBoot_NewGRPCSubscriptionSkipsAURLTheRouterTookOut(t *testing.T) {
 				return listener.Addr().String()
 			}
 			first, second := upstream(), upstream()
-			server := bootEndpoint(t, "GRPCTEST", "grpc", "../../specs/grpctest.json", []*routersession.RPCStaticProviderEndpoint{
+			server := bootEndpoint(t, "GRPCTEST", "grpc", "../../testdata/specs/grpctest.json", []*routersession.RPCStaticProviderEndpoint{
 				{Name: "primary-1", ChainID: "GRPCTEST", ApiInterface: "grpc", NodeUrls: []common.NodeUrl{{Url: first}}},
 				{Name: "primary-2", ChainID: "GRPCTEST", ApiInterface: "grpc", NodeUrls: []common.NodeUrl{{Url: second}}},
 			}, nil, nil)
