@@ -388,6 +388,7 @@ type noAttempt struct{}
 
 func (noAttempt) GetCrossValidationParams() *common.CrossValidationParams { return nil }
 func (noAttempt) GetSelection() relaycore.Selection                       { return relaycore.Stateful }
+
 func (noAttempt) GetResultsData() ([]common.RelayResult, []common.RelayResult, []relaycore.RelayError) {
 	return nil, nil, nil
 }
