@@ -219,9 +219,7 @@ const (
 	// a chain that subscribes (MissingWebsocket). Nothing ran; no retry can fix it.
 	CheckMissingURL = "missing-url"
 	// CheckNotRun is a check its pass never started, because the provider's
-	// verification deadline had passed, or an add-on or extension check that could
-	// not run because no provider of the chain has given a definition of the method
-	// it calls (MAG-5134, R&D rule 7). It says nothing about the check itself.
+	// verification deadline had passed. It says nothing about the check itself.
 	CheckNotRun = "not-run"
 )
 
@@ -715,23 +713,11 @@ func (a ProviderAdmission) URLHeld(index int) bool {
 	return held
 }
 
-// AwaitsDefinition reports whether a check of this pass could not run for want of a method
-// definition no provider of the chain has given, and cost something: a url it holds out of rotation
-// (URLHeld), or a url's add-on service it refused (MAG-5134). The chain's retry loop verifies such a
-// provider again as soon as the chain gains a definition.
-func (a ProviderAdmission) AwaitsDefinition() bool {
-	if len(a.heldURLs) > 0 {
-		return true
-	}
-	for _, outcome := range a.pass {
-		for _, check := range outcome.checks {
-			if noMethodDefinition(check.err) && EffectiveSeverity(check.verification) != spectypes.ParseValue_Warning {
-				return true
-			}
-		}
-	}
-	return false
-}
+// AwaitsDefinition reports whether the pass held a url of the provider out of rotation (URLHeld)
+// because a check could not run for want of a method definition no provider of the chain has given
+// (MAG-5134). The chain's retry loop verifies such a provider again as soon as the chain gains a
+// definition.
+func (a ProviderAdmission) AwaitsDefinition() bool { return len(a.heldURLs) > 0 }
 
 // HoldsURL is URLHeld, found by value in the list the pass verified, as RefusesURL is.
 func (a ProviderAdmission) HoldsURL(url common.NodeUrl) bool {
@@ -1390,28 +1376,14 @@ func admit(outcomes []nodeUrlOutcome, logRefusals bool) (ProviderAdmission, erro
 			severity := EffectiveSeverity(check.verification)
 			service := refusedServiceFor(check.verification)
 			if noMethodDefinition(check.err) {
-				// Inconclusive: it decided nothing (MAG-5134), and costs what its failure would cost,
-				// no more. A check whose failure costs the url, a basic one or an add-on check the spec
-				// made mandatory, holds the url out of rotation: asked only as a route's last url, and
-				// never cached. One whose failure costs only its add-on costs only that: admission holds
-				// whole urls, not one service of a url, so that add-on's service is refused on this url
-				// as a failed check refuses it, and the url's other traffic stays in rotation. Neither is
-				// a strike, and the chain's retry loop runs the check again as soon as the chain gains a
-				// definition (AwaitsDefinition). A Warning check switches nothing off, failed or not.
-				switch {
-				case severity == spectypes.ParseValue_Warning:
-				case service == "" || severity == spectypes.ParseValue_Fail:
+				// Inconclusive: it decided nothing, so it refuses nothing and is no strike (MAG-5134).
+				// A check whose failure would cost something, a basic check or an add-on check alike,
+				// holds the url out of rotation: it waits there, asked only as a route's last url,
+				// served and never cached, until a pass runs the check, and the chain's retry loop runs
+				// it again as soon as the chain gains a definition (AwaitsDefinition). A Warning check
+				// switches nothing off, failed or not.
+				if severity != spectypes.ParseValue_Warning {
 					held = append(held, check.verification.Name)
-				default:
-					// Refused as not run: it is no failed run of the check (R&D rule 7).
-					admission.fail(outcome.url, service, CheckNotRun)
-					if logRefusals {
-						utils.FormatWarning("refusing one service for this url until its check can run: no provider of the chain has given a definition of the method it calls", check.err,
-							utils.LogAttr("url", outcome.url.String()),
-							utils.LogAttr("service", service),
-							utils.LogAttr("verification", check.verification.Name),
-						)
-					}
 				}
 				continue
 			}
