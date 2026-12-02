@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -41,6 +40,7 @@ import (
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/spf13/viper"
+	"google.golang.org/grpc/codes"
 	grpcmetadata "google.golang.org/grpc/metadata"
 )
 
@@ -192,7 +192,7 @@ func (rpcss *RPCSmartRouterServer) ServeRPCRequests(
 	rpcss.rpcSmartRouterLogs = rpcSmartRouterLogs
 	rpcss.chainParser = chainParser
 	rpcss.sharedState = sharedState
-	rpcss.wsSubscriptionManager = wsSubscriptionManager
+	rpcss.setWSSubscriptionManager(wsSubscriptionManager)
 	rpcss.debugRelays = cmdFlags.DebugRelays
 	rpcss.enableSelectionStats = cmdFlags.EnableSelectionStats
 
@@ -1288,7 +1288,13 @@ func (rpcss *RPCSmartRouterServer) sendCraftedRelays(retries int, initialRelays 
 	// Cancellable, so the RelayProcessor built from it has a Done to give up on. Without one, an
 	// attempt that finishes after this function returns can park forever in SetResponse — the
 	// internal path has no client to disconnect and no deadline of its own to close the context.
-	ctx, cancel := context.WithCancel(utils.WithUniqueIdentifier(context.Background(), utils.GenerateUniqueIdentifier()))
+	// The router's own relays: the ones until the relays monitor's first healthy verdict are
+	// boot's, the later ones probes (MAG-5598).
+	source := common.ErrorSourceProbe
+	if initialRelays {
+		source = common.ErrorSourceBoot
+	}
+	ctx, cancel := context.WithCancel(common.WithErrorSource(utils.WithUniqueIdentifier(context.Background(), utils.GenerateUniqueIdentifier()), source))
 	defer cancel()
 	ok, relay, chainMessage, _ := rpcss.craftRelay(ctx)
 	if !ok {
@@ -1427,10 +1433,18 @@ func (rpcss *RPCSmartRouterServer) ParseRelay(
 		tracing.RecordError(span, err)
 		return nil, err
 	}
-	// A write takes no extension the request's router-extension names (takesNoExtension), and its
-	// reply names the ones it did not take (extensionsNotTaken).
-	if (len(extensions.AdditionalExtensions) > 0 || extensions.ExtensionOverride != nil) && rpcss.takesNoExtension(url, req, connectionType, chainMessage) {
-		chainMessage, err = rpcss.chainParser.ParseMsg(url, []byte(req), connectionType, metadata, extensionslib.ExtensionInfo{LatestBlock: extensions.LatestBlock})
+	// A request that holds a write takes no extension, one its router-extension names or one the
+	// router would add (takesNoExtension), and its reply names every one it would have taken
+	// (extensionsNotTaken).
+	var notTaken []string
+	if takesNoExtension(chainMessage) && (len(extensions.AdditionalExtensions) > 0 || extensions.ExtensionOverride != nil || len(chainMessage.GetExtensions()) > 0) {
+		for _, name := range slices.Concat(common.GetExtensionNames(chainMessage.GetExtensions()), chainMessage.GetUnavailableExtensions()) {
+			if !slices.Contains(notTaken, name) {
+				notTaken = append(notTaken, name)
+			}
+		}
+		// An empty override sets no extension: with no latest block, the archive rule would add one.
+		chainMessage, err = rpcss.chainParser.ParseMsg(url, []byte(req), connectionType, metadata, extensionslib.ExtensionInfo{ExtensionOverride: []string{}})
 		if err != nil {
 			tracing.RecordError(span, err)
 			return nil, err
@@ -1452,30 +1466,15 @@ func (rpcss *RPCSmartRouterServer) ParseRelay(
 
 	relayRequestData := relayprotocol.NewRelayData(ctx, connectionType, url, []byte(req), seenBlock, reqBlock, rpcss.listenEndpoint.ApiInterface, chainMessage.GetRPCMessage().GetHeaders(), chainlib.GetAddon(chainMessage), common.GetExtensionNames(chainMessage.GetExtensions()))
 	protocolMessage = chainlib.NewProtocolMessage(chainMessage, directiveHeaders, relayRequestData, dappID, consumerIp)
+	chainlib.SetExtensionsNotTaken(protocolMessage, notTaken)
 	return protocolMessage, nil
 }
 
-// takesNoExtension reports whether a request takes no extension its router-extension names: a write,
-// or a batch whose every request is a write. Extensions describe the blocks a request reads, and a
-// write reads none, so its route is the one any write of its add-on takes. A batch that holds a read
-// keeps them, for its reads.
-func (rpcss *RPCSmartRouterServer) takesNoExtension(url, req, connectionType string, chainMessage chainlib.ChainMessage) bool {
-	if chainlib.GetStateful(chainMessage) != common.CONSISTENCY_SELECT_ALL_PROVIDERS {
-		return false
-	}
-	if !chainMessage.IsBatch() {
-		return true
-	}
-	var requests []json.RawMessage
-	if json.Unmarshal([]byte(req), &requests) != nil {
-		return false
-	}
-	for _, request := range requests {
-		if isWrite, read := rpcss.requestIsWrite(url, connectionType, request); !read || !isWrite {
-			return false
-		}
-	}
-	return true
+// takesNoExtension reports whether a request takes no extension, named by its router-extension or
+// added by the router: one that holds a write. Extensions describe the blocks a request reads, and a
+// write reads none.
+func takesNoExtension(chainMessage chainlib.ChainMessage) bool {
+	return chainlib.GetStateful(chainMessage) == common.CONSISTENCY_SELECT_ALL_PROVIDERS
 }
 
 // requestIsWrite reports whether one request is a write by the spec, read as the listener reads it,
@@ -1491,24 +1490,12 @@ func (rpcss *RPCSmartRouterServer) requestIsWrite(url, connectionType string, re
 	return chainlib.GetStateful(chainMessage) == common.CONSISTENCY_SELECT_ALL_PROVIDERS, true
 }
 
-// extensionsNotTaken lists the extensions the request's router-extension named that it was served
-// without and that no node's absence explains: the ones a write does not take (takesNoExtension).
-// The reply names them in Router-Extension-Unavailable, as it names an extension no node offers, so
-// a write's reply never reads as if it had taken them.
+// extensionsNotTaken lists the extensions a request that holds a write was served without that it
+// would have taken, named by its router-extension or added by the router, as ParseRelay recorded
+// them. The reply names them in Router-Extension-Unavailable, as it names an extension no node
+// offers, so a write's reply never reads as if it had taken them.
 func (rpcss *RPCSmartRouterServer) extensionsNotTaken(protocolMessage chainlib.ProtocolMessage) []string {
-	if chainlib.GetStateful(protocolMessage) != common.CONSISTENCY_SELECT_ALL_PROVIDERS {
-		return nil
-	}
-	named := rpcss.getExtensionsFromDirectiveHeaders(protocolMessage.GetDirectiveHeaders()).AdditionalExtensions
-	taken := common.GetExtensionNames(protocolMessage.GetExtensions())
-	unavailable := protocolMessage.GetUnavailableExtensions()
-	var notTaken []string
-	for _, name := range named {
-		if !slices.Contains(taken, name) && !slices.Contains(unavailable, name) && !slices.Contains(notTaken, name) {
-			notTaken = append(notTaken, name)
-		}
-	}
-	return notTaken
+	return chainlib.ExtensionsNotTaken(protocolMessage)
 }
 
 // unclearWriteError is what a write whose outcome we do not know ends with. "Failed" would be a
@@ -1574,8 +1561,9 @@ func conversionRefusal(relayProcessor *relaycore.RelayProcessor) error {
 	return nil
 }
 
-// writeOutcomeIsUnknown reports whether a failed request was a write whose outcome we do not know.
-// unclearWriteOutcomeFor is the same verdict with its reason.
+// unclearWriteOutcomeFor reports whether a failed request was a write whose outcome we do not know:
+// nil when the outcome is known, otherwise the unclearWriteError that names why it is not (see
+// unclearWriteReason).
 //
 // The rule is silence: nothing succeeded, and some endpoint we asked did not answer at all — it may
 // be holding the transaction. A hung endpoint records no error, so any rule inspecting only the
@@ -1592,12 +1580,6 @@ func conversionRefusal(relayProcessor *relaycore.RelayProcessor) error {
 //
 // Evaluated here rather than in the results manager because a failed request reaches the client
 // through either of two branches in SendParsedRelay; deciding once keeps that invisible.
-func writeOutcomeIsUnknown(protocolMessage chainlib.ProtocolMessage, relayProcessor *relaycore.RelayProcessor) bool {
-	return unclearWriteOutcomeFor(protocolMessage, relayProcessor) != nil
-}
-
-// unclearWriteOutcomeFor is writeOutcomeIsUnknown with the reason: nil when the outcome is known,
-// otherwise the unclearWriteError that names why it is not (see unclearWriteReason).
 func unclearWriteOutcomeFor(protocolMessage chainlib.ProtocolMessage, relayProcessor *relaycore.RelayProcessor) *unclearWriteError {
 	if chainlib.GetStateful(protocolMessage) != common.CONSISTENCY_SELECT_ALL_PROVIDERS {
 		return nil
@@ -2197,6 +2179,7 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 	var relayProcessor *relaycore.RelayProcessor
 	var cause error
 	defer func() {
+		relayResult, errRet = rpcss.finishGRPCWrite(protocolMessage, relayProcessor, relayResult, errRet)
 		rpcss.noteRelayHealth(ctx, relayProcessor, relayResult, errRet)
 		rpcss.writeRelayEnd(ctx, relayEndInput{
 			protocolMessage: protocolMessage,
@@ -2218,10 +2201,15 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 
 	// Both failure returns below ask the same question, and the answer cannot differ between them.
 	// Memoised so the results snapshot and its two locks are taken once.
-	// nil when the write's outcome is known, otherwise the error naming why it is not.
+	// nil when the write's outcome is known, otherwise the error naming why it is not. REST's and
+	// GraphQL's: a JSON-RPC or Tendermint RPC write states its verdict itself (verdictOfWrite), and a
+	// reply that verdict leaves to the node goes back as it came, never as the unclear reply.
 	var unknownWriteOnce sync.Once
 	var unknownWriteAnswer *unclearWriteError
 	unknownWrite := func() *unclearWriteError {
+		if statesWriteOutcome(protocolMessage) {
+			return nil
+		}
 		unknownWriteOnce.Do(func() {
 			unknownWriteAnswer = unclearWriteOutcomeFor(protocolMessage, relayProcessor)
 		})
@@ -2386,6 +2374,14 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 		}
 		return r, e
 	}()
+	// A gRPC write a copy shows the chain took is answered with that copy (a Cosmos code 19 among
+	// them, which the fan-out read as a refusal), before the headers below describe the reply.
+	grpcWriteAccepted := false
+	if gm := grpcWriteMessage(protocolMessage); gm != nil {
+		if acceptedCopy := grpcAcceptedCopy(gm, relayProcessor, returnedResult); acceptedCopy != nil {
+			returnedResult, err, grpcWriteAccepted = acceptedCopy, nil, true
+		}
+	}
 	if err != nil {
 		if refusal := conversionRefusal(relayProcessor); refusal != nil {
 			err = refusal
@@ -2439,7 +2435,7 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 	// error inside an HTTP 200 while a sibling was still silent and may have broadcast. That request
 	// was reported to the client as the node's error, and counted as a SUCCESS in analytics.
 	//
-	// Safe to hoist: writeOutcomeIsUnknown returns false unless this is a stateful relay with no
+	// Safe to hoist: unclearWriteOutcomeFor returns nil unless this is a stateful relay with no
 	// successes, so a served write and every read are unaffected.
 	//
 	// A JSON-RPC or Tendermint RPC write states its verdict (MAG-5232): an unknown or not-sent write
@@ -2456,7 +2452,7 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 			stampWriteOutcome(reply, verdict.outcome, txHash)
 			return reply, writeOutcomeReplyError(verdict, err)
 		}
-	} else if unclear := unknownWrite(); unclear != nil {
+	} else if unclear := unknownWrite(); unclear != nil && !grpcWriteAccepted {
 		if analytics != nil {
 			analytics.Success = false
 		}
@@ -2623,6 +2619,8 @@ func (rpcss *RPCSmartRouterServer) RecordNodeError(chainID, apiInterface, provid
 	rpcss.relayErrors.RecordNodeError(chainID, apiInterface, providerAddress, relayAnswerMethod(protocolMessage, apiInterface))
 }
 
+type grpcRequestHealthKey struct{}
+
 func (rpcss *RPCSmartRouterServer) ProcessRelaySend(ctx context.Context, protocolMessage chainlib.ProtocolMessage, analytics *metrics.RelayMetrics) (*relaycore.RelayProcessor, error) {
 	ctx, span := tracing.StartInternalSpan(ctx, tracing.SpanProcessRelaySend)
 	defer span.End()
@@ -2634,6 +2632,9 @@ func (rpcss *RPCSmartRouterServer) ProcessRelaySend(ctx context.Context, protoco
 	ctx = withReadFaultHolder(ctx)
 	usedProviders := routersession.NewUsedProviders(protocolMessage)
 	usedProviders.SetChainID(rpcss.listenEndpoint.ChainID)
+	if rpcss.listenEndpoint.ApiInterface == spectypes.APIInterfaceGrpc {
+		ctx = context.WithValue(ctx, grpcRequestHealthKey{}, &routersession.RequestEndpointHealth{})
+	}
 
 	// Record retry count when this span ends. BatchNumber is incremented once per
 	// GetSessions success (one batch may contain N parallel sessions for cross-validation,
@@ -3439,7 +3440,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 	// The helper releases each session under the key it was taken with, not one derived from the
 	// request's extensions: a request that degrades to a regular provider takes its sessions under
 	// the plain key, and a release under the request's key would leave the provider in the dispatch
-	// history that Router-Retries (MAG-3762) and writeOutcomeIsUnknown read.
+	// history that Router-Retries (MAG-3762) and unclearWriteOutcomeFor read.
 	usedProviders := relayProcessor.GetUsedProviders()
 	if len(failedSessions) > 0 {
 		utils.FormatDebug("discarding stale sessions before relay dispatch",
@@ -4074,16 +4075,6 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 	return nil
 }
 
-// filterEndpointsByConsistency is filterEndpointsByConsistencyWithLag without each failed endpoint's lag.
-func (rpcss *RPCSmartRouterServer) filterEndpointsByConsistency(
-	ctx context.Context,
-	sessions routersession.ConsumerSessionsMap,
-	protocolMessage chainlib.ProtocolMessage,
-) (validSessions routersession.ConsumerSessionsMap, failedSessions routersession.ConsumerSessionsMap, filterErr error) {
-	validSessions, failedSessions, _, filterErr = rpcss.filterEndpointsByConsistencyWithLag(ctx, sessions, protocolMessage)
-	return validSessions, failedSessions, filterErr
-}
-
 // consistencyLag is how far behind the chain tip an endpoint that failed the consistency check was,
 // and the lag it was allowed.
 type consistencyLag struct{ lag, threshold int64 }
@@ -4625,6 +4616,9 @@ func (rpcss *RPCSmartRouterServer) runProbeLoop(ctx context.Context, cadence tim
 	if rpcss.sessionManager == nil || rpcss.endpointChainTrackerManager == nil {
 		return
 	}
+	// What the loop meets is the router's own probe, never a client's (MAG-5598). A cycle sends
+	// nothing that reaches a counted error today; the tag keeps it so if one ever does.
+	ctx = common.WithErrorSource(ctx, common.ErrorSourceProbe)
 	if cadence <= 0 {
 		cadence = defaultProbeCadence
 	}
@@ -6855,7 +6849,7 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 			)
 		} else {
 			common.LogCodedError("direct RPC relay error", err, classified,
-				rpcss.listenEndpoint.ChainID, 0, err.Error(),
+				rpcss.listenEndpoint.ChainID, common.ErrorOriginOf(ctx, rpcss.listenEndpoint.ApiInterface), 0, err.Error(),
 				utils.LogAttr("endpoint", singleConsumerSession.Parent.PublicAddress),
 			)
 		}
@@ -6977,6 +6971,13 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 		return relayLatency, httpStatusRelayError(statusCode, result.Reply)
 	}
 
+	// A JSON-RPC null for a block named by its number may be this provider not holding a block the
+	// chain has (MAG-5933): filed before the health arms below read the reply, so the endpoint is
+	// scored as data scope and one more provider is asked.
+	if !routerHealthCheck && nullForNamedBlock(rpcss.listenEndpoint.ApiInterface, chainMessage, result) {
+		markNullBlockNotFound(result)
+	}
+
 	// A node error delivered inside a 2xx body reaches here with err == nil and a 200 status, so it
 	// used to touch the endpoint counter in NEITHER direction: no MarkUnhealthy (the err arm above
 	// never ran) and no ResetHealth (the reset gate returned false). The counter FROZE.
@@ -6997,7 +6998,14 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 	// load-bearing — there IsNodeError comes from the HTTP status alone, so a 200 carrying a fault
 	// would take BOTH arms, counting up and then resetting to zero in the same relay. No registry
 	// row produces that shape today; the chaining is what keeps it impossible when one is added.
-	if result.IsNodeAtFault && targetEndpoint != nil && (lostBroadcast == nil || !lostBroadcast(result.IsNodeError)) {
+	countNodeFault := result.IsNodeAtFault && targetEndpoint != nil && (lostBroadcast == nil || !lostBroadcast(result.IsNodeError))
+	clientGRPC := !routerHealthCheck && directConnection.GetProtocol() == routersession.DirectRPCProtocolGRPC
+	if clientGRPC && countNodeFault && statusCode == int(codes.Internal) {
+		health, _ := ctx.Value(grpcRequestHealthKey{}).(*routersession.RequestEndpointHealth)
+		health.RecordNodeError(endpointName, targetEndpoint)
+		countNodeFault = false
+	}
+	if countNodeFault {
 		// EndpointDisableNodeError unconditionally, rather than through endpointDisableReasonFor:
 		// reaching this arm REQUIRES an answer to have arrived (err == nil): a non-2xx the sender
 		// kept as the node's reply — any 4xx, or a 5xx whose JSON body is the node's own answer
@@ -7041,6 +7049,10 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 				utils.LogAttr("endpoint", endpointName))
 		} else {
 			targetEndpoint.ResetHealth()
+			if clientGRPC {
+				health, _ := ctx.Value(grpcRequestHealthKey{}).(*routersession.RequestEndpointHealth)
+				health.RecordSuccess(endpointName)
+			}
 		}
 	}
 
@@ -7100,6 +7112,9 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 func (rpcss *RPCSmartRouterServer) GetProcessingTimeout(chainMessage chainlib.ChainMessage) (processingTimeout time.Duration, relayTimeout time.Duration) {
 	_, averageBlockTime, _, _ := rpcss.chainParser.ChainBlockStats()
 	relayTimeout = chainlib.GetRelayTimeout(chainMessage, averageBlockTime)
+	if gm, ok := chainMessage.GetRPCMessage().(*rpcInterfaceMessages.GrpcMessage); ok && gm.IsChainListWrite() && strings.TrimPrefix(gm.Path, "/") == suiGRPCExecuteMethod {
+		relayTimeout = 80 * time.Second
+	}
 	processingTimeout = common.GetTimeoutForProcessing(relayTimeout, chainlib.GetTimeoutInfo(chainMessage))
 	return processingTimeout, relayTimeout
 }

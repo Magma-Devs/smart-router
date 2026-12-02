@@ -50,16 +50,24 @@ const (
 	// its id by its kind, a write with the outcome reply and a read with the router's no-answer error.
 	// No reply carries the value: a router source that declares it is a build that answers a batch so,
 	// which a test suite reading this file can tell apart from one that does not.
-	WRITE_REPLY_PER_REQUEST          = "per-request"
+	WRITE_REPLY_PER_REQUEST = "per-request"
+	// WRITE_ANSWER_FORWARDED_ALLOWLIST names the rule that reads a JSON-RPC or Tendermint RPC write
+	// copy's reply under a status other than a 2xx, 401, 402, 403 and 429 (MAG-5232): it is the node's
+	// answer, which goes back as it came, only when the registry flags its verdict
+	// (RouterError.WriteAnswerForwarded), and a copy that may have run makes the outcome unknown
+	// before a reply that says the slot is used is read. No reply carries the value: a router source
+	// that declares it is a build that reads a write's replies so, which a test suite reading this
+	// file can tell apart from one that does not.
+	WRITE_ANSWER_FORWARDED_ALLOWLIST = "allowlist"
 	IDENTIFIED_NODE_ERROR_HEADER     = "router-identified-node-error"
 	HEDGE_TRIGGERED_HEADER           = "router-hedge-triggered"
 	SMART_ROUTER_VERSION_HEADER_NAME = "Router-Version"
 	// EXTENSION_UNAVAILABLE_HEADER_NAME lists, comma-separated, the extensions the caller asked for
-	// with router-extension that no node on this router offers, or that the request does not take (a
-	// write, and a batch of writes, takes none). The request was served WITHOUT them — e.g. from a
-	// non-archive node — so a caller that needs the extension must not trust the answer (MAG-3935).
-	// An extension the router adds on its own, such as archive for an eth_call deep behind the head,
-	// is never listed: the caller did not ask for it.
+	// with router-extension that no node on this router offers, and, on a request that holds a write,
+	// which takes none, every extension it would have taken, named or added by the router. The request
+	// was served WITHOUT them — e.g. from a non-archive node — so a caller that needs the extension
+	// must not trust the answer (MAG-3935). Otherwise an extension the router adds on its own, such as
+	// archive for an eth_call deep behind the head, is never listed: the caller did not ask for it.
 	EXTENSION_UNAVAILABLE_HEADER_NAME = "Router-Extension-Unavailable"
 	// RELAY_TIMEOUT_APPLIED_HEADER_NAME answers a request that carried router-relay-timeout with the
 	// attempt window the router actually used, as a Go duration (MAG-3600). See
@@ -415,6 +423,9 @@ func (ac *AuthConfig) AddAuthPath(url string) string {
 // GrpcConfig holds gRPC-specific configuration for direct gRPC connections.
 // Used by the smart router for direct connections to gRPC endpoints (Cosmos SDK, Solana, etc.)
 type GrpcConfig struct {
+	// MaxReceiveMessageSize overrides the upstream response limit in bytes. Zero keeps 512 MiB.
+	MaxReceiveMessageSize int `yaml:"max-receive-message-size,omitempty" json:"max-receive-message-size,omitempty" mapstructure:"max-receive-message-size"`
+
 	// DescriptorSource specifies how to obtain protobuf descriptors for dynamic message handling.
 	// Options:
 	//   - "reflection" (default): Use gRPC server reflection to auto-discover proto definitions.
@@ -502,6 +513,9 @@ func (gc *GrpcConfig) Validate() error {
 		return nil
 	}
 
+	if gc.MaxReceiveMessageSize < 0 {
+		return fmt.Errorf("grpc-config.max-receive-message-size must not be negative")
+	}
 	// Validate descriptor source
 	source := gc.GetDescriptorSource()
 	switch source {
@@ -686,8 +700,8 @@ type RelayResult struct {
 	IsNodeCapability bool
 	// IsNotFoundAnswer — the reply is an answer whose record this provider says it does not hold,
 	// sent in a 2xx (a GraphQL chain not-found row, MAG-5121: Sui's null transaction looked up by its
-	// digest). While a request is in flight it is a data-scope node error, so one more provider is
-	// asked (MAG-4909 R23, ResultsSummary.NotFoundAnswers). When that one does not hold the record
+	// digest; a JSON-RPC null for a block named by its number, MAG-5933). While a request is in
+	// flight it is a data-scope node error, so one more provider is asked (MAG-4909 R23, ResultsSummary.NotFoundAnswers). When that one does not hold the record
 	// either, it is served as an answer: no node-error header, and never cached, since a provider
 	// that holds the record later must be asked again. A cross-validated read has already asked
 	// several providers, so there it is an answer from the start, and counts toward the quorum as

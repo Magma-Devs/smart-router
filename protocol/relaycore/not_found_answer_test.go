@@ -63,7 +63,7 @@ func TestResultsManager_NotFoundAnswerUnderCrossValidation(t *testing.T) {
 	require.True(t, hasError, "setup: the null is a not-found verdict, so the exemption below is what files it")
 
 	t.Run("one provider at a time: a node error", func(t *testing.T) {
-		resultsManager := newResultsManager(1, "SUI", false)
+		resultsManager := newResultsManager(1, "SUI", common.ErrorSourceClient, false)
 		require.Error(t, resultsManager.SetResponse(suiNullTransactionResponse(), protocolMessage))
 		successes, nodeErrors, _ := resultsManager.GetResultsData()
 		require.Empty(t, successes)
@@ -71,7 +71,7 @@ func TestResultsManager_NotFoundAnswerUnderCrossValidation(t *testing.T) {
 	})
 
 	t.Run("cross-validation: an answer", func(t *testing.T) {
-		resultsManager := newResultsManager(1, "SUI", true)
+		resultsManager := newResultsManager(1, "SUI", common.ErrorSourceClient, true)
 		require.NoError(t, resultsManager.SetResponse(suiNullTransactionResponse(), protocolMessage))
 		successes, nodeErrors, _ := resultsManager.GetResultsData()
 		require.Empty(t, nodeErrors)
@@ -81,7 +81,7 @@ func TestResultsManager_NotFoundAnswerUnderCrossValidation(t *testing.T) {
 	})
 
 	t.Run("cross-validation: any other error stays a node error", func(t *testing.T) {
-		resultsManager := newResultsManager(1, "SUI", true)
+		resultsManager := newResultsManager(1, "SUI", common.ErrorSourceClient, true)
 		fault := graphQLNodeErrorResponse("provider-a", graphQLErrorReply("boom", "INTERNAL_SERVER_ERROR"))
 		require.Error(t, resultsManager.SetResponse(fault, protocolMessage))
 		successes, _, _ := resultsManager.GetResultsData()
