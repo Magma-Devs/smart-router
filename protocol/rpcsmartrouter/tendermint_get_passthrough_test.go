@@ -55,19 +55,19 @@ const (
 	cometBFTNotANumber = `{"jsonrpc":"2.0","id":-1,"error":{"code":-32602,"message":"Invalid params","data":"error converting http params to arguments: invalid character 'a' looking for beginning of value"}}`
 )
 
-// cometBFTNode answers a GET as CometBFT's RPC server does (rpc/jsonrpc/server). /block is the URI
+// cometBFTURINode answers a GET as CometBFT's RPC server does (rpc/jsonrpc/server). /block is the URI
 // handler: a height past the head or one that is not a number fails, with a 500 and the JSON-RPC
 // error. / is the JSON-RPC handler, which answers a request with no body with its HTML list of
 // endpoints, each link built from the request's Host. Any other path is a 404. hits counts the
 // requests it received.
-type cometBFTNode struct {
+type cometBFTURINode struct {
 	url  string
 	hits atomic.Int32
 }
 
-func newCometBFTNode(t *testing.T) *cometBFTNode {
+func newCometBFTURINode(t *testing.T) *cometBFTURINode {
 	t.Helper()
-	node := &cometBFTNode{}
+	node := &cometBFTURINode{}
 	answer := func(w http.ResponseWriter, status int, body string) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
@@ -231,7 +231,7 @@ func TestTendermintGETReachesTheNodeAsAGET_MAG5267(t *testing.T) {
 	} {
 		t.Run(tc.name+" is answered by the router", func(t *testing.T) {
 			relayEnds := captureRelayEnds(t)
-			node := newCometBFTNode(t)
+			node := newCometBFTURINode(t)
 			request := tendermint
 			request.method, request.path, request.body = tc.method, tc.path, tc.body
 			send, endpoints := startFailedReplyRouterWithEndpoints(t, request, node.url)
@@ -258,7 +258,7 @@ func TestTendermintGETReachesTheNodeAsAGET_MAG5267(t *testing.T) {
 	// reaches the client as it came. The node answered about its own surface, so the endpoint is not
 	// charged for it.
 	t.Run("a GET of a method the node does not serve gets the node's 404", func(t *testing.T) {
-		node := newCometBFTNode(t)
+		node := newCometBFTURINode(t)
 		get := tendermint
 		get.method, get.path, get.body = http.MethodGet, "/no_such_method", ""
 		send, endpoints := startFailedReplyRouterWithEndpoints(t, get, node.url)
@@ -276,7 +276,7 @@ func TestTendermintGETReachesTheNodeAsAGET_MAG5267(t *testing.T) {
 	// the node's status and body, as REST passes on a node's 5xx reply.
 	t.Run("a node's JSON-RPC error under a 500 is the node's reply", func(t *testing.T) {
 		relayEnds := captureRelayEnds(t)
-		first, second := newCometBFTNode(t), newCometBFTNode(t)
+		first, second := newCometBFTURINode(t), newCometBFTURINode(t)
 		get := tendermint
 		get.method, get.path, get.body = http.MethodGet, "/block?height=999999", ""
 		read := startFailedReplyRouter(t, get, first.url, second.url)()
@@ -300,7 +300,7 @@ func TestTendermintGETReachesTheNodeAsAGET_MAG5267(t *testing.T) {
 
 	t.Run("invalid params under a 500 are the caller's mistake", func(t *testing.T) {
 		relayEnds := captureRelayEnds(t)
-		first, second := newCometBFTNode(t), newCometBFTNode(t)
+		first, second := newCometBFTURINode(t), newCometBFTURINode(t)
 		get := tendermint
 		get.method, get.path, get.body = http.MethodGet, "/block?height=abc", ""
 		read := startFailedReplyRouter(t, get, first.url, second.url)()

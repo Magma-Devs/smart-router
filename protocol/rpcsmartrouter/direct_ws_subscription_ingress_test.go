@@ -3,7 +3,6 @@ package rpcsmartrouter
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"testing"
 	"time"
 
@@ -12,7 +11,6 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
-	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils/rand"
 	"github.com/stretchr/testify/require"
@@ -28,15 +26,9 @@ func (m *ingressSubscribeMessage) GetParseDirective() *spectypes.ParseDirective 
 	return &spectypes.ParseDirective{ApiName: m.method, FunctionTag: spectypes.FUNCTION_TAG_SUBSCRIBE}
 }
 
-// subscribeOnlyRelaySender parses every frame a client sends as the subscribe it carries. The
-// tests here send nothing else.
-type subscribeOnlyRelaySender struct{}
-
-func (subscribeOnlyRelaySender) SendRelay(context.Context, string, string, string, string, string, *metrics.RelayMetrics, []pairingtypes.Metadata) (*common.RelayResult, error) {
-	return nil, errors.New("not used")
-}
-
-func (subscribeOnlyRelaySender) ParseRelay(_ context.Context, _ string, req string, _ string, _ string, _ string, _ []pairingtypes.Metadata) (chainlib.ProtocolMessage, error) {
+// parseIngressSubscribe parses every frame a client sends as the subscribe it carries. The tests
+// here send nothing else.
+func parseIngressSubscribe(req string) (chainlib.ProtocolMessage, error) {
 	var request struct {
 		Method string        `json:"method"`
 		Params []interface{} `json:"params"`
@@ -50,12 +42,6 @@ func (subscribeOnlyRelaySender) ParseRelay(_ context.Context, _ string, req stri
 	}}, nil
 }
 
-func (subscribeOnlyRelaySender) SendParsedRelay(context.Context, *metrics.RelayMetrics, chainlib.ProtocolMessage) (*common.RelayResult, error) {
-	return nil, errors.New("not used")
-}
-
-func (subscribeOnlyRelaySender) CancelSubscriptionContext(string) {}
-
 // dialIngress serves manager behind the real JSON-RPC listener, as the router does, and returns
 // a client socket connected to it.
 func dialIngress(t *testing.T, manager *DirectWSSubscriptionManager) *websocket.Conn {
@@ -68,7 +54,7 @@ func dialIngress(t *testing.T, manager *DirectWSSubscriptionManager) *websocket.
 	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
 	require.NoError(t, err)
 	endpoint := &routersession.RPCEndpoint{NetworkAddress: "127.0.0.1:0", ChainID: "ETH1", ApiInterface: "jsonrpc", HealthCheckPath: common.DEFAULT_HEALTH_PATH}
-	listener := chainlib.NewJrpcChainListener(ctx, endpoint, subscribeOnlyRelaySender{}, nil, logs, nil, manager)
+	listener := chainlib.NewJrpcChainListener(ctx, endpoint, &routerRelaySender{parse: parseIngressSubscribe}, nil, logs, nil, manager)
 	go listener.Serve(ctx, common.ConsumerCmdFlags{})
 	t.Cleanup(func() {
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -158,6 +144,62 @@ func TestSlowWebSocketClientIsToldToReconnect(t *testing.T) {
 	require.Eventually(t, func() bool { return srv.liveSubscriptions() == 0 }, 5*time.Second, 5*time.Millisecond,
 		"the node must be told about both subscriptions")
 	require.EqualValues(t, 1, counter.dropped.Load())
+}
+
+// TestGivenUpWebSocketSubscriptionClosesTheSocket: a subscription the router lost and could not
+// restore, here because the node stayed down past the pool's reconnect ladder, reaches the client
+// through the real listener: its socket closes with 1013 (try again later) and the reason, and the
+// other subscription it had on that socket ends with it. Once the node is back, the client
+// resubscribes on a new socket and is served (MAG-5022).
+func TestGivenUpWebSocketSubscriptionClosesTheSocket(t *testing.T) {
+	srv := newMockSubscriptionServer()
+	srv.messageInterval = time.Hour // only the push below
+	t.Cleanup(srv.Close)
+	manager := NewDirectWSSubscriptionManager(getTestMetricsManager(), "jsonrpc", "ETH1", "jsonrpc",
+		[]*common.NodeUrl{{Url: srv.URL()}}, nil, nil, nil)
+	t.Cleanup(manager.Close)
+	h := &releaseHarness{t: t, srv: srv, manager: manager}
+	client := dialIngress(t, manager)
+
+	subscribeOverSocket(t, client, 1, "newHeads")
+	subscribeOverSocket(t, client, 2, "logs", map[string]interface{}{})
+	require.Equal(t, 2, h.activeSubscriptionCount())
+
+	// A ladder of one short rung, so the reconnect runs out in milliseconds, not minutes.
+	manager.lock.RLock()
+	pool := manager.upstreamPools[srv.URL()]
+	manager.lock.RUnlock()
+	require.NotNil(t, pool)
+	pool.lock.Lock()
+	pool.backoff = &ExponentialBackoff{InitialInterval: time.Millisecond, MaxInterval: time.Millisecond, Multiplier: 1, MaxRetries: 1}
+	pool.lock.Unlock()
+
+	srv.setRefusing(true)
+	srv.dropConnections()
+
+	for {
+		_ = client.SetReadDeadline(time.Now().Add(20 * time.Second))
+		_, _, err := client.ReadMessage()
+		if err == nil {
+			continue
+		}
+		var closeErr *websocket.CloseError
+		require.ErrorAs(t, err, &closeErr, "the client got %v instead of a close frame: nobody told it", err)
+		require.Equal(t, websocket.CloseTryAgainLater, closeErr.Code, "the close tells the client to reconnect")
+		require.Equal(t, chainlib.ErrSubscriptionUpstreamLost.Error(), closeErr.Text)
+		break
+	}
+	require.Eventually(t, func() bool { return h.activeSubscriptionCount() == 0 }, 10*time.Second, 5*time.Millisecond,
+		"closing the socket must end the client's other subscription on it")
+
+	srv.setRefusing(false)
+	again := dialIngress(t, manager)
+	subscribeOverSocket(t, again, 3, "newHeads") // the node's third subscription
+	srv.writeToRouter(t, func(write func([]byte)) { write(nodePush(t, srv.subscriptionID+"-3", 1)) })
+	_ = again.SetReadDeadline(time.Now().Add(10 * time.Second))
+	_, push, err := again.ReadMessage()
+	require.NoError(t, err, "the client resubscribes on a new socket and is served")
+	require.Contains(t, string(push), `"eth_subscription"`)
 }
 
 // TestWebSocketSubscriptionTheNodeEndsKeepsTheSocket: only the slow-consumer drop closes a

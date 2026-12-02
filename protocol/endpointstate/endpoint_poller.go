@@ -208,7 +208,7 @@ func (ecf *EndpointPoller) FetchLatestBlockNum(ctx context.Context) (blockNum in
 			utils.LogAttr("chainID", ecf.chainID),
 			utils.LogAttr("endpoint", ecf.endpointURL),
 			utils.LogAttr("method", parsing.ApiName),
-			utils.LogAttr("response", parser.CapStringLen(string(responseData))),
+			utils.LogAttr("response", parser.CapForDebugLine(responseData)),
 			utils.LogAttr("error", err),
 		)
 	}
@@ -233,7 +233,7 @@ func (ecf *EndpointPoller) FetchLatestBlockNum(ctx context.Context) (blockNum in
 			utils.LogAttr("chainID", ecf.chainID),
 			utils.LogAttr("endpoint", ecf.endpointURL),
 			utils.LogAttr("method", parsing.ApiName),
-			utils.LogAttr("response", parser.CapStringLen(string(responseData))),
+			utils.LogAttr("response", parser.CapForDebugLine(responseData)),
 		)
 	}
 
@@ -244,7 +244,7 @@ func (ecf *EndpointPoller) FetchLatestBlockNum(ctx context.Context) (blockNum in
 			utils.LogAttr("chainID", ecf.chainID),
 			utils.LogAttr("endpoint", ecf.endpointURL),
 			utils.LogAttr("method", parsing.ApiName),
-			utils.LogAttr("response", parser.CapStringLen(string(responseData))),
+			utils.LogAttr("response", parser.CapForDebugLine(responseData)),
 		)
 	}
 
@@ -362,7 +362,7 @@ func (ecf *EndpointPoller) fetchSingleBlockHash(
 			utils.LogAttr("chainID", ecf.chainID),
 			utils.LogAttr("endpoint", ecf.endpointURL),
 			utils.LogAttr("method", parsing.ApiName),
-			utils.LogAttr("response", parser.CapStringLen(string(responseData))),
+			utils.LogAttr("response", parser.CapForDebugLine(responseData)),
 		)
 	}
 
@@ -382,7 +382,7 @@ func (ecf *EndpointPoller) fetchSingleBlockHash(
 			utils.LogAttr("chainID", ecf.chainID),
 			utils.LogAttr("endpoint", ecf.endpointURL),
 			utils.LogAttr("method", parsing.ApiName),
-			utils.LogAttr("response", parser.CapStringLen(string(responseData))),
+			utils.LogAttr("response", parser.CapForDebugLine(responseData)),
 		)
 	}
 
@@ -471,6 +471,9 @@ func (ecf *EndpointPoller) ObserveLatestBlockPoll(block int64, transportLatency 
 // For REST/POST requests, requestData is the JSON body and apiName is the URL path.
 // For JSON-RPC/POST requests, requestData is the JSON body.
 func (ecf *EndpointPoller) sendRawRequest(ctx context.Context, requestData []byte, connectionType string, apiName string, kind string) (reply []byte, err error) {
+	// A poll's errors are the router's own (MAG-5598); one the probe loop asked for stays a probe.
+	// Reserved: a poll reaches no counted error today, so no series carries source="poll".
+	ctx = common.WithDefaultErrorSource(ctx, common.ErrorSourcePoll)
 	// Both pollers (JSON-RPC and REST) pass here. An upstream's error answer reaches the caller as
 	// an HTTPStatusError whose Error() is canonical, so its own status line and body are logged
 	// here, as fields (MAG-4481).

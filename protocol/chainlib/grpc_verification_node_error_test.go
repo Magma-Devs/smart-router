@@ -15,10 +15,12 @@ import (
 	"google.golang.org/protobuf/types/dynamicpb"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
+	"github.com/magma-Devs/smart-router/protocol/chainlibtest/fixture"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
+	"github.com/magma-Devs/smart-router/utils"
 	specutils "github.com/magma-Devs/smart-router/utils/keeper"
 )
 
@@ -37,7 +39,7 @@ func (methodRefusingBlockService) GetLatestBlock(context.Context, *dynamicpb.Mes
 // the chain fetcher used to decode the JSON as the method's protobuf reply, so the check failed as
 // "proto: bad wiretype": it read as a router that cannot parse the chain's replies (MAG-5002).
 func TestGrpcVerificationReportsTheNodesRefusal(t *testing.T) {
-	UseMockLogLevel()
+	fixture.UseMockLogLevel()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
@@ -50,7 +52,7 @@ func TestGrpcVerificationReportsTheNodesRefusal(t *testing.T) {
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	srv := grpc.NewServer()
-	srv.RegisterService(&mockGRPCServiceDesc, methodRefusingBlockService{})
+	srv.RegisterService(&fixture.BlockServiceDesc, methodRefusingBlockService{})
 	reflection.Register(srv)
 	go func() { _ = srv.Serve(lis) }()
 	t.Cleanup(srv.Stop)
@@ -106,6 +108,10 @@ func TestGrpcNodeErrorReply(t *testing.T) {
 	grpcMessage := &rpcInterfaceMessages.GrpcMessage{Path: "routertest.v1.BlockService/GetLatestBlock"}
 	nodeErrorBody, err := json.Marshal(GrpcNodeErrorResponse{ErrorCode: uint32(codes.Unknown), ErrorMessage: methodRefusedMessage})
 	require.NoError(t, err)
+	const registered = "GrpcNodeErrorKey0123456789abcdef"
+	utils.RegisterSecrets(registered)
+	keyNamingBody, err := json.Marshal(GrpcNodeErrorResponse{ErrorCode: uint32(codes.PermissionDenied), ErrorMessage: "invalid api key " + registered})
+	require.NoError(t, err)
 
 	tests := []struct {
 		name        string
@@ -121,11 +127,22 @@ func TestGrpcNodeErrorReply(t *testing.T) {
 			body:       []byte{0x08, 0x2a},
 		},
 		{
+			// The message is written as a log line writes it, and to the url pass a
+			// gRPC method path is a scheme-less url with a path: the method's name is withheld, as
+			// it is in the log line and in the verification row of `smartrouter health` already.
 			name:        "a node error",
 			rpcMessage:  grpcMessage,
 			statusCode:  int(codes.Unknown),
 			body:        nodeErrorBody,
-			wantErrText: "gRPC status Unknown: " + methodRefusedMessage,
+			wantErrText: "gRPC status Unknown: Method /routertest.v1.BlockService/[redacted] is not allowed",
+		},
+		{
+			// The message is the node's own text, redacted here as a logged one is.
+			name:        "a node error naming a registered value writes it as [redacted]",
+			rpcMessage:  grpcMessage,
+			statusCode:  int(codes.PermissionDenied),
+			body:        keyNamingBody,
+			wantErrText: "gRPC status PermissionDenied: invalid api key [redacted]",
 		},
 		{
 			name:        "a node error whose body does not decode keeps its status",

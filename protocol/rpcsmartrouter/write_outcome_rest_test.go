@@ -13,6 +13,7 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
+	"github.com/magma-Devs/smart-router/protocol/chainlibtest"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/relaycore"
@@ -79,7 +80,7 @@ func TestRESTListener_WriteOutcome(t *testing.T) {
 				data = nil
 			}
 			var requests atomic.Int32
-			parser, _, _, closeServer, endpoint, err := chainlib.CreateChainLibMocks(
+			parser, _, _, closeServer, endpoint, err := chainlibtest.CreateChainLibMocks(
 				ctx, "COSMOSHUB", spectypes.APIInterfaceRest, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					requests.Add(1)
 					assert.Equal(t, tc.method, r.Method)
@@ -97,6 +98,9 @@ func TestRESTListener_WriteOutcome(t *testing.T) {
 				}), nil, "../../", nil)
 			require.NoError(t, err)
 			defer closeServer()
+			if tc.hang {
+				shortenWriteWindow(t, parser, "COSMOSHUB")
+			}
 			chainMessage, err := parser.ParseMsg(path, data, tc.method, nil, extensionslib.ExtensionInfo{})
 			require.NoError(t, err)
 			relayData := relayprotocol.NewRelayData(ctx, tc.method, path, data, 0, spectypes.NOT_APPLICABLE,
@@ -174,9 +178,6 @@ func TestRESTListener_WriteOutcome(t *testing.T) {
 			req, err := http.NewRequestWithContext(ctx, tc.method, "http://"+listener.GetListeningAddress()+path, bytes.NewReader(data))
 			require.NoError(t, err)
 			req.Header.Set("Content-Type", "application/json")
-			if tc.hang {
-				req.Header.Set(common.RELAY_TIMEOUT_HEADER_NAME, "200ms")
-			}
 			response, err := http.DefaultClient.Do(req)
 			require.NoError(t, err)
 			defer response.Body.Close()

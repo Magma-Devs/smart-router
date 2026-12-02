@@ -16,6 +16,7 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
+	"github.com/magma-Devs/smart-router/protocol/chainlibtest"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/endpointtip"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
@@ -60,7 +61,7 @@ func failedReplyInterfaces() []failedReplyInterface {
 	mockParser := func(chainID, apiInterface string) func(t *testing.T) chainlib.ChainParser {
 		return func(t *testing.T) chainlib.ChainParser {
 			t.Helper()
-			parser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(context.Background(), chainID, apiInterface,
+			parser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(context.Background(), chainID, apiInterface,
 				http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }), nil, "../../", nil)
 			require.NoError(t, err)
 			if closeServer != nil {
@@ -431,7 +432,7 @@ func TestFailedRelayReply_ARequestRefusedBeforeDispatchKeepsTheRequestHeaders_MA
 		upstreams int
 	}{
 		{"pin", map[string]string{common.SELECT_PROVIDER_HEADER_NAME: "upstream-9"}, 1},
-		{"strict pin", map[string]string{common.SELECT_PROVIDER_HEADER_NAME: "upstream-9", common.SELECT_PROVIDER_STRICT_HEADER_NAME: "true"}, 1},
+		{"pin with allow-retry", map[string]string{common.SELECT_PROVIDER_HEADER_NAME: "upstream-9", common.SELECT_PROVIDER_ALLOW_RETRY_HEADER_NAME: "true"}, 1},
 		{"no provider", nil, 0},
 	}
 	for _, iface := range failedReplyInterfaces() {
@@ -469,7 +470,7 @@ func TestFailedRelayReply_AStrictPinTheConsistencyGateTurnsAwayKeepsTheRequestHe
 	iface := failedReplyInterfaces()[0]
 	require.Equal(t, "jsonrpc", iface.name)
 	iface.staleUpstreams = true
-	iface.headers = map[string]string{common.SELECT_PROVIDER_HEADER_NAME: "upstream-1", common.SELECT_PROVIDER_STRICT_HEADER_NAME: "true"}
+	iface.headers = map[string]string{common.SELECT_PROVIDER_HEADER_NAME: "upstream-1"}
 	for _, tc := range []struct {
 		name   string
 		body   string
@@ -483,8 +484,15 @@ func TestFailedRelayReply_AStrictPinTheConsistencyGateTurnsAwayKeepsTheRequestHe
 			iface.body = tc.body
 			var arrivals atomic.Int32
 			read := startFailedReplyRouter(t, iface, hangingUpstream(t, &arrivals))()
-			require.Equal(t, http.StatusInternalServerError, read.status, read.body)
-			require.Contains(t, read.body, "too far behind the chain tip", "setup: the consistency gate must be what refused the pin")
+			if tc.write {
+				// A write sent nowhere gets the router's not-sent reply, HTTP 200 (MAG-5232).
+				require.Equal(t, http.StatusOK, read.status, read.body)
+				require.Contains(t, read.body, `"router_error":"PROVIDER_UNAVAILABLE"`, "setup: the refused pin must be what ended the write")
+				require.Equal(t, writeOutcomeNotSent, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
+			} else {
+				require.Equal(t, http.StatusInternalServerError, read.status, read.body)
+				require.Contains(t, read.body, "too far behind the chain tip", "setup: the consistency gate must be what refused the pin")
+			}
 			require.Zero(t, arrivals.Load(), "setup: the pinned upstream must not be asked")
 
 			require.NotEmpty(t, read.guid, "the reply carries no Router-Guid")
@@ -511,7 +519,7 @@ func TestSendParsedRelay_ACrossValidatedRequestThatEndsBeforeDispatchHasNoVerdic
 	ctx := context.Background()
 	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
 	require.NoError(t, err)
-	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, "ETH1", spectypes.APIInterfaceJsonRPC,
+	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(ctx, "ETH1", spectypes.APIInterfaceJsonRPC,
 		http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }), nil, "../../", nil)
 	if closeServer != nil {
 		t.Cleanup(closeServer)

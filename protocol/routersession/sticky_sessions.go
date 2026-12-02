@@ -103,6 +103,16 @@ func (s *StickySessionStore) Delete(id string) {
 	delete(s.sessions, id)
 }
 
+// DeleteProvider drops id's affinity only while it names provider, so an affinity another
+// request has moved meanwhile stays.
+func (s *StickySessionStore) DeleteProvider(id, provider string) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	if session, exists := s.sessions[id]; exists && session.Provider == provider {
+		delete(s.sessions, id)
+	}
+}
+
 func (s *StickySessionStore) DeleteOldSessions(epoch uint64) {
 	s.lock.Lock()
 	defer s.lock.Unlock()

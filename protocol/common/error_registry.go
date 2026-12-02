@@ -172,6 +172,24 @@ type RouterError struct {
 	// reset or EOF leaves the upstream possibly holding the request. Matters for writes, where a
 	// transaction we cannot prove undelivered may already be broadcast.
 	MayHaveReachedNode bool
+
+	// WriteAnswerForwarded reports that a write copy's JSON-RPC reply under a status other than a
+	// 2xx, 401, 402, 403 and 429 with this verdict is the node's answer, which goes back as it came
+	// when no copy may have run (rpcsmartrouter's forwardsWriteAnswer, MAG-5232): the caller's
+	// mistake, the node's word on a method, or the chain's own verdict. A verdict without it leaves
+	// that copy one that may have run, a verdict added later included until it is flagged: a throttle, a
+	// verdict that may have reached the node, EIP-1474's generic -32001 and -32002, what the registry
+	// cannot read, and the transaction already known.
+	WriteAnswerForwarded bool
+
+	// Class and Reason are a chain's own verdict's rulebook class and, on C3, its reason (PRD §2.3,
+	// §4.1, §7 Step 1): set where the verdict is registered, on a verdict that one family's table
+	// names and no other router code does, and the class this verdict's flags give (C2 not
+	// retryable, C3 data scope, C5 the node at fault). A spec row naming the verdict gives exactly
+	// these. Empty on a verdict the router itself relies on, which a row names without a class.
+	// TestFamilyOnlyVerdictsDeclareTheirClass holds both to the router's code.
+	Class  string
+	Reason string
 }
 
 func (le *RouterError) String() string {
@@ -217,6 +235,8 @@ type ChainFamily int
 // ChainFamilyUnknown is a sentinel returned for chains with no chain family (GetChainFamily).
 // Tier-2 lookups against this value intentionally miss so classification falls through
 // to transport-scoped Tier-1 matchers instead of inheriting another family's semantics.
+// The REST chain rows are the exception: a chain with no family reads every node software's
+// (chainInterfaceErrorMappings), as every chain did before MAG-5253.
 // Defined explicitly as -1 to avoid colliding with the iota-numbered real families below.
 const ChainFamilyUnknown ChainFamily = -1
 
@@ -371,8 +391,8 @@ var rootChainFamilies = map[string]ChainFamily{
 	"IBC": ChainFamilyCosmosSDK, "TENDERMINT": ChainFamilyCosmosSDK, "ETHERMINT": ChainFamilyCosmosSDK,
 	"COSMOSWASM": ChainFamilyCosmosSDK, "COSMOSSDK45DEP": ChainFamilyCosmosSDK,
 
-	// Starknet — starknet.json declares its testnet without importing the mainnet
-	"STRK": ChainFamilyStarknet, "STRKS": ChainFamilyStarknet,
+	// Starknet — STRKS imports STRK, so it is Starknet through its import
+	"STRK": ChainFamilyStarknet,
 
 	// Aptos
 	"APT1": ChainFamilyAptos,
@@ -499,12 +519,79 @@ func GetChainFamily(chainID string) (ChainFamily, bool) {
 // or ChainFamilyUnknown if the chain is not registered. Defaulting to a concrete
 // family (e.g. EVM) would silently inherit that family's Tier-2 matchers for
 // unregistered chains — the sentinel ensures Tier-2 lookups miss and classification
-// falls back to transport-scoped Tier-1 matchers instead.
+// falls back to transport-scoped Tier-1 matchers instead. On REST the sentinel reads every
+// node software's REST chain rows first (chainInterfaceErrorMappings).
 func GetChainFamilyOrDefault(chainID string) ChainFamily {
 	if family, ok := GetChainFamily(chainID); ok {
 		return family
 	}
 	return ChainFamilyUnknown
+}
+
+// ChainScope is what the classifier knows about the chain a reply came from (ClassifyErrorIn): its
+// family, and whether it serves EVM JSON-RPC.
+type ChainScope struct {
+	// Family picks the chain rows read first, and the generic rows scoped to families (onlyOn).
+	Family ChainFamily
+	// ServesEVMJSONRPC picks the generic rows in the EVM node software's words (onlyWhereEVMJSONRPC).
+	// It holds on a chain of the EVM or Quai family, and on any chain whose spec enables
+	// eth_sendRawTransaction (RegisterEVMJSONRPCChain): such a chain's node writes those words,
+	// whatever its family. Sei's node, on a chain of the Cosmos SDK family, answers a duplicate with
+	// geth's -32000 "already known".
+	ServesEVMJSONRPC bool
+}
+
+// FamilyScope is the scope of a chain known by its family alone: it serves EVM JSON-RPC when the
+// family is EVM or Quai.
+func FamilyScope(family ChainFamily) ChainScope {
+	return ChainScope{Family: family, ServesEVMJSONRPC: family == ChainFamilyEVM || family == ChainFamilyQuai}
+}
+
+// ChainScopeOf is chainID's scope: its family, and whether it serves EVM JSON-RPC by its family or by
+// its spec. A chain whose spec has not loaded is scoped by its family alone.
+func ChainScopeOf(chainID string) ChainScope {
+	scope := FamilyScope(GetChainFamilyOrDefault(chainID))
+	if registered := evmJSONRPCChains.Load(); registered != nil && (*registered)[chainID] {
+		scope.ServesEVMJSONRPC = true
+	}
+	return scope
+}
+
+// evmJSONRPCWriteMethod is the method whose place in a chain's spec says the chain serves EVM
+// JSON-RPC.
+const evmJSONRPCWriteMethod = "eth_sendRawTransaction"
+
+// evmJSONRPCChains says, for each chain whose spec the router has loaded, whether that spec enables
+// eth_sendRawTransaction. Readers load it without a lock on the classification path, as they do
+// chainFamilies, so a published map is never written.
+var (
+	evmJSONRPCChains        atomic.Pointer[map[string]bool]
+	evmJSONRPCChainsWriteMu sync.Mutex
+)
+
+// RegisterEVMJSONRPCChain records whether spec, expanded with its imports as the chain parser reads
+// it, enables eth_sendRawTransaction in an enabled JSON-RPC collection. The router registers each
+// spec it loads, so a chain that adds EVM JSON-RPC in lava-specs reads the EVM node software's rows
+// from then on, with no list to update.
+func RegisterEVMJSONRPCChain(spec spectypes.Spec) {
+	serves := false
+	for _, collection := range spec.ApiCollections {
+		if !collection.Enabled || collection.CollectionData.ApiInterface != spectypes.APIInterfaceJsonRPC {
+			continue
+		}
+		for _, api := range collection.Apis {
+			serves = serves || (api.Enabled && api.Name == evmJSONRPCWriteMethod)
+		}
+	}
+
+	evmJSONRPCChainsWriteMu.Lock()
+	defer evmJSONRPCChainsWriteMu.Unlock()
+	chains := map[string]bool{}
+	if registered := evmJSONRPCChains.Load(); registered != nil {
+		chains = maps.Clone(*registered)
+	}
+	chains[spec.Index] = serves
+	evmJSONRPCChains.Store(&chains)
 }
 
 // ---------------------------------------------------------------------------
@@ -561,6 +648,19 @@ func (m codeEqualsMatcher) Matches(errorCode int, _ string) bool {
 
 func CodeEquals(code int) ErrorMatcher {
 	return codeEqualsMatcher{code: code}
+}
+
+// CodeInRange matches an error code from low to high, both included (e.g., any HTTP 5xx).
+type codeInRangeMatcher struct {
+	low, high int
+}
+
+func (m codeInRangeMatcher) Matches(errorCode int, _ string) bool {
+	return errorCode >= m.low && errorCode <= m.high
+}
+
+func CodeInRange(low, high int) ErrorMatcher {
+	return codeInRangeMatcher{low: low, high: high}
 }
 
 // MessageContains matches a case-insensitive substring in the error message.
@@ -620,34 +720,66 @@ func CodeAndMessage(code int, substring string) ErrorMatcher {
 	return codeAndMessageMatcher{code: code, substring: strings.ToLower(substring)}
 }
 
-// HTTPStatusContains matches an HTTP status code in the error message with non-digit
-// boundary checks. This prevents false positives like "500" matching inside "25001500".
-// Prefer structured status codes (CodeEquals) when the HTTP status is available as an int.
+// HTTPStatusContains matches an HTTP status in an error message where the router wrote it, and
+// nowhere else. A number inside the node's own text is not a status: a Cosmos log's "500uatom" or
+// "channel-429", a sequence number or a height read as one blamed the endpoint or held every
+// provider off (MAG-5324). Prefer structured status codes (CodeEquals) when the HTTP status is
+// available as an int.
+//
+// The status must follow one of httpStatusLeads at the start of the message, and end at a character
+// that is neither a letter nor a digit. A status anywhere else is not read, not even one in
+// parentheses: a node's text can say "(HTTP 503)" as well, and read there it blamed the endpoint as
+// "500uatom" did. The router writes one only in a refused WebSocket upgrade's text ("websocket: bad
+// handshake (HTTP status 503)") and in the reasons it releases a session with ("upstream returned a
+// node error (HTTP 503)"). The reasons reach only UsedProviders.RemoveUsed, which decides the same
+// either way, and the upgrade's text only relay_end's record of a subscription attempt, which keeps
+// a 429 by its "Too Many Requests" and records a refused 5xx as UNKNOWN_ERROR.
 type httpStatusMatcher struct {
 	status string
 }
 
-func (m httpStatusMatcher) Matches(_ int, errorMessage string) bool {
-	target := m.status
-	msg := errorMessage
-	for {
-		idx := strings.Index(msg, target)
-		if idx < 0 {
-			return false
+// httpStatusLeads are what the router writes right before a status at the start of a message,
+// lowercase:
+//   - "http " and "http status ": the prefix the JSON-RPC sender and ExtractNodeErrorDetails put on
+//     the message of a non-2xx reply ("HTTP 503: …"), and routersession.HTTPStatusError's own text
+//     ("HTTP 503 Service Unavailable");
+//   - GRPCGatewayStatusText: grpc-go's status for a gateway's plain HTTP reply;
+//   - StatusCodeError429's and StatusCodeError504's text, which RateLimited puts in front of the
+//     error it types;
+//   - nothing: the status line Go's HTTP client reads, as rpcclient.HTTPError prints it ("503
+//     Service Unavailable: <body>").
+var httpStatusLeads = []string{"http status ", "http ", GRPCGatewayStatusText + ": ", "disallowed status code error (", ""}
+
+// grpcNodeErrorRecordLead opens the JSON the direct gRPC sender keeps as the reply to a node's status
+// (routersession.GRPCNodeErrorResponse), lowercase. The results manager classifies that JSON as the
+// reply's text, since a gRPC node error carries no message of its own. The status message follows
+// it, so the leads above apply after it as they do at the start of the message the sender
+// classifies: a gateway's HTTP 500 is read as a 500 in the record too, not only by the sender.
+const grpcNodeErrorRecordLead = `{"error_message":"`
+
+func (m httpStatusMatcher) Matches(errorCode int, errorMessage string) bool {
+	return m.matchesLowered(errorCode, strings.ToLower(errorMessage))
+}
+
+func (m httpStatusMatcher) matchesLowered(_ int, loweredMessage string) bool {
+	start := strings.TrimPrefix(loweredMessage, grpcNodeErrorRecordLead)
+	for _, lead := range httpStatusLeads {
+		if rest, ok := strings.CutPrefix(start, lead); ok && m.startsWithStatus(rest) {
+			return true
 		}
-		// Check that the character before the match (if any) is not a digit
-		if idx > 0 && msg[idx-1] >= '0' && msg[idx-1] <= '9' {
-			msg = msg[idx+len(target):]
-			continue
-		}
-		// Check that the character after the match (if any) is not a digit
-		end := idx + len(target)
-		if end < len(msg) && msg[end] >= '0' && msg[end] <= '9' {
-			msg = msg[end:]
-			continue
-		}
-		return true
 	}
+	return false
+}
+
+// startsWithStatus reports whether text opens with the status as a whole word: "503", "503:" or
+// "503 Service Unavailable", never "5030" or "500uatom".
+func (m httpStatusMatcher) startsWithStatus(text string) bool {
+	rest, ok := strings.CutPrefix(text, m.status)
+	if !ok || rest == "" {
+		return ok
+	}
+	c := rest[0]
+	return !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z')
 }
 
 func HTTPStatusContains(status int) ErrorMatcher {
@@ -788,6 +920,14 @@ func registerError(le *RouterError) *RouterError {
 	errorRegistry[le.Code] = le
 	errorRegistryName[le.Name] = le
 	return le
+}
+
+// RouterErrorByName is the registry's error of that name ("NODE_RATE_LIMITED"), which a spec row's
+// `error` names (PRD §2.2; MAG-5597). ok is false for a name the registry does not have. Lock-free:
+// the registry is read-only after package init (see the INVARIANT above).
+func RouterErrorByName(name string) (*RouterError, bool) {
+	routerError, ok := errorRegistryName[name]
+	return routerError, ok
 }
 
 // RouterWrappedError wraps a RouterError with context, supporting errors.Is matching.

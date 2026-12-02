@@ -9,10 +9,12 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
+	"github.com/magma-Devs/smart-router/utils"
 	"google.golang.org/grpc/status"
 )
 
@@ -20,12 +22,30 @@ import (
 // Tier 2: Chain-specific error mappings (checked first, overrides generic)
 // ---------------------------------------------------------------------------
 
+// tronServletErrorClass matches java-tron's servlet error for one of the exception classes given:
+// "class <name> : " at the start of the message, where services/http/Util.java printErrorMsg writes
+// it, with or without the direct-RPC sender's "HTTP <status>: " prefix (MAG-5449).
+func tronServletErrorClass(classes ...string) ErrorMatcher {
+	quoted := make([]string, len(classes))
+	for i, class := range classes {
+		quoted[i] = regexp.QuoteMeta(class)
+	}
+	return MessageRegex(`^(?:HTTP \d+: )?class (?:` + strings.Join(quoted, "|") + `) : `)
+}
+
+// tronRateLimiterMessage is the message java-tron's RateLimiterServlet answers a request it has no
+// capacity for, inside {"Error": ...} with HTTP 200: Util.printErrorMsg of an IllegalAccessException
+// (MAG-5449).
+const tronRateLimiterMessage = "class java.lang.IllegalAccessException : lack of computing resources"
+
 // INVARIANT: chainErrorMappings is populated exclusively at package-init time
 // via this literal declaration. It is never mutated at runtime, which is what
 // lets ClassifyError read it lock-free on the hot classification path. If you
 // need to support dynamic registration, add explicit synchronisation — do NOT
 // silently mutate this map from elsewhere.
 var chainErrorMappings = map[ChainFamily][]errorMapping{
+	// Aptos's own errors under a 5xx no status row names (server_error_reply.go).
+	ChainFamilyAptos: aptosServerErrorRows,
 	ChainFamilySolana: {
 		// Source: Solana RPC custom error codes (agave rpc-client-api/src/custom_error.rs)
 		{CodeEquals(-32001), RouterErrorChainStatePruned},                                        // "Block cleaned up, does not exist on node"
@@ -56,6 +76,43 @@ var chainErrorMappings = map[ChainFamily][]errorMapping{
 		{CodeEquals(-26), RouterErrorChainBitcoinVerifyRejected},         // RPC_VERIFY_REJECTED
 		{CodeEquals(-27), RouterErrorChainBitcoinAlreadyInChain},         // RPC_VERIFY_ALREADY_IN_CHAIN
 		{CodeEquals(-6), RouterErrorChainBitcoinWalletInsufficientFunds}, // RPC_WALLET_INSUFFICIENT_FUNDS
+		// The request's own bytes and types (MAG-5674). bitcoind answers a JSON-RPC 1.0 request's error
+		// with HTTP 500, and without these rows the 500 decided them: NODE_INTERNAL_ERROR, a strike on
+		// every endpoint asked. Matched by code, so a fork's wording lands on the same row, and above
+		// the double-spend text rows below, so a message that names a double spend does too.
+		{CodeEquals(-22), RouterErrorChainBitcoinDeserializationError}, // RPC_DESERIALIZATION_ERROR: "TX decode failed"
+		{CodeEquals(-3), RouterErrorChainBitcoinTypeError},             // RPC_TYPE_ERROR: "JSON value of type string is not of expected type number"
+		// RPC_INVALID_PARAMETER (-8) and RPC_INVALID_ADDRESS_OR_KEY (-5) each carry several meanings
+		// (MAG-4448; bitcoind src/rpc/blockchain.cpp, rawtransaction.cpp, mempool.cpp). None of these
+		// rows makes either the caller's: another provider is asked and the endpoint is not blamed,
+		// whatever the HTTP status (bitcoind answers a JSON-RPC 1.0 request's error with 500). A row
+		// that makes one of their messages the caller's needs a production example (rulebook Q229).
+		//
+		// A height this node does not have: the "behind" row (rulebook Reference Q146). A node that
+		// is behind says it, and so does every node for a height past the chain's tip. getblockhash
+		// gives the same message to a negative height, which every node refuses, so the ticket's
+		// getblockhash -1 reaches each provider up to the error limit; no endpoint is blamed for it.
+		{CodeAndMessage(-8, "block height out of range"), RouterErrorChainBlockNotFound}, // getblockhash
+		{CodeAndMessage(-8, "after current tip"), RouterErrorChainBlockNotFound},         // the hash_or_height RPCs
+		// Zebra (Zcash) answers getblock and getblockhash for a block it does not have with -8. The
+		// generic "block not found" row labelled it so before the catch-all below existed.
+		{CodeAndMessage(-8, "block not found"), RouterErrorChainBlockNotFound},
+		{CodeEquals(-8), RouterErrorChainBitcoinInvalidParameter},
+		// A transaction this node cannot look up because it keeps no transaction index, or has not
+		// finished building it: a node started with -txindex may answer.
+		{CodeAndMessage(-5, "use -txindex"), RouterErrorNodeDataNotHeld},
+		{CodeAndMessage(-5, "still in the process of being indexed"), RouterErrorNodeDataNotHeld},
+		{CodeAndMessage(-5, "block not found"), RouterErrorChainBlockNotFound},
+		{CodeAndMessage(-5, "block hash not found"), RouterErrorChainBlockNotFound}, // getrawtransaction with a block hash
+		{CodeAndMessage(-5, "no such"), RouterErrorChainTxNotFound},                 // getrawtransaction
+		{CodeAndMessage(-5, "transaction not in mempool"), RouterErrorChainTxNotFound},
+		// Zebra (Zcash) getrawtransaction: "Transaction not found in mempool or best chain". The
+		// generic "transaction not found" row labelled it so before the catch-all below existed.
+		{CodeAndMessage(-5, "transaction not found"), RouterErrorChainTxNotFound},
+		// The one -5 the generic table already read as the caller's ("invalid address", e.g.
+		// verifymessage), kept as it was so this row changes nothing for it.
+		{CodeAndMessage(-5, "invalid address"), RouterErrorUserInvalidAddress},
+		{CodeEquals(-5), RouterErrorChainBitcoinInvalidAddressOrKey},
 		// Message-based: UTXO already spent / double-spend detection.
 		// Bitcoin Core returns these through sendrawtransaction rejections.
 		{MessageContains("already spent"), RouterErrorChainDoubleSpend},
@@ -97,12 +154,73 @@ var chainErrorMappings = map[ChainFamily][]errorMapping{
 		{CodeEquals(61), RouterErrorChainStarknetTxVersionUnsupported},
 		{CodeEquals(63), RouterErrorChainStarknetUnexpectedError},
 	},
+	// Source: java-tron services/http/Util.java and RateLimiterServlet (MAG-5449). A servlet
+	// exception is a 2xx {"Error": "<class> : <message>"}; checkTronServletError flags it. The
+	// first row names the one message that is capacity, not a fault: RateLimiterServlet's own
+	// IllegalAccessException. It matches that whole message, as the broadcast refusal rows match
+	// theirs, so another exception whose message holds the same words is not read as a rate limit.
+	//
+	// The rows after it read the exception class, which printErrorMsg writes first, and never the
+	// message after it: java-tron copies the request into many of its messages. A class that says
+	// the request is wrong is answered the same by every node, so it ends at the first one and
+	// blames none. A contract that fails validation is the chain's answer about the transaction.
+	// Any other servlet error is NODE_UNRECOGNIZED_ERROR: another provider is asked and none is
+	// blamed or scored, since the router cannot tell whether the request or the node is wrong.
+	// These rows stay family-wide for now. Only the REST reader (checkTronServletError) writes a
+	// servlet error today, but java-tron answers TRX's JSON-RPC interface too, and whether it can do
+	// so in the servlet shape is not probed; keyed to REST (chainInterfaceErrorMappings), they would
+	// stop reading such a reply there. java-tron is the software behind both interfaces, so
+	// TestFamilyWideRowsLeaveAnotherNodeSoftwaresRESTReplies has no Tron replies to guard.
+	ChainFamilyTron: {
+		{MessageRegex(`^(?:HTTP \d+: )?` + regexp.QuoteMeta(tronRateLimiterMessage) + `$`), RouterErrorNodeRateLimited},
+		// The request's body does not parse: JsonFormat.merge (services/http/JsonFormat.java), and
+		// JSON.parseObject, java-tron's own JSON since #6701 (org.tron.json) and fastjson before it.
+		{tronServletErrorClass("org.tron.core.services.http.JsonFormat$ParseException", "org.tron.json.JSONException", "com.alibaba.fastjson.JSONException"), RouterErrorUserParseError},
+		// A parameter is not what it must be: a transaction's bytes that are not a protobuf
+		// message, a number that does not parse (Long.parseLong in the GET servlets), hex that does
+		// not decode (ByteArray.fromHexString), a field Util requires and the request lacks, and an
+		// argument Util refuses (rejectIfEventsPresent).
+		{tronServletErrorClass("com.google.protobuf.InvalidProtocolBufferException", "java.lang.NumberFormatException", "org.bouncycastle.util.encoders.DecoderException", "java.security.InvalidParameterException", "java.lang.IllegalArgumentException"), RouterErrorUserInvalidParams},
+		// The transaction a servlet builds fails its contract's validation (Wallet.createTransactionCapsule,
+		// CreateCommonTransactionServlet).
+		{tronServletErrorClass("org.tron.core.exception.ContractValidateException"), RouterErrorChainTxRejected},
+		// GetBlockServlet writes its IllegalArgumentException's message alone, with no class
+		// (fillResponse): Wallet.getBlock's two fixed sentences, matched whole. "num must be
+		// non-positive number." is a negative block number, the request's mistake. "id must be legal
+		// block hash." is an id that is not a block hash, or a well-formed hash whose block number
+		// (its first 8 bytes, BlockId) is above this node's head: a node behind the others, asked for
+		// a new block. The router cannot tell which, so another provider is asked and none is blamed.
+		{MessageRegex(`^(?:HTTP \d+: )?num must be non-positive number\.$`), RouterErrorUserInvalidParams},
+		{MessageRegex(`^(?:HTTP \d+: )?id must be legal block hash\.$`), RouterErrorNodeUnrecognizedError},
+		{MessageRegex(`^(?:HTTP \d+: )?class [\w.$]+ : `), RouterErrorNodeUnrecognizedError},
+	},
 	ChainFamilyNEAR: {
-		// Source: NEAR RPC docs — matched by error.cause.name in message
+		// Source: NEAR RPC docs. nearcore names the error in error.cause.name and writes only
+		// "Server error" in error.message; rpcInterfaceMessages.CheckNEARResponseError adds the name
+		// to the text these rows read: "Server error: UNKNOWN_BLOCK" (MAG-4253). It adds only the
+		// names these rows read, listed there, so a new row's name goes there too.
 		{MessageContains("UNKNOWN_BLOCK"), RouterErrorChainNEARUnknownBlock},
 		{MessageContains("UNKNOWN_CHUNK"), RouterErrorChainNEARUnknownChunk},
 		{MessageContains("INVALID_SHARD_ID"), RouterErrorChainNEARInvalidShardID},
 		{MessageContains("NOT_SYNCED_YET"), RouterErrorChainNEARNotSyncedYet},
+	},
+	// Source: Stellar RPC's sendTransaction result.status (stellar-rpc methods/send_transaction.go,
+	// stellar-core TransactionQueue::canAdd), read by rpcInterfaceMessages.CheckStellarResponseError
+	// (MAG-5448), which writes StellarSendTransactionVerdict. Each row matches that whole message,
+	// so a Stellar node's own error text ("internal error", "duplicate key") never reaches them.
+	ChainFamilyStellar: {
+		// DUPLICATE is a success and never reaches these rows: the transaction is in the network.
+		//
+		// TRY_AGAIN_LATER: stellar-core's queue declined this transaction now (its account already
+		// has one pending, a full queue's fee floor, or a hash applied within the last ten ledgers).
+		// That is the network's state, shared by every node, not this node's health or a limit on
+		// the router's requests: not at fault, not held off, and not retried, since a broadcast
+		// already asks every node.
+		{stellarVerdictIs("TRY_AGAIN_LATER"), RouterErrorChainMempoolFull},
+		// ERROR, errorResultXdr decoding as txBAD_SEQ: the one result code MAG-5448 names explicitly.
+		{stellarVerdictIs("ERROR txBAD_SEQ"), RouterErrorChainInvalidSequence},
+		// ERROR, any other or undecodable result code: a generic chain-rules rejection.
+		{stellarVerdictIs("ERROR"), RouterErrorChainTxRejected},
 	},
 	// Source: rippled (src/libxrpl/protocol/ErrorCodes.cpp, transaction results in TER.cpp).
 	// rippled reports a failed call inside an ordinary HTTP 200 result, as an API error in
@@ -111,6 +229,8 @@ var chainErrorMappings = map[ChainFamily][]errorMapping{
 	// both and starts the message with the name or the code; the direct-RPC sender adds an
 	// "HTTP <status>: " prefix to a non-2xx reply. Matched as the message's first token,
 	// case-sensitive, as rippled writes them. An API error not listed here is UNKNOWN_ERROR.
+	// Three rows (tefALREADY, tooBusy/slowDown, noPermission/forbidden) are xrpFirstRows, run ahead
+	// of this table and of the chain's spec rows (PRD §5.5).
 	ChainFamilyXRP: {
 		// Engine results (submit, submit_multisigned): what happened to the transaction, never that
 		// the node is broken, so each is a non-retryable chain error that keeps the availability gate
@@ -119,9 +239,8 @@ var chainErrorMappings = map[ChainFamily][]errorMapping{
 		// hint, a provider-supplied body) is better labelled a rejection, non-retryable and not at
 		// fault, than left UNKNOWN_ERROR, which is retryable and scored
 		// (TestXRPLTerQueuedRowKeepsTheGateOff).
-		{xrplMessageStartsWith("tefPAST_SEQ"), RouterErrorChainNonceTooLow},   // sequence used, often by this very transaction arriving by gossip
-		{xrplMessageStartsWith("tefALREADY"), RouterErrorChainTxAlreadyKnown}, // this exact transaction is already in the ledger
-		{xrplMessageStartsWith("terPRE_SEQ"), RouterErrorChainNonceTooHigh},   // an earlier sequence has not been applied yet
+		{xrplMessageStartsWith("tefPAST_SEQ"), RouterErrorChainNonceTooLow}, // sequence used, often by this very transaction arriving by gossip
+		{xrplMessageStartsWith("terPRE_SEQ"), RouterErrorChainNonceTooHigh}, // an earlier sequence has not been applied yet
 		{xrplMessageStartsWith(xrplRejectionCode), RouterErrorChainTxRejected},
 		// API errors, by what each says about the node.
 		// The node cannot serve yet; another can. That is the node's own state.
@@ -129,8 +248,6 @@ var chainErrorMappings = map[ChainFamily][]errorMapping{
 		// The node runs a version the network has amended past, or holds an expired validator list
 		// (unlBlocked): this node cannot serve now; another can.
 		{xrplMessageStartsWith("amendmentBlocked", "unlBlocked"), RouterErrorNodeServiceUnavailable},
-		// Healthy but busy, and nothing was executed: the hold-off applies and the score does not move.
-		{xrplMessageStartsWith("tooBusy", "slowDown"), RouterErrorNodeRateLimited},
 		// The node failed on its side: dbDeserialization is tx unable to read its own stored copy;
 		// json_rpc is rippled's transport error.
 		{xrplMessageStartsWith("internal", "internalJson", "internalSubmit", "internalTransaction", "dbDeserialization", "json_rpc"), RouterErrorNodeInternalError},
@@ -151,10 +268,6 @@ var chainErrorMappings = map[ChainFamily][]errorMapping{
 		// The node has the command switched off (notEnabled: no transaction tables) or its version
 		// does not implement the request (notImpl: simulate of a Batch); another node may serve it.
 		{xrplMessageStartsWith("notEnabled", "notImpl"), RouterErrorNodeUnimplemented},
-		// This node refuses the caller: an admin-only command or option (noPermission), or the
-		// router's address is barred (forbidden). Another node may allow it; it says nothing about
-		// this node's health.
-		{xrplMessageStartsWith("noPermission", "forbidden"), RouterErrorNodeAccessDenied},
 		// The request itself, which every node answers the same way. notSupported is how a public
 		// node answers a sign-and-submit; wrongNetwork is tx given a CTID from another network;
 		// badFeature is feature given an unknown amendment name.
@@ -170,6 +283,40 @@ var chainErrorMappings = map[ChainFamily][]errorMapping{
 			"badSeed", "masterDisabled", "alreadyMultisig", "alreadySingleSig",
 		), RouterErrorUserInvalidParams},
 	},
+}
+
+// stellarSendTransactionVerdictPrefix keeps the Stellar rows off any text a node writes itself.
+const stellarSendTransactionVerdictPrefix = "stellar sendTransaction: "
+
+// StellarSendTransactionVerdict is the message rpcInterfaceMessages.CheckStellarResponseError
+// writes for a sendTransaction reply that did not queue the transaction: TRY_AGAIN_LATER,
+// "ERROR txBAD_SEQ" or ERROR. The Stellar rows above match exactly these.
+func StellarSendTransactionVerdict(verdict string) string {
+	return stellarSendTransactionVerdictPrefix + verdict
+}
+
+// stellarVerdictIs matches StellarSendTransactionVerdict(verdict) as the whole message, with or
+// without the direct-RPC sender's "HTTP <status>: " prefix.
+func stellarVerdictIs(verdict string) ErrorMatcher {
+	return MessageRegex(`^(?:HTTP \d+: )?` + regexp.QuoteMeta(StellarSendTransactionVerdict(verdict)) + `$`)
+}
+
+// xrpFirstRows are the XRP rows that run ahead of the family table and of the chain's spec rows
+// (PRD §5.5, §3.2 step 4.1; MAG-5597): the rulebook decides a rate limit, a duplicate and an access
+// refusal before any chain row, and XRPL says these inside a 200 result, where no status can. The
+// te[fmlr] catch-all stays in the table above and runs after the spec rows, where tefPAST_SEQ and
+// terPRE_SEQ move with the XRP chapter. Each row's first token is its own, so running them first
+// changes no verdict the table gave. ClassifyError runs them for the XRP family; ClassifyInOrder runs
+// them at their stage.
+var xrpFirstRows = []errorMapping{
+	// This exact transaction is already in the ledger: a duplicate, took it.
+	{xrplMessageStartsWith("tefALREADY"), RouterErrorChainTxAlreadyKnown},
+	// Healthy but busy, and nothing was executed: the hold-off applies and the score does not move.
+	{xrplMessageStartsWith("tooBusy", "slowDown"), RouterErrorNodeRateLimited},
+	// This node refuses the caller: an admin-only command or option (noPermission), or the
+	// router's address is barred (forbidden). Another node may allow it; it says nothing about
+	// this node's health.
+	{xrplMessageStartsWith("noPermission", "forbidden"), RouterErrorNodeAccessDenied},
 }
 
 // xrplRejectionCode is the shape of an XRPL engine result that refuses the transaction: tef
@@ -193,17 +340,157 @@ func xrplMessageStartsWith(alternatives ...string) ErrorMatcher {
 	return MessageRegex(`^(?:HTTP \d+: )?(?:` + strings.Join(alternatives, "|") + `)\b`)
 }
 
+// chainInterfaceErrorMappings holds the chain rows that are true on one of a family's interfaces
+// only: what the node software behind a REST interface writes in its error body. Keyed by family,
+// then transport, so a Sidecar phrase never classifies a Cosmos reply and a REST body's phrase never
+// classifies the same family's JSON-RPC error. ClassifyError checks them after the family's own rows
+// and before the generic table. Until MAG-5253 they sat in the generic REST table, where every
+// chain's REST reply was matched against every node software's wording. So a chain of a family
+// reads its own node software's REST rows only, and loses the other node softwares' rows it read
+// before.
+//
+// A refused broadcast's message carries the node's log, which is free text, so it is read by its code
+// before any row here reads it: chainInterfaceVerdict runs the broadcast-refusal rows
+// (restRefusalRows) ahead of a family's list, as the generic REST table opens with them. A row here
+// can then read words anywhere in a message without misreading a refusal.
+// TestRESTChainRowsLeaveARefusedBroadcastToItsCode checks it for every row of every list.
+//
+// The tier is REST's only (REST and GraphQL, which ApiInterfaceToTransport reads as REST):
+// chainInterfaceVerdict reads no other transport. A JSON-RPC or gRPC row here would run ahead of
+// every generic row of its transport, the code rows and the refusal rows included. A row written for
+// one node software's JSON-RPC or gRPC replies belongs in the generic table of that transport, scoped
+// to the chains that run it, where it keeps its place after that table's refusal and code rows:
+// onlyOn for its families, or onlyWhereEVMJSONRPC for the EVM node software's words. The JSON-RPC
+// table also reads Tendermint RPC replies (ApiInterfaceToTransport folds tendermintrpc into
+// JSON-RPC), so such a row reads those of its chains too, CANTO's for an EVM row: write it in its
+// node software's own shape (anchored, or gated on the node's code) so no Tendermint reply matches.
+//
+// A chain with no family keeps every node software's REST rows (ChainFamilyUnknown below), as every
+// chain had them before MAG-5253. Its node software is not known, so no row can be ruled out, and a
+// root spec missing from rootChainFamilies or a custom static spec would otherwise lose them.
+//
+// Evidence for every row is recorded in MAG-3972, MAG-3974 and MAG-3976 (twelve families probed
+// live 2026-09-27). Two kinds of body are here:
+//   - "The block you asked for is beyond my head". A lagging node says this while a synced node has
+//     the block: retryable elsewhere, and not the node's fault.
+//   - A 500 that is really the CALLER's answer. Cosmos, nodeos, MultiversX and the Sidecar answer a
+//     caller's mistake, or "I do not hold that", with a 500 (research doc finding 3). Left to the
+//     generic 500 row these are NODE_INTERNAL_ERROR, at fault, so a customer polling for an unmined
+//     transaction or asking for a pruned height walks the endpoint's refusal counter to the disable
+//     threshold. Each row is gated on the 500, so a genuinely broken node answering 500 with
+//     anything else STAYS at fault.
+//
+// INVARIANT: populated exclusively at package-init time via this literal and never mutated, like
+// chainErrorMappings, so ClassifyError reads it lock-free.
+var chainInterfaceErrorMappings = map[ChainFamily]map[TransportType][]errorMapping{
+	ChainFamilySubstrate: {TransportREST: sidecarRESTRows},
+	ChainFamilyCosmosSDK: {TransportREST: cosmosGatewayRESTRows},
+	// EOS imports ETH1 for its EVM and serves nodeos on REST. CANTO imports ETH1 first, so it is EVM
+	// too, and its REST interface is the Cosmos gRPC-gateway it takes from COSMOSSDK.
+	ChainFamilyEVM:        {TransportREST: slices.Concat(nodeosRESTRows, cosmosGatewayRESTRows)},
+	ChainFamilyMultiversX: {TransportREST: multiversXRESTRows},
+	ChainFamilyUnknown:    {TransportREST: slices.Concat(sidecarRESTRows, cosmosGatewayRESTRows, nodeosRESTRows, multiversXRESTRows)},
+}
+
+// sidecarRESTRows is what the Substrate API Sidecar writes in its error body. Its beyond-head
+// sentence is read at the start of the message, where the sidecar writes it (restNodeSentence).
+var sidecarRESTRows = []errorMapping{
+	{restNodeSentence("Specified block number is larger than the current largest block"), RouterErrorChainBlockNotFound}, // 400
+	{CodeAndMessage(500, "unable to retrieve header and parent"), RouterErrorChainBlockNotFound},                         // unknown block hash
+}
+
+// nodeosRESTRows is what nodeos writes in its error body. "unknown block" is two common English
+// words, and on REST the matcher is fed the raw response body (extractErrorMessage's fallback), so it
+// is gated on the 400 nodeos sends with it. Ungated it fired on any status: a 500 saying "unknown
+// blockchain id" classified as block-not-found and the endpoint was never scored for it.
+var nodeosRESTRows = []errorMapping{
+	{CodeAndMessage(400, "unknown block"), RouterErrorChainBlockNotFound}, // nodeos unknown_block_exception
+}
+
+// multiversXRESTRows is what the MultiversX gateway writes in its error body.
+var multiversXRESTRows = []errorMapping{
+	{CodeAndMessage(500, "transaction not found"), RouterErrorChainTxNotFound},
+}
+
+// cosmosGatewayRESTRows is what the Cosmos SDK's gRPC-gateway, a Cosmos chain's REST interface,
+// writes in its error body. Its beyond-head sentence is read at the start of the message, where the
+// gateway writes it (restNodeSentence).
+var cosmosGatewayRESTRows = []errorMapping{
+	{restNodeSentence("requested block height is bigger then the chain length"), RouterErrorChainBlockNotFound}, // 400
+	{CodeAndMessage(500, "is not available, lowest height"), RouterErrorChainStatePruned},                       // pruned height
+	{CodeAndMessage(500, "decoding bech32 failed"), RouterErrorUserInvalidParams},                               // malformed address
+}
+
+// restRefusalRows are the broadcast-refusal rows the REST reader's messages can carry, Cosmos's and
+// Tron's. They open the generic REST table (init), and chainInterfaceVerdict runs them ahead of a
+// family's REST chain rows.
+var restRefusalRows = slices.Concat(cosmosTxRefusalRows, tronTxRefusalRows)
+
+// chainInterfaceVerdict is the first row of table's family and transport that matches the error,
+// or nil when none does. Only REST is read (see chainInterfaceErrorMappings), so a row keyed by
+// another transport never decides anything. When the family has a list, the broadcast-refusal rows
+// run first (restRefusalRows), so a refusal's log is read by its code and not by a chain row;
+// refusalsRead reports that they ran, so ClassifyErrorIn reads the generic REST table from past
+// them. For an application's text (fromApplication) it skips the rows that speak for the node, as
+// ClassifyError's other tiers do.
+func chainInterfaceVerdict(table map[ChainFamily]map[TransportType][]errorMapping, family ChainFamily, transport TransportType, errorCode int, errorMessage, loweredMessage string, fromApplication bool) (verdict *RouterError, refusalsRead bool) {
+	if transport != TransportREST {
+		return nil, false
+	}
+	rows := table[family][transport]
+	if len(rows) == 0 {
+		return nil, false
+	}
+	for _, list := range [2][]errorMapping{restRefusalRows, rows} {
+		for _, mapping := range list {
+			if fromApplication && speaksForTheNode(mapping.RouterError) {
+				continue
+			}
+			if matchMapping(mapping.Matcher, errorCode, errorMessage, loweredMessage) {
+				return mapping.RouterError, true
+			}
+		}
+	}
+	return nil, true
+}
+
+// restNodeSentence matches a REST node's own sentence at the start of the message, where the node
+// writes it, with or without the direct-RPC sender's "HTTP <status>: " prefix. A node that quotes
+// the request in an error, as the gRPC gateway's 400 for a path parameter does, writes the quote
+// after its own words, so the sentence inside a quote is not read as the node's.
+//
+// A Cosmos gateway that reaches its gRPC service through an ABCI query (Cosmos SDK v0.45, and a
+// later node with its gRPC server off) writes the service's status as grpc-go renders it, so its
+// message opens with "rpc error: code = InvalidArgument desc = " ahead of the sentence. That lead
+// is the node's own, and the sentence after it is read too.
+func restNodeSentence(sentence string) ErrorMatcher {
+	return MessageRegex(`(?i)^(?:HTTP \d+: )?(?:rpc error: code = [A-Za-z]+ desc = )?` + regexp.QuoteMeta(sentence))
+}
+
+// familyScopedMatcher is a generic row read only on the chains of some families: one node
+// software's wording, kept in the generic table so it keeps its place in the match order.
+// ClassifyError skips it on a chain of any other family.
+type familyScopedMatcher struct {
+	ErrorMatcher
+	families []ChainFamily
+}
+
+// onlyOn scopes a generic row to the chains of families.
+func onlyOn(m ErrorMatcher, families ...ChainFamily) ErrorMatcher {
+	return familyScopedMatcher{ErrorMatcher: m, families: families}
+}
+
 // ---------------------------------------------------------------------------
-// A node's refusal of a broadcast transaction, inside an ordinary reply (MAG-5323)
+// A node's refusal of a broadcast transaction, inside an ordinary reply (MAG-5323, MAG-5451)
 // ---------------------------------------------------------------------------
 //
-// Tendermint RPC's broadcast_tx_sync and broadcast_tx_commit, Cosmos gRPC's BroadcastTx and Tron's
-// /wallet/broadcasttransaction and /wallet/broadcasthex answer a refused transaction with HTTP 200
-// or gRPC OK. rpcInterfaceMessages flags those replies and writes a message that starts with what
-// the node said, through CosmosTxRefusalMessage and TronTxRefusalMessage, and the rows below
-// classify that message. Each set ends in a catch-all, so a flagged refusal is never UNKNOWN_ERROR:
-// that is retryable and scored by the availability gate, which would blame a node for a client's
-// re-sent transaction.
+// Tendermint RPC's broadcast_tx_sync and broadcast_tx_commit, Cosmos gRPC's BroadcastTx, Cosmos
+// REST's POST /cosmos/tx/v1beta1/txs, and Tron's /wallet/broadcasttransaction and
+// /wallet/broadcasthex answer a refused transaction with HTTP 200 or gRPC OK. rpcInterfaceMessages
+// flags those replies and writes a message that starts with what the node said, through
+// CosmosTxRefusalMessage and TronTxRefusalMessage, and the rows below classify that message. Each
+// set ends in a catch-all, so a flagged refusal is never UNKNOWN_ERROR: that is retryable and
+// scored by the availability gate, which would blame a node for a client's re-sent transaction.
 //
 // The readers are chosen by the request (the method, the path), not by the chain, so the rows are
 // Tier-1 on the transports those readers run on: CANTO serves Cosmos interfaces and is an EVM
@@ -315,7 +602,22 @@ var tronTxRefusalRows = []errorMapping{
 // Tier 1: Generic error mappings, partitioned by transport type.
 // Evaluated in declaration order — first match wins.
 // Matchers MUST be ordered most-specific first.
+// A row in one node software's words is read only on the chains whose nodes write them:
+// onlyOn scopes it to families, onlyWhereEVMJSONRPC to the chains that serve EVM JSON-RPC.
 // ---------------------------------------------------------------------------
+
+// evmJSONRPCScopedMatcher is a generic row in the EVM node software's words (geth and its forks,
+// Erigon, Nethermind, Besu), read only on a chain that serves EVM JSON-RPC
+// (ChainScope.ServesEVMJSONRPC), where it keeps its place in the match order. The scope is the
+// chain's, not its family's: Sei's node writes geth's words on a chain of the Cosmos SDK family.
+type evmJSONRPCScopedMatcher struct {
+	ErrorMatcher
+}
+
+// onlyWhereEVMJSONRPC scopes a generic row to the chains that serve EVM JSON-RPC.
+func onlyWhereEVMJSONRPC(m ErrorMatcher) ErrorMatcher {
+	return evmJSONRPCScopedMatcher{ErrorMatcher: m}
+}
 
 // INVARIANT: genericErrorMappings is populated at package-init time — first by
 // this literal, then extended by the init() function below which appends
@@ -336,6 +638,69 @@ var genericErrorMappings = map[TransportType][]errorMapping{
 		{CodeAndMessage(-32600, "unsupported method"), RouterErrorNodeMethodNotSupported},
 		{CodeEquals(-32600), RouterErrorUserInvalidRequest},
 		{CodeEquals(-32602), RouterErrorUserInvalidParams},
+		// CometBFT's -32603 "Internal error", by the reason in its data (MAG-5325; cometbft v0.38
+		// mempool/errors.go, rpc/core). None is the endpoint failing: the transaction is a
+		// duplicate, too big, or met a full mempool; the height or transaction is outside what
+		// this node holds, and another node may hold it; or the transaction passed CheckTx and was
+		// not committed within the node's timeout, which says nothing of the node and leaves the
+		// transaction able to land (NODE_ABORTED, as Sui's answer of the same kind). Any other
+		// data stays NODE_INTERNAL_ERROR below.
+		{cometBFTInternalError(`tx already exists in cache`), RouterErrorChainTxAlreadyKnown},
+		{cometBFTInternalError(`mempool is (?:full|still rechecking)`), RouterErrorChainMempoolFull},
+		{cometBFTInternalError(`Tx too large\. Max size is`), RouterErrorChainTxTooLarge},
+		// The mempool's pre-check against the block's data size (mempool.PreCheckMaxBytes, set from the
+		// consensus params, so every node of the chain says the same).
+		{cometBFTInternalError(`tx pre check: tx size is too big`), RouterErrorChainTxTooLarge},
+		{cometBFTInternalError(`height \d+ is not available, lowest height is`), RouterErrorChainStatePruned},
+		{cometBFTInternalError(`height \d+ must be less than or equal to the current blockchain height`), RouterErrorChainBlockNotFound},
+		{cometBFTInternalError(`tx \([0-9A-Fa-f]*\) not found`), RouterErrorChainTxNotFound},
+		{cometBFTInternalError(`timed out waiting for tx to be included in a block`), RouterErrorNodeAborted},
+		// CometBFT's refusals of a WebSocket subscribe (rpc/core/events.go, libs/pubsub): the
+		// connection already holds as many subscriptions as the node allows one client, or already
+		// holds this one; or the node already serves as many subscribing clients as it allows. The
+		// router puts many clients' subscriptions on one upstream connection and CometBFT allows a
+		// client 5 by default, so the first is routine. None is the endpoint failing: the first two
+		// are neither scored nor held off, and the last holds the url off for subscriptions.
+		// Each is read as a whole reply (cometBFTSubscribeRefusal).
+		{cometBFTSubscribeRefusal(`max_subscriptions_per_client \d+ reached`), RouterErrorNodeSubscriptionLimit},
+		{cometBFTSubscribeRefusal(`already subscribed`), RouterErrorNodeSubscriptionLimit},
+		{cometBFTSubscribeRefusal(`max_subscription_clients \d+ reached`), RouterErrorNodeSubscriptionCapacity},
+		// A request CometBFT cannot serve as asked (rpc/core, the same sentences in v0.37,
+		// v0.38 and v1.0). A height below 1, negative bounds, a page below 1, an order_by, a search
+		// query that is too long or does not parse, and evidence that does not validate are wrong on
+		// every node: the caller's mistake, answered by the first node and blamed on none. A
+		// blockchain range is clamped to this node's base and height before its bounds are compared,
+		// and a page is counted from this node's own index, so another node may serve either: data
+		// scope, asked elsewhere and blamed on none. Evidence the node could not store stays
+		// NODE_INTERNAL_ERROR below.
+		{cometBFTInternalError(`height must be greater than 0, but got -?\d+`), RouterErrorUserInvalidParams},
+		{cometBFTInternalError(`heights must be non-negative`), RouterErrorUserInvalidParams},
+		{cometBFTInternalError(`page should be within \[1, \d+\] range, given (?:0|-\d+)\b`), RouterErrorUserInvalidParams},
+		{cometBFTInternalError("(?:expected order_by to be either `asc` or `desc` or empty|invalid order_by: expected )"), RouterErrorUserInvalidParams},
+		{cometBFTInternalError(`maximum query length exceeded`), RouterErrorUserInvalidParams},
+		{cometBFTInternalError(`(?:failed to parse query: )?(?:offset \d+: |invalid input (?s:.) at offset \d+)`), RouterErrorUserInvalidParams},
+		// The same mistake as v0.37 words it: its query parser (libs/pubsub/query, a PEG parser)
+		// starts its error on a line of its own, behind subscribe's "failed to parse query: ", and
+		// bare from tx_search and block_search.
+		{cometBFTInternalError(`(?:failed to parse query: )?\nparse error near `), RouterErrorUserInvalidParams},
+		{cometBFTInternalError(`compile .*: (?:missing argument for|unknown argument type|invalid op/arg combination)`), RouterErrorUserInvalidParams},
+		{cometBFTInternalError(`(?:no evidence was provided|evidence\.ValidateBasic failed: |failed to add evidence: Invalid evidence: )`), RouterErrorUserInvalidParams},
+		// A tx_search whose tx.hash is not hex (state/txindex/kv lookForHash), and a genesis_chunked
+		// chunk past the last one: every node of the chain answers both the same.
+		{cometBFTInternalError(`error during searching for a hash in the query: encoding/hex: `), RouterErrorUserInvalidParams},
+		{cometBFTInternalError(`there are \d+ chunks, -?\d+ is invalid`), RouterErrorUserInvalidParams},
+		{cometBFTInternalError(`min height \d+ can't be greater than max height \d+`), RouterErrorChainDataNotAvailable},
+		{cometBFTInternalError(`page should be within \[1, \d+\] range, given \d+`), RouterErrorChainDataNotAvailable},
+		// A batch is classified with its HTTP status for a code, so the -32603 row below never
+		// reaches an element, and on main a batch's internal error was UNKNOWN_ERROR: retried, and
+		// not the endpoint's fault. An element's internal error whose data no row above reads keeps
+		// that verdict, and its data reaches no message row after this one. Not NODE_INTERNAL_ERROR:
+		// a batch joins its elements' texts, and an element that echoes what the caller sent can
+		// write this row's words, so the row must not blame anyone. Anchored on an element's start,
+		// so a 4xx's status pass ("HTTP 413: ...") still reaches its status row; a single reply's
+		// own JSON-RPC code skips it, and so does a revert, which the revert row below reads first
+		// (batchElementInternalError).
+		{batchElementInternalError(), RouterErrorUnknown},
 		{CodeEquals(-32603), RouterErrorNodeInternalError},
 
 		// EIP-1474 server error codes
@@ -411,15 +776,33 @@ var genericErrorMappings = map[TransportType][]errorMapping{
 		{MessageContains("hex string has odd length"), RouterErrorUserInvalidHex}, // Geth
 		{MessageContains("invalid hex"), RouterErrorUserInvalidHex},
 
-		// Rate limiting
+		// Rate limiting. The two wording rows, "rate limit" and "too many requests" anywhere in a
+		// node's message on every chain, stay until the release that ships MAG-5248 items 2 and 3, so
+		// a vendor that words its rate limit so and has no row of its own is not scored or blamed for
+		// it in the meantime (MAG-5487). A node's "enhance_your_calm" is no rate limit: that HTTP/2
+		// signal is the transport's, read by the connection rows (stringConnectionFallbacks).
 		{MessageContains("rate limit"), RouterErrorNodeRateLimited},
-		{MessageContains("enhance_your_calm"), RouterErrorNodeRateLimited}, // HTTP/2 GOAWAY with ENHANCE_YOUR_CALM — server-side rate limit
 		// A 429 a gateway mirrors into the error body — of a 200, or of a reply on an open
 		// WebSocket connection, where no HTTP status reaches the transport layer. JSON-RPC's
 		// standard codes are negative and no chain this router serves defines 429, so the code
 		// is that mirror; "Too Many Requests" is its reason phrase (MAG-4165).
 		{CodeEquals(429), RouterErrorNodeRateLimited},
 		{MessageContains("too many requests"), RouterErrorNodeRateLimited},
+		// proxyd, the gateway in front of many public OP-stack and Base endpoints, refuses a caller
+		// over its limit with -32016 "over rate limit" or -32017 "sender is over rate limit" inside
+		// an HTTP 200, also as a batch element or a WebSocket message, where no code reaches the
+		// classifier. Its own sentence, anchored at the start and read on EVM chains only, since
+		// Solana owns -32016 (MAG-5487). The wording rows above read it first while they stand; this
+		// row, and Ankr's below, decide once they go (MAG-5248).
+		{onlyOn(MessageRegex(`^(?:HTTP \d+: )?(?:sender is )?over rate limit\b`), ChainFamilyEVM), RouterErrorNodeRateLimited},
+		// Providers that refuse a caller over its limit inside an HTTP 200 under a code of their own,
+		// read by the code and the provider's own sentence together, so neither decides alone
+		// (MAG-5487). Ankr answers -32090 "Too many requests"; the code alone would also read the
+		// router's own -32090..-32099 replies (MAG-5247) from a router in front of another. QuickNode
+		// answers -32007 "<n>/second request limit reached"; Solana's own -32007 is decided by its
+		// family's rows, which run first.
+		{CodeAndMessage(-32090, "too many requests"), RouterErrorNodeRateLimited},
+		{CodeAndMessage(-32007, "request limit reached"), RouterErrorNodeRateLimited},
 
 		// Chain transaction errors — matchers cover Geth, Erigon, and Nethermind variants
 		{MessageContains("nonce too low"), RouterErrorChainNonceTooLow},
@@ -439,13 +822,20 @@ var genericErrorMappings = map[TransportType][]errorMapping{
 		{MessageContains("transaction underpriced"), RouterErrorChainTxUnderpriced},                  // Geth
 		{MessageContains("underpriced"), RouterErrorChainTxUnderpriced},                              // Erigon: bare "underpriced"
 		{MessageContains("fee too low"), RouterErrorChainTxUnderpriced},                              // Erigon: "fee too low"
-		{MessageContains("already known"), RouterErrorChainTxAlreadyKnown},                           // Geth + Erigon
-		{MessageContains("alreadyknown"), RouterErrorChainTxAlreadyKnown},                            // Nethermind PascalCase
+		// A duplicate submission, in the EVM node software's words, so read on a chain that serves EVM
+		// JSON-RPC (rulebook R-0.2, R-L): an EVM chain, Quai (go-quai keeps geth's ErrAlreadyKnown at
+		// -32000), and a chain of another family whose spec enables eth_sendRawTransaction, such as
+		// Sei, whose node sends geth's -32000 "already known". Read on every chain, any chain's error
+		// that said "already known" was a duplicate: a read ended on the first node and the node was
+		// never blamed (MAG-5489). Another chain's duplicate is its own row (XRPL tefALREADY, Bitcoin
+		// -27, Starknet 59).
+		{onlyWhereEVMJSONRPC(MessageContains("already known")), RouterErrorChainTxAlreadyKnown}, // Geth + Erigon, go-quai, Sei
+		{onlyWhereEVMJSONRPC(MessageContains("alreadyknown")), RouterErrorChainTxAlreadyKnown},  // Nethermind PascalCase
 		// Besu answers a duplicate submission with -32000 "Known transaction", which otherwise falls
 		// to the -32000 code as a retryable NODE_SERVER_ERROR and blames a healthy node for every
 		// broadcast it loses (MAG-4032). Word-bounded, so "unknown transaction ..." is not read as a
 		// duplicate.
-		{MessageRegex(`(?i)\bknown transaction\b`), RouterErrorChainTxAlreadyKnown},
+		{onlyWhereEVMJSONRPC(MessageRegex(`(?i)\bknown transaction\b`)), RouterErrorChainTxAlreadyKnown},
 		{MessageContains("txpool is full"), RouterErrorChainMempoolFull},
 		{MessageContains("max fee per gas less than block base fee"), RouterErrorChainMaxFeeBelowBase},
 		// Node is still catching up to the chain head. NEAR carries its own
@@ -501,7 +891,11 @@ var genericErrorMappings = map[TransportType][]errorMapping{
 
 		// Node server/generic errors — broadest matchers last
 		{MessageContains("all attempts exhausted"), RouterErrorNodeServerError},
-		{CodeEquals(-32000), RouterErrorNodeServerError},
+		// -32000 is the EVM node software's server error. Another chain's node gives it meanings of
+		// its own, which that chain's rows read. One no row reads is unknown there: retried and not
+		// blamed under a 2xx, and read by its status under any other (MAG-5248 items 2 and 3,
+		// MAG-5489).
+		{onlyWhereEVMJSONRPC(CodeEquals(-32000)), RouterErrorNodeServerError},
 
 		// HTTP status matchers are appended by init() via httpStatusMessageMappings()
 	},
@@ -523,30 +917,11 @@ var genericErrorMappings = map[TransportType][]errorMapping{
 		{MessageContains("path not found"), RouterErrorNodeEndpointNotFound},
 		{MessageContains("method not allowed"), RouterErrorNodeMethodNotAllowed},
 
-		// --- 2. What the node said: "the block you asked for is beyond my head". ---
-		// A lagging node says this while a synced node has the block: retryable elsewhere, and
-		// not the node's fault. The first two phrases are long enough to stand alone; "unknown
-		// block" is two common English words, and on REST the matcher is fed the raw response
-		// body (extractErrorMessage's fallback), so it is gated on the 400 nodeos sends with it.
-		// Ungated it fired on any status — a 500 saying "unknown blockchain id" classified as
-		// block-not-found and the endpoint was never scored for it.
-		{MessageContains("larger than the current largest block"), RouterErrorChainBlockNotFound},                  // Substrate sidecar, 400
-		{MessageContains("requested block height is bigger then the chain length"), RouterErrorChainBlockNotFound}, // Cosmos gRPC-gateway, 400
-		{CodeAndMessage(400, "unknown block"), RouterErrorChainBlockNotFound},                                      // nodeos unknown_block_exception, 400
+		// What one node software says (the Substrate sidecar, the Cosmos gRPC-gateway, nodeos,
+		// MultiversX) is not here: those rows are chain rows, keyed by family and interface in
+		// chainInterfaceErrorMappings, and run before this table (MAG-5253).
 
-		// --- 3. What the node said, under a 500 that is really the CALLER's answer. ---
-		// Cosmos, nodeos, MultiversX and the Substrate sidecar all answer a caller's mistake, or
-		// "I do not hold that", with a 500 (research doc finding 3). Left to the generic 500 row
-		// these classified as NODE_INTERNAL_ERROR — at fault — so a customer polling for an
-		// unmined transaction or asking for a pruned height walked the endpoint's refusal counter
-		// to the disable threshold. Each row below is a body probed live, gated on the 500 so a
-		// genuinely broken node answering 500 with anything else STAYS at fault.
-		{CodeAndMessage(500, "is not available, lowest height"), RouterErrorChainStatePruned},        // Cosmos: pruned height
-		{CodeAndMessage(500, "decoding bech32 failed"), RouterErrorUserInvalidParams},                // Cosmos: malformed address
-		{CodeAndMessage(500, "unable to retrieve header and parent"), RouterErrorChainBlockNotFound}, // Sidecar: unknown block hash
-		{CodeAndMessage(500, "transaction not found"), RouterErrorChainTxNotFound},                   // MultiversX: tx not found
-
-		// --- 4. The status, as the fallback: 4xx that describe the request. ---
+		// --- 2. The status, as the fallback: 4xx that describe the request. ---
 		// Non-retryable and never the endpoint's fault, so a read returns the answer as-is
 		// without a second attempt and nothing is scored.
 		{CodeEquals(400), RouterErrorUserInvalidRequest},
@@ -706,8 +1081,8 @@ func grpcProviderFaultMappings() []errorMapping {
 // httpStatusRows is the one list of HTTP error statuses the registry knows, with the verdict each
 // row form gives it. byCode is the CodeEquals verdict, appended to the REST table only (see init),
 // where the error code is the HTTP status itself. byMessage is the HTTPStatusContains verdict,
-// for a status that reaches the classifier as digits in the message (e.g. "HTTP status 429"); every
-// transport gets it. The two agree except on 401 and 404, which split on purpose.
+// for a status the router wrote into the message (e.g. "HTTP 429: …"), never one in the node's own
+// text (MAG-5324); every transport gets it. The two agree except on 401 and 404, which split on purpose.
 var httpStatusRows = []struct {
 	status    int
 	byCode    *RouterError
@@ -757,7 +1132,7 @@ func httpStatusCodeMappings() []errorMapping {
 }
 
 // httpStatusMessageMappings returns HTTPStatusContains matchers for common HTTP error status codes.
-// These match status codes appearing as substrings in error messages (e.g., "HTTP status 429").
+// These match a status the router wrote into an error message (e.g., "HTTP 429: …").
 func httpStatusMessageMappings() []errorMapping {
 	mappings := make([]errorMapping, 0, len(httpStatusRows))
 	for _, row := range httpStatusRows {
@@ -771,17 +1146,22 @@ func httpStatusMessageMappings() []errorMapping {
 // package init") holds. Do not add mutations outside this function.
 func init() {
 	// A broadcast's refusal opens the table of each transport its reader runs on: Tendermint RPC
-	// (JSON-RPC) and gRPC for Cosmos, REST for Tron. Their messages start with a prefix no node
-	// writes, so they shadow no row below, and first, no row below reads the node's free text.
+	// (JSON-RPC) and gRPC for Cosmos, REST for Cosmos and Tron. Their messages start with a prefix no
+	// node writes, so they shadow no row below, and first, no row below reads the node's free text.
+	// The REST chain rows run before this table, behind the same refusal rows (chainInterfaceVerdict).
 	genericErrorMappings[TransportJsonRPC] = slices.Concat(cosmosTxRefusalRows, genericErrorMappings[TransportJsonRPC])
 	genericErrorMappings[TransportGRPC] = slices.Concat(cosmosTxRefusalRows, genericErrorMappings[TransportGRPC])
-	genericErrorMappings[TransportREST] = slices.Concat(tronTxRefusalRows, genericErrorMappings[TransportREST])
+	genericErrorMappings[TransportREST] = slices.Concat(restRefusalRows, genericErrorMappings[TransportREST])
 
 	// Append shared HTTP status message matchers to JSON-RPC transport
 	genericErrorMappings[TransportJsonRPC] = append(genericErrorMappings[TransportJsonRPC], httpStatusMessageMappings()...)
 
-	// Append both CodeEquals and HTTPStatusContains matchers to REST transport
+	// Append both CodeEquals and HTTPStatusContains matchers to REST transport, with a 5xx no
+	// status row names between them: every 5xx but 501 is a provider fault (rulebook Part V 3.1 P8),
+	// and a 505 or a 599 was UNKNOWN_ERROR, recorded as nobody's fault (MAG-5490). It follows the
+	// CodeEquals rows, so a listed 5xx keeps its own verdict.
 	genericErrorMappings[TransportREST] = append(genericErrorMappings[TransportREST], httpStatusCodeMappings()...)
+	genericErrorMappings[TransportREST] = append(genericErrorMappings[TransportREST], errorMapping{CodeInRange(500, 599), RouterErrorNodeUnlistedServerError})
 	genericErrorMappings[TransportREST] = append(genericErrorMappings[TransportREST], httpStatusMessageMappings()...)
 
 	// Append HTTPStatusContains matchers to gRPC transport — HTTP status codes can appear
@@ -789,6 +1169,42 @@ func init() {
 	genericErrorMappings[TransportGRPC] = append(genericErrorMappings[TransportGRPC], httpStatusMessageMappings()...)
 	// Last, so no text row above changes its verdict; see grpcProviderFaultMappings.
 	genericErrorMappings[TransportGRPC] = append(genericErrorMappings[TransportGRPC], grpcProviderFaultMappings()...)
+
+	// Once every row is in: the generic table as each chain reads it (genericErrorMappingsFor).
+	genericErrorMappingsWhereEVMJSONRPC, genericErrorMappingsElsewhere = splitEVMJSONRPCRows(genericErrorMappings)
+}
+
+// genericErrorMappingsWhereEVMJSONRPC and genericErrorMappingsElsewhere are genericErrorMappings as a
+// chain that serves EVM JSON-RPC reads it and as any other chain does. init builds both, so
+// ClassifyErrorIn picks a table by the chain's scope and checks no onlyWhereEVMJSONRPC row on the
+// classification path. Like genericErrorMappings, they are never written after init.
+var genericErrorMappingsWhereEVMJSONRPC, genericErrorMappingsElsewhere map[TransportType][]errorMapping
+
+// splitEVMJSONRPCRows returns tables as a chain that serves EVM JSON-RPC reads them, each
+// onlyWhereEVMJSONRPC row its own matcher in its place, and as any other chain does, without those
+// rows.
+func splitEVMJSONRPCRows(tables map[TransportType][]errorMapping) (whereEVMJSONRPC, elsewhere map[TransportType][]errorMapping) {
+	whereEVMJSONRPC = make(map[TransportType][]errorMapping, len(tables))
+	elsewhere = make(map[TransportType][]errorMapping, len(tables))
+	for transport, mappings := range tables {
+		for _, mapping := range mappings {
+			if scoped, ok := mapping.Matcher.(evmJSONRPCScopedMatcher); ok {
+				whereEVMJSONRPC[transport] = append(whereEVMJSONRPC[transport], errorMapping{Matcher: scoped.ErrorMatcher, RouterError: mapping.RouterError})
+				continue
+			}
+			whereEVMJSONRPC[transport] = append(whereEVMJSONRPC[transport], mapping)
+			elsewhere[transport] = append(elsewhere[transport], mapping)
+		}
+	}
+	return whereEVMJSONRPC, elsewhere
+}
+
+// genericErrorMappingsFor is the generic table a chain of scope reads.
+func genericErrorMappingsFor(scope ChainScope) map[TransportType][]errorMapping {
+	if scope.ServesEVMJSONRPC {
+		return genericErrorMappingsWhereEVMJSONRPC
+	}
+	return genericErrorMappingsElsewhere
 }
 
 // ---------------------------------------------------------------------------
@@ -812,12 +1228,9 @@ func init() {
 // prefer threading the real transport through from the call site over
 // changing the iteration order here.
 func classifySubCategoryAcrossTransports(chainID string, statusCode int, message string) ErrorSubCategory {
-	family := ChainFamilyUnknown
-	if chainID != "" {
-		family = GetChainFamilyOrDefault(chainID)
-	}
+	scope := ChainScopeOf(chainID)
 	for _, transport := range []TransportType{TransportJsonRPC, TransportREST, TransportGRPC} {
-		if c := ClassifyError(nil, family, transport, statusCode, message); c != RouterErrorUnknown {
+		if c := ClassifyErrorIn(nil, scope, transport, statusCode, message); c != RouterErrorUnknown {
 			return c.SubCategory
 		}
 	}
@@ -832,7 +1245,8 @@ func classifySubCategoryAcrossTransports(chainID string, statusCode int, message
 // messages like Solana's "Block is not available for slot N" don't accidentally
 // match a broad Tier-1 substring rule (e.g. "is not available") and get pinned as
 // unsupported-method — which would skip retries and zero out CU charging.
-// Pass "" when the chain is genuinely unknown; Tier-2 is then skipped.
+// Pass "" when the chain is genuinely unknown: no family's own rows apply, and the REST pass reads
+// every node software's REST chain rows, as a chain with no family does (chainInterfaceErrorMappings).
 func IsUnsupportedMethodError(chainID string, statusCode int, message string) bool {
 	return classifySubCategoryAcrossTransports(chainID, statusCode, message).IsUnsupportedMethod()
 }
@@ -840,12 +1254,9 @@ func IsUnsupportedMethodError(chainID string, statusCode int, message string) bo
 // IsNonRetryableNodeError returns true when the classified RouterError for the
 // given node-error response has Retryable=false.
 func IsNonRetryableNodeError(chainID string, statusCode int, message string) bool {
-	family := ChainFamilyUnknown
-	if chainID != "" {
-		family = GetChainFamilyOrDefault(chainID)
-	}
+	scope := ChainScopeOf(chainID)
 	for _, transport := range []TransportType{TransportJsonRPC, TransportREST, TransportGRPC} {
-		c := ClassifyError(nil, family, transport, statusCode, message)
+		c := ClassifyErrorIn(nil, scope, transport, statusCode, message)
 		if c == nil || c == RouterErrorUnknown {
 			continue
 		}
@@ -910,7 +1321,13 @@ type NodeErrorClassification struct {
 // and callers that treat a false flag as an affirmative classification will
 // misread every novel error body.
 func ClassifyNodeErrorForRetry(family ChainFamily, transport TransportType, errorCode int, message string) NodeErrorClassification {
-	return nodeErrorClassificationOf(ClassifyError(nil, family, transport, errorCode, message))
+	return ClassifyNodeErrorForRetryIn(FamilyScope(family), transport, errorCode, message)
+}
+
+// ClassifyNodeErrorForRetryIn is ClassifyNodeErrorForRetry for a chain known by its scope
+// (ChainScopeOf), as ClassifyErrorIn is ClassifyError's.
+func ClassifyNodeErrorForRetryIn(scope ChainScope, transport TransportType, errorCode int, message string) NodeErrorClassification {
+	return nodeErrorClassificationOf(ClassifyErrorIn(nil, scope, transport, errorCode, message))
 }
 
 // nodeErrorClassificationOf derives the policy flags of one registry verdict.
@@ -941,16 +1358,27 @@ func ApiInterfaceToTransport(apiInterface string) TransportType {
 	}
 }
 
-// ClassifyError classifies an error into a RouterError for internal use (logging, metrics, endpoint health).
+// ClassifyError is ClassifyErrorIn for a chain known by its family alone (FamilyScope). A caller that
+// knows the chain classifies with ChainScopeOf instead, so a chain of another family that serves EVM
+// JSON-RPC reads the EVM node software's rows.
+func ClassifyError(connectionError *RouterError, chainFamily ChainFamily, transport TransportType, errorCode int, errorMessage string) *RouterError {
+	return ClassifyErrorIn(connectionError, FamilyScope(chainFamily), transport, errorCode, errorMessage)
+}
+
+// ClassifyErrorIn classifies an error into a RouterError for internal use (logging, metrics, endpoint health).
 // The original error always passes through unchanged to the user (transparent hop).
 //
 // Parameters:
 //   - connectionError: pre-detected connection-level error (timeout, refused, etc.), or nil
-//   - chainFamily: the chain family for Tier 2 lookups, use -1 if unknown
+//   - scope: the chain the error came from. Its family picks the chain rows (Tier 2) and the generic
+//     rows scoped to families (onlyOn), ChainFamilyUnknown if unknown; whether it serves EVM JSON-RPC
+//     picks the generic rows in the EVM node software's words (onlyWhereEVMJSONRPC)
 //   - transport: the transport type for Tier 1 generic matcher partitioning
 //   - errorCode: the numeric error code (e.g., JSON-RPC error code), or 0 if not applicable
 //   - errorMessage: the error message string for substring/regex matching
-func ClassifyError(connectionError *RouterError, chainFamily ChainFamily, transport TransportType, errorCode int, errorMessage string) *RouterError {
+func ClassifyErrorIn(connectionError *RouterError, scope ChainScope, transport TransportType, errorCode int, errorMessage string) *RouterError {
+	chainFamily := scope.Family
+
 	// Step 0: If caller already identified a connection-level error, use it
 	if connectionError != nil {
 		return connectionError
@@ -962,26 +1390,76 @@ func ClassifyError(connectionError *RouterError, chainFamily ChainFamily, transp
 	// consume the pre-lowered form directly.
 	loweredMessage := strings.ToLower(errorMessage)
 
-	// Step 1: Check chain-specific mappings (Tier 2)
-	if chainMappings, ok := chainErrorMappings[chainFamily]; ok {
-		for _, mapping := range chainMappings {
+	// The XRP rows that come first (xrpFirstRows, PRD §5.5): ahead of the family table here, and of
+	// the chain's spec rows in ClassifyInOrder.
+	if chainFamily == ChainFamilyXRP {
+		for _, mapping := range xrpFirstRows {
 			if matchMapping(mapping.Matcher, errorCode, errorMessage, loweredMessage) {
 				return mapping.RouterError
 			}
 		}
 	}
 
-	// Step 2: Fall back to generic semantic mappings (Tier 1), scoped by transport
-	if transportMappings, ok := genericErrorMappings[transport]; ok {
-		for _, mapping := range transportMappings {
+	// An application's own text, such as a failed abci_query's log, never takes a verdict about the
+	// node: it can say anything (applicationText).
+	fromApplication := applicationText(errorMessage)
+
+	// Step 1: Check chain-specific mappings (Tier 2)
+	if chainMappings, ok := chainErrorMappings[chainFamily]; ok {
+		for _, mapping := range chainMappings {
+			if fromApplication && speaksForTheNode(mapping.RouterError) {
+				continue
+			}
 			if matchMapping(mapping.Matcher, errorCode, errorMessage, loweredMessage) {
 				return mapping.RouterError
 			}
 		}
+	}
+
+	// Step 1b: the family's REST chain rows, what the node software behind its REST interface says,
+	// behind the broadcast-refusal rows. REST replies only (chainInterfaceErrorMappings). An
+	// application's text skips the same rows here.
+	mapped, refusalsRead := chainInterfaceVerdict(chainInterfaceErrorMappings, chainFamily, transport, errorCode, errorMessage, loweredMessage, fromApplication)
+	if mapped != nil {
+		return mapped
+	}
+
+	// Step 2: Fall back to generic semantic mappings (Tier 1), scoped by transport. The generic REST
+	// table opens with the refusal rows step 1b just ran, so it is read from past them.
+	from := 0
+	if refusalsRead {
+		from = len(restRefusalRows)
+	}
+	if mapped := genericVerdictIn(scope, transport, from, errorCode, errorMessage, loweredMessage, fromApplication); mapped != nil {
+		return mapped
 	}
 
 	// Step 3: Unknown
 	return RouterErrorUnknown
+}
+
+// genericVerdictIn is the first generic row of transport, from the row at index from on, that a chain
+// of scope reads and that matches the error, or nil when none does: ClassifyErrorIn's step 2. A row
+// scoped to families (onlyOn) is read on their chains only, a row in the EVM node software's words on
+// the chains that serve EVM JSON-RPC only (genericErrorMappingsFor), and for an application's text
+// (fromApplication) the rows that speak for the node are skipped.
+func genericVerdictIn(scope ChainScope, transport TransportType, from, errorCode int, errorMessage, loweredMessage string, fromApplication bool) *RouterError {
+	for _, mapping := range genericErrorMappingsFor(scope)[transport][from:] {
+		matcher := mapping.Matcher
+		if scoped, ok := matcher.(familyScopedMatcher); ok {
+			if !slices.Contains(scoped.families, scope.Family) {
+				continue
+			}
+			matcher = scoped.ErrorMatcher
+		}
+		if fromApplication && speaksForTheNode(mapping.RouterError) {
+			continue
+		}
+		if matchMapping(matcher, errorCode, errorMessage, loweredMessage) {
+			return mapping.RouterError
+		}
+	}
+	return nil
 }
 
 // matchMapping dispatches to the loweredMessageMatcher fast path when available,
@@ -1093,8 +1571,16 @@ func DetectConnectionError(err error) *RouterError {
 // `node-error` through the registry's row for a node-sent UNAVAILABLE.
 type GRPCCallUndeliveredError struct {
 	// Err is the status grpc-go returned, or the error that kept the connection from being set
-	// up, kept for logs and for the text rows above.
+	// up, kept for logs and for the text rows above. NewGRPCCallUndeliveredError replaces the
+	// node's address in its text.
 	Err error
+}
+
+// NewGRPCCallUndeliveredError wraps the error of a call that never reached the node at nodeURL.
+// Its text has the node's address replaced (WithoutNodeAddress), as GRPCReplyLostError's has the
+// socket's, so neither relay_end nor a log line built from the error carries it.
+func NewGRPCCallUndeliveredError(err error, nodeURL string) *GRPCCallUndeliveredError {
+	return &GRPCCallUndeliveredError{Err: WithoutNodeAddress(err, nodeURL)}
 }
 
 func (e *GRPCCallUndeliveredError) Error() string {
@@ -1132,13 +1618,110 @@ func (e *GRPCReplyLostError) Error() string {
 func (e *GRPCReplyLostError) Unwrap() error { return e.Err }
 
 // socketAddressInText is an IP address in a socket error, with its port when it has one: IPv4,
-// or IPv6 in brackets, the way Go's net package writes a connection's two ends.
-var socketAddressInText = regexp.MustCompile(`\[[0-9A-Fa-f:.%]*:[0-9A-Fa-f:.%]*\](?::\d+)?|\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b`)
+// or IPv6 in brackets, with its zone when it has one, the way Go's net package writes a
+// connection's two ends. An IPv6 address written without brackets, as in a certificate's names, is
+// not matched: without them it cannot be told from other text with colons.
+var socketAddressInText = regexp.MustCompile(`\[[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*(?:%[0-9A-Za-z._~%-]*)?\](?::\d+)?|\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b`)
 
 // RedactSocketAddresses replaces each IP address in text, and its port, with "[address]".
 func RedactSocketAddresses(text string) string {
 	return socketAddressInText.ReplaceAllString(text, "[address]")
 }
+
+// RedactNodeAddress replaces the address of the node at nodeURL in text with "[address]": the url's
+// host where text names the node by it (nodeHostInText), with its port when one follows, and each
+// IP address with its port (RedactSocketAddresses), which is how a dial names the address a host
+// resolved to. A url's path, query and user info are
+// withheld first (utils.RedactSecrets). A host is matched with or without the dot that ends a fully
+// qualified name, since a dial writes the name as it was configured.
+func RedactNodeAddress(text, nodeURL string) string {
+	text = utils.RedactSecrets(text)
+	if host := nodeHostName(nodeURL); host != "" {
+		text = nodeHostInText(host).ReplaceAllString(text, "${1}[address]")
+	}
+	return RedactSocketAddresses(text)
+}
+
+// nodeHostInText matches host where text names the node by it; group 1 is the text kept in front of
+// it. A host with a dot in its name is matched wherever it stands as a whole word. A single-label
+// host, such as a compose service's name, is a word other text may use too: a gRPC package in the
+// caller's method name, or a word the error rows read, such as "host" in "no such host". It is
+// matched only where a dial or a TLS check names a host: after "lookup " or "://", in front of its
+// port, and where Go's certificate check names the host it wanted ("…, not <host>", "…wanted to
+// match <host>"). A certificate's own names, which that check lists ("valid for a, b"), are the
+// certificate's and are kept.
+//
+// Each host's pattern is compiled once: the hosts are the configured node urls', so the cache is as
+// small as the configuration.
+func nodeHostInText(host string) *regexp.Regexp {
+	if cached, found := nodeHostPatterns.Load(host); found {
+		if pattern, isPattern := cached.(*regexp.Regexp); isPattern {
+			return pattern
+		}
+	}
+	quoted := regexp.QuoteMeta(host)
+	var pattern *regexp.Regexp
+	if strings.Contains(host, ".") {
+		pattern = regexp.MustCompile(`(?i)()\b` + quoted + `\b(?:\.?:\d+\b)?`)
+	} else {
+		pattern = regexp.MustCompile(`(?i)(\blookup |://|, not |wanted to match )` + quoted + `\b\.?(?::\d+\b)?|\b` + quoted + `\.?:\d+\b`)
+	}
+	stored, _ := nodeHostPatterns.LoadOrStore(host, pattern)
+	if storedPattern, isPattern := stored.(*regexp.Regexp); isPattern {
+		return storedPattern
+	}
+	return pattern
+}
+
+// nodeHostPatterns holds nodeHostInText's pattern for each host.
+var nodeHostPatterns sync.Map
+
+// nodeHostName is the host nodeURL names, read as utils.RedactURL reads it, with or without a
+// scheme, and without the dot that ends a fully qualified name. It is "" for an IP address, which
+// RedactSocketAddresses replaces wherever it appears.
+func nodeHostName(nodeURL string) string {
+	host := nodeURL
+	if i := strings.Index(host, "://"); i >= 0 {
+		host = host[i+3:]
+	}
+	if i := strings.IndexAny(host, "/?#"); i >= 0 {
+		host = host[:i]
+	}
+	if i := strings.LastIndex(host, "@"); i >= 0 {
+		host = host[i+1:]
+	}
+	if name, _, err := net.SplitHostPort(host); err == nil {
+		host = name
+	}
+	if net.ParseIP(strings.Trim(host, "[]")) != nil {
+		return ""
+	}
+	return strings.TrimSuffix(host, ".")
+}
+
+// WithoutNodeAddress returns err with its text passed through RedactNodeAddress, or err itself when
+// there is nothing to replace. errors.Is and errors.As still reach err, and status.FromError its gRPC
+// code, with the replaced text as the message.
+func WithoutNodeAddress(err error, nodeURL string) error {
+	if err == nil {
+		return nil
+	}
+	text := err.Error()
+	if redacted := RedactNodeAddress(text, nodeURL); redacted != text {
+		return &nodeAddressRedactedError{text: redacted, cause: err}
+	}
+	return err
+}
+
+// nodeAddressRedactedError is an error whose text WithoutNodeAddress replaced.
+type nodeAddressRedactedError struct {
+	text  string
+	cause error
+}
+
+func (e *nodeAddressRedactedError) Error() string { return e.text }
+
+func (e *nodeAddressRedactedError) Unwrap() error { return e.cause }
 
 // stringConnectionFallback is one row of the string-fallback table used by
 // detectConnectionErrorFromString. The first matching row wins, so ordering
@@ -1179,8 +1762,10 @@ func (r stringConnectionFallback) matches(msg string) bool {
 //     status errors ("rpc error: code = DeadlineExceeded desc = ...") do NOT
 //     match here — those carry a *remote* deadline and must fall through to
 //     transport-scoped Tier-1 classification.
-//  2. HTTP/2 GOAWAY is checked before the broader "connection reset" catch so
-//     the ENHANCE_YOUR_CALM carve-out lands on the right row.
+//  2. ENHANCE_YOUR_CALM is read first among the HTTP/2 rows, ahead of GOAWAY and "stream
+//     error", which read a reset, and a GOAWAY for a stream the server never received ahead of
+//     any other ENHANCE_YOUR_CALM. GOAWAY is checked before the broader "connection reset"
+//     catch, and leaves ENHANCE_YOUR_CALM out, so a reply that quotes it is no connection fault.
 //  3. Refused / unreachable / reset / termination are mutually exclusive in
 //     practice — each maps a distinct proxy/sidecar shape — but ordering is
 //     preserved explicitly here so a future contributor doesn't have to infer
@@ -1219,8 +1804,25 @@ var stringConnectionFallbacks = []stringConnectionFallback{
 		mustNotContain: []string{"rpc error"},
 		result:         RouterErrorContextCanceled,
 	},
-	// HTTP/2 GOAWAY closes the whole connection. Exclude ENHANCE_YOUR_CALM —
-	// that's a server-side rate-limit signal handled by the transport matchers.
+	// HTTP/2 GOAWAY or RST_STREAM with ENHANCE_YOUR_CALM is the server telling us to slow down: a
+	// rate refusal, held off and not scored. These rows read net/http's own three texts for it, so no
+	// node reply reaches them (transportOnly), and neither does grpc-go's wording of the same frame
+	// ("received prior goaway: code: ENHANCE_YOUR_CALM", "stream terminated by RST_STREAM with error
+	// code: ENHANCE_YOUR_CALM"), which gRPC reads as it did (MAG-5865). Ahead of the GOAWAY and
+	// "stream error" rows, which read a reset (MAG-5487).
+	//
+	// "Transport received GOAWAY from server" is what net/http writes for a stream above the GOAWAY's
+	// last stream id, one the server never received (http2ClientConn.setGoAway): no node saw the
+	// request, so a write refused this way did not run. A stream reset, or a GOAWAY that closed the
+	// connection with the stream in flight, arrives on a stream the server took, and its own verdict
+	// keeps a reset's MayHaveReachedNode: a write cut off this way may have run, and its outcome is
+	// unclear.
+	{mustContain: []string{"transport received goaway from server", "errcode:enhance_your_calm"}, result: RouterErrorNodeRateLimited, transportOnly: true},
+	{mustContain: []string{"server sent goaway and closed the connection", "errcode=enhance_your_calm"}, result: RouterErrorNodeHTTP2RateLimited, transportOnly: true},
+	{mustContain: []string{"stream error: stream id", "; enhance_your_calm"}, result: RouterErrorNodeHTTP2RateLimited, transportOnly: true},
+	// HTTP/2 GOAWAY closes the whole connection. ENHANCE_YOUR_CALM is left out: the rows above read
+	// it from the transport, and a node's reply that quotes it, which DetectConnectionErrorInReplyText
+	// reads without them, names no connection fault.
 	{
 		mustContain:    []string{"goaway"},
 		mustNotContain: []string{"enhance_your_calm"},
@@ -1274,7 +1876,15 @@ func detectConnectionErrorFromString(msg string) *RouterError {
 // the transportOnly rows. The reply arrived, so the connection to the node worked; a reply is
 // only ever read as a connection fault through the rows that predate MAG-4242 item 5, exactly
 // as the results manager read it before those rows existed.
+//
+// An application's own text (applicationText) is never read as a connection fault: a failed
+// abci_query's log can say anything, and the results manager reads this ahead of ClassifyError, so
+// a log that names a connection fault would name the endpoint's connection in relay_end and in the
+// node-error log while the sender's verdict blames nobody.
 func DetectConnectionErrorInReplyText(text string) *RouterError {
+	if applicationText(text) {
+		return nil
+	}
 	msg := strings.ToLower(text)
 	for _, row := range stringConnectionFallbacks {
 		if !row.transportOnly && row.matches(msg) {
@@ -1318,4 +1928,15 @@ func IsClientCancellation(err error, ctx context.Context) bool {
 		return true
 	}
 	return errors.Is(err, context.DeadlineExceeded) && CallerDeadlinePassed(ctx, time.Now())
+}
+
+// RateLimitWording reports whether message says "rate limit" or "too many requests", in any case:
+// the node's words the generic JSON-RPC wording rows read as a rate limit on every chain. Those rows
+// go in the release that ships MAG-5248 items 2 and 3 (MAG-5487); the router's own head and
+// block-hash reads keep reading the words where no row named the error
+// (chainlib.RateLimitedErrorBody), where a hold-off recorded by mistake costs a poll and a rate
+// refusal missed refuses the url at verification (MAG-4165).
+func RateLimitWording(message string) bool {
+	lowered := strings.ToLower(message)
+	return strings.Contains(lowered, "rate limit") || strings.Contains(lowered, "too many requests")
 }

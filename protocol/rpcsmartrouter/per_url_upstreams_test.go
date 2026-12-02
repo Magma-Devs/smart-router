@@ -14,9 +14,10 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
+	"github.com/magma-Devs/smart-router/protocol/chainlibtest/fixture"
 	commonlib "github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
-	"github.com/magma-Devs/smart-router/protocol/statetracker"
+	"github.com/magma-Devs/smart-router/protocol/staticspec"
 	"github.com/stretchr/testify/require"
 )
 
@@ -41,7 +42,15 @@ const (
 	upWrongChain = "wrongchain"
 	// pruned ETH1 node that answers another chain's id: fails chain-id and archive
 	upPrunedWrongChain = "prunedwrongchain"
+	// full ETH1 node that serves the debug add-on, but holds the debug check's request
+	// until the caller gives up
+	upDebugHang = "debughang"
+	// full ETH1 node that holds every eth_blockNumber until the caller gives up
+	upHeadHang = "headhang"
 )
+
+// heldMethod is the one method a personality holds until the caller gives up.
+var heldMethod = map[string]string{upDebugHang: "debug_getRawHeader", upHeadHang: "eth_blockNumber"}
 
 const upLatest = 0x1400000
 
@@ -94,7 +103,7 @@ type fakeUpstreams struct {
 func newFakeUpstreams(t *testing.T) *fakeUpstreams {
 	t.Helper()
 	// Connectors these tests dial log from their own goroutines as they shut down.
-	chainlib.UseMockLogLevel()
+	fixture.UseMockLogLevel()
 	u := &fakeUpstreams{seen: map[string][]string{}}
 	u.http = httptest.NewServer(http.HandlerFunc(u.serveHTTP))
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
@@ -187,6 +196,16 @@ func (u *fakeUpstreams) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			u.record("http", r.URL.Path, raw)
 			w.WriteHeader(http.StatusTooManyRequests)
 			_, _ = w.Write([]byte(`{"error":"too many requests"}`))
+			return
+		}
+	case upDebugHang, upHeadHang:
+		var request map[string]any
+		if json.Unmarshal(raw, &request) == nil && request["method"] == heldMethod[u.personalityOf(r.URL.Path)] {
+			u.record("http", r.URL.Path, raw)
+			select {
+			case <-r.Context().Done():
+			case <-time.After(time.Minute):
+			}
 			return
 		}
 	}
@@ -293,7 +312,8 @@ func liveParser(t *testing.T, chainID string, skipWebsocket bool) chainlib.Chain
 	require.NoError(t, err)
 	parser.SetSkipWebsocketVerification(skipWebsocket)
 	endpoint := routersession.RPCEndpoint{ChainID: chainID, ApiInterface: "jsonrpc"}
-	require.NoError(t, statetracker.RegisterForSpecUpdatesOrSetStaticSpecsWithToken(t.Context(), parser, []string{"../../specs/"}, endpoint, "", ""))
+	_, err = staticspec.Load(t.Context(), parser, []string{"../../specs/"}, endpoint, "", "")
+	require.NoError(t, err)
 	return parser
 }
 

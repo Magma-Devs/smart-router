@@ -140,7 +140,7 @@ func TestSendGRPCRelay_ConnectionCutDuringTheCallIsNoReply(t *testing.T) {
 			require.True(t, unhealthy, "the endpoint is counted, as for a reset on JSON-RPC")
 			require.Equal(t, routersession.EndpointDisableUnreachable, endpointDisableReasonFor(routerErr))
 
-			attempt := relayEndProtocolErrorAttempt(relaycore.RelayError{Err: err, RouterError: routerErr}, false)
+			attempt := relayEndProtocolErrorAttempt(relaycore.RelayError{Err: err, RouterError: routerErr}, false, nil)
 			require.Equal(t, attemptOutcomeTransportError, attempt.outcome, "relay_end reads no reply, not node_error")
 			require.Equal(t, tc.want.Name, attempt.errorCode)
 			require.NotRegexp(t, replyAddress, attempt.message, "no address in relay_end")
@@ -188,6 +188,17 @@ type grpcReplyLostNode struct{ name, addr string }
 // startGRPCRouterOverNodes is startRelayEndGRPCRouter with one provider per node, each named.
 func startGRPCRouterOverNodes(t *testing.T, apis string, nodes ...grpcReplyLostNode) *grpc.ClientConn {
 	t.Helper()
+	return startGRPCRouterOverTiers(t, "GRPCTEST", apis, nodes, nil)
+}
+
+// startGRPCRouterOverTiers is startGRPCRouterOverNodes for the chain chainID, whose error-registry
+// family reads the replies (SUI gets Sui's rows), with backups as the route's backup providers.
+func startGRPCRouterOverTiers(t *testing.T, chainID, apis string, primaries, backups []grpcReplyLostNode) *grpc.ClientConn {
+	return startGRPCRouterWithReceiveLimit(t, chainID, apis, primaries, backups, 0)
+}
+
+func startGRPCRouterWithReceiveLimit(t *testing.T, chainID, apis string, primaries, backups []grpcReplyLostNode, receiveLimit int) *grpc.ClientConn {
+	t.Helper()
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
 	}
@@ -196,7 +207,7 @@ func startGRPCRouterOverNodes(t *testing.T, apis string, nodes ...grpcReplyLostN
 
 	var spec spectypes.Spec
 	require.NoError(t, json.Unmarshal([]byte(`{
-      "index": "GRPCTEST", "name": "gRPC test", "enabled": true, "average_block_time": 1000,
+      "index": "`+chainID+`", "name": "gRPC test", "enabled": true, "average_block_time": 1000,
       "api_collections": [{
         "enabled": true,
         "collection_data": {"api_interface": "grpc", "internal_path": "", "type": "", "add_on": ""},
@@ -207,22 +218,27 @@ func startGRPCRouterOverNodes(t *testing.T, apis string, nodes ...grpcReplyLostN
 	require.NoError(t, err)
 	parser.SetSpec(spec)
 
-	rpcEndpoint := &routersession.RPCEndpoint{ChainID: "GRPCTEST", ApiInterface: spectypes.APIInterfaceGrpc}
-	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "GRPCTEST")
+	rpcEndpoint := &routersession.RPCEndpoint{ChainID: chainID, ApiInterface: spectypes.APIInterfaceGrpc}
+	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, chainID)
 	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
 	providers := map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	backupProviders := map[uint64]*routersession.ConsumerSessionsWithProvider{}
 	names := []string{}
-	for i, node := range nodes {
-		nodeUrl := common.NodeUrl{Url: "grpc://" + node.addr, GrpcConfig: common.GrpcConfig{AllowInsecure: true, ReflectionTimeout: time.Second}}
+	for i, node := range append(append([]grpcReplyLostNode{}, primaries...), backups...) {
+		nodeUrl := common.NodeUrl{Url: "grpc://" + node.addr, GrpcConfig: common.GrpcConfig{AllowInsecure: true, ReflectionTimeout: time.Second, MaxReceiveMessageSize: receiveLimit}}
 		connection, err := routersession.NewDirectRPCConnection(ctx, nodeUrl, 5, "")
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = connection.Close() })
 		provider := routersession.NewConsumerSessionWithProvider(node.name, []*routersession.Endpoint{{NetworkAddress: nodeUrl.Url, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}}, 100000, 1, 1)
 		provider.StaticProvider = true
-		providers[uint64(i)] = provider
+		if i < len(primaries) {
+			providers[uint64(i)] = provider
+		} else {
+			backupProviders[uint64(i)] = provider
+		}
 		names = append(names, node.name)
 	}
-	require.NoError(t, csm.UpdateAllProviders(1, providers, map[uint64]*routersession.ConsumerSessionsWithProvider{}))
+	require.NoError(t, csm.UpdateAllProviders(1, providers, backupProviders))
 	csm.SetConfiguredProviderNames(names)
 	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
 	require.NoError(t, err)
@@ -234,7 +250,7 @@ func startGRPCRouterOverNodes(t *testing.T, apis string, nodes ...grpcReplyLostN
 		rpcSmartRouterLogs: logs,
 	}
 
-	listenEndpoint := &routersession.RPCEndpoint{NetworkAddress: "127.0.0.1:0", ChainID: "GRPCTEST", ApiInterface: spectypes.APIInterfaceGrpc}
+	listenEndpoint := &routersession.RPCEndpoint{NetworkAddress: "127.0.0.1:0", ChainID: chainID, ApiInterface: spectypes.APIInterfaceGrpc}
 	listener := chainlib.NewGrpcChainListener(ctx, listenEndpoint, server, healthyReporter{}, logs, parser)
 	listenerDone := make(chan struct{})
 	go func() {
@@ -260,13 +276,29 @@ func replyLostAPI(stateful int) string {
 	return fmt.Sprintf(`{"name": %q, "enabled": true, "compute_units": 10, "category": {"deterministic": false, "stateful": %d}}`, replyLostMethod, stateful)
 }
 
-// callRouter makes one call through the router's listener; pin names the provider to ask first.
-func callRouter(t *testing.T, client *grpc.ClientConn, pin string) (*wrapperspb.Int64Value, metadata.MD, error) {
+// callRouter makes one call through the router's listener; askFirst names the provider to ask
+// first. It is sent as router-select-provider with router-select-provider-allow-retry: true, so
+// the selection holds for the first attempt only and a retry may reach another provider. Without
+// the allow-retry header the selection is a strict pin and the request ends on that provider
+// (MAG-5711).
+func callRouter(t *testing.T, client *grpc.ClientConn, askFirst string) (*wrapperspb.Int64Value, metadata.MD, error) {
+	t.Helper()
+	if askFirst == "" {
+		return callRouterWith(t, client)
+	}
+	return callRouterWith(t, client,
+		common.SELECT_PROVIDER_HEADER_NAME, askFirst,
+		common.SELECT_PROVIDER_ALLOW_RETRY_HEADER_NAME, "true")
+}
+
+// callRouterWith makes one call through the router's listener with the given request headers, as
+// name and value pairs.
+func callRouterWith(t *testing.T, client *grpc.ClientConn, headers ...string) (*wrapperspb.Int64Value, metadata.MD, error) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	if pin != "" {
-		ctx = metadata.AppendToOutgoingContext(ctx, common.SELECT_PROVIDER_HEADER_NAME, pin)
+	if len(headers) > 0 {
+		ctx = metadata.AppendToOutgoingContext(ctx, headers...)
 	}
 	reply := &wrapperspb.Int64Value{}
 	var trailer metadata.MD
@@ -337,7 +369,26 @@ func TestGRPCListener_CutProviderIsRetriedOnTheNext(t *testing.T) {
 	reply, _, err := callRouter(t, client, "node-cut")
 	require.NoError(t, err)
 	require.Equal(t, int64(1), reply.GetValue(), "the second provider's answer")
-	require.Equal(t, int32(1), cutNode.calls.Load(), "the pinned provider was asked first")
+	require.Equal(t, int32(1), cutNode.calls.Load(), "the selected provider was asked first")
+}
+
+// MAG-5711: the same cut, with a plain router-select-provider and no allow-retry header. The
+// selection is a strict pin, so the request ends on the selected provider: the client gets the
+// router's reply for "no provider answered", and the second provider is never asked.
+func TestGRPCListener_CutSelectedProviderEndsTheRequestWithoutAllowRetry(t *testing.T) {
+	cutAddr, cutNode := startCuttingGRPCNode(t, replyLostCut{reset: true})
+	var goodCalls atomic.Int32
+	goodAddr := startStalledReflectionNodeAnswering(t, func(string, []byte) ([]byte, error) {
+		goodCalls.Add(1)
+		return []byte{0x08, 0x01}, nil
+	})
+	client := startGRPCRouterOverNodes(t, replyLostAPI(common.NO_STATE), grpcReplyLostNode{"node-cut", cutAddr}, grpcReplyLostNode{"node-good", goodAddr})
+
+	_, trailer, err := callRouterWith(t, client, common.SELECT_PROVIDER_HEADER_NAME, "node-cut")
+	requireRouterNoAnswer(t, err, trailer)
+	time.Sleep(200 * time.Millisecond)
+	require.Equal(t, int32(1), cutNode.calls.Load(), "the selected provider was asked once")
+	require.Zero(t, goodCalls.Load(), "no other provider may serve a strict pin")
 }
 
 // Ticket test 7: a node that really answers UNAVAILABLE is passed on as the node's reply.
