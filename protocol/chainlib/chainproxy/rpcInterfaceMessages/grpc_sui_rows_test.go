@@ -46,7 +46,7 @@ func TestSuiGRPCWriteRows(t *testing.T) {
 		{"G-W8 with no message", codes.ResourceExhausted, "", mayHaveRun, common.RouterErrorNodeRateLimited},
 		{"G-W9 the node failed", codes.Internal, "TransactionDriver internal error: storage error.", mayHaveRun, nil},
 		{"G-W9 except a body no handler could decode", codes.Internal, "failed to decode Protobuf message: buffer underflow", rejected, nil},
-		{"a vendor's 429 inside UNAVAILABLE is a throttle", codes.Unavailable, "unexpected HTTP status code received from server: 429 (Too Many Requests)", rejected, nil},
+		{"a vendor's 429 inside UNAVAILABLE may have run, as a 429 on every interface", codes.Unavailable, "unexpected HTTP status code received from server: 429 (Too Many Requests)", mayHaveRun, nil},
 		{"G-W6 whose last error names a rate limit is still the node's", codes.Unavailable, "Transaction timed out before finality could be reached. Attempts: 4 & timeout: 90s. Last error: Too many requests", mayHaveRun, nil},
 		{"a gateway's 502 may have reached the node", codes.Unavailable, "unexpected HTTP status code received from server: 502 (Bad Gateway)", mayHaveRun, nil},
 		{"a reply over the router's own size limit ran", codes.ResourceExhausted, "grpc: received message larger than max (9000000 vs. 4194304)", mayHaveRun, nil},

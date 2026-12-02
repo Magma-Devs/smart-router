@@ -433,6 +433,10 @@ func (apil *GrpcChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 		apil.logger.AddMetricForGrpc(metricsData, err, &metadataValues)
 
 		if err != nil {
+			var unclear *common.GRPCWriteOutcomeUnknownError
+			if errors.As(err, &unclear) {
+				return nil, convertRelayMetaDataToMDMetaData(relayReply.GetMetadata()), status.Error(codes.Unknown, unclear.Message)
+			}
 			if message, ok := refusedRequestMessage(err); ok {
 				// The router refused the request itself, so it is the caller's to fix:
 				// INVALID_ARGUMENT, the status gRPC gives a wrong request, with one fixed sentence
