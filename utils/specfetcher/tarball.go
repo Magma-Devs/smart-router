@@ -4,12 +4,15 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"path"
 	"sort"
 	"strings"
+	"syscall"
 
 	types "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils"
@@ -42,11 +45,28 @@ func (f *Fetcher) fetchTarball(ctx context.Context, tarballURL, pathInRepo strin
 
 	result, err := extractSpecsFromTarGz(resp.Body, pathInRepo)
 	if err != nil {
+		if fetchCtx.Err() != nil && SourceFailureReason(err) == ReasonNotArchive {
+			// The body stopped arriving: the fetch's deadline cut it off, whatever the reader made of
+			// the bytes it had.
+			return Result{}, NewSourceError(ReasonHostUnreachable, err)
+		}
 		return Result{}, err
 	}
 
 	logLoadedSpecs(result.Specs)
 	return result, nil
+}
+
+// bodyReadReason is the reason a failure reading an archive's body counts under: a body the host
+// stopped sending (a network error, a deadline, a connection cut short) is host_unreachable, and
+// anything else is a body that is no gzipped tarball.
+func bodyReadReason(err error) string {
+	var netErr net.Error
+	if errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.As(err, &netErr) {
+		return ReasonHostUnreachable
+	}
+	return ReasonNotArchive
 }
 
 // extractSpecsFromTarGz streams a gzipped tarball and parses every .json spec
@@ -56,7 +76,7 @@ func (f *Fetcher) fetchTarball(ctx context.Context, tarballURL, pathInRepo strin
 func extractSpecsFromTarGz(r io.Reader, pathInRepo string) (Result, error) {
 	gz, err := gzip.NewReader(r)
 	if err != nil {
-		return Result{}, NewSourceError(ReasonNotArchive, fmt.Errorf("failed to decompress tarball: %w", err))
+		return Result{}, NewSourceError(bodyReadReason(err), fmt.Errorf("failed to decompress tarball: %w", err))
 	}
 	defer gz.Close()
 
@@ -71,7 +91,7 @@ func extractSpecsFromTarGz(r io.Reader, pathInRepo string) (Result, error) {
 			break
 		}
 		if err != nil {
-			return Result{}, NewSourceError(ReasonNotArchive, fmt.Errorf("failed to read tarball: %w", err))
+			return Result{}, NewSourceError(bodyReadReason(err), fmt.Errorf("failed to read tarball: %w", err))
 		}
 		if header.Typeflag == tar.TypeXGlobalHeader {
 			if comment := header.PAXRecords["comment"]; isCommitID(comment) {
@@ -91,7 +111,7 @@ func extractSpecsFromTarGz(r io.Reader, pathInRepo string) (Result, error) {
 
 		content, err := io.ReadAll(tarReader)
 		if err != nil {
-			return Result{}, NewSourceError(ReasonNotArchive, fmt.Errorf("failed to read %s from tarball: %w", header.Name, err))
+			return Result{}, NewSourceError(bodyReadReason(err), fmt.Errorf("failed to read %s from tarball: %w", header.Name, err))
 		}
 
 		fileSpecs, err := parseSpecProposal(content)

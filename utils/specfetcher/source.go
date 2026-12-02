@@ -10,8 +10,9 @@ import (
 // The reasons a spec source fails as a whole (PRD §5.6). The router then boots on the specs its
 // image bundles and counts smartrouter_spec_source_fallback_total{reason} (MAG-5601).
 const (
-	// ReasonHostUnreachable: no answer from the host (connection refused, DNS, timeout), or an HTTP
-	// status other than 404.
+	// ReasonHostUnreachable: no answer from the host (connection refused, DNS, timeout), an HTTP
+	// status other than 404, or a body the host stopped sending partway. The router also counts a
+	// local path it may not read under it.
 	ReasonHostUnreachable = "host_unreachable"
 	// ReasonRefNotFound: the host answered 404, or a local path does not exist.
 	ReasonRefNotFound = "ref_not_found"
@@ -66,6 +67,7 @@ type Result struct {
 	// listing API served the specs.
 	Commit string
 	// FailedFiles are the spec files that could not be read or parsed, by file name
-	// ("ethereum.json"). Their siblings loaded.
+	// ("ethereum.json"): the fetch reads only the folder's direct children, so the name is the path
+	// in the folder, as keeper.SpecSource names a local folder's files. Their siblings loaded.
 	FailedFiles []string
 }

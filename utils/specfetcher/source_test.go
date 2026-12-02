@@ -7,6 +7,7 @@ import (
 	"context"
 	"net/http"
 	"net/url"
+	"strconv"
 	"testing"
 	"time"
 
@@ -176,4 +177,47 @@ func TestFetchSource_AHostThatRefusesIsUnreachable(t *testing.T) {
 	_, err = closed.FetchSource(context.Background(), "https://github.com/user/repo/tree/main/")
 	require.Error(t, err)
 	require.Equal(t, ReasonHostUnreachable, SourceFailureReason(err), "%v", err)
+}
+
+// A host that stops sending the archive partway is unreachable, not a host that served no archive:
+// one that stalls past the timeout, and one that closes the connection short of the body it
+// announced. The listing is rate-limited, so the archive's reason is the source's.
+func TestFetchSource_AnArchiveCutOffPartwayIsUnreachable(t *testing.T) {
+	tarball := buildTarballWithCommit(t, "repo-main", testCommit, map[string][]byte{
+		"ethereum.json": bytes.Repeat([]byte(" "), 64<<10),
+	})
+	half := tarball[:len(tarball)/2]
+	cases := []struct {
+		name    string
+		archive func(w http.ResponseWriter, r *http.Request)
+	}{
+		{name: "stalls past the timeout", archive: func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write(half)
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			<-r.Context().Done()
+		}},
+		{name: "closes short of the body", archive: func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", strconv.Itoa(len(tarball)))
+			_, _ = w.Write(half)
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fetcher := newTestFetcher(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/user/repo/tar.gz/main" {
+					tc.archive(w, r)
+					return
+				}
+				http.Error(w, "rate limited", http.StatusForbidden)
+			}))
+			fetcher.config.APITimeout = 200 * time.Millisecond
+			fetcher.config.FileFetchTimeout = 200 * time.Millisecond
+
+			_, err := fetcher.FetchSource(context.Background(), "https://github.com/user/repo/tree/main/")
+			require.Error(t, err)
+			require.Equal(t, ReasonHostUnreachable, SourceFailureReason(err), "%v", err)
+		})
+	}
 }
