@@ -263,3 +263,55 @@ a value to `outcome` or to an attempt's `outcome` bumps it.
 | --- | --- |
 | 1 | First version (MAG-4400). |
 | 2 | `status` on a failed relay is the status the client gets: the upstream's own status when an upstream answered, `502` when every attempt failed in transport. Schema 1 wrote `0` when every attempt failed in transport (MAG-4218). |
+
+### gRPC write verdicts
+
+For a unary transaction send, `Router-Write-Outcome` reports `accepted`, `unknown`,
+`rejected`, or `not_sent` across the single provider fan-out. An accepted copy wins;
+otherwise any copy that may have run makes the verdict unknown. Only transport
+proof that no stream opened permits `not_sent`. The router never resends a write.
+An ambiguous write returns gRPC `UNKNOWN` with `OUTCOME_UNKNOWN` and lookup advice,
+including `Router-Tx-Hash` when available. The audit event records `write_unknown`
+and status `2`, while each attempt retains the node's original status and message.
+
+Sui uses its bundled write rows and an 80-second attempt budget. Its hash comes
+from the selected reply or the request's BCS transaction bytes; structured requests
+without BCS can have no computed hash. Cosmos `BroadcastTx` reads `tx_response`
+without reflection and falls back to SHA-256 of the request's `tx_bytes` for its hash.
+An in-block response, code 0, or code 19 is accepted; SDK code 5 is rejected;
+other nonzero codes remain unknown. Code 19 (already in the mempool) still waits
+for the other copies, as a refusal does: the copy that takes the transaction
+(code 0) is the reply when one comes, and otherwise the client gets a code-19
+copy, with status OK and `accepted`. The reply's headers name the copy it carries.
+
+Without a matching chain status row, `PERMISSION_DENIED` and `UNAUTHENTICATED`
+are rejected, and so is `RESOURCE_EXHAUSTED` for a request over the node's own
+receive limit. Any other `RESOURCE_EXHAUSTED` is a rate limit and may have run,
+as a 429 does on every interface: a gateway can throttle after it passed the
+write on, and can answer `RESOURCE_EXHAUSTED` itself. Sui's rows read a vendor
+edge's HTTP 429 the same way. `INVALID_ARGUMENT` retains the upstream response
+without an outcome header.
+
+Concordium `SendBlockItem` also falls back to SHA-256 of `raw_block_item` (field 5),
+the canonical block-item bytes emitted by Concordium SDKs. Both binary requests
+and protobuf JSON byte fields are supported. Legacy structured Concordium fields
+are not hashed as protobuf: that would produce an id the chain does not recognize.
+They require canonical chain serialization before a request-derived hash can be
+reported. The router leaves the hash empty when no such bytes or reply hash exist.
+
+Upstream gRPC nodes can optionally set `grpc-config.max-receive-message-size` in
+bytes; zero retains the default 512 MiB limit.
+
+For the three bundled transaction methods, the upstream unary call reads the gRPC
+message envelope and the server's actual `grpc-status` separately over HTTP/2.
+A local receive/decompression limit is a lost reply and cannot become a node
+refusal, even when the node's OK trailer has already arrived. A node-sent status
+retains its provenance even when its text is identical to a local limit error.
+Both compressed and decompressed sizes are bounded by the configured receive
+limit. TLS, client certificates, auth headers, deadlines, and binary metadata
+follow the endpoint configuration.
+
+Each transaction copy uses a dedicated connection and one stream, with no
+transport reconnect/replay. This adds connection setup to a write's latency;
+reads and reflection retain the grpc-go pool. A reset or lost reply ends that
+copy as potentially submitted rather than replaying it on a replacement stream.
