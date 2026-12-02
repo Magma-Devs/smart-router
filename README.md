@@ -284,7 +284,7 @@ Smart Router ships with specs for **120+ chain networks** — EVM L1s and L2s, C
 | Agoric Testnet | AGRT | gRPC, REST, Tendermint RPC |
 | Aptos Mainnet | APT1 | REST |
 | Arbitrum Mainnet | ARBITRUM | JSON-RPC |
-| Arbitrum Nova Testnet | ARBITRUMN | JSON-RPC |
+| Arbitrum Nova Mainnet | ARBITRUMN | JSON-RPC |
 | Arbitrum Sepolia Testnet | ARBITRUMS | JSON-RPC |
 | Avalanche C Chain Mainnet | AVALANCHEC | JSON-RPC |
 | Avalanche C Chain Testnet | AVALANCHECT | JSON-RPC |
@@ -296,9 +296,8 @@ Smart Router ships with specs for **120+ chain networks** — EVM L1s and L2s, C
 | Axelar Testnet | AXELART | gRPC, REST, Tendermint RPC |
 | Base Mainnet | BASE | JSON-RPC |
 | Base Sepolia Testnet | BASES | JSON-RPC |
-| Berachain Artio Mainnet | BERA | JSON-RPC |
-| Berachain Artio Testnet | BERAT | JSON-RPC |
 | Berachain Bartio Testnet | BERAT2 | JSON-RPC |
+| Berachain Mainnet | BERA | JSON-RPC |
 | Bitcoin | BTC | JSON-RPC |
 | Bitcoin Cash Mainnet | BCH | JSON-RPC |
 | Bitcoin Cash Testnet | BCHT | JSON-RPC |
@@ -350,7 +349,7 @@ Smart Router ships with specs for **120+ chain networks** — EVM L1s and L2s, C
 | Litecoin Testnet | LTCT | JSON-RPC |
 | Manta Pacific Mainnet | MANTAPACIFIC | JSON-RPC |
 | Manta Pacific Testnet | MANTAPACIFICT | JSON-RPC |
-| Mantle Testnet | MANTLE | JSON-RPC |
+| Mantle Mainnet | MANTLE | JSON-RPC |
 | Monad Mainnet | MONAD | JSON-RPC |
 | Monad Testnet | MONADT | JSON-RPC |
 | Moralis Advanced API | MORALIS | REST |
@@ -374,8 +373,8 @@ Smart Router ships with specs for **120+ chain networks** — EVM L1s and L2s, C
 | Secret Testnet | SECRETP | gRPC, REST, Tendermint RPC |
 | Side Testnet | SIDET | gRPC, REST, Tendermint RPC |
 | Solana Mainnet | SOLANA | JSON-RPC |
-| Sonic Blaze Testnet | SONICT | JSON-RPC |
 | Sonic Mainnet | SONIC | JSON-RPC |
+| Sonic Testnet | SONICT | JSON-RPC |
 | Stargaze Mainnet | STRGZ | gRPC, REST, Tendermint RPC |
 | Stargaze Testnet | STRGZT | gRPC, REST, Tendermint RPC |
 | Starknet Mainnet | STRK | JSON-RPC |
@@ -385,7 +384,7 @@ Smart Router ships with specs for **120+ chain networks** — EVM L1s and L2s, C
 | Stride Mainnet | STRIDE | gRPC, REST, Tendermint RPC |
 | Stride Testnet | STRIDET | gRPC, REST, Tendermint RPC |
 | Subsquid-Powered Subgraph | SQDSUBGRAPH | REST |
-| Sui Devnet | SUIT | JSON-RPC |
+| Sui Testnet | SUIT | JSON-RPC |
 | Tezos Mainnet | TEZOS | REST |
 | Tezos Shadownet Testnet | TEZOST | REST |
 | TON Mainnet | TON | REST |
