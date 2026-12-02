@@ -49,7 +49,7 @@ func archiveCheckSpecFile(t *testing.T) string {
 // method and reads the height its node answers against value, and the collection's extensions.
 func blockCheckSpecFile(t *testing.T, index string, value map[string]any, extensions []any) string {
 	t.Helper()
-	raw, err := os.ReadFile("../../specs/grpctest.json")
+	raw, err := os.ReadFile("../../testdata/specs/grpctest.json")
 	require.NoError(t, err)
 	var file struct {
 		Proposal struct {

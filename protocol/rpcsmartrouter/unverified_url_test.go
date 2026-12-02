@@ -212,7 +212,7 @@ func TestWritesCrossValidationWinner(t *testing.T) {
 // method, and returns its path. A node that serves no reflection gives no definition of the method.
 func heldSpecFile(t *testing.T) string {
 	t.Helper()
-	raw, err := os.ReadFile("../../specs/grpctest.json")
+	raw, err := os.ReadFile("../../testdata/specs/grpctest.json")
 	require.NoError(t, err)
 	var file struct {
 		Proposal struct {

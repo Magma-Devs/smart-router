@@ -120,7 +120,7 @@ func NewSmartRouterRelayStateMachineWithPolicy(
 				}
 			}
 			for _, policyMethod := range policyMethods {
-				if eff, applies := resolver.Resolve(chainID, apiInterface, policyMethod, caller, callerPresent); applies {
+				if eff, applies := resolver.ResolveForRequest(chainID, apiInterface, policyMethod, chainlib.GetAddon(protocolMessage), common.GetExtensionNames(protocolMessage.GetExtensions()), caller, callerPresent); applies {
 					if cvOverride == nil || stricterCrossValidation(eff, *cvOverride) {
 						cvOverride = &eff
 					}

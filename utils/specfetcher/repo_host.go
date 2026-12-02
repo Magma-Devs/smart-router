@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"strings"
 
-	types "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils"
 )
 
@@ -39,25 +38,35 @@ type repoListingEntry struct {
 // fetchFromRepo fetches all specs from one repository. It first downloads the
 // repository archive — a single request outside the host's metered REST API —
 // and falls back to the listing flow if the archive fetch fails.
-func (f *Fetcher) fetchFromRepo(ctx context.Context, host repoHost, info *RepoInfo) (map[string]types.Spec, error) {
-	specs, tarballErr := f.fetchTarball(ctx, host.tarballURL(info), info.Path, host.setHeaders)
+//
+// When both fail, the source fails as a whole with the archive's reason: the archive is the source
+// itself, the listing a way around a host that would not serve it.
+func (f *Fetcher) fetchFromRepo(ctx context.Context, host repoHost, info *RepoInfo) (Result, error) {
+	result, tarballErr := f.fetchTarball(ctx, host.tarballURL(info), info.Path, host.setHeaders)
 	if tarballErr == nil {
-		return specs, nil
+		return result, nil
 	}
 
 	utils.FormatWarning(host.name+" "+host.archive+" fetch failed, falling back to "+host.listingAPI, tarballErr,
 		utils.LogAttr("repo", info.ProjectPath))
 
-	specs, apiErr := f.fetchFromRepoAPI(ctx, host, info)
+	result, apiErr := f.fetchFromRepoAPI(ctx, host, info)
 	if apiErr != nil {
-		return nil, fmt.Errorf("%s fetch failed (tarball: %v): %w", host.name, tarballErr, apiErr)
+		reason := SourceFailureReason(tarballErr)
+		if reason == "" {
+			reason = SourceFailureReason(apiErr)
+		}
+		if reason == "" {
+			reason = ReasonHostUnreachable
+		}
+		return Result{}, NewSourceError(reason, fmt.Errorf("%s fetch failed (tarball: %v): %w", host.name, tarballErr, apiErr))
 	}
-	return specs, nil
+	return result, nil
 }
 
 // fetchFromRepoAPI fetches all specs via the host's listing API — one
 // rate-limited listing call plus one download per file.
-func (f *Fetcher) fetchFromRepoAPI(ctx context.Context, host repoHost, info *RepoInfo) (map[string]types.Spec, error) {
+func (f *Fetcher) fetchFromRepoAPI(ctx context.Context, host repoHost, info *RepoInfo) (Result, error) {
 	apiURL := host.listingURL(info)
 
 	utils.FormatInfo("Fetching spec file list from "+host.name,
@@ -76,43 +85,43 @@ func (f *Fetcher) fetchFromRepoAPI(ctx context.Context, host repoHost, info *Rep
 
 	resp, err := f.doRequest(apiCtx, apiURL, host.setHeaders)
 	if err != nil {
-		return nil, fmt.Errorf("failed to fetch from %s API: %w", host.name, err)
+		return Result{}, NewSourceError(ReasonHostUnreachable, fmt.Errorf("failed to fetch from %s API: %w", host.name, err))
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("%s API error (status: %d, body: %s)", host.name, resp.StatusCode, string(body))
+		return Result{}, NewSourceError(statusReason(resp.StatusCode), fmt.Errorf("%s API error (status: %d, body: %s)", host.name, resp.StatusCode, string(body)))
 	}
 
-	fileURLs, err := parseRepoListing(resp.Body, host, info)
+	files, err := parseRepoListing(resp.Body, host, info)
 	if err != nil {
-		return nil, err
+		return Result{}, NewSourceError(ReasonNotArchive, err)
 	}
 
-	if len(fileURLs) == 0 {
-		return nil, fmt.Errorf("no .json spec files found in repository")
+	if len(files) == 0 {
+		return Result{}, NewSourceError(ReasonNoSpecParsed, fmt.Errorf("no .json spec files found in repository"))
 	}
 
 	utils.FormatInfo("Found spec files to fetch",
-		utils.LogAttr("file_count", len(fileURLs)))
+		utils.LogAttr("file_count", len(files)))
 
 	// Fetch all spec files in parallel
-	return f.fetchFilesParallel(ctx, fileURLs, host.setHeaders)
+	return f.fetchFilesParallel(ctx, files, host.setHeaders)
 }
 
-// parseRepoListing parses a directory listing and returns the download URLs of its .json files.
-func parseRepoListing(body io.Reader, host repoHost, info *RepoInfo) ([]string, error) {
-	var files []repoListingEntry
-	if err := json.NewDecoder(body).Decode(&files); err != nil {
+// parseRepoListing parses a directory listing and returns its .json files with their download URLs.
+func parseRepoListing(body io.Reader, host repoHost, info *RepoInfo) ([]listedFile, error) {
+	var entries []repoListingEntry
+	if err := json.NewDecoder(body).Decode(&entries); err != nil {
 		return nil, fmt.Errorf("failed to parse %s API response: %w", host.name, err)
 	}
 
-	var urls []string
-	for _, file := range files {
-		if file.Type == host.fileType && strings.HasSuffix(file.Name, ".json") {
-			urls = append(urls, host.fileURL(info, file))
+	var files []listedFile
+	for _, entry := range entries {
+		if entry.Type == host.fileType && strings.HasSuffix(entry.Name, ".json") {
+			files = append(files, listedFile{name: entry.Name, url: host.fileURL(info, entry)})
 		}
 	}
-	return urls, nil
+	return files, nil
 }

@@ -30,16 +30,16 @@ func TestBackupCountForRequest(t *testing.T) {
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, createNamedPairingList("primary-a"), backups))
 	ctx := context.Background()
 
-	require.Equal(t, 3, csm.BackupCountForRequest("", nil, ctx), "every backup serves the base collection")
-	require.Equal(t, 1, csm.BackupCountForRequest("archive", nil, ctx), "only backup-a serves the archive addon")
+	require.Equal(t, 3, csm.BackupCountForRequest("", nil, "", ctx), "every backup serves the base collection")
+	require.Equal(t, 1, csm.BackupCountForRequest("archive", nil, "", ctx), "only backup-a serves the archive addon")
 
 	csm.lock.Lock()
 	csm.blockedBackupProviders["backup-b"] = struct{}{}
 	csm.lock.Unlock()
-	require.Equal(t, 2, csm.BackupCountForRequest("", nil, ctx), "a backup blocked this epoch is not a candidate")
+	require.Equal(t, 2, csm.BackupCountForRequest("", nil, "", ctx), "a backup blocked this epoch is not a candidate")
 
 	ignored := &ignoredProviders{providers: make(map[string]struct{}), currentEpoch: firstEpochHeight}
-	picked, err := csm.getValidConsumerSessionsWithProviderFromBackupProviderList(ctx, 3, ignored, cuForFirstRequest, servicedBlockNumber, "", nil, 0, NewUsedProviders(nil))
+	picked, err := csm.getValidConsumerSessionsWithProviderFromBackupProviderList(ctx, 3, ignored, cuForFirstRequest, servicedBlockNumber, "", nil, nil, 0, NewUsedProviders(nil))
 	require.NoError(t, err)
-	require.Len(t, picked, csm.BackupCountForRequest("", nil, ctx), "the guard counts exactly what the selector picks")
+	require.Len(t, picked, csm.BackupCountForRequest("", nil, "", ctx), "the guard counts exactly what the selector picks")
 }

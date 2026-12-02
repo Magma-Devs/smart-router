@@ -219,6 +219,9 @@ func (rpcss *RPCSmartRouterServer) ServeRPCRequests(
 		primaryCount += len(group)
 	}
 	cvResolver.SetParticipantCounts(primaryCount, primaryCount+sessionManager.BackupProviderCount())
+	// A provider whose node urls' methods lists keep a method off is left out of "primary"/"all" for
+	// that method, as the request-time guard leaves it out of the method's candidates (MAG-5857).
+	cvResolver.SetMethodGaps(sessionManager.ProvidersLackingURLForMethod)
 	// Scoped to this endpoint: a policy for another chain or interface is not this endpoint's to check or
 	// to report (MAG-3604).
 	if len(cvResolver.PolicyRefs(listenEndpoint.ChainID, listenEndpoint.ApiInterface)) > 0 {
@@ -230,6 +233,14 @@ func (rpcss *RPCSmartRouterServer) ServeRPCRequests(
 			return cvStartupErr
 		}
 		advisory.log()
+		// The advisory judges the base collection; each add-on and extension the primaries serve is a
+		// route of its own, counted by the request-time guard's rule (MAG-5857).
+		for _, shortfall := range crossValidationRouteShortfalls(cvResolver, listenEndpoint.ChainID, listenEndpoint.ApiInterface, sessionManager.ServedCollections(),
+			func(method, addon string, extensions []string) (map[string]int, int) {
+				return sessionManager.GroupCountsForRequest(addon, extensions, method, ctx), sessionManager.BackupCountForRequest(addon, extensions, method, ctx)
+			}) {
+			shortfall.log(listenEndpoint.ChainID, listenEndpoint.ApiInterface)
+		}
 		// Recorded only here, beside the SPOF warning, so the attempt-window stop (MAG-3993) is
 		// scoped to policy-driven cross-validation; see the field comment for the header-only case.
 		// The configured layout, as the SPOF warning reads it: a group is under-staffed by its
@@ -732,16 +743,17 @@ func (a *crossValidationFleetAdvisory) log() {
 	if len(a.unavailable) > 0 {
 		attrs = append(attrs, utils.LogAttr("unavailableProviders", a.unavailable))
 	}
-	// crossValidationShortfall counts every verified primary; the request-time guard counts only the
-	// candidates that serve the request's addon and extensions, so it can refuse with fewer.
-	const scope = "the count covers every verified primary; a request that needs an addon or extension draws only on the primaries serving it and can be refused with fewer"
+	// crossValidationShortfall counts every verified primary with a url for the policy's method; the
+	// request-time guard counts only the candidates that also serve the request's addon and extensions,
+	// so it can refuse with fewer.
+	const scope = "the count covers every verified primary that has a url for the policy's method (node url methods lists); a request that needs an addon or extension draws only on the primaries serving it and can be refused with fewer"
 	switch {
 	case len(a.configuredSizes) == 0:
 		utils.FormatWarning("ATTENTION: this endpoint has no configured primary, and cross-validation never draws on backup providers — the requests its cross-validation policies govern can never be met", nil,
 			append(attrs, utils.LogAttr("hint", "add primaries to the endpoint or remove its policies; requests without cross-validation are served from the backups"))...)
 	case a.configuredShort:
 		utils.FormatWarning("ATTENTION: the configured primaries cannot meet a cross-validation policy — the requests it governs are refused until the policy or the fleet changes", nil,
-			append(attrs, utils.LogAttr("hint", "a max-participants above the configured primaries is not a startup error: lower it or add primaries; "+scope))...)
+			append(attrs, utils.LogAttr("hint", "a max-participants above the configured primaries that can take the policy's method is not a startup error: lower it, add primaries, or give more primaries a node url for the method; "+scope))...)
 	default:
 		utils.FormatWarning("ATTENTION: the providers that passed startup verification cannot meet a cross-validation policy — the requests it governs are refused until the failed providers recover", nil,
 			append(attrs, utils.LogAttr("hint", "providers that failed verification are retried in the background; requests without cross-validation are served meanwhile; "+scope))...)
@@ -754,29 +766,118 @@ func (a *crossValidationFleetAdvisory) log() {
 // max-participants and the largest min-groups among the enabled policies it would refuse for that reason,
 // each 0 when none. Groups are judged by crossValidationGroupShortfall, the guards' own test.
 //
+// Each policy is judged by its own method's candidates, as the guard counts them: a provider whose node
+// urls' methods lists keep the method off is left out (SetMethodGaps, MAG-5857), so a numeric
+// max-participants or a min-groups that only the providers with a url for the method cannot meet is
+// predicted. Those providers are counted among the ones that passed verification; a configured primary
+// that failed it is counted as able to take every method until it is admitted.
+//
 // The prediction is for a request of the base collection. groupSizes counts every primary, while the guard
 // counts only the candidates that support the request's addon and extensions
 // (ProviderAndGroupCountsForRequest), a subset. A request scoped to an addon or extension can therefore be
 // refused when this predicts nothing; never the other way round.
 func crossValidationShortfall(resolver *CrossValidationPolicyResolver, chainID, apiInterface string, groupSizes map[string]int) (requiredProviders, requiredGroups int) {
-	providers := 0
-	for _, size := range groupSizes {
-		providers += size
-	}
-	for _, params := range resolver.headerlessParams(chainID, apiInterface) {
+	for _, shape := range resolver.headerlessShapes(chainID, apiInterface) {
+		params := shape.params
+		gapsByGroup, gapBackups := resolver.methodGapCounts(shape.method, "", nil)
+		methodGroups := make(map[string]int, len(groupSizes))
+		providers := 0
+		for label, size := range groupSizes {
+			if size -= gapsByGroup[label]; size > 0 {
+				methodGroups[label] = size
+				providers += size
+			}
+		}
 		candidates := providers
 		if params.IncludeBackups {
 			// max-participants: all counts the backups as well, the way the request-time guard does (MAG-2783).
-			candidates += resolver.participantBackups()
+			candidates += max(resolver.participantBackups()-gapBackups, 0)
 		}
 		if params.MaxParticipants > candidates {
 			requiredProviders = max(requiredProviders, params.MaxParticipants)
 		}
-		if _, reason := crossValidationGroupShortfall(groupSizes, &params); reason != "" {
+		if _, reason := crossValidationGroupShortfall(methodGroups, &params); reason != "" {
 			requiredGroups = max(requiredGroups, params.MinGroups)
 		}
 	}
 	return requiredProviders, requiredGroups
+}
+
+// crossValidationRouteShortfall is one enabled policy that the providers able to take its method on one
+// add-on or extension cannot meet, as the request-time guard counts them: its primaries by group, and
+// for max-participants: all its backups, serving the route with a url for the method.
+type crossValidationRouteShortfall struct {
+	method                       string
+	collection                   routersession.ServedCollection
+	requiredProviders, available int // the policy's max-participants and the candidates, when they fall short
+	requiredGroups, groups       int // the policy's min-groups and the candidate groups, when they fall short
+}
+
+// crossValidationRouteShortfalls predicts what the request-time guard (validateCrossValidationCapacity)
+// does with a request that sends no cross-validation headers, for each enabled policy's method on each
+// add-on and extension in collections: the routes crossValidationShortfall, which judges the base
+// collection, does not count. A policy's max-participants: primary or all is resolved for the route
+// (ResolveForRequest), and candidates is the guard's own count for it, so the two count the same
+// providers. A route no primary with a url for the method serves is reported too: its requests are
+// refused.
+func crossValidationRouteShortfalls(resolver *CrossValidationPolicyResolver, chainID, apiInterface string, collections []routersession.ServedCollection, candidates func(method, addon string, extensions []string) (groupCounts map[string]int, backups int)) []crossValidationRouteShortfall {
+	var shortfalls []crossValidationRouteShortfall
+	for _, shape := range resolver.headerlessShapes(chainID, apiInterface) {
+		for _, collection := range collections {
+			params, applies := resolver.ResolveForRequest(chainID, apiInterface, shape.method, collection.Addon, collection.Extensions, common.CrossValidationParams{}, false)
+			if !applies {
+				continue
+			}
+			groupCounts, backups := candidates(shape.method, collection.Addon, collection.Extensions)
+			available := 0
+			for _, n := range groupCounts {
+				available += n
+			}
+			if params.IncludeBackups {
+				available += backups
+			}
+			shortfall := crossValidationRouteShortfall{method: shape.method, collection: collection}
+			if params.MaxParticipants > available {
+				shortfall.requiredProviders, shortfall.available = params.MaxParticipants, available
+			}
+			if qualifying, reason := crossValidationGroupShortfall(groupCounts, &params); reason != "" {
+				shortfall.requiredGroups, shortfall.groups = params.MinGroups, qualifying
+			}
+			if shortfall.requiredProviders > 0 || shortfall.requiredGroups > 0 {
+				shortfalls = append(shortfalls, shortfall)
+			}
+		}
+	}
+	sort.Slice(shortfalls, func(i, j int) bool {
+		a, b := shortfalls[i], shortfalls[j]
+		if a.method != b.method {
+			return a.method < b.method
+		}
+		if a.collection.Addon != b.collection.Addon {
+			return a.collection.Addon < b.collection.Addon
+		}
+		return strings.Join(a.collection.Extensions, ",") < strings.Join(b.collection.Extensions, ",")
+	})
+	return shortfalls
+}
+
+// log writes the ATTENTION line for one route the providers serving it cannot meet.
+func (s crossValidationRouteShortfall) log(chainID, apiInterface string) {
+	attrs := []utils.Attribute{
+		utils.LogAttr("chainID", chainID),
+		utils.LogAttr("apiInterface", apiInterface),
+		utils.LogAttr("method", s.method),
+		utils.LogAttr("addon", s.collection.Addon),
+		utils.LogAttr("extensions", s.collection.Extensions),
+	}
+	if s.requiredProviders > 0 {
+		attrs = append(attrs, utils.LogAttr("requiredProviders", s.requiredProviders), utils.LogAttr("candidateEndpoints", s.available))
+	}
+	if s.requiredGroups > 0 {
+		attrs = append(attrs, utils.LogAttr("requiredGroups", s.requiredGroups), utils.LogAttr("candidateProviderGroups", s.groups))
+	}
+	utils.FormatWarning("ATTENTION: the verified primaries that can take a cross-validation policy's method on this add-on or extension cannot meet the policy — such requests are refused", nil,
+		append(attrs, utils.LogAttr("hint", "only the primaries serving the add-on or extension with a url for the method count (node url addons and methods lists): lower the policy, or give more primaries such a url"))...)
 }
 
 // staticProviderGroupAssignments maps configured providers onto their cross-validation groups (label ->
@@ -1002,22 +1103,23 @@ func crossValidationFinality(requestedBlock, latestBlock, finalizationDistance i
 // The returned string is the structured cross-validation failure reason (one of the
 // CrossValidationReasonInsufficient* request-time values), so the caller can surface it to the client via
 // the failure-reason header; it is "" when there is no error.
-func (rpcss *RPCSmartRouterServer) validateCrossValidationCapacity(ctx context.Context, selection relaycore.Selection, params *common.CrossValidationParams, addon string, extensions []string) (string, error) {
+func (rpcss *RPCSmartRouterServer) validateCrossValidationCapacity(ctx context.Context, selection relaycore.Selection, params *common.CrossValidationParams, addon string, extensions []string, method string) (string, error) {
 	if selection != relaycore.CrossValidation || params == nil {
 		return "", nil
 	}
-	candidateProviders, candidateGroups := rpcss.sessionManager.ProviderAndGroupCountsForRequest(addon, extensions, ctx)
+	candidateProviders, candidateGroups := rpcss.sessionManager.ProviderAndGroupCountsForRequest(addon, extensions, method, ctx)
 	if params.IncludeBackups {
 		// max-participants: all (MAG-2783) fans out to the backup tier too, so a backup that can serve the
 		// request is a candidate as well. The group check below still counts the primaries' groups alone,
 		// as the selection does, although the quorum counts a backup's answer under its group-label.
-		candidateProviders += rpcss.sessionManager.BackupCountForRequest(addon, extensions, ctx)
+		candidateProviders += rpcss.sessionManager.BackupCountForRequest(addon, extensions, method, ctx)
 	}
 	if params.MaxParticipants > candidateProviders {
 		return common.CrossValidationReasonInsufficientCapacity, utils.FormatError("requested cross-validation maxParticipants exceeds available candidate endpoints",
 			routersession.PairingListEmptyError,
 			utils.LogAttr("maxParticipants", params.MaxParticipants),
 			utils.LogAttr("candidateEndpoints", candidateProviders),
+			utils.LogAttr("method", method),
 			utils.LogAttr("addon", addon),
 			utils.LogAttr("extensions", extensions),
 			utils.LogAttr("GUID", ctx))
@@ -1027,6 +1129,7 @@ func (rpcss *RPCSmartRouterServer) validateCrossValidationCapacity(ctx context.C
 			routersession.PairingListEmptyError,
 			utils.LogAttr("minGroups", params.MinGroups),
 			utils.LogAttr("candidateProviderGroups", candidateGroups),
+			utils.LogAttr("method", method),
 			utils.LogAttr("addon", addon),
 			utils.LogAttr("extensions", extensions),
 			utils.LogAttr("GUID", ctx))
@@ -1046,9 +1149,10 @@ func (rpcss *RPCSmartRouterServer) validateCrossValidationCapacity(ctx context.C
 				utils.LogAttr("minGroups", params.MinGroups),
 				utils.LogAttr("agreementThreshold", params.AgreementThreshold),
 				utils.LogAttr("needed", needed),
+				utils.LogAttr("method", method),
 				utils.LogAttr("GUID", ctx))
 		}
-		groupCounts := rpcss.sessionManager.GroupCountsForRequest(addon, extensions, ctx)
+		groupCounts := rpcss.sessionManager.GroupCountsForRequest(addon, extensions, method, ctx)
 		adequateGroups := relaycore.QualifyingGroupCount(groupCounts, params.AgreementThreshold)
 		if adequateGroups < params.MinGroups {
 			return common.CrossValidationReasonInsufficientGroups, utils.FormatError("per-group cross-validation: too few candidate groups have enough providers to each reach the agreement threshold",
@@ -1057,6 +1161,7 @@ func (rpcss *RPCSmartRouterServer) validateCrossValidationCapacity(ctx context.C
 				utils.LogAttr("agreementThreshold", params.AgreementThreshold),
 				utils.LogAttr("groupsWithEnoughProviders", adequateGroups),
 				utils.LogAttr("candidateGroupCounts", groupCounts),
+				utils.LogAttr("method", method),
 				utils.LogAttr("addon", addon),
 				utils.LogAttr("extensions", extensions),
 				utils.LogAttr("GUID", ctx))
@@ -1209,7 +1314,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayWithRetries(ctx context.Context, ret
 	// for any other, so this cannot fail today. It stays because the alternative is a silent
 	// hole if this path ever gains a selection that does cross-validate. Readiness deliberately
 	// does not attest a policied method's quorum capacity — see internalRelayStateMachine.
-	if _, err := rpcss.validateCrossValidationCapacity(ctx, stateMachine.GetSelection(), crossValidationParams, chainlib.GetAddon(protocolMessage), common.GetExtensionNames(protocolMessage.GetExtensions())); err != nil {
+	if _, err := rpcss.validateCrossValidationCapacity(ctx, stateMachine.GetSelection(), crossValidationParams, chainlib.GetAddon(protocolMessage), common.GetExtensionNames(protocolMessage.GetExtensions()), protocolMessage.GetApi().GetName()); err != nil {
 		return metrics.ProbeUnreachable, err
 	}
 
@@ -2269,6 +2374,18 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 		})
 	}()
 
+	// A batch that holds a write and a request that needs an add-on no write in it needs is refused
+	// before anything is sent (MAG-5953): the write's reply says it was not sent, and each request's
+	// tells the client to send the write in its own request.
+	if rpcss.refusesWriteBatchForAddOn(protocolMessage) {
+		cause = errBatchHoldsAWriteAndAnAddOnRequest
+		notSent := writeVerdict{outcome: writeOutcomeNotSent}
+		reply, txHash := rpcss.writeOutcomeReply(requestGUID(ctx), protocolMessage, nil, notSent, cause, 0)
+		rpcss.appendHeadersToRelayResult(ctx, reply, 0, noAttempt{}, protocolMessage, protocolMessage.GetApi().GetName(), analytics, false)
+		stampWriteOutcome(reply, writeOutcomeNotSent, txHash)
+		return reply, writeOutcomeReplyError(notSent, cause)
+	}
+
 	// Idle mode: this is a client relay. Stamp it, and if it ends an idle period hold it (capped)
 	// until the first endpoint poll has landed so it is routed on fresh tips. The wait counts
 	// toward the end-to-end latency below on purpose — the client experienced it. A request
@@ -2281,7 +2398,10 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 	// Memoised so the results snapshot and its two locks are taken once.
 	// nil when the write's outcome is known, otherwise the error naming why it is not. REST's and
 	// GraphQL's: a JSON-RPC or Tendermint RPC write states its verdict itself (verdictOfWrite), and a
-	// reply that verdict leaves to the node goes back as it came, never as the unclear reply.
+	// reply that verdict leaves to the node goes back as it came, never as the unclear reply. Defense
+	// in depth: no reply the verdict forwards is one unclearWriteOutcomeFor finds unclear, since a
+	// status that may have reached the node is read by its status, so the guard changes no reply
+	// today; it keeps a future rule from putting REST's reply on such a write.
 	var unknownWriteOnce sync.Once
 	var unknownWriteAnswer *unclearWriteError
 	unknownWrite := func() *unclearWriteError {
@@ -2764,7 +2884,7 @@ func (rpcss *RPCSmartRouterServer) ProcessRelaySend(ctx context.Context, protoco
 	// never reach the constructor. The ordering was copied from the initial/health relay path in
 	// sendRelayWithRetries (MAG-2796), where the same call now cannot fire — that path stopped being
 	// able to select CrossValidation (MAG-3746) — so this is the only place the bound is enforced.
-	if reason, err := rpcss.validateCrossValidationCapacity(ctx, stateMachine.GetSelection(), crossValidationParams, chainlib.GetAddon(protocolMessage), common.GetExtensionNames(protocolMessage.GetExtensions())); err != nil {
+	if reason, err := rpcss.validateCrossValidationCapacity(ctx, stateMachine.GetSelection(), crossValidationParams, chainlib.GetAddon(protocolMessage), common.GetExtensionNames(protocolMessage.GetExtensions()), protocolMessage.GetApi().GetName()); err != nil {
 		// Nothing will be relayed on this path, so the processor exists only to carry the structured reason
 		// back to SendParsedRelay. Build it with the single-relay defaults rather than the caller's params:
 		// a request rejected for asking too many endpoints must not size an allocation from the very value
@@ -6719,6 +6839,9 @@ func (rpcss *RPCSmartRouterServer) sendRelayToEndpoint(
 	// Which api this is, so selection keeps it off a url restricted to other methods and sends
 	// it to the urls restricted to it (a node url's `methods` list, MAG-5667).
 	sessionOpts.Method = protocolMessage.GetApi().GetName()
+	// With router-select-provider-allow-retry the selection is a first choice: a selected provider
+	// with no url for the method is passed over for the rest of the pool (MAG-5857).
+	sessionOpts.SelectedProviderMayFailOver = selectedProvider != "" && relaycore.SelectProviderAllowsRetry(directiveHeaders)
 	if cvp := relayProcessor.GetCrossValidationParams(); cvp != nil {
 		if cvp.MinGroups > 1 {
 			sessionOpts.MinGroups = cvp.MinGroups
@@ -8072,8 +8195,9 @@ func (rpcss *RPCSmartRouterServer) appendHeadersToRelayResult(ctx context.Contex
 	// finds the ones no node declares; the degrade path records the ones a node declares but none
 	// could take this request (MAG-4729). The two never share a name: parsing never applies the
 	// first, so no attempt can have dropped them.
-	// A write served without the extensions it named, which it does not take, says so the same way
-	// (extensionsNotTaken); the operator's WARN and counter are only for an extension no node offers.
+	// A request that holds a write, served without every extension it would have taken, named by the
+	// caller or added by the router, says so the same way (extensionsNotTaken); the operator's WARN
+	// and counter are only for an extension no node offers.
 	offeredByNone := slices.Concat(protocolMessage.GetUnavailableExtensions(), relayProcessor.GetDegradedExtensions())
 	if unavailable := slices.Concat(offeredByNone, rpcss.extensionsNotTaken(protocolMessage)); len(unavailable) > 0 {
 		metadataReply = append(metadataReply, pairingtypes.Metadata{
