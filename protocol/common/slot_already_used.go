@@ -16,11 +16,13 @@ import (
 // them off; MAG-4898 completes the table per node software, each addition a write-safety change.
 //
 // A match by itself never makes the router speak, as PRD §5.2 says. On JSON-RPC and Tendermint RPC
-// (MAG-5232) a write's outcome is still unknown when a copy may have run: another copy of the same
-// write under a status other than a 2xx, or this copy under a 429 or a status the registry reads as
-// may have reached the node (502, 504, 522, 524 and every 5xx no status row names), which is read by
-// its status whatever its words. Otherwise the node's reply goes back as it came. On a read the same
-// words keep their verdict and the signatures are not consulted.
+// (MAG-5232) a write's outcome is unknown when a copy of it may have run: this copy or another under a
+// 429 or a status the registry reads as may have reached the node (502, 504, 522, 524 and every 5xx no
+// status row names), read by its status whatever its words; another copy still silent or cut off;
+// another under a status whose reply the registry does not flag as the node's answer (a gateway's own
+// error, an unflagged verdict, a body it cannot read); or a 2xx that is not JSON-RPC. A copy refused
+// by status (401, 402, 403), or one with a flagged answer under another status, leaves the reply as
+// it came. On a read the same words keep their verdict and the signatures are not consulted.
 
 // slotSignature is one row of the table: the family and interface it applies to, and what it reads
 // in the reply's code and text.
