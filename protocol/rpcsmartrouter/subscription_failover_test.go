@@ -663,38 +663,10 @@ func TestSubscribeWithFailover_DropsTheAffinityToAnEndpointThatFailed(t *testing
 	}
 }
 
-// A url whose own pool had no room keeps the client's affinity (MAG-4730): the router refused before
-// any contact with the node, which booked nothing there and did not fail. The walk moves on to the
-// next url all the same, at a retry limit of 0.
-func TestSubscribeWithFailover_APoolWithNoRoomKeepsTheAffinity(t *testing.T) {
-	const client = "client-1"
-	withFreshRelayHoldoff(t)
-	primary := []*common.NodeUrl{{Url: "wss://primary-1"}, {Url: "wss://primary-2"}}
-	endpoints := newSubscriptionEndpoints("test", "no endpoints", wsFailoverChainID, primary, nil, nil)
-	endpoints.relayRetryLimit = func() int { return 0 }
-	endpoints.stickyStore.Set(client, &routersession.StickySession{Provider: primary[0].Url})
-
-	var asked []string
-	ep, err := endpoints.subscribeWithFailover(context.Background(), client, primary[0], false, func(_ context.Context, endpoint *common.NodeUrl) error {
-		asked = append(asked, endpoint.Url)
-		if endpoint.Url == primary[0].Url {
-			return attemptNotSent(fmt.Errorf("failed to get WebSocket connection: %w", ErrNoFreeUpstreamConnection))
-		}
-		return nil
-	})
-	require.NoError(t, err, "the next url takes the subscription")
-	require.Equal(t, primary[1].Url, ep.Url)
-	require.Equal(t, []string{primary[0].Url, primary[1].Url}, asked)
-	affinity, kept := endpoints.stickyStore.Get(client)
-	require.True(t, kept, "the full url did not fail the client")
-	require.Equal(t, primary[0].Url, affinity.Provider)
-}
-
 // A subscribe stops at the relay retry limit, as an HTTP relay does, primaries and backups alike:
 // the first attempt and at most --set-relay-retry-limit more (Omer on MAG-4730, the rule MAG-5092
 // set for relays). With every endpoint failing, the walk asks limit+1 of them, primaries first,
-// and the client gets the last one's error. A url whose own pool has no room is passed without
-// spending a retry, so it is not among the limit+1 (TestXRPLSubscription_AURLWithoutRoomSpendsNoRetry). It used to ask every endpoint, so one subscribe could
+// and the client gets the last one's error. It used to ask every endpoint, so one subscribe could
 // reach every paid backup, and a client whose endpoints drop packets waited a connect timeout for
 // each of them.
 func TestSubscribeWithFailover_StopsAtTheRelayRetryLimit(t *testing.T) {

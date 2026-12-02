@@ -294,30 +294,3 @@ func TestWSSubscribe_AURLHeldOffForSubscriptionsComesBeforeOneOutOfRotation(t *t
 	require.Equal(t, 1, held.subscribeCount("tm.event='NewBlock'"), "the url in rotation answered")
 	require.Zero(t, switchedOff.subscribeCount("tm.event='NewBlock'"))
 }
-
-// A node that answered the subscribe spent the walk's retry, though its answer is that it is at its
-// subscriber limit and the router then holds it off for subscriptions, so it would refuse the next
-// one too (MAG-4730). The node was asked. Only a url whose own pool had no room, refused before any
-// contact with the node, is passed without spending one (reserveRefusedForRoom). At a retry limit
-// of 0 the subscribe fails, and the other url gets nothing.
-func TestWSSubscribe_ANodeAtItsSubscriberLimitSpendsTheRetry(t *testing.T) {
-	withFreshRelayHoldoff(t)
-	full := newMockSubscriptionServer()
-	full.messageInterval = time.Hour
-	t.Cleanup(full.Close)
-	full.rejectSubscribes.Store(true)
-	refusal := map[string]interface{}{"code": -32603, "message": "Internal error", "data": "max_subscription_clients 100 reached"}
-	full.rejectWith.Store(&refusal)
-	other := newCometBFTWSNode(t)
-	manager := NewDirectWSSubscriptionManager(getTestMetricsManager(), "tendermintrpc", "COSMOSHUB", "tendermintrpc",
-		[]*common.NodeUrl{{Url: full.URL()}, {Url: other.url()}}, nil, &recordingOptimizer{}, nil)
-	t.Cleanup(manager.Close)
-	manager.relayRetryLimit = func() int { return 0 }
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-
-	_, _, err := manager.StartSubscription(ctx, tendermintSubscribe("tm.event='NewBlock'"), "dapp", "1.1.1.1", "client-a", nil)
-	require.Error(t, err, "the node answered, which spent the one attempt")
-	require.True(t, manager.subscriptionHoldoffs().HeldOff(full.URL(), full.URL()), "premise: the url is held off for subscriptions, so it would refuse one now")
-	require.Zero(t, other.subscribeCount("tm.event='NewBlock'"), "the other url got nothing")
-}

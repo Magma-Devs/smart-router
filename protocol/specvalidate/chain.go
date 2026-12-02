@@ -63,7 +63,27 @@ func own(specs map[string]spectypes.Spec, index string, strict *Finding) []Findi
 			})
 		}
 	}
-	return append(findings, Section(spec, served)...)
+	findings = append(findings, Section(spec, served)...)
+	return append(findings, graph(specs, index)...)
+}
+
+// graph is what PRD §2.5's merge of spec index's section with its imports' refuses, the spec's own
+// merge only (spectypes.ResolveErrors): an import's merge is that import's finding, which takes its
+// dependants with it (Chain). A duplicate id within the spec is Section's finding already (2.2/id,
+// 2.4/id), so it is not reported twice.
+func graph(specs map[string]spectypes.Spec, index string) []Finding {
+	var findings []Finding
+	for _, graphError := range spectypes.ResolveErrors(specs, index).GraphErrors() {
+		rule := "2.5/" + graphError.Kind
+		switch graphError.Kind {
+		case spectypes.GraphErrorDuplicateID:
+			continue
+		case spectypes.GraphErrorTwoClasses:
+			rule = "4.1/two_classes"
+		}
+		findings = append(findings, Finding{Spec: index, Item: graphError.Item, Rule: rule, Reason: ReasonRuleViolation, Detail: graphError.Detail})
+	}
+	return findings
 }
 
 // strictFinding decodes spec's section strictly from the bytes its file wrote (PRD §4.1: a key this

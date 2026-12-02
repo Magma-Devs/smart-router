@@ -169,6 +169,11 @@ func Load(ctx context.Context, chainParser chainlib.ChainParser, specPaths []str
 		// rows back. The refused section inherits nothing, rows or shapes (MAG-5606 reads it).
 		spec.Errors = spectypes.RefusedErrorsSection()
 	}
+	// The chain's error policy, from the effective section expansion left on the spec (PRD §2.5,
+	// MAG-5606): counted beside the router's own rows on every node error, acting only where the
+	// switch lets it (MAG-5609). A loaded source is never bundled, so its rows never act (PRD §5.4):
+	// the specs an image bundles arrive with MAG-5601.
+	common.RegisterChainErrorPolicy(rpcEndpoint.ChainID, common.NewChainErrorPolicy(rpcEndpoint.ChainID, spec.Errors, false))
 
 	chainParser.SetSpec(*spec)
 	return LoadReport{WriteLock: writeLock, Policy: policy}, nil
