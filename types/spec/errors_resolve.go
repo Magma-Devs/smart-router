@@ -115,11 +115,11 @@ func MergeErrorsSections(index string, own *ErrorsSection, parents []ParentError
 		}
 	}
 
-	var rowErrors, shapeErrors []ErrorsGraphError
-	merged.Rows, rowErrors = mergeByID(index, "row", ownRows, parentRows, inherits,
+	rows, rowErrors := mergeByID(index, "row", ownRows, parentRows, inherits,
 		func(row *ErrorRow) string { return row.ID }, func(row *ErrorRow) bool { return row.Disabled })
-	merged.Shapes, shapeErrors = mergeByID(index, "shape", ownShapes, parentShapes, true,
+	shapes, shapeErrors := mergeByID(index, "shape", ownShapes, parentShapes, true,
 		func(shape *ErrorShape) string { return shape.ID }, func(shape *ErrorShape) bool { return shape.Disabled })
+	merged.Rows, merged.Shapes = rows, shapes
 	merged.graphErrors = append(append(rowErrors, shapeErrors...), twoClasses(index, merged.Rows)...)
 	return merged
 }
@@ -139,8 +139,10 @@ func mergeByID[T any](index, kind string, own []T, parents [][]T, keepParents bo
 		}
 		id := idOf(item)
 		if _, dup := ownByID[id]; dup || disabled[id] {
-			graphErrors = append(graphErrors, ErrorsGraphError{Spec: index, Item: id, Kind: GraphErrorDuplicateID,
-				Detail: fmt.Sprintf("duplicate local %s id %s", kind, id)})
+			graphErrors = append(graphErrors, ErrorsGraphError{
+				Spec: index, Item: id, Kind: GraphErrorDuplicateID,
+				Detail: fmt.Sprintf("duplicate local %s id %s", kind, id),
+			})
 			continue
 		}
 		if disabledOf(item) {
@@ -160,8 +162,10 @@ func mergeByID[T any](index, kind string, own []T, parents [][]T, keepParents bo
 			if first, ok := inherited[id]; ok {
 				_, replaced := ownByID[id]
 				if !replaced && !disabled[id] && !sameJSON(first, item) {
-					graphErrors = append(graphErrors, ErrorsGraphError{Spec: index, Item: id, Kind: GraphErrorConflict,
-						Detail: fmt.Sprintf("two parents define %s %s differently; replace or disable it", kind, id)})
+					graphErrors = append(graphErrors, ErrorsGraphError{
+						Spec: index, Item: id, Kind: GraphErrorConflict,
+						Detail: fmt.Sprintf("two parents define %s %s differently; replace or disable it", kind, id),
+					})
 				}
 				continue
 			}
@@ -170,8 +174,10 @@ func mergeByID[T any](index, kind string, own []T, parents [][]T, keepParents bo
 	}
 	for id := range disabled {
 		if _, ok := inherited[id]; !ok {
-			graphErrors = append(graphErrors, ErrorsGraphError{Spec: index, Item: id, Kind: GraphErrorDisablesNothing,
-				Detail: fmt.Sprintf("disables %s %s, which no parent gives", kind, id)})
+			graphErrors = append(graphErrors, ErrorsGraphError{
+				Spec: index, Item: id, Kind: GraphErrorDisablesNothing,
+				Detail: fmt.Sprintf("disables %s %s, which no parent gives", kind, id),
+			})
 		}
 	}
 	sort.Slice(graphErrors, func(i, j int) bool { return graphErrors[i].Detail < graphErrors[j].Detail })
@@ -218,8 +224,10 @@ func twoClasses(index string, rows []*ErrorRow) []ErrorsGraphError {
 		}
 		class := row.Class + "/" + row.EffectiveReason()
 		if seen, ok := classes[row.Error]; ok && seen != class {
-			graphErrors = append(graphErrors, ErrorsGraphError{Spec: index, Item: row.Error, Kind: GraphErrorTwoClasses,
-				Detail: fmt.Sprintf("%s has two classes in the chain's rows (%s and %s)", row.Error, seen, class)})
+			graphErrors = append(graphErrors, ErrorsGraphError{
+				Spec: index, Item: row.Error, Kind: GraphErrorTwoClasses,
+				Detail: fmt.Sprintf("%s has two classes in the chain's rows (%s and %s)", row.Error, seen, class),
+			})
 			continue
 		}
 		classes[row.Error] = class

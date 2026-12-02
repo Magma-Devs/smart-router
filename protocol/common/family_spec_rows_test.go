@@ -959,8 +959,10 @@ func TestFamilyCheck_TheCosmosRefusalRowsRunAheadOfTheSpecRows(t *testing.T) {
 
 	refused := ErrorRecord{Interface: spectypes.APIInterfaceRest, Status: 400, Text: "cosmos tx refused: code 5, codespace bank: insufficient fee"}
 	// A spec row that would read the checker's text never sees it: the stage decides first.
-	greedy := &spectypes.ErrorRow{ID: "cosmossdk.greedy", Interface: spectypes.InterfaceList{spectypes.APIInterfaceRest},
-		Contains: "cosmos tx refused", Error: "CHAIN_COSMOS_GREEDY", Class: spectypes.ErrorClassC5, Source: "s"}
+	greedy := &spectypes.ErrorRow{
+		ID: "cosmossdk.greedy", Interface: spectypes.InterfaceList{spectypes.APIInterfaceRest},
+		Contains: "cosmos tx refused", Error: "CHAIN_COSMOS_GREEDY", Class: spectypes.ErrorClassC5, Source: "s",
+	}
 	policy := &spectypes.ErrorsSection{SchemaVersion: spectypes.ErrorsSchemaVersion, Rows: append([]*spectypes.ErrorRow{greedy}, rows...)}
 	verdict := ClassifyInOrder(policy, ChainFamilyCosmosSDK, refused, ReplyContext{})
 	assert.Equal(t, StageCosmosRefusal, verdict.Stage)

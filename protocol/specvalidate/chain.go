@@ -73,8 +73,9 @@ func own(specs map[string]spectypes.Spec, index string, strict *Finding) []Findi
 // dependants with it (Chain). A duplicate id within the spec is Section's finding already (2.2/id,
 // 2.4/id), so it is not reported twice.
 func graph(specs map[string]spectypes.Spec, index string) []Finding {
-	var findings []Finding
-	for _, graphError := range spectypes.ResolveErrors(specs, index).GraphErrors() {
+	graphErrors := spectypes.ResolveErrors(specs, index).GraphErrors()
+	findings := make([]Finding, 0, len(graphErrors))
+	for _, graphError := range graphErrors {
 		rule := "2.5/" + graphError.Kind
 		switch graphError.Kind {
 		case spectypes.GraphErrorDuplicateID:

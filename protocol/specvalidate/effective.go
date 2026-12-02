@@ -41,9 +41,11 @@ func effective(specs map[string]spectypes.Spec, index string, served map[string]
 		if declaring != index && declaring != "" && hasReplayViolation(specs, declaring, violation) {
 			continue // the declaring spec answers for it in its own place
 		}
-		findings = append(findings, Finding{Spec: index, Item: violation.row.ID, Rule: "4.4/write_safety", Reason: ReasonRuleViolation,
+		findings = append(findings, Finding{
+			Spec: index, Item: violation.row.ID, Rule: "4.4/write_safety", Reason: ReasonRuleViolation,
 			Detail: fmt.Sprintf("the router's write-safety evidence %q (%s) gets %s from this row on %s, its kind allows %s",
-				violation.evidence.Name, violation.evidence.Kind, violation.verdict, describeMethod(violation.method), strings.Join(violation.evidence.Allowed, " or "))})
+				violation.evidence.Name, violation.evidence.Kind, violation.verdict, describeMethod(violation.method), strings.Join(violation.evidence.Allowed, " or ")),
+		})
 	}
 	findings = append(findings, inheritedWrites(specs, index, section, origin)...)
 	return findings
@@ -130,9 +132,11 @@ func inheritedWrites(specs map[string]spectypes.Spec, index string, section *spe
 			continue
 		}
 		sort.Strings(reached)
-		findings = append(findings, Finding{Spec: index, Item: row.ID, Rule: "4.4/inherited_write", Reason: ReasonRuleViolation,
+		findings = append(findings, Finding{
+			Spec: index, Item: row.ID, Rule: "4.4/inherited_write", Reason: ReasonRuleViolation,
 			Detail: fmt.Sprintf("%s's row gives write %s to this chain's writes %s, which %s doesn't have: restate the row here (repeat its id) or disable it",
-				declaring, row.EffectiveWrite(), strings.Join(reached, ", "), declaring)})
+				declaring, row.EffectiveWrite(), strings.Join(reached, ", "), declaring),
+		})
 	}
 	return findings
 }

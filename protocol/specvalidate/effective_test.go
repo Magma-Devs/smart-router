@@ -84,8 +84,10 @@ func TestAGRPCShapeNamesBundledMethodsOnly(t *testing.T) {
 func TestAMigratedVerdictIsCheckedAgainstTheRoutersFlags(t *testing.T) {
 	real := routerErrorByName
 	t.Cleanup(func() { routerErrorByName = real })
-	broken := &common.RouterError{Name: "CHAIN_SOLANA_BROKEN_DECLARATION", Category: common.CategoryExternal, Retryable: true,
-		SubCategory: common.SubCategoryDataScope, Class: spectypes.ErrorClassC2}
+	broken := &common.RouterError{
+		Name: "CHAIN_SOLANA_BROKEN_DECLARATION", Category: common.CategoryExternal, Retryable: true,
+		SubCategory: common.SubCategoryDataScope, Class: spectypes.ErrorClassC2,
+	}
 	routerErrorByName = func(name string) (*common.RouterError, bool) {
 		if name == broken.Name {
 			return broken, true
@@ -124,13 +126,17 @@ func TestTheWriteSafetyReplayRefusesAVerdictTheEvidenceDoesntAllow(t *testing.T)
 		index, row, evidence string
 	}{
 		"a duplicate row that reads a 429's body as the write landing": {
-			"DUPBAD", row("evm.dup_bad", `"contains": "rate limit"`, "CHAIN_TX_ALREADY_KNOWN", "", "took_it"), "jsonrpc HTTP 429"},
+			"DUPBAD", row("evm.dup_bad", `"contains": "rate limit"`, "CHAIN_TX_ALREADY_KNOWN", "", "took_it"), "jsonrpc HTTP 429",
+		},
 		"a refusal on a slot-already-used answer": {
-			"NONCEBAD", row("evm.nonce_bad", `"contains": "nonce too low"`, "CHAIN_SOLANA_NONCE_REFUSED", "C2", "refused_it"), "slot signature 0"},
+			"NONCEBAD", row("evm.nonce_bad", `"contains": "nonce too low"`, "CHAIN_SOLANA_NONCE_REFUSED", "C2", "refused_it"), "slot signature 0",
+		},
 		"a refusal on an already-known answer": {
-			"ETH1", row("evm.known_bad", `"contains": "already known"`, "CHAIN_SOLANA_KNOWN_REFUSED", "C2", "refused_it"), "geth already known"},
+			"ETH1", row("evm.known_bad", `"contains": "already known"`, "CHAIN_SOLANA_KNOWN_REFUSED", "C2", "refused_it"), "geth already known",
+		},
 		"the write landing on a rate limit inside a 2xx": {
-			"QUOTABAD", row("evm.quota_bad", `"code": -32090`, "CHAIN_TX_ALREADY_KNOWN", "", "took_it"), "jsonrpc json-rpc -32090 too many requests"},
+			"QUOTABAD", row("evm.quota_bad", `"code": -32090`, "CHAIN_TX_ALREADY_KNOWN", "", "took_it"), "jsonrpc json-rpc -32090 too many requests",
+		},
 	} {
 		specs := catalog(t, chainSpec(tc.index, "", rowsSection(tc.row)))
 		result := Chain(specs, tc.index)
