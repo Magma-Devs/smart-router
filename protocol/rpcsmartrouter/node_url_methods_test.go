@@ -282,17 +282,15 @@ func TestNodeUrlMethodsListAStickySessionReadsItsFilterWhereItCreatedIt(t *testi
 	require.Equal(t, created, after["eth_getFilterChanges"]-before["eth_getFilterChanges"], "each of those sessions read its filter there")
 }
 
-// MAG-5857, through the real boot, with three providers that could take the session's other methods.
-// The first provider's only url lists the filter methods, and the others' lists leave them out, so every
-// session's eth_newFilter pins the first provider. Each session's eth_getBalance and
-// eth_getTransactionCount, which the first provider has no url for, then all go to one node, its gap
-// pin, and its filter is still read on the first provider. Sessions run one after another, so each
-// node's counts show which node a session used. Served by ordinary selection each time, a session's
-// reads scattered across the three.
-func TestNodeUrlMethodsListAStickySessionsOtherMethodsGoToOneNode(t *testing.T) {
-	const sessions, rounds = 8, 3
+// MAG-5857, through the real boot: the first provider's only url lists the filter methods, so every
+// sticky session's eth_newFilter pins it. The session's eth_sendRawTransaction, which that provider has
+// no url for, reaches one of the other three providers and no more, as every sticky write reaches one
+// node, and the session's filter is still read on the first provider. The other three list
+// eth_getFilterChanges as well, so a session moved by its write would read its filter on a node that
+// never created it. Without the sticky header the same write is broadcast.
+func TestNodeUrlMethodsListAStickyWriteTheSessionsProviderHasNoUrlForReachesOneNode(t *testing.T) {
+	const sessions = 6
 	filters, b, c, d := newMethodNode(t), newMethodNode(t), newMethodNode(t), newMethodNode(t)
-	reads := []string{"eth_getBalance", "eth_getTransactionCount"}
 	others := []*methodNode{b, c, d}
 	providers := []*routersession.RPCStaticProviderEndpoint{
 		{Name: "fakeprovider1", ChainID: "ETH1", ApiInterface: "jsonrpc", NodeUrls: []common.NodeUrl{{Url: filters.url, Methods: []string{"eth_newFilter", "eth_getFilterChanges"}}}},
@@ -300,36 +298,30 @@ func TestNodeUrlMethodsListAStickySessionsOtherMethodsGoToOneNode(t *testing.T) 
 	for i, node := range others {
 		providers = append(providers, &routersession.RPCStaticProviderEndpoint{
 			Name: fmt.Sprintf("fakeprovider%d", i+2), ChainID: "ETH1", ApiInterface: "jsonrpc",
-			NodeUrls: []common.NodeUrl{{Url: node.url, Methods: reads}},
+			NodeUrls: []common.NodeUrl{{Url: node.url, Methods: []string{"eth_sendRawTransaction", "eth_getFilterChanges"}}},
 		})
 	}
 	server := bootETH1Endpoint(t, providers, nil, nil)
-	readCounts := func() [3]int {
-		var counts [3]int
-		for i, node := range others {
-			seen := node.counts()
-			counts[i] = seen[reads[0]] + seen[reads[1]]
+	writes := func() int {
+		total := 0
+		for _, node := range others {
+			total += node.counts()["eth_sendRawTransaction"]
 		}
-		return counts
+		return total
 	}
+	const params = `["0x00"]`
+
+	before := writes()
+	require.Equal(t, http.StatusOK, relayMethodStatus(t, server, "eth_sendRawTransaction", params, nil))
+	require.Greater(t, writes()-before, 1, "premise: without the sticky header the write is broadcast")
 
 	for i := range sessions {
-		headers := map[string]string{common.STICKINESS_HEADER_NAME: fmt.Sprintf("gap-session-%d", i)}
+		headers := map[string]string{common.STICKINESS_HEADER_NAME: fmt.Sprintf("write-session-%d", i)}
 		require.Equal(t, http.StatusOK, relayMethodStatus(t, server, "eth_newFilter", `[{}]`, headers), "session %d", i)
-		before := readCounts()
-		for range rounds {
-			require.Equal(t, http.StatusOK, relayMethodStatus(t, server, reads[0], methodsTestBalanceParams, headers), "session %d", i)
-			require.Equal(t, http.StatusOK, relayMethodStatus(t, server, reads[1], methodsTestBalanceParams, headers), "session %d", i)
-		}
-		after := readCounts()
-		used := 0
-		for node := range others {
-			if delta := after[node] - before[node]; delta > 0 {
-				used++
-				require.Equal(t, 2*rounds, delta, "session %d: the node that took a read took them all", i)
-			}
-		}
-		require.Equal(t, 1, used, "session %d: its reads went to one node", i)
+		before := writes()
+		require.Equal(t, http.StatusOK, relayMethodStatus(t, server, "eth_sendRawTransaction", params, headers), "session %d", i)
+		require.Equal(t, before+1, writes(), "session %d: the write reaches one node", i)
+		require.Zero(t, filters.counts()["eth_sendRawTransaction"], "session %d: the filters url never takes the write", i)
 		filterReads := filters.counts()["eth_getFilterChanges"]
 		require.Equal(t, http.StatusOK, relayMethodStatus(t, server, "eth_getFilterChanges", `["0x1"]`, headers), "session %d", i)
 		require.Equal(t, filterReads+1, filters.counts()["eth_getFilterChanges"], "session %d: the filter is read where it was created", i)

@@ -163,11 +163,11 @@ type DecisionInput struct {
 	IsDefaultApi bool
 	// Pinned is true when the request is a strict pin (PinnedByDirectives): router-stickiness, or
 	// router-select-provider without router-select-provider-allow-retry: true. A pinned request is
-	// answered by the upstream selection holds it to, or not at all: Decide never retries or hedges it
-	// on another one (MAG-2280, MAG-4123). For a sticky request that upstream is the session's node for
-	// the request's method: its pin, or its gap pin for a method the pinned provider has no url for
-	// (MAG-5857). A router-select-provider sent with the allow-retry header is not Pinned and keeps its
-	// failover (MAG-5711).
+	// answered by that upstream or not at all: Decide never retries or hedges it on another one
+	// (MAG-2280, MAG-4123). A sticky request for a method the session's provider has no url for in
+	// its config is answered by the one provider selection hands it to, or not at all (MAG-5857). A
+	// router-select-provider sent with the allow-retry header is not Pinned and keeps its failover
+	// (MAG-5711).
 	Pinned bool
 	// AttemptsInFlight is how many of the request's attempts are still out: dispatched and not yet
 	// released (UsedProviders.CurrentlyUsed). Once one attempt has answered not-found, an attempt
