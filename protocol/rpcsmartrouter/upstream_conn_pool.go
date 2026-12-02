@@ -2,6 +2,7 @@ package rpcsmartrouter
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -94,7 +95,20 @@ type connPool[C pooledConn] struct {
 	minConnections int
 	maxConnections int
 	perConn        int // target slots per connection
+
+	// exclusive gives each slot a connection of its own (takeExclusive), and closes it when the
+	// slot is released (retire), for an upstream whose pushes do not say which subscription they
+	// belong to. Set when the pool is made, before its first take.
+	exclusive bool
+	// exclusiveDials counts an exclusive pool's dials in flight for new slots. Each holds a place in
+	// the pool while it runs, off the lock (takeExclusive). Guarded by lock.
+	exclusiveDials int
 }
+
+// ErrNoFreeUpstreamConnection is an exclusive pool's refusal of a slot when every connection it
+// may open already carries one. The router refuses the subscription itself, before anything is
+// sent upstream.
+var ErrNoFreeUpstreamConnection = errors.New("every upstream connection the pool may open already carries a subscription")
 
 func newConnPool[C pooledConn](
 	vocabulary poolVocabulary,
@@ -139,6 +153,9 @@ func (p *connPool[C]) take(ctx context.Context, reserve bool) (C, error) {
 	if p.closed.Load() {
 		return none, fmt.Errorf("pool is closed")
 	}
+	if p.exclusive {
+		return p.takeExclusive(ctx, false)
+	}
 
 	p.lock.Lock()
 	// Checked again under the lock: a Close that ran between the check above and the lock
@@ -161,6 +178,150 @@ func (p *connPool[C]) take(ctx context.Context, reserve bool) (C, error) {
 
 	closeConns(dropped)
 	return conn, err
+}
+
+// takeReplacement is take for a slot that replaces one the caller holds on this pool and
+// releases once it has this one, as a restore does. On an exclusive pool the held slot's place is
+// this one's (takeExclusive). A shared pool never refuses a slot for room, so there it is take.
+func (p *connPool[C]) takeReplacement(ctx context.Context) (C, error) {
+	if p.exclusive {
+		var none C
+		if p.closed.Load() {
+			return none, fmt.Errorf("pool is closed")
+		}
+		return p.takeExclusive(ctx, true)
+	}
+	return p.take(ctx, true)
+}
+
+// takeExclusive is take for an exclusive pool, which always reserves. It dials a new connection for
+// every slot, and refuses with ErrNoFreeUpstreamConnection when every place in the pool is taken. It
+// never hands out a connection the pool holds: each is added with its slot counted, and leaves the
+// pool when the slot is released (retire), so one that carries no slot is one leaving. A place is a slot held, on a
+// connection the pool still has or on one it dropped as dead while its subscription restores, or
+// a dial in flight; maxConnections bounds them.
+//
+// The dial runs off the pool lock and holds its place while it runs, so dials to one url run side
+// by side, and a node slow to answer the upgrade holds up no other take, and no release, which
+// takes the lock to retire a connection. Room is decided before the dial, by the place the dial
+// holds, so no other take can claim it meanwhile; what can change while it runs is the pool
+// closing, which is checked again once it is up.
+//
+// replacing says the caller holds a slot on the pool that it releases once it has this one (a
+// restore). The new connection takes that slot's place: it is neither counted against the pool's
+// room nor refused for it, so every subscription of a full pool restores, however many restore at
+// once, as a node restart that drops every socket has them do. Its dial is retried on the pool's
+// ladder (dialReplacement).
+func (p *connPool[C]) takeExclusive(ctx context.Context, replacing bool) (C, error) {
+	var none C
+
+	p.lock.Lock()
+	// Checked under the lock, as take checks it: a Close that ran meanwhile has taken the
+	// connection list already.
+	if p.closed.Load() {
+		p.lock.Unlock()
+		return none, fmt.Errorf("pool is closed")
+	}
+	var dropped []C
+	if p.policy.pruneDeadOnPick {
+		dropped = p.dropUnhealthyLocked()
+	}
+	if !replacing && int(p.slotsHeld.Load())+p.exclusiveDials >= p.maxConnections {
+		p.lock.Unlock()
+		closeConns(dropped)
+		// The endpoint is logged, not put in the error: the error can reach the client. At debug:
+		// the subscribe that was refused warns once, with its request's GUID.
+		utils.FormatDebug(p.logPrefix()+"every connection carries a subscription, refusing another",
+			utils.LogAttr("endpoint", p.sanitizedURL),
+			utils.LogAttr("maxConnections", p.maxConnections),
+		)
+		return none, ErrNoFreeUpstreamConnection
+	}
+	if !replacing {
+		p.exclusiveDials++
+	}
+	p.lock.Unlock()
+	closeConns(dropped)
+
+	var conn C
+	var err error
+	if replacing {
+		conn, err = p.dialReplacement(ctx)
+	} else {
+		conn, err = p.dial(ctx)
+	}
+
+	p.lock.Lock()
+	if !replacing {
+		p.exclusiveDials--
+	}
+	if err != nil {
+		p.lock.Unlock()
+		return none, err
+	}
+	if p.closed.Load() {
+		p.lock.Unlock()
+		conn.Close()
+		return none, fmt.Errorf("pool is closed")
+	}
+	p.connections = append(p.connections, conn)
+	p.backoff.Reset()
+	conn.addSlots(1)
+	p.slotsHeld.Add(1)
+	total := len(p.connections)
+	p.lock.Unlock()
+
+	utils.FormatDebug(p.logPrefix()+"connection added",
+		utils.LogAttr("endpoint", p.sanitizedURL),
+		utils.LogAttr("totalConnections", total),
+	)
+	return conn, nil
+}
+
+// dialReplacement dials the connection a restore takes in its old one's place, on a fresh copy of
+// the pool's ladder, as the WebSocket pool's reconnect dials (reconnectOnFreshLadder): a node that
+// dropped the old connection may refuse the first dials while it comes back. It waits between
+// failed dials, floored by a Retry-After a dial carried, and gives up when the ladder runs out, ctx
+// ends or the pool closes. Called off the pool lock.
+func (p *connPool[C]) dialReplacement(ctx context.Context) (C, error) {
+	var none C
+	ladder := p.backoff.Clone()
+	for {
+		conn, err := p.dial(ctx)
+		if err == nil {
+			return conn, nil
+		}
+		delay, retry := ladder.NextBackoff()
+		if !retry {
+			return none, fmt.Errorf("max retries (%d) exceeded for endpoint %s: %w", ladder.MaxRetries, p.sanitizedURL, err)
+		}
+		delay = reconnectDelay(delay, err)
+		utils.FormatDebug(p.logPrefix()+"a restore's dial failed, retrying",
+			utils.LogAttr("endpoint", p.sanitizedURL),
+			utils.LogAttr("attempt", ladder.Attempt()),
+			utils.LogAttr("next_delay", delay),
+			utils.LogAttr("error", err.Error()),
+		)
+		select {
+		case <-ctx.Done():
+			return none, err
+		case <-time.After(delay):
+		}
+		if p.closed.Load() {
+			return none, fmt.Errorf("pool is closed")
+		}
+	}
+}
+
+// full reports whether an exclusive pool has no place left for another slot (takeExclusive). A
+// shared pool is never full: it puts the next slot on its least loaded connection.
+func (p *connPool[C]) full() bool {
+	if !p.exclusive {
+		return false
+	}
+	p.lock.RLock()
+	defer p.lock.RUnlock()
+	return int(p.slotsHeld.Load())+p.exclusiveDials >= p.maxConnections
 }
 
 // pickConnectionLocked chooses or creates the connection for a new slot. Caller holds p.lock.
@@ -267,11 +428,40 @@ func (p *connPool[C]) release(conn C) {
 		return
 	}
 
+	if p.exclusive {
+		p.retire(conn)
+		return
+	}
+
 	conn.addSlots(-1)
 	p.slotsHeld.Add(-1)
 
 	// Consider scaling down if we have excess connections with no slots
 	p.maybeScaleDown()
+}
+
+// retire releases the one slot of an exclusive pool's conn and takes conn out of the pool, in one
+// step under the pool lock, then closes it. Nothing in a push on it says which subscription it is
+// for, so a connection handed to the next subscription delivers whatever the node still sends on it
+// for the last one: a stream the node went on with after it refused the unsubscribe or never
+// answered it, or frames it queued before it applied one. Closing the socket ends every
+// subscription the node held on it. The slot's place is free only once conn is out of the pool,
+// and the next slot dials a connection of its own (takeExclusive), the pool's first one included.
+func (p *connPool[C]) retire(conn C) {
+	p.lock.Lock()
+	conn.addSlots(-1)
+	p.slotsHeld.Add(-1)
+	kept := make([]C, 0, len(p.connections))
+	for _, held := range p.connections {
+		if held != conn {
+			kept = append(kept, held)
+		}
+	}
+	p.connections = kept
+	p.lock.Unlock()
+
+	// Closed off the lock, as maybeScaleDown closes: closing a socket waits on it.
+	go closeConns([]C{conn})
 }
 
 // maybeScaleDown removes empty connections if we have more than minConnections.

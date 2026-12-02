@@ -433,6 +433,10 @@ func (apil *GrpcChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 		apil.logger.AddMetricForGrpc(metricsData, err, &metadataValues)
 
 		if err != nil {
+			var unclear *common.GRPCWriteOutcomeUnknownError
+			if errors.As(err, &unclear) {
+				return nil, convertRelayMetaDataToMDMetaData(relayReply.GetMetadata()), status.Error(codes.Unknown, unclear.Message)
+			}
 			if message, ok := refusedRequestMessage(err); ok {
 				// The router refused the request itself, so it is the caller's to fix:
 				// INVALID_ARGUMENT, the status gRPC gives a wrong request, with one fixed sentence
@@ -721,12 +725,21 @@ func (apil *GrpcChainListener) makeStreamRelayCallback(subscriptionManager GRPCS
 		subscriptionFields := *metricsData
 		apil.logger.AddMetricForGrpc(metricsData, err, &metadataValues)
 		if err != nil {
-			apil.logger.LogRequestAndResponse("grpc stream in/out", true, method, relayBodyForLog(string(reqBody), debugRelays), "", err.Error(), connectionUniqueId, time.Since(startTime), err)
-			return nil, utils.FormatError("failed to start gRPC subscription", err,
+			// The request log records the status the client is answered with, as the single-reply
+			// branches do; the manager's reason goes to the line below and to relay_end.
+			startStatus := grpcSubscriptionStartStatus(err)
+			apil.logger.LogRequestAndResponse("grpc stream in/out", true, method, relayBodyForLog(string(reqBody), debugRelays), "", status.Convert(startStatus).Message(), connectionUniqueId, time.Since(startTime), err)
+			utils.FormatError("failed to start gRPC subscription", err,
 				utils.LogAttr("GUID", ctx),
 				utils.LogAttr("_method", method),
 				utils.LogAttr("dappID", dappID),
 			)
+			// The client gets the router's own status, with the request id the reason is logged
+			// under in the router-guid trailer.
+			if trailerErr := grpc.SetTrailer(ctx, metadata.Pairs(common.GUID_HEADER_NAME, connectionUniqueId)); trailerErr != nil {
+				utils.FormatDebug("could not set the request id on a gRPC subscription that did not start", utils.LogAttr("error", trailerErr.Error()))
+			}
+			return nil, startStatus
 		}
 
 		// The manager closes the reply channel both when the upstream ends and when it
@@ -753,6 +766,46 @@ func (apil *GrpcChainListener) makeStreamRelayCallback(subscriptionManager GRPCS
 			},
 		}, nil
 	}
+}
+
+// The statuses a client's stream ends with when its subscription cannot be started. The manager's
+// reason goes to the router's log and to relay_end.
+var (
+	errGRPCSubscriptionLimitReached        = status.Error(codes.ResourceExhausted, ErrSubscriptionLimitReached.Error())
+	errGRPCSubscriptionRequestNotValidJSON = status.Error(codes.InvalidArgument, ErrSubscriptionRequestNotValidJSON.Error())
+	errGRPCSubscriptionRequestNoDecode     = status.Error(codes.InvalidArgument, ErrSubscriptionRequestDoesNotDecode.Error())
+	errGRPCSubscriptionNotServerStreaming  = status.Error(codes.Unimplemented, ErrSubscriptionMethodNotServerStreaming.Error())
+	errGRPCSubscriptionNotStarted          = status.Error(codes.Unavailable, "subscription could not be started")
+)
+
+// grpcSubscriptionStartStatus is the status a client's stream ends with when the manager could not
+// start its subscription:
+//   - RESOURCE_EXHAUSTED at a subscription limit;
+//   - INVALID_ARGUMENT for a request the method's input message does not read, with the sentence of
+//     the error the manager wrapped: JSON it does not read, or a binary request it does not decode.
+//     A refusal the listeners answer a single-reply call with as a client error
+//     (refusedRequestMessage), such as a pinned provider name the router does not have, gets the
+//     same answer here;
+//   - UNIMPLEMENTED for a method the node does not describe as server-streaming;
+//   - UNAVAILABLE otherwise, so the client resubscribes.
+//
+// The request's own faults are not UNAVAILABLE: a client that resubscribes with the same request
+// gets the same answer.
+func grpcSubscriptionStartStatus(err error) error {
+	switch {
+	case errors.Is(err, ErrSubscriptionLimitReached):
+		return errGRPCSubscriptionLimitReached
+	case errors.Is(err, ErrSubscriptionRequestNotValidJSON):
+		return errGRPCSubscriptionRequestNotValidJSON
+	case errors.Is(err, ErrSubscriptionRequestDoesNotDecode):
+		return errGRPCSubscriptionRequestNoDecode
+	case errors.Is(err, ErrSubscriptionMethodNotServerStreaming):
+		return errGRPCSubscriptionNotServerStreaming
+	}
+	if message, ok := refusedRequestMessage(err); ok {
+		return status.Error(codes.InvalidArgument, message)
+	}
+	return errGRPCSubscriptionNotStarted
 }
 
 // forwardSubscriptionReplies adapts the manager's reply channel to the raw payload
@@ -865,7 +918,7 @@ func newGrpcChainProxy(ctx context.Context, averageBlockTime time.Duration, pars
 		// NodeUrl is what carries grpc-config onto the request path; without it
 		// cp.NodeUrl.GrpcConfig is the zero value and descriptor-source is invisible
 		// here no matter what the config says (MAG-2350).
-		BaseChainProxy:   BaseChainProxy{averageBlockTime: averageBlockTime, ErrorHandler: newNodeErrorHandler(common.TransportGRPC, rpcProviderEndpoint.ChainID), ChainID: rpcProviderEndpoint.ChainID, NodeUrl: rpcProviderEndpoint.NodeUrls[0], HashedNodeUrl: chainproxy.HashURL(rpcProviderEndpoint.NodeUrls[0].Url)},
+		BaseChainProxy:   BaseChainProxy{averageBlockTime: averageBlockTime, ErrorHandler: newNodeErrorHandler(common.TransportGRPC, rpcProviderEndpoint.ChainID, rpcProviderEndpoint.ApiInterface), ChainID: rpcProviderEndpoint.ChainID, NodeUrl: rpcProviderEndpoint.NodeUrls[0], HashedNodeUrl: chainproxy.HashURL(rpcProviderEndpoint.NodeUrls[0].Url)},
 		descriptorsCache: &common.SafeSyncMap[string, *desc.MethodDescriptor]{},
 	}
 	cp.conn = conn

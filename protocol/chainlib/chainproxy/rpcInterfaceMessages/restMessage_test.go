@@ -5,6 +5,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/magma-Devs/smart-router/protocol/common"
 )
 
 func TestRestMessage(t *testing.T) {
@@ -233,61 +235,20 @@ func TestCheckResponseError_CosmosTransaction_SequenceMismatch(t *testing.T) {
 
 // TestCheckResponseError_CosmosTransaction_VariousErrorCodes tests various Cosmos transaction error codes
 func TestCheckResponseError_CosmosTransaction_VariousErrorCodes(t *testing.T) {
-	testCases := []struct {
-		name        string
-		code        int
-		rawLog      string
-		expectError bool
-	}{
-		{
-			name:        "Success (code=0)",
-			code:        0,
-			rawLog:      "[]",
-			expectError: false,
-		},
-		{
-			name:        "Invalid Signature (code=4)",
-			code:        4,
-			rawLog:      "signature verification failed",
-			expectError: true,
-		},
-		{
-			name:        "Out of Gas (code=11)",
-			code:        11,
-			rawLog:      "out of gas",
-			expectError: true,
-		},
-		{
-			name:        "Insufficient Fee (code=13)",
-			code:        13,
-			rawLog:      "insufficient fees",
-			expectError: true,
-		},
-		{
-			name:        "Invalid Transaction (code=18)",
-			code:        18,
-			rawLog:      "invalid transaction: must contain at least one message",
-			expectError: true,
-		},
-		{
-			name:        "TX Already in Cache (code=19)",
-			code:        19,
-			rawLog:      "tx already exists in cache",
-			expectError: true,
-		},
-		{
-			name:        "Sequence Mismatch (code=32)",
-			code:        32,
-			rawLog:      "account sequence mismatch",
-			expectError: true,
-		},
-	}
+	requireResponseErrors(t, RestMessage{Broadcast: true}, []responseErrorCase{
+		{name: "Success (code=0)", response: cosmosTxReply(0, "[]"), httpStatus: 200, expectedError: false},
+		{name: "Invalid Signature (code=4)", response: cosmosTxReply(4, "signature verification failed"), httpStatus: 200, expectedError: true, wantMessage: "signature verification failed"},
+		{name: "Out of Gas (code=11)", response: cosmosTxReply(11, "out of gas"), httpStatus: 200, expectedError: true, wantMessage: "out of gas"},
+		{name: "Insufficient Fee (code=13)", response: cosmosTxReply(13, "insufficient fees"), httpStatus: 200, expectedError: true, wantMessage: "insufficient fees"},
+		{name: "Invalid Transaction (code=18)", response: cosmosTxReply(18, "invalid transaction: must contain at least one message"), httpStatus: 200, expectedError: true, wantMessage: "invalid transaction: must contain at least one message"},
+		{name: "TX Already in Cache (code=19)", response: cosmosTxReply(19, "tx already exists in cache"), httpStatus: 200, expectedError: true, wantMessage: "tx already exists in cache"},
+		{name: "Sequence Mismatch (code=32)", response: cosmosTxReply(32, "account sequence mismatch"), httpStatus: 200, expectedError: true, wantMessage: "account sequence mismatch"},
+	})
+}
 
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			restMsg := RestMessage{Broadcast: true}
-
-			response := fmt.Sprintf(`{
+// cosmosTxReply is a Cosmos transaction reply carrying code and rawLog.
+func cosmosTxReply(code int, rawLog string) string {
+	return fmt.Sprintf(`{
 				"tx_response": {
 					"height": "12345",
 					"txhash": "ABC123DEF456",
@@ -297,13 +258,29 @@ func TestCheckResponseError_CosmosTransaction_VariousErrorCodes(t *testing.T) {
 					"gas_wanted": "200000",
 					"gas_used": "150000"
 				}
-			}`, tc.code, tc.rawLog)
+			}`, code, rawLog)
+}
 
-			hasError, errorMessage := restMsg.CheckResponseError([]byte(response), 200)
+// responseErrorCase is one reply CheckResponseError reads: its body and status, whether it is a
+// node error, and, when wantMessage is set, the error message it must give.
+type responseErrorCase struct {
+	name          string
+	response      string
+	httpStatus    int
+	expectedError bool
+	wantMessage   string
+}
 
-			require.Equal(t, tc.expectError, hasError, "Error detection mismatch for %s", tc.name)
-			if tc.expectError {
-				require.Equal(t, tc.rawLog, errorMessage, "Error message should match raw_log for %s", tc.name)
+// requireResponseErrors runs each case through restMsg's CheckResponseError: a broadcast's reply
+// (Broadcast set) or a read's, which reads a Cosmos transaction's code differently.
+func requireResponseErrors(t *testing.T, restMsg RestMessage, cases []responseErrorCase) {
+	t.Helper()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hasError, errorMessage := restMsg.CheckResponseError([]byte(tc.response), tc.httpStatus)
+			require.Equal(t, tc.expectedError, hasError, "Error detection mismatch for %s", tc.name)
+			if tc.wantMessage != "" {
+				require.Equal(t, tc.wantMessage, errorMessage, "Error message should match raw_log for %s", tc.name)
 			}
 		})
 	}
@@ -391,12 +368,7 @@ func TestCheckResponseError_HTTPStatusCodeVariations(t *testing.T) {
 
 // TestCheckResponseError_NonTransactionCalls tests non-transaction REST calls (regression)
 func TestCheckResponseError_NonTransactionCalls(t *testing.T) {
-	testCases := []struct {
-		name          string
-		response      string
-		httpStatus    int
-		expectedError bool
-	}{
+	requireResponseErrors(t, RestMessage{}, []responseErrorCase{
 		{
 			name: "Query Balance - Success",
 			response: `{
@@ -458,27 +430,12 @@ func TestCheckResponseError_NonTransactionCalls(t *testing.T) {
 			httpStatus:    200,
 			expectedError: false,
 		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			restMsg := RestMessage{}
-
-			hasError, _ := restMsg.CheckResponseError([]byte(tc.response), tc.httpStatus)
-
-			require.Equal(t, tc.expectedError, hasError, "Error detection mismatch for %s", tc.name)
-		})
-	}
+	})
 }
 
 // TestCheckResponseError_EdgeCases tests edge cases and malformed data
 func TestCheckResponseError_EdgeCases(t *testing.T) {
-	testCases := []struct {
-		name          string
-		response      string
-		httpStatus    int
-		expectedError bool
-	}{
+	requireResponseErrors(t, RestMessage{Broadcast: true}, []responseErrorCase{
 		{
 			name:          "Empty Response",
 			response:      "",
@@ -541,17 +498,7 @@ func TestCheckResponseError_EdgeCases(t *testing.T) {
 			httpStatus:    200,
 			expectedError: false, // Nested structure won't be parsed as tx_response
 		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			restMsg := RestMessage{Broadcast: true}
-
-			hasError, _ := restMsg.CheckResponseError([]byte(tc.response), tc.httpStatus)
-
-			require.Equal(t, tc.expectedError, hasError, "Error detection mismatch for %s", tc.name)
-		})
-	}
+	})
 }
 
 // TestCheckResponseError_RealWorldScenarios tests real-world response examples
@@ -1101,6 +1048,37 @@ func TestCheckResponseError_WriteReplyIsHTMLPage(t *testing.T) {
 			read := RestMessage{}
 			hasError, _ = read.CheckResponseError([]byte(tc.body), tc.status)
 			require.Equal(t, tc.readError, hasError, "read")
+		})
+	}
+}
+
+// A 5xx on an Aptos transaction submit whose body is an Aptos API error is read with its
+// error_code, so the registry reads it by that code. Any other path or body, and an Aptos error
+// under a status below 500, keep extractErrorMessage's reading.
+func TestRestMessage_CheckResponseError_AptosServerError(t *testing.T) {
+	const body = `{"message":"Mempool is full. Mempool size: 2000000, Capacity: 2000000","error_code":"mempool_is_full","vm_error_code":null}`
+	for _, path := range []string{"/transactions", "/transactions/batch"} {
+		hasError, message := RestMessage{SpecPath: path}.CheckResponseError([]byte(body), 507)
+		require.True(t, hasError)
+		require.Equal(t, common.AptosErrorMessage("mempool_is_full", "Mempool is full. Mempool size: 2000000, Capacity: 2000000"), message, path)
+	}
+	_, message := RestMessage{SpecPath: "/accounts/{address}"}.CheckResponseError([]byte(body), 507)
+	require.Equal(t, "Mempool is full. Mempool size: 2000000, Capacity: 2000000", message, "the shape is read on the submit paths only")
+
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		want   string
+	}{
+		{"an Aptos error under a 4xx", 404, `{"message":"Account not found","error_code":"account_not_found","vm_error_code":null}`, "Account not found"},
+		{"a body with no error_code", 507, `{"message":"upstream error"}`, "upstream error"},
+		{"an error_code that is not a name", 507, `{"message":"m","error_code":"Mempool Is Full"}`, "m"},
+		{"a proxy's page", 507, `<html>507</html>`, `<html>507</html>`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, message := RestMessage{SpecPath: "/transactions"}.CheckResponseError([]byte(tc.body), tc.status)
+			require.Equal(t, tc.want, message)
 		})
 	}
 }

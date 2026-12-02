@@ -412,15 +412,51 @@ func (a ProviderAdmission) URLRefusalRan(index int) bool {
 	return false
 }
 
-// RefusalRan reports whether this pass itself found a refusal of one of the provider's
-// node urls (URLRefusalRan). A provider refused only on verdicts a retry kept has failed
-// no check this time, so its demote grace must not advance.
+// urlKeptNothingRan reports whether this pass itself took the last service from the node
+// url at this position: a url that serves only its add-ons, left with none (errKeepsNothing),
+// one of them refused by a check it ran this time. Such a url is not refused as a url
+// (URLRefusalRan answers for those), yet it serves nothing, and servingError counts it
+// against its path as it does a refused one (MAG-5855). The same verdicts are no strike
+// here as there: one a retry kept, one a rate limit or the deadline kept from answering,
+// and a Warning, which switches nothing off.
+func (a ProviderAdmission) urlKeptNothingRan(index int) bool {
+	if index >= len(a.pass) {
+		return false
+	}
+	outcome := a.pass[index]
+	if _, refused := a.refusedURLs[index]; refused || IsWebSocketURL(outcome.served.Url) {
+		return false
+	}
+	if _, keep := a.AdmittedServices(outcome.served); keep {
+		return false
+	}
+	for _, check := range outcome.checks {
+		if check.err == nil || check.kept || inconclusive(check.err) || EffectiveSeverity(check.verification) == spectypes.ParseValue_Warning {
+			continue
+		}
+		if _, refused := a.refused[serviceKey(outcome.served, refusedServiceFor(check.verification))]; refused {
+			return true
+		}
+	}
+	return false
+}
+
+// RefusalRan reports whether this pass itself found what leaves one of the provider's
+// node urls serving nothing: a refusal of the url (URLRefusalRan), or of the last service
+// of a url that serves only its add-ons (urlKeptNothingRan). A provider refused only on
+// verdicts a retry kept has failed no check this time, so its demote grace must not
+// advance.
 func (a ProviderAdmission) RefusalRan() bool {
 	if a.pass == nil {
 		return true
 	}
 	for index := range a.refusedURLs {
 		if a.URLRefusalRan(index) {
+			return true
+		}
+	}
+	for index := range a.pass {
+		if a.urlKeptNothingRan(index) {
 			return true
 		}
 	}
@@ -1174,10 +1210,10 @@ func (o nodeUrlOutcome) report(index int, admission ProviderAdmission) NodeURLVa
 		Verifications: make([]VerificationResult, 0, len(o.checks)),
 	}
 	if o.err != nil {
-		result.Error = o.err.Error()
+		result.Error = reportText(o.err)
 	}
 	if o.headErr != nil {
-		result.LatestBlockError = o.headErr.Error()
+		result.LatestBlockError = reportText(o.headErr)
 	}
 	for _, check := range o.checks {
 		verification := VerificationResult{
@@ -1188,7 +1224,7 @@ func (o nodeUrlOutcome) report(index int, admission ProviderAdmission) NodeURLVa
 			Ok:        check.err == nil,
 		}
 		if check.err != nil {
-			verification.Error = check.err.Error()
+			verification.Error = reportText(check.err)
 		}
 		result.Verifications = append(result.Verifications, verification)
 	}
@@ -1196,7 +1232,7 @@ func (o nodeUrlOutcome) report(index int, admission ProviderAdmission) NodeURLVa
 	// still carries the typo, and health should say both at once.
 	result.UnknownServices = o.unknown
 	if cause, refused := admission.refusedURLs[index]; refused {
-		result.Refused, result.Refusal = true, cause.Error()
+		result.Refused, result.Refusal = true, reportText(cause)
 		return result
 	}
 	if _, keep := admission.AdmittedServices(o.served); !keep {
@@ -1204,11 +1240,17 @@ func (o nodeUrlOutcome) report(index int, admission ProviderAdmission) NodeURLVa
 		return result
 	}
 	if cause, throttled := admission.throttledURLs[index]; throttled {
-		result.Throttled = cause.Error()
+		result.Throttled = reportText(cause)
 	}
 	result.RefusedServices = servicesIn(admission.refused, o.url)
 	result.ThrottledServices = servicesIn(admission.throttledServices, o.url)
 	return result
+}
+
+// reportText is an error's text as a health row carries it: redacted, as a log line is
+// (utils.RedactSecrets). `smartrouter health` prints the report.
+func reportText(err error) string {
+	return utils.RedactSecrets(err.Error())
 }
 
 // admissionFrom charges every failed check that costs anything to what its severity
@@ -2245,8 +2287,9 @@ func NewChainFetcher(ctx context.Context, options *ChainFetcherOptions) *ChainFe
 // healthy but busy. A non-retryable limit (NODE_LIMIT_EXCEEDED, a request shape the node refuses)
 // is not a reason to hold the endpoint off (MAG-4165).
 //
-// Two body forms. A JSON-RPC error envelope is read through input. An interface that answers its
-// errors inside a 2xx in its own shape is read by its request message (replyStatusClassifier):
+// Two body forms. A JSON-RPC error envelope is read through input (RateLimitedErrorBody, which also
+// takes the rate-limit wording no row named, MAG-5487). An interface that answers its errors inside
+// a 2xx in its own shape is read by its request message (replyStatusClassifier):
 // Sui's GraphQL server answers a rate or query-cost limit as an error coded RESOURCE_EXHAUSTED in
 // a 200, which carries no JSON-RPC envelope, so the head poll failed as "failed to parse
 // response", recorded no hold-off and counted a poll failure every cycle (MAG-4378).
@@ -2282,7 +2325,9 @@ type replyStatusClassifier interface {
 // rateLimitedClassifiedReply is RateLimitedReplyError's reading of an error the request message
 // classifies itself. It classifies the reply the way the relay sender classifies the same reply
 // (sendGraphQLRelay): the message's own error verdict and status, on the transport the collection
-// maps to, so a poll and a relay can never disagree about whether an answer is a rate limit.
+// maps to, so on GraphQL a poll and a relay never disagree about whether an answer is a rate limit.
+// A JSON-RPC head read also takes rate-limit wording no row named (RateLimitedErrorBody, MAG-5487),
+// which a relay will not once the generic wording rows go (MAG-5248).
 func rateLimitedClassifiedReply(chainID string, chainMessage ChainMessageForSend, data []byte, httpStatusCode int) error {
 	if chainMessage == nil {
 		return nil
@@ -2302,7 +2347,7 @@ func rateLimitedClassifiedReply(chainID string, chainMessage ChainMessageForSend
 		transport = common.ApiInterfaceToTransport(collection.CollectionData.ApiInterface)
 	}
 	if classified == nil {
-		classified = common.ClassifyError(nil, common.GetChainFamilyOrDefault(chainID), transport, status, message)
+		classified = common.ClassifyErrorIn(nil, common.ChainScopeOf(chainID), transport, status, message)
 	}
 	if classified == nil || !classified.Retryable || !classified.SubCategory.IsRateLimit() {
 		return nil
@@ -2321,7 +2366,8 @@ func rateLimitedClassifiedReply(chainID string, chainMessage ChainMessageForSend
 // relay can never disagree about whether an answer is one.
 //
 // Both head fetchers call it after RateLimitedReplyError, which keeps a rate limit typed as the
-// hold-off's 429 (MAG-4378).
+// hold-off's 429 (MAG-4378). The node's message is redacted, as grpcNodeErrorReply's is: the
+// error takes the same way out.
 func NotAnAnswerReplyError(chainMessage ChainMessageForSend, data []byte, httpStatusCode int) error {
 	if chainMessage == nil {
 		return nil
@@ -2333,18 +2379,32 @@ func NotAnAnswerReplyError(chainMessage ChainMessageForSend, data []byte, httpSt
 	if !hasError {
 		return nil
 	}
-	return fmt.Errorf("reply is not an answer: %s", message)
+	return fmt.Errorf("reply is not an answer: %s", utils.RedactSecrets(message))
 }
 
 // RateLimitedErrorBody is RateLimitedReplyError for a caller holding the JSON-RPC error's code
 // and message rather than a parsed reply: endpointstate.EndpointPoller.CustomMessage, behind the
 // SVM tracker's latest-slot poll, which reads the raw reply and never builds an RPCInput.
+//
+// A head or block-hash read also takes rate-limit wording that no row decided otherwise
+// (common.RateLimitWording), so it keeps reading it once the generic wording rows go, which waits
+// for MAG-5248 items 2 and 3 (MAG-5487): a hold-off it records by mistake costs a poll, while a rate
+// refusal it misses refuses the url at verification and has the tracker fail every poll (MAG-4165).
 func RateLimitedErrorBody(chainID string, code int, message string) error {
-	classified := common.ClassifyError(nil, common.GetChainFamilyOrDefault(chainID), common.TransportJsonRPC, code, message)
+	classified := common.ClassifyErrorIn(nil, common.ChainScopeOf(chainID), common.TransportJsonRPC, code, message)
 	if classified == nil || !classified.Retryable || !classified.SubCategory.IsRateLimit() {
-		return nil
+		if !headReadWordingDecides(classified) || !common.RateLimitWording(message) {
+			return nil
+		}
 	}
 	return common.RateLimited(fmt.Errorf("json-rpc error %d: %s", code, message), 0)
+}
+
+// headReadWordingDecides reports whether a head read's error is one no specific row decided: no
+// verdict, an unknown one, or JSON-RPC's -32000 catch-all. A revert, a chain's own row or any other
+// named verdict keeps its reading whatever its words say.
+func headReadWordingDecides(classified *common.RouterError) bool {
+	return classified == nil || classified == common.RouterErrorUnknown || classified == common.RouterErrorNodeServerError
 }
 
 // grpcNodeErrorReply returns the error a gRPC node answered with, or nil when reply is the method's
@@ -2354,6 +2414,9 @@ func RateLimitedErrorBody(chainID string, code int, message string) error {
 // Decoding that JSON as the method's reply can only fail, and it failed as "proto: bad wiretype",
 // which hid what the node said: a node that refuses a verification's method read as a router
 // that cannot parse the chain's replies (MAG-5002).
+//
+// The node's message is redacted here, as a logged one is: the head and block-hash reads return
+// this error, and `smartrouter health` prints what they return.
 func grpcNodeErrorReply(reply *RelayReplyWrapper, chainMessage ChainMessageForSend) error {
 	if _, isGrpc := chainMessage.GetRPCMessage().(*rpcInterfaceMessages.GrpcMessage); !isGrpc || reply.StatusCode == http.StatusOK {
 		return nil
@@ -2363,7 +2426,7 @@ func grpcNodeErrorReply(reply *RelayReplyWrapper, chainMessage ChainMessageForSe
 		// A body that does not decode still leaves the status code, which is the node's.
 		_ = json.Unmarshal(reply.RelayReply.Data, &nodeError)
 	}
-	return fmt.Errorf("gRPC status %s: %s", codes.Code(nodeError.ErrorCode), nodeError.ErrorMessage)
+	return fmt.Errorf("gRPC status %s: %s", codes.Code(nodeError.ErrorCode), utils.RedactSecrets(nodeError.ErrorMessage))
 }
 
 func FormatResponseForParsing(reply *pairingtypes.RelayReply, chainMessage ChainMessageForSend) (parsable parser.RPCInput, err error) {

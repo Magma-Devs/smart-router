@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcclient"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/utils"
 )
 
 const (
@@ -108,6 +110,9 @@ func (jm RestMessage) CheckResponseError(data []byte, httpStatusCode int) (hasEr
 			}
 		}
 		return checkTronBroadcast(jm.apiPath(), data)
+	}
+	if message, isAptosError := aptosServerErrorMessage(jm.apiPath(), data, httpStatusCode); isAptosError {
+		return true, message
 	}
 	return true, extractErrorMessage(data, httpStatusCode)
 }
@@ -216,6 +221,38 @@ func (jm RestMessage) IsTronServletError(data []byte) bool {
 	return is
 }
 
+// aptosErrorCode is an Aptos API error_code: a snake_case name (AptosErrorCode, aptos-core
+// api/types/src/error.rs).
+var aptosErrorCode = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
+
+// aptosSubmitPaths are the Aptos API's transaction submits (aptos-core api/src/transactions.rs), the
+// spec apis a 507 mempool_is_full answers.
+var aptosSubmitPaths = map[string]struct{}{"/transactions": {}, "/transactions/batch": {}}
+
+// aptosServerErrorMessage writes a 5xx on an Aptos transaction submit whose body is an Aptos API
+// error, {"message", "error_code"}, as common.AptosErrorMessage, so the registry reads it by its
+// error_code and not by its free text. Aptos refuses a transaction its mempool does not
+// take with such a body under 507, and the Aptos rows claim that reply as the node's answer
+// (common.ChainClaimsServerErrorReply). The reader does not know the chain, so it reads the shape on
+// the submit paths only, as checkTronServletError reads java-tron's on java-tron's paths. Any other
+// path or body keeps extractErrorMessage's reading.
+func aptosServerErrorMessage(path string, data []byte, httpStatusCode int) (string, bool) {
+	if httpStatusCode < 500 || httpStatusCode > 599 {
+		return "", false
+	}
+	if _, submit := aptosSubmitPaths[path]; !submit {
+		return "", false
+	}
+	var body struct {
+		Message   *string `json:"message"`
+		ErrorCode *string `json:"error_code"`
+	}
+	if json.Unmarshal(data, &body) != nil || body.Message == nil || body.ErrorCode == nil || !aptosErrorCode.MatchString(*body.ErrorCode) {
+		return "", false
+	}
+	return common.AptosErrorMessage(*body.ErrorCode, *body.Message), true
+}
+
 // ServerErrorIsNodeReply reports whether a REST 5xx is the node's own answer rather than a failure
 // in front of it: its body is JSON, and the status is not one the registry marks MayHaveReachedNode.
 //
@@ -229,7 +266,14 @@ func ServerErrorIsNodeReply(httpStatusCode int, data []byte) bool {
 	if httpStatusCode < 500 || len(data) == 0 || !json.Valid(data) {
 		return false
 	}
-	return !common.ClassifyError(nil, common.ChainFamilyUnknown, common.TransportREST, httpStatusCode, "").MayHaveReachedNode
+	return !ServerStatusMayHaveReachedNode(httpStatusCode)
+}
+
+// ServerStatusMayHaveReachedNode reports whether the registry reads a 5xx, by its status alone, as a
+// failure in front of the node that may have passed the request on (MayHaveReachedNode): a gateway's
+// 502 and 504, Cloudflare's 522 and 524, and every 5xx no status row names.
+func ServerStatusMayHaveReachedNode(httpStatusCode int) bool {
+	return httpStatusCode >= 500 && common.ClassifyError(nil, common.ChainFamilyUnknown, common.TransportREST, httpStatusCode, "").MayHaveReachedNode
 }
 
 // checkCosmosTxError detects errors in Cosmos SDK transaction responses
@@ -308,11 +352,9 @@ func extractErrorMessage(data []byte, httpStatusCode int) string {
 		}
 	}
 
-	// Fallback: use raw body (truncated to 1KB)
-	bodyStr := string(data)
-	if len(bodyStr) > 1024 {
-		bodyStr = bodyStr[:1024] + "..."
-	}
+	// Fallback: use raw body. A body over 1 KB is cut to its first 1 KB, redacted before the cut so no
+	// part of a secret survives it (utils.CutHeadRedacted); a shorter one is left to its reader to redact.
+	bodyStr := utils.CutHeadRedacted(string(data), 1024, "...")
 	if bodyStr != "" {
 		return bodyStr
 	}

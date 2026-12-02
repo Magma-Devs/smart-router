@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/magma-Devs/smart-router/internal/testutil"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
@@ -188,15 +189,15 @@ func TestMain(m *testing.M) {
 		os.Exit(-1)
 	}
 	csp := &ConsumerSessionsWithProvider{}
-	for {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_, _, err := csp.ConnectRawClientWithTimeout(ctx, grpcListener)
-		if err != nil {
-			utils.FormatDebug("waiting for grpc server to launch")
-			continue
+	if err := testutil.WaitForServer(func(ctx context.Context) error {
+		_, conn, err := csp.ConnectRawClientWithTimeout(ctx, grpcListener)
+		if err == nil {
+			conn.Close()
 		}
-		cancel()
-		break
+		return err
+	}); err != nil {
+		fmt.Println("the test relayer server never answered:", err)
+		os.Exit(1)
 	}
 
 	// Start running tests.
@@ -318,7 +319,7 @@ func TestProviderGroupAssignments(t *testing.T) {
 	}, csm.ProviderGroupAssignments(), "tier-1, external, default are the 3 distinct groups")
 
 	// With no addon/extension filtering the request-scoped counts match the totals.
-	providers, groups := csm.ProviderAndGroupCountsForRequest("", nil, context.Background())
+	providers, groups := csm.ProviderAndGroupCountsForRequest("", nil, "", context.Background())
 	require.Equal(t, 4, providers)
 	require.Equal(t, 3, groups)
 }
@@ -355,7 +356,7 @@ func TestBackupProvidersExcludedFromValidationSet(t *testing.T) {
 	require.Len(t, csm.ProviderGroupAssignments(), 2, "backup-group must not inflate the group count")
 	// ProviderAndGroupCountsForRequest is the exact input the CV capacity gate trusts to fail-fast; a
 	// backup leaking in here would let an unsatisfiable min-groups/max-participants policy pass.
-	reqProviders, reqGroups := csm.ProviderAndGroupCountsForRequest("", nil, context.Background())
+	reqProviders, reqGroups := csm.ProviderAndGroupCountsForRequest("", nil, "", context.Background())
 	require.Equal(t, 2, reqProviders, "capacity gate must not see the backup as a candidate endpoint")
 	require.Equal(t, 2, reqGroups, "capacity gate must not see backup-group as a candidate group")
 	assignments := csm.ProviderGroupAssignments()
@@ -1842,7 +1843,7 @@ func TestBackupProviderOptimizerSelection(t *testing.T) {
 	}
 
 	// First call: optimizer picks one backup.
-	result1, err := csm.getValidConsumerSessionsWithProviderFromBackupProviderList(ctx, 1, ignoredProv, cuForFirstRequest, servicedBlockNumber, "", []string{}, 0, NewUsedProviders(nil))
+	result1, err := csm.getValidConsumerSessionsWithProviderFromBackupProviderList(ctx, 1, ignoredProv, cuForFirstRequest, servicedBlockNumber, "", []string{}, nil, 0, NewUsedProviders(nil))
 	require.NoError(t, err)
 	require.Len(t, result1, 1, "expected exactly one backup provider returned per call")
 	var first string
@@ -1855,7 +1856,7 @@ func TestBackupProviderOptimizerSelection(t *testing.T) {
 	require.True(t, firstIgnored, "selected backup should be in ignoredProviders after call")
 
 	// Second call: optimizer picks the other backup (first is now ignored).
-	result2, err := csm.getValidConsumerSessionsWithProviderFromBackupProviderList(ctx, 1, ignoredProv, cuForFirstRequest, servicedBlockNumber, "", []string{}, 0, NewUsedProviders(nil))
+	result2, err := csm.getValidConsumerSessionsWithProviderFromBackupProviderList(ctx, 1, ignoredProv, cuForFirstRequest, servicedBlockNumber, "", []string{}, nil, 0, NewUsedProviders(nil))
 	require.NoError(t, err)
 	require.Len(t, result2, 1, "expected exactly one backup provider returned per call")
 	var second string
@@ -1865,7 +1866,7 @@ func TestBackupProviderOptimizerSelection(t *testing.T) {
 	require.NotEqual(t, first, second, "second call should return the other backup provider")
 
 	// Third call: both backups are now ignored — expect an error.
-	_, err = csm.getValidConsumerSessionsWithProviderFromBackupProviderList(ctx, 1, ignoredProv, cuForFirstRequest, servicedBlockNumber, "", []string{}, 0, NewUsedProviders(nil))
+	_, err = csm.getValidConsumerSessionsWithProviderFromBackupProviderList(ctx, 1, ignoredProv, cuForFirstRequest, servicedBlockNumber, "", []string{}, nil, 0, NewUsedProviders(nil))
 	require.Error(t, err, "expected error when all backup providers are exhausted")
 }
 
@@ -1910,7 +1911,7 @@ func TestBackupProviderOptimizerSelection_EndpointCountBoundaries(t *testing.T) 
 			for call := 0; call < tc.backupCount; call++ {
 				result, err := csm.getValidConsumerSessionsWithProviderFromBackupProviderList(
 					ctx, 1, ignoredProv, cuForFirstRequest, servicedBlockNumber, "",
-					[]string{}, 0, NewUsedProviders(nil))
+					[]string{}, nil, 0, NewUsedProviders(nil))
 				require.NoError(t, err, "call #%d of %d must succeed", call+1, tc.backupCount)
 				require.Len(t, result, 1, "exactly one backup per call (got %d)", len(result))
 				for addr := range result {
@@ -1925,7 +1926,7 @@ func TestBackupProviderOptimizerSelection_EndpointCountBoundaries(t *testing.T) 
 			// One more call exhausts the pool.
 			_, err := csm.getValidConsumerSessionsWithProviderFromBackupProviderList(
 				ctx, 1, ignoredProv, cuForFirstRequest, servicedBlockNumber, "",
-				[]string{}, 0, NewUsedProviders(nil))
+				[]string{}, nil, 0, NewUsedProviders(nil))
 			require.Error(t, err, "expected exhaustion error after %d backups served", tc.backupCount)
 		})
 	}
@@ -2215,7 +2216,7 @@ func TestBlockProvider_BackupProviderFilteredFromSelection(t *testing.T) {
 	// Attempting to get backup sessions should fail — no eligible backup providers
 	ignored := &ignoredProviders{providers: make(map[string]struct{}), currentEpoch: firstEpochHeight}
 	_, err = csm.getValidConsumerSessionsWithProviderFromBackupProviderList(
-		context.Background(), 1, ignored, 1, servicedBlockNumber, "", nil, 0, NewUsedProviders(nil),
+		context.Background(), 1, ignored, 1, servicedBlockNumber, "", nil, nil, 0, NewUsedProviders(nil),
 	)
 	require.Error(t, err, "blocked backup provider should not be selectable")
 }

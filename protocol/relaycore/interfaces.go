@@ -95,8 +95,8 @@ type ResultsSummary struct {
 	HasPermanentProtocolError bool // any non-retryable protocol error (excluding epoch mismatch)
 	HasEpochMismatch          bool // any protocol error is epoch mismatch
 	// OnlyRateLimited is true when at least one attempt failed and every failure so far was
-	// an upstream rate limit — the one failure that is safe to retry even for a stateful
-	// relay or a batch, because the upstream refused before executing anything.
+	// an upstream rate limit: the one failure a batch of reads may be sent again after with batch
+	// retries off. A write is never sent again, whatever its copies answered (MAG-5232).
 	OnlyRateLimited bool
 	// SlotAlreadyUsed is true when a failed copy's reply says the write's nonce or sequence is
 	// already used (common.RelayResult.IsSlotAlreadyUsed; MAG-5593): this very transaction may be
@@ -104,8 +104,11 @@ type ResultsSummary struct {
 	// when every one of them also read as a rate limit.
 	SlotAlreadyUsed bool
 	// NotFoundAnswers counts the node errors that answer a single read with a not-found the
-	// not-found rule treats as the answer (common.IsNotFoundAnswer; rulebook R-F, MAG-4448). The
-	// policy asks one more provider after the first, then stops.
+	// not-found rule treats as the answer (rulebook R-F): bitcoind's -5 transaction and block
+	// not-found (common.IsNotFoundAnswer, MAG-4448), a null Sui transaction looked up by its digest
+	// (MAG-4909 R23) and a JSON-RPC null for a block named by its number (MAG-5933), the last
+	// two flagged by their sender (common.RelayResult.IsNotFoundAnswer). The policy asks one more provider
+	// after the first, then stops.
 	NotFoundAnswers int
 }
 
@@ -164,19 +167,11 @@ type DecisionInput struct {
 	// Pinned is true when the request is a strict pin (PinnedByDirectives): router-stickiness, or
 	// router-select-provider without router-select-provider-allow-retry: true. A pinned request is
 	// answered by that upstream or not at all: Decide never retries or hedges it on another one
-	// (MAG-2280, MAG-4123). A router-select-provider sent with the allow-retry header is not Pinned
-	// and keeps its failover (MAG-5711).
+	// (MAG-2280, MAG-4123). A sticky request for a method the session's provider has no url for in
+	// its config is answered by the one provider selection hands it to, or not at all (MAG-5857). A
+	// router-select-provider sent with the allow-retry header is not Pinned and keeps its failover
+	// (MAG-5711).
 	Pinned bool
-	// IsGraphQLWrite is true when the request is a GraphQL mutation (MAG-5122). It turns off the
-	// Stateful rate-limit carve-out below: a GraphQL write is never re-sent, including when every
-	// copy answered 429, because the interface's own clients treat one send as final and a second
-	// send risks the double-spend this subtask exists to prevent. Every other interface keeps the
-	// carve-out until MAG-5061 decides whether to remove it there too.
-	IsGraphQLWrite bool
-	// IsChainListWrite is true when the request is the chain's gRPC write on a chain whose list reads
-	// each copy (MAG-5186, Sui). That list files a throttle as a rate limit the client retries after,
-	// and the router never re-sends the write, so the carve-out is off for it as for a GraphQL write.
-	IsChainListWrite bool
 	// AttemptsInFlight is how many of the request's attempts are still out: dispatched and not yet
 	// released (UsedProviders.CurrentlyUsed). Once one attempt has answered not-found, an attempt
 	// still out is the one more provider the not-found rule asks, so no other is sent (MAG-4448).

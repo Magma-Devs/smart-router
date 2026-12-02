@@ -1,6 +1,7 @@
 package common
 
 import (
+	"bytes"
 	"fmt"
 
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
@@ -43,6 +44,20 @@ func (rr *RelayResult) ApplyNodeErrorClassificationForInterface(family ChainFami
 //   - GraphQL rows read the HTTP status; the interface's own rows (OwnClassification, MAG-5121)
 //     decide before this is asked, as today.
 func ClassifyRecord(family ChainFamily, record ErrorRecord) *RouterError {
+	return ClassifyRecordIn(FamilyScope(family), record)
+}
+
+// ClassifyRecordIn is ClassifyRecord in the chain's scope, as ClassifyErrorIn is ClassifyError's: a
+// caller that knows the chain passes ChainScopeOf, so a chain of another family that serves EVM
+// JSON-RPC reads the EVM node software's rows.
+func ClassifyRecordIn(scope ChainScope, record ErrorRecord) *RouterError {
+	transport, code, message := routerRowInputs(record)
+	return ClassifyErrorIn(nil, scope, transport, code, message)
+}
+
+// routerRowInputs are the transport, code and message the router's own rows read from record, as
+// ClassifyRecord describes.
+func routerRowInputs(record ErrorRecord) (TransportType, int, string) {
 	transport := ApiInterfaceToTransport(record.Interface)
 	code := record.Status
 	if transport == TransportGRPC && record.GRPCCode != 0 {
@@ -64,7 +79,49 @@ func ClassifyRecord(family ChainFamily, record ErrorRecord) *RouterError {
 			message = fmt.Sprintf("HTTP %d: %s", record.Status, message)
 		}
 	}
-	return ClassifyError(nil, family, transport, code, message)
+	return transport, code, message
+}
+
+// JSONRPCBatchRateLimit is the rate limit a JSON-RPC batch reply stands for when every element of it
+// is one: an error that, read on its own by its own code and message (ClassifyRecord), is a retryable
+// rate limit. It returns that verdict, or nil for a reply that is no batch, an empty batch, and a
+// batch with an answer, an element with no integer code or an element that is no rate limit in it.
+//
+// A batch reply carries no one code for the rows to read: ExtractJSONRPCErrorCode reads none from an
+// array, and the readers join the elements' messages with their codes dropped. A gateway over its
+// limit refuses every element of a batch, with a 429 mirrored into each or a code of its own (Ankr's
+// -32090), and those codes decide a rate limit, not the words (MAG-5487). A batch one of whose
+// elements was answered or failed otherwise is no proof the upstream refused it, and keeps the
+// verdict its joined text gets.
+func JSONRPCBatchRateLimit(family ChainFamily, apiInterface string, status int, body []byte) *RouterError {
+	trimmed := bytes.TrimLeft(body, " \t\r\n")
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return nil
+	}
+	doc, ok := DecodeJSONDocument(body)
+	if !ok {
+		return nil
+	}
+	elements, _ := doc.([]any)
+	var verdict *RouterError
+	for _, element := range elements {
+		object, isObject := element.(map[string]any)
+		if !isObject {
+			return nil
+		}
+		record, isError := jsonRPCErrorRecord(apiInterface, status, object)
+		if !isError {
+			return nil
+		}
+		classified := ClassifyRecord(family, record)
+		if classified == nil || !classified.Retryable || !classified.SubCategory.IsRateLimit() {
+			return nil
+		}
+		if verdict == nil {
+			verdict = classified
+		}
+	}
+	return verdict
 }
 
 // RecordInterfaceOf is the api interface a classifier transport stands for when a reader knows only

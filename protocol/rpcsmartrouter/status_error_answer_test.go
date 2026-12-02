@@ -13,12 +13,14 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
+	"github.com/magma-Devs/smart-router/protocol/chainlibtest"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/endpointtip"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
 	"github.com/magma-Devs/smart-router/protocol/qos"
 	"github.com/magma-Devs/smart-router/protocol/relaycore"
+	"github.com/magma-Devs/smart-router/protocol/relaycoretest"
 	"github.com/magma-Devs/smart-router/protocol/relayprotocol"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
@@ -93,7 +95,7 @@ func TestAnswerInsideStatusError(t *testing.T) {
 		{"no error", btc, nil, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, status := answerInsideStatusError(tc.err, tc.family)
+			got, status := answerInsideStatusError(tc.err, common.FamilyScope(tc.family))
 			if tc.want == nil {
 				require.Nil(t, got)
 				require.Zero(t, status)
@@ -197,7 +199,7 @@ func scoreBitcoindRelay(t *testing.T, request string, selection relaycore.Select
 	// The relay processor, made below, for the upstreams that answer after an acceptance.
 	var processor atomic.Pointer[relaycore.RelayProcessor]
 
-	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(
+	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(
 		ctx, chainID, spectypes.APIInterfaceJsonRPC,
 		http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }),
 		nil, "../../", nil)
@@ -280,7 +282,7 @@ func scoreBitcoindRelay(t *testing.T, request string, selection relaycore.Select
 		budgetCallSiteStateMachine: budgetCallSiteStateMachine{usedProviders: usedProviders, protocolMessage: protocolMsg},
 		selection:                  selection,
 	}
-	relayProcessor := relaycore.NewRelayProcessor(ctx, nil, cvGuardMetrics{}, cvGuardMetrics{}, sm)
+	relayProcessor := relaycore.NewRelayProcessor(ctx, nil, &relaycoretest.RelayProcessorMetricsMock{}, &relaycoretest.RelayProcessorMetricsMock{}, sm)
 	processor.Store(relayProcessor)
 	require.NoError(t, rpcss.sendRelayToDirectEndpoints(ctx, sessions, protocolMsg, relayProcessor, nil, nil, common.CacheLookupReport{}))
 
@@ -433,7 +435,7 @@ func TestABurstOfBitcoindRefusalsLeavesEveryProviderOn(t *testing.T) {
 	rand.InitRandomSeed()
 	ctx := context.Background()
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, "BTC", spectypes.APIInterfaceJsonRPC, noop, nil, "../../", nil)
+	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(ctx, "BTC", spectypes.APIInterfaceJsonRPC, noop, nil, "../../", nil)
 	if closeServer != nil {
 		defer closeServer()
 	}

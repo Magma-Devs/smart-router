@@ -532,16 +532,21 @@ inlinable no-op call and nothing else.
 
 A caller asks for an extension, such as `archive`, with the `router-extension` request header
 (comma-separated for several). When no node on the router offers one it asked for, the request is
-still served, from a node without it, and the reply says so:
+still served, from a node without it, and the reply says so. So does the reply to a request that
+holds a write, which takes no extension, named or added by the router: extensions describe the blocks
+a request reads, and a write reads none.
 
 | Header | Value |
 | --- | --- |
-| `Router-Extension-Unavailable` | The extensions the caller asked for with `router-extension` that no node on this router offers, comma-separated. The answer came from a node without them, so a caller that needs one of them should not trust it. |
+| `Router-Extension-Unavailable` | The extensions the request was served without, comma-separated: the ones the caller asked for with `router-extension` that no node on this router offers, and, on a request that holds a write, every one it would have taken, named or added by the router. The answer came from a node chosen without them, so a caller that needs one of them should not trust it. |
 
 The header is absent when every requested extension was applied, so its presence alone means the
 request was served without something the caller asked for. It only ever names extensions the
 caller requested: one the router adds on its own, such as `archive` for an `eth_call` deep behind
-the head, is never listed, and `router-extension: none` never produces it. The header arrives as an
+the head, is never listed, and `router-extension: none` never produces it. The one exception is a
+request that holds a write, which takes no extension: its header also names one the router would
+have added, such as `archive` for an old-block read in the same batch, so the client learns that
+read was served without it. The header arrives as an
 HTTP response header on JSON-RPC, REST and Tendermint RPC, and as response metadata on gRPC;
 messages over a WebSocket carry no headers.
 
@@ -554,7 +559,8 @@ reply reports it, naming the extension, chain and interface, and counts every su
 `smartrouter_extension_unavailable_total{spec, apiInterface, extension}`
 ([METRICS.md](../../docs/METRICS.md#extensions-no-node-offers)). The WARN says a gap exists; the
 counter says how much traffic depends on it. Its `extension` label only takes names the spec
-defines, so a caller sending made-up values cannot grow it.
+defines, so a caller sending made-up values cannot grow it. Neither covers an extension a write does
+not take: the deployment lacks nothing.
 
 ## Upstream response headers
 

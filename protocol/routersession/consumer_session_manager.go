@@ -105,8 +105,12 @@ type ConsumerSessionManager struct {
 	// manager serves exactly one chain + api-interface: a customer who wants transaction
 	// broadcast mirrored to an expensive backup on one chain rarely wants it on all of them.
 	//
-	// The zero value is the safe one. Left unset, a stateful relay reaches primaries only,
-	// which is the behaviour of every release before this field existed.
+	// The zero value is the safe one. Left unset, a stateful relay reaches primaries only while a
+	// primary of its route can take it. A write whose route's primaries are all ejected is broadcast
+	// to every backup and every ejected primary whatever this says (everyPrimaryEjectedWriteBroadcast,
+	// MAG-5232), unless it is under the cost strategy, pinned, sticky or cross-validated
+	// (writeBroadcastsPastEjectedPrimaries), and one whose route no primary serves at all falls back
+	// to one backup.
 	statefulToBackup bool
 
 	// contains a sorted list of blocked addresses, sorted by their cu used this epoch for higher chance of response
@@ -413,35 +417,124 @@ func (csm *ConsumerSessionManager) BackupProviderCount() int {
 }
 
 // BackupCountForRequest returns how many backup providers the backup selector could pick for the
-// request's addon + extensions right now: the backups not blocked this epoch that support them. The
-// request-time cross-validation capacity guard adds it to the primaries for max-participants: all
-// (MAG-2783), the one policy whose fan-out reaches the backup tier, so the guard and the selection
-// count the same candidates.
-func (csm *ConsumerSessionManager) BackupCountForRequest(addon string, extensions []string, ctx context.Context) int {
+// request's addon + extensions and method right now: the backups not blocked this epoch that support
+// them. The request-time cross-validation capacity guard adds it to the primaries for
+// max-participants: all (MAG-2783), the one policy whose fan-out reaches the backup tier, so the guard
+// and the selection count the same candidates. method is the api's name ("" counts every method).
+func (csm *ConsumerSessionManager) BackupCountForRequest(addon string, extensions []string, method string, ctx context.Context) int {
 	csm.lock.RLock()
 	defer csm.lock.RUnlock()
-	return len(csm.eligibleBackupAddresses(addon, extensions, nil, ctx))
+	return len(csm.eligibleBackupAddresses(addon, extensions, newRelayRoute(nil, method), nil, ctx))
+}
+
+// ProvidersLackingURLForMethod counts the primaries, by cross-validation group (an empty label folds
+// into common.DefaultProviderGroup, as in ProviderGroupAssignments), and the backups this session
+// manager holds that have no url for a request of method on addon and extensions in their config
+// (lacksURLForMethod). Cross-validation's max-participants: primary and all leave them out, so the
+// policy asks for the providers that can take the request's route, the ones the request-time guard
+// counts (ProviderAndGroupCountsForRequest). A provider with no url for the add-on or extensions at
+// all is not counted: the guard leaves it out on that account, as it always has. Health plays no part:
+// a provider counts by its node urls alone. Only the providers held here are counted, which leaves out
+// a configured provider that failed verification until it is admitted. method "" counts none.
+func (csm *ConsumerSessionManager) ProvidersLackingURLForMethod(method, addon string, extensions []string) (primariesByGroup map[string]int, backups int) {
+	route := newRelayRoute(nil, method)
+	if route.method() == "" {
+		return nil, 0
+	}
+	csm.lock.RLock()
+	defer csm.lock.RUnlock()
+	for _, provider := range csm.pairing {
+		if provider == nil || !provider.lacksURLForMethod(addon, extensions, route) {
+			continue
+		}
+		label := common.DefaultProviderGroup
+		if provider.GroupLabel != "" {
+			label = provider.GroupLabel
+		}
+		if primariesByGroup == nil {
+			primariesByGroup = map[string]int{}
+		}
+		primariesByGroup[label]++
+	}
+	for _, provider := range csm.backupProviders {
+		if provider != nil && provider.lacksURLForMethod(addon, extensions, route) {
+			backups++
+		}
+	}
+	return primariesByGroup, backups
+}
+
+// ServedCollection is one add-on, or one extension, that a request can carry.
+type ServedCollection struct {
+	Addon      string
+	Extensions []string
+}
+
+// ServedCollections lists the add-ons and the extensions, each alone, that a relay url of a primary
+// held here serves, sorted. The startup prediction for cross-validation judges each of them beside the
+// base collection, since the request-time guard counts a request's candidates by its add-on and
+// extensions.
+func (csm *ConsumerSessionManager) ServedCollections() []ServedCollection {
+	csm.lock.RLock()
+	defer csm.lock.RUnlock()
+	addons, extensions := map[string]struct{}{}, map[string]struct{}{}
+	for _, provider := range csm.pairing {
+		if provider == nil {
+			continue
+		}
+		provider.Lock.RLock()
+		for _, endpoint := range provider.Endpoints {
+			if !endpoint.ServesDirectRelays() {
+				continue
+			}
+			for addon := range endpoint.Addons {
+				addons[addon] = struct{}{}
+			}
+			for extension := range endpoint.Extensions {
+				extensions[extension] = struct{}{}
+			}
+		}
+		provider.Lock.RUnlock()
+	}
+	collections := make([]ServedCollection, 0, len(addons)+len(extensions))
+	for _, addon := range slices.Sorted(maps.Keys(addons)) {
+		collections = append(collections, ServedCollection{Addon: addon})
+	}
+	for _, extension := range slices.Sorted(maps.Keys(extensions)) {
+		collections = append(collections, ServedCollection{Extensions: []string{extension}})
+	}
+	return collections
 }
 
 // ProviderAndGroupCountsForRequest returns the number of providers and the number of distinct group
-// labels among the providers that actually support the request's addon + extensions — i.e. the concrete
-// candidate set, not all valid providers. Used by the per-request cross-validation capacity check so a
-// min-groups / max-participants policy is validated against what the request can really reach.
-func (csm *ConsumerSessionManager) ProviderAndGroupCountsForRequest(addon string, extensions []string, ctx context.Context) (providers, groups int) {
+// labels among the providers that actually support the request's addon + extensions and have a url
+// for its method in their config — i.e. the concrete candidate set selection offers, not all valid
+// providers. Used by the per-request cross-validation capacity check so a min-groups /
+// max-participants policy is validated against what the request can really reach. method is the
+// api's name ("" counts every method).
+func (csm *ConsumerSessionManager) ProviderAndGroupCountsForRequest(addon string, extensions []string, method string, ctx context.Context) (providers, groups int) {
 	csm.lock.RLock()
 	defer csm.lock.RUnlock()
-	addresses := csm.CalculateAddonValidAddresses(addon, extensions, ctx)
+	addresses := csm.candidateAddressesForRequestLocked(addon, extensions, method, ctx)
 	return len(addresses), csm.countDistinctGroups(addresses)
 }
 
 // GroupCountsForRequest returns the per-group provider count among the candidate set that supports the
-// request's addon + extensions (group label -> count, empty label folded into common.DefaultProviderGroup). Used by the
-// per-group-quorum capacity check, which needs to know not just how many distinct groups exist but how many
-// of them have enough providers to each reach the agreement threshold.
-func (csm *ConsumerSessionManager) GroupCountsForRequest(addon string, extensions []string, ctx context.Context) map[string]int {
+// request's addon + extensions and method (group label -> count, empty label folded into
+// common.DefaultProviderGroup). Used by the per-group-quorum capacity check, which needs to know not
+// just how many distinct groups exist but how many of them have enough providers to each reach the
+// agreement threshold.
+func (csm *ConsumerSessionManager) GroupCountsForRequest(addon string, extensions []string, method string, ctx context.Context) map[string]int {
 	csm.lock.RLock()
 	defer csm.lock.RUnlock()
-	return csm.countByGroup(csm.CalculateAddonValidAddresses(addon, extensions, ctx))
+	return csm.countByGroup(csm.candidateAddressesForRequestLocked(addon, extensions, method, ctx))
+}
+
+// candidateAddressesForRequestLocked is the primaries the capacity guard counts for a request: those
+// supporting its addon + extensions, without the ones with no url for its method in their config, as
+// selectProviderAddresses offers them. csm.lock must be held.
+func (csm *ConsumerSessionManager) candidateAddressesForRequestLocked(addon string, extensions []string, method string, ctx context.Context) []string {
+	return csm.withoutProvidersLackingMethodLocked(csm.CalculateAddonValidAddresses(addon, extensions, ctx), addon, extensions, newRelayRoute(nil, method))
 }
 
 // IsStaticProvider returns true when the given provider address belongs to a
@@ -489,7 +582,8 @@ func (csm *ConsumerSessionManager) IsStaticProvider(providerAddr string) bool {
 // usual. The reason is "" too when there is no preference to judge, or it has already been tried.
 //
 // Usable means: not already tried by this request, which also keeps a refill after it fails from
-// handing it back; not held off after a rate limit; and either a valid primary serving the
+// handing it back; with a url for the request's method in its config (lacksURLForMethod); not held
+// off after a rate limit; and either a valid primary serving the
 // collection, or an unblocked backup serving it. Backups count because a write can be accepted by
 // one — under --stateful-to-backup, or when every primary is blocked — and the follow-up read
 // belongs where the write landed.
@@ -499,7 +593,7 @@ func (csm *ConsumerSessionManager) IsStaticProvider(providerAddr string) bool {
 // not fail the request or release the blocked list.
 //
 // csm must be rlocked here.
-func (csm *ConsumerSessionManager) usablePreferredProvider(ctx context.Context, request *ignoredProviders, addon string, extensions []string, internalPath *string) (provider string, reason string) {
+func (csm *ConsumerSessionManager) usablePreferredProvider(ctx context.Context, request *ignoredProviders, addon string, extensions []string, relayRoute *RelayRoute) (provider string, reason string) {
 	preferred := request.preferredProvider
 	if preferred == "" {
 		return "", ""
@@ -507,8 +601,11 @@ func (csm *ConsumerSessionManager) usablePreferredProvider(ctx context.Context, 
 	if _, tried := request.providers[preferred]; tried {
 		return "", ""
 	}
+	if csm.providerLacksURLForMethodLocked(preferred, addon, extensions, relayRoute) {
+		return "", "no url for the method"
+	}
 	if csm.rateLimitHoldoff != nil {
-		if _, held := csm.providerHeldOff(preferred, addon, extensions, internalPath); held {
+		if _, held := csm.providerHeldOff(preferred, addon, extensions, relayRoute); held {
 			return "", "held off after a rate limit"
 		}
 	}
@@ -939,6 +1036,72 @@ func (csm *ConsumerSessionManager) getValidAddresses(addon string, extensions []
 		utils.LogAttr("cachedAddresses", csm.addonAddresses[routerKeyString]),
 		utils.LogAttr("GUID", ctx))
 	return csm.addonAddresses[routerKeyString]
+}
+
+// withoutProvidersLackingMethodLocked is addresses without the providers that have no url for
+// relayRoute's method by their configuration (lacksURLForMethod). addresses is not modified: it can
+// be the list getValidAddresses keeps per add-on. csm.lock must be held.
+func (csm *ConsumerSessionManager) withoutProvidersLackingMethodLocked(addresses []string, addon string, extensions []string, relayRoute *RelayRoute) []string {
+	if relayRoute.method() == "" {
+		return addresses
+	}
+	var kept []string
+	for i, address := range addresses {
+		provider := csm.pairing[address]
+		lacks := provider != nil && provider.lacksURLForMethod(addon, extensions, relayRoute)
+		switch {
+		case lacks && kept == nil:
+			kept = append(make([]string, 0, len(addresses)-1), addresses[:i]...)
+		case !lacks && kept != nil:
+			kept = append(kept, address)
+		}
+	}
+	if kept == nil {
+		return addresses
+	}
+	return kept
+}
+
+// methodURLsOutLocked is ConsumerSessionsWithProvider.methodURLsOut for the provider at address in
+// the pairing. csm.lock must be held.
+func (csm *ConsumerSessionManager) methodURLsOutLocked(address string, addon string, extensions []string, relayRoute *RelayRoute) bool {
+	provider := csm.pairing[address]
+	return provider != nil && provider.methodURLsOut(addon, extensions, relayRoute)
+}
+
+// providerLacksURLForMethodLocked is ConsumerSessionsWithProvider.lacksURLForMethod for the primary or
+// backup at address. An address this route does not hold lacks nothing here. csm.lock must be held.
+func (csm *ConsumerSessionManager) providerLacksURLForMethodLocked(address string, addon string, extensions []string, relayRoute *RelayRoute) bool {
+	provider := csm.providerByAddress(address)
+	return provider != nil && provider.lacksURLForMethod(addon, extensions, relayRoute)
+}
+
+// providerLacksURLForMethod is providerLacksURLForMethodLocked for a caller that does not hold
+// csm.lock.
+func (csm *ConsumerSessionManager) providerLacksURLForMethod(address string, addon string, extensions []string, relayRoute *RelayRoute) bool {
+	if relayRoute.method() == "" {
+		return false
+	}
+	csm.lock.RLock()
+	defer csm.lock.RUnlock()
+	return csm.providerLacksURLForMethodLocked(address, addon, extensions, relayRoute)
+}
+
+// selectedProviderLacksURLForMethod reports whether the provider a router-select-provider header names
+// has no url for relayRoute's method in its config. The name is resolved as selection resolves it
+// (resolveSelectedProviderAddress, among the providers serving the add-on and extensions). A name
+// that matches no such provider, or more than one, is left to selection's own refusal.
+func (csm *ConsumerSessionManager) selectedProviderLacksURLForMethod(ctx context.Context, selectedProvider string, addon string, extensions []string, relayRoute *RelayRoute) bool {
+	if relayRoute.method() == "" {
+		return false
+	}
+	csm.lock.RLock()
+	defer csm.lock.RUnlock()
+	address, ambiguous := resolveSelectedProviderAddress(selectedProvider, csm.getValidAddresses(addon, extensions, ctx))
+	if address == "" || len(ambiguous) > 0 {
+		return false
+	}
+	return csm.providerLacksURLForMethodLocked(address, addon, extensions, relayRoute)
 }
 
 // After 2 epochs we need to close all open connections.
@@ -1645,7 +1808,7 @@ func (csm *ConsumerSessionManager) releaseCouldServeThisRequest(ignored map[stri
 // try. Releasing then leaves the pool looking healthy while nothing in it can serve.
 //
 // Returns ok=false when nothing was released, or when the retry after a release still found nothing.
-func (csm *ConsumerSessionManager) releaseBlockedProvidersIfPoolEmpty(ctx context.Context, wantedProviderNumber int, tempIgnoredProviders *ignoredProviders, cuNeededForSession uint64, requestedBlock int64, addon string, extensionNames []string, internalPath *string, stateful uint32, virtualEpoch uint64, stickiness string, selectedProvider string, minGroups, perGroupTarget int) (SessionWithProviderMap, bool) {
+func (csm *ConsumerSessionManager) releaseBlockedProvidersIfPoolEmpty(ctx context.Context, wantedProviderNumber int, tempIgnoredProviders *ignoredProviders, cuNeededForSession uint64, requestedBlock int64, addon string, extensionNames []string, relayRoute *RelayRoute, stateful uint32, virtualEpoch uint64, stickiness string, selectedProvider string, minGroups, perGroupTarget int) (SessionWithProviderMap, bool) {
 	if len(csm.cacheAddonAddresses(addon, extensionNames, ctx)) != 0 {
 		return nil, false
 	}
@@ -1761,7 +1924,7 @@ func (csm *ConsumerSessionManager) releaseBlockedProvidersIfPoolEmpty(ctx contex
 		)
 	}
 
-	sessionWithProviderMap, err := csm.getValidConsumerSessionsWithProvider(ctx, wantedProviderNumber, tempIgnoredProviders, cuNeededForSession, requestedBlock, addon, extensionNames, internalPath, stateful, virtualEpoch, stickiness, selectedProvider, minGroups, perGroupTarget)
+	sessionWithProviderMap, err := csm.getValidConsumerSessionsWithProvider(ctx, wantedProviderNumber, tempIgnoredProviders, cuNeededForSession, requestedBlock, addon, extensionNames, relayRoute, stateful, virtualEpoch, stickiness, selectedProvider, minGroups, perGroupTarget)
 	if err != nil {
 		return nil, false
 	}
@@ -1770,10 +1933,15 @@ func (csm *ConsumerSessionManager) releaseBlockedProvidersIfPoolEmpty(ctx contex
 	return sessionWithProviderMap, true
 }
 
-func (csm *ConsumerSessionManager) getSessionWithProviderOrError(ctx context.Context, wantedProviderNumber int, usedProviders UsedProvidersInf, tempIgnoredProviders *ignoredProviders, cuNeededForSession uint64, requestedBlock int64, addon string, extensionNames []string, internalPath *string, stateful uint32, virtualEpoch uint64, stickiness string, selectedProvider string, minGroups, perGroupTarget int, includeBackups bool) (sessionWithProviderMap SessionWithProviderMap, err error) {
-	sessionWithProviderMap, err = csm.getValidConsumerSessionsWithProvider(ctx, wantedProviderNumber, tempIgnoredProviders, cuNeededForSession, requestedBlock, addon, extensionNames, internalPath, stateful, virtualEpoch, stickiness, selectedProvider, minGroups, perGroupTarget)
+func (csm *ConsumerSessionManager) getSessionWithProviderOrError(ctx context.Context, wantedProviderNumber int, usedProviders UsedProvidersInf, tempIgnoredProviders *ignoredProviders, cuNeededForSession uint64, requestedBlock int64, addon string, extensionNames []string, relayRoute *RelayRoute, stateful uint32, virtualEpoch uint64, stickiness string, selectedProvider string, minGroups, perGroupTarget int, includeBackups bool) (sessionWithProviderMap SessionWithProviderMap, err error) {
+	sessionWithProviderMap, err = csm.getValidConsumerSessionsWithProvider(ctx, wantedProviderNumber, tempIgnoredProviders, cuNeededForSession, requestedBlock, addon, extensionNames, relayRoute, stateful, virtualEpoch, stickiness, selectedProvider, minGroups, perGroupTarget)
 	if err != nil {
 		if errors.Is(err, PairingListEmptyError) {
+			// A write with every primary of its route ejected is not served by the fallback chain
+			// below: its one broadcast goes to every backup and every ejected primary (MAG-5232).
+			if csm.writeBroadcastsPastEjectedPrimaries(ctx, stateful, selectedProvider, stickiness, tempIgnoredProviders, addon, extensionNames) {
+				return csm.everyPrimaryEjectedWriteBroadcast(ctx, tempIgnoredProviders, cuNeededForSession, addon, extensionNames, relayRoute, virtualEpoch, usedProviders)
+			}
 			// Emergency fallback chain, in order: backup providers, then releasing the standing
 			// blocked list, then the blocked providers themselves, for maximum availability.
 			if len(csm.backupProviders) > 0 {
@@ -1786,7 +1954,7 @@ func (csm *ConsumerSessionManager) getSessionWithProviderOrError(ctx context.Con
 				if includeBackups {
 					backupWanted = wantedProviderNumber
 				}
-				sessionWithProviderMap, err = csm.getValidConsumerSessionsWithProviderFromBackupProviderList(ctx, backupWanted, tempIgnoredProviders, cuNeededForSession, requestedBlock, addon, extensionNames, virtualEpoch, usedProviders)
+				sessionWithProviderMap, err = csm.getValidConsumerSessionsWithProviderFromBackupProviderList(ctx, backupWanted, tempIgnoredProviders, cuNeededForSession, requestedBlock, addon, extensionNames, relayRoute, virtualEpoch, usedProviders)
 				if err == nil {
 					// backup providers succeeded, return the session
 					utils.FormatDebug("Successfully got session from backup providers", utils.LogAttr("GUID", ctx))
@@ -1814,13 +1982,13 @@ func (csm *ConsumerSessionManager) getSessionWithProviderOrError(ctx context.Con
 			// consulted — so backup was unreachable via this path, and the block never held for
 			// longer than a single request. Running it here is what lets "every primary is blocked"
 			// actually mean "serve backup".
-			if released, ok := csm.releaseBlockedProvidersIfPoolEmpty(ctx, wantedProviderNumber, tempIgnoredProviders, cuNeededForSession, requestedBlock, addon, extensionNames, internalPath, stateful, virtualEpoch, stickiness, selectedProvider, minGroups, perGroupTarget); ok {
+			if released, ok := csm.releaseBlockedProvidersIfPoolEmpty(ctx, wantedProviderNumber, tempIgnoredProviders, cuNeededForSession, requestedBlock, addon, extensionNames, relayRoute, stateful, virtualEpoch, stickiness, selectedProvider, minGroups, perGroupTarget); ok {
 				return released, nil
 			}
 
 			// try to recover a session from the currently blocked providers
 			var errOnRetry error
-			sessionWithProviderMap, errOnRetry = csm.tryGetConsumerSessionWithProviderFromBlockedProviderList(ctx, wantedProviderNumber, tempIgnoredProviders, cuNeededForSession, requestedBlock, addon, extensionNames, internalPath, stateful, virtualEpoch, usedProviders)
+			sessionWithProviderMap, errOnRetry = csm.tryGetConsumerSessionWithProviderFromBlockedProviderList(ctx, wantedProviderNumber, tempIgnoredProviders, cuNeededForSession, requestedBlock, addon, extensionNames, relayRoute, stateful, virtualEpoch, usedProviders)
 			if errOnRetry != nil {
 				utils.FormatDebug("All providers failed (regular, backup, and blocked)", utils.LogAttr("GUID", ctx))
 				return nil, errOnRetry
@@ -1833,7 +2001,7 @@ func (csm *ConsumerSessionManager) getSessionWithProviderOrError(ctx context.Con
 			// without this, router-select-provider stops resolving the moment every provider is
 			// blocked, even though the pinned provider is sitting in that blocked list. Only that
 			// provider comes back; the rest of the list stands (MAG-4731).
-			if released, ok := csm.releaseBlockedProvidersIfPoolEmpty(ctx, wantedProviderNumber, tempIgnoredProviders, cuNeededForSession, requestedBlock, addon, extensionNames, internalPath, stateful, virtualEpoch, stickiness, selectedProvider, minGroups, perGroupTarget); ok {
+			if released, ok := csm.releaseBlockedProvidersIfPoolEmpty(ctx, wantedProviderNumber, tempIgnoredProviders, cuNeededForSession, requestedBlock, addon, extensionNames, relayRoute, stateful, virtualEpoch, stickiness, selectedProvider, minGroups, perGroupTarget); ok {
 				return released, nil
 			}
 			return nil, err
@@ -1887,6 +2055,17 @@ type GetSessionsOptions struct {
 	// enables a root collection alongside versioned ones (STRK) must keep its
 	// root traffic on the root url.
 	InternalPath *string
+	// Method is the name of the api this relay resolved to, as the spec names it. Endpoint
+	// selection keeps it off a url whose `methods` list does not name it, and sends it only to
+	// the urls whose list does when one of them can take the request (Endpoint.Methods,
+	// MAG-5667). "" matches on nothing, so probes and tests stay unfiltered.
+	Method string
+	// SelectedProviderMayFailOver says the request's router-select-provider came with
+	// router-select-provider-allow-retry: true, so the selection is a first choice and not a strict
+	// pin (relaycore.PinnedByDirectives). A selected provider with no url for Method in its config
+	// is passed over and the request goes to the rest of the pool. Without it, selection refuses
+	// that provider as unavailable.
+	SelectedProviderMayFailOver bool
 	// IncludeBackups makes selection top up a primary-only shortfall from the backup tier, up to
 	// wantedProviderNumber, instead of treating backups as the emergency-only fallback they are for
 	// every other request (MAG-2783's max-participants: all). Default false preserves today's
@@ -1916,7 +2095,7 @@ func (csm *ConsumerSessionManager) GetSessions(ctx context.Context, wantedProvid
 	// groups. Variadic so the many existing non-cross-validation callers are unchanged.
 	minGroups := groupBlindMinGroups
 	perGroupTarget := groupBlindPerGroupTarget
-	var internalPath *string
+	var relayRoute *RelayRoute
 	includeBackups := false
 	if len(opts) > 0 {
 		if opts[0].MinGroups > 1 {
@@ -1925,7 +2104,7 @@ func (csm *ConsumerSessionManager) GetSessions(ctx context.Context, wantedProvid
 		if opts[0].PerGroupTarget > 1 {
 			perGroupTarget = opts[0].PerGroupTarget
 		}
-		internalPath = opts[0].InternalPath
+		relayRoute = newRelayRoute(opts[0].InternalPath, opts[0].Method)
 		includeBackups = opts[0].IncludeBackups
 	}
 
@@ -1970,6 +2149,20 @@ func (csm *ConsumerSessionManager) GetSessions(ctx context.Context, wantedProvid
 		}()
 	}
 
+	// A selection the caller allowed to fail over (router-select-provider-allow-retry) names a first
+	// choice, and a provider with no url for this request's method in its config can never take the
+	// first attempt. The selection is dropped here, before the failover cascade below can read it, and
+	// the request goes to the rest of the pool. A strict pin keeps the selection and is refused as
+	// unavailable (selectProviderAddresses).
+	if selectedProvider != "" && len(opts) > 0 && opts[0].SelectedProviderMayFailOver &&
+		csm.selectedProviderLacksURLForMethod(ctx, selectedProvider, addon, common.GetExtensionNames(extensions), relayRoute) {
+		utils.FormatDebug("the selected provider has no url for the method; the request goes to the rest of the pool",
+			utils.LogAttr("selectedProvider", selectedProvider),
+			utils.LogAttr("method", relayRoute.method()),
+			utils.LogAttr("GUID", ctx))
+		selectedProvider = ""
+	}
+
 	// Cross-pod stickiness resolves BEFORE any lock is taken, because it may call the fleet
 	// store and no network round trip may happen while csm.lock is held.
 	//
@@ -1977,7 +2170,9 @@ func (csm *ConsumerSessionManager) GetSessions(ctx context.Context, wantedProvid
 	// not a shortcut: under the fail-closed contract a fleet claim and a header-pinned provider
 	// have identical semantics — route here or fail — so reusing that path gives the guarantee
 	// exactly, and leaves the locked selection code untouched. With no store wired, stickiness
-	// passes through unchanged and keeps its pod-local meaning.
+	// passes through unchanged and keeps its pod-local meaning. It passes through as well for a
+	// request whose claim's provider has no url for its method in its config: the claim is not
+	// enforced for that request, and selection serves it as the pod-local path does.
 	//
 	// selectedProvider WINS over a sticky claim when both are present. That order predates this
 	// feature — getValidProviderAddresses handles selectedProvider and returns before it ever
@@ -1985,7 +2180,7 @@ func (csm *ConsumerSessionManager) GetSessions(ctx context.Context, wantedProvid
 	// the two. Resolving stickiness here unconditionally would silently invert it, and only on
 	// deployments running --shared-state.
 	if stickiness != "" && selectedProvider == "" && csm.sharedSticky != nil {
-		resolved, localKey, stickyErr := csm.resolveStickyPin(ctx, stickiness, cuNeededForSession, requestedBlock, addon, common.GetExtensionNames(extensions), internalPath, stateful)
+		resolved, localKey, stickyErr := csm.resolveStickyPin(ctx, stickiness, cuNeededForSession, requestedBlock, addon, common.GetExtensionNames(extensions), relayRoute, stateful)
 		switch {
 		case errors.Is(stickyErr, PairingListEmptyError):
 			// This pod has no PRIMARY upstream to claim. Claims only ever name primaries today,
@@ -2005,6 +2200,19 @@ func (csm *ConsumerSessionManager) GetSessions(ctx context.Context, wantedProvid
 			stickiness = ""
 		case stickyErr != nil:
 			return nil, stickyErr
+		case csm.providerLacksURLForMethod(resolved, addon, common.GetExtensionNames(extensions), relayRoute):
+			// The claim's provider has no url for this request's method in its config, so its node
+			// never answers this method. A claim is scoped by add-on and extensions, not by method:
+			// enforced, it would refuse this method on the session for as long as it lives. The claim
+			// stays for the methods its provider serves. This request keeps its sticky id, so
+			// selection hands it to one provider that can take it and pins nothing
+			// (selectProviderAddresses), as without --shared-state: a write goes to one node and is
+			// not broadcast.
+			utils.FormatDebug("sticky session: the claimed provider has no url for the method, serving this request off the claim",
+				utils.LogAttr("provider", resolved),
+				utils.LogAttr("method", relayRoute.method()),
+				utils.LogAttr("chainID", csm.rpcEndpoint.ChainID),
+				utils.LogAttr("GUID", ctx))
 		default:
 			selectedProvider = resolved
 			stickiness = ""
@@ -2064,7 +2272,7 @@ func (csm *ConsumerSessionManager) GetSessions(ctx context.Context, wantedProvid
 	utils.FormatTrace("GetSessions tempIgnoredProviders", utils.LogAttr("tempIgnoredProviders", tempIgnoredProviders), utils.LogAttr("GUID", ctx))
 
 	// Get a valid consumerSessionsWithProvider
-	sessionWithProviderMap, err := csm.getSessionWithProviderOrError(ctx, wantedProviderNumber, usedProviders, tempIgnoredProviders, cuNeededForSession, requestedBlock, addon, extensionNames, internalPath, stateful, virtualEpoch, stickiness, selectedProvider, minGroups, perGroupTarget, includeBackups)
+	sessionWithProviderMap, err := csm.getSessionWithProviderOrError(ctx, wantedProviderNumber, usedProviders, tempIgnoredProviders, cuNeededForSession, requestedBlock, addon, extensionNames, relayRoute, stateful, virtualEpoch, stickiness, selectedProvider, minGroups, perGroupTarget, includeBackups)
 	if err != nil {
 		utils.FormatTrace("GetSessions error", utils.LogAttr("error", err.Error()), utils.LogAttr("GUID", ctx))
 		return nil, err
@@ -2077,7 +2285,7 @@ func (csm *ConsumerSessionManager) GetSessions(ctx context.Context, wantedProvid
 	// captures the goal below, so the retry loop's own target reflects the combined count.
 	if includeBackups {
 		if shortfall := wantedProviderNumber - len(sessionWithProviderMap); shortfall > 0 {
-			csm.topUpWithBackups(ctx, sessionWithProviderMap, shortfall, tempIgnoredProviders, cuNeededForSession, requestedBlock, addon, extensionNames, virtualEpoch, usedProviders)
+			csm.topUpWithBackups(ctx, sessionWithProviderMap, shortfall, tempIgnoredProviders, cuNeededForSession, requestedBlock, addon, extensionNames, relayRoute, virtualEpoch, usedProviders)
 		}
 	}
 
@@ -2092,12 +2300,14 @@ func (csm *ConsumerSessionManager) GetSessions(ctx context.Context, wantedProvid
 			sessionEpoch := sessionWithProvider.CurrentEpoch
 
 			// Get a valid Endpoint from the provider chosen. A provider the blocked-list fallback handed
-			// out as this request's last chance is lent a disabled endpoint instead of skipping it.
+			// out as this request's last chance, or an ejected primary of a write's broadcast past its
+			// ejected primaries, is lent a disabled endpoint instead of skipping it. A backup of that
+			// broadcast is not: its copy goes to an enabled endpoint, and a backup with none gets no copy.
 			pickMode := endpointPickSkipDisabled
-			if sessionWithProvider.lastChance {
+			if sessionWithProvider.lastChance || sessionWithProvider.ejectedPrimary {
 				pickMode = endpointPickLendDisabled
 			}
-			connected, endpoints, _, err := consumerSessionsWithProvider.fetchEndpointConnectionFromConsumerSessionWithProvider(ctx, pickMode, false, addon, extensionNames, internalPath, csm.urlHeldOff(providerAddress))
+			connected, endpoints, _, err := consumerSessionsWithProvider.fetchEndpointConnectionFromConsumerSessionWithProvider(ctx, pickMode, false, addon, extensionNames, relayRoute, csm.urlHeldOff(providerAddress))
 			if err != nil {
 				// verify err is AllProviderEndpointsDisabled and report.
 				if errors.Is(err, AllProviderEndpointsDisabledError) {
@@ -2124,7 +2334,9 @@ func (csm *ConsumerSessionManager) GetSessions(ctx context.Context, wantedProvid
 			endpoint := endpoints[0]
 			if pickMode == endpointPickLendDisabled {
 				if snap := endpoint.endpoint.HealthSnapshot(); !snap.Enabled {
-					if !usedProviders.TakeLastChance() {
+					// An ejected primary of a write's broadcast is lent its endpoint whatever this
+					// request was lent before: the broadcast is the write's one send.
+					if !usedProviders.TakeLastChance() && !sessionWithProvider.ejectedPrimary {
 						// This request was already lent a disabled endpoint once; never a second.
 						tempIgnoredProviders.providers[providerAddress] = struct{}{}
 						continue
@@ -2223,7 +2435,7 @@ func (csm *ConsumerSessionManager) GetSessions(ctx context.Context, wantedProvid
 		}
 
 		// If we do not have enough fetch more
-		sessionWithProviderMap, err = csm.getSessionWithProviderOrError(ctx, 1, usedProviders, tempIgnoredProviders, cuNeededForSession, requestedBlock, addon, extensionNames, internalPath, stateful, virtualEpoch, stickiness, selectedProvider, minGroups, perGroupTarget, includeBackups)
+		sessionWithProviderMap, err = csm.getSessionWithProviderOrError(ctx, 1, usedProviders, tempIgnoredProviders, cuNeededForSession, requestedBlock, addon, extensionNames, relayRoute, stateful, virtualEpoch, stickiness, selectedProvider, minGroups, perGroupTarget, includeBackups)
 		// If error exists but we have sessions, return them
 		if err != nil && len(sessions) != 0 {
 			return sessions, nil
@@ -2231,6 +2443,11 @@ func (csm *ConsumerSessionManager) GetSessions(ctx context.Context, wantedProvid
 		// If error happens, and we do not have any sessions return an error
 		if err != nil {
 			return nil, err
+		}
+		// A write's broadcast past its ejected primaries is the whole of what it is sent to, so it
+		// sets the goal, whatever the primaries' count set it to.
+		if isWriteBroadcast(sessionWithProviderMap) {
+			wantedSession = len(sessions) + len(sessionWithProviderMap)
 		}
 		// if we got here we managed to get more sessions so we will try to connect and return a session to the user.
 	}
@@ -2258,13 +2475,13 @@ const statefulFanoutPerTier = 10
 // every provider whatever the hold-off says (MAG-4388).
 //
 // csm must be rlocked here.
-func (csm *ConsumerSessionManager) getProvidersForStatefulCalls(ctx context.Context, validAddresses []string, ignoredProvidersList map[string]struct{}, addon string, extensions []string, internalPath *string, honourHoldoff bool) []string {
+func (csm *ConsumerSessionManager) getProvidersForStatefulCalls(ctx context.Context, validAddresses []string, ignoredProvidersList map[string]struct{}, addon string, extensions []string, relayRoute *RelayRoute, honourHoldoff bool) []string {
 	providers := csm.rankStatefulTier(validAddresses, ignoredProvidersList)
 	if !csm.statefulToBackup {
 		return providers
 	}
 
-	backups := csm.rankStatefulTier(csm.eligibleBackupsForStateful(ctx, ignoredProvidersList, addon, extensions, internalPath, providers, honourHoldoff), ignoredProvidersList)
+	backups := csm.rankStatefulTier(csm.eligibleBackupsForStateful(ctx, ignoredProvidersList, addon, extensions, relayRoute, providers, honourHoldoff), ignoredProvidersList)
 	if len(backups) == 0 {
 		return providers
 	}
@@ -2280,6 +2497,146 @@ func (csm *ConsumerSessionManager) getProvidersForStatefulCalls(ctx context.Cont
 		utils.LogAttr("GUID", ctx),
 	)
 	return append(providers, backups...)
+}
+
+// writeBroadcastsPastEjectedPrimaries reports whether a request whose selection found no primary is
+// a write that is broadcast to every backup and every ejected primary of its route instead of
+// walking the fallback chain (MAG-5232 Expected 10, Part I R-Q step 6): a write that is broadcast
+// at all (stateful, and not under the cost strategy, which sends a write to one provider), pinned
+// to no provider, not cross-validated, and with every primary of its route ejected: blocked, or out
+// of rotation. A route needs a primary for that: one that no primary serves at all has nothing
+// ejected, and keeps the fallback chain, which sends the write to one backup. A write whose
+// primaries are only all taken by this request, one of them having failed to connect at selection,
+// keeps the fallback chain too. A write's route carries no extension the caller names (ParseRelay):
+// extensions describe the blocks a request reads.
+func (csm *ConsumerSessionManager) writeBroadcastsPastEjectedPrimaries(ctx context.Context, stateful uint32, selectedProvider, stickiness string, ignored *ignoredProviders, addon string, extensions []string) bool {
+	if stateful != common.CONSISTENCY_SELECT_ALL_PROVIDERS || csm.providerOptimizer.Strategy() == provideroptimizer.StrategyCost {
+		return false
+	}
+	if selectedProvider != "" || stickiness != "" || ignored.crossValidation {
+		return false
+	}
+	if len(csm.cacheAddonAddresses(addon, extensions, ctx)) != 0 {
+		return false
+	}
+	return csm.routeHasPrimary(ctx, addon, extensions)
+}
+
+// routeHasPrimary reports whether a primary provider serves the route, the add-on and the
+// extensions, whether or not it is valid now.
+func (csm *ConsumerSessionManager) routeHasPrimary(ctx context.Context, addon string, extensions []string) bool {
+	csm.lock.RLock()
+	defer csm.lock.RUnlock()
+	for _, provider := range csm.pairing {
+		if provider != nil && provider.IsSupportingAddon(addon) && provider.IsSupportingExtensions(extensions, ctx) {
+			return true
+		}
+	}
+	return false
+}
+
+// writeBroadcastLimit caps a write's broadcast past its ejected primaries, every tier together.
+const writeBroadcastLimit = statefulFanoutPerTier
+
+// everyPrimaryEjectedWriteBroadcast is a write's one broadcast when every primary of its route is
+// ejected (MAG-5232 Expected 10, Part I R-Q step 6, Omer 15 Nov): one copy to every backup and every
+// ejected primary of the route, up to writeBroadcastLimit, and nothing after it. Main walked the
+// fallback chain instead: one optimizer-chosen backup at a time, else the whole bench re-admitted for
+// every request, else one disabled url lent. That left a write the backup tier could have landed on
+// a single provider, and never asked a primary switched off for a burst of failures, which may well
+// be the one that lands it.
+//
+// The order decides who survives the cap: the backups in rotation first, the ones most likely to
+// answer, ranked by compute units served; then the ejected primaries, in the blocked list's order;
+// then the backups that are out themselves. The backup tier joins this broadcast whether or not
+// --stateful-to-backup is set: that flag widens every write to the backups, this broadcast only the
+// write whose primaries are all gone. An ejected primary is lent its disabled endpoint for this one
+// copy (ejectedPrimary). A backup is not, blocked or not: its copy goes to an enabled endpoint, and a
+// backup whose endpoints are all switched off gets no copy. A provider blocked is marked so that a
+// copy it serves returns it to the pool, as the last chance does. A provider this request already
+// tried is left out.
+func (csm *ConsumerSessionManager) everyPrimaryEjectedWriteBroadcast(ctx context.Context, ignored *ignoredProviders, cuNeededForSession uint64, addon string, extensions []string, relayRoute *RelayRoute, virtualEpoch uint64, usedProviders UsedProvidersInf) (SessionWithProviderMap, error) {
+	csm.lock.RLock()
+	defer csm.lock.RUnlock()
+	currentEpoch := csm.atomicReadCurrentEpoch()
+	routerKey := NewRouterKey(extensions)
+
+	ejected := csm.lastChanceCandidatesLocked(addon, extensions, relayRoute)
+	out := make(map[string]struct{}, len(ejected))
+	for _, provider := range ejected {
+		out[provider.PublicAddress] = struct{}{}
+	}
+	var candidates []*ConsumerSessionsWithProvider
+	inRotationBackups := make([]string, 0, len(csm.backupProviders))
+	for address, provider := range csm.backupProviders {
+		if _, isOut := out[address]; provider != nil && !isOut {
+			inRotationBackups = append(inRotationBackups, address)
+		}
+	}
+	for _, address := range csm.rankStatefulTier(inRotationBackups, nil) {
+		candidates = append(candidates, csm.backupProviders[address])
+	}
+	for _, provider := range ejected {
+		if _, isPrimary := csm.pairing[provider.PublicAddress]; isPrimary {
+			candidates = append(candidates, provider)
+		}
+	}
+	for _, provider := range ejected {
+		if _, isPrimary := csm.pairing[provider.PublicAddress]; !isPrimary {
+			candidates = append(candidates, provider)
+		}
+	}
+
+	broadcast := SessionWithProviderMap{}
+	for _, provider := range candidates {
+		if len(broadcast) == writeBroadcastLimit {
+			break
+		}
+		address := provider.PublicAddress
+		if _, tried := ignored.triedByThisRequest[address]; tried {
+			continue
+		}
+		if _, already := broadcast[address]; already {
+			continue
+		}
+		ignored.providers[address] = struct{}{}
+		ignored.markTried(address)
+		usedProviders.AddUnwantedAddresses(address, routerKey)
+		if provider.validateComputeUnits(cuNeededForSession, virtualEpoch) != nil {
+			continue
+		}
+		if !provider.IsSupportingAddon(addon) || !provider.IsSupportingExtensions(extensions, ctx) {
+			continue
+		}
+		if _, isOut := out[address]; isOut {
+			provider.atomicWriteBlockedStatus(BlockedProviderSessionUsedStatus) // returned to the pool if its copy is served
+		}
+		_, isPrimary := csm.pairing[address]
+		broadcast[address] = &SessionWithProvider{SessionsWithProvider: provider, CurrentEpoch: currentEpoch, writeBroadcast: true, ejectedPrimary: isPrimary}
+	}
+	if len(broadcast) == 0 {
+		return nil, utils.FormatDebugErr("every primary is ejected and no backup or ejected primary is left for this write", PairingListEmptyError, utils.LogAttr("GUID", ctx))
+	}
+	addresses := make([]string, 0, len(broadcast))
+	for address := range broadcast {
+		addresses = append(addresses, address)
+	}
+	sort.Strings(addresses)
+	utils.FormatInfo("every primary is ejected: broadcasting the write to every backup and ejected primary",
+		utils.LogAttr("providers", addresses),
+		utils.LogAttr("addon", addon),
+		utils.LogAttr("extensions", extensions),
+		utils.LogAttr("GUID", ctx),
+	)
+	return broadcast, nil
+}
+
+// isWriteBroadcast reports whether a selection is a write's broadcast past its ejected primaries.
+func isWriteBroadcast(selection SessionWithProviderMap) bool {
+	for _, sessionWithProvider := range selection {
+		return sessionWithProvider.writeBroadcast
+	}
+	return false
 }
 
 // rankStatefulTier orders one tier's addresses by compute units served, highest first, drops the
@@ -2346,7 +2703,7 @@ func (csm *ConsumerSessionManager) rankStatefulTier(addresses []string, ignoredP
 // additive.
 //
 // csm must be rlocked here.
-func (csm *ConsumerSessionManager) eligibleBackupsForStateful(ctx context.Context, ignoredProvidersList map[string]struct{}, addon string, extensions []string, internalPath *string, alreadySelected []string, honourHoldoff bool) []string {
+func (csm *ConsumerSessionManager) eligibleBackupsForStateful(ctx context.Context, ignoredProvidersList map[string]struct{}, addon string, extensions []string, relayRoute *RelayRoute, alreadySelected []string, honourHoldoff bool) []string {
 	eligible := make([]string, 0, len(csm.backupProviders))
 	for address, provider := range csm.backupProviders {
 		if provider == nil {
@@ -2365,7 +2722,7 @@ func (csm *ConsumerSessionManager) eligibleBackupsForStateful(ctx context.Contex
 			continue
 		}
 		if honourHoldoff && csm.rateLimitHoldoff != nil {
-			if _, heldOff := csm.providerHeldOff(address, addon, extensions, internalPath); heldOff {
+			if _, heldOff := csm.providerHeldOff(address, addon, extensions, relayRoute); heldOff {
 				continue
 			}
 		}
@@ -2530,10 +2887,10 @@ func resolveSelectedProviderAddress(selectedProvider string, addresses []string)
 // it that could serve the request is held (MAG-4732). csm.rateLimitHoldoff must be non-nil.
 //
 // csm must be rlocked here.
-func (csm *ConsumerSessionManager) providerHeldOff(address string, addon string, extensions []string, internalPath *string) (readyAt time.Time, held bool) {
+func (csm *ConsumerSessionManager) providerHeldOff(address string, addon string, extensions []string, relayRoute *RelayRoute) (readyAt time.Time, held bool) {
 	var urls []string
 	if provider := csm.providerByAddress(address); provider != nil {
-		urls = provider.relayURLs(addon, extensions, internalPath)
+		urls = provider.relayURLs(addon, extensions, relayRoute)
 	}
 	return csm.rateLimitHoldoff.ProviderReadyAt(csm.holdoffKey(address), urls)
 }
@@ -2562,7 +2919,7 @@ func (csm *ConsumerSessionManager) urlHeldOff(address string) func(url string) b
 // unless that would leave nothing choosable: the request must still be served (the
 // Retry-After stays internal, a customer is never answered with a synthesized 429), so
 // when every candidate is held off the soonest-to-expire one stays in.
-func (csm *ConsumerSessionManager) filterRateLimitedProviders(ctx context.Context, validAddresses []string, ignoredProvidersList map[string]struct{}, addon string, extensions []string, internalPath *string) []string {
+func (csm *ConsumerSessionManager) filterRateLimitedProviders(ctx context.Context, validAddresses []string, ignoredProvidersList map[string]struct{}, addon string, extensions []string, relayRoute *RelayRoute) []string {
 	reg := csm.rateLimitHoldoff
 	if reg == nil {
 		return validAddresses
@@ -2573,7 +2930,7 @@ func (csm *ConsumerSessionManager) filterRateLimitedProviders(ctx context.Contex
 	heldCount := 0
 	readyChoosable := 0
 	for _, addr := range validAddresses {
-		readyAt, held := csm.providerHeldOff(addr, addon, extensions, internalPath)
+		readyAt, held := csm.providerHeldOff(addr, addon, extensions, relayRoute)
 		if !held {
 			ready = append(ready, addr)
 			if _, ignored := ignoredProvidersList[addr]; !ignored {
@@ -2613,8 +2970,8 @@ func (csm *ConsumerSessionManager) filterRateLimitedProviders(ctx context.Contex
 
 // getValidProviderAddresses selects the providers a request is sent to. The caller sends the request
 // to every address returned, so a write selected here is broadcast to all of them.
-func (csm *ConsumerSessionManager) getValidProviderAddresses(ctx context.Context, wantedProviders int, ignoredProvidersList map[string]struct{}, triedByThisRequest map[string]struct{}, cu uint64, requestedBlock int64, addon string, extensions []string, internalPath *string, stateful uint32, stickiness string, selectedProvider string) (addresses []string, err error) {
-	return csm.selectProviderAddresses(ctx, wantedProviders, ignoredProvidersList, triedByThisRequest, cu, requestedBlock, addon, extensions, internalPath, stateful, stickiness, selectedProvider, false)
+func (csm *ConsumerSessionManager) getValidProviderAddresses(ctx context.Context, wantedProviders int, ignoredProvidersList map[string]struct{}, triedByThisRequest map[string]struct{}, cu uint64, requestedBlock int64, addon string, extensions []string, relayRoute *RelayRoute, stateful uint32, stickiness string, selectedProvider string) (addresses []string, err error) {
+	return csm.selectProviderAddresses(ctx, wantedProviders, ignoredProvidersList, triedByThisRequest, cu, requestedBlock, addon, extensions, relayRoute, stateful, stickiness, selectedProvider, false)
 }
 
 // selectProviderAddresses is getValidProviderAddresses for any caller. pickOne is set by a caller
@@ -2624,10 +2981,14 @@ func (csm *ConsumerSessionManager) getValidProviderAddresses(ctx context.Context
 // pickOne is not wantedProviders == 1: the refill in getValidConsumerSessionsWithProvider passes 1
 // for a broadcast too, and a broadcast ignores wantedProviders, so the refill of a write must still
 // skip the hold-off.
-func (csm *ConsumerSessionManager) selectProviderAddresses(ctx context.Context, wantedProviders int, ignoredProvidersList map[string]struct{}, triedByThisRequest map[string]struct{}, cu uint64, requestedBlock int64, addon string, extensions []string, internalPath *string, stateful uint32, stickiness string, selectedProvider string, pickOne bool) (addresses []string, err error) {
+func (csm *ConsumerSessionManager) selectProviderAddresses(ctx context.Context, wantedProviders int, ignoredProvidersList map[string]struct{}, triedByThisRequest map[string]struct{}, cu uint64, requestedBlock int64, addon string, extensions []string, relayRoute *RelayRoute, stateful uint32, stickiness string, selectedProvider string, pickOne bool) (addresses []string, err error) {
 	// cs.Lock must be Rlocked here.
 	ignoredProvidersListLength := len(ignoredProvidersList)
-	validAddresses := csm.getValidAddresses(addon, extensions, ctx)
+	// A provider with no url the request's method may take by its configuration cannot serve it, as
+	// one without the add-on cannot: it is not offered, and a strict router-select-provider pin on it
+	// is refused as unavailable (MAG-5667). A sticky session on it keeps its provider while this
+	// request is served by another (the sticky block below).
+	validAddresses := csm.withoutProvidersLackingMethodLocked(csm.getValidAddresses(addon, extensions, ctx), addon, extensions, relayRoute)
 	validAddressesLength := len(validAddresses)
 	totalValidLength := validAddressesLength - ignoredProvidersListLength
 
@@ -2707,7 +3068,27 @@ func (csm *ConsumerSessionManager) selectProviderAddresses(ctx context.Context, 
 		return addresses, nil
 	}
 
-	if stickysession, ok := csm.stickySessions.Get(stickiness); ok {
+	// keepPin is set when this request is served by ordinary selection while the session keeps its
+	// pin: the pinned provider has no url for the request's method in its config (MAG-5857). The tail
+	// then hands the request to one provider, as it does every sticky request, and pins nothing. With
+	// --shared-state the session's pin is its fleet claim, which GetSessions resolves and carries as
+	// selectedProvider; a sticky id reaches this far there only for a request whose claim's provider has
+	// no url for the method, so the pod-local table is neither read nor written.
+	keepPin := csm.sharedSticky != nil
+	stickysession, ok := csm.stickySessions.Get(stickiness)
+	if ok && !keepPin && csm.providerLacksURLForMethodLocked(stickysession.Provider, addon, extensions, relayRoute) {
+		// The session's provider has no url for this request's method in its config, so its node never
+		// answers this method. This request goes to ordinary selection, and the session keeps its
+		// provider for the methods that provider serves: a filter created there is still read there.
+		// Moving the session would send its next request to a node that does not hold its state.
+		utils.FormatTrace("sticky session provider has no url for the method, serving this request elsewhere",
+			utils.LogAttr("provider", stickysession.Provider),
+			utils.LogAttr("id", stickiness),
+			utils.LogAttr("method", relayRoute.method()),
+			utils.LogAttr("GUID", ctx))
+		keepPin = true
+	}
+	if ok && !keepPin {
 		// A sticky provider that already failed THIS request is not replaced (MAG-2280). The retry
 		// policy never retries a pinned request, so selection only sees this on a path nobody meant
 		// to take; falling through to ordinary selection here would be the silent substitution the
@@ -2724,7 +3105,7 @@ func (csm *ConsumerSessionManager) selectProviderAddresses(ctx context.Context, 
 				utils.LogAttr("GUID", ctx),
 			)
 		}
-		if slices.Contains(validAddresses, stickysession.Provider) {
+		if slices.Contains(validAddresses, stickysession.Provider) && !csm.methodURLsOutLocked(stickysession.Provider, addon, extensions, relayRoute) {
 			// A provider that is still a valid address but was set aside during this GetSessions
 			// call is BUSY, not unhealthy: its compute units for the epoch are spent, its session
 			// cap is reached, or its connection is not up. The session is not moved for that
@@ -2755,7 +3136,9 @@ func (csm *ConsumerSessionManager) selectProviderAddresses(ctx context.Context, 
 		}
 		// No longer a valid address here: blocked by the health machinery (all endpoints
 		// disabled, consecutive failures), removed from the config, or not serving this request's
-		// addon or extension. That is the one case a sticky session moves (MAG-4826 D1): fall
+		// addon or extension. Or every url it has for this request's method is out, which
+		// leaves it out of rotation for the request though another method keeps it unblocked
+		// (methodURLsOut, MAG-5667). That is the one case a sticky session moves (MAG-4826 D1): fall
 		// through to ordinary selection, and the tail of this function re-pins the session to
 		// whatever is chosen.
 		utils.FormatTrace("sticky session provider no longer valid, re-selecting",
@@ -2795,12 +3178,12 @@ func (csm *ConsumerSessionManager) selectProviderAddresses(ctx context.Context, 
 	deliveredToOne := stickiness != "" || pickOne // the tail collapses a sticky selection to providers[0]
 	honourHoldoff := !broadcastsWrite || deliveredToOne
 	if honourHoldoff {
-		validAddresses = csm.filterRateLimitedProviders(ctx, validAddresses, ignoredProvidersList, addon, extensions, internalPath)
+		validAddresses = csm.filterRateLimitedProviders(ctx, validAddresses, ignoredProvidersList, addon, extensions, relayRoute)
 	}
 
 	var providers []string
 	if broadcastsWrite {
-		providers = csm.getProvidersForStatefulCalls(ctx, validAddresses, ignoredProvidersList, addon, extensions, internalPath, honourHoldoff)
+		providers = csm.getProvidersForStatefulCalls(ctx, validAddresses, ignoredProvidersList, addon, extensions, relayRoute, honourHoldoff)
 	} else if stickiness != "" {
 		var selectionStats *provideroptimizer.SelectionStats
 		providers, selectionStats = csm.providerOptimizer.ChooseUpstreamWithStats(ctx, validAddresses, ignoredProvidersList, cu, requestedBlock)
@@ -2871,11 +3254,13 @@ func (csm *ConsumerSessionManager) selectProviderAddresses(ctx context.Context, 
 
 	// If stickiness is requested, store the first provider for future use
 	if stickiness != "" {
-		utils.FormatTrace("setting sticky session", utils.LogAttr("provider", providers[0]), utils.LogAttr("id", stickiness), utils.LogAttr("GUID", ctx))
-		csm.stickySessions.Set(stickiness, &StickySession{
-			Provider: providers[0],
-			Epoch:    csm.atomicReadCurrentEpoch(),
-		})
+		if !keepPin {
+			utils.FormatTrace("setting sticky session", utils.LogAttr("provider", providers[0]), utils.LogAttr("id", stickiness), utils.LogAttr("GUID", ctx))
+			csm.stickySessions.Set(stickiness, &StickySession{
+				Provider: providers[0],
+				Epoch:    csm.atomicReadCurrentEpoch(),
+			})
+		}
 		return []string{providers[0]}, nil
 	}
 	return providers, nil
@@ -2883,9 +3268,9 @@ func (csm *ConsumerSessionManager) selectProviderAddresses(ctx context.Context, 
 
 // lastChanceCandidatesLocked is what the blocked-list fallback walks, in order: the blocked primaries
 // (the list is kept in compute-units-served order by sortBlockedProviderListByCuServed), the other
-// primaries out of rotation (no url a relay can use is usable, inRotation), then the same two groups
-// of backups, the blocked ones by compute units served this epoch, highest first. csm.lock must be
-// held.
+// primaries out of rotation for this request (no url a relay can use is usable, inRotation; or none
+// of the urls for the request's method is, methodURLsOut), then the same two groups of backups, the
+// blocked ones by compute units served this epoch, highest first. csm.lock must be held.
 //
 // The blocked list alone does not name every provider that is out (MAG-4829). Under concurrent
 // traffic a provider whose endpoints are all out flips in and out of that list many times while one
@@ -2895,7 +3280,7 @@ func (csm *ConsumerSessionManager) selectProviderAddresses(ctx context.Context, 
 // endpoints do not flip, so they decide here. A provider with a usable endpoint is left to normal
 // selection: one passed over for a failed dial or a session ceiling, or one that already holds a
 // session of this request.
-func (csm *ConsumerSessionManager) lastChanceCandidatesLocked() []*ConsumerSessionsWithProvider {
+func (csm *ConsumerSessionManager) lastChanceCandidatesLocked(addon string, extensions []string, relayRoute *RelayRoute) []*ConsumerSessionsWithProvider {
 	allEndpointsOut := func(pool map[string]*ConsumerSessionsWithProvider, listed func(string) bool) []*ConsumerSessionsWithProvider {
 		var found []*ConsumerSessionsWithProvider
 		for address, provider := range pool {
@@ -2908,7 +3293,11 @@ func (csm *ConsumerSessionManager) lastChanceCandidatesLocked() []*ConsumerSessi
 			// provider it flips in and out of the blocked list like any other. inRotation counts
 			// only the urls a relay can use, the rule the per-provider blocked gauge reads
 			// (MAG-4735), and keeps a websocket-only provider out while its url is up.
-			if provider.inRotation() {
+			//
+			// A provider in rotation whose every url for this request's method is out is out for
+			// the request: normal selection passes it over and nothing blocks it (methodURLsOut,
+			// MAG-5667).
+			if provider.inRotation() && !provider.methodURLsOut(addon, extensions, relayRoute) {
 				continue
 			}
 			found = append(found, provider)
@@ -2952,8 +3341,8 @@ func (csm *ConsumerSessionManager) lastChanceCandidatesLocked() []*ConsumerSessi
 // the list will be sorted by most cu served giving the best provider that was blocked a second chance to get back to valid addresses.
 //
 // This is the request's last chance before "No pairings available" (MAG-4232). It walks the
-// primaries, then the backups, that are blocked or have every endpoint out
-// (lastChanceCandidatesLocked). Such a provider has no endpoint normal selection can use, so the
+// primaries, then the backups, that are blocked, have every endpoint out, or have every url for the
+// request's method out (lastChanceCandidatesLocked). Such a provider has no endpoint normal selection can use, so the
 // provider handed out here is marked
 // lastChance: GetSessions lends it one of those disabled endpoints for this request instead of
 // skipping them. It skips only the providers this request already tried (triedByThisRequest), not
@@ -2962,7 +3351,7 @@ func (csm *ConsumerSessionManager) lastChanceCandidatesLocked() []*ConsumerSessi
 // (UsedProvidersInf.TakeLastChance), so a retrying request is not lent one disabled endpoint after
 // another. A blocked provider whose endpoint already works again (a stale block) is served as
 // before, with no such limit.
-func (csm *ConsumerSessionManager) tryGetConsumerSessionWithProviderFromBlockedProviderList(ctx context.Context, wantedProviderNumber int, ignoredProviders *ignoredProviders, cuNeededForSession uint64, requestedBlock int64, addon string, extensions []string, internalPath *string, stateful uint32, virtualEpoch uint64, usedProviders UsedProvidersInf) (sessionWithProviderMap SessionWithProviderMap, err error) {
+func (csm *ConsumerSessionManager) tryGetConsumerSessionWithProviderFromBlockedProviderList(ctx context.Context, wantedProviderNumber int, ignoredProviders *ignoredProviders, cuNeededForSession uint64, requestedBlock int64, addon string, extensions []string, relayRoute *RelayRoute, stateful uint32, virtualEpoch uint64, usedProviders UsedProvidersInf) (sessionWithProviderMap SessionWithProviderMap, err error) {
 	csm.lock.RLock()
 	// we do not defer yet as we might need to unlock due to an epoch change
 
@@ -2981,7 +3370,7 @@ func (csm *ConsumerSessionManager) tryGetConsumerSessionWithProviderFromBlockedP
 		csm.lock.RUnlock() // unlock because getValidConsumerSessionsWithProvider is locking.
 		// Emergency blocked-provider fallback: group-blind selection. The diversity / per-group gate still
 		// enforces the requirement, so a non-diverse fallback fails rather than under-validates.
-		sessionWithProviderMap, err = csm.getValidConsumerSessionsWithProvider(ctx, wantedProviderNumber, ignoredProviders, cuNeededForSession, requestedBlock, addon, extensions, internalPath, stateful, virtualEpoch, "", "", groupBlindMinGroups, groupBlindPerGroupTarget)
+		sessionWithProviderMap, err = csm.getValidConsumerSessionsWithProvider(ctx, wantedProviderNumber, ignoredProviders, cuNeededForSession, requestedBlock, addon, extensions, relayRoute, stateful, virtualEpoch, "", "", groupBlindMinGroups, groupBlindPerGroupTarget)
 		if epochChanged || err == nil || !errors.Is(err, PairingListEmptyError) {
 			return sessionWithProviderMap, err
 		}
@@ -2992,7 +3381,7 @@ func (csm *ConsumerSessionManager) tryGetConsumerSessionWithProviderFromBlockedP
 		// gets the last chance below: lastChanceCandidatesLocked finds it by its endpoints.
 		// With nothing out to lend, normal selection's answer stands as it was.
 		csm.lock.RLock()
-		if csm.atomicReadCurrentEpoch() != currentEpoch || len(csm.lastChanceCandidatesLocked()) == 0 {
+		if csm.atomicReadCurrentEpoch() != currentEpoch || len(csm.lastChanceCandidatesLocked(addon, extensions, relayRoute)) == 0 {
 			csm.lock.RUnlock()
 			return nil, err
 		}
@@ -3003,7 +3392,7 @@ func (csm *ConsumerSessionManager) tryGetConsumerSessionWithProviderFromBlockedP
 
 	routerKey := NewRouterKey(extensions)
 	// Highest cu used this epoch first: that provider probably has the highest success ratio.
-	for _, consumerSessionsWithProvider := range csm.lastChanceCandidatesLocked() {
+	for _, consumerSessionsWithProvider := range csm.lastChanceCandidatesLocked(addon, extensions, relayRoute) {
 		providerAddress := consumerSessionsWithProvider.PublicAddress
 		// check if we have this provider already.
 		if _, tried := ignoredProviders.triedByThisRequest[providerAddress]; tried {
@@ -3045,11 +3434,12 @@ func (csm *ConsumerSessionManager) tryGetConsumerSessionWithProviderFromBlockedP
 
 // eligibleBackupAddresses returns the backup providers a request may be served by: not in ignored
 // (already tried or picked for this request; nil ignores none), not blocked this epoch for repeated
-// failures, and supporting the request's addon and extensions (simplified validation for emergency
-// scenarios). Assumes csm.lock is held. The backup selector picks from this list and
+// failures, supporting the request's addon and extensions (simplified validation for emergency
+// scenarios), and with a url for relayRoute's method in its config (lacksURLForMethod), as a primary
+// must have. Assumes csm.lock is held. The backup selector picks from this list and
 // BackupCountForRequest counts it, so the cross-validation capacity guard can never count a backup
 // the selector would not pick.
-func (csm *ConsumerSessionManager) eligibleBackupAddresses(addon string, extensions []string, ignored map[string]struct{}, ctx context.Context) []string {
+func (csm *ConsumerSessionManager) eligibleBackupAddresses(addon string, extensions []string, relayRoute *RelayRoute, ignored map[string]struct{}, ctx context.Context) []string {
 	addresses := []string{}
 	for providerAddress, consumerSessionsWithProvider := range csm.backupProviders {
 		if _, exists := ignored[providerAddress]; exists {
@@ -3059,6 +3449,9 @@ func (csm *ConsumerSessionManager) eligibleBackupAddresses(addon string, extensi
 			continue
 		}
 		if !consumerSessionsWithProvider.IsSupportingAddon(addon) || !consumerSessionsWithProvider.IsSupportingExtensions(extensions, ctx) {
+			continue
+		}
+		if consumerSessionsWithProvider.lacksURLForMethod(addon, extensions, relayRoute) {
 			continue
 		}
 		addresses = append(addresses, providerAddress)
@@ -3071,7 +3464,7 @@ func (csm *ConsumerSessionManager) eligibleBackupAddresses(addon string, extensi
 // available at all, or a cross-validation "all" fan-out's top-up (wantedCount > 1, MAG-2783) when
 // the primaries alone fell short. Returns as many as the backup pool can actually offer, which may
 // be fewer than wantedCount — the caller decides whether a partial result is still useful.
-func (csm *ConsumerSessionManager) getValidConsumerSessionsWithProviderFromBackupProviderList(ctx context.Context, wantedCount int, ignoredProviders *ignoredProviders, cuNeededForSession uint64, requestedBlock int64, addon string, extensions []string, virtualEpoch uint64, usedProviders UsedProvidersInf) (sessionWithProviderMap SessionWithProviderMap, err error) { //nolint:unparam // virtualEpoch is unused: CU accounting never trips in this fork (MAG-4243); kept so the backup path mirrors the primary one
+func (csm *ConsumerSessionManager) getValidConsumerSessionsWithProviderFromBackupProviderList(ctx context.Context, wantedCount int, ignoredProviders *ignoredProviders, cuNeededForSession uint64, requestedBlock int64, addon string, extensions []string, relayRoute *RelayRoute, virtualEpoch uint64, usedProviders UsedProvidersInf) (sessionWithProviderMap SessionWithProviderMap, err error) { //nolint:unparam // virtualEpoch is unused: CU accounting never trips in this fork (MAG-4243); kept so the backup path mirrors the primary one
 	csm.lock.RLock()
 	defer csm.lock.RUnlock()
 
@@ -3097,7 +3490,7 @@ func (csm *ConsumerSessionManager) getValidConsumerSessionsWithProviderFromBacku
 	}
 
 	// Get valid backup provider addresses that support the required addon and extensions
-	backupProviderAddresses := csm.eligibleBackupAddresses(addon, extensions, ignoredProviders.providers, ctx)
+	backupProviderAddresses := csm.eligibleBackupAddresses(addon, extensions, relayRoute, ignoredProviders.providers, ctx)
 
 	if len(backupProviderAddresses) == 0 {
 		utils.FormatInfo("[BackupProviders] No eligible backup providers after filtering (all ignored or addon mismatch)",
@@ -3175,8 +3568,8 @@ func (csm *ConsumerSessionManager) getValidConsumerSessionsWithProviderFromBacku
 // the optimizer has nothing left to offer), base's own count stands — the capacity guard downstream
 // judges the final combined count against the request's agreement-threshold, the same way it already
 // judges an ordinary primary-only shortfall today.
-func (csm *ConsumerSessionManager) topUpWithBackups(ctx context.Context, base SessionWithProviderMap, shortfall int, ignoredProviders *ignoredProviders, cuNeededForSession uint64, requestedBlock int64, addon string, extensions []string, virtualEpoch uint64, usedProviders UsedProvidersInf) {
-	backupSessions, err := csm.getValidConsumerSessionsWithProviderFromBackupProviderList(ctx, shortfall, ignoredProviders, cuNeededForSession, requestedBlock, addon, extensions, virtualEpoch, usedProviders)
+func (csm *ConsumerSessionManager) topUpWithBackups(ctx context.Context, base SessionWithProviderMap, shortfall int, ignoredProviders *ignoredProviders, cuNeededForSession uint64, requestedBlock int64, addon string, extensions []string, relayRoute *RelayRoute, virtualEpoch uint64, usedProviders UsedProvidersInf) {
+	backupSessions, err := csm.getValidConsumerSessionsWithProviderFromBackupProviderList(ctx, shortfall, ignoredProviders, cuNeededForSession, requestedBlock, addon, extensions, relayRoute, virtualEpoch, usedProviders)
 	if err != nil {
 		utils.FormatDebug("cross-validation backup top-up could not fill the shortfall",
 			utils.LogAttr("shortfall", shortfall), utils.LogAttr("error", err.Error()), utils.LogAttr("GUID", ctx))
@@ -3244,7 +3637,7 @@ func (csm *ConsumerSessionManager) endpointTipReaches(provider *ConsumerSessions
 	return false
 }
 
-func (csm *ConsumerSessionManager) getValidConsumerSessionsWithProvider(ctx context.Context, wantedProviderNumber int, ignoredProviders *ignoredProviders, cuNeededForSession uint64, requestedBlock int64, addon string, extensions []string, internalPath *string, stateful uint32, virtualEpoch uint64, stickiness string, selectedProvider string, minGroups, perGroupTarget int) (sessionWithProviderMap SessionWithProviderMap, err error) {
+func (csm *ConsumerSessionManager) getValidConsumerSessionsWithProvider(ctx context.Context, wantedProviderNumber int, ignoredProviders *ignoredProviders, cuNeededForSession uint64, requestedBlock int64, addon string, extensions []string, relayRoute *RelayRoute, stateful uint32, virtualEpoch uint64, stickiness string, selectedProvider string, minGroups, perGroupTarget int) (sessionWithProviderMap SessionWithProviderMap, err error) {
 	csm.lock.RLock()
 	defer csm.lock.RUnlock()
 
@@ -3277,13 +3670,13 @@ func (csm *ConsumerSessionManager) getValidConsumerSessionsWithProvider(ctx cont
 		// Both are still passed empty explicitly, so this fetch says what it selects on rather than
 		// inheriting it. GetSessions has already cleared them for minGroups > 1 and reported the
 		// override, so by the time we get here there is nothing left to discard or to warn about.
-		ranked, rankErr := csm.getValidProviderAddresses(ctx, len(csm.validAddresses), ignoredProviders.providers, ignoredProviders.triedByThisRequest, cuNeededForSession, requestedBlock, addon, extensions, internalPath, stateful, "", "")
+		ranked, rankErr := csm.getValidProviderAddresses(ctx, len(csm.validAddresses), ignoredProviders.providers, ignoredProviders.triedByThisRequest, cuNeededForSession, requestedBlock, addon, extensions, relayRoute, stateful, "", "")
 		if rankErr != nil {
 			utils.FormatDebug(csm.rpcEndpoint.ChainID+" could not get group-diverse provider addresses", utils.LogAttr("error", rankErr), utils.LogAttr("GUID", ctx))
 			return nil, rankErr
 		}
 		providerAddresses = csm.orderForGroupDiversity(ranked, wantedProviderNumber, minGroups, perGroupTarget)
-	} else if preferred, reason := csm.usablePreferredProvider(ctx, ignoredProviders, addon, extensions, internalPath); preferred != "" {
+	} else if preferred, reason := csm.usablePreferredProvider(ctx, ignoredProviders, addon, extensions, relayRoute); preferred != "" {
 		utils.FormatDebug("routing to the preferred provider",
 			utils.LogAttr("provider", preferred),
 			utils.LogAttr("GUID", ctx),
@@ -3297,7 +3690,7 @@ func (csm *ConsumerSessionManager) getValidConsumerSessionsWithProvider(ctx cont
 				utils.LogAttr("GUID", ctx),
 			)
 		}
-		providerAddresses, err = csm.getValidProviderAddresses(ctx, wantedProviderNumber, ignoredProviders.providers, ignoredProviders.triedByThisRequest, cuNeededForSession, requestedBlock, addon, extensions, internalPath, stateful, stickiness, selectedProvider)
+		providerAddresses, err = csm.getValidProviderAddresses(ctx, wantedProviderNumber, ignoredProviders.providers, ignoredProviders.triedByThisRequest, cuNeededForSession, requestedBlock, addon, extensions, relayRoute, stateful, stickiness, selectedProvider)
 		if err != nil {
 			utils.FormatDebug(csm.rpcEndpoint.ChainID+" could not get a provider addresses", utils.LogAttr("error", err), utils.LogAttr("GUID", ctx))
 			return nil, err
@@ -3365,7 +3758,7 @@ func (csm *ConsumerSessionManager) getValidConsumerSessionsWithProvider(ctx cont
 		// Carrying it through routes the refill into the "selected provider already failed in
 		// this request" guard, so the request fails instead — which is what pinning means. The
 		// first fetch above has always passed it; only this one did not.
-		providerAddresses, err = csm.getValidProviderAddresses(ctx, 1, ignoredProviders.providers, ignoredProviders.triedByThisRequest, cuNeededForSession, requestedBlock, addon, extensions, internalPath, stateful, stickiness, selectedProvider)
+		providerAddresses, err = csm.getValidProviderAddresses(ctx, 1, ignoredProviders.providers, ignoredProviders.triedByThisRequest, cuNeededForSession, requestedBlock, addon, extensions, relayRoute, stateful, stickiness, selectedProvider)
 
 		// If error exists but we have providers, return them
 		if err != nil && len(sessionWithProviderMap) != 0 {
@@ -4787,20 +5180,22 @@ func (csm *ConsumerSessionManager) stickyClaimTTL() time.Duration {
 //
 // A session for an add-on or extension is served only by the urls that carry it (relayURLs), so a
 // primary whose plain url is up but whose urls for that scope are all out is no candidate either.
-func (csm *ConsumerSessionManager) stickyCandidate(ctx context.Context, cuNeededForSession uint64, requestedBlock int64, addon string, extensions []string, internalPath *string, stateful uint32) (string, error) {
+// Nor is a primary whose urls for the request's method are all out (methodURLsOut), or one with no
+// url for the method at all, which selectProviderAddresses does not offer (MAG-5667).
+func (csm *ConsumerSessionManager) stickyCandidate(ctx context.Context, cuNeededForSession uint64, requestedBlock int64, addon string, extensions []string, relayRoute *RelayRoute, stateful uint32) (string, error) {
 	csm.lock.RLock()
 	defer csm.lock.RUnlock()
 	scoped := addon != "" || len(extensions) > 0
 	outOfRotation := map[string]struct{}{}
 	for _, address := range csm.getValidAddresses(addon, extensions, ctx) {
 		provider := csm.pairing[address]
-		if provider == nil || !provider.inRotation() || (scoped && len(provider.relayURLs(addon, extensions, internalPath)) == 0) {
+		if provider == nil || !provider.inRotation() || (scoped && len(provider.relayURLs(addon, extensions, relayRoute)) == 0) || provider.methodURLsOut(addon, extensions, relayRoute) {
 			outOfRotation[address] = struct{}{}
 		}
 	}
 	// A single pick even for a write: the claim pins the whole session to the first address, so it
 	// is chosen among providers the hold-off is not holding off, as a read's provider is.
-	addresses, err := csm.selectProviderAddresses(ctx, 1, outOfRotation, nil, cuNeededForSession, requestedBlock, addon, extensions, internalPath, stateful, "", "", true)
+	addresses, err := csm.selectProviderAddresses(ctx, 1, outOfRotation, nil, cuNeededForSession, requestedBlock, addon, extensions, relayRoute, stateful, "", "", true)
 	if err != nil {
 		return "", err
 	}
@@ -4820,7 +5215,7 @@ func (csm *ConsumerSessionManager) stickyCandidate(ctx context.Context, cuNeeded
 // Every failure is returned, never swallowed. Answering "no claim" when the truth is "could not
 // find out" would let this pod invent its own upstream while a peer routes the same session
 // elsewhere, which is the split cross-pod stickiness exists to remove.
-func (csm *ConsumerSessionManager) resolveStickyPin(ctx context.Context, stickiness string, cuNeededForSession uint64, requestedBlock int64, addon string, extensions []string, internalPath *string, stateful uint32) (provider string, localKey string, err error) {
+func (csm *ConsumerSessionManager) resolveStickyPin(ctx context.Context, stickiness string, cuNeededForSession uint64, requestedBlock int64, addon string, extensions []string, relayRoute *RelayRoute, stateful uint32) (provider string, localKey string, err error) {
 	scope := StickyServiceScope(addon, extensions)
 	localKey = StickyLocalKey(scope, stickiness)
 
@@ -4849,7 +5244,7 @@ func (csm *ConsumerSessionManager) resolveStickyPin(ctx context.Context, stickin
 
 	// Nobody holds a live claim, so this pod proposes one. The claim is what makes the choice
 	// fleet-wide; the local pick alone would only be this pod's opinion.
-	candidate, candidateErr := csm.stickyCandidate(ctx, cuNeededForSession, requestedBlock, addon, extensions, internalPath, stateful)
+	candidate, candidateErr := csm.stickyCandidate(ctx, cuNeededForSession, requestedBlock, addon, extensions, relayRoute, stateful)
 	if candidateErr != nil {
 		// Not a registry failure — this pod simply has nothing to offer for this request. Kept
 		// off the error series so an alert on it means what it says.

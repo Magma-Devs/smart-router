@@ -121,6 +121,7 @@ func (apip *GraphQLChainParser) CraftMessage(parsing *spectypes.ParseDirective, 
 			utils.LogAttr("functionTemplate", parsing.FunctionTemplate),
 		)
 	}
+	graphqlMessage.SetChainFamily(apip.chainFamily())
 	graphqlMessage.BaseMessage = chainproxy.BaseMessage{Headers: metadata}
 
 	parsedInput := parser.NewParsedInput()
@@ -151,6 +152,8 @@ func (apip *GraphQLChainParser) ParseMsg(url string, data []byte, connectionType
 	if err != nil {
 		return nil, err
 	}
+	// The chain's list reads the replies (MAG-4909): what a Sui error means is Sui's to say.
+	graphqlMessage.SetChainFamily(apip.chainFamily())
 
 	internalPath := ""
 	if apip.isValidInternalPath(url) {
@@ -362,7 +365,9 @@ func (apil *GraphQLChainListener) Serve(ctx context.Context, cmdFlags common.Con
 		},
 		logReceived: logReceivedWithSeedAfterDapp("Consumer received a new GraphQL request"),
 		logModule:   "graphql in/out",
-		noAnswer:    noAnswerGraphQL,
+		// A write's signed bytes never reach a log line, --debug-relays included (MAG-5122).
+		logSafe:  rpcInterfaceMessages.RedactGraphQLSignedBytes,
+		noAnswer: noAnswerGraphQL,
 		// A request the router refused by one of its OWN limits: too many root fields, too deep a
 		// document, too deep a chain of fragment spreads. Or one whose wrapper keys the router and
 		// the node would read as two different requests, or whose document holds a mutation beside
@@ -471,7 +476,7 @@ func NewGraphQLChainProxy(ctx context.Context, nConns uint, rpcProviderEndpoint 
 			averageBlockTime: averageBlockTime,
 			NodeUrl:          nodeUrl,
 			HashedNodeUrl:    chainproxy.HashURL(nodeUrl.Url),
-			ErrorHandler:     newNodeErrorHandler(common.TransportREST, rpcProviderEndpoint.ChainID),
+			ErrorHandler:     newNodeErrorHandler(common.TransportREST, rpcProviderEndpoint.ChainID, rpcProviderEndpoint.ApiInterface),
 			ChainID:          rpcProviderEndpoint.ChainID,
 		},
 	}, nil

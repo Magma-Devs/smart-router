@@ -154,7 +154,7 @@ func NewRelayProcessor(
 		startedAt:                    time.Now(),
 		crossValidationParams:        crossValidationParams,
 		responses:                    make(chan *RelayResponse, responseBufferSize(selection, crossValidationParams)), // buffered to prevent blocking
-		ResultsManager:               NewResultsManager(guid, chainID),
+		ResultsManager:               newResultsManager(guid, chainID, common.ErrorSourceOf(ctx), selection == CrossValidation),
 		guid:                         guid,
 		debugRelay:                   relayStateMachine.GetDebugState(),
 		metricsInf:                   metricsInf,
@@ -679,7 +679,10 @@ func (rp *RelayProcessor) GetResultsSummary() ResultsSummary {
 }
 
 // notFoundAnswers counts the node errors that answer a single stateless read with a not-found the
-// not-found rule treats as the answer (common.IsNotFoundAnswer; rulebook R-F, MAG-4448). bitcoind
+// not-found rule treats as the answer (rulebook R-F): bitcoind's -5 transaction and block not-found
+// (common.IsNotFoundAnswer, MAG-4448), a null Sui transaction looked up by its digest (MAG-4909 R23)
+// and a JSON-RPC null for a block named by its number (MAG-5933), the last two flagged by
+// their sender (common.RelayResult.IsNotFoundAnswer). bitcoind
 // answers a JSON-RPC 1.0 request's not-found with HTTP 500, and the direct dispatcher files that
 // reply as the node's too (rpcsmartrouter's notFoundAnswerInStatusError), so it is counted with the
 // same reply inside a 200.
@@ -696,7 +699,11 @@ func (rp *RelayProcessor) notFoundAnswers() int {
 	_, nodeErrors, _ := rp.GetResultsDetail()
 	count := 0
 	for _, nodeError := range nodeErrors {
-		if common.IsNotFoundAnswer(family, nodeError.JSONRPCErrorCode, nodeError.RouterError) {
+		// A null Sui transaction looked up by its digest (MAG-4909 R23) and a JSON-RPC null for a block
+		// named by its number (MAG-5933) are filed as node errors so that another provider is
+		// asked, and their sender marks them not-found answers.
+		flagged := nodeError.Response != nil && nodeError.Response.RelayResult.IsNotFoundAnswer
+		if flagged || common.IsNotFoundAnswer(family, nodeError.JSONRPCErrorCode, nodeError.RouterError) {
 			count++
 		}
 	}
@@ -1096,7 +1103,8 @@ func classifyStragglerResponse(response *RelayResponse, consensusHash [32]byte, 
 		return common.CrossValidationStragglerOutcomeProtocolError, [32]byte{}
 	}
 	if protocolMessage != nil {
-		if foundError, _ := protocolMessage.CheckResponseError(reply.Data, response.RelayResult.StatusCode); foundError {
+		// A not-found answer is an answer under cross-validation, as at quorum time (notFoundIsAnswer).
+		if foundError, _ := protocolMessage.CheckResponseError(reply.Data, response.RelayResult.StatusCode); foundError && !response.RelayResult.IsNotFoundAnswer {
 			return common.CrossValidationStragglerOutcomeNodeError, [32]byte{}
 		}
 	}
@@ -1441,7 +1449,7 @@ func (rp *RelayProcessor) ProcessingResult() (returnedResult *common.RelayResult
 	rp.lock.RLock()
 	defer rp.lock.RUnlock()
 
-	successResults, nodeErrors, protocolErrors := rp.GetResultsData()
+	successResults, nodeErrors, protocolErrors := rp.GetResultsDetail()
 	successResultsCount, nodeErrorCount, protocolErrorCount := len(successResults), len(nodeErrors), len(protocolErrors)
 
 	if rp.debugRelay {
@@ -1526,12 +1534,21 @@ func (rp *RelayProcessor) processCrossValidationResult(
 }
 
 // processNonCrossValidationResult handles Stateful and Stateless modes, which share the same result
-// selection: first success, else the first non-retryable node error, else the first node error, else a
-// failure result built from the best node/protocol error. (Stateful fans out without retries and
-// Stateless retries sequentially, but that difference lives in the state machine, not here.)
+// selection: the first success, else the provider's answer of the best kind, else a failure result
+// built from the protocol errors. (Stateful fans out without retries and Stateless retries
+// sequentially, but that difference lives in the state machine, not here.)
+//
+// When every provider failed, the answers are ranked by kind, not by arrival (Part I R-K, MAG-5061
+// item 2, MAG-5232 Expected 8; failureKind): C2 > C3 > C5 / unknown > C4 > C6, a node error and an
+// upstream's error status alike. A 429 beats a 403, and a revert beats the "method not found" of a
+// provider that refused first (MAG-2771). Among answers of one kind a node error comes first, then
+// the first to arrive. One exception: a provider's answer that it does not hold the record
+// (IsNotFoundAnswer, MAG-5121 P6) is the reply, as an answer, unless another answer is the caller's
+// mistake (C2). A transport failure is no provider's answer and has no kind: the router
+// speaks for itself only when no provider answered (buildFailureResult, MAG-4218).
 func (rp *RelayProcessor) processNonCrossValidationResult(
-	successResults, nodeErrors []common.RelayResult,
-	protocolErrors []RelayError,
+	successResults []common.RelayResult,
+	nodeErrors, protocolErrors []RelayError,
 ) (*common.RelayResult, error) {
 	// Return first success if available
 	if len(successResults) > 0 {
@@ -1539,24 +1556,32 @@ func (rp *RelayProcessor) processNonCrossValidationResult(
 		return &result, nil
 	}
 
-	// No successes: return a node error, a non-retryable one first. A non-retryable error is a fact
-	// about the chain or the request, the same from every node, and it is the answer that ended the
-	// request. A retryable one is the node's claim about itself (MAG-2771): a refusal, a limit, data
-	// it does not hold. Taking the first error to arrive handed the caller the refusing provider's
-	// "method not found" even after the provider it was retried on had answered with the revert.
-	if len(nodeErrors) > 0 {
-		for i := range nodeErrors {
-			if nodeErrors[i].IsNonRetryable {
-				result := nodeErrors[i]
-				return &result, nil
+	best, nodeKind := bestNodeError(nodeErrors)
+	if best >= 0 {
+		upstreamKind, answered := bestUpstreamAnswerKind(protocolErrors)
+		// No provider held the record, and one answered that it does not (MAG-5121 P6): that
+		// answer is the reply, as an answer (no node-error header), and it is never cached
+		// (IsNotFoundAnswer). It beats a fault, a limit or a refusal from another provider: those
+		// are claims about the provider, this one is about the record. Only the caller's mistake
+		// (C2), the same from every provider, still comes first.
+		if nodeKind < kindCallersMistake && (!answered || upstreamKind < kindCallersMistake) {
+			for i := range nodeErrors {
+				if nodeErrors[i].Response != nil && nodeErrors[i].Response.RelayResult.IsNotFoundAnswer {
+					result := nodeErrors[i].Response.RelayResult
+					result.IsNodeError = false
+					return &result, nil
+				}
 			}
 		}
-		result := nodeErrors[0]
-		return &result, nil
+		if !answered || nodeKind >= upstreamKind {
+			result := nodeErrors[best].Response.RelayResult
+			return &result, nil
+		}
 	}
 
-	// No node responses at all - build a failure result from the best node/protocol error.
-	return rp.buildFailureResult(nodeErrors, protocolErrors)
+	// No node error, or an upstream's answer of a better kind: build the failure result from the
+	// protocol errors.
+	return rp.buildFailureResult(protocolErrors)
 }
 
 // onlyRateLimited reports whether at least one attempt failed and every failure was an
@@ -1601,28 +1626,19 @@ func slotAlreadyUsed(nodeErrorResults []common.RelayResult, protocolErrorResults
 	return false
 }
 
-// buildFailureResult constructs an error result when no consensus can be reached. It returns the best
-// node/protocol error's own RelayResult, whose ProviderInfo.ProviderAddress is a SINGLE provider — the
-// source of the error body being returned. It must never be a comma-joined list: packing the whole
-// attempted set here made appendHeadersToRelayResult treat the joined blob as the resolver name and
-// append it after the per-attempt names, so on the all-transport-errors path Router-Provider-Address
-// listed ~2x the providers and disagreed with Router-Retries (MAG-2351).
-func (rp *RelayProcessor) buildFailureResult(
-	nodeErrors []common.RelayResult, protocolErrors []RelayError,
-) (*common.RelayResult, error) {
+// buildFailureResult constructs an error result from the protocol errors when no provider's answer
+// was better (processNonCrossValidationResult). It returns the best protocol error's own RelayResult,
+// whose ProviderInfo.ProviderAddress is a SINGLE provider — the source of the error body being
+// returned. It must never be a comma-joined list: packing the whole attempted set here made
+// appendHeadersToRelayResult treat the joined blob as the resolver name and append it after the
+// per-attempt names, so on the all-transport-errors path Router-Provider-Address listed ~2x the
+// providers and disagreed with Router-Retries (MAG-2351).
+func (rp *RelayProcessor) buildFailureResult(protocolErrors []RelayError) (*common.RelayResult, error) {
 	returnedResult := &common.RelayResult{StatusCode: http.StatusInternalServerError}
 	var processingError error
 
 	var bestRouterError *common.RouterError
-	if len(nodeErrors) > 0 {
-		// Prefer node errors over protocol errors
-		nodeErr := rp.GetBestNodeErrorMessageForUser()
-		processingError = nodeErr.Err
-		bestRouterError = nodeErr.RouterError
-		if nodeErr.Response != nil {
-			returnedResult = &nodeErr.Response.RelayResult
-		}
-	} else if len(protocolErrors) > 0 {
+	if len(protocolErrors) > 0 {
 		protocolErr := rp.GetBestProtocolErrorMessageForUser()
 		processingError = protocolErr.Err
 		bestRouterError = protocolErr.RouterError
@@ -1649,7 +1665,7 @@ func (rp *RelayProcessor) buildFailureResult(
 				stamped.StatusCode = NoAnswerStatus(cf)
 			}
 			returnedResult = &stamped
-		} else if onlyRateLimited(nodeErrors, protocolErrors) {
+		} else if onlyRateLimited(nil, protocolErrors) {
 			// Every attempt was refused for rate, but none carried a node status to forward: a 429
 			// on a WebSocket handshake, or a gRPC RESOURCE_EXHAUSTED. Without a status the HTTP
 			// listeners would send 500, so say what the nodes said: 429. A forwarded node answer
@@ -1662,9 +1678,9 @@ func (rp *RelayProcessor) buildFailureResult(
 
 	// Log with classified error code for metrics/observability
 	if bestRouterError != nil {
-		chainID, _ := rp.chainIdAndApiInterfaceGetter.GetChainIdAndApiInterface()
+		chainID, apiInterface := rp.chainIdAndApiInterfaceGetter.GetChainIdAndApiInterface()
 		common.LogCodedError("failed relay, insufficient results", processingError, bestRouterError,
-			chainID, 0, "", utils.LogAttr("GUID", rp.guid))
+			chainID, common.ErrorOriginOf(rp.ctx, apiInterface), 0, "", utils.LogAttr("GUID", rp.guid))
 	}
 
 	return returnedResult, utils.FormatError("failed relay, insufficient results", processingError, utils.LogAttr("GUID", rp.guid))

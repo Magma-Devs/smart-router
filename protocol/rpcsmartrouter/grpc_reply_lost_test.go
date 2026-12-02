@@ -140,7 +140,7 @@ func TestSendGRPCRelay_ConnectionCutDuringTheCallIsNoReply(t *testing.T) {
 			require.True(t, unhealthy, "the endpoint is counted, as for a reset on JSON-RPC")
 			require.Equal(t, routersession.EndpointDisableUnreachable, endpointDisableReasonFor(routerErr))
 
-			attempt := relayEndProtocolErrorAttempt(relaycore.RelayError{Err: err, RouterError: routerErr}, false)
+			attempt := relayEndProtocolErrorAttempt(relaycore.RelayError{Err: err, RouterError: routerErr}, false, nil)
 			require.Equal(t, attemptOutcomeTransportError, attempt.outcome, "relay_end reads no reply, not node_error")
 			require.Equal(t, tc.want.Name, attempt.errorCode)
 			require.NotRegexp(t, replyAddress, attempt.message, "no address in relay_end")
@@ -188,6 +188,17 @@ type grpcReplyLostNode struct{ name, addr string }
 // startGRPCRouterOverNodes is startRelayEndGRPCRouter with one provider per node, each named.
 func startGRPCRouterOverNodes(t *testing.T, apis string, nodes ...grpcReplyLostNode) *grpc.ClientConn {
 	t.Helper()
+	return startGRPCRouterOverTiers(t, "GRPCTEST", apis, nodes, nil)
+}
+
+// startGRPCRouterOverTiers is startGRPCRouterOverNodes for the chain chainID, whose error-registry
+// family reads the replies (SUI gets Sui's rows), with backups as the route's backup providers.
+func startGRPCRouterOverTiers(t *testing.T, chainID, apis string, primaries, backups []grpcReplyLostNode) *grpc.ClientConn {
+	return startGRPCRouterWithReceiveLimit(t, chainID, apis, primaries, backups, 0)
+}
+
+func startGRPCRouterWithReceiveLimit(t *testing.T, chainID, apis string, primaries, backups []grpcReplyLostNode, receiveLimit int) *grpc.ClientConn {
+	t.Helper()
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
 	}
@@ -196,7 +207,7 @@ func startGRPCRouterOverNodes(t *testing.T, apis string, nodes ...grpcReplyLostN
 
 	var spec spectypes.Spec
 	require.NoError(t, json.Unmarshal([]byte(`{
-      "index": "GRPCTEST", "name": "gRPC test", "enabled": true, "average_block_time": 1000,
+      "index": "`+chainID+`", "name": "gRPC test", "enabled": true, "average_block_time": 1000,
       "api_collections": [{
         "enabled": true,
         "collection_data": {"api_interface": "grpc", "internal_path": "", "type": "", "add_on": ""},
@@ -207,22 +218,27 @@ func startGRPCRouterOverNodes(t *testing.T, apis string, nodes ...grpcReplyLostN
 	require.NoError(t, err)
 	parser.SetSpec(spec)
 
-	rpcEndpoint := &routersession.RPCEndpoint{ChainID: "GRPCTEST", ApiInterface: spectypes.APIInterfaceGrpc}
-	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "GRPCTEST")
+	rpcEndpoint := &routersession.RPCEndpoint{ChainID: chainID, ApiInterface: spectypes.APIInterfaceGrpc}
+	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, chainID)
 	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
 	providers := map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	backupProviders := map[uint64]*routersession.ConsumerSessionsWithProvider{}
 	names := []string{}
-	for i, node := range nodes {
-		nodeUrl := common.NodeUrl{Url: "grpc://" + node.addr, GrpcConfig: common.GrpcConfig{AllowInsecure: true, ReflectionTimeout: time.Second}}
+	for i, node := range append(append([]grpcReplyLostNode{}, primaries...), backups...) {
+		nodeUrl := common.NodeUrl{Url: "grpc://" + node.addr, GrpcConfig: common.GrpcConfig{AllowInsecure: true, ReflectionTimeout: time.Second, MaxReceiveMessageSize: receiveLimit}}
 		connection, err := routersession.NewDirectRPCConnection(ctx, nodeUrl, 5, "")
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = connection.Close() })
 		provider := routersession.NewConsumerSessionWithProvider(node.name, []*routersession.Endpoint{{NetworkAddress: nodeUrl.Url, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}}, 100000, 1, 1)
 		provider.StaticProvider = true
-		providers[uint64(i)] = provider
+		if i < len(primaries) {
+			providers[uint64(i)] = provider
+		} else {
+			backupProviders[uint64(i)] = provider
+		}
 		names = append(names, node.name)
 	}
-	require.NoError(t, csm.UpdateAllProviders(1, providers, map[uint64]*routersession.ConsumerSessionsWithProvider{}))
+	require.NoError(t, csm.UpdateAllProviders(1, providers, backupProviders))
 	csm.SetConfiguredProviderNames(names)
 	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
 	require.NoError(t, err)
@@ -234,7 +250,7 @@ func startGRPCRouterOverNodes(t *testing.T, apis string, nodes ...grpcReplyLostN
 		rpcSmartRouterLogs: logs,
 	}
 
-	listenEndpoint := &routersession.RPCEndpoint{NetworkAddress: "127.0.0.1:0", ChainID: "GRPCTEST", ApiInterface: spectypes.APIInterfaceGrpc}
+	listenEndpoint := &routersession.RPCEndpoint{NetworkAddress: "127.0.0.1:0", ChainID: chainID, ApiInterface: spectypes.APIInterfaceGrpc}
 	listener := chainlib.NewGrpcChainListener(ctx, listenEndpoint, server, healthyReporter{}, logs, parser)
 	listenerDone := make(chan struct{})
 	go func() {

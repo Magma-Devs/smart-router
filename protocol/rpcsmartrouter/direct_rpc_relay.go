@@ -34,6 +34,7 @@ type DirectRPCRelaySender struct {
 	directConnection    routersession.DirectRPCConnection
 	endpointName        string             // Sanitized endpoint name (no API keys)
 	originalRequestData []byte             // Original request bytes (for batch support)
+	chainID             string             // The listener's chain, for its scope on the JSON-RPC path (chainScope)
 	chainFamily         common.ChainFamily // Chain family for Tier 2 classification (-1 if unknown)
 	groupLabel          string             // Cross-validation group label of this provider (may be empty)
 	// replyHeaderDirectives is the reply-direction header directives of the relay's API
@@ -469,6 +470,16 @@ func sanitizeEndpointURL(rawURL string) string {
 	return host
 }
 
+// chainScope is the scope the JSON-RPC path classifies a reply in: the chain's (common.ChainScopeOf),
+// so a chain of another family that serves EVM JSON-RPC reads the EVM node software's rows. A sender
+// built without a chain id (tests) is scoped by its family.
+func (d *DirectRPCRelaySender) chainScope() common.ChainScope {
+	if d.chainID == "" {
+		return common.FamilyScope(d.chainFamily)
+	}
+	return common.ChainScopeOf(d.chainID)
+}
+
 // SendDirectRelay sends a relay request directly to an RPC endpoint
 // SendDirectRelay routes to the appropriate protocol handler (JSON-RPC or REST)
 //
@@ -571,6 +582,21 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 		Headers:     chainMessage.GetRPCMessage().GetHeaders(), // Preserves duplicates, empty value = delete
 		ContentType: common.JSONContentType,
 	}
+	// A client's Tendermint GET goes to the node as that GET, with the client's own path and query
+	// and no body. It used to be rewritten into a JSON-RPC POST built from the parsed method and
+	// params (MAG-5267); the router is a proxy (Part I R-0). The parsed message still drives routing
+	// and caching. CometBFT serves both forms on the same port.
+	uriGET := false
+	if tendermintMessage, ok := chainMessage.GetRPCMessage().(*rpcInterfaceMessages.TendermintrpcMessage); ok {
+		if uri, fromURI := tendermintMessage.URIRequest(); fromURI {
+			fullURL, err := tendermintURIRequestURL(nodeUrl, uri)
+			if err != nil {
+				return nil, fmt.Errorf("failed to build Tendermint RPC URL: %w", err)
+			}
+			httpParams.Method, httpParams.URL, httpParams.Body = http.MethodGet, fullURL, nil
+			uriGET = true
+		}
+	}
 
 	requestCtx, span := tracing.StartClientSpan(requestCtx, tracing.SpanSendJSONRPCRelay)
 	defer span.End()
@@ -591,14 +617,16 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 			utils.LogAttr("error", err.Error()),
 			utils.LogAttr("latency", latency),
 		)
-		return nil, classifyAndWrap(err, d.chainFamily, common.TransportJsonRPC)
+		return nil, classifyAndWrapIn(err, d.chainScope(), common.TransportJsonRPC)
 	}
 
 	statusCode := response.StatusCode
 	responseData := response.Body
 
-	// Handle HTTP error status codes
-	if statusCode >= 500 {
+	// Handle HTTP error status codes. A client's Tendermint GET that the node answered with its
+	// JSON-RPC error is the exception (uriServerErrorIsNodeReply): that 5xx is the node's reply, and
+	// it goes on below to be read by its body, as the same error over POST is.
+	if statusCode >= 500 && !(uriGET && uriServerErrorIsNodeReply(statusCode, responseData)) {
 		utils.FormatDebug("direct RPC request returned server error",
 			utils.LogAttr("endpoint", endpointIdentifier),
 			utils.LogAttr("status", statusCode),
@@ -610,7 +638,7 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 			Body:        responseData,
 			ContentType: http.Header(response.Headers).Get("Content-Type"),
 		}
-		return nil, classifyAndWrap(httpErr, d.chainFamily, common.TransportJsonRPC)
+		return nil, classifyAndWrapIn(httpErr, d.chainScope(), common.TransportJsonRPC)
 	}
 
 	utils.FormatTrace("direct RPC request succeeded",
@@ -633,9 +661,9 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 			utils.LogAttr("status_code", statusCode),
 			utils.LogAttr("response_size", len(responseData)),
 		)
-		return nil, classifyAndWrap(
+		return nil, classifyAndWrapIn(
 			fmt.Errorf("malformed JSON-RPC response: body is not valid JSON"),
-			d.chainFamily, common.TransportJsonRPC,
+			d.chainScope(), common.TransportJsonRPC,
 		)
 	}
 
@@ -686,17 +714,43 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 		IsNodeError: isNodeError,
 	}
 	if hasError {
-		classifyJSONRPCNodeError(result, d.chainFamily, statusCode, responseData, errorMessage)
+		classifyJSONRPCNodeError(result, d.chainScope(), statusCode, responseData, errorMessage)
+	} else {
+		// The results manager asks the same question of the same bytes, and a block reply is
+		// megabytes: it takes this answer instead of reading the reply again (MAG-5810).
+		result.MarkReplyCheckedClean()
 	}
 
 	return result, nil
+}
+
+// tendermintURIRequestURL is the URL a client's Tendermint GET goes to: the client's path under the
+// node url's own path, and the client's query after the node url's own query, which goes as
+// configured, as every request a node url carries is joined (NodeUrl.RequestURL, MAG-5699). A node
+// url can name its key in its path or its query, and the JSON-RPC POST goes to the node url as
+// configured, so the GET keeps both (MAG-5267). uri is the client's path and query without the
+// leading "/" (URIRequest), its dot segments already resolved by the parser.
+func tendermintURIRequestURL(nodeURL *common.NodeUrl, uri string) (string, error) {
+	return nodeURL.RequestURL(uri)
+}
+
+// uriServerErrorIsNodeReply reports whether a 5xx that answered a client's Tendermint GET is the
+// node's own reply, to be read by its body. CometBFT answers a URI request that fails with a 500 and
+// the JSON-RPC error that a JSON-RPC POST gets with a 200 (rpc/jsonrpc/server/http_uri_handler.go):
+// the status adds nothing the body does not say. The rule is REST's, ServerErrorIsNodeReply: the
+// body is JSON, and the registry does not mark the status as one that may come from a gateway that
+// had already sent the request on, as it marks a 502, a 504 and a status it does not list. On top of
+// it, the body must be a JSON-RPC error, its error member an object. An empty, HTML or text body, or
+// JSON that is not a JSON-RPC error, stays a failure in front of the node (MAG-5267).
+func uriServerErrorIsNodeReply(statusCode int, body []byte) bool {
+	return rpcInterfaceMessages.ServerErrorIsNodeReply(statusCode, body) && gjson.GetBytes(body, "error").IsObject()
 }
 
 // classifyJSONRPCNodeError stamps the registry's verdict on a JSON-RPC or Tendermint reply that
 // CheckResponseError judged a node error. statusCode is the reply's HTTP status, responseData its
 // body, and errorMessage the text CheckResponseError found. The live sender and both cache tiers
 // (classifyCachedNodeError) call it, so a node error gets the same verdict from either source.
-func classifyJSONRPCNodeError(result *common.RelayResult, family common.ChainFamily, statusCode int, responseData []byte, errorMessage string) {
+func classifyJSONRPCNodeError(result *common.RelayResult, scope common.ChainScope, statusCode int, responseData []byte, errorMessage string) {
 	// JSON-RPC node errors come back as HTTP 200 with the real code inside
 	// error.code. Prefer the body code over the HTTP status so registry
 	// code-based matchers (e.g. -32700, -32602) fire.
@@ -718,7 +772,13 @@ func classifyJSONRPCNodeError(result *common.RelayResult, family common.ChainFam
 	if statusCode < 200 || statusCode >= 300 {
 		classifierMessage = fmt.Sprintf("HTTP %d: %s", statusCode, errorMessage)
 	}
-	result.ApplyNodeErrorClassification(family, common.TransportJsonRPC, errorCode, classifierMessage)
+	result.ApplyNodeErrorClassificationIn(scope, common.TransportJsonRPC, errorCode, classifierMessage)
+	// A batch reply carries no one code: the rows above read its elements' joined messages under the
+	// batch's status. When every element is a rate limit by its own code and message, so is the batch
+	// (common.JSONRPCBatchRateLimit, MAG-5487): it is held off and asked of another provider.
+	if verdict := common.JSONRPCBatchRateLimit(scope.Family, spectypes.APIInterfaceJsonRPC, statusCode, responseData); verdict != nil {
+		result.ApplyRouterErrorClassification(verdict)
+	}
 
 	// MAG-1870 — HTTP status must be authoritative for 4xx-class transport
 	// errors. The single-pass classification above iterates matchers in
@@ -758,7 +818,7 @@ func classifyJSONRPCNodeError(result *common.RelayResult, family common.ChainFam
 	// carve-out is what keeps the reply out of the score now, so the
 	// endpoint is scored exactly as it was before.
 	if !result.IsNonRetryable && (statusCode < 200 || statusCode >= 300) && statusCode != errorCode {
-		statusVerdict := common.ClassifyNodeErrorForRetry(family, common.TransportJsonRPC, statusCode, classifierMessage)
+		statusVerdict := common.ClassifyNodeErrorForRetryIn(scope, common.TransportJsonRPC, statusCode, classifierMessage)
 		result.IsNonRetryable = statusVerdict.IsNonRetryable
 		if statusVerdict.IsNodeCapability {
 			result.IsNodeCapability = true
@@ -925,6 +985,13 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	}
 	if hasError {
 		result.ApplyNodeErrorClassificationForInterface(d.chainFamily, spectypes.APIInterfaceRest, response.StatusCode, errorMessage)
+		// A 5xx no status row names whose body the chain's own row reads as the node's error is the
+		// node's answer, filed by that row: the relay path serves it rather than taking the status
+		// as a transport failure (common.ChainClaimsServerErrorReply).
+		if common.ChainClaimsServerErrorReply(d.chainFamily, response.StatusCode, errorMessage) {
+			result.IsOwnVerdict = true
+			result.IsChainClaimedServerError = true
+		}
 	}
 
 	utils.FormatTrace("REST request completed",
@@ -1013,7 +1080,7 @@ func (d *DirectRPCRelaySender) sendGraphQLRelay(
 	if hasError && errorMessage != "" {
 		utils.FormatDebug("GraphQL response contains error",
 			utils.LogAttr("endpoint", d.endpointName),
-			utils.LogAttr("error", errorMessage),
+			utils.LogAttr("error", rpcInterfaceMessages.RedactGraphQLSignedBytes(errorMessage)),
 		)
 	}
 
@@ -1049,15 +1116,17 @@ func (d *DirectRPCRelaySender) sendGraphQLRelay(
 			ProviderGroup:   d.groupLabel,
 		},
 		IsNodeError: isNodeError,
+		// A Sui transaction looked up by its digest and answered null (MAG-5121 P6, R23).
+		IsNotFoundAnswer: hasError && graphqlMessage.ReplyIsNotFound(response.Body, response.StatusCode),
 	}
 	switch {
 	case ownClassification != nil:
-		// A read is filed by GraphQL's own rows, never by the shared REST rows (MAG-5121).
+		// Preserve the body verdict from GraphQL's read or chain write rows even under a 5xx.
 		result.ApplyRouterErrorClassification(ownClassification)
 		result.IsOwnVerdict = true
 	case hasError:
-		// A write is still filed by the shared rows under the status its verdict stands for (a
-		// caller's error as a 400), until the write verdicts land (MAG-5122).
+		// A write without chain rows is still filed by the shared rows under the status its verdict
+		// stands for (a caller's error as a 400), until the write verdicts land (MAG-5122).
 		result.ApplyNodeErrorClassificationForInterface(d.chainFamily, spectypes.APIInterfaceGraphQL, classificationStatus, errorMessage)
 	}
 

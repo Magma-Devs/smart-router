@@ -16,6 +16,7 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
+	"github.com/magma-Devs/smart-router/protocol/chainlibtest"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/endpointtip"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
@@ -60,7 +61,7 @@ func failedReplyInterfaces() []failedReplyInterface {
 	mockParser := func(chainID, apiInterface string) func(t *testing.T) chainlib.ChainParser {
 		return func(t *testing.T) chainlib.ChainParser {
 			t.Helper()
-			parser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(context.Background(), chainID, apiInterface,
+			parser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(context.Background(), chainID, apiInterface,
 				http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }), nil, "../../", nil)
 			require.NoError(t, err)
 			if closeServer != nil {
@@ -107,18 +108,27 @@ const failedReplyRelayTimeout = 300 * time.Millisecond
 // the interface's request and reads the reply.
 func startFailedReplyRouter(t *testing.T, iface failedReplyInterface, upstreamURLs ...string) func() failedReplyClientRead {
 	t.Helper()
+	send, _ := startFailedReplyRouterWithEndpoints(t, iface, upstreamURLs...)
+	return send
+}
+
+// startFailedReplyRouterWithEndpoints is startFailedReplyRouter that also returns each upstream's
+// endpoint, in the order of upstreamURLs.
+func startFailedReplyRouterWithEndpoints(t *testing.T, iface failedReplyInterface, upstreamURLs ...string) (func() failedReplyClientRead, []*routersession.Endpoint) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
 	parser := iface.parser(t)
 	providers := map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	endpoints := make([]*routersession.Endpoint, 0, len(upstreamURLs))
 	for i, upstreamURL := range upstreamURLs {
 		connection, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstreamURL, Timeout: iface.upstreamTimeout}, 5, iface.apiInterface)
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = connection.Close() })
-		provider := routersession.NewConsumerSessionWithProvider(fmt.Sprintf("upstream-%d", i+1), []*routersession.Endpoint{{
-			NetworkAddress: upstreamURL, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection},
-		}}, 100000, 1, 1)
+		endpoint := &routersession.Endpoint{NetworkAddress: upstreamURL, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}
+		endpoints = append(endpoints, endpoint)
+		provider := routersession.NewConsumerSessionWithProvider(fmt.Sprintf("upstream-%d", i+1), []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 		provider.StaticProvider = true
 		providers[uint64(i)] = provider
 	}
@@ -177,7 +187,7 @@ func startFailedReplyRouter(t *testing.T, iface failedReplyInterface, upstreamUR
 			nodeError:   response.Header.Get(common.IDENTIFIED_NODE_ERROR_HEADER),
 			header:      response.Header,
 		}
-	}
+	}, endpoints
 }
 
 // answeringUpstream answers every request with status, body and Content-Type.
@@ -474,8 +484,15 @@ func TestFailedRelayReply_AStrictPinTheConsistencyGateTurnsAwayKeepsTheRequestHe
 			iface.body = tc.body
 			var arrivals atomic.Int32
 			read := startFailedReplyRouter(t, iface, hangingUpstream(t, &arrivals))()
-			require.Equal(t, http.StatusInternalServerError, read.status, read.body)
-			require.Contains(t, read.body, "too far behind the chain tip", "setup: the consistency gate must be what refused the pin")
+			if tc.write {
+				// A write sent nowhere gets the router's not-sent reply, HTTP 200 (MAG-5232).
+				require.Equal(t, http.StatusOK, read.status, read.body)
+				require.Contains(t, read.body, `"router_error":"PROVIDER_UNAVAILABLE"`, "setup: the refused pin must be what ended the write")
+				require.Equal(t, writeOutcomeNotSent, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
+			} else {
+				require.Equal(t, http.StatusInternalServerError, read.status, read.body)
+				require.Contains(t, read.body, "too far behind the chain tip", "setup: the consistency gate must be what refused the pin")
+			}
 			require.Zero(t, arrivals.Load(), "setup: the pinned upstream must not be asked")
 
 			require.NotEmpty(t, read.guid, "the reply carries no Router-Guid")
@@ -502,7 +519,7 @@ func TestSendParsedRelay_ACrossValidatedRequestThatEndsBeforeDispatchHasNoVerdic
 	ctx := context.Background()
 	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
 	require.NoError(t, err)
-	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, "ETH1", spectypes.APIInterfaceJsonRPC,
+	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(ctx, "ETH1", spectypes.APIInterfaceJsonRPC,
 		http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }), nil, "../../", nil)
 	if closeServer != nil {
 		t.Cleanup(closeServer)

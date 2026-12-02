@@ -78,6 +78,14 @@ const (
 	// For private GitHub/GitLab repositories, use the corresponding token flag.
 	UseStaticSpecFlag = "use-static-spec"
 
+	// BundledSpecDirFlag is the folder holding the lava-specs commit the router's image bundles, with
+	// its SPEC_COMMIT (MAG-5601). The router boots on it with no --use-static-spec, takes every chain's
+	// error rows from it, and falls back to it when a source fails. A folder that is not there, as
+	// outside the image, is no bundle: the router then needs --use-static-spec, as before.
+	BundledSpecDirFlag = "bundled-spec-dir"
+	// DefaultBundledSpecDir is where the image build puts the bundled specs.
+	DefaultBundledSpecDir = "/smart-router/specs"
+
 	// GitHubTokenFlag is a GitHub personal access token for accessing private repositories.
 	// Public repositories need no token: specs are fetched via a codeload tarball
 	// download, which is not metered by the REST API rate limit. The token only
@@ -119,6 +127,7 @@ const (
 	BanDurationForWebsocketRateLimitExceededFlag = "ban-duration-for-websocket-rate-limit-exceeded"
 	LimitParallelWebsocketConnectionsPerIpFlag   = "limit-parallel-websocket-connections-per-ip"
 	WebsocketTrustedProxiesFlag                  = "websocket-trusted-proxies"
+	WebsocketUpstreamConnectionsPerURLFlag       = "websocket-upstream-connections-per-url"
 	LimitWebsocketIdleTimeFlag                   = "limit-websocket-connection-idle-time"
 	WebsocketKeepAliveIntervalFlag               = "websocket-keep-alive-interval"
 	WebsocketWriteTimeoutFlag                    = "websocket-write-timeout"
@@ -193,6 +202,7 @@ type ConsumerCmdFlags struct {
 	RelaysHealthUnhealthyIntervalFlag time.Duration // probe interval while a chain is unhealthy (recovery detection latency)
 	DebugRelays                       bool          // enables debug mode for relays
 	StaticSpecPaths                   []string      // paths to spec sources (files, directories, or remote URLs). Later entries override earlier for same chain ID.
+	BundledSpecDir                    string        // the folder of specs the image bundles (MAG-5601); none there means no bundle
 	GitHubToken                       string        // GitHub personal access token for accessing private repositories
 	GitLabToken                       string        // GitLab personal access token for accessing private repositories
 	EpochDuration                     time.Duration // duration of each epoch for time-based epoch system (standalone mode)

@@ -10,7 +10,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/magma-Devs/smart-router/protocol/chainlib"
+	"github.com/magma-Devs/smart-router/protocol/chainlibtest"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
@@ -63,7 +63,7 @@ func threeProviderRouter(t *testing.T, chainID string, optimizer routersession.P
 	t.Helper()
 	ctx := context.Background()
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, chainID, spectypes.APIInterfaceJsonRPC, noop, nil, "../../", nil)
+	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(ctx, chainID, spectypes.APIInterfaceJsonRPC, noop, nil, "../../", nil)
 	if closeServer != nil {
 		t.Cleanup(closeServer)
 	}
@@ -276,7 +276,9 @@ func TestBitcoindNotFound_TheAnswerIsRedacted(t *testing.T) {
 }
 
 // A write is a stateful broadcast with its own rules: its not-found inside a 500 is not handed over
-// as the node's answer, and the relay still fails with the node's reply forwarded.
+// as the node's answer, and the relay still fails with the node's reply forwarded. The not-found is
+// bitcoind's own -5 (CHAIN_TX_NOT_FOUND, the chain family's row), which says the node did not take
+// the transaction: on every copy no copy may have run, so the write states no outcome (MAG-5232).
 func TestBitcoindNotFound_AWriteIsNotAnsweredWithIt(t *testing.T) {
 	rand.InitRandomSeed()
 	const sendRawTransaction = `{"jsonrpc":"1.0","id":"rf","method":"sendrawtransaction","params":["0200000001aa"]}`
