@@ -47,8 +47,9 @@ func aptosError(errorCode string) ErrorMatcher {
 
 // underUnlistedServerStatus matches what its matcher matches, under a REST status no status row
 // names only: the statuses ChainClaimsServerErrorReply claims a reply under. A row here then decides
-// only the replies it claims. Under any other status (a 500, a 503, a 4xx) the reply gets the
-// verdict any chain's would, and the session release, which reads that status, agrees with it.
+// only the replies it claims. Under any other status (a 503, a 4xx) the reply gets the verdict any
+// chain's would, and the session release, which reads that status, agrees with it. A 500 is
+// claimed by the REST chain rows instead (ChainClaimsServerErrorReply), never by a row here.
 type underUnlistedServerStatus struct{ ErrorMatcher }
 
 func (m underUnlistedServerStatus) Matches(errorCode int, errorMessage string) bool {

@@ -713,9 +713,9 @@ type RelayResult struct {
 	IsNodeAtFault bool
 	// IsOwnVerdict — the sender filed this reply by rows that read its body: its interface's own
 	// rows (a GraphQL read, MAG-5121), a chain's write rows (a Sui write, MAG-4909), or a chain's
-	// row that claims a REST 500 or a 5xx no status row names (ChainClaimsServerErrorReply). The flags above
-	// are that verdict, so a status-only step must not decide the reply again by its status
-	// (sendRelayToDirectEndpoints).
+	// row that claims a REST 500 or a 5xx no status row names (ChainClaimsServerErrorReply). The
+	// flags above are that verdict, so a status-only step must not decide the reply again by its
+	// status (sendRelayToDirectEndpoints).
 	IsOwnVerdict bool
 	// IsChainClaimedServerError — a chain's own row claimed this REST reply under a 500 or a 5xx no
 	// status row names (ChainClaimsServerErrorReply). The session is then scored by the row's verdict,

@@ -3342,9 +3342,9 @@ func shouldFailSessionForResult(err error, relayResult *common.RelayResult) bool
 	// carve-outs and undo the rate-limit exemption that direct_rpc_relay.go just classified.
 	//
 	// A chain's own error claimed under a REST 500, or a 5xx no status row names
-	// (IsChainClaimedServerError), is scored by its row's verdict, through the node-error carve-outs below, as the same
-	// answer inside a 2xx would be. A verdict that puts the endpoint at fault is retryable and still
-	// scored there.
+	// (IsChainClaimedServerError), is scored by its row's verdict, through the node-error carve-outs
+	// below, as the same answer inside a 2xx would be. A verdict that puts the endpoint at fault is
+	// retryable and still scored there.
 	if (relayResult.StatusCode >= 500 && !relayResult.IsChainClaimedServerError) || relayResult.StatusCode == 429 {
 		return true
 	}
