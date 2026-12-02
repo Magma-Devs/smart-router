@@ -64,7 +64,8 @@ func own(specs map[string]spectypes.Spec, index string, strict *Finding) []Findi
 		}
 	}
 	findings = append(findings, Section(spec, served)...)
-	return append(findings, graph(specs, index)...)
+	findings = append(findings, graph(specs, index)...)
+	return append(findings, effective(specs, index, served)...)
 }
 
 // graph is what PRD §2.5's merge of spec index's section with its imports' refuses, the spec's own

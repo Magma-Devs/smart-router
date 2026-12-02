@@ -3,6 +3,8 @@ package common
 import (
 	"sort"
 	"strings"
+
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
 )
 
 // The router's lists the spec validator reads (PRD §4: "rules are read from the router's registry,
@@ -79,4 +81,21 @@ func RouteRefusalPhrases() []string {
 		}
 	}
 	return phrases
+}
+
+// BundledGRPCMethods are the gRPC methods whose definitions the router bundles, by full
+// service/method name: a gRPC shape may only name these (PRD §4.1), since only a reply the router can
+// decode with a bundled definition has fields a shape's pointers can read (MAG-5128). The router
+// bundles none yet, so no gRPC shape passes: MAG-5128 fills this from its bundled descriptors.
+func BundledGRPCMethods() map[string]bool {
+	return map[string]bool{}
+}
+
+// ChainFamilyOfCatalog is the family a chain gets from the specs in catalog, as RegisterChainFamilies
+// gives it (the family of its first import that has one, #734); ChainFamilyUnknown when none does.
+func ChainFamilyOfCatalog(catalog map[string]spectypes.Spec, index string) ChainFamily {
+	if family, ok := resolveChainFamily(index, catalog, map[string]bool{}); ok {
+		return family
+	}
+	return ChainFamilyUnknown
 }

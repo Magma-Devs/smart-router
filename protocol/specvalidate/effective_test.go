@@ -1,0 +1,201 @@
+package specvalidate
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/magma-Devs/smart-router/protocol/common"
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
+)
+
+const pinnedSource = "https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"
+
+func findingsWithRule(findings []Finding, rule string) []Finding {
+	var out []Finding
+	for _, finding := range findings {
+		if finding.Rule == rule {
+			out = append(out, finding)
+		}
+	}
+	return out
+}
+
+func rowsSection(rows ...string) string {
+	return `{"schema_version": 1, "rows": [` + strings.Join(rows, ", ") + `]}`
+}
+
+// PRD §4.4: a row's or shape's source is the node software's definition, on the router's allowlist
+// of origins, pinned to a tag or commit (MAG-5848).
+func TestSourceMustBeAPinnedDefinitionOnTheAllowlist(t *testing.T) {
+	for source, problem := range map[string]string{
+		pinnedSource: "",
+		"https://github.com/bitcoin/bitcoin/blob/v28.1/src/rpc/protocol.h#L41":                            "",
+		"https://github.com/XRPLF/rippled/blob/3.4.1/src/libxrpl/protocol/TER.cpp":                        "",
+		"https://github.com/cosmos/cosmos-sdk/tree/0123456789abcdef0123456789abcdef01234567/types/errors": "",
+		"https://github.com/Anza-XYZ/Agave/blob/v2.1.0/x.rs":                                              "", // GitHub names are case-insensitive
+		"https://github.com/anza-xyz/agave/blob/master/rpc-client-api/src/custom_error.rs":                "not a tag or commit",
+		"https://github.com/anza-xyz/agave/blob/main/x.rs":                                                "not a tag or commit",
+		"https://github.com/anza-xyz/agave":                                                               "cites a file or folder at a tag or commit",
+		"http://github.com/anza-xyz/agave/blob/v2.1.0/x.rs":                                               "an https URL",
+		"https://docs.alchemy.com/reference/error-reference":                                              "not on the router's allowlist",
+		"https://github.com/alchemyplatform/alchemy-sdk-js/blob/v3.0.0/src/errors.ts":                     "not on the router's allowlist",
+		"s": "an https URL",
+	} {
+		got := sourceProblem(source)
+		if problem == "" {
+			require.Empty(t, got, source)
+			continue
+		}
+		require.Contains(t, got, problem, source)
+	}
+
+	specs := catalog(t, chainSpec("BRANCH", "", rowsSection(
+		`{"id": "solana.branch", "interface": "jsonrpc", "code": 1, "error": "CHAIN_SOLANA_A", "class": "C2", "source": "https://github.com/anza-xyz/agave/blob/master/x.rs"}`)))
+	result := Chain(specs, "BRANCH")
+	require.Equal(t, ReasonRuleViolation, result.Reason)
+	require.Equal(t, []string{"4.4/source"}, rules(result.Findings))
+
+	shape := catalog(t, chainSpec("SHAPESOURCE", "", `{"schema_version": 1, "shapes": [
+		{"id": "x.s", "interface": "jsonrpc", "code": "/error/code", "source": "https://example.com/vendor-docs"}]}`))
+	require.Equal(t, []string{"4.4/source"}, rules(Chain(shape, "SHAPESOURCE").Findings), "a shape's source too")
+}
+
+// PRD §4.1: a gRPC shape names its methods, each one whose definition the router bundles; none is
+// bundled until MAG-5128, so every gRPC shape fails today.
+func TestAGRPCShapeNamesBundledMethodsOnly(t *testing.T) {
+	require.Empty(t, common.BundledGRPCMethods(), "update this test when MAG-5128 bundles definitions")
+	grpcParent := `{"index": "GRPCSERVED", "enabled": true,
+		"api_collections": [{"enabled": true, "collection_data": {"api_interface": "grpc"}}]}`
+	for name, shape := range map[string]string{
+		"a method the router doesn't bundle": `{"id": "x.s", "interface": "grpc", "methods": ["cosmos.tx.v1beta1.Service/BroadcastTx"], "code": "/tx_response/code", "source": "` + pinnedSource + `"}`,
+		"no method, so every one":            `{"id": "x.s", "interface": "grpc", "code": "/tx_response/code", "source": "` + pinnedSource + `"}`,
+	} {
+		specs := catalog(t, grpcParent, chainSpec("GRPCSHAPE", `"GRPCSERVED"`, `{"schema_version": 1, "shapes": [`+shape+`]}`))
+		result := Chain(specs, "GRPCSHAPE")
+		require.Equal(t, ReasonRuleViolation, result.Reason, name)
+		require.Equal(t, []string{"4.1/shape_grpc_method"}, rules(result.Findings), name)
+	}
+}
+
+// PRD §4.1: a migrated verdict is checked against the router's flags while the router carries it. A
+// verdict whose flags give another class than it declares can't be named by any row.
+func TestAMigratedVerdictIsCheckedAgainstTheRoutersFlags(t *testing.T) {
+	real := routerErrorByName
+	t.Cleanup(func() { routerErrorByName = real })
+	broken := &common.RouterError{Name: "CHAIN_SOLANA_BROKEN_DECLARATION", Category: common.CategoryExternal, Retryable: true,
+		SubCategory: common.SubCategoryDataScope, Class: spectypes.ErrorClassC2}
+	routerErrorByName = func(name string) (*common.RouterError, bool) {
+		if name == broken.Name {
+			return broken, true
+		}
+		return real(name)
+	}
+	specs := catalog(t, chainSpec("FLAGS", "", rowsSection(
+		`{"id": "solana.broken", "interface": "jsonrpc", "code": 1, "error": "CHAIN_SOLANA_BROKEN_DECLARATION", "class": "C2", "source": "`+pinnedSource+`"}`)))
+	result := Chain(specs, "FLAGS")
+	require.Equal(t, ReasonRuleViolation, result.Reason)
+	require.Equal(t, []string{"4.1/migrated_flags"}, rules(result.Findings))
+	require.Contains(t, result.Findings[0].Detail, `give "C3"`)
+
+	// Every verdict the router declares a class for passes against its own flags.
+	for _, routerError := range common.RegisteredRouterErrors() {
+		if routerError.Class == "" {
+			continue
+		}
+		class, ok := common.ClassOfFlags(routerError)
+		require.True(t, ok, routerError.Name)
+		require.Equal(t, routerError.Class, class, routerError.Name)
+	}
+}
+
+// PRD §4.4's write-safety replay: the router's evidence through a chain's effective rows as write
+// copies, its write rows on. Each kind refuses a verdict it doesn't allow, and allows the ones it does.
+func TestTheWriteSafetyReplayRefusesAVerdictTheEvidenceDoesntAllow(t *testing.T) {
+	row := func(id, matcher, errorName, class, write string) string {
+		fields := `"id": "` + id + `", "interface": "jsonrpc", ` + matcher + `, "error": "` + errorName + `", "write": "` + write + `", "source": "` + pinnedSource + `"`
+		if class != "" {
+			fields += `, "class": "` + class + `"`
+		}
+		return "{" + fields + "}"
+	}
+	for name, tc := range map[string]struct {
+		index, row, evidence string
+	}{
+		"a duplicate row that reads a 429's body as the write landing": {
+			"DUPBAD", row("evm.dup_bad", `"contains": "rate limit"`, "CHAIN_TX_ALREADY_KNOWN", "", "took_it"), "jsonrpc HTTP 429"},
+		"a refusal on a slot-already-used answer": {
+			"NONCEBAD", row("evm.nonce_bad", `"contains": "nonce too low"`, "CHAIN_SOLANA_NONCE_REFUSED", "C2", "refused_it"), "slot signature 0"},
+		"a refusal on an already-known answer": {
+			"ETH1", row("evm.known_bad", `"contains": "already known"`, "CHAIN_SOLANA_KNOWN_REFUSED", "C2", "refused_it"), "geth already known"},
+		"the write landing on a rate limit inside a 2xx": {
+			"QUOTABAD", row("evm.quota_bad", `"code": -32090`, "CHAIN_TX_ALREADY_KNOWN", "", "took_it"), "jsonrpc json-rpc -32090 too many requests"},
+	} {
+		specs := catalog(t, chainSpec(tc.index, "", rowsSection(tc.row)))
+		result := Chain(specs, tc.index)
+		require.Equal(t, ReasonRuleViolation, result.Reason, name)
+		replayed := findingsWithRule(result.Findings, "4.4/write_safety")
+		require.NotEmpty(t, replayed, "%s: %v", name, result.Findings)
+		evidence := false
+		for _, finding := range replayed {
+			evidence = evidence || strings.Contains(finding.Detail, tc.evidence)
+		}
+		require.True(t, evidence, "%s: %v", name, replayed)
+	}
+
+	// Allowed: a quota row refuses a rate limit inside a 2xx; a row without write may have run on a
+	// slot-already-used answer; a duplicate row on an already-known answer took it.
+	specs := catalog(t, chainSpec("ETH1", "", rowsSection(
+		row("evm.quota", `"contains": "rate limit"`, "NODE_SOLANA_QUOTA", "C4", "refused_it"),
+		`{"id": "evm.nonce", "interface": "jsonrpc", "contains": "nonce too low", "error": "CHAIN_NONCE_TOO_LOW", "source": "`+pinnedSource+`"}`,
+		row("evm.duplicate", `"contains": "already known"`, "CHAIN_TX_ALREADY_KNOWN", "", "took_it"),
+	)))
+	require.Empty(t, Chain(specs, "ETH1").Findings)
+}
+
+// The replay's finding is the spec whose row it is: its dependants fall back with it.
+func TestAReplayFindingIsTheDeclaringSpecs(t *testing.T) {
+	bad := `{"id": "evm.dup_bad", "interface": "jsonrpc", "contains": "rate limit", "error": "CHAIN_TX_ALREADY_KNOWN", "write": "took_it", "source": "` + pinnedSource + `"}`
+	specs := catalog(t, chainSpec("PARENTBAD", "", rowsSection(bad)), chainSpec("KIDOFBAD", `"PARENTBAD"`, ""))
+	require.Equal(t, ReasonRuleViolation, Chain(specs, "PARENTBAD").Reason)
+	kid := Chain(specs, "KIDOFBAD")
+	require.Equal(t, ReasonDependencyInvalid, kid.Reason)
+	require.Equal(t, "PARENTBAD", kid.Findings[0].Spec)
+}
+
+// PRD §4.4, §8.1: a parent's row that decides a write copy's verdict reaches only the writes its own
+// spec has, whose verdicts product approved. One reaching a write only a descendant has is refused
+// there, until the descendant restates the row or disables it.
+func TestAnInheritedWriteVerdictReachingADescendantsOwnWriteIsRefused(t *testing.T) {
+	writeSpec := func(index, imports, apis, errors string) string {
+		raw := `{"index": "` + index + `", "enabled": true, "imports": [` + imports + `],
+			"api_collections": [{"enabled": true, "collection_data": {"api_interface": "jsonrpc", "type": "POST"}, "apis": [` + apis + `]}]`
+		if errors != "" {
+			raw += `, "errors": ` + errors
+		}
+		return raw + `}`
+	}
+	api := func(name string) string {
+		return `{"name": "` + name + `", "enabled": true, "category": {"stateful": 1}}`
+	}
+	refusal := `{"id": "solana.refused", "interface": "jsonrpc", "scope": "write", "code": -32003, "error": "CHAIN_SOLANA_SIGNATURE_REFUSED", "class": "C2", "write": "refused_it", "source": "` + pinnedSource + `"}`
+	parent := writeSpec("WPARENT", "", api("sendTransaction"), rowsSection(refusal))
+
+	same := catalog(t, parent, writeSpec("WSAME", `"WPARENT"`, api("sendTransaction"), ""))
+	require.Empty(t, Chain(same, "WSAME").Findings, "the parent's own write: approved with its row")
+
+	specs := catalog(t, parent, writeSpec("WKID", `"WPARENT"`, api("sendBundle"), ""))
+	result := Chain(specs, "WKID")
+	require.Equal(t, ReasonRuleViolation, result.Reason)
+	require.Equal(t, []string{"4.4/inherited_write"}, rules(result.Findings))
+	require.Contains(t, result.Findings[0].Detail, "jsonrpc sendBundle")
+	require.Empty(t, Chain(specs, "WPARENT").Findings, "the parent is fine in its own place")
+
+	restated := catalog(t, parent, writeSpec("WKID", `"WPARENT"`, api("sendBundle"), rowsSection(refusal)))
+	require.Empty(t, Chain(restated, "WKID").Findings, "restated in the child's own file, its own approval")
+
+	scoped := strings.Replace(refusal, `"scope": "write",`, `"scope": "write", "methods": ["sendTransaction"],`, 1)
+	narrow := catalog(t, writeSpec("WPARENT", "", api("sendTransaction"), rowsSection(scoped)), writeSpec("WKID", `"WPARENT"`, api("sendBundle"), ""))
+	require.Empty(t, Chain(narrow, "WKID").Findings, "a row naming its own writes doesn't reach the child's")
+}
