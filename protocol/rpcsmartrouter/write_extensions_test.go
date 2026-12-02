@@ -164,3 +164,47 @@ func TestParseRelay_AWriteTakesNoExtensionTheRouterWouldAdd(t *testing.T) {
 		})
 	}
 }
+
+// An extension the caller names that no node offers is listed in Router-Extension-Unavailable for a
+// request that holds a write too, as it is for a read (MAG-3935). A write is parsed again with no
+// extension, and that parse finds none missing, so ParseRelay keeps the names the first parse found
+// unavailable.
+func TestParseRelay_AWriteListsAnExtensionNoNodeOffers(t *testing.T) {
+	ctx := context.Background()
+	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	chainParser, _, _, closeServer, _, err := chainlib.CreateChainLibMocks(ctx, "ETH1", spectypes.APIInterfaceJsonRPC, noop, nil, "../../", nil)
+	if closeServer != nil {
+		t.Cleanup(closeServer)
+	}
+	require.NoError(t, err)
+	// The policy offers no extension, so no node here offers archive.
+	chainParser.SetPolicy(PolicySt{apiInterface: spectypes.APIInterfaceJsonRPC}, "ETH1", spectypes.APIInterfaceJsonRPC)
+	srv := &RPCSmartRouterServer{
+		chainParser:    chainParser,
+		listenEndpoint: &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: spectypes.APIInterfaceJsonRPC},
+	}
+	directive := []pairingtypes.Metadata{{Name: common.EXTENSION_OVERRIDE_HEADER_NAME, Value: extensionslib.ArchiveExtension}}
+	const (
+		getBalance = `{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0x1111111111111111111111111111111111111111","latest"]}`
+		sendRawTx  = `{"jsonrpc":"2.0","id":2,"method":"eth_sendRawTransaction","params":["0x01"]}`
+	)
+	for _, c := range []struct {
+		name  string
+		body  string
+		write bool
+	}{
+		{"a read", getBalance, false},
+		{"a write", sendRawTx, true},
+		{"a batch that holds a write", "[" + getBalance + "," + sendRawTx + "]", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			protocolMessage, err := srv.ParseRelay(ctx, "", c.body, http.MethodPost, "test-dapp", "127.0.0.1", directive)
+			require.NoError(t, err)
+			require.Equal(t, c.write, chainlib.GetStateful(protocolMessage) == common.CONSISTENCY_SELECT_ALL_PROVIDERS, "setup: which requests are writes")
+			require.Empty(t, common.GetExtensionNames(protocolMessage.GetExtensions()), "no node offers archive")
+			relayResult := &common.RelayResult{ProviderInfo: common.ProviderInfo{ProviderAddress: "provider@provider1"}, Reply: &pairingtypes.RelayReply{}}
+			srv.appendHeadersToRelayResult(ctx, relayResult, 0, &MockRelayProcessorForHeaders{}, protocolMessage, protocolMessage.GetApi().GetName(), nil, true)
+			require.Equal(t, []string{extensionslib.ArchiveExtension}, headerValues(relayResult.Reply.Metadata, common.EXTENSION_UNAVAILABLE_HEADER_NAME))
+		})
+	}
+}
