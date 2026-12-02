@@ -33,7 +33,6 @@ func noAnswerRelay(status int, cf common.ClientFacingError) *recordingRelaySende
 // the provider's url and address and said "connection refused".
 func TestGraphQLListener_NoProviderAnswerIsTheRoutersGraphQLError(t *testing.T) {
 	refused := common.ClientFacingError{
-		Cause:           `http request failed: Post "https://sui.node.example.com/graphql/APIKEY123": dial tcp 192.0.2.7:443: connect: connection refused`,
 		RouterErrorCode: 1002,
 		RouterErrorName: "PROTOCOL_CONNECTION_REFUSED",
 	}

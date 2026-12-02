@@ -1617,44 +1617,15 @@ func (e *GRPCReplyLostError) Error() string {
 // Unwrap keeps the gRPC status reachable, so status.FromError still sees it.
 func (e *GRPCReplyLostError) Unwrap() error { return e.Err }
 
-// ipv6InBrackets and ipv4Address are an IP address the way Go's net package writes one in an
-// error: IPv4, or IPv6 in brackets, with its zone when it has one. An IPv6 address written without
-// brackets, as in a certificate's names, is not matched: without them it cannot be told from other
-// text with colons.
-const (
-	ipv6InBrackets = `\[[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*(?:%[0-9A-Za-z._~%-]*)?\]`
-	ipv4Address    = `\d{1,3}(?:\.\d{1,3}){3}`
-)
-
-// socketAddressInText is an IP address in a socket error, with its port when it has one.
-var socketAddressInText = regexp.MustCompile(ipv6InBrackets + `(?::\d+)?|\b` + ipv4Address + `(?::\d+)?\b`)
+// socketAddressInText is an IP address in a socket error, with its port when it has one: IPv4,
+// or IPv6 in brackets, with its zone when it has one, the way Go's net package writes a
+// connection's two ends. An IPv6 address written without brackets, as in a certificate's names, is
+// not matched: without them it cannot be told from other text with colons.
+var socketAddressInText = regexp.MustCompile(`\[[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*(?:%[0-9A-Za-z._~%-]*)?\](?::\d+)?|\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b`)
 
 // RedactSocketAddresses replaces each IP address in text, and its port, with "[address]".
 func RedactSocketAddresses(text string) string {
 	return socketAddressInText.ReplaceAllString(text, "[address]")
-}
-
-// localSocketAddressInText is the router's own end of a connection where Go's net package writes
-// both ends ("read tcp <router>-><node>: ..."): the address in front of "->", after the operation
-// and the network. Group 1 is the operation and the network, which are kept.
-var localSocketAddressInText = regexp.MustCompile(`\b((?:read|write|dial|close) (?:tcp|udp)[46]? )(?:` + ipv6InBrackets + `|` + ipv4Address + `)(?::\d+)?->`)
-
-// dnsServerInText is the DNS server Go's resolver names in a lookup failure ("lookup <host> on
-// <server>: ..."). In a pod that is the cluster's own DNS. Group 1 is "lookup <host>", which is kept.
-var dnsServerInText = regexp.MustCompile(`(\blookup \S+) on (?:` + ipv6InBrackets + `|` + ipv4Address + `)(?::\d+)?`)
-
-// WithoutRouterAddresses removes the router's own addresses from text and keeps the node's:
-//   - the router's end of a connection: "read tcp 10.42.1.188:58708->203.0.113.7:443" becomes
-//     "read tcp 203.0.113.7:443";
-//   - the DNS server of a failed lookup: "lookup node.example.com on 10.43.0.10:53: no such host"
-//     becomes "lookup node.example.com: no such host".
-//
-// The node's host and address tell a caller which vendor failed; the router's own addresses only
-// tell them how the router is deployed (MAG-5200). A dial, which names only the node's end, is not
-// changed.
-func WithoutRouterAddresses(text string) string {
-	text = localSocketAddressInText.ReplaceAllString(text, "${1}")
-	return dnsServerInText.ReplaceAllString(text, "${1}")
 }
 
 // RedactNodeAddress replaces the address of the node at nodeURL in text with "[address]": the url's

@@ -89,69 +89,50 @@ func TestFailedRelayReply_MaskedModeDoesNotTouchTheNodesAnswer(t *testing.T) {
 }
 
 // No upstream answered: the router's 502 and one sentence, in each listener's own error shape,
-// without router_detail and with a url redacted.
+// without router_detail. The sentence names the kind of failure and nothing else: no url, no key,
+// no address of the node or of the router (MAG-5200).
 func TestFailedRelayReply_NoAnswer(t *testing.T) {
-	refused := common.ClientFacingError{
-		Cause:           `http request failed: Post "https://node.example.com/v2/SECRETKEY": dial tcp 10.0.0.1:443: connect: connection refused`,
-		RouterErrorCode: 1002,
-		RouterErrorName: "PROTOCOL_CONNECTION_REFUSED",
+	for _, tc := range []struct {
+		name      string
+		routerErr *common.RouterError
+		want      string
+	}{
+		{"refused", common.RouterErrorConnectionRefused, "no answer from upstream: connection refused"},
+		{"reset", common.RouterErrorConnectionReset, "no answer from upstream: connection reset"},
+		{"dns", common.RouterErrorDNSFailure, "no answer from upstream: DNS lookup failed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cf := common.ClientFacingError{RouterErrorCode: tc.routerErr.Code, RouterErrorName: tc.routerErr.Name}
+
+			reply, ok := buildFailedRelayReply(noUpstreamAnswer(502, cf), "5907", []byte(`{"jsonrpc":"2.0","id":"q"}`), noAnswerJsonRpc)
+			require.True(t, ok)
+			require.Equal(t, 502, reply.status)
+			require.False(t, reply.fromUpstream)
+			envelope := decodeEnvelope(t, reply.body)
+			require.JSONEq(t, `"q"`, string(envelope.ID))
+			require.Equal(t, tc.want, envelope.Error.Message)
+			require.Equal(t, map[string]any{
+				"guid":              "5907",
+				"router_error_code": float64(tc.routerErr.Code),
+				"router_error_name": tc.routerErr.Name,
+			}, envelope.Error.Data, "no router_detail, no upstream fields")
+
+			reply, ok = buildFailedRelayReply(noUpstreamAnswer(502, cf), "5907", nil, noAnswerJsonError)
+			require.True(t, ok)
+			require.Equal(t, 502, reply.status)
+			var restError struct {
+				Error string `json:"error"`
+			}
+			require.NoError(t, json.Unmarshal(reply.body, &restError))
+			require.Equal(t, tc.want, restError.Error)
+		})
 	}
-
-	reply, ok := buildFailedRelayReply(noUpstreamAnswer(502, refused), "5907", []byte(`{"jsonrpc":"2.0","id":"q"}`), noAnswerJsonRpc)
-	require.True(t, ok)
-	require.Equal(t, 502, reply.status)
-	require.False(t, reply.fromUpstream)
-	envelope := decodeEnvelope(t, reply.body)
-	require.JSONEq(t, `"q"`, string(envelope.ID))
-	require.True(t, strings.HasPrefix(envelope.Error.Message, "no answer from upstream: "), envelope.Error.Message)
-	require.Contains(t, envelope.Error.Message, "https://node.example.com/[redacted]")
-	require.Contains(t, envelope.Error.Message, "connection refused")
-	require.NotContains(t, envelope.Error.Message, "SECRETKEY")
-	require.Equal(t, map[string]any{
-		"guid":              "5907",
-		"router_error_code": float64(1002),
-		"router_error_name": "PROTOCOL_CONNECTION_REFUSED",
-	}, envelope.Error.Data, "no router_detail, no upstream fields")
-
-	reply, ok = buildFailedRelayReply(noUpstreamAnswer(502, refused), "5907", nil, noAnswerJsonError)
-	require.True(t, ok)
-	require.Equal(t, 502, reply.status)
-	var restError struct {
-		Error string `json:"error"`
-	}
-	require.NoError(t, json.Unmarshal(reply.body, &restError))
-	require.True(t, strings.HasPrefix(restError.Error, "no answer from upstream: "), restError.Error)
-	require.NotContains(t, restError.Error, "SECRETKEY")
-}
-
-// MAG-5200: a reset names both ends of the connection. The reply keeps the node's host and
-// address and the kind of failure, so a caller can tell which vendor failed, and drops the
-// router's own address, on every shape that carries the sentence.
-func TestFailedRelayReply_NoAnswerHidesTheRoutersOwnAddress(t *testing.T) {
-	reset := common.ClientFacingError{
-		Cause:           `http request failed: Post "https://node.example.com/v2/SECRETKEY": read tcp 10.42.1.188:58708->203.0.113.7:443: read: connection reset by peer`,
-		RouterErrorCode: 1005,
-		RouterErrorName: "PROTOCOL_CONNECTION_RESET",
-	}
-	want := `no answer from upstream: http request failed: Post "https://node.example.com/[redacted]": read tcp 203.0.113.7:443: read: connection reset by peer`
-
-	reply, ok := buildFailedRelayReply(noUpstreamAnswer(502, reset), "5907", []byte(`{"jsonrpc":"2.0","id":1}`), noAnswerJsonRpc)
-	require.True(t, ok)
-	require.Equal(t, want, decodeEnvelope(t, reply.body).Error.Message)
-
-	reply, ok = buildFailedRelayReply(noUpstreamAnswer(502, reset), "5907", nil, noAnswerJsonError)
-	require.True(t, ok)
-	var restError struct {
-		Error string `json:"error"`
-	}
-	require.NoError(t, json.Unmarshal(reply.body, &restError))
-	require.Equal(t, want, restError.Error)
 }
 
 // A batch that no provider answered gets a batch reply: the router's no-answer error once for each
 // request that has an id, under that id. One object with id null matched none of the requests.
 func TestFailedRelayReply_NoAnswerToABatchIsABatchReply(t *testing.T) {
-	refused := common.ClientFacingError{Cause: "connection refused", RouterErrorCode: 1002, RouterErrorName: "PROTOCOL_CONNECTION_REFUSED"}
+	refused := common.ClientFacingError{RouterErrorCode: 1002, RouterErrorName: "PROTOCOL_CONNECTION_REFUSED"}
 	reply, ok := buildFailedRelayReply(noUpstreamAnswer(502, refused), "5907",
 		[]byte(`[{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber"},{"jsonrpc":"2.0","method":"eth_chainId"},{"jsonrpc":"2.0","id":"b","method":"eth_gasPrice"}]`), noAnswerJsonRpc)
 	require.True(t, ok)
@@ -212,7 +193,6 @@ func setMasked(t *testing.T) {
 // cause at all, not even a redacted one: the cause names a provider's url and address.
 func TestFailedRelayReply_GraphQLNoAnswerIsTheRoutersGraphQLError(t *testing.T) {
 	refused := common.ClientFacingError{
-		Cause:           `http request failed: Post "https://node.example.com/v2/SECRETKEY": dial tcp 10.0.0.1:443: connect: connection refused`,
 		RouterErrorCode: 1002,
 		RouterErrorName: "PROTOCOL_CONNECTION_REFUSED",
 	}

@@ -12,7 +12,6 @@ type ClientFacingError struct {
 	UpstreamStatusText  string // the status line, e.g. "503 Service Unavailable"
 	UpstreamBody        []byte // the upstream's body, with its secrets withheld (utils.RedactSecrets)
 	UpstreamContentType string // the upstream's Content-Type, empty when it sent none
-	Cause               string // leaf cause text for a transport failure (no upstream answer)
 	// TimedOut marks a no-answer that is a timeout: the reply is 504 and names Timeout.
 	TimedOut bool
 	// Timeout is the request's processing timeout, filled by the router once the relay has ended.
@@ -22,10 +21,11 @@ type ClientFacingError struct {
 	RouterErrorName string
 }
 
-// NoAnswerMessage is the router's one sentence when no upstream answered. It keeps the kind of
-// failure and the node's host and address, which tell the caller which vendor failed, and drops
-// the router's own addresses: its end of the connection and its DNS server (MAG-5200). The full
-// text stays in the router's log.
+// NoAnswerMessage is the router's one sentence when no upstream answered. It names the kind of
+// failure and nothing from the transport error itself: that text carries the node's url and
+// address and the router's own, and none of them belong in the reply (MAG-5200). Which providers
+// were tried is in Router-Provider-Address, and the full error is in the router's log under
+// Router-Guid.
 func (cf *ClientFacingError) NoAnswerMessage() string {
 	if cf.TimedOut {
 		if cf.Timeout > 0 {
@@ -33,7 +33,22 @@ func (cf *ClientFacingError) NoAnswerMessage() string {
 		}
 		return "no answer from upstream within the request's timeout"
 	}
-	return "no answer from upstream: " + WithoutRouterAddresses(cf.Cause)
+	if kind, ok := noAnswerKinds[cf.RouterErrorCode]; ok {
+		return "no answer from upstream: " + kind
+	}
+	return "no answer from upstream"
+}
+
+// noAnswerKinds names, for each registry code that means no upstream answered, the kind of failure
+// the reply states. The timeouts (1001, 1007) have their own sentence.
+var noAnswerKinds = map[uint32]string{
+	1002: "connection refused",
+	1003: "DNS lookup failed",
+	1004: "TLS handshake failed",
+	1005: "connection reset",
+	1006: "connection closed",
+	1009: "network unreachable",
+	1012: "provider unavailable",
 }
 
 // GetClientFacing is nil-safe, like the other RelayResult getters.

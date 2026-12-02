@@ -733,7 +733,7 @@ type RelayResult struct {
 	// above are today's verdict from the same reading; the spec rows (MAG-5606) match these.
 	ErrorRecords []ErrorRecord
 	// ClientFacing is what the listener shows the caller when the relay ends in a protocol error:
-	// the upstream's own answer when it gave one, else the leaf cause (MAG-4218).
+	// the upstream's own answer when it gave one, else the kind of failure (MAG-4218, MAG-5200).
 	ClientFacing *ClientFacingError
 	// CacheLookup is what each cache tier did on the attempt that produced this result,
 	// surfaced to the caller as Router-Cache-Tier / Router-Cache-Outcome when the request
