@@ -2191,6 +2191,18 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 		})
 	}()
 
+	// A batch that holds a write and a request that needs an add-on no write in it needs is refused
+	// before anything is sent (MAG-5953): the write's reply says it was not sent, and each request's
+	// tells the client to send the write in its own request.
+	if rpcss.refusesWriteBatchForAddOn(protocolMessage) {
+		cause = errBatchHoldsAWriteAndAnAddOnRequest
+		notSent := writeVerdict{outcome: writeOutcomeNotSent}
+		reply, txHash := rpcss.writeOutcomeReply(requestGUID(ctx), protocolMessage, nil, notSent, cause, 0)
+		rpcss.appendHeadersToRelayResult(ctx, reply, 0, noAttempt{}, protocolMessage, protocolMessage.GetApi().GetName(), analytics, false)
+		stampWriteOutcome(reply, writeOutcomeNotSent, txHash)
+		return reply, writeOutcomeReplyError(notSent, cause)
+	}
+
 	// Idle mode: this is a client relay. Stamp it, and if it ends an idle period hold it (capped)
 	// until the first endpoint poll has landed so it is routed on fresh tips. The wait counts
 	// toward the end-to-end latency below on purpose — the client experienced it. A request
@@ -2203,7 +2215,10 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 	// Memoised so the results snapshot and its two locks are taken once.
 	// nil when the write's outcome is known, otherwise the error naming why it is not. REST's and
 	// GraphQL's: a JSON-RPC or Tendermint RPC write states its verdict itself (verdictOfWrite), and a
-	// reply that verdict leaves to the node goes back as it came, never as the unclear reply.
+	// reply that verdict leaves to the node goes back as it came, never as the unclear reply. Defense
+	// in depth: no reply the verdict forwards is one unclearWriteOutcomeFor finds unclear, since a
+	// status that may have reached the node is read by its status, so the guard changes no reply
+	// today; it keeps a future rule from putting REST's reply on such a write.
 	var unknownWriteOnce sync.Once
 	var unknownWriteAnswer *unclearWriteError
 	unknownWrite := func() *unclearWriteError {
@@ -7863,8 +7878,9 @@ func (rpcss *RPCSmartRouterServer) appendHeadersToRelayResult(ctx context.Contex
 	// finds the ones no node declares; the degrade path records the ones a node declares but none
 	// could take this request (MAG-4729). The two never share a name: parsing never applies the
 	// first, so no attempt can have dropped them.
-	// A write served without the extensions it named, which it does not take, says so the same way
-	// (extensionsNotTaken); the operator's WARN and counter are only for an extension no node offers.
+	// A request that holds a write, served without every extension it would have taken, named by the
+	// caller or added by the router, says so the same way (extensionsNotTaken); the operator's WARN
+	// and counter are only for an extension no node offers.
 	offeredByNone := slices.Concat(protocolMessage.GetUnavailableExtensions(), relayProcessor.GetDegradedExtensions())
 	if unavailable := slices.Concat(offeredByNone, rpcss.extensionsNotTaken(protocolMessage)); len(unavailable) > 0 {
 		metadataReply = append(metadataReply, pairingtypes.Metadata{

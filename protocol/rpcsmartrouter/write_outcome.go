@@ -16,6 +16,7 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
+	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/relaycore"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
@@ -64,8 +65,10 @@ import (
 // reply under a status the registry reads as may have reached the node, whatever its body, a
 // gateway's own JSON-RPC error ("Internal error", "upstream request timeout"), a throttle in the body
 // (read as a 429 is), what the registry cannot read, EIP-1474's generic -32001 and -32002, CometBFT's
-// "timed out waiting for tx to be included in a block", the transaction already known or processed,
-// and any verdict the registry has not flagged, a verdict added later included.
+// "timed out waiting for tx to be included in a block", the transaction already known (the
+// already-known verdicts; Solana's "already been processed" is its failed simulation, flagged and
+// forwarded, until MAG-5242 gives it a verdict of its own), and any verdict the registry has not
+// flagged, a verdict added later included.
 
 // The Router-Write-Outcome values (Part I R-L point 4: accepted > unknown > rejected > not_sent).
 const (
@@ -338,6 +341,8 @@ func unknownWriteMessage(txHash string) string {
 // error the relay ended with. One plain sentence, naming no provider and no transport.
 func notSentWriteReply(cause error, dispatched int) (chainlib.RouterReplyCode, string) {
 	switch {
+	case errors.Is(cause, errBatchHoldsAWriteAndAnAddOnRequest):
+		return chainlib.RouterReplyRequestRefused, "This batch holds a write and a request that needs an add-on: send the transaction in its own request - this transaction was not sent."
 	case errors.Is(cause, routersession.SelectedProviderUnavailableError):
 		return chainlib.RouterReplyProviderUnavailable, "The selected provider cannot be asked - this transaction was not sent."
 	case dispatched == 0 && errors.Is(cause, routersession.PairingListEmptyError):
@@ -346,6 +351,53 @@ func notSentWriteReply(cause error, dispatched int) (chainlib.RouterReplyCode, s
 		return chainlib.RouterReplyNoProviderAnswer, "No provider answered - this transaction was not sent."
 	}
 }
+
+// errBatchHoldsAWriteAndAnAddOnRequest is why a batch that holds a write and a request that needs an
+// add-on no write in it needs is refused before anything is sent (refusesWriteBatchForAddOn).
+var errBatchHoldsAWriteAndAnAddOnRequest = errors.New("a batch that holds a write and a request that needs an add-on no write in it needs is refused")
+
+// refusesWriteBatchForAddOn reports whether protocolMessage is a JSON-RPC or Tendermint RPC batch that
+// holds a write and takes an add-on, one a request in it needs, that no write in it needs. Such a
+// batch is refused before anything is sent (MAG-5953): the write gets the router's not-sent reply,
+// and each request in it a refusal that tells the client to send the write in its own request.
+func (rpcss *RPCSmartRouterServer) refusesWriteBatchForAddOn(protocolMessage chainlib.ProtocolMessage) bool {
+	if !protocolMessage.IsBatch() || !statesWriteOutcome(protocolMessage) || rpcss.chainParser == nil {
+		return false
+	}
+	addon := chainlib.GetAddon(protocolMessage)
+	relayData := protocolMessage.RelayPrivateData()
+	if addon == "" || relayData == nil {
+		return false
+	}
+	members, ok := chainlib.BatchMembers(relayData.Data)
+	if !ok {
+		return false
+	}
+	for _, member := range members {
+		request, err := rpcss.chainParser.ParseMsg(relayData.ApiUrl, member, relayData.ConnectionType, nil, extensionslib.ExtensionInfo{ExtensionOverride: []string{}})
+		if err == nil && chainlib.GetStateful(request) == common.CONSISTENCY_SELECT_ALL_PROVIDERS && chainlib.GetAddon(request) == addon {
+			return false
+		}
+	}
+	return true
+}
+
+// noAttempt is the header builder's view of a request refused before any attempt: nothing was
+// selected, sent or answered.
+type noAttempt struct{}
+
+func (noAttempt) GetCrossValidationParams() *common.CrossValidationParams { return nil }
+func (noAttempt) GetSelection() relaycore.Selection                       { return relaycore.Stateful }
+func (noAttempt) GetResultsData() ([]common.RelayResult, []common.RelayResult, []relaycore.RelayError) {
+	return nil, nil, nil
+}
+func (noAttempt) GetStatefulRelayTargets() []string            { return nil }
+func (noAttempt) GetCrossValidationQueriedProviders() []string { return nil }
+func (noAttempt) GetUsedProviders() *routersession.UsedProviders {
+	return routersession.NewUsedProviders(nil)
+}
+func (noAttempt) NodeErrors() []common.RelayResult { return nil }
+func (noAttempt) GetDegradedExtensions() []string  { return nil }
 
 // readInBatchReply is the router's code and sentence for a read in a batch that holds a write, when
 // no provider served the batch: the not-sent write's router error, or NO_PROVIDER_ANSWER when the
@@ -356,6 +408,8 @@ func readInBatchReply(verdict writeVerdict, cause error, dispatched int) (chainl
 		code, _ = notSentWriteReply(cause, dispatched)
 	}
 	switch code {
+	case chainlib.RouterReplyRequestRefused:
+		return code, "This batch holds a write and a request that needs an add-on: send the write in its own request."
 	case chainlib.RouterReplyProviderUnavailable:
 		return code, "The selected provider cannot be asked."
 	case chainlib.RouterReplyNoProviders:
