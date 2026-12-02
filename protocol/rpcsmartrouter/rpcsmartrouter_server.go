@@ -3156,6 +3156,29 @@ func (state *consistencyFallbackState) recordRejected(sessions routersession.Con
 	}
 }
 
+// pending reports whether activate would still reopen providers: the one-shot fallback has not
+// run, and the consistency check has passed over at least one provider.
+func (state *consistencyFallbackState) pending() bool {
+	if state == nil {
+		return false
+	}
+	state.mu.RLock()
+	defer state.mu.RUnlock()
+	return !state.attempted && len(state.rejectedProviders) > 0
+}
+
+// noProvidersForAddon is the error for a selection that found no provider for the request's
+// add-on. Its line is written only when the consistency fallback cannot follow it: while the
+// fallback is pending, sendRelayTaskWithConsistencyFallback catches this error, reopens the
+// providers the consistency check passed over and selects again, and that selection decides.
+// A request the state machine retries writes the line once per task that ends here.
+func noProvidersForAddon(selection relaycore.Selection, fallback *consistencyFallbackState, err error, attributes ...utils.Attribute) error {
+	if selection != relaycore.CrossValidation && fallback.pending() {
+		return utils.FormatErrorSilent("No Providers For Addon", err, attributes...)
+	}
+	return utils.FormatError("No Providers For Addon", err, attributes...)
+}
+
 func (state *consistencyFallbackState) allows(providerAddress string) bool {
 	if state == nil {
 		return false
@@ -6713,7 +6736,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToEndpoint(
 	if err != nil {
 		if errors.Is(err, routersession.PairingListEmptyError) {
 			if addon != "" {
-				return outOfProviders(utils.FormatError("No Providers For Addon", err, utils.LogAttr("addon", addon), utils.LogAttr("extensions", extensions), utils.LogAttr("userIp", userData.ConsumerIp), utils.LogAttr("GUID", ctx)))
+				return outOfProviders(noProvidersForAddon(selection, consistencyFallback, err, utils.LogAttr("addon", addon), utils.LogAttr("extensions", extensions), utils.LogAttr("userIp", userData.ConsumerIp), utils.LogAttr("GUID", ctx)))
 			} else if len(extensions) > 0 && relayProcessor.GetAllowSessionDegradation() { // if we have no providers for that extension, use a regular provider, otherwise return the extension results
 				sessions, err = rpcss.sessionManager.GetSessions(ctx, numOfEndpoints, chainlib.GetComputeUnits(protocolMessage), usedProviders, reqBlock, addon, []*spectypes.Extension{}, chainlib.GetStateful(protocolMessage), virtualEpoch, stickiness, selectedProvider, sessionOpts)
 				if err != nil {
