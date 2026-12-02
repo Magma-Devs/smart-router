@@ -7106,8 +7106,11 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 	// 503 {"tx_status":"TRY_AGAIN_LATER"}, the client must get that reply, not a router-made 500.
 	// Nothing else changes for it: the registry's 500/503 rows are retryable and at fault, so a
 	// read is still retried, and the endpoint is still marked unhealthy and scored, through the
-	// IsNodeAtFault arm and the availability gate. result.IsNodeError is true only for a REST
-	// reply here (the JSON-RPC sender returns every 5xx as an error before this point).
+	// IsNodeAtFault arm and the availability gate. Under a 5xx, result.IsNodeError is true here only
+	// for a REST reply, or for a client's Tendermint GET that CometBFT answered with its JSON-RPC
+	// error under a 500, which the JSON-RPC sender keeps as the node's reply
+	// (uriServerErrorIsNodeReply, MAG-5267). The JSON-RPC sender returns every other 5xx as an error
+	// before this point.
 	//
 	// A reply the sender filed by its interface's own rows (a GraphQL read, MAG-5121) is excluded
 	// too, under every 5xx: its verdict was read from the body, where the rows decide before the

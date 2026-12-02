@@ -557,25 +557,39 @@ func TestXRPLSubscription_AURLWithoutRoomSpendsNoRetry(t *testing.T) {
 // as a url held off does (the rule relay selection and subscription selection share). Its pool
 // refuses the subscription; a url switched off after node errors is not given it.
 func TestXRPLSubscription_AFullURLInRotationComesBeforeOneOutOfRotation(t *testing.T) {
-	withFreshRelayHoldoff(t)
-	inRotation := newStreamingRippled(t, "ok")
-	switchedOff := newStreamingRippled(t, "ok")
-	config := DefaultWebsocketConfig()
-	config.UpstreamPoolMaxConnections = 1
-	manager := streamingManager(t, config, inRotation.URL(), switchedOff.URL())
-	manager.SetURLLendRank(func(url string) int {
-		if url == switchedOff.URL() {
-			return inRotationRank + 2
-		}
-		return inRotationRank
-	})
+	for _, tc := range []struct {
+		name string
+		// retryLimit overrides the flag; nil reads it.
+		retryLimit func() int
+	}{
+		{"the flag's value", nil},
+		// Passing the full url spends no retry, and still does not hand the subscription to a url
+		// out of rotation.
+		{"a retry limit of 0", func() int { return 0 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withFreshRelayHoldoff(t)
+			inRotation := newStreamingRippled(t, "ok")
+			switchedOff := newStreamingRippled(t, "ok")
+			config := DefaultWebsocketConfig()
+			config.UpstreamPoolMaxConnections = 1
+			manager := streamingManager(t, config, inRotation.URL(), switchedOff.URL())
+			manager.relayRetryLimit = tc.retryLimit
+			manager.SetURLLendRank(func(url string) int {
+				if url == switchedOff.URL() {
+					return inRotationRank + 2
+				}
+				return inRotationRank
+			})
 
-	_, pushes, err := subscribeXRPLFrom(t, manager, "10.0.0.1", "ws-a", `1`, accountParams("rA"))
-	require.NoError(t, err)
-	drainPushes(pushes)
-	_, _, err = subscribeXRPLFrom(t, manager, "10.0.0.2", "ws-b", `1`, accountParams("rB"))
-	require.ErrorIs(t, err, ErrNoFreeUpstreamConnection)
-	require.Zero(t, switchedOff.socketCount(), "the switched-off url was not given the subscription")
+			_, pushes, err := subscribeXRPLFrom(t, manager, "10.0.0.1", "ws-a", `1`, accountParams("rA"))
+			require.NoError(t, err)
+			drainPushes(pushes)
+			_, _, err = subscribeXRPLFrom(t, manager, "10.0.0.2", "ws-b", `1`, accountParams("rB"))
+			require.ErrorIs(t, err, ErrNoFreeUpstreamConnection)
+			require.Zero(t, switchedOff.socketCount(), "the switched-off url was not given the subscription")
+		})
+	}
 }
 
 // A full primary tier spills to the backup tier's urls in rotation first: a backup url out of rotation
