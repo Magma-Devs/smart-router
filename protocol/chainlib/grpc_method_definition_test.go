@@ -285,13 +285,13 @@ func TestRefusalRan_ACheckThatCouldNotRunBesideAKeptRefusalIsNoStrike(t *testing
 	require.False(t, both.RefusalRan(), "a check that could not run is no strike either")
 }
 
-// A check that cannot run is inconclusive (MAG-5134): it refuses nothing and is no strike, and the
-// url waits out of rotation, asked only as a route's last url and never cached, until a pass runs
-// the check. That holds for an add-on check as for a basic one: with the base check passing, an
-// archive check (an extension check, PartialFail by default) that cannot run holds the url, where a
-// failed one refuses only the archive service. The chain verifies the provider again once it gains
-// the definition.
-func TestAdmit_AnAddOnCheckThatCannotRunHoldsTheURL(t *testing.T) {
+// A check that cannot run costs what its failure would cost, no more (MAG-5134). With the base check
+// passing, an archive check (an extension check, PartialFail by default) that cannot run costs only
+// the url's archive service, as a failed one does: the url is not held, and base traffic stays in
+// rotation. Admission holds whole urls, not a service, so the service is refused until its check
+// runs; it is no strike, and the chain verifies the provider again once it gains the definition.
+// A basic check, or an add-on check the spec made mandatory, that cannot run still holds the url.
+func TestAdmit_AnAddOnCheckThatCannotRunCostsOnlyItsAddOn(t *testing.T) {
 	archiveURL := common.NodeUrl{Url: "https://node.example", Addons: []string{"archive"}}
 	chainID := checkOutcome{verification: baseCollectionOnly("chain-id")}
 	noDefinition := fmt.Errorf("verify: %w", routersession.ErrNoMethodDescriptor)
@@ -326,13 +326,14 @@ func TestAdmit_AnAddOnCheckThatCannotRunHoldsTheURL(t *testing.T) {
 	require.Error(t, rateLimited.Throttled(), "and decided nothing: the service keeps what the last pass knew")
 
 	cannotRun := admitWith(noDefinition)
-	require.True(t, cannotRun.URLHeld(0), "an archive check that cannot run holds the url")
-	require.False(t, cannotRun.URLRefused(0), "it refuses nothing")
-	require.Empty(t, cannotRun.Refused(), "not even the archive service: it decided nothing")
-	require.True(t, servesArchive(cannotRun), "the held url keeps every service it is admitted for")
+	require.False(t, servesArchive(cannotRun), "an archive check that cannot run costs the archive service")
+	require.False(t, cannotRun.URLHeld(0), "and only that: the url is not held")
+	require.False(t, cannotRun.URLRefused(0), "base traffic stays in rotation")
 	require.False(t, cannotRun.RefusalRan(), "it is no strike")
+	require.Equal(t, []RefusedService{{Service: "archive", Check: CheckNotRun}}, cannotRun.Refused(),
+		"refused as a check that did not run, which no failed-check counter counts (R&D rule 7)")
 	require.True(t, cannotRun.AwaitsDefinition(), "the chain verifies it again once it gains the definition")
-	require.NotEmpty(t, cannotRun.Retries(), "and retries it meanwhile")
+	require.NotEmpty(t, cannotRun.Retries())
 
 	mandatory := archiveOnBaseCollection()
 	mandatory.Severity = spectypes.ParseValue_Fail

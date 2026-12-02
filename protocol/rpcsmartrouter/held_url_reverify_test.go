@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -32,6 +33,22 @@ import (
 // no definition of the method cannot run it.
 func heightCheckSpecFile(t *testing.T) string {
 	t.Helper()
+	return blockCheckSpecFile(t, "GRPCHELD", map[string]any{"expected_value": "7"}, nil)
+}
+
+// archiveCheckSpecFile is heightCheckSpecFile's chain under the index GRPCADDON, with an archive
+// extension and the height check on archive only: a non-mandatory add-on check, the spec setting no
+// severity, as every bundled spec does.
+func archiveCheckSpecFile(t *testing.T) string {
+	t.Helper()
+	return blockCheckSpecFile(t, "GRPCADDON", map[string]any{"extension": "archive", "expected_value": "7"},
+		[]any{map[string]any{"name": "archive", "cu_multiplier": 1, "rule": map[string]any{"block": 100}}})
+}
+
+// blockCheckSpecFile writes GRPCTEST's spec under index, with one check that calls the chain's block
+// method and reads the height its node answers against value, and the collection's extensions.
+func blockCheckSpecFile(t *testing.T, index string, value map[string]any, extensions []any) string {
+	t.Helper()
 	raw, err := os.ReadFile("../../specs/grpctest.json")
 	require.NoError(t, err)
 	var file struct {
@@ -41,7 +58,7 @@ func heightCheckSpecFile(t *testing.T) string {
 	}
 	require.NoError(t, json.Unmarshal(raw, &file))
 	spec := file.Proposal.Specs[0]
-	spec["index"] = "GRPCHELD"
+	spec["index"] = index
 	collection, ok := spec["api_collections"].([]any)[0].(map[string]any)
 	require.True(t, ok)
 	collection["verifications"] = []any{map[string]any{
@@ -50,11 +67,14 @@ func heightCheckSpecFile(t *testing.T) string {
 			"function_template": "", "function_tag": "VERIFICATION", "api_name": heldCheckMethod,
 			"result_parsing": map[string]any{"parser_arg": []any{"0", "height"}, "parser_func": "PARSE_CANONICAL"},
 		},
-		"values": []any{map[string]any{"expected_value": "7"}},
+		"values": []any{value},
 	}}
+	if extensions != nil {
+		collection["extensions"] = extensions
+	}
 	out, err := json.Marshal(file)
 	require.NoError(t, err)
-	path := filepath.Join(t.TempDir(), "grpcheld.json")
+	path := filepath.Join(t.TempDir(), strings.ToLower(index)+".json")
 	require.NoError(t, os.WriteFile(path, out, 0o600))
 	return path
 }
@@ -175,6 +195,65 @@ func TestBoot_AHeldURLIsVerifiedAgainOnceASiblingGivesTheDefinition(t *testing.T
 		"the silent node's connection reads the reflecting node's definition")
 	require.Nil(t, connectionAt(t, server, protoset.Url).GetCachedMethodDescriptor(heldCheckMethod),
 		"the protoset url's connection does not")
+}
+
+// An add-on check that cannot run for want of a method definition costs that add-on alone (MAG-5134):
+// the url keeps its base traffic in rotation, and its archive service is refused until a pass runs
+// the check. That pass comes as soon as a url that resolves definitions the same way gives the chain
+// one, not a retry delay later, and the url serves archive again. A url that reads a protoset lacking
+// the method never reads what a reflecting node gave: its archive stays refused, its base traffic
+// stays in rotation.
+func TestBoot_AnAddOnRefusedForWantOfADefinitionComesBackOnceASiblingGivesIt(t *testing.T) {
+	settle, settleMax := heldVerifySettle, heldVerifySettleMax
+	heldVerifySettle, heldVerifySettleMax = 50*time.Millisecond, 500*time.Millisecond
+	t.Cleanup(func() { heldVerifySettle, heldVerifySettleMax = settle, settleMax })
+	require.Equal(t, defaultVerificationRetryDelay, VerificationRetryDelay, "setup: the check's own retry is half a minute away")
+
+	archiveNode := func(reflects bool, config common.GrpcConfig) common.NodeUrl {
+		url := startBlockNode(t, reflects, config)
+		url.Addons = []string{"archive"}
+		return url
+	}
+	reflecting := archiveNode(true, common.GrpcConfig{})
+	silent := archiveNode(false, common.GrpcConfig{})
+	protoset := archiveNode(false, common.GrpcConfig{DescriptorSource: common.GrpcDescriptorSourceFile, DescriptorSetPath: protosetWithout(t)})
+	router, server := bootEndpointRouter(t, "GRPCADDON", "grpc", archiveCheckSpecFile(t), []*routersession.RPCStaticProviderEndpoint{
+		{Name: "reflecting", ChainID: "GRPCADDON", ApiInterface: "grpc", NodeUrls: []common.NodeUrl{reflecting}},
+		{Name: "silent", ChainID: "GRPCADDON", ApiInterface: "grpc", NodeUrls: []common.NodeUrl{silent}},
+		{Name: "protoset", ChainID: "GRPCADDON", ApiInterface: "grpc", NodeUrls: []common.NodeUrl{protoset}},
+	}, nil, nil)
+
+	router.mu.Lock()
+	inputs := router.reverifyInputs[(&routersession.RPCEndpoint{ChainID: "GRPCADDON", ApiInterface: "grpc"}).Key()]
+	router.mu.Unlock()
+	require.NotNil(t, inputs)
+	servesArchive := func(name string) bool {
+		for _, provider := range inputs.configuredStatic {
+			if provider.Name == name {
+				services, keep := inputs.admissionFor(provider).AdmittedServices(provider.NodeUrls[0])
+				return keep && slices.Contains(services, "archive")
+			}
+		}
+		t.Fatalf("no provider %s", name)
+		return false
+	}
+	inRotation := func(url string) {
+		held, found := heldEndpoint(server, url)
+		require.True(t, found, "%s keeps its endpoint", url)
+		require.False(t, held, "%s keeps its base traffic in rotation", url)
+	}
+
+	require.True(t, servesArchive("reflecting"), "the reflecting node's archive check ran and passed")
+	inRotation(reflecting.Url)
+	inRotation(silent.Url)
+	inRotation(protoset.Url)
+
+	require.Eventually(t, func() bool { return servesArchive("silent") }, 10*time.Second, 50*time.Millisecond,
+		"the silent node's archive check runs again with the reflecting node's definition, and passes, not 30 s later")
+	inRotation(silent.Url)
+
+	require.False(t, servesArchive("protoset"), "a url reading a protoset never reads what a reflecting node gave")
+	inRotation(protoset.Url)
 }
 
 // connectionAt is the gRPC connection of the endpoint server holds at url.
