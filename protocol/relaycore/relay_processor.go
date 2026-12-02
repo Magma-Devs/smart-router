@@ -680,8 +680,9 @@ func (rp *RelayProcessor) GetResultsSummary() ResultsSummary {
 
 // notFoundAnswers counts the node errors that answer a single stateless read with a not-found the
 // not-found rule treats as the answer (rulebook R-F): bitcoind's -5 transaction and block not-found
-// (common.IsNotFoundAnswer, MAG-4448) and a null Sui transaction looked up by its digest
-// (common.RelayResult.IsNotFoundAnswer, MAG-4909 R23). bitcoind
+// (common.IsNotFoundAnswer, MAG-4448), a null Sui transaction looked up by its digest (MAG-4909 R23)
+// and a JSON-RPC null for a block named by its number (MAG-5933), the last two flagged by
+// their sender (common.RelayResult.IsNotFoundAnswer). bitcoind
 // answers a JSON-RPC 1.0 request's not-found with HTTP 500, and the direct dispatcher files that
 // reply as the node's too (rpcsmartrouter's notFoundAnswerInStatusError), so it is counted with the
 // same reply inside a 200.
@@ -698,10 +699,11 @@ func (rp *RelayProcessor) notFoundAnswers() int {
 	_, nodeErrors, _ := rp.GetResultsDetail()
 	count := 0
 	for _, nodeError := range nodeErrors {
-		// A null Sui transaction looked up by its digest (MAG-4909 R23) is filed as a node error so
-		// that another provider is asked, and its sender marks it a not-found answer.
-		suiNull := nodeError.Response != nil && nodeError.Response.RelayResult.IsNotFoundAnswer
-		if suiNull || common.IsNotFoundAnswer(family, nodeError.JSONRPCErrorCode, nodeError.RouterError) {
+		// A null Sui transaction looked up by its digest (MAG-4909 R23) and a JSON-RPC null for a block
+		// named by its number (MAG-5933) are filed as node errors so that another provider is
+		// asked, and their sender marks them not-found answers.
+		flagged := nodeError.Response != nil && nodeError.Response.RelayResult.IsNotFoundAnswer
+		if flagged || common.IsNotFoundAnswer(family, nodeError.JSONRPCErrorCode, nodeError.RouterError) {
 			count++
 		}
 	}
