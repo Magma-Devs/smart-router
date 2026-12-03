@@ -230,7 +230,7 @@ func (rp *ResultsManagerInst) setErrorResponse(response *RelayResponse, protocol
 	if neverSent {
 		// Nothing reached the provider: no fault of its own, and one line per request for a url held
 		// for want of a definition, so debug, under the sender's verdict (MAG-5134).
-		common.LogCodedNodeAnswer("relay not sent to provider", response.Err, classified, rp.chainID, rp.origin(protocolMessage), 0, "", attributes...)
+		common.LogCodedNodeAnswerLine("relay not sent to provider", response.Err, classified, rp.chainID, 0, "", attributes...)
 	} else {
 		common.LogCodedErrorLine("could not send relay to provider", response.Err, classified, rp.chainID, 0, "", attributes...)
 	}

@@ -7195,10 +7195,11 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 		case requestNeverSent(err):
 			// The request never reached the node (a missing method definition, a failed type lookup,
 			// JSON the method's message does not read): no fault of the endpoint, and one per client
-			// request and per tracker poll of a url held for it, so debug (MAG-5134). The metric still
-			// counts it.
-			common.LogCodedNodeAnswer("direct RPC relay not sent", err, classified,
-				rpcss.listenEndpoint.ChainID, common.ErrorOriginOf(ctx, rpcss.listenEndpoint.ApiInterface), 0, err.Error(),
+			// request and per tracker poll of a url held for it, so debug (MAG-5134). The attempt
+			// counts once in smartrouter_errors_total, under the sender's verdict (countAttemptError).
+			countAttemptError(ctx, common.ErrorOriginOf(ctx, rpcss.listenEndpoint.ApiInterface))
+			common.LogCodedNodeAnswerLine("direct RPC relay not sent", err, classified,
+				rpcss.listenEndpoint.ChainID, 0, err.Error(),
 				utils.LogAttr("endpoint", singleConsumerSession.Parent.PublicAddress),
 			)
 		default:
