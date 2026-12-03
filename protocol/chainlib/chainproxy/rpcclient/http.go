@@ -204,12 +204,15 @@ func (hc *httpConn) doRequest(ctx context.Context, msg interface{}, isJsonRPC bo
 
 	err = ValidateStatusCodes(resp.StatusCode, strict)
 	if err != nil {
+		// No body reaches sendHTTP/sendBatchHTTP on an error; release it here.
+		defer resp.Body.Close()
 		// Attach the upstream's Retry-After while the response is still in scope. Passes
 		// through untouched for anything that is not a rate-limit.
 		return nil, common.WithRetryAfter(err, resp.Header, time.Now())
 	}
 
 	if isJsonRPC && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
+		defer resp.Body.Close()
 		var buf bytes.Buffer
 		var body []byte
 		if _, err := buf.ReadFrom(resp.Body); err == nil {
