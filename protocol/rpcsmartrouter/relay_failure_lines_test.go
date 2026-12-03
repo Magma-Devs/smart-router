@@ -1,0 +1,172 @@
+package rpcsmartrouter
+
+import (
+	"context"
+	"encoding/json"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"net/http"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/magma-Devs/smart-router/protocol/chainlib"
+	"github.com/magma-Devs/smart-router/protocol/common"
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
+	"github.com/magma-Devs/smart-router/utils"
+	"github.com/magma-Devs/smart-router/utils/rand"
+	"github.com/stretchr/testify/require"
+)
+
+// failureLines are the messages a failed attempt or a failed relay can be written under.
+var failureLines = []string{
+	"could not send relay to provider",
+	"direct RPC relay error",
+	"direct RPC relay failed in goroutine",
+	"failed relay, insufficient results",
+}
+
+// TestRelayFailure_EachFailureIsLoggedOnce_MAG5998: a relay whose every attempt fails writes, at info
+// or above, one ERROR line per failed attempt ("could not send relay to provider", classified), the
+// sender's INFO line for it ("direct RPC relay failed in goroutine", the only line of an attempt that
+// fails after the relay processor stopped reading), and one line for the relay ("failed relay,
+// insufficient results", classified). wantMetric is the error metric's count per failed attempt.
+func TestRelayFailure_EachFailureIsLoggedOnce_MAG5998(t *testing.T) {
+	rand.InitRandomSeed()
+	var metricMu sync.Mutex
+	metricTotal := 0
+	common.SetErrorMetricsCallback(func(_ uint32, _, _ string, _ bool, _, _ string, _ common.ErrorSource) {
+		metricMu.Lock()
+		defer metricMu.Unlock()
+		metricTotal++
+	})
+	t.Cleanup(func() { common.SetErrorMetricsCallback(nil) })
+	read := captureRelayEnds(t)
+
+	cases := []struct {
+		name         string
+		chainID      string
+		apiInterface string
+		parser       chainlib.ChainParser
+		handler      http.HandlerFunc
+		url, method  string
+		request      string
+		// wantMetric is the error metric's count per failed attempt, plus one for the relay.
+		wantMetric int
+	}{
+		{
+			"REST read, every upstream answers 503", "COSMOSHUB", spectypes.APIInterfaceRest, relayEndSpecParser(t, "COSMOSHUB", spectypes.APIInterfaceRest),
+			relayEndReply(http.StatusServiceUnavailable, "", 0), "/cosmos/bank/v1beta1/balances/cosmos1demoacme", http.MethodGet, "", 1,
+		},
+		{
+			"JSON-RPC read, every upstream answers 507", "ETH1", spectypes.APIInterfaceJsonRPC, ethJsonRPCParser(t),
+			relayEndReply(507, "", 0), "", http.MethodPost, relayEndRead, 2,
+		},
+		{
+			"JSON-RPC read, every upstream drops the connection", "ETH1", spectypes.APIInterfaceJsonRPC, ethJsonRPCParser(t),
+			http.HandlerFunc(dropConnection), "", http.MethodPost, relayEndRead, 2,
+		},
+	}
+	for tcIndex, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := newRelayEndServer(t, tc.chainID, tc.apiInterface, tc.parser,
+				relayEndNode{"node-a", tc.handler}, relayEndNode{"node-b", tc.handler})
+			guid := relayEndCaseGUID("mag5998 " + tc.name)
+
+			utils.ClearDebugLogBuffer()
+			metricMu.Lock()
+			metricTotal = 0
+			metricMu.Unlock()
+			ctx, cancel := context.WithTimeout(utils.WithUniqueIdentifier(context.Background(), guid), relayEndShortWait)
+			defer cancel()
+			_, err := server.SendRelay(ctx, tc.url, tc.request, tc.method, relayEndNoCustomerID, "", nil, nil)
+			require.Error(t, err, "tc #%d", tcIndex)
+
+			var event map[string]any
+			require.NoError(t, json.Unmarshal([]byte(onlyRelayEnd(t, read(), guid)), &event))
+			attempts, isList := event["attempts"].([]any)
+			require.True(t, isList, "attempts, tc #%d", tcIndex)
+			require.NotEmpty(t, attempts, "tc #%d", tcIndex)
+
+			// Lines at info or above, by message. The sender's coded line carried no GUID, so every
+			// line of the read counts it: the buffer was cleared before the relay.
+			mine := `"GUID":"` + strconv.FormatUint(guid, 10) + `"`
+			counts := map[string]int{}
+			for _, record := range utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 200000) {
+				var fields map[string]any
+				if json.Unmarshal(record, &fields) != nil {
+					continue
+				}
+				message, _ := fields["message"].(string)
+				level, _ := fields["level"].(string)
+				if level == "debug" || level == "trace" {
+					continue
+				}
+				for _, failure := range failureLines {
+					if message == failure && (message == "direct RPC relay error" || strings.Contains(string(record), mine)) {
+						counts[message]++
+					}
+				}
+			}
+			require.Equal(t, map[string]int{
+				"could not send relay to provider":     len(attempts),
+				"direct RPC relay failed in goroutine": len(attempts),
+				"failed relay, insufficient results":   1,
+			}, counts, "one ERROR line per failed attempt and one for the relay, tc #%d", tcIndex)
+
+			metricMu.Lock()
+			defer metricMu.Unlock()
+			require.Equal(t, tc.wantMetric*len(attempts)+1, metricTotal, "the error metric, tc #%d", tcIndex)
+		})
+	}
+}
+
+// unreadInfoLines are narrative lines no reader uses, written at debug. Each is named by its file and
+// message; the test fails when one is written at another level or its message moves.
+var unreadInfoLines = []struct{ file, message string }{
+	{"protocol/routersession/consumer_session_manager.go", "🔎 CALCULATING VALID ADDRESSES"},
+	{"protocol/routersession/consumer_session_manager.go", "CALCULATION RESULT"},
+	{"protocol/routersession/consumer_session_manager.go", "Provider selected via header"},
+	{"protocol/routersession/consumer_session_manager.go", "stateful relay broadcasting to the backup tier as well"},
+	{"protocol/chainlib/protocol_message.go", "CrossValidation parameters parsed"},
+	{"protocol/rpcsmartrouter/spec_reverifier.go", "Provider validated successfully"},
+	{"protocol/rpcsmartrouter/rpcsmartrouter_server.go", "[+] init relay succeeded"},
+	{"protocol/chainlib/chain_fetcher.go", "starting validation for url"},
+	{"protocol/chainlib/chain_fetcher.go", "[+] verified successfully"},
+	{"protocol/chainlib/rest.go", "Sending request to node from provider"},
+	{"protocol/chainlib/graphql.go", "Sending request to node from provider"},
+}
+
+func TestUnreadInfoLines_AreDebug_MAG5998(t *testing.T) {
+	for i, line := range unreadInfoLines {
+		path := filepath.Join("..", "..", line.file)
+		file, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
+		require.NoError(t, err, "tc #%d", i)
+		var functions []string
+		ast.Inspect(file, func(node ast.Node) bool {
+			call, isCall := node.(*ast.CallExpr)
+			if !isCall || len(call.Args) == 0 {
+				return true
+			}
+			literal, isLiteral := call.Args[0].(*ast.BasicLit)
+			if !isLiteral || literal.Kind != token.STRING {
+				return true
+			}
+			if text, err := strconv.Unquote(literal.Value); err != nil || text != line.message {
+				return true
+			}
+			if selector, isSelector := call.Fun.(*ast.SelectorExpr); isSelector {
+				functions = append(functions, selector.Sel.Name)
+			}
+			return true
+		})
+		require.NotEmpty(t, functions, "%q is written in %s, tc #%d", line.message, line.file, i)
+		for _, function := range functions {
+			require.Equal(t, "FormatDebug", function, "%q in %s, tc #%d", line.message, line.file, i)
+		}
+	}
+}
