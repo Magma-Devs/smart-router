@@ -24,10 +24,12 @@ import (
 
 // MAG-3798: a caller's X-Request-Id, X-Task-Id and X-Tx-Id must be on the context the
 // relay runs under on every interface, and on a log line a router at --log-level info
-// writes. The ...ReachTheRelay tests cover the context, and each carries a control request
-// without the headers, so a test cannot pass by comparing two blanks. The info line is the
-// relay's relay_end, which reads the ids off that context and is written at every level
-// (rpcsmartrouter's TestRelayEnd_CallerIDs* and TestPerRequestNarrative_*).
+// writes. The context: TestListeners_TracingIdsOutliveTheRequestsConnection for every HTTP
+// entry point, and the ...ReachTheRelay tests for Tendermint RPC and gRPC, each with a control
+// request without the headers, so a test cannot pass by comparing two blanks. The info line is
+// the relay's relay_end, which reads the ids off that context and is written at every level:
+// rpcsmartrouter's TestRelayEnd_CallerIDs* and TestPerRequestNarrative_* pin it through the
+// JSON-RPC and gRPC listeners.
 
 // tracingIds is what a relay sender sees of the caller's tracing headers.
 type tracingIds struct {

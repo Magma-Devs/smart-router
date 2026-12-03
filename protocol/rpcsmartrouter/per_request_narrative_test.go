@@ -22,6 +22,8 @@ import (
 	"github.com/magma-Devs/smart-router/utils"
 	"github.com/magma-Devs/smart-router/utils/rand"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
 // perRequestNarrative is the narrative a relay writes on its way, by message, with the fields each
@@ -252,4 +254,31 @@ func TestPerRequestNarrative_Levels_MAG6012(t *testing.T) {
 		})
 	}
 	require.Equal(t, []string{"FormatDebug"}, writers, "logReceivedWithSeedAfterDapp writes its line at debug")
+}
+
+// TestPerRequestNarrative_GRPCCallerIDsAtInfo_MAG6012: a gRPC call writes no request line at
+// --log-level info; its relay_end carries the caller's x-request-id, x-task-id and x-tx-id.
+func TestPerRequestNarrative_GRPCCallerIDsAtInfo_MAG6012(t *testing.T) {
+	read := captureRelayEnds(t)
+	client := startRelayEndGRPCRouter(t, `{"name": "`+relayEndGRPCMethod+`", "enabled": true, "compute_units": 10, "category": {"deterministic": false, "stateful": 0}}`, startStalledReflectionNode(t))
+	utils.SetGlobalLoggingLevel("info")
+	t.Cleanup(func() { utils.SetGlobalLoggingLevel("debug") })
+	utils.ClearDebugLogBuffer()
+
+	callCtx, callCancel := context.WithTimeout(metadata.AppendToOutgoingContext(context.Background(),
+		"x-request-id", "req-mag6012-grpc",
+		"x-task-id", "task-mag6012-grpc",
+		"x-tx-id", "tx-mag6012-grpc",
+	), 10*time.Second)
+	defer callCancel()
+	require.NoError(t, client.Invoke(callCtx, "/"+relayEndGRPCMethod, wrapperspb.Int64(5), &wrapperspb.Int64Value{}))
+
+	events := read()
+	require.Len(t, events, 1, "one relay_end per gRPC call")
+	for field, want := range map[string]string{"request_id": "req-mag6012-grpc", "task_id": "task-mag6012-grpc", "tx_id": "tx-mag6012-grpc"} {
+		require.Equal(t, want, relayEndField(t, events[0], field), field)
+	}
+	for _, record := range utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 200000) {
+		require.NotContains(t, string(record), `"message":"in <<< GRPC Relay "`, "the request line is written at --log-level info")
+	}
 }
