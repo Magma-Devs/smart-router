@@ -10,7 +10,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
@@ -955,13 +954,5 @@ func relayEndCustomer(dappID string) string {
 // replaced with U+FFFD, and cut to relayEndIDLimit bytes at a rune boundary. Unlike the metrics'
 // customer label it has no admission budget: a log field adds no series.
 func relayEndID(id string) string {
-	id = strings.ToValidUTF8(id, string(utf8.RuneError))
-	if len(id) <= relayEndIDLimit {
-		return id
-	}
-	cut := relayEndIDLimit
-	for !utf8.RuneStart(id[cut]) {
-		cut--
-	}
-	return id[:cut]
+	return utils.EventCallerText(id, relayEndIDLimit)
 }
