@@ -10,7 +10,8 @@
       "labels": [
         "requested_block",
         "chain_id",
-        "result"
+        "result",
+        "spec"
       ],
       "unit": "",
       "unitless": "count",
@@ -137,7 +138,8 @@
         "spec",
         "apiInterface",
         "endpoint_id",
-        "function"
+        "function",
+        "method"
       ],
       "unit": "milliseconds",
       "unitless": "",
@@ -242,7 +244,8 @@
         "spec",
         "apiInterface",
         "endpoint_id",
-        "function"
+        "function",
+        "method"
       ],
       "unit": "",
       "unitless": "count",
@@ -274,7 +277,8 @@
         "spec",
         "apiInterface",
         "endpoint_id",
-        "function"
+        "function",
+        "method"
       ],
       "unit": "",
       "unitless": "count",
@@ -290,7 +294,8 @@
         "spec",
         "apiInterface",
         "endpoint_id",
-        "function"
+        "function",
+        "method"
       ],
       "unit": "",
       "unitless": "count",
@@ -306,7 +311,8 @@
         "spec",
         "apiInterface",
         "endpoint_id",
-        "function"
+        "function",
+        "method"
       ],
       "unit": "",
       "unitless": "count",
@@ -735,7 +741,8 @@
         "spec",
         "apiInterface",
         "method",
-        "provider_address"
+        "provider_address",
+        "endpoint_id"
       ],
       "unit": "",
       "unitless": "count",
@@ -751,7 +758,8 @@
         "spec",
         "apiInterface",
         "method",
-        "provider_address"
+        "provider_address",
+        "endpoint_id"
       ],
       "unit": "",
       "unitless": "count",
@@ -883,7 +891,8 @@
       "labels": [
         "spec",
         "apiInterface",
-        "provider_address"
+        "provider_address",
+        "endpoint_id"
       ],
       "unit": "",
       "unitless": "flag",
@@ -1014,7 +1023,8 @@
       "labels": [
         "spec",
         "apiInterface",
-        "function"
+        "function",
+        "method"
       ],
       "unit": "milliseconds",
       "unitless": "",
@@ -1046,7 +1056,8 @@
         "retryable",
         "chain_id",
         "apiInterface",
-        "source"
+        "source",
+        "spec"
       ],
       "unit": "",
       "unitless": "count",
@@ -1166,7 +1177,8 @@
         "spec",
         "apiInterface",
         "provider_address",
-        "method"
+        "method",
+        "endpoint_id"
       ],
       "unit": "",
       "unitless": "count",
@@ -1182,7 +1194,8 @@
         "spec",
         "apiInterface",
         "provider_address",
-        "method"
+        "method",
+        "endpoint_id"
       ],
       "unit": "",
       "unitless": "count",
@@ -1240,7 +1253,8 @@
         "scope",
         "service",
         "check",
-        "severity"
+        "severity",
+        "endpoint_id"
       ],
       "unit": "",
       "unitless": "count",
@@ -1260,7 +1274,8 @@
         "scope",
         "service",
         "check",
-        "severity"
+        "severity",
+        "endpoint_id"
       ],
       "unit": "unix_seconds",
       "unitless": "",
@@ -1303,7 +1318,8 @@
         "spec",
         "apiInterface",
         "provider_address",
-        "method"
+        "method",
+        "endpoint_id"
       ],
       "unit": "",
       "unitless": "count",
@@ -1319,7 +1335,8 @@
         "spec",
         "apiInterface",
         "provider_address",
-        "method"
+        "method",
+        "endpoint_id"
       ],
       "unit": "",
       "unitless": "count",
@@ -1335,7 +1352,8 @@
         "spec",
         "apiInterface",
         "provider_address",
-        "method"
+        "method",
+        "endpoint_id"
       ],
       "unit": "",
       "unitless": "count",
@@ -1351,7 +1369,8 @@
         "spec",
         "apiInterface",
         "provider_address",
-        "method"
+        "method",
+        "endpoint_id"
       ],
       "unit": "",
       "unitless": "count",
@@ -1367,7 +1386,8 @@
         "spec",
         "apiInterface",
         "provider_address",
-        "method"
+        "method",
+        "endpoint_id"
       ],
       "unit": "",
       "unitless": "count",
@@ -1383,7 +1403,8 @@
         "spec",
         "apiInterface",
         "provider_address",
-        "method"
+        "method",
+        "endpoint_id"
       ],
       "unit": "",
       "unitless": "count",
@@ -1399,7 +1420,8 @@
         "spec",
         "apiInterface",
         "provider_address",
-        "method"
+        "method",
+        "endpoint_id"
       ],
       "unit": "",
       "unitless": "count",
@@ -1415,7 +1437,8 @@
         "spec",
         "apiInterface",
         "provider_address",
-        "method"
+        "method",
+        "endpoint_id"
       ],
       "unit": "",
       "unitless": "count",
@@ -1645,7 +1668,8 @@
       "help": "Chains whose errors section the boot check dropped, or whose file failed in a source (reason=source_file_failed: the chain keeps the bundled section, nothing is dropped; PRD §5.6 counts it here), once per chain and reason per process, whatever the number of interfaces it serves (PRD §5.6, MAG-5847). Reasons as smartrouter_spec_policy_fallback: schema_unknown, rule_violation, dependency_invalid, interface_not_bundled, source_file_failed. Every reason is written at 0 for every chain at boot. The check runs once, before the first scrape, so read the value or smartrouter_spec_policy_fallback rather than increase().",
       "labels": [
         "chain_id",
-        "reason"
+        "reason",
+        "spec"
       ],
       "unit": "",
       "unitless": "count",
@@ -1759,7 +1783,8 @@
       "labels": [
         "spec",
         "apiInterface",
-        "function"
+        "function",
+        "method"
       ],
       "unit": "",
       "unitless": "count",
@@ -1774,7 +1799,8 @@
       "labels": [
         "spec",
         "apiInterface",
-        "function"
+        "function",
+        "method"
       ],
       "unit": "",
       "unitless": "count",
