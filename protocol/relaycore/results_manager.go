@@ -42,6 +42,13 @@ func rowMethodOf(pm chainlib.ProtocolMessage) string {
 	return common.ErrorRowMethod(apiInterfaceOf(pm), verb, pm.GetApi().Name)
 }
 
+// countsUpstreamBody reports whether the side by side reads the body of a status error on
+// apiInterface: the JSON-RPC sender's 5xx, whose node error its spec rows act on. A REST or GraphQL
+// 5xx the relay path took as a transport failure is not the node's answer, and is not compared.
+func countsUpstreamBody(apiInterface string) bool {
+	return apiInterface == spectypes.APIInterfaceJsonRPC || apiInterface == spectypes.APIInterfaceTendermintRPC
+}
+
 // firstRecord is the record the prefix reads (common.ClassifyPrefix): the first of the reply's
 // records, which share its status (a batch's elements, a GraphQL reply's errors), or a bare record of
 // the status when the reader built none.
@@ -187,6 +194,17 @@ func (rp *ResultsManagerInst) setErrorResponse(response *RelayResponse, protocol
 	var httpErr *routersession.HTTPStatusError
 	if errors.As(response.Err, &httpErr) && len(httpErr.Body) > 0 && protocolMessage != nil {
 		response.RelayResult.ErrorRecords = chainlib.RecordsFromUpstreamBody(common.ChainErrorPolicyOf(rp.chainID).Section(), apiInterfaceOf(protocolMessage), rowMethodOf(protocolMessage), httpErr.StatusCode, httpErr.Body)
+		// The JSON-RPC sender's spec rows act on the node error a 5xx carries (its retry verdict,
+		// classifyDirectRPCErrorWithSpecRows), so the side by side counts it, as it counts the same
+		// error under a 2xx: bitcoind answers a JSON-RPC 1.0 request's errors under a 500, and the 7-
+		// and 30-day windows must see the replies the switch will decide (MAG-5606, MAG-5609).
+		if countsUpstreamBody(apiInterfaceOf(protocolMessage)) {
+			common.ObserveSpecRows(rp.chainID, response.RelayResult.ErrorRecords, common.ReplyContext{
+				Method:  rowMethodOf(protocolMessage),
+				IsWrite: isWrite(protocolMessage),
+				Body:    httpErr.Body,
+			})
+		}
 	}
 	if isWrite(protocolMessage) {
 		if body := upstreamAnswerBody(response); len(body) > 0 {
