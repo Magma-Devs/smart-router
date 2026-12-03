@@ -525,6 +525,10 @@ func (d *DirectRPCRelaySender) SendDirectRelay(
 	// the registry wrapper, which relaycore names the same way (common.NodeAddressAsIn).
 	err = d.namedError(err)
 	if result != nil && result.Reply != nil {
+		result.UpstreamRequestID = common.UpstreamRequestID(result.Reply.Metadata)
+		if result.UpstreamRequestID == "" {
+			result.UpstreamRequestID = common.UpstreamRequestID(result.Reply.Trailers)
+		}
 		// An upstream's headers reach the client only through this filter (MAG-3104). It
 		// runs here, once, for every transport and every arm of the senders, a gRPC error
 		// body returned as a result included; the senders hand it the raw set. A gRPC
@@ -566,7 +570,7 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 	ctx context.Context,
 	chainMessage chainlib.ChainMessage,
 	attemptBudget time.Duration,
-) (*common.RelayResult, error) {
+) (_ *common.RelayResult, relayErr error) {
 	// Use NodeUrl.LowerContextTimeoutWithDuration for per-endpoint timeout overrides
 	// This allows operators to configure extended timeouts for heavy RPCs (debug_traceTransaction, etc.)
 	nodeUrl := d.directConnection.GetNodeUrl()
@@ -638,6 +642,9 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 	response, err := httpDoer.DoHTTPRequest(requestCtx, httpParams)
 	latency := time.Since(startTime)
 	tracing.RecordHTTPResponse(span, response)
+	if response != nil {
+		defer retainUpstreamRequestIDOnError(&relayErr, response.Headers)
+	}
 
 	if err != nil {
 		tracing.RecordError(span, d.namedError(err))
@@ -934,7 +941,7 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	ctx context.Context,
 	chainMessage chainlib.ChainMessage,
 	attemptBudget time.Duration,
-) (*common.RelayResult, error) {
+) (_ *common.RelayResult, relayErr error) {
 	// Use NodeUrl.LowerContextTimeoutWithDuration for per-endpoint timeout overrides
 	nodeUrl := d.directConnection.GetNodeUrl()
 	requestCtx, cancel := nodeUrl.LowerContextTimeoutWithDuration(ctx, attemptBudget)
@@ -999,6 +1006,9 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	})
 	latency := time.Since(startTime)
 	tracing.RecordHTTPResponse(span, response)
+	if response != nil {
+		defer retainUpstreamRequestIDOnError(&relayErr, response.Headers)
+	}
 
 	// Handle transport errors
 	if err != nil {
@@ -1116,7 +1126,7 @@ func (d *DirectRPCRelaySender) sendGraphQLRelay(
 	ctx context.Context,
 	chainMessage chainlib.ChainMessage,
 	attemptBudget time.Duration,
-) (*common.RelayResult, error) {
+) (_ *common.RelayResult, relayErr error) {
 	nodeUrl := d.directConnection.GetNodeUrl()
 	requestCtx, cancel := nodeUrl.LowerContextTimeoutWithDuration(ctx, attemptBudget)
 	defer cancel()
@@ -1149,6 +1159,9 @@ func (d *DirectRPCRelaySender) sendGraphQLRelay(
 	response, err := httpDoer.DoHTTPRequest(requestCtx, httpParams)
 	latency := time.Since(startTime)
 	tracing.RecordHTTPResponse(span, response)
+	if response != nil {
+		defer retainUpstreamRequestIDOnError(&relayErr, response.Headers)
+	}
 
 	if err != nil {
 		tracing.RecordError(span, d.namedError(err))
@@ -1246,7 +1259,7 @@ func (d *DirectRPCRelaySender) sendGRPCRelay(
 	ctx context.Context,
 	chainMessage chainlib.ChainMessage,
 	attemptBudget time.Duration,
-) (*common.RelayResult, error) {
+) (_ *common.RelayResult, relayErr error) {
 	// Apply per-endpoint timeout override
 	nodeUrl := d.directConnection.GetNodeUrl()
 	requestCtx, cancel := nodeUrl.LowerContextTimeoutWithDuration(ctx, attemptBudget)
@@ -1302,6 +1315,9 @@ func (d *DirectRPCRelaySender) sendGRPCRelay(
 	response, err := d.directConnection.SendRequest(requestCtx, requestData, headers)
 	latency := time.Since(startTime)
 	tracing.RecordGRPCResponse(span, response)
+	if response != nil {
+		defer retainUpstreamRequestIDOnError(&relayErr, response.Metadata, response.Trailers)
+	}
 
 	if err != nil {
 		tracing.RecordError(span, d.namedError(err))

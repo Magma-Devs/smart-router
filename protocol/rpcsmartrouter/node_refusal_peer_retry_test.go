@@ -317,6 +317,11 @@ func newRefusalTestServer(t *testing.T, chainParser chainlib.ChainParser, logs *
 // the refuser's and the peer's endpoints, whose health a test can read.
 func newRefusalTestServerForChain(t *testing.T, chainID string, chainParser chainlib.ChainParser, logs *metrics.RPCConsumerLogs, refuser, peer refusalReply, addons ...string) (*[2]int64, *RPCSmartRouterServer, [2]*routersession.Endpoint) {
 	t.Helper()
+	return newRefusalTestServerWithHeaders(t, chainID, chainParser, logs, refuser, peer, [2]http.Header{})
+}
+
+func newRefusalTestServerWithHeaders(t *testing.T, chainID string, chainParser chainlib.ChainParser, logs *metrics.RPCConsumerLogs, refuser, peer refusalReply, headers [2]http.Header) (*[2]int64, *RPCSmartRouterServer, [2]*routersession.Endpoint) {
+	t.Helper()
 	ctx := context.Background()
 	hits := &[2]int64{}
 	var endpoints [2]*routersession.Endpoint
@@ -329,8 +334,13 @@ func newRefusalTestServerForChain(t *testing.T, chainID string, chainParser chai
 		name  string
 		reply refusalReply
 	}{{"refuser", refuser}, {"peer", peer}} {
-		counter, reply := &hits[i], upstreamCfg.reply
+		counter, reply, replyHeaders := &hits[i], upstreamCfg.reply, headers[i]
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			for name, values := range replyHeaders {
+				for _, value := range values {
+					w.Header().Add(name, value)
+				}
+			}
 			atomic.AddInt64(counter, 1)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(reply.status)

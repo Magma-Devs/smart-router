@@ -68,6 +68,7 @@ the router (an HTTP 405, for one); the router's own health and probe relays.
 | Field | Type | Present | Value |
 | --- | --- | --- | --- |
 | `event` | string | always | `"relay_end"` |
+| `upstream_request_id` | string | when the returned live upstream supplied a safe response ID | The upstream's response `X-Request-Id`, falling back to `Request-Id`, normalized as the client's `Router-Provider-Request-Id` header. Independent of the caller's `request_id` and the router's `GUID`. Absent on cache hits and when no usable response ID arrived. See [Provider request identifiers](../protocol/rpcsmartrouter/README.md#provider-request-identifiers). |
 | `schema` | number | always | `2` |
 | `GUID` | string | always | The request's GUID in decimal: the value every narrative line of the request carries under `GUID`, and the `Error_GUID` its client gets in an error reply. Each WebSocket frame is a relay with a GUID of its own. `""` if the context carries none. |
 | `connection` | string | WebSocket relays | The GUID of the WebSocket connection the relay came on, which the connection's own lines carry. Groups a connection's relays. |
@@ -161,6 +162,7 @@ errors, successes, not by time.
 | Field | Type | Value |
 | --- | --- | --- |
 | `upstream` | string | The provider name from the router's configuration; `"Cached"` for a cache hit. |
+| `upstream_request_id` | string | Optional response ID for this attempt, captured before header filtering. Each retry keeps its own value, including an upstream status or parse/read failure after response headers arrived. It follows the same safety rules as the root field; absent when no usable response ID arrived. |
 | `outcome` | string | See below. |
 | `error_code` | string | The verdict name of the attempt's error, the value the narrative lines call `error_name`: a registered router verdict or a chain's own, defined in its spec; `UNKNOWN_ERROR` when it was not classified. `""` for `ok`, for an attempt with no result, and for a `not_sent` attempt the router could not build for want of a method or type definition. |
 | `message` | string | The attempt's error: the node's message for a node error, the transport error otherwise. Redacted and capped. `""` for `ok` and for an attempt with no result. |
