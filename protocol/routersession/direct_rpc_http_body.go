@@ -1,6 +1,7 @@
 package routersession
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"net/http"
@@ -57,8 +58,8 @@ func isGzipContentEncoding(header http.Header) bool {
 // gunzip inflates a whole gzip stream, concatenated members included, as it is
 // read: the compressed bytes are never held whole. Content-Length counts the
 // compressed bytes, so unlike an identity reply the inflated body is not presized,
-// and io.ReadAll grows it. An empty stream is an empty body (a 204, or the reply to
-// a HEAD). A truncated stream or a checksum mismatch is an error.
+// and readUnsizedBody collects it. An empty stream is an empty body (a 204, or the
+// reply to a HEAD). A truncated stream or a checksum mismatch is an error.
 func gunzip(r io.Reader) ([]byte, error) {
 	zr, ok := gzipReaders.Get().(*gzip.Reader)
 	if !ok {
@@ -71,5 +72,70 @@ func gunzip(r io.Reader) ([]byte, error) {
 		}
 		return nil, err
 	}
-	return io.ReadAll(zr)
+	return readUnsizedBody(zr)
+}
+
+// unsizedBodyChunkBytes is the size of one read buffer: four of HTTP/2's 16 KB DATA frames.
+const unsizedBodyChunkBytes = 64 << 10
+
+// unsizedBodyFreeChunks is how many read buffers wait for reuse between reads: 32 MiB. Buffers a
+// burst of reads frees beyond it are left to the collector, so an idle router holds at most this.
+const unsizedBodyFreeChunks = 512
+
+type unsizedBodyChunk [unsizedBodyChunkBytes]byte
+
+// unsizedBodyChunks holds the read buffers that wait for reuse. They are all one size, so a buffer
+// a 7 MB block reply used serves a 44-byte getSlot answer next.
+var unsizedBodyChunks = make(chan *unsizedBodyChunk, unsizedBodyFreeChunks)
+
+// readUnsizedBody reads r to its end when nothing announced how long it is: an HTTP/2 reply with
+// no Content-Length, or a body being inflated. It returns what io.ReadAll returns, the bytes read
+// so far beside a read error included. The bytes are read into reused 64 KB buffers and copied
+// once into a slice of the body's size, which bytes.Join allocates without clearing. io.ReadAll
+// allocates and clears a chain of growing buffers instead: 15.6 MB for a 7 MB reply (MAG-5810).
+func readUnsizedBody(r io.Reader) ([]byte, error) {
+	var (
+		chunks  []*unsizedBodyChunk
+		filled  int // bytes in the last chunk
+		readErr error
+	)
+	for {
+		if len(chunks) == 0 || filled == unsizedBodyChunkBytes {
+			var chunk *unsizedBodyChunk
+			select {
+			case chunk = <-unsizedBodyChunks:
+			default:
+				chunk = new(unsizedBodyChunk)
+			}
+			chunks = append(chunks, chunk)
+			filled = 0
+		}
+		n, err := r.Read(chunks[len(chunks)-1][filled:])
+		filled += n
+		if err != nil {
+			if err != io.EOF {
+				readErr = err
+			}
+			break
+		}
+	}
+	var body []byte
+	if len(chunks) == 1 {
+		body = make([]byte, filled)
+		copy(body, chunks[0][:filled])
+	} else {
+		parts := make([][]byte, len(chunks))
+		for i, chunk := range chunks {
+			parts[i] = chunk[:]
+		}
+		parts[len(parts)-1] = chunks[len(chunks)-1][:filled]
+		body = bytes.Join(parts, nil)
+	}
+	for _, chunk := range chunks {
+		select {
+		case unsizedBodyChunks <- chunk:
+		default:
+		}
+	}
+	return body, readErr
 }
