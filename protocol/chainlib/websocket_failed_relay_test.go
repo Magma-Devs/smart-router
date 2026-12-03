@@ -7,6 +7,8 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,6 +18,8 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
+	"github.com/magma-Devs/smart-router/utils"
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
@@ -96,7 +100,19 @@ func wsFrame(t *testing.T, addr, request string) []byte {
 	t.Helper()
 	client, _, err := websocket.DefaultDialer.Dial("ws://"+addr+"/ws", nil)
 	require.NoError(t, err)
-	defer client.Close()
+	// Close the socket the way a client does and wait for the listener's close reply, so the
+	// listener's read loop ends on the close before the next case changes the masked-errors mode
+	// it reads on any other ending.
+	defer func() {
+		_ = client.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
+		_ = client.SetReadDeadline(time.Now().Add(3 * time.Second))
+		for {
+			if _, _, err := client.ReadMessage(); err != nil {
+				break
+			}
+		}
+		client.Close()
+	}()
 	require.NoError(t, client.WriteMessage(websocket.TextMessage, []byte(request)))
 	require.NoError(t, client.SetReadDeadline(time.Now().Add(3*time.Second)))
 	_, frame, err := client.ReadMessage()
@@ -152,9 +168,25 @@ func TestWebsocketFailedRelay_AnswersAsThePOSTHandlerDoes(t *testing.T) {
 						return
 					}
 					require.Equal(t, "<GUID>", gjson.GetBytes(frame, "error.data.guid").String(), "the router's own frame carries its guid")
-					// The POST body, with the guid in error.data and under the caller's id: the HTTP
-					// templates (method not found, batch errors, parse error) keep their own id.
-					require.JSONEq(t, string(withCallersID(withGUIDInErrorData(post, "<GUID>"), []byte(wsFailedRelayRequest))), string(frame))
+					// The POST body's error, with the guid in error.data, under the caller's id: the
+					// HTTP templates (method not found, batch errors, parse error) keep their own id.
+					// Built here by hand, not with the functions under test.
+					require.Equal(t, "2.0", gjson.GetBytes(frame, "jsonrpc").String())
+					require.Equal(t, gjson.GetBytes(post, "error.code").Raw, gjson.GetBytes(frame, "error.code").Raw)
+					require.Equal(t, gjson.GetBytes(post, "error.message").Raw, gjson.GetBytes(frame, "error.message").Raw)
+					wantData := map[string]any{}
+					switch postData := gjson.GetBytes(post, "error.data"); {
+					case postData.IsObject():
+						require.NoError(t, json.Unmarshal([]byte(postData.Raw), &wantData))
+					case postData.Exists() && postData.Type != gjson.Null:
+						wantData["error"] = postData.Value()
+					}
+					if _, has := wantData["guid"]; !has {
+						wantData["guid"] = "<GUID>"
+					}
+					want, err := json.Marshal(wantData)
+					require.NoError(t, err)
+					require.JSONEq(t, string(want), gjson.GetBytes(frame, "error.data").Raw)
 				})
 			}
 		}
@@ -242,6 +274,13 @@ func TestWebsocketFailedRelay_TheRoutersFrameIsJSONUnderTheCallersID(t *testing.
 		{"malformed frame, relay error", `{`, "null", wsFailedRelayCase{err: errors.New("all providers failed")}},
 		{"batch too large", batch, "null", wsFailedRelayCase{parseErr: ErrBatchRequestSizeExceeded}},
 		{"batch, relay error", batch, "null", wsFailedRelayCase{err: errors.New("all providers failed")}},
+		// The id is read the way the POST reply reads it (encoding/json, a byte order mark dropped).
+		{"byte order mark", "\xef\xbb\xbf" + `{"jsonrpc":"2.0","id":7,"method":"status","params":[]}`, "7", wsFailedRelayCase{err: errors.New("all providers failed")}},
+		{"id key in capitals", `{"jsonrpc":"2.0","ID":7,"method":"status","params":[]}`, "7", wsFailedRelayCase{err: errors.New("all providers failed")}},
+		{"two ids, the last wins", `{"jsonrpc":"2.0","id":7,"method":"status","params":[],"id":8}`, "8", wsFailedRelayCase{err: errors.New("all providers failed")}},
+		{"object with no closing brace", `{"jsonrpc":"2.0","id":7,"method":"status"`, "null", wsFailedRelayCase{parseErr: parserSyntaxError}},
+		{"id that is not a JSON value", `{"id":tru}`, "null", wsFailedRelayCase{parseErr: parserSyntaxError}},
+		{"id that is a cut array", `{"id":[1,`, "null", wsFailedRelayCase{parseErr: parserSyntaxError}},
 	}
 	listeners := []struct {
 		name  string
@@ -292,6 +331,14 @@ func TestWithCallersID(t *testing.T) {
 		{"no id", errorBody, `{"method":"m"}`, withID("null")},
 		{"batch request", errorBody, `[{"id":7}]`, withID("null")},
 		{"malformed request", errorBody, `{`, withID("null")},
+		{"byte order mark", errorBody, "\xef\xbb\xbf" + `{"id":7}`, withID("7")},
+		{"space around the request", errorBody, " \n" + `{"id":7}` + "\n", withID("7")},
+		{"id key in capitals", errorBody, `{"ID":7}`, withID("7")},
+		{"two ids, the last wins", errorBody, `{"id":7,"id":8}`, withID("8")},
+		{"object with no closing brace", errorBody, `{"jsonrpc":"2.0","id":7,"method":"m"`, withID("null")},
+		{"id that is not a JSON value", errorBody, `{"id":tru}`, withID("null")},
+		{"id that is a cut array", errorBody, `{"id":[1,`, withID("null")},
+		{"empty request", errorBody, ``, withID("null")},
 		{"batch reply", batchReply, `[{"id":7}]`, batchReply},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -368,4 +415,68 @@ func TestWebsocketFailedRelay_ANodeAnswerUnderAStringID(t *testing.T) {
 			})
 		}
 	}
+}
+
+// lockedLines collects log lines that the socket's goroutines write at the same time.
+type lockedLines struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *lockedLines) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+func (l *lockedLines) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
+}
+
+// MAG-4478: a batch the chain refuses is the client's request, not a failure: its frame writes no
+// error line, as before this change and as on POST. A frame that does fail (a method the spec does
+// not declare) still writes one.
+func TestWebsocketFailedRelay_ARefusedBatchWritesNoErrorLine(t *testing.T) {
+	batch := `[{"jsonrpc":"2.0","id":7,"method":"eth_call","params":[]}]`
+	for _, tc := range []struct {
+		name     string
+		parseErr error
+		wantCode string
+		wantLine bool
+	}{
+		{"batch refused", rpcInterfaceMessages.ErrJsonrpcBatchRefused, "-32600", false},
+		{"method not found", common.APINotSupportedError, "-32601", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withMaskedErrors(t, "false")
+			lines := &lockedLines{}
+			t.Cleanup(utils.SetStdLogger(zerolog.New(lines)))
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+			require.NoError(t, err)
+			_, addr := startTestJsonRPCListenerWithOptions(t, ctx, common.DEFAULT_HEALTH_PATH, wsFailedRelayCase{parseErr: tc.parseErr}.relaySender(), logger)
+
+			frame := wsFrame(t, addr, batch)
+			require.Equal(t, tc.wantCode, gjson.GetBytes(frame, "error.code").Raw, "%s", frame)
+			require.Equal(t, tc.wantLine, strings.Contains(lines.String(), "jsonrpc ws msg"), "log: %s", lines.String())
+		})
+	}
+}
+
+// MAG-4478: a socket built with no FailedRelay shape answers a failed frame with the JSON-RPC error
+// under the caller's id, rather than calling a nil errorBody and taking the socket down.
+func TestNewConsumerWebsocketManager_NoFailedRelayShapeAnswersJSONRPC(t *testing.T) {
+	cwm := NewConsumerWebsocketManager(ConsumerWebsocketManagerOptions{})
+	logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	require.NoError(t, err)
+	var reply failedRelayReply
+	require.NotPanics(t, func() {
+		reply = failedRelayReplyFor(nil, errors.New("all providers failed"), "42", []byte(wsFailedRelayRequest), cwm.failedRelay, logger)
+	})
+	require.True(t, json.Valid(reply.body), "%q", reply.body)
+	require.Equal(t, "7", gjson.GetBytes(reply.body, "id").Raw, "%s", reply.body)
+	require.Equal(t, "42", gjson.GetBytes(reply.body, "error.data.guid").String(), "%s", reply.body)
 }

@@ -12,6 +12,7 @@ import (
 	"github.com/goccy/go-json"
 	"github.com/gofiber/websocket/v2"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/cacheformat"
+	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
@@ -153,6 +154,11 @@ type ConsumerWebsocketManagerOptions struct {
 func NewConsumerWebsocketManager(options ConsumerWebsocketManagerOptions) *ConsumerWebsocketManager {
 	failedRelay := options.FailedRelay
 	failedRelay.frameOnly = true
+	if failedRelay.errorBody == nil {
+		// A caller that names no shape gets the JSON-RPC error, so a failed frame never calls a nil
+		// errorBody (jsonFrameErrorBody).
+		failedRelay.errorBody = convertToJsonRpcError
+	}
 	cwm := &ConsumerWebsocketManager{
 		websocketConn:          options.WebsocketConn,
 		relaySender:            options.RelaySender,
@@ -179,8 +185,12 @@ func NewConsumerWebsocketManager(options ConsumerWebsocketManagerOptions) *Consu
 func (cwm *ConsumerWebsocketManager) failedFrame(relayResult *common.RelayResult, err error, msgSeed string, request []byte, loggedRequest string, timeTaken time.Duration) []byte {
 	failed := failedRelayReplyFor(relayResult, err, msgSeed, request, cwm.failedRelay, cwm.rpcConsumerLogs)
 	// Every failed frame writes its failure line, the listener's own answers too (a parse error, a
-	// method the spec does not declare), as the frame loop always has: unlike the HTTP handlers.
-	cwm.rpcConsumerLogs.LogRequestAndResponse(cwm.apiInterface+" ws msg", true, "ws", cwm.websocketConn.LocalAddr().String(), loggedRequest, loggedReply(string(failed.body)), msgSeed, timeTaken, err)
+	// method the spec does not declare), as the frame loop always has: unlike the HTTP handlers. A
+	// batch the chain refuses is the client's request, not a failure, and writes none, as before
+	// and as on POST.
+	if !errors.Is(err, rpcInterfaceMessages.ErrJsonrpcBatchRefused) {
+		cwm.rpcConsumerLogs.LogRequestAndResponse(cwm.apiInterface+" ws msg", true, "ws", cwm.websocketConn.LocalAddr().String(), loggedRequest, loggedReply(string(failed.body)), msgSeed, timeTaken, err)
+	}
 	if len(failed.body) == 0 {
 		return nil
 	}

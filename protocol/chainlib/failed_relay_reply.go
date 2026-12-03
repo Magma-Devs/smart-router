@@ -1,6 +1,7 @@
 package chainlib
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 
@@ -127,20 +128,17 @@ func jsonFrameErrorBody(errorBody func(errMasking string, requestBody []byte) []
 
 // withCallersID is body, a JSON-RPC error object the router wrote for a WebSocket frame, under the
 // caller's id (MAG-4478). Many requests share one socket, so the error templates' own id (1, -1)
-// would answer a different request the client may have sent with that id. A request with no id of
-// its own, a batch or a body that is not JSON, gets null (JSON-RPC 2.0 §5). Any other body (a batch
-// reply) is returned as is.
+// would answer a different request the client may have sent with that id. The id is read the way
+// the POST reply reads it (jsonRPCReplyTo): a UTF-8 byte order mark dropped, then encoding/json, so
+// the frame and the POST reply carry the same id. A request with no id of its own, a batch or a
+// body that is not valid JSON gets null (JSON-RPC 2.0 §5). Any other body (a batch reply) is
+// returned as is.
 func withCallersID(body, requestBody []byte) []byte {
 	if !gjson.GetBytes(body, "error").IsObject() {
 		return body
 	}
-	id := "null"
-	if request := gjson.ParseBytes(requestBody); request.IsObject() {
-		if requestID := request.Get("id"); requestID.Exists() {
-			id = requestID.Raw
-		}
-	}
-	out, err := sjson.SetRawBytes(body, "id", []byte(id))
+	id := requestIDOrNull(bytes.TrimSpace(rpcInterfaceMessages.TrimUTF8BOM(requestBody)))
+	out, err := sjson.SetRawBytes(body, "id", id)
 	if err != nil {
 		return body
 	}
