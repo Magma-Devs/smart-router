@@ -207,7 +207,7 @@ func TestUpdateEpoch_ADemotedProviderJoinsTheRetryLoop(t *testing.T) {
 	}
 	rpsr.reverifyInputs = map[string]*chainReverifyInputs{chainKey: inputs}
 
-	rpsr.updateEpoch(context.Background(), 2)
+	rpsr.verifyAndUpdateEpochForTest(context.Background(), 2)
 	require.Len(t, rpsr.providerSessions[chainKey], 1, "flaky demoted")
 	require.Equal(t, []string{"flaky"}, providerNames(rpsr.failedStaticProviders[chainKey]), "it waits in the failed list for its retry")
 	_, pending := inputs.retries.next()

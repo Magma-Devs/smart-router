@@ -440,7 +440,7 @@ When started with `--debug-address <addr>`, the router serves a small reset HTTP
 
 The reset tests rely on is **`POST /debug/reset-all`**, which drains the router's internal state stores (optimizer scores, Ristretto, seen-block caches, session-manager state) and — so a single call returns the router to a serving state after an all-providers-down stress burst — also **re-enables endpoint health and cold-rebuilds pairing**.
 
-Why that matters: an endpoint that hits `MaxConsecutiveConnectionAttempts` consecutive connection failures is disabled (`Endpoint.Enabled=false`), and the only paths back are a successful relay or the ~15-minute epoch tick. After a stress test drives every provider down, those endpoints stay disabled and contaminate later tests until a pod restart. `reset-all` now re-enables them and re-admits demoted providers via a cold `rebuildPairingFromConfig` (no re-probing). Every existing `reset-all` caller inherits this — no test migration.
+An endpoint that hits `MaxConsecutiveConnectionAttempts` consecutive connection failures is disabled (`Endpoint.Enabled=false`). Recovery follows a successful relay, the proactive health prober or a completed full verification pass; session rotation alone does not prove recovery. For an explicit test reset, `reset-all` re-enables endpoint health and re-admits demoted providers via a cold `rebuildPairingFromConfig` without re-probing.
 
 For tests that only need the endpoint-health reset, **`POST /debug/reset-endpoint-health`** does exactly that and nothing else; its name mirrors `Endpoint.ResetHealth()` in the source. Response (any method other than `POST` returns 405):
 
@@ -451,6 +451,22 @@ For tests that only need the endpoint-health reset, **`POST /debug/reset-endpoin
 `/debug/reset-pairing` and `/debug/reset-scores` remain available for targeted cleanup.
 
 For tests that only need a clean response cache, **`POST /debug/reset-cache`** runs `reset-all`'s cache flush and nothing else. It answers `{"reset": true, "cleared": ["cache-be"]}` after a flush, `"cleared": []` when there was nothing it could flush (no cache backend, a disconnected `--cache-be` pod, or a pod without the flush call), and 500 when the flush fails. What a flush empties, shared-state entries included, is in [docs/RESP-CACHE.md](docs/RESP-CACHE.md#flush-semantics).
+
+Provider capability verification runs independently of session epochs. Boot verifies
+once, then each chain performs a full pass after `--verifications-interval` (default
+`1h`) plus an offset inside `--verifications-jitter` (default `2m`; `0` disables
+jitter). The hostname and a routing-configuration checksum separate replicas and
+co-located routers, and each pass chooses a new offset. Full passes never overlap
+on one chain and no catch-up burst runs after a slow pass. Both durations must fit
+in a positive interval plus non-negative jitter.
+
+The synchronized epoch boundary rotates session objects without probing upstreams
+or resetting endpoint health. A completed full pass applies each verdict once;
+providers it genuinely failed keep their disabled URLs, and providers it verified
+can recover their health budget. The ordinary endpoint health prober and failing
+checks' existing retry/backoff schedules continue independently. A full pass does
+not reset the session manager when its pairing is unchanged. Context cancellation
+or a concurrent manual pairing reset discards the pass's verdicts.
 
 **`GET /debug/verification`** shows, per chain and configured provider, what it is failing (`scope`, `service`, `check`, `severity`, and `since`, the start `smartrouter_provider_verification_failed` publishes), whether it is in the pairing, and when each check it is failing is next retried (`retries`, one entry per check, earliest due first: `check`, `addon`, `extension`, or `wholePass` for a provider whose pass gave no verdicts to read, with `attempts`, `pendingSince` and `nextRetryAt`; a url that could not be dialed, or that a pass did not ask because it is held off after a rate limit, has the entry `check: connect`, and its retry dials that url alone), with the retry delays in force (MAG-3950). A test can shorten those with `--verification-retry-delay` and `--verification-retry-max-delay` instead of waiting 30s to 15m between retries.
 
