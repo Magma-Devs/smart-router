@@ -335,7 +335,7 @@ func (apil *RestChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 			}
 		},
 		logReceived: func(ctx context.Context, guid uint64, msgSeed, dappID string, req httpRelayRequest, headers []pairingtypes.Metadata) {
-			utils.FormatInfo("Consumer received a new REST non-POST request", receivedAttrs(ctx, guid,
+			utils.FormatDebug("Consumer received a new REST non-POST request", receivedAttrs(ctx, guid,
 				utils.LogAttr("path", req.path),
 				utils.LogAttr("seed", msgSeed),
 				utils.LogAttr("dappID", dappID),

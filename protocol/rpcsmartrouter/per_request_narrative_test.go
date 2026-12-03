@@ -1,0 +1,259 @@
+package rpcsmartrouter
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"net/http"
+	"path/filepath"
+	"strconv"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/magma-Devs/smart-router/protocol/chainlib"
+	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
+	"github.com/magma-Devs/smart-router/utils"
+	"github.com/magma-Devs/smart-router/utils/rand"
+	"github.com/stretchr/testify/require"
+)
+
+// perRequestNarrative is the narrative a relay writes on its way, by message, with the fields each
+// line carries. Every line is debug: the relay's relay_end, written at every level, holds what
+// readers take from them.
+var perRequestNarrative = map[string][]string{
+	"Consumer received a new JSON-RPC request": {"GUID", "request_id", "task_id", "tx_id", "path", "seed", "body", "dappID", "headers"},
+	"Choosing providers":                       {"GUID", "validAddresses", "ignoredProvidersList", "chosenProviders", "addon", "extensions", "stateful"},
+	"Relay received a node error":              {"GUID", "Error", "provider", "Request"},
+	"[StateMachine] policy.Decide":             {"GUID", "action", "reason", "batchNumber"},
+}
+
+// TestPerRequestNarrative_OnlyRelayEndAtInfo_MAG6012: a relay through a router's JSON-RPC listener
+// whose first upstream answers a node error and whose retry succeeds writes, at --log-level info,
+// its relay_end with the caller's ids and attempts, and none of the narrative lines. At debug it
+// writes each of them, at debug, with the fields it always carried.
+func TestPerRequestNarrative_OnlyRelayEndAtInfo_MAG6012(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	t.Cleanup(func() { utils.SetGlobalLoggingLevel("debug") })
+	read := captureRelayEnds(t)
+
+	// The first request of a relay to reach either upstream gets the node error and the next the
+	// balance, so each relay is one node error and a retry that succeeds, whichever upstream goes first.
+	var calls atomic.Int32
+	nodeErrorOnce := func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			relayEndReply(http.StatusOK, relayEndNodeDown, 0)(w, r)
+			return
+		}
+		relayEndReply(http.StatusOK, relayEndBalance, 0)(w, r)
+	}
+	server := newRelayEndServer(t, "ETH1", spectypes.APIInterfaceJsonRPC, ethJsonRPCParser(t),
+		relayEndNode{"node-a", nodeErrorOnce}, relayEndNode{"node-b", nodeErrorOnce})
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	require.NoError(t, err)
+	endpoint := &routersession.RPCEndpoint{NetworkAddress: "127.0.0.1:0", ChainID: "ETH1", ApiInterface: spectypes.APIInterfaceJsonRPC, HealthCheckPath: common.DEFAULT_HEALTH_PATH}
+	listener := chainlib.NewJrpcChainListener(ctx, endpoint, server, nil, logs, nil, NewNoOpWSSubscriptionManager("ETH1", spectypes.APIInterfaceJsonRPC))
+	go listener.Serve(ctx, common.ConsumerCmdFlags{})
+	t.Cleanup(func() {
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer shutdownCancel()
+		_ = listener.Shutdown(shutdownCtx)
+	})
+	require.Eventually(t, func() bool { return listener.GetListeningAddress() != "" }, 3*time.Second, time.Millisecond)
+	address := listener.GetListeningAddress()
+
+	// relay sends one request at level and returns its relay_end and every other line of it.
+	relay := func(t *testing.T, level string) (map[string]any, []map[string]any) {
+		t.Helper()
+		utils.SetGlobalLoggingLevel(level)
+		utils.ClearDebugLogBuffer()
+		calls.Store(0)
+		requestID := "req-mag6012-" + level
+		request, err := http.NewRequest(http.MethodPost, "http://"+address+"/", bytes.NewBufferString(relayEndRead))
+		require.NoError(t, err)
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("X-Request-Id", requestID)
+		request.Header.Set("X-Task-Id", "task-mag6012")
+		request.Header.Set("X-Tx-Id", "tx-mag6012")
+		response, err := http.DefaultClient.Do(request)
+		require.NoError(t, err)
+		_ = response.Body.Close()
+		require.Equal(t, http.StatusOK, response.StatusCode)
+
+		var event map[string]any
+		for _, line := range read() {
+			var fields map[string]any
+			require.NoError(t, json.Unmarshal([]byte(line), &fields))
+			if fields["request_id"] == requestID {
+				require.Nil(t, event, "one relay_end per relay")
+				event = fields
+			}
+		}
+		require.NotNil(t, event, "the relay's relay_end, at %s", level)
+		guid, _ := event["GUID"].(string)
+		require.NotEmpty(t, guid)
+		mine := `"GUID":"` + guid + `"`
+		var lines []map[string]any
+		for _, record := range utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 200000) {
+			if !bytes.Contains(record, []byte(mine)) {
+				continue
+			}
+			var fields map[string]any
+			require.NoError(t, json.Unmarshal(record, &fields))
+			if fields["event"] != "relay_end" {
+				lines = append(lines, fields)
+			}
+		}
+		return event, lines
+	}
+
+	t.Run("info", func(t *testing.T) {
+		event, lines := relay(t, "info")
+		for field, want := range map[string]string{"request_id": "req-mag6012-info", "task_id": "task-mag6012", "tx_id": "tx-mag6012", "outcome": relayOutcomeOK} {
+			require.Equal(t, want, event[field], field)
+		}
+		attempts, isList := event["attempts"].([]any)
+		require.True(t, isList, "the event lists the node error and the retry")
+		require.Len(t, attempts, 2)
+		for _, line := range lines {
+			message, _ := line["message"].(string)
+			_, isNarrative := perRequestNarrative[message]
+			require.False(t, isNarrative, "%q is written at --log-level info", message)
+		}
+	})
+
+	t.Run("debug", func(t *testing.T) {
+		event, lines := relay(t, "debug")
+		require.Equal(t, relayOutcomeOK, event["outcome"])
+		seen := map[string]int{}
+		for _, line := range lines {
+			message, _ := line["message"].(string)
+			keys, isNarrative := perRequestNarrative[message]
+			if !isNarrative {
+				continue
+			}
+			if message == "[StateMachine] policy.Decide" && line["action"] != "retry" {
+				continue
+			}
+			seen[message]++
+			require.Equal(t, "debug", line["level"], "%q", message)
+			for _, key := range keys {
+				require.Contains(t, line, key, "%q keeps its field %q", message, key)
+			}
+		}
+		require.Equal(t, map[string]int{
+			"Consumer received a new JSON-RPC request": 1,
+			"Choosing providers":                       2,
+			"Relay received a node error":              1,
+			"[StateMachine] policy.Decide":             1,
+		}, seen, "the narrative of one node error and its retry")
+	})
+}
+
+// narrativeLevels names each per-request INFO-era narrative call site and the function that writes
+// it. The demoted lines are FormatDebug (or the helper that writes FormatDebug); the lines still
+// read elsewhere stay FormatInfo. The test fails when a line's level or message moves.
+var narrativeLevels = []struct{ file, message, function string }{
+	{"protocol/chainlib/jsonRPC.go", "Consumer received a new JSON-RPC request", "FormatDebug"},
+	{"protocol/chainlib/rest.go", "Consumer received a new REST non-POST request", "FormatDebug"},
+	{"protocol/chainlib/rest.go", "Consumer received a new REST POST request", "logReceivedWithSeedAfterDapp"},
+	{"protocol/chainlib/graphql.go", "Consumer received a new GraphQL request", "logReceivedWithSeedAfterDapp"},
+	{"protocol/chainlib/grpc.go", "in <<< GRPC Relay ", "FormatDebug"},
+	{"protocol/chainlib/tendermintRPC.go", "in <<<", "FormatDebug"},
+	{"protocol/chainlib/tendermintRPC.go", "urirpc in <<<", "FormatDebug"},
+	{"protocol/routersession/consumer_session_manager.go", "Choosing providers", "FormatDebug"},
+	{"protocol/relaycore/unified_relay_state_machine.go", "[StateMachine] policy.Decide", "FormatDebug"},
+	{"protocol/relaycore/unified_relay_state_machine.go", "[StateMachine] cross-validation stopped at the attempt window: agreement reached, but the providers from the missing groups have not answered", "FormatDebug"},
+	{"protocol/relaycore/relay_processor.go", "Relay received a node error", "FormatDebug"},
+	{"protocol/relaycore/relay_processor.go", "🔍 [Quorum] Nil replies reached quorum", "FormatDebug"},
+	{"protocol/relaycore/relay_processor.go", "🔍 [Quorum Validation] Starting consensus check", "FormatDebug"},
+	{"protocol/relaycore/relay_processor.go", "🔍 [Quorum] Response groups summary", "FormatDebug"},
+	{"protocol/relaycore/relay_processor.go", "✅ [Quorum] CONSENSUS REACHED", "FormatDebug"},
+	{"protocol/relaycore/relay_processor.go", "✅ [ProcessingResult] Quorum formed with success responses", "FormatDebug"},
+
+	// Still read elsewhere, or not covered by relay_end.
+	{"protocol/rpcsmartrouter/rpcsmartrouter_server.go", "skipping endpoint due to consistency check", "FormatInfo"},
+	{"protocol/chainlib/grpc.go", "in <<< GRPC stream subscribe", "FormatInfo"},
+	{"protocol/routersession/consumer_session_manager.go", "[BackupProviders] Static providers exhausted — entering backup fallback", "FormatInfo"},
+	{"protocol/routersession/consumer_session_manager.go", "[BackupProviders] No eligible backup providers after filtering (all ignored or addon mismatch)", "FormatInfo"},
+	{"protocol/routersession/consumer_session_manager.go", "[BackupProviders] Asking optimizer to select from backup candidates", "FormatInfo"},
+	{"protocol/routersession/consumer_session_manager.go", "[BackupProviders] Optimizer returned no selection from backup candidates", "FormatInfo"},
+	{"protocol/routersession/consumer_session_manager.go", "[BackupProviders] Optimizer selected backup providers", "FormatInfo"},
+	// Their return value is the relay's error; a level that is off would drop its fields.
+	{"protocol/relaycore/relay_processor.go", "cross-validation failed: per-group quorum not reached", "FormatInfo"},
+	{"protocol/relaycore/relay_processor.go", "cross-validation failed: agreement threshold not reached", "FormatInfo"},
+	{"protocol/relaycore/relay_processor.go", "❌ [Quorum] FAILED - Majority count is less than required quorum size", "FormatInfo"},
+	{"protocol/relaycore/relay_processor.go", "cross-validation failed: group-diversity requirement not met", "FormatInfo"},
+}
+
+// callsWithMessage returns the name of each function called with message as its first argument in
+// the Go file at path.
+func callsWithMessage(t *testing.T, path, message string) []string {
+	t.Helper()
+	file, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
+	require.NoError(t, err)
+	var functions []string
+	ast.Inspect(file, func(node ast.Node) bool {
+		call, isCall := node.(*ast.CallExpr)
+		if !isCall || len(call.Args) == 0 {
+			return true
+		}
+		literal, isLiteral := call.Args[0].(*ast.BasicLit)
+		if !isLiteral || literal.Kind != token.STRING {
+			return true
+		}
+		if text, err := strconv.Unquote(literal.Value); err != nil || text != message {
+			return true
+		}
+		switch fun := call.Fun.(type) {
+		case *ast.SelectorExpr:
+			functions = append(functions, fun.Sel.Name)
+		case *ast.Ident:
+			functions = append(functions, fun.Name)
+		}
+		return true
+	})
+	return functions
+}
+
+func TestPerRequestNarrative_Levels_MAG6012(t *testing.T) {
+	for i, line := range narrativeLevels {
+		functions := callsWithMessage(t, filepath.Join("..", "..", line.file), line.message)
+		require.NotEmpty(t, functions, "%q is written in %s, tc #%d", line.message, line.file, i)
+		for _, function := range functions {
+			require.Equal(t, line.function, function, "%q in %s, tc #%d", line.message, line.file, i)
+		}
+	}
+
+	// The REST POST and GraphQL received lines are written by logReceivedWithSeedAfterDapp.
+	file, err := parser.ParseFile(token.NewFileSet(), filepath.Join("..", "..", "protocol/chainlib/listener_http.go"), nil, 0)
+	require.NoError(t, err)
+	var writers []string
+	for _, decl := range file.Decls {
+		function, isFunction := decl.(*ast.FuncDecl)
+		if !isFunction || function.Name.Name != "logReceivedWithSeedAfterDapp" {
+			continue
+		}
+		ast.Inspect(function.Body, func(node ast.Node) bool {
+			if call, isCall := node.(*ast.CallExpr); isCall {
+				if selector, isSelector := call.Fun.(*ast.SelectorExpr); isSelector {
+					if pkg, isIdent := selector.X.(*ast.Ident); isIdent && pkg.Name == "utils" && len(selector.Sel.Name) > len("Format") && selector.Sel.Name[:len("Format")] == "Format" {
+						writers = append(writers, selector.Sel.Name)
+					}
+				}
+			}
+			return true
+		})
+	}
+	require.Equal(t, []string{"FormatDebug"}, writers, "logReceivedWithSeedAfterDapp writes its line at debug")
+}

@@ -866,7 +866,7 @@ func (rp *RelayProcessor) handleResponse(response *RelayResponse) {
 		if recorder, ok := rp.chainIdAndApiInterfaceGetter.(NodeErrorRecorder); ok && !rp.GetUsedProviders().IsRouterHealthCheck() {
 			recorder.RecordNodeError(chainId, apiInterface, response.RelayResult.ProviderInfo.ProviderAddress, rp.RelayStateMachine.GetProtocolMessage())
 		}
-		utils.FormatInfo("Relay received a node error", utils.LogAttr("GUID", rp.guid), utils.LogAttr("Error", nodeError), utils.LogAttr("provider", response.RelayResult.ProviderInfo), utils.LogAttr("Request", rp.RelayStateMachine.GetProtocolMessage().GetApi().Name))
+		utils.FormatDebug("Relay received a node error", utils.LogAttr("GUID", rp.guid), utils.LogAttr("Error", nodeError), utils.LogAttr("provider", response.RelayResult.ProviderInfo), utils.LogAttr("Request", rp.RelayStateMachine.GetProtocolMessage().GetApi().Name))
 	}
 
 	// A client read the provider answered with a result. rpc_endpoint_total_relays_serviced counts
@@ -1235,7 +1235,7 @@ func selectQuorumWinner(guid uint64, countMap map[[32]byte]*resultCount, results
 		w.result = results[nilReplyIdx]
 		w.distinctGroups = len(nilReplyGroups)
 		// Note: w.hash is intentionally left zero — the nil/empty-reply consensus has no real response hash.
-		utils.FormatInfo("🔍 [Quorum] Nil replies reached quorum",
+		utils.FormatDebug("🔍 [Quorum] Nil replies reached quorum",
 			utils.LogAttr("GUID", guid),
 			utils.LogAttr("nilRepliesCount", nilReplies),
 			utils.LogAttr("requiredQuorumSize", crossValidationSize),
@@ -1289,7 +1289,7 @@ func (rp *RelayProcessor) responsesCrossValidation(results []common.RelayResult,
 	}
 
 	// Log quorum validation start
-	utils.FormatInfo("🔍 [Quorum Validation] Starting consensus check",
+	utils.FormatDebug("🔍 [Quorum Validation] Starting consensus check",
 		utils.LogAttr("GUID", rp.guid),
 		utils.LogAttr("totalResults", len(results)),
 		utils.LogAttr("requiredQuorumSize", crossValidationSize),
@@ -1362,7 +1362,7 @@ func (rp *RelayProcessor) responsesCrossValidation(results []common.RelayResult,
 	minGroups := rp.getMinGroups()
 	perGroup := rp.perGroupQuorum()
 
-	utils.FormatInfo("🔍 [Quorum] Response groups summary",
+	utils.FormatDebug("🔍 [Quorum] Response groups summary",
 		utils.LogAttr("GUID", rp.guid),
 		utils.LogAttr("uniqueResponseGroups", len(countMap)),
 		utils.LogAttr("nilReplies", nilReplies),
@@ -1418,7 +1418,7 @@ func (rp *RelayProcessor) responsesCrossValidation(results []common.RelayResult,
 	mostCommonResult.ResponseHash = winner.hash // ensure the returned consensus carries the winning hash
 
 	// Log successful quorum consensus
-	utils.FormatInfo("✅ [Quorum] CONSENSUS REACHED",
+	utils.FormatDebug("✅ [Quorum] CONSENSUS REACHED",
 		utils.LogAttr("GUID", rp.guid),
 		utils.LogAttr("consensusProvider", mostCommonResult.ProviderInfo.ProviderAddress),
 		utils.LogAttr("consensusHashHex", hex.EncodeToString(winner.hash[:8])),
@@ -1498,7 +1498,7 @@ func (rp *RelayProcessor) processCrossValidationResult(
 		result, failureReason, err := rp.responsesCrossValidation(successResults, requiredCrossValidationSize)
 		if err == nil {
 			// Successes formed a quorum
-			utils.FormatInfo("✅ [ProcessingResult] Quorum formed with success responses",
+			utils.FormatDebug("✅ [ProcessingResult] Quorum formed with success responses",
 				utils.LogAttr("GUID", rp.guid),
 				utils.LogAttr("successCount", successResultsCount),
 				utils.LogAttr("quorumCount", result.CrossValidation),
