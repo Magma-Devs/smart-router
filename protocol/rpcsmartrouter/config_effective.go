@@ -118,6 +118,7 @@ var configFlagVisibility = map[string]flagVisibility{
 	"shutdown-grace-period":                          flagWritten,
 	"skip-all-verifications":                         flagWritten,
 	"skip-websocket-verification":                    flagWritten,
+	"spec-error-rows-stage":                          flagWritten,
 	"stateful-to-backup":                             flagWritten,
 	"strategy":                                       flagWritten,
 	"test-mode":                                      flagWritten,
