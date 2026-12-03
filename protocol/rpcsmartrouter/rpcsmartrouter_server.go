@@ -3086,10 +3086,13 @@ func (rpcss *RPCSmartRouterServer) classifyCachedNodeError(protocolMessage chain
 	if !hasError {
 		return
 	}
-	classifyJSONRPCNodeError(result, rpcss.directRelayChainScope(), statusCode, result.Reply.Data, errorMessage)
+	classifyJSONRPCNodeErrorWithSpecRows(result, rpcss.directRelayChainScope(),
+		specRowsRequestOf(rpcss.listenEndpoint.ChainID, apiCollection.CollectionData.ApiInterface, protocolMessage), statusCode, result.Reply.Data, errorMessage)
 	// A cached node error is served without the results manager, so its record is built here, from
-	// the same bytes and status the verdict above read (PRD §3.1, MAG-5595).
-	result.ErrorRecords = chainlib.RecordsFromReply(nil, apiCollection.CollectionData.ApiInterface, protocolMessage.GetApi().GetName(), statusCode, result.Reply.Data, errorMessage)
+	// the same bytes and status the verdict above read (PRD §3.1, MAG-5595), through the chain's shapes.
+	// The side by side doesn't count it: the node's reply was counted when it was fetched.
+	result.ErrorRecords = chainlib.RecordsFromReply(common.ChainErrorPolicyOf(rpcss.listenEndpoint.ChainID).Section(), apiCollection.CollectionData.ApiInterface,
+		common.ErrorRowMethod(apiCollection.CollectionData.ApiInterface, apiCollection.CollectionData.Type, protocolMessage.GetApi().GetName()), statusCode, result.Reply.Data, errorMessage)
 }
 
 // primaryLookupVerdict classifies the primary tier's answer the way the secondary tier

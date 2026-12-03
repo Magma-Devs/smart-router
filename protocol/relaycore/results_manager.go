@@ -29,12 +29,24 @@ func apiInterfaceOf(pm chainlib.ProtocolMessage) string {
 	return ""
 }
 
-// apiNameOf is the api identity the rows filter by (methods), "" when the message has no api.
-func apiNameOf(pm chainlib.ProtocolMessage) string {
+// rowMethodOf is the message's api as a spec row's or shape's methods names it (common.ErrorRowMethod):
+// verb and route on REST, the api's name elsewhere.
+func rowMethodOf(pm chainlib.ProtocolMessage) string {
 	if pm == nil || pm.GetApi() == nil {
 		return ""
 	}
-	return pm.GetApi().Name
+	verb := ""
+	if collection := pm.GetApiCollection(); collection != nil {
+		verb = collection.CollectionData.Type
+	}
+	return common.ErrorRowMethod(apiInterfaceOf(pm), verb, pm.GetApi().Name)
+}
+
+// countsUpstreamBody reports whether the side by side reads the body of a status error on
+// apiInterface: the JSON-RPC sender's 5xx, whose node error its spec rows act on. A REST or GraphQL
+// 5xx the relay path took as a transport failure is not the node's answer, and is not compared.
+func countsUpstreamBody(apiInterface string) bool {
+	return apiInterface == spectypes.APIInterfaceJsonRPC || apiInterface == spectypes.APIInterfaceTendermintRPC
 }
 
 // firstRecord is the record the prefix reads (common.ClassifyPrefix): the first of the reply's
@@ -190,7 +202,18 @@ func (rp *ResultsManagerInst) setErrorResponse(response *RelayResponse, protocol
 	// JSON-RPC 5xx body read as the node's error. A transport failure has no answer and no record.
 	var httpErr *routersession.HTTPStatusError
 	if errors.As(response.Err, &httpErr) && len(httpErr.Body) > 0 && protocolMessage != nil {
-		response.RelayResult.ErrorRecords = chainlib.RecordsFromUpstreamBody(nil, apiInterfaceOf(protocolMessage), apiNameOf(protocolMessage), httpErr.StatusCode, httpErr.Body)
+		response.RelayResult.ErrorRecords = chainlib.RecordsFromUpstreamBody(common.ChainErrorPolicyOf(rp.chainID).Section(), apiInterfaceOf(protocolMessage), rowMethodOf(protocolMessage), httpErr.StatusCode, httpErr.Body)
+		// The JSON-RPC sender's spec rows act on the node error a 5xx carries (its retry verdict,
+		// classifyDirectRPCErrorWithSpecRows), so the side by side counts it, as it counts the same
+		// error under a 2xx: bitcoind answers a JSON-RPC 1.0 request's errors under a 500, and the 7-
+		// and 30-day windows must see the replies the switch will decide (MAG-5606, MAG-5609).
+		if countsUpstreamBody(apiInterfaceOf(protocolMessage)) {
+			common.ObserveSpecRows(rp.chainID, response.RelayResult.ErrorRecords, common.ReplyContext{
+				Method:  rowMethodOf(protocolMessage),
+				IsWrite: isWrite(protocolMessage),
+				Body:    httpErr.Body,
+			})
+		}
 	}
 	if isWrite(protocolMessage) {
 		if body := upstreamAnswerBody(response); len(body) > 0 {
@@ -392,9 +415,9 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 		// (zero CU, no retry) — a silent retry-starvation bug.
 		chainFamily := common.GetChainFamilyOrDefault(rp.chainID)
 		// The reply as the rows see it (common.ErrorRecord, PRD §3.1; MAG-5595): one record per batch
-		// element or GraphQL error, from the same body and status the verdict below is read from. The
-		// spec rows (MAG-5606) match these.
-		response.RelayResult.ErrorRecords = chainlib.RecordsFromReply(nil, apiInterfaceOf(protocolMessage), apiNameOf(protocolMessage), response.RelayResult.StatusCode, response.RelayResult.Reply.Data, checkerMessage)
+		// element or GraphQL error, from the same body and status the verdict below is read from, through
+		// the chain's shapes (its policy's, PRD §2.4). The spec rows (MAG-5606) match these.
+		response.RelayResult.ErrorRecords = chainlib.RecordsFromReply(common.ChainErrorPolicyOf(rp.chainID).Section(), apiInterfaceOf(protocolMessage), rowMethodOf(protocolMessage), response.RelayResult.StatusCode, response.RelayResult.Reply.Data, checkerMessage)
 		if request, ok := protocolMessage.GetRPCMessage().(graphQLOccurrences); ok {
 			common.ReadGraphQLPathsAsFields(response.RelayResult.ErrorRecords, request.Occurrences())
 		}
@@ -404,8 +427,9 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 		// direct sender files a 429 as a node error, MAG-3030, so this is the verdict those replies get
 		// already). Then the router's rows, with the inputs they read today: err is the node's reply
 		// text, so the transport-only rows stay out of it (MAG-4242); giving them the record instead is
-		// MAG-5248's (JSON-RPC), MAG-5254's (REST) and MAG-5132's (gRPC). The chain's policy (nil here)
-		// arrives with MAG-5606 and MAG-5609.
+		// MAG-5248's (JSON-RPC), MAG-5254's (REST) and MAG-5132's (gRPC). The chain's spec rows take the
+		// family rows' place in that order: counted beside them on every reply here (the side by side,
+		// MAG-5606), acting where the switch lets them (MAG-5609).
 		nodeClassified := ownClassification
 		if nullNotFound {
 			nodeClassified = common.RouterErrorNodeDataNotHeld
@@ -415,12 +439,18 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 		}
 		if nodeClassified == nil {
 			replyContext := common.ReplyContext{
-				Method:          apiNameOf(protocolMessage),
+				Method:          rowMethodOf(protocolMessage),
 				IsWrite:         isWrite(protocolMessage),
 				Body:            response.RelayResult.Reply.Data,
 				ConnectionError: common.DetectConnectionErrorInReplyText(errorMessage),
 			}
-			if verdict, ok := common.ClassifyPrefix(nil, chainFamily, firstRecord(response.RelayResult, apiInterfaceOf(protocolMessage)), replyContext); ok {
+			common.ObserveSpecRows(rp.chainID, response.RelayResult.ErrorRecords, replyContext)
+			record := firstRecord(response.RelayResult, apiInterfaceOf(protocolMessage))
+			if verdict, acts := common.ChainErrorPolicyOf(rp.chainID).ActingVerdict(common.ChainScopeOf(rp.chainID), record, replyContext); acts {
+				// The switch lets the chain's spec rows decide this reply (MAG-5609): the prefix ran
+				// first inside the order, and a spec row took the family rows' place.
+				nodeClassified = verdict.Classified()
+			} else if verdict, ok := common.ClassifyPrefix(nil, chainFamily, record, replyContext); ok {
 				nodeClassified = verdict.Classified()
 			} else {
 				nodeClassified = common.ClassifyErrorIn(nil, common.ChainScopeOf(rp.chainID), transport, errorCode, err.Error())

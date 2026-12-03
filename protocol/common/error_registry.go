@@ -190,7 +190,15 @@ type RouterError struct {
 	// TestFamilyOnlyVerdictsDeclareTheirClass holds both to the router's code.
 	Class  string
 	Reason string
+
+	// chainOwn marks a chain's own verdict, defined in its spec (ChainErrorPolicy, PRD §7 Step 1):
+	// it has no code, so it is itself only under errors.Is, never UNKNOWN_ERROR (code 0) and never
+	// another chain's own verdict.
+	chainOwn bool
 }
+
+// ChainOwn reports whether the verdict is a chain's own, defined in its spec rather than the registry.
+func (le *RouterError) ChainOwn() bool { return le != nil && le.chainOwn }
 
 func (le *RouterError) String() string {
 	return fmt.Sprintf("[%d] %s", le.Code, le.Name)
@@ -204,8 +212,12 @@ func (le *RouterError) Error() string {
 
 // Is implements errors.Is matching by error code.
 // This allows errors.Is(err, RouterErrorSomething) to work when err wraps a RouterError.
+// A chain's own verdict has no code: it matches itself only (chainOwn).
 func (le *RouterError) Is(target error) bool {
 	if t, ok := target.(*RouterError); ok {
+		if le.chainOwn || t.chainOwn {
+			return le == t
+		}
 		return le.Code == t.Code
 	}
 	return false
@@ -966,7 +978,7 @@ func (e *RouterWrappedError) Is(target error) bool {
 		return false
 	}
 	if t, ok := target.(*RouterError); ok {
-		return e.RouterErr.Code == t.Code
+		return e.RouterErr.Is(t)
 	}
 	return false
 }

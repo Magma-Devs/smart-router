@@ -17,6 +17,11 @@ type GetSpecFunc func(ctx context.Context, index string) (Spec, bool)
 // accumulates every transitively imported index.  details is a human-readable
 // trace string that is extended with each recursive call and returned for
 // diagnostic purposes.
+//
+// It merges the `errors` sections too (PRD §2.5, MergeErrorsSections): spec.Errors becomes the
+// chain's effective section, a new value, so the section a catalog holds is never changed. A section
+// the merge refuses is no expansion error: the chain's apis expand as before, and the boot check
+// refuses its policy (specvalidate.Chain).
 func DoExpandSpec(
 	ctx context.Context,
 	spec *Spec,
@@ -30,6 +35,7 @@ func DoExpandSpec(
 	}
 
 	parentsCollections := map[CollectionData][]*ApiCollection{}
+	var parentsErrors []ParentErrors
 
 	if len(spec.Imports) != 0 {
 		// Accumulate every imported index in the inherit set.
@@ -64,6 +70,7 @@ func DoExpandSpec(
 			delete(depends, index)
 
 			parents = append(parents, imported)
+			parentsErrors = append(parentsErrors, ParentErrors{Index: index, Section: imported.Errors})
 			comma = ","
 		}
 
@@ -99,5 +106,6 @@ func DoExpandSpec(
 		return details, err
 	}
 
+	spec.Errors = MergeErrorsSections(spec.Index, spec.Errors, parentsErrors)
 	return details, nil
 }

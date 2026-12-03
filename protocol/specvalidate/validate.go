@@ -2,11 +2,12 @@
 // MAG-5604): it checks a spec's `errors` section against the contract, reading every list it
 // enforces from the router (common, keeper) rather than keeping its own.
 //
-// This is the per-section part of §4: the schema, §4.1's vocabulary, names and row and shape
-// rules, §4.2's verdicts, §4.3's matches, and §4.5's table. What reads a chain's effective
-// (inherited) rows waits on the spec reader's inheritance (MAG-5606): one name with two classes, a
-// migrated verdict's flags, the write-safety replay and a parent's matcher reaching a descendant's
-// stateful api. So do §4.4's source evidence and a gRPC shape's bundled method (MAG-5848).
+// Per section (Section): the schema, §4.1's vocabulary, names and row and shape rules, a migrated
+// verdict's class against the router's flags, a gRPC shape's bundled methods, §4.2's verdicts, §4.3's
+// matches, §4.4's source (origin and pin) and §4.5's table. Over a chain's effective rows, its imports'
+// included, as the router resolves them (spectypes.ResolveErrors, MAG-5606; Chain): §2.5's graph
+// errors with one name given two classes, the write-safety replay (§4.4) and an inherited row's write
+// verdict reaching a stateful api its declaring spec doesn't have (MAG-5848).
 //
 // The router runs the same rules at boot (Chain, PRD §5.6; MAG-5847): a chain whose section, or an
 // imported spec's section, breaks them runs on the router's own rules.
@@ -205,6 +206,34 @@ func (v *validator) checkInterface(item, rule, apiInterface string) {
 	}
 }
 
+// source checks a row's or shape's source (PRD §4.4): present, on the router's allowlist of origins,
+// pinned to a tag or commit (sourceProblem).
+func (v *validator) source(item, source string) {
+	if source == "" {
+		v.add(item, "2.2/source", ReasonRuleViolation, "a row or shape names its source: the node software's definition, pinned (§4.4)")
+		return
+	}
+	if problem := sourceProblem(source); problem != "" {
+		v.add(item, "4.4/source", ReasonRuleViolation, "%s: %s", source, problem)
+	}
+}
+
+// grpcShapeMethods checks a gRPC shape's methods (PRD §4.1): each is one whose definition the router
+// bundles (common.BundledGRPCMethods), the only replies whose fields its pointers can read; a shape
+// naming none would read every method's.
+func (v *validator) grpcShapeMethods(shape *spectypes.ErrorShape) {
+	bundled := common.BundledGRPCMethods()
+	if len(shape.Methods) == 0 {
+		v.add(shape.ID, "4.1/shape_grpc_method", ReasonRuleViolation, "a gRPC shape names its methods, each one whose definition the router bundles (MAG-5128)")
+		return
+	}
+	for _, method := range shape.Methods {
+		if !bundled[method] {
+			v.add(shape.ID, "4.1/shape_grpc_method", ReasonRuleViolation, "%s: the router bundles no definition of this method, so it can't read its replies' fields (MAG-5128)", method)
+		}
+	}
+}
+
 // unique reports the first value that repeats in a list the schema declares unique.
 func (v *validator) unique(item, rule string, values []string) {
 	seen := map[string]bool{}
@@ -228,6 +257,10 @@ func (v *validator) shape(shape *spectypes.ErrorShape) {
 	}
 	v.checkInterface(shape.ID, "4.1/shape_interface", shape.Interface)
 	v.unique(shape.ID, "2.4/methods", shape.Methods)
+	v.source(shape.ID, shape.Source)
+	if shape.Interface == spectypes.APIInterfaceGrpc {
+		v.grpcShapeMethods(shape)
+	}
 	if shape.Code == "" {
 		v.add(shape.ID, "2.4/code", ReasonRuleViolation, "a shape points at the chain's code")
 	}
@@ -272,9 +305,7 @@ func (v *validator) row(row *spectypes.ErrorRow) {
 	}
 	v.unique(id, "2.2/interface", []string(row.Interface))
 	v.unique(id, "2.2/methods", row.Methods)
-	if row.Source == "" {
-		v.add(id, "2.2/source", ReasonRuleViolation, "a row names its source: the node software's definition, pinned (§4.4)")
-	}
+	v.source(id, row.Source)
 	if row.Scope != "" && !oneOf(row.Scope, scopes) {
 		v.add(id, "2.2/scope", ReasonRuleViolation, "scope %q: read, write or both", row.Scope)
 	}
@@ -418,7 +449,7 @@ func (v *validator) verdict(row *spectypes.ErrorRow) {
 	if row.Error == "" {
 		return
 	}
-	routerError, registered := common.RouterErrorByName(row.Error)
+	routerError, registered := routerErrorByName(row.Error)
 	if registered {
 		if reason := forbiddenVerdict(routerError, row); reason != "" {
 			v.add(id, "4.2/error", ReasonRuleViolation, "%s: %s", row.Error, reason)
@@ -442,6 +473,15 @@ func (v *validator) verdict(row *spectypes.ErrorRow) {
 // keeps the C3 and not_found answerRow requires, whatever verdict it names.
 func (v *validator) registeredClass(row *spectypes.ErrorRow, routerError *common.RouterError) {
 	id := row.ID
+	if routerError.Class != "" {
+		// A migrated verdict is checked against the router's flags while the router still carries it
+		// (PRD §4.1, Steps 1 and 2): its declaration is what a row must give, and it must be the class
+		// the flags give, or the row's class means something the relay path won't do.
+		if flagsClass, ok := common.ClassOfFlags(routerError); !ok || flagsClass != routerError.Class {
+			v.add(id, "4.1/migrated_flags", ReasonRuleViolation, "%s is registered as class %s, but the router's flags for it give %q: the router's definition and its declaration disagree, so no row can name it", row.Error, routerError.Class, flagsClass)
+			return
+		}
+	}
 	if routerError.Class == "" {
 		if !row.Answer && (row.Class != "" || row.Reason != "") {
 			v.add(id, "4.1/class", ReasonRuleViolation, "%s declares no class where it is registered (the router relies on it, or its family's table has not moved): a row naming it gives none", row.Error)
@@ -456,6 +496,10 @@ func (v *validator) registeredClass(row *spectypes.ErrorRow, routerError *common
 		v.add(id, "4.1/reason", ReasonRuleViolation, "%s is registered as %s %s: the row gives reason %q", row.Error, routerError.Class, routerError.Reason, row.Reason)
 	}
 }
+
+// routerErrorByName is the registry's lookup (common.RouterErrorByName); a test swaps it for a verdict
+// the registry can't hold, one whose flags and declaration disagree.
+var routerErrorByName = common.RouterErrorByName
 
 // forbiddenVerdict is why no row may name routerError (§4.2), "" when one may.
 func forbiddenVerdict(routerError *common.RouterError, row *spectypes.ErrorRow) string {

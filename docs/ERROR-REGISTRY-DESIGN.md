@@ -211,6 +211,15 @@ Each router error has:
 - **Retryable** (bool): Whether the error warrants retry on a different provider
 - **Description** (string): Human-readable explanation
 
+A verdict name is either a registered router verdict, with the code above, or **a chain's own**,
+defined in its lava-specs spec by a row that gives it a class and reason (PRD
+`PER-CHAIN-ERROR-CLASSIFICATION-PRD.md` §2.3; MAG-5606). A chain's own verdict has no number: it is
+named in logs, metrics (`smartrouter_errors_total{error_name}`) and `relay_end` like any other, its
+flags follow its class (C2 not retryable; C3 retryable on the data-scope or capability axis; C4 the
+rate limit; C5 the node at fault), and it equals no other verdict under `errors.Is`. Because a chain
+may give one name another class than its parent does, one `error_name` can carry a different
+`retryable` per `chain_id`.
+
 ### Visibility Scope
 Router error codes are **internal only** — they live within the router protocol layer:
 - **Smart Router path:** Between router and endpoint (user and node never see router codes)
@@ -1150,13 +1159,14 @@ text is what the check found, and the shape Step 1 writes for it will give it it
 not in their place: `common.ClassifyRecord` gives those rows the same inputs from the record (the
 body code or the status, the status put back ahead of the text on a JSON-RPC non-2xx), and
 `TestClassifyRecordKeepsTheLegacyFixturesVerdicts` holds every legacy fixture to it. The spec rows
-that match the record are MAG-5606's; the switch that lets them classify is MAG-5609's. The spec's
+that match the record are read beside the router's rows (MAG-5606), and the switch lets them classify
+(MAG-5609): see §12. The spec's
 `errors` section (`spectypes.ErrorsSection`: rows, shapes, `write_rows`, `plain_text`, `inherit`) is
 decoded and carried on `Spec.Errors`, and validated at boot with `cmd/specvalidate`'s rules
 (lava-specs CI is to run them too): a section that fails, or one a chain imports, is replaced by a
 refused section, with no rows or shapes and none inherited, before the parser reads the spec
-(`specvalidate.Chain`, `smartrouter_spec_policy_fallback`; MAG-5847). It is not yet inherited
-(MAG-5606).
+(`specvalidate.Chain`, `smartrouter_spec_policy_fallback`; MAG-5847). Spec expansion merges it with
+the sections the chain imports (§12).
 
 **Answer rows** (`common.MatchAnswerRow`, PRD §2.2 `answer: true`) read a reply's answer rather than
 an error: a success row (`write: took_it`) or a not-found row (`C3 not_found`) names its methods and
@@ -1213,9 +1223,8 @@ body text beginning `HTTP 503: ` under a 200 is read there, not at `status`.
 only a gateway's, D12), as a name the gRPC status (`GRPCStatusCodeNamed`); `code` by JSON type and
 value; `contains` case-insensitively and `regex` (RE2) on the text, or on the detail with `field:
 detail` (a null or absent detail matches nothing); `path` on GraphQL as false, true or a root field.
-A row with no match key is inert. A row's `error` names a registry error (`RouterErrorByName`); a row
-with only a class leaves `Verdict.RouterError` nil (`Classified()` says `UNKNOWN_ERROR`), and what the
-router does with a chain's own class is MAG-5606's.
+A row with no match key is inert. A row's `error` names a registry error (`RouterErrorByName`) or the
+chain's own verdict, which the chain's policy defines (`ChainErrorPolicy.VerdictOf`, §12).
 
 **The XRP rows** (§5.5): `xrpFirstRows` run ahead of the family table in `ClassifyError` and at
 `xrp_first` in `ClassifyInOrder`; the `te[fmlr]…` catch-all stays in the family table, after the spec
@@ -1229,3 +1238,49 @@ main already gives that verdict or with the ticket that changes it and the case 
 form; `TestClassificationOrderKeepsTodaysVerdicts` holds Bitcoin's `-26` fee text, Agave's
 `-32005` "behind by 429 slots" and a rate-limit phrase inside gRPC 3/5/10/11/12 to their code rows;
 `TestClassificationOrderXRPRows` the XRP rows at their stages.
+
+## 12. The spec reader, the side by side and the switch (MAG-5606, MAG-5848, MAG-5609; PRD §2.5, §4, §7)
+
+**Inheritance.** `DoExpandSpec` merges a chain's `errors` section with its imports' as it merges the
+api collections (`spectypes.MergeErrorsSections`): the chain's new rows first, then each import's rows
+in import order, a replaced row in its parent row's place, a disabled one dropped, a diamond's rows
+once; shapes the same way whatever `inherit` says; `plain_text` adds the imports' methods;
+`write_rows` is the chain's own. The expanded spec carries the result, a new value: a catalog's
+section never changes. `spectypes.ResolveErrors` gives the same result from unexpanded specs, for the
+validator and the family check. A graph error (two imports defining one id differently, a disabling
+entry naming nothing, one name with two classes, an import cycle) never fails the expansion: the boot
+check refuses the chain's policy, `rule_violation` for the spec whose merge found it and
+`dependency_invalid` for its dependants.
+
+**The policy.** The boot registers each chain's effective section as its policy
+(`common.ChainErrorPolicy`, `RegisterChainErrorPolicy`); a refused section, or one with no rows and no
+shapes, registers none. The chain's own verdicts live there, never in the registry (its maps are
+init-only, and `registerError` refuses a second definition of a name). A row naming a registered
+verdict resolves to the router's own `*RouterError`, the pointer its logic compares. Records are read
+through the chain's shapes, its imports' included, and a REST api is named verb and route
+(`ErrorRowMethod`). The ten Cosmos broadcast refusal rows run as a router stage ahead of the spec rows
+(`StageCosmosRefusal`, decided 29 Nov): they read the checker's text, which a shape would replace.
+
+**The side by side.** On every node error the results manager compares the chain's spec rows with
+the family rows at the family stage, the same stages ahead of it on both sides
+(`CompareAtFamilyStage`): `smartrouter_spec_error_rows_hits_total` per row, and
+`smartrouter_spec_error_rows_mismatch_total` with `kind` `differ`, `code_only` (a family row the spec
+lacks, counted even when the transport rows give the same verdict) or `spec_only`. Only the six tables
+Step 1 moved are the family stage (`SpecRowFamilies`); Tron, Stellar and Aptos stay.
+
+**The validator over effective rows** (`specvalidate.Chain`, the same in lava-specs CI): a source on
+the router's allowlist (`SourceOrigins`), pinned to a tag or commit; a gRPC shape only on a method whose
+definition the router bundles (none until MAG-5128); a migrated verdict's class against the router's
+flags; the write-safety replay of the router's evidence (`common.WriteSafetyEvidence`) through each
+chain's rows as write copies; and a parent's write verdict that reaches a stateful api only a
+descendant has, which the descendant restates or disables.
+
+**The switch** (`--spec-error-rows-stage`, `common.SpecRowsStage`): `shadow` (default) counts the spec
+rows and acts on none; `reads` lets them decide reads, ahead of the family table, in the results
+manager and in each sender (the JSON-RPC status pass, MAG-1870, still runs after them); `all` reads
+and writes, and a chain's `write_rows` acts on the interfaces it declares
+(`smartrouter_spec_write_rows`). Only a policy from the specs the router's image bundles acts (PRD §5.4,
+MAG-5601): with a bundle every chain's section is the bundled one, whatever `--use-static-spec` source
+its apis came from; a router without a bundle (outside its image) counts its sources' rows and never
+uses them, and its boot warns when the stage is past `shadow`. The family tables stay in code at every stage; they go in the release
+after `all` passes its canary.

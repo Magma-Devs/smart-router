@@ -61,6 +61,31 @@ func classifyDirectRPCErrorIn(err error, scope common.ChainScope, transport comm
 	return classified, common.NewRouterErrorWrapping(retryVerdict(err, classified, scope, transport), err)
 }
 
+// classifyDirectRPCErrorWithSpecRows is classifyDirectRPCErrorIn, on the JSON-RPC table, with the
+// chain's spec rows in the family rows' place where the switch lets them act (MAG-5609). An upstream's
+// JSON-RPC 5xx carries the
+// node's error in its body; a spec row that reads it gives the verdict, and the retry rules after the
+// rows still apply (retryVerdict): a caller's mistake inside a 5xx ends the read, also when a spec row
+// names it, and any other verdict fails over by the status, as on main until MAG-5248 item 5.
+func classifyDirectRPCErrorWithSpecRows(err error, scope common.ChainScope, request specRowsRequest) (*common.RouterError, error) {
+	const transport = common.TransportJsonRPC
+	var httpErr *routersession.HTTPStatusError
+	if errors.As(err, &httpErr) && len(httpErr.Body) > 0 {
+		policy := common.ChainErrorPolicyOf(request.chainID)
+		if policy.ActsOn(request.ctx.IsWrite) {
+			if records := chainlib.RecordsFromUpstreamBody(policy.Section(), request.apiInterface, request.ctx.Method, httpErr.StatusCode, httpErr.Body); len(records) > 0 {
+				ctx := request.ctx
+				ctx.Body = httpErr.Body
+				if verdict, acts := policy.ActingVerdict(common.ChainScopeOf(request.chainID), records[0], ctx); acts {
+					classified := verdict.Classified()
+					return classified, common.NewRouterErrorWrapping(retryVerdict(err, classified, scope, transport), err)
+				}
+			}
+		}
+	}
+	return classifyDirectRPCErrorIn(err, scope, transport)
+}
+
 // retryVerdict is the verdict an attempt's error carries into retry, failover and the client
 // reply. It is the classification, which reads a status error's JSON-RPC body, except for one case:
 // a body that would end the relay where its status alone would not. Such an attempt keeps its

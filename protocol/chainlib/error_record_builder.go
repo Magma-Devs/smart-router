@@ -15,8 +15,9 @@ import (
 // interface's standard place; otherwise one record whose text is checkerText, what the checker found
 // (a chain's reply check in router code: XRPL's engine result, Tendermint's response code, Cosmos'
 // tx_response on REST; or the checker's own words for a malformed body), so the record says what the
-// router acted on. policy is the chain's error policy, whose shapes say where its errors sit; nil
-// until MAG-5606 resolves one per chain, so today only the standard places are read.
+// router acted on. policy is the chain's effective error section (common.ChainErrorPolicyOf), whose
+// shapes say where its errors sit, its imports' included (PRD §2.4, §2.5); nil for a chain on the
+// router's own rules, whose replies are read in the standard places only.
 //
 // The record is built beside today's classifier inputs, not in their place: the flags on the result
 // keep their verdict, and ClassifyRecord gives the router's rows the same inputs from the record.

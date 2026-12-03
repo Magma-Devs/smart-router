@@ -45,6 +45,12 @@ const (
 	// rows, the family's rows keyed by interface (chainInterfaceErrorMappings), and the transport
 	// rows with their status rows (ClassifyRecord).
 	StageRouterRows
+	// StageCosmosRefusal is the router stage the ten Cosmos broadcast refusal rows run as, ahead of the
+	// chain's spec rows (cosmosTxRefusalRows; MAG-5606, decided 2026-11-29): they read the text the
+	// broadcast checker writes ("cosmos tx refused: code N, codespace …"), which a shape would replace
+	// with the raw_log, so they can't wait for the family stage. Appended last: a stage's number says
+	// nothing about its place in the order.
+	StageCosmosRefusal
 )
 
 func (s Stage) String() string {
@@ -61,6 +67,8 @@ func (s Stage) String() string {
 		return "spec_row"
 	case StageRouterRows:
 		return "router_rows"
+	case StageCosmosRefusal:
+		return "cosmos_refusal"
 	default:
 		return "none"
 	}
@@ -118,6 +126,9 @@ func ClassifyInOrderIn(policy *spectypes.ErrorsSection, scope ChainScope, record
 	}
 	if routerError, ok := classifyXRPFirst(family, record); ok {
 		return Verdict{Stage: StageXRPFirst, RouterError: routerError}
+	}
+	if routerError, ok := classifyCosmosRefusal(family, record); ok {
+		return Verdict{Stage: StageCosmosRefusal, RouterError: routerError}
 	}
 	if policy != nil {
 		if row, ok := MatchErrorRow(policy.Rows, record, ctx.Method, ctx.IsWrite); ok {
@@ -231,6 +242,32 @@ func specRowVerdict(stage Stage, row *spectypes.ErrorRow) Verdict {
 		}
 	}
 	return verdict
+}
+
+// classifyCosmosRefusal runs the ten Cosmos broadcast refusal rows (cosmosTxRefusalRows) as the
+// router stage ahead of the chain's spec rows (StageCosmosRefusal), with the inputs the family table
+// reads them with (routerRowInputs) and its rule for an application's own text. The family table
+// opens with the same rows, so a chain without spec rows gets the verdict it got before the stage.
+// They read the record's text, which is the broadcast checker's when no shape read the reply: a shape
+// would put the raw_log there and the code on the record, for the chain's code rows to read, and
+// lava-specs carries no Cosmos broadcast shape until a shape's `when` can say "code ≠ 0 and height 0"
+// (Avi, 29 Nov: a BLOCK-mode transaction that ran and failed is no refusal).
+func classifyCosmosRefusal(family ChainFamily, record ErrorRecord) (*RouterError, bool) {
+	if family != ChainFamilyCosmosSDK {
+		return nil, false
+	}
+	_, code, message := routerRowInputs(record)
+	fromApplication := applicationText(message)
+	lowered := strings.ToLower(message)
+	for _, mapping := range cosmosTxRefusalRows {
+		if fromApplication && speaksForTheNode(mapping.RouterError) {
+			continue
+		}
+		if matchMapping(mapping.Matcher, code, message, lowered) {
+			return mapping.RouterError, true
+		}
+	}
+	return nil, false
 }
 
 // classifyXRPFirst runs the router-owned XRP rows that come ahead of the chain's spec rows (PRD
