@@ -1,8 +1,8 @@
 package common
 
 import (
+	"encoding/json"
 	"regexp"
-	"strings"
 )
 
 // ---------------------------------------------------------------------------
@@ -21,12 +21,17 @@ import (
 // Only the rows listed here claim a reply, each one a chain's structured error identified by its own
 // error code, never by free text. A body no row here reads keeps NODE_UNLISTED_SERVER_ERROR.
 //
-// A 500 is claimed the same way, by the family's REST chain rows (chainInterfaceErrorMappings): the
-// rows that read what one node software writes in its body. The Cosmos gateway, the Sidecar and
-// MultiversX answer a caller's mistake, or "I do not hold that", with a 500 (a pruned height, an
-// unknown block hash), and those rows already file it with a verdict that excuses the endpoint.
-// Unclaimed, the session release read the status and scored the endpoint for it anyway (MAG-4061).
-// A 500 no such row reads, empty, HTML or unexplained, keeps NODE_INTERNAL_ERROR and stays scored.
+// A JSON 500 is claimed whenever its verdict excuses the endpoint (MAG-4061), by whichever row
+// reads it: a REST chain row (the Cosmos gateway's pruned height, the Sidecar's unknown block hash),
+// a family row (Cosmos's account sequence mismatch on a simulate) or a generic one. The node answered
+// about the request, and unclaimed, the session release read the status and scored the endpoint for
+// it anyway. This is the rule JSON-RPC already keeps for a 5xx with a body (answerInsideStatusError,
+// MAG-5674). A 500 whose verdict blames the endpoint, NODE_INTERNAL_ERROR for an unexplained body,
+// keeps that verdict and stays scored.
+//
+// Only a JSON body is claimed, under any status. The rows read free text, so a proxy's HTML or plain
+// text page that quotes a row's words ("transaction not found" in a stack trace) would otherwise be
+// served as the node's answer and excused.
 
 // aptosErrorPrefix starts every message AptosErrorMessage writes.
 const aptosErrorPrefix = "aptos error "
@@ -49,7 +54,7 @@ func aptosError(errorCode string) ErrorMatcher {
 // names only: the statuses ChainClaimsServerErrorReply claims a reply under. A row here then decides
 // only the replies it claims. Under any other status (a 503, a 4xx) the reply gets the verdict any
 // chain's would, and the session release, which reads that status, agrees with it. A 500 is
-// claimed by the REST chain rows instead (ChainClaimsServerErrorReply), never by a row here.
+// claimed by its verdict instead (ChainClaimsServerErrorReply), never by a row here.
 type underUnlistedServerStatus struct{ ErrorMatcher }
 
 func (m underUnlistedServerStatus) Matches(errorCode int, errorMessage string) bool {
@@ -78,15 +83,19 @@ var chainServerErrorReplyRows = map[ChainFamily][]errorMapping{
 	ChainFamilyAptos: aptosServerErrorRows,
 }
 
-// ChainClaimsServerErrorReply reports whether a REST reply under statusCode, read as message, is the
-// node's own error by one of its chain's rows: statusCode is a 500 and a REST chain row of the family
-// reads the message, or statusCode is a 5xx no status row names and a row in chainServerErrorReplyRows
-// matches. The relay path then serves the reply as the node's answer rather than taking the status as
-// a transport failure, and the session is scored by the row's verdict rather than by the status.
-func ChainClaimsServerErrorReply(family ChainFamily, statusCode int, message string) bool {
+// ChainClaimsServerErrorReply reports whether a REST reply under statusCode, with body read as message,
+// is the node's own answer: body is JSON, and either statusCode is a 500 whose verdict does not put
+// the endpoint at fault, or statusCode is a 5xx no status row names and a row in
+// chainServerErrorReplyRows matches. The relay path then serves the reply as the node's answer rather
+// than taking the status as a transport failure, and the session is scored by the verdict rather
+// than by the status.
+func ChainClaimsServerErrorReply(family ChainFamily, statusCode int, body []byte, message string) bool {
+	if !json.Valid(body) {
+		return false
+	}
 	if statusCode == 500 {
-		verdict, _ := chainInterfaceVerdict(chainInterfaceErrorMappings, family, TransportREST, statusCode, message, strings.ToLower(message), applicationText(message))
-		return verdict != nil
+		verdict := ClassifyError(nil, family, TransportREST, statusCode, message)
+		return verdict != nil && verdict != RouterErrorUnknown && !verdict.EndpointAtFault()
 	}
 	rows, found := chainServerErrorReplyRows[family]
 	if !found || !isUnlistedServerStatus(statusCode) {
