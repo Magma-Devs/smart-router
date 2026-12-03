@@ -483,6 +483,30 @@ exceptions are a WebSocket message answered successfully and a gRPC stream opene
 replies carry no GUID, so their events, though kept, are found only through `/debug/logs`. Their
 error replies do carry it, as `Error_GUID` or in the gRPC status text.
 
+### Provider request identifiers
+
+`Router-Provider-Request-Id` is the upstream's response identifier for the copy returned to the
+client. It is independent of the caller's `X-Request-Id` and the router's `Router-Guid`. The router
+reads `X-Request-Id`, then `Request-Id` (case insensitive), before applying the normal upstream
+response-header allowlist. For unary gRPC, headers take precedence over trailers. Successful
+gRPC calls return the normalized identifier in response metadata; an error returns it in trailers
+(read with `grpc.Trailer(&md)`). The HTTP interfaces return it as an HTTP response header.
+
+When a retry reaches another provider, the header describes the returned copy. The `relay_end`
+event carries that value as `upstream_request_id`; each listed attempt and the existing per-attempt
+log line carry their own value under the same name, including upstream status, parsing and body-read
+failures after headers arrived. Successful attempts keep their existing debug log level.
+An event for one successful read keeps its compact shape without an `attempts` array.
+
+The identifier is optional: providers without either response field, connections failing before
+headers arrive, subscription frames without per-message metadata, and cached responses carry none.
+Cache entries never supply an earlier request's identifier, even if a spec passes a raw ID header.
+The router ignores a provider's claimed `Router-Provider-Request-Id`, ambiguous duplicate values,
+and unsafe values. Accepted values are at most 128 bytes of ASCII letters, digits, `-`, `_`, `.`,
+or `:`, and must pass the existing secret redactor unchanged. No body, URL, node ID or edge ID is
+used as a substitute. Browser clients needing this response header must add it to their deployment's
+existing `--cors-expose-headers` list; this feature does not change CORS policy.
+
 ### The answers one request received (`/debug/relay-answers`)
 
 In debug mode (`--debug-address`), `GET /debug/relay-answers?request_id=<Router-Guid>` lists the
