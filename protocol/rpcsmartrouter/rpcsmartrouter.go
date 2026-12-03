@@ -374,6 +374,7 @@ func (rpsr *RPCSmartRouter) Start(ctx context.Context, options *rpcSmartRouterSt
 		return utils.FormatError("failed loading specs", specErr)
 	}
 	publishSpecSource(smartRouterMetricsManager, options.specCatalog)
+	publishBuildInfo(smartRouterMetricsManager, options.specCatalog)
 
 	var wg sync.WaitGroup
 	parallelJobs := len(options.rpcEndpoints)
