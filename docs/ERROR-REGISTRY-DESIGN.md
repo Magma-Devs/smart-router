@@ -11,6 +11,18 @@ retry limit. A JSON-RPC body inside that refused HTTP response can reuse a code
 such as `-32005`; it does not make the transport rate limit permanent. A JSON-RPC
 error in an HTTP 200 response keeps its registry retry verdict.
 
+Canonical EVM block tracing has one method-specific exception: an HTTP 200,
+JSON-RPC `-32000` response beginning `tracing failed: nonce too high:` from
+`debug_traceBlockByNumber` or `debug_traceBlockByHash` is treated as a retryable
+node internal error. These methods fetch an existing block and replay its
+transactions against the node's state ([Geth tracing documentation](https://geth.ethereum.org/docs/developers/evm-tracing)).
+The inference is that another endpoint may reconstruct that block successfully;
+the router does not validate the provider's underlying state. The live and cache
+paths use the same rule and preserve the original response bytes. Existing retry
+limits still apply. Transaction submission, trace calls, caller-supplied block
+bytes, other nonce messages, JSON-RPC batches and non-200 responses keep their
+existing verdicts.
+
 ### Reserved Codes
 
 | Code | Name | Description | Retryable |
