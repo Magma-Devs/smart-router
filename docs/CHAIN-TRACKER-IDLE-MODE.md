@@ -80,9 +80,11 @@ round trip of extra latency). `5m` is a reasonable starting point.
 Fixed values: the wake wait cap is 1 s; the minimum idle window is 10 s.
 
 Related settings: `--relays-health-interval` (default 5m) keeps running while idle and sends one
-request to one endpoint per interval without waking the chain; `--epoch-duration` re-verification
-(one small request per endpoint per epoch) also continues; with `--enable-fork-detection` a wake
-also fetches block hashes, so it costs more per endpoint.
+request to one endpoint per interval without waking the chain. Full provider verification also
+continues on its independent `--verifications-interval` schedule (default 1h plus up to 2m of
+`--verifications-jitter`), including the checks required by each endpoint's capabilities.
+`--epoch-duration` only rotates sessions; it sends no verification requests. With
+`--enable-fork-detection` a wake also fetches block hashes, so it costs more per endpoint.
 
 ## What it costs and saves (measured locally)
 
@@ -107,10 +109,10 @@ also fetches block hashes, so it costs more per endpoint.
   chain awake permanently.
 - The first request after a long pause is routed once the first endpoint is re-polled (or after
   1 s); endpoints whose wake poll has not landed yet are treated as lagging for that request.
-- A **disabled endpoint does not recover while idle.** Re-enabling it needs fresh polls, and idle
-  mode skips them. It recovers at the next epoch boundary (every endpoint is re-enabled each
-  epoch, 15 min by default), when a request it is lent as the last chance succeeds (MAG-4232), or
-  through the normal probe re-enable after the wake.
+- A **disabled endpoint cannot recover through normal tracker polls while they are paused.**
+  Recovery can come from a successful periodic full verification, the existing proactive health
+  path, a successful last-chance relay (MAG-4232), or fresh heartbeat/wake polls followed by the
+  normal probe re-enable. Epoch rotation alone does not clear disabled endpoint health.
 
 ## Observing it
 
