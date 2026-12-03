@@ -253,7 +253,7 @@ func (apil *JsonRPCChainListener) Serve(ctx context.Context, cmdFlags common.Con
 			}
 		},
 		logReceived: func(ctx context.Context, guid uint64, msgSeed, dappID string, req httpRelayRequest, headers []pairingtypes.Metadata) {
-			utils.FormatInfo("Consumer received a new JSON-RPC request", receivedAttrs(ctx, guid,
+			utils.FormatDebug("Consumer received a new JSON-RPC request", receivedAttrs(ctx, guid,
 				utils.LogAttr("path", req.path),
 				utils.LogAttr("seed", msgSeed),
 				utils.LogAttr("body", req.loggedBody),

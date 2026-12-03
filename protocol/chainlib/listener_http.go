@@ -204,7 +204,7 @@ func receivedAttrs(ctx context.Context, guid uint64, attrs ...utils.Attribute) [
 // logReceivedWithSeedAfterDapp writes the received line the REST POST and GraphQL handlers share.
 func logReceivedWithSeedAfterDapp(message string) func(context.Context, uint64, string, string, httpRelayRequest, []pairingtypes.Metadata) {
 	return func(ctx context.Context, guid uint64, msgSeed, dappID string, req httpRelayRequest, headers []pairingtypes.Metadata) {
-		utils.FormatInfo(message, receivedAttrs(ctx, guid,
+		utils.FormatDebug(message, receivedAttrs(ctx, guid,
 			utils.LogAttr("path", req.path),
 			utils.LogAttr("dappID", dappID),
 			utils.LogAttr("msgSeed", msgSeed),

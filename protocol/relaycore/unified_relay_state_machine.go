@@ -654,15 +654,9 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 				}
 
 				output := sm.policy.Decide(sm.buildDecisionInput(false))
-				// A retry is the exceptional path — the common case is a single attempt that
-				// stops — and it is the one an operator needs in order to explain a slow or
-				// multi-provider relay from production INFO logs. Log those at INFO; leave the
-				// ordinary Stop at DEBUG so steady-state traffic stays quiet.
-				logDecision := utils.FormatDebug
-				if output.Action != ActionStop {
-					logDecision = utils.FormatInfo
-				}
-				logDecision("[StateMachine] policy.Decide",
+				// Each retry and its batch are in the relay's relay_end (attempts[].batch,
+				// stop_reason), which is written at every level.
+				utils.FormatDebug("[StateMachine] policy.Decide",
 					utils.LogAttr("GUID", sm.ctx),
 					utils.LogAttr("action", output.Action),
 					utils.LogAttr("reason", output.Reason),
@@ -711,7 +705,7 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 				// request. So stop here and let the final evaluation report the unmet quorum (MAG-3993).
 				// While a provider from any other group could still complete a quorum, keep waiting.
 				if sm.selection == CrossValidation && sm.resultsChecker != nil && sm.resultsChecker.CrossValidationMissingOnlyGroups() {
-					utils.FormatInfo("[StateMachine] cross-validation stopped at the attempt window: agreement reached, but the providers from the missing groups have not answered",
+					utils.FormatDebug("[StateMachine] cross-validation stopped at the attempt window: agreement reached, but the providers from the missing groups have not answered",
 						utils.LogAttr("GUID", sm.ctx),
 						utils.LogAttr("attemptWindow", relayTimeout),
 						utils.LogAttr("processingTimeout", processingTimeout),

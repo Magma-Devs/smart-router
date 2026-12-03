@@ -444,8 +444,8 @@ func (apil *GrpcChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 
 		grpcHeaders := convertToMetadataMapOfSlices(metadataValues)
 		// The headers are redacted only for a line that is written.
-		if utils.IsInfoEnabled() {
-			utils.FormatInfo("in <<< GRPC Relay ",
+		if utils.IsDebugEnabled() {
+			utils.FormatDebug("in <<< GRPC Relay ",
 				utils.LogAttr("GUID", ctx),
 				utils.LogAttr(utils.KEY_REQUEST_ID, ctx),
 				utils.LogAttr(utils.KEY_TASK_ID, ctx),
