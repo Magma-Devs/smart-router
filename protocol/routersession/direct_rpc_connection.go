@@ -1711,7 +1711,7 @@ func (g *GRPCDirectRPCConnection) warmDescriptorCache() {
 		serviceDescriptor, err := resolveServiceFrom(descriptorSource, service)
 		// A failure the sweep's own budget caused is not the node's, and is not held
 		// against the service (noteLookupOutcome).
-		if ctx.Err() == nil {
+		if !warmBudgetSpent(ctx) {
 			g.resolver.noteLookupOutcome(service, err)
 		}
 		if err == nil {
@@ -1741,6 +1741,18 @@ func (g *GRPCDirectRPCConnection) warmDescriptorCache() {
 	if ctx.Err() == nil {
 		g.keepWarmSnapshot(descriptorSource)
 	}
+}
+
+// warmBudgetSpent reports whether the warm-up's budget has run out: ctx is done, or its
+// deadline has passed though ctx has yet to say so. The deadline travels with each lookup
+// (grpc-timeout), and the node's copy of it can end the lookup a moment before ctx is
+// done; that lookup was cut off by the budget too.
+func warmBudgetSpent(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return true
+	}
+	deadline, ok := ctx.Deadline()
+	return ok && !time.Now().Before(deadline)
 }
 
 // keepWarmSnapshot builds the reflection snapshot from the warm-up's own session
