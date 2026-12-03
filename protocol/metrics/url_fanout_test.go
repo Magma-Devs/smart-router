@@ -90,6 +90,14 @@ func TestRecordBlockFetch_FansOutAcrossSharedURL(t *testing.T) {
 	bp2 := testutil.ToFloat64(m.endpointFetchLatestSuccess.WithLabelValues("BASE", "jsonrpc", "blockpi2"))
 	require.Equal(t, float64(1), bp1, "blockpi1 must be incremented")
 	require.Equal(t, float64(1), bp2, "blockpi2 must be incremented")
+
+	// isLatest=false: a block-by-number fetch, its outcome on the fetch_block pair.
+	m.RecordBlockFetch("BASE", "jsonrpc", sharedURL, false, true)
+	m.RecordBlockFetch("BASE", "jsonrpc", sharedURL, false, false)
+	for _, provider := range []string{"blockpi1", "blockpi2"} {
+		require.Equal(t, float64(1), testutil.ToFloat64(m.endpointFetchBlockSuccess.WithLabelValues("BASE", "jsonrpc", provider)), provider)
+		require.Equal(t, float64(1), testutil.ToFloat64(m.endpointFetchBlockFails.WithLabelValues("BASE", "jsonrpc", provider)), provider)
+	}
 }
 
 // TestRecordTrackerRequest_PartialManagerIsSafe: a manager without the tracker-request counter

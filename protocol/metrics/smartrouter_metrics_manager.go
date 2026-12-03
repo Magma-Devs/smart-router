@@ -91,20 +91,19 @@ type SmartRouterMetricsManager struct {
 	crossValidationRecordDroppedTotalMetric         *prometheus.CounterVec // smartrouter_cross_validation_record_dropped_total {spec, apiInterface} — the async compliance-record write queue was full; the same gap is independently visible as a hole in the record Seq sequence itself (MAG-2787)
 
 	// Incident group metrics
-	incidentNodeErrorsTotalMetric     *prometheus.CounterVec   // smartrouter_node_errors_total         {spec, apiInterface, provider_address, method}
-	incidentNodeResultsTotalMetric    *prometheus.CounterVec   // smartrouter_node_results_total        {spec, apiInterface, provider_address, method}
-	incidentProtocolErrorsTotalMetric *prometheus.CounterVec   // smartrouter_protocol_errors_total     {spec, apiInterface, provider_address, method}
-	incidentRetriesTotalMetric        *prometheus.CounterVec   // smartrouter_retries_total             {spec, apiInterface, method}
-	incidentRetriesSuccessMetric      *prometheus.CounterVec   // smartrouter_retries_success_total     {spec, apiInterface, method}
-	incidentRetriesFailedMetric       *prometheus.CounterVec   // smartrouter_retries_failed_total      {spec, apiInterface, method}
-	incidentRetryAttemptsHistogram    *prometheus.HistogramVec // smartrouter_retry_attempts            {spec, apiInterface, method}
-	incidentConsistencyTotalMetric    *prometheus.CounterVec   // smartrouter_consistency_total         {spec, apiInterface, method}
-	incidentConsistencySuccessMetric  *prometheus.CounterVec   // smartrouter_consistency_success_total {spec, apiInterface, method}
-	incidentConsistencyFailedMetric   *prometheus.CounterVec   // smartrouter_consistency_failed_total  {spec, apiInterface, method}
-	incidentHedgeTotalMetric          *prometheus.CounterVec   // smartrouter_hedge_total               {spec, apiInterface, method}
-	incidentHedgeSuccessMetric        *prometheus.CounterVec   // smartrouter_hedge_success_total       {spec, apiInterface, method}
-	incidentHedgeFailedMetric         *prometheus.CounterVec   // smartrouter_hedge_failed_total        {spec, apiInterface, method}
-	incidentHedgeAttemptsHistogram    *prometheus.HistogramVec // smartrouter_hedge_attempts            {spec, apiInterface, method}
+	incidentNodeErrorsTotalMetric    *prometheus.CounterVec   // smartrouter_node_errors_total         {spec, apiInterface, provider_address, method}
+	incidentNodeResultsTotalMetric   *prometheus.CounterVec   // smartrouter_node_results_total        {spec, apiInterface, provider_address, method}
+	incidentRetriesTotalMetric       *prometheus.CounterVec   // smartrouter_retries_total             {spec, apiInterface, method}
+	incidentRetriesSuccessMetric     *prometheus.CounterVec   // smartrouter_retries_success_total     {spec, apiInterface, method}
+	incidentRetriesFailedMetric      *prometheus.CounterVec   // smartrouter_retries_failed_total      {spec, apiInterface, method}
+	incidentRetryAttemptsHistogram   *prometheus.HistogramVec // smartrouter_retry_attempts            {spec, apiInterface, method}
+	incidentConsistencyTotalMetric   *prometheus.CounterVec   // smartrouter_consistency_total         {spec, apiInterface, method}
+	incidentConsistencySuccessMetric *prometheus.CounterVec   // smartrouter_consistency_success_total {spec, apiInterface, method}
+	incidentConsistencyFailedMetric  *prometheus.CounterVec   // smartrouter_consistency_failed_total  {spec, apiInterface, method}
+	incidentHedgeTotalMetric         *prometheus.CounterVec   // smartrouter_hedge_total               {spec, apiInterface, method}
+	incidentHedgeSuccessMetric       *prometheus.CounterVec   // smartrouter_hedge_success_total       {spec, apiInterface, method}
+	incidentHedgeFailedMetric        *prometheus.CounterVec   // smartrouter_hedge_failed_total        {spec, apiInterface, method}
+	incidentHedgeAttemptsHistogram   *prometheus.HistogramVec // smartrouter_hedge_attempts            {spec, apiInterface, method}
 
 	// Cache group metrics (labels: spec, apiInterface, method, cache_tier; failed adds outcome)
 	cacheRequestsTotalMetric *prometheus.CounterVec   // smartrouter_cache_requests_total
@@ -571,10 +570,6 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 	m.incidentNodeResultsTotalMetric = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "smartrouter_node_results_total",
 		Help: "Client reads an RPC endpoint answered with a result rather than a node error. Not counted: a stateful request (a write, broadcast to every provider), the router's own health check, and an attempt that got no answer.",
-	}, incidentProviderLabels))
-	m.incidentProtocolErrorsTotalMetric = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name: "smartrouter_protocol_errors_total",
-		Help: "Total protocol errors (transport/timeout) encountered by the smart router.",
 	}, incidentProviderLabels))
 	m.incidentRetriesTotalMetric = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "smartrouter_retries_total",
@@ -1738,13 +1733,6 @@ func (m *SmartRouterMetricsManager) RecordCacheEntryWritten(chainId, apiInterfac
 		return
 	}
 	observeHistogram(m.cacheEntryBytesHistogram, float64(bodyBytes), chainId, apiInterface, m.normalizeMethodLabel(chainId, method))
-}
-
-func (m *SmartRouterMetricsManager) SetProtocolError(chainId string, apiInterface string, providerAddress string, method string) {
-	if m == nil {
-		return
-	}
-	incCounter(m.incidentProtocolErrorsTotalMetric, chainId, apiInterface, providerAddress, m.normalizeMethodLabel(chainId, method))
 }
 
 func (m *SmartRouterMetricsManager) RecordIncidentRetry(chainId string, apiInterface string, method string, count uint64, success bool) {
