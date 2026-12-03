@@ -360,6 +360,7 @@ func (rpsr *RPCSmartRouter) Start(ctx context.Context, options *rpcSmartRouterSt
 	}
 	options.specCatalog = specCatalog
 	publishSpecSource(smartRouterMetricsManager, specCatalog)
+	publishBuildInfo(smartRouterMetricsManager, specCatalog)
 
 	var wg sync.WaitGroup
 	parallelJobs := len(options.rpcEndpoints)
