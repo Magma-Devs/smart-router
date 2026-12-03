@@ -307,7 +307,7 @@ func TestUpdateEpoch_RepublishesSubscriptionEndpoints(t *testing.T) {
 
 	require.Empty(t, manager.endpointsSnapshot().primary, "booted dark")
 
-	rpsr.updateEpoch(context.Background(), 2)
+	rpsr.verifyAndUpdateEpochForTest(context.Background(), 2)
 
 	require.Len(t, rpsr.providerSessions[chainKey], 1, "promoted by the epoch re-verifier")
 	require.Len(t, manager.endpointsSnapshot().primary, 1, "and its ws:// URL joined the tier")

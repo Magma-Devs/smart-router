@@ -75,7 +75,7 @@ func TestUpdateEpoch_HealthResetFollowsReverify(t *testing.T) {
 			tier[chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{0: session}
 			rpsr.reverifyInputs[chainKey] = inputs
 
-			rpsr.updateEpoch(context.Background(), uint64(2))
+			rpsr.verifyAndUpdateEpochForTest(context.Background(), uint64(2))
 
 			// The first failure is under the demote threshold, so in every case the provider
 			// is still paired, on the same url: the state read here is the state it routes on.
@@ -107,7 +107,7 @@ func TestUpdateEpoch_FailedReverifyDisablesNothing(t *testing.T) {
 		},
 	}
 
-	rpsr.updateEpoch(context.Background(), uint64(2))
+	rpsr.verifyAndUpdateEpochForTest(context.Background(), uint64(2))
 
 	require.True(t, session.Endpoints[0].IsUsable(), "a url the relay path has not disabled stays usable")
 }
@@ -136,7 +136,7 @@ func TestUpdateEpoch_HealthResetIsPerProvider(t *testing.T) {
 		},
 	}
 
-	rpsr.updateEpoch(context.Background(), uint64(2))
+	rpsr.verifyAndUpdateEpochForTest(context.Background(), uint64(2))
 
 	require.False(t, failingEndpoint.IsUsable(), "the provider that failed keeps its disabled url")
 	require.True(t, passingEndpoint.IsUsable(), "the provider that passed is reset")
@@ -160,11 +160,11 @@ func TestUpdateEpoch_HealthResetReturnsWhenReverifyPasses(t *testing.T) {
 		},
 	}
 
-	rpsr.updateEpoch(context.Background(), uint64(2))
+	rpsr.verifyAndUpdateEpochForTest(context.Background(), uint64(2))
 	require.False(t, endpoint.IsUsable(), "the pass it failed leaves the url disabled")
 
 	verdict = nil
-	rpsr.updateEpoch(context.Background(), uint64(3))
+	rpsr.verifyAndUpdateEpochForTest(context.Background(), uint64(3))
 	require.True(t, endpoint.IsUsable(), "the pass it verified in resets the url")
 }
 
@@ -247,7 +247,7 @@ func TestUpdateEpoch_AStandaloneUrlThatLosesItsLastAddonStaysOut(t *testing.T) {
 	require.Equal(t, []string{provider.Name}, blocked(), "a request that picked the provider found its only url disabled, and blocked it")
 
 	up.become(path, upDebugHang)
-	rig.rpsr.updateEpoch(context.Background(), uint64(2))
+	rig.rpsr.verifyAndUpdateEpochForTest(context.Background(), uint64(2))
 
 	require.False(t, endpoint.IsUsable(), "the pass that took the url's last add-on leaves it disabled")
 	require.NotNil(t, rig.session(t, provider.Name), "one failed pass does not demote the provider")
@@ -255,7 +255,7 @@ func TestUpdateEpoch_AStandaloneUrlThatLosesItsLastAddonStaysOut(t *testing.T) {
 	require.Never(t, func() bool { return len(blocked()) == 0 }, 1500*time.Millisecond, 50*time.Millisecond,
 		"the release pass finds no usable url and leaves the provider blocked")
 
-	rig.rpsr.updateEpoch(context.Background(), uint64(3))
+	rig.rpsr.verifyAndUpdateEpochForTest(context.Background(), uint64(3))
 	require.Nil(t, rig.session(t, provider.Name), "the second failed pass in a row demotes it")
 	require.NotNil(t, rig.session(t, healthy.Name), "the healthy provider keeps its place")
 }

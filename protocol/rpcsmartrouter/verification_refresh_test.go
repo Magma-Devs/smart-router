@@ -1,0 +1,195 @@
+package rpcsmartrouter
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
+	"github.com/stretchr/testify/require"
+)
+
+// verifyAndUpdateEpochForTest retains the composite fixture of the earlier
+// orchestration suites: a completed full pass, followed by session rotation.
+func (rpsr *RPCSmartRouter) verifyAndUpdateEpochForTest(ctx context.Context, epoch uint64) {
+	rpsr.mu.Lock()
+	keys := make([]string, 0, len(rpsr.reverifyInputs))
+	for key := range rpsr.reverifyInputs {
+		keys = append(keys, key)
+	}
+	rpsr.mu.Unlock()
+	for _, key := range keys {
+		rpsr.reverifyChain(ctx, key, func() uint64 { return epoch })
+	}
+	rpsr.updateEpoch(ctx, epoch)
+}
+
+func TestReverificationSchedule(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var delays []time.Duration
+	passes := 0
+	runReverificationSchedule(ctx, time.Hour, 2*time.Minute, "instance", func(_ context.Context, delay time.Duration) bool {
+		delays = append(delays, delay)
+		return len(delays) <= 3
+	}, func() { passes++ })
+	require.Equal(t, 3, passes)
+	require.Len(t, delays, 4)
+	for i, delay := range delays {
+		require.Equal(t, time.Hour+reverificationJitter(2*time.Minute, "instance", uint64(i)), delay)
+	}
+	cancel()
+	runReverificationSchedule(ctx, time.Hour, 0, "", func(context.Context, time.Duration) bool { return true }, func() { t.Fatal("a cancelled loop must not probe") })
+	require.False(t, waitReverification(ctx, time.Hour), "cancellation interrupts the actual timer")
+}
+
+func TestReverificationJitterSpreadsReplicasAndCoLocatedRouters(t *testing.T) {
+	input := &chainReverifyInputs{rpcEndpoint: &routersession.RPCEndpoint{NetworkAddress: "127.0.0.1:3360"}}
+	seed := reverificationSeed("pod-0", "ETH1-jsonrpc", input)
+	require.Equal(t, seed, reverificationSeed("pod-0", "ETH1-jsonrpc", input))
+	require.NotEqual(t, seed, reverificationSeed("pod-1", "ETH1-jsonrpc", input))
+	require.NotEqual(t, seed, reverificationSeed("pod-0", "BASE-jsonrpc", input))
+	input.rpcEndpoint.NetworkAddress = "127.0.0.1:3361"
+	require.NotEqual(t, seed, reverificationSeed("pod-0", "ETH1-jsonrpc", input))
+	buckets := map[int]int{}
+	for i := 0; i < 80; i++ {
+		s := reverificationSeed(fmt.Sprintf("pod-%d", i), "ETH1-jsonrpc", input)
+		delay := reverificationJitter(2*time.Minute, s, 0)
+		require.GreaterOrEqual(t, delay, time.Duration(0))
+		require.Less(t, delay, 2*time.Minute)
+		buckets[int(delay/time.Second)]++
+	}
+	for _, size := range buckets {
+		require.Less(t, size, 8, "no second contains ten percent of this 80-instance fixture")
+	}
+	require.NotEqual(t, reverificationJitter(2*time.Minute, seed, 0), reverificationJitter(2*time.Minute, seed, 1))
+	require.Zero(t, reverificationJitter(0, seed, 0))
+}
+
+func TestReverificationScheduleValidation(t *testing.T) {
+	require.NoError(t, validateReverificationSchedule(time.Hour, 2*time.Minute))
+	require.NoError(t, validateReverificationSchedule(time.Hour, 0))
+	for _, pair := range [][2]time.Duration{{0, 0}, {-1, 0}, {time.Hour, -1}, {time.Duration(math.MaxInt64), time.Second}} {
+		require.Error(t, validateReverificationSchedule(pair[0], pair[1]))
+	}
+}
+
+func TestEpochRotationDoesNotProbeOrReviveDisabledURLs(t *testing.T) {
+	rig := newReverifyTestRig(t, "EPOCH_NO_PROBE", "127.0.0.1:3490")
+	session, endpoint := disabledReverifySession("provider@A")
+	rig.rpsr.providerSessions[rig.chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{0: session}
+	rig.rpsr.reverifyInputs[rig.chainKey] = &chainReverifyInputs{
+		rpcEndpoint: rig.endpoint, configuredStatic: []*routersession.RPCStaticProviderEndpoint{makeReverifyProvider("provider@A", rig.endpoint.ChainID)},
+		validateFn: func(context.Context, *routersession.RPCStaticProviderEndpoint) error {
+			t.Fatal("epoch rotation must send no verification request")
+			return nil
+		},
+	}
+	rig.rpsr.updateEpoch(context.Background(), 2)
+	require.False(t, endpoint.IsUsable())
+	require.Equal(t, uint64(2), rig.rpsr.providerSessions[rig.chainKey][0].GetPairingEpoch())
+}
+
+func TestEpochRotationDoesNotCountOneFailedPassTwice(t *testing.T) {
+	rig := newReverifyTestRig(t, "EPOCH_NO_REPEAT", "127.0.0.1:3491")
+	provider := makeReverifyProvider("provider@A", rig.endpoint.ChainID)
+	session := makeReverifySession(provider.Name, 1)
+	rig.rpsr.providerSessions[rig.chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{0: session}
+	probes := 0
+	inputs := &chainReverifyInputs{rpcEndpoint: rig.endpoint, configuredStatic: []*routersession.RPCStaticProviderEndpoint{provider}, convertProvidersToSessions: fakeConvertSessions(2),
+		validateFn: func(context.Context, *routersession.RPCStaticProviderEndpoint) error {
+			probes++
+			return errors.New("unavailable")
+		},
+	}
+	rig.rpsr.reverifyInputs[rig.chainKey] = inputs
+	rig.rpsr.reverifyChain(context.Background(), rig.chainKey, func() uint64 { return 2 })
+	for epoch := uint64(2); epoch < 6; epoch++ {
+		rig.rpsr.updateEpoch(context.Background(), epoch)
+	}
+	require.Equal(t, 1, probes)
+	require.Len(t, rig.rpsr.providerSessions[rig.chainKey], 1, "one failed pass keeps its demotion grace across several epochs")
+	require.Equal(t, 1, inputs.demoteFailStreak[retryKey(reverifyTierStatic, provider.Name)])
+	rig.rpsr.reverifyChain(context.Background(), rig.chainKey, func() uint64 { return 6 })
+	require.Empty(t, rig.rpsr.providerSessions[rig.chainKey], "a second actual failed pass demotes")
+}
+
+func TestFullReverificationDoesNotDelayEpochRotation(t *testing.T) {
+	rig := newReverifyTestRig(t, "EPOCH_WHILE_PROBING", "127.0.0.1:3492")
+	gate := newProbeGate()
+	provider := makeReverifyProvider("provider@A", rig.endpoint.ChainID)
+	rig.rpsr.providerSessions[rig.chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{0: makeReverifySession(provider.Name, 1)}
+	rig.rpsr.reverifyInputs[rig.chainKey] = &chainReverifyInputs{rpcEndpoint: rig.endpoint, configuredStatic: []*routersession.RPCStaticProviderEndpoint{provider, makeReverifyProvider("provider@recovered", rig.endpoint.ChainID)}, convertProvidersToSessions: fakeConvertSessions(1),
+		validateFn: func(ctx context.Context, _ *routersession.RPCStaticProviderEndpoint) error { return gate.wait(ctx) },
+	}
+	var epoch atomic.Uint64
+	epoch.Store(1)
+	done := make(chan struct{})
+	go func() { defer close(done); rig.rpsr.reverifyChain(context.Background(), rig.chainKey, epoch.Load) }()
+	t.Cleanup(func() { gate.open(); <-done })
+	waitFor(t, gate.entered, "the full pass to start")
+	epoch.Store(2)
+	returnsWithin(t, time.Second, "epoch rotation during a hanging probe", func() { rig.rpsr.updateEpoch(context.Background(), 2) })
+	require.Equal(t, uint64(2), rig.rpsr.providerSessions[rig.chainKey][0].GetPairingEpoch())
+	gate.open()
+	waitFor(t, done, "the full pass to end")
+	require.Len(t, rig.rpsr.providerSessions[rig.chainKey], 2, "the recovered provider joins the rotated pairing")
+	for _, session := range rig.rpsr.providerSessions[rig.chainKey] {
+		require.Equal(t, uint64(2), session.GetPairingEpoch())
+	}
+	require.Len(t, rig.rpsr.sessionManagers[rig.chainKey].ProviderRoutingSnapshot().ValidAddresses, 2)
+}
+
+func TestFullReverificationCancellationKeepsHealthAndReleasesRetries(t *testing.T) {
+	rig := newReverifyTestRig(t, "FULL_PASS_CANCEL", "127.0.0.1:3493")
+	provider := makeReverifyProvider("provider@A", rig.endpoint.ChainID)
+	session, endpoint := disabledReverifySession(provider.Name)
+	rig.rpsr.providerSessions[rig.chainKey] = map[uint64]*routersession.ConsumerSessionsWithProvider{0: session}
+	gate := newProbeGate()
+	inputs := &chainReverifyInputs{rpcEndpoint: rig.endpoint, configuredStatic: []*routersession.RPCStaticProviderEndpoint{provider},
+		validateFn: func(ctx context.Context, _ *routersession.RPCStaticProviderEndpoint) error { return gate.wait(ctx) },
+	}
+	rig.rpsr.reverifyInputs[rig.chainKey] = inputs
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() { defer close(done); rig.rpsr.reverifyChain(ctx, rig.chainKey, func() uint64 { return 2 }) }()
+	waitFor(t, gate.entered, "the cancellable probe to start")
+	cancel()
+	waitFor(t, done, "the cancelled full pass to end")
+	require.False(t, endpoint.IsUsable(), "cancelled work cannot prove recovery")
+	require.Empty(t, inputs.demoteFailStreak, "cancellation is not a failed capability")
+	require.Nil(t, inputs.fullPassDone, "partial retries are unblocked")
+}
+
+func TestReverificationBackgroundLoopRunsNativeChecksWithoutEpochTraffic(t *testing.T) {
+	up := newFakeUpstreams(t)
+	const path = "/periodic/a/node"
+	up.become(path, upArchive)
+	provider := staticProvider("ETH1", common.NodeUrl{Url: up.httpURL(path)})
+	rig := newPairedRetryRig(t, provider)
+	before := len(up.methods("http", path))
+	rig.rpsr.updateEpoch(context.Background(), rig.rpsr.epochTimer.GetCurrentEpoch())
+	require.Len(t, up.methods("http", path), before, "an actual HTTP upstream receives nothing at the epoch")
+	paired := rig.session(t, provider.Name)
+	oldInterval, oldJitter := SpecReVerifyInterval, SpecReVerifyJitter
+	SpecReVerifyInterval, SpecReVerifyJitter = 20*time.Millisecond, 0
+	t.Cleanup(func() { SpecReVerifyInterval, SpecReVerifyJitter = oldInterval, oldJitter })
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	rig.rpsr.startReverification(ctx)
+	require.Eventually(t, func() bool { return len(up.methods("http", path)) > before }, 3*time.Second, time.Millisecond,
+		"the real periodic loop performs native HTTP verification")
+	cancel()
+	require.Eventually(t, func() bool {
+		rig.rpsr.mu.Lock()
+		defer rig.rpsr.mu.Unlock()
+		return rig.inputs.fullPassDone == nil
+	}, 3*time.Second, time.Millisecond)
+	require.Same(t, paired, rig.session(t, provider.Name), "an unchanged periodic pass does not rotate sessions")
+}

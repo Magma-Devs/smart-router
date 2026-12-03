@@ -57,7 +57,7 @@ func TestNoWebsocketURL_ServesAndRaisesOneAlarm(t *testing.T) {
 	require.Equal(t, chainlib.CheckMissingURL, served.Failing[0].Check)
 	require.Empty(t, served.Retries, "a missing url is not retried")
 
-	rig.rpsr.updateEpoch(context.Background(), rig.rpsr.epochTimer.GetCurrentEpoch())
+	rig.rpsr.verifyAndUpdateEpochForTest(context.Background(), rig.rpsr.epochTimer.GetCurrentEpoch())
 	require.NotNil(t, rig.session(t, provider.Name), "the epoch keeps it serving")
 	require.Len(t, verificationLogLines(t, provider.Name), 1, "still missing, so no new line")
 	require.False(t, rig.pending())
@@ -200,7 +200,7 @@ func TestVerificationRetries_ASocketThatDiesTakesItsSecondStrikeFromTheRetryOfIt
 	require.False(t, rig.pending(), "the socket answered at boot")
 
 	accepting.Store(false)
-	rig.rpsr.updateEpoch(context.Background(), rig.rpsr.epochTimer.GetCurrentEpoch())
+	rig.rpsr.verifyAndUpdateEpochForTest(context.Background(), rig.rpsr.epochTimer.GetCurrentEpoch())
 	require.False(t, rig.admissions.admissionFor(provider).URLRefused(1), "the first failed dial is graced")
 	connect := chainlib.CheckID{Name: chainlib.CheckConnect}
 	require.Equal(t, []chainlib.CheckID{connect}, rig.inputs.retries.checksOf(reverifyTierStatic, provider.Name),

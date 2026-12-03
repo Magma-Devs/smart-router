@@ -43,7 +43,7 @@ func TestVerificationRetries_AnAddonCheckThatHangsCostsOnlyItsAddon(t *testing.T
 
 	up.become(path, upDebugHang)
 	asked := len(up.methods("http", path))
-	rig.rpsr.updateEpoch(context.Background(), rig.rpsr.epochTimer.GetCurrentEpoch())
+	rig.rpsr.verifyAndUpdateEpochForTest(context.Background(), rig.rpsr.epochTimer.GetCurrentEpoch())
 	admission := rig.admissions.admissionFor(provider)
 	require.NotNil(t, rig.session(t, provider.Name), "the provider keeps its place")
 	require.False(t, admission.URLRefused(0), "its url is not refused")
@@ -90,7 +90,7 @@ func TestApplyReverification_AUrlTheDeadlineCutOffIsNoStrike(t *testing.T) {
 
 	up.become(path, upDebugHang)
 	for pass := 1; pass <= 2; pass++ {
-		rig.rpsr.updateEpoch(context.Background(), rig.rpsr.epochTimer.GetCurrentEpoch())
+		rig.rpsr.verifyAndUpdateEpochForTest(context.Background(), rig.rpsr.epochTimer.GetCurrentEpoch())
 		require.False(t, rig.admissions.admissionFor(provider).URLRefused(1), "pass %d: the entry the deadline cut off keeps its place", pass)
 		require.False(t, rig.admissions.striking(provider), "pass %d: and carries no strike", pass)
 		require.NotNil(t, rig.session(t, provider.Name), "pass %d: the provider serves", pass)
