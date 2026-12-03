@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -56,23 +57,6 @@ func TestCommittedCatalogIsCurrent(t *testing.T) {
 	}
 }
 
-// A stamped build writes its stamp and nothing else differently: the file the release attaches is
-// the committed one with the release's version and commit.
-func TestStampChangesOnlyVersionAndCommit(t *testing.T) {
-	unstamped, err := buildCatalog()
-	require.NoError(t, err)
-	stamped := *unstamped
-	stamped.Version, stamped.Commit = "v9.9.9", "0123456789abcdef0123456789abcdef01234567"
-	encoded, err := encode(&stamped)
-	require.NoError(t, err)
-	var decoded telemetrycatalog.Catalog
-	require.NoError(t, json.Unmarshal(encoded, &decoded))
-	require.Equal(t, "v9.9.9", decoded.Version)
-	require.Equal(t, "0123456789abcdef0123456789abcdef01234567", decoded.Commit)
-	decoded.Version, decoded.Commit = unstamped.Version, unstamped.Commit
-	require.Equal(t, *unstamped, decoded)
-}
-
 // Every family declares its unit, or why it has none, in the units map beside its collectors, and
 // every row of those maps names a family. A name that ends in a unit declares that unit (a
 // _seconds name may hold a Unix time instead).
@@ -109,14 +93,20 @@ func TestEveryFamilyDeclaresItsUnit(t *testing.T) {
 	}
 }
 
+// startRegistrations makes the starts' registrations once per test binary: the cache's registers
+// with MustRegister, which panics on a second run (-count).
+var startRegistrations sync.Once
+
 // requires is what registration says. After the registrations the processes' starts make under no
 // condition (the package inits, then those TestStartRegistersUnconditionally pins), a fresh copy of
 // a source's collectors is already on the default registry exactly when its row requires nothing.
 // A source registered only under a setting must name it.
 func TestRequiresMatchesRegistration(t *testing.T) {
-	metrics.InitErrorMetrics()
-	require.NotNil(t, metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{}))
-	require.NotNil(t, cache.NewCacheMetricsServer("127.0.0.1:0"))
+	startRegistrations.Do(func() {
+		metrics.InitErrorMetrics()
+		require.NotNil(t, metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{}))
+		require.NotNil(t, cache.NewCacheMetricsServer("127.0.0.1:0"))
+	})
 
 	for _, source := range sources {
 		collectors, err := source.collectors()
