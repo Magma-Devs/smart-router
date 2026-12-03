@@ -250,7 +250,10 @@ type rpcSmartRouterStartOptions struct {
 	stateShare               bool
 	staticProvidersList      []*routersession.RPCStaticProviderEndpoint // define static providers as primary providers
 	backupProvidersList      []*routersession.RPCStaticProviderEndpoint // define backup providers as emergency fallback when no providers available
-	upstreamSelectorConfig   provideroptimizer.UpstreamSelectorConfig
+	// configuredProviderNames is every provider name in the config as written, before a gRPC node
+	// url is refused for its grpc-config (refuseGRPCConfigs); nil reads the two lists above.
+	configuredProviderNames []string
+	upstreamSelectorConfig  provideroptimizer.UpstreamSelectorConfig
 	// bootBarrier holds every endpoint at its configuration check until all have passed theirs, so one
 	// refused configuration stops the router before any endpoint binds (MAG-3604; see
 	// cross_validation_boot.go). Set by Start; nil when an endpoint is created on its own, in which case
@@ -869,7 +872,9 @@ func resetEndpointHealthLocked(router *RPCSmartRouter) int {
 
 		// The operator reset is the one route allowed to clear STATE reasons too (MAG-3986, D8).
 		// The stall counters go with them, or the next probe cycle would re-add head-stalled from
-		// the evidence the operator just discarded (H11).
+		// the evidence the operator just discarded (H11). verification-inconclusive stays: the reset
+		// runs no check, so a url verification held is still held, and its replies are still never
+		// cached (MAG-5134).
 		for _, ep := range csm.GetAllDirectRPCEndpoints() {
 			if ep != nil && ep.Endpoint != nil {
 				ep.Endpoint.ClearStateReasons()
@@ -2711,6 +2716,9 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 		return err
 	}
 	chainID := rpcEndpoint.ChainID
+	// The chain's gRPC method definitions, from any of its providers, one store per way its urls
+	// resolve them (MAG-5134): nil on other interfaces.
+	chainDescriptors := chainlib.GrpcChainDescriptors(chainParser)
 
 	// The spec, from the catalog Start loaded once (MAG-5601): the bundle, with the --use-static-spec
 	// sources over it. An endpoint created on its own loads its own catalog.
@@ -2870,9 +2878,11 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 	// provider configured only for another chain or interface has no URL for this route, which is
 	// the provider-unavailable reply, not the caller's mistake: only a name the router does not
 	// have at all is (Part I R-Q).
-	configuredNames := make([]string, 0, len(options.staticProvidersList)+len(options.backupProvidersList))
-	for _, provider := range slices.Concat(options.staticProvidersList, options.backupProvidersList) {
-		configuredNames = append(configuredNames, provider.Name)
+	// A provider every url of which was refused for its grpc-config is still a configured name
+	// (configuredProviderNames, read before the refusal): pinning it is unavailable, not unknown.
+	configuredNames := options.configuredProviderNames
+	if configuredNames == nil {
+		configuredNames = configuredProviderNames(options.staticProvidersList, options.backupProvidersList)
 	}
 	sessionManager.SetConfiguredProviderNames(configuredNames)
 	// Cross-pod sticky sessions. Gated on --shared-state, the same operator signal the chain-tip
@@ -2998,6 +3008,19 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 					utils.LogAttr("protocol", directConn.GetProtocol()),
 					utils.LogAttr("provider", provider.Name),
 				)
+				// A check verification could not run, for want of a method definition no provider
+				// of the chain has given, proves nothing either way: the url serves only as a
+				// route's last url, and its replies are never cached (MAG-5134). A later pass that
+				// runs the check moves the admission, and the rebuilt endpoint is not held.
+				held := admission.HoldsURL(url)
+				// A gRPC connection reads the method definitions the chain's other providers
+				// gave when its own node gives none (MAG-5134), from the urls that resolve
+				// definitions as this one does. Only an admitted url's connection adds its node's
+				// definitions for the others: a held url's node is not settled on. Set before the
+				// prewarm below runs its first lookup.
+				if grpcConn, ok := directConn.(*routersession.GRPCDirectRPCConnection); ok {
+					grpcConn.SetChainDescriptors(chainDescriptors.For(url.GrpcConfig), !held)
+				}
 
 				// rippled's WebSocket API ignores a nested "params"; it reads a request's
 				// fields from the top level (MAG-5452). The chain family is only known here,
@@ -3023,6 +3046,13 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 					Methods:           nodeUrlMethods(url),
 					Connections:       nil,
 					DirectConnections: []routersession.DirectRPCConnection{directConn}, // Smart router uses direct RPC
+				}
+				if held {
+					endpoint.AddStateReason(routersession.EndpointDisableVerificationInconclusive, time.Now(), 0)
+					utils.FormatWarning("holding node url out of rotation: a verification check could not run", nil,
+						utils.LogAttr("url", url.Url),
+						utils.LogAttr("provider", provider.Name),
+					)
 				}
 				endpoints = append(endpoints, endpoint)
 
@@ -3368,6 +3398,8 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 			optimizer, // Pass optimizer for endpoint selection (same as WS manager)
 			nil,       // Use default GRPCStreamingConfig
 		)
+		// Its pools read the chain's method definitions (MAG-5134).
+		grpcSubManager.SetChainDescriptors(chainDescriptors)
 		// Start background cleanup goroutine
 		grpcSubManager.SetEndpointNames(providerNamesByURL(relevantStaticProviderList, relevantBackupProviderList))
 		grpcSubManager.SetURLLendRank(sessionManager.URLLendRank)
@@ -3658,6 +3690,11 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 			if err := routersession.ValidateUniqueProviderNames(directRPCEndpoints, backupDirectRPCEndpoints); err != nil {
 				return utils.FormatError("invalid direct-rpc endpoints definition", err)
 			}
+			// A gRPC node url whose grpc-config the router cannot run as written is refused on its
+			// own, and the rest of the config boots (MAG-5134). See bootDirectRPCLists. The names as
+			// configured are kept, so a pinned provider that lost every url is unavailable, not unknown.
+			var providerNames []string
+			directRPCEndpoints, backupDirectRPCEndpoints, providerNames = bootDirectRPCLists(directRPCEndpoints, backupDirectRPCEndpoints)
 
 			if len(directRPCEndpoints) == 0 {
 				return utils.FormatError(
@@ -3937,6 +3974,7 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 				stateShare:               rpcSmartRouterSharedState,
 				staticProvidersList:      directRPCEndpoints,
 				backupProvidersList:      backupDirectRPCEndpoints,
+				configuredProviderNames:  providerNames,
 				upstreamSelectorConfig:   upstreamSelectorConfig,
 			})
 			if err != nil {

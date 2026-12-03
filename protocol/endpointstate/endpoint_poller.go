@@ -3,6 +3,7 @@ package endpointstate
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"sync/atomic"
@@ -489,12 +490,21 @@ func (ecf *EndpointPoller) sendRawRequest(ctx context.Context, requestData []byt
 	if ecf.directConnection == nil {
 		return nil, fmt.Errorf("no direct connection for endpoint %s", utils.RedactURL(ecf.endpointURL))
 	}
-	// Counted once the request is about to go out, so the number matches what the upstream
+	// Counted for every request that goes out, so the number matches what the upstream
 	// node was actually asked for. Deliberately AFTER the no-connection guard above (nothing
-	// was sent, so nothing is counted) and BEFORE the send itself (a request that fails or
-	// times out still reached the node and still cost it work).
+	// was sent, so nothing is counted); a request that fails or times out still reached the
+	// node and still cost it work, and counts.
+	//
+	// A gRPC poll the router could not build, for want of a method definition no provider of the
+	// chain has given, never left the router (routersession.ErrNoMethodDescriptor): the node was
+	// asked nothing, so it is not counted either (MAG-5134).
 	if ecf.onTrackerRequest != nil {
-		ecf.onTrackerRequest(kind)
+		defer func() {
+			if errors.Is(err, routersession.ErrNoMethodDescriptor) {
+				return
+			}
+			ecf.onTrackerRequest(kind)
+		}()
 	}
 
 	// REST GET: requestData is a URL path (e.g. "/cosmos/base/tendermint/v1beta1/blocks/latest")
@@ -521,6 +531,9 @@ func (ecf *EndpointPoller) sendRawRequest(ctx context.Context, requestData []byt
 	// this header already; the poll path must too.
 	if ecf.apiInterface == spectypes.APIInterfaceGrpc {
 		headers[routersession.GRPCMethodHeader] = apiName
+		// A poll is the router's own request: its method lookup waits out the hold a failed
+		// lookup left on the node, where a customer's request asks again (MAG-5134).
+		ctx = routersession.WithBackgroundLookup(ctx)
 	}
 	response, err := ecf.directConnection.SendRequest(ctx, requestData, headers)
 	if err != nil {

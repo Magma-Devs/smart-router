@@ -10,6 +10,8 @@ package endpointstate
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -80,6 +82,42 @@ func TestSendRawRequest_NotCountedWhenNothingIsSent(t *testing.T) {
 	require.Error(t, err, "no direct connection is wired")
 	require.Zero(t, rec.count(metrics.TrackerRequestKindLatestBlock),
 		"a request that never left must not be counted as upstream load")
+}
+
+// A gRPC poll the router could not build, for want of a method definition no provider of the chain
+// has given, never left the router, so it is not counted (MAG-5134): the counter is the load the
+// node saw. A poll that failed on the wire still counts.
+func TestSendRawRequest_NotCountedWhenTheRouterCouldNotBuildIt(t *testing.T) {
+	counted := 0
+	conn := &recordingConnection{url: "node.example:9090", err: fmt.Errorf("convert: %w", routersession.ErrNoMethodDescriptor)}
+	poller := NewEndpointPoller(
+		&routersession.Endpoint{NetworkAddress: "node.example:9090", Enabled: true},
+		conn, nil, "GRPCTEST", spectypes.APIInterfaceGrpc,
+	)
+	poller.onTrackerRequest = func(string) { counted++ }
+
+	_, err := poller.sendRawRequest(context.Background(), []byte("{}"), "", "routertest.v1.BlockService/GetLatestBlock", metrics.TrackerRequestKindLatestBlock)
+	require.ErrorIs(t, err, routersession.ErrNoMethodDescriptor)
+	require.Zero(t, counted, "a poll that never left the router is no request the node received")
+
+	conn.err = errors.New("connection reset")
+	_, err = poller.sendRawRequest(context.Background(), []byte("{}"), "", "routertest.v1.BlockService/GetLatestBlock", metrics.TrackerRequestKindLatestBlock)
+	require.Error(t, err)
+	require.Equal(t, 1, counted, "a poll that failed on the wire still counts")
+}
+
+// A gRPC poll is the router's own request (MAG-5134): its method lookup waits out the hold a
+// failed lookup of the service left on the node, where a customer's request asks the node again.
+func TestSendRawRequest_AGRPCPollsLookupIsTheRoutersOwn(t *testing.T) {
+	conn := &recordingConnection{url: "node.example:9090", respBody: []byte("{}")}
+	poller := NewEndpointPoller(
+		&routersession.Endpoint{NetworkAddress: "node.example:9090", Enabled: true},
+		conn, nil, "GRPCTEST", spectypes.APIInterfaceGrpc,
+	)
+	_, err := poller.sendRawRequest(context.Background(), []byte("{}"), "", "routertest.v1.BlockService/GetLatestBlock", metrics.TrackerRequestKindLatestBlock)
+	require.NoError(t, err)
+	require.Len(t, conn.sendCalls, 1)
+	require.True(t, conn.sendCalls[0].background)
 }
 
 // TestSendRawRequest_NoHookIsSafe: the hook is only set when a consumer is wired.

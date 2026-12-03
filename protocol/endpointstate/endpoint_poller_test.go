@@ -147,6 +147,7 @@ type recordingConnection struct {
 	url        string
 	statusCode int    // status returned by DoHTTPRequest; 0 means 200
 	respBody   []byte // body returned by both routes
+	err        error  // when set, SendRequest fails with it
 
 	httpCalls []routersession.HTTPRequestParams
 	sendCalls []recordedSend
@@ -155,10 +156,16 @@ type recordingConnection struct {
 type recordedSend struct {
 	data    []byte
 	headers map[string]string
+	// background is whether the send's method lookups are the router's own
+	// (routersession.WithBackgroundLookup).
+	background bool
 }
 
 func (m *recordingConnection) SendRequest(ctx context.Context, data []byte, headers map[string]string) (*routersession.DirectRPCResponse, error) {
-	m.sendCalls = append(m.sendCalls, recordedSend{data: data, headers: headers})
+	m.sendCalls = append(m.sendCalls, recordedSend{data: data, headers: headers, background: routersession.IsBackgroundLookup(ctx)})
+	if m.err != nil {
+		return nil, m.err
+	}
 	return &routersession.DirectRPCResponse{Data: m.respBody, StatusCode: http.StatusOK}, nil
 }
 
