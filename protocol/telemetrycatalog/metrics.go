@@ -85,7 +85,6 @@ func Describe(collector prometheus.Collector, component string) ([]Metric, error
 			return nil, fmt.Errorf("%s: %w", metric.Name, err)
 		}
 		metric.Type = metricType
-		metric.Unit = unitOf(metric.Name)
 		metric.Component = component
 		out = append(out, metric)
 	}
@@ -172,7 +171,9 @@ func typeOf(collector prometheus.Collector) (string, error) {
 // unitSuffixes are the base units a family name may end in, before a counter's _total.
 var unitSuffixes = []string{"seconds", "milliseconds", "bytes"}
 
-func unitOf(name string) string {
+// SuffixUnit is the base unit the name ends in, before a counter's _total; "" when it ends in
+// none. A family's declared unit agrees with it.
+func SuffixUnit(name string) string {
 	base := strings.TrimSuffix(name, "_total")
 	for _, unit := range unitSuffixes {
 		if strings.HasSuffix(base, "_"+unit) {

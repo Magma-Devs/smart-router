@@ -87,6 +87,15 @@ func MetricCollectors() []prometheus.Collector {
 	return newCacheMetrics().collectors()
 }
 
+// MetricUnits is the unit of each family MetricCollectors builds, for the telemetry catalog.
+var MetricUnits = map[string]metrics.FamilyUnit{
+	"cache_total_hits":    metrics.Unitless(metrics.UnitlessCount),
+	"cache_total_misses":  metrics.Unitless(metrics.UnitlessCount),
+	"cache_total_expired": metrics.Unitless(metrics.UnitlessCount),
+	"cache_current_size":  metrics.Unitless(metrics.UnitlessCount),
+	"cache_api_specifics": metrics.Unitless(metrics.UnitlessCount),
+}
+
 func (c *CacheMetrics) addHit() {
 	if c == nil {
 		return

@@ -250,20 +250,30 @@ jobs:
           commit="$(scripts/fetch-lava-specs.sh "$LAVA_SPECS_REF" lava-specs)"
           printf '\n**Bundled lava-specs:** [Magma-Devs/lava-specs@%s](https://github.com/Magma-Devs/lava-specs/commit/%s)\n' "$commit" "$commit" >> .release-notes/body.md
 
-      # The release attaches docs/telemetry-catalog.json (.goreleaser.yaml
-      # release.extra_files). Refuse to publish one that differs from what
-      # the tagged code registers. A tag cut before the catalog has neither.
-      - name: Check the telemetry catalog matches the code
+      # The release attaches the telemetry catalog (.goreleaser.yaml
+      # release.extra_files). Refuse to publish one when the committed
+      # docs/telemetry-catalog.json differs from what the tagged code
+      # registers; then write the copy the release attaches, stamped with the
+      # version and commit the binaries carry (the -X flags of
+      # .goreleaser.yaml's builds, at the HEAD GoReleaser builds). It lands
+      # in .release-notes/, gitignored, so goreleaser's clean-tree check
+      # still passes. A tag cut before the catalog has neither.
+      - name: Check and stamp the telemetry catalog
         run: |
           if [ ! -d cmd/telemetrycatalog ]; then
             echo "::notice::${RELEASE_VERSION} predates the telemetry catalog: the release attaches none"
             exit 0
           fi
-          go run ./cmd/telemetrycatalog -out "${RUNNER_TEMP}/telemetry-catalog.json"
+          go run -buildvcs=false ./cmd/telemetrycatalog -out "${RUNNER_TEMP}/telemetry-catalog.json"
           if ! cmp -s "${RUNNER_TEMP}/telemetry-catalog.json" docs/telemetry-catalog.json; then
             echo "::error::docs/telemetry-catalog.json differs from what ${RELEASE_VERSION} registers; regenerate it with go run ./cmd/telemetrycatalog -out docs/telemetry-catalog.json"
             exit 1
           fi
+          commit="$(git rev-parse HEAD)"
+          go run -ldflags "-X github.com/magma-Devs/smart-router/version.Version=${RELEASE_VERSION} -X github.com/magma-Devs/smart-router/version.Commit=${commit}" \
+            ./cmd/telemetrycatalog -out .release-notes/telemetry-catalog.json
+          jq -e --arg version "$RELEASE_VERSION" --arg commit "$commit" \
+            '.version == $version and .commit == $commit' .release-notes/telemetry-catalog.json >/dev/null
 
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0

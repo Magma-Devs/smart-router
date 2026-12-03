@@ -7,8 +7,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Describe reads a family's name, help (quotes and all), const and variable labels, type and unit
-// off the client library's descriptor, for vectors and single metrics alike.
+// Describe reads a family's name, help (quotes and all), const and variable labels and type off the
+// client library's descriptor, for vectors and single metrics alike.
 func TestDescribe_ReadsEveryPart(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -32,17 +32,17 @@ func TestDescribe_ReadsEveryPart(t *testing.T) {
 		{
 			"histogram vector in milliseconds",
 			prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "t_latency_milliseconds", Help: "h"}, []string{"spec"}),
-			Metric{Name: "t_latency_milliseconds", Type: "histogram", Help: "h", Labels: []string{"spec"}, Unit: "milliseconds", Component: "router"},
+			Metric{Name: "t_latency_milliseconds", Type: "histogram", Help: "h", Labels: []string{"spec"}, Component: "router"},
 		},
 		{
 			"histogram in seconds",
 			prometheus.NewHistogram(prometheus.HistogramOpts{Name: "t_wait_seconds", Help: "h"}),
-			Metric{Name: "t_wait_seconds", Type: "histogram", Help: "h", Labels: []string{}, Unit: "seconds", Component: "router"},
+			Metric{Name: "t_wait_seconds", Type: "histogram", Help: "h", Labels: []string{}, Component: "router"},
 		},
 		{
 			"counter in bytes",
 			prometheus.NewCounter(prometheus.CounterOpts{Name: "t_sent_bytes_total", Help: "c"}),
-			Metric{Name: "t_sent_bytes_total", Type: "counter", Help: "c", Labels: []string{}, Unit: "bytes", Component: "router"},
+			Metric{Name: "t_sent_bytes_total", Type: "counter", Help: "c", Labels: []string{}, Component: "router"},
 		},
 		{
 			"summary vector with a constrained label",
@@ -59,6 +59,20 @@ func TestDescribe_ReadsEveryPart(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, []Metric{tc.want}, described)
 		})
+	}
+}
+
+// SuffixUnit reads the base unit a name ends in, before a counter's _total, and nothing else.
+func TestSuffixUnit(t *testing.T) {
+	for name, want := range map[string]string{
+		"t_latency_milliseconds": "milliseconds",
+		"t_wait_seconds":         "seconds",
+		"t_sent_bytes_total":     "bytes",
+		"t_seconds_spent_total":  "",
+		"t_requests_total":       "",
+		"t_size":                 "",
+	} {
+		require.Equal(t, want, SuffixUnit(name), name)
 	}
 }
 
