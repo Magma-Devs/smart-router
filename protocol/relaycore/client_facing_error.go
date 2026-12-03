@@ -9,24 +9,10 @@ import (
 	"github.com/magma-Devs/smart-router/utils"
 )
 
-// transportFailureCodes are the registry codes that mean "no answer from the upstream": the
-// router may speak for itself there. The value says whether the failure is a timeout, which is a
-// 504; every other one is a 502 (MAG-4218, MAG-4481).
-var transportFailureCodes = map[uint32]bool{
-	1001: true,  // connection timeout
-	1002: false, // connection refused
-	1003: false, // dns failure
-	1004: false, // tls mismatch
-	1005: false, // connection reset
-	1006: false, // connection closed
-	1007: true,  // context deadline
-	1009: false, // network or host unreachable
-	1012: false, // gRPC call the router's own client could not deliver (MAG-4355)
-}
-
 // clientFacingFromProtocolError decides what the caller should read for a failed relay. Two
 // shapes qualify: the upstream answered with an error status (forward status and body as is), or
-// the transport failed before any answer (502, or 504 for a timeout). Any other
+// the transport failed before any answer (502, or 504 for a timeout; the codes are
+// common.NoAnswerFailure's). Any other
 // protocol error keeps today's reply. The classification travels as metadata only.
 func clientFacingFromProtocolError(err error, routerErr *common.RouterError) *common.ClientFacingError {
 	if err == nil {
@@ -48,7 +34,7 @@ func clientFacingFromProtocolError(err error, routerErr *common.RouterError) *co
 		return cf
 	}
 	if routerErr != nil {
-		if timedOut, isTransport := transportFailureCodes[routerErr.Code]; isTransport {
+		if timedOut, noAnswer := common.NoAnswerFailure(routerErr.Code); noAnswer {
 			cf.TimedOut = timedOut
 			return cf
 		}
