@@ -288,8 +288,9 @@ var accountStatusCodes = map[codes.Code]bool{
 const errorInfoMetadata protoreflect.FullName = "google.rpc.ErrorInfo.metadata"
 
 // accountMetadataKey reports whether an ErrorInfo metadata key names the account its value holds:
-// "consumer", "project", "projectNumber", "containerInfo", "account", "serviceAccount", "email",
-// "principal", "owner", "customer", "billingAccount", in any case and spelling.
+// "consumer", "project", "projectNumber", "containerInfo", "serviceAccount", "accountId", "email",
+// "principal", "owner", "customer", "billingAccount", in any case and spelling. A bare "account" or
+// "account_number" names a chain's address or number, which the client sent, and is not one.
 func accountMetadataKey(key string) bool {
 	normalized := strings.Map(func(r rune) rune {
 		if r == '_' || r == '-' || r == '.' {
@@ -297,7 +298,7 @@ func accountMetadataKey(key string) bool {
 		}
 		return r
 	}, strings.ToLower(key))
-	for _, word := range []string{"consumer", "project", "container", "account", "email", "principal", "owner", "customer", "billing"} {
+	for _, word := range []string{"consumer", "project", "container", "serviceaccount", "accountid", "email", "principal", "owner", "customer", "billing"} {
 		if strings.Contains(normalized, word) {
 			return true
 		}
@@ -305,17 +306,58 @@ func accountMetadataKey(key string) bool {
 	return false
 }
 
+// The forms text names an account in (maskAccountText), in any case: the kind, kept with its
+// separator, then the id, which is masked. A kind after a dot ("v3.Projects/GetProject",
+// "pkg.v1.projects/ListProjects") is a method path, and a bare "account" is a chain's address, which
+// the client sent: neither is read.
+const (
+	// accountNameKind names an account by its resource name or a url's parameter: "projects/123",
+	// "project:my-app", "?project=123", "consumers/…", "billingAccounts/…", "serviceAccounts/…",
+	// "organizations/…", "folders/…".
+	accountNameKind = `(?:projects?|consumers?|billing_?accounts?|service_?accounts?|organizations?|folders?)`
+	// accountKeyKind names an account's number or id by a key: "project_number", "projectId",
+	// "quota_project_id", "consumer_id", "accountId".
+	accountKeyKind = `(?:project_?(?:number|id)|consumer_?id|account_?id)`
+	// accountIDChars is what an id is made of, up to the next separator.
+	accountIDChars = `[^/?#&\s'",;()\[\]{}<>]`
+)
+
+// accountForms are the forms, in the order maskAccountText applies them: each is a kind with its
+// separator, then the id.
+var accountForms = [][2]string{
+	// A JSON text's quoted key, and its whole value: "project": "my-app", "consumer": "projects/123".
+	{`(?:` + accountNameKind + `|` + accountKeyKind + `)"\s*[:=]\s*"`, `[^"\\]+`},
+	// A resource name or a url's parameter: "projects/123", "project:my-app", "?project=123".
+	{accountNameKind + `[/:=]`, accountIDChars + `+`},
+	// A key, with or without spaces: "project_number:123", "quota_project_id: my-app".
+	{accountKeyKind + `\s*[:=]\s*`, accountIDChars + `+`},
+	// Prose: "used in project 123456789012", "Project number 123456789012". A plain word after
+	// "project" is prose, and stays.
+	{`project(?: number)? +`, `[0-9]{6,}`},
+	// Prose: "Project ID my-app-42".
+	{`project id +`, `[a-z][a-z0-9-]{4,28}[a-z0-9]`},
+}
+
 var (
 	// accountEmail is an email address: an account's, in a detail about the router's account.
 	accountEmail = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}`)
-	// accountReference is an account named by its kind and id: "projects/123", "project:my-app",
-	// "project_number:123", a url's "?project=123", "consumers/…", "billingAccounts/…",
-	// "serviceAccounts/…", "organizations/…", "folders/…". The kind and its separator are kept, and
-	// the id is masked.
-	accountReference = regexp.MustCompile(`(?i)\b((?:projects?|project_?(?:number|id)|consumers?|accounts?|billing_?accounts?|service_?accounts?|organizations?|folders?)[/:=])([^/?#&\s'",;()\[\]{}<>]+)`)
-	// accountReferenceInBytes is accountReference with nothing required before the kind
-	// (accountInBytes).
-	accountReferenceInBytes = regexp.MustCompile(`(?i)(?:projects?|project_?(?:number|id)|consumers?|accounts?|billing_?accounts?|service_?accounts?|organizations?|folders?)[/:=][^/?#&\s'",;()\[\]{}<>]`)
+	// accountReferences are accountForms in text: a form starts the text, or follows a character that
+	// is not a letter, a digit or a dot ("quota_project_id" and "gcp_project=" are read).
+	accountReferences = func() []*regexp.Regexp {
+		compiled := make([]*regexp.Regexp, 0, len(accountForms))
+		for _, form := range accountForms {
+			compiled = append(compiled, regexp.MustCompile(`(?i)(^|[^.A-Za-z0-9])(`+form[0]+`)(`+form[1]+`)`))
+		}
+		return compiled
+	}()
+	// accountReferenceInBytes is any of accountForms with nothing required before it (accountInBytes).
+	accountReferenceInBytes = func() *regexp.Regexp {
+		alternatives := make([]string, 0, len(accountForms))
+		for _, form := range accountForms {
+			alternatives = append(alternatives, form[0]+form[1])
+		}
+		return regexp.MustCompile(`(?i)` + strings.Join(alternatives, "|"))
+	}()
 )
 
 // accountInBytes reports whether b, a detail's encoded bytes, names an account in a form
@@ -326,17 +368,14 @@ func accountInBytes(b []byte) bool {
 	return accountEmail.Match(b) || accountReferenceInBytes.Match(b)
 }
 
-// maskAccountText masks the account identifiers in s: every email address, and the id of every
-// account reference (accountReference). The rest of s is kept as written.
+// maskAccountText masks the account identifiers in s: every email address, and the id in every
+// account reference (accountReferences). The rest of s is kept as written.
 func maskAccountText(s string) string {
 	s = accountEmail.ReplaceAllString(s, utils.RedactedMark)
-	return accountReference.ReplaceAllStringFunc(s, func(match string) string {
-		groups := accountReference.FindStringSubmatch(match)
-		if groups[2] == utils.RedactedMark {
-			return match
-		}
-		return groups[1] + utils.RedactedMark
-	})
+	for _, reference := range accountReferences {
+		s = reference.ReplaceAllString(s, "${1}${2}"+utils.RedactedMark)
+	}
+	return s
 }
 
 var anyFullName = (&anypb.Any{}).ProtoReflect().Descriptor().FullName()

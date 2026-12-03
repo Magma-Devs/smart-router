@@ -426,7 +426,10 @@ func TestRedactStatusDetails_LeavesOffAnUnreadableDetailNamingTheAccount(t *test
 // for 52 bytes, 'd' for 100): an unreadable detail that names the account is left off whatever that
 // byte is, on a status about the router's account, and kept on any other.
 func TestRedactStatusDetails_LeavesOffAnUnreadableDetailNamingTheAccountAtAnyLength(t *testing.T) {
-	for _, name := range []string{"projects/123456789", "project:my-app-42", "project_number:123456789", "ops@example.com"} {
+	for _, name := range []string{
+		"projects/123456789", "project:my-app-42", "project_number:123456789", "ops@example.com",
+		"project 123456789012", `"project_id": "my-app-42"`,
+	} {
 		for _, length := range []int{30, 40, 48, 52, 65, 70, 95, 97, 100, 122} {
 			text := name + " " + strings.Repeat("x", length-len(name)-1)
 			value := protowire.AppendString(protowire.AppendTag(nil, 1, protowire.BytesType), text)
@@ -478,7 +481,83 @@ func TestMaskAccountText(t *testing.T) {
 		"type.googleapis.com/google.rpc.ErrorInfo":   "type.googleapis.com/google.rpc.ErrorInfo",
 		"Requests per minute":                        "Requests per minute",
 		"projects/" + utils.RedactedMark:             "projects/" + utils.RedactedMark,
+
+		// A project in prose, a JSON text's quoted keys, and a key with a prefix or spaces.
+		"used in project 123456789012 before":                                       "used in project " + utils.RedactedMark + " before",
+		"Project number 123456789012 has no quota left":                             "Project number " + utils.RedactedMark + " has no quota left",
+		"Project ID my-app-42 is over quota":                                        "Project ID " + utils.RedactedMark + " is over quota",
+		`{"project_number":"123456789","consumer_id": "cons-889911","plan":"free"}`: `{"project_number":"` + utils.RedactedMark + `","consumer_id": "` + utils.RedactedMark + `","plan":"free"}`,
+		`{"consumer": "projects/123456789"}`:                                        `{"consumer": "` + utils.RedactedMark + `"}`,
+		"quota_project_id: my-app-42; gcp_project=my-app-42":                        "quota_project_id: " + utils.RedactedMark + "; gcp_project=" + utils.RedactedMark,
+		"accountId=acct-77123":                                                      "accountId=" + utils.RedactedMark,
+		"https://x.example/v1/projects/123456789/zones/a":                           "https://x.example/v1/projects/" + utils.RedactedMark + "/zones/a",
+
+		// What names no account of the router: a method path, a chain's account and its number, and
+		// prose with a plain word or a short number after "project".
+		"google.cloud.resourcemanager.v3.Projects/GetProject":                         "google.cloud.resourcemanager.v3.Projects/GetProject",
+		"pkg.v1.projects/ListProjects":                                                "pkg.v1.projects/ListProjects",
+		"mempool full for account=cosmos1qyqszqgpqyqszqgpqyqszqgpqyqszqgpjnp7du":      "mempool full for account=cosmos1qyqszqgpqyqszqgpqyqszqgpqyqszqgpjnp7du",
+		"/cosmos/auth/v1beta1/accounts/cosmos1qyqszqgpqyqszqgpqyqszqgpqyqszqgpjnp7du": "/cosmos/auth/v1beta1/accounts/cosmos1qyqszqgpqyqszqgpqyqszqgpqyqszqgpjnp7du",
+		"account_number: 12 sequence: 3":                                              "account_number: 12 sequence: 3",
+		"over the plan's project: please retry later, as the project before you did":  "over the plan's project: please retry later, as the project before you did",
+		"the project 2025 roadmap":                                                    "the project 2025 roadmap",
 	} {
 		require.Equal(t, want, maskAccountText(text), text)
 	}
+}
+
+// An ErrorInfo metadata key names the router's account when it names a project, a consumer, a
+// container, a service or billing account, an account's id or email, a principal, an owner or a
+// customer. A bare "account" and "account_number" are a chain's address and number, which the
+// client sent.
+func TestAccountMetadataKey(t *testing.T) {
+	for _, key := range []string{
+		"consumer", "consumer_id", "project", "projectNumber", "quota_project_id", "containerInfo",
+		"serviceAccount", "service_account_email", "accountId", "account_id", "email", "principal", "owner", "customer", "billingAccount",
+	} {
+		require.True(t, accountMetadataKey(key), key)
+	}
+	for _, key := range []string{"account", "account_number", "address", "service", "quota_metric", "quota_limit_value", "method", "reason"} {
+		require.False(t, accountMetadataKey(key), key)
+	}
+}
+
+// A chain's account, which the client sent, and a method path name no account of the router's: on
+// a status about the router's account they pass as the node sent them, beside the router's
+// consumer id, which is masked.
+func TestRedactStatusDetails_KeepsAChainsAccountAndAMethodPath(t *testing.T) {
+	sent := []*anypb.Any{
+		mustAny(t, &errdetails.ErrorInfo{Reason: "RATE_LIMITED", Domain: "node.example", Metadata: map[string]string{
+			"account": "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed", "account_number": "12",
+			"method": "google.cloud.resourcemanager.v3.Projects/GetProject", "consumer_id": "acct-77123",
+		}}),
+		mustAny(t, &errdetails.DebugInfo{Detail: "mempool full for account=cosmos1qyqszqgpqyqszqgpqyqszqgpqyqszqgpjnp7du; see /cosmos/auth/v1beta1/accounts/cosmos1qyqszqgpqyqszqgpqyqszqgpqyqszqgpjnp7du"}),
+	}
+
+	got := redactStatusDetails(codes.ResourceExhausted, sent)
+
+	require.Len(t, got, 2)
+	var info errdetails.ErrorInfo
+	require.NoError(t, got[0].UnmarshalTo(&info))
+	require.Equal(t, map[string]string{
+		"account": "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed", "account_number": "12",
+		"method": "google.cloud.resourcemanager.v3.Projects/GetProject", "consumer_id": utils.RedactedMark,
+	}, info.GetMetadata())
+	require.Same(t, sent[1], got[1], "a chain's account comes back as sent")
+}
+
+// Google's SERVICE_DISABLED refusal names the project in prose too: its LocalizedMessage says the API
+// "has not been used in project <number>". The number is masked there as in the url beside it.
+func TestRedactStatusDetails_MasksTheProjectARefusalNamesInProse(t *testing.T) {
+	sent := []*anypb.Any{mustAny(t, &errdetails.LocalizedMessage{Locale: "en-US", Message: "Node API has not been used in project 123456789 before or it is disabled. " +
+		"Enable it by visiting https://console.developers.google.com/apis/api/node.googleapis.com/overview?project=123456789 then retry."})}
+
+	got := redactStatusDetails(codes.PermissionDenied, sent)
+
+	require.Len(t, got, 1)
+	var localized errdetails.LocalizedMessage
+	require.NoError(t, got[0].UnmarshalTo(&localized))
+	require.Equal(t, "Node API has not been used in project "+utils.RedactedMark+" before or it is disabled. "+
+		"Enable it by visiting https://console.developers.google.com/apis/api/node.googleapis.com/overview?project="+utils.RedactedMark+" then retry.", localized.GetMessage())
+	require.False(t, namesTheAccount(t, got))
 }

@@ -943,7 +943,8 @@ func (dgm *DirectGRPCSubscriptionManager) listenForUpstreamMessages(
 // ends the client's stream with Unavailable instead: the client can do nothing about it, and the
 // upstream's text can describe the router's key. This is main's handling, kept until streams have
 // rules of their own; a single-reply call passes all three on as the node sent them, the router's
-// credentials withheld (MAG-5129). Any other error is not a refusal and goes to a restore.
+// credentials and the account its details name withheld (MAG-5129). Any other error is not a
+// refusal and goes to a restore.
 func upstreamRefusal(err error) (error, bool) {
 	st, ok := status.FromError(err)
 	if !ok {
