@@ -212,8 +212,15 @@ func newRelayEndServer(t *testing.T, chainID, apiInterface string, chainParser c
 // is left. It also returns each upstream's URL by name.
 func newRelayEndServerWithBackups(t *testing.T, chainID, apiInterface string, chainParser chainlib.ChainParser, primaries, backups []relayEndNode) (*RPCSmartRouterServer, map[string]string) {
 	t.Helper()
-	rpcEndpoint := &routersession.RPCEndpoint{ChainID: chainID, ApiInterface: apiInterface}
 	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, chainID)
+	return newRelayEndServerScoredBy(t, optimizer, chainID, apiInterface, chainParser, primaries, backups)
+}
+
+// newRelayEndServerScoredBy is newRelayEndServerWithBackups whose session manager reports to
+// optimizer, so a test can watch what each relay is scored as (scoringSpyOptimizer).
+func newRelayEndServerScoredBy(t *testing.T, optimizer routersession.ProviderOptimizer, chainID, apiInterface string, chainParser chainlib.ChainParser, primaries, backups []relayEndNode) (*RPCSmartRouterServer, map[string]string) {
+	t.Helper()
+	rpcEndpoint := &routersession.RPCEndpoint{ChainID: chainID, ApiInterface: apiInterface}
 	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
 	urls := map[string]string{}
 	tier := func(nodes []relayEndNode) map[uint64]*routersession.ConsumerSessionsWithProvider {
