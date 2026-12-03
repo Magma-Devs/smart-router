@@ -294,3 +294,27 @@ func TestRelayFailure_TheRoutersOwnCancellationsWriteNoErrorLine_MAG5998(t *test
 		require.Equal(t, map[failureLine]int{{"direct RPC relay failed in goroutine", "error"}: 1}, counts)
 	})
 }
+
+// TestFailedAttemptLineLevel_MAG5998: the sender's line for a failed attempt is debug for a
+// cancellation, ERROR for an attempt that ends after the request stopped, and INFO otherwise. A
+// not-found and an attempt the router never sent stay INFO after the request stopped: the relay
+// processor's line for the first is the node's answer and for the second the debug "relay not sent
+// to provider", so neither has an ERROR line to stand in for.
+func TestFailedAttemptLineLevel_MAG5998(t *testing.T) {
+	cases := []struct {
+		name                                           string
+		cancelled, neverSent, notFound, requestStopped bool
+		want                                           attemptLineLevel
+	}{
+		{"a failure the relay processor reads", false, false, false, false, attemptLineInfo},
+		{"a failure after the request stopped", false, false, false, true, attemptLineError},
+		{"a cancellation", true, false, false, false, attemptLineDebug},
+		{"a cancellation after the request stopped", true, false, false, true, attemptLineDebug},
+		{"a not-found after the request stopped", false, false, true, true, attemptLineInfo},
+		{"never sent", false, true, false, false, attemptLineInfo},
+		{"never sent, after the request stopped", false, true, false, true, attemptLineInfo},
+	}
+	for tcIndex, tc := range cases {
+		require.Equal(t, tc.want, failedAttemptLineLevel(tc.cancelled, tc.neverSent, tc.notFound, tc.requestStopped), "tc #%d: %s", tcIndex, tc.name)
+	}
+}

@@ -181,6 +181,32 @@ func requestNeverSent(err error) bool {
 	return routersession.RequestNeverSent(err)
 }
 
+// attemptLineLevel is the level a failed attempt's sender writes its line at.
+type attemptLineLevel int
+
+const (
+	attemptLineInfo attemptLineLevel = iota
+	attemptLineDebug
+	attemptLineError
+)
+
+// failedAttemptLineLevel is the level of "direct RPC relay failed in goroutine" for one failed
+// attempt. A cancellation the router or the client made is debug. An attempt that ends after the
+// request stopped is read by no relay processor, so the sender's line stands in for the ERROR
+// "could not send relay to provider" and is ERROR. A not-found is the node's answer, and an attempt
+// the router never sent has no ERROR line to stand in for (its processor line is the debug "relay
+// not sent to provider"): both stay INFO.
+func failedAttemptLineLevel(cancelled, neverSent, notFound, requestStopped bool) attemptLineLevel {
+	switch {
+	case cancelled:
+		return attemptLineDebug
+	case requestStopped && !notFound && !neverSent:
+		return attemptLineError
+	default:
+		return attemptLineInfo
+	}
+}
+
 // answerInsideStatusError returns the answer the JSON-RPC sender's 5xx carries in its body, flagged
 // as the same answer inside a 2xx is, with the 5xx's status, when the endpoint is not at fault for
 // it; nil otherwise. The session release reads that instead of the error (MAG-5674).
