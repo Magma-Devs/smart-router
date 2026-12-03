@@ -102,21 +102,48 @@ name and the `disabled` sentinel live in
 [`telemetry-catalog.json`](telemetry-catalog.json) lists, as JSON, what this version exposes to its
 readers, read from the code by [`cmd/telemetrycatalog`](../cmd/telemetrycatalog/main.go):
 
-- `metrics`: every family the router and its cache register, with `type`, `help`, `labels`
-  (variable labels, in order), `const_labels`, `unit` (`seconds`, `milliseconds` or `bytes`, read off
-  the name; `""` when the name names none) and `component` (`router` or `cache`, the process that
-  serves it). The Go runtime's `go_*` and `process_*` families are not in it.
+- `schema_version`: the shape of the file. It changes only when a reader of an older shape would
+  misread the new one.
+- `version` and `commit`: the build the file describes, from the same `-ldflags` stamp
+  `smartrouter_build_info` reports. The release's copy carries its tag and full commit. A file
+  generated outside a release says `dev` and `none`, as the committed one does.
+- `metrics`: every family the router and its cache register. The Go runtime's `go_*` and
+  `process_*` families are not in it. Each family has:
+
+  | Field | Meaning |
+  |---|---|
+  | `name`, `type`, `help` | as the family registers them; `type` is `counter`, `gauge`, `histogram` or `summary` |
+  | `labels` | the variable labels, in order |
+  | `const_labels` | labels with one fixed value; left out when there are none |
+  | `unit` | what the value is measured in: `seconds`, `milliseconds`, `bytes`, `unix_seconds` (a point in time, seconds since the Unix epoch, not a duration) or `block_height` (a block number of the series' chain); `""` when the value has none |
+  | `unitless` | why the value has no unit: `count` (it counts events, or things at a moment), `flag` (1 or 0), `code` (a code the help decodes), `info` (always 1; the labels carry the information) or `score` (a dimensionless score); `""` when `unit` is set |
+  | `component` | the process that serves the family: `router` or `cache` |
+  | `requires` | the setting without which the process does not register the family (`resp-cache` for `smartrouter_resp_cache_*`); `""` when the process registers it whenever it serves metrics |
+  | `notes` | reading guidance; the generator leaves it `""` |
+
 - `events`: every declared log event (`utils.LogEvent`), with its `schema`, `level`, the document
   that is its `contract`, and its `fields`: `type`, `always` (written on every line, or only when it
   applies) and, for an array of objects, the objects' `items`.
 - `error_codes`: the error registry, the `error_name` of `smartrouter_errors_total` and the
   `error_code` of `relay_end`.
 
-Each release attaches the file. A reader picks the one of the version a router reports in
-`smartrouter_build_info`. `go test ./cmd/telemetrycatalog/` fails when the committed file differs
-from what the code registers, or when a file builds a collector, or writes an event, that the
-generator does not read; `go run ./cmd/telemetrycatalog -out docs/telemetry-catalog.json`
-regenerates it.
+A family's unit is declared beside its collectors, in the units map of its package
+([`family_units.go`](../protocol/metrics/family_units.go) for the metrics manager and
+`smartrouter_errors_total`), from what the code writes, never from the name or the help. A family's
+`requires` is declared on its source row in the generator.
+
+Each release attaches the file, stamped with its version and commit. A reader picks the one of the
+version a router reports in `smartrouter_build_info`. `go test ./cmd/telemetrycatalog/` fails when:
+
+- the committed file differs from what the code registers, in anything but `version` and `commit`,
+  or carries a stamp;
+- a file builds a collector, or writes an event, that the generator does not read;
+- a family declares no unit and no `unitless` reason, a units map names a family nothing builds, or
+  a name's `_seconds`, `_milliseconds` or `_bytes` suffix disagrees with its unit;
+- a family's `requires` disagrees with registration: the router's start registers it and it names a
+  setting, or the start does not and it names none.
+
+`go run ./cmd/telemetrycatalog -out docs/telemetry-catalog.json` regenerates it.
 
 ---
 

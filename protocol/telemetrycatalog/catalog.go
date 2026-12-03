@@ -8,12 +8,25 @@ package telemetrycatalog
 // older shape would misread the new one.
 const SchemaVersion = 1
 
+// Unstamped are Version and Commit of a catalog generated outside a release: the values a binary
+// built without the release's -ldflags stamp reports.
+const (
+	UnstampedVersion = "dev"
+	UnstampedCommit  = "none"
+)
+
 // Catalog is the published file.
 type Catalog struct {
-	SchemaVersion int         `json:"schema_version"`
-	Metrics       []Metric    `json:"metrics"`
-	Events        []Event     `json:"events"`
-	ErrorCodes    []ErrorCode `json:"error_codes"`
+	SchemaVersion int `json:"schema_version"`
+	// Version and Commit are the build the catalog describes, from the -ldflags stamp the release
+	// sets (version.Version, version.Commit), as smartrouter_build_info reports them. The
+	// committed file is unstamped (UnstampedVersion, UnstampedCommit); the release stamps the copy
+	// it attaches.
+	Version    string      `json:"version"`
+	Commit     string      `json:"commit"`
+	Metrics    []Metric    `json:"metrics"`
+	Events     []Event     `json:"events"`
+	ErrorCodes []ErrorCode `json:"error_codes"`
 }
 
 // Metric is one registered metric family.
@@ -26,11 +39,18 @@ type Metric struct {
 	Labels []string `json:"labels"`
 	// ConstLabels are labels every series of the family carries with one fixed value.
 	ConstLabels map[string]string `json:"const_labels,omitempty"`
-	// Unit is read off the name's suffix (seconds, milliseconds, bytes); "" when the name names none.
+	// Unit is what the value is measured in (metrics.Units); "" when it has none.
 	Unit string `json:"unit"`
+	// Unitless is why the value has no unit (metrics.UnitlessReasons); "" when Unit is set.
+	Unitless string `json:"unitless"`
 	// Component is the process that serves the family: router (smartrouter rpcsmartrouter) or cache
 	// (smartrouter cache).
 	Component string `json:"component"`
+	// Requires names the setting without which the process does not register the family; "" for a
+	// family the process registers whenever it serves metrics.
+	Requires string `json:"requires"`
+	// Notes is reading guidance for the family. The generator leaves it empty.
+	Notes string `json:"notes"`
 }
 
 // Event is one declared log event: a line a reader selects by its event field and parses by its

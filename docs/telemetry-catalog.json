@@ -1,5 +1,7 @@
 {
   "schema_version": 1,
+  "version": "dev",
+  "commit": "none",
   "metrics": [
     {
       "name": "cache_api_specifics",
@@ -11,7 +13,10 @@
         "result"
       ],
       "unit": "",
-      "component": "cache"
+      "unitless": "count",
+      "component": "cache",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "cache_current_size",
@@ -19,7 +24,10 @@
       "help": "The current number of items in the cache.",
       "labels": [],
       "unit": "",
-      "component": "cache"
+      "unitless": "count",
+      "component": "cache",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "cache_total_expired",
@@ -29,7 +37,10 @@
         "total_expired"
       ],
       "unit": "",
-      "component": "cache"
+      "unitless": "count",
+      "component": "cache",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "cache_total_hits",
@@ -39,7 +50,10 @@
         "total_hits"
       ],
       "unit": "",
-      "component": "cache"
+      "unitless": "count",
+      "component": "cache",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "cache_total_misses",
@@ -49,7 +63,10 @@
         "total_misses"
       ],
       "unit": "",
-      "component": "cache"
+      "unitless": "count",
+      "component": "cache",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "rpc_endpoint_end_to_end_latency_milliseconds",
@@ -62,7 +79,10 @@
         "function"
       ],
       "unit": "milliseconds",
-      "component": "router"
+      "unitless": "",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "rpc_endpoint_fetch_block_fails",
@@ -74,7 +94,10 @@
         "endpoint_id"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "rpc_endpoint_fetch_block_success",
@@ -86,7 +109,10 @@
         "endpoint_id"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "rpc_endpoint_fetch_latest_fails",
@@ -98,7 +124,10 @@
         "endpoint_id"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "rpc_endpoint_fetch_latest_success",
@@ -110,7 +139,10 @@
         "endpoint_id"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "rpc_endpoint_latest_block",
@@ -121,8 +153,11 @@
         "apiInterface",
         "endpoint_id"
       ],
-      "unit": "",
-      "component": "router"
+      "unit": "block_height",
+      "unitless": "",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "rpc_endpoint_overall_health_breakdown",
@@ -133,7 +168,10 @@
         "apiInterface"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "flag",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "rpc_endpoint_requests_in_flight",
@@ -146,7 +184,10 @@
         "function"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "rpc_endpoint_selection_score",
@@ -159,7 +200,10 @@
         "score_type"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "score",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "rpc_endpoint_total_cancelled",
@@ -172,7 +216,10 @@
         "function"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "rpc_endpoint_total_errored",
@@ -185,7 +232,10 @@
         "function"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "rpc_endpoint_total_relays_serviced",
@@ -198,7 +248,10 @@
         "function"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "rpc_endpoint_tracker_gate_errors_total",
@@ -211,7 +264,10 @@
         "op"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "rpc_endpoint_tracker_gate_skips_total",
@@ -224,7 +280,10 @@
         "source"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "rpc_endpoint_tracker_requests_total",
@@ -237,7 +296,10 @@
         "kind"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "rpc_endpoint_url_answered_until_seconds",
@@ -250,8 +312,11 @@
         "url",
         "internal_path"
       ],
-      "unit": "seconds",
-      "component": "router"
+      "unit": "unix_seconds",
+      "unitless": "",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "rpc_endpoint_url_block_tracking",
@@ -265,7 +330,10 @@
         "internal_path"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "flag",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "rpc_endpoint_url_latest_block",
@@ -278,8 +346,11 @@
         "url",
         "internal_path"
       ],
-      "unit": "",
-      "component": "router"
+      "unit": "block_height",
+      "unitless": "",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "rpc_endpoint_url_out_of_rotation",
@@ -294,7 +365,10 @@
         "reason"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "flag",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "rpc_endpoint_url_out_of_rotation_exits_total",
@@ -309,7 +383,10 @@
         "reason"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "rpc_endpoint_url_relays_serviced_total",
@@ -323,7 +400,10 @@
         "internal_path"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "rpc_optimizer_selection_score",
@@ -335,7 +415,10 @@
         "score_type"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "score",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_batch_signature_overflow_total",
@@ -346,7 +429,10 @@
         "reason"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_batch_size",
@@ -357,7 +443,10 @@
         "apiInterface"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_build_info",
@@ -369,7 +458,10 @@
         "spec_version"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "info",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_cache_entry_bytes",
@@ -381,7 +473,10 @@
         "method"
       ],
       "unit": "bytes",
-      "component": "router"
+      "unitless": "",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_cache_failed_total",
@@ -395,7 +490,10 @@
         "outcome"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_cache_latency_milliseconds",
@@ -408,7 +506,10 @@
         "cache_tier"
       ],
       "unit": "milliseconds",
-      "component": "router"
+      "unitless": "",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_cache_requests_total",
@@ -421,7 +522,10 @@
         "cache_tier"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_cache_success_total",
@@ -434,7 +538,10 @@
         "cache_tier"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_cache_write_skipped_total",
@@ -447,7 +554,10 @@
         "reason"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_chain_idle",
@@ -458,7 +568,10 @@
         "apiInterface"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "flag",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_consistency_failed_total",
@@ -470,7 +583,10 @@
         "method"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_consistency_success_total",
@@ -482,7 +598,10 @@
         "method"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_consistency_total",
@@ -494,7 +613,10 @@
         "method"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_cross_validation_failed_total",
@@ -506,7 +628,10 @@
         "method"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_cross_validation_failures_total",
@@ -519,7 +644,10 @@
         "reason"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_cross_validation_mismatch_total",
@@ -533,7 +661,10 @@
         "finality"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_cross_validation_provider_agreements_total",
@@ -546,7 +677,10 @@
         "provider_address"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_cross_validation_provider_disagreements_total",
@@ -559,7 +693,10 @@
         "provider_address"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_cross_validation_record_dropped_total",
@@ -570,7 +707,10 @@
         "apiInterface"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_cross_validation_requests_total",
@@ -582,7 +722,10 @@
         "method"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_cross_validation_straggler_total",
@@ -595,7 +738,10 @@
         "outcome"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_cross_validation_success_total",
@@ -607,7 +753,10 @@
         "method"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_csm_blocked_backup_providers",
@@ -618,7 +767,10 @@
         "apiInterface"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_csm_blocked_providers",
@@ -629,7 +781,10 @@
         "apiInterface"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_csm_blocked_providers_by_reason",
@@ -641,7 +796,10 @@
         "reason"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_csm_previous_epoch_blocked_providers",
@@ -652,7 +810,10 @@
         "apiInterface"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_csm_provider_blocked",
@@ -664,7 +825,10 @@
         "provider_address"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "flag",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_csm_reported_providers",
@@ -675,7 +839,10 @@
         "apiInterface"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_csm_sticky_claims_total",
@@ -687,7 +854,10 @@
         "outcome"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_csm_sticky_sessions",
@@ -698,7 +868,10 @@
         "apiInterface"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_customer_end_to_end_latency_milliseconds",
@@ -710,7 +883,10 @@
         "customer"
       ],
       "unit": "milliseconds",
-      "component": "router"
+      "unitless": "",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_customer_overflow_total",
@@ -720,7 +896,10 @@
         "spec"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_customer_requests_failed_total",
@@ -733,7 +912,10 @@
         "method"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_customer_requests_total",
@@ -746,7 +928,10 @@
         "method"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_default_method_overflow_total",
@@ -756,7 +941,10 @@
         "spec"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_end_to_end_latency_milliseconds",
@@ -768,7 +956,10 @@
         "function"
       ],
       "unit": "milliseconds",
-      "component": "router"
+      "unitless": "",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_endpoint_serving_tier",
@@ -779,7 +970,10 @@
         "apiInterface"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "code",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_errors_total",
@@ -794,7 +988,10 @@
         "source"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_extension_unavailable_total",
@@ -806,7 +1003,10 @@
         "extension"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_hedge_attempts",
@@ -818,7 +1018,10 @@
         "method"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_hedge_failed_total",
@@ -830,7 +1033,10 @@
         "method"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_hedge_success_total",
@@ -842,7 +1048,10 @@
         "method"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_hedge_total",
@@ -854,7 +1063,10 @@
         "method"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_latest_block",
@@ -864,8 +1076,11 @@
         "spec",
         "apiInterface"
       ],
-      "unit": "",
-      "component": "router"
+      "unit": "block_height",
+      "unitless": "",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_latest_block_regressions_total",
@@ -877,7 +1092,10 @@
         "reason"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_node_errors_total",
@@ -890,7 +1108,10 @@
         "method"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_node_results_total",
@@ -903,7 +1124,10 @@
         "method"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_overall_health",
@@ -911,7 +1135,10 @@
       "help": "Overall health of the RPC smart router (1=healthy, 0=unhealthy).",
       "labels": [],
       "unit": "",
-      "component": "router"
+      "unitless": "flag",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_overall_health_breakdown",
@@ -922,7 +1149,10 @@
         "apiInterface"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "flag",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_protocol_version",
@@ -932,7 +1162,10 @@
         "version"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "code",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_provider_verification_check_failures_total",
@@ -949,7 +1182,10 @@
         "severity"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_provider_verification_failed",
@@ -965,8 +1201,11 @@
         "check",
         "severity"
       ],
-      "unit": "",
-      "component": "router"
+      "unit": "unix_seconds",
+      "unitless": "",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_rate_limit_holdoff_seconds",
@@ -976,7 +1215,10 @@
         "provider"
       ],
       "unit": "seconds",
-      "component": "router"
+      "unitless": "",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_rate_limit_holdoffs_total",
@@ -987,7 +1229,10 @@
         "event"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_requests_archive_total",
@@ -1000,7 +1245,10 @@
         "method"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_requests_batch_total",
@@ -1013,7 +1261,10 @@
         "method"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_requests_debug_trace_total",
@@ -1026,7 +1277,10 @@
         "method"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_requests_failed_total",
@@ -1039,7 +1293,10 @@
         "method"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_requests_read_total",
@@ -1052,7 +1309,10 @@
         "method"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_requests_success_total",
@@ -1065,7 +1325,10 @@
         "method"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_requests_total",
@@ -1078,7 +1341,10 @@
         "method"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_requests_write_total",
@@ -1091,7 +1357,10 @@
         "method"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_resp_cache_breaker_open",
@@ -1101,7 +1370,10 @@
         "role"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "flag",
+      "component": "router",
+      "requires": "resp-cache",
+      "notes": ""
     },
     {
       "name": "smartrouter_resp_cache_connected",
@@ -1109,7 +1381,10 @@
       "help": "1 while the last health probe (PING) against every RESP cache endpoint succeeded, 0 after any endpoint failed its probe.",
       "labels": [],
       "unit": "",
-      "component": "router"
+      "unitless": "flag",
+      "component": "router",
+      "requires": "resp-cache",
+      "notes": ""
     },
     {
       "name": "smartrouter_resp_cache_connection_errors_total",
@@ -1117,7 +1392,10 @@
       "help": "Health-probe (PING) failures against the RESP cache backend.",
       "labels": [],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "resp-cache",
+      "notes": ""
     },
     {
       "name": "smartrouter_resp_cache_endpoint_connected",
@@ -1127,7 +1405,10 @@
         "role"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "flag",
+      "component": "router",
+      "requires": "resp-cache",
+      "notes": ""
     },
     {
       "name": "smartrouter_resp_cache_endpoint_connection_errors_total",
@@ -1137,7 +1418,10 @@
         "role"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "resp-cache",
+      "notes": ""
     },
     {
       "name": "smartrouter_resp_cache_failed_total",
@@ -1148,7 +1432,10 @@
         "kind"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "resp-cache",
+      "notes": ""
     },
     {
       "name": "smartrouter_resp_cache_pool_idle_conns",
@@ -1156,7 +1443,10 @@
       "help": "Idle connections in the RESP client pool(s).",
       "labels": [],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "resp-cache",
+      "notes": ""
     },
     {
       "name": "smartrouter_resp_cache_pool_stale_conns",
@@ -1164,7 +1454,10 @@
       "help": "Stale connections removed from the RESP client pool(s).",
       "labels": [],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "resp-cache",
+      "notes": ""
     },
     {
       "name": "smartrouter_resp_cache_pool_total_conns",
@@ -1172,7 +1465,10 @@
       "help": "Connections currently held by the RESP client pool(s) (write + read when split).",
       "labels": [],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "resp-cache",
+      "notes": ""
     },
     {
       "name": "smartrouter_resp_cache_skipped_total",
@@ -1182,7 +1478,10 @@
         "op"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "resp-cache",
+      "notes": ""
     },
     {
       "name": "smartrouter_retries_failed_total",
@@ -1194,7 +1493,10 @@
         "method"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_retries_success_total",
@@ -1206,7 +1508,10 @@
         "method"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_retries_total",
@@ -1218,7 +1523,10 @@
         "method"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_retry_attempts",
@@ -1230,7 +1538,10 @@
         "method"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_spec_errors_section_dropped_total",
@@ -1241,7 +1552,10 @@
         "reason"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_spec_lock_enforced",
@@ -1253,7 +1567,10 @@
         "rule"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_spec_policy_fallback",
@@ -1265,7 +1582,10 @@
         "reason"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "flag",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_spec_source_fallback",
@@ -1275,7 +1595,10 @@
         "reason"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "flag",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_spec_source_fallback_total",
@@ -1285,7 +1608,10 @@
         "reason"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_spec_source_info",
@@ -1297,7 +1623,10 @@
         "commit"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "info",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_subscription_clients_dropped_total",
@@ -1308,7 +1637,10 @@
         "apiInterface"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_total_errored",
@@ -1320,7 +1652,10 @@
         "function"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_total_relays_serviced",
@@ -1332,7 +1667,10 @@
         "function"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_ws_connections_active",
@@ -1343,7 +1681,10 @@
         "apiInterface"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_ws_subscription_errors_total",
@@ -1354,7 +1695,10 @@
         "apiInterface"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     },
     {
       "name": "smartrouter_ws_subscriptions_total",
@@ -1365,7 +1709,10 @@
         "apiInterface"
       ],
       "unit": "",
-      "component": "router"
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
     }
   ],
   "events": [

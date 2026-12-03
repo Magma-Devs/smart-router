@@ -1,13 +1,19 @@
 // telemetrycatalog writes the telemetry catalog: every metric family the router and its cache
-// register, every declared log event with its fields, and every error code, as JSON. The release
-// attaches the committed file (docs/telemetry-catalog.json) to each release; the test beside this
-// command fails when that file differs from what the code registers.
+// register, every declared log event with its fields, and every error code, as JSON. The file names
+// the build it describes, version and commit, from the same -ldflags stamp smartrouter_build_info
+// reports; a build without the stamp writes version "dev" and commit "none".
 //
 //	telemetrycatalog [-out FILE]    write the catalog to FILE (default: stdout)
 //
-// Regenerate the committed file with:
+// The committed file (docs/telemetry-catalog.json) is unstamped, and the test beside this command
+// fails when it differs from what the code registers. Regenerate it with:
 //
 //	go run ./cmd/telemetrycatalog -out docs/telemetry-catalog.json
+//
+// The release generates the copy it attaches with the stamp its binaries carry:
+//
+//	go run -ldflags "-X github.com/magma-Devs/smart-router/version.Version=<tag> \
+//	  -X github.com/magma-Devs/smart-router/version.Commit=<full commit>" ./cmd/telemetrycatalog -out FILE
 package main
 
 import (
@@ -27,6 +33,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/performance"
 	"github.com/magma-Devs/smart-router/protocol/rpcsmartrouter"
 	"github.com/magma-Devs/smart-router/protocol/telemetrycatalog"
+	"github.com/magma-Devs/smart-router/version"
 )
 
 func main() {
@@ -56,20 +63,32 @@ func run(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// componentSource is one place collectors are built, and the process that serves them.
+// componentSource is one place collectors are built, the process that serves them, the unit of
+// each family they build, and the setting the process registers them under.
 type componentSource struct {
 	component  string
 	collectors func() ([]prometheus.Collector, error)
+	// units is the map beside the collectors that declares each family's unit.
+	units map[string]metrics.FamilyUnit
+	// requires names the setting without which the process does not register these collectors;
+	// "" when its start registers them. TestRequiresMatchesRegistration holds it to the default
+	// registry after that start.
+	requires string
 }
 
 // sources are every place the binary builds a metric collector. A new place is a new row here;
 // TestCatalogNamesEveryRegisteredFamily fails until it is.
 var sources = []componentSource{
-	{"router", routerManagerCollectors},
-	{"router", func() ([]prometheus.Collector, error) { return metrics.ErrorMetricCollectors(), nil }},
-	{"router", func() ([]prometheus.Collector, error) { return holdoff.MetricCollectors(), nil }},
-	{"router", func() ([]prometheus.Collector, error) { return performance.RespCacheMetricCollectors(), nil }},
-	{"cache", func() ([]prometheus.Collector, error) { return cache.MetricCollectors(), nil }},
+	// RPCSmartRouter.Start builds the manager and calls InitErrorMetrics.
+	{"router", routerManagerCollectors, metrics.FamilyUnits, ""},
+	{"router", func() ([]prometheus.Collector, error) { return metrics.ErrorMetricCollectors(), nil }, metrics.FamilyUnits, ""},
+	// Registered at package init.
+	{"router", func() ([]prometheus.Collector, error) { return holdoff.MetricCollectors(), nil }, holdoff.MetricUnits, ""},
+	// Registered by the first RESP cache the router builds, which it builds only with resp-cache
+	// configured (performance.SelectCacheBackend).
+	{"router", func() ([]prometheus.Collector, error) { return performance.RespCacheMetricCollectors(), nil }, performance.RespCacheMetricUnits, performance.RespCacheViperKey},
+	// CacheServer.InitCache registers them.
+	{"cache", func() ([]prometheus.Collector, error) { return cache.MetricCollectors(), nil }, cache.MetricUnits, ""},
 }
 
 // events are the router's declared log events. A new event is a new row here;
@@ -88,8 +107,14 @@ func routerManagerCollectors() ([]prometheus.Collector, error) {
 	return recorder.Collectors(), nil
 }
 
+// buildCatalog builds the catalog of this binary, stamped with its version and commit. A family the
+// units map of its source does not declare gets neither a unit nor a reason; the test refuses it.
 func buildCatalog() (*telemetrycatalog.Catalog, error) {
-	catalog := &telemetrycatalog.Catalog{SchemaVersion: telemetrycatalog.SchemaVersion}
+	catalog := &telemetrycatalog.Catalog{
+		SchemaVersion: telemetrycatalog.SchemaVersion,
+		Version:       version.Version,
+		Commit:        version.Commit,
+	}
 	seen := map[string]bool{}
 	for _, source := range sources {
 		collectors, err := source.collectors()
@@ -106,6 +131,10 @@ func buildCatalog() (*telemetrycatalog.Catalog, error) {
 					return nil, fmt.Errorf("metric family %s is built in two places", metric.Name)
 				}
 				seen[metric.Name] = true
+				unit := source.units[metric.Name]
+				metric.Unit = string(unit.Unit)
+				metric.Unitless = string(unit.Unitless)
+				metric.Requires = source.requires
 				catalog.Metrics = append(catalog.Metrics, metric)
 			}
 		}
@@ -127,6 +156,10 @@ func encodedCatalog() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	return encode(catalog)
+}
+
+func encode(catalog *telemetrycatalog.Catalog) ([]byte, error) {
 	var encoded bytes.Buffer
 	encoder := json.NewEncoder(&encoded)
 	encoder.SetEscapeHTML(false)

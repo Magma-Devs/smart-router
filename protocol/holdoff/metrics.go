@@ -51,6 +51,12 @@ func MetricCollectors() []prometheus.Collector {
 	return []prometheus.Collector{newHoldoffEvents(), newHoldoffDurations()}
 }
 
+// MetricUnits is the unit of each family MetricCollectors builds, for the telemetry catalog.
+var MetricUnits = map[string]metrics.FamilyUnit{
+	"smartrouter_rate_limit_holdoffs_total":  metrics.Unitless(metrics.UnitlessCount),
+	"smartrouter_rate_limit_holdoff_seconds": metrics.Measured(metrics.UnitSeconds),
+}
+
 // providerLabel makes a registry key safe as a metric label. The ws path keys the
 // registry by node URL, and node URLs can embed API keys in their path or query — those
 // must never become a Prometheus series. URL-shaped keys are reduced to scheme://host;
