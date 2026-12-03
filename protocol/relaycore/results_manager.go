@@ -183,14 +183,8 @@ func (rp *ResultsManagerInst) setErrorResponse(response *RelayResponse, protocol
 	// lookup's timeout as the attempt's, and the endpoint was asked nothing (MAG-5134).
 	var classified *common.RouterError
 	neverSent := response.Err != nil && routersession.RequestNeverSent(response.Err)
-	switch {
-	case neverSent:
-		classified = neverSentVerdict(response.Err)
-	case response.Err != nil:
-		classified = common.ClassifyError(common.DetectConnectionError(response.Err), common.ChainFamilyUnknown, common.TransportGRPC, 0, response.Err.Error())
-		if status, ok := restUpstreamStatus(response.Err, protocolMessage); ok && classified == common.RouterErrorUnknown {
-			classified = common.ClassifyError(nil, common.GetChainFamilyOrDefault(rp.chainID), common.TransportREST, status, "")
-		}
+	if response.Err != nil {
+		classified = ClassifyAttemptError(response.Err, rp.chainID, protocolMessage)
 	}
 	// A write's copy the sender failed on an upstream's status still carries the upstream's answer,
 	// and that answer is read for the slot-already-used signatures (PRD §5.2, MAG-5593): a gateway's
@@ -224,6 +218,9 @@ func (rp *ResultsManagerInst) setErrorResponse(response *RelayResponse, protocol
 	// not a node-side error. Pass "" as chainErrorMessage so the chain_error_message
 	// structured field doesn't get polluted with sdkerrors strings. The full
 	// error still surfaces via the err argument.
+	//
+	// The line only: the sender counts the attempt in smartrouter_errors_total, including one that
+	// ends after the relay processor stopped reading and so never reaches here.
 	attributes := []utils.Attribute{
 		{Key: "GUID", Value: rp.guid},
 		{Key: "provider", Value: response.RelayResult.ProviderInfo.ProviderAddress},
@@ -233,9 +230,9 @@ func (rp *ResultsManagerInst) setErrorResponse(response *RelayResponse, protocol
 	if neverSent {
 		// Nothing reached the provider: no fault of its own, and one line per request for a url held
 		// for want of a definition, so debug, under the sender's verdict (MAG-5134).
-		common.LogCodedNodeAnswer("relay not sent to provider", response.Err, classified, rp.chainID, rp.origin(protocolMessage), 0, "", attributes...)
+		common.LogCodedNodeAnswerLine("relay not sent to provider", response.Err, classified, rp.chainID, 0, "", attributes...)
 	} else {
-		common.LogCodedError("could not send relay to provider", response.Err, classified, rp.chainID, rp.origin(protocolMessage), 0, "", attributes...)
+		common.LogCodedErrorLine("could not send relay to provider", response.Err, classified, rp.chainID, 0, "", attributes...)
 	}
 	rp.protocolResponseErrors.AddError(RelayError{Err: response.Err, ProviderInfo: response.RelayResult.ProviderInfo, Response: response, RouterError: classified})
 }
@@ -252,6 +249,21 @@ func neverSentVerdict(err error) *common.RouterError {
 		return common.RouterErrorUserInvalidParams
 	}
 	return common.RouterErrorNodeUnimplemented
+}
+
+// ClassifyAttemptError is a failed attempt's verdict: relay_end's attempts[].error_code, the
+// error_name of "could not send relay to provider", and the name smartrouter_errors_total counts
+// the attempt under (the sender counts it, read by a relay processor or not). setErrorResponse
+// says how it reads the error.
+func ClassifyAttemptError(err error, chainID string, protocolMessage chainlib.ProtocolMessage) *common.RouterError {
+	if routersession.RequestNeverSent(err) {
+		return neverSentVerdict(err)
+	}
+	classified := common.ClassifyError(common.DetectConnectionError(err), common.ChainFamilyUnknown, common.TransportGRPC, 0, err.Error())
+	if status, ok := restUpstreamStatus(err, protocolMessage); ok && classified == common.RouterErrorUnknown {
+		classified = common.ClassifyError(nil, common.GetChainFamilyOrDefault(chainID), common.TransportREST, status, "")
+	}
+	return classified
 }
 
 // restUpstreamStatus is the status a REST upstream answered with, when err is a REST attempt's
