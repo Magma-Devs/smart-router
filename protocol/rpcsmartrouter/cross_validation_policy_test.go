@@ -710,24 +710,24 @@ func TestCrossValidationSuccessOutliers(t *testing.T) {
 	results := []common.RelayResult{mk("p1", "g1", hashA), mk("p2", "g2", hashA), mk("p3", "g3", hashB)}
 
 	t.Run("quorum reached + deterministic -> the divergent outlier", func(t *testing.T) {
-		out := crossValidationSuccessOutliers(results, hashA, true, true)
+		out := crossValidationSuccessOutliers(results, hashA, true, true, nil)
 		require.Len(t, out, 1)
 		require.Equal(t, "p3", out[0].ProviderInfo.ProviderAddress)
 		require.Equal(t, "g3", out[0].ProviderInfo.ProviderGroup)
 	})
 	t.Run("all agree -> no outliers", func(t *testing.T) {
-		require.Empty(t, crossValidationSuccessOutliers([]common.RelayResult{mk("p1", "g1", hashA), mk("p2", "g2", hashA)}, hashA, true, true))
+		require.Empty(t, crossValidationSuccessOutliers([]common.RelayResult{mk("p1", "g1", hashA), mk("p2", "g2", hashA)}, hashA, true, true, nil))
 	})
 	t.Run("quorum failed -> none (failures are not content outliers)", func(t *testing.T) {
-		require.Nil(t, crossValidationSuccessOutliers(results, hashA, false, true))
+		require.Nil(t, crossValidationSuccessOutliers(results, hashA, false, true, nil))
 	})
 	t.Run("non-deterministic -> none", func(t *testing.T) {
-		require.Nil(t, crossValidationSuccessOutliers(results, hashA, true, false))
+		require.Nil(t, crossValidationSuccessOutliers(results, hashA, true, false, nil))
 	})
 	t.Run("zero hashes would falsely agree -> none (why Finding 1's real hashes matter)", func(t *testing.T) {
 		var zero [32]byte
 		zr := []common.RelayResult{mk("p1", "g1", zero), mk("p2", "g2", zero), mk("p3", "g3", zero)}
-		require.Empty(t, crossValidationSuccessOutliers(zr, zero, true, true))
+		require.Empty(t, crossValidationSuccessOutliers(zr, zero, true, true, nil))
 	})
 	t.Run("nil-reply consensus (zero hash) -> real responders are NOT flagged as outliers", func(t *testing.T) {
 		// When the reached consensus is the nil/empty-reply fallback, consensusHash is the zero sentinel.
@@ -735,7 +735,7 @@ func TestCrossValidationSuccessOutliers(t *testing.T) {
 		// empty-reply majority is the anomaly, not the lone substantive responder. Pre-fix this returned p3.
 		var zero [32]byte
 		mixed := []common.RelayResult{mk("p1", "g1", zero), mk("p2", "g2", zero), mk("p3", "g3", hashA)}
-		require.Empty(t, crossValidationSuccessOutliers(mixed, zero, true, true))
+		require.Empty(t, crossValidationSuccessOutliers(mixed, zero, true, true, nil))
 	})
 }
 
