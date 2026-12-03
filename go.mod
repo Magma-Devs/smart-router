@@ -27,7 +27,7 @@ require (
 	github.com/grafana/pyroscope-go v1.5.0
 	github.com/itchyny/gojq v0.12.20
 	github.com/jhump/protoreflect v1.19.0
-	github.com/redis/go-redis/v9 v9.23.0
+	github.com/redis/go-redis/v9 v9.24.1
 	github.com/spf13/pflag v1.1.0
 	github.com/tidwall/gjson v1.20.6
 	github.com/tidwall/sjson v1.2.11
