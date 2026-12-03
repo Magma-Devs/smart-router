@@ -156,9 +156,10 @@ func stopValidateRetries(err error) bool {
 
 // noMethodDefinition reports a check that could not run because no provider of the chain has given
 // the router a definition of the gRPC method it calls (routersession.ErrNoMethodDescriptor). It is
-// no verdict on the node but an inconclusive check: it refuses nothing, and it holds the url out of
-// rotation (admit, ProviderAdmission.HoldsURL), MAG-5134. Asking again in the same pass cannot help,
-// so it also ends the retries.
+// no verdict on the node but an inconclusive check, and costs what its failure would cost, no more
+// (admit, MAG-5134): a basic check, or an add-on check the spec made mandatory, holds the url out of
+// rotation (ProviderAdmission.HoldsURL), and any other add-on check refuses only its add-on on the
+// url, as not run. Asking again in the same pass cannot help, so it also ends the retries.
 func noMethodDefinition(err error) bool {
 	return errors.Is(err, routersession.ErrNoMethodDescriptor)
 }
@@ -1704,12 +1705,13 @@ func (g *connectionGroup) verify(ctx context.Context, url common.NodeUrl, opts v
 			verifyErr = g.check(ctx, router, verification, latestBlock)
 		}
 		// No provider of the chain has given a definition of the method this check calls, so the
-		// check cannot run. It is inconclusive: its verdict refuses nothing, and it holds the url out
-		// of rotation (admit), so the url serves only as a route's last url and its replies are never
-		// cached (MAG-5134). A retry runs it again (Retries), by when another provider may have given
-		// a definition.
+		// check cannot run. It is inconclusive and no strike, and admit decides what it costs: a basic
+		// or mandatory check holds the url out of rotation (served only as a route's last url, its
+		// replies never cached), and any other add-on check refuses only its add-on on the url
+		// (MAG-5134). A retry runs it again (Retries), by when another provider may have given a
+		// definition.
 		if noMethodDefinition(verifyErr) {
-			utils.FormatWarning("verification inconclusive: no provider of the chain has given a definition of the method it calls; the url serves only as a route's last url", verifyErr,
+			utils.FormatWarning("verification inconclusive: no provider of the chain has given a definition of the method it calls", verifyErr,
 				utils.LogAttr("verification", verification.Name),
 				utils.LogAttr("url", url.String()))
 			outcome.checks = append(outcome.checks, checkOutcome{verification: verification, err: verifyErr})
