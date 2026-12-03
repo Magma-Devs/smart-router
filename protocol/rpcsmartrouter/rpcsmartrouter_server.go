@@ -3356,10 +3356,9 @@ func shouldFailSessionForResult(err error, relayResult *common.RelayResult) bool
 	// clause that 13/14/15 are "gRPC 5xx" and 8 is "gRPC 429" would re-score them ahead of the
 	// carve-outs and undo the rate-limit exemption that direct_rpc_relay.go just classified.
 	//
-	// A chain's own error claimed under a REST 5xx no status row names (IsChainClaimedServerError)
-	// is scored by its row's verdict, through the node-error carve-outs below, as the same
-	// answer inside a 2xx would be. A verdict that puts the endpoint at fault is retryable and still
-	// scored there.
+	// A JSON REST 500 whose verdict excuses the endpoint, or a chain's own error under a 5xx no
+	// status row names (IsChainClaimedServerError), is scored by its verdict, through the node-error
+	// carve-outs below, as the same answer inside a 2xx would be.
 	if (relayResult.StatusCode >= 500 && !relayResult.IsChainClaimedServerError) || relayResult.StatusCode == 429 {
 		return true
 	}
@@ -7039,9 +7038,10 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 	// too, under every 5xx: its verdict was read from the body, where the rows decide before the
 	// status, so a 502 carrying the caller's BAD_USER_INPUT is served as is and not blamed, as the
 	// same body under a 500 or a 503 already was. A fault verdict still marks the endpoint
-	// unhealthy, through the IsNodeAtFault arm below. A 429 still takes this branch. So is a REST
-	// reply under a 5xx no status row names whose body its chain's own row reads as the node's
-	// error, such as Aptos's 507 mempool_is_full (common.ChainClaimsServerErrorReply).
+	// unhealthy, through the IsNodeAtFault arm below. A 429 still takes this branch. So is a JSON
+	// REST reply under a 500 whose verdict excuses the endpoint, such as a Cosmos pruned height, or
+	// under a 5xx no status row names that its chain's own row reads, such as Aptos's 507
+	// mempool_is_full (common.ChainClaimsServerErrorReply).
 	//
 	// A write copy the chain's write rows read as run is excluded too, whatever its status (MAG-4909
 	// W1, W2): it is the write's answer, and failing it here would turn a transaction that ran into an
