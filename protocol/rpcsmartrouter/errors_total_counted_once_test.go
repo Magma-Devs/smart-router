@@ -126,7 +126,7 @@ func TestErrorsTotal_EachFailedAttemptIsCountedOnce_MAG6003(t *testing.T) {
 			} else {
 				address = grpcNodeAnswering(t, code, message)
 			}
-			server, _, _ := newGRPCRateLimitRouter(t, address)
+			server, _, _ := newSingleGRPCNodeRouter(t, address)
 			return server, nil
 		}
 	}
@@ -359,4 +359,49 @@ func TestErrorsTotal_ASessionWithNoDirectConnectionIsCounted_MAG6003(t *testing.
 	attempt.emit(err, "GRPCTEST", nil)
 	verdict := relaycore.ClassifyAttemptError(err, "GRPCTEST", nil)
 	require.Equal(t, map[string]int{"client " + verdict.Name: 1}, counted.read())
+}
+
+// TestErrorsTotal_AnAttemptTheRouterNeverSentIsCountedOnce_MAG6003: a JSON gRPC request for a method
+// no provider of the chain describes is given up on before it reaches a node. Each such attempt is
+// counted once, by its sender, under the verdict the results manager files it by (NODE_UNIMPLEMENTED),
+// and neither of its debug lines ("direct RPC relay not sent", "relay not sent to provider") counts.
+func TestErrorsTotal_AnAttemptTheRouterNeverSentIsCountedOnce_MAG6003(t *testing.T) {
+	counted := captureErrorsTotal(t)
+	read := captureRelayEnds(t)
+	var addrs []string
+	for range 3 {
+		addr, _ := startReflectingNode(t)
+		addrs = append(addrs, addr)
+	}
+	client, _, _ := startProtobufCheckRouterConfigured(t, nil, undescribedReadMethod, undescribedWriteMethod, addrs...)
+
+	for tcIndex, method := range []string{undescribedReadMethod, undescribedWriteMethod} {
+		counted.reset()
+		seen := len(read())
+		_, _, err := invokeRaw(t, client, method, []byte(`{"id":"7"}`))
+		require.Equal(t, codes.Unimplemented, status.Code(err), "tc #%d %s: %v", tcIndex, method, err)
+
+		events := newRelayEndsSince(read, seen)
+		require.Len(t, events, 1, "tc #%d %s: one relay_end", tcIndex, method)
+		attempts, isList := relayEndField(t, events[0], "attempts").([]any)
+		require.True(t, isList, "tc #%d %s", tcIndex, method)
+		require.NotEmpty(t, attempts, "tc #%d %s", tcIndex, method)
+		for _, raw := range attempts {
+			attempt, isObject := raw.(map[string]any)
+			require.True(t, isObject)
+			require.Equal(t, attemptOutcomeNotSent, attempt["outcome"], "tc #%d %s", tcIndex, method)
+		}
+
+		client := string(common.ErrorSourceClient) + " " + common.RouterErrorNodeUnimplemented.Name
+		require.Eventually(t, func() bool { return counted.read()[client] >= len(attempts) }, 5*time.Second, 20*time.Millisecond,
+			"tc #%d %s: counted %v for %d attempts", tcIndex, method, counted.read(), len(attempts))
+		time.Sleep(200 * time.Millisecond) // a second count for an attempt would land by now
+		got := counted.read()
+		require.Equal(t, len(attempts), got[client], "tc #%d %s: one count per attempt the router never sent, counted %v", tcIndex, method, got)
+		for key, n := range got {
+			if strings.HasPrefix(key, string(common.ErrorSourceClient)+" ") {
+				require.Equal(t, client, key, "tc #%d %s: no other name under source=client, counted %v (%d)", tcIndex, method, got, n)
+			}
+		}
+	}
 }

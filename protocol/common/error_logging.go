@@ -115,6 +115,15 @@ func LogCodedNodeAnswer(description string, err error, routerError *RouterError,
 		routerError = RouterErrorUnknown
 	}
 	EmitErrorMetric(routerError, chainID, origin)
+	LogCodedNodeAnswerLine(description, err, routerError, chainID, chainErrorCode, chainErrorMessage, attributes...)
+}
+
+// LogCodedNodeAnswerLine writes LogCodedNodeAnswer's debug line and counts nothing: for an attempt
+// the router never sent, which its sender counts.
+func LogCodedNodeAnswerLine(description string, err error, routerError *RouterError, chainID string, chainErrorCode int, chainErrorMessage string, attributes ...utils.Attribute) {
+	if routerError == nil {
+		routerError = RouterErrorUnknown
+	}
 	attrs := buildCodedAttrs(routerError, chainID, chainErrorCode, chainErrorMessage, attributes...)
 	if err != nil {
 		attrs = append(attrs, utils.Attribute{Key: "error", Value: err.Error()})
