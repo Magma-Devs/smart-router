@@ -51,6 +51,14 @@ const (
 	attemptOutcomeTimeout        = "timeout"
 	attemptOutcomeRateLimited    = "rate_limited"
 	attemptOutcomeCancelled      = "cancelled"
+	// attemptOutcomeNotSent is an attempt the router gave up on before the request reached the
+	// upstream (requestNeverSent): no provider of the chain has given a definition of the gRPC method
+	// the request needs (routersession.ErrNoMethodDescriptor, MAG-5134), the upstream's lookup of a
+	// type the request names failed (routersession.ErrTypeLookupFailed, MAG-5676), or the request is
+	// not JSON the method's message reads (routersession.ErrGRPCRequestNotValidJSON, MAG-5676). The
+	// request never reached the upstream, and nothing counts against it: the attempt has no batch,
+	// no sent_ms, and no error_code that names the upstream.
+	attemptOutcomeNotSent = "not_sent"
 )
 
 // relayEndTextLimit caps error and attempts[].message: a node may answer with a whole body.
@@ -127,6 +135,9 @@ type relayEndAttempt struct {
 	statusBody  []byte // the body of an upstream's error status on a transport attempt (a gateway's 503), read the same way
 	routerError *common.RouterError
 	transport   bool // a protocol error: no node reply came back
+	// notSentVerdict is the router's verdict on an attempt it never sent (requestNeverSent), which
+	// the attempt's own error_code leaves out: the relay's error_code reads it (notSentCode).
+	notSentVerdict *common.RouterError
 }
 
 type relayEndAttempts []relayEndAttempt
@@ -359,7 +370,10 @@ func (rpcss *RPCSmartRouterServer) buildRelayEnd(ctx context.Context, in relayEn
 		dispatched = len(dispatches)
 		successes, nodeErrors, protocolErrors := in.processor.GetResultsDetail()
 		end.attempts = relayEndAttemptsOf(dispatches, in.start, successes, nodeErrors, protocolErrors, requestRanOutOfRoad(end.stopReason), logged)
-		end.attempts.readWriteOutcomes(in.protocolMessage)
+		end.attempts.readWriteOutcomes(in.protocolMessage, end.stateful)
+		// An attempt the router never sent asked no upstream, so a relay whose every attempt is one
+		// was rejected before dispatch, not answered by no one (MAG-5134).
+		dispatched = max(0, dispatched-end.attempts.notSent())
 	}
 
 	served := in.err == nil && in.result != nil && in.result.Reply != nil
@@ -492,10 +506,14 @@ func relayEndAttemptsOf(dispatched []routersession.Dispatch, start time.Time, su
 				attempt.outcome = attemptOutcomeTimeout
 			}
 		}
-		attempt.sent = true
-		attempt.batch = dispatch.Batch
-		attempt.sentAfter = max(dispatch.At.Sub(start), 0)
-		attempt.staleFallback = dispatch.StaleFallback
+		// A session taken for an attempt the router never sent carries no send: the request did not
+		// go out in that batch, at that time, or to an upstream the consistency check passed over.
+		if attempt.outcome != attemptOutcomeNotSent {
+			attempt.sent = true
+			attempt.batch = dispatch.Batch
+			attempt.sentAfter = max(dispatch.At.Sub(start), 0)
+			attempt.staleFallback = dispatch.StaleFallback
+		}
 		attempts = append(attempts, attempt)
 	}
 	for i := range recorded {
@@ -510,8 +528,16 @@ func relayEndAttemptsOf(dispatched []routersession.Dispatch, start time.Time, su
 // write on a chain whose list reads each copy: over gRPC (MAG-5186) a copy that succeeded ran and a
 // node error is read by the chain's write rows; over GraphQL (MAG-4909) every reply is read by them,
 // its body and its status, an upstream's error status with a body included. An attempt with no
-// reply has its outcome (timeout, transport_error, cancelled) and no reading.
-func (attempts relayEndAttempts) readWriteOutcomes(protocolMessage chainlib.ProtocolMessage) {
+// reply has its outcome (timeout, transport_error, cancelled) and no reading. A copy the router never
+// sent ran nowhere, on any write (MAG-5134).
+func (attempts relayEndAttempts) readWriteOutcomes(protocolMessage chainlib.ProtocolMessage, stateful bool) {
+	if stateful {
+		for i := range attempts {
+			if attempts[i].outcome == attemptOutcomeNotSent {
+				attempts[i].writeOutcome = writeOutcomeNotSent
+			}
+		}
+	}
 	if protocolMessage == nil {
 		return
 	}
@@ -545,13 +571,40 @@ func (attempts relayEndAttempts) readWriteOutcomes(protocolMessage chainlib.Prot
 	}
 	for i := range attempts {
 		attempt := &attempts[i]
-		if attempt.reply == nil && attempt.statusBody == nil {
+		if (attempt.reply == nil && attempt.statusBody == nil) || attempt.outcome == attemptOutcomeNotSent {
 			continue
 		}
 		if outcome, known := read(attempt); known {
 			attempt.writeOutcome = outcome
 		}
 	}
+}
+
+// notSent counts the attempts the router never sent (attemptOutcomeNotSent).
+func (attempts relayEndAttempts) notSent() int {
+	count := 0
+	for _, attempt := range attempts {
+		if attempt.outcome == attemptOutcomeNotSent {
+			count++
+		}
+	}
+	return count
+}
+
+// notSentCode is the router's verdict on a relay none of whose attempts it sent (MAG-5134): the
+// verdict on its last attempt, NODE_UNIMPLEMENTED for want of a method or type definition from any
+// provider asked, USER_INVALID_PARAMS for JSON the method's message does not read. "" when an
+// attempt went out, or there is none.
+func (attempts relayEndAttempts) notSentCode() string {
+	if len(attempts) == 0 || attempts.notSent() != len(attempts) {
+		return ""
+	}
+	for i := len(attempts) - 1; i >= 0; i-- {
+		if verdict := attempts[i].notSentVerdict; verdict != nil {
+			return verdict.Name
+		}
+	}
+	return ""
 }
 
 // retryable is the router's verdict on the attempt's error, the registry's Retryable flag the
@@ -602,6 +655,23 @@ func relayEndProtocolErrorAttempt(protocolError relaycore.RelayError, ranOutOfRo
 	if errors.As(protocolError.Err, &httpErr) {
 		attempt.statusCode = httpErr.StatusCode
 		attempt.statusBody = httpErr.Body
+	}
+	// The router gave up on the request before it reached the upstream (requestNeverSent): no
+	// transport fault, and nothing against the upstream. Read by type, since the error's text names
+	// no cause the shape rows read. A request it could not build for want of a method definition
+	// (MAG-5134), or of a type the upstream's lookup failed (MAG-5676), carries no error_code: the
+	// router's verdict on it, NODE_UNIMPLEMENTED, reads "not implemented on this node", and the
+	// message says why. A request that is not JSON the method's
+	// message reads carries the sender's verdict, the caller's mistake (MAG-5676), which the shape
+	// rows cannot read from its text.
+	if err := protocolError.GetError(); requestNeverSent(err) {
+		attempt.outcome, attempt.transport = attemptOutcomeNotSent, false
+		// The results manager files such an attempt by its sender's verdict (relaycore, MAG-5134).
+		attempt.notSentVerdict = protocolError.RouterError
+		attempt.routerError, attempt.errorCode = nil, ""
+		if verdict := common.AsRouterError(err); verdict != nil && errors.Is(err, routersession.ErrGRPCRequestNotValidJSON) {
+			attempt.routerError, attempt.errorCode = verdict, verdict.Name
+		}
 	}
 	if err := protocolError.GetError(); err != nil {
 		attempt.message = relayEndTextOf(err.Error(), logged)
@@ -657,6 +727,12 @@ func relayEndErrorCode(cause error, result *common.RelayResult, attempts relayEn
 		return common.RouterErrorBatchSizeExceeded.Name
 	case errors.Is(cause, common.SubscriptionNotFoundError):
 		return common.RouterErrorSubscriptionNotFound.Name
+	}
+	// A relay none of whose attempts went out failed on the router's verdict on them, which their
+	// own error_code leaves out (MAG-5134). Read before the cause's text, which can name a lookup's
+	// timeout the shape rows would read as the relay's.
+	if code := attempts.notSentCode(); code != "" {
+		return code
 	}
 	if connectionError := common.DetectConnectionError(cause); connectionError != nil {
 		return connectionError.Name

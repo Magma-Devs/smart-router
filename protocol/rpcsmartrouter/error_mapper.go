@@ -32,10 +32,12 @@ func classifyDirectRPCErrorIn(err error, scope common.ChainScope, transport comm
 		return common.RouterErrorUnknown, nil
 	}
 
-	// A JSON gRPC request this node's lookup gave no definition for was never sent (MAG-5675).
-	// NODE_UNIMPLEMENTED is the method not being available here: retried on a provider that may
-	// describe it, and node-capability, which keeps the endpoint off MarkUnhealthy. As an
-	// unrecognised error it marked the endpoint unhealthy.
+	// A JSON gRPC request this node gave no method definition for, from its own lookup or from
+	// the chain's other providers, was never sent (MAG-5675, MAG-5134). NODE_UNIMPLEMENTED is the
+	// method not being available here: retried on a provider that may describe it, and
+	// node-capability, which keeps the endpoint off MarkUnhealthy and out of scoring. As an
+	// unrecognised error it marked the endpoint unhealthy, so a client calling a method no
+	// provider knows took healthy endpoints out.
 	// A type the request names that this node's lookup failed is the node's gap the same way
 	// (MAG-5676): another node may describe it.
 	if errors.Is(err, routersession.ErrNoMethodDescriptor) || errors.Is(err, routersession.ErrTypeLookupFailed) {
@@ -148,10 +150,10 @@ func healthVerdictIn(err error, scope common.ChainScope, transport common.Transp
 // requestNeverSent reports whether err is a relay the router gave up on before the request reached
 // the node: a JSON gRPC request this node gave no method definition for (MAG-5675), one whose type
 // lookup this node failed, or one that is not JSON the method's message reads (MAG-5676). Such an
-// attempt tested nothing about the endpoint and cannot have delivered a write.
+// attempt tested nothing about the endpoint and cannot have delivered a write
+// (routersession.RequestNeverSent).
 func requestNeverSent(err error) bool {
-	return errors.Is(err, routersession.ErrNoMethodDescriptor) || errors.Is(err, routersession.ErrTypeLookupFailed) ||
-		errors.Is(err, routersession.ErrGRPCRequestNotValidJSON)
+	return routersession.RequestNeverSent(err)
 }
 
 // answerInsideStatusError returns the answer the JSON-RPC sender's 5xx carries in its body, flagged

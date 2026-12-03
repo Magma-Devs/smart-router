@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/goccy/go-json"
@@ -40,39 +41,44 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-type GrpcNodeErrorResponse struct {
-	ErrorMessage string `json:"error_message"`
-	ErrorCode    uint32 `json:"error_code"`
-}
+// GrpcNodeErrorResponse is the JSON a node's gRPC error travels in through the relay, written
+// by the direct gRPC connection and read back by the listener; one type, so the two agree.
+type GrpcNodeErrorResponse = routersession.GRPCNodeErrorResponse
 
 type GrpcChainParser struct {
 	BaseChainParser
 
+	// codecMu orders the writes of registry and codec (setupForConsumer, setupForProvider) against
+	// their reads: the chain's verification retry loop can clone the parser (cloneForValidation)
+	// while its listener is still setting it up, as soon as the chain's store gains a definition a
+	// held url lacked (MAG-5134).
+	codecMu  sync.RWMutex
 	registry *dyncodec.Registry
 	codec    *dyncodec.Codec
 
 	// descriptorConfig records which node-url's grpc-config produced registry/codec,
 	// so a second node-url asking for a different one is caught rather than silently
 	// winning. See setupForProvider.
-	descriptorConfig *grpcDescriptorConfig
+	descriptorConfig *common.GrpcDescriptorConfig
+
+	// descriptors is the chain's method definitions from any of its providers, one store per
+	// way its urls resolve them (MAG-5134), shared by the gRPC connections and stream pools of
+	// the chain and by verification. A clone for validation keeps the same stores.
+	descriptors *routersession.ChainDescriptorGroups
 }
 
-// grpcDescriptorConfig is the descriptor resolution a single node-url asks for.
-type grpcDescriptorConfig struct {
-	source string
-	path   string
-}
-
-func (c grpcDescriptorConfig) String() string {
-	if c.path == "" {
-		return c.source
+// GrpcChainDescriptors returns the chain's shared method definition stores when parser is a gRPC
+// chain's parser, and nil otherwise. A url reads and adds to the store For its grpc-config.
+func GrpcChainDescriptors(parser ChainParser) *routersession.ChainDescriptorGroups {
+	if grpcParser, ok := parser.(*GrpcChainParser); ok && grpcParser != nil {
+		return grpcParser.descriptors
 	}
-	return c.source + " (" + c.path + ")"
+	return nil
 }
 
 // NewGrpcChainParser creates a new instance of GrpcChainParser
 func NewGrpcChainParser() (chainParser *GrpcChainParser, err error) {
-	parser := &GrpcChainParser{}
+	parser := &GrpcChainParser{descriptors: routersession.NewChainDescriptorGroups()}
 	parser.skipWebsocketVerification = SkipWebsocketVerificationDefault
 	return parser, nil
 }
@@ -105,6 +111,7 @@ func NewGrpcChainParser() (chainParser *GrpcChainParser, err error) {
 // the clone record what it is actually given, and still catches a conflict
 // within that set.
 func (apip *GrpcChainParser) cloneForValidation() *GrpcChainParser {
+	registry, codec := apip.codecs()
 	return &GrpcChainParser{
 		BaseChainParser: BaseChainParser{
 			internalPaths:     apip.internalPaths,
@@ -122,9 +129,25 @@ func (apip *GrpcChainParser) cloneForValidation() *GrpcChainParser {
 			// under the same ws policy as the parser it stands in for.
 			skipWebsocketVerification: apip.SkipWebsocketVerification(),
 		},
-		registry: apip.registry,
-		codec:    apip.codec,
+		registry:    registry,
+		codec:       codec,
+		descriptors: apip.descriptors,
 	}
+}
+
+// codecs reads the registry and codec block parsing uses, as one pair.
+func (apip *GrpcChainParser) codecs() (*dyncodec.Registry, *dyncodec.Codec) {
+	apip.codecMu.RLock()
+	defer apip.codecMu.RUnlock()
+	return apip.registry, apip.codec
+}
+
+// setCodecs sets the registry block parsing uses, and its codec, as one pair.
+func (apip *GrpcChainParser) setCodecs(registry *dyncodec.Registry) {
+	codec := dyncodec.NewCodec(registry)
+	apip.codecMu.Lock()
+	defer apip.codecMu.Unlock()
+	apip.registry, apip.codec = registry, codec
 }
 
 func (apip *GrpcChainParser) getApiCollection(connectionType, internalPath, addon string) (*spectypes.ApiCollection, error) {
@@ -166,8 +189,7 @@ func (apip *GrpcChainParser) methodInSpec(method string) (switchedOff, subscript
 // it as a streaming method (MAG-4217). Without a source no descriptor resolves, and
 // binary requests parse as NOT_APPLICABLE.
 func (apip *GrpcChainParser) setupForConsumer(reflectionSource grpcproxy.ReflectionSource) {
-	apip.registry = dyncodec.NewRegistry(dyncodec.NewSnapshotRemote(reflectionSource))
-	apip.codec = dyncodec.NewCodec(apip.registry)
+	apip.setCodecs(dyncodec.NewRegistry(dyncodec.NewSnapshotRemote(reflectionSource)))
 }
 
 // setupForProvider builds the registry that backs GrpcMessage.dynamicResolve —
@@ -181,7 +203,10 @@ func (apip *GrpcChainParser) setupForProvider(reflectionConnection *grpc.ClientC
 	// order, so node-urls that disagree would parse blocks against a different
 	// descriptor set on each run: refuse that rather than pick one at random
 	// (MAG-2350). Verification builds each connection's proxy on a clone of its own.
-	wanted := grpcDescriptorConfig{source: grpcConfig.GetDescriptorSource(), path: grpcConfig.DescriptorSetPath}
+	// Compared as each behaves (EffectiveDescriptorConfig), as the chain's definition stores are
+	// grouped (routersession.ChainDescriptorGroups): a path reflection does not read, or one file
+	// written two ways, is no conflict.
+	wanted := grpcConfig.EffectiveDescriptorConfig()
 	if apip.descriptorConfig != nil && *apip.descriptorConfig != wanted {
 		return utils.FormatError("conflicting gRPC descriptor-source across a chain's node-urls", nil,
 			utils.LogAttr("configured", apip.descriptorConfig.String()),
@@ -197,8 +222,7 @@ func (apip *GrpcChainParser) setupForProvider(reflectionConnection *grpc.ClientC
 	if err != nil {
 		return err
 	}
-	apip.registry = dyncodec.NewRegistry(remote)
-	apip.codec = dyncodec.NewCodec(apip.registry)
+	apip.setCodecs(dyncodec.NewRegistry(remote))
 	apip.descriptorConfig = &wanted
 	return nil
 }
@@ -282,7 +306,8 @@ func (apip *GrpcChainParser) ParseMsg(url string, data []byte, connectionType st
 	}
 
 	// A request no node can decode is refused here, once, before any provider is picked.
-	if err := checkGrpcRequestMessage(apip.registry, url, data); err != nil {
+	registry, codec := apip.codecs()
+	if err := checkGrpcRequestMessage(registry, url, data); err != nil {
 		return nil, err
 	}
 
@@ -299,8 +324,8 @@ func (apip *GrpcChainParser) ParseMsg(url string, data []byte, connectionType st
 	grpcMessage := rpcInterfaceMessages.GrpcMessage{
 		Msg:         data,
 		Path:        url,
-		Codec:       apip.codec,
-		Registry:    apip.registry,
+		Codec:       codec,
+		Registry:    registry,
 		BaseMessage: chainproxy.BaseMessage{Headers: metadata, LatestBlockHeaderSetter: settingHeaderDirective},
 	}
 	// The chain's list reads the replies to its write (MAG-5186): what a Sui status means is Sui's to say.
@@ -404,7 +429,7 @@ func (apil *GrpcChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 
 	lis := GetListenerWithRetryGrpc("tcp", apil.endpoint.NetworkAddress)
 	apiInterface := apil.endpoint.ApiInterface
-	sendRelayCallback := func(ctx context.Context, method string, reqBody []byte) ([]byte, metadata.MD, error) {
+	sendRelayCallback := func(ctx context.Context, method string, reqBody []byte) ([]byte, metadata.MD, metadata.MD, error) {
 		guid := requestGUID(&ctx)
 		// The call's deadline here is the caller's own grpc-timeout. Recorded so an attempt that
 		// ends at it is not counted against the endpoint (common.IsClientCancellation).
@@ -435,7 +460,7 @@ func (apil *GrpcChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 		if err != nil {
 			var unclear *common.GRPCWriteOutcomeUnknownError
 			if errors.As(err, &unclear) {
-				return nil, convertRelayMetaDataToMDMetaData(relayReply.GetMetadata()), status.Error(codes.Unknown, unclear.Message)
+				return nil, convertRelayMetaDataToMDMetaData(relayReply.GetMetadata()), nil, status.Error(codes.Unknown, unclear.Message)
 			}
 			if message, ok := refusedRequestMessage(err); ok {
 				// The router refused the request itself, so it is the caller's to fix:
@@ -447,7 +472,7 @@ func (apil *GrpcChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 				// since the sentence alone no longer carries it.
 				replyMetadata := convertRelayMetaDataToMDMetaData(relayReply.GetMetadata())
 				replyMetadata.Set(common.GUID_HEADER_NAME, msgSeed)
-				return nil, replyMetadata, status.Error(codes.InvalidArgument, message)
+				return nil, replyMetadata, nil, status.Error(codes.InvalidArgument, message)
 			}
 			if errors.Is(err, common.UnservedGRPCCallError) {
 				// A call type the router does not serve, found only once a provider was asked: a
@@ -460,7 +485,27 @@ func (apil *GrpcChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 				apil.logger.LogRequestAndResponse("grpc in/out", true, method, relayBodyForLog(string(reqBody), cmdFlags.DebugRelays), "", message, msgSeed, time.Since(startTime), err)
 				replyMetadata := convertRelayMetaDataToMDMetaData(relayReply.GetMetadata())
 				replyMetadata.Set(common.GUID_HEADER_NAME, msgSeed)
-				return nil, replyMetadata, status.Error(codes.Unimplemented, message)
+				return nil, replyMetadata, nil, status.Error(codes.Unimplemented, message)
+			}
+			if errors.Is(err, common.GRPCMethodNotDescribedError) {
+				// A JSON request every provider asked said it does not describe reached no node
+				// (MAG-5134): UNIMPLEMENTED, as a binary call to the method gets from the node, with one
+				// fixed sentence. A write's Router-Write-Outcome: not_sent is among the reply's headers.
+				message := common.GRPCMethodNotDescribedError.Error()
+				apil.logger.LogRequestAndResponse("grpc in/out", true, method, relayBodyForLog(string(reqBody), cmdFlags.DebugRelays), "", message, msgSeed, time.Since(startTime), err)
+				replyMetadata := convertRelayMetaDataToMDMetaData(relayReply.GetMetadata())
+				replyMetadata.Set(common.GUID_HEADER_NAME, msgSeed)
+				return nil, replyMetadata, nil, status.Error(codes.Unimplemented, message)
+			}
+			if errors.Is(err, common.GRPCRequestNotSentError) {
+				// A JSON request the router could build for no provider reached no node (MAG-5134):
+				// UNAVAILABLE with one fixed sentence. The reply's headers say what the router knows,
+				// a write's Router-Write-Outcome: not_sent among them.
+				message := common.GRPCRequestNotSentError.Error()
+				apil.logger.LogRequestAndResponse("grpc in/out", true, method, relayBodyForLog(string(reqBody), cmdFlags.DebugRelays), "", message, msgSeed, time.Since(startTime), err)
+				replyMetadata := convertRelayMetaDataToMDMetaData(relayReply.GetMetadata())
+				replyMetadata.Set(common.GUID_HEADER_NAME, msgSeed)
+				return nil, replyMetadata, nil, status.Error(codes.Unavailable, message)
 			}
 			if noAnswer, ok := grpcNoAnswerStatus(relayResult); ok {
 				// No provider answered: the router's own status and sentence, never the transport
@@ -469,7 +514,7 @@ func (apil *GrpcChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 				apil.logger.LogRequestAndResponse("grpc in/out", true, method, relayBodyForLog(string(reqBody), cmdFlags.DebugRelays), "", noAnswer.Message(), msgSeed, time.Since(startTime), err)
 				replyMetadata := convertRelayMetaDataToMDMetaData(relayReply.GetMetadata())
 				replyMetadata.Set(common.GUID_HEADER_NAME, msgSeed)
-				return nil, replyMetadata, noAnswer.Err()
+				return nil, replyMetadata, nil, noAnswer.Err()
 			}
 			errMasking := apil.logger.GetUniqueGuidResponseForError(err, msgSeed)
 			apil.logger.LogRequestAndResponse("grpc in/out", true, method, relayBodyForLog(string(reqBody), cmdFlags.DebugRelays), "", errMasking, msgSeed, time.Since(startTime), err)
@@ -478,18 +523,24 @@ func (apil *GrpcChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 			// (the proxy attaches it as gRPC trailers on the error path) so gRPC clients get the same
 			// structured cross-validation signal as the HTTP interfaces. nil/empty when there is nothing to
 			// propagate, preserving prior behavior for ordinary errors.
-			return nil, convertRelayMetaDataToMDMetaData(relayReply.GetMetadata()), utils.FormatError("Failed to SendRelay", fmt.Errorf("%s", errMasking))
+			return nil, convertRelayMetaDataToMDMetaData(relayReply.GetMetadata()), nil, utils.FormatError("Failed to SendRelay", fmt.Errorf("%s", errMasking))
 		}
 		apil.logger.LogRequestAndResponse("grpc in/out", false, method, string(reqBody), "", "", msgSeed, time.Since(startTime), nil)
+
+		// A node's headers and trailers go back as it sent them, those the spec passes (MAG-5129).
+		headersToReply := convertRelayMetaDataToMDMetaData(relayReply.Metadata)
+		trailersToReply := convertRelayMetaDataToMDMetaData(relayReply.Trailers)
 
 		// try checking for node errors.
 		nodeError := &GrpcNodeErrorResponse{}
 		unMarshalingError := json.Unmarshal(relayReply.Data, nodeError)
-		metadataToReply := relayReply.Metadata
 		if unMarshalingError == nil {
-			return nil, convertRelayMetaDataToMDMetaData(metadataToReply), status.Error(codes.Code(nodeError.ErrorCode), nodeError.ErrorMessage)
+			// The node's status as it answered: code, message and details, the router's credentials
+			// withheld (MAG-5129). A node's refusal of the router (PermissionDenied, Unauthenticated)
+			// passes the same way: a node's reply is never rewritten.
+			return nil, headersToReply, trailersToReply, nodeError.Status().Err()
 		}
-		return relayReply.Data, convertRelayMetaDataToMDMetaData(metadataToReply), nil
+		return relayReply.Data, headersToReply, trailersToReply, nil
 	}
 
 	// Reflection is answered from the relay sender's upstream snapshots when it can
@@ -894,6 +945,11 @@ type GrpcChainProxy struct {
 	BaseChainProxy
 	conn             chainproxy.GRPCConnectorInterface
 	descriptorsCache *common.SafeSyncMap[string, *desc.MethodDescriptor]
+	// chainDescriptors is the chain's shared store for this url's grpc-config
+	// (GrpcChainDescriptors): a method this node gives no definition of is read with one another
+	// provider whose url resolves definitions the same way gave (MAG-5134). Nothing is added to it
+	// here: only an admitted url's connection adds its node's definitions.
+	chainDescriptors *routersession.ChainDescriptors
 }
 
 func NewGrpcChainProxy(ctx context.Context, nConns uint, rpcProviderEndpoint routersession.RPCProviderEndpoint, parser ChainParser) (ChainProxy, error) {
@@ -920,6 +976,7 @@ func newGrpcChainProxy(ctx context.Context, averageBlockTime time.Duration, pars
 		// here no matter what the config says (MAG-2350).
 		BaseChainProxy:   BaseChainProxy{averageBlockTime: averageBlockTime, ErrorHandler: newNodeErrorHandler(common.TransportGRPC, rpcProviderEndpoint.ChainID, rpcProviderEndpoint.ApiInterface), ChainID: rpcProviderEndpoint.ChainID, NodeUrl: rpcProviderEndpoint.NodeUrls[0], HashedNodeUrl: chainproxy.HashURL(rpcProviderEndpoint.NodeUrls[0].Url)},
 		descriptorsCache: &common.SafeSyncMap[string, *desc.MethodDescriptor]{},
+		chainDescriptors: GrpcChainDescriptors(parser).For(rpcProviderEndpoint.NodeUrls[0].GrpcConfig),
 	}
 	cp.conn = conn
 	if cp.conn == nil {
@@ -948,6 +1005,99 @@ func newGrpcChainProxy(ctx context.Context, averageBlockTime time.Duration, pars
 	return cp, nil
 }
 
+// resolveMethod finds the definition of the method at path, and the descriptor source to read its
+// messages with (MAG-5134).
+//
+// The node's own definition comes first, looked up within grpc-config's reflection-timeout: a node
+// that accepts the reflection stream and never answers otherwise held the whole verification
+// attempt. When the node gives none, the one another provider gave is used, read through its own
+// files: the check then runs, and the node's answer decides it. With none from anyone:
+//   - a lookup the node refused for rate is a rate limit (rateLimitedLookup): admission keeps what
+//     the last pass knew of the url, as for any rate-limited check, and does not hold it;
+//   - a node whose reflection is its whole descriptor source (reflection, or hybrid with no
+//     descriptor-set-path, which runs as reflection alone), and answered that it does not describe
+//     the method, fails the check, as a node of another chain does;
+//   - any other lookup that could not run (a node that serves no reflection, a timeout, an
+//     unreachable node, a descriptor set that lacks the method) wraps
+//     routersession.ErrNoMethodDescriptor, which verification reads as a check it could not run,
+//     not one the node failed.
+//
+// Nothing is added to the chain's store here. Verification runs before the url is admitted, and a
+// definition from a node it then refuses would be read for every provider of the chain.
+func (cp *GrpcChainProxy) resolveMethod(ctx context.Context, descriptorSource grpcurl.DescriptorSource, path string) (*desc.MethodDescriptor, grpcurl.DescriptorSource, error) {
+	methodDescriptor, err := cp.methodDescriptorWithin(ctx, cp.NodeUrl.GrpcConfig.GetReflectionTimeout(), descriptorSource, path)
+	if err == nil {
+		return methodDescriptor, descriptorSource, nil
+	}
+	svc, methodName := rpcInterfaceMessages.ParseSymbol(path)
+	if shared, ok := cp.chainDescriptors.Method(svc, methodName); ok {
+		sharedSource, sourceErr := grpcurl.DescriptorSourceFromFileDescriptors(shared.GetFile())
+		if sourceErr == nil {
+			utils.FormatDebug("gRPC node gave no definition of the method, using another provider's",
+				utils.LogAttr("method", path),
+				utils.LogAttr("chainID", cp.BaseChainProxy.ChainID),
+				utils.LogAttr("error", err.Error()))
+			return shared, sharedSource, nil
+		}
+	}
+	if limited, ok := rateLimitedLookup(err); ok {
+		return nil, nil, limited
+	}
+	if cp.NodeUrl.GrpcConfig.EffectiveDescriptorConfig().Source == common.GrpcDescriptorSourceReflection &&
+		(errors.Is(err, errMethodNotDescribed) || routersession.NodeSaysNotDescribed(err)) {
+		return nil, nil, err
+	}
+	return nil, nil, fmt.Errorf("%w: %w", routersession.ErrNoMethodDescriptor, err)
+}
+
+// rateLimitedLookup reports whether a definition lookup failed because the node refused it for
+// rate, read the way a relay's refusal is (common.RateLimitFromGRPC: a rate-limit text in the
+// status message; the lookup's trailer is not at hand), and returns it typed as a rate limit
+// (common.RateLimited), which admission reads as one (IsRateLimitFailure).
+func rateLimitedLookup(err error) (error, bool) {
+	if IsRateLimitFailure(err) {
+		return err, true
+	}
+	st, isStatus := status.FromError(err)
+	if !isStatus {
+		return nil, false
+	}
+	if wait, limited := common.RateLimitFromGRPC(uint32(st.Code()), st.Message(), nil); limited {
+		return common.RateLimited(err, wait), true
+	}
+	return nil, false
+}
+
+// errMethodNotDescribed marks a definition lookup the node's descriptor source answered without the
+// method: the symbol is not a service, or the service has no such method.
+var errMethodNotDescribed = errors.New("the descriptor source does not describe the method")
+
+// methodDescriptorWithin is methodDescriptorFor waited on for at most timeout. The reflection
+// client lives on the request's context, which reading the reply still needs after this returns,
+// so the lookup is bounded by the wait rather than by a context of its own. A lookup left behind
+// ends with that context.
+func (cp *GrpcChainProxy) methodDescriptorWithin(ctx context.Context, timeout time.Duration, descriptorSource grpcurl.DescriptorSource, path string) (*desc.MethodDescriptor, error) {
+	type lookup struct {
+		methodDescriptor *desc.MethodDescriptor
+		err              error
+	}
+	done := make(chan lookup, 1)
+	go func() {
+		methodDescriptor, err := cp.methodDescriptorFor(ctx, descriptorSource, path)
+		done <- lookup{methodDescriptor, err}
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case result := <-done:
+		return result.methodDescriptor, result.err
+	case <-timer.C:
+		return nil, fmt.Errorf("gRPC method definition lookup exceeded reflection-timeout %s", timeout)
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 // methodDescriptorFor resolves the descriptor of the method at path ("svc/Method" or "svc.Method")
 // through descriptorSource, caching it on the chain proxy.
 //
@@ -968,15 +1118,17 @@ func (cp *GrpcChainProxy) methodDescriptorFor(ctx context.Context, descriptorSou
 	}
 	descriptor, err := descriptorSource.FindSymbol(svc)
 	if err != nil {
-		return nil, utils.FormatError("descriptorSource.FindSymbol", err, traceAttrs(ctx)...)
+		// Not logged here: verification reads the failed lookup (resolveMethod) and logs its verdict,
+		// and a url held for it would otherwise log an error on every retry (MAG-5134).
+		return nil, utils.FormatErrorSilent("descriptorSource.FindSymbol", err, traceAttrs(ctx)...)
 	}
 	serviceDescriptor, ok := descriptor.(*desc.ServiceDescriptor)
 	if !ok {
-		return nil, utils.FormatError("serviceDescriptor, ok := descriptor.(*desc.ServiceDescriptor)", nil, traceAttrs(ctx, utils.Attribute{Key: "descriptor", Value: descriptor})...)
+		return nil, utils.FormatError("serviceDescriptor, ok := descriptor.(*desc.ServiceDescriptor)", errMethodNotDescribed, traceAttrs(ctx, utils.Attribute{Key: "descriptor", Value: descriptor})...)
 	}
 	methodDescriptor := serviceDescriptor.FindMethodByName(methodName)
 	if methodDescriptor == nil {
-		return nil, utils.FormatError("serviceDescriptor.FindMethodByName returned nil", nil, traceAttrs(ctx, utils.Attribute{Key: "methodName", Value: methodName})...)
+		return nil, utils.FormatError("serviceDescriptor.FindMethodByName returned nil", errMethodNotDescribed, traceAttrs(ctx, utils.Attribute{Key: "methodName", Value: methodName})...)
 	}
 	cp.descriptorsCache.Store(cacheKey, methodDescriptor)
 	return methodDescriptor, nil
@@ -1015,7 +1167,7 @@ func (cp *GrpcChainProxy) SendNodeMsg(ctx context.Context, chainMessage ChainMes
 	if err != nil {
 		return nil, utils.FormatError("failed resolving grpc descriptor source", err, traceAttrs(ctx)...)
 	}
-	methodDescriptor, err := cp.methodDescriptorFor(ctx, descriptorSource, nodeMessage.Path)
+	methodDescriptor, descriptorSource, err := cp.resolveMethod(ctx, descriptorSource, nodeMessage.Path)
 	if err != nil {
 		return nil, err
 	}

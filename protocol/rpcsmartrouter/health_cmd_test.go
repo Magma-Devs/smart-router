@@ -1,11 +1,13 @@
 package rpcsmartrouter
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -13,6 +15,8 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	commonlib "github.com/magma-Devs/smart-router/protocol/common"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
+	"github.com/magma-Devs/smart-router/utils"
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -232,6 +236,84 @@ func TestCollectHealthProviders_InlineNameIsRedacted(t *testing.T) {
 	assert.Equal(t, keyed, providers[0].nodeUrls[0].Url, "the url itself is dialed as given")
 	assert.True(t, providers[0].nodeUrls[0].AuthConfig.UseTLS, "inline grpc flags reach the node url")
 	assert.True(t, providers[0].nodeUrls[0].AuthConfig.AllowInsecure)
+}
+
+// healthConfigWarnings runs the health command's config read over yaml and returns what it logged.
+func healthConfigWarnings(t *testing.T, yaml string) string {
+	t.Helper()
+	config := filepath.Join(t.TempDir(), "router.yml")
+	require.NoError(t, os.WriteFile(config, []byte(yaml), 0o600))
+	var logged bytes.Buffer
+	t.Cleanup(utils.SetStdLogger(zerolog.New(&logged)))
+	providers, err := collectHealthProviders([]string{config}, false, commonlib.AuthConfig{})
+	require.NoError(t, err)
+	require.NotEmpty(t, providers, "the config is probed anyway")
+	return logged.String()
+}
+
+// This command is what an operator reaches for when a config misbehaves, so it reports what the
+// router's boot does with a gRPC grpc-config (MAG-5134), the same verdict, and still probes every
+// url: a url the router refuses, while the router starts on the rest.
+func TestCollectHealthProviders_WarnsOfAGRPCNodeURLTheRouterRefuses(t *testing.T) {
+	logged := healthConfigWarnings(t, `endpoints:
+  - chain-id: "COSMOSHUB"
+    api-interface: "grpc"
+    network-address: "127.0.0.1:0"
+direct-rpc:
+  - name: "cosmos-grpc"
+    chain-id: "COSMOSHUB"
+    api-interface: "grpc"
+    node-urls:
+      - url: "grpcs://cosmos-grpc.example:443"
+      - url: "grpcs://cosmos-grpc-file.example:443"
+        grpc-config:
+          descriptor-source: "file"
+`)
+	require.Contains(t, logged, "the router will refuse this gRPC node url for its grpc-config")
+	require.Contains(t, logged, "descriptor-set-path is required")
+}
+
+// A chain every static gRPC url of which has an invalid grpc-config keeps them, as boot keeps them:
+// the router starts as it always did, and health says the url fails every request before dialing
+// rather than that it is refused (MAG-5134).
+func TestCollectHealthProviders_AChainWhoseEveryStaticURLIsInvalidStarts(t *testing.T) {
+	logged := healthConfigWarnings(t, `endpoints:
+  - chain-id: "COSMOSHUB"
+    api-interface: "grpc"
+    network-address: "127.0.0.1:0"
+direct-rpc:
+  - name: "cosmos-grpc"
+    chain-id: "COSMOSHUB"
+    api-interface: "grpc"
+    node-urls:
+      - url: "grpcs://cosmos-grpc.example:443"
+        grpc-config:
+          descriptor-source: "file"
+`)
+	require.Contains(t, logged, "the router runs this gRPC node url other than its grpc-config reads")
+	require.Contains(t, logged, "fails every request before dialing")
+	require.NotContains(t, logged, "will refuse")
+}
+
+// Hybrid with no descriptor-set-path runs as reflection alone, as boot runs it: health warns of it and
+// does not say the router refuses it.
+func TestCollectHealthProviders_HybridWithoutAPathRunsAsReflection(t *testing.T) {
+	logged := healthConfigWarnings(t, `endpoints:
+  - chain-id: "COSMOSHUB"
+    api-interface: "grpc"
+    network-address: "127.0.0.1:0"
+direct-rpc:
+  - name: "cosmos-grpc"
+    chain-id: "COSMOSHUB"
+    api-interface: "grpc"
+    node-urls:
+      - url: "grpcs://cosmos-grpc.example:443"
+        grpc-config:
+          descriptor-source: "hybrid"
+`)
+	require.Contains(t, logged, "the router runs this gRPC node url other than its grpc-config reads")
+	require.Contains(t, logged, "runs as reflection alone")
+	require.NotContains(t, logged, "refuse")
 }
 
 // --- the per-url probe, against local upstreams ---------------------------------
