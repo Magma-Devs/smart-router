@@ -1040,7 +1040,7 @@ func (csm *ConsumerSessionManager) RemoveAddonAddresses(addon string, extensions
 
 // csm is Rlocked
 func (csm *ConsumerSessionManager) CalculateAddonValidAddresses(addon string, extensions []string, ctx context.Context) (supportingProviderAddresses []string) {
-	utils.FormatInfo("🔎 CALCULATING VALID ADDRESSES", utils.LogAttr("addon", addon), utils.LogAttr("extensions", extensions), utils.LogAttr("totalValidAddresses", len(csm.validAddresses)), utils.LogAttr("currentlyBlockedCount", len(csm.currentlyBlockedProviderAddresses)), utils.LogAttr("GUID", ctx))
+	utils.FormatDebug("🔎 CALCULATING VALID ADDRESSES", utils.LogAttr("addon", addon), utils.LogAttr("extensions", extensions), utils.LogAttr("totalValidAddresses", len(csm.validAddresses)), utils.LogAttr("currentlyBlockedCount", len(csm.currentlyBlockedProviderAddresses)), utils.LogAttr("GUID", ctx))
 	for _, providerAdress := range csm.validAddresses {
 		providerEntry := csm.pairing[providerAdress]
 		supportsAddon := providerEntry.IsSupportingAddon(addon)
@@ -1062,7 +1062,7 @@ func (csm *ConsumerSessionManager) CalculateAddonValidAddresses(addon string, ex
 				utils.LogAttr("GUID", ctx))
 		}
 	}
-	utils.FormatInfo("CALCULATION RESULT", utils.LogAttr("addon", addon), utils.LogAttr("extensions", extensions), utils.LogAttr("supportingProviderCount", len(supportingProviderAddresses)), utils.LogAttr("supportingProviders", supportingProviderAddresses), utils.LogAttr("GUID", ctx))
+	utils.FormatDebug("CALCULATION RESULT", utils.LogAttr("addon", addon), utils.LogAttr("extensions", extensions), utils.LogAttr("supportingProviderCount", len(supportingProviderAddresses)), utils.LogAttr("supportingProviders", supportingProviderAddresses), utils.LogAttr("GUID", ctx))
 	return supportingProviderAddresses
 }
 
@@ -2537,9 +2537,9 @@ func (csm *ConsumerSessionManager) getProvidersForStatefulCalls(ctx context.Cont
 	}
 
 	// Only logged when the backup tier actually joins a broadcast, so a router with the flag off —
-	// or with no eligible backup — pays nothing and says nothing. When it does fire it is worth an
-	// INFO: a metered tier has just been engaged on a request the primaries may well serve.
-	utils.FormatInfo("stateful relay broadcasting to the backup tier as well",
+	// or with no eligible backup — pays nothing and says nothing. The request's relay_end names each
+	// upstream it reached among its attempts, a backup among them, but does not say which is a backup.
+	utils.FormatDebug("stateful relay broadcasting to the backup tier as well",
 		utils.LogAttr("primaries", providers),
 		utils.LogAttr("backups", backups),
 		utils.LogAttr("addon", addon),
@@ -3109,7 +3109,7 @@ func (csm *ConsumerSessionManager) selectProviderAddresses(ctx context.Context, 
 		}
 
 		addresses = []string{providerAddress}
-		utils.FormatInfo("Provider selected via header",
+		utils.FormatDebug("Provider selected via header",
 			utils.LogAttr("provider", providerAddress),
 			utils.LogAttr("requestedProvider", selectedProvider),
 			utils.LogAttr("addon", addon),
