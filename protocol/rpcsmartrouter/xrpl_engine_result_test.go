@@ -336,11 +336,22 @@ func TestJSONRPCListener_XRPLBatchedSubmitRefusedOverWebsocket(t *testing.T) {
 	_, reply, err := conn.ReadMessage()
 	require.NoError(t, err)
 
-	var refused common.JsonRPCErrorMessage
+	var refused struct {
+		Error struct {
+			Code int `json:"code"`
+			// A frame has no Router-Guid header, so the request's guid goes in error.data beside the
+			// refusal's text (MAG-4478).
+			Data struct {
+				Error string `json:"error"`
+				GUID  string `json:"guid"`
+			} `json:"data"`
+		} `json:"error"`
+	}
 	require.NoError(t, json.Unmarshal(reply, &refused), string(reply))
 	require.Equal(t, -32600, refused.Error.Code, string(reply))
 	// The same text as the POST handler, whatever the log level: the wrapped parse error's text is
 	// log formatting, so it is not what the caller is told.
-	require.Equal(t, rpcInterfaceMessages.ErrJsonrpcBatchRefused.Error(), refused.Error.Data, string(reply))
+	require.Equal(t, rpcInterfaceMessages.ErrJsonrpcBatchRefused.Error(), refused.Error.Data.Error, string(reply))
+	require.NotEmpty(t, refused.Error.Data.GUID, string(reply))
 	require.Zero(t, submitsReceived.Load(), "a refused batch must not reach any upstream over ws either")
 }
