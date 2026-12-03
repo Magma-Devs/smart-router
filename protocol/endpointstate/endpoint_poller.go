@@ -46,6 +46,11 @@ type EndpointPoller struct {
 	// requests the node received, never poll ticks that returned early or were gated away.
 	// Nil in standalone/test use.
 	onTrackerRequest func(kind string)
+
+	// onBlockFetch, if set, is invoked once per FetchBlockHashByNum the spec lets this poller
+	// make (it maps GET_BLOCK_BY_NUM), with whether it got the hash. A Solana fetch that retries a skipped slot is one fetch.
+	// Nil in standalone/test use.
+	onBlockFetch func(success bool)
 }
 
 // NewEndpointPoller creates a new ChainFetcher for a direct RPC endpoint.
@@ -261,7 +266,7 @@ func (ecf *EndpointPoller) FetchLatestBlockNum(ctx context.Context) (blockNum in
 // numbers (blockNum-1, blockNum-2, ...) up to maxBlockNotAvailableRetries times.
 // This handles both propagation delays (the latest slot data hasn't reached the
 // node yet) and skipped slots (Solana occasionally produces no block for a slot).
-func (ecf *EndpointPoller) FetchBlockHashByNum(ctx context.Context, blockNum int64) (string, error) {
+func (ecf *EndpointPoller) FetchBlockHashByNum(ctx context.Context, blockNum int64) (hash string, err error) {
 	parsing, apiCollection, ok := ecf.chainParser.GetParsingByTagForCollection(spectypes.FUNCTION_TAG_GET_BLOCK_BY_NUM, ecf.collectionAddons(), ecf.endpoint.InternalPath, ecf.endpoint.ServesBaseCollection())
 	tagName := spectypes.FUNCTION_TAG_GET_BLOCK_BY_NUM.String()
 	if !ok {
@@ -287,8 +292,12 @@ func (ecf *EndpointPoller) FetchBlockHashByNum(ctx context.Context, blockNum int
 		)
 	}
 
+	if ecf.onBlockFetch != nil {
+		defer func() { ecf.onBlockFetch(err == nil) }()
+	}
+
 	if !common.IsSolanaFamily(ecf.chainID) {
-		hash, _, err := ecf.fetchSingleBlockHash(ctx, blockNum, parsing, collectionData.Type, tagName)
+		hash, _, err = ecf.fetchSingleBlockHash(ctx, blockNum, parsing, collectionData.Type, tagName)
 		return hash, err
 	}
 
