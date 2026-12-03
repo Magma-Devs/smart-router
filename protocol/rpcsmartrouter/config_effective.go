@@ -3,6 +3,7 @@ package rpcsmartrouter
 import (
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/magma-Devs/smart-router/protocol/metrics"
@@ -138,6 +139,39 @@ var configFlagVisibility = map[string]flagVisibility{
 	"websocket-write-timeout":                        flagWritten,
 }
 
+// configFlagsFromCommandLine are the written flags the router reads from the command line alone,
+// through the variable the flag is bound to or cmd.Flags(): a config-file value for one of them is
+// not used, so the event reads it from the flag too. The router reads every other written flag
+// through viper, the command line over the config file over the default, and so does the event.
+var configFlagsFromCommandLine = map[string]bool{
+	"ban-duration-for-websocket-rate-limit-exceeded": true,
+	"batch-node-error-on-any":                        true,
+	"cache-timeout":                                  true,
+	"default-processing-timeout":                     true,
+	"disable-batch-request-retry":                    true,
+	"limit-parallel-websocket-connections-per-ip":    true,
+	"log-level":                                    true,
+	"max-batch-request-size":                       true,
+	"max-caller-relay-timeout":                     true,
+	"max-sessions-per-provider":                    true,
+	"maximum-streams-per-connection":               true,
+	"min-relay-timeout":                            true,
+	"optimizer-qos-sampling-interval":              true,
+	"pprof-address":                                true,
+	"probe-loop-interval":                          true,
+	"pyroscope-app-name":                           true,
+	"pyroscope-block-profile-rate":                 true,
+	"pyroscope-mutex-profile-fraction":             true,
+	"rate-limit-websocket-requests-per-connection": true,
+	"set-relay-retry-limit":                        true,
+	"skip-all-verifications":                       true,
+	"skip-websocket-verification":                  true,
+	"strategy":                                     true,
+	"test-mode":                                    true,
+	"verification-retry-delay":                     true,
+	"verification-retry-max-delay":                 true,
+}
+
 // configEffective is the event's body. Every field is built from allowlisted values: no url, path,
 // query, header or key of an upstream or a backend reaches it.
 type configEffective struct {
@@ -181,8 +215,8 @@ const (
 	configTierBackup  = "backup"
 )
 
-// newConfigEffective reads every flag of flags at its effective value in v (command line, then the
-// config file, then the default) and describes each provider of primary and backup.
+// newConfigEffective reads every flag of flags from where the router reads it (v, or the flag itself
+// for configFlagsFromCommandLine) and describes each provider of primary and backup.
 func newConfigEffective(flags *pflag.FlagSet, v *viper.Viper, primary, backup []*routersession.RPCStaticProviderEndpoint) *configEffective {
 	event := &configEffective{
 		version:    version.Version,
@@ -192,7 +226,11 @@ func newConfigEffective(flags *pflag.FlagSet, v *viper.Viper, primary, backup []
 	flags.VisitAll(func(flag *pflag.Flag) {
 		switch configFlagVisibility[flag.Name] {
 		case flagWritten:
-			event.flags = append(event.flags, configFlag{name: flag.Name, kind: flag.Value.Type(), value: effectiveFlagValue(v, flag)})
+			value := effectiveFlagValue(v, flag)
+			if configFlagsFromCommandLine[flag.Name] {
+				value = commandLineFlagValue(flags, flag)
+			}
+			event.flags = append(event.flags, configFlag{name: flag.Name, kind: flag.Value.Type(), value: value})
 		case flagWithheld:
 			event.withheld = append(event.withheld, configFlag{name: flag.Name, value: flagHoldsValue(v, flag)})
 		}
@@ -221,6 +259,39 @@ func effectiveFlagValue(v *viper.Viper, flag *pflag.Flag) any {
 	default:
 		return v.GetString(flag.Name)
 	}
+}
+
+// commandLineFlagValue is the value the flag holds: the command line's, or its default. For a flag
+// bound to a variable, the variable's value. Typed like effectiveFlagValue.
+func commandLineFlagValue(flags *pflag.FlagSet, flag *pflag.Flag) any {
+	text := flag.Value.String()
+	switch flag.Value.Type() {
+	case "bool":
+		if value, err := strconv.ParseBool(text); err == nil {
+			return value
+		}
+	case "int", "int8", "int16", "int32", "int64":
+		if value, err := strconv.ParseInt(text, 10, 64); err == nil {
+			return value
+		}
+	case "uint", "uint8", "uint16", "uint32", "uint64":
+		if value, err := strconv.ParseUint(text, 10, 64); err == nil {
+			return value
+		}
+	case "float32", "float64":
+		if value, err := strconv.ParseFloat(text, 64); err == nil {
+			return value
+		}
+	case "stringSlice":
+		if value, err := flags.GetStringSlice(flag.Name); err == nil {
+			return value
+		}
+	case "stringArray":
+		if value, err := flags.GetStringArray(flag.Name); err == nil {
+			return value
+		}
+	}
+	return text
 }
 
 // flagHoldsValue reports whether a withheld flag is set to anything at all.
