@@ -2981,7 +2981,7 @@ func (rpcss *RPCSmartRouterServer) classifyCachedNodeError(protocolMessage chain
 	if !hasError {
 		return
 	}
-	classifyJSONRPCNodeError(result, rpcss.directRelayChainScope(), statusCode, result.Reply.Data, errorMessage)
+	classifyJSONRPCNodeError(result, rpcss.directRelayChainScope(), statusCode, result.Reply.Data, errorMessage, protocolMessage.GetApi().GetName())
 	// A cached node error is served without the results manager, so its record is built here, from
 	// the same bytes and status the verdict above read (PRD §3.1, MAG-5595).
 	result.ErrorRecords = chainlib.RecordsFromReply(nil, apiCollection.CollectionData.ApiInterface, protocolMessage.GetApi().GetName(), statusCode, result.Reply.Data, errorMessage)

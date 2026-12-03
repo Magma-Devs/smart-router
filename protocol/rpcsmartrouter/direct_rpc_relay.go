@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/fullstorydev/grpcurl"
@@ -714,7 +715,7 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 		IsNodeError: isNodeError,
 	}
 	if hasError {
-		classifyJSONRPCNodeError(result, d.chainScope(), statusCode, responseData, errorMessage)
+		classifyJSONRPCNodeError(result, d.chainScope(), statusCode, responseData, errorMessage, chainMessage.GetApi().GetName())
 	} else {
 		// The results manager asks the same question of the same bytes, and a block reply is
 		// megabytes: it takes this answer instead of reading the reply again (MAG-5810).
@@ -750,7 +751,7 @@ func uriServerErrorIsNodeReply(statusCode int, body []byte) bool {
 // CheckResponseError judged a node error. statusCode is the reply's HTTP status, responseData its
 // body, and errorMessage the text CheckResponseError found. The live sender and both cache tiers
 // (classifyCachedNodeError) call it, so a node error gets the same verdict from either source.
-func classifyJSONRPCNodeError(result *common.RelayResult, scope common.ChainScope, statusCode int, responseData []byte, errorMessage string) {
+func classifyJSONRPCNodeError(result *common.RelayResult, scope common.ChainScope, statusCode int, responseData []byte, errorMessage, method string) {
 	// JSON-RPC node errors come back as HTTP 200 with the real code inside
 	// error.code. Prefer the body code over the HTTP status so registry
 	// code-based matchers (e.g. -32700, -32602) fire.
@@ -773,6 +774,15 @@ func classifyJSONRPCNodeError(result *common.RelayResult, scope common.ChainScop
 		classifierMessage = fmt.Sprintf("HTTP %d: %s", statusCode, errorMessage)
 	}
 	result.ApplyNodeErrorClassificationIn(scope, common.TransportJsonRPC, errorCode, classifierMessage)
+	// A block fetched by number/hash supplies its own transactions. Geth's replay failure here
+	// describes the node's reconstruction of that block's state, not a caller-submitted nonce.
+	// Ask another endpoint within the existing retry budget. Keep the transaction/call rules,
+	// caller-supplied blocks, batch replies and authoritative HTTP refusals unchanged.
+	if statusCode == http.StatusOK && errorCode == -32000 && scope.ServesEVMJSONRPC &&
+		(method == "debug_traceBlockByNumber" || method == "debug_traceBlockByHash") &&
+		strings.HasPrefix(errorMessage, "tracing failed: nonce too high:") {
+		result.ApplyRouterErrorClassification(common.RouterErrorNodeInternalError)
+	}
 	// A batch reply carries no one code: the rows above read its elements' joined messages under the
 	// batch's status. When every element is a rate limit by its own code and message, so is the batch
 	// (common.JSONRPCBatchRateLimit, MAG-5487): it is held off and asked of another provider.
