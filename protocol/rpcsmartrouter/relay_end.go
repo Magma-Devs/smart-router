@@ -107,6 +107,9 @@ type relayEnd struct {
 	txLog        string
 	skipped      relayEndSkips
 	attempts     relayEndAttempts
+	// crossValidation is the rule a cross-validated request was held to and how its round went;
+	// nil on every other request.
+	crossValidation *relayEndCrossValidation
 
 	requestBytes   int
 	replyBytes     int   // -1 when the event has no reply to measure
@@ -211,6 +214,73 @@ func (e *relayEnd) MarshalZerologObject(event *zerolog.Event) {
 	if e.listsAttempts() {
 		event.Array("attempts", e.attempts)
 	}
+	if e.crossValidation != nil {
+		event.Object("cross_validation", e.crossValidation)
+	}
+}
+
+// relayEndCrossValidation is a cross-validated request's rule, as resolved for the request, and its
+// round: how many providers were asked, how many answered, and how far the answers agreed. Counts and
+// one name from a fixed list; the providers themselves are in attempts.
+type relayEndCrossValidation struct {
+	agreementThreshold int
+	maxParticipants    int
+	minGroups          int
+	perGroupQuorum     bool
+	asked              int
+	answers            int
+	nodeErrors         int
+	mostAgreeing       int
+	reason             string // why the round failed, as the failure-reason reply header says; "" when it did not
+}
+
+func (cv *relayEndCrossValidation) MarshalZerologObject(event *zerolog.Event) {
+	event.Int("agreement_threshold", cv.agreementThreshold).
+		Int("max_participants", cv.maxParticipants).
+		Int("min_groups", cv.minGroups).
+		Bool("per_group_quorum", cv.perGroupQuorum).
+		Int("asked", cv.asked).
+		Int("answers", cv.answers).
+		Int("node_errors", cv.nodeErrors).
+		Int("most_agreeing", cv.mostAgreeing).
+		Str("reason", cv.reason)
+}
+
+// relayEndCrossValidationOf reads a cross-validated relay's rule and round off its processor; nil for
+// a relay of any other selection. failed says the client got no agreed answer: only then does the
+// result's failure reason apply (a served relay never inherits one).
+func relayEndCrossValidationOf(processor *relaycore.RelayProcessor, result *common.RelayResult, successes []common.RelayResult, nodeErrors []relaycore.RelayError, failed bool) *relayEndCrossValidation {
+	// The rule as resolved for the request is the state machine's. The processor of a request the
+	// capacity check refused carries the single-relay defaults instead (recordCrossValidationFailFast).
+	params := processor.GetCrossValidationParams()
+	if processor.RelayStateMachine != nil {
+		if resolved := processor.RelayStateMachine.GetCrossValidationParams(); resolved != nil {
+			params = resolved
+		}
+	}
+	if processor.GetSelection() != relaycore.CrossValidation || params == nil {
+		return nil
+	}
+	mostAgreeing, _ := relaycore.CrossValidationPlurality(successes)
+	cv := &relayEndCrossValidation{
+		agreementThreshold: params.AgreementThreshold,
+		maxParticipants:    params.MaxParticipants,
+		minGroups:          max(params.MinGroups, 1),
+		perGroupQuorum:     params.PerGroupQuorum,
+		asked:              len(processor.GetCrossValidationQueriedProviders()),
+		answers:            len(successes),
+		nodeErrors:         len(nodeErrors),
+		mostAgreeing:       mostAgreeing,
+	}
+	if failed {
+		if result != nil {
+			cv.reason = result.CrossValidationFailureReason
+		}
+		if cv.reason == "" {
+			cv.reason = processor.GetCrossValidationFailFastReason()
+		}
+	}
+	return cv
 }
 
 // listsAttempts says whether the event carries its attempts: on a write, on a relay that did not end
@@ -359,6 +429,8 @@ func (rpcss *RPCSmartRouterServer) buildRelayEnd(ctx context.Context, in relayEn
 	logged := chainlib.SignedBytesRedactor(in.protocolMessage)
 
 	dispatched := 0
+	var successes []common.RelayResult
+	var nodeErrors []relaycore.RelayError
 	if in.processor != nil {
 		end.selection = relayEndSelection(in.processor.GetSelection())
 		end.stopReason = in.processor.GetStopReason()
@@ -368,7 +440,8 @@ func (rpcss *RPCSmartRouterServer) buildRelayEnd(ctx context.Context, in relayEn
 			end.skipped = usedProviders.ConsistencySkips()
 		}
 		dispatched = len(dispatches)
-		successes, nodeErrors, protocolErrors := in.processor.GetResultsDetail()
+		var protocolErrors []relaycore.RelayError
+		successes, nodeErrors, protocolErrors = in.processor.GetResultsDetail()
 		end.attempts = relayEndAttemptsOf(dispatches, in.start, successes, nodeErrors, protocolErrors, requestRanOutOfRoad(end.stopReason), logged)
 		end.attempts.readWriteOutcomes(in.protocolMessage, end.stateful)
 		// An attempt the router never sent asked no upstream, so a relay whose every attempt is one
@@ -393,6 +466,9 @@ func (rpcss *RPCSmartRouterServer) buildRelayEnd(ctx context.Context, in relayEn
 		}
 	}
 	end.hasReply = served
+	if in.processor != nil {
+		end.crossValidation = relayEndCrossValidationOf(in.processor, in.result, successes, nodeErrors, !served)
+	}
 	var reply []byte
 	if served {
 		reply = in.result.Reply.Data
