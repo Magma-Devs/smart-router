@@ -86,6 +86,15 @@ func LogCodedError(description string, err error, routerError *RouterError, chai
 		routerError = RouterErrorUnknown
 	}
 	EmitErrorMetric(routerError, chainID, origin)
+	return LogCodedErrorLine(description, err, routerError, chainID, chainErrorCode, chainErrorMessage, attributes...)
+}
+
+// LogCodedErrorLine writes LogCodedError's line and counts nothing: for a failure that is counted
+// once elsewhere, such as an attempt, which the sender counts.
+func LogCodedErrorLine(description string, err error, routerError *RouterError, chainID string, chainErrorCode int, chainErrorMessage string, attributes ...utils.Attribute) error {
+	if routerError == nil {
+		routerError = RouterErrorUnknown
+	}
 	return utils.FormatError(description, err, buildCodedAttrs(routerError, chainID, chainErrorCode, chainErrorMessage, attributes...)...)
 }
 

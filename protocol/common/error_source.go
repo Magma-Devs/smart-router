@@ -4,8 +4,9 @@ import "context"
 
 // ErrorSource says who sent the attempt a counted error belongs to: the `source` label of
 // smartrouter_errors_total (MAG-5598; PRD §9, rulebook R-G, Q183). Only ErrorSourceClient is a
-// client's own request: the SLA queries and the dashboard's error pivots read
+// client's own attempt: the SLA queries and the dashboard's error pivots read
 // source=~"client|", where the empty value matches a router that doesn't emit the label yet.
+// ErrorSourceRequest is the one value that is not an attempt.
 type ErrorSource string
 
 const (
@@ -27,6 +28,10 @@ const (
 	// ErrorSourceSubscription is a subscribe the node refused, or an error frame the node sent on
 	// an open subscription (PRD §5.7).
 	ErrorSourceSubscription ErrorSource = "subscription"
+	// ErrorSourceRequest is a client request whose attempts all failed with an error, counted once
+	// under the verdict of the attempt the relay processor reports (relaycore buildFailureResult).
+	// It is not an attempt: each of its attempts is counted under client already.
+	ErrorSourceRequest ErrorSource = "request"
 )
 
 type errorSourceKey struct{}

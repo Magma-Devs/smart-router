@@ -25,9 +25,10 @@ func InitErrorMetrics() {
 		//   - chain_id:       ~50 live chains
 		//   - apiInterface:   5 values (jsonrpc, tendermintrpc, rest, grpc, graphql), the same as
 		//                     smartrouter_node_errors_total's
-		//   - source:         6 values (client, probe, boot, reverify, poll, subscription; MAG-5598),
-		//                     5 of which fire today: poll is reserved, the pollers reach no counted error
-		// Theoretical max: 100 × 2 × 2 × 50 × 5 × 6 = 600,000 series.
+		//   - source:         7 values (client, probe, boot, reverify, poll, subscription, request;
+		//                     MAG-5598), 6 of which fire today: poll is reserved, the pollers reach no
+		//                     counted error
+		// Theoretical max: 100 × 2 × 2 × 50 × 5 × 7 = 700,000 series.
 		// Practical max is much lower: (a) a chain serves one or two interfaces, so apiInterface
 		// adds little beyond chain_id; (b) source multiplies only the codes the router's own
 		// traffic and refused subscriptions meet; client stays the bulk; (c) most (name, chain)
@@ -39,9 +40,12 @@ func InitErrorMetrics() {
 		// name carry a different retryable per chain_id (PRD §9). We keep both as labels for filter
 		// ergonomics: "rate of retryable errors by chain" needs no join against a mapping table.
 		//
-		// source is who sent the attempt (common.ErrorSource). Only client is a client's own
-		// request: the SLA queries and the dashboard's error pivots read source=~"client|", where
-		// "" matches a router from before this label. EmitErrorMetric never writes "".
+		// Each failed attempt is counted once, by its sender, and each node error reply once, by the
+		// results manager. source is who sent the attempt (common.ErrorSource). Only client is a
+		// client's own attempt: the SLA queries and the dashboard's error pivots read
+		// source=~"client|", where "" matches a router from before this label. EmitErrorMetric
+		// never writes "". request is not an attempt: a client request whose attempts all failed
+		// with an error, counted once more under one of their verdicts.
 		//
 		// Why error_code is NOT a label: it would be a second 1:1-with-name
 		// dimension that adds no filter power. error_code still appears in
@@ -49,7 +53,7 @@ func InitErrorMetrics() {
 		// needs one identity key.
 		counter := prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "smartrouter_errors_total",
-			Help: "Total classified errors by name, category, retryability, chain, interface and who sent the attempt (source).",
+			Help: "Classified errors, one per failed attempt and one per node error reply, by name, category, retryability, chain, interface and who sent the attempt (source). source=\"request\" is not an attempt: a client request whose attempts all failed, counted once more under one of their verdicts.",
 		}, []string{"error_name", "error_category", "retryable", "chain_id", "apiInterface", "source"})
 
 		// Best-effort registration. Three cases:
