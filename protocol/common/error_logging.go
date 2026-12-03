@@ -62,8 +62,8 @@ func EmitErrorMetric(routerError *RouterError, chainID string, origin ErrorOrigi
 	}
 	source := origin.Source
 	if source == "" {
-		// An empty source would read as a pre-label series, which the SLA's source=~"client|"
-		// counts as a client's: say so rather than leave it empty.
+		// An origin with no source is a client's, as an untagged ctx is (ErrorSourceOf): every
+		// series carries a source.
 		source = ErrorSourceClient
 	}
 	(*cb)(routerError.Code, routerError.Name, routerError.Category.String(), routerError.Retryable, chainID, origin.APIInterface, source)

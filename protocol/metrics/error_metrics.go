@@ -43,9 +43,9 @@ func InitErrorMetrics() {
 		// Each failed attempt is counted once, by its sender, and each node error reply once, by the
 		// results manager. source is who sent the attempt (common.ErrorSource). Only client is a
 		// client's own attempt: the SLA queries and the dashboard's error pivots read
-		// source=~"client|", where "" matches a router from before this label. EmitErrorMetric
-		// never writes "". request is not an attempt: a client request whose attempts all failed
-		// with an error, counted once more under one of their verdicts.
+		// source="client". EmitErrorMetric never writes "". request is not an attempt: a client
+		// request whose attempts all failed with an error, counted once more under one of their
+		// verdicts.
 		//
 		// Why error_code is NOT a label: it would be a second 1:1-with-name
 		// dimension that adds no filter power. error_code still appears in

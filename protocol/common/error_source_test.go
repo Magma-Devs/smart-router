@@ -19,8 +19,8 @@ func TestErrorSourceOf(t *testing.T) {
 	require.Equal(t, ErrorOrigin{APIInterface: "rest", Source: ErrorSourceBoot}, ErrorOriginOf(boot, "rest"))
 }
 
-// An origin without a source is counted as a client's, never with an empty source, which the SLA's
-// source=~"client|" would read as a router from before the label.
+// An origin without a source is counted as a client's, never with an empty source: every series
+// carries one, and the SLA reads source="client".
 func TestEmitErrorMetricNeverWritesAnEmptySource(t *testing.T) {
 	var sources []ErrorSource
 	SetErrorMetricsCallback(func(_ uint32, _, _ string, _ bool, _, _ string, source ErrorSource) {
