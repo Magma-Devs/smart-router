@@ -250,12 +250,13 @@ func (masker detailMasker) redactNestedAny(m protoreflect.Message, anyDepth int)
 // bytesHoldNothing reports whether masking b as text (maskText) would leave it as it is. Bytes cannot
 // be masked in place, since the text in them cannot be told from the rest. A type url inside them
 // ("type.googleapis.com/google.rpc.ErrorInfo", as a vendor detail wrapping a standard one carries)
-// is not a credential, and keeps the detail.
+// is not a credential, and keeps the detail. With accounts, b holds something to mask when it names
+// an account in any form maskAccountText reads (accountInBytes).
 func (masker detailMasker) bytesHoldNothing(b []byte) bool {
 	if !bytes.Equal(utils.RedactCredentialsBytes(b), b) {
 		return false
 	}
-	return !masker.accounts || maskAccountText(string(b)) == string(b)
+	return !masker.accounts || !accountInBytes(b)
 }
 
 // detailMasker masks a node's status details for the client (redactStatusDetails): their credentials
@@ -312,7 +313,18 @@ var (
 	// "serviceAccounts/…", "organizations/…", "folders/…". The kind and its separator are kept, and
 	// the id is masked.
 	accountReference = regexp.MustCompile(`(?i)\b((?:projects?|project_?(?:number|id)|consumers?|accounts?|billing_?accounts?|service_?accounts?|organizations?|folders?)[/:=])([^/?#&\s'",;()\[\]{}<>]+)`)
+	// accountReferenceInBytes is accountReference with nothing required before the kind
+	// (accountInBytes).
+	accountReferenceInBytes = regexp.MustCompile(`(?i)(?:projects?|project_?(?:number|id)|consumers?|accounts?|billing_?accounts?|service_?accounts?|organizations?|folders?)[/:=][^/?#&\s'",;()\[\]{}<>]`)
 )
+
+// accountInBytes reports whether b, a detail's encoded bytes, names an account in a form
+// maskAccountText masks. The byte before a string in an encoding is its length or a field's tag, and
+// can be a letter or a digit, which a word boundary would read as part of the name: here nothing is
+// required before the name. A false match only leaves off a detail the router cannot read.
+func accountInBytes(b []byte) bool {
+	return accountEmail.Match(b) || accountReferenceInBytes.Match(b)
+}
 
 // maskAccountText masks the account identifiers in s: every email address, and the id of every
 // account reference (accountReference). The rest of s is kept as written.

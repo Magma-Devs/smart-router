@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/magma-Devs/smart-router/utils"
@@ -419,6 +420,22 @@ func TestRedactStatusDetails_LeavesOffAnUnreadableDetailNamingTheAccount(t *test
 
 	got = redactStatusDetails(codes.InvalidArgument, []*anypb.Any{naming, clean})
 	require.Len(t, got, 2, "on any other status it is kept")
+}
+
+// The byte before a string in a detail's encoding is its length, which can be a letter or a digit ('4'
+// for 52 bytes, 'd' for 100): an unreadable detail that names the account is left off whatever that
+// byte is, on a status about the router's account, and kept on any other.
+func TestRedactStatusDetails_LeavesOffAnUnreadableDetailNamingTheAccountAtAnyLength(t *testing.T) {
+	for _, name := range []string{"projects/123456789", "project:my-app-42", "project_number:123456789", "ops@example.com"} {
+		for _, length := range []int{30, 40, 48, 52, 65, 70, 95, 97, 100, 122} {
+			text := name + " " + strings.Repeat("x", length-len(name)-1)
+			value := protowire.AppendString(protowire.AppendTag(nil, 1, protowire.BytesType), text)
+			opaque := &anypb.Any{TypeUrl: "type.googleapis.com/vendor.v1.Opaque", Value: value}
+
+			require.Empty(t, redactStatusDetails(codes.ResourceExhausted, []*anypb.Any{opaque}), "%q in a %d-byte string", name, length)
+			require.Len(t, redactStatusDetails(codes.InvalidArgument, []*anypb.Any{opaque}), 1, "%q in a %d-byte string, on another status", name, length)
+		}
+	}
 }
 
 // The unary reply (handleGRPCError) and a stream's ending status (ClientStatus) mask the account the
