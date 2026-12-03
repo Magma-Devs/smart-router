@@ -540,11 +540,11 @@ a request reads, and a write reads none.
 | --- | --- |
 | `Router-Extension-Unavailable` | The extensions the request was served without, comma-separated: the ones the caller asked for with `router-extension` that no node on this router offers, and, on a request that holds a write, every one it would have taken, named or added by the router. The answer came from a node chosen without them, so a caller that needs one of them should not trust it. |
 
-The header is absent when every requested extension was applied, so its presence alone means the
-request was served without something the caller asked for. It only ever names extensions the
-caller requested: one the router adds on its own, such as `archive` for an `eth_call` deep behind
-the head, is never listed, and `router-extension: none` never produces it. The one exception is a
-request that holds a write, which takes no extension: its header also names one the router would
+The header is absent when the request was served with every extension it asked for. On any request
+but one that holds a write, it names only extensions the caller requested: one the router adds on
+its own, such as `archive` for an `eth_call` deep behind the head, is never listed, and
+`router-extension: none` never produces it. A request that holds a write takes no extension, so its
+header names every one it would have taken: the ones the caller asked for, and one the router would
 have added, such as `archive` for an old-block read in the same batch, so the client learns that
 read was served without it. The header arrives as an
 HTTP response header on JSON-RPC, REST and Tendermint RPC, and as response metadata on gRPC;

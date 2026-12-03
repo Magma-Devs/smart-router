@@ -5,7 +5,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -668,6 +670,69 @@ func TestJSONRPCWrite_ABatchWithAByteOrderMarkGetsABatchReply(t *testing.T) {
 	require.Equal(t, chainlib.RouterReplyOutcomeUnknown.Code, replies[0].Error.Code)
 	require.JSONEq(t, `7`, string(replies[1].ID))
 	require.Equal(t, chainlib.RouterReplyNoProviderAnswer.Code, replies[1].Error.Code)
+}
+
+// A batch that holds a write and a request that needs an add-on no write in it needs is refused before
+// anything is sent: no upstream is asked, the write's reply says it was not sent, and each request's
+// reply tells the client to send the write in its own request. A batch whose reads need no add-on,
+// and a write alone, are sent as before.
+func TestJSONRPCWrite_ABatchWithAWriteAndAnAddOnRequestIsRefused(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	shortWriteBudget(t)
+	const down = `{"message":"no healthy upstream"}`
+	write := `{"jsonrpc":"2.0","id":"w1","method":"eth_sendRawTransaction","params":["` + evmRawTx + `"]}`
+	countingUpstream := func(t *testing.T, hits *atomic.Int64) string {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(down))
+		}))
+		t.Cleanup(upstream.Close)
+		return upstream.URL
+	}
+	send := func(t *testing.T, body string) (failedReplyClientRead, int64) {
+		var hits atomic.Int64
+		iface := writeIface("jsonrpc batch", "ETH1", spectypes.APIInterfaceJsonRPC, http.MethodPost, "/", body)
+		read := startFailedReplyRouter(t, iface, countingUpstream(t, &hits), countingUpstream(t, &hits))()
+		time.Sleep(100 * time.Millisecond)
+		return read, hits.Load()
+	}
+	for _, c := range []struct {
+		name, read string
+	}{
+		{"trace_get", `{"jsonrpc":"2.0","id":7,"method":"trace_get","params":["0x5f2bb6b8d2d4fb3e2f69c2b6b0f4f5f2bb6b8d2d4fb3e2f69c2b6b0f4f5f2bb6",["0x0"]]}`},
+		{"debug_getRawBlock", `{"jsonrpc":"2.0","id":7,"method":"debug_getRawBlock","params":["0x1"]}`},
+	} {
+		t.Run("refused: a write beside "+c.name, func(t *testing.T) {
+			read, hits := send(t, "["+c.read+","+write+"]")
+			require.Zero(t, hits, "nothing is sent")
+			require.Equal(t, http.StatusOK, read.status, read.body)
+			require.Equal(t, writeOutcomeNotSent, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
+			var replies []routerWriteReply
+			require.NoError(t, json.Unmarshal([]byte(read.body), &replies), "a batch reply is an array: %s", read.body)
+			require.Len(t, replies, 2)
+			require.JSONEq(t, `7`, string(replies[0].ID))
+			require.Equal(t, chainlib.RouterReplyRequestRefused.Code, replies[0].Error.Code)
+			require.Equal(t, "This batch holds a write and a request that needs an add-on: send the write in its own request.", replies[0].Error.Message)
+			require.JSONEq(t, `"w1"`, string(replies[1].ID))
+			require.Equal(t, chainlib.RouterReplyRequestRefused.Code, replies[1].Error.Code)
+			require.Equal(t, writeOutcomeNotSent, replies[1].Error.Data["write_outcome"])
+			require.Equal(t, "This batch holds a write and a request that needs an add-on: send the transaction in its own request - this transaction was not sent.", replies[1].Error.Message)
+		})
+	}
+	t.Run("sent: a write beside a read that needs no add-on", func(t *testing.T) {
+		read, hits := send(t, `[{"jsonrpc":"2.0","id":7,"method":"eth_getBalance","params":["0x1111111111111111111111111111111111111111","latest"]},`+write+`]`)
+		require.NotZero(t, hits)
+		require.Equal(t, writeOutcomeUnknown, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME), read.body)
+	})
+	t.Run("sent: a write alone", func(t *testing.T) {
+		read, hits := send(t, write)
+		require.NotZero(t, hits)
+		requireUnknownWrite(t, read, `"w1"`, evmRawTxKeccak(t))
+	})
 }
 
 // What the ticket leaves as it is (MAG-5232 tests 10 and 11). A node's 2xx JSON-RPC reply is
