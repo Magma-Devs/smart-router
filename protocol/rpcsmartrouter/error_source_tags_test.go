@@ -13,7 +13,7 @@ import (
 )
 
 // requireCountedAs asserts that errors were counted, and every one with source on jsonrpc: none of
-// the router's own traffic may land in the SLA's source="client" (MAG-5598).
+// the router's own traffic may land in the SLA's source=~"client|" (MAG-5598).
 func requireCountedAs(t *testing.T, counted []countedError, source common.ErrorSource) {
 	t.Helper()
 	require.NotEmpty(t, counted, "premise: the failing upstream's errors are counted")

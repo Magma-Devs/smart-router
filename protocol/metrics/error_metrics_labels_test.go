@@ -11,7 +11,7 @@ import (
 
 // The counter InitErrorMetrics registers records the attempt's interface and who sent it beside the
 // name and chain (MAG-5598), and never writes an empty source: the SLA queries read
-// source="client".
+// source=~"client|", where "" is a router from before the label.
 func TestInitErrorMetricsLabelsTheInterfaceAndTheSource(t *testing.T) {
 	InitErrorMetrics()
 	t.Cleanup(func() { common.SetErrorMetricsCallback(nil) })

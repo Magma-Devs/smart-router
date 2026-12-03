@@ -243,7 +243,7 @@ func TestServerWritesTheRelayEndOfASubscriptionErrorFrame(t *testing.T) {
 }
 
 // The boot checks' errors are counted, as they were, but with source="boot", so the SLA's
-// source="client" leaves them out; a client's request after boot is a client's. Measured on main
+// source=~"client|" leaves them out; a client's request after boot is a client's. Measured on main
 // before MAG-5598: a url that refuses connections adds PROTOCOL_CONNECTION_REFUSED at boot with no
 // client request at all.
 func TestBootChecksCountTheirErrorsAsBoot(t *testing.T) {
