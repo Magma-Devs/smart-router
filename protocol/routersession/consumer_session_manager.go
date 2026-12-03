@@ -2310,10 +2310,18 @@ func (csm *ConsumerSessionManager) GetSessions(ctx context.Context, wantedProvid
 		triedByThisRequest: maps.Clone(initUnwantedProviders),
 		currentEpoch:       csm.atomicReadCurrentEpoch(),
 		crossValidation:    len(opts) > 0 && opts[0].CrossValidation,
+		relayRoute:         relayRoute,
 	}
 	if len(opts) > 0 {
 		tempIgnoredProviders.requiredBlock = opts[0].RequiredBlock
 	}
+	// Whatever this call returns, the providers it set aside for height go on the request's record.
+	// Deferred after AddUsed, so it runs first, while the batch number is still this batch's.
+	defer func() {
+		for _, provider := range tempIgnoredProviders.belowRequiredBlock {
+			usedProviders.RecordBelowRequestedBlock(provider)
+		}
+	}()
 	// Read here, after the fleet sticky claim has been resolved into selectedProvider above: any
 	// directive of the caller's outranks the router's own preference.
 	if selectedProvider == "" && stickiness == "" && len(opts) > 0 {
@@ -3531,7 +3539,7 @@ func (csm *ConsumerSessionManager) getValidConsumerSessionsWithProviderFromBacku
 		ignoredProviders.currentEpoch = currentEpoch
 	}
 	// After the reset, which forgets every provider set aside: see GetSessionsOptions.RequiredBlock.
-	csm.ignoreProvidersBelowRequiredBlock(ctx, ignoredProviders)
+	csm.ignoreProvidersBelowRequiredBlock(ctx, ignoredProviders, addon, extensions)
 
 	// Check if backup providers exist
 	if len(csm.backupProviders) == 0 {
@@ -3637,7 +3645,11 @@ func (csm *ConsumerSessionManager) topUpWithBackups(ctx context.Context, base Se
 //
 // A provider one of whose urls has already been seen at or above the block is not set aside,
 // whatever the optimizer holds (endpointTipReaches).
-func (csm *ConsumerSessionManager) ignoreProvidersBelowRequiredBlock(ctx context.Context, ignoredProviders *ignoredProviders) {
+//
+// A provider set aside that has a url for the request (hasURLForRequest) is noted in
+// belowRequiredBlock: for it, height is the reason it is not asked. One without such a url would
+// not be asked anyway.
+func (csm *ConsumerSessionManager) ignoreProvidersBelowRequiredBlock(ctx context.Context, ignoredProviders *ignoredProviders, addon string, extensions []string) {
 	if ignoredProviders.requiredBlock <= 0 {
 		return
 	}
@@ -3650,6 +3662,9 @@ func (csm *ConsumerSessionManager) ignoreProvidersBelowRequiredBlock(ctx context
 			if csm.providerOptimizer.KnownBelowBlock(address, ignoredProviders.requiredBlock) && !csm.endpointTipReaches(provider, ignoredProviders.requiredBlock) {
 				ignoredProviders.providers[address] = struct{}{}
 				setAside = append(setAside, address)
+				if provider.hasURLForRequest(addon, extensions, ignoredProviders.relayRoute) {
+					ignoredProviders.belowRequiredBlock = append(ignoredProviders.belowRequiredBlock, address)
+				}
 			}
 		}
 	}
@@ -3702,7 +3717,7 @@ func (csm *ConsumerSessionManager) getValidConsumerSessionsWithProvider(ctx cont
 	// After the reset, which forgets every provider set aside, and before anything below ranks a
 	// candidate: every path below (the group-diverse ranking, plain selection and the refill) reads
 	// the ignored set, so this one call keeps all of them off a provider below the required block.
-	csm.ignoreProvidersBelowRequiredBlock(ctx, ignoredProviders)
+	csm.ignoreProvidersBelowRequiredBlock(ctx, ignoredProviders, addon, extensions)
 
 	// Fetch provider addresses. When a cross-validation policy requires group diversity (minGroups > 1)
 	// we over-fetch the full QoS-ranked pool and reorder it so the front spans at least minGroups distinct

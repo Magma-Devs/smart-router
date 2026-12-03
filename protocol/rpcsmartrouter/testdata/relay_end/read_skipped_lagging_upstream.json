@@ -34,6 +34,7 @@
     {
       "batch": 0,
       "lag": 50,
+      "reason": "behind-chain-tip",
       "threshold": 10,
       "upstream": "node-a"
     }

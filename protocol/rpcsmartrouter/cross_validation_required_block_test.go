@@ -204,6 +204,14 @@ func sendRequiredBlockRequest(t *testing.T, method, params string, seenBlock int
 // recorded it.
 func sendRequiredBlockRequestPolled(t *testing.T, method, params string, seenBlock int64, upstreams []requiredBlockUpstream, polled map[string]uint64) (map[string]*atomic.Int64, *common.RelayResult, error) {
 	t.Helper()
+	return sendRequiredBlockRequestWithAddons(t, method, params, seenBlock, upstreams, polled, nil, nil)
+}
+
+// sendRequiredBlockRequestWithAddons is sendRequiredBlockRequestPolled where addons names, by
+// upstream, the add-ons its url serves, and methods the methods its url is restricted to. An upstream
+// not named in addons serves the base collection only; one not named in methods takes every method.
+func sendRequiredBlockRequestWithAddons(t *testing.T, method, params string, seenBlock int64, upstreams []requiredBlockUpstream, polled map[string]uint64, addons, methods map[string][]string) (map[string]*atomic.Int64, *common.RelayResult, error) {
+	t.Helper()
 	rand.InitRandomSeed()
 	ctx := context.Background()
 	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
@@ -233,6 +241,18 @@ func sendRequiredBlockRequestPolled(t *testing.T, method, params string, seenBlo
 		connection, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: server.URL}, 5, "")
 		require.NoError(t, err)
 		endpoint := &routersession.Endpoint{NetworkAddress: server.URL, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}
+		if served := addons[upstream.name]; len(served) > 0 {
+			endpoint.Addons = make(map[string]struct{}, len(served))
+			for _, addon := range served {
+				endpoint.Addons[addon] = struct{}{}
+			}
+		}
+		if restricted := methods[upstream.name]; len(restricted) > 0 {
+			endpoint.Methods = make(map[string]struct{}, len(restricted))
+			for _, name := range restricted {
+				endpoint.Methods[name] = struct{}{}
+			}
+		}
 		provider := routersession.NewConsumerSessionWithProvider(upstream.name, []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 		provider.StaticProvider = true
 		providers[uint64(i)] = provider

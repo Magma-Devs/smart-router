@@ -318,7 +318,7 @@ func TestUsedProviders_ConsistencySkipsAndStaleFallback(t *testing.T) {
 	usedProviders.AddUsed(ConsumerSessionsMap{"provider@a": &SessionInfo{}}, nil)
 	usedProviders.MarkStaleFallback("provider@a")
 
-	require.Equal(t, []ConsistencySkip{{Provider: "provider@a", Lag: 50, Threshold: 10, Batch: 0}}, usedProviders.ConsistencySkips())
+	require.Equal(t, []ConsistencySkip{{Provider: "provider@a", Reason: SkipBehindChainTip, Lag: 50, Threshold: 10, Batch: 0}}, usedProviders.ConsistencySkips())
 	dispatches := usedProviders.Dispatches()
 	require.Len(t, dispatches, 1)
 	require.Equal(t, 1, dispatches[0].Batch)
