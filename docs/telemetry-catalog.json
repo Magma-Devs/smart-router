@@ -1635,7 +1635,8 @@
         "chain_id",
         "apiInterface",
         "row_id",
-        "scope"
+        "scope",
+        "spec"
       ],
       "unit": "",
       "unitless": "count",
@@ -1654,7 +1655,8 @@
         "row_id",
         "code_error",
         "spec_error",
-        "scope"
+        "scope",
+        "spec"
       ],
       "unit": "",
       "unitless": "count",
