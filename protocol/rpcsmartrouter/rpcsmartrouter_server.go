@@ -4046,9 +4046,19 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 				// line per race for endpoints that did nothing wrong — the same mis-attribution
 				// MAG-2648 removed from scoring. Keep those at DEBUG; a genuine endpoint failure
 				// is the exceptional path an operator needs at INFO.
+				//
+				// Once the request has stopped, no relay processor reads this attempt: a stateful
+				// copy that fails after another upstream accepted the write, a straggler. Its
+				// "could not send relay to provider" is never written, so this line is its only one,
+				// and it is written at ERROR in that line's place. A not-found is the node's answer.
 				logRelayFailure := utils.FormatInfo
-				if isClientCancel {
+				switch {
+				case isClientCancel:
 					logRelayFailure = utils.FormatDebug
+				case notFound == nil && relayProcessor.GetStopReason() != "":
+					logRelayFailure = func(description string, attributes ...utils.Attribute) error {
+						return utils.FormatError(description, nil, attributes...)
+					}
 				}
 				logRelayFailure("direct RPC relay failed in goroutine", relayFailureLogAttrs(err,
 					chainlib.SignedBytesRedactor(protocolMessage),

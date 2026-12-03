@@ -30,11 +30,42 @@ var failureLines = []string{
 	"failed relay, insufficient results",
 }
 
+// failureLine is one line a failure was written under: its message and level.
+type failureLine struct{ message, level string }
+
+// failureLinesOf counts the failure lines written for guid at info or above, by message and level.
+// Every one of them carries the request's GUID.
+func failureLinesOf(guid uint64) (map[failureLine]int, []map[string]any) {
+	mine := `"GUID":"` + strconv.FormatUint(guid, 10) + `"`
+	counts := map[failureLine]int{}
+	var records []map[string]any
+	for _, record := range utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 200000) {
+		if !strings.Contains(string(record), mine) {
+			continue
+		}
+		var fields map[string]any
+		if json.Unmarshal(record, &fields) != nil {
+			continue
+		}
+		message, _ := fields["message"].(string)
+		level, _ := fields["level"].(string)
+		if level == "debug" || level == "trace" {
+			continue
+		}
+		for _, failure := range failureLines {
+			if message == failure {
+				counts[failureLine{message, level}]++
+				records = append(records, fields)
+			}
+		}
+	}
+	return counts, records
+}
+
 // TestRelayFailure_EachFailureIsLoggedOnce_MAG5998: a relay whose every attempt fails writes, at info
 // or above, one ERROR line per failed attempt ("could not send relay to provider", classified), the
-// sender's INFO line for it ("direct RPC relay failed in goroutine", the only line of an attempt that
-// fails after the relay processor stopped reading), and one line for the relay ("failed relay,
-// insufficient results", classified). wantMetric is the error metric's count per failed attempt.
+// sender's INFO line for it ("direct RPC relay failed in goroutine"), and one classified ERROR line
+// for the relay ("failed relay, insufficient results").
 func TestRelayFailure_EachFailureIsLoggedOnce_MAG5998(t *testing.T) {
 	rand.InitRandomSeed()
 	var metricMu sync.Mutex
@@ -55,7 +86,9 @@ func TestRelayFailure_EachFailureIsLoggedOnce_MAG5998(t *testing.T) {
 		handler      http.HandlerFunc
 		url, method  string
 		request      string
-		// wantMetric is the error metric's count per failed attempt, plus one for the relay.
+		// wantMetric is what the error metric counts per failed attempt, the relay's count apart.
+		// A JSON-RPC attempt counts 2, the sender's and the results manager's: the known double
+		// count, which MAG-6003 removes. A REST attempt failed on its status counts 1.
 		wantMetric int
 	}{
 		{
@@ -69,6 +102,10 @@ func TestRelayFailure_EachFailureIsLoggedOnce_MAG5998(t *testing.T) {
 		{
 			"JSON-RPC read, every upstream drops the connection", "ETH1", spectypes.APIInterfaceJsonRPC, ethJsonRPCParser(t),
 			http.HandlerFunc(dropConnection), "", http.MethodPost, relayEndRead, 2,
+		},
+		{
+			"JSON-RPC write, every upstream answers 507", "ETH1", spectypes.APIInterfaceJsonRPC, ethJsonRPCParser(t),
+			relayEndReply(507, "", 0), "", http.MethodPost, relayEndWrite, 2,
 		},
 	}
 	for tcIndex, tc := range cases {
@@ -92,37 +129,57 @@ func TestRelayFailure_EachFailureIsLoggedOnce_MAG5998(t *testing.T) {
 			require.True(t, isList, "attempts, tc #%d", tcIndex)
 			require.NotEmpty(t, attempts, "tc #%d", tcIndex)
 
-			// Lines at info or above, by message. The sender's coded line carried no GUID, so every
-			// line of the read counts it: the buffer was cleared before the relay.
-			mine := `"GUID":"` + strconv.FormatUint(guid, 10) + `"`
-			counts := map[string]int{}
-			for _, record := range utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 200000) {
-				var fields map[string]any
-				if json.Unmarshal(record, &fields) != nil {
-					continue
-				}
-				message, _ := fields["message"].(string)
-				level, _ := fields["level"].(string)
-				if level == "debug" || level == "trace" {
-					continue
-				}
-				for _, failure := range failureLines {
-					if message == failure && (message == "direct RPC relay error" || strings.Contains(string(record), mine)) {
-						counts[message]++
-					}
+			counts, records := failureLinesOf(guid)
+			require.Equal(t, map[failureLine]int{
+				{"could not send relay to provider", "error"}:    len(attempts),
+				{"direct RPC relay failed in goroutine", "info"}: len(attempts),
+				{"failed relay, insufficient results", "error"}:  1,
+			}, counts, "one ERROR line per failed attempt and one for the relay, tc #%d", tcIndex)
+			for _, record := range records {
+				if record["message"] == "failed relay, insufficient results" {
+					name, _ := record["error_name"].(string)
+					require.NotEmpty(t, name, "the relay's line is classified, tc #%d", tcIndex)
 				}
 			}
-			require.Equal(t, map[string]int{
-				"could not send relay to provider":     len(attempts),
-				"direct RPC relay failed in goroutine": len(attempts),
-				"failed relay, insufficient results":   1,
-			}, counts, "one ERROR line per failed attempt and one for the relay, tc #%d", tcIndex)
 
 			metricMu.Lock()
 			defer metricMu.Unlock()
 			require.Equal(t, tc.wantMetric*len(attempts)+1, metricTotal, "the error metric, tc #%d", tcIndex)
 		})
 	}
+}
+
+// TestRelayFailure_AnUnreadWriteCopyIsLoggedAtError_MAG5998: a write goes to every upstream, and
+// the request answers on the first acceptance. A copy that fails after that is read by no relay
+// processor, so "could not send relay to provider" is never written for it: the sender's line is
+// its only line, at ERROR, so a router run at --log-level warn still shows it.
+func TestRelayFailure_AnUnreadWriteCopyIsLoggedAtError_MAG5998(t *testing.T) {
+	rand.InitRandomSeed()
+	captureRelayEnds(t)
+	server := newRelayEndServer(t, "ETH1", spectypes.APIInterfaceJsonRPC, ethJsonRPCParser(t),
+		relayEndNode{"node-a", relayEndReply(http.StatusOK, relayEndTxHash, 0)},
+		relayEndNode{"node-b", relayEndReply(507, "", 300*time.Millisecond)})
+	guid := relayEndCaseGUID("mag5998 an unread write copy")
+
+	utils.ClearDebugLogBuffer()
+	ctx, cancel := context.WithTimeout(utils.WithUniqueIdentifier(context.Background(), guid), relayEndShortWait)
+	defer cancel()
+	_, err := server.SendRelay(ctx, "", relayEndWrite, http.MethodPost, relayEndNoCustomerID, "", nil, nil)
+	require.NoError(t, err)
+
+	// node-b answers 300 ms after node-a; its copy is delivered within the stateful linger.
+	var counts map[failureLine]int
+	var records []map[string]any
+	require.Eventually(t, func() bool {
+		counts, records = failureLinesOf(guid)
+		return len(records) > 0
+	}, 3*time.Second, 20*time.Millisecond, "node-b's copy wrote no failure line at info or above")
+	time.Sleep(200 * time.Millisecond)
+	counts, records = failureLinesOf(guid)
+	require.Equal(t, map[failureLine]int{{"direct RPC relay failed in goroutine", "error"}: 1}, counts)
+	require.Equal(t, "node-b", records[0]["endpoint"])
+	name, _ := records[0]["error_name"].(string)
+	require.NotEmpty(t, name, "the line is classified")
 }
 
 // unreadInfoLines are narrative lines no reader uses, written at debug. Each is named by its file and
