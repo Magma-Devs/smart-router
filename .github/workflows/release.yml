@@ -250,6 +250,21 @@ jobs:
           commit="$(scripts/fetch-lava-specs.sh "$LAVA_SPECS_REF" lava-specs)"
           printf '\n**Bundled lava-specs:** [Magma-Devs/lava-specs@%s](https://github.com/Magma-Devs/lava-specs/commit/%s)\n' "$commit" "$commit" >> .release-notes/body.md
 
+      # The release attaches docs/telemetry-catalog.json (.goreleaser.yaml
+      # release.extra_files). Refuse to publish one that differs from what
+      # the tagged code registers. A tag cut before the catalog has neither.
+      - name: Check the telemetry catalog matches the code
+        run: |
+          if [ ! -d cmd/telemetrycatalog ]; then
+            echo "::notice::${RELEASE_VERSION} predates the telemetry catalog: the release attaches none"
+            exit 0
+          fi
+          go run ./cmd/telemetrycatalog -out "${RUNNER_TEMP}/telemetry-catalog.json"
+          if ! cmp -s "${RUNNER_TEMP}/telemetry-catalog.json" docs/telemetry-catalog.json; then
+            echo "::error::docs/telemetry-catalog.json differs from what ${RELEASE_VERSION} registers; regenerate it with go run ./cmd/telemetrycatalog -out docs/telemetry-catalog.json"
+            exit 1
+          fi
+
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
