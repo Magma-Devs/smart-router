@@ -168,3 +168,29 @@ func TestMergeErrorsSections_ReportsTheGraphErrors(t *testing.T) {
 	expanded := expand(t, catalog, "CHILD")
 	require.False(t, expanded.Errors.Usable(), "expansion carries the graph errors, and still succeeds")
 }
+
+// "inherit": false opts out of the parents' rows only (PRD §2.1, §5.6, revision 15): the chain keeps
+// their shapes and plain_text, so it is still their dependant, and a parent whose section can't be a
+// policy takes it down with the rest, through expansion as through ResolveErrors.
+func TestMergeErrorsSections_InheritFalseStillFallsWithAFailingParent(t *testing.T) {
+	inherit := false
+	optOut := func() *ErrorsSection { return &ErrorsSection{SchemaVersion: ErrorsSchemaVersion, Inherit: &inherit} }
+	catalog := map[string]Spec{
+		"DUP":      resolveSpec("DUP", nil, section(resolveRow("x.a", "CHAIN_X_A", ErrorClassC2), resolveRow("x.a", "CHAIN_X_A", ErrorClassC2))),
+		"OPTOUT":   resolveSpec("OPTOUT", []string{"DUP"}, optOut()),
+		"GOOD":     resolveSpec("GOOD", nil, section(resolveRow("x.b", "CHAIN_X_B", ErrorClassC2))),
+		"OPTOUTOK": resolveSpec("OPTOUTOK", []string{"GOOD"}, optOut()),
+	}
+	require.False(t, ResolveErrors(catalog, "DUP").Usable())
+
+	resolved := ResolveErrors(catalog, "OPTOUT")
+	require.False(t, resolved.Usable(), "an opted-out chain falls with its parent")
+	require.Equal(t, "DUP", resolved.FailedImport())
+	expanded := expand(t, catalog, "OPTOUT")
+	require.False(t, expanded.Errors.Usable())
+	require.Equal(t, "DUP", expanded.Errors.FailedImport())
+
+	ok := ResolveErrors(catalog, "OPTOUTOK")
+	require.True(t, ok.Usable(), "while its parent passes, it stands")
+	require.Empty(t, ok.Rows)
+}

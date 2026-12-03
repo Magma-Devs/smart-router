@@ -163,3 +163,24 @@ func TestChainRefusesTheGraphErrorsOfInheritance(t *testing.T) {
 	}
 	require.Equal(t, "CONFLICT", Chain(specs, "CONFLICTKID").Findings[0].Spec, "a dependant's findings are the import's")
 }
+
+// "inherit": false opts out of the parents' rows only (PRD §2.1, §5.6, revision 15): the chain keeps
+// their shapes and plain_text, so a parent whose section fails takes it down as dependency_invalid,
+// its own dependants with it. While its parents pass, it is no reduced coverage.
+func TestChainAnOptedOutChainFallsBackWithAFailingParent(t *testing.T) {
+	optOut := `{"schema_version": 1, "inherit": false}`
+	specs := catalog(t,
+		chainSpec("BADROOT", "", `{"schema_version": 1, "rows": [{"id": "root.a", "interface": "jsonrpc", "code": 1, "error": "CHAIN_SOLANA_A", "class": "C6", "source": "`+pinnedSource+`"}]}`),
+		chainSpec("OPTOUTKID", `"BADROOT"`, optOut),
+		chainSpec("OPTOUTGRANDKID", `"OPTOUTKID"`, ""),
+		chainSpec("GOODROOT", "", validSection),
+		chainSpec("OPTOUTGOOD", `"GOODROOT"`, optOut),
+	)
+	kid := Chain(specs, "OPTOUTKID")
+	require.Equal(t, ReasonDependencyInvalid, kid.Reason)
+	require.NotEmpty(t, kid.Findings)
+	require.Equal(t, "BADROOT", kid.Findings[0].Spec)
+	require.Equal(t, ReasonDependencyInvalid, Chain(specs, "OPTOUTGRANDKID").Reason)
+	good := Chain(specs, "OPTOUTGOOD")
+	require.False(t, good.Fallback(), "%v", good.Findings)
+}

@@ -13,6 +13,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
+	"github.com/magma-Devs/smart-router/protocol/specvalidate"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 )
 
@@ -144,4 +145,29 @@ func TestLoadSpecFromCatalogRegistersABundledPolicyOnlyFromTheBundle(t *testing.
 	require.NotNil(t, unbundled)
 	require.False(t, unbundled.Bundled(), "a router without a bundle never acts on its rows")
 	require.Len(t, unbundled.Section().Rows, 3)
+}
+
+// PRD §5.6 and §8.3, revision 15: a chain with "inherit": false keeps its parents' shapes, so a parent
+// whose section fails takes it down at boot: dependency_invalid on the fallback gauge, and no policy,
+// so it reads neither its parents' shapes nor any row. While the parent passes, the same chain reads 0
+// and keeps the parent's shape, with no rows.
+func TestStaticSpecLoadAnOptedOutChainFallsBackWithItsParent(t *testing.T) {
+	t.Cleanup(func() { common.RegisterChainErrorPolicy("POLOPTOUT", nil) })
+	const shape = `{"id": "pol.shape", "interface": "jsonrpc", "code": "/error/data/code", "source": "https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"}`
+	optOut := policySpec("POLOPTOUT", `"POLOPTPARENT"`, `{"schema_version": 1, "inherit": false}`)
+
+	failing := policySpec("POLOPTPARENT", "", `{"schema_version": 1, "shapes": [`+shape+`], "rows": [
+		{"id": "pol.a", "interface": "jsonrpc", "code": 1, "error": "CHAIN_SOLANA_A", "class": "C6", "source": "https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"}]}`)
+	report, spec := loadPolicy(t, "POLOPTOUT", failing, optOut)
+	require.Equal(t, specvalidate.ReasonDependencyInvalid, report.PolicyFallbackReason())
+	require.True(t, spec.Errors.Refused())
+	require.Nil(t, common.ChainErrorPolicyOf("POLOPTOUT"), "no policy: not even the parent's shapes")
+
+	passing := policySpec("POLOPTPARENT", "", `{"schema_version": 1, "shapes": [`+shape+`]}`)
+	report, _ = loadPolicy(t, "POLOPTOUT", passing, optOut)
+	require.Empty(t, report.PolicyFallbackReason())
+	policy := common.ChainErrorPolicyOf("POLOPTOUT")
+	require.NotNil(t, policy)
+	require.Empty(t, policy.Section().Rows)
+	require.Len(t, policy.Shapes(), 1)
 }
