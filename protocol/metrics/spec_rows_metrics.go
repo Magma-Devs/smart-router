@@ -20,12 +20,12 @@ var specRowsMetricsOnce sync.Once
 // match nothing writes none.
 func InitSpecRowsMetrics() {
 	specRowsMetricsOnce.Do(func() {
-		hits := RegisterOrReuse(prometheus.DefaultRegisterer, newSpecRowsHitsCounter(), func(err error) {
+		hits := registerAliased(prometheus.DefaultRegisterer, newSpecRowsHitsCounter(), func(err error) {
 			utils.FormatWarning("failed to register smartrouter_spec_error_rows_hits_total; it will not appear in /metrics scrapes", err)
-		})
-		mismatches := RegisterOrReuse(prometheus.DefaultRegisterer, newSpecRowsMismatchCounter(), func(err error) {
+		}, AliasSpec)
+		mismatches := registerAliased(prometheus.DefaultRegisterer, newSpecRowsMismatchCounter(), func(err error) {
 			utils.FormatWarning("failed to register smartrouter_spec_error_rows_mismatch_total; it will not appear in /metrics scrapes", err)
-		})
+		}, AliasSpec)
 		common.SetSpecRowsCallback(func(comparison common.SpecRowsComparison) {
 			rowID := ""
 			if comparison.Row != nil {
@@ -59,5 +59,13 @@ func newSpecRowsMismatchCounter() *prometheus.CounterVec {
 // SpecRowsMetricCollectors returns a fresh, unregistered copy of what InitSpecRowsMetrics registers,
 // for the telemetry catalog.
 func SpecRowsMetricCollectors() []prometheus.Collector {
-	return []prometheus.Collector{newSpecRowsHitsCounter(), newSpecRowsMismatchCounter()}
+	collectors := make([]prometheus.Collector, 0, 2)
+	for _, counter := range []*prometheus.CounterVec{newSpecRowsHitsCounter(), newSpecRowsMismatchCounter()} {
+		aliased, err := WithLabelAliases(counter, AliasSpec)
+		if err != nil {
+			panic(err)
+		}
+		collectors = append(collectors, aliased)
+	}
+	return collectors
 }

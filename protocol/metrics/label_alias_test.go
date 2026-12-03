@@ -189,3 +189,22 @@ func TestErrorsTotal_CarriesSpec(t *testing.T) {
 	inner.WithLabelValues("PROTOCOL_CONNECTION_REFUSED", "internal", "true", "", "jsonrpc", "client").Inc()
 	requireAliasAddsNoSeries(t, "smartrouter_errors_total", seriesOf(t, registry)["smartrouter_errors_total"], AliasSpec)
 }
+
+// The spec-rows counters carry spec beside chain_id, as InitSpecRowsMetrics registers them.
+func TestSpecRowsCounters_CarrySpec(t *testing.T) {
+	registry := prometheus.NewRegistry()
+	collectors := SpecRowsMetricCollectors()
+	require.Len(t, collectors, 2)
+	for _, collector := range collectors {
+		require.NoError(t, registry.Register(collector))
+	}
+	hits := collectors[0].(interface{ Unwrap() prometheus.Collector }).Unwrap().(*prometheus.CounterVec)
+	hits.WithLabelValues("SOLANA", "jsonrpc", "solana.unhealthy", "read").Inc()
+	hits.WithLabelValues("ETH1", "jsonrpc", "eth.pruned", "write").Inc()
+	mismatches := collectors[1].(interface{ Unwrap() prometheus.Collector }).Unwrap().(*prometheus.CounterVec)
+	mismatches.WithLabelValues("SOLANA", "jsonrpc", "differ", "solana.renamed", "CHAIN_SOLANA_SIMULATION_FAILED", "CHAIN_SOLANA_OTHER_NAME", "read").Inc()
+	mismatches.WithLabelValues("ETH1", "jsonrpc", "code_only", "", "CHAIN_BLOCK_NOT_FOUND", "", "write").Inc()
+	series := seriesOf(t, registry)
+	requireAliasAddsNoSeries(t, "smartrouter_spec_error_rows_hits_total", series["smartrouter_spec_error_rows_hits_total"], AliasSpec)
+	requireAliasAddsNoSeries(t, "smartrouter_spec_error_rows_mismatch_total", series["smartrouter_spec_error_rows_mismatch_total"], AliasSpec)
+}
