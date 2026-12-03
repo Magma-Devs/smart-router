@@ -1,7 +1,7 @@
 package metrics
 
-// FamilyUnits is the unit of every family this package builds: the SmartRouterMetricsManager's
-// and smartrouter_errors_total. A family added here or there gets its row; the telemetry
+// FamilyUnits is the unit of every family this package builds: the SmartRouterMetricsManager's,
+// smartrouter_errors_total and the spec-rows counters. A family added to any of them gets its row; the telemetry
 // catalog's test fails on a family without one and on a row no family has.
 var FamilyUnits = map[string]FamilyUnit{
 	"rpc_endpoint_end_to_end_latency_milliseconds":              Measured(UnitMilliseconds),
@@ -90,12 +90,15 @@ var FamilyUnits = map[string]FamilyUnit{
 	"smartrouter_retries_success_total":                         Unitless(UnitlessCount),
 	"smartrouter_retries_total":                                 Unitless(UnitlessCount),
 	"smartrouter_retry_attempts":                                Unitless(UnitlessCount),
+	"smartrouter_spec_error_rows_hits_total":                    Unitless(UnitlessCount),
+	"smartrouter_spec_error_rows_mismatch_total":                Unitless(UnitlessCount),
 	"smartrouter_spec_errors_section_dropped_total":             Unitless(UnitlessCount),
 	"smartrouter_spec_lock_enforced":                            Unitless(UnitlessCount),
 	"smartrouter_spec_policy_fallback":                          Unitless(UnitlessFlag),
 	"smartrouter_spec_source_fallback":                          Unitless(UnitlessFlag),
 	"smartrouter_spec_source_fallback_total":                    Unitless(UnitlessCount),
 	"smartrouter_spec_source_info":                              Unitless(UnitlessInfo),
+	"smartrouter_spec_write_rows":                               Unitless(UnitlessFlag),
 	"smartrouter_subscription_clients_dropped_total":            Unitless(UnitlessCount),
 	"smartrouter_total_errored":                                 Unitless(UnitlessCount),
 	"smartrouter_total_relays_serviced":                         Unitless(UnitlessCount),

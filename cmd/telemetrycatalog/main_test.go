@@ -104,6 +104,7 @@ var startRegistrations sync.Once
 func TestRequiresMatchesRegistration(t *testing.T) {
 	startRegistrations.Do(func() {
 		metrics.InitErrorMetrics()
+		metrics.InitSpecRowsMetrics()
 		require.NotNil(t, metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{}))
 		require.NotNil(t, cache.NewCacheMetricsServer("127.0.0.1:0"))
 	})
@@ -136,6 +137,7 @@ func TestRequiresMatchesRegistration(t *testing.T) {
 func TestStartRegistersUnconditionally(t *testing.T) {
 	for _, c := range []struct{ file, function, call string }{
 		{"protocol/rpcsmartrouter/rpcsmartrouter.go", "Start", "metrics.InitErrorMetrics"},
+		{"protocol/rpcsmartrouter/rpcsmartrouter.go", "Start", "metrics.InitSpecRowsMetrics"},
 		{"protocol/rpcsmartrouter/rpcsmartrouter.go", "Start", "metrics.NewSmartRouterMetricsManager"},
 		{"ecosystem/cache/server.go", "InitCache", "NewCacheMetricsServer"},
 	} {

@@ -1544,6 +1544,41 @@
       "notes": ""
     },
     {
+      "name": "smartrouter_spec_error_rows_hits_total",
+      "type": "counter",
+      "help": "Node errors a chain's spec row read at the family stage, per row (PRD §7 Step 1, MAG-5606): which rows matter. Counted beside the router's own rows on every node error, whatever the switch stage; a hit acts only where the stage lets spec rows act (MAG-5609). scope: read or write (a stateful api).",
+      "labels": [
+        "chain_id",
+        "apiInterface",
+        "row_id",
+        "scope"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_spec_error_rows_mismatch_total",
+      "type": "counter",
+      "help": "Node errors on which a chain's spec rows and the router's family rows disagree at the family stage (PRD §7 Step 1, MAG-5606), the switch's criterion (MAG-5609: reads after 7 days with none on reads, writes after 30 days with none on writes). kind=differ: both read the reply, with different verdicts (code_error, spec_error). kind=code_only: a family row read it and no spec row did, counted even when the transport rows give the same final verdict, since the table deletion would lose that coverage. kind=spec_only: a spec row read it and no family row did. row_id is the spec row, \"\" for code_only. scope: read or write.",
+      "labels": [
+        "chain_id",
+        "apiInterface",
+        "kind",
+        "row_id",
+        "code_error",
+        "spec_error",
+        "scope"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
       "name": "smartrouter_spec_errors_section_dropped_total",
       "type": "counter",
       "help": "Chains whose errors section the boot check dropped, or whose file failed in a source (reason=source_file_failed: the chain keeps the bundled section, nothing is dropped; PRD §5.6 counts it here), once per chain and reason per process, whatever the number of interfaces it serves (PRD §5.6, MAG-5847). Reasons as smartrouter_spec_policy_fallback: schema_unknown, rule_violation, dependency_invalid, interface_not_bundled, source_file_failed. Every reason is written at 0 for every chain at boot. The check runs once, before the first scrape, so read the value or smartrouter_spec_policy_fallback rather than increase().",
@@ -1575,7 +1610,7 @@
     {
       "name": "smartrouter_spec_policy_fallback",
       "type": "gauge",
-      "help": "1 while the chain runs on the router's own error rules (reduced coverage) because the boot check refused its spec's errors section or one it imports, or runs on an earlier spec because its file failed in a source (source_file_failed), 0 otherwise, per reason, as state since boot (PRD §5.6, MAG-5847). reason=schema_unknown: the router cannot read the section (an unknown schema_version or key). reason=rule_violation: the section breaks a validator rule (cmd/specvalidate, the validator lava-specs CI is to run as well, lava-specs #229). reason=dependency_invalid: a spec the chain imports, directly or not, has such a section, and its dependants fall back with it. reason=interface_not_bundled: the chain serves an interface its bundled spec does not declare; no check sets it yet, so it reads 0. reason=source_file_failed: the chain's file failed in a --use-static-spec source beside good ones and no later source loaded it, so the chain kept the spec it had before that source, its bundled one or an earlier source's, with the bundled errors section: no section is dropped, but the chain does not run on the spec that source meant to give it (MAG-5601). For the validator's reasons the section is dropped whole: the chain gets none of its spec rows or shapes, and the router's own rules decide. A chain with no errors section, its own or imported, is not reduced coverage and reads 0. Until the spec reader lands (MAG-5606) the router reads no chain's section at runtime, so a 1 changes no verdict yet: it says the section was refused, and the reader will start from that choice. Written at boot for every chain, interface and reason, 0 included, so an alert reads the value: the check runs before the first scrape. The log lines \"Chain's errors section failed validation\" and \"Spec files failed beside good ones\" name each finding and failed file. Non-zero means the spec, or the source's file, is wrong: fix it and restart.",
+      "help": "1 while the chain runs on the router's own error rules (reduced coverage) because the boot check refused its spec's errors section or one it imports, or runs on an earlier spec because its file failed in a source (source_file_failed), 0 otherwise, per reason, as state since boot (PRD §5.6, MAG-5847). reason=schema_unknown: the router cannot read the section (an unknown schema_version or key). reason=rule_violation: the section breaks a validator rule (cmd/specvalidate, the validator lava-specs CI is to run as well, lava-specs #229). reason=dependency_invalid: a spec the chain imports, directly or not, has such a section, and its dependants fall back with it. reason=interface_not_bundled: the chain serves an interface its bundled spec does not declare; no check sets it yet, so it reads 0. reason=source_file_failed: the chain's file failed in a --use-static-spec source beside good ones and no later source loaded it, so the chain kept the spec it had before that source, its bundled one or an earlier source's, with the bundled errors section: no section is dropped, but the chain does not run on the spec that source meant to give it (MAG-5601). For the validator's reasons the section is dropped whole: the chain gets none of its spec rows or shapes, and the router's own rules decide. A chain with no errors section, its own or imported, is not reduced coverage and reads 0. A 1 for one of the validator's reasons leaves the chain no policy: its spec rows and shapes are neither counted (smartrouter_spec_error_rows_*) nor, once the switch acts, used (MAG-5606, MAG-5609). Written at boot for every chain, interface and reason, 0 included, so an alert reads the value: the check runs before the first scrape. The log lines \"Chain's errors section failed validation\" and \"Spec files failed beside good ones\" name each finding and failed file. Non-zero means the spec, or the source's file, is wrong: fix it and restart.",
       "labels": [
         "spec",
         "apiInterface",
@@ -1624,6 +1659,20 @@
       ],
       "unit": "",
       "unitless": "info",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_spec_write_rows",
+      "type": "gauge",
+      "help": "1 where the chain's write rows have shipped and act: the spec error rows stage is all (--spec-error-rows-stage), the chain's policy comes from the specs the router's image bundles, and the chain's own write_rows names the interface (PRD §2.1, §9; MAG-5609). write_rows is never inherited, so a child of a declaring chain reads 0. The chain's unknown-write alert reads it. Written at boot for every chain and interface, 0 included.",
+      "labels": [
+        "spec",
+        "apiInterface"
+      ],
+      "unit": "",
+      "unitless": "flag",
       "component": "router",
       "requires": "",
       "notes": ""

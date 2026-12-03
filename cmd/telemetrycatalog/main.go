@@ -79,9 +79,10 @@ type componentSource struct {
 // sources are every place the binary builds a metric collector. A new place is a new row here;
 // TestCatalogNamesEveryRegisteredFamily fails until it is.
 var sources = []componentSource{
-	// RPCSmartRouter.Start builds the manager and calls InitErrorMetrics.
+	// RPCSmartRouter.Start builds the manager and calls InitErrorMetrics and InitSpecRowsMetrics.
 	{"router", routerManagerCollectors, metrics.FamilyUnits, ""},
 	{"router", func() ([]prometheus.Collector, error) { return metrics.ErrorMetricCollectors(), nil }, metrics.FamilyUnits, ""},
+	{"router", func() ([]prometheus.Collector, error) { return metrics.SpecRowsMetricCollectors(), nil }, metrics.FamilyUnits, ""},
 	// Registered at package init.
 	{"router", func() ([]prometheus.Collector, error) { return holdoff.MetricCollectors(), nil }, holdoff.MetricUnits, ""},
 	// Registered by the first RESP cache the router builds, which it builds only with resp-cache
