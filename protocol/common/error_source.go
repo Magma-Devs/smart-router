@@ -4,8 +4,7 @@ import "context"
 
 // ErrorSource says who sent the attempt a counted error belongs to: the `source` label of
 // smartrouter_errors_total (MAG-5598; PRD §9, rulebook R-G, Q183). Only ErrorSourceClient is a
-// client's own attempt: the SLA queries and the dashboard's error pivots read
-// source=~"client|", where the empty value matches a router that doesn't emit the label yet.
+// client's own attempt: the SLA queries and the dashboard's error pivots read source="client".
 // ErrorSourceRequest is the one value that is not an attempt.
 type ErrorSource string
 
