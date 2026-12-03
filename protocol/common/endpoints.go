@@ -702,9 +702,11 @@ type ProviderInfo struct {
 const DefaultProviderGroup = "default"
 
 type RelayResult struct {
-	Request             *pairingtypes.RelayRequest
-	Reply               *pairingtypes.RelayReply
-	ProviderInfo        ProviderInfo
+	Request      *pairingtypes.RelayRequest
+	Reply        *pairingtypes.RelayReply
+	ProviderInfo ProviderInfo
+	// UpstreamRequestID belongs to this live attempt, not to the cached RelayReply.
+	UpstreamRequestID   string
 	Finalized           bool
 	StatusCode          int
 	CrossValidation     int
