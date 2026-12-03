@@ -12,15 +12,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// graphQLNoAnswerTransportError is the relay error a GraphQL read that no provider answered ends
+// with: the transport error, which names the provider's url, its key and its address.
+var graphQLNoAnswerTransportError = errors.New(`failed relay, insufficient results ErrMsg: http request failed: Post "https://sui.node.example.com/graphql/APIKEY123": dial tcp 192.0.2.7:443: connect: connection refused`)
+
 // noAnswerRelay is a relay that ends with no provider answer, the way the router's relay path ends
-// one: the status the router chose, the client-facing verdict with the transport cause, and the
-// reply headers the relay put on, its own Router-Guid among them.
+// one: the status the router chose, the client-facing verdict, the transport error beside it, and
+// the reply headers the relay put on, its own Router-Guid among them.
 func noAnswerRelay(status int, cf common.ClientFacingError) *recordingRelaySender {
 	return &recordingRelaySender{send: answeringWith(&common.RelayResult{
 		StatusCode:   status,
 		ClientFacing: &cf,
 		Reply:        &pairingtypes.RelayReply{Metadata: []pairingtypes.Metadata{{Name: common.GUID_HEADER_NAME, Value: "a-relay-guid"}}},
-	}, errors.New(cf.NoAnswerMessage()))}
+	}, graphQLNoAnswerTransportError)}
 }
 
 // TestGraphQLListener_NoProviderAnswerIsTheRoutersGraphQLError is MAG-5119's no-answer reply through

@@ -12,6 +12,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -93,6 +94,37 @@ func TestGetUniqueGuidResponseForError_LogsTheGUID(t *testing.T) {
 		require.Contains(t, lines[message], filter, "the %q line", message)
 	}
 	require.Contains(t, lines["UniqueGuidResponseForError"], `"msgSeed":"`+strconv.FormatUint(guid, 10)+`"`)
+}
+
+// MAG-5200: an error no row classifies, here a broken pipe on a POST, reaches the caller through
+// this envelope. The reply names no address, neither the node's url, host and IP nor the router's
+// own pod address, and keeps the kind of failure; the line logged under the request's GUID keeps the
+// full text.
+func TestGetUniqueGuidResponseForError_NamesNoAddress(t *testing.T) {
+	utils.EnableDebugLogBuffer(100)
+	t.Cleanup(utils.DisableDebugLogBuffer)
+	brokenPipe := fmt.Errorf("http request failed: %w", &url.Error{Op: "Post", URL: "https://node.example.com/v2/SECRETKEY", Err: &net.OpError{
+		Op: "write", Net: "tcp",
+		Source: &net.TCPAddr{IP: net.ParseIP("10.42.1.188"), Port: 58708},
+		Addr:   &net.TCPAddr{IP: net.ParseIP("203.0.113.7"), Port: 443},
+		Err:    os.NewSyscallError("write", syscall.EPIPE),
+	}})
+	plog, err := NewRPCConsumerLogs(nil, nil, nil)
+	require.NoError(t, err)
+
+	reply := &ErrorData{}
+	require.NoError(t, json.Unmarshal([]byte(plog.GetUniqueGuidResponseForError(brokenPipe, "5200")), reply))
+	require.Equal(t, `http request failed: Post "[address]": write tcp [address]->[address]: write: broken pipe`, reply.Error1)
+
+	var logged string
+	for _, line := range utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 0) {
+		if strings.Contains(string(line), `"message":"UniqueGuidResponseForError"`) {
+			logged = string(line)
+		}
+	}
+	for _, kept := range []string{"node.example.com", "10.42.1.188:58708", "203.0.113.7:443", "broken pipe"} {
+		require.Contains(t, logged, kept, "the log line keeps the full text")
+	}
 }
 
 func TestAnalyzeWebSocketErrorAndWriteMessage(t *testing.T) {
@@ -357,7 +389,8 @@ func TestGetUniqueGuidResponseForError_RedactsUpstreamURL(t *testing.T) {
 	errObject := &ErrorData{}
 	require.Nil(t, json.Unmarshal([]byte(envelope), errObject))
 	assert.Equal(t, "msgSeed", errObject.GUID)
-	// Still actionable: the host and the cause survive, only the credential goes.
-	assert.Contains(t, errObject.Error1, "eth-mainnet.example.com")
+	// The cause survives. The host goes too since MAG-5200: the reply names no address, and
+	// Router-Provider-Address names the providers that were tried.
+	assert.NotContains(t, errObject.Error1, "eth-mainnet.example.com")
 	assert.Contains(t, errObject.Error1, "connection reset by peer")
 }

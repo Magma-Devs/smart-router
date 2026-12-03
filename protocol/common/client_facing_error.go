@@ -44,7 +44,7 @@ func (cf *ClientFacingError) NoAnswerMessage() string {
 var noAnswerKinds = map[uint32]string{
 	1002: "connection refused",
 	1003: "DNS lookup failed",
-	1004: "TLS handshake failed",
+	1004: "HTTP/HTTPS protocol mismatch",
 	1005: "connection reset",
 	1006: "connection closed",
 	1009: "network unreachable",

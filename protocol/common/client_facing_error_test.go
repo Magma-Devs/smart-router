@@ -16,7 +16,7 @@ func TestNoAnswerMessage(t *testing.T) {
 	}{
 		{RouterErrorConnectionRefused, "no answer from upstream: connection refused"},
 		{RouterErrorDNSFailure, "no answer from upstream: DNS lookup failed"},
-		{RouterErrorTLSMismatch, "no answer from upstream: TLS handshake failed"},
+		{RouterErrorTLSMismatch, "no answer from upstream: HTTP/HTTPS protocol mismatch"},
 		{RouterErrorConnectionReset, "no answer from upstream: connection reset"},
 		{RouterErrorConnectionClosed, "no answer from upstream: connection closed"},
 		{RouterErrorNetworkUnreachable, "no answer from upstream: network unreachable"},

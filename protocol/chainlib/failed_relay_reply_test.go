@@ -189,8 +189,8 @@ func setMasked(t *testing.T) {
 
 // GraphQL's no-answer reply is the router's own GraphQL error (MAG-5119, the chapter's cases T9 and
 // T10): the status the router chose, one error with the code NO_PROVIDER_ANSWER and the guid, no
-// data key, and a sentence of the router's own. Unlike the other shapes it carries no transport
-// cause at all, not even a redacted one: the cause names a provider's url and address.
+// data key, and a sentence of the router's own, which names no provider. The other shapes name the
+// kind of failure (MAG-5200); none carries the transport error's text.
 func TestFailedRelayReply_GraphQLNoAnswerIsTheRoutersGraphQLError(t *testing.T) {
 	refused := common.ClientFacingError{
 		RouterErrorCode: 1002,
