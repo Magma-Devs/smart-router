@@ -250,8 +250,11 @@ func TestGRPCStartSubscription_ReplacesSubscriptionThatDiedBeforeJoin(t *testing
 	dead.cleanedUp.Store(true)
 	dead.connectedClients = nil
 
+	// Registered as a live stream is, so the lookup a joiner makes (joinableNowLocked, which reads
+	// joinableSubscriptions) finds it and the join turns it away. Planted in activeSubscriptions
+	// alone, the lookup never saw it, and the refused-join path this test is about never ran.
 	manager.lock.Lock()
-	manager.activeSubscriptions[hashedParams] = dead
+	manager.registerSubscriptionLocked(hashedParams, dead)
 	manager.lock.Unlock()
 
 	_, replies, err := manager.StartSubscription(context.Background(), message, "dapp", "1.1.1.1", "joiner-conn", nil)
