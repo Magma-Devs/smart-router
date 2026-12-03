@@ -227,3 +227,70 @@ func TestUnreadInfoLines_AreDebug_MAG5998(t *testing.T) {
 		}
 	}
 }
+
+// TestRelayFailure_TheRoutersOwnCancellationsWriteNoErrorLine_MAG5998: an attempt the router or the
+// client cut off writes no failure line at info or above, whether or not the request has stopped:
+// a hedge's loser, an attempt whose client hung up, a write copy cut off after the stateful linger.
+// An upstream that stays silent until the caller's deadline is a hang, the endpoint's failure: its
+// one line is an ERROR, as main's "direct RPC relay error" was.
+func TestRelayFailure_TheRoutersOwnCancellationsWriteNoErrorLine_MAG5998(t *testing.T) {
+	rand.InitRandomSeed()
+	read := captureRelayEnds(t)
+	const balance = `{"jsonrpc":"2.0","id":1,"result":"0x1"}`
+	send := func(t *testing.T, name string, ctx context.Context, body string, nodes ...relayEndNode) uint64 {
+		server := newRelayEndServer(t, "ETH1", spectypes.APIInterfaceJsonRPC, ethJsonRPCParser(t), nodes...)
+		guid := relayEndCaseGUID("mag5998 cancellation " + name)
+		utils.ClearDebugLogBuffer()
+		_, _ = server.SendRelay(utils.WithUniqueIdentifier(ctx, guid), "", body, http.MethodPost, relayEndNoCustomerID, "", nil, nil)
+		return guid
+	}
+
+	t.Run("a hedge's loser", func(t *testing.T) {
+		// The first attempt goes to either upstream; the loser exists when it went to the silent one.
+		for round := 0; round < 10; round++ {
+			guid := send(t, "hedge "+strconv.Itoa(round), context.Background(), relayEndRead,
+				relayEndNode{"node-a", relayEndSilent}, relayEndNode{"node-b", relayEndReply(http.StatusOK, balance, 0)})
+			if !strings.Contains(onlyRelayEnd(t, read(), guid), `"outcome":"cancelled"`) {
+				continue
+			}
+			time.Sleep(300 * time.Millisecond)
+			counts, _ := failureLinesOf(guid)
+			require.Empty(t, counts)
+			return
+		}
+		t.Fatal("premise: no round sent the silent upstream first")
+	})
+	t.Run("the client hung up", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		time.AfterFunc(300*time.Millisecond, cancel)
+		guid := send(t, "client", ctx, relayEndRead, relayEndNode{"node-a", relayEndSilent})
+		time.Sleep(300 * time.Millisecond)
+		counts, _ := failureLinesOf(guid)
+		require.Empty(t, counts)
+	})
+	t.Run("a write copy cut off after the linger", func(t *testing.T) {
+		guid := send(t, "linger", context.Background(), relayEndWrite,
+			relayEndNode{"node-a", relayEndReply(http.StatusOK, relayEndTxHash, 0)}, relayEndNode{"node-b", relayEndSilent})
+		require.Eventually(t, func() bool {
+			for _, record := range utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 200000) {
+				if strings.Contains(string(record), `"GUID":"`+strconv.FormatUint(guid, 10)+`"`) &&
+					strings.Contains(string(record), `"message":"direct RPC relay failed in goroutine"`) {
+					return true
+				}
+			}
+			return false
+		}, statefulDeliveryLinger+3*time.Second, 50*time.Millisecond, "premise: node-b's copy is cut off")
+		counts, _ := failureLinesOf(guid)
+		require.Empty(t, counts)
+	})
+	t.Run("an upstream silent until the caller's deadline", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		defer cancel()
+		guid := send(t, "deadline", ctx, relayEndRead, relayEndNode{"node-a", relayEndSilent})
+		require.Eventually(t, func() bool { counts, _ := failureLinesOf(guid); return len(counts) > 0 },
+			3*time.Second, 50*time.Millisecond, "the hang wrote no line at info or above")
+		time.Sleep(200 * time.Millisecond)
+		counts, _ := failureLinesOf(guid)
+		require.Equal(t, map[failureLine]int{{"direct RPC relay failed in goroutine", "error"}: 1}, counts)
+	})
+}
