@@ -60,10 +60,20 @@ var (
 func getRespCacheMetrics() *respCacheMetricsSet {
 	respCacheMetricsOnce.Do(func() {
 		m := newRespCacheMetricsSet()
-		prometheus.MustRegister(m.connectionErrors, m.opsFailed, m.connected, m.endpointConnected, m.endpointConnectionErrors, m.skipped, m.breakerOpen, m.poolTotalConns, m.poolIdleConns, m.poolStaleConns)
+		prometheus.MustRegister(m.collectors()...)
 		respCacheMetrics = m
 	})
 	return respCacheMetrics
+}
+
+func (m *respCacheMetricsSet) collectors() []prometheus.Collector {
+	return []prometheus.Collector{m.connectionErrors, m.opsFailed, m.connected, m.endpointConnected, m.endpointConnectionErrors, m.skipped, m.breakerOpen, m.poolTotalConns, m.poolIdleConns, m.poolStaleConns}
+}
+
+// RespCacheMetricCollectors returns a fresh, unregistered set of the RESP cache backend's
+// collectors, for the telemetry catalog.
+func RespCacheMetricCollectors() []prometheus.Collector {
+	return newRespCacheMetricsSet().collectors()
 }
 
 // newRespCacheMetricsSet builds the series without registering them. The

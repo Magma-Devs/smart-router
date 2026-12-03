@@ -97,6 +97,27 @@ name and the `disabled` sentinel live in
   collector instead of panicking on a duplicate — so re-registration (e.g. across test
   runs sharing the default registry) is safe.
 
+### Telemetry catalog
+
+[`telemetry-catalog.json`](telemetry-catalog.json) lists, as JSON, what this version exposes to its
+readers, read from the code by [`cmd/telemetrycatalog`](../cmd/telemetrycatalog/main.go):
+
+- `metrics`: every family the router and its cache register, with `type`, `help`, `labels`
+  (variable labels, in order), `const_labels`, `unit` (`seconds`, `milliseconds` or `bytes`, read off
+  the name; `""` when the name names none) and `component` (`router` or `cache`, the process that
+  serves it). The Go runtime's `go_*` and `process_*` families are not in it.
+- `events`: every declared log event (`utils.LogEvent`), with its `schema`, `level`, the document
+  that is its `contract`, and its `fields`: `type`, `always` (written on every line, or only when it
+  applies) and, for an array of objects, the objects' `items`.
+- `error_codes`: the error registry, the `error_name` of `smartrouter_errors_total` and the
+  `error_code` of `relay_end`.
+
+Each release attaches the file. A reader picks the one of the version a router reports in
+`smartrouter_build_info`. `go test ./cmd/telemetrycatalog/` fails when the committed file differs
+from what the code registers, or when a file builds a collector, or writes an event, that the
+generator does not read; `go run ./cmd/telemetrycatalog -out docs/telemetry-catalog.json`
+regenerates it.
+
 ---
 
 ## Smart Router metrics
