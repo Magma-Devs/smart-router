@@ -35,9 +35,17 @@ command line and config file that set credentials, checked by `TestConfigEffecti
 | `version` | string | The release the binary was built as (`version.Version`): `v1.7.6`, or `dev` for a build without one. |
 | `commit` | string | The commit the binary was built from (`version.Commit`), or `none`. |
 | `config_file` | string | The path of the config file the router read, `""` when its endpoints came from the command line. |
-| `flags` | object | Every `flagWritten` flag of the `rpcsmartrouter` command, by name, at its effective value: the command line over the config file over the default, as the router reads it. Typed by the flag's type: a bool as a boolean, an integer or a float as a number, a duration as Go writes it (`"30s"`, `"5m0s"`), a list as an array of strings, anything else as a string. Every `flagWritten` flag is present, whether or not it was set. |
+| `flags` | object | Every `flagWritten` flag, by name, at the value the router reads. Most flags the router reads through viper: the command line over the config file over the default. The flags in `configFlagsFromCommandLine` it reads from the command line alone (the variable the flag is bound to, or `cmd.Flags()`), so a config-file value for one of them is not used and not written. Typed by the flag's type: a bool as a boolean, an integer or a float as a number, a duration as Go writes it (`"30s"`, `"5m0s"`), a list as an array of strings, anything else as a string. Every `flagWritten` flag is present, whether or not it was set. |
 | `withheld` | object | Every `flagWithheld` flag, by name: `true` when it holds a value (from the command line, the config file or a default), `false` when it is empty. The value itself is never written. |
 | `providers` | array | One object per configured provider entry: the `direct-rpc` list (`tier` `primary`), then the `backup-direct-rpc` list (`tier` `backup`), each in config order. |
+
+### Where a value is not the one in use
+
+- `qos-availability-weight`, `qos-latency-weight`, `qos-stake-weight`, `qos-sync-weight`: when neither
+  the command line nor the config file sets one, the router uses the weight of the preset
+  `qos-selection-priority` names, and the event writes the flag's default.
+- A value the router refuses at startup and replaces with its default, with a warning
+  (`consistency-block-gap-factor` out of [2,8], for one), is written as given.
 
 ### Withheld flags
 

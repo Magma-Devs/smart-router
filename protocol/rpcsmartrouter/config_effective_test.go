@@ -39,7 +39,7 @@ const (
 )
 
 // TestConfigEffective_EveryFlagIsClassified fails when a flag is added to the command without a
-// line in configFlagVisibility, and when a line names a flag the command no longer has.
+// line in configFlagVisibility, and when a line names a flag the command does not define.
 func TestConfigEffective_EveryFlagIsClassified(t *testing.T) {
 	cmd := CreateRPCSmartRouterCobraCommand()
 	defined := map[string]bool{}
@@ -145,18 +145,21 @@ func TestConfigEffective_Golden(t *testing.T) {
 	}
 }
 
-// TestConfigEffective_FlagValueIsTheEffectiveOne: a flag reads as the router reads it, the command
-// line over the config file over the default, typed by the flag's own type.
-func TestConfigEffective_FlagValueIsTheEffectiveOne(t *testing.T) {
-	line := configEffectiveCase(t, []string{"--set-relay-retry-limit", "7"}, "set-relay-retry-limit: 5\nshared-state: true\nlog-level: error\n", nil, nil)
+// TestConfigEffective_FlagValueIsTheOneTheRouterReads: a flag the router reads through viper takes
+// the command line over the config file over the default; a flag it reads from the command line
+// alone ignores the config file. Each is typed by the flag's own type.
+func TestConfigEffective_FlagValueIsTheOneTheRouterReads(t *testing.T) {
+	line := configEffectiveCase(t, []string{"--bench-after", "7"},
+		"bench-after: 5\nshared-state: true\nset-relay-retry-limit: 5\nlog-level: error\n", nil, nil)
 	var event struct {
 		Flags    map[string]any  `json:"flags"`
 		Withheld map[string]bool `json:"withheld"`
 	}
 	require.NoError(t, json.Unmarshal([]byte(line), &event))
-	require.Equal(t, float64(7), event.Flags["set-relay-retry-limit"], "the command line wins")
-	require.Equal(t, true, event.Flags["shared-state"], "the config file wins over the default")
-	require.Equal(t, "error", event.Flags["log-level"])
+	require.Equal(t, float64(7), event.Flags["bench-after"], "viper: the command line wins over the config file")
+	require.Equal(t, true, event.Flags["shared-state"], "viper: the config file wins over the default")
+	require.Equal(t, float64(3), event.Flags["set-relay-retry-limit"], "command line only: the config file is not read")
+	require.Equal(t, "info", event.Flags["log-level"], "command line only: the config file is not read")
 	require.Equal(t, "30s", event.Flags["default-processing-timeout"], "the default")
 	require.Equal(t, false, event.Withheld["github-token"], "a withheld flag says whether it is set")
 	for name, visibility := range configFlagVisibility {
@@ -167,7 +170,11 @@ func TestConfigEffective_FlagValueIsTheEffectiveOne(t *testing.T) {
 		case flagWithheld:
 			require.Contains(t, event.Withheld, name)
 			require.NotContains(t, event.Flags, name)
+			require.False(t, configFlagsFromCommandLine[name], "%s: a withheld flag has no value to read", name)
 		}
+	}
+	for name := range configFlagsFromCommandLine {
+		require.Equal(t, flagWritten, configFlagVisibility[name], "%s is a written flag", name)
 	}
 }
 
