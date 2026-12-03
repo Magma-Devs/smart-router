@@ -299,6 +299,15 @@ const (
 	relayEndShortWait = 5 * time.Second
 )
 
+// relayEndCrossValidate asks for a cross-validated relay of maxParticipants providers, agreementThreshold
+// of which have to agree.
+func relayEndCrossValidate(maxParticipants, agreementThreshold int) []pairingtypes.Metadata {
+	return []pairingtypes.Metadata{
+		{Name: common.CROSS_VALIDATION_HEADER_MAX_PARTICIPANTS, Value: strconv.Itoa(maxParticipants)},
+		{Name: common.CROSS_VALIDATION_HEADER_AGREEMENT_THRESHOLD, Value: strconv.Itoa(agreementThreshold)},
+	}
+}
+
 // relayEndCaseGUID is stable per case name, so adding a case leaves the other golden files alone.
 func relayEndCaseGUID(name string) uint64 {
 	hash := fnv.New32a()
@@ -499,6 +508,61 @@ func TestRelayEnd_ExitPaths(t *testing.T) {
 			},
 			body:  `[{"jsonrpc":"2.0","method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001","latest"],"id":1},{"jsonrpc":"2.0","method":"eth_chainId","params":[],"id":2}]`,
 			check: func(t *testing.T, _ *common.RelayResult, err error) { require.NoError(t, err) },
+		},
+		{
+			// Two of three agree before the third answers: the round ends on the threshold.
+			name:   "cross_validation_agreed",
+			fanOut: true,
+			nodes: func(*testing.T) []relayEndNode {
+				return []relayEndNode{
+					// One after another, so which answer is served and which is still out is fixed.
+					{"node-a", relayEndReply(200, relayEndBalance, 0)},
+					{"node-b", relayEndReply(200, relayEndBalance, 200*time.Millisecond)},
+					{"node-c", relayEndReply(200, relayEndBalance, 2*time.Second)},
+				}
+			},
+			body:     relayEndRead,
+			metadata: relayEndCrossValidate(3, 2),
+			check:    func(t *testing.T, _ *common.RelayResult, err error) { require.NoError(t, err) },
+		},
+		{
+			name:   "cross_validation_no_agreement",
+			fanOut: true,
+			nodes: func(*testing.T) []relayEndNode {
+				return []relayEndNode{
+					{"node-a", relayEndReply(200, `{"jsonrpc":"2.0","id":1,"result":"0x10"}`, 0)},
+					{"node-b", relayEndReply(200, `{"jsonrpc":"2.0","id":1,"result":"0x11"}`, 0)},
+					{"node-c", relayEndReply(200, `{"jsonrpc":"2.0","id":1,"result":"0x12"}`, 0)},
+				}
+			},
+			body:     relayEndRead,
+			metadata: relayEndCrossValidate(3, 2),
+			check:    func(t *testing.T, _ *common.RelayResult, err error) { require.Error(t, err) },
+		},
+		{
+			name:   "cross_validation_insufficient_responses",
+			fanOut: true,
+			nodes: func(*testing.T) []relayEndNode {
+				return []relayEndNode{
+					{"node-a", relayEndReply(200, relayEndBalance, 0)},
+					// After node-a's answer, so the round counts it whichever way it ends.
+					{"node-b", relayEndReply(200, relayEndReverted, 200*time.Millisecond)},
+					{"node-c", relayEndReply(200, relayEndReverted, 200*time.Millisecond)},
+				}
+			},
+			body:     relayEndRead,
+			metadata: relayEndCrossValidate(3, 2),
+			check:    func(t *testing.T, _ *common.RelayResult, err error) { require.Error(t, err) },
+		},
+		{
+			// More participants than the router has providers: refused before anything is sent.
+			name: "cross_validation_insufficient_capacity",
+			nodes: func(*testing.T) []relayEndNode {
+				return []relayEndNode{{"node-a", relayEndReply(200, relayEndBalance, 0)}}
+			},
+			body:     relayEndRead,
+			metadata: relayEndCrossValidate(3, 2),
+			check:    func(t *testing.T, _ *common.RelayResult, err error) { require.Error(t, err) },
 		},
 	}
 
