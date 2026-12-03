@@ -227,6 +227,9 @@ type SmartRouterMetricsManagerOptions struct {
 	NetworkAddress     string
 	OptimizerQoSClient *ConsumerOptimizerQoSClient
 	Registry           *prometheus.Registry
+	// Registerer, when set, is where the collectors are registered instead of Registry: the
+	// telemetry catalog passes one that records each collector it is given.
+	Registerer prometheus.Registerer
 }
 
 // NewSmartRouterMetricsManager creates a new SmartRouterMetricsManager instance
@@ -239,6 +242,9 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 	registerer, gatherer := prometheus.DefaultRegisterer, prometheus.DefaultGatherer
 	if options.Registry != nil {
 		registerer, gatherer = options.Registry, options.Registry
+	}
+	if options.Registerer != nil {
+		registerer = options.Registerer
 	}
 
 	// Every collector below is registered as it is built, into the manager's own field; on

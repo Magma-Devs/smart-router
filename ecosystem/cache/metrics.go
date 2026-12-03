@@ -31,37 +31,8 @@ func NewCacheMetricsServer(listenAddress string) *CacheMetrics {
 		utils.FormatWarning("prometheus endpoint inactive, option is disabled", nil)
 		return nil
 	}
-	totalHits := prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name: "cache_total_hits",
-		Help: "The total number of hits the cache server managed to reply.",
-	}, []string{totalHitsKey})
-
-	totalMisses := prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name: "cache_total_misses",
-		Help: "The total number of misses the cache server could not reply.",
-	}, []string{totalMissesKey})
-
-	totalExpired := prometheus.NewCounterVec(prometheus.CounterOpts{
-		Name: "cache_total_expired",
-		Help: "The total number of expired/evicted keys from the cache.",
-	}, []string{totalExpiredKey})
-
-	currentCacheSize := prometheus.NewGauge(prometheus.GaugeOpts{
-		Name: "cache_current_size",
-		Help: "The current number of items in the cache.",
-	})
-
-	apiSpecificsLabelNames := []string{"requested_block", "chain_id", "result"}
-	apiSpecifics := prometheus.NewGaugeVec(prometheus.GaugeOpts{
-		Name: "cache_api_specifics",
-		Help: "api specific information",
-	}, apiSpecificsLabelNames)
-
-	prometheus.MustRegister(totalHits)
-	prometheus.MustRegister(totalMisses)
-	prometheus.MustRegister(totalExpired)
-	prometheus.MustRegister(currentCacheSize)
-	prometheus.MustRegister(apiSpecifics)
+	built := newCacheMetrics()
+	prometheus.MustRegister(built.collectors()...)
 	// Serve metrics on a dedicated mux rather than http.DefaultServeMux. A nil
 	// handler would serve the default mux, which any blank `net/http/pprof`
 	// import elsewhere in the binary silently populates with /debug/pprof/* —
@@ -74,16 +45,55 @@ func NewCacheMetricsServer(listenAddress string) *CacheMetrics {
 		http.ListenAndServe(listenAddress, mux) //nolint:errcheck
 	}()
 
-	totalExpired.WithLabelValues(totalExpiredKey).Add(0)
-	currentCacheSize.Set(0)
+	built.totalExpired.WithLabelValues(totalExpiredKey).Add(0)
+	(*built.currentCacheSize).Set(0)
+	return built
+}
 
+// newCacheMetrics builds the cache server's collectors, unregistered.
+func newCacheMetrics() *CacheMetrics {
+	currentCacheSize := prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "cache_current_size",
+		Help: "The current number of items in the cache.",
+	})
 	return &CacheMetrics{
-		totalHits:        totalHits,
-		totalMisses:      totalMisses,
-		totalExpired:     totalExpired,
+		totalHits: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "cache_total_hits",
+			Help: "The total number of hits the cache server managed to reply.",
+		}, []string{totalHitsKey}),
+		totalMisses: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "cache_total_misses",
+			Help: "The total number of misses the cache server could not reply.",
+		}, []string{totalMissesKey}),
+		totalExpired: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "cache_total_expired",
+			Help: "The total number of expired/evicted keys from the cache.",
+		}, []string{totalExpiredKey}),
 		currentCacheSize: &currentCacheSize,
-		apiSpecifics:     apiSpecifics,
+		apiSpecifics: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "cache_api_specifics",
+			Help: "api specific information",
+		}, []string{"requested_block", "chain_id", "result"}),
 	}
+}
+
+func (c *CacheMetrics) collectors() []prometheus.Collector {
+	return []prometheus.Collector{c.totalHits, c.totalMisses, c.totalExpired, *c.currentCacheSize, c.apiSpecifics}
+}
+
+// MetricCollectors returns a fresh, unregistered set of the cache server's collectors, for the
+// telemetry catalog.
+func MetricCollectors() []prometheus.Collector {
+	return newCacheMetrics().collectors()
+}
+
+// MetricUnits is the unit of each family MetricCollectors builds, for the telemetry catalog.
+var MetricUnits = map[string]metrics.FamilyUnit{
+	"cache_total_hits":    metrics.Unitless(metrics.UnitlessCount),
+	"cache_total_misses":  metrics.Unitless(metrics.UnitlessCount),
+	"cache_total_expired": metrics.Unitless(metrics.UnitlessCount),
+	"cache_current_size":  metrics.Unitless(metrics.UnitlessCount),
+	"cache_api_specifics": metrics.Unitless(metrics.UnitlessCount),
 }
 
 func (c *CacheMetrics) addHit() {
