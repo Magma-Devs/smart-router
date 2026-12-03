@@ -1,0 +1,78 @@
+# config_effective event
+
+The router writes one `config_effective` line when it starts: the configuration it runs with. It is a
+declared event: readers select it by `"event":"config_effective"` and parse it by `schema`, never by
+message text. This document is the contract for `schema` 1.
+
+- **Every level.** The line is written at INFO on every enabled sink (stderr, the rolling log file,
+  the debug buffer) whatever `--log-level` is, through `utils.LogEvent`, as
+  [relay_end](RELAY-END-EVENT.md) is. A router at `warn` writes it too.
+- **Once per process.** It is written after the config file is read, the provider lists are parsed
+  and checked, and the `smart-router Binary Version` line, before any listener binds. A router that
+  refuses its endpoints or its cross-validation configuration exits before it and writes none.
+- **Allowlisted, not redacted.** Nothing in the event passes through a redactor, because nothing
+  secret is put into it. Each flag is classified in `configFlagVisibility`
+  (`protocol/rpcsmartrouter/config_effective.go`): `flagWritten` flags are written with their value,
+  `flagWithheld` flags only with whether they hold one. A provider is written by its id, tier, chain,
+  interface and group, and each of its urls by its fingerprint, scheme and the url's own settings.
+  No url, host, path, query, userinfo, auth header, auth query or certificate is written.
+  `TestConfigEffective_EveryFlagIsClassified` fails when a flag is added to the command without a
+  classification.
+
+```json
+{"level":"info","event":"config_effective","schema":1,"version":"v1.7.6","commit":"17c04841e77ebd603a47281ab6a247a68317b404","config_file":"/config/router.yml","flags":{"log-level":"info","set-relay-retry-limit":3,"shared-state":false,"default-processing-timeout":"30s","...":"..."},"withheld":{"cache-be":false,"github-token":false,"resp-cache-addresses":true,"...":"..."},"providers":[{"id":"node-a","tier":"primary","chain":"ETH1","api_interface":"jsonrpc","group":"","urls":[{"fingerprint":"9ca92a0b","scheme":"https","addons":["archive"],"standalone_addons":false,"skip_verifications":[],"methods":[],"accept_encoding":"identity","timeout_ms":10000}]}],"time":1796295094616336000,"message":"config_effective"}
+```
+
+`protocol/rpcsmartrouter/testdata/config_effective/` holds the event for the defaults and for a
+command line and config file that set credentials, checked by `TestConfigEffective_Golden`.
+
+## Fields
+
+| Field | Type | Value |
+| --- | --- | --- |
+| `event` | string | `"config_effective"` |
+| `schema` | number | `1` |
+| `version` | string | The release the binary was built as (`version.Version`): `v1.7.6`, or `dev` for a build without one. |
+| `commit` | string | The commit the binary was built from (`version.Commit`), or `none`. |
+| `config_file` | string | The path of the config file the router read, `""` when its endpoints came from the command line. |
+| `flags` | object | Every `flagWritten` flag of the `rpcsmartrouter` command, by name, at its effective value: the command line over the config file over the default, as the router reads it. Typed by the flag's type: a bool as a boolean, an integer or a float as a number, a duration as Go writes it (`"30s"`, `"5m0s"`), a list as an array of strings, anything else as a string. Every `flagWritten` flag is present, whether or not it was set. |
+| `withheld` | object | Every `flagWithheld` flag, by name: `true` when it holds a value (from the command line, the config file or a default), `false` when it is empty. The value itself is never written. |
+| `providers` | array | One object per configured provider entry: the `direct-rpc` list (`tier` `primary`), then the `backup-direct-rpc` list (`tier` `backup`), each in config order. |
+
+### Withheld flags
+
+A flag is withheld when it is a credential or an address or url that can carry one:
+`github-token`, `gitlab-token`, `cache-be`, `secondary-cache-be`, `resp-cache-addresses`,
+`secondary-resp-cache-addresses`, `usage-otel-endpoint`, `pyroscope-address`, `pyroscope-tags`,
+`use-static-spec`.
+
+### providers[]
+
+| Field | Type | Value |
+| --- | --- | --- |
+| `id` | string | The provider's `name`: the `provider` and `endpoint_id` of its metrics, and the `upstream` of `relay_end`'s attempts. |
+| `tier` | string | `primary` or `backup`. |
+| `chain` | string | Its `chain-id`. |
+| `api_interface` | string | Its `api-interface`. |
+| `group` | string | Its `group-label`, `""` when it has none. |
+| `urls` | array | One object per `node-urls` entry, in config order. |
+
+### providers[].urls[]
+
+| Field | Type | Value |
+| --- | --- | --- |
+| `fingerprint` | string | The first 8 hex digits of the sha256 of the url as configured: the `url` label of the per-url metrics (`metrics.URLFingerprint`), which joins this entry to its series. |
+| `scheme` | string | The url's scheme, lower-cased, when it is one of `http`, `https`, `ws`, `wss`, `grpc`, `grpcs`, `tcp`; `""` otherwise, including a url without one. |
+| `addons` | array of strings | The url's `addons`, `[]` when it declares none. |
+| `standalone_addons` | boolean | The url's `standalone-addons`. |
+| `skip_verifications` | array of strings | The url's `skip-verifications`. |
+| `methods` | array of strings | The url's `methods`. |
+| `accept_encoding` | string | The Accept-Encoding the router sends this url: `identity` or `gzip`. |
+| `timeout_ms` | number | The url's `timeout` in milliseconds, `0` when it sets none. |
+
+## Changing the contract
+
+A field added to the event is a schema change: it goes into this document, the golden files and,
+when it comes from a flag or a provider setting, an allowlist entry. A new flag needs a line in
+`configFlagVisibility` before the tests pass; classify it `flagWithheld` when its value can be a
+credential, a url or an address with userinfo.

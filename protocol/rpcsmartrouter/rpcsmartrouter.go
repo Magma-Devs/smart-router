@@ -3727,6 +3727,7 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 
 			rpcSmartRouter := RPCSmartRouter{}
 			utils.FormatInfo("smart-router Binary Version: " + version.Version + " commit " + version.Commit)
+			writeConfigEffective(cmd.Flags(), viper.GetViper(), directRPCEndpoints, backupDirectRPCEndpoints)
 			rand.InitRandomSeed()
 
 			// Backend selection (viper, not cmd.Flags, so every knob can also

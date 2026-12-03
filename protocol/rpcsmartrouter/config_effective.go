@@ -1,0 +1,361 @@
+package rpcsmartrouter
+
+import (
+	"net/url"
+	"sort"
+	"strings"
+
+	"github.com/magma-Devs/smart-router/protocol/metrics"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
+	"github.com/magma-Devs/smart-router/utils"
+	"github.com/magma-Devs/smart-router/version"
+	zerolog "github.com/rs/zerolog"
+	"github.com/spf13/pflag"
+	"github.com/spf13/viper"
+)
+
+// The config_effective event: what this process runs with, written once at startup.
+// docs/CONFIG-EFFECTIVE-EVENT.md is its contract.
+const (
+	configEffectiveEvent  = "config_effective"
+	configEffectiveSchema = 1
+)
+
+// flagVisibility says whether config_effective writes a flag's value.
+type flagVisibility int
+
+const (
+	// flagWritten: the value is written under flags.
+	flagWritten flagVisibility = iota + 1
+	// flagWithheld: only whether the flag holds a value is written, under withheld. For a credential,
+	// or an address or url that can carry one.
+	flagWithheld
+)
+
+// configFlagVisibility classifies every flag of the rpcsmartrouter command. A flag missing here is
+// written nowhere, and TestConfigEffective_EveryFlagIsClassified fails until it is classified.
+var configFlagVisibility = map[string]flagVisibility{
+	"allow-insecure-provider-dialing":                flagWritten,
+	"ban-duration-for-websocket-rate-limit-exceeded": flagWritten,
+	"batch-node-error-on-any":                        flagWritten,
+	"bench-after":                                    flagWritten,
+	"bundled-spec-dir":                               flagWritten,
+	"cache-be":                                       flagWithheld,
+	"cache-be-key-prefix":                            flagWritten,
+	"cache-max-entry-bytes":                          flagWritten,
+	"cache-timeout":                                  flagWritten,
+	"cdn-cache-duration":                             flagWritten,
+	"chain-tracker-idle-after":                       flagWritten,
+	"chain-tracker-idle-poll-interval":               flagWritten,
+	"chain-tracker-poll-divisor":                     flagWritten,
+	"consistency-block-gap-factor":                   flagWritten,
+	"cors-credentials":                               flagWritten,
+	"cors-expose-headers":                            flagWritten,
+	"cors-headers":                                   flagWritten,
+	"cors-methods":                                   flagWritten,
+	"cors-origin":                                    flagWritten,
+	"debug-address":                                  flagWritten,
+	"debug-probes":                                   flagWritten,
+	"debug-relays":                                   flagWritten,
+	"default-processing-timeout":                     flagWritten,
+	"disable-batch-request-retry":                    flagWritten,
+	"enable-fork-detection":                          flagWritten,
+	"enable-selection-stats":                         flagWritten,
+	"epoch-duration":                                 flagWritten,
+	"github-token":                                   flagWithheld,
+	"gitlab-token":                                   flagWithheld,
+	"limit-parallel-websocket-connections-per-ip":    flagWritten,
+	"limit-websocket-connection-idle-time":           flagWritten,
+	"log-format":                                     flagWritten,
+	"log-level":                                      flagWritten,
+	"max-batch-request-size":                         flagWritten,
+	"max-caller-relay-timeout":                       flagWritten,
+	"max-sessions-per-provider":                      flagWritten,
+	"maximum-streams-per-connection":                 flagWritten,
+	"metrics-listen-address":                         flagWritten,
+	"min-relay-timeout":                              flagWritten,
+	"optimizer-qos-sampling-interval":                flagWritten,
+	"otel-trace-body":                                flagWritten,
+	"pprof-address":                                  flagWritten,
+	"probe-loop-interval":                            flagWritten,
+	"probe-update-weight":                            flagWritten,
+	"pyroscope-address":                              flagWithheld,
+	"pyroscope-app-name":                             flagWritten,
+	"pyroscope-block-profile-rate":                   flagWritten,
+	"pyroscope-mutex-profile-fraction":               flagWritten,
+	"pyroscope-tags":                                 flagWithheld,
+	"qos-availability-weight":                        flagWritten,
+	"qos-latency-weight":                             flagWritten,
+	"qos-min-selection-chance":                       flagWritten,
+	"qos-selection-mode":                             flagWritten,
+	"qos-selection-priority":                         flagWritten,
+	"qos-stake-weight":                               flagWritten,
+	"qos-sync-weight":                                flagWritten,
+	"rate-limit-websocket-requests-per-connection":   flagWritten,
+	"read-your-writes-window":                        flagWritten,
+	"relays-health-enable":                           flagWritten,
+	"relays-health-interval":                         flagWritten,
+	"relays-health-unhealthy-interval":               flagWritten,
+	"resp-cache-addresses":                           flagWithheld,
+	"resp-cache-key-prefix":                          flagWritten,
+	"resp-cache-topology":                            flagWritten,
+	"response-compression":                           flagWritten,
+	"rolling-log-backups":                            flagWritten,
+	"rolling-log-file-location":                      flagWritten,
+	"rolling-log-format":                             flagWritten,
+	"rolling-log-level":                              flagWritten,
+	"rolling-log-max-age":                            flagWritten,
+	"rolling-log-max-size":                           flagWritten,
+	"secondary-cache-be":                             flagWithheld,
+	"secondary-cache-mode":                           flagWritten,
+	"secondary-cache-timeout":                        flagWritten,
+	"secondary-resp-cache-addresses":                 flagWithheld,
+	"secondary-resp-cache-key-prefix":                flagWritten,
+	"secondary-resp-cache-topology":                  flagWritten,
+	"set-relay-retry-limit":                          flagWritten,
+	"shared-state":                                   flagWritten,
+	"shutdown-grace-period":                          flagWritten,
+	"skip-all-verifications":                         flagWritten,
+	"skip-websocket-verification":                    flagWritten,
+	"stateful-to-backup":                             flagWritten,
+	"strategy":                                       flagWritten,
+	"test-mode":                                      flagWritten,
+	"usage-otel-batch-size":                          flagWritten,
+	"usage-otel-enabled":                             flagWritten,
+	"usage-otel-endpoint":                            flagWithheld,
+	"usage-otel-export-timeout":                      flagWritten,
+	"usage-otel-flush-interval":                      flagWritten,
+	"usage-otel-insecure":                            flagWritten,
+	"usage-otel-queue-size":                          flagWritten,
+	"usage-otel-service-instance-id":                 flagWritten,
+	"usage-otel-service-name":                        flagWritten,
+	"use-static-spec":                                flagWithheld,
+	"verification-retry-delay":                       flagWritten,
+	"verification-retry-max-delay":                   flagWritten,
+	"websocket-keep-alive-interval":                  flagWritten,
+	"websocket-trusted-proxies":                      flagWritten,
+	"websocket-upstream-connections-per-url":         flagWritten,
+	"websocket-write-timeout":                        flagWritten,
+}
+
+// configEffective is the event's body. Every field is built from allowlisted values: no url, path,
+// query, header or key of an upstream or a backend reaches it.
+type configEffective struct {
+	version    string
+	commit     string
+	configFile string
+	flags      []configFlag
+	withheld   []configFlag
+	providers  []configProvider
+}
+
+type configFlag struct {
+	name  string
+	kind  string // the pflag type name
+	value any    // flags: the effective value; withheld: whether the flag holds a value
+}
+
+type configProvider struct {
+	id           string
+	tier         string
+	chain        string
+	apiInterface string
+	group        string
+	urls         []configURL
+}
+
+type configURL struct {
+	fingerprint       string
+	scheme            string
+	addons            []string
+	standaloneAddons  bool
+	skipVerifications []string
+	methods           []string
+	acceptEncoding    string
+	timeoutMs         int64
+}
+
+// The tiers a provider is configured in.
+const (
+	configTierPrimary = "primary"
+	configTierBackup  = "backup"
+)
+
+// newConfigEffective reads every flag of flags at its effective value in v (command line, then the
+// config file, then the default) and describes each provider of primary and backup.
+func newConfigEffective(flags *pflag.FlagSet, v *viper.Viper, primary, backup []*routersession.RPCStaticProviderEndpoint) *configEffective {
+	event := &configEffective{
+		version:    version.Version,
+		commit:     version.Commit,
+		configFile: v.ConfigFileUsed(),
+	}
+	flags.VisitAll(func(flag *pflag.Flag) {
+		switch configFlagVisibility[flag.Name] {
+		case flagWritten:
+			event.flags = append(event.flags, configFlag{name: flag.Name, kind: flag.Value.Type(), value: effectiveFlagValue(v, flag)})
+		case flagWithheld:
+			event.withheld = append(event.withheld, configFlag{name: flag.Name, value: flagHoldsValue(v, flag)})
+		}
+	})
+	sort.Slice(event.flags, func(i, j int) bool { return event.flags[i].name < event.flags[j].name })
+	sort.Slice(event.withheld, func(i, j int) bool { return event.withheld[i].name < event.withheld[j].name })
+	event.providers = append(configProviders(primary, configTierPrimary), configProviders(backup, configTierBackup)...)
+	return event
+}
+
+// effectiveFlagValue is the flag's value as the router reads it, typed by the flag's own type.
+func effectiveFlagValue(v *viper.Viper, flag *pflag.Flag) any {
+	switch flag.Value.Type() {
+	case "bool":
+		return v.GetBool(flag.Name)
+	case "int", "int8", "int16", "int32", "int64":
+		return v.GetInt64(flag.Name)
+	case "uint", "uint8", "uint16", "uint32", "uint64":
+		return v.GetUint64(flag.Name)
+	case "float32", "float64":
+		return v.GetFloat64(flag.Name)
+	case "duration":
+		return v.GetDuration(flag.Name).String()
+	case "stringSlice", "stringArray":
+		return v.GetStringSlice(flag.Name)
+	default:
+		return v.GetString(flag.Name)
+	}
+}
+
+// flagHoldsValue reports whether a withheld flag is set to anything at all.
+func flagHoldsValue(v *viper.Viper, flag *pflag.Flag) bool {
+	switch flag.Value.Type() {
+	case "stringSlice", "stringArray":
+		return len(v.GetStringSlice(flag.Name)) > 0
+	default:
+		return strings.TrimSpace(v.GetString(flag.Name)) != ""
+	}
+}
+
+func configProviders(endpoints []*routersession.RPCStaticProviderEndpoint, tier string) []configProvider {
+	providers := make([]configProvider, 0, len(endpoints))
+	for _, endpoint := range endpoints {
+		if endpoint == nil {
+			continue
+		}
+		provider := configProvider{
+			id:           endpoint.Name,
+			tier:         tier,
+			chain:        endpoint.ChainID,
+			apiInterface: endpoint.ApiInterface,
+			group:        endpoint.GroupLabel,
+		}
+		for _, nodeURL := range endpoint.NodeUrls {
+			provider.urls = append(provider.urls, configURL{
+				fingerprint:       metrics.URLFingerprint(nodeURL.Url),
+				scheme:            urlScheme(nodeURL.Url),
+				addons:            nodeURL.Addons,
+				standaloneAddons:  nodeURL.StandaloneAddons,
+				skipVerifications: nodeURL.SkipVerifications,
+				methods:           nodeURL.Methods,
+				acceptEncoding:    nodeURL.UpstreamAcceptEncoding(),
+				timeoutMs:         nodeURL.Timeout.Milliseconds(),
+			})
+		}
+		providers = append(providers, provider)
+	}
+	return providers
+}
+
+// urlScheme is the scheme of a node url, lower-cased, and only when it is one the router dials: the
+// one part of a url written. Anything else, a url that does not parse included, is "".
+func urlScheme(rawURL string) string {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return ""
+	}
+	switch scheme := strings.ToLower(parsed.Scheme); scheme {
+	case "http", "https", "ws", "wss", "grpc", "grpcs", "tcp":
+		return scheme
+	default:
+		return ""
+	}
+}
+
+func (e *configEffective) MarshalZerologObject(event *zerolog.Event) {
+	event.Str("event", configEffectiveEvent).
+		Int("schema", configEffectiveSchema).
+		Str("version", e.version).
+		Str("commit", e.commit).
+		Str("config_file", e.configFile)
+	flags := zerolog.Dict()
+	for _, flag := range e.flags {
+		switch value := flag.value.(type) {
+		case bool:
+			flags.Bool(flag.name, value)
+		case int64:
+			flags.Int64(flag.name, value)
+		case uint64:
+			flags.Uint64(flag.name, value)
+		case float64:
+			flags.Float64(flag.name, value)
+		case []string:
+			flags.Strs(flag.name, nonNil(value))
+		case string:
+			flags.Str(flag.name, value)
+		}
+	}
+	event.Dict("flags", flags)
+	withheld := zerolog.Dict()
+	for _, flag := range e.withheld {
+		holds, _ := flag.value.(bool)
+		withheld.Bool(flag.name, holds)
+	}
+	event.Dict("withheld", withheld)
+	event.Array("providers", configProviderList(e.providers))
+}
+
+type configProviderList []configProvider
+
+func (providers configProviderList) MarshalZerologArray(array *zerolog.Array) {
+	for i := range providers {
+		array.Object(&providers[i])
+	}
+}
+
+func (p *configProvider) MarshalZerologObject(event *zerolog.Event) {
+	event.Str("id", p.id).
+		Str("tier", p.tier).
+		Str("chain", p.chain).
+		Str("api_interface", p.apiInterface).
+		Str("group", p.group).
+		Array("urls", configURLList(p.urls))
+}
+
+type configURLList []configURL
+
+func (urls configURLList) MarshalZerologArray(array *zerolog.Array) {
+	for i := range urls {
+		array.Object(&urls[i])
+	}
+}
+
+func (u *configURL) MarshalZerologObject(event *zerolog.Event) {
+	event.Str("fingerprint", u.fingerprint).
+		Str("scheme", u.scheme).
+		Strs("addons", nonNil(u.addons)).
+		Bool("standalone_addons", u.standaloneAddons).
+		Strs("skip_verifications", nonNil(u.skipVerifications)).
+		Strs("methods", nonNil(u.methods)).
+		Str("accept_encoding", u.acceptEncoding).
+		Int64("timeout_ms", u.timeoutMs)
+}
+
+// nonNil writes an absent list as [], so every field keeps one JSON type.
+func nonNil(values []string) []string {
+	if values == nil {
+		return []string{}
+	}
+	return values
+}
+
+// writeConfigEffective writes the event, at INFO on every enabled sink whatever --log-level says.
+func writeConfigEffective(flags *pflag.FlagSet, v *viper.Viper, primary, backup []*routersession.RPCStaticProviderEndpoint) {
+	utils.LogEvent(configEffectiveEvent, newConfigEffective(flags, v, primary, backup))
+}
