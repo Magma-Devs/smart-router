@@ -205,3 +205,28 @@ func TestAnInheritedWriteVerdictReachingADescendantsOwnWriteIsRefused(t *testing
 	narrow := catalog(t, writeSpec("WPARENT", "", api("sendTransaction"), rowsSection(scoped)), writeSpec("WKID", `"WPARENT"`, api("sendBundle"), ""))
 	require.Empty(t, Chain(narrow, "WKID").Findings, "a row naming its own writes doesn't reach the child's")
 }
+
+// The replay reads a reply as the router does on the chain: a Cosmos SDK chain that serves EVM
+// JSON-RPC (EVMOS, SEI, TSC) gets the EVM node software's words there (common.ChainScope), so the EVM
+// already-known evidence replays through its jsonrpc rows as it does on ETH1. A row refusing an
+// "already known" write fails there too; the same row on a Cosmos SDK chain without EVM JSON-RPC
+// meets no EVM evidence.
+func TestTheWriteSafetyReplayReadsEVMWordsOnAChainThatServesEVMJSONRPC(t *testing.T) {
+	refusesKnown := rowsSection(`{"id": "evm.known_bad", "interface": "jsonrpc", "contains": "already known", "error": "CHAIN_COSMOS_KNOWN_REFUSED", "class": "C2", "write": "refused_it", "source": "` + pinnedSource + `"}`)
+	cosmosChain := func(apis string) string {
+		return `{"index": "EVMCOSMOS", "enabled": true, "imports": ["IBC"],
+			"api_collections": [{"enabled": true, "collection_data": {"api_interface": "jsonrpc", "type": "POST"}, "apis": [` + apis + `]}],
+			"errors": ` + refusesKnown + `}`
+	}
+	sendRaw := `{"name": "eth_sendRawTransaction", "enabled": true, "category": {"stateful": 1}}`
+
+	evm := catalog(t, chainSpec("IBC", "", ""), cosmosChain(sendRaw))
+	result := Chain(evm, "EVMCOSMOS")
+	require.Equal(t, ReasonRuleViolation, result.Reason, "%v", result.Findings)
+	replayed := findingsWithRule(result.Findings, "4.4/write_safety")
+	require.NotEmpty(t, replayed)
+	require.Contains(t, replayed[0].Detail, "geth already known")
+
+	plain := catalog(t, chainSpec("IBC", "", ""), cosmosChain(`{"name": "abci_query", "enabled": true, "category": {"stateful": 0}}`))
+	require.Empty(t, Chain(plain, "EVMCOSMOS").Findings, "no EVM JSON-RPC: no EVM evidence")
+}

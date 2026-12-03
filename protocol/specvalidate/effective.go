@@ -74,9 +74,10 @@ func replayWriteSafety(specs map[string]spectypes.Spec, index string, section *s
 			}
 		}
 	}
+	servesEVM := servesEVMJSONRPC(specs, index, family)
 	var violations []replayViolation
 	for _, evidence := range common.WriteSafetyEvidence() {
-		if !served[evidence.Record.Interface] || (evidence.Family != common.ChainFamilyUnknown && evidence.Family != family) {
+		if !served[evidence.Record.Interface] || !evidenceApplies(evidence, family, servesEVM) {
 			continue
 		}
 		for _, method := range methods {
@@ -88,6 +89,30 @@ func replayWriteSafety(specs map[string]spectypes.Spec, index string, section *s
 		}
 	}
 	return violations
+}
+
+// evidenceApplies reports whether evidence is a reply a chain of family can get: evidence for every
+// chain, its family's, and on JSON-RPC the EVM node software's on a chain that serves EVM JSON-RPC
+// whatever its family. The router reads those words there (common.ChainScope.ServesEVMJSONRPC): Sei's
+// node, on a Cosmos SDK chain, answers a duplicate with geth's "already known".
+func evidenceApplies(evidence common.WriteEvidence, family common.ChainFamily, servesEVM bool) bool {
+	switch {
+	case evidence.Family == common.ChainFamilyUnknown || evidence.Family == family:
+		return true
+	case evidence.Family == common.ChainFamilyEVM:
+		return servesEVM && evidence.Record.Interface == spectypes.APIInterfaceJsonRPC
+	}
+	return false
+}
+
+// servesEVMJSONRPC reports whether the router reads spec index's JSON-RPC replies in the EVM node
+// software's words, as common.ChainScopeOf does at boot: a chain of the EVM or Quai family, or one
+// that enables eth_sendRawTransaction on JSON-RPC (common.RegisterEVMJSONRPCChain).
+func servesEVMJSONRPC(specs map[string]spectypes.Spec, index string, family common.ChainFamily) bool {
+	if family == common.ChainFamilyEVM || family == common.ChainFamilyQuai {
+		return true
+	}
+	return statefulAPIs(specs, index)[spectypes.APIInterfaceJsonRPC]["eth_sendRawTransaction"]
 }
 
 // hasReplayViolation reports whether spec index's own replay gives the same evidence the same verdict
