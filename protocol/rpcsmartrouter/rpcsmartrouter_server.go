@@ -3461,10 +3461,9 @@ func shouldFailSessionForResult(err error, relayResult *common.RelayResult) bool
 	// clause that 13/14/15 are "gRPC 5xx" and 8 is "gRPC 429" would re-score them ahead of the
 	// carve-outs and undo the rate-limit exemption that direct_rpc_relay.go just classified.
 	//
-	// A chain's own error claimed under a REST 5xx no status row names (IsChainClaimedServerError)
-	// is scored by its row's verdict, through the node-error carve-outs below, as the same
-	// answer inside a 2xx would be. A verdict that puts the endpoint at fault is retryable and still
-	// scored there.
+	// A JSON REST 500 whose verdict excuses the endpoint, or a chain's own error under a 5xx no
+	// status row names (IsChainClaimedServerError), is scored by its verdict, through the node-error
+	// carve-outs below, as the same answer inside a 2xx would be.
 	if (relayResult.StatusCode >= 500 && !relayResult.IsChainClaimedServerError) || relayResult.StatusCode == 429 {
 		return true
 	}
@@ -5968,6 +5967,7 @@ func unverifiedURL(endpoint *routersession.Endpoint) bool {
 // - Cache is not active
 // - Quorum is enabled (quorum requires fresh endpoint validation)
 // - Request is stateful, node-bound or selects a GraphQL never-cache field (cacheExclusionReason)
+// - Request carries router-force-cache-refresh, which neither reads nor writes the cache
 // - Request is pinned to a node by router-select-provider or router-stickiness (nodePinDirective)
 // - Response is a node error
 // - Response body is larger than cacheMaxEntryBytes (--cache-max-entry-bytes)
@@ -6010,6 +6010,16 @@ func (rpcss *RPCSmartRouterServer) tryCacheWriteResolved(
 		utils.FormatDebug("cache write skipped: "+reason+" request",
 			utils.LogAttr("api", protocolMessage.GetApi().Name),
 			utils.LogAttr("why", cacheExclusionWhy(protocolMessage)),
+			utils.LogAttr("GUID", ctx),
+		)
+		return
+	}
+
+	// router-force-cache-refresh keeps the request out of the cache both ways. The lookup in
+	// sendRelayToEndpoint is skipped, and the answer is not written here, so a refresh changes
+	// nothing another caller is served (MAG-1765, Omer's Path B).
+	if protocolMessage.GetForceCacheRefresh() {
+		utils.FormatDebug("cache write skipped: force-cache-refresh request",
 			utils.LogAttr("GUID", ctx),
 		)
 		return
@@ -6580,7 +6590,8 @@ func (rpcss *RPCSmartRouterServer) sendRelayToEndpoint(
 				utils.LogAttr("why", cacheExclusionWhy(protocolMessage)),
 			)
 		} else if protocolMessage.GetForceCacheRefresh() {
-			// User requested cache bypass via header
+			// The caller asked to bypass the cache. The answer is not written either
+			// (tryCacheWriteResolved, MAG-1765).
 			utils.FormatDebug("Cache bypassed due to force-cache-refresh header",
 				utils.LogAttr("GUID", ctx),
 				utils.LogAttr("cacheActive", true),
@@ -7239,9 +7250,10 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 	// too, under every 5xx: its verdict was read from the body, where the rows decide before the
 	// status, so a 502 carrying the caller's BAD_USER_INPUT is served as is and not blamed, as the
 	// same body under a 500 or a 503 already was. A fault verdict still marks the endpoint
-	// unhealthy, through the IsNodeAtFault arm below. A 429 still takes this branch. So is a REST
-	// reply under a 5xx no status row names whose body its chain's own row reads as the node's
-	// error, such as Aptos's 507 mempool_is_full (common.ChainClaimsServerErrorReply).
+	// unhealthy, through the IsNodeAtFault arm below. A 429 still takes this branch. So is a JSON
+	// REST reply under a 500 whose verdict excuses the endpoint, such as a Cosmos pruned height, or
+	// under a 5xx no status row names that its chain's own row reads, such as Aptos's 507
+	// mempool_is_full (common.ChainClaimsServerErrorReply).
 	//
 	// A write copy the chain's write rows read as run is excluded too, whatever its status (MAG-4909
 	// W1, W2): it is the write's answer, and failing it here would turn a transaction that ran into an

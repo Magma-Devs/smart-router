@@ -131,6 +131,12 @@ const (
 	MAXIMUM_ALLOWED_TIMEOUT_EXTEND_MULTIPLIER_BY_THE_CONSUMER = 4
 )
 
+// FORCE_CACHE_REFRESH_SKIPS names what a request carrying FORCE_CACHE_REFRESH_HEADER_NAME skips: the
+// cache lookup and the cache write, so a refresh changes nothing another caller is served
+// (MAG-1765). Nothing in the router reads it. A test suite reads its declaration in a router's
+// source to tell a build with this contract from an older one, whose refresh still wrote.
+const FORCE_CACHE_REFRESH_SKIPS = "lookup and write"
+
 // Legacy cached node-error marker. Cache writers from the upstream lineage embed this exact JSON
 // fragment as the Error_GUID value when storing a node-error payload; on a cache hit
 // the router substitutes the current request's GUID for the placeholder before
@@ -755,14 +761,14 @@ type RelayResult struct {
 	// endpoint-health counter reads; see RouterError.EndpointAtFault for why it is not Retryable.
 	IsNodeAtFault bool
 	// IsOwnVerdict — the sender filed this reply by rows that read its body: its interface's own
-	// rows (a GraphQL read, MAG-5121), a chain's write rows (a Sui write, MAG-4909), or a chain's
-	// row that claims a REST 5xx no status row names (ChainClaimsServerErrorReply). The flags above
-	// are that verdict, so a status-only step must not decide the reply again by its status
-	// (sendRelayToDirectEndpoints).
+	// rows (a GraphQL read, MAG-5121), a chain's write rows (a Sui write, MAG-4909), or the claim of
+	// a JSON REST 500 or a 5xx no status row names (ChainClaimsServerErrorReply). The
+	// flags above are that verdict, so a status-only step must not decide the reply again by its
+	// status (sendRelayToDirectEndpoints).
 	IsOwnVerdict bool
-	// IsChainClaimedServerError — a chain's own row claimed this REST reply under a 5xx no status row
-	// names (ChainClaimsServerErrorReply). The session is then scored by the row's verdict,
-	// as the same answer inside a 2xx would be, not by the status (shouldFailSessionForResult).
+	// IsChainClaimedServerError — this JSON REST reply under a 500 or a 5xx no status row names was
+	// claimed as the node's answer (ChainClaimsServerErrorReply). The session is then scored by its
+	// verdict, as the same answer inside a 2xx would be, not by the status (shouldFailSessionForResult).
 	IsChainClaimedServerError bool
 	// IsSlotAlreadyUsed — the reply says the write's nonce or sequence is already used, read by the
 	// slot-already-used signatures (IsSlotAlreadyUsed in slot_already_used.go; PRD §5.2, MAG-5593)

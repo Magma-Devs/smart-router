@@ -883,7 +883,8 @@ Two rules hold the "at fault" column together:
   are gated on bodies probed live on 2026-09-27, so an empty, HTML or unexplained 500 stays
   `NODE_INTERNAL_ERROR` and at fault. Four families answer a caller's mistake with a 500 (finding
   3 of the research doc), and excusing *every* 500 to cover them would have thrown away the signal
-  for a genuinely broken node.
+  for a genuinely broken node. The same reading decides the session's score: a JSON `500` whose
+  verdict does not blame the endpoint is scored by that verdict, not by its status (§9.2, MAG-4061).
 
 These rows live in the REST-only table on purpose: on JSON-RPC and gRPC a bare 400 or 403 is a
 gateway or WAF in front of the node, where "unknown ⇒ retry elsewhere" stays the right call.
@@ -916,6 +917,26 @@ over its per-account capacity, is answered `507` with `error_code` `mempool_is_f
 row reads the code and not the free text. The transaction was not submitted: `CHAIN_MEMPOOL_FULL`,
 not at fault, and on a broadcast a sibling's acceptance still wins. A body no such row reads keeps
 `NODE_UNLISTED_SERVER_ERROR`.
+
+A JSON `500` is claimed too, whenever its verdict does not put the endpoint at fault (MAG-4061),
+whichever row gives it: a REST chain row (§9.1: a Cosmos pruned height or malformed address, a Sidecar
+unknown block hash, a MultiversX missing transaction), a family row (a Cosmos `account sequence
+mismatch` on `/cosmos/tx/v1beta1/simulate`, `insufficient fees`) or a generic one. Those verdicts
+already took no strike, but the session release read the `500` before them and scored the endpoint
+as failed, so it lost availability on every such answer: a client asking for a pruned height, or a
+wallet simulating with a stale sequence, lowered the score of every endpoint it reached. A claimed
+`500` is now scored by its verdict. This is the rule JSON-RPC already keeps for a 5xx with a body
+(`answerInsideStatusError`, MAG-5674). A `500` whose verdict blames the endpoint (empty, or a body
+no row knows: `NODE_INTERNAL_ERROR`) is not claimed and is still scored.
+
+Only a JSON body is claimed, under any status. The rows read free text, so without that check a
+proxy's HTML or plain-text page that quotes a row's words (`transaction not found` in a stack trace)
+would be served as the node's answer and excused. The `500` claim is for the `500` only, the status
+the `CodeAndMessage(500, …)` rows were written from: under a `502`, `503` or `504` such a body keeps
+its status's reading. The two rows that read a node's sentence at the start of the message, whatever
+the status (`restNodeSentence`: the Sidecar's "Specified block number is larger than the current
+largest block", Cosmos's "requested block height is bigger then the chain length"), give their
+verdict under any status, and so are claimed under a JSON `500` as well.
 
 An attempt that fails on that path is recorded (the coded log line, the error metric, relay_end's
 `error_code`, the unclear-write check) by `relaycore`'s `setErrorResponse`, which reads the error's
