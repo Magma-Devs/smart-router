@@ -2537,8 +2537,8 @@ func (csm *ConsumerSessionManager) getProvidersForStatefulCalls(ctx context.Cont
 	}
 
 	// Only logged when the backup tier actually joins a broadcast, so a router with the flag off —
-	// or with no eligible backup — pays nothing and says nothing. The request's relay_end lists the
-	// backup upstreams it reached among its attempts.
+	// or with no eligible backup — pays nothing and says nothing. The request's relay_end names each
+	// upstream it reached among its attempts, a backup among them, but does not say which is a backup.
 	utils.FormatDebug("stateful relay broadcasting to the backup tier as well",
 		utils.LogAttr("primaries", providers),
 		utils.LogAttr("backups", backups),
