@@ -235,6 +235,9 @@ func TestUnreadInfoLines_AreDebug_MAG5998(t *testing.T) {
 // one line is an ERROR, as main's "direct RPC relay error" was.
 func TestRelayFailure_TheRoutersOwnCancellationsWriteNoErrorLine_MAG5998(t *testing.T) {
 	rand.InitRandomSeed()
+	// The linger case's premise is a debug line, which reaches the debug buffer only at the debug
+	// level, and a test that ran a command before this one leaves the level at that command's.
+	utils.SetGlobalLoggingLevel("debug")
 	read := captureRelayEnds(t)
 	const balance = `{"jsonrpc":"2.0","id":1,"result":"0x1"}`
 	send := func(t *testing.T, name string, ctx context.Context, body string, nodes ...relayEndNode) uint64 {
