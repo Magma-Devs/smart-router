@@ -229,6 +229,9 @@ type EndpointMonitor struct {
 	// the way observations are: a late request from a replaced tracker still reached the
 	// node, so dropping it would under-report real load.
 	onTrackerRequest func(endpointURL, kind string)
+	// onBlockFetch reports the outcome of each block-by-number fetch a tracker makes. Not
+	// generation-gated either: a replaced tracker's fetch still asked the node.
+	onBlockFetch func(endpointURL string, success bool)
 
 	// Context for managing goroutines (parent context for all trackers)
 	ctx    context.Context
@@ -307,6 +310,11 @@ type EndpointChainTrackerConfig struct {
 	// with the endpoint URL and the request kind (metrics.TrackerRequestKind*). It backs the
 	// only metric that measures tracker REQUEST VOLUME — see RecordTrackerRequest.
 	OnTrackerRequest func(endpointURL, kind string)
+
+	// OnBlockFetch, if set, is invoked once per block-by-number fetch a tracker makes (fork
+	// detection's block hashes), with whether it got the block's hash. Backs
+	// rpc_endpoint_fetch_block_{success,fails}.
+	OnBlockFetch func(endpointURL string, success bool)
 }
 
 // NewEndpointMonitor creates a new manager for per-endpoint ChainTrackers.
@@ -381,6 +389,7 @@ func NewEndpointMonitor(ctx context.Context, config EndpointChainTrackerConfig) 
 		onGateSkip:         config.OnGateSkip,
 		onGateError:        config.OnGateError,
 		onTrackerRequest:   config.OnTrackerRequest,
+		onBlockFetch:       config.OnBlockFetch,
 		peerObservations:   config.PeerObservations,
 		podID:              LocalPodID(),
 		idleAfter:          idleAfter,
@@ -549,6 +558,11 @@ func (m *EndpointMonitor) GetOrCreateTracker(
 	if m.onTrackerRequest != nil {
 		fetcher.onTrackerRequest = func(kind string) {
 			m.onTrackerRequest(endpointURL, kind)
+		}
+	}
+	if m.onBlockFetch != nil {
+		fetcher.onBlockFetch = func(success bool) {
+			m.onBlockFetch(endpointURL, success)
 		}
 	}
 

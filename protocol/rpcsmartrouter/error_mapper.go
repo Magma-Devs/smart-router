@@ -248,10 +248,9 @@ func endpointCancellationIsExempt(isClientCancel bool, budgetExpired func() bool
 
 // isProtocolFailure decides whether a direct relay attempt whose sender returned err is a protocol
 // error: the attempt went out on the wire and came back with no answer from the upstream. It feeds
-// the router's own count on GET /debug/relay-errors (MAG-4718) and, with MAG-3536,
-// smartrouter_protocol_errors_total. The cuts are structural rather than read from the error
-// classification, because the registry books a dropped connection, a truncated body, a TLS failure
-// and a DNS failure as UNKNOWN_ERROR, in the same category as a node's own message.
+// the router's own count on GET /debug/relay-errors (MAG-4718). The cuts are structural rather than
+// read from the error classification: a verdict names what failed, not whether the attempt reached
+// the wire or the router refused it before dialling.
 //
 //   - Not gRPC. The gRPC sender wraps every error that carries no status, including the ones its
 //     connection returns before invoking anything, such as a request body it could not parse, so
