@@ -3,6 +3,7 @@ package rpcsmartrouter
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -19,7 +20,9 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
+	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/relaycore"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils"
@@ -82,8 +85,9 @@ func grpcNodeAnswering(t *testing.T, code codes.Code, message string) string {
 }
 
 // A failed attempt is counted once in smartrouter_errors_total, by its sender, under the verdict
-// relay_end gives the attempt, whatever the failure: a dropped, refused or silent upstream, an
-// upstream's error status on either branch of the sender (JSON-RPC, Tendermint RPC, REST, GraphQL),
+// relay_end gives the attempt (relaycore.ClassifyAttemptError), whatever the failure: a dropped,
+// refused or silent upstream, an upstream's error status on either branch of the sender (JSON-RPC,
+// Tendermint RPC, REST, GraphQL), with or without a JSON-RPC error in its body,
 // a node's error reply, a gRPC status, a write's copies. A client request whose attempts all failed with an error is counted once more,
 // apart from them, under source="request"; the router's own relays are not. A not-found inside an
 // upstream's 5xx is the node's answer, counted once as a node error.
@@ -165,6 +169,11 @@ func TestErrorsTotal_EachFailedAttemptIsCountedOnce_MAG6003(t *testing.T) {
 		{"JSON-RPC, 502", httpRouter("ETH1", "jsonrpc", relayEndReply(http.StatusBadGateway, "", 0), 1), post(relayEndRead), common.ErrorSourceClient, "NODE_BAD_GATEWAY", 1, true},
 		{"JSON-RPC, 429", httpRouter("ETH1", "jsonrpc", relayEndReply(http.StatusTooManyRequests, "", 0), 2), post(relayEndRead), common.ErrorSourceClient, "NODE_RATE_LIMITED", 2, true},
 		{"JSON-RPC, node error reply", httpRouter("ETH1", "jsonrpc", relayEndReply(http.StatusOK, relayEndNodeDown, 0), 2), post(relayEndRead), common.ErrorSourceClient, "NODE_INTERNAL_ERROR", 2, false},
+		{"JSON-RPC, 503 carrying -32603", httpRouter("ETH1", "jsonrpc", relayEndReply(http.StatusServiceUnavailable, rpcErrorBody(-32603, "internal error"), 0), 2), post(relayEndRead), common.ErrorSourceClient, "NODE_SERVICE_UNAVAILABLE", 2, true},
+		{"JSON-RPC, 500 carrying header not found", httpRouter("ETH1", "jsonrpc", relayEndReply(http.StatusInternalServerError, rpcErrorBody(-32000, "header not found"), 0), 2), post(relayEndRead), common.ErrorSourceClient, "NODE_INTERNAL_ERROR", 2, true},
+		{"JSON-RPC, 503 carrying -32005", httpRouter("ETH1", "jsonrpc", relayEndReply(http.StatusServiceUnavailable, rpcErrorBody(-32005, "limit exceeded"), 0), 2), post(relayEndRead), common.ErrorSourceClient, "NODE_SERVICE_UNAVAILABLE", 2, true},
+		{"JSON-RPC, 500 carrying -32700", httpRouter("ETH1", "jsonrpc", relayEndReply(http.StatusInternalServerError, rpcErrorBody(-32700, "parse error"), 0), 2), post(relayEndRead), common.ErrorSourceClient, "NODE_INTERNAL_ERROR", 2, true},
+		{"GraphQL write, 507", httpRouter("SUI", "graphql", relayEndReply(507, "", 0), 2), post(suiExecuteTransaction), common.ErrorSourceClient, "UNKNOWN_ERROR", 2, true},
 		{"JSON-RPC write, dropped connection", httpRouter("ETH1", "jsonrpc", dropConnection, 2), post(relayEndWrite), common.ErrorSourceClient, "PROTOCOL_CONNECTION_CLOSED", 2, true},
 		{"JSON-RPC, dropped connection, the router's own relay", httpRouter("ETH1", "jsonrpc", dropConnection, 1), func(ctx context.Context, server *RPCSmartRouterServer) {
 			post(relayEndRead)(common.WithErrorSource(ctx, common.ErrorSourceBoot), server)
@@ -219,6 +228,14 @@ func TestErrorsTotal_EachFailedAttemptIsCountedOnce_MAG6003(t *testing.T) {
 		})
 	}
 }
+
+// rpcErrorBody is a JSON-RPC error reply, as an upstream's 5xx carries it.
+func rpcErrorBody(code int, message string) string {
+	return fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"error":{"code":%d,"message":%q}}`, code, message)
+}
+
+// suiExecuteTransaction is a Sui GraphQL write.
+const suiExecuteTransaction = `{"query":"mutation { executeTransaction(transactionDataBcs: \"x\", signatures: [\"y\"]) { digest } }"}`
 
 func sumCounts(counts map[string]int) (total int) {
 	for _, n := range counts {
@@ -310,12 +327,36 @@ func TestErrorsTotal_UnansweredClientAttemptIsCountedOnce_MAG6003(t *testing.T) 
 	}
 }
 
-// A gRPC call type the router refuses before sending is no attempt: its sender counts nothing
-// (MAG-5133), and the results manager counts no protocol error (MAG-6003).
+// A gRPC call type the router refuses before sending is no attempt: its sender does not mark it,
+// so it is never counted under source="client" (MAG-5133, MAG-6003). The attempt carries the
+// counter a relay goroutine gives it.
 func TestErrorsTotal_ARefusedGRPCCallIsNoAttempt_MAG6003(t *testing.T) {
 	counted := captureErrorsTotal(t)
 	h := newGRPCRelayHarness(t, startGRPCTestNode(t))
-	_, err := h.relayGRPC("grpc.testing.TestService/StreamingOutputCall")
+	const method = "grpc.testing.TestService/StreamingOutputCall"
+	msg := &mockChainMessage{
+		apiInterface: "grpc",
+		api:          &spectypes.Api{Name: method},
+		rpcMessage:   &rpcInterfaceMessages.GrpcMessage{Path: method, Msg: []byte("{}")},
+	}
+	ctx, attempt := withAttemptErrorCount(common.WithErrorSource(context.Background(), common.ErrorSourceClient))
+	_, err := h.rpcss.relayInnerDirect(ctx, h.session, &common.RelayResult{}, 5*time.Second, 30*time.Second,
+		msg, msg.requestData, func() bool { return false }, nil, false)
 	require.ErrorIs(t, err, common.UnservedGRPCCallError, "premise: the call is refused")
+	attempt.emit(err, "GRPCTEST", nil)
 	require.Empty(t, counted.read())
+}
+
+// A session with no direct connection fails its attempt before anything is sent, and the attempt
+// is counted once, under the verdict relay_end gives it.
+func TestErrorsTotal_ASessionWithNoDirectConnectionIsCounted_MAG6003(t *testing.T) {
+	counted := captureErrorsTotal(t)
+	h := newGRPCRelayHarness(t, startGRPCTestNode(t))
+	ctx, attempt := withAttemptErrorCount(common.WithErrorSource(context.Background(), common.ErrorSourceClient))
+	_, err := h.rpcss.relayInnerDirect(ctx, &routersession.SingleConsumerSession{Parent: h.session.Parent}, &common.RelayResult{}, 5*time.Second, 30*time.Second,
+		nil, nil, func() bool { return false }, nil, false)
+	require.ErrorContains(t, err, "does not have direct RPC connection", "premise")
+	attempt.emit(err, "GRPCTEST", nil)
+	verdict := relaycore.ClassifyAttemptError(err, "GRPCTEST", nil)
+	require.Equal(t, map[string]int{"client " + verdict.Name: 1}, counted.read())
 }

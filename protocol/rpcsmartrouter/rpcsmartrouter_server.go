@@ -3986,7 +3986,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 			// The attempt's one count in smartrouter_errors_total. A not-found is handed to the relay
 			// processor as the node's answer, which the results manager counts as a node error.
 			if notFound == nil {
-				attemptErrors.emit()
+				attemptErrors.emit(err, rpcss.listenEndpoint.ChainID, protocolMessage)
 			}
 
 			// Did the request run out of road, or did we cut this attempt short? Decides below
@@ -7057,6 +7057,7 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 	// Get direct connection from session
 	directConnection, ok := singleConsumerSession.GetDirectConnection()
 	if !ok {
+		countAttemptError(ctx, common.ErrorOriginOf(ctx, rpcss.listenEndpoint.ApiInterface))
 		return 0, fmt.Errorf("session does not have direct RPC connection")
 	}
 
@@ -7201,17 +7202,18 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 				utils.LogAttr("endpoint", singleConsumerSession.Parent.PublicAddress),
 			)
 		default:
-			// The attempt's one count in smartrouter_errors_total (countAttemptError); the relay
-			// processor's line for it counts nothing. Its lines are "direct RPC relay failed in
-			// goroutine" from the caller and "could not send relay to provider" from the relay processor.
-			counted := classified
-			if counted == nil {
-				counted = common.RouterErrorUnknown
+			// The attempt counts once in smartrouter_errors_total, under the verdict relay_end gives
+			// it (countAttemptError); the relay processor's line for it counts nothing. Its lines are
+			// "direct RPC relay failed in goroutine" from the caller and "could not send relay to
+			// provider" from the relay processor. health_verdict is what endpoint health reads.
+			countAttemptError(ctx, common.ErrorOriginOf(ctx, rpcss.listenEndpoint.ApiInterface))
+			healthName := common.RouterErrorUnknown.Name
+			if classified != nil {
+				healthName = classified.Name
 			}
-			countAttemptError(ctx, counted, rpcss.listenEndpoint.ChainID, common.ErrorOriginOf(ctx, rpcss.listenEndpoint.ApiInterface))
 			utils.FormatDebug("direct RPC relay error",
 				utils.LogAttr("endpoint", singleConsumerSession.Parent.PublicAddress),
-				utils.LogAttr("error_name", counted.Name),
+				utils.LogAttr("health_verdict", healthName),
 				utils.LogAttr("error", err.Error()),
 				utils.LogAttr("GUID", ctx),
 			)
@@ -7306,7 +7308,7 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 		statusClassified := common.ClassifyError(nil,
 			rpcss.directRelayChainFamily(), rpcss.directRelayTransport(directConnection), statusCode, "")
 		shouldMarkUnhealthy, _ := classifyHTTPStatus(statusCode, statusClassified)
-		countAttemptError(ctx, statusClassified, rpcss.listenEndpoint.ChainID, common.ErrorOriginOf(ctx, rpcss.listenEndpoint.ApiInterface))
+		countAttemptError(ctx, common.ErrorOriginOf(ctx, rpcss.listenEndpoint.ApiInterface))
 
 		if shouldMarkUnhealthy && targetEndpoint != nil {
 			targetEndpoint.MarkUnhealthy(endpointDisableReasonFor(statusClassified))
