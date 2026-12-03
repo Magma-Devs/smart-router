@@ -60,9 +60,9 @@ func InitErrorMetrics() {
 		//     scrapable. The callback is still wired up so the counter
 		//     keeps accumulating in-process and can be reached via direct
 		//     introspection, but /metrics will be missing the series.
-		counter = RegisterOrReuse(prometheus.DefaultRegisterer, counter, func(err error) {
+		counter = registerAliased(prometheus.DefaultRegisterer, counter, func(err error) {
 			utils.FormatWarning("failed to register smartrouter_errors_total Prometheus counter; metric will not appear in /metrics scrapes", err)
-		})
+		}, AliasSpec)
 
 		common.SetErrorMetricsCallback(func(_ uint32, errorName string, errorCategory string, retryable bool, chainID string, apiInterface string, source common.ErrorSource) {
 			retryStr := "false"
@@ -92,5 +92,9 @@ func newErrorsCounter() *prometheus.CounterVec {
 // ErrorMetricCollectors returns a fresh, unregistered copy of what InitErrorMetrics registers, for
 // the telemetry catalog.
 func ErrorMetricCollectors() []prometheus.Collector {
-	return []prometheus.Collector{newErrorsCounter()}
+	aliased, err := WithLabelAliases(newErrorsCounter(), AliasSpec)
+	if err != nil {
+		panic(err)
+	}
+	return []prometheus.Collector{aliased}
 }
