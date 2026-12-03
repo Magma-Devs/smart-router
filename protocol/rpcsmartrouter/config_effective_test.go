@@ -70,6 +70,15 @@ func configEffectiveCase(t *testing.T, args []string, configYAML string, primary
 
 	cmd := CreateRPCSmartRouterCobraCommand()
 	require.NoError(t, cmd.Flags().Parse(args))
+	// A flag bound to a package variable (--strategy) keeps a parsed value for the next command this
+	// process builds, so each case puts back what it set.
+	t.Cleanup(func() {
+		cmd.Flags().Visit(func(f *pflag.Flag) {
+			if _, isList := f.Value.(pflag.SliceValue); !isList {
+				_ = f.Value.Set(f.DefValue)
+			}
+		})
+	})
 	v := viper.New()
 	require.NoError(t, v.BindPFlags(cmd.Flags()))
 	if configYAML != "" {
