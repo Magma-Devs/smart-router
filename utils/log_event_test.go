@@ -3,6 +3,7 @@ package utils
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -84,4 +85,46 @@ func TestLogEvent_ReachesEveryEnabledSink(t *testing.T) {
 		}
 	}
 	require.Equal(t, 1, buffered)
+}
+
+// A declared narrative line keeps its level, message and string fields, adds event and schema, and is
+// written at every configured level; the level still filters the plain lines around it.
+func TestFormatEvent_WrittenWhateverTheLevel(t *testing.T) {
+	declared := DeclaredEvent{Name: "test_lifecycle", Schema: 1}
+	for _, level := range []zerolog.Level{zerolog.DebugLevel, zerolog.InfoLevel, zerolog.WarnLevel, zerolog.ErrorLevel} {
+		t.Run(level.String(), func(t *testing.T) {
+			out := captureLog(t, level, func() {
+				FormatInfo("narrative line")
+				FormatEvent(LOG_INFO, declared, "provider changed", nil, LogAttr("address", "node-a"), LogAttr("url", testSecretURL), LogAttr("count", 3))
+				FormatEvent(LOG_WARN, declared, "provider failed", errors.New("dial "+testSecretURL+": refused"))
+			})
+
+			var info, warn, narrative int
+			for _, line := range jsonLines(t, out) {
+				switch line["message"] {
+				case "narrative line":
+					narrative++
+				case "provider changed":
+					info++
+					require.Equal(t, "info", line["level"])
+					require.Equal(t, "test_lifecycle", line["event"])
+					require.Equal(t, float64(1), line["schema"])
+					require.Equal(t, "node-a", line["address"])
+					require.Equal(t, "3", line["count"], "fields stay strings, as FormatLog writes them")
+				case "provider failed":
+					warn++
+					require.Equal(t, "warn", line["level"])
+					require.Equal(t, "test_lifecycle", line["event"])
+				}
+			}
+			require.Equal(t, 1, info, "the INFO event is written once at every level")
+			require.Equal(t, 1, warn, "the WARN event is written once at every level")
+			require.NotContains(t, out, testSecretKey, "the event is redacted as FormatLog redacts")
+			if level <= zerolog.InfoLevel {
+				require.Equal(t, 1, narrative)
+			} else {
+				require.Zero(t, narrative, "the level still filters ordinary lines")
+			}
+		})
+	}
 }
