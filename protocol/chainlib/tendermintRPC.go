@@ -266,7 +266,7 @@ func (apil *TendermintRpcChainListener) Serve(ctx context.Context, cmdFlags comm
 	app := createAndSetupBaseAppListener(cmdFlags, apil.endpoint.HealthCheckPath, apil.healthReporter, true, true)
 
 	// ConnectionType "": ParseMsg looks a Tendermint subscription method up without one.
-	wsUpgradeMiddleware, websocketCallbackWithDappID := apil.websocketRoutes(ctx, app, &apil.chainListenerBase, cmdFlags, "tendermintrpc", "")
+	wsUpgradeMiddleware, websocketCallbackWithDappID := apil.websocketRoutes(ctx, app, &apil.chainListenerBase, cmdFlags, "tendermintrpc", "", tendermintRPCFailedRelay)
 
 	testMode := common.IsTestMode(ctx)
 	handlerPost := apil.relayHTTP(httpRelaySpec{
@@ -284,16 +284,7 @@ func (apil *TendermintRpcChainListener) Serve(ctx context.Context, cmdFlags comm
 			)...)
 		},
 		logModule: "tendermint http in/out",
-		noAnswer:  noAnswerJsonRpc,
-		answerError: func(_ context.Context, fiberCtx *fiber.Ctx, err error, reply *pairingtypes.RelayReply) (bool, error) {
-			if handled, sendErr := answerJsonRpcBatchTooLarge(fiberCtx, err); handled {
-				return true, sendErr
-			}
-			return answerJsonRpcMethodNotFound(fiberCtx, err, reply)
-		},
-		errorBody: func(fiberCtx *fiber.Ctx, _ *common.RelayResult, errMasking, _ string) []byte {
-			return []byte(rpcInterfaceMessages.ConvertToTendermintError(errMasking, fiberCtx.Body()))
-		},
+		failed:    tendermintRPCFailedRelay,
 	})
 
 	handlerGet := apil.relayHTTP(httpRelaySpec{
@@ -312,21 +303,23 @@ func (apil *TendermintRpcChainListener) Serve(ctx context.Context, cmdFlags comm
 			)...)
 		},
 		logModule: "tendermint http in/out",
-		noAnswer:  noAnswerJsonError,
-		// A GET that names no method is refused before any provider is asked
-		// (ErrTendermintURINamesNoMethod), and answered with the method-not-found the POST handler
-		// gives an API the spec does not declare.
-		answerError: func(_ context.Context, fiberCtx *fiber.Ctx, err error, reply *pairingtypes.RelayReply) (bool, error) {
-			if !errors.Is(err, ErrTendermintURINamesNoMethod) {
-				return false, nil
-			}
-			return answerJsonRpcMethodNotFound(fiberCtx, err, reply)
-		},
-		errorBody: func(fiberCtx *fiber.Ctx, _ *common.RelayResult, errMasking, _ string) []byte {
-			if string(fiberCtx.Body()) != "" {
-				errMasking = addAttributeToError("recommendation", "For jsonRPC use POST", errMasking)
-			}
-			return convertToJsonError(errMasking)
+		failed: failedRelayShape{
+			// A GET that names no method is refused before any provider is asked
+			// (ErrTendermintURINamesNoMethod), and answered with the method-not-found the POST handler
+			// gives an API the spec does not declare.
+			requestError: func(err error) (int, []byte, bool) {
+				if !errors.Is(err, ErrTendermintURINamesNoMethod) {
+					return 0, nil, false
+				}
+				return jsonRPCMethodNotFound(err)
+			},
+			noAnswer: noAnswerJsonError,
+			errorBody: func(errMasking string, requestBody []byte) []byte {
+				if len(requestBody) != 0 {
+					errMasking = addAttributeToError("recommendation", "For jsonRPC use POST", errMasking)
+				}
+				return convertToJsonError(errMasking)
+			},
 		},
 	})
 
