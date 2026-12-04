@@ -132,16 +132,16 @@ type verificationEndTier struct {
 // interface, a provider's configured name, a check's name from the spec, a name from a fixed list,
 // a url's fingerprint, a count. No url, error text or reply is among them.
 type verificationEnd struct {
-	chain            string
-	apiInterface     string
-	duration         time.Duration
-	servingTier      string
-	staticConfigured int
-	staticAdmitted   int
-	backupConfigured int
-	backupAdmitted   int
-	checksFailed     int
-	providers        verificationEndProviders
+	chain             string
+	apiInterface      string
+	duration          time.Duration
+	servingTier       string
+	primaryConfigured int
+	primaryAdmitted   int
+	backupConfigured  int
+	backupAdmitted    int
+	checksFailed      int
+	providers         verificationEndProviders
 }
 
 func newVerificationEnd(rpcEndpoint *routersession.RPCEndpoint, duration time.Duration, run *verificationRun, tiers []verificationEndTier) *verificationEnd {
@@ -162,13 +162,13 @@ func newVerificationEnd(rpcEndpoint *routersession.RPCEndpoint, duration time.Du
 		}
 		switch tier.tier {
 		case reverifyTierStatic:
-			end.staticConfigured = len(tier.providers)
+			end.primaryConfigured = len(tier.providers)
 		case reverifyTierBackup:
 			end.backupConfigured = len(tier.providers)
 		}
 	}
-	end.staticAdmitted, end.backupAdmitted = admitted[reverifyTierStatic], admitted[reverifyTierBackup]
-	end.servingTier = servingTierNames[metrics.ServingTier(end.staticAdmitted, end.backupAdmitted)]
+	end.primaryAdmitted, end.backupAdmitted = admitted[reverifyTierStatic], admitted[reverifyTierBackup]
+	end.servingTier = servingTierNames[metrics.ServingTier(end.primaryAdmitted, end.backupAdmitted)]
 	return end
 }
 
@@ -180,8 +180,8 @@ func (e *verificationEnd) MarshalZerologObject(event *zerolog.Event) {
 		Str("api_interface", e.apiInterface).
 		Int64("duration_ms", e.duration.Milliseconds()).
 		Str("serving_tier", e.servingTier).
-		Int("static_configured", e.staticConfigured).
-		Int("static_admitted", e.staticAdmitted).
+		Int("primary_configured", e.primaryConfigured).
+		Int("primary_admitted", e.primaryAdmitted).
 		Int("backup_configured", e.backupConfigured).
 		Int("backup_admitted", e.backupAdmitted).
 		Int("checks_failed", e.checksFailed).

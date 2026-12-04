@@ -9,7 +9,7 @@ contract for `schema` 1.
 - **Every level.** The line is written at INFO on every enabled sink (stderr, the rolling log file,
   the debug buffer) whatever `--log-level` is, through `utils.LogEvent`, as `relay_end` is. A router
   at `warn` writes it too.
-- **Once per listener, at startup.** Each chain and interface the router serves verifies its static
+- **Once per listener, at startup.** Each chain and interface the router serves verifies its primary
   providers, then its backup providers, before it registers them, and writes one event when both
   tiers are done, also when a provider's verification runs out of time (`BootValidateTimeout`).
   The verification retries and the re-verification passes that run later write no
@@ -18,9 +18,14 @@ contract for `schema` 1.
 - **An allowlist.** Every field is the router's own: the listener's chain and interface, a
   provider's configured `name`, a check's name from the spec, a name from a fixed list, a url's
   fingerprint, a count, a duration. No url, host, header, error text or reply is written.
+- **No size cap.** The line grows with providers × urls × checks: three ETH1 providers of one url
+  each measure about 1.7 KB, and 30 providers of 4 urls each measure 21.7 KB when every check
+  passes and 33.3 KB when every url fails. containerd splits a container's log line at 16 KiB;
+  every tenant's Alloy pipeline runs `stage.cri {}`, which by default rejoins up to 100 partial
+  lines, so the event reaches the store whole.
 
 ```json
-{"level":"info","event":"verification_end","schema":1,"trigger":"startup","chain":"ETH1","api_interface":"jsonrpc","duration_ms":412,"serving_tier":"primary","static_configured":2,"static_admitted":1,"backup_configured":1,"backup_admitted":1,"checks_failed":2,"providers":[{"id":"node-a","tier":"primary","verdict":"admitted","duration_ms":388,"urls":1,"urls_refused":[],"urls_held":[],"services_refused":[],"checks":[{"check":"chain-id","addon":"","extension":"","result":"pass"},{"check":"pruning","addon":"","extension":"","result":"pass"}]},{"id":"node-b","tier":"primary","verdict":"refused","refused_by":"chain-id","reason":"mismatch","duration_ms":201,"urls":1,"urls_refused":["845af3b3"],"urls_held":[],"services_refused":[],"checks":[{"check":"chain-id","addon":"","extension":"","result":"fail","reason":"mismatch","severity":"Fail","urls":["845af3b3"]},{"check":"pruning","addon":"","extension":"","result":"pass"}]},{"id":"node-c","tier":"backup","verdict":"admitted","duration_ms":12,"urls":1,"urls_refused":[],"urls_held":[],"services_refused":[{"service":"archive","check":"pruning"}],"checks":[{"check":"chain-id","addon":"","extension":"","result":"pass"},{"check":"pruning","addon":"","extension":"","result":"pass"},{"check":"pruning","addon":"","extension":"archive","result":"fail","reason":"mismatch","severity":"PartialFail","urls":["c6c736d7"]}]}],"time":1796339390436709000,"message":"verification_end"}
+{"level":"info","event":"verification_end","schema":1,"trigger":"startup","chain":"ETH1","api_interface":"jsonrpc","duration_ms":412,"serving_tier":"primary","primary_configured":2,"primary_admitted":1,"backup_configured":1,"backup_admitted":1,"checks_failed":2,"providers":[{"id":"node-a","tier":"primary","verdict":"admitted","duration_ms":388,"urls":1,"urls_refused":[],"urls_held":[],"services_refused":[],"checks":[{"check":"chain-id","addon":"","extension":"","result":"pass"},{"check":"pruning","addon":"","extension":"","result":"pass"}]},{"id":"node-b","tier":"primary","verdict":"refused","refused_by":"chain-id","reason":"mismatch","duration_ms":201,"urls":1,"urls_refused":["845af3b3"],"urls_held":[],"services_refused":[],"checks":[{"check":"chain-id","addon":"","extension":"","result":"fail","reason":"mismatch","severity":"Fail","urls":["845af3b3"]},{"check":"pruning","addon":"","extension":"","result":"pass"}]},{"id":"node-c","tier":"backup","verdict":"admitted","duration_ms":12,"urls":1,"urls_refused":[],"urls_held":[],"services_refused":[{"service":"archive","check":"pruning"}],"checks":[{"check":"chain-id","addon":"","extension":"","result":"pass"},{"check":"pruning","addon":"","extension":"","result":"pass"},{"check":"pruning","addon":"","extension":"archive","result":"fail","reason":"mismatch","severity":"PartialFail","urls":["c6c736d7"]}]}],"time":1796339390436709000,"message":"verification_end"}
 ```
 
 ## Where it is written
@@ -41,14 +46,14 @@ api-interface`) are written as before.
 | `trigger` | string | always | What ran the verification: `startup`. |
 | `chain` | string | always | The listener's chain, as the spec names it: `ETH1`, `COSMOSHUB`. |
 | `api_interface` | string | always | The listener's interface, as the spec names it. |
-| `duration_ms` | number | always | Milliseconds from the start of the static tier's verification to the end of the backup tier's. |
-| `serving_tier` | string | always | The tier the verdicts leave the listener on, as `smartrouter_endpoint_serving_tier` publishes it: `primary` (2) when a static provider is admitted, `degraded` (1) when only backups are, `dark` (0) when none is. It is the verdicts' tier: a failure to register the providers afterwards stops the listener with an error line of its own. |
-| `static_configured` | number | always | The static (`direct-rpc`) providers configured for this chain and interface. |
-| `static_admitted` | number | always | Those the verification admitted. |
+| `duration_ms` | number | always | Milliseconds from the start of the primary tier's verification to the end of the backup tier's. |
+| `serving_tier` | string | always | The tier the verdicts leave the listener on, as `smartrouter_endpoint_serving_tier` publishes it: `primary` (2) when a primary provider is admitted, `degraded` (1) when only backups are, `dark` (0) when none is. It is the verdicts' tier: a failure to register the providers afterwards stops the listener with an error line of its own. |
+| `primary_configured` | number | always | The primary (`direct-rpc`) providers configured for this chain and interface. |
+| `primary_admitted` | number | always | Those the verification admitted. |
 | `backup_configured` | number | always | The backup (`backup-direct-rpc`) providers configured for this chain and interface. |
 | `backup_admitted` | number | always | Those the verification admitted. |
 | `checks_failed` | number | always | The `checks[]` entries with `result` `fail`, over every provider. |
-| `providers` | array | always | One object per configured provider: the static ones, then the backups, each in config order. |
+| `providers` | array | always | One object per configured provider: the primary ones, then the backups, each in config order. |
 
 ### providers[]
 
