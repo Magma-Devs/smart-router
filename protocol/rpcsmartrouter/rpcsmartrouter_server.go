@@ -2853,7 +2853,8 @@ func (rpcss *RPCSmartRouterServer) ProcessRelaySend(ctx context.Context, protoco
 	// make sure all of the child contexts are cancelled when we exit
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	// One holder for the request's GraphQL read faults, shared by all its attempts (MAG-5417).
+	// One holder for the request's read faults held on the node's error document, shared by all its
+	// attempts (MAG-5417).
 	ctx = withReadFaultHolder(ctx)
 	usedProviders := routersession.NewUsedProviders(protocolMessage)
 	usedProviders.SetChainID(rpcss.listenEndpoint.ChainID)
@@ -7220,8 +7221,16 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 		}
 
 		// Apply health tracking based on error classification.
+		//
+		// A JSON-RPC or Tendermint RPC read's 5xx that carries the node's own JSON-RPC error is held
+		// until another provider answers the same request, and counts only then, as the same error
+		// inside a 2xx is below (readFaultHolder). The router's own health check counts at once.
 		if shouldMarkUnhealthy && targetEndpoint != nil {
-			targetEndpoint.MarkUnhealthy(endpointDisableReasonFor(classified))
+			strike := func() { targetEndpoint.MarkUnhealthy(endpointDisableReasonFor(classified)) }
+			if routerHealthCheck || !readFaultInServerErrorDocument(rpcss.listenEndpoint.ApiInterface, chainMessage, err) ||
+				!readFaultHolderOf(ctx).hold(strike) {
+				strike()
+			}
 		}
 
 		return relayLatency, err
@@ -7355,11 +7364,13 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 		// its own failure: that is the definition of node-error, and unreachable is unrepresentable
 		// here by construction — a stronger guarantee than the category check the other arms need.
 		//
-		// A GraphQL read's fault read from an errors document is held until another provider
-		// answers the same request, and counts only then (MAG-5417, readFaultHolder). The router's
+		// A read's fault the node wrote as its own error document (a GraphQL errors list, a JSON-RPC
+		// or Tendermint RPC error object, a REST JSON body) is held until another provider answers
+		// the same request, and counts only then (MAG-5417, readFaultHolder). The router's
 		// own health check is not a client request, and counts at once as before.
 		strike := func() { targetEndpoint.MarkUnhealthy(routersession.EndpointDisableNodeError) }
-		if routerHealthCheck || !readFaultInErrorsDocument(chainMessage, result) || !readFaultHolderOf(ctx).hold(strike) {
+		if routerHealthCheck || !readFaultInErrorsDocument(rpcss.listenEndpoint.ApiInterface, chainMessage, result) ||
+			!readFaultHolderOf(ctx).hold(strike) {
 			strike()
 		}
 	} else if targetEndpoint != nil && relayProvesEndpointHealthy(result) {

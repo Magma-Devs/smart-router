@@ -116,11 +116,21 @@ func startFailedReplyRouter(t *testing.T, iface failedReplyInterface, upstreamUR
 // endpoint, in the order of upstreamURLs.
 func startFailedReplyRouterWithEndpoints(t *testing.T, iface failedReplyInterface, upstreamURLs ...string) (func() failedReplyClientRead, []*routersession.Endpoint) {
 	t.Helper()
+	return startFailedReplyRouterWithTiers(t, iface, upstreamURLs, nil)
+}
+
+// startFailedReplyRouterWithTiers is startFailedReplyRouterWithEndpoints with backup providers too:
+// primaryURLs are the primary tier and backupURLs the backup tier, named on from the primaries'
+// names. The endpoints are the primaries' and then the backups', in the order given.
+func startFailedReplyRouterWithTiers(t *testing.T, iface failedReplyInterface, primaryURLs, backupURLs []string) (func() failedReplyClientRead, []*routersession.Endpoint) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
 	parser := iface.parser(t)
+	upstreamURLs := append(append([]string(nil), primaryURLs...), backupURLs...)
 	providers := map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	backups := map[uint64]*routersession.ConsumerSessionsWithProvider{}
 	endpoints := make([]*routersession.Endpoint, 0, len(upstreamURLs))
 	for i, upstreamURL := range upstreamURLs {
 		connection, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstreamURL, Timeout: iface.upstreamTimeout}, 5, iface.apiInterface)
@@ -130,12 +140,16 @@ func startFailedReplyRouterWithEndpoints(t *testing.T, iface failedReplyInterfac
 		endpoints = append(endpoints, endpoint)
 		provider := routersession.NewConsumerSessionWithProvider(fmt.Sprintf("upstream-%d", i+1), []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 		provider.StaticProvider = true
-		providers[uint64(i)] = provider
+		if i < len(primaryURLs) {
+			providers[uint64(i)] = provider
+		} else {
+			backups[uint64(i)] = provider
+		}
 	}
 	sessionManager, rpcEndpoint := createTestSessionManager(iface.chainID, iface.apiInterface)
 	rpcEndpoint.NetworkAddress = "127.0.0.1:0"
 	rpcEndpoint.HealthCheckPath = common.DEFAULT_HEALTH_PATH
-	require.NoError(t, sessionManager.UpdateAllProviders(1, providers, nil))
+	require.NoError(t, sessionManager.UpdateAllProviders(1, providers, backups))
 	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
 	require.NoError(t, err)
 	server := &RPCSmartRouterServer{

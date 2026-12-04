@@ -194,6 +194,36 @@ func IsJsonrpcReply(data []byte) bool {
 	return err == nil && replies > 0
 }
 
+// IsJsonrpcErrorReply reports whether data is a JSON-RPC reply (IsJsonrpcReply) that carries an
+// error object: a single error reply, or a batch of replies of which at least one is an error. It is
+// the node's own JSON-RPC error document, which a read's fault is held on until another provider
+// answers the same request (rpcsmartrouter, readFaultHolder). A body that is not a JSON-RPC reply
+// (a page, an empty or text body, a string error) and a reply that carries only results are not.
+func IsJsonrpcErrorReply(data []byte) bool {
+	if scan, err := scanJsonrpcEnvelope(data); err == nil {
+		return carriesJsonrpcAnswer(scan) && carriesJsonrpcErrorObject(scan)
+	}
+	replies, errorReplies := 0, 0
+	err := scanJsonrpcBatchEnvelopes(data, func(scan jsonrpcScanResult, err error, _ []byte) bool {
+		if err != nil || !carriesJsonrpcAnswer(scan) {
+			replies = -1
+			return false
+		}
+		replies++
+		if carriesJsonrpcErrorObject(scan) {
+			errorReplies++
+		}
+		return true
+	})
+	return err == nil && replies > 0 && errorReplies > 0
+}
+
+// carriesJsonrpcErrorObject reports whether a scanned object's error member is an error object. A
+// null error reads as absent, as checkJsonrpcEnvelope reads it.
+func carriesJsonrpcErrorObject(scan jsonrpcScanResult) bool {
+	return scan.hasError && len(scan.errorBytes) > 0 && scan.errorBytes[0] == '{'
+}
+
 // carriesJsonrpcAnswer reports whether a scanned object answers in JSON-RPC: its error is an
 // error object, or it has no error and carries a result. JSON-RPC requires the error member to be
 // an object, so a string error, the shape a vendor's gateway refuses with, is not the node's

@@ -55,6 +55,13 @@ func sendToCometBFTNode(t *testing.T, chainID, nodeURL, request string, optimize
 // router, whose session manager says which providers are held off.
 func sendToCometBFTNodes(t *testing.T, chainID, request string, optimizer routersession.ProviderOptimizer, nodeURLs ...string) (*common.RelayResult, []*routersession.Endpoint, *RPCSmartRouterServer) {
 	t.Helper()
+	return sendToCometBFTTiers(t, chainID, request, optimizer, nodeURLs, nil)
+}
+
+// sendToCometBFTTiers is sendToCometBFTNodes with backup providers too: nodeURLs are the primary
+// tier and backupURLs the backup tier. The endpoints are the primaries' and then the backups'.
+func sendToCometBFTTiers(t *testing.T, chainID, request string, optimizer routersession.ProviderOptimizer, nodeURLs, backupURLs []string) (*common.RelayResult, []*routersession.Endpoint, *RPCSmartRouterServer) {
+	t.Helper()
 	ctx := context.Background()
 
 	spec, err := specutils.GetSpecFromLocalDirs([]string{"../../specs/"}, "COSMOSHUB")
@@ -65,18 +72,24 @@ func sendToCometBFTNodes(t *testing.T, chainID, request string, optimizer router
 
 	rpcEndpoint := &routersession.RPCEndpoint{ChainID: chainID, ApiInterface: spectypes.APIInterfaceTendermintRPC}
 	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
-	endpoints := make([]*routersession.Endpoint, 0, len(nodeURLs))
+	allURLs := append(append([]string(nil), nodeURLs...), backupURLs...)
+	endpoints := make([]*routersession.Endpoint, 0, len(allURLs))
 	providers := map[uint64]*routersession.ConsumerSessionsWithProvider{}
-	for i, nodeURL := range nodeURLs {
+	backups := map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	for i, nodeURL := range allURLs {
 		connection, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: nodeURL}, 5, "")
 		require.NoError(t, err)
 		endpoint := &routersession.Endpoint{NetworkAddress: nodeURL, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}
 		provider := routersession.NewConsumerSessionWithProvider(fmt.Sprintf("cometbft-%d-%s", i, t.Name()), []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 		provider.StaticProvider = true
-		providers[uint64(i)] = provider
+		if i < len(nodeURLs) {
+			providers[uint64(i)] = provider
+		} else {
+			backups[uint64(i)] = provider
+		}
 		endpoints = append(endpoints, endpoint)
 	}
-	require.NoError(t, csm.UpdateAllProviders(1, providers, nil))
+	require.NoError(t, csm.UpdateAllProviders(1, providers, backups))
 
 	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
 	require.NoError(t, err)
@@ -99,6 +112,9 @@ func sendToCometBFTNodes(t *testing.T, chainID, request string, optimizer router
 	result, _ := server.SendParsedRelay(callCtx, nil, protocolMessage)
 	return result, endpoints, server
 }
+
+// cometBFTBlockAnswer is a CometBFT node's answer to a block read.
+const cometBFTBlockAnswer = `{"jsonrpc":"2.0","id":1,"result":{"block":{"header":{"height":"5"}}}}`
 
 func cometBFTInternalError(data string) string {
 	if data == "" {
@@ -164,24 +180,30 @@ func TestCometBFTInternalErrorIsNotTheEndpointsFault(t *testing.T) {
 	}
 
 	// The control: the same node with no data is NODE_INTERNAL_ERROR, as before, so the harness above
-	// does see a strike and a failure when there is one.
+	// does see a strike and a failure when there is one. The strike counts once another provider
+	// answers the same read, so a backup answers it here.
 	t.Run("control: no data", func(t *testing.T) {
 		benchAfter(t, 1)
 		spy := &scoringSpyOptimizer{
 			ProviderOptimizer: provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "COSMOSHUB"),
 		}
-		var hits atomic.Int64
-		_, endpoint := sendToCometBFTNode(t, "COSMOSHUB", cometBFTNode(t, http.StatusOK, cometBFTInternalError(""), &hits), blockAt, spy)
-		require.Equal(t, uint64(1), endpoint.ConnectionRefusals)
-		require.False(t, endpoint.IsEnabled())
+		var hits, answered atomic.Int64
+		_, endpoints, _ := sendToCometBFTTiers(t, "COSMOSHUB", blockAt, spy,
+			[]string{cometBFTNode(t, http.StatusOK, cometBFTInternalError(""), &hits)},
+			[]string{cometBFTNode(t, http.StatusOK, cometBFTBlockAnswer, &answered)})
+		require.Equal(t, uint64(1), endpoints[0].ConnectionRefusals)
+		require.False(t, endpoints[0].IsEnabled())
 		require.Eventually(t, func() bool { return spy.failures.Load() > 0 }, 5*time.Second, 10*time.Millisecond)
+		require.Positive(t, answered.Load(), "the backup answered the read")
+		require.Zero(t, endpoints[1].ConnectionRefusals)
 	})
 }
 
 // A GET URI request CometBFT fails is answered with HTTP 500 and the same body (MAG-5267 sends a
 // client's GET that way). The sender reads a 5xx as a status error, and the endpoint's health is
 // judged by its body, so the data must keep that strike off too. The session's own score for a 5xx
-// is not this test's: it still fails until #789 lands.
+// is not this test's: it still fails until #789 lands. A backup answers the read, since the
+// control's strike counts once another provider answers the same read.
 func TestCometBFTInternalErrorUnderA500IsNotTheEndpointsFault(t *testing.T) {
 	rand.InitRandomSeed()
 	for _, tc := range []struct {
@@ -195,11 +217,12 @@ func TestCometBFTInternalErrorUnderA500IsNotTheEndpointsFault(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			benchAfter(t, 1)
 			optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "COSMOSHUB")
-			var hits atomic.Int64
-			_, endpoint := sendToCometBFTNode(t, "COSMOSHUB",
-				cometBFTNode(t, http.StatusInternalServerError, cometBFTInternalError(tc.data), &hits),
-				`{"jsonrpc":"2.0","id":1,"method":"block","params":{"height":"5"}}`, optimizer)
-			require.Equal(t, tc.wantRefusals, endpoint.ConnectionRefusals)
+			var hits, answered atomic.Int64
+			_, endpoints, _ := sendToCometBFTTiers(t, "COSMOSHUB", `{"jsonrpc":"2.0","id":1,"method":"block","params":{"height":"5"}}`, optimizer,
+				[]string{cometBFTNode(t, http.StatusInternalServerError, cometBFTInternalError(tc.data), &hits)},
+				[]string{cometBFTNode(t, http.StatusOK, cometBFTBlockAnswer, &answered)})
+			require.Equal(t, tc.wantRefusals, endpoints[0].ConnectionRefusals)
+			require.Zero(t, endpoints[1].ConnectionRefusals)
 		})
 	}
 }

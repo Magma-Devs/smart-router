@@ -786,10 +786,16 @@ Retried = the registry marks it retryable, so the relay policy has no stop reaso
 retry budget is spent (`relaycore.RelayRetryLimit`, default 3 ⇒ up to 4 upstream calls). At fault
 = `RouterError.EndpointAtFault`, which drives `MarkUnhealthy` and the endpoint's consecutive-refusal
 counter (`--bench-after`, default 50, reset only by a 2xx) — and, through
-`shouldFailSessionForResult`, the availability signal. One exception, GraphQL reads (MAG-5417): a
-read's fault read from a GraphQL errors list counts toward `--bench-after` only once another
-provider answers the same request, and not at all when none does (`readFaultHolder`); it is still
-retried and still lowers the provider's score.
+`shouldFailSessionForResult`, the availability signal. One exception, reads whose fault the node
+wrote as its own error document (MAG-5417 for GraphQL, then the other interfaces): a GraphQL errors
+list, a JSON-RPC or Tendermint RPC error object (alone or in a batch, inside a 2xx or under a 5xx
+the registry does not read as a gateway's), or a REST JSON body. Such a fault counts toward
+`--bench-after` only once another provider answers the same request, and not at all when none does
+(`readFaultHolder`); it is still retried and still lowers the provider's score. A batch is asked of
+another provider only when `--disable-batch-request-retry` is false. Counted at once, as before: a
+write, the router's own health check, a gRPC fault (an `INTERNAL` is reconciled per request by
+provider name instead, below), and a fault read from anything else (a page, a text body, a 502 or a
+504, a transport failure).
 
 **Order is the contract.** Rows run specific-to-general: what the node *said*, then what status it
 used. A status code is the fallback, never the specialisation. The reverse order silently
