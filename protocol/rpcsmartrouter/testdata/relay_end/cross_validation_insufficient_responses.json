@@ -1,0 +1,69 @@
+{
+  "GUID": "7049684",
+  "api_interface": "jsonrpc",
+  "attempts": [
+    {
+      "batch": 0,
+      "error_code": "",
+      "latency_ms": "<ms>",
+      "message": "",
+      "outcome": "ok",
+      "returned_to_client": false,
+      "sent_ms": "<ms>",
+      "upstream": "node-a"
+    },
+    {
+      "batch": 0,
+      "error_code": "CHAIN_EXECUTION_REVERTED",
+      "latency_ms": "<ms>",
+      "message": "execution reverted",
+      "node_code": 3,
+      "outcome": "node_error",
+      "retryable": false,
+      "returned_to_client": false,
+      "sent_ms": "<ms>",
+      "upstream": "node-b"
+    },
+    {
+      "batch": 0,
+      "error_code": "CHAIN_EXECUTION_REVERTED",
+      "latency_ms": "<ms>",
+      "message": "execution reverted",
+      "node_code": 3,
+      "outcome": "node_error",
+      "retryable": false,
+      "returned_to_client": false,
+      "sent_ms": "<ms>",
+      "upstream": "node-c"
+    }
+  ],
+  "chain": "ETH1",
+  "cross_validation": {
+    "agreement_threshold": 2,
+    "answers": 1,
+    "asked": 3,
+    "max_participants": 3,
+    "min_groups": 1,
+    "most_agreeing": 1,
+    "node_errors": 2,
+    "per_group_quorum": false,
+    "reason": "insufficient-responses"
+  },
+  "error": "cross-validation failed: insufficient successful responses {GUID:<GUID>,successCount:1,agreementThreshold:2,nodeErrorCount:2,maxParticipants:3}",
+  "error_code": "CHAIN_EXECUTION_REVERTED",
+  "event": "relay_end",
+  "has_reply": false,
+  "is_batch": false,
+  "latency_ms": "<ms>",
+  "level": "info",
+  "message": "relay_end",
+  "method": "eth_getBalance",
+  "outcome": "no_answer",
+  "request_bytes": 115,
+  "schema": 2,
+  "selection": "cross_validation",
+  "served_by": "",
+  "stateful": false,
+  "status": 500,
+  "stop_reason": "CrossValidation"
+}
