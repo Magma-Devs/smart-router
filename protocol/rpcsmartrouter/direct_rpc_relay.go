@@ -31,8 +31,10 @@ import (
 // DirectRPCRelaySender handles sending relay requests directly to RPC endpoints
 // (bypassing the provider-relay protocol)
 type DirectRPCRelaySender struct {
-	directConnection    routersession.DirectRPCConnection
-	endpointName        string             // Sanitized endpoint name (no API keys)
+	directConnection routersession.DirectRPCConnection
+	// endpointName is the provider's name in the router's configuration, which the config loader
+	// refuses to leave empty. relay_end and the logs name the upstream by it, never by its url.
+	endpointName        string
 	originalRequestData []byte             // Original request bytes (for batch support)
 	chainID             string             // The listener's chain, for its scope on the JSON-RPC path (chainScope)
 	chainFamily         common.ChainFamily // Chain family for Tier 2 classification (-1 if unknown)
@@ -447,8 +449,8 @@ func createGRPCFormatter(methodDesc *desc.MethodDescriptor) grpcurl.Formatter {
 	}
 }
 
-// sanitizeEndpointURL removes sensitive information (API keys, tokens) from URLs
-// Returns just the hostname, or a configured name if available
+// sanitizeEndpointURL is the url's host and port, without its user, path and query, for the
+// router's log lines. relay_end never writes it: it names an upstream by its provider name.
 func sanitizeEndpointURL(rawURL string) string {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
@@ -556,11 +558,7 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 		}
 	}
 
-	// Use sanitized endpoint identifier for logging (no API keys)
 	endpointIdentifier := d.endpointName
-	if endpointIdentifier == "" {
-		endpointIdentifier = sanitizeEndpointURL(d.directConnection.GetURL())
-	}
 
 	utils.FormatTrace("sending direct RPC request",
 		utils.LogAttr("endpoint", endpointIdentifier),
@@ -683,9 +681,6 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 
 	// STEP 5: Build RelayResult compatible with existing smart router flow
 	providerAddress := d.endpointName
-	if providerAddress == "" {
-		providerAddress = sanitizeEndpointURL(d.directConnection.GetURL())
-	}
 
 	// Extract latest block from response if possible (for QoS sync tracking)
 	// Uses spec-driven parsing for all API interfaces (EVM, Tendermint, etc.)
@@ -1035,9 +1030,6 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 
 	// Build result (include body even for 4xx/5xx!)
 	providerAddress := d.endpointName
-	if providerAddress == "" {
-		providerAddress = sanitizeEndpointURL(d.directConnection.GetURL())
-	}
 
 	result := &common.RelayResult{
 		Reply: &pairingtypes.RelayReply{
@@ -1161,9 +1153,6 @@ func (d *DirectRPCRelaySender) sendGraphQLRelay(
 	isNodeError := hasError && response.StatusCode != 429
 
 	providerAddress := d.endpointName
-	if providerAddress == "" {
-		providerAddress = sanitizeEndpointURL(d.directConnection.GetURL())
-	}
 
 	result := &common.RelayResult{
 		// No block is read out of the reply (MAG-4373). A GraphQL caller names the fields of its
@@ -1256,11 +1245,7 @@ func (d *DirectRPCRelaySender) sendGRPCRelay(
 		}
 	}
 
-	// Use sanitized endpoint identifier for logging
 	endpointIdentifier := d.endpointName
-	if endpointIdentifier == "" {
-		endpointIdentifier = sanitizeEndpointURL(d.directConnection.GetURL())
-	}
 
 	utils.FormatTrace("sending direct gRPC request",
 		utils.LogAttr("endpoint", endpointIdentifier),
@@ -1437,9 +1422,6 @@ func (d *DirectRPCRelaySender) sendGRPCRelay(
 
 	// Build result with response metadata
 	providerAddress := d.endpointName
-	if providerAddress == "" {
-		providerAddress = sanitizeEndpointURL(d.directConnection.GetURL())
-	}
 
 	result := &common.RelayResult{
 		Reply: &pairingtypes.RelayReply{

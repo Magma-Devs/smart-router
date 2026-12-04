@@ -46,7 +46,7 @@ func newTestRESTRelaySender(t *testing.T, ctx context.Context, method, path, bod
 	require.NoError(t, err)
 	t.Cleanup(func() { conn.Close() })
 
-	return &DirectRPCRelaySender{directConnection: conn, chainFamily: common.ChainFamilyTron}, chainMessage
+	return &DirectRPCRelaySender{directConnection: conn, endpointName: "tron-upstream", chainFamily: common.ChainFamilyTron}, chainMessage
 }
 
 // newTestTronRESTRelaySender builds a DirectRPCRelaySender against an httptest server that answers
@@ -71,7 +71,7 @@ func newTestTronRESTRelaySender(t *testing.T, ctx context.Context, path, body st
 	require.NoError(t, err)
 	t.Cleanup(func() { conn.Close() })
 
-	return &DirectRPCRelaySender{directConnection: conn, chainFamily: common.ChainFamilyTron}, chainMessage
+	return &DirectRPCRelaySender{directConnection: conn, endpointName: "tron-upstream", chainFamily: common.ChainFamilyTron}, chainMessage
 }
 
 // TestSendRESTRelay_TronServletErrorIsANodeError pins MAG-5449 at the sender: a 2xx whose body is
