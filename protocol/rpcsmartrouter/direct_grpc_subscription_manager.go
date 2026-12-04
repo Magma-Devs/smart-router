@@ -293,16 +293,19 @@ func (dgm *DirectGRPCSubscriptionManager) Start(ctx context.Context) {
 
 // Stop gracefully shuts down the manager
 func (dgm *DirectGRPCSubscriptionManager) Stop() {
-	dgm.cancel()
-
 	dgm.lock.Lock()
 	defer dgm.lock.Unlock()
 
 	// Close all active subscriptions. Their clients end with Unavailable rather than OK,
 	// so they reconnect elsewhere instead of taking the shutdown for a finished stream.
+	// Every subscription's context is a child of the manager's, so the shutdown is recorded
+	// on each before the manager's cancel wakes any listener into its cleanup.
 	for _, sub := range dgm.activeSubscriptions {
 		sub.giveUp(errRouterStopping)
 		sub.endsFor(subscriptionEndRouterShutdown)
+	}
+	dgm.cancel()
+	for _, sub := range dgm.activeSubscriptions {
 		sub.cancel()
 		sub.signalClose()
 	}
