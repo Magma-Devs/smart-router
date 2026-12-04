@@ -251,7 +251,9 @@ func TestDescriptorResolver_NamesTheNodeDoesNotListAreAskedOneAtATime(t *testing
 			configure(g)
 			g.nodeUrl.GrpcConfig.ReflectionTimeout = 300 * time.Millisecond
 
-			// A first lookup times out, its read of the node's list included.
+			// A first lookup times out, and with it a read of the node's list: on the lookup's session
+			// in "reflection" mode, and on a session of its own in "hybrid" mode, where the list only
+			// names the services that need not wait.
 			require.Error(t, askEach(g, []string{"routertest.opening.v1.Query"})[0])
 
 			// Then three waves of distinct names, 100ms apart.
@@ -461,24 +463,23 @@ func TestReflectionSnapshot_ALookupNotMadeIsNotRecordedAsMissed(t *testing.T) {
 }
 
 // The snapshot's record of names a lookup did not add is keyed as the resolver's record of undescribed
-// services is: a name longer than any symbol's is kept as a digest, and is still answered from the
-// record.
-func TestReflectionSnapshot_TheRecordOfMissedNamesKeepsALongNameAsADigest(t *testing.T) {
+// services is, and a name past the key limit is still answered from the record.
+func TestReflectionSnapshot_TheRecordOfMissedNamesUsesTheResolversKeys(t *testing.T) {
 	conn, streams := startStreamCountingNode(t, true, 0)
 	g := newGRPCConnOverServer(t, &slowReflectionServer{conn: conn})
 	snapshot := takeSnapshot(t, g)
 	time.Sleep(100 * time.Millisecond)
 
-	long := "routertest." + strings.Repeat("x", 4*undescribedNameLimit) + ".v1.Message"
-	require.Error(t, lookUpEach(snapshot, []string{long})[0])
+	name := "routertest.v1." + strings.Repeat("a", undescribedNameLimit)
+	require.Error(t, lookUpEach(snapshot, []string{name})[0])
 	asked := streams.total.Load()
-	require.Error(t, lookUpEach(snapshot, []string{long})[0])
+	require.Error(t, lookUpEach(snapshot, []string{name})[0])
 	require.Equal(t, asked, streams.total.Load(), "answered from the record")
 
 	snapshot.mu.RLock()
 	defer snapshot.mu.RUnlock()
 	require.NotEmpty(t, snapshot.missed)
-	for name := range snapshot.missed {
-		require.LessOrEqual(t, len(name), undescribedNameLimit, "no key is longer than the limit")
+	for key := range snapshot.missed {
+		require.LessOrEqual(t, len(key), undescribedNameLimit, "no key is longer than the limit")
 	}
 }

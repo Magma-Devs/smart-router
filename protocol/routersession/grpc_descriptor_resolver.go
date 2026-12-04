@@ -21,6 +21,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
 )
 
 // errNotDescribed marks an answer that the node's descriptor source does not describe a service or
@@ -43,9 +44,9 @@ var errLookupNotMade = errors.New("gRPC descriptor lookup not made, the node's r
 
 // errNoReflectionRemembered answers a lookup without asking the node, for one reflection-timeout
 // after the node's own reflection answered that it serves none (reflectionHeldOff). It reads as that
-// answer did (grpcurl.ErrReflectionNotSupported).
-var errNoReflectionRemembered = fmt.Errorf("%w: the node answered within the last reflection-timeout that it serves none",
-	grpcurl.ErrReflectionNotSupported)
+// answer did: grpcurl.ErrReflectionNotSupported, with the Unimplemented status.
+var errNoReflectionRemembered = fmt.Errorf("%w: %w", grpcurl.ErrReflectionNotSupported,
+	status.Error(codes.Unimplemented, "the node answered within the last reflection-timeout that it serves none"))
 
 // descriptorResolution is a single in-flight service-descriptor lookup, shared by
 // every relay that asks for the same service while it runs.
@@ -95,11 +96,15 @@ type GRPCDescriptorResolver struct {
 
 	// inflight holds the one running descriptor lookup per service, so N concurrent
 	// callers that miss on the same cold service wait on one lookup instead of each
-	// opening their own. resolveMu guards it.
+	// opening their own. It is keyed as undescribed is (undescribedKey), and holds at most
+	// undescribedLimit services: a service past that is not looked up (claimServiceResolution).
+	// resolveMu guards it.
 	resolveMu sync.Mutex
 	inflight  map[string]*descriptorResolution
 	// symbols holds the one running lookup per symbol name for the router's own reflection answers
-	// (lookupSymbol), keyed as undescribed is (undescribedKey). resolveMu guards it.
+	// and a request's JSON conversion (lookupSymbol), keyed as undescribed is (undescribedKey). Like
+	// inflight, it holds at most undescribedLimit names: a name past that is not looked up.
+	// resolveMu guards it.
 	symbols map[string]*symbolResolution
 
 	// place is the node's reflection, held by one lookup at a time of a name the node's service list
@@ -147,9 +152,12 @@ type GRPCDescriptorResolver struct {
 	noReflectionSince time.Time
 	// noReflectionAt is when the node's reflection last answered that it serves none, zero once it
 	// answers again. For one reflection-timeout after it the node's reflection is not asked at all
-	// (reflectionHeldOff): every name is answered as that answer was, so each new name costs the node
-	// nothing. A timeout never sets it, so a slow node's lookups are not answered this way.
+	// (reflectionHeldOff): every name is answered as that answer was. A timeout never sets it, so a
+	// slow node's lookups are not answered this way.
 	noReflectionAt time.Time
+	// listRead is closed each time a read of the node's service list succeeds, and replaced: a lookup
+	// waiting for its turn (takePlace) then checks whether the list names what it asks for.
+	listRead chan struct{}
 	// described is when a service's descriptor was last read. A method it lacks is not described:
 	// cacheServiceMethods stores every method of the service at that moment.
 	described map[string]time.Time
@@ -173,6 +181,12 @@ type GRPCDescriptorResolver struct {
 
 	listDecidesOnce  sync.Once
 	listDecidesValue bool
+
+	// held is every file the resolver holds from the node's own answers, by path: the files of the
+	// services and symbols it looked up, and their imports. A name in one of them is answered from it,
+	// with no node asked (fromHeld). heldMu guards it.
+	heldMu sync.RWMutex
+	held   map[string]*desc.FileDescriptor
 }
 
 // lookupFailure is a failed lookup and the time the service may be looked up again.
@@ -222,6 +236,7 @@ func NewGRPCDescriptorResolver(
 		undescribed: map[string]time.Time{},
 		described:   map[string]time.Time{},
 		failed:      map[string]lookupFailure{},
+		held:        map[string]*desc.FileDescriptor{},
 	}
 }
 
@@ -339,9 +354,9 @@ func (r *GRPCDescriptorResolver) MethodDescriptor(
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return nil, fmt.Errorf("gRPC method definition not used, the relay had ended: %w", ctxErr)
 			}
-			return r.fromChain(service, methodName, utils.FormatError("method not found in service", errNotDescribed,
-				utils.LogAttr("service", service),
-				utils.LogAttr("method", methodName)))
+			return r.fromChain(service, methodName, debugError("method not found in service", errNotDescribed,
+				utils.LogAttr("service", utils.FormatLongString(service, undescribedNameLimit)),
+				utils.LogAttr("method", utils.FormatLongString(methodName, undescribedNameLimit))))
 		}
 		return methodDescriptor, nil
 	}
@@ -494,16 +509,26 @@ func (r *GRPCDescriptorResolver) resolveService(service string) *descriptorResol
 // the same service twice: whichever reaches a service first owns it, and the
 // other either waits on it (a relay) or skips it (the sweep, which has other
 // services to get on with).
+//
+// The services come from requests, so at most undescribedLimit run or wait at once, keyed as the record
+// of undescribed services is (undescribedKey). A service past that is not looked up: the caller gets a
+// resolution already ended with errLookupNotMade, at once, and claimed is false.
 func (r *GRPCDescriptorResolver) claimServiceResolution(service string) (resolution *descriptorResolution, claimed bool) {
+	key := undescribedKey(service)
 	r.resolveMu.Lock()
 	defer r.resolveMu.Unlock()
 
-	if existing, ok := r.inflight[service]; ok {
+	if existing, ok := r.inflight[key]; ok {
 		return existing, false
+	}
+	if len(r.inflight) >= undescribedLimit {
+		notMade := &descriptorResolution{done: make(chan struct{}), err: errLookupNotMade}
+		close(notMade.done)
+		return notMade, false
 	}
 
 	resolution = &descriptorResolution{done: make(chan struct{})}
-	r.inflight[service] = resolution
+	r.inflight[strings.Clone(key)] = resolution
 	return resolution, true
 }
 
@@ -535,9 +560,10 @@ func (r *GRPCDescriptorResolver) publishServiceResolution(
 	// answer. The cost is a short window in which a second lookup can start while
 	// this one is finishing; the cache check in MethodDescriptor makes that a
 	// no-op as soon as one of them succeeds.
+	key := undescribedKey(service)
 	r.resolveMu.Lock()
-	if r.inflight[service] == resolution {
-		delete(r.inflight, service)
+	if r.inflight[key] == resolution {
+		delete(r.inflight, key)
 	}
 	r.resolveMu.Unlock()
 
@@ -596,12 +622,14 @@ func (r *GRPCDescriptorResolver) lookupService(service string) (*desc.ServiceDes
 		}
 		return asServiceDescriptor(descriptor, service)
 	}
+	if descriptor, held := r.fromHeld(service); held {
+		return asServiceDescriptor(descriptor, service)
+	}
 
-	// A service the node's list holds is asked for at once; any other name waits until no other such
+	// A service the node's list names is asked for at once; any other name waits until no other such
 	// lookup is asking the node (askNode).
-	vouched := r.nodeListed(service)
 	var serviceDescriptor *desc.ServiceDescriptor
-	err := r.askNode(service, vouched, func(ctx context.Context, cl *grpcreflect.Client) error {
+	err := r.askNode(service, func(ctx context.Context, cl *grpcreflect.Client) error {
 		// Where the node's reflection is its whole descriptor source (listDecides), the node's own
 		// service list says whether it describes the service. The list is read on this same
 		// reflection stream, so a cold lookup still opens one stream, and reused for one
@@ -609,8 +637,12 @@ func (r *GRPCDescriptorResolver) lookupService(service string) (*desc.ServiceDes
 		// asks the node for it (claimUnlistedLookup), so a service the node describes but leaves out
 		// of its list is found; any other such lookup before the next read is answered without
 		// asking the node.
-		if !vouched && r.listDecides() {
-			if listed, known := r.nodeListsService(ctx, cl, service); known && !listed && !r.claimUnlistedLookup() {
+		if r.listDecides() && !r.nodeListed(service) {
+			listed, known := r.nodeListsService(ctx, cl, service)
+			if r.reflectionHeldOff() {
+				return errNoReflectionRemembered
+			}
+			if known && !listed && !r.claimUnlistedLookup() {
 				return fmt.Errorf("%w: service %s is not in the node's service list", errNotDescribed, service)
 			}
 		}
@@ -630,7 +662,7 @@ func (r *GRPCDescriptorResolver) lookupService(service string) (*desc.ServiceDes
 			utils.LogAttr("reflection-timeout", r.grpcConfig.GetReflectionTimeout()),
 		}
 		if definitelyNotDescribed(err) || errors.Is(err, errLookupNotMade) {
-			return nil, utils.FormatDebugErr("failed to find service descriptor", err, attributes...)
+			return nil, debugError("failed to find service descriptor", err, attributes...)
 		}
 		return nil, utils.FormatWarning("failed to find service descriptor", err, attributes...)
 	}
@@ -683,20 +715,23 @@ func (r *GRPCDescriptorResolver) fromDescriptorSet(name string) (descriptor desc
 //
 //   - For one reflection-timeout after the node's reflection answered that it serves none, the node is
 //     not asked: the lookup gets errNoReflectionRemembered (reflectionHeldOff).
-//   - Unless the node's service list holds the name (vouched), the lookup first waits, for at most one
+//   - Unless the node's service list names it, the lookup first waits, for at most one
 //     reflection-timeout, until no other such lookup is asking the node (takePlace). One that waits
-//     longer is not made (errLookupNotMade). So the node carries one such lookup at a time, however
-//     many names are asked, and a node whose reflection never answers in time one such stream. A
-//     lookup that learns, once it has its place, that the node answered meanwhile that it serves no
-//     reflection does not ask it either.
+//     longer is not made (errLookupNotMade). So the node carries one such lookup at a time per
+//     resolver, however many names are asked, and a node whose reflection never answers in time one
+//     such stream. A lookup that learns, once it has its place, that the node answered meanwhile that
+//     it serves no reflection does not ask it either.
 //
-// A service the node lists is not bounded this way: its lookups are bounded by the list.
-func (r *GRPCDescriptorResolver) askNode(name string, vouched bool, ask func(ctx context.Context, cl *grpcreflect.Client) error) error {
+// A service the node lists is not bounded this way: its lookups are bounded by the list. So that the
+// list can say so wherever it does not decide (a "hybrid" url with a descriptor set), the first lookup
+// to have its place reads it, on a session of its own, until a read succeeds; it is never used to
+// refuse there. A lookup waiting for its turn is let through as soon as a list read names it.
+func (r *GRPCDescriptorResolver) askNode(name string, ask func(ctx context.Context, cl *grpcreflect.Client) error) error {
 	if r.reflectionHeldOff() {
 		return errNoReflectionRemembered
 	}
-	if !vouched {
-		release, err := r.takePlace()
+	if !r.nodeListed(name) {
+		release, err := r.takePlace(name)
 		if err != nil {
 			return err
 		}
@@ -721,13 +756,21 @@ func (r *GRPCDescriptorResolver) askNode(name string, vouched bool, ask func(ctx
 			return err
 		}
 		// The log line names the node; the error does not, since a relay's error can reach
-		// its caller.
-		utils.FormatError("gRPC get connection failed for descriptor lookup", err,
+		// its caller. A warning: the router's pool had no client for the lookup, which the lookup's
+		// own bounds keep to one a time for names the node does not list.
+		utils.FormatWarning("gRPC get connection failed for descriptor lookup", err,
 			utils.LogAttr("name", utils.FormatLongString(name, undescribedNameLimit)),
 			utils.LogAttr("url", r.url))
 		return fmt.Errorf("%w for descriptor lookup: %w", errDescriptorBorrowFailed, err)
 	}
 	defer release()
+
+	if !r.listDecides() && r.listNeverRead() {
+		r.readListToVouch(conn, name)
+		if r.reflectionHeldOff() {
+			return errNoReflectionRemembered
+		}
+	}
 
 	// The client runs on a recorder of its streams' trailers, where a node that limits lookups names
 	// its wait.
@@ -751,19 +794,57 @@ func (r *GRPCDescriptorResolver) askNode(name string, vouched bool, ask func(ctx
 }
 
 // takePlace waits, for at most one reflection-timeout, until no other lookup of a name the node's list
-// does not hold is asking the node's reflection, and holds that place until release. errLookupNotMade
-// when the wait runs out, or when the owner's lifetime ends first.
-func (r *GRPCDescriptorResolver) takePlace() (release func(), err error) {
+// does not hold is asking the node's reflection, and holds that place until release. A read of the
+// node's list that names name while it waits lets it through without the place (release is then a
+// no-op). errLookupNotMade when the wait runs out, or when the owner's lifetime ends first.
+func (r *GRPCDescriptorResolver) takePlace(name string) (release func(), err error) {
 	wait := time.NewTimer(r.grpcConfig.GetReflectionTimeout())
 	defer wait.Stop()
-	select {
-	case r.place <- struct{}{}:
-		return func() { <-r.place }, nil
-	case <-wait.C:
-		return nil, errLookupNotMade
-	case <-r.lifetime.Done():
-		return nil, errLookupNotMade
+	for {
+		listRead := r.listReadSignal()
+		select {
+		case r.place <- struct{}{}:
+			return func() { <-r.place }, nil
+		case <-listRead:
+			if r.nodeListed(name) {
+				return func() {}, nil
+			}
+		case <-wait.C:
+			return nil, errLookupNotMade
+		case <-r.lifetime.Done():
+			return nil, errLookupNotMade
+		}
 	}
+}
+
+// listReadSignal returns the channel the next successful read of the node's list closes.
+func (r *GRPCDescriptorResolver) listReadSignal() <-chan struct{} {
+	r.memoryMu.Lock()
+	defer r.memoryMu.Unlock()
+	if r.listRead == nil {
+		r.listRead = make(chan struct{})
+	}
+	return r.listRead
+}
+
+// listNeverRead reports whether no read of the node's list has succeeded, and none failed within the
+// last reflection-timeout.
+func (r *GRPCDescriptorResolver) listNeverRead() bool {
+	memory := r.memoryFor()
+	r.memoryMu.Lock()
+	defer r.memoryMu.Unlock()
+	return r.listed == nil && (r.listedAt.IsZero() || time.Since(r.listedAt) >= memory)
+}
+
+// readListToVouch reads the node's service list on conn, on a session and a reflection-timeout of its
+// own, so the list can name services wherever it does not decide (askNode). Its answer is recorded as
+// any read's is (nodeListsService).
+func (r *GRPCDescriptorResolver) readListToVouch(conn grpc.ClientConnInterface, name string) {
+	ctx, cancel := context.WithTimeout(r.lifetime, r.grpcConfig.GetReflectionTimeout())
+	defer cancel()
+	cl := grpcreflect.NewClientAuto(ctx, conn)
+	defer cl.Reset()
+	r.nodeListsService(ctx, cl, name)
 }
 
 // nodeListed reports whether the node's service list, at its last successful read, held service: a
@@ -795,17 +876,23 @@ func (r *GRPCDescriptorResolver) noteNodeServesNoReflection() {
 	r.noReflectionAt = now
 }
 
-// lookupSymbol finds the file declaring name on the node, for a name the router's reflection snapshot
-// does not hold (the router's own reflection answers, and its gRPC listener's reading of requests). It
-// keeps the resolver's rules: the url's descriptor set answers first, a running lookup of the name is
-// shared by everyone who asks for it meanwhile, and the node's reflection is asked under askNode's
-// bounds. The lookup runs on its own budget and keeps running for the others when a caller's ctx
-// ends; the caller waits only as long as its ctx allows.
+// lookupSymbol finds the file declaring name, for a name the router's reflection snapshot does not hold
+// (the router's own reflection answers, and its gRPC listener's reading of requests) and for a type a
+// request's JSON names (resolverSource). It keeps the resolver's rules: the url's descriptor set and
+// the files the resolver holds answer first, a running lookup of the name is shared by everyone who
+// asks for it meanwhile, at most undescribedLimit names run or wait at once (a name past that is not
+// looked up), and the node's reflection is asked under askNode's bounds. The lookup runs on its own
+// budget and keeps running for the others when a caller's ctx ends; the caller waits only as long as
+// its ctx allows.
 func (r *GRPCDescriptorResolver) lookupSymbol(ctx context.Context, name string) (protoreflect.FileDescriptor, error) {
 	key := undescribedKey(name)
 	r.resolveMu.Lock()
 	resolution, running := r.symbols[key]
 	if !running {
+		if len(r.symbols) >= undescribedLimit {
+			r.resolveMu.Unlock()
+			return nil, errLookupNotMade
+		}
 		resolution = &symbolResolution{done: make(chan struct{})}
 		key = strings.Clone(key)
 		r.symbols[key] = resolution
@@ -853,16 +940,96 @@ func (r *GRPCDescriptorResolver) findSymbol(name string) (protoreflect.FileDescr
 		}
 		return descriptor.GetFile().UnwrapFile(), nil
 	}
+	if descriptor, held := r.fromHeld(name); held {
+		return descriptor.GetFile().UnwrapFile(), nil
+	}
 	var file protoreflect.FileDescriptor
-	err := r.askNode(name, r.nodeListed(name), func(_ context.Context, cl *grpcreflect.Client) error {
+	err := r.askNode(name, func(_ context.Context, cl *grpcreflect.Client) error {
 		descriptor, err := rpcInterfaceMessages.DescriptorSourceFromServer(cl).FindSymbol(name)
 		if err != nil {
 			return err
 		}
+		r.hold(descriptor.GetFile())
 		file = descriptor.GetFile().UnwrapFile()
 		return nil
 	})
 	return file, err
+}
+
+// fromHeld answers name from what the resolver already holds, with no node asked: the files of the
+// node's own answers (held), and the well-known types under google/protobuf/, which the router links
+// and which every node's build matches (oneBuild reads them as one build).
+func (r *GRPCDescriptorResolver) fromHeld(name string) (desc.Descriptor, bool) {
+	r.heldMu.RLock()
+	for _, file := range r.held {
+		if descriptor := file.FindSymbol(name); descriptor != nil {
+			r.heldMu.RUnlock()
+			return descriptor, true
+		}
+	}
+	r.heldMu.RUnlock()
+
+	known, err := protoregistry.GlobalFiles.FindDescriptorByName(protoreflect.FullName(name))
+	if err != nil || !strings.HasPrefix(known.ParentFile().Path(), "google/protobuf/") {
+		return nil, false
+	}
+	file, err := desc.WrapFile(known.ParentFile())
+	if err != nil {
+		return nil, false
+	}
+	descriptor := file.FindSymbol(name)
+	return descriptor, descriptor != nil
+}
+
+// hold adds file and its imports to what the resolver holds (fromHeld). The files are the node's own,
+// so how many there are is bounded by what the node describes.
+func (r *GRPCDescriptorResolver) hold(file *desc.FileDescriptor) {
+	r.heldMu.Lock()
+	defer r.heldMu.Unlock()
+	pending := []*desc.FileDescriptor{file}
+	for len(pending) > 0 {
+		next := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		if _, found := r.held[next.GetName()]; found {
+			continue
+		}
+		r.held[next.GetName()] = next
+		pending = append(pending, next.GetDependencies()...)
+	}
+}
+
+// heldExtensionsOf returns the extensions of typeName the held files declare.
+func (r *GRPCDescriptorResolver) heldExtensionsOf(typeName string) []*desc.FieldDescriptor {
+	r.heldMu.RLock()
+	defer r.heldMu.RUnlock()
+	var extensions []*desc.FieldDescriptor
+	var walk func(messages []*desc.MessageDescriptor)
+	walk = func(messages []*desc.MessageDescriptor) {
+		for _, message := range messages {
+			for _, extension := range message.GetNestedExtensions() {
+				if extension.GetOwner().GetFullyQualifiedName() == typeName {
+					extensions = append(extensions, extension)
+				}
+			}
+			walk(message.GetNestedMessageTypes())
+		}
+	}
+	for _, file := range r.held {
+		for _, extension := range file.GetExtensions() {
+			if extension.GetOwner().GetFullyQualifiedName() == typeName {
+				extensions = append(extensions, extension)
+			}
+		}
+		walk(file.GetMessageTypes())
+	}
+	return extensions
+}
+
+// debugError logs description and err at debug and returns the error FormatError would, without its
+// error line: for an answer a caller's request can produce, which the request's own record covers.
+func debugError(description string, err error, attributes ...utils.Attribute) error {
+	utils.FormatDebug(description, append(attributes, utils.LogAttr("error", err.Error()))...)
+	return utils.FormatErrorSilent(description, err, attributes...)
 }
 
 // cacheServiceMethods stores every method of a resolved service under
@@ -874,6 +1041,7 @@ func (r *GRPCDescriptorResolver) cacheServiceMethods(serviceDescriptor *desc.Ser
 	for _, method := range serviceDescriptor.GetMethods() {
 		r.cache.Store(service+"."+method.GetName(), method)
 	}
+	r.hold(serviceDescriptor.GetFile())
 	if r.share.Load() {
 		r.shareMu.Lock()
 		if r.lifetime.Err() == nil {
@@ -1103,6 +1271,10 @@ func (r *GRPCDescriptorResolver) noteServiceList(services []string) {
 	defer r.memoryMu.Unlock()
 	r.listed, r.listedAt, r.listKnown, r.listAsked = listed, time.Now(), true, false
 	r.noReflectionSince, r.noReflectionAt = time.Time{}, time.Time{}
+	if r.listRead != nil {
+		close(r.listRead)
+	}
+	r.listRead = make(chan struct{})
 	for service := range listed {
 		delete(r.undescribed, undescribedKey(service))
 	}
@@ -1151,7 +1323,13 @@ func (r *GRPCDescriptorResolver) nodeListsService(ctx context.Context, cl *grpcr
 		close(running)
 
 		if err != nil {
-			utils.FormatDebug("gRPC service list not read, looking the symbol up instead",
+			// The node's answer that it serves no reflection is recorded as the warm-up sweep's is
+			// (askNode then asks it nothing more for one reflection-timeout); any other failure leaves
+			// the symbol to be looked up.
+			if servesNoReflection(err) {
+				r.noteNodeServesNoReflection()
+			}
+			utils.FormatDebug("gRPC service list not read",
 				utils.LogAttr("error", err.Error()),
 				utils.LogAttr("url", r.url))
 			return false, false

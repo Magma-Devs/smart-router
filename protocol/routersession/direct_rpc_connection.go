@@ -1342,7 +1342,9 @@ func (g *GRPCDirectRPCConnection) SendRequest(
 			return nil, common.WithoutNodeAddress(utils.FormatErrorSilent("failed to get method descriptor", err,
 				utils.LogAttr("method", methodPath)), g.nodeUrl.Url)
 		}
-		return nil, common.WithoutNodeAddress(utils.FormatError("failed to get method descriptor", err,
+		// Otherwise the relay's own context ended the wait: the relay records its end, so the line is
+		// at debug.
+		return nil, common.WithoutNodeAddress(debugError("failed to get method descriptor", err,
 			utils.LogAttr("method", methodPath)), g.nodeUrl.Url)
 	}
 
@@ -1355,11 +1357,13 @@ func (g *GRPCDirectRPCConnection) SendRequest(
 
 	// Parse input data (JSON or binary proto)
 	if len(data) > 0 {
-		if err := g.parseInputMessage(ctx, data, inputMsg, conn); err != nil {
+		if err := g.parseInputMessage(ctx, data, inputMsg); err != nil {
 			// The conversion can ask the node too, for a type a google.protobuf.Any in the body
 			// names. Its error keeps none of the node's text (parseInputMessage); the node's
-			// address is taken out here as well, as from the method lookup's error above.
-			return nil, common.WithoutNodeAddress(utils.FormatError("failed to parse input message", err,
+			// address is taken out here as well, as from the method lookup's error above. The
+			// failure is the request's own (a body the method does not read) or the node's gap (a
+			// type it did not give), and the request's record says which, so the line is at debug.
+			return nil, common.WithoutNodeAddress(debugError("failed to parse input message", err,
 				utils.LogAttr("method", methodPath)), g.nodeUrl.Url)
 		}
 	}
@@ -1806,8 +1810,10 @@ func resolveServiceFrom(descriptorSource grpcurl.DescriptorSource, service strin
 
 	serviceDescriptor, ok := descriptor.(*desc.ServiceDescriptor)
 	if !ok {
-		return nil, utils.FormatError("descriptor is not a ServiceDescriptor", errNotDescribed,
-			utils.LogAttr("service", service))
+		// The name is a request's, so the line is at debug: the request's own record says the method
+		// had no definition.
+		return nil, debugError("descriptor is not a ServiceDescriptor", errNotDescribed,
+			utils.LogAttr("service", utils.FormatLongString(service, undescribedNameLimit)))
 	}
 
 	return serviceDescriptor, nil
@@ -2187,19 +2193,16 @@ func (g *GRPCDirectRPCConnection) parseInputMessage(
 	ctx context.Context,
 	data []byte,
 	msg proto.Message,
-	conn *grpc.ClientConn,
 ) error {
 	// Detect if input is JSON or binary proto
 	if isJSONRequest(data) {
 		// JSON input - use grpcurl parser. The parser resolves any message types the
 		// request references, so it needs the same descriptor source as the method
-		// lookup did — reflection-only here would defeat "file" mode (MAG-2350).
-		cl := grpcreflect.NewClientAuto(ctx, conn)
-		defer cl.Reset()
-		// The node's own lookups are watched below the descriptor source, so a hybrid source's miss,
-		// which folds the reflection error into its text, still shows that the node failed one.
-		lookups := &reflectionLookups{DescriptorSource: rpcInterfaceMessages.DescriptorSourceFromServer(cl)}
-		descriptorSource, err := rpcInterfaceMessages.DescriptorSourceForGrpcConfig(&g.nodeUrl.GrpcConfig, lookups)
+		// lookup did — reflection-only here would defeat "file" mode (MAG-2350). In "file"
+		// mode that is the protoset alone. Otherwise the types are looked up through the
+		// connection's resolver (resolverSource), which reads the descriptor set first in
+		// "hybrid" mode and asks the node under the same rules as its own lookups.
+		descriptorSource, lookups, err := g.conversionSource(ctx)
 		if err != nil {
 			return err
 		}
@@ -2230,8 +2233,10 @@ func (g *GRPCDirectRPCConnection) parseInputMessage(
 			// answers could serve it (MAG-5676). It is that node's gap, as a missing method definition
 			// is: tried on another provider. Only the lookup's status is kept, since the node's text
 			// can name its address.
-			if failed := lookups.failedLookupBehind(err); failed != nil {
-				return fmt.Errorf("%w (%s)", ErrTypeLookupFailed, status.Code(failed))
+			if lookups != nil {
+				if failed := lookups.failedLookupBehind(err); failed != nil {
+					return fmt.Errorf("%w (%s)", ErrTypeLookupFailed, status.Code(failed))
+				}
 			}
 			// The caller's mistake (MAG-5676). The parser's error is kept as text only: a cut-short
 			// body's io.ErrUnexpectedEOF must not read as a connection the node dropped.
@@ -2272,6 +2277,51 @@ func conversionContextErr(ctx context.Context) error {
 type reflectionLookups struct {
 	grpcurl.DescriptorSource
 	failed map[string]error
+}
+
+// conversionSource is the descriptor source a JSON request's conversion reads types from, and the
+// watch on the node's lookups below it: the protoset alone in "file" mode (no node is asked, and lookups
+// is nil), and otherwise the connection's resolver (resolverSource).
+func (g *GRPCDirectRPCConnection) conversionSource(ctx context.Context) (grpcurl.DescriptorSource, *reflectionLookups, error) {
+	if g.nodeUrl.GrpcConfig.GetDescriptorSource() == common.GrpcDescriptorSourceFile {
+		source, err := rpcInterfaceMessages.DescriptorSourceForGrpcConfig(&g.nodeUrl.GrpcConfig, nil)
+		return source, nil, err
+	}
+	lookups := &reflectionLookups{DescriptorSource: resolverSource{ctx: ctx, resolver: g.resolver}}
+	return lookups, lookups, nil
+}
+
+// resolverSource is a descriptor source over the connection's resolver (lookupSymbol): a type is read
+// from the descriptor set or the files the resolver holds, or looked up on the node under the
+// resolver's rules, one running lookup per name. ctx bounds the wait, not the lookup.
+type resolverSource struct {
+	ctx      context.Context
+	resolver *GRPCDescriptorResolver
+}
+
+func (s resolverSource) ListServices() ([]string, error) {
+	return nil, errors.New("the resolver lists no services")
+}
+
+func (s resolverSource) FindSymbol(fullyQualifiedName string) (desc.Descriptor, error) {
+	fd, err := s.resolver.lookupSymbol(s.ctx, fullyQualifiedName)
+	if err != nil {
+		return nil, err
+	}
+	file, err := desc.WrapFile(fd)
+	if err != nil {
+		return nil, err
+	}
+	if descriptor := file.FindSymbol(fullyQualifiedName); descriptor != nil {
+		return descriptor, nil
+	}
+	return nil, status.Errorf(codes.NotFound, "symbol not found: %s", fullyQualifiedName)
+}
+
+// AllExtensionsForType returns the extensions of typeName the resolver's held files declare. The type
+// was found first (FindSymbol), so its file and imports are among them.
+func (s resolverSource) AllExtensionsForType(typeName string) ([]*desc.FieldDescriptor, error) {
+	return s.resolver.heldExtensionsOf(typeName), nil
 }
 
 // errNoNodeDescribesTypeName is reflectionLookups' answer, given without asking the node, for a type

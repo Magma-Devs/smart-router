@@ -37,6 +37,15 @@ import (
 
 // anyHolder is a request message with a google.protobuf.Any field. A JSON body's Any names its type
 // in @type, and the conversion asks the node's reflection for that type.
+// over returns a connection to the node behind conn with g's grpc-config: a conversion's lookups go
+// through the connection's resolver.
+func over(t *testing.T, g *GRPCDirectRPCConnection, conn *grpc.ClientConn) *GRPCDirectRPCConnection {
+	t.Helper()
+	c := newGRPCConnOverServer(t, &slowReflectionServer{conn: conn})
+	c.nodeUrl.GrpcConfig = g.nodeUrl.GrpcConfig
+	return c
+}
+
 var anyHolder = sync.OnceValue(func() *desc.MessageDescriptor {
 	fdp := &descriptorpb.FileDescriptorProto{}
 	if err := prototext.Unmarshal([]byte(`
@@ -70,7 +79,7 @@ func TestGRPCParseInputMessage_ALookupTheDeadlineCutOffIsNotTheCallersMistake(t 
 		node := startSlowReflectionServer(t, 10*time.Second)
 		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 		defer cancel()
-		err := g.parseInputMessage(ctx, body, dynamic.NewMessage(anyHolder()), node.conn)
+		err := over(t, g, node.conn).parseInputMessage(ctx, body, dynamic.NewMessage(anyHolder()))
 		require.Positive(t, node.reflectionStream.Load(), "the conversion asked the node's reflection for the type")
 		require.ErrorIs(t, err, context.DeadlineExceeded)
 		require.NotErrorIs(t, err, ErrGRPCRequestNotValidJSON)
@@ -80,7 +89,7 @@ func TestGRPCParseInputMessage_ALookupTheDeadlineCutOffIsNotTheCallersMistake(t 
 		node := startSlowReflectionServer(t, 0)
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		err := g.parseInputMessage(ctx, body, dynamic.NewMessage(anyHolder()), node.conn)
+		err := over(t, g, node.conn).parseInputMessage(ctx, body, dynamic.NewMessage(anyHolder()))
 		require.Positive(t, node.reflectionStream.Load(), "the conversion asked the node's reflection for the type")
 		require.ErrorIs(t, err, ErrGRPCRequestNotValidJSON)
 	})
@@ -99,7 +108,7 @@ func TestGRPCParseInputMessage_ALookupTheNodeFailedIsNotTheCallersMistake(t *tes
 			conn, asked := startFailingReflectionServer(t, code)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			err := g.parseInputMessage(ctx, body, dynamic.NewMessage(anyHolder()), conn)
+			err := over(t, g, conn).parseInputMessage(ctx, body, dynamic.NewMessage(anyHolder()))
 			require.Positive(t, asked.Load(), "the node's reflection was asked for the type, and failed")
 			require.ErrorIs(t, err, ErrTypeLookupFailed)
 			require.NotErrorIs(t, err, ErrGRPCRequestNotValidJSON)
@@ -247,7 +256,7 @@ func TestGRPCParseInputMessage_TheFailureIsTheNodesOnlyWhenItsLookupCausedIt(t *
 		t.Helper()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		return g.parseInputMessage(ctx, body, dynamic.NewMessage(anyHolder()), conn)
+		return over(t, g, conn).parseInputMessage(ctx, body, dynamic.NewMessage(anyHolder()))
 	}
 
 	t.Run("control: a node whose reflection is complete converts the body", func(t *testing.T) {
@@ -262,8 +271,8 @@ func TestGRPCParseInputMessage_TheFailureIsTheNodesOnlyWhenItsLookupCausedIt(t *
 		wrongValue := []byte(`{"detail":{"@type":"type.googleapis.com/google.protobuf.Duration","value":5}}`)
 		conn, asked := startFailingReflectionServer(t, codes.ResourceExhausted)
 		err := convert(t, g, conn, wrongValue)
-		require.Positive(t, asked.Load(), "the node's reflection was asked for the type, and failed")
-		require.ErrorIs(t, err, ErrGRPCRequestNotValidJSON, "the parser read the type locally, so the value is the caller's")
+		require.Zero(t, asked.Load(), "the router links the well-known types, so the node is not asked for one")
+		require.ErrorIs(t, err, ErrGRPCRequestNotValidJSON, "the type was read locally, so the value is the caller's")
 		require.NotErrorIs(t, err, ErrTypeLookupFailed)
 	})
 	t.Run("hybrid mode, whose source folds the node's failure into its own miss", func(t *testing.T) {
@@ -348,7 +357,7 @@ func TestGRPCParseInputMessage_ATypeInAnAnyInsideAnAnyTheNodeFailedToLookUpIsThe
 			conn, asked := startFailingReflectionServer(t, codes.ResourceExhausted)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			err := g.parseInputMessage(ctx, []byte(tc.body), dynamic.NewMessage(tc.input), conn)
+			err := over(t, g, conn).parseInputMessage(ctx, []byte(tc.body), dynamic.NewMessage(tc.input))
 			require.Positive(t, asked.Load(), "the node's reflection was asked for the type, and failed")
 			require.ErrorIs(t, err, ErrTypeLookupFailed)
 			require.NotErrorIs(t, err, ErrGRPCRequestNotValidJSON)
@@ -512,7 +521,7 @@ func TestGRPCParseInputMessage_ATypeTheNodeFailedToLookUpIsTheNodesGapWhereverIt
 			convert := func(conn *grpc.ClientConn) error {
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
-				return g.parseInputMessage(ctx, []byte(tc.body), dynamic.NewMessage(tc.input), conn)
+				return over(t, g, conn).parseInputMessage(ctx, []byte(tc.body), dynamic.NewMessage(tc.input))
 			}
 			answering, _ := startNestedPayloadNode(t, false)
 			require.NoError(t, convert(answering), "a node whose reflection answers")
@@ -562,7 +571,7 @@ func TestGRPCParseInputMessage_AnAnyNamingATypeTheRouterLinksIsConvertedWithItsD
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			input := dynamic.NewMessage(tc.input)
-			require.NoError(t, g.parseInputMessage(ctx, []byte(tc.body), input, node))
+			require.NoError(t, over(t, g, node).parseInputMessage(ctx, []byte(tc.body), input))
 			require.Equal(t, "type.googleapis.com/google.rpc.Status", typeURL(t, tc.converted(input)))
 		})
 	}
@@ -593,7 +602,7 @@ func TestGRPCParseInputMessage_ANameNoNodeCanDescribeIsTheCallersWithoutAskingTh
 				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 				defer cancel()
 				body := []byte(`{"detail":{"@type":"type.googleapis.com/` + name.name + `","a":1}}`)
-				err := g.parseInputMessage(ctx, body, dynamic.NewMessage(anyHolder()), conn)
+				err := over(t, g, conn).parseInputMessage(ctx, body, dynamic.NewMessage(anyHolder()))
 				require.Zero(t, asked.Load(), "the node's reflection was not asked")
 				require.ErrorIs(t, err, ErrGRPCRequestNotValidJSON)
 				require.NotErrorIs(t, err, ErrTypeLookupFailed)
@@ -661,7 +670,7 @@ func TestGRPCParseInputMessage_ALookupEndedAtThePassedDeadlineIsThatDeadline(t *
 	body := []byte(`{"detail":{"@type":"type.googleapis.com/routertest.anyholder.v1.Unknown","a":1}}`)
 	node := startSlowReflectionServer(t, 0)
 	g := &GRPCDirectRPCConnection{}
-	err := g.parseInputMessage(deadlinePassedTimerPending{context.Background()}, body, dynamic.NewMessage(anyHolder()), node.conn)
+	err := over(t, g, node.conn).parseInputMessage(deadlinePassedTimerPending{context.Background()}, body, dynamic.NewMessage(anyHolder()))
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.NotErrorIs(t, err, ErrTypeLookupFailed, "the deadline, not the node's gap")
 	require.NotErrorIs(t, err, ErrGRPCRequestNotValidJSON)
