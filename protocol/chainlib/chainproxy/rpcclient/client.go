@@ -27,6 +27,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/goccy/go-json"
 
@@ -162,6 +163,9 @@ type requestOp struct {
 	// flat marks a request sent in rippled's WebSocket convention (CallContextFlat,
 	// SubscribeFlat): its error reply is read with rippledError.
 	flat bool
+	// nodeUnsub is how the node is told to end the subscription this op opens, for when its
+	// caller gives up (Subscribe sets it; see nodeUnsubscribe).
+	nodeUnsub nodeUnsubscribe
 }
 
 // newRequestOp returns the op for a request whose replies carry ids. Its resp holds one reply
@@ -203,8 +207,8 @@ func (op *requestOp) endUnclaimedSubscription(c *Client) {
 	case msg, ok := <-op.resp:
 		if ok && msg != nil && op.err == nil {
 			op.sub.Unsubscribe()
-			if method, params, known := op.nodeUnsubscribe(msg); known {
-				go c.unsubscribeOnNode(method, params)
+			if params, known := op.nodeUnsub.params(msg); known {
+				go c.unsubscribeOnNode(op.nodeUnsub.method, params)
 			}
 		}
 	default:
@@ -215,35 +219,91 @@ func (op *requestOp) endUnclaimedSubscription(c *Client) {
 // gave up (unsubscribeOnNode).
 const nodeUnsubscribeTimeout = 5 * time.Second
 
-// nodeUnsubscribe returns the request that ends op's subscription on the node, from the
-// subscribe method and the node's reply to it, for the two shapes a shared connection carries:
+// nodeUnsubscribe is how the node is told to end one subscription: method, sent with the
+// Tendermint query the subscription was opened with, or else with the subscription id the
+// node's reply carried, as the node sent it (a number stays a number). An empty method means
+// the client has none for this subscription, and the node is told nothing.
+type nodeUnsubscribe struct {
+	method string
+	query  string
+}
+
+// newNodeUnsubscribe returns how the node is told to end a subscription opened with
+// subscribeMethod (and query, for Tendermint). A caller that names the unsubscribe method
+// (SubscribeWithUnsubscribe) is taken at its word, an empty one included. For a caller that
+// names none (Subscribe), the method is derived where the name allows it:
 //
-//	subscribe method      sent with                   unsubscribe sent
-//	<ns>_subscribe        any params but a "query"    <ns>_unsubscribe [<the reply's result, as sent>]
-//	subscribe             {"query": q} (Tendermint)   unsubscribe {"query": q}
+//	subscribe method                   sent with              unsubscribe sent
+//	subscribe                          {"query": q}           unsubscribe {"query": q}
+//	<ns>_subscribe                     any other params       <ns>_unsubscribe [<id>]
+//	<x>Subscribe (Solana)                                     <x>Unsubscribe [<id>]
+//	<ns>_subscribe<X> (Substrate)                             <ns>_unsubscribe<X> [<id>]
+//	author_submitAndWatchExtrinsic                            author_unwatchExtrinsic [<id>]
 //
-// Any other subscribe, and every SubscribeFlat (XRP Ledger, whose pool closes the connection
-// instead), has no request here: known is false and the node is not told.
-func (op *requestOp) nodeUnsubscribe(reply *JsonrpcMessage) (method string, params interface{}, known bool) {
-	if op.flat {
-		return "", nil, false
+// Any other subscribe gets no method.
+func newNodeUnsubscribe(subscribeMethod, query string, named bool, unsubscribeMethod string) nodeUnsubscribe {
+	if named {
+		return nodeUnsubscribe{method: unsubscribeMethod, query: query}
 	}
-	subscribeMethod := op.sub.namespace
+	return nodeUnsubscribe{method: derivedNodeUnsubscribeMethod(subscribeMethod, query != ""), query: query}
+}
+
+// substrateExtrinsicWatch is the one Substrate subscribe whose unsubscribe no token
+// replacement reaches.
+const substrateExtrinsicWatch = "author_submitAndWatchExtrinsic"
+
+func derivedNodeUnsubscribeMethod(subscribeMethod string, tendermint bool) string {
+	if tendermint {
+		if subscribeMethod == "subscribe" {
+			return "unsubscribe"
+		}
+		return ""
+	}
 	switch {
-	case op.subId != "":
-		if subscribeMethod != "subscribe" {
-			return "", nil, false
-		}
-		return "unsubscribe", map[string]interface{}{"query": op.subId}, true
-	case strings.HasSuffix(subscribeMethod, subscribeMethodSuffix):
-		if len(reply.Result) == 0 || bytes.Equal(reply.Result, null) {
-			return "", nil, false
-		}
-		ns := strings.TrimSuffix(subscribeMethod, subscribeMethodSuffix)
-		return ns + unsubscribeMethodSuffix, []interface{}{reply.Result}, true
-	default:
-		return "", nil, false
+	case subscribeMethod == substrateExtrinsicWatch:
+		return "author_unwatchExtrinsic"
+	case strings.HasSuffix(subscribeMethod, subscribeMethodSuffix) && len(subscribeMethod) > len(subscribeMethodSuffix):
+		return strings.TrimSuffix(subscribeMethod, subscribeMethodSuffix) + unsubscribeMethodSuffix
+	case strings.HasSuffix(subscribeMethod, "Subscribe") && len(subscribeMethod) > len("Subscribe"):
+		return strings.TrimSuffix(subscribeMethod, "Subscribe") + "Unsubscribe"
 	}
+	if i := strings.Index(subscribeMethod, subscribeMethodSuffix); i > 0 {
+		rest := subscribeMethod[i+len(subscribeMethodSuffix):]
+		if rest != "" && unicode.IsUpper(rune(rest[0])) {
+			return subscribeMethod[:i] + unsubscribeMethodSuffix + rest
+		}
+	}
+	return ""
+}
+
+// params returns what the node is sent to end the subscription reply opened. known is false
+// when there is no method, or when the reply names no subscription: an id must be a JSON
+// string or number.
+func (u nodeUnsubscribe) params(reply *JsonrpcMessage) (params interface{}, known bool) {
+	if u.method == "" || reply == nil || reply.Error != nil {
+		return nil, false
+	}
+	if u.query != "" {
+		return map[string]interface{}{"query": u.query}, true
+	}
+	if !isScalarID(reply.Result) {
+		return nil, false
+	}
+	return []interface{}{reply.Result}, true
+}
+
+// isScalarID reports whether raw is a JSON string or number, the two shapes a node's
+// subscription id comes in.
+func isScalarID(raw json.RawMessage) bool {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 {
+		return false
+	}
+	switch b := raw[0]; {
+	case b == '"', b == '-', b >= '0' && b <= '9':
+		return json.Valid(raw)
+	}
+	return false
 }
 
 // unsubscribeOnNode sends the node method with params and waits up to nodeUnsubscribeTimeout
@@ -649,7 +709,21 @@ func (c *Client) Notify(ctx context.Context, method string, args ...interface{})
 // before considering the subscriber dead. The subscription Err channel will receive
 // ErrSubscriptionQueueOverflow. Use a sufficiently large buffer on the channel or ensure
 // that the channel usually has at least one reader to prevent this issue.
+//
+// A subscription whose caller gives up before it receives the reply is ended on the node with
+// the method newNodeUnsubscribe derives from method.
 func (c *Client) Subscribe(ctx context.Context, id json.RawMessage, method string, channel, params interface{}) (*ClientSubscription, *JsonrpcMessage, error) {
+	return c.subscribe(ctx, id, method, channel, params, false, "")
+}
+
+// SubscribeWithUnsubscribe is Subscribe for a caller that knows the method the node ends this
+// subscription with (the router resolves it from the chain's spec). A subscription whose caller
+// gives up is ended on the node with unsubscribeMethod; an empty one tells the node nothing.
+func (c *Client) SubscribeWithUnsubscribe(ctx context.Context, id json.RawMessage, method, unsubscribeMethod string, channel, params interface{}) (*ClientSubscription, *JsonrpcMessage, error) {
+	return c.subscribe(ctx, id, method, channel, params, true, unsubscribeMethod)
+}
+
+func (c *Client) subscribe(ctx context.Context, id json.RawMessage, method string, channel, params interface{}, named bool, unsubscribeMethod string) (*ClientSubscription, *JsonrpcMessage, error) {
 	chanVal := subscriptionChannel(channel)
 	if c.isHTTP {
 		return nil, nil, ErrNotificationsUnsupported
@@ -684,6 +758,7 @@ func (c *Client) Subscribe(ctx context.Context, id json.RawMessage, method strin
 	op := newRequestOp([]json.RawMessage{msg.ID})
 	op.sub = newClientSubscription(c, method, chanVal)
 	op.subId = subId
+	op.nodeUnsub = newNodeUnsubscribe(method, subId, named, unsubscribeMethod)
 
 	// Send the subscription request.
 	// The arrival and validity of the response is signaled on sub.quit.
