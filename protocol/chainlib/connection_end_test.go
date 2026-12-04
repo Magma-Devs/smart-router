@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net"
 	"net/http"
 	"sort"
 	"strconv"
@@ -345,10 +344,6 @@ func TestConnectionEnd_CarriesNothingTheClientSent(t *testing.T) {
 	client, _, err := websocket.DefaultDialer.Dial("ws://"+addr+"/ws?apikey=query-secret-key", header)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = client.Close() })
-	local := client.LocalAddr().String()
-	_, port, err := net.SplitHostPort(local)
-	require.NoError(t, err)
-
 	require.NoError(t, client.WriteMessage(websocket.TextMessage, []byte(`{"jsonrpc":"2.0","method":"eth_call","params":["body-secret-payload","https://user:url-secret-password@node.example/path-secret-key?key=url-secret-query"],"id":1}`)))
 	_, _, err = client.ReadMessage()
 	require.NoError(t, err)
@@ -357,10 +352,12 @@ func TestConnectionEnd_CarriesNothingTheClientSent(t *testing.T) {
 	event := onlyConnectionEnd(t, read)
 	line, err := json.Marshal(event)
 	require.NoError(t, err)
+	// The client's own address is looked for by its IP: its port alone is five digits, which the
+	// connection id or the time can hold by chance.
 	for _, secret := range []string{
 		"header-secret-token", "header-secret-key", "203.0.113.7", "origin-secret", "query-secret-key",
 		"body-secret-payload", "url-secret-password", "path-secret-key", "url-secret-query", "node.example",
-		"close-secret-text", "127.0.0.1", port, addr,
+		"close-secret-text", "127.0.0.1", addr,
 	} {
 		require.NotContains(t, string(line), secret)
 	}
