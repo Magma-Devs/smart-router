@@ -162,9 +162,12 @@ func TestPerRequestNarrative_OnlyRelayEndAtInfo_MAG6012(t *testing.T) {
 	})
 }
 
-// narrativeLevels names each per-request INFO-era narrative call site and the function that writes
-// it. The demoted lines are FormatDebug (or the helper that writes FormatDebug); the lines still
-// read elsewhere stay FormatInfo. The test fails when a line's level or message moves.
+// narrativeLevels names each per-request narrative and failure-restatement call site and the
+// function that writes it. The demoted lines are FormatDebug (or a helper that writes at debug); an
+// error a function returns and its caller logs is built with FormatErrorSilent, which returns
+// FormatError's text and writes no line; the lines still read elsewhere, and each WARN or ERROR
+// restatement no other WARN or ERROR line of the same failure stands in for, keep their level. The
+// test fails when a line's level or message moves.
 var narrativeLevels = []struct{ file, message, function string }{
 	{"protocol/chainlib/jsonRPC.go", "Consumer received a new JSON-RPC request", "FormatDebug"},
 	{"protocol/chainlib/rest.go", "Consumer received a new REST non-POST request", "FormatDebug"},
@@ -183,6 +186,11 @@ var narrativeLevels = []struct{ file, message, function string }{
 	{"protocol/relaycore/relay_processor.go", "✅ [Quorum] CONSENSUS REACHED", "FormatDebug"},
 	{"protocol/relaycore/relay_processor.go", "✅ [ProcessingResult] Quorum formed with success responses", "FormatDebug"},
 
+	// Failure restatements another line of the same failure stands in for.
+	{"protocol/rpcsmartrouter/rpcsmartrouter_server.go", "endpoint produced no response before the budget ran out", "FormatDebug"},
+	{"protocol/metrics/rpcconsumer_logs.go", "UniqueGuidResponseForError", "FormatDebugErr"},
+	{"protocol/chainlib/chainproxy/rpcInterfaceMessages/jsonRPCMessage.go", "failed unmarshaling JsonrpcMessage", "FormatErrorSilent"},
+
 	// Still read elsewhere, or not covered by relay_end.
 	{"protocol/rpcsmartrouter/rpcsmartrouter_server.go", "skipping endpoint due to consistency check", "FormatInfo"},
 	{"protocol/chainlib/grpc.go", "in <<< GRPC stream subscribe", "FormatInfo"},
@@ -192,6 +200,23 @@ var narrativeLevels = []struct{ file, message, function string }{
 	{"protocol/relaycore/relay_processor.go", "cross-validation failed: agreement threshold not reached", "FormatInfo"},
 	{"protocol/relaycore/relay_processor.go", "❌ [Quorum] FAILED - Majority count is less than required quorum size", "FormatInfo"},
 	{"protocol/relaycore/relay_processor.go", "cross-validation failed: group-diversity requirement not met", "FormatInfo"},
+	// WARN and ERROR restatements with no other WARN or ERROR line for the same failure:
+	// smartrouter_warn_error_lines counts them by message until a relay_end-by-error series exists.
+	{"protocol/relaycore/unified_relay_state_machine.go", "Relay processing timeout expired", "FormatWarning"},
+	{"protocol/relaycore/unified_relay_state_machine.go", "Circuit breaker: all providers exhausted, stopping new attempts — relays already in flight may still answer", "FormatWarning"},
+	{"protocol/chainlib/chainproxy/rpcclient/handler.go", "Unsolicited RPC response", "FormatWarning"},
+	{"protocol/chainlib/base_chain_parser.go", "API was found on a different connection type", "FormatWarning"},
+	{"protocol/chainlib/proxy_http.go", "Received invalid status code", "FormatWarning"},
+	{"protocol/chainlib/node_error_handler.go", "provider node error", "LogCodedError"},
+	{"protocol/parser/parser.go", "blockParsing - rpcInput is error", "FormatError"},
+	// The ERROR line that stands in for "failed unmarshaling JsonrpcMessage".
+	{"protocol/chainlib/chain_fetcher.go", "failed creating NewParsableRPCInput from CustomParsingMessage", "FormatError"},
+}
+
+// deletedRestatements are written nowhere: the WARN "all selectable providers failed consistency
+// validation; serving from stale fallback" of the same request stands in for the first.
+var deletedRestatements = []struct{ file, message string }{
+	{"protocol/rpcsmartrouter/rpcsmartrouter_server.go", "consistency fallback accepted stale endpoint batch"},
 }
 
 // callsWithMessage returns the name of each function called with message as its first argument in
@@ -231,6 +256,9 @@ func TestPerRequestNarrative_Levels_MAG6012(t *testing.T) {
 		for _, function := range functions {
 			require.Equal(t, line.function, function, "%q in %s, tc #%d", line.message, line.file, i)
 		}
+	}
+	for i, line := range deletedRestatements {
+		require.Empty(t, callsWithMessage(t, filepath.Join("..", "..", line.file), line.message), "%q is written in %s, tc #%d", line.message, line.file, i)
 	}
 
 	// The REST POST and GraphQL received lines are written by logReceivedWithSeedAfterDapp.
@@ -281,4 +309,117 @@ func TestPerRequestNarrative_GRPCCallerIDsAtInfo_MAG6012(t *testing.T) {
 	for _, record := range utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 200000) {
 		require.NotContains(t, string(record), `"message":"in <<< GRPC Relay "`, "the request line is written at --log-level info")
 	}
+}
+
+// failureRestatements are the lines that restate a failed relay's facts and are debug: relay_end
+// records them, and another WARN or ERROR line of the same failure stands in for each.
+var failureRestatements = map[string]bool{
+	"UniqueGuidResponseForError":                              true,
+	"endpoint produced no response before the budget ran out": true,
+	"consistency fallback accepted stale endpoint batch":      true,
+}
+
+// TestFailedRequest_OnlyRelayEndAtInfo_MAG6012: a relay through a router's JSON-RPC listener that
+// every upstream answers 503 writes, at --log-level info, its relay_end, its ERROR failure line
+// ("jsonrpc http"), and none of the restatements that line stands in for. At debug it writes them,
+// at debug.
+func TestFailedRequest_OnlyRelayEndAtInfo_MAG6012(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	t.Cleanup(func() { utils.SetGlobalLoggingLevel("debug") })
+	read := captureRelayEnds(t)
+
+	server := newRelayEndServer(t, "ETH1", spectypes.APIInterfaceJsonRPC, ethJsonRPCParser(t),
+		relayEndNode{"node-a", relayEndReply(http.StatusServiceUnavailable, relayEndNodeDown, 0)},
+		relayEndNode{"node-b", relayEndReply(http.StatusServiceUnavailable, relayEndNodeDown, 0)})
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	require.NoError(t, err)
+	endpoint := &routersession.RPCEndpoint{NetworkAddress: "127.0.0.1:0", ChainID: "ETH1", ApiInterface: spectypes.APIInterfaceJsonRPC, HealthCheckPath: common.DEFAULT_HEALTH_PATH}
+	listener := chainlib.NewJrpcChainListener(ctx, endpoint, server, nil, logs, nil, NewNoOpWSSubscriptionManager("ETH1", spectypes.APIInterfaceJsonRPC))
+	go listener.Serve(ctx, common.ConsumerCmdFlags{})
+	t.Cleanup(func() {
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer shutdownCancel()
+		_ = listener.Shutdown(shutdownCtx)
+	})
+	require.Eventually(t, func() bool { return listener.GetListeningAddress() != "" }, 3*time.Second, time.Millisecond)
+	address := listener.GetListeningAddress()
+
+	// relay sends one request at level and returns its relay_end and every other line of it.
+	relay := func(t *testing.T, level string) (map[string]any, []map[string]any) {
+		t.Helper()
+		utils.SetGlobalLoggingLevel(level)
+		utils.ClearDebugLogBuffer()
+		requestID := "req-mag6012-failed-" + level
+		request, err := http.NewRequest(http.MethodPost, "http://"+address+"/", bytes.NewBufferString(relayEndRead))
+		require.NoError(t, err)
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("X-Request-Id", requestID)
+		response, err := http.DefaultClient.Do(request)
+		require.NoError(t, err)
+		_ = response.Body.Close()
+		require.Equal(t, http.StatusServiceUnavailable, response.StatusCode, "the client gets the upstreams' own status")
+
+		var event map[string]any
+		for _, line := range read() {
+			var fields map[string]any
+			require.NoError(t, json.Unmarshal([]byte(line), &fields))
+			if fields["request_id"] == requestID {
+				require.Nil(t, event, "one relay_end per relay")
+				event = fields
+			}
+		}
+		require.NotNil(t, event, "the relay's relay_end, at %s", level)
+		guid, _ := event["GUID"].(string)
+		require.NotEmpty(t, guid)
+		mine := `"GUID":"` + guid + `"`
+		var lines []map[string]any
+		for _, record := range utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 200000) {
+			if !bytes.Contains(record, []byte(mine)) {
+				continue
+			}
+			var fields map[string]any
+			require.NoError(t, json.Unmarshal(record, &fields))
+			if fields["event"] != "relay_end" {
+				lines = append(lines, fields)
+			}
+		}
+		return event, lines
+	}
+
+	t.Run("info", func(t *testing.T) {
+		event, lines := relay(t, "info")
+		require.NotEqual(t, relayOutcomeOK, event["outcome"])
+		require.NotEmpty(t, event["error"], "relay_end carries the failure")
+		attempts, isList := event["attempts"].([]any)
+		require.True(t, isList, "relay_end lists the failed attempts")
+		require.Len(t, attempts, 2)
+		failureLine := false
+		for _, line := range lines {
+			message, _ := line["message"].(string)
+			require.False(t, failureRestatements[message], "%q is written at --log-level info", message)
+			_, isNarrative := perRequestNarrative[message]
+			require.False(t, isNarrative, "%q is written at --log-level info", message)
+			if message == "jsonrpc http" {
+				failureLine = true
+				require.Equal(t, "error", line["level"], "the failure line stays ERROR")
+			}
+		}
+		require.True(t, failureLine, "the ERROR failure line that stands in for the restatements")
+	})
+
+	t.Run("debug", func(t *testing.T) {
+		_, lines := relay(t, "debug")
+		seen := false
+		for _, line := range lines {
+			if line["message"] == "UniqueGuidResponseForError" {
+				seen = true
+				require.Equal(t, "debug", line["level"])
+			}
+		}
+		require.True(t, seen, "the failed relay writes UniqueGuidResponseForError at debug")
+	})
 }
