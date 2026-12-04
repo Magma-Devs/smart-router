@@ -423,6 +423,9 @@ func (c *Client) BatchCallContext(ctx context.Context, b []BatchElemWithId, stri
 	var (
 		msgs = make([]*JsonrpcMessage, len(b))
 		byID = make(map[string]int, len(b))
+		// taken holds each id sent by JSON value (batchIDKey), which a reply is matched by: two
+		// elements whose ids differ only in their encoding ("a" and "\u0061") are one id there.
+		taken = make(map[string]struct{}, len(b))
 	)
 	op := &requestOp{
 		ids:  make([]json.RawMessage, len(b)),
@@ -454,17 +457,16 @@ func (c *Client) BatchCallContext(ctx context.Context, b []BatchElemWithId, stri
 		if id != nil {
 			msg.ID = id
 		}
-		_, exists := byID[string(msg.ID)]
+		_, exists := taken[batchIDKey(msg.ID)]
 		if exists {
 			nextID := c.nextID()
-			for _, exists := byID[string(nextID)]; exists; _, exists = byID[string(nextID)] {
+			for _, exists := taken[batchIDKey(nextID)]; exists; _, exists = taken[batchIDKey(nextID)] {
 				nextID = c.nextID() // in case the user specified something nextID also tries to send
 			}
 			msg.ID = nextID
-			byID[string(msg.ID)] = i
-		} else {
-			byID[string(msg.ID)] = i
 		}
+		taken[batchIDKey(msg.ID)] = struct{}{}
+		byID[string(msg.ID)] = i
 		msgs[i] = msg
 		op.ids[i] = msg.ID
 	}
