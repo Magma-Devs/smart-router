@@ -2,11 +2,16 @@ package rpcsmartrouter
 
 import (
 	"encoding/json"
+	"net/http"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/magma-Devs/smart-router/protocol/metrics"
+	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
+	"github.com/magma-Devs/smart-router/protocol/relaycore"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils"
 	"github.com/magma-Devs/smart-router/utils/rand"
@@ -84,6 +89,71 @@ func TestMissingAddon_WritesNoProvidersForAddonBesideRelayEnd(t *testing.T) {
 			// One line per request, whatever the number of selection attempts: the alert counts requests.
 			require.Equal(t, map[string]int{"No Providers For Addon": 1}, written,
 				"beside relay_end, the request writes only `No Providers For Addon` at info, once")
+		})
+	}
+}
+
+// A request whose add-on one provider serves, and that provider fails, ends on that provider's
+// answer: the client gets the node's error or the router's reply to a failed attempt. The retry
+// that follows finds no other provider for the add-on and returns `No Providers For Addon`, but the
+// request did not end on it, so it writes no such line: the alert counts requests no provider of
+// the add-on answered.
+func TestAddonProviderFails_WritesNoNoProvidersForAddon(t *testing.T) {
+	rand.InitRandomSeed()
+	eth := ethJsonRPCParser(t)
+	const body = `{"jsonrpc":"2.0","method":"debug_traceTransaction","params":["0x5c504ed432cb51138bcf09aa5e8a410dd4a1e204ef84bfed1be16dfba1b22060"],"id":1}`
+	cases := []struct {
+		name    string
+		handler http.HandlerFunc
+		reply   string // the client's reply when the node answered, else ""
+		err     string // the client's error when it did not, else ""
+	}{
+		{name: "a node error", handler: relayEndReply(200, relayEndNodeDown, 0), reply: relayEndNodeDown},
+		{name: "an HTTP 500", handler: relayEndReply(500, "oops", 0), err: "failed processing responses from RPC endpoints"},
+	}
+	for index, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			utils.SetGlobalLoggingLevel("info")
+			t.Cleanup(func() { utils.SetGlobalLoggingLevel("debug") }) // utils' package default
+			utils.EnableDebugLogBuffer(200000)
+			t.Cleanup(utils.DisableDebugLogBuffer)
+
+			optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "ETH1")
+			rpcEndpoint := &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: spectypes.APIInterfaceJsonRPC}
+			csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+			tracer, _ := relayEndProvider(t, relayEndNode{"node-debug", tc.handler})
+			tracer.Endpoints[0].Addons = map[string]struct{}{"debug": {}}
+			plain, _ := relayEndProvider(t, relayEndNode{"node-plain", relayEndReply(200, relayEndBalance, 0)})
+			require.NoError(t, csm.UpdateAllProviders(1, map[uint64]*routersession.ConsumerSessionsWithProvider{0: tracer, 1: plain}, nil))
+			csm.SetConfiguredProviderNames([]string{"node-debug", "node-plain"})
+			logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+			require.NoError(t, err)
+			server := &RPCSmartRouterServer{listenEndpoint: rpcEndpoint, chainParser: eth, consistencyConfig: relaycore.DefaultConsistencyValidationConfig(), sessionManager: csm, rpcSmartRouterLogs: logs}
+
+			guid := uint64(6074_100 + index)
+			result, err := sendRelayEnd(t, server, guid, relayEndShortWait, "", body)
+			if tc.reply != "" {
+				require.NoError(t, err)
+				require.JSONEq(t, tc.reply, string(result.Reply.Data), "the client gets the node's answer")
+			} else {
+				require.ErrorContains(t, err, tc.err, "the client gets the failed attempt's error")
+				require.NotContains(t, err.Error(), "No Providers For Addon")
+			}
+
+			mine := `"GUID":"` + strconv.FormatUint(guid, 10) + `"`
+			retried := false
+			for _, raw := range utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 200000) {
+				if !strings.Contains(string(raw), mine) {
+					continue
+				}
+				var record struct{ Message string }
+				require.NoError(t, json.Unmarshal(raw, &record), "%s", raw)
+				require.NotEqual(t, "No Providers For Addon", record.Message, "the request ended on the provider's answer: %s", raw)
+				if strings.HasPrefix(record.Message, "Circuit breaker: all providers exhausted") {
+					retried = true
+				}
+			}
+			require.True(t, retried, "the retry after the failure found no provider for the add-on")
 		})
 	}
 }

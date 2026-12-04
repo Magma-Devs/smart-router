@@ -9,7 +9,8 @@ import (
 // noProvidersForAddonError is selection's refusal of a request whose add-on no provider serves.
 // Its text is the `No Providers For Addon` error the client reads, and it unwraps to
 // PairingListEmptyError. Every selection attempt returns one; the request writes the line once,
-// when it ends on it (writeNoProvidersForAddon), so the alert that counts the line counts requests.
+// when it ends on it with no reply from any provider (writeNoProvidersForAddon), so the alert that
+// counts the line counts requests no provider of the add-on answered.
 type noProvidersForAddonError struct {
 	error
 	cause error
@@ -27,7 +28,9 @@ func newNoProvidersForAddonError(cause error, attrs ...utils.Attribute) error {
 func (e *noProvidersForAddonError) Unwrap() error { return e.error }
 
 // writeNoProvidersForAddon writes `No Providers For Addon` at ERROR for a request that ended on
-// that refusal, with the fields of the attempt that returned it. Any other error writes nothing.
+// that refusal, with the fields of the attempt that returned it. SendParsedRelay calls it only
+// when no attempt has a result: a request whose add-on provider answered, even with an error, ends
+// on that answer. Any other error writes nothing.
 func writeNoProvidersForAddon(err error) {
 	var refusal *noProvidersForAddonError
 	if errors.As(err, &refusal) {
