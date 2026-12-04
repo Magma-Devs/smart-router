@@ -162,6 +162,15 @@ type requestOp struct {
 	flat bool
 }
 
+// newRequestOp returns the op for a request whose replies carry ids. Its resp holds one reply
+// per id, and dispatch sends each reply at most once (handleResponse drops the id first), so
+// dispatch's send never waits on the caller. A caller whose context ended as its reply arrived
+// receives nothing; an unbuffered send would stop dispatch, and every call on the connection
+// and Close with it, for good (MAG-6043).
+func newRequestOp(ids []json.RawMessage) *requestOp {
+	return &requestOp{ids: ids, resp: make(chan *JsonrpcMessage, len(ids))}
+}
+
 func (op *requestOp) wait(ctx context.Context, c *Client) (*JsonrpcMessage, error) {
 	select {
 	case <-ctx.Done():
@@ -172,9 +181,29 @@ func (op *requestOp) wait(ctx context.Context, c *Client) (*JsonrpcMessage, erro
 			case <-c.closing:
 			}
 		}
+		op.endUnclaimedSubscription()
 		return nil, ctx.Err()
 	case resp := <-op.resp:
 		return resp, op.err
+	}
+}
+
+// endUnclaimedSubscription ends the subscription a subscribe's reply started after its caller
+// gave up. It runs once dispatch has taken the op's timeout, or has quit: no reply for the op
+// can arrive after that, so a reply in resp is the only one there will be. Its subscription is
+// running and registered, and nobody holds it. Unsubscribe stops its forwarding and drops its
+// dispatch entry. The node is not told, as Unsubscribe never tells it: which method ends a
+// subscription on the node is the caller's to know.
+func (op *requestOp) endUnclaimedSubscription() {
+	if op.sub == nil {
+		return
+	}
+	select {
+	case msg, ok := <-op.resp:
+		if ok && msg != nil && op.err == nil {
+			op.sub.Unsubscribe()
+		}
+	default:
 	}
 }
 
@@ -324,7 +353,7 @@ func (c *Client) CallContext(ctx context.Context, id json.RawMessage, method str
 		msg.ID = c.nextID()
 	}
 
-	op := &requestOp{ids: []json.RawMessage{msg.ID}, resp: make(chan *JsonrpcMessage, 1)}
+	op := newRequestOp([]json.RawMessage{msg.ID})
 
 	if c.isHTTP {
 		err = c.sendHTTP(ctx, op, msg, isJsonRPC, strict)
@@ -371,7 +400,8 @@ func (c *Client) CallContextFlat(ctx context.Context, id json.RawMessage, method
 		callerID = wireID
 	}
 
-	op := &requestOp{ids: []json.RawMessage{wireID}, resp: make(chan *JsonrpcMessage, 1), flat: true}
+	op := newRequestOp([]json.RawMessage{wireID})
+	op.flat = true
 	if err := c.send(ctx, op, flatMessage(wireID, method, fields)); err != nil {
 		return nil, err
 	}
@@ -424,10 +454,7 @@ func (c *Client) BatchCallContext(ctx context.Context, b []BatchElemWithId, stri
 		msgs = make([]*JsonrpcMessage, len(b))
 		byID = make(map[string]int, len(b))
 	)
-	op := &requestOp{
-		ids:  make([]json.RawMessage, len(b)),
-		resp: make(chan *JsonrpcMessage, len(b)),
-	}
+	op := newRequestOp(make([]json.RawMessage, len(b)))
 	for i, elem := range b {
 		// As in CallContext: over HTTP the element goes out under the id its
 		// caller gave it, on a socket under one the client draws.
@@ -579,12 +606,9 @@ func (c *Client) Subscribe(ctx context.Context, id json.RawMessage, method strin
 		return nil, nil, notSentError{err}
 	}
 
-	op := &requestOp{
-		ids:   []json.RawMessage{msg.ID},
-		resp:  make(chan *JsonrpcMessage),
-		sub:   newClientSubscription(c, method, chanVal),
-		subId: subId,
-	}
+	op := newRequestOp([]json.RawMessage{msg.ID})
+	op.sub = newClientSubscription(c, method, chanVal)
+	op.subId = subId
 
 	// Send the subscription request.
 	// The arrival and validity of the response is signaled on sub.quit.
@@ -625,12 +649,9 @@ func (c *Client) SubscribeFlat(ctx context.Context, method string, channel inter
 	wireID := c.nextID()
 	sub := newClientSubscription(c, method, chanVal)
 	sub.untagged = true
-	op := &requestOp{
-		ids:  []json.RawMessage{wireID},
-		resp: make(chan *JsonrpcMessage),
-		sub:  sub,
-		flat: true,
-	}
+	op := newRequestOp([]json.RawMessage{wireID})
+	op.sub = sub
+	op.flat = true
 	if err := c.send(ctx, op, flatMessage(wireID, method, fields)); err != nil {
 		return nil, nil, err
 	}
