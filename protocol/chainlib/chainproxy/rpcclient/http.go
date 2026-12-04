@@ -182,6 +182,7 @@ func (c *Client) sendBatchHTTP(ctx context.Context, op *requestOp, msgs []*Jsonr
 	if len(op.ids) == 1 && len(unanswered) == 1 && firstDropped != nil {
 		firstDropped.ID = op.ids[0]
 		op.resp <- firstDropped
+		clear(unanswered)
 		dropped--
 	}
 	if dropped > 0 {
@@ -197,8 +198,24 @@ func (c *Client) sendBatchHTTP(ctx context.Context, op *requestOp, msgs []*Jsonr
 	if delim, ok := t.(json.Delim); !ok || delim != ']' {
 		return fmt.Errorf("expected end of array, got %v", t)
 	}
-
+	// The whole reply is read, so an id with no answer gets none: say so now rather than
+	// leave the caller waiting on op.resp for its context (MAG-6044).
+	if len(unanswered) > 0 {
+		return &batchMissingAnswersError{missing: len(unanswered), sent: len(op.ids)}
+	}
 	return nil
+}
+
+// batchMissingAnswersError is a batch reply read in full that answers only some of the ids the
+// batch sent. sendBatchHTTP delivers the answers it has before returning it. Its text names the
+// counts only: never the reply's content or the node's url.
+type batchMissingAnswersError struct {
+	missing int
+	sent    int
+}
+
+func (e *batchMissingAnswersError) Error() string {
+	return fmt.Sprintf("batch reply has no answer for %d of %d elements", e.missing, e.sent)
 }
 
 // batchIDKey is an id's JSON value in one encoding: "a<b" and its escaped form give one key,

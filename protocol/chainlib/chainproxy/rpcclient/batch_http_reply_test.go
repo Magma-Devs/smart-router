@@ -115,26 +115,89 @@ func TestBatchHTTP_AnElementTheRequestDidNotSendIsDropped(t *testing.T) {
 	}
 }
 
-// TestBatchHTTP_ADuplicateInPlaceOfAnAnswerLeavesItMissing pins the other half: a node that
-// answers one id twice and the other never has left an answer missing. The batch fails as a
-// batch with a missing answer does, once its context ends, with the answer it did get kept;
-// the duplicate never stands in for the missing answer.
-func TestBatchHTTP_ADuplicateInPlaceOfAnAnswerLeavesItMissing(t *testing.T) {
-	srv, _ := batchReplyNode(t, `[{"jsonrpc":"2.0","id":1,"result":"0xa"},{"jsonrpc":"2.0","id":1,"result":"0xbad"}]`)
-	client, err := DialHTTP(srv.URL)
-	require.NoError(t, err)
-	defer client.Close()
-
-	batch, first, second := twoElementBatch()
-	err = batchWithin(t, 3*time.Second, func() error {
-		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+// batchCalls runs a batch through BatchCall and through BatchCallContext. The context's
+// deadline is far past any test bound, so a call that waits for it fails the bound.
+var batchCalls = []struct {
+	name string
+	call func(c *Client, b []BatchElemWithId) error
+}{
+	{"BatchCall", func(c *Client, b []BatchElemWithId) error { return c.BatchCall(b, false) }},
+	{"BatchCallContext", func(c *Client, b []BatchElemWithId) error {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
-		return client.BatchCallContext(ctx, batch, false)
-	})
-	require.ErrorContains(t, err, "partial batches response")
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.Equal(t, "0xa", *first)
-	require.Empty(t, *second)
+		return c.BatchCallContext(ctx, b, false)
+	}},
+}
+
+// requireMissingAnswerError checks the error a batch with missing answers fails with: it
+// names the counts, and carries neither the node's url nor anything from its reply.
+func requireMissingAnswerError(t *testing.T, err error, text, url string) {
+	t.Helper()
+	require.EqualError(t, err, text)
+	require.NotErrorIs(t, err, context.DeadlineExceeded)
+	require.NotContains(t, err.Error(), url)
+	require.NotContains(t, err.Error(), "0x")
+}
+
+// TestBatchHTTP_AMissingAnswerFailsAtOnce: a node answers a 3-element batch for 2 of its ids.
+// The whole reply is in hand, so the call returns at once: the 2 answers fill their elements,
+// the unanswered element carries the error, and the call returns it. BatchCall used to wait
+// for good and BatchCallContext until its deadline (MAG-6044).
+func TestBatchHTTP_AMissingAnswerFailsAtOnce(t *testing.T) {
+	for _, via := range batchCalls {
+		t.Run(via.name, func(t *testing.T) {
+			srv, sent := batchReplyNode(t, `[{"jsonrpc":"2.0","id":3,"result":"0xc"},{"jsonrpc":"2.0","id":1,"result":"0xa"}]`)
+			client, err := DialHTTP(srv.URL)
+			require.NoError(t, err)
+			defer client.Close()
+
+			var first, second, third string
+			batch := []BatchElemWithId{
+				{Method: "eth_blockNumber", Result: &first, ID: json.RawMessage(`1`)},
+				{Method: "eth_chainId", Result: &second, ID: json.RawMessage(`2`)},
+				{Method: "eth_gasPrice", Result: &third, ID: json.RawMessage(`3`)},
+			}
+			err = batchWithin(t, 2*time.Second, func() error { return via.call(client, batch) })
+			requireMissingAnswerError(t, err, "batch reply has no answer for 1 of 3 elements", srv.URL)
+			require.Equal(t, [][]string{{"1", "2", "3"}}, *sent)
+			require.NoError(t, batch[0].Error)
+			require.Equal(t, "0xa", first)
+			require.NoError(t, batch[2].Error)
+			require.Equal(t, "0xc", third)
+			require.EqualError(t, batch[1].Error, "batch reply has no answer for 1 of 3 elements")
+			var nodeErr *JsonError
+			require.NotErrorAs(t, batch[1].Error, &nodeErr, "a missing answer is not the node's error")
+			require.Empty(t, second)
+		})
+	}
+}
+
+// TestBatchHTTP_ADuplicateInPlaceOfAnAnswerLeavesItMissing pins the other half: a node that
+// answers one id twice and the other never has left an answer missing. The batch fails at once
+// as a batch with a missing answer does, with the answer it did get kept; the duplicate never
+// stands in for the missing answer. A reply with no element for any id sent fails the same way.
+func TestBatchHTTP_ADuplicateInPlaceOfAnAnswerLeavesItMissing(t *testing.T) {
+	for _, tc := range []struct {
+		name, reply, wantErr string
+		wantFirst            string
+	}{
+		{"duplicate", `[{"jsonrpc":"2.0","id":1,"result":"0xa"},{"jsonrpc":"2.0","id":1,"result":"0xbad"}]`, "batch reply has no answer for 1 of 2 elements", "0xa"},
+		{"no id sent", `[{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"bad"}}]`, "batch reply has no answer for 2 of 2 elements", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, _ := batchReplyNode(t, tc.reply)
+			client, err := DialHTTP(srv.URL)
+			require.NoError(t, err)
+			defer client.Close()
+
+			batch, first, second := twoElementBatch()
+			err = batchWithin(t, 2*time.Second, func() error { return batchCalls[1].call(client, batch) })
+			requireMissingAnswerError(t, err, tc.wantErr, srv.URL)
+			require.Equal(t, tc.wantFirst, *first)
+			require.Empty(t, *second)
+			require.EqualError(t, batch[1].Error, tc.wantErr)
+		})
+	}
 }
 
 // escapedID is "a<b&c" as the wire escapes it (\x5c is a backslash).
