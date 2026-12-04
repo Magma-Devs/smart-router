@@ -353,7 +353,7 @@ func (rpcss *RPCSmartRouterServer) ServeRPCRequests(
 		},
 		OnNewBlock: func(endpointURL string, fromBlock, toBlock int64) {
 			utils.FormatTrace("endpoint ChainTracker detected new block",
-				utils.LogAttr("endpoint", endpointURL),
+				utils.LogAttr("endpoint", metrics.NodeLogName("", endpointURL)),
 				utils.LogAttr("fromBlock", fromBlock),
 				utils.LogAttr("toBlock", toBlock),
 			)
@@ -362,7 +362,7 @@ func (rpcss *RPCSmartRouterServer) ServeRPCRequests(
 		},
 		OnFork: func(endpointURL string, blockNum int64) {
 			utils.FormatWarning("endpoint ChainTracker detected fork", nil,
-				utils.LogAttr("endpoint", endpointURL),
+				utils.LogAttr("endpoint", metrics.NodeLogName("", endpointURL)),
 				utils.LogAttr("blockNum", blockNum),
 			)
 		},
@@ -4399,11 +4399,11 @@ func (rpcss *RPCSmartRouterServer) filterEndpointsByConsistencyWithLag(
 			}
 			utils.FormatInfo("skipping consistency validation because endpoint latest block is unknown",
 				utils.LogAttr("endpoint", endpointAddress),
-				utils.LogAttr("endpointURL", endpointURL),
+				utils.LogAttr("endpointURL", metrics.NodeLogName(endpointAddress, endpointURL)),
 				utils.LogAttr("chainTip", chainTip),
 				utils.LogAttr("requestedBlock", reqBlock),
 				utils.LogAttr("trackerState", trackerState),
-				utils.LogAttr("trackerLastError", trackerLastError),
+				utils.LogAttr("trackerLastError", metrics.NodeText(trackerLastError, "", endpointURL)),
 				utils.LogAttr("GUID", ctx),
 			)
 			validSessions[endpointAddress] = sessionInfo
@@ -5089,7 +5089,7 @@ func runProbeCycleCore(
 			reasons = append(reasons, string(rec.Reason))
 		}
 		utils.FormatDebug("probe re-enabled a url but its provider stays blocked: a state reason still holds the url out",
-			utils.LogAttr("endpoint", target.Endpoint.NetworkAddress),
+			utils.LogAttr("endpoint", metrics.NodeLogName(target.ProviderAddress, target.Endpoint.NetworkAddress)),
 			utils.LogAttr("provider", target.ProviderAddress),
 			utils.LogAttr("state_reasons", reasons),
 		)
@@ -5125,14 +5125,14 @@ func runProbeCycleCore(
 			// sample, as a held-off url is, rather than feeding the provider availability 0.
 			if obs.LastPollNoDefinition {
 				utils.FormatDebug("probe leaves an endpoint with no method definition out of its provider's sample",
-					utils.LogAttr("endpoint", ep.Endpoint.NetworkAddress),
+					utils.LogAttr("endpoint", metrics.NodeLogName(ep.ProviderAddress, ep.Endpoint.NetworkAddress)),
 					utils.LogAttr("provider", ep.ProviderAddress),
 				)
 				continue
 			}
 			if readyAt := relayHoldoff().URLReadyAt(ep.HoldoffKey, ep.Endpoint.NetworkAddress); !readyAt.IsZero() {
 				utils.FormatDebug("probe leaves a rate-limited endpoint out of its provider's sample",
-					utils.LogAttr("endpoint", ep.Endpoint.NetworkAddress),
+					utils.LogAttr("endpoint", metrics.NodeLogName(ep.ProviderAddress, ep.Endpoint.NetworkAddress)),
 					utils.LogAttr("provider", ep.ProviderAddress),
 					utils.LogAttr("held_off_until", readyAt),
 				)
@@ -5526,8 +5526,8 @@ func (rpcss *RPCSmartRouterServer) ensureEndpointChainTracker(
 	// tracker would never match — silently dropping the first relay's tip. The poll loop stays
 	// async, so dispatch is not blocked on the network.
 	if _, err := rpcss.endpointChainTrackerManager.GetOrCreateTracker(providerName, endpoint, directConnection); err != nil {
-		utils.FormatWarning("failed to create ChainTracker for endpoint", err,
-			utils.LogAttr("endpoint", endpointURL),
+		utils.FormatWarning("failed to create ChainTracker for endpoint", metrics.NodeError(err, providerName, endpointURL),
+			utils.LogAttr("endpoint", metrics.NodeLogName(providerName, endpointURL)),
 		)
 		return
 	}
@@ -5716,8 +5716,8 @@ func (rpcss *RPCSmartRouterServer) reconcileChainTrackers(ctx context.Context, f
 
 		_, err := rpcss.endpointChainTrackerManager.GetOrCreateTracker(ep.ProviderAddress, ep.Endpoint, ep.DirectConnection)
 		if err != nil {
-			utils.FormatWarning("failed to initialize ChainTracker", err,
-				utils.LogAttr("endpoint", ep.Endpoint.NetworkAddress),
+			utils.FormatWarning("failed to initialize ChainTracker", metrics.NodeError(err, ep.ProviderAddress, ep.Endpoint.NetworkAddress),
+				utils.LogAttr("endpoint", metrics.NodeLogName(ep.ProviderAddress, ep.Endpoint.NetworkAddress)),
 				utils.LogAttr("provider", ep.ProviderAddress),
 			)
 			failed++
@@ -5731,7 +5731,7 @@ func (rpcss *RPCSmartRouterServer) reconcileChainTrackers(ctx context.Context, f
 			continue
 		}
 		created++
-		createdURLs = append(createdURLs, ep.Endpoint.NetworkAddress)
+		createdURLs = append(createdURLs, metrics.NodeLogName(ep.ProviderAddress, ep.Endpoint.NetworkAddress))
 	}
 
 	switch {
