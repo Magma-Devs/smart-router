@@ -24,6 +24,7 @@ type replyRaceCodec struct {
 
 	onAnswered func()
 	result     json.RawMessage // what each request is answered with
+	withhold   atomic.Bool     // answers nothing: the test sends each reply itself (sendReply)
 
 	mu      sync.Mutex
 	written []*JsonrpcMessage
@@ -71,7 +72,7 @@ func (c *replyRaceCodec) writeJSON(_ context.Context, v interface{}) error {
 		if req.Method == "" || len(req.ID) == 0 {
 			continue // the client answering a push: nothing to reply to
 		}
-		if strings.HasSuffix(req.Method, "unsubscribe") {
+		if c.withhold.Load() || isUnsubscribeMethod(req.Method) {
 			// Never answered: the client's wait for it ends with Close or its own timeout.
 			continue
 		}
@@ -112,11 +113,19 @@ func (c *replyRaceCodec) unsubscribes() []string {
 	defer c.mu.Unlock()
 	var out []string
 	for _, m := range c.written {
-		if strings.HasSuffix(m.Method, "unsubscribe") {
+		if isUnsubscribeMethod(m.Method) {
 			out = append(out, m.Method+" "+string(m.Params))
 		}
 	}
 	return out
+}
+
+// isUnsubscribeMethod reports whether method ends a subscription, in any of the namings
+// rpcclient sends: eth_unsubscribe, accountUnsubscribe, chain_unsubscribeNewHeads,
+// author_unwatchExtrinsic, chainHead_v1_unfollow.
+func isUnsubscribeMethod(method string) bool {
+	m := strings.ToLower(method)
+	return strings.Contains(m, "unsubscribe") || strings.Contains(m, "unwatch") || strings.Contains(m, "unfollow")
 }
 
 // boundedly runs f and fails the test when it has not returned within limit: a wedged
@@ -256,7 +265,9 @@ func TestWait_ASubscriptionWhoseCallerGaveUpIsEnded(t *testing.T) {
 // whose caller gave up is unsubscribed on the node too, naming it as the node's reply named it.
 // The fake node never answers the unsubscribe: other calls on the connection still return, and
 // Close ends the client's wait for that answer. A SubscribeFlat sends nothing, as the XRP Ledger
-// pool closes the connection instead.
+// pool closes the connection instead. Solana and Substrate are told with the method derived from
+// the subscribe's name, or with the one the caller names (SubscribeWithUnsubscribe), and a
+// caller that names none has nothing sent.
 func TestWait_TheNodeIsToldToEndASubscriptionWhoseCallerGaveUp(t *testing.T) {
 	const limit = 5 * time.Second
 	for _, tc := range []struct {
@@ -279,6 +290,22 @@ func TestWait_TheNodeIsToldToEndASubscriptionWhoseCallerGaveUp(t *testing.T) {
 		}, `unsubscribe {"query":"tm.event='NewBlock'"}`},
 		{"SubscribeFlat", `{}`, func(ctx context.Context, c *Client) (*ClientSubscription, error) {
 			sub, _, err := c.SubscribeFlat(ctx, "subscribe", make(chan *JsonrpcMessage, 8), map[string]interface{}{"streams": []string{"ledger"}})
+			return sub, err
+		}, ""},
+		{"Solana", `7`, func(ctx context.Context, c *Client) (*ClientSubscription, error) {
+			sub, _, err := c.Subscribe(ctx, nil, "slotSubscribe", make(chan *JsonrpcMessage, 8), nil)
+			return sub, err
+		}, `slotUnsubscribe [7]`},
+		{"SubstrateDerived", `"abc"`, func(ctx context.Context, c *Client) (*ClientSubscription, error) {
+			sub, _, err := c.Subscribe(ctx, nil, "chain_subscribeNewHeads", make(chan *JsonrpcMessage, 8), nil)
+			return sub, err
+		}, `chain_unsubscribeNewHeads ["abc"]`},
+		{"SubstrateNamedByTheCaller", `"abc"`, func(ctx context.Context, c *Client) (*ClientSubscription, error) {
+			sub, _, err := c.SubscribeWithUnsubscribe(ctx, nil, "chainHead_v1_follow", "chainHead_v1_unfollow", make(chan *JsonrpcMessage, 8), []interface{}{true})
+			return sub, err
+		}, `chainHead_v1_unfollow ["abc"]`},
+		{"NoneNamedByTheCaller", `"0xabc"`, func(ctx context.Context, c *Client) (*ClientSubscription, error) {
+			sub, _, err := c.SubscribeWithUnsubscribe(ctx, nil, "eth_subscribe", "", make(chan *JsonrpcMessage, 8), []interface{}{"newHeads"})
 			return sub, err
 		}, ""},
 	} {
