@@ -137,10 +137,46 @@ func TestBatchHTTP_ADuplicateInPlaceOfAnAnswerLeavesItMissing(t *testing.T) {
 	require.Empty(t, *second)
 }
 
+// escapedID is "a<b&c" as the wire escapes it (\x5c is a backslash).
+const escapedID = "\"a\x5cu003cb\x5cu0026c\""
+
+// TestBatchHTTP_IdsMatchByValue pins id matching by JSON value. An id holding <, > or & goes
+// out escaped, so a node that echoes the bytes it read answers under the escaped form; a
+// caller's id may come escaped and be answered unescaped. The number 1 and the string "1"
+// stay two ids. Each answer reaches its element, which keeps the id its caller gave it.
+func TestBatchHTTP_IdsMatchByValue(t *testing.T) {
+	for _, tc := range []struct {
+		name, sentID, replyID string
+	}{
+		{"answered escaped", `"a<b&c"`, escapedID},
+		{"sent escaped", escapedID, `"a<b&c"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, _ := batchReplyNode(t, `[{"jsonrpc":"2.0","id":"1","result":"0xbad"},`+
+				`{"jsonrpc":"2.0","id":1,"result":"0xa"},{"jsonrpc":"2.0","id":`+tc.replyID+`,"result":"0xb"}]`)
+			client, err := DialHTTP(srv.URL)
+			require.NoError(t, err)
+			defer client.Close()
+
+			var first, second string
+			batch := []BatchElemWithId{
+				{Method: "eth_blockNumber", Result: &first, ID: json.RawMessage(`1`)},
+				{Method: "eth_chainId", Result: &second, ID: json.RawMessage(tc.sentID)},
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			err = batchWithin(t, 3*time.Second, func() error { return client.BatchCallContext(ctx, batch, false) })
+			require.NoError(t, err)
+			require.Equal(t, "0xa", first)
+			require.Equal(t, "0xb", second)
+			require.Equal(t, tc.sentID, string(batch[1].ID))
+		})
+	}
+}
+
 // TestBatchHTTP_ABatchOfOneTakesTheReplysOnlyElement pins the batch of one: its one element
 // under another id is the answer to the id it sent, delivered at once. A node replies to a
-// request it cannot read with a null-id error, and an id holding <, > or & goes out escaped,
-// so a node that echoes the bytes it read answers under the escaped id.
+// request it cannot read with a null-id error.
 func TestBatchHTTP_ABatchOfOneTakesTheReplysOnlyElement(t *testing.T) {
 	for _, tc := range []struct {
 		name, id, reply string
@@ -148,8 +184,6 @@ func TestBatchHTTP_ABatchOfOneTakesTheReplysOnlyElement(t *testing.T) {
 		wantErr         string
 	}{
 		{"null-id error", `7`, `[{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"invalid request"}}]`, "", "invalid request"},
-		// The reply's id is "a<b&c" as the wire escapes it (\x5c is a backslash).
-		{"escaped id", `"a<b&c"`, "[{\"jsonrpc\":\"2.0\",\"id\":\"a\x5cu003cb\x5cu0026c\",\"result\":\"0xa\"}]", "0xa", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv, _ := batchReplyNode(t, tc.reply)
