@@ -3,6 +3,7 @@ package rpcclient
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -22,13 +23,18 @@ type replyRaceCodec struct {
 	entries  atomic.Int64 // times readBatch was entered
 
 	onAnswered func()
+	result     json.RawMessage // what each request is answered with
 
 	mu      sync.Mutex
 	written []*JsonrpcMessage
 }
 
 func newReplyRaceCodec() *replyRaceCodec {
-	return &replyRaceCodec{incoming: make(chan []*JsonrpcMessage, 16), closedCh: make(chan interface{})}
+	return &replyRaceCodec{
+		incoming: make(chan []*JsonrpcMessage, 16),
+		closedCh: make(chan interface{}),
+		result:   json.RawMessage(`"0xabc"`),
+	}
 }
 
 func (c *replyRaceCodec) peerInfo() PeerInfo { return PeerInfo{} }
@@ -65,7 +71,11 @@ func (c *replyRaceCodec) writeJSON(_ context.Context, v interface{}) error {
 		if req.Method == "" || len(req.ID) == 0 {
 			continue // the client answering a push: nothing to reply to
 		}
-		answers = append(answers, &JsonrpcMessage{Version: Vsn, ID: req.ID, Result: json.RawMessage(`"0xabc"`)})
+		if strings.HasSuffix(req.Method, "unsubscribe") {
+			// Never answered: the client's wait for it ends with Close or its own timeout.
+			continue
+		}
+		answers = append(answers, &JsonrpcMessage{Version: Vsn, ID: req.ID, Result: c.result})
 	}
 	if len(answers) == 0 {
 		return nil
@@ -84,10 +94,29 @@ func (c *replyRaceCodec) writeJSON(_ context.Context, v interface{}) error {
 	return nil
 }
 
-func (c *replyRaceCodec) writtenCount() int {
+// wroteErrorAnswerTo reports whether the client answered the node's request id with an error.
+func (c *replyRaceCodec) wroteErrorAnswerTo(id string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return len(c.written)
+	for _, m := range c.written {
+		if string(m.ID) == id && m.Method == "" && m.Error != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// unsubscribes returns the unsubscribe requests the client wrote, as "method params".
+func (c *replyRaceCodec) unsubscribes() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []string
+	for _, m := range c.written {
+		if strings.HasSuffix(m.Method, "unsubscribe") {
+			out = append(out, m.Method+" "+string(m.Params))
+		}
+	}
+	return out
 }
 
 // boundedly runs f and fails the test when it has not returned within limit: a wedged
@@ -207,7 +236,6 @@ func TestWait_ASubscriptionWhoseCallerGaveUpIsEnded(t *testing.T) {
 		require.ErrorIs(t, err, context.Canceled)
 		checked++
 
-		written := codec.writtenCount()
 		require.Eventually(t, func() bool {
 			codec.incoming <- []*JsonrpcMessage{{
 				Version: Vsn,
@@ -215,10 +243,83 @@ func TestWait_ASubscriptionWhoseCallerGaveUpIsEnded(t *testing.T) {
 				Method:  "chain_newHead",
 				Params:  json.RawMessage(`{"subscription":"0xabc","result":{"number":"0x1"}}`),
 			}}
-			return codec.writtenCount() > written
+			return codec.wroteErrorAnswerTo(`99`)
 		}, limit, 10*time.Millisecond,
 			"a subscription whose caller gave up keeps its dispatch entry: nobody ends it")
 		boundedly(t, limit, "Close", client.Close)
 	}
 	require.Positive(t, checked, "no round gave up with the reply in dispatch's hands")
+}
+
+// TestWait_TheNodeIsToldToEndASubscriptionWhoseCallerGaveUp pins the node side of MAG-6043. On a
+// shared connection the node keeps a subscription until it is told to end it, so a subscription
+// whose caller gave up is unsubscribed on the node too, naming it as the node's reply named it.
+// The fake node never answers the unsubscribe: other calls on the connection still return, and
+// Close ends the client's wait for that answer. A SubscribeFlat sends nothing, as the XRP Ledger
+// pool closes the connection instead.
+func TestWait_TheNodeIsToldToEndASubscriptionWhoseCallerGaveUp(t *testing.T) {
+	const limit = 5 * time.Second
+	for _, tc := range []struct {
+		name   string
+		result string
+		do     func(ctx context.Context, c *Client) (*ClientSubscription, error)
+		want   string // the unsubscribe the node receives, "" for none
+	}{
+		{"EVM", `"0xabc"`, func(ctx context.Context, c *Client) (*ClientSubscription, error) {
+			sub, _, err := c.Subscribe(ctx, nil, "eth_subscribe", make(chan *JsonrpcMessage, 8), []interface{}{"newHeads"})
+			return sub, err
+		}, `eth_unsubscribe ["0xabc"]`},
+		{"NumberedSubscription", `7`, func(ctx context.Context, c *Client) (*ClientSubscription, error) {
+			sub, _, err := c.Subscribe(ctx, nil, "pathfinder_subscribe", make(chan *JsonrpcMessage, 8), []interface{}{"newHeads"})
+			return sub, err
+		}, `pathfinder_unsubscribe [7]`},
+		{"Tendermint", `{}`, func(ctx context.Context, c *Client) (*ClientSubscription, error) {
+			sub, _, err := c.Subscribe(ctx, nil, "subscribe", make(chan *JsonrpcMessage, 8), map[string]interface{}{"query": "tm.event='NewBlock'"})
+			return sub, err
+		}, `unsubscribe {"query":"tm.event='NewBlock'"}`},
+		{"SubscribeFlat", `{}`, func(ctx context.Context, c *Client) (*ClientSubscription, error) {
+			sub, _, err := c.SubscribeFlat(ctx, "subscribe", make(chan *JsonrpcMessage, 8), map[string]interface{}{"streams": []string{"ledger"}})
+			return sub, err
+		}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checked := 0
+			for round := 0; round < 60 && checked < 3; round++ {
+				codec := newReplyRaceCodec()
+				codec.result = json.RawMessage(tc.result)
+				client, err := newClient(context.Background(), func(context.Context) (ServerCodec, error) { return codec, nil })
+				require.NoError(t, err)
+
+				ctx, cancel := context.WithCancel(context.Background())
+				codec.onAnswered = cancel
+				var sub *ClientSubscription
+				boundedly(t, limit, tc.name, func() { sub, err = tc.do(ctx, client) })
+				cancel()
+				codec.onAnswered = nil
+				if err == nil {
+					sub.Unsubscribe() // wait took the reply: the caller's to end
+					boundedly(t, limit, "Close", client.Close)
+					require.Empty(t, codec.unsubscribes(), "a subscription its caller holds is not ended on the node")
+					continue
+				}
+				require.ErrorIs(t, err, context.Canceled)
+				checked++
+
+				if tc.want == "" {
+					require.Never(t, func() bool { return len(codec.unsubscribes()) > 0 }, 300*time.Millisecond, 10*time.Millisecond,
+						"the node is told to end a subscription rpcclient has no unsubscribe for")
+				} else {
+					require.Eventually(t, func() bool { return len(codec.unsubscribes()) > 0 }, limit, 5*time.Millisecond,
+						"the node is never told to end a subscription whose caller gave up")
+					require.Equal(t, []string{tc.want}, codec.unsubscribes())
+				}
+				boundedly(t, limit, "a call beside the unanswered unsubscribe", func() {
+					_, err = client.CallContext(context.Background(), nil, "eth_blockNumber", nil, true, false)
+				})
+				require.NoError(t, err)
+				boundedly(t, limit, "Close", client.Close)
+			}
+			require.Positive(t, checked, "no round gave up with the reply in dispatch's hands")
+		})
+	}
 }
