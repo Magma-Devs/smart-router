@@ -3140,10 +3140,9 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 	// silently accepting traffic it cannot serve.
 	// The boot checks' errors are the router's own, counted with source="boot" (MAG-5598).
 	bootCtx := common.WithErrorSource(ctx, common.ErrorSourceBoot)
-	failedStaticSet, failedStaticEndpoints := validateProviderTier(
-		bootCtx, relevantStaticProviderList, rpcEndpoint, chainParser, reverifyTierStatic, nil, recordAdmission)
-	failedBackupSet, failedBackupEndpoints := validateProviderTier(
-		bootCtx, relevantBackupProviderList, rpcEndpoint, chainParser, reverifyTierBackup, nil, recordAdmission)
+	// verification_end reports the run (docs/VERIFICATION-END-EVENT.md).
+	failedStaticSet, failedStaticEndpoints, failedBackupSet, failedBackupEndpoints := verifyProvidersAtStartup(
+		bootCtx, relevantStaticProviderList, relevantBackupProviderList, rpcEndpoint, chainParser, recordAdmission)
 
 	healthyStaticCount := len(relevantStaticProviderList) - len(failedStaticSet)
 	healthyBackupCount := len(relevantBackupProviderList) - len(failedBackupSet)
