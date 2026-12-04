@@ -30,6 +30,7 @@ import (
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils"
 	"github.com/magma-Devs/smart-router/utils/rand"
+	zerolog "github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 )
 
@@ -37,7 +38,7 @@ import (
 // and the three the logger adds. A field outside it fails every test that reads an event.
 var routerShutdownFields = []string{
 	"cause", "drain_completed", "drain_deadline_ms", "drain_ms", "event", "exit_code", "level",
-	"message", "relays_after_drain", "relays_at_stop", "schema", "signal", "subscriptions_after_drain",
+	"message", "panic_type", "relays_after_drain", "relays_at_stop", "schema", "signal", "subscriptions_after_drain",
 	"subscriptions_at_stop", "time", "uptime_ms", "websockets_after_drain", "websockets_at_stop",
 }
 
@@ -126,6 +127,22 @@ func routerShutdownChild(mode string) {
 		cmd := CreateRPCSmartRouterCobraCommand()
 		cmd.SetArgs([]string{os.Getenv(routerShutdownConfigEnv), "--log-format", "json"})
 		_ = cmd.Execute()
+		os.Exit(5)
+	}
+	if mode == "command-panic" {
+		// The router command itself, panicking on its own goroutine: the stderr sink panics on the
+		// command's first line, with a value whose text is routerShutdownPanicText. The command runs
+		// on a goroutine of its own, as the router's main does, outside the test's recover.
+		utils.SetGlobalLoggingLevel("info")
+		utils.SetStdLogger(zerolog.New(panicOnLine{line: common.ProcessStartLogText}).With().Timestamp().Logger())
+		cmd := CreateRPCSmartRouterCobraCommand()
+		cmd.SetArgs([]string{os.Getenv(routerShutdownConfigEnv), "--log-format", "json"})
+		done := make(chan struct{})
+		go func() {
+			_ = cmd.Execute()
+			close(done)
+		}()
+		<-done
 		os.Exit(5)
 	}
 	report := newRouterShutdownReport(time.Now())
@@ -233,6 +250,63 @@ func TestRouterShutdown_CommandWritesTheEventOnAFatalLine(t *testing.T) {
 	events := routerShutdownEvents(t, bytes.Split(stderr, []byte("\n")))
 	require.Len(t, events, 1, "stderr: %s", stderr)
 	require.Equal(t, "fatal_error", events[0]["cause"])
+}
+
+// routerShutdownPanicText is the text of the value the command-panic child panics with.
+const routerShutdownPanicText = "https://node.invalid/key-in-the-path"
+
+// panicOnLine writes to stderr and panics on the line that holds line.
+type panicOnLine struct {
+	line string
+}
+
+func (p panicOnLine) Write(b []byte) (int, error) {
+	if bytes.Contains(b, []byte(p.line)) {
+		panic(errors.New(routerShutdownPanicText))
+	}
+	return os.Stderr.Write(b)
+}
+
+// A panic on the router command's goroutine writes the event with the panic value's type and not
+// its text, and the process still exits 2 with Go's own panic and stack trace on stderr.
+func TestRouterShutdown_CommandWritesTheEventOnAPanic(t *testing.T) {
+	if mode := os.Getenv(routerShutdownChildEnv); mode != "" {
+		routerShutdownChild(mode)
+	}
+	t.Setenv(routerShutdownConfigEnv, t.TempDir()+"/router.yml")
+	stderr, exitCode := runRouterShutdownChild(t, "TestRouterShutdown_CommandWritesTheEventOnAPanic", "command-panic")
+	require.Equal(t, 2, exitCode, "stderr: %s", stderr)
+	events := routerShutdownEvents(t, bytes.Split(stderr, []byte("\n")))
+	require.Len(t, events, 1, "stderr: %s", stderr)
+	event := events[0]
+	require.Equal(t, "panic", event["cause"])
+	require.Equal(t, "*errors.errorString", event["panic_type"])
+	require.Equal(t, float64(2), event["exit_code"])
+	require.NotContains(t, event, "signal")
+	for _, field := range routerShutdownDrainFields {
+		require.NotContains(t, event, field, "a panic does not drain")
+	}
+	for _, line := range bytes.Split(stderr, []byte("\n")) {
+		if bytes.Contains(line, []byte(`"event":"router_shutdown"`)) {
+			require.NotContains(t, string(line), routerShutdownPanicText, "the event carries the panic's type, not its text")
+		}
+	}
+	panicAt := bytes.Index(stderr, []byte("panic: "+routerShutdownPanicText))
+	require.Greater(t, panicAt, bytes.Index(stderr, []byte(`"event":"router_shutdown"`)), "the event precedes Go's panic: %s", stderr)
+	require.Contains(t, string(stderr), "rpcsmartrouter.panicOnLine.Write", "the stack trace is the panic's own")
+	require.Contains(t, string(stderr), "rpcsmartrouter.CreateRPCSmartRouterCobraCommand.func", "the panic is on RunE's goroutine")
+}
+
+// A panic after a signal stop wrote its event writes nothing more, and still panics.
+func TestRouterShutdown_PanicAfterTheStopWritesNothingMore(t *testing.T) {
+	read := captureRouterShutdown(t)
+	report := newRouterShutdownReport(time.Now())
+	report.stopOnSignal(signalledContext(syscall.SIGTERM), func() {}, &RPCSmartRouter{}, time.Second)
+	require.PanicsWithValue(t, "after the stop", func() {
+		defer report.writeOnPanic()
+		panic("after the stop")
+	})
+	require.Equal(t, "signal", read()["cause"])
 }
 
 // routerShutdownListener serves manager behind a real JSON-RPC listener until the test ends, and
