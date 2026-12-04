@@ -698,8 +698,8 @@ func reregisterChainTrackerRowsLocked(router *RPCSmartRouter) (ensured, created 
 			ensured++
 			tracker, err := server.endpointChainTrackerManager.GetOrCreateTracker(ep.ProviderAddress, ep.Endpoint, ep.DirectConnection)
 			if err != nil {
-				utils.FormatWarning("reset-chaintracker-rows: failed to re-register endpoint", err,
-					utils.LogAttr("endpoint", ep.Endpoint.NetworkAddress),
+				utils.FormatWarning("reset-chaintracker-rows: failed to re-register endpoint", metrics.NodeError(err, ep.ProviderAddress, ep.Endpoint.NetworkAddress),
+					utils.LogAttr("endpoint", metrics.NodeLogName(ep.ProviderAddress, ep.Endpoint.NetworkAddress)),
 					utils.LogAttr("chainKey", chainKey),
 				)
 				continue
@@ -5138,7 +5138,7 @@ func (rpsr *RPCSmartRouter) cleanupStaleTrackers(
 	for _, trackedURL := range trackedEndpoints {
 		if !currentEndpoints[trackedURL] {
 			utils.FormatInfo("removing stale ChainTracker on epoch update",
-				utils.LogAttr("endpoint", trackedURL),
+				utils.LogAttr("endpoint", metrics.NodeLogName("", trackedURL)),
 				utils.LogAttr("chainKey", chainKey),
 			)
 			server.endpointChainTrackerManager.RemoveTracker(trackedURL)

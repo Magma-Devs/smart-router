@@ -226,4 +226,5 @@ func TestNodeError(t *testing.T) {
 	require.ErrorIs(t, named, cause)
 	require.Contains(t, NodeError(cause, "", raw).Error(), "https://"+URLFingerprint(raw)+"/")
 	require.NoError(t, NodeError(nil, "node-a", raw))
+	require.Equal(t, `lookup `+URLFingerprint(raw)+`: no such host`, NodeText("lookup s3cr3tK3y0123456789.rpc.vendor.example: no such host", "", raw))
 }
