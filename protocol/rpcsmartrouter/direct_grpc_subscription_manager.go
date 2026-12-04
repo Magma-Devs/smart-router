@@ -91,6 +91,12 @@ type grpcActiveSubscription struct {
 	// leave. Set before cleanup; the first reason recorded wins.
 	endErr atomic.Pointer[error]
 
+	// clientRecords is what each attached client's subscription_end reports, under lock; endReason
+	// is why the subscription itself is ending, which each client still attached reports
+	// (grpc_subscription_end.go).
+	clientRecords map[string]*subscriptionClient
+	endReason     atomic.Pointer[string]
+
 	// Set once cleanupSubscription has released this subscription's resources. Keyed on
 	// the subscription object rather than on its presence in activeSubscriptions, so
 	// release runs exactly once no matter who reaches cleanup first.
@@ -296,6 +302,7 @@ func (dgm *DirectGRPCSubscriptionManager) Stop() {
 	// so they reconnect elsewhere instead of taking the shutdown for a finished stream.
 	for _, sub := range dgm.activeSubscriptions {
 		sub.giveUp(errRouterStopping)
+		sub.endsFor(subscriptionEndRouterShutdown)
 		sub.cancel()
 		sub.signalClose()
 	}
@@ -380,6 +387,10 @@ func (dgm *DirectGRPCSubscriptionManager) StartSubscription(
 	connectionUniqueId string,
 	metricsData *metrics.RelayMetrics,
 ) (firstReply *pairingtypes.RelayReply, repliesChan <-chan *pairingtypes.RelayReply, err error) {
+	// What this client's subscription_end reports, handed on the context to whichever path below
+	// attaches the client.
+	ctx = withSubscriptionClient(ctx, newSubscriptionClient(ctx, dappID))
+
 	// Create client key for tracking
 	clientKey := dgm.createClientKey(dappID, consumerIp, connectionUniqueId)
 
@@ -594,6 +605,7 @@ func (dgm *DirectGRPCSubscriptionManager) joinExistingSubscription(
 
 	sub.clientRouterIDs[clientKey] = routerID
 	sub.connectedClients[clientKey] = sender
+	sub.noteClientLocked(clientKey, subscriptionClientFrom(ctx), true)
 	methodPath := sub.methodPath
 	endpointURL := sub.endpointURL
 	sub.lock.Unlock()
@@ -742,6 +754,7 @@ func (dgm *DirectGRPCSubscriptionManager) createNewSubscription(
 		cancel:               subCancel,
 		closeSubChan:         make(chan struct{}),
 	}
+	activeSub.noteClientLocked(clientKey, subscriptionClientFrom(ctx), false)
 
 	// Store subscription
 	dgm.lock.Lock()
@@ -877,6 +890,7 @@ func (dgm *DirectGRPCSubscriptionManager) listenForUpstreamMessages(
 				utils.FormatInfo("DirectGRPC: stream ended normally",
 					utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
 				)
+				activeSub.endsFor(subscriptionEndUpstreamEnded)
 				return
 			}
 			if err != nil {
@@ -899,6 +913,7 @@ func (dgm *DirectGRPCSubscriptionManager) listenForUpstreamMessages(
 						utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
 					)
 					activeSub.giveUp(reason)
+					activeSub.endsFor(subscriptionEndUpstreamEnded)
 					return
 				}
 				utils.FormatWarning("DirectGRPC: stream error",
@@ -988,17 +1003,16 @@ func (dgm *DirectGRPCSubscriptionManager) routeMessageToClients(
 	activeSub *grpcActiveSubscription,
 	msgData []byte,
 ) {
-	activeSub.lock.RLock()
-	clients := make(map[string]struct {
+	type clientInfo struct {
 		sender   *common.SafeChannelSender[*pairingtypes.RelayReply]
 		routerID string
-	})
+		record   *subscriptionClient // nil for a client attached without one
+	}
+	activeSub.lock.RLock()
+	clients := make(map[string]clientInfo)
 	for clientKey, sender := range activeSub.connectedClients {
 		routerID := activeSub.clientRouterIDs[clientKey]
-		clients[clientKey] = struct {
-			sender   *common.SafeChannelSender[*pairingtypes.RelayReply]
-			routerID string
-		}{sender: sender, routerID: routerID}
+		clients[clientKey] = clientInfo{sender: sender, routerID: routerID, record: activeSub.clientRecords[clientKey]}
 	}
 	activeSub.lock.RUnlock()
 
@@ -1014,8 +1028,13 @@ func (dgm *DirectGRPCSubscriptionManager) routeMessageToClients(
 		}
 		// TrySendClosed is a client leaving by another path: its stream ended and the listener's
 		// UnsubscribeAll is on the way. Only a full channel is a client that did not keep up.
-		if info.sender.SendWithin(reply, subscriptionClientSendGrace) == common.TrySendFull {
+		switch info.sender.SendWithin(reply, subscriptionClientSendGrace) {
+		case common.TrySendFull:
 			dgm.dropSlowClient(activeSub, clientKey)
+		case common.TrySendDelivered:
+			if info.record != nil {
+				info.record.pushes.Add(1)
+			}
 		}
 	}
 }
@@ -1041,7 +1060,7 @@ func (dgm *DirectGRPCSubscriptionManager) dropSlowClient(activeSub *grpcActiveSu
 		utils.LogAttr("hashedParams", utils.ToHexString(activeSub.hashedParams)),
 		utils.LogAttr("pushesBehind", subscriptionClientReplyBuffer),
 	)
-	_ = dgm.removeClientFromSubscription(activeSub, activeSub.hashedParams, clientKey)
+	_ = dgm.removeClientFromSubscription(activeSub, activeSub.hashedParams, clientKey, subscriptionEndClientTooSlow)
 }
 
 // handleUpstreamDisconnect handles upstream stream disconnection
@@ -1075,6 +1094,7 @@ func (dgm *DirectGRPCSubscriptionManager) handleUpstreamDisconnect(
 	defer func() {
 		if !restored {
 			activeSub.giveUp(errSubscriptionLost)
+			activeSub.endsFor(subscriptionEndUpstreamLost)
 			dgm.cleanupSubscription(hashedParams, activeSub)
 		}
 	}()
@@ -1192,13 +1212,17 @@ func (dgm *DirectGRPCSubscriptionManager) cleanupSubscription(hashedParams strin
 	// is written under this lock by handleUpstreamDisconnect. A given-up subscription's
 	// status is recorded for each client before its channel closes: the listener reads it
 	// once it sees the close, and would otherwise end the client's stream with OK.
+	// Each client still attached writes its subscription_end with the subscription's own reason,
+	// before its channel closes: a client whose stream has ended finds its event written.
 	endErr := activeSub.endError()
 	activeSub.lock.Lock()
+	endReason := activeSub.clientsEndReason()
 	clientKeys := make([]string, 0, len(activeSub.connectedClients))
 	for clientKey, sender := range activeSub.connectedClients {
 		if endErr != nil {
 			dgm.endErrors.Store(clientKey, endErr)
 		}
+		dgm.reportClientEndLocked(activeSub, clientKey, endReason)
 		sender.Close()
 		clientKeys = append(clientKeys, clientKey)
 	}
@@ -1289,7 +1313,7 @@ func (dgm *DirectGRPCSubscriptionManager) Unsubscribe(
 		return fmt.Errorf("subscription not found for router ID %s", routerSubID)
 	}
 
-	return dgm.removeClientFromSubscription(targetSub, targetHashedParams, clientKey)
+	return dgm.removeClientFromSubscription(targetSub, targetHashedParams, clientKey, subscriptionEndClientUnsubscribed)
 }
 
 // UnsubscribeAll removes all subscriptions for a client
@@ -1320,7 +1344,9 @@ func (dgm *DirectGRPCSubscriptionManager) UnsubscribeAll(
 		sub, exists := dgm.activeSubscriptions[hashedParams]
 		dgm.lock.RUnlock()
 		if exists {
-			dgm.removeClientFromSubscription(sub, hashedParams, clientKey)
+			// The listener calls this when the client's stream ends, the stream being the
+			// client's connection to its subscription.
+			dgm.removeClientFromSubscription(sub, hashedParams, clientKey, subscriptionEndConnectionClosed)
 		}
 	}
 
@@ -1349,16 +1375,19 @@ func (dgm *DirectGRPCSubscriptionManager) SubscriptionEndError(clientKey string)
 	return nil
 }
 
-// removeClientFromSubscription removes a client from a subscription
+// removeClientFromSubscription removes a client from a subscription, and writes the client's
+// subscription_end with endReason when it was still attached.
 func (dgm *DirectGRPCSubscriptionManager) removeClientFromSubscription(
 	sub *grpcActiveSubscription,
 	hashedParams string,
 	clientKey string,
+	endReason string,
 ) error {
 	sub.lock.Lock()
 
 	// Remove client
 	if sender, exists := sub.connectedClients[clientKey]; exists {
+		dgm.reportClientEndLocked(sub, clientKey, endReason)
 		sender.Close()
 		delete(sub.connectedClients, clientKey)
 	}
