@@ -110,7 +110,7 @@ func TestGRPCJoinExistingSubscription_RefusesSubscriptionBeingTornDown(t *testin
 		{
 			name: "last client left, cleanup still pending",
 			tearDown: func(t *testing.T, fixture grpcSubFixture) {
-				require.NoError(t, fixture.manager.removeClientFromSubscription(fixture.sub, fixture.hashedParams, testGRPCClientKey))
+				require.NoError(t, fixture.manager.removeClientFromSubscription(fixture.sub, fixture.hashedParams, testGRPCClientKey, subscriptionEndClientUnsubscribed))
 				require.True(t, fixture.isRegistered(t),
 					"the subscription must still be registered, or this is not the window a joiner sees")
 			},
@@ -440,7 +440,7 @@ func TestGRPCManagerStop_AfterLastClientLeft(t *testing.T) {
 
 	// Last client leaves. The listener has not run cleanup yet, so the subscription is
 	// still registered — exactly the state Stop must tolerate.
-	require.NoError(t, fixture.manager.removeClientFromSubscription(fixture.sub, fixture.hashedParams, testGRPCClientKey))
+	require.NoError(t, fixture.manager.removeClientFromSubscription(fixture.sub, fixture.hashedParams, testGRPCClientKey, subscriptionEndClientUnsubscribed))
 	require.True(t, fixture.isRegistered(t), "the fixture must still be registered for this to be the real window")
 
 	require.NotPanics(t, fixture.manager.Stop, "shutdown must tolerate a subscription whose last client already left")

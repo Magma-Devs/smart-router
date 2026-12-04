@@ -1,17 +1,17 @@
 # subscription_end event
 
-The router writes one `subscription_end` line when a client's WebSocket subscription ends. It is a
-declared event: readers select it by `"event":"subscription_end"` and parse it by `schema`, never by
+The router writes one `subscription_end` line when a client's WebSocket subscription or gRPC
+server-streaming subscription ends. It is a declared event: readers select it by `"event":"subscription_end"` and parse it by `schema`, never by
 message text. This document is the contract for `schema` 1.
 
 - **Every level.** The line is written at INFO on every enabled sink (stderr, the rolling log file,
   the debug buffer) whatever `--log-level` is, through `utils.LogEvent`, as `relay_end` is. A router
   at `warn` writes it too.
-- **Exactly once per client subscription.** A subscribe request the WebSocket subscription manager
-  answers with a subscription, one it opened upstream or one it joined, ends in one
-  `subscription_end`, on every way out: the client unsubscribing, its connection closing, the router
-  dropping a client that fell behind, the node ending the subscription, the router losing it, a
-  shutdown.
+- **Exactly once per client subscription.** A subscribe request the WebSocket or gRPC subscription
+  manager answers with a subscription, one it opened upstream or one it joined, ends in one
+  `subscription_end`, on every way out: the client unsubscribing, its connection or stream closing,
+  the router dropping a client that fell behind, the node ending the subscription, the router losing
+  it, a shutdown.
 - **An allowlist.** Every field is the router's own: ids it made, the listener's chain and interface,
   the subscribe method's name, the provider's name, a name from a fixed list, a count. `customer` is
   the one value the caller sent. The subscription's params and ids, the client's address and the
@@ -23,18 +23,28 @@ message text. This document is the contract for `schema` 1.
 
 `GUID` is the subscribe request's, the one its [`relay_end`](RELAY-END-EVENT.md) carries, so one id
 selects how a subscription started and how it ended. `connection` is the id every relay of the
-client's connection carries.
+client's WebSocket connection carries. A gRPC client's subscription is the open of one server stream,
+and its `GUID` is that stream's.
+
+```json
+{"level":"info","event":"subscription_end","schema":1,"GUID":"7715341079423430181","customer":"acme","chain":"SUI","api_interface":"grpc","method":"sui.rpc.v2.SubscriptionService/SubscribeCheckpoints","upstream":"node-a","shared":false,"end_reason":"upstream_ended","duration_ms":3600112,"pushes":14402,"time":1796367829768883000,"message":"subscription_end"}
+```
 
 ## Where it is written
 
-`directActiveSubscription.releaseClientLocked`
-(`protocol/rpcsmartrouter/direct_ws_subscription_manager.go`) is the one place a client leaves a
-subscription through, whatever the reason, and writes the event as it does. Each path that ends a
-client's subscription notes why before it releases the client.
+- **WebSocket.** `directActiveSubscription.releaseClientLocked`
+  (`protocol/rpcsmartrouter/direct_ws_subscription_manager.go`) is the one place a client leaves a
+  subscription through, whatever the reason, and writes the event as it does. Each path that ends a
+  client's subscription notes why before it releases the client.
+- **gRPC.** A client leaves a server-streaming subscription
+  (`protocol/rpcsmartrouter/direct_grpc_subscription_manager.go`) in one of two places, each under
+  the subscription's lock: `removeClientFromSubscription`, which the path that removes the client
+  calls with its reason, and `cleanupSubscription`, which writes the event for every client still
+  attached with the reason the path ending the subscription recorded (`grpc_subscription_end.go`).
 
-Not written for: a subscribe request that got no subscription (its `relay_end` says why); a gRPC
-stream, which another manager serves; the upstream subscription several clients share, whose
-restores and failures stay narrative lines.
+Not written for: a subscribe request that got no subscription (its `relay_end` says why); a unary
+gRPC call, which is a relay and not a subscription; the upstream subscription several clients share,
+whose restores and failures stay narrative lines.
 
 ## Fields
 
@@ -43,11 +53,11 @@ restores and failures stay narrative lines.
 | `event` | string | always | `"subscription_end"` |
 | `schema` | number | always | `1` |
 | `GUID` | string | always | The subscribe request's GUID in decimal, the value its `relay_end` writes under `GUID`. `""` if the request's context carries none. |
-| `connection` | string | when the request came on a connection the router numbered | The GUID of the client's WebSocket connection, as `relay_end` writes it under `connection`. |
+| `connection` | string | when the request came on a connection the router numbered | The GUID of the client's WebSocket connection, as `relay_end` writes it under `connection`. Absent on gRPC: each stream is its own subscription, and the stream's id is `GUID`. |
 | `customer` | string | when the request names a customer | The request's customer id, written as `relay_end` writes `customer`. |
 | `chain` | string | always | The listener's chain, as the spec names it: `ETH1`, `COSMOSHUB`. |
-| `api_interface` | string | always | The listener's interface: `jsonrpc` or `tendermintrpc`. |
-| `method` | string | always | The subscribe method: `eth_subscribe`, `subscribe`, `author_submitAndWatchExtrinsic`. |
+| `api_interface` | string | always | The listener's interface: `jsonrpc`, `tendermintrpc` or `grpc`. |
+| `method` | string | always | The subscribe method: `eth_subscribe`, `subscribe`, `author_submitAndWatchExtrinsic`; on gRPC the streaming method as `service/Method`, `sui.rpc.v2.SubscriptionService/SubscribeCheckpoints`. |
 | `upstream` | string | always | The provider the subscription lived on when it ended, by its name in the router's configuration, as `relay_end` names a subscription's upstream; the node's host when the manager holds no name for it. A restore can move a subscription, so this can differ from the `served_by` of the subscribe's `relay_end`. |
 | `shared` | boolean | always | `true` when the client joined a subscription another client had already opened upstream. |
 | `end_reason` | string | always | Why the client's subscription ended; see [end_reason](#end_reason). |
@@ -58,12 +68,12 @@ restores and failures stay narrative lines.
 
 | `end_reason` | The client's subscription ended because |
 | --- | --- |
-| `client_unsubscribed` | The client sent an unsubscribe or unsubscribe-all request. |
-| `connection_closed` | The client's connection ended while it held the subscription. Why the connection ended is on its `connection_end`, where the router writes one. |
-| `client_too_slow` | The client fell behind the subscription's pushes and the router dropped it; its connection is closed with 1013. |
-| `upstream_ended` | The node ended the subscription with an error on a connection that stayed up. |
-| `upstream_lost` | The router lost the subscription upstream and could not restore it: the reconnect or the resubscribe failed, or it ran out of restores. The client's connection is closed with 1013. |
-| `write_ended` | The subscription is a write (a submit-and-watch) and its upstream dropped. A write is never sent again, so it is ended, not restored. |
+| `client_unsubscribed` | The client sent an unsubscribe or unsubscribe-all request. WebSocket only: a gRPC client has no unsubscribe request and ends its stream instead (`connection_closed`). |
+| `connection_closed` | The client's connection ended while it held the subscription. Why the connection ended is on its `connection_end`, where the router writes one. On gRPC, the client's stream ended: the client cancelled it or its connection closed. |
+| `client_too_slow` | The client fell behind the subscription's pushes and the router dropped it; its WebSocket connection is closed with 1013, its gRPC stream ends with UNAVAILABLE. |
+| `upstream_ended` | The node ended the subscription. On WebSocket, with an error on a connection that stayed up. On gRPC, the node closed the stream with OK, which the client's stream ends with too, or with a status that refuses the request or the router's credentials, which a restore would only repeat. |
+| `upstream_lost` | The router lost the subscription upstream and could not restore it: the reconnect or the resubscribe failed, or it ran out of restores. The client's WebSocket connection is closed with 1013, its gRPC stream ends with UNAVAILABLE. |
+| `write_ended` | The subscription is a write (a submit-and-watch) and its upstream dropped. A write is never sent again, so it is ended, not restored. WebSocket only. |
 | `router_shutdown` | The router shut down. |
 | `subscription_closed` | The subscription was torn down with the client still on it for no reason above: the periodic sweep found it cancelled, or its listener stopped. |
 
@@ -81,7 +91,10 @@ request still reports `client_unsubscribed`.
 
 `protocol/rpcsmartrouter/subscription_end_test.go` drives the manager against a WebSocket node
 through each `end_reason`, and checks each event against the field list above: a field outside it
-fails the test.
+fails the test. `protocol/rpcsmartrouter/grpc_subscription_end_test.go` does the same for gRPC: a
+real client stream through the router's gRPC listener to a streaming node, ended by the client, by
+the node with OK and with a refusal, by a failure the router cannot restore, by a shutdown, and for
+two clients sharing one stream; a client that falls behind and an unsubscribe through the manager.
 
 ## Changing the contract
 
