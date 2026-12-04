@@ -1640,10 +1640,12 @@ func RedactNodeAddress(text, nodeURL string) string {
 
 // RedactNodeAddressAs is RedactNodeAddress with the node's host written as name, the name the
 // caller gives the node elsewhere. An IP address is still written "[address]": a dial names the
-// router's own end of the connection the same way.
+// router's own end of the connection the same way. A name that holds the host, such as the
+// redacted url `smart-router health` names an inline provider by, leaves the host as it stands:
+// written for the host, it would hold the host again for the next pass to replace.
 func RedactNodeAddressAs(text, nodeURL, name string) string {
 	text = utils.RedactSecrets(text)
-	if host := nodeHostName(nodeURL); host != "" {
+	if host := nodeHostName(nodeURL); host != "" && !nodeHostInText(host).MatchString(name) {
 		// "$" in a template names a group, so a name's own "$" is written "$$".
 		text = nodeHostInText(host).ReplaceAllString(text, "${1}"+strings.ReplaceAll(name, "$", "$$"))
 	}
