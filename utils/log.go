@@ -158,8 +158,10 @@ func init() {
 
 // EnableDebugLogBuffer turns on the in-memory ring-buffer log sink with the
 // given capacity (number of records). Debug-mode only — called from
-// rpcsmartrouter.Start when --debug-address is set. Captures EVERYTHING
-// (TraceLevel) as machine-parseable JSON; forensics is the point.
+// rpcsmartrouter.Start when --debug-address is set. It records, as
+// machine-parseable JSON, every line at or above --log-level, the level FormatLog
+// checks before it writes to any sink, and every LogEvent event: a line below
+// --log-level reaches no sink, this one included.
 func EnableDebugLogBuffer(maxLines int) {
 	if maxLines <= 0 {
 		maxLines = 5000
