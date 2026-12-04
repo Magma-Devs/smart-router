@@ -1618,7 +1618,7 @@ func (g *connectionGroup) verify(ctx context.Context, url common.NodeUrl, opts v
 	if socket {
 		verifications = socketVerifications(g.parser, verifications)
 	} else if len(verifications) == 0 {
-		utils.FormatDebug("no verifications for url", utils.LogAttr("url", url.String()))
+		utils.FormatWarning("no verifications for url", nil, utils.LogAttr("url", url.String()))
 	}
 
 	// The checks this pass runs, and the verdicts it keeps for the others. A due check
