@@ -4797,7 +4797,7 @@ func (rpsr *RPCSmartRouter) revalidateTier(
 				inputs.noteFailure(tier, provider.Name, result.err)
 				inputs.rescheduleFailed(tier, provider, result.ran, result.admission, result.err, countAttempt)
 			}
-			utils.FormatWarning("retry: provider verification still failing", result.err,
+			utils.FormatDebugErr("retry: provider verification still failing", result.err,
 				utils.LogAttr("chain", rpcEndpoint.ChainID),
 				utils.LogAttr("tier", tier.String()),
 				utils.LogAttr("provider", provider.Name),
@@ -4881,7 +4881,7 @@ func (rpsr *RPCSmartRouter) readmitRecoveredProviders(
 		{reverifyTierBackup, recoveredBackup},
 	} {
 		for _, p := range tier.recovered {
-			utils.FormatInfo("[+] provider re-registered successfully",
+			utils.FormatDebug("[+] provider re-registered successfully",
 				utils.LogAttr("chain", rpcEndpoint.ChainID),
 				utils.LogAttr("tier", tier.name.String()),
 				utils.LogAttr("provider", p.Name),

@@ -32,10 +32,15 @@ contract for `schema` 1.
 
 `verifyProvidersAtStartup` (`protocol/rpcsmartrouter/verification_end.go`) runs both tiers through
 `validateProviderTier` for each listener `CreateSmartRouterEndpoint` builds, and writes the event
-when the backup tier is done, before the providers are registered with the session manager. The
-narrative lines of the same run (`Validating providers`, `Provider validated successfully`,
-`provider validation failed — excluding from provider list`, `Providers validated for
-api-interface`) are written as before.
+when the backup tier is done, before the providers are registered with the session manager.
+
+The run's own narrative lines `Validating providers` and `Provider validated successfully` are
+written at debug. `provider validation failed — excluding from provider list` (WARN) and
+`Providers validated for api-interface` (INFO) keep their level: automation's k3d diagnostic step
+greps them. The per-url lines the checks write (`starting validation for url`, `[+] verified
+successfully`, `[-] verify failed …`, `refusing node url`, `failed verification on provider
+startup`) keep their level too: the same calls run on every re-verification, which this event does
+not report.
 
 ## Fields
 

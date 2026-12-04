@@ -349,3 +349,27 @@ func TestRetryPaired_APromotedProviderLeavesTheFailedList(t *testing.T) {
 	require.Contains(t, byName(rpsr.providerSessions[chainKey]), "flaky", "the retry that passed promotes it")
 	require.Empty(t, rpsr.failedStaticProviders[chainKey], "a promoted provider is not pending a failed-provider retry")
 }
+
+// At --log-level info the retry loop writes the recovery, and not its narrative: the retry's start,
+// each provider still failing and each re-registration are debug.
+func TestRetryOutOfPairing_AtInfoWritesTheRecoveryOnly(t *testing.T) {
+	rand.InitRandomSeed()
+	read := captureAtInfo(t)
+	rpsr := createTestRPCSmartRouter()
+	sm, rpcEndpoint := createTestSessionManager("BSC", "jsonrpc")
+	chainKey := rpcEndpoint.Key()
+	rpsr.sessionManagers[chainKey] = sm
+	failed := bootTestProviders("back", "down")
+	rpsr.failedStaticProviders[chainKey] = failed
+	restore := swapBootValidate(failThese("down"))
+	defer restore()
+
+	rpsr.retryOutOfPairing(context.Background(), chainKey, nil, rpcEndpoint, fakeConvertSessions(0), failed, nil, nil, true)
+	require.Len(t, rpsr.providerSessions[chainKey], 1, "back is re-admitted")
+
+	logs := read()
+	require.Contains(t, logs, "[+] provider recovered and passed verification")
+	require.NotContains(t, logs, "Retrying failed providers")
+	require.NotContains(t, logs, "retry: provider verification still failing")
+	require.NotContains(t, logs, "[+] provider re-registered successfully")
+}

@@ -350,3 +350,36 @@ func TestVerificationEnd_BootWritesOneEventWhenAProviderTimesOut(t *testing.T) {
 	require.Equal(t, "refused", timedOut.Verdict)
 	require.Equal(t, "deadline", *timedOut.Reason)
 }
+
+// captureAtInfo runs the router at --log-level info for the rest of the test, and returns a reader
+// for everything stderr's sink took since.
+func captureAtInfo(t *testing.T) func() string {
+	t.Helper()
+	utils.SetGlobalLoggingLevel("info")
+	t.Cleanup(func() { utils.SetGlobalLoggingLevel("debug") })
+	sink := &lockedBuffer{}
+	t.Cleanup(utils.SetStdLogger(zerolog.New(sink).Level(zerolog.InfoLevel)))
+	return sink.String
+}
+
+// At --log-level info a listener's startup verification writes verification_end, and not the run's
+// own narrative lines it carries: the pass's start and each admitted provider are debug. The refusal
+// line stays at WARN, for the automation step that greps it.
+func TestVerificationEnd_AtInfoTheEventReplacesTheRunNarrative(t *testing.T) {
+	up := newFakeUpstreams(t)
+	read := captureAtInfo(t)
+
+	good := namedProvider("node-good", commonlib.NodeUrl{Url: up.httpURL("/good/" + upArchive)})
+	wrongChain := namedProvider("node-wrong-chain", commonlib.NodeUrl{Url: up.httpURL("/wrong/" + upWrongChain)})
+	backup := namedProvider("node-backup", commonlib.NodeUrl{Url: up.httpURL("/backup/" + upArchive)})
+	failedStatic, _, _, _ := verifyProvidersAtStartup(t.Context(),
+		[]*routersession.RPCStaticProviderEndpoint{good, wrongChain}, []*routersession.RPCStaticProviderEndpoint{backup},
+		&routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: "jsonrpc"}, liveParser(t, "ETH1", true), nil)
+	require.Contains(t, failedStatic, wrongChain)
+
+	logs := read()
+	require.Equal(t, 1, strings.Count(logs, `"event":"verification_end"`))
+	require.Contains(t, logs, "provider validation failed — excluding from provider list")
+	require.NotContains(t, logs, "Validating providers")
+	require.NotContains(t, logs, "Provider validated successfully")
+}
