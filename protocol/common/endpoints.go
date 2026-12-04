@@ -622,13 +622,22 @@ func (gc *GrpcConfig) ValidateReflectionTimeout() error {
 	return nil
 }
 
+// URLFingerprint names a node url without holding any of it: the first 8 hex digits of its
+// sha256. It is the url label of the per-url series (metrics.URLFingerprint) and the name a log
+// line gives a url where no provider name is in reach (metrics.NodeLogName).
+func URLFingerprint(rawURL string) string {
+	return utils.Digest(rawURL, 4)
+}
+
+// ValidateEndpoint checks a node url's scheme for apiInterface. Its error names the url by its
+// fingerprint (URLFingerprint).
 func ValidateEndpoint(endpoint, apiInterface string) error {
 	switch apiInterface {
 	case spectypes.APIInterfaceRest, spectypes.APIInterfaceGraphQL:
 		parsedUrl, err := url.Parse(endpoint)
 		if err != nil {
-			return utils.FormatError("could not parse node url", err,
-				utils.LogAttr("url", endpoint),
+			return utils.FormatError("could not parse node url", WithNodeAddressAs(err, endpoint, URLFingerprint(endpoint)),
+				utils.LogAttr("endpoint", URLFingerprint(endpoint)),
 				utils.LogAttr("apiInterface", apiInterface),
 			)
 		}
@@ -638,15 +647,15 @@ func ValidateEndpoint(endpoint, apiInterface string) error {
 			return nil
 		default:
 			return utils.FormatError("URL scheme should be (http/https), got: "+parsedUrl.Scheme, nil,
-				utils.LogAttr("url", endpoint),
+				utils.LogAttr("endpoint", URLFingerprint(endpoint)),
 				utils.LogAttr("apiInterface", apiInterface),
 			)
 		}
 	case spectypes.APIInterfaceJsonRPC, spectypes.APIInterfaceTendermintRPC:
 		parsedUrl, err := url.Parse(endpoint)
 		if err != nil {
-			return utils.FormatError("could not parse node url", err,
-				utils.LogAttr("url", endpoint),
+			return utils.FormatError("could not parse node url", WithNodeAddressAs(err, endpoint, URLFingerprint(endpoint)),
+				utils.LogAttr("endpoint", URLFingerprint(endpoint)),
 				utils.LogAttr("apiInterface", apiInterface),
 			)
 		}
@@ -658,7 +667,7 @@ func ValidateEndpoint(endpoint, apiInterface string) error {
 			return nil
 		default:
 			return utils.FormatError("URL scheme should be websocket (ws/wss) or (http/https), got: "+parsedUrl.Scheme, nil,
-				utils.LogAttr("url", endpoint),
+				utils.LogAttr("endpoint", URLFingerprint(endpoint)),
 				utils.LogAttr("apiInterface", apiInterface),
 			)
 		}
@@ -679,7 +688,7 @@ func ValidateEndpoint(endpoint, apiInterface string) error {
 			if err == nil {
 				return nil
 			}
-			return utils.FormatError("invalid grpc URL, usage example: 127.0.0.1:9090 or my-node.com/grpc", nil, utils.Attribute{Key: "apiInterface", Value: apiInterface}, utils.Attribute{Key: "url", Value: endpoint})
+			return utils.FormatError("invalid grpc URL, usage example: 127.0.0.1:9090 or my-node.com/grpc", nil, utils.Attribute{Key: "apiInterface", Value: apiInterface}, utils.Attribute{Key: "endpoint", Value: URLFingerprint(endpoint)})
 		}
 	default:
 		return utils.FormatError("unsupported apiInterface", nil, utils.Attribute{Key: "apiInterface", Value: apiInterface})
