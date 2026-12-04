@@ -18,12 +18,15 @@ contract for `schema` 2.
   or of a WebSocket subscribe or unsubscribe writes the node's host as `upstream` names the node,
   and an IP address as `[address]` (`common.RedactNodeAddressAs`): `lookup node-a: no such host`.
   The reply to a relay no node answered (`no answer from upstream: …`) names the node the same way.
-- **Log lines.** The relay, sender and subscription log lines name a node in their `endpoint`
-  field by its provider name and its url's fingerprint (`metrics.NodeLogName`): `node-a/7b58e34d`,
-  or the fingerprint alone for a url with no provider name. The fingerprint is the `url` label of
-  the url's per-url series (`metrics.URLFingerprint`). The `config_effective` event lists each
-  provider's urls by the same fingerprint (`providers[].urls[].fingerprint`), which maps a line's
-  `endpoint` to its provider and url. An error such a line logs names the node as `relay_end` does.
+- **Log lines.** A relay, sender, session-pick or subscription log line that names a node url
+  writes it in its `endpoint` field as its provider name and the url's fingerprint
+  (`metrics.NodeLogName`): `node-a/7b58e34d`, or the fingerprint alone where the line has no
+  provider name (an endpoint's health lines, a url with no provider name). The relay lines that
+  name the provider alone (`direct RPC relay failed in goroutine` and the others keyed by the
+  session) write its name: `node-a`. The fingerprint is the `url` label of the url's per-url series
+  (`metrics.URLFingerprint`). The `config_effective` event lists each provider's urls by the same
+  fingerprint (`providers[].urls[].fingerprint`), which maps a line's `endpoint` to its provider
+  and url. An error such a line logs names the node as `relay_end` does.
 
 ```json
 {"level":"info","event":"relay_end","schema":2,"GUID":"7003","stateful":true,"method":"eth_sendRawTransaction","api_interface":"jsonrpc","selection":"stateful","outcome":"ok","stop_reason":"Success","served_by":"node-b","status":200,"has_reply":true,"error_code":"","error":"","latency_ms":305,"is_batch":false,"request_bytes":304,"reply_bytes":102,"tx_hash":"0x2620d49b3fa2ff073b49bce2b5f0382521afd075691e695251929cd67be4f460","attempts":[{"upstream":"node-a","outcome":"node_error","error_code":"CHAIN_NONCE_TOO_LOW","message":"nonce too low: next nonce 7, tx nonce 6","node_code":-32000,"latency_ms":2,"returned_to_client":false},{"upstream":"node-b","outcome":"ok","error_code":"","message":"","latency_ms":304,"returned_to_client":true}],"time":1792323767487910421,"message":"relay_end"}
