@@ -505,9 +505,10 @@ func (d *DirectRPCRelaySender) SendDirectRelay(
 ) (*common.RelayResult, error) {
 	apiCollection := chainMessage.GetApiCollection()
 	result, err := d.sendForInterface(ctx, chainMessage, apiCollection, attemptBudget)
-	// relay_end names the upstream by provider, so the error, which it records and the client is
-	// answered with, names the node so too, and an IP address as [address]. errors.Is and errors.As
-	// still reach the cause, which the classifiers read.
+	// relay_end names the upstream by provider, so the error it records and SendRelay returns names
+	// the node so too, and an IP address as [address]. errors.Is and errors.As still reach the cause,
+	// which the classifiers read. The reply to a relay no node answered is built from the cause under
+	// the registry wrapper (relaycore's leafCause), which keeps the node's host.
 	err = common.WithNodeAddressAs(err, d.directConnection.GetURL(), d.upstreamName())
 	if result != nil && result.Reply != nil {
 		// An upstream's headers reach the client only through this filter (MAG-3104). It
