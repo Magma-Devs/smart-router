@@ -1618,12 +1618,12 @@ func (csm *ConsumerSessionManager) logPoolEmpty(ctx context.Context, inventory p
 	}
 	csm.poolEmptyReportMu.Unlock()
 
+	// The first report is the declared provider_pool_empty event, written at every level; repeats
+	// stay debug narrative without the event.
 	report := utils.FormatDebug
 	if firstForThisPairing {
-		// FormatWarning takes an error argument the debug form does not, so the two cannot share
-		// a function value the way the level-conditional sites elsewhere do.
 		report = func(description string, attributes ...utils.Attribute) error {
-			return utils.FormatWarning(description, nil, attributes...)
+			return utils.FormatEvent(utils.LOG_WARN, EventProviderPoolEmpty, description, nil, append(csm.lifecycleAttrs(""), attributes...)...)
 		}
 	}
 
@@ -3982,7 +3982,7 @@ func (csm *ConsumerSessionManager) blockProvider(ctx context.Context, address st
 		// block decision, and formatting it is not worth holding the write lock the relay path
 		// needs. Every field was captured above while the lock was held.
 		if blocked != nil {
-			utils.FormatInfo("provider blocked",
+			utils.FormatEvent(utils.LOG_INFO, EventProviderBlocked, "provider blocked", nil, append(csm.lifecycleAttrs(address),
 				utils.LogAttr("address", address),
 				utils.LogAttr("block_reason", blocked.Reason),
 				utils.LogAttr("detail", blocked.Detail),
@@ -3991,7 +3991,7 @@ func (csm *ConsumerSessionManager) blockProvider(ctx context.Context, address st
 				utils.LogAttr("blocked_count", blockedCount),
 				utils.LogAttr("valid_remaining", validRemaining),
 				utils.LogAttr("GUID", ctx),
-			)
+			)...)
 		}
 	}()
 
@@ -4456,14 +4456,14 @@ func (csm *ConsumerSessionManager) remainingBlockScopeLocked(providerAddress str
 // of all of them would cost more clarity than the lock hold is worth. Releases are rare and the
 // line is a handful of preformatted fields.
 func (csm *ConsumerSessionManager) logProviderReleased(providerAddress string, record BlockRecord, route ReleaseRoute, blockedCount int) {
-	utils.FormatInfo("provider released",
+	utils.FormatEvent(utils.LOG_INFO, EventProviderUnblocked, "provider released", nil, append(csm.lifecycleAttrs(providerAddress),
 		utils.LogAttr("address", providerAddress),
 		utils.LogAttr("released_by", route),
 		utils.LogAttr("block_reason", record.Reason),
 		utils.LogAttr("blocked_for", record.blockedFor(time.Now()).String()),
 		utils.LogAttr("scope", blockScope(record.Backup)),
 		utils.LogAttr("blocked_count", blockedCount),
-	)
+	)...)
 }
 
 // RestoreRecoveredProvider returns a probe-recovered provider to normal routing (F2). The prober
@@ -4677,7 +4677,8 @@ func (csm *ConsumerSessionManager) GenerateReconnectCallback(consumerSessionsWit
 		ctx := utils.WithUniqueIdentifier(context.Background(), utils.GenerateUniqueIdentifier()) // unique identifier for retries
 		providerAddress, err := csm.probeProvider(ctx, consumerSessionsWithProvider, csm.atomicReadCurrentEpoch(), true)
 		if err == nil {
-			utils.FormatInfo("Reconnecting provider succeeded returning provider to valid addresses list", utils.LogAttr("provider", providerAddress))
+			utils.FormatEvent(utils.LOG_INFO, EventProviderReconnected, "Reconnecting provider succeeded returning provider to valid addresses list", nil,
+				append(csm.lifecycleAttrs(providerAddress), utils.LogAttr("provider", providerAddress))...)
 			// csm.pairing and csm.backupProviders are built from separate inputs by
 			// UpdateAllProviders with no dedup, so a provider address can legitimately
 			// appear in both. Release both sides independently.
@@ -4769,12 +4770,13 @@ func (csm *ConsumerSessionManager) checkAndUnblockHealthyReBlockedProviders(ctx 
 		if !isBackup && !carried.Reported {
 			// Non-backup provider that was never reported — no evidence it is bad. Unblock
 			// immediately.
-			utils.FormatInfo("Re-blocked provider's probe succeeded, immediately unblocking",
+			utils.FormatEvent(utils.LOG_INFO, EventProviderEpochRelease, "Re-blocked provider's probe succeeded, immediately unblocking", nil, append(csm.lifecycleAttrs(blockedAddr),
+				utils.LogAttr("route", ReleaseEpochNotReported),
 				utils.Attribute{Key: "provider", Value: blockedAddr},
 				utils.Attribute{Key: "isBackup", Value: isBackup},
 				utils.Attribute{Key: "epoch", Value: epoch},
 				utils.LogAttr("GUID", ctx),
-			)
+			)...)
 			csm.validateAndReturnBlockedProviderToValidAddressesListLocked(blockedAddr, ReleaseEpochNotReported)
 			// No RemoveReport here. UpdateAllProviders resets the register in its body before this
 			// pass runs, so there has never been anything to remove — and this branch no longer
@@ -4807,12 +4809,13 @@ func (csm *ConsumerSessionManager) checkAndUnblockHealthyReBlockedProviders(ctx 
 		providerAddress, err := csm.probeProvider(ctx, info.cswp, epoch, true)
 
 		if err == nil {
-			utils.FormatInfo("Re-blocked provider's comprehensive probe succeeded, immediately unblocking",
+			utils.FormatEvent(utils.LOG_INFO, EventProviderEpochRelease, "Re-blocked provider's comprehensive probe succeeded, immediately unblocking", nil, append(csm.lifecycleAttrs(providerAddress),
+				utils.LogAttr("route", ReleaseEpochProbe),
 				utils.Attribute{Key: "provider", Value: providerAddress},
 				utils.Attribute{Key: "isBackup", Value: info.isBackup},
 				utils.Attribute{Key: "epoch", Value: epoch},
 				utils.LogAttr("GUID", ctx),
-			)
+			)...)
 			if info.isBackup {
 				csm.lock.Lock()
 				csm.releaseBlockedBackupLocked(providerAddress, ReleaseEpochProbe)
