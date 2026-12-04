@@ -86,6 +86,13 @@ const (
 	// DefaultBundledSpecDir is where the image build puts the bundled specs.
 	DefaultBundledSpecDir = "/smart-router/specs"
 
+	// SpecErrorRowsStageFlag is the switch (PRD per-chain error classification §7 Step 2; MAG-5609):
+	// which replies a chain's spec rows decide. shadow (default): none, they are counted beside the
+	// router's own rows; reads: reads; all: reads and writes, and each chain's write_rows. Only the
+	// specs a router image bundles act: a router without a bundle (--bundled-spec-dir) counts the
+	// rows of its --use-static-spec sources and never uses them.
+	SpecErrorRowsStageFlag = "spec-error-rows-stage"
+
 	// GitHubTokenFlag is a GitHub personal access token for accessing private repositories.
 	// Public repositories need no token: specs are fetched via a codeload tarball
 	// download, which is not metered by the REST API rate limit. The token only

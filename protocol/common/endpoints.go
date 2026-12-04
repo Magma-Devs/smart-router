@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -129,6 +130,12 @@ const (
 	DEFAULT_HEALTH_PATH                                       = "/router/health"
 	MAXIMUM_ALLOWED_TIMEOUT_EXTEND_MULTIPLIER_BY_THE_CONSUMER = 4
 )
+
+// FORCE_CACHE_REFRESH_SKIPS names what a request carrying FORCE_CACHE_REFRESH_HEADER_NAME skips: the
+// cache lookup and the cache write, so a refresh changes nothing another caller is served
+// (MAG-1765). Nothing in the router reads it. A test suite reads its declaration in a router's
+// source to tell a build with this contract from an older one, whose refresh still wrote.
+const FORCE_CACHE_REFRESH_SKIPS = "lookup and write"
 
 // Legacy cached node-error marker. Cache writers from the upstream lineage embed this exact JSON
 // fragment as the Error_GUID value when storing a node-error payload; on a cache hit
@@ -498,6 +505,47 @@ func (gc *GrpcConfig) GetReflectionTimeout() time.Duration {
 	return gc.ReflectionTimeout
 }
 
+// GrpcDescriptorConfig is the descriptor resolution a gRPC node url's grpc-config asks for, as it
+// behaves: its descriptor source, and the descriptor set it reads, if any.
+type GrpcDescriptorConfig struct {
+	Source string
+	Path   string
+}
+
+func (c GrpcDescriptorConfig) String() string {
+	if c.Path == "" {
+		return c.Source
+	}
+	return c.Source + " (" + c.Path + ")"
+}
+
+// EffectiveDescriptorConfig is the descriptor resolution this grpc-config behaves as: its source,
+// and the descriptor set path only where the source reads one ("file" and "hybrid"), cleaned and
+// made absolute, so the same file written two ways ("./x.protoset", "/etc/router/x.protoset" run
+// from /etc/router) is one config. A path a "reflection" url leaves behind is not read, and is
+// not part of it. "hybrid" with no path runs as reflection alone (HybridWithoutPath), and is that.
+func (gc *GrpcConfig) EffectiveDescriptorConfig() GrpcDescriptorConfig {
+	if gc.HybridWithoutPath() {
+		return GrpcDescriptorConfig{Source: GrpcDescriptorSourceReflection}
+	}
+	effective := GrpcDescriptorConfig{Source: gc.GetDescriptorSource()}
+	if gc == nil || !gc.NeedsDescriptorFile() || gc.DescriptorSetPath == "" {
+		return effective
+	}
+	effective.Path = filepath.Clean(gc.DescriptorSetPath)
+	if absolute, err := filepath.Abs(effective.Path); err == nil {
+		effective.Path = absolute
+	}
+	return effective
+}
+
+// HybridWithoutPath reports a "hybrid" grpc-config with no descriptor-set-path. It runs as
+// reflection alone (DescriptorSourceForNode), as the router always ran it; the router warns of it at
+// boot rather than refusing the url (MAG-5134).
+func (gc *GrpcConfig) HybridWithoutPath() bool {
+	return gc != nil && gc.GetDescriptorSource() == GrpcDescriptorSourceHybrid && gc.DescriptorSetPath == ""
+}
+
 // NeedsDescriptorFile returns true if descriptor source requires a file path
 func (gc *GrpcConfig) NeedsDescriptorFile() bool {
 	if gc == nil {
@@ -528,8 +576,10 @@ func (gc *GrpcConfig) Validate() error {
 	}
 
 	// Validate descriptor path is provided when needed
-	if gc.NeedsDescriptorFile() && gc.DescriptorSetPath == "" {
-		return utils.FormatError("descriptor-set-path is required when descriptor-source is file or hybrid", nil,
+	// "file" reads nothing else, so it cannot run without a path. "hybrid" without one runs as
+	// reflection alone (HybridWithoutPath), and is not invalid.
+	if source == GrpcDescriptorSourceFile && gc.DescriptorSetPath == "" {
+		return utils.FormatError("descriptor-set-path is required when descriptor-source is file", nil,
 			utils.LogAttr("descriptor_source", source))
 	}
 
@@ -543,14 +593,13 @@ func (gc *GrpcConfig) Validate() error {
 
 // ValidateReflectionTimeout checks the reflection-timeout bounds on their own.
 //
-// Split out of Validate because the request path needs exactly this check and
-// nothing else. GetReflectionTimeout is what budgets gRPC descriptor lookups, so
-// an out-of-bounds value there is not cosmetic: a nanosecond timeout fails every
-// lookup on the endpoint, and a multi-minute one holds a pooled client for that
-// long. Validate as a whole cannot stand in — it also requires a descriptor-set
-// path for "hybrid", which DescriptorSourceForNode deliberately tolerates by
-// degrading to reflection, so calling it from the connection path would reject
-// configurations that work today.
+// Split out of Validate because the connection path needs exactly this check: the
+// rest of Validate, an unknown descriptor-source or "file" with no path, is what
+// loading the descriptor source rejects there (DescriptorSourceForNode).
+// GetReflectionTimeout is what budgets gRPC descriptor lookups, so an out-of-bounds
+// value there is not cosmetic: a nanosecond timeout fails every lookup on the
+// endpoint, and a multi-minute one holds a pooled client for that long. Boot checks
+// the whole of Validate for each gRPC node url (routersession.GRPCConfigRefusals).
 func (gc *GrpcConfig) ValidateReflectionTimeout() error {
 	// Bound what GetReflectionTimeout will actually return, which is the 5s default
 	// for anything <= 0. Rejecting a value the getter never yields would make a
@@ -712,14 +761,14 @@ type RelayResult struct {
 	// endpoint-health counter reads; see RouterError.EndpointAtFault for why it is not Retryable.
 	IsNodeAtFault bool
 	// IsOwnVerdict — the sender filed this reply by rows that read its body: its interface's own
-	// rows (a GraphQL read, MAG-5121), a chain's write rows (a Sui write, MAG-4909), or a chain's
-	// row that claims a REST 5xx no status row names (ChainClaimsServerErrorReply). The flags above
-	// are that verdict, so a status-only step must not decide the reply again by its status
-	// (sendRelayToDirectEndpoints).
+	// rows (a GraphQL read, MAG-5121), a chain's write rows (a Sui write, MAG-4909), or the claim of
+	// a JSON REST 500 or a 5xx no status row names (ChainClaimsServerErrorReply). The
+	// flags above are that verdict, so a status-only step must not decide the reply again by its
+	// status (sendRelayToDirectEndpoints).
 	IsOwnVerdict bool
-	// IsChainClaimedServerError — a chain's own row claimed this REST reply under a 5xx no status row
-	// names (ChainClaimsServerErrorReply). The session is then scored by the row's verdict,
-	// as the same answer inside a 2xx would be, not by the status (shouldFailSessionForResult).
+	// IsChainClaimedServerError — this JSON REST reply under a 500 or a 5xx no status row names was
+	// claimed as the node's answer (ChainClaimsServerErrorReply). The session is then scored by its
+	// verdict, as the same answer inside a 2xx would be, not by the status (shouldFailSessionForResult).
 	IsChainClaimedServerError bool
 	// IsSlotAlreadyUsed — the reply says the write's nonce or sequence is already used, read by the
 	// slot-already-used signatures (IsSlotAlreadyUsed in slot_already_used.go; PRD §5.2, MAG-5593)
@@ -744,6 +793,10 @@ type RelayResult struct {
 	// AttemptLatency is how long the upstream attempt behind this result took; zero when no
 	// upstream was asked (a cache hit, a result the router built itself).
 	AttemptLatency time.Duration
+	// FromUnverifiedURL — the result came from a url verification holds out of rotation, because a
+	// check it could not run left nothing to prove the url serves the chain (MAG-5134). Its reply is
+	// served to the caller and never cached, by whichever path writes the cache.
+	FromUnverifiedURL bool
 	// ReplyCheck is the sender's record that it read Reply.Data for a node error and found none,
 	// so the results manager does not read a multi-megabyte reply a second time (MAG-5810). Set it
 	// with MarkReplyCheckedClean and read it with ReplyCheckedClean; a code path that copies a

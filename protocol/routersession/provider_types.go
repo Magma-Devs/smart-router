@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/magma-Devs/smart-router/protocol/common"
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils"
 )
 
@@ -143,6 +144,148 @@ func ValidateUniqueProviderNames(lists ...[]*RPCStaticProviderEndpoint) error {
 		"duplicate provider names: %s — a provider name is the router's identity for a node, so two nodes sharing one on the same chain and api-interface cannot be told apart; give each a distinct name",
 		strings.Join(collisions, "; "),
 	)
+}
+
+// GRPCConfigRefusal is a gRPC node url the router does not use for its grpc-config, or runs other
+// than its grpc-config reads (MAG-5134).
+type GRPCConfigRefusal struct {
+	ChainID  string
+	Provider string
+	// URL is the node url, redacted (utils.RedactURL).
+	URL string
+	// Reason says what is wrong with the url's grpc-config, or how the router runs the url.
+	Reason string
+
+	endpoint *RPCStaticProviderEndpoint
+	index    int
+}
+
+// GRPCConfigRefusals returns the gRPC node urls of static and backup the router refuses for their
+// grpc-config (MAG-5134), static first, each list in its order: a url whose grpc-config is not valid
+// on its own (common.GrpcConfig.Validate: an unknown descriptor-source, file without a
+// descriptor-set-path, a reflection-timeout out of bounds). Its connection rejects that grpc-config
+// before it dials, on every request, as it always did (initialize), so such a url sends nothing.
+//
+// A url is never refused for resolving definitions differently from the chain's other urls: it
+// shares definitions only with the urls that resolve them as it does (ChainDescriptorGroups), so a
+// chain may mix descriptor sources, as it always could.
+//
+// The router always booted with such a url, and refusing it must not stop a router that started: a
+// chain every static gRPC url of which is invalid keeps them (GRPCConfigWarnings says so), since
+// refusing them would leave its listener nothing to serve with. Only the url is refused otherwise,
+// and the chain is served from its other urls.
+func GRPCConfigRefusals(static, backup []*RPCStaticProviderEndpoint) []GRPCConfigRefusal {
+	refusals, _ := grpcConfigVerdicts(static, backup)
+	return refusals
+}
+
+// GRPCConfigWarnings returns the gRPC node urls of static and backup the router runs other than
+// their grpc-config reads, static first, each list in its order, with Reason saying how:
+//   - hybrid with no descriptor-set-path, which runs as reflection alone
+//     (common.GrpcConfig.HybridWithoutPath), as the router always ran it;
+//   - an invalid grpc-config kept because every static gRPC url of its chain is invalid
+//     (GRPCConfigRefusals): it is kept, and fails every request before dialing, as it always did.
+//
+// They are warned of at boot, not refused.
+func GRPCConfigWarnings(static, backup []*RPCStaticProviderEndpoint) []GRPCConfigRefusal {
+	_, warnings := grpcConfigVerdicts(static, backup)
+	return warnings
+}
+
+// grpcConfigVerdicts is GRPCConfigRefusals and GRPCConfigWarnings together.
+func grpcConfigVerdicts(static, backup []*RPCStaticProviderEndpoint) (refusals, warnings []GRPCConfigRefusal) {
+	type invalidURL struct {
+		verdict GRPCConfigRefusal
+		static  bool
+	}
+	var invalid []invalidURL
+	validStatic := map[string]bool{} // chain -> it has a valid static gRPC url
+	for _, tier := range []struct {
+		list   []*RPCStaticProviderEndpoint
+		static bool
+	}{{static, true}, {backup, false}} {
+		for _, ext := range tier.list {
+			if ext == nil || ext.ApiInterface != spectypes.APIInterfaceGrpc {
+				continue
+			}
+			for i := range ext.NodeUrls {
+				url := &ext.NodeUrls[i]
+				verdict := GRPCConfigRefusal{ChainID: ext.ChainID, Provider: ext.Name, URL: utils.RedactURL(url.Url), endpoint: ext, index: i}
+				if err := url.GrpcConfig.Validate(); err != nil {
+					verdict.Reason = err.Error()
+					invalid = append(invalid, invalidURL{verdict: verdict, static: tier.static})
+					continue
+				}
+				if tier.static {
+					validStatic[ext.ChainID] = true
+				}
+				if url.GrpcConfig.HybridWithoutPath() {
+					verdict.Reason = "descriptor-source hybrid has no descriptor-set-path, so the url runs as reflection alone"
+					warnings = append(warnings, verdict)
+				}
+			}
+		}
+	}
+	for _, url := range invalid {
+		if url.static && !validStatic[url.verdict.ChainID] {
+			url.verdict.Reason = "every static gRPC node url of the chain has an invalid grpc-config, so the url is kept, and fails every request before dialing, as before: " + url.verdict.Reason
+			warnings = append(warnings, url.verdict)
+			continue
+		}
+		refusals = append(refusals, url.verdict)
+	}
+	lists := [][]*RPCStaticProviderEndpoint{static, backup}
+	return inListOrder(lists, refusals), inListOrder(lists, warnings)
+}
+
+// inListOrder sorts verdicts by where their url sits in lists.
+func inListOrder(lists [][]*RPCStaticProviderEndpoint, verdicts []GRPCConfigRefusal) []GRPCConfigRefusal {
+	position := map[*RPCStaticProviderEndpoint]int{}
+	for _, list := range lists {
+		for _, ext := range list {
+			if _, seen := position[ext]; !seen {
+				position[ext] = len(position)
+			}
+		}
+	}
+	sort.SliceStable(verdicts, func(i, j int) bool {
+		if pi, pj := position[verdicts[i].endpoint], position[verdicts[j].endpoint]; pi != pj {
+			return pi < pj
+		}
+		return verdicts[i].index < verdicts[j].index
+	})
+	return verdicts
+}
+
+// WithoutGRPCConfigRefusals returns list without the node urls refusals name: each provider that
+// had one is a copy without it, and a provider left with no url is left out.
+func WithoutGRPCConfigRefusals(list []*RPCStaticProviderEndpoint, refusals []GRPCConfigRefusal) []*RPCStaticProviderEndpoint {
+	refused := map[*RPCStaticProviderEndpoint]map[int]bool{}
+	for _, refusal := range refusals {
+		if refused[refusal.endpoint] == nil {
+			refused[refusal.endpoint] = map[int]bool{}
+		}
+		refused[refusal.endpoint][refusal.index] = true
+	}
+	kept := make([]*RPCStaticProviderEndpoint, 0, len(list))
+	for _, ext := range list {
+		indices, hasRefusal := refused[ext]
+		if !hasRefusal {
+			kept = append(kept, ext)
+			continue
+		}
+		remaining := *ext
+		remaining.NodeUrls = nil
+		for i, url := range ext.NodeUrls {
+			if !indices[i] {
+				remaining.NodeUrls = append(remaining.NodeUrls, url)
+			}
+		}
+		if len(remaining.NodeUrls) > 0 {
+			kept = append(kept, &remaining)
+		}
+	}
+	return kept
 }
 
 func (endpoint *RPCProviderEndpoint) UrlsString() string {

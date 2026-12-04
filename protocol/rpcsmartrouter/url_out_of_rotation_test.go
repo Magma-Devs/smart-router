@@ -231,7 +231,7 @@ func TestURLOutOfRotation_SecondReasonWhileOutIsTheSameOutage(t *testing.T) {
 }
 
 // Two reasons that arrive within one cycle are one exit, under the first of them in the order
-// unreachable, node-error, head-stalled.
+// unreachable, node-error, head-stalled, verification-inconclusive, unspecified.
 func TestURLOutOfRotation_TwoReasonsInOneCycleIsOneExitInOrder(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -246,6 +246,14 @@ func TestURLOutOfRotation_TwoReasonsInOneCycleIsOneExitInOrder(t *testing.T) {
 			require.True(t, e.AddStateReason(routersession.EndpointDisableHeadStalled, stallNow, 100))
 			disableForTest(t, e, routersession.EndpointDisableUnreachable)
 		}, "unreachable"},
+		{"head-stalled and verification-inconclusive", func(e *routersession.Endpoint) {
+			require.True(t, e.AddStateReason(routersession.EndpointDisableVerificationInconclusive, stallNow, 0))
+			require.True(t, e.AddStateReason(routersession.EndpointDisableHeadStalled, stallNow, 100))
+		}, "head-stalled"},
+		{"verification-inconclusive and unspecified", func(e *routersession.Endpoint) {
+			require.True(t, e.AddStateReason(routersession.EndpointDisableVerificationInconclusive, stallNow, 0))
+			disableForTest(t, e, routersession.EndpointDisableUnspecified)
+		}, "verification-inconclusive"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := ep("https://a.example", "provA", true)
@@ -291,6 +299,19 @@ func TestURLOutOfRotation_RebuiltEndpoint(t *testing.T) {
 		require.Equal(t, map[string]uint64{"head-stalled": 1}, recs[0].WentOut)
 		require.Len(t, seen.counts, 1, "the replaced endpoint is forgotten")
 	})
+	// A later verification pass that holds a url which served rebuilds its endpoint held (MAG-5134):
+	// the url went out, under verification-inconclusive, and it is out for that reason.
+	t.Run("url was in rotation, rebuilt held by verification: its exit counts", func(t *testing.T) {
+		old := ep("https://a.example", "provA", true)
+		_, seen := collectURLsOutOfRotation([]*routersession.EndpointWithDirectConnection{old}, urlOutSeen{})
+
+		rebuilt := ep("https://a.example", "provA", true)
+		require.True(t, rebuilt.Endpoint.AddStateReason(routersession.EndpointDisableVerificationInconclusive, stallNow, 0))
+		recs, _ := collectURLsOutOfRotation([]*routersession.EndpointWithDirectConnection{rebuilt}, seen)
+
+		require.Equal(t, []string{"verification-inconclusive"}, recs[0].Reasons)
+		require.Equal(t, map[string]uint64{"verification-inconclusive": 1}, recs[0].WentOut)
+	})
 	t.Run("url was already out: same outage", func(t *testing.T) {
 		old := ep("https://a.example", "provA", true)
 		require.True(t, old.Endpoint.AddStateReason(routersession.EndpointDisableHeadStalled, stallNow, 100))
@@ -329,8 +350,13 @@ func TestURLOutOfRotation_ServerPublishesUnderTheURLsOwnLabels(t *testing.T) {
 
 	rpcss.publishURLsOutOfRotation(eps)
 	require.Empty(t, urlSeriesLabels(t, "rpc_endpoint_url_out_of_rotation", provider), "in rotation: no gauge series")
-	require.Len(t, urlSeriesLabels(t, "rpc_endpoint_url_out_of_rotation_exits_total", provider), 3,
-		"in rotation: the counter is there at 0, once per reason it can count")
+	zeros := urlSeriesLabels(t, "rpc_endpoint_url_out_of_rotation_exits_total", provider)
+	require.Len(t, zeros, 4, "in rotation: the counter is there at 0, once per reason it can count")
+	reasons := make([]string, 0, len(zeros))
+	for _, labels := range zeros {
+		reasons = append(reasons, labels["reason"])
+	}
+	require.ElementsMatch(t, []string{"unreachable", "node-error", "head-stalled", "verification-inconclusive"}, reasons)
 
 	// The tests share the default registry, so a run before this one (go test -count=N) left its count.
 	exitsBefore := gatheredCounter(t, "rpc_endpoint_url_out_of_rotation_exits_total", want)
@@ -344,5 +370,5 @@ func TestURLOutOfRotation_ServerPublishesUnderTheURLsOwnLabels(t *testing.T) {
 	require.True(t, e.Endpoint.ResetHealth())
 	rpcss.publishURLsOutOfRotation(eps)
 	require.Empty(t, urlSeriesLabels(t, "rpc_endpoint_url_out_of_rotation", provider), "back in rotation: the gauge series goes")
-	require.Len(t, urlSeriesLabels(t, "rpc_endpoint_url_out_of_rotation_exits_total", provider), 3, "the counter stays")
+	require.Len(t, urlSeriesLabels(t, "rpc_endpoint_url_out_of_rotation_exits_total", provider), 4, "the counter stays")
 }

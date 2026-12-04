@@ -567,3 +567,38 @@ func TestDescriptorResolver_TheListDecidesOnlyWhereTheNodesReflectionIsItsWholeS
 		})
 	}
 }
+
+// A hybrid url's descriptor set answers the services it holds, and a node that serves no reflection
+// says nothing about the rest. A lookup the descriptor set answered is not the node's reflection
+// answering again, so it does not turn what the resolver remembers of the node serving no reflection
+// into the node's own "not described": a JSON request for that service is still a lookup that failed
+// without an answer (UNAVAILABLE), not UNIMPLEMENTED (MAG-5134).
+func TestDescriptorResolver_ADescriptorSetsAnswerKeepsARememberedNoReflection(t *testing.T) {
+	protoset := filepath.Join(t.TempDir(), "health.pb")
+	raw, err := proto.Marshal(&descriptorpb.FileDescriptorSet{File: []*descriptorpb.FileDescriptorProto{
+		protodesc.ToFileDescriptorProto(healthpb.File_grpc_health_v1_health_proto),
+	}})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(protoset, raw, 0o600))
+
+	hybrid := directConnOver(t, startHealthNode(t, false))
+	hybrid.nodeUrl.GrpcConfig.DescriptorSource = common.GrpcDescriptorSourceHybrid
+	hybrid.nodeUrl.GrpcConfig.DescriptorSetPath = protoset
+	absent := func() error {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, err := hybrid.resolver.MethodDescriptor(ctx, "routertest.absent.v1.Query", "Get")
+		return err
+	}
+
+	err = absent()
+	require.True(t, definitelyNotDescribed(err), "%v", err)
+	require.False(t, NodeSaysNotDescribed(err), "the node serves no reflection: %v", err)
+
+	_, err = resolve(t, hybrid)
+	require.NoError(t, err, "the health service, from the descriptor set")
+
+	err = absent()
+	require.True(t, definitelyNotDescribed(err), "answered from memory: %v", err)
+	require.False(t, NodeSaysNotDescribed(err), "still the node serving no reflection, not its answer: %v", err)
+}

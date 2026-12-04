@@ -139,6 +139,11 @@ type DirectGRPCSubscriptionManager struct {
 	// endpointNames names each endpoint's provider for relay_end (SetEndpointNames).
 	endpointNames subscriptionEndpointNames
 
+	// chainDescriptors is the chain's shared method definitions, one store per way its urls
+	// resolve them, which every pool's resolver reads, the store of its own url's grpc-config
+	// (MAG-5134). Set by SetChainDescriptors before the first pool exists, and read under lock.
+	chainDescriptors *routersession.ChainDescriptorGroups
+
 	// Pending subscriptions for deduplication (prevent duplicate upstream connections)
 	pendingSubscriptions map[string]*pendingSubscriptionsBroadcastManager
 
@@ -241,6 +246,14 @@ func NewDirectGRPCSubscriptionManager(
 	manager.rateLimitHoldoff = relayHoldoff()
 
 	return manager
+}
+
+// SetChainDescriptors hands every pool the manager opens from now on the chain's shared method
+// definitions to read: each pool reads the store of its url's grpc-config.
+func (dgm *DirectGRPCSubscriptionManager) SetChainDescriptors(chain *routersession.ChainDescriptorGroups) {
+	dgm.lock.Lock()
+	defer dgm.lock.Unlock()
+	dgm.chainDescriptors = chain
 }
 
 // SetEndpointNames gives the manager its endpoints' provider names, by URL, which relay_end writes
@@ -923,11 +936,15 @@ func (dgm *DirectGRPCSubscriptionManager) listenForUpstreamMessages(
 // which a restore would only repeat, and the status its clients' streams end with.
 //
 // An error about the request itself (InvalidArgument, NotFound, OutOfRange, AlreadyExists,
-// FailedPrecondition, Unimplemented) passes through with the upstream's code and message:
-// the client sent that request and can fix it. An error about the router's own credentials
-// or quota (PermissionDenied, Unauthenticated, ResourceExhausted) ends the client's stream
-// with Unavailable instead: the client can do nothing about it, and the upstream's text can
-// describe the router's key. Any other error is not a refusal and goes to a restore.
+// FailedPrecondition, Unimplemented) passes through with the upstream's code, message and details
+// (routersession.ClientStatus: the secrets withheld, as on a unary call, MAG-5129): the client sent
+// that request and can fix it, or retry on what the details say (an ErrorInfo reason). An error
+// about the router's own credentials or quota (PermissionDenied, Unauthenticated, ResourceExhausted)
+// ends the client's stream with Unavailable instead: the client can do nothing about it, and the
+// upstream's text can describe the router's key. This is main's handling, kept until streams have
+// rules of their own; a single-reply call passes all three on as the node sent them, the router's
+// credentials and the account its details name withheld (MAG-5129). Any other error is not a
+// refusal and goes to a restore.
 func upstreamRefusal(err error) (error, bool) {
 	st, ok := status.FromError(err)
 	if !ok {
@@ -936,7 +953,7 @@ func upstreamRefusal(err error) (error, bool) {
 	switch st.Code() {
 	case codes.InvalidArgument, codes.NotFound, codes.OutOfRange, codes.AlreadyExists,
 		codes.FailedPrecondition, codes.Unimplemented:
-		return status.Error(st.Code(), st.Message()), true
+		return routersession.ClientStatus(st).Err(), true
 	case codes.PermissionDenied, codes.Unauthenticated, codes.ResourceExhausted:
 		return errUpstreamRefused, true
 	default:
@@ -1405,6 +1422,9 @@ func (dgm *DirectGRPCSubscriptionManager) getOrCreatePool(endpoint *common.NodeU
 	}
 
 	pool = NewUpstreamGRPCPoolWithConfig(endpoint, dgm.config)
+	// A pool reads the chain's definitions and adds none: its url may be one verification holds out
+	// of rotation, and an admitted url's own connection shares its node's (MAG-5134).
+	pool.descriptors.resolver.SetChainDescriptors(dgm.chainDescriptors.For(endpoint.GrpcConfig), false)
 	pool.departed = dgm.departs(endpoint.Url)
 	dgm.upstreamPools[endpoint.Url] = pool
 

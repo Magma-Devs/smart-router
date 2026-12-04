@@ -32,10 +32,12 @@ func classifyDirectRPCErrorIn(err error, scope common.ChainScope, transport comm
 		return common.RouterErrorUnknown, nil
 	}
 
-	// A JSON gRPC request this node's lookup gave no definition for was never sent (MAG-5675).
-	// NODE_UNIMPLEMENTED is the method not being available here: retried on a provider that may
-	// describe it, and node-capability, which keeps the endpoint off MarkUnhealthy. As an
-	// unrecognised error it marked the endpoint unhealthy.
+	// A JSON gRPC request this node gave no method definition for, from its own lookup or from
+	// the chain's other providers, was never sent (MAG-5675, MAG-5134). NODE_UNIMPLEMENTED is the
+	// method not being available here: retried on a provider that may describe it, and
+	// node-capability, which keeps the endpoint off MarkUnhealthy and out of scoring. As an
+	// unrecognised error it marked the endpoint unhealthy, so a client calling a method no
+	// provider knows took healthy endpoints out.
 	// A type the request names that this node's lookup failed is the node's gap the same way
 	// (MAG-5676): another node may describe it.
 	if errors.Is(err, routersession.ErrNoMethodDescriptor) || errors.Is(err, routersession.ErrTypeLookupFailed) {
@@ -57,6 +59,31 @@ func classifyDirectRPCErrorIn(err error, scope common.ChainScope, transport comm
 	// is what severed context.Canceled and left the relay-race carve-out at the endpoint
 	// health decision permanently false (MAG-2648).
 	return classified, common.NewRouterErrorWrapping(retryVerdict(err, classified, scope, transport), err)
+}
+
+// classifyDirectRPCErrorWithSpecRows is classifyDirectRPCErrorIn, on the JSON-RPC table, with the
+// chain's spec rows in the family rows' place where the switch lets them act (MAG-5609). An upstream's
+// JSON-RPC 5xx carries the
+// node's error in its body; a spec row that reads it gives the verdict, and the retry rules after the
+// rows still apply (retryVerdict): a caller's mistake inside a 5xx ends the read, also when a spec row
+// names it, and any other verdict fails over by the status, as on main until MAG-5248 item 5.
+func classifyDirectRPCErrorWithSpecRows(err error, scope common.ChainScope, request specRowsRequest) (*common.RouterError, error) {
+	const transport = common.TransportJsonRPC
+	var httpErr *routersession.HTTPStatusError
+	if errors.As(err, &httpErr) && len(httpErr.Body) > 0 {
+		policy := common.ChainErrorPolicyOf(request.chainID)
+		if policy.ActsOn(request.ctx.IsWrite) {
+			if records := chainlib.RecordsFromUpstreamBody(policy.Section(), request.apiInterface, request.ctx.Method, httpErr.StatusCode, httpErr.Body); len(records) > 0 {
+				ctx := request.ctx
+				ctx.Body = httpErr.Body
+				if verdict, acts := policy.ActingVerdict(common.ChainScopeOf(request.chainID), records[0], ctx); acts {
+					classified := verdict.Classified()
+					return classified, common.NewRouterErrorWrapping(retryVerdict(err, classified, scope, transport), err)
+				}
+			}
+		}
+	}
+	return classifyDirectRPCErrorIn(err, scope, transport)
 }
 
 // retryVerdict is the verdict an attempt's error carries into retry, failover and the client
@@ -148,10 +175,10 @@ func healthVerdictIn(err error, scope common.ChainScope, transport common.Transp
 // requestNeverSent reports whether err is a relay the router gave up on before the request reached
 // the node: a JSON gRPC request this node gave no method definition for (MAG-5675), one whose type
 // lookup this node failed, or one that is not JSON the method's message reads (MAG-5676). Such an
-// attempt tested nothing about the endpoint and cannot have delivered a write.
+// attempt tested nothing about the endpoint and cannot have delivered a write
+// (routersession.RequestNeverSent).
 func requestNeverSent(err error) bool {
-	return errors.Is(err, routersession.ErrNoMethodDescriptor) || errors.Is(err, routersession.ErrTypeLookupFailed) ||
-		errors.Is(err, routersession.ErrGRPCRequestNotValidJSON)
+	return routersession.RequestNeverSent(err)
 }
 
 // answerInsideStatusError returns the answer the JSON-RPC sender's 5xx carries in its body, flagged

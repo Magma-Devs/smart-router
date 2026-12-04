@@ -33,7 +33,7 @@ func TestGRPCProxy_AHandlerPanicAnswersInternalAndKeepsServing(t *testing.T) {
 	}
 	for name, newProxy := range map[string]func(t *testing.T, ids chan<- uint64) (*grpc.Server, error){
 		"in the unary callback": func(t *testing.T, ids chan<- uint64) (*grpc.Server, error) {
-			srv, _, err := newGRPCProxy(func(ctx context.Context, method string, reqBody []byte) ([]byte, metadata.MD, error) {
+			srv, _, err := newGRPCProxy(func(ctx context.Context, method string, reqBody []byte) ([]byte, metadata.MD, metadata.MD, error) {
 				if failing(t, ctx, reqBody, ids) {
 					panic("the handler failed")
 				}
