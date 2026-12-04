@@ -403,3 +403,21 @@ func TestSubscriptionEnd_WrittenAtWarn(t *testing.T) {
 	require.Equal(t, 1, strings.Count(stderr.String(), `"event":"subscription_end"`))
 	require.NotContains(t, stderr.String(), "DirectWS: subscription started", "the level still filters the narrative lines")
 }
+
+// At --log-level info a client's subscription writes its subscription_end and not the start line the
+// event and the subscribe's relay_end carry: that line is debug.
+func TestSubscriptionEnd_AtInfoTheStartLineIsDebug(t *testing.T) {
+	utils.SetGlobalLoggingLevel("info")
+	t.Cleanup(func() { utils.SetGlobalLoggingLevel("debug") })
+	stderr := &lockedLogBuffer{}
+	t.Cleanup(utils.SetStdLogger(zerolog.New(stderr).Level(zerolog.InfoLevel)))
+
+	h := namedReleaseHarness(t)
+	sub := h.subscribe("ws-1")
+	h.unsubscribe(sub)
+
+	require.Eventually(t, func() bool { return strings.Contains(stderr.String(), `"event":"subscription_end"`) },
+		10*time.Second, 10*time.Millisecond, "a router at info wrote no subscription_end")
+	require.Equal(t, 1, strings.Count(stderr.String(), `"event":"subscription_end"`))
+	require.NotContains(t, stderr.String(), "DirectWS: subscription started")
+}
