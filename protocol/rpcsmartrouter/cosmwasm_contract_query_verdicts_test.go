@@ -32,10 +32,9 @@ import (
 )
 
 // End to end, through the real gRPC and REST parsers (the COSMOSHUB spec, which imports
-// COSMOSWASM), the real sender and the real session manager, with providers that all answer alike: a
-// CosmWasm smart query whose contract run failed is the contract's answer, not the node's. Whatever
-// the contract's text says, no provider is held off and no endpoint takes a strike for it. A node's
-// own fault on the same query is still counted.
+// COSMOSWASM), the real sender and the real session manager: a CosmWasm smart query whose run failed
+// is the contract's answer, not the node's, and takes no verdict about the node. A node's own fault on
+// the same query keeps its verdict.
 
 const (
 	cosmWasmSmartQueryMethod = "cosmwasm.wasm.v1.Query/SmartContractState"
@@ -153,15 +152,15 @@ func grpcContractTexts() map[string]string {
 	}
 }
 
-func TestCosmWasmContractQueryOnGRPCHoldsNoProviderOffAndBlamesNoEndpoint(t *testing.T) {
+func TestCosmWasmContractQueryOnGRPCIsTheContractsAnswer(t *testing.T) {
 	rand.InitRandomSeed()
 	registerCosmosHubFamily(t)
 	for name, message := range grpcContractTexts() {
 		t.Run(name, func(t *testing.T) {
 			require.True(t, common.ClassifyError(nil, common.ChainFamilyCosmosSDK, common.TransportGRPC, int(codes.Unknown), message).EndpointAtFault() ||
 				common.ClassifyError(nil, common.ChainFamilyCosmosSDK, common.TransportGRPC, int(codes.Unknown), message).IsRateLimited(),
-				"setup: read as the node's own text, a row blames or holds off the node, or this measures nothing")
-			benchAfter(t, 1) // one strike would disable an endpoint
+				"setup: as the node's own words, a row reads this text about the node, so the case measures the reading")
+			benchAfter(t, 1)
 			registry := holdoff.NewRegistry()
 			swapRelayHoldoff(t, registry)
 			var calls atomic.Int64
@@ -245,15 +244,19 @@ func gatewayError(code codes.Code, message string) string {
 	return fmt.Sprintf(`{"code":%d,"message":%q,"details":[]}`, code, message)
 }
 
-func TestCosmWasmContractQueryOnRESTHoldsNoProviderOffAndBlamesNoEndpoint(t *testing.T) {
+func TestCosmWasmContractQueryOnRESTIsTheContractsAnswer(t *testing.T) {
 	rand.InitRandomSeed()
 	registerCosmosHubFamily(t)
 	for name, message := range map[string]string{
-		"the contract's own error":            "Generic error: the query is not supported" + cosmWasmQueryFailed,
-		"the contract virtual machine's":      "Error calling the VM: Error executing Wasm: the run was aborted: wasmvm error",
-		"a text the rate-limit rows read":     common.GRPCRateLimitTexts[0] + cosmWasmQueryFailed,
-		"the status the error builds":         "codespace wasm code 9: query wasm contract failed: Generic error: the query is not supported",
-		"an older gateway's rendering of one": "rpc error: code = Unknown desc = Generic error: the query is not supported" + cosmWasmQueryFailed,
+		"the contract's own error":                                "Generic error: the query is not supported" + cosmWasmQueryFailed,
+		"the contract virtual machine's":                          "Error calling the VM: Error executing Wasm: the run was aborted: wasmvm error",
+		"a text the rate-limit rows read":                         common.GRPCRateLimitTexts[0] + cosmWasmQueryFailed,
+		"the status the error builds":                             "codespace wasm code 9: query wasm contract failed: Generic error: the query is not supported",
+		"an older gateway's rendering of one":                     "rpc error: code = Unknown desc = Generic error: the query is not supported" + cosmWasmQueryFailed,
+		"no contract at the address":                              "address cosmos1qypqxpq9qcrsszg2pvxq6rs0zqg3yyc5lzv7xu: no such contract",
+		"no contract at the address, the status the error builds": "codespace wasm code 22: no such contract: address cosmos1qypqxpq9qcrsszg2pvxq6rs0zqg3yyc5lzv7xu",
+		"the query's gas used up":                                 "out of gas in location: wasm contract; gasWanted: 3000000, gasUsed: 3000001: out of gas",
+		"the query's gas used up, the status the error builds":    "codespace sdk code 11: out of gas: out of gas in location: wasm contract; gasWanted: 3000000, gasUsed: 3000001",
 	} {
 		t.Run(name, func(t *testing.T) {
 			benchAfter(t, 1)
@@ -281,8 +284,9 @@ func TestCosmWasmContractQueryOnRESTHoldsNoProviderOffAndBlamesNoEndpoint(t *tes
 	}
 }
 
-// The controls on REST: a 500 the node writes about itself, a proxy's page, and the same body on
-// another path are each still the endpoint's fault.
+// The controls on REST: a 500 the node writes about itself, the contract virtual machine's error about
+// its own storage, a proxy's page, and the same body on another path are each still the endpoint's
+// fault.
 func TestCosmWasmContractQueryOnRESTControls(t *testing.T) {
 	rand.InitRandomSeed()
 	registerCosmosHubFamily(t)
@@ -293,6 +297,8 @@ func TestCosmWasmContractQueryOnRESTControls(t *testing.T) {
 	}{
 		{"an internal error on the smart query", cosmWasmSmartQueryPath, "application/json", gatewayError(codes.Internal, "the node failed to read its store"), http.StatusInternalServerError},
 		{"an unknown status on the smart query that is not the contract's", cosmWasmSmartQueryPath, "application/json", gatewayError(codes.Unknown, "the node failed to read its store"), http.StatusInternalServerError},
+		{"the VM's own storage error on the smart query", cosmWasmSmartQueryPath, "application/json", gatewayError(codes.Unknown, "Error calling the VM: Cache error: Error opening Wasm file for reading: wasmvm error"), http.StatusInternalServerError},
+		{"the VM's own storage error on the smart query, the status the error builds", cosmWasmSmartQueryPath, "application/json", gatewayError(codes.Unknown, "codespace wasm code 29: wasmvm error: Error calling the VM: Cache error: Wasm file does not exist"), http.StatusInternalServerError},
 		{"a proxy's page on the smart query", cosmWasmSmartQueryPath, "text/html", `<html><body><h1>503 Service Temporarily Unavailable</h1></body></html>`, http.StatusServiceUnavailable},
 		{"the contract's text on another path", "/cosmos/bank/v1beta1/balances/cosmos1qypqxpq9qcrsszg2pvxq6rs0zqg3yyc5lzv7xu", "application/json", contractFailure, http.StatusInternalServerError},
 	} {

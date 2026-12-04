@@ -7,8 +7,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// wasmd's error for a smart query whose contract run failed, in each form a node sends it, and the
-// node's other errors, which are not it.
+// wasmd's error for a smart query whose run failed, in each form a node sends it, and the node's
+// other errors, which are not it.
 func TestCosmWasmQueryFailure(t *testing.T) {
 	for _, text := range []string{
 		// x/wasm's keeper wraps the contract's error in ErrQueryFailed: the error's own string, which
@@ -19,6 +19,14 @@ func TestCosmWasmQueryFailure(t *testing.T) {
 		// ErrVMError around the contract virtual machine's error, in both forms.
 		"Error calling the VM: Error executing Wasm: the run was aborted: wasmvm error",
 		"codespace wasm code 29: wasmvm error: Error calling the VM: Error executing Wasm: the run was aborted",
+		// The VM ran out of the query's gas (wasmvm's OutOfGasError).
+		"Out of gas: wasmvm error",
+		// An address that holds no contract (ErrNoSuchContractFn), in both forms.
+		"address cosmos1qypqxpq9qcrsszg2pvxq6rs0zqg3yyc5lzv7xu: no such contract",
+		"codespace wasm code 22: no such contract: address cosmos1qypqxpq9qcrsszg2pvxq6rs0zqg3yyc5lzv7xu",
+		// A query that used up its gas (SmartContractState's ErrOutOfGas), in both forms.
+		"out of gas in location: wasm contract; gasWanted: 3000000, gasUsed: 3000001: out of gas",
+		"codespace sdk code 11: out of gas: out of gas in location: wasm contract; gasWanted: 3000000, gasUsed: 3000001",
 		// A gateway that renders the status it got from a gRPC client, and Cosmos SDK v0.45's query
 		// router, which wraps a handler's error once more.
 		"rpc error: code = Unknown desc = Generic error: the query is not supported: query wasm contract failed",
@@ -30,8 +38,6 @@ func TestCosmWasmQueryFailure(t *testing.T) {
 	}
 	for _, text := range []string{
 		"",
-		"codespace wasm code 22: no such contract: address cosmos1qypqxpq9qcrsszg2pvxq6rs0zqg3yyc5lzv7xu",
-		"out of gas in location: wasm contract; gasWanted: 3000000, gasUsed: 3000001: out of gas",
 		"invalid query data",
 		"connection refused",
 		// The words count only where wasmd's wrap writes them, as a whole segment.
@@ -41,6 +47,46 @@ func TestCosmWasmQueryFailure(t *testing.T) {
 		"store: wasmvm errors: none",
 	} {
 		require.False(t, CosmWasmQueryFailure(text), "%q", text)
+	}
+}
+
+// A VM error about the VM's own storage (its cache, or the integrity of the code it stores) is the
+// node's, in both forms an ErrVMError takes. It is read only at the start of the VM's text: the
+// same words anywhere a contract's text sits stay the contract's.
+func TestCosmWasmQueryFailure_TheVMsOwnStorageErrorsAreTheNodes(t *testing.T) {
+	for _, vmError := range []string{
+		"Cache error: Error opening Wasm file for reading",
+		"Cache error: Error reading Wasm file",
+		"Cache error: Wasm file does not exist",
+		"Cache error: Error opening module file: No such file or directory (os error 2)",
+		"Hash doesn't match stored data",
+	} {
+		for _, text := range []string{
+			"Error calling the VM: " + vmError + ": wasmvm error",
+			"codespace wasm code 29: wasmvm error: Error calling the VM: " + vmError,
+			"rpc error: code = Unknown desc = Error calling the VM: " + vmError + ": wasmvm error",
+		} {
+			require.False(t, CosmWasmQueryFailure(text), "%q", text)
+		}
+	}
+	for _, text := range []string{
+		// The words inside a contract's panic, which the VM reports as a runtime error.
+		"Error calling the VM: Error executing Wasm: Wasmer runtime error: RuntimeError: Aborted: panicked at 'Cache error: Error opening Wasm file for reading': wasmvm error",
+		"codespace wasm code 29: wasmvm error: Error calling the VM: Error executing Wasm: Aborted: Cache error: Error opening Wasm file for reading",
+		// The words as a contract's own error, which ErrQueryFailed wraps, in both forms.
+		"Error calling the VM: Cache error: Error opening Wasm file for reading: query wasm contract failed",
+		"codespace wasm code 9: query wasm contract failed: Error calling the VM: Cache error: Error opening Wasm file for reading",
+		// A contract's own error written as an ErrVMError's status, which ErrQueryFailed still wraps.
+		"codespace wasm code 29: wasmvm error: Error calling the VM: Cache error: Error opening Wasm file for reading: query wasm contract failed",
+		"codespace wasm code 29: wasmvm error: Error calling the VM: Cache error: Error opening Wasm file for reading: query wasm contract failed: unknown request",
+		// The storage words without libwasmvm's lead, which every error libwasmvm returns from a call
+		// into the VM opens with: no report of the VM's own.
+		"Cache error: Error opening Wasm file for reading: wasmvm error",
+		"codespace wasm code 29: wasmvm error: Hash doesn't match stored data",
+		// A contract's own error that ends in an ErrVMError's description, which ErrQueryFailed wraps.
+		"codespace wasm code 9: query wasm contract failed: Error calling the VM: Cache error: Error opening Wasm file for reading: wasmvm error",
+	} {
+		require.True(t, CosmWasmQueryFailure(text), "%q", text)
 	}
 }
 

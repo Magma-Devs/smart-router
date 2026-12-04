@@ -351,10 +351,10 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 		// we may choose to wait until there will be a response or timeout happens
 		// if we decide to wait and timeout happens we will take the majority of response messages
 		//
-		// A CheckResponseError implementation may report hasError WITHOUT a message:
-		// GrpcMessage decides purely from the status code and returns "" but for a failed contract
-		// query, whose message is the contract's text. Classifying on
-		// the empty string reduces the transport's registry to its code matchers and leaves every
+		// A CheckResponseError implementation may report hasError WITHOUT a message.
+		// GrpcMessage decides from the status code alone and returns no message, except for a
+		// failed CosmWasm smart query, whose message is the contract's text. Classifying on the
+		// empty string reduces the transport's registry to its code matchers and leaves every
 		// message-based row unreachable — a RESOURCE_EXHAUSTED whose body says "rate limit" would
 		// be scored as an availability failure instead of exempted as healthy-but-busy — and it
 		// also logs the node error below with an empty error string. Fall back to the node's own

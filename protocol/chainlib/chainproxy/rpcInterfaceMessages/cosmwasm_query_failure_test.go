@@ -14,6 +14,7 @@ import (
 
 const (
 	contractFailureText = "Generic error: the query is not supported: query wasm contract failed"
+	vmStorageErrorText  = "Error calling the VM: Cache error: Error opening Wasm file for reading: wasmvm error"
 	smartQueryAddress   = "cosmos14hj2tavq8fpesdwxxcu44rty3hh90vhujrvcmstl4zr3txmfvw9s4hmalr"
 )
 
@@ -52,6 +53,7 @@ func TestRestMessage_CheckResponseError_CosmWasmSmartQueryFailureIsReadOnItsShap
 		{"another code", RestMessage{SpecPath: cosmWasmSmartQueryPath}, http.StatusInternalServerError, gatewayErrorBody(codes.Internal, contractFailureText), contractFailureText},
 		{"no code", RestMessage{SpecPath: cosmWasmSmartQueryPath}, http.StatusInternalServerError, []byte(fmt.Sprintf(`{"message":%q}`, contractFailureText)), contractFailureText},
 		{"the node's own error", RestMessage{SpecPath: cosmWasmSmartQueryPath}, http.StatusInternalServerError, gatewayErrorBody(codes.Unknown, "the node failed to read its store"), "the node failed to read its store"},
+		{"the VM's own storage error", RestMessage{SpecPath: cosmWasmSmartQueryPath}, http.StatusInternalServerError, gatewayErrorBody(codes.Unknown, vmStorageErrorText), vmStorageErrorText},
 		{"a proxy's page", RestMessage{SpecPath: cosmWasmSmartQueryPath}, http.StatusInternalServerError, []byte(`<html>500</html>`), `<html>500</html>`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -79,6 +81,9 @@ func TestGrpcMessage_CheckResponseError_CosmWasmSmartQueryFailure(t *testing.T) 
 		require.True(t, hasError)
 		require.Equal(t, common.ContractQueryFailureMessage(contractFailureText), text, path)
 	}
+	const noContract = "codespace wasm code 22: no such contract: address " + smartQueryAddress
+	_, text := GrpcMessage{Path: cosmWasmSmartQueryMethod}.CheckResponseError(grpcErrorRendering(t, codes.Unknown, noContract), int(codes.Unknown))
+	require.Equal(t, common.ContractQueryFailureMessage(noContract), text, "an address that holds no contract")
 	for _, tc := range []struct {
 		name    string
 		path    string
@@ -88,6 +93,7 @@ func TestGrpcMessage_CheckResponseError_CosmWasmSmartQueryFailure(t *testing.T) 
 		{"another method", "cosmos.bank.v1beta1.Query/Balance", codes.Unknown, contractFailureText},
 		{"another status", cosmWasmSmartQueryMethod, codes.Unavailable, contractFailureText},
 		{"the node's own error", cosmWasmSmartQueryMethod, codes.Unknown, "the node failed to read its store"},
+		{"the VM's own storage error", cosmWasmSmartQueryMethod, codes.Unknown, vmStorageErrorText},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			hasError, text := GrpcMessage{Path: tc.path}.CheckResponseError(grpcErrorRendering(t, tc.code, tc.message), int(tc.code))

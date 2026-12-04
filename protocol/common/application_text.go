@@ -3,6 +3,7 @@ package common
 import (
 	"regexp"
 	"strconv"
+	"strings"
 )
 
 // abciQueryFailurePrefix starts every message ABCIQueryFailureMessage writes.
@@ -33,27 +34,91 @@ const contractQueryFailurePrefix = "contract query failed: "
 //
 //	contract query failed: Generic error: unknown request: query wasm contract failed
 //
-// That text is the contract's own error, or the contract virtual machine's (CosmWasmQueryFailure),
-// not the node's, as a failed abci_query's log is the application's: ClassifyError never lets it
-// take a verdict about the node (applicationText). The gRPC and REST readers write it, each on
+// That text is wasmd's error for the query's run (CosmWasmQueryFailure): the contract's own error,
+// the contract virtual machine's, no contract at the address, or the query's gas used up. It is not
+// the node's, as a failed abci_query's log is the application's: ClassifyError never lets it take a
+// verdict about the node (applicationText). The gRPC and REST readers write it, each on
 // wasmd's smart query alone.
 func ContractQueryFailureMessage(nodeText string) string {
 	return contractQueryFailurePrefix + nodeText
 }
 
-// cosmWasmQueryFailureText finds wasmd's error for a smart query whose contract run failed, as
-// x/wasm's keeper wraps it (QuerySmart): ErrQueryFailed, "query wasm contract failed", around the
-// contract's own error, and ErrVMError, "wasmvm error", around the contract virtual machine's. The
-// wrap writes its description after the text it wraps ("<text>: query wasm contract failed", the
+// cosmWasmQueryFailureText finds wasmd's error for a smart query whose run failed, as x/wasm wraps
+// it, by the description of the error it wraps:
+//   - ErrQueryFailed, "query wasm contract failed", around the contract's own error (QuerySmart);
+//   - ErrVMError, "wasmvm error", around the contract virtual machine's (QuerySmart);
+//   - ErrNoSuchContractFn, "no such contract", for an address that holds no contract;
+//   - Cosmos SDK's ErrOutOfGas, "out of gas", for a query that used up its gas (SmartContractState
+//     recovers the gas meter's panic as that error).
+//
+// The wrap writes its description after the text it wraps ("<text>: query wasm contract failed", the
 // error's own string, which the ABCI log and a gRPC status built through errors.As carry), or, in a
-// gRPC status the error builds itself, after "codespace wasm code <code>: " and before that text.
-var cosmWasmQueryFailureText = regexp.MustCompile(`(?:^|: )(?:query wasm contract failed|wasmvm error)(?:: |$)`)
+// gRPC status the error builds itself, after "codespace <codespace> code <code>: " and before that
+// text. None of the four registers a gRPC code, so each arrives as UNKNOWN.
+var cosmWasmQueryFailureText = regexp.MustCompile(`(?:^|: )(?:query wasm contract failed|wasmvm error|no such contract|out of gas)(?:: |$)`)
+
+// grpcStatusTextLead is grpc-go's rendering of a status ahead of its message, which a gateway that
+// renders the status a gRPC client got writes.
+var grpcStatusTextLead = regexp.MustCompile(`^rpc error: code = \w+ desc = `)
+
+// wasmVMErrorStatusLead opens the status an ErrVMError builds itself.
+var wasmVMErrorStatusLead = regexp.MustCompile(`^codespace wasm code \d+: wasmvm error: `)
+
+// queryFailedWrapEnd ends ErrQueryFailed's own string, with Cosmos SDK v0.45's query router's
+// rewrap after it.
+var queryFailedWrapEnd = regexp.MustCompile(`: query wasm contract failed(?:: unknown request)?$`)
+
+const (
+	// wasmVMErrorWrapEnd ends ErrVMError's own string.
+	wasmVMErrorWrapEnd = ": wasmvm error"
+	// vmCallLead opens every error libwasmvm returns from a call into the VM (RustError::VmErr).
+	vmCallLead = "Error calling the VM: "
+)
+
+// vmStorageErrorLeads open cosmwasm-vm's errors about the VM's own storage, read after vmCallLead:
+// its cache (VmError::CacheErr, such as "Error opening Wasm file for reading", "Error reading Wasm
+// file" or "Wasm file does not exist") and the integrity of the code it stores (VmError::IntegrityErr).
+var vmStorageErrorLeads = []string{"Cache error: ", "Hash doesn't match stored data"}
+
+// cosmWasmVMStorageError reports whether nodeText is an ErrVMError whose VM error is about the VM's
+// own storage (vmStorageErrorLeads) rather than the contract's run. It is read only where a
+// contract's text cannot reach: at the start of the VM's text, which opens the node's text in the
+// error's own string ("Error calling the VM: Cache error: …: wasmvm error") and follows
+// wasmVMErrorStatusLead in the status the error builds. A contract's own error is wrapped in
+// ErrQueryFailed, whose description ends the error's own string, so a contract's text that starts
+// with these words is never read as one. A contract's panic reaches ErrVMError as a runtime error,
+// whose words come after the VM's own.
+func cosmWasmVMStorageError(nodeText string) bool {
+	text := grpcStatusTextLead.ReplaceAllString(nodeText, "")
+	var vmText string
+	if lead := wasmVMErrorStatusLead.FindString(text); lead != "" {
+		if queryFailedWrapEnd.MatchString(text) {
+			return false
+		}
+		vmText = text[len(lead):]
+	} else if body, isVMError := strings.CutSuffix(text, wasmVMErrorWrapEnd); isVMError {
+		vmText = body
+	} else {
+		return false
+	}
+	vmError, isVMCall := strings.CutPrefix(vmText, vmCallLead)
+	if !isVMCall {
+		return false
+	}
+	for _, lead := range vmStorageErrorLeads {
+		if strings.HasPrefix(vmError, lead) {
+			return true
+		}
+	}
+	return false
+}
 
 // CosmWasmQueryFailure reports whether nodeText, a node's error for a CosmWasm smart query, is
-// wasmd's error for a contract run that failed (cosmWasmQueryFailureText), rather than an error of
-// the node's own. The readers ask it of a smart query's error only.
+// wasmd's error for a run that failed (cosmWasmQueryFailureText), rather than an error of the node's
+// own. A VM error about the VM's own storage is the node's (cosmWasmVMStorageError). The readers ask
+// it of a smart query's error only.
 func CosmWasmQueryFailure(nodeText string) bool {
-	return cosmWasmQueryFailureText.MatchString(nodeText)
+	return cosmWasmQueryFailureText.MatchString(nodeText) && !cosmWasmVMStorageError(nodeText)
 }
 
 // applicationTextInMessage finds a message ABCIQueryFailureMessage or ContractQueryFailureMessage
