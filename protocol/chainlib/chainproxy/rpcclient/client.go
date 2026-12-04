@@ -125,6 +125,10 @@ type Client struct {
 	reqSent     chan error               // signals write completion, releases write lock
 	reqTimeout  chan *requestOp          // removes response IDs when call timeout expires
 	subDone     chan *ClientSubscription // drops a subscription's dispatch entry after Unsubscribe
+
+	// nodeUnsubs counts the unsubscribes for subscriptions nobody holds that are still waiting
+	// on the node (startNodeUnsubscribe).
+	nodeUnsubs atomic.Int32
 }
 
 type reconnectFunc func(ctx context.Context) (ServerCodec, error)
@@ -141,7 +145,7 @@ func (c *Client) newClientConn(conn ServerCodec) *clientConn {
 	ctx = context.WithValue(ctx, clientContextKey{}, c)
 	ctx = context.WithValue(ctx, peerInfoContextKey{}, conn.peerInfo())
 	handler := newHandler(ctx, conn, c.idgen, c.services)
-	handler.endOnNode = func(method string, params interface{}) { go c.unsubscribeOnNode(method, params) }
+	handler.endOnNode = c.startNodeUnsubscribe
 	return &clientConn{conn, handler}
 }
 
@@ -209,16 +213,20 @@ func (op *requestOp) endUnclaimedSubscription(c *Client) {
 		if ok && msg != nil && op.err == nil {
 			op.sub.Unsubscribe()
 			if params, known := op.nodeUnsub.params(msg); known {
-				go c.unsubscribeOnNode(op.nodeUnsub.method, params)
+				c.startNodeUnsubscribe(op.nodeUnsub.method, params)
 			}
 		}
 	default:
 	}
 }
 
-// nodeUnsubscribeTimeout bounds the unsubscribe a client sends for a subscription whose caller
-// gave up (unsubscribeOnNode).
-const nodeUnsubscribeTimeout = 5 * time.Second
+const (
+	// nodeUnsubscribeTimeout bounds the unsubscribe a client sends for a subscription nobody
+	// holds (unsubscribeOnNode).
+	nodeUnsubscribeTimeout = 5 * time.Second
+	// nodeUnsubscribeLimit bounds those unsubscribes in flight on one client.
+	nodeUnsubscribeLimit = 64
+)
 
 // nodeUnsubscribe is how the node is told to end one subscription: method, sent with the
 // Tendermint query the subscription was opened with, or else with the subscription id the
@@ -227,6 +235,10 @@ const nodeUnsubscribeTimeout = 5 * time.Second
 type nodeUnsubscribe struct {
 	method string
 	query  string
+	// subscribeMethod is the method the subscription was opened with, and named reports that
+	// its caller named method (SubscribeWithUnsubscribe) rather than leaving it derived.
+	subscribeMethod string
+	named           bool
 }
 
 // newNodeUnsubscribe returns how the node is told to end a subscription opened with
@@ -244,9 +256,9 @@ type nodeUnsubscribe struct {
 // Any other subscribe gets no method.
 func newNodeUnsubscribe(subscribeMethod, query string, named bool, unsubscribeMethod string) nodeUnsubscribe {
 	if named {
-		return nodeUnsubscribe{method: unsubscribeMethod, query: query}
+		return nodeUnsubscribe{method: unsubscribeMethod, query: query, subscribeMethod: subscribeMethod, named: true}
 	}
-	return nodeUnsubscribe{method: derivedNodeUnsubscribeMethod(subscribeMethod, query != ""), query: query}
+	return nodeUnsubscribe{method: derivedNodeUnsubscribeMethod(subscribeMethod, query != ""), query: query, subscribeMethod: subscribeMethod}
 }
 
 // substrateExtrinsicWatch is the one Substrate subscribe whose unsubscribe no token
@@ -318,6 +330,21 @@ func isScalarID(raw json.RawMessage) bool {
 		return json.Valid(raw)
 	}
 	return false
+}
+
+// startNodeUnsubscribe sends the node method with params on a goroutine of its own
+// (unsubscribeOnNode) and reports whether it did: with nodeUnsubscribeLimit already in flight,
+// it sends nothing.
+func (c *Client) startNodeUnsubscribe(method string, params interface{}) bool {
+	if c.nodeUnsubs.Add(1) > nodeUnsubscribeLimit {
+		c.nodeUnsubs.Add(-1)
+		return false
+	}
+	go func() {
+		defer c.nodeUnsubs.Add(-1)
+		c.unsubscribeOnNode(method, params)
+	}()
+	return true
 }
 
 // unsubscribeOnNode sends the node method with params and waits up to nodeUnsubscribeTimeout

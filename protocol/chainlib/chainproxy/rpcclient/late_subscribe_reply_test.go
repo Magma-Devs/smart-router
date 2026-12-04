@@ -204,10 +204,11 @@ func testHandler(t *testing.T) (h *handler, now *time.Time, ended *[]string) {
 	clock := time.Unix(1_700_000_000, 0)
 	h.now = func() time.Time { return clock }
 	var sent []string
-	h.endOnNode = func(method string, params interface{}) {
+	h.endOnNode = func(method string, params interface{}) bool {
 		raw, err := json.Marshal(params)
 		require.NoError(t, err)
 		sent = append(sent, method+" "+string(raw))
+		return true
 	}
 	return h, &clock, &sent
 }
