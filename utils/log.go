@@ -334,6 +334,12 @@ func IsDebugEnabled() bool {
 	return currentLogLevel() <= zerolog.DebugLevel
 }
 
+// IsInfoEnabled reports whether info-level logging is currently active: the same test FormatInfo
+// makes before it writes. Use it as IsDebugEnabled, for the arguments of an info line.
+func IsInfoEnabled() bool {
+	return currentLogLevel() <= zerolog.InfoLevel
+}
+
 func RollingLoggerSetup(rollingLogLevel string, filePath string, maxSize string, maxBackups string, maxAge string, stdFormat string) func() {
 	maxSizeNumber, err := strconv.Atoi(maxSize)
 	if err != nil {

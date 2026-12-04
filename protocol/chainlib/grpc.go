@@ -442,14 +442,17 @@ func (apil *GrpcChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 		dappID := extractDappIDFromGrpcHeader(metadataValues)
 
 		grpcHeaders := convertToMetadataMapOfSlices(metadataValues)
-		utils.FormatInfo("in <<< GRPC Relay ",
-			utils.LogAttr("GUID", ctx),
-			utils.LogAttr(utils.KEY_REQUEST_ID, ctx),
-			utils.LogAttr(utils.KEY_TASK_ID, ctx),
-			utils.LogAttr(utils.KEY_TRANSACTION_ID, ctx),
-			utils.LogAttr("_method", method),
-			utils.LogAttr("headers", common.RedactMetadata(grpcHeaders)),
-		)
+		// The headers are redacted only for a line that is written.
+		if utils.IsInfoEnabled() {
+			utils.FormatInfo("in <<< GRPC Relay ",
+				utils.LogAttr("GUID", ctx),
+				utils.LogAttr(utils.KEY_REQUEST_ID, ctx),
+				utils.LogAttr(utils.KEY_TASK_ID, ctx),
+				utils.LogAttr(utils.KEY_TRANSACTION_ID, ctx),
+				utils.LogAttr("_method", method),
+				utils.LogAttr("headers", common.RedactMetadata(grpcHeaders)),
+			)
+		}
 		metricsData := metrics.NewRelayAnalytics(dappID, apil.endpoint.ChainID, apiInterface)
 		metricsData.SetProcessingTimestampBeforeRelay(startTime)
 		consumerIp := common.GetIpFromGrpcContext(ctx)
