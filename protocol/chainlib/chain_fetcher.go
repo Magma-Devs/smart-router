@@ -1618,7 +1618,7 @@ func (g *connectionGroup) verify(ctx context.Context, url common.NodeUrl, opts v
 	if socket {
 		verifications = socketVerifications(g.parser, verifications)
 	} else if len(verifications) == 0 {
-		utils.FormatWarning("no verifications for url", nil, utils.LogAttr("url", url.String()))
+		utils.FormatDebug("no verifications for url", utils.LogAttr("url", url.String()))
 	}
 
 	// The checks this pass runs, and the verdicts it keeps for the others. A due check
@@ -1686,7 +1686,7 @@ func (g *connectionGroup) verify(ctx context.Context, url common.NodeUrl, opts v
 
 	for _, verification := range verifications {
 		if skipVerification(url, verification.Name) {
-			utils.FormatInfo("Skipping Verification due to provider configuration (skip-verifications setting)", utils.LogAttr("verification", verification.Name))
+			utils.FormatDebug("Skipping Verification due to provider configuration (skip-verifications setting)", utils.LogAttr("verification", verification.Name))
 			continue
 		}
 		if _, runs := rerun[verdictKey(verification)]; !runs {
