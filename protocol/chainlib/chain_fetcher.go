@@ -2034,7 +2034,7 @@ func (cf *ChainFetcher) verifyVia(ctx context.Context, router ChainRouter, chain
 
 	reply, proxyUrl, chainId, err := router.SendNodeMsg(ctx, chainMessage, extensions)
 	if err != nil {
-		return failedFor(ReasonRequestFailed, utils.FormatWarning("[-] verify failed sending chainMessage", err,
+		return failedFor(requestFailure(err), utils.FormatWarning("[-] verify failed sending chainMessage", err,
 			utils.LogAttr("chainID", cf.endpoint.ChainID),
 			utils.LogAttr("APIInterface", cf.endpoint.ApiInterface),
 			utils.LogAttr("extensions", extensions),

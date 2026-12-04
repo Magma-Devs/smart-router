@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcclient"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	"github.com/stretchr/testify/require"
@@ -46,6 +47,29 @@ func TestFailureReason(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.want, FailureReason(tc.err))
+		})
+	}
+}
+
+// A check's request that the node refused with HTTP 401 or 403 is unauthorized, read from the
+// error's type wherever the transport put the status; any other failed request is request_failed.
+func TestRequestFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"a JSON-RPC 401, classed by the router", fmt.Errorf("send: %w", common.NewRouterError(common.RouterErrorNodeUnauthorized, "401 Unauthorized")), ReasonUnauthorized},
+		{"a JSON-RPC 403, as the client's error", fmt.Errorf("send: %w", rpcclient.HTTPError{StatusCode: 403, Status: "403 Forbidden"}), ReasonUnauthorized},
+		{"a 401 from a direct sender", fmt.Errorf("send: %w", routersession.NewHTTPStatusError(401, "401 Unauthorized", nil, nil)), ReasonUnauthorized},
+		{"a 403 from a direct sender", fmt.Errorf("send: %w", routersession.NewHTTPStatusError(403, "403 Forbidden", nil, nil)), ReasonUnauthorized},
+		{"a 402, as the client's error", rpcclient.HTTPError{StatusCode: 402, Status: "402 Payment Required"}, ReasonRequestFailed},
+		{"a 500 from a direct sender", routersession.NewHTTPStatusError(500, "500 Internal Server Error", nil, nil), ReasonRequestFailed},
+		{"a transport error", errors.New("connection reset by peer"), ReasonRequestFailed},
+		{"a text that names a 401", errors.New("401 Unauthorized"), ReasonRequestFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, requestFailure(tc.err))
 		})
 	}
 }
