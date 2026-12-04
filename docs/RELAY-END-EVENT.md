@@ -222,7 +222,8 @@ or a binary body the method's input message does not read, or a method that is n
 server-streaming).
 
 The upstream is named by provider, as on every relay; the manager picks it by node URL, which may
-carry a credential. The messages a subscription pushes afterwards, and a subscription restored after
+carry a credential. A node URL the manager holds no provider name for is named by its fingerprint,
+the `url` label of its per-url metrics (the first 8 hex digits of the URL's sha256). The messages a subscription pushes afterwards, and a subscription restored after
 its upstream connection drops, write no event.
 
 ## Reading one request's event

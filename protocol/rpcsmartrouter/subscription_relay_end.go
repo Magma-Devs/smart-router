@@ -9,6 +9,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcclient"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 )
@@ -136,14 +137,17 @@ func (n *subscriptionEndpointNames) set(names map[string]string) {
 	n.names.Store(&names)
 }
 
-// name is url's provider name, or the URL's host when the manager was given no names.
+// name is url's provider name. The router gives every manager the names of every url it hands it
+// (providerNamesByURL), so a url without one is a manager built without them: it is named by its
+// fingerprint, the url label of its per-url series (metrics.URLFingerprint), which holds nothing of
+// the url itself.
 func (n *subscriptionEndpointNames) name(url string) string {
 	if names := n.names.Load(); names != nil {
 		if name, found := (*names)[url]; found {
 			return name
 		}
 	}
-	return sanitizeEndpointURL(url)
+	return metrics.URLFingerprint(url)
 }
 
 // providerNamesByURL maps every node URL of the providers to its provider's name.
