@@ -598,7 +598,6 @@ WRN cache service connection error detected, triggering reconnection  address=12
 INF cache service reconnection loop started                           address=127.0.0.1:20101
 DBG cache service connection attempt failed  error="context deadline exceeded"
 DBG cache service connection attempt failed  error="context deadline exceeded"
-INF cache service connected successfully                              address=127.0.0.1:20101
 INF cache service reconnection succeeded, exiting reconnect loop      address=127.0.0.1:20101
 ```
 

@@ -1,0 +1,85 @@
+package rpcsmartrouter
+
+import (
+	"encoding/json"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
+	"github.com/magma-Devs/smart-router/utils"
+	"github.com/magma-Devs/smart-router/utils/rand"
+	"github.com/stretchr/testify/require"
+)
+
+// movedByOpenPRs are lines a missing-addon request still writes at info that other open pull
+// requests move off it. The test leaves them out, so it passes before and after those merge.
+var movedByOpenPRs = map[string]string{
+	"🔎 CALCULATING VALID ADDRESSES": "#888",
+	"CALCULATION RESULT":            "#888",
+	"Circuit breaker: all providers exhausted, stopping new attempts — relays already in flight may still answer": "N3, after the dashboard stops reading it",
+}
+
+// A request that needs an add-on no provider serves is in production the busiest failure there
+// is. At --log-level info it writes `No Providers For Addon` (an alert reads it), once per
+// selection attempt, and its relay_end, and nothing of the backup tier it went through on the way.
+// The client's error is unchanged.
+func TestMissingAddon_WritesNoProvidersForAddonBesideRelayEnd(t *testing.T) {
+	rand.InitRandomSeed()
+	eth := ethJsonRPCParser(t)
+	const body = `{"jsonrpc":"2.0","method":"debug_traceTransaction","params":["0x5c504ed432cb51138bcf09aa5e8a410dd4a1e204ef84bfed1be16dfba1b22060"],"id":1}`
+	node := func(name string) relayEndNode { return relayEndNode{name, relayEndReply(200, relayEndBalance, 0)} }
+	cases := []struct {
+		name    string
+		backups []relayEndNode
+	}{
+		{name: "a backup tier that lacks the addon", backups: []relayEndNode{node("node-b")}},
+		{name: "no backup tier"},
+	}
+	for index, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			utils.SetGlobalLoggingLevel("info")
+			t.Cleanup(func() { utils.SetGlobalLoggingLevel("debug") }) // utils' package default
+			utils.EnableDebugLogBuffer(200000)
+			t.Cleanup(utils.DisableDebugLogBuffer)
+			server, _ := newRelayEndServerWithBackups(t, "ETH1", spectypes.APIInterfaceJsonRPC, eth, []relayEndNode{node("node-a")}, tc.backups)
+
+			// The first request of a pairing generation also writes `provider pool empty`, once;
+			// the request measured is the steady state, which is every one after it.
+			_, err := sendRelayEnd(t, server, uint64(6046_100+index), relayEndShortWait, "", body)
+			require.Error(t, err)
+			utils.ClearDebugLogBuffer()
+
+			guid := uint64(6046_200 + index)
+			_, err = sendRelayEnd(t, server, guid, relayEndShortWait, "", body)
+			require.Error(t, err)
+			require.Equal(t, "No Providers For Addon ErrMsg: No pairings available. {addon:debug,extensions:[],userIp:,GUID:"+strconv.FormatUint(guid, 10)+"}", err.Error(),
+				"the client's error keeps its text")
+
+			mine := `"GUID":"` + strconv.FormatUint(guid, 10) + `"`
+			relayEnds := 0
+			written := map[string]int{}
+			for _, raw := range utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 200000) {
+				if !strings.Contains(string(raw), mine) {
+					continue
+				}
+				var record struct{ Level, Event, Message string }
+				require.NoError(t, json.Unmarshal(raw, &record), "%s", raw)
+				require.NotContains(t, []string{"debug", "trace"}, record.Level, "the ring holds only lines at the router's level")
+				if record.Event == "relay_end" {
+					relayEnds++
+					continue
+				}
+				if _, elsewhere := movedByOpenPRs[record.Message]; !elsewhere {
+					written[record.Message]++
+				}
+			}
+			require.Equal(t, 1, relayEnds, "one relay_end")
+			// Two selection attempts run before the circuit breaker stops the request, and each
+			// writes the alert's line: the alert counts it as it always has.
+			require.Equal(t, map[string]int{"No Providers For Addon": 2}, written,
+				"beside relay_end, the request writes only `No Providers For Addon` at info")
+		})
+	}
+}
