@@ -415,11 +415,11 @@ var multiversXRESTRows = []errorMapping{
 // cosmosGatewayRESTRows is what the Cosmos SDK's gRPC-gateway, a Cosmos chain's REST interface,
 // writes in its error body. Its beyond-head sentence is read at the start of the message, where the
 // gateway writes it (restNodeSentence).
-var cosmosGatewayRESTRows = []errorMapping{
+var cosmosGatewayRESTRows = slices.Concat([]errorMapping{
 	{restNodeSentence("requested block height is bigger then the chain length"), RouterErrorChainBlockNotFound}, // 400
 	{CodeAndMessage(500, "is not available, lowest height"), RouterErrorChainStatePruned},                       // pruned height
 	{CodeAndMessage(500, "decoding bech32 failed"), RouterErrorUserInvalidParams},                               // malformed address
-}
+}, cometBFTRelayedRESTRows) // CometBFT's answers about the node's own configuration, under the gateway's 500
 
 // restRefusalRows are the broadcast-refusal rows the REST reader's messages can carry, Cosmos's and
 // Tron's. They open the generic REST table (init), and chainInterfaceVerdict runs them ahead of a
@@ -661,7 +661,9 @@ var genericErrorMappings = map[TransportType][]errorMapping{
 		// router puts many clients' subscriptions on one upstream connection and CometBFT allows a
 		// client 5 by default, so the first is routine. None is the endpoint failing: the first two
 		// are neither scored nor held off, and the last holds the url off for subscriptions.
-		// Each is read as a whole reply (cometBFTSubscribeRefusal).
+		// Each is read as a whole reply (cometBFTSubscribeRefusal). broadcast_tx_commit checks the two
+		// limits before it sends the transaction, and refuses in the same words: a relay refused so is
+		// neither scored nor held off, since only the WebSocket manager acts on the last.
 		{cometBFTSubscribeRefusal(`max_subscriptions_per_client \d+ reached`), RouterErrorNodeSubscriptionLimit},
 		{cometBFTSubscribeRefusal(`already subscribed`), RouterErrorNodeSubscriptionLimit},
 		{cometBFTSubscribeRefusal(`max_subscription_clients \d+ reached`), RouterErrorNodeSubscriptionCapacity},
@@ -691,6 +693,17 @@ var genericErrorMappings = map[TransportType][]errorMapping{
 		{cometBFTInternalError(`there are \d+ chunks, -?\d+ is invalid`), RouterErrorUserInvalidParams},
 		{cometBFTInternalError(`min height \d+ can't be greater than max height \d+`), RouterErrorChainDataNotAvailable},
 		{cometBFTInternalError(`page should be within \[1, \d+\] range, given \d+`), RouterErrorChainDataNotAvailable},
+		// A node's answer about its own configuration or what it keeps (rpc/core and state, the same
+		// sentences in v0.34, v0.37, v0.38 and v1.0); none is the node failing. Indexing switched
+		// off in its config (tx_index.indexer = "null") is a capability another node may have: asked
+		// elsewhere, blamed on none. ABCI results, a validator set or consensus params it does not
+		// hold for a height inside its block range (results it was configured to discard, state it
+		// pruned or never had after a state sync) are data scope, as a pruned height is. A genesis
+		// CometBFT keeps in chunks is refused alike by every node of the chain, since the chunk size is
+		// fixed (16 MiB), so the first node's answer goes back and none is blamed.
+		{cometBFTInternalError(`(?:transaction|block) indexing is disabled`), RouterErrorNodeMethodNotSupported},
+		{cometBFTInternalError(`could not find (?:results|validator set|consensus params) for height #\d+`), RouterErrorChainDataNotAvailable},
+		{cometBFTInternalError(`genesis response is large, please use the genesis_chunked API instead`), RouterErrorUserInvalidRequest},
 		// A batch is classified with its HTTP status for a code, so the -32603 row below never
 		// reaches an element, and on main a batch's internal error was UNKNOWN_ERROR: retried, and
 		// not the endpoint's fault. An element's internal error whose data no row above reads keeps
@@ -1019,7 +1032,7 @@ func grpcErrorMappings() []errorMapping {
 		mappings = append(mappings, errorMapping{MessageContains(text), RouterErrorNodeRateLimited})
 	}
 
-	return append(mappings, []errorMapping{
+	mappings = append(mappings, []errorMapping{
 		{GRPCCodeEquals(14), RouterErrorNodeServiceUnavailable}, // codes.Unavailable
 		// 1, 4, 13 and 15 are provider faults too; their rows are grpcProviderFaultMappings,
 		// which init appends after every text row. Deliberately NOT registered, each for its
@@ -1036,6 +1049,7 @@ func grpcErrorMappings() []errorMapping {
 		{MessageContains("not implemented"), RouterErrorNodeUnimplemented},
 		{MessageContains("service not found"), RouterErrorNodeUnimplemented},
 	}...)
+	return append(mappings, cometBFTRelayedGRPCRows...)
 }
 
 // grpcProviderFaultMappings are the statuses the rulebook's gRPC status table calls a provider
