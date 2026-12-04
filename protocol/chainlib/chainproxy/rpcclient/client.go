@@ -145,7 +145,9 @@ func (c *Client) newClientConn(conn ServerCodec) *clientConn {
 	ctx = context.WithValue(ctx, clientContextKey{}, c)
 	ctx = context.WithValue(ctx, peerInfoContextKey{}, conn.peerInfo())
 	handler := newHandler(ctx, conn, c.idgen, c.services)
-	handler.endOnNode = c.startNodeUnsubscribe
+	handler.endOnNode = func(method string, params interface{}) bool {
+		return c.startNodeUnsubscribe(conn, method, params)
+	}
 	return &clientConn{conn, handler}
 }
 
@@ -171,6 +173,9 @@ type requestOp struct {
 	// nodeUnsub is how the node is told to end the subscription this op opens, for when its
 	// caller gives up (Subscribe sets it; see nodeUnsubscribe).
 	nodeUnsub nodeUnsubscribe
+	// conn is the connection the op was last registered on (addRequestOp), the one a
+	// subscription it opened lives on.
+	conn jsonWriter
 }
 
 // newRequestOp returns the op for a request whose replies carry ids. Its resp holds one reply
@@ -213,7 +218,7 @@ func (op *requestOp) endUnclaimedSubscription(c *Client) {
 		if ok && msg != nil && op.err == nil {
 			op.sub.Unsubscribe()
 			if params, known := op.nodeUnsub.params(msg); known {
-				c.startNodeUnsubscribe(op.nodeUnsub.method, params)
+				c.startNodeUnsubscribe(op.conn, op.nodeUnsub.method, params)
 			}
 		}
 	default:
@@ -332,26 +337,28 @@ func isScalarID(raw json.RawMessage) bool {
 	return false
 }
 
-// startNodeUnsubscribe sends the node method with params on a goroutine of its own
+// startNodeUnsubscribe sends the node method with params over conn on a goroutine of its own
 // (unsubscribeOnNode) and reports whether it did: with nodeUnsubscribeLimit already in flight,
 // it sends nothing.
-func (c *Client) startNodeUnsubscribe(method string, params interface{}) bool {
+func (c *Client) startNodeUnsubscribe(conn jsonWriter, method string, params interface{}) bool {
 	if c.nodeUnsubs.Add(1) > nodeUnsubscribeLimit {
 		c.nodeUnsubs.Add(-1)
 		return false
 	}
 	go func() {
 		defer c.nodeUnsubs.Add(-1)
-		c.unsubscribeOnNode(method, params)
+		c.unsubscribeOnNode(conn, method, params)
 	}()
 	return true
 }
 
-// unsubscribeOnNode sends the node method with params and waits up to nodeUnsubscribeTimeout
-// for its reply, which it drops. It never redials: a connection that is gone took the node's
-// subscription with it. It runs on its own goroutine, so neither dispatch nor the caller that
-// gave up waits on it, and Client.Close ends it.
-func (c *Client) unsubscribeOnNode(method string, params interface{}) {
+// unsubscribeOnNode sends the node method with params over conn and waits up to
+// nodeUnsubscribeTimeout for its reply, which it drops. It writes on no other connection and
+// never redials: a connection that is gone took the node's subscription with it, and the
+// subscription's id can name another one on the connection that replaced it. It runs on its own
+// goroutine, so neither dispatch nor the caller that gave up waits on it, and Client.Close ends
+// it.
+func (c *Client) unsubscribeOnNode(conn jsonWriter, method string, params interface{}) {
 	ctx, cancel := context.WithTimeout(context.Background(), nodeUnsubscribeTimeout)
 	defer cancel()
 	msg, err := c.newMessageArrayWithID(method, nil, params)
@@ -362,7 +369,7 @@ func (c *Client) unsubscribeOnNode(method string, params interface{}) {
 	select {
 	case c.reqInit <- op:
 		err = errDead
-		if c.writeConn != nil {
+		if c.writeConn != nil && conn != nil && jsonWriter(c.writeConn) == conn {
 			if err = c.writeConn.writeJSON(ctx, msg); err != nil {
 				c.writeConn = nil
 			}

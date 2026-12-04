@@ -83,6 +83,10 @@ type handler struct {
 	asked          map[string]struct{}
 	askedOrder     []string
 	unsubscribeFor map[string]string
+	// orphanWindow is when the current second of push unsubscribes began, and orphanSent how
+	// many were sent in it (orphanPushBudget). Only the dispatch goroutine reads or writes them.
+	orphanWindow time.Time
+	orphanSent   int
 	// endOnNode sends the node an unsubscribe off the dispatch goroutine, and reports whether
 	// it did; nil on a server.
 	endOnNode func(method string, params interface{}) bool
@@ -194,6 +198,7 @@ func (h *handler) close(err error, inflightReq *requestOp) {
 // A subscribe whose caller named its unsubscribe method records that method for its subscribe
 // method, for pushes no subscription owns (orphanUnsubscribeMethod).
 func (h *handler) addRequestOp(op *requestOp) {
+	op.conn = h.conn
 	for _, id := range op.ids {
 		h.respWait[string(id)] = op
 		delete(h.gaveUp, string(id))
@@ -297,15 +302,24 @@ const (
 	// unsubscribeForLimit bounds the subscribe methods one connection records an unsubscribe
 	// method for. A method past it falls back to the derived name.
 	unsubscribeForLimit = 64
+	// orphanPushUnsubscribesPerSecond bounds the unsubscribes pushes have one connection send
+	// in a second. A push past it sends and records nothing, so a later push for its id asks
+	// again.
+	orphanPushUnsubscribesPerSecond = 8
+	// orphanIDMaxLen is the longest subscription id a push has the node told to end. A push
+	// naming a longer one sends and records nothing.
+	orphanIDMaxLen = 256
 )
 
 // endOnce tells the node, with method and params, to end the subscription key names, and adds
 // key to asked. It sends nothing when a live subscription on this connection goes by key: that
 // one is not nobody's. For a push (fromPush), it also sends nothing when:
 //   - key is in asked: the node was told already, or the subscription's owner ended it;
+//   - the connection sent orphanPushUnsubscribesPerSecond for pushes in this second;
 //   - a subscribe on this connection still waits for its reply: a node can push on a fresh
-//     subscription before it answers the subscribe, and that reply may name key. Nothing is
-//     recorded, so the next push for key asks again.
+//     subscription before it answers the subscribe, and that reply may name key.
+//
+// The last two record nothing, so the next push for key asks again.
 //
 // A recorded late reply is a subscription just opened, so asked does not stop it: a Tendermint
 // key is the query, which the next subscribe to that query reuses.
@@ -317,18 +331,31 @@ func (h *handler) endOnce(key, method string, params interface{}, fromPush bool)
 		if _, done := h.asked[key]; done {
 			return
 		}
-		if h.subscribeInFlight() {
+		if !h.orphanPushBudget() || h.subscribeInFlight() {
 			return
 		}
 	}
 	if !h.endOnNode(method, params) {
 		return
 	}
+	if fromPush {
+		h.orphanSent++
+	}
 	h.markAsked(key)
 	utils.FormatTrace("rpcclient: the node is told to end a subscription nobody on the connection holds",
 		utils.LogAttr("method", method),
 		utils.LogAttr("subscription", key),
 	)
+}
+
+// orphanPushBudget reports whether a push may have the node told to end a subscription now:
+// fewer than orphanPushUnsubscribesPerSecond were sent for pushes in the current second.
+func (h *handler) orphanPushBudget() bool {
+	now := h.now()
+	if now.Sub(h.orphanWindow) >= time.Second {
+		h.orphanWindow, h.orphanSent = now, 0
+	}
+	return h.orphanSent < orphanPushUnsubscribesPerSecond
 }
 
 // subscribeInFlight reports whether a subscribe on this connection waits for its reply.
@@ -370,7 +397,7 @@ func (h *handler) endOrphanPush(msg *JsonrpcMessage) {
 		return
 	}
 	key, named := CanonicalSubscriptionID(envelope.Subscription)
-	if !named {
+	if !named || len(key) > orphanIDMaxLen {
 		return
 	}
 	h.endOnce(key, method, []interface{}{envelope.Subscription}, true)
