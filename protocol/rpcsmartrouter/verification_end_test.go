@@ -68,22 +68,22 @@ func namedProvider(name string, urls ...commonlib.NodeUrl) *routersession.RPCSta
 // The event as docs/VERIFICATION-END-EVENT.md declares it. decodeVerificationEnd refuses a field
 // outside these.
 type verificationEndLine struct {
-	Level            string                    `json:"level"`
-	Message          string                    `json:"message"`
-	Time             int64                     `json:"time"`
-	Event            string                    `json:"event"`
-	Schema           int                       `json:"schema"`
-	Trigger          string                    `json:"trigger"`
-	Chain            string                    `json:"chain"`
-	APIInterface     string                    `json:"api_interface"`
-	DurationMS       *int64                    `json:"duration_ms"`
-	ServingTier      string                    `json:"serving_tier"`
-	StaticConfigured int                       `json:"static_configured"`
-	StaticAdmitted   int                       `json:"static_admitted"`
-	BackupConfigured int                       `json:"backup_configured"`
-	BackupAdmitted   int                       `json:"backup_admitted"`
-	ChecksFailed     int                       `json:"checks_failed"`
-	Providers        []verificationEndLineProv `json:"providers"`
+	Level             string                    `json:"level"`
+	Message           string                    `json:"message"`
+	Time              int64                     `json:"time"`
+	Event             string                    `json:"event"`
+	Schema            int                       `json:"schema"`
+	Trigger           string                    `json:"trigger"`
+	Chain             string                    `json:"chain"`
+	APIInterface      string                    `json:"api_interface"`
+	DurationMS        *int64                    `json:"duration_ms"`
+	ServingTier       string                    `json:"serving_tier"`
+	PrimaryConfigured int                       `json:"primary_configured"`
+	PrimaryAdmitted   int                       `json:"primary_admitted"`
+	BackupConfigured  int                       `json:"backup_configured"`
+	BackupAdmitted    int                       `json:"backup_admitted"`
+	ChecksFailed      int                       `json:"checks_failed"`
+	Providers         []verificationEndLineProv `json:"providers"`
 }
 
 type verificationEndLineProv struct {
@@ -186,8 +186,8 @@ func TestVerificationEnd_StartupVerdictPerProvider(t *testing.T) {
 	require.Equal(t, "jsonrpc", event.APIInterface)
 	require.NotNil(t, event.DurationMS)
 	require.Equal(t, "primary", event.ServingTier)
-	require.Equal(t, 2, event.StaticConfigured)
-	require.Equal(t, 1, event.StaticAdmitted)
+	require.Equal(t, 2, event.PrimaryConfigured)
+	require.Equal(t, 1, event.PrimaryAdmitted)
 	require.Equal(t, 1, event.BackupConfigured)
 	require.Equal(t, 1, event.BackupAdmitted)
 	require.Len(t, event.Providers, 3)
@@ -255,8 +255,8 @@ func TestVerificationEnd_RefusedBeforeAnyCheck(t *testing.T) {
 	require.Len(t, lines, 1)
 	event := decodeVerificationEnd(t, lines[0])
 	require.Equal(t, "dark", event.ServingTier)
-	require.Equal(t, 1, event.StaticConfigured)
-	require.Equal(t, 0, event.StaticAdmitted)
+	require.Equal(t, 1, event.PrimaryConfigured)
+	require.Equal(t, 0, event.PrimaryAdmitted)
 	require.Equal(t, 0, event.BackupConfigured)
 	provider := event.providerOf(t, "node-socket-only")
 	require.Equal(t, "refused", provider.Verdict)
@@ -341,8 +341,8 @@ func TestVerificationEnd_BootWritesOneEventWhenAProviderTimesOut(t *testing.T) {
 	require.Len(t, lines, 1, "one event for the listener's boot")
 	event := decodeVerificationEnd(t, lines[0])
 	require.Equal(t, "primary", event.ServingTier)
-	require.Equal(t, 2, event.StaticConfigured)
-	require.Equal(t, 1, event.StaticAdmitted)
+	require.Equal(t, 2, event.PrimaryConfigured)
+	require.Equal(t, 1, event.PrimaryAdmitted)
 	require.Equal(t, 1, event.BackupAdmitted)
 	require.Equal(t, "backup", event.providerOf(t, "node-backup").Tier)
 	timedOut := event.providerOf(t, "node-hang")
