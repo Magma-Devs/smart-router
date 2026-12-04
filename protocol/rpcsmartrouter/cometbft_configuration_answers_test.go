@@ -70,19 +70,22 @@ func TestCometBFTConfigurationAnswersAreNotCountedAgainstTheProviders(t *testing
 		consensusAt5   = `{"jsonrpc":"2.0","id":1,"method":"consensus_params","params":{"height":"5"}}`
 		genesisRequest = `{"jsonrpc":"2.0","id":1,"method":"genesis","params":{}}`
 	)
-	for _, tc := range []struct{ name, request, data string }{
-		{"tx, indexing off", txByHash, "transaction indexing is disabled"},
-		{"tx_search, indexing off", txSearch, "transaction indexing is disabled"},
-		{"block_search, indexing off", blockSearch, "block indexing is disabled"},
-		{"tx, psql indexer", txByHash, "the TxIndexer.Get method is not supported"},
-		{"tx_search, psql indexer", txSearch, "the TxIndexer.Search method is not supported"},
-		{"block_search, psql indexer", blockSearch, "the BlockIndexer.Search method is not supported"},
-		{"block_results, responses not kept (v0.34, v0.37)", blockResults, "node is not persisting abci responses"},
-		{"block_results, responses not kept (v0.38, v1.0)", blockResults, "node is not persisting finalize block responses"},
-		{"genesis, kept in chunks", genesisRequest, "genesis response is large, please use the genesis_chunked API instead"},
-		{"block_results, none for the height", blockResults, "could not find results for height #5"},
-		{"validators, no set for the height", validatorsAt5, "could not find validator set for height #5"},
-		{"consensus_params, none for the height", consensusAt5, "could not find consensus params for height #5: value retrieved from db is empty"},
+	for _, tc := range []struct {
+		name, request, data string
+		oneNodeAsked        bool
+	}{
+		{"tx, indexing off", txByHash, "transaction indexing is disabled", false},
+		{"tx_search, indexing off", txSearch, "transaction indexing is disabled", false},
+		{"block_search, indexing off", blockSearch, "block indexing is disabled", false},
+		{"tx, psql indexer", txByHash, "the TxIndexer.Get method is not supported", false},
+		{"tx_search, psql indexer", txSearch, "the TxIndexer.Search method is not supported", false},
+		{"block_search, psql indexer", blockSearch, "the BlockIndexer.Search method is not supported", false},
+		{"block_results, responses not kept (v0.34, v0.37)", blockResults, "node is not persisting abci responses", false},
+		{"block_results, responses not kept (v0.38, v1.0)", blockResults, "node is not persisting finalize block responses", false},
+		{"genesis, kept in chunks", genesisRequest, "genesis response is large, please use the genesis_chunked API instead", true},
+		{"block_results, none for the height", blockResults, "could not find results for height #5", false},
+		{"validators, no set for the height", validatorsAt5, "could not find validator set for height #5", false},
+		{"consensus_params, none for the height", consensusAt5, "could not find consensus params for height #5: value retrieved from db is empty", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			benchAfter(t, 1) // a single strike shows
@@ -99,7 +102,11 @@ func TestCometBFTConfigurationAnswersAreNotCountedAgainstTheProviders(t *testing
 			require.NotNil(t, result)
 			require.NotNil(t, result.Reply)
 			require.Equal(t, reply, string(result.Reply.Data), "the client gets the node's body unchanged")
-			require.Greater(t, hits.Load(), int64(cometBFTAnswerRepeats), "another node is asked")
+			if tc.oneNodeAsked {
+				require.Equal(t, int64(cometBFTAnswerRepeats), hits.Load(), "every node answers it alike: each request ends at the first node")
+			} else {
+				require.Greater(t, hits.Load(), int64(cometBFTAnswerRepeats), "another node is asked")
+			}
 			requireNothingCountedAgainstTheProviders(t, server, endpoints, spy)
 		})
 	}
@@ -203,6 +210,62 @@ func TestCometBFTBroadcastTxCommitRefusedBeforeSendingOverGETIsNotCountedAgainst
 				require.True(t, endpoint.IsEnabled())
 			}
 		})
+	}
+}
+
+// A genesis CometBFT keeps in chunks, asked as a GET URI request through a real listener: each node
+// answers CometBFT's 500 with the refusal. Every node answers it alike, so each request ends at the
+// first node, which takes no strike, and the client gets that node's status and body.
+func TestCometBFTChunkedGenesisOverGETEndsAtTheFirstNode(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	var tendermint failedReplyInterface
+	for _, iface := range failedReplyInterfaces() {
+		if iface.apiInterface == spectypes.APIInterfaceTendermintRPC {
+			tendermint = iface
+		}
+	}
+	require.NotEmpty(t, tendermint.name)
+	benchAfter(t, 1)
+	relayEnds := captureRelayEnds(t)
+	refusal := `{"jsonrpc":"2.0","id":-1,"error":{"code":-32603,"message":"Internal error","data":"genesis response is large, please use the genesis_chunked API instead"}}`
+	hits := &atomic.Int64{}
+	var nodes []string
+	for range 3 {
+		node := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			if r.Method != http.MethodGet || r.URL.Path != "/genesis" {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(refusal))
+		}))
+		t.Cleanup(node.Close)
+		nodes = append(nodes, node.URL)
+	}
+	get := tendermint
+	get.method, get.path, get.body = http.MethodGet, "/genesis", ""
+	send, endpoints := startFailedReplyRouterWithEndpoints(t, get, nodes...)
+	var read failedReplyClientRead
+	for range cometBFTAnswerRepeats {
+		read = send()
+	}
+
+	require.Equal(t, int64(cometBFTAnswerRepeats), hits.Load(), "each request ends at the first node")
+	require.Equal(t, http.StatusInternalServerError, read.status, "the node's own status")
+	require.JSONEq(t, refusal, read.body, "the node's refusal")
+	require.Equal(t, "true", read.nodeError)
+	end := relayEndOfRead(t, relayEnds, read)
+	require.Equal(t, common.RouterErrorChainResponseTooLarge.Name, end.ErrorCode)
+	require.Len(t, end.Attempts, 1)
+	require.False(t, end.Attempts[0].Retryable)
+	// Read without the endpoints' lock: the relays are over.
+	for _, endpoint := range endpoints {
+		require.Zero(t, endpoint.ConnectionRefusals, "the endpoint's refusal counter")
+		require.True(t, endpoint.IsEnabled())
 	}
 }
 

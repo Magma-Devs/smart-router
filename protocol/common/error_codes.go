@@ -692,6 +692,16 @@ var (
 		Description: "Log query returned too many results", Retryable: false,
 		WriteAnswerForwarded: true,
 	})
+	// CHAIN_RESPONSE_TOO_LARGE: the answer is larger than the node serves in one reply, and every
+	// node of the chain refuses it alike, so asking another one cannot help: CometBFT keeps a genesis
+	// over its fixed 16 MiB chunk size in chunks, and answers genesis with "genesis response is
+	// large, please use the genesis_chunked API instead". Not retried and not the node's fault: the
+	// request ends with the node's answer, which names the method that serves it.
+	RouterErrorChainResponseTooLarge = registerError(&RouterError{
+		Code: 3208, Name: "CHAIN_RESPONSE_TOO_LARGE", Category: CategoryExternal,
+		Description: "The answer is larger than the node serves in one reply, and every node of the chain refuses it alike (CometBFT genesis over its fixed 16 MiB chunk: use genesis_chunked)", Retryable: false,
+		WriteAnswerForwarded: true,
+	})
 
 	// Solana-specific (3300-3319) — Tier 2
 	// Source: Solana RPC custom error codes (agave rpc-client-api/src/custom_error.rs)

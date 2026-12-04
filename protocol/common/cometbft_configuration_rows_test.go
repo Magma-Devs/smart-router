@@ -8,9 +8,10 @@ import (
 
 // A CometBFT node's answer about its own configuration, or about what it keeps, is not the node
 // failing (rpc/core and state, the same sentences in v0.34, v0.37, v0.38 and v1.0). Indexing switched
-// off, the psql indexer, ABCI results the node is configured not to keep, and a genesis it keeps in
-// chunks are capabilities its config leaves out; results, a validator set or consensus params the
-// node does not hold for a height are data scope. Each is asked of another node and blames none.
+// off, the psql indexer and ABCI results the node is configured not to keep are capabilities its
+// config leaves out; results, a validator set or consensus params the node does not hold for a height
+// are data scope. Each is asked of another node and blames none. A genesis kept in chunks is refused
+// alike by every node of the chain: the first node's answer ends the request, and blames none.
 func TestCometBFTConfigurationRows(t *testing.T) {
 	for _, tc := range []struct {
 		name, data string
@@ -23,7 +24,7 @@ func TestCometBFTConfigurationRows(t *testing.T) {
 		{"block_search, psql indexer", "the BlockIndexer.Search method is not supported", RouterErrorNodeMethodNotSupported},
 		{"block_results, responses not kept (v0.34, v0.37)", "node is not persisting abci responses", RouterErrorNodeMethodNotSupported},
 		{"block_results, responses not kept (v0.38, v1.0)", "node is not persisting finalize block responses", RouterErrorNodeMethodNotSupported},
-		{"genesis, kept in chunks", "genesis response is large, please use the genesis_chunked API instead", RouterErrorNodeMethodNotSupported},
+		{"genesis, kept in chunks", "genesis response is large, please use the genesis_chunked API instead", RouterErrorChainResponseTooLarge},
 		{"block_results, none for the height", "could not find results for height #5", RouterErrorChainDataNotAvailable},
 		{"validators, no set for the height", "could not find validator set for height #5", RouterErrorChainDataNotAvailable},
 		// The state store writes its database's error after the sentence.
@@ -43,12 +44,18 @@ func TestCometBFTConfigurationRows(t *testing.T) {
 	}
 }
 
-// Who is asked: every verdict above goes to another node.
+// Who is asked: the capability and data-scope verdicts go to another node; the chunked genesis,
+// which every node answers alike, does not.
 func TestCometBFTConfigurationRows_WhoIsAsked(t *testing.T) {
 	require.True(t, RouterErrorNodeMethodNotSupported.Retryable)
 	require.True(t, RouterErrorNodeMethodNotSupported.SubCategory.IsNodeCapability())
 	require.True(t, RouterErrorChainDataNotAvailable.Retryable)
 	require.True(t, RouterErrorChainDataNotAvailable.SubCategory.IsDataScope())
+	require.False(t, RouterErrorChainResponseTooLarge.Retryable)
+	require.Equal(t, CategoryExternal, RouterErrorChainResponseTooLarge.Category)
+	require.False(t, RouterErrorChainResponseTooLarge.EndpointAtFault())
+	require.False(t, RouterErrorChainResponseTooLarge.IsRateLimited())
+	require.True(t, RouterErrorChainResponseTooLarge.WriteAnswerForwarded)
 }
 
 // The rows read the sentence where CometBFT writes it, at the start of the data. The node failing
