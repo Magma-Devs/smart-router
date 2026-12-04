@@ -11,8 +11,10 @@ contract for `schema` 1.
   at `warn` writes it too.
 - **Once per listener, at startup.** Each chain and interface the router serves verifies its static
   providers, then its backup providers, before it registers them, and writes one event when both
-  tiers are done. The verification retries and the re-verification passes that run later write no
-  `verification_end`.
+  tiers are done, also when a provider's verification runs out of time (`BootValidateTimeout`).
+  The verification retries and the re-verification passes that run later write no
+  `verification_end`, and a listener that stops before its verification starts (its configuration
+  refused) writes none.
 - **An allowlist.** Every field is the router's own: the listener's chain and interface, a
   provider's configured `name`, a check's name from the spec, a name from a fixed list, a url's
   fingerprint, a count, a duration. No url, host, header, error text or reply is written.
@@ -93,7 +95,8 @@ A name from a fixed list, never the error's text. The first rule that applies wi
 | `config` | The provider's urls cannot work as given: no http(s) url. |
 | `unsupported_addon` | The url names an add-on the spec does not define. |
 | `no_latest_block` | The check is measured from the node's latest block, and reading it failed. |
-| `request_failed` | The check's request failed: a transport error, an HTTP error status (a 401), or no reply. |
+| `unauthorized` | The node refused the check's request with HTTP 401 or 403: the credentials the router sent, or its access. A status the interface returns as a reply rather than as a failed request is classed as that reply (`node_error`, `bad_reply`). |
+| `request_failed` | The check's request failed: a transport error, another HTTP error status (a 500), or no reply. |
 | `node_error` | The node answered the check's request with an error its interface recognises: a JSON-RPC error object, a gRPC error status. |
 | `bad_reply` | The node's reply is no error, and could not be parsed for the value the check reads. |
 | `mismatch` | The node answered, and its value is not the one the spec expects: another chain's id, a block it has pruned, a head below the check's distance. |
@@ -105,10 +108,13 @@ A name from a fixed list, never the error's text. The first rule that applies wi
 `protocol/rpcsmartrouter/verification_end_test.go` runs `verifyProvidersAtStartup` against fake
 nodes over HTTP with stderr at `--log-level warn`: a provider that passes, one that answers another
 chain's id, a backup whose archive url is a pruned node, one refused on its config, one whose node
-answers 401, one whose node answers the debug check with a JSON-RPC error, and one url listed twice. It decodes
+answers 401, one that answers 403, one that answers 500, one whose node answers the debug check with
+a JSON-RPC error, and one url listed twice. It decodes
 each event against the field list above, so a field outside it fails the test, and requires that no
-url, host, port, planted key or reply text is in the line. `TestFailureReason` and
-`TestCheckVerdicts` (`protocol/chainlib/check_verdict_test.go`) pin the order of the `reason` rules
+url, host, port, planted key or reply text is in the line. `TestVerificationEnd_BootWritesOneEventWhenAProviderTimesOut` boots
+a listener through `CreateSmartRouterEndpoint` with a provider whose node never answers.
+`TestFailureReason`, `TestRequestFailure` and `TestCheckVerdicts`
+(`protocol/chainlib/check_verdict_test.go`) pin the order of the `reason` rules
 and how a check's verdicts over several urls make one entry.
 
 ## Changing the contract

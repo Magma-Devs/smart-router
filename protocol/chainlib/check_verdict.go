@@ -2,8 +2,12 @@ package chainlib
 
 import (
 	"errors"
+	"net/http"
 	"slices"
 
+	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcclient"
+	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 )
 
@@ -25,7 +29,10 @@ const (
 	ReasonUnsupportedAddon = "unsupported_addon"
 	// The check needs the node's latest block, and the head read failed (CheckLatestBlock).
 	ReasonNoLatestBlock = "no_latest_block"
-	// The check's request failed: a transport error, an HTTP error status, or no reply.
+	// The node refused the check's request with HTTP 401 or 403: the router's credentials or its
+	// access (requestFailure).
+	ReasonUnauthorized = "unauthorized"
+	// The check's request failed: a transport error, another HTTP error status, or no reply.
 	ReasonRequestFailed = "request_failed"
 	// The node answered the check's request with an error the interface's checker recognises: a
 	// JSON-RPC error object, a gRPC error status.
@@ -56,6 +63,27 @@ func failedFor(reason string, err error) error {
 		return nil
 	}
 	return &checkFailure{reason: reason, err: err}
+}
+
+// requestFailure is the reason a check's request failed: unauthorized for an HTTP 401 or 403,
+// read from the error's type, request_failed otherwise. A JSON-RPC 401 arrives classed as
+// NODE_UNAUTHORIZED, a 403 as the client's HTTPError.
+func requestFailure(err error) string {
+	var clientStatus rpcclient.HTTPError
+	var directStatus *routersession.HTTPStatusError
+	status := 0
+	switch {
+	case errors.Is(err, common.RouterErrorNodeUnauthorized):
+		return ReasonUnauthorized
+	case errors.As(err, &clientStatus):
+		status = clientStatus.StatusCode
+	case errors.As(err, &directStatus) && directStatus != nil:
+		status = directStatus.StatusCode
+	}
+	if status == http.StatusUnauthorized || status == http.StatusForbidden {
+		return ReasonUnauthorized
+	}
+	return ReasonRequestFailed
 }
 
 // deadlineFailure is a failure that came with the pass's deadline (deadlineContext).

@@ -3,9 +3,12 @@ package rpcsmartrouter
 import (
 	"bytes"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	commonlib "github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
@@ -266,27 +269,45 @@ func TestVerificationEnd_RefusedBeforeAnyCheck(t *testing.T) {
 	}
 }
 
-// Each reason comes from where the check failed: a node that refuses the request (a 401) is
-// request_failed, a node that answers a debug check with a JSON-RPC error is node_error. A url the
-// config lists twice, as a base and an archive entry, is asked twice and named once.
+// answeringStatus is a node that answers every request with status.
+func answeringStatus(t *testing.T, status int) string {
+	t.Helper()
+	node := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(`{"error":"refused"}`))
+	}))
+	t.Cleanup(node.Close)
+	return node.URL
+}
+
+// Each reason comes from where the check failed: a node that refuses the request with a 401 or a
+// 403 is unauthorized, one that fails it with a 500 is request_failed, and one that answers a debug
+// check with a JSON-RPC error is node_error. A url the config lists twice, as a base and an
+// archive entry, is asked twice and named once.
 func TestVerificationEnd_ReasonsAndAURLListedTwice(t *testing.T) {
 	up := newFakeUpstreams(t)
 	read := captureVerificationEnd(t)
 
 	refusing := namedProvider("node-401", commonlib.NodeUrl{Url: up.httpURL("/401/" + upDead)})
+	forbidden := namedProvider("node-403", commonlib.NodeUrl{Url: answeringStatus(t, http.StatusForbidden) + "/eth"})
+	failing := namedProvider("node-500", commonlib.NodeUrl{Url: answeringStatus(t, http.StatusInternalServerError) + "/eth"})
 	noDebug := namedProvider("node-no-debug", commonlib.NodeUrl{Url: up.httpURL("/nodebug/" + upArchive), Addons: []string{"debug"}})
 	twiceURL := up.httpURL("/twice/" + upWrongChain)
 	twice := namedProvider("node-twice", commonlib.NodeUrl{Url: twiceURL}, commonlib.NodeUrl{Url: twiceURL, Addons: []string{"archive"}})
-	verifyProvidersAtStartup(t.Context(), []*routersession.RPCStaticProviderEndpoint{refusing, noDebug, twice}, nil,
+	verifyProvidersAtStartup(t.Context(), []*routersession.RPCStaticProviderEndpoint{refusing, forbidden, failing, noDebug, twice}, nil,
 		&routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: "jsonrpc"}, liveParser(t, "ETH1", true), nil)
 
 	lines := read()
 	require.Len(t, lines, 1)
 	event := decodeVerificationEnd(t, lines[0])
 
-	unauthorized := event.providerOf(t, "node-401")
-	require.Equal(t, "refused", unauthorized.Verdict)
-	require.Equal(t, "request_failed", unauthorized.checkOf(t, "chain-id", "", "").Reason)
+	for id, reason := range map[string]string{"node-401": "unauthorized", "node-403": "unauthorized", "node-500": "request_failed"} {
+		refused := event.providerOf(t, id)
+		require.Equal(t, "refused", refused.Verdict, id)
+		require.Equal(t, "chain-id", *refused.RefusedBy, id)
+		require.Equal(t, reason, *refused.Reason, id)
+		require.Equal(t, reason, refused.checkOf(t, "chain-id", "", "").Reason, id)
+	}
 
 	debug := event.providerOf(t, "node-no-debug")
 	require.Equal(t, "admitted", debug.Verdict)
@@ -302,4 +323,30 @@ func TestVerificationEnd_ReasonsAndAURLListedTwice(t *testing.T) {
 	require.Equal(t, 2, listedTwice.URLs, "each entry is asked")
 	require.Equal(t, []string{fingerprint}, listedTwice.URLsRefused, "one url, named once")
 	require.Equal(t, []string{fingerprint}, listedTwice.checkOf(t, "chain-id", "", "").URLs)
+}
+
+// The boot writes the event once per listener, through CreateSmartRouterEndpoint, also when a
+// provider's verification runs out of time: that provider is refused for the deadline.
+func TestVerificationEnd_BootWritesOneEventWhenAProviderTimesOut(t *testing.T) {
+	shortenVerifyDeadlines(t, time.Second)
+	up := newFakeUpstreams(t)
+	read := captureVerificationEnd(t)
+
+	good := namedProvider("node-good", commonlib.NodeUrl{Url: up.httpURL("/boot/" + upArchive)})
+	hanging := namedProvider("node-hang", commonlib.NodeUrl{Url: up.httpURL("/boot/" + upHang)})
+	backup := namedProvider("node-backup", commonlib.NodeUrl{Url: up.httpURL("/boot-backup/" + upArchive)})
+	bootETH1Endpoint(t, []*routersession.RPCStaticProviderEndpoint{good, hanging}, []*routersession.RPCStaticProviderEndpoint{backup}, nil)
+
+	lines := read()
+	require.Len(t, lines, 1, "one event for the listener's boot")
+	event := decodeVerificationEnd(t, lines[0])
+	require.Equal(t, "primary", event.ServingTier)
+	require.Equal(t, 2, event.StaticConfigured)
+	require.Equal(t, 1, event.StaticAdmitted)
+	require.Equal(t, 1, event.BackupAdmitted)
+	require.Equal(t, "backup", event.providerOf(t, "node-backup").Tier)
+	timedOut := event.providerOf(t, "node-hang")
+	require.Equal(t, "primary", timedOut.Tier)
+	require.Equal(t, "refused", timedOut.Verdict)
+	require.Equal(t, "deadline", *timedOut.Reason)
 }
