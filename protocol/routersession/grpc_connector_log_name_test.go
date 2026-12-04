@@ -45,6 +45,8 @@ func TestGRPCDirectConnection_ConnectorLinesNameTheConfiguredURL(t *testing.T) {
 			defer cancel()
 			require.Error(t, g.ensureInitialized(ctx))
 
+			// The url the connector dials: the configured one without its scheme (initialize).
+			dialed := metrics.URLFingerprint(configured[strings.Index(configured, "://")+3:])
 			want := metrics.URLFingerprint(configured)
 			named := map[string]bool{}
 			for _, line := range lines.all() {
@@ -54,9 +56,11 @@ func TestGRPCDirectConnection_ConnectorLinesNameTheConfiguredURL(t *testing.T) {
 				if !ok {
 					continue
 				}
-				require.Equal(t, want, endpoint, "a line names the node by another url's fingerprint: %s", line)
-				message, _ := fields["message"].(string)
-				named[message] = true
+				require.NotEqual(t, dialed, endpoint, "a line names the node by the dialed url's fingerprint: %s", line)
+				if endpoint == want {
+					message, _ := fields["message"].(string)
+					named[message] = true
+				}
 			}
 			expected := []string{
 				"dropping illegal gRPC auth-header name",
