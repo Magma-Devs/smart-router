@@ -2,6 +2,7 @@ package rpcsmartrouter
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"flag"
 	"os"
@@ -12,7 +13,9 @@ import (
 	"time"
 
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
+	"github.com/magma-Devs/smart-router/protocol/staticspec"
 	"github.com/magma-Devs/smart-router/utils"
 	"github.com/magma-Devs/smart-router/version"
 	zerolog "github.com/rs/zerolog"
@@ -62,7 +65,7 @@ func TestConfigEffective_EveryFlagIsClassified(t *testing.T) {
 }
 
 // configEffectiveCase builds the event from a command line, a config file and providers, as RunE does.
-func configEffectiveCase(t *testing.T, args []string, configYAML string, primary, backup []*routersession.RPCStaticProviderEndpoint) string {
+func configEffectiveCase(t *testing.T, args []string, configYAML string, primary, backup []*routersession.RPCStaticProviderEndpoint, derive nodeURLDeriver) string {
 	t.Helper()
 	prevVersion, prevCommit := version.Version, version.Commit
 	version.Version, version.Commit = "v0.0.0-test", "0000000000000000000000000000000000000000"
@@ -87,7 +90,7 @@ func configEffectiveCase(t *testing.T, args []string, configYAML string, primary
 	}
 	var out bytes.Buffer
 	logger := zerolog.New(&out)
-	logger.Info().EmbedObject(newConfigEffective(cmd.Flags(), v, primary, backup)).Msg(configEffectiveEvent)
+	logger.Info().EmbedObject(newConfigEffective(cmd.Flags(), v, primary, backup, derive)).Msg(configEffectiveEvent)
 	return strings.TrimSpace(out.String())
 }
 
@@ -145,7 +148,7 @@ func TestConfigEffective_Golden(t *testing.T) {
 	}
 	for tcIndex, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			line := configEffectiveCase(t, tc.args, tc.configYAML, primary, backup)
+			line := configEffectiveCase(t, tc.args, tc.configYAML, primary, backup, nil)
 			requireConfigEffectiveGolden(t, tc.name, line)
 			for _, secret := range []string{secretToken, secretPassword, secretPathKey, secretQueryKey, secretUserinfo, secretHeaderVal, secretAuthQuery, secretHostLabel, secretOTLPHost, "x-api-key", "example.com"} {
 				require.NotContains(t, line, secret, "tc #%d", tcIndex)
@@ -159,7 +162,7 @@ func TestConfigEffective_Golden(t *testing.T) {
 // alone ignores the config file. Each is typed by the flag's own type.
 func TestConfigEffective_FlagValueIsTheOneTheRouterReads(t *testing.T) {
 	line := configEffectiveCase(t, []string{"--bench-after", "7"},
-		"bench-after: 5\nshared-state: true\nset-relay-retry-limit: 5\nlog-level: error\n", nil, nil)
+		"bench-after: 5\nshared-state: true\nset-relay-retry-limit: 5\nlog-level: error\n", nil, nil, nil)
 	var event struct {
 		Flags    map[string]any  `json:"flags"`
 		Withheld map[string]bool `json:"withheld"`
@@ -197,7 +200,7 @@ func TestConfigEffective_WrittenAtEveryLevel(t *testing.T) {
 			cmd := CreateRPCSmartRouterCobraCommand()
 			v := viper.New()
 			require.NoError(t, v.BindPFlags(cmd.Flags()))
-			writeConfigEffective(cmd.Flags(), v, nil, nil)
+			writeConfigEffective(cmd.Flags(), v, nil, nil, nil)
 
 			var lines int
 			for _, raw := range strings.Split(strings.TrimSpace(out.String()), "\n") {
@@ -211,4 +214,70 @@ func TestConfigEffective_WrittenAtEveryLevel(t *testing.T) {
 			require.Equal(t, 1, lines)
 		})
 	}
+}
+
+// A configured url of a chain whose spec has internal paths lists, under derived, each url the
+// router derives from it by its fingerprint, the url label of its per-url series, and the spec's
+// path. Nothing of the configured url reaches the event.
+func TestConfigEffective_DerivedURLs(t *testing.T) {
+	bundle := t.TempDir()
+	for source, name := range map[string]string{"../../specs/ethereum.json": "ethereum.json", "testdata/specs/avalanche.json": "avalanche.json"} {
+		raw, err := os.ReadFile(source)
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(filepath.Join(bundle, name), raw, 0o600))
+	}
+	catalog, err := staticspec.LoadSpecCatalog(context.Background(), bundle, nil, "", "")
+	require.NoError(t, err)
+
+	base := "https://" + secretHostLabel + ".example.com/ext/bc/" + secretPathKey + "?apikey=" + secretQueryKey
+	pinned := "https://avax-pinned.example.com/ext/bc/C/rpc"
+	primary := []*routersession.RPCStaticProviderEndpoint{
+		providerFixture("node-a", "AVAX", "jsonrpc",
+			common.NodeUrl{Url: base, AuthConfig: common.AuthConfig{AuthHeaders: map[string]string{"x-api-key": secretHeaderVal}}},
+			common.NodeUrl{Url: pinned, InternalPath: "/C/rpc"},
+		),
+		providerFixture("node-b", "ETH1", "jsonrpc", common.NodeUrl{Url: "https://eth-b.example.com"}),
+	}
+	line := configEffectiveCase(t, nil, "", primary, nil, catalogNodeURLDeriver(catalog))
+	for _, secret := range []string{secretPathKey, secretQueryKey, secretHeaderVal, secretHostLabel, "x-api-key", "example.com"} {
+		require.NotContains(t, line, secret)
+	}
+
+	var event struct {
+		Providers []struct {
+			ID   string `json:"id"`
+			URLs []struct {
+				Fingerprint string `json:"fingerprint"`
+				Derived     []struct {
+					Fingerprint  string `json:"fingerprint"`
+					InternalPath string `json:"internal_path"`
+				} `json:"derived"`
+			} `json:"urls"`
+		} `json:"providers"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(line), &event))
+	require.Len(t, event.Providers, 2)
+	avax := event.Providers[0].URLs
+	require.Len(t, avax, 2)
+	got := map[string]string{}
+	for _, derived := range avax[0].Derived {
+		got[derived.InternalPath] = derived.Fingerprint
+	}
+	want := map[string]string{}
+	for _, path := range []string{"/C/avax", "/P", "/X"} {
+		want[path] = metrics.URLFingerprint(base + path)
+	}
+	require.Equal(t, want, got, "the urls the router dials for the base url, each by the url label of its series")
+	require.Empty(t, avax[1].Derived, "a url pinned to an internal path is dialed as configured")
+	require.Empty(t, event.Providers[1].URLs[0].Derived, "a chain without internal paths derives nothing")
+}
+
+// An internal path that holds a value of the configured url that may be a key is not written: the
+// derived url is named by its fingerprint alone.
+func TestConfigEffective_DerivedPathHoldingAConfiguredValueIsWithheld(t *testing.T) {
+	key := "abcdef0123456789abcdef"
+	nodeURL := common.NodeUrl{Url: "https://node.example.com/" + key, AuthConfig: common.AuthConfig{AuthHeaders: map[string]string{"x-api-key": "C"}}}
+	require.Equal(t, "", publishedInternalPath("/v2/"+key, nodeURL), "a path segment of the url that looks like a key")
+	require.Equal(t, "", publishedInternalPath("/C/rpc", nodeURL), "a credential")
+	require.Equal(t, "/v2", publishedInternalPath("/v2", common.NodeUrl{Url: "https://node.example.com/v2/" + key}), "a path segment that is no key")
 }
