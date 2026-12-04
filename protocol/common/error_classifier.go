@@ -1740,6 +1740,16 @@ func NodeAddressAsIn(err error, text string) string {
 	return text
 }
 
+// NodeNameIn is the name the first error in err's chain that WithNodeAddressAs replaced gives its
+// node, or "" when there is none or it names the node "[address]" (WithoutNodeAddress).
+func NodeNameIn(err error) string {
+	var named *nodeAddressRedactedError
+	if errors.As(err, &named) && named.name != "[address]" {
+		return named.name
+	}
+	return ""
+}
+
 // nodeAddressRedactedError is an error whose text WithNodeAddressAs replaced, naming the node at
 // nodeURL as name.
 type nodeAddressRedactedError struct {
