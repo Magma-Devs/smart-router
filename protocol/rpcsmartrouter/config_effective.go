@@ -6,8 +6,11 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/magma-Devs/smart-router/protocol/chainlib"
+	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
+	"github.com/magma-Devs/smart-router/protocol/staticspec"
 	"github.com/magma-Devs/smart-router/utils"
 	"github.com/magma-Devs/smart-router/version"
 	zerolog "github.com/rs/zerolog"
@@ -208,7 +211,21 @@ type configURL struct {
 	methods           []string
 	acceptEncoding    string
 	timeoutMs         int64
+	derived           []configDerivedURL
 }
+
+// configDerivedURL is a url the router dials that it derives from a configured url: the configured
+// url with an internal path of the chain's spec appended (expandInternalPaths).
+type configDerivedURL struct {
+	fingerprint string
+	// internalPath is the spec's path appended, "" when it holds a value of the configured url
+	// (publishedInternalPath).
+	internalPath string
+}
+
+// nodeURLDeriver lists the urls the router dials for one configured node url of a provider: the url
+// itself, the urls derived from it, or both (dialedNodeUrls).
+type nodeURLDeriver func(provider *routersession.RPCStaticProviderEndpoint, nodeURL common.NodeUrl) []common.NodeUrl
 
 // The tiers a provider is configured in.
 const (
@@ -217,8 +234,9 @@ const (
 )
 
 // newConfigEffective reads every flag of flags from where the router reads it (v, or the flag itself
-// for configFlagsFromCommandLine) and describes each provider of primary and backup.
-func newConfigEffective(flags *pflag.FlagSet, v *viper.Viper, primary, backup []*routersession.RPCStaticProviderEndpoint) *configEffective {
+// for configFlagsFromCommandLine) and describes each provider of primary and backup, with the urls
+// derive derives from each of its urls. A nil derive derives none.
+func newConfigEffective(flags *pflag.FlagSet, v *viper.Viper, primary, backup []*routersession.RPCStaticProviderEndpoint, derive nodeURLDeriver) *configEffective {
 	event := &configEffective{
 		version:    version.Version,
 		commit:     version.Commit,
@@ -238,7 +256,7 @@ func newConfigEffective(flags *pflag.FlagSet, v *viper.Viper, primary, backup []
 	})
 	sort.Slice(event.flags, func(i, j int) bool { return event.flags[i].name < event.flags[j].name })
 	sort.Slice(event.withheld, func(i, j int) bool { return event.withheld[i].name < event.withheld[j].name })
-	event.providers = append(configProviders(primary, configTierPrimary), configProviders(backup, configTierBackup)...)
+	event.providers = append(configProviders(primary, configTierPrimary, derive), configProviders(backup, configTierBackup, derive)...)
 	return event
 }
 
@@ -305,7 +323,7 @@ func flagHoldsValue(v *viper.Viper, flag *pflag.Flag) bool {
 	}
 }
 
-func configProviders(endpoints []*routersession.RPCStaticProviderEndpoint, tier string) []configProvider {
+func configProviders(endpoints []*routersession.RPCStaticProviderEndpoint, tier string, derive nodeURLDeriver) []configProvider {
 	providers := make([]configProvider, 0, len(endpoints))
 	for _, endpoint := range endpoints {
 		if endpoint == nil {
@@ -328,11 +346,79 @@ func configProviders(endpoints []*routersession.RPCStaticProviderEndpoint, tier 
 				methods:           nodeURL.Methods,
 				acceptEncoding:    nodeURL.UpstreamAcceptEncoding(),
 				timeoutMs:         nodeURL.Timeout.Milliseconds(),
+				derived:           derivedURLs(endpoint, nodeURL, derive),
 			})
 		}
 		providers = append(providers, provider)
 	}
 	return providers
+}
+
+// derivedURLs are the urls the router derives from nodeURL, each once, by fingerprint and internal
+// path. The configured url itself is not one, also where it already ends in the path.
+func derivedURLs(provider *routersession.RPCStaticProviderEndpoint, nodeURL common.NodeUrl, derive nodeURLDeriver) []configDerivedURL {
+	derived := []configDerivedURL{}
+	if derive == nil {
+		return derived
+	}
+	seen := map[string]bool{}
+	for _, dialed := range derive(provider, nodeURL) {
+		if dialed.Url == nodeURL.Url || seen[dialed.Url] {
+			continue
+		}
+		seen[dialed.Url] = true
+		derived = append(derived, configDerivedURL{
+			fingerprint:  metrics.URLFingerprint(dialed.Url),
+			internalPath: publishedInternalPath(dialed.InternalPath, nodeURL),
+		})
+	}
+	return derived
+}
+
+// publishedInternalPath is internalPath, which the spec names, or "" when it holds a value of
+// nodeURL that may be a key: a credential of its auth configuration, or a path segment, query value
+// or userinfo of the url that the redactor counts as a secret (common.NodeUrl.SecretValues).
+func publishedInternalPath(internalPath string, nodeURL common.NodeUrl) string {
+	credentials, candidates := nodeURL.SecretValues()
+	for _, value := range credentials {
+		if value != "" && strings.Contains(internalPath, value) {
+			return ""
+		}
+	}
+	for _, value := range candidates {
+		if utils.LooksLikeSecret(value) && strings.Contains(internalPath, value) {
+			return ""
+		}
+	}
+	return internalPath
+}
+
+// catalogNodeURLDeriver derives node urls as the router's endpoints will, from the internal paths of
+// each chain's spec in catalog (dialedNodeUrls). It reads a chain's spec once and registers nothing:
+// the chain's endpoint loads it again when it boots. A chain whose spec does not expand derives no
+// url; its endpoint then fails to boot. A nil catalog derives none.
+func catalogNodeURLDeriver(catalog *staticspec.SpecCatalog) nodeURLDeriver {
+	if catalog == nil {
+		return nil
+	}
+	parsers := map[string]chainlib.ChainParser{}
+	return func(provider *routersession.RPCStaticProviderEndpoint, nodeURL common.NodeUrl) []common.NodeUrl {
+		key := provider.ChainID + "/" + provider.ApiInterface
+		parser, read := parsers[key]
+		if !read {
+			if fresh, err := chainlib.NewChainParser(provider.ApiInterface); err == nil {
+				if spec, err := staticspec.ExpandedSpec(catalog, provider.ChainID); err == nil && spec != nil {
+					fresh.SetSpec(*spec)
+					parser = fresh
+				}
+			}
+			parsers[key] = parser
+		}
+		if parser == nil {
+			return nil
+		}
+		return dialedNodeUrls([]common.NodeUrl{nodeURL}, parser, provider.ApiInterface)
+	}
 }
 
 // urlScheme is the scheme of a node url, lower-cased, and only when it is one the router dials: the
@@ -416,7 +502,21 @@ func (u *configURL) MarshalZerologObject(event *zerolog.Event) {
 		Strs("skip_verifications", nonNil(u.skipVerifications)).
 		Strs("methods", nonNil(u.methods)).
 		Str("accept_encoding", u.acceptEncoding).
-		Int64("timeout_ms", u.timeoutMs)
+		Int64("timeout_ms", u.timeoutMs).
+		Array("derived", configDerivedURLList(u.derived))
+}
+
+type configDerivedURLList []configDerivedURL
+
+func (urls configDerivedURLList) MarshalZerologArray(array *zerolog.Array) {
+	for i := range urls {
+		array.Object(&urls[i])
+	}
+}
+
+func (u *configDerivedURL) MarshalZerologObject(event *zerolog.Event) {
+	event.Str("fingerprint", u.fingerprint).
+		Str("internal_path", u.internalPath)
 }
 
 // nonNil writes an absent list as [], so every field keeps one JSON type.
@@ -427,7 +527,8 @@ func nonNil(values []string) []string {
 	return values
 }
 
-// writeConfigEffective writes the event, at INFO on every enabled sink whatever --log-level says.
-func writeConfigEffective(flags *pflag.FlagSet, v *viper.Viper, primary, backup []*routersession.RPCStaticProviderEndpoint) {
-	utils.LogEvent(configEffectiveEvent, newConfigEffective(flags, v, primary, backup))
+// writeConfigEffective writes the event, at INFO on every enabled sink whatever --log-level says,
+// with the urls derived from the specs in catalog (nil: none).
+func writeConfigEffective(flags *pflag.FlagSet, v *viper.Viper, primary, backup []*routersession.RPCStaticProviderEndpoint, catalog *staticspec.SpecCatalog) {
+	utils.LogEvent(configEffectiveEvent, newConfigEffective(flags, v, primary, backup, catalogNodeURLDeriver(catalog)))
 }

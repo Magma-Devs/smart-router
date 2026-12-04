@@ -8,19 +8,23 @@ message text. This document is the contract for `schema` 1.
   the debug buffer) whatever `--log-level` is, through `utils.LogEvent`, as
   [relay_end](RELAY-END-EVENT.md) is. A router at `warn` writes it too.
 - **Once per process.** It is written after the config file is read, the provider lists are parsed
-  and checked, and the `smart-router Binary Version` line, before any listener binds. A router that
-  refuses its endpoints or its cross-validation configuration exits before it and writes none.
+  and checked, the specs are loaded, and the `smart-router Binary Version` line, before any listener
+  binds. A router that refuses its endpoints or its cross-validation configuration exits before it
+  and writes none. A router whose specs do not load writes it with no `derived` urls, then exits.
 - **Allowlisted, not redacted.** Nothing in the event passes through a redactor, because nothing
   secret is put into it. Each flag is classified in `configFlagVisibility`
   (`protocol/rpcsmartrouter/config_effective.go`): `flagWritten` flags are written with their value,
   `flagWithheld` flags only with whether they hold one. A provider is written by its id, tier, chain,
-  interface and group, and each of its urls by its fingerprint, scheme and the url's own settings.
-  No url, host, path, query, userinfo, auth header, auth query or certificate is written.
+  interface and group, and each of its urls by its fingerprint, scheme and the url's own settings,
+  with each url the router derives from it by its fingerprint and the internal path the chain's spec
+  appends. No url, host, path, query, userinfo, auth header, auth query or certificate of the
+  configuration is written. `TestConfigEffective_Golden` and `TestConfigEffective_DerivedURLs` fail
+  when a key in a url's host, path or query, or in its auth headers, reaches the event.
   `TestConfigEffective_EveryFlagIsClassified` fails when a flag is added to the command without a
   classification.
 
 ```json
-{"level":"info","event":"config_effective","schema":1,"version":"v1.7.6","commit":"17c04841e77ebd603a47281ab6a247a68317b404","config_file":"/config/router.yml","flags":{"log-level":"info","set-relay-retry-limit":3,"shared-state":false,"default-processing-timeout":"30s","...":"..."},"withheld":{"cache-be":false,"github-token":false,"resp-cache-addresses":true,"...":"..."},"providers":[{"id":"node-a","tier":"primary","chain":"ETH1","api_interface":"jsonrpc","group":"","urls":[{"fingerprint":"9ca92a0b","scheme":"https","addons":["archive"],"standalone_addons":false,"skip_verifications":[],"methods":[],"accept_encoding":"identity","timeout_ms":10000}]}],"time":1796295094616336000,"message":"config_effective"}
+{"level":"info","event":"config_effective","schema":1,"version":"v1.7.6","commit":"17c04841e77ebd603a47281ab6a247a68317b404","config_file":"/config/router.yml","flags":{"log-level":"info","set-relay-retry-limit":3,"shared-state":false,"default-processing-timeout":"30s","...":"..."},"withheld":{"cache-be":false,"github-token":false,"resp-cache-addresses":true,"...":"..."},"providers":[{"id":"node-a","tier":"primary","chain":"ETH1","api_interface":"jsonrpc","group":"","urls":[{"fingerprint":"9ca92a0b","scheme":"https","addons":["archive"],"standalone_addons":false,"skip_verifications":[],"methods":[],"accept_encoding":"identity","timeout_ms":10000,"derived":[]}]}],"time":1796295094616336000,"message":"config_effective"}
 ```
 
 `protocol/rpcsmartrouter/testdata/config_effective/` holds the event for the defaults and for a
@@ -77,6 +81,21 @@ A flag is withheld when it is a credential or an address or url that can carry o
 | `methods` | array of strings | The url's `methods`. |
 | `accept_encoding` | string | The Accept-Encoding the router sends this url: `identity` or `gzip`. |
 | `timeout_ms` | number | The url's `timeout` in milliseconds, `0` when it sets none. |
+| `derived` | array | Each url the router derives from this one and dials, `[]` when it derives none. |
+
+### providers[].urls[].derived[]
+
+A url that declares no `internal-path`, on a chain whose spec serves apis under internal paths
+(`/C/rpc` on Avalanche, `/rpc/v0_8` on Starknet), is the root of each path its transport serves: the
+router dials the url with the path appended, verifies it on that path's checks and writes its own
+per-url series for it (MAG-4214), under that url's fingerprint. These entries map
+each such fingerprint to its configured url. A url pinned to an `internal-path`, and a url that
+already ends in the path, are dialed as configured and derive none.
+
+| Field | Type | Value |
+| --- | --- | --- |
+| `fingerprint` | string | The first 8 hex digits of the sha256 of the derived url: the `url` label of its per-url metrics. |
+| `internal_path` | string | The path the chain's spec appends (`/C/avax`). `""` when the path holds a value of the configured url that may be a key (a credential of its auth configuration, or a path segment, query value or userinfo the redactor counts as a secret): the entry is then named by its fingerprint alone. |
 
 ## Changing the contract
 

@@ -130,7 +130,8 @@
           "skip_verifications": [],
           "methods": [],
           "accept_encoding": "identity",
-          "timeout_ms": 10000
+          "timeout_ms": 10000,
+          "derived": []
         },
         {
           "fingerprint": "879eca85",
@@ -140,7 +141,8 @@
           "skip_verifications": [],
           "methods": [],
           "accept_encoding": "identity",
-          "timeout_ms": 0
+          "timeout_ms": 0,
+          "derived": []
         }
       ]
     },
@@ -161,7 +163,8 @@
             "eth_call"
           ],
           "accept_encoding": "gzip",
-          "timeout_ms": 0
+          "timeout_ms": 0,
+          "derived": []
         }
       ]
     },
@@ -182,7 +185,8 @@
           ],
           "methods": [],
           "accept_encoding": "identity",
-          "timeout_ms": 0
+          "timeout_ms": 0,
+          "derived": []
         }
       ]
     }
