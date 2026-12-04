@@ -5686,13 +5686,6 @@ func (rpcss *RPCSmartRouterServer) reconcileChainTrackers(ctx context.Context, f
 		missing = append(missing, ep)
 	}
 
-	if firstPass {
-		utils.FormatInfo("initializing ChainTrackers for direct RPC endpoints",
-			utils.LogAttr("count", len(endpoints)),
-			utils.LogAttr("chainID", chainID),
-		)
-	}
-
 	createdURLs := make([]string, 0, len(missing))
 	for i, ep := range missing {
 		select {

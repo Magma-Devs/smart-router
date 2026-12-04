@@ -993,7 +993,7 @@ func newGrpcChainProxy(ctx context.Context, averageBlockTime time.Duration, pars
 	// this connection is kept open so it needs to be closed on teardown
 	go func() {
 		<-ctx.Done()
-		utils.FormatInfo("tearing down reflection connection, context done")
+		utils.FormatDebug("tearing down reflection connection, context done")
 		conn.ReturnRpc(reflectionConnection)
 	}()
 

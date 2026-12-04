@@ -677,7 +677,7 @@ func (m *EndpointMonitor) GetOrCreateTracker(
 	// until the endpoint recovers or this tracker is removed/stopped.
 	go m.startTrackerWithRetry(tracker, trackerCtx, endpointURL)
 
-	utils.FormatInfo("created ChainTracker for endpoint",
+	utils.FormatDebug("created ChainTracker for endpoint",
 		utils.LogAttr("endpoint", metrics.NodeLogName("", endpointURL)),
 		utils.LogAttr("chainID", m.chainID),
 		utils.LogAttr("avgBlockTime", m.averageBlockTime),
@@ -1117,7 +1117,7 @@ func (m *EndpointMonitor) RemoveTracker(endpointURL string) {
 	// stale entry in the process-global map.
 	endpointtip.Default().Remove(m.tipKey(endpointURL))
 
-	utils.FormatInfo("stopped and removed ChainTracker for endpoint",
+	utils.FormatDebug("stopped and removed ChainTracker for endpoint",
 		utils.LogAttr("endpoint", metrics.NodeLogName("", endpointURL)),
 		utils.LogAttr("chainID", m.chainID),
 	)
