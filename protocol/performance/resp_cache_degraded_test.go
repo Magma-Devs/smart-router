@@ -505,6 +505,61 @@ func (b *blackholeListener) stop() {
 	b.conns = nil
 }
 
+// blackholedRespCache is a resp-cache over a blackholeListener, with an hour-long configured probe
+// interval, so the breaker's own cadence is the only one that probes once it opens.
+type blackholedRespCache struct {
+	cache     *RespCache
+	blackhole *blackholeListener
+	// probesFailedBefore is the failed-probe count before the cache started, and createdAt is when
+	// it started: requireSkippedCallsOpenNoConnection waits for the startup probe from them.
+	probesFailedBefore float64
+	createdAt          time.Time
+}
+
+func newBlackholedRespCache(t *testing.T) *blackholedRespCache {
+	t.Helper()
+	blackhole := newBlackholeListener(t)
+	store, err := redisstore.New(redisstore.Config{Addresses: []string{blackhole.addr()}})
+	require.NoError(t, err)
+	b := &blackholedRespCache{blackhole: blackhole, probesFailedBefore: testutil.ToFloat64(getRespCacheMetrics().connectionErrors), createdAt: time.Now()}
+	b.cache = newRespCacheWithHealthInterval(store, core.DefaultPolicy(), time.Hour)
+	t.Cleanup(func() { _ = b.cache.Close() })
+	return b
+}
+
+// requireSkippedCallsOpenNoConnection runs skipped, calls the open breaker skips, and requires that
+// the dead store accepted no connection while they ran.
+//
+// The store's client dials in the background, so a dial a failed call queued can land after the call
+// returned. The health loop probes the dead store too, and a probe can open a connection: the probe
+// the cache started with holds the one the opening asked for until its ping times out
+// (respCachePingTimeout), that one then runs, and the next starts a ping timeout and a probe interval
+// after it. So skipped runs once the startup probe has failed and no connection has arrived for a
+// dial timeout, and the count is read after another such quiet spell, before the next probe can
+// start: every connection counted in between is one skipped opened.
+func (b *blackholedRespCache) requireSkippedCallsOpenNoConnection(t *testing.T, skipped func(), msgAndArgs ...any) {
+	t.Helper()
+	connectionErrors := getRespCacheMetrics().connectionErrors
+	probeFailedAfter := b.createdAt
+	for probeDeadline := time.Now().Add(respCachePingTimeout + 10*time.Second); ; {
+		polled := time.Now()
+		if testutil.ToFloat64(connectionErrors) > b.probesFailedBefore {
+			break
+		}
+		probeFailedAfter = polled
+		require.True(t, polled.Before(probeDeadline), "the startup probe of the dead store fails")
+		time.Sleep(10 * time.Millisecond)
+	}
+	nextProbeNotBefore := probeFailedAfter.Add(respCachePingTimeout + respCacheBreakerProbeInterval)
+
+	before := b.blackhole.settledAccepts(t, redisstore.DefaultDialTimeout)
+	skipped()
+	after := b.blackhole.settledAccepts(t, redisstore.DefaultDialTimeout)
+	require.True(t, time.Now().Before(nextProbeNotBefore),
+		"the skipped calls and the wait after them ended before the health loop's next probe could open a connection")
+	require.Equal(t, before, after, msgAndArgs...)
+}
+
 // MAG-3676, the acceptance criterion: while the store never answers, the
 // background work the router starts for cache writes stays bounded however
 // many requests arrive. Before the breaker every write held a pool slot for
@@ -513,16 +568,11 @@ func (b *blackholeListener) stop() {
 // one more connection to the dead store. This test fails on that code: the
 // write burst below took the full budget, and every write dialled.
 func TestRespCacheBreakerBoundsWorkAgainstABlackholedBackend(t *testing.T) {
-	blackhole := newBlackholeListener(t)
-	addr := blackhole.addr()
-	store, err := redisstore.New(redisstore.Config{Addresses: []string{addr}})
-	require.NoError(t, err)
-	m := getRespCacheMetrics()
-	probesFailedBefore, probeFailedAfter := testutil.ToFloat64(m.connectionErrors), time.Now()
 	// An hour-long configured interval: the breaker's own cadence is what
 	// must notice the recovery below, not the configured probe.
-	cache := newRespCacheWithHealthInterval(store, core.DefaultPolicy(), time.Hour)
-	t.Cleanup(func() { _ = cache.Close() })
+	blackholed := newBlackholedRespCache(t)
+	cache, blackhole, addr := blackholed.cache, blackholed.blackhole, blackholed.blackhole.addr()
+	m := getRespCacheMetrics()
 	skippedSets := skippedDelta(respCacheOpSet)
 
 	lookup := func() error {
@@ -541,62 +591,38 @@ func TestRespCacheBreakerBoundsWorkAgainstABlackholedBackend(t *testing.T) {
 	require.Equal(t, float64(1), testutil.ToFloat64(m.breakerOpen.WithLabelValues(redisstore.EndpointRoleWrite)))
 	require.Equal(t, float64(1), testutil.ToFloat64(m.breakerOpen.WithLabelValues(redisstore.EndpointRoleRead)), "one breaker behind both sides of an unsplit store: the two series move together")
 
-	// The store's client dials in the background, so a dial a lookup queued
-	// can land after the lookup returned. The health loop probes the dead
-	// store too, and a probe can open a connection: the probe the cache
-	// started with holds the one the opening asked for until its ping times
-	// out (respCachePingTimeout), that one then runs, and the next starts a
-	// ping timeout and a probe interval after it. So the burst starts once
-	// the startup probe has failed and no connection has arrived for a dial
-	// timeout, and the count is read after another such quiet spell, before
-	// the next probe can start: every connection counted in between is a
-	// write's.
-	for probeDeadline := time.Now().Add(respCachePingTimeout + 10*time.Second); ; {
-		polled := time.Now()
-		if testutil.ToFloat64(m.connectionErrors) > probesFailedBefore {
-			break
-		}
-		probeFailedAfter = polled
-		require.True(t, polled.Before(probeDeadline), "the startup probe of the dead store fails")
-		time.Sleep(10 * time.Millisecond)
-	}
-	nextProbeNotBefore := probeFailedAfter.Add(respCachePingTimeout + respCacheBreakerProbeInterval)
-
 	// The burst that used to pile up: writes with the asynchronous 5s budget,
 	// as many as arrive. Every one returns at once and none reaches the wire.
-	dialsAtOpen := blackhole.settledAccepts(t, redisstore.DefaultDialTimeout)
 	const burst = 200
-	errs := make(chan error, burst)
-	start := time.Now()
-	var wg sync.WaitGroup
-	for i := 0; i < burst; i++ {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			ctx, cancel := context.WithTimeout(context.Background(), common.CacheWriteTimeout)
-			defer cancel()
-			errs <- cache.SetEntry(ctx, &pairingtypes.RelayCacheSet{
-				RequestHash:      []byte(fmt.Sprintf("blackhole-%d", i)),
-				ChainId:          "ETH1",
-				RequestedBlock:   100,
-				SeenBlock:        100,
-				AverageBlockTime: int64(12 * time.Second),
-				Response:         &pairingtypes.RelayReply{Data: []byte(`x`), LatestBlock: 100},
-			})
-		}(i)
-	}
-	wg.Wait()
-	close(errs)
-	require.Less(t, time.Since(start), 2*time.Second,
-		"an open breaker answers a write burst at once; before it, each write held a pool slot for its full budget")
-	for err := range errs {
-		require.ErrorIs(t, err, ErrCacheBreakerOpen)
-		require.ErrorIs(t, err, core.StoreError, "skipped work is still a backend failure to the caller's outcome label")
-	}
-	dialsAfterBurst := blackhole.settledAccepts(t, redisstore.DefaultDialTimeout)
-	require.True(t, time.Now().Before(nextProbeNotBefore),
-		"the burst and the wait after it ended before the health loop's next probe could open a connection")
-	require.Equal(t, dialsAtOpen, dialsAfterBurst, "no skipped write opened a connection to the dead store")
+	blackholed.requireSkippedCallsOpenNoConnection(t, func() {
+		errs := make(chan error, burst)
+		start := time.Now()
+		var wg sync.WaitGroup
+		for i := 0; i < burst; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				ctx, cancel := context.WithTimeout(context.Background(), common.CacheWriteTimeout)
+				defer cancel()
+				errs <- cache.SetEntry(ctx, &pairingtypes.RelayCacheSet{
+					RequestHash:      []byte(fmt.Sprintf("blackhole-%d", i)),
+					ChainId:          "ETH1",
+					RequestedBlock:   100,
+					SeenBlock:        100,
+					AverageBlockTime: int64(12 * time.Second),
+					Response:         &pairingtypes.RelayReply{Data: []byte(`x`), LatestBlock: 100},
+				})
+			}(i)
+		}
+		wg.Wait()
+		close(errs)
+		require.Less(t, time.Since(start), 2*time.Second,
+			"an open breaker answers a write burst at once; before it, each write held a pool slot for its full budget")
+		for err := range errs {
+			require.ErrorIs(t, err, ErrCacheBreakerOpen)
+			require.ErrorIs(t, err, core.StoreError, "skipped work is still a backend failure to the caller's outcome label")
+		}
+	}, "no skipped write opened a connection to the dead store")
 	require.Equal(t, float64(burst), skippedSets())
 
 	// The lookup side of the same mechanism: with no writes holding pool
@@ -684,11 +710,8 @@ func TestRespCacheBreakerCountsSymbolicBlockLookups(t *testing.T) {
 // would split the session), and open no connection; their own failures count
 // toward opening it (Codex review of #406).
 func TestRespCacheBreakerGuardsStickySessionCalls(t *testing.T) {
-	blackhole := newBlackholeListener(t)
-	store, err := redisstore.New(redisstore.Config{Addresses: []string{blackhole.addr()}})
-	require.NoError(t, err)
-	cache := newRespCacheWithHealthInterval(store, core.DefaultPolicy(), time.Hour)
-	t.Cleanup(func() { _ = cache.Close() })
+	blackholed := newBlackholedRespCache(t)
+	cache := blackholed.cache
 	skippedGets, skippedSets := skippedDelta(respCacheOpStickyGet), skippedDelta(respCacheOpStickySet)
 
 	// Their failures feed the breaker.
@@ -702,18 +725,18 @@ func TestRespCacheBreakerGuardsStickySessionCalls(t *testing.T) {
 	require.True(t, cache.readBreaker.open.Load(), "consecutive sticky failures open the breaker")
 
 	// While open, both calls answer at once with an error, and reach no wire.
-	dialsAtOpen := blackhole.accepted.Load()
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-	start := time.Now()
-	_, found, err := cache.GetStickySession(ctx, "ETH1", "jsonrpc", "base", "digest-1")
-	require.ErrorIs(t, err, ErrCacheBreakerOpen)
-	require.ErrorIs(t, err, core.StoreError)
-	require.False(t, found, "an unavailable registry is an error, never a missing claim")
-	_, err = cache.SetStickySessionIfAbsent(ctx, "ETH1", "jsonrpc", "base", "digest-1", core.StickyPin{}, time.Minute)
-	require.ErrorIs(t, err, ErrCacheBreakerOpen)
-	require.Less(t, time.Since(start), 50*time.Millisecond, "both skipped at once, not at the caller's budget")
-	require.Equal(t, dialsAtOpen, blackhole.accepted.Load(), "no skipped sticky call opened a connection")
+	blackholed.requireSkippedCallsOpenNoConnection(t, func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		_, found, err := cache.GetStickySession(ctx, "ETH1", "jsonrpc", "base", "digest-1")
+		require.ErrorIs(t, err, ErrCacheBreakerOpen)
+		require.ErrorIs(t, err, core.StoreError)
+		require.False(t, found, "an unavailable registry is an error, never a missing claim")
+		_, err = cache.SetStickySessionIfAbsent(ctx, "ETH1", "jsonrpc", "base", "digest-1", core.StickyPin{}, time.Minute)
+		require.ErrorIs(t, err, ErrCacheBreakerOpen)
+		require.Less(t, time.Since(start), 50*time.Millisecond, "both skipped at once, not at the caller's budget")
+	}, "no skipped sticky call opened a connection")
 	require.Equal(t, float64(1), skippedGets())
 	require.Equal(t, float64(1), skippedSets())
 }
@@ -726,17 +749,9 @@ func TestRespCacheBreakerGuardsStickySessionCalls(t *testing.T) {
 func TestRespCacheBreakerGuardsEndpointObservationCalls(t *testing.T) {
 	get := &pairingtypes.EndpointObservationGet{ChainId: "ETH1", ApiInterface: "jsonrpc", EndpointId: "ep1"}
 	set := &pairingtypes.EndpointObservationSet{ChainId: "ETH1", ApiInterface: "jsonrpc", EndpointId: "ep1", PodId: "pod-a", Block: 100, TtlMs: 24000}
-	blackholed := func(t *testing.T) (*RespCache, *blackholeListener) {
-		blackhole := newBlackholeListener(t)
-		store, err := redisstore.New(redisstore.Config{Addresses: []string{blackhole.addr()}})
-		require.NoError(t, err)
-		cache := newRespCacheWithHealthInterval(store, core.DefaultPolicy(), time.Hour)
-		t.Cleanup(func() { _ = cache.Close() })
-		return cache, blackhole
-	}
-
 	t.Run("fetch failures open the read breaker, then both calls are skipped", func(t *testing.T) {
-		cache, blackhole := blackholed(t)
+		blackholed := newBlackholedRespCache(t)
+		cache := blackholed.cache
 		failedGets := failedDelta(respCacheOpObservationGet, respCacheFailureKindTimeout)
 		skippedGets, skippedSets := skippedDelta(respCacheOpObservationGet), skippedDelta(respCacheOpObservationSet)
 		for i := 0; i < respCacheBreakerThreshold; i++ {
@@ -749,25 +764,26 @@ func TestRespCacheBreakerGuardsEndpointObservationCalls(t *testing.T) {
 		require.True(t, cache.readBreaker.open.Load(), "consecutive fetch failures open the breaker")
 		require.Equal(t, float64(respCacheBreakerThreshold), failedGets())
 
-		dialsAtOpen := blackhole.accepted.Load()
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		start := time.Now()
-		reply, err := cache.GetEndpointObservation(ctx, get)
-		require.ErrorIs(t, err, ErrCacheBreakerOpen)
-		require.ErrorIs(t, err, core.StoreError)
-		require.Nil(t, reply, "an unavailable store is an error, never a miss")
-		// Unsplit store: one breaker stands behind both roles, so the publish is skipped too.
-		err = cache.SetEndpointObservation(ctx, set)
-		require.ErrorIs(t, err, ErrCacheBreakerOpen)
-		require.Less(t, time.Since(start), 50*time.Millisecond, "both skipped at once, not at the caller's budget")
-		require.Equal(t, dialsAtOpen, blackhole.accepted.Load(), "no skipped observation call opened a connection")
+		blackholed.requireSkippedCallsOpenNoConnection(t, func() {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			start := time.Now()
+			reply, err := cache.GetEndpointObservation(ctx, get)
+			require.ErrorIs(t, err, ErrCacheBreakerOpen)
+			require.ErrorIs(t, err, core.StoreError)
+			require.Nil(t, reply, "an unavailable store is an error, never a miss")
+			// Unsplit store: one breaker stands behind both roles, so the publish is skipped too.
+			err = cache.SetEndpointObservation(ctx, set)
+			require.ErrorIs(t, err, ErrCacheBreakerOpen)
+			require.Less(t, time.Since(start), 50*time.Millisecond, "both skipped at once, not at the caller's budget")
+		}, "no skipped observation call opened a connection")
 		require.Equal(t, float64(1), skippedGets())
 		require.Equal(t, float64(1), skippedSets())
 	})
 
 	t.Run("publish failures open the write breaker", func(t *testing.T) {
-		cache, blackhole := blackholed(t)
+		blackholed := newBlackholedRespCache(t)
+		cache := blackholed.cache
 		failedSets := failedDelta(respCacheOpObservationSet, respCacheFailureKindTimeout)
 		for i := 0; i < respCacheBreakerThreshold; i++ {
 			ctx, cancel := context.WithTimeout(context.Background(), common.DefaultCacheTimeout)
@@ -778,11 +794,11 @@ func TestRespCacheBreakerGuardsEndpointObservationCalls(t *testing.T) {
 		require.True(t, cache.writeBreaker.open.Load(), "consecutive publish failures open the breaker")
 		require.Equal(t, float64(respCacheBreakerThreshold), failedSets())
 
-		dialsAtOpen := blackhole.accepted.Load()
-		start := time.Now()
-		require.ErrorIs(t, cache.SetEndpointObservation(context.Background(), set), ErrCacheBreakerOpen)
-		require.Less(t, time.Since(start), 50*time.Millisecond, "a skipped publish holds no pool slot for its budget")
-		require.Equal(t, dialsAtOpen, blackhole.accepted.Load())
+		blackholed.requireSkippedCallsOpenNoConnection(t, func() {
+			start := time.Now()
+			require.ErrorIs(t, cache.SetEndpointObservation(context.Background(), set), ErrCacheBreakerOpen)
+			require.Less(t, time.Since(start), 50*time.Millisecond, "a skipped publish holds no pool slot for its budget")
+		}, "no skipped publish opened a connection")
 	})
 }
 
@@ -1052,7 +1068,12 @@ func TestRespCacheBreakerStaysOpenOnABackendSlowerThanTheBudget(t *testing.T) {
 	proxy.delay.Store(0)
 	require.Eventually(t, func() bool { return !cache.readBreaker.open.Load() }, 5*time.Second, 10*time.Millisecond,
 		"a probe within the budget closes it")
-	require.NoError(t, lookup(), "a clean miss again")
+	// The breaker is closed, so the lookup reaches the store again. It gets
+	// the budget the first lookup had, not the relay's 50ms: through the proxy,
+	// under the race detector on a loaded runner, one lookup can take longer
+	// than 50ms, and that is a store failure by design, not a breaker that
+	// stayed open.
+	require.NoError(t, lookupWithin(2*time.Second), "a clean miss again: neither skipped nor a store error")
 }
 
 // The relay path nudges a probe the moment it opens a breaker. On a backend
