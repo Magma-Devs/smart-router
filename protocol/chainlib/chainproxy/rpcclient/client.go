@@ -17,12 +17,14 @@
 package rpcclient
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"net/url"
 	"reflect"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -181,7 +183,7 @@ func (op *requestOp) wait(ctx context.Context, c *Client) (*JsonrpcMessage, erro
 			case <-c.closing:
 			}
 		}
-		op.endUnclaimedSubscription()
+		op.endUnclaimedSubscription(c)
 		return nil, ctx.Err()
 	case resp := <-op.resp:
 		return resp, op.err
@@ -192,9 +194,8 @@ func (op *requestOp) wait(ctx context.Context, c *Client) (*JsonrpcMessage, erro
 // gave up. It runs once dispatch has taken the op's timeout, or has quit: no reply for the op
 // can arrive after that, so a reply in resp is the only one there will be. Its subscription is
 // running and registered, and nobody holds it. Unsubscribe stops its forwarding and drops its
-// dispatch entry. The node is not told, as Unsubscribe never tells it: which method ends a
-// subscription on the node is the caller's to know.
-func (op *requestOp) endUnclaimedSubscription() {
+// dispatch entry, and unsubscribeOnNode tells the node, on a goroutine of its own.
+func (op *requestOp) endUnclaimedSubscription(c *Client) {
 	if op.sub == nil {
 		return
 	}
@@ -202,9 +203,83 @@ func (op *requestOp) endUnclaimedSubscription() {
 	case msg, ok := <-op.resp:
 		if ok && msg != nil && op.err == nil {
 			op.sub.Unsubscribe()
+			if method, params, known := op.nodeUnsubscribe(msg); known {
+				go c.unsubscribeOnNode(method, params)
+			}
 		}
 	default:
 	}
+}
+
+// nodeUnsubscribeTimeout bounds the unsubscribe a client sends for a subscription whose caller
+// gave up (unsubscribeOnNode).
+const nodeUnsubscribeTimeout = 5 * time.Second
+
+// nodeUnsubscribe returns the request that ends op's subscription on the node, from the
+// subscribe method and the node's reply to it, for the two shapes a shared connection carries:
+//
+//	subscribe method      sent with                   unsubscribe sent
+//	<ns>_subscribe        any params but a "query"    <ns>_unsubscribe [<the reply's result, as sent>]
+//	subscribe             {"query": q} (Tendermint)   unsubscribe {"query": q}
+//
+// Any other subscribe, and every SubscribeFlat (XRP Ledger, whose pool closes the connection
+// instead), has no request here: known is false and the node is not told.
+func (op *requestOp) nodeUnsubscribe(reply *JsonrpcMessage) (method string, params interface{}, known bool) {
+	if op.flat {
+		return "", nil, false
+	}
+	subscribeMethod := op.sub.namespace
+	switch {
+	case op.subId != "":
+		if subscribeMethod != "subscribe" {
+			return "", nil, false
+		}
+		return "unsubscribe", map[string]interface{}{"query": op.subId}, true
+	case strings.HasSuffix(subscribeMethod, subscribeMethodSuffix):
+		if len(reply.Result) == 0 || bytes.Equal(reply.Result, null) {
+			return "", nil, false
+		}
+		ns := strings.TrimSuffix(subscribeMethod, subscribeMethodSuffix)
+		return ns + unsubscribeMethodSuffix, []interface{}{reply.Result}, true
+	default:
+		return "", nil, false
+	}
+}
+
+// unsubscribeOnNode sends the node method with params and waits up to nodeUnsubscribeTimeout
+// for its reply, which it drops. It never redials: a connection that is gone took the node's
+// subscription with it. It runs on its own goroutine, so neither dispatch nor the caller that
+// gave up waits on it, and Client.Close ends it.
+func (c *Client) unsubscribeOnNode(method string, params interface{}) {
+	ctx, cancel := context.WithTimeout(context.Background(), nodeUnsubscribeTimeout)
+	defer cancel()
+	msg, err := c.newMessageArrayWithID(method, nil, params)
+	if err != nil {
+		return
+	}
+	op := newRequestOp([]json.RawMessage{msg.ID})
+	select {
+	case c.reqInit <- op:
+		err = errDead
+		if c.writeConn != nil {
+			if err = c.writeConn.writeJSON(ctx, msg); err != nil {
+				c.writeConn = nil
+			}
+		}
+		c.reqSent <- err
+	case <-ctx.Done():
+		return
+	case <-c.closing:
+		return
+	}
+	if err != nil {
+		utils.FormatTrace("rpcclient: the node was not told to end a subscription whose caller gave up",
+			utils.LogAttr("method", method),
+			utils.LogAttr("err", err),
+		)
+		return
+	}
+	_, _ = op.wait(ctx, c)
 }
 
 // DialContext creates a new RPC client, just like Dial.
