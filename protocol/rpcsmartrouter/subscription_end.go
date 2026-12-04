@@ -10,8 +10,8 @@ import (
 	zerolog "github.com/rs/zerolog"
 )
 
-// subscription_end is the one line written when a client's WebSocket subscription ends, on every
-// way out and at every log level. docs/SUBSCRIPTION-END-EVENT.md is its contract: readers parse it
+// subscription_end is the one line written when a client's WebSocket or gRPC stream subscription
+// ends, on every way out and at every log level (grpc_subscription_end.go for gRPC). docs/SUBSCRIPTION-END-EVENT.md is its contract: readers parse it
 // by schema, so a change they would have to know about bumps subscriptionEndSchema and the document
 // together.
 const (
