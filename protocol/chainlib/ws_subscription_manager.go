@@ -29,10 +29,11 @@ type WSSubscriptionManager interface {
 	//     already holds this exact subscription: it gets its existing reply again, and the
 	//     channel from its first subscribe keeps delivering.
 	//   - error: Any error that occurred, for the log and relay_end. The client is answered
-	//     with a fixed sentence (webSocketSubscribeFailureMessage) unless the error is a
-	//     refusal the manager made itself, before it chose an endpoint or sent anything
-	//     upstream, marked with NewSubscriptionRefusedByRouter: the client is told that one's
-	//     text. An endpoint's address in the error is written as [address].
+	//     with a fixed sentence (webSocketSubscribeFailureMessage). Unless errors are masked,
+	//     a refusal the manager made itself, before it chose an endpoint or sent anything
+	//     upstream, marked with NewSubscriptionRefusedByRouter, is told with its text, and an
+	//     upstream's 429 (common.StatusCodeError429) is named as rate limiting. An endpoint's
+	//     address in the error is written as [address].
 	StartSubscription(
 		ctx context.Context,
 		protocolMessage ProtocolMessage,

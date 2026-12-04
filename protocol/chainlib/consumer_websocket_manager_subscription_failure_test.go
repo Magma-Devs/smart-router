@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
@@ -94,57 +95,70 @@ func failureAnswer(t *testing.T, client *websocket.Conn, frame string) (raw, gui
 }
 
 // A WebSocket subscribe or unsubscribe that fails is answered with a sentence the router wrote and
-// the request's GUID, errors masked or not. A refusal the manager marks as the router's own
-// (SubscriptionRefusedByRouter) keeps its text, and nothing around it reaches the client. Any other
-// failure is answered with a fixed sentence: the endpoint's address and the transport's text stay
-// in the log. A failure whose text reads like the client closing its socket is answered too.
+// the request's GUID. A refusal the manager marks as the router's own (SubscriptionRefusedByRouter)
+// keeps its text, with any secret in it withheld, and nothing around it reaches the client. An
+// upstream that turned the subscribe away with 429 is named as rate limiting, in the router's words.
+// Any other failure is answered with a fixed sentence: the endpoint's address and the transport's
+// text stay in the log. A failure whose text reads like a closed socket is answered too. With errors
+// masked, every failure is answered with the fixed sentence alone.
 func TestWebSocketSubscriptionFailure_IsAnsweredWithTheRoutersSentence(t *testing.T) {
-	const endpointAddress = "10.0.0.5:8546"
+	const (
+		endpointAddress   = "192.0.2.10:7001"
+		subscribeFailed   = "could not start subscription"
+		unsubscribeFailed = "upstream unsubscribe failed"
+		unsubscribeFrame  = `{"jsonrpc":"2.0","method":"eth_unsubscribe","params":["0x1"],"id":2}`
+	)
 	refusal := NewSubscriptionRefusedByRouter(errors.New("subscription rate limit exceeded: max 10 subscriptions per minute"))
 	cases := []struct {
 		name   string
 		frame  string
 		err    error
 		answer string
+		masked string
 	}{
 		{
 			"a dial the endpoint refused", subscribeFrame,
 			fmt.Errorf("failed to get WebSocket connection: failed to dial WebSocket %s: dial tcp %s: connect: connection refused", endpointAddress, endpointAddress),
-			"could not start subscription",
+			subscribeFailed, subscribeFailed,
 		},
 		{
 			"a name that does not resolve", subscribeFrame,
-			errors.New("failed to get WebSocket connection: failed to dial WebSocket node.internal:8546: dial tcp: lookup node.internal: no such host"),
-			"could not start subscription",
+			errors.New("failed to get WebSocket connection: failed to dial WebSocket upstream.invalid:7001: dial tcp: lookup upstream.invalid: no such host"),
+			subscribeFailed, subscribeFailed,
 		},
 		{
 			"the endpoint's own refusal", subscribeFrame,
-			errors.New("failed to create upstream subscription: upstream rejected subscribe: upstream 10.0.0.5:8546 is not available"),
-			"could not start subscription",
+			errors.New("failed to create upstream subscription: upstream rejected subscribe: upstream 192.0.2.10:7001 is not available"),
+			subscribeFailed, subscribeFailed,
 		},
 		{
 			"an upstream socket that closed", subscribeFrame,
 			errors.New("failed to create upstream subscription: websocket: close 1006 (abnormal closure): unexpected EOF"),
-			"could not start subscription",
+			subscribeFailed, subscribeFailed,
+		},
+		{
+			"an upstream that turned the connection away with 429", subscribeFrame,
+			fmt.Errorf("failed to get WebSocket connection: failed to dial WebSocket %s: %w", endpointAddress, &common.RateLimitedError{RetryAfter: 2 * time.Second}),
+			"could not start subscription ErrMsg: the upstream is rate limiting subscriptions (HTTP status 429 Too Many Requests)", subscribeFailed,
 		},
 		{
 			"the router's own refusal", subscribeFrame, refusal,
-			"could not start subscription ErrMsg: subscription rate limit exceeded: max 10 subscriptions per minute",
+			"could not start subscription ErrMsg: subscription rate limit exceeded: max 10 subscriptions per minute", subscribeFailed,
 		},
 		{
 			"the router's own refusal inside text naming an endpoint", subscribeFrame,
 			fmt.Errorf("attempt on %s: %w", endpointAddress, refusal),
-			"could not start subscription ErrMsg: subscription rate limit exceeded: max 10 subscriptions per minute",
+			"could not start subscription ErrMsg: subscription rate limit exceeded: max 10 subscriptions per minute", subscribeFailed,
 		},
 		{
-			"an unsubscribe the endpoint did not confirm", `{"jsonrpc":"2.0","method":"eth_unsubscribe","params":["0x1"],"id":2}`,
-			fmt.Errorf("upstream unsubscribe failed: write tcp 10.0.0.9:51234->%s: write: broken pipe", endpointAddress),
-			"upstream unsubscribe failed",
+			"an unsubscribe the endpoint did not confirm", unsubscribeFrame,
+			fmt.Errorf("upstream unsubscribe failed: write tcp 192.0.2.20:51234->%s: write: broken pipe", endpointAddress),
+			unsubscribeFailed, unsubscribeFailed,
 		},
 		{
 			"an unsubscribe the router refused", `{"jsonrpc":"2.0","method":"eth_unsubscribe","params":[],"id":2}`,
 			NewSubscriptionRefusedByRouter(errors.New("failed to extract subscription ID: no params")),
-			"failed to extract subscription ID: no params",
+			"failed to extract subscription ID: no params", unsubscribeFailed,
 		},
 	}
 	for _, masked := range []string{"false", "true"} {
@@ -157,11 +171,26 @@ func TestWebSocketSubscriptionFailure_IsAnsweredWithTheRoutersSentence(t *testin
 				manager := failingSubscriptionManager{subscribeErr: c.err, unsubscribeErr: c.err}
 				raw, guid, message := failureAnswer(t, dialFailingSubscriptions(t, manager), c.frame)
 				require.NotEmpty(t, guid, "the answer carries the request's GUID: %s", raw)
-				require.Equal(t, c.answer, message, raw)
-				for _, text := range []string{"10.0.0.5", "8546", "node.internal", "10.0.0.9", "not available", "broken pipe"} {
+				want := c.answer
+				if masked == "true" {
+					want = c.masked
+				}
+				require.Equal(t, want, message, raw)
+				for _, text := range []string{"192.0.2.10", "7001", "upstream.invalid", "192.0.2.20", "not available", "broken pipe", "retry after"} {
 					require.NotContains(t, raw, text)
 				}
 			})
 		}
 	}
+}
+
+// A refusal's sentence can quote the client's request, so a url in it is withheld as a secret is in
+// every answer the router writes (utils.RedactSecrets).
+func TestWebSocketSubscriptionFailure_ARefusalsSecretsAreWithheld(t *testing.T) {
+	const key = "0123456789abcdef0123456789abcdef"
+	manager := failingSubscriptionManager{subscribeErr: NewSubscriptionRefusedByRouter(
+		fmt.Errorf("the subscribe request cannot be built: params name wss://rpc.example.invalid/v3/%s", key))}
+	raw, _, message := failureAnswer(t, dialFailingSubscriptions(t, manager), subscribeFrame)
+	require.True(t, strings.HasPrefix(message, "could not start subscription ErrMsg: the subscribe request cannot be built: params name "), raw)
+	require.NotContains(t, raw, key)
 }

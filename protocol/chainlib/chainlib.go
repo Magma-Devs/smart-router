@@ -180,10 +180,10 @@ type GRPCSubscriptionManager interface {
 
 // SubscriptionRefusedByRouter is what a WSSubscriptionManager returns for a subscribe or an
 // unsubscribe it refused itself, before it chose an endpoint or sent anything upstream: params it
-// does not send, a limit the client is at, or no endpoint configured for subscriptions. Its text is
-// the router's own, so the WebSocket client is answered with it. Any other failure is answered with
-// a fixed sentence, and its reason goes to the log and relay_end only
-// (webSocketSubscribeFailureMessage). Wrap only an error whose text the router wrote from the
+// does not send, a limit the client is at, or no endpoint configured or left for subscriptions. Its
+// text is the router's own, so the WebSocket client is answered with it, unless errors are masked.
+// Any other failure is answered with a fixed sentence, and its reason goes to the log and relay_end
+// only (webSocketSubscribeFailureMessage). Wrap only an error whose text the router wrote from the
 // client's request and its own state, never one an endpoint's dial or answer produced.
 type SubscriptionRefusedByRouter struct {
 	err error

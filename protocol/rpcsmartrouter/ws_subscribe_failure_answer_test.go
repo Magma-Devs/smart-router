@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -16,6 +17,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcclient"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils"
 	"github.com/stretchr/testify/require"
@@ -54,6 +56,15 @@ func resettingNode(t *testing.T) (string, []string) {
 	_, port, err := net.SplitHostPort(host)
 	require.NoError(t, err)
 	return "ws://" + host, []string{host, ":" + port}
+}
+
+// requireNoAddress fails when text holds any of addresses as a whole: not followed by a letter, a
+// digit or an underscore, so the port in "127.0.0.1:1" is not matched inside a longer one.
+func requireNoAddress(t *testing.T, text string, addresses []string, msg string) {
+	t.Helper()
+	for _, address := range addresses {
+		require.NotRegexp(t, regexp.QuoteMeta(address)+`\b`, text, msg)
+	}
 }
 
 // subscriptionFailureEnvelope reads the {"Error_Received": ...} frame a failed subscribe or
@@ -97,8 +108,9 @@ func requestLines(seen int, guid string) []string {
 func TestWebSocketSubscribeFailure_TheClientIsAnsweredWithTheRoutersSentence(t *testing.T) {
 	type endpoint struct {
 		url string
-		// address is every spelling of the endpoint's address the reason could carry. The client's
-		// own address is 127.0.0.1 too, so an address on the loopback is spelled with its port.
+		// address is every spelling of the endpoint's address the reason could carry, each matched
+		// as a whole (requireNoAddress). The client's own address is 127.0.0.1 too, so an address on
+		// the loopback is spelled with its port.
 		address []string
 		// answer is text from the endpoint's own answer, which only the log and relay_end keep.
 		answer []string
@@ -118,16 +130,16 @@ func TestWebSocketSubscribeFailure_TheClientIsAnsweredWithTheRoutersSentence(t *
 		// redacted marks a reason that names an address, so relay_end writes it [address].
 		redacted bool
 	}{
+		// Port 1 is closed and is never a port the system hands a socket of this test, the client's
+		// or the listener's, whose addresses are in the request's log lines.
 		{"an IP nothing listens on", func(t *testing.T) endpoint {
-			port := strconv.Itoa(closedLocalPort(t))
-			return endpoint{url: "ws://127.0.0.1:" + port, address: []string{"127.0.0.1:" + port, ":" + port}}
+			return endpoint{url: "ws://127.0.0.1:1", address: []string{"127.0.0.1:1"}}
 		}, true},
 		{"a name nothing listens on", func(t *testing.T) endpoint {
-			port := strconv.Itoa(closedLocalPort(t))
-			return endpoint{url: "ws://localhost:" + port, address: []string{"localhost", ":" + port}}
+			return endpoint{url: "ws://localhost:1", address: []string{"localhost", "127.0.0.1:1", "[::1]:1"}}
 		}, true},
 		{"a name that does not resolve", func(t *testing.T) endpoint {
-			return endpoint{url: "ws://subscribe-node.invalid:8546", address: []string{"subscribe-node.invalid", "8546"}}
+			return endpoint{url: "ws://subscribe-node.invalid:7002", address: []string{"subscribe-node.invalid", "7002"}}
 		}, true},
 		{"an endpoint that turns the connection away", func(t *testing.T) endpoint {
 			node, address := mockNode(t)
@@ -140,8 +152,8 @@ func TestWebSocketSubscribeFailure_TheClientIsAnsweredWithTheRoutersSentence(t *
 		}, true},
 		{"an endpoint that refuses the subscribe naming an address", func(t *testing.T) endpoint {
 			node, address := mockNode(t)
-			node.subscribeRefusal.Store(&rpcclient.JsonError{Code: -32000, Message: "upstream 10.20.30.40:8545 is not available"})
-			return endpoint{url: node.URL(), address: address, answer: []string{"10.20.30.40", "not available"}}
+			node.subscribeRefusal.Store(&rpcclient.JsonError{Code: -32000, Message: "upstream 192.0.2.30:7003 is not available"})
+			return endpoint{url: node.URL(), address: address, answer: []string{"192.0.2.30", "not available"}}
 		}, true},
 	}
 	for _, c := range cases {
@@ -157,8 +169,9 @@ func TestWebSocketSubscribeFailure_TheClientIsAnsweredWithTheRoutersSentence(t *
 			frame := relayEndExchange(t, client, `{"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":["newHeads"]}`)
 			guid, message := subscriptionFailureEnvelope(t, frame)
 			require.Equal(t, "could not start subscription", message, "the client is told the router's sentence: %s", frame)
-			for _, text := range append(append([]string{}, node.address...), node.answer...) {
-				require.NotContains(t, frame, text, "the client frame carries the endpoint's address or text")
+			requireNoAddress(t, frame, node.address, "the client frame names the endpoint")
+			for _, text := range node.answer {
+				require.NotContains(t, frame, text, "the client frame carries the endpoint's text")
 			}
 
 			events := newRelayEndsSince(read, seen)
@@ -170,9 +183,7 @@ func TestWebSocketSubscribeFailure_TheClientIsAnsweredWithTheRoutersSentence(t *
 			lines := requestLines(seenLines, guid)
 			require.GreaterOrEqual(t, len(lines), 3, "the request's log lines: %v", lines)
 			for _, line := range lines {
-				for _, address := range node.address {
-					require.NotContains(t, line, address, "a log line of the request names the endpoint")
-				}
+				requireNoAddress(t, line, node.address, "a log line of the request names the endpoint")
 			}
 		})
 	}
@@ -180,17 +191,72 @@ func TestWebSocketSubscribeFailure_TheClientIsAnsweredWithTheRoutersSentence(t *
 
 // A subscribe the router refuses itself, before it chooses an endpoint, keeps the answer it always
 // had: the client learns what to change. Here the params name no subscription the router can send.
+// With errors masked, the client is told the fixed sentence alone.
 func TestWebSocketSubscribeFailure_TheRoutersOwnRefusalKeepsItsSentence(t *testing.T) {
-	node := newMockSubscriptionServer()
-	node.messageInterval = time.Hour
-	t.Cleanup(node.Close)
-	manager := newRelayEndSubscriptionManager(t, "ETH1", node.URL())
+	for masked, want := range map[string]string{
+		"false": `could not start subscription ErrMsg: the subscribe request cannot be built: a params object names its subscription with a string "query"`,
+		"true":  "could not start subscription",
+	} {
+		t.Run("masked="+masked, func(t *testing.T) {
+			previous := metrics.ReturnMaskedErrors
+			metrics.ReturnMaskedErrors = masked
+			t.Cleanup(func() { metrics.ReturnMaskedErrors = previous })
+			node := newMockSubscriptionServer()
+			node.messageInterval = time.Hour
+			t.Cleanup(node.Close)
+			manager := newRelayEndSubscriptionManager(t, "ETH1", node.URL())
+			dial := serveRelayEndSubscriptions(t, newRelayEndServer(t, "ETH1", spectypes.APIInterfaceJsonRPC, ethJsonRPCParser(t)), manager)
+
+			frame := relayEndExchange(t, dial(), `{"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":{"topic":"newHeads"}}`)
+			_, message := subscriptionFailureEnvelope(t, frame)
+			require.Equal(t, want, message)
+			require.Empty(t, node.ObservedMethods(), "the router refused it before sending anything")
+		})
+	}
+}
+
+// A chain whose WebSocket endpoints are all gone from selection refuses the subscribe itself, and
+// the client is told that no endpoint is available, as the router words it.
+func TestWebSocketSubscribeFailure_NoEndpointLeftIsTold(t *testing.T) {
+	manager := NewDirectWSSubscriptionManager(getTestMetricsManager(), spectypes.APIInterfaceJsonRPC, "ETH1", spectypes.APIInterfaceJsonRPC, nil, nil, nil, nil)
+	t.Cleanup(manager.Close)
 	dial := serveRelayEndSubscriptions(t, newRelayEndServer(t, "ETH1", spectypes.APIInterfaceJsonRPC, ethJsonRPCParser(t)), manager)
 
-	frame := relayEndExchange(t, dial(), `{"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":{"topic":"newHeads"}}`)
+	frame := relayEndExchange(t, dial(), `{"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":["newHeads"]}`)
 	_, message := subscriptionFailureEnvelope(t, frame)
-	require.Equal(t, `could not start subscription ErrMsg: the subscribe request cannot be built: a params object names its subscription with a string "query"`, message)
-	require.Empty(t, node.ObservedMethods(), "the router refused it before sending anything")
+	require.Equal(t, "could not start subscription ErrMsg: failed to select WebSocket endpoint: no WebSocket endpoints available (primary and backup both exhausted)", message)
+}
+
+// An endpoint that turns the WebSocket connection away with 429 makes the subscribe fail, and the
+// client is told the upstream is rate limiting subscriptions, with the status, in the router's words.
+// Nothing else from the endpoint reaches the client; relay_end keeps the reason.
+func TestWebSocketSubscribeFailure_AnUpstreamRateLimitIsNamed(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "slow down, quota 7f3a exceeded", http.StatusTooManyRequests)
+	}))
+	t.Cleanup(server.Close)
+	host := strings.TrimPrefix(server.URL, "http://")
+	_, port, err := net.SplitHostPort(host)
+	require.NoError(t, err)
+
+	read := captureRelayEnds(t)
+	manager := newRelayEndSubscriptionManager(t, "ETH1", "ws://"+host)
+	dial := serveRelayEndSubscriptions(t, newRelayEndServer(t, "ETH1", spectypes.APIInterfaceJsonRPC, ethJsonRPCParser(t)), manager)
+
+	seen := len(read())
+	frame := relayEndExchange(t, dial(), `{"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":["newHeads"]}`)
+	_, message := subscriptionFailureEnvelope(t, frame)
+	require.Equal(t, "could not start subscription ErrMsg: the upstream is rate limiting subscriptions (HTTP status 429 Too Many Requests)", message)
+	require.Contains(t, strings.ToLower(frame), "too many requests")
+	requireNoAddress(t, frame, []string{":" + port}, "the client frame names the endpoint")
+	for _, text := range []string{"7f3a", "retry after"} {
+		require.NotContains(t, frame, text)
+	}
+	events := newRelayEndsSince(read, seen)
+	require.Len(t, events, 1, "one relay_end for the subscribe")
+	require.Contains(t, events[0], "429", "relay_end keeps the reason: %s", events[0])
+	requireNoAddress(t, events[0], []string{":" + port}, "relay_end names the endpoint")
 }
 
 // Every subscribe and unsubscribe the manager refuses itself, before it chooses an endpoint, is
@@ -253,6 +319,11 @@ func TestWebSocketSubscriptionRefusals_AreMarkedAsTheRoutersOwn(t *testing.T) {
 			_ = unsubscribe(manager, []interface{}{"0x1"})
 			return unsubscribe(manager, []interface{}{"0x1"})
 		}, "unsubscribe rate limit exceeded"},
+		{"no endpoint left to choose", func(t *testing.T) error {
+			manager := NewDirectWSSubscriptionManager(getTestMetricsManager(), "jsonrpc", "ETH1", "jsonrpc", nil, nil, nil, nil)
+			t.Cleanup(manager.Close)
+			return subscribe(manager, []interface{}{"newHeads"})
+		}, "no WebSocket endpoints available"},
 		{"an unsubscribe on a chain with no WebSocket endpoint", func(t *testing.T) error {
 			return unsubscribe(NewNoOpWSSubscriptionManager("ETH1", "jsonrpc"), []interface{}{"0x1"})
 		}, "WebSocket subscriptions not available"},
@@ -326,13 +397,13 @@ func TestWebSocketUnsubscribeFailure_TheClientIsAnsweredWithTheRoutersSentence(t
 	frame := relayEndExchange(t, client, `{"jsonrpc":"2.0","id":2,"method":"eth_unsubscribe","params":["`+id+`"]}`)
 	guid, message := subscriptionFailureEnvelope(t, frame)
 	require.Equal(t, "upstream unsubscribe failed", message, "the client is told the router's sentence: %s", frame)
-	require.NotContains(t, frame, ":"+port)
+	requireNoAddress(t, frame, []string{":" + port}, "the client frame names the endpoint")
 
 	events := newRelayEndsSince(read, seen)
 	require.Len(t, events, 1, "one relay_end for the unsubscribe")
 	require.Contains(t, events[0], "[address]", "relay_end keeps the reason, with the address replaced: %s", events[0])
 	for _, line := range requestLines(seenLines, guid) {
-		require.NotContains(t, line, ":"+port, "a log line of the request names the endpoint")
+		requireNoAddress(t, line, []string{":" + port}, "a log line of the request names the endpoint")
 	}
 	require.Eventually(t, func() bool { return manager.totalSubscriptions.Load() == 0 }, 5*time.Second, 5*time.Millisecond,
 		"the client's subscription ends")

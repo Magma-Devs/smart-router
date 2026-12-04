@@ -1231,7 +1231,9 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 	if err != nil {
 		dwsm.settlePendingSubscription(hashedParams, false)
 		dwsm.metricsManager.SetFailedWsSubscriptionRequestMetric(dwsm.chainID, dwsm.apiInterface)
-		return nil, nil, fmt.Errorf("failed to select WebSocket endpoint: %w", err)
+		// Selection's one error is its own sentence that no endpoint is left (selectUntriedEndpoint),
+		// which names none, so the client is told it.
+		return nil, nil, chainlib.NewSubscriptionRefusedByRouter(fmt.Errorf("failed to select WebSocket endpoint: %w", err))
 	}
 
 	// Subscribe upstream there, or on the next endpoint while one cannot take the

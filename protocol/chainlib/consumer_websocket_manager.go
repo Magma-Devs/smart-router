@@ -198,33 +198,61 @@ func (cwm *ConsumerWebsocketManager) failedFrame(relayResult *common.RelayResult
 }
 
 // The sentences a WebSocket client is answered with when its subscribe or its unsubscribe fails for
-// a reason other than the router's own refusal (SubscriptionRefusedByRouter). The reason goes to the
-// connection's log lines and to relay_end, under the request's GUID, which the answer carries.
+// a reason other than the router's own refusal (SubscriptionRefusedByRouter), and every time when
+// errors are masked. The reason goes to the connection's log lines and to relay_end, under the
+// request's GUID, which the answer carries.
 const (
 	webSocketSubscribeFailedMessage   = "could not start subscription"
 	webSocketUnsubscribeFailedMessage = "upstream unsubscribe failed"
 )
 
+// webSocketSubscribeRateLimitedMessage is what a client whose subscribe an upstream turned away with
+// 429 is told, after webSocketSubscribeFailedMessage: the router's sentence, with the status the
+// upstream answered, so the client knows to back off. Nothing else from the upstream's answer goes in.
+const webSocketSubscribeRateLimitedMessage = "the upstream is rate limiting subscriptions (HTTP status 429 Too Many Requests)"
+
 // webSocketSubscribeFailureMessage is the text a WebSocket client is answered with when its
-// subscribe could not start with err. A refusal the router made itself (SubscriptionRefusedByRouter)
-// keeps the answer it always had, the refusal's sentence after webSocketSubscribeFailedMessage, so
-// the client learns what to change. Any other failure is answered with
-// webSocketSubscribeFailedMessage alone: whatever the endpoint or the transport said stays in the
-// log and in relay_end.
+// subscribe could not start with err:
+//   - a refusal the router made itself (SubscriptionRefusedByRouter) keeps the answer it always had,
+//     the refusal's sentence after webSocketSubscribeFailedMessage, so the client learns what to
+//     change;
+//   - an upstream that turned the subscribe away with 429 (common.StatusCodeError429) is named as
+//     rate limiting, in the router's words (webSocketSubscribeRateLimitedMessage);
+//   - any other failure is answered with webSocketSubscribeFailedMessage alone: whatever the
+//     endpoint or the transport said stays in the log and in relay_end.
+//
+// With errors masked, every failure is answered with webSocketSubscribeFailedMessage alone.
 func webSocketSubscribeFailureMessage(err error) string {
+	if webSocketFailureDetailMasked() {
+		return webSocketSubscribeFailedMessage
+	}
 	if refusal, ok := routerSubscriptionRefusal(err); ok {
 		return fmt.Sprintf("%s ErrMsg: %s", webSocketSubscribeFailedMessage, refusal)
+	}
+	if errors.Is(err, common.StatusCodeError429) {
+		return fmt.Sprintf("%s ErrMsg: %s", webSocketSubscribeFailedMessage, webSocketSubscribeRateLimitedMessage)
 	}
 	return webSocketSubscribeFailedMessage
 }
 
 // webSocketUnsubscribeFailureMessage is webSocketSubscribeFailureMessage for an unsubscribe: the
-// router's refusal as written, and webSocketUnsubscribeFailedMessage for anything else.
+// router's refusal as written, and webSocketUnsubscribeFailedMessage for anything else and for
+// every failure when errors are masked.
 func webSocketUnsubscribeFailureMessage(err error) string {
+	if webSocketFailureDetailMasked() {
+		return webSocketUnsubscribeFailedMessage
+	}
 	if refusal, ok := routerSubscriptionRefusal(err); ok {
 		return refusal
 	}
 	return webSocketUnsubscribeFailedMessage
+}
+
+// webSocketFailureDetailMasked reports whether errors are masked (metrics.ReturnMaskedErrors), in
+// which case a failed subscribe or unsubscribe is answered with the fixed sentence alone, never a
+// refusal's detail.
+func webSocketFailureDetailMasked() bool {
+	return metrics.ReturnMaskedErrors != "false"
 }
 
 // routerSubscriptionRefusal is the sentence of a refusal the router made itself
@@ -241,8 +269,8 @@ func routerSubscriptionRefusal(err error) (string, bool) {
 // subscriptionFailureFrame is the frame that answers a subscribe or an unsubscribe that failed with
 // err, and it writes the request's failure lines with err, as every failed frame does. The frame is
 // the {"Error_Received": ...} envelope these requests have always been answered with, holding the
-// request's GUID and clientMessage, a sentence the router wrote (webSocketSubscribeFailureMessage):
-// the sentence is kept when errors are masked as well, as a listener's own refusals keep theirs.
+// request's GUID and clientMessage, a sentence the router wrote (webSocketSubscribeFailureMessage),
+// which is the fixed sentence alone when errors are masked.
 func (cwm *ConsumerWebsocketManager) subscriptionFailureFrame(err error, clientMessage, msgSeed, loggedRequest string, timeTaken time.Duration) []byte {
 	cwm.rpcConsumerLogs.LogRequestAndResponse(cwm.apiInterface+" ws msg", true, "ws", cwm.websocketConn.LocalAddr().String(), loggedRequest, "", msgSeed, timeTaken, err)
 	frame, marshalErr := json.Marshal(map[string]string{"Error_Received": cwm.rpcConsumerLogs.GetUniqueGuidResponseWithMessage(err, clientMessage, msgSeed)})
