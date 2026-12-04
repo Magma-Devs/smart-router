@@ -190,7 +190,7 @@ func TestVerificationEnd_StartupVerdictPerProvider(t *testing.T) {
 	require.Len(t, event.Providers, 3)
 
 	passing := event.providerOf(t, "node-good")
-	require.Equal(t, "static", passing.Tier)
+	require.Equal(t, "primary", passing.Tier)
 	require.Equal(t, "admitted", passing.Verdict)
 	require.Nil(t, passing.RefusedBy)
 	require.Nil(t, passing.Reason)
@@ -205,6 +205,7 @@ func TestVerificationEnd_StartupVerdictPerProvider(t *testing.T) {
 
 	failing := event.providerOf(t, "node-wrong-chain")
 	fingerprint := metrics.URLFingerprint(wrongChainURL)
+	require.Equal(t, "primary", failing.Tier)
 	require.Equal(t, "refused", failing.Verdict)
 	require.Equal(t, "chain-id", *failing.RefusedBy)
 	require.Equal(t, "mismatch", *failing.Reason)

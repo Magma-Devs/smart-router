@@ -29,6 +29,12 @@ const (
 	providerVerdictRefused  = "refused"
 )
 
+// A provider's tier as the event names it: primary or backup, as config_effective names them.
+var verificationEndTierNames = map[reverifyTier]string{
+	reverifyTierStatic: "primary",
+	reverifyTierBackup: "backup",
+}
+
 // The serving tier the run leaves the listener on, as smartrouter_endpoint_serving_tier publishes it.
 var servingTierNames = map[int]string{
 	metrics.ServingTierPrimary:  "primary",
@@ -206,7 +212,7 @@ type verificationEndProvider struct {
 }
 
 func newVerificationEndProvider(p *routersession.RPCStaticProviderEndpoint, tier reverifyTier, run providerRun, refusal error) *verificationEndProvider {
-	provider := &verificationEndProvider{id: p.Name, tier: tier.String(), verdict: providerVerdictAdmitted, duration: run.duration}
+	provider := &verificationEndProvider{id: p.Name, tier: verificationEndTierNames[tier], verdict: providerVerdictAdmitted, duration: run.duration}
 	if refusal != nil {
 		provider.verdict = providerVerdictRefused
 		provider.refusedBy = chainlib.FailedCheck(refusal)
