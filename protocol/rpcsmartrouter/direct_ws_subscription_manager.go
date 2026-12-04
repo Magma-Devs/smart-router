@@ -233,8 +233,6 @@ type DirectWSSubscriptionManager struct {
 	// Active subscriptions keyed by hashedParams
 	activeSubscriptions map[string]*directActiveSubscription
 
-	// endpointNames names each endpoint's provider for relay_end (SetEndpointNames).
-	endpointNames subscriptionEndpointNames
 	// errorFrameReporter writes the relay_end of an error frame a node sends on an open
 	// subscription (SetErrorFrameReporter; PRD §5.7, MAG-5598). Nil until the server sets it.
 	errorFrameReporter atomic.Pointer[subscriptionErrorFrameReporter]
@@ -625,7 +623,7 @@ func (dwsm *DirectWSSubscriptionManager) subscribeRefusalVerdict(err error) (ver
 func (dwsm *DirectWSSubscriptionManager) holdOffSubscribeEndpoint(url string, retryAfter time.Duration) {
 	heldFor := dwsm.holdoffs().RecordRateLimit(url, url, retryAfter)
 	utils.FormatDebug("DirectWS: subscribe rate-limited by upstream, holding endpoint off",
-		utils.LogAttr("endpoint", sanitizeEndpointURL(url)),
+		utils.LogAttr("endpoint", dwsm.endpointNames.logName(url)),
 		utils.LogAttr("holdoff", heldFor.String()),
 	)
 }
@@ -649,7 +647,7 @@ func (dwsm *DirectWSSubscriptionManager) subscriptionHoldoffs() *holdoff.Registr
 func (dwsm *DirectWSSubscriptionManager) holdOffSubscriptionsOn(url string) {
 	heldFor := dwsm.subscriptionHoldoffs().RecordRateLimit(url, url, 0)
 	utils.FormatDebug("DirectWS: the node serves as many subscribing clients as it allows, holding it off for subscriptions",
-		utils.LogAttr("endpoint", sanitizeEndpointURL(url)),
+		utils.LogAttr("endpoint", dwsm.endpointNames.logName(url)),
 		utils.LogAttr("holdoff", heldFor.String()),
 	)
 }
@@ -682,6 +680,7 @@ func (dwsm *DirectWSSubscriptionManager) GetOrCreatePool(nodeUrl *common.NodeUrl
 	pool, exists := dwsm.upstreamPools[nodeUrl.Url]
 	if !exists {
 		pool = NewUpstreamWSPoolWithConfig(nodeUrl, dwsm.config)
+		pool.nameAs(dwsm.endpointNames.name(nodeUrl.Url), dwsm.endpointNames.logName(nodeUrl.Url))
 		pool.departed = dwsm.departs(nodeUrl.Url)
 		// An XRP Ledger node's pushes name no subscription, so each subscription takes a
 		// connection of its own (see rippledConvention).
@@ -1255,7 +1254,7 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 	selectedEndpoint, err = dwsm.subscribeWithFailover(ctx, clientKey, selectedEndpoint, isWrite, func(_ context.Context, endpoint *common.NodeUrl) (err error) {
 		utils.FormatTrace("DirectWS: creating new upstream subscription",
 			utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
-			utils.LogAttr("endpoint", sanitizeEndpointURL(endpoint.Url)),
+			utils.LogAttr("endpoint", dwsm.endpointNames.logName(endpoint.Url)),
 		)
 		startTime := time.Now()
 		// relay_end names the endpoint by provider, so the error it records, and the one this
@@ -1320,7 +1319,7 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 	})
 	utils.FormatTrace("DirectWS: stored sticky session",
 		utils.LogAttr("clientKey", clientKey),
-		utils.LogAttr("endpoint", sanitizeEndpointURL(selectedEndpoint.Url)),
+		utils.LogAttr("endpoint", dwsm.endpointNames.logName(selectedEndpoint.Url)),
 	)
 
 	// Generate router subscription ID (for EVM deduplication)
@@ -2296,8 +2295,8 @@ func (dwsm *DirectWSSubscriptionManager) retireConnectionOnUpstreamError(activeS
 	}
 	conn.MarkUnhealthy(err)
 	utils.FormatInfo("DirectWS: upstream connection marked dead, the pool will reconnect with backoff",
-		utils.LogAttr("endpoint", conn.sanitizedURL),
-		utils.LogAttr("error", err.Error()),
+		utils.LogAttr("endpoint", dwsm.endpointNames.logName(conn.endpoint)),
+		utils.LogAttr("error", dwsm.endpointNames.namedError(err, conn.endpoint).Error()),
 	)
 }
 
@@ -2361,7 +2360,7 @@ func (dwsm *DirectWSSubscriptionManager) handleUpstreamDisconnect(
 	// connection dropped by then, as a reconnect that failed.
 	if !activeSub.upstreamPool.exclusive {
 		if err := activeSub.upstreamPool.ReconnectWithBackoff(ctx); err != nil {
-			utils.FormatError("DirectWS: reconnection failed, cleaning up subscription", err,
+			utils.FormatError("DirectWS: reconnection failed, cleaning up subscription", dwsm.endpointNames.namedError(err, activeSub.upstreamPool.nodeUrl.Url),
 				utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
 			)
 			dwsm.giveUpSubscription(hashedParams, activeSub)
@@ -2386,7 +2385,7 @@ func (dwsm *DirectWSSubscriptionManager) handleUpstreamDisconnect(
 	}
 	conn, err := activeSub.upstreamPool.ReserveReplacementConnection(ctx)
 	if err != nil {
-		utils.FormatError("DirectWS: failed to get connection after reconnect", err,
+		utils.FormatError("DirectWS: failed to get connection after reconnect", dwsm.endpointNames.namedError(err, activeSub.upstreamPool.nodeUrl.Url),
 			utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
 		)
 		dwsm.giveUpSubscription(hashedParams, activeSub)
@@ -2400,7 +2399,7 @@ func (dwsm *DirectWSSubscriptionManager) handleUpstreamDisconnect(
 		// A re-subscribe the node refuses is a refused subscribe (PRD §5.7, MAG-5598): counted. The
 		// url's health stays as it was: the restore never scored a refusal.
 		dwsm.countRefusedSubscribe(activeSub.subscribeMethod, activeSub.isWrite, err)
-		utils.FormatError("DirectWS: failed to restore subscription", err,
+		utils.FormatError("DirectWS: failed to restore subscription", dwsm.endpointNames.namedError(err, activeSub.upstreamPool.nodeUrl.Url),
 			utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
 		)
 		dwsm.giveUpSubscription(hashedParams, activeSub)

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
 	"github.com/magma-Devs/smart-router/protocol/qos"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
@@ -1364,7 +1365,7 @@ func (cswp *ConsumerSessionsWithProvider) fetchEndpointConnectionFromConsumerSes
 				continue
 			}
 			if mode == endpointPickReconnectDisabled && !enabled {
-				utils.FormatDebug("retrying to connect to disabled endpoint", utils.LogAttr("endpoint", endpoint.NetworkAddress), utils.LogAttr("provider", cswp.PublicAddress), utils.LogAttr("GUID", ctx))
+				utils.FormatDebug("retrying to connect to disabled endpoint", utils.LogAttr("endpoint", metrics.NodeLogName(cswp.PublicAddress, endpoint.NetworkAddress)), utils.LogAttr("provider", cswp.PublicAddress), utils.LogAttr("GUID", ctx))
 			}
 			// connectEndpoint tries to get an existing connection or creates a new one.
 			// Uses explicit lock scopes to avoid holding lock during network calls.
@@ -1394,14 +1395,14 @@ func (cswp *ConsumerSessionsWithProvider) fetchEndpointConnectionFromConsumerSes
 					// instead of panicking the relay goroutine.
 					if len(endpoint.DirectConnections) > 0 && endpoint.DirectConnections[0] != nil {
 						utils.FormatTrace("using direct RPC connection",
-							utils.LogAttr("url", endpoint.DirectConnections[0].GetURL()),
+							utils.LogAttr("endpoint", metrics.NodeLogName(cswp.PublicAddress, endpoint.DirectConnections[0].GetURL())),
 							utils.LogAttr("protocol", endpoint.DirectConnections[0].GetProtocol()),
 							utils.LogAttr("GUID", ctx),
 						)
 						return nil, true
 					}
 					utils.FormatWarning("direct RPC endpoint has no connection object", nil,
-						utils.LogAttr("endpoint", endpoint.NetworkAddress),
+						utils.LogAttr("endpoint", metrics.NodeLogName(cswp.PublicAddress, endpoint.NetworkAddress)),
 						utils.LogAttr("GUID", ctx),
 					)
 					return nil, false
@@ -1427,7 +1428,7 @@ func (cswp *ConsumerSessionsWithProvider) fetchEndpointConnectionFromConsumerSes
 						// Log cleanup for visibility
 						utils.FormatDebug("Cleaning up dead connection",
 							utils.LogAttr("provider", cswp.PublicAddress),
-							utils.LogAttr("endpoint", endpoint.NetworkAddress),
+							utils.LogAttr("endpoint", metrics.NodeLogName(cswp.PublicAddress, endpoint.NetworkAddress)),
 							utils.LogAttr("reason", func() string {
 								if conn.disconnected {
 									return "marked disconnected"
@@ -1446,7 +1447,7 @@ func (cswp *ConsumerSessionsWithProvider) fetchEndpointConnectionFromConsumerSes
 					endpoint.Connections = cleanedConnections
 					utils.FormatDebug("Cleaned up dead connections",
 						utils.LogAttr("provider", cswp.PublicAddress),
-						utils.LogAttr("endpoint", endpoint.NetworkAddress),
+						utils.LogAttr("endpoint", metrics.NodeLogName(cswp.PublicAddress, endpoint.NetworkAddress)),
 						utils.LogAttr("removedCount", deadConnectionCount),
 						utils.LogAttr("remainingCount", len(cleanedConnections)),
 						utils.LogAttr("GUID", ctx))
@@ -1458,7 +1459,7 @@ func (cswp *ConsumerSessionsWithProvider) fetchEndpointConnectionFromConsumerSes
 					if endpointConnection.Client != nil && endpointConnection.connection != nil && !endpointConnection.disconnected {
 						// Check if the endpoint is not blocked
 						if endpointConnection.blockListed.Load() {
-							utils.FormatDebug("Skipping provider's endpoint as its block listed", utils.LogAttr("address", endpoint.NetworkAddress), utils.LogAttr("PublicAddress", cswp.PublicAddress), utils.LogAttr("GUID", ctx))
+							utils.FormatDebug("Skipping provider's endpoint as its block listed", utils.LogAttr("endpoint", metrics.NodeLogName(cswp.PublicAddress, endpoint.NetworkAddress)), utils.LogAttr("PublicAddress", cswp.PublicAddress), utils.LogAttr("GUID", ctx))
 							continue
 						}
 						connectionState := endpointConnection.connection.GetState()

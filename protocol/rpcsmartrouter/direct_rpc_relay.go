@@ -460,8 +460,21 @@ func (d *DirectRPCRelaySender) upstreamName() string {
 	return metrics.URLFingerprint(d.directConnection.GetURL())
 }
 
-// sanitizeEndpointURL is the url's host and port, without its user, path and query, for the
-// router's log lines. relay_end never writes it: it names an upstream by its provider name.
+// logName names the upstream in the sender's log lines: its provider name and its url's
+// fingerprint (metrics.NodeLogName), which config_effective maps to the provider's url.
+func (d *DirectRPCRelaySender) logName() string {
+	return metrics.NodeLogName(d.endpointName, d.directConnection.GetURL())
+}
+
+// namedError is err with the node named as relay_end names it: the url's host as upstreamName,
+// an IP address as [address] (common.WithNodeAddressAs). errors.Is and errors.As still reach err.
+func (d *DirectRPCRelaySender) namedError(err error) error {
+	return common.WithNodeAddressAs(err, d.directConnection.GetURL(), d.upstreamName())
+}
+
+// sanitizeEndpointURL is the url's host and port, without its user, path and query, for the text
+// of the subscription pools' errors, in which the managers name the node as relay_end does
+// (common.WithNodeAddressAs). No log line names a node by it (metrics.NodeLogName).
 func sanitizeEndpointURL(rawURL string) string {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
@@ -508,8 +521,8 @@ func (d *DirectRPCRelaySender) SendDirectRelay(
 	// relay_end names the upstream by provider, so the error it records and SendRelay returns names
 	// the node so too, and an IP address as [address]. errors.Is and errors.As still reach the cause,
 	// which the classifiers read. The reply to a relay no node answered is built from the cause under
-	// the registry wrapper (relaycore's leafCause), which keeps the node's host.
-	err = common.WithNodeAddressAs(err, d.directConnection.GetURL(), d.upstreamName())
+	// the registry wrapper, which relaycore names the same way (common.NodeAddressAsIn).
+	err = d.namedError(err)
 	if result != nil && result.Reply != nil {
 		// An upstream's headers reach the client only through this filter (MAG-3104). It
 		// runs here, once, for every transport and every arm of the senders, a gRPC error
@@ -574,7 +587,7 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 		}
 	}
 
-	endpointIdentifier := d.upstreamName()
+	endpointIdentifier := d.logName()
 
 	utils.FormatTrace("sending direct RPC request",
 		utils.LogAttr("endpoint", endpointIdentifier),
@@ -630,7 +643,7 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 		utils.FormatDebug("direct RPC request failed",
 			utils.LogAttr("endpoint", endpointIdentifier),
 			utils.LogAttr("protocol", d.directConnection.GetProtocol()),
-			utils.LogAttr("error", err.Error()),
+			utils.LogAttr("error", d.namedError(err).Error()),
 			utils.LogAttr("latency", latency),
 		)
 		return nil, classifyAndWrapIn(err, d.chainScope(), common.TransportJsonRPC)
@@ -991,7 +1004,7 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	// corrupted upstream encoder).
 	if response.StatusCode >= 200 && response.StatusCode < 300 && looksLikeJSONOpening(response.Body) && !json.Valid(response.Body) {
 		utils.FormatDebug("direct REST response opens as JSON but is not valid",
-			utils.LogAttr("endpoint", d.endpointName),
+			utils.LogAttr("endpoint", d.logName()),
 			utils.LogAttr("status_code", response.StatusCode),
 			utils.LogAttr("response_size", len(response.Body)),
 		)
@@ -1006,7 +1019,7 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	hasError, errorMessage := chainMessage.CheckResponseError(response.Body, response.StatusCode)
 	if hasError && errorMessage != "" {
 		utils.FormatDebug("REST response contains error",
-			utils.LogAttr("endpoint", d.endpointName),
+			utils.LogAttr("endpoint", d.logName()),
 			utils.LogAttr("error", errorMessage),
 		)
 	}
@@ -1142,7 +1155,7 @@ func (d *DirectRPCRelaySender) sendGraphQLRelay(
 	if response.StatusCode >= 200 && response.StatusCode < 300 && len(response.Body) > 0 &&
 		(graphqlMessage.IsMutation() || looksLikeJSONOpening(response.Body)) && !json.Valid(response.Body) {
 		utils.FormatDebug("direct GraphQL response is not valid JSON",
-			utils.LogAttr("endpoint", d.endpointName),
+			utils.LogAttr("endpoint", d.logName()),
 			utils.LogAttr("status_code", response.StatusCode),
 			utils.LogAttr("response_size", len(response.Body)),
 		)
@@ -1157,7 +1170,7 @@ func (d *DirectRPCRelaySender) sendGraphQLRelay(
 	hasError, errorMessage, classificationStatus, ownClassification := graphqlMessage.ReplyVerdict(response.Body, response.StatusCode)
 	if hasError && errorMessage != "" {
 		utils.FormatDebug("GraphQL response contains error",
-			utils.LogAttr("endpoint", d.endpointName),
+			utils.LogAttr("endpoint", d.logName()),
 			utils.LogAttr("error", rpcInterfaceMessages.RedactGraphQLSignedBytes(errorMessage)),
 		)
 	}
@@ -1264,7 +1277,7 @@ func (d *DirectRPCRelaySender) sendGRPCRelay(
 	endpointIdentifier := d.upstreamName()
 
 	utils.FormatTrace("sending direct gRPC request",
-		utils.LogAttr("endpoint", endpointIdentifier),
+		utils.LogAttr("endpoint", d.logName()),
 		utils.LogAttr("method", methodPath),
 		utils.LogAttr("timeout", attemptBudget),
 	)
@@ -1283,9 +1296,9 @@ func (d *DirectRPCRelaySender) sendGRPCRelay(
 	if err != nil {
 		tracing.RecordError(span, err)
 		utils.FormatDebug("direct gRPC request failed",
-			utils.LogAttr("endpoint", endpointIdentifier),
+			utils.LogAttr("endpoint", d.logName()),
 			utils.LogAttr("method", methodPath),
-			utils.LogAttr("error", err.Error()),
+			utils.LogAttr("error", d.namedError(err).Error()),
 			utils.LogAttr("latency", latency),
 		)
 
@@ -1400,7 +1413,7 @@ func (d *DirectRPCRelaySender) sendGRPCRelay(
 	}
 
 	utils.FormatTrace("direct gRPC request succeeded",
-		utils.LogAttr("endpoint", endpointIdentifier),
+		utils.LogAttr("endpoint", d.logName()),
 		utils.LogAttr("method", methodPath),
 		utils.LogAttr("latency", latency),
 		utils.LogAttr("response_size", len(response.Data)),
@@ -1411,7 +1424,7 @@ func (d *DirectRPCRelaySender) sendGRPCRelay(
 	hasError, errorMessage := chainMessage.CheckResponseError(response.Data, response.StatusCode)
 	if hasError {
 		utils.FormatDebug("gRPC response contains error",
-			utils.LogAttr("endpoint", endpointIdentifier),
+			utils.LogAttr("endpoint", d.logName()),
 			utils.LogAttr("method", methodPath),
 			utils.LogAttr("error", errorMessage),
 		)

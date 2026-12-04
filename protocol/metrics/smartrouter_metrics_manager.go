@@ -974,6 +974,16 @@ func URLFingerprint(rawURL string) string {
 	return utils.Digest(rawURL, 4)
 }
 
+// NodeLogName names a node url in a log line: its provider's name and its fingerprint
+// (URLFingerprint), as "node-a/7b58e34d", or the fingerprint alone when name is empty. It holds
+// nothing of the url itself, and the fingerprint joins the line to the url's per-url series.
+func NodeLogName(name, rawURL string) string {
+	if name == "" {
+		return URLFingerprint(rawURL)
+	}
+	return name + "/" + URLFingerprint(rawURL)
+}
+
 // RegisterEndpointInternalPath records the spec path a registered url serves ("/v2", or "" for
 // the root), for the internal_path label of the per-url series. TON's /v2 and /v3 urls share a
 // host, so the fingerprint alone does not tell an operator which of them an alert is about.
