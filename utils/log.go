@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -514,8 +515,9 @@ func FormatLog(description string, err error, attributes []Attribute, severity u
 			return err // Return original error without formatting
 		}
 		// Still return an error based on description to maintain the contract
-		// that Format* functions always return an error when called
-		return fmt.Errorf("%s", description)
+		// that Format* functions always return an error when called. errors.New is
+		// what fmt.Errorf("%s", description) returns, without formatting it.
+		return errors.New(description)
 	}
 	// One event per sink: stderr, then the rolling log and the debug buffer when they are on.
 	// stderr comes first because a PANIC or FATAL event ends the process on Msg; the debug
