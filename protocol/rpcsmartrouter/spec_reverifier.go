@@ -921,9 +921,10 @@ var BootValidateTimeout = 30 * time.Second
 // `providers` is pre-filtered by chain + api-interface at the call site (see
 // relevantStaticProviderList in rpcsmartrouter.go), so nothing is filtered here.
 //
-// `validate` is nil in production and falls back to the real network probe; tests
-// inject a fake to exercise the partitioning and ordering without upstreams, the
-// same seam chainReverifyInputs.validateFn provides for applyReverification.
+// `validate` is the network probe: boot passes bootValidator, which also records each
+// provider's verification for verification_end, and nil falls back to it without the
+// record. Tests inject a fake to exercise the partitioning and ordering without
+// upstreams, the same seam chainReverifyInputs.validateFn provides for applyReverification.
 func validateProviderTier(
 	ctx context.Context,
 	providers []*routersession.RPCStaticProviderEndpoint,
@@ -940,19 +941,7 @@ func validateProviderTier(
 		return failedSet, nil
 	}
 	if validate == nil {
-		// Per-collection at boot, recording what each provider was admitted for.
-		// Returning nil for a service-attributable failure is the point: the
-		// provider stays, minus that service (MAG-3326).
-		validate = func(c context.Context, p *routersession.RPCStaticProviderEndpoint) error {
-			admission, err := validateProviderCollections(c, p, chainParser, BootValidateTimeout)
-			if err != nil {
-				return err
-			}
-			if recordAdmission != nil {
-				recordAdmission(p, admission)
-			}
-			return nil
-		}
+		validate = bootValidator(chainParser, recordAdmission, nil)
 	}
 
 	utils.FormatInfo("Validating providers",
