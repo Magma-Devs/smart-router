@@ -37,14 +37,14 @@ func (m cometBFTRelayedSentenceMatcher) Matches(errorCode int, errorMessage stri
 }
 
 // The CometBFT sentences that reach a Cosmos SDK node's gRPC and REST interfaces: a transaction
-// lookup or search on a node whose transaction index is switched off (GetTx, GetTxsEvent), and the
-// validator set of a height the node holds no set for (GetValidatorSetByHeight). The verdicts are
-// those of the Tendermint RPC rows (error_classifier.go): another node may have its index on, or
-// hold that height's set, so the request is asked elsewhere and no endpoint is blamed. The other
-// configuration answers the Tendermint rows read (block search, ABCI results, consensus params,
-// genesis) are not served through the SDK's gRPC services.
+// lookup or search on a node whose transaction index is switched off or is the psql indexer, which
+// serves neither (GetTx, GetTxsEvent), and the validator set of a height the node holds no set for
+// (GetValidatorSetByHeight). The verdicts are those of the Tendermint RPC rows (error_classifier.go):
+// another node may have a kv index, or hold that height's set, so the request is asked elsewhere and
+// no endpoint is blamed. The other configuration answers the Tendermint rows read (block search,
+// ABCI results, consensus params, genesis) are not served through the SDK's gRPC services.
 const (
-	cometBFTTxIndexingDisabled = `transaction indexing is disabled`
+	cometBFTTxIndexingDisabled = `(?:transaction indexing is disabled|the TxIndexer\.(?:Get|Search) method is not supported)`
 	cometBFTNoValidatorSet     = `could not find validator set for height #\d+`
 )
 

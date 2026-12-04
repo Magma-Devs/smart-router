@@ -694,16 +694,23 @@ var genericErrorMappings = map[TransportType][]errorMapping{
 		{cometBFTInternalError(`min height \d+ can't be greater than max height \d+`), RouterErrorChainDataNotAvailable},
 		{cometBFTInternalError(`page should be within \[1, \d+\] range, given \d+`), RouterErrorChainDataNotAvailable},
 		// A node's answer about its own configuration or what it keeps (rpc/core and state, the same
-		// sentences in v0.34, v0.37, v0.38 and v1.0); none is the node failing. Indexing switched
-		// off in its config (tx_index.indexer = "null") is a capability another node may have: asked
-		// elsewhere, blamed on none. ABCI results, a validator set or consensus params it does not
-		// hold for a height inside its block range (results it was configured to discard, state it
-		// pruned or never had after a state sync) are data scope, as a pruned height is. A genesis
-		// CometBFT keeps in chunks is refused alike by every node of the chain, since the chunk size is
-		// fixed (16 MiB), so the first node's answer goes back and none is blamed.
+		// sentences in v0.34, v0.37, v0.38 and v1.0); none is the node failing.
+		//   - A capability its config leaves out, which another node may have: asked elsewhere,
+		//     blamed on none. Indexing switched off (tx_index.indexer = "null"); the psql indexer,
+		//     which writes to Postgres and serves no lookup or search (state/indexer/sink/psql);
+		//     ABCI results it is configured not to keep (storage.discard_abci_responses: "abci
+		//     responses" up to v0.37, "finalize block responses" from v0.38); and a genesis it keeps
+		//     in chunks, which genesis does not serve, only genesis_chunked. That one is the same on
+		//     every node of the chain, since the chunk size is fixed (16 MiB), so the request ends
+		//     with the node's answer once the other nodes have given it too.
+		//   - ABCI results, a validator set or consensus params it does not hold for a height inside
+		//     its block range (state it pruned, or never had after a state sync) are data scope, as a
+		//     pruned height is. v0.34 to v1.0 write the database's error after the consensus params'.
 		{cometBFTInternalError(`(?:transaction|block) indexing is disabled`), RouterErrorNodeMethodNotSupported},
+		{cometBFTInternalError(`the (?:TxIndexer\.(?:Get|Search)|BlockIndexer\.Search) method is not supported`), RouterErrorNodeMethodNotSupported},
+		{cometBFTInternalError(`node is not persisting (?:abci|finalize block) responses`), RouterErrorNodeMethodNotSupported},
+		{cometBFTInternalError(`genesis response is large, please use the genesis_chunked API instead`), RouterErrorNodeMethodNotSupported},
 		{cometBFTInternalError(`could not find (?:results|validator set|consensus params) for height #\d+`), RouterErrorChainDataNotAvailable},
-		{cometBFTInternalError(`genesis response is large, please use the genesis_chunked API instead`), RouterErrorUserInvalidRequest},
 		// A batch is classified with its HTTP status for a code, so the -32603 row below never
 		// reaches an element, and on main a batch's internal error was UNKNOWN_ERROR: retried, and
 		// not the endpoint's fault. An element's internal error whose data no row above reads keeps

@@ -8,10 +8,9 @@ import (
 
 // A CometBFT node's answer about its own configuration, or about what it keeps, is not the node
 // failing (rpc/core and state, the same sentences in v0.34, v0.37, v0.38 and v1.0). Indexing switched
-// off is a capability another node may have; results, a validator set or consensus params the node
-// does not hold for a height are data scope. Both are asked of another node and blame none. A
-// genesis kept in chunks is refused alike by every node of the chain: the first node's answer goes
-// back, and none is blamed.
+// off, the psql indexer, ABCI results the node is configured not to keep, and a genesis it keeps in
+// chunks are capabilities its config leaves out; results, a validator set or consensus params the
+// node does not hold for a height are data scope. Each is asked of another node and blames none.
 func TestCometBFTConfigurationRows(t *testing.T) {
 	for _, tc := range []struct {
 		name, data string
@@ -19,12 +18,16 @@ func TestCometBFTConfigurationRows(t *testing.T) {
 	}{
 		{"tx, indexing off", "transaction indexing is disabled", RouterErrorNodeMethodNotSupported},
 		{"block_search, indexing off", "block indexing is disabled", RouterErrorNodeMethodNotSupported},
-		{"block_results, results not kept", "could not find results for height #5", RouterErrorChainDataNotAvailable},
+		{"tx, psql indexer", "the TxIndexer.Get method is not supported", RouterErrorNodeMethodNotSupported},
+		{"tx_search, psql indexer", "the TxIndexer.Search method is not supported", RouterErrorNodeMethodNotSupported},
+		{"block_search, psql indexer", "the BlockIndexer.Search method is not supported", RouterErrorNodeMethodNotSupported},
+		{"block_results, responses not kept (v0.34, v0.37)", "node is not persisting abci responses", RouterErrorNodeMethodNotSupported},
+		{"block_results, responses not kept (v0.38, v1.0)", "node is not persisting finalize block responses", RouterErrorNodeMethodNotSupported},
+		{"genesis, kept in chunks", "genesis response is large, please use the genesis_chunked API instead", RouterErrorNodeMethodNotSupported},
+		{"block_results, none for the height", "could not find results for height #5", RouterErrorChainDataNotAvailable},
 		{"validators, no set for the height", "could not find validator set for height #5", RouterErrorChainDataNotAvailable},
-		{"consensus_params, none for the height", "could not find consensus params for height #5", RouterErrorChainDataNotAvailable},
-		// v0.34's state store wraps the error it got from its database.
-		{"consensus_params, none for the height (v0.34)", "could not find consensus params for height #5: value is nil", RouterErrorChainDataNotAvailable},
-		{"genesis, kept in chunks", "genesis response is large, please use the genesis_chunked API instead", RouterErrorUserInvalidRequest},
+		// The state store writes its database's error after the sentence.
+		{"consensus_params, none for the height", "could not find consensus params for height #5: value retrieved from db is empty", RouterErrorChainDataNotAvailable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			text := JSONRPCErrorText(JSONRPCInternalErrorCode, "Internal error", tc.data)
@@ -40,13 +43,12 @@ func TestCometBFTConfigurationRows(t *testing.T) {
 	}
 }
 
-// Which nodes are asked: indexing and data scope go to another node, the chunked genesis does not.
+// Who is asked: every verdict above goes to another node.
 func TestCometBFTConfigurationRows_WhoIsAsked(t *testing.T) {
 	require.True(t, RouterErrorNodeMethodNotSupported.Retryable)
 	require.True(t, RouterErrorNodeMethodNotSupported.SubCategory.IsNodeCapability())
 	require.True(t, RouterErrorChainDataNotAvailable.Retryable)
 	require.True(t, RouterErrorChainDataNotAvailable.SubCategory.IsDataScope())
-	require.False(t, RouterErrorUserInvalidRequest.Retryable)
 }
 
 // The rows read the sentence where CometBFT writes it, at the start of the data. The node failing
@@ -56,6 +58,7 @@ func TestCometBFTConfigurationRows_ReadTheSentenceWhereCometBFTWritesIt(t *testi
 		"abci query: transaction indexing is disabled",
 		"failed: could not find results for height #5",
 		"could not decode results for height 5",
+		"the BlockIndexer.Has method is not supported",
 		"failed to unmarshall FinalizeBlockResponse (also tried as legacy ABCI response) for height 5",
 	} {
 		text := JSONRPCErrorText(JSONRPCInternalErrorCode, "Internal error", data)
@@ -119,6 +122,9 @@ func TestCometBFTConfigurationSentencesThroughTheSDK(t *testing.T) {
 		{"GetTxsEvent, indexing off", "failed to search for txs: transaction indexing is disabled", RouterErrorNodeMethodNotSupported},
 		{"GetTx, indexing off, over HTTP", httpClient + "transaction indexing is disabled", RouterErrorNodeMethodNotSupported},
 		{"GetTxsEvent, indexing off, over HTTP", "failed to search for txs: " + httpClient + "transaction indexing is disabled", RouterErrorNodeMethodNotSupported},
+		{"GetTx, psql indexer", "the TxIndexer.Get method is not supported", RouterErrorNodeMethodNotSupported},
+		{"GetTxsEvent, psql indexer", "failed to search for txs: the TxIndexer.Search method is not supported", RouterErrorNodeMethodNotSupported},
+		{"GetTxsEvent, psql indexer, over HTTP", "failed to search for txs: " + httpClient + "the TxIndexer.Search method is not supported", RouterErrorNodeMethodNotSupported},
 		{"GetValidatorSetByHeight, no set", "could not find validator set for height #5", RouterErrorChainDataNotAvailable},
 		{"GetValidatorSetByHeight, no set, over HTTP", httpClient + "could not find validator set for height #5", RouterErrorChainDataNotAvailable},
 	} {
@@ -153,4 +159,6 @@ func TestCometBFTConfigurationSentencesThroughTheSDK_WhereTheyAreRead(t *testing
 	// Configuration answers the SDK's gRPC services never pass on are not read on gRPC and REST.
 	require.Same(t, RouterErrorNodeInternalError, ClassifyError(nil, ChainFamilyCosmosSDK, TransportREST, 500, "could not find results for height #5"))
 	require.Same(t, RouterErrorNodeInternalError, ClassifyError(nil, ChainFamilyCosmosSDK, TransportGRPC, 13, "genesis response is large, please use the genesis_chunked API instead"))
+	require.Same(t, RouterErrorNodeInternalError, ClassifyError(nil, ChainFamilyCosmosSDK, TransportREST, 500, "the BlockIndexer.Search method is not supported"))
+	require.Same(t, RouterErrorNodeInternalError, ClassifyError(nil, ChainFamilyCosmosSDK, TransportREST, 500, "node is not persisting finalize block responses"))
 }
