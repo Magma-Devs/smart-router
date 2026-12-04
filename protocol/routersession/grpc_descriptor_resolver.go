@@ -15,6 +15,7 @@ import (
 	"github.com/jhump/protoreflect/grpcreflect"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/utils"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -344,7 +345,7 @@ func (r *GRPCDescriptorResolver) MethodDescriptor(
 		utils.FormatWarning("gRPC descriptor lookup outlived the relay, continuing in background", ctxErr,
 			utils.LogAttr("service", service),
 			utils.LogAttr("method", methodName),
-			utils.LogAttr("url", r.url))
+			utils.LogAttr("endpoint", metrics.NodeLogName("", r.url)))
 		return nil, fmt.Errorf("gRPC descriptor lookup outlived the relay, continuing in background: %w", ctxErr)
 	}
 
@@ -520,7 +521,7 @@ func (r *GRPCDescriptorResolver) runServiceResolution(service string, resolution
 			utils.LogAttr("service", service),
 			utils.LogAttr("methods", len(serviceDescriptor.GetMethods())),
 			utils.LogAttr("duration", time.Since(started)),
-			utils.LogAttr("url", r.url))
+			utils.LogAttr("endpoint", metrics.NodeLogName("", r.url)))
 	}
 
 	r.publishServiceResolution(service, resolution, serviceDescriptor, err)
@@ -563,9 +564,9 @@ func (r *GRPCDescriptorResolver) lookupService(service string) (*desc.ServiceDes
 		}
 		// The log line names the node; the error does not, since a relay's error can reach
 		// its caller.
-		utils.FormatError("gRPC get connection failed for descriptor lookup", err,
+		utils.FormatError("gRPC get connection failed for descriptor lookup", metrics.NodeError(err, "", r.url),
 			utils.LogAttr("service", service),
-			utils.LogAttr("url", r.url))
+			utils.LogAttr("endpoint", metrics.NodeLogName("", r.url)))
 		return nil, fmt.Errorf("%w for descriptor lookup of %s: %w", errDescriptorBorrowFailed, service, err)
 	}
 	defer release()
@@ -600,10 +601,16 @@ func (r *GRPCDescriptorResolver) lookupService(service string) (*desc.ServiceDes
 		err = rateLimitedLookup(err, trailers.last())
 		// The service is the caller's name, cut as the record keeps it: the error is held off with
 		// the service (noteLookupOutcome), and a long name must not be held whole in it.
-		return nil, utils.FormatWarning("failed to find service descriptor", err,
+		// The line names the node by its url's fingerprint; the error, which a relay's sender names
+		// the node in by provider, is the one the line would return for err as given.
+		attributes := []utils.Attribute{
 			utils.LogAttr("service", utils.FormatLongString(service, undescribedNameLimit)),
 			utils.LogAttr("descriptor-source", r.grpcConfig.GetDescriptorSource()),
-			utils.LogAttr("reflection-timeout", r.grpcConfig.GetReflectionTimeout()))
+			utils.LogAttr("reflection-timeout", r.grpcConfig.GetReflectionTimeout()),
+		}
+		utils.FormatWarning("failed to find service descriptor", metrics.NodeError(err, "", r.url),
+			append(attributes[:len(attributes):len(attributes)], utils.LogAttr("endpoint", metrics.NodeLogName("", r.url)))...)
+		return nil, utils.FormatErrorSilent("failed to find service descriptor", err, attributes...)
 	}
 
 	return serviceDescriptor, nil
@@ -895,8 +902,8 @@ func (r *GRPCDescriptorResolver) nodeListsService(ctx context.Context, cl *grpcr
 
 		if err != nil {
 			utils.FormatDebug("gRPC service list not read, looking the symbol up instead",
-				utils.LogAttr("error", err.Error()),
-				utils.LogAttr("url", r.url))
+				utils.LogAttr("error", metrics.NodeError(err, "", r.url).Error()),
+				utils.LogAttr("endpoint", metrics.NodeLogName("", r.url)))
 			return false, false
 		}
 	}
