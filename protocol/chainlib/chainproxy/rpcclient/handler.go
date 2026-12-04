@@ -312,8 +312,10 @@ const (
 )
 
 // endOnce tells the node, with method and params, to end the subscription key names, and adds
-// key to asked. It sends nothing when a live subscription on this connection goes by key: that
-// one is not nobody's. For a push (fromPush), it also sends nothing when:
+// key to asked. It sends nothing while another subscription on this connection holds key, live
+// or with its subscribe in flight (heldElsewhere): that one is not nobody's, and a Tendermint
+// unsubscribe ends every subscription to its query. For a push (fromPush), it also sends nothing
+// when:
 //   - key is in asked: the node was told already, or the subscription's owner ended it;
 //   - the connection sent orphanPushUnsubscribesPerSecond for pushes in this second;
 //   - a subscribe on this connection still waits for its reply: a node can push on a fresh
@@ -334,6 +336,9 @@ func (h *handler) endOnce(key, method string, params interface{}, fromPush bool)
 		if !h.orphanPushBudget() || h.subscribeInFlight() {
 			return
 		}
+	}
+	if h.heldElsewhere(key) {
+		return
 	}
 	if !h.endOnNode(method, params) {
 		return
@@ -356,6 +361,25 @@ func (h *handler) orphanPushBudget() bool {
 		h.orphanWindow, h.orphanSent = now, 0
 	}
 	return h.orphanSent < orphanPushUnsubscribesPerSecond
+}
+
+// heldElsewhere reports whether a subscription on this connection holds key: one live under it,
+// or a Tendermint subscribe to the query key still waiting for its reply.
+func (h *handler) heldElsewhere(key string) bool {
+	if h.clientSubs[key] != nil {
+		return true
+	}
+	for _, sub := range h.subsByRequestID {
+		if sub.subid == key {
+			return true
+		}
+	}
+	for _, op := range h.respWait {
+		if op.sub != nil && op.subId != "" && op.subId == key {
+			return true
+		}
+	}
+	return false
 }
 
 // subscribeInFlight reports whether a subscribe on this connection waits for its reply.
@@ -696,6 +720,7 @@ func (h *handler) handleResponse(msg *JsonrpcMessage) {
 		op.sub.subid = untaggedSubscriptionKeyPrefix + string(msg.ID)
 		h.startClientSub(op.sub.subid, op.sub, msg.ID)
 	} else if op.subId != "" {
+		op.sub.subid = op.subId
 		h.startClientSub(op.subId, op.sub, msg.ID)
 	} else if op.err = json.Unmarshal(msg.Result, &op.sub.subid); op.err == nil {
 		h.startClientSub(op.sub.subid, op.sub, msg.ID)
@@ -905,6 +930,12 @@ func (h *handler) forgetClientSub(sub *ClientSubscription) {
 	}
 	if current, ok := h.subsByRequestID[sub.requestID]; ok && current == sub {
 		delete(h.subsByRequestID, sub.requestID)
+	}
+	// A subscription whose caller gave up as its reply came (endUnclaimedSubscription) is ended
+	// on the node here, on dispatch, where the other holders of its key are known. Only over the
+	// connection it lived on.
+	if end := sub.endOnNode; end != nil && end.conn == h.conn {
+		h.endOnce(sub.subid, end.method, end.params, false)
 	}
 }
 
