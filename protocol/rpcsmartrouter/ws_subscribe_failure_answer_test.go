@@ -139,7 +139,7 @@ func TestWebSocketSubscribeFailure_TheClientIsAnsweredWithTheRoutersSentence(t *
 			return endpoint{url: "ws://localhost:1", address: []string{"localhost", "127.0.0.1:1", "[::1]:1"}}
 		}, true},
 		{"a name that does not resolve", func(t *testing.T) endpoint {
-			return endpoint{url: "ws://subscribe-node.invalid:7002", address: []string{"subscribe-node.invalid", "7002"}}
+			return endpoint{url: "ws://subscribe-node.invalid:7002", address: []string{"subscribe-node.invalid", ":7002"}}
 		}, true},
 		{"an endpoint that turns the connection away", func(t *testing.T) endpoint {
 			node, address := mockNode(t)
