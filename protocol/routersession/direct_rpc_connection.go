@@ -190,7 +190,8 @@ func (s *GRPCReflectionSnapshot) FindDescriptorByName(name protoreflect.FullName
 
 // LookupDescriptor implements grpcproxy.ReflectionSnapshot. The router's own
 // reflection services are never looked up, and a name that was not added is not
-// looked up again within reflectionSnapshotRetry.
+// looked up again within reflectionSnapshotRetry. A lookup the node's resolver did
+// not make (errLookupNotMade) says nothing about the name, and is not recorded.
 func (s *GRPCReflectionSnapshot) LookupDescriptor(ctx context.Context, name protoreflect.FullName) (protoreflect.Descriptor, error) {
 	if d, err := s.FindDescriptorByName(name); err == nil {
 		return d, nil
@@ -198,8 +199,11 @@ func (s *GRPCReflectionSnapshot) LookupDescriptor(ctx context.Context, name prot
 	if s.lookup == nil || s.files == nil || strings.HasPrefix(string(name), "grpc.reflection.") {
 		return nil, protoregistry.NotFound
 	}
+	// The record's key is the name, or a digest of a name longer than any symbol's, held as a copy, as
+	// the resolver's record of undescribed services keeps it (undescribedKey).
+	key := protoreflect.FullName(undescribedKey(string(name)))
 	s.mu.RLock()
-	missedAt, missed := s.missed[name]
+	missedAt, missed := s.missed[key]
 	s.mu.RUnlock()
 	if missed && time.Since(missedAt) < reflectionSnapshotRetry {
 		return nil, protoregistry.NotFound
@@ -215,13 +219,13 @@ func (s *GRPCReflectionSnapshot) LookupDescriptor(ctx context.Context, name prot
 	if err == nil {
 		d, err = s.files.FindDescriptorByName(name)
 	}
-	if err != nil && ctx.Err() == nil {
+	if err != nil && ctx.Err() == nil && !errors.Is(err, errLookupNotMade) {
 		if s.missed == nil || len(s.missed) >= reflectionLookupMisses {
 			s.missed = make(map[protoreflect.FullName]time.Time)
 		}
-		s.missed[name] = time.Now()
+		s.missed[protoreflect.FullName(strings.Clone(string(key)))] = time.Now()
 		utils.FormatDebug("gRPC reflection lookup added nothing",
-			utils.LogAttr("name", string(name)),
+			utils.LogAttr("name", utils.FormatLongString(string(name), undescribedNameLimit)),
 			utils.LogAttr("error", err.Error()))
 	}
 	return d, err
@@ -1671,7 +1675,12 @@ func (g *GRPCDirectRPCConnection) warmDescriptorCache() {
 	if err != nil {
 		// Not an error: a node that does not serve reflection is a supported
 		// configuration ("file"/"hybrid" with a protoset), and one that is merely
-		// slow or unreachable right now still resolves on demand later.
+		// slow or unreachable right now still resolves on demand later. A node that
+		// answered that it serves no reflection is not asked again for one
+		// reflection-timeout (askNode).
+		if servesNoReflection(err) {
+			g.resolver.noteNodeServesNoReflection()
+		}
 		utils.FormatDebug("gRPC descriptor warm-up could not list services",
 			utils.LogAttr("error", err.Error()),
 			utils.LogAttr("url", g.nodeUrl.Url))
@@ -2026,23 +2035,16 @@ func (g *GRPCDirectRPCConnection) readReflectionSnapshot() (*GRPCReflectionSnaps
 	return snapshot, nil
 }
 
-// lookupReflectionSymbol finds the file declaring name through one session of the
-// node's configured descriptor source, within the reflection timeout. Its error is
-// the router's reflection answer for name, so it writes the node's address as
-// [address], as the router's other gRPC errors do.
+// lookupReflectionSymbol finds the file declaring name on the node, under the rules the
+// connection's resolver keeps for its own lookups (lookupSymbol): the descriptor set
+// first, one running lookup per name, and the node's reflection asked within its
+// bounds. Its error is the router's reflection answer for name, so it writes the
+// node's address as [address], as the router's other gRPC errors do.
 func (g *GRPCDirectRPCConnection) lookupReflectionSymbol(ctx context.Context, name string) (protoreflect.FileDescriptor, error) {
-	ctx, cancel := context.WithTimeout(ctx, g.nodeUrl.GrpcConfig.GetReflectionTimeout())
-	defer cancel()
-
-	var fd protoreflect.FileDescriptor
-	err := g.withDescriptorSource(ctx, func(source grpcurl.DescriptorSource) error {
-		d, err := source.FindSymbol(name)
-		if err != nil {
-			return err
-		}
-		fd = d.GetFile().UnwrapFile()
-		return nil
-	})
+	if !g.initialized.Load() {
+		return nil, errNotInitialized
+	}
+	fd, err := g.resolver.lookupSymbol(ctx, name)
 	return fd, common.WithoutNodeAddress(err, g.nodeUrl.Url)
 }
 
