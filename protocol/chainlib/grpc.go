@@ -962,7 +962,9 @@ func NewGrpcChainProxy(ctx context.Context, nConns uint, rpcProviderEndpoint rou
 	// Same context for lifetime and dial: this is a startup path, and ctx is the
 	// process's. There is nothing to distinguish — unlike the direct-RPC path,
 	// which builds its pool inside a relay (MAG-2808).
-	conn, err := chainproxy.NewGRPCConnector(ctx, ctx, nConns, nodeUrl)
+	// The connector's lines name the url as configured, trailing slash included: the url label of
+	// its per-url series.
+	conn, err := chainproxy.NewGRPCConnectorFor(ctx, ctx, nConns, nodeUrl, rpcProviderEndpoint.NodeUrls[0].Url)
 	if err != nil {
 		return nil, err
 	}
@@ -974,7 +976,7 @@ func newGrpcChainProxy(ctx context.Context, averageBlockTime time.Duration, pars
 		// NodeUrl is what carries grpc-config onto the request path; without it
 		// cp.NodeUrl.GrpcConfig is the zero value and descriptor-source is invisible
 		// here no matter what the config says (MAG-2350).
-		BaseChainProxy:   BaseChainProxy{averageBlockTime: averageBlockTime, ErrorHandler: newNodeErrorHandler(common.TransportGRPC, rpcProviderEndpoint.ChainID, rpcProviderEndpoint.ApiInterface), ChainID: rpcProviderEndpoint.ChainID, NodeUrl: rpcProviderEndpoint.NodeUrls[0], HashedNodeUrl: chainproxy.HashURL(rpcProviderEndpoint.NodeUrls[0].Url)},
+		BaseChainProxy:   BaseChainProxy{averageBlockTime: averageBlockTime, ErrorHandler: newNodeErrorHandler(common.TransportGRPC, rpcProviderEndpoint.ChainID, rpcProviderEndpoint.ApiInterface).forNode(rpcProviderEndpoint.Name, rpcProviderEndpoint.NodeUrls[0].Url), ChainID: rpcProviderEndpoint.ChainID, NodeUrl: rpcProviderEndpoint.NodeUrls[0], HashedNodeUrl: chainproxy.HashURL(rpcProviderEndpoint.NodeUrls[0].Url)},
 		descriptorsCache: &common.SafeSyncMap[string, *desc.MethodDescriptor]{},
 		chainDescriptors: GrpcChainDescriptors(parser).For(rpcProviderEndpoint.NodeUrls[0].GrpcConfig),
 	}
@@ -1036,7 +1038,7 @@ func (cp *GrpcChainProxy) resolveMethod(ctx context.Context, descriptorSource gr
 			utils.FormatDebug("gRPC node gave no definition of the method, using another provider's",
 				utils.LogAttr("method", path),
 				utils.LogAttr("chainID", cp.BaseChainProxy.ChainID),
-				utils.LogAttr("error", err.Error()))
+				utils.LogAttr("error", cp.nodeError(err).Error()))
 			return shared, sharedSource, nil
 		}
 	}
@@ -1120,7 +1122,7 @@ func (cp *GrpcChainProxy) methodDescriptorFor(ctx context.Context, descriptorSou
 	if err != nil {
 		// Not logged here: verification reads the failed lookup (resolveMethod) and logs its verdict,
 		// and a url held for it would otherwise log an error on every retry (MAG-5134).
-		return nil, utils.FormatErrorSilent("descriptorSource.FindSymbol", err, traceAttrs(ctx)...)
+		return nil, utils.FormatErrorSilent("descriptorSource.FindSymbol", cp.nodeError(err), traceAttrs(ctx)...)
 	}
 	serviceDescriptor, ok := descriptor.(*desc.ServiceDescriptor)
 	if !ok {
@@ -1137,7 +1139,7 @@ func (cp *GrpcChainProxy) methodDescriptorFor(ctx context.Context, descriptorSou
 func (cp *GrpcChainProxy) SendNodeMsg(ctx context.Context, chainMessage ChainMessageForSend) (relayReply *RelayReplyWrapper, err error) {
 	conn, err := cp.conn.GetRpc(ctx, true)
 	if err != nil {
-		return nil, utils.FormatError("grpc get connection failed ", err, traceAttrs(ctx)...)
+		return nil, utils.FormatError("grpc get connection failed ", cp.nodeError(err), traceAttrs(ctx)...)
 	}
 	defer cp.conn.ReturnRpc(conn)
 

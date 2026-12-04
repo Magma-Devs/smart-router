@@ -203,6 +203,9 @@ func subscriptionClientKey(dappID, consumerIp, connectionUniqueId string) string
 // primary that fails to connect does not pin the client and block the cascade.
 type subscriptionEndpoints struct {
 	logPrefix string // "DirectWS" or "DirectGRPC"
+	// endpointNames names each endpoint's provider for relay_end and the log lines
+	// (SetEndpointNames).
+	endpointNames subscriptionEndpointNames
 	// exhausted is the error selectEndpoint returns when neither tier has an endpoint to give.
 	exhausted string
 	// chainID names the chain whose scope the error registry reads a node's refusal of a
@@ -467,19 +470,19 @@ func (se *subscriptionEndpoints) selectUntriedEndpoint(ctx context.Context, clie
 					// the manager rewrites it once the subscription is up on another endpoint.
 					utils.FormatDebug(se.logPrefix+": sticky endpoint out of rotation, skipping it",
 						utils.LogAttr("clientKey", clientKey),
-						utils.LogAttr("endpoint", sanitizeEndpointURL(stickySession.Provider)),
+						utils.LogAttr("endpoint", se.endpointNames.logName(stickySession.Provider)),
 						utils.LogAttr("rank", ranks[stickySession.Provider]),
 					)
 				case !open[stickySession.Provider]:
 					utils.FormatDebug(se.logPrefix+": sticky endpoint would refuse the subscription, skipping it",
 						utils.LogAttr("clientKey", clientKey),
-						utils.LogAttr("endpoint", sanitizeEndpointURL(stickySession.Provider)),
+						utils.LogAttr("endpoint", se.endpointNames.logName(stickySession.Provider)),
 					)
 				default:
 					// No url ranks better: in rotation, or as good as anything left.
 					utils.FormatDebug(se.logPrefix+": using sticky session endpoint",
 						utils.LogAttr("clientKey", clientKey),
-						utils.LogAttr("endpoint", sanitizeEndpointURL(stickySession.Provider)),
+						utils.LogAttr("endpoint", se.endpointNames.logName(stickySession.Provider)),
 					)
 					return stickyEndpoint, nil
 				}
@@ -522,7 +525,7 @@ func (se *subscriptionEndpoints) selectUntriedEndpoint(ctx context.Context, clie
 					continue
 				}
 				utils.FormatInfo(se.logPrefix+": no endpoint in rotation left, placing the subscription on one out of rotation",
-					utils.LogAttr("endpoint", sanitizeEndpointURL(ep.Url)),
+					utils.LogAttr("endpoint", se.endpointNames.logName(ep.Url)),
 					utils.LogAttr("rank", rank),
 				)
 				return ep, nil
@@ -684,8 +687,8 @@ func (se *subscriptionEndpoints) subscribeWithFailover(ctx context.Context, clie
 		// The one log line for a url passed for want of room: its pool says so at debug.
 		utils.FormatWarning(se.logPrefix+": subscribe failed on an endpoint, trying the next", err,
 			utils.LogAttr("GUID", ctx),
-			utils.LogAttr("endpoint", sanitizeEndpointURL(endpoint.Url)),
-			utils.LogAttr("next", sanitizeEndpointURL(next.Url)),
+			utils.LogAttr("endpoint", se.endpointNames.logName(endpoint.Url)),
+			utils.LogAttr("next", se.endpointNames.logName(next.Url)),
 			utils.LogAttr("spentRetry", spendsRetry),
 			utils.LogAttr("retriesSpent", used),
 			utils.LogAttr("retryLimit", retries),
@@ -870,7 +873,7 @@ func (se *subscriptionEndpoints) selectFromTier(ctx context.Context, tier []*com
 	}
 
 	utils.FormatDebug(se.logPrefix+": selected endpoint via optimizer",
-		utils.LogAttr("endpoint", sanitizeEndpointURL(selectedURL)),
+		utils.LogAttr("endpoint", se.endpointNames.logName(selectedURL)),
 		utils.LogAttr("tierSize", len(tier)),
 	)
 
