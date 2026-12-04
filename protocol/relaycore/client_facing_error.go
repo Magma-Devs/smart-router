@@ -49,7 +49,8 @@ func clientFacingFromProtocolError(err error, routerErr *common.RouterError) *co
 	}
 	if routerErr != nil {
 		if timedOut, isTransport := transportFailureCodes[routerErr.Code]; isTransport {
-			cf.Cause = leafCause(err)
+			// The leaf names the node as the error the sender returned does (common.WithNodeAddressAs).
+			cf.Cause = common.NodeAddressAsIn(err, leafCause(err))
 			cf.TimedOut = timedOut
 			return cf
 		}

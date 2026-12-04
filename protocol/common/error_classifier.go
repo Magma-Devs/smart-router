@@ -1721,15 +1721,29 @@ func WithNodeAddressAs(err error, nodeURL, name string) error {
 	}
 	text := err.Error()
 	if redacted := RedactNodeAddressAs(text, nodeURL, name); redacted != text {
-		return &nodeAddressRedactedError{text: redacted, cause: err}
+		return &nodeAddressRedactedError{text: redacted, cause: err, nodeURL: nodeURL, name: name}
 	}
 	return err
 }
 
-// nodeAddressRedactedError is an error whose text WithoutNodeAddress replaced.
+// NodeAddressAsIn writes text as the first error in err's chain that WithNodeAddressAs or
+// WithoutNodeAddress replaced names its node: the host as that error's name, an IP address as
+// "[address]". text is returned as is when err's chain holds no such error. A text read from
+// deeper in err's chain, past that error, gets the same names this way.
+func NodeAddressAsIn(err error, text string) string {
+	var named *nodeAddressRedactedError
+	if errors.As(err, &named) {
+		return RedactNodeAddressAs(text, named.nodeURL, named.name)
+	}
+	return text
+}
+
+// nodeAddressRedactedError is an error whose text WithNodeAddressAs replaced, naming the node at
+// nodeURL as name.
 type nodeAddressRedactedError struct {
-	text  string
-	cause error
+	text          string
+	cause         error
+	nodeURL, name string
 }
 
 func (e *nodeAddressRedactedError) Error() string { return e.text }
