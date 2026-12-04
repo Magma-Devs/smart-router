@@ -207,8 +207,9 @@ func (op *requestOp) wait(ctx context.Context, c *Client) (*JsonrpcMessage, erro
 // endUnclaimedSubscription ends the subscription a subscribe's reply started after its caller
 // gave up. It runs once dispatch has taken the op's timeout, or has quit: no reply for the op
 // can arrive after that, so a reply in resp is the only one there will be. Its subscription is
-// running and registered, and nobody holds it. Unsubscribe stops its forwarding and drops its
-// dispatch entry, and unsubscribeOnNode tells the node, on a goroutine of its own.
+// running and registered, and nobody holds it. Unsubscribe stops its forwarding and has dispatch
+// drop its entry (forgetClientSub), which then tells the node, through unsubscribeOnNode on a
+// goroutine of its own, unless another subscription on the connection holds its key.
 func (op *requestOp) endUnclaimedSubscription(c *Client) {
 	if op.sub == nil {
 		return
@@ -216,13 +217,21 @@ func (op *requestOp) endUnclaimedSubscription(c *Client) {
 	select {
 	case msg, ok := <-op.resp:
 		if ok && msg != nil && op.err == nil {
-			op.sub.Unsubscribe()
-			if params, known := op.nodeUnsub.params(msg); known {
-				c.startNodeUnsubscribe(op.conn, op.nodeUnsub.method, params)
+			if params, known := op.nodeUnsub.params(msg); known && op.nodeUnsub.method != "" {
+				op.sub.endOnNode = &pendingNodeEnd{method: op.nodeUnsub.method, params: params, conn: op.conn}
 			}
+			op.sub.Unsubscribe()
 		}
 	default:
 	}
+}
+
+// pendingNodeEnd is the unsubscribe a subscription nobody holds still owes the node: method with
+// params, over conn.
+type pendingNodeEnd struct {
+	method string
+	params interface{}
+	conn   jsonWriter
 }
 
 const (
