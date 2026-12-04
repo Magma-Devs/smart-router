@@ -962,7 +962,9 @@ func NewGrpcChainProxy(ctx context.Context, nConns uint, rpcProviderEndpoint rou
 	// Same context for lifetime and dial: this is a startup path, and ctx is the
 	// process's. There is nothing to distinguish — unlike the direct-RPC path,
 	// which builds its pool inside a relay (MAG-2808).
-	conn, err := chainproxy.NewGRPCConnector(ctx, ctx, nConns, nodeUrl)
+	// The connector's lines name the url as configured, trailing slash included: the url label of
+	// its per-url series.
+	conn, err := chainproxy.NewGRPCConnectorFor(ctx, ctx, nConns, nodeUrl, rpcProviderEndpoint.NodeUrls[0].Url)
 	if err != nil {
 		return nil, err
 	}
