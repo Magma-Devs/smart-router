@@ -271,3 +271,62 @@ func TestBatchHTTP_ABatchOfOneTakesTheReplysOnlyElement(t *testing.T) {
 		})
 	}
 }
+
+// echoBatchNode answers each request of a batch with its method as the result, under the id
+// the request carried, and records the ids it received.
+func echoBatchNode(t *testing.T) (*httptest.Server, *[][]string) {
+	t.Helper()
+	var sent [][]string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var reqs []struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&reqs); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		ids := make([]string, 0, len(reqs))
+		answers := make([]json.RawMessage, 0, len(reqs))
+		for _, req := range reqs {
+			ids = append(ids, string(req.ID))
+			answers = append(answers, json.RawMessage(`{"jsonrpc":"2.0","id":`+string(req.ID)+`,"result":"`+req.Method+`"}`))
+		}
+		sent = append(sent, ids)
+		w.Header().Set("content-type", "application/json")
+		_ = json.NewEncoder(w).Encode(answers)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &sent
+}
+
+// TestBatchHTTP_IdsEqualByValueGoOutAsTwo: a caller gives two elements ids that differ only in
+// their encoding, "a" and "\u0061". Replies match ids by value, so the second element goes out
+// under an id of its own, as a repeated id does, and each element gets its own answer at once.
+// Sent as they came, the two ids took one answer between them: it filled the second element,
+// and the call waited for an answer that could not come.
+func TestBatchHTTP_IdsEqualByValueGoOutAsTwo(t *testing.T) {
+	for _, via := range batchCalls {
+		t.Run(via.name, func(t *testing.T) {
+			srv, sent := echoBatchNode(t)
+			client, err := DialHTTP(srv.URL)
+			require.NoError(t, err)
+			defer client.Close()
+
+			var first, second string
+			batch := []BatchElemWithId{
+				{Method: "m_first", Result: &first, ID: json.RawMessage(`"a"`)},
+				{Method: "m_second", Result: &second, ID: json.RawMessage(`"\u0061"`)},
+			}
+			err = batchWithin(t, 2*time.Second, func() error { return via.call(client, batch) })
+			require.NoError(t, err)
+			require.Equal(t, "m_first", first)
+			require.Equal(t, "m_second", second)
+			require.Len(t, *sent, 1)
+			require.Len(t, (*sent)[0], 2)
+			require.Equal(t, `"a"`, (*sent)[0][0])
+			require.NotEqual(t, batchIDKey(json.RawMessage((*sent)[0][0])), batchIDKey(json.RawMessage((*sent)[0][1])))
+			require.Equal(t, `"\u0061"`, string(batch[1].ID), "the caller's element keeps its id")
+		})
+	}
+}
