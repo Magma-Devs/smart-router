@@ -17,6 +17,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils"
+	"github.com/magma-Devs/smart-router/utils/rand"
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/require"
 )
@@ -175,6 +176,64 @@ func TestRelayEnd_WebSocketSubscribeFailureNamesTheNodeByProvider(t *testing.T) 
 			require.Contains(t, attempt["message"], name)
 			for _, text := range []string{events[0], reply} {
 				require.NotContains(t, text, unnamedUpstreamSecret)
+				require.NotContains(t, text, "vendor.invalid")
+			}
+		})
+	}
+}
+
+// newRelayEndServerOnURL is a real router whose one upstream, name, is at url.
+func newRelayEndServerOnURL(t *testing.T, name, url string) *RPCSmartRouterServer {
+	t.Helper()
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	server := newRelayEndServer(t, "ETH1", spectypes.APIInterfaceJsonRPC, ethJsonRPCParser(t))
+	connection, err := routersession.NewDirectRPCConnection(context.Background(), common.NodeUrl{Url: url}, 5, "")
+	require.NoError(t, err)
+	endpoint := &routersession.Endpoint{NetworkAddress: url, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}
+	provider := routersession.NewConsumerSessionWithProvider(name, []*routersession.Endpoint{endpoint}, 100000, 1, 1)
+	provider.StaticProvider = true
+	require.NoError(t, server.sessionManager.UpdateAllProviders(1, map[uint64]*routersession.ConsumerSessionsWithProvider{0: provider}, nil))
+	server.sessionManager.SetConfiguredProviderNames([]string{name})
+	return server
+}
+
+// A relay whose upstream fails in transport names the node in relay_end's error and attempt
+// message, and in the error the client gets, as relay_end names the upstream: a host by the
+// provider's name, an IP address as [address]. The error is still classified by what failed.
+func TestRelayEnd_TransportErrorNamesTheNodeByProvider(t *testing.T) {
+	refused := httptest.NewServer(http.NotFoundHandler())
+	refusedURL := refused.URL
+	refused.Close()
+	for _, tc := range []struct {
+		name, url, code, absent, named string
+	}{
+		{"a DNS failure", "http://" + unnamedUpstreamSecret + ".mainnet.vendor.invalid:8545/", common.RouterErrorDNSFailure.Name, unnamedUpstreamSecret, "node-a"},
+		{"a refused connection", refusedURL, common.RouterErrorConnectionRefused.Name, "127.0.0.1", "[address]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			read := captureRelayEnds(t)
+			server := newRelayEndServerOnURL(t, "node-a", tc.url)
+			seen := len(read())
+			_, err := sendRelayEnd(t, server, 9_001, relayEndShortWait, "", relayEndRead)
+			require.Error(t, err)
+			events := newRelayEndsSince(read, seen)
+			require.Len(t, events, 1)
+			t.Logf("relay_end: %s", events[0])
+			var event map[string]any
+			require.NoError(t, json.Unmarshal([]byte(events[0]), &event), events[0])
+			require.Equal(t, tc.code, event["error_code"], "classified by what failed")
+			attempts, ok := event["attempts"].([]any)
+			require.True(t, ok, events[0])
+			require.NotEmpty(t, attempts)
+			attempt, ok := attempts[0].(map[string]any)
+			require.True(t, ok)
+			require.Equal(t, "node-a", attempt["upstream"])
+			require.Equal(t, tc.code, attempt["error_code"])
+			require.Contains(t, attempt["message"], tc.named, "a host is the provider's name, an IP address [address]")
+			for _, text := range []string{events[0], err.Error()} {
+				require.NotContains(t, text, tc.absent)
 				require.NotContains(t, text, "vendor.invalid")
 			}
 		})
