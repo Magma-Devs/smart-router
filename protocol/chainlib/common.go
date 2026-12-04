@@ -763,8 +763,8 @@ func CombineEarliestRequestedBlock(currentEarliest, parsedBlock int64) int64 {
 // GetRelayTimeout returns the per-attempt WINDOW: how long an endpoint is expected to take, and so
 // the interval after which the state machine dispatches another one.
 //
-// It is NOT how long an attempt may live — that is the processing budget, see
-// GetTimeoutForProcessing and sendRelayToDirectEndpoints.
+// It is NOT how long an attempt may live — that is the processing budget, or for a copy of a
+// write its own budget (common.WriteCopyBudget); see sendRelayToDirectEndpoints.
 //
 // A caller's router-relay-timeout replaces the computed window only once it has been bounded
 // (common.BoundCallerRelayTimeout), and a bounded value is always positive. The window feeds

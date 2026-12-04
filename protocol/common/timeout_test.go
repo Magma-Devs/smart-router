@@ -350,3 +350,29 @@ func TestValidateAndCapMaxCallerRelayTimeout(t *testing.T) {
 		})
 	}
 }
+
+// TestWriteCopyBudget pins the rule MAG-4067 set for one copy of a write: its attempt window, no
+// less than MinWriteCopyBudget, and never past the request's processing budget. The windows are a
+// deployed router's, with the chart's 10s --min-relay-timeout.
+func TestWriteCopyBudget(t *testing.T) {
+	floor := MinWriteCopyBudget
+	MinWriteCopyBudget = 60 * time.Second
+	t.Cleanup(func() { MinWriteCopyBudget = floor })
+
+	for _, tc := range []struct {
+		name           string
+		window, budget time.Duration
+		want           time.Duration
+	}{
+		{"a non-hanging submit gets the floor (Stellar, TRON)", 10 * time.Second, 180 * time.Second, 60 * time.Second},
+		{"XRPL submit", 18 * time.Second, 180 * time.Second, 60 * time.Second},
+		{"Ethereum eth_sendRawTransaction", 36 * time.Second, 180 * time.Second, 60 * time.Second},
+		{"a window past the floor is kept (Sui gRPC execute)", 80 * time.Second, 180 * time.Second, 80 * time.Second},
+		{"a window that is the budget (Bitcoin sendrawtransaction)", 1210 * time.Second, 1210 * time.Second, 1210 * time.Second},
+		{"never past the budget", time.Second, 12 * time.Second, 12 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, WriteCopyBudget(tc.window, tc.budget))
+		})
+	}
+}

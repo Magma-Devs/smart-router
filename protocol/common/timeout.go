@@ -185,6 +185,32 @@ type TimeoutInfo struct {
 	Stateful uint32
 }
 
+// MinWriteCopyBudget is the least time one copy of a write gets to answer, on every chain
+// (WriteCopyBudget, MAG-4067). A variable so tests can shorten it.
+var MinWriteCopyBudget = 60 * time.Second
+
+// WriteCopyBudget is how long one copy of a write may wait for its node: the write's attempt
+// window, never less than MinWriteCopyBudget, and never past the request's processing budget.
+//
+// A write goes to every provider at once and is never sent again, so its copies have no reason to
+// outlive their window by much. They used to live the whole processing budget (180s): when every
+// node that answered refused the write and one stayed silent, the caller waited all of it for
+// "transaction status unclear", and a wallet that resubmits until validated stalled that long on
+// every resubmit (MAG-4067). The verdict does not change: a copy cut off here is a timeout, so the
+// write is still reported unclear, never refused, while that node may hold the transaction. And
+// it ends on the router's own deadline, so the endpoint is blamed as for any hang, where cancelling
+// the copy would read as the client's doing and leave a hung node in rotation.
+//
+// The floor keeps a window shorter than a node's ordinary submit time from cutting a write that
+// would have succeeded: a non-hanging submit's window is the relay-timeout floor, and Stellar's
+// Horizon answers POST /transactions only once a ledger closes. At 60s it also keeps the late
+// acceptance the product tests require (a node accepting 40s in wins, MAG-3915). A copy that
+// answers after its budget is reported unclear instead of with its answer, and is blamed as a
+// hang. That is the cost, and unclear is the recoverable direction.
+func WriteCopyBudget(window, budget time.Duration) time.Duration {
+	return min(budget, max(window, MinWriteCopyBudget))
+}
+
 func GetTimeoutForProcessing(relayTimeout time.Duration, timeoutInfo TimeoutInfo) time.Duration {
 	ctxTimeout := DefaultTimeout
 	if timeoutInfo.CU >= 50 {
