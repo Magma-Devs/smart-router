@@ -629,7 +629,7 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 
 	requestCtx, span := tracing.StartClientSpan(requestCtx, tracing.SpanSendJSONRPCRelay)
 	defer span.End()
-	tracing.RecordHTTPRequest(span, httpParams.Method, httpParams.URL)
+	tracing.RecordHTTPRequest(span, httpParams.Method, httpParams.URL, d.logName())
 	httpParams.Headers = tracing.InjectHTTP(requestCtx, httpParams.Headers)
 
 	// STEP 3: Send request using DoHTTPRequest (returns headers + body)
@@ -639,7 +639,7 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 	tracing.RecordHTTPResponse(span, response)
 
 	if err != nil {
-		tracing.RecordError(span, err)
+		tracing.RecordError(span, d.namedError(err))
 		utils.FormatDebug("direct RPC request failed",
 			utils.LogAttr("endpoint", endpointIdentifier),
 			utils.LogAttr("protocol", d.directConnection.GetProtocol()),
@@ -976,7 +976,7 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	// Send request
 	requestCtx, span := tracing.StartClientSpan(requestCtx, tracing.SpanSendRESTRelay)
 	defer span.End()
-	tracing.RecordHTTPRequest(span, httpMethod, fullURL)
+	tracing.RecordHTTPRequest(span, httpMethod, fullURL, d.logName())
 	headers = tracing.InjectHTTP(requestCtx, headers)
 
 	startTime := time.Now()
@@ -992,7 +992,7 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 
 	// Handle transport errors
 	if err != nil {
-		tracing.RecordError(span, err)
+		tracing.RecordError(span, d.namedError(err))
 		return nil, classifyAndWrap(err, d.chainFamily, common.TransportREST)
 	}
 
@@ -1132,7 +1132,7 @@ func (d *DirectRPCRelaySender) sendGraphQLRelay(
 
 	requestCtx, span := tracing.StartClientSpan(requestCtx, tracing.SpanSendGraphQLRelay)
 	defer span.End()
-	tracing.RecordHTTPRequest(span, httpParams.Method, httpParams.URL)
+	tracing.RecordHTTPRequest(span, httpParams.Method, httpParams.URL, d.logName())
 	httpParams.Headers = tracing.InjectHTTP(requestCtx, httpParams.Headers)
 
 	startTime := time.Now()
@@ -1141,7 +1141,7 @@ func (d *DirectRPCRelaySender) sendGraphQLRelay(
 	tracing.RecordHTTPResponse(span, response)
 
 	if err != nil {
-		tracing.RecordError(span, err)
+		tracing.RecordError(span, d.namedError(err))
 		return nil, classifyAndWrap(err, d.chainFamily, common.TransportREST)
 	}
 
@@ -1285,7 +1285,7 @@ func (d *DirectRPCRelaySender) sendGRPCRelay(
 	// Send gRPC request via DirectRPCConnection
 	requestCtx, span := tracing.StartClientSpan(requestCtx, tracing.SpanSendGRPCRelay)
 	defer span.End()
-	tracing.RecordGRPCRequest(span, methodPath, d.directConnection.GetURL())
+	tracing.RecordGRPCRequest(span, methodPath, d.directConnection.GetURL(), d.logName())
 	tracing.InjectGRPC(requestCtx, headers)
 
 	startTime := time.Now()
@@ -1294,7 +1294,7 @@ func (d *DirectRPCRelaySender) sendGRPCRelay(
 	tracing.RecordGRPCResponse(span, response)
 
 	if err != nil {
-		tracing.RecordError(span, err)
+		tracing.RecordError(span, d.namedError(err))
 		utils.FormatDebug("direct gRPC request failed",
 			utils.LogAttr("endpoint", d.logName()),
 			utils.LogAttr("method", methodPath),
