@@ -71,7 +71,7 @@ func (ext *RPCStaticProviderEndpoint) Validate() error {
 	}
 	for i := range ext.NodeUrls {
 		if err := ext.NodeUrls[i].ValidateAcceptEncoding(); err != nil {
-			return err
+			return fmt.Errorf("provider %s, node url %d: %w", ext.Name, i+1, err)
 		}
 	}
 	return nil
