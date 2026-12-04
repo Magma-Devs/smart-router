@@ -83,3 +83,40 @@ func TestMissingAddon_WritesNoProvidersForAddonBesideRelayEnd(t *testing.T) {
 		})
 	}
 }
+
+// A request without an add-on whose primary and backup both answer with a node error reaches the
+// backup tier with every backup already tried. The tier's `no valid backup providers available`
+// is read into a debug line, and the failure still writes a WARN or ERROR line of its own, which
+// smartrouter_warn_error_lines counts.
+func TestBackupTierExhausted_RequestWithoutAddonKeepsAWarnOrErrorLine(t *testing.T) {
+	rand.InitRandomSeed()
+	eth := ethJsonRPCParser(t)
+	utils.SetGlobalLoggingLevel("debug")
+	utils.EnableDebugLogBuffer(200000)
+	t.Cleanup(utils.DisableDebugLogBuffer)
+	down := func(name string) relayEndNode { return relayEndNode{name, relayEndReply(200, relayEndNodeDown, 0)} }
+	server, _ := newRelayEndServerWithBackups(t, "ETH1", spectypes.APIInterfaceJsonRPC, eth, []relayEndNode{down("node-a")}, []relayEndNode{down("node-b")})
+
+	const guid = uint64(6046_300)
+	_, _ = sendRelayEnd(t, server, guid, relayEndShortWait, "", relayEndRead)
+
+	mine := `"GUID":"` + strconv.FormatUint(guid, 10) + `"`
+	reachedTier := false
+	warnOrError := map[string]int{}
+	for _, raw := range utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 200000) {
+		if !strings.Contains(string(raw), mine) {
+			continue
+		}
+		var record struct{ Level, Message, Error string }
+		require.NoError(t, json.Unmarshal(raw, &record), "%s", raw)
+		if record.Level == "debug" && strings.HasPrefix(record.Error, "no valid backup providers available") {
+			reachedTier = true
+		}
+		if record.Level == "warn" || record.Level == "error" {
+			warnOrError[record.Message]++
+		}
+	}
+	require.True(t, reachedTier, "the request reaches the backup tier with no backup left")
+	require.NotContains(t, warnOrError, "no valid backup providers available", "the tier's error is returned without a line")
+	require.NotEmpty(t, warnOrError, "the failure still writes a WARN or ERROR line")
+}
