@@ -77,6 +77,16 @@ func TestRelayEndCrossValidation_AServedRelayHasNoReason(t *testing.T) {
 	require.Equal(t, common.CrossValidationReasonNoAgreement, failed.reason)
 }
 
+// A relay that ends without its round failing, as when the client leaves while the providers are
+// still out, has no reason: neither its result nor its processor carries one.
+func TestRelayEndCrossValidation_ARoundThatDidNotFailHasNoReason(t *testing.T) {
+	processor := crossValidationRound(t, crossValidationHeaders("3", "2"), nil)
+	processor.SetCrossValidationQueriedProviders([]string{"p1", "p2", "p3"})
+
+	left := relayEndCrossValidationOf(processor, nil, nil, nil, true)
+	require.Equal(t, &relayEndCrossValidation{agreementThreshold: 2, maxParticipants: 3, minGroups: 1, asked: 3}, left)
+}
+
 // A request the capacity check refuses has a processor with the single-relay defaults and the reason
 // on the processor, not on a result. The event still names the rule the request asked for.
 func TestRelayEndCrossValidation_RefusedBeforeDispatch(t *testing.T) {

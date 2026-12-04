@@ -185,7 +185,7 @@ each one's outcome, are in `attempts`.
 | `answers` | number | The providers that answered with a reply that is not a node error, by the time the relay ended. A round that reaches its threshold ends without waiting for the rest, so on an `ok` this can be less than `asked`. |
 | `node_errors` | number | The providers that answered with a node error, which do not count toward agreement. |
 | `most_agreeing` | number | The size of the largest set of answers that agree with each other. On a failed round, how close it came to `agreement_threshold`. |
-| `reason` | string | Why the round failed, the value of the `router-cross-validation-failure-reason` reply header: `insufficient-responses`, `no-agreement`, `diversity-unmet`, `group-quorum-unmet`, or, for a request refused before anything was sent, `insufficient-capacity` or `insufficient-groups`. `""` when the client got an agreed answer. |
+| `reason` | string | Why the round failed, the value of the `router-cross-validation-failure-reason` reply header: `insufficient-responses`, `no-agreement`, `diversity-unmet`, `group-quorum-unmet`, or, for a request refused before anything was sent, `insufficient-capacity` or `insufficient-groups`. `""` when the round did not fail: the client got an agreed answer, or it left before the round ended (`stop_reason` `CallerGone`), which `has_reply` tells apart. |
 
 Absent when the relay ended before its selection was known: `selection` is `""`, as for invalid
 cross-validation headers.
