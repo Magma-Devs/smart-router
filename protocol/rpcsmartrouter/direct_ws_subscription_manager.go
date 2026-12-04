@@ -1436,7 +1436,7 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 	// Handle client disconnect
 	go dwsm.handleClientDisconnect(ctx, clientKey, hashedParams, detached)
 
-	utils.FormatInfo("DirectWS: subscription started",
+	utils.FormatDebug("DirectWS: subscription started",
 		utils.LogAttr("routerID", routerID),
 		utils.LogAttr("upstreamID", upstreamID),
 		utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
