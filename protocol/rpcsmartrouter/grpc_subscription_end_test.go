@@ -227,6 +227,42 @@ func TestGRPCSubscriptionEnd_RouterShutdown(t *testing.T) {
 	requireGRPCEvent(t, event, upstream.addr, "host-param-1")
 }
 
+// The router stops while its subscriptions' listeners can run before Stop reaches them: each still
+// ends router_shutdown, with UNAVAILABLE. The test holds the manager's lock, so a listener that a
+// cancel woke first ends its clients while Stop waits for the lock.
+func TestGRPCSubscriptionEnd_RouterShutdownRecordedBeforeAnyListenerWakes(t *testing.T) {
+	upstream := startFakeStreamingUpstream(t)
+	h := newGRPCSubscriptionEndHarness(t, upstream.addr)
+
+	stream, _ := h.subscribe(t, "host-param-1")
+	requireUpstreamStreamOpened(t, upstream)
+	h.attached(t, 1)
+
+	h.manager.lock.RLock()
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		h.manager.Stop()
+	}()
+	time.Sleep(300 * time.Millisecond)
+	h.manager.lock.RUnlock()
+	<-stopped
+
+	require.Equal(t, codes.Unavailable, status.Code(streamEndsWith(t, stream)))
+	event := subscriptionEnds(t, h.read, 1)[0]
+	require.Equal(t, "router_shutdown", event["end_reason"])
+}
+
+// A subscription ended by two paths at once reports the first reason recorded: a shutdown stays
+// router_shutdown when the restore it interrupted then fails.
+func TestGRPCSubscriptionEnd_TheFirstReasonRecordedIsKept(t *testing.T) {
+	sub := &grpcActiveSubscription{}
+	require.Equal(t, subscriptionEndSubscriptionClosed, sub.clientsEndReason())
+	sub.endsFor(subscriptionEndRouterShutdown)
+	sub.endsFor(subscriptionEndUpstreamLost)
+	require.Equal(t, subscriptionEndRouterShutdown, sub.clientsEndReason())
+}
+
 // Two clients on one upstream stream: two events, the joiner's shared, each with its own reason.
 func TestGRPCSubscriptionEnd_SharedStream(t *testing.T) {
 	upstream := startFakeStreamingUpstream(t)
