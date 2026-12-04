@@ -22,9 +22,10 @@ var movedByOpenPRs = map[string]string{
 }
 
 // A request that needs an add-on no provider serves is in production the busiest failure there
-// is. At --log-level info it writes `No Providers For Addon` (an alert reads it), once per
-// selection attempt, and its relay_end, and nothing of the backup tier it went through on the way.
-// The client's error is unchanged.
+// is. At --log-level info it writes `No Providers For Addon` at ERROR (an alert counts the line),
+// once, and its relay_end, and nothing of the backup tier it went through on the way. Selection
+// runs twice before the circuit breaker stops the request, and each attempt returns the error; the
+// line is written when the request ends on it. The client's error is unchanged.
 func TestMissingAddon_WritesNoProvidersForAddonBesideRelayEnd(t *testing.T) {
 	rand.InitRandomSeed()
 	eth := ethJsonRPCParser(t)
@@ -64,22 +65,25 @@ func TestMissingAddon_WritesNoProvidersForAddonBesideRelayEnd(t *testing.T) {
 				if !strings.Contains(string(raw), mine) {
 					continue
 				}
-				var record struct{ Level, Event, Message string }
+				var record struct{ Level, Event, Message, Addon string }
 				require.NoError(t, json.Unmarshal(raw, &record), "%s", raw)
 				require.NotContains(t, []string{"debug", "trace"}, record.Level, "the ring holds only lines at the router's level")
 				if record.Event == "relay_end" {
 					relayEnds++
 					continue
 				}
+				if record.Message == "No Providers For Addon" {
+					require.Equal(t, "error", record.Level, "the alert counts the line at WARN or ERROR")
+					require.Equal(t, "debug", record.Addon, "the line names the add-on")
+				}
 				if _, elsewhere := movedByOpenPRs[record.Message]; !elsewhere {
 					written[record.Message]++
 				}
 			}
 			require.Equal(t, 1, relayEnds, "one relay_end")
-			// Two selection attempts run before the circuit breaker stops the request, and each
-			// writes the alert's line: the alert counts it as it always has.
-			require.Equal(t, map[string]int{"No Providers For Addon": 2}, written,
-				"beside relay_end, the request writes only `No Providers For Addon` at info")
+			// One line per request, whatever the number of selection attempts: the alert counts requests.
+			require.Equal(t, map[string]int{"No Providers For Addon": 1}, written,
+				"beside relay_end, the request writes only `No Providers For Addon` at info, once")
 		})
 	}
 }

@@ -2950,6 +2950,7 @@ func (rpcss *RPCSmartRouterServer) ProcessRelaySend(ctx context.Context, protoco
 			relayProcessor.SetStopReason(task.StopReason)
 			if task.Err != nil {
 				tracing.RecordError(span, task.Err)
+				writeNoProvidersForAddon(task.Err)
 			}
 			return relayProcessor, task.Err
 		}
@@ -6910,7 +6911,9 @@ func (rpcss *RPCSmartRouterServer) sendRelayToEndpoint(
 	if err != nil {
 		if errors.Is(err, routersession.PairingListEmptyError) {
 			if addon != "" {
-				return outOfProviders(utils.FormatError("No Providers For Addon", err, utils.LogAttr("addon", addon), utils.LogAttr("extensions", extensions), utils.LogAttr("userIp", userData.ConsumerIp), utils.LogAttr("GUID", ctx)))
+				// Each selection attempt returns it; the request writes it once, when it ends on it
+				// (ProcessRelaySend).
+				return outOfProviders(newNoProvidersForAddonError(err, utils.LogAttr("addon", addon), utils.LogAttr("extensions", extensions), utils.LogAttr("userIp", userData.ConsumerIp), utils.LogAttr("GUID", ctx)))
 			} else if len(extensions) > 0 && relayProcessor.GetAllowSessionDegradation() { // if we have no providers for that extension, use a regular provider, otherwise return the extension results
 				sessions, err = rpcss.sessionManager.GetSessions(ctx, numOfEndpoints, chainlib.GetComputeUnits(protocolMessage), usedProviders, reqBlock, addon, []*spectypes.Extension{}, chainlib.GetStateful(protocolMessage), virtualEpoch, stickiness, selectedProvider, sessionOpts)
 				if err != nil {
