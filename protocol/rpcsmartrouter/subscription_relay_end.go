@@ -150,6 +150,21 @@ func (n *subscriptionEndpointNames) name(url string) string {
 	return metrics.URLFingerprint(url)
 }
 
+// namedError is err with url's node named as relay_end names it: its host as name(url), an IP
+// address as [address] (common.WithNodeAddressAs).
+func (n *subscriptionEndpointNames) namedError(err error, url string) error {
+	return common.WithNodeAddressAs(err, url, n.name(url))
+}
+
+// logName names url in a log line: its provider's name and its fingerprint (metrics.NodeLogName),
+// or the fingerprint alone for a url the manager holds no name for.
+func (n *subscriptionEndpointNames) logName(url string) string {
+	if names := n.names.Load(); names != nil {
+		return metrics.NodeLogName((*names)[url], url)
+	}
+	return metrics.NodeLogName("", url)
+}
+
 // providerNamesByURL maps every node URL of the providers to its provider's name.
 func providerNamesByURL(lists ...[]*routersession.RPCStaticProviderEndpoint) map[string]string {
 	names := map[string]string{}

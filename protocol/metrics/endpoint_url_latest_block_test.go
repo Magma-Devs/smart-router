@@ -197,3 +197,11 @@ func TestURLFingerprint_CarriesNothingOfTheURL(t *testing.T) {
 		seen[label] = raw
 	}
 }
+
+// A log line names a node by its provider's name and its url's fingerprint, the url label, or by
+// the fingerprint alone when it has no name: nothing of the url itself.
+func TestNodeLogName(t *testing.T) {
+	const raw = "https://s3cr3tK3y0123456789.rpc.vendor.example/v1"
+	require.Equal(t, "node-a/"+URLFingerprint(raw), NodeLogName("node-a", raw))
+	require.Equal(t, URLFingerprint(raw), NodeLogName("", raw))
+}
