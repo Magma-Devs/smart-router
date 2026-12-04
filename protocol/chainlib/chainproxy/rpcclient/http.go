@@ -148,17 +148,30 @@ func (c *Client) sendBatchHTTP(ctx context.Context, op *requestOp, msgs []*Jsonr
 		return fmt.Errorf("expected start of array, got %v", t)
 	}
 
+	// op.resp holds one answer per id the batch sent. An element under an id the batch did not
+	// send, or under one already answered, is dropped, so each id fills its slot at most once
+	// and delivery never waits on the caller (MAG-6044).
+	unanswered := make(map[string]struct{}, len(op.ids))
+	for _, id := range op.ids {
+		unanswered[string(id)] = struct{}{}
+	}
+	dropped := 0
 	// Stream decode each message one by one to avoid buffering entire array in memory
 	for dec.More() {
 		var respmsg JsonrpcMessage
 		if err := dec.Decode(&respmsg); err != nil {
 			return err
 		}
-		select {
-		case op.resp <- &respmsg:
-		case <-ctx.Done():
-			return ctx.Err()
+		if _, ok := unanswered[string(respmsg.ID)]; !ok {
+			dropped++
+			continue
 		}
+		delete(unanswered, string(respmsg.ID))
+		op.resp <- &respmsg
+	}
+	if dropped > 0 {
+		utils.FormatDebug("batch reply elements dropped: id not sent or already answered",
+			utils.LogAttr("dropped", dropped), utils.LogAttr("sent", len(op.ids)))
 	}
 
 	// Read end of array ']'
