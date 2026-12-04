@@ -1686,7 +1686,7 @@ func (g *connectionGroup) verify(ctx context.Context, url common.NodeUrl, opts v
 
 	for _, verification := range verifications {
 		if skipVerification(url, verification.Name) {
-			utils.FormatInfo("Skipping Verification due to provider configuration (skip-verifications setting)", utils.LogAttr("verification", verification.Name))
+			utils.FormatDebug("Skipping Verification due to provider configuration (skip-verifications setting)", utils.LogAttr("verification", verification.Name))
 			continue
 		}
 		if _, runs := rerun[verdictKey(verification)]; !runs {
@@ -1909,7 +1909,7 @@ func deadlineContext(ctx context.Context, err error) error {
 	if err == nil || !deadlinePassed(ctx) {
 		return err
 	}
-	return fmt.Errorf("verification deadline exceeded: %w", err)
+	return &deadlineFailure{err: err}
 }
 
 // deadlinePassed reports whether ctx has ended or its deadline is behind the clock.
@@ -2003,124 +2003,130 @@ func (cf *ChainFetcher) verifyVia(ctx context.Context, router ChainRouter, chain
 			if latestBlock >= verification.LatestDistance {
 				data = []byte(fmt.Sprintf(parsing.FunctionTemplate, latestBlock-verification.LatestDistance))
 			} else {
-				return utils.FormatWarning("[-] verify failed getting non-earliest block for chainMessage", fmt.Errorf("latestBlock is smaller than latestDistance"),
+				return failedFor(ReasonMismatch, utils.FormatWarning("[-] verify failed getting non-earliest block for chainMessage", fmt.Errorf("latestBlock is smaller than latestDistance"),
 					utils.LogAttr("path", path),
 					utils.LogAttr("latest_block", latestBlock),
 					utils.LogAttr("latest_distance", verification.LatestDistance),
-				)
+				))
 			}
 		} else if verification.Value != "" {
 			expectedValue, err := strconv.ParseInt(verification.Value, 10, 64)
 			if err != nil {
-				return utils.FormatError("failed converting expected value to number", err, utils.LogAttr("value", verification.Value))
+				return failedFor(ReasonSpec, utils.FormatError("failed converting expected value to number", err, utils.LogAttr("value", verification.Value)))
 			}
 			data = []byte(fmt.Sprintf(parsing.FunctionTemplate, expectedValue))
 		} else {
-			return utils.FormatWarning("[-] verification misconfiguration", fmt.Errorf("FUNCTION_TAG_GET_BLOCK_BY_NUM defined without LatestDistance or LatestBlock or a proper expected value"),
+			return failedFor(ReasonSpec, utils.FormatWarning("[-] verification misconfiguration", fmt.Errorf("FUNCTION_TAG_GET_BLOCK_BY_NUM defined without LatestDistance or LatestBlock or a proper expected value"),
 				utils.LogAttr("latest_block", latestBlock),
 				utils.LogAttr("latest_distance", verification.LatestDistance),
 				utils.LogAttr("expected_value", verification.Value),
-			)
+			))
 		}
 	}
 
 	craftData := &CraftData{Path: path, Data: data, ConnectionType: collectionType, InternalPath: verification.InternalPath}
 	chainMessage, err := CraftChainMessage(parsing, collectionType, chainParser, craftData, cf.ChainFetcherMetadata())
 	if err != nil {
-		return utils.FormatError("[-] verify failed creating chainMessage", err, []utils.Attribute{{Key: "chainID", Value: cf.endpoint.ChainID}, {Key: "APIInterface", Value: cf.endpoint.ApiInterface}}...)
+		return failedFor(ReasonSpec, utils.FormatError("[-] verify failed creating chainMessage", err, []utils.Attribute{{Key: "chainID", Value: cf.endpoint.ChainID}, {Key: "APIInterface", Value: cf.endpoint.ApiInterface}}...))
 	}
 
 	extensions := getExtensionsForVerification(verification, chainParser)
 
 	reply, proxyUrl, chainId, err := router.SendNodeMsg(ctx, chainMessage, extensions)
 	if err != nil {
-		return utils.FormatWarning("[-] verify failed sending chainMessage", err,
+		return failedFor(requestFailure(err), utils.FormatWarning("[-] verify failed sending chainMessage", err,
 			utils.LogAttr("chainID", cf.endpoint.ChainID),
 			utils.LogAttr("APIInterface", cf.endpoint.ApiInterface),
 			utils.LogAttr("extensions", extensions),
-		)
+		))
 	}
 	if reply == nil || reply.RelayReply == nil {
-		return utils.FormatWarning("[-] verify failed sending chainMessage, reply or reply.RelayReply are nil", nil,
+		return failedFor(ReasonRequestFailed, utils.FormatWarning("[-] verify failed sending chainMessage, reply or reply.RelayReply are nil", nil,
 			utils.LogAttr("chainID", cf.endpoint.ChainID),
 			utils.LogAttr("APIInterface", cf.endpoint.ApiInterface),
-		)
+		))
 	}
 
+	// A reply the check cannot read is the node's error when the interface's checker says the node
+	// answered with one (a JSON-RPC error object, an error status).
+	unreadable := ReasonBadReply
+	if nodeError, _ := chainMessage.CheckResponseError(reply.RelayReply.Data, reply.StatusCode); nodeError {
+		unreadable = ReasonNodeError
+	}
 	if nodeErr := grpcNodeErrorReply(reply, chainMessage); nodeErr != nil {
-		return utils.FormatWarning("[-] verify failed: the node answered with an error", nodeErr,
+		return failedFor(ReasonNodeError, utils.FormatWarning("[-] verify failed: the node answered with an error", nodeErr,
 			utils.LogAttr("chain_id", chainId),
 			utils.LogAttr("Api_interface", cf.endpoint.ApiInterface),
 			utils.LogAttr("Method", parsing.GetApiName()),
-		)
+		))
 	}
 
 	parserInput, err := FormatResponseForParsing(reply.RelayReply, chainMessage)
 	if err != nil {
-		return utils.FormatWarning("[-] verify failed to parse result", err,
+		return failedFor(unreadable, utils.FormatWarning("[-] verify failed to parse result", err,
 			utils.LogAttr("chain_id", chainId),
 			utils.LogAttr("Api_interface", cf.endpoint.ApiInterface),
 			utils.LogAttr("function_template", parsing.FunctionTemplate),
-		)
+		))
 	}
 
 	parsedInput := parser.ParseBlockFromReply(parserInput, parsing.ResultParsing, parsing.Parsers)
 	if parsedInput.GetRawParsedData() == "" {
-		return utils.FormatWarning("[-] verify failed to parse result", nil,
+		return failedFor(unreadable, utils.FormatWarning("[-] verify failed to parse result", nil,
 			utils.LogAttr("chainId", chainId),
 			utils.LogAttr("nodeUrl", proxyUrl.UrlStr()),
 			utils.LogAttr("Method", parsing.GetApiName()),
 			utils.LogAttr("Response", parser.CapStringLen(string(reply.RelayReply.Data))),
-		)
+		))
 	}
 
 	parserError := parsedInput.GetParserError()
 	if parserError != "" {
-		return utils.FormatWarning("[-] parser returned an error", nil,
+		return failedFor(unreadable, utils.FormatWarning("[-] parser returned an error", nil,
 			utils.LogAttr("error", parserError),
 			utils.LogAttr("chainId", chainId),
 			utils.LogAttr("nodeUrl", proxyUrl.UrlStr()),
 			utils.LogAttr("Method", parsing.GetApiName()),
 			utils.LogAttr("Response", parser.CapStringLen(string(reply.RelayReply.Data))),
-		)
+		))
 	}
 	if verification.LatestDistance != 0 && latestBlock != 0 && verification.ParseDirective.FunctionTag != spectypes.FUNCTION_TAG_GET_BLOCK_BY_NUM {
 		parsedResultAsNumber := parsedInput.GetBlock()
 		if parsedResultAsNumber == spectypes.NOT_APPLICABLE {
-			return utils.FormatWarning("[-] verify failed to parse result as number", nil,
+			return failedFor(unreadable, utils.FormatWarning("[-] verify failed to parse result as number", nil,
 				utils.LogAttr("chainId", chainId),
 				utils.LogAttr("nodeUrl", proxyUrl.UrlStr()),
 				utils.LogAttr("Method", parsing.GetApiName()),
 				utils.LogAttr("Response", parser.CapStringLen(string(reply.RelayReply.Data))),
 				utils.LogAttr("rawParsedData", parsedInput.GetRawParsedData()),
-			)
+			))
 		}
 		uint64ParsedResultAsNumber := uint64(parsedResultAsNumber)
 		if uint64ParsedResultAsNumber > latestBlock {
-			return utils.FormatWarning("[-] verify failed parsed result is greater than latestBlock", nil,
+			return failedFor(ReasonMismatch, utils.FormatWarning("[-] verify failed parsed result is greater than latestBlock", nil,
 				utils.LogAttr("chainId", chainId),
 				utils.LogAttr("nodeUrl", proxyUrl.UrlStr()),
 				utils.LogAttr("Method", parsing.GetApiName()),
 				utils.LogAttr("latestBlock", latestBlock),
 				utils.LogAttr("parsedResult", uint64ParsedResultAsNumber),
-			)
+			))
 		}
 		if latestBlock-uint64ParsedResultAsNumber < verification.LatestDistance {
-			return utils.FormatWarning("[-] verify failed expected block distance is not sufficient", nil,
+			return failedFor(ReasonMismatch, utils.FormatWarning("[-] verify failed expected block distance is not sufficient", nil,
 				utils.LogAttr("chainId", chainId),
 				utils.LogAttr("nodeUrl", proxyUrl.UrlStr()),
 				utils.LogAttr("Method", parsing.GetApiName()),
 				utils.LogAttr("latestBlock", latestBlock),
 				utils.LogAttr("parsedResult", uint64ParsedResultAsNumber),
 				utils.LogAttr("expected", verification.LatestDistance),
-			)
+			))
 		}
 	}
 	// some verifications only want the response to be valid, and don't care about the value
 	if verification.Value != "*" && verification.Value != "" && verification.ParseDirective.FunctionTag != spectypes.FUNCTION_TAG_GET_BLOCK_BY_NUM {
 		rawData := parsedInput.GetRawParsedData()
 		if rawData != verification.Value {
-			return utils.FormatWarning("[-] verify failed expected and received are different", nil,
+			return failedFor(ReasonMismatch, utils.FormatWarning("[-] verify failed expected and received are different", nil,
 				utils.LogAttr("chainId", chainId),
 				utils.LogAttr("nodeUrl", proxyUrl.UrlStr()),
 				utils.LogAttr("rawParsedBlock", rawData),
@@ -2129,7 +2135,7 @@ func (cf *ChainFetcher) verifyVia(ctx context.Context, router ChainRouter, chain
 				utils.LogAttr("Extension", verification.Extension),
 				utils.LogAttr("Addon", verification.Addon),
 				utils.LogAttr("Verification", verification.Name),
-			)
+			))
 		}
 	}
 
