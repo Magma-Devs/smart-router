@@ -423,6 +423,9 @@ func (c *Client) BatchCallContext(ctx context.Context, b []BatchElemWithId, stri
 	var (
 		msgs = make([]*JsonrpcMessage, len(b))
 		byID = make(map[string]int, len(b))
+		// taken holds each id sent by JSON value (batchIDKey), which a reply is matched by: two
+		// elements whose ids differ only in their encoding ("a" and "\u0061") are one id there.
+		taken = make(map[string]struct{}, len(b))
 	)
 	op := &requestOp{
 		ids:  make([]json.RawMessage, len(b)),
@@ -454,17 +457,16 @@ func (c *Client) BatchCallContext(ctx context.Context, b []BatchElemWithId, stri
 		if id != nil {
 			msg.ID = id
 		}
-		_, exists := byID[string(msg.ID)]
+		_, exists := taken[batchIDKey(msg.ID)]
 		if exists {
 			nextID := c.nextID()
-			for _, exists := byID[string(nextID)]; exists; _, exists = byID[string(nextID)] {
+			for _, exists := taken[batchIDKey(nextID)]; exists; _, exists = taken[batchIDKey(nextID)] {
 				nextID = c.nextID() // in case the user specified something nextID also tries to send
 			}
 			msg.ID = nextID
-			byID[string(msg.ID)] = i
-		} else {
-			byID[string(msg.ID)] = i
 		}
+		taken[batchIDKey(msg.ID)] = struct{}{}
+		byID[string(msg.ID)] = i
 		msgs[i] = msg
 		op.ids[i] = msg.ID
 	}
@@ -474,15 +476,24 @@ func (c *Client) BatchCallContext(ctx context.Context, b []BatchElemWithId, stri
 		timeToSend = time.Until(deadline)
 	}
 	var err error
+	// Over HTTP the reply is read in full before sendBatchHTTP returns. When it lacks answers,
+	// the ones it has are already on op.resp: the loop below takes those only.
+	var missing *batchMissingAnswersError
+	expected := len(b)
 	if c.isHTTP {
 		err = c.sendBatchHTTP(ctx, op, msgs, strict)
+		if errors.As(err, &missing) {
+			err = nil
+			expected -= missing.missing
+		}
 	} else {
 		err = c.send(ctx, op, msgs)
 	}
 
 	// Wait for all responses to come back.
+	answered := make([]bool, len(b))
 	n := 0
-	for ; n < len(b) && err == nil; n++ {
+	for ; n < expected && err == nil; n++ {
 		var resp *JsonrpcMessage
 		resp, err = op.wait(ctx, c)
 		if err != nil {
@@ -496,6 +507,7 @@ func (c *Client) BatchCallContext(ctx context.Context, b []BatchElemWithId, stri
 			utils.FormatError("invalid ID returned", nil, utils.LogAttr("id", string(resp.ID)))
 		}
 		elem := &b[byOrder]
+		answered[byOrder] = true
 		if resp.Error != nil {
 			elem.Error = resp.Error
 		} else {
@@ -503,6 +515,15 @@ func (c *Client) BatchCallContext(ctx context.Context, b []BatchElemWithId, stri
 		}
 		// Release resp's Result immediately after use to allow GC of a large payload
 		resp.Result = nil
+	}
+	// Each element the reply did not answer carries the error, and so does the call.
+	if missing != nil && err == nil {
+		for i := range b {
+			if !answered[i] {
+				b[i].Error = missing
+			}
+		}
+		return missing
 	}
 	// when timing out, return extra data on partial ids support
 	if err != nil && n > 0 && n < len(b) {
