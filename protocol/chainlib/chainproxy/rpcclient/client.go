@@ -141,6 +141,7 @@ func (c *Client) newClientConn(conn ServerCodec) *clientConn {
 	ctx = context.WithValue(ctx, clientContextKey{}, c)
 	ctx = context.WithValue(ctx, peerInfoContextKey{}, conn.peerInfo())
 	handler := newHandler(ctx, conn, c.idgen, c.services)
+	handler.endOnNode = func(method string, params interface{}) { go c.unsubscribeOnNode(method, params) }
 	return &clientConn{conn, handler}
 }
 
@@ -290,6 +291,19 @@ func (u nodeUnsubscribe) params(reply *JsonrpcMessage) (params interface{}, know
 		return nil, false
 	}
 	return []interface{}{reply.Result}, true
+}
+
+// subscriptionKey returns the key a subscription opened by reply is registered under in the
+// handler's clientSubs: the Tendermint query, or the id the reply carried, decoded.
+func (u nodeUnsubscribe) subscriptionKey(reply *JsonrpcMessage) string {
+	if u.query != "" {
+		return u.query
+	}
+	var id string
+	if json.Unmarshal(reply.Result, &id) == nil {
+		return id
+	}
+	return string(bytes.TrimSpace(reply.Result))
 }
 
 // isScalarID reports whether raw is a JSON string or number, the two shapes a node's
@@ -1026,7 +1040,7 @@ func (c *Client) dispatch(codec ServerCodec) {
 			pendingReadErr = nil
 
 		case op := <-c.reqTimeout:
-			conn.handler.removeRequestOp(op)
+			conn.handler.giveUpRequestOp(op)
 
 		case sub := <-c.subDone:
 			conn.handler.forgetClientSub(sub)
