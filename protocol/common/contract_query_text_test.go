@@ -27,10 +27,12 @@ func TestCosmWasmQueryFailure(t *testing.T) {
 		// A query that used up its gas (SmartContractState's ErrOutOfGas), in both forms.
 		"out of gas in location: wasm contract; gasWanted: 3000000, gasUsed: 3000001: out of gas",
 		"codespace sdk code 11: out of gas: out of gas in location: wasm contract; gasWanted: 3000000, gasUsed: 3000001",
-		// A gateway that renders the status it got from a gRPC client, and Cosmos SDK v0.45's query
-		// router, which wraps a handler's error once more.
+		// A gateway that renders the status it got from a gRPC client, and Cosmos SDK's ABCI query
+		// path, which rewraps a handler's error as ErrUnknownRequest.
 		"rpc error: code = Unknown desc = Generic error: the query is not supported: query wasm contract failed",
 		"Generic error: the query is not supported: query wasm contract failed: unknown request",
+		"address cosmos1qypqxpq9qcrsszg2pvxq6rs0zqg3yyc5lzv7xu: no such contract: unknown request",
+		"Error calling the VM: Error executing Wasm: the run was aborted: wasmvm error: unknown request",
 		// A contract that wrote no text.
 		"query wasm contract failed",
 	} {
@@ -63,6 +65,8 @@ func TestCosmWasmQueryFailure_TheVMsOwnStorageErrorsAreTheNodes(t *testing.T) {
 	} {
 		for _, text := range []string{
 			"Error calling the VM: " + vmError + ": wasmvm error",
+			// The ABCI query path's rewrap after it.
+			"Error calling the VM: " + vmError + ": wasmvm error: unknown request",
 			"codespace wasm code 29: wasmvm error: Error calling the VM: " + vmError,
 			"rpc error: code = Unknown desc = Error calling the VM: " + vmError + ": wasmvm error",
 		} {
@@ -75,6 +79,8 @@ func TestCosmWasmQueryFailure_TheVMsOwnStorageErrorsAreTheNodes(t *testing.T) {
 		"codespace wasm code 29: wasmvm error: Error calling the VM: Error executing Wasm: Aborted: Cache error: Error opening Wasm file for reading",
 		// The words as a contract's own error, which ErrQueryFailed wraps, in both forms.
 		"Error calling the VM: Cache error: Error opening Wasm file for reading: query wasm contract failed",
+		"Error calling the VM: Cache error: Error opening Wasm file for reading: wasmvm error: query wasm contract failed",
+		"Error calling the VM: Cache error: Error opening Wasm file for reading: wasmvm error: unknown request: query wasm contract failed: unknown request",
 		"codespace wasm code 9: query wasm contract failed: Error calling the VM: Cache error: Error opening Wasm file for reading",
 		// A contract's own error written as an ErrVMError's status, which ErrQueryFailed still wraps.
 		"codespace wasm code 29: wasmvm error: Error calling the VM: Cache error: Error opening Wasm file for reading: query wasm contract failed",
@@ -82,6 +88,7 @@ func TestCosmWasmQueryFailure_TheVMsOwnStorageErrorsAreTheNodes(t *testing.T) {
 		// The storage words without libwasmvm's lead, which every error libwasmvm returns from a call
 		// into the VM opens with: no report of the VM's own.
 		"Cache error: Error opening Wasm file for reading: wasmvm error",
+		"Cache error: Error opening Wasm file for reading: wasmvm error: unknown request",
 		"codespace wasm code 29: wasmvm error: Hash doesn't match stored data",
 		// A contract's own error that ends in an ErrVMError's description, which ErrQueryFailed wraps.
 		"codespace wasm code 9: query wasm contract failed: Error calling the VM: Cache error: Error opening Wasm file for reading: wasmvm error",

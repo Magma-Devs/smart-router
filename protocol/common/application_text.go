@@ -64,16 +64,17 @@ var grpcStatusTextLead = regexp.MustCompile(`^rpc error: code = \w+ desc = `)
 // wasmVMErrorStatusLead opens the status an ErrVMError builds itself.
 var wasmVMErrorStatusLead = regexp.MustCompile(`^codespace wasm code \d+: wasmvm error: `)
 
-// queryFailedWrapEnd ends ErrQueryFailed's own string, with Cosmos SDK v0.45's query router's
-// rewrap after it.
+// queryFailedWrapEnd ends ErrQueryFailed's own string. Cosmos SDK's ABCI query path (baseapp
+// handleQueryGRPC), which a gateway reaches the query service through when it does not use the
+// node's gRPC server, rewraps a handler's error as ErrUnknownRequest, so ": unknown request" may follow.
 var queryFailedWrapEnd = regexp.MustCompile(`: query wasm contract failed(?:: unknown request)?$`)
 
-const (
-	// wasmVMErrorWrapEnd ends ErrVMError's own string.
-	wasmVMErrorWrapEnd = ": wasmvm error"
-	// vmCallLead opens every error libwasmvm returns from a call into the VM (RustError::VmErr).
-	vmCallLead = "Error calling the VM: "
-)
+// wasmVMErrorWrapEnd ends ErrVMError's own string, with the ABCI query path's rewrap after it as for
+// queryFailedWrapEnd.
+var wasmVMErrorWrapEnd = regexp.MustCompile(`: wasmvm error(?:: unknown request)?$`)
+
+// vmCallLead opens every error libwasmvm returns from a call into the VM (RustError::VmErr).
+const vmCallLead = "Error calling the VM: "
 
 // vmStorageErrorLeads open cosmwasm-vm's errors about the VM's own storage, read after vmCallLead:
 // its cache (VmError::CacheErr, such as "Error opening Wasm file for reading", "Error reading Wasm
@@ -83,7 +84,8 @@ var vmStorageErrorLeads = []string{"Cache error: ", "Hash doesn't match stored d
 // cosmWasmVMStorageError reports whether nodeText is an ErrVMError whose VM error is about the VM's
 // own storage (vmStorageErrorLeads) rather than the contract's run. It is read only where a
 // contract's text cannot reach: at the start of the VM's text, which opens the node's text in the
-// error's own string ("Error calling the VM: Cache error: …: wasmvm error") and follows
+// error's own string ("Error calling the VM: Cache error: …: wasmvm error", ": unknown request" after
+// it over the ABCI query path) and follows
 // wasmVMErrorStatusLead in the status the error builds. A contract's own error is wrapped in
 // ErrQueryFailed, whose description ends the error's own string, so a contract's text that starts
 // with these words is never read as one. A contract's panic reaches ErrVMError as a runtime error,
@@ -96,8 +98,8 @@ func cosmWasmVMStorageError(nodeText string) bool {
 			return false
 		}
 		vmText = text[len(lead):]
-	} else if body, isVMError := strings.CutSuffix(text, wasmVMErrorWrapEnd); isVMError {
-		vmText = body
+	} else if end := wasmVMErrorWrapEnd.FindStringIndex(text); end != nil {
+		vmText = text[:end[0]]
 	} else {
 		return false
 	}

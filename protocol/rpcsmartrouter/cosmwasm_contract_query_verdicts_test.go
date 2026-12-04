@@ -299,6 +299,8 @@ func TestCosmWasmContractQueryOnRESTControls(t *testing.T) {
 		{"an unknown status on the smart query that is not the contract's", cosmWasmSmartQueryPath, "application/json", gatewayError(codes.Unknown, "the node failed to read its store"), http.StatusInternalServerError},
 		{"the VM's own storage error on the smart query", cosmWasmSmartQueryPath, "application/json", gatewayError(codes.Unknown, "Error calling the VM: Cache error: Error opening Wasm file for reading: wasmvm error"), http.StatusInternalServerError},
 		{"the VM's own storage error on the smart query, the status the error builds", cosmWasmSmartQueryPath, "application/json", gatewayError(codes.Unknown, "codespace wasm code 29: wasmvm error: Error calling the VM: Cache error: Wasm file does not exist"), http.StatusInternalServerError},
+		{"the VM's own storage error on the smart query, over the ABCI query path", cosmWasmSmartQueryPath, "application/json", gatewayError(codes.Unknown, "Error calling the VM: Cache error: Error opening Wasm file for reading: wasmvm error: unknown request"), http.StatusInternalServerError},
+		{"the VM's own integrity error on the smart query, over the ABCI query path", cosmWasmSmartQueryPath, "application/json", gatewayError(codes.Unknown, "Error calling the VM: Hash doesn't match stored data: wasmvm error: unknown request"), http.StatusInternalServerError},
 		{"a proxy's page on the smart query", cosmWasmSmartQueryPath, "text/html", `<html><body><h1>503 Service Temporarily Unavailable</h1></body></html>`, http.StatusServiceUnavailable},
 		{"the contract's text on another path", "/cosmos/bank/v1beta1/balances/cosmos1qypqxpq9qcrsszg2pvxq6rs0zqg3yyc5lzv7xu", "application/json", contractFailure, http.StatusInternalServerError},
 	} {
