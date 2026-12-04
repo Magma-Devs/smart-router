@@ -984,6 +984,16 @@ func NodeLogName(name, rawURL string) string {
 	return name + "/" + URLFingerprint(rawURL)
 }
 
+// NodeError is err with the node at rawURL named in its text as relay_end names an upstream: the
+// url's host as its provider's name, or as the url's fingerprint when name is empty, and an IP
+// address as [address] (common.WithNodeAddressAs). errors.Is and errors.As still reach err.
+func NodeError(err error, name, rawURL string) error {
+	if name == "" {
+		name = URLFingerprint(rawURL)
+	}
+	return common.WithNodeAddressAs(err, rawURL, name)
+}
+
 // RegisterEndpointInternalPath records the spec path a registered url serves ("/v2", or "" for
 // the root), for the internal_path label of the per-url series. TON's /v2 and /v3 urls share a
 // host, so the fingerprint alone does not tell an operator which of them an alert is about.
