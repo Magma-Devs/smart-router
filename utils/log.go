@@ -64,6 +64,21 @@ var (
 	globalLogLevel atomic.Int32
 )
 
+// beforeFatalLine runs before FormatLog writes a FATAL line. The line's write ends the process and
+// closes the writer it went to, so anything that must be written on the way out is written here.
+var beforeFatalLine atomic.Pointer[func()]
+
+// SetBeforeFatalLine sets what runs before a FATAL line ends the process, and returns what puts the
+// previous one back. nil runs nothing.
+func SetBeforeFatalLine(before func()) (restore func()) {
+	var next *func()
+	if before != nil {
+		next = &before
+	}
+	previous := beforeFatalLine.Swap(next)
+	return func() { beforeFatalLine.Store(previous) }
+}
+
 func currentLogLevel() zerolog.Level {
 	return zerolog.Level(globalLogLevel.Load())
 }
@@ -559,6 +574,11 @@ func FormatLog(description string, err error, attributes []Attribute, severity u
 		}
 		attributesStr := "{" + strings.Join(attrStrings, ",") + "}"
 		output = fmt.Sprintf("%s %+v", output, attributesStr)
+	}
+	if severity == LOG_FATAL {
+		if before := beforeFatalLine.Load(); before != nil {
+			(*before)()
+		}
 	}
 	for _, event := range events {
 		event.Msg(description)

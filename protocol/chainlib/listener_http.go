@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gofiber/fiber/v2"
@@ -222,6 +223,15 @@ type wsListenerBase struct {
 	wsSubscriptionManager      WSSubscriptionManager
 	websocketConnectionLimiter *WebsocketConnectionLimiter
 	wsWG                       sync.WaitGroup // tracks active downstream WS goroutines for Shutdown drain
+	// openWebSockets is the count wsWG holds, which a WaitGroup does not expose: it moves at each
+	// wsWG.Add and wsWG.Done.
+	openWebSockets atomic.Int64
+}
+
+// OpenWebSocketConnections is the number of WebSocket connections the listener's Shutdown waits
+// for: an upgrade being answered, or a connection being served.
+func (wsl *wsListenerBase) OpenWebSocketConnections() int64 {
+	return wsl.openWebSockets.Load()
 }
 
 func newWSListenerBase(refererData *RefererData, wsSubscriptionManager WSSubscriptionManager) wsListenerBase {
@@ -254,11 +264,13 @@ func (wsl *wsListenerBase) websocketRoutes(ctx context.Context, app *fiber.App, 
 			return fiber.ErrUpgradeRequired
 		}
 		wsl.wsWG.Add(1)
+		wsl.openWebSockets.Add(1)
 		c.Locals("allowed", true)
 		err := c.Next()
 		// If the upgrade did not succeed (anything other than 101 Switching
 		// Protocols), the websocket goroutine will not run, so balance the Add.
 		if c.Response().StatusCode() != fiber.StatusSwitchingProtocols {
+			wsl.openWebSockets.Add(-1)
 			wsl.wsWG.Done()
 		}
 		return err
@@ -268,6 +280,7 @@ func (wsl *wsListenerBase) websocketRoutes(ctx context.Context, app *fiber.App, 
 	apiInterface := base.endpoint.ApiInterface
 	webSocketCallback := websocket.New(func(websocketConn *websocket.Conn) {
 		defer wsl.wsWG.Done()
+		defer wsl.openWebSockets.Add(-1)
 		canOpenConnection, decreaseIpConnection := wsl.websocketConnectionLimiter.CanOpenConnection(websocketConn)
 		defer decreaseIpConnection()
 		if !canOpenConnection {

@@ -1,0 +1,468 @@
+package rpcsmartrouter
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"sort"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/magma-Devs/smart-router/protocol/chainlib"
+	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
+	"github.com/magma-Devs/smart-router/protocol/chainlibtest"
+	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
+	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
+	"github.com/magma-Devs/smart-router/protocol/relaycore"
+	"github.com/magma-Devs/smart-router/protocol/relayprotocol"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
+	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
+	"github.com/magma-Devs/smart-router/utils"
+	"github.com/magma-Devs/smart-router/utils/rand"
+	"github.com/stretchr/testify/require"
+)
+
+// routerShutdownFields is the event's allowlist: every field docs/ROUTER-SHUTDOWN-EVENT.md lists
+// and the three the logger adds. A field outside it fails every test that reads an event.
+var routerShutdownFields = []string{
+	"cause", "drain_completed", "drain_deadline_ms", "drain_ms", "event", "exit_code", "level",
+	"message", "relays_after_drain", "relays_at_stop", "schema", "signal", "subscriptions_after_drain",
+	"subscriptions_at_stop", "time", "uptime_ms", "websockets_after_drain", "websockets_at_stop",
+}
+
+// routerShutdownDrainFields are the fields a stop that drained writes and a fatal stop does not.
+var routerShutdownDrainFields = []string{
+	"drain_completed", "drain_deadline_ms", "drain_ms", "relays_after_drain", "relays_at_stop",
+	"subscriptions_after_drain", "subscriptions_at_stop", "websockets_after_drain", "websockets_at_stop",
+}
+
+// routerShutdownEvents parses the router_shutdown lines among lines, checking each against the
+// allowlist.
+func routerShutdownEvents(t *testing.T, lines [][]byte) []map[string]any {
+	t.Helper()
+	var events []map[string]any
+	for _, line := range lines {
+		if !bytes.Contains(line, []byte(`"event":"router_shutdown"`)) {
+			continue
+		}
+		var event map[string]any
+		require.NoError(t, json.Unmarshal(line, &event), string(line))
+		t.Logf("router_shutdown: %s", bytes.TrimSpace(line))
+		fields := make([]string, 0, len(event))
+		for field := range event {
+			fields = append(fields, field)
+		}
+		sort.Strings(fields)
+		for _, field := range fields {
+			require.Contains(t, routerShutdownFields, field, "a field outside the event's allowlist")
+		}
+		require.Equal(t, "router_shutdown", event["message"])
+		require.Equal(t, "info", event["level"])
+		require.Equal(t, float64(1), event["schema"])
+		events = append(events, event)
+	}
+	return events
+}
+
+// captureRouterShutdown turns on the in-memory log sink, which LogEvent writes to like the others,
+// and returns a reader for the one router_shutdown written since.
+func captureRouterShutdown(t *testing.T) func() map[string]any {
+	t.Helper()
+	utils.EnableDebugLogBuffer(200000)
+	t.Cleanup(utils.DisableDebugLogBuffer)
+	return func() map[string]any {
+		events := routerShutdownEvents(t, utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 200000))
+		require.Len(t, events, 1, "exactly one router_shutdown per stop")
+		return events[0]
+	}
+}
+
+// signalledContext is the serve context as notifyStopSignals leaves it once sig arrived.
+func signalledContext(sig os.Signal) context.Context {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	cancel(stopSignal{signal: sig})
+	return ctx
+}
+
+const routerShutdownChildEnv = "ROUTER_SHUTDOWN_CHILD"
+
+// runRouterShutdownChild runs test in a child process in mode and returns its stderr and exit code.
+func runRouterShutdownChild(t *testing.T, test, mode string) (stderr []byte, exitCode int) {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], "-test.run=^"+test+"$")
+	cmd.Env = append(os.Environ(), routerShutdownChildEnv+"="+mode)
+	var out bytes.Buffer
+	cmd.Stderr = &out
+	err := cmd.Run()
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return out.Bytes(), exitErr.ExitCode()
+	}
+	require.NoError(t, err, "stderr: %s", out.String())
+	return out.Bytes(), 0
+}
+
+const routerShutdownConfigEnv = "ROUTER_SHUTDOWN_CONFIG"
+
+// routerShutdownChild is the child's side: a router at --log-level warn with JSON lines, as RunE
+// sets it up, stopped by mode. It exits the process the moment the stop returns, so a line not yet
+// written by then is lost.
+func routerShutdownChild(mode string) {
+	utils.JsonFormat = true
+	utils.SetGlobalLoggingLevel("warn")
+	if mode == "command" {
+		// The router command itself, on a config file it cannot parse: RunE sets up the event.
+		cmd := CreateRPCSmartRouterCobraCommand()
+		cmd.SetArgs([]string{os.Getenv(routerShutdownConfigEnv), "--log-format", "json"})
+		_ = cmd.Execute()
+		os.Exit(5)
+	}
+	report := newRouterShutdownReport(time.Now())
+	report.writeBeforeFatalLine()
+	self, err := os.FindProcess(os.Getpid())
+	if err != nil {
+		os.Exit(3)
+	}
+	send := func(sig os.Signal) {
+		if self.Signal(sig) != nil {
+			os.Exit(3)
+		}
+	}
+	switch mode {
+	case "SIGTERM", "SIGINT":
+		ctx, stopSignals := notifyStopSignals(context.Background())
+		send(map[string]os.Signal{"SIGTERM": syscall.SIGTERM, "SIGINT": syscall.SIGINT}[mode])
+		report.stopOnSignal(ctx, stopSignals, &RPCSmartRouter{}, time.Second)
+		os.Exit(0)
+	case "second-signal":
+		// The usage sink's close holds the stop for two seconds; a second SIGTERM arrives in them.
+		ctx, stopSignals := notifyStopSignals(context.Background())
+		send(syscall.SIGTERM)
+		go func() {
+			<-ctx.Done()
+			time.Sleep(200 * time.Millisecond)
+			send(syscall.SIGTERM)
+		}()
+		report.stopOnSignal(ctx, stopSignals, &RPCSmartRouter{usageSink: slowCloseSink{closeTakes: 2 * time.Second}}, time.Second)
+		os.Exit(0)
+	case "fatal":
+		utils.FormatFatal("router_shutdown test: a fatal line", nil)
+	}
+	os.Exit(4)
+}
+
+// A stop signal sent to the process: the router drains, the event is on stderr before the process
+// exits, at --log-level warn, and names the signal.
+func TestRouterShutdown_SignalIsWrittenBeforeExit(t *testing.T) {
+	if mode := os.Getenv(routerShutdownChildEnv); mode != "" {
+		routerShutdownChild(mode)
+	}
+	for _, sig := range []string{"SIGTERM", "SIGINT"} {
+		t.Run(sig, func(t *testing.T) {
+			stderr, exitCode := runRouterShutdownChild(t, "TestRouterShutdown_SignalIsWrittenBeforeExit", sig)
+			require.Equal(t, 0, exitCode, "stderr: %s", stderr)
+			events := routerShutdownEvents(t, bytes.Split(stderr, []byte("\n")))
+			require.Len(t, events, 1, "exactly one router_shutdown on stderr: %s", stderr)
+			event := events[0]
+			require.Equal(t, "signal", event["cause"])
+			require.Equal(t, sig, event["signal"])
+			require.Equal(t, float64(0), event["exit_code"])
+			require.Equal(t, true, event["drain_completed"])
+			require.Equal(t, float64(1000), event["drain_deadline_ms"])
+			for _, field := range routerShutdownDrainFields {
+				require.Contains(t, event, field)
+			}
+		})
+	}
+}
+
+// A FATAL line: the event precedes it on stderr, names the fatal stop, and carries no drain.
+func TestRouterShutdown_FatalLineWritesTheEvent(t *testing.T) {
+	if mode := os.Getenv(routerShutdownChildEnv); mode != "" {
+		routerShutdownChild(mode)
+	}
+	stderr, exitCode := runRouterShutdownChild(t, "TestRouterShutdown_FatalLineWritesTheEvent", "fatal")
+	require.Equal(t, 1, exitCode, "stderr: %s", stderr)
+	fatalAt := bytes.Index(stderr, []byte("router_shutdown test: a fatal line"))
+	eventAt := bytes.Index(stderr, []byte(`"event":"router_shutdown"`))
+	require.GreaterOrEqual(t, eventAt, 0, "no event: %s", stderr)
+	require.Greater(t, fatalAt, eventAt, "the event precedes the fatal line: %s", stderr)
+	events := routerShutdownEvents(t, bytes.Split(stderr, []byte("\n")))
+	require.Len(t, events, 1)
+	require.Equal(t, "fatal_error", events[0]["cause"])
+	require.Equal(t, float64(1), events[0]["exit_code"])
+	require.NotContains(t, events[0], "signal")
+	for _, field := range routerShutdownDrainFields {
+		require.NotContains(t, events[0], field, "a fatal stop does not drain")
+	}
+}
+
+// A second SIGTERM during the drain ends the process at once, with no event.
+func TestRouterShutdown_SecondSignalEndsTheDrain(t *testing.T) {
+	if mode := os.Getenv(routerShutdownChildEnv); mode != "" {
+		routerShutdownChild(mode)
+	}
+	stderr, exitCode := runRouterShutdownChild(t, "TestRouterShutdown_SecondSignalEndsTheDrain", "second-signal")
+	require.Equal(t, -1, exitCode, "the second signal kills the process: %s", stderr)
+	require.Empty(t, routerShutdownEvents(t, bytes.Split(stderr, []byte("\n"))))
+}
+
+// The router command writes the event before a FATAL line: here the one for a config file it cannot
+// parse.
+func TestRouterShutdown_CommandWritesTheEventOnAFatalLine(t *testing.T) {
+	if mode := os.Getenv(routerShutdownChildEnv); mode != "" {
+		routerShutdownChild(mode)
+	}
+	config := t.TempDir() + "/router.yml"
+	require.NoError(t, os.WriteFile(config, []byte("endpoints: [\n  - : :\n"), 0o600))
+	t.Setenv(routerShutdownConfigEnv, config)
+	stderr, exitCode := runRouterShutdownChild(t, "TestRouterShutdown_CommandWritesTheEventOnAFatalLine", "command")
+	require.Equal(t, 1, exitCode, "stderr: %s", stderr)
+	require.Contains(t, string(stderr), "could not load config file")
+	events := routerShutdownEvents(t, bytes.Split(stderr, []byte("\n")))
+	require.Len(t, events, 1, "stderr: %s", stderr)
+	require.Equal(t, "fatal_error", events[0]["cause"])
+}
+
+// routerShutdownListener serves manager behind a real JSON-RPC listener until the test ends, and
+// returns the listener and its address. Its serve context is not cancelled by a stop, so a client
+// connection stays open through the drain.
+func routerShutdownListener(t *testing.T, manager chainlib.WSSubscriptionManager) (chainlib.ChainListener, string) {
+	t.Helper()
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	serveCtx, cancelServe := context.WithCancel(context.Background())
+	t.Cleanup(cancelServe)
+	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	require.NoError(t, err)
+	endpoint := &routersession.RPCEndpoint{NetworkAddress: "127.0.0.1:0", ChainID: "ETH1", ApiInterface: "jsonrpc", HealthCheckPath: common.DEFAULT_HEALTH_PATH}
+	listener := chainlib.NewJrpcChainListener(serveCtx, endpoint, &routerRelaySender{parse: parseIngressSubscribe}, nil, logs, nil, manager)
+	go listener.Serve(serveCtx, common.ConsumerCmdFlags{})
+	require.Eventually(t, func() bool { return listener.GetListeningAddress() != "" }, 3*time.Second, time.Millisecond)
+	return listener, listener.GetListeningAddress()
+}
+
+func dialRouterShutdownListener(t *testing.T, addr string) *websocket.Conn {
+	t.Helper()
+	client, _, err := websocket.DefaultDialer.Dial("ws://"+addr+"/ws", nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+	return client
+}
+
+// A drain that runs out its deadline: two clients hold their sockets and one shared subscription
+// through it. The event reports the deadline missed and what was still open at both reads; the
+// subscriptions are read before the manager's Close releases them.
+func TestRouterShutdown_DrainMissesItsDeadline(t *testing.T) {
+	srv := newMockSubscriptionServer()
+	srv.messageInterval = time.Hour
+	t.Cleanup(srv.Close)
+	manager := NewDirectWSSubscriptionManager(getTestMetricsManager(), "jsonrpc", "ETH1", "jsonrpc",
+		[]*common.NodeUrl{{Url: srv.URL()}}, nil, nil, nil)
+	t.Cleanup(manager.Close)
+	listener, addr := routerShutdownListener(t, manager)
+	for id := 1; id <= 2; id++ {
+		subscribeOverSocket(t, dialRouterShutdownListener(t, addr), id, "newHeads")
+	}
+	require.Equal(t, int64(2), manager.clientSubscriptionCount(), "two clients on one upstream subscription")
+
+	router := &RPCSmartRouter{rpcServers: map[string]*RPCSmartRouterServer{
+		"ETH1-jsonrpc": {chainListener: listener, wsSubscriptionManager: manager},
+	}}
+	read := captureRouterShutdown(t)
+	const deadline = 300 * time.Millisecond
+	newRouterShutdownReport(time.Now()).stopOnSignal(signalledContext(syscall.SIGINT), func() {}, router, deadline)
+
+	event := read()
+	require.Equal(t, "signal", event["cause"])
+	require.Equal(t, "SIGINT", event["signal"])
+	require.Equal(t, false, event["drain_completed"])
+	require.Equal(t, float64(deadline.Milliseconds()), event["drain_deadline_ms"])
+	require.GreaterOrEqual(t, event["drain_ms"], float64(deadline.Milliseconds()))
+	require.Equal(t, float64(2), event["websockets_at_stop"])
+	require.Equal(t, float64(2), event["websockets_after_drain"])
+	require.Equal(t, float64(2), event["subscriptions_at_stop"])
+	require.Equal(t, float64(2), event["subscriptions_after_drain"])
+	require.Equal(t, float64(0), event["relays_at_stop"])
+	require.Equal(t, float64(0), event["relays_after_drain"])
+	require.Equal(t, int64(0), manager.clientSubscriptionCount(), "the stop released the subscriptions after the read")
+}
+
+// slowCloseSink is a usage sink whose Close takes the given time, as an OTLP flush can.
+type slowCloseSink struct {
+	metrics.NoopUsageSink
+	closeTakes time.Duration
+}
+
+func (s slowCloseSink) Close() { time.Sleep(s.closeTakes) }
+
+// A drain that finishes in time while the closes after it outlast the deadline: the drain is
+// reported complete and its duration is the drain's alone. A context that ended without a signal
+// is reported as cancelled.
+func TestRouterShutdown_DrainCompletesBeforeTheClosesAfterIt(t *testing.T) {
+	listener, _ := routerShutdownListener(t, NewNoOpWSSubscriptionManager("ETH1", "jsonrpc"))
+	const deadline = 200 * time.Millisecond
+	router := &RPCSmartRouter{
+		rpcServers: map[string]*RPCSmartRouterServer{"ETH1-jsonrpc": {chainListener: listener}},
+		usageSink:  slowCloseSink{closeTakes: 2 * deadline},
+	}
+	read := captureRouterShutdown(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	newRouterShutdownReport(time.Now().Add(-time.Minute)).stopOnSignal(ctx, func() {}, router, deadline)
+
+	event := read()
+	require.Equal(t, "cancelled", event["cause"])
+	require.NotContains(t, event, "signal")
+	require.Equal(t, true, event["drain_completed"])
+	require.Less(t, event["drain_ms"], float64(deadline.Milliseconds()))
+	require.GreaterOrEqual(t, event["uptime_ms"], float64(time.Minute.Milliseconds()))
+	for _, field := range []string{"relays", "websockets", "subscriptions"} {
+		require.Equal(t, float64(0), event[field+"_at_stop"])
+		require.Equal(t, float64(0), event[field+"_after_drain"])
+	}
+}
+
+// The serve context's cause is a context.Canceled, as signal.NotifyContext's is.
+func TestRouterShutdown_SignalCauseIsCanceled(t *testing.T) {
+	require.ErrorIs(t, context.Cause(signalledContext(syscall.SIGTERM)), context.Canceled)
+}
+
+// A FATAL line during a drain writes the event; the drain's own is then not written.
+func TestRouterShutdown_WrittenOnce(t *testing.T) {
+	read := captureRouterShutdown(t)
+	report := newRouterShutdownReport(time.Now())
+	report.write(&routerShutdown{cause: routerShutdownFatal, exitCode: 1})
+	report.stopOnSignal(signalledContext(syscall.SIGTERM), func() {}, &RPCSmartRouter{}, time.Second)
+	require.Equal(t, "fatal_error", read()["cause"])
+}
+
+// The listener's count of open WebSocket connections moves with what its Shutdown waits for: up on
+// an upgrade, down when the connection ends and when an upgrade is refused.
+func TestRouterShutdown_CountsWebSocketConnections(t *testing.T) {
+	listener, addr := routerShutdownListener(t, NewNoOpWSSubscriptionManager("ETH1", "jsonrpc"))
+	router := &RPCSmartRouter{rpcServers: map[string]*RPCSmartRouterServer{"ETH1-jsonrpc": {chainListener: listener}}}
+	websockets := func() int64 { return router.openWork().websockets }
+
+	client := dialRouterShutdownListener(t, addr)
+	require.Eventually(t, func() bool { return websockets() == 1 }, 3*time.Second, 5*time.Millisecond)
+	require.NoError(t, client.Close())
+	require.Eventually(t, func() bool { return websockets() == 0 }, 3*time.Second, 5*time.Millisecond)
+
+	// An upgrade the WebSocket handshake refuses: the version is one the server does not speak.
+	conn, err := net.Dial("tcp", addr)
+	require.NoError(t, err)
+	defer conn.Close()
+	_, err = conn.Write([]byte("GET /ws HTTP/1.1\r\nHost: " + addr + "\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" +
+		"Sec-WebSocket-Version: 7\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"))
+	require.NoError(t, err)
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	status := make([]byte, 12)
+	_, err = conn.Read(status)
+	require.NoError(t, err)
+	require.NotContains(t, string(status), "101", "the upgrade is refused")
+	require.Equal(t, int64(0), websockets(), "a refused upgrade is not an open connection")
+}
+
+// The open relays are the client relays inside SendParsedRelay, across every endpoint.
+func TestRouterShutdown_CountsOpenRelays(t *testing.T) {
+	rand.InitRandomSeed()
+	ctx := context.Background()
+	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	require.NoError(t, err)
+	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(ctx, "ETH1", spectypes.APIInterfaceJsonRPC, noop, nil, "../../", nil)
+	if closeServer != nil {
+		defer closeServer()
+	}
+	require.NoError(t, err)
+
+	arrived := make(chan struct{}, 1)
+	release := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		select {
+		case arrived <- struct{}{}:
+		default:
+		}
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x10"}`))
+	}))
+	defer upstream.Close()
+	var releaseOnce sync.Once
+	defer releaseOnce.Do(func() { close(release) })
+
+	rpcEndpoint := &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: spectypes.APIInterfaceJsonRPC}
+	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "ETH1")
+	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	connection, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstream.URL}, 5, "")
+	require.NoError(t, err)
+	endpoint := &routersession.Endpoint{NetworkAddress: upstream.URL, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}
+	provider := routersession.NewConsumerSessionWithProvider("alice", []*routersession.Endpoint{endpoint}, 100000, 1, 1)
+	provider.StaticProvider = true
+	require.NoError(t, csm.UpdateAllProviders(1, map[uint64]*routersession.ConsumerSessionsWithProvider{0: provider}, nil))
+	server := &RPCSmartRouterServer{
+		listenEndpoint:     rpcEndpoint,
+		chainParser:        chainParser,
+		consistencyConfig:  relaycore.DefaultConsistencyValidationConfig(),
+		sessionManager:     csm,
+		rpcSmartRouterLogs: logs,
+	}
+	router := &RPCSmartRouter{rpcServers: map[string]*RPCSmartRouterServer{"ETH1-jsonrpc": server, "other": {}}}
+
+	body := []byte(`{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}`)
+	chainMessage, err := chainParser.ParseMsg("", body, http.MethodPost, nil, extensionslib.ExtensionInfo{LatestBlock: 0})
+	require.NoError(t, err)
+	relayData := relayprotocol.NewRelayData(ctx, http.MethodPost, "", body, 0, spectypes.LATEST_BLOCK, spectypes.APIInterfaceJsonRPC,
+		chainMessage.GetRPCMessage().GetHeaders(), chainlib.GetAddon(chainMessage), common.GetExtensionNames(chainMessage.GetExtensions()))
+	protocolMessage := chainlib.NewProtocolMessage(chainMessage, nil, relayData, "dapp", "1.2.3.4")
+
+	require.Equal(t, int64(0), router.openWork().relays)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		callCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		_, _ = server.SendParsedRelay(callCtx, nil, protocolMessage)
+	}()
+	select {
+	case <-arrived:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the relay never reached the upstream")
+	}
+	require.Equal(t, int64(1), router.openWork().relays, "a relay waiting on its upstream is open")
+	releaseOnce.Do(func() { close(release) })
+	<-done
+	require.Equal(t, int64(0), router.openWork().relays, "a relay that returned is not")
+}
+
+// Each manager counts client subscriptions: every client attached to each upstream subscription.
+func TestRouterShutdown_CountsClientSubscriptions(t *testing.T) {
+	sender := func() *common.SafeChannelSender[*pairingtypes.RelayReply] { return nil }
+	dwsm := &DirectWSSubscriptionManager{activeSubscriptions: map[string]*directActiveSubscription{
+		"newHeads": {connectedClients: map[string]*common.SafeChannelSender[*pairingtypes.RelayReply]{"a": sender(), "b": sender()}},
+		"logs":     {connectedClients: map[string]*common.SafeChannelSender[*pairingtypes.RelayReply]{"a": sender()}},
+	}}
+	dgm := &DirectGRPCSubscriptionManager{activeSubscriptions: map[string]*grpcActiveSubscription{
+		"blocks": {connectedClients: map[string]*common.SafeChannelSender[*pairingtypes.RelayReply]{"c": sender()}},
+		"ended":  {},
+	}}
+	router := &RPCSmartRouter{rpcServers: map[string]*RPCSmartRouterServer{
+		"ETH1-jsonrpc": {wsSubscriptionManager: dwsm},
+		"ETH1-grpc":    {grpcSubscriptionManager: dgm},
+		"ETH1-rest":    {wsSubscriptionManager: NewNoOpWSSubscriptionManager("ETH1", "rest")},
+	}}
+	require.Equal(t, int64(4), router.openWork().subscriptions)
+}
