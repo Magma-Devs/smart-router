@@ -3335,8 +3335,9 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 	// this off the healthy lists would install the NoOp manager permanently: every
 	// eth_subscribe would fail for the process lifetime even after every provider
 	// recovered and HTTP relays were serving, because nothing re-creates the manager.
-	// A Direct manager with empty tiers returns the same "no endpoint" error today and
-	// can be filled in on recovery.
+	// A Direct manager with empty tiers refuses each subscribe with its own "no WebSocket
+	// endpoints available" refusal, which the client is told, and can be filled in on
+	// recovery.
 	wsConfigured := len(collectEndpoints(wsSubscriptions, relevantStaticProviderList, nil, "")) > 0 ||
 		len(collectEndpoints(wsSubscriptions, relevantBackupProviderList, nil, "")) > 0
 

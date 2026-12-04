@@ -442,7 +442,9 @@ func (se *subscriptionEndpoints) selectEndpoint(ctx context.Context, clientKey s
 // selectUntriedEndpoint is selectEndpoint over the endpoints not in tried, the ones this
 // subscribe has not failed on (subscribeWithFailover). A tried endpoint is left out of every
 // step: a sticky one is passed over, and the ranks and the hold-off are read among the rest,
-// so a held-off endpoint is tried before the backup tier when the ready one has failed.
+// so a held-off endpoint is tried before the backup tier when the ready one has failed. Its one
+// error is the exhausted sentence the endpoints were made with, which names no endpoint: the
+// WebSocket manager tells the client that refusal as it is.
 func (se *subscriptionEndpoints) selectUntriedEndpoint(ctx context.Context, clientKey string, tried map[string]struct{}) (*common.NodeUrl, error) {
 	// One snapshot for the whole cascade: setEndpoints can swap the tiers underneath
 	// us, and re-reading between tiers could see primary from before the swap and
