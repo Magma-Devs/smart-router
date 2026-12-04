@@ -20,6 +20,20 @@ func TestRedactNodeAddressAs(t *testing.T) {
 	require.ErrorIs(t, err, cause)
 }
 
+// A name that holds the host, as the redacted url an inline `smart-router health` provider is named
+// by does, leaves the host as it stands, so naming the node again at another layer changes nothing.
+func TestRedactNodeAddressAs_NameHoldingTheHostIsWrittenOnce(t *testing.T) {
+	nodeURL := "https://rpc.vendor.example/abcdef0123456789abcdef/v1"
+	name := "https://rpc.vendor.example/[redacted]"
+	text := `Post "` + nodeURL + `": dial tcp 10.0.0.7:443: lookup rpc.vendor.example: no such host`
+	once := RedactNodeAddressAs(text, nodeURL, name)
+	require.Equal(t, `Post "https://rpc.vendor.example/[redacted]": dial tcp [address]: lookup rpc.vendor.example: no such host`, once)
+	require.Equal(t, once, RedactNodeAddressAs(once, nodeURL, name))
+
+	err := WithNodeAddressAs(WithNodeAddressAs(errors.New(text), nodeURL, name), nodeURL, name)
+	require.EqualError(t, err, once)
+}
+
 // NodeAddressAsIn writes a text read from under the error WithNodeAddressAs made, as the registry
 // wrapper's cause is, with the node named as that error names it, and leaves a text alone when no
 // such error is in the chain.
