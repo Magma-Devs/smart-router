@@ -148,6 +148,7 @@ func TestXRPLSubscription_OneClientHoldsAtMostHalfOfAURL(t *testing.T) {
 	require.Equal(t, limit, node.socketCount())
 	_, _, err := subscribeXRPLFrom(t, manager, "10.0.0.1:40099", "ws-99", `1`, bookSnapshotParams())
 	require.ErrorIs(t, err, errTooManyXRPLSubscriptions)
+	require.ErrorAs(t, err, new(*chainlib.SubscriptionRefusedByRouter), "the client is told why")
 	require.Equal(t, limit, node.socketCount(), "the refused subscribe dialed nothing")
 	require.Equal(t, limit, node.subscribeCount())
 

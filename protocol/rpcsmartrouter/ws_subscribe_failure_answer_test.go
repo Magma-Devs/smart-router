@@ -1,0 +1,339 @@
+package rpcsmartrouter
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/magma-Devs/smart-router/protocol/chainlib"
+	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcclient"
+	"github.com/magma-Devs/smart-router/protocol/common"
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
+	"github.com/magma-Devs/smart-router/utils"
+	"github.com/stretchr/testify/require"
+)
+
+// closedLocalPort is a local TCP port nothing listens on.
+func closedLocalPort(t *testing.T) int {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr, ok := listener.Addr().(*net.TCPAddr)
+	require.True(t, ok)
+	require.NoError(t, listener.Close())
+	return addr.Port
+}
+
+// resettingNode is a WebSocket endpoint that accepts the connection, reads the first request on it
+// and resets the connection, so the router's read of the answer fails with the socket's addresses
+// in its text. It returns the endpoint's url and the spellings of its address.
+func resettingNode(t *testing.T) (string, []string) {
+	t.Helper()
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		_, _, _ = conn.ReadMessage()
+		if tcp, ok := conn.UnderlyingConn().(*net.TCPConn); ok {
+			_ = tcp.SetLinger(0) // the close sends a reset
+		}
+		_ = conn.UnderlyingConn().Close()
+	}))
+	t.Cleanup(server.Close)
+	host := strings.TrimPrefix(server.URL, "http://")
+	_, port, err := net.SplitHostPort(host)
+	require.NoError(t, err)
+	return "ws://" + host, []string{host, ":" + port}
+}
+
+// subscriptionFailureEnvelope reads the {"Error_Received": ...} frame a failed subscribe or
+// unsubscribe is answered with: the request's GUID and the sentence the client is told.
+func subscriptionFailureEnvelope(t *testing.T, frame string) (guid, message string) {
+	t.Helper()
+	var outer struct {
+		ErrorReceived string `json:"Error_Received"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(frame), &outer), frame)
+	var inner struct {
+		ErrorGUID string `json:"Error_GUID"`
+		Error     string `json:"Error"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(outer.ErrorReceived), &inner), frame)
+	require.NotEmpty(t, inner.ErrorGUID, "the frame carries the request's GUID: %s", frame)
+	return inner.ErrorGUID, inner.Error
+}
+
+// requestLines are the log lines written since seen that carry guid, the request's GUID, relay_end
+// among them.
+func requestLines(seen int, guid string) []string {
+	var lines []string
+	for i, record := range utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 200000) {
+		if i < seen {
+			continue
+		}
+		if line := strings.TrimSpace(string(record)); strings.Contains(line, guid) {
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
+
+// A subscribe the router cannot start is answered, through the real WebSocket listener, with the
+// router's own sentence and the request's GUID, whatever the endpoint is and however it failed: a
+// url by IP or by name with nothing listening, a name that does not resolve, an endpoint that turns
+// the connection away, and one that answers the subscribe with an error of its own. The client frame
+// names no endpoint and carries none of the endpoint's text. The request's log lines and its
+// relay_end keep the reason, with the endpoint's address written [address].
+func TestWebSocketSubscribeFailure_TheClientIsAnsweredWithTheRoutersSentence(t *testing.T) {
+	type endpoint struct {
+		url string
+		// address is every spelling of the endpoint's address the reason could carry. The client's
+		// own address is 127.0.0.1 too, so an address on the loopback is spelled with its port.
+		address []string
+		// answer is text from the endpoint's own answer, which only the log and relay_end keep.
+		answer []string
+	}
+	mockNode := func(t *testing.T) (*mockSubscriptionServer, []string) {
+		node := newMockSubscriptionServer()
+		node.messageInterval = time.Hour
+		t.Cleanup(node.Close)
+		host := strings.TrimPrefix(node.URL(), "ws://")
+		_, port, err := net.SplitHostPort(host)
+		require.NoError(t, err)
+		return node, []string{host, ":" + port}
+	}
+	cases := []struct {
+		name string
+		node func(t *testing.T) endpoint
+		// redacted marks a reason that names an address, so relay_end writes it [address].
+		redacted bool
+	}{
+		{"an IP nothing listens on", func(t *testing.T) endpoint {
+			port := strconv.Itoa(closedLocalPort(t))
+			return endpoint{url: "ws://127.0.0.1:" + port, address: []string{"127.0.0.1:" + port, ":" + port}}
+		}, true},
+		{"a name nothing listens on", func(t *testing.T) endpoint {
+			port := strconv.Itoa(closedLocalPort(t))
+			return endpoint{url: "ws://localhost:" + port, address: []string{"localhost", ":" + port}}
+		}, true},
+		{"a name that does not resolve", func(t *testing.T) endpoint {
+			return endpoint{url: "ws://subscribe-node.invalid:8546", address: []string{"subscribe-node.invalid", "8546"}}
+		}, true},
+		{"an endpoint that turns the connection away", func(t *testing.T) endpoint {
+			node, address := mockNode(t)
+			node.setRefusing(true)
+			return endpoint{url: node.URL(), address: address}
+		}, false},
+		{"an endpoint that resets the connection on the subscribe", func(t *testing.T) endpoint {
+			url, address := resettingNode(t)
+			return endpoint{url: url, address: address}
+		}, true},
+		{"an endpoint that refuses the subscribe naming an address", func(t *testing.T) endpoint {
+			node, address := mockNode(t)
+			node.subscribeRefusal.Store(&rpcclient.JsonError{Code: -32000, Message: "upstream 10.20.30.40:8545 is not available"})
+			return endpoint{url: node.URL(), address: address, answer: []string{"10.20.30.40", "not available"}}
+		}, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			read := captureRelayEnds(t)
+			node := c.node(t)
+			manager := newRelayEndSubscriptionManager(t, "ETH1", node.url)
+			dial := serveRelayEndSubscriptions(t, newRelayEndServer(t, "ETH1", spectypes.APIInterfaceJsonRPC, ethJsonRPCParser(t)), manager)
+			client := dial()
+
+			seenLines := len(utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 200000))
+			seen := len(read())
+			frame := relayEndExchange(t, client, `{"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":["newHeads"]}`)
+			guid, message := subscriptionFailureEnvelope(t, frame)
+			require.Equal(t, "could not start subscription", message, "the client is told the router's sentence: %s", frame)
+			for _, text := range append(append([]string{}, node.address...), node.answer...) {
+				require.NotContains(t, frame, text, "the client frame carries the endpoint's address or text")
+			}
+
+			events := newRelayEndsSince(read, seen)
+			require.Len(t, events, 1, "one relay_end for the subscribe")
+			require.Contains(t, events[0], guid, "relay_end is the request's")
+			if c.redacted {
+				require.Contains(t, events[0], "[address]", "relay_end keeps the reason, with the address replaced: %s", events[0])
+			}
+			lines := requestLines(seenLines, guid)
+			require.GreaterOrEqual(t, len(lines), 3, "the request's log lines: %v", lines)
+			for _, line := range lines {
+				for _, address := range node.address {
+					require.NotContains(t, line, address, "a log line of the request names the endpoint")
+				}
+			}
+		})
+	}
+}
+
+// A subscribe the router refuses itself, before it chooses an endpoint, keeps the answer it always
+// had: the client learns what to change. Here the params name no subscription the router can send.
+func TestWebSocketSubscribeFailure_TheRoutersOwnRefusalKeepsItsSentence(t *testing.T) {
+	node := newMockSubscriptionServer()
+	node.messageInterval = time.Hour
+	t.Cleanup(node.Close)
+	manager := newRelayEndSubscriptionManager(t, "ETH1", node.URL())
+	dial := serveRelayEndSubscriptions(t, newRelayEndServer(t, "ETH1", spectypes.APIInterfaceJsonRPC, ethJsonRPCParser(t)), manager)
+
+	frame := relayEndExchange(t, dial(), `{"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":{"topic":"newHeads"}}`)
+	_, message := subscriptionFailureEnvelope(t, frame)
+	require.Equal(t, `could not start subscription ErrMsg: the subscribe request cannot be built: a params object names its subscription with a string "query"`, message)
+	require.Empty(t, node.ObservedMethods(), "the router refused it before sending anything")
+}
+
+// Every subscribe and unsubscribe the manager refuses itself, before it chooses an endpoint, is
+// marked as the router's own refusal (chainlib.SubscriptionRefusedByRouter), with its text as it
+// was, so the client is told it. A failure at the endpoint is not marked.
+func TestWebSocketSubscriptionRefusals_AreMarkedAsTheRoutersOwn(t *testing.T) {
+	limits := func(edit func(*SubscriptionLimits)) *WebsocketConfig {
+		config := DefaultWebsocketConfig()
+		edit(&config.SubscriptionLimits)
+		return config
+	}
+	newManager := func(t *testing.T, config *WebsocketConfig) *DirectWSSubscriptionManager {
+		manager := NewDirectWSSubscriptionManager(getTestMetricsManager(), "jsonrpc", "ETH1", "jsonrpc",
+			[]*common.NodeUrl{{Url: "ws://127.0.0.1:" + strconv.Itoa(closedLocalPort(t))}}, nil, nil, config)
+		t.Cleanup(manager.Close)
+		return manager
+	}
+	subscribe := func(manager chainlib.WSSubscriptionManager, params interface{}) error {
+		_, _, err := manager.StartSubscription(context.Background(), &mockWSProtocolMessage{method: "eth_subscribe", params: params}, "dapp", "10.0.0.1", "ws-1", nil)
+		return err
+	}
+	unsubscribe := func(manager chainlib.WSSubscriptionManager, params interface{}) error {
+		_, err := manager.Unsubscribe(context.Background(), &mockWSProtocolMessage{method: "eth_unsubscribe", params: params}, "dapp", "10.0.0.1", "ws-1", nil)
+		return err
+	}
+	cases := []struct {
+		name string
+		err  func(t *testing.T) error
+		text string
+	}{
+		{"params that do not marshal", func(t *testing.T) error {
+			return subscribe(newManager(t, nil), []interface{}{make(chan int)})
+		}, "could not marshal params"},
+		{"params the subscribe cannot be built from", func(t *testing.T) error {
+			return subscribe(newManager(t, nil), map[string]interface{}{"topic": "newHeads"})
+		}, "the subscribe request cannot be built"},
+		{"the client's subscribes per minute", func(t *testing.T) error {
+			manager := newManager(t, limits(func(l *SubscriptionLimits) { l.SubscriptionsPerMinutePerClient = 1 }))
+			_ = subscribe(manager, []interface{}{"newHeads"})
+			return subscribe(manager, []interface{}{"newHeads"})
+		}, "subscription rate limit exceeded"},
+		{"the client's subscriptions", func(t *testing.T) error {
+			return subscribe(newManager(t, limits(func(l *SubscriptionLimits) {
+				l.MaxSubscriptionsPerClient, l.PerClientLimitEnforcement = 0, "reject"
+			})), []interface{}{"newHeads"})
+		}, "subscription limit exceeded"},
+		{"every client's subscriptions", func(t *testing.T) error {
+			return subscribe(newManager(t, limits(func(l *SubscriptionLimits) {
+				l.MaxTotalSubscriptions, l.TotalLimitEnforcement = 0, "reject"
+			})), []interface{}{"newHeads"})
+		}, "global subscription limit exceeded"},
+		{"a chain with no WebSocket endpoint", func(t *testing.T) error {
+			return subscribe(NewNoOpWSSubscriptionManager("ETH1", "jsonrpc"), []interface{}{"newHeads"})
+		}, "WebSocket subscriptions not available"},
+		{"an unsubscribe that names no subscription id", func(t *testing.T) error {
+			return unsubscribe(newManager(t, nil), []interface{}{})
+		}, "failed to extract subscription ID"},
+		{"the client's unsubscribes per minute", func(t *testing.T) error {
+			manager := newManager(t, limits(func(l *SubscriptionLimits) { l.UnsubscribesPerMinutePerClient = 1 }))
+			_ = unsubscribe(manager, []interface{}{"0x1"})
+			return unsubscribe(manager, []interface{}{"0x1"})
+		}, "unsubscribe rate limit exceeded"},
+		{"an unsubscribe on a chain with no WebSocket endpoint", func(t *testing.T) error {
+			return unsubscribe(NewNoOpWSSubscriptionManager("ETH1", "jsonrpc"), []interface{}{"0x1"})
+		}, "WebSocket subscriptions not available"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			err := c.err(t)
+			var refused *chainlib.SubscriptionRefusedByRouter
+			require.ErrorAs(t, err, &refused, "%v", err)
+			require.Contains(t, refused.Error(), c.text)
+			require.Equal(t, err.Error(), refused.Error(), "the refusal's text is as it was")
+		})
+	}
+
+	t.Run("a dial the endpoint refused", func(t *testing.T) {
+		port := strconv.Itoa(closedLocalPort(t))
+		manager := NewDirectWSSubscriptionManager(getTestMetricsManager(), "jsonrpc", "ETH1", "jsonrpc",
+			[]*common.NodeUrl{{Url: "ws://127.0.0.1:" + port}}, nil, nil, nil)
+		t.Cleanup(manager.Close)
+		err := subscribe(manager, []interface{}{"newHeads"})
+		require.Error(t, err)
+		require.False(t, errors.As(err, new(*chainlib.SubscriptionRefusedByRouter)), "a failure at the endpoint is not the router's refusal: %v", err)
+		require.NotContains(t, err.Error(), port, "the endpoint's address is written [address]")
+		require.Contains(t, err.Error(), "dial tcp [address]: connect: connection refused")
+	})
+}
+
+// An unsubscribe whose call the endpoint cuts off with a reset is answered with the router's
+// sentence, and its relay_end and the request's log lines write the endpoint's address as
+// [address]. The client's subscription still ends.
+func TestWebSocketUnsubscribeFailure_TheClientIsAnsweredWithTheRoutersSentence(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		for {
+			_, frame, err := conn.ReadMessage()
+			if err != nil {
+				return
+			}
+			var request struct {
+				ID     json.RawMessage `json:"id"`
+				Method string          `json:"method"`
+			}
+			_ = json.Unmarshal(frame, &request)
+			if request.Method != "eth_subscribe" {
+				if tcp, ok := conn.UnderlyingConn().(*net.TCPConn); ok {
+					_ = tcp.SetLinger(0) // the close sends a reset
+				}
+				_ = conn.UnderlyingConn().Close()
+				return
+			}
+			_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"jsonrpc":"2.0","id":`+string(request.ID)+`,"result":"0xabc"}`))
+		}
+	}))
+	t.Cleanup(server.Close)
+	host := strings.TrimPrefix(server.URL, "http://")
+	_, port, err := net.SplitHostPort(host)
+	require.NoError(t, err)
+
+	read := captureRelayEnds(t)
+	manager := newRelayEndSubscriptionManager(t, "ETH1", "ws://"+host)
+	dial := serveRelayEndSubscriptions(t, newRelayEndServer(t, "ETH1", spectypes.APIInterfaceJsonRPC, ethJsonRPCParser(t)), manager)
+	client := dial()
+	id := relayEndSubscriptionID(t, relayEndExchange(t, client, `{"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":["newHeads"]}`))
+
+	seenLines := len(utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 200000))
+	seen := len(read())
+	frame := relayEndExchange(t, client, `{"jsonrpc":"2.0","id":2,"method":"eth_unsubscribe","params":["`+id+`"]}`)
+	guid, message := subscriptionFailureEnvelope(t, frame)
+	require.Equal(t, "upstream unsubscribe failed", message, "the client is told the router's sentence: %s", frame)
+	require.NotContains(t, frame, ":"+port)
+
+	events := newRelayEndsSince(read, seen)
+	require.Len(t, events, 1, "one relay_end for the unsubscribe")
+	require.Contains(t, events[0], "[address]", "relay_end keeps the reason, with the address replaced: %s", events[0])
+	for _, line := range requestLines(seenLines, guid) {
+		require.NotContains(t, line, ":"+port, "a log line of the request names the endpoint")
+	}
+	require.Eventually(t, func() bool { return manager.totalSubscriptions.Load() == 0 }, 5*time.Second, 5*time.Millisecond,
+		"the client's subscription ends")
+}

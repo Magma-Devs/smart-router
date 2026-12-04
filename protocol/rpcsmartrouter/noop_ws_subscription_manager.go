@@ -46,8 +46,8 @@ func (n *NoOpWSSubscriptionManager) StartSubscription(
 		utils.LogAttr("dappID", dappID),
 		utils.LogAttr("hint", "Configure ws:// or wss:// URLs in static-providers-list to enable subscriptions"),
 	)
-	return nil, nil, fmt.Errorf("WebSocket subscriptions not available: no ws:// or wss:// endpoints configured for chain %s. "+
-		"Add WebSocket URLs to your static-providers-list configuration to enable subscriptions", n.chainID)
+	return nil, nil, chainlib.NewSubscriptionRefusedByRouter(fmt.Errorf("WebSocket subscriptions not available: no ws:// or wss:// endpoints configured for chain %s. "+
+		"Add WebSocket URLs to your static-providers-list configuration to enable subscriptions", n.chainID))
 }
 
 // Unsubscribe returns an error indicating WebSocket subscriptions are not configured.
@@ -63,7 +63,7 @@ func (n *NoOpWSSubscriptionManager) Unsubscribe(
 		utils.LogAttr("chainID", n.chainID),
 		utils.LogAttr("apiInterface", n.apiInterface),
 	)
-	return nil, fmt.Errorf("WebSocket subscriptions not available: no ws:// or wss:// endpoints configured for chain %s", n.chainID)
+	return nil, chainlib.NewSubscriptionRefusedByRouter(fmt.Errorf("WebSocket subscriptions not available: no ws:// or wss:// endpoints configured for chain %s", n.chainID))
 }
 
 // UnsubscribeAll is a no-op since no subscriptions can exist without WebSocket endpoints.

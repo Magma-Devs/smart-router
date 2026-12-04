@@ -145,7 +145,10 @@ func TestRefusedSubscribeIsCountedAsTheSubscriptions(t *testing.T) {
 			_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
 			_, reply, err := client.ReadMessage()
 			require.NoError(t, err)
-			require.Contains(t, string(reply), "upstream rejected subscribe", "the client is refused")
+			// The client is refused with the router's own sentence; the node's answer stays in the log
+			// and relay_end.
+			require.Contains(t, string(reply), "could not start subscription", "the client is refused")
+			require.NotContains(t, string(reply), "upstream rejected subscribe", "the node's answer is not handed to the client")
 
 			require.Eventually(t, func() bool { return len(counted()) == 1 }, 2*time.Second, 5*time.Millisecond)
 			require.Equal(t, []countedError{{name: tc.verdict, chainID: "ETH1", apiInterface: spectypes.APIInterfaceJsonRPC, source: common.ErrorSourceSubscription}}, counted())

@@ -28,7 +28,11 @@ type WSSubscriptionManager interface {
 	//   - repliesChan: Channel for receiving subscription messages. Nil when this client
 	//     already holds this exact subscription: it gets its existing reply again, and the
 	//     channel from its first subscribe keeps delivering.
-	//   - error: Any error that occurred
+	//   - error: Any error that occurred, for the log and relay_end. The client is answered
+	//     with a fixed sentence (webSocketSubscribeFailureMessage) unless the error is a
+	//     refusal the manager made itself, before it chose an endpoint or sent anything
+	//     upstream, marked with NewSubscriptionRefusedByRouter: the client is told that one's
+	//     text. An endpoint's address in the error is written as [address].
 	StartSubscription(
 		ctx context.Context,
 		protocolMessage ProtocolMessage,
@@ -41,7 +45,9 @@ type WSSubscriptionManager interface {
 	// Unsubscribe handles an explicit unsubscribe request from a client.
 	// The subscription ID is extracted from the protocolMessage.
 	// Returns the node's response bytes when available (DirectWS streams the actual node
-	// response); returns nil when the implementation has no response to hand back.
+	// response); returns nil when the implementation has no response to hand back. Its
+	// error is told to the client under the same rule as StartSubscription's
+	// (webSocketUnsubscribeFailureMessage).
 	Unsubscribe(
 		ctx context.Context,
 		protocolMessage ProtocolMessage,

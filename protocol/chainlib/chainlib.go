@@ -178,6 +178,31 @@ type GRPCSubscriptionManager interface {
 	ClientKey(dappID, consumerIp, connectionUniqueId string) string
 }
 
+// SubscriptionRefusedByRouter is what a WSSubscriptionManager returns for a subscribe or an
+// unsubscribe it refused itself, before it chose an endpoint or sent anything upstream: params it
+// does not send, a limit the client is at, or no endpoint configured for subscriptions. Its text is
+// the router's own, so the WebSocket client is answered with it. Any other failure is answered with
+// a fixed sentence, and its reason goes to the log and relay_end only
+// (webSocketSubscribeFailureMessage). Wrap only an error whose text the router wrote from the
+// client's request and its own state, never one an endpoint's dial or answer produced.
+type SubscriptionRefusedByRouter struct {
+	err error
+}
+
+// NewSubscriptionRefusedByRouter marks err as a refusal the router made itself
+// (SubscriptionRefusedByRouter), or returns nil for a nil err.
+func NewSubscriptionRefusedByRouter(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &SubscriptionRefusedByRouter{err: err}
+}
+
+func (e *SubscriptionRefusedByRouter) Error() string { return e.err.Error() }
+
+// Unwrap keeps the refusal's own error reachable for errors.Is and errors.As.
+func (e *SubscriptionRefusedByRouter) Unwrap() error { return e.err }
+
 // ErrSubscriptionLimitReached is what a GRPCSubscriptionManager wraps when it turns a
 // subscription away at its per-client or its global limit.
 var ErrSubscriptionLimitReached = errors.New("subscription limit reached")
