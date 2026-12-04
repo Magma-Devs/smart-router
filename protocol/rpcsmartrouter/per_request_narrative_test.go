@@ -9,6 +9,7 @@ import (
 	"go/token"
 	"net/http"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -166,8 +167,8 @@ func TestPerRequestNarrative_OnlyRelayEndAtInfo_MAG6012(t *testing.T) {
 // function that writes it. The demoted lines are FormatDebug (or a helper that writes at debug); an
 // error a function returns and its caller logs is built with FormatErrorSilent, which returns
 // FormatError's text and writes no line; the lines still read elsewhere, and each WARN or ERROR
-// restatement no other WARN or ERROR line of the same failure stands in for, keep their level. The
-// test fails when a line's level or message moves.
+// restatement that neither another WARN or ERROR line nor a relay_end recorded series counts, keep
+// their level. The test fails when a line's level or message moves.
 var narrativeLevels = []struct{ file, message, function string }{
 	{"protocol/chainlib/jsonRPC.go", "Consumer received a new JSON-RPC request", "FormatDebug"},
 	{"protocol/chainlib/rest.go", "Consumer received a new REST non-POST request", "FormatDebug"},
@@ -191,6 +192,12 @@ var narrativeLevels = []struct{ file, message, function string }{
 	{"protocol/metrics/rpcconsumer_logs.go", "UniqueGuidResponseForError", "FormatDebugErr"},
 	{"protocol/chainlib/chainproxy/rpcInterfaceMessages/jsonRPCMessage.go", "failed unmarshaling JsonrpcMessage", "FormatErrorSilent"},
 
+	// Failure restatements the fleet Loki counts from relay_end: smartrouter_relay_errors by
+	// stop_reason AllProvidersExhausted, and smartrouter_relay_first_failed_attempt and
+	// smartrouter_relay_errors by the node_error outcome.
+	{"protocol/relaycore/unified_relay_state_machine.go", circuitBreakerLine, "FormatDebug"},
+	{"protocol/relaycore/results_manager.go", nodeErrorReplyLine, "LogCodedNodeAnswer"},
+
 	// Still read elsewhere, or not covered by relay_end.
 	{"protocol/rpcsmartrouter/rpcsmartrouter_server.go", "skipping endpoint due to consistency check", "FormatInfo"},
 	{"protocol/chainlib/grpc.go", "in <<< GRPC stream subscribe", "FormatInfo"},
@@ -204,10 +211,9 @@ var narrativeLevels = []struct{ file, message, function string }{
 	{"protocol/relaycore/relay_processor.go", "cross-validation failed: agreement threshold not reached", "FormatInfo"},
 	{"protocol/relaycore/relay_processor.go", "❌ [Quorum] FAILED - Majority count is less than required quorum size", "FormatInfo"},
 	{"protocol/relaycore/relay_processor.go", "cross-validation failed: group-diversity requirement not met", "FormatInfo"},
-	// WARN and ERROR restatements with no other WARN or ERROR line for the same failure:
-	// smartrouter_warn_error_lines counts them by message until a relay_end-by-error series exists.
+	// WARN and ERROR restatements that no other WARN or ERROR line stands in for and no relay_end
+	// recorded series counts: smartrouter_warn_error_lines counts them by message.
 	{"protocol/relaycore/unified_relay_state_machine.go", "Relay processing timeout expired", "FormatWarning"},
-	{"protocol/relaycore/unified_relay_state_machine.go", "Circuit breaker: all providers exhausted, stopping new attempts — relays already in flight may still answer", "FormatWarning"},
 	{"protocol/chainlib/chainproxy/rpcclient/handler.go", "Unsolicited RPC response", "FormatWarning"},
 	{"protocol/chainlib/base_chain_parser.go", "API was found on a different connection type", "FormatWarning"},
 	{"protocol/chainlib/proxy_http.go", "Received invalid status code", "FormatWarning"},
@@ -425,5 +431,138 @@ func TestFailedRequest_OnlyRelayEndAtInfo_MAG6012(t *testing.T) {
 			}
 		}
 		require.True(t, seen, "the failed relay writes UniqueGuidResponseForError at debug")
+	})
+}
+
+const (
+	circuitBreakerLine = "Circuit breaker: all providers exhausted, stopping new attempts — relays already in flight may still answer"
+	nodeErrorReplyLine = "received node error reply from provider"
+)
+
+// countedFromRelayEnd are the failure restatements the fleet Loki counts from relay_end, with the
+// fields each keeps at debug.
+var countedFromRelayEnd = map[string][]string{
+	circuitBreakerLine: {"GUID", "batchNumber", "stillInFlight"},
+	nodeErrorReplyLine: {"GUID", "provider", "statusCode", "api", "error_name", "error"},
+}
+
+// firstFailedAttempt is the regexp smartrouter_relay_first_failed_attempt:count1m reads a relay_end
+// line with (devops-magmadevs, smart-router-fleet-loki recording rules): the first attempt the line
+// lists with a failed outcome, its outcome and error_code written together in this order.
+var firstFailedAttempt = regexp.MustCompile(`"outcome":"(node_error|rate_limited|timeout|transport_error|not_sent)","error_code":"([^"]*)"`)
+
+// TestNodeErrorsExhaustThePool_OnlyRelayEndAtInfo_MAG6073: a relay through a router's JSON-RPC
+// listener whose two upstreams both answer a node error that blames the endpoint ends with the pool
+// exhausted. At --log-level info it writes neither the circuit-breaker line nor the node-error
+// reply line; its relay_end carries what the recorded series count instead: outcome node_error,
+// stop_reason AllProvidersExhausted, and a first failed attempt with outcome node_error and its
+// error_code. At debug it writes both lines, at debug, with their fields.
+func TestNodeErrorsExhaustThePool_OnlyRelayEndAtInfo_MAG6073(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	t.Cleanup(func() { utils.SetGlobalLoggingLevel("debug") })
+	read := captureRelayEnds(t)
+
+	nodeDown := relayEndReply(http.StatusOK, relayEndNodeDown, 0)
+	server := newRelayEndServer(t, "ETH1", spectypes.APIInterfaceJsonRPC, ethJsonRPCParser(t),
+		relayEndNode{"node-a", nodeDown}, relayEndNode{"node-b", nodeDown})
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	require.NoError(t, err)
+	endpoint := &routersession.RPCEndpoint{NetworkAddress: "127.0.0.1:0", ChainID: "ETH1", ApiInterface: spectypes.APIInterfaceJsonRPC, HealthCheckPath: common.DEFAULT_HEALTH_PATH}
+	listener := chainlib.NewJrpcChainListener(ctx, endpoint, server, nil, logs, nil, NewNoOpWSSubscriptionManager("ETH1", spectypes.APIInterfaceJsonRPC))
+	go listener.Serve(ctx, common.ConsumerCmdFlags{})
+	t.Cleanup(func() {
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer shutdownCancel()
+		_ = listener.Shutdown(shutdownCtx)
+	})
+	require.Eventually(t, func() bool { return listener.GetListeningAddress() != "" }, 3*time.Second, time.Millisecond)
+	address := listener.GetListeningAddress()
+
+	// relay sends one request at level and returns its relay_end line, parsed and as written, and
+	// every other line of it.
+	relay := func(t *testing.T, level string) (map[string]any, string, []map[string]any) {
+		t.Helper()
+		utils.SetGlobalLoggingLevel(level)
+		utils.ClearDebugLogBuffer()
+		requestID := "req-mag6073-" + level
+		request, err := http.NewRequest(http.MethodPost, "http://"+address+"/", bytes.NewBufferString(relayEndRead))
+		require.NoError(t, err)
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("X-Request-Id", requestID)
+		response, err := http.DefaultClient.Do(request)
+		require.NoError(t, err)
+		_ = response.Body.Close()
+
+		var event map[string]any
+		var raw string
+		for _, line := range read() {
+			var fields map[string]any
+			require.NoError(t, json.Unmarshal([]byte(line), &fields))
+			if fields["request_id"] == requestID {
+				require.Nil(t, event, "one relay_end per relay")
+				event, raw = fields, line
+			}
+		}
+		require.NotNil(t, event, "the relay's relay_end, at %s", level)
+		guid, _ := event["GUID"].(string)
+		require.NotEmpty(t, guid)
+		mine := `"GUID":"` + guid + `"`
+		var lines []map[string]any
+		for _, record := range utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 200000) {
+			if !bytes.Contains(record, []byte(mine)) {
+				continue
+			}
+			var fields map[string]any
+			require.NoError(t, json.Unmarshal(record, &fields))
+			if fields["event"] != "relay_end" {
+				lines = append(lines, fields)
+			}
+		}
+		return event, raw, lines
+	}
+
+	t.Run("info", func(t *testing.T) {
+		event, raw, lines := relay(t, "info")
+		// What smartrouter_relay_errors:count1m reads: the request's outcome and stop_reason.
+		require.Equal(t, "node_error", event["outcome"], raw)
+		require.Equal(t, "AllProvidersExhausted", event["stop_reason"], "the circuit breaker's stop, as the series counts it")
+		attempts, isList := event["attempts"].([]any)
+		require.True(t, isList, "relay_end lists the attempts")
+		require.Len(t, attempts, 2, "one node error from each upstream")
+		// What smartrouter_relay_first_failed_attempt:count1m reads, off the line as written.
+		match := firstFailedAttempt.FindStringSubmatch(raw)
+		require.NotNil(t, match, "the first failed attempt, as the recorded series reads it: %s", raw)
+		require.Equal(t, "node_error", match[1])
+		verdict, known := common.RouterErrorByName(match[2])
+		require.True(t, known, "the attempt's error_code is a registered verdict: %q", match[2])
+		require.True(t, verdict.EndpointAtFault(), "%s blames the endpoint: the reply line was ERROR for it", verdict.Name)
+		for _, line := range lines {
+			message, _ := line["message"].(string)
+			_, isCounted := countedFromRelayEnd[message]
+			require.False(t, isCounted, "%q is written at --log-level info, at %v", message, line["level"])
+		}
+	})
+
+	t.Run("debug", func(t *testing.T) {
+		_, _, lines := relay(t, "debug")
+		seen := map[string]int{}
+		for _, line := range lines {
+			message, _ := line["message"].(string)
+			keys, isCounted := countedFromRelayEnd[message]
+			if !isCounted {
+				continue
+			}
+			seen[message]++
+			require.Equal(t, "debug", line["level"], "%q", message)
+			for _, key := range keys {
+				require.Contains(t, line, key, "%q keeps its field %q", message, key)
+			}
+		}
+		require.Equal(t, map[string]int{circuitBreakerLine: 1, nodeErrorReplyLine: 2}, seen,
+			"one circuit-breaker line per request, one node-error line per attempt")
 	})
 }

@@ -598,10 +598,10 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 						stillInFlight := sm.usedProviders.CurrentlyUsed()
 						sm.recordStopReason("AllProvidersExhausted")
 						// Once per request, not once per window. The ticker keeps asking for a hedge
-						// while an attempt is in flight, and every ask lands here, so an unconditional
-						// WARNING produced one identical line per window for the whole request.
-						// Repeats carry no new information: the same pool is still empty for the same
-						// reason. The trace keeps them available when debugging a single relay.
+						// while an attempt is in flight, and every ask lands here; repeats carry no new
+						// information, so they are trace. The first is debug: the request's relay_end
+						// records the stop as stop_reason AllProvidersExhausted, and the fleet Loki
+						// counts it from there (smartrouter_relay_errors).
 						if sm.pairingEmptyWarned {
 							utils.FormatTrace("[StateMachine] circuit breaker: pool still empty",
 								utils.LogAttr("GUID", sm.ctx),
@@ -609,8 +609,7 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 							)
 						} else {
 							sm.pairingEmptyWarned = true
-							utils.FormatWarning("Circuit breaker: all providers exhausted, stopping new attempts — relays already in flight may still answer",
-								nil,
+							utils.FormatDebug("Circuit breaker: all providers exhausted, stopping new attempts — relays already in flight may still answer",
 								utils.LogAttr("GUID", sm.ctx),
 								utils.LogAttr("batchNumber", sm.usedProviders.BatchNumber()),
 								utils.LogAttr("stillInFlight", stillInFlight),
