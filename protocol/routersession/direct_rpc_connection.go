@@ -517,7 +517,7 @@ type GRPCDirectRPCConnection struct {
 	closed atomic.Bool
 
 	// newConnector builds the pooled connector. Production leaves it nil and gets
-	// newGRPCConnector; tests substitute a fake, or one that blocks mid-construction
+	// newGRPCConnectorFor; tests substitute a fake, or one that blocks mid-construction
 	// to pin down the Close-during-initialization ordering. It is read under initMu
 	// and must be set before the first request.
 	newConnector grpcConnectorFactory
@@ -587,16 +587,20 @@ func (g *GRPCDirectRPCConnection) borrowConn(ctx context.Context) (*grpc.ClientC
 // reaching initialize() in a test means dialing a real node.
 type grpcConnectorFactory func(lifetimeCtx, dialCtx context.Context, nConns uint, nodeUrl common.NodeUrl) (grpcConnectorInterface, error)
 
-// newGRPCConnector is the production factory. It returns an explicit nil interface
-// on failure: returning the (*GRPCConnector)(nil) that NewGRPCConnector hands back
+// newGRPCConnectorFor is the production factory for the node configured as configuredURL, which
+// the connector's lines name by its fingerprint, the url label of its per-url series: the nodeUrl
+// it is given is the url without its scheme (initialize). It returns an explicit nil interface
+// on failure: returning the (*GRPCConnector)(nil) that NewGRPCConnectorFor hands back
 // alongside an error would produce a non-nil interface holding a nil pointer, and
 // every downstream nil check would silently pass.
-func newGRPCConnector(lifetimeCtx, dialCtx context.Context, nConns uint, nodeUrl common.NodeUrl) (grpcConnectorInterface, error) {
-	connector, err := chainproxy.NewGRPCConnector(lifetimeCtx, dialCtx, nConns, nodeUrl)
-	if err != nil {
-		return nil, err
+func newGRPCConnectorFor(configuredURL string) grpcConnectorFactory {
+	return func(lifetimeCtx, dialCtx context.Context, nConns uint, nodeUrl common.NodeUrl) (grpcConnectorInterface, error) {
+		connector, err := chainproxy.NewGRPCConnectorFor(lifetimeCtx, dialCtx, nConns, nodeUrl, configuredURL)
+		if err != nil {
+			return nil, err
+		}
+		return connector, nil
 	}
-	return connector, nil
 }
 
 // ErrGRPCConnectionClosed is returned when a request is attempted on a gRPC
@@ -1515,7 +1519,7 @@ func (g *GRPCDirectRPCConnection) initialize(ctx context.Context) error {
 
 	newConnector := g.newConnector
 	if newConnector == nil {
-		newConnector = newGRPCConnector
+		newConnector = newGRPCConnectorFor(g.nodeUrl.Url)
 	}
 	// The two contexts are the whole point of MAG-2808's second half:
 	//
