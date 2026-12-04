@@ -3,6 +3,7 @@ package rpcInterfaceMessages
 import (
 	"bytes"
 	"fmt"
+	"net/http"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -114,7 +115,47 @@ func (jm RestMessage) CheckResponseError(data []byte, httpStatusCode int) (hasEr
 	if message, isAptosError := aptosServerErrorMessage(jm.apiPath(), data, httpStatusCode); isAptosError {
 		return true, message
 	}
+	if message, isContractQueryFailure := cosmWasmSmartQueryFailureMessage(jm.apiPath(), data, httpStatusCode); isContractQueryFailure {
+		return true, message
+	}
 	return true, extractErrorMessage(data, httpStatusCode)
+}
+
+// cosmWasmSmartQueryPath is wasmd's REST smart query, the gRPC gateway's route to
+// cosmwasm.wasm.v1.Query/SmartContractState, as a spec names the api.
+const cosmWasmSmartQueryPath = "/cosmwasm/wasm/v1/contract/{address}/smart/{query_data}"
+
+// cosmWasmSmartQueryRequestPath is cosmWasmSmartQueryPath as a client's path writes it, for a message
+// built without the spec api.
+var cosmWasmSmartQueryRequestPath = regexp.MustCompile(`^/cosmwasm/wasm/v1/contract/[^/]+/smart/.+$`)
+
+// grpcGatewayUnknownCode is codes.Unknown, the code in the gRPC gateway's error body for a status
+// wasmd's errors carry: they register no gRPC code of their own.
+const grpcGatewayUnknownCode = 2
+
+// cosmWasmSmartQueryFailureMessage writes the gateway's 500 for a smart query whose contract run
+// failed as common.ContractQueryFailureMessage, so the registry reads its text as the contract's and
+// never as the node's. The gateway answers codes.Unknown with a 500 and the body
+// {"code": 2, "message": <the status message>, "details": []}; the message is wasmd's error for the
+// failed run (common.CosmWasmQueryFailure). Only that shape on the smart query is read so: any other
+// path, status or body keeps extractErrorMessage's reading, and a 500 the node writes about itself
+// stays its internal error.
+func cosmWasmSmartQueryFailureMessage(path string, data []byte, httpStatusCode int) (string, bool) {
+	if httpStatusCode != http.StatusInternalServerError {
+		return "", false
+	}
+	if path != cosmWasmSmartQueryPath && !cosmWasmSmartQueryRequestPath.MatchString(path) {
+		return "", false
+	}
+	var body struct {
+		Code    *int    `json:"code"`
+		Message *string `json:"message"`
+	}
+	if json.Unmarshal(data, &body) != nil || body.Code == nil || *body.Code != grpcGatewayUnknownCode ||
+		body.Message == nil || !common.CosmWasmQueryFailure(*body.Message) {
+		return "", false
+	}
+	return common.ContractQueryFailureMessage(*body.Message), true
 }
 
 // htmlPagePrefixes are how an HTML page starts, matched without regard to case after any leading

@@ -1321,7 +1321,8 @@ func (d *DirectRPCRelaySender) sendGRPCRelay(
 			// builds both from one errorCode), so this loses nothing.
 			hasError, errorMessage := chainMessage.CheckResponseError(response.Data, response.StatusCode)
 			// GrpcMessage.CheckResponseError decides hasError from the status code alone
-			// and always returns an EMPTY message. Classifying on "" would reduce the
+			// and returns an EMPTY message, except for a failed contract query, whose
+			// message is the contract's text. Classifying on "" would reduce the
 			// gRPC registry to its three code matchers and silently disable every
 			// message-based row it has — "rate limit", "unimplemented", ENHANCE_YOUR_CALM
 			// — so a RESOURCE_EXHAUSTED saying "rate limit exceeded" would be scored as
@@ -1380,8 +1381,11 @@ func (d *DirectRPCRelaySender) sendGRPCRelay(
 				//     endpoint was blamed and the wait never applied (MAG-5488).
 				//   - Any other typed rate limit applies only where the registry found nothing; without
 				//     it the reply was UNKNOWN_ERROR and scored against the endpoint (MAG-4278 item 5).
+				//   - None applies to an application's own text (common.IsApplicationText), such as a
+				//     failed contract query's: the transport typed it from the same words the registry
+				//     reads, and those words are the application's, not the node's.
 				asksForAWait := grpcErr.Code == uint32(codes.ResourceExhausted) && result.RetryAfter > 0
-				if grpcErr.RateLimited() && (asksForAWait ||
+				if grpcErr.RateLimited() && !common.IsApplicationText(errorMessage) && (asksForAWait ||
 					common.ClassifyReply(d.chainFamily, spectypes.APIInterfaceGrpc, response.StatusCode, errorMessage) == common.RouterErrorUnknown) {
 					result.ApplyRouterErrorClassification(common.RouterErrorNodeRateLimited)
 				}
