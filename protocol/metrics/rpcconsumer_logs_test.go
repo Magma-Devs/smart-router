@@ -65,8 +65,9 @@ func TestGetUniqueGuidResponseDeterministic(t *testing.T) {
 
 // A request's lines are found with the line filter |= "\"GUID\":\"<id>\"". The error-masking
 // line carries the GUID it is handed under GUID, byte for byte as the request's other lines render
-// it from the request's GUID or its context, and keeps msgSeed.
+// it from the request's GUID or its context, and keeps msgSeed. The line is debug.
 func TestGetUniqueGuidResponseForError_LogsTheGUID(t *testing.T) {
+	utils.SetGlobalLoggingLevel("debug")
 	// The debug ring gets the same fields as the stderr sink, and reading it does not
 	// depend on which stderr logger is installed.
 	utils.EnableDebugLogBuffer(100)
@@ -93,6 +94,7 @@ func TestGetUniqueGuidResponseForError_LogsTheGUID(t *testing.T) {
 		require.Contains(t, lines[message], filter, "the %q line", message)
 	}
 	require.Contains(t, lines["UniqueGuidResponseForError"], `"msgSeed":"`+strconv.FormatUint(guid, 10)+`"`)
+	require.Contains(t, lines["UniqueGuidResponseForError"], `"level":"debug"`)
 }
 
 func TestAnalyzeWebSocketErrorAndWriteMessage(t *testing.T) {
