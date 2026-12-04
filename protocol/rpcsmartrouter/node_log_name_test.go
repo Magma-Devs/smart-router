@@ -86,7 +86,9 @@ func TestRelayLogs_NameTheNodeByProviderAndFingerprint(t *testing.T) {
 		absent    []string
 	}{
 		{"a DNS failure", "http://" + unnamedUpstreamSecret + ".mainnet.vendor.invalid:8545/", []string{unnamedUpstreamSecret, "vendor.invalid"}},
-		{"a refused connection", refusedURL, []string{"127.0.0.1"}},
+		// The closed server's own address: the capture is process-wide, and other servers in the
+		// package listen on 127.0.0.1 too.
+		{"a refused connection", refusedURL, []string{strings.TrimPrefix(refusedURL, "http://")}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := newRelayEndServerOnURL(t, "node-a", tc.url)
