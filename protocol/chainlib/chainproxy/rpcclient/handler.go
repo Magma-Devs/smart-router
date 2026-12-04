@@ -49,7 +49,7 @@ import (
 // Now send the request, then wait for the reply to be delivered through handleMsg:
 //
 //	if err := op.wait(...); err != nil {
-//	    h.removeRequestOp(op) // timeout, etc.
+//	    h.giveUpRequestOp(op) // the caller gave up: a subscribe is recorded for its late reply
 //	}
 type handler struct {
 	reg            *serviceRegistry
@@ -69,6 +69,14 @@ type handler struct {
 	// after the request was answered (see handleResponse). Like clientSubs, only the
 	// dispatch goroutine reads or writes it.
 	subsByRequestID map[string]*ClientSubscription
+
+	// gaveUp holds the subscribe requests whose callers gave up before their reply came, by
+	// request id, so a reply that arrives later still ends its subscription on the node
+	// (endLateSubscription). Only the dispatch goroutine reads or writes it.
+	gaveUp map[string]gaveUpSubscribe
+	// endOnNode sends the node an unsubscribe off the dispatch goroutine; nil on a server.
+	endOnNode func(method string, params interface{})
+	now       func() time.Time
 
 	subLock    utils.Mutex
 	serverSubs map[ID]*Subscription
@@ -94,6 +102,8 @@ func newHandler(connCtx context.Context, conn jsonWriter, idgen func() ID, reg *
 		log:            log.Root(),
 
 		subsByRequestID: make(map[string]*ClientSubscription),
+		gaveUp:          make(map[string]gaveUpSubscribe),
+		now:             time.Now,
 	}
 	if conn.remoteAddr() != "" {
 		h.log = h.log.New("conn", conn.remoteAddr())
@@ -167,9 +177,12 @@ func (h *handler) close(err error, inflightReq *requestOp) {
 }
 
 // addRequestOp registers a request operation.
+// An id registered again is no longer one a caller gave up on: a reply under it is not
+// read as a late one.
 func (h *handler) addRequestOp(op *requestOp) {
 	for _, id := range op.ids {
 		h.respWait[string(id)] = op
+		delete(h.gaveUp, string(id))
 	}
 }
 
@@ -178,6 +191,92 @@ func (h *handler) removeRequestOp(op *requestOp) {
 	for _, id := range op.ids {
 		delete(h.respWait, string(id))
 	}
+}
+
+// gaveUpSubscribe is a subscribe request whose caller gave up before its reply came: how the
+// node is told to end its subscription, and until when a reply under its id is read as its own.
+type gaveUpSubscribe struct {
+	unsub   nodeUnsubscribe
+	expires time.Time
+}
+
+const (
+	// gaveUpSubscribeTTL is how long after its caller gave up a subscribe's reply still ends
+	// the subscription on the node.
+	gaveUpSubscribeTTL = time.Minute
+	// gaveUpSubscribeLimit bounds the records one connection holds.
+	gaveUpSubscribeLimit = 256
+)
+
+// giveUpRequestOp is removeRequestOp for a request whose caller gave up (dispatch's
+// reqTimeout). A subscribe still waiting for its reply is recorded, if the node can be told to
+// end its subscription: wait never sees that reply, and without the record it is dropped as
+// unsolicited while its subscription stays on the node.
+func (h *handler) giveUpRequestOp(op *requestOp) {
+	for _, id := range op.ids {
+		key := string(id)
+		waiting := h.respWait[key] == op
+		delete(h.respWait, key)
+		if waiting && op.sub != nil && op.nodeUnsub.method != "" {
+			h.recordGaveUp(key, op.nodeUnsub)
+		}
+	}
+}
+
+// recordGaveUp records key, first dropping the expired records and, at the limit, the one
+// that expires first.
+func (h *handler) recordGaveUp(key string, unsub nodeUnsubscribe) {
+	now := h.now()
+	if len(h.gaveUp) >= gaveUpSubscribeLimit {
+		for k, rec := range h.gaveUp {
+			if !now.Before(rec.expires) {
+				delete(h.gaveUp, k)
+			}
+		}
+	}
+	if len(h.gaveUp) >= gaveUpSubscribeLimit {
+		oldest := ""
+		for k, rec := range h.gaveUp {
+			if oldest == "" || rec.expires.Before(h.gaveUp[oldest].expires) {
+				oldest = k
+			}
+		}
+		delete(h.gaveUp, oldest)
+	}
+	h.gaveUp[key] = gaveUpSubscribe{unsub: unsub, expires: now.Add(gaveUpSubscribeTTL)}
+}
+
+// endLateSubscription reads msg, a reply no request waits for, as the late reply to a
+// subscribe whose caller gave up, and reports whether it was one. Its record is used once. A
+// reply that opened a subscription is ended on the node, off dispatch, unless a live
+// subscription on this connection goes by the same id: that one is not this reply's to end.
+func (h *handler) endLateSubscription(msg *JsonrpcMessage) bool {
+	key := string(msg.ID)
+	rec, ok := h.gaveUp[key]
+	if !ok {
+		return false
+	}
+	delete(h.gaveUp, key)
+	if !h.now().Before(rec.expires) {
+		return false
+	}
+	params, known := rec.unsub.params(msg)
+	if !known {
+		utils.FormatTrace("rpcclient: the late reply to a subscribe whose caller gave up opened no subscription",
+			utils.LogAttr("req-id", idForLog{msg.ID}.String()),
+		)
+		return true
+	}
+	if h.clientSubs[rec.unsub.subscriptionKey(msg)] != nil {
+		utils.FormatTrace("rpcclient: the late reply to a subscribe whose caller gave up names a live subscription, so the node is not told",
+			utils.LogAttr("req-id", idForLog{msg.ID}.String()),
+		)
+		return true
+	}
+	if h.endOnNode != nil {
+		h.endOnNode(rec.unsub.method, params)
+	}
+	return true
 }
 
 // cancelAllRequests unblocks and removes pending requests and active subscriptions.
@@ -407,6 +506,9 @@ func (h *handler) handleResponse(msg *JsonrpcMessage) {
 				sub.deliver(msg)
 				return
 			}
+		}
+		if h.endLateSubscription(msg) {
+			return
 		}
 		utils.FormatWarning("Unsolicited RPC response", nil, utils.LogAttr("req-id", idForLog{msg.ID}.String()))
 		return
