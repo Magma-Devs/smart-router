@@ -3516,8 +3516,10 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 			return nil
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
-			// router_shutdown's uptime counts from here, and a FATAL line from here on writes it.
+			// router_shutdown's uptime counts from here, and a FATAL line or a panic on this goroutine
+			// from here on writes it.
 			shutdownReport := newRouterShutdownReport(time.Now())
+			defer shutdownReport.writeOnPanic()
 			restoreFatalLine := shutdownReport.writeBeforeFatalLine()
 			defer restoreFatalLine()
 

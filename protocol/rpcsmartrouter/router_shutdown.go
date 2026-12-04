@@ -3,6 +3,7 @@ package rpcsmartrouter
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/signal"
 	"sync/atomic"
@@ -29,7 +30,12 @@ const (
 	routerShutdownCancelled = "cancelled"
 	// A FATAL line ended the process; nothing drained.
 	routerShutdownFatal = "fatal_error"
+	// A panic reached the router command's goroutine; nothing drained.
+	routerShutdownPanic = "panic"
 )
+
+// panicExitCode is the code Go exits with on a panic nothing recovers.
+const panicExitCode = 2
 
 // openWork is what the router is serving at one moment: client relays in SendParsedRelay, client
 // WebSocket connections its listeners' Shutdown waits for, and client subscriptions (WebSocket
@@ -100,13 +106,14 @@ type routerDrain struct {
 }
 
 // routerShutdown is the event's fields. Every one is the router's own: a name from a fixed list, a
-// duration, a count. drain is nil for a stop that did not drain.
+// Go type name, a duration, a count. drain is nil for a stop that did not drain.
 type routerShutdown struct {
-	cause    string
-	signal   string
-	exitCode int
-	uptime   time.Duration
-	drain    *routerDrain
+	cause     string
+	signal    string
+	panicType string
+	exitCode  int
+	uptime    time.Duration
+	drain     *routerDrain
 }
 
 func (e *routerShutdown) MarshalZerologObject(event *zerolog.Event) {
@@ -115,6 +122,9 @@ func (e *routerShutdown) MarshalZerologObject(event *zerolog.Event) {
 		Str("cause", e.cause)
 	if e.signal != "" {
 		event.Str("signal", e.signal)
+	}
+	if e.panicType != "" {
+		event.Str("panic_type", e.panicType)
 	}
 	event.Int("exit_code", e.exitCode).
 		Int64("uptime_ms", e.uptime.Milliseconds())
@@ -175,6 +185,18 @@ func (r *routerShutdownReport) writeBeforeFatalLine() (restore func()) {
 	return utils.SetBeforeFatalLine(func() {
 		r.write(&routerShutdown{cause: routerShutdownFatal, exitCode: 1})
 	})
+}
+
+// writeOnPanic writes the event for a panic that reaches the router command's goroutine, with the
+// panic value's type and never its text, then panics again with the same value: the stack trace
+// and the exit code stay Go's own. RunE defers it first; recover works only in the deferred call.
+func (r *routerShutdownReport) writeOnPanic() {
+	recovered := recover()
+	if recovered == nil {
+		return
+	}
+	r.write(&routerShutdown{cause: routerShutdownPanic, panicType: fmt.Sprintf("%T", recovered), exitCode: panicExitCode})
+	panic(recovered)
 }
 
 // stopSignal is the cause of the serve context a stop signal ends.
