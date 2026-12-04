@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -157,10 +158,11 @@ func TestOrphanPush_ALateReplyAndItsPushesTellTheNodeOnce(t *testing.T) {
 }
 
 // TestOrphanPush_TheAskedSetIsBounded: a connection remembers at most orphanAskedLimit ids it
-// told the node to end; past it the oldest goes.
+// told the node to end; past it the oldest goes. The pushes come a second apart, inside the rate.
 func TestOrphanPush_TheAskedSetIsBounded(t *testing.T) {
-	h, _, ended := testHandler(t)
+	h, now, ended := testHandler(t)
 	for i := 0; i <= orphanAskedLimit; i++ {
+		*now = now.Add(time.Second)
 		h.handleMsg(subscriptionPush("accountNotification", strconv.Itoa(i)))
 	}
 	require.Len(t, *ended, orphanAskedLimit+1)
@@ -191,7 +193,7 @@ func TestOrphanPush_APushTheClientCouldNotSendForIsAskedAgain(t *testing.T) {
 
 	c := &Client{}
 	c.nodeUnsubs.Store(nodeUnsubscribeLimit)
-	require.False(t, c.startNodeUnsubscribe("eth_unsubscribe", []interface{}{"0xabc"}), "an unsubscribe past the limit was started")
+	require.False(t, c.startNodeUnsubscribe(nil, "eth_unsubscribe", []interface{}{"0xabc"}), "an unsubscribe past the limit was started")
 	require.EqualValues(t, nodeUnsubscribeLimit, c.nodeUnsubs.Load())
 }
 
@@ -223,4 +225,72 @@ func TestOrphanPush_EachLateReplyForAReusedKeyTellsTheNode(t *testing.T) {
 	h.forgetClientSub(owned)
 	lateReply(`4`)
 	require.Equal(t, []string{want, want, want}, *ended)
+}
+
+// TestOrphanPush_TheRateIsBoundedPerConnection: a node pushes on 100 ids nobody holds within one
+// second, and answers every unsubscribe at once (endOnNode never refuses). The connection sends
+// orphanPushUnsubscribesPerSecond unsubscribes in that second. A push past the rate records
+// nothing, so the same pushes a second later have the next ids told.
+func TestOrphanPush_TheRateIsBoundedPerConnection(t *testing.T) {
+	h, now, ended := testHandler(t)
+	pushAll := func() {
+		for i := 0; i < 100; i++ {
+			h.handleMsg(subscriptionPush("eth_subscription", strconv.Quote("0x"+strconv.Itoa(i))))
+		}
+	}
+	pushAll()
+	require.Len(t, *ended, orphanPushUnsubscribesPerSecond)
+	require.Len(t, h.asked, orphanPushUnsubscribesPerSecond, "a push past the rate was recorded")
+
+	*now = now.Add(999 * time.Millisecond)
+	pushAll()
+	require.Len(t, *ended, orphanPushUnsubscribesPerSecond, "the second is not over")
+
+	*now = now.Add(time.Millisecond)
+	pushAll()
+	require.Len(t, *ended, 2*orphanPushUnsubscribesPerSecond)
+	require.Equal(t, `eth_unsubscribe ["0x8"]`, (*ended)[orphanPushUnsubscribesPerSecond], "the next second tells the next id")
+
+	op := gaveUpSubscribeOp(`1`)
+	h.addRequestOp(op)
+	h.giveUpRequestOp(op)
+	h.handleMsg(&JsonrpcMessage{Version: Vsn, ID: json.RawMessage(`1`), Result: json.RawMessage(`"0xlate"`)})
+	require.Len(t, *ended, 2*orphanPushUnsubscribesPerSecond+1, "a recorded late reply is the router's own subscribe, outside the push rate")
+}
+
+// TestOrphanPush_AnOverlongIDIsNotEnded: a push naming an id longer than orphanIDMaxLen has the
+// node told nothing, and the connection remembers nothing for it.
+func TestOrphanPush_AnOverlongIDIsNotEnded(t *testing.T) {
+	h, _, ended := testHandler(t)
+	long := strings.Repeat("a", orphanIDMaxLen+1)
+	h.handleMsg(subscriptionPush("eth_subscription", strconv.Quote(long)))
+	require.Empty(t, *ended)
+	require.Empty(t, h.asked)
+
+	h.handleMsg(subscriptionPush("eth_subscription", strconv.Quote(long[1:])))
+	require.Equal(t, []string{`eth_unsubscribe ["` + long[1:] + `"]`}, *ended)
+}
+
+// TestOrphanPush_TheUnsubscribeGoesOnlyOverTheConnectionThatSawThePush: a client redials, and
+// an unsubscribe started for the old connection is never written on the new one, where the id
+// can name a live subscription. Over the connection it was started for, it is written.
+func TestOrphanPush_TheUnsubscribeGoesOnlyOverTheConnectionThatSawThePush(t *testing.T) {
+	codec, client := newWithholdingClient(t)
+	replaced := newReplyRaceCodec()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		client.unsubscribeOnNode(replaced, "eth_unsubscribe", []interface{}{"0xabc"})
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("an unsubscribe for a replaced connection waited")
+	}
+	require.Empty(t, codec.unsubscribes(), "an unsubscribe for a replaced connection was written on the current one")
+
+	require.True(t, client.startNodeUnsubscribe(codec, "eth_unsubscribe", []interface{}{"0xabc"}))
+	require.Eventually(t, func() bool { return len(codec.unsubscribes()) == 1 }, 5*time.Second, time.Millisecond,
+		"an unsubscribe for the current connection was not written")
 }
