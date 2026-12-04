@@ -43,7 +43,7 @@ import (
 // Outgoing calls use the requestOp struct. Register the request before sending it
 // on the connection:
 //
-//	op := &requestOp{ids: ...}
+//	op := newRequestOp(ids)
 //	h.addRequestOp(op)
 //
 // Now send the request, then wait for the reply to be delivered through handleMsg:
@@ -417,16 +417,17 @@ func (h *handler) handleResponse(msg *JsonrpcMessage) {
 			msg.Error = nodeError
 		}
 	}
+	// op.resp has room for this reply (newRequestOp), so neither send below waits on the caller,
+	// who may have given up on the request already.
 	if op.sub == nil {
 		// Normal call response: forward the reply to Call/BatchCall. op.err stays nil.
 		op.resp <- msg
 		return
 	}
 	// Subscription response: populate op.err and start the subscription BEFORE signaling the waiter.
-	// op.resp<-msg is the happens-before edge wait() relies on to read op.err — sending it first (as
-	// this code previously did) let wait() read op.err while these lines were still writing it (a data
-	// race under -race). The send still happens (Subscribe needs the msg value), just after op.err/sub
-	// are fully set. EthSubscribe gets unblocked either way.
+	// op.resp<-msg is the happens-before edge wait() relies on to read op.err, so it comes after
+	// op.err and the subscription are fully set; sent earlier, wait() could read op.err while these
+	// lines still wrote it (a data race under -race).
 	defer close(op.resp)
 	if msg.Error != nil {
 		op.err = msg.Error
