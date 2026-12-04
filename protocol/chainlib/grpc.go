@@ -529,7 +529,11 @@ func (apil *GrpcChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 			// propagate, preserving prior behavior for ordinary errors.
 			return nil, convertRelayMetaDataToMDMetaData(relayReply.GetMetadata()), nil, utils.FormatError("Failed to SendRelay", fmt.Errorf("%s", errMasking))
 		}
-		apil.logger.LogRequestAndResponse("grpc in/out", false, method, string(reqBody), "", "", msgSeed, time.Since(startTime), nil)
+		// A success is written at debug only (LogRequestAndResponse): the body is copied into a
+		// string for a line that is written.
+		if utils.IsDebugEnabled() {
+			apil.logger.LogRequestAndResponse("grpc in/out", false, method, string(reqBody), "", "", msgSeed, time.Since(startTime), nil)
+		}
 
 		// A node's headers and trailers go back as it sent them, those the spec passes (MAG-5129).
 		headersToReply := convertRelayMetaDataToMDMetaData(relayReply.Metadata)
@@ -817,7 +821,9 @@ func (apil *GrpcChainListener) makeStreamRelayCallback(subscriptionManager GRPCS
 						utils.LogAttr("_method", method),
 					)
 				}
-				apil.logger.LogRequestAndResponse("grpc stream in/out", false, method, string(reqBody), "", "", connectionUniqueId, time.Since(startTime), nil)
+				if utils.IsDebugEnabled() {
+					apil.logger.LogRequestAndResponse("grpc stream in/out", false, method, string(reqBody), "", "", connectionUniqueId, time.Since(startTime), nil)
+				}
 			},
 		}, nil
 	}

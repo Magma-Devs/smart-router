@@ -1,9 +1,11 @@
 package chainlib
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net/http"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -149,5 +151,67 @@ func TestListeners_FailureLineCarriesTheCutBodyAtWarn(t *testing.T) {
 		require.Len(t, lines, 1)
 		// The gRPC listener hands the body over in the path slot.
 		require.Equal(t, cut, lines[0]["path"], "the failure line's body")
+	})
+}
+
+// A gRPC unary success writes its line at debug only, with the whole body; below debug the body is
+// not copied for it. The copies are read off the bytes a call allocates: the difference between a
+// call with a 1 MiB body and one with a small body, in bodies.
+func TestGrpcListener_SuccessLineCopiesTheBodyOnlyAtDebug(t *testing.T) {
+	invoke := func(t *testing.T, body []byte, calls int) {
+		t.Helper()
+		sender := newGrpcRelayAnswering("ok")
+		newGrpc := func(ctx context.Context, endpoint *routersession.RPCEndpoint, relay RelaySender, logger *metrics.RPCConsumerLogs) ChainListener {
+			return NewGrpcChainListener(ctx, endpoint, relay, alwaysHealthyReporter{}, logger, sender.parser)
+		}
+		addr := serveWithFlags(t, newGrpc, spectypes.APIInterfaceGrpc, sender, common.ConsumerCmdFlags{})
+		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDefaultCallOptions(grpc.MaxCallSendMsgSize(4<<20)))
+		require.NoError(t, err)
+		defer conn.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		for range calls {
+			var reply []byte
+			require.NoError(t, conn.Invoke(ctx, "/"+unaryApiName, body, &reply, grpc.ForceCodec(grpcproxy.RawBytesCodec{}), grpc.WaitForReady(true)))
+		}
+	}
+
+	t.Run("debug", func(t *testing.T) {
+		utils.EnableDebugLogBuffer(1000)
+		t.Cleanup(utils.DisableDebugLogBuffer)
+		atLogLevel(t, "debug")
+		body := strings.Repeat("ab", 400)
+		invoke(t, []byte(body), 1)
+		var lines []map[string]any
+		for _, record := range loggedRecords(t) {
+			if record["message"] == "grpc in/out" {
+				lines = append(lines, record)
+			}
+		}
+		require.Len(t, lines, 1)
+		require.Equal(t, "debug", lines[0]["level"])
+		require.Equal(t, body, lines[0]["path"], "the success line carries the whole body")
+	})
+
+	t.Run("warn", func(t *testing.T) {
+		if raceEnabled {
+			t.Skip("the race detector changes what allocates")
+		}
+		atLogLevel(t, "warn")
+		const calls = 20
+		allocated := func(body []byte) float64 {
+			invoke(t, body, 2) // warm the connection and the pools
+			var before, after runtime.MemStats
+			runtime.GC()
+			runtime.ReadMemStats(&before)
+			invoke(t, body, calls)
+			runtime.ReadMemStats(&after)
+			return float64(after.TotalAlloc-before.TotalAlloc) / calls
+		}
+		large := bytes.Repeat([]byte("ab"), 1<<19)
+		perBody := (allocated(large) - allocated([]byte("ab"))) / float64(len(large))
+		// Two copies are the request's own: the buffer the body is received in, and the string
+		// SendRelay is handed. A third is the success line's, which warn drops.
+		require.Less(t, perBody, 2.5, "bodies allocated per call")
 	})
 }
