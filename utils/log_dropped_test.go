@@ -28,13 +28,19 @@ func atLevel(t *testing.T, level zerolog.Level) {
 // holds. A call with an error returns that error itself.
 func TestFormatDropped_ReturnsTheDescription(t *testing.T) {
 	atLevel(t, zerolog.ErrorLevel)
-	for _, description := range []string{"", "plain", "100% of %d %s %!v", "a {k:v} line", "ünïcødé ✓", "https://node.example/v2/key"} {
+	// A production build writes FormatProduction at warn, so error drops it too.
+	prevExtended := ExtendedLogLevel
+	ExtendedLogLevel = "production"
+	t.Cleanup(func() { ExtendedLogLevel = prevExtended })
+	for _, description := range []string{"", "plain", "100% of %d %s %!v", "a {k:v} line", "ünïcødé ✓", "https://node.example/v2/key", "invalid \xff\xfe utf-8", "nul \x00 byte"} {
 		for name, err := range map[string]error{
-			"FormatTrace":    FormatTrace(description, LogAttr("k", 1)),
-			"FormatDebug":    FormatDebug(description, LogAttr("k", 1)),
-			"FormatDebugErr": FormatDebugErr(description, nil, LogAttr("k", 1)),
-			"FormatInfo":     FormatInfo(description, LogAttr("k", 1)),
-			"FormatWarning":  FormatWarning(description, nil, LogAttr("k", 1)),
+			"FormatTrace":                  FormatTrace(description, LogAttr("k", 1)),
+			"FormatDebug":                  FormatDebug(description, LogAttr("k", 1)),
+			"FormatDebugErr":               FormatDebugErr(description, nil, LogAttr("k", 1)),
+			"FormatInfo":                   FormatInfo(description, LogAttr("k", 1)),
+			"FormatWarning":                FormatWarning(description, nil, LogAttr("k", 1)),
+			"FormatWarning, no attributes": FormatWarning(description, nil),
+			"FormatProduction":             FormatProduction(description, nil, LogAttr("k", 1), LogAttr("url", "https://node.example/v2/key")),
 		} {
 			want := fmt.Errorf("%s", description)
 			require.Equal(t, want.Error(), err.Error(), "%s(%q)", name, description)
@@ -45,6 +51,7 @@ func TestFormatDropped_ReturnsTheDescription(t *testing.T) {
 	cause := errors.New("upstream answered 503")
 	require.Same(t, cause, FormatWarning("dropped", cause, LogAttr("k", 1)))
 	require.Same(t, cause, FormatDebugErr("dropped", cause, LogAttr("k", 1)))
+	require.Same(t, cause, FormatProduction("dropped", cause, LogAttr("k", 1)))
 }
 
 // A dropped call allocates its returned error and nothing else: no formatting of a line nobody reads.
