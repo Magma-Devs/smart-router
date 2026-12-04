@@ -183,6 +183,40 @@ type DecisionInput struct {
 	// NotFoundHedges is how many hedges the ticker has sent in place of a silent one more provider,
 	// after a not-found (MAG-4448).
 	NotFoundHedges int
+	// DecidingAttemptOpen is true when the request may make one attempt past its limits, its deciding
+	// attempt: the request's DecidingAttemptGate says every failure so far is a fault held until
+	// another provider answers, that none has answered, and that a provider not yet asked could take
+	// the request; and no deciding attempt has been made for it yet. The state machine sets it on a
+	// completed attempt's decision only, never on a hedge's.
+	DecidingAttemptOpen bool
+}
+
+// DecisionReasonDecidingAttempt is the reason of the policy's retry that is a request's deciding
+// attempt (DecisionInput.DecidingAttemptOpen).
+const DecisionReasonDecidingAttempt = "DecidingAttempt"
+
+// DecidingAttemptGate is asked, when a read's attempts are about to end at the request's limits,
+// whether one more attempt may go to a provider not yet asked. failures is the request's failed
+// attempts so far. The rpcsmartrouter layer puts one in the request's context
+// (WithDecidingAttemptGate): a read whose failures are all faults held until another provider
+// answers the same request is counted by nothing if it ends there, and the deciding attempt is the
+// answer that settles them.
+type DecidingAttemptGate func(failures int) bool
+
+type decidingAttemptGateKey struct{}
+
+// WithDecidingAttemptGate gives a request's context its DecidingAttemptGate.
+func WithDecidingAttemptGate(ctx context.Context, gate DecidingAttemptGate) context.Context {
+	return context.WithValue(ctx, decidingAttemptGateKey{}, gate)
+}
+
+// decidingAttemptGateOf is the request's DecidingAttemptGate, nil when it has none.
+func decidingAttemptGateOf(ctx context.Context) DecidingAttemptGate {
+	if ctx == nil {
+		return nil
+	}
+	gate, _ := ctx.Value(decidingAttemptGateKey{}).(DecidingAttemptGate)
+	return gate
 }
 
 // RelayPolicyInf is the interface that the policy engine must implement.

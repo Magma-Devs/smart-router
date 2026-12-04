@@ -521,6 +521,27 @@ func (csm *ConsumerSessionManager) ProviderAndGroupCountsForRequest(addon string
 	return len(addresses), csm.countDistinctGroups(addresses)
 }
 
+// HasUntriedProviderForRequest reports whether a provider not in tried could take a request of
+// method on addon and extensions now: a primary in rotation that supports them and has a url for
+// the method (candidateAddressesForRequestLocked), or a backup the backup selector could pick
+// (eligibleBackupAddresses). The relay path asks it before a read's deciding attempt
+// (relaycore.DecidingAttemptGate), so that attempt is made only when selection has a provider to
+// give it. method is the api's name.
+func (csm *ConsumerSessionManager) HasUntriedProviderForRequest(addon string, extensions []string, method string, tried []string, ctx context.Context) bool {
+	ignored := make(map[string]struct{}, len(tried))
+	for _, address := range tried {
+		ignored[address] = struct{}{}
+	}
+	csm.lock.RLock()
+	defer csm.lock.RUnlock()
+	for _, address := range csm.candidateAddressesForRequestLocked(addon, extensions, method, ctx) {
+		if _, triedAlready := ignored[address]; !triedAlready {
+			return true
+		}
+	}
+	return len(csm.eligibleBackupAddresses(addon, extensions, newRelayRoute(nil, method), ignored, ctx)) > 0
+}
+
 // GroupCountsForRequest returns the per-group provider count among the candidate set that supports the
 // request's addon + extensions and method (group label -> count, empty label folded into
 // common.DefaultProviderGroup). Used by the per-group-quorum capacity check, which needs to know not

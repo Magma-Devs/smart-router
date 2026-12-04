@@ -43,3 +43,25 @@ func TestBackupCountForRequest(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, picked, csm.BackupCountForRequest("", nil, "", ctx), "the guard counts exactly what the selector picks")
 }
+
+// TestHasUntriedProviderForRequest: a read's deciding attempt is made only when a provider not yet
+// asked could take the request: a primary in rotation, or a backup the backup selector could pick.
+func TestHasUntriedProviderForRequest(t *testing.T) {
+	csm := createConsumerSessionManagerWithMetrics(nil)
+	backups := createNamedPairingList("backup-a")
+	backups[0].Endpoints[0].Addons = map[string]struct{}{"archive": {}}
+	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, createNamedPairingList("primary-a", "primary-b"), backups))
+	ctx := context.Background()
+
+	require.True(t, csm.HasUntriedProviderForRequest("", nil, "", nil, ctx), "nothing asked yet")
+	require.True(t, csm.HasUntriedProviderForRequest("", nil, "", []string{"primary-a"}, ctx), "primary-b is left")
+	require.True(t, csm.HasUntriedProviderForRequest("", nil, "", []string{"primary-a", "primary-b"}, ctx), "the backup is left")
+	require.False(t, csm.HasUntriedProviderForRequest("", nil, "", []string{"primary-a", "primary-b", "backup-a"}, ctx), "all three asked")
+	require.True(t, csm.HasUntriedProviderForRequest("archive", nil, "", []string{"primary-a", "primary-b"}, ctx), "the backup serves the archive addon")
+	require.False(t, csm.HasUntriedProviderForRequest("archive", nil, "", []string{"backup-a"}, ctx), "no primary serves the archive addon")
+
+	csm.lock.Lock()
+	csm.blockedBackupProviders["backup-a"] = struct{}{}
+	csm.lock.Unlock()
+	require.False(t, csm.HasUntriedProviderForRequest("", nil, "", []string{"primary-a", "primary-b"}, ctx), "a backup blocked this epoch is not a candidate")
+}

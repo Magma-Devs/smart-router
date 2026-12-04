@@ -9,6 +9,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/relaycore"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 )
@@ -33,6 +34,8 @@ type readFaultHolder struct {
 	mu       sync.Mutex
 	answered bool
 	held     []func()
+	// heldCount is how many faults the request has had held, applied or not.
+	heldCount int
 }
 
 // hold keeps strike until the request is answered and reports whether it did. It returns false when
@@ -47,7 +50,21 @@ func (h *readFaultHolder) hold(strike func()) bool {
 		return false
 	}
 	h.held = append(h.held, strike)
+	h.heldCount++
 	return true
+}
+
+// onlyHeldFaults reports whether the request is unanswered and every one of its failures so far,
+// failures of them, is a fault this holder holds: what makes a read's deciding attempt worth making
+// (relaycore.DecidingAttemptGate). A fault held before its attempt is counted as a failure can make
+// heldCount the larger; that still means no failure of another kind.
+func (h *readFaultHolder) onlyHeldFaults(failures int) bool {
+	if h == nil || failures <= 0 {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return !h.answered && h.heldCount >= failures
 }
 
 // answer records that a provider answered the request, and applies every strike held so far, each
@@ -86,8 +103,12 @@ func readFaultHolderOf(ctx context.Context) *readFaultHolder {
 //   - GraphQL: an errors list the read rows file as a fault (ReadFaultInErrorsDocument; a mutation
 //     is a write).
 //   - JSON-RPC and Tendermint RPC: a JSON-RPC reply that carries an error object, alone or in a
-//     batch (rpcInterfaceMessages.IsJsonrpcErrorReply), whatever status it came under.
-//   - REST: a JSON object body, whatever status it came under.
+//     batch (rpcInterfaceMessages.IsJsonrpcErrorReply), as the sender kept it: inside a 2xx or a
+//     4xx, or a Tendermint GET's under a 500. A JSON-RPC POST's 5xx reaches the error arm instead
+//     (readFaultInServerErrorDocument).
+//   - REST: a JSON object body the sender kept as the node's reply: under a 2xx or a 4xx, or a 5xx
+//     the registry does not read as a gateway's. A REST 502 or 504 fails on its status before this
+//     is asked, and counts at once.
 //
 // Not held, so counted at once as before: a write (a stateful api), any other interface's reply
 // (gRPC reconciles an INTERNAL by provider name instead, routersession.RequestEndpointHealth), and
@@ -116,9 +137,11 @@ func readFaultInErrorsDocument(apiInterface string, chainMessage chainlib.ChainM
 // readFaultInServerErrorDocument reports whether err, a JSON-RPC or Tendermint RPC read's failure
 // filed as the endpoint's fault, is a 5xx the node answered with its own JSON-RPC error: a JSON-RPC
 // error reply (rpcInterfaceMessages.IsJsonrpcErrorReply) under a status the registry does not read
-// as a gateway's (rpcInterfaceMessages.ServerErrorIsNodeReply, so not a 502, a 504 or a status it
-// does not list). The JSON-RPC sender fails the attempt on such a status, so the fault reaches the
-// error arm, not the reply's; it is held as the same error object inside a 2xx is.
+// as a gateway's (rpcInterfaceMessages.ServerErrorIsNodeReply). The JSON-RPC sender fails the
+// attempt on any 5xx, so the fault reaches the error arm, not the reply's; it is held as the same
+// error object inside a 2xx is. Under a 502, a 504 or a status the registry does not list, the
+// reply may come from a gateway that never reached the node, whatever its body says, so it counts
+// at once.
 func readFaultInServerErrorDocument(apiInterface string, chainMessage chainlib.ChainMessage, err error) bool {
 	if apiInterface != spectypes.APIInterfaceJsonRPC && apiInterface != spectypes.APIInterfaceTendermintRPC {
 		return false
@@ -132,11 +155,26 @@ func readFaultInServerErrorDocument(apiInterface string, chainMessage chainlib.C
 }
 
 // isReadRequest reports whether chainMessage is a read: its api is known and is not stateful, the
-// category a write is relayed to every provider by.
+// category writes are routed by.
 func isReadRequest(chainMessage chainlib.ChainMessage) bool {
 	if chainMessage == nil {
 		return false
 	}
 	api := chainMessage.GetApi()
 	return api != nil && api.Category.Stateful != common.CONSISTENCY_SELECT_ALL_PROVIDERS
+}
+
+// decidingAttemptGate is the request's relaycore.DecidingAttemptGate: a read may make its deciding
+// attempt when every failure so far is a fault its readFaultHolder holds, none has been answered,
+// and a provider not yet asked for it could take it now.
+func (rpcss *RPCSmartRouterServer) decidingAttemptGate(ctx context.Context, protocolMessage chainlib.ProtocolMessage, usedProviders *routersession.UsedProviders) relaycore.DecidingAttemptGate {
+	holder := readFaultHolderOf(ctx)
+	return func(failures int) bool {
+		if !holder.onlyHeldFaults(failures) || rpcss.sessionManager == nil {
+			return false
+		}
+		return rpcss.sessionManager.HasUntriedProviderForRequest(chainlib.GetAddon(protocolMessage),
+			common.GetExtensionNames(protocolMessage.GetExtensions()), protocolMessage.GetApi().GetName(),
+			usedProviders.AllUnwantedAddresses(), ctx)
+	}
 }

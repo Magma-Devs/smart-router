@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/relaycore"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
@@ -40,8 +41,7 @@ const (
 )
 
 // nodeErrorDocumentReads are the reads whose fault is held: each interface's error document, under
-// a 2xx and under a 5xx. A batch is not among them: its reply is not read as a fault, and it is not
-// asked of another provider.
+// a 2xx and under a 5xx. Batches have their own test (TestReadBatch_ANodeErrorDocumentIsHeld).
 func nodeErrorDocumentReads() []nodeErrorDocumentRead {
 	interfaces := map[string]failedReplyInterface{}
 	for _, iface := range failedReplyInterfaces() {
@@ -132,8 +132,8 @@ func TestRead_ANodeErrorDocumentAnotherProviderAnswersStillCounts(t *testing.T) 
 }
 
 // TestRead_AFaultOutsideANodeErrorDocumentStillCounts: a fault that is not the node's own error
-// document (a page, a text body, a JSON-RPC error under a gateway's status) is counted at once on
-// every provider, as before, answered or not.
+// document (a page, a text body, a JSON-RPC error under a gateway's status) is counted at once, as
+// before, whether or not another provider answers.
 func TestRead_AFaultOutsideANodeErrorDocumentStillCounts(t *testing.T) {
 	rand.InitRandomSeed()
 	const threshold = 3
@@ -163,7 +163,7 @@ func TestRead_AFaultOutsideANodeErrorDocumentStillCounts(t *testing.T) {
 				send()
 			}
 			for i, endpoint := range endpoints {
-				require.False(t, endpoint.IsEnabled(), "endpoint %d answering every read so is benched", i)
+				require.False(t, endpoint.IsEnabled(), "endpoint %d is counted at once and benched at --bench-after", i)
 			}
 		})
 	}
@@ -303,4 +303,104 @@ func TestReadFaultInServerErrorDocument(t *testing.T) {
 			require.Equal(t, tc.held, readFaultInServerErrorDocument(tc.apiInterface, tc.message, tc.err))
 		})
 	}
+}
+
+// TestRead_AnotherProvidersCallerErrorIsNotAnAnswer: a held fault waits for another provider's
+// answer, and a caller's error from another provider (a request every node refuses the same way) is
+// not one. The faulting provider is not counted.
+func TestRead_AnotherProvidersCallerErrorIsNotAnAnswer(t *testing.T) {
+	rand.InitRandomSeed()
+	const threshold = 3
+	interfaces := map[string]failedReplyInterface{}
+	for _, iface := range failedReplyInterfaces() {
+		interfaces[iface.apiInterface] = iface
+	}
+	for _, tc := range []struct {
+		name        string
+		iface       failedReplyInterface
+		fault       refusalReply
+		callerError refusalReply
+	}{
+		{
+			"JSON-RPC", interfaces[spectypes.APIInterfaceJsonRPC],
+			refusalReply{http.StatusOK, jsonRPCInternalError},
+			refusalReply{http.StatusOK, `{"jsonrpc":"2.0","id":77,"error":{"code":-32602,"message":"invalid argument 0: hex string has length 2, want 40 for common.Address"}}`},
+		},
+		{
+			"Tendermint RPC", interfaces[spectypes.APIInterfaceTendermintRPC],
+			refusalReply{http.StatusOK, cometBFTInternalError("")},
+			refusalReply{http.StatusOK, `{"jsonrpc":"2.0","id":77,"error":{"code":-32602,"message":"Invalid params","data":"error converting http params to arguments: invalid character 'a' looking for beginning of value"}}`},
+		},
+		{
+			"REST", interfaces[spectypes.APIInterfaceRest],
+			refusalReply{http.StatusInternalServerError, restInternalError},
+			refusalReply{http.StatusBadRequest, `{"code":3,"message":"invalid height","details":[]}`},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			benchAfter(t, threshold)
+			var faultyHits, callerErrorHits atomic.Int64
+			send, endpoints := startFailedReplyRouterWithTiers(t, tc.iface,
+				[]string{countingUpstream(t, tc.fault, &faultyHits)}, []string{countingUpstream(t, tc.callerError, &callerErrorHits)})
+			for range 2 * threshold {
+				send()
+			}
+			require.Equal(t, int64(2*threshold), faultyHits.Load(), "every read is asked of the faulting provider first")
+			require.Equal(t, int64(2*threshold), callerErrorHits.Load(), "then of the other one, which answers with the caller's error")
+			for i, endpoint := range endpoints {
+				require.True(t, endpoint.IsEnabled(), "endpoint %d must stay in rotation", i)
+				require.Zero(t, endpoint.ConnectionRefusals, "endpoint %d must not be counted", i)
+			}
+		})
+	}
+}
+
+// TestReadBatch_ANodeErrorDocumentIsHeld: a JSON-RPC batch read whose reply is the node's error
+// document, here a 500 carrying an error object for each element, is held as a single read's is.
+// With batch retries off (the default), a batch is asked of one provider only, so no other provider
+// answers it and it is not counted. With batch retries on, another provider's answer counts it.
+func TestReadBatch_ANodeErrorDocumentIsHeld(t *testing.T) {
+	rand.InitRandomSeed()
+	const threshold = 3
+	var batch failedReplyInterface
+	for _, iface := range failedReplyInterfaces() {
+		if iface.apiInterface == spectypes.APIInterfaceJsonRPC {
+			batch = iface
+		}
+	}
+	batch.body = `[{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]},{"jsonrpc":"2.0","id":2,"method":"eth_chainId","params":[]}]`
+	fault := refusalReply{http.StatusInternalServerError, `[{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"internal error"}},{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"internal error"}}]`}
+	answer := refusalReply{http.StatusOK, `[{"jsonrpc":"2.0","id":1,"result":"0x10"},{"jsonrpc":"2.0","id":2,"result":"0x1"}]`}
+
+	t.Run("batch retries off: not counted", func(t *testing.T) {
+		benchAfter(t, threshold)
+		var hits atomic.Int64
+		send, endpoints := startFailedReplyRouterWithTiers(t, batch,
+			[]string{countingUpstream(t, fault, &hits), countingUpstream(t, fault, &hits)}, nil)
+		for range 2 * threshold {
+			send()
+		}
+		require.Equal(t, int64(2*threshold), hits.Load(), "each batch is asked of one provider")
+		for i, endpoint := range endpoints {
+			require.True(t, endpoint.IsEnabled(), "endpoint %d must stay in rotation", i)
+			require.Zero(t, endpoint.ConnectionRefusals, "endpoint %d must not be counted", i)
+		}
+	})
+
+	t.Run("batch retries on: another provider's answer counts it", func(t *testing.T) {
+		benchAfter(t, threshold)
+		original := relaycore.DisableBatchRequestRetry
+		relaycore.DisableBatchRequestRetry = false
+		t.Cleanup(func() { relaycore.DisableBatchRequestRetry = original })
+		var faultyHits, answeringHits atomic.Int64
+		send, endpoints := startFailedReplyRouterWithTiers(t, batch,
+			[]string{countingUpstream(t, fault, &faultyHits)}, []string{countingUpstream(t, answer, &answeringHits)})
+		for asked := uint64(1); asked <= threshold; asked++ {
+			clientRead := send()
+			require.Equal(t, http.StatusOK, clientRead.status, "the caller gets the answer: %s", clientRead.body)
+			require.Equal(t, asked, endpoints[0].ConnectionRefusals)
+		}
+		require.False(t, endpoints[0].IsEnabled())
+		require.Zero(t, endpoints[1].ConnectionRefusals)
+	})
 }

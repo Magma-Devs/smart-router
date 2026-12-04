@@ -66,6 +66,11 @@ type UnifiedRelayStateMachine struct {
 	// a not-found (MAG-4448). Both are the select loop's, like the three above.
 	attemptWindow  time.Duration
 	notFoundHedges int
+
+	// decidingAttemptMade records that the request has made its deciding attempt, the one attempt
+	// past its limits the policy allows a read whose failures are all held faults
+	// (DecisionInput.DecidingAttemptOpen). The select loop's, like the fields above.
+	decidingAttemptMade bool
 }
 
 // setStopReason records why the state machine is stopping. Last writer wins: a request that
@@ -324,11 +329,12 @@ func signalReturnCondition(returnCondition chan<- error, err error) {
 
 // buildDecisionInput assembles the DecisionInput for the policy engine.
 func (sm *UnifiedRelayStateMachine) buildDecisionInput(isTickerHedge bool) DecisionInput {
+	summary := sm.getResultsSummary()
 	return DecisionInput{
 		Selection:     sm.selection,
 		AttemptNumber: sm.usedProviders.BatchNumber(),
 		IsBatch:       sm.protocolMessage.IsBatch(),
-		Summary:       sm.getResultsSummary(),
+		Summary:       summary,
 		IsTickerHedge: isTickerHedge,
 		IsDefaultApi:  sm.protocolMessage.IsDefaultApi(),
 		Pinned:        PinnedByDirectives(sm.protocolMessage.GetDirectiveHeaders()),
@@ -337,7 +343,22 @@ func (sm *UnifiedRelayStateMachine) buildDecisionInput(isTickerHedge bool) Decis
 		AttemptsInFlight:             sm.usedProviders.CurrentlyUsed(),
 		AttemptsInFlightWithinWindow: sm.attemptsOutWithinWindow(time.Now()),
 		NotFoundHedges:               sm.notFoundHedges,
+		DecidingAttemptOpen:          !isTickerHedge && sm.decidingAttemptOpen(summary),
 	}
+}
+
+// decidingAttemptOpen asks the request's DecidingAttemptGate, if it has one and has not made its
+// deciding attempt yet, whether the request may make it now.
+func (sm *UnifiedRelayStateMachine) decidingAttemptOpen(summary ResultsSummary) bool {
+	if sm.decidingAttemptMade {
+		return false
+	}
+	gate := decidingAttemptGateOf(sm.ctx)
+	if gate == nil {
+		return false
+	}
+	failures := summary.NodeErrors + summary.SpecialNodeErrors + summary.ProtocolErrors
+	return failures > 0 && gate(failures)
 }
 
 // attemptsOutWithinWindow counts the attempts still out that went out less than one attempt window
@@ -678,6 +699,9 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 				}
 
 				if output.Action == ActionRetry {
+					if output.Reason == DecisionReasonDecidingAttempt {
+						sm.decidingAttemptMade = true
+					}
 					// A retry after a completed attempt, not a hedge. Clear any hedge the ticker asked
 					// for and never got out, so this dispatch is not counted as that hedge firing.
 					sm.hedgePending = false

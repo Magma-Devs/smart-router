@@ -93,7 +93,17 @@ func (p *Policy) Decide(input relaycore.DecisionInput) relaycore.DecisionOutput 
 	}
 
 	// 3. LIMIT CHECKS
+	//
+	// A read whose failures are all faults held until another provider answers the same request
+	// (DecisionInput.DecidingAttemptOpen) makes one attempt past these limits, its deciding attempt,
+	// when a provider not yet asked could take it. Without it, a read every attempt of which met
+	// such a fault ended unanswered before the next provider or tier was asked, so nothing was ever
+	// counted against those providers and the read never reached one that serves it. The deciding
+	// attempt's answer counts the held faults; if it fails alike, nothing is counted.
 	if input.AttemptNumber >= p.config.MaxRetries {
+		if p.decidingAttempt(input) {
+			return relaycore.DecisionOutput{Action: relaycore.ActionRetry, Reason: relaycore.DecisionReasonDecidingAttempt}
+		}
 		return relaycore.DecisionOutput{Action: relaycore.ActionStop, Reason: "MaxRetriesReached"}
 	}
 	if input.IsBatch && p.config.DisableBatchRetry && !rateLimitRetrySafe {
@@ -119,6 +129,9 @@ func (p *Policy) Decide(input relaycore.DecisionInput) relaycore.DecisionOutput 
 		// 5. ERROR TOLERANCE
 		totalErrors := input.Summary.NodeErrors + input.Summary.SpecialNodeErrors + input.Summary.ProtocolErrors
 		if totalErrors > p.config.RelayRetryLimit {
+			if p.decidingAttempt(input) {
+				return relaycore.DecisionOutput{Action: relaycore.ActionRetry, Reason: relaycore.DecisionReasonDecidingAttempt}
+			}
 			return relaycore.DecisionOutput{Action: relaycore.ActionStop, Reason: "ErrorToleranceExceeded"}
 		}
 	}
@@ -156,6 +169,14 @@ func (p *Policy) Decide(input relaycore.DecisionInput) relaycore.DecisionOutput 
 	// So a misclassified block height is now fixed where it is made — in the spec's rule.block
 	// threshold for that chain — and not compensated for once per request by spending a retry.
 	return relaycore.DecisionOutput{Action: relaycore.ActionRetry, Reason: "Default"}
+}
+
+// decidingAttempt reports whether a request stopped at its limits makes its deciding attempt
+// instead: the state machine opened it (DecisionInput.DecidingAttemptOpen), the decision follows a
+// completed attempt rather than a hedge, and the request is not a batch with batch retries off.
+// Cross-validation, pinned requests and writes stop before the limits are read.
+func (p *Policy) decidingAttempt(input relaycore.DecisionInput) bool {
+	return input.DecidingAttemptOpen && !input.IsTickerHedge && !(input.IsBatch && p.config.DisableBatchRetry)
 }
 
 // OnSendRelayResult handles pre-relay send decisions. Called from the state machine's
