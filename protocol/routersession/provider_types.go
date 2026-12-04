@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils"
 )
@@ -153,6 +154,9 @@ type GRPCConfigRefusal struct {
 	Provider string
 	// URL is the node url, redacted (utils.RedactURL).
 	URL string
+	// Endpoint names the node url as a log line names a node: its provider's name and its
+	// fingerprint (metrics.NodeLogName).
+	Endpoint string
 	// Reason says what is wrong with the url's grpc-config, or how the router runs the url.
 	Reason string
 
@@ -210,7 +214,7 @@ func grpcConfigVerdicts(static, backup []*RPCStaticProviderEndpoint) (refusals, 
 			}
 			for i := range ext.NodeUrls {
 				url := &ext.NodeUrls[i]
-				verdict := GRPCConfigRefusal{ChainID: ext.ChainID, Provider: ext.Name, URL: utils.RedactURL(url.Url), endpoint: ext, index: i}
+				verdict := GRPCConfigRefusal{ChainID: ext.ChainID, Provider: ext.Name, URL: utils.RedactURL(url.Url), Endpoint: metrics.NodeLogName(ext.Name, url.Url), endpoint: ext, index: i}
 				if err := url.GrpcConfig.Validate(); err != nil {
 					verdict.Reason = err.Error()
 					invalid = append(invalid, invalidURL{verdict: verdict, static: tier.static})

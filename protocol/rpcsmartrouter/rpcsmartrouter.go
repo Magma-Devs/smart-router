@@ -2951,7 +2951,7 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 					// ServesBaseCollection() to true, and hand a node its operator
 					// declared cannot answer the base collection back to base traffic.
 					utils.FormatWarning("dropping node url: every add-on it declared was refused", nil,
-						utils.LogAttr("url", url.Url),
+						utils.LogAttr("endpoint", metrics.NodeLogName(provider.Name, url.Url)),
 						utils.LogAttr("addons", url.Addons),
 						utils.LogAttr("provider", provider.Name),
 					)
@@ -2977,7 +2977,7 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 					declaredAddons, _, sepErr := chainParser.SeparateAddonsExtensions(ctx, admittedServices)
 					if sepErr != nil || len(declaredAddons) == 0 {
 						utils.FormatWarning("ignoring standalone-addons: url declares no add-on collection", sepErr,
-							utils.LogAttr("url", url.Url),
+							utils.LogAttr("endpoint", metrics.NodeLogName(provider.Name, url.Url)),
 							utils.LogAttr("addons", url.Addons),
 							utils.LogAttr("provider", provider.Name),
 							utils.LogAttr("hint", "standalone-addons names add-on collections; extension names belong in addons but do not opt a url out of the base collection"),
@@ -2996,15 +2996,15 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 					provider.ApiInterface, // Used for protocol detection when URL has no scheme
 				)
 				if err != nil {
-					utils.FormatWarning("failed to create direct RPC connection", err,
-						utils.LogAttr("url", url.Url),
+					utils.FormatWarning("failed to create direct RPC connection", metrics.NodeError(err, provider.Name, url.Url),
+						utils.LogAttr("endpoint", metrics.NodeLogName(provider.Name, url.Url)),
 						utils.LogAttr("provider", provider.Name),
 					)
 					continue
 				}
 
 				utils.FormatInfo("created direct RPC connection",
-					utils.LogAttr("url", url.Url),
+					utils.LogAttr("endpoint", metrics.NodeLogName(provider.Name, url.Url)),
 					utils.LogAttr("protocol", directConn.GetProtocol()),
 					utils.LogAttr("provider", provider.Name),
 				)
@@ -3050,7 +3050,7 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 				if held {
 					endpoint.AddStateReason(routersession.EndpointDisableVerificationInconclusive, time.Now(), 0)
 					utils.FormatWarning("holding node url out of rotation: a verification check could not run", nil,
-						utils.LogAttr("url", url.Url),
+						utils.LogAttr("endpoint", metrics.NodeLogName(provider.Name, url.Url)),
 						utils.LogAttr("provider", provider.Name),
 					)
 				}
@@ -4798,7 +4798,7 @@ func (rpsr *RPCSmartRouter) revalidateTier(
 				inputs.noteFailure(tier, provider.Name, result.err)
 				inputs.rescheduleFailed(tier, provider, result.ran, result.admission, result.err, countAttempt)
 			}
-			utils.FormatWarning("retry: provider verification still failing", result.err,
+			utils.FormatWarning("retry: provider verification still failing", providerNodeError(result.err, provider),
 				utils.LogAttr("chain", rpcEndpoint.ChainID),
 				utils.LogAttr("tier", tier.String()),
 				utils.LogAttr("provider", provider.Name),
@@ -5216,7 +5216,7 @@ func collectEndpoints(transport subscriptionTransport, providers []*routersessio
 			}
 			utils.FormatInfo(transport.foundMessage,
 				utils.LogAttr("tier", tierLabel),
-				utils.LogAttr("url", provider.NodeUrls[i].UrlStr()),
+				utils.LogAttr("endpoint", metrics.NodeLogName(provider.Name, provider.NodeUrls[i].Url)),
 				utils.LogAttr("provider", provider.Name),
 				utils.LogAttr("chainID", provider.ChainID),
 			)
@@ -5260,7 +5260,7 @@ func admittedNodeUrls(provider *routersession.RPCStaticProviderEndpoint, urls []
 	for _, url := range urls {
 		if admission.RefusesURL(url) {
 			utils.FormatWarning("dropping node url: it failed verification", nil,
-				utils.LogAttr("url", url.UrlStr()),
+				utils.LogAttr("endpoint", metrics.NodeLogName(provider.Name, url.Url)),
 				utils.LogAttr("provider", provider.Name),
 			)
 			continue

@@ -18,6 +18,7 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcclient"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/utils"
 	"github.com/magma-Devs/smart-router/utils/sigs"
 	"google.golang.org/grpc"
@@ -88,12 +89,12 @@ func NewConnector(ctx context.Context, nConns uint, nodeUrl common.NodeUrl) (*Co
 	// connection pooling via the shared http.Transport
 	rpcClient, err := connector.createConnection(ctx, nodeUrl)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create connection: %w, url: %s", err, nodeUrl.UrlStr())
+		return nil, fmt.Errorf("failed to create connection: %w, endpoint: %s", metrics.NodeError(err, "", nodeUrl.Url), metrics.NodeLogName("", nodeUrl.Url))
 	}
 
 	connector.client = rpcClient
 	utils.FormatInfo("Created "+connectorTransport(nodeUrl.Url)+" connector with shared client",
-		utils.Attribute{Key: "url", Value: connector.nodeUrl.String()})
+		utils.Attribute{Key: "endpoint", Value: metrics.NodeLogName("", connector.nodeUrl.Url)})
 
 	// Start the connector loop to handle graceful shutdown
 	go connector.connectorLoop(ctx)
@@ -143,17 +144,17 @@ func (connector *Connector) createConnection(ctx context.Context, nodeUrl common
 
 		utils.FormatDebug("Failed to create connection, retrying",
 			utils.Attribute{Key: "attempt", Value: attempt},
-			utils.Attribute{Key: "error", Value: err.Error()},
-			utils.Attribute{Key: "url", Value: nodeUrl.UrlStr()})
+			utils.Attribute{Key: "error", Value: metrics.NodeError(err, "", nodeUrl.Url).Error()},
+			utils.Attribute{Key: "endpoint", Value: metrics.NodeLogName("", nodeUrl.Url)})
 	}
 
 	return nil, utils.FormatError("Failed to create connection after max attempts",
-		err, utils.Attribute{Key: "url", Value: nodeUrl.UrlStr()})
+		metrics.NodeError(err, "", nodeUrl.Url), utils.Attribute{Key: "endpoint", Value: metrics.NodeLogName("", nodeUrl.Url)})
 }
 
 func (connector *Connector) connectorLoop(ctx context.Context) {
 	<-ctx.Done()
-	utils.FormatDebug(connectorTransport(connector.nodeUrl.Url)+" connector shutting down", utils.Attribute{Key: "url", Value: connector.nodeUrl.String()})
+	utils.FormatDebug(connectorTransport(connector.nodeUrl.Url)+" connector shutting down", utils.Attribute{Key: "endpoint", Value: metrics.NodeLogName("", connector.nodeUrl.Url)})
 	connector.Close()
 }
 
@@ -254,7 +255,10 @@ func NewGRPCConnector(lifetimeCtx, dialCtx context.Context, nConns uint, nodeUrl
 
 	rpcClient, err := connector.createConnection(dialCtx, nodeUrl, connector.numberOfFreeClients())
 	if err != nil {
-		return nil, utils.FormatError("grpc failed to create the first connection", err, utils.Attribute{Key: "address", Value: nodeUrl.UrlStr()})
+		// The line names the node by the dialed url's fingerprint. The error keeps the node as Go
+		// wrote it: the caller names it, by provider where it holds one.
+		utils.FormatError("grpc failed to create the first connection", metrics.NodeError(err, "", nodeUrl.Url), utils.Attribute{Key: "endpoint", Value: metrics.NodeLogName("", nodeUrl.Url)})
+		return nil, utils.FormatErrorSilent("grpc failed to create the first connection", err)
 	}
 	connector.addClient(rpcClient)
 	go addClientsAsynchronouslyGrpc(lifetimeCtx, connector, nConns-1, nodeUrl)
@@ -330,7 +334,7 @@ func grpcDialAddress(url string) (addr string, impliesTLS bool) {
 
 func (connector *GRPCConnector) increaseNumberOfClients(ctx context.Context, numberOfFreeClients int) {
 	utils.FormatDebug("increasing number of clients", utils.Attribute{Key: "numberOfFreeClients", Value: numberOfFreeClients},
-		utils.Attribute{Key: "url", Value: connector.nodeUrl.Url})
+		utils.Attribute{Key: "endpoint", Value: metrics.NodeLogName("", connector.nodeUrl.Url)})
 	if connector.isClosed() {
 		return // the pool is being torn down; dialing now would only resurrect it
 	}
@@ -341,7 +345,7 @@ func (connector *GRPCConnector) increaseNumberOfClients(ctx context.Context, num
 		dialAddr, _ := grpcDialAddress(connector.nodeUrl.Url)
 		grpcClient, err = grpc.DialContext(nctx, dialAddr, connector.dialOptions(connector.getTransportCredentials())...)
 		if err != nil {
-			utils.FormatDebug("increaseNumberOfClients, Could not connect to the node, retrying", []utils.Attribute{{Key: "err", Value: err.Error()}, {Key: "Number Of Attempts", Value: connectionAttempt}, {Key: "nodeUrl", Value: connector.nodeUrl.UrlStr()}}...)
+			utils.FormatDebug("increaseNumberOfClients, Could not connect to the node, retrying", []utils.Attribute{{Key: "err", Value: metrics.NodeError(err, "", connector.nodeUrl.Url).Error()}, {Key: "Number Of Attempts", Value: connectionAttempt}, {Key: "endpoint", Value: metrics.NodeLogName("", connector.nodeUrl.Url)}}...)
 			cancel()
 			continue
 		}
@@ -499,18 +503,18 @@ func addClientsAsynchronouslyGrpc(lifetimeCtx context.Context, connector *GRPCCo
 			// drained them. Reaching the fatal below would turn an ordinary
 			// teardown during startup into a process exit.
 			utils.FormatWarning("gRPC connector closed before the async fill finished", nil,
-				utils.LogAttr("address", nodeUrl.UrlStr()),
+				utils.LogAttr("endpoint", metrics.NodeLogName("", nodeUrl.Url)),
 			)
 		} else if lifetimeCtx.Err() != nil {
 			// Probe-scoped ctx (validateProvider, etc.) was cancelled before
 			// the async fill produced any client. Caller will treat the
 			// returned error as a probe failure; the process must not exit.
 			utils.FormatWarning("gRPC connector aborted before any connection was built", lifetimeCtx.Err(),
-				utils.LogAttr("address", nodeUrl.UrlStr()),
+				utils.LogAttr("endpoint", metrics.NodeLogName("", nodeUrl.Url)),
 			)
 		} else {
 			utils.FormatFatal("Could not create any connections to the node check address", nil,
-				utils.Attribute{Key: "address", Value: nodeUrl.UrlStr()},
+				utils.Attribute{Key: "endpoint", Value: metrics.NodeLogName("", nodeUrl.Url)},
 			)
 		}
 	}
@@ -605,13 +609,13 @@ func (connector *GRPCConnector) createConnection(ctx context.Context, nodeUrl co
 			cancel()
 			if errNew == nil {
 				// this means our endpoint is TLS, and we support upgrading even if the config didn't explicitly say it
-				utils.FormatDebug("upgraded TLS connection for grpc instead of insecure", utils.LogAttr("address", nodeUrl.String()))
+				utils.FormatDebug("upgraded TLS connection for grpc instead of insecure", utils.LogAttr("endpoint", metrics.NodeLogName("", nodeUrl.Url)))
 				connector.setCredentials(credentialsToConnect)
 				return rpcClient, nil
 			}
 		}
-		utils.FormatWarning("grpc could not connect to the node, retrying", err, []utils.Attribute{{
+		utils.FormatWarning("grpc could not connect to the node, retrying", metrics.NodeError(err, "", connector.nodeUrl.Url), []utils.Attribute{{
 			Key: "Current Number Of Connections", Value: currentNumberOfConnections,
-		}, {Key: "Number Of Attempts Remaining", Value: numberOfConnectionAttempts}, {Key: "nodeUrl", Value: connector.nodeUrl.UrlStr()}}...)
+		}, {Key: "Number Of Attempts Remaining", Value: numberOfConnectionAttempts}, {Key: "endpoint", Value: metrics.NodeLogName("", connector.nodeUrl.Url)}}...)
 	}
 }
