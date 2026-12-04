@@ -477,6 +477,24 @@ func newBlackholeListener(t *testing.T) *blackholeListener {
 
 func (b *blackholeListener) addr() string { return b.listener.Addr().String() }
 
+// settledAccepts waits until the listener has accepted no connection for quiet, and returns how
+// many it has accepted.
+func (b *blackholeListener) settledAccepts(t *testing.T, quiet time.Duration) int64 {
+	t.Helper()
+	last, since := b.accepted.Load(), time.Now()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+		if now := b.accepted.Load(); now != last {
+			last, since = now, time.Now()
+		} else if time.Since(since) >= quiet {
+			return last
+		}
+	}
+	t.Fatal("the dead store kept accepting connections")
+	return 0
+}
+
 func (b *blackholeListener) stop() {
 	_ = b.listener.Close()
 	b.mu.Lock()
@@ -499,11 +517,12 @@ func TestRespCacheBreakerBoundsWorkAgainstABlackholedBackend(t *testing.T) {
 	addr := blackhole.addr()
 	store, err := redisstore.New(redisstore.Config{Addresses: []string{addr}})
 	require.NoError(t, err)
+	m := getRespCacheMetrics()
+	probesFailedBefore, probeFailedAfter := testutil.ToFloat64(m.connectionErrors), time.Now()
 	// An hour-long configured interval: the breaker's own cadence is what
 	// must notice the recovery below, not the configured probe.
 	cache := newRespCacheWithHealthInterval(store, core.DefaultPolicy(), time.Hour)
 	t.Cleanup(func() { _ = cache.Close() })
-	m := getRespCacheMetrics()
 	skippedSets := skippedDelta(respCacheOpSet)
 
 	lookup := func() error {
@@ -522,9 +541,30 @@ func TestRespCacheBreakerBoundsWorkAgainstABlackholedBackend(t *testing.T) {
 	require.Equal(t, float64(1), testutil.ToFloat64(m.breakerOpen.WithLabelValues(redisstore.EndpointRoleWrite)))
 	require.Equal(t, float64(1), testutil.ToFloat64(m.breakerOpen.WithLabelValues(redisstore.EndpointRoleRead)), "one breaker behind both sides of an unsplit store: the two series move together")
 
+	// The store's client dials in the background, so a dial a lookup queued
+	// can land after the lookup returned. The health loop probes the dead
+	// store too, and a probe can open a connection: the probe the cache
+	// started with holds the one the opening asked for until its ping times
+	// out (respCachePingTimeout), that one then runs, and the next starts a
+	// ping timeout and a probe interval after it. So the burst starts once
+	// the startup probe has failed and no connection has arrived for a dial
+	// timeout, and the count is read after another such quiet spell, before
+	// the next probe can start: every connection counted in between is a
+	// write's.
+	for probeDeadline := time.Now().Add(respCachePingTimeout + 10*time.Second); ; {
+		polled := time.Now()
+		if testutil.ToFloat64(m.connectionErrors) > probesFailedBefore {
+			break
+		}
+		probeFailedAfter = polled
+		require.True(t, polled.Before(probeDeadline), "the startup probe of the dead store fails")
+		time.Sleep(10 * time.Millisecond)
+	}
+	nextProbeNotBefore := probeFailedAfter.Add(respCachePingTimeout + respCacheBreakerProbeInterval)
+
 	// The burst that used to pile up: writes with the asynchronous 5s budget,
 	// as many as arrive. Every one returns at once and none reaches the wire.
-	dialsAtOpen := blackhole.accepted.Load()
+	dialsAtOpen := blackhole.settledAccepts(t, redisstore.DefaultDialTimeout)
 	const burst = 200
 	errs := make(chan error, burst)
 	start := time.Now()
@@ -553,7 +593,10 @@ func TestRespCacheBreakerBoundsWorkAgainstABlackholedBackend(t *testing.T) {
 		require.ErrorIs(t, err, ErrCacheBreakerOpen)
 		require.ErrorIs(t, err, core.StoreError, "skipped work is still a backend failure to the caller's outcome label")
 	}
-	require.Equal(t, dialsAtOpen, blackhole.accepted.Load(), "no skipped write opened a connection to the dead store")
+	dialsAfterBurst := blackhole.settledAccepts(t, redisstore.DefaultDialTimeout)
+	require.True(t, time.Now().Before(nextProbeNotBefore),
+		"the burst and the wait after it ended before the health loop's next probe could open a connection")
+	require.Equal(t, dialsAtOpen, dialsAfterBurst, "no skipped write opened a connection to the dead store")
 	require.Equal(t, float64(burst), skippedSets())
 
 	// The lookup side of the same mechanism: with no writes holding pool
