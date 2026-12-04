@@ -136,3 +136,41 @@ func TestBatchHTTP_ADuplicateInPlaceOfAnAnswerLeavesItMissing(t *testing.T) {
 	require.Equal(t, "0xa", *first)
 	require.Empty(t, *second)
 }
+
+// TestBatchHTTP_ABatchOfOneTakesTheReplysOnlyElement pins the batch of one: its one element
+// under another id is the answer to the id it sent, delivered at once. A node replies to a
+// request it cannot read with a null-id error, and an id holding <, > or & goes out escaped,
+// so a node that echoes the bytes it read answers under the escaped id.
+func TestBatchHTTP_ABatchOfOneTakesTheReplysOnlyElement(t *testing.T) {
+	for _, tc := range []struct {
+		name, id, reply string
+		wantResult      string
+		wantErr         string
+	}{
+		{"null-id error", `7`, `[{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"invalid request"}}]`, "", "invalid request"},
+		// The reply's id is "a<b&c" as the wire escapes it (\x5c is a backslash).
+		{"escaped id", `"a<b&c"`, "[{\"jsonrpc\":\"2.0\",\"id\":\"a\x5cu003cb\x5cu0026c\",\"result\":\"0xa\"}]", "0xa", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv, _ := batchReplyNode(t, tc.reply)
+			client, err := DialHTTP(srv.URL)
+			require.NoError(t, err)
+			defer client.Close()
+
+			var result string
+			batch := []BatchElemWithId{{Method: "eth_blockNumber", Result: &result, ID: json.RawMessage(tc.id)}}
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			start := time.Now()
+			err = batchWithin(t, 3*time.Second, func() error { return client.BatchCallContext(ctx, batch, false) })
+			require.NoError(t, err)
+			require.Less(t, time.Since(start), time.Second)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, batch[0].Error, tc.wantErr)
+			} else {
+				require.NoError(t, batch[0].Error)
+			}
+			require.Equal(t, tc.wantResult, result)
+		})
+	}
+}
