@@ -54,11 +54,17 @@ func (m cometBFTInternalErrorMatcher) Matches(errorCode int, errorMessage string
 
 // cometBFTSubscribeRefusal matches CometBFT's refusal of a WebSocket subscribe: an internal error
 // under its own -32603 whose data is the whole sentence given, a regular expression. A subscribe is
-// answered alone, never in a batch and never behind a status, so the text is read whole, from
-// "Internal error: " to the sentence's end: a refusal of another kind whose data quotes the
-// caller's query, which can say anything, a batch's separator included, does not read as one.
+// answered alone, never in a batch, so the text is read whole, from "Internal error: " to the
+// sentence's end: a refusal of another kind whose data quotes the caller's query, which can say
+// anything, a batch's separator included, does not read as one.
+//
+// broadcast_tx_commit subscribes to its own transaction before it hands the transaction to the
+// mempool, and checks the same two limits first, in the same words (rpc/core/mempool.go in v0.34,
+// v0.37, v0.38 and v1.0): refused there, the transaction was never sent. Asked as a GET URI request,
+// that refusal comes under HTTP 500, which the sender's status pass writes ahead of the text, so the
+// whole text may also start with "HTTP <status>: ", as cometBFTInternalError's may.
 func cometBFTSubscribeRefusal(sentence string) ErrorMatcher {
-	return cometBFTSubscribeRefusalMatcher{re: regexp.MustCompile(`^Internal error: (?:` + sentence + `)$`)}
+	return cometBFTSubscribeRefusalMatcher{re: regexp.MustCompile(`^(?:HTTP \d+: )?Internal error: (?:` + sentence + `)$`)}
 }
 
 type cometBFTSubscribeRefusalMatcher struct {
