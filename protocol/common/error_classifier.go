@@ -1635,9 +1635,17 @@ func RedactSocketAddresses(text string) string {
 // withheld first (utils.RedactSecrets). A host is matched with or without the dot that ends a fully
 // qualified name, since a dial writes the name as it was configured.
 func RedactNodeAddress(text, nodeURL string) string {
+	return RedactNodeAddressAs(text, nodeURL, "[address]")
+}
+
+// RedactNodeAddressAs is RedactNodeAddress with the node's host written as name, the name the
+// caller gives the node elsewhere. An IP address is still written "[address]": a dial names the
+// router's own end of the connection the same way.
+func RedactNodeAddressAs(text, nodeURL, name string) string {
 	text = utils.RedactSecrets(text)
 	if host := nodeHostName(nodeURL); host != "" {
-		text = nodeHostInText(host).ReplaceAllString(text, "${1}[address]")
+		// "$" in a template names a group, so a name's own "$" is written "$$".
+		text = nodeHostInText(host).ReplaceAllString(text, "${1}"+strings.ReplaceAll(name, "$", "$$"))
 	}
 	return RedactSocketAddresses(text)
 }
@@ -1703,11 +1711,16 @@ func nodeHostName(nodeURL string) string {
 // there is nothing to replace. errors.Is and errors.As still reach err, and status.FromError its gRPC
 // code, with the replaced text as the message.
 func WithoutNodeAddress(err error, nodeURL string) error {
+	return WithNodeAddressAs(err, nodeURL, "[address]")
+}
+
+// WithNodeAddressAs is WithoutNodeAddress with the node's host written as name (RedactNodeAddressAs).
+func WithNodeAddressAs(err error, nodeURL, name string) error {
 	if err == nil {
 		return nil
 	}
 	text := err.Error()
-	if redacted := RedactNodeAddress(text, nodeURL); redacted != text {
+	if redacted := RedactNodeAddressAs(text, nodeURL, name); redacted != text {
 		return &nodeAddressRedactedError{text: redacted, cause: err}
 	}
 	return err

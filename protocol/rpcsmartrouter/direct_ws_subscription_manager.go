@@ -1258,6 +1258,10 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 			utils.LogAttr("endpoint", sanitizeEndpointURL(endpoint.Url)),
 		)
 		startTime := time.Now()
+		// relay_end names the endpoint by provider, so the error it records, and the one this
+		// attempt returns, which the listener answers and logs with, name the node so too.
+		name := dwsm.endpointNames.name(endpoint.Url)
+		defer func() { err = common.WithNodeAddressAs(err, endpoint.Url, name) }()
 
 		// Get or create upstream pool for the endpoint
 		pool = dwsm.GetOrCreatePool(endpoint)
@@ -1269,7 +1273,7 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 			dwsm.noteSubscribeFailure(endpoint.Url, err)
 			// A subscribe the router refused itself sent nothing, so its record names no upstream.
 			if !subscribeNeverSent(err) {
-				chainlib.SubscriptionUpstreamFrom(ctx).Sent(dwsm.endpointNames.name(endpoint.Url), startTime, time.Since(startTime), err)
+				chainlib.SubscriptionUpstreamFrom(ctx).Sent(name, startTime, time.Since(startTime), common.WithNodeAddressAs(err, endpoint.Url, name))
 			}
 			// No connection, so the subscribe was never sent: a write may go to the next endpoint.
 			return attemptNotSent(fmt.Errorf("failed to get WebSocket connection: %w", err))
@@ -1278,7 +1282,7 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 		// Create upstream subscription
 		upstreamSub, firstMsg, msgChan, err = dwsm.createUpstreamSubscription(ctx, conn, subscriptionParams, subscribeMethod)
 		if err == nil || !subscribeNeverSent(err) {
-			chainlib.SubscriptionUpstreamFrom(ctx).Sent(dwsm.endpointNames.name(endpoint.Url), startTime, time.Since(startTime), err)
+			chainlib.SubscriptionUpstreamFrom(ctx).Sent(name, startTime, time.Since(startTime), common.WithNodeAddressAs(err, endpoint.Url, name))
 		}
 		if err != nil {
 			pool.NotifySubscriptionRemoved(conn)
@@ -1539,6 +1543,10 @@ func (dwsm *DirectWSSubscriptionManager) Unsubscribe(
 	// Get upstream connection and params before unlock for the CallContext
 	conn := activeSub.upstreamConnection
 	upstreamName := dwsm.upstreamNameOf(activeSub)
+	upstreamURL := ""
+	if activeSub.upstreamPool != nil && activeSub.upstreamPool.nodeUrl != nil {
+		upstreamURL = activeSub.upstreamPool.nodeUrl.Url
+	}
 	upstreamID := activeSub.upstreamID
 	// What the node is told, snapshotted under the lock as the teardown paths snapshot it.
 	upstream := teardownOfLocked(activeSub)
@@ -1593,6 +1601,8 @@ func (dwsm *DirectWSSubscriptionManager) Unsubscribe(
 			var resp *rpcclient.JsonrpcMessage
 			resp, callErr = dwsm.callUnsubscribe(callCtx, client, requestID, unsubscribeMethod, upstream)
 			cancel()
+			// Named in the error as relay_end names the upstream, by provider.
+			callErr = common.WithNodeAddressAs(callErr, upstreamURL, upstreamName)
 			chainlib.SubscriptionUpstreamFrom(ctx).Sent(upstreamName, callStart, time.Since(callStart), callErr)
 			if callErr != nil {
 				// The client still leaves, and the subscription still ends locally: it was

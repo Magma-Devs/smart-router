@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcclient"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils"
 	"github.com/spf13/viper"
@@ -117,4 +119,64 @@ func TestWSSubscription_UpstreamWithNoNameIsItsURLFingerprint(t *testing.T) {
 	record := chainlib.SubscriptionUpstreamFrom(ctx).Record()
 	require.True(t, record.Sent)
 	require.Equal(t, metrics.URLFingerprint(node.URL()), record.Upstream)
+}
+
+// A sender built without a provider name names its upstream by its url's fingerprint, never "",
+// which relaycore reads as a cache answer.
+func TestDirectRPCRelaySender_WithNoNameIsItsURLFingerprint(t *testing.T) {
+	node := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x10"}`))
+	}))
+	t.Cleanup(node.Close)
+	conn, err := routersession.NewDirectRPCConnection(context.Background(), common.NodeUrl{Url: node.URL}, 5, "")
+	require.NoError(t, err)
+
+	sender := &DirectRPCRelaySender{directConnection: conn}
+	result, err := sender.SendDirectRelay(context.Background(), createMockChainMessage(t, `{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}`), 5*time.Second)
+	require.NoError(t, err)
+	require.Equal(t, metrics.URLFingerprint(node.URL), result.ProviderInfo.ProviderAddress)
+}
+
+// A subscribe whose connection fails names the node in relay_end's error and in its attempt's
+// message as relay_end names the upstream, and the client's reply names it so too: by its provider
+// name, or by its url's fingerprint with none. The host is in neither.
+func TestRelayEnd_WebSocketSubscribeFailureNamesTheNodeByProvider(t *testing.T) {
+	host := unnamedUpstreamSecret + ".mainnet.vendor.invalid"
+	nodeURL := "ws://" + host + ":8546/ws"
+	for name, names := range map[string]map[string]string{
+		"node-ws":                       {nodeURL: "node-ws"},
+		metrics.URLFingerprint(nodeURL): nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			read := captureRelayEnds(t)
+			manager := NewDirectWSSubscriptionManager(getTestMetricsManager(), spectypes.APIInterfaceJsonRPC, "ETH1", spectypes.APIInterfaceJsonRPC,
+				[]*common.NodeUrl{{Url: nodeURL}}, nil, nil, nil)
+			t.Cleanup(manager.Close)
+			if names != nil {
+				manager.SetEndpointNames(names)
+			}
+			dial := serveRelayEndSubscriptions(t, newRelayEndServer(t, "ETH1", spectypes.APIInterfaceJsonRPC, ethJsonRPCParser(t)), manager)
+
+			seen := len(read())
+			reply := relayEndExchange(t, dial(), `{"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":["newHeads"]}`)
+			events := newRelayEndsSince(read, seen)
+			require.Len(t, events, 1)
+			t.Logf("relay_end: %s", events[0])
+			var event map[string]any
+			require.NoError(t, json.Unmarshal([]byte(events[0]), &event), events[0])
+			attempts, ok := event["attempts"].([]any)
+			require.True(t, ok, events[0])
+			require.Len(t, attempts, 1)
+			attempt, ok := attempts[0].(map[string]any)
+			require.True(t, ok)
+			require.Equal(t, name, attempt["upstream"])
+			require.Contains(t, event["error"], name, "the error names the node as the attempt does")
+			require.Contains(t, attempt["message"], name)
+			for _, text := range []string{events[0], reply} {
+				require.NotContains(t, text, unnamedUpstreamSecret)
+				require.NotContains(t, text, "vendor.invalid")
+			}
+		})
+	}
 }

@@ -18,6 +18,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/parser"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	"github.com/magma-Devs/smart-router/protocol/tracing"
@@ -33,7 +34,7 @@ import (
 type DirectRPCRelaySender struct {
 	directConnection routersession.DirectRPCConnection
 	// endpointName is the provider's name in the router's configuration, which the config loader
-	// refuses to leave empty. relay_end and the logs name the upstream by it, never by its url.
+	// refuses to leave empty. relay_end and the logs name the upstream by it (upstreamName).
 	endpointName        string
 	originalRequestData []byte             // Original request bytes (for batch support)
 	chainID             string             // The listener's chain, for its scope on the JSON-RPC path (chainScope)
@@ -449,6 +450,16 @@ func createGRPCFormatter(methodDesc *desc.MethodDescriptor) grpcurl.Formatter {
 	}
 }
 
+// upstreamName names the upstream in the result and the logs: its provider name, or, for a sender
+// built without one, its url's fingerprint, the url label of its per-url series. Never empty: an
+// empty provider names a cache answer (relaycore's servedFromCache).
+func (d *DirectRPCRelaySender) upstreamName() string {
+	if d.endpointName != "" {
+		return d.endpointName
+	}
+	return metrics.URLFingerprint(d.directConnection.GetURL())
+}
+
 // sanitizeEndpointURL is the url's host and port, without its user, path and query, for the
 // router's log lines. relay_end never writes it: it names an upstream by its provider name.
 func sanitizeEndpointURL(rawURL string) string {
@@ -558,7 +569,7 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 		}
 	}
 
-	endpointIdentifier := d.endpointName
+	endpointIdentifier := d.upstreamName()
 
 	utils.FormatTrace("sending direct RPC request",
 		utils.LogAttr("endpoint", endpointIdentifier),
@@ -680,7 +691,7 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 	}
 
 	// STEP 5: Build RelayResult compatible with existing smart router flow
-	providerAddress := d.endpointName
+	providerAddress := d.upstreamName()
 
 	// Extract latest block from response if possible (for QoS sync tracking)
 	// Uses spec-driven parsing for all API interfaces (EVM, Tendermint, etc.)
@@ -1029,7 +1040,7 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	responseMetadata := convertHTTPHeadersToMetadata(response.Headers)
 
 	// Build result (include body even for 4xx/5xx!)
-	providerAddress := d.endpointName
+	providerAddress := d.upstreamName()
 
 	result := &common.RelayResult{
 		Reply: &pairingtypes.RelayReply{
@@ -1152,7 +1163,7 @@ func (d *DirectRPCRelaySender) sendGraphQLRelay(
 	// rate limit does.
 	isNodeError := hasError && response.StatusCode != 429
 
-	providerAddress := d.endpointName
+	providerAddress := d.upstreamName()
 
 	result := &common.RelayResult{
 		// No block is read out of the reply (MAG-4373). A GraphQL caller names the fields of its
@@ -1245,7 +1256,7 @@ func (d *DirectRPCRelaySender) sendGRPCRelay(
 		}
 	}
 
-	endpointIdentifier := d.endpointName
+	endpointIdentifier := d.upstreamName()
 
 	utils.FormatTrace("sending direct gRPC request",
 		utils.LogAttr("endpoint", endpointIdentifier),
@@ -1421,7 +1432,7 @@ func (d *DirectRPCRelaySender) sendGRPCRelay(
 	latestBlockFromResponse := extractBlockHeightFromGRPCResponse(response.Data, chainMessage)
 
 	// Build result with response metadata
-	providerAddress := d.endpointName
+	providerAddress := d.upstreamName()
 
 	result := &common.RelayResult{
 		Reply: &pairingtypes.RelayReply{
