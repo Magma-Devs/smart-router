@@ -211,6 +211,15 @@ Each router error has:
 - **Retryable** (bool): Whether the error warrants retry on a different provider
 - **Description** (string): Human-readable explanation
 
+A verdict name is either a registered router verdict, with the code above, or **a chain's own**,
+defined in its lava-specs spec by a row that gives it a class and reason (PRD
+`PER-CHAIN-ERROR-CLASSIFICATION-PRD.md` §2.3; MAG-5606). A chain's own verdict has no number: it is
+named in logs, metrics (`smartrouter_errors_total{error_name}`) and `relay_end` like any other, its
+flags follow its class (C2 not retryable; C3 retryable on the data-scope or capability axis; C4 the
+rate limit; C5 the node at fault), and it equals no other verdict under `errors.Is`. Because a chain
+may give one name another class than its parent does, one `error_name` can carry a different
+`retryable` per `chain_id`.
+
 ### Visibility Scope
 Router error codes are **internal only** — they live within the router protocol layer:
 - **Smart Router path:** Between router and endpoint (user and node never see router codes)
@@ -715,7 +724,7 @@ _Blocked on protocol upgrade: sdkerrors carry ABCI codes used in the gRPC wire f
 
 8. **Two-level error grouping: Category + SubCategory.** Category is `Internal` (errors the router introduces — protocol layer) vs `External` (errors the user would get regardless of the router — node, chain, user input). SubCategory provides finer classification within each category (e.g., UnsupportedMethod, Connection, Session, ChainExecution, ChainState, UserInput). SubCategories to be finalized before Phase 1 implementation.
 
-9. **Transparent hop: original errors pass through unchanged.** The router/consumer is a transparent hop — the user always receives the original error from the node, unmodified. `RouterError` classification is metadata for internal use only (logging, metrics, endpoint health). Unknown/unmatched errors default to `CategoryExternal` because they are node pass-throughs. _(Clarification added in Phase 7: `handleAndClassify` wraps classified errors in `RouterWrappedError` on the **Go error return path** — this is internal plumbing for retry/health decisions and never reaches the user. The actual node response body travels separately and is always returned unmodified to the user. The "transparent hop" principle applies to the response body, not the internal Go error return.)_
+9. **Transparent hop: original errors pass through unchanged.** The router/consumer is a transparent hop — the user always receives the original error from the node, unmodified. On gRPC (MAG-5129) that is the node's status code, message and details, with the router's credentials withheld, a PERMISSION_DENIED, UNAUTHENTICATED or RESOURCE_EXHAUSTED included. On those three, which are about the router's own account, the account the details name (a project number, a consumer id, an account email) is withheld the same way, and the rest of the details pass as sent (MAG-5134); a server stream the node ends with one of those three still ends UNAVAILABLE, as on main. `RouterError` classification is metadata for internal use only (logging, metrics, endpoint health). Unknown/unmatched errors default to `CategoryExternal` because they are node pass-throughs. _(Clarification added in Phase 7: `handleAndClassify` wraps classified errors in `RouterWrappedError` on the **Go error return path** — this is internal plumbing for retry/health decisions and never reaches the user. The actual node response body travels separately and is always returned unmodified to the user. The "transparent hop" principle applies to the response body, not the internal Go error return.)_
 
 10. **Retryable is the primary retry signal, not SubCategory.** The consumer and smart-router retry state machines short-circuit on `RouterError.Retryable=false` via `RelayResult.IsNonRetryable`, populated at classification time on both paths (consumer: `rpcconsumer_server.go`; smart-router: `direct_rpc_relay.go` / `rpcsmartrouter_server.go`). This covers every terminal classification — `CHAIN_EXECUTION_REVERTED`, `CHAIN_OUT_OF_GAS`, `CHAIN_DOUBLE_SPEND`, `CHAIN_INVALID_SIGNATURE`, all of 3000-range — not only unsupported methods. SubCategory continues to govern adjacent policy: `SubCategoryUnsupportedMethod` triggers the zero-CU carve-out and caching, and `SubCategoryRateLimit` drives backoff without marking the endpoint unhealthy. `SubCategoryDataScope` is the third such axis and the one Retryable cannot express: the errors are retryable (a pruned endpoint's miss may be another endpoint's hit; the retry no longer adds the archive extension, so it reaches an archive endpoint only if selection picks one or the caller sent `router-extension: archive`, which MAG-4142 settled as the supported route) yet must stay out of the availability signal, because the endpoint answered truthfully about its own data scope. `rpcsmartrouter.shouldFailSessionForResult` reads all three. Layer D user-input errors are non-retryable but charge normal CU — the provider does real work because responses are not cached. `relay_processor.HasNonRetryableUserFacingErrors` keys off the `IsNonRetryable` flag rather than re-classifying, so adding a new non-retryable error type requires no state-machine changes.
 
@@ -883,7 +892,8 @@ Two rules hold the "at fault" column together:
   are gated on bodies probed live on 2026-09-27, so an empty, HTML or unexplained 500 stays
   `NODE_INTERNAL_ERROR` and at fault. Four families answer a caller's mistake with a 500 (finding
   3 of the research doc), and excusing *every* 500 to cover them would have thrown away the signal
-  for a genuinely broken node.
+  for a genuinely broken node. The same reading decides the session's score: a JSON `500` whose
+  verdict does not blame the endpoint is scored by that verdict, not by its status (§9.2, MAG-4061).
 
 These rows live in the REST-only table on purpose: on JSON-RPC and gRPC a bare 400 or 403 is a
 gateway or WAF in front of the node, where "unknown ⇒ retry elsewhere" stays the right call.
@@ -916,6 +926,26 @@ over its per-account capacity, is answered `507` with `error_code` `mempool_is_f
 row reads the code and not the free text. The transaction was not submitted: `CHAIN_MEMPOOL_FULL`,
 not at fault, and on a broadcast a sibling's acceptance still wins. A body no such row reads keeps
 `NODE_UNLISTED_SERVER_ERROR`.
+
+A JSON `500` is claimed too, whenever its verdict does not put the endpoint at fault (MAG-4061),
+whichever row gives it: a REST chain row (§9.1: a Cosmos pruned height or malformed address, a Sidecar
+unknown block hash, a MultiversX missing transaction), a family row (a Cosmos `account sequence
+mismatch` on `/cosmos/tx/v1beta1/simulate`, `insufficient fees`) or a generic one. Those verdicts
+already took no strike, but the session release read the `500` before them and scored the endpoint
+as failed, so it lost availability on every such answer: a client asking for a pruned height, or a
+wallet simulating with a stale sequence, lowered the score of every endpoint it reached. A claimed
+`500` is now scored by its verdict. This is the rule JSON-RPC already keeps for a 5xx with a body
+(`answerInsideStatusError`, MAG-5674). A `500` whose verdict blames the endpoint (empty, or a body
+no row knows: `NODE_INTERNAL_ERROR`) is not claimed and is still scored.
+
+Only a JSON body is claimed, under any status. The rows read free text, so without that check a
+proxy's HTML or plain-text page that quotes a row's words (`transaction not found` in a stack trace)
+would be served as the node's answer and excused. The `500` claim is for the `500` only, the status
+the `CodeAndMessage(500, …)` rows were written from: under a `502`, `503` or `504` such a body keeps
+its status's reading. The two rows that read a node's sentence at the start of the message, whatever
+the status (`restNodeSentence`: the Sidecar's "Specified block number is larger than the current
+largest block", Cosmos's "requested block height is bigger then the chain length"), give their
+verdict under any status, and so are claimed under a JSON `500` as well.
 
 An attempt that fails on that path is recorded (the coded log line, the error metric, relay_end's
 `error_code`, the unclear-write check) by `relaycore`'s `setErrorResponse`, which reads the error's
@@ -1109,7 +1139,7 @@ match: the **error record**, `common.ErrorRecord`.
 | `Status` | the HTTP status as received, on GraphQL too (an extension code never makes a status); the gRPC status code on grpc; 0 on a WebSocket frame |
 | `Code` | the chain's code: a `json.Number` (a JSON-RPC `error.code`, a shape's integer), a string (a GraphQL `extensions.code`, a shape's `<space>/<code>`), nil for none |
 | `Text` | `error.message`; on REST the shape's message, else the body's `message`, `error` or `error.message`, else the body; a GraphQL error's `message`; the gRPC status message. Never prefixed with the status |
-| `Detail` | JSON as received: `error.data`, a GraphQL error's `extensions`, gRPC status details once MAG-5129 carries them |
+| `Detail` | JSON as received: `error.data`, a GraphQL error's `extensions`, a gRPC node error's status details as a JSON array, one protojson object per detail (MAG-5129) |
 | `Path` | a GraphQL error's path |
 | `InSuccess` | a shape, or a chain's reply check in router code, found the error inside a 2xx |
 
@@ -1129,13 +1159,14 @@ text is what the check found, and the shape Step 1 writes for it will give it it
 not in their place: `common.ClassifyRecord` gives those rows the same inputs from the record (the
 body code or the status, the status put back ahead of the text on a JSON-RPC non-2xx), and
 `TestClassifyRecordKeepsTheLegacyFixturesVerdicts` holds every legacy fixture to it. The spec rows
-that match the record are MAG-5606's; the switch that lets them classify is MAG-5609's. The spec's
+that match the record are read beside the router's rows (MAG-5606), and the switch lets them classify
+(MAG-5609): see §12. The spec's
 `errors` section (`spectypes.ErrorsSection`: rows, shapes, `write_rows`, `plain_text`, `inherit`) is
 decoded and carried on `Spec.Errors`, and validated at boot with `cmd/specvalidate`'s rules
 (lava-specs CI is to run them too): a section that fails, or one a chain imports, is replaced by a
 refused section, with no rows or shapes and none inherited, before the parser reads the spec
-(`specvalidate.Chain`, `smartrouter_spec_policy_fallback`; MAG-5847). It is not yet inherited
-(MAG-5606).
+(`specvalidate.Chain`, `smartrouter_spec_policy_fallback`; MAG-5847). Spec expansion merges it with
+the sections the chain imports (§12).
 
 **Answer rows** (`common.MatchAnswerRow`, PRD §2.2 `answer: true`) read a reply's answer rather than
 an error: a success row (`write: took_it`) or a not-found row (`C3 not_found`) names its methods and
@@ -1192,9 +1223,8 @@ body text beginning `HTTP 503: ` under a 200 is read there, not at `status`.
 only a gateway's, D12), as a name the gRPC status (`GRPCStatusCodeNamed`); `code` by JSON type and
 value; `contains` case-insensitively and `regex` (RE2) on the text, or on the detail with `field:
 detail` (a null or absent detail matches nothing); `path` on GraphQL as false, true or a root field.
-A row with no match key is inert. A row's `error` names a registry error (`RouterErrorByName`); a row
-with only a class leaves `Verdict.RouterError` nil (`Classified()` says `UNKNOWN_ERROR`), and what the
-router does with a chain's own class is MAG-5606's.
+A row with no match key is inert. A row's `error` names a registry error (`RouterErrorByName`) or the
+chain's own verdict, which the chain's policy defines (`ChainErrorPolicy.VerdictOf`, §12).
 
 **The XRP rows** (§5.5): `xrpFirstRows` run ahead of the family table in `ClassifyError` and at
 `xrp_first` in `ClassifyInOrder`; the `te[fmlr]…` catch-all stays in the family table, after the spec
@@ -1208,3 +1238,49 @@ main already gives that verdict or with the ticket that changes it and the case 
 form; `TestClassificationOrderKeepsTodaysVerdicts` holds Bitcoin's `-26` fee text, Agave's
 `-32005` "behind by 429 slots" and a rate-limit phrase inside gRPC 3/5/10/11/12 to their code rows;
 `TestClassificationOrderXRPRows` the XRP rows at their stages.
+
+## 12. The spec reader, the side by side and the switch (MAG-5606, MAG-5848, MAG-5609; PRD §2.5, §4, §7)
+
+**Inheritance.** `DoExpandSpec` merges a chain's `errors` section with its imports' as it merges the
+api collections (`spectypes.MergeErrorsSections`): the chain's new rows first, then each import's rows
+in import order, a replaced row in its parent row's place, a disabled one dropped, a diamond's rows
+once; shapes the same way whatever `inherit` says; `plain_text` adds the imports' methods;
+`write_rows` is the chain's own. The expanded spec carries the result, a new value: a catalog's
+section never changes. `spectypes.ResolveErrors` gives the same result from unexpanded specs, for the
+validator and the family check. A graph error (two imports defining one id differently, a disabling
+entry naming nothing, one name with two classes, an import cycle) never fails the expansion: the boot
+check refuses the chain's policy, `rule_violation` for the spec whose merge found it and
+`dependency_invalid` for its dependants.
+
+**The policy.** The boot registers each chain's effective section as its policy
+(`common.ChainErrorPolicy`, `RegisterChainErrorPolicy`); a refused section, or one with no rows and no
+shapes, registers none. The chain's own verdicts live there, never in the registry (its maps are
+init-only, and `registerError` refuses a second definition of a name). A row naming a registered
+verdict resolves to the router's own `*RouterError`, the pointer its logic compares. Records are read
+through the chain's shapes, its imports' included, and a REST api is named verb and route
+(`ErrorRowMethod`). The ten Cosmos broadcast refusal rows run as a router stage ahead of the spec rows
+(`StageCosmosRefusal`, decided 29 Nov): they read the checker's text, which a shape would replace.
+
+**The side by side.** On every node error the results manager compares the chain's spec rows with
+the family rows at the family stage, the same stages ahead of it on both sides
+(`CompareAtFamilyStage`): `smartrouter_spec_error_rows_hits_total` per row, and
+`smartrouter_spec_error_rows_mismatch_total` with `kind` `differ`, `code_only` (a family row the spec
+lacks, counted even when the transport rows give the same verdict) or `spec_only`. Only the six tables
+Step 1 moved are the family stage (`SpecRowFamilies`); Tron, Stellar and Aptos stay.
+
+**The validator over effective rows** (`specvalidate.Chain`, the same in lava-specs CI): a source on
+the router's allowlist (`SourceOrigins`), pinned to a tag or commit; a gRPC shape only on a method whose
+definition the router bundles (none until MAG-5128); a migrated verdict's class against the router's
+flags; the write-safety replay of the router's evidence (`common.WriteSafetyEvidence`) through each
+chain's rows as write copies; and a parent's write verdict that reaches a stateful api only a
+descendant has, which the descendant restates or disables.
+
+**The switch** (`--spec-error-rows-stage`, `common.SpecRowsStage`): `shadow` (default) counts the spec
+rows and acts on none; `reads` lets them decide reads, ahead of the family table, in the results
+manager and in each sender (the JSON-RPC status pass, MAG-1870, still runs after them); `all` reads
+and writes, and a chain's `write_rows` acts on the interfaces it declares
+(`smartrouter_spec_write_rows`). Only a policy from the specs the router's image bundles acts (PRD §5.4,
+MAG-5601): with a bundle every chain's section is the bundled one, whatever `--use-static-spec` source
+its apis came from; a router without a bundle (outside its image) counts its sources' rows and never
+uses them, and its boot warns when the stage is past `shadow`. The family tables stay in code at every stage; they go in the release
+after `all` passes its canary.

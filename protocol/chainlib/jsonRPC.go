@@ -239,7 +239,7 @@ func (apil *JsonRPCChainListener) Serve(ctx context.Context, cmdFlags common.Con
 	app := createAndSetupBaseAppListener(cmdFlags, apil.endpoint.HealthCheckPath, apil.healthReporter, true, true)
 
 	// ConnectionType POST: ParseMsg needs it to find the subscription method in the spec.
-	wsUpgradeMiddleware, websocketCallbackWithDappID := apil.websocketRoutes(ctx, app, &apil.chainListenerBase, cmdFlags, "jsonrpc", fiber.MethodPost)
+	wsUpgradeMiddleware, websocketCallbackWithDappID := apil.websocketRoutes(ctx, app, &apil.chainListenerBase, cmdFlags, "jsonrpc", fiber.MethodPost, jsonRPCFailedRelay)
 
 	chainID := apil.endpoint.ChainID
 	app.Post("/*", apil.relayHTTP(httpRelaySpec{
@@ -262,29 +262,7 @@ func (apil *JsonRPCChainListener) Serve(ctx context.Context, cmdFlags common.Con
 			)...)
 		},
 		logModule: "jsonrpc http",
-		noAnswer:  noAnswerJsonRpc,
-		answerError: func(_ context.Context, fiberCtx *fiber.Ctx, err error, reply *pairingtypes.RelayReply) (bool, error) {
-			if handled, sendErr := answerJsonRpcBatchTooLarge(fiberCtx, err); handled {
-				return true, sendErr
-			}
-			if handled, sendErr := answerJsonRpcBatchRefused(fiberCtx, err); handled {
-				return true, sendErr
-			}
-			if handled, sendErr := answerJsonRpcMethodNotFound(fiberCtx, err, reply); handled {
-				return true, sendErr
-			}
-			if _, ok := err.(*json.SyntaxError); ok {
-				errorResponse, _ := json.Marshal(common.JsonRpcParseError)
-				return true, addHeadersAndSendBytes(fiberCtx, reply.GetMetadata(), errorResponse)
-			}
-			return false, nil
-		},
-		// A spec-compliant JSON-RPC 2.0 error envelope (see convertToJsonRpcError for the
-		// rationale — `error` must be an Object with code/message per §5.1, not a stringified
-		// envelope).
-		errorBody: func(fiberCtx *fiber.Ctx, _ *common.RelayResult, errMasking, _ string) []byte {
-			return convertToJsonRpcError(errMasking, fiberCtx.Body())
-		},
+		failed:    jsonRPCFailedRelay,
 		replyBody: func(data []byte) []byte {
 			return checkUTXOResponseAndFixReply(chainID, data)
 		},

@@ -3,6 +3,7 @@ package chainlib
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -71,6 +72,15 @@ func (apip *TendermintChainParser) CraftMessage(parsing *spectypes.ParseDirectiv
 	return apip.newChainMessage(apiCont.api, spectypes.NOT_APPLICABLE, nil, &tenderMsg, apiCollection, false), nil
 }
 
+// ErrTendermintURINamesNoMethod refuses a URI request whose path names no method: a GET of the root,
+// or of a path whose dot segments resolve to it ("/./", "/x/..", "/%2e"), with or without a query,
+// or a request with no body, which is how a POST without one parses.
+// CometBFT answers one with its HTML list of endpoints, whose links name the host the router called
+// the node by: no reply the router can pass on, and an attempt that fails and is charged to the
+// endpoint. So the router answers the request itself, before asking any provider, as it answers an
+// API the spec does not declare: with JSON-RPC's method-not-found (MAG-5267).
+var ErrTendermintURINamesNoMethod = fmt.Errorf("the request names no method: %w", common.APINotSupportedError)
+
 // ParseMsg parses message data into chain message object
 func (apip *TendermintChainParser) ParseMsg(urlPath string, data []byte, connectionType string, metadata []pairingtypes.Metadata, extensionInfo extensionslib.ExtensionInfo) (ChainMessage, error) {
 	utils.FormatTrace("[Archive Debug] TendermintChainParser.ParseMsg called", utils.LogAttr("urlPath", urlPath), utils.LogAttr("extensionInfo", extensionInfo))
@@ -96,6 +106,18 @@ func (apip *TendermintChainParser) ParseMsg(urlPath string, data []byte, connect
 		urlObj, err := url.Parse(urlPath)
 		if err != nil {
 			return nil, err
+		}
+		// The sender joins the client's path to the node url with its dot segments resolved, plain or
+		// percent-encoded (common.JoinURLPath), so the node is asked for the resolved path. The method,
+		// the root check below and the path the message carries are read off that same path, with no
+		// leading "/" as the listener hands a path over: "x/../block" is the block method, "//block"
+		// too, and "./" or "%2e" is the root (MAG-5267).
+		if clean := strings.TrimLeft(common.ResolveDotSegments(urlObj.Path), "/"); clean != urlObj.Path {
+			urlObj.Path, urlObj.RawPath = clean, ""
+			urlPath = urlObj.String()
+		}
+		if strings.Trim(urlObj.Path, "/") == "" { // the root, however many slashes the client sent
+			return nil, ErrTendermintURINamesNoMethod
 		}
 		urlObj.Query()
 
@@ -139,6 +161,7 @@ func (apip *TendermintChainParser) ParseMsg(urlPath string, data []byte, connect
 		tenderMsg := rpcInterfaceMessages.TendermintrpcMessage{JsonrpcMessage: msgs[0], Path: ""}
 		if !isJsonrpc {
 			tenderMsg.Path = urlPath // add path
+			tenderMsg.FromURI = true
 		}
 		nodeMsg = apip.newChainMessage(api, latestRequestedBlock, blockHashes, &tenderMsg, apiCollection, parsedDefault)
 		// A single request has no earliest of its own unless its parsers read a range lower bound;
@@ -243,7 +266,7 @@ func (apil *TendermintRpcChainListener) Serve(ctx context.Context, cmdFlags comm
 	app := createAndSetupBaseAppListener(cmdFlags, apil.endpoint.HealthCheckPath, apil.healthReporter, true, true)
 
 	// ConnectionType "": ParseMsg looks a Tendermint subscription method up without one.
-	wsUpgradeMiddleware, websocketCallbackWithDappID := apil.websocketRoutes(ctx, app, &apil.chainListenerBase, cmdFlags, "tendermintrpc", "")
+	wsUpgradeMiddleware, websocketCallbackWithDappID := apil.websocketRoutes(ctx, app, &apil.chainListenerBase, cmdFlags, "tendermintrpc", "", tendermintRPCFailedRelay)
 
 	testMode := common.IsTestMode(ctx)
 	handlerPost := apil.relayHTTP(httpRelaySpec{
@@ -261,16 +284,7 @@ func (apil *TendermintRpcChainListener) Serve(ctx context.Context, cmdFlags comm
 			)...)
 		},
 		logModule: "tendermint http in/out",
-		noAnswer:  noAnswerJsonRpc,
-		answerError: func(_ context.Context, fiberCtx *fiber.Ctx, err error, reply *pairingtypes.RelayReply) (bool, error) {
-			if handled, sendErr := answerJsonRpcBatchTooLarge(fiberCtx, err); handled {
-				return true, sendErr
-			}
-			return answerJsonRpcMethodNotFound(fiberCtx, err, reply)
-		},
-		errorBody: func(fiberCtx *fiber.Ctx, _ *common.RelayResult, errMasking, _ string) []byte {
-			return []byte(rpcInterfaceMessages.ConvertToTendermintError(errMasking, fiberCtx.Body()))
-		},
+		failed:    tendermintRPCFailedRelay,
 	})
 
 	handlerGet := apil.relayHTTP(httpRelaySpec{
@@ -289,12 +303,23 @@ func (apil *TendermintRpcChainListener) Serve(ctx context.Context, cmdFlags comm
 			)...)
 		},
 		logModule: "tendermint http in/out",
-		noAnswer:  noAnswerJsonError,
-		errorBody: func(fiberCtx *fiber.Ctx, _ *common.RelayResult, errMasking, _ string) []byte {
-			if string(fiberCtx.Body()) != "" {
-				errMasking = addAttributeToError("recommendation", "For jsonRPC use POST", errMasking)
-			}
-			return convertToJsonError(errMasking)
+		failed: failedRelayShape{
+			// A GET that names no method is refused before any provider is asked
+			// (ErrTendermintURINamesNoMethod), and answered with the method-not-found the POST handler
+			// gives an API the spec does not declare.
+			requestError: func(err error) (int, []byte, bool) {
+				if !errors.Is(err, ErrTendermintURINamesNoMethod) {
+					return 0, nil, false
+				}
+				return jsonRPCMethodNotFound(err)
+			},
+			noAnswer: noAnswerJsonError,
+			errorBody: func(errMasking string, requestBody []byte) []byte {
+				if len(requestBody) != 0 {
+					errMasking = addAttributeToError("recommendation", "For jsonRPC use POST", errMasking)
+				}
+				return convertToJsonError(errMasking)
+			},
 		},
 	})
 

@@ -17,19 +17,22 @@ import (
 // never Tendermint's 555. They are published: a client may key on them, so a code never changes
 // meaning and a new router error takes the next free code.
 //
-// Four are sent today, on a JSON-RPC or Tendermint RPC write that no provider served:
-// OUTCOME_UNKNOWN, NO_PROVIDER_ANSWER, NO_PROVIDERS and PROVIDER_UNAVAILABLE. The reads of a batch that
-// holds such a write get the last three too, one per read (ConvertToJsonRpcRouterBatchReply). REQUEST_REFUSED,
-// ROUTER_FAULT and CLIENT_RATE_LIMITED are reserved for the router's other replies (MAG-5247): they
-// keep their code, and no reply carries them yet.
+// Five are sent today, on a JSON-RPC or Tendermint RPC write that no provider served:
+// OUTCOME_UNKNOWN, NO_PROVIDER_ANSWER, NO_PROVIDERS and PROVIDER_UNAVAILABLE, and REQUEST_REFUSED for a
+// batch that holds a write and a request that needs an add-on no write in it needs. The reads of a
+// batch that holds such a write get the last four too, one per read
+// (ConvertToJsonRpcRouterBatchReply). ROUTER_FAULT and CLIENT_RATE_LIMITED are reserved for the
+// router's other replies (MAG-5247): they keep their code, and no reply carries them yet.
 type RouterReplyCode struct {
 	Name string
 	Code int
 }
 
 var (
-	// RouterReplyRequestRefused: the router refused the request itself. Reserved: today each such
-	// refusal is the listener's own, with a code of its own: an unknown named provider is an HTTP 400
+	// RouterReplyRequestRefused: the router refused the request itself. It answers a batch that holds a
+	// write and a request that needs an add-on no write in it needs, refused before anything is sent
+	// (MAG-5953). The router's other refusals are the listener's own, with a code of their own: an
+	// unknown named provider is an HTTP 400
 	// with -32000 ("Selected provider is not configured"), a batch over the size limit a 429 with code
 	// 429, a batch the chain cannot take a 400 with -32600, a disabled method a 500 with -32000, and a
 	// method the spec does not declare -32601.
@@ -139,6 +142,12 @@ func batchMembers(requestBody []byte) (members []json.RawMessage, ok bool) {
 		return nil, false
 	}
 	return members, true
+}
+
+// BatchMembers is batchMembers for the router's other readers of a batch: its members the way the
+// parser reads it, and ok false for a body that is no batch.
+func BatchMembers(requestBody []byte) (members []json.RawMessage, ok bool) {
+	return batchMembers(requestBody)
 }
 
 // requestID is a batch member's id, and whether it has one: a null member has none.

@@ -1,0 +1,62 @@
+package specvalidate
+
+import (
+	"net/url"
+	"regexp"
+	"strings"
+)
+
+// A row's or shape's source (PRD §4.4; MAG-5848): the node software's official definition, on the
+// router's allowlist of node-software and protocol-spec origins, pinned to a tag or commit; never one
+// vendor's codes, wording or fields (rulebook R-0.2). The router checks what it can without a network:
+// the origin and the pin. lava-specs CI fetches the source at that commit and asks for the evidence.
+
+// SourceOrigins are the repositories a source may cite: each node software's own and each protocol's
+// specification. Seeded with the origins the Step 1 rows cite (lava-specs ad845f2, MAG-5607); MAG-4898
+// adds each node software it researches, in the router, so a release carries the list it validates.
+var SourceOrigins = []string{
+	"github.com/XRPLF/rippled",
+	"github.com/anza-xyz/agave",
+	"github.com/bitcoin/bitcoin",
+	"github.com/cometbft/cometbft",
+	"github.com/cosmos/cosmos-sdk",
+	"github.com/near/nearcore",
+	"github.com/starkware-libs/starknet-specs",
+}
+
+var (
+	// commitRef is a commit: 7 to 40 hexadecimal digits.
+	commitRef = regexp.MustCompile(`^[0-9a-f]{7,40}$`)
+	// versionRef is a release tag: a version number, with whatever the project puts around it
+	// ("v28.1", "3.4.1", "v0.50.10", "agave-v2.1.0"). A branch (main, master, develop) has none.
+	versionRef = regexp.MustCompile(`\d+\.\d+`)
+	// sourceRefKinds are the GitHub path kinds that name a ref: a file, a folder or a raw file at it.
+	sourceRefKinds = map[string]bool{"blob": true, "tree": true, "raw": true}
+)
+
+// sourceProblem is why source is not a pinned definition on the allowlist, "" when it is.
+func sourceProblem(source string) string {
+	parsed, err := url.Parse(source)
+	if err != nil || parsed.Scheme != "https" || parsed.Host == "" {
+		return "a source is an https URL of the node software's definition"
+	}
+	segments := strings.Split(strings.Trim(parsed.Path, "/"), "/")
+	if len(segments) < 2 {
+		return "a source names the repository it cites"
+	}
+	origin := strings.ToLower(parsed.Host + "/" + segments[0] + "/" + segments[1])
+	allowed := false
+	for _, candidate := range SourceOrigins {
+		allowed = allowed || strings.ToLower(candidate) == origin
+	}
+	if !allowed {
+		return origin + " is not on the router's allowlist of node-software and protocol-spec origins (specvalidate.SourceOrigins)"
+	}
+	if len(segments) < 4 || !sourceRefKinds[segments[2]] {
+		return "a source cites a file or folder at a tag or commit (" + origin + "/blob/<tag>/…)"
+	}
+	if ref := segments[3]; !commitRef.MatchString(ref) && !versionRef.MatchString(ref) {
+		return ref + " is not a tag or commit: a source is pinned, never a branch"
+	}
+	return ""
+}

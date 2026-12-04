@@ -77,14 +77,14 @@ func TestGetValidConsumerSessionsWithProviderFromBackupProviderList_MultipleWant
 	csm := setupStatefulCSM(t, nil, []string{"backup-1", "backup-2", "backup-3"})
 	ignored := &ignoredProviders{providers: make(map[string]struct{}), currentEpoch: firstEpochHeight}
 
-	result, err := csm.getValidConsumerSessionsWithProviderFromBackupProviderList(context.Background(), 2, ignored, cuForFirstRequest, servicedBlockNumber, "", nil, 0, NewUsedProviders(nil))
+	result, err := csm.getValidConsumerSessionsWithProviderFromBackupProviderList(context.Background(), 2, ignored, cuForFirstRequest, servicedBlockNumber, "", nil, nil, 0, NewUsedProviders(nil))
 	require.NoError(t, err)
 	require.Len(t, result, 2, "wantedCount 2 with 3 available backups returns exactly 2")
 
 	// A third call with the same ignoredProviders (each selected address is added to it) can only
 	// find the one remaining backup — proving the first call actually marked both as tried, not
 	// just the one a single-result call would have.
-	remaining, err := csm.getValidConsumerSessionsWithProviderFromBackupProviderList(context.Background(), 2, ignored, cuForFirstRequest, servicedBlockNumber, "", nil, 0, NewUsedProviders(nil))
+	remaining, err := csm.getValidConsumerSessionsWithProviderFromBackupProviderList(context.Background(), 2, ignored, cuForFirstRequest, servicedBlockNumber, "", nil, nil, 0, NewUsedProviders(nil))
 	require.NoError(t, err)
 	require.Len(t, remaining, 1, "only the one backup neither prior call consumed is left")
 }

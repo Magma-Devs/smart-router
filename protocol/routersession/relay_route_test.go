@@ -193,30 +193,33 @@ func TestRelayRoute_StickySessionOnAProviderWhoseUrlsForTheMethodAreOutMoves(t *
 	require.Equal(t, "second", pin.Provider, "the session is pinned to the provider that served it")
 }
 
-// A sticky session on a provider with no url for the method in its configuration moves, as one on a
-// provider without the request's add-on does (787-2). The provider was still a valid address, so the
-// pin was kept and every request of that method on the session failed.
-func TestRelayRoute_StickySessionOnAProviderWithNoUrlForTheMethodMoves(t *testing.T) {
+// A sticky session on a provider with no url for the method in its configuration keeps its pin, and
+// the request is served by a provider that can take it (MAG-5857). The session's node never answers
+// that method, so the request cannot be its node's; moving the session instead would send its next
+// request for a method its node does serve to a node that does not hold its state. A strict
+// router-select-provider pin on that provider is refused as unavailable.
+func TestRelayRoute_StickySessionOnAProviderWithNoUrlForTheMethodKeepsItsPin(t *testing.T) {
 	catchAllOnly := urlPickProvider("catchall", methodsEndpoint(t, "http://127.0.0.1:1", ""))
 	callOnly := urlPickProvider("callonly", methodsEndpoint(t, "http://127.0.0.1:2", "", "eth_call"))
 	csm := lcCSM(t, []*ConsumerSessionsWithProvider{catchAllOnly, callOnly}, nil)
 	csm.stickySessions.Set("session", &StickySession{Provider: "callonly", Epoch: csm.atomicReadCurrentEpoch()})
 
-	sessions, err := relayRouteGet(t, csm, "eth_getBalance", "session")
+	for range 3 {
+		sessions, err := relayRouteGet(t, csm, "eth_getBalance", "session")
+		require.NoError(t, err)
+		require.Equal(t, "catchall", relayRouteProvider(t, sessions), "the method goes to a provider that can take it")
+		pin, ok := csm.stickySessions.Get("session")
+		require.True(t, ok)
+		require.Equal(t, "callonly", pin.Provider, "the session keeps its provider")
+	}
+	sessions, err := relayRouteGet(t, csm, "eth_call", "session")
 	require.NoError(t, err)
-	require.Equal(t, "catchall", relayRouteProvider(t, sessions))
-	pin, ok := csm.stickySessions.Get("session")
-	require.True(t, ok)
-	require.Equal(t, "catchall", pin.Provider)
-
-	sessions, err = relayRouteGet(t, csm, "eth_call", "eth-call-session")
-	require.NoError(t, err, "the eth_call url still takes its method")
-	require.Contains(t, []string{"catchall", "callonly"}, relayRouteProvider(t, sessions))
+	require.Equal(t, "callonly", relayRouteProvider(t, sessions), "a method the session's provider serves still goes to it")
 
 	root := ""
 	_, err = csm.GetSessions(context.Background(), 1, 10, NewUsedProviders(nil), spectypes.LATEST_BLOCK, "", nil, common.NO_STATE, 0, "", "callonly",
 		GetSessionsOptions{InternalPath: &root, Method: "eth_getBalance"})
-	require.ErrorIs(t, err, SelectedProviderUnavailableError, "a router-select-provider pin on it is refused as unavailable")
+	require.ErrorIs(t, err, SelectedProviderUnavailableError, "a strict router-select-provider pin on it is refused as unavailable")
 }
 
 // The rate-limit hold-off reads the urls that can take the method (MAG-4732): a held eth_call url

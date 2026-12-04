@@ -1,4 +1,4 @@
-# Per-chain error classification in lava-specs (MAG-4910, revision 14)
+# Per-chain error classification in lava-specs (MAG-4910, revision 15)
 
 Implementation spec. Approval, by Nimrod or Tom: the **contract**, which freezes `schema_version` 1
 so MAG-4898 can start on it: the `errors` section, rows, shapes, classes and reasons, write verdicts
@@ -665,10 +665,13 @@ chain on its bundled spec. Error policies are the bundled ones in every case (§
   one atomic choice per chain before serving. A chain whose policy fails, or that serves an
   interface its bundled spec doesn't declare, gets the router's own rules there (§3.2 steps 1, 3,
   4.1, 4.3, 5 and 6), logged as reduced coverage; its dependants with it, unrelated chains
-  untouched. A chain with no rows, its own or inherited, is not reduced coverage: it runs on the
-  router's own rules with no gauge and no alert (CANTO in Step 1, and every chain outside the six
-  families). lava-specs CI runs the same validation on every spec PR, and router CI runs it over
-  lava-specs main (§6), so this is a guard, not a path.
+  untouched. A chain with no section, its own or in a spec it imports, is not reduced coverage: it
+  runs on the router's own rules with no gauge and no alert. A chain that opts out of its parents'
+  rows (`"inherit": false`, CANTO in Step 1) is still their dependant: it keeps their shapes and
+  `plain_text` (§2.1), so a parent whose section fails takes it down with the rest, as
+  `dependency_invalid`, with the gauge and the alert (Avi, 3 Dec 2026). While its parents pass, it
+  reads 0 like any healthy chain. lava-specs CI runs the same validation on every spec PR, and
+  router CI runs it over lava-specs main (§6), so this is a guard, not a path.
   The §5.2 signatures and the XRPL reader are router code and apply in every state, whole-source
   failure included; a write copy left without its chain's rows is judged by the day-one rules
   (§5.2), the safe direction.
@@ -1007,8 +1010,9 @@ there lands; until then they assert main's order with spec rows in place of the 
 - Every fallback case asserts the gauges (1 for the affected chain/interface/reason, 0 elsewhere,
   0 after reload with a valid policy, read from the collector). Healthy states set none: a bundled
   boot with no `--use-static-spec`, and a chain whose policy is empty on purpose (`"inherit": false`
-  and no rows) show both fallback gauges at 0 and fire no alert, while a rejected bundled policy (a
-  test build injects it) fires `sr-spec-policy-fallback` and a failed external source fires
+  and no rows) while its parents pass show both fallback gauges at 0 and fire no alert, while a
+  rejected bundled policy (a test build injects it) fires `sr-spec-policy-fallback` for its chain
+  and every dependant, an opted-out one included (§5.6), and a failed external source fires
   `sr-spec-source-fallback`.
 - `write_rows` acts only at `all`, only for the chain that declares it (a child doesn't inherit it),
   and `smartrouter_spec_write_rows` reads 1 for that chain and interface and 0 elsewhere; before
@@ -1154,4 +1158,7 @@ inside a 5xx, #723). The record (§3.1) takes whatever those tasks land. Revisio
 Nimrod's review of revision 9 (PR #661, 18 Nov): contract-first approval, bundled policies only,
 the loaded-commit log and gauge, and Step 0's order. Revision 14 records the 1 Dec interim (Avi
 and Nimrod): until MAG-2673 lands, the image build pulls lava-specs main, in place of a
-`specs/SPEC_COMMIT` committed in the router repo (§5.4, §5.6, §6, §7).
+`specs/SPEC_COMMIT` committed in the router repo (§5.4, §5.6, §6, §7). Revision 15 records Avi's
+3 Dec ruling on the question Anna raised reviewing #862: a chain with `"inherit": false` still
+takes its parents' shapes and `plain_text`, so a parent whose section fails takes it down like any
+dependant, with the gauge and the alert (§5.6, §8.3).

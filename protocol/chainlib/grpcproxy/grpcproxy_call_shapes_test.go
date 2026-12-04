@@ -18,7 +18,7 @@ import (
 // countingEcho is unaryEcho that counts the calls relayed.
 func countingEcho(t *testing.T, relayed *atomic.Int32) ProxyCallBack {
 	echo := unaryEcho(t)
-	return func(ctx context.Context, method string, reqBody []byte) ([]byte, metadata.MD, error) {
+	return func(ctx context.Context, method string, reqBody []byte) ([]byte, metadata.MD, metadata.MD, error) {
 		relayed.Add(1)
 		return echo(ctx, method, reqBody)
 	}
@@ -88,9 +88,9 @@ func TestGRPCProxy_SecondRequestMessageIsRefused(t *testing.T) {
 // request: the caller gets its id, as on every other refusal.
 func TestGRPCProxy_SecondRequestMessageRefusalCarriesTheReplyMetadata(t *testing.T) {
 	echo := unaryEcho(t)
-	relay := func(ctx context.Context, method string, reqBody []byte) ([]byte, metadata.MD, error) {
-		resp, _, err := echo(ctx, method, reqBody)
-		return resp, metadata.Pairs(common.GUID_HEADER_NAME, "7"), err
+	relay := func(ctx context.Context, method string, reqBody []byte) ([]byte, metadata.MD, metadata.MD, error) {
+		resp, _, _, err := echo(ctx, method, reqBody)
+		return resp, metadata.Pairs(common.GUID_HEADER_NAME, "7"), nil, err
 	}
 	_, httpServer, err := NewGRPCProxyWithReflection(relay, "", testCmdFlags(), nil, nil, nil)
 	require.NoError(t, err)

@@ -13,6 +13,9 @@ on:
         description: "Force-regenerate the CHANGELOG.md section for this version, replacing any existing one. Use when a tag was deleted and recreated from scratch so the stale section must be rebuilt from the new commit range."
         type: boolean
         default: false
+      lava_specs_ref:
+        description: "The lava-specs branch, tag or full 40-character commit the image bundles (default main). A rebuild of a release passes the commit its release notes name."
+        default: main
 
 permissions:
   contents: read
@@ -39,6 +42,9 @@ jobs:
       # Without this scope, the API silently returns empty results
       # and only the subject-extracted PR refs appear in the changelog.
       pull-requests: read
+      # `actions: read` lets the lava-specs step read this run's creation
+      # time, so every attempt of the run bundles the same lava-specs commit.
+      actions: read
 
     env:
       # The pushed tag (e.g. v1.0.0) for tag-push triggers, or the
@@ -91,13 +97,13 @@ jobs:
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Install cosign
-        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       # syft generates the per-binary SBOMs declared in `sboms:` in
       # .goreleaser.yaml. goreleaser shells out to the `syft` binary on
       # PATH, so it must be installed before the release step.
       - name: Install syft
-        uses: anchore/sbom-action/download-syft@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
 
       - name: Log into GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -214,6 +220,36 @@ jobs:
           # the tag, not at main+1.
           git checkout "${tag_commit}"
 
+      # The lava-specs commit the image bundles (MAG-5601): main, or the ref
+      # the dispatch names, resolved to one commit here so both platforms'
+      # images carry the same specs. The ref resolves as it stood when this
+      # run was created, so re-running a failed attempt bundles the commit
+      # the first attempt did, whatever lava-specs merged since. The script
+      # loads the staged specs as the router does and fails on a file the
+      # router could not load. Staged at lava-specs/ for dockers_v2's
+      # extra_files; gitignored, so goreleaser's clean-tree check still
+      # passes. Runs after the checkout back to the tag, which would reset an
+      # earlier stage, and names the pair in the release notes, with the full
+      # commit a rebuild passes as lava_specs_ref.
+      #
+      # A tag cut before the bundled specs has no fetch script, and its image
+      # bundles nothing: the step skips, and GoReleaser runs as it did then.
+      - name: Fetch the lava-specs commit the image bundles
+        id: lava_specs
+        env:
+          LAVA_SPECS_REF: ${{ inputs.lava_specs_ref || 'main' }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ ! -f scripts/fetch-lava-specs.sh ]; then
+            echo "::notice::${RELEASE_VERSION} predates the bundled lava-specs (MAG-5601): its image bundles none"
+            exit 0
+          fi
+          # created_at is the run's, the same on every attempt of it.
+          LAVA_SPECS_BEFORE="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" --jq .created_at)"
+          export LAVA_SPECS_BEFORE
+          commit="$(scripts/fetch-lava-specs.sh "$LAVA_SPECS_REF" lava-specs)"
+          printf '\n**Bundled lava-specs:** [Magma-Devs/lava-specs@%s](https://github.com/Magma-Devs/lava-specs/commit/%s)\n' "$commit" "$commit" >> .release-notes/body.md
+
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
@@ -235,6 +271,7 @@ jobs:
           args: release --clean --timeout 90m --release-notes .release-notes/body.md
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LAVA_SPECS_COMMIT: ${{ steps.lava_specs.outputs.commit }}
 
       # Guard the SBOM integrity chain. GoReleaser 2.x folds sbom artifacts
       # into sha256sum.txt automatically, and cosign signs that file — so an

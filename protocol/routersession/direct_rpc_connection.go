@@ -60,9 +60,13 @@ type DirectRPCResponse struct {
 
 	// Metadata contains response headers/metadata from the underlying protocol.
 	// For HTTP: response headers (Content-Type, X-Request-Id, etc.)
-	// For gRPC: response metadata (trailers and headers)
+	// For gRPC: the reply's header metadata
 	// For WebSocket: typically empty (metadata is per-message)
 	Metadata map[string][]string
+
+	// Trailers is a gRPC reply's trailer metadata, kept apart from Metadata so a node's trailer
+	// reaches the client as a trailer (MAG-5129). Empty on every other protocol.
+	Trailers map[string][]string
 
 	// StatusCode contains the HTTP status code (for HTTP/REST) or gRPC status code.
 	// For successful gRPC calls, this will be 200 (OK equivalent).
@@ -514,6 +518,13 @@ type GRPCDirectRPCConnection struct {
 	newConnector grpcConnectorFactory
 }
 
+// SetChainDescriptors lets this connection use the method definitions the other providers of its
+// chain gave when its own node gives none, and with share adds its node's to them (MAG-5134). Only
+// an admitted url's connection shares (GRPCDescriptorResolver.SetChainDescriptors).
+func (g *GRPCDirectRPCConnection) SetChainDescriptors(chain *ChainDescriptors, share bool) {
+	g.resolver.SetChainDescriptors(chain, share)
+}
+
 // newGRPCDirectRPCConnection builds a gRPC connection with its descriptor cache in
 // place. The cache is a pointer with no lazy initialization, so every construction
 // site has to set it or the first descriptor lookup dereferences nil.
@@ -588,11 +599,13 @@ func newGRPCConnector(lifetimeCtx, dialCtx context.Context, nConns uint, nodeUrl
 // relay failure and fail over, not as a fatal condition.
 var ErrGRPCConnectionClosed = errors.New("gRPC connection is closed")
 
-// ErrNoMethodDescriptor is a JSON gRPC request the router could not convert to the method's
-// message, because this node's lookup (server reflection) gave no definition of the method: it
-// failed, or it did not describe the method. Nothing was sent to the node, so the relay says nothing
-// about it (MAG-5675).
-var ErrNoMethodDescriptor = errors.New("no definition of the gRPC method from this node")
+// ErrNoMethodDescriptor is the router holding no definition of a gRPC method: this node's lookup
+// (server reflection) failed, is waiting out an earlier failure, or did not describe the method, and
+// no other provider of the chain has given one either (ChainDescriptors, MAG-5134). It is not the
+// provider's failure. A JSON request that needed the definition was never sent, so the relay says
+// nothing about the node (MAG-5675); verification cannot run a check that needs it, and the tracker
+// reports the provider's height unknown, not the provider down.
+var ErrNoMethodDescriptor = errors.New("no definition of the gRPC method from any provider of the chain")
 
 // ErrTypeLookupFailed is a JSON gRPC request the router could not convert to the method's message
 // because this node failed the lookup of a type the request names, such as a google.protobuf.Any's:
@@ -607,6 +620,15 @@ var ErrTypeLookupFailed = errors.New("this node's lookup of a type the request n
 // sentence. The chain parser refuses the first kinds before a provider is picked; the conversion at
 // send time finds the rest, and then nothing was sent to the node (MAG-5676).
 var ErrGRPCRequestNotValidJSON = errors.New("the request message is not valid JSON for the method")
+
+// RequestNeverSent reports whether err is an attempt the router gave up on before the request reached
+// the node: a JSON gRPC request this node gave no method definition for (ErrNoMethodDescriptor), one
+// whose type lookup this node failed (ErrTypeLookupFailed), or one that is not JSON the method's
+// message reads (ErrGRPCRequestNotValidJSON). Such an attempt tested nothing about the endpoint and
+// cannot have delivered a write (MAG-5134, MAG-5676).
+func RequestNeverSent(err error) bool {
+	return errors.Is(err, ErrNoMethodDescriptor) || errors.Is(err, ErrTypeLookupFailed) || errors.Is(err, ErrGRPCRequestNotValidJSON)
+}
 
 // DirectRPCPrewarmBudget bounds the readiness step that endpoint setup runs
 // before publishing connections.
@@ -706,6 +728,11 @@ const GRPCContentTypeHeader = "x-grpc-content-type"
 type GRPCNodeErrorResponse struct {
 	ErrorMessage string `json:"error_message"`
 	ErrorCode    uint32 `json:"error_code"`
+	// ErrorDetails is the node's status details, a google.rpc.Status holding only its details,
+	// serialized: the listener puts them back on the status it answers the client with, so the
+	// client gets the details the node sent (MAG-5129). Withheld secrets are already masked
+	// (redactStatusDetails); empty when the node sent none.
+	ErrorDetails []byte `json:"error_details,omitempty"`
 }
 
 // NewDirectRPCConnection creates a new direct RPC connection based on URL protocol.
@@ -1292,12 +1319,25 @@ func (g *GRPCDirectRPCConnection) SendRequest(
 	methodDescriptor, err := g.resolver.MethodDescriptor(ctx, svc, methodName)
 	if err != nil {
 		// A lookup the relay's own context ended is left as the cancellation the resolver reports.
-		if ctx.Err() == nil {
+		// The resolver names a missing definition itself; any other failure of a live lookup is one.
+		if ctx.Err() == nil && !errors.Is(err, ErrNoMethodDescriptor) {
 			err = fmt.Errorf("%w: %w", ErrNoMethodDescriptor, err)
 		}
 		// The lookup asks the node, so its failure can name the node: a dial that was refused, or
 		// the url of a client it could not borrow. The line logged here names it; the error, which
 		// relay_end records, does not.
+		//
+		// A missing definition is logged at debug, not error: it is the router's gap, not the node's
+		// failure, and it repeats on every request for the method and on every tracker poll of a url
+		// held for it (MAG-5134), which the hold itself logs once.
+		if errors.Is(err, ErrNoMethodDescriptor) {
+			utils.FormatDebug("no definition of the gRPC method, request not sent",
+				utils.LogAttr("method", methodPath),
+				utils.LogAttr("error", err.Error()),
+				utils.LogAttr("url", g.nodeUrl.Url))
+			return nil, common.WithoutNodeAddress(utils.FormatErrorSilent("failed to get method descriptor", err,
+				utils.LogAttr("method", methodPath)), g.nodeUrl.Url)
+		}
 		return nil, common.WithoutNodeAddress(utils.FormatError("failed to get method descriptor", err,
 			utils.LogAttr("method", methodPath)), g.nodeUrl.Url)
 	}
@@ -1331,9 +1371,10 @@ func (g *GRPCDirectRPCConnection) SendRequest(
 	msgFactory := dynamic.NewMessageFactoryWithDefaults()
 	outputMsg := msgFactory.NewMessage(methodDescriptor.GetOutputType())
 
-	// Invoke gRPC method - capture response headers/metadata, and the trailer a failed call's
-	// rate-limit wait may ride in (handleGRPCError). The peer and the status frame say how far
-	// a failed call got (grpcCallReachOf).
+	// Invoke gRPC method - capture the response headers and trailers, both returned to the
+	// client (the trailer is also where a failed call's rate-limit wait may ride, see
+	// handleGRPCError). The peer and the status frame say how far a failed call got
+	// (grpcCallReachOf).
 	var respHeaders, respTrailers metadata.MD
 	var nodePeer peer.Peer
 	callCtx, statusFrame := common.WithGRPCStatusFrame(ctx)
@@ -1354,6 +1395,7 @@ func (g *GRPCDirectRPCConnection) SendRequest(
 	return &DirectRPCResponse{
 		Data:       respBytes,
 		Metadata:   respHeaders, // gRPC metadata.MD is map[string][]string
+		Trailers:   withoutStatusDetails(respTrailers),
 		StatusCode: http.StatusOK,
 	}, nil
 }
@@ -1429,14 +1471,13 @@ func (g *GRPCDirectRPCConnection) initialize(ctx context.Context) error {
 	// Bound reflection-timeout before anything derives a context from it. It budgets
 	// every descriptor lookup (lookupService) and, multiplied, the warm-up sweep, so
 	// an out-of-bounds value is not cosmetic: a nanosecond fails every lookup on the
-	// endpoint for as long as it is configured, and there is no later check to catch
-	// it — common.GrpcConfig.Validate defines these bounds but has no caller on any
-	// path that reaches here, and the static-provider validation only checks the URL.
+	// endpoint for as long as it is configured.
 	//
-	// Only the timeout half of Validate is applied. The rest of it requires a
-	// descriptor-set path for "hybrid", which DescriptorSourceForNode deliberately
-	// tolerates by degrading to reflection, so running all of Validate here would
-	// reject configurations that work today.
+	// Boot checks the whole grpc-config (common.GrpcConfig.Validate, through
+	// GRPCConfigRefusals) and keeps an invalid url only where its chain has no valid
+	// static url. This is what fails such a url, and any connection a test or a tool
+	// builds, before it dials. The rest of Validate is the descriptor source's own
+	// load below.
 	if err := g.nodeUrl.GrpcConfig.ValidateReflectionTimeout(); err != nil {
 		return err
 	}
@@ -1668,6 +1709,11 @@ func (g *GRPCDirectRPCConnection) warmDescriptorCache() {
 		}
 
 		serviceDescriptor, err := resolveServiceFrom(descriptorSource, service)
+		// A failure the sweep's own budget caused is not the node's, and is not held
+		// against the service (noteLookupOutcome).
+		if !warmBudgetSpent(ctx) {
+			g.resolver.noteLookupOutcome(service, err)
+		}
 		if err == nil {
 			g.resolver.cacheServiceMethods(serviceDescriptor)
 			warmed++
@@ -1695,6 +1741,18 @@ func (g *GRPCDirectRPCConnection) warmDescriptorCache() {
 	if ctx.Err() == nil {
 		g.keepWarmSnapshot(descriptorSource)
 	}
+}
+
+// warmBudgetSpent reports whether the warm-up's budget has run out: ctx is done, or its
+// deadline has passed though ctx has yet to say so. The deadline travels with each lookup
+// (grpc-timeout), and the node's copy of it can end the lookup a moment before ctx is
+// done; that lookup was cut off by the budget too.
+func warmBudgetSpent(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return true
+	}
+	deadline, ok := ctx.Deadline()
+	return ok && !time.Now().Before(deadline)
 }
 
 // keepWarmSnapshot builds the reflection snapshot from the warm-up's own session
@@ -1811,13 +1869,17 @@ func (g *GRPCDirectRPCConnection) initializeDescriptorSource() error {
 // The methodPath should be in format "service/method" (e.g., "cosmos.bank.v1beta1.Query/TotalSupply")
 // Returns nil if no descriptor is cached. The warm-up sweep, a JSON request and
 // ResolveMethodDescriptor fill the cache; a binary request does not, because it goes to
-// the node without a descriptor (see invokeRaw).
+// the node without a descriptor (see invokeRaw). With none cached from this node, the
+// definition another provider of the chain gave is returned (MAG-5134).
 func (g *GRPCDirectRPCConnection) GetCachedMethodDescriptor(methodPath string) *desc.MethodDescriptor {
 	// Parse the method path to get the full name used in cache
 	svc, methodName := rpcInterfaceMessages.ParseSymbol(methodPath)
 	fullMethodName := svc + "." + methodName
 
 	if methodDesc, found, _ := g.descriptorsCache.Load(fullMethodName); found {
+		return methodDesc
+	}
+	if methodDesc, ok := g.resolver.ChainMethod(svc, methodName); ok {
 		return methodDesc
 	}
 	return nil
@@ -2307,8 +2369,8 @@ func GRPCRequestNeedsDescriptor(data []byte) bool {
 }
 
 // invokeRaw sends a binary request to the node unchanged and returns the node's
-// reply unchanged, with the response headers. It needs no descriptor, so it works
-// whether or not the node serves reflection.
+// reply unchanged, with the response headers and trailers. It needs no descriptor, so it
+// works whether or not the node serves reflection.
 func (g *GRPCDirectRPCConnection) invokeRaw(ctx context.Context, conn *grpc.ClientConn, methodPath string, data []byte) (*DirectRPCResponse, error) {
 	if grpcTransactionMethod(methodPath) {
 		return g.invokeTransaction(ctx, methodPath, data)
@@ -2324,6 +2386,7 @@ func (g *GRPCDirectRPCConnection) invokeRaw(ctx context.Context, conn *grpc.Clie
 	return &DirectRPCResponse{
 		Data:       reply,
 		Metadata:   respHeaders,
+		Trailers:   withoutStatusDetails(respTrailers),
 		StatusCode: http.StatusOK,
 	}, nil
 }
@@ -2427,7 +2490,7 @@ func grpcLibraryEndedTheCall(err error) bool {
 // node's status frame arrived, or when the status is not one grpc-go writes for a broken call.
 //
 // respHeaders and respTrailers are the reply's header and trailer metadata. Both are read to
-// recognise a rate limit; only the header block goes back in the response.
+// recognise a rate limit, and both go back in the response, as the node sent them.
 func (g *GRPCDirectRPCConnection) handleGRPCError(ctx context.Context, err error, respHeaders, respTrailers metadata.MD, reach grpcCallReach) (*DirectRPCResponse, error) {
 	// A relay the router itself cancelled — a loser of a stateful fan-out race,
 	// or a client that disconnected — is not a node failure and must not be
@@ -2514,10 +2577,12 @@ func (g *GRPCDirectRPCConnection) handleGRPCError(ctx context.Context, err error
 
 	var errorCode uint32 = common.GRPCStatusCodeOnFailedMessages
 	var errorMessage string
+	var errorDetails []byte
 
 	if statusErr, ok := status.FromError(err); ok {
 		errorCode = uint32(statusErr.Code())
 		errorMessage = statusErr.Message()
+		errorDetails = marshalStatusDetails(redactStatusDetails(statusErr.Code(), statusErr.Proto().GetDetails()))
 	} else {
 		errorMessage = err.Error()
 	}
@@ -2526,6 +2591,7 @@ func (g *GRPCDirectRPCConnection) handleGRPCError(ctx context.Context, err error
 	resp := GRPCNodeErrorResponse{
 		ErrorMessage: errorMessage,
 		ErrorCode:    errorCode,
+		ErrorDetails: errorDetails,
 	}
 
 	respBytes, marshalErr := json.Marshal(resp)
@@ -2538,13 +2604,13 @@ func (g *GRPCDirectRPCConnection) handleGRPCError(ctx context.Context, err error
 	response := &DirectRPCResponse{
 		Data:       respBytes,
 		Metadata:   respHeaders, // Include any headers received before the error
+		Trailers:   withoutStatusDetails(respTrailers),
 		StatusCode: int(errorCode),
 	}
 	// A node's rate-limit wait may arrive in either block. A reply that is only a status has no
 	// header block at all, and grpc-go's own retry reads grpc-retry-pushback-ms from the trailer;
 	// read in the header alone, a wait sent there was never seen, and the refusal was scored as a
-	// node failure (MAG-4915). The trailer is read here only: the response keeps the header block,
-	// so the wait stays the router's own, as an HTTP Retry-After does.
+	// node failure (MAG-4915).
 	return response, NewGRPCStatusError(errorCode, errorMessage, err, metadata.Join(respHeaders, respTrailers))
 }
 

@@ -148,6 +148,9 @@ type RPCSmartRouterServer struct {
 	// headStall is the head-stalled step's state (MAG-3986): which urls hold head-stalled, read by
 	// onTipObservation on every tip vote, and which stuck endpoints never-empty is keeping.
 	headStall headStallState
+	// unverifiedVoters is the urls verification holds out of rotation, which do not vote on the
+	// chain tip (MAG-5134), cached per pairing generation.
+	unverifiedVoters unverifiedVoters
 	// urlOutSeen is what the probe loop's last cycle saw of the urls out of rotation (MAG-5244,
 	// url_out_of_rotation.go). Touched only by the probe loop.
 	urlOutSeen urlOutSeen
@@ -216,6 +219,9 @@ func (rpcss *RPCSmartRouterServer) ServeRPCRequests(
 		primaryCount += len(group)
 	}
 	cvResolver.SetParticipantCounts(primaryCount, primaryCount+sessionManager.BackupProviderCount())
+	// A provider whose node urls' methods lists keep a method off is left out of "primary"/"all" for
+	// that method, as the request-time guard leaves it out of the method's candidates (MAG-5857).
+	cvResolver.SetMethodGaps(sessionManager.ProvidersLackingURLForMethod)
 	// Scoped to this endpoint: a policy for another chain or interface is not this endpoint's to check or
 	// to report (MAG-3604).
 	if len(cvResolver.PolicyRefs(listenEndpoint.ChainID, listenEndpoint.ApiInterface)) > 0 {
@@ -227,6 +233,14 @@ func (rpcss *RPCSmartRouterServer) ServeRPCRequests(
 			return cvStartupErr
 		}
 		advisory.log()
+		// The advisory judges the base collection; each add-on and extension the primaries serve is a
+		// route of its own, counted by the request-time guard's rule (MAG-5857).
+		for _, shortfall := range crossValidationRouteShortfalls(cvResolver, listenEndpoint.ChainID, listenEndpoint.ApiInterface, sessionManager.ServedCollections(),
+			func(method, addon string, extensions []string) (map[string]int, int) {
+				return sessionManager.GroupCountsForRequest(addon, extensions, method, ctx), sessionManager.BackupCountForRequest(addon, extensions, method, ctx)
+			}) {
+			shortfall.log(listenEndpoint.ChainID, listenEndpoint.ApiInterface)
+		}
 		// Recorded only here, beside the SPOF warning, so the attempt-window stop (MAG-3993) is
 		// scoped to policy-driven cross-validation; see the field comment for the header-only case.
 		// The configured layout, as the SPOF warning reads it: a group is under-staffed by its
@@ -729,16 +743,17 @@ func (a *crossValidationFleetAdvisory) log() {
 	if len(a.unavailable) > 0 {
 		attrs = append(attrs, utils.LogAttr("unavailableProviders", a.unavailable))
 	}
-	// crossValidationShortfall counts every verified primary; the request-time guard counts only the
-	// candidates that serve the request's addon and extensions, so it can refuse with fewer.
-	const scope = "the count covers every verified primary; a request that needs an addon or extension draws only on the primaries serving it and can be refused with fewer"
+	// crossValidationShortfall counts every verified primary with a url for the policy's method; the
+	// request-time guard counts only the candidates that also serve the request's addon and extensions,
+	// so it can refuse with fewer.
+	const scope = "the count covers every verified primary that has a url for the policy's method (node url methods lists); a request that needs an addon or extension draws only on the primaries serving it and can be refused with fewer"
 	switch {
 	case len(a.configuredSizes) == 0:
 		utils.FormatWarning("ATTENTION: this endpoint has no configured primary, and cross-validation never draws on backup providers — the requests its cross-validation policies govern can never be met", nil,
 			append(attrs, utils.LogAttr("hint", "add primaries to the endpoint or remove its policies; requests without cross-validation are served from the backups"))...)
 	case a.configuredShort:
 		utils.FormatWarning("ATTENTION: the configured primaries cannot meet a cross-validation policy — the requests it governs are refused until the policy or the fleet changes", nil,
-			append(attrs, utils.LogAttr("hint", "a max-participants above the configured primaries is not a startup error: lower it or add primaries; "+scope))...)
+			append(attrs, utils.LogAttr("hint", "a max-participants above the configured primaries that can take the policy's method is not a startup error: lower it, add primaries, or give more primaries a node url for the method; "+scope))...)
 	default:
 		utils.FormatWarning("ATTENTION: the providers that passed startup verification cannot meet a cross-validation policy — the requests it governs are refused until the failed providers recover", nil,
 			append(attrs, utils.LogAttr("hint", "providers that failed verification are retried in the background; requests without cross-validation are served meanwhile; "+scope))...)
@@ -751,29 +766,118 @@ func (a *crossValidationFleetAdvisory) log() {
 // max-participants and the largest min-groups among the enabled policies it would refuse for that reason,
 // each 0 when none. Groups are judged by crossValidationGroupShortfall, the guards' own test.
 //
+// Each policy is judged by its own method's candidates, as the guard counts them: a provider whose node
+// urls' methods lists keep the method off is left out (SetMethodGaps, MAG-5857), so a numeric
+// max-participants or a min-groups that only the providers with a url for the method cannot meet is
+// predicted. Those providers are counted among the ones that passed verification; a configured primary
+// that failed it is counted as able to take every method until it is admitted.
+//
 // The prediction is for a request of the base collection. groupSizes counts every primary, while the guard
 // counts only the candidates that support the request's addon and extensions
 // (ProviderAndGroupCountsForRequest), a subset. A request scoped to an addon or extension can therefore be
 // refused when this predicts nothing; never the other way round.
 func crossValidationShortfall(resolver *CrossValidationPolicyResolver, chainID, apiInterface string, groupSizes map[string]int) (requiredProviders, requiredGroups int) {
-	providers := 0
-	for _, size := range groupSizes {
-		providers += size
-	}
-	for _, params := range resolver.headerlessParams(chainID, apiInterface) {
+	for _, shape := range resolver.headerlessShapes(chainID, apiInterface) {
+		params := shape.params
+		gapsByGroup, gapBackups := resolver.methodGapCounts(shape.method, "", nil)
+		methodGroups := make(map[string]int, len(groupSizes))
+		providers := 0
+		for label, size := range groupSizes {
+			if size -= gapsByGroup[label]; size > 0 {
+				methodGroups[label] = size
+				providers += size
+			}
+		}
 		candidates := providers
 		if params.IncludeBackups {
 			// max-participants: all counts the backups as well, the way the request-time guard does (MAG-2783).
-			candidates += resolver.participantBackups()
+			candidates += max(resolver.participantBackups()-gapBackups, 0)
 		}
 		if params.MaxParticipants > candidates {
 			requiredProviders = max(requiredProviders, params.MaxParticipants)
 		}
-		if _, reason := crossValidationGroupShortfall(groupSizes, &params); reason != "" {
+		if _, reason := crossValidationGroupShortfall(methodGroups, &params); reason != "" {
 			requiredGroups = max(requiredGroups, params.MinGroups)
 		}
 	}
 	return requiredProviders, requiredGroups
+}
+
+// crossValidationRouteShortfall is one enabled policy that the providers able to take its method on one
+// add-on or extension cannot meet, as the request-time guard counts them: its primaries by group, and
+// for max-participants: all its backups, serving the route with a url for the method.
+type crossValidationRouteShortfall struct {
+	method                       string
+	collection                   routersession.ServedCollection
+	requiredProviders, available int // the policy's max-participants and the candidates, when they fall short
+	requiredGroups, groups       int // the policy's min-groups and the candidate groups, when they fall short
+}
+
+// crossValidationRouteShortfalls predicts what the request-time guard (validateCrossValidationCapacity)
+// does with a request that sends no cross-validation headers, for each enabled policy's method on each
+// add-on and extension in collections: the routes crossValidationShortfall, which judges the base
+// collection, does not count. A policy's max-participants: primary or all is resolved for the route
+// (ResolveForRequest), and candidates is the guard's own count for it, so the two count the same
+// providers. A route no primary with a url for the method serves is reported too: its requests are
+// refused.
+func crossValidationRouteShortfalls(resolver *CrossValidationPolicyResolver, chainID, apiInterface string, collections []routersession.ServedCollection, candidates func(method, addon string, extensions []string) (groupCounts map[string]int, backups int)) []crossValidationRouteShortfall {
+	var shortfalls []crossValidationRouteShortfall
+	for _, shape := range resolver.headerlessShapes(chainID, apiInterface) {
+		for _, collection := range collections {
+			params, applies := resolver.ResolveForRequest(chainID, apiInterface, shape.method, collection.Addon, collection.Extensions, common.CrossValidationParams{}, false)
+			if !applies {
+				continue
+			}
+			groupCounts, backups := candidates(shape.method, collection.Addon, collection.Extensions)
+			available := 0
+			for _, n := range groupCounts {
+				available += n
+			}
+			if params.IncludeBackups {
+				available += backups
+			}
+			shortfall := crossValidationRouteShortfall{method: shape.method, collection: collection}
+			if params.MaxParticipants > available {
+				shortfall.requiredProviders, shortfall.available = params.MaxParticipants, available
+			}
+			if qualifying, reason := crossValidationGroupShortfall(groupCounts, &params); reason != "" {
+				shortfall.requiredGroups, shortfall.groups = params.MinGroups, qualifying
+			}
+			if shortfall.requiredProviders > 0 || shortfall.requiredGroups > 0 {
+				shortfalls = append(shortfalls, shortfall)
+			}
+		}
+	}
+	sort.Slice(shortfalls, func(i, j int) bool {
+		a, b := shortfalls[i], shortfalls[j]
+		if a.method != b.method {
+			return a.method < b.method
+		}
+		if a.collection.Addon != b.collection.Addon {
+			return a.collection.Addon < b.collection.Addon
+		}
+		return strings.Join(a.collection.Extensions, ",") < strings.Join(b.collection.Extensions, ",")
+	})
+	return shortfalls
+}
+
+// log writes the ATTENTION line for one route the providers serving it cannot meet.
+func (s crossValidationRouteShortfall) log(chainID, apiInterface string) {
+	attrs := []utils.Attribute{
+		utils.LogAttr("chainID", chainID),
+		utils.LogAttr("apiInterface", apiInterface),
+		utils.LogAttr("method", s.method),
+		utils.LogAttr("addon", s.collection.Addon),
+		utils.LogAttr("extensions", s.collection.Extensions),
+	}
+	if s.requiredProviders > 0 {
+		attrs = append(attrs, utils.LogAttr("requiredProviders", s.requiredProviders), utils.LogAttr("candidateEndpoints", s.available))
+	}
+	if s.requiredGroups > 0 {
+		attrs = append(attrs, utils.LogAttr("requiredGroups", s.requiredGroups), utils.LogAttr("candidateProviderGroups", s.groups))
+	}
+	utils.FormatWarning("ATTENTION: the verified primaries that can take a cross-validation policy's method on this add-on or extension cannot meet the policy — such requests are refused", nil,
+		append(attrs, utils.LogAttr("hint", "only the primaries serving the add-on or extension with a url for the method count (node url addons and methods lists): lower the policy, or give more primaries such a url"))...)
 }
 
 // staticProviderGroupAssignments maps configured providers onto their cross-validation groups (label ->
@@ -914,6 +1018,39 @@ func attemptsWithoutResult(dispatched []string, successResults, nodeErrorResults
 	return withoutResult
 }
 
+// sentNothingTo names the providers a relay dispatched attempts to without sending any: each of
+// their attempts is one the router gave up on before sending the request (requestNeverSent), which
+// relay_end reads not_sent (MAG-5134). notSent counts those attempts. Such an attempt asked no node,
+// so the reply's headers count it as no retry and name its provider neither among the attempts nor
+// among a write's participants. A provider with an attempt still out, or any other result, was sent
+// something.
+func sentNothingTo(dispatched []string, successResults, nodeErrorResults []common.RelayResult, protocolErrorResults []relaycore.RelayError) (providers map[string]struct{}, notSent int) {
+	sent := make(map[string]struct{}, len(dispatched))
+	for _, result := range successResults {
+		sent[result.ProviderInfo.ProviderAddress] = struct{}{}
+	}
+	for _, result := range nodeErrorResults {
+		sent[result.ProviderInfo.ProviderAddress] = struct{}{}
+	}
+	for _, addr := range attemptsWithoutResult(dispatched, successResults, nodeErrorResults, protocolErrorResults) {
+		sent[addr] = struct{}{}
+	}
+	providers = map[string]struct{}{}
+	for _, protocolError := range protocolErrorResults {
+		addr := protocolError.ProviderInfo.ProviderAddress
+		if !requestNeverSent(protocolError.Err) {
+			sent[addr] = struct{}{}
+			continue
+		}
+		notSent++
+		providers[addr] = struct{}{}
+	}
+	for addr := range sent {
+		delete(providers, addr)
+	}
+	return providers, notSent
+}
+
 // preferStructuralFailureReason overwrites a cross-validation FAILURE result's reason with a structural
 // request-time fail-fast reason (insufficient-capacity / insufficient-groups) when one was set. The
 // structural reason means the fleet cannot satisfy the policy at all — strictly more actionable for the
@@ -966,22 +1103,23 @@ func crossValidationFinality(requestedBlock, latestBlock, finalizationDistance i
 // The returned string is the structured cross-validation failure reason (one of the
 // CrossValidationReasonInsufficient* request-time values), so the caller can surface it to the client via
 // the failure-reason header; it is "" when there is no error.
-func (rpcss *RPCSmartRouterServer) validateCrossValidationCapacity(ctx context.Context, selection relaycore.Selection, params *common.CrossValidationParams, addon string, extensions []string) (string, error) {
+func (rpcss *RPCSmartRouterServer) validateCrossValidationCapacity(ctx context.Context, selection relaycore.Selection, params *common.CrossValidationParams, addon string, extensions []string, method string) (string, error) {
 	if selection != relaycore.CrossValidation || params == nil {
 		return "", nil
 	}
-	candidateProviders, candidateGroups := rpcss.sessionManager.ProviderAndGroupCountsForRequest(addon, extensions, ctx)
+	candidateProviders, candidateGroups := rpcss.sessionManager.ProviderAndGroupCountsForRequest(addon, extensions, method, ctx)
 	if params.IncludeBackups {
 		// max-participants: all (MAG-2783) fans out to the backup tier too, so a backup that can serve the
 		// request is a candidate as well. The group check below still counts the primaries' groups alone,
 		// as the selection does, although the quorum counts a backup's answer under its group-label.
-		candidateProviders += rpcss.sessionManager.BackupCountForRequest(addon, extensions, ctx)
+		candidateProviders += rpcss.sessionManager.BackupCountForRequest(addon, extensions, method, ctx)
 	}
 	if params.MaxParticipants > candidateProviders {
 		return common.CrossValidationReasonInsufficientCapacity, utils.FormatError("requested cross-validation maxParticipants exceeds available candidate endpoints",
 			routersession.PairingListEmptyError,
 			utils.LogAttr("maxParticipants", params.MaxParticipants),
 			utils.LogAttr("candidateEndpoints", candidateProviders),
+			utils.LogAttr("method", method),
 			utils.LogAttr("addon", addon),
 			utils.LogAttr("extensions", extensions),
 			utils.LogAttr("GUID", ctx))
@@ -991,6 +1129,7 @@ func (rpcss *RPCSmartRouterServer) validateCrossValidationCapacity(ctx context.C
 			routersession.PairingListEmptyError,
 			utils.LogAttr("minGroups", params.MinGroups),
 			utils.LogAttr("candidateProviderGroups", candidateGroups),
+			utils.LogAttr("method", method),
 			utils.LogAttr("addon", addon),
 			utils.LogAttr("extensions", extensions),
 			utils.LogAttr("GUID", ctx))
@@ -1010,9 +1149,10 @@ func (rpcss *RPCSmartRouterServer) validateCrossValidationCapacity(ctx context.C
 				utils.LogAttr("minGroups", params.MinGroups),
 				utils.LogAttr("agreementThreshold", params.AgreementThreshold),
 				utils.LogAttr("needed", needed),
+				utils.LogAttr("method", method),
 				utils.LogAttr("GUID", ctx))
 		}
-		groupCounts := rpcss.sessionManager.GroupCountsForRequest(addon, extensions, ctx)
+		groupCounts := rpcss.sessionManager.GroupCountsForRequest(addon, extensions, method, ctx)
 		adequateGroups := relaycore.QualifyingGroupCount(groupCounts, params.AgreementThreshold)
 		if adequateGroups < params.MinGroups {
 			return common.CrossValidationReasonInsufficientGroups, utils.FormatError("per-group cross-validation: too few candidate groups have enough providers to each reach the agreement threshold",
@@ -1021,6 +1161,7 @@ func (rpcss *RPCSmartRouterServer) validateCrossValidationCapacity(ctx context.C
 				utils.LogAttr("agreementThreshold", params.AgreementThreshold),
 				utils.LogAttr("groupsWithEnoughProviders", adequateGroups),
 				utils.LogAttr("candidateGroupCounts", groupCounts),
+				utils.LogAttr("method", method),
 				utils.LogAttr("addon", addon),
 				utils.LogAttr("extensions", extensions),
 				utils.LogAttr("GUID", ctx))
@@ -1173,7 +1314,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayWithRetries(ctx context.Context, ret
 	// for any other, so this cannot fail today. It stays because the alternative is a silent
 	// hole if this path ever gains a selection that does cross-validate. Readiness deliberately
 	// does not attest a policied method's quorum capacity — see internalRelayStateMachine.
-	if _, err := rpcss.validateCrossValidationCapacity(ctx, stateMachine.GetSelection(), crossValidationParams, chainlib.GetAddon(protocolMessage), common.GetExtensionNames(protocolMessage.GetExtensions())); err != nil {
+	if _, err := rpcss.validateCrossValidationCapacity(ctx, stateMachine.GetSelection(), crossValidationParams, chainlib.GetAddon(protocolMessage), common.GetExtensionNames(protocolMessage.GetExtensions()), protocolMessage.GetApi().GetName()); err != nil {
 		return metrics.ProbeUnreachable, err
 	}
 
@@ -1559,6 +1700,48 @@ func conversionRefusal(relayProcessor *relaycore.RelayProcessor) error {
 		}
 	}
 	return nil
+}
+
+// attemptsSent is how many of the attempts relayProcessor dispatched went out to a node: every one
+// but those the router gave up on before sending the request (requestNeverSent), which relay_end
+// reads not_sent (MAG-5134). An attempt still out counts as sent.
+func attemptsSent(relayProcessor *relaycore.RelayProcessor) int {
+	_, _, protocolErrors := relayProcessor.GetResultsData()
+	notSent := 0
+	for _, protocolError := range protocolErrors {
+		if requestNeverSent(protocolError.Err) {
+			notSent++
+		}
+	}
+	return max(0, relayProcessor.GetUsedProviders().SessionsDispatched()-notSent)
+}
+
+// everyAttemptNotDescribed reports whether every attempt of relayProcessor was not sent because its
+// node's descriptor source answered that it does not describe the method
+// (routersession.NodeSaysNotDescribed): an answer, so another lookup would answer the same
+// (MAG-5134). A node that serves no reflection gave no such answer: it may serve the method, and a
+// binary call to it may succeed, so its attempt is a lookup that failed without an answer.
+func everyAttemptNotDescribed(relayProcessor *relaycore.RelayProcessor) bool {
+	_, _, protocolErrors := relayProcessor.GetResultsData()
+	if len(protocolErrors) == 0 {
+		return false
+	}
+	for _, protocolError := range protocolErrors {
+		if !requestNeverSent(protocolError.Err) || !routersession.NodeSaysNotDescribed(protocolError.Err) {
+			return false
+		}
+	}
+	return true
+}
+
+// isGRPCWrite reports whether protocolMessage is a write on gRPC, sent to every provider. Of its
+// outcomes the router states one, not_sent (refusedBeforeDispatch); the others are MAG-5128's.
+func isGRPCWrite(protocolMessage chainlib.ProtocolMessage) bool {
+	if chainlib.GetStateful(protocolMessage) != common.CONSISTENCY_SELECT_ALL_PROVIDERS {
+		return false
+	}
+	collection := protocolMessage.GetApiCollection()
+	return collection != nil && collection.CollectionData.ApiInterface == spectypes.APIInterfaceGrpc
 }
 
 // unclearWriteOutcomeFor reports whether a failed request was a write whose outcome we do not know:
@@ -2191,6 +2374,18 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 		})
 	}()
 
+	// A batch that holds a write and a request that needs an add-on no write in it needs is refused
+	// before anything is sent (MAG-5953): the write's reply says it was not sent, and each request's
+	// tells the client to send the write in its own request.
+	if rpcss.refusesWriteBatchForAddOn(protocolMessage) {
+		cause = errBatchHoldsAWriteAndAnAddOnRequest
+		notSent := writeVerdict{outcome: writeOutcomeNotSent}
+		reply, txHash := rpcss.writeOutcomeReply(requestGUID(ctx), protocolMessage, nil, notSent, cause, 0)
+		rpcss.appendHeadersToRelayResult(ctx, reply, 0, noAttempt{}, protocolMessage, protocolMessage.GetApi().GetName(), analytics, false)
+		stampWriteOutcome(reply, writeOutcomeNotSent, txHash)
+		return reply, writeOutcomeReplyError(notSent, cause)
+	}
+
 	// Idle mode: this is a client relay. Stamp it, and if it ends an idle period hold it (capped)
 	// until the first endpoint poll has landed so it is routed on fresh tips. The wait counts
 	// toward the end-to-end latency below on purpose — the client experienced it. A request
@@ -2203,7 +2398,10 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 	// Memoised so the results snapshot and its two locks are taken once.
 	// nil when the write's outcome is known, otherwise the error naming why it is not. REST's and
 	// GraphQL's: a JSON-RPC or Tendermint RPC write states its verdict itself (verdictOfWrite), and a
-	// reply that verdict leaves to the node goes back as it came, never as the unclear reply.
+	// reply that verdict leaves to the node goes back as it came, never as the unclear reply. Defense
+	// in depth: no reply the verdict forwards is one unclearWriteOutcomeFor finds unclear, since a
+	// status that may have reached the node is read by its status, so the guard changes no reply
+	// today; it keeps a future rule from putting REST's reply on such a write.
 	var unknownWriteOnce sync.Once
 	var unknownWriteAnswer *unclearWriteError
 	unknownWrite := func() *unclearWriteError {
@@ -2226,6 +2424,32 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 		})
 		return writeVerdictAnswer, hasWriteVerdict
 	}
+	// A request that ended before any provider was asked: a pin on a provider the router cannot use,
+	// no provider to ask, a deadline before the first dispatch. The listener writes the router's
+	// error, and this reply carries the request's own headers on it, Router-Guid and
+	// router-user-request-type among them, as every other failed reply does (MAG-5076; Part I §1:
+	// Router-Guid on every reply). Returning nil sent the error with none. No attempt went out, so
+	// the reply names no provider and no retry. Only the attempts that went out count: one the
+	// router gave up on before sending it asked no node (requestNeverSent, MAG-5134), so a relay
+	// whose every attempt is one gets this reply too. A gRPC write's says it was not sent
+	// (Router-Write-Outcome: not_sent), as JSON-RPC's and Tendermint RPC's do (MAG-5232). A
+	// cross-validated request is left out: the header builder would count a round that never ran.
+	// ok is false for any other request.
+	refusedBeforeDispatch := func() (refused *common.RelayResult, ok bool) {
+		if relayProcessor == nil || relayProcessor.GetSelection() == relaycore.CrossValidation || attemptsSent(relayProcessor) != 0 {
+			return nil, false
+		}
+		// A write's targets are recorded when selection picks them. The consistency gate can then
+		// turn every one away, as it does a strict pin on a node too far behind the chain tip. No
+		// node received this write, so router-fast-tx-participants must name none.
+		relayProcessor.SetStatefulRelayTargets(nil)
+		refused = &common.RelayResult{}
+		rpcss.appendHeadersToRelayResult(ctx, refused, relayProcessor.ProtocolErrors(), relayProcessor, protocolMessage, protocolMessage.GetApi().GetName(), analytics, false)
+		if isGRPCWrite(protocolMessage) {
+			ensureWriteOutcomeHeader(refused, writeOutcomeNotSent)
+		}
+		return refused, true
+	}
 	if err != nil && (relayProcessor == nil || !relayProcessor.HasResults()) {
 		// we can't send anymore, and we don't have any responses
 		cause = err
@@ -2240,26 +2464,6 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 				rpcss.recordCrossValidationFailFast(ctx, relayProcessor, protocolMessage, analytics, reason, failFast)
 				return failFast, err
 			}
-		}
-
-		// A request that ended before any provider was asked: a pin on a provider the router cannot
-		// use, no provider to ask, a deadline before the first dispatch. The listener writes the
-		// router's error, and this reply carries the request's own headers on it, Router-Guid and
-		// router-user-request-type among them, as every other failed reply does (MAG-5076; Part I §1:
-		// Router-Guid on every reply). Returning nil sent the error with none. No attempt went out, so
-		// the reply names no provider and no retry. A cross-validated request is left out: the header
-		// builder would count a round that never ran. ok is false for any other request.
-		refusedBeforeDispatch := func() (refused *common.RelayResult, ok bool) {
-			if relayProcessor == nil || relayProcessor.GetSelection() == relaycore.CrossValidation || relayProcessor.GetUsedProviders().SessionsDispatched() != 0 {
-				return nil, false
-			}
-			// A write's targets are recorded when selection picks them. The consistency gate can then
-			// turn every one away, as it does a strict pin on a node too far behind the chain tip. No
-			// node received this write, so router-fast-tx-participants must name none.
-			relayProcessor.SetStatefulRelayTargets(nil)
-			refused = &common.RelayResult{}
-			rpcss.appendHeadersToRelayResult(ctx, refused, relayProcessor.ProtocolErrors(), relayProcessor, protocolMessage, protocolMessage.GetApi().GetName(), analytics, false)
-			return refused, true
 		}
 
 		// A write pinned to a router-select-provider name the router does not have is refused before
@@ -2389,6 +2593,26 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 	}
 	cause = err
 
+	// Every attempt was one the router gave up on before sending it (requestNeverSent): no node
+	// received the request (MAG-5134). The reply is the one a request that dispatched nothing gets.
+	// A request whose JSON the method's message does not read stays the caller's mistake, refused
+	// INVALID_ARGUMENT (conversionRefusal). One every provider asked answered it does not describe is
+	// GRPCMethodNotDescribedError, which the listener answers UNIMPLEMENTED, as the node answers a
+	// binary call; any other, a lookup that failed without such an answer, is GRPCRequestNotSentError,
+	// which it answers UNAVAILABLE. Either replaces the router's raw error under Unknown.
+	if err != nil {
+		if refused, ok := refusedBeforeDispatch(); ok {
+			switch {
+			case errors.Is(err, routersession.ErrGRPCRequestNotValidJSON):
+				return refused, err
+			case everyAttemptNotDescribed(relayProcessor):
+				return refused, fmt.Errorf("%w: %w", common.GRPCMethodNotDescribedError, err)
+			default:
+				return refused, fmt.Errorf("%w: %w", common.GRPCRequestNotSentError, err)
+			}
+		}
+	}
+
 	// A request-time cross-validation fail-fast (a capacity/diversity guard that aborted a LATER batch)
 	// may have set a structural reason on the shared processor even though an EARLIER batch produced a
 	// non-quorum result — so HasResults() was true and the early-return above was skipped, and the result
@@ -2415,8 +2639,9 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 	// returnedResult.Reply.Metadata, so the cached entry (a snapshot of the reply taken here, see
 	// cacheWriteReplySnapshot) does not carry per-request CV/GUID headers that would then be
 	// replayed verbatim to unrelated stateless requests on a cache hit. A winner served after
-	// the request degraded is not written either (skipCacheWriteAfterDegrade, MAG-4729).
-	if err == nil && relayProcessor.GetSelection() == relaycore.CrossValidation && returnedResult != nil && returnedResult.Reply != nil &&
+	// the request degraded is not written either (skipCacheWriteAfterDegrade, MAG-4729), nor one
+	// a url held out of rotation gave (writesCrossValidationWinner, MAG-5134).
+	if err == nil && writesCrossValidationWinner(relayProcessor.GetSelection(), returnedResult) &&
 		!skipCacheWriteAfterDegrade(ctx, relayProcessor) {
 		rpcss.tryCacheWrite(ctx, protocolMessage, returnedResult)
 	}
@@ -2659,7 +2884,7 @@ func (rpcss *RPCSmartRouterServer) ProcessRelaySend(ctx context.Context, protoco
 	// never reach the constructor. The ordering was copied from the initial/health relay path in
 	// sendRelayWithRetries (MAG-2796), where the same call now cannot fire — that path stopped being
 	// able to select CrossValidation (MAG-3746) — so this is the only place the bound is enforced.
-	if reason, err := rpcss.validateCrossValidationCapacity(ctx, stateMachine.GetSelection(), crossValidationParams, chainlib.GetAddon(protocolMessage), common.GetExtensionNames(protocolMessage.GetExtensions())); err != nil {
+	if reason, err := rpcss.validateCrossValidationCapacity(ctx, stateMachine.GetSelection(), crossValidationParams, chainlib.GetAddon(protocolMessage), common.GetExtensionNames(protocolMessage.GetExtensions()), protocolMessage.GetApi().GetName()); err != nil {
 		// Nothing will be relayed on this path, so the processor exists only to carry the structured reason
 		// back to SendParsedRelay. Build it with the single-relay defaults rather than the caller's params:
 		// a request rejected for asking too many endpoints must not size an allocation from the very value
@@ -2861,10 +3086,13 @@ func (rpcss *RPCSmartRouterServer) classifyCachedNodeError(protocolMessage chain
 	if !hasError {
 		return
 	}
-	classifyJSONRPCNodeError(result, rpcss.directRelayChainScope(), statusCode, result.Reply.Data, errorMessage)
+	classifyJSONRPCNodeErrorWithSpecRows(result, rpcss.directRelayChainScope(),
+		specRowsRequestOf(rpcss.listenEndpoint.ChainID, apiCollection.CollectionData.ApiInterface, protocolMessage), statusCode, result.Reply.Data, errorMessage)
 	// A cached node error is served without the results manager, so its record is built here, from
-	// the same bytes and status the verdict above read (PRD §3.1, MAG-5595).
-	result.ErrorRecords = chainlib.RecordsFromReply(nil, apiCollection.CollectionData.ApiInterface, protocolMessage.GetApi().GetName(), statusCode, result.Reply.Data, errorMessage)
+	// the same bytes and status the verdict above read (PRD §3.1, MAG-5595), through the chain's shapes.
+	// The side by side doesn't count it: the node's reply was counted when it was fetched.
+	result.ErrorRecords = chainlib.RecordsFromReply(common.ChainErrorPolicyOf(rpcss.listenEndpoint.ChainID).Section(), apiCollection.CollectionData.ApiInterface,
+		common.ErrorRowMethod(apiCollection.CollectionData.ApiInterface, apiCollection.CollectionData.Type, protocolMessage.GetApi().GetName()), statusCode, result.Reply.Data, errorMessage)
 }
 
 // primaryLookupVerdict classifies the primary tier's answer the way the secondary tier
@@ -3236,10 +3464,9 @@ func shouldFailSessionForResult(err error, relayResult *common.RelayResult) bool
 	// clause that 13/14/15 are "gRPC 5xx" and 8 is "gRPC 429" would re-score them ahead of the
 	// carve-outs and undo the rate-limit exemption that direct_rpc_relay.go just classified.
 	//
-	// A chain's own error claimed under a REST 5xx no status row names (IsChainClaimedServerError)
-	// is scored by its row's verdict, through the node-error carve-outs below, as the same
-	// answer inside a 2xx would be. A verdict that puts the endpoint at fault is retryable and still
-	// scored there.
+	// A JSON REST 500 whose verdict excuses the endpoint, or a chain's own error under a 5xx no
+	// status row names (IsChainClaimedServerError), is scored by its verdict, through the node-error
+	// carve-outs below, as the same answer inside a 2xx would be.
 	if (relayResult.StatusCode >= 500 && !relayResult.IsChainClaimedServerError) || relayResult.StatusCode == 429 {
 		return true
 	}
@@ -3716,6 +3943,9 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 				targetEndpoint = drsc.Endpoint
 				directConn = drsc.DirectConnection
 			}
+			// Set once, from the endpoint the attempt went to, and read by both cache writes: the one
+			// below and the cross-validation write after the quorum, away from that endpoint (MAG-5134).
+			localRelayResult.FromUnverifiedURL = unverifiedURL(targetEndpoint)
 			var harvestGen uint64
 			if targetEndpoint != nil && directConn != nil {
 				rpcss.ensureEndpointChainTracker(singleConsumerSession.Parent.PublicAddress, targetEndpoint, directConn)
@@ -3845,7 +4075,10 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 				// requests until TTL (CV requests themselves never read the cache). The consensus
 				// winner is cache-written once, post-quorum, in SendParsedRelay. Nor is a reply
 				// written once the request degraded (skipCacheWriteAfterDegrade, MAG-4729).
-				if selection != relaycore.CrossValidation && !skipCacheWriteAfterDegrade(goroutineCtx, relayProcessor) {
+				// Nor is a reply from a url held out of rotation because verification could not run a
+				// check on it (MAG-5134): nothing proves it serves the chain, so its answer is served
+				// to this caller alone (FromUnverifiedURL).
+				if selection != relaycore.CrossValidation && !skipCacheWriteAfterDegrade(goroutineCtx, relayProcessor) && !localRelayResult.FromUnverifiedURL {
 					rpcss.tryCacheWrite(goroutineCtx, protocolMessage, localRelayResult)
 				}
 			}
@@ -4437,18 +4670,63 @@ func (rpcss *RPCSmartRouterServer) recomputeChainStateConsensus() {
 	// otherwise a pod that has lost all its endpoints keeps anti-lie-guarding against a baseline
 	// no live endpoint still supports. Recompute(empty) is the explicit "no consensus" signal.
 	snap := rpcss.endpointChainTrackerManager.SnapshotObservations()
-	rpcss.chainState.Recompute(consensusObservations(snap, rpcss.headStall.isStalled))
+	rpcss.chainState.Recompute(consensusObservations(snap, rpcss.excludedFromConsensus))
+}
+
+// excludedFromConsensus reports whether url's block is left out of the consensus baseline: a url held
+// as head-stalled (MAG-3986), or one verification holds out of rotation (unverifiedVoter, MAG-5134).
+func (rpcss *RPCSmartRouterServer) excludedFromConsensus(url string) bool {
+	return rpcss.headStall.isStalled(url) || rpcss.unverifiedVoter(url)
+}
+
+// unverifiedVoters caches the urls verification holds out of rotation, by pairing generation. Read
+// under its read lock on every tip vote; written once per generation.
+type unverifiedVoters struct {
+	mu         sync.RWMutex
+	generation uint64
+	read       bool
+	urls       map[string]struct{}
+}
+
+// unverifiedVoter reports whether url is held out of rotation because verification could not run a
+// check on it (unverifiedURL, MAG-5134). Its blocks do not vote on the chain tip: nothing proves the
+// node serves this chain, and a node of another one, at a higher height, would move the tip every
+// route reads. A url with another endpoint whose checks ran is that same node, proven, and votes.
+// The set is read once per pairing generation, since only an install of rebuilt endpoints changes it
+// (routersession.ConsumerSessionManager.URLsWithStateReason).
+func (rpcss *RPCSmartRouterServer) unverifiedVoter(url string) bool {
+	if rpcss.sessionManager == nil {
+		return false
+	}
+	voters := &rpcss.unverifiedVoters
+	generation := rpcss.sessionManager.PairingGeneration()
+	voters.mu.RLock()
+	if voters.read && voters.generation == generation {
+		_, held := voters.urls[url]
+		voters.mu.RUnlock()
+		return held
+	}
+	voters.mu.RUnlock()
+	voters.mu.Lock()
+	defer voters.mu.Unlock()
+	if !voters.read || voters.generation != generation {
+		voters.urls, voters.generation = rpcss.sessionManager.URLsWithStateReason(routersession.EndpointDisableVerificationInconclusive)
+		voters.read = true
+	}
+	_, held := voters.urls[url]
+	return held
 }
 
 // consensusObservations turns the monitor's snapshot into consensus votes. A url held as
 // head-stalled does not vote (MAG-3986): its repeated block keeps its own tip fresh, so with two
 // frozen urls out of three the frozen pair would form the majority baseline and the healthy url's
 // real head would be rejected as an outlier — the tip lock the onTipObservation filter alone only
-// prevents when there is no majority.
-func consensusObservations(snap map[string]endpointstate.EndpointObservation, isStalled func(url string) bool) []chainstate.BlockObservation {
+// prevents when there is no majority. Neither does a url verification holds out of rotation
+// (excludedFromConsensus, MAG-5134).
+func consensusObservations(snap map[string]endpointstate.EndpointObservation, excluded func(url string) bool) []chainstate.BlockObservation {
 	obs := make([]chainstate.BlockObservation, 0, len(snap))
 	for url, o := range snap {
-		if o.LatestBlock <= 0 || (isStalled != nil && isStalled(url)) {
+		if o.LatestBlock <= 0 || (excluded != nil && excluded(url)) {
 			continue
 		}
 		obs = append(obs, chainstate.BlockObservation{URL: url, Block: o.LatestBlock, ObservedAt: o.ObservedAt})
@@ -4841,6 +5119,17 @@ func runProbeCycleCore(
 		// sends no sample this cycle. A fresh observation is judged as usual, held off or not; the
 		// re-enable pass above is unaffected.
 		if !verdict.Alive {
+			// Unknown is not dead either (MAG-5134). A gRPC url whose poll fails only because no
+			// provider of the chain has given the router a definition of the poll method has a
+			// height nobody can read; the url itself may be fine. It is left out of its provider's
+			// sample, as a held-off url is, rather than feeding the provider availability 0.
+			if obs.LastPollNoDefinition {
+				utils.FormatDebug("probe leaves an endpoint with no method definition out of its provider's sample",
+					utils.LogAttr("endpoint", ep.Endpoint.NetworkAddress),
+					utils.LogAttr("provider", ep.ProviderAddress),
+				)
+				continue
+			}
 			if readyAt := relayHoldoff().URLReadyAt(ep.HoldoffKey, ep.Endpoint.NetworkAddress); !readyAt.IsZero() {
 				utils.FormatDebug("probe leaves a rate-limited endpoint out of its provider's sample",
 					utils.LogAttr("endpoint", ep.Endpoint.NetworkAddress),
@@ -4898,8 +5187,9 @@ func (rpcss *RPCSmartRouterServer) onTipObservation(endpointURL string, block in
 	}
 	// A head-stalled endpoint repeating its block must not keep the tip fresh (MAG-3986): that
 	// repeat vote is what pinned the Plasma tip for 70 minutes. A HIGHER block still counts — it
-	// is real news, and the next probe cycle takes head-stalled off because of it.
-	if repeat && rpcss.headStall.isStalled(endpointURL) {
+	// is real news, and the next probe cycle takes head-stalled off because of it. A url
+	// verification holds out of rotation votes no block at all (unverifiedVoter, MAG-5134).
+	if (repeat && rpcss.headStall.isStalled(endpointURL)) || rpcss.unverifiedVoter(endpointURL) {
 		return
 	}
 	rpcss.chainState.SetLatestBlock(block)
@@ -4913,9 +5203,10 @@ func (rpcss *RPCSmartRouterServer) onTipObservation(endpointURL string, block in
 // a block storm before following a sole voter's jump. A url held as head-stalled is left out, as its
 // repeat votes are in onTipObservation: its answers at the tip are what kept a wrong tip fresh
 // (MAG-3986). A block that is news for it still reaches the tip through onTipObservation, because
-// its store takes a higher block. When the answer moves the tip up, the router-wide gauge follows.
+// its store takes a higher block. A url verification holds out of rotation is left out too
+// (unverifiedVoter, MAG-5134). When the answer moves the tip up, the router-wide gauge follows.
 func (rpcss *RPCSmartRouterServer) onEndpointAnswer(endpointURL string, block int64) {
-	if rpcss.chainState == nil || rpcss.headStall.isStalled(endpointURL) {
+	if rpcss.chainState == nil || rpcss.headStall.isStalled(endpointURL) || rpcss.unverifiedVoter(endpointURL) {
 		return
 	}
 	if rpcss.chainState.NoteAnswer(endpointURL, block) {
@@ -5653,12 +5944,33 @@ func skipCacheWriteAfterDegrade(ctx context.Context, relayProcessor *relaycore.R
 	return true
 }
 
+// writesCrossValidationWinner reports whether returned, a cross-validated request's winner, is
+// written to the cache after the quorum. A winner a url held out of rotation gave is not
+// (FromUnverifiedURL, MAG-5134), as no reply of such a url is. A cross-validated request never takes
+// the last chance, so selection lends it no held url today; the rule holds should that change.
+func writesCrossValidationWinner(selection relaycore.Selection, returned *common.RelayResult) bool {
+	return selection == relaycore.CrossValidation && returned != nil && returned.Reply != nil && !returned.FromUnverifiedURL
+}
+
+// unverifiedURL reports whether endpoint is held out of rotation because verification could not run
+// a check on its url, for want of a method definition no provider of the chain has given (MAG-5134).
+// It serves only as a route's last url, and its replies are never cached: nothing proves it serves
+// the chain, and a cached reply would answer other callers.
+func unverifiedURL(endpoint *routersession.Endpoint) bool {
+	if endpoint == nil {
+		return false
+	}
+	_, held := endpoint.StateReason(routersession.EndpointDisableVerificationInconclusive)
+	return held
+}
+
 // tryCacheWrite attempts to write a successful relay response to the cache.
 // It runs in a separate goroutine to avoid blocking the relay response.
 // Cache writes are skipped when:
 // - Cache is not active
 // - Quorum is enabled (quorum requires fresh endpoint validation)
 // - Request is stateful, node-bound or selects a GraphQL never-cache field (cacheExclusionReason)
+// - Request carries router-force-cache-refresh, which neither reads nor writes the cache
 // - Request is pinned to a node by router-select-provider or router-stickiness (nodePinDirective)
 // - Response is a node error
 // - Response body is larger than cacheMaxEntryBytes (--cache-max-entry-bytes)
@@ -5701,6 +6013,16 @@ func (rpcss *RPCSmartRouterServer) tryCacheWriteResolved(
 		utils.FormatDebug("cache write skipped: "+reason+" request",
 			utils.LogAttr("api", protocolMessage.GetApi().Name),
 			utils.LogAttr("why", cacheExclusionWhy(protocolMessage)),
+			utils.LogAttr("GUID", ctx),
+		)
+		return
+	}
+
+	// router-force-cache-refresh keeps the request out of the cache both ways. The lookup in
+	// sendRelayToEndpoint is skipped, and the answer is not written here, so a refresh changes
+	// nothing another caller is served (MAG-1765, Omer's Path B).
+	if protocolMessage.GetForceCacheRefresh() {
+		utils.FormatDebug("cache write skipped: force-cache-refresh request",
 			utils.LogAttr("GUID", ctx),
 		)
 		return
@@ -6084,11 +6406,12 @@ func (rpcss *RPCSmartRouterServer) replyHeaderDirectives() []*spectypes.Header {
 // so nothing the router minted is in the set. The reply is the lookup's own unmarshalled
 // copy and is filtered in place.
 func (rpcss *RPCSmartRouterServer) filterCachedReplyMetadata(reply *pairingtypes.RelayReply, protocolMessage chainlib.ProtocolMessage) {
-	if reply == nil || len(reply.Metadata) == 0 {
+	if reply == nil || (len(reply.Metadata) == 0 && len(reply.Trailers) == 0) {
 		return
 	}
 	interfaceDirectives, collectionDirectives := rpcss.cachedReplyDirectives(protocolMessage)
 	reply.Metadata = common.FilterUpstreamReplyMetadata(reply.Metadata, interfaceDirectives, collectionDirectives)
+	reply.Trailers = common.FilterUpstreamReplyMetadata(reply.Trailers, interfaceDirectives, collectionDirectives)
 }
 
 // cachedReplyDirectives is the pair of directive lists a cached reply is filtered with,
@@ -6270,7 +6593,8 @@ func (rpcss *RPCSmartRouterServer) sendRelayToEndpoint(
 				utils.LogAttr("why", cacheExclusionWhy(protocolMessage)),
 			)
 		} else if protocolMessage.GetForceCacheRefresh() {
-			// User requested cache bypass via header
+			// The caller asked to bypass the cache. The answer is not written either
+			// (tryCacheWriteResolved, MAG-1765).
 			utils.FormatDebug("Cache bypassed due to force-cache-refresh header",
 				utils.LogAttr("GUID", ctx),
 				utils.LogAttr("cacheActive", true),
@@ -6529,6 +6853,9 @@ func (rpcss *RPCSmartRouterServer) sendRelayToEndpoint(
 	// Which api this is, so selection keeps it off a url restricted to other methods and sends
 	// it to the urls restricted to it (a node url's `methods` list, MAG-5667).
 	sessionOpts.Method = protocolMessage.GetApi().GetName()
+	// With router-select-provider-allow-retry the selection is a first choice: a selected provider
+	// with no url for the method is passed over for the rest of the pool (MAG-5857).
+	sessionOpts.SelectedProviderMayFailOver = selectedProvider != "" && relaycore.SelectProviderAllowsRetry(directiveHeaders)
 	if cvp := relayProcessor.GetCrossValidationParams(); cvp != nil {
 		if cvp.MinGroups > 1 {
 			sessionOpts.MinGroups = cvp.MinGroups
@@ -6841,13 +7168,23 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 		// doing parallel races, the race-loser count would otherwise swamp the
 		// real error count.
 		isClientCancel := common.IsClientCancellation(err, ctx)
-		if isClientCancel {
+		switch {
+		case isClientCancel:
 			utils.FormatDebug("direct RPC relay cancelled by client (race loser or client disconnect)",
 				utils.LogAttr("endpoint", singleConsumerSession.Parent.PublicAddress),
 				utils.LogAttr("ctx_err", ctx.Err()),
 				utils.LogAttr("GUID", ctx),
 			)
-		} else {
+		case requestNeverSent(err):
+			// The request never reached the node (a missing method definition, a failed type lookup,
+			// JSON the method's message does not read): no fault of the endpoint, and one per client
+			// request and per tracker poll of a url held for it, so debug (MAG-5134). The metric still
+			// counts it.
+			common.LogCodedNodeAnswer("direct RPC relay not sent", err, classified,
+				rpcss.listenEndpoint.ChainID, common.ErrorOriginOf(ctx, rpcss.listenEndpoint.ApiInterface), 0, err.Error(),
+				utils.LogAttr("endpoint", singleConsumerSession.Parent.PublicAddress),
+			)
+		default:
 			common.LogCodedError("direct RPC relay error", err, classified,
 				rpcss.listenEndpoint.ChainID, common.ErrorOriginOf(ctx, rpcss.listenEndpoint.ApiInterface), 0, err.Error(),
 				utils.LogAttr("endpoint", singleConsumerSession.Parent.PublicAddress),
@@ -6906,16 +7243,20 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 	// 503 {"tx_status":"TRY_AGAIN_LATER"}, the client must get that reply, not a router-made 500.
 	// Nothing else changes for it: the registry's 500/503 rows are retryable and at fault, so a
 	// read is still retried, and the endpoint is still marked unhealthy and scored, through the
-	// IsNodeAtFault arm and the availability gate. result.IsNodeError is true only for a REST
-	// reply here (the JSON-RPC sender returns every 5xx as an error before this point).
+	// IsNodeAtFault arm and the availability gate. Under a 5xx, result.IsNodeError is true here only
+	// for a REST reply, or for a client's Tendermint GET that CometBFT answered with its JSON-RPC
+	// error under a 500, which the JSON-RPC sender keeps as the node's reply
+	// (uriServerErrorIsNodeReply, MAG-5267). The JSON-RPC sender returns every other 5xx as an error
+	// before this point.
 	//
 	// A reply the sender filed by its interface's own rows (a GraphQL read, MAG-5121) is excluded
 	// too, under every 5xx: its verdict was read from the body, where the rows decide before the
 	// status, so a 502 carrying the caller's BAD_USER_INPUT is served as is and not blamed, as the
 	// same body under a 500 or a 503 already was. A fault verdict still marks the endpoint
-	// unhealthy, through the IsNodeAtFault arm below. A 429 still takes this branch. So is a REST
-	// reply under a 5xx no status row names whose body its chain's own row reads as the node's
-	// error, such as Aptos's 507 mempool_is_full (common.ChainClaimsServerErrorReply).
+	// unhealthy, through the IsNodeAtFault arm below. A 429 still takes this branch. So is a JSON
+	// REST reply under a 500 whose verdict excuses the endpoint, such as a Cosmos pruned height, or
+	// under a 5xx no status row names that its chain's own row reads, such as Aptos's 507
+	// mempool_is_full (common.ChainClaimsServerErrorReply).
 	//
 	// A write copy the chain's write rows read as run is excluded too, whatever its status (MAG-4909
 	// W1, W2): it is the write's answer, and failing it here would turn a transaction that ran into an
@@ -7734,6 +8075,9 @@ func (rpcss *RPCSmartRouterServer) appendHeadersToRelayResult(ctx context.Contex
 		// only grows, so the larger of the two is the snapshot's own count.
 		protocolErrorCount := max(protocolErrors, uint64(len(protocolErrorResults)))
 		totalAttempts := uint64(len(successResults)) + uint64(len(nodeErrorResults)) + protocolErrorCount + uint64(len(unfinished))
+		// An attempt the router never sent is not one it sent (MAG-5134).
+		notSentTo, notSent := sentNothingTo(dispatched, successResults, nodeErrorResults, protocolErrorResults)
+		totalAttempts -= min(uint64(notSent), totalAttempts)
 
 		// Stateful selection fans out to all top providers in a single batch and
 		// never retries (relaypolicy.Decide returns Stop for Stateful). Failures
@@ -7793,6 +8137,9 @@ func (rpcss *RPCSmartRouterServer) appendHeadersToRelayResult(ctx context.Contex
 			allProvidersList := make([]string, 0)
 			addEarlierAttempt := func(addr string) {
 				if addr == "" || addr == providerAddress {
+					return
+				}
+				if _, nothingSent := notSentTo[addr]; nothingSent {
 					return
 				}
 				if _, ok := seen[addr]; ok {
@@ -7863,8 +8210,9 @@ func (rpcss *RPCSmartRouterServer) appendHeadersToRelayResult(ctx context.Contex
 	// finds the ones no node declares; the degrade path records the ones a node declares but none
 	// could take this request (MAG-4729). The two never share a name: parsing never applies the
 	// first, so no attempt can have dropped them.
-	// A write served without the extensions it named, which it does not take, says so the same way
-	// (extensionsNotTaken); the operator's WARN and counter are only for an extension no node offers.
+	// A request that holds a write, served without every extension it would have taken, named by the
+	// caller or added by the router, says so the same way (extensionsNotTaken); the operator's WARN
+	// and counter are only for an extension no node offers.
 	offeredByNone := slices.Concat(protocolMessage.GetUnavailableExtensions(), relayProcessor.GetDegradedExtensions())
 	if unavailable := slices.Concat(offeredByNone, rpcss.extensionsNotTaken(protocolMessage)); len(unavailable) > 0 {
 		metadataReply = append(metadataReply, pairingtypes.Metadata{
@@ -7916,8 +8264,18 @@ func (rpcss *RPCSmartRouterServer) appendHeadersToRelayResult(ctx context.Contex
 				Value: "true",
 			})
 
-		// add all providers that received the stateful relay
+		// add all providers that received the stateful relay: a target the router sent nothing to
+		// did not (sentNothingTo, MAG-5134). A write goes out once to each target, in one batch, so
+		// its results alone say which target got nothing.
 		statefulRelayTargets := relayProcessor.GetStatefulRelayTargets()
+		if len(statefulRelayTargets) > 0 {
+			successResults, nodeErrorResults, protocolErrorResults := relayProcessor.GetResultsData()
+			notSentTo, _ := sentNothingTo(nil, successResults, nodeErrorResults, protocolErrorResults)
+			statefulRelayTargets = slices.DeleteFunc(slices.Clone(statefulRelayTargets), func(target string) bool {
+				_, nothingSent := notSentTo[target]
+				return nothingSent
+			})
+		}
 		if len(statefulRelayTargets) > 0 {
 			allProvidersString := fmt.Sprintf("%v", statefulRelayTargets)
 			metadataReply = append(metadataReply,
