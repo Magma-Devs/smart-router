@@ -150,10 +150,11 @@ func (c *Client) sendBatchHTTP(ctx context.Context, op *requestOp, msgs []*Jsonr
 
 	// op.resp holds one answer per id the batch sent. An element under an id the batch did not
 	// send, or under one already answered, is dropped, so each id fills its slot at most once
-	// and delivery never waits on the caller (MAG-6044).
-	unanswered := make(map[string]struct{}, len(op.ids))
+	// and delivery never waits on the caller (MAG-6044). Ids match by JSON value, and a
+	// delivered answer carries the id as sent, which BatchCallContext looks it up by.
+	unanswered := make(map[string]json.RawMessage, len(op.ids))
 	for _, id := range op.ids {
-		unanswered[string(id)] = struct{}{}
+		unanswered[batchIDKey(id)] = id
 	}
 	dropped := 0
 	var firstDropped *JsonrpcMessage
@@ -163,18 +164,21 @@ func (c *Client) sendBatchHTTP(ctx context.Context, op *requestOp, msgs []*Jsonr
 		if err := dec.Decode(&respmsg); err != nil {
 			return err
 		}
-		if _, ok := unanswered[string(respmsg.ID)]; !ok {
+		key := batchIDKey(respmsg.ID)
+		sentID, ok := unanswered[key]
+		if !ok {
 			if firstDropped == nil {
 				firstDropped = &respmsg
 			}
 			dropped++
 			continue
 		}
-		delete(unanswered, string(respmsg.ID))
+		delete(unanswered, key)
+		respmsg.ID = sentID
 		op.resp <- &respmsg
 	}
 	// A batch of one has one answer to take: when its id got none, the reply's first element
-	// under another id (a null-id error, or the id as the wire escaped it) is that answer.
+	// under another id is that answer. A node answers a request it cannot read with a null id.
 	if len(op.ids) == 1 && len(unanswered) == 1 && firstDropped != nil {
 		firstDropped.ID = op.ids[0]
 		op.resp <- firstDropped
@@ -195,6 +199,22 @@ func (c *Client) sendBatchHTTP(ctx context.Context, op *requestOp, msgs []*Jsonr
 	}
 
 	return nil
+}
+
+// batchIDKey is an id's JSON value in one encoding: "a<b" and its escaped form give one key,
+// 1 and "1" stay apart, and a number keeps its text. An id that does not parse keys as its bytes.
+func batchIDKey(id json.RawMessage) string {
+	dec := json.NewDecoder(bytes.NewReader(id))
+	dec.UseNumber()
+	var v interface{}
+	if err := dec.Decode(&v); err != nil {
+		return string(id)
+	}
+	key, err := json.Marshal(v)
+	if err != nil {
+		return string(id)
+	}
+	return string(key)
 }
 
 func (hc *httpConn) doRequest(ctx context.Context, msg interface{}, isJsonRPC bool, strict bool) (io.ReadCloser, error) {
