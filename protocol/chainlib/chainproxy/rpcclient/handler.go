@@ -74,8 +74,18 @@ type handler struct {
 	// request id, so a reply that arrives later still ends its subscription on the node
 	// (endLateSubscription). Only the dispatch goroutine reads or writes it.
 	gaveUp map[string]gaveUpSubscribe
-	// endOnNode sends the node an unsubscribe off the dispatch goroutine; nil on a server.
-	endOnNode func(method string, params interface{})
+	// asked holds the subscription ids (or Tendermint queries) the node has been told to end,
+	// or whose owner ended them, so a push or late reply naming one is not sent again
+	// (endOnce). askedOrder is the order they came in, for the eviction at orphanAskedLimit.
+	// unsubscribeFor holds, by subscribe method, the unsubscribe method its caller named
+	// (SubscribeWithUnsubscribe), read by orphanUnsubscribeMethod. Only the dispatch goroutine
+	// reads or writes them.
+	asked          map[string]struct{}
+	askedOrder     []string
+	unsubscribeFor map[string]string
+	// endOnNode sends the node an unsubscribe off the dispatch goroutine, and reports whether
+	// it did; nil on a server.
+	endOnNode func(method string, params interface{}) bool
 	now       func() time.Time
 
 	subLock    utils.Mutex
@@ -103,6 +113,8 @@ func newHandler(connCtx context.Context, conn jsonWriter, idgen func() ID, reg *
 
 		subsByRequestID: make(map[string]*ClientSubscription),
 		gaveUp:          make(map[string]gaveUpSubscribe),
+		asked:           make(map[string]struct{}),
+		unsubscribeFor:  make(map[string]string),
 		now:             time.Now,
 	}
 	if conn.remoteAddr() != "" {
@@ -179,10 +191,18 @@ func (h *handler) close(err error, inflightReq *requestOp) {
 // addRequestOp registers a request operation.
 // An id registered again is no longer one a caller gave up on: a reply under it is not
 // read as a late one.
+// A subscribe whose caller named its unsubscribe method records that method for its subscribe
+// method, for pushes no subscription owns (orphanUnsubscribeMethod).
 func (h *handler) addRequestOp(op *requestOp) {
 	for _, id := range op.ids {
 		h.respWait[string(id)] = op
 		delete(h.gaveUp, string(id))
+	}
+	if op.sub != nil && op.nodeUnsub.named {
+		u := op.nodeUnsub
+		if _, known := h.unsubscribeFor[u.subscribeMethod]; known || len(h.unsubscribeFor) < unsubscribeForLimit {
+			h.unsubscribeFor[u.subscribeMethod] = u.method
+		}
 	}
 }
 
@@ -248,8 +268,7 @@ func (h *handler) recordGaveUp(key string, unsub nodeUnsubscribe) {
 
 // endLateSubscription reads msg, a reply no request waits for, as the late reply to a
 // subscribe whose caller gave up, and reports whether it was one. Its record is used once. A
-// reply that opened a subscription is ended on the node, off dispatch, unless a live
-// subscription on this connection goes by the same id: that one is not this reply's to end.
+// reply that opened a subscription is ended on the node, off dispatch, through endOnce.
 func (h *handler) endLateSubscription(msg *JsonrpcMessage) bool {
 	key := string(msg.ID)
 	rec, ok := h.gaveUp[key]
@@ -267,16 +286,122 @@ func (h *handler) endLateSubscription(msg *JsonrpcMessage) bool {
 		)
 		return true
 	}
-	if h.clientSubs[rec.unsub.subscriptionKey(msg)] != nil {
-		utils.FormatTrace("rpcclient: the late reply to a subscribe whose caller gave up names a live subscription, so the node is not told",
-			utils.LogAttr("req-id", idForLog{msg.ID}.String()),
-		)
-		return true
-	}
-	if h.endOnNode != nil {
-		h.endOnNode(rec.unsub.method, params)
-	}
+	h.endOnce(rec.unsub.subscriptionKey(msg), rec.unsub.method, params, false)
 	return true
+}
+
+const (
+	// orphanAskedLimit bounds the keys one connection remembers in asked. Past it the oldest
+	// goes, and a push naming it can have the node told again.
+	orphanAskedLimit = 1024
+	// unsubscribeForLimit bounds the subscribe methods one connection records an unsubscribe
+	// method for. A method past it falls back to the derived name.
+	unsubscribeForLimit = 64
+)
+
+// endOnce tells the node, with method and params, to end the subscription key names, and adds
+// key to asked. It sends nothing when a live subscription on this connection goes by key: that
+// one is not nobody's. For a push (fromPush), it also sends nothing when:
+//   - key is in asked: the node was told already, or the subscription's owner ended it;
+//   - a subscribe on this connection still waits for its reply: a node can push on a fresh
+//     subscription before it answers the subscribe, and that reply may name key. Nothing is
+//     recorded, so the next push for key asks again.
+//
+// A recorded late reply is a subscription just opened, so asked does not stop it: a Tendermint
+// key is the query, which the next subscribe to that query reuses.
+func (h *handler) endOnce(key, method string, params interface{}, fromPush bool) {
+	if h.endOnNode == nil || h.clientSubs[key] != nil {
+		return
+	}
+	if fromPush {
+		if _, done := h.asked[key]; done {
+			return
+		}
+		if h.subscribeInFlight() {
+			return
+		}
+	}
+	if !h.endOnNode(method, params) {
+		return
+	}
+	h.markAsked(key)
+	utils.FormatTrace("rpcclient: the node is told to end a subscription nobody on the connection holds",
+		utils.LogAttr("method", method),
+		utils.LogAttr("subscription", key),
+	)
+}
+
+// subscribeInFlight reports whether a subscribe on this connection waits for its reply.
+func (h *handler) subscribeInFlight() bool {
+	for _, op := range h.respWait {
+		if op.sub != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// markAsked adds key to asked, dropping the oldest key past orphanAskedLimit.
+func (h *handler) markAsked(key string) {
+	if _, done := h.asked[key]; done {
+		return
+	}
+	h.asked[key] = struct{}{}
+	h.askedOrder = append(h.askedOrder, key)
+	if len(h.askedOrder) > orphanAskedLimit {
+		delete(h.asked, h.askedOrder[0])
+		h.askedOrder = h.askedOrder[1:]
+	}
+}
+
+// endOrphanPush tells the node to end the subscription a push names when no subscription on
+// this connection owns it: its subscribe's reply came after its caller gave up, however late.
+// The unsubscribe is orphanUnsubscribeMethod's for the push's method, sent with the id as the
+// node sent it (a number stays a number).
+func (h *handler) endOrphanPush(msg *JsonrpcMessage) {
+	method := h.orphanUnsubscribeMethod(msg.Method)
+	if method == "" {
+		return
+	}
+	var envelope struct {
+		Subscription json.RawMessage `json:"subscription"`
+	}
+	if json.Unmarshal(msg.Params, &envelope) != nil || !isScalarID(envelope.Subscription) {
+		return
+	}
+	key, named := CanonicalSubscriptionID(envelope.Subscription)
+	if !named {
+		return
+	}
+	h.endOnce(key, method, []interface{}{envelope.Subscription}, true)
+}
+
+// orphanUnsubscribeMethod returns the unsubscribe for a subscription whose pushes carry
+// notification:
+//
+//	push method              subscribe method     unsubscribe sent
+//	<ns>_subscription        <ns>_subscribe       <ns>_unsubscribe
+//	<x>Notification (Solana) <x>Subscribe         <x>Unsubscribe
+//
+// When a subscribe with that subscribe method on this connection named its unsubscribe method
+// (the router resolves it from the chain's spec), that method is used instead, an empty one
+// included. Any other push gets none.
+func (h *handler) orphanUnsubscribeMethod(notification string) string {
+	var subscribe, derived string
+	switch {
+	case strings.HasSuffix(notification, ethereumNotificationMethodSuffix) && len(notification) > len(ethereumNotificationMethodSuffix):
+		ns := strings.TrimSuffix(notification, ethereumNotificationMethodSuffix)
+		subscribe, derived = ns+subscribeMethodSuffix, ns+unsubscribeMethodSuffix
+	case strings.HasSuffix(notification, solanaNotificationMethodSuffix) && len(notification) > len(solanaNotificationMethodSuffix):
+		x := strings.TrimSuffix(notification, solanaNotificationMethodSuffix)
+		subscribe, derived = x+"Subscribe", x+"Unsubscribe"
+	default:
+		return ""
+	}
+	if named, ok := h.unsubscribeFor[subscribe]; ok {
+		return named
+	}
+	return derived
 }
 
 // cancelAllRequests unblocks and removes pending requests and active subscriptions.
@@ -406,11 +531,13 @@ func (h *handler) handleImmediate(msg *JsonrpcMessage) bool {
 // would leave the peer waiting on a reply that never comes — so an id-bearing frame that
 // matches no subscription is handed back to the call path, while an id-less one (a genuine
 // JSON-RPC notification, which nobody is waiting on) is claimed and dropped with a trace.
+// Either way, an unmatched push goes to endOrphanPush.
 func (h *handler) deliverSubscriptionPush(msg *JsonrpcMessage, subscriptionID string) bool {
 	if sub := h.clientSubs[subscriptionID]; sub != nil {
 		sub.deliver(msg)
 		return true
 	}
+	h.endOrphanPush(msg)
 	// An explicit "id":null is not a request id — hasValidID only rejects objects and
 	// arrays, so `null` passes it. Letting that through to the call path answers the node
 	// with "invalid request" for a late push, which is the MAG-3345 symptom itself.
@@ -458,7 +585,9 @@ func (h *handler) handleSubscriptionResultEthereum(msg *JsonrpcMessage) {
 	}
 	if h.clientSubs[result.ID] != nil {
 		h.clientSubs[result.ID].deliver(msg)
+		return
 	}
+	h.endOrphanPush(msg)
 }
 
 func (h *handler) handleSubscriptionResultSolana(msg *JsonrpcMessage) {
@@ -741,6 +870,11 @@ func (h *handler) forgetClientSub(sub *ClientSubscription) {
 	}
 	if current, ok := h.clientSubs[sub.subid]; ok && current == sub {
 		delete(h.clientSubs, sub.subid)
+		// Its owner ended it, and pushes that trail the end are routine: none of them has the
+		// node told a second time.
+		if !sub.untagged {
+			h.markAsked(sub.subid)
+		}
 	}
 	if current, ok := h.subsByRequestID[sub.requestID]; ok && current == sub {
 		delete(h.subsByRequestID, sub.requestID)
