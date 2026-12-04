@@ -141,8 +141,8 @@ func (bcp *BaseChainProxy) CapTimeoutForSend(ctx context.Context, chainMessage C
 
 // relayBodyForLog is the form of a client's request body that the listeners' log lines carry: its
 // head and tail, relayMsgLogMaxChars bytes in all, cut on rune boundaries. A body holds what the
-// client sends, signed transactions included, and the request line is written at info, so the whole
-// body is logged only when --debug-relays asks for it.
+// client sends, signed transactions included. The request line (debug) and the failure line (error)
+// carry it, so the whole body is logged only when --debug-relays asks for it.
 //
 // A body the cut shortens is redacted before it is cut, as parser.CapStringLen's field is, so no part
 // of a secret survives the cut. utils.FormatLongStringRedacted redacts only a bounded way past the

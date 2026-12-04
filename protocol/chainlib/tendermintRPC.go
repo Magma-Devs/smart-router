@@ -276,7 +276,7 @@ func (apil *TendermintRpcChainListener) Serve(ctx context.Context, cmdFlags comm
 			return httpRelayRequest{body: string(fiberCtx.Body()), logMethod: "POST", logPath: fiberCtx.Request().URI().String()}
 		},
 		logReceived: func(ctx context.Context, guid uint64, msgSeed, dappID string, req httpRelayRequest, headers []pairingtypes.Metadata) {
-			utils.FormatInfo("in <<<", traceAttrs(ctx,
+			utils.FormatDebug("in <<<", traceAttrs(ctx,
 				utils.LogAttr("seed", msgSeed),
 				utils.LogAttr("_msg", req.loggedBody),
 				utils.LogAttr("dappID", dappID),
@@ -296,7 +296,7 @@ func (apil *TendermintRpcChainListener) Serve(ctx context.Context, cmdFlags comm
 			return httpRelayRequest{path: path, url: path + query, logMethod: "GET", logPath: fiberCtx.Request().URI().String()}
 		},
 		logReceived: func(ctx context.Context, _ uint64, _, dappID string, req httpRelayRequest, headers []pairingtypes.Metadata) {
-			utils.FormatInfo("urirpc in <<<", traceAttrs(ctx,
+			utils.FormatDebug("urirpc in <<<", traceAttrs(ctx,
 				utils.LogAttr("_msg", req.path),
 				utils.LogAttr("dappID", dappID),
 				utils.LogAttr("headers", common.RedactMetadata(headers)),
