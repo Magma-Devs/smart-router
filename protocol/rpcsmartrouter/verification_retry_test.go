@@ -350,8 +350,8 @@ func TestRetryPaired_APromotedProviderLeavesTheFailedList(t *testing.T) {
 	require.Empty(t, rpsr.failedStaticProviders[chainKey], "a promoted provider is not pending a failed-provider retry")
 }
 
-// At --log-level info the retry loop writes the recovery, and not its narrative: the retry's start,
-// each provider still failing and each re-registration are debug.
+// At --log-level info the retry loop writes the recovery and each provider still failing, and not its
+// narrative: the retry's start and each re-registration are debug.
 func TestRetryOutOfPairing_AtInfoWritesTheRecoveryOnly(t *testing.T) {
 	rand.InitRandomSeed()
 	read := captureAtInfo(t)
@@ -370,6 +370,6 @@ func TestRetryOutOfPairing_AtInfoWritesTheRecoveryOnly(t *testing.T) {
 	logs := read()
 	require.Contains(t, logs, "[+] provider recovered and passed verification")
 	require.NotContains(t, logs, "Retrying failed providers")
-	require.NotContains(t, logs, "retry: provider verification still failing")
+	require.Contains(t, logs, "retry: provider verification still failing", "a provider still out keeps its warn/error count")
 	require.NotContains(t, logs, "[+] provider re-registered successfully")
 }

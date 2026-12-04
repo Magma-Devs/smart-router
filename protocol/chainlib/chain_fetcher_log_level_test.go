@@ -31,9 +31,9 @@ func (b *syncBuffer) String() string {
 	return b.buf.String()
 }
 
-// A pass at --log-level info does not restate the url's static config: a url with no checks and a
-// check the url skips are written at debug. The pass's own start line stays at info.
-func TestVerifyPass_StaticConfigLinesAreDebug(t *testing.T) {
+// A pass at --log-level info does not restate a check the url's config skips: that line is debug.
+// A url with no checks stays a warning, the only warn/error line that counts it.
+func TestVerifyPass_SkippedCheckLineIsDebug(t *testing.T) {
 	utils.SetGlobalLoggingLevel("info")
 	t.Cleanup(func() { utils.SetGlobalLoggingLevel("debug") })
 	sink := &syncBuffer{}
@@ -49,6 +49,6 @@ func TestVerifyPass_StaticConfigLinesAreDebug(t *testing.T) {
 
 	logs := sink.String()
 	require.Contains(t, logs, "starting validation for url", "the capture holds the pass's info lines")
-	require.NotContains(t, logs, "no verifications for url")
+	require.Contains(t, logs, "no verifications for url")
 	require.NotContains(t, logs, "Skipping Verification due to provider configuration")
 }

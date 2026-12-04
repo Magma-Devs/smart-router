@@ -693,7 +693,7 @@ The serving tier only drops when a whole tier is gone, so a single provider that
 verification while others serve leaves it at `2` (or `1`). Such a provider also has no
 other per-provider series — it never reaches the session manager — so this gauge is its
 series. Its logs are `provider validation failed — excluding from provider list` at startup
-and `retry: provider verification still failing`, at debug, on each retry. It is published from
+and `retry: provider verification still failing` on each retry. It is published from
 the same paths as the serving tier, so a provider demoted by the epoch re-verifier shows
 too.
 

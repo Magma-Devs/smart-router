@@ -4797,7 +4797,7 @@ func (rpsr *RPCSmartRouter) revalidateTier(
 				inputs.noteFailure(tier, provider.Name, result.err)
 				inputs.rescheduleFailed(tier, provider, result.ran, result.admission, result.err, countAttempt)
 			}
-			utils.FormatDebugErr("retry: provider verification still failing", result.err,
+			utils.FormatWarning("retry: provider verification still failing", result.err,
 				utils.LogAttr("chain", rpcEndpoint.ChainID),
 				utils.LogAttr("tier", tier.String()),
 				utils.LogAttr("provider", provider.Name),
