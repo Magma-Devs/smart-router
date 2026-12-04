@@ -277,14 +277,14 @@ func (nurl *NodeUrl) UpstreamAcceptEncoding() string {
 // ValidateAcceptEncoding refuses an accept-encoding the router does not implement.
 // An unknown value is an error rather than identity: whoever set it expects the
 // upstream to compress, and a silent identity would make any measurement of it
-// read as "no difference".
+// read as "no difference". The error names the url by its fingerprint (URLFingerprint).
 func (nurl *NodeUrl) ValidateAcceptEncoding() error {
 	switch strings.ToLower(strings.TrimSpace(nurl.AcceptEncoding)) {
 	case "", AcceptEncodingIdentity, AcceptEncodingGzip:
 		return nil
 	}
 	return fmt.Errorf("node url %s: unsupported accept-encoding %q, use %q or %q",
-		nurl.UrlStr(), nurl.AcceptEncoding, AcceptEncodingIdentity, AcceptEncodingGzip)
+		URLFingerprint(nurl.Url), nurl.AcceptEncoding, AcceptEncodingIdentity, AcceptEncodingGzip)
 }
 
 // SkipVerificationsWildcard is the sentinel a node-url's skip-verifications list can carry
