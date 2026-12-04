@@ -265,6 +265,11 @@ type rpcSmartRouterStartOptions struct {
 	specCatalog *staticspec.SpecCatalog
 }
 
+// loadSpecCatalog loads the specs every endpoint reads (staticspec.LoadSpecCatalog). The command,
+// Start and an endpoint created on its own call it through this variable, which a test replaces to
+// count the loads.
+var loadSpecCatalog = staticspec.LoadSpecCatalog
+
 // Start sets up the RPCSmartRouter and all its processes, then returns once
 // every endpoint is ready for traffic. Internal goroutines (chain listeners,
 // the debug HTTP server, the WS subscription managers, etc.) are bound to the
@@ -357,7 +362,7 @@ func (rpsr *RPCSmartRouter) Start(ctx context.Context, options *rpcSmartRouterSt
 	// --use-static-spec sources over it, or the bundle alone when they fail. The command loads them
 	// before its config_effective event and hands them here; a caller that does not, loads them here.
 	if options.specCatalog == nil {
-		specCatalog, err := staticspec.LoadSpecCatalog(ctx, options.cmdFlags.BundledSpecDir, options.cmdFlags.StaticSpecPaths, options.cmdFlags.GitHubToken, options.cmdFlags.GitLabToken)
+		specCatalog, err := loadSpecCatalog(ctx, options.cmdFlags.BundledSpecDir, options.cmdFlags.StaticSpecPaths, options.cmdFlags.GitHubToken, options.cmdFlags.GitLabToken)
 		if err != nil {
 			return utils.FormatError("failed loading specs", err)
 		}
@@ -2728,7 +2733,7 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 	// sources over it. An endpoint created on its own loads its own catalog.
 	specCatalog := options.specCatalog
 	if specCatalog == nil {
-		specCatalog, err = staticspec.LoadSpecCatalog(ctx, options.cmdFlags.BundledSpecDir, options.cmdFlags.StaticSpecPaths, options.cmdFlags.GitHubToken, options.cmdFlags.GitLabToken)
+		specCatalog, err = loadSpecCatalog(ctx, options.cmdFlags.BundledSpecDir, options.cmdFlags.StaticSpecPaths, options.cmdFlags.GitHubToken, options.cmdFlags.GitLabToken)
 		if err != nil {
 			err = utils.FormatError("failed loading specs", err, utils.Attribute{Key: "endpoint", Value: rpcEndpoint})
 			errCh <- err
@@ -3734,7 +3739,7 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 			// The specs every endpoint loads from, once for the process (MAG-5601): loaded before the
 			// event, which names the urls each chain's spec derives from a configured url, and handed to
 			// Start. A router whose specs do not load writes the event without them and exits.
-			specCatalog, specErr := staticspec.LoadSpecCatalog(ctx, viper.GetString(common.BundledSpecDirFlag), viper.GetStringSlice(common.UseStaticSpecFlag), viper.GetString(common.GitHubTokenFlag), viper.GetString(common.GitLabTokenFlag))
+			specCatalog, specErr := loadSpecCatalog(ctx, viper.GetString(common.BundledSpecDirFlag), viper.GetStringSlice(common.UseStaticSpecFlag), viper.GetString(common.GitHubTokenFlag), viper.GetString(common.GitLabTokenFlag))
 			writeConfigEffective(cmd.Flags(), viper.GetViper(), directRPCEndpoints, backupDirectRPCEndpoints, specCatalog)
 			if specErr != nil {
 				return utils.FormatError("failed loading specs", specErr)
