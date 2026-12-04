@@ -156,6 +156,7 @@ func (c *Client) sendBatchHTTP(ctx context.Context, op *requestOp, msgs []*Jsonr
 		unanswered[string(id)] = struct{}{}
 	}
 	dropped := 0
+	var firstDropped *JsonrpcMessage
 	// Stream decode each message one by one to avoid buffering entire array in memory
 	for dec.More() {
 		var respmsg JsonrpcMessage
@@ -163,11 +164,21 @@ func (c *Client) sendBatchHTTP(ctx context.Context, op *requestOp, msgs []*Jsonr
 			return err
 		}
 		if _, ok := unanswered[string(respmsg.ID)]; !ok {
+			if firstDropped == nil {
+				firstDropped = &respmsg
+			}
 			dropped++
 			continue
 		}
 		delete(unanswered, string(respmsg.ID))
 		op.resp <- &respmsg
+	}
+	// A batch of one has one answer to take: when its id got none, the reply's first element
+	// under another id (a null-id error, or the id as the wire escaped it) is that answer.
+	if len(op.ids) == 1 && len(unanswered) == 1 && firstDropped != nil {
+		firstDropped.ID = op.ids[0]
+		op.resp <- firstDropped
+		dropped--
 	}
 	if dropped > 0 {
 		utils.FormatDebug("batch reply elements dropped: id not sent or already answered",
