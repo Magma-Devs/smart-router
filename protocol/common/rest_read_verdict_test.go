@@ -93,8 +93,10 @@ func TestRESTReadVerdict_TheRESTTableIsUnchanged(t *testing.T) {
 // A chain's 2xx answers to a REST read are JSON only where its spec rows act on reads, except on the
 // methods its plain_text names (rulebook Part V R-D6, MAG-5254 item 2).
 func TestChainErrorPolicy_ReadsJSONAnswersOnly(t *testing.T) {
-	section := &spectypes.ErrorsSection{SchemaVersion: 1, PlainText: []string{"GET /blocks/tip/hash"},
-		Rows: []*spectypes.ErrorRow{rowOf(t, `{"id":"chainx.gone","interface":"rest","contains":"gone","class":"C3","reason":"not_found"}`)}}
+	section := &spectypes.ErrorsSection{
+		SchemaVersion: 1, PlainText: []string{"GET /blocks/tip/hash"},
+		Rows: []*spectypes.ErrorRow{rowOf(t, `{"id":"chainx.gone","interface":"rest","contains":"gone","class":"C3","reason":"not_found"}`)},
+	}
 	bundled := NewChainErrorPolicy("CHAINX", section, true)
 	loaded := NewChainErrorPolicy("CHAINX", section, false)
 	t.Cleanup(func() { SetSpecRowsStage(SpecRowsStageShadow) })
