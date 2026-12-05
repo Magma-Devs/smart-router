@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/ethereum/go-ethereum/crypto/blake2b"
+	"google.golang.org/protobuf/encoding/protowire"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
@@ -23,7 +24,14 @@ import (
 //
 // The formulas are keyed by chain ID and the submit's path as the spec names it. Cosmos SDK's
 // broadcast path is the one exception: the path is the node software's own, and every chain that
-// serves it hashes a transaction as CometBFT does, so it is read on any chain.
+// serves it hashes a transaction as CometBFT does, so it is read on any chain. Celestia's node,
+// which hashes the transaction inside a blob transaction instead, gets no hash for one
+// (cosmosTxMayBeWrapped).
+//
+// A wrong hash is worse than none: a client told to look up a hash that names nothing signs again.
+// So a formula names a hash only for a body the node reads as the same transaction: a JSON field is
+// read by its exact key, as the node reads it, never by Go's case-insensitive match, and a body with
+// bytes the node would drop or rewrite names none.
 
 // restTxFormula is one submit's formula: the hash of the transaction body carries, written as the
 // chain writes it, and false when body carries none the formula can read.
@@ -39,28 +47,27 @@ const (
 	stellarTestnetPassphrase = "Test SDF Network ; September 2015"
 )
 
-// substrateSidecarSubmits are Substrate API Sidecar's submits: one to the chain itself, and one to
-// the relay chain it follows.
-var substrateSidecarSubmits = map[string]restTxFormula{
-	"/transaction":    substrateExtrinsicHash,
-	"/rc/transaction": substrateExtrinsicHash,
-}
+// substrateSidecarSubmits is Substrate API Sidecar's submit to the chain itself. Its /rc/transaction,
+// a submit to the relay chain the Asset Hub follows, has no formula: no relay chain extrinsic has been
+// checked against it.
+var substrateSidecarSubmits = map[string]restTxFormula{"/transaction": substrateExtrinsicHash}
 
 var (
 	stellarMainnetSubmits = stellarSubmits(stellarMainnetPassphrase)
 	stellarTestnetSubmits = stellarSubmits(stellarTestnetPassphrase)
 	cardanoSubmits        = map[string]restTxFormula{"/tx/submit": cardanoTxHash}
 	tezosSubmits          = map[string]restTxFormula{"/injection/operation": tezosOperationHash}
-	tronSubmits           = map[string]restTxFormula{
-		"/wallet/broadcasttransaction": tronBroadcastTxID,
-		"/wallet/broadcasthex":         tronBroadcastHexTxID,
-	}
+	// java-tron's broadcasttransaction builds the transaction from its raw_data in JSON, so the
+	// body's raw_data_hex and txID are the client's claims: it has no formula, and relay_end reads the
+	// txid java-tron's reply carries (tronReplyTxID).
+	tronSubmits = map[string]restTxFormula{"/wallet/broadcasthex": tronBroadcastHexTxID}
 )
 
 // restWriteTxFormulas are the REST submits with a formula, by chain ID and then by path.
 var restWriteTxFormulas = map[string]map[string]restTxFormula{
 	"POLKADOTASSETHUB":  substrateSidecarSubmits,
 	"POLKADOTASSETHUBT": substrateSidecarSubmits,
+	"KUSAMAASSETHUBT":   substrateSidecarSubmits, // Westend Asset Hub, as POLKADOTASSETHUBT is
 	"XLM":               stellarMainnetSubmits,
 	"XLMT":              stellarTestnetSubmits,
 	"CARDANO":           cardanoSubmits,
@@ -70,7 +77,7 @@ var restWriteTxFormulas = map[string]map[string]restTxFormula{
 	"TRX":               tronSubmits,
 	"TRXN":              tronSubmits,
 	"TRXT":              tronSubmits,
-	"POLYMESH":          {"/transaction": substrateExtrinsicHash},
+	"POLYMESH":          substrateSidecarSubmits,
 }
 
 // restWriteTxHash is the hash of the transaction a REST submit to path on chainID sends in body, by
@@ -107,38 +114,122 @@ func restRequestTxHash(chainID string, protocolMessage chainlib.ProtocolMessage)
 	return hash
 }
 
-// substrateExtrinsicHash is a Substrate extrinsic's hash, as Sidecar's submit answers it:
-// BLAKE2b-256 of the extrinsic's bytes, 0x-hex. The body is {"tx": "0x…"}, the extrinsic in 0x-hex.
-func substrateExtrinsicHash(body []byte) (string, bool) {
-	var request struct {
-		Tx string `json:"tx"`
-	}
-	if json.Unmarshal(body, &request) != nil || !strings.HasPrefix(request.Tx, "0x") {
+// jsonStringField is the string under key, by its exact key, in the JSON object body. A JavaScript or
+// Java node reads the key as written; Go's struct decoding would also take "TX" for "tx". Of a key
+// written twice, the last one counts, as JSON.parse and the node's own parser keep it.
+func jsonStringField(body []byte, key string) (string, bool) {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(body, &fields) != nil {
 		return "", false
 	}
-	extrinsic, err := hex.DecodeString(request.Tx[2:])
+	raw, found := fields[key]
+	if !found {
+		return "", false
+	}
+	var value string
+	if json.Unmarshal(raw, &value) != nil {
+		return "", false
+	}
+	return value, true
+}
+
+// substrateExtrinsicHash is a Substrate extrinsic's hash, as Sidecar's submit answers it:
+// BLAKE2b-256 of the extrinsic's bytes, 0x-hex. The body is {"tx": "0x…"}, the extrinsic in 0x-hex.
+//
+// Sidecar decodes the extrinsic and submits it encoded again, so bytes past the length its SCALE
+// prefix gives are dropped, and a prefix longer than it needs is written short. A hash is named only
+// when the prefix is in its shortest form and gives exactly the bytes that follow it.
+func substrateExtrinsicHash(body []byte) (string, bool) {
+	tx, found := jsonStringField(body, "tx")
+	if !found || !strings.HasPrefix(tx, "0x") {
+		return "", false
+	}
+	extrinsic, err := hex.DecodeString(tx[2:])
 	if err != nil || len(extrinsic) == 0 {
+		return "", false
+	}
+	length, prefix, ok := scaleCompactLength(extrinsic)
+	if !ok || uint64(len(extrinsic)-prefix) != length {
 		return "", false
 	}
 	hash := blake2b.Sum256(extrinsic)
 	return "0x" + hex.EncodeToString(hash[:]), true
 }
 
-// cosmosTxBytesHash is a Cosmos transaction's hash, as CometBFT names it: SHA-256 of the
-// transaction's bytes, in uppercase hex. The body is {"tx_bytes": "<base64>", "mode": …}.
-func cosmosTxBytesHash(body []byte) (string, bool) {
-	var request struct {
-		TxBytes string `json:"tx_bytes"`
+// scaleCompactLength reads the SCALE compact integer data starts with (its two low bits give its
+// mode: one byte, two, four, or a byte count then that many), and how many bytes it took. ok is
+// false when data is too short for it, or it is not in its shortest form, which the chain's own
+// decoder refuses.
+func scaleCompactLength(data []byte) (value uint64, size int, ok bool) {
+	if len(data) == 0 {
+		return 0, 0, false
 	}
-	if json.Unmarshal(body, &request) != nil || request.TxBytes == "" {
+	switch data[0] & 3 {
+	case 0:
+		return uint64(data[0] >> 2), 1, true
+	case 1:
+		if len(data) < 2 {
+			return 0, 0, false
+		}
+		value = uint64(binary.LittleEndian.Uint16(data)) >> 2
+		return value, 2, value >= 1<<6
+	case 2:
+		if len(data) < 4 {
+			return 0, 0, false
+		}
+		value = uint64(binary.LittleEndian.Uint32(data)) >> 2
+		return value, 4, value >= 1<<14
+	default:
+		count := int(data[0]>>2) + 4
+		if count > 8 || len(data) < 1+count || data[count] == 0 {
+			return 0, 0, false // over 64 bits, short, or a top byte of zero: not the shortest form
+		}
+		for i := count; i >= 1; i-- {
+			value = value<<8 | uint64(data[i])
+		}
+		return value, 1 + count, value >= 1<<30
+	}
+}
+
+// cosmosTxBytesHash is a Cosmos transaction's hash, as CometBFT names it: SHA-256 of the
+// transaction's bytes, in uppercase hex. The body is {"tx_bytes": "<base64>", "mode": …}. A
+// transaction Celestia's node would unwrap names none (cosmosTxMayBeWrapped).
+func cosmosTxBytesHash(body []byte) (string, bool) {
+	txBytes, found := jsonStringField(body, "tx_bytes")
+	if !found || txBytes == "" {
 		return "", false
 	}
-	tx, err := base64.StdEncoding.DecodeString(request.TxBytes)
-	if err != nil || len(tx) == 0 {
+	tx, err := base64.StdEncoding.DecodeString(txBytes)
+	if err != nil || len(tx) == 0 || cosmosTxMayBeWrapped(tx) {
 		return "", false
 	}
 	hash := sha256.Sum256(tx)
 	return strings.ToUpper(hex.EncodeToString(hash[:])), true
+}
+
+// The type IDs that mark Celestia's wrapped transactions, in field 3 of the protobuf that wraps one:
+// a BlobTx a client submits, and the IndexWrapper a block holds.
+const (
+	celestiaBlobTxTypeID       = "BLOB"
+	celestiaIndexWrapperTypeID = "INDX"
+)
+
+// cosmosTxMayBeWrapped reports whether tx may be one Celestia's node unwraps before it hashes it
+// (celestia-core types/tx.go, Tx.Hash): its hash is then the inner transaction's, not tx's. It is
+// true for any field 3 holding either type ID, and for bytes that are no protobuf at all, which
+// celestia-core's own decoder may still read as one; a Cosmos transaction is a protobuf whose field
+// 3 holds signatures. On another chain such a transaction names no hash either, which only leaves the
+// reply's hash to name it.
+func cosmosTxMayBeWrapped(tx []byte) bool {
+	wrapped := false
+	if !rpcInterfaceMessages.ProtoWireFields(tx, func(num protowire.Number, typ protowire.Type, _ uint64, value []byte) {
+		if num == 3 && typ == protowire.BytesType && (string(value) == celestiaBlobTxTypeID || string(value) == celestiaIndexWrapperTypeID) {
+			wrapped = true
+		}
+	}) {
+		return true
+	}
+	return wrapped
 }
 
 // The Stellar envelope types a submit may carry (Stellar-transaction.x, EnvelopeType).
@@ -295,34 +386,15 @@ func base58CheckEncode(prefix, payload []byte) string {
 	return base58Encode(append(data, second[:4]...))
 }
 
-// tronBroadcastTxID is a Tron transaction's ID, as java-tron names it: SHA-256 of its raw_data's
-// protobuf bytes, in lowercase hex. The body is the transaction in JSON, and its raw_data_hex holds
-// those bytes. The body's own txID is the client's claim, so it is not read.
-func tronBroadcastTxID(body []byte) (string, bool) {
-	var transaction struct {
-		RawDataHex string `json:"raw_data_hex"`
-	}
-	if json.Unmarshal(body, &transaction) != nil {
-		return "", false
-	}
-	rawData, err := hex.DecodeString(transaction.RawDataHex)
-	if err != nil || len(rawData) == 0 {
-		return "", false
-	}
-	hash := sha256.Sum256(rawData)
-	return hex.EncodeToString(hash[:]), true
-}
-
-// tronBroadcastHexTxID is tronBroadcastTxID for broadcasthex, whose body is
-// {"transaction": "<hex>"}: the whole Transaction in protobuf, whose raw_data is field 1.
+// tronBroadcastHexTxID is a Tron transaction's ID, as java-tron names it: SHA-256 of its raw_data's
+// protobuf bytes, in lowercase hex. The body of broadcasthex is {"transaction": "<hex>"}: the whole
+// Transaction in protobuf, whose raw_data is field 1.
 func tronBroadcastHexTxID(body []byte) (string, bool) {
-	var request struct {
-		Transaction string `json:"transaction"`
-	}
-	if json.Unmarshal(body, &request) != nil {
+	transactionHex, found := jsonStringField(body, "transaction")
+	if !found {
 		return "", false
 	}
-	transaction, err := hex.DecodeString(request.Transaction)
+	transaction, err := hex.DecodeString(transactionHex)
 	if err != nil || len(transaction) == 0 {
 		return "", false
 	}

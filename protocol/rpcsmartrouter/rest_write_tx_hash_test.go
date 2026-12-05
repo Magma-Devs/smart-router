@@ -3,19 +3,27 @@ package rpcsmartrouter
 import (
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/encoding/protowire"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
+	"github.com/magma-Devs/smart-router/utils/keeper"
 )
 
 // Real transactions, each with the hash its chain's own software reported for it, read on 5 December
@@ -29,6 +37,7 @@ import (
 //     ID db-sync recorded from the chain.
 //   - Polkadot Asset Hub and Westend Asset Hub: Substrate API Sidecar's block (Parity's public
 //     Sidecars), whose extrinsics carry the hash Sidecar computed, and its extrinsics-raw, their bytes.
+//     KUSAMAASSETHUBT is Westend Asset Hub too: its spec checks the same genesis hash and chain name.
 //   - Polymesh: the hash from Polymesh's own indexer (mainnet-graphql.polymesh.network), and the
 //     extrinsic's bytes from chain_getBlock on its node (mainnet-rpc.polymesh.network).
 //   - Tezos: an operation's hash as the node names it (rpc.tzkt.io, blocks/head/operations), and its
@@ -127,7 +136,8 @@ func restTxHexBytes(t *testing.T, text string) string {
 }
 
 // restTxTronBroadcastBody is broadcasttransaction's body, the transaction as java-tron writes it in
-// JSON; txID is the client's own claim.
+// JSON. java-tron builds the transaction from raw_data, so txID and raw_data_hex are the client's
+// claims.
 func restTxTronBroadcastBody(txID, rawData, signature string) string {
 	return `{"visible":false,"txID":"` + txID + `","raw_data_hex":"` + rawData + `","signature":["` + signature + `"]}`
 }
@@ -148,6 +158,46 @@ func restTxTronBroadcastHexBody(t *testing.T, rawData, signature string) string 
 	return `{"transaction":"` + hex.EncodeToString(transaction) + `","visible":false}`
 }
 
+// restTxLongPrefix is extrinsic (0x-hex) with its SCALE length prefix written in four bytes, longer
+// than it needs: Sidecar would submit it with the short prefix, another transaction's bytes.
+func restTxLongPrefix(t *testing.T, extrinsic string) string {
+	t.Helper()
+	raw, err := hex.DecodeString(strings.TrimPrefix(extrinsic, "0x"))
+	require.NoError(t, err)
+	length, prefix, ok := scaleCompactLength(raw)
+	require.True(t, ok)
+	require.Less(t, prefix, 4, "the case under test: a prefix shorter than four bytes")
+	long := binary.LittleEndian.AppendUint32(nil, uint32(length)<<2|2)
+	return "0x" + hex.EncodeToString(append(long, raw[prefix:]...))
+}
+
+// restTxCelestiaWrapped is the base64 of the real Cosmos Hub transaction wrapped as Celestia wraps
+// one (celestia-core proto BlobTx and IndexWrapper): the transaction in field 1, one blob with a
+// 28-byte namespace (or a share index) in field 2, and the type ID in field 3.
+func restTxCelestiaWrapped(t *testing.T, typeID string) string {
+	t.Helper()
+	inner, err := base64.StdEncoding.DecodeString(restTxCosmosHubTxBytes)
+	require.NoError(t, err)
+	var wrapped []byte
+	wrapped = protowire.AppendTag(wrapped, 1, protowire.BytesType)
+	wrapped = protowire.AppendBytes(wrapped, inner)
+	if typeID == celestiaBlobTxTypeID {
+		var blob []byte
+		blob = protowire.AppendTag(blob, 1, protowire.BytesType)
+		blob = protowire.AppendBytes(blob, make([]byte, 28))
+		blob = protowire.AppendTag(blob, 2, protowire.BytesType)
+		blob = protowire.AppendBytes(blob, []byte("blob data"))
+		wrapped = protowire.AppendTag(wrapped, 2, protowire.BytesType)
+		wrapped = protowire.AppendBytes(wrapped, blob)
+	} else {
+		wrapped = protowire.AppendTag(wrapped, 2, protowire.BytesType)
+		wrapped = protowire.AppendBytes(wrapped, protowire.AppendVarint(nil, 7))
+	}
+	wrapped = protowire.AppendTag(wrapped, 3, protowire.BytesType)
+	wrapped = protowire.AppendBytes(wrapped, []byte(typeID))
+	return base64.StdEncoding.EncodeToString(wrapped)
+}
+
 // Each chain's formula gives a real transaction the hash its chain's software gave it.
 func TestRESTWriteTxHash_RealTransactions(t *testing.T) {
 	cases := []struct {
@@ -155,6 +205,7 @@ func TestRESTWriteTxHash_RealTransactions(t *testing.T) {
 	}{
 		{"polkadot_asset_hub", "POLKADOTASSETHUB", "/transaction", restTxSidecarBody(restTxPolkadotAssetHubExtrinsic), restTxPolkadotAssetHubHash},
 		{"westend_asset_hub", "POLKADOTASSETHUBT", "/transaction", restTxSidecarBody(restTxWestendAssetHubExtrinsic), restTxWestendAssetHubHash},
+		{"westend_asset_hub_as_kusamaassethubt", "KUSAMAASSETHUBT", "/transaction", restTxSidecarBody(restTxWestendAssetHubExtrinsic), restTxWestendAssetHubHash},
 		{"polymesh", "POLYMESH", "/transaction", restTxSidecarBody(restTxPolymeshExtrinsic), restTxPolymeshHash},
 		{"stellar_mainnet", "XLM", "/transactions", restTxStellarForm(restTxStellarMainnetTxEnvelope), restTxStellarMainnetTxHash},
 		{"stellar_mainnet_fee_bump", "XLM", "/transactions", restTxStellarForm(restTxStellarMainnetFeeBumpEnvelope), restTxStellarMainnetFeeBumpHash},
@@ -168,12 +219,13 @@ func TestRESTWriteTxHash_RealTransactions(t *testing.T) {
 		{"cardano_preprod", "CARDANOT", "/tx/submit", restTxHexBytes(t, restTxCardanoPreprodCBOR), restTxCardanoPreprodHash},
 		{"tezos_mainnet", "TEZOS", "/injection/operation", restTxTezosBody(restTxTezosMainnetSigned), restTxTezosMainnetHash},
 		{"tezos_shadownet", "TEZOST", "/injection/operation", restTxTezosBody(restTxTezosShadownetSigned), restTxTezosShadownetHash},
-		{"tron_mainnet", "TRX", "/wallet/broadcasttransaction", restTxTronBroadcastBody(restTxTronMainnetTxID, restTxTronMainnetRawData, restTxTronMainnetSignature), restTxTronMainnetTxID},
-		{"tron_nile", "TRXN", "/wallet/broadcasttransaction", restTxTronBroadcastBody(restTxTronNileTxID, restTxTronNileRawData, restTxTronNileSignature), restTxTronNileTxID},
-		{"tron_shasta", "TRXT", "/wallet/broadcasttransaction", restTxTronBroadcastBody(restTxTronShastaTxID, restTxTronShastaRawData, restTxTronShastaSignature), restTxTronShastaTxID},
-		{"tron_mainnet_hex", "TRX", "/wallet/broadcasthex", restTxTronBroadcastHexBody(t, restTxTronMainnetRawData, restTxTronMainnetSignature), restTxTronMainnetTxID},
-		// The txID a client writes is its own claim: the hash is computed from raw_data.
-		{"tron_claimed_txid_not_read", "TRX", "/wallet/broadcasttransaction", restTxTronBroadcastBody(restTxTronNileTxID, restTxTronMainnetRawData, restTxTronMainnetSignature), restTxTronMainnetTxID},
+		{"tron_mainnet", "TRX", "/wallet/broadcasthex", restTxTronBroadcastHexBody(t, restTxTronMainnetRawData, restTxTronMainnetSignature), restTxTronMainnetTxID},
+		{"tron_nile", "TRXN", "/wallet/broadcasthex", restTxTronBroadcastHexBody(t, restTxTronNileRawData, restTxTronNileSignature), restTxTronNileTxID},
+		{"tron_shasta", "TRXT", "/wallet/broadcasthex", restTxTronBroadcastHexBody(t, restTxTronShastaRawData, restTxTronShastaSignature), restTxTronShastaTxID},
+		// A key written twice counts as written last, as the node's parser keeps it.
+		{"sidecar_key_written_twice", "POLKADOTASSETHUB", "/transaction", `{"tx":"0x00","tx":"` + restTxPolkadotAssetHubExtrinsic + `"}`, restTxPolkadotAssetHubHash},
+		// A key in other case is another key: Sidecar reads tx, never TX.
+		{"sidecar_key_in_other_case_is_not_read", "POLKADOTASSETHUB", "/transaction", `{"tx":"` + restTxPolkadotAssetHubExtrinsic + `","TX":"0x0400"}`, restTxPolkadotAssetHubHash},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -198,6 +250,17 @@ func TestRESTWriteTxHash_NoFormula(t *testing.T) {
 		{"ETH1", "/transaction", restTxSidecarBody(restTxPolkadotAssetHubExtrinsic)},
 		{"BTC", "/tx/send", `{"rawTx":"0100"}`},
 		{"POLKADOTASSETHUB", "/transaction/dry-run", restTxSidecarBody(restTxPolkadotAssetHubExtrinsic)},
+		// A relay chain extrinsic: no relay chain vector checked the formula.
+		{"POLKADOTASSETHUB", "/rc/transaction", restTxSidecarBody(restTxPolkadotAssetHubExtrinsic)},
+		// The same Sidecar submit with no real vector of the chain's own.
+		{"POLKADOT", "/transaction", restTxSidecarBody(restTxPolkadotAssetHubExtrinsic)},
+		{"POLKADOTT", "/transaction", restTxSidecarBody(restTxPolkadotAssetHubExtrinsic)},
+		{"KUSAMAASSETHUB", "/transaction", restTxSidecarBody(restTxPolkadotAssetHubExtrinsic)},
+		{"POLKADOTASSETHUBP", "/transaction", restTxSidecarBody(restTxPolkadotAssetHubExtrinsic)},
+		{"POLYMESHT", "/transaction", restTxSidecarBody(restTxPolymeshExtrinsic)},
+		// java-tron builds the transaction from raw_data in JSON: the body's raw_data_hex and txID
+		// are claims, so they name nothing (relay_end reads the reply's txid instead).
+		{"TRX", "/wallet/broadcasttransaction", restTxTronBroadcastBody(restTxTronMainnetTxID, restTxTronMainnetRawData, restTxTronMainnetSignature)},
 		{"TEZOS", "/injection/block", restTxTezosBody(restTxTezosMainnetSigned)},
 		{"", "", ""},
 	} {
@@ -245,6 +308,22 @@ func TestRESTWriteTxHash_UnreadableBodies(t *testing.T) {
 		{"tron_no_raw_data", "TRX", "/wallet/broadcasttransaction", `{"txID":"` + restTxTronMainnetTxID + `"}`},
 		{"tron_hex_not_proto", "TRX", "/wallet/broadcasthex", `{"transaction":"ff"}`},
 		{"tron_hex_no_raw_data", "TRX", "/wallet/broadcasthex", `{"transaction":"1200"}`},
+		// java-tron reads "transaction" by its exact key.
+		{"tron_hex_key_in_other_case", "TRX", "/wallet/broadcasthex", strings.Replace(restTxTronBroadcastHexBody(t, restTxTronMainnetRawData, restTxTronMainnetSignature), `"transaction"`, `"Transaction"`, 1)},
+		{"tron_hex_not_a_string", "TRX", "/wallet/broadcasthex", `{"transaction":12}`},
+		// Sidecar reads tx by its exact key, and submits only the bytes the length prefix gives,
+		// with the prefix in its shortest form.
+		{"sidecar_key_in_other_case", "POLKADOTASSETHUB", "/transaction", `{"TX":"` + restTxPolkadotAssetHubExtrinsic + `"}`},
+		{"sidecar_trailing_byte", "POLKADOTASSETHUB", "/transaction", restTxSidecarBody(restTxPolkadotAssetHubExtrinsic + "00")},
+		{"sidecar_missing_byte", "POLKADOTASSETHUB", "/transaction", restTxSidecarBody(restTxPolkadotAssetHubExtrinsic[:len(restTxPolkadotAssetHubExtrinsic)-2])},
+		{"sidecar_prefix_not_shortest", "POLKADOTASSETHUB", "/transaction", restTxSidecarBody(restTxLongPrefix(t, restTxPolkadotAssetHubExtrinsic))},
+		{"cosmos_key_in_other_case", "COSMOSHUB", "/cosmos/tx/v1beta1/txs", `{"TX_BYTES":"` + restTxCosmosHubTxBytes + `"}`},
+		// Celestia's node hashes the transaction inside a blob transaction, or inside an index
+		// wrapper, not the bytes sent: the request names no hash, and relay_end keeps the reply's.
+		{"cosmos_celestia_blob_tx", "CELESTIA", "/cosmos/tx/v1beta1/txs", restTxCosmosBody(restTxCelestiaWrapped(t, celestiaBlobTxTypeID))},
+		{"cosmos_celestia_index_wrapper", "CELESTIA", "/cosmos/tx/v1beta1/txs", restTxCosmosBody(restTxCelestiaWrapped(t, celestiaIndexWrapperTypeID))},
+		{"cosmos_blob_tx_on_any_chain", "COSMOSHUB", "/cosmos/tx/v1beta1/txs", restTxCosmosBody(restTxCelestiaWrapped(t, celestiaBlobTxTypeID))},
+		{"cosmos_not_protobuf", "COSMOSHUB", "/cosmos/tx/v1beta1/txs", restTxCosmosBody(base64.StdEncoding.EncodeToString([]byte{0xff, 0xff}))},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -255,19 +334,22 @@ func TestRESTWriteTxHash_UnreadableBodies(t *testing.T) {
 	}
 }
 
-// Every prefix of every real body is read without a panic; the envelope- and CBOR-shaped ones name
-// no hash once cut.
+// Every prefix of every real body is read without a panic, and names no hash: a cut JSON body does not
+// parse, and a cut CBOR transaction is not one item. A Stellar form is the exception, checked for no
+// panic only: an envelope cut on a 4-byte boundary may still end in what reads as a signatures array,
+// and names the hash of what it holds. Horizon refuses such an envelope, so no transaction ran under
+// that hash.
 func TestRESTWriteTxHash_TruncatedBodiesNeverPanic(t *testing.T) {
 	bodies := []struct {
 		chainID, path, body string
 		cutNamesNone        bool
 	}{
-		{"POLKADOTASSETHUB", "/transaction", restTxSidecarBody(restTxPolkadotAssetHubExtrinsic), false},
+		{"POLKADOTASSETHUB", "/transaction", restTxSidecarBody(restTxPolkadotAssetHubExtrinsic), true},
 		{"XLM", "/transactions", restTxStellarForm(restTxStellarMainnetFeeBumpEnvelope), false},
 		{"CARDANO", "/tx/submit", restTxHexBytes(t, restTxCardanoMainnetCBOR), true},
-		{"TEZOS", "/injection/operation", restTxTezosBody(restTxTezosMainnetSigned), false},
-		{"TRX", "/wallet/broadcasthex", restTxTronBroadcastHexBody(t, restTxTronMainnetRawData, restTxTronMainnetSignature), false},
-		{"COSMOSHUB", "/cosmos/tx/v1beta1/txs", restTxCosmosBody(restTxCosmosHubTxBytes), false},
+		{"TEZOS", "/injection/operation", restTxTezosBody(restTxTezosMainnetSigned), true},
+		{"TRX", "/wallet/broadcasthex", restTxTronBroadcastHexBody(t, restTxTronMainnetRawData, restTxTronMainnetSignature), true},
+		{"COSMOSHUB", "/cosmos/tx/v1beta1/txs", restTxCosmosBody(restTxCosmosHubTxBytes), true},
 	}
 	for _, b := range bodies {
 		for cut := range len(b.body) {
@@ -319,6 +401,39 @@ func TestCBORItemEnd(t *testing.T) {
 	}
 }
 
+// The SCALE compact reader takes each mode, and refuses a value not in its shortest form, as the
+// chain's own decoder does.
+func TestSCALECompactLength(t *testing.T) {
+	cases := []struct {
+		name  string
+		data  []byte
+		value uint64
+		size  int
+		ok    bool
+	}{
+		{"single_byte", []byte{0xfc}, 63, 1, true},
+		{"two_bytes", []byte{0x01, 0x01}, 64, 2, true},
+		{"two_bytes_not_shortest", []byte{0x05, 0x00}, 1, 2, false},
+		{"two_bytes_short", []byte{0x01}, 0, 0, false},
+		{"four_bytes", []byte{0x02, 0x00, 0x01, 0x00}, 1 << 14, 4, true},
+		{"four_bytes_not_shortest", []byte{0xfe, 0xff, 0x00, 0x00}, 0, 4, false},
+		{"big", []byte{0x03, 0x00, 0x00, 0x00, 0x40}, 1 << 30, 5, true},
+		{"big_not_shortest", []byte{0x03, 0xff, 0xff, 0xff, 0x00}, 0, 0, false},
+		{"big_over_64_bits", append([]byte{0x17}, make([]byte, 9)...), 0, 0, false},
+		{"empty", nil, 0, 0, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			value, size, ok := scaleCompactLength(tc.data)
+			require.Equal(t, tc.ok, ok)
+			if tc.ok {
+				require.Equal(t, tc.value, value)
+				require.Equal(t, tc.size, size)
+			}
+		})
+	}
+}
+
 // restTxSpecJSON is a REST spec whose one POST collection holds the submits the cases below send,
 // each a write (stateful), as the chains' specs mark them.
 const restTxSpecJSON = `{
@@ -329,7 +444,9 @@ const restTxSpecJSON = `{
     "apis": [
       {"name": "/transaction", "enabled": true, "compute_units": 10, "category": {"deterministic": false, "stateful": 1}},
       {"name": "/transactions", "enabled": true, "compute_units": 10, "category": {"deterministic": false, "stateful": 1}},
-      {"name": "/cosmos/tx/v1beta1/txs", "enabled": true, "compute_units": 10, "category": {"deterministic": false, "stateful": 1}}
+      {"name": "/cosmos/tx/v1beta1/txs", "enabled": true, "compute_units": 10, "category": {"deterministic": false, "stateful": 1}},
+      {"name": "/wallet/broadcasttransaction", "enabled": true, "compute_units": 10, "category": {"deterministic": false, "stateful": 1}},
+      {"name": "/wallet/broadcasthex", "enabled": true, "compute_units": 10, "category": {"deterministic": false, "stateful": 1}}
     ]
   }]
 }`
@@ -369,6 +486,26 @@ func TestRelayEnd_RESTWriteTxHashFromTheRequest(t *testing.T) {
 
 	// A chain with no formula names none.
 	require.Empty(t, read(t, "ETH1", "/transaction", restTxSidecarBody(restTxPolkadotAssetHubExtrinsic), "").txHash)
+
+	// Celestia's node hashes a blob transaction's inner transaction, and its reply names that hash:
+	// the request names none, so the reply's stands.
+	celestiaReply := `{"tx_response":{"txhash":"` + restTxCosmosHubHash + `","code":0}}`
+	require.Equal(t, restTxCosmosHubHash, read(t, "CELESTIA", "/cosmos/tx/v1beta1/txs", restTxCosmosBody(restTxCelestiaWrapped(t, celestiaBlobTxTypeID)), celestiaReply).txHash)
+	require.Empty(t, read(t, "CELESTIA", "/cosmos/tx/v1beta1/txs", restTxCosmosBody(restTxCelestiaWrapped(t, celestiaBlobTxTypeID)), "").txHash)
+
+	// java-tron's broadcasttransaction has no formula: the txid its reply carries names the
+	// transaction java-tron built, and with no reply there is none.
+	tronReply := `{"result":true,"txid":"` + restTxTronMainnetTxID + `"}`
+	tronBody := restTxTronBroadcastBody(restTxTronNileTxID, restTxTronMainnetRawData, restTxTronMainnetSignature)
+	require.Equal(t, restTxTronMainnetTxID, read(t, "TRX", "/wallet/broadcasttransaction", tronBody, tronReply).txHash)
+	require.Empty(t, read(t, "TRX", "/wallet/broadcasttransaction", tronBody, "").txHash)
+	require.Empty(t, read(t, "TRX", "/wallet/broadcasttransaction", tronBody, `{"result":true,"txid":"not a hash"}`).txHash)
+	// broadcasthex's request names its hash; a body no formula reads (java-tron takes 0x-prefixed
+	// hex) leaves the reply's.
+	hexBody := restTxTronBroadcastHexBody(t, restTxTronShastaRawData, restTxTronShastaSignature)
+	require.Equal(t, restTxTronShastaTxID, read(t, "TRXT", "/wallet/broadcasthex", hexBody, tronReply).txHash)
+	prefixed := strings.Replace(hexBody, `{"transaction":"`, `{"transaction":"0x`, 1)
+	require.Equal(t, restTxTronMainnetTxID, read(t, "TRX", "/wallet/broadcasthex", prefixed, tronReply).txHash)
 }
 
 // writeTxHash, the hash a write's verdict names, reads a REST submit by its chain's formula too.
@@ -383,4 +520,63 @@ func TestWriteTxHash_REST(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, tc.want, server.writeTxHash(protocolMessage), tc.chainID)
 	}
+}
+
+// TestRESTWriteTxFormulasAreLavaSpecsWrites checks every chain and path restWriteTxFormulas names
+// against lava-specs: the chain's spec, with what it imports, serves the path as a REST POST it
+// marks a write (stateful). A formula on a path the chain does not send as a write is never used, and
+// a chain ID that drifted names nothing.
+//
+// LAVA_SPECS_DIR names a lava-specs checkout, as for the other lava-specs checks
+// (TestEveryLavaSpecHasAChainFamily); the lava-specs chain families workflow sets it. Without it the
+// test skips, as it does in the required unit-tests.
+func TestRESTWriteTxFormulasAreLavaSpecsWrites(t *testing.T) {
+	dir := os.Getenv("LAVA_SPECS_DIR")
+	if dir == "" {
+		require.Empty(t, os.Getenv("LAVA_SPECS_REQUIRED"), "LAVA_SPECS_DIR is unset: the lava-specs chain families workflow checks lava-specs out for this test")
+		t.Skip("LAVA_SPECS_DIR is unset; point it at a lava-specs checkout to check its specs")
+	}
+	files, err := filepath.Glob(filepath.Join(dir, "*.json"))
+	require.NoError(t, err)
+	catalog := map[string]spectypes.Spec{}
+	for _, file := range files {
+		specs, err := keeper.GetAllSpecsFromFile(file)
+		if err != nil {
+			t.Logf("skipped, as the router skips it: %v", err)
+			continue
+		}
+		maps.Copy(catalog, specs)
+	}
+	require.NotEmpty(t, catalog, "no spec found in %s", dir)
+
+	var notWrites []string
+	for _, chainID := range slices.Sorted(maps.Keys(restWriteTxFormulas)) {
+		spec, err := keeper.ExpandSpecWithDependencies(catalog, chainID)
+		if err != nil {
+			notWrites = append(notWrites, fmt.Sprintf("%s: %v", chainID, err))
+			continue
+		}
+		for _, path := range slices.Sorted(maps.Keys(restWriteTxFormulas[chainID])) {
+			if !restSpecWrites(spec, path) {
+				notWrites = append(notWrites, chainID+" POST "+path)
+			}
+		}
+	}
+	assert.Empty(t, notWrites, "restWriteTxFormulas names these, and lava-specs has no such REST write: fix the chain ID or the path")
+}
+
+// restSpecWrites reports whether spec serves path as an enabled REST POST it marks a write.
+func restSpecWrites(spec *spectypes.Spec, path string) bool {
+	for _, collection := range spec.ApiCollections {
+		data := collection.CollectionData
+		if !collection.Enabled || data.ApiInterface != spectypes.APIInterfaceRest || data.Type != http.MethodPost {
+			continue
+		}
+		for _, api := range collection.Apis {
+			if api.Name == path && api.Enabled && api.Category.Stateful == keeper.StatefulAllProviders {
+				return true
+			}
+		}
+	}
+	return false
 }

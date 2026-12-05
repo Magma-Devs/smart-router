@@ -32,6 +32,5 @@
   "stateful": true,
   "status": 200,
   "stop_reason": "Success",
-  "tx_code": 0,
-  "tx_hash": "849468F33D7BEE51CF9AC966AC4E3091B69F69F1DC63915F2313D5E8FA541D37"
+  "tx_code": 0
 }
