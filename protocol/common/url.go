@@ -19,8 +19,13 @@ const UnixSocketPrefix = "unix:"
 //     the join, so "/../x" is "/x" under the base path and the node gets no dot segment (MAG-5699).
 //
 // The query goes after the base URL's own query, which stays as configured: a pair whose name the
-// base URL's query already sets is left out (MAG-5699). Like every path, the path is decoded here
-// and re-encoded by String(), so "%2F" leaves as "/".
+// base URL's query already sets is left out (MAG-5699).
+//
+// An encoded slash ("%2F") in the path is sent as "%2F", inside its segment: a node that keeps it
+// there reads one segment, as an IBC denom "ibc%2F<hash>" in a Cosmos path must be read. The path's
+// other escapes are encoded as every path is. Only a path whose decoded form has a dot segment loses
+// its encoded slashes: it is decoded and resolved as above, so "..%2F" climbs nothing (MAG-5259).
+// The base URL's own path goes as configured, its own escapes included.
 func JoinURLPath(base, path string) (string, error) {
 	return joinURLPath(base, path, "")
 }
@@ -59,20 +64,29 @@ func joinURLPath(base, path, reservedQuery string) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("invalid path: %w", err)
 		}
-		pathURL = &url.URL{Path: unescaped, RawQuery: rawQuery}
+		pathURL = &url.URL{Path: unescaped, RawPath: rawPath, RawQuery: rawQuery}
 	}
 
 	// Every path is a path under the base path. Dot segments are resolved against the path's own
 	// root, not the base path, so the result is a path under the base path whatever they say, and
 	// the node gets none to resolve itself.
 	relPath := resolveDotSegments("/" + strings.TrimPrefix(pathURL.Path, "/"))
-	basePath := strings.TrimSuffix(baseURL.Path, "/")
-	if relPath == "/" {
-		baseURL.Path = basePath
-	} else {
-		baseURL.Path = basePath + relPath
+	relRawPath := (&url.URL{Path: relPath}).EscapedPath()
+	if kept, ok := pathKeepingEncodedSlashes(pathURL); ok {
+		relRawPath = kept
+		if relPath, err = url.PathUnescape(kept); err != nil {
+			return "", fmt.Errorf("invalid path: %w", err)
+		}
 	}
-	baseURL.RawPath = "" // let EscapedPath() derive from Path
+	// The base path goes as configured, in the escaped form url.Parse read it in.
+	basePath := strings.TrimSuffix(baseURL.Path, "/")
+	baseRawPath := strings.TrimSuffix(baseURL.EscapedPath(), "/")
+	if relPath == "/" {
+		baseURL.Path, baseURL.RawPath = basePath, baseRawPath
+	} else {
+		baseURL.Path, baseURL.RawPath = basePath+relPath, baseRawPath+relRawPath
+	}
+	// String() sends RawPath when it is a valid encoding of Path, and encodes Path otherwise.
 
 	// The base URL's query goes as configured and the path's after it, without the names the base
 	// URL's query or the reserved query set.
@@ -86,16 +100,45 @@ func joinURLPath(base, path, reservedQuery string) (string, error) {
 	return baseURL.String(), nil
 }
 
+// pathKeepingEncodedSlashes is pathURL's path, with a leading "/", as JoinURLPath sends a path that
+// holds an encoded slash: each segment between its literal slashes decoded and encoded again as every
+// path is, and an encoded slash inside it as "%2F". ok is false when the path holds no encoded slash,
+// and when a segment of its decoded form is a dot segment: such a path is resolved decoded, so an
+// encoded slash cannot hide a dot segment from the resolution ("..%2F" is "../").
+func pathKeepingEncodedSlashes(pathURL *url.URL) (string, bool) {
+	raw := pathURL.RawPath
+	if !strings.Contains(strings.ToUpper(raw), "%2F") || hasDotSegment(pathURL.Path) {
+		return "", false
+	}
+	segments := strings.Split("/"+strings.TrimPrefix(raw, "/"), "/")
+	for i, segment := range segments {
+		decoded, err := url.PathUnescape(segment)
+		if err != nil {
+			return "", false
+		}
+		segments[i] = strings.ReplaceAll((&url.URL{Path: decoded}).EscapedPath(), "/", "%2F")
+	}
+	return strings.Join(segments, "/"), true
+}
+
+// hasDotSegment reports whether path, a decoded path, has a "." or ".." segment.
+func hasDotSegment(path string) bool {
+	for _, segment := range strings.Split(path, "/") {
+		if segment == "." || segment == ".." {
+			return true
+		}
+	}
+	return false
+}
+
 // ResolveDotSegments is path, a decoded request path as url.URL.Path holds it, with its "." and ".."
 // segments resolved as JoinURLPath resolves them before the join, so a parser reads the request
 // off the path the node gets. A ".." that climbs to the root can leave the path starting with "//",
 // which url.Parse reads as a host, so the leading slashes are collapsed to one, as the REST listener
 // collapses a client's. A path with no dot segment is returned as it is.
 func ResolveDotSegments(path string) string {
-	for _, segment := range strings.Split(path, "/") {
-		if segment == "." || segment == ".." {
-			return "/" + strings.TrimLeft(resolveDotSegments("/"+strings.TrimPrefix(path, "/")), "/")
-		}
+	if hasDotSegment(path) {
+		return "/" + strings.TrimLeft(resolveDotSegments("/"+strings.TrimPrefix(path, "/")), "/")
 	}
 	return path
 }

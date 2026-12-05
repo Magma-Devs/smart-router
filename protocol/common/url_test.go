@@ -1,6 +1,7 @@
 package common
 
 import (
+	"net/url"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -225,6 +226,76 @@ func TestJoinURLPath(t *testing.T) {
 			description: "no dangling separator",
 		},
 		{
+			name:        "an encoded slash is sent as an encoded slash (MAG-5259)",
+			base:        "https://node.vendor.example/gateway/KEY",
+			path:        "/cosmos/bank/v1beta1/denoms_metadata/ibc%2F27394FB0?x=1",
+			wantURL:     "https://node.vendor.example/gateway/KEY/cosmos/bank/v1beta1/denoms_metadata/ibc%2F27394FB0?x=1",
+			description: "a node that keeps %2F inside its segment reads one segment, as the client wrote it",
+		},
+		{
+			name:        "a lowercase encoded slash is sent as %2F",
+			base:        "https://node.vendor.example/gateway/KEY",
+			path:        "/a%2fb",
+			wantURL:     "https://node.vendor.example/gateway/KEY/a%2Fb",
+			description: "the same byte, in the form the router encodes every path with",
+		},
+		{
+			name:        "the other escapes of a path with an encoded slash are encoded as every path is",
+			base:        "https://node.vendor.example/gateway/KEY",
+			path:        "/a%41%2Fb%20c/d%3Ae",
+			wantURL:     "https://node.vendor.example/gateway/KEY/aA%2Fb%20c/d:e",
+			description: "only the encoded slash is kept; %41 is A and : needs no escape, as without one",
+		},
+		{
+			name:        "an encoded slash that holds a dot segment is resolved as a slash",
+			base:        "https://node.vendor.example/gateway/KEY",
+			path:        "/x/..%2F..%2Fadmin",
+			wantURL:     "https://node.vendor.example/gateway/KEY/admin",
+			description: "decoded, the path has dot segments; it is resolved decoded and stays under the base path",
+		},
+		{
+			name:        "an encoded slash beside an encoded dot-dot is resolved as a slash",
+			base:        "https://node.vendor.example/gateway/KEY",
+			path:        "/%2E%2E%2Fadmin%2Fx",
+			wantURL:     "https://node.vendor.example/gateway/KEY/admin/x",
+			description: "a dot segment anywhere in the decoded path sends the whole path decoded",
+		},
+		{
+			name:        "dots that are no dot segment keep the encoded slash",
+			base:        "https://node.vendor.example/gateway/KEY",
+			path:        "/a..%2Fb",
+			wantURL:     "https://node.vendor.example/gateway/KEY/a..%2Fb",
+			description: "a.. is a segment name, not a dot segment",
+		},
+		{
+			name:        "leading encoded slashes stay path text on the configured host",
+			base:        "https://node.vendor.example/gateway/KEY",
+			path:        "/%2F%2Fother.example",
+			wantURL:     "https://node.vendor.example/gateway/KEY/%2F%2Fother.example",
+			description: "the host is the operator's; the encoded slashes go to the node inside the path",
+		},
+		{
+			name:        "an encoded slash after an authority stays path text on the configured host",
+			base:        "https://node.vendor.example/gateway/KEY",
+			path:        "//other.example/a%2Fb",
+			wantURL:     "https://node.vendor.example/gateway/KEY//other.example/a%2Fb",
+			description: "the authority is path text (MAG-3970), and the encoded slash in it is kept",
+		},
+		{
+			name:        "the base path's own encoded slash goes as configured",
+			base:        "https://node.vendor.example/gateway/K%2FEY",
+			path:        "/x",
+			wantURL:     "https://node.vendor.example/gateway/K%2FEY/x",
+			description: "a key in the node url's path can hold an encoded slash",
+		},
+		{
+			name:        "the base path's own encoded slash goes as configured with no request path",
+			base:        "https://node.vendor.example/gateway/K%2FEY/",
+			path:        "/",
+			wantURL:     "https://node.vendor.example/gateway/K%2FEY",
+			description: "the base path itself, as with any base path",
+		},
+		{
 			name:        "invalid base URL",
 			base:        "://invalid",
 			path:        "/path",
@@ -296,6 +367,16 @@ func TestNodeUrlRequestURL(t *testing.T) {
 			assert.Equal(t, tt.wantSent, nodeURL.AuthConfig.AddAuthPath(got), "with the auth-query added as the sender adds it")
 		})
 	}
+
+	t.Run("an encoded slash in the path reaches the request line as sent (MAG-5259)", func(t *testing.T) {
+		got, err := nodeURL.RequestURL("/cosmos/bank/v1beta1/denoms_metadata/ibc%2F27394FB0?network=testnet")
+		require.NoError(t, err)
+		sent, err := url.Parse(nodeURL.AuthConfig.AddAuthPath(got))
+		require.NoError(t, err)
+		assert.Equal(t, "gateway.example", sent.Host, "the host is the node url's")
+		assert.Equal(t, "/v1/cosmos/bank/v1beta1/denoms_metadata/ibc%2F27394FB0?network=mainnet&apikey=OPERATOR;tenant=ops", sent.RequestURI(),
+			"the request line an HTTP client writes for the URL the sender builds")
+	})
 
 	t.Run("no auth-query reserves nothing", func(t *testing.T) {
 		plain := &NodeUrl{Url: "https://gateway.example/v1"}

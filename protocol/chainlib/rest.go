@@ -83,7 +83,9 @@ func (apip *RestChainParser) ParseMsg(urlPath string, data []byte, connectionTyp
 	// The sender resolves the path's dot segments before it joins the path to the node url, plain or
 	// percent-encoded (common.JoinURLPath). The spec api, the broadcast check, the requested block and
 	// the path the message carries are all read off that resolved path, so the router handles the
-	// request as the api the node is asked for.
+	// request as the api the node is asked for. An encoded slash is the one difference: the node gets
+	// "%2F" as the client sent it (MAG-5259), and the spec api is matched with it read as "/", so a
+	// path that decodes to a write's path is handled as that write whatever the node reads.
 	if resolved := common.ResolveDotSegments(urlObj.Path); resolved != urlObj.Path {
 		urlObj.Path, urlObj.RawPath = resolved, ""
 		urlPath = urlObj.String()

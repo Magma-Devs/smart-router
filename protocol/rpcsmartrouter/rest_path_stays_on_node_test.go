@@ -61,6 +61,11 @@ func TestRESTRelay_ClientPathNeverChangesTheUpstreamHost(t *testing.T) {
 		{"network-path reference with userinfo", http.MethodGet, "//user:pass@" + otherHost},
 		{"absolute URL", http.MethodGet, "http://" + otherHost + "/x"},
 		{"write under a network-path reference", http.MethodPost, "//" + otherHost + "/cosmos/tx/v1beta1/txs"},
+		// An encoded slash is sent as sent (MAG-5259); it never makes the path an authority.
+		{"encoded slashes before a host", http.MethodGet, "/%2F%2F" + otherHost},
+		{"lowercase encoded slashes before a host, with a path", http.MethodGet, "/%2f%2f" + otherHost + "/x"},
+		{"a scheme with encoded slashes", http.MethodGet, "/http:%2F%2F" + otherHost + "/x"},
+		{"network-path reference with an encoded slash in its path", http.MethodGet, "//" + otherHost + "/a%2Fb"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var body []byte
@@ -90,7 +95,8 @@ func TestRESTRelay_ClientPathNeverChangesTheUpstreamHost(t *testing.T) {
 // above pins MAG-3970: the real parser and the real REST sender, given a node url with a path, a
 // query and an auth-query of its own, send a client's path under the node url's path with its dot
 // segments resolved, and send the node url's own parameters as configured whatever the client's
-// query repeats. received is what the node saw on the request line, auth-query included.
+// query repeats. A client's encoded slash reaches the node as "%2F" (MAG-5259). received is what the
+// node saw on the request line, auth-query included.
 func TestRESTRelay_ClientPathAndQueryStayUnderTheNodeURL(t *testing.T) {
 	ctx := context.Background()
 
@@ -143,6 +149,16 @@ func TestRESTRelay_ClientPathAndQueryStayUnderTheNodeURL(t *testing.T) {
 			name: "a parameter the auth-query sets goes as configured",
 			path: "/cosmos/bank/v1beta1/params?apikey=THEIRS&height=5",
 			want: "/gateway/KEY/cosmos/bank/v1beta1/params?network=mainnet&height=5&apikey=OPERATOR",
+		},
+		{
+			name: "an encoded slash reaches the node as sent (MAG-5259)",
+			path: "/cosmos/bank/v1beta1/denoms_metadata/ibc%2F27394FB0?x=1",
+			want: "/gateway/KEY/cosmos/bank/v1beta1/denoms_metadata/ibc%2F27394FB0?network=mainnet&x=1&apikey=OPERATOR",
+		},
+		{
+			name: "an encoded slash that holds dot segments is resolved as a slash",
+			path: "/cosmos/x/..%2F..%2Fadmin",
+			want: "/gateway/KEY/admin?network=mainnet&apikey=OPERATOR",
 		},
 		{
 			name: "a plain spec path keeps the node url's query and gets the auth-query",

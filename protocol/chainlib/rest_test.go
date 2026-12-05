@@ -512,3 +512,38 @@ func TestRestParseMsg_DotSegmentsAreReadAsTheNodeGetsThem(t *testing.T) {
 		})
 	}
 }
+
+// An encoded slash is read as "/" when the spec api is matched, and kept in the path the message
+// carries, which the sender sends to the node as the client wrote it (MAG-5259). A path that decodes
+// to the broadcast's path is the broadcast: the same api, the same write handling, as the decoded
+// path, whatever a node makes of the "%2F" it gets.
+func TestRestParseMsg_AnEncodedSlashIsMatchedAsASlashAndKeptForTheNode(t *testing.T) {
+	parser := cosmosHubRESTParser(t, true)
+	body := []byte(`{"tx_bytes":"CpIB","mode":"BROADCAST_MODE_SYNC"}`)
+	for _, tc := range []struct {
+		name, method, path, decoded string
+	}{
+		{"the broadcast with an encoded slash", http.MethodPost, "/cosmos/tx/v1beta1%2Ftxs", "/cosmos/tx/v1beta1/txs"},
+		{"the broadcast with a lowercase one and a query", http.MethodPost, "/cosmos%2ftx/v1beta1/txs?x=1", "/cosmos/tx/v1beta1/txs?x=1"},
+		{"a read with its block in the path", http.MethodGet, "/cosmos/base/tendermint/v1beta1%2Fblocks/244590", "/cosmos/base/tendermint/v1beta1/blocks/244590"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want, err := parser.ParseMsg(tc.decoded, body, tc.method, nil, extensionslib.ExtensionInfo{})
+			require.NoError(t, err)
+			got, err := parser.ParseMsg(tc.path, body, tc.method, nil, extensionslib.ExtensionInfo{})
+			require.NoError(t, err)
+			require.False(t, strings.HasPrefix(want.GetApi().GetName(), DefaultApiName), "the decoded path is a spec api")
+			require.Equal(t, want.GetApi().GetName(), got.GetApi().GetName())
+			require.Equal(t, want.GetApi().Category.Stateful, got.GetApi().Category.Stateful)
+			wantBlock, _ := want.RequestedBlock()
+			gotBlock, _ := got.RequestedBlock()
+			require.Equal(t, wantBlock, gotBlock)
+			wantRest, ok := want.GetRPCMessage().(*rpcInterfaceMessages.RestMessage)
+			require.True(t, ok)
+			gotRest, ok := got.GetRPCMessage().(*rpcInterfaceMessages.RestMessage)
+			require.True(t, ok)
+			require.Equal(t, wantRest.Broadcast, gotRest.Broadcast)
+			require.Equal(t, tc.path, gotRest.Path, "the message carries the client's path, encoded slash and all, for the sender")
+		})
+	}
+}
