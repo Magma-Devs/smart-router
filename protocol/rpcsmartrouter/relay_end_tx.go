@@ -57,7 +57,8 @@ var cosmosTxSubmitMethods = map[string]struct{}{
 }
 
 // readTransaction fills the transaction fields from the reply the client got, nil when it got none or
-// one over relayEndTxReplyLimit, and for an EVM submit from the signed transaction it sends. A batch
+// one over relayEndTxReplyLimit, and for an EVM submit from the signed transaction it sends. A REST
+// submit's hash comes from the request where its chain has a formula (restRequestTxHash). A batch
 // is not read: its reply answers several requests.
 func (e *relayEnd) readTransaction(protocolMessage chainlib.ProtocolMessage, reply []byte) {
 	if e.isBatch || protocolMessage == nil {
@@ -92,10 +93,18 @@ func (e *relayEnd) readTransaction(protocolMessage chainlib.ProtocolMessage, rep
 			}
 		}
 	case spectypes.APIInterfaceTendermintRPC, spectypes.APIInterfaceRest:
+		// Read on a write only: REST names the transaction query by events with the submit's path.
+		if !e.stateful {
+			return
+		}
+		// A REST submit's hash is computed from the request where its chain has a formula
+		// (MAG-5257), so a write nobody answered names its transaction too.
+		if e.apiInterface == spectypes.APIInterfaceRest {
+			e.txHash, _ = restRequestTxHash(e.chain, protocolMessage)
+		}
 		// A Cosmos node answers a refused transaction with a normal reply, so the outcome stays ok and
-		// the reply's code says whether the node took it. Read on a write only: REST names the
-		// transaction query by events with the submit's path.
-		if len(reply) == 0 || !e.stateful {
+		// the reply's code says whether the node took it.
+		if len(reply) == 0 {
 			return
 		}
 		tx, hash, found := cosmosTxOutcome(reply)
@@ -105,7 +114,8 @@ func (e *relayEnd) readTransaction(protocolMessage chainlib.ProtocolMessage, rep
 				e.txLog = relayEndText(cmp.Or(tx.Log, tx.RawLog))
 			}
 		}
-		if _, submit := cosmosTxSubmitMethods[strings.TrimPrefix(api.Name, "/")]; submit && isCosmosTxHash(hash) {
+		// The reply's hash only when the request's could not be computed.
+		if _, submit := cosmosTxSubmitMethods[strings.TrimPrefix(api.Name, "/")]; submit && isCosmosTxHash(hash) && e.txHash == "" {
 			e.txHash = hash
 		}
 	case spectypes.APIInterfaceGrpc:

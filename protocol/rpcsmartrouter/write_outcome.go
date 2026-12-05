@@ -539,7 +539,8 @@ var evmRawTxMethods = map[string]struct{}{
 //
 //   - EVM, evmRawTxMethods: keccak-256 of the raw transaction, 0x-hex, as the node reports it, and
 //     none for a ZKsync EIP-712 transaction, whose hash is not that (zkSyncEIP712TxType);
-//   - Solana, sendTransaction: the transaction's first signature, in base58.
+//   - Solana, sendTransaction: the transaction's first signature, in base58;
+//   - a REST submit: its chain's formula for the submit's path (restWriteTxHash, MAG-5257).
 //
 // Every other chain has no formula here yet, and its reply carries the no-hash sentence.
 func (rpcss *RPCSmartRouterServer) writeTxHash(protocolMessage chainlib.ProtocolMessage) string {
@@ -549,6 +550,14 @@ func (rpcss *RPCSmartRouterServer) writeTxHash(protocolMessage chainlib.Protocol
 	api := protocolMessage.GetApi()
 	if api == nil {
 		return ""
+	}
+	if collection := protocolMessage.GetApiCollection(); collection != nil && collection.CollectionData.ApiInterface == spectypes.APIInterfaceRest {
+		var chainID string
+		if rpcss.listenEndpoint != nil {
+			chainID = rpcss.listenEndpoint.ChainID
+		}
+		hash, _ := restRequestTxHash(chainID, protocolMessage)
+		return hash
 	}
 	_, evmRawTx := evmRawTxMethods[api.Name]
 	switch {
