@@ -88,6 +88,9 @@ type RPCSmartRouterServer struct {
 	// serveCtx is the context ServeRPCRequests runs under: it ends with the router. A read's
 	// deciding attempt, detached from the read (decidingAttemptContext), ends with it.
 	serveCtx context.Context
+	// decidingSlots holds, per provider, the one read's deciding attempt that may run on after its
+	// read at a time.
+	decidingSlots decidingAttemptSlots
 
 	chainParser          chainlib.ChainParser
 	chainState           *chainstate.ChainState // MAG-2160 (Topic C): per-chain consensus tip — replaces the global ChainTracker, the estimator, and the atomic
@@ -2865,7 +2868,7 @@ func (rpcss *RPCSmartRouterServer) ProcessRelaySend(ctx context.Context, protoco
 	usedProviders.SetChainID(rpcss.listenEndpoint.ChainID)
 	// A read whose attempts all met such a fault makes one more attempt past its limits, when a
 	// provider not yet asked could take it (relaycore.DecidingAttemptGate).
-	ctx = withReadDecidingAttemptGate(ctx, rpcss.newReadDecidingAttemptGate(ctx, protocolMessage, usedProviders))
+	ctx = relaycore.WithDecidingAttemptGate(ctx, rpcss.newReadDecidingAttemptGate(ctx, protocolMessage, usedProviders))
 	if rpcss.listenEndpoint.ApiInterface == spectypes.APIInterfaceGrpc {
 		ctx = context.WithValue(ctx, grpcRequestHealthKey{}, &routersession.RequestEndpointHealth{})
 	}
@@ -2963,13 +2966,19 @@ func (rpcss *RPCSmartRouterServer) ProcessRelaySend(ctx context.Context, protoco
 			return relayProcessor, task.Err
 		}
 		utils.FormatTrace("[RPCSmartRouterServer] ProcessRelaySend - task", utils.LogAttr("GUID", ctx), utils.LogAttr("numOfEndpoints", task.NumOfProviders))
+		// The deciding attempt's dispatch carries its own mark, so no other dispatch of the request
+		// is taken for it (withDecidingDispatch).
+		taskCtx := ctx
+		if task.DecidingAttempt {
+			taskCtx = withDecidingDispatch(ctx)
+		}
 		err := sendRelayTaskWithConsistencyFallback(
-			ctx,
+			taskCtx,
 			stateMachine.GetSelection(),
 			consistencyFallback,
 			relayProcessor.GetUsedProviders(),
 			func() error {
-				return rpcss.sendRelayToEndpoint(ctx, task.NumOfProviders, task.RelayState, relayProcessor, consistencyFallback, task.Analytics)
+				return rpcss.sendRelayToEndpoint(taskCtx, task.NumOfProviders, task.RelayState, relayProcessor, consistencyFallback, task.Analytics)
 			},
 		)
 
@@ -3897,14 +3906,17 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 
 	// A read's deciding attempt runs detached from the read: the read answers its client one attempt
 	// window after sending it, and the attempt goes on to its own budget so that its outcome still
-	// settles the faults held for the read (decidingAttemptContext).
-	decidingAttempt := readDecidingAttemptGateOf(ctx).takeDecidingDispatch()
+	// settles the faults held for the read (decidingAttemptContext). One per provider at a time
+	// (decidingAttemptSlots); a deciding attempt that finds its provider's slot taken (another read
+	// took it since this one's gate was asked) goes out as an ordinary attempt, ending with its read.
+	decidingAttempt := isDecidingDispatch(ctx)
 
 	// Launch goroutines for each direct RPC endpoint (parallel relay pattern)
 	for endpointAddress, sessionInfo := range sessions {
 		go func(endpointAddress string, sessionInfo *routersession.SessionInfo) {
 			goroutineCtx, goroutineCtxCancel := relayContext(ctx, selection, statefulDeliveryLinger)
-			if decidingAttempt {
+			detached := decidingAttempt && rpcss.decidingSlots.take(endpointAddress)
+			if detached {
 				goroutineCtxCancel()
 				goroutineCtx, goroutineCtxCancel = rpcss.decidingAttemptContext(ctx)
 			}
@@ -3954,6 +3966,11 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 				// Close context
 				goroutineCtxCancel()
 			}()
+			// Deferred after SetResponse's, so it runs first: the provider's slot is free again by the
+			// time this attempt's result reaches its read.
+			if detached {
+				defer rpcss.decidingSlots.release(endpointAddress)
+			}
 
 			apiMethod := chainMessage.GetApi().Name
 

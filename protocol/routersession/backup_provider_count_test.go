@@ -55,7 +55,7 @@ func TestUntriedProvidersForRequest(t *testing.T) {
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, createNamedPairingList("primary-a", "primary-b"), backups))
 	ctx := context.Background()
 	untried := func(addon string, tried ...string) ([]string, []string, bool) {
-		primaries, backups, backupTried := csm.UntriedProvidersForRequest(addon, nil, "", tried, ctx)
+		primaries, backups, backupTried := csm.UntriedProvidersForRequest(addon, nil, "", tried, nil, ctx)
 		slices.Sort(primaries)
 		return primaries, backups, backupTried
 	}
@@ -84,4 +84,12 @@ func TestUntriedProvidersForRequest(t *testing.T) {
 	csm.lock.Unlock()
 	_, backupsLeft, _ = untried("", "primary-a", "primary-b")
 	require.Empty(t, backupsLeft, "a backup blocked this epoch is not a candidate")
+	csm.lock.Lock()
+	delete(csm.blockedBackupProviders, "backup-a")
+	csm.lock.Unlock()
+
+	primaries, backupsLeft, backupTried = csm.UntriedProvidersForRequest("", nil, "", []string{"primary-a"}, []string{"primary-b", "backup-a"}, ctx)
+	require.Empty(t, primaries, "a busy primary is not offered")
+	require.Empty(t, backupsLeft, "nor a busy backup")
+	require.False(t, backupTried, "and a busy backup is not one the request reached")
 }

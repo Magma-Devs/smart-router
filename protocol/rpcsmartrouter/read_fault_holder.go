@@ -210,29 +210,63 @@ type readDecidingAttemptGate struct {
 	protocolMessage chainlib.ProtocolMessage
 	usedProviders   *routersession.UsedProviders
 	holder          *readFaultHolder
-	// decidingDispatch is set by Aim and taken by the dispatch that follows it, so the relay path
-	// sends the deciding attempt detached from the read (takeDecidingDispatch).
-	decidingDispatch atomic.Bool
+	slots           *decidingAttemptSlots
 }
 
-type readDecidingAttemptGateKey struct{}
+type decidingDispatchKey struct{}
 
-// withReadDecidingAttemptGate gives a client request its gate, both as the state machine's
-// relaycore.DecidingAttemptGate and for the relay path (readDecidingAttemptGateOf).
-func withReadDecidingAttemptGate(ctx context.Context, gate *readDecidingAttemptGate) context.Context {
-	return relaycore.WithDecidingAttemptGate(context.WithValue(ctx, readDecidingAttemptGateKey{}, gate), gate)
+// withDecidingDispatch marks the context of the one dispatch that sends a read's deciding attempt
+// (relaycore.RelayStateSendInstructions.DecidingAttempt). The mark rides on that dispatch, not on
+// the request, so no other dispatch of the request can carry it.
+func withDecidingDispatch(ctx context.Context) context.Context {
+	return context.WithValue(ctx, decidingDispatchKey{}, true)
 }
 
-// readDecidingAttemptGateOf is the request's gate, nil when it has none.
-func readDecidingAttemptGateOf(ctx context.Context) *readDecidingAttemptGate {
-	gate, _ := ctx.Value(readDecidingAttemptGateKey{}).(*readDecidingAttemptGate)
-	return gate
+// isDecidingDispatch reports whether ctx is the context of a read's deciding attempt's dispatch.
+func isDecidingDispatch(ctx context.Context) bool {
+	deciding, _ := ctx.Value(decidingDispatchKey{}).(bool)
+	return deciding
 }
 
-// takeDecidingDispatch reports whether the dispatch being made is the request's deciding attempt,
-// once: Aim marks it just before the state machine asks for it.
-func (g *readDecidingAttemptGate) takeDecidingDispatch() bool {
-	return g != nil && g.decidingDispatch.CompareAndSwap(true, false)
+// decidingAttemptSlots holds, per provider, the one read's deciding attempt that may run on after its
+// read at a time (decidingAttemptContext). A decision needs one answer from a provider, so a second
+// deciding attempt to a provider already running one is not sent: the read is decided without it,
+// as a read with nobody left to ask is. The zero value is ready to use.
+type decidingAttemptSlots struct {
+	mu   sync.Mutex
+	busy map[string]struct{}
+}
+
+// take reserves provider's slot and reports whether it was free.
+func (s *decidingAttemptSlots) take(provider string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, taken := s.busy[provider]; taken {
+		return false
+	}
+	if s.busy == nil {
+		s.busy = map[string]struct{}{}
+	}
+	s.busy[provider] = struct{}{}
+	return true
+}
+
+// release frees provider's slot.
+func (s *decidingAttemptSlots) release(provider string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.busy, provider)
+}
+
+// busyProviders is the providers whose slot is taken.
+func (s *decidingAttemptSlots) busyProviders() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	providers := make([]string, 0, len(s.busy))
+	for provider := range s.busy {
+		providers = append(providers, provider)
+	}
+	return providers
 }
 
 // newReadDecidingAttemptGate is the gate of the request whose context is ctx, with its
@@ -244,45 +278,52 @@ func (rpcss *RPCSmartRouterServer) newReadDecidingAttemptGate(ctx context.Contex
 		protocolMessage: protocolMessage,
 		usedProviders:   usedProviders,
 		holder:          readFaultHolderOf(ctx),
+		slots:           &rpcss.decidingSlots,
 	}
 }
 
-// untried is the providers not yet asked for the request that could take it, by tier, and whether
-// the request has reached the backup tier (ConsumerSessionManager.UntriedProvidersForRequest).
-func (g *readDecidingAttemptGate) untried() (primaries, backups []string, backupTried bool) {
+// untried is the providers not yet asked for the request that could take it, by tier, leaving out
+// the ones running another read's deciding attempt, and whether the request has reached the backup
+// tier (ConsumerSessionManager.UntriedProvidersForRequest). busy is the providers left out.
+func (g *readDecidingAttemptGate) untried() (primaries, backups []string, backupTried bool, busy []string) {
 	if g.sessionManager == nil {
-		return nil, nil, false
+		return nil, nil, false, nil
 	}
-	return g.sessionManager.UntriedProvidersForRequest(chainlib.GetAddon(g.protocolMessage),
+	busy = g.slots.busyProviders()
+	primaries, backups, backupTried = g.sessionManager.UntriedProvidersForRequest(chainlib.GetAddon(g.protocolMessage),
 		common.GetExtensionNames(g.protocolMessage.GetExtensions()), g.protocolMessage.GetApi().GetName(),
-		g.usedProviders.AllUnwantedAddresses(), g.ctx)
+		g.usedProviders.AllUnwantedAddresses(), busy, g.ctx)
+	return primaries, backups, backupTried, busy
 }
 
 // Open: a read may make its deciding attempt when every failure so far is a fault its
-// readFaultHolder holds, none has been answered, and a provider not yet asked could take it now.
+// readFaultHolder holds, none has been answered, and a provider not yet asked, and not running
+// another read's deciding attempt, could take it now.
 func (g *readDecidingAttemptGate) Open() bool {
 	if !g.holder.onlyHeldFaults() {
 		return false
 	}
-	primaries, backups, _ := g.untried()
+	primaries, backups, _, _ := g.untried()
 	return len(primaries)+len(backups) > 0
 }
 
-// Aim marks the dispatch that follows as the deciding attempt (takeDecidingDispatch), and sends it
-// to the backup tier when the request has asked primaries only and a backup could take it: the
-// primaries not yet asked are set aside for the request, so selection, which offers primaries
-// first, offers the backups. Otherwise selection picks as usual, from the tier the request is in.
+// Aim sends the deciding attempt to the backup tier when the request has asked primaries only and a
+// backup could take it: the primaries not yet asked are set aside for the request, so selection,
+// which offers primaries first, offers the backups. Otherwise selection picks as usual, from the
+// tier the request is in. Providers running another read's deciding attempt are set aside too.
 func (g *readDecidingAttemptGate) Aim() {
-	g.decidingDispatch.Store(true)
-	primaries, backups, backupTried := g.untried()
-	if backupTried || len(backups) == 0 || len(primaries) == 0 {
-		return
+	primaries, backups, backupTried, busy := g.untried()
+	setAside := busy
+	if !backupTried && len(backups) > 0 {
+		setAside = append(setAside, primaries...)
 	}
 	keys := []routersession.RouterKey{routersession.NewRouterKeyFromExtensions(g.protocolMessage.GetExtensions()), routersession.GetEmptyRouterKey()}
-	for _, primary := range primaries {
+	for _, provider := range setAside {
 		for _, key := range keys {
-			g.usedProviders.AddUnwantedAddresses(primary, key)
+			g.usedProviders.AddUnwantedAddresses(provider, key)
 		}
 	}
-	utils.FormatDebug("deciding attempt goes to the backup tier", utils.LogAttr("primariesSetAside", primaries), utils.LogAttr("GUID", g.ctx))
+	if len(setAside) > 0 {
+		utils.FormatDebug("deciding attempt: providers set aside", utils.LogAttr("setAside", setAside), utils.LogAttr("GUID", g.ctx))
+	}
 }

@@ -124,6 +124,14 @@ func startFailedReplyRouterWithEndpoints(t *testing.T, iface failedReplyInterfac
 // names. The endpoints are the primaries' and then the backups', in the order given.
 func startFailedReplyRouterWithTiers(t *testing.T, iface failedReplyInterface, primaryURLs, backupURLs []string) (func() failedReplyClientRead, []*routersession.Endpoint) {
 	t.Helper()
+	send, endpoints, _ := startFailedReplyRouterWithServer(t, iface, primaryURLs, backupURLs)
+	return send, endpoints
+}
+
+// startFailedReplyRouterWithServer is startFailedReplyRouterWithTiers that also returns the router,
+// for a test that reads its state.
+func startFailedReplyRouterWithServer(t *testing.T, iface failedReplyInterface, primaryURLs, backupURLs []string) (func() failedReplyClientRead, []*routersession.Endpoint, *RPCSmartRouterServer) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
@@ -201,7 +209,7 @@ func startFailedReplyRouterWithTiers(t *testing.T, iface failedReplyInterface, p
 			nodeError:   response.Header.Get(common.IDENTIFIED_NODE_ERROR_HEADER),
 			header:      response.Header,
 		}
-	}, endpoints
+	}, endpoints, server
 }
 
 // answeringUpstream answers every request with status, body and Content-Type.

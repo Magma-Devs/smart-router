@@ -160,10 +160,12 @@ func TestDecidingAttempt_EndsTheReadAfterOneAttemptWindow(t *testing.T) {
 	require.NoError(t, err)
 	first := <-tasks
 	require.False(t, first.IsDone(), "the first attempt")
+	require.False(t, first.DecidingAttempt)
 
 	checker.results <- struct{}{} // the attempts so far came back, at the limits
 	deciding := <-tasks
 	require.False(t, deciding.IsDone(), "the deciding attempt")
+	require.True(t, deciding.DecidingAttempt, "the instruction that sends it says so")
 	sent := time.Now()
 	require.Equal(t, int32(1), gate.aims.Load())
 

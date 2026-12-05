@@ -1,10 +1,12 @@
 package rpcsmartrouter
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -14,6 +16,7 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/relaycore"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils/rand"
 )
@@ -348,7 +351,7 @@ func TestRead_ALateDecidingAnswerCountsTheHeldFaults(t *testing.T) {
 	jsonRPC := jsonRPCReadInterface()
 	answer := `{"jsonrpc":"2.0","id":77,"result":"0x10"}`
 	var primaryHits, backupHits atomic.Int64
-	send, endpoints := startFailedReplyRouterWithTiers(t, jsonRPC,
+	send, endpoints, server := startFailedReplyRouterWithServer(t, jsonRPC,
 		upstreams(t, 4, refusalReply{http.StatusOK, jsonRPCInternalError}, &primaryHits),
 		[]string{delayedUpstream(t, 700*time.Millisecond, refusalReply{http.StatusOK, answer}, &backupHits)})
 	primaries := endpoints[:4]
@@ -368,6 +371,7 @@ func TestRead_ALateDecidingAnswerCountsTheHeldFaults(t *testing.T) {
 		require.Contains(t, clientRead.body, `"code":-32603`, "read %d: the client gets the primaries' error, not the late answer", read)
 		require.Eventually(t, func() bool { return backupHits.Load() == read }, 5*time.Second, 10*time.Millisecond,
 			"read %d: the deciding attempt's answer comes late", read)
+		waitForDecidingAttempts(t, server)
 		if read < threshold {
 			for i, primary := range primaries {
 				require.True(t, primary.IsEnabled(), "read %d: primary %d is not benched before --bench-after", read, i)
@@ -393,7 +397,7 @@ func TestRead_ASilentBackupIsBenchedByItsDecidingAttempts(t *testing.T) {
 	jsonRPC := jsonRPCReadInterface()
 	var primaryHits atomic.Int64
 	var backupArrivals, backupGaveUp atomic.Int32
-	send, endpoints := startFailedReplyRouterWithTiers(t, jsonRPC,
+	send, endpoints, server := startFailedReplyRouterWithServer(t, jsonRPC,
 		upstreams(t, 4, refusalReply{http.StatusOK, jsonRPCInternalError}, &primaryHits),
 		[]string{silentUpstream(t, &backupArrivals, &backupGaveUp)})
 	backup := endpoints[4]
@@ -403,6 +407,7 @@ func TestRead_ASilentBackupIsBenchedByItsDecidingAttempts(t *testing.T) {
 		require.Less(t, time.Since(started), decidingAttemptWindowBound, "read %d: the client is answered at the window", read)
 		require.Eventually(t, func() bool { return backupGaveUp.Load() == read }, 5*time.Second, 10*time.Millisecond,
 			"read %d: the deciding attempt runs to its budget", read)
+		waitForDecidingAttempts(t, server)
 	}
 	require.Eventually(t, func() bool { return !backup.IsEnabled() }, 5*time.Second, 10*time.Millisecond,
 		"the silent backup is benched at --bench-after")
@@ -514,4 +519,109 @@ func TestRead_OnlyTheDecidingAttemptOutlivesTheRead(t *testing.T) {
 	require.Equal(t, int32(1), silentArrivals.Load())
 	require.Eventually(t, func() bool { return silentCutOff.Load() == 1 }, 5*time.Second, 5*time.Millisecond)
 	require.Less(t, time.Since(answeredAt), time.Second, "the silent primary's attempt is cut off with the read, not at its 5 s budget")
+}
+
+// waitForDecidingAttempts waits until no read's deciding attempt is running on server, so the next
+// read can make its own.
+func waitForDecidingAttempts(t *testing.T, server *RPCSmartRouterServer) {
+	t.Helper()
+	require.Eventually(t, func() bool { return len(server.decidingSlots.busyProviders()) == 0 }, 10*time.Second, 5*time.Millisecond,
+		"a deciding attempt is still running")
+}
+
+// TestRead_OneDecidingAttemptAtATimePerProvider: four primaries fault and the backup never answers.
+// The first read's deciding attempt runs on at the backup to its budget. While it does, no other
+// read sends the backup a deciding attempt: they end at the retry limit, as they did before there
+// was one, and the router's goroutines stay flat.
+func TestRead_OneDecidingAttemptAtATimePerProvider(t *testing.T) {
+	rand.InitRandomSeed()
+	withProcessingBudget(t, 3*time.Second)
+	benchAfter(t, 1)
+	jsonRPC := jsonRPCReadInterface()
+	var primaryHits atomic.Int64
+	var backupArrivals, backupGaveUp atomic.Int32
+	send, endpoints, server := startFailedReplyRouterWithServer(t, jsonRPC,
+		upstreams(t, 4, refusalReply{http.StatusOK, jsonRPCInternalError}, &primaryHits),
+		[]string{silentUpstream(t, &backupArrivals, &backupGaveUp)})
+	relayEnds := captureRelayEnds(t)
+
+	send()
+	require.Equal(t, int32(1), backupArrivals.Load(), "the first read's deciding attempt")
+	goroutinesAfterFirst := runtime.NumGoroutine()
+
+	const more = 30
+	started := time.Now()
+	for read := 1; read <= more; read++ {
+		clientRead := send()
+		require.Equal(t, "ErrorToleranceExceeded", relayEndStopReason(t, relayEnds, clientRead),
+			"read %d: the backup is running a deciding attempt, so the read ends at the retry limit", read)
+	}
+	require.Less(t, time.Since(started), 3*time.Second, "the reads ran while the first deciding attempt did")
+	require.Equal(t, int32(1), backupArrivals.Load(), "one deciding attempt at the backup at a time")
+	require.Less(t, runtime.NumGoroutine()-goroutinesAfterFirst, 20, "no attempt piles up behind it")
+	require.Equal(t, int64(4*(more+1)), primaryHits.Load())
+
+	// The deciding attempt ends on its budget and counts against the backup; its slot is free again.
+	require.Eventually(t, func() bool { return !endpoints[4].IsEnabled() }, 10*time.Second, 10*time.Millisecond,
+		"the backup is counted for running out of budget")
+	require.Equal(t, int32(1), backupGaveUp.Load())
+	waitForDecidingAttempts(t, server)
+}
+
+// TestDecidingDispatchMark: the mark rides on the deciding attempt's own dispatch, not on its
+// request: a context the mark was not added to does not carry it.
+func TestDecidingDispatchMark(t *testing.T) {
+	request := withReadFaultHolder(context.Background())
+	require.False(t, isDecidingDispatch(request))
+	require.True(t, isDecidingDispatch(withDecidingDispatch(request)))
+	require.False(t, isDecidingDispatch(request), "the request's own context is unmarked")
+}
+
+// TestDecidingAttemptSlots: one slot per provider, free again once released.
+func TestDecidingAttemptSlots(t *testing.T) {
+	var slots decidingAttemptSlots
+	require.True(t, slots.take("a"))
+	require.False(t, slots.take("a"), "one deciding attempt per provider")
+	require.True(t, slots.take("b"), "another provider has its own")
+	require.ElementsMatch(t, []string{"a", "b"}, slots.busyProviders())
+	slots.release("a")
+	require.True(t, slots.take("a"))
+}
+
+// TestDecidingAttemptGate_LeavesBusyProvidersOut: a provider running another read's deciding attempt
+// is not offered to this read's: Aim sets it aside for the request, and when every provider left is
+// busy, the gate does not open.
+func TestDecidingAttemptGate_LeavesBusyProvidersOut(t *testing.T) {
+	rand.InitRandomSeed()
+	jsonRPC := jsonRPCReadInterface()
+	var hits atomic.Int64
+	fault := refusalReply{http.StatusOK, jsonRPCInternalError}
+	_, _, server := startFailedReplyRouterWithServer(t, jsonRPC, upstreams(t, 4, fault, &hits), upstreams(t, 2, fault, &hits))
+	const busyBackup, freeBackup = "upstream-5", "upstream-6"
+
+	newGate := func() (*readDecidingAttemptGate, *routersession.UsedProviders) {
+		ctx := withReadFaultHolder(context.Background())
+		protocolMessage := refusalTestProtocolMessage(t, ctx, server.chainParser, []byte(jsonRPC.body))
+		used := routersession.NewUsedProviders(protocolMessage)
+		for _, primary := range []string{"upstream-1", "upstream-2", "upstream-3", "upstream-4"} {
+			used.AddUnwantedAddresses(primary, routersession.NewRouterKeyFromExtensions(protocolMessage.GetExtensions()))
+		}
+		readFaultHolderOf(ctx).hold(func() {})
+		return server.newReadDecidingAttemptGate(ctx, protocolMessage, used), used
+	}
+
+	require.True(t, server.decidingSlots.take(busyBackup))
+	gate, used := newGate()
+	require.True(t, gate.Open(), "the free backup can take the deciding attempt")
+	gate.Aim()
+	require.Contains(t, used.AllUnwantedAddresses(), busyBackup, "the busy backup is set aside")
+	require.NotContains(t, used.AllUnwantedAddresses(), freeBackup)
+
+	require.True(t, server.decidingSlots.take(freeBackup))
+	gate, _ = newGate()
+	require.False(t, gate.Open(), "every provider left is running a deciding attempt")
+	server.decidingSlots.release(busyBackup)
+	server.decidingSlots.release(freeBackup)
+	gate, _ = newGate()
+	require.True(t, gate.Open(), "free again once released")
 }

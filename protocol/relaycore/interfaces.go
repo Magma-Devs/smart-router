@@ -65,6 +65,9 @@ type RelayStateSendInstructions struct {
 	// on the Done instruction so the request's final log line can say why there was no further
 	// attempt. Empty on a non-Done instruction.
 	StopReason string
+	// DecidingAttempt marks the instruction that sends a read's deciding attempt
+	// (DecidingAttemptGate), so the relay path can tell that dispatch from every other one.
+	DecidingAttempt bool
 }
 
 func (rssi *RelayStateSendInstructions) IsDone() bool {
@@ -214,9 +217,9 @@ type DecidingAttemptGate interface {
 	// Open reports whether the request may make its deciding attempt now. The state machine asks
 	// it only when a completed attempt's decision stops at the limits.
 	Open() bool
-	// Aim is called once, just before the deciding attempt is sent, so it goes to a tier the
-	// request has not reached when there is one: past primaries that would fail alike, to the
-	// backups.
+	// Aim is called once, just before the instruction that sends the deciding attempt
+	// (RelayStateSendInstructions.DecidingAttempt), so it goes to a tier the request has not
+	// reached when there is one: past primaries that would fail alike, to the backups.
 	Aim()
 }
 
