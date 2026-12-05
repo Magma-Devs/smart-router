@@ -148,9 +148,11 @@ func restRefusal(err error) (reply restRouterReply, ok bool) {
 // restRouterReplyFor is the router's own reply to a request no node's answer settled, by the first of
 // these that applies:
 //
-//   - a write that may have run: OUTCOME_UNKNOWN, never anything that could read as "not sent". Its
-//     sentence is the router's own for the write, as before; the write's outcome headers and Part
-//     I's sentence are the write chapter's (ticket 5256);
+//   - a write that may have run: OUTCOME_UNKNOWN, never anything that could read as "not sent". The
+//     router states every REST write's verdict itself and hands its reply over ready, Part I's
+//     sentence and the outcome headers on it (rpcsmartrouter's writeOutcomeReply, MAG-5256), so this
+//     answers only an unclear write that reaches the listener without one, with the router's own
+//     sentence;
 //   - no provider answered (the relay's no-answer verdict): NO_PROVIDER_ANSWER, 502 or 504;
 //   - cross-validation could not be staffed: NO_PROVIDERS, 503; the providers did not agree, or too
 //     few answered: NO_PROVIDER_ANSWER at the relay's status;

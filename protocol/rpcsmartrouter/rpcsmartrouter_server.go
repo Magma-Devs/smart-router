@@ -2414,12 +2414,12 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 
 	// Both failure returns below ask the same question, and the answer cannot differ between them.
 	// Memoised so the results snapshot and its two locks are taken once.
-	// nil when the write's outcome is known, otherwise the error naming why it is not. REST's and
-	// GraphQL's: a JSON-RPC or Tendermint RPC write states its verdict itself (verdictOfWrite), and a
-	// reply that verdict leaves to the node goes back as it came, never as the unclear reply. Defense
-	// in depth: no reply the verdict forwards is one unclearWriteOutcomeFor finds unclear, since a
-	// status that may have reached the node is read by its status, so the guard changes no reply
-	// today; it keeps a future rule from putting REST's reply on such a write.
+	// nil when the write's outcome is known, otherwise the error naming why it is not. GraphQL's: a
+	// JSON-RPC, Tendermint RPC or REST write states its verdict itself (verdictOfWrite), and a reply
+	// that verdict leaves to the node goes back as it came, never as the unclear reply. Defense in
+	// depth: no reply the verdict forwards is one unclearWriteOutcomeFor finds unclear, since a status
+	// that may have reached the node is read by its status, so the guard changes no reply today; it
+	// keeps a future rule from putting the unclear reply on such a write.
 	var unknownWriteOnce sync.Once
 	var unknownWriteAnswer *unclearWriteError
 	unknownWrite := func() *unclearWriteError {
@@ -2431,14 +2431,14 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 		})
 		return unknownWriteAnswer
 	}
-	// A JSON-RPC or Tendermint RPC write states its verdict itself (MAG-5232, write_outcome.go), in
-	// place of unknownWrite, which stays REST's and GraphQL's.
+	// A JSON-RPC, Tendermint RPC or REST write states its verdict itself (MAG-5232, MAG-5256,
+	// write_outcome.go), in place of unknownWrite, which stays GraphQL's.
 	var writeVerdictOnce sync.Once
 	var writeVerdictAnswer writeVerdict
 	var hasWriteVerdict bool
 	verdictOfWrite := func() (writeVerdict, bool) {
 		writeVerdictOnce.Do(func() {
-			writeVerdictAnswer, hasWriteVerdict = writeVerdictFor(protocolMessage, relayProcessor, rpcss.directRelayChainScope())
+			writeVerdictAnswer, hasWriteVerdict = writeVerdictFor(protocolMessage, relayProcessor, rpcss.directRelayChainScope(), rpcss.listenEndpoint.ChainID)
 		})
 		return writeVerdictAnswer, hasWriteVerdict
 	}
@@ -2512,8 +2512,9 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 		// say what was tried. unknownWrite is true only for a processor that dispatched, so the
 		// processor is never nil there.
 		//
-		// A JSON-RPC or Tendermint RPC write gets the router's reply that states its verdict: unknown
-		// when a copy it dispatched is still silent, not sent when none was dispatched (MAG-5232).
+		// A JSON-RPC, Tendermint RPC or REST write gets the router's reply that states its verdict:
+		// unknown when a copy it dispatched is still silent, not sent when none was dispatched
+		// (MAG-5232, MAG-5256).
 		if verdict, ok := verdictOfWrite(); ok {
 			dispatched := relayProcessor.GetUsedProviders().SessionsDispatched()
 			if dispatched == 0 {
@@ -2681,9 +2682,9 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 	// Safe to hoist: unclearWriteOutcomeFor returns nil unless this is a stateful relay with no
 	// successes, so a served write and every read are unaffected.
 	//
-	// A JSON-RPC or Tendermint RPC write states its verdict (MAG-5232): an unknown or not-sent write
-	// gets the router's reply, and a rejected one the node's best-ranked reply as it came, with
-	// Router-Write-Outcome and Router-Tx-Hash.
+	// A JSON-RPC, Tendermint RPC or REST write states its verdict (MAG-5232, MAG-5256): an unknown or
+	// not-sent write gets the router's reply, and a rejected one the node's best-ranked reply as it
+	// came, with Router-Write-Outcome and Router-Tx-Hash.
 	if verdict, ok := verdictOfWrite(); ok {
 		if verdict.outcome == writeOutcomeRejected {
 			stampWriteOutcome(returnedResult, writeOutcomeRejected, rpcss.writeTxHash(protocolMessage))

@@ -199,17 +199,22 @@ func TestRESTListener_WriteOutcome(t *testing.T) {
 				require.Equal(t, chainlib.RouterReplyOutcomeUnknown.Name, envelope.Error.Data["router_error"])
 				require.NotEmpty(t, envelope.Error.Data["guid"])
 				require.Equal(t, response.Header.Get(common.GUID_HEADER_NAME), envelope.Error.Data["guid"])
-				require.Contains(t, envelope.Error.Message, "transaction status unclear")
-				require.Contains(t, envelope.Error.Message, "may already have been submitted")
-				require.Contains(t, envelope.Error.Message, "verify on-chain before resubmitting")
+				// Part I's sentence and the outcome header (MAG-5256): the router's reason is its own
+				// log's (relay_end), not the client's.
+				require.Equal(t, unknownWriteMessage(""), envelope.Error.Message)
+				require.Equal(t, writeOutcomeUnknown, envelope.Error.Data["write_outcome"])
+				require.Equal(t, writeOutcomeUnknown, response.Header.Get(common.WRITE_OUTCOME_HEADER_NAME))
 				require.NotContains(t, envelope.Error.Message, "failed")
 			} else if tc.method == http.MethodGet {
 				// A read has no unclear outcome: the upstream's answer goes back as is (MAG-4481).
 				require.Equal(t, tc.status, response.StatusCode)
 				require.JSONEq(t, tc.body, string(body))
 			} else {
+				// A bare caller status and a write the chain took go back as they came, with no
+				// outcome header while the chain's REST write rows have not shipped (MAG-5256).
 				require.Equal(t, tc.status, response.StatusCode)
 				require.JSONEq(t, tc.body, string(body))
+				require.Empty(t, response.Header.Get(common.WRITE_OUTCOME_HEADER_NAME))
 			}
 			if tc.hang {
 				select {
