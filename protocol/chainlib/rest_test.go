@@ -512,3 +512,40 @@ func TestRestParseMsg_DotSegmentsAreReadAsTheNodeGetsThem(t *testing.T) {
 		})
 	}
 }
+
+// An encoded slash is read as "/": the spec api, the write handling and the requested block are the
+// decoded path's, and the sender sends the node that decoded path (common.JoinURLPath), so the router
+// and the node read one path (MAG-5259). A path that decodes to the broadcast's path is the broadcast.
+// supply/ibc%2FX is the decoded supply/ibc/X, an unlisted read, never the spec's disabled
+// supply/{denom}, which a node that kept "%2F" inside the segment would serve.
+func TestRestParseMsg_AnEncodedSlashIsReadAsASlash(t *testing.T) {
+	parser := cosmosHubRESTParser(t, true)
+	body := []byte(`{"tx_bytes":"CpIB","mode":"BROADCAST_MODE_SYNC"}`)
+	for _, tc := range []struct {
+		name, method, path, decoded string
+		listed                      bool
+	}{
+		{"the broadcast with an encoded slash", http.MethodPost, "/cosmos/tx/v1beta1%2Ftxs", "/cosmos/tx/v1beta1/txs", true},
+		{"the broadcast with a lowercase one and a query", http.MethodPost, "/cosmos%2ftx/v1beta1/txs?x=1", "/cosmos/tx/v1beta1/txs?x=1", true},
+		{"a read with its block in the path", http.MethodGet, "/cosmos/base/tendermint/v1beta1%2Fblocks/244590", "/cosmos/base/tendermint/v1beta1/blocks/244590", true},
+		{"a denom with an encoded slash under a disabled api", http.MethodGet, "/cosmos/bank/v1beta1/supply/ibc%2F27394FB0", "/cosmos/bank/v1beta1/supply/ibc/27394FB0", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want, err := parser.ParseMsg(tc.decoded, body, tc.method, nil, extensionslib.ExtensionInfo{})
+			require.NoError(t, err)
+			got, err := parser.ParseMsg(tc.path, body, tc.method, nil, extensionslib.ExtensionInfo{})
+			require.NoError(t, err)
+			require.Equal(t, !tc.listed, strings.HasPrefix(want.GetApi().GetName(), DefaultApiName), "whether the decoded path is a spec api")
+			require.Equal(t, want.GetApi().GetName(), got.GetApi().GetName())
+			require.Equal(t, want.GetApi().Category.Stateful, got.GetApi().Category.Stateful)
+			wantBlock, _ := want.RequestedBlock()
+			gotBlock, _ := got.RequestedBlock()
+			require.Equal(t, wantBlock, gotBlock)
+			wantRest, ok := want.GetRPCMessage().(*rpcInterfaceMessages.RestMessage)
+			require.True(t, ok)
+			gotRest, ok := got.GetRPCMessage().(*rpcInterfaceMessages.RestMessage)
+			require.True(t, ok)
+			require.Equal(t, wantRest.Broadcast, gotRest.Broadcast)
+		})
+	}
+}

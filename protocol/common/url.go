@@ -20,7 +20,12 @@ const UnixSocketPrefix = "unix:"
 //
 // The query goes after the base URL's own query, which stays as configured: a pair whose name the
 // base URL's query already sets is left out (MAG-5699). Like every path, the path is decoded here
-// and re-encoded by String(), so "%2F" leaves as "/".
+// and re-encoded by String(), so "%2F" leaves as "/": the router matches the spec api on the
+// decoded path, and the node gets that same path.
+//
+// The base URL's own path goes as configured, its own escapes included: the router never matches
+// it against the spec, and an encoded slash in it (a key, say) is part of its segment, not a
+// separator, a trailing one included: ".../KEY%2F" with "/x" is ".../KEY%2F/x" (MAG-5259).
 func JoinURLPath(base, path string) (string, error) {
 	return joinURLPath(base, path, "")
 }
@@ -66,13 +71,14 @@ func joinURLPath(base, path, reservedQuery string) (string, error) {
 	// root, not the base path, so the result is a path under the base path whatever they say, and
 	// the node gets none to resolve itself.
 	relPath := resolveDotSegments("/" + strings.TrimPrefix(pathURL.Path, "/"))
-	basePath := strings.TrimSuffix(baseURL.Path, "/")
+	basePath, baseRawPath := configuredBasePath(baseURL)
 	if relPath == "/" {
-		baseURL.Path = basePath
+		baseURL.Path, baseURL.RawPath = basePath, baseRawPath
 	} else {
 		baseURL.Path = basePath + relPath
+		baseURL.RawPath = baseRawPath + (&url.URL{Path: relPath}).EscapedPath()
 	}
-	baseURL.RawPath = "" // let EscapedPath() derive from Path
+	// String() sends RawPath, as it is a valid encoding of Path.
 
 	// The base URL's query goes as configured and the path's after it, without the names the base
 	// URL's query or the reserved query set.
@@ -84,6 +90,20 @@ func joinURLPath(base, path, reservedQuery string) (string, error) {
 		}
 	}
 	return baseURL.String(), nil
+}
+
+// configuredBasePath is baseURL's path as the join puts the request path under it: the escaped form
+// url.Parse read (EscapedPath), without its trailing literal slash, and that form decoded. The slash
+// is trimmed off the escaped form, so a trailing "%2F" stays: it is part of the last segment, and
+// trimming the decoded "/" it stands for would leave a path its escaped form no longer encodes.
+func configuredBasePath(baseURL *url.URL) (path, rawPath string) {
+	rawPath = strings.TrimSuffix(baseURL.EscapedPath(), "/")
+	path, err := url.PathUnescape(rawPath)
+	if err != nil { // EscapedPath's output always decodes; keep the decoded path's form if not
+		path = strings.TrimSuffix(baseURL.Path, "/")
+		return path, (&url.URL{Path: path}).EscapedPath()
+	}
+	return path, rawPath
 }
 
 // ResolveDotSegments is path, a decoded request path as url.URL.Path holds it, with its "." and ".."
