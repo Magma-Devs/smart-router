@@ -163,7 +163,10 @@ const (
 	// BenchAfterFlagName is FAILOVER-TASKS section 6's `bench-after`: how many consecutive failed
 	// requests an endpoint may answer before it is taken out of rotation. Counts per endpoint
 	// address, not per provider and not per customer request — one customer request that retries
-	// across three endpoints writes one failure against each.
+	// across three endpoints writes one failure against each. A read whose reply is the node's own
+	// error document (a JSON-RPC error object, a REST JSON body, a GraphQL errors list) counts once
+	// another provider answers the same request, and not when none does (rpcsmartrouter's
+	// readFaultHolder).
 	BenchAfterFlagName               = "bench-after"
 	MaxSessionsPerProviderFlagName   = "max-sessions-per-provider"  // Max number of sessions allowed per provider
 	DefaultProcessingTimeoutFlagName = "default-processing-timeout" // default timeout for relay processing
