@@ -474,6 +474,15 @@ type GrpcConfig struct {
 	// its whole descriptor source, it is also how long a read of the node's service list is used
 	// (see DescriptorSource). A service the node starts describing is found within about one
 	// reflection-timeout.
+	//
+	// It also bounds what the router asks a node's reflection. Once the node answers that it
+	// serves no reflection, it is not asked again for one reflection-timeout. A name the node's
+	// service list does not name is looked up one at a time per resolver, each waiting at most
+	// one reflection-timeout for its turn; one that waits longer gets no definition from that
+	// node, and a JSON request is tried on another provider. Each url has two resolvers, the
+	// unary connection's and the subscription stream pool's, so a url carries at most two such
+	// lookups at once. A service the node's list names, a name the descriptor set holds, and a
+	// name in a file the router already holds are not held to that.
 	ReflectionTimeout time.Duration `yaml:"reflection-timeout,omitempty" json:"reflection-timeout,omitempty" mapstructure:"reflection-timeout"`
 
 	// AllowInsecure permits grpc:// (non-TLS) connections.
