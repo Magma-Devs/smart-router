@@ -75,8 +75,8 @@ func TestGraphQLListener_AMethodOtherThanPostIsRefused(t *testing.T) {
 	})
 }
 
-// The other listeners keep the shared DELETE answer until their own refusal is built: the base
-// listener answers a DELETE with 204 before any route runs, unless the listener routes it itself.
+// The base listener answers a DELETE with 204 before any route runs, unless the listener routes it
+// itself. Every listener routes it today (REST since MAG-5255); the 204 is left for one that does not.
 func TestCreateAndSetupBaseAppListener_RoutesDeleteOnlyWhenAsked(t *testing.T) {
 	for _, routesDelete := range []bool{false, true} {
 		t.Run(fmt.Sprintf("routesDelete=%v", routesDelete), func(t *testing.T) {

@@ -1177,6 +1177,20 @@ func (m *restApiMatcher) moreSpecificThan(exact bool, other *restApiMatcher, oth
 // the most specific one wins (see moreSpecificThan). The scan only stops early on a literal
 // name matching the path as sent, which nothing else can outrank.
 func matchSpecApiByName(name, connectionType string, serverApis map[ApiKey]ApiContainer) (*ApiContainer, bool) {
+	matched, ok, foundNameOnDifferentConnectionType := findSpecApiByName(name, connectionType, serverApis)
+	if !ok && foundNameOnDifferentConnectionType != "" { // its hard to notice when we have an API on only one connection type.
+		utils.FormatWarning("API was found on a different connection type", nil,
+			utils.Attribute{Key: "connection_type_found", Value: foundNameOnDifferentConnectionType},
+			utils.Attribute{Key: "connection_type_requested", Value: connectionType},
+			utils.LogAttr("requested_api", name),
+		)
+	}
+	return matched, ok
+}
+
+// findSpecApiByName is matchSpecApiByName without its log line: the match, and when there is none,
+// a connection type the name is served with instead ("" for none).
+func findSpecApiByName(name, connectionType string, serverApis map[ApiKey]ApiContainer) (*ApiContainer, bool, string) {
 	foundNameOnDifferentConnectionType := ""
 	trimmedName := trimOptionalTrailingSlash(name)
 	// Whether the request carried a trailing slash at all. When it did not, trimmedName is
@@ -1221,7 +1235,7 @@ func matchSpecApiByName(name, connectionType string, serverApis map[ApiKey]ApiCo
 			// A literal name matching the path as sent cannot be beaten: two distinct
 			// literal names cannot match one string, and every other candidate ranks lower.
 			matched := apiCont
-			return &matched, true
+			return &matched, true, ""
 		}
 		if best == nil || matcher.moreSpecificThan(exact, bestMatcher, bestExact) {
 			matched := apiCont
@@ -1230,14 +1244,7 @@ func matchSpecApiByName(name, connectionType string, serverApis map[ApiKey]ApiCo
 	}
 
 	if best != nil {
-		return best, true
+		return best, true, ""
 	}
-	if foundNameOnDifferentConnectionType != "" { // its hard to notice when we have an API on only one connection type.
-		utils.FormatWarning("API was found on a different connection type", nil,
-			utils.Attribute{Key: "connection_type_found", Value: foundNameOnDifferentConnectionType},
-			utils.Attribute{Key: "connection_type_requested", Value: connectionType},
-			utils.LogAttr("requested_api", name),
-		)
-	}
-	return nil, false
+	return nil, false, foundNameOnDifferentConnectionType
 }

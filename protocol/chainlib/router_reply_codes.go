@@ -9,20 +9,24 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 )
 
-// RouterReplyCode is one of the router's own errors on JSON-RPC and Tendermint RPC: its name, which
-// the reply carries in error.data.router_error, and its JSON-RPC code.
+// RouterReplyCode is one of the router's own errors: its name, which the reply carries in
+// error.data.router_error, and its JSON-RPC code.
 //
 // The codes are the router's own (MAG-5247 Step 1, published with MAG-5232): one fixed code per
 // router error, inside -32090 to -32099. Never -32000, which clients read as a node's error, and
 // never Tendermint's 555. They are published: a client may key on them, so a code never changes
 // meaning and a new router error takes the next free code.
 //
-// Five are sent today, on a JSON-RPC or Tendermint RPC write that no provider served:
+// On JSON-RPC and Tendermint RPC, five are sent today, on a write that no provider served:
 // OUTCOME_UNKNOWN, NO_PROVIDER_ANSWER, NO_PROVIDERS and PROVIDER_UNAVAILABLE, and REQUEST_REFUSED for a
 // batch that holds a write and a request that needs an add-on no write in it needs. The reads of a
 // batch that holds such a write get the last four too, one per read
-// (ConvertToJsonRpcRouterBatchReply). ROUTER_FAULT and CLIENT_RATE_LIMITED are reserved for the
-// router's other replies (MAG-5247): they keep their code, and no reply carries them yet.
+// (ConvertToJsonRpcRouterBatchReply). ROUTER_FAULT and CLIENT_RATE_LIMITED are reserved there for the
+// router's other replies (MAG-5247): they keep their code.
+//
+// On REST every reply the router writes itself carries one, by name, in error.code and
+// error.data.router_error (ConvertToRestRouterError, restRouterReply). CLIENT_RATE_LIMITED is not
+// sent: REST has no per-client limit.
 type RouterReplyCode struct {
 	Name string
 	Code int
@@ -73,6 +77,17 @@ type RouterReplyElement struct {
 
 // errorObject is the JSON-RPC 2.0 error object of e.
 func (e RouterReplyElement) errorObject() fiber.Map {
+	return fiber.Map{"code": e.Code.Code, "message": e.Message, "data": e.data()}
+}
+
+// restErrorObject is e as REST's error object (Part I's envelope): the router error's name as the
+// code, since a REST reply has no numeric error space of its own.
+func (e RouterReplyElement) restErrorObject() fiber.Map {
+	return fiber.Map{"code": e.Code.Name, "message": e.Message, "data": e.data()}
+}
+
+// data is e's error.data: router_error (the code's name) and every field that is not empty.
+func (e RouterReplyElement) data() map[string]string {
 	data := make(map[string]string, len(e.Fields)+1)
 	for name, value := range e.Fields {
 		if value != "" {
@@ -80,11 +95,33 @@ func (e RouterReplyElement) errorObject() fiber.Map {
 		}
 	}
 	data["router_error"] = e.Code.Name
-	return fiber.Map{"code": e.Code.Code, "message": e.Message, "data": data}
+	return data
 }
 
 // routerReplyMarshalFailed is every router reply's fallback, for a reply it could not encode.
 const routerReplyMarshalFailed = `{"jsonrpc":"2.0","id":null,"error":{"code":-32094,"message":"Failed to marshal error response"}}`
+
+// restRouterReplyMarshalFailed is the REST router reply's fallback, for a reply it could not encode.
+const restRouterReplyMarshalFailed = `{"error":{"code":"ROUTER_FAULT","message":"Failed to marshal error response","data":{"router_error":"ROUTER_FAULT"}}}`
+
+// ConvertToRestRouterError is the router's own reply body on REST (Part I's envelope, MAG-5255):
+// {"error":{"code":"<router error>","message":"<one sentence>","data":{"router_error":"<router
+// error>",…fields}}}. The listener puts the request's guid in fields, the value Router-Guid carries.
+// GraphQL and a Tendermint GET answer in their own shapes.
+func ConvertToRestRouterError(code RouterReplyCode, message string, fields map[string]string) []byte {
+	element := RouterReplyElement{Code: code, Message: message, Fields: fields}
+	return marshalOr(fiber.Map{"error": element.restErrorObject()}, restRouterReplyMarshalFailed)
+}
+
+// UnknownWriteMessage is Part I's sentence for a write whose outcome is unknown: it names the hash
+// when the router computed it, and otherwise tells the client how to get it.
+func UnknownWriteMessage(txHash string) string {
+	const status = "Status unknown - this transaction may have been broadcast. "
+	if txHash == "" {
+		return status + "Look up this transaction by the hash of your signed bytes before signing anything new."
+	}
+	return status + "Look up " + txHash + " before signing anything new."
+}
 
 // ConvertToJsonRpcRouterError is the router's own reply on JSON-RPC and Tendermint RPC: a JSON-RPC
 // 2.0 error object with code's code, message, and data carrying router_error (code's name) and

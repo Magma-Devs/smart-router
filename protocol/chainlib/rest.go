@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -78,7 +80,7 @@ func (apip *RestChainParser) ParseMsg(urlPath string, data []byte, connectionTyp
 	}
 	urlObj, err := url.Parse(urlPath)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", ErrRESTRequestPathUnreadable, err)
 	}
 	// The sender resolves the path's dot segments before it joins the path to the node url, plain or
 	// percent-encoded (common.JoinURLPath). The spec api, the broadcast check, the requested block and
@@ -101,6 +103,11 @@ func (apip *RestChainParser) ParseMsg(urlPath string, data []byte, connectionTyp
 
 	apiCollection, err := apip.getApiCollection(connectionType, apiCont.collectionKey.InternalPath, apiCont.collectionKey.Addon)
 	if err != nil {
+		if errors.Is(err, common.APINotSupportedError) {
+			// No collection serves the request's method (R-D4): the listener refuses it with 405,
+			// and Allow names the methods the path is served with.
+			return nil, &RESTMethodNotAllowedError{Method: connectionType, Allow: apip.allowedMethods(urlWithNoQuery)}
+		}
 		return nil, err
 	}
 	metadata = normalizeGenericContentType(metadata, data)
@@ -186,10 +193,58 @@ func (apip *RestChainParser) getSupportedApi(name, connectionType string) (*ApiC
 
 	// Return an error if api is disabled
 	if !api.Enabled {
-		return nil, errors.New("api is disabled")
+		return nil, common.APIDisabledError
 	}
 
 	return apiCont, nil
+}
+
+// restMethodOrder is the order Allow lists methods in: the common ones first, any other after them,
+// alphabetically.
+var restMethodOrder = map[string]int{http.MethodGet: 0, http.MethodPost: 1, http.MethodPut: 2, http.MethodPatch: 3, http.MethodDelete: 4}
+
+// allowedMethods is the methods the spec serves path with: each one a request on path is relayed
+// with rather than refused for want of a collection (ParseMsg). A method whose api for path the spec
+// switches off is left out: that request is refused too. HEAD is never one, since no spec has a HEAD
+// collection (MAG-3525: a HEAD is refused as any other method with no collection is).
+func (apip *RestChainParser) allowedMethods(path string) []string {
+	if apip == nil {
+		return nil
+	}
+	apip.rwLock.RLock()
+	defer apip.rwLock.RUnlock()
+	var allowed []string
+	for key, collection := range apip.apiCollections {
+		method := key.ConnectionType
+		if collection == nil || !collection.Enabled || slices.Contains(allowed, method) {
+			continue
+		}
+		served := CollectionKey{ConnectionType: method}
+		if apiCont, ok, _ := findSpecApiByName(path, method, apip.serverApis); ok {
+			if apiCont.api == nil || !apiCont.api.Enabled {
+				continue
+			}
+			served = apiCont.collectionKey
+		}
+		if servedBy, ok := apip.apiCollections[served]; ok && servedBy != nil && servedBy.Enabled {
+			allowed = append(allowed, method)
+		}
+	}
+	slices.SortFunc(allowed, func(a, b string) int {
+		rankA, knownA := restMethodOrder[a]
+		rankB, knownB := restMethodOrder[b]
+		switch {
+		case knownA && knownB:
+			return rankA - rankB
+		case knownA:
+			return -1
+		case knownB:
+			return 1
+		default:
+			return strings.Compare(a, b)
+		}
+	})
+	return allowed
 }
 
 // SetSpec sets the spec for the TendermintChainParser
@@ -281,23 +336,27 @@ func (apil *RestChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 	if apil == nil {
 		return
 	}
+	apil.listen(ctx, apil.newApp(ctx, cmdFlags))
+}
 
+// newApp is the listener's HTTP app, with its routes, before it listens.
+func (apil *RestChainListener) newApp(ctx context.Context, cmdFlags common.ConsumerCmdFlags) *fiber.App {
 	// Setup HTTP Server
 	// false: rest serves no websockets and registers no GET route, so the next
 	// handler after the health route is the relay catch-all below. Handing an
 	// upgrade on here would turn a health probe into a chain request.
-	app := createAndSetupBaseAppListener(cmdFlags, apil.endpoint.HealthCheckPath, apil.healthReporter, false, false)
+	// true: a DELETE reaches the relay handlers, which refuse it with 405 unless the spec has a
+	// DELETE collection (MAG-5255).
+	app := createAndSetupBaseAppListener(cmdFlags, apil.endpoint.HealthCheckPath, apil.healthReporter, false, true, func(config *fiber.Config) {
+		config.ErrorHandler = restFrameworkErrorHandler
+	})
 
 	chainID := apil.endpoint.ChainID
-	// A verb the spec does not declare is a 501, not a masked 500, on both handlers.
-	answerMethodNotFound := func(ctx context.Context, fiberCtx *fiber.Ctx, err error, _ *pairingtypes.RelayReply) (bool, error) {
-		if !errors.Is(err, common.APINotSupportedError) {
-			return false, nil
-		}
-		utils.FormatError("api method is not supported", err, utils.LogAttr("GUID", ctx))
-		return true, common.CreateRestMethodNotFoundError(fiberCtx, chainID)
+	// A method the spec has no collection for is refused with 405 on both handlers (R-D4).
+	answerMethodNotAllowed := func(ctx context.Context, fiberCtx *fiber.Ctx, err error, _ *pairingtypes.RelayReply) (bool, error) {
+		return answerRESTMethodNotAllowed(ctx, fiberCtx, err, chainID)
 	}
-	failed := failedRelayShape{noAnswer: noAnswerJsonError, errorBody: jsonErrorBody}
+	failed := restFailedRelay
 	testMode := common.IsTestMode(ctx)
 
 	// Catch Post
@@ -314,7 +373,7 @@ func (apil *RestChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 		},
 		logReceived: logReceivedWithSeedAfterDapp("Consumer received a new REST POST request"),
 		logModule:   "http in/out",
-		answerError: answerMethodNotFound,
+		answerError: answerMethodNotAllowed,
 		failed:      failed,
 	}))
 	// Catch the others
@@ -344,11 +403,11 @@ func (apil *RestChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 			)...)
 		},
 		logModule:   "http in/out",
-		answerError: answerMethodNotFound,
+		answerError: answerMethodNotAllowed,
 		failed:      failed,
 	}))
 
-	apil.listen(ctx, app)
+	return app
 }
 
 type RestChainProxy struct {

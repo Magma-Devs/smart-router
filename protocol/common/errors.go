@@ -12,6 +12,10 @@ var (
 	APINotSupportedError         = errors.New("api not supported")
 	SubscriptionNotFoundError    = errors.New("subscription not found")
 
+	// APIDisabledError marks a request for an api the spec switches off. The REST listener refuses
+	// it with 400 and REQUEST_REFUSED (MAG-5255).
+	APIDisabledError = errors.New("api is disabled")
+
 	// UnservedGRPCCallError marks a gRPC call the router refuses itself because it does not serve
 	// the call's shape: a client stream, a two-way stream, or a server stream the chain spec does
 	// not name as a subscription (MAG-5133). Every provider would be asked the same call, so it is
@@ -34,3 +38,13 @@ var (
 	// with status UNIMPLEMENTED, the status a binary call to the same method gets from the node.
 	GRPCMethodNotDescribedError = errors.New("The request was not sent: no provider asked describes this method")
 )
+
+// WriteOutcomeUnknown is the error a write ends with when no copy served it and at least one may
+// have run: the transaction may have been broadcast. A listener that states no write verdict of its
+// own reads it to answer with OUTCOME_UNKNOWN and this sentence, never with a fault of the router,
+// which a client may read as "not sent" (MAG-5255).
+type WriteOutcomeUnknown interface {
+	error
+	// WriteOutcomeUnknownMessage is the sentence the client is told.
+	WriteOutcomeUnknownMessage() string
+}

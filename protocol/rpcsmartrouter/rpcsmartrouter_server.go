@@ -1657,6 +1657,15 @@ func (e *unclearWriteError) Error() string {
 	return "transaction status unclear: " + e.reason + "; the transaction may already have been submitted — verify on-chain before resubmitting"
 }
 
+// WriteOutcomeUnknownMessage makes an unclear write a common.WriteOutcomeUnknown: a listener that
+// states no write verdict of its own answers it with OUTCOME_UNKNOWN and this sentence, its reason
+// included (REST, MAG-5255).
+func (e *unclearWriteError) WriteOutcomeUnknownMessage() string {
+	return e.Error()
+}
+
+var _ common.WriteOutcomeUnknown = (*unclearWriteError)(nil)
+
 // The reasons, in the order unclearWriteReason tries them. A timeout covers every deadline: the
 // request's budget, the attempt's own, a dial or a response that timed out, and a gateway's 504.
 var (

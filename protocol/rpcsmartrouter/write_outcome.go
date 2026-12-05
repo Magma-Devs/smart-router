@@ -330,11 +330,7 @@ func statusEvidence(status int) copyEvidence {
 // unknownWriteMessage is Part I's sentence for a write whose outcome is unknown: it names the hash
 // when the router computed it, and otherwise tells the client how to get it.
 func unknownWriteMessage(txHash string) string {
-	const status = "Status unknown - this transaction may have been broadcast. "
-	if txHash == "" {
-		return status + "Look up this transaction by the hash of your signed bytes before signing anything new."
-	}
-	return status + "Look up " + txHash + " before signing anything new."
+	return chainlib.UnknownWriteMessage(txHash)
 }
 
 // notSentWriteReply is the router's code and sentence for a write that was not sent: cause is the

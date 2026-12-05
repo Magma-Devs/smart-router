@@ -943,11 +943,15 @@ func (apil *chainListenerBase) GetListeningAddress() string {
 // to be explicit rather than inferred.
 // routesDelete is true for a listener that answers a DELETE itself, so the shared 204 below must not
 // (MAG-4524): GraphQL refuses it with 405 and Allow: POST like every method it does not serve,
-// JSON-RPC the same way it refuses a GET without an upgrade (405, Allow: POST), and Tendermint RPC
-// through fiber, as it refuses a PUT. REST still gets the shared 204, before any route runs, until
-// its own refusal is built (405 with the path's verbs in Allow and REQUEST_REFUSED, MAG-5255).
-func createAndSetupBaseAppListener(cmdFlags common.ConsumerCmdFlags, healthCheckPath string, healthReporter HealthReporter, servesWebSocketUpgrades, routesDelete bool) *fiber.App {
-	app := fiber.New(fiber.Config{
+// JSON-RPC the same way it refuses a GET without an upgrade (405, Allow: POST), Tendermint RPC
+// through fiber, as it refuses a PUT, and REST as any method the spec has no collection for (405
+// with the path's methods in Allow and REQUEST_REFUSED, MAG-5255). Every listener routes it today;
+// the shared 204 is left for a listener that does not.
+//
+// configure, if any, adjusts the app's configuration before the app is built: REST answers a body
+// over the size limit itself (restFrameworkErrorHandler).
+func createAndSetupBaseAppListener(cmdFlags common.ConsumerCmdFlags, healthCheckPath string, healthReporter HealthReporter, servesWebSocketUpgrades, routesDelete bool, configure ...func(*fiber.Config)) *fiber.App {
+	config := fiber.Config{
 		JSONEncoder: json.Marshal,
 		JSONDecoder: json.Unmarshal,
 		// Fiber's default is 4 KiB, which mTLS X-Forwarded-Client-Cert headers (PEM-encoded
@@ -955,7 +959,11 @@ func createAndSetupBaseAppListener(cmdFlags common.ConsumerCmdFlags, healthCheck
 		// 128 KiB matches the Envoy Gateway ClientTrafficPolicy ceiling in deployment.
 		ReadBufferSize:  128 * 1024,
 		WriteBufferSize: 128 * 1024,
-	})
+	}
+	for _, apply := range configure {
+		apply(&config)
+	}
+	app := fiber.New(config)
 	app.Use(favicon.New())
 	applyResponseCompression(app, cmdFlags.ResponseCompression)
 	app.Use(func(c *fiber.Ctx) error {

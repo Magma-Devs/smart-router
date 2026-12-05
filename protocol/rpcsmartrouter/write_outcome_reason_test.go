@@ -67,7 +67,8 @@ func shortenWriteWindow(t *testing.T, parser chainlib.ChainParser, chainID strin
 
 type restWriteOutcome struct {
 	status      int
-	clientError string           // the Error field of the router's error envelope
+	clientError string           // the message of the router's error envelope
+	routerError string           // the router error the envelope names (error.code, error.data.router_error)
 	relayEnd    map[string]any   // the relay's relay_end event, nil when none was logged
 	records     []map[string]any // every record logged while the write was served
 }
@@ -193,16 +194,19 @@ func sendRESTWriteThroughListener(t *testing.T, upstreams []restWriteUpstream) r
 	require.NoError(t, err)
 
 	outcome := restWriteOutcome{status: response.StatusCode}
-	// REST keeps the GUID envelope as a JSON string inside its error field.
-	var restError struct {
-		Error string `json:"error"`
+	// The router's own REST reply is Part I's envelope (MAG-5255).
+	var envelope struct {
+		Error struct {
+			Code    string            `json:"code"`
+			Message string            `json:"message"`
+			Data    map[string]string `json:"data"`
+		} `json:"error"`
 	}
-	if json.Unmarshal(body, &restError) == nil && restError.Error != "" {
-		var envelope struct {
-			Error string `json:"Error"`
-		}
-		require.NoError(t, json.Unmarshal([]byte(restError.Error), &envelope), "body=%s", body)
-		outcome.clientError = envelope.Error
+	if json.Unmarshal(body, &envelope) == nil && envelope.Error.Code != "" {
+		require.Equal(t, envelope.Error.Code, envelope.Error.Data["router_error"], "body=%s", body)
+		require.Equal(t, response.Header.Get(common.GUID_HEADER_NAME), envelope.Error.Data["guid"], "body=%s", body)
+		outcome.clientError = envelope.Error.Message
+		outcome.routerError = envelope.Error.Code
 	}
 
 	for _, line := range utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 100000) {
@@ -298,6 +302,7 @@ func TestUnclearWriteSaysWhy(t *testing.T) {
 			outcome := sendRESTWriteThroughListener(t, tc.upstreams)
 
 			require.Equal(t, http.StatusInternalServerError, outcome.status, "an unclear write is a 500")
+			require.Equal(t, chainlib.RouterReplyOutcomeUnknown.Name, outcome.routerError, "an unclear write is OUTCOME_UNKNOWN (MAG-5255)")
 			require.True(t, strings.HasPrefix(outcome.clientError, unclearWritePrefix),
 				"the verdict the client reads first stays the same: %q", outcome.clientError)
 			require.True(t, strings.HasSuffix(outcome.clientError, unclearWriteSuffix),
