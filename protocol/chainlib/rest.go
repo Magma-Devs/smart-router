@@ -119,6 +119,12 @@ func (apip *RestChainParser) ParseMsg(urlPath string, data []byte, connectionTyp
 	// Set before newParsedChainMessage below: it keeps restMessage.CheckResponseError as a method
 	// value, which copies restMessage at that point.
 	restMessage.IsWrite = api.Category.Stateful == common.CONSISTENCY_SELECT_ALL_PROVIDERS
+	// Where the chain's list reads only JSON answers to this read (MAG-5254), a 2xx that is not JSON
+	// is not the node's answer. Set before newParsedChainMessage below, for the same reason.
+	if restMessage.IsRead() {
+		restMessage.JSONAnswersOnly = common.ChainErrorPolicyOf(apip.chainID()).ReadsJSONAnswersOnly(
+			common.ErrorRowMethod(spectypes.APIInterfaceRest, apiCollection.CollectionData.Type, api.Name))
+	}
 	parsedInput := parser.NewParsedInput()
 	if overwriteReqBlock == "" {
 		// Fetch requested block, it is used for data reliability
@@ -154,6 +160,13 @@ func isRESTBroadcast(api *spectypes.Api, connectionType, path string) bool {
 		return true
 	}
 	return connectionType == http.MethodPost && strings.TrimSuffix(path, "/") == rpcInterfaceMessages.CosmosRESTBroadcastPath
+}
+
+// chainID is the chain the parser's spec is for: its index.
+func (apip *RestChainParser) chainID() string {
+	apip.rwLock.RLock()
+	defer apip.rwLock.RUnlock()
+	return apip.spec.Index
 }
 
 func (apip *RestChainParser) getApiCollection(connectionType, internalPath, addon string) (*spectypes.ApiCollection, error) {

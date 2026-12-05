@@ -1006,7 +1006,8 @@ func TestRestMessage_BlockModeOutcomeIsNoRefusal(t *testing.T) {
 
 // TestCheckResponseError_WriteReplyIsHTMLPage pins MAG-3971: on a write, a 2xx whose body is an HTML
 // page is a node error. Every other 2xx body stays a success, a binary one that starts with `<`, an empty one included (the normal
-// success of Ethereum Beacon's writes and Algorand's async submit), and a read is not affected.
+// success of Ethereum Beacon's writes and Algorand's async submit). A read gets the same reading of
+// an HTML page since MAG-5254 (IsNotTheNodesAnswer), and keeps every other body as its answer.
 func TestCheckResponseError_WriteReplyIsHTMLPage(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -1019,13 +1020,13 @@ func TestCheckResponseError_WriteReplyIsHTMLPage(t *testing.T) {
 		{"empty 201", 201, "", false, false},
 		{"empty 202", 202, "", false, false},
 		{"whitespace 200", 200, " \n\t ", false, false},
-		{"html 200", 200, "<html><body>Please enable cookies.</body></html>", true, false},
-		{"doctype 200", 200, "<!DOCTYPE html><title>Just a moment...</title>", true, false},
-		{"html after whitespace", 200, "\r\n <html></html>", true, false},
-		{"html in capitals", 200, "<HTML><BODY>Service Unavailable</BODY></HTML>", true, false},
-		{"head first", 200, "<head><title>Maintenance</title></head>", true, false},
-		{"comment first", 200, "<!-- maintenance --><html></html>", true, false},
-		{"byte order mark, then html", 200, "\xef\xbb\xbf<html></html>", true, false},
+		{"html 200", 200, "<html><body>Please enable cookies.</body></html>", true, true},
+		{"doctype 200", 200, "<!DOCTYPE html><title>Just a moment...</title>", true, true},
+		{"html after whitespace", 200, "\r\n <html></html>", true, true},
+		{"html in capitals", 200, "<HTML><BODY>Service Unavailable</BODY></HTML>", true, true},
+		{"head first", 200, "<head><title>Maintenance</title></head>", true, true},
+		{"comment first", 200, "<!-- maintenance --><html></html>", true, true},
+		{"byte order mark, then html", 200, "\xef\xbb\xbf<html></html>", true, true},
 		{"plain text OK (Arweave)", 200, "OK", false, false},
 		{"plain text txid (Esplora)", 200, "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b", false, false},
 		{"bare JSON string (Stacks, Tezos, Cardano)", 202, `"0x5a3e"`, false, false},
@@ -1079,6 +1080,56 @@ func TestRestMessage_CheckResponseError_AptosServerError(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			_, message := RestMessage{SpecPath: "/transactions"}.CheckResponseError([]byte(tc.body), tc.status)
 			require.Equal(t, tc.want, message)
+		})
+	}
+}
+
+// A 2xx reply to a REST read that is not the node's answer is a node error (rulebook Part V §3.1,
+// R-D6; MAG-5254 item 2): an HTML page always, and, where the chain's list reads only JSON
+// (JSONAnswersOnly), any body that is not valid JSON. Any valid JSON value is an answer, a bare
+// string included; without JSONAnswersOnly plain text and binary stay answers, as real chains send
+// them. A write, a status of 0 and a non-2xx keep their own reading.
+func TestRestMessage_IsNotTheNodesAnswer_ARead(t *testing.T) {
+	cases := []struct {
+		name          string
+		status        int
+		body          string
+		notAnswer     bool // on any read
+		notJSONAnswer bool // on a read whose chain's list reads only JSON
+	}{
+		{"a Cloudflare challenge page", 200, "<!DOCTYPE html><title>Just a moment...</title>", true, true},
+		{"a maintenance page under a 203", 203, "<html><body>maintenance</body></html>", true, true},
+		{"a JSON object", 200, `{"block":{"header":{"height":"17"}}}`, false, false},
+		{"a JSON array", 200, `[1,2]`, false, false},
+		{"a bare JSON string (Cardano's submit, a txid)", 200, `"5a3e"`, false, false},
+		{"a JSON number", 200, `17`, false, false},
+		{"JSON true", 200, `true`, false, false},
+		{"JSON null", 200, `null`, false, false},
+		{"JSON after a byte order mark", 200, "\xef\xbb\xbf{\"a\":1}", false, false},
+		{"plain text (an Esplora block hash)", 200, "000000000000000000025a3e", false, true},
+		{"binary (Aptos BCS)", 200, "\x00\x01\xff", false, true},
+		{"an empty body", 200, "", false, true},
+		{"whitespace", 200, " \n", false, true},
+		{"status 0: not set", 0, "<html></html>", false, false},
+		{"a 404 page is the status's to read", 404, "<html>404</html>", false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			read := RestMessage{}
+			require.Equal(t, tc.notAnswer, read.IsNotTheNodesAnswer([]byte(tc.body), tc.status), "a read")
+			if tc.status >= 200 && tc.status < 300 {
+				hasError, message := read.CheckResponseError([]byte(tc.body), tc.status)
+				require.Equal(t, tc.notAnswer, hasError, "CheckResponseError agrees")
+				if hasError {
+					require.Contains(t, message, "in place of the node's answer")
+				}
+			}
+
+			jsonOnly := RestMessage{JSONAnswersOnly: true}
+			require.Equal(t, tc.notJSONAnswer, jsonOnly.IsNotTheNodesAnswer([]byte(tc.body), tc.status), "a read whose list reads only JSON")
+
+			write := RestMessage{IsWrite: true, JSONAnswersOnly: true}
+			require.False(t, write.IsNotTheNodesAnswer([]byte(tc.body), tc.status), "a write is IsHTMLPageInPlaceOfAWriteReply's")
 		})
 	}
 }
