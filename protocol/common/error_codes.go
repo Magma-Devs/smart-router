@@ -423,24 +423,27 @@ var (
 	// unknown code inside a 200, or a 4xx status no row names (400, 413, 415, 422, ...). On Tron
 	// (MAG-5449): a java-tron servlet error whose exception class no Tron row names, and
 	// GetBlockServlet's "id must be legal block hash.", which a node behind the others also answers
-	// for a new block. The router cannot tell whether the caller or this provider is wrong, so it
-	// asks another provider and does not blame this one: when unsure, retry without blame. The
-	// not-at-fault part rides on SubCategoryNodeCapability; UNKNOWN_ERROR cannot carry it, because
-	// the availability gate still counts that against the endpoint.
+	// for a new block. On a REST read (MAG-5254, RESTReadVerdict): a bare 409, a 407, 426 or 451, a
+	// 4xx no status row names, and any reply no row reads. The router cannot tell whether the caller
+	// or this provider is wrong, so it asks another provider and does not blame this one: when
+	// unsure, retry without blame. The not-at-fault part rides on SubCategoryNodeCapability;
+	// UNKNOWN_ERROR cannot carry it, because the availability gate still counts that against the
+	// endpoint.
 	RouterErrorNodeUnrecognizedError = registerError(&RouterError{
 		Code: 2020, Name: "NODE_UNRECOGNIZED_ERROR", Category: CategoryExternal,
 		SubCategory: SubCategoryNodeCapability,
-		Description: "Node answered an error the router has no row for (GraphQL, a Tron servlet error); another provider may serve it", Retryable: true,
+		Description: "Node answered an error the router has no row for (GraphQL, a REST read, a Tron servlet error); another provider may serve it", Retryable: true,
 	})
 	// NODE_URL_REFUSED (MAG-5121): the endpoint's url does not serve the interface. GraphQL sends
 	// every request to one url, so an HTTP 404 or 405 there, or a redirect, says the url is wrong
 	// (a bad path in the config, or something else in front of it), not that one record or method
 	// is missing. Every request to it fails the same way until the config is fixed, so it is the
 	// endpoint's fault: retried and blamed. On REST a 404 names a missing record instead
-	// (NODE_DATA_NOT_HELD).
+	// (NODE_DATA_NOT_HELD), and only a redirect is this verdict, on a read (MAG-5254): the router
+	// does not follow one, so a url that answers with it does not serve the interface as configured.
 	RouterErrorNodeURLRefused = registerError(&RouterError{
 		Code: 2021, Name: "NODE_URL_REFUSED", Category: CategoryExternal,
-		Description: "Endpoint url does not serve this interface (HTTP 404/405 or a redirect on GraphQL's one url)", Retryable: true,
+		Description: "Endpoint url does not serve this interface (HTTP 404/405 or a redirect on GraphQL's one url, a redirect on a REST read)", Retryable: true,
 	})
 	// NODE_UNLISTED_SERVER_ERROR (MAG-5490): a REST 5xx that no status row names (505-511, 528,
 	// 529, 531-599). Every 5xx but 501 is a provider fault (rulebook Part I 1; Part V 3.1 P8):

@@ -1,9 +1,11 @@
 package rpcsmartrouter
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -8626,7 +8628,11 @@ func httpStatusRelayError(statusCode int, reply *pairingtypes.RelayReply) error 
 // gateway's 401, 403 or 404 page, an empty body) is not the node's answer: it is forwarded as is,
 // without the header (MAG-5072, Omer 12 Nov), as a refused 429 already is (MAG-3030). An error a
 // node reports inside a JSON-RPC result (Tendermint's response code, XRPL's engine result) is
-// still its answer and keeps the header. Other interfaces are unchanged.
+// still its answer and keeps the header. On REST (MAG-5254 item 10) the header goes only on a reply
+// whose body is a JSON error document, an object or an array, the shape every REST node writes its
+// errors in, and never on a 401, 402 or 403: those are the provider refusing the router, not the node
+// answering the request (a 429 is never a node error). An HTML page, plain text or an empty body is
+// forwarded without it. Other interfaces are unchanged.
 func identifiedNodeError(protocolMessage chainlib.ProtocolMessage, relayResult *common.RelayResult) bool {
 	if relayResult == nil || !relayResult.IsNodeError {
 		return false
@@ -8637,8 +8643,17 @@ func identifiedNodeError(protocolMessage chainlib.ProtocolMessage, relayResult *
 	switch protocolMessage.GetApiCollection().CollectionData.ApiInterface {
 	case spectypes.APIInterfaceJsonRPC, spectypes.APIInterfaceTendermintRPC:
 		return rpcInterfaceMessages.IsJsonrpcReply(relayResult.GetReply().GetData())
+	case spectypes.APIInterfaceRest:
+		return !common.RESTStatusRefusesRouter(relayResult.StatusCode) && isJSONErrorDocument(relayResult.GetReply().GetData())
 	}
 	return true
+}
+
+// isJSONErrorDocument reports whether a REST reply's body is a JSON object or array: an error
+// document a node wrote, and not a gateway's page, text or nothing.
+func isJSONErrorDocument(body []byte) bool {
+	trimmed := bytes.TrimSpace(bytes.TrimPrefix(bytes.TrimSpace(body), []byte("\xef\xbb\xbf")))
+	return len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[') && json.Valid(trimmed)
 }
 
 // redactNodeReply withholds the secrets in a node's error reply (utils.RedactSecrets). A reply

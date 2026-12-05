@@ -18,12 +18,12 @@ import (
 // HTTPStatusContains text rows (httpStatusMessageMappings) are transport rows at the last stage,
 // where evm_http_429 and evm_http_503 keep their verdicts.
 //
-// What the prefix decides today is main's verdict on every interface: a 429 is a rate limit (the
-// senders fail the attempt on that status alone before the body is read; MAG-3030), and a
-// connection-level fault in the reply's text is no reply. The rulebook's other status rules (401,
-// 402 and 403 and gRPC PERMISSION_DENIED and UNAUTHENTICATED as C6, whatever the body) are MAG-5248
-// item 1's, MAG-5254 item 3's and MAG-5132's to add here; until they land those replies reach the
-// rows, as on main.
+// What the prefix decides on every interface: a 429 is a rate limit (the senders fail the attempt on
+// that status alone before the body is read; MAG-3030), and a connection-level fault in the reply's
+// text is no reply. On a REST read, a 401, 402 or 403 is the provider refusing the router (C6),
+// whatever the body (MAG-5254 item 3). The rulebook's other status rules (401, 402 and 403 on
+// JSON-RPC, gRPC PERMISSION_DENIED and UNAUTHENTICATED, as C6) are MAG-5248 item 1's and MAG-5132's
+// to add here; until they land those replies reach the rows, as on main.
 
 // Stage is the stage of the order that decided a reply.
 type Stage int
@@ -166,6 +166,11 @@ func ClassifyPrefix(policy *spectypes.ErrorsSection, family ChainFamily, record 
 	}
 	if record.Status == httpTooManyRequests {
 		return Verdict{Stage: StageStatus, RouterError: RouterErrorNodeRateLimited}, true
+	}
+	// A REST read's 401, 402 or 403 is the provider refusing the router, whatever the body says
+	// (MAG-5254 item 3; RESTReadVerdict): ahead of the chain's spec rows too.
+	if record.Interface == spectypes.APIInterfaceRest && !ctx.IsWrite && RESTStatusRefusesRouter(record.Status) {
+		return Verdict{Stage: StageStatus, RouterError: RouterErrorNodeAccessDenied}, true
 	}
 	return Verdict{}, false
 }

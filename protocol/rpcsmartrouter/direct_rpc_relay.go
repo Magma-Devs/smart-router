@@ -962,6 +962,9 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 		Body:        restBody, // As-is for a body method; nil for every other method (above)
 		Headers:     headers,  // Use Metadata (preserves delete semantics)
 		ContentType: common.JSONContentType,
+		// A redirect is the node url's reply, never followed (rulebook Part V row 11, MAG-5254): it
+		// is read as a provider fault, and another provider is asked.
+		NoRedirects: true,
 	})
 	latency := time.Since(startTime)
 	tracing.RecordHTTPResponse(span, response)
@@ -1018,14 +1021,17 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	//
 	// A 2xx that is an HTML page answering a write (restMessage.IsHTMLPageInPlaceOfAWriteReply,
 	// MAG-3971) is a node error too: it is not the node's answer at all, and must not count as proof
-	// the endpoint served.
+	// the endpoint served. So is a 2xx that is not the node's answer to a read: an HTML page, or a
+	// body that is not JSON where the chain's list reads only JSON (restMessage.IsNotTheNodesAnswer,
+	// MAG-5254). Another provider is asked.
+	notTheNodesAnswer := restMessage.IsNotTheNodesAnswer(response.Body, response.StatusCode)
 	var isNodeError bool
 	switch {
 	case response.StatusCode == 429:
 		isNodeError = false
 	case response.StatusCode == 0 || (response.StatusCode >= 200 && response.StatusCode < 300):
 		isNodeError = hasError && (restMessage.RefusesTransaction(response.Body) || restMessage.IsTronServletError(response.Body) ||
-			restMessage.IsHTMLPageInPlaceOfAWriteReply(response.Body))
+			restMessage.IsHTMLPageInPlaceOfAWriteReply(response.Body) || notTheNodesAnswer)
 	default:
 		isNodeError = hasError
 	}
@@ -1053,7 +1059,15 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 		IsNodeError: isNodeError, // Correct transport-level classification
 	}
 	if hasError {
-		result.ApplyNodeErrorClassificationForInterface(d.chainFamily, spectypes.APIInterfaceRest, response.StatusCode, errorMessage)
+		if !restMessage.IsRead() {
+			result.ApplyNodeErrorClassificationForInterface(d.chainFamily, spectypes.APIInterfaceRest, response.StatusCode, errorMessage)
+		} else {
+			// A read's reply is read in the chapter's order on top of the rows (common.RESTReadVerdict,
+			// MAG-5254): the status decides a 401, 402 or 403 and a redirect, a bare 409 or any other
+			// bare 4xx cannot be served here, and a reply no row reads is tried elsewhere unblamed.
+			rowsVerdict := common.ClassifyReply(d.chainFamily, spectypes.APIInterfaceRest, response.StatusCode, errorMessage)
+			result.ApplyRouterErrorClassification(common.RESTReadVerdict(rowsVerdict, response.StatusCode, notTheNodesAnswer))
+		}
 		actOnSpecRows(result, specRowsRequestOf(d.chainID, spectypes.APIInterfaceRest, chainMessage), response.StatusCode, response.Body, errorMessage)
 		// A JSON 500 whose verdict excuses the endpoint, or a 5xx no status row names whose body the
 		// chain's own row reads, is the node's answer, filed by that verdict: the relay path serves it

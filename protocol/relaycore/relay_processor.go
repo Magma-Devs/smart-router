@@ -20,6 +20,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils"
 )
 
@@ -633,11 +634,12 @@ func (rp *RelayProcessor) GetResultsSummary() ResultsSummary {
 	hasNonRetryableNodeError := false
 	hasUnsupportedMethod := false
 	hasNodeCapabilityRefusal := false
+	onREST := rp.servesREST()
 	for _, result := range nodeErrorResults {
 		if result.IsNonRetryable {
 			hasNonRetryableNodeError = true
 		}
-		if result.IsNodeCapability {
+		if refusesTheRequest(result, onREST) {
 			hasNodeCapabilityRefusal = true
 		}
 		if result.IsUnsupportedMethod {
@@ -676,6 +678,33 @@ func (rp *RelayProcessor) GetResultsSummary() ResultsSummary {
 		SlotAlreadyUsed:           slotAlreadyUsed(nodeErrorResults, protocolErrorResults),
 		NotFoundAnswers:           rp.notFoundAnswers(),
 	}
+}
+
+// servesREST reports whether the request is a REST one.
+func (rp *RelayProcessor) servesREST() bool {
+	if rp.RelayStateMachine == nil {
+		return false
+	}
+	protocolMessage := rp.RelayStateMachine.GetProtocolMessage()
+	return protocolMessage != nil && apiInterfaceOf(protocolMessage) == spectypes.APIInterfaceRest
+}
+
+// refusesTheRequest reports whether a node error is the node saying it does not serve this request
+// (ResultsSummary.HasNodeCapabilityRefusal): a capability refusal, read by its flag. On REST
+// (rulebook Part V row 0 and 27, MAG-5254) by its status too: a 404, 405 or 501 says the node does
+// not serve the path, whatever a row made of the body, and a 401, 402 or 403 is the provider refusing
+// the router itself, not the request, so another provider may serve it.
+func refusesTheRequest(result common.RelayResult, onREST bool) bool {
+	if !onREST {
+		return result.IsNodeCapability
+	}
+	switch {
+	case common.RESTStatusRefusesRouter(result.StatusCode):
+		return false
+	case result.StatusCode == http.StatusNotFound, result.StatusCode == http.StatusMethodNotAllowed, result.StatusCode == http.StatusNotImplemented:
+		return true
+	}
+	return result.IsNodeCapability
 }
 
 // notFoundAnswers counts the node errors that answer a single stateless read with a not-found the

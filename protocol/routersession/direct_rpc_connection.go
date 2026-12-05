@@ -277,6 +277,32 @@ type HTTPRequestParams struct {
 	Body        []byte                  // Request body (nil for GET)
 	Headers     []pairingtypes.Metadata // Preserves delete semantics (empty value = delete)
 	ContentType string                  // Content-Type (only for requests with body)
+	// NoRedirects: a redirect the node answers with is the reply, never followed (checkRedirect).
+	// The REST sender sets it (rulebook Part V row 11, MAG-5254).
+	NoRedirects bool
+}
+
+// noRedirectsKey marks the context of a request whose redirect the client does not follow
+// (HTTPRequestParams.NoRedirects).
+type noRedirectsKey struct{}
+
+// maxFollowedRedirects is how many redirects a request may follow when it is not marked
+// NoRedirects: Go's own default.
+const maxFollowedRedirects = 10
+
+// checkRedirect is the redirect policy of an HTTP direct connection. A request marked NoRedirects
+// gets the redirect itself as its reply (http.ErrUseLastResponse): the url answered with a status
+// that is not the node's answer, and following it would send the request, the url's auth headers
+// with it, to wherever the reply points. Any other request follows up to maxFollowedRedirects, as Go
+// does by default.
+func checkRedirect(request *http.Request, via []*http.Request) error {
+	if request.Context().Value(noRedirectsKey{}) != nil {
+		return http.ErrUseLastResponse
+	}
+	if len(via) >= maxFollowedRedirects {
+		return fmt.Errorf("stopped after %d redirects", maxFollowedRedirects)
+	}
+	return nil
 }
 
 // HTTPDirectRPCDoer is an HTTP-only extension interface for REST support (Phase 4)
@@ -766,10 +792,12 @@ func NewDirectRPCConnection(
 		// Per-request deadlines still come from the caller's context via
 		// http.NewRequestWithContext; the client's own 5-minute timeout is a
 		// safety backstop.
+		client := common.OptimizedHttpClient()
+		client.CheckRedirect = checkRedirect
 		conn := &HTTPDirectRPCConnection{
 			nodeUrl:  nodeUrl,
 			protocol: protocol,
-			client:   common.OptimizedHttpClient(),
+			client:   client,
 		}
 		return conn, nil
 
@@ -1023,6 +1051,9 @@ func (h *HTTPDirectRPCConnection) DoHTTPRequest(
 	params HTTPRequestParams,
 ) (*HTTPDirectRPCResponse, error) {
 	// Don't return error for 4xx/5xx - client needs the response
+	if params.NoRedirects {
+		ctx = context.WithValue(ctx, noRedirectsKey{}, true)
+	}
 	return h.do(ctx, params.Method, params.URL, params.Body, params.ContentType, params.Headers)
 }
 

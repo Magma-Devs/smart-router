@@ -104,6 +104,14 @@ type chainRowVerdictReader interface {
 	ChainRowVerdict(data []byte) *common.RouterError
 }
 
+// restRead is a REST request (rpcInterfaceMessages.RestMessage): it says whether it is a read, whose
+// reply is read in the chapter's order (common.RESTReadVerdict, MAG-5254), and which of its 2xx
+// replies are not the node's answer.
+type restRead interface {
+	IsRead() bool
+	IsNotTheNodesAnswer(data []byte, httpStatusCode int) bool
+}
+
 type ResultsManager interface {
 	String() string
 	NodeResults() []common.RelayResult
@@ -450,10 +458,18 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 				// The switch lets the chain's spec rows decide this reply (MAG-5609): the prefix ran
 				// first inside the order, and a spec row took the family rows' place.
 				nodeClassified = verdict.Classified()
-			} else if verdict, ok := common.ClassifyPrefix(nil, chainFamily, record, replyContext); ok {
-				nodeClassified = verdict.Classified()
 			} else {
-				nodeClassified = common.ClassifyErrorIn(nil, common.ChainScopeOf(rp.chainID), transport, errorCode, err.Error())
+				if verdict, ok := common.ClassifyPrefix(nil, chainFamily, record, replyContext); ok {
+					nodeClassified = verdict.Classified()
+				} else {
+					nodeClassified = common.ClassifyErrorIn(nil, common.ChainScopeOf(rp.chainID), transport, errorCode, err.Error())
+				}
+				// A REST read's reply is read in the chapter's order on top of the router's rows, as
+				// its sender read it (common.RESTReadVerdict, MAG-5254).
+				if read, ok := protocolMessage.GetRPCMessage().(restRead); ok && read.IsRead() {
+					nodeClassified = common.RESTReadVerdict(nodeClassified, response.RelayResult.StatusCode,
+						read.IsNotTheNodesAnswer(response.RelayResult.Reply.Data, response.RelayResult.StatusCode))
+				}
 			}
 		}
 		// A batch whose every element is a rate limit by its own code and message is one, as the
