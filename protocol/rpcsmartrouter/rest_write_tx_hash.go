@@ -89,20 +89,22 @@ func restWriteTxHash(chainID, path string, body []byte) (hash string, ok bool) {
 }
 
 // restRequestTxHash is restWriteTxHash of the REST request protocolMessage carries: its spec path
-// and its body. ok is false for any other request.
-func restRequestTxHash(chainID string, protocolMessage chainlib.ProtocolMessage) (hash string, ok bool) {
+// and its body. It is "" for any other request, and for a submit whose chain has no formula or whose
+// body the formula cannot read.
+func restRequestTxHash(chainID string, protocolMessage chainlib.ProtocolMessage) string {
 	if protocolMessage == nil || protocolMessage.IsBatch() {
-		return "", false
+		return ""
 	}
 	collection, api := protocolMessage.GetApiCollection(), protocolMessage.GetApi()
 	if collection == nil || api == nil || collection.CollectionData.ApiInterface != spectypes.APIInterfaceRest {
-		return "", false
+		return ""
 	}
 	restMessage, isREST := protocolMessage.GetRPCMessage().(*rpcInterfaceMessages.RestMessage)
 	if !isREST || restMessage == nil {
-		return "", false
+		return ""
 	}
-	return restWriteTxHash(chainID, api.Name, restMessage.Msg)
+	hash, _ := restWriteTxHash(chainID, api.Name, restMessage.Msg)
+	return hash
 }
 
 // substrateExtrinsicHash is a Substrate extrinsic's hash, as Sidecar's submit answers it:

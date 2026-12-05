@@ -100,7 +100,7 @@ func (e *relayEnd) readTransaction(protocolMessage chainlib.ProtocolMessage, rep
 		// A REST submit's hash is computed from the request where its chain has a formula
 		// (MAG-5257), so a write nobody answered names its transaction too.
 		if e.apiInterface == spectypes.APIInterfaceRest {
-			e.txHash, _ = restRequestTxHash(e.chain, protocolMessage)
+			e.txHash = restRequestTxHash(e.chain, protocolMessage)
 		}
 		// A Cosmos node answers a refused transaction with a normal reply, so the outcome stays ok and
 		// the reply's code says whether the node took it.

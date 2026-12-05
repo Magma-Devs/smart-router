@@ -556,8 +556,7 @@ func (rpcss *RPCSmartRouterServer) writeTxHash(protocolMessage chainlib.Protocol
 		if rpcss.listenEndpoint != nil {
 			chainID = rpcss.listenEndpoint.ChainID
 		}
-		hash, _ := restRequestTxHash(chainID, protocolMessage)
-		return hash
+		return restRequestTxHash(chainID, protocolMessage)
 	}
 	_, evmRawTx := evmRawTxMethods[api.Name]
 	switch {
