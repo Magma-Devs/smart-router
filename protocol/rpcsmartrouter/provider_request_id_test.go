@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -28,6 +29,10 @@ import (
 // stay with its own attempt, while the caller's ID stays with the whole request.
 func TestProviderRequestID_NativeHTTPResponseAndRetryLog(t *testing.T) {
 	rand.InitRandomSeed()
+	// Other package tests exercise info/warn logging. This contract checks the
+	// existing debug try lines explicitly, independently of the preceding test.
+	utils.SetGlobalLoggingLevel("debug")
+	t.Cleanup(func() { utils.SetGlobalLoggingLevel("debug") }) // package default
 	ctx := context.Background()
 	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
 	require.NoError(t, err)
@@ -104,7 +109,12 @@ func TestProviderRequestID_NativeHTTPResponseAndRetryLog(t *testing.T) {
 			tryIDs := map[string]string{}
 			for _, raw := range utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 0) {
 				var line map[string]any
-				require.NoError(t, json.Unmarshal(raw, &line))
+				decoder := json.NewDecoder(bytes.NewReader(raw))
+				decoder.UseNumber() // GUIDs exceed float64's exact integer range.
+				require.NoError(t, decoder.Decode(&line))
+				if fmt.Sprint(line["GUID"]) != response.Header.Get(common.GUID_HEADER_NAME) {
+					continue
+				}
 				if line["message"] != "direct RPC relay succeeded in goroutine" && line["message"] != "direct RPC relay failed in goroutine" {
 					continue
 				}
