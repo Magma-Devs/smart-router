@@ -236,3 +236,48 @@ func TestRelayInnerDirect_ReadFaultIsHeldPerRequest(t *testing.T) {
 		require.False(t, faulty.endpoint.IsEnabled())
 	})
 }
+
+// A read's deciding attempt opens only while the request is unanswered, has had a fault held, and
+// has had no failure of another kind, whichever came first.
+func TestReadFaultHolder_OnlyHeldFaultsOpensTheDecidingAttempt(t *testing.T) {
+	strike := func() {}
+	var none *readFaultHolder
+	require.False(t, none.onlyHeldFaults(), "no holder")
+
+	holder := &readFaultHolder{}
+	require.False(t, holder.onlyHeldFaults(), "nothing held yet")
+	holder.hold(strike)
+	holder.hold(strike)
+	require.True(t, holder.onlyHeldFaults())
+	holder.noteOtherFailure()
+	require.False(t, holder.onlyHeldFaults(), "a failure of another kind closes it")
+	holder.hold(strike)
+	require.False(t, holder.onlyHeldFaults(), "and a later held fault does not reopen it")
+
+	otherFirst := &readFaultHolder{}
+	otherFirst.noteOtherFailure()
+	otherFirst.hold(strike)
+	require.False(t, otherFirst.onlyHeldFaults(), "a failure of another kind before the held fault")
+
+	answered := &readFaultHolder{}
+	answered.hold(strike)
+	answered.answer()
+	require.False(t, answered.onlyHeldFaults(), "an answered request")
+}
+
+// holdReadFault marks the attempt held when the request's holder holds its fault, and only then.
+func TestHoldReadFault_MarksTheAttempt(t *testing.T) {
+	ctx := withReadFaultHolder(context.Background())
+	var held atomic.Bool
+	require.True(t, holdReadFault(withAttemptHeldMark(ctx, &held), func() {}))
+	require.True(t, held.Load())
+
+	readFaultHolderOf(ctx).answer()
+	var notHeld atomic.Bool
+	require.False(t, holdReadFault(withAttemptHeldMark(ctx, &notHeld), func() {}), "after an answer nothing is held")
+	require.False(t, notHeld.Load())
+
+	var noHolder atomic.Bool
+	require.False(t, holdReadFault(withAttemptHeldMark(context.Background(), &noHolder), func() {}))
+	require.False(t, noHolder.Load())
+}

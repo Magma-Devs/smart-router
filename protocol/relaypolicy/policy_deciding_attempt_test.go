@@ -31,13 +31,15 @@ func TestDecide_DecidingAttempt(t *testing.T) {
 		require.Equal(t, relaycore.DecisionReasonDecidingAttempt, out.Reason)
 	})
 
-	t.Run("not opened: the limits stop the request", func(t *testing.T) {
+	t.Run("not opened: the limits stop the request, marked as at the limits", func(t *testing.T) {
 		out := decide(relaycore.DecisionInput{Selection: relaycore.Stateless, Summary: overLimit})
 		require.Equal(t, relaycore.ActionStop, out.Action)
 		require.Equal(t, "ErrorToleranceExceeded", out.Reason)
+		require.True(t, out.AtLimit)
 		out = decide(relaycore.DecisionInput{Selection: relaycore.Stateless, AttemptNumber: 10, Summary: relaycore.ResultsSummary{NodeErrors: 1}})
 		require.Equal(t, relaycore.ActionStop, out.Action)
 		require.Equal(t, "MaxRetriesReached", out.Reason)
+		require.True(t, out.AtLimit)
 	})
 
 	t.Run("below the limits it is an ordinary retry", func(t *testing.T) {
@@ -56,6 +58,10 @@ func TestDecide_DecidingAttempt(t *testing.T) {
 		out := decide(relaycore.DecisionInput{Selection: relaycore.Stateless, IsBatch: true, AttemptNumber: 10, Summary: overLimit, DecidingAttemptOpen: true})
 		require.Equal(t, relaycore.ActionStop, out.Action)
 		require.Equal(t, "MaxRetriesReached", out.Reason)
+		out = decide(relaycore.DecisionInput{Selection: relaycore.Stateless, IsBatch: true, Summary: relaycore.ResultsSummary{NodeErrors: 1}, DecidingAttemptOpen: true})
+		require.Equal(t, relaycore.ActionStop, out.Action)
+		require.Equal(t, "BatchDisabled", out.Reason)
+		require.False(t, out.AtLimit, "batch retries off is not a stop at the limits")
 	})
 
 	t.Run("a batch with batch retries on", func(t *testing.T) {
@@ -80,6 +86,7 @@ func TestDecide_DecidingAttempt(t *testing.T) {
 			out := decide(tc.input)
 			require.Equal(t, relaycore.ActionStop, out.Action)
 			require.Equal(t, tc.reason, out.Reason)
+			require.False(t, out.AtLimit, "not a stop at the limits")
 		})
 	}
 }

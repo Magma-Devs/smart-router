@@ -69,7 +69,8 @@ type UnifiedRelayStateMachine struct {
 
 	// decidingAttemptMade records that the request has made its deciding attempt, the one attempt
 	// past its limits the policy allows a read whose failures are all held faults
-	// (DecisionInput.DecidingAttemptOpen). The select loop's, like the fields above.
+	// (DecisionInput.DecidingAttemptOpen). Once it is made, no other attempt is sent, hedges
+	// included. The select loop's, like the fields above.
 	decidingAttemptMade bool
 }
 
@@ -329,12 +330,11 @@ func signalReturnCondition(returnCondition chan<- error, err error) {
 
 // buildDecisionInput assembles the DecisionInput for the policy engine.
 func (sm *UnifiedRelayStateMachine) buildDecisionInput(isTickerHedge bool) DecisionInput {
-	summary := sm.getResultsSummary()
 	return DecisionInput{
 		Selection:     sm.selection,
 		AttemptNumber: sm.usedProviders.BatchNumber(),
 		IsBatch:       sm.protocolMessage.IsBatch(),
-		Summary:       summary,
+		Summary:       sm.getResultsSummary(),
 		IsTickerHedge: isTickerHedge,
 		IsDefaultApi:  sm.protocolMessage.IsDefaultApi(),
 		Pinned:        PinnedByDirectives(sm.protocolMessage.GetDirectiveHeaders()),
@@ -343,22 +343,29 @@ func (sm *UnifiedRelayStateMachine) buildDecisionInput(isTickerHedge bool) Decis
 		AttemptsInFlight:             sm.usedProviders.CurrentlyUsed(),
 		AttemptsInFlightWithinWindow: sm.attemptsOutWithinWindow(time.Now()),
 		NotFoundHedges:               sm.notFoundHedges,
-		DecidingAttemptOpen:          !isTickerHedge && sm.decidingAttemptOpen(summary),
 	}
 }
 
-// decidingAttemptOpen asks the request's DecidingAttemptGate, if it has one and has not made its
-// deciding attempt yet, whether the request may make it now.
-func (sm *UnifiedRelayStateMachine) decidingAttemptOpen(summary ResultsSummary) bool {
-	if sm.decidingAttemptMade {
-		return false
+// decideAfterResults is the policy's decision after a completed attempt. A stop at the request's
+// limits asks the request's DecidingAttemptGate, if the request has one and has not made its
+// deciding attempt yet, whether it may make it now; if so the policy decides again with the
+// deciding attempt open. The gate is asked at the limits only: it scans the session manager.
+func (sm *UnifiedRelayStateMachine) decideAfterResults() DecisionOutput {
+	input := sm.buildDecisionInput(false)
+	output := sm.policy.Decide(input)
+	if !output.AtLimit || sm.decidingAttemptMade {
+		return output
+	}
+	summary := input.Summary
+	if summary.NodeErrors+summary.SpecialNodeErrors+summary.ProtocolErrors == 0 {
+		return output
 	}
 	gate := decidingAttemptGateOf(sm.ctx)
-	if gate == nil {
-		return false
+	if gate == nil || !gate.Open() {
+		return output
 	}
-	failures := summary.NodeErrors + summary.SpecialNodeErrors + summary.ProtocolErrors
-	return failures > 0 && gate(failures)
+	input.DecidingAttemptOpen = true
+	return sm.policy.Decide(input)
 }
 
 // attemptsOutWithinWindow counts the attempts still out that went out less than one attempt window
@@ -674,7 +681,7 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 					}
 				}
 
-				output := sm.policy.Decide(sm.buildDecisionInput(false))
+				output := sm.decideAfterResults()
 				// A retry is the exceptional path — the common case is a single attempt that
 				// stops — and it is the one an operator needs in order to explain a slow or
 				// multi-provider relay from production INFO logs. Log those at INFO; leave the
@@ -701,6 +708,9 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 				if output.Action == ActionRetry {
 					if output.Reason == DecisionReasonDecidingAttempt {
 						sm.decidingAttemptMade = true
+						if gate := decidingAttemptGateOf(sm.ctx); gate != nil {
+							gate.Aim()
+						}
 					}
 					// A retry after a completed attempt, not a hedge. Clear any hedge the ticker asked
 					// for and never got out, so this dispatch is not counted as that hedge firing.
@@ -742,6 +752,12 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 					)
 					relayTaskChannel <- RelayStateSendInstructions{Err: ErrCrossValidationGroupsQuiet, Done: true, StopReason: StopReasonCrossValidationGroupsQuiet}
 					return
+				}
+
+				// After the deciding attempt nothing more is sent: it is the request's one attempt
+				// past its limits, and a hedge beside it would be another. The request waits for it.
+				if sm.decidingAttemptMade {
+					continue
 				}
 
 				input := sm.buildDecisionInput(true)

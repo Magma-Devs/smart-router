@@ -2860,7 +2860,7 @@ func (rpcss *RPCSmartRouterServer) ProcessRelaySend(ctx context.Context, protoco
 	usedProviders.SetChainID(rpcss.listenEndpoint.ChainID)
 	// A read whose attempts all met such a fault makes one more attempt past its limits, when a
 	// provider not yet asked could take it (relaycore.DecidingAttemptGate).
-	ctx = relaycore.WithDecidingAttemptGate(ctx, rpcss.decidingAttemptGate(ctx, protocolMessage, usedProviders))
+	ctx = relaycore.WithDecidingAttemptGate(ctx, rpcss.newReadDecidingAttemptGate(ctx, protocolMessage, usedProviders))
 	if rpcss.listenEndpoint.ApiInterface == spectypes.APIInterfaceGrpc {
 		ctx = context.WithValue(ctx, grpcRequestHealthKey{}, &routersession.RequestEndpointHealth{})
 	}
@@ -3966,8 +3966,12 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 				return lostBroadcastRejection(selection, answeredWithNodeError, accepted)
 			}
 
+			// Marked when this attempt's fault is held on the request's readFaultHolder. Any other
+			// failure is recorded on the holder before the result reaches the processor, so a read's
+			// deciding attempt is never opened past a failure of another kind.
+			var attemptHeld atomic.Bool
 			relayLatency, err := rpcss.relayInnerDirect(
-				spanCtx,
+				withAttemptHeldMark(spanCtx, &attemptHeld),
 				singleConsumerSession,
 				localRelayResult,
 				relayTimeout,
@@ -3979,6 +3983,9 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 				relayProcessor.GetUsedProviders().IsRouterHealthCheck(),
 			)
 			localRelayResult.AttemptLatency = relayLatency
+			if (err != nil || localRelayResult.IsNodeError) && !attemptHeld.Load() {
+				readFaultHolderOf(spanCtx).noteOtherFailure()
+			}
 
 			// bitcoind answers a JSON-RPC 1.0 request's not-found with HTTP 500 (MAG-4448). The
 			// not-found rule makes that reply the node's answer, as it is inside a 200: it counts as
@@ -7231,7 +7238,7 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 		if shouldMarkUnhealthy && targetEndpoint != nil {
 			strike := func() { targetEndpoint.MarkUnhealthy(endpointDisableReasonFor(classified)) }
 			if routerHealthCheck || !readFaultInServerErrorDocument(rpcss.listenEndpoint.ApiInterface, chainMessage, err) ||
-				!readFaultHolderOf(ctx).hold(strike) {
+				!holdReadFault(ctx, strike) {
 				strike()
 			}
 		}
@@ -7373,7 +7380,7 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 		// own health check is not a client request, and counts at once as before.
 		strike := func() { targetEndpoint.MarkUnhealthy(routersession.EndpointDisableNodeError) }
 		if routerHealthCheck || !readFaultInErrorsDocument(rpcss.listenEndpoint.ApiInterface, chainMessage, result) ||
-			!readFaultHolderOf(ctx).hold(strike) {
+			!holdReadFault(ctx, strike) {
 			strike()
 		}
 	} else if targetEndpoint != nil && relayProvesEndpointHealthy(result) {

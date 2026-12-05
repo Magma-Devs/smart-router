@@ -2,6 +2,7 @@ package routersession
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -44,24 +45,43 @@ func TestBackupCountForRequest(t *testing.T) {
 	require.Len(t, picked, csm.BackupCountForRequest("", nil, "", ctx), "the guard counts exactly what the selector picks")
 }
 
-// TestHasUntriedProviderForRequest: a read's deciding attempt is made only when a provider not yet
-// asked could take the request: a primary in rotation, or a backup the backup selector could pick.
-func TestHasUntriedProviderForRequest(t *testing.T) {
+// TestUntriedProvidersForRequest: a read's deciding attempt is made only when a provider not yet
+// asked could take the request (a primary in rotation, or a backup the backup selector could pick),
+// and goes to the backup tier when the request has not reached it.
+func TestUntriedProvidersForRequest(t *testing.T) {
 	csm := createConsumerSessionManagerWithMetrics(nil)
 	backups := createNamedPairingList("backup-a")
 	backups[0].Endpoints[0].Addons = map[string]struct{}{"archive": {}}
 	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, createNamedPairingList("primary-a", "primary-b"), backups))
 	ctx := context.Background()
+	untried := func(addon string, tried ...string) ([]string, []string, bool) {
+		primaries, backups, backupTried := csm.UntriedProvidersForRequest(addon, nil, "", tried, ctx)
+		slices.Sort(primaries)
+		return primaries, backups, backupTried
+	}
 
-	require.True(t, csm.HasUntriedProviderForRequest("", nil, "", nil, ctx), "nothing asked yet")
-	require.True(t, csm.HasUntriedProviderForRequest("", nil, "", []string{"primary-a"}, ctx), "primary-b is left")
-	require.True(t, csm.HasUntriedProviderForRequest("", nil, "", []string{"primary-a", "primary-b"}, ctx), "the backup is left")
-	require.False(t, csm.HasUntriedProviderForRequest("", nil, "", []string{"primary-a", "primary-b", "backup-a"}, ctx), "all three asked")
-	require.True(t, csm.HasUntriedProviderForRequest("archive", nil, "", []string{"primary-a", "primary-b"}, ctx), "the backup serves the archive addon")
-	require.False(t, csm.HasUntriedProviderForRequest("archive", nil, "", []string{"backup-a"}, ctx), "no primary serves the archive addon")
+	primaries, backupsLeft, backupTried := untried("")
+	require.Equal(t, []string{"primary-a", "primary-b"}, primaries, "nothing asked yet")
+	require.Equal(t, []string{"backup-a"}, backupsLeft)
+	require.False(t, backupTried)
+
+	primaries, backupsLeft, backupTried = untried("", "primary-a")
+	require.Equal(t, []string{"primary-b"}, primaries)
+	require.Equal(t, []string{"backup-a"}, backupsLeft)
+	require.False(t, backupTried, "only a primary asked")
+
+	primaries, backupsLeft, backupTried = untried("", "primary-a", "primary-b", "backup-a")
+	require.Empty(t, primaries, "all three asked")
+	require.Empty(t, backupsLeft)
+	require.True(t, backupTried, "the backup tier was reached")
+
+	primaries, backupsLeft, _ = untried("archive", "primary-a")
+	require.Empty(t, primaries, "no primary serves the archive addon")
+	require.Equal(t, []string{"backup-a"}, backupsLeft, "the backup does")
 
 	csm.lock.Lock()
 	csm.blockedBackupProviders["backup-a"] = struct{}{}
 	csm.lock.Unlock()
-	require.False(t, csm.HasUntriedProviderForRequest("", nil, "", []string{"primary-a", "primary-b"}, ctx), "a backup blocked this epoch is not a candidate")
+	_, backupsLeft, _ = untried("", "primary-a", "primary-b")
+	require.Empty(t, backupsLeft, "a backup blocked this epoch is not a candidate")
 }

@@ -104,7 +104,7 @@ func (p *Policy) Decide(input relaycore.DecisionInput) relaycore.DecisionOutput 
 		if p.decidingAttempt(input) {
 			return relaycore.DecisionOutput{Action: relaycore.ActionRetry, Reason: relaycore.DecisionReasonDecidingAttempt}
 		}
-		return relaycore.DecisionOutput{Action: relaycore.ActionStop, Reason: "MaxRetriesReached"}
+		return relaycore.DecisionOutput{Action: relaycore.ActionStop, Reason: "MaxRetriesReached", AtLimit: true}
 	}
 	if input.IsBatch && p.config.DisableBatchRetry && !rateLimitRetrySafe {
 		return relaycore.DecisionOutput{Action: relaycore.ActionStop, Reason: "BatchDisabled"}
@@ -132,7 +132,7 @@ func (p *Policy) Decide(input relaycore.DecisionInput) relaycore.DecisionOutput 
 			if p.decidingAttempt(input) {
 				return relaycore.DecisionOutput{Action: relaycore.ActionRetry, Reason: relaycore.DecisionReasonDecidingAttempt}
 			}
-			return relaycore.DecisionOutput{Action: relaycore.ActionStop, Reason: "ErrorToleranceExceeded"}
+			return relaycore.DecisionOutput{Action: relaycore.ActionStop, Reason: "ErrorToleranceExceeded", AtLimit: true}
 		}
 	}
 

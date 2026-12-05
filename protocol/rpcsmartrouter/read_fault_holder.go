@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"sync"
+	"sync/atomic"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
@@ -12,6 +13,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/relaycore"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
+	"github.com/magma-Devs/smart-router/utils"
 )
 
 // readFaultHolder holds, for one client request, the endpoint strikes of the read faults its
@@ -34,8 +36,11 @@ type readFaultHolder struct {
 	mu       sync.Mutex
 	answered bool
 	held     []func()
-	// heldCount is how many faults the request has had held, applied or not.
-	heldCount int
+	// heldCount is how many faults the request has had held, applied or not, and otherFailures how
+	// many of its attempts failed in any other way (noteOtherFailure). Together they open a read's
+	// deciding attempt (onlyHeldFaults).
+	heldCount     int
+	otherFailures int
 }
 
 // hold keeps strike until the request is answered and reports whether it did. It returns false when
@@ -54,17 +59,29 @@ func (h *readFaultHolder) hold(strike func()) bool {
 	return true
 }
 
-// onlyHeldFaults reports whether the request is unanswered and every one of its failures so far,
-// failures of them, is a fault this holder holds: what makes a read's deciding attempt worth making
-// (relaycore.DecidingAttemptGate). A fault held before its attempt is counted as a failure can make
-// heldCount the larger; that still means no failure of another kind.
-func (h *readFaultHolder) onlyHeldFaults(failures int) bool {
-	if h == nil || failures <= 0 {
+// noteOtherFailure records that one of the request's attempts failed with something this holder
+// does not hold: a transport failure, a timeout, a fault counted at once, a node error that is no
+// fault. The relay path records it for each such attempt before its result reaches the request's
+// results, so a decision that reads those results sees it here too.
+func (h *readFaultHolder) noteOtherFailure() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.otherFailures++
+}
+
+// onlyHeldFaults reports whether the request is unanswered, has had a fault held, and has had no
+// failure of another kind: what makes a read's deciding attempt worth making
+// (relaycore.DecidingAttemptGate).
+func (h *readFaultHolder) onlyHeldFaults() bool {
+	if h == nil {
 		return false
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return !h.answered && h.heldCount >= failures
+	return !h.answered && h.heldCount > 0 && h.otherFailures == 0
 }
 
 // answer records that a provider answered the request, and applies every strike held so far, each
@@ -84,6 +101,26 @@ func (h *readFaultHolder) answer() {
 }
 
 type readFaultHolderKey struct{}
+
+type attemptHeldKey struct{}
+
+// withAttemptHeldMark gives one attempt's context a mark that holdReadFault sets when the attempt's
+// fault is held, so the relay path can tell a held failure from a failure of another kind.
+func withAttemptHeldMark(ctx context.Context, held *atomic.Bool) context.Context {
+	return context.WithValue(ctx, attemptHeldKey{}, held)
+}
+
+// holdReadFault holds strike on the request's readFaultHolder and reports whether it did, as
+// readFaultHolder.hold does, and marks the attempt as held (withAttemptHeldMark) when it did.
+func holdReadFault(ctx context.Context, strike func()) bool {
+	if !readFaultHolderOf(ctx).hold(strike) {
+		return false
+	}
+	if held, ok := ctx.Value(attemptHeldKey{}).(*atomic.Bool); ok {
+		held.Store(true)
+	}
+	return true
+}
 
 // withReadFaultHolder gives a client request its readFaultHolder.
 func withReadFaultHolder(ctx context.Context) context.Context {
@@ -164,17 +201,64 @@ func isReadRequest(chainMessage chainlib.ChainMessage) bool {
 	return api != nil && api.Category.Stateful != common.CONSISTENCY_SELECT_ALL_PROVIDERS
 }
 
-// decidingAttemptGate is the request's relaycore.DecidingAttemptGate: a read may make its deciding
-// attempt when every failure so far is a fault its readFaultHolder holds, none has been answered,
-// and a provider not yet asked for it could take it now.
-func (rpcss *RPCSmartRouterServer) decidingAttemptGate(ctx context.Context, protocolMessage chainlib.ProtocolMessage, usedProviders *routersession.UsedProviders) relaycore.DecidingAttemptGate {
-	holder := readFaultHolderOf(ctx)
-	return func(failures int) bool {
-		if !holder.onlyHeldFaults(failures) || rpcss.sessionManager == nil {
-			return false
-		}
-		return rpcss.sessionManager.HasUntriedProviderForRequest(chainlib.GetAddon(protocolMessage),
-			common.GetExtensionNames(protocolMessage.GetExtensions()), protocolMessage.GetApi().GetName(),
-			usedProviders.AllUnwantedAddresses(), ctx)
+var _ relaycore.DecidingAttemptGate = (*readDecidingAttemptGate)(nil)
+
+// readDecidingAttemptGate is a client request's relaycore.DecidingAttemptGate.
+type readDecidingAttemptGate struct {
+	ctx             context.Context
+	sessionManager  *routersession.ConsumerSessionManager
+	protocolMessage chainlib.ProtocolMessage
+	usedProviders   *routersession.UsedProviders
+	holder          *readFaultHolder
+}
+
+// newReadDecidingAttemptGate is the gate of the request whose context is ctx, with its
+// readFaultHolder already in it.
+func (rpcss *RPCSmartRouterServer) newReadDecidingAttemptGate(ctx context.Context, protocolMessage chainlib.ProtocolMessage, usedProviders *routersession.UsedProviders) *readDecidingAttemptGate {
+	return &readDecidingAttemptGate{
+		ctx:             ctx,
+		sessionManager:  rpcss.sessionManager,
+		protocolMessage: protocolMessage,
+		usedProviders:   usedProviders,
+		holder:          readFaultHolderOf(ctx),
 	}
+}
+
+// untried is the providers not yet asked for the request that could take it, by tier, and whether
+// the request has reached the backup tier (ConsumerSessionManager.UntriedProvidersForRequest).
+func (g *readDecidingAttemptGate) untried() (primaries, backups []string, backupTried bool) {
+	if g.sessionManager == nil {
+		return nil, nil, false
+	}
+	return g.sessionManager.UntriedProvidersForRequest(chainlib.GetAddon(g.protocolMessage),
+		common.GetExtensionNames(g.protocolMessage.GetExtensions()), g.protocolMessage.GetApi().GetName(),
+		g.usedProviders.AllUnwantedAddresses(), g.ctx)
+}
+
+// Open: a read may make its deciding attempt when every failure so far is a fault its
+// readFaultHolder holds, none has been answered, and a provider not yet asked could take it now.
+func (g *readDecidingAttemptGate) Open() bool {
+	if !g.holder.onlyHeldFaults() {
+		return false
+	}
+	primaries, backups, _ := g.untried()
+	return len(primaries)+len(backups) > 0
+}
+
+// Aim sends the deciding attempt to the backup tier when the request has asked primaries only and a
+// backup could take it: the primaries not yet asked are set aside for the request, so selection,
+// which offers primaries first, offers the backups. Otherwise selection picks as usual, from the
+// tier the request is in.
+func (g *readDecidingAttemptGate) Aim() {
+	primaries, backups, backupTried := g.untried()
+	if backupTried || len(backups) == 0 || len(primaries) == 0 {
+		return
+	}
+	keys := []routersession.RouterKey{routersession.NewRouterKeyFromExtensions(g.protocolMessage.GetExtensions()), routersession.GetEmptyRouterKey()}
+	for _, primary := range primaries {
+		for _, key := range keys {
+			g.usedProviders.AddUnwantedAddresses(primary, key)
+		}
+	}
+	utils.FormatDebug("deciding attempt goes to the backup tier", utils.LogAttr("primariesSetAside", primaries), utils.LogAttr("GUID", g.ctx))
 }

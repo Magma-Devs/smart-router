@@ -152,6 +152,9 @@ type DecisionOutput struct {
 	// Answered is set on a stop whose request already has its answer, so it ends now rather than
 	// waiting for an attempt still out: the not-found rule's second not-found (MAG-4448).
 	Answered bool
+	// AtLimit is set on a stop at the request's limits, its error tolerance or its attempt ceiling:
+	// the one stop a deciding attempt may replace (DecisionInput.DecidingAttemptOpen).
+	AtLimit bool
 }
 
 // DecisionInput is assembled by the state machine for the policy engine.
@@ -186,8 +189,9 @@ type DecisionInput struct {
 	// DecidingAttemptOpen is true when the request may make one attempt past its limits, its deciding
 	// attempt: the request's DecidingAttemptGate says every failure so far is a fault held until
 	// another provider answers, that none has answered, and that a provider not yet asked could take
-	// the request; and no deciding attempt has been made for it yet. The state machine sets it on a
-	// completed attempt's decision only, never on a hedge's.
+	// the request; and no deciding attempt has been made for it yet. The state machine asks the gate
+	// only when a completed attempt's decision stops at the limits (DecisionOutput.AtLimit), and then
+	// decides again with this set.
 	DecidingAttemptOpen bool
 }
 
@@ -195,13 +199,20 @@ type DecisionInput struct {
 // attempt (DecisionInput.DecidingAttemptOpen).
 const DecisionReasonDecidingAttempt = "DecidingAttempt"
 
-// DecidingAttemptGate is asked, when a read's attempts are about to end at the request's limits,
-// whether one more attempt may go to a provider not yet asked. failures is the request's failed
-// attempts so far. The rpcsmartrouter layer puts one in the request's context
-// (WithDecidingAttemptGate): a read whose failures are all faults held until another provider
-// answers the same request is counted by nothing if it ends there, and the deciding attempt is the
-// answer that settles them.
-type DecidingAttemptGate func(failures int) bool
+// DecidingAttemptGate decides a read's deciding attempt: the one attempt past the request's limits
+// a read may make when every failure so far is a fault held until another provider answers the same
+// request. Such a read is counted by nothing if it ends at its limits, and the deciding attempt is
+// the answer that settles it. The rpcsmartrouter layer puts one in the request's context
+// (WithDecidingAttemptGate).
+type DecidingAttemptGate interface {
+	// Open reports whether the request may make its deciding attempt now. The state machine asks
+	// it only when a completed attempt's decision stops at the limits.
+	Open() bool
+	// Aim is called once, just before the deciding attempt is sent, so it goes to a tier the
+	// request has not reached when there is one: past primaries that would fail alike, to the
+	// backups.
+	Aim()
+}
 
 type decidingAttemptGateKey struct{}
 

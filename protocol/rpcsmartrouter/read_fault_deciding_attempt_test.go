@@ -6,9 +6,12 @@ import (
 	"strconv"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/relaycore"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils/rand"
 )
@@ -175,4 +178,155 @@ func relayEndStopReason(t *testing.T, relayEnds func() []string, read failedRepl
 	}
 	require.NoError(t, json.Unmarshal([]byte(onlyRelayEnd(t, relayEnds(), guid)), &event))
 	return event.StopReason
+}
+
+// TestRead_TheDecidingAttemptGoesToTheBackupTier: with more primaries than the retry limit lets a
+// read try, the deciding attempt still goes to the backup tier, not to another primary: selection
+// offers primaries first, and another primary would fail alike. The backup answers each read, and
+// every primary is counted for the reads it was asked and benched at --bench-after.
+func TestRead_TheDecidingAttemptGoesToTheBackupTier(t *testing.T) {
+	rand.InitRandomSeed()
+	const threshold = 3
+	var jsonRPC, rest failedReplyInterface
+	for _, iface := range failedReplyInterfaces() {
+		switch iface.apiInterface {
+		case spectypes.APIInterfaceJsonRPC:
+			jsonRPC = iface
+		case spectypes.APIInterfaceRest:
+			rest = iface
+		}
+	}
+	jsonRPCAnswer := refusalReply{http.StatusOK, `{"jsonrpc":"2.0","id":77,"result":"0x10"}`}
+	for _, tc := range []struct {
+		name       string
+		iface      failedReplyInterface
+		fault      refusalReply
+		answer     refusalReply
+		primaries  int
+		retryLimit int
+	}{
+		{"JSON-RPC: five primaries", jsonRPC, refusalReply{http.StatusOK, jsonRPCInternalError}, jsonRPCAnswer, 5, relaycore.DefaultRelayRetryLimit},
+		{"JSON-RPC: six primaries", jsonRPC, refusalReply{http.StatusOK, jsonRPCInternalError}, jsonRPCAnswer, 6, relaycore.DefaultRelayRetryLimit},
+		{"REST: five primaries", rest, refusalReply{http.StatusInternalServerError, restInternalError}, refusalReply{http.StatusOK, `{"block":{"header":{"height":"17"}}}`}, 5, relaycore.DefaultRelayRetryLimit},
+		{"JSON-RPC: four primaries under a retry limit of 2", jsonRPC, refusalReply{http.StatusOK, jsonRPCInternalError}, jsonRPCAnswer, 4, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			benchAfter(t, threshold)
+			originalLimit := relaycore.RelayRetryLimit
+			relaycore.RelayRetryLimit = tc.retryLimit
+			t.Cleanup(func() { relaycore.RelayRetryLimit = originalLimit })
+			var primaryHits, backupHits atomic.Int64
+			send, endpoints := startFailedReplyRouterWithTiers(t, tc.iface,
+				upstreams(t, tc.primaries, tc.fault, &primaryHits), upstreams(t, 1, tc.answer, &backupHits))
+			primaries, backup := endpoints[:tc.primaries], endpoints[tc.primaries]
+			attemptsBeforeTheLimit := int64(tc.retryLimit + 1)
+			benched := func() int {
+				n := 0
+				for _, primary := range primaries {
+					if !primary.IsEnabled() {
+						n++
+					}
+				}
+				return n
+			}
+			for reads := int64(1); benched() < tc.primaries; reads++ {
+				require.LessOrEqual(t, reads, int64(4*tc.primaries), "every primary is benched within a bounded number of reads")
+				hitsBefore := primaryHits.Load()
+				clientRead := send()
+				require.Equal(t, http.StatusOK, clientRead.status, "read %d: the caller gets the backup's answer: %s", reads, clientRead.body)
+				require.Equal(t, reads, backupHits.Load(), "read %d: the backup answers every read", reads)
+				require.LessOrEqual(t, primaryHits.Load()-hitsBefore, attemptsBeforeTheLimit, "read %d: no more primaries than the retry limit lets a read try", reads)
+			}
+			var counted uint64
+			for i, primary := range primaries {
+				require.Equal(t, uint64(threshold), primary.ConnectionRefusals, "primary %d is benched at --bench-after", i)
+				counted += primary.ConnectionRefusals
+			}
+			require.Equal(t, uint64(primaryHits.Load()), counted, "every time a primary was asked, it was counted")
+			require.Zero(t, backup.ConnectionRefusals, "the backup is not counted")
+		})
+	}
+}
+
+// TestRead_TheDecidingAttemptIsTheOnlyCallPastTheLimit: four primaries fault and every backup is
+// silent. The deciding attempt goes to one backup and waits for it; no hedge goes to another, so the
+// read makes exactly five calls, and only the backup asked is counted, for its silence.
+func TestRead_TheDecidingAttemptIsTheOnlyCallPastTheLimit(t *testing.T) {
+	rand.InitRandomSeed()
+	originalTimeout := common.DefaultTimeout
+	common.DefaultTimeout = time.Second
+	t.Cleanup(func() { common.DefaultTimeout = originalTimeout })
+	benchAfter(t, 1)
+	var jsonRPC failedReplyInterface
+	for _, iface := range failedReplyInterfaces() {
+		if iface.apiInterface == spectypes.APIInterfaceJsonRPC {
+			jsonRPC = iface
+		}
+	}
+	var primaryHits atomic.Int64
+	var backupArrivals [3]atomic.Int32
+	backups := []string{hangingUpstream(t, &backupArrivals[0]), hangingUpstream(t, &backupArrivals[1]), hangingUpstream(t, &backupArrivals[2])}
+	send, endpoints := startFailedReplyRouterWithTiers(t, jsonRPC, upstreams(t, 4, refusalReply{http.StatusOK, jsonRPCInternalError}, &primaryHits), backups)
+
+	started := time.Now()
+	send()
+	elapsed := time.Since(started)
+
+	require.Equal(t, int64(4), primaryHits.Load(), "the four primaries")
+	asked := -1
+	for i := range backupArrivals {
+		switch backupArrivals[i].Load() {
+		case 0:
+		case 1:
+			require.Equal(t, -1, asked, "one deciding attempt, and no hedge beside it")
+			asked = i
+		default:
+			t.Fatalf("backup %d was asked %d times", i, backupArrivals[i].Load())
+		}
+	}
+	require.NotEqual(t, -1, asked, "the deciding attempt went to a backup")
+	require.Less(t, elapsed, 10*time.Second, "the read ends within the deciding attempt's own budget")
+
+	// The silent backup's attempt ends on its own budget, around when the read does. Wait for it to
+	// count the backup's silence, so no relay of this test is still running when it returns.
+	askedBackup := endpoints[4+asked]
+	require.Eventually(t, func() bool { return !askedBackup.IsEnabled() }, 10*time.Second, 10*time.Millisecond,
+		"the backup asked is counted for its silence")
+	for i, backup := range endpoints[4:] {
+		if i != asked {
+			require.True(t, backup.IsEnabled(), "backup %d was not asked", i)
+			require.Zero(t, backup.ConnectionRefusals, "backup %d was not asked and is not counted", i)
+		}
+	}
+	for i, primary := range endpoints[:4] {
+		require.True(t, primary.IsEnabled(), "primary %d", i)
+		require.Zero(t, primary.ConnectionRefusals, "primary %d: nothing answered, so its held fault is not counted", i)
+	}
+}
+
+// TestRead_ADecidingAttemptPastFivePrimariesThatFailsAlikeCountsNothing: five primaries and two
+// backups answer every read with the same error document. Each read asks four primaries, then makes
+// one deciding attempt, to a backup, and counts no provider.
+func TestRead_ADecidingAttemptPastFivePrimariesThatFailsAlikeCountsNothing(t *testing.T) {
+	rand.InitRandomSeed()
+	const threshold = 3
+	var jsonRPC failedReplyInterface
+	for _, iface := range failedReplyInterfaces() {
+		if iface.apiInterface == spectypes.APIInterfaceJsonRPC {
+			jsonRPC = iface
+		}
+	}
+	benchAfter(t, threshold)
+	fault := refusalReply{http.StatusOK, jsonRPCInternalError}
+	var primaryHits, backupHits atomic.Int64
+	send, endpoints := startFailedReplyRouterWithTiers(t, jsonRPC, upstreams(t, 5, fault, &primaryHits), upstreams(t, 2, fault, &backupHits))
+	for reads := int64(1); reads <= 2*threshold; reads++ {
+		send()
+		require.Equal(t, 4*reads, primaryHits.Load(), "read %d: four primaries, as many as the retry limit lets a read try", reads)
+		require.Equal(t, reads, backupHits.Load(), "read %d: one deciding attempt, to a backup", reads)
+	}
+	for i, endpoint := range endpoints {
+		require.True(t, endpoint.IsEnabled(), "endpoint %d must stay in rotation", i)
+		require.Zero(t, endpoint.ConnectionRefusals, "endpoint %d must not be counted", i)
+	}
 }
