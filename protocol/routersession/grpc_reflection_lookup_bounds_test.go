@@ -278,6 +278,7 @@ func TestDescriptorResolver_NamesTheNodeDoesNotListAreAskedOneAtATime(t *testing
 			}
 			wg.Wait()
 			require.Equal(t, int32(1), streams.maxOpen.Load(), "one reflection stream open at a time")
+			require.Zero(t, g.resolver.queued.Load(), "every lookup has left the queue")
 
 			notMade := 0
 			for name, err := range errs {

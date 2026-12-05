@@ -2,7 +2,6 @@ package routersession
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -15,7 +14,6 @@ import (
 	"github.com/jhump/protoreflect/dynamic"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/stretchr/testify/require"
-	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -113,12 +111,6 @@ func TestDescriptorResolver_ANameTheRouterHoldsIsAnsweredWithoutWaiting(t *testi
 			d, err := snapshot.LookupDescriptor(context.Background(), "google.protobuf.Timestamp")
 			require.NoError(t, err)
 			require.Equal(t, protoreflect.FullName("google.protobuf.Timestamp"), d.FullName())
-
-			// A message the resolver holds, asked for as a service, is answered from its file.
-			started := time.Now()
-			_, err = g.resolver.MethodDescriptor(context.Background(), "grpc.health.v1.HealthCheckRequest", "Get")
-			require.True(t, NodeSaysNotDescribed(err), "not a service: %v", err)
-			require.Less(t, time.Since(started), 100*time.Millisecond, "not held behind the other lookup")
 			require.Equal(t, asked, streams.total.Load(), "no node asked")
 		})
 	}
@@ -241,46 +233,57 @@ func TestGRPCParseInputMessage_TypesAreAskedOfASlowNodeOneAtATime(t *testing.T) 
 	require.Equal(t, int32(1), streams.maxOpen.Load(), "one reflection stream open at a time")
 }
 
-// The resolver holds at most undescribedLimit services and symbols in flight, keyed by undescribedKey.
-// Past that, a new name is not looked up, at once, without waiting: the request gets no definition from
-// this node.
-func TestDescriptorResolver_NamesInFlightAreBounded(t *testing.T) {
+// At most undescribedLimit lookups wait for the node's reflection or hold it. Past that, a lookup that
+// is to ask the node is not made, at once, without waiting, and nothing is held against the name.
+// What the resolver answers without the node never counts: a service the descriptor set holds, a type
+// in a held file, a well-known type, and a service the node's list names are still answered. Names in
+// flight are keyed within the key limit.
+func TestDescriptorResolver_LookupsWaitingForTheNodeAreBounded(t *testing.T) {
 	const memory = time.Second
-	resolver := NewGRPCDescriptorResolver(context.Background(), &common.GrpcConfig{ReflectionTimeout: memory}, "grpc://node.example.com:9090",
-		&common.SafeSyncMap[string, *desc.MethodDescriptor]{},
-		func(context.Context) (*grpc.ClientConn, func(), error) { return nil, nil, errors.New("not used") })
+	conn, _ := startStreamCountingNode(t, true, 0)
+	g := newGRPCConnOverServer(t, &slowReflectionServer{conn: conn})
+	g.nodeUrl.GrpcConfig.DescriptorSource = common.GrpcDescriptorSourceHybrid
+	g.nodeUrl.GrpcConfig.DescriptorSetPath = healthDescriptorSet(t)
+	g.nodeUrl.GrpcConfig.ReflectionTimeout = memory
+	resolver := g.resolver
+	holder, err := desc.WrapFile(anyHolder().UnwrapMessage().ParentFile())
+	require.NoError(t, err)
+	resolver.hold(holder)
+	resolver.noteServiceList([]string{"grpc.reflection.v1.ServerReflection"})
+
 	// Another lookup has the node's reflection, so every name below waits its turn.
 	resolver.place <- struct{}{}
 	t.Cleanup(func() { time.Sleep(memory + 100*time.Millisecond); <-resolver.place })
 
-	ended, cancel := context.WithCancel(context.Background())
-	cancel()
 	pastKeyLimit := "routertest.v1." + strings.Repeat("a", undescribedNameLimit)
 	resolver.resolveService(pastKeyLimit)
-	_, _ = resolver.lookupSymbol(ended, pastKeyLimit)
 	for i := range undescribedLimit - 1 {
 		resolver.resolveService(fmt.Sprintf("routertest.inflight%d.v1.Query", i))
-		_, _ = resolver.lookupSymbol(ended, fmt.Sprintf("routertest.inflight%d.v1.Message", i))
 	}
+	require.Eventually(t, func() bool { return resolver.queued.Load() == undescribedLimit }, memory/2, time.Millisecond)
 	resolver.resolveMu.Lock()
-	require.Len(t, resolver.inflight, undescribedLimit)
-	require.Len(t, resolver.symbols, undescribedLimit)
 	for key := range resolver.inflight {
-		require.LessOrEqual(t, len(key), undescribedNameLimit)
-	}
-	for key := range resolver.symbols {
 		require.LessOrEqual(t, len(key), undescribedNameLimit)
 	}
 	resolver.resolveMu.Unlock()
 
 	started := time.Now()
-	_, err := resolver.MethodDescriptor(context.Background(), "routertest.past.v1.Query", "Get")
+	_, err = resolver.MethodDescriptor(context.Background(), "routertest.past.v1.Query", "Get")
 	require.ErrorIs(t, err, errLookupNotMade)
 	require.ErrorIs(t, err, ErrNoMethodDescriptor)
 	_, err = resolver.lookupSymbol(context.Background(), "routertest.past.v1.Message")
 	require.ErrorIs(t, err, errLookupNotMade)
-	require.Less(t, time.Since(started), memory/2, "not looked up, without waiting")
 	require.NoError(t, resolver.recentFailure("routertest.past.v1.Query"), "nothing held against the name")
+
+	_, err = resolver.MethodDescriptor(context.Background(), "grpc.health.v1.Health", "Check")
+	require.NoError(t, err, "the descriptor set's service")
+	for _, name := range []string{"routertest.anyholder.v1.Holder", "google.protobuf.Timestamp"} {
+		_, err = resolver.lookupSymbol(context.Background(), name)
+		require.NoError(t, err, "%s: held, or a well-known type", name)
+	}
+	_, err = resolver.MethodDescriptor(context.Background(), "grpc.reflection.v1.ServerReflection", "ServerReflectionInfo")
+	require.NoError(t, err, "a service the node's list names")
+	require.Less(t, time.Since(started), memory/2, "none of these waited")
 }
 
 // A service waiting its turn is let through as soon as a read of the node's list names it, while

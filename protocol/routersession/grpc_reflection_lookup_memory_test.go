@@ -1,0 +1,269 @@
+package routersession
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/jhump/protoreflect/desc"
+	"github.com/jhump/protoreflect/dynamic"
+	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/reflection"
+	reflectionv1 "google.golang.org/grpc/reflection/grpc_reflection_v1"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/reflect/protodesc"
+	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
+	"google.golang.org/protobuf/types/descriptorpb"
+	"google.golang.org/protobuf/types/known/emptypb"
+)
+
+// What the resolver holds answers only what it describes, and what the node said it does not describe
+// is remembered for one reflection-timeout, for symbols as for services. So what a node adds later is
+// found within about one reflection-timeout.
+
+// unusedNodeResolver is a resolver whose node is never asked.
+func unusedNodeResolver() *GRPCDescriptorResolver {
+	return NewGRPCDescriptorResolver(context.Background(), &common.GrpcConfig{ReflectionTimeout: time.Minute}, "grpc://node.example.com:9090",
+		&common.SafeSyncMap[string, *desc.MethodDescriptor]{},
+		func(context.Context) (*grpc.ClientConn, func(), error) { return nil, nil, errors.New("not used") })
+}
+
+// growingFile is routertest/growing.proto: service Query with Get, and, from the second version on,
+// the method Added and the message Extra.
+func growingFile(t *testing.T, grown bool) protoreflect.FileDescriptor {
+	t.Helper()
+	empty := ".google.protobuf.Empty"
+	methods := []*descriptorpb.MethodDescriptorProto{{Name: proto.String("Get"), InputType: proto.String(empty), OutputType: proto.String(empty)}}
+	var messages []*descriptorpb.DescriptorProto
+	if grown {
+		methods = append(methods, &descriptorpb.MethodDescriptorProto{Name: proto.String("Added"), InputType: proto.String(empty), OutputType: proto.String(empty)})
+		messages = append(messages, &descriptorpb.DescriptorProto{Name: proto.String("Extra")})
+	}
+	fd, err := protodesc.NewFile(&descriptorpb.FileDescriptorProto{
+		Name:        proto.String("routertest/growing.proto"),
+		Package:     proto.String("routertest.growing.v1"),
+		Syntax:      proto.String("proto3"),
+		Dependency:  []string{emptypb.File_google_protobuf_empty_proto.Path()},
+		MessageType: messages,
+		Service:     []*descriptorpb.ServiceDescriptorProto{{Name: proto.String("Query"), Method: methods}},
+	}, protoregistry.GlobalFiles)
+	require.NoError(t, err)
+	return fd
+}
+
+// growingNode serves reflection for routertest.growing.v1.Query, first in its first version, and in
+// its second once grow is called.
+type growingNode struct {
+	conn  *grpc.ClientConn
+	files atomic.Pointer[protoregistry.Files]
+	grown *protoregistry.Files
+}
+
+func (n *growingNode) FindFileByPath(path string) (protoreflect.FileDescriptor, error) {
+	return n.files.Load().FindFileByPath(path)
+}
+
+func (n *growingNode) FindDescriptorByName(name protoreflect.FullName) (protoreflect.Descriptor, error) {
+	return n.files.Load().FindDescriptorByName(name)
+}
+
+func (n *growingNode) GetServiceInfo() map[string]grpc.ServiceInfo {
+	return map[string]grpc.ServiceInfo{"routertest.growing.v1.Query": {}}
+}
+
+func (n *growingNode) grow() { n.files.Store(n.grown) }
+
+func startGrowingNode(t *testing.T) *growingNode {
+	t.Helper()
+	files := func(fd protoreflect.FileDescriptor) *protoregistry.Files {
+		registry := new(protoregistry.Files)
+		require.NoError(t, registry.RegisterFile(emptypb.File_google_protobuf_empty_proto))
+		require.NoError(t, registry.RegisterFile(fd))
+		return registry
+	}
+	node := &growingNode{grown: files(growingFile(t, true))}
+	node.files.Store(files(growingFile(t, false)))
+	server := grpc.NewServer()
+	reflectionv1.RegisterServerReflectionServer(server, reflection.NewServerV1(reflection.ServerOptions{
+		Services:           node,
+		DescriptorResolver: node,
+		ExtensionResolver:  new(protoregistry.Types),
+	}))
+	node.conn = serveOverBufconn(t, server)
+	return node
+}
+
+// A method the node adds to a service after the router read it is found once the memory of the
+// service's last read lapses: the held file answers only what it describes, and the node's newer
+// answer replaces it.
+func TestDescriptorResolver_AMethodTheNodeAddsLaterIsFoundAfterOneReflectionTimeout(t *testing.T) {
+	const memory = 300 * time.Millisecond
+	node := startGrowingNode(t)
+	g := newGRPCConnOverServer(t, &slowReflectionServer{conn: node.conn})
+	g.nodeUrl.GrpcConfig.ReflectionTimeout = memory
+
+	_, err := g.resolver.MethodDescriptor(context.Background(), "routertest.growing.v1.Query", "Get")
+	require.NoError(t, err)
+	_, err = g.resolver.MethodDescriptor(context.Background(), "routertest.growing.v1.Query", "Added")
+	require.True(t, definitelyNotDescribed(err), "not there yet: %v", err)
+
+	node.grow()
+	_, err = g.resolver.MethodDescriptor(context.Background(), "routertest.growing.v1.Query", "Added")
+	require.True(t, definitelyNotDescribed(err), "within the memory of the service's last read: %v", err)
+
+	time.Sleep(memory + 100*time.Millisecond)
+	md, err := g.resolver.MethodDescriptor(context.Background(), "routertest.growing.v1.Query", "Added")
+	require.NoError(t, err, "found once the memory lapsed")
+	require.NotNil(t, md)
+
+	g.resolver.heldMu.RLock()
+	held := g.resolver.held["routertest/growing.proto"]
+	g.resolver.heldMu.RUnlock()
+	require.NotNil(t, held.FindSymbol("routertest.growing.v1.Extra"), "the node's newer file replaced the held one")
+}
+
+// A symbol the node said it does not describe is asked of it once per reflection-timeout, through the
+// resolver and through a request's conversion; the conversion's answer stays the caller's mistake, as
+// the node's own answer was. A symbol the node adds later is found once the memory lapses.
+func TestDescriptorResolver_ASymbolTheNodeDoesNotDescribeIsAskedOncePerReflectionTimeout(t *testing.T) {
+	const memory = 300 * time.Millisecond
+	conn, streams := startStreamCountingNode(t, true, 0)
+	g := newGRPCConnOverServer(t, &slowReflectionServer{conn: conn})
+	g.nodeUrl.GrpcConfig.ReflectionTimeout = memory
+
+	const unknown = "routertest.unknown.v1.Message"
+	started := time.Now()
+	for range 20 {
+		_, err := g.resolver.lookupSymbol(context.Background(), unknown)
+		require.True(t, NodeSaysNotDescribed(err), "%v", err)
+	}
+	body := []byte(fmt.Sprintf(`{"detail":{"@type":"type.googleapis.com/%s","a":1}}`, unknown))
+	for range 20 {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := g.parseInputMessage(ctx, body, dynamic.NewMessage(anyHolder()))
+		cancel()
+		require.ErrorIs(t, err, ErrGRPCRequestNotValidJSON, "the caller's mistake, as the node's answer was")
+	}
+	require.Less(t, time.Since(started), memory, "all within the memory")
+	require.Equal(t, int32(1), streams.total.Load(), "one lookup for 40 requests")
+
+	time.Sleep(memory + 100*time.Millisecond)
+	_, err := g.resolver.lookupSymbol(context.Background(), unknown)
+	require.True(t, NodeSaysNotDescribed(err), "%v", err)
+	require.Equal(t, int32(2), streams.total.Load(), "asked again once the memory lapsed")
+
+	node := startGrowingNode(t)
+	g = newGRPCConnOverServer(t, &slowReflectionServer{conn: node.conn})
+	g.nodeUrl.GrpcConfig.ReflectionTimeout = memory
+	_, err = g.resolver.lookupSymbol(context.Background(), "routertest.growing.v1.Extra")
+	require.True(t, NodeSaysNotDescribed(err), "not there yet: %v", err)
+	node.grow()
+	time.Sleep(memory + 100*time.Millisecond)
+	_, err = g.resolver.lookupSymbol(context.Background(), "routertest.growing.v1.Extra")
+	require.NoError(t, err, "found once the memory lapsed")
+}
+
+// The record of symbols the node does not describe is bounded as the record of services is: at most
+// undescribedLimit keys, each within the key limit.
+func TestDescriptorResolver_TheRecordOfUndescribedSymbolsIsBounded(t *testing.T) {
+	resolver := unusedNodeResolver()
+	for i := range 3 * undescribedLimit {
+		resolver.rememberSymbolNotDescribed(fmt.Sprintf("routertest.bounded%d.v1.Message", i))
+	}
+	resolver.rememberSymbolNotDescribed("routertest.v1." + strings.Repeat("a", undescribedNameLimit))
+	resolver.memoryMu.Lock()
+	defer resolver.memoryMu.Unlock()
+	require.LessOrEqual(t, len(resolver.undescribedSymbols), undescribedLimit)
+	for key := range resolver.undescribedSymbols {
+		require.LessOrEqual(t, len(key), undescribedNameLimit)
+	}
+}
+
+// A method of a service declared in a file the resolver holds for another lookup is answered from that
+// file, without waiting. A method the file does not describe is not answered from it: it is asked of
+// the node.
+func TestDescriptorResolver_AMethodInAHeldFileIsAnsweredWithoutWaiting(t *testing.T) {
+	node := startAnyPayloadNode(t)
+	g := newGRPCConnOverServer(t, node)
+	g.nodeUrl.GrpcConfig.ReflectionTimeout = 300 * time.Millisecond
+	_, err := g.resolver.lookupSymbol(context.Background(), "review419.Echo")
+	require.NoError(t, err, "the service's file is held from here on")
+
+	g.resolver.place <- struct{}{}
+	defer func() { <-g.resolver.place }()
+	asked := node.reflectionStream.Load()
+
+	started := time.Now()
+	md, err := g.resolver.MethodDescriptor(context.Background(), "review419.Echo", "Call")
+	require.NoError(t, err)
+	require.Equal(t, "Call", md.GetName())
+	require.Less(t, time.Since(started), 100*time.Millisecond)
+	require.Equal(t, asked, node.reflectionStream.Load(), "no node asked")
+
+	_, err = g.resolver.MethodDescriptor(context.Background(), "review419.Echo", "Missing")
+	require.ErrorIs(t, err, errLookupNotMade, "not answered from the held file: it waited for the node")
+}
+
+// The held files' extensions are indexed by the message they extend, and a newer file at a path
+// replaces the extensions the older one declared.
+func TestDescriptorResolver_HeldExtensionsAreIndexedByTheMessageTheyExtend(t *testing.T) {
+	extensionFile := func(t *testing.T, field string) *desc.FileDescriptor {
+		t.Helper()
+		fd, err := protodesc.NewFile(&descriptorpb.FileDescriptorProto{
+			Name:       proto.String("routertest/extending.proto"),
+			Package:    proto.String("routertest.extending.v1"),
+			Syntax:     proto.String("proto2"),
+			Dependency: []string{"google/protobuf/descriptor.proto"},
+			Extension: []*descriptorpb.FieldDescriptorProto{{
+				Name: proto.String(field), Number: proto.Int32(50001), Label: descriptorpb.FieldDescriptorProto_LABEL_OPTIONAL.Enum(),
+				Type: descriptorpb.FieldDescriptorProto_TYPE_STRING.Enum(), Extendee: proto.String(".google.protobuf.MessageOptions"),
+			}},
+		}, protoregistry.GlobalFiles)
+		require.NoError(t, err)
+		file, err := desc.WrapFile(fd)
+		require.NoError(t, err)
+		return file
+	}
+	resolver := unusedNodeResolver()
+
+	resolver.hold(extensionFile(t, "first"))
+	extensions := resolver.heldExtensionsOf("google.protobuf.MessageOptions")
+	require.Len(t, extensions, 1)
+	require.Equal(t, "first", extensions[0].GetName())
+	require.Empty(t, resolver.heldExtensionsOf("google.protobuf.FieldOptions"))
+
+	resolver.hold(extensionFile(t, "second"))
+	extensions = resolver.heldExtensionsOf("google.protobuf.MessageOptions")
+	require.Len(t, extensions, 1, "the newer file replaced the older one's extensions")
+	require.Equal(t, "second", extensions[0].GetName())
+}
+
+// A remembered symbol lapses after one reflection-timeout, whenever the record was last pruned: the
+// record drops lapsed names at most once per span, so an answer older than one span can still be in
+// it, and is not used.
+func TestDescriptorResolver_ARememberedSymbolLapsesAfterOneReflectionTimeout(t *testing.T) {
+	const memory = time.Second
+	resolver := unusedNodeResolver()
+	resolver.grpcConfig.ReflectionTimeout = memory
+
+	resolver.rememberSymbolNotDescribed("routertest.first.v1.Message") // the record is pruned here
+	time.Sleep(3 * memory / 5)
+	resolver.rememberSymbolNotDescribed("routertest.target.v1.Message")
+	time.Sleep(memory / 2)
+	require.False(t, resolver.symbolRememberedNotDescribed("routertest.other.v1.Message")) // and here
+	require.True(t, resolver.symbolRememberedNotDescribed("routertest.target.v1.Message"), "within its span")
+	time.Sleep(3 * memory / 5)
+
+	resolver.memoryMu.Lock()
+	_, stillInTheRecord := resolver.undescribedSymbols[undescribedKey("routertest.target.v1.Message")]
+	resolver.memoryMu.Unlock()
+	require.True(t, stillInTheRecord, "not pruned since: the case this pins")
+	require.False(t, resolver.symbolRememberedNotDescribed("routertest.target.v1.Message"), "older than one span, so not used")
+}
