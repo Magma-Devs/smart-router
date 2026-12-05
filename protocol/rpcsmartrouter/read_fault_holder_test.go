@@ -281,3 +281,34 @@ func TestHoldReadFault_MarksTheAttempt(t *testing.T) {
 	require.False(t, holdReadFault(withAttemptHeldMark(context.Background(), &noHolder), func() {}))
 	require.False(t, noHolder.Load())
 }
+
+// A read that ends without its deciding attempt's answer closes its holder: nothing held is
+// counted, an answer that still arrives counts none of it, and a fault that still arrives is
+// dropped too. A request already answered is left as it is.
+func TestReadFaultHolder_CloseCountsNothing(t *testing.T) {
+	var strikes int
+	strike := func() { strikes++ }
+
+	holder := &readFaultHolder{}
+	require.True(t, holder.hold(strike))
+	require.True(t, holder.hold(strike))
+	holder.close()
+	holder.answer()
+	require.Zero(t, strikes, "an answer after the read ended counts no held fault")
+	require.True(t, holder.hold(strike), "a fault after the read ended is taken, and dropped")
+	holder.answer()
+	require.Zero(t, strikes)
+	require.False(t, holder.onlyHeldFaults(), "a closed holder opens no deciding attempt")
+
+	answered := &readFaultHolder{}
+	require.True(t, answered.hold(strike))
+	answered.answer()
+	require.Equal(t, 1, strikes)
+	answered.close()
+	require.False(t, answered.hold(strike), "an answered request still counts a later fault at once")
+	strike()
+	require.Equal(t, 2, strikes)
+
+	var none *readFaultHolder
+	none.close()
+}

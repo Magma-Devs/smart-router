@@ -588,6 +588,16 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 		startNewBatchTicker := time.NewTicker(relayTimeout)
 		defer startNewBatchTicker.Stop()
 
+		// decidingDeadline fires one attempt window after the deciding attempt is sent: the wait
+		// a normal attempt gets before a hedge goes out. Nil, so never selected, until then.
+		var decidingDeadline <-chan time.Time
+		var decidingTimer *time.Timer
+		defer func() {
+			if decidingTimer != nil {
+				decidingTimer.Stop()
+			}
+		}()
+
 		// Start the relay state machine
 		for {
 			// SmartRouter: Priority check for processing timeout before select
@@ -711,6 +721,8 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 						if gate := decidingAttemptGateOf(sm.ctx); gate != nil {
 							gate.Aim()
 						}
+						decidingTimer = time.NewTimer(relayTimeout)
+						decidingDeadline = decidingTimer.C
 					}
 					// A retry after a completed attempt, not a hedge. Clear any hedge the ticker asked
 					// for and never got out, so this dispatch is not counted as that hedge firing.
@@ -775,6 +787,21 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 					// hedge is not the same as sending one.
 					sm.hedgePending = true
 				}
+
+			case <-decidingDeadline:
+				// The deciding attempt has not answered within its attempt window. The read ends
+				// with what its own attempts returned, and the deciding attempt is cut off with it,
+				// as a hedge's loser is: no hedge goes out in its place, and nothing is counted.
+				utils.FormatDebug("[StateMachine] the deciding attempt did not answer within its attempt window",
+					utils.LogAttr("GUID", sm.ctx),
+					utils.LogAttr("attemptWindow", relayTimeout),
+				)
+				if gate := decidingAttemptGateOf(sm.ctx); gate != nil {
+					gate.Expire()
+				}
+				sm.setStopReason(StopReasonDecidingAttemptUnanswered)
+				relayTaskChannel <- RelayStateSendInstructions{Done: true, StopReason: StopReasonDecidingAttemptUnanswered}
+				return
 
 			case returnErr := <-returnCondition:
 				utils.FormatTrace("[StateMachine] returnErr := <-returnCondition", utils.LogAttr("batch", sm.usedProviders.BatchNumber()), utils.LogAttr("GUID", sm.ctx))

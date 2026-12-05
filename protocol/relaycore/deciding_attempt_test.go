@@ -2,21 +2,26 @@ package relaycore
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 )
 
-// countingGate is a DecidingAttemptGate that answers open and counts how often it is asked.
+// countingGate is a DecidingAttemptGate that answers open and counts how often each method is
+// called.
 type countingGate struct {
-	open  bool
-	opens int
+	open                 bool
+	opens, aims, expires atomic.Int32
 }
 
-func (g *countingGate) Open() bool { g.opens++; return g.open }
-func (g *countingGate) Aim()       {}
+func (g *countingGate) Open() bool { g.opens.Add(1); return g.open }
+func (g *countingGate) Aim()       { g.aims.Add(1) }
+func (g *countingGate) Expire()    { g.expires.Add(1) }
 
 // limitPolicy stops at the limits unless the deciding attempt is open, and records the inputs.
 type limitPolicy struct {
@@ -66,7 +71,7 @@ func TestDecideAfterResults_AsksTheGateAtTheLimitsOnly(t *testing.T) {
 		gate, policy := &countingGate{open: true}, &limitPolicy{}
 		out := machine(gate, policy, failed).decideAfterResults()
 		require.Equal(t, "Default", out.Reason)
-		require.Zero(t, gate.opens)
+		require.Zero(t, gate.opens.Load())
 		require.Len(t, policy.inputs, 1)
 	})
 
@@ -74,7 +79,7 @@ func TestDecideAfterResults_AsksTheGateAtTheLimitsOnly(t *testing.T) {
 		gate, policy := &countingGate{}, &limitPolicy{atLimit: true}
 		out := machine(gate, policy, failed).decideAfterResults()
 		require.Equal(t, ActionStop, out.Action)
-		require.Equal(t, 1, gate.opens)
+		require.Equal(t, int32(1), gate.opens.Load())
 		require.Len(t, policy.inputs, 1)
 	})
 
@@ -94,14 +99,14 @@ func TestDecideAfterResults_AsksTheGateAtTheLimitsOnly(t *testing.T) {
 		sm.decidingAttemptMade = true
 		out := sm.decideAfterResults()
 		require.Equal(t, ActionStop, out.Action)
-		require.Zero(t, gate.opens)
+		require.Zero(t, gate.opens.Load())
 	})
 
 	t.Run("with no failures the gate is not asked", func(t *testing.T) {
 		gate, policy := &countingGate{open: true}, &limitPolicy{atLimit: true}
 		out := machine(gate, policy, ResultsSummary{}).decideAfterResults()
 		require.Equal(t, ActionStop, out.Action)
-		require.Zero(t, gate.opens)
+		require.Zero(t, gate.opens.Load())
 	})
 
 	t.Run("a request with no gate stops at the limits", func(t *testing.T) {
@@ -111,4 +116,62 @@ func TestDecideAfterResults_AsksTheGateAtTheLimitsOnly(t *testing.T) {
 		out := sm.decideAfterResults()
 		require.Equal(t, ActionStop, out.Action)
 	})
+}
+
+// blockingChecker is a ResultsCheckerInf whose summary is fixed and whose WaitForResults returns
+// once per value sent on results, and otherwise waits for the request to end.
+type blockingChecker struct {
+	summary ResultsSummary
+	results chan struct{}
+}
+
+func (c blockingChecker) WaitForResults(ctx context.Context) error {
+	select {
+	case <-c.results:
+	case <-ctx.Done():
+	}
+	return nil
+}
+func (c blockingChecker) HasRequiredNodeResults(int) (bool, int) { return false, 0 }
+func (c blockingChecker) GetResultsSummary() ResultsSummary      { return c.summary }
+func (c blockingChecker) CrossValidationMissingOnlyGroups() bool { return false }
+
+// windowSender is a RelaySenderInf with a 5 s processing budget and a 100 ms attempt window.
+type windowSender struct{ stubRelaySender }
+
+func (windowSender) GetProcessingTimeout(chainlib.ChainMessage) (time.Duration, time.Duration) {
+	return 5 * time.Second, 100 * time.Millisecond
+}
+
+// TestDecidingAttempt_EndsTheReadAfterOneAttemptWindow drives the state machine's loop: a read at
+// its limits makes its deciding attempt (Aim), and when that attempt has not answered one attempt
+// window later, the read ends (Expire, StopReasonDecidingAttemptUnanswered) with no further attempt.
+func TestDecidingAttempt_EndsTheReadAfterOneAttemptWindow(t *testing.T) {
+	gate := &countingGate{open: true}
+	usedProviders := routersession.NewUsedProviders(nil)
+	sm, err := NewUnifiedRelayStateMachine(WithDecidingAttemptGate(context.Background(), gate), usedProviders,
+		&windowSender{stubRelaySender{t: t}}, newRetryTestProtocolMessage(t, nil, nil), nil, false,
+		StateMachineConfig{MaxRetries: 10, SendRelayAttempts: 3}, &limitPolicy{atLimit: true}, nil, false)
+	require.NoError(t, err)
+	checker := blockingChecker{summary: ResultsSummary{NodeErrors: 4}, results: make(chan struct{}, 1)}
+	sm.SetResultsChecker(checker)
+
+	tasks, err := sm.GetRelayTaskChannel()
+	require.NoError(t, err)
+	first := <-tasks
+	require.False(t, first.IsDone(), "the first attempt")
+
+	checker.results <- struct{}{} // the attempts so far came back, at the limits
+	deciding := <-tasks
+	require.False(t, deciding.IsDone(), "the deciding attempt")
+	sent := time.Now()
+	require.Equal(t, int32(1), gate.aims.Load())
+
+	end := <-tasks
+	waited := time.Since(sent)
+	require.True(t, end.IsDone())
+	require.Equal(t, StopReasonDecidingAttemptUnanswered, end.StopReason)
+	require.Equal(t, int32(1), gate.expires.Load(), "the read ends without the deciding attempt's answer")
+	require.GreaterOrEqual(t, waited, 90*time.Millisecond, "the deciding attempt gets a whole attempt window")
+	require.Less(t, waited, time.Second, "and no more")
 }

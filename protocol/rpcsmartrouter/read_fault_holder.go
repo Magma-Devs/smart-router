@@ -35,7 +35,10 @@ import (
 type readFaultHolder struct {
 	mu       sync.Mutex
 	answered bool
-	held     []func()
+	// closed is set when the read ended without an answer while its deciding attempt was still out
+	// (close): nothing more is counted for it.
+	closed bool
+	held   []func()
 	// heldCount is how many faults the request has had held, applied or not, and otherFailures how
 	// many of its attempts failed in any other way (noteOtherFailure). Together they open a read's
 	// deciding attempt (onlyHeldFaults).
@@ -51,12 +54,32 @@ func (h *readFaultHolder) hold(strike func()) bool {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.closed {
+		return true // the read ended unanswered: the strike is dropped, as the held ones were
+	}
 	if h.answered {
 		return false
 	}
 	h.held = append(h.held, strike)
 	h.heldCount++
 	return true
+}
+
+// close ends the request's holding without an answer: the held strikes are dropped, so an answer
+// that still arrives counts none of them, and a fault that still arrives is dropped too. Called when the
+// read ends because its deciding attempt did not answer within its attempt window
+// (relaycore.DecidingAttemptGate.Expire). A request already answered is left as it is.
+func (h *readFaultHolder) close() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.answered {
+		return
+	}
+	h.closed = true
+	h.held = nil
 }
 
 // noteOtherFailure records that one of the request's attempts failed with something this holder
@@ -81,7 +104,7 @@ func (h *readFaultHolder) onlyHeldFaults() bool {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return !h.answered && h.heldCount > 0 && h.otherFailures == 0
+	return !h.answered && !h.closed && h.heldCount > 0 && h.otherFailures == 0
 }
 
 // answer records that a provider answered the request, and applies every strike held so far, each
@@ -261,4 +284,10 @@ func (g *readDecidingAttemptGate) Aim() {
 		}
 	}
 	utils.FormatDebug("deciding attempt goes to the backup tier", utils.LogAttr("primariesSetAside", primaries), utils.LogAttr("GUID", g.ctx))
+}
+
+// Expire: the read ends without its deciding attempt's answer, so its holder closes: nothing is
+// counted for it, and an answer that still arrives counts none of its held faults.
+func (g *readDecidingAttemptGate) Expire() {
+	g.holder.close()
 }
