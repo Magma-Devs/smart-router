@@ -35,10 +35,7 @@ import (
 type readFaultHolder struct {
 	mu       sync.Mutex
 	answered bool
-	// closed is set when the read ended without an answer while its deciding attempt was still out
-	// (close): nothing more is counted for it.
-	closed bool
-	held   []func()
+	held     []func()
 	// heldCount is how many faults the request has had held, applied or not, and otherFailures how
 	// many of its attempts failed in any other way (noteOtherFailure). Together they open a read's
 	// deciding attempt (onlyHeldFaults).
@@ -54,32 +51,12 @@ func (h *readFaultHolder) hold(strike func()) bool {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.closed {
-		return true // the read ended unanswered: the strike is dropped, as the held ones were
-	}
 	if h.answered {
 		return false
 	}
 	h.held = append(h.held, strike)
 	h.heldCount++
 	return true
-}
-
-// close ends the request's holding without an answer: the held strikes are dropped, so an answer
-// that still arrives counts none of them, and a fault that still arrives is dropped too. Called when the
-// read ends because its deciding attempt did not answer within its attempt window
-// (relaycore.DecidingAttemptGate.Expire). A request already answered is left as it is.
-func (h *readFaultHolder) close() {
-	if h == nil {
-		return
-	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.answered {
-		return
-	}
-	h.closed = true
-	h.held = nil
 }
 
 // noteOtherFailure records that one of the request's attempts failed with something this holder
@@ -104,7 +81,7 @@ func (h *readFaultHolder) onlyHeldFaults() bool {
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return !h.answered && !h.closed && h.heldCount > 0 && h.otherFailures == 0
+	return !h.answered && h.heldCount > 0 && h.otherFailures == 0
 }
 
 // answer records that a provider answered the request, and applies every strike held so far, each
@@ -233,6 +210,29 @@ type readDecidingAttemptGate struct {
 	protocolMessage chainlib.ProtocolMessage
 	usedProviders   *routersession.UsedProviders
 	holder          *readFaultHolder
+	// decidingDispatch is set by Aim and taken by the dispatch that follows it, so the relay path
+	// sends the deciding attempt detached from the read (takeDecidingDispatch).
+	decidingDispatch atomic.Bool
+}
+
+type readDecidingAttemptGateKey struct{}
+
+// withReadDecidingAttemptGate gives a client request its gate, both as the state machine's
+// relaycore.DecidingAttemptGate and for the relay path (readDecidingAttemptGateOf).
+func withReadDecidingAttemptGate(ctx context.Context, gate *readDecidingAttemptGate) context.Context {
+	return relaycore.WithDecidingAttemptGate(context.WithValue(ctx, readDecidingAttemptGateKey{}, gate), gate)
+}
+
+// readDecidingAttemptGateOf is the request's gate, nil when it has none.
+func readDecidingAttemptGateOf(ctx context.Context) *readDecidingAttemptGate {
+	gate, _ := ctx.Value(readDecidingAttemptGateKey{}).(*readDecidingAttemptGate)
+	return gate
+}
+
+// takeDecidingDispatch reports whether the dispatch being made is the request's deciding attempt,
+// once: Aim marks it just before the state machine asks for it.
+func (g *readDecidingAttemptGate) takeDecidingDispatch() bool {
+	return g != nil && g.decidingDispatch.CompareAndSwap(true, false)
 }
 
 // newReadDecidingAttemptGate is the gate of the request whose context is ctx, with its
@@ -268,11 +268,12 @@ func (g *readDecidingAttemptGate) Open() bool {
 	return len(primaries)+len(backups) > 0
 }
 
-// Aim sends the deciding attempt to the backup tier when the request has asked primaries only and a
-// backup could take it: the primaries not yet asked are set aside for the request, so selection,
-// which offers primaries first, offers the backups. Otherwise selection picks as usual, from the
-// tier the request is in.
+// Aim marks the dispatch that follows as the deciding attempt (takeDecidingDispatch), and sends it
+// to the backup tier when the request has asked primaries only and a backup could take it: the
+// primaries not yet asked are set aside for the request, so selection, which offers primaries
+// first, offers the backups. Otherwise selection picks as usual, from the tier the request is in.
 func (g *readDecidingAttemptGate) Aim() {
+	g.decidingDispatch.Store(true)
 	primaries, backups, backupTried := g.untried()
 	if backupTried || len(backups) == 0 || len(primaries) == 0 {
 		return
@@ -284,10 +285,4 @@ func (g *readDecidingAttemptGate) Aim() {
 		}
 	}
 	utils.FormatDebug("deciding attempt goes to the backup tier", utils.LogAttr("primariesSetAside", primaries), utils.LogAttr("GUID", g.ctx))
-}
-
-// Expire: the read ends without its deciding attempt's answer, so its holder closes: nothing is
-// counted for it, and an answer that still arrives counts none of its held faults.
-func (g *readDecidingAttemptGate) Expire() {
-	g.holder.close()
 }

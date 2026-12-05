@@ -15,13 +15,12 @@ import (
 // countingGate is a DecidingAttemptGate that answers open and counts how often each method is
 // called.
 type countingGate struct {
-	open                 bool
-	opens, aims, expires atomic.Int32
+	open        bool
+	opens, aims atomic.Int32
 }
 
 func (g *countingGate) Open() bool { g.opens.Add(1); return g.open }
 func (g *countingGate) Aim()       { g.aims.Add(1) }
-func (g *countingGate) Expire()    { g.expires.Add(1) }
 
 // limitPolicy stops at the limits unless the deciding attempt is open, and records the inputs.
 type limitPolicy struct {
@@ -145,7 +144,8 @@ func (windowSender) GetProcessingTimeout(chainlib.ChainMessage) (time.Duration, 
 
 // TestDecidingAttempt_EndsTheReadAfterOneAttemptWindow drives the state machine's loop: a read at
 // its limits makes its deciding attempt (Aim), and when that attempt has not answered one attempt
-// window later, the read ends (Expire, StopReasonDecidingAttemptUnanswered) with no further attempt.
+// window later, the read answers its client (StopReasonDecidingAttemptUnanswered) with no further
+// attempt.
 func TestDecidingAttempt_EndsTheReadAfterOneAttemptWindow(t *testing.T) {
 	gate := &countingGate{open: true}
 	usedProviders := routersession.NewUsedProviders(nil)
@@ -171,7 +171,6 @@ func TestDecidingAttempt_EndsTheReadAfterOneAttemptWindow(t *testing.T) {
 	waited := time.Since(sent)
 	require.True(t, end.IsDone())
 	require.Equal(t, StopReasonDecidingAttemptUnanswered, end.StopReason)
-	require.Equal(t, int32(1), gate.expires.Load(), "the read ends without the deciding attempt's answer")
 	require.GreaterOrEqual(t, waited, 90*time.Millisecond, "the deciding attempt gets a whole attempt window")
 	require.Less(t, waited, time.Second, "and no more")
 }

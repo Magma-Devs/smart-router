@@ -85,6 +85,10 @@ type RPCSmartRouterServer struct {
 	// node offers it", so the WARN fires once per extension per endpoint rather than per request.
 	warnedUnavailableExtensions sync.Map
 
+	// serveCtx is the context ServeRPCRequests runs under: it ends with the router. A read's
+	// deciding attempt, detached from the read (decidingAttemptContext), ends with it.
+	serveCtx context.Context
+
 	chainParser          chainlib.ChainParser
 	chainState           *chainstate.ChainState // MAG-2160 (Topic C): per-chain consensus tip — replaces the global ChainTracker, the estimator, and the atomic
 	sessionManager       *routersession.ConsumerSessionManager
@@ -183,6 +187,7 @@ func (rpcss *RPCSmartRouterServer) ServeRPCRequests(
 	wsSubscriptionManager chainlib.WSSubscriptionManager,
 	smartRouterEndpointMetrics *metrics.SmartRouterMetricsManager,
 ) (err error) {
+	rpcss.serveCtx = ctx
 	rpcss.sessionManager = sessionManager
 	rpcss.listenEndpoint = listenEndpoint
 	rpcss.cache = cache
@@ -2860,7 +2865,7 @@ func (rpcss *RPCSmartRouterServer) ProcessRelaySend(ctx context.Context, protoco
 	usedProviders.SetChainID(rpcss.listenEndpoint.ChainID)
 	// A read whose attempts all met such a fault makes one more attempt past its limits, when a
 	// provider not yet asked could take it (relaycore.DecidingAttemptGate).
-	ctx = relaycore.WithDecidingAttemptGate(ctx, rpcss.newReadDecidingAttemptGate(ctx, protocolMessage, usedProviders))
+	ctx = withReadDecidingAttemptGate(ctx, rpcss.newReadDecidingAttemptGate(ctx, protocolMessage, usedProviders))
 	if rpcss.listenEndpoint.ApiInterface == spectypes.APIInterfaceGrpc {
 		ctx = context.WithValue(ctx, grpcRequestHealthKey{}, &routersession.RequestEndpointHealth{})
 	}
@@ -3558,6 +3563,25 @@ func relayContext(batchCtx context.Context, selection relaycore.Selection, linge
 	}
 }
 
+// decidingAttemptContext is the context of a read's deciding attempt (relaycore.DecidingAttemptGate).
+// It is detached from the read's cancel, as a cross-validation straggler's is (relayContext): the
+// read answers its client one attempt window after the deciding attempt went out, and the attempt
+// goes on to its own attempt budget, which the sender holds it to. Its answer then counts the faults
+// held for the read, its failing alike counts nothing, and its running out of budget is counted
+// against it as any attempt's is. Values (GUID, IP forwarding metadata) are preserved. It ends with
+// the router: the context ServeRPCRequests runs under cancels it too.
+func (rpcss *RPCSmartRouterServer) decidingAttemptContext(batchCtx context.Context) (context.Context, context.CancelFunc) {
+	relayCtx, cancel := context.WithCancel(context.WithoutCancel(batchCtx))
+	if rpcss.serveCtx == nil {
+		return relayCtx, cancel
+	}
+	stop := context.AfterFunc(rpcss.serveCtx, cancel)
+	return relayCtx, func() {
+		stop()
+		cancel()
+	}
+}
+
 // errLostBroadcastRejection is the release reason for a lostBroadcastRejection.
 var errLostBroadcastRejection = errors.New("stateful delivery rejected after another upstream accepted the write")
 
@@ -3871,10 +3895,19 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 		relayProcessor.SetCrossValidationRelayDeadline(time.Now().Add(relayTimeout + attemptBudget + maxNodeTimeout + crossValidationStragglerGrace))
 	}
 
+	// A read's deciding attempt runs detached from the read: the read answers its client one attempt
+	// window after sending it, and the attempt goes on to its own budget so that its outcome still
+	// settles the faults held for the read (decidingAttemptContext).
+	decidingAttempt := readDecidingAttemptGateOf(ctx).takeDecidingDispatch()
+
 	// Launch goroutines for each direct RPC endpoint (parallel relay pattern)
 	for endpointAddress, sessionInfo := range sessions {
 		go func(endpointAddress string, sessionInfo *routersession.SessionInfo) {
 			goroutineCtx, goroutineCtxCancel := relayContext(ctx, selection, statefulDeliveryLinger)
+			if decidingAttempt {
+				goroutineCtxCancel()
+				goroutineCtx, goroutineCtxCancel = rpcss.decidingAttemptContext(ctx)
+			}
 
 			guid, found := utils.GetUniqueIdentifier(ctx)
 			if found {

@@ -789,16 +789,14 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 				}
 
 			case <-decidingDeadline:
-				// The deciding attempt has not answered within its attempt window. The read ends
-				// with what its own attempts returned, and the deciding attempt is cut off with it,
-				// as a hedge's loser is: no hedge goes out in its place, and nothing is counted.
-				utils.FormatDebug("[StateMachine] the deciding attempt did not answer within its attempt window",
+				// The deciding attempt has not answered within its attempt window. The client gets
+				// what the read's own attempts returned, now, and no hedge goes out in its place. The
+				// deciding attempt itself runs on, detached from the read, to its own budget: its
+				// answer, or its failure, still settles the faults held for the read.
+				utils.FormatDebug("[StateMachine] the deciding attempt did not answer within its attempt window; the read answers its client",
 					utils.LogAttr("GUID", sm.ctx),
 					utils.LogAttr("attemptWindow", relayTimeout),
 				)
-				if gate := decidingAttemptGateOf(sm.ctx); gate != nil {
-					gate.Expire()
-				}
 				sm.setStopReason(StopReasonDecidingAttemptUnanswered)
 				relayTaskChannel <- RelayStateSendInstructions{Done: true, StopReason: StopReasonDecidingAttemptUnanswered}
 				return

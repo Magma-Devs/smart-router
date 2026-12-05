@@ -283,59 +283,149 @@ func withProcessingBudget(t *testing.T, budget time.Duration) {
 }
 
 // TestRead_TheDecidingAttemptIsTheOnlyCallPastTheLimit: four primaries fault and every backup is
-// silent. The deciding attempt goes to one backup and gets one attempt window: no hedge goes out
-// beside it, and when it has not answered the read ends with the primaries' error, after five calls,
-// with nothing counted. The silent backup's request is cut off.
+// silent. The deciding attempt goes to one backup; no hedge goes out beside it, and one attempt
+// window later the read answers its client with the primaries' error, after five calls. The
+// deciding attempt runs on to its own budget, and the silent backup takes the strike any attempt
+// that runs out of budget takes. Nothing answered, so the primaries are not counted.
 func TestRead_TheDecidingAttemptIsTheOnlyCallPastTheLimit(t *testing.T) {
 	rand.InitRandomSeed()
-	withProcessingBudget(t, 5*time.Second)
+	withProcessingBudget(t, 1500*time.Millisecond)
 	benchAfter(t, 1)
-	var jsonRPC failedReplyInterface
-	for _, iface := range failedReplyInterfaces() {
-		if iface.apiInterface == spectypes.APIInterfaceJsonRPC {
-			jsonRPC = iface
-		}
-	}
+	jsonRPC := jsonRPCReadInterface()
 	var primaryHits atomic.Int64
-	var backupArrivals, backupsCutOff atomic.Int32
-	backups := []string{silentUpstream(t, &backupArrivals, &backupsCutOff), silentUpstream(t, &backupArrivals, &backupsCutOff), silentUpstream(t, &backupArrivals, &backupsCutOff)}
+	var backupArrivals, backupsGaveUp atomic.Int32
+	backups := []string{silentUpstream(t, &backupArrivals, &backupsGaveUp), silentUpstream(t, &backupArrivals, &backupsGaveUp), silentUpstream(t, &backupArrivals, &backupsGaveUp)}
 	send, endpoints := startFailedReplyRouterWithTiers(t, jsonRPC, upstreams(t, 4, refusalReply{http.StatusOK, jsonRPCInternalError}, &primaryHits), backups)
+	relayEnds := captureRelayEnds(t)
 
 	started := time.Now()
 	clientRead := send()
 	elapsed := time.Since(started)
 
-	require.Less(t, elapsed, decidingAttemptWindowBound, "the deciding attempt gets one attempt window, not the read's budget")
+	require.Less(t, elapsed, decidingAttemptWindowBound, "the client is answered one attempt window after the deciding attempt")
+	require.Equal(t, relaycore.StopReasonDecidingAttemptUnanswered, relayEndStopReason(t, relayEnds, clientRead),
+		"the read stopped for its deciding attempt's window, not for running out of its budget")
 	require.Contains(t, clientRead.body, `"code":-32603`, "nothing answered, so the caller gets the primaries' error")
 	require.Equal(t, int64(4), primaryHits.Load(), "the four primaries")
 	require.Equal(t, int32(1), backupArrivals.Load(), "one deciding attempt, and no hedge beside it")
-	require.Eventually(t, func() bool { return backupsCutOff.Load() == 1 }, 5*time.Second, 10*time.Millisecond,
-		"the deciding attempt is cut off when the read ends")
-	for i, endpoint := range endpoints {
-		require.True(t, endpoint.IsEnabled(), "endpoint %d", i)
-		require.Zero(t, endpoint.ConnectionRefusals, "endpoint %d: nothing answered, so nothing is counted", i)
+
+	// The deciding attempt ends on its own budget, after the read: wait for it, so no relay of
+	// this test is still running when it returns.
+	require.Eventually(t, func() bool { return backupsGaveUp.Load() == 1 }, 10*time.Second, 10*time.Millisecond,
+		"the deciding attempt runs to its own budget")
+	asked := -1
+	require.Eventually(t, func() bool {
+		for i, backup := range endpoints[4:] {
+			if !backup.IsEnabled() {
+				asked = i
+				return true
+			}
+		}
+		return false
+	}, 10*time.Second, 10*time.Millisecond, "the backup asked is counted for running out of budget")
+	require.Equal(t, int32(1), backupArrivals.Load(), "still one deciding attempt")
+	for i, backup := range endpoints[4:] {
+		if i != asked {
+			require.True(t, backup.IsEnabled(), "backup %d was not asked", i)
+			require.Zero(t, backup.ConnectionRefusals, "backup %d was not asked and is not counted", i)
+		}
+	}
+	for i, primary := range endpoints[:4] {
+		require.True(t, primary.IsEnabled(), "primary %d", i)
+		require.Zero(t, primary.ConnectionRefusals, "primary %d: nothing answered, so its held fault is not counted", i)
 	}
 }
 
-// TestRead_NoReadWaitsLongerThanTheDecidingAttemptsWindow: four primaries fault, one backup is
-// silent and one answers. Each read's deciding attempt goes to one of the two. When it reaches the
-// answering one, the read is answered; when it reaches the silent one, the read ends one attempt
-// window later. No read waits for its whole budget.
-func TestRead_NoReadWaitsLongerThanTheDecidingAttemptsWindow(t *testing.T) {
+// TestRead_ALateDecidingAnswerCountsTheHeldFaults: four primaries fault and the backup answers, but
+// later than one attempt window. Each read's client gets the primaries' error at the window; the
+// deciding attempt goes on, the backup's answer comes, and it counts the primaries' held faults. Once
+// the primaries are benched at --bench-after, the reads go to the backup and get its answer.
+func TestRead_ALateDecidingAnswerCountsTheHeldFaults(t *testing.T) {
 	rand.InitRandomSeed()
 	withProcessingBudget(t, 5*time.Second)
-	benchAfter(t, 100)
-	var jsonRPC failedReplyInterface
-	for _, iface := range failedReplyInterfaces() {
-		if iface.apiInterface == spectypes.APIInterfaceJsonRPC {
-			jsonRPC = iface
+	const threshold = 3
+	benchAfter(t, threshold)
+	jsonRPC := jsonRPCReadInterface()
+	answer := `{"jsonrpc":"2.0","id":77,"result":"0x10"}`
+	var primaryHits, backupHits atomic.Int64
+	send, endpoints := startFailedReplyRouterWithTiers(t, jsonRPC,
+		upstreams(t, 4, refusalReply{http.StatusOK, jsonRPCInternalError}, &primaryHits),
+		[]string{delayedUpstream(t, 700*time.Millisecond, refusalReply{http.StatusOK, answer}, &backupHits)})
+	primaries := endpoints[:4]
+	benched := func() bool {
+		for _, primary := range primaries {
+			if primary.IsEnabled() {
+				return false
+			}
+		}
+		return true
+	}
+
+	for read := int64(1); read <= threshold; read++ {
+		started := time.Now()
+		clientRead := send()
+		require.Less(t, time.Since(started), decidingAttemptWindowBound, "read %d: the client is answered at the window", read)
+		require.Contains(t, clientRead.body, `"code":-32603`, "read %d: the client gets the primaries' error, not the late answer", read)
+		require.Eventually(t, func() bool { return backupHits.Load() == read }, 5*time.Second, 10*time.Millisecond,
+			"read %d: the deciding attempt's answer comes late", read)
+		if read < threshold {
+			for i, primary := range primaries {
+				require.True(t, primary.IsEnabled(), "read %d: primary %d is not benched before --bench-after", read, i)
+			}
 		}
 	}
-	var primaryHits, answered atomic.Int64
-	var silentArrivals, silentCutOff atomic.Int32
-	send, _ := startFailedReplyRouterWithTiers(t, jsonRPC,
+	// Nothing but the late answers counts the primaries: each read's client got their error.
+	require.Eventually(t, benched, 5*time.Second, 10*time.Millisecond, "the late answers count the held faults: every primary is benched at --bench-after")
+
+	clientRead := send()
+	require.JSONEq(t, answer, clientRead.body, "with the primaries benched, the read gets the backup's answer")
+	require.Zero(t, endpoints[4].ConnectionRefusals, "the backup is not counted")
+}
+
+// TestRead_ASilentBackupIsBenchedByItsDecidingAttempts: four primaries fault and the backup never
+// answers. Each read answers its client at the window; each deciding attempt runs out of its budget
+// and counts against the backup, which is benched at --bench-after. The primaries are never counted.
+func TestRead_ASilentBackupIsBenchedByItsDecidingAttempts(t *testing.T) {
+	rand.InitRandomSeed()
+	withProcessingBudget(t, time.Second)
+	const threshold = 2
+	benchAfter(t, threshold)
+	jsonRPC := jsonRPCReadInterface()
+	var primaryHits atomic.Int64
+	var backupArrivals, backupGaveUp atomic.Int32
+	send, endpoints := startFailedReplyRouterWithTiers(t, jsonRPC,
 		upstreams(t, 4, refusalReply{http.StatusOK, jsonRPCInternalError}, &primaryHits),
-		[]string{silentUpstream(t, &silentArrivals, &silentCutOff), countingUpstream(t, refusalReply{http.StatusOK, `{"jsonrpc":"2.0","id":77,"result":"0x10"}`}, &answered)})
+		[]string{silentUpstream(t, &backupArrivals, &backupGaveUp)})
+	backup := endpoints[4]
+	for read := int32(1); read <= threshold; read++ {
+		started := time.Now()
+		send()
+		require.Less(t, time.Since(started), decidingAttemptWindowBound, "read %d: the client is answered at the window", read)
+		require.Eventually(t, func() bool { return backupGaveUp.Load() == read }, 5*time.Second, 10*time.Millisecond,
+			"read %d: the deciding attempt runs to its budget", read)
+	}
+	require.Eventually(t, func() bool { return !backup.IsEnabled() }, 5*time.Second, 10*time.Millisecond,
+		"the silent backup is benched at --bench-after")
+	for i, primary := range endpoints[:4] {
+		require.Zero(t, primary.ConnectionRefusals, "primary %d: nothing answered, so its held fault is not counted", i)
+	}
+}
+
+// TestRead_NoReadWaitsLongerThanTheDecidingAttemptsWindow: four primaries fault, one backup answers
+// at once and one answers the same error document as the primaries, but later than one attempt
+// window. Each read's deciding attempt goes to one of the two. When it reaches the first, the read is
+// answered; when it reaches the slow one, the read answers its client at the window, and the
+// deciding attempt fails alike after the read, which counts nothing. No read waits for its whole
+// budget. (A backup that never answers is TestRead_ASilentBackupIsBenchedByItsDecidingAttempts.)
+func TestRead_NoReadWaitsLongerThanTheDecidingAttemptsWindow(t *testing.T) {
+	rand.InitRandomSeed()
+	withProcessingBudget(t, 2*time.Second)
+	jsonRPC := jsonRPCReadInterface()
+	fault := refusalReply{http.StatusOK, jsonRPCInternalError}
+	var primaryHits, answered, slowFailures atomic.Int64
+	send, _ := startFailedReplyRouterWithTiers(t, jsonRPC,
+		upstreams(t, 4, fault, &primaryHits),
+		[]string{delayedUpstream(t, time.Second, fault, &slowFailures), countingUpstream(t, refusalReply{http.StatusOK, `{"jsonrpc":"2.0","id":77,"result":"0x10"}`}, &answered)})
 	const reads = 8
 	for read := 1; read <= reads; read++ {
 		started := time.Now()
@@ -343,9 +433,8 @@ func TestRead_NoReadWaitsLongerThanTheDecidingAttemptsWindow(t *testing.T) {
 		require.Less(t, time.Since(started), decidingAttemptWindowBound, "read %d", read)
 	}
 	require.Equal(t, int64(4*reads), primaryHits.Load(), "every read asks the four primaries")
-	require.Equal(t, int64(reads), answered.Load()+int64(silentArrivals.Load()), "and makes one deciding attempt")
-	require.Eventually(t, func() bool { return silentCutOff.Load() == silentArrivals.Load() }, 5*time.Second, 10*time.Millisecond,
-		"every deciding attempt the silent backup got was cut off")
+	require.Eventually(t, func() bool { return answered.Load()+slowFailures.Load() == reads }, 10*time.Second, 10*time.Millisecond,
+		"every read makes one deciding attempt, and the slow backup's go on until it answers")
 }
 
 // TestRead_ADecidingAttemptPastFivePrimariesThatFailsAlikeCountsNothing: five primaries and two
@@ -373,4 +462,56 @@ func TestRead_ADecidingAttemptPastFivePrimariesThatFailsAlikeCountsNothing(t *te
 		require.True(t, endpoint.IsEnabled(), "endpoint %d must stay in rotation", i)
 		require.Zero(t, endpoint.ConnectionRefusals, "endpoint %d must not be counted", i)
 	}
+}
+
+// jsonRPCReadInterface is the JSON-RPC listener of failedReplyInterfaces.
+func jsonRPCReadInterface() failedReplyInterface {
+	for _, iface := range failedReplyInterfaces() {
+		if iface.apiInterface == spectypes.APIInterfaceJsonRPC {
+			return iface
+		}
+	}
+	return failedReplyInterface{}
+}
+
+// delayedUpstream answers every request with reply after delay, and counts the requests it answered
+// in hits.
+func delayedUpstream(t *testing.T, delay time.Duration, reply refusalReply, hits *atomic.Int64) string {
+	t.Helper()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		select {
+		case <-time.After(delay):
+		case <-r.Context().Done():
+			return
+		}
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(reply.status)
+		_, _ = w.Write([]byte(reply.body))
+	}))
+	t.Cleanup(upstream.Close)
+	return upstream.URL
+}
+
+// TestRead_OnlyTheDecidingAttemptOutlivesTheRead: an attempt that is not a deciding attempt ends with
+// its read, as before. Here the primary is silent, a hedge to the backup answers, and the primary's
+// attempt is cut off as soon as the read has its answer, long before its own budget.
+func TestRead_OnlyTheDecidingAttemptOutlivesTheRead(t *testing.T) {
+	rand.InitRandomSeed()
+	withProcessingBudget(t, 5*time.Second)
+	jsonRPC := jsonRPCReadInterface()
+	answer := `{"jsonrpc":"2.0","id":77,"result":"0x10"}`
+	var silentArrivals, silentCutOff atomic.Int32
+	var answered atomic.Int64
+	send, _ := startFailedReplyRouterWithTiers(t, jsonRPC,
+		[]string{silentUpstream(t, &silentArrivals, &silentCutOff)},
+		[]string{countingUpstream(t, refusalReply{http.StatusOK, answer}, &answered)})
+
+	clientRead := send()
+	answeredAt := time.Now()
+	require.JSONEq(t, answer, clientRead.body, "the hedge to the backup answers")
+	require.Equal(t, int32(1), silentArrivals.Load())
+	require.Eventually(t, func() bool { return silentCutOff.Load() == 1 }, 5*time.Second, 5*time.Millisecond)
+	require.Less(t, time.Since(answeredAt), time.Second, "the silent primary's attempt is cut off with the read, not at its 5 s budget")
 }

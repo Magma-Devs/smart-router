@@ -195,9 +195,10 @@ type DecisionInput struct {
 	DecidingAttemptOpen bool
 }
 
-// StopReasonDecidingAttemptUnanswered marks a read that ended because its deciding attempt did not
-// answer within its attempt window (DecidingAttemptGate.Expire). The read's own attempts had all
-// failed; the deciding attempt is cut off, as a hedge's loser is, and not counted as out of road.
+// StopReasonDecidingAttemptUnanswered marks a read that answered its client because its deciding
+// attempt had not answered within its attempt window. The read's own attempts had all failed, and
+// the client gets what they returned. The deciding attempt is not cut off: it runs on to its own
+// budget, detached from the read, and its outcome still settles the faults held for the read.
 const StopReasonDecidingAttemptUnanswered = "DecidingAttemptUnanswered"
 
 // DecisionReasonDecidingAttempt is the reason of the policy's retry that is a request's deciding
@@ -217,10 +218,6 @@ type DecidingAttemptGate interface {
 	// request has not reached when there is one: past primaries that would fail alike, to the
 	// backups.
 	Aim()
-	// Expire is called when the deciding attempt has not answered within its attempt window, as
-	// the read ends without it: nothing is counted for the read, and an answer that still arrives
-	// must not count the faults held for it.
-	Expire()
 }
 
 type decidingAttemptGateKey struct{}

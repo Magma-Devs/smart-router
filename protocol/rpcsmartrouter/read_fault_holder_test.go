@@ -282,33 +282,26 @@ func TestHoldReadFault_MarksTheAttempt(t *testing.T) {
 	require.False(t, noHolder.Load())
 }
 
-// A read that ends without its deciding attempt's answer closes its holder: nothing held is
-// counted, an answer that still arrives counts none of it, and a fault that still arrives is
-// dropped too. A request already answered is left as it is.
-func TestReadFaultHolder_CloseCountsNothing(t *testing.T) {
-	var strikes int
-	strike := func() { strikes++ }
+// A read's deciding attempt runs detached from the read: the read's cancel does not end it, its
+// values carry over, and the router's end does end it.
+func TestDecidingAttemptContext(t *testing.T) {
+	type valueKey struct{}
+	serveCtx, stopServing := context.WithCancel(context.Background())
+	rpcss := &RPCSmartRouterServer{serveCtx: serveCtx}
+	readCtx, endRead := context.WithCancel(context.WithValue(withReadFaultHolder(context.Background()), valueKey{}, "guid"))
 
-	holder := &readFaultHolder{}
-	require.True(t, holder.hold(strike))
-	require.True(t, holder.hold(strike))
-	holder.close()
-	holder.answer()
-	require.Zero(t, strikes, "an answer after the read ended counts no held fault")
-	require.True(t, holder.hold(strike), "a fault after the read ended is taken, and dropped")
-	holder.answer()
-	require.Zero(t, strikes)
-	require.False(t, holder.onlyHeldFaults(), "a closed holder opens no deciding attempt")
+	attemptCtx, cancel := rpcss.decidingAttemptContext(readCtx)
+	defer cancel()
+	endRead()
+	require.NoError(t, attemptCtx.Err(), "the read's end does not end its deciding attempt")
+	require.Equal(t, "guid", attemptCtx.Value(valueKey{}), "the read's values carry over")
+	require.NotNil(t, readFaultHolderOf(attemptCtx), "so does its holder, which the attempt's outcome settles")
 
-	answered := &readFaultHolder{}
-	require.True(t, answered.hold(strike))
-	answered.answer()
-	require.Equal(t, 1, strikes)
-	answered.close()
-	require.False(t, answered.hold(strike), "an answered request still counts a later fault at once")
-	strike()
-	require.Equal(t, 2, strikes)
+	stopServing()
+	require.Eventually(t, func() bool { return attemptCtx.Err() != nil }, time.Second, time.Millisecond, "the router's end ends it")
 
-	var none *readFaultHolder
-	none.close()
+	withoutServeCtx, cancelIt := (&RPCSmartRouterServer{}).decidingAttemptContext(readCtx)
+	require.NoError(t, withoutServeCtx.Err())
+	cancelIt()
+	require.Error(t, withoutServeCtx.Err(), "its own cancel ends it")
 }
