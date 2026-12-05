@@ -267,3 +267,20 @@ func TestDescriptorResolver_ARememberedSymbolLapsesAfterOneReflectionTimeout(t *
 	require.True(t, stillInTheRecord, "not pruned since: the case this pins")
 	require.False(t, resolver.symbolRememberedNotDescribed("routertest.target.v1.Message"), "older than one span, so not used")
 }
+
+// A node whose reflection describes a type but cannot give a file the type's file imports has not
+// answered that it does not describe the type: that is its reflection being incomplete. Nothing is
+// remembered, so every conversion of the same request is the node's gap (tried on another provider),
+// as the first is, and none is the caller's mistake.
+func TestGRPCParseInputMessage_ATypeWhoseImportTheNodeCannotGiveIsNotRememberedAsUndescribed(t *testing.T) {
+	g := over(t, &GRPCDirectRPCConnection{}, startPayloadReflectionServer(t, true))
+	body := []byte(`{"detail":{"@type":"type.googleapis.com/routertest.anyholder.v1.Payload","note":{"text":"x"}}}`)
+	for i := range 5 {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := g.parseInputMessage(ctx, body, dynamic.NewMessage(anyHolder()))
+		cancel()
+		require.ErrorIs(t, err, ErrTypeLookupFailed, "conversion %d: the node's gap", i+1)
+		require.NotErrorIs(t, err, ErrGRPCRequestNotValidJSON, "conversion %d", i+1)
+	}
+	require.False(t, g.resolver.symbolRememberedNotDescribed("routertest.anyholder.v1.Payload"))
+}

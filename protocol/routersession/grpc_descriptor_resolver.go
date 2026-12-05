@@ -985,14 +985,18 @@ func (r *GRPCDescriptorResolver) findSymbol(name string) (protoreflect.FileDescr
 		file = descriptor.GetFile().UnwrapFile()
 		return nil
 	})
-	if NodeSaysNotDescribed(err) {
+	// Only the node's answer about the symbol itself is remembered: not an import of its file the node
+	// could not give, which is the node's reflection being incomplete (nodeDoesNotDescribe). So the
+	// remembered answer is read as the node's own was.
+	if nodeDoesNotDescribe(err, name) {
 		r.rememberSymbolNotDescribed(name)
 	}
 	return file, err
 }
 
 // errSymbolNotDescribedRemembered answers a symbol the node said, within the last reflection-timeout,
-// that it does not describe. It reads as that answer did: not described, with the NotFound status.
+// that it does not describe. It reads as that answer did (nodeDoesNotDescribe): not described, with
+// the NotFound status.
 var errSymbolNotDescribedRemembered = fmt.Errorf("%w: %w", errNotDescribed,
 	status.Error(codes.NotFound, "the node answered within the last reflection-timeout that it does not describe the symbol"))
 
