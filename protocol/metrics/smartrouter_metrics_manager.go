@@ -175,6 +175,8 @@ type SmartRouterMetricsManager struct {
 	defaultMethodOverflow *prometheus.CounterVec
 	// defaultMethods bounds how many distinct Default-* names may become label values.
 	defaultMethods *batchSignatureRegistry
+	// routeWords is each chain's REST route words, which a Default-* path keeps (RegisterRouteWords).
+	routeWords *routeWordRegistry
 
 	// Per-customer request group (MAG-4081), recorded once per client request by
 	// SetRelayMetrics. The customer label is the caller's customer-id header, bounded by
@@ -247,6 +249,7 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 	m := &SmartRouterMetricsManager{
 		batchSignatures: newBatchSignatureRegistry(),
 		defaultMethods:  newDefaultMethodRegistry(),
+		routeWords:      newRouteWordRegistry(),
 		customers:       newCustomerRegistry(),
 		// Start fail-closed (0 = not-ready) so /readyz reports 503 until the
 		// RelaysMonitorAggregator's first health check confirms at least one

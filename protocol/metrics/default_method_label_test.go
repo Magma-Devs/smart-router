@@ -124,16 +124,23 @@ func TestDefaultMethodShapeCollapsesConcreteIDs(t *testing.T) {
 		// Several values in one path all collapse.
 		"/blocks/123/operations/0/4": "/blocks/{}/operations/{}/{}",
 	} {
-		require.Equal(t, defaultMethodPrefix+expected, defaultMethodShape(defaultName(raw)), "raw: %s", raw)
+		require.Equal(t, defaultMethodPrefix+expected, defaultMethodShape(defaultName(raw), nil), "raw: %s", raw)
 	}
 }
 
 // TestDefaultMethodShapeKeepsRouteElements is the safety half: reshaping must not eat
 // path elements that identify the ROUTE. Everything here appears in a live spec or in
 // live traffic, and collapsing any of it would merge distinct endpoints into one label.
+// A route element shorter than minValueSegmentLen is kept by its shape; a longer one is
+// kept because the chain's spec names it (routeWords).
 func TestDefaultMethodShapeKeepsRouteElements(t *testing.T) {
 	t.Parallel()
 
+	routeWords := map[string]struct{}{
+		"gettriggerinputforshieldedtrc20contract": {},
+		"estimate_gas_price":                      {},
+		"encode_submission":                       {},
+	}
 	for _, raw := range []string{
 		"/v1",                              // an api version is not an id, despite the digit
 		"/v1/-/healthy",                    // ...nor is a health path
@@ -141,16 +148,16 @@ func TestDefaultMethodShapeKeepsRouteElements(t *testing.T) {
 		"/chains/main/blocks/head/header/", // a named block id
 		"/blocks/latest",
 		"/v1/ledger_info",
-		"/estimate_gas_price",
-		"/transactions/encode_submission",
 		"/wallet/getnowblock",
-		// The longest digit-carrying route segment in any spec (39 chars, TRX). It
-		// pins minOpaqueIDLen from below: a threshold at or under 39 reads it as an id.
-		"/wallet/gettriggerinputforshieldedtrc20contract",
 		"/robots.txt",
 		"/",
+		// Route words of 16 or more characters, which the spec names.
+		"/estimate_gas_price",
+		"/transactions/encode_submission",
+		// The longest digit-carrying route segment in any spec (39 chars, TRX).
+		"/wallet/gettriggerinputforshieldedtrc20contract",
 	} {
-		require.Equal(t, defaultName(raw), defaultMethodShape(defaultName(raw)), "raw: %s", raw)
+		require.Equal(t, defaultName(raw), defaultMethodShape(defaultName(raw), routeWords), "raw: %s", raw)
 	}
 }
 
@@ -168,7 +175,7 @@ func TestDefaultMethodShapeLeavesNonPathsAlone(t *testing.T) {
 		"sui.rpc.v2.LedgerService/GetServiceInfo",
 		"getBlockTransactionCountByNumber",
 	} {
-		require.Equal(t, defaultName(raw), defaultMethodShape(defaultName(raw)), "raw: %s", raw)
+		require.Equal(t, defaultName(raw), defaultMethodShape(defaultName(raw), nil), "raw: %s", raw)
 	}
 }
 
@@ -181,8 +188,8 @@ func TestDefaultMethodShapeIsIdempotent(t *testing.T) {
 		"/v1/ledger_info",
 		"eth_getBlockByNumber",
 	} {
-		once := defaultMethodShape(defaultName(raw))
-		require.Equal(t, once, defaultMethodShape(once), "raw: %s", raw)
+		once := defaultMethodShape(defaultName(raw), nil)
+		require.Equal(t, once, defaultMethodShape(once, nil), "raw: %s", raw)
 	}
 }
 

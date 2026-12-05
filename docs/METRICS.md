@@ -376,6 +376,25 @@ signatures, and one signature may name at most **8** distinct methods; anything 
 either lands in `method="batch:other"`. Both are declared in
 [`batch_method_label.go`](../protocol/metrics/batch_method_label.go).
 
+#### Unmatched REST paths and the `method` label
+
+A REST request that matches no api in the spec is labelled `Default-` and its own path, with
+each value in the path replaced by `{}`: a segment of digits, a `0x` hex value, and any
+segment of **16 or more characters** that the chain's spec does not name as a literal segment
+of one of its REST paths (MAG-5258). So an address, a hash or an id never becomes a label
+value, while a route word the spec names stays, and two unmatched requests to two different
+apis keep two rows:
+
+```
+Default-/v1/accounts/TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t/transactions   →   method="Default-/v1/accounts/{}/transactions"
+Default-/wallet/getdelegatedresourceaccountindexv2                      →   method="Default-/wallet/getdelegatedresourceaccountindexv2"   (TRX's spec names it)
+Default-/wallet/getsomethingnospecnames                                  →   method="Default-/wallet/{}"
+```
+
+A chain may register at most **32** distinct `Default-` shapes; the rest land in
+`method="Default-other"`. The rules are in
+[`default_method_label.go`](../protocol/metrics/default_method_label.go).
+
 | Metric | Type | Labels | Description |
 | --- | --- | --- | --- |
 | `smartrouter_batch_size` | Histogram | `spec`, `apiInterface` | Sub-requests per batch. Single-element batches produce no separator in the api name, so they are indistinguishable from single requests here and are not observed. |
