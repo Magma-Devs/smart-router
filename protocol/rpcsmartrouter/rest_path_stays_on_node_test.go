@@ -61,7 +61,7 @@ func TestRESTRelay_ClientPathNeverChangesTheUpstreamHost(t *testing.T) {
 		{"network-path reference with userinfo", http.MethodGet, "//user:pass@" + otherHost},
 		{"absolute URL", http.MethodGet, "http://" + otherHost + "/x"},
 		{"write under a network-path reference", http.MethodPost, "//" + otherHost + "/cosmos/tx/v1beta1/txs"},
-		// An encoded slash is sent as sent (MAG-5259); it never makes the path an authority.
+		// An encoded slash is decoded into the path (MAG-5259); it never makes the path an authority.
 		{"encoded slashes before a host", http.MethodGet, "/%2F%2F" + otherHost},
 		{"lowercase encoded slashes before a host, with a path", http.MethodGet, "/%2f%2f" + otherHost + "/x"},
 		{"a scheme with encoded slashes", http.MethodGet, "/http:%2F%2F" + otherHost + "/x"},
@@ -95,8 +95,8 @@ func TestRESTRelay_ClientPathNeverChangesTheUpstreamHost(t *testing.T) {
 // above pins MAG-3970: the real parser and the real REST sender, given a node url with a path, a
 // query and an auth-query of its own, send a client's path under the node url's path with its dot
 // segments resolved, and send the node url's own parameters as configured whatever the client's
-// query repeats. A client's encoded slash reaches the node as "%2F" (MAG-5259). received is what the
-// node saw on the request line, auth-query included.
+// query repeats. A client's encoded slash reaches the node decoded, as the parser read it (MAG-5259).
+// received is what the node saw on the request line, auth-query included.
 func TestRESTRelay_ClientPathAndQueryStayUnderTheNodeURL(t *testing.T) {
 	ctx := context.Background()
 
@@ -151,9 +151,9 @@ func TestRESTRelay_ClientPathAndQueryStayUnderTheNodeURL(t *testing.T) {
 			want: "/gateway/KEY/cosmos/bank/v1beta1/params?network=mainnet&height=5&apikey=OPERATOR",
 		},
 		{
-			name: "an encoded slash reaches the node as sent (MAG-5259)",
-			path: "/cosmos/bank/v1beta1/denoms_metadata/ibc%2F27394FB0?x=1",
-			want: "/gateway/KEY/cosmos/bank/v1beta1/denoms_metadata/ibc%2F27394FB0?network=mainnet&x=1&apikey=OPERATOR",
+			name: "a client's encoded slash reaches the node decoded, the path the parser matched (MAG-5259)",
+			path: "/cosmos/bank/v1beta1/supply/ibc%2F27394FB0?x=1",
+			want: "/gateway/KEY/cosmos/bank/v1beta1/supply/ibc/27394FB0?network=mainnet&x=1&apikey=OPERATOR",
 		},
 		{
 			name: "an encoded slash that holds dot segments is resolved as a slash",
@@ -165,6 +165,57 @@ func TestRESTRelay_ClientPathAndQueryStayUnderTheNodeURL(t *testing.T) {
 			path: "/cosmos/bank/v1beta1/params",
 			want: "/gateway/KEY/cosmos/bank/v1beta1/params?network=mainnet&apikey=OPERATOR",
 		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chainMessage, err := chainParser.ParseMsg(tc.path, nil, http.MethodGet, nil, extensionslib.ExtensionInfo{})
+			require.NoError(t, err)
+			result, err := sender.SendDirectRelay(ctx, chainMessage, 5*time.Second)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, result.StatusCode)
+
+			select {
+			case got := <-received:
+				require.Equal(t, tc.want, got)
+			case <-time.After(5 * time.Second):
+				t.Fatal("the configured node never received the relay")
+			}
+		})
+	}
+}
+
+// TestRESTRelay_NodeURLPathGoesAsConfigured pins the node url's own path on the wire (MAG-5259): its
+// escapes, a trailing encoded slash included, reach the node as configured, while a client's encoded
+// slash under it reaches the node decoded, as the parser matched it. The parser never reads the node
+// url's path, so the router and the node read one path either way.
+func TestRESTRelay_NodeURLPathGoesAsConfigured(t *testing.T) {
+	ctx := context.Background()
+
+	received := make(chan string, 1)
+	chainParser, _, _, closeServer, endpoint, err := chainlibtest.CreateChainLibMocks(
+		ctx, "COSMOSHUB", spectypes.APIInterfaceRest,
+		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			received <- r.RequestURI
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{}`))
+		}),
+		nil, "../../", nil,
+	)
+	require.NoError(t, err)
+	t.Cleanup(closeServer)
+
+	nodeURL := endpoint.NodeUrls[0]
+	nodeURL.Url += "/gateway/K%41Y%2F"
+	directConn, err := routersession.NewDirectRPCConnection(ctx, nodeURL, 5, "")
+	require.NoError(t, err)
+	sender := &DirectRPCRelaySender{directConnection: directConn, endpointName: "configured-node"}
+
+	for _, tc := range []struct {
+		name string
+		path string
+		want string
+	}{
+		{"a spec path", "/cosmos/bank/v1beta1/params", "/gateway/K%41Y%2F/cosmos/bank/v1beta1/params"},
+		{"a client path with an encoded slash", "/cosmos/bank/v1beta1/supply/ibc%2F27394FB0", "/gateway/K%41Y%2F/cosmos/bank/v1beta1/supply/ibc/27394FB0"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			chainMessage, err := chainParser.ParseMsg(tc.path, nil, http.MethodGet, nil, extensionslib.ExtensionInfo{})
