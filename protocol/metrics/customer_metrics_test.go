@@ -9,6 +9,8 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
+
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
 )
 
 // customerRequest builds the RelayMetrics a listener hands to SetRelayMetrics, with Success
@@ -69,7 +71,7 @@ func TestSetRelayMetrics_BatchMethodIsCollapsed(t *testing.T) {
 	m.SetRelayMetrics(customerRequest("acme", joinedBatchName("eth_call", "eth_call", "eth_getBalance"), true, 30), nil)
 
 	// The method label goes through the same normalization as smartrouter_requests_total.
-	want := m.normalizeMethodLabel("ETH1", joinedBatchName("eth_call", "eth_call", "eth_getBalance"))
+	want := m.normalizeMethodLabel("ETH1", spectypes.APIInterfaceJsonRPC, joinedBatchName("eth_call", "eth_call", "eth_getBalance"))
 	require.NotContains(t, want, batchMethodSeparator)
 	require.Equal(t, 1.0, testutil.ToFloat64(m.customerRequestsTotal.WithLabelValues("ETH1", "jsonrpc", "acme", want)))
 }

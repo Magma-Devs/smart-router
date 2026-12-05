@@ -1205,7 +1205,7 @@ func (m *SmartRouterMetricsManager) AddEndpointRelayServiced(spec, apiInterface,
 	if m == nil {
 		return
 	}
-	incCounter(m.endpointTotalRelaysServiced, spec, apiInterface, endpointID, m.normalizeMethodLabel(spec, function))
+	incCounter(m.endpointTotalRelaysServiced, spec, apiInterface, endpointID, m.normalizeMethodLabel(spec, apiInterface, function))
 }
 
 // AddEndpointRelayCancelled increments the cancelled counter for an endpoint and function.
@@ -1215,7 +1215,7 @@ func (m *SmartRouterMetricsManager) AddEndpointRelayCancelled(spec, apiInterface
 	if m == nil {
 		return
 	}
-	incCounter(m.endpointTotalCancelled, spec, apiInterface, endpointID, m.normalizeMethodLabel(spec, function))
+	incCounter(m.endpointTotalCancelled, spec, apiInterface, endpointID, m.normalizeMethodLabel(spec, apiInterface, function))
 }
 
 // AddEndpointRelayErrored increments the error counter for an endpoint and function
@@ -1223,7 +1223,7 @@ func (m *SmartRouterMetricsManager) AddEndpointRelayErrored(spec, apiInterface, 
 	if m == nil {
 		return
 	}
-	incCounter(m.endpointTotalErrored, spec, apiInterface, endpointID, m.normalizeMethodLabel(spec, function))
+	incCounter(m.endpointTotalErrored, spec, apiInterface, endpointID, m.normalizeMethodLabel(spec, apiInterface, function))
 }
 
 // SetEndpointEndToEndLatency observes a latency sample for an endpoint and function
@@ -1231,7 +1231,7 @@ func (m *SmartRouterMetricsManager) SetEndpointEndToEndLatency(spec, apiInterfac
 	if m == nil {
 		return
 	}
-	observeHistogram(m.endpointEndToEndLatency, latencyMs, spec, apiInterface, endpointID, m.normalizeMethodLabel(spec, function))
+	observeHistogram(m.endpointEndToEndLatency, latencyMs, spec, apiInterface, endpointID, m.normalizeMethodLabel(spec, apiInterface, function))
 }
 
 // AddEndpointInFlightRequest increments the in-flight counter for an endpoint and function
@@ -1239,7 +1239,7 @@ func (m *SmartRouterMetricsManager) AddEndpointInFlightRequest(spec, apiInterfac
 	if m == nil {
 		return
 	}
-	addGauge(m.endpointInFlight, 1, spec, apiInterface, endpointID, m.normalizeMethodLabel(spec, function))
+	addGauge(m.endpointInFlight, 1, spec, apiInterface, endpointID, m.normalizeMethodLabel(spec, apiInterface, function))
 }
 
 // SubEndpointInFlightRequest decrements the in-flight counter for an endpoint and function
@@ -1247,7 +1247,7 @@ func (m *SmartRouterMetricsManager) SubEndpointInFlightRequest(spec, apiInterfac
 	if m == nil {
 		return
 	}
-	addGauge(m.endpointInFlight, -1, spec, apiInterface, endpointID, m.normalizeMethodLabel(spec, function))
+	addGauge(m.endpointInFlight, -1, spec, apiInterface, endpointID, m.normalizeMethodLabel(spec, apiInterface, function))
 }
 
 // AddEndpointFetchLatestFail increments the failed latest-block fetch counter
@@ -1406,7 +1406,7 @@ func (m *SmartRouterMetricsManager) resolveProviderName(urlOrName string) string
 // via RecordRouterEndToEndLatency from SendParsedRelay, which captures the full
 // request duration including provider selection overhead, not just the network hop.
 func (m *SmartRouterMetricsManager) recordRelayOutcome(spec, apiInterface, endpointID, function string, success bool, latencyMs float64) {
-	function = m.normalizeMethodLabel(spec, function)
+	function = m.normalizeMethodLabel(spec, apiInterface, function)
 	if !success {
 		incCounter(m.routerTotalErrored, spec, apiInterface, function)
 		m.AddEndpointRelayErrored(spec, apiInterface, endpointID, function)
@@ -1424,7 +1424,7 @@ func (m *SmartRouterMetricsManager) RecordRouterEndToEndLatency(spec, apiInterfa
 	if m == nil {
 		return
 	}
-	observeHistogram(m.routerEndToEndLatency, latencyMs, spec, apiInterface, m.normalizeMethodLabel(spec, function))
+	observeHistogram(m.routerEndToEndLatency, latencyMs, spec, apiInterface, m.normalizeMethodLabel(spec, apiInterface, function))
 }
 
 // =============================================================================
@@ -1472,7 +1472,7 @@ func (m *SmartRouterMetricsManager) RecordDirectRelayEnd(spec, apiInterface, end
 	if outcome != RelayOutcomeCancelled {
 		m.observeBatchSize(spec, apiInterface, function)
 	}
-	function = m.normalizeMethodLabel(spec, function)
+	function = m.normalizeMethodLabel(spec, apiInterface, function)
 
 	m.SubEndpointInFlightRequest(spec, apiInterface, endpointID, function)
 
@@ -1522,7 +1522,7 @@ func (m *SmartRouterMetricsManager) RecordCacheHitRequest(spec, apiInterface, fu
 	// Cache hits bypass RecordDirectRelayEnd entirely, so this path observes the batch
 	// size itself — otherwise cached batch traffic would be missing from the histogram.
 	m.observeBatchSize(spec, apiInterface, function)
-	function = m.normalizeMethodLabel(spec, function)
+	function = m.normalizeMethodLabel(spec, apiInterface, function)
 
 	m.incRequestGroup(true, relay, spec, apiInterface, "Cached", function)
 }
@@ -1649,7 +1649,7 @@ func (m *SmartRouterMetricsManager) SetRelayNodeErrorMetric(chainId string, apiI
 	if m == nil {
 		return
 	}
-	incCounter(m.incidentNodeErrorsTotalMetric, chainId, apiInterface, providerAddress, m.normalizeMethodLabel(chainId, method))
+	incCounter(m.incidentNodeErrorsTotalMetric, chainId, apiInterface, providerAddress, m.normalizeMethodLabel(chainId, apiInterface, method))
 }
 
 // SetRelayNodeResultMetric counts one client read an endpoint answered with a result, on
@@ -1659,14 +1659,14 @@ func (m *SmartRouterMetricsManager) SetRelayNodeResultMetric(chainId string, api
 	if m == nil {
 		return
 	}
-	incCounter(m.incidentNodeResultsTotalMetric, chainId, apiInterface, providerAddress, m.normalizeMethodLabel(chainId, method))
+	incCounter(m.incidentNodeResultsTotalMetric, chainId, apiInterface, providerAddress, m.normalizeMethodLabel(chainId, apiInterface, method))
 }
 
 func (m *SmartRouterMetricsManager) RecordCacheResult(chainId, apiInterface, method, cacheTier, outcome string, latencyMs float64) {
 	if m == nil {
 		return
 	}
-	method = m.normalizeMethodLabel(chainId, method)
+	method = m.normalizeMethodLabel(chainId, apiInterface, method)
 	incCounter(m.cacheRequestsTotalMetric, chainId, apiInterface, method, cacheTier)
 	if outcome == CacheOutcomeHit {
 		incCounter(m.cacheSuccessTotalMetric, chainId, apiInterface, method, cacheTier)
@@ -1696,7 +1696,7 @@ func (m *SmartRouterMetricsManager) RecordCacheWriteSkipped(chainId, apiInterfac
 	if m == nil {
 		return
 	}
-	incCounter(m.cacheWriteSkippedTotalMetric, chainId, apiInterface, m.normalizeMethodLabel(chainId, method), reason)
+	incCounter(m.cacheWriteSkippedTotalMetric, chainId, apiInterface, m.normalizeMethodLabel(chainId, apiInterface, method), reason)
 }
 
 // RecordCacheEntryWritten observes the body size of a reply handed to the cache backend.
@@ -1704,21 +1704,21 @@ func (m *SmartRouterMetricsManager) RecordCacheEntryWritten(chainId, apiInterfac
 	if m == nil {
 		return
 	}
-	observeHistogram(m.cacheEntryBytesHistogram, float64(bodyBytes), chainId, apiInterface, m.normalizeMethodLabel(chainId, method))
+	observeHistogram(m.cacheEntryBytesHistogram, float64(bodyBytes), chainId, apiInterface, m.normalizeMethodLabel(chainId, apiInterface, method))
 }
 
 func (m *SmartRouterMetricsManager) SetProtocolError(chainId string, apiInterface string, providerAddress string, method string) {
 	if m == nil {
 		return
 	}
-	incCounter(m.incidentProtocolErrorsTotalMetric, chainId, apiInterface, providerAddress, m.normalizeMethodLabel(chainId, method))
+	incCounter(m.incidentProtocolErrorsTotalMetric, chainId, apiInterface, providerAddress, m.normalizeMethodLabel(chainId, apiInterface, method))
 }
 
 func (m *SmartRouterMetricsManager) RecordIncidentRetry(chainId string, apiInterface string, method string, count uint64, success bool) {
 	if m == nil {
 		return
 	}
-	method = m.normalizeMethodLabel(chainId, method)
+	method = m.normalizeMethodLabel(chainId, apiInterface, method)
 	observeHistogram(m.incidentRetryAttemptsHistogram, float64(count), chainId, apiInterface, method)
 	incOutcome(m.incidentRetriesTotalMetric, m.incidentRetriesSuccessMetric, m.incidentRetriesFailedMetric, success, chainId, apiInterface, method)
 }
@@ -1727,7 +1727,7 @@ func (m *SmartRouterMetricsManager) RecordIncidentConsistency(chainId string, ap
 	if m == nil {
 		return
 	}
-	method = m.normalizeMethodLabel(chainId, method)
+	method = m.normalizeMethodLabel(chainId, apiInterface, method)
 	incOutcome(m.incidentConsistencyTotalMetric, m.incidentConsistencySuccessMetric, m.incidentConsistencyFailedMetric, success, chainId, apiInterface, method)
 }
 
@@ -1735,7 +1735,7 @@ func (m *SmartRouterMetricsManager) RecordIncidentHedgeResult(chainId string, ap
 	if m == nil {
 		return
 	}
-	method = m.normalizeMethodLabel(chainId, method)
+	method = m.normalizeMethodLabel(chainId, apiInterface, method)
 	observeHistogram(m.incidentHedgeAttemptsHistogram, float64(count), chainId, apiInterface, method)
 	incOutcome(m.incidentHedgeTotalMetric, m.incidentHedgeSuccessMetric, m.incidentHedgeFailedMetric, success, chainId, apiInterface, method)
 }
@@ -1744,7 +1744,7 @@ func (m *SmartRouterMetricsManager) SetCrossValidationMetric(chainId, apiInterfa
 	if m == nil {
 		return
 	}
-	method = m.normalizeMethodLabel(chainId, method)
+	method = m.normalizeMethodLabel(chainId, apiInterface, method)
 	incOutcome(m.crossValidationRequestsTotalMetric, m.crossValidationSuccessTotalMetric, m.crossValidationFailedTotalMetric, success, chainId, apiInterface, method)
 	for _, provider := range agreeingProviders {
 		incCounter(m.crossValidationProviderAgreementsTotalMetric, chainId, apiInterface, method, provider)
@@ -1768,7 +1768,7 @@ func (m *SmartRouterMetricsManager) SetCrossValidationMismatchMetric(chainId, ap
 	if group == "" {
 		group = common.DefaultProviderGroup
 	}
-	incCounter(m.crossValidationMismatchTotalMetric, chainId, apiInterface, m.normalizeMethodLabel(chainId, method), group, finality)
+	incCounter(m.crossValidationMismatchTotalMetric, chainId, apiInterface, m.normalizeMethodLabel(chainId, apiInterface, method), group, finality)
 }
 
 // SetCrossValidationFailureMetric records one cross-validation failure broken down by reason. reason is one
@@ -1781,7 +1781,7 @@ func (m *SmartRouterMetricsManager) SetCrossValidationFailureMetric(chainId, api
 	if m == nil || reason == "" {
 		return
 	}
-	incCounter(m.crossValidationFailuresTotalMetric, chainId, apiInterface, m.normalizeMethodLabel(chainId, method), reason)
+	incCounter(m.crossValidationFailuresTotalMetric, chainId, apiInterface, m.normalizeMethodLabel(chainId, apiInterface, method), reason)
 }
 
 // SetCrossValidationStragglerMetric records how a cross-validation straggler resolved (MAG-2187): a
@@ -1794,7 +1794,7 @@ func (m *SmartRouterMetricsManager) SetCrossValidationStragglerMetric(chainId, a
 	if m == nil || outcome == "" {
 		return
 	}
-	incCounter(m.crossValidationStragglerTotalMetric, chainId, apiInterface, m.normalizeMethodLabel(chainId, method), outcome)
+	incCounter(m.crossValidationStragglerTotalMetric, chainId, apiInterface, m.normalizeMethodLabel(chainId, apiInterface, method), outcome)
 }
 
 // SetCrossValidationRecordDroppedMetric records one structured compliance record (MAG-2787) lost
@@ -2237,7 +2237,7 @@ func (m *SmartRouterMetricsManager) SetRelayMetrics(relayMetric *RelayMetrics, e
 	}
 	spec, apiInterface := relayMetric.ChainID, relayMetric.APIType
 	customer := m.normalizeCustomerLabel(spec, relayMetric.ProjectHash)
-	method := m.normalizeMethodLabel(spec, relayMetric.ApiMethod)
+	method := m.normalizeMethodLabel(spec, apiInterface, relayMetric.ApiMethod)
 	incCounter(m.customerRequestsTotal, spec, apiInterface, customer, method)
 	if !relayMetric.Success {
 		incCounter(m.customerRequestsFailed, spec, apiInterface, customer, method)

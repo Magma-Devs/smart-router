@@ -391,6 +391,12 @@ Default-/wallet/getdelegatedresourceaccountindexv2                      →   me
 Default-/wallet/getsomethingnospecnames                                  →   method="Default-/wallet/{}"
 ```
 
+The 16-character rule is REST's. An unmatched gRPC method is labelled by its own path too
+(`Default-/pkg.v1.Service/Method`), and there, as for a JSON-RPC method a caller wrote as a
+path, a segment is a value only when it is digits, `0x` hex, or 43 or more characters of an
+address's or hash's characters with a digit; a service name stays. Tendermint URI and GraphQL
+names are not paths and are kept as they are.
+
 A chain may register at most **32** distinct `Default-` shapes; the rest land in
 `method="Default-other"`. The rules are in
 [`default_method_label.go`](../protocol/metrics/default_method_label.go).

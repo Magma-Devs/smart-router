@@ -4,6 +4,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
 )
 
 // MAG-5258 (rulebook Part V): a segment of 16 or more characters in an unmatched path is a value
@@ -40,7 +42,7 @@ func TestAnUnmatchedPathsSegmentOf16OrMoreCharactersIsNotKeptInTheMethodLabel(t 
 	} {
 		t.Run(tc.raw, func(t *testing.T) {
 			m := newTestMetricsManager(t)
-			require.Equal(t, defaultName(tc.label), m.normalizeMethodLabel(tc.spec, defaultName(tc.raw)))
+			require.Equal(t, defaultName(tc.label), m.normalizeMethodLabel(tc.spec, spectypes.APIInterfaceRest, defaultName(tc.raw)))
 		})
 	}
 }
