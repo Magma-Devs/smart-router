@@ -1,0 +1,137 @@
+package rpcsmartrouter
+
+import (
+	"context"
+	"net/http"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/relaycore"
+	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
+	"github.com/magma-Devs/smart-router/utils"
+	"github.com/magma-Devs/smart-router/utils/rand"
+)
+
+const (
+	// restPinTestPath names its height, so a reply can be written to the cache with no known tip.
+	restPinTestPath = "/cosmos/base/tendermint/v1beta1/blocks/17"
+	restPinTestBody = `{"block_id":{"hash":"AAEC"},"block":{"header":{"chain_id":"cosmoshub-4","height":"17"}}}`
+)
+
+// countedRESTNode is a COSMOSHUB upstream that answers status and body and counts its calls.
+func countedRESTNode(name string, status int, body string, calls *atomic.Int32) relayEndNode {
+	reply := relayEndReply(status, body, 0)
+	return relayEndNode{name: name, handler: func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		reply(w, r)
+	}}
+}
+
+func sendRESTGet(t *testing.T, server *RPCSmartRouterServer, guid uint64, metadata ...pairingtypes.Metadata) *common.RelayResult {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(utils.WithUniqueIdentifier(context.Background(), guid), relayEndShortWait)
+	defer cancel()
+	result, err := server.SendRelay(ctx, restPinTestPath, "", http.MethodGet, relayEndNoCustomerID, "", nil, metadata)
+	require.NoError(t, err)
+	require.NotNil(t, result.Reply)
+	return result
+}
+
+// MAG-5258 item 5 (rulebook Part V, row 14) on REST: a pinned request, by router-select-provider
+// or router-stickiness, is answered by its node and never from the cache, and its reply is never
+// written to the cache. The rule is MAG-5249's and every interface's; these cases hold it on a
+// REST GET through the listener's path (SendRelay), the directives taken from the request's
+// headers. The first cache answers every lookup, so a request that read it would get 0xcac4e;
+// the second misses every lookup and records every write.
+func TestRESTPinnedRequestNeitherReadsNorWritesTheCache(t *testing.T) {
+	rand.InitRandomSeed()
+	pin := pairingtypes.Metadata{Name: common.SELECT_PROVIDER_HEADER_NAME, Value: "node-1"}
+	sticky := pairingtypes.Metadata{Name: common.STICKINESS_HEADER_NAME, Value: "session-1"}
+	newServer := func(t *testing.T) (*RPCSmartRouterServer, *atomic.Int32) {
+		calls := &atomic.Int32{}
+		server := newRelayEndServer(t, "COSMOSHUB", spectypes.APIInterfaceRest, relayEndSpecParser(t, "COSMOSHUB", spectypes.APIInterfaceRest),
+			countedRESTNode("node-1", http.StatusOK, restPinTestBody, calls),
+			countedRESTNode("node-2", http.StatusOK, restPinTestBody, calls),
+		)
+		return server, calls
+	}
+
+	for i, tc := range []struct {
+		name      string
+		directive []pairingtypes.Metadata
+	}{
+		{"pinned with router-select-provider", []pairingtypes.Metadata{pin}},
+		{"kept on a node with router-stickiness", []pairingtypes.Metadata{sticky}},
+	} {
+		t.Run(tc.name+"/never answered from the cache", func(t *testing.T) {
+			server, calls := newServer(t)
+			cache := &hitCountingCache{}
+			server.cache = cache
+			result := sendRESTGet(t, server, uint64(5_258_100+i), tc.directive...)
+			require.Zero(t, cache.gets.Load(), "a pinned REST request never reads the cache")
+			require.EqualValues(t, 1, calls.Load(), "its node answers it")
+			require.JSONEq(t, restPinTestBody, string(result.Reply.Data))
+		})
+		t.Run(tc.name+"/its reply is never written", func(t *testing.T) {
+			server, _ := newServer(t)
+			backend := &recordingCacheBackend{}
+			server.cache = backend
+			sendRESTGet(t, server, uint64(5_258_110+i), tc.directive...)
+			require.Never(t, func() bool { return len(backend.recorded()) > 0 }, capTestNoWriteWindow, 20*time.Millisecond,
+				"a pinned REST request's reply must not reach the cache")
+		})
+	}
+
+	// The controls: with no directive the same request reads the cache, and on a miss its reply is
+	// written, so the harness does reach the cache both ways.
+	t.Run("control: no directive is answered from the cache", func(t *testing.T) {
+		server, calls := newServer(t)
+		cache := &hitCountingCache{}
+		server.cache = cache
+		result := sendRESTGet(t, server, 5_258_120)
+		require.EqualValues(t, 1, cache.gets.Load())
+		require.Zero(t, calls.Load(), "the cache answered")
+		require.Contains(t, string(result.Reply.Data), "0xcac4e")
+	})
+	t.Run("control: no directive writes the reply", func(t *testing.T) {
+		server, _ := newServer(t)
+		backend := &recordingCacheBackend{}
+		server.cache = backend
+		sendRESTGet(t, server, 5_258_121)
+		require.Eventually(t, func() bool { return len(backend.recorded()) == 1 }, 3*time.Second, 20*time.Millisecond,
+			"a request that pins nothing writes its reply")
+	})
+}
+
+// MAG-5258 item 6 (rulebook Part V, row 23) on REST: the retry limit is 3, so a read whose three
+// primaries all fail reaches a backup: four upstream calls, three primaries and then the backup,
+// which answers. The limit is MAG-5182's default; the test sets it so an earlier test in the
+// package that changed relaycore.RelayRetryLimit cannot decide the result.
+func TestRESTReadWhoseThreePrimariesFailReachesTheBackup(t *testing.T) {
+	rand.InitRandomSeed()
+	original := relaycore.RelayRetryLimit
+	relaycore.RelayRetryLimit = relaycore.DefaultRelayRetryLimit
+	t.Cleanup(func() { relaycore.RelayRetryLimit = original })
+
+	const unavailable = `{"code":14,"message":"service unavailable"}`
+	primaryCalls, backupCalls := &atomic.Int32{}, &atomic.Int32{}
+	server, _ := newRelayEndServerWithBackups(t, "COSMOSHUB", spectypes.APIInterfaceRest, relayEndSpecParser(t, "COSMOSHUB", spectypes.APIInterfaceRest),
+		[]relayEndNode{
+			countedRESTNode("primary-1", http.StatusServiceUnavailable, unavailable, primaryCalls),
+			countedRESTNode("primary-2", http.StatusServiceUnavailable, unavailable, primaryCalls),
+			countedRESTNode("primary-3", http.StatusServiceUnavailable, unavailable, primaryCalls),
+		},
+		[]relayEndNode{countedRESTNode("backup-1", http.StatusOK, restPinTestBody, backupCalls)},
+	)
+
+	result := sendRESTGet(t, server, 5_258_200)
+	require.EqualValues(t, 3, primaryCalls.Load(), "each primary is asked once")
+	require.EqualValues(t, 1, backupCalls.Load(), "the fourth call goes to the backup")
+	require.Equal(t, "backup-1", result.ProviderInfo.ProviderAddress)
+	require.JSONEq(t, restPinTestBody, string(result.Reply.Data))
+}
