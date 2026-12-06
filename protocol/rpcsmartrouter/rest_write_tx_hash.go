@@ -1,6 +1,7 @@
 package rpcsmartrouter
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
@@ -17,28 +18,114 @@ import (
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 )
 
-// A REST write's transaction hash is computed from the request, by its chain's formula (MAG-5257;
-// Part I R-L; Part V section 5, "Transaction hash"), so a write whose outcome is unknown can name the
-// transaction the client looks up before it signs anything new. A chain whose submit has no formula
-// here names none.
+// A REST write's transaction hash (MAG-5257; Part I R-L; Part V section 5, "Transaction hash") is the
+// one the node's reply names, and where no reply names one, the one its chain's formula computes from
+// the request, so a write whose outcome is unknown can still name the transaction the client looks up
+// before it signs anything new. A submit with neither names none.
 //
-// The formulas are keyed by chain ID and the submit's path as the spec names it. Cosmos SDK's
-// broadcast path is the one exception: the path is the node software's own, and every chain that
-// serves it hashes a transaction as CometBFT does, so it is read on any chain. Celestia's node,
-// which hashes the transaction inside a blob transaction instead, gets no hash for one
-// (cosmosTxMayBeWrapped).
+// The reply comes first, a deviation from the ticket's "read from the reply only when no formula
+// exists": a reply that names a hash is the node's own word on the transaction it took, and one that
+// disagrees with the formula proves the formula wrong for that body. The client-facing path
+// (writeTxHash) has no reply to read, so it names the request's hash.
+//
+// Both are keyed by chain ID and the submit's path as the spec names it. Cosmos SDK's broadcast path
+// is read for the chains in cosmosRESTChains, whose nodes were each checked to hash a transaction
+// as CometBFT does.
 //
 // A wrong hash is worse than none: a client told to look up a hash that names nothing signs again.
 // So a formula names a hash only for a body the node reads as the same transaction: a JSON field is
-// read by its exact key, as the node reads it, never by Go's case-insensitive match, and a body with
-// bytes the node would drop or rewrite names none.
+// read by its key as the node reads it, never by Go's case-insensitive match, and a body the node
+// would visibly shorten or rewrite (bytes past an extrinsic's stated length, a length prefix longer
+// than it needs, a blob transaction) names none. Two rewrites are left, each needing an encoder no
+// SDK is: bytes inside an extrinsic's stated length past its call, which Sidecar drops when it encodes
+// the extrinsic again, and a Tron protobuf java-tron serializes differently from how it came. A reply
+// that names the node's own hash corrects relay_end in both.
 
 // restTxFormula is one submit's formula: the hash of the transaction body carries, written as the
 // chain writes it, and false when body carries none the formula can read.
 type restTxFormula func(body []byte) (hash string, ok bool)
 
+// restTxReply reads the hash a submit's reply names, written as the chain writes it, and "" when it
+// names none.
+type restTxReply func(reply []byte) string
+
+// restSubmit is how one REST submit names its transaction: request, its formula over the request
+// body, nil where the submit has none, and reply, its reader of the node's reply.
+type restSubmit struct {
+	request restTxFormula
+	reply   restTxReply
+}
+
 // cosmosRESTSubmitPath is Cosmos SDK's broadcast path.
 const cosmosRESTSubmitPath = "/cosmos/tx/v1beta1/txs"
+
+// cosmosRESTChains are the chains whose REST broadcast's hash is computed as CometBFT computes it,
+// SHA-256 of the transaction's bytes. Each node's CometBFT was checked (MAG-5257): read in its source
+// (upstream cometbft, or the Sei, Secret, Osmosis, dYdX, Union, Kava, Akash, Agoric, Evmos or Neutron
+// fork), named in its go.mod as upstream, or, for the forks whose source is not public (Injective,
+// Fetch.ai), seen on a live node to report SHA-256 of the bytes it holds. A chain lava-specs adds with
+// the broadcast path fails TestRESTWriteTxFormulasAreLavaSpecsWrites until it is checked and listed
+// here or in cosmosRESTExcluded. The relay_end reads the reply's tx_response.txhash on any chain.
+var cosmosRESTChains = map[string]struct{}{
+	// the base specs: Cosmos SDK on upstream CometBFT
+	"COSMOSSDK":     {},
+	"COSMOSSDK50":   {},
+	"COSMOSSDKFULL": {},
+	// upstream CometBFT, by go.mod (gaia, Axelar, Babylon, Canto, Elys, Juno, Lava, Side, Stargaze, Stride, TSC)
+	"COSMOSHUB":  {},
+	"COSMOSHUBT": {},
+	"AXELAR":     {},
+	"AXELART":    {},
+	"BABYLON":    {},
+	"BABYLONT":   {},
+	"CANTO":      {},
+	"ELYS":       {},
+	"JUN1":       {},
+	"JUNT1":      {},
+	"LAV1":       {},
+	"LAVA":       {},
+	"SIDET":      {},
+	"STRGZ":      {},
+	"STRGZT":     {},
+	"STRIDE":     {},
+	"STRIDET":    {},
+	"TSC":        {},
+	"TSCT":       {},
+	// a fork whose Tx.Hash is SHA-256 of the bytes, read in its source
+	"AGR":      {},
+	"AGRT":     {},
+	"AKASH":    {},
+	"AKASHT":   {},
+	"DYDX":     {},
+	"DYDXT":    {},
+	"EVMOS":    {},
+	"EVMOST":   {},
+	"KAVA":     {},
+	"KAVAT":    {},
+	"NEUTRON":  {},
+	"NEUTRONT": {},
+	"OSMOSIS":  {},
+	"OSMOSIST": {},
+	"SECRET":   {},
+	"SECRETP":  {},
+	"SEI":      {},
+	"SEIT":     {},
+	"UNIONT":   {},
+	// a fork whose source is not public, seen on a live node
+	"FETCHAI":    {},
+	"FETCHAIT":   {},
+	"INJECTIVE":  {},
+	"INJECTIVET": {},
+}
+
+// cosmosRESTExcluded are the chains whose node hashes some transactions otherwise: their broadcast
+// gets no hash from the request, only the one its reply names.
+var cosmosRESTExcluded = map[string]string{
+	// celestia-core's Tx.Hash hashes the transaction inside a blob transaction or an index wrapper.
+	"CELESTIA":   "celestia-core unwraps blob transactions",
+	"CELESTIATA": "celestia-core unwraps blob transactions",
+	"CELESTIATM": "celestia-core unwraps blob transactions",
+}
 
 // The networks' passphrases, from which a Stellar transaction's hash starts. Each chain's spec
 // checks its nodes report the same one.
@@ -47,29 +134,40 @@ const (
 	stellarTestnetPassphrase = "Test SDF Network ; September 2015"
 )
 
-// substrateSidecarSubmits is Substrate API Sidecar's submit to the chain itself. Its /rc/transaction,
-// a submit to the relay chain the Asset Hub follows, has no formula: no relay chain extrinsic has been
-// checked against it.
-var substrateSidecarSubmits = map[string]restTxFormula{"/transaction": substrateExtrinsicHash}
-
 var (
-	stellarMainnetSubmits = stellarSubmits(stellarMainnetPassphrase)
-	stellarTestnetSubmits = stellarSubmits(stellarTestnetPassphrase)
-	cardanoSubmits        = map[string]restTxFormula{"/tx/submit": cardanoTxHash}
-	tezosSubmits          = map[string]restTxFormula{"/injection/operation": tezosOperationHash}
+	// Substrate API Sidecar's submit to the chain itself, and the one whose chain has no checked
+	// vector, which names only the reply's hash. Its /rc/transaction, a submit to the relay chain an
+	// Asset Hub follows, has no formula: no relay chain extrinsic was checked against it.
+	sidecarSubmit      = restSubmit{request: substrateExtrinsicHash, reply: sidecarReplyHash}
+	sidecarReplyOnly   = restSubmit{reply: sidecarReplyHash}
+	assetHubSubmits    = map[string]restSubmit{"/transaction": sidecarSubmit, "/rc/transaction": sidecarReplyOnly}
+	assetHubReplyOnly  = map[string]restSubmit{"/transaction": sidecarReplyOnly, "/rc/transaction": sidecarReplyOnly}
+	cardanoSubmits     = map[string]restSubmit{"/tx/submit": {request: cardanoTxHash, reply: blockfrostReplyTxID}}
+	tezosSubmits       = map[string]restSubmit{"/injection/operation": {request: tezosOperationHash, reply: tezosReplyOperationHash}}
+	stellarMainnetSubs = stellarSubmits(stellarMainnetPassphrase)
+	stellarTestnetSubs = stellarSubmits(stellarTestnetPassphrase)
 	// java-tron's broadcasttransaction builds the transaction from its raw_data in JSON, so the
-	// body's raw_data_hex and txID are the client's claims: it has no formula, and relay_end reads the
-	// txid java-tron's reply carries (tronReplyTxID).
-	tronSubmits = map[string]restTxFormula{"/wallet/broadcasthex": tronBroadcastHexTxID}
+	// body's raw_data_hex and txID are the client's claims: it has no formula, only the reply's txid.
+	tronSubmits = map[string]restSubmit{
+		"/wallet/broadcasthex":         {request: tronBroadcastHexTxID, reply: tronReplyTxID},
+		"/wallet/broadcasttransaction": {reply: tronReplyTxID},
+	}
 )
 
-// restWriteTxFormulas are the REST submits with a formula, by chain ID and then by path.
-var restWriteTxFormulas = map[string]map[string]restTxFormula{
-	"POLKADOTASSETHUB":  substrateSidecarSubmits,
-	"POLKADOTASSETHUBT": substrateSidecarSubmits,
-	"KUSAMAASSETHUBT":   substrateSidecarSubmits, // Westend Asset Hub, as POLKADOTASSETHUBT is
-	"XLM":               stellarMainnetSubmits,
-	"XLMT":              stellarTestnetSubmits,
+// restWriteSubmits are the REST submits that name a hash, by chain ID and then by path. Cosmos SDK's
+// broadcast is cosmosRESTChains'.
+var restWriteSubmits = map[string]map[string]restSubmit{
+	"POLKADOTASSETHUB":  assetHubSubmits,
+	"POLKADOTASSETHUBT": assetHubSubmits,
+	"KUSAMAASSETHUBT":   assetHubSubmits, // Westend Asset Hub, as POLKADOTASSETHUBT is
+	"POLKADOTASSETHUBP": assetHubReplyOnly,
+	"KUSAMAASSETHUB":    assetHubReplyOnly,
+	"POLKADOT":          {"/transaction": sidecarReplyOnly},
+	"POLKADOTT":         {"/transaction": sidecarReplyOnly},
+	"POLYMESH":          {"/transaction": sidecarSubmit},
+	"POLYMESHT":         {"/transaction": sidecarReplyOnly},
+	"XLM":               stellarMainnetSubs,
+	"XLMT":              stellarTestnetSubs,
 	"CARDANO":           cardanoSubmits,
 	"CARDANOT":          cardanoSubmits,
 	"TEZOS":             tezosSubmits,
@@ -77,22 +175,35 @@ var restWriteTxFormulas = map[string]map[string]restTxFormula{
 	"TRX":               tronSubmits,
 	"TRXN":              tronSubmits,
 	"TRXT":              tronSubmits,
-	"POLYMESH":          substrateSidecarSubmits,
 }
 
 // restWriteTxHash is the hash of the transaction a REST submit to path on chainID sends in body, by
 // the chain's formula. ok is false when the chain has no formula for path, or body carries no
-// transaction the formula can read; the reply then names no hash.
+// transaction the formula can read.
 func restWriteTxHash(chainID, path string, body []byte) (hash string, ok bool) {
 	path = "/" + strings.TrimPrefix(path, "/")
 	if path == cosmosRESTSubmitPath {
+		if _, listed := cosmosRESTChains[chainID]; !listed {
+			return "", false
+		}
 		return cosmosTxBytesHash(body)
 	}
-	formula, found := restWriteTxFormulas[chainID][path]
-	if !found {
+	submit, found := restWriteSubmits[chainID][path]
+	if !found || submit.request == nil {
 		return "", false
 	}
-	return formula(body)
+	return submit.request(body)
+}
+
+// restReplyTxHash is the hash a REST submit's reply names, read as the chain's node writes it, or ""
+// when the submit has no reader or the reply names none. Cosmos SDK's tx_response is relay_end's
+// own (cosmosTxOutcome).
+func restReplyTxHash(chainID, path string, reply []byte) string {
+	submit, found := restWriteSubmits[chainID]["/"+strings.TrimPrefix(path, "/")]
+	if !found || submit.reply == nil || len(reply) == 0 {
+		return ""
+	}
+	return submit.reply(reply)
 }
 
 // restRequestTxHash is restWriteTxHash of the REST request protocolMessage carries: its spec path
@@ -118,11 +229,7 @@ func restRequestTxHash(chainID string, protocolMessage chainlib.ProtocolMessage)
 // Java node reads the key as written; Go's struct decoding would also take "TX" for "tx". Of a key
 // written twice, the last one counts, as JSON.parse and the node's own parser keep it.
 func jsonStringField(body []byte, key string) (string, bool) {
-	var fields map[string]json.RawMessage
-	if json.Unmarshal(body, &fields) != nil {
-		return "", false
-	}
-	raw, found := fields[key]
+	raw, found := jsonRawField(body, key)
 	if !found {
 		return "", false
 	}
@@ -133,12 +240,102 @@ func jsonStringField(body []byte, key string) (string, bool) {
 	return value, true
 }
 
+// jsonRawField is the JSON value under key, by its exact key, in the JSON object body.
+func jsonRawField(body []byte, key string) (json.RawMessage, bool) {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(body, &fields) != nil {
+		return nil, false
+	}
+	raw, found := fields[key]
+	return raw, found
+}
+
+// isHexOfSize reports whether text is size bytes in hex, in either case.
+func isHexOfSize(text string, size int) bool {
+	if len(text) != 2*size {
+		return false
+	}
+	_, err := hex.DecodeString(text)
+	return err == nil
+}
+
+// sidecarReplyHash is the hash Sidecar's submit answers, {"hash": "0x…"}: the hash the node's
+// author_submitExtrinsic returned for the extrinsic Sidecar sent (substrate-api-sidecar
+// TransactionSubmitService.submitTransaction).
+func sidecarReplyHash(reply []byte) string {
+	hash, found := jsonStringField(reply, "hash")
+	if !found || !strings.HasPrefix(hash, "0x") || !isHexOfSize(hash[2:], 32) {
+		return ""
+	}
+	return strings.ToLower(hash)
+}
+
+// horizonReplyHash is the hash a Horizon submit's reply names: the transaction resource's hash (a
+// transaction a ledger took), the async submit's hash (its tx_status aside), or extras.hash of the
+// timeout problem, which names the transaction Horizon could not confirm in time (stellar-horizon
+// internal/actions submit_transaction.go and submit_transaction_async.go). A failed transaction's
+// problem names none.
+func horizonReplyHash(reply []byte) string {
+	if hash, found := jsonStringField(reply, "hash"); found && isHexOfSize(hash, 32) {
+		return strings.ToLower(hash)
+	}
+	extras, found := jsonRawField(reply, "extras")
+	if !found {
+		return ""
+	}
+	if hash, found := jsonStringField(extras, "hash"); found && isHexOfSize(hash, 32) {
+		return strings.ToLower(hash)
+	}
+	return ""
+}
+
+// blockfrostReplyTxID is the transaction ID Blockfrost's /tx/submit answers with: a JSON string, 64
+// hex digits (Blockfrost's OpenAPI, /tx/submit 200).
+func blockfrostReplyTxID(reply []byte) string {
+	var txID string
+	if json.Unmarshal(reply, &txID) != nil || !isHexOfSize(txID, 32) {
+		return ""
+	}
+	return strings.ToLower(txID)
+}
+
+// tezosReplyOperationHash is the operation hash a Tezos node's injection answers with: a JSON
+// string, the operation's ID in base58check with the operation hash's prefix (Octez RPC
+// /injection/operation 200). One whose checksum or prefix is wrong names none.
+func tezosReplyOperationHash(reply []byte) string {
+	var operationHash string
+	if json.Unmarshal(reply, &operationHash) != nil {
+		return ""
+	}
+	decoded, err := base58Decode(operationHash)
+	if err != nil || len(decoded) != len(tezosOperationHashPrefix)+32+4 || !bytes.HasPrefix(decoded, tezosOperationHashPrefix) {
+		return ""
+	}
+	if base58CheckEncode(tezosOperationHashPrefix, decoded[len(tezosOperationHashPrefix):len(decoded)-4]) != operationHash {
+		return ""
+	}
+	return operationHash
+}
+
+// tronReplyTxID is the txid a java-tron broadcast's reply carries, 32 bytes in hex: the ID of the
+// transaction java-tron built from the request (BroadcastServlet, BroadcastHexServlet), or "".
+func tronReplyTxID(reply []byte) string {
+	txID, found := jsonStringField(reply, "txid")
+	if !found || !isHexOfSize(txID, 32) {
+		return ""
+	}
+	return strings.ToLower(txID)
+}
+
 // substrateExtrinsicHash is a Substrate extrinsic's hash, as Sidecar's submit answers it:
 // BLAKE2b-256 of the extrinsic's bytes, 0x-hex. The body is {"tx": "0x…"}, the extrinsic in 0x-hex.
 //
-// Sidecar decodes the extrinsic and submits it encoded again, so bytes past the length its SCALE
-// prefix gives are dropped, and a prefix longer than it needs is written short. A hash is named only
-// when the prefix is in its shortest form and gives exactly the bytes that follow it.
+// Sidecar decodes the extrinsic and submits it encoded again (api.tx, then author_submitExtrinsic), so
+// bytes past the length its SCALE prefix gives are dropped, and a prefix longer than it needs is
+// written short. A hash is named only when the prefix is in its shortest form and gives exactly the
+// bytes that follow it. Bytes inside that length past the extrinsic's call are dropped too, and
+// cannot be seen without the chain's metadata: only a malformed encoder writes them, and Sidecar's
+// reply, which names the node's own hash, corrects relay_end then.
 func substrateExtrinsicHash(body []byte) (string, bool) {
 	tx, found := jsonStringField(body, "tx")
 	if !found || !strings.HasPrefix(tx, "0x") {
@@ -192,10 +389,18 @@ func scaleCompactLength(data []byte) (value uint64, size int, ok bool) {
 }
 
 // cosmosTxBytesHash is a Cosmos transaction's hash, as CometBFT names it: SHA-256 of the
-// transaction's bytes, in uppercase hex. The body is {"tx_bytes": "<base64>", "mode": …}. A
-// transaction Celestia's node would unwrap names none (cosmosTxMayBeWrapped).
+// transaction's bytes, in uppercase hex. The body is {"tx_bytes": "<base64>", "mode": …}, read as the
+// SDK's REST gateway reads it (gogoproto jsonpb): the field's camelCase name, txBytes, wherever the
+// body writes it, and its proto name, tx_bytes, otherwise. A transaction Celestia's node would unwrap
+// names none (cosmosTxMayBeWrapped).
 func cosmosTxBytesHash(body []byte) (string, bool) {
-	txBytes, found := jsonStringField(body, "tx_bytes")
+	txBytes, found := jsonStringField(body, "txBytes")
+	if !found {
+		if _, written := jsonRawField(body, "txBytes"); written {
+			return "", false // txBytes is there, and no string: the gateway reads it, not tx_bytes
+		}
+		txBytes, found = jsonStringField(body, "tx_bytes")
+	}
 	if !found || txBytes == "" {
 		return "", false
 	}
@@ -246,12 +451,13 @@ const (
 )
 
 // stellarSubmits are Horizon's submits on the network whose passphrase is passphrase.
-func stellarSubmits(passphrase string) map[string]restTxFormula {
+func stellarSubmits(passphrase string) map[string]restSubmit {
 	networkID := sha256.Sum256([]byte(passphrase))
-	formula := func(body []byte) (string, bool) {
-		return stellarTxHash(networkID, body)
+	submit := restSubmit{
+		request: func(body []byte) (string, bool) { return stellarTxHash(networkID, body) },
+		reply:   horizonReplyHash,
 	}
-	return map[string]restTxFormula{"/transactions": formula, "/transactions_async": formula}
+	return map[string]restSubmit{"/transactions": submit, "/transactions_async": submit}
 }
 
 // stellarTxHash is the hash of the transaction a Horizon submit sends, as Horizon writes it:
@@ -388,7 +594,10 @@ func base58CheckEncode(prefix, payload []byte) string {
 
 // tronBroadcastHexTxID is a Tron transaction's ID, as java-tron names it: SHA-256 of its raw_data's
 // protobuf bytes, in lowercase hex. The body of broadcasthex is {"transaction": "<hex>"}: the whole
-// Transaction in protobuf, whose raw_data is field 1.
+// Transaction in protobuf, whose raw_data is field 1. java-tron hashes raw_data as it serializes it
+// again after parsing: a raw_data no protobuf library writes (fields out of order, a varint longer than
+// it needs) would hash otherwise. Only a malformed encoder writes one, and java-tron's reply, whose
+// txid names its own hash, corrects relay_end then.
 func tronBroadcastHexTxID(body []byte) (string, bool) {
 	transactionHex, found := jsonStringField(body, "transaction")
 	if !found {

@@ -213,8 +213,13 @@ func TestRESTWriteTxHash_RealTransactions(t *testing.T) {
 		{"stellar_testnet", "XLMT", "/transactions", restTxStellarForm(restTxStellarTestnetTxEnvelope), restTxStellarTestnetTxHash},
 		{"stellar_testnet_fee_bump", "XLMT", "/transactions", restTxStellarForm(restTxStellarTestnetFeeBumpEnvelope), restTxStellarTestnetFeeBumpHash},
 		{"cosmos_hub", "COSMOSHUB", "/cosmos/tx/v1beta1/txs", restTxCosmosBody(restTxCosmosHubTxBytes), restTxCosmosHubHash},
-		// The path is Cosmos SDK's own, so every chain that serves it hashes as CometBFT does.
-		{"cosmos_sdk_path_on_any_chain", "OSMOSIS", "cosmos/tx/v1beta1/txs", restTxCosmosBody(restTxCosmosHubTxBytes), restTxCosmosHubHash},
+		// The broadcast path on another chain whose node was checked to hash as CometBFT does.
+		{"cosmos_sdk_path_on_a_checked_chain", "OSMOSIS", "cosmos/tx/v1beta1/txs", restTxCosmosBody(restTxCosmosHubTxBytes), restTxCosmosHubHash},
+		// The SDK's REST gateway reads the field's camelCase name, txBytes, and prefers it to tx_bytes
+		// wherever the body writes it.
+		{"cosmos_tx_bytes_camel_case", "COSMOSHUB", "/cosmos/tx/v1beta1/txs", `{"txBytes":"` + restTxCosmosHubTxBytes + `","mode":"BROADCAST_MODE_SYNC"}`, restTxCosmosHubHash},
+		{"cosmos_camel_case_after_proto_name", "COSMOSHUB", "/cosmos/tx/v1beta1/txs", `{"tx_bytes":"CpIBCo8B","txBytes":"` + restTxCosmosHubTxBytes + `"}`, restTxCosmosHubHash},
+		{"cosmos_camel_case_before_proto_name", "COSMOSHUB", "/cosmos/tx/v1beta1/txs", `{"txBytes":"` + restTxCosmosHubTxBytes + `","tx_bytes":"CpIBCo8B"}`, restTxCosmosHubHash},
 		{"cardano_mainnet", "CARDANO", "/tx/submit", restTxHexBytes(t, restTxCardanoMainnetCBOR), restTxCardanoMainnetHash},
 		{"cardano_preprod", "CARDANOT", "/tx/submit", restTxHexBytes(t, restTxCardanoPreprodCBOR), restTxCardanoPreprodHash},
 		{"tezos_mainnet", "TEZOS", "/injection/operation", restTxTezosBody(restTxTezosMainnetSigned), restTxTezosMainnetHash},
@@ -258,6 +263,11 @@ func TestRESTWriteTxHash_NoFormula(t *testing.T) {
 		{"KUSAMAASSETHUB", "/transaction", restTxSidecarBody(restTxPolkadotAssetHubExtrinsic)},
 		{"POLKADOTASSETHUBP", "/transaction", restTxSidecarBody(restTxPolkadotAssetHubExtrinsic)},
 		{"POLYMESHT", "/transaction", restTxSidecarBody(restTxPolymeshExtrinsic)},
+		// A chain serving the broadcast path whose node no one checked, and Celestia's, which hashes
+		// some transactions otherwise (cosmosRESTExcluded).
+		{"NEWCOSMOSCHAIN", "/cosmos/tx/v1beta1/txs", restTxCosmosBody(restTxCosmosHubTxBytes)},
+		{"CELESTIA", "/cosmos/tx/v1beta1/txs", restTxCosmosBody(restTxCosmosHubTxBytes)},
+		{"CELESTIATM", "/cosmos/tx/v1beta1/txs", restTxCosmosBody(restTxCosmosHubTxBytes)},
 		// java-tron builds the transaction from raw_data in JSON: the body's raw_data_hex and txID
 		// are claims, so they name nothing (relay_end reads the reply's txid instead).
 		{"TRX", "/wallet/broadcasttransaction", restTxTronBroadcastBody(restTxTronMainnetTxID, restTxTronMainnetRawData, restTxTronMainnetSignature)},
@@ -318,11 +328,14 @@ func TestRESTWriteTxHash_UnreadableBodies(t *testing.T) {
 		{"sidecar_missing_byte", "POLKADOTASSETHUB", "/transaction", restTxSidecarBody(restTxPolkadotAssetHubExtrinsic[:len(restTxPolkadotAssetHubExtrinsic)-2])},
 		{"sidecar_prefix_not_shortest", "POLKADOTASSETHUB", "/transaction", restTxSidecarBody(restTxLongPrefix(t, restTxPolkadotAssetHubExtrinsic))},
 		{"cosmos_key_in_other_case", "COSMOSHUB", "/cosmos/tx/v1beta1/txs", `{"TX_BYTES":"` + restTxCosmosHubTxBytes + `"}`},
+		// Both written: the gateway takes txBytes, whatever tx_bytes holds.
+		{"cosmos_camel_case_wins_and_reads_no_tx", "COSMOSHUB", "/cosmos/tx/v1beta1/txs", `{"tx_bytes":"` + restTxCosmosHubTxBytes + `","txBytes":"CpIBCo8B"}`},
+		{"cosmos_camel_case_wins_before_proto_name", "COSMOSHUB", "/cosmos/tx/v1beta1/txs", `{"txBytes":"CpIBCo8B","tx_bytes":"` + restTxCosmosHubTxBytes + `"}`},
+		{"cosmos_camel_case_null", "COSMOSHUB", "/cosmos/tx/v1beta1/txs", `{"txBytes":null,"tx_bytes":"` + restTxCosmosHubTxBytes + `"}`},
 		// Celestia's node hashes the transaction inside a blob transaction, or inside an index
 		// wrapper, not the bytes sent: the request names no hash, and relay_end keeps the reply's.
-		{"cosmos_celestia_blob_tx", "CELESTIA", "/cosmos/tx/v1beta1/txs", restTxCosmosBody(restTxCelestiaWrapped(t, celestiaBlobTxTypeID))},
-		{"cosmos_celestia_index_wrapper", "CELESTIA", "/cosmos/tx/v1beta1/txs", restTxCosmosBody(restTxCelestiaWrapped(t, celestiaIndexWrapperTypeID))},
-		{"cosmos_blob_tx_on_any_chain", "COSMOSHUB", "/cosmos/tx/v1beta1/txs", restTxCosmosBody(restTxCelestiaWrapped(t, celestiaBlobTxTypeID))},
+		{"cosmos_blob_tx", "COSMOSHUB", "/cosmos/tx/v1beta1/txs", restTxCosmosBody(restTxCelestiaWrapped(t, celestiaBlobTxTypeID))},
+		{"cosmos_index_wrapper", "COSMOSHUB", "/cosmos/tx/v1beta1/txs", restTxCosmosBody(restTxCelestiaWrapped(t, celestiaIndexWrapperTypeID))},
 		{"cosmos_not_protobuf", "COSMOSHUB", "/cosmos/tx/v1beta1/txs", restTxCosmosBody(base64.StdEncoding.EncodeToString([]byte{0xff, 0xff}))},
 	}
 	for _, tc := range cases {
@@ -444,9 +457,12 @@ const restTxSpecJSON = `{
     "apis": [
       {"name": "/transaction", "enabled": true, "compute_units": 10, "category": {"deterministic": false, "stateful": 1}},
       {"name": "/transactions", "enabled": true, "compute_units": 10, "category": {"deterministic": false, "stateful": 1}},
+      {"name": "/transactions_async", "enabled": true, "compute_units": 10, "category": {"deterministic": false, "stateful": 1}},
       {"name": "/cosmos/tx/v1beta1/txs", "enabled": true, "compute_units": 10, "category": {"deterministic": false, "stateful": 1}},
       {"name": "/wallet/broadcasttransaction", "enabled": true, "compute_units": 10, "category": {"deterministic": false, "stateful": 1}},
-      {"name": "/wallet/broadcasthex", "enabled": true, "compute_units": 10, "category": {"deterministic": false, "stateful": 1}}
+      {"name": "/wallet/broadcasthex", "enabled": true, "compute_units": 10, "category": {"deterministic": false, "stateful": 1}},
+      {"name": "/tx/submit", "enabled": true, "compute_units": 10, "category": {"deterministic": false, "stateful": 1}},
+      {"name": "/injection/operation", "enabled": true, "compute_units": 10, "category": {"deterministic": false, "stateful": 1}}
     ]
   }]
 }`
@@ -461,9 +477,10 @@ func restTxParser(t *testing.T, chainID string) chainlib.ChainParser {
 	return parser
 }
 
-// relay_end names a REST submit's transaction by its chain's formula, from the request: with no
-// reply at all (a write nobody answered), and ahead of a Cosmos reply's own hash.
-func TestRelayEnd_RESTWriteTxHashFromTheRequest(t *testing.T) {
+// relay_end names a REST submit's transaction by the hash its reply names, and with none, by its
+// chain's formula over the request: a reply that names another hash than the formula's is the node's
+// own word, and wins.
+func TestRelayEnd_RESTWriteTxHashReplyThenRequest(t *testing.T) {
 	read := func(t *testing.T, chainID, url, body, reply string) *relayEnd {
 		t.Helper()
 		server := newRelayEndServer(t, chainID, spectypes.APIInterfaceRest, restTxParser(t, chainID))
@@ -474,38 +491,118 @@ func TestRelayEnd_RESTWriteTxHashFromTheRequest(t *testing.T) {
 		end.readTransaction(protocolMessage, []byte(reply))
 		return end
 	}
+	cases := []struct {
+		name, chainID, url, body, reply, want string
+	}{
+		// No reply (a write nobody answered): the formula's hash.
+		{"sidecar_no_reply", "POLKADOTASSETHUB", "/transaction", restTxSidecarBody(restTxPolkadotAssetHubExtrinsic), "", restTxPolkadotAssetHubHash},
+		{"horizon_no_reply", "XLMT", "/transactions", restTxStellarForm(restTxStellarTestnetTxEnvelope), "", restTxStellarTestnetTxHash},
+		{"cardano_no_reply", "CARDANO", "/tx/submit", restTxHexBytes(t, restTxCardanoMainnetCBOR), "", restTxCardanoMainnetHash},
+		{"tezos_no_reply", "TEZOS", "/injection/operation", restTxTezosBody(restTxTezosMainnetSigned), "", restTxTezosMainnetHash},
+		{"tron_hex_no_reply", "TRXT", "/wallet/broadcasthex", restTxTronBroadcastHexBody(t, restTxTronShastaRawData, restTxTronShastaSignature), "", restTxTronShastaTxID},
+		{"cosmos_no_reply", "COSMOSHUB", "/cosmos/tx/v1beta1/txs", restTxCosmosBody(restTxCosmosHubTxBytes), "", restTxCosmosHubHash},
 
-	require.Equal(t, restTxPolkadotAssetHubHash, read(t, "POLKADOTASSETHUB", "/transaction", restTxSidecarBody(restTxPolkadotAssetHubExtrinsic), "").txHash)
-	require.Equal(t, restTxStellarTestnetTxHash, read(t, "XLMT", "/transactions", restTxStellarForm(restTxStellarTestnetTxEnvelope), "").txHash)
+		// A reply that names a hash other than the formula's: the reply's.
+		{"sidecar_reply_disagrees", "POLKADOTASSETHUB", "/transaction", restTxSidecarBody(restTxPolkadotAssetHubExtrinsic), `{"hash":"` + restTxWestendAssetHubHash + `"}`, restTxWestendAssetHubHash},
+		{"horizon_reply_disagrees", "XLM", "/transactions", restTxStellarForm(restTxStellarMainnetTxEnvelope), restTxHorizonTransaction(restTxStellarMainnetFeeBumpHash), restTxStellarMainnetFeeBumpHash},
+		{"horizon_async_reply_disagrees", "XLM", "/transactions_async", restTxStellarForm(restTxStellarMainnetTxEnvelope), `{"tx_status":"PENDING","hash":"` + restTxStellarMainnetFeeBumpHash + `"}`, restTxStellarMainnetFeeBumpHash},
+		{"blockfrost_reply_disagrees", "CARDANO", "/tx/submit", restTxHexBytes(t, restTxCardanoMainnetCBOR), `"` + restTxCardanoPreprodHash + `"`, restTxCardanoPreprodHash},
+		{"tezos_reply_disagrees", "TEZOS", "/injection/operation", restTxTezosBody(restTxTezosMainnetSigned), `"` + restTxTezosShadownetHash + `"`, restTxTezosShadownetHash},
+		{"tron_hex_reply_disagrees", "TRXT", "/wallet/broadcasthex", restTxTronBroadcastHexBody(t, restTxTronShastaRawData, restTxTronShastaSignature), restTxTronReply(restTxTronMainnetTxID), restTxTronMainnetTxID},
+		{"cosmos_reply_disagrees", "COSMOSHUB", "/cosmos/tx/v1beta1/txs", restTxCosmosBody(restTxCosmosHubTxBytes), restTxCosmosReply(relayEndCosmosHash), relayEndCosmosHash},
 
-	// The request's hash, whatever hash the reply names.
-	otherHash := `{"tx_response":{"txhash":"` + relayEndCosmosHash + `","code":0}}`
-	require.Equal(t, restTxCosmosHubHash, read(t, "COSMOSHUB", "/cosmos/tx/v1beta1/txs", restTxCosmosBody(restTxCosmosHubTxBytes), otherHash).txHash)
-	// With no formula the request can meet, the reply's.
-	require.Equal(t, relayEndCosmosHash, read(t, "COSMOSHUB", "/cosmos/tx/v1beta1/txs", `{"tx":{"body":{}},"mode":"BROADCAST_MODE_SYNC"}`, otherHash).txHash)
+		// A reply that names none (a refusal, a reply of another shape): the formula's hash.
+		{"horizon_failed_names_none", "XLM", "/transactions", restTxStellarForm(restTxStellarMainnetTxEnvelope), restTxHorizonFailed, restTxStellarMainnetTxHash},
+		{"sidecar_refusal_names_none", "POLKADOTASSETHUB", "/transaction", restTxSidecarBody(restTxPolkadotAssetHubExtrinsic), `{"code":400,"error":"Failed to submit transaction.","cause":"1010: Invalid Transaction: Transaction is outdated"}`, restTxPolkadotAssetHubHash},
+		{"tezos_bad_checksum_names_none", "TEZOS", "/injection/operation", restTxTezosBody(restTxTezosMainnetSigned), `"` + restTxTezosShadownetHash[:len(restTxTezosShadownetHash)-1] + `x"`, restTxTezosMainnetHash},
 
-	// A chain with no formula names none.
-	require.Empty(t, read(t, "ETH1", "/transaction", restTxSidecarBody(restTxPolkadotAssetHubExtrinsic), "").txHash)
+		// Horizon's timeout names the transaction it could not confirm, in extras.hash.
+		{"horizon_timeout_reply", "XLM", "/transactions", restTxStellarForm(restTxStellarMainnetTxEnvelope), restTxHorizonTimeout(restTxStellarMainnetTxHash), restTxStellarMainnetTxHash},
 
-	// Celestia's node hashes a blob transaction's inner transaction, and its reply names that hash:
-	// the request names none, so the reply's stands.
-	celestiaReply := `{"tx_response":{"txhash":"` + restTxCosmosHubHash + `","code":0}}`
-	require.Equal(t, restTxCosmosHubHash, read(t, "CELESTIA", "/cosmos/tx/v1beta1/txs", restTxCosmosBody(restTxCelestiaWrapped(t, celestiaBlobTxTypeID)), celestiaReply).txHash)
-	require.Empty(t, read(t, "CELESTIA", "/cosmos/tx/v1beta1/txs", restTxCosmosBody(restTxCelestiaWrapped(t, celestiaBlobTxTypeID)), "").txHash)
+		// A chain with no formula and no reader names none.
+		{"no_formula", "ETH1", "/transaction", restTxSidecarBody(restTxPolkadotAssetHubExtrinsic), "", ""},
+		// The same Sidecar submit with no formula of its own: only its reply's hash.
+		{"sidecar_reply_only", "KUSAMAASSETHUB", "/transaction", restTxSidecarBody(restTxPolkadotAssetHubExtrinsic), `{"hash":"` + restTxPolkadotAssetHubHash + `"}`, restTxPolkadotAssetHubHash},
+		{"sidecar_reply_only_no_reply", "KUSAMAASSETHUB", "/transaction", restTxSidecarBody(restTxPolkadotAssetHubExtrinsic), "", ""},
 
-	// java-tron's broadcasttransaction has no formula: the txid its reply carries names the
-	// transaction java-tron built, and with no reply there is none.
-	tronReply := `{"result":true,"txid":"` + restTxTronMainnetTxID + `"}`
-	tronBody := restTxTronBroadcastBody(restTxTronNileTxID, restTxTronMainnetRawData, restTxTronMainnetSignature)
-	require.Equal(t, restTxTronMainnetTxID, read(t, "TRX", "/wallet/broadcasttransaction", tronBody, tronReply).txHash)
-	require.Empty(t, read(t, "TRX", "/wallet/broadcasttransaction", tronBody, "").txHash)
-	require.Empty(t, read(t, "TRX", "/wallet/broadcasttransaction", tronBody, `{"result":true,"txid":"not a hash"}`).txHash)
-	// broadcasthex's request names its hash; a body no formula reads (java-tron takes 0x-prefixed
-	// hex) leaves the reply's.
-	hexBody := restTxTronBroadcastHexBody(t, restTxTronShastaRawData, restTxTronShastaSignature)
-	require.Equal(t, restTxTronShastaTxID, read(t, "TRXT", "/wallet/broadcasthex", hexBody, tronReply).txHash)
-	prefixed := strings.Replace(hexBody, `{"transaction":"`, `{"transaction":"0x`, 1)
-	require.Equal(t, restTxTronMainnetTxID, read(t, "TRX", "/wallet/broadcasthex", prefixed, tronReply).txHash)
+		// Celestia's node hashes a blob transaction's inner transaction, and its reply names that
+		// hash: the request names none, so the reply's stands, and with no reply there is none.
+		{"celestia_blob_reply", "CELESTIA", "/cosmos/tx/v1beta1/txs", restTxCosmosBody(restTxCelestiaWrapped(t, celestiaBlobTxTypeID)), restTxCosmosReply(restTxCosmosHubHash), restTxCosmosHubHash},
+		{"celestia_blob_no_reply", "CELESTIA", "/cosmos/tx/v1beta1/txs", restTxCosmosBody(restTxCelestiaWrapped(t, celestiaBlobTxTypeID)), "", ""},
+		// Celestia is excluded: not even a plain transaction gets the request's hash.
+		{"celestia_plain_no_reply", "CELESTIA", "/cosmos/tx/v1beta1/txs", restTxCosmosBody(restTxCosmosHubTxBytes), "", ""},
+		// With no tx_bytes the request names none: the reply's.
+		{"cosmos_no_tx_bytes", "COSMOSHUB", "/cosmos/tx/v1beta1/txs", `{"tx":{"body":{}},"mode":"BROADCAST_MODE_SYNC"}`, restTxCosmosReply(relayEndCosmosHash), relayEndCosmosHash},
+
+		// java-tron's broadcasttransaction has no formula: the txid its reply carries names the
+		// transaction java-tron built; with no reply, or one that names no hash, there is none.
+		{"tron_json_reply", "TRX", "/wallet/broadcasttransaction", restTxTronBroadcastBody(restTxTronNileTxID, restTxTronMainnetRawData, restTxTronMainnetSignature), restTxTronReply(restTxTronMainnetTxID), restTxTronMainnetTxID},
+		{"tron_json_no_reply", "TRX", "/wallet/broadcasttransaction", restTxTronBroadcastBody(restTxTronNileTxID, restTxTronMainnetRawData, restTxTronMainnetSignature), "", ""},
+		{"tron_json_reply_not_a_hash", "TRX", "/wallet/broadcasttransaction", restTxTronBroadcastBody(restTxTronNileTxID, restTxTronMainnetRawData, restTxTronMainnetSignature), `{"result":true,"txid":"not a hash"}`, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, read(t, tc.chainID, tc.url, tc.body, tc.reply).txHash)
+		})
+	}
+}
+
+// The submits' replies, in the shapes their node software writes.
+func restTxHorizonTransaction(hash string) string {
+	return `{"id":"` + hash + `","paging_token":"282773503367159808","successful":true,"hash":"` + hash + `","ledger":65837340,"fee_charged":"100"}`
+}
+
+const restTxHorizonFailed = `{"type":"https://stellar.org/horizon-errors/transaction_failed","title":"Transaction Failed","status":400,` +
+	`"extras":{"envelope_xdr":"AAAA","result_codes":{"transaction":"tx_bad_seq"},"result_xdr":"AAAAAAAAAGT////7AAAAAA=="}}`
+
+func restTxHorizonTimeout(hash string) string {
+	return `{"type":"https://stellar.org/horizon-errors/transaction_submission_timeout","title":"Transaction Submission Timeout","status":504,` +
+		`"detail":"Your transaction submission request has timed out.","extras":{"hash":"` + hash + `","envelope_xdr":"AAAA"}}`
+}
+
+func restTxTronReply(txID string) string {
+	return `{"result":true,"code":"SUCCESS","message":"","txid":"` + txID + `"}`
+}
+
+func restTxCosmosReply(hash string) string {
+	return `{"tx_response":{"height":"0","txhash":"` + hash + `","codespace":"","code":0,"data":"","raw_log":""}}`
+}
+
+// Each reply reader names the hash its node's reply carries, in the shapes the node software writes,
+// and nothing for a reply that carries none or one of another shape.
+func TestRESTReplyTxHash(t *testing.T) {
+	cases := []struct {
+		name, chainID, path, reply, want string
+	}{
+		{"sidecar", "POLKADOTASSETHUB", "/transaction", `{"hash":"` + restTxPolkadotAssetHubHash + `"}`, restTxPolkadotAssetHubHash},
+		{"sidecar_relay_chain", "POLKADOTASSETHUB", "/rc/transaction", `{"hash":"` + restTxPolkadotAssetHubHash + `"}`, restTxPolkadotAssetHubHash},
+		{"sidecar_upper_case", "POLKADOTASSETHUB", "/transaction", `{"hash":"` + strings.ToUpper(restTxPolkadotAssetHubHash[2:]) + `"}`, ""},
+		{"sidecar_no_0x", "POLKADOTASSETHUB", "/transaction", `{"hash":"` + restTxPolkadotAssetHubHash[2:] + `"}`, ""},
+		{"sidecar_short", "POLKADOTASSETHUB", "/transaction", `{"hash":"0x00"}`, ""},
+		{"sidecar_error", "POLKADOTASSETHUB", "/transaction", `{"code":400,"error":"Failed to parse transaction."}`, ""},
+		{"horizon_transaction", "XLM", "/transactions", restTxHorizonTransaction(restTxStellarMainnetTxHash), restTxStellarMainnetTxHash},
+		{"horizon_async", "XLMT", "/transactions_async", `{"tx_status":"DUPLICATE","hash":"` + restTxStellarTestnetTxHash + `"}`, restTxStellarTestnetTxHash},
+		{"horizon_timeout", "XLM", "/transactions", restTxHorizonTimeout(restTxStellarMainnetTxHash), restTxStellarMainnetTxHash},
+		{"horizon_failed", "XLM", "/transactions", restTxHorizonFailed, ""},
+		{"blockfrost", "CARDANO", "/tx/submit", `"` + restTxCardanoMainnetHash + `"`, restTxCardanoMainnetHash},
+		{"blockfrost_error", "CARDANOT", "/tx/submit", `{"status_code":400,"error":"Bad Request","message":"transaction submit error"}`, ""},
+		{"blockfrost_short", "CARDANO", "/tx/submit", `"00"`, ""},
+		{"tezos", "TEZOS", "/injection/operation", `"` + restTxTezosMainnetHash + `"`, restTxTezosMainnetHash},
+		{"tezos_error", "TEZOST", "/injection/operation", `[{"kind":"temporary","id":"failure","msg":"Error while applying operation"}]`, ""},
+		{"tezos_block_hash_prefix", "TEZOS", "/injection/operation", `"BLockGenesisGenesisGenesisGenesisGenesisf79b5d1CoW2"`, ""},
+		{"tron", "TRX", "/wallet/broadcasttransaction", restTxTronReply(restTxTronMainnetTxID), restTxTronMainnetTxID},
+		{"tron_hex", "TRXN", "/wallet/broadcasthex", restTxTronReply(restTxTronNileTxID), restTxTronNileTxID},
+		{"tron_error", "TRX", "/wallet/broadcasttransaction", `{"code":"SIGERROR","message":"76616c6964617465207369676e6174757265206572726f72"}`, ""},
+		// A chain or path with no reader names none, whatever its reply.
+		{"no_reader", "ETH1", "/transaction", `{"hash":"` + restTxPolkadotAssetHubHash + `"}`, ""},
+		{"cosmos_is_relay_ends", "COSMOSHUB", "/cosmos/tx/v1beta1/txs", restTxCosmosReply(restTxCosmosHubHash), ""},
+		{"empty", "TRX", "/wallet/broadcasttransaction", ``, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, restReplyTxHash(tc.chainID, tc.path, []byte(tc.reply)))
+		})
+	}
 }
 
 // writeTxHash, the hash a write's verdict names, reads a REST submit by its chain's formula too.
@@ -522,10 +619,15 @@ func TestWriteTxHash_REST(t *testing.T) {
 	}
 }
 
-// TestRESTWriteTxFormulasAreLavaSpecsWrites checks every chain and path restWriteTxFormulas names
-// against lava-specs: the chain's spec, with what it imports, serves the path as a REST POST it
-// marks a write (stateful). A formula on a path the chain does not send as a write is never used, and
-// a chain ID that drifted names nothing.
+// TestRESTWriteTxFormulasAreLavaSpecsWrites checks the REST submits that name a hash against
+// lava-specs:
+//   - every chain and path restWriteSubmits names, and every chain in cosmosRESTChains with Cosmos
+//     SDK's broadcast path, is a REST POST the chain's spec, with what it imports, marks a write. A
+//     reader on a path the chain does not send as a write is never used, and a chain ID that drifted
+//     names nothing;
+//   - every chain whose spec lists the broadcast path is in cosmosRESTChains or cosmosRESTExcluded,
+//     so a Cosmos chain lava-specs adds fails here until someone checks how its node hashes a
+//     transaction.
 //
 // LAVA_SPECS_DIR names a lava-specs checkout, as for the other lava-specs checks
 // (TestEveryLavaSpecHasAChainFamily); the lava-specs chain families workflow sets it. Without it the
@@ -548,35 +650,73 @@ func TestRESTWriteTxFormulasAreLavaSpecsWrites(t *testing.T) {
 		maps.Copy(catalog, specs)
 	}
 	require.NotEmpty(t, catalog, "no spec found in %s", dir)
+	expanded := func(chainID string) (*spectypes.Spec, error) {
+		return keeper.ExpandSpecWithDependencies(catalog, chainID)
+	}
 
 	var notWrites []string
-	for _, chainID := range slices.Sorted(maps.Keys(restWriteTxFormulas)) {
-		spec, err := keeper.ExpandSpecWithDependencies(catalog, chainID)
+	written := map[string][]string{}
+	for chainID, submits := range restWriteSubmits {
+		written[chainID] = slices.Collect(maps.Keys(submits))
+	}
+	for chainID := range cosmosRESTChains {
+		written[chainID] = append(written[chainID], cosmosRESTSubmitPath)
+	}
+	for _, chainID := range slices.Sorted(maps.Keys(written)) {
+		spec, err := expanded(chainID)
 		if err != nil {
 			notWrites = append(notWrites, fmt.Sprintf("%s: %v", chainID, err))
 			continue
 		}
-		for _, path := range slices.Sorted(maps.Keys(restWriteTxFormulas[chainID])) {
-			if !restSpecWrites(spec, path) {
+		for _, path := range slices.Sorted(slices.Values(written[chainID])) {
+			if listed, write := restSpecLists(spec, path); !listed || !write {
 				notWrites = append(notWrites, chainID+" POST "+path)
 			}
 		}
 	}
-	assert.Empty(t, notWrites, "restWriteTxFormulas names these, and lava-specs has no such REST write: fix the chain ID or the path")
+	assert.Empty(t, notWrites, "these chains and paths name a hash, and lava-specs has no such REST write: fix the chain ID or the path")
+
+	var unchecked, both []string
+	for _, chainID := range slices.Sorted(maps.Keys(catalog)) {
+		spec, err := expanded(chainID)
+		if err != nil {
+			continue // the router does not load it either
+		}
+		if listed, _ := restSpecLists(spec, cosmosRESTSubmitPath); !listed {
+			continue
+		}
+		_, checked := cosmosRESTChains[chainID]
+		_, excluded := cosmosRESTExcluded[chainID]
+		switch {
+		case checked && excluded:
+			both = append(both, chainID)
+		case !checked && !excluded:
+			unchecked = append(unchecked, chainID)
+		}
+	}
+	assert.Empty(t, unchecked, "these chains serve Cosmos SDK's broadcast path and no one has checked how their node hashes a "+
+		"transaction: check it, then list each in cosmosRESTChains (SHA-256 of the bytes) or cosmosRESTExcluded")
+	assert.Empty(t, both, "these chains are in both cosmosRESTChains and cosmosRESTExcluded")
+	for chainID := range cosmosRESTExcluded {
+		_, found := catalog[chainID]
+		assert.True(t, found, "cosmosRESTExcluded names %s, which lava-specs does not have", chainID)
+	}
 }
 
-// restSpecWrites reports whether spec serves path as an enabled REST POST it marks a write.
-func restSpecWrites(spec *spectypes.Spec, path string) bool {
+// restSpecLists reports whether spec lists path as an enabled REST POST, and whether it marks it a
+// write.
+func restSpecLists(spec *spectypes.Spec, path string) (listed, write bool) {
 	for _, collection := range spec.ApiCollections {
 		data := collection.CollectionData
 		if !collection.Enabled || data.ApiInterface != spectypes.APIInterfaceRest || data.Type != http.MethodPost {
 			continue
 		}
 		for _, api := range collection.Apis {
-			if api.Name == path && api.Enabled && api.Category.Stateful == keeper.StatefulAllProviders {
-				return true
+			if api.Name == path && api.Enabled {
+				listed = true
+				write = write || api.Category.Stateful == keeper.StatefulAllProviders
 			}
 		}
 	}
-	return false
+	return listed, write
 }

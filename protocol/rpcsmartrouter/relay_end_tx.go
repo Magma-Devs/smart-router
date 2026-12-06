@@ -56,30 +56,10 @@ var cosmosTxSubmitMethods = map[string]struct{}{
 	"cosmos/tx/v1beta1/txs": {},
 }
 
-// tronBroadcastMethods are java-tron's REST broadcasts, by api name without the leading slash. Each
-// reply names the transaction java-tron built from the request (BroadcastServlet,
-// BroadcastHexServlet), the only hash a broadcasttransaction has: its JSON body is no formula's.
-var tronBroadcastMethods = map[string]struct{}{
-	"wallet/broadcasttransaction": {},
-	"wallet/broadcasthex":         {},
-}
-
-// tronReplyTxID is the txid a java-tron broadcast's reply carries, 32 bytes in hex, or "".
-func tronReplyTxID(reply []byte) string {
-	txID, found := jsonStringField(reply, "txid")
-	if !found || len(txID) != 64 {
-		return ""
-	}
-	if _, err := hex.DecodeString(txID); err != nil {
-		return ""
-	}
-	return strings.ToLower(txID)
-}
-
 // readTransaction fills the transaction fields from the reply the client got, nil when it got none or
 // one over relayEndTxReplyLimit, and for an EVM submit from the signed transaction it sends. A REST
-// submit's hash comes from the request where its chain has a formula (restRequestTxHash). A batch
-// is not read: its reply answers several requests.
+// submit's hash is the one its reply names, and with none, the one its chain's formula computes from
+// the request (restRequestTxHash). A batch is not read: its reply answers several requests.
 func (e *relayEnd) readTransaction(protocolMessage chainlib.ProtocolMessage, reply []byte) {
 	if e.isBatch || protocolMessage == nil {
 		return
@@ -117,29 +97,29 @@ func (e *relayEnd) readTransaction(protocolMessage chainlib.ProtocolMessage, rep
 		if !e.stateful {
 			return
 		}
-		// A REST submit's hash is computed from the request where its chain has a formula
-		// (MAG-5257), so a write nobody answered names its transaction too.
-		if e.apiInterface == spectypes.APIInterfaceRest {
-			e.txHash = restRequestTxHash(e.chain, protocolMessage)
-		}
-		// A Cosmos node answers a refused transaction with a normal reply, so the outcome stays ok and
-		// the reply's code says whether the node took it.
-		if len(reply) == 0 {
-			return
-		}
-		tx, hash, found := cosmosTxOutcome(reply)
-		if found {
-			e.txCode, e.txCodespace = tx.Code, tx.Codespace
-			if *tx.Code != 0 {
-				e.txLog = relayEndText(cmp.Or(tx.Log, tx.RawLog))
+		if len(reply) > 0 {
+			// A Cosmos node answers a refused transaction with a normal reply, so the outcome stays ok
+			// and the reply's code says whether the node took it.
+			tx, hash, found := cosmosTxOutcome(reply)
+			if found {
+				e.txCode, e.txCodespace = tx.Code, tx.Codespace
+				if *tx.Code != 0 {
+					e.txLog = relayEndText(cmp.Or(tx.Log, tx.RawLog))
+				}
+			}
+			// The hash a reply names is the node's own word on the transaction it took, so it comes
+			// first (MAG-5257): a formula that disagrees with it is wrong for that body.
+			if _, submit := cosmosTxSubmitMethods[strings.TrimPrefix(api.Name, "/")]; submit && isCosmosTxHash(hash) {
+				e.txHash = hash
+			}
+			if e.txHash == "" && e.apiInterface == spectypes.APIInterfaceRest {
+				e.txHash = restReplyTxHash(e.chain, api.Name, reply)
 			}
 		}
-		// The reply's hash only when the request's could not be computed.
-		if _, submit := cosmosTxSubmitMethods[strings.TrimPrefix(api.Name, "/")]; submit && isCosmosTxHash(hash) && e.txHash == "" {
-			e.txHash = hash
-		}
-		if _, broadcast := tronBroadcastMethods[strings.TrimPrefix(api.Name, "/")]; broadcast && e.txHash == "" && e.apiInterface == spectypes.APIInterfaceRest {
-			e.txHash = tronReplyTxID(reply)
+		// With no reply naming one (a write nobody answered, or a reply that names none), the hash the
+		// chain's formula computes from the request.
+		if e.txHash == "" && e.apiInterface == spectypes.APIInterfaceRest {
+			e.txHash = restRequestTxHash(e.chain, protocolMessage)
 		}
 	case spectypes.APIInterfaceGrpc:
 		// Each submit has a method of its own, so the name says it is one.
