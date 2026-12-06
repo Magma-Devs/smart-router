@@ -106,6 +106,16 @@ func RedactIfURL(s string) string {
 	return s
 }
 
+// ReplaceURLs replaces each url in s that carries a "://" scheme, its host included, with
+// replacement. RedactSecrets keeps a url's host, which a log line should name; a reply the router
+// writes itself names no node at all (MAG-5200).
+func ReplaceURLs(s, replacement string) string {
+	if !strings.Contains(s, "://") {
+		return s
+	}
+	return urlInText.ReplaceAllLiteralString(s, replacement)
+}
+
 // RedactSecrets withholds every secret in s: each value the configuration
 // registered (RegisterSecrets), in any form, and then every url, rewritten with
 // RedactURL. Use it on any text that may have picked up a secret indirectly — an
