@@ -2318,10 +2318,21 @@ func (s resolverSource) FindSymbol(fullyQualifiedName string) (desc.Descriptor, 
 	return nil, status.Errorf(codes.NotFound, "symbol not found: %s", fullyQualifiedName)
 }
 
-// AllExtensionsForType returns the extensions of typeName the resolver's held files declare. The type
-// was found first (FindSymbol), so its file and imports are among them.
+// AllExtensionsForType returns the extensions of typeName a "hybrid" url's descriptor set declares and
+// those the resolver's held files declare, each once. The type was found first (FindSymbol), so its file
+// and imports are among them.
 func (s resolverSource) AllExtensionsForType(typeName string) ([]*desc.FieldDescriptor, error) {
-	return s.resolver.heldExtensionsOf(typeName), nil
+	extensions := s.resolver.setExtensionsOf(typeName)
+	seen := make(map[string]struct{}, len(extensions))
+	for _, extension := range extensions {
+		seen[extension.GetFullyQualifiedName()] = struct{}{}
+	}
+	for _, extension := range s.resolver.heldExtensionsOf(typeName) {
+		if _, found := seen[extension.GetFullyQualifiedName()]; !found {
+			extensions = append(extensions, extension)
+		}
+	}
+	return extensions, nil
 }
 
 // errNoNodeDescribesTypeName is reflectionLookups' answer, given without asking the node, for a type

@@ -1,6 +1,7 @@
 package routersession
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -344,4 +345,34 @@ message_type { name: "User" field { name: "r" number: 1 label: LABEL_OPTIONAL ty
 	md, err := g.resolver.MethodDescriptor(context.Background(), "routertest.ownbuild.v1.Query", "Get")
 	require.NoError(t, err)
 	require.Equal(t, "routertest.ownbuild.v1.SetRequest", md.GetInputType().GetFullyQualifiedName(), "the set's definition")
+}
+
+// extendedFile is routertest/extended.proto: the proto2 message Base, and Base's extension note.
+func extendedFile(t *testing.T) protoreflect.FileDescriptor {
+	t.Helper()
+	fdp := &descriptorpb.FileDescriptorProto{}
+	require.NoError(t, prototext.Unmarshal([]byte(`name: "routertest/extended.proto" package: "routertest.extended.v1" syntax: "proto2"
+message_type { name: "Base" field { name: "id" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING } extension_range { start: 100 end: 200 } }
+extension { name: "note" number: 100 label: LABEL_OPTIONAL type: TYPE_STRING extendee: ".routertest.extended.v1.Base" }`), fdp))
+	fd, err := protodesc.NewFile(fdp, protoregistry.GlobalFiles)
+	require.NoError(t, err)
+	return fd
+}
+
+// In "hybrid" mode a JSON request's conversion reads a type's extensions from the descriptor set too, as
+// it reads the type from the set first: an extension the set declares, of a message an Any names, is
+// converted, not dropped.
+func TestGRPCParseInputMessage_InHybridModeTheSetsExtensionsOfATypeAreRead(t *testing.T) {
+	g := newGRPCConnOverServer(t, startSlowReflectionServer(t, 0))
+	g.nodeUrl.GrpcConfig.DescriptorSource = common.GrpcDescriptorSourceHybrid
+	g.nodeUrl.GrpcConfig.DescriptorSetPath = writeDescriptorSet(t, extendedFile(t))
+	body := []byte(`{"detail":{"@type":"type.googleapis.com/routertest.extended.v1.Base","id":"IDVALUE","[routertest.extended.v1.note]":"NOTEVALUE"}}`)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	msg := dynamic.NewMessage(anyHolder())
+	require.NoError(t, g.parseInputMessage(ctx, body, msg))
+	raw, err := msg.Marshal()
+	require.NoError(t, err)
+	require.True(t, bytes.Contains(raw, []byte("IDVALUE")), "the type's own field")
+	require.True(t, bytes.Contains(raw, []byte("NOTEVALUE")), "the extension the set declares")
 }

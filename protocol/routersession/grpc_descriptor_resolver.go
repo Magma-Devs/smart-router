@@ -1143,6 +1143,24 @@ func (r *GRPCDescriptorResolver) heldExtensionsOf(typeName string) []*desc.Field
 	return extensions
 }
 
+// setExtensionsOf returns the extensions of typeName a "hybrid" url's descriptor set declares, as the
+// hybrid source gave them with the node's: the set answers a type first, so its extensions of the type
+// are read with it. None in other modes, or when the set cannot be read.
+func (r *GRPCDescriptorResolver) setExtensionsOf(typeName string) []*desc.FieldDescriptor {
+	if r.grpcConfig.GetDescriptorSource() != common.GrpcDescriptorSourceHybrid || r.grpcConfig.DescriptorSetPath == "" {
+		return nil
+	}
+	source, err := rpcInterfaceMessages.LoadProtoset(r.grpcConfig.DescriptorSetPath)
+	if err != nil {
+		return nil
+	}
+	extensions, err := source.AllExtensionsForType(typeName)
+	if err != nil {
+		return nil
+	}
+	return extensions
+}
+
 // debugError logs description and err at debug and returns the error FormatError would, without its
 // error line: for an answer a caller's request can produce, which the request's own record covers.
 func debugError(description string, err error, attributes ...utils.Attribute) error {
