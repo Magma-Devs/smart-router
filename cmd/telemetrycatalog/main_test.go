@@ -260,15 +260,18 @@ func TestCatalogNamesEveryFamilyOnTheRoutersPage(t *testing.T) {
 // Every declared event the router writes is in the catalog, and nothing else is: each name
 // utils.LogEvent or utils.LogEventLine writes, and each utils.DeclaredEvent utils.FormatEvent writes.
 // An event LogEvent writes is at INFO. An event FormatEvent writes is at exactly the levels its calls
-// pass, read off the calls' severities.
+// pass, read off the calls' severities, and its describer lists one line for each call that writes
+// it: a new call is a new line there, with the attributes that call passes.
 func TestCatalogNamesEveryDeclaredEvent(t *testing.T) {
 	catalog, err := buildCatalog()
 	require.NoError(t, err)
 	var inCatalog []string
 	catalogLevels := map[string]string{}
+	describedCalls := map[string]int{}
 	for _, event := range catalog.Events {
 		inCatalog = append(inCatalog, event.Name)
 		catalogLevels[event.Name] = event.Level
+		describedCalls[event.Name] = event.Calls
 	}
 
 	module := modulePath(t)
@@ -285,6 +288,7 @@ func TestCatalogNamesEveryDeclaredEvent(t *testing.T) {
 	var formatEventCalls []formatEventCall
 	written := map[string]bool{}
 	formatEventLevels := map[string]map[string]bool{}
+	formatEventCallCount := map[string]int{}
 
 	walkModuleGoFiles(t, func(path string, source []byte) {
 		file, err := parser.ParseFile(token.NewFileSet(), path, source, 0)
@@ -399,6 +403,7 @@ func TestCatalogNamesEveryDeclaredEvent(t *testing.T) {
 			formatEventLevels[name] = map[string]bool{}
 		}
 		formatEventLevels[name][level] = true
+		formatEventCallCount[name]++
 	}
 
 	var inCode []string
@@ -415,6 +420,9 @@ func TestCatalogNamesEveryDeclaredEvent(t *testing.T) {
 			cataloged[level] = true
 		}
 		require.Equal(t, levels, cataloged, "%s: the catalog's level is %q; utils.FormatEvent writes it at %v", name, catalogLevels[name], levels)
+	}
+	for name, calls := range formatEventCallCount {
+		require.Equal(t, calls, describedCalls[name], "%s: %d utils.FormatEvent calls write it; its describer lists one line for each, with that call's attributes", name, calls)
 	}
 }
 

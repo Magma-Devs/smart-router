@@ -54,7 +54,7 @@ func TestDescribeFormatEvent_MergesItsCalls(t *testing.T) {
 		FormatEventLine{Severity: utils.LOG_WARN, Err: true, Attributes: Attributes("a", "d", "b")},
 	)
 	require.NoError(t, err)
-	require.Equal(t, Event{Name: "e", Schema: 1, Level: "info|warn", Contract: "docs/E.md", Fields: []Field{
+	require.Equal(t, Event{Name: "e", Schema: 1, Level: "info|warn", Contract: "docs/E.md", Calls: 3, Fields: []Field{
 		{Name: "event", Type: "string", Always: true},
 		{Name: "schema", Type: "number", Always: true},
 		{Name: "error", Type: "string"},

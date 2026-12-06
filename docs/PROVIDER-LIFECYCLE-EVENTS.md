@@ -51,5 +51,7 @@ lists each event's fields from the calls that write it (`lifecycleCatalogLines` 
 `protocol/routersession/lifecycle_events_catalog.go`, and `ProviderReverifiedCatalogEvent` in
 `protocol/rpcsmartrouter`): a field added to a line is added there too, and
 `TestLifecycleEventsCatalog_MatchesTheLinesWritten` and `TestProviderLifecycleCatalog_MatchesTheContract`
-fail until it is. A new line about the provider pool is declared here before
-it ships, with an event of its own or as a new `outcome` or `route` value of an existing one.
+fail until it is. A new call that writes an event is a new line there, driven by the test beside
+it; `TestCatalogNamesEveryDeclaredEvent` fails until the list has it. A new line about the provider
+pool is declared here before it ships, with an event of its own or as a new `outcome` or `route`
+value of an existing one.

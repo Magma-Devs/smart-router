@@ -69,6 +69,10 @@ type Event struct {
 	// Contract is the repository document that defines the event's fields.
 	Contract string  `json:"contract"`
 	Fields   []Field `json:"fields"`
+	// Calls is the number of calls DescribeFormatEvent described the event from, 0 for an event
+	// utils.LogEvent writes. It is not in the file: TestCatalogNamesEveryDeclaredEvent holds it to
+	// the number of utils.FormatEvent calls that write the event.
+	Calls int `json:"-"`
 }
 
 // Field is one field of an event, of an object field, or of an object inside an array field.

@@ -30,8 +30,9 @@ func captureLinesAtWarn(t *testing.T, fn func()) [][]byte {
 
 // The catalog's provider lifecycle rows are the lines this package writes: each line driven here, at
 // --log-level warn, is at a level its row names and carries its row's fields, in their order, every
-// field the row marks always among them (telemetrycatalog.MatchLine). provider_reverified is the spec
-// re-verifier's, held to its row in rpcsmartrouter.
+// field the row marks always among them (telemetrycatalog.MatchLine). Every call of
+// lifecycleCatalogLines is driven, the epoch pass's two releases each by its route.
+// provider_reverified is the spec re-verifier's, held to its row in rpcsmartrouter.
 func TestLifecycleEventsCatalog_MatchesTheLinesWritten(t *testing.T) {
 	describers := map[string]func() (telemetrycatalog.Event, error){
 		EventProviderBlocked.Name:      ProviderBlockedCatalogEvent,
@@ -66,6 +67,14 @@ func TestLifecycleEventsCatalog_MatchesTheLinesWritten(t *testing.T) {
 			}
 			return false
 		}, 5*time.Second, 10*time.Millisecond, "the epoch's release pass lets the carried block back in")
+		// A block that was reported carries too, and is let back in once its probe passes.
+		const probedAddress = "provider-probed"
+		probed := CreateConsumerSessionManager()
+		require.NoError(t, probed.UpdateAllProviders(firstEpochHeight, epochPairing(t, probedAddress, true), nil))
+		require.NoError(t, probed.blockProvider(ctx, probedAddress, BlockReasonAllEndpointsDisabled, true,
+			probed.atomicReadCurrentEpoch(), MaxConsecutiveConnectionAttempts, 0, nil))
+		require.NoError(t, probed.UpdateAllProviders(secondEpochHeight, epochPairing(t, probedAddress, true), nil))
+		awaitEpochReleasePass(t, probed)
 
 		// Nothing can be selected.
 		empty := CreateConsumerSessionManager()
@@ -74,9 +83,11 @@ func TestLifecycleEventsCatalog_MatchesTheLinesWritten(t *testing.T) {
 	})
 
 	seen := map[string]bool{}
+	epochRoutes := map[string]bool{}
 	for _, line := range lines {
 		var head struct {
 			Event string `json:"event"`
+			Route string `json:"route"`
 		}
 		if json.Unmarshal(line, &head) != nil {
 			continue
@@ -89,8 +100,13 @@ func TestLifecycleEventsCatalog_MatchesTheLinesWritten(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, telemetrycatalog.MatchLine(event, line), "%s", line)
 		seen[head.Event] = true
+		if head.Event == EventProviderEpochRelease.Name {
+			epochRoutes[head.Route] = true
+		}
 	}
 	for name := range describers {
 		require.True(t, seen[name], "a %s line is driven here", name)
 	}
+	require.Equal(t, map[string]bool{string(ReleaseEpochNotReported): true, string(ReleaseEpochProbe): true}, epochRoutes,
+		"each of the epoch pass's two releases is driven")
 }

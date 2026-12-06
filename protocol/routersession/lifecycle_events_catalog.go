@@ -72,8 +72,9 @@ func ProviderPoolEmptyCatalogEvent() (telemetrycatalog.Event, error) {
 // writes, then each call's own, as utils.FormatEvent writes them
 // (telemetrycatalog.DescribeFormatEvent).
 func lifecycleCatalogEvent(declared utils.DeclaredEvent) (telemetrycatalog.Event, error) {
-	var lines []telemetrycatalog.FormatEventLine
-	for _, line := range lifecycleCatalogLines[declared.Name] {
+	calls := lifecycleCatalogLines[declared.Name]
+	lines := make([]telemetrycatalog.FormatEventLine, 0, len(calls))
+	for _, line := range calls {
 		lines = append(lines, telemetrycatalog.FormatEventLine{
 			Severity:   line.severity,
 			Attributes: append(LifecycleAttrs("", "", ""), telemetrycatalog.Attributes(line.own...)...),

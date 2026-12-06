@@ -189,8 +189,11 @@ readers, read from the code by [`cmd/telemetrycatalog`](../cmd/telemetrycatalog/
   - the narrative lines `utils.FormatEvent` writes as declared events, the
     [provider lifecycle events](PROVIDER-LIFECYCLE-EVENTS.md) (`provider_*`). Their fields are
     `event`, `schema`, `error` where the call passes one, then the call's attributes, each a string;
-    the message is not a field. `level` names each level their calls write at, lowest first, joined
-    by `|`: `provider_reverified` is `info|warn`.
+    the message is not a field. A call writes each of its attributes on every line, a count or a
+    flag as its text (`"3"`, `"false"`) and one with nothing to say as `""` (`upstream` of
+    `provider_pool_empty`), so `always` is true for a field every call that writes the event
+    passes. `level` names each level their calls write at, lowest first, joined by `|`:
+    `provider_reverified` is `info|warn`.
 - `error_codes`: the error registry, the `error_name` of `smartrouter_errors_total` and the
   `error_code` of `relay_end`.
 
@@ -208,6 +211,7 @@ version a router reports in `smartrouter_build_info`. `go test ./cmd/telemetryca
   `utils.FormatEvent` with a `utils.DeclaredEvent`), that the generator does not read;
 - an event's `level` is not the one it is written at: `info` for `utils.LogEvent`, and for
   `utils.FormatEvent` exactly the severities its calls pass;
+- a `utils.FormatEvent` event is written by more or fewer calls than its describer lists;
 - a provider lifecycle row disagrees with
   [PROVIDER-LIFECYCLE-EVENTS.md](PROVIDER-LIFECYCLE-EVENTS.md): its events, their levels, the
   fields declared on every event, and each event's own fields;
@@ -220,7 +224,9 @@ version a router reports in `smartrouter_build_info`. `go test ./cmd/telemetryca
   it names a setting, or that start does not and it names none.
 
 The provider lifecycle rows are also held to the lines the router writes at `--log-level warn`
-(`TestLifecycleEventsCatalog_MatchesTheLinesWritten`, `TestProviderReverifiedCatalog_MatchesTheLinesWritten`).
+(`TestLifecycleEventsCatalog_MatchesTheLinesWritten`, `TestProviderReverifiedCatalog_MatchesTheLinesWritten`):
+those tests drive every call that writes one, each `route` of `provider_epoch_release` and each
+`outcome` of `provider_reverified` among them.
 
 `go run ./cmd/telemetrycatalog -out docs/telemetry-catalog.json` regenerates it.
 

@@ -51,7 +51,8 @@ func FormatEventLevel(severity uint) (string, bool) {
 // DescribeFormatEvent describes an event utils.FormatEvent writes, from each call that writes it. A
 // field is the one every line carries, as FormatEvent writes it: event and schema, error when the
 // call passes one, then each attribute as a string. A field only some calls write is not always
-// present. Level names each level the calls write at, lowest first, joined by "|".
+// present. Level names each level the calls write at, lowest first, joined by "|". lines holds one
+// line per call in the code, two calls that pass the same attributes included.
 func DescribeFormatEvent(declared utils.DeclaredEvent, contract string, lines ...FormatEventLine) (Event, error) {
 	if len(lines) == 0 {
 		return Event{}, fmt.Errorf("%s: no call writes it", declared.Name)
@@ -76,6 +77,7 @@ func DescribeFormatEvent(declared utils.DeclaredEvent, contract string, lines ..
 		Level:    joinLevels(levels),
 		Contract: contract,
 		Fields:   fields,
+		Calls:    len(lines),
 	}, nil
 }
 
