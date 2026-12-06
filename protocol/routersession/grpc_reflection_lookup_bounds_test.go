@@ -35,22 +35,39 @@ import (
 // node lists, and a name the descriptor set holds, are not held to that.
 
 // reflectionStreams counts the reflection streams a node is asked to open, and the most open at once.
+// A stream the router has closed is not open, though the node may still be returning from it: the
+// node's transport ends a stream's context as it reads the router's close, before it reads the next
+// stream, while the handler that served it returns in its own time.
 type reflectionStreams struct {
 	total   atomic.Int32
-	open    atomic.Int32
 	maxOpen atomic.Int32
+
+	mu   sync.Mutex
+	live map[context.Context]struct{}
 }
 
-func (s *reflectionStreams) begin() (end func()) {
+func (s *reflectionStreams) begin(ctx context.Context) (end func()) {
 	s.total.Add(1)
-	open := s.open.Add(1)
-	for {
-		most := s.maxOpen.Load()
-		if open <= most || s.maxOpen.CompareAndSwap(most, open) {
-			break
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.live == nil {
+		s.live = map[context.Context]struct{}{}
+	}
+	s.live[ctx] = struct{}{}
+	var open int32
+	for stream := range s.live {
+		if stream.Err() == nil {
+			open++
 		}
 	}
-	return func() { s.open.Add(-1) }
+	if open > s.maxOpen.Load() {
+		s.maxOpen.Store(open)
+	}
+	return func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		delete(s.live, ctx)
+	}
 }
 
 // startStreamCountingNode serves the gRPC health service. With reflection, each reflection stream is
@@ -65,7 +82,7 @@ func startStreamCountingNode(t *testing.T, withReflection bool, delay time.Durat
 			if !isReflection(info.FullMethod) {
 				return handler(srv, ss)
 			}
-			defer streams.begin()()
+			defer streams.begin(ss.Context())()
 			select {
 			case <-time.After(delay):
 			case <-ss.Context().Done():
@@ -75,7 +92,7 @@ func startStreamCountingNode(t *testing.T, withReflection bool, delay time.Durat
 		}),
 		grpc.UnknownServiceHandler(func(_ any, stream grpc.ServerStream) error {
 			if method, _ := grpc.MethodFromServerStream(stream); isReflection(method) {
-				defer streams.begin()()
+				defer streams.begin(stream.Context())()
 			}
 			return status.Error(codes.Unimplemented, "unknown service")
 		}),
