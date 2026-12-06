@@ -840,8 +840,19 @@ least 6 average block times (never less than 30 seconds), while the chain tip
 the time is how long its block stood still (30 s on Solana, 72 s on Ethereum, 60 min on Bitcoin), and
 the tip shows the chain moved on. A quiet chain, where the tip does not move, marks nothing. The tip
 does not follow one URL that answers a block far above the others, so such an answer does not make
-the other URLs look behind; and while the tip is not fresh, no URL is marked. The mark clears once
-the URL's block goes above the one it was stuck on.
+the other URLs look behind. While the tip is not fresh, or is still a first answer that nothing has
+checked (`Provisional` in `/debug/chain-state`), no URL is marked. The mark clears once the URL's
+block goes above the one it was stuck on.
+
+A URL that stands still on the tip's own block cannot hold the tip there while another URL climbs
+far ahead of it. When no majority of the URLs has agreed on a block and the tip has not moved, both
+for 10 average block times and never less than 30 seconds (100 minutes on Bitcoin, 2 minutes on
+Ethereum, 30 seconds on Solana), the tip follows the URL that is still climbing, and the URL that
+stood still is then behind it and is marked. A URL far
+above the tip that stands still itself is not followed, nor is a block the chain could not have
+reached. A majority is not overruled: when two URLs out of three stand still on one block, the tip
+stays with them and neither is marked, `smartrouter_latest_block` stops moving, and the third URL's
+`rpc_endpoint_latest_block` climbs above it. That picture needs a person to check the nodes.
 When every url of a provider is out, `smartrouter_csm_provider_blocked` reads 1 for it. See
 `/debug/endpoint-state` fields `StateReasons`, `SameBlockCycles`, `HighestBlockSeen`,
 `HighestBlockSince`.

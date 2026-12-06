@@ -31,7 +31,8 @@ import (
 //     The tip is the one ChainState keeps, under its outlier guard and its freshness window, so
 //     one url answering a block far above the chain does not make every honest url look behind.
 //     Before, the bar was the highest block any url had ever answered, which nothing checked and
-//     nothing aged.
+//     nothing aged. A tip that is not fresh, or that nothing has checked yet (the first answer of a
+//     pod), marks nothing.
 //     The cycles prove the url kept answering, so it is never judged on silence. The grace is the
 //     clock: cycles alone are 5 minutes on Bitcoin, where every healthy url sits on one block for
 //     10, so the first url to report a new block had all the others marked;
@@ -116,8 +117,8 @@ type headStallResult struct {
 // and a fake observation getter. endpoints is the same slice the probe cycle scored: both tiers,
 // possibly listing one *Endpoint twice when a provider sits in both pools.
 //
-// chainTip is the chain tip, 0 when it is not known or not fresh (headStallChainTip). A url is only
-// marked when the tip is above its highest block, so with no tip nothing is marked.
+// chainTip is the chain tip, 0 when it is not known, not fresh or not checked yet (headStallChainTip).
+// A url is only marked when the tip is above its highest block, so with no tip nothing is marked.
 //
 // addPaused runs the remove half only (MAG-5742): step 1 releases every url that moved above its
 // stuck block, and steps 2 (add) and 3 (never-empty) are skipped. Never-empty stays paused only to
@@ -280,7 +281,13 @@ func runHeadStallStep(
 	// only goes up and nothing checks it, so one answer far above the chain stayed the bar until the
 	// chain passed it, and every honest url was marked each time the chain was quiet for the grace.
 	// The tip refuses such an answer (ChainState's outlier guard) and ages out when nothing confirms
-	// it, and then chainTip is 0 and nothing is marked.
+	// it; while it is stale, or still a first answer nothing has checked, chainTip is 0 and nothing
+	// is marked (headStallChainTip).
+	//
+	// A url cannot hold the bar down by standing on it: a frozen url that keeps answering the tip's
+	// block while another url climbs far ahead loses the tip after a TTL, at least 30 s (ChainState's climbing-voter
+	// pull-up), and is below it from then on. A url verification holds out of rotation is not in the
+	// bar at all, as it never votes on the tip (unverifiedVoter, MAG-5134).
 	wouldMark := func(obs endpointstate.EndpointObservation) bool {
 		if obs.HighestBlockSince.IsZero() {
 			return false
@@ -446,14 +453,22 @@ func (rpcss *RPCSmartRouterServer) runHeadStall(endpoints []*routersession.Endpo
 
 // headStallChainTip is the chain tip the head-stall step compares urls with (MAG-4632).
 //
-// While the step adds, it is the fresh tip only, 0 otherwise: a tip nothing confirmed inside its
-// freshness window is not evidence that the chain is ahead of a url, so nothing is marked on it.
+// While the step adds, it is the fresh and checked tip only, 0 otherwise
+// (ChainState.GetCheckedLatestBlock). A tip nothing confirmed inside its freshness window is not
+// evidence that the chain is ahead of a url. Neither is a provisional tip: the first answer of a pod,
+// or one over a stale tip with no baseline, is taken with no guard to check it against, so a url
+// that answers a wrong block first puts its block there, and its repeats keep it fresh. Marking on it
+// would take out the honest urls below. Nothing is marked until a majority, or an advance under the
+// guard, has checked the tip.
 //
 // While add is paused (the chain is idle or waking) the step marks nothing, and the tip has one use
 // left: keeping out a url that moved once and froze again behind it (MAG-5742). Idle heartbeats can
 // be further apart than the freshness window, so the fresh tip would read 0 there and that url would
-// come back for the relays of the wake. The last accepted tip is used instead: it passed the same
-// outlier guard, and here it can only keep out a url that is already out, never take one out.
+// come back for the relays of the wake. The last accepted tip is used instead, fresh or not, checked
+// or not: on a pod that forms no majority the first heartbeat after the tip went stale makes it
+// provisional, and that is most of an idle period. The limit of this: a wrong block taken unchecked
+// can hold out, until the wake, a url that is already out and has recovered. It cannot take a url
+// out, and the first cycle after the wake burst releases that url and judges it on the checked tip.
 func (rpcss *RPCSmartRouterServer) headStallChainTip(addPaused bool) int64 {
 	if rpcss.chainState == nil {
 		return 0
@@ -461,6 +476,6 @@ func (rpcss *RPCSmartRouterServer) headStallChainTip(addPaused bool) int64 {
 	if addPaused {
 		return rpcss.chainState.GetLatestBlockAllowStale()
 	}
-	tip, _ := rpcss.chainState.GetLatestBlock()
+	tip, _ := rpcss.chainState.GetCheckedLatestBlock()
 	return tip
 }
