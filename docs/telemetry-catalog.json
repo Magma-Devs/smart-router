@@ -1,0 +1,3891 @@
+{
+  "schema_version": 1,
+  "version": "dev",
+  "commit": "none",
+  "metrics": [
+    {
+      "name": "cache_api_specifics",
+      "type": "gauge",
+      "help": "api specific information",
+      "labels": [
+        "requested_block",
+        "chain_id",
+        "result",
+        "spec"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "cache",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "cache_current_size",
+      "type": "gauge",
+      "help": "The current number of items in the cache.",
+      "labels": [],
+      "unit": "",
+      "unitless": "count",
+      "component": "cache",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "cache_total_expired",
+      "type": "counter",
+      "help": "The total number of expired/evicted keys from the cache.",
+      "labels": [
+        "total_expired"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "cache",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "cache_total_hits",
+      "type": "counter",
+      "help": "The total number of hits the cache server managed to reply.",
+      "labels": [
+        "total_hits"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "cache",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "cache_total_misses",
+      "type": "counter",
+      "help": "The total number of misses the cache server could not reply.",
+      "labels": [
+        "total_misses"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "cache",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "promhttp_metric_handler_errors_total",
+      "type": "counter",
+      "help": "Total number of internal errors encountered by the promhttp metric handler.",
+      "labels": [
+        "cause"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "promhttp_metric_handler_requests_in_flight",
+      "type": "gauge",
+      "help": "Current number of scrapes being served.",
+      "labels": [],
+      "unit": "",
+      "unitless": "count",
+      "component": "cache",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "promhttp_metric_handler_requests_in_flight",
+      "type": "gauge",
+      "help": "Current number of scrapes being served.",
+      "labels": [],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "promhttp_metric_handler_requests_total",
+      "type": "counter",
+      "help": "Total number of scrapes by HTTP status code.",
+      "labels": [
+        "code"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "cache",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "promhttp_metric_handler_requests_total",
+      "type": "counter",
+      "help": "Total number of scrapes by HTTP status code.",
+      "labels": [
+        "code"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "rpc_endpoint_end_to_end_latency_milliseconds",
+      "type": "histogram",
+      "help": "Distribution of end-to-end relay latency for this RPC endpoint by function in milliseconds. Use histogram_quantile() for percentiles.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "endpoint_id",
+        "function",
+        "method"
+      ],
+      "unit": "milliseconds",
+      "unitless": "",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "rpc_endpoint_fetch_block_fails",
+      "type": "counter",
+      "help": "Total failed specific-block fetch operations for this RPC endpoint.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "endpoint_id"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "rpc_endpoint_fetch_block_success",
+      "type": "counter",
+      "help": "Total successful specific-block fetch operations for this RPC endpoint.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "endpoint_id"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "rpc_endpoint_fetch_latest_fails",
+      "type": "counter",
+      "help": "Total failed latest-block fetch operations for this RPC endpoint.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "endpoint_id"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "rpc_endpoint_fetch_latest_success",
+      "type": "counter",
+      "help": "Total successful latest-block fetch operations for this RPC endpoint.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "endpoint_id"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "rpc_endpoint_latest_block",
+      "type": "gauge",
+      "help": "Latest block known by this RPC endpoint.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "endpoint_id"
+      ],
+      "unit": "block_height",
+      "unitless": "",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "rpc_endpoint_overall_health_breakdown",
+      "type": "gauge",
+      "help": "Health check status per chain for RPC endpoints (1=healthy, 0=unhealthy).",
+      "labels": [
+        "spec",
+        "apiInterface"
+      ],
+      "unit": "",
+      "unitless": "flag",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "rpc_endpoint_requests_in_flight",
+      "type": "gauge",
+      "help": "Current number of in-flight relays for this RPC endpoint, by function.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "endpoint_id",
+        "function",
+        "method"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "rpc_endpoint_selection_score",
+      "type": "gauge",
+      "help": "Latest selection score for each RPC endpoint by score type (availability/latency/sync/stake/composite).",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "endpoint_id",
+        "score_type"
+      ],
+      "unit": "",
+      "unitless": "score",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "rpc_endpoint_total_cancelled",
+      "type": "counter",
+      "help": "Relays cancelled by the router before completion, by function — relay-race losers on stateful broadcasts, and client disconnects. NOT an endpoint fault: these are deliberately excluded from rpc_endpoint_total_errored and from QoS/availability scoring. A high rate here is normal on write-heavy traffic (one winner, N-1 cancelled) and is the signal for tuning broadcast fan-out.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "endpoint_id",
+        "function",
+        "method"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "rpc_endpoint_total_errored",
+      "type": "counter",
+      "help": "Total errored relays for this RPC endpoint, by function.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "endpoint_id",
+        "function",
+        "method"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "rpc_endpoint_total_relays_serviced",
+      "type": "counter",
+      "help": "Total relays this RPC endpoint answered, by function, an answer carrying a node error included: smartrouter_node_results_total counts the reads it answered with a result.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "endpoint_id",
+        "function",
+        "method"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "rpc_endpoint_tracker_gate_errors_total",
+      "type": "counter",
+      "help": "Total failed fleet-observation-store calls made by the per-endpoint tracker gate, by op (fetch, publish).",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "endpoint_id",
+        "op"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "rpc_endpoint_tracker_gate_skips_total",
+      "type": "counter",
+      "help": "Total per-endpoint tracker poll cycles suppressed by the traffic gate, by source (relay, peer, idle).",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "endpoint_id",
+        "source"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "rpc_endpoint_tracker_requests_total",
+      "type": "counter",
+      "help": "Total upstream requests sent by the per-endpoint chain tracker, by kind (latest_block, block_hash).",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "endpoint_id",
+        "kind"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "rpc_endpoint_url_answered_until_seconds",
+      "type": "gauge",
+      "help": "Unix time until which a node url counts as answering: its last answer, a poll or a relay, plus max(2m, 6 x the interval its tracker polls at). A url past it has stopped answering: it is down, not stuck.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "endpoint_id",
+        "url",
+        "internal_path"
+      ],
+      "unit": "unix_seconds",
+      "unitless": "",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "rpc_endpoint_url_block_tracking",
+      "type": "gauge",
+      "help": "Whether the router tracks the head of a node url: 1 = tracked, 0 = not tracked by design (the url serves only add-on collections and none of them declares a way to read the head). A url at 0 has no block polls, so its health is known only from the relays it serves.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "endpoint_id",
+        "url",
+        "internal_path"
+      ],
+      "unit": "",
+      "unitless": "flag",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "rpc_endpoint_url_latest_block",
+      "type": "gauge",
+      "help": "Latest block one node url of a provider answered with. url is a fingerprint of the node url: the first 8 hex digits of its sha256.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "endpoint_id",
+        "url",
+        "internal_path"
+      ],
+      "unit": "block_height",
+      "unitless": "",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "rpc_endpoint_url_out_of_rotation",
+      "type": "gauge",
+      "help": "1 while one node url of a provider is out of rotation, labelled with why: unreachable (requests got no answer), node-error (the node answered with its own failure), head-stalled (it answers, but its block stopped moving while another url moved on), unspecified (should not appear). A url out for two reasons has two series. The series exists only while the url is out. Written once per probe cycle. url and internal_path as rpc_endpoint_url_latest_block.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "endpoint_id",
+        "url",
+        "internal_path",
+        "reason"
+      ],
+      "unit": "",
+      "unitless": "flag",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "rpc_endpoint_url_out_of_rotation_exits_total",
+      "type": "counter",
+      "help": "Times one node url of a provider went from in rotation to out, under the reason that took it out (one of rpc_endpoint_url_out_of_rotation's). Gaining a second reason while out adds nothing. Counts a hold shorter than a scrape too, which the gauge cannot show. Starts at 0 for unreachable, node-error and head-stalled.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "endpoint_id",
+        "url",
+        "internal_path",
+        "reason"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "rpc_endpoint_url_relays_serviced_total",
+      "type": "counter",
+      "help": "Relays one node url of a provider answered, an answer carrying a node error included.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "endpoint_id",
+        "url",
+        "internal_path"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "rpc_optimizer_selection_score",
+      "type": "gauge",
+      "help": "Periodic optimizer selection score per provider by score type (availability/latency/sync/stake/composite). Chain-level, not scoped to apiInterface.",
+      "labels": [
+        "spec",
+        "endpoint_id",
+        "score_type"
+      ],
+      "unit": "",
+      "unitless": "score",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_batch_signature_overflow_total",
+      "type": "counter",
+      "help": "Label normalizations that fell into method=\"batch:other\". reason=\"cap\": the spec exhausted its distinct-signature budget. reason=\"wide\": one batch spanned more distinct methods than a signature may name. reason=\"invalid\": the name was not valid UTF-8. Non-zero means per-batch-type breakdowns are lossy — raise the cap or accept the aggregation.",
+      "labels": [
+        "spec",
+        "reason"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_batch_size",
+      "type": "histogram",
+      "help": "Number of sub-requests per batch request. This carries the magnitude that the collapsed method label intentionally drops. Single-element batches are indistinguishable from single requests at this layer and are not observed.",
+      "labels": [
+        "spec",
+        "apiInterface"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_build_info",
+      "type": "gauge",
+      "help": "1, labelled with the router's build: version (the release tag, or git describe for a build past one), commit (the full commit the binary was built from), spec_version (the lava-specs commit the router's bundled specs name; unknown when the bundle names none, none when the router runs without a bundle).",
+      "labels": [
+        "version",
+        "commit",
+        "spec_version"
+      ],
+      "unit": "",
+      "unitless": "info",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_cache_entry_bytes",
+      "type": "histogram",
+      "help": "Body size in bytes of every reply the router hands to its cache backend for writing, before the backend encodes it.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "method"
+      ],
+      "unit": "bytes",
+      "unitless": "",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_cache_failed_total",
+      "type": "counter",
+      "help": "Total number of cache lookups that did not produce a cached response, per cache tier, split by outcome (miss = clean not-found, error = transport/server error, or a JSON-RPC/Tendermint entry that is not a usable reply and was refused, timeout = lookup budget exceeded).",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "method",
+        "cache_tier",
+        "outcome"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_cache_latency_milliseconds",
+      "type": "histogram",
+      "help": "Distribution of cache lookup latency in milliseconds, per cache tier, observed on every attempted lookup (hits and non-hits).",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "method",
+        "cache_tier"
+      ],
+      "unit": "milliseconds",
+      "unitless": "",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_cache_requests_total",
+      "type": "counter",
+      "help": "Total number of cache lookup attempts, per cache tier (primary|secondary). Skipped/inactive tiers are not counted.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "method",
+        "cache_tier"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_cache_success_total",
+      "type": "counter",
+      "help": "Total number of cache lookups that returned a cached response (hits), per cache tier.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "method",
+        "cache_tier"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_cache_write_skipped_total",
+      "type": "counter",
+      "help": "Replies the router served but did not write to its cache, by reason. reason=size: the reply body exceeded --cache-max-entry-bytes.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "method",
+        "reason"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_chain_idle",
+      "type": "gauge",
+      "help": "Idle mode state for this chain/interface (1=idle: no client relay within --chain-tracker-idle-after, tracker polls paused; 0=active).",
+      "labels": [
+        "spec",
+        "apiInterface"
+      ],
+      "unit": "",
+      "unitless": "flag",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_consistency_failed_total",
+      "type": "counter",
+      "help": "Consistency-enforced relay requests on the smart router that failed.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "method"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_consistency_success_total",
+      "type": "counter",
+      "help": "Consistency-enforced relay requests on the smart router that succeeded.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "method"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_consistency_total",
+      "type": "counter",
+      "help": "Total relay requests on the smart router that enforced a minimum seen block (consistency).",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "method"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_cross_validation_failed_total",
+      "type": "counter",
+      "help": "Total number of cross-validated requests that failed to reach consensus.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "method"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_cross_validation_failures_total",
+      "type": "counter",
+      "help": "Cross-validation failures by reason (CrossValidationReason* enum: insufficient-responses, no-agreement, diversity-unmet, group-quorum-unmet, insufficient-capacity, insufficient-groups). Bounded — the reason set is a closed enum.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "method",
+        "reason"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_cross_validation_mismatch_total",
+      "type": "counter",
+      "help": "Successful cross-validation content outliers (a successful response that disagreed with a reached consensus on a deterministic method), by provider group and finality. Excludes quorum failures and node/protocol errors.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "method",
+        "group",
+        "finality"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_cross_validation_provider_agreements_total",
+      "type": "counter",
+      "help": "Total number of times a provider agreed with the cross-validation consensus.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "method",
+        "provider_address",
+        "endpoint_id"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_cross_validation_provider_disagreements_total",
+      "type": "counter",
+      "help": "Total number of times a provider's response disagreed with the cross-validation consensus.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "method",
+        "provider_address",
+        "endpoint_id"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_cross_validation_record_dropped_total",
+      "type": "counter",
+      "help": "Structured cross-validation compliance records (MAG-2787) dropped because the async write queue was full. Any non-zero value means the Seq sequence in the log stream has a gap.",
+      "labels": [
+        "spec",
+        "apiInterface"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_cross_validation_requests_total",
+      "type": "counter",
+      "help": "Total number of cross-validated requests.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "method"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_cross_validation_straggler_total",
+      "type": "counter",
+      "help": "Cross-validation straggler resolutions (responses that arrived after the quorum early-exit reply), by outcome (agreed, disagreed, node-error, protocol-error, not-received). Bounded — the outcome set is a closed enum.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "method",
+        "outcome"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_cross_validation_success_total",
+      "type": "counter",
+      "help": "Total number of cross-validated requests that reached consensus.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "method"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_csm_blocked_backup_providers",
+      "type": "gauge",
+      "help": "Size of ConsumerSessionManager.blockedBackupProviders (per-epoch backup-provider failure memory). Goes to 0 after /debug/reset-all.",
+      "labels": [
+        "spec",
+        "apiInterface"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_csm_blocked_providers",
+      "type": "gauge",
+      "help": "Number of providers currently blocked and receiving no traffic (ConsumerSessionManager.currentlyBlockedProviderAddresses). Non-zero means the chain is degraded. Goes to 0 after /debug/reset-all.",
+      "labels": [
+        "spec",
+        "apiInterface"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_csm_blocked_providers_by_reason",
+      "type": "gauge",
+      "help": "How many providers are currently blocked, split by WHY (MAG-2599): all-endpoints-disabled, explicit-block-signal, blocked-in-previous-epoch, unspecified. Counts both the regular and the backup pool, so it sums to smartrouter_csm_blocked_providers + smartrouter_csm_blocked_backup_providers. Those two count memberships and this one counts providers, so a provider blocked in both pools is counted twice there and once here. Deliberately carries no provider label — every reason is republished on every state-size tick, including the zeros, which is what keeps the series self-correcting; a provider label would leave the previous reason's series stuck at 1 after a provider is re-blocked for a different reason. Use smartrouter_csm_provider_blocked or /debug/provider-routing for WHICH provider.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "reason"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_csm_previous_epoch_blocked_providers",
+      "type": "gauge",
+      "help": "Size of ConsumerSessionManager.previousEpochBlockedProviders (cross-epoch known-bad provider memory, briefly populated at an epoch boundary and cleared once the re-block pass runs). Goes to 0 after /debug/reset-all. This is what smartrouter_csm_blocked_providers reported before the metric was corrected.",
+      "labels": [
+        "spec",
+        "apiInterface"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_csm_provider_blocked",
+      "type": "gauge",
+      "help": "Whether this specific provider is out of rotation (1=out: blocked by the router, or none of its urls can take a relay right now; 0=at least one url in rotation), in the regular pairing or the backup pool. Companion to the smartrouter_csm_blocked_providers and smartrouter_csm_blocked_backup_providers counts, for identifying WHICH provider went out. Republished in full on every state-size tick, so it converges even when the blocked list is drained wholesale.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "provider_address",
+        "endpoint_id"
+      ],
+      "unit": "",
+      "unitless": "flag",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_csm_reported_providers",
+      "type": "gauge",
+      "help": "Number of providers currently in the ReportedProviders unresponsiveness register. Goes to 0 after /debug/reset-all.",
+      "labels": [
+        "spec",
+        "apiInterface"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_csm_sticky_claims_total",
+      "type": "counter",
+      "help": "Cross-pod sticky-session claim resolutions by outcome. local_hit: answered from this pod's confirmed table, no round trip. adopted: routed by a live claim read from the registry rather than one held in memory — normally another pod's, the signal that cross-pod stickiness is doing its job, and zero here on a multi-replica fleet means it is wired but never firing; a pod also reads back its own claim after dropping its local copy (see invalidated). claimed: this pod's write created the claim. lost_race: a peer's claim was already live and named a DIFFERENT upstream, so this pod adopted it. (A peer claim naming the same upstream this pod would have picked is indistinguishable from winning, and counts as claimed.) no_candidate: this pod had no upstream to offer, which is a pairing problem rather than a registry one. invalidated: a local claim was dropped because its upstream could not serve here; a climbing series means claims outlive the upstreams they name. error: the claim could not be established, and the request was failed rather than served off an unverified pin.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "outcome"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_csm_sticky_sessions",
+      "type": "gauge",
+      "help": "Number of live sticky-session affinities tracked by the smart router. Goes to 0 after /debug/reset-all.",
+      "labels": [
+        "spec",
+        "apiInterface"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_customer_end_to_end_latency_milliseconds",
+      "type": "histogram",
+      "help": "End-to-end latency of successful client requests in milliseconds, by the caller's customer-id header. Use histogram_quantile() for percentiles.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "customer"
+      ],
+      "unit": "milliseconds",
+      "unitless": "",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_customer_overflow_total",
+      "type": "counter",
+      "help": "Label normalizations that fell into customer=\"other\": the spec exhausted its distinct-customer budget, or the customer-id value was too long to be an id. Non-zero means per-customer numbers are lossy for this spec.",
+      "labels": [
+        "spec"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_customer_requests_failed_total",
+      "type": "counter",
+      "help": "Client requests that ended in an error to the client, by the caller's customer-id header. Success rate = 1 - failed / smartrouter_customer_requests_total.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "customer",
+        "method"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_customer_requests_total",
+      "type": "counter",
+      "help": "Client requests, once each with their final outcome, by the caller's customer-id header. customer=\"DefaultDappID\": no header. customer=\"other\": past the per-spec customer cap (see smartrouter_customer_overflow_total). Subscription pushes are not counted; the subscribe request is.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "customer",
+        "method"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_default_method_overflow_total",
+      "type": "counter",
+      "help": "Label normalizations that fell into method=\"Default-other\": the spec exhausted its distinct unmatched-API name budget, or a name was not valid UTF-8. Sustained growth means clients are hitting URLs the spec does not match — concrete IDs in the path mint a new name per request — which usually indicates a spec gap (e.g. a path variant the templates miss).",
+      "labels": [
+        "spec"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_end_to_end_latency_milliseconds",
+      "type": "histogram",
+      "help": "Distribution of end-to-end relay latency across all endpoints on the smart router by function in milliseconds. Use histogram_quantile() for percentiles.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "function",
+        "method"
+      ],
+      "unit": "milliseconds",
+      "unitless": "",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_endpoint_serving_tier",
+      "type": "gauge",
+      "help": "Which provider tier an endpoint is serving from: 2=primaries, 1=DEGRADED (backups only), 0=DARK (no healthy providers). Since MAG-2525 a dark chain no longer crash-loops, so this gauge — not pod restarts — is the signal that a chain cannot serve. While a chain is dark, at boot or after the epoch re-verifier demoted its last provider, its providers are retried from ~2s (doubling to a 3m ceiling). Size alert windows for the 3m ceiling.",
+      "labels": [
+        "spec",
+        "apiInterface"
+      ],
+      "unit": "",
+      "unitless": "code",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_errors_total",
+      "type": "counter",
+      "help": "Classified errors, one per failed attempt and one per node error reply, by name, category, retryability, chain, interface and who sent the attempt (source). source=\"request\" is not an attempt: a client request whose attempts all failed, counted once more under one of their verdicts.",
+      "labels": [
+        "error_name",
+        "error_category",
+        "retryable",
+        "chain_id",
+        "apiInterface",
+        "source",
+        "spec"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_extension_unavailable_total",
+      "type": "counter",
+      "help": "Requests served without an extension the caller asked for with router-extension, because no node on this router offers it, per extension. Counted once per request per such extension, on the same replies that carry the Router-Extension-Unavailable response header. An extension the router adds on its own (archive for a deep eth_call) is never counted. Non-zero means callers depend on an extension this deployment has no node for.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "extension"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_hedge_attempts",
+      "type": "histogram",
+      "help": "Distribution of how many hedge relays were sent per hedged request.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "method"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_hedge_failed_total",
+      "type": "counter",
+      "help": "Hedged relay requests on the smart router that failed.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "method"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_hedge_success_total",
+      "type": "counter",
+      "help": "Hedged relay requests on the smart router that succeeded.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "method"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_hedge_total",
+      "type": "counter",
+      "help": "Total relay requests on the smart router that triggered a hedge (batch ticker).",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "method"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_latest_block",
+      "type": "gauge",
+      "help": "Latest block known by the RPC smart router for this chain/interface.",
+      "labels": [
+        "spec",
+        "apiInterface"
+      ],
+      "unit": "block_height",
+      "unitless": "",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_latest_block_regressions_total",
+      "type": "counter",
+      "help": "Times the router's latest block for this chain/interface moved backwards, by reason (consensus, stale_tip, unconfirmed_start).",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "reason"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_node_errors_total",
+      "type": "counter",
+      "help": "Total node errors received from RPC endpoints by the smart router.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "provider_address",
+        "method",
+        "endpoint_id"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_node_results_total",
+      "type": "counter",
+      "help": "Client reads an RPC endpoint answered with a result rather than a node error. Not counted: a stateful request (a write, broadcast to every provider), the router's own health check, and an attempt that got no answer.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "provider_address",
+        "method",
+        "endpoint_id"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_overall_health",
+      "type": "gauge",
+      "help": "Overall health of the RPC smart router (1=healthy, 0=unhealthy).",
+      "labels": [],
+      "unit": "",
+      "unitless": "flag",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_overall_health_breakdown",
+      "type": "gauge",
+      "help": "Health check status per chain on the smart router (1=healthy, 0=unhealthy).",
+      "labels": [
+        "spec",
+        "apiInterface"
+      ],
+      "unit": "",
+      "unitless": "flag",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_protocol_version",
+      "type": "gauge",
+      "help": "Protocol version of the RPC smart router encoded as major*1e6+minor*1e3+patch.",
+      "labels": [
+        "version"
+      ],
+      "unit": "",
+      "unitless": "code",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_provider_verification_check_failures_total",
+      "type": "counter",
+      "help": "Failed verification check runs, one per run that failed. Labels as smartrouter_provider_verification_failed: scope=provider when the failure costs the whole provider, scope=service when it costs one add-on or extension (service), scope=url when it costs one node url, scope=none when it costs nothing (severity Warning). A failing provider, service or url is re-run on its retry backoff (30s doubling to 15m, by default) and on every 15m epoch, so each failure appears at that cadence. A rate-limited run is inconclusive and not counted, and a missing websocket url (check missing-url) ran nothing.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "provider",
+        "tier",
+        "scope",
+        "service",
+        "check",
+        "severity",
+        "endpoint_id"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_provider_verification_failed",
+      "type": "gauge",
+      "help": "While a configured provider is failing a verification: the unix time in seconds the failure started, labelled with the check it fails. A provider that moves to another check in the same scope and service keeps its start. scope=provider: the provider is out of the pairing (failed at boot, or demoted by the epoch re-verifier). scope=service: the provider still serves but lost one add-on or extension (service) to that check; service=websocket: it serves no subscriptions, every ws(s) url refused or none configured (check missing-url). scope=url: the provider still serves but one of its node urls was refused, whole (no service) or for one service another url still serves; a refused ws(s) url is service=websocket. scope=none: a check the spec gives severity Warning is failing, and nothing was switched off. severity: Fail when the failure takes an http(s) url or the provider out, PartialFail when it switches off only that service (a ws(s) url carries only the websocket), Warning when it switches off nothing. The series exists only while the failure lasts. check is the spec verification's name, or latest-block, unsupported-addon, connect, config, missing-url, not-run, rate-limited, unknown. A failing provider, service or url (not missing-url, which only a config change fixes) is retried from --verification-retry-delay (30s), doubling to --verification-retry-max-delay (15m), and from 2s doubling to 3m while its chain is dark; a Warning check is re-checked every 15m epoch. Size alert windows above 15m.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "provider",
+        "tier",
+        "scope",
+        "service",
+        "check",
+        "severity",
+        "endpoint_id"
+      ],
+      "unit": "unix_seconds",
+      "unitless": "",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_rate_limit_holdoff_seconds",
+      "type": "histogram",
+      "help": "Applied hold-off durations, showing upstream Retry-After magnitudes against the exponential default.",
+      "labels": [
+        "provider"
+      ],
+      "unit": "seconds",
+      "unitless": "",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_rate_limit_holdoffs_total",
+      "type": "counter",
+      "help": "Rate-limit hold-off registry events: recorded (a 429 held an endpoint off), escalated (a vendor's hold-off widened to the whole provider entry: its name on one chain and api-interface), cleared (an answer dropped the penalty).",
+      "labels": [
+        "provider",
+        "event"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_requests_archive_total",
+      "type": "counter",
+      "help": "Total number of archive requests on the smart router.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "provider_address",
+        "method",
+        "endpoint_id"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_requests_batch_total",
+      "type": "counter",
+      "help": "Total number of batch requests on the smart router.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "provider_address",
+        "method",
+        "endpoint_id"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_requests_debug_trace_total",
+      "type": "counter",
+      "help": "Total number of debug/trace addon requests on the smart router.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "provider_address",
+        "method",
+        "endpoint_id"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_requests_failed_total",
+      "type": "counter",
+      "help": "Total number of failed requests on the smart router.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "provider_address",
+        "method",
+        "endpoint_id"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_requests_read_total",
+      "type": "counter",
+      "help": "Total number of read (stateful=0) requests on the smart router.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "provider_address",
+        "method",
+        "endpoint_id"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_requests_success_total",
+      "type": "counter",
+      "help": "Total number of successful requests on the smart router.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "provider_address",
+        "method",
+        "endpoint_id"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_requests_total",
+      "type": "counter",
+      "help": "Total number of requests on the smart router.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "provider_address",
+        "method",
+        "endpoint_id"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_requests_write_total",
+      "type": "counter",
+      "help": "Total number of write (stateful=1) requests on the smart router.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "provider_address",
+        "method",
+        "endpoint_id"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_resp_cache_breaker_open",
+      "type": "gauge",
+      "help": "Per side of the relay path: 1 while that side's breaker is open, 0 otherwise. role=write: writes are being skipped (the write endpoint failed writes or its probe); role=read: lookups are being skipped (the read endpoint failed lookups or its probe). Without a read split one breaker stands behind both roles and the two series move together.",
+      "labels": [
+        "role"
+      ],
+      "unit": "",
+      "unitless": "flag",
+      "component": "router",
+      "requires": "resp-cache",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_resp_cache_connected",
+      "type": "gauge",
+      "help": "1 while the last health probe (PING) against every RESP cache endpoint succeeded, 0 after any endpoint failed its probe.",
+      "labels": [],
+      "unit": "",
+      "unitless": "flag",
+      "component": "router",
+      "requires": "resp-cache",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_resp_cache_connection_errors_total",
+      "type": "counter",
+      "help": "Health-probe (PING) failures against the RESP cache backend.",
+      "labels": [],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "resp-cache",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_resp_cache_endpoint_connected",
+      "type": "gauge",
+      "help": "Per endpoint: 1 while the last health probe (PING) against it succeeded, 0 after a failed probe. role=write is the write endpoint; role=read is the separate read endpoint when reads are split.",
+      "labels": [
+        "role"
+      ],
+      "unit": "",
+      "unitless": "flag",
+      "component": "router",
+      "requires": "resp-cache",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_resp_cache_endpoint_connection_errors_total",
+      "type": "counter",
+      "help": "Per endpoint: health-probe (PING) failures, by role (write | read).",
+      "labels": [
+        "role"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "resp-cache",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_resp_cache_failed_total",
+      "type": "counter",
+      "help": "RESP cache operations that failed at the backend (never clean misses), split by op (get|set|sticky_get|sticky_set|observation_get|observation_set) and kind (error|timeout).",
+      "labels": [
+        "op",
+        "kind"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "resp-cache",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_resp_cache_pool_idle_conns",
+      "type": "gauge",
+      "help": "Idle connections in the RESP client pool(s).",
+      "labels": [],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "resp-cache",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_resp_cache_pool_stale_conns",
+      "type": "gauge",
+      "help": "Stale connections removed from the RESP client pool(s).",
+      "labels": [],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "resp-cache",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_resp_cache_pool_total_conns",
+      "type": "gauge",
+      "help": "Connections currently held by the RESP client pool(s) (write + read when split).",
+      "labels": [],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "resp-cache",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_resp_cache_skipped_total",
+      "type": "counter",
+      "help": "RESP cache operations skipped without I/O while the breaker on their side was open (endpoint unreachable or slower than its budget), by op (get|set|sticky_get|sticky_set|observation_get|observation_set). Never counted as failed: the backend never saw them.",
+      "labels": [
+        "op"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "resp-cache",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_retries_failed_total",
+      "type": "counter",
+      "help": "Retried relay requests on the smart router that ultimately failed.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "method"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_retries_success_total",
+      "type": "counter",
+      "help": "Retried relay requests on the smart router that ultimately succeeded.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "method"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_retries_total",
+      "type": "counter",
+      "help": "Total relay retries attempted by the smart router (extra attempts beyond the first).",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "method"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_retry_attempts",
+      "type": "histogram",
+      "help": "Distribution of how many provider attempts were needed per retried request.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "method"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_spec_error_rows_hits_total",
+      "type": "counter",
+      "help": "Node errors a chain's spec row read at the family stage, per row (PRD §7 Step 1, MAG-5606): which rows matter. Counted beside the router's own rows on every node error, whatever the switch stage; a hit acts only where the stage lets spec rows act (MAG-5609). scope: read or write (a stateful api).",
+      "labels": [
+        "chain_id",
+        "apiInterface",
+        "row_id",
+        "scope",
+        "spec"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_spec_error_rows_mismatch_total",
+      "type": "counter",
+      "help": "Node errors on which a chain's spec rows and the router's family rows disagree at the family stage (PRD §7 Step 1, MAG-5606), the switch's criterion (MAG-5609: reads after 7 days with none on reads, writes after 30 days with none on writes). kind=differ: both read the reply, with different verdicts (code_error, spec_error). kind=code_only: a family row read it and no spec row did, counted even when the transport rows give the same final verdict, since the table deletion would lose that coverage. kind=spec_only: a spec row read it and no family row did. row_id is the spec row, \"\" for code_only. scope: read or write.",
+      "labels": [
+        "chain_id",
+        "apiInterface",
+        "kind",
+        "row_id",
+        "code_error",
+        "spec_error",
+        "scope",
+        "spec"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_spec_errors_section_dropped_total",
+      "type": "counter",
+      "help": "Chains whose errors section the boot check dropped, or whose file failed in a source (reason=source_file_failed: the chain keeps the bundled section, nothing is dropped; PRD §5.6 counts it here), once per chain and reason per process, whatever the number of interfaces it serves (PRD §5.6, MAG-5847). Reasons as smartrouter_spec_policy_fallback: schema_unknown, rule_violation, dependency_invalid, interface_not_bundled, source_file_failed. Every reason is written at 0 for every chain at boot. The check runs once, before the first scrape, so read the value or smartrouter_spec_policy_fallback rather than increase().",
+      "labels": [
+        "chain_id",
+        "reason",
+        "spec"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_spec_lock_enforced",
+      "type": "gauge",
+      "help": "How many of the chain's apis the router loaded under a rule the spec did not satisfy, as state since boot. rule=stateful: the write methods (eth_sendRawTransaction and its kin on every interface, utils/keeper/write_methods_table.go) the spec cleared or omitted stateful on, which the router relays stateful anyway (MAG-5593). Written at boot for every chain and interface, 0 included, so an alert reads the value rather than increase(): the enforcement happens before the first scrape. Non-zero means the spec is wrong: fix the spec and restart.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "rule"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_spec_policy_fallback",
+      "type": "gauge",
+      "help": "1 while the chain runs on the router's own error rules (reduced coverage) because the boot check refused its spec's errors section or one it imports, or runs on an earlier spec because its file failed in a source (source_file_failed), 0 otherwise, per reason, as state since boot (PRD §5.6, MAG-5847). reason=schema_unknown: the router cannot read the section (an unknown schema_version or key). reason=rule_violation: the section breaks a validator rule (cmd/specvalidate, the validator lava-specs CI is to run as well, lava-specs #229). reason=dependency_invalid: a spec the chain imports, directly or not, has such a section, and its dependants fall back with it. reason=interface_not_bundled: the chain serves an interface its bundled spec does not declare; no check sets it yet, so it reads 0. reason=source_file_failed: the chain's file failed in a --use-static-spec source beside good ones and no later source loaded it, so the chain kept the spec it had before that source, its bundled one or an earlier source's, with the bundled errors section: no section is dropped, but the chain does not run on the spec that source meant to give it (MAG-5601). For the validator's reasons the section is dropped whole: the chain gets none of its spec rows or shapes, and the router's own rules decide. A chain with no errors section, its own or imported, is not reduced coverage and reads 0. A 1 for one of the validator's reasons leaves the chain no policy: its spec rows and shapes are neither counted (smartrouter_spec_error_rows_*) nor, once the switch acts, used (MAG-5606, MAG-5609). Written at boot for every chain, interface and reason, 0 included, so an alert reads the value: the check runs before the first scrape. The log lines \"Chain's errors section failed validation\" and \"Spec files failed beside good ones\" name each finding and failed file. Non-zero means the spec, or the source's file, is wrong: fix it and restart.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "reason"
+      ],
+      "unit": "",
+      "unitless": "flag",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_spec_source_fallback",
+      "type": "gauge",
+      "help": "1 while the --use-static-spec sources failed as a whole and the router runs on its bundled specs for every chain, 0 otherwise, per reason, as state since boot (PRD §5.6, MAG-5601). reason=host_unreachable: no answer from the host, a status other than 404, a download cut off partway, or a local path the router may not read. reason=ref_not_found: a 404, or a local path that does not exist. reason=not_archive: what the host served is no archive. reason=no_spec_parsed: nothing in the source parsed. Written at boot for every reason, 0 included, so an alert reads the value. The log line \"Spec source failed\" names the source and the cause. Non-zero means the source is wrong or down: fix it and restart.",
+      "labels": [
+        "reason"
+      ],
+      "unit": "",
+      "unitless": "flag",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_spec_source_fallback_total",
+      "type": "counter",
+      "help": "Times the --use-static-spec sources failed as a whole and the router fell back to its bundled specs, per reason (PRD §5.6, MAG-5601). Reasons as smartrouter_spec_source_fallback. Every reason is written at 0 at boot. The router loads its specs once, before the first scrape, so read the value or smartrouter_spec_source_fallback rather than increase().",
+      "labels": [
+        "reason"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_spec_source_info",
+      "type": "gauge",
+      "help": "1 for each spec source the router loaded at boot, as state since boot (PRD §6, MAG-5601). kind=bundled: the lava-specs commit the router's image bundles, which it boots on with no --use-static-spec and whose error rows it always uses. kind=url: a GitHub or GitLab repository given with --use-static-spec, loaded over the bundle for its api definitions; kind=folder: a folder or file given the same way. commit: the bundle's SPEC_COMMIT, the commit a repository archive names, or unknown (a folder without SPEC_COMMIT, a repository the listing API served). A source that failed is not named: smartrouter_spec_source_fallback says so, and the bundle is.",
+      "labels": [
+        "kind",
+        "source",
+        "commit"
+      ],
+      "unit": "",
+      "unitless": "info",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_spec_write_rows",
+      "type": "gauge",
+      "help": "1 where the chain's write rows have shipped and act: the spec error rows stage is all (--spec-error-rows-stage), the chain's policy comes from the specs the router's image bundles, and the chain's own write_rows names the interface (PRD §2.1, §9; MAG-5609). write_rows is never inherited, so a child of a declaring chain reads 0. The chain's unknown-write alert reads it. Written at boot for every chain and interface, 0 included.",
+      "labels": [
+        "spec",
+        "apiInterface"
+      ],
+      "unit": "",
+      "unitless": "flag",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_subscription_clients_dropped_total",
+      "type": "counter",
+      "help": "Clients dropped from a shared subscription (WebSocket or gRPC) because they did not keep up with its pushes.",
+      "labels": [
+        "spec",
+        "apiInterface"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_total_errored",
+      "type": "counter",
+      "help": "Total errored relays on the smart router, by function.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "function",
+        "method"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_total_relays_serviced",
+      "type": "counter",
+      "help": "Total relays the smart router's endpoints answered, by function, an answer carrying a node error included.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "function",
+        "method"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_ws_connections_active",
+      "type": "gauge",
+      "help": "Number of currently active WebSocket connections served by the smart router.",
+      "labels": [
+        "spec",
+        "apiInterface"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_ws_subscription_errors_total",
+      "type": "counter",
+      "help": "Total failed WebSocket subscription requests on the smart router.",
+      "labels": [
+        "spec",
+        "apiInterface"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_ws_subscriptions_total",
+      "type": "counter",
+      "help": "Total WebSocket subscription requests received by the smart router.",
+      "labels": [
+        "spec",
+        "apiInterface"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    }
+  ],
+  "events": [
+    {
+      "name": "config_effective",
+      "schema": 1,
+      "level": "info",
+      "contract": "docs/CONFIG-EFFECTIVE-EVENT.md",
+      "fields": [
+        {
+          "name": "event",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "schema",
+          "type": "number",
+          "always": true
+        },
+        {
+          "name": "version",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "commit",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "config_file",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "flags",
+          "type": "object",
+          "always": true
+        },
+        {
+          "name": "withheld",
+          "type": "object",
+          "always": true
+        },
+        {
+          "name": "providers",
+          "type": "array",
+          "always": true,
+          "items": [
+            {
+              "name": "id",
+              "type": "string",
+              "always": true
+            },
+            {
+              "name": "tier",
+              "type": "string",
+              "always": true
+            },
+            {
+              "name": "chain",
+              "type": "string",
+              "always": true
+            },
+            {
+              "name": "api_interface",
+              "type": "string",
+              "always": true
+            },
+            {
+              "name": "group",
+              "type": "string",
+              "always": true
+            },
+            {
+              "name": "urls",
+              "type": "array",
+              "always": true,
+              "items": [
+                {
+                  "name": "fingerprint",
+                  "type": "string",
+                  "always": true
+                },
+                {
+                  "name": "scheme",
+                  "type": "string",
+                  "always": true
+                },
+                {
+                  "name": "addons",
+                  "type": "array",
+                  "always": true
+                },
+                {
+                  "name": "standalone_addons",
+                  "type": "boolean",
+                  "always": true
+                },
+                {
+                  "name": "skip_verifications",
+                  "type": "array",
+                  "always": true
+                },
+                {
+                  "name": "methods",
+                  "type": "array",
+                  "always": true
+                },
+                {
+                  "name": "accept_encoding",
+                  "type": "string",
+                  "always": true
+                },
+                {
+                  "name": "timeout_ms",
+                  "type": "number",
+                  "always": true
+                },
+                {
+                  "name": "derived",
+                  "type": "array",
+                  "always": true,
+                  "items": [
+                    {
+                      "name": "fingerprint",
+                      "type": "string",
+                      "always": true
+                    },
+                    {
+                      "name": "internal_path",
+                      "type": "string",
+                      "always": true
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "connection_end",
+      "schema": 1,
+      "level": "info",
+      "contract": "docs/CONNECTION-END-EVENT.md",
+      "fields": [
+        {
+          "name": "event",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "schema",
+          "type": "number",
+          "always": true
+        },
+        {
+          "name": "connection",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "customer",
+          "type": "string",
+          "always": false
+        },
+        {
+          "name": "chain",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "api_interface",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "close_reason",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "close_code",
+          "type": "number",
+          "always": false
+        },
+        {
+          "name": "duration_ms",
+          "type": "number",
+          "always": true
+        },
+        {
+          "name": "frames",
+          "type": "number",
+          "always": true
+        },
+        {
+          "name": "rate_limited",
+          "type": "number",
+          "always": true
+        },
+        {
+          "name": "subscriptions",
+          "type": "number",
+          "always": true
+        },
+        {
+          "name": "pushes",
+          "type": "number",
+          "always": true
+        }
+      ]
+    },
+    {
+      "name": "relay_end",
+      "schema": 2,
+      "level": "info",
+      "contract": "docs/RELAY-END-EVENT.md",
+      "fields": [
+        {
+          "name": "event",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "schema",
+          "type": "number",
+          "always": true
+        },
+        {
+          "name": "GUID",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "connection",
+          "type": "string",
+          "always": false
+        },
+        {
+          "name": "customer",
+          "type": "string",
+          "always": false
+        },
+        {
+          "name": "request_id",
+          "type": "string",
+          "always": false
+        },
+        {
+          "name": "task_id",
+          "type": "string",
+          "always": false
+        },
+        {
+          "name": "tx_id",
+          "type": "string",
+          "always": false
+        },
+        {
+          "name": "stateful",
+          "type": "boolean",
+          "always": true
+        },
+        {
+          "name": "method",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "chain",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "api_interface",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "selection",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "outcome",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "stop_reason",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "served_by",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "status",
+          "type": "number",
+          "always": true
+        },
+        {
+          "name": "has_reply",
+          "type": "boolean",
+          "always": true
+        },
+        {
+          "name": "error_code",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "error",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "latency_ms",
+          "type": "number",
+          "always": true
+        },
+        {
+          "name": "is_batch",
+          "type": "boolean",
+          "always": true
+        },
+        {
+          "name": "request_bytes",
+          "type": "number",
+          "always": false
+        },
+        {
+          "name": "reply_bytes",
+          "type": "number",
+          "always": false
+        },
+        {
+          "name": "requested_block",
+          "type": "number",
+          "always": false
+        },
+        {
+          "name": "seen_block",
+          "type": "number",
+          "always": false
+        },
+        {
+          "name": "tx_hash",
+          "type": "string",
+          "always": false
+        },
+        {
+          "name": "tx_status",
+          "type": "string",
+          "always": false
+        },
+        {
+          "name": "tx_error",
+          "type": "string",
+          "always": false
+        },
+        {
+          "name": "tx_code",
+          "type": "number",
+          "always": false
+        },
+        {
+          "name": "tx_codespace",
+          "type": "string",
+          "always": false
+        },
+        {
+          "name": "tx_log",
+          "type": "string",
+          "always": false
+        },
+        {
+          "name": "skipped",
+          "type": "array",
+          "always": false,
+          "items": [
+            {
+              "name": "upstream",
+              "type": "string",
+              "always": true
+            },
+            {
+              "name": "lag",
+              "type": "number",
+              "always": true
+            },
+            {
+              "name": "threshold",
+              "type": "number",
+              "always": true
+            },
+            {
+              "name": "batch",
+              "type": "number",
+              "always": true
+            }
+          ]
+        },
+        {
+          "name": "attempts",
+          "type": "array",
+          "always": false,
+          "items": [
+            {
+              "name": "upstream",
+              "type": "string",
+              "always": true
+            },
+            {
+              "name": "outcome",
+              "type": "string",
+              "always": true
+            },
+            {
+              "name": "error_code",
+              "type": "string",
+              "always": true
+            },
+            {
+              "name": "message",
+              "type": "string",
+              "always": true
+            },
+            {
+              "name": "node_code",
+              "type": "number",
+              "always": false
+            },
+            {
+              "name": "grpc_status",
+              "type": "number",
+              "always": false
+            },
+            {
+              "name": "write_outcome",
+              "type": "string",
+              "always": false
+            },
+            {
+              "name": "retryable",
+              "type": "boolean",
+              "always": false
+            },
+            {
+              "name": "batch",
+              "type": "number",
+              "always": false
+            },
+            {
+              "name": "sent_ms",
+              "type": "number",
+              "always": false
+            },
+            {
+              "name": "stale_fallback",
+              "type": "boolean",
+              "always": false
+            },
+            {
+              "name": "latency_ms",
+              "type": "number",
+              "always": false
+            },
+            {
+              "name": "returned_to_client",
+              "type": "boolean",
+              "always": true
+            }
+          ]
+        },
+        {
+          "name": "cross_validation",
+          "type": "object",
+          "always": false,
+          "items": [
+            {
+              "name": "agreement_threshold",
+              "type": "number",
+              "always": true
+            },
+            {
+              "name": "max_participants",
+              "type": "number",
+              "always": true
+            },
+            {
+              "name": "min_groups",
+              "type": "number",
+              "always": true
+            },
+            {
+              "name": "per_group_quorum",
+              "type": "boolean",
+              "always": true
+            },
+            {
+              "name": "asked",
+              "type": "number",
+              "always": true
+            },
+            {
+              "name": "answers",
+              "type": "number",
+              "always": true
+            },
+            {
+              "name": "node_errors",
+              "type": "number",
+              "always": true
+            },
+            {
+              "name": "most_agreeing",
+              "type": "number",
+              "always": true
+            },
+            {
+              "name": "reason",
+              "type": "string",
+              "always": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "router_shutdown",
+      "schema": 1,
+      "level": "info",
+      "contract": "docs/ROUTER-SHUTDOWN-EVENT.md",
+      "fields": [
+        {
+          "name": "event",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "schema",
+          "type": "number",
+          "always": true
+        },
+        {
+          "name": "cause",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "signal",
+          "type": "string",
+          "always": false
+        },
+        {
+          "name": "panic_type",
+          "type": "string",
+          "always": false
+        },
+        {
+          "name": "exit_code",
+          "type": "number",
+          "always": true
+        },
+        {
+          "name": "uptime_ms",
+          "type": "number",
+          "always": true
+        },
+        {
+          "name": "drain_deadline_ms",
+          "type": "number",
+          "always": false
+        },
+        {
+          "name": "drain_completed",
+          "type": "boolean",
+          "always": false
+        },
+        {
+          "name": "drain_ms",
+          "type": "number",
+          "always": false
+        },
+        {
+          "name": "relays_at_stop",
+          "type": "number",
+          "always": false
+        },
+        {
+          "name": "websockets_at_stop",
+          "type": "number",
+          "always": false
+        },
+        {
+          "name": "subscriptions_at_stop",
+          "type": "number",
+          "always": false
+        },
+        {
+          "name": "relays_after_drain",
+          "type": "number",
+          "always": false
+        },
+        {
+          "name": "websockets_after_drain",
+          "type": "number",
+          "always": false
+        },
+        {
+          "name": "subscriptions_after_drain",
+          "type": "number",
+          "always": false
+        }
+      ]
+    },
+    {
+      "name": "subscription_end",
+      "schema": 1,
+      "level": "info",
+      "contract": "docs/SUBSCRIPTION-END-EVENT.md",
+      "fields": [
+        {
+          "name": "event",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "schema",
+          "type": "number",
+          "always": true
+        },
+        {
+          "name": "GUID",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "connection",
+          "type": "string",
+          "always": false
+        },
+        {
+          "name": "customer",
+          "type": "string",
+          "always": false
+        },
+        {
+          "name": "chain",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "api_interface",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "method",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "upstream",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "shared",
+          "type": "boolean",
+          "always": true
+        },
+        {
+          "name": "end_reason",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "duration_ms",
+          "type": "number",
+          "always": true
+        },
+        {
+          "name": "pushes",
+          "type": "number",
+          "always": true
+        }
+      ]
+    },
+    {
+      "name": "verification_end",
+      "schema": 1,
+      "level": "info",
+      "contract": "docs/VERIFICATION-END-EVENT.md",
+      "fields": [
+        {
+          "name": "event",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "schema",
+          "type": "number",
+          "always": true
+        },
+        {
+          "name": "trigger",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "chain",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "api_interface",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "duration_ms",
+          "type": "number",
+          "always": true
+        },
+        {
+          "name": "serving_tier",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "primary_configured",
+          "type": "number",
+          "always": true
+        },
+        {
+          "name": "primary_admitted",
+          "type": "number",
+          "always": true
+        },
+        {
+          "name": "backup_configured",
+          "type": "number",
+          "always": true
+        },
+        {
+          "name": "backup_admitted",
+          "type": "number",
+          "always": true
+        },
+        {
+          "name": "checks_failed",
+          "type": "number",
+          "always": true
+        },
+        {
+          "name": "providers",
+          "type": "array",
+          "always": true,
+          "items": [
+            {
+              "name": "id",
+              "type": "string",
+              "always": true
+            },
+            {
+              "name": "tier",
+              "type": "string",
+              "always": true
+            },
+            {
+              "name": "verdict",
+              "type": "string",
+              "always": true
+            },
+            {
+              "name": "refused_by",
+              "type": "string",
+              "always": false
+            },
+            {
+              "name": "reason",
+              "type": "string",
+              "always": false
+            },
+            {
+              "name": "duration_ms",
+              "type": "number",
+              "always": true
+            },
+            {
+              "name": "urls",
+              "type": "number",
+              "always": true
+            },
+            {
+              "name": "urls_refused",
+              "type": "array",
+              "always": true
+            },
+            {
+              "name": "urls_held",
+              "type": "array",
+              "always": true
+            },
+            {
+              "name": "services_refused",
+              "type": "array",
+              "always": true,
+              "items": [
+                {
+                  "name": "service",
+                  "type": "string",
+                  "always": true
+                },
+                {
+                  "name": "check",
+                  "type": "string",
+                  "always": true
+                }
+              ]
+            },
+            {
+              "name": "checks",
+              "type": "array",
+              "always": true,
+              "items": [
+                {
+                  "name": "check",
+                  "type": "string",
+                  "always": true
+                },
+                {
+                  "name": "addon",
+                  "type": "string",
+                  "always": true
+                },
+                {
+                  "name": "extension",
+                  "type": "string",
+                  "always": true
+                },
+                {
+                  "name": "result",
+                  "type": "string",
+                  "always": true
+                },
+                {
+                  "name": "reason",
+                  "type": "string",
+                  "always": false
+                },
+                {
+                  "name": "severity",
+                  "type": "string",
+                  "always": false
+                },
+                {
+                  "name": "urls",
+                  "type": "array",
+                  "always": false
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "error_codes": [
+    {
+      "code": 0,
+      "name": "UNKNOWN_ERROR",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": true,
+      "description": "Unclassified error — no matcher matched"
+    },
+    {
+      "code": 1001,
+      "name": "PROTOCOL_CONNECTION_TIMEOUT",
+      "category": "internal",
+      "sub_category": "none",
+      "retryable": true,
+      "description": "Network operation timed out connecting to provider"
+    },
+    {
+      "code": 1002,
+      "name": "PROTOCOL_CONNECTION_REFUSED",
+      "category": "internal",
+      "sub_category": "none",
+      "retryable": true,
+      "description": "Provider connection refused"
+    },
+    {
+      "code": 1003,
+      "name": "PROTOCOL_DNS_FAILURE",
+      "category": "internal",
+      "sub_category": "none",
+      "retryable": true,
+      "description": "DNS resolution failed"
+    },
+    {
+      "code": 1004,
+      "name": "PROTOCOL_TLS_MISMATCH",
+      "category": "internal",
+      "sub_category": "none",
+      "retryable": true,
+      "description": "HTTP/HTTPS protocol mismatch"
+    },
+    {
+      "code": 1005,
+      "name": "PROTOCOL_CONNECTION_RESET",
+      "category": "internal",
+      "sub_category": "none",
+      "retryable": true,
+      "description": "Connection reset by peer"
+    },
+    {
+      "code": 1006,
+      "name": "PROTOCOL_CONNECTION_CLOSED",
+      "category": "internal",
+      "sub_category": "none",
+      "retryable": true,
+      "description": "Connection closed (EOF)"
+    },
+    {
+      "code": 1007,
+      "name": "PROTOCOL_CONTEXT_DEADLINE",
+      "category": "internal",
+      "sub_category": "none",
+      "retryable": true,
+      "description": "Caller's context.Context deadline expired before the relay completed (can fire at any layer — consumer request timeout, processing timeout, subrequest timeout)"
+    },
+    {
+      "code": 1008,
+      "name": "PROTOCOL_CONTEXT_CANCELED",
+      "category": "internal",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Request context was canceled (client disconnect or relay race resolved)"
+    },
+    {
+      "code": 1009,
+      "name": "PROTOCOL_NETWORK_UNREACHABLE",
+      "category": "internal",
+      "sub_category": "none",
+      "retryable": true,
+      "description": "Network or host unreachable (no route)"
+    },
+    {
+      "code": 1010,
+      "name": "PROTOCOL_NO_PROVIDERS",
+      "category": "internal",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "No providers/pairings available"
+    },
+    {
+      "code": 1011,
+      "name": "PROTOCOL_ALL_ENDPOINTS_DISABLED",
+      "category": "internal",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "All provider endpoints disabled"
+    },
+    {
+      "code": 1012,
+      "name": "PROTOCOL_PROVIDER_UNAVAILABLE",
+      "category": "internal",
+      "sub_category": "none",
+      "retryable": true,
+      "description": "Provider service unavailable (gRPC UNAVAILABLE)"
+    },
+    {
+      "code": 1013,
+      "name": "PROTOCOL_PROVIDER_ABORTED",
+      "category": "internal",
+      "sub_category": "none",
+      "retryable": true,
+      "description": "Provider aborted (gRPC ABORTED)"
+    },
+    {
+      "code": 1014,
+      "name": "PROTOCOL_PROVIDER_DATA_LOSS",
+      "category": "internal",
+      "sub_category": "none",
+      "retryable": true,
+      "description": "Provider data loss (gRPC DATA_LOSS)"
+    },
+    {
+      "code": 1015,
+      "name": "PROTOCOL_INSUFFICIENT_PROVIDERS",
+      "category": "internal",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Insufficient providers available for addon or cross-validation"
+    },
+    {
+      "code": 1020,
+      "name": "PROTOCOL_RATE_LIMITED",
+      "category": "internal",
+      "sub_category": "rate_limit",
+      "retryable": false,
+      "description": "Router-side rate limit exceeded"
+    },
+    {
+      "code": 1021,
+      "name": "PROTOCOL_MAX_CU_EXCEEDED",
+      "category": "internal",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Maximum compute units exceeded for session"
+    },
+    {
+      "code": 1022,
+      "name": "PROTOCOL_BATCH_SIZE_EXCEEDED",
+      "category": "internal",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Batch request size exceeded limit"
+    },
+    {
+      "code": 1023,
+      "name": "PROTOCOL_CU_MISMATCH",
+      "category": "internal",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "CU accounting inconsistency or security violation"
+    },
+    {
+      "code": 1030,
+      "name": "PROTOCOL_SESSION_NOT_FOUND",
+      "category": "internal",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Session does not exist"
+    },
+    {
+      "code": 1031,
+      "name": "PROTOCOL_EPOCH_MISMATCH",
+      "category": "internal",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Epoch mismatch or too old"
+    },
+    {
+      "code": 1032,
+      "name": "PROTOCOL_CONSUMER_BLOCKED",
+      "category": "internal",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Consumer is blocklisted"
+    },
+    {
+      "code": 1033,
+      "name": "PROTOCOL_CONSUMER_NOT_REGISTERED",
+      "category": "internal",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Consumer not registered"
+    },
+    {
+      "code": 1034,
+      "name": "PROTOCOL_RELAY_NUMBER_MISMATCH",
+      "category": "internal",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Relay number mismatch"
+    },
+    {
+      "code": 1035,
+      "name": "PROTOCOL_SESSION_OUT_OF_SYNC",
+      "category": "internal",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Session out of sync"
+    },
+    {
+      "code": 1036,
+      "name": "PROTOCOL_INVALID_RELAY_REQUEST",
+      "category": "internal",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Relay request validation failed (wrong provider/specID/chainID/seen block/content hash)"
+    },
+    {
+      "code": 1037,
+      "name": "PROTOCOL_REQUEST_BLOCK_MISMATCH",
+      "category": "internal",
+      "sub_category": "none",
+      "retryable": true,
+      "description": "Block height mismatch between consumer request and provider state"
+    },
+    {
+      "code": 1038,
+      "name": "PROTOCOL_SESSION_ACCOUNTING_FAILED",
+      "category": "internal",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Session accounting (OnSessionDone/OnSessionFailure) failed"
+    },
+    {
+      "code": 1039,
+      "name": "PROTOCOL_SUBSCRIPTION_CLEANUP_FAILED",
+      "category": "internal",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Subscription consumer removal (RemoveConsumer) failed"
+    },
+    {
+      "code": 1040,
+      "name": "PROTOCOL_FINALIZATION_ERROR",
+      "category": "internal",
+      "sub_category": "none",
+      "retryable": true,
+      "description": "Provider finalization data incorrect"
+    },
+    {
+      "code": 1041,
+      "name": "PROTOCOL_CONSISTENCY_ERROR",
+      "category": "internal",
+      "sub_category": "none",
+      "retryable": true,
+      "description": "Response consistency validation failed"
+    },
+    {
+      "code": 1042,
+      "name": "PROTOCOL_HASH_CONSENSUS_ERROR",
+      "category": "internal",
+      "sub_category": "none",
+      "retryable": true,
+      "description": "Conflicting response hashes detected"
+    },
+    {
+      "code": 1043,
+      "name": "PROTOCOL_NO_RESPONSE_TIMEOUT",
+      "category": "internal",
+      "sub_category": "none",
+      "retryable": true,
+      "description": "Relay race timeout — no provider returned any response (success or error) within the protocol-level cutoff. Distinct from PROTOCOL_CONTEXT_DEADLINE (1007) which is the caller's own context expiring."
+    },
+    {
+      "code": 1044,
+      "name": "PROTOCOL_RELAY_PROCESSING_FAILED",
+      "category": "internal",
+      "sub_category": "none",
+      "retryable": true,
+      "description": "Relay response processing failed on consumer side"
+    },
+    {
+      "code": 1050,
+      "name": "PROTOCOL_SUBSCRIPTION_NOT_FOUND",
+      "category": "internal",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Subscription not found"
+    },
+    {
+      "code": 1051,
+      "name": "PROTOCOL_SUBSCRIPTION_INIT_FAILED",
+      "category": "internal",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Failed to initialize subscription"
+    },
+    {
+      "code": 1052,
+      "name": "PROTOCOL_WEBSOCKET_IDLE_TIMEOUT",
+      "category": "internal",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "WebSocket idle timeout"
+    },
+    {
+      "code": 1053,
+      "name": "PROTOCOL_SUBSCRIPTION_ALREADY_EXISTS",
+      "category": "internal",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Subscription already exists for this consumer/key"
+    },
+    {
+      "code": 2001,
+      "name": "NODE_METHOD_NOT_FOUND",
+      "category": "external",
+      "sub_category": "node_capability",
+      "retryable": true,
+      "description": "Node reports the method is not on its surface; another provider may serve it"
+    },
+    {
+      "code": 2002,
+      "name": "NODE_METHOD_NOT_SUPPORTED",
+      "category": "external",
+      "sub_category": "node_capability",
+      "retryable": true,
+      "description": "Method exists but is DISABLED on this specific node (provider tier / policy / admin config). Retryable on a different provider."
+    },
+    {
+      "code": 2003,
+      "name": "NODE_INTERNAL_ERROR",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": true,
+      "description": "Internal node error"
+    },
+    {
+      "code": 2004,
+      "name": "NODE_SERVER_ERROR",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": true,
+      "description": "Generic server error"
+    },
+    {
+      "code": 2005,
+      "name": "NODE_RATE_LIMITED",
+      "category": "external",
+      "sub_category": "rate_limit",
+      "retryable": true,
+      "description": "Rate limited by node"
+    },
+    {
+      "code": 2006,
+      "name": "NODE_SERVICE_UNAVAILABLE",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": true,
+      "description": "Node temporarily unavailable"
+    },
+    {
+      "code": 2007,
+      "name": "NODE_SYNCING",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": true,
+      "description": "Node is syncing/catching up"
+    },
+    {
+      "code": 2008,
+      "name": "NODE_UNIMPLEMENTED",
+      "category": "external",
+      "sub_category": "node_capability",
+      "retryable": true,
+      "description": "Method not implemented on this node (gRPC Unimplemented, HTTP 501); another provider may serve it"
+    },
+    {
+      "code": 2009,
+      "name": "NODE_ENDPOINT_NOT_FOUND",
+      "category": "external",
+      "sub_category": "node_capability",
+      "retryable": true,
+      "description": "Endpoint not found on this node; another provider may serve it"
+    },
+    {
+      "code": 2010,
+      "name": "NODE_METHOD_NOT_ALLOWED",
+      "category": "external",
+      "sub_category": "node_capability",
+      "retryable": true,
+      "description": "HTTP method not allowed by this node (HTTP 405); another provider may serve it"
+    },
+    {
+      "code": 2011,
+      "name": "NODE_LIMIT_EXCEEDED",
+      "category": "external",
+      "sub_category": "rate_limit",
+      "retryable": false,
+      "description": "Request exceeds node limit (e.g., eth_getLogs range)"
+    },
+    {
+      "code": 2012,
+      "name": "NODE_RESOURCE_NOT_FOUND",
+      "category": "external",
+      "sub_category": "data_scope",
+      "retryable": true,
+      "description": "Resource not found at node level"
+    },
+    {
+      "code": 2013,
+      "name": "NODE_RESOURCE_UNAVAILABLE",
+      "category": "external",
+      "sub_category": "data_scope",
+      "retryable": true,
+      "description": "Resource exists but unavailable"
+    },
+    {
+      "code": 2014,
+      "name": "NODE_GATEWAY_TIMEOUT",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": true,
+      "description": "Gateway timeout (HTTP 504 from provider)"
+    },
+    {
+      "code": 2015,
+      "name": "NODE_BAD_GATEWAY",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": true,
+      "description": "Bad gateway (HTTP 502 from provider)"
+    },
+    {
+      "code": 2016,
+      "name": "NODE_UNAUTHORIZED",
+      "category": "external",
+      "sub_category": "node_capability",
+      "retryable": true,
+      "description": "Upstream rejected router credentials (HTTP 401); another provider may serve it"
+    },
+    {
+      "code": 2017,
+      "name": "NODE_DATA_NOT_HELD",
+      "category": "external",
+      "sub_category": "data_scope",
+      "retryable": true,
+      "description": "Endpoint does not hold the requested data (pruned or never existed)"
+    },
+    {
+      "code": 2018,
+      "name": "NODE_ACCESS_DENIED",
+      "category": "external",
+      "sub_category": "node_capability",
+      "retryable": true,
+      "description": "Endpoint refused the router (credentials, plan, WAF, region); another provider may serve it"
+    },
+    {
+      "code": 2019,
+      "name": "NODE_ABORTED",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Node aborted the operation (gRPC ABORTED); on Sui, the validators' answer to a submitted transaction, retriable by the client with a new submission"
+    },
+    {
+      "code": 2020,
+      "name": "NODE_UNRECOGNIZED_ERROR",
+      "category": "external",
+      "sub_category": "node_capability",
+      "retryable": true,
+      "description": "Node answered an error the router has no row for (GraphQL, a REST read, a Tron servlet error); another provider may serve it"
+    },
+    {
+      "code": 2021,
+      "name": "NODE_URL_REFUSED",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": true,
+      "description": "Endpoint url does not serve this interface (HTTP 404/405 or a redirect on GraphQL's one url, a REST redirect the router does not follow)"
+    },
+    {
+      "code": 2022,
+      "name": "NODE_UNLISTED_SERVER_ERROR",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": true,
+      "description": "HTTP 5xx from provider that no status row names (REST)"
+    },
+    {
+      "code": 2023,
+      "name": "NODE_SUBSCRIPTION_LIMIT",
+      "category": "external",
+      "sub_category": "node_capability",
+      "retryable": true,
+      "description": "Node holds as many subscriptions for this connection as it allows, or already holds this one (CometBFT max_subscriptions_per_client, already subscribed)"
+    },
+    {
+      "code": 2024,
+      "name": "NODE_SUBSCRIPTION_CAPACITY",
+      "category": "external",
+      "sub_category": "node_capability",
+      "retryable": true,
+      "description": "Node serves as many subscribing clients as it allows (CometBFT max_subscription_clients)"
+    },
+    {
+      "code": 2025,
+      "name": "NODE_HTTP2_RATE_LIMITED",
+      "category": "external",
+      "sub_category": "rate_limit",
+      "retryable": true,
+      "description": "Server told the router to slow down on its HTTP/2 connection (ENHANCE_YOUR_CALM)"
+    },
+    {
+      "code": 2101,
+      "name": "NODE_BITCOIN_WARMUP",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": true,
+      "description": "Node still warming up (RPC_IN_WARMUP, Bitcoin -28)"
+    },
+    {
+      "code": 2102,
+      "name": "NODE_BITCOIN_INITIAL_DOWNLOAD",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": true,
+      "description": "Node in initial block download (RPC_CLIENT_IN_INITIAL_DOWNLOAD, Bitcoin -10)"
+    },
+    {
+      "code": 2103,
+      "name": "NODE_BITCOIN_NOT_CONNECTED",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": true,
+      "description": "Node not connected / shutting down (RPC_CLIENT_NOT_CONNECTED, Bitcoin -9)"
+    },
+    {
+      "code": 2150,
+      "name": "NODE_SOLANA_UNHEALTHY",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": true,
+      "description": "Solana node behind/unhealthy (-32005)"
+    },
+    {
+      "code": 3001,
+      "name": "CHAIN_NONCE_TOO_LOW",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Nonce/sequence too low"
+    },
+    {
+      "code": 3002,
+      "name": "CHAIN_NONCE_TOO_HIGH",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Nonce too high"
+    },
+    {
+      "code": 3003,
+      "name": "CHAIN_INSUFFICIENT_FUNDS",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Insufficient funds for transfer/gas"
+    },
+    {
+      "code": 3004,
+      "name": "CHAIN_GAS_TOO_LOW",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Intrinsic gas too low"
+    },
+    {
+      "code": 3005,
+      "name": "CHAIN_GAS_LIMIT_EXCEEDED",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Exceeds block gas limit"
+    },
+    {
+      "code": 3006,
+      "name": "CHAIN_TX_UNDERPRICED",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Transaction gas price too low"
+    },
+    {
+      "code": 3007,
+      "name": "CHAIN_TX_ALREADY_KNOWN",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Transaction already in mempool"
+    },
+    {
+      "code": 3008,
+      "name": "CHAIN_TX_REPLACEMENT_UNDERPRICED",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Replacement tx gas too low"
+    },
+    {
+      "code": 3009,
+      "name": "CHAIN_MEMPOOL_FULL",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Mempool/tx pool is full"
+    },
+    {
+      "code": 3010,
+      "name": "CHAIN_TX_TOO_LARGE",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Transaction exceeds size limit"
+    },
+    {
+      "code": 3011,
+      "name": "CHAIN_MAX_FEE_BELOW_BASE",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Max fee per gas below base fee"
+    },
+    {
+      "code": 3012,
+      "name": "CHAIN_INVALID_SEQUENCE",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Invalid sequence (Cosmos nonce equivalent)"
+    },
+    {
+      "code": 3013,
+      "name": "CHAIN_INSUFFICIENT_FEE",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Insufficient fee"
+    },
+    {
+      "code": 3014,
+      "name": "CHAIN_TX_REJECTED",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Transaction rejected by network rules"
+    },
+    {
+      "code": 3015,
+      "name": "CHAIN_DOUBLE_SPEND",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Double spend / UTXO already spent"
+    },
+    {
+      "code": 3016,
+      "name": "CHAIN_INVALID_SIGNATURE",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Invalid transaction signature"
+    },
+    {
+      "code": 3101,
+      "name": "CHAIN_EXECUTION_REVERTED",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Smart contract execution reverted"
+    },
+    {
+      "code": 3102,
+      "name": "CHAIN_OUT_OF_GAS",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Out of gas during execution"
+    },
+    {
+      "code": 3103,
+      "name": "CHAIN_STACK_OVERFLOW",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Stack limit reached"
+    },
+    {
+      "code": 3104,
+      "name": "CHAIN_INVALID_OPCODE",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Invalid opcode encountered"
+    },
+    {
+      "code": 3105,
+      "name": "CHAIN_WRITE_PROTECTION",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Write in STATICCALL context"
+    },
+    {
+      "code": 3106,
+      "name": "CHAIN_CONTRACT_SIZE_EXCEEDED",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Contract bytecode exceeds 24KB EIP-170 limit (Geth: 'max code size exceeded')"
+    },
+    {
+      "code": 3107,
+      "name": "CHAIN_ACCOUNT_NOT_FOUND",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Account/contract does not exist"
+    },
+    {
+      "code": 3108,
+      "name": "CHAIN_ZKEVM_OUT_OF_COUNTERS",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Polygon zkEVM prover exceeded circuit counter budget"
+    },
+    {
+      "code": 3201,
+      "name": "CHAIN_BLOCK_NOT_FOUND",
+      "category": "external",
+      "sub_category": "data_scope",
+      "retryable": true,
+      "description": "Block not found"
+    },
+    {
+      "code": 3202,
+      "name": "CHAIN_TX_NOT_FOUND",
+      "category": "external",
+      "sub_category": "data_scope",
+      "retryable": true,
+      "description": "Transaction not found"
+    },
+    {
+      "code": 3203,
+      "name": "CHAIN_RECEIPT_NOT_FOUND",
+      "category": "external",
+      "sub_category": "data_scope",
+      "retryable": true,
+      "description": "Transaction receipt not found"
+    },
+    {
+      "code": 3204,
+      "name": "CHAIN_STATE_PRUNED",
+      "category": "external",
+      "sub_category": "data_scope",
+      "retryable": true,
+      "description": "State pruned/missing trie node"
+    },
+    {
+      "code": 3205,
+      "name": "CHAIN_DATA_NOT_AVAILABLE",
+      "category": "external",
+      "sub_category": "data_scope",
+      "retryable": true,
+      "description": "Historical data not available"
+    },
+    {
+      "code": 3206,
+      "name": "CHAIN_BLOCK_TOO_OLD",
+      "category": "external",
+      "sub_category": "data_scope",
+      "retryable": true,
+      "description": "Block results only for recent blocks"
+    },
+    {
+      "code": 3207,
+      "name": "CHAIN_LOG_RESPONSE_TOO_LARGE",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Log query returned too many results"
+    },
+    {
+      "code": 3208,
+      "name": "CHAIN_RESPONSE_TOO_LARGE",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "The answer is larger than the node serves in one reply, and every node of the chain refuses it alike (CometBFT genesis over its fixed 16 MiB chunk: use genesis_chunked)"
+    },
+    {
+      "code": 3302,
+      "name": "CHAIN_SOLANA_MISSING_LONG_TERM",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Slot missing in long-term storage (-32009)"
+    },
+    {
+      "code": 3303,
+      "name": "CHAIN_SOLANA_LEDGER_JUMP",
+      "category": "external",
+      "sub_category": "data_scope",
+      "retryable": true,
+      "description": "Missing due to ledger jump/snapshot (-32007)"
+    },
+    {
+      "code": 3304,
+      "name": "CHAIN_SOLANA_BLOCKHASH_NOT_FOUND",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Blockhash not found/expired"
+    },
+    {
+      "code": 3305,
+      "name": "CHAIN_SOLANA_SIMULATION_FAILED",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Transaction simulation failed (-32002)"
+    },
+    {
+      "code": 3306,
+      "name": "CHAIN_SOLANA_SIGNATURE_VERIFY_FAILED",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Signature verification failure (-32003)"
+    },
+    {
+      "code": 3307,
+      "name": "CHAIN_SOLANA_EXCLUDED_FROM_INDEX",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Excluded from account secondary indexes (-32010)"
+    },
+    {
+      "code": 3308,
+      "name": "CHAIN_SOLANA_SIGNATURE_LENGTH_MISMATCH",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Incorrectly formatted signature (-32013)"
+    },
+    {
+      "code": 3309,
+      "name": "CHAIN_SOLANA_BLOCK_STATUS_UNAVAILABLE",
+      "category": "external",
+      "sub_category": "data_scope",
+      "retryable": true,
+      "description": "Block status unavailable (-32014)"
+    },
+    {
+      "code": 3310,
+      "name": "CHAIN_SOLANA_TX_VERSION_UNSUPPORTED",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Transaction version not supported (-32015)"
+    },
+    {
+      "code": 3311,
+      "name": "CHAIN_SOLANA_MIN_CONTEXT_SLOT_NOT_REACHED",
+      "category": "external",
+      "sub_category": "data_scope",
+      "retryable": true,
+      "description": "Minimum context slot not reached (-32016)"
+    },
+    {
+      "code": 3320,
+      "name": "CHAIN_STARKNET_FAILED_TO_RECEIVE_TX",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Sequencer rejected transaction (code 1)"
+    },
+    {
+      "code": 3321,
+      "name": "CHAIN_STARKNET_CLASS_NOT_FOUND",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Class hash not found (code 28)"
+    },
+    {
+      "code": 3322,
+      "name": "CHAIN_STARKNET_COMPILATION_FAILED",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Sierra to CASM compilation failed (code 56)"
+    },
+    {
+      "code": 3323,
+      "name": "CHAIN_STARKNET_CLASS_ALREADY_DECLARED",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Class already declared (code 51)"
+    },
+    {
+      "code": 3324,
+      "name": "CHAIN_STARKNET_CONTRACT_ERROR",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Contract error during execution (code 40)"
+    },
+    {
+      "code": 3325,
+      "name": "CHAIN_STARKNET_TX_EXEC_ERROR",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Transaction execution error (code 41)"
+    },
+    {
+      "code": 3326,
+      "name": "CHAIN_STARKNET_INVALID_NONCE",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Invalid transaction nonce (code 52)"
+    },
+    {
+      "code": 3327,
+      "name": "CHAIN_STARKNET_INSUFFICIENT_FEE",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Insufficient max fee (code 53)"
+    },
+    {
+      "code": 3328,
+      "name": "CHAIN_STARKNET_INSUFFICIENT_BALANCE",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Insufficient account balance (code 54)"
+    },
+    {
+      "code": 3329,
+      "name": "CHAIN_STARKNET_VALIDATION_FAILURE",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Account validation failed (code 55)"
+    },
+    {
+      "code": 3330,
+      "name": "CHAIN_STARKNET_CONTRACT_NOT_FOUND",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Contract address not found (code 20)"
+    },
+    {
+      "code": 3331,
+      "name": "CHAIN_STARKNET_BLOCK_NOT_FOUND",
+      "category": "external",
+      "sub_category": "data_scope",
+      "retryable": true,
+      "description": "Block not found (code 24)"
+    },
+    {
+      "code": 3332,
+      "name": "CHAIN_STARKNET_TX_HASH_NOT_FOUND",
+      "category": "external",
+      "sub_category": "data_scope",
+      "retryable": true,
+      "description": "Transaction hash not found (code 29)"
+    },
+    {
+      "code": 3333,
+      "name": "CHAIN_STARKNET_DUPLICATE_TX",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Duplicate transaction in mempool (code 59)"
+    },
+    {
+      "code": 3334,
+      "name": "CHAIN_STARKNET_TX_VERSION_UNSUPPORTED",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Unsupported transaction version (code 61)"
+    },
+    {
+      "code": 3335,
+      "name": "CHAIN_STARKNET_UNEXPECTED_ERROR",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": true,
+      "description": "Unexpected server error (code 63)"
+    },
+    {
+      "code": 3341,
+      "name": "CHAIN_BITCOIN_VERIFY_ERROR",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Transaction/block verification failed (RPC_VERIFY_ERROR, Bitcoin -25)"
+    },
+    {
+      "code": 3342,
+      "name": "CHAIN_BITCOIN_VERIFY_REJECTED",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Transaction rejected by network rules (RPC_VERIFY_REJECTED, Bitcoin -26)"
+    },
+    {
+      "code": 3343,
+      "name": "CHAIN_BITCOIN_ALREADY_IN_CHAIN",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Transaction already confirmed (RPC_VERIFY_ALREADY_IN_CHAIN, Bitcoin -27)"
+    },
+    {
+      "code": 3344,
+      "name": "CHAIN_BITCOIN_WALLET_INSUFFICIENT_FUNDS",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Wallet UTXO coin selection failed (RPC_WALLET_INSUFFICIENT_FUNDS, Bitcoin -6). Distinct from EVM CHAIN_INSUFFICIENT_FUNDS (3003) which is a tx submission failure."
+    },
+    {
+      "code": 3345,
+      "name": "CHAIN_BITCOIN_INVALID_PARAMETER",
+      "category": "external",
+      "sub_category": "data_scope",
+      "retryable": true,
+      "description": "Invalid parameter, or a parameter this node cannot serve (RPC_INVALID_PARAMETER, Bitcoin -8); another provider may answer"
+    },
+    {
+      "code": 3346,
+      "name": "CHAIN_BITCOIN_INVALID_ADDRESS_OR_KEY",
+      "category": "external",
+      "sub_category": "data_scope",
+      "retryable": true,
+      "description": "A key, address or object this node rejects or does not hold (RPC_INVALID_ADDRESS_OR_KEY, Bitcoin -5); another provider may answer"
+    },
+    {
+      "code": 3347,
+      "name": "CHAIN_BITCOIN_DESERIALIZATION_ERROR",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Raw data in the request could not be decoded (RPC_DESERIALIZATION_ERROR, Bitcoin -22)"
+    },
+    {
+      "code": 3348,
+      "name": "CHAIN_BITCOIN_TYPE_ERROR",
+      "category": "external",
+      "sub_category": "data_scope",
+      "retryable": true,
+      "description": "A parameter of a type this node does not take (RPC_TYPE_ERROR, Bitcoin -3); another provider may answer"
+    },
+    {
+      "code": 3360,
+      "name": "CHAIN_NEAR_UNKNOWN_BLOCK",
+      "category": "external",
+      "sub_category": "data_scope",
+      "retryable": true,
+      "description": "Block not found or garbage-collected (UNKNOWN_BLOCK)"
+    },
+    {
+      "code": 3361,
+      "name": "CHAIN_NEAR_UNKNOWN_CHUNK",
+      "category": "external",
+      "sub_category": "data_scope",
+      "retryable": true,
+      "description": "Chunk not found (UNKNOWN_CHUNK)"
+    },
+    {
+      "code": 3362,
+      "name": "CHAIN_NEAR_INVALID_SHARD_ID",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Shard ID does not exist (INVALID_SHARD_ID)"
+    },
+    {
+      "code": 3363,
+      "name": "CHAIN_NEAR_NOT_SYNCED_YET",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": true,
+      "description": "Node still syncing (NOT_SYNCED_YET)"
+    },
+    {
+      "code": 4001,
+      "name": "USER_PARSE_ERROR",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Invalid JSON in request"
+    },
+    {
+      "code": 4002,
+      "name": "USER_INVALID_REQUEST",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Request is not a valid JSON-RPC/REST/gRPC object"
+    },
+    {
+      "code": 4003,
+      "name": "USER_INVALID_PARAMS",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Invalid method parameters"
+    },
+    {
+      "code": 4004,
+      "name": "USER_INVALID_BLOCK_FORMAT",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Invalid block number format (e.g., non-hex)"
+    },
+    {
+      "code": 4005,
+      "name": "USER_INVALID_ADDRESS",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Invalid address format"
+    },
+    {
+      "code": 4006,
+      "name": "USER_REQUEST_TOO_LARGE",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Request body exceeds size limit"
+    },
+    {
+      "code": 4007,
+      "name": "USER_INVALID_HEX",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "Invalid hex encoding"
+    }
+  ]
+}

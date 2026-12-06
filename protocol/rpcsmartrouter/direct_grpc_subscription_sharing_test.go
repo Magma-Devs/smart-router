@@ -14,6 +14,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/grpcproxy"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/stretchr/testify/require"
@@ -110,7 +111,7 @@ func TestGRPCJoinExistingSubscription_RefusesSubscriptionBeingTornDown(t *testin
 		{
 			name: "last client left, cleanup still pending",
 			tearDown: func(t *testing.T, fixture grpcSubFixture) {
-				require.NoError(t, fixture.manager.removeClientFromSubscription(fixture.sub, fixture.hashedParams, testGRPCClientKey))
+				require.NoError(t, fixture.manager.removeClientFromSubscription(fixture.sub, fixture.hashedParams, testGRPCClientKey, subscriptionEndClientUnsubscribed))
 				require.True(t, fixture.isRegistered(t),
 					"the subscription must still be registered, or this is not the window a joiner sees")
 			},
@@ -357,7 +358,7 @@ func TestGRPCSubscription_RecordsUpstreamForRelayEnd(t *testing.T) {
 	record := chainlib.SubscriptionUpstreamFrom(failed).Record()
 	require.True(t, record.Sent)
 	require.Error(t, record.Err)
-	require.Equal(t, sanitizeEndpointURL("grpc://"+upstream.addr), record.Upstream, "a manager given no names falls back to the host")
+	require.Equal(t, metrics.URLFingerprint("grpc://"+upstream.addr), record.Upstream, "a manager given no names names the url by its metrics url label")
 }
 
 // TestGRPCSubscription_SurvivesCreatorDisconnect is the ownership rule that makes
@@ -440,7 +441,7 @@ func TestGRPCManagerStop_AfterLastClientLeft(t *testing.T) {
 
 	// Last client leaves. The listener has not run cleanup yet, so the subscription is
 	// still registered — exactly the state Stop must tolerate.
-	require.NoError(t, fixture.manager.removeClientFromSubscription(fixture.sub, fixture.hashedParams, testGRPCClientKey))
+	require.NoError(t, fixture.manager.removeClientFromSubscription(fixture.sub, fixture.hashedParams, testGRPCClientKey, subscriptionEndClientUnsubscribed))
 	require.True(t, fixture.isRegistered(t), "the fixture must still be registered for this to be the real window")
 
 	require.NotPanics(t, fixture.manager.Stop, "shutdown must tolerate a subscription whose last client already left")

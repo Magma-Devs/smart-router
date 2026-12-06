@@ -178,6 +178,18 @@ func LoadSpecFromCatalog(chainParser chainlib.ChainParser, catalog *SpecCatalog,
 	return LoadReport{WriteLock: writeLock, Policy: policy, SourceFileFailed: catalog.FailedFileChains[rpcEndpoint.ChainID]}, nil
 }
 
+// ExpandedSpec is chainID's spec expanded over the catalog's, as LoadSpecFromCatalog expands it,
+// with none of its registrations: for a reader that needs what the spec declares, such as its
+// internal paths, before the chain's endpoint boots.
+func ExpandedSpec(catalog *SpecCatalog, chainID string) (*spectypes.Spec, error) {
+	specs, err := expansionCopy(catalog.Specs, chainID)
+	if err != nil {
+		return nil, err
+	}
+	spec, _, err := speckeeper.ExpandSpecWithWriteLock(specs, chainID)
+	return spec, err
+}
+
 // expansionCopy is the specs one endpoint expands its chain over: the catalog's, with the api
 // collections of the chain and of every spec it imports, directly or not, copied. Expansion rewrites
 // the collections it walks in place (DoExpandSpec: Expand clears InheritanceApis, CombineWithOthers

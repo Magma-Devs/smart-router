@@ -23,6 +23,13 @@ func newMetricsPageHandler(registerer prometheus.Registerer, gatherer prometheus
 	}))
 }
 
+// RegisterMetricsPage registers on registerer what the metrics page registers for itself when the
+// metrics server starts: the client library's scrape counter, in-flight gauge and error counter.
+// The telemetry catalog passes a registerer that records them.
+func RegisterMetricsPage(registerer prometheus.Registerer) {
+	newMetricsPageHandler(registerer, prometheus.NewRegistry())
+}
+
 // metricsPageErrorLog writes the metrics page's errors to the router's log.
 type metricsPageErrorLog struct{}
 

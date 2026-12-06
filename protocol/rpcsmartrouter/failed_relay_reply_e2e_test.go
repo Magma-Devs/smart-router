@@ -58,6 +58,9 @@ type failedReplyInterface struct {
 	// backups is how many of the last upstreams are in the backup tier, asked once the primaries
 	// have failed; the others are primaries.
 	backups int
+	// optimizer, when set, is the session manager's optimizer, so a test can count the samples the
+	// relays hand it.
+	optimizer routersession.ProviderOptimizer
 }
 
 func failedReplyInterfaces() []failedReplyInterface {
@@ -141,6 +144,9 @@ func startFailedReplyRouterWithEndpoints(t *testing.T, iface failedReplyInterfac
 		}
 	}
 	sessionManager, rpcEndpoint := createTestSessionManager(iface.chainID, iface.apiInterface)
+	if iface.optimizer != nil {
+		sessionManager = routersession.NewConsumerSessionManager(rpcEndpoint, iface.optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	}
 	rpcEndpoint.NetworkAddress = "127.0.0.1:0"
 	rpcEndpoint.HealthCheckPath = common.DEFAULT_HEALTH_PATH
 	require.NoError(t, sessionManager.UpdateAllProviders(1, providers, backupProviders))

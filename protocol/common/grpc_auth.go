@@ -90,7 +90,7 @@ func (url *NodeUrl) GRPCAuthHeaders() map[string]string {
 		lowered := strings.ToLower(name)
 		if !isLegalGrpcHeaderName(lowered) {
 			utils.FormatError("dropping illegal gRPC auth-header name", nil,
-				utils.LogAttr("header", name), utils.LogAttr("url", url.UrlStr()),
+				utils.LogAttr("header", name), utils.LogAttr("endpoint", URLFingerprint(url.Url)),
 				utils.LogAttr("hint", "gRPC metadata keys allow a-z, 0-9, '-', '_', '.' and must not end in -bin"))
 			continue
 		}
@@ -110,7 +110,7 @@ func (url *NodeUrl) TokenOverInsecureWarning(transportIsSecure bool) {
 		return
 	}
 	utils.FormatWarning("sending gRPC auth headers over an insecure (plaintext) connection", nil,
-		utils.LogAttr("url", url.UrlStr()),
+		utils.LogAttr("endpoint", URLFingerprint(url.Url)),
 		utils.LogAttr("hint", "use grpcs:// or auth-config.use-tls to protect the credential in transit"),
 	)
 }
