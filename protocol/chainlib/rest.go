@@ -393,7 +393,13 @@ func (rcp *RestChainProxy) SendNodeMsg(ctx context.Context, chainMessage ChainMe
 	}
 
 	msgBuffer := bytes.NewBuffer(nodeMessage.Msg)
-	urlPath := rcp.NodeUrl.Url + nodeMessage.Path
+	// The node url and the path are joined as the REST relay joins them (common.NodeUrl.RequestURL),
+	// so a provider's checks (admission, re-verification, health) ask the node for the path and query
+	// its relays ask for (MAG-5259).
+	urlPath, err := rcp.NodeUrl.RequestURL(nodeMessage.Path)
+	if err != nil {
+		return nil, err
+	}
 
 	// set context with timeout
 	connectCtx, cancel := rcp.CapTimeoutForSend(ctx, chainMessage)

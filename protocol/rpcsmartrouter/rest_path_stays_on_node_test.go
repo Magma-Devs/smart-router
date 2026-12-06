@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
 	"github.com/magma-Devs/smart-router/protocol/chainlibtest"
@@ -290,21 +291,41 @@ func TestRESTRelay_EncodedLeadingSlashIsOneSlash(t *testing.T) {
 	}
 }
 
-// TestNodeURLPath_EverySenderSendsTheJSONRPCPostsPath pins MAG-5259's invariant on a real request
-// line: for each node url, the REST relay (RequestURL), the Tendermint URI GET and the REST endpoint
-// poller (JoinURLPath) send their path under the very path net/http writes when the node url itself
-// is POSTed, as the JSON-RPC sender, health and the provider checks send it. A node is relayed on the
-// path it was checked on. Only a literal trailing slash of the node url is dropped before "/x".
-func TestNodeURLPath_EverySenderSendsTheJSONRPCPostsPath(t *testing.T) {
-	ctx := context.Background()
+// nodeURLPathRows are node urls whose path or query a join could change: escapes Go keeps as written
+// and ones it encodes afresh, a trailing slash or encoded slash, and the node url's own query.
+var nodeURLPathRows = []struct {
+	basePath  string
+	authQuery string
+}{
+	{basePath: ""},
+	{basePath: "/gw/KEY"},
+	{basePath: "/gw/KEY/"},
+	{basePath: "/gw/K%2FEY"},
+	{basePath: "/gw/KEY%2F"},
+	{basePath: "/gw/K%2FEY|v1"},
+	{basePath: "/gw/K%2FEY!(x)*[y]'"},
+	{basePath: "/gw/{x}"},
+	{basePath: "/gw/K%2F{x}"},
+	{basePath: "/gw/a b%2F"},
+	{basePath: "/gw/\u00c9%2F"},
+	{basePath: "/gw/K%41Y"},
+	{basePath: "/gw/KEY|%2F"},
+	{basePath: "/gw/KEY?network=mainnet"},
+	{basePath: "/gw/KEY/?network=mainnet"},
+	{basePath: "/gw/KEY/?network=mainnet", authQuery: "apikey=K"},
+}
+
+// recordingNode is an httptest node that hands each request line it gets to requestLine.
+func recordingNode(t *testing.T) (nodeURL string, requestLine func(t *testing.T) string) {
+	t.Helper()
 	received := make(chan string, 1)
 	node := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		received <- r.RequestURI
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x1"}`))
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{}}`))
 	}))
 	t.Cleanup(node.Close)
-	requestLine := func(t *testing.T) string {
+	return node.URL, func(t *testing.T) string {
 		t.Helper()
 		select {
 		case got := <-received:
@@ -314,54 +335,106 @@ func TestNodeURLPath_EverySenderSendsTheJSONRPCPostsPath(t *testing.T) {
 			return ""
 		}
 	}
+}
 
-	for _, basePath := range []string{
-		"",
-		"/gw/KEY",
-		"/gw/KEY/",
-		"/gw/K%2FEY",
-		"/gw/KEY%2F",
-		"/gw/K%2FEY|v1",
-		"/gw/K%2FEY!(x)*[y]'",
-		"/gw/{x}",
-		"/gw/K%2F{x}",
-		"/gw/a b%2F",
-		"/gw/\u00c9%2F",
-		"/gw/K%41Y",
-		"/gw/KEY|%2F",
-	} {
-		t.Run(basePath, func(t *testing.T) {
-			nodeURL := common.NodeUrl{Url: node.URL + basePath}
+// TestNodeURLPath_ChecksAndRelaysSendOneRequestLine pins MAG-5259 on a real request line: for each
+// node url, a REST api sent the way a provider's checks send it (admission, re-verification and
+// health dial the url's own chainlib proxy, chainlib.NewNodeUrlRouterFactory) and the way a relay
+// sends it (DirectRPCRelaySender) reaches the node on the same request line, path and query alike,
+// and so does the REST endpoint poller. A node is relayed on the path it was checked on. The JSON-RPC
+// POST of the node url itself, which health and the JSON-RPC relay send, gives the same base path.
+func TestNodeURLPath_ChecksAndRelaysSendOneRequestLine(t *testing.T) {
+	ctx := context.Background()
+	const api = "/cosmos/base/tendermint/v1beta1/blocks/latest"
+	nodeBase, requestLine := recordingNode(t)
+	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(
+		ctx, "COSMOSHUB", spectypes.APIInterfaceRest, http.NotFound, nil, "../../", nil,
+	)
+	require.NoError(t, err)
+	t.Cleanup(closeServer)
+
+	for _, row := range nodeURLPathRows {
+		t.Run(row.basePath+" "+row.authQuery, func(t *testing.T) {
+			nodeURL := common.NodeUrl{Url: nodeBase + row.basePath, AuthConfig: common.AuthConfig{AuthQuery: row.authQuery}}
+			chainMessage, err := chainParser.ParseMsg(api, nil, http.MethodGet, nil, extensionslib.ExtensionInfo{})
+			require.NoError(t, err)
+
+			newCheckRouter, err := chainlib.NewNodeUrlRouterFactory(1, &routersession.RPCProviderEndpoint{
+				ChainID: "COSMOSHUB", ApiInterface: spectypes.APIInterfaceRest, NodeUrls: []common.NodeUrl{nodeURL},
+			})
+			require.NoError(t, err)
+			checkRouter, err := newCheckRouter(ctx, nodeURL, chainParser)
+			require.NoError(t, err)
+			_, _, _, err = checkRouter.SendNodeMsg(ctx, chainMessage, nil)
+			require.NoError(t, err)
+			check := requestLine(t)
+
 			conn, err := routersession.NewDirectRPCConnection(ctx, nodeURL, 5, "")
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = conn.Close() })
-			doer, ok := conn.(routersession.HTTPDirectRPCDoer)
-			require.True(t, ok)
-			get := func(t *testing.T, fullURL string) string {
-				t.Helper()
-				_, err := doer.DoHTTPRequest(ctx, routersession.HTTPRequestParams{Method: http.MethodGet, URL: fullURL})
-				require.NoError(t, err)
-				return requestLine(t)
-			}
+			sender := &DirectRPCRelaySender{directConnection: conn, endpointName: "node"}
+			_, err = sender.SendDirectRelay(ctx, chainMessage, 5*time.Second)
+			require.NoError(t, err)
+			relay := requestLine(t)
+
+			pollerURL, err := common.JoinURLPath(conn.GetURL(), api)
+			require.NoError(t, err)
+			_, err = conn.(routersession.HTTPDirectRPCDoer).DoHTTPRequest(ctx, routersession.HTTPRequestParams{Method: http.MethodGet, URL: pollerURL})
+			require.NoError(t, err)
+			poller := requestLine(t)
 
 			_, err = conn.SendRequest(ctx, []byte(`{"jsonrpc":"2.0","id":1,"method":"x"}`), nil)
 			require.NoError(t, err)
-			want := strings.TrimSuffix(requestLine(t), "/") + "/x"
+			post := requestLine(t)
 
-			restURL, err := nodeURL.RequestURL("/x")
-			require.NoError(t, err)
-			tendermintURL, err := tendermintURIRequestURL(&nodeURL, "x")
-			require.NoError(t, err)
-			pollerURL, err := common.JoinURLPath(conn.GetURL(), "/x")
+			t.Logf("node url %q auth-query %q: check %q, relay %q, poller %q, JSON-RPC POST %q", row.basePath, row.authQuery, check, relay, poller, post)
+			require.Equal(t, relay, check, "a check and a relay send one request line")
+			require.Equal(t, relay, poller, "the REST endpoint poller sends the relay's request line")
+			postPath, _, _ := strings.Cut(post, "?")
+			relayPath, _, _ := strings.Cut(relay, "?")
+			require.Equal(t, strings.TrimSuffix(postPath, "/")+api, relayPath, "under the path the JSON-RPC POST of the node url itself is sent on")
+		})
+	}
+}
+
+// TestNodeURLPath_TendermintChecksAndRelaysSendOneRequestLine is the test above for a Tendermint RPC
+// URI GET: a provider's checks (the url's own chainlib proxy) and a relay send it on one request line.
+func TestNodeURLPath_TendermintChecksAndRelaysSendOneRequestLine(t *testing.T) {
+	ctx := context.Background()
+	const uri = "block?height=5"
+	nodeBase, requestLine := recordingNode(t)
+	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(
+		ctx, "COSMOSHUB", spectypes.APIInterfaceTendermintRPC, http.NotFound, nil, "../../", nil,
+	)
+	require.NoError(t, err)
+	t.Cleanup(closeServer)
+
+	for _, row := range nodeURLPathRows {
+		t.Run(row.basePath+" "+row.authQuery, func(t *testing.T) {
+			nodeURL := common.NodeUrl{Url: nodeBase + row.basePath, AuthConfig: common.AuthConfig{AuthQuery: row.authQuery}}
+			chainMessage, err := chainParser.ParseMsg(uri, nil, "", nil, extensionslib.ExtensionInfo{})
 			require.NoError(t, err)
 
-			gotREST := get(t, restURL)
-			gotTendermint := get(t, tendermintURL)
-			gotPoller := get(t, pollerURL)
-			t.Logf("node url path %q: JSON-RPC POST + /x %q, REST %q, Tendermint GET %q, poller %q", basePath, want, gotREST, gotTendermint, gotPoller)
-			require.Equal(t, want, gotREST, "REST relay")
-			require.Equal(t, want, gotTendermint, "Tendermint URI GET")
-			require.Equal(t, want, gotPoller, "REST endpoint poller")
+			newCheckRouter, err := chainlib.NewNodeUrlRouterFactory(1, &routersession.RPCProviderEndpoint{
+				ChainID: "COSMOSHUB", ApiInterface: spectypes.APIInterfaceTendermintRPC, NodeUrls: []common.NodeUrl{nodeURL},
+			})
+			require.NoError(t, err)
+			checkRouter, err := newCheckRouter(ctx, nodeURL, chainParser)
+			require.NoError(t, err)
+			_, _, _, err = checkRouter.SendNodeMsg(ctx, chainMessage, nil)
+			require.NoError(t, err)
+			check := requestLine(t)
+
+			conn, err := routersession.NewDirectRPCConnection(ctx, nodeURL, 5, "")
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = conn.Close() })
+			sender := &DirectRPCRelaySender{directConnection: conn, endpointName: "node"}
+			_, err = sender.SendDirectRelay(ctx, chainMessage, 5*time.Second)
+			require.NoError(t, err)
+			relay := requestLine(t)
+
+			t.Logf("node url %q auth-query %q: check %q, relay %q", row.basePath, row.authQuery, check, relay)
+			require.Equal(t, relay, check, "a check and a relay send one request line")
 		})
 	}
 }
