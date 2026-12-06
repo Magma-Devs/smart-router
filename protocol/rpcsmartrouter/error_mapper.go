@@ -1,11 +1,13 @@
 package rpcsmartrouter
 
 import (
+	"context"
 	"errors"
 	"net/http"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/relaycore"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 )
 
@@ -205,6 +207,16 @@ func failedAttemptLineLevel(cancelled, neverSent, notFound, requestStopped bool)
 	default:
 		return attemptLineInfo
 	}
+}
+
+// requestHasStopped reports whether no relay processor reads an attempt that ends now. The request
+// has stopped once the state machine has named its stop reason, or once the batch's context, which
+// the state machine and its reader run under, has ended: the caller's deadline or hang-up, or the
+// end of one try of the router's own relay, whose processor is never given a stop reason. The
+// context is read too because a hang at the caller's deadline ends together with the request, and
+// the task loop may set the stop reason only after the attempt has written its line.
+func requestHasStopped(batchCtx context.Context, relayProcessor *relaycore.RelayProcessor) bool {
+	return batchCtx.Err() != nil || relayProcessor.GetStopReason() != ""
 }
 
 // answerInsideStatusError returns the answer the JSON-RPC sender's 5xx carries in its body, flagged

@@ -16,6 +16,7 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/relaycore"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils"
 	"github.com/magma-Devs/smart-router/utils/rand"
@@ -320,4 +321,25 @@ func TestFailedAttemptLineLevel_MAG5998(t *testing.T) {
 	for tcIndex, tc := range cases {
 		require.Equal(t, tc.want, failedAttemptLineLevel(tc.cancelled, tc.neverSent, tc.notFound, tc.requestStopped), "tc #%d: %s", tcIndex, tc.name)
 	}
+}
+
+// TestRequestHasStopped_MAG5998: the request has stopped once the state machine has named its stop
+// reason, or once the batch's context has ended before it could. A hang at the caller's deadline
+// ends with the request, and the task loop may set the reason only after the attempt has written its
+// line; a try of the router's own relay is never given a reason.
+func TestRequestHasStopped_MAG5998(t *testing.T) {
+	live := context.Background()
+	expired, cancelExpired := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancelExpired()
+	hungUp, hangUp := context.WithCancel(context.Background())
+	hangUp()
+
+	running := &relaycore.RelayProcessor{}
+	stopped := &relaycore.RelayProcessor{}
+	stopped.SetStopReason(relaycore.StopReasonProcessingTimeout)
+
+	require.False(t, requestHasStopped(live, running), "a request still running")
+	require.True(t, requestHasStopped(live, stopped), "the state machine named the stop")
+	require.True(t, requestHasStopped(expired, running), "the caller's deadline passed before the stop was named")
+	require.True(t, requestHasStopped(hungUp, running), "the caller hung up, or the router's own try ended")
 }

@@ -4048,11 +4048,12 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 				// is the exceptional path an operator needs at INFO.
 				//
 				// Once the request has stopped, no relay processor reads this attempt: a stateful
-				// copy that fails after another upstream accepted the write, a straggler. Its
-				// "could not send relay to provider" is never written, so this line is its only one,
-				// and it is written at ERROR in that line's place (failedAttemptLineLevel).
+				// copy that fails after another upstream accepted the write, a straggler, an upstream
+				// silent until the caller's deadline. Its "could not send relay to provider" is never
+				// written, so this line is its only one, and it is written at ERROR in that line's
+				// place (failedAttemptLineLevel, requestHasStopped).
 				logRelayFailure := utils.FormatInfo
-				switch failedAttemptLineLevel(isClientCancel, neverSent, notFound != nil, relayProcessor.GetStopReason() != "") {
+				switch failedAttemptLineLevel(isClientCancel, neverSent, notFound != nil, requestHasStopped(ctx, relayProcessor)) {
 				case attemptLineDebug:
 					logRelayFailure = utils.FormatDebug
 				case attemptLineError:
