@@ -1285,7 +1285,9 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 		// Create upstream subscription
 		upstreamSub, firstMsg, msgChan, err = dwsm.createUpstreamSubscription(ctx, conn, subscriptionParams, subscribeMethod)
 		if err == nil || !subscribeNeverSent(err) {
-			chainlib.SubscriptionUpstreamFrom(ctx).Sent(dwsm.endpointNames.name(endpoint.Url), startTime, time.Since(startTime), common.WithoutNodeAddress(err, endpoint.Url))
+			// The url goes with the error, so relay_end also writes the endpoint's address [address]
+			// in the node's answer it quotes (subscriptionAnswerText).
+			chainlib.SubscriptionUpstreamFrom(ctx).Sent(dwsm.endpointNames.name(endpoint.Url), startTime, time.Since(startTime), withSubscriptionEndpoint(common.WithoutNodeAddress(err, endpoint.Url), endpoint.Url))
 		}
 		if err != nil {
 			pool.NotifySubscriptionRemoved(conn)

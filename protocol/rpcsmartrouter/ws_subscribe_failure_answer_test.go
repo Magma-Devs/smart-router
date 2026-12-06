@@ -189,6 +189,65 @@ func TestWebSocketSubscribeFailure_TheClientIsAnsweredWithTheRoutersSentence(t *
 	}
 }
 
+// relay_end's attempt quotes the endpoint's answer to a refused subscribe with the endpoint's address
+// written [address], as the error's text has it: the endpoint by IP or by name, named in the answer's
+// message or in an internal error's data.
+func TestWebSocketSubscribeFailure_RelayEndQuotesTheEndpointsAnswerWithItsAddressReplaced(t *testing.T) {
+	answers := []struct {
+		name   string
+		answer func(address string) *rpcclient.JsonError
+		quoted string
+	}{
+		{"in its message", func(address string) *rpcclient.JsonError {
+			return &rpcclient.JsonError{Code: -32000, Message: "upstream " + address + " is not available"}
+		}, "upstream [address] is not available"},
+		{"in an internal error's data", func(address string) *rpcclient.JsonError {
+			return &rpcclient.JsonError{Code: -32603, Message: "Internal error", Data: "dial tcp " + address + ": connect: connection refused"}
+		}, "Internal error: dial tcp [address]: connect: connection refused"},
+	}
+	for _, byName := range []bool{false, true} {
+		for _, a := range answers {
+			name := "by IP " + a.name
+			if byName {
+				name = "by name " + a.name
+			}
+			t.Run(name, func(t *testing.T) {
+				read := captureRelayEnds(t)
+				node := newMockSubscriptionServer()
+				node.messageInterval = time.Hour
+				t.Cleanup(node.Close)
+				host := strings.TrimPrefix(node.URL(), "ws://")
+				_, port, err := net.SplitHostPort(host)
+				require.NoError(t, err)
+				url, named, address := node.URL(), host, []string{host, ":" + port}
+				if byName {
+					url, named = "ws://localhost:"+port, "localhost:"+port
+					address = append(address, "localhost")
+				}
+				node.subscribeRefusal.Store(a.answer(named))
+				manager := newRelayEndSubscriptionManager(t, "ETH1", url)
+				dial := serveRelayEndSubscriptions(t, newRelayEndServer(t, "ETH1", spectypes.APIInterfaceJsonRPC, ethJsonRPCParser(t)), manager)
+				client := dial()
+
+				seenLines := len(utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 200000))
+				seen := len(read())
+				frame := relayEndExchange(t, client, `{"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":["newHeads"]}`)
+				guid, message := subscriptionFailureEnvelope(t, frame)
+				require.Equal(t, "could not start subscription", message, "the client is told the router's sentence: %s", frame)
+
+				events := newRelayEndsSince(read, seen)
+				require.Len(t, events, 1, "one relay_end for the subscribe")
+				require.Contains(t, events[0], `"message":"`+a.quoted+`"`, "the attempt quotes the answer, with the endpoint's address replaced: %s", events[0])
+				lines := requestLines(seenLines, guid)
+				require.GreaterOrEqual(t, len(lines), 3, "the request's log lines: %v", lines)
+				for _, line := range lines {
+					requireNoAddress(t, line, address, "a log line of the request names the endpoint")
+				}
+			})
+		}
+	}
+}
+
 // A subscribe the router refuses itself, before it chooses an endpoint, keeps the answer it always
 // had: the client learns what to change. Here the params name no subscription the router can send.
 // With errors masked, the client is told the fixed sentence alone.

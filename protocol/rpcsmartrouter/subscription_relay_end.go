@@ -102,7 +102,7 @@ func (rpcss *RPCSmartRouterServer) subscriptionAttempt(upstream chainlib.Subscri
 			isWrite = chainlib.GetStateful(protocolMessage) == common.CONSISTENCY_SELECT_ALL_PROVIDERS
 		}
 		attempt.routerError = subscriptionNodeErrorVerdict(chainID, apiInterface, method, isWrite, nodeError)
-		attempt.message = relayEndText(text)
+		attempt.message = relayEndText(subscriptionAnswerText(upstream.Err, text))
 	} else {
 		attempt.transport = true
 		attempt.routerError = common.ClassifyErrorIn(common.DetectConnectionError(upstream.Err), scope, transport, 0, upstream.Err.Error())
@@ -111,6 +111,38 @@ func (rpcss *RPCSmartRouterServer) subscriptionAttempt(upstream chainlib.Subscri
 	}
 	attempt.errorCode = relayEndCode(attempt.routerError)
 	return attempt
+}
+
+// subscriptionEndpointError is an attempt's error recorded with the url of the endpoint the attempt
+// went to. The error's own text has the endpoint's address written [address] already
+// (common.WithoutNodeAddress), but relay_end quotes a node's JSON-RPC answer from the answer's fields,
+// so it writes the address there by this url (subscriptionAnswerText).
+type subscriptionEndpointError struct {
+	err     error
+	nodeURL string
+}
+
+func (e *subscriptionEndpointError) Error() string { return e.err.Error() }
+
+func (e *subscriptionEndpointError) Unwrap() error { return e.err }
+
+// withSubscriptionEndpoint records err with the url of the endpoint it came from; nil stays nil.
+func withSubscriptionEndpoint(err error, nodeURL string) error {
+	if err == nil {
+		return nil
+	}
+	return &subscriptionEndpointError{err: err, nodeURL: nodeURL}
+}
+
+// subscriptionAnswerText is text, from the node's answer an attempt quotes, with the address of the
+// endpoint err was recorded for, and any socket address, written [address] (common.RedactNodeAddress).
+func subscriptionAnswerText(err error, text string) string {
+	nodeURL := ""
+	var endpoint *subscriptionEndpointError
+	if errors.As(err, &endpoint) {
+		nodeURL = endpoint.nodeURL
+	}
+	return common.RedactNodeAddress(text, nodeURL)
 }
 
 func subscriptionTransportOutcome(routerError *common.RouterError) string {
