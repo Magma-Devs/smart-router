@@ -399,12 +399,34 @@ var sidecarRESTRows = []errorMapping{
 	{CodeAndMessage(500, "unable to retrieve header and parent"), RouterErrorChainBlockNotFound},                         // unknown block hash
 }
 
-// nodeosRESTRows is what nodeos writes in its error body. "unknown block" is two common English
-// words, and on REST the matcher is fed the raw response body (extractErrorMessage's fallback), so it
-// is gated on the 400 nodeos sends with it. Ungated it fired on any status: a 500 saying "unknown
-// blockchain id" classified as block-not-found and the endpoint was never scored for it.
+// nodeosRESTRows is what nodeos writes in its error body:
+//
+//	{"code":400,"message":"Unknown Block","error":{"code":3100002,"name":"unknown_block_exception",...}}
+//
+// "unknown block" is two common English words, so the row reads nodeos's message whole, and under the
+// 400 nodeos sends with it (nodeosMessage). Ungated by the status, it fired on any status: a 500 saying
+// "unknown blockchain id" classified as block-not-found and the endpoint was never scored for it. A
+// 400 whose message quotes the request, as the Cosmos gateway's for a path parameter does, keeps the
+// verdict the later rows give it.
 var nodeosRESTRows = []errorMapping{
-	{CodeAndMessage(400, "unknown block"), RouterErrorChainBlockNotFound}, // nodeos unknown_block_exception
+	{nodeosMessage(400, "Unknown Block"), RouterErrorChainBlockNotFound}, // nodeos unknown_block_exception
+}
+
+// nodeosMessage matches nodeos's message for an exception under status: the whole of the text the REST
+// reader takes from the body's "message" (extractErrorMessage), with or without the direct-RPC
+// sender's "HTTP <status>: " prefix. nodeos writes one fixed message per exception, so the same words
+// inside any other text are not nodeos's.
+func nodeosMessage(status int, message string) ErrorMatcher {
+	return nodeosMessageMatcher{status: status, re: regexp.MustCompile(`(?i)^(?:HTTP \d+: )?` + regexp.QuoteMeta(message) + `$`)}
+}
+
+type nodeosMessageMatcher struct {
+	status int
+	re     *regexp.Regexp
+}
+
+func (m nodeosMessageMatcher) Matches(errorCode int, errorMessage string) bool {
+	return errorCode == m.status && m.re.MatchString(errorMessage)
 }
 
 // multiversXRESTRows is what the MultiversX gateway writes in its error body.
@@ -1949,9 +1971,11 @@ func detectConnectionErrorFromString(msg string) *RouterError {
 // An application's own text (applicationText) is never read as a connection fault: a failed
 // abci_query's log can say anything, and the results manager reads this ahead of ClassifyError, so
 // a log that names a connection fault would name the endpoint's connection in relay_end and in the
-// node-error log while the sender's verdict blames nobody.
+// node-error log while the sender's verdict blames nobody. Nor is CometBFT's answer to an event query
+// it could not read (cometBFTQuotesTheQuery): it quotes the query, which is the request's own text,
+// and the rows give it the node's verdict.
 func DetectConnectionErrorInReplyText(text string) *RouterError {
-	if applicationText(text) {
+	if applicationText(text) || cometBFTQuotesTheQuery(text) {
 		return nil
 	}
 	msg := strings.ToLower(text)

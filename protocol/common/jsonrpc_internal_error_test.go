@@ -223,3 +223,41 @@ func TestCometBFTSubscribeRefusalRowsReadTheWholeReply(t *testing.T) {
 	require.False(t, capacity.IsRateLimited(), "a node at its subscriber limit is no rate limit")
 	require.False(t, capacity.EndpointAtFault(), "nor the endpoint failing")
 }
+
+// CometBFT's answer to an event query it could not read quotes the query: "compile <condition>: ..."
+// from v0.38 on, "\nparse error near ...:\n<the part>\n" before, behind "failed to parse query: " on a
+// subscribe. The quote is the request's own text, so the results manager reads no connection fault in
+// it (DetectConnectionErrorInReplyText), alone, under the URI GET's 500 or as a batch element, and the
+// rows' verdict stands. Outside such an answer the same words read as they always have.
+func TestCometBFTQueryAnswerNamesNoConnectionFault(t *testing.T) {
+	answers := func(words string) []string {
+		return []string{
+			"compile tx.height < '" + words + "': invalid op/arg combination (<, string)",
+			"failed to parse query: compile tm.event > '" + words + "': invalid op/arg combination (>, string)",
+			"compile tx.memo CONTAINS " + words + ": unknown argument type TTag",
+			"\nparse error near value (line 1 symbol 13 - line 1 symbol 40):\n\"'" + words + "\"\n",
+			"failed to parse query: \nparse error near Unknown (line 1 symbol 1 - line 1 symbol 30):\n\"" + words + "\"\n",
+		}
+	}
+	for _, words := range []string{"connection refused", "connection reset by peer", "no route to host", "network is unreachable", "goaway", "stream error"} {
+		for _, data := range answers(words) {
+			text := JSONRPCErrorText(JSONRPCInternalErrorCode, "Internal error", data)
+			for _, reply := range []string{text, "HTTP 500: " + text, "tx (AB) not found,-," + text} {
+				require.Nil(t, DetectConnectionErrorInReplyText(reply), "%q", reply)
+			}
+		}
+	}
+	// tx_search's and block_search's answers, in both versions' words: the ones a relay reads.
+	for _, data := range []string{answers("connection refused")[0], answers("connection refused")[3]} {
+		text := JSONRPCErrorText(JSONRPCInternalErrorCode, "Internal error", data)
+		require.Same(t, RouterErrorUserInvalidParams, ClassifyError(nil, ChainFamilyCosmosSDK, TransportJsonRPC, JSONRPCInternalErrorCode, text), "%q", text)
+	}
+
+	// The words in an internal error that is no answer to a query, and in a proxy's text, still read.
+	notAQuery := JSONRPCErrorText(JSONRPCInternalErrorCode, "Internal error", "dial tcp 10.0.0.1:26658: connect: connection refused")
+	require.Same(t, RouterErrorConnectionRefused, DetectConnectionErrorInReplyText(notAQuery))
+	require.Same(t, RouterErrorConnectionRefused, DetectConnectionErrorInReplyText("upstream connect error or disconnect/reset before headers. reset reason: connection refused"))
+	// "compile " counts only where CometBFT writes it, at the start of the data.
+	quotedLater := JSONRPCErrorText(JSONRPCInternalErrorCode, "Internal error", "abci query: compile x: connection refused")
+	require.Same(t, RouterErrorConnectionRefused, DetectConnectionErrorInReplyText(quotedLater))
+}

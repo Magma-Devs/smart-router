@@ -31,6 +31,21 @@ func restProtocolMessage(t *testing.T) chainlib.ProtocolMessage {
 	return chainlib.NewProtocolMessage(chainMsg, nil, nil, "", "")
 }
 
+// tendermintTxSearch is a Tendermint RPC tx_search as the results manager sees it.
+func tendermintTxSearch(t *testing.T) chainlib.ProtocolMessage {
+	t.Helper()
+	ctx := context.Background()
+	serverHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
+	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(ctx, "COSMOSHUB", spectypes.APIInterfaceTendermintRPC, serverHandler, nil, "../../", nil)
+	if closeServer != nil {
+		t.Cleanup(closeServer)
+	}
+	require.NoError(t, err)
+	chainMsg, err := chainParser.ParseMsg("", []byte(`{"jsonrpc":"2.0","id":1,"method":"tx_search","params":{"query":"tx.height < 'x'"}}`), "", nil, extensionslib.ExtensionInfo{LatestBlock: 0})
+	require.NoError(t, err)
+	return chainlib.NewProtocolMessage(chainMsg, nil, nil, "", "")
+}
+
 // The results manager runs the prefix (PRD §3.2 steps 1 to 3; MAG-5597) on every node error ahead of
 // the rows, and leaves the rest to the rows with the inputs they read today.
 func TestResultsManagerRunsThePrefixAheadOfTheRows(t *testing.T) {
@@ -87,6 +102,15 @@ func TestResultsManagerRunsThePrefixAheadOfTheRows(t *testing.T) {
 		body := `{"error_message":"invalid denom: unexpected HTTP status code received from server: 429","error_code":3}`
 		classified := fileNodeError(t, grpcProtocolMessage(), int(codes.InvalidArgument), body)
 		require.Equal(t, common.RouterErrorUserInvalidParams.Name, classified.Name, "the INVALID_ARGUMENT's code row, as on main")
+	})
+	t.Run("CometBFT's answer to a query it could not read keeps the rows' verdict", func(t *testing.T) {
+		// The answer quotes the query (common.DetectConnectionErrorInReplyText), so no word in the
+		// quote is read as the connection's: the verdict is the rows', as relay_end records it.
+		for _, quoted := range []string{"x", "connection refused"} {
+			body := `{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"Internal error","data":"compile tx.height < '` + quoted + `': invalid op/arg combination (<, string)"}}`
+			classified := fileNodeError(t, tendermintTxSearch(t), http.StatusOK, body)
+			require.Equal(t, common.RouterErrorUserInvalidParams.Name, classified.Name, "%q", quoted)
+		}
 	})
 	t.Run("any other status is left to the rows, with today's inputs", func(t *testing.T) {
 		classified := fileNodeError(t, restProtocolMessage(t), http.StatusBadRequest, `{"message":"route not found"}`)

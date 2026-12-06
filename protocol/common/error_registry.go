@@ -709,10 +709,10 @@ func MessageRegex(pattern string) ErrorMatcher {
 
 // CodeAndMessage matches only when BOTH the error code and a case-insensitive
 // message substring match. It exists for rows whose message alone is too broad to
-// stand on its own: nodeos says "unknown block" in a 400, but the same words in a
-// 500 body are not evidence of a block-not-found, and on REST the raw response body
-// is what reaches the matcher as the message (extractErrorMessage's fallback), so a
-// bare substring row is matched against whatever the upstream happened to print.
+// stand on its own: the Sidecar says "unable to retrieve header and parent" in a 500,
+// but the same words under another status are not its, and on REST the raw response
+// body is what reaches the matcher as the message (extractErrorMessage's fallback), so
+// a bare substring row is matched against whatever the upstream happened to print.
 type codeAndMessageMatcher struct {
 	code      int
 	substring string // pre-lowercased at construction time

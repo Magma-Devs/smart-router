@@ -863,7 +863,7 @@ CANTO. That costs a list a new chain must be added to.
 | CosmosSDK, EVM (CANTO's gateway) | `500` + "decoding bech32 failed" | `USER_INVALID_PARAMS` | no | no |
 | CosmosSDK, EVM (CANTO's gateway) | `500` + CometBFT's "transaction indexing is disabled", "the TxIndexer.Get method is not supported" or "the TxIndexer.Search method is not supported", at the start of the message | `NODE_METHOD_NOT_SUPPORTED` | yes | no (node-capability) |
 | CosmosSDK, EVM (CANTO's gateway) | `500` + CometBFT's "could not find validator set for height #N", at the start of the message | `CHAIN_DATA_NOT_AVAILABLE` | yes | no (data-scope) |
-| EVM (EOS's nodeos) | `400` + "unknown block" | `CHAIN_BLOCK_NOT_FOUND` | yes | no (data-scope) |
+| EVM (EOS's nodeos) | `400` + nodeos's message "Unknown Block", the whole message | `CHAIN_BLOCK_NOT_FOUND` | yes | no (data-scope) |
 | MultiversX | `500` + "transaction not found" | `CHAIN_TX_NOT_FOUND` | yes | no (data-scope) |
 
 The generic REST rows, for every chain:
@@ -1209,7 +1209,7 @@ stage decided (`Verdict.Stage`):
 
 | Stage | PRD step | What decides |
 |---|---|---|
-| `no_reply` | 1 | a connection-level fault the caller found (`DetectConnectionError`, `DetectConnectionErrorInReplyText`) |
+| `no_reply` | 1 | a connection-level fault the caller found (`DetectConnectionError`, `DetectConnectionErrorInReplyText`); a reply's text names none when it is an application's text (a failed `abci_query`'s log) or CometBFT's answer to an event query it could not read, which quotes the query (`compile <condition>: …`, `parse error near …`) |
 | `write_row` | 2 | on a write copy, once the chain's `write_rows` names the interface, its success and duplicate rows (`write: took_it`); a success row with `at` reads the body under any status, a plain success beats a duplicate; `Verdict.TookIt` |
 | `status` | 3 | HTTP 429 → `NODE_RATE_LIMITED`, whatever the body, on every interface; on gRPC RESOURCE_EXHAUSTED the chain's over-limit row (`class: C2, reason: over_limit`) first |
 | `xrp_first` | 4.1 | the router-owned XRP rows that come first: `tooBusy`/`slowDown`, `tefALREADY`, `noPermission`/`forbidden` (`xrpFirstRows`) |

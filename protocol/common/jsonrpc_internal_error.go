@@ -116,3 +116,18 @@ func (batchElementInternalErrorMatcher) Matches(errorCode int, errorMessage stri
 func batchElementInternalError() ErrorMatcher {
 	return batchElementInternalErrorMatcher{}
 }
+
+// cometBFTQueryQuoteText finds CometBFT's answer to an event query it could not read, where the
+// readers write an internal error's text (cometBFTInternalError): tx_search, block_search and
+// subscribe quote the query, or a part of it, in the reason. From v0.38 on the reason is
+// "compile <the condition>: <why>"; before, "\nparse error near <rule> (...):\n<the part, quoted>\n".
+// subscribe writes "failed to parse query: " ahead of either.
+var cometBFTQueryQuoteText = regexp.MustCompile(`(?:^(?:HTTP \d+: )?|,-,)Internal error: (?:failed to parse query: )?(?:compile |\nparse error near )`)
+
+// cometBFTQuotesTheQuery reports whether text holds CometBFT's answer to a query it could not read.
+// The quote is the request's own text, which can say anything, so the answer says nothing of the
+// connection the router reached the node over (DetectConnectionErrorInReplyText). Its verdict is the
+// one the rows give the reason (USER_INVALID_PARAMS).
+func cometBFTQuotesTheQuery(text string) bool {
+	return cometBFTQueryQuoteText.MatchString(text)
+}

@@ -597,6 +597,12 @@ func rowSample(matcher ErrorMatcher) (text string, code int, ok bool) {
 			return "", 0, false
 		}
 		return regexSample(parsed), m.codes[0], true
+	case nodeosMessageMatcher:
+		parsed, err := syntax.Parse(m.re.String(), syntax.Perl)
+		if err != nil {
+			return "", 0, false
+		}
+		return regexSample(parsed), m.status, true
 	}
 	return "", 0, false
 }
@@ -680,6 +686,23 @@ func TestTheGenericRESTTableOpensWithTheRefusalRowsStep1bRuns(t *testing.T) {
 		require.GreaterOrEqual(t, len(table), len(restRefusalRows))
 		for i, refusal := range restRefusalRows {
 			require.Equal(t, refusal, table[i], "serves EVM JSON-RPC %t: row %d", scope.ServesEVMJSONRPC, i)
+		}
+	}
+}
+
+// nodeos writes one fixed message for an unknown block, so the row reads that message whole: bare,
+// in any case, or behind the sender's "HTTP 400: ". A 400 whose message holds the words inside other
+// text is not nodeos's and keeps the generic 400's verdict, the caller's, not asked again. EVM and a
+// chain with no family are the two that read the row.
+func TestRESTUnknownBlockIsNodeosWholeMessage(t *testing.T) {
+	for _, family := range []ChainFamily{ChainFamilyEVM, ChainFamilyUnknown} {
+		for _, text := range []string{"Unknown Block", "unknown block", "HTTP 400: Unknown Block"} {
+			require.Same(t, RouterErrorChainBlockNotFound, ClassifyError(nil, family, TransportREST, 400, text), "family %d: %q", family, text)
+		}
+		for _, text := range []string{"x Unknown Block", "Unknown Block x", "HTTP 400: x unknown block", `parsing "unknown block": invalid syntax`} {
+			got := ClassifyError(nil, family, TransportREST, 400, text)
+			require.Same(t, RouterErrorUserInvalidRequest, got, "family %d: %q", family, text)
+			require.False(t, got.Retryable, "family %d: %q is the caller's", family, text)
 		}
 	}
 }
