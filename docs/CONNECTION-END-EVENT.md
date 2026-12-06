@@ -95,3 +95,7 @@ against the field list above: a field outside it fails the test.
 A field or a `close_reason` a reader matches is part of the contract: change it in this document,
 the tests and `schema` together. A new field is added to the list in
 `connection_end_test.go` in the same change.
+
+The release's [telemetry catalog](METRICS.md#telemetry-catalog) lists the fields this version writes,
+read from the event's marshaller; `TestEventCatalogs_MatchTheirContracts` holds them to
+the Fields table above.

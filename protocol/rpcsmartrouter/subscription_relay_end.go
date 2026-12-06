@@ -103,7 +103,7 @@ func (rpcss *RPCSmartRouterServer) subscriptionAttempt(upstream chainlib.Subscri
 			isWrite = chainlib.GetStateful(protocolMessage) == common.CONSISTENCY_SELECT_ALL_PROVIDERS
 		}
 		attempt.routerError = subscriptionNodeErrorVerdict(chainID, apiInterface, method, isWrite, nodeError)
-		attempt.message = relayEndText(text)
+		attempt.message = relayEndText(subscriptionAnswerText(upstream.Err, text))
 	} else {
 		attempt.transport = true
 		attempt.routerError = common.ClassifyErrorIn(common.DetectConnectionError(upstream.Err), scope, transport, 0, upstream.Err.Error())
@@ -112,6 +112,40 @@ func (rpcss *RPCSmartRouterServer) subscriptionAttempt(upstream chainlib.Subscri
 	}
 	attempt.errorCode = relayEndCode(attempt.routerError)
 	return attempt
+}
+
+// subscriptionEndpointError is an attempt's error recorded with the url of the endpoint the attempt
+// went to and the name relay_end gives that endpoint. The error's own text names the node so
+// already (common.WithNodeAddressAs), but relay_end quotes a node's JSON-RPC answer from the
+// answer's fields, so it names the node there by this url and name (subscriptionAnswerText).
+type subscriptionEndpointError struct {
+	err           error
+	nodeURL, name string
+}
+
+func (e *subscriptionEndpointError) Error() string { return e.err.Error() }
+
+func (e *subscriptionEndpointError) Unwrap() error { return e.err }
+
+// withSubscriptionEndpoint records err with the url of the endpoint it came from and the name
+// relay_end gives that endpoint; nil stays nil.
+func withSubscriptionEndpoint(err error, nodeURL, name string) error {
+	if err == nil {
+		return nil
+	}
+	return &subscriptionEndpointError{err: err, nodeURL: nodeURL, name: name}
+}
+
+// subscriptionAnswerText is text, from the node's answer an attempt quotes, with the node named as
+// the attempt's error names it: the host of the endpoint err was recorded for as that endpoint's
+// name, and any IP address as [address] (common.RedactNodeAddressAs).
+func subscriptionAnswerText(err error, text string) string {
+	nodeURL, name := "", "[address]"
+	var endpoint *subscriptionEndpointError
+	if errors.As(err, &endpoint) {
+		nodeURL, name = endpoint.nodeURL, endpoint.name
+	}
+	return common.RedactNodeAddressAs(text, nodeURL, name)
 }
 
 func subscriptionTransportOutcome(routerError *common.RouterError) string {

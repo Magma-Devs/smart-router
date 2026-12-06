@@ -108,8 +108,9 @@ func LogCodedErrorLine(description string, err error, routerError *RouterError, 
 // attached) is emitted at request rate and buries the failures an operator needs to see. The
 // metric still fires, so nothing stops being counted; only the level changes.
 //
-// Callers choose between this and LogCodedError on RouterError.EndpointAtFault: if the endpoint is
-// to blame, the line stays at ERROR.
+// The results manager writes every node error reply with it, whoever is to blame: the request's
+// relay_end records the attempt, and the fleet Loki counts those per request
+// (smartrouter_relay_errors, smartrouter_relay_first_failed_attempt).
 func LogCodedNodeAnswer(description string, err error, routerError *RouterError, chainID string, origin ErrorOrigin, chainErrorCode int, chainErrorMessage string, attributes ...utils.Attribute) {
 	if routerError == nil {
 		routerError = RouterErrorUnknown

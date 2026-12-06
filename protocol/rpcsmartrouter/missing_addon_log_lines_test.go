@@ -23,7 +23,6 @@ import (
 var movedByOpenPRs = map[string]string{
 	"🔎 CALCULATING VALID ADDRESSES": "#888",
 	"CALCULATION RESULT":            "#888",
-	"Circuit breaker: all providers exhausted, stopping new attempts — relays already in flight may still answer": "N3, after the dashboard stops reading it",
 }
 
 // A request that needs an add-on no provider serves is in production the busiest failure there
@@ -146,10 +145,14 @@ func TestAddonProviderFails_WritesNoNoProvidersForAddon(t *testing.T) {
 				if !strings.Contains(string(raw), mine) {
 					continue
 				}
-				var record struct{ Message string }
+				var record struct {
+					Event, Message string
+					StopReason     string `json:"stop_reason"`
+				}
 				require.NoError(t, json.Unmarshal(raw, &record), "%s", raw)
 				require.NotEqual(t, "No Providers For Addon", record.Message, "the request ended on the provider's answer: %s", raw)
-				if strings.HasPrefix(record.Message, "Circuit breaker: all providers exhausted") {
+				// The circuit breaker's own line is debug; relay_end records its stop at every level.
+				if record.Event == "relay_end" && record.StopReason == "AllProvidersExhausted" {
 					retried = true
 				}
 			}
@@ -160,9 +163,9 @@ func TestAddonProviderFails_WritesNoNoProvidersForAddon(t *testing.T) {
 
 // A request without an add-on whose primary and backup both answer with a node error reaches the
 // backup tier with every backup already tried. The tier's `no valid backup providers available`
-// is read into a debug line, and the failure still writes a WARN or ERROR line of its own, which
-// smartrouter_warn_error_lines counts.
-func TestBackupTierExhausted_RequestWithoutAddonKeepsAWarnOrErrorLine(t *testing.T) {
+// is read into a debug line, and the failure is in the request's relay_end, as a node_error that
+// stopped on AllProvidersExhausted, which smartrouter_relay_errors counts.
+func TestBackupTierExhausted_RequestWithoutAddonIsCountedFromRelayEnd(t *testing.T) {
 	rand.InitRandomSeed()
 	eth := ethJsonRPCParser(t)
 	utils.SetGlobalLoggingLevel("debug")
@@ -176,15 +179,25 @@ func TestBackupTierExhausted_RequestWithoutAddonKeepsAWarnOrErrorLine(t *testing
 
 	mine := `"GUID":"` + strconv.FormatUint(guid, 10) + `"`
 	reachedTier := false
+	relayEnds := 0
 	warnOrError := map[string]int{}
 	for _, raw := range utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 200000) {
 		if !strings.Contains(string(raw), mine) {
 			continue
 		}
-		var record struct{ Level, Message, Error string }
+		var record struct {
+			Level, Event, Message, Error, Outcome string
+			StopReason                            string `json:"stop_reason"`
+		}
 		require.NoError(t, json.Unmarshal(raw, &record), "%s", raw)
 		if record.Level == "debug" && strings.HasPrefix(record.Error, "no valid backup providers available") {
 			reachedTier = true
+		}
+		if record.Event == "relay_end" {
+			relayEnds++
+			require.Equal(t, relayOutcomeNodeError, record.Outcome, "relay_end's outcome")
+			require.Equal(t, "AllProvidersExhausted", record.StopReason, "relay_end's stop_reason")
+			continue
 		}
 		if record.Level == "warn" || record.Level == "error" {
 			warnOrError[record.Message]++
@@ -192,5 +205,5 @@ func TestBackupTierExhausted_RequestWithoutAddonKeepsAWarnOrErrorLine(t *testing
 	}
 	require.True(t, reachedTier, "the request reaches the backup tier with no backup left")
 	require.NotContains(t, warnOrError, "no valid backup providers available", "the tier's error is returned without a line")
-	require.NotEmpty(t, warnOrError, "the failure still writes a WARN or ERROR line")
+	require.Equal(t, 1, relayEnds, "the failure is in the request's one relay_end")
 }

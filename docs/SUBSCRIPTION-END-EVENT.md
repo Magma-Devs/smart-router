@@ -108,3 +108,7 @@ two clients sharing one stream; a client that falls behind and an unsubscribe th
 A field or an `end_reason` a reader matches is part of the contract: change it in this document, the
 tests and `schema` together. A new field is added to the list in `subscription_end_test.go` in the
 same change.
+
+The release's [telemetry catalog](METRICS.md#telemetry-catalog) lists the fields this version writes,
+read from the event's marshaller; `TestEventCatalogs_MatchTheirContracts` holds them to
+the Fields table above.
