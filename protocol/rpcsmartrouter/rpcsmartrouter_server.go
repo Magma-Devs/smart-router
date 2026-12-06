@@ -353,7 +353,7 @@ func (rpcss *RPCSmartRouterServer) ServeRPCRequests(
 		},
 		OnNewBlock: func(endpointURL string, fromBlock, toBlock int64) {
 			utils.FormatTrace("endpoint ChainTracker detected new block",
-				utils.LogAttr("endpoint", endpointURL),
+				utils.LogAttr("endpoint", metrics.NodeLogName("", endpointURL)),
 				utils.LogAttr("fromBlock", fromBlock),
 				utils.LogAttr("toBlock", toBlock),
 			)
@@ -362,7 +362,7 @@ func (rpcss *RPCSmartRouterServer) ServeRPCRequests(
 		},
 		OnFork: func(endpointURL string, blockNum int64) {
 			utils.FormatWarning("endpoint ChainTracker detected fork", nil,
-				utils.LogAttr("endpoint", endpointURL),
+				utils.LogAttr("endpoint", metrics.NodeLogName("", endpointURL)),
 				utils.LogAttr("blockNum", blockNum),
 			)
 		},
@@ -2453,6 +2453,7 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 	if err != nil && (relayProcessor == nil || !relayProcessor.HasResults()) {
 		// we can't send anymore, and we don't have any responses
 		cause = err
+		writeNoProvidersForAddon(err)
 
 		// A request-time cross-validation fail-fast (capacity/diversity check that aborts before any relay
 		// completes) produces no RelayResult, so the structured failure-reason header would otherwise be
@@ -4410,11 +4411,11 @@ func (rpcss *RPCSmartRouterServer) filterEndpointsByConsistencyWithLag(
 			}
 			utils.FormatInfo("skipping consistency validation because endpoint latest block is unknown",
 				utils.LogAttr("endpoint", endpointAddress),
-				utils.LogAttr("endpointURL", endpointURL),
+				utils.LogAttr("endpointURL", metrics.NodeLogName(endpointAddress, endpointURL)),
 				utils.LogAttr("chainTip", chainTip),
 				utils.LogAttr("requestedBlock", reqBlock),
 				utils.LogAttr("trackerState", trackerState),
-				utils.LogAttr("trackerLastError", trackerLastError),
+				utils.LogAttr("trackerLastError", metrics.NodeText(trackerLastError, "", endpointURL)),
 				utils.LogAttr("GUID", ctx),
 			)
 			validSessions[endpointAddress] = sessionInfo
@@ -5100,7 +5101,7 @@ func runProbeCycleCore(
 			reasons = append(reasons, string(rec.Reason))
 		}
 		utils.FormatDebug("probe re-enabled a url but its provider stays blocked: a state reason still holds the url out",
-			utils.LogAttr("endpoint", target.Endpoint.NetworkAddress),
+			utils.LogAttr("endpoint", metrics.NodeLogName(target.ProviderAddress, target.Endpoint.NetworkAddress)),
 			utils.LogAttr("provider", target.ProviderAddress),
 			utils.LogAttr("state_reasons", reasons),
 		)
@@ -5136,14 +5137,14 @@ func runProbeCycleCore(
 			// sample, as a held-off url is, rather than feeding the provider availability 0.
 			if obs.LastPollNoDefinition {
 				utils.FormatDebug("probe leaves an endpoint with no method definition out of its provider's sample",
-					utils.LogAttr("endpoint", ep.Endpoint.NetworkAddress),
+					utils.LogAttr("endpoint", metrics.NodeLogName(ep.ProviderAddress, ep.Endpoint.NetworkAddress)),
 					utils.LogAttr("provider", ep.ProviderAddress),
 				)
 				continue
 			}
 			if readyAt := relayHoldoff().URLReadyAt(ep.HoldoffKey, ep.Endpoint.NetworkAddress); !readyAt.IsZero() {
 				utils.FormatDebug("probe leaves a rate-limited endpoint out of its provider's sample",
-					utils.LogAttr("endpoint", ep.Endpoint.NetworkAddress),
+					utils.LogAttr("endpoint", metrics.NodeLogName(ep.ProviderAddress, ep.Endpoint.NetworkAddress)),
 					utils.LogAttr("provider", ep.ProviderAddress),
 					utils.LogAttr("held_off_until", readyAt),
 				)
@@ -5537,8 +5538,8 @@ func (rpcss *RPCSmartRouterServer) ensureEndpointChainTracker(
 	// tracker would never match — silently dropping the first relay's tip. The poll loop stays
 	// async, so dispatch is not blocked on the network.
 	if _, err := rpcss.endpointChainTrackerManager.GetOrCreateTracker(providerName, endpoint, directConnection); err != nil {
-		utils.FormatWarning("failed to create ChainTracker for endpoint", err,
-			utils.LogAttr("endpoint", endpointURL),
+		utils.FormatWarning("failed to create ChainTracker for endpoint", metrics.NodeError(err, providerName, endpointURL),
+			utils.LogAttr("endpoint", metrics.NodeLogName(providerName, endpointURL)),
 		)
 		return
 	}
@@ -5697,13 +5698,6 @@ func (rpcss *RPCSmartRouterServer) reconcileChainTrackers(ctx context.Context, f
 		missing = append(missing, ep)
 	}
 
-	if firstPass {
-		utils.FormatInfo("initializing ChainTrackers for direct RPC endpoints",
-			utils.LogAttr("count", len(endpoints)),
-			utils.LogAttr("chainID", chainID),
-		)
-	}
-
 	createdURLs := make([]string, 0, len(missing))
 	for i, ep := range missing {
 		select {
@@ -5727,8 +5721,8 @@ func (rpcss *RPCSmartRouterServer) reconcileChainTrackers(ctx context.Context, f
 
 		_, err := rpcss.endpointChainTrackerManager.GetOrCreateTracker(ep.ProviderAddress, ep.Endpoint, ep.DirectConnection)
 		if err != nil {
-			utils.FormatWarning("failed to initialize ChainTracker", err,
-				utils.LogAttr("endpoint", ep.Endpoint.NetworkAddress),
+			utils.FormatWarning("failed to initialize ChainTracker", metrics.NodeError(err, ep.ProviderAddress, ep.Endpoint.NetworkAddress),
+				utils.LogAttr("endpoint", metrics.NodeLogName(ep.ProviderAddress, ep.Endpoint.NetworkAddress)),
 				utils.LogAttr("provider", ep.ProviderAddress),
 			)
 			failed++
@@ -5742,7 +5736,7 @@ func (rpcss *RPCSmartRouterServer) reconcileChainTrackers(ctx context.Context, f
 			continue
 		}
 		created++
-		createdURLs = append(createdURLs, ep.Endpoint.NetworkAddress)
+		createdURLs = append(createdURLs, metrics.NodeLogName(ep.ProviderAddress, ep.Endpoint.NetworkAddress))
 	}
 
 	switch {
@@ -6928,7 +6922,9 @@ func (rpcss *RPCSmartRouterServer) sendRelayToEndpoint(
 	if err != nil {
 		if errors.Is(err, routersession.PairingListEmptyError) {
 			if addon != "" {
-				return outOfProviders(utils.FormatError("No Providers For Addon", err, utils.LogAttr("addon", addon), utils.LogAttr("extensions", extensions), utils.LogAttr("userIp", userData.ConsumerIp), utils.LogAttr("GUID", ctx)))
+				// Each selection attempt returns it; the request writes it once, when it ends on it
+				// with no reply (SendParsedRelay).
+				return outOfProviders(newNoProvidersForAddonError(err, utils.LogAttr("addon", addon), utils.LogAttr("extensions", extensions), utils.LogAttr("userIp", userData.ConsumerIp), utils.LogAttr("GUID", ctx)))
 			} else if len(extensions) > 0 && relayProcessor.GetAllowSessionDegradation() { // if we have no providers for that extension, use a regular provider, otherwise return the extension results
 				sessions, err = rpcss.sessionManager.GetSessions(ctx, numOfEndpoints, chainlib.GetComputeUnits(protocolMessage), usedProviders, reqBlock, addon, []*spectypes.Extension{}, chainlib.GetStateful(protocolMessage), virtualEpoch, stickiness, selectedProvider, sessionOpts)
 				if err != nil {

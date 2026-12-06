@@ -1649,7 +1649,7 @@ func (rp *RelayProcessor) buildFailureResult(protocolErrors []RelayError) (*comm
 			returnedResult = &replyErr.Response.RelayResult
 		}
 		// MAG-4218, MAG-4481: hand the listener the upstream's own answer (status + body, as is,
-		// a 429 included), or the leaf cause with a 502 (504 for a timeout) when no upstream
+		// a 429 included), or the kind of failure with a 502 (504 for a timeout) when no upstream
 		// answered.
 		//
 		// Copy before stamping: returnedResult aliases the STORED RelayResult (the assignment above
