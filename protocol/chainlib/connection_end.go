@@ -118,7 +118,7 @@ func connectionCloseOf(readLoopEnded bool, readErr error, routerClosed *routerCl
 	if clientSocketReset(readErr) {
 		return connectionCloseClient, websocket.CloseAbnormalClosure
 	}
-	if writeFailed {
+	if writeFailed || replyWriteFailed(readErr) {
 		return connectionCloseWriteFailed, 0
 	}
 	return connectionCloseReadError, 0
@@ -131,6 +131,14 @@ func connectionCloseOf(readLoopEnded bool, readErr error, routerClosed *routerCl
 func clientSocketReset(readErr error) bool {
 	var opErr *net.OpError
 	return errors.As(readErr, &opErr) && opErr.Op == "read" && errors.Is(opErr.Err, syscall.ECONNRESET)
+}
+
+// replyWriteFailed reports whether the read ended with a write's failure. The library answers a
+// client's ping from inside the read, and when that reply cannot be written, to a client that is
+// gone, the read returns the write's error.
+func replyWriteFailed(readErr error) bool {
+	var opErr *net.OpError
+	return errors.As(readErr, &opErr) && opErr.Op == "write"
 }
 
 // connectionEnd is the event's fields. Every one is the router's own: an id it made, the listener's

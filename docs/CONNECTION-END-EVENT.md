@@ -81,8 +81,7 @@ decides on more than one, the first is reported, since one close frame ends a co
 
 A reset is `client_closed` when the read itself fails with it. The router answers a client's ping
 from inside the read, and when that reply cannot be written because the client is gone, the read
-ends with the write's error instead: `write_failed` when the connection's writer failed too,
-`read_error` otherwise.
+ends with the write's error instead: that is `write_failed`, a frame the router could not write.
 
 ## Tests
 

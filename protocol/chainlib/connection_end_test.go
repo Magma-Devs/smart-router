@@ -421,8 +421,8 @@ func TestConnectionCloseOf_FirstRuleWins(t *testing.T) {
 		{name: "a reset", readLoopEnded: true, readErr: reset, reason: "client_closed", code: 1006},
 		{name: "a failed write", readLoopEnded: true, readErr: timeout, writeFailed: true, reason: "write_failed"},
 		{name: "a ping's reply that failed is a failed write when the writer failed too", readLoopEnded: true, readErr: replyReset, writeFailed: true, reason: "write_failed"},
-		{name: "a ping's reply that failed with a reset is not the read's reset", readLoopEnded: true, readErr: replyReset, reason: "read_error"},
-		{name: "a ping's reply that failed with a broken pipe is not the read's reset", readLoopEnded: true, readErr: replyBrokenPipe, reason: "read_error"},
+		{name: "a ping's reply that failed with a reset is a failed write, not the read's reset", readLoopEnded: true, readErr: replyReset, reason: "write_failed"},
+		{name: "a ping's reply that failed with a broken pipe is a failed write", readLoopEnded: true, readErr: replyBrokenPipe, reason: "write_failed"},
 		{name: "any other read error", readLoopEnded: true, readErr: timeout, reason: "read_error"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
