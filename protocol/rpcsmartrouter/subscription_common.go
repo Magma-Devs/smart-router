@@ -745,13 +745,13 @@ func (se *subscriptionEndpoints) selectFromTiers(ctx context.Context, primary, b
 // attempt one connection try while another endpoint is left to try (on gRPC,
 // withDialGivingUpOnFailure); the last attempt waits for the node as a restore does, so a node that
 // comes back within the connect timeout still takes the subscription. An endpoint that drops
-// packets costs the pool's dial timeout (30 s) per attempt. On WebSocket, a node that accepts the
-// connection and never answers the subscribe holds the attempt until the connection's liveness
-// check ends it: about 90 s when the node stops answering pings too, with no bound while it keeps
-// answering them. A WebSocket client's connection reads nothing else meanwhile, since the
-// subscribe runs on its read loop. ctx ends a walk mid-way only where the client's context ends
-// while the client is still subscribing: a gRPC stream's does, a WebSocket connection's ends only
-// after its read loop has returned.
+// packets costs the pool's dial timeout (30 s) per attempt. On WebSocket that timeout is the
+// attempt's one budget, for the dial and then the node's answer to the subscribe (subscribeWithin),
+// so a node that accepts the connection and never answers the subscribe costs the attempt what the
+// dial left of it, and a walk over n such nodes up to n budgets. A WebSocket client's connection
+// reads nothing else meanwhile, since the subscribe runs on its read loop. ctx ends a walk mid-way
+// only where the client's context ends while the client is still subscribing: a gRPC stream's
+// does, a WebSocket connection's ends only after its read loop has returned.
 //
 // A subscribe used to try the one endpoint only, so a single refused connect failed it while
 // a healthy primary or backup went untried, until re-verification demoted the dead endpoint
