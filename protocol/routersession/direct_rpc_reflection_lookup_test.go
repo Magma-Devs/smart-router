@@ -127,7 +127,7 @@ func TestReflectionSnapshot_ALookupThatDisagreesWithTheSnapshotAddsNothing(t *te
 		services: map[string]*desc.ServiceDescriptor{
 			"x.S1": wrappedService(t, serviceFileImporting(t, "S1", heldPayload, ".x.P"), "x.S1"),
 		},
-	})
+	}, "")
 	require.NoError(t, err)
 	var lookups atomic.Int32
 	answer := wrapperOver(t, payloadBuild(t, "new_value"))

@@ -1170,7 +1170,7 @@ func (csm *ConsumerSessionManager) closePurgedUnusedPairingsConnections(pairingP
 					if endpointConnection.connection != nil {
 						utils.FormatTrace("purging connection",
 							utils.LogAttr("providerAddr", providerAddr),
-							utils.LogAttr("endpoint", endpoint.NetworkAddress),
+							utils.LogAttr("endpoint", metrics.NodeLogName(providerAddr, endpoint.NetworkAddress)),
 						)
 						endpointConnection.connection.Close()
 					}
@@ -1231,7 +1231,7 @@ func (csm *ConsumerSessionManager) probeProvider(ctx context.Context, consumerSe
 				// For direct RPC, we handle this case above
 				consumerSessionsWithProvider.Lock.Lock()
 				defer consumerSessionsWithProvider.Lock.Unlock()
-				return utils.FormatError("returned nil client in endpoint", nil, utils.Attribute{Key: "consumerSessionWithProvider", Value: consumerSessionsWithProvider})
+				return utils.FormatError("returned nil client in endpoint", nil, utils.Attribute{Key: "provider", Value: providerAddress})
 			}
 			client := endpointAndConnection.chosenEndpointConnection.Client
 			probeReq := &pairingtypes.ProbeRequest{
@@ -1248,7 +1248,13 @@ func (csm *ConsumerSessionManager) probeProvider(ctx context.Context, consumerSe
 
 			relayLatency := time.Since(relaySentTime)
 			if err != nil {
-				return utils.FormatError("probe call error", err, utils.Attribute{Key: "provider", Value: providerAddress})
+				nodeURL := ""
+				if endpointAndConnection.endpoint != nil {
+					nodeURL = endpointAndConnection.endpoint.NetworkAddress
+				}
+				return utils.FormatError("probe call error", metrics.NodeError(err, providerAddress, nodeURL),
+					utils.Attribute{Key: "provider", Value: providerAddress},
+					utils.Attribute{Key: "endpoint", Value: metrics.NodeLogName(providerAddress, nodeURL)})
 			}
 			providerGuid := probeResp.GetGuid()
 			if providerGuid != guid {
@@ -1322,7 +1328,7 @@ func (csm *ConsumerSessionManager) probeDirectRPCEndpoints(
 		if !endpoint.IsUsable() {
 			utils.FormatDebug("Direct RPC endpoint is not usable, skipping probe",
 				utils.LogAttr("provider", providerAddress),
-				utils.LogAttr("endpoint", endpoint.NetworkAddress),
+				utils.LogAttr("endpoint", metrics.NodeLogName(providerAddress, endpoint.NetworkAddress)),
 			)
 			continue
 		}
@@ -1344,7 +1350,7 @@ func (csm *ConsumerSessionManager) probeDirectRPCEndpoints(
 			if DebugProbesEnabled() {
 				utils.FormatDebug("Direct RPC endpoint probe (no health gate)",
 					utils.LogAttr("provider", providerAddress),
-					utils.LogAttr("url", conn.GetURL()),
+					utils.LogAttr("endpoint", metrics.NodeLogName(providerAddress, conn.GetURL())),
 					utils.LogAttr("protocol", conn.GetProtocol()),
 				)
 			}
@@ -2393,7 +2399,7 @@ func (csm *ConsumerSessionManager) GetSessions(ctx context.Context, wantedProvid
 					}
 					utils.FormatInfo("last chance: nothing else can serve, lending an out-of-rotation endpoint for this request",
 						utils.LogAttr("provider", providerAddress),
-						utils.LogAttr("endpoint", endpoint.endpoint.NetworkAddress),
+						utils.LogAttr("endpoint", metrics.NodeLogName(providerAddress, endpoint.endpoint.NetworkAddress)),
 						utils.LogAttr("disable_reason", string(snap.DisableReason)),
 						utils.LogAttr("disabled_for", time.Since(snap.DisabledAt).String()),
 						utils.LogAttr("GUID", ctx),
@@ -3000,7 +3006,7 @@ func (csm *ConsumerSessionManager) filterRateLimitedProviders(ctx context.Contex
 		return validAddresses
 	}
 	if readyChoosable > 0 {
-		utils.FormatInfo("rate-limit hold-off: skipping held-off providers",
+		utils.FormatDebug("rate-limit hold-off: skipping held-off providers",
 			utils.LogAttr("held", heldCount),
 			utils.LogAttr("ready", readyChoosable),
 			utils.LogAttr("GUID", ctx),
@@ -3518,7 +3524,7 @@ func (csm *ConsumerSessionManager) getValidConsumerSessionsWithProviderFromBacku
 	csm.lock.RLock()
 	defer csm.lock.RUnlock()
 
-	utils.FormatInfo("[BackupProviders] Static providers exhausted — entering backup fallback",
+	utils.FormatDebug("[BackupProviders] Static providers exhausted — entering backup fallback",
 		utils.LogAttr("ignored_providers", ignoredProviders.providers),
 		utils.LogAttr("backup_pool_size", len(csm.backupProviders)),
 		utils.LogAttr("GUID", ctx),
@@ -3542,19 +3548,11 @@ func (csm *ConsumerSessionManager) getValidConsumerSessionsWithProviderFromBacku
 	// Get valid backup provider addresses that support the required addon and extensions
 	backupProviderAddresses := csm.eligibleBackupAddresses(addon, extensions, relayRoute, ignoredProviders.providers, ctx)
 
+	// No backup serves the request: the error is built without a line. Every caller reads it into a
+	// debug line of its own, and an add-on request that ends unserved writes `No Providers For Addon`.
 	if len(backupProviderAddresses) == 0 {
-		utils.FormatInfo("[BackupProviders] No eligible backup providers after filtering (all ignored or addon mismatch)",
-			utils.LogAttr("ignored_providers", ignoredProviders.providers),
-			utils.LogAttr("GUID", ctx),
-		)
-		return nil, utils.FormatError("no valid backup providers available", nil, utils.LogAttr("GUID", ctx))
+		return nil, utils.FormatErrorSilent("no valid backup providers available", nil, utils.LogAttr("GUID", ctx))
 	}
-
-	utils.FormatInfo("[BackupProviders] Asking optimizer to select from backup candidates",
-		utils.LogAttr("candidates", backupProviderAddresses),
-		utils.LogAttr("candidate_count", len(backupProviderAddresses)),
-		utils.LogAttr("GUID", ctx),
-	)
 
 	// Ask the optimizer for one backup at a time by QoS score, up to wantedCount: ChooseUpstream
 	// always returns exactly one address (a weighted-random pick, not a ranked list — despite its own
@@ -3601,7 +3599,7 @@ func (csm *ConsumerSessionManager) getValidConsumerSessionsWithProviderFromBacku
 		}
 	}
 
-	utils.FormatInfo("[BackupProviders] Optimizer selected backup providers",
+	utils.FormatDebug("[BackupProviders] Optimizer selected backup providers",
 		utils.LogAttr("selected", selectedAddresses),
 		utils.LogAttr("wanted", wantedCount),
 		utils.LogAttr("candidates_considered", backupProviderAddresses),
