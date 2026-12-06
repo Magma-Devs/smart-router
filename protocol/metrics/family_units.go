@@ -1,9 +1,13 @@
 package metrics
 
 // FamilyUnits is the unit of every family this package builds: the SmartRouterMetricsManager's,
-// smartrouter_errors_total and the spec-rows counters. A family added to any of them gets its row; the telemetry
-// catalog's test fails on a family without one and on a row no family has.
+// smartrouter_errors_total, the spec-rows counters and the metrics page's own, which the client
+// library names. A family added to any of them gets its row; the telemetry catalog's test fails on
+// a family without one and on a row no family has.
 var FamilyUnits = map[string]FamilyUnit{
+	"promhttp_metric_handler_errors_total":                      Unitless(UnitlessCount),
+	"promhttp_metric_handler_requests_in_flight":                Unitless(UnitlessCount),
+	"promhttp_metric_handler_requests_total":                    Unitless(UnitlessCount),
 	"rpc_endpoint_end_to_end_latency_milliseconds":              Measured(UnitMilliseconds),
 	"rpc_endpoint_fetch_block_fails":                            Unitless(UnitlessCount),
 	"rpc_endpoint_fetch_block_success":                          Unitless(UnitlessCount),

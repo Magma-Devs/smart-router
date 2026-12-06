@@ -76,6 +76,21 @@ func TestSuffixUnit(t *testing.T) {
 	}
 }
 
+// SortMetrics orders by name, and the rows of one name by component, whatever order they arrive in.
+func TestSortMetrics_OrdersOneNameByComponent(t *testing.T) {
+	rows := []Metric{
+		{Name: "t_b", Component: "router"},
+		{Name: "t_a", Component: "router"},
+		{Name: "t_a", Component: "cache"},
+	}
+	SortMetrics(rows)
+	require.Equal(t, []Metric{
+		{Name: "t_a", Component: "cache"},
+		{Name: "t_a", Component: "router"},
+		{Name: "t_b", Component: "router"},
+	}, rows)
+}
+
 // The recorder keeps what it is given and refuses a duplicate, as a registry does.
 func TestRecorder_KeepsWhatItRegisters(t *testing.T) {
 	recorder := NewRecorder()

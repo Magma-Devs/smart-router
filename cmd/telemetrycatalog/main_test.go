@@ -19,6 +19,7 @@ import (
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/stretchr/testify/require"
 
 	"github.com/magma-Devs/smart-router/ecosystem/cache"
@@ -97,15 +98,15 @@ func TestEveryFamilyDeclaresItsUnit(t *testing.T) {
 // with MustRegister, which panics on a second run (-count).
 var startRegistrations sync.Once
 
-// requires is what registration says. After the registrations the processes' starts make under no
-// condition (the package inits, then those TestStartRegistersUnconditionally pins), a fresh copy of
-// a source's collectors is already on the default registry exactly when its row requires nothing.
-// A source registered only under a setting must name it.
+// requires is what registration says. After the registrations the processes' starts make whenever
+// they serve metrics (the package inits, then those TestStartRegistersUnconditionally pins, each
+// with a listen address), a fresh copy of a source's collectors is already on the default registry
+// exactly when its row requires nothing. A source registered only under a setting must name it.
 func TestRequiresMatchesRegistration(t *testing.T) {
 	startRegistrations.Do(func() {
 		metrics.InitErrorMetrics()
 		metrics.InitSpecRowsMetrics()
-		require.NotNil(t, metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{}))
+		require.NotNil(t, metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{NetworkAddress: "127.0.0.1:0"}))
 		require.NotNil(t, cache.NewCacheMetricsServer("127.0.0.1:0"))
 	})
 
@@ -169,14 +170,30 @@ func TestStartRegistersUnconditionally(t *testing.T) {
 }
 
 // The catalog is complete: every family a non-test file of this module builds with a
-// prometheus.New* call is in it, and nothing else is. A file that builds collectors and is not a
-// source of cmd/telemetrycatalog fails here, with the family's name.
+// prometheus.New* call is in it, and nothing else is but what the client library builds for a
+// source marked library. A file that builds collectors and is not a source of cmd/telemetrycatalog
+// fails here, with the family's name.
 func TestCatalogNamesEveryRegisteredFamily(t *testing.T) {
 	catalog, err := buildCatalog()
 	require.NoError(t, err)
 	inCatalog := map[string]bool{}
 	for _, metric := range catalog.Metrics {
 		inCatalog[metric.Name] = true
+	}
+	fromLibrary := map[string]bool{}
+	for _, source := range sources {
+		if !source.library {
+			continue
+		}
+		collectors, err := source.collectors()
+		require.NoError(t, err)
+		for _, collector := range collectors {
+			described, err := telemetrycatalog.Describe(collector, source.component)
+			require.NoError(t, err)
+			for _, metric := range described {
+				fromLibrary[metric.Name] = true
+			}
+		}
 	}
 
 	nameLiteral := regexp.MustCompile(`Name:\s+"([a-zA-Z_:][a-zA-Z0-9_:]*)"`)
@@ -196,9 +213,46 @@ func TestCatalogNamesEveryRegisteredFamily(t *testing.T) {
 	}
 	for name := range inCatalog {
 		_, found := inCode[name]
-		require.True(t, found, "the catalog lists %s, which no prometheus.New* call in the module names", name)
+		require.True(t, found || fromLibrary[name], "the catalog lists %s, which no prometheus.New* call in the module names", name)
+		require.False(t, found && fromLibrary[name], "%s is named in the module, yet a source marked library builds it", name)
 	}
-	t.Logf("%d families", len(inCatalog))
+	t.Logf("%d families in %d rows, %d of them the client library's", len(inCatalog), len(catalog.Metrics), len(fromLibrary))
+}
+
+// The catalog names every family the router's page serves when it starts, the client library's own
+// among them, which no Name literal of this module carries. A manager built with a listen address,
+// as Start builds it, on a registry holding what the default registry holds, gathers no family
+// outside the catalog's router rows but go_* and process_*.
+func TestCatalogNamesEveryFamilyOnTheRoutersPage(t *testing.T) {
+	catalog, err := buildCatalog()
+	require.NoError(t, err)
+	inCatalog := map[string]bool{}
+	for _, metric := range catalog.Metrics {
+		if metric.Component == "router" {
+			inCatalog[metric.Name] = true
+		}
+	}
+
+	registry := prometheus.NewRegistry()
+	registry.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
+	require.NotNil(t, metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{NetworkAddress: "127.0.0.1:0", Registry: registry}))
+	families, err := registry.Gather()
+	require.NoError(t, err)
+
+	var served, missing []string
+	for _, family := range families {
+		name := family.GetName()
+		if strings.HasPrefix(name, "go_") || strings.HasPrefix(name, "process_") {
+			continue
+		}
+		served = append(served, name)
+		if !inCatalog[name] {
+			missing = append(missing, name)
+		}
+	}
+	require.Contains(t, served, "promhttp_metric_handler_errors_total", "the manager under test serves the metrics page")
+	require.Empty(t, missing, "the router's page serves families the catalog lacks: add the place that registers them to sources in cmd/telemetrycatalog")
+	t.Logf("%d families on the page at start, %d of them outside go_* and process_*", len(families), len(served))
 }
 
 // Every declared event the router writes (utils.LogEvent) is in the catalog, and nothing else is.

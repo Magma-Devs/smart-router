@@ -69,6 +69,67 @@
       "notes": ""
     },
     {
+      "name": "promhttp_metric_handler_errors_total",
+      "type": "counter",
+      "help": "Total number of internal errors encountered by the promhttp metric handler.",
+      "labels": [
+        "cause"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "promhttp_metric_handler_requests_in_flight",
+      "type": "gauge",
+      "help": "Current number of scrapes being served.",
+      "labels": [],
+      "unit": "",
+      "unitless": "count",
+      "component": "cache",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "promhttp_metric_handler_requests_in_flight",
+      "type": "gauge",
+      "help": "Current number of scrapes being served.",
+      "labels": [],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "promhttp_metric_handler_requests_total",
+      "type": "counter",
+      "help": "Total number of scrapes by HTTP status code.",
+      "labels": [
+        "code"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "cache",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "promhttp_metric_handler_requests_total",
+      "type": "counter",
+      "help": "Total number of scrapes by HTTP status code.",
+      "labels": [
+        "code"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
       "name": "rpc_endpoint_end_to_end_latency_milliseconds",
       "type": "histogram",
       "help": "Distribution of end-to-end relay latency for this RPC endpoint by function in milliseconds. Use histogram_quantile() for percentiles.",

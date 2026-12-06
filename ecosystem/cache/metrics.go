@@ -39,7 +39,7 @@ func NewCacheMetricsServer(listenAddress string) *CacheMetrics {
 	// exposing heap/goroutine dumps and CPU profiling (a DoS lever) on this
 	// listener. An explicit mux serves only the routes we register here.
 	mux := http.NewServeMux()
-	mux.Handle("/metrics", promhttp.Handler())
+	mux.Handle("/metrics", newMetricsPageHandler(prometheus.DefaultRegisterer, prometheus.DefaultGatherer))
 	go func() {
 		utils.FormatInfo("prometheus endpoint listening", utils.Attribute{Key: "Listen Address", Value: listenAddress})
 		http.ListenAndServe(listenAddress, mux) //nolint:errcheck
@@ -87,13 +87,30 @@ func MetricCollectors() []prometheus.Collector {
 	return newCacheMetrics().collectors()
 }
 
-// MetricUnits is the unit of each family MetricCollectors builds, for the telemetry catalog.
+// MetricUnits is the unit of each family the cache server registers, for the telemetry catalog:
+// those MetricCollectors builds and its metrics page's own, which the client library names.
 var MetricUnits = map[string]metrics.FamilyUnit{
 	"cache_total_hits":    metrics.Unitless(metrics.UnitlessCount),
 	"cache_total_misses":  metrics.Unitless(metrics.UnitlessCount),
 	"cache_total_expired": metrics.Unitless(metrics.UnitlessCount),
 	"cache_current_size":  metrics.Unitless(metrics.UnitlessCount),
 	"cache_api_specifics": metrics.Unitless(metrics.UnitlessCount),
+
+	"promhttp_metric_handler_requests_in_flight": metrics.Unitless(metrics.UnitlessCount),
+	"promhttp_metric_handler_requests_total":     metrics.Unitless(metrics.UnitlessCount),
+}
+
+// newMetricsPageHandler serves /metrics as promhttp.Handler() does, from the given registry. The
+// client library registers the page's scrape counter and in-flight gauge on registerer; with no
+// registry in the handler's options it registers no error counter.
+func newMetricsPageHandler(registerer prometheus.Registerer, gatherer prometheus.Gatherer) http.Handler {
+	return promhttp.InstrumentMetricHandler(registerer, promhttp.HandlerFor(gatherer, promhttp.HandlerOpts{}))
+}
+
+// RegisterMetricsPage registers on registerer what the cache server's metrics page registers for
+// itself, for the telemetry catalog.
+func RegisterMetricsPage(registerer prometheus.Registerer) {
+	newMetricsPageHandler(registerer, prometheus.NewRegistry())
 }
 
 func (c *CacheMetrics) addHit() {

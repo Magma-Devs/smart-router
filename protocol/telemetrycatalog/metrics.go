@@ -183,8 +183,13 @@ func SuffixUnit(name string) string {
 	return ""
 }
 
-// SortMetrics orders families by name, so the file's order is stable whatever the registration
-// order.
+// SortMetrics orders families by name, and the rows of a family both processes serve by component,
+// so the file's order is stable whatever the registration order.
 func SortMetrics(metrics []Metric) {
-	sort.Slice(metrics, func(i, j int) bool { return metrics[i].Name < metrics[j].Name })
+	sort.Slice(metrics, func(i, j int) bool {
+		if metrics[i].Name != metrics[j].Name {
+			return metrics[i].Name < metrics[j].Name
+		}
+		return metrics[i].Component < metrics[j].Component
+	})
 }

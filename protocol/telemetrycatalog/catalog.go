@@ -29,7 +29,8 @@ type Catalog struct {
 	ErrorCodes []ErrorCode `json:"error_codes"`
 }
 
-// Metric is one registered metric family.
+// Metric is one metric family as one process registers it: a family both processes register has a
+// row for each.
 type Metric struct {
 	Name string `json:"name"`
 	// Type is counter, gauge, histogram or summary.
