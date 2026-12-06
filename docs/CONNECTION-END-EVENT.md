@@ -44,7 +44,7 @@ Not written for: an upgrade the per-client connection limit refuses (the router 
 | `chain` | string | always | The listener's chain, as the spec names it: `ETH1`, `COSMOSHUB`. |
 | `api_interface` | string | always | The listener's interface: `jsonrpc` or `tendermintrpc`. |
 | `close_reason` | string | always | Why the connection ended; see [close_reason](#close_reason). |
-| `close_code` | number | when a close frame ended the connection | The WebSocket close code of that frame: the client's when `close_reason` is `client_closed`, the router's otherwise. Absent on `write_failed`, `read_error` and `router_error`. |
+| `close_code` | number | when a close frame ended the connection, or the client's socket ended or was reset without one | The WebSocket close code of that frame: the client's when `close_reason` is `client_closed`, the router's otherwise. `1006` when the client's socket ended or was reset without a close frame: the code the WebSocket protocol keeps for a connection that ends without one, which no frame carries. Absent on `write_failed`, `read_error` and `router_error`. |
 | `duration_ms` | number | always | Milliseconds from the router starting to serve the connection to the event. |
 | `frames` | number | always | The frames the client sent. Each one the rate limit did not refuse is a relay with a `relay_end` of its own. |
 | `rate_limited` | number | always | The frames the connection's rate limit refused (`--rate-limit-websocket-requests-per-connection`, or the connection's `x-router-websocket-rate-limit` header). They are answered with the rate-limit error and are not relays: no `relay_end` is written for them, and this is their only record. |
@@ -62,19 +62,34 @@ The first rule that applies wins.
 | `client_too_slow` | `1013` | The client fell behind a subscription's pushes; the router dropped it and closed the connection so that it reconnects and subscribes again. |
 | `subscription_lost` | `1013` | The router lost a subscription of the connection upstream and could not restore it, and closed the connection for the same reason. |
 | `server_shutdown` | `1001` | The router is shutting down. |
-| `client_closed` | the client's code; `1006` when its socket ended without a close frame | The client closed the connection, or its socket ended. |
+| `client_closed` | the client's code; `1006` when its socket ended or was reset without a close frame | The client ended the connection: it sent a close frame, or its socket ended or was reset without one. See [client_closed](#client_closed). |
 | `write_failed` | absent | A frame could not be written to the client: it stopped reading and the write deadline passed (`--websocket-write-timeout`), or the write failed outright. |
 | `read_error` | absent | The read failed in any other way, such as bytes that are not a WebSocket frame. |
 
 `idle_timeout`, `client_too_slow` and `subscription_lost` are closes the router decided on; when it
 decides on more than one, the first is reported, since one close frame ends a connection.
 
+### client_closed
+
+`client_closed` is one of three ends:
+
+| The client | The router's read returns | `close_code` |
+| --- | --- | --- |
+| sent a close frame | that frame | the frame's code, `1000` from a client that closes normally; `1005` when the frame carries none |
+| ended its socket without a close frame (a TCP FIN), between frames or inside one | the end of the stream | `1006` |
+| had its socket reset (a TCP RST): a client process killed with data unread, a load balancer that resets the flow | a connection reset | `1006` |
+
+A reset is `client_closed` when the read itself fails with it. The router answers a client's ping
+from inside the read, and when that reply cannot be written because the client is gone, the read
+ends with the write's error instead: `write_failed` when the connection's writer failed too,
+`read_error` otherwise.
+
 ## Tests
 
 `protocol/chainlib/connection_end_test.go` drives a listener over a real connection through each
-`close_reason` but `router_error`, and checks each event against the field list above: a field
-outside it fails the test. `TestConnectionCloseOf_FirstRuleWins` pins the order of the rules,
-`router_error` included.
+`close_reason` but `router_error`, `client_closed` by each of its three ends, and checks each event
+against the field list above: a field outside it fails the test.
+`TestConnectionCloseOf_FirstRuleWins` pins the order of the rules, `router_error` included.
 
 ## Changing the contract
 

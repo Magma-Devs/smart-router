@@ -5,11 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -162,6 +165,26 @@ func TestConnectionEnd_ClientGoneWithoutACloseFrame(t *testing.T) {
 	client := dialAs(t, addr, customer, nil)
 
 	require.NoError(t, client.UnderlyingConn().Close())
+
+	event := onlyConnectionEnd(t, read)
+	require.Equal(t, "client_closed", event["close_reason"])
+	require.Equal(t, float64(websocket.CloseAbnormalClosure), event["close_code"])
+	require.Equal(t, float64(0), event["frames"])
+}
+
+// A client whose socket is reset: the kernel fails the read with a reset where a socket that ends
+// gives it the end of the stream. The client still, with the same 1006.
+func TestConnectionEnd_ClientReset(t *testing.T) {
+	const customer = "connection-end-client-reset"
+	read := captureConnectionEnds(t, customer)
+	addr, _ := connectionEndListener(t, newWSRelay(), nil)
+	client := dialAs(t, addr, customer, nil)
+
+	tcp, ok := client.UnderlyingConn().(*net.TCPConn)
+	require.True(t, ok, "the test dials without TLS")
+	// With no linger, Close sends a reset in place of the end of the stream.
+	require.NoError(t, tcp.SetLinger(0))
+	require.NoError(t, tcp.Close())
 
 	event := onlyConnectionEnd(t, read)
 	require.Equal(t, "client_closed", event["close_reason"])
@@ -370,6 +393,12 @@ func TestConnectionCloseOf_FirstRuleWins(t *testing.T) {
 	clientClose := &fasthttpws.CloseError{Code: websocket.CloseNormalClosure}
 	timeout := errors.New("i/o timeout")
 	idle := &routerClose{reason: connectionCloseIdle, code: websocket.CloseNormalClosure}
+	tooSlow := &routerClose{reason: connectionCloseClientTooSlow, code: websocket.CloseTryAgainLater}
+	// A reset as the read returns it, and the two errors the library's reply to a ping returns
+	// through the read when the client is gone: failed writes, which are not the read's reset.
+	reset := &net.OpError{Op: "read", Net: "tcp", Err: os.NewSyscallError("read", syscall.ECONNRESET)}
+	replyReset := &net.OpError{Op: "write", Net: "tcp", Err: os.NewSyscallError("write", syscall.ECONNRESET)}
+	replyBrokenPipe := &net.OpError{Op: "write", Net: "tcp", Err: os.NewSyscallError("write", syscall.EPIPE)}
 
 	for _, tc := range []struct {
 		name          string
@@ -385,7 +414,15 @@ func TestConnectionCloseOf_FirstRuleWins(t *testing.T) {
 		{name: "a close the router decided beats everything after", readLoopEnded: true, readErr: clientClose, routerClosed: idle, shuttingDown: true, writeFailed: true, reason: "idle_timeout", code: 1000},
 		{name: "shutdown beats the client's own close", readLoopEnded: true, readErr: clientClose, shuttingDown: true, writeFailed: true, reason: "server_shutdown", code: 1001},
 		{name: "the client's close beats a failed write", readLoopEnded: true, readErr: clientClose, writeFailed: true, reason: "client_closed", code: 1000},
+		{name: "the idle limit beats a reset", readLoopEnded: true, readErr: reset, routerClosed: idle, writeFailed: true, reason: "idle_timeout", code: 1000},
+		{name: "the router's 1013 close beats a reset", readLoopEnded: true, readErr: reset, routerClosed: tooSlow, writeFailed: true, reason: "client_too_slow", code: 1013},
+		{name: "shutdown beats a reset", readLoopEnded: true, readErr: reset, shuttingDown: true, writeFailed: true, reason: "server_shutdown", code: 1001},
+		{name: "a reset beats a failed write", readLoopEnded: true, readErr: reset, writeFailed: true, reason: "client_closed", code: 1006},
+		{name: "a reset", readLoopEnded: true, readErr: reset, reason: "client_closed", code: 1006},
 		{name: "a failed write", readLoopEnded: true, readErr: timeout, writeFailed: true, reason: "write_failed"},
+		{name: "a ping's reply that failed is a failed write when the writer failed too", readLoopEnded: true, readErr: replyReset, writeFailed: true, reason: "write_failed"},
+		{name: "a ping's reply that failed with a reset is not the read's reset", readLoopEnded: true, readErr: replyReset, reason: "read_error"},
+		{name: "a ping's reply that failed with a broken pipe is not the read's reset", readLoopEnded: true, readErr: replyBrokenPipe, reason: "read_error"},
 		{name: "any other read error", readLoopEnded: true, readErr: timeout, reason: "read_error"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

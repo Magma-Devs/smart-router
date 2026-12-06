@@ -2,8 +2,10 @@ package chainlib
 
 import (
 	"errors"
+	"net"
 	"strconv"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	fasthttpws "github.com/fasthttp/websocket"
@@ -24,7 +26,7 @@ const (
 
 // Why the connection ended.
 const (
-	// The client sent a close frame, or its socket ended without one (close_code 1006).
+	// The client sent a close frame, or its socket ended or was reset without one (close_code 1006).
 	connectionCloseClient = "client_closed"
 	// Nothing crossed the connection for the idle limit; the router closed it with 1000.
 	connectionCloseIdle = "idle_timeout"
@@ -113,10 +115,22 @@ func connectionCloseOf(readLoopEnded bool, readErr error, routerClosed *routerCl
 	if errors.As(readErr, &closeErr) {
 		return connectionCloseClient, closeErr.Code
 	}
+	if clientSocketReset(readErr) {
+		return connectionCloseClient, websocket.CloseAbnormalClosure
+	}
 	if writeFailed {
 		return connectionCloseWriteFailed, 0
 	}
 	return connectionCloseReadError, 0
+}
+
+// clientSocketReset reports whether the read failed because the client's socket was reset, which
+// the kernel reports as an error where a socket that ends gives the end of the stream. Only the
+// read's own failure counts: the library answers a ping from inside the read, and returns that
+// write's failure as the read's error too.
+func clientSocketReset(readErr error) bool {
+	var opErr *net.OpError
+	return errors.As(readErr, &opErr) && opErr.Op == "read" && errors.Is(opErr.Err, syscall.ECONNRESET)
 }
 
 // connectionEnd is the event's fields. Every one is the router's own: an id it made, the listener's
