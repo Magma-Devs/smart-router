@@ -20,8 +20,8 @@ import (
 //     after it, or none at all.
 //   - For the head alone, a place inside a run with no anchor from the run's start up to it also
 //     will do: a url match that reaches across it starts in the scheme or host before it, which
-//     RedactURL keeps, so the text before the place redacts to the start of the whole text's
-//     redaction.
+//     the url pass keeps (RedactURL, redactSchemeLessURL), so the text before the place redacts to
+//     the start of the whole text's redaction.
 //   - Either way, no registered value's form (secretRedactor.covers) and no "[redacted]" mark may run
 //     across the place (cutClear).
 //
@@ -390,8 +390,8 @@ func anchorAt(s string, k int) bool {
 // The byte classes the split points are read by.
 const (
 	// cutSplit: whitespace (the patterns' \s), "," and the braces. Every class the url patterns
-	// match with leaves them out (urlStop, queryStop, the quoted query value's), as do the scheme
-	// and host classes and the repeated-mark pattern, so no url match holds one.
+	// match with leaves them out (urlStop, queryStop, the quoted query values', raw and escaped), as
+	// do the scheme and host classes and the repeated-mark pattern, so no url match holds one.
 	cutSplit = 1 << iota
 	// cutScheme: a byte a scheme is made of, [a-zA-Z0-9+.-].
 	cutScheme

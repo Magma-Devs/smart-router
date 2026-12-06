@@ -296,9 +296,9 @@ func PreflightValidateCrossValidationConfig(v *viper.Viper, endpoints []*routers
 
 // validatePolicyEndpoints rejects every policy that governs requests (see governsRequests) whose chain-id
 // and api-interface match none of the endpoints, compared the way a request finds its policy
-// (policyKeyPrefix). It names each by its position in the list as well as its identifiers, because the
-// log redactor mistakes a gRPC method name for a url and hides its method part. A policy that governs
-// nothing does nothing by design, so it is left alone.
+// (policyKeyPrefix). It names each by its position in the list as well as its identifiers, so the error
+// points at the one entry in the configured list. A policy that governs nothing does nothing by design,
+// so it is left alone.
 func validatePolicyEndpoints(cfg CrossValidationConfig, endpoints []*routersession.RPCEndpoint) error {
 	served := make(map[string]struct{}, len(endpoints))
 	servedNames := make([]string, 0, len(endpoints))
@@ -365,9 +365,9 @@ func (r *CrossValidationPolicyResolver) ForbidsCallerCV(chainID, apiInterface, m
 }
 
 // PolicyRef names one configured policy the way the startup errors and the startup log do: by its
-// position in cross-validation.policies (counting from 0) and its method. The position is what survives
-// the log redactor, which mistakes a gRPC method name for a url and prints its method part as [redacted];
-// two policies on one gRPC service would otherwise be indistinguishable in a log line.
+// position in cross-validation.policies (counting from 0) and its method. The position points at the one
+// entry in the configured list, and tells apart two entries that name the same method. A gRPC method's
+// full name survives the log redactor whole (utils.RedactSecrets).
 type PolicyRef struct {
 	Position int
 	Method   string

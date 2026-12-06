@@ -127,14 +127,13 @@ func TestGrpcNodeErrorReply(t *testing.T) {
 			body:       []byte{0x08, 0x2a},
 		},
 		{
-			// The message is written as a log line writes it, and to the url pass a
-			// gRPC method path is a scheme-less url with a path: the method's name is withheld, as
-			// it is in the log line and in the verification row of `smartrouter health` already.
+			// The message is written as a log line writes it. The url pass leaves a gRPC method's
+			// full name whole, so the row names the method the node refused, as the log line does.
 			name:        "a node error",
 			rpcMessage:  grpcMessage,
 			statusCode:  int(codes.Unknown),
 			body:        nodeErrorBody,
-			wantErrText: "gRPC status Unknown: Method /routertest.v1.BlockService/[redacted] is not allowed",
+			wantErrText: "gRPC status Unknown: Method /routertest.v1.BlockService/GetLatestBlock is not allowed",
 		},
 		{
 			// The message is the node's own text, redacted here as a logged one is.

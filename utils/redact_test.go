@@ -58,6 +58,47 @@ func TestRedactSecrets_LeavesNonURLTextAlone(t *testing.T) {
 	}
 }
 
+// A gRPC method's full name, "pkg.Service/Method", reads like a scheme-less url to the url pass: a
+// dotted host and a path. One written as gRPC names one, a lowercase package, a service and a method
+// that start with a capital, and nothing after the method, is left whole. A host with a path that
+// is not that shape is still redacted.
+func TestRedactSecrets_AGRPCMethodNameIsNotAURL(t *testing.T) {
+	withConfiguredSecrets(t)
+	for _, s := range []string{
+		"Method /routertest.v1.BlockService/GetLatestBlock is not allowed",
+		"policy #0 cosmos.bank.v1beta1.Query/Balance",
+		`unknown method "/cosmos.tx.v1beta1.Service/BroadcastTx"`,
+		"/sui.rpc.v2.LedgerService/GetObject: not served",
+		"no endpoint serves cosmos.base.tendermint.v1beta1.Service/GetLatestBlock.",
+		"{method:grpc.health.v1.Health/Check,code:12}",
+		"cosmos.bank.v1beta1.Query/Balance and cosmos.bank.v1beta1.Query/AllBalances",
+		"tendermint.abci.ABCI/Info",
+		"my_pkg.v1.Some_Service/Get_2",
+	} {
+		assert.Equal(t, s, RedactSecrets(s))
+	}
+
+	for _, tc := range []struct{ in, want string }{
+		{"node.example.com/v2/Zp7wNa4Ks8Dj1Fh6", "node.example.com/[redacted]"},
+		{"node.example.com/Zp7wNa4Ks8Dj1Fh6", "node.example.com/[redacted]"},
+		{"//node.example.com/Zp7wNa4Ks8Dj1Fh6", "//node.example.com/[redacted]"},
+		{"NODE.EXAMPLE.COM/Zp7wNa4Ks8Dj1Fh6", "NODE.EXAMPLE.COM/[redacted]"},
+		{"node-1.example.Service/Zp7wNa4Ks8Dj1Fh6", "node-1.example.Service/[redacted]"},
+		{"node.eth-main.Service/Zp7wNa4Ks8Dj1Fh6", "node.eth-main.Service/[redacted]"},
+		{"10.0.0.1/Zp7wNa4Ks8Dj1Fh6", "10.0.0.1/[redacted]"},
+		{"pkg.v1.Service/Method/Zp7wNa4Ks8Dj1Fh6", "pkg.v1.Service/[redacted]"},
+		{"pkg.v1.Service/Method?apikey=Zp7wNa4Ks8Dj1Fh6", "pkg.v1.Service/[redacted]"},
+		{"pkg.v1.Service/Method#Zp7wNa4Ks8Dj1Fh6", "pkg.v1.Service/[redacted]"},
+		{"pkg.v1.Service:443/Method", "pkg.v1.Service:443/[redacted]"},
+		{"pkg.v1.Service/method", "pkg.v1.Service/[redacted]"},
+		{"pkg.v1.service/Method", "pkg.v1.service/[redacted]"},
+		{"pkg.v1.Service/Method.Zp7wNa4Ks8Dj1Fh6", "pkg.v1.Service/[redacted]"},
+		{"https://pkg.v1.Service/Method", "https://pkg.v1.Service/[redacted]"},
+	} {
+		assert.Equal(t, tc.want, RedactSecrets(tc.in), tc.in)
+	}
+}
+
 func TestRedactSecrets_RedactsEmbeddedURLs(t *testing.T) {
 	tests := []struct {
 		name string

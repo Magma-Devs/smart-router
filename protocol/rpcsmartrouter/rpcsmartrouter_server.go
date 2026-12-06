@@ -676,9 +676,7 @@ func validateCrossValidationFleet(resolver *CrossValidationPolicyResolver, chain
 	// its fleet verified); the configured* fields describe the layout the startup guards judged.
 	//
 	// policies and methods count only this endpoint's own policies (PolicyRefs). Each method is named with its
-	// position in cross-validation.policies: the log redactor mistakes a gRPC method name for a url and prints
-	// "cosmos.bank.v1beta1.Query/[redacted]", and the position is what still tells two policies on one
-	// service apart (MAG-3604).
+	// position in cross-validation.policies, which points at the one entry in the configured list (MAG-3604).
 	endpointPolicies := resolver.PolicyRefs(chainID, apiInterface)
 	utils.FormatInfo("cross-validation per-method policies loaded",
 		utils.LogAttr("policies", len(endpointPolicies)),

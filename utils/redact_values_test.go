@@ -2,6 +2,8 @@ package utils
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -198,6 +200,69 @@ func TestRedactSecrets_AQuotedQueryValueDoesNotEndTheURL(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.want, RedactSecrets(tc.in))
 			require.NotContains(t, RedactSecrets(tc.in), "KEY123SECRET")
+		})
+	}
+}
+
+// Go's url.Error writes its url with %q, so a quote in the query comes out escaped, \". The url
+// pass reads an escaped quoted value whole, as it reads a raw one, and the query past it. The errors
+// are a real client's, so a change in how Go writes them fails here.
+func TestRedactSecrets_AnEscapedQuotedQueryValueDoesNotEndTheURL(t *testing.T) {
+	withConfiguredSecrets(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hijacker, ok := w.(http.Hijacker)
+		if !ok {
+			return
+		}
+		if conn, _, err := hijacker.Hijack(); err == nil {
+			conn.Close()
+		}
+	}))
+	defer server.Close()
+	for _, query := range []string{
+		`path="/store/acc/key"&apikey=` + testKey,
+		`query="tx.height=5&tx.hash='AB'"&apikey=` + testKey,
+		`path="/store/acc/key"&data="0x00"&apikey=` + testKey,
+		`path="/store/acc/key"&prove=false;apikey=` + testKey,
+	} {
+		t.Run(query, func(t *testing.T) {
+			_, err := server.Client().Get(server.URL + "/abci_query?" + query)
+			require.Error(t, err)
+			text := err.Error()
+			require.Contains(t, text, `?`+strings.ReplaceAll(query, `"`, `\"`), "Go writes the query's quotes escaped")
+			redacted := RedactSecrets(text)
+			require.True(t, strings.HasPrefix(redacted, `Get "`+server.URL+RedactedURLMark+`": `), redacted)
+			require.NotContains(t, redacted, testKey)
+			require.NotContains(t, ReplaceURLs(text, "[address]"), testKey, "a reply's text drops the whole url")
+		})
+	}
+
+	// The escaped form keeps the raw form's bounds: a value holds no space, and none of ",{}[]" nor
+	// a backslash, so an escaped quote that does not close a value still ends the url.
+	for _, tc := range []struct{ name, in, want string }{
+		{
+			"scheme-less",
+			`dial rpc.example.com:26657/abci_query?path=\"/store/acc/key\"&apikey=KEY123SECRET failed`,
+			`dial rpc.example.com:26657/[redacted] failed`,
+		},
+		{
+			"an escaped quote that never closes",
+			`"https://rpc.example.com/abci_query?path=\"/store"`,
+			`"https://rpc.example.com/[redacted]\"/store"`,
+		},
+		{
+			"a value with a space",
+			`"https://rpc.example.com/abci_query?path=\"a b\"&k=v"`,
+			`"https://rpc.example.com/[redacted]\"a b\"&k=v"`,
+		},
+		{
+			"a value with an escape inside",
+			`"https://rpc.example.com/abci_query?path=\"a\\b\"&k=v"`,
+			`"https://rpc.example.com/[redacted]\"a\\b\"&k=v"`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, RedactSecrets(tc.in))
 		})
 	}
 }

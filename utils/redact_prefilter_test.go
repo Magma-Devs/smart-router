@@ -18,7 +18,7 @@ func redactSecretsAlways(r *secretRedactor, s string) string {
 		s = escapedURLInText.ReplaceAllStringFunc(s, redactEscapedURL)
 	}
 	redacted := urlInText.ReplaceAllStringFunc(s, RedactURL)
-	redacted = schemeLessURLInText.ReplaceAllStringFunc(redacted, RedactURL)
+	redacted = schemeLessURLInText.ReplaceAllStringFunc(redacted, redactSchemeLessURL)
 	if strings.Contains(redacted, RedactedURLMark+RedactedMark) {
 		redacted = repeatedURLMark.ReplaceAllString(redacted, RedactedURLMark)
 	}

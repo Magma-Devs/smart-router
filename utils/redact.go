@@ -40,7 +40,13 @@ const (
 // A quoted value holds none of ",{}[]" either: a url at the end of a JSON string whose query ends in
 // "=" (an empty value, base64 padding) is followed by the string's closing quote, and the next quote
 // is the next key's, which a quoted value must not reach, or a redacted JSON body would lose that key.
-const queryChar = `(?:="[^"\s,{}\[\]]*"|[^` + queryStop + `])`
+//
+// The same value with its quotes escaped, `=\"…\"`, is read whole too: Go's url.Error writes its url
+// with %q, so a client's raw quotes come out escaped in a transport error, and JSON writes them so
+// inside a string. It keeps the raw form's bounds, and holds no backslash either, so it ends at the
+// first escaped quote, and the escaped quote that closes a string inside a JSON string, followed by
+// a "," or a brace, opens no value.
+const queryChar = `(?:="[^"\s,{}\[\]]*"|=\\"[^"\\\s,{}\[\]]*\\"|[^` + queryStop + `])`
 
 // urlInText matches a scheme-qualified url inside arbitrary text. Anchoring on
 // "://" keeps prose and scheme-less identifiers — a host:port listen address, a
@@ -56,6 +62,23 @@ var escapedURLInText = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.\-]*:\\/\\/(?:[^`
 // requiring a recognizable host. That keeps ordinary prose, provider names,
 // provider addresses and bare host:port values untouched.
 var schemeLessURLInText = regexp.MustCompile(`\b(?:(?:localhost|(?:[a-zA-Z0-9-]+\.)+[a-zA-Z0-9-]+)(?::[0-9]+)?|[a-zA-Z0-9-]+:[0-9]+)(?:[/#][^` + urlStop + `?]*(?:\?` + queryChar + `*)?|\?` + queryChar + `+)`)
+
+// grpcMethodName is a gRPC method's full name as gRPC writes it, "pkg.v1.Service/Method": a dotted
+// package that starts lowercase, a service and a single method segment that each start with a
+// capital, made of letters, digits and "_", with nothing after the method but a sentence's "." or
+// ":". schemeLessURLInText matches it, a dotted host with a path, and redactSchemeLessURL leaves it
+// whole, so a log line or a node's message still says which method it was about.
+var grpcMethodName = regexp.MustCompile(`^[a-z][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*\.[A-Z][A-Za-z0-9_]*/[A-Z][A-Za-z0-9_]*[.:]?$`)
+
+// redactSchemeLessURL is RedactURL for a schemeLessURLInText match, which leaves a gRPC method's full
+// name (grpcMethodName) as it is. The choice reads the match alone, never the text around it, so the
+// parts CutMiddleRedacted redacts apart choose as the whole text does.
+func redactSchemeLessURL(match string) string {
+	if grpcMethodName.MatchString(match) {
+		return match
+	}
+	return RedactURL(match)
+}
 
 // RedactURL reduces one url to scheme://host[:port]. Upstream vendors carry the
 // api key in the userinfo, the path (".../v2/<key>") or the query
@@ -144,7 +167,7 @@ func redactSecretsWith(r *secretRedactor, s string) string {
 			redacted = escapedURLInText.ReplaceAllStringFunc(redacted, redactEscapedURL)
 		}
 		redacted = urlInText.ReplaceAllStringFunc(redacted, RedactURL)
-		redacted = schemeLessURLInText.ReplaceAllStringFunc(redacted, RedactURL)
+		redacted = schemeLessURLInText.ReplaceAllStringFunc(redacted, redactSchemeLessURL)
 	}
 	if strings.Contains(redacted, RedactedURLMark+RedactedMark) {
 		redacted = repeatedURLMark.ReplaceAllString(redacted, RedactedURLMark)
