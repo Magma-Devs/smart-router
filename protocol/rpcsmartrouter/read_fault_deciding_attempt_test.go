@@ -97,7 +97,7 @@ func TestRead_ADecidingAttemptThatFailsAlikeCountsNothing(t *testing.T) {
 			// A window with room for -race, so no hedge goes out while a reply is still being read:
 			// the count below is of retries and the deciding attempt only.
 			iface := read.iface
-			iface.headers = map[string]string{common.RELAY_TIMEOUT_HEADER_NAME: time.Second.String()}
+			iface.headers = map[string]string{common.RELAY_TIMEOUT_HEADER_NAME: decidingAttemptWindow.String()}
 			var hits atomic.Int64
 			send, endpoints := startFailedReplyRouterWithTiers(t, iface,
 				upstreams(t, primaries, read.fault, &hits), upstreams(t, 2, read.fault, &hits))
@@ -277,9 +277,23 @@ func silentUpstream(t *testing.T, arrivals, cutOff *atomic.Int32) string {
 	return upstream.URL
 }
 
+// decidingAttemptWindow is the attempt window the reads of the deciding-attempt tests ask for. It
+// leaves room for -race: a read's four primaries fail within one window, so no hedge goes out before
+// the retry limit and a backup's first request is the read's deciding attempt. A hedge still out at
+// the limit is waited for, so a read that hedged is not answered at the window.
+const decidingAttemptWindow = time.Second
+
 // decidingAttemptWindowBound is how long a read whose deciding attempt meets a silent provider may
-// take: the attempt window the requests here ask for, plus a margin for the attempts before it.
-const decidingAttemptWindowBound = failedReplyRelayTimeout + 700*time.Millisecond
+// take: the attempts before it, which fail within one attempt window, then the deciding attempt's own.
+const decidingAttemptWindowBound = 2 * decidingAttemptWindow
+
+// decidingAttemptReadInterface is the JSON-RPC read interface, its requests asking for the
+// decidingAttemptWindow.
+func decidingAttemptReadInterface() failedReplyInterface {
+	iface := jsonRPCReadInterface()
+	iface.headers = map[string]string{common.RELAY_TIMEOUT_HEADER_NAME: decidingAttemptWindow.String()}
+	return iface
+}
 
 // withProcessingBudget sets the processing budget of the requests a test sends, well above the
 // attempt window, so a read held for its budget shows.
@@ -297,9 +311,9 @@ func withProcessingBudget(t *testing.T, budget time.Duration) {
 // that runs out of budget takes. Nothing answered, so the primaries are not counted.
 func TestRead_TheDecidingAttemptIsTheOnlyCallPastTheLimit(t *testing.T) {
 	rand.InitRandomSeed()
-	withProcessingBudget(t, 1500*time.Millisecond)
+	withProcessingBudget(t, 3*decidingAttemptWindow)
 	benchAfter(t, 1)
-	jsonRPC := jsonRPCReadInterface()
+	jsonRPC := decidingAttemptReadInterface()
 	var primaryHits atomic.Int64
 	var backupArrivals, backupsGaveUp atomic.Int32
 	backups := []string{silentUpstream(t, &backupArrivals, &backupsGaveUp), silentUpstream(t, &backupArrivals, &backupsGaveUp), silentUpstream(t, &backupArrivals, &backupsGaveUp)}
@@ -353,12 +367,14 @@ func TestRead_ALateDecidingAnswerCountsTheHeldFaults(t *testing.T) {
 	withProcessingBudget(t, 5*time.Second)
 	const threshold = 3
 	benchAfter(t, threshold)
-	jsonRPC := jsonRPCReadInterface()
+	jsonRPC := decidingAttemptReadInterface()
 	answer := `{"jsonrpc":"2.0","id":77,"result":"0x10"}`
+	// Later than a read is answered at the window, and within the deciding attempt's budget.
+	const late = decidingAttemptWindowBound + 500*time.Millisecond
 	var primaryHits, backupHits atomic.Int64
 	send, endpoints, server := startFailedReplyRouterWithServer(t, jsonRPC,
 		upstreams(t, 4, refusalReply{http.StatusOK, jsonRPCInternalError}, &primaryHits),
-		[]string{delayedUpstream(t, 700*time.Millisecond, refusalReply{http.StatusOK, answer}, &backupHits)})
+		[]string{delayedUpstream(t, late, refusalReply{http.StatusOK, answer}, &backupHits)})
 	primaries := endpoints[:4]
 	benched := func() bool {
 		for _, primary := range primaries {
@@ -396,10 +412,10 @@ func TestRead_ALateDecidingAnswerCountsTheHeldFaults(t *testing.T) {
 // and counts against the backup, which is benched at --bench-after. The primaries are never counted.
 func TestRead_ASilentBackupIsBenchedByItsDecidingAttempts(t *testing.T) {
 	rand.InitRandomSeed()
-	withProcessingBudget(t, time.Second)
+	withProcessingBudget(t, 3*decidingAttemptWindow)
 	const threshold = 2
 	benchAfter(t, threshold)
-	jsonRPC := jsonRPCReadInterface()
+	jsonRPC := decidingAttemptReadInterface()
 	var primaryHits atomic.Int64
 	var backupArrivals, backupGaveUp atomic.Int32
 	send, endpoints, server := startFailedReplyRouterWithServer(t, jsonRPC,
@@ -410,7 +426,7 @@ func TestRead_ASilentBackupIsBenchedByItsDecidingAttempts(t *testing.T) {
 		started := time.Now()
 		send()
 		require.Less(t, time.Since(started), decidingAttemptWindowBound, "read %d: the client is answered at the window", read)
-		require.Eventually(t, func() bool { return backupGaveUp.Load() == read }, 5*time.Second, 10*time.Millisecond,
+		require.Eventually(t, func() bool { return backupGaveUp.Load() == read }, 10*time.Second, 10*time.Millisecond,
 			"read %d: the deciding attempt runs to its budget", read)
 		waitForDecidingAttempts(t, server)
 	}
@@ -429,13 +445,15 @@ func TestRead_ASilentBackupIsBenchedByItsDecidingAttempts(t *testing.T) {
 // budget. (A backup that never answers is TestRead_ASilentBackupIsBenchedByItsDecidingAttempts.)
 func TestRead_NoReadWaitsLongerThanTheDecidingAttemptsWindow(t *testing.T) {
 	rand.InitRandomSeed()
-	withProcessingBudget(t, 2*time.Second)
-	jsonRPC := jsonRPCReadInterface()
+	withProcessingBudget(t, 4*decidingAttemptWindow)
+	jsonRPC := decidingAttemptReadInterface()
 	fault := refusalReply{http.StatusOK, jsonRPCInternalError}
+	// Later than a read is answered at the window, and within the deciding attempt's budget.
+	const slow = decidingAttemptWindowBound + 500*time.Millisecond
 	var primaryHits, answered, slowFailures atomic.Int64
 	send, _ := startFailedReplyRouterWithTiers(t, jsonRPC,
 		upstreams(t, 4, fault, &primaryHits),
-		[]string{delayedUpstream(t, time.Second, fault, &slowFailures), countingUpstream(t, refusalReply{http.StatusOK, `{"jsonrpc":"2.0","id":77,"result":"0x10"}`}, &answered)})
+		[]string{delayedUpstream(t, slow, fault, &slowFailures), countingUpstream(t, refusalReply{http.StatusOK, `{"jsonrpc":"2.0","id":77,"result":"0x10"}`}, &answered)})
 	const reads = 8
 	for read := 1; read <= reads; read++ {
 		started := time.Now()
@@ -579,14 +597,12 @@ func waitForDecidingAttempts(t *testing.T, server *RPCSmartRouterServer) {
 // was one, and the router's goroutines stay flat.
 func TestRead_OneDecidingAttemptAtATimePerProvider(t *testing.T) {
 	rand.InitRandomSeed()
-	// A window and a budget with room for -race: the first read's four primaries fail within one
-	// window, so the backup's first request is that read's deciding attempt and not a hedge, and the
-	// 30 reads end while that attempt still runs on.
-	const window, budget = time.Second, 8 * time.Second
+	// A budget with room for -race: the 30 reads end while the first read's deciding attempt still
+	// runs on.
+	const budget = 12 * time.Second
 	withProcessingBudget(t, budget)
 	benchAfter(t, 1)
-	jsonRPC := jsonRPCReadInterface()
-	jsonRPC.headers = map[string]string{common.RELAY_TIMEOUT_HEADER_NAME: window.String()}
+	jsonRPC := decidingAttemptReadInterface()
 	var primaryHits atomic.Int64
 	var backupArrivals, backupGaveUp atomic.Int32
 	send, endpoints, server := startFailedReplyRouterWithServer(t, jsonRPC,
@@ -599,13 +615,13 @@ func TestRead_OneDecidingAttemptAtATimePerProvider(t *testing.T) {
 	goroutinesAfterFirst := runtime.NumGoroutine()
 
 	const more = 30
-	started := time.Now()
 	for read := 1; read <= more; read++ {
 		clientRead := send()
 		require.Equal(t, "ErrorToleranceExceeded", relayEndStopReason(t, relayEnds, clientRead),
 			"read %d: the backup is running a deciding attempt, so the read ends at the retry limit", read)
 	}
-	require.Less(t, time.Since(started), budget-2*window, "the reads ran while the first deciding attempt did")
+	require.Zero(t, backupGaveUp.Load(), "the reads ran while the first deciding attempt did")
+	require.NotEmpty(t, server.decidingSlots.busyProviders(), "the first deciding attempt still holds the backup")
 	require.Equal(t, int32(1), backupArrivals.Load(), "one deciding attempt at the backup at a time")
 	require.Less(t, runtime.NumGoroutine()-goroutinesAfterFirst, 20, "no attempt piles up behind it")
 	require.Equal(t, int64(4*(more+1)), primaryHits.Load())
