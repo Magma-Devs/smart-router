@@ -93,7 +93,7 @@ func NewConnector(ctx context.Context, nConns uint, nodeUrl common.NodeUrl) (*Co
 	}
 
 	connector.client = rpcClient
-	utils.FormatInfo("Created "+connectorTransport(nodeUrl.Url)+" connector with shared client",
+	utils.FormatDebug("Created "+connectorTransport(nodeUrl.Url)+" connector with shared client",
 		utils.Attribute{Key: "endpoint", Value: metrics.NodeLogName("", connector.nodeUrl.Url)})
 
 	// Start the connector loop to handle graceful shutdown
@@ -551,7 +551,6 @@ func addClientsAsynchronouslyGrpc(lifetimeCtx context.Context, connector *GRPCCo
 	}
 	// Read the count through the locked accessor: addClient / GetRpc mutate freeClients under the lock
 	// concurrently, so a bare len(connector.freeClients) here is a data race.
-	utils.FormatInfo("Finished adding clients asynchronously", utils.LogAttr("count", connector.numberOfFreeClients()))
 	go connector.connectorLoop(lifetimeCtx)
 }
 
