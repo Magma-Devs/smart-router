@@ -173,10 +173,16 @@ func (p *Policy) Decide(input relaycore.DecisionInput) relaycore.DecisionOutput 
 
 // decidingAttempt reports whether a request stopped at its limits makes its deciding attempt
 // instead: the state machine opened it (DecisionInput.DecidingAttemptOpen), the decision follows a
-// completed attempt rather than a hedge, and the request is not a batch with batch retries off.
-// Cross-validation, pinned requests and writes stop before the limits are read.
+// completed attempt rather than a hedge, no other attempt of the request is still out, and the
+// request is not a batch with batch retries off. Cross-validation, pinned requests and writes stop
+// before the limits are read.
+//
+// A stop with an attempt still out does not end the request: it waits for that attempt, which may
+// still answer, and decides again when it comes back. A deciding attempt made beside it would end
+// the request one attempt window later and cut that attempt off.
 func (p *Policy) decidingAttempt(input relaycore.DecisionInput) bool {
-	return input.DecidingAttemptOpen && !input.IsTickerHedge && !(input.IsBatch && p.config.DisableBatchRetry)
+	return input.DecidingAttemptOpen && !input.IsTickerHedge && input.AttemptsInFlight == 0 &&
+		!(input.IsBatch && p.config.DisableBatchRetry)
 }
 
 // OnSendRelayResult handles pre-relay send decisions. Called from the state machine's

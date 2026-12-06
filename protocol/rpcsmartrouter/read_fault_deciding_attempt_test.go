@@ -521,6 +521,45 @@ func TestRead_OnlyTheDecidingAttemptOutlivesTheRead(t *testing.T) {
 	require.Less(t, time.Since(answeredAt), time.Second, "the silent primary's attempt is cut off with the read, not at its 5 s budget")
 }
 
+// TestRead_AnAttemptStillOutIsWaitedForAtTheLimit: a read at its retry limit with an attempt still out
+// waits for that attempt, as it did before there was a deciding attempt, and makes no deciding attempt
+// while it is out. The only primary answers after four attempt windows, and every backup answers with
+// the same error document. The client gets the primary's answer, not the backups' error one attempt
+// window after the limit, and that answer counts each backup's held fault. In the first case no
+// provider is left to ask at the limit; in the second one backup is.
+func TestRead_AnAttemptStillOutIsWaitedForAtTheLimit(t *testing.T) {
+	rand.InitRandomSeed()
+	withProcessingBudget(t, 5*time.Second)
+	benchAfter(t, 100)
+	jsonRPC := jsonRPCReadInterface()
+	fault := refusalReply{http.StatusOK, jsonRPCInternalError}
+	answer := `{"jsonrpc":"2.0","id":77,"result":"0x10"}`
+	for _, tc := range []struct {
+		name    string
+		backups int
+	}{
+		{"no provider left to ask", 4},
+		{"one backup left to ask", 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var primaryAnswers, backupHits atomic.Int64
+			send, endpoints := startFailedReplyRouterWithTiers(t, jsonRPC,
+				[]string{delayedUpstream(t, 4*failedReplyRelayTimeout, refusalReply{http.StatusOK, answer}, &primaryAnswers)},
+				upstreams(t, tc.backups, fault, &backupHits))
+			relayEnds := captureRelayEnds(t)
+
+			clientRead := send()
+			require.JSONEq(t, answer, clientRead.body, "the primary still out answers the read")
+			require.Equal(t, "Success", relayEndStopReason(t, relayEnds, clientRead))
+			require.Equal(t, int64(1), primaryAnswers.Load())
+			require.Equal(t, int64(tc.backups), backupHits.Load(), "each backup is asked once")
+			for i, backup := range endpoints[1:] {
+				require.Equal(t, uint64(1), backup.ConnectionRefusals, "backup %d: the primary's answer counts its held fault", i)
+			}
+		})
+	}
+}
+
 // waitForDecidingAttempts waits until no read's deciding attempt is running on server, so the next
 // read can make its own.
 func waitForDecidingAttempts(t *testing.T, server *RPCSmartRouterServer) {

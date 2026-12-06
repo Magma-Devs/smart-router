@@ -48,6 +48,17 @@ func TestDecide_DecidingAttempt(t *testing.T) {
 		require.Equal(t, "Default", out.Reason)
 	})
 
+	t.Run("never while another attempt is still out", func(t *testing.T) {
+		out := decide(relaycore.DecisionInput{Selection: relaycore.Stateless, Summary: overLimit, AttemptsInFlight: 1, DecidingAttemptOpen: true})
+		require.Equal(t, relaycore.ActionStop, out.Action)
+		require.Equal(t, "ErrorToleranceExceeded", out.Reason)
+		require.True(t, out.AtLimit, "a stop at the limits, decided again when the attempt still out comes back")
+		out = decide(relaycore.DecisionInput{Selection: relaycore.Stateless, AttemptNumber: 10, Summary: relaycore.ResultsSummary{NodeErrors: 1}, AttemptsInFlight: 2, DecidingAttemptOpen: true})
+		require.Equal(t, relaycore.ActionStop, out.Action)
+		require.Equal(t, "MaxRetriesReached", out.Reason)
+		require.True(t, out.AtLimit)
+	})
+
 	t.Run("never on a hedge", func(t *testing.T) {
 		out := decide(relaycore.DecisionInput{Selection: relaycore.Stateless, AttemptNumber: 10, Summary: overLimit, IsTickerHedge: true, DecidingAttemptOpen: true})
 		require.Equal(t, relaycore.ActionStop, out.Action)
