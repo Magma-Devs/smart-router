@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/magma-Devs/smart-router/protocol/common"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils"
 	"github.com/stretchr/testify/require"
@@ -74,6 +75,220 @@ func TestLifecycleEvents_BlockAndReleaseAtWarn(t *testing.T) {
 	require.Equal(t, address, released["address"])
 	require.Equal(t, string(ReleaseHealthProbe), released["released_by"])
 	require.Equal(t, string(BlockReasonExplicitSignal), released["block_reason"])
+}
+
+// lifecycleRecords are the lines of one event, in the order they were written.
+func lifecycleRecords(records []map[string]any, event string) []map[string]any {
+	var matched []map[string]any
+	for _, record := range records {
+		if record["event"] == event {
+			matched = append(matched, record)
+		}
+	}
+	return matched
+}
+
+func fieldOf(records []map[string]any, field string) []any {
+	values := make([]any, 0, len(records))
+	for _, record := range records {
+		values = append(values, record[field])
+	}
+	return values
+}
+
+// A release of the whole blocked list writes one provider_unblocked per block it ended, at
+// --log-level warn: the pool-empty release, with and without an add-on, and the operator reset. A
+// provider that was not blocked, or that the release leaves blocked, writes none, and blocked_count
+// counts down to the blocks that still stand.
+func TestLifecycleEvents_BulkReleaseAtWarn(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		block        []string // of provider0-9; provider0-3 serve "addon" (createPairingList)
+		release      func(csm *ConsumerSessionManager)
+		route        ReleaseRoute
+		released     []string
+		stillBlocked int
+	}{
+		{
+			name:     "pool-empty",
+			block:    []string{"provider0", "provider1", "provider2", "provider3", "provider4", "provider5", "provider6", "provider7", "provider8", "provider9"},
+			release:  func(csm *ConsumerSessionManager) { require.True(t, csm.resetValidAddresses("", nil)) },
+			route:    ReleasePoolEmpty,
+			released: []string{"provider0", "provider1", "provider2", "provider3", "provider4", "provider5", "provider6", "provider7", "provider8", "provider9"},
+		},
+		{
+			name:         "pool-empty for an add-on",
+			block:        []string{"provider0", "provider1", "provider2", "provider3", "provider4"},
+			release:      func(csm *ConsumerSessionManager) { require.True(t, csm.resetValidAddresses("addon", nil)) },
+			route:        ReleasePoolEmpty,
+			released:     []string{"provider0", "provider1", "provider2", "provider3"},
+			stillBlocked: 1,
+		},
+		{
+			name:     "operator-reset",
+			block:    []string{"provider1", "provider4", "provider7"},
+			release:  func(csm *ConsumerSessionManager) { csm.ResetBlockedProviders() },
+			route:    ReleaseOperatorReset,
+			released: []string{"provider1", "provider4", "provider7"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			csm := CreateConsumerSessionManager()
+			require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, createPairingList("", true), nil))
+
+			records := captureAtWarn(t, func() {
+				for _, address := range tc.block {
+					require.NoError(t, csm.blockProvider(context.Background(), address, BlockReasonAllEndpointsDisabled, false, csm.atomicReadCurrentEpoch(), 0, 0, nil))
+				}
+				tc.release(csm)
+			})
+
+			blocked := lifecycleRecords(records, "provider_blocked")
+			require.ElementsMatch(t, toAny(tc.block), fieldOf(blocked, "address"))
+
+			unblocked := lifecycleRecords(records, "provider_unblocked")
+			require.ElementsMatch(t, toAny(tc.released), fieldOf(unblocked, "address"),
+				"one provider_unblocked per block the release ended, and none for any other provider")
+			for i, record := range unblocked {
+				address, _ := record["address"].(string)
+				requireLifecycleEvent(t, record, "provider_unblocked", "info", address)
+				require.Equal(t, "provider released", record["message"])
+				require.Equal(t, string(tc.route), record["released_by"])
+				require.Equal(t, string(BlockReasonAllEndpointsDisabled), record["block_reason"])
+				require.Equal(t, "primary", record["scope"])
+				require.Contains(t, record, "blocked_for")
+				require.Equal(t, strconv.Itoa(tc.stillBlocked+len(unblocked)-1-i), record["blocked_count"],
+					"blocked_count is what stands once this provider is back, line #%d", i)
+			}
+		})
+	}
+}
+
+func toAny(values []string) []any {
+	out := make([]any, 0, len(values))
+	for _, value := range values {
+		out = append(out, value)
+	}
+	return out
+}
+
+// The operator reset ends backup blocks and regular blocks in two steps, as /debug/reset-all runs
+// them, and each block it ends is one provider_unblocked with the scope of that block.
+func TestLifecycleEvents_OperatorResetReleasesBackupsAtWarn(t *testing.T) {
+	csm := CreateConsumerSessionManager()
+	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight,
+		createNamedPairingList("regular-a", "regular-b"), createNamedPairingList("backup-c", "backup-d")))
+
+	records := captureAtWarn(t, func() {
+		for _, address := range []string{"regular-a", "backup-c", "backup-d"} {
+			require.NoError(t, csm.blockProvider(context.Background(), address, BlockReasonAllEndpointsDisabled, false, csm.atomicReadCurrentEpoch(), 0, 0, nil))
+		}
+		csm.ResetTransientFailureState()
+		csm.ResetBlockedProviders()
+	})
+
+	require.Len(t, lifecycleRecords(records, "provider_blocked"), 3)
+	unblocked := lifecycleRecords(records, "provider_unblocked")
+	require.Len(t, unblocked, 3, "one provider_unblocked per block the reset ended")
+	require.ElementsMatch(t, []any{"backup-c", "backup-d"}, fieldOf(unblocked[:2], "address"))
+	require.Equal(t, []any{"backup", "backup", "primary"}, fieldOf(unblocked, "scope"))
+	require.Equal(t, "regular-a", unblocked[2]["address"])
+	require.Equal(t, []any{"2", "1", "0"}, fieldOf(unblocked, "blocked_count"))
+	for _, record := range unblocked {
+		address, _ := record["address"].(string)
+		requireLifecycleEvent(t, record, "provider_unblocked", "info", address)
+		require.Equal(t, string(ReleaseOperatorReset), record["released_by"])
+	}
+}
+
+// The epoch rebuild drains the blocked list and re-blocks what carries over, so it returns no
+// provider to selection and writes no provider_unblocked for the block records it drains.
+func TestLifecycleEvents_EpochRebuildWritesNoRelease(t *testing.T) {
+	csm := CreateConsumerSessionManager()
+	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, createPairingList("", true), nil))
+
+	// The drain is driven directly, under the lock, the way UpdateAllProviders runs it: its release
+	// pass runs on a goroutine and writes the epoch's own releases.
+	records := captureAtWarn(t, func() {
+		for _, address := range []string{"provider1", "provider4", "provider7"} {
+			require.NoError(t, csm.blockProvider(context.Background(), address, BlockReasonAllEndpointsDisabled, false, csm.atomicReadCurrentEpoch(), 0, 0, nil))
+		}
+		require.Len(t, blockedRecordCount(csm), 3, "the drain has block records to end")
+		csm.lock.Lock()
+		csm.setValidAddressesToDefaultValue("", nil, context.Background(), ReleaseEpochRebuild)
+		csm.lock.Unlock()
+	})
+
+	require.Empty(t, blockedRecordCount(csm), "the drain ended every block record")
+	require.Len(t, lifecycleRecords(records, "provider_blocked"), 3)
+	require.Empty(t, lifecycleRecords(records, "provider_unblocked"))
+}
+
+// A blocked address with no block record wrote no provider_blocked, so its release writes no
+// provider_unblocked: the plain warning names it instead.
+func TestLifecycleEvents_NoBlockRecordWritesNoRelease(t *testing.T) {
+	csm := CreateConsumerSessionManager()
+	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, createPairingList("", true), nil))
+	const withoutRecord = "provider3"
+
+	var blocked []string
+	records := captureAtWarn(t, func() {
+		blocked = append(blocked, csm.validAddresses...) // snapshot: blocking mutates validAddresses
+		for _, address := range blocked {
+			require.NoError(t, csm.blockProvider(context.Background(), address, BlockReasonAllEndpointsDisabled, false, csm.atomicReadCurrentEpoch(), 0, 0, nil))
+		}
+		csm.lock.Lock()
+		delete(csm.blockedProviderRecords, withoutRecord)
+		csm.lock.Unlock()
+		require.True(t, csm.resetValidAddresses("", nil))
+	})
+
+	released := fieldOf(lifecycleRecords(records, "provider_unblocked"), "address")
+	require.Len(t, released, len(blocked)-1)
+	require.NotContains(t, released, withoutRecord)
+	warning := findLogRecord(records, "released a blocked provider that carried no block record")
+	require.NotNil(t, warning)
+	require.Equal(t, withoutRecord, warning["address"])
+}
+
+// A pool that every relay empties again is released again and again. Each release answers blocks
+// that were written, one provider_unblocked per provider_blocked, so the releases never outnumber
+// the blocks, and a provider's lines alternate from its block.
+func TestLifecycleEvents_EmptyingPoolWritesOneReleasePerBlock(t *testing.T) {
+	csm := CreateConsumerSessionManager()
+	require.NoError(t, csm.UpdateAllProviders(firstEpochHeight, createPairingList("", true), nil))
+
+	// Every relay fails with a block signal while the urls stay dialable: the 10 providers are
+	// blocked one by one, the next request releases them all, and the 35 relays empty the pool 3 times.
+	const relays = 35
+	records := captureAtWarn(t, func() {
+		for i := 0; i < relays; i++ {
+			sessions, err := csm.GetSessions(context.Background(), 1, cuForFirstRequest, NewUsedProviders(nil), servicedBlockNumber, "", nil, common.NO_STATE, 0, "", "")
+			require.NoError(t, err)
+			require.Len(t, sessions, 1)
+			for _, session := range sessions {
+				require.NoError(t, csm.OnSessionFailure(session.Session, BlockProviderError))
+			}
+		}
+	})
+
+	require.Len(t, lifecycleRecords(records, "provider_blocked"), relays)
+	unblocked := lifecycleRecords(records, "provider_unblocked")
+	require.Len(t, unblocked, 3*numberOfProviders)
+	require.Len(t, lifecycleRecords(records, "provider_pool_empty"), 1, "the empty pool is reported once for the pairing")
+
+	standing := map[any]bool{}
+	for _, record := range records {
+		switch record["event"] {
+		case "provider_blocked":
+			require.False(t, standing[record["address"]], "%v is blocked once per block", record["address"])
+			standing[record["address"]] = true
+		case "provider_unblocked":
+			require.True(t, standing[record["address"]], "%v is released after its block", record["address"])
+			require.Equal(t, string(ReleasePoolEmpty), record["released_by"])
+			standing[record["address"]] = false
+		}
+	}
 }
 
 // The first report of an empty pool is the event, at WARN; a repeat for the same pairing

@@ -32,15 +32,16 @@ let back in, a reconnect, a re-verification's verdict, an empty pool. Readers se
 | `event` | Message | Level | When | Its own fields |
 | --- | --- | --- | --- | --- |
 | `provider_blocked` | `provider blocked` | INFO | A provider is taken out of selection. Once per block that took effect. | `address` (the provider), `block_reason` (`BlockReason`: `all-endpoints-disabled`, `explicit-block-signal`, `blocked-in-previous-epoch`, `unspecified`), `detail`, `reported`, `scope` (`primary` or `backup`), `blocked_count`, `valid_remaining`, `GUID` |
-| `provider_unblocked` | `provider released` | INFO | A provider is back in selection, by any route. | `address`, `released_by` (`ReleaseRoute`: `health-probe`, `reconnect-loop`, `successful-relay`, `epoch-not-reported`, `epoch-probe`, `pool-empty-release`, `operator-reset`, `epoch-rebuild`), `block_reason`, `blocked_for`, `scope`, `blocked_count` |
+| `provider_unblocked` | `provider released` | INFO | A block on a provider ends and the provider is back in selection, by any route. Once per block ended: a release of the whole blocked list (`pool-empty-release`, `operator-reset`) writes one line per provider. The pairing rebuild at an epoch writes none: the blocks it carries over stand. | `address`, `released_by` (`ReleaseRoute`: `health-probe`, `reconnect-loop`, `successful-relay`, `epoch-not-reported`, `epoch-probe`, `pool-empty-release`, `operator-reset`), `block_reason`, `blocked_for`, `scope`, `blocked_count` (the blocks standing once this one has ended) |
 | `provider_reconnected` | `Reconnecting provider succeeded returning provider to valid addresses list` | INFO | The reconnect loop's probe of a blocked provider passed; `provider_unblocked` with `released_by` `reconnect-loop` follows. | `provider` |
 | `provider_epoch_release` | `Re-blocked provider's probe succeeded, immediately unblocking` or `Re-blocked provider's comprehensive probe succeeded, immediately unblocking` | INFO | The epoch pass lets a provider it carried over blocked back in: one never reported (`route` `epoch-not-reported`), or one that passed its probe (`epoch-probe`). `provider_unblocked` follows. | `route`, `provider`, `isBackup`, `epoch`, `GUID` |
 | `provider_reverified` | `re-verify: <tier> provider recovered`, `re-verify: rebuilding <tier> provider, admitted services changed`, `re-verify: active <tier> failed but kept — under demote threshold` (WARN), `re-verify: demoting active <tier>` (WARN) | INFO or WARN | A spec re-verification pass decided a provider's place in the pairing. `<tier>` is `static` or `backup`. | `tier`, `outcome` (`recovered`, `rebuilt`, `kept`, `demoted`), `provider`; `error` on `kept` and `demoted`; `consecutiveFailures` on `kept` and `demoted`, `demoteAfter` on `kept` |
 | `provider_pool_empty` | `provider pool empty` | WARN | No provider can be selected for a request. Written once per pairing generation and reason; a repeat for the same pair is a DEBUG line without `event`. | `reason` (`pairing-empty`, `addon-filtered`, `no-usable-endpoints`, `all-blocked`, `unspecified`), `repeat`, `pairing_generation`, `capable`, `capable_blocked`, `spec`, `pairing_size`, `valid`, `blocked`, `backup_pool`, `last_pairing_update`, `addon`, `extensions`, `GUID` |
 
 Each message and the event it declares is pinned by `TestLifecycleEvents_EveryLineIsDeclared`
-(`protocol/routersession/lifecycle_events_test.go`); the block, the release and the empty pool are
-driven at `--log-level warn` by the tests beside it.
+(`protocol/routersession/lifecycle_events_test.go`); the block, the release of one provider, the
+pool-empty release, the operator reset and the empty pool are driven at `--log-level warn` by the
+tests beside it.
 
 ## Changing the contract
 
