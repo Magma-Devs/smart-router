@@ -34,3 +34,27 @@ var (
 	// with status UNIMPLEMENTED, the status a binary call to the same method gets from the node.
 	GRPCMethodNotDescribedError = errors.New("The request was not sent: no provider asked describes this method")
 )
+
+// RouterSentence is an error whose sentence the router wrote for the caller: a refusal the router
+// made itself, from fixed words or from the caller's own request, or its advice after a write whose
+// outcome it cannot tell. The gRPC listener answers a failed relay whose error carries one with that
+// sentence alone, without the text around it, and every other failure it has no reply of its own
+// for with one fixed sentence. Implement it only on an error whose sentence holds nothing an
+// endpoint's dial or answer produced.
+type RouterSentence interface {
+	error
+	RouterSentence() string
+}
+
+// routerSentence is a RouterSentence whose sentence is its whole text.
+type routerSentence struct{ text string }
+
+func (e *routerSentence) Error() string          { return e.text }
+func (e *routerSentence) RouterSentence() string { return e.text }
+
+// NewRouterSentence returns an error whose text is text, the router's sentence for the caller
+// (RouterSentence). Each call returns a distinct error, so a package-level one is a sentinel that
+// errors.Is matches.
+func NewRouterSentence(text string) error {
+	return &routerSentence{text: text}
+}

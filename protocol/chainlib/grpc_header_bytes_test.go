@@ -2,10 +2,12 @@ package chainlib
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"testing"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
+	"github.com/magma-Devs/smart-router/protocol/common"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/stretchr/testify/require"
@@ -54,7 +56,12 @@ func TestGrpcParseMsgRefusesAHeaderGRPCCannotSend(t *testing.T) {
 		return err
 	}
 	require.NoError(t, parse("244590"))
-	require.Error(t, parse("24459\xff"))
+	refusal := parse("24459\xff")
+	require.Error(t, refusal)
+	// The refusal is the router's sentence for the caller, so the gRPC listener answers with it.
+	var sentence common.RouterSentence
+	require.ErrorAs(t, refusal, &sentence)
+	require.Equal(t, fmt.Sprintf("gRPC header %q has a value gRPC cannot send", header.GetApiName()), sentence.RouterSentence())
 }
 
 func TestReplyMetadataValuesAreSendable(t *testing.T) {

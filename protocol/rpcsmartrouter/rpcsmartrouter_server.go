@@ -1667,10 +1667,10 @@ func (e *unclearWriteError) Error() string {
 }
 
 // RouterSentence is the whole message: the router wrote it from fixed words, so the gRPC listener
-// answers the caller with it (chainlib.RouterSentence).
+// answers the caller with it (common.RouterSentence).
 func (e *unclearWriteError) RouterSentence() string { return e.Error() }
 
-var _ chainlib.RouterSentence = (*unclearWriteError)(nil)
+var _ common.RouterSentence = (*unclearWriteError)(nil)
 
 // The reasons, in the order unclearWriteReason tries them. A timeout covers every deadline: the
 // request's budget, the attempt's own, a dial or a response that timed out, and a gateway's 504.

@@ -1,9 +1,16 @@
 package routersession
 
-import "errors"
+import (
+	"errors"
+
+	"github.com/magma-Devs/smart-router/protocol/common"
+)
 
 var ( // Consumer Side Errors
-	PairingListEmptyError                 = errors.New("No pairings available.") // client could not connect to any provider.
+	// PairingListEmptyError, ConsistencyPreValidationError, SelectedProviderUnavailableError and
+	// SelectedProviderAlreadyFailedError are refusals the router makes itself: a gRPC request that
+	// ends on one is answered with its text alone (common.RouterSentence).
+	PairingListEmptyError                 = common.NewRouterSentence("No pairings available.") // client could not connect to any provider.
 	UnreachableCodeError                  = errors.New("Should not get here.")
 	AllProviderEndpointsDisabledError     = errors.New("All endpoints are not available.") // a provider is completely unresponsive all endpoints are not available
 	MaximumNumberOfSessionsExceededError  = errors.New("Provider reached maximum number of active sessions.")
@@ -19,12 +26,12 @@ var ( // Consumer Side Errors
 	SendRelayError                        = errors.New("Failed To Send Relay")
 	ContextDoneNoNeedToLockSelectionError = errors.New("Context deadline exceeded while trying to lock selection")
 	BlockEndpointError                    = errors.New("Block the endpoint")
-	ConsistencyPreValidationError         = errors.New("endpoint failed pre-request consistency validation")
+	ConsistencyPreValidationError         = common.NewRouterSentence("endpoint failed pre-request consistency validation")
 	// The two outcomes of `router-select-provider`, kept apart because the message
 	// reaches the caller verbatim: "not a provider here" and "already failed"
 	// call for different reactions.
-	SelectedProviderUnavailableError   = errors.New("Header-selected provider is not a valid provider for this request")
-	SelectedProviderAlreadyFailedError = errors.New("Header-selected provider has already failed for this request")
+	SelectedProviderUnavailableError   = common.NewRouterSentence("Header-selected provider is not a valid provider for this request")
+	SelectedProviderAlreadyFailedError = common.NewRouterSentence("Header-selected provider has already failed for this request")
 	// SelectedProviderNotConfiguredError marks the one SelectedProviderUnavailableError that is the
 	// caller's mistake: the router-select-provider name is none of the router's providers at all,
 	// primary or backup, in any letter case (MAG-3800). GetSessions returns it wrapped together with

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
 	"github.com/magma-Devs/smart-router/protocol/relaycore"
@@ -61,6 +62,9 @@ func TestMissingAddon_WritesNoProvidersForAddonBesideRelayEnd(t *testing.T) {
 			require.Error(t, err)
 			require.Equal(t, "No Providers For Addon ErrMsg: No pairings available. {addon:debug,extensions:[],userIp:,GUID:"+strconv.FormatUint(guid, 10)+"}", err.Error(),
 				"the client's error keeps its text")
+			var sentence common.RouterSentence
+			require.ErrorAs(t, err, &sentence, "the refusal is the router's sentence for the caller")
+			require.Equal(t, "No Providers For Addon", sentence.RouterSentence(), "a gRPC client is answered with its sentence alone")
 
 			mine := `"GUID":"` + strconv.FormatUint(guid, 10) + `"`
 			relayEnds := 0

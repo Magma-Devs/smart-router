@@ -164,11 +164,12 @@ func TestRelayEnd_GRPCListener(t *testing.T) {
 func TestGRPCListener_ARefusedPinCarriesTheRequestHeaders_MAG5076(t *testing.T) {
 	client := startRelayEndGRPCRouter(t, `{"name": "`+relayEndGRPCMethod+`", "enabled": true, "compute_units": 10, "category": {"deterministic": false, "stateful": 0}}`, startStalledReflectionNode(t))
 	for _, tc := range []struct {
-		pin  string
-		code codes.Code
+		pin     string
+		code    codes.Code
+		message string
 	}{
-		{"node-z", codes.InvalidArgument}, // a name the router does not have (MAG-3800)
-		{"node-y", codes.Unknown},         // configured, in no pool
+		{"node-z", codes.InvalidArgument, routersession.SelectedProviderNotConfiguredError.Error()}, // a name the router does not have (MAG-3800)
+		{"node-y", codes.Unknown, routersession.SelectedProviderUnavailableError.Error()},           // configured, in no pool
 	} {
 		t.Run(tc.pin, func(t *testing.T) {
 			callCtx, callCancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -177,9 +178,7 @@ func TestGRPCListener_ARefusedPinCarriesTheRequestHeaders_MAG5076(t *testing.T) 
 			var trailer metadata.MD
 			err := client.Invoke(callCtx, "/"+relayEndGRPCMethod, wrapperspb.Int64(5), &wrapperspb.Int64Value{}, grpc.Trailer(&trailer))
 			require.Equal(t, tc.code, status.Code(err), "%v", err)
-			for _, name := range []string{tc.pin, "grpc-node"} {
-				require.NotContains(t, status.Convert(err).Message(), name, "the status names no provider")
-			}
+			require.Equal(t, tc.message, status.Convert(err).Message(), "the refusal's own sentence")
 			require.NotEmpty(t, trailer.Get(common.GUID_HEADER_NAME), "the refusal carries no router-guid")
 			require.Equal(t, []string{relayEndGRPCMethod}, trailer.Get(common.USER_REQUEST_TYPE))
 			require.Empty(t, trailer.Get(common.PROVIDER_ADDRESS_HEADER_NAME), "no provider was asked")

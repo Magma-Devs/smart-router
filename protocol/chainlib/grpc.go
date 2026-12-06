@@ -316,7 +316,7 @@ func (apip *GrpcChainParser) ParseMsg(url string, data []byte, connectionType st
 	metadata, overwriteReqBlock, _ := apip.HandleHeaders(metadata, apiCollection, spectypes.Header_pass_send)
 	if name, ok := unsendableGrpcHeader(metadata); ok {
 		// grpc-go would refuse to send it, and that local refusal must not count against a node.
-		return nil, fmt.Errorf("gRPC header %q has a value gRPC cannot send", name)
+		return nil, common.NewRouterSentence(fmt.Sprintf("gRPC header %q has a value gRPC cannot send", name))
 	}
 
 	settingHeaderDirective, _, _ := apip.GetParsingByTag(spectypes.FUNCTION_TAG_SET_LATEST_IN_METADATA)
@@ -663,24 +663,16 @@ func requestGUID(ctx *context.Context) uint64 {
 const switchedOffGRPCMethodMessage = "The router does not serve this method"
 
 // grpcRelayFailedMessage is the whole sentence a caller gets, with status UNKNOWN, for a relay that
-// failed for a reason the listener has no reply of its own for. The reason is in the router's log
-// under the request id the reply carries in router-guid.
+// failed for a reason the listener has no reply of its own for and that carries no sentence of the
+// router's (common.RouterSentence). The reason is in the router's log under the request id the reply
+// carries in router-guid.
 const grpcRelayFailedMessage = "the router could not complete the request"
 
-// RouterSentence is a relay error whose whole text the router wrote for the caller, from fixed
-// words: the advice after a write whose outcome the router cannot tell. The gRPC listener answers a
-// failed relay with that text where it would otherwise answer with grpcRelayFailedMessage. Implement
-// it only on an error whose text holds nothing an endpoint's dial or answer produced.
-type RouterSentence interface {
-	error
-	RouterSentence() string
-}
-
 // grpcRelayFailedAnswer is the status message for a relay that failed with err, when the listener
-// has no reply of its own for it: the router's sentence err carries (RouterSentence), or
-// grpcRelayFailedMessage.
+// has no reply of its own for it: the router's sentence err carries (common.RouterSentence), alone,
+// or grpcRelayFailedMessage.
 func grpcRelayFailedAnswer(err error) string {
-	var sentence RouterSentence
+	var sentence common.RouterSentence
 	if errors.As(err, &sentence) {
 		return sentence.RouterSentence()
 	}
