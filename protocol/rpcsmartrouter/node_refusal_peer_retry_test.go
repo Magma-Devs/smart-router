@@ -317,10 +317,10 @@ func newRefusalTestServer(t *testing.T, chainParser chainlib.ChainParser, logs *
 // the refuser's and the peer's endpoints, whose health a test can read.
 func newRefusalTestServerForChain(t *testing.T, chainID string, chainParser chainlib.ChainParser, logs *metrics.RPCConsumerLogs, refuser, peer refusalReply, addons ...string) (*[2]int64, *RPCSmartRouterServer, [2]*routersession.Endpoint) {
 	t.Helper()
-	return newRefusalTestServerWithHeaders(t, chainID, chainParser, logs, refuser, peer, [2]http.Header{})
+	return newRefusalTestServerWithHeaders(t, chainID, chainParser, logs, refuser, peer, [2]http.Header{}, addons...)
 }
 
-func newRefusalTestServerWithHeaders(t *testing.T, chainID string, chainParser chainlib.ChainParser, logs *metrics.RPCConsumerLogs, refuser, peer refusalReply, headers [2]http.Header) (*[2]int64, *RPCSmartRouterServer, [2]*routersession.Endpoint) {
+func newRefusalTestServerWithHeaders(t *testing.T, chainID string, chainParser chainlib.ChainParser, logs *metrics.RPCConsumerLogs, refuser, peer refusalReply, headers [2]http.Header, addons ...string) (*[2]int64, *RPCSmartRouterServer, [2]*routersession.Endpoint) {
 	t.Helper()
 	ctx := context.Background()
 	hits := &[2]int64{}
