@@ -413,20 +413,21 @@ var nodeosRESTRows = []errorMapping{
 }
 
 // nodeosMessage matches nodeos's message for an exception under status: the whole of the text the REST
-// reader takes from the body's "message" (extractErrorMessage), with or without the direct-RPC
-// sender's "HTTP <status>: " prefix. nodeos writes one fixed message per exception, so the same words
-// inside any other text are not nodeos's.
+// reader takes from the body's "message" (extractErrorMessage), in any case. nodeos writes one fixed
+// message per exception, so the same words inside any other text are not nodeos's. The REST readers
+// pass that text as it is: no reader writes "HTTP <status>: " ahead of a REST reply's message, which
+// only the JSON-RPC readers do.
 func nodeosMessage(status int, message string) ErrorMatcher {
-	return nodeosMessageMatcher{status: status, re: regexp.MustCompile(`(?i)^(?:HTTP \d+: )?` + regexp.QuoteMeta(message) + `$`)}
+	return nodeosMessageMatcher{status: status, message: message}
 }
 
 type nodeosMessageMatcher struct {
-	status int
-	re     *regexp.Regexp
+	status  int
+	message string
 }
 
 func (m nodeosMessageMatcher) Matches(errorCode int, errorMessage string) bool {
-	return errorCode == m.status && m.re.MatchString(errorMessage)
+	return errorCode == m.status && strings.EqualFold(errorMessage, m.message)
 }
 
 // multiversXRESTRows is what the MultiversX gateway writes in its error body.
@@ -707,7 +708,10 @@ var genericErrorMappings = map[TransportType][]errorMapping{
 		// starts its error on a line of its own, behind subscribe's "failed to parse query: ", and
 		// bare from tx_search and block_search.
 		{cometBFTInternalError(`(?:failed to parse query: )?\nparse error near `), RouterErrorUserInvalidParams},
-		{cometBFTInternalError(`compile .*: (?:missing argument for|unknown argument type|invalid op/arg combination)`), RouterErrorUserInvalidParams},
+		// A condition that does not compile (v0.38 on), behind subscribe's "failed to parse query: " as
+		// well. The condition quotes its string as the caller sent it, and a string may hold any
+		// character, a line break included.
+		{cometBFTInternalError(`(?:failed to parse query: )?compile (?s:.*): (?:missing argument for|unknown argument type|invalid op/arg combination)`), RouterErrorUserInvalidParams},
 		{cometBFTInternalError(`(?:no evidence was provided|evidence\.ValidateBasic failed: |failed to add evidence: Invalid evidence: )`), RouterErrorUserInvalidParams},
 		// A tx_search whose tx.hash is not hex (state/txindex/kv lookForHash), and a genesis_chunked
 		// chunk past the last one: every node of the chain answers both the same.
@@ -1973,7 +1977,8 @@ func detectConnectionErrorFromString(msg string) *RouterError {
 // a log that names a connection fault would name the endpoint's connection in relay_end and in the
 // node-error log while the sender's verdict blames nobody. Nor is CometBFT's answer to an event query
 // it could not read (cometBFTQuotesTheQuery): it quotes the query, which is the request's own text,
-// and the rows give it the node's verdict.
+// and the rows give it their verdict. Either one in a batch keeps the whole batch from being read for
+// a connection fault, its other elements included.
 func DetectConnectionErrorInReplyText(text string) *RouterError {
 	if applicationText(text) || cometBFTQuotesTheQuery(text) {
 		return nil

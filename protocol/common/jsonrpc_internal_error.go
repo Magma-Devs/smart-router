@@ -121,13 +121,17 @@ func batchElementInternalError() ErrorMatcher {
 // readers write an internal error's text (cometBFTInternalError): tx_search, block_search and
 // subscribe quote the query, or a part of it, in the reason. From v0.38 on the reason is
 // "compile <the condition>: <why>"; before, "\nparse error near <rule> (...):\n<the part, quoted>\n".
-// subscribe writes "failed to parse query: " ahead of either.
+// subscribe writes "failed to parse query: " ahead of either. The results manager, the one caller
+// today, never reads a subscribe's reply, so that branch counts only once a subscribe's reply is read
+// there; it is kept so this reads the same texts the rows that classify them do.
 var cometBFTQueryQuoteText = regexp.MustCompile(`(?:^(?:HTTP \d+: )?|,-,)Internal error: (?:failed to parse query: )?(?:compile |\nparse error near )`)
 
 // cometBFTQuotesTheQuery reports whether text holds CometBFT's answer to a query it could not read.
 // The quote is the request's own text, which can say anything, so the answer says nothing of the
-// connection the router reached the node over (DetectConnectionErrorInReplyText). Its verdict is the
-// one the rows give the reason (USER_INVALID_PARAMS).
+// connection the router reached the node over (DetectConnectionErrorInReplyText). The rows give the
+// answer USER_INVALID_PARAMS. As for an application's text, a batch that holds such an answer as one
+// of its elements is not read for a connection fault at all: an element's text is not split from its
+// neighbours', since the quote itself may hold a batch's separator.
 func cometBFTQuotesTheQuery(text string) bool {
 	return cometBFTQueryQuoteText.MatchString(text)
 }

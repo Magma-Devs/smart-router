@@ -233,6 +233,7 @@ func TestCometBFTQueryAnswerNamesNoConnectionFault(t *testing.T) {
 	answers := func(words string) []string {
 		return []string{
 			"compile tx.height < '" + words + "': invalid op/arg combination (<, string)",
+			"compile tx.height < 'a\n" + words + "': invalid op/arg combination (<, string)",
 			"failed to parse query: compile tm.event > '" + words + "': invalid op/arg combination (>, string)",
 			"compile tx.memo CONTAINS " + words + ": unknown argument type TTag",
 			"\nparse error near value (line 1 symbol 13 - line 1 symbol 40):\n\"'" + words + "\"\n",
@@ -247,8 +248,7 @@ func TestCometBFTQueryAnswerNamesNoConnectionFault(t *testing.T) {
 			}
 		}
 	}
-	// tx_search's and block_search's answers, in both versions' words: the ones a relay reads.
-	for _, data := range []string{answers("connection refused")[0], answers("connection refused")[3]} {
+	for _, data := range answers("connection refused") {
 		text := JSONRPCErrorText(JSONRPCInternalErrorCode, "Internal error", data)
 		require.Same(t, RouterErrorUserInvalidParams, ClassifyError(nil, ChainFamilyCosmosSDK, TransportJsonRPC, JSONRPCInternalErrorCode, text), "%q", text)
 	}
@@ -260,4 +260,17 @@ func TestCometBFTQueryAnswerNamesNoConnectionFault(t *testing.T) {
 	// "compile " counts only where CometBFT writes it, at the start of the data.
 	quotedLater := JSONRPCErrorText(JSONRPCInternalErrorCode, "Internal error", "abci query: compile x: connection refused")
 	require.Same(t, RouterErrorConnectionRefused, DetectConnectionErrorInReplyText(quotedLater))
+}
+
+// A batch's elements are read as one text. As for an application's text, a batch that holds an answer
+// to a query CometBFT could not read is not read for a connection fault, its other elements included;
+// the same other element in a batch without such an answer still is.
+func TestDetectConnectionErrorInReplyText_ABatchHoldingAQueryAnswer(t *testing.T) {
+	answer := JSONRPCErrorText(JSONRPCInternalErrorCode, "Internal error", "compile tx.height < 'x': invalid op/arg combination (<, string)")
+	other := "upstream connect error or disconnect/reset before headers. reset reason: connection refused"
+	require.Same(t, RouterErrorConnectionRefused, DetectConnectionErrorInReplyText("tx (AB) not found,-,"+other))
+	require.Nil(t, DetectConnectionErrorInReplyText(answer+",-,"+other))
+	require.Nil(t, DetectConnectionErrorInReplyText(other+",-,"+answer))
+	application := ABCIQueryFailureMessage("sdk", 6, "unknown request")
+	require.Nil(t, DetectConnectionErrorInReplyText(application+",-,"+other), "the same as for an application's text")
 }

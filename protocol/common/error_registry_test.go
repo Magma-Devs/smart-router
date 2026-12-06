@@ -1505,6 +1505,16 @@ func checkShadow(t *testing.T, i, j int, a, b errorMapping) {
 			i, aCode.code, a.RouterError.Name, j, bCode.code, b.RouterError.Name)
 	}
 
+	// nodeosMessage shadowing: b reads one code and one whole message, so an earlier row that reads
+	// that message under that code matches every error b does.
+	if bNodeos, ok := b.Matcher.(nodeosMessageMatcher); ok {
+		if a.Matcher.Matches(bNodeos.status, bNodeos.message) {
+			t.Errorf("matcher[%d] %+v→%s shadows matcher[%d] nodeosMessage(%d, %q)→%s, which would never match",
+				i, a.Matcher, a.RouterError.Name, j, bNodeos.status, bNodeos.message, b.RouterError.Name)
+		}
+		return
+	}
+
 	// CodeAndMessage shadowing: b reads one code and a substring. An earlier row matches every error
 	// b does when it reads that code with a substring b's contains, reads that code alone, or reads
 	// a substring b's contains at any code.

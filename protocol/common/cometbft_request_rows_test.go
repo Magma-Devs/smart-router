@@ -92,3 +92,30 @@ func TestCometBFTRequestRows_AHashThatIsNotHexAndAChunkPastTheLast(t *testing.T)
 	// The indexer failing to read what it found is the node's own fault, as before.
 	require.Same(t, RouterErrorNodeInternalError, ClassifyError(nil, ChainFamilyCosmosSDK, TransportJsonRPC, JSONRPCInternalErrorCode, "Internal error: error while retrieving the result: leveldb: closed"))
 }
+
+// A condition that does not compile is the caller's in every form CometBFT writes it (v0.38 on): from
+// tx_search and block_search bare, from subscribe behind "failed to parse query: ", and with a quoted
+// string that holds a line break, which CometBFT's scanner takes inside quotes. The verdict ends the
+// request and blames no endpoint, as read for a retry (ClassifyNodeErrorForRetry, which a WebSocket
+// subscribe's failover reads) as well as by ClassifyError.
+func TestCometBFTRequestRows_AConditionThatDoesNotCompile(t *testing.T) {
+	for _, data := range []string{
+		"compile tm.event > 'x': invalid op/arg combination (>, string)",
+		"compile tm.event > 'a\nb': invalid op/arg combination (>, string)",
+		"failed to parse query: compile tm.event > 'x': invalid op/arg combination (>, string)",
+		"failed to parse query: compile tm.event > 'a\nb': invalid op/arg combination (>, string)",
+		"failed to parse query: compile tm.event =: missing argument for =",
+		"failed to parse query: compile tm.event = x: unknown argument type TTag",
+	} {
+		text := JSONRPCErrorText(JSONRPCInternalErrorCode, "Internal error", data)
+		for _, family := range []ChainFamily{ChainFamilyCosmosSDK, ChainFamilyUnknown} {
+			got := ClassifyError(nil, family, TransportJsonRPC, JSONRPCInternalErrorCode, text)
+			require.Same(t, RouterErrorUserInvalidParams, got, "family %d: %q", family, text)
+			require.False(t, got.Retryable, "%q", text)
+			require.False(t, got.EndpointAtFault(), "%q", text)
+			require.True(t, ClassifyNodeErrorForRetry(family, TransportJsonRPC, JSONRPCInternalErrorCode, text).IsNonRetryable, "%q", text)
+		}
+		require.Same(t, RouterErrorUserInvalidParams, ClassifyError(nil, ChainFamilyCosmosSDK, TransportJsonRPC, 500, "HTTP 500: "+text))
+		require.Same(t, RouterErrorUserInvalidParams, ClassifyError(nil, ChainFamilyCosmosSDK, TransportJsonRPC, 200, "tx (AB) not found,-,"+text))
+	}
+}
