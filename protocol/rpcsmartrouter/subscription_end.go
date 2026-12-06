@@ -27,7 +27,8 @@ const (
 	subscriptionEndConnectionClosed = "connection_closed"
 	// The client fell behind the pushes and the router dropped it (dropSlowClient).
 	subscriptionEndClientTooSlow = "client_too_slow"
-	// The node ended the subscription with an error on a connection that stayed up.
+	// The node ended the subscription: on WebSocket with an error on a connection that stayed up, on
+	// gRPC by closing the stream with OK or with a status a restore would only repeat.
 	subscriptionEndUpstreamEnded = "upstream_ended"
 	// The router lost the subscription upstream and could not restore it (giveUpSubscription).
 	subscriptionEndUpstreamLost = "upstream_lost"

@@ -80,12 +80,16 @@ whose restores and failures stay narrative lines.
 A client's own reason wins over the subscription's: a client that unsubscribes while its
 subscription is being given up reports `client_unsubscribed`.
 
-A stopping router wins over a closing connection. From the moment the router is told to stop
-(SIGTERM or SIGINT), a subscription that ends with its connection reports `router_shutdown`, not
-`connection_closed`: the stop closes every WebSocket connection with 1001 while the listeners drain,
-and a subscription still attached after the drain ends as the subscription manager closes. A
-connection the client closes itself in that time reports `router_shutdown` too. An unsubscribe
-request still reports `client_unsubscribed`.
+A stopping router wins over a closing WebSocket connection. From the moment the router is told to
+stop (SIGTERM or SIGINT), a WebSocket subscription that ends with its connection reports
+`router_shutdown`, not `connection_closed`: the stop closes every WebSocket connection with 1001
+while the listeners drain, and a subscription still attached after the drain ends as the
+subscription manager closes. A connection the client closes itself in that time reports
+`router_shutdown` too. An unsubscribe request still reports `client_unsubscribed`.
+
+A gRPC stream stays open through the listeners' drain and ends with UNAVAILABLE as the subscription
+manager stops, which reports `router_shutdown`. A stream its client ends before that reports
+`connection_closed`.
 
 ## Tests
 
