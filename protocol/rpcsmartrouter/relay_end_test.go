@@ -114,6 +114,15 @@ func normalizeRelayEnd(t *testing.T, line string, sortAttempts bool) map[string]
 	}
 	event["error"] = stable(requireRelayEndString(t, event, "error"))
 
+	// The upstreams one batch's consistency check passes over are listed in arbitrary order.
+	if skipped, isList := event["skipped"].([]any); isList {
+		upstream := func(i int) string {
+			skip, _ := skipped[i].(map[string]any)
+			return fmt.Sprint(skip["upstream"])
+		}
+		sort.SliceStable(skipped, func(i, j int) bool { return upstream(i) < upstream(j) })
+	}
+
 	raw, present := event["attempts"]
 	if !present {
 		return event
@@ -299,6 +308,41 @@ const (
 	relayEndShortWait = 5 * time.Second
 )
 
+// relayEndCrossValidate asks for a cross-validated relay of maxParticipants providers, agreementThreshold
+// of which have to agree.
+func relayEndCrossValidate(maxParticipants, agreementThreshold int) []pairingtypes.Metadata {
+	return []pairingtypes.Metadata{
+		{Name: common.CROSS_VALIDATION_HEADER_MAX_PARTICIPANTS, Value: strconv.Itoa(maxParticipants)},
+		{Name: common.CROSS_VALIDATION_HEADER_AGREEMENT_THRESHOLD, Value: strconv.Itoa(agreementThreshold)},
+	}
+}
+
+// relayEndThreeBalances is three upstreams that would each answer the same balance at once.
+func relayEndThreeBalances(*testing.T) []relayEndNode {
+	return []relayEndNode{
+		{"node-a", relayEndReply(200, relayEndBalance, 0)},
+		{"node-b", relayEndReply(200, relayEndBalance, 0)},
+		{"node-c", relayEndReply(200, relayEndBalance, 0)},
+	}
+}
+
+// relayEndSeedTips sets the chain tip and, by upstream name, the tip each upstream's own URL is at.
+func relayEndSeedTips(chainTip int64, tips map[string]int64) func(*testing.T, *RPCSmartRouterServer, *provideroptimizer.ProviderOptimizer, map[string]string) {
+	return func(_ *testing.T, server *RPCSmartRouterServer, _ *provideroptimizer.ProviderOptimizer, urls map[string]string) {
+		server.chainState = seedChainTip(chainTip)
+		for name, url := range urls {
+			seedEndpointTip("ETH1", spectypes.APIInterfaceJsonRPC, url, tips[name])
+		}
+	}
+}
+
+// relayEndRefusedUnsent checks a cross-validated request refused for capacity.
+func relayEndRefusedUnsent(t *testing.T, result *common.RelayResult, err error) {
+	require.Error(t, err)
+	require.NotNil(t, result)
+	require.Equal(t, common.CrossValidationReasonInsufficientCapacity, result.CrossValidationFailureReason)
+}
+
 // relayEndCaseGUID is stable per case name, so adding a case leaves the other golden files alone.
 func relayEndCaseGUID(name string) uint64 {
 	hash := fnv.New32a()
@@ -320,7 +364,10 @@ func TestRelayEnd_ExitPaths(t *testing.T) {
 		body     string
 		metadata []pairingtypes.Metadata
 		timeout  time.Duration
-		check    func(t *testing.T, result *common.RelayResult, err error)
+		// seed sets what the router knows before the request: the chain tip, each upstream's own tip
+		// by its URL, and the block the optimizer last saw an upstream at.
+		seed  func(t *testing.T, server *RPCSmartRouterServer, optimizer *provideroptimizer.ProviderOptimizer, urls map[string]string)
+		check func(t *testing.T, result *common.RelayResult, err error)
 	}{
 		{
 			name: "read_ok",
@@ -500,6 +547,93 @@ func TestRelayEnd_ExitPaths(t *testing.T) {
 			body:  `[{"jsonrpc":"2.0","method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001","latest"],"id":1},{"jsonrpc":"2.0","method":"eth_chainId","params":[],"id":2}]`,
 			check: func(t *testing.T, _ *common.RelayResult, err error) { require.NoError(t, err) },
 		},
+		{
+			// Two of three agree before the third answers: the round ends on the threshold.
+			name:   "cross_validation_agreed",
+			fanOut: true,
+			nodes: func(*testing.T) []relayEndNode {
+				return []relayEndNode{
+					// One after another, so which answer is served and which is still out is fixed.
+					{"node-a", relayEndReply(200, relayEndBalance, 0)},
+					{"node-b", relayEndReply(200, relayEndBalance, 200*time.Millisecond)},
+					{"node-c", relayEndReply(200, relayEndBalance, 2*time.Second)},
+				}
+			},
+			body:     relayEndRead,
+			metadata: relayEndCrossValidate(3, 2),
+			check:    func(t *testing.T, _ *common.RelayResult, err error) { require.NoError(t, err) },
+		},
+		{
+			name:   "cross_validation_no_agreement",
+			fanOut: true,
+			nodes: func(*testing.T) []relayEndNode {
+				return []relayEndNode{
+					{"node-a", relayEndReply(200, `{"jsonrpc":"2.0","id":1,"result":"0x10"}`, 0)},
+					{"node-b", relayEndReply(200, `{"jsonrpc":"2.0","id":1,"result":"0x11"}`, 0)},
+					{"node-c", relayEndReply(200, `{"jsonrpc":"2.0","id":1,"result":"0x12"}`, 0)},
+				}
+			},
+			body:     relayEndRead,
+			metadata: relayEndCrossValidate(3, 2),
+			check:    func(t *testing.T, _ *common.RelayResult, err error) { require.Error(t, err) },
+		},
+		{
+			name:   "cross_validation_insufficient_responses",
+			fanOut: true,
+			nodes: func(*testing.T) []relayEndNode {
+				return []relayEndNode{
+					{"node-a", relayEndReply(200, relayEndBalance, 0)},
+					// After node-a's answer, so the round counts it whichever way it ends.
+					{"node-b", relayEndReply(200, relayEndReverted, 200*time.Millisecond)},
+					{"node-c", relayEndReply(200, relayEndReverted, 200*time.Millisecond)},
+				}
+			},
+			body:     relayEndRead,
+			metadata: relayEndCrossValidate(3, 2),
+			check:    func(t *testing.T, _ *common.RelayResult, err error) { require.Error(t, err) },
+		},
+		{
+			// More participants than the router has providers: refused before anything is sent.
+			name: "cross_validation_insufficient_capacity",
+			nodes: func(*testing.T) []relayEndNode {
+				return []relayEndNode{{"node-a", relayEndReply(200, relayEndBalance, 0)}}
+			},
+			body:     relayEndRead,
+			metadata: relayEndCrossValidate(3, 2),
+			check:    func(t *testing.T, _ *common.RelayResult, err error) { require.Error(t, err) },
+		},
+		{
+			// The router takes a session on each of the three, the consistency check passes over the
+			// two that lag, and one is short of the threshold: refused with nothing sent.
+			name:     "cross_validation_refused_after_consistency_check",
+			nodes:    relayEndThreeBalances,
+			body:     relayEndRead,
+			metadata: relayEndCrossValidate(3, 2),
+			seed:     relayEndSeedTips(100, map[string]int64{"node-a": 100, "node-b": 50, "node-c": 50}),
+			check:    relayEndRefusedUnsent,
+		},
+		{
+			// Every one of the three lags, so the consistency check leaves no one to send to.
+			name:     "cross_validation_refused_every_upstream_lagging",
+			nodes:    relayEndThreeBalances,
+			body:     relayEndRead,
+			metadata: relayEndCrossValidate(3, 2),
+			seed:     relayEndSeedTips(100, map[string]int64{"node-a": 50, "node-b": 50, "node-c": 50}),
+			check:    relayEndRefusedUnsent,
+		},
+		{
+			// Two of the three are known to be below the block the request names, so selection hands
+			// back one session, short of the threshold before the consistency check runs.
+			name:     "cross_validation_refused_below_requested_block",
+			nodes:    relayEndThreeBalances,
+			body:     `{"jsonrpc":"2.0","method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001","0x3e8"],"id":1}`,
+			metadata: relayEndCrossValidate(3, 2),
+			seed: func(_ *testing.T, _ *RPCSmartRouterServer, optimizer *provideroptimizer.ProviderOptimizer, _ map[string]string) {
+				optimizer.AppendSyncData("node-b", 999, provideroptimizer.SyncReference{})
+				optimizer.AppendSyncData("node-c", 999, provideroptimizer.SyncReference{})
+			},
+			check: relayEndRefusedUnsent,
+		},
 	}
 
 	for _, tc := range cases {
@@ -509,7 +643,17 @@ func TestRelayEnd_ExitPaths(t *testing.T) {
 			if tc.backups != nil {
 				backups = tc.backups(t)
 			}
-			server, _ := newRelayEndServerWithBackups(t, "ETH1", spectypes.APIInterfaceJsonRPC, eth, tc.nodes(t), backups)
+			optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "ETH1")
+			server, urls := newRelayEndServerScoredBy(t, optimizer, "ETH1", spectypes.APIInterfaceJsonRPC, eth, tc.nodes(t), backups)
+			// The tip store is process-wide and keyed by URL, so a port an earlier test used is cleared.
+			for _, url := range urls {
+				key := endpointtip.Key("ETH1", spectypes.APIInterfaceJsonRPC, url)
+				endpointtip.Default().Remove(key)
+				t.Cleanup(func() { endpointtip.Default().Remove(key) })
+			}
+			if tc.seed != nil {
+				tc.seed(t, server, optimizer, urls)
+			}
 			guid := relayEndCaseGUID(tc.name)
 			timeout := tc.timeout
 			if timeout == 0 {

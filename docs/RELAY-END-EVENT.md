@@ -101,6 +101,7 @@ the router (an HTTP 405, for one); the router's own health and probe relays.
 | `tx_log` | string | when `tx_code` is not `0` | The node's reason for the refusal, redacted and capped like `error`. |
 | `skipped` | array | when the consistency check passed an upstream over | One entry each time the consistency check passed an upstream over before sending because it was too far behind the chain tip: `upstream`, `lag` (blocks behind the tip), `threshold` (the lag allowed) and `batch` (the batch it was passed over in). A skipped upstream got no request then; it is in `attempts` only if it was sent later, as a stale fallback. |
 | `attempts` | array | when `stateful` is `true`, when `outcome` is not `ok`, when the relay took more than one attempt or its only attempt failed (a retry, a hedge, a recovery on another upstream), or when an upstream was skipped | One entry per upstream attempt; see [attempts](#attempts). `[]` when nothing was sent. A read its first attempt answered leaves it out. |
+| `cross_validation` | object | when `selection` is `cross_validation` | The rule the request was held to and how its round went; see [cross_validation](#cross_validation). |
 
 LogQL's `json` parser renders numbers and booleans as strings (`has_reply="false"`, `status="500"`)
 and skips arrays; `| json attempts="attempts"` extracts the raw array. The fleet's log collector puts
@@ -187,6 +188,31 @@ errors, successes, not by time.
 An attempt with no result when the relay ends is `timeout` if the budget ran out and `cancelled`
 otherwise. Its upstream may still act on the request: a stateful write keeps delivering for up to
 5 s after the relay ends, so a transaction reported this way may still land.
+
+## cross_validation
+
+A cross-validated request asks several providers and serves an answer only when enough of them
+agree. The object carries the rule as resolved for the request (the caller's headers within the
+method's policy) and the round as it stood when the relay ended. The providers themselves, with
+each one's outcome, are in `attempts`.
+
+| Field | Type | Value |
+| --- | --- | --- |
+| `agreement_threshold` | number | How many answers have to agree. |
+| `max_participants` | number | How many providers the request may ask. |
+| `min_groups` | number | How many provider groups the agreeing answers have to span; `1` when the rule asks for no spread. |
+| `per_group_quorum` | boolean | `true` when each of `min_groups` groups has to reach `agreement_threshold` on its own. |
+| `asked` | number | The providers the request was sent to. A provider whose attempt is `not_sent` is not one of them. `0` when the request was refused before anything was sent. |
+| `answers` | number | The providers that answered with a reply that is not a node error, by the time the relay ended. A round that reaches its threshold ends without waiting for the rest, so on an `ok` this can be less than `asked`. |
+| `node_errors` | number | The providers that answered with a node error, which do not count toward agreement. |
+| `most_agreeing` | number | The size of the largest set of answers that agree with each other. On a failed round, how close it came to `agreement_threshold`. |
+| `reason` | string | Why the round failed, the value of the `router-cross-validation-failure-reason` reply header: `insufficient-responses`, `no-agreement`, `diversity-unmet`, `group-quorum-unmet`, or, for a request refused before anything was sent, `insufficient-capacity` or `insufficient-groups`. `""` when the round did not fail: the client got an agreed answer, or it left (`stop_reason` `CallerGone`) before any attempt came back, which `has_reply` tells apart. A client that leaves after an attempt came back gets the reason the round's results give by then, as the reply header does: `insufficient-responses` while fewer than `agreement_threshold` answered. |
+
+Absent when the relay ended before its selection was known: `selection` is `""`, as for invalid
+cross-validation headers.
+
+The `cross-validation record` line, written once per cross-validated request for compliance, carries
+the same rule beside each provider's digest; `GUID` here is its `requestId`.
 
 ## error_code
 

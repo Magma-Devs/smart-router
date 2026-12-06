@@ -1,0 +1,65 @@
+{
+  "GUID": "7928580",
+  "api_interface": "jsonrpc",
+  "attempts": [
+    {
+      "batch": 0,
+      "error_code": "",
+      "latency_ms": "<ms>",
+      "message": "",
+      "outcome": "ok",
+      "returned_to_client": true,
+      "sent_ms": "<ms>",
+      "upstream": "node-a"
+    },
+    {
+      "batch": 0,
+      "error_code": "",
+      "latency_ms": "<ms>",
+      "message": "",
+      "outcome": "ok",
+      "returned_to_client": false,
+      "sent_ms": "<ms>",
+      "upstream": "node-b"
+    },
+    {
+      "batch": 0,
+      "error_code": "",
+      "message": "",
+      "outcome": "cancelled",
+      "returned_to_client": false,
+      "sent_ms": "<ms>",
+      "upstream": "node-c"
+    }
+  ],
+  "chain": "ETH1",
+  "cross_validation": {
+    "agreement_threshold": 2,
+    "answers": 2,
+    "asked": 3,
+    "max_participants": 3,
+    "min_groups": 1,
+    "most_agreeing": 2,
+    "node_errors": 0,
+    "per_group_quorum": false,
+    "reason": ""
+  },
+  "error": "",
+  "error_code": "",
+  "event": "relay_end",
+  "has_reply": true,
+  "is_batch": false,
+  "latency_ms": "<ms>",
+  "level": "info",
+  "message": "relay_end",
+  "method": "eth_getBalance",
+  "outcome": "ok",
+  "reply_bytes": 40,
+  "request_bytes": 115,
+  "schema": 2,
+  "selection": "cross_validation",
+  "served_by": "node-a",
+  "stateful": false,
+  "status": 200,
+  "stop_reason": "Success"
+}
