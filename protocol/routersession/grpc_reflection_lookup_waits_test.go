@@ -308,3 +308,22 @@ func TestDescriptorResolver_AListReadLetsAWaitingServiceThrough(t *testing.T) {
 	require.NoError(t, <-answered)
 	require.Less(t, time.Since(started), memory/2, "let through by the list read, not after the wait")
 }
+
+// A read of the node's list that names a service after its lookup found the service unlisted, and before
+// the lookup begins to wait for its turn, lets it through too, as a read during the wait does: the wait
+// does not run until the next read, or for one reflection-timeout, while another lookup has the node.
+func TestDescriptorResolver_AListReadJustBeforeTheWaitLetsAServiceThrough(t *testing.T) {
+	const memory = time.Second
+	g := newGRPCConnOverServer(t, startSlowReflectionServer(t, 0))
+	g.nodeUrl.GrpcConfig.ReflectionTimeout = memory
+	g.resolver.place <- struct{}{}
+	defer func() { <-g.resolver.place }()
+
+	// The read lands between askNode's check of the list and takePlace.
+	g.resolver.noteServiceList([]string{"grpc.health.v1.Health"})
+	started := time.Now()
+	release, err := g.resolver.takePlace("grpc.health.v1.Health")
+	require.NoError(t, err)
+	release()
+	require.Less(t, time.Since(started), memory/2, "let through by the list read, not after the wait")
+}

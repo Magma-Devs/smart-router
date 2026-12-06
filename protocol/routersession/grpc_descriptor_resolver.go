@@ -821,6 +821,11 @@ func (r *GRPCDescriptorResolver) takePlace(name string) (release func(), err err
 	defer wait.Stop()
 	for {
 		listRead := r.listReadSignal()
+		// A read that named name after askNode looked, and before this wait took the signal, closed the
+		// signal before it: it lets name through here, or the wait would run until the next read.
+		if r.nodeListed(name) {
+			return func() {}, nil
+		}
 		select {
 		case r.place <- struct{}{}:
 			return func() { <-r.place }, nil
