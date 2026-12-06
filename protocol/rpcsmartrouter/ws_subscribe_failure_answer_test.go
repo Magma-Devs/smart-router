@@ -104,7 +104,8 @@ func requestLines(seen int, guid string) []string {
 // url by IP or by name with nothing listening, a name that does not resolve, an endpoint that turns
 // the connection away, and one that answers the subscribe with an error of its own. The client frame
 // names no endpoint and carries none of the endpoint's text. The request's log lines and its
-// relay_end keep the reason, with the endpoint's address written [address].
+// relay_end keep the reason, with an IP address written [address] and the endpoint's host written
+// as relay_end names the upstream, by provider (common.WithNodeAddressAs).
 func TestWebSocketSubscribeFailure_TheClientIsAnsweredWithTheRoutersSentence(t *testing.T) {
 	type endpoint struct {
 		url string
@@ -127,34 +128,36 @@ func TestWebSocketSubscribeFailure_TheClientIsAnsweredWithTheRoutersSentence(t *
 	cases := []struct {
 		name string
 		node func(t *testing.T) endpoint
-		// redacted marks a reason that names an address, so relay_end writes it [address].
-		redacted bool
+		// redacted marks a reason that names an IP address, which relay_end writes [address]; named
+		// marks one that names the endpoint's host, which relay_end writes as it names the upstream,
+		// by provider.
+		redacted, named bool
 	}{
 		// Port 1 is closed and is never a port the system hands a socket of this test, the client's
 		// or the listener's, whose addresses are in the request's log lines.
 		{"an IP nothing listens on", func(t *testing.T) endpoint {
 			return endpoint{url: "ws://127.0.0.1:1", address: []string{"127.0.0.1:1"}}
-		}, true},
+		}, true, false},
 		{"a name nothing listens on", func(t *testing.T) endpoint {
 			return endpoint{url: "ws://localhost:1", address: []string{"localhost", "127.0.0.1:1", "[::1]:1"}}
-		}, true},
+		}, true, false},
 		{"a name that does not resolve", func(t *testing.T) endpoint {
 			return endpoint{url: "ws://subscribe-node.invalid:7002", address: []string{"subscribe-node.invalid", ":7002"}}
-		}, true},
+		}, false, true},
 		{"an endpoint that turns the connection away", func(t *testing.T) endpoint {
 			node, address := mockNode(t)
 			node.setRefusing(true)
 			return endpoint{url: node.URL(), address: address}
-		}, false},
+		}, false, false},
 		{"an endpoint that resets the connection on the subscribe", func(t *testing.T) endpoint {
 			url, address := resettingNode(t)
 			return endpoint{url: url, address: address}
-		}, true},
+		}, true, false},
 		{"an endpoint that refuses the subscribe naming an address", func(t *testing.T) endpoint {
 			node, address := mockNode(t)
 			node.subscribeRefusal.Store(&rpcclient.JsonError{Code: -32000, Message: "upstream 192.0.2.30:7003 is not available"})
 			return endpoint{url: node.URL(), address: address, answer: []string{"192.0.2.30", "not available"}}
-		}, true},
+		}, true, false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -180,6 +183,13 @@ func TestWebSocketSubscribeFailure_TheClientIsAnsweredWithTheRoutersSentence(t *
 			if c.redacted {
 				require.Contains(t, events[0], "[address]", "relay_end keeps the reason, with the address replaced: %s", events[0])
 			}
+			if c.named {
+				var event struct {
+					Error string `json:"error"`
+				}
+				require.NoError(t, json.Unmarshal([]byte(events[0]), &event), events[0])
+				require.Contains(t, event.Error, manager.endpointNames.name(node.url), "relay_end keeps the reason, with the host written as the upstream's name: %s", events[0])
+			}
 			lines := requestLines(seenLines, guid)
 			require.GreaterOrEqual(t, len(lines), 3, "the request's log lines: %v", lines)
 			for _, line := range lines {
@@ -189,21 +199,22 @@ func TestWebSocketSubscribeFailure_TheClientIsAnsweredWithTheRoutersSentence(t *
 	}
 }
 
-// relay_end's attempt quotes the endpoint's answer to a refused subscribe with the endpoint's address
-// written [address], as the error's text has it: the endpoint by IP or by name, named in the answer's
-// message or in an internal error's data.
+// relay_end's attempt quotes the endpoint's answer to a refused subscribe with the node named as the
+// attempt's error names it: an IP address as [address], the endpoint's host as relay_end names the
+// upstream, by provider. The endpoint is by IP or by name, named in the answer's message or in an
+// internal error's data.
 func TestWebSocketSubscribeFailure_RelayEndQuotesTheEndpointsAnswerWithItsAddressReplaced(t *testing.T) {
 	answers := []struct {
-		name   string
-		answer func(address string) *rpcclient.JsonError
-		quoted string
+		name string
+		// answer is the endpoint's refusal, naming the node as node.
+		answer func(node string) *rpcclient.JsonError
 	}{
-		{"in its message", func(address string) *rpcclient.JsonError {
-			return &rpcclient.JsonError{Code: -32000, Message: "upstream " + address + " is not available"}
-		}, "upstream [address] is not available"},
-		{"in an internal error's data", func(address string) *rpcclient.JsonError {
-			return &rpcclient.JsonError{Code: -32603, Message: "Internal error", Data: "dial tcp " + address + ": connect: connection refused"}
-		}, "Internal error: dial tcp [address]: connect: connection refused"},
+		{"in its message", func(node string) *rpcclient.JsonError {
+			return &rpcclient.JsonError{Code: -32000, Message: "upstream " + node + " is not available"}
+		}},
+		{"in an internal error's data", func(node string) *rpcclient.JsonError {
+			return &rpcclient.JsonError{Code: -32603, Message: "Internal error", Data: "dial tcp " + node + ": connect: connection refused"}
+		}},
 	}
 	for _, byName := range []bool{false, true} {
 		for _, a := range answers {
@@ -237,7 +248,25 @@ func TestWebSocketSubscribeFailure_RelayEndQuotesTheEndpointsAnswerWithItsAddres
 
 				events := newRelayEndsSince(read, seen)
 				require.Len(t, events, 1, "one relay_end for the subscribe")
-				require.Contains(t, events[0], `"message":"`+a.quoted+`"`, "the attempt quotes the answer, with the endpoint's address replaced: %s", events[0])
+				var event struct {
+					Error    string `json:"error"`
+					Attempts []struct {
+						Upstream string `json:"upstream"`
+						Message  string `json:"message"`
+					} `json:"attempts"`
+				}
+				require.NoError(t, json.Unmarshal([]byte(events[0]), &event), events[0])
+				require.Len(t, event.Attempts, 1, events[0])
+				upstream := manager.endpointNames.name(url)
+				require.Equal(t, upstream, event.Attempts[0].Upstream)
+				nodeName := "[address]"
+				if byName {
+					nodeName = upstream
+				}
+				quoted := a.answer(nodeName)
+				require.Equal(t, common.JSONRPCErrorText(quoted.Code, quoted.Message, quoted.Data), event.Attempts[0].Message,
+					"the attempt quotes the answer, naming the node as relay_end names it: %s", events[0])
+				require.Contains(t, event.Error, quoted.Message, "the error names the node as the attempt does: %s", events[0])
 				lines := requestLines(seenLines, guid)
 				require.GreaterOrEqual(t, len(lines), 3, "the request's log lines: %v", lines)
 				for _, line := range lines {

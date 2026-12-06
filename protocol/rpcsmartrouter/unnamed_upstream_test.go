@@ -140,8 +140,8 @@ func TestDirectRPCRelaySender_WithNoNameIsItsURLFingerprint(t *testing.T) {
 }
 
 // A subscribe whose connection fails names the node in relay_end's error and in its attempt's
-// message as relay_end names the upstream, and the client's reply names it so too: by its provider
-// name, or by its url's fingerprint with none. The host is in neither.
+// message as relay_end names the upstream: by its provider name, or by its url's fingerprint with
+// none. The client's reply is the router's own sentence. The host is in neither.
 func TestRelayEnd_WebSocketSubscribeFailureNamesTheNodeByProvider(t *testing.T) {
 	host := unnamedUpstreamSecret + ".mainnet.vendor.invalid"
 	nodeURL := "ws://" + host + ":8546/ws"
