@@ -276,6 +276,48 @@ func TestGRPCJoin_WaitersTakeTheLastChanceWhenTheUrlInRotationHangs(t *testing.T
 	require.Equal(t, 1, active, "every client shares the one stream out of rotation")
 }
 
+// The method's definition shares the attempt's one budget with the dial: the node in rotation takes
+// the connection at once and its reflection never answers, so the lookup gets what the dial left of
+// ConnectionTimeout, not the reflection timeout (5 s by default). The client takes the last chance
+// within about one budget.
+func TestGRPCJoin_AMethodLookupThatNeverAnswersSpendsTheAttemptsBudget(t *testing.T) {
+	nodeA := startFakeStreamingUpstream(t)
+	stalled := startStalledReflectionNode(t)
+	cfg := DefaultGRPCStreamingConfig()
+	cfg.ConnectionTimeout = 300 * time.Millisecond
+	endpoints := []*common.NodeUrl{
+		{Url: "grpc://" + nodeA.addr, GrpcConfig: common.GrpcConfig{AllowInsecure: true}},
+		{Url: "grpc://" + stalled, GrpcConfig: common.GrpcConfig{AllowInsecure: true}},
+	}
+	require.Greater(t, endpoints[1].GrpcConfig.GetReflectionTimeout(), 10*cfg.ConnectionTimeout,
+		"premise: the reflection timeout alone would hold the attempt far past its budget")
+	manager := NewDirectGRPCSubscriptionManager(nil, "SUI", spectypes.APIInterfaceGrpc, endpoints, nil, nil, cfg)
+	defer manager.Stop()
+	pool, err := manager.getOrCreatePool(endpoints[0])
+	require.NoError(t, err)
+	conn, err := pool.take(context.Background(), false)
+	require.NoError(t, err)
+	conn.descriptors.cache.Store("grpc.reflection.v1.ServerReflection.ServerReflectionInfo", streamingMethodDescriptor(t))
+
+	message := newGrpcSubscriptionMessage(t)
+	_, _, err = manager.StartSubscription(context.Background(), message, "dapp", "1.1.1.1", "stream-1", nil)
+	require.NoError(t, err)
+	requireUpstreamStreamOpened(t, nodeA)
+
+	ranks := map[string]int{endpoints[0].Url: 2}
+	manager.SetURLLendRank(func(url string) int { return ranks[url] })
+
+	start := time.Now()
+	_, _, err = manager.StartSubscription(context.Background(), message, "dapp", "2.2.2.2", "stream-2", nil)
+	latency := time.Since(start)
+	require.NoError(t, err, "the client takes the last chance")
+	require.Less(t, latency, 2*cfg.ConnectionTimeout, "the lookup ran past the attempt's budget")
+	manager.lock.RLock()
+	active := len(manager.activeSubscriptions)
+	manager.lock.RUnlock()
+	require.Equal(t, 1, active, "the client joined the live stream out of rotation")
+}
+
 // A stream limit stops a client opening a stream, not joining a live one, which opens none: the
 // joins above the limit checks were already exempt. A refusal at the limit takes the last chance,
 // as a failed open does. Before, it returned the limit's error while a live stream for the params
