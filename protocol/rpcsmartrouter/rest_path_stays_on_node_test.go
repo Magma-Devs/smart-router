@@ -12,6 +12,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
 	"github.com/magma-Devs/smart-router/protocol/chainlibtest"
+	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/stretchr/testify/require"
@@ -189,11 +190,12 @@ func TestRESTRelay_ClientPathAndQueryStayUnderTheNodeURL(t *testing.T) {
 	}
 }
 
-// TestRESTRelay_NodeURLPathGoesAsConfigured pins the node url's own path on the wire (MAG-5259): its
-// escapes, a trailing encoded slash included, reach the node as configured, while a client's encoded
-// slash under it reaches the node decoded, as the parser matched it. The parser never reads the node
-// url's path, so the router and the node read one path either way.
-func TestRESTRelay_NodeURLPathGoesAsConfigured(t *testing.T) {
+// TestRESTRelay_NodeURLPathKeepsItsEscapes pins the node url's own path on the wire (MAG-5259): its
+// escapes, a trailing encoded slash included, reach the node as the JSON-RPC sender and the provider
+// checks send them, while a client's encoded slash under it reaches the node decoded, as the parser
+// matched it. The parser never reads the node url's path, so the router and the node read one path
+// either way.
+func TestRESTRelay_NodeURLPathKeepsItsEscapes(t *testing.T) {
 	ctx := context.Background()
 
 	received := make(chan string, 1)
@@ -284,6 +286,82 @@ func TestRESTRelay_EncodedLeadingSlashIsOneSlash(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("the configured node never received the relay")
 			}
+		})
+	}
+}
+
+// TestNodeURLPath_EverySenderSendsTheJSONRPCPostsPath pins MAG-5259's invariant on a real request
+// line: for each node url, the REST relay (RequestURL), the Tendermint URI GET and the REST endpoint
+// poller (JoinURLPath) send their path under the very path net/http writes when the node url itself
+// is POSTed, as the JSON-RPC sender, health and the provider checks send it. A node is relayed on the
+// path it was checked on. Only a literal trailing slash of the node url is dropped before "/x".
+func TestNodeURLPath_EverySenderSendsTheJSONRPCPostsPath(t *testing.T) {
+	ctx := context.Background()
+	received := make(chan string, 1)
+	node := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		received <- r.RequestURI
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x1"}`))
+	}))
+	t.Cleanup(node.Close)
+	requestLine := func(t *testing.T) string {
+		t.Helper()
+		select {
+		case got := <-received:
+			return got
+		case <-time.After(5 * time.Second):
+			t.Fatal("the node never received the request")
+			return ""
+		}
+	}
+
+	for _, basePath := range []string{
+		"",
+		"/gw/KEY",
+		"/gw/KEY/",
+		"/gw/K%2FEY",
+		"/gw/KEY%2F",
+		"/gw/K%2FEY|v1",
+		"/gw/K%2FEY!(x)*[y]'",
+		"/gw/{x}",
+		"/gw/K%2F{x}",
+		"/gw/a b%2F",
+		"/gw/\u00c9%2F",
+		"/gw/K%41Y",
+		"/gw/KEY|%2F",
+	} {
+		t.Run(basePath, func(t *testing.T) {
+			nodeURL := common.NodeUrl{Url: node.URL + basePath}
+			conn, err := routersession.NewDirectRPCConnection(ctx, nodeURL, 5, "")
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = conn.Close() })
+			doer, ok := conn.(routersession.HTTPDirectRPCDoer)
+			require.True(t, ok)
+			get := func(t *testing.T, fullURL string) string {
+				t.Helper()
+				_, err := doer.DoHTTPRequest(ctx, routersession.HTTPRequestParams{Method: http.MethodGet, URL: fullURL})
+				require.NoError(t, err)
+				return requestLine(t)
+			}
+
+			_, err = conn.SendRequest(ctx, []byte(`{"jsonrpc":"2.0","id":1,"method":"x"}`), nil)
+			require.NoError(t, err)
+			want := strings.TrimSuffix(requestLine(t), "/") + "/x"
+
+			restURL, err := nodeURL.RequestURL("/x")
+			require.NoError(t, err)
+			tendermintURL, err := tendermintURIRequestURL(&nodeURL, "x")
+			require.NoError(t, err)
+			pollerURL, err := common.JoinURLPath(conn.GetURL(), "/x")
+			require.NoError(t, err)
+
+			gotREST := get(t, restURL)
+			gotTendermint := get(t, tendermintURL)
+			gotPoller := get(t, pollerURL)
+			t.Logf("node url path %q: JSON-RPC POST + /x %q, REST %q, Tendermint GET %q, poller %q", basePath, want, gotREST, gotTendermint, gotPoller)
+			require.Equal(t, want, gotREST, "REST relay")
+			require.Equal(t, want, gotTendermint, "Tendermint URI GET")
+			require.Equal(t, want, gotPoller, "REST endpoint poller")
 		})
 	}
 }

@@ -23,10 +23,11 @@ const UnixSocketPrefix = "unix:"
 // and re-encoded by String(), so "%2F" leaves as "/": the router matches the spec api on the
 // decoded path, and the node gets that same path.
 //
-// The base URL's own path goes as configured (configuredBasePath), as the JSON-RPC and WebSocket
-// senders send a node url: the router never matches it against the spec. Every escape in it stays as
-// written, an encoded slash (a key, say) part of its segment, not a separator, a trailing one
-// included: ".../KEY%2F" with "/x" is ".../KEY%2F/x" (MAG-5259).
+// The base URL's own path goes exactly as net/http sends the node url itself, the way the JSON-RPC
+// sender, health and the provider checks send it (configuredBasePath): the router never matches it
+// against the spec, and a node must be relayed on the path it was checked on. An encoded slash in it
+// (a key, say) is part of its segment, not a separator, a trailing one included: ".../KEY%2F" with
+// "/x" is ".../KEY%2F/x" (MAG-5259).
 func JoinURLPath(base, path string) (string, error) {
 	return joinURLPath(base, path, "")
 }
@@ -93,44 +94,23 @@ func joinURLPath(base, path, reservedQuery string) (string, error) {
 	return baseURL.String(), nil
 }
 
-// configuredBasePath is baseURL's path as the join puts the request path under it: decoded (path)
-// and as configured (rawPath, escapedAsConfigured), each without the trailing literal slash. A
-// trailing "%2F" is no literal slash: it is part of the last segment, and stays.
+// configuredBasePath is baseURL's path as the join puts the request path under it: the path net/http
+// writes on the request line for the node url itself (EscapedPath: the configured escapes when Go
+// reads them as a valid encoding, and otherwise the decoded path encoded afresh), and that path
+// decoded, each without the trailing literal slash. A trailing "%2F" is no literal slash: it is part
+// of the last segment, and stays.
 func configuredBasePath(baseURL *url.URL) (path, rawPath string) {
-	path, rawPath = baseURL.Path, escapedAsConfigured(baseURL)
+	path, rawPath = baseURL.Path, baseURL.EscapedPath()
 	if strings.HasSuffix(rawPath, "/") { // a literal "/" is a "/" in the decoded path too
 		path, rawPath = strings.TrimSuffix(path, "/"), strings.TrimSuffix(rawPath, "/")
 	}
 	return path, rawPath
 }
 
-// escapedAsConfigured is baseURL's path in the form it was configured in: every escape it holds kept
-// as written, and a character url.Parse takes unescaped but a request line cannot carry as it is
-// ("|", "{", "^", a space, a non-ASCII byte) escaped as String() escapes any path. EscapedPath alone
-// keeps the configured form only when it needs no such escape; otherwise it encodes the decoded path
-// afresh, and "%2F" goes out as "/".
-func escapedAsConfigured(baseURL *url.URL) string {
-	raw := baseURL.RawPath
-	if raw == "" { // url.Parse leaves RawPath empty when the configured form is EscapedPath's own
-		return baseURL.EscapedPath()
-	}
-	var escaped strings.Builder
-	for {
-		i := strings.IndexByte(raw, '%')
-		if i < 0 || i+3 > len(raw) {
-			escaped.WriteString(escapePathText(raw))
-			return escaped.String()
-		}
-		// url.Parse refuses a path with a malformed escape, so raw[i:i+3] is "%" and two hex digits.
-		escaped.WriteString(escapePathText(raw[:i]))
-		escaped.WriteString(raw[i : i+3])
-		raw = raw[i+3:]
-	}
-}
-
-// escapePathText is text, path text that holds no escape, escaped as String() escapes a path.
-func escapePathText(text string) string {
-	return (&url.URL{Path: text}).EscapedPath()
+// CollapseLeadingSlashes is path with its leading slashes, however many, made one: "//x" and "x"
+// are "/x". The REST listener and parser read a client's path with one leading slash.
+func CollapseLeadingSlashes(path string) string {
+	return "/" + strings.TrimLeft(path, "/")
 }
 
 // ResolveDotSegments is path, a decoded request path as url.URL.Path holds it, with its "." and ".."
@@ -141,7 +121,7 @@ func escapePathText(text string) string {
 func ResolveDotSegments(path string) string {
 	for _, segment := range strings.Split(path, "/") {
 		if segment == "." || segment == ".." {
-			return "/" + strings.TrimLeft(resolveDotSegments("/"+strings.TrimPrefix(path, "/")), "/")
+			return CollapseLeadingSlashes(resolveDotSegments("/" + strings.TrimPrefix(path, "/")))
 		}
 	}
 	return path

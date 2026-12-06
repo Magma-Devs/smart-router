@@ -88,7 +88,7 @@ func (apip *RestChainParser) ParseMsg(urlPath string, data []byte, connectionTyp
 	// "/x/y" (MAG-5259).
 	resolved := common.ResolveDotSegments(urlObj.Path)
 	if strings.HasPrefix(resolved, "//") {
-		resolved = "/" + strings.TrimLeft(resolved, "/")
+		resolved = common.CollapseLeadingSlashes(resolved)
 	}
 	if resolved != urlObj.Path {
 		urlObj.Path, urlObj.RawPath = resolved, ""
@@ -260,7 +260,7 @@ func RestMethodCarriesBody(method string) bool {
 // Default read API while the node received the whole path (MAG-3970, MAG-3973). Collapsing
 // the leading slashes before either side sees the path keeps the two in agreement.
 func restRequestPath(fiberCtx *fiber.Ctx) string {
-	return "/" + strings.TrimLeft(fiberCtx.Params("*"), "/")
+	return common.CollapseLeadingSlashes(fiberCtx.Params("*"))
 }
 
 // NewRestChainListener creates a new instance of RestChainListener
