@@ -159,9 +159,9 @@ func TestTendermintErrorFrameScoresNoFailureAgainstTheURL(t *testing.T) {
 	}
 }
 
-// PRD §5.7: the restore's re-subscribe is a subscribe too, and the url's health stays as today: a
-// re-subscribe the node refuses scores no failure against the url, even when its verdict would put
-// the node at fault on a first subscribe.
+// PRD §5.7: the restore's re-subscribe is a subscribe too. PRD §8.2: the url's health stays as
+// today, so a re-subscribe the node refuses scores no failure against the url, even when its verdict
+// would put the node at fault on a first subscribe.
 func TestRefusedRestoreScoresNoFailureAgainstTheURL(t *testing.T) {
 	srv := newMockSubscriptionServer()
 	srv.messageInterval = time.Hour
