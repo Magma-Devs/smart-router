@@ -435,8 +435,9 @@ var multiversXRESTRows = []errorMapping{
 
 // cosmosGatewayRESTRows is what the Cosmos SDK's gRPC-gateway, a Cosmos chain's REST interface,
 // writes in its error body. Its beyond-head sentence is read at the start of the message, where the
-// gateway writes it (restNodeSentence).
-var cosmosGatewayRESTRows = slices.Concat([]errorMapping{
+// gateway writes it (restNodeSentence). CometBFT's answer to a query GetTxsEvent hands on comes first
+// (cometBFTRelayedRequestRESTRows): it may quote the query, which the rows after it could read.
+var cosmosGatewayRESTRows = slices.Concat(cometBFTRelayedRequestRESTRows, []errorMapping{
 	{restNodeSentence("requested block height is bigger then the chain length"), RouterErrorChainBlockNotFound}, // 400
 	{CodeAndMessage(500, "is not available, lowest height"), RouterErrorChainStatePruned},                       // pruned height
 	{CodeAndMessage(500, "decoding bech32 failed"), RouterErrorUserInvalidParams},                               // malformed address
@@ -689,8 +690,9 @@ var genericErrorMappings = map[TransportType][]errorMapping{
 		{cometBFTSubscribeRefusal(`already subscribed`), RouterErrorNodeSubscriptionLimit},
 		{cometBFTSubscribeRefusal(`max_subscription_clients \d+ reached`), RouterErrorNodeSubscriptionCapacity},
 		// A request CometBFT cannot serve as asked: wrong on every node, the caller's mistake, answered
-		// by the first node and blamed on none (cometBFTRequestRows, which DetectConnectionErrorInReplyText
-		// reads too). Evidence the node could not store stays NODE_INTERNAL_ERROR below.
+		// by the first node and blamed on none (cometBFTRequestRows; DetectConnectionErrorInReplyText
+		// reads the sentences that can quote the request). Evidence the node could not store stays
+		// NODE_INTERNAL_ERROR below.
 	}, cometBFTRequestRows, []errorMapping{
 		// A blockchain range is clamped to this node's base and height before its bounds are compared,
 		// and a page is counted from this node's own index, so another node may serve either: data
@@ -1031,6 +1033,10 @@ func grpcErrorMappings() []errorMapping {
 		// resubmission is the client's call, so non-retryable; see RouterErrorNodeAborted.
 		{GRPCCodeEquals(10), RouterErrorNodeAborted}, // codes.Aborted
 	}
+
+	// CometBFT's answer to a query GetTxsEvent hands on, under Internal (13), comes ahead of every text
+	// row (cometBFTRelayedRequestGRPCRows): it may quote the query, which a text row could read.
+	mappings = append(mappings, cometBFTRelayedRequestGRPCRows...)
 
 	// The rate-limit texts come next, one row per GRPCRateLimitTexts entry, the list
 	// RateLimitFromGRPC reads, so the transport's typed rate limit and this verdict agree. They
@@ -1954,11 +1960,12 @@ func detectConnectionErrorFromString(msg string) *RouterError {
 // abci_query's log can say anything, and the results manager reads this ahead of ClassifyError, so
 // a log that names a connection fault would name the endpoint's connection in relay_end and in the
 // node-error log while the sender's verdict blames nobody. Nor is CometBFT's answer to the request as
-// the caller sent it (cometBFTAnswersTheRequest): it may quote the request, and the rows give it their
-// verdict. Either one in a batch keeps the whole batch from being read for a connection fault, its
-// other elements included.
+// the caller sent it in a sentence that can quote the request (cometBFTQuotesTheRequest), as the
+// Tendermint RPC rows read it or as a Cosmos SDK node hands it on: the rows give it their verdict.
+// Either one in a batch keeps the whole batch from being read for a connection fault, its other
+// elements included.
 func DetectConnectionErrorInReplyText(text string) *RouterError {
-	if applicationText(text) || cometBFTAnswersTheRequest(text) {
+	if applicationText(text) || cometBFTQuotesTheRequest(text) {
 		return nil
 	}
 	msg := strings.ToLower(text)

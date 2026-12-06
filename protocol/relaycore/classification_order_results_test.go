@@ -2,6 +2,7 @@ package relaycore
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"testing"
 
@@ -27,6 +28,21 @@ func restProtocolMessage(t *testing.T) chainlib.ProtocolMessage {
 	}
 	require.NoError(t, err)
 	chainMsg, err := chainParser.ParseMsg("/cosmos/bank/v1beta1/balances/cosmos1x", nil, http.MethodGet, nil, extensionslib.ExtensionInfo{LatestBlock: 0})
+	require.NoError(t, err)
+	return chainlib.NewProtocolMessage(chainMsg, nil, nil, "", "")
+}
+
+// cosmosRESTGetTxsEvent is a Cosmos REST GetTxsEvent as the results manager sees it.
+func cosmosRESTGetTxsEvent(t *testing.T) chainlib.ProtocolMessage {
+	t.Helper()
+	ctx := context.Background()
+	serverHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
+	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(ctx, "COSMOSHUB", spectypes.APIInterfaceRest, serverHandler, nil, "../../", nil)
+	if closeServer != nil {
+		t.Cleanup(closeServer)
+	}
+	require.NoError(t, err)
+	chainMsg, err := chainParser.ParseMsg("/cosmos/tx/v1beta1/txs?query=tx.height%3C%27x%27", nil, http.MethodGet, nil, extensionslib.ExtensionInfo{LatestBlock: 0})
 	require.NoError(t, err)
 	return chainlib.NewProtocolMessage(chainMsg, nil, nil, "", "")
 }
@@ -114,6 +130,36 @@ func TestResultsManagerRunsThePrefixAheadOfTheRows(t *testing.T) {
 				body := `{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"Internal error","data":"` + data + `"}}`
 				classified := fileNodeError(t, tendermintTxSearch(t), http.StatusOK, body)
 				require.Equal(t, common.RouterErrorUserInvalidParams.Name, classified.Name, "%q", data)
+			}
+		}
+	})
+	t.Run("the same answer as a Cosmos SDK node hands it on keeps the rows' verdict", func(t *testing.T) {
+		// GetTxsEvent hands tx_search's answer on behind "failed to search for txs: ", bare or behind the
+		// HTTP client's wrapper: the gateway's 500 with the answer as its message, and Internal (13), whose
+		// status message the router's JSON carries. No word in the quoted query is read as the
+		// connection's.
+		const httpClient = "error in json rpc client, with http response metadata: (Status: 200 OK, Protocol HTTP/1.1). RPC error -32603 - Internal error: "
+		for _, quoted := range []string{"x", "connection refused"} {
+			for _, message := range []string{
+				"failed to search for txs: compile tx.height < '" + quoted + "': invalid op/arg combination (<, string)",
+				"failed to search for txs: " + httpClient + "compile tx.height < '" + quoted + "': invalid op/arg combination (<, string)",
+			} {
+				restBody, err := json.Marshal(map[string]any{"code": 13, "message": message, "details": []any{}})
+				require.NoError(t, err)
+				classified := fileNodeError(t, cosmosRESTGetTxsEvent(t), http.StatusInternalServerError, string(restBody))
+				require.Equal(t, common.RouterErrorUserInvalidParams.Name, classified.Name, "REST 500: %q", message)
+
+				// The rows read the router's JSON for a gRPC status as its text, and their verdict for it is
+				// Internal's: the status message inside is not read at the start of the text.
+				grpcBody, err := json.Marshal(struct {
+					ErrorMessage string `json:"error_message"`
+					ErrorCode    uint32 `json:"error_code"`
+				}{message, uint32(codes.Internal)})
+				require.NoError(t, err)
+				classified = fileNodeError(t, grpcProtocolMessage(), int(codes.Internal), string(grpcBody))
+				rows := common.ClassifyErrorIn(nil, common.ChainScopeOf("COSMOSHUB"), common.TransportGRPC, int(codes.Internal), string(grpcBody))
+				require.Equal(t, common.RouterErrorNodeInternalError.Name, rows.Name, "precondition: the rows' verdict for %q", grpcBody)
+				require.Equal(t, rows.Name, classified.Name, "gRPC 13: %q", message)
 			}
 		}
 	})

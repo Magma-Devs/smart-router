@@ -1,6 +1,10 @@
 package common
 
-import "regexp"
+import (
+	"encoding/json"
+	"regexp"
+	"strings"
+)
 
 // cometBFTRelayedSentence matches a CometBFT sentence as a Cosmos SDK node hands it on through its
 // gRPC services, under one of codes: the gRPC status code, or on REST the HTTP status the gRPC
@@ -15,12 +19,13 @@ import "regexp"
 // A sentence elsewhere in the message, inside a quote of the caller's request or an application's
 // text, does not read as the node's.
 func cometBFTRelayedSentence(sentence string, codes ...int) ErrorMatcher {
-	return cometBFTRelayedSentenceMatcher{
-		re: regexp.MustCompile(`^(?:HTTP \d+: )?(?:rpc error: code = [A-Za-z]+ desc = )?(?:failed to search for txs: )?` +
-			`(?:error in json rpc client, with http response metadata: \(Status: [^)]*\)\. RPC error -32603 - Internal error: )?` + sentence),
-		codes: codes,
-	}
+	return cometBFTRelayedSentenceMatcher{re: regexp.MustCompile(cometBFTRelayedLead + sentence), codes: codes}
 }
+
+// cometBFTRelayedLead is what comes before a CometBFT sentence a Cosmos SDK node hands on
+// (cometBFTRelayedSentence).
+const cometBFTRelayedLead = `^(?:HTTP \d+: )?(?:rpc error: code = [A-Za-z]+ desc = )?(?:failed to search for txs: )?` +
+	`(?:error in json rpc client, with http response metadata: \(Status: [^)]*\)\. RPC error -32603 - Internal error: )?`
 
 type cometBFTRelayedSentenceMatcher struct {
 	re    *regexp.Regexp
@@ -59,4 +64,41 @@ var cometBFTRelayedGRPCRows = []errorMapping{
 var cometBFTRelayedRESTRows = []errorMapping{
 	{cometBFTRelayedSentence(cometBFTTxIndexingDisabled, 500), RouterErrorNodeMethodNotSupported},
 	{cometBFTRelayedSentence(cometBFTNoValidatorSet, 500), RouterErrorChainDataNotAvailable},
+}
+
+// GetTxsEvent hands on tx_search's answer to the query as the caller sent it as well (the
+// cometBFTRequestSentences it can carry, throughGetTxsEvent), under Internal (13), and the gateway
+// answers it with its 500. The verdict is the Tendermint RPC rows': the caller's, on every node
+// (USER_INVALID_PARAMS). Such an answer may quote the query, so these rows run ahead of the rows that
+// read words anywhere in a message: the gRPC table's text rows, and the Cosmos gateway's other REST
+// rows.
+var (
+	cometBFTRelayedRequestGRPCRows = cometBFTRelayedRequestRows(13)
+	cometBFTRelayedRequestRESTRows = cometBFTRelayedRequestRows(500)
+)
+
+func cometBFTRelayedRequestRows(code int) []errorMapping {
+	var rows []errorMapping
+	for _, sentence := range cometBFTRequestSentences {
+		if sentence.throughGetTxsEvent {
+			rows = append(rows, errorMapping{cometBFTRelayedSentence(sentence.pattern, code), RouterErrorUserInvalidParams})
+		}
+	}
+	return rows
+}
+
+// grpcStatusMessage is the node's status message out of the router's JSON for a gRPC node error
+// (grpcNodeErrorRecordLead), which the results manager reads as a gRPC reply's text, and any other
+// text as it is.
+func grpcStatusMessage(text string) string {
+	if !strings.HasPrefix(text, grpcNodeErrorRecordLead) {
+		return text
+	}
+	var rendered struct {
+		ErrorMessage string `json:"error_message"`
+	}
+	if json.Unmarshal([]byte(text), &rendered) != nil {
+		return text
+	}
+	return rendered.ErrorMessage
 }

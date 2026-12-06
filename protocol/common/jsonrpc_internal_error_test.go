@@ -276,46 +276,74 @@ func TestDetectConnectionErrorInReplyText_ABatchHoldingAQueryAnswer(t *testing.T
 }
 
 // Every CometBFT answer to the request as the caller sent it (cometBFTRequestSentences) is the
-// caller's (USER_INVALID_PARAMS), and none is read for a connection fault, alone, under the URI GET's
-// 500 or as a batch element, whatever the request it quotes says. One answer per sentence, and every
-// sentence has one, so a sentence added to the list is held to both.
+// caller's (USER_INVALID_PARAMS). One answer per sentence, and every sentence has one, so a sentence
+// added to the list is held to its verdict. An answer in a sentence that can quote the request
+// (quotesTheRequest) quotes a connection fault's words here, and is not read for a connection fault,
+// alone, under the URI GET's 500 or as a batch element. An answer in any other sentence quotes
+// nothing, and its text is read as before.
 func TestCometBFTRequestAnswersNameNoConnectionFault(t *testing.T) {
 	const words = "connection refused"
-	answers := []string{
-		"height must be greater than 0, but got 0",
-		"heights must be non-negative",
-		"page should be within [1, 3] range, given 0",
-		"expected order_by to be either `asc` or `desc` or empty",
-		"invalid order_by: expected `asc`, `desc` or ``, but got " + words,
-		"maximum query length exceeded",
-		"offset 9: got TNumber, wanted TTag",
-		"failed to parse query: invalid input ! at offset 4",
-		"\nparse error near value (line 1 symbol 13 - line 1 symbol 40):\n\"'" + words + "\"\n",
-		"failed to parse query: compile tm.event > '" + words + "': invalid op/arg combination (>, string)",
-		"no evidence was provided",
-		"evidence.ValidateBasic failed: invalid conflicting light block: header belongs to another chain \"" + words + "\", not \"chain-1\"",
-		"failed to add evidence: Invalid evidence: header belongs to another chain \"" + words + "\", not \"chain-1\". Evidence: LightClientAttackEvidence{}",
-		"error during searching for a hash in the query: encoding/hex: invalid byte: U+007A 'z'",
-		"there are 3 chunks, 7 is invalid",
+	answers := []struct {
+		data   string
+		quotes bool
+	}{
+		{"height must be greater than 0, but got 0", false},
+		{"heights must be non-negative", false},
+		{"page should be within [1, 3] range, given 0", false},
+		{"expected order_by to be either `asc` or `desc` or empty", false},
+		{"invalid order_by: expected `asc`, `desc` or ``, but got " + words, true},
+		{"maximum query length exceeded", false},
+		{"offset 9: got TNumber, wanted TTag", false},
+		{"failed to parse query: invalid input ! at offset 4", false},
+		{"\nparse error near value (line 1 symbol 13 - line 1 symbol 40):\n\"'" + words + "\"\n", true},
+		{"failed to parse query: compile tm.event > '" + words + "': invalid op/arg combination (>, string)", true},
+		{"no evidence was provided", false},
+		{"evidence.ValidateBasic failed: invalid conflicting light block: header belongs to another chain \"" + words + "\", not \"chain-1\"", true},
+		{"failed to add evidence: Invalid evidence: header belongs to another chain \"" + words + "\", not \"chain-1\". Evidence: LightClientAttackEvidence{}", true},
+		{"error during searching for a hash in the query: encoding/hex: invalid byte: U+007A 'z'", false},
+		{"there are 3 chunks, 7 is invalid", false},
 	}
 	for _, sentence := range cometBFTRequestSentences {
-		row := cometBFTInternalError(sentence)
+		row := cometBFTInternalError(sentence.pattern)
 		covered := false
-		for _, data := range answers {
-			if row.Matches(JSONRPCInternalErrorCode, JSONRPCErrorText(JSONRPCInternalErrorCode, "Internal error", data)) {
+		for _, answer := range answers {
+			if row.Matches(JSONRPCInternalErrorCode, JSONRPCErrorText(JSONRPCInternalErrorCode, "Internal error", answer.data)) {
 				covered = true
+				require.Equal(t, sentence.quotesTheRequest, answer.quotes, "%q is %q's answer", answer.data, sentence.pattern)
 			}
 		}
-		require.True(t, covered, "no answer in this test for %q", sentence)
+		require.True(t, covered, "no answer in this test for %q", sentence.pattern)
 	}
-	for _, data := range answers {
-		text := JSONRPCErrorText(JSONRPCInternalErrorCode, "Internal error", data)
+	for _, answer := range answers {
+		text := JSONRPCErrorText(JSONRPCInternalErrorCode, "Internal error", answer.data)
 		require.Same(t, RouterErrorUserInvalidParams, ClassifyError(nil, ChainFamilyCosmosSDK, TransportJsonRPC, JSONRPCInternalErrorCode, text), "%q", text)
 		for _, reply := range []string{text, "HTTP 500: " + text, "tx (AB) not found,-," + text} {
-			require.Nil(t, DetectConnectionErrorInReplyText(reply), "%q", reply)
+			require.Equal(t, answer.quotes, cometBFTQuotesTheRequest(reply), "%q", reply)
+			if answer.quotes {
+				require.Nil(t, DetectConnectionErrorInReplyText(reply), "%q", reply)
+			}
 		}
 	}
 	// The data-scope answers are not the caller's request, and their words read as before.
 	dataScope := JSONRPCErrorText(JSONRPCInternalErrorCode, "Internal error", "min height 500 can't be greater than max height 400")
-	require.False(t, cometBFTAnswersTheRequest(dataScope))
+	require.False(t, cometBFTQuotesTheRequest(dataScope))
+}
+
+// A batch whose CometBFT answer to the request quotes nothing is read for a connection fault as any
+// batch is: another element in which the node names one still names it.
+func TestDetectConnectionErrorInReplyText_ABatchHoldingAnAnswerThatQuotesNothing(t *testing.T) {
+	dial := JSONRPCErrorText(JSONRPCInternalErrorCode, "Internal error", "dial tcp 10.0.0.1:26658: connect: connection refused")
+	for _, data := range []string{
+		"heights must be non-negative",
+		"height must be greater than 0, but got 0",
+		"expected order_by to be either `asc` or `desc` or empty",
+		"maximum query length exceeded",
+		"offset 9: got TNumber, wanted TTag",
+		"no evidence was provided",
+		"there are 3 chunks, 7 is invalid",
+	} {
+		answer := JSONRPCErrorText(JSONRPCInternalErrorCode, "Internal error", data)
+		require.Same(t, RouterErrorConnectionRefused, DetectConnectionErrorInReplyText(answer+",-,"+dial), "%q first", data)
+		require.Same(t, RouterErrorConnectionRefused, DetectConnectionErrorInReplyText(dial+",-,"+answer), "%q last", data)
+	}
 }

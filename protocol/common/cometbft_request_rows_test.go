@@ -1,6 +1,8 @@
 package common
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -118,4 +120,67 @@ func TestCometBFTRequestRows_AConditionThatDoesNotCompile(t *testing.T) {
 		require.Same(t, RouterErrorUserInvalidParams, ClassifyError(nil, ChainFamilyCosmosSDK, TransportJsonRPC, 500, "HTTP 500: "+text))
 		require.Same(t, RouterErrorUserInvalidParams, ClassifyError(nil, ChainFamilyCosmosSDK, TransportJsonRPC, 200, "tx (AB) not found,-,"+text))
 	}
+}
+
+// A Cosmos SDK node hands tx_search's answer to the query as sent on through GetTxsEvent: behind
+// "failed to search for txs: ", under Internal (13), and its gateway under a 500; bare from the
+// in-process client, or behind the HTTP client's wrapper. The rows give it the Tendermint RPC rows'
+// verdict, ahead of the rows that read words anywhere in a message, so no word in a quoted query
+// decides it. An answer that quotes the query names no connection fault either, as the REST message,
+// the gRPC status message, or that message in the router's JSON for a gRPC status.
+func TestCometBFTRequestAnswersThroughTheSDK(t *testing.T) {
+	const httpClient = "error in json rpc client, with http response metadata: (Status: 200 OK, Protocol HTTP/1.1). RPC error -32603 - Internal error: "
+	quoting := func(words string) []string {
+		return []string{
+			"failed to search for txs: compile tx.height < '" + words + "': invalid op/arg combination (<, string)",
+			"failed to search for txs: " + httpClient + "compile tx.memo = '" + words + "\nx': invalid op/arg combination (=, string)",
+			"failed to search for txs: \nparse error near value (line 1 symbol 13 - line 1 symbol 40):\n\"'" + words + "\"\n",
+			"rpc error: code = Internal desc = failed to search for txs: compile tx.height < '" + words + "': invalid op/arg combination (<, string)",
+		}
+	}
+	grpcJSON := func(t *testing.T, message string) string {
+		t.Helper()
+		encoded, err := json.Marshal(struct {
+			ErrorMessage string `json:"error_message"`
+			ErrorCode    uint32 `json:"error_code"`
+		}{message, 13})
+		require.NoError(t, err)
+		require.True(t, strings.HasPrefix(string(encoded), grpcNodeErrorRecordLead), "the router's JSON opens with its message")
+		return string(encoded)
+	}
+	for _, words := range []string{"connection refused", "connection reset by peer", "too many requests", "not implemented", "is not available, lowest height 5"} {
+		for _, message := range quoting(words) {
+			require.Same(t, RouterErrorUserInvalidParams, ClassifyError(nil, ChainFamilyCosmosSDK, TransportGRPC, 13, message), "gRPC 13: %q", message)
+			for _, family := range []ChainFamily{ChainFamilyCosmosSDK, ChainFamilyEVM, ChainFamilyUnknown} {
+				require.Same(t, RouterErrorUserInvalidParams, ClassifyError(nil, family, TransportREST, 500, message), "REST 500, family %d: %q", family, message)
+			}
+			require.Nil(t, DetectConnectionErrorInReplyText(message), "%q", message)
+			require.Nil(t, DetectConnectionErrorInReplyText(grpcJSON(t, message)), "in the router's JSON: %q", message)
+		}
+	}
+	// The sentences that quote nothing take the rows' verdict as well.
+	for _, message := range []string{
+		"failed to search for txs: maximum query length exceeded",
+		"failed to search for txs: offset 9: got TNumber, wanted TTag",
+		"failed to search for txs: " + httpClient + "error during searching for a hash in the query: encoding/hex: invalid byte: U+007A 'z'",
+	} {
+		require.Same(t, RouterErrorUserInvalidParams, ClassifyError(nil, ChainFamilyCosmosSDK, TransportGRPC, 13, message), "gRPC 13: %q", message)
+		require.Same(t, RouterErrorUserInvalidParams, ClassifyError(nil, ChainFamilyCosmosSDK, TransportREST, 500, message), "REST 500: %q", message)
+		require.False(t, cometBFTQuotesTheRequest(message), "%q", message)
+	}
+
+	// The controls. A node's own fault behind the same lead still names the connection, as text and in
+	// the router's JSON, and is still the node's.
+	dial := "failed to search for txs: " + httpClient + "dial tcp 10.0.0.1:26657: connect: connection refused"
+	require.Same(t, RouterErrorConnectionRefused, DetectConnectionErrorInReplyText(dial))
+	require.Same(t, RouterErrorConnectionRefused, DetectConnectionErrorInReplyText(grpcJSON(t, dial)))
+	require.Same(t, RouterErrorNodeInternalError, ClassifyError(nil, ChainFamilyCosmosSDK, TransportREST, 500, dial))
+	// A request sentence elsewhere in the message is not CometBFT's answer.
+	quotedLater := "tx not found: compile tx.height < 'connection refused': invalid op/arg combination (<, string)"
+	require.Same(t, RouterErrorConnectionRefused, DetectConnectionErrorInReplyText(quotedLater))
+	require.Same(t, RouterErrorNodeInternalError, ClassifyError(nil, ChainFamilyCosmosSDK, TransportREST, 500, quotedLater))
+	// Under another status the status decides: GetTxsEvent answers Internal, never Unknown.
+	answer := quoting("x")[0]
+	require.Same(t, RouterErrorUnknown, ClassifyError(nil, ChainFamilyCosmosSDK, TransportGRPC, 2, answer))
+	require.Same(t, RouterErrorUserInvalidRequest, ClassifyError(nil, ChainFamilyCosmosSDK, TransportREST, 400, answer))
 }

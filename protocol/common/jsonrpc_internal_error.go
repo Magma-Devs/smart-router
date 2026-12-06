@@ -125,62 +125,100 @@ func batchElementInternalError() ErrorMatcher {
 // cometBFTRequestSentences are CometBFT's reasons for an internal error that answer the request as the
 // caller sent it (rpc/core and libs/pubsub/query, the same sentences in v0.34, v0.37, v0.38 and v1.0
 // unless noted). Each is wrong on every node: the caller's mistake, answered by the first node and
-// blamed on none (USER_INVALID_PARAMS).
+// blamed on none (USER_INVALID_PARAMS). The JSON-RPC table's rows for them are built from the whole list
+// (cometBFTRequestRows), and the Cosmos SDK's gRPC and REST rows from the sentences GetTxsEvent hands on
+// (cometBFTRelayedRequestRows).
 //
-// Several quote the request: v1.0's order_by sentence ends with the value sent, a query that does not
-// parse or compile quotes the query or a part of it, and evidence that does not validate can quote
-// the evidence. A quote is the caller's text and can say anything, so a reply's text that one of
-// these sentences reads is not read for a connection fault either (cometBFTAnswersTheRequest). The
-// one list serves both: the JSON-RPC table's rows (cometBFTRequestRows) and that check, so a sentence
-// added for its verdict is never read as a connection fault.
-var cometBFTRequestSentences = []string{
-	`height must be greater than 0, but got -?\d+`,
-	`heights must be non-negative`,
-	`page should be within \[1, \d+\] range, given (?:0|-\d+)\b`,
-	// tx_search and block_search; v1.0's tx_search writes the second, which ends with the value sent.
-	"(?:expected order_by to be either `asc` or `desc` or empty|invalid order_by: expected )",
-	`maximum query length exceeded`,
-	`(?:failed to parse query: )?(?:offset \d+: |invalid input (?s:.) at offset \d+)`,
+// Some can carry the caller's text (quotesTheRequest): v1.0's order_by sentence ends with the value
+// sent, a query that does not parse (v0.37) or compile quotes the query or a part of it, and evidence
+// that does not validate can quote the evidence. A quote can say anything, so a reply's text that holds
+// such a sentence is not read for a connection fault (cometBFTQuotesTheRequest). A sentence that quotes
+// nothing, or only a number or one character, leaves the text read as before.
+var cometBFTRequestSentences = []cometBFTRequestSentence{
+	{pattern: `height must be greater than 0, but got -?\d+`},
+	{pattern: `heights must be non-negative`},
+	{pattern: `page should be within \[1, \d+\] range, given (?:0|-\d+)\b`},
+	// tx_search and block_search. GetTxsEvent sends tx_search "asc", "desc" or none, so it never hands
+	// on either order_by sentence.
+	{pattern: "expected order_by to be either `asc` or `desc` or empty"},
+	// v1.0's tx_search, which ends with the value sent.
+	{pattern: "invalid order_by: expected ", quotesTheRequest: true},
+	{pattern: `maximum query length exceeded`, throughGetTxsEvent: true},
+	// A query that does not parse (v0.38 on): the offset, and at most one character of the query.
+	{pattern: `(?:failed to parse query: )?(?:offset \d+: |invalid input (?s:.) at offset \d+)`, throughGetTxsEvent: true},
 	// The same mistake as v0.37 words it: its query parser (libs/pubsub/query, a PEG parser) starts its
 	// error on a line of its own, behind subscribe's "failed to parse query: ", and bare from tx_search
-	// and block_search.
-	`(?:failed to parse query: )?\nparse error near `,
+	// and block_search. It quotes the part of the query it could not parse.
+	{pattern: `(?:failed to parse query: )?\nparse error near `, quotesTheRequest: true, throughGetTxsEvent: true},
 	// A condition that does not compile (v0.38 on), behind subscribe's "failed to parse query: " as
 	// well. The condition quotes its string as the caller sent it, and a string may hold any character,
 	// a line break included.
-	`(?:failed to parse query: )?compile (?s:.*): (?:missing argument for|unknown argument type|invalid op/arg combination)`,
-	`(?:no evidence was provided|evidence\.ValidateBasic failed: |failed to add evidence: Invalid evidence: )`,
-	// A tx_search whose tx.hash is not hex (state/txindex/kv lookForHash), and a genesis_chunked chunk
-	// past the last one: every node of the chain answers both the same.
-	`error during searching for a hash in the query: encoding/hex: `,
-	`there are \d+ chunks, -?\d+ is invalid`,
+	{pattern: `(?:failed to parse query: )?compile (?s:.*): (?:missing argument for|unknown argument type|invalid op/arg combination)`, quotesTheRequest: true, throughGetTxsEvent: true},
+	{pattern: `no evidence was provided`},
+	{pattern: `(?:evidence\.ValidateBasic failed: |failed to add evidence: Invalid evidence: )`, quotesTheRequest: true},
+	// A tx_search whose tx.hash is not hex (state/txindex/kv lookForHash), which names one character of
+	// it at most, and a genesis_chunked chunk past the last one: every node of the chain answers both the
+	// same.
+	{pattern: `error during searching for a hash in the query: encoding/hex: `, throughGetTxsEvent: true},
+	{pattern: `there are \d+ chunks, -?\d+ is invalid`},
+}
+
+// cometBFTRequestSentence is one of cometBFTRequestSentences.
+type cometBFTRequestSentence struct {
+	// pattern is the sentence, a regular expression.
+	pattern string
+	// quotesTheRequest: the sentence can carry the caller's text.
+	quotesTheRequest bool
+	// throughGetTxsEvent: tx_search answers with the sentence, and a Cosmos SDK node hands that answer on
+	// through GetTxsEvent (cometBFTRelayedSentence).
+	throughGetTxsEvent bool
 }
 
 // cometBFTRequestRows are the JSON-RPC table's rows for cometBFTRequestSentences, in the list's order.
 var cometBFTRequestRows = func() []errorMapping {
 	rows := make([]errorMapping, 0, len(cometBFTRequestSentences))
 	for _, sentence := range cometBFTRequestSentences {
-		rows = append(rows, errorMapping{Matcher: cometBFTInternalError(sentence), RouterError: RouterErrorUserInvalidParams})
+		rows = append(rows, errorMapping{Matcher: cometBFTInternalError(sentence.pattern), RouterError: RouterErrorUserInvalidParams})
 	}
 	return rows
 }()
 
-// cometBFTRequestText reads any of cometBFTRequestSentences where cometBFTInternalError reads one.
-var cometBFTRequestText = func() *regexp.Regexp {
-	alternatives := make([]string, 0, len(cometBFTRequestSentences))
-	for _, sentence := range cometBFTRequestSentences {
-		alternatives = append(alternatives, `(?:`+sentence+`)`)
-	}
-	return regexp.MustCompile(cometBFTInternalErrorLead + `(?:` + strings.Join(alternatives, `|`) + `)`)
-}()
+// cometBFTRequestQuote reads a sentence of cometBFTRequestSentences that can quote the request, where
+// cometBFTInternalError reads one; cometBFTRelayedRequestQuote reads one GetTxsEvent hands on, where
+// cometBFTRelayedSentence reads it.
+var (
+	cometBFTRequestQuote = regexp.MustCompile(cometBFTInternalErrorLead + cometBFTRequestSentencesWhere(func(sentence cometBFTRequestSentence) bool {
+		return sentence.quotesTheRequest
+	}))
+	cometBFTRelayedRequestQuote = regexp.MustCompile(cometBFTRelayedLead + cometBFTRequestSentencesWhere(func(sentence cometBFTRequestSentence) bool {
+		return sentence.quotesTheRequest && sentence.throughGetTxsEvent
+	}))
+)
 
-// cometBFTAnswersTheRequest reports whether text holds CometBFT's answer to the request as the caller
-// sent it, one of cometBFTRequestSentences, which may quote the request. Such an answer says nothing
-// of the connection the router reached the node over (DetectConnectionErrorInReplyText). As for an
-// application's text, a batch that holds such an answer as one of its elements is not read for a
-// connection fault at all: an element's text is not split from its neighbours', since a quote may
+// cometBFTRequestSentencesWhere is the sentences of cometBFTRequestSentences that keep holds for, as one
+// regular expression.
+func cometBFTRequestSentencesWhere(keep func(cometBFTRequestSentence) bool) string {
+	var alternatives []string
+	for _, sentence := range cometBFTRequestSentences {
+		if keep(sentence) {
+			alternatives = append(alternatives, `(?:`+sentence.pattern+`)`)
+		}
+	}
+	return `(?:` + strings.Join(alternatives, `|`) + `)`
+}
+
+// cometBFTQuotesTheRequest reports whether text holds CometBFT's answer to the request as the caller
+// sent it, in a sentence that can quote the request (cometBFTRequestSentences, quotesTheRequest). Such an
+// answer says nothing of the connection the router reached the node over
+// (DetectConnectionErrorInReplyText). It is read where the Tendermint RPC rows read it, and where a
+// Cosmos SDK node hands it on through GetTxsEvent: the REST message, the gRPC status message, and that
+// message inside the router's JSON for a gRPC status, which is a gRPC reply's text to the results
+// manager.
+//
+// As for an application's text, a batch that holds such an answer as one of its elements is not read
+// for a connection fault at all: an element's text is not split from its neighbours', since a quote may
 // hold a batch's separator. A subscribe's answers ("failed to parse query: ") are among them, though
 // the results manager, the one caller today, never reads a subscribe's reply.
-func cometBFTAnswersTheRequest(text string) bool {
-	return cometBFTRequestText.MatchString(text)
+func cometBFTQuotesTheRequest(text string) bool {
+	return cometBFTRequestQuote.MatchString(text) || cometBFTRelayedRequestQuote.MatchString(grpcStatusMessage(text))
 }
