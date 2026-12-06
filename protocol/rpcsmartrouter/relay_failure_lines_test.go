@@ -87,9 +87,8 @@ func TestRelayFailure_EachFailureIsLoggedOnce_MAG5998(t *testing.T) {
 		handler      http.HandlerFunc
 		url, method  string
 		request      string
-		// wantMetric is what the error metric counts per failed attempt, the relay's count apart.
-		// A JSON-RPC attempt counts 2, the sender's and the results manager's: the known double
-		// count, which MAG-6003 removes. A REST attempt failed on its status counts 1.
+		// wantMetric is what the error metric counts per failed attempt; the relay adds one more
+		// (source="request").
 		wantMetric int
 	}{
 		{
@@ -98,15 +97,15 @@ func TestRelayFailure_EachFailureIsLoggedOnce_MAG5998(t *testing.T) {
 		},
 		{
 			"JSON-RPC read, every upstream answers 507", "ETH1", spectypes.APIInterfaceJsonRPC, ethJsonRPCParser(t),
-			relayEndReply(507, "", 0), "", http.MethodPost, relayEndRead, 2,
+			relayEndReply(507, "", 0), "", http.MethodPost, relayEndRead, 1,
 		},
 		{
 			"JSON-RPC read, every upstream drops the connection", "ETH1", spectypes.APIInterfaceJsonRPC, ethJsonRPCParser(t),
-			http.HandlerFunc(dropConnection), "", http.MethodPost, relayEndRead, 2,
+			http.HandlerFunc(dropConnection), "", http.MethodPost, relayEndRead, 1,
 		},
 		{
 			"JSON-RPC write, every upstream answers 507", "ETH1", spectypes.APIInterfaceJsonRPC, ethJsonRPCParser(t),
-			relayEndReply(507, "", 0), "", http.MethodPost, relayEndWrite, 2,
+			relayEndReply(507, "", 0), "", http.MethodPost, relayEndWrite, 1,
 		},
 	}
 	for tcIndex, tc := range cases {
