@@ -3,9 +3,12 @@ package chainlib
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/gofiber/fiber/v2"
@@ -36,7 +39,8 @@ import (
 //	The pinned provider cannot be asked or has already failed       500 [1]      PROVIDER_UNAVAILABLE
 //	No provider can serve the request, cross-validation cannot
 //	be staffed                                                      503          NO_PROVIDERS
-//	No provider answered: refused, dropped, or nothing to forward   502          NO_PROVIDER_ANSWER
+//	No provider answered: refused, dropped (an unclassified broken
+//	connection included), or nothing to forward                    502          NO_PROVIDER_ANSWER
 //	No provider answered: timed out                                 504          NO_PROVIDER_ANSWER
 //	Cross-validation: the providers disagreed, too few answered     500 [1]      NO_PROVIDER_ANSWER
 //	Anything else, which the router did not expect                  500 [1]      ROUTER_FAULT
@@ -155,9 +159,11 @@ func restRefusal(err error) (reply restRouterReply, ok bool) {
 //   - no provider can serve the request (none left in the pool, every endpoint disabled, every one
 //     too far behind the chain tip): NO_PROVIDERS, 503;
 //   - the request's budget ran out before an attempt came back: NO_PROVIDER_ANSWER, 504;
-//   - a provider was asked and none gave an answer the router could forward: NO_PROVIDER_ANSWER,
-//     502;
-//   - anything else, which the router did not expect: ROUTER_FAULT at the relay's status.
+//   - a provider was asked and none gave an answer the router could forward, or a provider attempt
+//     failed in transport in a way no row classifies (a broken pipe): NO_PROVIDER_ANSWER, 502, or
+//     504 for a timeout;
+//   - anything else, a failure no provider was involved in, which the router did not expect:
+//     ROUTER_FAULT at the relay's status.
 func restRouterReplyFor(relayResult *common.RelayResult, err error) restRouterReply {
 	var unknown common.WriteOutcomeUnknown
 	if errors.As(err, &unknown) {
@@ -191,6 +197,12 @@ func restRouterReplyFor(relayResult *common.RelayResult, err error) restRouterRe
 	case providerWasAsked(relayResult):
 		return restRouterReply{status: http.StatusBadGateway, code: RouterReplyNoProviderAnswer, message: restNoAnswerMessage}
 	}
+	if transport, timedOut := providerTransportFailure(err); transport {
+		if timedOut {
+			return restRouterReply{status: http.StatusGatewayTimeout, code: RouterReplyNoProviderAnswer, message: restTimedOutMessage(0)}
+		}
+		return restRouterReply{status: http.StatusBadGateway, code: RouterReplyNoProviderAnswer, message: restNoAnswerMessage}
+	}
 	return restRouterReply{status: failedRelayStatus(relayResult), code: RouterReplyRouterFault, message: "The router could not complete this request."}
 }
 
@@ -204,6 +216,21 @@ func restTimedOutMessage(timeout time.Duration) string {
 		return "No provider answered this request within " + timeout.String() + "."
 	}
 	return "No provider answered this request within its timeout."
+}
+
+// providerTransportFailure reports whether err is a network failure of an attempt on a provider,
+// one no row classifies (a write on a connection the node closed, a reset): the relay talks to the
+// network only to reach providers, so the provider did not answer, and the router did not fail. The
+// sentence names no failure kind either way (ticket 5255: no transport text). timedOut is true for a
+// network timeout.
+func providerTransportFailure(err error) (transport, timedOut bool) {
+	var urlErr *url.Error
+	var opErr *net.OpError
+	if !errors.As(err, &urlErr) && !errors.As(err, &opErr) && !errors.Is(err, syscall.EPIPE) && !errors.Is(err, syscall.ECONNRESET) {
+		return false, false
+	}
+	var netErr net.Error
+	return true, errors.As(err, &netErr) && netErr.Timeout()
 }
 
 // providerWasAsked reports whether a failed relay asked a provider: its reply names one in

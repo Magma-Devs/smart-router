@@ -10,6 +10,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -519,6 +521,8 @@ func restRouterReplyCases() []restRouterReplyCase {
 		{"the budget ran out before an attempt came back", &common.RelayResult{}, fmt.Errorf("relay: %w", context.DeadlineExceeded), http.StatusGatewayTimeout, RouterReplyNoProviderAnswer, noAnswerWithin},
 		{"the budget ran out waiting to select", nil, routersession.ContextDoneNoNeedToLockSelectionError, http.StatusGatewayTimeout, RouterReplyNoProviderAnswer, noAnswerWithin},
 		{"a provider was asked and no answer can be forwarded", asked, errors.New("failed relay, insufficient results: " + cause), http.StatusBadGateway, RouterReplyNoProviderAnswer, restNoAnswerMessage},
+		{"a provider attempt's connection broke, unclassified (ticket 5200)", nil, brokenPipeOnAPost(), http.StatusBadGateway, RouterReplyNoProviderAnswer, restNoAnswerMessage},
+		{"a provider attempt's network read timed out, unclassified", nil, fmt.Errorf("http request failed: %w", &url.Error{Op: "Get", URL: "https://node.example.com/v2/SECRETKEY", Err: &net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded}}), http.StatusGatewayTimeout, RouterReplyNoProviderAnswer, noAnswerWithin},
 		// ROUTER_FAULT: only what the router did not expect.
 		{"an error the router did not expect", nil, errors.New("RestChainParser not defined"), http.StatusInternalServerError, RouterReplyRouterFault, "The router could not complete this request."},
 	}
@@ -546,7 +550,7 @@ func TestRESTFailedRelayReply_TheRoutersOwnReplies(t *testing.T) {
 				require.Equal(t, fiber.MIMEApplicationJSONCharsetUTF8, reply.contentType)
 				message := requireRESTRouterReply(t, reply.body, reply.guid, tc.code)
 				require.Equal(t, tc.message, message)
-				for _, leaked := range []string{"node.example.com", "SECRETKEY", "10.0.0.1", "dial tcp", "connection refused"} {
+				for _, leaked := range []string{"node.example.com", "SECRETKEY", "10.0.0.1", "10.42.1.188", "203.0.113.7", "dial tcp", "write tcp", "connection refused", "broken pipe"} {
 					require.NotContains(t, string(reply.body), leaked)
 				}
 			})
@@ -572,6 +576,7 @@ func TestRESTRouterReplyFor_NoKnownErrorIsARouterFault(t *testing.T) {
 		ErrRESTRequestPathUnreadable,
 		ErrInvalidCrossValidationHeaders,
 		writeOutcomeUnknown{},
+		brokenPipeOnAPost(),
 	}
 	for _, err := range known {
 		for _, form := range []error{err, fmt.Errorf("relay failed: %w", err)} {

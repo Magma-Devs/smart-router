@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/magma-Devs/smart-router/protocol/common"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils/rand"
 	"github.com/stretchr/testify/require"
@@ -71,6 +72,17 @@ func TestListeners_AnUnclassifiedTransportErrorNamesNoAddress(t *testing.T) {
 			text := string(respBody)
 			for _, leak := range []string{"10.42.1.188", "58708", "203.0.113.7", "node.example.com", "SECRETKEY"} {
 				require.NotContains(t, text, leak, "the reply names no address")
+			}
+			if req.apiInterface == spectypes.APIInterfaceRest {
+				// MAG-5255: REST's own reply is Part I's envelope, one fixed sentence with no transport
+				// text, so it names no failure kind either. A provider attempt whose connection broke
+				// is no provider answering: 502 NO_PROVIDER_ANSWER.
+				require.Equal(t, http.StatusBadGateway, resp.StatusCode, text)
+				require.Equal(t, "No provider answered this request.", requireRESTRouterReply(t, respBody, resp.Header.Get(common.GUID_HEADER_NAME), RouterReplyNoProviderAnswer))
+				for _, transport := range []string{"broken pipe", "write tcp", "http request failed"} {
+					require.NotContains(t, text, transport, "the reply names no transport text")
+				}
+				return
 			}
 			require.Contains(t, text, "broken pipe", "the kind of failure stays")
 			require.Regexp(t, `(?i)guid`, text, "the reply carries the guid the full text is logged under")
