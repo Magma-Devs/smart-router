@@ -60,7 +60,8 @@ hands anything that is not a subscription to the unary path above.
 
 Not written for: the messages a subscription pushes to its client; the teardown of a client's
 subscriptions when its socket closes or its stream ends; WebSocket frames refused by the
-connection's rate limit (refused before they are parsed); requests a listener refuses before calling
+connection's rate limit (refused before they are parsed, and counted on the connection's
+[`connection_end`](CONNECTION-END-EVENT.md)); requests a listener refuses before calling
 the router (an HTTP 405, for one); the router's own health and probe relays.
 
 ## Fields
@@ -70,7 +71,7 @@ the router (an HTTP 405, for one); the router's own health and probe relays.
 | `event` | string | always | `"relay_end"` |
 | `schema` | number | always | `2` |
 | `GUID` | string | always | The request's GUID in decimal: the value every narrative line of the request carries under `GUID`, and the `Error_GUID` its client gets in an error reply. Each WebSocket frame is a relay with a GUID of its own. `""` if the context carries none. |
-| `connection` | string | WebSocket relays | The GUID of the WebSocket connection the relay came on, which the connection's own lines carry. Groups a connection's relays. |
+| `connection` | string | WebSocket relays | The GUID of the WebSocket connection the relay came on, which the connection's own lines and its [`connection_end`](CONNECTION-END-EVENT.md) carry. Groups a connection's relays. |
 | `customer` | string | when the request names a customer | The request's customer id: the `customer-id` header of an HTTP request, of a WebSocket connection's upgrade request (every frame on the connection carries it, a frame that does not parse too), or of a gRPC call's metadata. Absent when the header is absent or empty, which the listeners pass on as `DefaultDappID`, and when it is `DefaultDappID`. Written as the caller sent it, without the metrics' `customer` label's budget: made valid UTF-8 (each run of invalid bytes becomes U+FFFD) and cut to at most 128 bytes at a character boundary. |
 | `request_id` | string | when the caller sent `X-Request-Id` | The header's first value, the id the request's narrative lines carry under `request_id`. Read on HTTP requests (`X-Request-Id`) and gRPC calls (`x-request-id` metadata); a WebSocket frame and a WebSocket subscription request carry none, because the WebSocket listener does not read the header. Cleaned like `customer`. |
 | `task_id` | string | when the caller sent `X-Task-Id` | The header's first value, read and cleaned like `request_id`. |

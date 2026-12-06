@@ -2,7 +2,9 @@ package utils
 
 import (
 	"bytes"
+	"strings"
 	"sync"
+	"unicode/utf8"
 
 	zerolog "github.com/rs/zerolog"
 )
@@ -50,6 +52,20 @@ func logEvent(message string, fields zerolog.LogObjectMarshaler, line *bytes.Buf
 		lineLogger := zerolog.New(line).With().Timestamp().Logger()
 		encoded.embedIn(lineLogger.Info()).Msg(message)
 	}
+}
+
+// EventCallerText is text a caller sent, as a declared event writes it: valid UTF-8, each run of
+// invalid bytes replaced with U+FFFD, and cut to limit bytes at a rune boundary.
+func EventCallerText(text string, limit int) string {
+	text = strings.ToValidUTF8(text, string(utf8.RuneError))
+	if len(text) <= limit {
+		return text
+	}
+	cut := limit
+	for !utf8.RuneStart(text[cut]) {
+		cut--
+	}
+	return text[:cut]
 }
 
 // eventFields is an event's fields encoded once, for each sink's event to embed (embedIn). It is
