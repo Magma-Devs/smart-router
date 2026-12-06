@@ -312,6 +312,10 @@ as `/REDACTED`, so `method` never starts with `/`; slashes inside it survive. `e
 Adding a field leaves `schema` as it is. Removing a field, changing a field's type or meaning, or adding
 a value to `outcome` or to an attempt's `outcome` bumps it.
 
+The release's [telemetry catalog](METRICS.md#telemetry-catalog) lists the fields this version writes,
+read from the event's marshallers; `TestRelayEndCatalog_MatchesTheContract` holds them to the tables
+above.
+
 | `schema` | Change |
 | --- | --- |
 | 1 | First version (MAG-4400). |
