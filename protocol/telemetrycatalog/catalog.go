@@ -1,7 +1,7 @@
 // Package telemetrycatalog describes what a smart-router release exposes to its readers: every metric
-// family it registers, every declared log event and its fields, and every error code. The catalog is
-// built from the code (cmd/telemetrycatalog) and published with each release, so a reader picks the
-// catalog of the version a router reports in smartrouter_build_info.
+// family it registers, every declared log event it writes through utils.LogEvent with its fields, and
+// every error code. The catalog is built from the code (cmd/telemetrycatalog) and published with each
+// release, so a reader picks the catalog of the version a router reports in smartrouter_build_info.
 package telemetrycatalog
 
 // SchemaVersion is the version of the catalog file's own shape. It changes only when a reader of an
@@ -67,14 +67,15 @@ type Event struct {
 	Fields   []Field `json:"fields"`
 }
 
-// Field is one field of an event, or of an object inside an array field.
+// Field is one field of an event, of an object field, or of an object inside an array field.
 type Field struct {
 	Name string `json:"name"`
 	// Type is string, number, boolean, array or object, as the line's JSON carries it.
 	Type string `json:"type"`
 	// Always is true for a field every line carries, false for one written only when it applies.
 	Always bool `json:"always"`
-	// Items are the fields of each object in an array field.
+	// Items are the fields of an object field, or of each object in an array field of objects. An
+	// object keyed by names the build does not fix (config_effective's flags) has none.
 	Items []Field `json:"items,omitempty"`
 }
 

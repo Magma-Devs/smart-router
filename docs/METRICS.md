@@ -134,9 +134,13 @@ readers, read from the code by [`cmd/telemetrycatalog`](../cmd/telemetrycatalog/
   | `requires` | the setting without which the process does not register the family (`resp-cache` for `smartrouter_resp_cache_*`); `""` when the process registers it whenever it serves metrics, as it does its page's own families |
   | `notes` | reading guidance; the generator leaves it `""` |
 
-- `events`: every declared log event (`utils.LogEvent`), with its `schema`, `level`, the document
-  that is its `contract`, and its `fields`: `type`, `always` (written on every line, or only when it
-  applies) and, for an array of objects, the objects' `items`.
+- `events`: every declared log event the router writes through `utils.LogEvent`, with its
+  `schema`, `level`, the document that is its `contract`, and its `fields`: `type`, `always`
+  (written on every line, or only when it applies) and `items`, the fields of an object, or of each
+  object of an array of objects. An object keyed by flag name (`flags` and `withheld` of
+  `config_effective`) has no `items`. The
+  [provider lifecycle events](PROVIDER-LIFECYCLE-EVENTS.md) are written through `utils.FormatEvent`
+  and are not in the catalog: that document lists their fields.
 - `error_codes`: the error registry, the `error_name` of `smartrouter_errors_total` and the
   `error_code` of `relay_end`.
 
@@ -150,7 +154,8 @@ version a router reports in `smartrouter_build_info`. `go test ./cmd/telemetryca
 
 - the committed file differs from what the code registers, in anything but `version` and `commit`,
   or carries a stamp;
-- a file builds a collector, or writes an event, that the generator does not read;
+- a file builds a collector, or writes an event through `utils.LogEvent`, that the generator does
+  not read;
 - a router started with a listen address serves a family on its first page that is not one of the
   catalog's `router` rows, `go_*` and `process_*` aside. This is what holds the families the client
   library registers, whose names are not in this repository;

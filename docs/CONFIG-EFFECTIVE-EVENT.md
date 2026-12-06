@@ -113,3 +113,7 @@ A field added to the event is a schema change: it goes into this document, the g
 when it comes from a flag or a provider setting, an allowlist entry. A new flag needs a line in
 `configFlagVisibility` before the tests pass; classify it `flagWithheld` when its value can be a
 credential, a url or an address with userinfo.
+
+The release's [telemetry catalog](METRICS.md#telemetry-catalog) lists the fields this version writes,
+read from the event's marshallers; `TestEventCatalogs_MatchTheirContracts` holds them to
+the field tables above.

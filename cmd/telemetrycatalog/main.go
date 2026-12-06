@@ -1,6 +1,6 @@
 // telemetrycatalog writes the telemetry catalog: every metric family the router and its cache
-// register, their metrics pages' own among them, every declared log event with its fields, and
-// every error code, as JSON. The file names the build it describes, version and commit, from the
+// register, their metrics pages' own among them, every declared log event the router writes through
+// utils.LogEvent with its fields, and every error code, as JSON. The file names the build it describes, version and commit, from the
 // same -ldflags stamp smartrouter_build_info reports; a build without the stamp writes version
 // "dev" and commit "none".
 //
@@ -28,6 +28,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/magma-Devs/smart-router/ecosystem/cache"
+	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/holdoff"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
@@ -101,10 +102,17 @@ var sources = []componentSource{
 	{"cache", registeredBy(cache.RegisterMetricsPage), cache.MetricUnits, "", true},
 }
 
-// events are the router's declared log events. A new event is a new row here;
-// TestCatalogNamesEveryDeclaredEvent fails until it is.
+// events are the declared log events the router writes through utils.LogEvent, by name. A new event
+// is a new row here; TestCatalogNamesEveryDeclaredEvent fails until it is. The provider lifecycle
+// lines (utils.FormatEvent, docs/PROVIDER-LIFECYCLE-EVENTS.md) are not rows: their fields are the
+// attributes of each call, which no marshaller lists.
 var events = []func() (telemetrycatalog.Event, error){
+	rpcsmartrouter.ConfigEffectiveCatalogEvent,
+	chainlib.ConnectionEndCatalogEvent,
 	rpcsmartrouter.RelayEndCatalogEvent,
+	rpcsmartrouter.RouterShutdownCatalogEvent,
+	rpcsmartrouter.SubscriptionEndCatalogEvent,
+	rpcsmartrouter.VerificationEndCatalogEvent,
 }
 
 // routerManagerCollectors builds a SmartRouterMetricsManager as the router does and returns what it

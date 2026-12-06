@@ -255,7 +255,8 @@ func TestCatalogNamesEveryFamilyOnTheRoutersPage(t *testing.T) {
 	t.Logf("%d families on the page at start, %d of them outside go_* and process_*", len(families), len(served))
 }
 
-// Every declared event the router writes (utils.LogEvent) is in the catalog, and nothing else is.
+// Every declared event the router writes through utils.LogEvent is in the catalog, and nothing else
+// is. The provider lifecycle lines, written through utils.FormatEvent, are not read here.
 func TestCatalogNamesEveryDeclaredEvent(t *testing.T) {
 	catalog, err := buildCatalog()
 	require.NoError(t, err)

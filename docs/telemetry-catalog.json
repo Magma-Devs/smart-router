@@ -1039,7 +1039,7 @@
     {
       "name": "smartrouter_errors_total",
       "type": "counter",
-      "help": "Total classified errors by name, category, retryability, chain, interface and who sent the attempt (source).",
+      "help": "Classified errors, one per failed attempt and one per node error reply, by name, category, retryability, chain, interface and who sent the attempt (source). source=\"request\" is not an attempt: a client request whose attempts all failed, counted once more under one of their verdicts.",
       "labels": [
         "error_name",
         "error_category",
@@ -1827,6 +1827,218 @@
   ],
   "events": [
     {
+      "name": "config_effective",
+      "schema": 1,
+      "level": "info",
+      "contract": "docs/CONFIG-EFFECTIVE-EVENT.md",
+      "fields": [
+        {
+          "name": "event",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "schema",
+          "type": "number",
+          "always": true
+        },
+        {
+          "name": "version",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "commit",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "config_file",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "flags",
+          "type": "object",
+          "always": true
+        },
+        {
+          "name": "withheld",
+          "type": "object",
+          "always": true
+        },
+        {
+          "name": "providers",
+          "type": "array",
+          "always": true,
+          "items": [
+            {
+              "name": "id",
+              "type": "string",
+              "always": true
+            },
+            {
+              "name": "tier",
+              "type": "string",
+              "always": true
+            },
+            {
+              "name": "chain",
+              "type": "string",
+              "always": true
+            },
+            {
+              "name": "api_interface",
+              "type": "string",
+              "always": true
+            },
+            {
+              "name": "group",
+              "type": "string",
+              "always": true
+            },
+            {
+              "name": "urls",
+              "type": "array",
+              "always": true,
+              "items": [
+                {
+                  "name": "fingerprint",
+                  "type": "string",
+                  "always": true
+                },
+                {
+                  "name": "scheme",
+                  "type": "string",
+                  "always": true
+                },
+                {
+                  "name": "addons",
+                  "type": "array",
+                  "always": true
+                },
+                {
+                  "name": "standalone_addons",
+                  "type": "boolean",
+                  "always": true
+                },
+                {
+                  "name": "skip_verifications",
+                  "type": "array",
+                  "always": true
+                },
+                {
+                  "name": "methods",
+                  "type": "array",
+                  "always": true
+                },
+                {
+                  "name": "accept_encoding",
+                  "type": "string",
+                  "always": true
+                },
+                {
+                  "name": "timeout_ms",
+                  "type": "number",
+                  "always": true
+                },
+                {
+                  "name": "derived",
+                  "type": "array",
+                  "always": true,
+                  "items": [
+                    {
+                      "name": "fingerprint",
+                      "type": "string",
+                      "always": true
+                    },
+                    {
+                      "name": "internal_path",
+                      "type": "string",
+                      "always": true
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "connection_end",
+      "schema": 1,
+      "level": "info",
+      "contract": "docs/CONNECTION-END-EVENT.md",
+      "fields": [
+        {
+          "name": "event",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "schema",
+          "type": "number",
+          "always": true
+        },
+        {
+          "name": "connection",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "customer",
+          "type": "string",
+          "always": false
+        },
+        {
+          "name": "chain",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "api_interface",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "close_reason",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "close_code",
+          "type": "number",
+          "always": false
+        },
+        {
+          "name": "duration_ms",
+          "type": "number",
+          "always": true
+        },
+        {
+          "name": "frames",
+          "type": "number",
+          "always": true
+        },
+        {
+          "name": "rate_limited",
+          "type": "number",
+          "always": true
+        },
+        {
+          "name": "subscriptions",
+          "type": "number",
+          "always": true
+        },
+        {
+          "name": "pushes",
+          "type": "number",
+          "always": true
+        }
+      ]
+    },
+    {
       "name": "relay_end",
       "schema": 2,
       "level": "info",
@@ -2088,6 +2300,398 @@
               "name": "returned_to_client",
               "type": "boolean",
               "always": true
+            }
+          ]
+        },
+        {
+          "name": "cross_validation",
+          "type": "object",
+          "always": false,
+          "items": [
+            {
+              "name": "agreement_threshold",
+              "type": "number",
+              "always": true
+            },
+            {
+              "name": "max_participants",
+              "type": "number",
+              "always": true
+            },
+            {
+              "name": "min_groups",
+              "type": "number",
+              "always": true
+            },
+            {
+              "name": "per_group_quorum",
+              "type": "boolean",
+              "always": true
+            },
+            {
+              "name": "asked",
+              "type": "number",
+              "always": true
+            },
+            {
+              "name": "answers",
+              "type": "number",
+              "always": true
+            },
+            {
+              "name": "node_errors",
+              "type": "number",
+              "always": true
+            },
+            {
+              "name": "most_agreeing",
+              "type": "number",
+              "always": true
+            },
+            {
+              "name": "reason",
+              "type": "string",
+              "always": true
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "router_shutdown",
+      "schema": 1,
+      "level": "info",
+      "contract": "docs/ROUTER-SHUTDOWN-EVENT.md",
+      "fields": [
+        {
+          "name": "event",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "schema",
+          "type": "number",
+          "always": true
+        },
+        {
+          "name": "cause",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "signal",
+          "type": "string",
+          "always": false
+        },
+        {
+          "name": "panic_type",
+          "type": "string",
+          "always": false
+        },
+        {
+          "name": "exit_code",
+          "type": "number",
+          "always": true
+        },
+        {
+          "name": "uptime_ms",
+          "type": "number",
+          "always": true
+        },
+        {
+          "name": "drain_deadline_ms",
+          "type": "number",
+          "always": false
+        },
+        {
+          "name": "drain_completed",
+          "type": "boolean",
+          "always": false
+        },
+        {
+          "name": "drain_ms",
+          "type": "number",
+          "always": false
+        },
+        {
+          "name": "relays_at_stop",
+          "type": "number",
+          "always": false
+        },
+        {
+          "name": "websockets_at_stop",
+          "type": "number",
+          "always": false
+        },
+        {
+          "name": "subscriptions_at_stop",
+          "type": "number",
+          "always": false
+        },
+        {
+          "name": "relays_after_drain",
+          "type": "number",
+          "always": false
+        },
+        {
+          "name": "websockets_after_drain",
+          "type": "number",
+          "always": false
+        },
+        {
+          "name": "subscriptions_after_drain",
+          "type": "number",
+          "always": false
+        }
+      ]
+    },
+    {
+      "name": "subscription_end",
+      "schema": 1,
+      "level": "info",
+      "contract": "docs/SUBSCRIPTION-END-EVENT.md",
+      "fields": [
+        {
+          "name": "event",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "schema",
+          "type": "number",
+          "always": true
+        },
+        {
+          "name": "GUID",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "connection",
+          "type": "string",
+          "always": false
+        },
+        {
+          "name": "customer",
+          "type": "string",
+          "always": false
+        },
+        {
+          "name": "chain",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "api_interface",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "method",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "upstream",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "shared",
+          "type": "boolean",
+          "always": true
+        },
+        {
+          "name": "end_reason",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "duration_ms",
+          "type": "number",
+          "always": true
+        },
+        {
+          "name": "pushes",
+          "type": "number",
+          "always": true
+        }
+      ]
+    },
+    {
+      "name": "verification_end",
+      "schema": 1,
+      "level": "info",
+      "contract": "docs/VERIFICATION-END-EVENT.md",
+      "fields": [
+        {
+          "name": "event",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "schema",
+          "type": "number",
+          "always": true
+        },
+        {
+          "name": "trigger",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "chain",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "api_interface",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "duration_ms",
+          "type": "number",
+          "always": true
+        },
+        {
+          "name": "serving_tier",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "primary_configured",
+          "type": "number",
+          "always": true
+        },
+        {
+          "name": "primary_admitted",
+          "type": "number",
+          "always": true
+        },
+        {
+          "name": "backup_configured",
+          "type": "number",
+          "always": true
+        },
+        {
+          "name": "backup_admitted",
+          "type": "number",
+          "always": true
+        },
+        {
+          "name": "checks_failed",
+          "type": "number",
+          "always": true
+        },
+        {
+          "name": "providers",
+          "type": "array",
+          "always": true,
+          "items": [
+            {
+              "name": "id",
+              "type": "string",
+              "always": true
+            },
+            {
+              "name": "tier",
+              "type": "string",
+              "always": true
+            },
+            {
+              "name": "verdict",
+              "type": "string",
+              "always": true
+            },
+            {
+              "name": "refused_by",
+              "type": "string",
+              "always": false
+            },
+            {
+              "name": "reason",
+              "type": "string",
+              "always": false
+            },
+            {
+              "name": "duration_ms",
+              "type": "number",
+              "always": true
+            },
+            {
+              "name": "urls",
+              "type": "number",
+              "always": true
+            },
+            {
+              "name": "urls_refused",
+              "type": "array",
+              "always": true
+            },
+            {
+              "name": "urls_held",
+              "type": "array",
+              "always": true
+            },
+            {
+              "name": "services_refused",
+              "type": "array",
+              "always": true,
+              "items": [
+                {
+                  "name": "service",
+                  "type": "string",
+                  "always": true
+                },
+                {
+                  "name": "check",
+                  "type": "string",
+                  "always": true
+                }
+              ]
+            },
+            {
+              "name": "checks",
+              "type": "array",
+              "always": true,
+              "items": [
+                {
+                  "name": "check",
+                  "type": "string",
+                  "always": true
+                },
+                {
+                  "name": "addon",
+                  "type": "string",
+                  "always": true
+                },
+                {
+                  "name": "extension",
+                  "type": "string",
+                  "always": true
+                },
+                {
+                  "name": "result",
+                  "type": "string",
+                  "always": true
+                },
+                {
+                  "name": "reason",
+                  "type": "string",
+                  "always": false
+                },
+                {
+                  "name": "severity",
+                  "type": "string",
+                  "always": false
+                },
+                {
+                  "name": "urls",
+                  "type": "array",
+                  "always": false
+                }
+              ]
             }
           ]
         }

@@ -132,3 +132,7 @@ and how a check's verdicts over several urls make one entry.
 A field or a `reason` a reader matches is part of the contract: change it in this document, the
 tests and `schema` together. A new field is added to `verificationEndLine` in
 `verification_end_test.go` in the same change.
+
+The release's [telemetry catalog](METRICS.md#telemetry-catalog) lists the fields this version writes,
+read from the event's marshallers; `TestEventCatalogs_MatchTheirContracts` holds them to
+the field tables above.

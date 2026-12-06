@@ -4,11 +4,39 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+
+	zerolog "github.com/rs/zerolog"
 )
+
+// MarshalledObject is object's marshaller output alone: a logger with no level, time or message.
+func MarshalledObject(object zerolog.LogObjectMarshaler) []byte {
+	var line bytes.Buffer
+	logger := zerolog.New(&line)
+	logger.Log().EmbedObject(object).Send()
+	return line.Bytes()
+}
+
+// MarshalledFields is ObjectFields of what one marshaller writes for full and for least.
+func MarshalledFields(full, least zerolog.LogObjectMarshaler) ([]Field, error) {
+	return ObjectFields(MarshalledObject(full), MarshalledObject(least))
+}
+
+// SetItems gives the field called name its Items. A name the marshaller did not write is an error:
+// the full object left that field out.
+func SetItems(fields []Field, name string, items []Field) error {
+	for i := range fields {
+		if fields[i].Name == name {
+			fields[i].Items = items
+			return nil
+		}
+	}
+	return fmt.Errorf("field %q is not in the full object", name)
+}
 
 // ObjectFields reads the fields of a JSON object as a marshaller wrote them, in its order: full is the
 // object with every field the marshaller can write, least the one with only the fields it always
-// writes. Both are the marshaller's output alone, without a logger's level, time or message. An array field's Items are left for the caller, which knows the objects inside it.
+// writes. Both are the marshaller's output alone, without a logger's level, time or message. An
+// array or object field's Items are left for the caller, which knows the objects inside it.
 func ObjectFields(full, least []byte) ([]Field, error) {
 	fullKeys, err := orderedKeys(full)
 	if err != nil {

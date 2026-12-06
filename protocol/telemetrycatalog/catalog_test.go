@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
+	zerolog "github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 )
 
@@ -124,4 +125,33 @@ func TestObjectFields(t *testing.T) {
 	require.Error(t, err, "a field written twice")
 	_, err = ObjectFields([]byte(`[1]`), []byte(`{}`))
 	require.Error(t, err, "not an object")
+}
+
+// optionalNote writes n always and note only when it is set.
+type optionalNote struct {
+	n    int
+	note string
+}
+
+func (o optionalNote) MarshalZerologObject(event *zerolog.Event) {
+	event.Int("n", o.n)
+	if o.note != "" {
+		event.Str("note", o.note)
+	}
+}
+
+// MarshalledFields reads the fields off a marshaller's own output, and SetItems puts the fields of
+// the objects inside a field on it, refusing a field the full object did not write.
+func TestMarshalledFieldsAndSetItems(t *testing.T) {
+	require.JSONEq(t, `{"n":1,"note":"x"}`, string(MarshalledObject(optionalNote{n: 1, note: "x"})))
+
+	fields, err := MarshalledFields(optionalNote{n: 1, note: "x"}, optionalNote{})
+	require.NoError(t, err)
+	require.Equal(t, []Field{{Name: "n", Type: "number", Always: true}, {Name: "note", Type: "string"}}, fields)
+
+	items := []Field{{Name: "inner", Type: "string", Always: true}}
+	require.NoError(t, SetItems(fields, "note", items))
+	require.Equal(t, items, fields[1].Items)
+	require.Nil(t, fields[0].Items)
+	require.Error(t, SetItems(fields, "absent", items), "a field the full object did not write")
 }

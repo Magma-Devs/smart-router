@@ -1,7 +1,6 @@
 package rpcsmartrouter
 
 import (
-	"bytes"
 	"fmt"
 	"time"
 
@@ -21,25 +20,28 @@ const RelayEndContract = "docs/RELAY-END-EVENT.md"
 // TestRelayEndCatalog_MatchesTheContract fails until it is, through the contract's Fields table.
 func RelayEndCatalogEvent() (telemetrycatalog.Event, error) {
 	full, least := fullRelayEnd(), &relayEnd{replyBytes: -1, requestedBlock: spectypes.NOT_APPLICABLE, outcome: relayOutcomeOK}
-	fields, err := telemetrycatalog.ObjectFields(marshalForCatalog(full), marshalForCatalog(least))
+	fields, err := telemetrycatalog.MarshalledFields(full, least)
 	if err != nil {
 		return telemetrycatalog.Event{}, fmt.Errorf("relay_end: %w", err)
 	}
-	attemptFields, err := telemetrycatalog.ObjectFields(marshalForCatalog(&full.attempts[0]), marshalForCatalog(&relayEndAttempt{}))
-	if err != nil {
-		return telemetrycatalog.Event{}, fmt.Errorf("relay_end attempts: %w", err)
+	if full.crossValidation == nil {
+		return telemetrycatalog.Event{}, fmt.Errorf("relay_end: fullRelayEnd sets no cross_validation")
 	}
 	skip := relayEndSkip(full.skipped[0])
-	skipFields, err := telemetrycatalog.ObjectFields(marshalForCatalog(skip), marshalForCatalog(skip))
-	if err != nil {
-		return telemetrycatalog.Event{}, fmt.Errorf("relay_end skipped: %w", err)
-	}
-	for i := range fields {
-		switch fields[i].Name {
-		case "attempts":
-			fields[i].Items = attemptFields
-		case "skipped":
-			fields[i].Items = skipFields
+	for _, inner := range []struct {
+		field       string
+		full, least zerolog.LogObjectMarshaler
+	}{
+		{"attempts", &full.attempts[0], &relayEndAttempt{}},
+		{"skipped", skip, skip},
+		{"cross_validation", full.crossValidation, &relayEndCrossValidation{}},
+	} {
+		items, err := telemetrycatalog.MarshalledFields(inner.full, inner.least)
+		if err == nil {
+			err = telemetrycatalog.SetItems(fields, inner.field, items)
+		}
+		if err != nil {
+			return telemetrycatalog.Event{}, fmt.Errorf("relay_end %s: %w", inner.field, err)
 		}
 	}
 	return telemetrycatalog.Event{
@@ -67,13 +69,6 @@ func fullRelayEnd() *relayEnd {
 			nodeCode: -32000, grpcStatus: 3, writeOutcome: "rejected", latency: time.Second,
 			sent: true, batch: 0, sentAfter: time.Millisecond, staleFallback: true,
 		}},
+		crossValidation: &relayEndCrossValidation{agreementThreshold: 2, maxParticipants: 3, minGroups: 1, asked: 3, answers: 2, mostAgreeing: 1, reason: "no-agreement"},
 	}
-}
-
-// marshalForCatalog is object's marshaller output alone: a logger with no level, time or message.
-func marshalForCatalog(object zerolog.LogObjectMarshaler) []byte {
-	var line bytes.Buffer
-	logger := zerolog.New(&line)
-	logger.Log().EmbedObject(object).Send()
-	return line.Bytes()
 }

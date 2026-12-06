@@ -12,28 +12,36 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/telemetrycatalog"
 )
 
-// contractRow is one row of a field table in docs/RELAY-END-EVENT.md.
+// contractRow is one row of a field table in an event's contract document.
 type contractRow struct {
-	name, kind, present, value string
+	name, kind, value string
+	// present is the row's Present cell; hasPresent is false for a table without that column.
+	present    string
+	hasPresent bool
 }
 
-// contractTable reads the field table under heading: its rows' name, type and, where the table has
-// one, Present column.
+var (
+	contractHeading = regexp.MustCompile(`\n#{1,6} `)
+	// A row's type is one word, or "array of strings", "array of objects": an array in the line's JSON.
+	contractFieldRow = regexp.MustCompile("(?m)^\\| `([^`]+)` \\| ([a-z]+)(?: of [a-z]+)? \\|(.*)$")
+)
+
+// contractTable reads the field table under heading, up to the next heading of any level: its rows'
+// name, JSON type and, where the table has one, Present column.
 func contractTable(t *testing.T, document, heading string) []contractRow {
 	t.Helper()
 	start := strings.Index(document, "\n"+heading+"\n")
 	require.GreaterOrEqual(t, start, 0, "no %q section", heading)
-	section := document[start+len(heading)+2:]
-	if end := strings.Index(section, "\n## "); end >= 0 {
-		section = section[:end]
+	section := document[start+len(heading)+1:]
+	if end := contractHeading.FindStringIndex(section); end != nil {
+		section = section[:end[0]]
 	}
-	row := regexp.MustCompile("(?m)^\\| `([^`]+)` \\| ([a-z]+) \\|(.*)$")
+	hasPresent := strings.Contains(section, "| Type | Present |")
 	var rows []contractRow
-	for _, match := range row.FindAllStringSubmatch(section, -1) {
-		cells := strings.Split(match[3], " | ")
-		parsed := contractRow{name: match[1], kind: match[2], value: match[3]}
-		if len(cells) > 1 {
-			parsed.present = strings.TrimSpace(cells[0])
+	for _, match := range contractFieldRow.FindAllStringSubmatch(section, -1) {
+		parsed := contractRow{name: match[1], kind: match[2], value: match[3], hasPresent: hasPresent}
+		if hasPresent {
+			parsed.present = strings.TrimSpace(strings.SplitN(match[3], " | ", 2)[0])
 		}
 		rows = append(rows, parsed)
 	}
@@ -41,10 +49,31 @@ func contractTable(t *testing.T, document, heading string) []contractRow {
 	return rows
 }
 
+// requireFieldsMatchTable holds fields to a contract table: the same names in the same order, of
+// the same JSON types, and, where the table has a Present column, always exactly where it says
+// "always".
+func requireFieldsMatchTable(t *testing.T, where string, fields []telemetrycatalog.Field, rows []contractRow) {
+	t.Helper()
+	var names, contractNames []string
+	for _, field := range fields {
+		names = append(names, field.Name)
+	}
+	for _, row := range rows {
+		contractNames = append(contractNames, row.name)
+		field := fieldNamed(fields, row.name)
+		require.NotNil(t, field, "%s: the contract lists %s; set it in the event's full instance", where, row.name)
+		require.Equal(t, row.kind, field.Type, "%s: %s", where, row.name)
+		if row.hasPresent {
+			require.Equal(t, row.present == "always", field.Always, "%s: %s: the contract says present %q", where, row.name, row.present)
+		}
+	}
+	require.Equal(t, contractNames, names, "%s: the catalog's fields are the contract's, in the marshaller's order", where)
+}
+
 // The catalog's relay_end is the contract's: the same fields in the same order, of the same JSON
 // types, always present exactly where the contract says "always". A field the marshaller writes
 // that the contract does not list fails here, and so does a contract field the catalog's full event
-// does not set.
+// does not set. The fields inside cross_validation are held to the contract's table of them.
 func TestRelayEndCatalog_MatchesTheContract(t *testing.T) {
 	event, err := RelayEndCatalogEvent()
 	require.NoError(t, err)
@@ -90,6 +119,10 @@ func TestRelayEndCatalog_MatchesTheContract(t *testing.T) {
 		require.Equal(t, row.kind, item.Type, "attempts[].%s", row.name)
 	}
 	require.Equal(t, contractAttemptNames, attemptNames)
+
+	crossValidation := fieldNamed(event.Fields, "cross_validation")
+	require.NotNil(t, crossValidation)
+	requireFieldsMatchTable(t, "cross_validation", crossValidation.Items, contractTable(t, document, "## cross_validation"))
 
 	require.NotNil(t, skipped)
 	skippedRow := contractTable(t, document, "## Fields")
