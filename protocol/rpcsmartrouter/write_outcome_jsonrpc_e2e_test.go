@@ -390,10 +390,11 @@ func TestWrite_NotSentIsLoggedWithTheStatusTheClientGets(t *testing.T) {
 
 // A batch holding a write gets a batch reply (JSON-RPC 2.0, section 6), each request answered by its
 // kind under its own id, and the outcome header once for the batch: the write the router's reply that
-// states its outcome, the read its own no-answer error, which says nothing about a transaction. A
-// batch carries no single transaction, so the write gets no hash and the no-hash sentence. A
-// notification gets no reply, and a batch of notifications gets no body. One object with id null, as
-// the reply to a batch was, is no batch reply a client can match to its requests.
+// states its outcome, the read its own compact no-answer error, which says nothing about a
+// transaction and carries no data. A batch carries no single transaction, so the write gets no hash
+// and the no-hash sentence. A notification gets no reply, and a batch of notifications gets no body.
+// One object with id null, as the reply to a batch was, is no batch reply a client can match to its
+// requests.
 func TestJSONRPCWrite_ABatchHoldingAWriteGetsABatchReply(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
@@ -429,7 +430,7 @@ func TestJSONRPCWrite_ABatchHoldingAWriteGetsABatchReply(t *testing.T) {
 			require.JSONEq(t, `7`, string(readReply.ID), "each request's own id, in the batch's order")
 			require.Equal(t, chainlib.RouterReplyNoProviderAnswer.Code, readReply.Error.Code)
 			require.Equal(t, "No provider answered this request.", readReply.Error.Message, "a read is told nothing about a transaction")
-			require.Equal(t, map[string]string{"router_error": chainlib.RouterReplyNoProviderAnswer.Name, "guid": read.guid}, readReply.Error.Data)
+			requireCompactReadObject(t, batchReplyObjects(t, read)[0], `7`, chainlib.RouterReplyNoProviderAnswer, "No provider answered this request.")
 
 			require.JSONEq(t, `"w8"`, string(writeReply.ID))
 			require.Equal(t, c.code.Code, writeReply.Error.Code)
@@ -575,6 +576,7 @@ func TestTendermintWrite_ABatchHoldingAWriteGetsABatchReply(t *testing.T) {
 	require.JSONEq(t, `7`, string(replies[0].ID))
 	require.Equal(t, chainlib.RouterReplyNoProviderAnswer.Code, replies[0].Error.Code)
 	require.Equal(t, "No provider answered this request.", replies[0].Error.Message)
+	requireCompactReadObject(t, batchReplyObjects(t, read)[0], `7`, chainlib.RouterReplyNoProviderAnswer, "No provider answered this request.")
 	require.JSONEq(t, `"w8"`, string(replies[1].ID))
 	require.Equal(t, chainlib.RouterReplyOutcomeUnknown.Code, replies[1].Error.Code)
 	require.Equal(t, writeOutcomeUnknown, replies[1].Error.Data["write_outcome"])

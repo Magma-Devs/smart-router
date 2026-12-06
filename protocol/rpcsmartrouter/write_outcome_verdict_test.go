@@ -2,7 +2,6 @@ package rpcsmartrouter
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -444,60 +443,6 @@ func TestReadInBatchReply(t *testing.T) {
 			code, message := readInBatchReply(c.verdict, c.cause, c.dispatched)
 			require.Equal(t, c.code, code)
 			require.Equal(t, c.message, message)
-		})
-	}
-}
-
-// A request of a batch is read from what the parser recorded when it parsed the batch: a read is a
-// read, a method the spec does not declare is read as no write, as the listener reads it, and a
-// write, or a request the parser recorded nothing for, is a write, whose reply tells the caller to
-// look the transaction up rather than that nothing happened.
-func TestBatchRequestIsWrite(t *testing.T) {
-	srv := &RPCSmartRouterServer{
-		chainParser:    relayEndSpecParser(t, "ETH1", spectypes.APIInterfaceJsonRPC),
-		listenEndpoint: &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: spectypes.APIInterfaceJsonRPC},
-	}
-	protocolMessage, err := srv.ParseRelay(context.Background(), "", `[`+
-		`{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]},`+
-		`{"jsonrpc":"2.0","id":2,"method":"eth_sendRawTransaction","params":["0x01"]},`+
-		`{"jsonrpc":"2.0","id":3,"method":"eth_noSuchMethod","params":[]}]`, http.MethodPost, "", "", nil)
-	require.NoError(t, err)
-	elements, ok := chainlib.BatchElements(protocolMessage)
-	require.True(t, ok)
-	for _, c := range []struct {
-		name  string
-		index int
-		write bool
-	}{
-		{"a read", 0, false},
-		{"a write", 1, true},
-		{"a method the spec does not declare, which the listener reads as no write", 2, false},
-		{"past the requests the parser recorded", 3, true},
-		{"a body that is no batch the parser read", -1, true},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			require.Equal(t, c.write, batchRequestIsWrite(elements, c.index))
-		})
-	}
-	require.True(t, batchRequestIsWrite(nil, 0), "with nothing recorded, a request counts as a write")
-}
-
-// Over the limit the router answers one request of the batch: its first write that has an id, else
-// its first request that has an id, else none.
-func TestBatchRequestAnswered(t *testing.T) {
-	id := json.RawMessage(`1`)
-	for _, c := range []struct {
-		name     string
-		elements []chainlib.BatchElement
-		want     int
-	}{
-		{"the first write with an id, after reads", []chainlib.BatchElement{{ID: id}, {Write: true}, {Write: true, ID: id}, {Write: true, ID: id}}, 2},
-		{"no write with an id: the first request with one", []chainlib.BatchElement{{}, {Write: true}, {ID: id}, {ID: id}}, 2},
-		{"no request with an id", []chainlib.BatchElement{{Write: true}, {}}, -1},
-		{"none", nil, -1},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			require.Equal(t, c.want, batchRequestAnswered(c.elements))
 		})
 	}
 }

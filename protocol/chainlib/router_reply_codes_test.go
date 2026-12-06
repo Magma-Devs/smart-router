@@ -5,8 +5,6 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-
-	spectypes "github.com/magma-Devs/smart-router/types/spec"
 )
 
 // The published code table (MAG-5247 Step 1, MAG-5232): one code per router error, every one inside
@@ -91,96 +89,43 @@ func TestConvertToJsonRpcRouterError_ABatchGetsABatchReply(t *testing.T) {
 	}
 }
 
-// Each request of a batch gets the error its kind calls for (JSON-RPC 2.0, section 6), told apart by
-// its index in the batch, under the id the parser recorded for it: here a write the router's unknown
-// reply, and a read a no-answer error that says nothing about a transaction. A notification gets none
-// but keeps its index, and a batch of notifications gets no reply at all.
+// Each request of a batch that holds a write gets the error its kind calls for (JSON-RPC 2.0, section
+// 6), under the id the parser recorded for it, in the batch's order: each write the write's full
+// object, data included, and each read a compact one, its code and sentence with no data. A
+// notification gets none, and a batch of notifications gets no reply at all.
 func TestConvertToJsonRpcRouterBatchReply_EachRequestByItsKind(t *testing.T) {
-	write := RouterReplyElement{Code: RouterReplyOutcomeUnknown, Message: "Status unknown", Fields: map[string]string{"write_outcome": "unknown", "guid": "9"}}
-	read := RouterReplyElement{Code: RouterReplyNoProviderAnswer, Message: "No provider answered this request.", Fields: map[string]string{"guid": "9"}}
-	elements := []BatchElement{{ID: json.RawMessage(`7`)}, {}, {Write: true, ID: json.RawMessage(`"w"`)}}
-	var asked []int
-	replyFor := func(index int) RouterReplyElement {
-		asked = append(asked, index)
-		if elements[index].Write {
-			return write
-		}
-		return read
+	write := RouterReplyElement{Code: RouterReplyOutcomeUnknown, Message: "Status unknown", Fields: map[string]string{"write_outcome": "unknown", "tx_hash": "", "guid": "9"}}
+	elements := []BatchElement{
+		{ID: json.RawMessage(`7`)},
+		{},
+		{Write: true, ID: json.RawMessage(`"w1"`)},
+		{AddOn: "debug", ID: json.RawMessage(`"r"`)},
+		{Write: true},
+		{Write: true, ID: json.RawMessage(`"w2"`)},
+		{ID: json.RawMessage(`null`)},
 	}
 
-	body := ConvertToJsonRpcRouterBatchReply(elements, replyFor)
-	var replies []routerReplyObject
+	body := ConvertToJsonRpcRouterBatchReply(elements, write, RouterReplyNoProviderAnswer, "No provider answered this request.")
+	var replies []json.RawMessage
 	require.NoError(t, json.Unmarshal(body, &replies), string(body))
-	require.Len(t, replies, 2, "the notification gets no reply")
-	require.JSONEq(t, `7`, string(replies[0].ID))
-	require.Equal(t, -32093, replies[0].Error.Code)
-	require.Equal(t, "No provider answered this request.", replies[0].Error.Message)
-	require.Equal(t, map[string]string{"router_error": "NO_PROVIDER_ANSWER", "guid": "9"}, replies[0].Error.Data)
-	require.JSONEq(t, `"w"`, string(replies[1].ID))
-	require.Equal(t, -32096, replies[1].Error.Code)
-	require.Equal(t, map[string]string{"router_error": "OUTCOME_UNKNOWN", "write_outcome": "unknown", "guid": "9"}, replies[1].Error.Data)
-	require.Equal(t, []int{0, 2}, asked, "each request with an id, by its index in the batch")
-
-	require.Nil(t, ConvertToJsonRpcRouterBatchReply([]BatchElement{{Write: true}, {}}, replyFor), "a batch of notifications gets no reply")
-}
-
-// A batch the router answers with one error gets an array of that one object, under the id of the
-// request it answers, as go-ethereum answers a batch over its limit. A request with no id, and an
-// index outside the batch, get no reply.
-func TestConvertToJsonRpcRouterBatchReplyToOne(t *testing.T) {
-	reply := RouterReplyElement{
-		Code: RouterReplyNoProviderAnswer, Message: "No provider answered - this transaction was not sent.",
-		Fields: map[string]string{"write_outcome": "not_sent", "tx_hash": "", "guid": "9"},
+	const (
+		compactRead = `{"code":-32093,"message":"No provider answered this request."}`
+		fullWrite   = `{"code":-32096,"message":"Status unknown","data":{"router_error":"OUTCOME_UNKNOWN","write_outcome":"unknown","guid":"9"}}`
+	)
+	want := []struct{ id, errorObject string }{
+		{`7`, compactRead},
+		{`"w1"`, fullWrite},
+		{`"r"`, compactRead},
+		{`"w2"`, fullWrite},
+		{`null`, compactRead},
 	}
-	elements := []BatchElement{{ID: json.RawMessage(`1`)}, {Write: true, ID: json.RawMessage(`"w"`)}, {Write: true}}
-
-	body := ConvertToJsonRpcRouterBatchReplyToOne(elements, 1, reply)
-	var replies []routerReplyObject
-	require.NoError(t, json.Unmarshal(body, &replies), "an array: %s", body)
-	require.Len(t, replies, 1)
-	require.Equal(t, "2.0", replies[0].JSONRPC)
-	require.JSONEq(t, `"w"`, string(replies[0].ID), "the answered request's own id")
-	require.Equal(t, -32093, replies[0].Error.Code)
-	require.Equal(t, "No provider answered - this transaction was not sent.", replies[0].Error.Message)
-	require.Equal(t, map[string]string{"router_error": "NO_PROVIDER_ANSWER", "write_outcome": "not_sent", "guid": "9"}, replies[0].Error.Data, "an empty field is left out")
-
-	require.Nil(t, ConvertToJsonRpcRouterBatchReplyToOne(elements, 2, reply), "a request with no id gets no reply")
-	require.Nil(t, ConvertToJsonRpcRouterBatchReplyToOne(elements, -1, reply))
-	require.Nil(t, ConvertToJsonRpcRouterBatchReplyToOne(elements, 3, reply))
-}
-
-// A batch the parser recorded nothing for is read from its body the way the parser reads a batch: a
-// byte order mark dropped, every member in order, a null member and a notification with no id, and
-// each counted as a write. A body that is no batch has none.
-func TestUnreadBatchElements(t *testing.T) {
-	elements := UnreadBatchElements([]byte("\xef\xbb\xbf" + ` [{"jsonrpc":"2.0","id":7,"method":"eth_chainId"},null,{"jsonrpc":"2.0","method":"eth_chainId"},{"jsonrpc":"2.0","id":"w","method":"eth_sendRawTransaction"}]`))
-	require.Len(t, elements, 4)
-	for _, element := range elements {
-		require.True(t, element.Write)
+	require.Len(t, replies, len(want), "each request with an id, and no notification: %s", body)
+	for i, w := range want {
+		require.JSONEq(t, `{"jsonrpc":"2.0","id":`+w.id+`,"error":`+w.errorObject+`}`, string(replies[i]), "request %d", i)
 	}
-	require.JSONEq(t, `7`, string(elements[0].ID))
-	require.Nil(t, elements[1].ID, "a null member has no id")
-	require.Nil(t, elements[2].ID, "a notification has no id")
-	require.JSONEq(t, `"w"`, string(elements[3].ID))
 
-	require.Nil(t, UnreadBatchElements([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_chainId"}`)))
-	require.Nil(t, UnreadBatchElements([]byte(`[{"jsonrpc":`)))
-}
-
-// The router's own reply answers a batch request by request up to --max-batch-request-size when it is
-// set, and otherwise up to the batch limit of the interface's node software at its default config:
-// go-ethereum's 1,000 on JSON-RPC, CometBFT's 10 on Tendermint RPC.
-func TestRouterBatchReplyLimit(t *testing.T) {
-	originalLimit := MaxBatchRequestSize
-	t.Cleanup(func() { MaxBatchRequestSize = originalLimit })
-
-	MaxBatchRequestSize = 0
-	require.Equal(t, 1000, RouterBatchReplyLimit(spectypes.APIInterfaceJsonRPC))
-	require.Equal(t, 10, RouterBatchReplyLimit(spectypes.APIInterfaceTendermintRPC))
-
-	MaxBatchRequestSize = 3
-	require.Equal(t, 3, RouterBatchReplyLimit(spectypes.APIInterfaceJsonRPC))
-	require.Equal(t, 3, RouterBatchReplyLimit(spectypes.APIInterfaceTendermintRPC))
+	require.Nil(t, ConvertToJsonRpcRouterBatchReply([]BatchElement{{Write: true}, {}}, write, RouterReplyNoProviderAnswer, "No provider answered this request."),
+		"a batch of notifications gets no reply")
 }
 
 // A body is read the way the parser reads it: a UTF-8 byte order mark in front of a batch or of a

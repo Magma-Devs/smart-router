@@ -41,7 +41,7 @@ type baseChainMessageContainer struct {
 	// in its requested block (requestedBlockFold, MAG-4650).
 	blocklessElement bool
 	// batchElements are a batch's requests as the parser read them, in the batch's order: which are
-	// writes and the add-on each needs (BatchElements). nil for a single request.
+	// writes, the add-on each needs, and each one's id (BatchElements). nil for a single request.
 	batchElements []BatchElement
 
 	// resultErrorParsingMethod passed by each api interface message to parse the result of the message

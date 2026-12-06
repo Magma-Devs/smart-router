@@ -12,10 +12,10 @@ import (
 	specutils "github.com/magma-Devs/smart-router/utils/keeper"
 )
 
-// The parser records each request of a batch as it reads it: whether the spec makes it a write and
-// the add-on its method needs, in the batch's order, a null member included, so the router reads a
-// request of the batch without parsing it again. A single request records none, and the record is
-// reachable through the protocol message the router relays.
+// The parser records each request of a batch as it reads it: whether the spec makes it a write, the
+// add-on its method needs, and its id as the client wrote it, in the batch's order, a null member
+// included, so the router reads a request of the batch without parsing it again. A single request
+// records none, and the record is reachable through the protocol message the router relays.
 func TestBatchElements_TheParserRecordsEachRequestOfABatch(t *testing.T) {
 	parserFor := func(t *testing.T, chainID, apiInterface string) ChainParser {
 		t.Helper()

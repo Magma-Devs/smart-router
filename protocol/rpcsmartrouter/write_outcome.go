@@ -420,44 +420,15 @@ func readInBatchReply(verdict writeVerdict, cause error, dispatched int) (chainl
 	}
 }
 
-// batchRequestIsWrite reports whether the request at index in a batch is a write by the spec, read
-// from elements, the batch's requests as the parser recorded them (BatchElements). A request the
-// parser recorded nothing for counts as a write: its reply then tells the caller to look the
-// transaction up, never that nothing happened.
-func batchRequestIsWrite(elements []chainlib.BatchElement, index int) bool {
-	return index < 0 || index >= len(elements) || elements[index].Write
-}
-
-// batchRequestAnswered is the request of a batch the router answers when it answers the batch with
-// one error (chainlib.RouterBatchReplyLimit): the first write that has an id, whose verdict the
-// client acts on, and otherwise the first request that has an id. -1 when no request has one: a batch
-// of notifications gets no reply. Router-Write-Outcome speaks for the whole batch either way.
-func batchRequestAnswered(elements []chainlib.BatchElement) int {
-	answered := -1
-	for index, element := range elements {
-		if element.ID == nil {
-			continue
-		}
-		if element.Write {
-			return index
-		}
-		if answered < 0 {
-			answered = index
-		}
-	}
-	return answered
-}
-
 // writeOutcomeReply is the router's own reply to a write whose verdict is unknown or not sent (Part
 // IV sections 4 and 5): HTTP 200, a JSON-RPC error object with the router's code, the caller's id,
 // one sentence, and error.data with router_error, write_outcome, tx_hash and guid. A batch holding a
-// write gets a batch reply, one object for each request in it with an id: that object for a write,
-// and for a read its own no-answer error (readInBatchReply); a batch of notifications gets no body.
-// A batch of more requests than chainlib.RouterBatchReplyLimit gets an array of one object instead,
-// for the request batchRequestAnswered picks, under its id: the write's verdict under the first
-// write's id. It is carried as an upstream's answer is (ClientFacing), the one reply the listener forwards as is,
-// so masked mode keeps the sentence and the fields (MAG-5061 item 5): they are the advice the client
-// acts on.
+// write gets a batch reply, one object for each request in it with an id, under that id: that object
+// for each write, and for each read a compact object, its own no-answer code and sentence
+// (readInBatchReply) with no data; a batch of notifications gets no body. Which requests are writes,
+// and their ids, are read from the parse of the batch (chainlib.BatchElements). It is carried as an
+// upstream's answer is (ClientFacing), the one reply the listener forwards as is, so masked mode
+// keeps the sentence and the fields (MAG-5061 item 5): they are the advice the client acts on.
 //
 // base is the result the reply is built on, nil for none: its reply headers are kept, except the
 // node-error flag, which a router-made reply does not carry. base is not changed: it can alias a
@@ -480,31 +451,15 @@ func (rpcss *RPCSmartRouterServer) writeOutcomeReply(guid string, protocolMessag
 		"tx_hash":       txHash,
 		"guid":          guid,
 	}
-	// A batch's requests as the parser recorded them, or, for a batch it recorded nothing for, as the
-	// body reads, each a write. nil for a single request.
-	var elements []chainlib.BatchElement
-	if protocolMessage.IsBatch() {
-		var recorded bool
-		if elements, recorded = chainlib.BatchElements(protocolMessage); !recorded {
-			elements = chainlib.UnreadBatchElements(requestBody)
-		}
-	}
-	readCode, readMessage := readInBatchReply(verdict, cause, dispatched)
-	replyFor := func(index int) chainlib.RouterReplyElement {
-		if batchRequestIsWrite(elements, index) {
-			return chainlib.RouterReplyElement{Code: code, Message: message, Fields: writeFields}
-		}
-		return chainlib.RouterReplyElement{Code: readCode, Message: readMessage, Fields: map[string]string{"guid": guid}}
-	}
+	// A batch is answered from the parse of it, and its body is not read again. A batch the parser
+	// recorded nothing for, which the listener never relays, gets the write's object for each request
+	// with an id.
 	var body []byte
-	switch {
-	case len(elements) == 0:
+	if elements, recorded := chainlib.BatchElements(protocolMessage); recorded {
+		readCode, readMessage := readInBatchReply(verdict, cause, dispatched)
+		body = chainlib.ConvertToJsonRpcRouterBatchReply(elements, chainlib.RouterReplyElement{Code: code, Message: message, Fields: writeFields}, readCode, readMessage)
+	} else {
 		body = chainlib.ConvertToJsonRpcRouterError(requestBody, code, message, writeFields)
-	case len(elements) <= chainlib.RouterBatchReplyLimit(apiInterfaceOfMessage(protocolMessage)):
-		body = chainlib.ConvertToJsonRpcRouterBatchReply(elements, replyFor)
-	default:
-		answered := batchRequestAnswered(elements)
-		body = chainlib.ConvertToJsonRpcRouterBatchReplyToOne(elements, answered, replyFor(answered))
 	}
 
 	stamped := common.RelayResult{}
