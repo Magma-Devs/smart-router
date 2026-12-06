@@ -77,8 +77,13 @@ func newCacheMetrics() *CacheMetrics {
 	}
 }
 
+// collectors are what the cache server registers: cache_api_specifics carries spec beside chain_id.
 func (c *CacheMetrics) collectors() []prometheus.Collector {
-	return []prometheus.Collector{c.totalHits, c.totalMisses, c.totalExpired, *c.currentCacheSize, c.apiSpecifics}
+	apiSpecifics, err := metrics.WithLabelAliases(c.apiSpecifics, metrics.AliasSpec)
+	if err != nil {
+		panic(err)
+	}
+	return []prometheus.Collector{c.totalHits, c.totalMisses, c.totalExpired, *c.currentCacheSize, apiSpecifics}
 }
 
 // MetricCollectors returns a fresh, unregistered set of the cache server's collectors, for the
