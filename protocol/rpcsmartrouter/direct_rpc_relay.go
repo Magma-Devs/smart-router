@@ -18,6 +18,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/parser"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	"github.com/magma-Devs/smart-router/protocol/tracing"
@@ -31,8 +32,10 @@ import (
 // DirectRPCRelaySender handles sending relay requests directly to RPC endpoints
 // (bypassing the provider-relay protocol)
 type DirectRPCRelaySender struct {
-	directConnection    routersession.DirectRPCConnection
-	endpointName        string             // Sanitized endpoint name (no API keys)
+	directConnection routersession.DirectRPCConnection
+	// endpointName is the provider's name in the router's configuration, which the config loader
+	// refuses to leave empty. relay_end and the logs name the upstream by it (upstreamName).
+	endpointName        string
 	originalRequestData []byte             // Original request bytes (for batch support)
 	chainID             string             // The listener's chain, for its scope on the JSON-RPC path (chainScope)
 	chainFamily         common.ChainFamily // Chain family for Tier 2 classification (-1 if unknown)
@@ -447,8 +450,31 @@ func createGRPCFormatter(methodDesc *desc.MethodDescriptor) grpcurl.Formatter {
 	}
 }
 
-// sanitizeEndpointURL removes sensitive information (API keys, tokens) from URLs
-// Returns just the hostname, or a configured name if available
+// upstreamName names the upstream in the result and the logs: its provider name, or, for a sender
+// built without one, its url's fingerprint, the url label of its per-url series. Never empty: an
+// empty provider names a cache answer (relaycore's servedFromCache).
+func (d *DirectRPCRelaySender) upstreamName() string {
+	if d.endpointName != "" {
+		return d.endpointName
+	}
+	return metrics.URLFingerprint(d.directConnection.GetURL())
+}
+
+// logName names the upstream in the sender's log lines: its provider name and its url's
+// fingerprint (metrics.NodeLogName), which config_effective maps to the provider's url.
+func (d *DirectRPCRelaySender) logName() string {
+	return metrics.NodeLogName(d.endpointName, d.directConnection.GetURL())
+}
+
+// namedError is err with the node named as relay_end names it: the url's host as upstreamName,
+// an IP address as [address] (common.WithNodeAddressAs). errors.Is and errors.As still reach err.
+func (d *DirectRPCRelaySender) namedError(err error) error {
+	return common.WithNodeAddressAs(err, d.directConnection.GetURL(), d.upstreamName())
+}
+
+// sanitizeEndpointURL is the url's host and port, without its user, path and query, for the text
+// of the subscription pools' errors, in which the managers name the node as relay_end does
+// (common.WithNodeAddressAs). No log line names a node by it (metrics.NodeLogName).
 func sanitizeEndpointURL(rawURL string) string {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
@@ -492,6 +518,11 @@ func (d *DirectRPCRelaySender) SendDirectRelay(
 ) (*common.RelayResult, error) {
 	apiCollection := chainMessage.GetApiCollection()
 	result, err := d.sendForInterface(ctx, chainMessage, apiCollection, attemptBudget)
+	// relay_end names the upstream by provider, so the error it records and SendRelay returns names
+	// the node so too, and an IP address as [address]. errors.Is and errors.As still reach the cause,
+	// which the classifiers read. The reply to a relay no node answered is built from the cause under
+	// the registry wrapper, which relaycore names the same way (common.NodeAddressAsIn).
+	err = d.namedError(err)
 	if result != nil && result.Reply != nil {
 		// An upstream's headers reach the client only through this filter (MAG-3104). It
 		// runs here, once, for every transport and every arm of the senders, a gRPC error
@@ -556,11 +587,7 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 		}
 	}
 
-	// Use sanitized endpoint identifier for logging (no API keys)
-	endpointIdentifier := d.endpointName
-	if endpointIdentifier == "" {
-		endpointIdentifier = sanitizeEndpointURL(d.directConnection.GetURL())
-	}
+	endpointIdentifier := d.logName()
 
 	utils.FormatTrace("sending direct RPC request",
 		utils.LogAttr("endpoint", endpointIdentifier),
@@ -602,7 +629,7 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 
 	requestCtx, span := tracing.StartClientSpan(requestCtx, tracing.SpanSendJSONRPCRelay)
 	defer span.End()
-	tracing.RecordHTTPRequest(span, httpParams.Method, httpParams.URL)
+	tracing.RecordHTTPRequest(span, httpParams.Method, httpParams.URL, d.logName())
 	httpParams.Headers = tracing.InjectHTTP(requestCtx, httpParams.Headers)
 
 	// STEP 3: Send request using DoHTTPRequest (returns headers + body)
@@ -612,11 +639,11 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 	tracing.RecordHTTPResponse(span, response)
 
 	if err != nil {
-		tracing.RecordError(span, err)
+		tracing.RecordError(span, d.namedError(err))
 		utils.FormatDebug("direct RPC request failed",
 			utils.LogAttr("endpoint", endpointIdentifier),
 			utils.LogAttr("protocol", d.directConnection.GetProtocol()),
-			utils.LogAttr("error", err.Error()),
+			utils.LogAttr("error", d.namedError(err).Error()),
 			utils.LogAttr("latency", latency),
 		)
 		return nil, classifyAndWrapIn(err, d.chainScope(), common.TransportJsonRPC)
@@ -682,10 +709,7 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 	}
 
 	// STEP 5: Build RelayResult compatible with existing smart router flow
-	providerAddress := d.endpointName
-	if providerAddress == "" {
-		providerAddress = sanitizeEndpointURL(d.directConnection.GetURL())
-	}
+	providerAddress := d.upstreamName()
 
 	// Extract latest block from response if possible (for QoS sync tracking)
 	// Uses spec-driven parsing for all API interfaces (EVM, Tendermint, etc.)
@@ -952,7 +976,7 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	// Send request
 	requestCtx, span := tracing.StartClientSpan(requestCtx, tracing.SpanSendRESTRelay)
 	defer span.End()
-	tracing.RecordHTTPRequest(span, httpMethod, fullURL)
+	tracing.RecordHTTPRequest(span, httpMethod, fullURL, d.logName())
 	headers = tracing.InjectHTTP(requestCtx, headers)
 
 	startTime := time.Now()
@@ -968,7 +992,7 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 
 	// Handle transport errors
 	if err != nil {
-		tracing.RecordError(span, err)
+		tracing.RecordError(span, d.namedError(err))
 		return nil, classifyAndWrap(err, d.chainFamily, common.TransportREST)
 	}
 
@@ -980,7 +1004,7 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	// corrupted upstream encoder).
 	if response.StatusCode >= 200 && response.StatusCode < 300 && looksLikeJSONOpening(response.Body) && !json.Valid(response.Body) {
 		utils.FormatDebug("direct REST response opens as JSON but is not valid",
-			utils.LogAttr("endpoint", d.endpointName),
+			utils.LogAttr("endpoint", d.logName()),
 			utils.LogAttr("status_code", response.StatusCode),
 			utils.LogAttr("response_size", len(response.Body)),
 		)
@@ -995,7 +1019,7 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	hasError, errorMessage := chainMessage.CheckResponseError(response.Body, response.StatusCode)
 	if hasError && errorMessage != "" {
 		utils.FormatDebug("REST response contains error",
-			utils.LogAttr("endpoint", d.endpointName),
+			utils.LogAttr("endpoint", d.logName()),
 			utils.LogAttr("error", errorMessage),
 		)
 	}
@@ -1034,10 +1058,7 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	responseMetadata := convertHTTPHeadersToMetadata(response.Headers)
 
 	// Build result (include body even for 4xx/5xx!)
-	providerAddress := d.endpointName
-	if providerAddress == "" {
-		providerAddress = sanitizeEndpointURL(d.directConnection.GetURL())
-	}
+	providerAddress := d.upstreamName()
 
 	result := &common.RelayResult{
 		Reply: &pairingtypes.RelayReply{
@@ -1111,7 +1132,7 @@ func (d *DirectRPCRelaySender) sendGraphQLRelay(
 
 	requestCtx, span := tracing.StartClientSpan(requestCtx, tracing.SpanSendGraphQLRelay)
 	defer span.End()
-	tracing.RecordHTTPRequest(span, httpParams.Method, httpParams.URL)
+	tracing.RecordHTTPRequest(span, httpParams.Method, httpParams.URL, d.logName())
 	httpParams.Headers = tracing.InjectHTTP(requestCtx, httpParams.Headers)
 
 	startTime := time.Now()
@@ -1120,7 +1141,7 @@ func (d *DirectRPCRelaySender) sendGraphQLRelay(
 	tracing.RecordHTTPResponse(span, response)
 
 	if err != nil {
-		tracing.RecordError(span, err)
+		tracing.RecordError(span, d.namedError(err))
 		return nil, classifyAndWrap(err, d.chainFamily, common.TransportREST)
 	}
 
@@ -1134,7 +1155,7 @@ func (d *DirectRPCRelaySender) sendGraphQLRelay(
 	if response.StatusCode >= 200 && response.StatusCode < 300 && len(response.Body) > 0 &&
 		(graphqlMessage.IsMutation() || looksLikeJSONOpening(response.Body)) && !json.Valid(response.Body) {
 		utils.FormatDebug("direct GraphQL response is not valid JSON",
-			utils.LogAttr("endpoint", d.endpointName),
+			utils.LogAttr("endpoint", d.logName()),
 			utils.LogAttr("status_code", response.StatusCode),
 			utils.LogAttr("response_size", len(response.Body)),
 		)
@@ -1149,7 +1170,7 @@ func (d *DirectRPCRelaySender) sendGraphQLRelay(
 	hasError, errorMessage, classificationStatus, ownClassification := graphqlMessage.ReplyVerdict(response.Body, response.StatusCode)
 	if hasError && errorMessage != "" {
 		utils.FormatDebug("GraphQL response contains error",
-			utils.LogAttr("endpoint", d.endpointName),
+			utils.LogAttr("endpoint", d.logName()),
 			utils.LogAttr("error", rpcInterfaceMessages.RedactGraphQLSignedBytes(errorMessage)),
 		)
 	}
@@ -1160,10 +1181,7 @@ func (d *DirectRPCRelaySender) sendGraphQLRelay(
 	// rate limit does.
 	isNodeError := hasError && response.StatusCode != 429
 
-	providerAddress := d.endpointName
-	if providerAddress == "" {
-		providerAddress = sanitizeEndpointURL(d.directConnection.GetURL())
-	}
+	providerAddress := d.upstreamName()
 
 	result := &common.RelayResult{
 		// No block is read out of the reply (MAG-4373). A GraphQL caller names the fields of its
@@ -1256,14 +1274,10 @@ func (d *DirectRPCRelaySender) sendGRPCRelay(
 		}
 	}
 
-	// Use sanitized endpoint identifier for logging
-	endpointIdentifier := d.endpointName
-	if endpointIdentifier == "" {
-		endpointIdentifier = sanitizeEndpointURL(d.directConnection.GetURL())
-	}
+	endpointIdentifier := d.upstreamName()
 
 	utils.FormatTrace("sending direct gRPC request",
-		utils.LogAttr("endpoint", endpointIdentifier),
+		utils.LogAttr("endpoint", d.logName()),
 		utils.LogAttr("method", methodPath),
 		utils.LogAttr("timeout", attemptBudget),
 	)
@@ -1271,7 +1285,7 @@ func (d *DirectRPCRelaySender) sendGRPCRelay(
 	// Send gRPC request via DirectRPCConnection
 	requestCtx, span := tracing.StartClientSpan(requestCtx, tracing.SpanSendGRPCRelay)
 	defer span.End()
-	tracing.RecordGRPCRequest(span, methodPath, d.directConnection.GetURL())
+	tracing.RecordGRPCRequest(span, methodPath, d.directConnection.GetURL(), d.logName())
 	tracing.InjectGRPC(requestCtx, headers)
 
 	startTime := time.Now()
@@ -1280,11 +1294,11 @@ func (d *DirectRPCRelaySender) sendGRPCRelay(
 	tracing.RecordGRPCResponse(span, response)
 
 	if err != nil {
-		tracing.RecordError(span, err)
+		tracing.RecordError(span, d.namedError(err))
 		utils.FormatDebug("direct gRPC request failed",
-			utils.LogAttr("endpoint", endpointIdentifier),
+			utils.LogAttr("endpoint", d.logName()),
 			utils.LogAttr("method", methodPath),
-			utils.LogAttr("error", err.Error()),
+			utils.LogAttr("error", d.namedError(err).Error()),
 			utils.LogAttr("latency", latency),
 		)
 
@@ -1399,7 +1413,7 @@ func (d *DirectRPCRelaySender) sendGRPCRelay(
 	}
 
 	utils.FormatTrace("direct gRPC request succeeded",
-		utils.LogAttr("endpoint", endpointIdentifier),
+		utils.LogAttr("endpoint", d.logName()),
 		utils.LogAttr("method", methodPath),
 		utils.LogAttr("latency", latency),
 		utils.LogAttr("response_size", len(response.Data)),
@@ -1410,7 +1424,7 @@ func (d *DirectRPCRelaySender) sendGRPCRelay(
 	hasError, errorMessage := chainMessage.CheckResponseError(response.Data, response.StatusCode)
 	if hasError {
 		utils.FormatDebug("gRPC response contains error",
-			utils.LogAttr("endpoint", endpointIdentifier),
+			utils.LogAttr("endpoint", d.logName()),
 			utils.LogAttr("method", methodPath),
 			utils.LogAttr("error", errorMessage),
 		)
@@ -1436,10 +1450,7 @@ func (d *DirectRPCRelaySender) sendGRPCRelay(
 	latestBlockFromResponse := extractBlockHeightFromGRPCResponse(response.Data, chainMessage)
 
 	// Build result with response metadata
-	providerAddress := d.endpointName
-	if providerAddress == "" {
-		providerAddress = sanitizeEndpointURL(d.directConnection.GetURL())
-	}
+	providerAddress := d.upstreamName()
 
 	result := &common.RelayResult{
 		Reply: &pairingtypes.RelayReply{

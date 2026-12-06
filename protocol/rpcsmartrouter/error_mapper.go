@@ -1,11 +1,13 @@
 package rpcsmartrouter
 
 import (
+	"context"
 	"errors"
 	"net/http"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/relaycore"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 )
 
@@ -179,6 +181,42 @@ func healthVerdictIn(err error, scope common.ChainScope, transport common.Transp
 // (routersession.RequestNeverSent).
 func requestNeverSent(err error) bool {
 	return routersession.RequestNeverSent(err)
+}
+
+// attemptLineLevel is the level a failed attempt's sender writes its line at.
+type attemptLineLevel int
+
+const (
+	attemptLineInfo attemptLineLevel = iota
+	attemptLineDebug
+	attemptLineError
+)
+
+// failedAttemptLineLevel is the level of "direct RPC relay failed in goroutine" for one failed
+// attempt. A cancellation the router or the client made is debug. An attempt that ends after the
+// request stopped is read by no relay processor, so the sender's line stands in for the ERROR
+// "could not send relay to provider" and is ERROR. A not-found is the node's answer, and an attempt
+// the router never sent has no ERROR line to stand in for (its processor line is the debug "relay
+// not sent to provider"): both stay INFO.
+func failedAttemptLineLevel(cancelled, neverSent, notFound, requestStopped bool) attemptLineLevel {
+	switch {
+	case cancelled:
+		return attemptLineDebug
+	case requestStopped && !notFound && !neverSent:
+		return attemptLineError
+	default:
+		return attemptLineInfo
+	}
+}
+
+// requestHasStopped reports whether no relay processor reads an attempt that ends now. The request
+// has stopped once the state machine has named its stop reason, or once the batch's context, which
+// the state machine and its reader run under, has ended: the caller's deadline or hang-up, or the
+// end of one try of the router's own relay, whose processor is never given a stop reason. The
+// context is read too because a hang at the caller's deadline ends together with the request, and
+// the task loop may set the stop reason only after the attempt has written its line.
+func requestHasStopped(batchCtx context.Context, relayProcessor *relaycore.RelayProcessor) bool {
+	return batchCtx.Err() != nil || relayProcessor.GetStopReason() != ""
 }
 
 // answerInsideStatusError returns the answer the JSON-RPC sender's 5xx carries in its body, flagged

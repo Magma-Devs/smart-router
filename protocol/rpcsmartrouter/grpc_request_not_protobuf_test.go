@@ -107,6 +107,10 @@ func startProtobufCheckRouterServing(t *testing.T, readMethod, writeMethod strin
 	return startProtobufCheckRouterConfigured(t, nil, readMethod, writeMethod, nodeAddrs...)
 }
 
+// protobufCheckReflectionTimeout is the reflection-timeout of every node url startProtobufCheckRouter
+// and its variants configure.
+const protobufCheckReflectionTimeout = time.Second
+
 // startProtobufCheckRouterConfigured is startProtobufCheckRouterServing with configure applied to
 // the router before its listener starts, so a test can set a field its relays read.
 func startProtobufCheckRouterConfigured(t *testing.T, configure func(*RPCSmartRouterServer), readMethod, writeMethod string, nodeAddrs ...string) (*grpc.ClientConn, []*routersession.Endpoint, *RPCSmartRouterServer) {
@@ -140,7 +144,7 @@ func startProtobufCheckRouterConfigured(t *testing.T, configure func(*RPCSmartRo
 	names := make([]string, 0, len(nodeAddrs))
 	endpoints := make([]*routersession.Endpoint, 0, len(nodeAddrs))
 	for i, addr := range nodeAddrs {
-		nodeUrl := common.NodeUrl{Url: "grpc://" + addr, GrpcConfig: common.GrpcConfig{AllowInsecure: true, ReflectionTimeout: time.Second}}
+		nodeUrl := common.NodeUrl{Url: "grpc://" + addr, GrpcConfig: common.GrpcConfig{AllowInsecure: true, ReflectionTimeout: protobufCheckReflectionTimeout}}
 		connection, err := routersession.NewDirectRPCConnection(ctx, nodeUrl, 5, "")
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = connection.Close() })
