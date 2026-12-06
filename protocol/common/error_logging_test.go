@@ -73,3 +73,17 @@ func TestLogCodedError_NoCallbackNoPanic(t *testing.T) {
 	err := LogCodedError("test", errors.New("boom"), RouterErrorUnknown, "", ErrorOrigin{}, 0, "")
 	require.NotNil(t, err)
 }
+
+// LogCodedErrorLine writes the classified line and counts nothing: the failure it describes is
+// counted once elsewhere (MAG-6003).
+func TestLogCodedErrorLine_CountsNothing(t *testing.T) {
+	calls := 0
+	SetErrorMetricsCallback(func(uint32, string, string, bool, string, string, ErrorSource) { calls++ })
+	t.Cleanup(func() { SetErrorMetricsCallback(nil) })
+
+	err := LogCodedErrorLine("could not send relay to provider", errors.New("connection refused"), RouterErrorConnectionTimeout, "ETH1", 0, "")
+	require.ErrorContains(t, err, "could not send relay to provider")
+	require.Zero(t, calls)
+	require.NotNil(t, LogCodedErrorLine("no verdict", errors.New("boom"), nil, "", 0, ""))
+	require.Zero(t, calls)
+}

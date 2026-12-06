@@ -591,6 +591,12 @@ func rowSample(matcher ErrorMatcher) (text string, code int, ok bool) {
 			return "", 0, false
 		}
 		return regexSample(parsed), 0, true
+	case cometBFTRelayedSentenceMatcher:
+		parsed, err := syntax.Parse(m.re.String(), syntax.Perl)
+		if err != nil {
+			return "", 0, false
+		}
+		return regexSample(parsed), m.codes[0], true
 	}
 	return "", 0, false
 }

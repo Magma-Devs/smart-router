@@ -14,7 +14,28 @@ contract for `schema` 2.
   (`utils.RedactSecrets`) and are capped at 512 bytes plus the `...truncated...` marker, which
   replaces the middle of a longer text. A gRPC call that never reached its node, and a gRPC
   subscription that could not start, write the node's address as `[address]`
-  (`common.RedactNodeAddress`); `upstream` names the node by provider.
+  (`common.RedactNodeAddress`); `upstream` names the node by provider. Any other error of a relay
+  or of a WebSocket subscribe or unsubscribe writes the node's host as `upstream` names the node,
+  and an IP address as `[address]` (`common.RedactNodeAddressAs`): `lookup node-a: no such host`.
+  The reply to a relay no node answered (`no answer from upstream: …`) names only the kind of
+  failure, never the node (MAG-5200).
+- **Log lines.** Every log line that names a node url writes it, in its `endpoint` field or in a
+  field named for it (`endpoints`, `endpointURL`, `newEndpoint`), as its provider name and the url's
+  fingerprint (`metrics.NodeLogName`): `node-a/7b58e34d`, or the
+  fingerprint alone where the line has no provider name: a chain tracker's lines (one tracker polls
+  a url for every provider that lists it), a direct connection's lines, an endpoint's health
+  lines, the node-url checks of `common`, and a url with no provider name. The relay lines that
+  name the provider alone (`direct RPC relay failed in goroutine` and the others keyed by the
+  session) write its name: `node-a`. The fingerprint is the `url` label of the url's per-url series
+  (`metrics.URLFingerprint`). The `config_effective` event lists each provider's urls by the same
+  fingerprint (`providers[].urls[].fingerprint`), which maps a line's `endpoint` to its provider
+  and url. An error such a line logs names the node as `relay_end` does: its host is written as
+  the provider name, or as the fingerprint where the line has none, and an IP address as
+  `[address]` (`metrics.NodeError`).
+- **Spans.** A sender's client span names the node as its log lines do: `net.peer.name` holds the
+  node's log name, and the error it records names the node as `relay_end` does. A span records
+  the url's scheme (`http.scheme`) and port (`net.peer.port`), and no other part of it: no
+  `http.url`.
 
 ```json
 {"level":"info","event":"relay_end","schema":2,"GUID":"7003","stateful":true,"method":"eth_sendRawTransaction","api_interface":"jsonrpc","selection":"stateful","outcome":"ok","stop_reason":"Success","served_by":"node-b","status":200,"has_reply":true,"error_code":"","error":"","latency_ms":305,"is_batch":false,"request_bytes":304,"reply_bytes":102,"tx_hash":"0x2620d49b3fa2ff073b49bce2b5f0382521afd075691e695251929cd67be4f460","attempts":[{"upstream":"node-a","outcome":"node_error","error_code":"CHAIN_NONCE_TOO_LOW","message":"nonce too low: next nonce 7, tx nonce 6","node_code":-32000,"latency_ms":2,"returned_to_client":false},{"upstream":"node-b","outcome":"ok","error_code":"","message":"","latency_ms":304,"returned_to_client":true}],"time":1792323767487910421,"message":"relay_end"}
@@ -39,7 +60,8 @@ hands anything that is not a subscription to the unary path above.
 
 Not written for: the messages a subscription pushes to its client; the teardown of a client's
 subscriptions when its socket closes or its stream ends; WebSocket frames refused by the
-connection's rate limit (refused before they are parsed); requests a listener refuses before calling
+connection's rate limit (refused before they are parsed, and counted on the connection's
+[`connection_end`](CONNECTION-END-EVENT.md)); requests a listener refuses before calling
 the router (an HTTP 405, for one); the router's own health and probe relays.
 
 ## Fields
@@ -49,7 +71,7 @@ the router (an HTTP 405, for one); the router's own health and probe relays.
 | `event` | string | always | `"relay_end"` |
 | `schema` | number | always | `2` |
 | `GUID` | string | always | The request's GUID in decimal: the value every narrative line of the request carries under `GUID`, and the `Error_GUID` its client gets in an error reply (on REST, `error.data.guid` in the router's own replies, MAG-5255), and the `Router-Guid` header. Each WebSocket frame is a relay with a GUID of its own. `""` if the context carries none. |
-| `connection` | string | WebSocket relays | The GUID of the WebSocket connection the relay came on, which the connection's own lines carry. Groups a connection's relays. |
+| `connection` | string | WebSocket relays | The GUID of the WebSocket connection the relay came on, which the connection's own lines and its [`connection_end`](CONNECTION-END-EVENT.md) carry. Groups a connection's relays. |
 | `customer` | string | when the request names a customer | The request's customer id: the `customer-id` header of an HTTP request, of a WebSocket connection's upgrade request (every frame on the connection carries it, a frame that does not parse too), or of a gRPC call's metadata. Absent when the header is absent or empty, which the listeners pass on as `DefaultDappID`, and when it is `DefaultDappID`. Written as the caller sent it, without the metrics' `customer` label's budget: made valid UTF-8 (each run of invalid bytes becomes U+FFFD) and cut to at most 128 bytes at a character boundary. |
 | `request_id` | string | when the caller sent `X-Request-Id` | The header's first value, the id the request's narrative lines carry under `request_id`. Read on HTTP requests (`X-Request-Id`) and gRPC calls (`x-request-id` metadata); a WebSocket frame and a WebSocket subscription request carry none, because the WebSocket listener does not read the header. Cleaned like `customer`. |
 | `task_id` | string | when the caller sent `X-Task-Id` | The header's first value, read and cleaned like `request_id`. |
@@ -81,6 +103,7 @@ the router (an HTTP 405, for one); the router's own health and probe relays.
 | `tx_log` | string | when `tx_code` is not `0` | The node's reason for the refusal, redacted and capped like `error`. |
 | `skipped` | array | when the consistency check passed an upstream over | One entry each time the consistency check passed an upstream over before sending because it was too far behind the chain tip: `upstream`, `lag` (blocks behind the tip), `threshold` (the lag allowed) and `batch` (the batch it was passed over in). A skipped upstream got no request then; it is in `attempts` only if it was sent later, as a stale fallback. |
 | `attempts` | array | when `stateful` is `true`, when `outcome` is not `ok`, when the relay took more than one attempt or its only attempt failed (a retry, a hedge, a recovery on another upstream), or when an upstream was skipped | One entry per upstream attempt; see [attempts](#attempts). `[]` when nothing was sent. A read its first attempt answered leaves it out. |
+| `cross_validation` | object | when `selection` is `cross_validation` | The rule the request was held to and how its round went; see [cross_validation](#cross_validation). |
 
 LogQL's `json` parser renders numbers and booleans as strings (`has_reply="false"`, `status="500"`)
 and skips arrays; `| json attempts="attempts"` extracts the raw array. The fleet's log collector puts
@@ -170,6 +193,31 @@ An attempt with no result when the relay ends is `timeout` if the budget ran out
 otherwise. Its upstream may still act on the request: a stateful write keeps delivering for up to
 5 s after the relay ends, so a transaction reported this way may still land.
 
+## cross_validation
+
+A cross-validated request asks several providers and serves an answer only when enough of them
+agree. The object carries the rule as resolved for the request (the caller's headers within the
+method's policy) and the round as it stood when the relay ended. The providers themselves, with
+each one's outcome, are in `attempts`.
+
+| Field | Type | Value |
+| --- | --- | --- |
+| `agreement_threshold` | number | How many answers have to agree. |
+| `max_participants` | number | How many providers the request may ask. |
+| `min_groups` | number | How many provider groups the agreeing answers have to span; `1` when the rule asks for no spread. |
+| `per_group_quorum` | boolean | `true` when each of `min_groups` groups has to reach `agreement_threshold` on its own. |
+| `asked` | number | The providers the request was sent to. A provider whose attempt is `not_sent` is not one of them. `0` when the request was refused before anything was sent. |
+| `answers` | number | The providers that answered with a reply that is not a node error, by the time the relay ended. A round that reaches its threshold ends without waiting for the rest, so on an `ok` this can be less than `asked`. |
+| `node_errors` | number | The providers that answered with a node error, which do not count toward agreement. |
+| `most_agreeing` | number | The size of the largest set of answers that agree with each other. On a failed round, how close it came to `agreement_threshold`. |
+| `reason` | string | Why the round failed, the value of the `router-cross-validation-failure-reason` reply header: `insufficient-responses`, `no-agreement`, `diversity-unmet`, `group-quorum-unmet`, or, for a request refused before anything was sent, `insufficient-capacity` or `insufficient-groups`. `""` when the round did not fail: the client got an agreed answer, or it left (`stop_reason` `CallerGone`) before any attempt came back, which `has_reply` tells apart. A client that leaves after an attempt came back gets the reason the round's results give by then, as the reply header does: `insufficient-responses` while fewer than `agreement_threshold` answered. |
+
+Absent when the relay ended before its selection was known: `selection` is `""`, as for invalid
+cross-validation headers.
+
+The `cross-validation record` line, written once per cross-validated request for compliance, carries
+the same rule beside each provider's digest; `GUID` here is its `requestId`.
+
 ## error_code
 
 For `node_error`, the code of the node error the client got. For `write_unknown`, the first of:
@@ -201,7 +249,9 @@ For `no_answer`, `rejected_before_dispatch` and `router_error`, the first rule t
 A WebSocket subscribe, unsubscribe or unsubscribe-all frame, and the open of a gRPC server stream,
 is a relay too: it is a request a client waits on, and Substrate's submit-and-watch methods submit
 a transaction through one. Its event has `selection` `subscription`, `stateful` from the spec like
-any relay, and its fields from what the subscription manager did:
+any relay, and its fields from what the subscription manager did. The subscription a WebSocket
+subscribe or a gRPC server stream opens or joins has an event of its own when it ends,
+[`subscription_end`](SUBSCRIPTION-END-EVENT.md), which carries this event's `GUID`:
 
 | The manager | `outcome` | `served_by` | `attempts` |
 | --- | --- | --- | --- |
@@ -225,7 +275,8 @@ or a binary body the method's input message does not read, or a method that is n
 server-streaming).
 
 The upstream is named by provider, as on every relay; the manager picks it by node URL, which may
-carry a credential. The messages a subscription pushes afterwards, and a subscription restored after
+carry a credential. A node URL the manager holds no provider name for is named by its fingerprint,
+the `url` label of its per-url metrics (the first 8 hex digits of the URL's sha256). The messages a subscription pushes afterwards, and a subscription restored after
 its upstream connection drops, write no event.
 
 ## Reading one request's event
@@ -263,6 +314,10 @@ as `/REDACTED`, so `method` never starts with `/`; slashes inside it survive. `e
 
 Adding a field leaves `schema` as it is. Removing a field, changing a field's type or meaning, or adding
 a value to `outcome` or to an attempt's `outcome` bumps it.
+
+The release's [telemetry catalog](METRICS.md#telemetry-catalog) lists the fields this version writes,
+read from the event's marshallers; `TestRelayEndCatalog_MatchesTheContract` holds them to the tables
+above.
 
 | `schema` | Change |
 | --- | --- |

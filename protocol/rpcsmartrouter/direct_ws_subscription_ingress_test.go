@@ -46,11 +46,19 @@ func parseIngressSubscribe(req string) (chainlib.ProtocolMessage, error) {
 // a client socket connected to it.
 func dialIngress(t *testing.T, manager *DirectWSSubscriptionManager) *websocket.Conn {
 	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	_, client := dialIngressUnder(ctx, t, manager)
+	return client
+}
+
+// dialIngressUnder is dialIngress with the listener serving under ctx, the context a router's stop
+// cancels, and returns the listener too, for a test that drains it as the stop does.
+func dialIngressUnder(ctx context.Context, t *testing.T, manager *DirectWSSubscriptionManager) (*chainlib.JsonRPCChainListener, *websocket.Conn) {
+	t.Helper()
 	if !rand.Initialized() {
 		rand.InitRandomSeed() // ListenToMessages draws message seeds from it
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
 	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
 	require.NoError(t, err)
 	endpoint := &routersession.RPCEndpoint{NetworkAddress: "127.0.0.1:0", ChainID: "ETH1", ApiInterface: "jsonrpc", HealthCheckPath: common.DEFAULT_HEALTH_PATH}
@@ -66,7 +74,7 @@ func dialIngress(t *testing.T, manager *DirectWSSubscriptionManager) *websocket.
 	client, _, err := websocket.DefaultDialer.Dial("ws://"+listener.GetListeningAddress()+"/ws", nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = client.Close() })
-	return client
+	return listener, client
 }
 
 // subscribeOverSocket sends an eth_subscribe on the client socket and reads its acknowledgement.

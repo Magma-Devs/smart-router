@@ -229,21 +229,21 @@ func RecordRelayAttempt(span trace.Span, attempt int) {
 
 // --- Semconv-aligned HTTP/gRPC client span helpers ---
 
-// RecordHTTPRequest sets `http.method`, `http.url`, and (best-effort)
-// `net.peer.name`/`net.peer.port` on a client-kind HTTP span. Call once
-// when the span is started, before the request is dispatched, so the
-// attributes are present even if the request later errors out.
-func RecordHTTPRequest(span trace.Span, method, urlStr string) {
+// RecordHTTPRequest sets `http.method`, `http.scheme` and `net.peer.port`, read from the node
+// url, and `net.peer.name` as peerName, the name the router's log lines give the node
+// (metrics.NodeLogName), on a client-kind HTTP span. Spans leave the process for a collector, and
+// a vendor can put its api key in any part of a node url, its host included: no part of the url
+// but its scheme and port is recorded. Call once when the span is started, before the request is
+// dispatched, so the attributes are present even if the request later errors out.
+func RecordHTTPRequest(span trace.Span, method, urlStr, peerName string) {
 	if !span.IsRecording() {
 		return
 	}
-	attrs := []attribute.KeyValue{
-		semconv.HTTPMethod(validUTF8(method)),
-		// scheme://host only — the path and query carry the vendor api key, and
-		// spans leave the process for a collector.
-		semconv.HTTPURL(utils.RedactURL(urlStr)),
+	attrs := []attribute.KeyValue{semconv.HTTPMethod(validUTF8(method))}
+	if u, err := url.Parse(urlStr); err == nil && u.Scheme != "" {
+		attrs = append(attrs, semconv.HTTPScheme(validUTF8(u.Scheme)))
 	}
-	attrs = appendNetPeer(attrs, urlStr)
+	attrs = appendNetPeer(attrs, urlStr, peerName)
 	span.SetAttributes(attrs...)
 }
 
@@ -257,11 +257,11 @@ func RecordHTTPResponse(span trace.Span, response *routersession.HTTPDirectRPCRe
 }
 
 // RecordGRPCRequest sets `rpc.system`="grpc", `rpc.service`, `rpc.method`,
-// and (best-effort) `net.peer.name`/`net.peer.port` on a client-kind gRPC
-// span. methodPath is split into service+method by the last "/" if present
+// `net.peer.name` as peerName and `net.peer.port` from the node url on a
+// client-kind gRPC span, as RecordHTTPRequest does. methodPath is split into service+method by the last "/" if present
 // (e.g. "cosmos.bank.v1beta1.Query/Balance" → service="cosmos.bank.v1beta1.Query",
 // method="Balance"). Paths without a slash are recorded as method only.
-func RecordGRPCRequest(span trace.Span, methodPath, urlStr string) {
+func RecordGRPCRequest(span trace.Span, methodPath, urlStr, peerName string) {
 	if !span.IsRecording() {
 		return
 	}
@@ -273,7 +273,7 @@ func RecordGRPCRequest(span trace.Span, methodPath, urlStr string) {
 	if service != "" {
 		attrs = append(attrs, semconv.RPCService(service))
 	}
-	attrs = appendNetPeer(attrs, urlStr)
+	attrs = appendNetPeer(attrs, urlStr, peerName)
 	span.SetAttributes(attrs...)
 }
 
@@ -320,18 +320,20 @@ func recordResponse(span trace.Span, statusCode, contentLength int) {
 	)
 }
 
-// appendNetPeer parses a URL and appends `net.peer.name`/`net.peer.port`
-// attributes when the URL has a hostname. Best-effort: malformed URLs and
-// missing ports are silently skipped.
-func appendNetPeer(attrs []attribute.KeyValue, urlStr string) []attribute.KeyValue {
+// appendNetPeer appends `net.peer.name` as peerName, when it is set, and `net.peer.port` from the
+// url when it names one. The url's host is never recorded. Best-effort: a malformed url and a
+// missing port are skipped.
+func appendNetPeer(attrs []attribute.KeyValue, urlStr, peerName string) []attribute.KeyValue {
+	if peerName != "" {
+		attrs = append(attrs, semconv.NetPeerName(validUTF8(peerName)))
+	}
 	if urlStr == "" {
 		return attrs
 	}
 	u, err := url.Parse(urlStr)
-	if err != nil || u.Hostname() == "" {
+	if err != nil {
 		return attrs
 	}
-	attrs = append(attrs, semconv.NetPeerName(u.Hostname()))
 	if port := u.Port(); port != "" {
 		if p, perr := strconv.Atoi(port); perr == nil {
 			attrs = append(attrs, semconv.NetPeerPort(p))

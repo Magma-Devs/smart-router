@@ -13,6 +13,7 @@ import (
 
 	"github.com/jhump/protoreflect/desc"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	"github.com/magma-Devs/smart-router/utils"
 	"google.golang.org/grpc"
@@ -146,7 +147,8 @@ func (d *grpcEndpointDescriptors) openChannels() []*UpstreamGRPCStreamConnection
 type UpstreamGRPCStreamConnection struct {
 	conn          *grpc.ClientConn
 	endpoint      string
-	sanitizedURL  string // For logging (no auth info)
+	sanitizedURL  string // the url's host and port, for the text of the connection's errors
+	logName       string // names the node in the connection's log lines (metrics.NodeLogName)
 	nodeUrl       *common.NodeUrl
 	liveness      grpcChannelLiveness
 	healthy       atomic.Bool
@@ -170,10 +172,19 @@ type UpstreamGRPCStreamConnection struct {
 // descriptors is the endpoint's shared cache and resolver, which the POOL owns: every
 // channel of one endpoint is given the same one, so the endpoint pays a cold service's
 // reflection lookup once (MAG-4397). The pool always passes its own.
+//
+// Its log lines name the node by its url's fingerprint.
 func NewUpstreamGRPCStreamConnection(ctx context.Context, nodeUrl *common.NodeUrl, timeout time.Duration, liveness grpcChannelLiveness, descriptors *grpcEndpointDescriptors) (*UpstreamGRPCStreamConnection, error) {
+	return newUpstreamGRPCStreamConnection(ctx, nodeUrl, timeout, liveness, descriptors, metrics.NodeLogName("", nodeUrl.Url))
+}
+
+// newUpstreamGRPCStreamConnection is NewUpstreamGRPCStreamConnection with the node named logName
+// in its log lines.
+func newUpstreamGRPCStreamConnection(ctx context.Context, nodeUrl *common.NodeUrl, timeout time.Duration, liveness grpcChannelLiveness, descriptors *grpcEndpointDescriptors, logName string) (*UpstreamGRPCStreamConnection, error) {
 	conn := &UpstreamGRPCStreamConnection{
 		endpoint:     nodeUrl.Url,
 		sanitizedURL: sanitizeEndpointURL(nodeUrl.Url),
+		logName:      logName,
 		nodeUrl:      nodeUrl,
 		liveness:     liveness,
 		createdAt:    time.Now(),
@@ -304,7 +315,7 @@ func (c *UpstreamGRPCStreamConnection) connect(ctx context.Context, timeout time
 	c.healthy.Store(true)
 
 	utils.FormatDebug("gRPC streaming connection established",
-		utils.LogAttr("endpoint", c.sanitizedURL),
+		utils.LogAttr("endpoint", c.logName),
 	)
 
 	return nil
@@ -437,7 +448,7 @@ func (c *UpstreamGRPCStreamConnection) Close() error {
 		err := c.conn.Close()
 		c.conn = nil
 		utils.FormatDebug("gRPC streaming connection closed",
-			utils.LogAttr("endpoint", c.sanitizedURL),
+			utils.LogAttr("endpoint", c.logName),
 		)
 		return err
 	}
@@ -489,7 +500,7 @@ func (c *UpstreamGRPCStreamConnection) GetMethodDescriptor(
 		// Only reachable from a connection built as a bare literal in a test; the pool
 		// always hands its own. An error rather than a panic, naming the cause.
 		return nil, utils.FormatError("gRPC connection has no descriptor resolver", nil,
-			utils.LogAttr("endpoint", c.sanitizedURL),
+			utils.LogAttr("endpoint", c.logName),
 			utils.LogAttr("service", service),
 			utils.LogAttr("method", methodName))
 	}
@@ -589,7 +600,7 @@ func NewUpstreamGRPCPoolWithConfig(nodeUrl *common.NodeUrl, config *GRPCStreamin
 // dial opens one channel to the endpoint with the pool's timeout, liveness and the
 // endpoint's shared descriptor resolver.
 func (p *UpstreamGRPCPool) dial(ctx context.Context) (*UpstreamGRPCStreamConnection, error) {
-	return NewUpstreamGRPCStreamConnection(ctx, p.nodeUrl, p.connectTimeout, p.liveness, p.descriptors)
+	return newUpstreamGRPCStreamConnection(ctx, p.nodeUrl, p.connectTimeout, p.liveness, p.descriptors, p.logName)
 }
 
 // ReserveConnectionForStream returns the best connection for a new stream and counts the
