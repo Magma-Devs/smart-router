@@ -136,9 +136,6 @@ type DirectGRPCSubscriptionManager struct {
 	// Active subscriptions keyed by hashedParams (method + request params)
 	activeSubscriptions map[string]*grpcActiveSubscription
 
-	// endpointNames names each endpoint's provider for relay_end (SetEndpointNames).
-	endpointNames subscriptionEndpointNames
-
 	// chainDescriptors is the chain's shared method definitions, one store per way its urls
 	// resolve them, which every pool's resolver reads, the store of its own url's grpc-config
 	// (MAG-5134). Set by SetChainDescriptors before the first pool exists, and read under lock.
@@ -762,7 +759,7 @@ func (dgm *DirectGRPCSubscriptionManager) createNewSubscription(
 		utils.LogAttr("methodPath", methodPath),
 		utils.LogAttr("clientKey", clientKey),
 		utils.LogAttr("routerSubID", routerSubID),
-		utils.LogAttr("endpoint", endpoint.Url),
+		utils.LogAttr("endpoint", dgm.endpointNames.logName(endpoint.Url)),
 	)
 
 	return firstReply, replyChan, nil
@@ -895,14 +892,14 @@ func (dgm *DirectGRPCSubscriptionManager) listenForUpstreamMessages(
 				// the subscription with it instead (the deferred cleanup).
 				if reason, refused := upstreamRefusal(err); refused {
 					utils.FormatWarning("DirectGRPC: upstream refused the subscription, ending it",
-						err,
+						dgm.endpointNames.namedError(err, activeSub.endpointURL),
 						utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
 					)
 					activeSub.giveUp(reason)
 					return
 				}
 				utils.FormatWarning("DirectGRPC: stream error",
-					err,
+					dgm.endpointNames.namedError(err, activeSub.endpointURL),
 					utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
 				)
 				// Hand ownership of this subscription to the reconnect goroutine —
@@ -978,7 +975,7 @@ func (dgm *DirectGRPCSubscriptionManager) noteStreamRateLimit(endpointURL string
 	}
 	heldFor := dgm.rateLimitHoldoff.RecordRateLimit(endpointURL, endpointURL, retryAfter)
 	utils.FormatDebug("DirectGRPC: stream rate-limited by upstream, holding endpoint off",
-		utils.LogAttr("endpoint", sanitizeEndpointURL(endpointURL)),
+		utils.LogAttr("endpoint", dgm.endpointNames.logName(endpointURL)),
 		utils.LogAttr("holdoff", heldFor.String()),
 	)
 }
@@ -1100,7 +1097,7 @@ func (dgm *DirectGRPCSubscriptionManager) handleUpstreamDisconnect(
 	// Reconnect pool. A caller that finds another subscription's reconnect in flight
 	// waits for it and gets its outcome.
 	if err := activeSub.upstreamPool.ReconnectWithBackoff(ctx); err != nil {
-		utils.FormatWarning("DirectGRPC: failed to reconnect", err)
+		utils.FormatWarning("DirectGRPC: failed to reconnect", dgm.endpointNames.namedError(err, activeSub.endpointURL))
 		return
 	}
 
@@ -1108,7 +1105,7 @@ func (dgm *DirectGRPCSubscriptionManager) handleUpstreamDisconnect(
 	// old connection below cannot scale the new one down as unused.
 	newConn, err := activeSub.upstreamPool.ReserveConnectionForStream(ctx)
 	if err != nil {
-		utils.FormatWarning("DirectGRPC: failed to get new connection", err)
+		utils.FormatWarning("DirectGRPC: failed to get new connection", dgm.endpointNames.namedError(err, activeSub.endpointURL))
 		return
 	}
 
@@ -1122,7 +1119,7 @@ func (dgm *DirectGRPCSubscriptionManager) handleUpstreamDisconnect(
 	)
 	if err != nil {
 		activeSub.upstreamPool.NotifyStreamRemoved(newConn)
-		utils.FormatWarning("DirectGRPC: failed to create new stream", err)
+		utils.FormatWarning("DirectGRPC: failed to create new stream", dgm.endpointNames.namedError(err, activeSub.endpointURL))
 		return
 	}
 
@@ -1422,6 +1419,7 @@ func (dgm *DirectGRPCSubscriptionManager) getOrCreatePool(endpoint *common.NodeU
 	}
 
 	pool = NewUpstreamGRPCPoolWithConfig(endpoint, dgm.config)
+	pool.nameAs(dgm.endpointNames.name(endpoint.Url), dgm.endpointNames.logName(endpoint.Url))
 	// A pool reads the chain's definitions and adds none: its url may be one verification holds out
 	// of rotation, and an admitted url's own connection shares its node's (MAG-5134).
 	pool.descriptors.resolver.SetChainDescriptors(dgm.chainDescriptors.For(endpoint.GrpcConfig), false)

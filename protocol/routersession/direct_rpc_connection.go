@@ -25,6 +25,7 @@ import (
 	rpcclient "github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcclient"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/grpcproxy"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils"
@@ -148,6 +149,9 @@ type GRPCReflectionSnapshot struct {
 	// lookup finds the file declaring a name on the node the snapshot was taken
 	// from. Nil holds the snapshot to the files it was built with.
 	lookup func(ctx context.Context, name string) (protoreflect.FileDescriptor, error)
+	// nodeURL is the url of the node the snapshot was taken from, which its log lines name by
+	// fingerprint (metrics.NodeLogName).
+	nodeURL string
 
 	// files holds the services' files and those lookups add later, under the same
 	// rule, so a path keeps one build for the snapshot's life. missed records the
@@ -222,7 +226,8 @@ func (s *GRPCReflectionSnapshot) LookupDescriptor(ctx context.Context, name prot
 		s.missed[name] = time.Now()
 		utils.FormatDebug("gRPC reflection lookup added nothing",
 			utils.LogAttr("name", string(name)),
-			utils.LogAttr("error", err.Error()))
+			utils.LogAttr("error", metrics.NodeError(err, "", s.nodeURL).Error()),
+			utils.LogAttr("endpoint", metrics.NodeLogName("", s.nodeURL)))
 	}
 	return d, err
 }
@@ -379,7 +384,7 @@ func (h *HTTPDirectRPCConnection) observeStatus(statusCode int) {
 	}
 	h.retireConn.Store(true)
 	utils.FormatWarning("upstream answered only 5xx; retiring its connection so the next request dials a new one", nil,
-		utils.LogAttr("url", h.nodeUrl.UrlStr()),
+		utils.LogAttr("endpoint", metrics.NodeLogName("", h.nodeUrl.Url)),
 		utils.LogAttr("status", statusCode),
 		utils.LogAttr("consecutive5xx", n),
 	)
@@ -512,7 +517,7 @@ type GRPCDirectRPCConnection struct {
 	closed atomic.Bool
 
 	// newConnector builds the pooled connector. Production leaves it nil and gets
-	// newGRPCConnector; tests substitute a fake, or one that blocks mid-construction
+	// newGRPCConnectorFor; tests substitute a fake, or one that blocks mid-construction
 	// to pin down the Close-during-initialization ordering. It is read under initMu
 	// and must be set before the first request.
 	newConnector grpcConnectorFactory
@@ -582,16 +587,20 @@ func (g *GRPCDirectRPCConnection) borrowConn(ctx context.Context) (*grpc.ClientC
 // reaching initialize() in a test means dialing a real node.
 type grpcConnectorFactory func(lifetimeCtx, dialCtx context.Context, nConns uint, nodeUrl common.NodeUrl) (grpcConnectorInterface, error)
 
-// newGRPCConnector is the production factory. It returns an explicit nil interface
-// on failure: returning the (*GRPCConnector)(nil) that NewGRPCConnector hands back
+// newGRPCConnectorFor is the production factory for the node configured as configuredURL, which
+// the connector's lines name by its fingerprint, the url label of its per-url series: the nodeUrl
+// it is given is the url without its scheme (initialize). It returns an explicit nil interface
+// on failure: returning the (*GRPCConnector)(nil) that NewGRPCConnectorFor hands back
 // alongside an error would produce a non-nil interface holding a nil pointer, and
 // every downstream nil check would silently pass.
-func newGRPCConnector(lifetimeCtx, dialCtx context.Context, nConns uint, nodeUrl common.NodeUrl) (grpcConnectorInterface, error) {
-	connector, err := chainproxy.NewGRPCConnector(lifetimeCtx, dialCtx, nConns, nodeUrl)
-	if err != nil {
-		return nil, err
+func newGRPCConnectorFor(configuredURL string) grpcConnectorFactory {
+	return func(lifetimeCtx, dialCtx context.Context, nConns uint, nodeUrl common.NodeUrl) (grpcConnectorInterface, error) {
+		connector, err := chainproxy.NewGRPCConnectorFor(lifetimeCtx, dialCtx, nConns, nodeUrl, configuredURL)
+		if err != nil {
+			return nil, err
+		}
+		return connector, nil
 	}
-	return connector, nil
 }
 
 // ErrGRPCConnectionClosed is returned when a request is attempted on a gRPC
@@ -689,8 +698,8 @@ func PrewarmDirectConnections(ctx context.Context, connections []DirectRPCConnec
 				// Warning, not error: an endpoint that could not be prewarmed is still
 				// a usable endpoint, and saying otherwise at boot would read as a
 				// failure the operator has to act on.
-				utils.FormatWarning("direct RPC connection prewarm did not complete", err,
-					utils.LogAttr("url", t.connection.GetURL()))
+				utils.FormatWarning("direct RPC connection prewarm did not complete", metrics.NodeError(err, "", t.connection.GetURL()),
+					utils.LogAttr("endpoint", metrics.NodeLogName("", t.connection.GetURL())))
 			}
 		}(t)
 	}
@@ -1143,7 +1152,7 @@ func (w *WebSocketDirectRPCConnection) SendRequest(
 		return nil, fmt.Errorf("failed to marshal WebSocket response for %s: %w", w.nodeUrl.UrlStr(), err)
 	}
 	utils.FormatTrace("WebSocket SendRequest succeeded",
-		utils.LogAttr("endpoint", w.nodeUrl.Url),
+		utils.LogAttr("endpoint", metrics.NodeLogName("", w.nodeUrl.Url)),
 		utils.LogAttr("method", reqMsg.Method),
 		utils.LogAttr("responseBytes", len(respBytes)),
 	)
@@ -1278,9 +1287,9 @@ func (g *GRPCDirectRPCConnection) SendRequest(
 	g.connMu.RUnlock()
 
 	if err != nil {
-		// The line logged here names the node; the error, which relay_end records, does not.
-		return nil, common.WithoutNodeAddress(utils.FormatError("gRPC get connection failed", err,
-			utils.LogAttr("url", g.nodeUrl.Url)), g.nodeUrl.Url)
+		// The line logged here names the node by its fingerprint; the error, which relay_end
+		// records, holds no address of it.
+		return nil, common.WithoutNodeAddress(g.logNodeError(utils.FormatError, "gRPC get connection failed", err), g.nodeUrl.Url)
 	}
 
 	// Return the conn to the same connector that issued it. Go evaluates and saves
@@ -1333,12 +1342,12 @@ func (g *GRPCDirectRPCConnection) SendRequest(
 		if errors.Is(err, ErrNoMethodDescriptor) {
 			utils.FormatDebug("no definition of the gRPC method, request not sent",
 				utils.LogAttr("method", methodPath),
-				utils.LogAttr("error", err.Error()),
-				utils.LogAttr("url", g.nodeUrl.Url))
+				utils.LogAttr("error", g.nodeError(err).Error()),
+				utils.LogAttr("endpoint", g.logName()))
 			return nil, common.WithoutNodeAddress(utils.FormatErrorSilent("failed to get method descriptor", err,
 				utils.LogAttr("method", methodPath)), g.nodeUrl.Url)
 		}
-		return nil, common.WithoutNodeAddress(utils.FormatError("failed to get method descriptor", err,
+		return nil, common.WithoutNodeAddress(g.logNodeError(utils.FormatError, "failed to get method descriptor", err,
 			utils.LogAttr("method", methodPath)), g.nodeUrl.Url)
 	}
 
@@ -1355,7 +1364,7 @@ func (g *GRPCDirectRPCConnection) SendRequest(
 			// The conversion can ask the node too, for a type a google.protobuf.Any in the body
 			// names. Its error keeps none of the node's text (parseInputMessage); the node's
 			// address is taken out here as well, as from the method lookup's error above.
-			return nil, common.WithoutNodeAddress(utils.FormatError("failed to parse input message", err,
+			return nil, common.WithoutNodeAddress(g.logNodeError(utils.FormatError, "failed to parse input message", err,
 				utils.LogAttr("method", methodPath)), g.nodeUrl.Url)
 		}
 	}
@@ -1493,8 +1502,7 @@ func (g *GRPCDirectRPCConnection) initialize(ctx context.Context) error {
 	// Extract host from URL for GRPCConnector (it expects host:port without scheme)
 	parsedURL, err := url.Parse(g.nodeUrl.Url)
 	if err != nil {
-		return utils.FormatError("failed to parse gRPC URL", err,
-			utils.LogAttr("url", g.nodeUrl.Url))
+		return g.logNodeError(utils.FormatError, "failed to parse gRPC URL", err)
 	}
 
 	// GRPCConnector expects URL without scheme prefix for internal handling
@@ -1511,7 +1519,7 @@ func (g *GRPCDirectRPCConnection) initialize(ctx context.Context) error {
 
 	newConnector := g.newConnector
 	if newConnector == nil {
-		newConnector = newGRPCConnector
+		newConnector = newGRPCConnectorFor(g.nodeUrl.Url)
 	}
 	// The two contexts are the whole point of MAG-2808's second half:
 	//
@@ -1526,8 +1534,7 @@ func (g *GRPCDirectRPCConnection) initialize(ctx context.Context) error {
 	//	                which delays failover for all of them.
 	connector, err := newConnector(g.connectorCtx, ctx, 10, connectorNodeUrl)
 	if err != nil {
-		return utils.FormatError("failed to create gRPC connector", err,
-			utils.LogAttr("url", g.nodeUrl.Url))
+		return g.logNodeError(utils.FormatError, "failed to create gRPC connector", err)
 	}
 
 	// Publish under connMu: this write is serialized against other initializers by
@@ -1553,7 +1560,7 @@ func (g *GRPCDirectRPCConnection) initialize(ctx context.Context) error {
 	// GetCachedMethodDescriptor read without holding initMu.
 
 	utils.FormatInfo("gRPC direct connection initialized",
-		utils.LogAttr("url", g.nodeUrl.Url),
+		utils.LogAttr("endpoint", g.logName()),
 		utils.LogAttr("tls", parsedURL.Scheme == "grpcs"))
 
 	// Start the descriptor sweep behind this call. On the prewarmed path Prewarm has
@@ -1653,8 +1660,8 @@ func (g *GRPCDirectRPCConnection) warmDescriptorCache() {
 	conn, release, err := g.borrowConn(ctx)
 	if err != nil {
 		utils.FormatDebug("gRPC descriptor warm-up skipped, no connection",
-			utils.LogAttr("error", err.Error()),
-			utils.LogAttr("url", g.nodeUrl.Url))
+			utils.LogAttr("error", g.nodeError(err).Error()),
+			utils.LogAttr("endpoint", g.logName()))
 		return
 	}
 	defer release()
@@ -1673,8 +1680,8 @@ func (g *GRPCDirectRPCConnection) warmDescriptorCache() {
 		// configuration ("file"/"hybrid" with a protoset), and one that is merely
 		// slow or unreachable right now still resolves on demand later.
 		utils.FormatDebug("gRPC descriptor warm-up could not list services",
-			utils.LogAttr("error", err.Error()),
-			utils.LogAttr("url", g.nodeUrl.Url))
+			utils.LogAttr("error", g.nodeError(err).Error()),
+			utils.LogAttr("endpoint", g.logName()))
 		return
 	}
 	// The node's own list answers, for one reflection-timeout, every service it does not list.
@@ -1723,8 +1730,8 @@ func (g *GRPCDirectRPCConnection) warmDescriptorCache() {
 			// on-demand lookup like any other cache miss.
 			utils.FormatDebug("gRPC descriptor warm-up skipped a service",
 				utils.LogAttr("service", service),
-				utils.LogAttr("error", err.Error()),
-				utils.LogAttr("url", g.nodeUrl.Url))
+				utils.LogAttr("error", g.nodeError(err).Error()),
+				utils.LogAttr("endpoint", g.logName()))
 		}
 
 		// Always publish: relays that joined this claim mid-sweep are waiting on it.
@@ -1736,7 +1743,7 @@ func (g *GRPCDirectRPCConnection) warmDescriptorCache() {
 		utils.LogAttr("methods", methods),
 		utils.LogAttr("alreadyResolving", skipped),
 		utils.LogAttr("duration", time.Since(started)),
-		utils.LogAttr("url", g.nodeUrl.Url))
+		utils.LogAttr("endpoint", g.logName()))
 
 	if ctx.Err() == nil {
 		g.keepWarmSnapshot(descriptorSource)
@@ -1764,11 +1771,11 @@ func warmBudgetSpent(ctx context.Context) bool {
 // block numbers from snapshots (MAG-4217): the first request after every boot
 // would wait for a whole sweep of the node, about 4s on a public Cosmos Hub node.
 func (g *GRPCDirectRPCConnection) keepWarmSnapshot(source grpcurl.DescriptorSource) {
-	snapshot, err := buildReflectionSnapshot(source)
+	snapshot, err := buildReflectionSnapshot(source, g.nodeUrl.Url)
 	if err != nil {
 		utils.FormatDebug("gRPC reflection snapshot not taken with the warm-up",
-			utils.LogAttr("error", err.Error()),
-			utils.LogAttr("url", g.nodeUrl.Url))
+			utils.LogAttr("error", g.nodeError(err).Error()),
+			utils.LogAttr("endpoint", g.logName()))
 		return
 	}
 	snapshot.lookup = g.lookupReflectionSymbol
@@ -1782,7 +1789,7 @@ func (g *GRPCDirectRPCConnection) keepWarmSnapshot(source grpcurl.DescriptorSour
 	utils.FormatInfo("gRPC reflection snapshot taken with the warm-up",
 		utils.LogAttr("services", len(snapshot.Services)),
 		utils.LogAttr("complete", snapshot.Complete),
-		utils.LogAttr("url", g.nodeUrl.Url))
+		utils.LogAttr("endpoint", g.logName()))
 }
 
 // resolveServiceFrom pulls one service descriptor out of an already-built
@@ -1804,18 +1811,37 @@ func resolveServiceFrom(descriptorSource grpcurl.DescriptorSource, service strin
 	return serviceDescriptor, nil
 }
 
+// logName names the connection's node url in its log lines by its fingerprint
+// (metrics.NodeLogName): a connection holds no provider name.
+func (g *GRPCDirectRPCConnection) logName() string {
+	return metrics.NodeLogName("", g.nodeUrl.Url)
+}
+
+// nodeError is err with the node named by its url's fingerprint (metrics.NodeError), for a log
+// line. An error a relay's sender returns names the node by provider instead.
+func (g *GRPCDirectRPCConnection) nodeError(err error) error {
+	return metrics.NodeError(err, "", g.nodeUrl.Url)
+}
+
+// logNodeError writes description's line through log with err and the node named by its url's
+// fingerprint, and returns the error log returns for err as given, word for word
+// (utils.FormatErrorSilent): the relay's sender names the node in that one by provider.
+func (g *GRPCDirectRPCConnection) logNodeError(log func(string, error, ...utils.Attribute) error, description string, err error, attributes ...utils.Attribute) error {
+	log(description, g.nodeError(err), append(attributes[:len(attributes):len(attributes)], utils.LogAttr("endpoint", g.logName()))...)
+	return utils.FormatErrorSilent(description, err, attributes...)
+}
+
 // validateURL checks if the gRPC URL is valid
 func (g *GRPCDirectRPCConnection) validateURL() error {
 	parsedURL, err := url.Parse(g.nodeUrl.Url)
 	if err != nil {
-		return utils.FormatError("invalid gRPC URL", err,
-			utils.LogAttr("url", g.nodeUrl.Url))
+		return g.logNodeError(utils.FormatError, "invalid gRPC URL", err)
 	}
 
 	scheme := strings.ToLower(parsedURL.Scheme)
 	if scheme != "grpc" && scheme != "grpcs" {
 		return utils.FormatError("invalid gRPC URL scheme", nil,
-			utils.LogAttr("url", g.nodeUrl.Url),
+			utils.LogAttr("endpoint", g.logName()),
 			utils.LogAttr("scheme", scheme),
 			utils.LogAttr("expected", "grpc:// or grpcs://"))
 	}
@@ -1823,7 +1849,7 @@ func (g *GRPCDirectRPCConnection) validateURL() error {
 	// Check insecure connections
 	if scheme == "grpc" && !g.nodeUrl.GrpcConfig.AllowInsecure {
 		return utils.FormatError("insecure gRPC (grpc://) not allowed without allow-insecure: true", nil,
-			utils.LogAttr("url", g.nodeUrl.Url))
+			utils.LogAttr("endpoint", g.logName()))
 	}
 
 	return nil
@@ -2010,17 +2036,16 @@ func (g *GRPCDirectRPCConnection) readReflectionSnapshot() (*GRPCReflectionSnaps
 
 	var snapshot *GRPCReflectionSnapshot
 	err := g.withDescriptorSource(ctx, func(source grpcurl.DescriptorSource) (err error) {
-		snapshot, err = buildReflectionSnapshot(source)
+		snapshot, err = buildReflectionSnapshot(source, g.nodeUrl.Url)
 		return err
 	})
 	if err != nil {
-		return nil, utils.FormatWarning("gRPC reflection snapshot failed", err,
-			utils.LogAttr("url", g.nodeUrl.Url))
+		return nil, g.logNodeError(utils.FormatWarning, "gRPC reflection snapshot failed", err)
 	}
 	if !snapshot.Complete {
 		utils.FormatWarning("gRPC reflection snapshot is partial", nil,
 			utils.LogAttr("services", len(snapshot.Services)),
-			utils.LogAttr("url", g.nodeUrl.Url))
+			utils.LogAttr("endpoint", g.logName()))
 	}
 	snapshot.lookup = g.lookupReflectionSymbol
 	return snapshot, nil
@@ -2080,13 +2105,14 @@ func (g *GRPCDirectRPCConnection) withDescriptorSource(ctx context.Context, use 
 
 // buildReflectionSnapshot resolves every service the source lists and registers
 // the files each needs. A service that does not resolve, or whose files clash with
-// a build already registered, is left out, and the snapshot is partial.
-func buildReflectionSnapshot(source grpcurl.DescriptorSource) (*GRPCReflectionSnapshot, error) {
+// a build already registered, is left out, and the snapshot is partial. nodeURL is the url of
+// the node source reads, which the snapshot's log lines name by fingerprint.
+func buildReflectionSnapshot(source grpcurl.DescriptorSource, nodeURL string) (*GRPCReflectionSnapshot, error) {
 	names, err := source.ListServices()
 	if err != nil {
 		return nil, err
 	}
-	snapshot := &GRPCReflectionSnapshot{files: new(protoregistry.Files), Complete: true}
+	snapshot := &GRPCReflectionSnapshot{files: new(protoregistry.Files), Complete: true, nodeURL: nodeURL}
 	for _, name := range names {
 		// The router describes its own reflection services.
 		if strings.HasPrefix(name, "grpc.reflection.") {
@@ -2100,7 +2126,8 @@ func buildReflectionSnapshot(source grpcurl.DescriptorSource) (*GRPCReflectionSn
 			snapshot.Complete = false
 			utils.FormatDebug("gRPC reflection snapshot left out a service",
 				utils.LogAttr("service", name),
-				utils.LogAttr("error", err.Error()))
+				utils.LogAttr("error", metrics.NodeError(err, "", nodeURL).Error()),
+				utils.LogAttr("endpoint", metrics.NodeLogName("", nodeURL)))
 			continue
 		}
 		snapshot.Services = append(snapshot.Services, name)

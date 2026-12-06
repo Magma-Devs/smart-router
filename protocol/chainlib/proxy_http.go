@@ -137,7 +137,7 @@ func (cp *JrpcChainProxy) callNodeRPC(ctx context.Context, chainMessage ChainMes
 	}
 	// try to parse node error as json message
 	if rpcMessage = TryRecoverNodeErrorFromClientError(nodeErr); rpcMessage == nil {
-		utils.FormatDebug("got error from node", append([]utils.Attribute{utils.LogAttr("GUID", ctx), utils.LogAttr("nodeErr", nodeErr)}, unrecoveredAttrs...)...)
+		utils.FormatDebug("got error from node", append([]utils.Attribute{utils.LogAttr("GUID", ctx), utils.LogAttr("nodeErr", cp.nodeError(nodeErr))}, unrecoveredAttrs...)...)
 		return nil, nodeErr
 	}
 	return rpcMessage, nil
