@@ -404,7 +404,7 @@ func (rcp *RestChainProxy) SendNodeMsg(ctx context.Context, chainMessage ChainMe
 	}
 
 	res, err := rcp.doHTTP(ctx, req, nodeMessage.GetHeaders(), nodeMessage.GetDisableErrorHandling(), chainMessage.GetApi().Name, func(header http.Header) {
-		utils.FormatInfo("Sending request to node from provider",
+		utils.FormatDebug("Sending request to node from provider",
 			utils.LogAttr("_method", nodeMessage.Path),
 			utils.LogAttr("headers", utils.RedactHeaders(header)),
 			utils.LogAttr("apiInterface", spectypes.APIInterfaceRest),
