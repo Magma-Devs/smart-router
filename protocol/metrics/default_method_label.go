@@ -1,12 +1,6 @@
 package metrics
 
-import (
-	"strings"
-	"sync"
-	"unicode/utf8"
-
-	spectypes "github.com/magma-Devs/smart-router/types/spec"
-)
+import "strings"
 
 const (
 	// defaultMethodPrefix mirrors chainlib's DefaultApiName — the prefix the chain
@@ -37,40 +31,23 @@ const (
 	defaultMethodIDPlaceholder = "{}"
 
 	// minOpaqueIDLen is the length at or above which an alphanumeric segment carrying a
-	// digit is read as an identifier rather than a path element, on every interface but
-	// REST (minRESTValueSegmentLen): a gRPC method path ("/cosmos.bank.v1beta1.Query/Balance"),
-	// or a JSON-RPC method name a caller wrote as a path. Measured over every REST api
-	// segment in the specs: the longest real route segment carrying a digit is 39 chars
-	// (TRX's gettriggerinputforshieldedtrc20contract) and the shortest real identifier class
-	// starts at 43 (base58 of a 32-byte hash is 43-44 chars; bech32 addresses 44-45, Tezos
-	// block hashes 51). 43 is the top of that gap: it still catches every identifier class
-	// while maximizing route-segment headroom, which is the direction to err in — an
-	// under-collapsed value costs a budget entry the cap absorbs, an over-collapsed route
-	// segment merges two real endpoints into one series and cannot be undone.
+	// digit is read as an identifier rather than a path element. Measured over every
+	// REST api segment in the specs: the longest real route segment carrying a digit is
+	// 39 chars (TRX's gettriggerinputforshieldedtrc20contract) and the shortest real
+	// identifier class starts at 43 (base58 of a 32-byte hash is 43-44 chars; bech32
+	// addresses 44-45, Tezos block hashes 51). 43 is the top of that gap: it still
+	// catches every identifier class while maximizing route-segment headroom, which is
+	// the direction to err in — an under-collapsed value costs a budget entry the cap
+	// absorbs, an over-collapsed route segment merges two real endpoints into one
+	// series and cannot be undone.
 	minOpaqueIDLen = 43
-
-	// minRESTValueSegmentLen is the length, in characters, at or above which a segment of an
-	// unmatched REST path is a value the caller sent, not part of a route: an address, a
-	// hash, an id. Such a segment is never kept in the method label (rulebook Part V, the REST
-	// chapter; MAG-5258), unless the chain's spec names it as a literal segment of one of its
-	// REST paths (RegisterRouteWords). The specs carry hundreds of route words this long
-	// ("getdelegatedresourceaccountindexv2", "getMasterchainInfo", "estimate_gas_price"), some
-	// with digits, and a request that matches no api often still names one: a GET to a POST
-	// api, a trailing slash the template lacks. Kept by name, they stay apart in the label;
-	// any other segment this long becomes defaultMethodIDPlaceholder, whatever its characters,
-	// so no caller-sent text of 16 or more characters reaches a label value. Shorter values
-	// are caught by their own shape: digits, or 0x and hex. Other interfaces keep
-	// minOpaqueIDLen's rule.
-	minRESTValueSegmentLen = 16
 )
 
-// defaultMethodShape collapses concrete identifiers in an unmatched path to
+// defaultMethodShape collapses concrete identifiers in an unmatched REST path to
 // defaultMethodIDPlaceholder, so /blocks/1/header and /blocks/12/header become the one
 // shape /blocks/{}/header. The per-spec budget is then spent on path SHAPES rather than
 // on one entry per block number, which is what keeps a flood from reaching the cap at
-// all — the cap stays the backstop for genuinely pathological specs. apiInterface picks
-// the rule for a long segment (isConcreteIDSegment); routeWords is the chain's REST route
-// words (routeWordRegistry.of), read on REST only.
+// all — the cap stays the backstop for genuinely pathological specs.
 //
 // Only paths are reshaped. A JSON-RPC method name is already a stable identifier and
 // several carry digits that are part of the name (web3_clientVersion,
@@ -79,7 +56,7 @@ const (
 // The result is idempotent: defaultMethodIDPlaceholder is not itself a concrete
 // identifier, so reshaping an already-reshaped path is a no-op. That matters because
 // the public recorders delegate to one another and normalize at each boundary.
-func defaultMethodShape(method, apiInterface string, routeWords map[string]struct{}) string {
+func defaultMethodShape(method string) string {
 	raw := strings.TrimPrefix(method, defaultMethodPrefix)
 	if !strings.HasPrefix(raw, "/") {
 		return method
@@ -88,7 +65,7 @@ func defaultMethodShape(method, apiInterface string, routeWords map[string]struc
 	segments := strings.Split(raw, "/")
 	reshaped := false
 	for i, segment := range segments {
-		if isConcreteIDSegment(segment, apiInterface, routeWords) {
+		if isConcreteIDSegment(segment) {
 			segments[i] = defaultMethodIDPlaceholder
 			reshaped = true
 		}
@@ -100,12 +77,10 @@ func defaultMethodShape(method, apiInterface string, routeWords map[string]struc
 }
 
 // isConcreteIDSegment reports whether one path segment is a value rather than part of
-// the route: a block number, a hex address, or a long value. On REST a long value is any
-// segment of minRESTValueSegmentLen or more characters that is not one of the chain's
-// routeWords; on every other interface it is an opaque hash (minOpaqueIDLen, a digit, an
-// identifier's characters). A shorter segment that mixes letters is left alone, which is
-// what keeps route elements such as "v1", "head", "latest" and "ledger_info" intact.
-func isConcreteIDSegment(segment, apiInterface string, routeWords map[string]struct{}) bool {
+// the route: a block number, a hex address, or an opaque hash. A segment that mixes
+// letters without carrying an identifier's length is left alone, which is what keeps
+// route elements such as "v1", "head", "latest" and "ledger_info" intact.
+func isConcreteIDSegment(segment string) bool {
 	if segment == "" || segment == defaultMethodIDPlaceholder {
 		return false
 	}
@@ -115,14 +90,7 @@ func isConcreteIDSegment(segment, apiInterface string, routeWords map[string]str
 	if len(segment) > 2 && (strings.HasPrefix(segment, "0x") || strings.HasPrefix(segment, "0X")) && isHex(segment[2:]) {
 		return true
 	}
-	if apiInterface != spectypes.APIInterfaceRest {
-		return len(segment) >= minOpaqueIDLen && hasDigit(segment) && isIDCharset(segment)
-	}
-	if utf8.RuneCountInString(segment) < minRESTValueSegmentLen {
-		return false
-	}
-	_, isRouteWord := routeWords[segment]
-	return !isRouteWord
+	return len(segment) >= minOpaqueIDLen && hasDigit(segment) && isIDCharset(segment)
 }
 
 func isAllDigits(s string) bool {
@@ -181,17 +149,12 @@ func isIDCharset(s string) bool {
 // the same label value for the lifetime of the process — paired call sites such as
 // the in-flight gauge's Add/Sub stay consistent. DefaultMethodOther itself passes
 // through unconditionally, which is what makes the collapse idempotent.
-func (m *SmartRouterMetricsManager) normalizeDefaultMethodLabel(spec, apiInterface, method string) string {
+func (m *SmartRouterMetricsManager) normalizeDefaultMethodLabel(spec, method string) string {
 	if !strings.HasPrefix(method, defaultMethodPrefix) || method == DefaultMethodOther {
 		return method
 	}
-	// Reshape before admitting so the budget counts shapes, not instances. Only REST reads
-	// route words: they are the spec's REST path segments.
-	var routeWords map[string]struct{}
-	if apiInterface == spectypes.APIInterfaceRest {
-		routeWords = m.routeWords.of(spec)
-	}
-	method = defaultMethodShape(method, apiInterface, routeWords)
+	// Reshape before admitting so the budget counts shapes, not instances.
+	method = defaultMethodShape(method)
 	if !m.defaultMethods.admit(spec, method) {
 		m.recordDefaultMethodOverflow(spec)
 		return DefaultMethodOther
@@ -204,55 +167,4 @@ func (m *SmartRouterMetricsManager) recordDefaultMethodOverflow(spec string) {
 		return
 	}
 	m.defaultMethodOverflow.WithLabelValues(spec).Inc()
-}
-
-// routeWordRegistry holds each chain's REST route words, the segments its spec names in its REST
-// paths, which an unmatched path's method label keeps (defaultMethodShape). A chain's set only
-// grows: each registration publishes a new map holding the old words and the new, so a reader
-// holds a map nobody writes.
-type routeWordRegistry struct {
-	lock  sync.RWMutex
-	words map[string]map[string]struct{} // spec -> route words of minRESTValueSegmentLen or more characters
-}
-
-func newRouteWordRegistry() *routeWordRegistry {
-	return &routeWordRegistry{words: make(map[string]map[string]struct{})}
-}
-
-// of is spec's route words: nil, which keeps none, for a spec that registered none.
-func (r *routeWordRegistry) of(spec string) map[string]struct{} {
-	if r == nil {
-		return nil
-	}
-	r.lock.RLock()
-	defer r.lock.RUnlock()
-	return r.words[spec]
-}
-
-func (r *routeWordRegistry) add(spec string, words []string) {
-	r.lock.Lock()
-	defer r.lock.Unlock()
-	existing := r.words[spec]
-	merged := make(map[string]struct{}, len(existing)+len(words))
-	for word := range existing {
-		merged[word] = struct{}{}
-	}
-	for _, word := range words {
-		// A shorter word is never replaced by length, so only these need keeping.
-		if utf8.RuneCountInString(word) >= minRESTValueSegmentLen {
-			merged[word] = struct{}{}
-		}
-	}
-	r.words[spec] = merged
-}
-
-// RegisterRouteWords records spec's REST route words (chainlib.RouteWords): in the method label
-// of a REST request to spec that matched no api, a path segment of 16 or more characters is
-// kept only when it is one of them, and every other one is replaced by {} (MAG-5258). Other
-// interfaces never read them. Registering again adds to the words already registered.
-func (m *SmartRouterMetricsManager) RegisterRouteWords(spec string, words []string) {
-	if m == nil || m.routeWords == nil {
-		return
-	}
-	m.routeWords.add(spec, words)
 }

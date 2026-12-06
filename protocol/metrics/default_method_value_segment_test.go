@@ -8,8 +8,8 @@ import (
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 )
 
-// MAG-5258 (rulebook Part V): a segment of 16 or more characters in an unmatched path is a value
-// the caller sent and never reaches the method label, whatever its characters. Before, only a
+// MAG-5258 (rulebook Part I, R-D Metric): a segment of 16 or more characters in an unmatched REST
+// path is a value the caller sent and never reaches the method label, whatever its characters. Before, only a
 // segment of 43 or more characters carrying a digit was replaced, so the addresses and ids of
 // 16 to 42 characters below each became a label value of their own. The paths are real REST
 // shapes; none of the chains registered a route word here, so only the length decides.
@@ -42,7 +42,7 @@ func TestAnUnmatchedPathsSegmentOf16OrMoreCharactersIsNotKeptInTheMethodLabel(t 
 	} {
 		t.Run(tc.raw, func(t *testing.T) {
 			m := newTestMetricsManager(t)
-			require.Equal(t, defaultName(tc.label), m.normalizeMethodLabel(tc.spec, spectypes.APIInterfaceRest, defaultName(tc.raw)))
+			require.Equal(t, defaultName(tc.label), m.normalizeMethodLabelFor(tc.spec, spectypes.APIInterfaceRest, defaultName(tc.raw)))
 		})
 	}
 }

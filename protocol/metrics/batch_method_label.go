@@ -162,7 +162,7 @@ func (r *batchSignatureRegistry) admit(spec, signature string) bool {
 // matters: the public recorders delegate to one another (RecordDirectRelayEnd →
 // recordRelayOutcome → AddEndpointRelayServiced), and each normalizes at its own
 // boundary so that calling any of them directly is still safe.
-func (m *SmartRouterMetricsManager) normalizeMethodLabel(spec, apiInterface, method string) string {
+func (m *SmartRouterMetricsManager) normalizeMethodLabel(spec, method string) string {
 	if m == nil {
 		return method
 	}
@@ -179,7 +179,7 @@ func (m *SmartRouterMetricsManager) normalizeMethodLabel(spec, apiInterface, met
 	if !strings.Contains(method, batchMethodSeparator) {
 		// Single-method names have their own unbounded case: the synthetic
 		// "Default-<raw request>" apis minted for spec misses (default_method_label.go).
-		return m.normalizeDefaultMethodLabel(spec, apiInterface, method)
+		return m.normalizeDefaultMethodLabel(spec, method)
 	}
 
 	signature, _, tooWide := buildBatchSignature(method)

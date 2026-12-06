@@ -8,8 +8,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
-
-	spectypes "github.com/magma-Devs/smart-router/types/spec"
 )
 
 // joinedBatchName builds a raw batch api name the way chainlib does.
@@ -114,7 +112,7 @@ func TestBuildBatchSignature(t *testing.T) {
 func TestNormalizeMethodLabelLeavesSingleMethodsAlone(t *testing.T) {
 	m := newTestMetricsManager(t)
 	for _, method := range []string{"eth_call", "eth_getBlockByNumber", "debug_traceTransaction", ""} {
-		require.Equal(t, method, m.normalizeMethodLabel("ETH1", spectypes.APIInterfaceJsonRPC, method))
+		require.Equal(t, method, m.normalizeMethodLabel("ETH1", method))
 	}
 	require.Equal(t, 0, testutil.CollectAndCount(m.batchSignatureOverflow), "single methods must not report overflow")
 }
@@ -123,8 +121,8 @@ func TestNormalizeMethodLabelIsIdempotent(t *testing.T) {
 	m := newTestMetricsManager(t)
 	raw := joinedBatchName(append(repeatMethod("eth_call", 4), "eth_getBalance")...)
 
-	once := m.normalizeMethodLabel("ETH1", spectypes.APIInterfaceJsonRPC, raw)
-	twice := m.normalizeMethodLabel("ETH1", spectypes.APIInterfaceJsonRPC, once)
+	once := m.normalizeMethodLabel("ETH1", raw)
+	twice := m.normalizeMethodLabel("ETH1", once)
 
 	require.Equal(t, "batch:eth_call+eth_getBalance", once)
 	require.Equal(t, once, twice, "re-normalizing an already collapsed label must be a no-op")
@@ -146,7 +144,7 @@ func TestNormalizeMethodLabelCollapsesPermutations(t *testing.T) {
 
 	collapsed := make(map[string]struct{})
 	for _, apiName := range raw {
-		collapsed[m.normalizeMethodLabel("ETH1", spectypes.APIInterfaceJsonRPC, apiName)] = struct{}{}
+		collapsed[m.normalizeMethodLabel("ETH1", apiName)] = struct{}{}
 	}
 
 	require.Len(t, collapsed, 1, "all permutations of one method set must share a label value")
@@ -163,7 +161,7 @@ func TestNormalizeMethodLabelCapsSignaturesPerSpec(t *testing.T) {
 	for i := range maxBatchSignaturesPerSpec * 4 {
 		// Each iteration is a genuinely new method set, so admission cannot dedupe it.
 		apiName := joinedBatchName("eth_call", fmt.Sprintf("eth_method_%d", i))
-		distinct[m.normalizeMethodLabel("ETH1", spectypes.APIInterfaceJsonRPC, apiName)] = struct{}{}
+		distinct[m.normalizeMethodLabel("ETH1", apiName)] = struct{}{}
 	}
 
 	require.LessOrEqual(t, len(distinct), maxBatchSignaturesPerSpec+1,
@@ -180,12 +178,12 @@ func TestNormalizeMethodLabelBudgetsPerSpec(t *testing.T) {
 	m := newTestMetricsManager(t)
 
 	for i := range maxBatchSignaturesPerSpec * 2 {
-		m.normalizeMethodLabel("ETH1", spectypes.APIInterfaceJsonRPC, joinedBatchName("eth_call", fmt.Sprintf("eth_method_%d", i)))
+		m.normalizeMethodLabel("ETH1", joinedBatchName("eth_call", fmt.Sprintf("eth_method_%d", i)))
 	}
 
 	// A different spec starts with a full budget despite ETH1 having exhausted its own.
 	require.Equal(t, "batch:eth_call+eth_getBalance",
-		m.normalizeMethodLabel("POLYGON1", spectypes.APIInterfaceJsonRPC, joinedBatchName("eth_getBalance", "eth_call")))
+		m.normalizeMethodLabel("POLYGON1", joinedBatchName("eth_getBalance", "eth_call")))
 }
 
 // TestNormalizeMethodLabelIsStablePerSignature covers the in-flight gauge pairing
@@ -195,15 +193,15 @@ func TestNormalizeMethodLabelIsStablePerSignature(t *testing.T) {
 	m := newTestMetricsManager(t)
 	raw := joinedBatchName("eth_call", "eth_getBalance")
 
-	first := m.normalizeMethodLabel("ETH1", spectypes.APIInterfaceJsonRPC, raw)
+	first := m.normalizeMethodLabel("ETH1", raw)
 
 	// Exhaust the budget between the two calls — the already-admitted signature must
 	// survive, because admission never evicts.
 	for i := range maxBatchSignaturesPerSpec * 2 {
-		m.normalizeMethodLabel("ETH1", spectypes.APIInterfaceJsonRPC, joinedBatchName("eth_call", fmt.Sprintf("eth_method_%d", i)))
+		m.normalizeMethodLabel("ETH1", joinedBatchName("eth_call", fmt.Sprintf("eth_method_%d", i)))
 	}
 
-	require.Equal(t, first, m.normalizeMethodLabel("ETH1", spectypes.APIInterfaceJsonRPC, raw))
+	require.Equal(t, first, m.normalizeMethodLabel("ETH1", raw))
 }
 
 // TestRecordDirectRelayEndCollapsesBatchLabel is the end-to-end assertion: many raw

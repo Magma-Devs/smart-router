@@ -3,25 +3,26 @@ package chainlib
 import (
 	"sort"
 	"strings"
-
-	spectypes "github.com/magma-Devs/smart-router/types/spec"
 )
 
-// RouteWords is every literal segment of the REST paths parser's spec names: the segments of its
-// REST apis' names that are not a {placeholder}, and those of its REST collections' internal
-// paths, from every REST collection, a disabled one included, sorted. A request that matches no
-// api is labelled by its own path in the router's metrics, and there a segment of 16 or more
+// RouteWords is every literal segment of the paths and method names parser's spec serves on
+// apiInterface: the "/"-separated segments of its api names that are not a {placeholder}, and those
+// of its collections' internal paths, from every collection of that interface, a disabled one
+// included, sorted. A request that names its method by URL (REST, a Tendermint URI) and matches no
+// api is labelled by its own name in the router's metrics, and there a segment of 16 or more
 // characters is kept only when it is one of these; any other is a value the caller sent
 // (metrics.RegisterRouteWords, MAG-5258). nil for a parser with no spec.
-func RouteWords(parser ChainParser) []string {
-	withWords, ok := parser.(interface{ restRouteWords() []string })
+func RouteWords(parser ChainParser, apiInterface string) []string {
+	withWords, ok := parser.(interface {
+		routeWords(apiInterface string) []string
+	})
 	if !ok {
 		return nil
 	}
-	return withWords.restRouteWords()
+	return withWords.routeWords(apiInterface)
 }
 
-func (apip *BaseChainParser) restRouteWords() []string {
+func (apip *BaseChainParser) routeWords(apiInterface string) []string {
 	if apip == nil {
 		return nil
 	}
@@ -38,7 +39,7 @@ func (apip *BaseChainParser) restRouteWords() []string {
 		}
 	}
 	for _, collection := range apip.spec.ApiCollections {
-		if collection == nil || collection.CollectionData.ApiInterface != spectypes.APIInterfaceRest {
+		if collection == nil || collection.CollectionData.ApiInterface != apiInterface {
 			continue
 		}
 		addPath(collection.CollectionData.InternalPath)

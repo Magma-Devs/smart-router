@@ -376,31 +376,6 @@ signatures, and one signature may name at most **8** distinct methods; anything 
 either lands in `method="batch:other"`. Both are declared in
 [`batch_method_label.go`](../protocol/metrics/batch_method_label.go).
 
-#### Unmatched REST paths and the `method` label
-
-A REST request that matches no api in the spec is labelled `Default-` and its own path, with
-each value in the path replaced by `{}`: a segment of digits, a `0x` hex value, and any
-segment of **16 or more characters** that the chain's spec does not name as a literal segment
-of one of its REST paths (MAG-5258). So an address, a hash or an id never becomes a label
-value, while a route word the spec names stays, and two unmatched requests to two different
-apis keep two rows:
-
-```
-Default-/v1/accounts/TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t/transactions   →   method="Default-/v1/accounts/{}/transactions"
-Default-/wallet/getdelegatedresourceaccountindexv2                      →   method="Default-/wallet/getdelegatedresourceaccountindexv2"   (TRX's spec names it)
-Default-/wallet/getsomethingnospecnames                                  →   method="Default-/wallet/{}"
-```
-
-The 16-character rule is REST's. An unmatched gRPC method is labelled by its own path too
-(`Default-/pkg.v1.Service/Method`), and there, as for a JSON-RPC method a caller wrote as a
-path, a segment is a value only when it is digits, `0x` hex, or 43 or more characters of an
-address's or hash's characters with a digit; a service name stays. Tendermint URI and GraphQL
-names are not paths and are kept as they are.
-
-A chain may register at most **32** distinct `Default-` shapes; the rest land in
-`method="Default-other"`. The rules are in
-[`default_method_label.go`](../protocol/metrics/default_method_label.go).
-
 | Metric | Type | Labels | Description |
 | --- | --- | --- | --- |
 | `smartrouter_batch_size` | Histogram | `spec`, `apiInterface` | Sub-requests per batch. Single-element batches produce no separator in the api name, so they are indistinguishable from single requests here and are not observed. |
@@ -410,6 +385,41 @@ A chain may register at most **32** distinct `Default-` shapes; the rest land in
 Once it is non-zero they are lossy — some batch types are being merged into `batch:other`.
 Under `reason="cap"` or `reason="wide"` that is a signal to raise the limit, not to distrust
 the other series; `reason="invalid"` counts names that no limit would admit.
+
+#### Unmatched names given by URL and the `method` label
+
+A request that matches no api in the spec is labelled `Default-` and the name it gave. On an
+interface that names the method by URL, REST and Tendermint RPC, as relay_end's `method` reads
+them (MAG-5258, rulebook Part I R-D), each value in that name is replaced by `{}`: a segment of
+digits, a `0x` hex value, and any segment of **16 or more characters** that the chain's spec
+does not name as a literal segment of a path or method on that interface. So an address, a hash
+or an id never becomes a label value, while a route word the spec names stays, and two unmatched
+requests to two different apis keep two rows. A request matches no api when the spec does not
+list its path under its verb: a GET to an api the spec serves over POST, or a path the spec
+does not list.
+
+```
+Default-/v1/accounts/TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t/transactions   →   method="Default-/v1/accounts/{}/transactions"
+Default-/wallet/getdelegatedresourceaccountindexv2                      →   method="Default-/wallet/getdelegatedresourceaccountindexv2"   (a GET; TRX's spec names it under POST)
+Default-/wallet/getsomethingnospecnames                                  →   method="Default-/wallet/{}"
+Default-unlisted_method/TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t/x            →   method="Default-unlisted_method/{}/x"   (a Tendermint URI GET)
+```
+
+A Tendermint URI GET's name has no leading slash, and its segments are read all the same. The
+label cannot tell a URI GET from a Tendermint JSON-RPC request in a body, so every unmatched
+Tendermint RPC name is read this way: a JSON-RPC method the spec does not list, of 16 or more
+characters, reads `Default-{}`. A Tendermint batch keeps its `batch:` signature.
+
+JSON-RPC, GraphQL and gRPC name methods, not paths, and keep the earlier rule. An unmatched gRPC
+method is labelled by its own path (`Default-/pkg.v1.Service/Method`), and there, as for a
+JSON-RPC method a caller wrote as a path, a segment is a value only when it is digits, `0x` hex,
+or 43 or more of an address's or hash's characters with a digit, so a service name stays. A
+GraphQL root field is a name and is kept as it is.
+
+A chain may register at most **32** distinct `Default-` shapes; the rest land in
+`method="Default-other"`. The rules are in
+[`url_method_label.go`](../protocol/metrics/url_method_label.go) and
+[`default_method_label.go`](../protocol/metrics/default_method_label.go).
 
 #### Extensions no node offers
 

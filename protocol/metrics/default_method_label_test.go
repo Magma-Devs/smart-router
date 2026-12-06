@@ -6,8 +6,6 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
-
-	spectypes "github.com/magma-Devs/smart-router/types/spec"
 )
 
 // defaultName builds a raw unmatched-API method the way chainlib's spec-miss
@@ -21,7 +19,7 @@ func defaultName(raw string) string {
 // cap — which is the whole point of the reshaping step.
 func exhaustDefaultBudget(m *SmartRouterMetricsManager, spec string) {
 	for i := range maxDefaultMethodsPerSpec * 2 {
-		m.normalizeMethodLabel(spec, spectypes.APIInterfaceRest, defaultName(fmt.Sprintf("/route_%d/state", i)))
+		m.normalizeMethodLabel(spec, defaultName(fmt.Sprintf("/route_%d/state", i)))
 	}
 }
 
@@ -31,7 +29,7 @@ func TestNormalizeMethodLabelLeavesMatchedMethodsAlone(t *testing.T) {
 	// Matched apis — jsonrpc names and templated REST paths — carry no Default-
 	// prefix and must pass through byte-identical.
 	for _, method := range []string{"eth_call", "/blocks/{blockId}/header", "getAccountInfo"} {
-		require.Equal(t, method, m.normalizeMethodLabel("ETH1", spectypes.APIInterfaceJsonRPC, method))
+		require.Equal(t, method, m.normalizeMethodLabel("ETH1", method))
 	}
 }
 
@@ -41,8 +39,8 @@ func TestNormalizeMethodLabelAdmitsStableDefaultNames(t *testing.T) {
 	// A genuinely-missing spec API produces one stable name. That is the spec-gap
 	// signal the cap exists to preserve, so it must survive normalization.
 	raw := defaultName("eth_newFilter")
-	require.Equal(t, raw, m.normalizeMethodLabel("ETH1", spectypes.APIInterfaceJsonRPC, raw))
-	require.Equal(t, raw, m.normalizeMethodLabel("ETH1", spectypes.APIInterfaceJsonRPC, raw), "repeat calls must stay stable")
+	require.Equal(t, raw, m.normalizeMethodLabel("ETH1", raw))
+	require.Equal(t, raw, m.normalizeMethodLabel("ETH1", raw), "repeat calls must stay stable")
 }
 
 func TestNormalizeMethodLabelCapsDefaultNamesPerSpec(t *testing.T) {
@@ -53,7 +51,7 @@ func TestNormalizeMethodLabelCapsDefaultNamesPerSpec(t *testing.T) {
 	distinct := make(map[string]struct{})
 	for i := range maxDefaultMethodsPerSpec * 4 {
 		raw := defaultName(fmt.Sprintf("/route_%d/state", i))
-		distinct[m.normalizeMethodLabel("TEZOS", spectypes.APIInterfaceRest, raw)] = struct{}{}
+		distinct[m.normalizeMethodLabel("TEZOS", raw)] = struct{}{}
 	}
 
 	require.LessOrEqual(t, len(distinct), maxDefaultMethodsPerSpec+1,
@@ -71,7 +69,7 @@ func TestNormalizeMethodLabelDefaultBudgetIsPerSpec(t *testing.T) {
 
 	// A different spec starts with a full budget despite TEZOS having exhausted its own.
 	raw := defaultName("eth_newFilter")
-	require.Equal(t, raw, m.normalizeMethodLabel("ETH1", spectypes.APIInterfaceJsonRPC, raw))
+	require.Equal(t, raw, m.normalizeMethodLabel("ETH1", raw))
 }
 
 // TestNormalizeMethodLabelDefaultIsStablePerName covers the in-flight gauge pairing
@@ -81,13 +79,13 @@ func TestNormalizeMethodLabelDefaultIsStablePerName(t *testing.T) {
 	m := newTestMetricsManager(t)
 	raw := defaultName("cosmos_missing_query")
 
-	first := m.normalizeMethodLabel("OSMOSIS", spectypes.APIInterfaceRest, raw)
+	first := m.normalizeMethodLabel("OSMOSIS", raw)
 
 	// Exhaust the budget between the two calls — the already-admitted name must
 	// survive, because admission never evicts.
 	exhaustDefaultBudget(m, "OSMOSIS")
 
-	require.Equal(t, first, m.normalizeMethodLabel("OSMOSIS", spectypes.APIInterfaceRest, raw))
+	require.Equal(t, first, m.normalizeMethodLabel("OSMOSIS", raw))
 }
 
 func TestNormalizeMethodLabelDefaultOtherIsIdempotent(t *testing.T) {
@@ -96,13 +94,13 @@ func TestNormalizeMethodLabelDefaultOtherIsIdempotent(t *testing.T) {
 	// The collapsed value must pass through without consuming budget or counting
 	// overflow — the public recorders delegate to one another and each normalizes
 	// at its own boundary, so a collapsed value gets normalized again.
-	require.Equal(t, DefaultMethodOther, m.normalizeMethodLabel("TEZOS", spectypes.APIInterfaceRest, DefaultMethodOther))
+	require.Equal(t, DefaultMethodOther, m.normalizeMethodLabel("TEZOS", DefaultMethodOther))
 	require.Zero(t, testutil.ToFloat64(m.defaultMethodOverflow.WithLabelValues("TEZOS")))
 
 	raw := defaultName("/blocks/head")
 	require.Equal(t,
-		m.normalizeMethodLabel("TEZOS", spectypes.APIInterfaceRest, raw),
-		m.normalizeMethodLabel("TEZOS", spectypes.APIInterfaceRest, m.normalizeMethodLabel("TEZOS", spectypes.APIInterfaceRest, raw)))
+		m.normalizeMethodLabel("TEZOS", raw),
+		m.normalizeMethodLabel("TEZOS", m.normalizeMethodLabel("TEZOS", raw)))
 }
 
 // TestDefaultMethodShapeCollapsesConcreteIDs covers the reshaping step: an unmatched
@@ -126,26 +124,16 @@ func TestDefaultMethodShapeCollapsesConcreteIDs(t *testing.T) {
 		// Several values in one path all collapse.
 		"/blocks/123/operations/0/4": "/blocks/{}/operations/{}/{}",
 	} {
-		// Digits, 0x hex and opaque hashes of 43 or more characters are values on every interface.
-		for _, apiInterface := range []string{spectypes.APIInterfaceRest, spectypes.APIInterfaceGrpc, spectypes.APIInterfaceJsonRPC} {
-			require.Equal(t, defaultMethodPrefix+expected, defaultMethodShape(defaultName(raw), apiInterface, nil), "%s raw: %s", apiInterface, raw)
-		}
+		require.Equal(t, defaultMethodPrefix+expected, defaultMethodShape(defaultName(raw)), "raw: %s", raw)
 	}
 }
 
 // TestDefaultMethodShapeKeepsRouteElements is the safety half: reshaping must not eat
 // path elements that identify the ROUTE. Everything here appears in a live spec or in
 // live traffic, and collapsing any of it would merge distinct endpoints into one label.
-// A route element shorter than minValueSegmentLen is kept by its shape; a longer one is
-// kept because the chain's spec names it (routeWords).
 func TestDefaultMethodShapeKeepsRouteElements(t *testing.T) {
 	t.Parallel()
 
-	routeWords := map[string]struct{}{
-		"gettriggerinputforshieldedtrc20contract": {},
-		"estimate_gas_price":                      {},
-		"encode_submission":                       {},
-	}
 	for _, raw := range []string{
 		"/v1",                              // an api version is not an id, despite the digit
 		"/v1/-/healthy",                    // ...nor is a health path
@@ -153,16 +141,16 @@ func TestDefaultMethodShapeKeepsRouteElements(t *testing.T) {
 		"/chains/main/blocks/head/header/", // a named block id
 		"/blocks/latest",
 		"/v1/ledger_info",
-		"/wallet/getnowblock",
-		"/robots.txt",
-		"/",
-		// Route words of 16 or more characters, which the spec names.
 		"/estimate_gas_price",
 		"/transactions/encode_submission",
-		// The longest digit-carrying route segment in any spec (39 chars, TRX).
+		"/wallet/getnowblock",
+		// The longest digit-carrying route segment in any spec (39 chars, TRX). It
+		// pins minOpaqueIDLen from below: a threshold at or under 39 reads it as an id.
 		"/wallet/gettriggerinputforshieldedtrc20contract",
+		"/robots.txt",
+		"/",
 	} {
-		require.Equal(t, defaultName(raw), defaultMethodShape(defaultName(raw), spectypes.APIInterfaceRest, routeWords), "raw: %s", raw)
+		require.Equal(t, defaultName(raw), defaultMethodShape(defaultName(raw)), "raw: %s", raw)
 	}
 }
 
@@ -180,9 +168,7 @@ func TestDefaultMethodShapeLeavesNonPathsAlone(t *testing.T) {
 		"sui.rpc.v2.LedgerService/GetServiceInfo",
 		"getBlockTransactionCountByNumber",
 	} {
-		for _, apiInterface := range []string{spectypes.APIInterfaceRest, spectypes.APIInterfaceGrpc, spectypes.APIInterfaceJsonRPC, spectypes.APIInterfaceTendermintRPC, spectypes.APIInterfaceGraphQL} {
-			require.Equal(t, defaultName(raw), defaultMethodShape(defaultName(raw), apiInterface, nil), "%s raw: %s", apiInterface, raw)
-		}
+		require.Equal(t, defaultName(raw), defaultMethodShape(defaultName(raw)), "raw: %s", raw)
 	}
 }
 
@@ -195,8 +181,8 @@ func TestDefaultMethodShapeIsIdempotent(t *testing.T) {
 		"/v1/ledger_info",
 		"eth_getBlockByNumber",
 	} {
-		once := defaultMethodShape(defaultName(raw), spectypes.APIInterfaceRest, nil)
-		require.Equal(t, once, defaultMethodShape(once, spectypes.APIInterfaceRest, nil), "raw: %s", raw)
+		once := defaultMethodShape(defaultName(raw))
+		require.Equal(t, once, defaultMethodShape(once), "raw: %s", raw)
 	}
 }
 
@@ -210,7 +196,7 @@ func TestNormalizeMethodLabelShapesBeforeAdmitting(t *testing.T) {
 	distinct := make(map[string]struct{})
 	for i := range maxDefaultMethodsPerSpec * 100 {
 		raw := defaultName(fmt.Sprintf("/chains/main/blocks/%d/header/", i))
-		distinct[m.normalizeMethodLabel("TEZOS", spectypes.APIInterfaceRest, raw)] = struct{}{}
+		distinct[m.normalizeMethodLabel("TEZOS", raw)] = struct{}{}
 	}
 
 	require.Len(t, distinct, 1, "every concrete block number must fold into one shape")
@@ -227,16 +213,16 @@ func TestNormalizeMethodLabelCollapsesNamesThatAreNotUTF8(t *testing.T) {
 	m := newTestMetricsManager(t)
 
 	single := defaultName("/x/\xff")
-	require.Equal(t, DefaultMethodOther, m.normalizeMethodLabel("COSMOSHUB", spectypes.APIInterfaceRest, single))
+	require.Equal(t, DefaultMethodOther, m.normalizeMethodLabel("COSMOSHUB", single))
 	require.Equal(t, 1.0, testutil.ToFloat64(m.defaultMethodOverflow.WithLabelValues("COSMOSHUB")))
 	require.NotContains(t, m.defaultMethods.admitted["COSMOSHUB"], single, "must not spend the budget")
 
 	batch := defaultName("/a\xff") + batchMethodSeparator + "eth_call"
-	require.Equal(t, BatchMethodOther, m.normalizeMethodLabel("COSMOSHUB", spectypes.APIInterfaceRest, batch))
+	require.Equal(t, BatchMethodOther, m.normalizeMethodLabel("COSMOSHUB", batch))
 	require.Equal(t, 1.0, testutil.ToFloat64(m.batchSignatureOverflow.WithLabelValues("COSMOSHUB", batchOverflowReasonInvalid)))
 
 	matched := "\xffeth_call"
-	require.Equal(t, DefaultMethodOther, m.normalizeMethodLabel("COSMOSHUB", spectypes.APIInterfaceRest, matched), "any name, not only Default-*")
+	require.Equal(t, DefaultMethodOther, m.normalizeMethodLabel("COSMOSHUB", matched), "any name, not only Default-*")
 }
 
 // Every recorder that takes a method label goes through normalizeMethodLabel, so a name
