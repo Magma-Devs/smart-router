@@ -376,3 +376,31 @@ func TestGRPCParseInputMessage_InHybridModeTheSetsExtensionsOfATypeAreRead(t *te
 	require.True(t, bytes.Contains(raw, []byte("IDVALUE")), "the type's own field")
 	require.True(t, bytes.Contains(raw, []byte("NOTEVALUE")), "the extension the set declares")
 }
+
+// noServicesNode lists no service.
+type noServicesNode struct{}
+
+func (noServicesNode) GetServiceInfo() map[string]grpc.ServiceInfo { return nil }
+
+// A JSON request's conversion reads a type's extensions from the files the resolver holds: an extension
+// the node's file declares, of a message an Any names, is converted, not dropped.
+func TestGRPCParseInputMessage_TheNodesExtensionsOfATypeAreRead(t *testing.T) {
+	nodeFiles := new(protoregistry.Files)
+	require.NoError(t, nodeFiles.RegisterFile(extendedFile(t)))
+	server := grpc.NewServer()
+	reflectionv1.RegisterServerReflectionServer(server, reflection.NewServerV1(reflection.ServerOptions{
+		Services:           noServicesNode{},
+		DescriptorResolver: nodeFiles,
+		ExtensionResolver:  new(protoregistry.Types),
+	}))
+	g := newGRPCConnOverServer(t, &slowReflectionServer{conn: serveOverBufconn(t, server)})
+	body := []byte(`{"detail":{"@type":"type.googleapis.com/routertest.extended.v1.Base","id":"IDVALUE","[routertest.extended.v1.note]":"NOTEVALUE"}}`)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	msg := dynamic.NewMessage(anyHolder())
+	require.NoError(t, g.parseInputMessage(ctx, body, msg))
+	raw, err := msg.Marshal()
+	require.NoError(t, err)
+	require.True(t, bytes.Contains(raw, []byte("IDVALUE")), "the type's own field")
+	require.True(t, bytes.Contains(raw, []byte("NOTEVALUE")), "the extension the node's file declares")
+}

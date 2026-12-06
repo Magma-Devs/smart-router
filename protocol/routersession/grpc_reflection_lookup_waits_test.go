@@ -286,6 +286,27 @@ func TestDescriptorResolver_LookupsWaitingForTheNodeAreBounded(t *testing.T) {
 	require.Less(t, time.Since(started), memory/2, "none of these waited")
 }
 
+// A lookup waits at most one reflection-timeout for its turn: one that does not get it by then is not
+// made, and the node is not asked.
+func TestDescriptorResolver_ALookupWaitsAtMostOneReflectionTimeoutForItsTurn(t *testing.T) {
+	const memory = 300 * time.Millisecond
+	conn, streams := startStreamCountingNode(t, true, 0)
+	g := newGRPCConnOverServer(t, &slowReflectionServer{conn: conn})
+	g.nodeUrl.GrpcConfig.ReflectionTimeout = memory
+	g.resolver.place <- struct{}{}
+	defer func() { <-g.resolver.place }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	started := time.Now()
+	_, err := g.resolver.MethodDescriptor(ctx, "routertest.waiting.v1.Query", "Get")
+	waited := time.Since(started)
+	require.ErrorIs(t, err, errLookupNotMade)
+	require.GreaterOrEqual(t, waited, memory, "it waited for its turn")
+	require.Less(t, waited, 2*time.Second, "for one reflection-timeout")
+	require.Zero(t, streams.total.Load(), "the node was not asked")
+}
+
 // A service waiting its turn is let through as soon as a read of the node's list names it, while
 // another lookup still has the node's reflection.
 func TestDescriptorResolver_AListReadLetsAWaitingServiceThrough(t *testing.T) {

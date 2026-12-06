@@ -207,6 +207,31 @@ func TestDescriptorResolver_ANodeThatServesNoReflectionIsNotAskedForOneReflectio
 	}
 }
 
+// A service the node's list named before its reflection answered that it serves none is not asked of
+// it either, for one reflection-timeout: the list does not lift that.
+func TestDescriptorResolver_AServiceTheNodeListedIsNotAskedWhileItServesNoReflection(t *testing.T) {
+	for mode, configure := range noReflectionModes(t) {
+		t.Run(mode, func(t *testing.T) {
+			conn, streams := startStreamCountingNode(t, false, 0)
+			g := newGRPCConnOverServer(t, &slowReflectionServer{conn: conn})
+			configure(g)
+			g.nodeUrl.GrpcConfig.ReflectionTimeout = 20 * time.Second
+
+			listed := serviceNames("listed", 10)
+			g.resolver.noteServiceList(listed)
+			requireServesNoReflection(t, askEach(g, []string{"routertest.unlisted.v1.Query"})[0])
+			first := streams.total.Load()
+			require.Positive(t, first)
+			require.True(t, g.resolver.reflectionHeldOff())
+
+			for _, err := range askEach(g, listed) {
+				requireServesNoReflection(t, err)
+			}
+			require.Equal(t, first, streams.total.Load(), "no listed service is asked of the node within the memory")
+		})
+	}
+}
+
 // Names asked at once, before the node has answered: the first lookup asks the node, and the others,
 // waiting their turn, learn its answer and do not ask it.
 func TestDescriptorResolver_NamesAskedWhileTheNodeAnswersThatItServesNoReflectionAreNotAskedOfIt(t *testing.T) {
@@ -375,6 +400,25 @@ func TestDescriptorResolver_TheNodesReflectionAnsweringEndsTheMemoryThatItServes
 	g.resolver.noteNodeServesNoReflection()
 	require.True(t, g.resolver.reflectionHeldOff())
 	g.resolver.noteReflectionServed(true)
+	require.False(t, g.resolver.reflectionHeldOff(), "the node's answer about a name ends it")
+}
+
+// A lookup that was asking the node when the memory that it serves no reflection began, and that the
+// node answers that it does not describe the name, ends that memory.
+func TestDescriptorResolver_ALookupTheNodeAnswersEndsTheMemoryThatItServesNone(t *testing.T) {
+	conn, streams := startStreamCountingNode(t, true, time.Second)
+	g := newGRPCConnOverServer(t, &slowReflectionServer{conn: conn})
+	g.nodeUrl.GrpcConfig.ReflectionTimeout = 5 * time.Second
+	g.resolver.noteServiceList([]string{"grpc.health.v1.Health"})
+
+	answered := make(chan error, 1)
+	go func() { answered <- askEach(g, []string{"routertest.absent.v1.Query"})[0] }()
+	require.Eventually(t, func() bool { return streams.total.Load() > 0 }, 5*time.Second, time.Millisecond, "the lookup asks the node")
+	g.resolver.noteNodeServesNoReflection()
+	require.True(t, g.resolver.reflectionHeldOff())
+
+	err := <-answered
+	require.True(t, NodeSaysNotDescribed(err), "the node's answer about the name: %v", err)
 	require.False(t, g.resolver.reflectionHeldOff(), "the node's answer about a name ends it")
 }
 
