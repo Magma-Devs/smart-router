@@ -2492,7 +2492,8 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 		// (MAG-5232), and passes this reply's headers on; only this function knows the request is a
 		// write.
 		//
-		// A REST write whose router-providers-block excludes every provider is refused the same way: the
+		// A REST write whose router-providers-block names every provider that could serve it is refused
+		// the same way (routersession.ProvidersBlockedByCallerError, scoped to the request's route): the
 		// REST listener answers that request with 400 and REQUEST_REFUSED (MAG-5255), and nothing was
 		// sent, so the reply says not_sent (MAG-5256).
 		if (isGraphQLWrite(protocolMessage) || statesWriteOutcome(protocolMessage)) && (errors.Is(err, routersession.SelectedProviderNotConfiguredError) ||

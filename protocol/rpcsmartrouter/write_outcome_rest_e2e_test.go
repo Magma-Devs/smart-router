@@ -320,6 +320,9 @@ func TestRESTWrite_ARequestTheRouterRefusesIsNotSent(t *testing.T) {
 		require.Len(t, events, 1)
 		require.Equal(t, relayOutcomeRejectedBeforeDispatch, relayEndField(t, events[0], "outcome"))
 		require.EqualValues(t, 0, relayEndField(t, events[0], "status"), "relay_end=%s", events[0])
+		// The caller's error names the refusal, and the write's outcome sits beside it.
+		require.Equal(t, common.RouterErrorUserInvalidRequest.Name, relayEndField(t, events[0], "error_code"), "relay_end=%s", events[0])
+		require.Equal(t, writeOutcomeNotSent, relayEndField(t, events[0], "write_outcome"), "relay_end=%s", events[0])
 	})
 	t.Run("a pin on a provider the request blocks", func(t *testing.T) {
 		var hits atomic.Int32

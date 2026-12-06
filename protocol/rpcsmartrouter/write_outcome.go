@@ -769,8 +769,9 @@ func restWriteOutcomeReply(verdict writeVerdict, cause error, dispatched int, tx
 //   - nothing was dispatched because the request's budget ran out first: NO_PROVIDER_ANSWER, 504;
 //   - otherwise, every copy failed before a byte of it left the router: NO_PROVIDER_ANSWER, 502.
 //
-// A router-providers-block that excludes every provider is the request's own refusal, answered by the
-// listener with 400 and REQUEST_REFUSED before this reply is made (SendParsedRelay).
+// A router-providers-block that names every provider that could serve the write is the request's own
+// refusal, answered by the listener with 400 and REQUEST_REFUSED before this reply is made
+// (SendParsedRelay).
 func restNotSentWriteReply(cause error, dispatched int) (code chainlib.RouterReplyCode, status int, message string) {
 	code, message = notSentWriteReply(cause, dispatched)
 	switch {
