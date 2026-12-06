@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -63,6 +64,21 @@ var (
 	stdLogger      atomic.Pointer[zerolog.Logger]
 	globalLogLevel atomic.Int32
 )
+
+// beforeFatalLine runs before FormatLog writes a FATAL line. The line's write ends the process and
+// closes the writer it went to, so anything that must be written on the way out is written here.
+var beforeFatalLine atomic.Pointer[func()]
+
+// SetBeforeFatalLine sets what runs before a FATAL line ends the process, and returns what puts the
+// previous one back. nil runs nothing.
+func SetBeforeFatalLine(before func()) (restore func()) {
+	var next *func()
+	if before != nil {
+		next = &before
+	}
+	previous := beforeFatalLine.Swap(next)
+	return func() { beforeFatalLine.Store(previous) }
+}
 
 func currentLogLevel() zerolog.Level {
 	return zerolog.Level(globalLogLevel.Load())
@@ -157,8 +173,10 @@ func init() {
 
 // EnableDebugLogBuffer turns on the in-memory ring-buffer log sink with the
 // given capacity (number of records). Debug-mode only — called from
-// rpcsmartrouter.Start when --debug-address is set. Captures EVERYTHING
-// (TraceLevel) as machine-parseable JSON; forensics is the point.
+// rpcsmartrouter.Start when --debug-address is set. It records, as
+// machine-parseable JSON, every line at or above --log-level, the level FormatLog
+// checks before it writes to any sink, and every LogEvent event: a line below
+// --log-level reaches no sink, this one included.
 func EnableDebugLogBuffer(maxLines int) {
 	if maxLines <= 0 {
 		maxLines = 5000
@@ -331,6 +349,12 @@ func SetGlobalLoggingLevel(logLevel string) {
 // a debug log will actually be emitted.
 func IsDebugEnabled() bool {
 	return currentLogLevel() <= zerolog.DebugLevel
+}
+
+// IsInfoEnabled reports whether info-level logging is currently active: the same test FormatInfo
+// makes before it writes. Use it as IsDebugEnabled, for the arguments of an info line.
+func IsInfoEnabled() bool {
+	return currentLogLevel() <= zerolog.InfoLevel
 }
 
 func RollingLoggerSetup(rollingLogLevel string, filePath string, maxSize string, maxBackups string, maxAge string, stdFormat string) func() {
@@ -514,8 +538,9 @@ func FormatLog(description string, err error, attributes []Attribute, severity u
 			return err // Return original error without formatting
 		}
 		// Still return an error based on description to maintain the contract
-		// that Format* functions always return an error when called
-		return fmt.Errorf("%s", description)
+		// that Format* functions always return an error when called. errors.New is
+		// what fmt.Errorf("%s", description) returns, without formatting it.
+		return errors.New(description)
 	}
 	// One event per sink: stderr, then the rolling log and the debug buffer when they are on.
 	// stderr comes first because a PANIC or FATAL event ends the process on Msg; the debug
@@ -559,6 +584,11 @@ func FormatLog(description string, err error, attributes []Attribute, severity u
 		}
 		attributesStr := "{" + strings.Join(attrStrings, ",") + "}"
 		output = fmt.Sprintf("%s %+v", output, attributesStr)
+	}
+	if severity == LOG_FATAL {
+		if before := beforeFatalLine.Load(); before != nil {
+			(*before)()
+		}
 	}
 	for _, event := range events {
 		event.Msg(description)

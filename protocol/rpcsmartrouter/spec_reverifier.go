@@ -888,8 +888,8 @@ func closeDemotedDirectConnections(demoted []*routersession.ConsumerSessionsWith
 				if err := dc.Close(); err != nil {
 					utils.FormatDebug("re-verify: error closing demoted direct connection",
 						utils.LogAttr("provider", s.PublicAddress),
-						utils.LogAttr("url", dc.GetURL()),
-						utils.LogAttr("err", err.Error()),
+						utils.LogAttr("endpoint", metrics.NodeLogName(s.PublicAddress, dc.GetURL())),
+						utils.LogAttr("err", metrics.NodeError(err, s.PublicAddress, dc.GetURL()).Error()),
 					)
 				}
 			}
@@ -921,9 +921,10 @@ var BootValidateTimeout = 30 * time.Second
 // `providers` is pre-filtered by chain + api-interface at the call site (see
 // relevantStaticProviderList in rpcsmartrouter.go), so nothing is filtered here.
 //
-// `validate` is nil in production and falls back to the real network probe; tests
-// inject a fake to exercise the partitioning and ordering without upstreams, the
-// same seam chainReverifyInputs.validateFn provides for applyReverification.
+// `validate` is the network probe: boot passes bootValidator, which also records each
+// provider's verification for verification_end, and nil falls back to it without the
+// record. Tests inject a fake to exercise the partitioning and ordering without
+// upstreams, the same seam chainReverifyInputs.validateFn provides for applyReverification.
 func validateProviderTier(
 	ctx context.Context,
 	providers []*routersession.RPCStaticProviderEndpoint,
@@ -940,22 +941,10 @@ func validateProviderTier(
 		return failedSet, nil
 	}
 	if validate == nil {
-		// Per-collection at boot, recording what each provider was admitted for.
-		// Returning nil for a service-attributable failure is the point: the
-		// provider stays, minus that service (MAG-3326).
-		validate = func(c context.Context, p *routersession.RPCStaticProviderEndpoint) error {
-			admission, err := validateProviderCollections(c, p, chainParser, BootValidateTimeout)
-			if err != nil {
-				return err
-			}
-			if recordAdmission != nil {
-				recordAdmission(p, admission)
-			}
-			return nil
-		}
+		validate = bootValidator(chainParser, recordAdmission, nil)
 	}
 
-	utils.FormatInfo("Validating providers",
+	utils.FormatDebug("Validating providers",
 		utils.LogAttr("chain", rpcEndpoint.ChainID),
 		utils.LogAttr("apiInterface", rpcEndpoint.ApiInterface),
 		utils.LogAttr("tier", tier.String()),
@@ -981,14 +970,14 @@ func validateProviderTier(
 		if err := results[i]; err != nil {
 			failedSet[p] = err
 			failedOrdered = append(failedOrdered, p)
-			utils.FormatWarning("provider validation failed — excluding from provider list", err,
+			utils.FormatWarning("provider validation failed — excluding from provider list", providerNodeError(err, p),
 				utils.LogAttr("chain", rpcEndpoint.ChainID),
 				utils.LogAttr("tier", tier.String()),
 				utils.LogAttr("provider", p.Name),
 			)
 			continue
 		}
-		utils.FormatInfo("Provider validated successfully",
+		utils.FormatDebug("Provider validated successfully",
 			utils.LogAttr("chain", rpcEndpoint.ChainID),
 			utils.LogAttr("tier", tier.String()),
 			utils.LogAttr("provider", p.Name),
@@ -1027,11 +1016,13 @@ func revalidateProviderCollections(
 ) (chainlib.ProviderAdmission, error) {
 	// The urls the router dials, generated per-path ones included, each verified on
 	// its own path (MAG-4214).
+	// The provider's name names its urls in verification's log lines and errors.
 	endpoint := &routersession.RPCProviderEndpoint{
 		NetworkAddress: provider.NetworkAddress,
 		ChainID:        provider.ChainID,
 		ApiInterface:   provider.ApiInterface,
 		NodeUrls:       dialedNodeUrls(provider.NodeUrls, chainParser, provider.ApiInterface),
+		Name:           provider.Name,
 	}
 
 	attemptCtx, attemptCancel := context.WithTimeout(ctx, timeout)
@@ -1064,4 +1055,13 @@ func revalidateProviderCollections(
 		return verificationFetcher.ValidateCollectionsAgain(attemptCtx, previous, only, skip)
 	}
 	return verificationFetcher.ValidateCollectionsExcept(attemptCtx, skip)
+}
+
+// providerNodeError is err with each of the provider's node urls named as relay_end names an
+// upstream (metrics.NodeError): a provider's error can come from any of its urls.
+func providerNodeError(err error, provider *routersession.RPCStaticProviderEndpoint) error {
+	for i := range provider.NodeUrls {
+		err = metrics.NodeError(err, provider.Name, provider.NodeUrls[i].Url)
+	}
+	return err
 }

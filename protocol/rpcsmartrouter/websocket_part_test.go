@@ -23,8 +23,12 @@ import (
 // the retry schedule, since no retry can give it a url, and an epoch pass keeps it
 // serving without logging the failure again.
 func TestNoWebsocketURL_ServesAndRaisesOneAlarm(t *testing.T) {
+	requireLogStateRestored(t, "a provider without a websocket url", testNoWebsocketURL_ServesAndRaisesOneAlarm)
+}
+
+func testNoWebsocketURL_ServesAndRaisesOneAlarm(t *testing.T) {
 	utils.EnableDebugLogBuffer(1000)
-	defer utils.ClearDebugLogBuffer()
+	t.Cleanup(utils.DisableDebugLogBuffer)
 	utils.ClearDebugLogBuffer()
 	up := newFakeUpstreams(t)
 	provider := staticProvider("ETH1", commonlib.NodeUrl{Url: up.httpURL("/nows-boot/" + upArchive)})

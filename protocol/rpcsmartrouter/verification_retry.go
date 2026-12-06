@@ -654,7 +654,7 @@ func (rpsr *RPCSmartRouter) retryOutOfPairing(
 	due dueChecks,
 	countAttempt bool,
 ) {
-	utils.FormatInfo("Retrying failed providers",
+	utils.FormatDebug("Retrying failed providers",
 		utils.LogAttr("chain", rpcEndpoint.ChainID),
 		utils.LogAttr("apiInterface", rpcEndpoint.ApiInterface),
 		utils.LogAttr("failedStatic", len(static)),

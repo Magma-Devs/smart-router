@@ -321,14 +321,14 @@ func reportGRPCConfigVerdict(lists [][]*routersession.RPCStaticProviderEndpoint,
 		utils.FormatWarning("the router will refuse this gRPC node url for its grpc-config — probing it anyway", nil,
 			utils.LogAttr("chainID", refusal.ChainID),
 			utils.LogAttr("provider", refusal.Provider),
-			utils.LogAttr("url", refusal.URL),
+			utils.LogAttr("endpoint", refusal.Endpoint),
 			utils.LogAttr("reason", refusal.Reason))
 	}
 	for _, warning := range verdict.warnings {
 		utils.FormatWarning("the router runs this gRPC node url other than its grpc-config reads", nil,
 			utils.LogAttr("chainID", warning.ChainID),
 			utils.LogAttr("provider", warning.Provider),
-			utils.LogAttr("url", warning.URL),
+			utils.LogAttr("endpoint", warning.Endpoint),
 			utils.LogAttr("reason", warning.Reason))
 	}
 }
@@ -458,10 +458,12 @@ func probeProvider(ctx context.Context, provider healthProvider, opts healthOpti
 
 	// The urls the router dials, generated per-path ones included, so health reports
 	// each one on its own path's checks, as admission judges it (MAG-4214).
+	// The provider's name names its urls in verification's log lines and errors.
 	endpoint := &routersession.RPCProviderEndpoint{
 		ChainID:      provider.chainID,
 		ApiInterface: provider.apiInterface,
 		NodeUrls:     dialedNodeUrls(provider.nodeUrls, chainParser, provider.apiInterface),
+		Name:         provider.name,
 	}
 	nodeUrlRouter, err := chainlib.NewNodeUrlRouterFactory(1, endpoint)
 	if err != nil {

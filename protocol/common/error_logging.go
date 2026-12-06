@@ -62,8 +62,8 @@ func EmitErrorMetric(routerError *RouterError, chainID string, origin ErrorOrigi
 	}
 	source := origin.Source
 	if source == "" {
-		// An empty source would read as a pre-label series, which the SLA's source=~"client|"
-		// counts as a client's: say so rather than leave it empty.
+		// An origin with no source is a client's, as an untagged ctx is (ErrorSourceOf): every
+		// series carries a source.
 		source = ErrorSourceClient
 	}
 	(*cb)(routerError.Code, routerError.Name, routerError.Category.String(), routerError.Retryable, chainID, origin.APIInterface, source)
@@ -86,6 +86,15 @@ func LogCodedError(description string, err error, routerError *RouterError, chai
 		routerError = RouterErrorUnknown
 	}
 	EmitErrorMetric(routerError, chainID, origin)
+	return LogCodedErrorLine(description, err, routerError, chainID, chainErrorCode, chainErrorMessage, attributes...)
+}
+
+// LogCodedErrorLine writes LogCodedError's line and counts nothing: for a failure that is counted
+// once elsewhere, such as an attempt, which the sender counts.
+func LogCodedErrorLine(description string, err error, routerError *RouterError, chainID string, chainErrorCode int, chainErrorMessage string, attributes ...utils.Attribute) error {
+	if routerError == nil {
+		routerError = RouterErrorUnknown
+	}
 	return utils.FormatError(description, err, buildCodedAttrs(routerError, chainID, chainErrorCode, chainErrorMessage, attributes...)...)
 }
 
@@ -106,6 +115,15 @@ func LogCodedNodeAnswer(description string, err error, routerError *RouterError,
 		routerError = RouterErrorUnknown
 	}
 	EmitErrorMetric(routerError, chainID, origin)
+	LogCodedNodeAnswerLine(description, err, routerError, chainID, chainErrorCode, chainErrorMessage, attributes...)
+}
+
+// LogCodedNodeAnswerLine writes LogCodedNodeAnswer's debug line and counts nothing: for an attempt
+// the router never sent, which its sender counts.
+func LogCodedNodeAnswerLine(description string, err error, routerError *RouterError, chainID string, chainErrorCode int, chainErrorMessage string, attributes ...utils.Attribute) {
+	if routerError == nil {
+		routerError = RouterErrorUnknown
+	}
 	attrs := buildCodedAttrs(routerError, chainID, chainErrorCode, chainErrorMessage, attributes...)
 	if err != nil {
 		attrs = append(attrs, utils.Attribute{Key: "error", Value: err.Error()})

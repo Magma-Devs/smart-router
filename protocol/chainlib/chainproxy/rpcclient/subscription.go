@@ -206,6 +206,9 @@ type ClientSubscription struct {
 	// untagged marks a subscription whose pushes name no subscription (SubscribeFlat). Set
 	// before the subscribe is sent, and never changed.
 	untagged bool
+	// endOnNode is how the node is told to end this subscription once dispatch drops it
+	// (forgetClientSub), set by endUnclaimedSubscription before Unsubscribe; nil otherwise.
+	endOnNode *pendingNodeEnd
 
 	// The in channel receives notification values from client dispatcher.
 	in chan *JsonrpcMessage

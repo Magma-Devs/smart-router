@@ -519,14 +519,6 @@ func (u *configDerivedURL) MarshalZerologObject(event *zerolog.Event) {
 		Str("internal_path", u.internalPath)
 }
 
-// nonNil writes an absent list as [], so every field keeps one JSON type.
-func nonNil(values []string) []string {
-	if values == nil {
-		return []string{}
-	}
-	return values
-}
-
 // writeConfigEffective writes the event, at INFO on every enabled sink whatever --log-level says,
 // with the urls derived from the specs in catalog (nil: none).
 func writeConfigEffective(flags *pflag.FlagSet, v *viper.Viper, primary, backup []*routersession.RPCStaticProviderEndpoint, catalog *staticspec.SpecCatalog) {

@@ -36,7 +36,7 @@ is merged; it skips routers whose every pod is idle (`smartrouter_chain_idle`) a
   polls once per that interval, so a node that dies while idle is noticed and the stored block at
   wake is never older than one interval.
 - **Waking.** The client request that ends an idle period polls every endpoint of the chain once,
-  in parallel (`chain awake`, then `wake burst finished` with the counts). That request — and any
+  in parallel (`chain awake`, then, at debug, `wake burst finished` with the counts). That request — and any
   that arrive while the burst runs — waits until the first poll has recorded a fresh block, at most
   **1 second**, then is routed as usual. Past 1 s it routes as a freshly started router would,
   while the burst finishes in the background. Normal polling resumes after the wake.
@@ -121,4 +121,4 @@ also fetches block hashes, so it costs more per endpoint.
 | `rpc_endpoint_tracker_requests_total` | flat while idle, one per endpoint at each wake |
 | `/debug/endpoint-state` | `IdleMode` (`off` / `active` / `idle`), `LastClientRelay`, `IdleSince`, `WakeInProgress` |
 | `/debug/probe-loop` | `QoSFeedPausedIdle` (QoS feed withheld) and `HeadStallPausedIdle` (head-stall marking paused; releases still run), for the last cycle |
-| Log | `chain tracker idle mode enabled`, `chain idle`, `chain awake`, `wake burst finished`, `routing before the first poll landed` (debug) |
+| Log | `chain tracker idle mode enabled`, `chain idle`, `chain awake`; at debug, `wake burst finished` and `routing before the first poll landed` |
