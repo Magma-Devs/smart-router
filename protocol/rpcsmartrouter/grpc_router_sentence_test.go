@@ -75,3 +75,49 @@ func TestGRPCListener_AnAddOnNoProviderServesIsAnsweredWithItsSentence(t *testin
 	require.Len(t, trailer.Get(common.GUID_HEADER_NAME), 1, "the reply carries the request id")
 	require.Empty(t, trailer.Get(common.PROVIDER_ADDRESS_HEADER_NAME), "no provider was asked")
 }
+
+// A cross-validation header the router cannot use is the caller's to fix: the call is refused
+// INVALID_ARGUMENT, with the parser's sentence alone and the request id, before any provider is
+// asked.
+func TestGRPCListener_ACrossValidationHeaderTheRouterCannotUseIsAnsweredInvalidArgument(t *testing.T) {
+	client := startRelayEndGRPCRouter(t, `{"name": "`+relayEndGRPCMethod+`", "enabled": true, "compute_units": 10, "category": {"deterministic": false, "stateful": 0}}`, startStalledReflectionNode(t))
+
+	for _, tc := range []struct {
+		maxParticipants, agreementThreshold, sentence string
+	}{
+		{"0", "1", "invalid cross-validation max-participants: must be a positive integer"},
+		{"1", "2", "cross-validation agreement-threshold cannot be greater than max-participants"},
+	} {
+		t.Run(tc.sentence, func(t *testing.T) {
+			trailer, err := callGRPCRouter(t, client, relayEndGRPCMethod,
+				common.CROSS_VALIDATION_HEADER_MAX_PARTICIPANTS, tc.maxParticipants,
+				common.CROSS_VALIDATION_HEADER_AGREEMENT_THRESHOLD, tc.agreementThreshold)
+
+			require.Equal(t, codes.InvalidArgument, status.Code(err), "%v", err)
+			require.Equal(t, tc.sentence, status.Convert(err).Message())
+			require.Empty(t, status.Convert(err).Details())
+			require.Len(t, trailer.Get(common.GUID_HEADER_NAME), 1, "the reply carries the request id")
+			require.Empty(t, trailer.Get(common.PROVIDER_ADDRESS_HEADER_NAME), "no provider was asked")
+		})
+	}
+}
+
+// A cross-validated call whose providers gave too few successful answers is answered with the
+// router's verdict sentence, and the trailers keep the structured failure reason.
+func TestGRPCListener_ACrossValidationWithTooFewAnswersIsAnsweredWithItsSentence(t *testing.T) {
+	node := startStalledReflectionNodeAnswering(t, func(string, []byte) ([]byte, error) {
+		return nil, status.Error(codes.FailedPrecondition, "the node refused the call")
+	})
+	client := startRelayEndGRPCRouter(t, `{"name": "`+relayEndGRPCMethod+`", "enabled": true, "compute_units": 10, "category": {"deterministic": false, "stateful": 0}}`, node)
+
+	trailer, err := callGRPCRouter(t, client, relayEndGRPCMethod,
+		common.CROSS_VALIDATION_HEADER_MAX_PARTICIPANTS, "1",
+		common.CROSS_VALIDATION_HEADER_AGREEMENT_THRESHOLD, "1")
+
+	require.Equal(t, codes.Unknown, status.Code(err), "%v", err)
+	require.Equal(t, "cross-validation failed: insufficient successful responses", status.Convert(err).Message())
+	require.Empty(t, status.Convert(err).Details())
+	require.Equal(t, []string{"failed"}, trailer.Get(common.CROSS_VALIDATION_STATUS_HEADER_NAME))
+	require.Equal(t, []string{common.CrossValidationReasonInsufficientResponses}, trailer.Get(common.CROSS_VALIDATION_FAILURE_REASON_HEADER))
+	require.Len(t, trailer.Get(common.GUID_HEADER_NAME), 1, "the reply carries the request id")
+}

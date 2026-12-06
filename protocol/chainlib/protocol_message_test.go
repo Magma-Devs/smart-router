@@ -255,7 +255,8 @@ func TestGetCrossValidationParameters(t *testing.T) {
 }
 
 // A cross-validation header the router cannot use is refused with the router's sentence for the
-// caller (common.RouterSentence), which the gRPC listener answers with alone.
+// caller (common.RouterSentence), a value the caller must fix (common.IsCallerRefusal), which the
+// gRPC listener answers INVALID_ARGUMENT with alone.
 func TestGetCrossValidationParameters_ARefusalIsTheRoutersSentence(t *testing.T) {
 	for _, tc := range []struct {
 		headers  map[string]string
@@ -272,5 +273,6 @@ func TestGetCrossValidationParameters_ARefusalIsTheRoutersSentence(t *testing.T)
 		var sentence common.RouterSentence
 		require.ErrorAs(t, err, &sentence)
 		require.Equal(t, tc.sentence, sentence.RouterSentence())
+		require.True(t, common.IsCallerRefusal(sentence), "%s", tc.sentence)
 	}
 }

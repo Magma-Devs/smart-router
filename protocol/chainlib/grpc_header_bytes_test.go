@@ -11,6 +11,7 @@ import (
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
 )
 
 func TestUnsendableGrpcHeader(t *testing.T) {
@@ -58,10 +59,14 @@ func TestGrpcParseMsgRefusesAHeaderGRPCCannotSend(t *testing.T) {
 	require.NoError(t, parse("244590"))
 	refusal := parse("24459\xff")
 	require.Error(t, refusal)
-	// The refusal is the router's sentence for the caller, so the gRPC listener answers with it.
-	var sentence common.RouterSentence
-	require.ErrorAs(t, refusal, &sentence)
-	require.Equal(t, fmt.Sprintf("gRPC header %q has a value gRPC cannot send", header.GetApiName()), sentence.RouterSentence())
+	// The refusal is the router's sentence for the caller, a value the caller must fix: the gRPC
+	// listener answers it INVALID_ARGUMENT, with the sentence alone and the request id.
+	sentence := fmt.Sprintf("gRPC header %q has a value gRPC cannot send", header.GetApiName())
+	st, trailer := callGRPCListenerWith(t, nil, refusal)
+	require.Equal(t, codes.InvalidArgument, st.Code(), "%s", st.Message())
+	require.Equal(t, sentence, st.Message())
+	require.Empty(t, st.Details())
+	require.Len(t, trailer.Get(common.GUID_HEADER_NAME), 1, "the reply carries the request id")
 }
 
 func TestReplyMetadataValuesAreSendable(t *testing.T) {

@@ -41,15 +41,20 @@ var (
 // sentence alone, without the text around it, and every other failure it has no reply of its own
 // for with one fixed sentence. When the error chain carries more than one, the outermost is the
 // one answered: the router's own words around a sentinel say more than the sentinel does
-// (WithRouterSentence). Implement it only on an error whose sentence holds nothing an endpoint's
-// dial or answer produced and no provider's name.
+// (WithRouterSentence). A sentence that refuses a request the caller must fix (NewCallerRefusal) is
+// answered INVALID_ARGUMENT, any other UNKNOWN. Implement it only on an error whose sentence holds
+// nothing an endpoint's dial or answer produced and no provider's name.
 type RouterSentence interface {
 	error
 	RouterSentence() string
 }
 
-// routerSentence is a RouterSentence whose sentence is its whole text.
-type routerSentence struct{ text string }
+// routerSentence is a RouterSentence whose sentence is its whole text. callerRefusal marks a
+// refusal of a request the caller must fix (NewCallerRefusal, IsCallerRefusal).
+type routerSentence struct {
+	text          string
+	callerRefusal bool
+}
 
 func (e *routerSentence) Error() string          { return e.text }
 func (e *routerSentence) RouterSentence() string { return e.text }
@@ -59,6 +64,20 @@ func (e *routerSentence) RouterSentence() string { return e.text }
 // errors.Is matches.
 func NewRouterSentence(text string) error {
 	return &routerSentence{text: text}
+}
+
+// NewCallerRefusal is NewRouterSentence for a refusal of a request the caller must fix, a value it
+// sent that the router cannot use: the gRPC listener answers it INVALID_ARGUMENT, the status gRPC
+// gives a wrong request, with text alone.
+func NewCallerRefusal(text string) error {
+	return &routerSentence{text: text, callerRefusal: true}
+}
+
+// IsCallerRefusal reports whether sentence refuses a request the caller must fix
+// (NewCallerRefusal).
+func IsCallerRefusal(sentence RouterSentence) bool {
+	refusal, ok := sentence.(*routerSentence)
+	return ok && refusal.callerRefusal
 }
 
 // withRouterSentence is err with a sentence of the router's for the caller (WithRouterSentence).

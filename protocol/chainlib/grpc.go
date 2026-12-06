@@ -316,7 +316,7 @@ func (apip *GrpcChainParser) ParseMsg(url string, data []byte, connectionType st
 	metadata, overwriteReqBlock, _ := apip.HandleHeaders(metadata, apiCollection, spectypes.Header_pass_send)
 	if name, ok := unsendableGrpcHeader(metadata); ok {
 		// grpc-go would refuse to send it, and that local refusal must not count against a node.
-		return nil, common.NewRouterSentence(fmt.Sprintf("gRPC header %q has a value gRPC cannot send", name))
+		return nil, common.NewCallerRefusal(fmt.Sprintf("gRPC header %q has a value gRPC cannot send", name))
 	}
 
 	settingHeaderDirective, _, _ := apip.GetParsingByTag(spectypes.FUNCTION_TAG_SET_LATEST_IN_METADATA)
@@ -526,16 +526,18 @@ func (apil *GrpcChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 				replyMetadata.Set(common.GUID_HEADER_NAME, msgSeed)
 				return nil, replyMetadata, nil, noAnswer.Err()
 			}
-			// Any other failure gets the router's sentence, UNKNOWN, as before, and none of err's text,
-			// which is the router's own account of the relay. The log lines below keep it, under the
-			// request id the reply carries in router-guid. Masked mode keeps its masked reply.
+			// Any other failure gets the router's sentence and none of err's text, which is the
+			// router's own account of the relay: UNKNOWN, as before, or INVALID_ARGUMENT for a value
+			// the caller must fix. The log lines below keep err, under the request id the reply
+			// carries in router-guid. Masked mode keeps its masked reply.
 			masked := metrics.ReturnMaskedErrors != "false"
 			errMasking := apil.logger.GetUniqueGuidResponseForError(err, msgSeed)
-			answer := grpcRelayFailedAnswer(err)
+			answer := grpcRelayFailedStatus(err)
+			logged := answer.Message()
 			if masked {
-				answer = errMasking
+				logged = errMasking
 			}
-			apil.logger.LogRequestAndResponse("grpc in/out", true, method, relayBodyForLog(string(reqBody), cmdFlags.DebugRelays), "", answer, msgSeed, time.Since(startTime), err)
+			apil.logger.LogRequestAndResponse("grpc in/out", true, method, relayBodyForLog(string(reqBody), cmdFlags.DebugRelays), "", logged, msgSeed, time.Since(startTime), err)
 			failure := utils.FormatError("Failed to SendRelay", fmt.Errorf("%s", errMasking))
 			// Even on error the relay result may carry response metadata — notably the
 			// router-cross-validation-* failure headers synthesized on a quorum/structural failure. Surface it
@@ -547,7 +549,7 @@ func (apil *GrpcChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 				return nil, replyMetadata, nil, failure
 			}
 			replyMetadata.Set(common.GUID_HEADER_NAME, msgSeed)
-			return nil, replyMetadata, nil, status.Error(codes.Unknown, answer)
+			return nil, replyMetadata, nil, answer.Err()
 		}
 		// A success is written at debug only (LogRequestAndResponse): the body is copied into a
 		// string for a line that is written.
@@ -668,17 +670,22 @@ const switchedOffGRPCMethodMessage = "The router does not serve this method"
 // carries in router-guid.
 const grpcRelayFailedMessage = "the router could not complete the request"
 
-// grpcRelayFailedAnswer is the status message for a relay that failed with err, when the listener
-// has no reply of its own for it: the outermost router's sentence err carries
-// (common.RouterSentence), alone, or grpcRelayFailedMessage. The sentence has each address and
+// grpcRelayFailedStatus is the status for a relay that failed with err, when the listener has no
+// reply of its own for it: the outermost router's sentence err carries (common.RouterSentence),
+// alone, INVALID_ARGUMENT when it refuses a value the caller must fix (common.IsCallerRefusal) and
+// UNKNOWN otherwise, or UNKNOWN with grpcRelayFailedMessage. The sentence has each address and
 // secret in it withheld (common.RedactAddresses), as every reply text the router writes does, since
 // a router sentence can quote the client's request.
-func grpcRelayFailedAnswer(err error) string {
+func grpcRelayFailedStatus(err error) *status.Status {
 	var sentence common.RouterSentence
-	if errors.As(err, &sentence) {
-		return common.RedactAddresses(sentence.RouterSentence())
+	if !errors.As(err, &sentence) {
+		return status.New(codes.Unknown, grpcRelayFailedMessage)
 	}
-	return grpcRelayFailedMessage
+	code := codes.Unknown
+	if common.IsCallerRefusal(sentence) {
+		code = codes.InvalidArgument
+	}
+	return status.New(code, common.RedactAddresses(sentence.RouterSentence()))
 }
 
 // refuseUnservedCall refuses, before any of the call's messages is read and before any provider is

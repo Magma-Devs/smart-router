@@ -47,8 +47,9 @@ func callGRPCListenerWith(t *testing.T, result *common.RelayResult, relayErr err
 // UNKNOWN, with the request id in router-guid. A refusal the router made itself is answered with
 // its own sentence alone (common.RouterSentence), the outermost when there are several, with each
 // address in it withheld, and every other failure with the router's fixed sentence: the log line
-// has the error under the request id. The router's own refusals are driven through a real router
-// in protocol/rpcsmartrouter; the errors here have their shapes.
+// has the error under the request id. A refusal of a value the caller must fix is answered
+// INVALID_ARGUMENT. The router's own refusals are driven through a real router in
+// protocol/rpcsmartrouter; the errors here have their shapes.
 func TestGrpcChainListener_AFailedRelayIsAnsweredWithItsKindsSentence(t *testing.T) {
 	crossValidationReply := &common.RelayResult{Reply: &pairingtypes.RelayReply{Metadata: []pairingtypes.Metadata{
 		{Name: common.CROSS_VALIDATION_STATUS_HEADER_NAME, Value: "failed"},
@@ -59,6 +60,7 @@ func TestGrpcChainListener_AFailedRelayIsAnsweredWithItsKindsSentence(t *testing
 		name     string
 		result   *common.RelayResult
 		err      error
+		code     codes.Code // codes.Unknown when left out
 		message  string
 		trailers map[string]string
 	}{
@@ -89,10 +91,17 @@ func TestGrpcChainListener_AFailedRelayIsAnsweredWithItsKindsSentence(t *testing
 			message: "the request named [address] and [address]",
 		},
 		{
-			name:    "a cross-validation failure keeps its headers",
-			result:  crossValidationReply,
-			err:     errors.New("cross-validation failed: insufficient successful responses"),
-			message: grpcRelayFailedMessage,
+			name:    "a value the caller must fix",
+			err:     fmt.Errorf("invalid cross-validation headers ErrMsg: %w", common.NewCallerRefusal("the value the caller sent cannot be used")),
+			code:    codes.InvalidArgument,
+			message: "the value the caller sent cannot be used",
+		},
+		{
+			name:   "a cross-validation failure keeps its headers",
+			result: crossValidationReply,
+			err: common.WithRouterSentence("cross-validation failed: insufficient successful responses",
+				utils.FormatErrorSilent("cross-validation failed: insufficient successful responses", nil, utils.LogAttr("GUID", 1))),
+			message: "cross-validation failed: insufficient successful responses",
 			trailers: map[string]string{
 				common.CROSS_VALIDATION_STATUS_HEADER_NAME:    "failed",
 				common.CROSS_VALIDATION_FAILURE_REASON_HEADER: common.CrossValidationReasonInsufficientResponses,
@@ -102,7 +111,11 @@ func TestGrpcChainListener_AFailedRelayIsAnsweredWithItsKindsSentence(t *testing
 		t.Run(tc.name, func(t *testing.T) {
 			st, trailer := callGRPCListenerWith(t, tc.result, tc.err)
 
-			require.Equal(t, codes.Unknown, st.Code(), "%s", st.Message())
+			code := tc.code
+			if code == codes.OK {
+				code = codes.Unknown
+			}
+			require.Equal(t, code, st.Code(), "%s", st.Message())
 			require.Equal(t, tc.message, st.Message())
 			require.Empty(t, st.Details())
 			require.Len(t, trailer.Get(common.GUID_HEADER_NAME), 1, "the reply carries the request id")
@@ -123,6 +136,7 @@ func TestGrpcChainListener_AFailedRelayKeepsTheMaskedReply(t *testing.T) {
 	for _, relayErr := range []error{
 		errors.New("failed relay, insufficient results ErrMsg: write tcp 10.0.0.7:9090: write: broken pipe"),
 		utils.FormatErrorSilent("failed relay, insufficient results", routersession.PairingListEmptyError, utils.LogAttr("GUID", 1)),
+		common.NewCallerRefusal("the value the caller sent cannot be used"),
 	} {
 		st, _ := callGRPCListenerWith(t, nil, relayErr)
 
