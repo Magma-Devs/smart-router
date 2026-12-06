@@ -35,8 +35,8 @@ type httpRelayRequest struct {
 // the reply.
 type httpRelaySpec struct {
 	request func(fiberCtx *fiber.Ctx) httpRelayRequest
-	// logReceived writes the handler's "request received" line, at info: relayHTTP calls it only
-	// when info is enabled.
+	// logReceived writes the handler's "request received" line, at debug: relayHTTP calls it only
+	// when debug is enabled.
 	logReceived func(ctx context.Context, guid uint64, msgSeed, dappID string, req httpRelayRequest, headers []pairingtypes.Metadata)
 	// logModule names the in/out lines LogRequestAndResponse writes.
 	logModule string
@@ -103,7 +103,7 @@ func (apil *chainListenerBase) relayHTTP(spec httpRelaySpec) fiber.Handler {
 		// A body holds what the client sent, a signed transaction included; the received and
 		// failure lines carry its cut form unless --debug-relays (MAG-4454). It is cut, and the
 		// received line's headers redacted, only for a line that is written.
-		if utils.IsInfoEnabled() {
+		if utils.IsDebugEnabled() {
 			req.loggedBody = spec.loggedBody(req.body)
 			spec.logReceived(ctx, guid, msgSeed, dappID, req, headers)
 		}
