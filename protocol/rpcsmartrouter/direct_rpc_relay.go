@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/fullstorydev/grpcurl"
@@ -865,6 +866,15 @@ func classifyJSONRPCNodeErrorWithSpecRows(result *common.RelayResult, scope comm
 		classifierMessage = fmt.Sprintf("HTTP %d: %s", statusCode, errorMessage)
 	}
 	result.ApplyNodeErrorClassificationIn(scope, common.TransportJsonRPC, errorCode, classifierMessage)
+	// A block fetched by number/hash supplies its own transactions. This nonce rejection
+	// describes the node's replay state; retry within the existing budget. The chain's
+	// acting spec rows below keep their authority over the final verdict.
+	method := request.ctx.Method
+	if statusCode == http.StatusOK && errorCode == -32000 && scope.ServesEVMJSONRPC &&
+		(method == "debug_traceBlockByNumber" || method == "debug_traceBlockByHash") &&
+		strings.HasPrefix(errorMessage, "tracing failed: nonce too high:") {
+		result.ApplyRouterErrorClassification(common.RouterErrorNodeInternalError)
+	}
 	actOnSpecRows(result, request, statusCode, responseData, errorMessage)
 	// A batch reply carries no one code: the rows above read its elements' joined messages under the
 	// batch's status. When every element is a rate limit by its own code and message, so is the batch
