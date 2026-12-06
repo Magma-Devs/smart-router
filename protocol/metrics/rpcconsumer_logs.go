@@ -131,12 +131,12 @@ func (rpccl *RPCConsumerLogs) GetUniqueGuidResponseForError(responseError error,
 }
 
 // GetUniqueGuidResponseWithMessage is GetUniqueGuidResponseForError for an answer whose text the
-// router wrote, message, rather than responseError's own: the envelope holds message, with any
-// secret in it withheld (utils.RedactSecrets) as a router sentence can quote the client's request,
-// and responseError goes to the line written for it, under the request's GUID. The caller chooses a
-// message that suits masked errors.
+// router wrote, message, rather than responseError's own: the envelope holds message, with each
+// address and secret in it withheld (common.RedactAddresses), as in every envelope the router
+// writes, since a router sentence can quote the client's request; responseError goes to the line
+// written for it, under the request's GUID. The caller chooses a message that suits masked errors.
 func (rpccl *RPCConsumerLogs) GetUniqueGuidResponseWithMessage(responseError error, message, msgSeed string) string {
-	return rpccl.uniqueGuidResponse(responseError, utils.RedactSecrets(message), msgSeed)
+	return rpccl.uniqueGuidResponse(responseError, common.RedactAddresses(message), msgSeed)
 }
 
 // uniqueGuidResponse writes responseError's line under the request's GUID, msgSeed, and returns the

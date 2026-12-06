@@ -184,8 +184,8 @@ func TestWebSocketSubscriptionFailure_IsAnsweredWithTheRoutersSentence(t *testin
 	}
 }
 
-// A refusal's sentence can quote the client's request, so a url in it is withheld as a secret is in
-// every answer the router writes (utils.RedactSecrets).
+// A refusal's sentence can quote the client's request, so a url in it is withheld, as in every
+// answer the router writes (common.RedactAddresses).
 func TestWebSocketSubscriptionFailure_ARefusalsSecretsAreWithheld(t *testing.T) {
 	const key = "0123456789abcdef0123456789abcdef"
 	manager := failingSubscriptionManager{subscribeErr: NewSubscriptionRefusedByRouter(
@@ -193,4 +193,15 @@ func TestWebSocketSubscriptionFailure_ARefusalsSecretsAreWithheld(t *testing.T) 
 	raw, _, message := failureAnswer(t, dialFailingSubscriptions(t, manager), subscribeFrame)
 	require.True(t, strings.HasPrefix(message, "could not start subscription ErrMsg: the subscribe request cannot be built: params name "), raw)
 	require.NotContains(t, raw, key)
+}
+
+// A refusal's sentence names no address, as no answer the router writes does: a url in it, its host
+// included, and an IP address with its port are written [address] (common.RedactAddresses).
+func TestWebSocketSubscriptionFailure_ARefusalNamesNoAddress(t *testing.T) {
+	manager := failingSubscriptionManager{subscribeErr: NewSubscriptionRefusedByRouter(
+		errors.New("the subscribe request cannot be built: params name wss://rpc.example.invalid:8546/ws and 192.0.2.7:8545"))}
+	raw, _, message := failureAnswer(t, dialFailingSubscriptions(t, manager), subscribeFrame)
+	require.Equal(t, "could not start subscription ErrMsg: the subscribe request cannot be built: params name [address] and [address]", message, raw)
+	require.NotContains(t, raw, "rpc.example.invalid")
+	require.NotContains(t, raw, "192.0.2.7")
 }
