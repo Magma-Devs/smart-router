@@ -461,7 +461,7 @@ func TestSubscriptionEnd_SubscriptionClosed(t *testing.T) {
 // whether or not the manager was given provider names.
 func TestSubscriptionEnd_IdentityAndNothingSecret(t *testing.T) {
 	for _, named := range []bool{true, false} {
-		name := "host when unnamed"
+		name := "fingerprint when unnamed"
 		if named {
 			name = "provider name"
 		}
@@ -500,7 +500,8 @@ func TestSubscriptionEnd_IdentityAndNothingSecret(t *testing.T) {
 			if named {
 				require.Equal(t, "node-a", event["upstream"])
 			} else {
-				require.Equal(t, parsed.Host, event["upstream"], "the node's host, as relay_end names an unnamed upstream")
+				require.Equal(t, metrics.URLFingerprint(secretURL), event["upstream"], "the url's fingerprint, as relay_end names an unnamed upstream")
+				require.NotContains(t, event["upstream"], parsed.Hostname(), "never the node's host")
 			}
 			line, err := json.Marshal(event)
 			require.NoError(t, err)

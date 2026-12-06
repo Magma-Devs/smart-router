@@ -48,7 +48,7 @@ restores and failures stay narrative lines.
 | `chain` | string | always | The listener's chain, as the spec names it: `ETH1`, `COSMOSHUB`. |
 | `api_interface` | string | always | The listener's interface: `jsonrpc` or `tendermintrpc`. |
 | `method` | string | always | The subscribe method: `eth_subscribe`, `subscribe`, `author_submitAndWatchExtrinsic`. |
-| `upstream` | string | always | The provider the subscription lived on when it ended, by its name in the router's configuration, as `relay_end` names a subscription's upstream; the node's host when the manager holds no name for it. A restore can move a subscription, so this can differ from the `served_by` of the subscribe's `relay_end`. |
+| `upstream` | string | always | The provider the subscription lived on when it ended, by its name in the router's configuration, as `relay_end` names a subscription's upstream; the url's fingerprint, the `url` metric label, when the manager holds no name for it. A restore can move a subscription, so this can differ from the `served_by` of the subscribe's `relay_end`. |
 | `shared` | boolean | always | `true` when the client joined a subscription another client had already opened upstream. |
 | `end_reason` | string | always | Why the client's subscription ended; see [end_reason](#end_reason). |
 | `duration_ms` | number | always | Milliseconds from the subscribe request reaching the subscription manager to the event. |
