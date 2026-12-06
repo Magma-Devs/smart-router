@@ -21,10 +21,10 @@ const RedactedURLMark = "/" + RedactedMark
 // as is, so inside a query ";" is part of the url (MAG-4863).
 //
 // CutMiddleRedacted redacts the parts of a text apart, cut where these patterns cannot reach. It
-// reads two things off them: no match holds whitespace, "," or a brace, the quoted query value
-// included (cutSplit), and every match holds a scheme's or a port's ":", a dot between host labels,
-// or "localhost" (anchorAt, and mayHoldURL, which skips the patterns for text with none of them). A
-// pattern that breaks either must be reflected there.
+// reads two things off them: no match holds whitespace, "," or a brace, the quoted query values and
+// the escapes %q writes included (cutSplit), and every match holds a scheme's or a port's ":", a
+// dot between host labels, or "localhost" (anchorAt, and mayHoldURL, which skips the patterns for
+// text with none of them). A pattern that breaks either must be reflected there.
 const (
 	urlStop   = `\s"'` + "`" + `<>\\^{}|\[\],;)`
 	queryStop = `\s"'` + "`" + `<>\\^{}|\[\],)`
@@ -45,17 +45,37 @@ const (
 // url with %q. It keeps the raw form's bounds, and holds a backslash only in an escape %q writes
 // (escapedQuoteValueChar), so it ends at the first escaped quote. An escaped quote followed by a ","
 // or a brace opens no value either, so a JSON string that holds JSON keeps its keys.
-const queryChar = `(?:="[^"\s,{}\[\]]*"|=\\"` + escapedQuoteValueChar + `*\\"|[^` + queryStop + `])`
+//
+// Outside a quoted value, an escape %q writes (quotedEscape) is one character of the query.
+const queryChar = `(?:="(?:[^"\s,{}\[\]]|` + markInValue + `)*"|=\\"` + escapedQuoteValueChar + `*\\"|[^` + queryStop + `]|` + quotedEscape + `)`
+
+// markInValue is a "[redacted]" mark, which a quoted query value may hold: a url inside the value is
+// redacted first, by the scheme pass, and a registered value before the url pass.
+const markInValue = `\[redacted\]`
+
+// pathChar is one character of a url before its query: a byte urlStop does not stop at, other than
+// "?", or an escape %q writes (quotedEscape).
+const pathChar = `(?:[^` + urlStop + `?]|` + quotedEscape + `)`
+
+// quotedEscape is the start of an escape Go's %q writes in place of a byte or rune it does not print
+// as is: \a, \b, \f, \n, \r, \t, \v, or the \x, \u or \U before its hex digits, which a url reads
+// as its own characters. Go's url.Error writes its url with %q, so a url reads on past one. None of
+// them holds a split byte (cutSplit). A url that ends at a backslash ends before an escape it does
+// not read, such as \" or JSON's \/, never inside one, so a JSON string keeps its escapes.
+//
+// An escaped backslash, \\, is read only inside a value in escaped quotes (escapedQuoteValueChar). In
+// a JSON string that holds JSON, \\ is the first half of an escape the inner JSON writes, as \\\"
+// writes \", and a url that read it and stopped at the \" would leave that escape cut in half.
+const quotedEscape = `\\[abfnrtvxuU]`
 
 // escapedQuoteValueChar is one character of a value in escaped quotes: a byte the raw form takes,
-// other than a backslash, or an escape %q writes: \\, \a, \b, \f, \n, \r, \t, \v, \xHH, \uHHHH or
-// \UHHHHHHHH. None of them holds a split byte (cutSplit).
-const escapedQuoteValueChar = `(?:[^"\\\s,{}\[\]]|\\[\\abfnrtv]|\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}|\\U[0-9a-fA-F]{8})`
+// other than a backslash, an escaped backslash, or another escape %q writes (quotedEscape).
+const escapedQuoteValueChar = `(?:[^"\\\s,{}\[\]]|\\\\|` + quotedEscape + `|` + markInValue + `)`
 
 // urlInText matches a scheme-qualified url inside arbitrary text. Anchoring on
 // "://" keeps prose and scheme-less identifiers — a host:port listen address, a
 // provider name, a "dial tcp 10.0.0.1:443" — untouched.
-var urlInText = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.\-]*://[^` + urlStop + `?]+(?:\?` + queryChar + `*)?`)
+var urlInText = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.\-]*://` + pathChar + `+(?:\?` + queryChar + `*)?`)
 
 // escapedURLInText matches a url whose slashes are escaped, as JSON allows
 // ("https:\/\/host\/v2\/<key>"). A backslash is part of the match only in "\/",
@@ -66,7 +86,7 @@ var escapedURLInText = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.\-]*:\\/\\/(?:[^`
 // requiring a recognizable host. That keeps ordinary prose, provider names,
 // provider addresses and bare host:port values untouched. A gRPC method path,
 // "/pkg.Service/Method", reads as one too, and its method is redacted.
-var schemeLessURLInText = regexp.MustCompile(`\b(?:(?:localhost|(?:[a-zA-Z0-9-]+\.)+[a-zA-Z0-9-]+)(?::[0-9]+)?|[a-zA-Z0-9-]+:[0-9]+)(?:[/#][^` + urlStop + `?]*(?:\?` + queryChar + `*)?|\?` + queryChar + `+)`)
+var schemeLessURLInText = regexp.MustCompile(`\b(?:(?:localhost|(?:[a-zA-Z0-9-]+\.)+[a-zA-Z0-9-]+)(?::[0-9]+)?|[a-zA-Z0-9-]+:[0-9]+)(?:[/#]` + pathChar + `*(?:\?` + queryChar + `*)?|\?` + queryChar + `+)`)
 
 // RedactURL reduces one url to scheme://host[:port]. Upstream vendors carry the
 // api key in the userinfo, the path (".../v2/<key>") or the query
@@ -75,13 +95,15 @@ var schemeLessURLInText = regexp.MustCompile(`\b(?:(?:localhost|(?:[a-zA-Z0-9-]+
 //
 // Scheme-less urls ("host/v2/<key>") are handled too: the config accepts them
 // and the direct-connection layer resolves the scheme from the api-interface.
+// A "://" ends a scheme only at the start of raw. One further on, as in
+// "host/v2/<key>?cb=https://x", is part of what is dropped.
 func RedactURL(raw string) string {
 	if raw == "" {
 		return raw
 	}
 
 	scheme, rest := "", raw
-	if i := strings.Index(raw, "://"); i >= 0 {
+	if i := strings.Index(raw, "://"); i >= 0 && isScheme(raw[:i]) {
 		scheme, rest = raw[:i+3], raw[i+3:]
 	}
 
@@ -104,6 +126,19 @@ func RedactURL(raw string) string {
 		return scheme + authority + rest
 	}
 	return scheme + authority + RedactedURLMark
+}
+
+// isScheme reports whether s is a url scheme, [a-zA-Z][a-zA-Z0-9+.-]*, as the url patterns read
+// one. Only the first "://" of a url can end one: a scheme holds no ":".
+func isScheme(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		letter := 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z'
+		if !letter && (i == 0 || !('0' <= c && c <= '9' || c == '+' || c == '.' || c == '-')) {
+			return false
+		}
+	}
+	return s != ""
 }
 
 // RedactIfURL redacts s only when it looks like a url — it carries a "://"

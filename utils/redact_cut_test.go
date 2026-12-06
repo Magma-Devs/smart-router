@@ -41,6 +41,10 @@ var cutShapes = []struct{ name, token, secret string }{
 	{"a scheme-less url", "node.example.com:443/v2/Yh6vBq5Lc9Xm2Tn7", "Yh6vBq5Lc9Xm2Tn7"},
 	{"a quoted query value", `http://node.example.com:26657/abci_query?path="/store/acc/key"&apikey=Xg5uCr6Md1Yn3Sp8`, "Xg5uCr6Md1Yn3Sp8"},
 	{"an escaped quoted query value", `Get "http://node.example.com:26657/rpc?q=\"/a\\b\u200b\xff\"&v=Xi4vDs5Ne0Zm2Tq9": EOF`, "Xi4vDs5Ne0Zm2Tq9"},
+	{"an escape in a query value", `Get "http://node.example.com:26657/rpc?q=a\u200bb\x7f&v=Xj5wFt6Of1An3Ur0": EOF`, "Xj5wFt6Of1An3Ur0"},
+	{"a url in a quoted query value", `node.example.com:26657?q="https://x.example.com/p"&v=Xk6xGu7Pg2Bo4Vs1`, "Xk6xGu7Pg2Bo4Vs1"},
+	{"a url in an escaped quoted query value", `node.example.com:26657?q=\"https://x.example.com/p\"&v=Xm8zJw9Rj4Dq6Yu3`, "Xm8zJw9Rj4Dq6Yu3"},
+	{"a url in a scheme-less url's query", "node.example.com/v2/Xn9aKx0Sk5Er7Zv4?cb=https://x.example.com", "Xn9aKx0Sk5Er7Zv4"},
 	{"a url in a JSON value", `{"url":"https://node.example.com/p?key=Wf4tDs7Ne2Zo4Rq9","b":"c"}`, "Wf4tDs7Ne2Zo4Rq9"},
 	{"an escaped url", `"https:\/\/node.example.com\/v2\/Ve3sEt8Of3Ap5Qr1"`, "Ve3sEt8Of3Ap5Qr1"},
 	{"a registered value in a url's path", "https://node.example.com/v2/CapValueK7mQ2xR9vT4wY8zB3nH6jL5pD", "CapValueK7mQ2xR9vT4wY8zB3nH6jL5pD"},
@@ -288,7 +292,9 @@ func cutTestReplies() []cutTestReply {
 }
 
 // No url pattern matches a split byte: the property every split point rests on. Each match of
-// each pattern, over random texts dense in url pieces and split bytes, holds none.
+// each pattern, over random texts dense in url pieces and split bytes, holds none. Nor does a url
+// match hold a bracket outside a "[redacted]" mark: a url ends at "[" and "]", and so does a value
+// in quotes, raw or escaped.
 func TestURLPatternsNeverMatchASplitByte(t *testing.T) {
 	split := 0
 	for c := 0; c < 256; c++ {
@@ -300,14 +306,21 @@ func TestURLPatternsNeverMatchASplitByte(t *testing.T) {
 	require.Equal(t, 8, split)
 
 	pieces := []string{
-		"https://", ":\\/\\/", "\\/", "/", "?", "#", "=", `="`, `"`, `=\"`, `\"`, `\\`, `\`, `\t`, `\xff`, `\u200b`, `\U000e0001`, "node.example.com", "a.b", ":443", "localhost",
-		" ", "\t", "\n", "\f", "\r", ",", "{", "}", "[redacted]", "/[redacted]", "v2", "x", "é",
+		"https://", ":\\/\\/", "\\/", "/", "?", "#", "=", `="`, `"`, `=\"`, `\"`, `\\`, `\`, `\t`, `\n`, `\a`, `\x7f`, `\xff`, `\u200b`, `\U000e0001`, "node.example.com", "a.b", ":443", "localhost",
+		" ", "\t", "\n", "\f", "\r", ",", "{", "}", "[", "]", "[redacted]", "/[redacted]", "v2", "x", "é",
 	}
 	patterns := []*regexp.Regexp{urlInText, escapedURLInText, schemeLessURLInText, repeatedURLMark}
-	// A backslash before each split byte, inside a value in escaped quotes: no escape %q writes is one.
+	// Each split byte and bracket inside a value in quotes, raw or escaped, and after a backslash:
+	// no escape %q writes is one.
 	var fixed []string
-	for _, split := range []string{" ", "\t", "\n", "\f", "\r", ",", "{", "}"} {
-		fixed = append(fixed, `https://node.example.com/p?q=\"a\`+split+`b\"&k=v`, `node.example.com/p?q=\"\`+split+`\"`)
+	for _, stop := range []string{" ", "\t", "\n", "\f", "\r", ",", "{", "}", "[", "]"} {
+		for _, value := range []string{`="a` + stop + `b"`, `=\"a` + stop + `b\"`, `=\"a\` + stop + `b\"`, `=\"\` + stop + `\"`} {
+			fixed = append(fixed,
+				`https://node.example.com/p?q`+value+`&k=v`,
+				`node.example.com/p?q`+value+`&k=v`,
+				`node.example.com:443?q`+value+`&k=v`,
+				`https://node.example.com/p\`+stop+`?q`+value)
+		}
 	}
 	rng := rand.New(rand.NewSource(2))
 	for iter := 0; iter < len(fixed)+20000; iter++ {
@@ -324,6 +337,9 @@ func TestURLPatternsNeverMatchASplitByte(t *testing.T) {
 		for _, pattern := range patterns {
 			for _, m := range pattern.FindAllString(s, -1) {
 				require.False(t, strings.ContainsAny(m, " \t\n\f\r,{}"), "%v matched %q in %q", pattern, m, s)
+				if pattern != repeatedURLMark {
+					require.False(t, strings.ContainsAny(strings.ReplaceAll(m, RedactedMark, ""), "[]"), "%v matched %q in %q", pattern, m, s)
+				}
 			}
 		}
 	}
@@ -471,7 +487,7 @@ func TestCutHeadRedacted_KeepsAStartOfTheRedactionAndNoFragment(t *testing.T) {
 func TestURLPatternsAgreeWithTheCutsByteClasses(t *testing.T) {
 	pieces := []string{
 		"https", "wss", "grpc", "a", "Z", "0", "9", "+", "-", ".", ":", "://", ":\\/\\/", "\\/", "/", "?", "#", "=",
-		`="`, `"`, `=\"`, `\"`, `\\`, `\n`, `\xff`, `\u200b`, "'", "&", ";", "@", "user:pass@", "node.example.com", "a.b", "x-y.z1", ":443", ":8080", "localhost",
+		`="`, `"`, `=\"`, `\"`, `\\`, `\n`, `\t`, `\xff`, `\u200b`, `\u0026`, `\U000e0001`, "'", "&", ";", "@", "user:pass@", "node.example.com", "a.b", "x-y.z1", ":443", ":8080", "localhost",
 		"localhos", "l", "v2", "apikey=", "%2F", "~", "!", "*", "$", "_", "é", "€", "[redacted]", "/[redacted]",
 	}
 	type pattern struct {

@@ -2,6 +2,8 @@ package utils
 
 import (
 	"encoding/json"
+	"math/rand"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -76,5 +78,66 @@ func TestRedactSecrets_AQueryEndingInEqualsInsideEscapedJSONKeepsTheJSON(t *test
 		require.NoError(t, json.Unmarshal([]byte(RedactSecrets(string(outer))), &got))
 		require.Equal(t, tc.want, got["data"])
 		require.True(t, json.Valid([]byte(got["data"])), got["data"])
+	}
+}
+
+// A url in a JSON string, and in a JSON string that holds JSON, leaves both JSON, whatever its path
+// and query hold: quotes and escapes of either level, values in quotes, marks. Each text decodes back
+// to the key after the url.
+func TestRedactSecrets_AURLInAJSONStringLeavesTheJSONValid(t *testing.T) {
+	withConfiguredSecrets(t)
+	type doc struct {
+		U string `json:"u"`
+		K string `json:"k"`
+	}
+	check := func(value string) {
+		t.Helper()
+		inner, err := json.Marshal(doc{U: value, K: "v"})
+		require.NoError(t, err)
+		var got doc
+		require.NoError(t, json.Unmarshal([]byte(RedactSecrets(string(inner))), &got), "%s", inner)
+		require.Equal(t, "v", got.K, "%s", inner)
+
+		outer, err := json.Marshal(doc{U: string(inner), K: "v"})
+		require.NoError(t, err)
+		var gotOuter, gotInner doc
+		require.NoError(t, json.Unmarshal([]byte(RedactSecrets(string(outer))), &gotOuter), "%s", outer)
+		require.Equal(t, "v", gotOuter.K, "%s", outer)
+		require.NoError(t, json.Unmarshal([]byte(gotOuter.U), &gotInner), "%s", outer)
+		require.Equal(t, "v", gotInner.K, "%s", outer)
+	}
+
+	for _, in := range []string{
+		`{"u":"http://h.example.com/p?q=\"a\\","k":"v"}`,
+		`{"u":"http://h.example.com/p?q=\"a\\\"","k":"v"}`,
+		`{"u":"http://h.example.com/p\\","k":"v"}`,
+		`{"u":"http://h.example.com/p?q=\u0026\\","k":"v"}`,
+	} {
+		require.True(t, json.Valid([]byte(in)), in)
+		require.True(t, json.Valid([]byte(RedactSecrets(in))), in)
+	}
+	for _, value := range []string{
+		`http://h.example.com/p?q="a\`,
+		`http://h.example.com/p?q="a\"&k=v`,
+		`fetch "https://h.example.com/v2/p" failed`,
+		`fetch "https://h.example.com/v2/p\" failed`,
+		"dial h.example.com:443/v2/p\t\"x\"",
+		`see https://h.example.com/p?a=1&b=<c>`,
+	} {
+		check(value)
+	}
+
+	pieces := []string{
+		"https://", "http://", "h.example.com", "localhost:8080", "/", "\\/", "?", "#", "=", "&", ";", `"`, `="`, `\`, `\\`,
+		`\"`, `=\"`, `\n`, `\t`, `\u0026`, `\u200b`, `\xff`, `\U000e0001`, "\n", "\t", "\u200b", "<", ">", " ", ",",
+		"{", "}", "[", "]", "[redacted]", "/[redacted]", "a://b", ":", "'", "x", "v2", "é",
+	}
+	rng := rand.New(rand.NewSource(5))
+	for iter := 0; iter < 20000; iter++ {
+		var b strings.Builder
+		for j := 0; j < 10; j++ {
+			b.WriteString(pieces[rng.Intn(len(pieces))])
+		}
+		check(b.String())
 	}
 }

@@ -212,16 +212,7 @@ func TestRedactSecrets_AQuotedQueryValueDoesNotEndTheURL(t *testing.T) {
 // writes them fails here.
 func TestRedactSecrets_AnEscapedQuotedQueryValueDoesNotEndTheURL(t *testing.T) {
 	withConfiguredSecrets(t)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		hijacker, ok := w.(http.Hijacker)
-		if !ok {
-			return
-		}
-		if conn, _, err := hijacker.Hijack(); err == nil {
-			conn.Close()
-		}
-	}))
-	defer server.Close()
+	server := closingServer(t)
 	for _, query := range []string{
 		`q="/a/b"&v=` + testKey,
 		`q="x=5&y='AB'"&v=` + testKey,
@@ -268,13 +259,169 @@ func TestRedactSecrets_AnEscapedQuotedQueryValueDoesNotEndTheURL(t *testing.T) {
 			require.Equal(t, tc.want, RedactSecrets(tc.in))
 		})
 	}
+}
 
-	// The escaped form keeps the raw form's bounds: a value holds no space and none of ",{}[]", so an
-	// escaped quote that does not close a value ends the url there.
-	for _, in := range []string{
-		`"https://rpc.example.com/rpc?q=\"/a"`,
-		`"https://rpc.example.com/rpc?q=\"a b\"&k=v"`,
+// closingServer is a server that closes every connection it takes, so a request to it fails with an
+// error that writes the request's url.
+func closingServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hijacker, ok := w.(http.Hijacker)
+		if !ok {
+			return
+		}
+		if conn, _, err := hijacker.Hijack(); err == nil {
+			conn.Close()
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+// The same escapes outside a value in quotes: in a query, and in a path, which Go writes escaped
+// when it refuses the url. The url pass reads on past each, and a reply's text drops the whole url.
+// The errors are a real client's.
+func TestRedactSecrets_AnEscapeInAURLDoesNotEndIt(t *testing.T) {
+	withConfiguredSecrets(t)
+	server := closingServer(t)
+	for _, target := range []string{
+		"/rpc?q=a\u200bb&v=" + testKey,
+		"/rpc?q=a\u00adb&v=" + testKey,
+		"/rpc?q=a\xffb&v=" + testKey,
+		"/rpc?q=a\U000E0001b&v=" + testKey,
+		"/rpc?q=a\ab&v=" + testKey,
+		"/rpc?q=a\bb&v=" + testKey,
+		"/rpc?q=a\fb&v=" + testKey,
+		"/rpc?q=a\nb&v=" + testKey,
+		"/rpc?q=a\rb&v=" + testKey,
+		"/rpc?q=a\tb&v=" + testKey,
+		"/rpc?q=a\vb&v=" + testKey,
+		"/rpc?q=a\x00b&v=" + testKey,
+		"/rpc?q=a\x7fb&v=" + testKey,
+		"/rpc/a\tb/" + testKey,
+		"/rpc/a\x01b/" + testKey + "?v=1",
 	} {
-		require.Contains(t, RedactSecrets(in), `"https://rpc.example.com/[redacted]`, in)
+		t.Run(strconv.Quote(target), func(t *testing.T) {
+			_, err := server.Client().Get(server.URL + target)
+			require.Error(t, err)
+			text := err.Error()
+			quoted := strconv.Quote(target)
+			require.Contains(t, text, quoted[1:len(quoted)-1], "Go writes the url escaped")
+			redacted := RedactSecrets(text)
+			require.Contains(t, redacted, ` "`+server.URL+RedactedURLMark+`": `)
+			require.NotContains(t, redacted, testKey)
+			require.NotContains(t, ReplaceURLs(text, "[address]"), testKey, "a reply's text drops the whole url")
+		})
+	}
+
+	for _, tc := range []struct{ name, in, want string }{
+		{
+			"scheme-less, in a query",
+			`dial rpc.example.com:26657/rpc?q=a\u200bb&v=KEY123SECRET failed`,
+			`dial rpc.example.com:26657/[redacted] failed`,
+		},
+		{
+			"scheme-less, in a path",
+			`dial rpc.example.com:26657/rpc/a\tb/KEY123SECRET failed`,
+			`dial rpc.example.com:26657/[redacted] failed`,
+		},
+		{
+			"each escape",
+			`"https://rpc.example.com/rpc/\a\b\f\n\r\t\v\x00\u00a0\U0010ffff?q=\a\b\f\n\r\t\v\x00\u00a0\U0010ffff&v=KEY123SECRET"`,
+			`"https://rpc.example.com/[redacted]"`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, RedactSecrets(tc.in))
+		})
+	}
+}
+
+// A "://" past a url's start, in its path or query, raw or in a value in quotes, starts no scheme:
+// the url is written up to its host all the same.
+func TestRedactSecrets_ASchemeInsideAURLStartsNoScheme(t *testing.T) {
+	withConfiguredSecrets(t)
+	for _, tc := range []struct{ name, in, want string }{
+		{
+			"a key in the path, then a value in escaped quotes with a scheme",
+			`node.example.com/v2/KEY123SECRET?q=\"a://b\"`,
+			`node.example.com/[redacted]`,
+		},
+		{
+			"a key in the query, then a value in escaped quotes with a scheme",
+			`node.example.com?apikey=KEY123SECRET&q=\"a://b\"`,
+			`node.example.com/[redacted]`,
+		},
+		{
+			"a value in escaped quotes that is a url, in text",
+			`dial node.example.com:443/KEY123SECRET?q=\"https://x.example.com\" failed`,
+			`dial node.example.com:443/[redacted] failed`,
+		},
+		{
+			"a query value that is a url",
+			`node.example.com/v2/KEY123SECRET?cb=https://x.example.com`,
+			`node.example.com/[redacted]`,
+		},
+		{
+			"a value in raw quotes with a scheme",
+			`node.example.com/v2/KEY123SECRET?q="a://b"`,
+			`node.example.com/[redacted]`,
+		},
+		{
+			"a scheme in the path",
+			`node.example.com/a://b/KEY123SECRET`,
+			`node.example.com/[redacted]`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, RedactSecrets(tc.in))
+		})
+	}
+}
+
+// A url inside a query value in quotes, raw or escaped, is redacted on its own, and the value is
+// still read whole, along with the query past it.
+func TestRedactSecrets_AURLInsideAQuotedQueryValue(t *testing.T) {
+	withConfiguredSecrets(t)
+	for _, tc := range []struct{ name, in, want string }{
+		{
+			"raw quotes",
+			`localhost:8080?q="https://x.example.com/p"&k=KEY123SECRET`,
+			`localhost:8080/[redacted]`,
+		},
+		{
+			"escaped quotes",
+			`localhost:8080?q=\"https://x.example.com/p\"&k=KEY123SECRET`,
+			`localhost:8080/[redacted]`,
+		},
+		{
+			"an escape in the inner url",
+			`localhost:8080?q="https://x.example.com/a\tb"&k=KEY123SECRET`,
+			`localhost:8080/[redacted]`,
+		},
+		{
+			"in text",
+			`dial rpc.example.com:26657/rpc?q="https://x.example.com/v2/p"&v=KEY123SECRET failed`,
+			`dial rpc.example.com:26657/[redacted] failed`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, RedactSecrets(tc.in))
+		})
+	}
+}
+
+// A gRPC method path reads as a scheme-less url, its dotted service name as a host, so its method
+// part is redacted, with a "/" before it or not.
+func TestRedactSecrets_AGRPCMethodPathReadsAsAURL(t *testing.T) {
+	withConfiguredSecrets(t)
+	for _, tc := range []struct{ in, want string }{
+		{"Method /pkg.v1.Service/Method is not allowed", "Method /pkg.v1.Service/[redacted] is not allowed"},
+		{"Method pkg.v1.Service/Method is not allowed", "Method pkg.v1.Service/[redacted] is not allowed"},
+		{"/cosmos.bank.v1beta1.Query/AllBalances", "/cosmos.bank.v1beta1.Query/[redacted]"},
+		{"cosmos.bank.v1beta1.Query/AllBalances", "cosmos.bank.v1beta1.Query/[redacted]"},
+		{`unknown method "/grpc.health.v1.Health/Check"`, `unknown method "/grpc.health.v1.Health/[redacted]"`},
+	} {
+		require.Equal(t, tc.want, RedactSecrets(tc.in), tc.in)
 	}
 }
