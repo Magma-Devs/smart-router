@@ -41,7 +41,7 @@ func refuseGRPCConfigs(static, backup []*routersession.RPCStaticProviderEndpoint
 		utils.FormatWarning("running a gRPC node url other than its grpc-config reads", nil,
 			utils.LogAttr("chainID", warning.ChainID),
 			utils.LogAttr("provider", warning.Provider),
-			utils.LogAttr("url", warning.URL),
+			utils.LogAttr("endpoint", warning.Endpoint),
 			utils.LogAttr("reason", warning.Reason),
 		)
 	}
@@ -49,7 +49,7 @@ func refuseGRPCConfigs(static, backup []*routersession.RPCStaticProviderEndpoint
 		utils.FormatError("refusing a gRPC node url for its grpc-config; the chain is served from its other urls", nil,
 			utils.LogAttr("chainID", refusal.ChainID),
 			utils.LogAttr("provider", refusal.Provider),
-			utils.LogAttr("url", refusal.URL),
+			utils.LogAttr("endpoint", refusal.Endpoint),
 			utils.LogAttr("reason", refusal.Reason),
 			utils.LogAttr("hint", "give the url a valid descriptor-source, descriptor-set-path and reflection-timeout"),
 		)

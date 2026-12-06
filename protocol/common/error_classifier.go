@@ -1649,6 +1649,15 @@ func RedactSocketAddresses(text string) string {
 	return socketAddressInText.ReplaceAllString(text, "[address]")
 }
 
+// RedactAddresses is the text of an error the router writes into its own reply: each url, its host
+// included, and each IP address with its port, the node's and the router's own, become "[address]",
+// and every other secret is withheld (utils.RedactSecrets). The reply names no address at all
+// (MAG-5200): Router-Provider-Address names the providers that were tried, and the router's log
+// keeps the full text under Router-Guid. The urls go first, whole, so a key in one goes with it.
+func RedactAddresses(text string) string {
+	return RedactSocketAddresses(utils.RedactSecrets(utils.ReplaceURLs(text, "[address]")))
+}
+
 // RedactNodeAddress replaces the address of the node at nodeURL in text with "[address]": the url's
 // host where text names the node by it (nodeHostInText), with its port when one follows, and each
 // IP address with its port (RedactSocketAddresses), which is how a dial names the address a host
@@ -1656,9 +1665,19 @@ func RedactSocketAddresses(text string) string {
 // withheld first (utils.RedactSecrets). A host is matched with or without the dot that ends a fully
 // qualified name, since a dial writes the name as it was configured.
 func RedactNodeAddress(text, nodeURL string) string {
+	return RedactNodeAddressAs(text, nodeURL, "[address]")
+}
+
+// RedactNodeAddressAs is RedactNodeAddress with the node's host written as name, the name the
+// caller gives the node elsewhere. An IP address is still written "[address]": a dial names the
+// router's own end of the connection the same way. A name that holds the host, such as the
+// redacted url `smart-router health` names an inline provider by, leaves the host as it stands:
+// written for the host, it would hold the host again for the next pass to replace.
+func RedactNodeAddressAs(text, nodeURL, name string) string {
 	text = utils.RedactSecrets(text)
-	if host := nodeHostName(nodeURL); host != "" {
-		text = nodeHostInText(host).ReplaceAllString(text, "${1}[address]")
+	if host := nodeHostName(nodeURL); host != "" && !nodeHostInText(host).MatchString(name) {
+		// "$" in a template names a group, so a name's own "$" is written "$$".
+		text = nodeHostInText(host).ReplaceAllString(text, "${1}"+strings.ReplaceAll(name, "$", "$$"))
 	}
 	return RedactSocketAddresses(text)
 }
@@ -1724,20 +1743,49 @@ func nodeHostName(nodeURL string) string {
 // there is nothing to replace. errors.Is and errors.As still reach err, and status.FromError its gRPC
 // code, with the replaced text as the message.
 func WithoutNodeAddress(err error, nodeURL string) error {
+	return WithNodeAddressAs(err, nodeURL, "[address]")
+}
+
+// WithNodeAddressAs is WithoutNodeAddress with the node's host written as name (RedactNodeAddressAs).
+func WithNodeAddressAs(err error, nodeURL, name string) error {
 	if err == nil {
 		return nil
 	}
 	text := err.Error()
-	if redacted := RedactNodeAddress(text, nodeURL); redacted != text {
-		return &nodeAddressRedactedError{text: redacted, cause: err}
+	if redacted := RedactNodeAddressAs(text, nodeURL, name); redacted != text {
+		return &nodeAddressRedactedError{text: redacted, cause: err, nodeURL: nodeURL, name: name}
 	}
 	return err
 }
 
-// nodeAddressRedactedError is an error whose text WithoutNodeAddress replaced.
+// NodeAddressAsIn writes text as the first error in err's chain that WithNodeAddressAs or
+// WithoutNodeAddress replaced names its node: the host as that error's name, an IP address as
+// "[address]". text is returned as is when err's chain holds no such error. A text read from
+// deeper in err's chain, past that error, gets the same names this way.
+func NodeAddressAsIn(err error, text string) string {
+	var named *nodeAddressRedactedError
+	if errors.As(err, &named) {
+		return RedactNodeAddressAs(text, named.nodeURL, named.name)
+	}
+	return text
+}
+
+// NodeNameIn is the name the first error in err's chain that WithNodeAddressAs replaced gives its
+// node, or "" when there is none or it names the node "[address]" (WithoutNodeAddress).
+func NodeNameIn(err error) string {
+	var named *nodeAddressRedactedError
+	if errors.As(err, &named) && named.name != "[address]" {
+		return named.name
+	}
+	return ""
+}
+
+// nodeAddressRedactedError is an error whose text WithNodeAddressAs replaced, naming the node at
+// nodeURL as name.
 type nodeAddressRedactedError struct {
-	text  string
-	cause error
+	text          string
+	cause         error
+	nodeURL, name string
 }
 
 func (e *nodeAddressRedactedError) Error() string { return e.text }

@@ -37,7 +37,8 @@ func TestValidateAcceptEncoding(t *testing.T) {
 		err := nurl.ValidateAcceptEncoding()
 		require.Error(t, err, "accept-encoding %q", bad)
 		require.Contains(t, err.Error(), bad, "the error names the value to fix")
-		require.Contains(t, err.Error(), "solana-mainnet.example.invalid", "and the url it is on")
+		require.Contains(t, err.Error(), URLFingerprint(nurl.Url), "and the url it is on, by its fingerprint")
+		require.NotContains(t, err.Error(), "solana-mainnet", "without the url's host")
 		require.NotContains(t, err.Error(), "SECRETKEY", "without the key in the url's path")
 	}
 }

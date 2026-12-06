@@ -325,7 +325,7 @@ func NewJrpcChainProxy(ctx context.Context, nConns uint, rpcProviderEndpoint rou
 		BaseChainProxy: BaseChainProxy{
 			averageBlockTime: averageBlockTime,
 			NodeUrl:          nodeUrl,
-			ErrorHandler:     newNodeErrorHandler(common.TransportJsonRPC, rpcProviderEndpoint.ChainID, rpcProviderEndpoint.ApiInterface),
+			ErrorHandler:     newNodeErrorHandler(common.TransportJsonRPC, rpcProviderEndpoint.ChainID, rpcProviderEndpoint.ApiInterface).forNode(rpcProviderEndpoint.Name, rpcProviderEndpoint.NodeUrls[0].Url),
 			ChainID:          rpcProviderEndpoint.ChainID,
 		},
 		conn:              nil,
@@ -344,7 +344,8 @@ func (cp *JrpcChainProxy) start(ctx context.Context, nConns uint, nodeUrl common
 		if parseErr == nil && isWs {
 			newUrl := strings.TrimSuffix(nodeUrl.Url, "/") + "/ws"
 			originalUrl := nodeUrl.Url
-			utils.FormatWarning("Failed creating connector for ws, trying to create with /ws path", err, utils.LogAttr("url", nodeUrl.UrlStr()), utils.LogAttr("newUrl", newUrl))
+			utils.FormatWarning("Failed creating connector for ws, trying to create with /ws path", metrics.NodeError(err, "", nodeUrl.Url),
+				utils.LogAttr("endpoint", metrics.NodeLogName("", nodeUrl.Url)), utils.LogAttr("newEndpoint", metrics.NodeLogName("", newUrl)))
 			nodeUrl.Url = newUrl
 			conn, newConnErr := chainproxy.NewConnector(ctx, nConns, nodeUrl)
 			if newConnErr == nil {
@@ -445,7 +446,7 @@ func (cp *JrpcChainProxy) SendNodeMsg(ctx context.Context, chainMessage ChainMes
 	}
 
 	rpcMessage, err := cp.callNodeRPC(ctx, chainMessage, nodeMessage.ID, nodeMessage.Method, nodeMessage.Params, nodeMessage.GetHeaders(), true, nodeMessage.GetDisableErrorHandling(),
-		utils.LogAttr("nodeUrl", cp.NodeUrl.UrlStr()))
+		utils.LogAttr("endpoint", metrics.NodeLogName("", cp.NodeUrl.Url)))
 	if err != nil {
 		return nil, err
 	}

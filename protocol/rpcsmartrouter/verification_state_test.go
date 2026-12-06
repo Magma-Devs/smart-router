@@ -39,8 +39,12 @@ func verificationLogLines(t *testing.T, provider string) []map[string]any {
 // (MAG-4505 comment 30715: "one error log line when a check starts failing, one info line
 // when it passes again").
 func TestTrackFailures_LogsEachTransitionOnce(t *testing.T) {
+	requireLogStateRestored(t, "each transition", testTrackFailures_LogsEachTransitionOnce)
+}
+
+func testTrackFailures_LogsEachTransitionOnce(t *testing.T) {
 	utils.EnableDebugLogBuffer(1000)
-	defer utils.ClearDebugLogBuffer()
+	t.Cleanup(utils.DisableDebugLogBuffer)
 	utils.ClearDebugLogBuffer()
 	const provider = "track-logs-provider"
 	inputs := &chainReverifyInputs{rpcEndpoint: bootTestEndpoint()}
@@ -83,8 +87,12 @@ func TestTrackFailures_LogsEachTransitionOnce(t *testing.T) {
 // start; an archive check that it passes when it is back passes again then, counted
 // from its own start.
 func TestTrackFailures_AProviderOutOfThePairingPassesNothingItFailed(t *testing.T) {
+	requireLogStateRestored(t, "a provider out of the pairing", testTrackFailures_AProviderOutOfThePairingPassesNothingItFailed)
+}
+
+func testTrackFailures_AProviderOutOfThePairingPassesNothingItFailed(t *testing.T) {
 	utils.EnableDebugLogBuffer(1000)
-	defer utils.ClearDebugLogBuffer()
+	t.Cleanup(utils.DisableDebugLogBuffer)
 	utils.ClearDebugLogBuffer()
 	const provider = "track-held-provider"
 	inputs := &chainReverifyInputs{rpcEndpoint: bootTestEndpoint()}

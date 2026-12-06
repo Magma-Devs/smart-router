@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/magma-Devs/smart-router/protocol/endpointstate"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	"github.com/magma-Devs/smart-router/utils"
 )
@@ -243,7 +244,7 @@ func runHeadStallStep(
 		state.clearKept(g.url)
 		first := released[0]
 		utils.FormatInfo("head-stalled "+why, append([]utils.Attribute{
-			utils.LogAttr("endpoint", g.url),
+			utils.LogAttr("endpoint", metrics.NodeLogName(first.ProviderAddress, g.url)),
 			utils.LogAttr("provider", first.ProviderAddress),
 			utils.LogAttr("backup", first.Backup),
 			utils.LogAttr("entries", len(released)),
@@ -351,7 +352,7 @@ func runHeadStallStep(
 			if state.markKept(g.url) {
 				res.kept++
 				utils.FormatInfo("head-stalled kept by never-empty", append([]utils.Attribute{
-					utils.LogAttr("endpoint", g.url),
+					utils.LogAttr("endpoint", metrics.NodeLogName(pending[0].ProviderAddress, g.url)),
 					utils.LogAttr("provider", pending[0].ProviderAddress),
 					utils.LogAttr("backup", pending[0].Backup),
 					utils.LogAttr("block", obs.HighestBlockSeen),
@@ -376,7 +377,7 @@ func runHeadStallStep(
 		}
 		res.added++
 		utils.FormatInfo("head-stalled added", append([]utils.Attribute{
-			utils.LogAttr("endpoint", g.url),
+			utils.LogAttr("endpoint", metrics.NodeLogName(pending[0].ProviderAddress, g.url)),
 			utils.LogAttr("provider", pending[0].ProviderAddress),
 			utils.LogAttr("backup", pending[0].Backup),
 			utils.LogAttr("entries", len(pending)),
