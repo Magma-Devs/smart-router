@@ -1762,6 +1762,7 @@ func buildDebugMux(deps debugMuxDeps) *http.ServeMux {
 				"Initialized":       s.Initialized,
 				"TipFresh":          s.TipFresh,
 				"BaselineFresh":     s.BaselineFresh,
+				"Provisional":       s.Provisional,
 			})
 		}
 		return rows
