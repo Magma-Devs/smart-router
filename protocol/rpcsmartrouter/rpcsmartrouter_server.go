@@ -99,6 +99,9 @@ type RPCSmartRouterServer struct {
 	initialized          atomic.Bool
 	enableSelectionStats bool // feature flag to enable selection stats header
 
+	// openRelays counts the client relays in SendParsedRelay, for router_shutdown.
+	openRelays atomic.Int64
+
 	// Optional read-only secondary cache tier (docs/SECONDARY-CACHE.md);
 	// nil when unconfigured. Typed as the narrow CacheReader so SetEntry/Flush are
 	// compile-time errors — read-only is structural, not conventional.
@@ -2356,6 +2359,9 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 	}
 
 	relaySentTime := time.Now()
+
+	rpcss.openRelays.Add(1)
+	defer rpcss.openRelays.Add(-1)
 
 	// Every return below ends the relay, so the event is written once, here, from what it returned.
 	// cause is the error the relay's processing ended with, before the unclear-write substitution.

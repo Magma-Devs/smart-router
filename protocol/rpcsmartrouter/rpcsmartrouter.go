@@ -22,7 +22,6 @@ import (
 	"maps"
 	"math"
 	"net/http"
-	"os/signal"
 	"reflect"
 	"slices"
 	"sort"
@@ -30,7 +29,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	cachecore "github.com/magma-Devs/smart-router/ecosystem/cache/core"
@@ -457,11 +455,16 @@ func (rpsr *RPCSmartRouter) Start(ctx context.Context, options *rpcSmartRouterSt
 	return nil
 }
 
-func (rpsr *RPCSmartRouter) Stop(shutdownGracePeriod time.Duration) {
+// Stop drains the client-facing listeners within shutdownGracePeriod, calls onDrained with what
+// router_shutdown reports of the drain, then closes the upstream connections, the cache client and
+// the usage sink.
+func (rpsr *RPCSmartRouter) Stop(shutdownGracePeriod time.Duration, onDrained func(routerDrain)) {
 	utils.FormatInfo("RPCSmartRouter: shutdown signal received, draining",
 		utils.LogAttr("gracePeriod", shutdownGracePeriod),
 	)
 
+	drain := routerDrain{deadline: shutdownGracePeriod, atStop: rpsr.openWork()}
+	drainStart := time.Now()
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), shutdownGracePeriod)
 	defer cancelShutdown()
 
@@ -483,6 +486,12 @@ func (rpsr *RPCSmartRouter) Stop(shutdownGracePeriod time.Duration) {
 		}(key, server)
 	}
 	drainWG.Wait()
+	// Read before Phase 2, which releases every subscription, and before the closes below spend
+	// the rest of the deadline.
+	drain.duration = time.Since(drainStart)
+	drain.completed = shutdownCtx.Err() == nil
+	drain.afterDrain = rpsr.openWork()
+	onDrained(drain)
 
 	// Phase 2: close upstream connections (provider WS pools, gRPC streaming pools).
 	// This must run AFTER Phase 1 so in-flight relays don't lose their pools mid-call.
@@ -3136,10 +3145,9 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 	// silently accepting traffic it cannot serve.
 	// The boot checks' errors are the router's own, counted with source="boot" (MAG-5598).
 	bootCtx := common.WithErrorSource(ctx, common.ErrorSourceBoot)
-	failedStaticSet, failedStaticEndpoints := validateProviderTier(
-		bootCtx, relevantStaticProviderList, rpcEndpoint, chainParser, reverifyTierStatic, nil, recordAdmission)
-	failedBackupSet, failedBackupEndpoints := validateProviderTier(
-		bootCtx, relevantBackupProviderList, rpcEndpoint, chainParser, reverifyTierBackup, nil, recordAdmission)
+	// verification_end reports the run (docs/VERIFICATION-END-EVENT.md).
+	failedStaticSet, failedStaticEndpoints, failedBackupSet, failedBackupEndpoints := verifyProvidersAtStartup(
+		bootCtx, relevantStaticProviderList, relevantBackupProviderList, rpcEndpoint, chainParser, recordAdmission)
 
 	healthyStaticCount := len(relevantStaticProviderList) - len(failedStaticSet)
 	healthyBackupCount := len(relevantBackupProviderList) - len(failedBackupSet)
@@ -3503,10 +3511,17 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 			return nil
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
+			// router_shutdown's uptime counts from here, and a FATAL line or a panic on this goroutine
+			// from here on writes it.
+			shutdownReport := newRouterShutdownReport(time.Now())
+			defer shutdownReport.writeOnPanic()
+			restoreFatalLine := shutdownReport.writeBeforeFatalLine()
+			defer restoreFatalLine()
+
 			utils.FormatInfo(common.ProcessStartLogText)
 			common.ValidateAndCapMinRelayTimeout()
 
-			ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+			ctx, cancel := notifyStopSignals(context.Background())
 			defer cancel()
 
 			var err error
@@ -3968,13 +3983,7 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 				return err
 			}
 
-			<-ctx.Done()
-			// Restore default signal handling so a second SIGINT/SIGTERM during
-			// the drain phase force-terminates the process instead of being
-			// swallowed by NotifyContext.
-			cancel()
-			rpcSmartRouter.Stop(consumerPropagatedFlags.ShutdownGracePeriod)
-
+			shutdownReport.stopOnSignal(ctx, cancel, &rpcSmartRouter, consumerPropagatedFlags.ShutdownGracePeriod)
 			return nil
 		},
 	}
@@ -4861,7 +4870,7 @@ func (rpsr *RPCSmartRouter) readmitRecoveredProviders(
 		{reverifyTierBackup, recoveredBackup},
 	} {
 		for _, p := range tier.recovered {
-			utils.FormatInfo("[+] provider re-registered successfully",
+			utils.FormatDebug("[+] provider re-registered successfully",
 				utils.LogAttr("chain", rpcEndpoint.ChainID),
 				utils.LogAttr("tier", tier.name.String()),
 				utils.LogAttr("provider", p.Name),
