@@ -235,6 +235,12 @@ type subscriptionEndpoints struct {
 	// can tell, before its first selection; nil reports none.
 	refusing func(url string) bool
 
+	// heldOffForSubscriptions reports a url held off for subscriptions alone, after its node said it
+	// serves as many subscribing clients as it allows. The join question reads it (usableURLBefore),
+	// under the manager's lock, so it takes none of its own. Set by a manager that keeps such a
+	// hold-off; nil reports none.
+	heldOffForSubscriptions func(url string) bool
+
 	// The tiers are mutable: SetEndpoints swaps them (copy-on-write) whenever the live
 	// pairing changes, so a provider that was down at boot joins the tier once it recovers.
 	// Guarded by tiersLock — read them via endpointsSnapshot, never directly, or selection
@@ -307,9 +313,10 @@ func (se *subscriptionEndpoints) rankURLs(byURL map[string]*common.NodeUrl) map[
 
 // usableURLBefore reports whether selection's walk reaches a usable url before url: one in either
 // tier, ranked in rotation, and not held off after a 429. A new subscription would be opened
-// there, so a live subscription on url takes no new client, which opens one of its own instead
-// (MAG-5405). The clients the subscription has stay on it: moving a live subscription is
-// separate work.
+// there, so a live subscription on url is not the one a client arriving now is placed on: the
+// client is still served by it at once, and a replacement is opened on the usable url in the
+// background (joinAtOnce, MAG-5405). The clients the subscription has stay on it: moving a live
+// subscription is separate work.
 //
 // That is the case for a url out of rotation (switched off after node errors, or head-stalled)
 // while a usable url is left: the managers look for a matching live subscription before they
@@ -320,7 +327,9 @@ func (se *subscriptionEndpoints) rankURLs(byURL map[string]*common.NodeUrl) map[
 // every later client of its feed to the backup for as long as anyone held it.
 //
 // A url held off after a 429 is not usable: while a live subscription is left elsewhere, a client
-// joins it rather than send the url the attempt it asked to be spared. When no usable url comes
+// joins it rather than send the url the attempt it asked to be spared. Nor is a url held off for
+// subscriptions alone (heldOffForSubscriptions), after its node said it serves as many subscribing
+// clients as it allows: a subscribe sent there is refused. When no usable url comes
 // before url, the client joins, wherever url ranks: with nothing usable in rotation, a live
 // subscription is the last chance, a node behind the chain or one that kept failing beats no
 // subscription at all, and a join sends nothing upstream.
@@ -345,12 +354,25 @@ func (se *subscriptionEndpoints) usableURLBefore(url string) bool {
 			break
 		}
 		for _, ep := range endpoints {
-			if ep.Url != url && (*lendRank)(ep.Url) == inRotationRank && !registry.HeldOff(ep.Url, ep.Url) {
+			if ep.Url != url && (*lendRank)(ep.Url) == inRotationRank && !registry.HeldOff(ep.Url, ep.Url) &&
+				(se.heldOffForSubscriptions == nil || !se.heldOffForSubscriptions(ep.Url)) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// takesAReplacement reports whether a subscription opened in the background for a feed whose live
+// subscriptions are all displaced may go on url (replaceInBackground): a url in rotation that a
+// client arriving now would be placed on (no usable url before it), not held off, and not refusing
+// subscriptions. Never a url out of rotation: a live subscription already serves as the last
+// chance there, and a second one would only add a node's worth of load.
+func (se *subscriptionEndpoints) takesAReplacement(url string) bool {
+	if se.rankOf(url) != inRotationRank || se.usableURLBefore(url) || se.holdoffs().HeldOff(url, url) {
+		return false
+	}
+	return se.refusing == nil || !se.refusing(url)
 }
 
 // takesNewClients reports whether a live subscription on url takes a client arriving now: no
@@ -359,11 +381,11 @@ func (se *subscriptionEndpoints) takesNewClients(url string) bool {
 	return !se.usableURLBefore(url)
 }
 
-// joinableNow returns the live subscription a client arriving now joins, found false when it is
-// to open one of its own: among the live subscriptions for its params that take new clients, the
-// one whose url selection's walk reaches first. joinable, the one the manager offers by default,
-// is listed first, so it wins a tie: the walk does not tell apart two urls at the same place in
-// it, and the joinable one is the newest.
+// joinableNow returns the live subscription a client arriving now joins, found false when none
+// takes new clients (joinAtOnce then serves the client): among the live subscriptions for its
+// params that take new clients, the one whose url selection's walk reaches first. joinable, the
+// one the manager offers by default, is listed first, so it wins a tie: the walk does not tell
+// apart two urls at the same place in it, and the joinable one is the newest.
 func joinableNow[S comparable](se *subscriptionEndpoints, joinable S, live []S, urlOf func(S) string) (S, bool) {
 	var none S
 	candidates := live

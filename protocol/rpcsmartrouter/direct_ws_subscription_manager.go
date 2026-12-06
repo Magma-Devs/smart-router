@@ -289,6 +289,10 @@ type DirectWSSubscriptionManager struct {
 	// Pending subscriptions for deduplication
 	pendingSubscriptions map[string]*pendingSubscriptionsBroadcastManager
 
+	// closed is set by Close, so a replacement whose open ends after it registers nothing
+	// (replaceInBackground). Guarded by lock.
+	closed bool
+
 	// endErrors holds why the manager ended a subscription of a connection, keyed by client key:
 	// chainlib.ErrSubscriptionClientTooSlow when dropSlowClient dropped the client, and
 	// chainlib.ErrSubscriptionUpstreamLost when the router gave the subscription up
@@ -420,6 +424,7 @@ func NewDirectWSSubscriptionManager(
 		opening:         make(map[string]int),
 	}
 	dwsm.refusing = dwsm.refusesSubscription
+	dwsm.heldOffForSubscriptions = func(url string) bool { return dwsm.subscriptionHoldoffs().HeldOff(url, url) }
 	return dwsm
 }
 
@@ -557,8 +562,9 @@ func (dwsm *DirectWSSubscriptionManager) performCleanup() {
 		// Note: We can't check if SafeChannelSender is closed directly,
 		// so we rely on the subscription context and client disconnect handlers
 
-		// If no clients left, close the subscription
-		if len(activeSub.connectedClients) == 0 {
+		// If no clients left, close the subscription, unless it is a replacement kept for the
+		// next client of a feed whose clients are still on a displaced subscription.
+		if len(activeSub.connectedClients) == 0 && !dwsm.keepsForClientsLocked(activeSub) {
 			utils.FormatDebug("DirectWS: cleaning up subscription with no clients",
 				utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
 			)
@@ -1247,44 +1253,47 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 		return existingReply, nil, nil
 	}
 
-	// Handle pending subscriptions (another client is creating the same subscription).
-	// The wait ends with this client's context, as the gRPC manager's does: the creator's
-	// subscribe can take as long as a dial and the node's answer, and a client that left
-	// meanwhile has nothing to join. The channel is buffered, so the creator's settle does
-	// not block on a waiter that is gone.
+	// No live subscription for these params takes new clients, but one may still be live: on a url
+	// selection's walk reaches after a usable one. The client joins it at once, as main did, and the
+	// replacement is opened in the background (joinAtOnce).
+	if joinedReply := dwsm.joinAtOnce(ctx, hashedParams, clientKey, holder, safeChannelSender, requestID, subscriptionParams, subscribeMethod, unsubscribeMethod, isWrite); joinedReply != nil {
+		return joinedReply, repliesChannel, nil
+	}
+
+	// Handle pending subscriptions (another client is creating the same subscription, or a
+	// replacement is being opened, replaceInBackground). The wait ends with this client's context,
+	// as the gRPC manager's does: the creator's subscribe can take as long as a dial and the node's
+	// answer, and a client that left meanwhile has nothing to join. The channel is buffered, so the
+	// creator's settle does not block on a waiter that is gone.
+	//
+	// Only a client with no live subscription to join waits: one with a live subscription joined it
+	// at once above. Once the open ends, whatever it came to, the client looks again: for a
+	// subscription that takes new clients, then for any live one to join at once, and with none, it
+	// tries for itself.
 	for {
 		pendingChan, foundPending := dwsm.checkAndAddPendingSubscription(hashedParams)
-		if foundPending {
-			utils.FormatTrace("DirectWS: waiting for pending subscription")
-			var lookAgain bool
-			select {
-			case lookAgain = <-pendingChan:
-			case <-ctx.Done():
-				dwsm.metricsManager.SetFailedWsSubscriptionRequestMetric(dwsm.chainID, dwsm.apiInterface)
-				return nil, nil, ctx.Err()
-			}
-			if lookAgain {
-				existingReply, joined := dwsm.checkForActiveSubscriptionAndConnect(ctx, hashedParams, clientKey, holder, safeChannelSender, requestID)
-				if existingReply != nil {
-					if joined {
-						return existingReply, repliesChannel, nil
-					}
-					safeChannelSender.Close()
-					return existingReply, nil, nil
-				}
-			} else if joinedReply := dwsm.joinLastChance(ctx, hashedParams, clientKey, holder, safeChannelSender, requestID); joinedReply != nil {
-				// The creator could not open a subscription on the url in rotation, and joined a live
-				// one instead (openFailed). A client that waited on it does the same rather than
-				// repeat the attempt: each waiter repeating it queued the clients one attempt apart, a
-				// dial timeout each for a url that hangs (MAG-5405). With none live, it tries for
-				// itself, as before.
-				return joinedReply, repliesChannel, nil
-			}
-			// Failed, retry
-			utils.FormatDebug("DirectWS: pending subscription failed, retrying")
-		} else {
+		if !foundPending {
 			break
 		}
+		utils.FormatTrace("DirectWS: waiting for pending subscription")
+		select {
+		case <-pendingChan:
+		case <-ctx.Done():
+			dwsm.metricsManager.SetFailedWsSubscriptionRequestMetric(dwsm.chainID, dwsm.apiInterface)
+			return nil, nil, ctx.Err()
+		}
+		existingReply, joined := dwsm.checkForActiveSubscriptionAndConnect(ctx, hashedParams, clientKey, holder, safeChannelSender, requestID)
+		if existingReply != nil {
+			if joined {
+				return existingReply, repliesChannel, nil
+			}
+			safeChannelSender.Close()
+			return existingReply, nil, nil
+		}
+		if joinedReply := dwsm.joinAtOnce(ctx, hashedParams, clientKey, holder, safeChannelSender, requestID, subscriptionParams, subscribeMethod, unsubscribeMethod, isWrite); joinedReply != nil {
+			return joinedReply, repliesChannel, nil
+		}
+		utils.FormatDebug("DirectWS: pending subscription left nothing to join, retrying")
 	}
 
 	// No active subscription found, create new one
@@ -1318,24 +1327,17 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 	// selection chose it. Nothing was sent (ErrNoFreeUpstreamConnection), so the walk moves on, as it
 	// does past any attempt that sent nothing, a write's included, and selection leaves the url out
 	// as one this subscribe tried.
-	var (
-		pool        *UpstreamWSPool
-		conn        *UpstreamWSConnection
-		upstreamSub *rpcclient.ClientSubscription
-		firstMsg    *rpcclient.JsonrpcMessage
-		msgChan     chan *rpcclient.JsonrpcMessage
-	)
+	var opened upstreamOpen
 	firstURL := selectedEndpoint.Url
 	liveOnURL := false
 	var lastAttemptErr error
 	selectedEndpoint, err = dwsm.subscribeWithFailover(ctx, clientKey, selectedEndpoint, isWrite, func(_ context.Context, endpoint *common.NodeUrl) (err error) {
-		// The walk moves on past a url that could not take the subscription, and a url it moves to
-		// can hold a live subscription for these params already: a displaced one, on the url out of
-		// rotation the walk reaches once the ones in rotation failed. A second one there would be a
+		// A client walks only for params that had no live subscription when it arrived (joinAtOnce),
+		// but one can open meanwhile, another client's or a replacement, and the walk, moving on past a
+		// url that could not take the subscription, can reach its url. A second one there would be a
 		// second subscription on one node for one feed. So the walk ends there, sending nothing, and the
-		// client takes the last chance, as a failed open does (openFailed): it joins the live subscription
-		// selection's walk reaches first, which stays displaced, so the next client tries the url in
-		// rotation again (MAG-5405). Nothing was sent, so the attempt records nothing.
+		// client joins a live subscription, as a failed open does (openFailed). Nothing was sent, so the
+		// attempt records nothing.
 		if endpoint.Url != firstURL && dwsm.liveSubscriptionIsOn(hashedParams, endpoint.Url) {
 			liveOnURL = true
 			return nil
@@ -1345,71 +1347,8 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 				lastAttemptErr = err
 			}
 		}()
-		utils.FormatTrace("DirectWS: creating new upstream subscription",
-			utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
-			utils.LogAttr("endpoint", dwsm.endpointNames.logName(endpoint.Url)),
-		)
-		startTime := time.Now()
-		// relay_end names the endpoint by provider, so the error it records, and the one this
-		// attempt returns, which the client's connection logs, name the node so too: its host as
-		// the provider's name and an IP address as [address] (common.WithNodeAddressAs). The client
-		// is answered with the router's own sentence. The failure is scored on the error as the dial
-		// or the node gave it.
-		name := dwsm.endpointNames.name(endpoint.Url)
-		defer func() { err = common.WithNodeAddressAs(err, endpoint.Url, name) }()
-
-		// Get or create upstream pool for the endpoint
-		pool = dwsm.GetOrCreatePool(endpoint)
-
-		// One budget for the attempt, the pool's dial timeout: the dial, which the timeout bounds
-		// from the dial's start, and then the node's answer to the subscribe, which gets what the dial
-		// left and has no budget of its own. A node that took the connection and never answered would
-		// otherwise hold this client, and every client waiting on it, for as long as its socket lasts,
-		// the ingress's frame context having no deadline. Spent, the attempt fails: the walk moves on,
-		// and once it ends the client takes the last chance (openFailed).
-		deadline := time.Now().Add(pool.dialTimeout)
-
-		// Get a connection, with this subscription's slot counted on it already (see
-		// ReserveConnectionForSubscription); every failure below releases the slot.
-		conn, err = pool.ReserveConnectionForSubscription(ctx)
-		if err != nil {
-			dwsm.noteSubscribeFailure(endpoint.Url, err)
-			// A subscribe the router refused itself sent nothing, so its record names no upstream.
-			if !subscribeNeverSent(err) {
-				chainlib.SubscriptionUpstreamFrom(ctx).Sent(name, startTime, time.Since(startTime), common.WithNodeAddressAs(err, endpoint.Url, name))
-			}
-			// No connection, so the subscribe was never sent: a write may go to the next endpoint.
-			return attemptNotSent(fmt.Errorf("failed to get WebSocket connection: %w", err))
-		}
-
-		// Create upstream subscription
-		// Within the attempt's budget (subscribeWithin), which releases the slot on every failure.
-		upstreamSub, firstMsg, msgChan, err = dwsm.subscribeWithin(ctx, deadline, pool, conn, subscriptionParams, subscribeMethod, unsubscribeMethod)
-		if err == nil || !subscribeNeverSent(err) {
-			// The url and name go with the error, so relay_end also names the node so in the node's
-			// answer it quotes (subscriptionAnswerText).
-			chainlib.SubscriptionUpstreamFrom(ctx).Sent(name, startTime, time.Since(startTime), withSubscriptionEndpoint(common.WithNodeAddressAs(err, endpoint.Url, name), endpoint.Url, name))
-		}
-		if err != nil {
-			dwsm.countRefusedSubscribe(subscribeMethod, isWrite, err)
-			dwsm.noteSubscribeFailure(endpoint.Url, err)
-			err = fmt.Errorf("failed to create upstream subscription: %w", err)
-			if subscribeNeverSent(err) {
-				// The router gave up before sending anything: a write may go to the next endpoint.
-				return attemptNotSent(err)
-			}
-			return err
-		}
-
-		// Report success to optimizer. The endpoint answered, so any standing rate-limit
-		// hold-off for it is stale, and so is one for subscriptions alone.
-		dwsm.holdoffs().RecordAnswer(endpoint.Url, endpoint.Url)
-		dwsm.subscriptionHoldoffs().RecordAnswer(endpoint.Url, endpoint.Url)
-		if dwsm.optimizer != nil {
-			latency := time.Since(startTime)
-			dwsm.optimizer.AppendRelayData(endpoint.Url, latency, 1, 0) // cu=1, syncBlock=0 (unknown)
-		}
-		return nil
+		opened, err = dwsm.subscribeAttempt(ctx, endpoint, hashedParams, subscriptionParams, subscribeMethod, unsubscribeMethod, isWrite)
+		return err
 	})
 	if err != nil {
 		return dwsm.openFailed(ctx, hashedParams, clientKey, holder, safeChannelSender, repliesChannel, requestID, err)
@@ -1417,6 +1356,7 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 	if liveOnURL {
 		return dwsm.openFailed(ctx, hashedParams, clientKey, holder, safeChannelSender, repliesChannel, requestID, lastAttemptErr)
 	}
+	pool, conn, upstreamSub, firstMsg, msgChan := opened.pool, opened.conn, opened.sub, opened.firstMsg, opened.msgChan
 
 	// Store sticky session for client affinity
 	// Future subscriptions from this client will use the same endpoint
@@ -1429,24 +1369,16 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 		utils.LogAttr("endpoint", dwsm.endpointNames.logName(selectedEndpoint.Url)),
 	)
 
+	// The record of the subscription, which the client is attached to below. Its lifetime belongs
+	// to the manager, not to this client (newActiveSubscription).
+	activeSub := dwsm.newActiveSubscription(ctx, hashedParams, subscriptionParams, subscribeMethod, unsubscribeMethod, isWrite, opened)
+
 	// Generate router subscription ID (for EVM deduplication)
 	// For Tendermint, the query string is the identifier, but we still generate
 	// router IDs for internal tracking (not exposed to clients).
 	// The id must be shaped like the one this chain issues, which the node just told us.
-	numericIDs := firstMsg != nil && subscriptionIDsAreNumeric(firstMsg.Result)
-	routerID := dwsm.generateRouterID(clientKey, numericIDs)
-
-	// Extract upstream subscription ID based on API interface
-	// - EVM chains: subscription ID is in the response result (hex string)
-	// - Tendermint: subscription ID is the query parameter from the request
-	upstreamID := dwsm.upstreamSubscriptionID(hashedParams, firstMsg, subscriptionParams)
-	dwsm.idMapper.RegisterMapping(routerID, upstreamID)
-
-	// Store original result for Tendermint (needed when joining clients need the response)
-	var originalResult json.RawMessage
-	if firstMsg != nil && firstMsg.Result != nil {
-		originalResult = firstMsg.Result
-	}
+	routerID := dwsm.generateRouterID(clientKey, activeSub.numericIDs)
+	dwsm.idMapper.RegisterMapping(routerID, activeSub.upstreamID)
 
 	// Create first reply - preserves original format for Tendermint, uses router ID for EVM.
 	// requestID is the client's original JSON-RPC id (extracted at the top of this function);
@@ -1454,11 +1386,12 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 	// non-numeric ids like string UUIDs (JSON-RPC 2.0 §4.2).
 	var firstReplyData []byte
 	if dwsm.rippledConvention() {
-		firstReplyData, err = nodeResultReply(requestID, originalResult)
+		firstReplyData, err = nodeResultReply(requestID, activeSub.originalResult)
 	} else {
-		firstReplyData, err = createSubscriptionReply(routerID, requestID, firstMsg, dwsm.apiInterface, numericIDs)
+		firstReplyData, err = createSubscriptionReply(routerID, requestID, firstMsg, dwsm.apiInterface, activeSub.numericIDs)
 	}
 	if err != nil {
+		activeSub.cancel()
 		upstreamSub.Unsubscribe()
 		pool.NotifySubscriptionRemoved(conn)
 		return dwsm.openFailed(ctx, hashedParams, clientKey, holder, safeChannelSender, repliesChannel, requestID,
@@ -1468,40 +1401,7 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 	firstReply = &pairingtypes.RelayReply{
 		Data: firstReplyData,
 	}
-
-	// The subscription is shared, so its lifetime belongs to the manager, not to the
-	// client that happened to create it: WithoutCancel keeps the request values (GUID)
-	// for log correlation but drops the creator's cancellation. Bound to the creator's
-	// context, the first subscriber closing its socket ended the upstream listener
-	// underneath every client that had joined, and the same rule already holds for
-	// the gRPC manager (MAG-3722). Teardown goes through teardownSubscriptionLocked.
-	subCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-
-	// Store active subscription
-	activeSub := &directActiveSubscription{
-		upstreamPool:         pool,
-		upstreamConnection:   conn, // Track which connection this subscription uses
-		upstreamSubscription: upstreamSub,
-		upstreamID:           upstreamID,
-		clientRouterIDs:      make(map[string]string),
-		// hashedParams and paramsHash are set when the subscription is published, by
-		// registerSubscriptionLocked, which is what chooses its key.
-		subscriptionParams: subscriptionParams, // Store for restoration after reconnect
-		subscribeMethod:    subscribeMethod,    // Store for restoration (eth_subscribe, subscribe, etc.)
-		isWrite:            isWrite,            // Never restore a write subscription, see above
-		unsubscribeMethod:  unsubscribeMethod,  // Resolved from the spec above, for the teardown paths
-		numericIDs:         numericIDs,         // Chain-level, so it outlives any one upstream id
-		connectedClients:   make(map[string]*common.SafeChannelSender[*pairingtypes.RelayReply]),
-		firstReply:         firstReply,
-		originalResult:     originalResult, // Store for Tendermint joining clients
-		ctx:                subCtx,
-		cancel:             cancel,
-		closeSubChan:       make(chan struct{}),
-		messagesChan:       msgChan, // Use the channel from upstream subscription
-	}
-	activeSub.onClientEnd = func(client *subscriptionClient, reason string) {
-		dwsm.writeSubscriptionEnd(activeSub, client, reason)
-	}
+	activeSub.firstReply = firstReply
 	activeSub.attachClientLocked(clientKey, holder, routerID, safeChannelSender)
 	activeSub.noteClientLocked(clientKey, subscriptionClientFrom(ctx), false)
 	// Read while this goroutine still owns activeSub exclusively, for the watcher below.
@@ -1522,14 +1422,14 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 	dwsm.settlePendingSubscription(hashedParams, true)
 
 	// Start listening for upstream messages
-	go dwsm.listenForUpstreamMessages(subCtx, subscriptionKey, activeSub, upstreamSub, msgChan)
+	go dwsm.listenForUpstreamMessages(activeSub.ctx, subscriptionKey, activeSub, upstreamSub, msgChan)
 
 	// Handle client disconnect
 	go dwsm.handleClientDisconnect(ctx, clientKey, subscriptionKey, detached)
 
 	utils.FormatDebug("DirectWS: subscription started",
 		utils.LogAttr("routerID", routerID),
-		utils.LogAttr("upstreamID", upstreamID),
+		utils.LogAttr("upstreamID", activeSub.upstreamID),
 		utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
 	)
 
@@ -2041,8 +1941,9 @@ func (dwsm *DirectWSSubscriptionManager) checkForActiveSubscriptionAndConnect(
 }
 
 // joinableNowLocked returns the live subscription a client arriving with these params joins, or
-// nil when the client is to open one of its own. Whether it may join one is read off that
-// subscription's url when the client arrives, as selection reads a url, never fixed earlier.
+// nil when none takes new clients (joinAtOnce then serves the client). Whether it may join one is
+// read off that subscription's url when the client arrives, as selection reads a url, never fixed
+// earlier.
 //
 // A client is not attached to a subscription on a url selection's walk reaches after a usable url
 // (usableURLBefore): a url out of rotation while one in rotation is left, or a backup url while a
@@ -2119,21 +2020,172 @@ func (dwsm *DirectWSSubscriptionManager) liveSubscriptionIsOn(hashedParams, url 
 	return false
 }
 
-// openFailed ends a client's attempt to open a subscription of its own that failed. Its pending
-// entry is settled first, as failed, so the clients waiting on it take the last chance too rather
-// than repeat the attempt.
+// joinAtOnce attaches a client that has no subscription to join by default (joinableNowLocked:
+// every live subscription for its params is on a url selection's walk reaches after a usable url)
+// to the live one the walk reaches first, displaced or not, and returns its subscribe reply; nil
+// when none is live.
 //
-// Then, when a live subscription for these params is left, displaced or not, the client joins it
-// rather than getting err: the url in rotation could not take the subscription, so the last
-// chance is a url out of rotation, as it is for relay selection, and a node behind the chain beats
-// no subscription at all (MAG-5405). It is the one whose url selection's walk reaches first. A
-// join sends nothing upstream, so it is no further attempt at a node. It stays displaced: the next
-// client tries the url in rotation again.
+// The client is served at once, as main served it, and never waits on a url in rotation while a
+// live subscription can serve it. The error rulebook leaves subscriptions as they are today and
+// sets two guarantees for provider selection: never block traffic while a provider might serve,
+// and never leave a route empty. Opening the client's own subscription first made it wait up to a
+// dial timeout, and its whole socket with it, while the url in rotation failed (MAG-5405).
 //
-// A client that left while its attempt was in flight says nothing about the url, so the clients
-// waiting on it look again instead, and one of them tries the url itself: told the attempt
-// failed, every one of them took the last chance on a url out of rotation while the url in
-// rotation could take the subscription. The client that left is attached to nothing.
+// The url selection would place a new subscription on is given one in the background instead
+// (replaceInBackground): once it is up, the clients that arrive after it join it, while the
+// clients already on the displaced subscription stay, as they always have. Never for a write
+// subscription, which would send the write again.
+func (dwsm *DirectWSSubscriptionManager) joinAtOnce(
+	ctx context.Context,
+	hashedParams string,
+	clientKey string,
+	holder string,
+	safeChannelSender *common.SafeChannelSender[*pairingtypes.RelayReply],
+	requestID json.RawMessage,
+	subscriptionParams []byte,
+	subscribeMethod string,
+	unsubscribeMethod string,
+	isWrite bool,
+) *pairingtypes.RelayReply {
+	dwsm.lock.Lock()
+	joinedReply, joined := dwsm.joinLastChanceLocked(ctx, hashedParams, clientKey, holder, safeChannelSender, requestID)
+	dwsm.lock.Unlock()
+	if joinedReply == nil {
+		return nil
+	}
+	utils.FormatDebug("DirectWS: client joined a displaced subscription at once",
+		utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
+		utils.LogAttr("endpoint", dwsm.endpointNames.logName(upstreamURLOf(joined))),
+	)
+	if !isWrite && dwsm.usableURLBefore(upstreamURLOf(joined)) {
+		dwsm.replaceInBackground(hashedParams, subscriptionParams, subscribeMethod, unsubscribeMethod)
+	}
+	return joinedReply
+}
+
+// replaceInBackground opens a subscription for these params on the url selection places a new one
+// on, with no client waiting on it, and registers it as the one a client arriving with these params
+// joins. One open runs at a time for the params: it registers as their pending open
+// (claimReplacement), so a client with no live subscription to join waits on it as it would on
+// another client's.
+//
+// The walk is selection's own, with no client's affinity, and it opens only on a url a client
+// arriving now would be placed on (replacementGoesOn): never on a url out of rotation, one held off
+// or refusing subscriptions, or one that holds a live subscription for the params already. It ends
+// at the first url that is none of those. Each attempt is booked against its url as a client's is,
+// with no relay record: no client sent it.
+//
+// A replacement no client ever joins is closed by the sweep once its params have no client on any
+// live subscription (keepsForClientsLocked).
+func (dwsm *DirectWSSubscriptionManager) replaceInBackground(hashedParams string, subscriptionParams []byte, subscribeMethod, unsubscribeMethod string) {
+	if !dwsm.claimReplacement(hashedParams) {
+		return
+	}
+	go func() {
+		opened := false
+		defer func() { dwsm.settlePendingSubscription(hashedParams, opened) }()
+		ctx := context.Background()
+
+		endpoint, err := dwsm.selectEndpoint(ctx, "")
+		if err != nil || !dwsm.replacementGoesOn(hashedParams, endpoint.Url) {
+			return
+		}
+		var open upstreamOpen
+		stopped := false
+		endpoint, err = dwsm.subscribeWithFailover(ctx, "", endpoint, false, func(_ context.Context, endpoint *common.NodeUrl) error {
+			if !dwsm.replacementGoesOn(hashedParams, endpoint.Url) {
+				stopped = true
+				return nil
+			}
+			var attemptErr error
+			open, attemptErr = dwsm.subscribeAttempt(ctx, endpoint, hashedParams, subscriptionParams, subscribeMethod, unsubscribeMethod, false)
+			return attemptErr
+		})
+		if err != nil || stopped {
+			utils.FormatDebug("DirectWS: no replacement opened for a displaced subscription",
+				utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
+				utils.LogAttr("reason", fmt.Sprint(err)),
+			)
+			return
+		}
+
+		activeSub := dwsm.newActiveSubscription(ctx, hashedParams, subscriptionParams, subscribeMethod, unsubscribeMethod, false, open)
+		// The reply a joining client falls back to when its own cannot be built
+		// (joinSubscriptionLocked): the node's result, as the subscribe that opened it got it.
+		if data, replyErr := nodeResultReply(json.RawMessage("null"), activeSub.originalResult); replyErr == nil {
+			activeSub.firstReply = &pairingtypes.RelayReply{Data: data}
+		}
+
+		dwsm.lock.Lock()
+		if dwsm.closed {
+			dwsm.lock.Unlock()
+			activeSub.cancel()
+			open.sub.Unsubscribe()
+			open.pool.NotifySubscriptionRemoved(open.conn)
+			return
+		}
+		subscriptionKey := dwsm.registerSubscriptionLocked(hashedParams, activeSub)
+		dwsm.lock.Unlock()
+		dwsm.totalSubscriptions.Add(1)
+		opened = true
+
+		go dwsm.listenForUpstreamMessages(activeSub.ctx, subscriptionKey, activeSub, open.sub, open.msgChan)
+
+		utils.FormatInfo("DirectWS: opened a replacement for a displaced subscription; new clients join it",
+			utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
+			utils.LogAttr("endpoint", dwsm.endpointNames.logName(endpoint.Url)),
+		)
+	}()
+}
+
+// claimReplacement registers a replacement's open as the pending one for these params, and
+// reports false, registering nothing, when an open for them is in flight already (a client's or
+// another replacement's), when a live subscription for them takes new clients now, or once the
+// manager is closed.
+func (dwsm *DirectWSSubscriptionManager) claimReplacement(hashedParams string) bool {
+	dwsm.lock.Lock()
+	defer dwsm.lock.Unlock()
+	if dwsm.closed || dwsm.joinableNowLocked(hashedParams) != nil {
+		return false
+	}
+	if _, pending := dwsm.pendingSubscriptions[hashedParams]; pending {
+		return false
+	}
+	dwsm.pendingSubscriptions[hashedParams] = &pendingSubscriptionsBroadcastManager{}
+	return true
+}
+
+// replacementGoesOn reports whether a replacement for these params may be opened on url: one that
+// takes a replacement (takesAReplacement) and holds no live subscription for the params already.
+func (dwsm *DirectWSSubscriptionManager) replacementGoesOn(hashedParams, url string) bool {
+	return dwsm.takesAReplacement(url) && !dwsm.liveSubscriptionIsOn(hashedParams, url)
+}
+
+// keepsForClientsLocked reports whether the sweep keeps activeSub although no client is on it: it
+// is the subscription a client arriving with its params joins, and another live subscription for
+// its params still has clients. That is a replacement opened in the background
+// (replaceInBackground) that no client has joined yet, kept for the next one. Once its params
+// have no client left anywhere, it goes. Caller holds dwsm.lock.
+func (dwsm *DirectWSSubscriptionManager) keepsForClientsLocked(activeSub *directActiveSubscription) bool {
+	if dwsm.joinableSubscriptions[activeSub.paramsHash] != activeSub {
+		return false
+	}
+	for _, live := range dwsm.liveSubscriptions[activeSub.paramsHash] {
+		if live != activeSub && len(live.connectedClients) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// openFailed ends a client's attempt to open a subscription of its own that failed: one for params
+// that had no live subscription when the client arrived (joinAtOnce). Its pending entry is settled
+// first, and the clients waiting on it look again.
+//
+// Then, when a live subscription for these params is left, one that opened meanwhile, the client
+// joins it rather than getting err: a node behind the chain beats no subscription at all, and a
+// join sends nothing upstream (MAG-5405). It is the one whose url selection's walk reaches first.
+// A client that left while its attempt was in flight is attached to nothing.
 func (dwsm *DirectWSSubscriptionManager) openFailed(
 	ctx context.Context,
 	hashedParams string,
@@ -2167,26 +2219,11 @@ func (dwsm *DirectWSSubscriptionManager) openFailed(
 	return joinedReply, repliesChannel, nil
 }
 
-// joinLastChance attaches the client to the live subscription for these params whose url
-// selection's walk reaches first, displaced or not, and returns its subscribe reply; nil when none
-// is live. It is the last chance when the url in rotation cannot take a subscription: for the
-// client whose attempt failed (openFailed), and for each client that waited on that attempt.
-func (dwsm *DirectWSSubscriptionManager) joinLastChance(
-	ctx context.Context,
-	hashedParams string,
-	clientKey string,
-	holder string,
-	safeChannelSender *common.SafeChannelSender[*pairingtypes.RelayReply],
-	requestID json.RawMessage,
-) *pairingtypes.RelayReply {
-	dwsm.lock.Lock()
-	defer dwsm.lock.Unlock()
-	joinedReply, _ := dwsm.joinLastChanceLocked(ctx, hashedParams, clientKey, holder, safeChannelSender, requestID)
-	return joinedReply
-}
-
-// joinLastChanceLocked is joinLastChance, also returning the subscription joined. Caller holds
-// dwsm.lock.
+// joinLastChanceLocked attaches the client to the live subscription for these params whose url
+// selection's walk reaches first, displaced or not, and returns its subscribe reply and the
+// subscription joined; a nil reply when none is live. It serves a client at once whose params have
+// no subscription that takes new clients (joinAtOnce), and a client whose own open failed
+// (openFailed). Caller holds dwsm.lock.
 func (dwsm *DirectWSSubscriptionManager) joinLastChanceLocked(
 	ctx context.Context,
 	hashedParams string,
@@ -2297,11 +2334,8 @@ func (dwsm *DirectWSSubscriptionManager) checkAndAddPendingSubscription(hashedPa
 }
 
 // settlePendingSubscription reports the creator's outcome to every client waiting on it and
-// retires the entry. lookAgain sends them to look for a subscription to join, and with none to
-// try for themselves: the creator opened one, or joined one on the url selection picked, or its
-// own client left. Otherwise the url in rotation could not take the creator's subscription, and
-// they take the last chance (joinLastChance) rather than repeat the attempt.
-func (dwsm *DirectWSSubscriptionManager) settlePendingSubscription(hashedParams string, lookAgain bool) {
+// retires the entry.
+func (dwsm *DirectWSSubscriptionManager) settlePendingSubscription(hashedParams string, created bool) {
 	dwsm.lock.Lock()
 	defer dwsm.lock.Unlock()
 
@@ -2309,7 +2343,7 @@ func (dwsm *DirectWSSubscriptionManager) settlePendingSubscription(hashedParams 
 	if !found {
 		return
 	}
-	pending.broadcastToChannelList(lookAgain)
+	pending.broadcastToChannelList(created)
 	delete(dwsm.pendingSubscriptions, hashedParams)
 }
 
@@ -2401,18 +2435,19 @@ const (
 // until the client leaves (ctx), whichever comes first. Every failure releases the subscription's
 // slot on conn.
 //
-// The subscribe runs on its own goroutine, not on the client's context. rpcclient forgets a request
-// whose wait ended and drops the answer when it comes, so a subscribe given up on with the client
-// left whatever the node then opened publishing on this connection, every frame dropped, with
-// nothing to end it. When the client stops waiting first, the attempt is abandoned instead:
+// The subscribe runs on its own goroutine, not on the client's context. When the client stops
+// waiting first, or the budget is spent, the attempt is abandoned:
 //
-//   - On a connection that carries nothing else, the connection is closed (discardIfIdle), which
-//     ends everything the node holds on it, and the wait for the answer ends with it.
-//   - On a connection that carries other subscriptions, the connection stays, and the answer is
-//     waited for as long again as the attempt's budget. An answer that comes is ended as a
-//     subscription whose last client left is: the node is told to drop it. Past that, the request
-//     is dropped, so an abandoned subscribe holds its goroutine for one budget at most, and
-//     whatever the node still opens on the connection ends when the connection closes.
+//   - rpcclient ends on the node a subscription whose reply comes after its caller gave up, with the
+//     unsubscribe it was sent with (MAG-6043), so the wait for the answer ends at once. An answer
+//     that came in as the wait ended is ended as a subscription whose last client left is: the node
+//     is told to drop it.
+//   - An XRP Ledger subscribe is sent flat, and rpcclient tells the node nothing for one whose reply
+//     comes late. On a connection that carries nothing else, the connection is closed
+//     (discardIfIdle), which ends everything the node holds on it. On one that carries other
+//     subscriptions, the connection stays, and the answer is waited for as long again as the
+//     attempt's budget; past that, the request is dropped, and whatever the node still opens on the
+//     connection ends when the connection closes.
 //
 // Which of the client and the abandoned attempt has the answer is settled once, by state.
 func (dwsm *DirectWSSubscriptionManager) subscribeWithin(
@@ -2465,6 +2500,15 @@ func (dwsm *DirectWSSubscriptionManager) subscribeWithin(
 	}
 
 	pool.NotifySubscriptionRemoved(conn)
+	if !dwsm.rippledConvention() {
+		// rpcclient ends on the node a subscription whose reply comes after its caller gave up, with
+		// the unsubscribe this subscribe was sent with (MAG-6043), so the wait ends now and the
+		// connection, which other subscriptions may come to share, stays.
+		stopWaiting()
+		return nil, nil, nil, gaveUp
+	}
+	// An XRP Ledger subscribe is sent flat (SubscribeFlat), and rpcclient tells the node nothing for
+	// one whose reply comes late.
 	if pool.discardIfIdle(conn) {
 		stopWaiting()
 	} else {
@@ -2485,6 +2529,163 @@ func (dwsm *DirectWSSubscriptionManager) endUnclaimedSubscription(conn *Upstream
 		numericIDs:      answer.firstMsg != nil && subscriptionIDsAreNumeric(answer.firstMsg.Result),
 	})
 	answer.sub.Unsubscribe()
+}
+
+// newActiveSubscription is the record of a subscription the node just opened (opened), with no
+// client attached yet. The caller attaches the client that opened it, if any, and registers it
+// (registerSubscriptionLocked).
+//
+// The subscription is shared, so its lifetime belongs to the manager, not to the client that
+// happened to create it: WithoutCancel keeps the request values (GUID) for log correlation but
+// drops the creator's cancellation. Bound to the creator's context, the first subscriber closing
+// its socket ended the upstream listener underneath every client that had joined, and the same
+// rule already holds for the gRPC manager (MAG-3722). Teardown goes through
+// teardownSubscriptionLocked.
+func (dwsm *DirectWSSubscriptionManager) newActiveSubscription(
+	ctx context.Context,
+	hashedParams string,
+	subscriptionParams []byte,
+	subscribeMethod string,
+	unsubscribeMethod string,
+	isWrite bool,
+	opened upstreamOpen,
+) *directActiveSubscription {
+	// Extract upstream subscription ID based on API interface
+	// - EVM chains: subscription ID is in the response result (hex string)
+	// - Tendermint: subscription ID is the query parameter from the request
+	upstreamID := dwsm.upstreamSubscriptionID(hashedParams, opened.firstMsg, subscriptionParams)
+
+	// Store original result for Tendermint (needed when joining clients need the response)
+	var originalResult json.RawMessage
+	if opened.firstMsg != nil && opened.firstMsg.Result != nil {
+		originalResult = opened.firstMsg.Result
+	}
+
+	subCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	activeSub := &directActiveSubscription{
+		upstreamPool:         opened.pool,
+		upstreamConnection:   opened.conn, // Track which connection this subscription uses
+		upstreamSubscription: opened.sub,
+		upstreamID:           upstreamID,
+		clientRouterIDs:      make(map[string]string),
+		// hashedParams and paramsHash are set when the subscription is published, by
+		// registerSubscriptionLocked, which is what chooses its key.
+		subscriptionParams: subscriptionParams, // Store for restoration after reconnect
+		subscribeMethod:    subscribeMethod,    // Store for restoration (eth_subscribe, subscribe, etc.)
+		isWrite:            isWrite,            // Never restore a write subscription, see above
+		unsubscribeMethod:  unsubscribeMethod,  // Resolved from the spec above, for the teardown paths
+		// The id shape this chain issues, which the node just told us. Chain-level, so it outlives
+		// any one upstream id.
+		numericIDs:       opened.firstMsg != nil && subscriptionIDsAreNumeric(opened.firstMsg.Result),
+		connectedClients: make(map[string]*common.SafeChannelSender[*pairingtypes.RelayReply]),
+		originalResult:   originalResult, // Store for Tendermint joining clients
+		ctx:              subCtx,
+		cancel:           cancel,
+		closeSubChan:     make(chan struct{}),
+		messagesChan:     opened.msgChan, // Use the channel from upstream subscription
+	}
+	activeSub.onClientEnd = func(client *subscriptionClient, reason string) {
+		dwsm.writeSubscriptionEnd(activeSub, client, reason)
+	}
+	return activeSub
+}
+
+// upstreamOpen is a subscription a node opened for one attempt (subscribeAttempt): the pool and
+// connection it is on, rpcclient's half of it, the node's answer to the subscribe, and the channel
+// its notifications arrive on.
+type upstreamOpen struct {
+	pool     *UpstreamWSPool
+	conn     *UpstreamWSConnection
+	sub      *rpcclient.ClientSubscription
+	firstMsg *rpcclient.JsonrpcMessage
+	msgChan  chan *rpcclient.JsonrpcMessage
+}
+
+// subscribeAttempt sends the subscribe to endpoint, one attempt of a walk (subscribeWithFailover),
+// and reports its outcome against the endpoint: to the relay record on ctx, the optimizer and the
+// hold-offs. A client's own open runs it, and so does a replacement opened in the background
+// (replaceInBackground).
+func (dwsm *DirectWSSubscriptionManager) subscribeAttempt(
+	ctx context.Context,
+	endpoint *common.NodeUrl,
+	hashedParams string,
+	subscriptionParams []byte,
+	subscribeMethod string,
+	unsubscribeMethod string,
+	isWrite bool,
+) (opened upstreamOpen, err error) {
+	utils.FormatTrace("DirectWS: creating new upstream subscription",
+		utils.LogAttr("hashedParams", utils.ToHexString(hashedParams)),
+		utils.LogAttr("endpoint", dwsm.endpointNames.logName(endpoint.Url)),
+	)
+	startTime := time.Now()
+	// relay_end names the endpoint by provider, so the error it records, and the one this
+	// attempt returns, which the client's connection logs, name the node so too: its host as
+	// the provider's name and an IP address as [address] (common.WithNodeAddressAs). The client
+	// is answered with the router's own sentence. The failure is scored on the error as the dial
+	// or the node gave it.
+	name := dwsm.endpointNames.name(endpoint.Url)
+	defer func() { err = common.WithNodeAddressAs(err, endpoint.Url, name) }()
+
+	// Get or create upstream pool for the endpoint
+	pool := dwsm.GetOrCreatePool(endpoint)
+
+	// One budget for the attempt, the pool's dial timeout: the dial, which the timeout bounds
+	// from the dial's start, and then the node's answer to the subscribe, which gets what the dial
+	// left and has no budget of its own. A node that took the connection and never answered would
+	// otherwise hold this client, and every client waiting on it, for as long as its socket lasts,
+	// the ingress's frame context having no deadline. Spent, the attempt fails: the walk moves on,
+	// and once it ends a client's open joins a live subscription if one is left (openFailed), and a
+	// replacement ends (replaceInBackground).
+	deadline := time.Now().Add(pool.dialTimeout)
+
+	// Get a connection, with this subscription's slot counted on it already (see
+	// ReserveConnectionForSubscription); every failure below releases the slot.
+	var conn *UpstreamWSConnection
+	conn, err = pool.ReserveConnectionForSubscription(ctx)
+	if err != nil {
+		dwsm.noteSubscribeFailure(endpoint.Url, err)
+		// A subscribe the router refused itself sent nothing, so its record names no upstream.
+		if !subscribeNeverSent(err) {
+			chainlib.SubscriptionUpstreamFrom(ctx).Sent(name, startTime, time.Since(startTime), common.WithNodeAddressAs(err, endpoint.Url, name))
+		}
+		// No connection, so the subscribe was never sent: a write may go to the next endpoint.
+		return upstreamOpen{}, attemptNotSent(fmt.Errorf("failed to get WebSocket connection: %w", err))
+	}
+
+	// Create upstream subscription
+	// Within the attempt's budget (subscribeWithin), which releases the slot on every failure.
+	var (
+		upstreamSub *rpcclient.ClientSubscription
+		firstMsg    *rpcclient.JsonrpcMessage
+		msgChan     chan *rpcclient.JsonrpcMessage
+	)
+	upstreamSub, firstMsg, msgChan, err = dwsm.subscribeWithin(ctx, deadline, pool, conn, subscriptionParams, subscribeMethod, unsubscribeMethod)
+	if err == nil || !subscribeNeverSent(err) {
+		// The url and name go with the error, so relay_end also names the node so in the node's
+		// answer it quotes (subscriptionAnswerText).
+		chainlib.SubscriptionUpstreamFrom(ctx).Sent(name, startTime, time.Since(startTime), withSubscriptionEndpoint(common.WithNodeAddressAs(err, endpoint.Url, name), endpoint.Url, name))
+	}
+	if err != nil {
+		dwsm.countRefusedSubscribe(subscribeMethod, isWrite, err)
+		dwsm.noteSubscribeFailure(endpoint.Url, err)
+		err = fmt.Errorf("failed to create upstream subscription: %w", err)
+		if subscribeNeverSent(err) {
+			// The router gave up before sending anything: a write may go to the next endpoint.
+			return upstreamOpen{}, attemptNotSent(err)
+		}
+		return upstreamOpen{}, err
+	}
+
+	// Report success to optimizer. The endpoint answered, so any standing rate-limit
+	// hold-off for it is stale, and so is one for subscriptions alone.
+	dwsm.holdoffs().RecordAnswer(endpoint.Url, endpoint.Url)
+	dwsm.subscriptionHoldoffs().RecordAnswer(endpoint.Url, endpoint.Url)
+	if dwsm.optimizer != nil {
+		latency := time.Since(startTime)
+		dwsm.optimizer.AppendRelayData(endpoint.Url, latency, 1, 0) // cu=1, syncBlock=0 (unknown)
+	}
+	return upstreamOpen{pool: pool, conn: conn, sub: upstreamSub, firstMsg: firstMsg, msgChan: msgChan}, nil
 }
 
 // subscribeParamsError returns why rpcclient.Subscribe refuses params before it sends anything,
@@ -3519,6 +3720,7 @@ func (dwsm *DirectWSSubscriptionManager) SubscriptionEndError(dappID, consumerIp
 func (dwsm *DirectWSSubscriptionManager) Close() {
 	dwsm.lock.Lock()
 	defer dwsm.lock.Unlock()
+	dwsm.closed = true
 
 	// Release every client through the same path a disconnect takes, so reply channels
 	// close and watchers wake, then end each subscription. The pools closing below is
