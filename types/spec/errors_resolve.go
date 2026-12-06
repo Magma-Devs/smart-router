@@ -89,35 +89,46 @@ func MergeErrorsSections(index string, own *ErrorsSection, parents []ParentError
 	merged := &ErrorsSection{SchemaVersion: ErrorsSchemaVersion, effective: true}
 	var ownRows []*ErrorRow
 	var ownShapes []*ErrorShape
-	inherits := true
 	if own != nil {
 		ownRows, ownShapes = own.Rows, own.Shapes
 		merged.WriteRows = append([]string(nil), own.WriteRows...)
 		merged.PlainText = append([]string(nil), own.PlainText...)
-		inherits = own.Inherits()
 		if own.Inherit != nil {
 			inherit := *own.Inherit
 			merged.Inherit = &inherit
 		}
 	}
+	// What the chain takes from its imports is own.TakesFromParents' answer for each part, nil own
+	// included, never a rule of the merge's own.
 	parentRows := make([][]*ErrorRow, 0, len(parents))
 	parentShapes := make([][]*ErrorShape, 0, len(parents))
 	for _, parent := range parents {
 		if parent.Section == nil {
 			continue
 		}
+		// The imports' rows and shapes go to mergeByID whatever is taken: their ids still count for
+		// the disabling and conflict checks.
 		parentRows = append(parentRows, parent.Section.Rows)
 		parentShapes = append(parentShapes, parent.Section.Shapes)
-		for _, method := range parent.Section.PlainText {
-			if !containsString(merged.PlainText, method) {
-				merged.PlainText = append(merged.PlainText, method)
+		if own.TakesFromParents(ErrorsPartPlainText) {
+			for _, method := range parent.Section.PlainText {
+				if !containsString(merged.PlainText, method) {
+					merged.PlainText = append(merged.PlainText, method)
+				}
+			}
+		}
+		if own.TakesFromParents(ErrorsPartWriteRows) {
+			for _, apiInterface := range parent.Section.WriteRows {
+				if !containsString(merged.WriteRows, apiInterface) {
+					merged.WriteRows = append(merged.WriteRows, apiInterface)
+				}
 			}
 		}
 	}
 
-	rows, rowErrors := mergeByID(index, "row", ownRows, parentRows, inherits,
+	rows, rowErrors := mergeByID(index, "row", ownRows, parentRows, own.TakesFromParents(ErrorsPartRows),
 		func(row *ErrorRow) string { return row.ID }, func(row *ErrorRow) bool { return row.Disabled })
-	shapes, shapeErrors := mergeByID(index, "shape", ownShapes, parentShapes, true,
+	shapes, shapeErrors := mergeByID(index, "shape", ownShapes, parentShapes, own.TakesFromParents(ErrorsPartShapes),
 		func(shape *ErrorShape) string { return shape.ID }, func(shape *ErrorShape) bool { return shape.Disabled })
 	merged.Rows, merged.Shapes = rows, shapes
 	merged.graphErrors = append(append(rowErrors, shapeErrors...), twoClasses(index, merged.Rows)...)

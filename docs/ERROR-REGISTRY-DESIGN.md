@@ -1256,7 +1256,11 @@ form; `TestClassificationOrderKeepsTodaysVerdicts` holds Bitcoin's `-26` fee tex
 api collections (`spectypes.MergeErrorsSections`): the chain's new rows first, then each import's rows
 in import order, a replaced row in its parent row's place, a disabled one dropped, a diamond's rows
 once; shapes the same way whatever `inherit` says; `plain_text` adds the imports' methods;
-`write_rows` is the chain's own. The expanded spec carries the result, a new value: a catalog's
+`write_rows` is the chain's own. What a chain takes from its imports is one method's answer,
+`ErrorsSection.TakesFromParents(part)` for rows, shapes, `plain_text` and `write_rows`, which the merge
+reads for each: `inherit: false` drops the rows only, and a section the router can't read, the refused
+one included, takes nothing. A reader resolving a chain's policy asks it rather than reading `Inherit`
+or `Refused` itself (MAG-5847). The expanded spec carries the result, a new value: a catalog's
 section never changes. `spectypes.ResolveErrors` gives the same result from unexpanded specs, for the
 validator and the family check. A graph error (two imports defining one id differently, a disabling
 entry naming nothing, one name with two classes, an import cycle) never fails the expansion: the boot
@@ -1285,6 +1289,17 @@ definition the router bundles (none until MAG-5128); a migrated verdict's class 
 flags; the write-safety replay of the router's evidence (`common.WriteSafetyEvidence`) through each
 chain's rows as write copies; and a parent's write verdict that reaches a stateful api only a
 descendant has, which the descendant restates or disables.
+
+**The generated row tests** (`specvalidate rows`, `specvalidate.RowTests`; PRD §8.2, MAG-5847): for each
+row of each enabled chain's effective policy, a positive reply built from the row's own keys (one per
+regex alternative, as the spec wrote it) and a near-miss with one key changed, each run through the
+chain's complete policy as at stage `all` (`ChainErrorPolicy.Classify`). Each case records the winning
+row, verdict, class, reason and write verdict, and the row's source. A row that wins none of its
+positive replies is unreachable: an earlier row, or a router stage ahead of the rows (the 429, the XRP
+rows that come first, the Cosmos refusal rows), takes all of them. A code on an interface whose replies
+can't carry one (REST and gRPC, without a shape that points at a code) is reported too. `-base` runs
+them only on the chains whose effective policy differs from the base catalog's, and marks the changed
+rows. The replies are built, not read from the row's source: these tests don't fetch it.
 
 **The switch** (`--spec-error-rows-stage`, `common.SpecRowsStage`): `shadow` (default) counts the spec
 rows and acts on none; `reads` lets them decide reads, ahead of the family table, in the results
