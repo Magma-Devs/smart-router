@@ -253,6 +253,41 @@ func TestGRPCSubscriptionEnd_RouterShutdownRecordedBeforeAnyListenerWakes(t *tes
 	require.Equal(t, "router_shutdown", event["end_reason"])
 }
 
+// The router's process exits once Stop returns, so each client's router_shutdown is written by then.
+// The listener's cleanup runs on a goroutine Stop does not wait for: the test keeps it from running
+// until Stop has returned, as a process that exits first would, then lets it run, which writes
+// nothing twice.
+func TestGRPCSubscriptionEnd_RouterShutdownWrittenBeforeStopReturns(t *testing.T) {
+	upstream := startFakeStreamingUpstream(t)
+	h := newGRPCSubscriptionEndHarness(t, upstream.addr)
+
+	stream, _ := h.subscribe(t, "host-param-1")
+	requireUpstreamStreamOpened(t, upstream)
+	h.attached(t, 1)
+	h.manager.lock.RLock()
+	subs := make(map[string]*grpcActiveSubscription, len(h.manager.activeSubscriptions))
+	for hashedParams, sub := range h.manager.activeSubscriptions {
+		subs[hashedParams] = sub
+		sub.cleanedUp.Store(true) // the listener's cleanup returns at once
+	}
+	h.manager.lock.RUnlock()
+	require.Len(t, subs, 1)
+
+	h.manager.Stop()
+
+	events := h.read()
+	require.Len(t, events, 1, "Stop returned before the client's subscription_end was written")
+	require.Equal(t, "router_shutdown", events[0]["end_reason"])
+	requireGRPCEvent(t, events[0], upstream.addr, "host-param-1")
+
+	for hashedParams, sub := range subs {
+		sub.cleanedUp.Store(false)
+		h.manager.cleanupSubscription(hashedParams, sub)
+	}
+	require.Equal(t, codes.Unavailable, status.Code(streamEndsWith(t, stream)))
+	subscriptionEnds(t, h.read, 1)
+}
+
 // A subscription ended by two paths at once reports the first reason recorded: a shutdown stays
 // router_shutdown when the restore it interrupted then fails.
 func TestGRPCSubscriptionEnd_TheFirstReasonRecordedIsKept(t *testing.T) {

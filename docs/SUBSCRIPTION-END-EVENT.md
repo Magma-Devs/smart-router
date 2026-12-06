@@ -41,6 +41,9 @@ and its `GUID` is that stream's.
   the subscription's lock: `removeClientFromSubscription`, which the path that removes the client
   calls with its reason, and `cleanupSubscription`, which writes the event for every client still
   attached with the reason the path ending the subscription recorded (`grpc_subscription_end.go`).
+  `Stop` writes the event of every client still attached itself, before it returns, since the
+  cleanup that ends their streams runs after it. Each event is written once: its record goes as it
+  is written.
 
 Not written for: a subscribe request that got no subscription (its `relay_end` says why); a unary
 gRPC call, which is a relay and not a subscription; the upstream subscription several clients share,

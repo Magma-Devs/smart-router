@@ -10,7 +10,8 @@ import (
 // leaves its subscription through removeClientFromSubscription, which names why, or through
 // cleanupSubscription, which reports the subscription's own reason (endsFor) for every client still
 // on it. Both report a client as they take it out of connectedClients, under the subscription's
-// lock, so each client's end is written once.
+// lock. Stop reports every client still attached before it returns, ahead of the cleanup that
+// releases them. A client's record goes as it is reported, so each client's end is written once.
 
 // noteClientLocked keeps a client's record on the subscription it was just attached to. A nil
 // record, from a caller that hands none, is not kept: that client's end writes no event. Caller

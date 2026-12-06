@@ -303,6 +303,16 @@ func (dgm *DirectGRPCSubscriptionManager) Stop() {
 	for _, sub := range dgm.activeSubscriptions {
 		sub.giveUp(errRouterStopping)
 		sub.endsFor(subscriptionEndRouterShutdown)
+		// Each client still attached has its subscription_end written here, before Stop returns.
+		// The listener's cleanup, which would write it otherwise, runs after the cancel below on a
+		// goroutine nothing waits for, and the router's process exits once Stop returns. The record
+		// goes as it is written, so the cleanup writes nothing twice.
+		sub.lock.Lock()
+		endReason := sub.clientsEndReason()
+		for clientKey := range sub.connectedClients {
+			dgm.reportClientEndLocked(sub, clientKey, endReason)
+		}
+		sub.lock.Unlock()
 	}
 	dgm.cancel()
 	for _, sub := range dgm.activeSubscriptions {
