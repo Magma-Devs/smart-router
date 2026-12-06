@@ -47,8 +47,11 @@ func TestVerifyPass_SkippedCheckLineIsDebug(t *testing.T) {
 	_, err = newValidationFetcher(t, skipping, []VerificationContainer{archiveOnBaseCollection()}, errors.New("down")).ValidateCollections(context.Background())
 	require.NoError(t, err)
 
+	// The pass writes no info line of its own, so one written here shows the capture holds them.
+	utils.FormatInfo("the capture is at info")
+
 	logs := sink.String()
-	require.Contains(t, logs, "starting validation for url", "the capture holds the pass's info lines")
+	require.Contains(t, logs, "the capture is at info", "the capture holds info lines")
 	require.Contains(t, logs, "no verifications for url")
 	require.NotContains(t, logs, "Skipping Verification due to provider configuration")
 }
