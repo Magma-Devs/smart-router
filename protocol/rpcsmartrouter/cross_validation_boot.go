@@ -126,8 +126,8 @@ func validateCrossValidationSpecGuards(resolver *CrossValidationPolicyResolver, 
 			utils.LogAttr("apiInterface", apiInterface))
 	}
 	lookalikes, _ := chainParser.(interface{ ApiNamesLike(string) []string })
-	// Each policy is named by its position in the list as well as its method, so two policies on one
-	// method are told apart, and the position points at the one policy in the configured list.
+	// Each policy is named by its position in the list as well as its method: the log redactor mistakes a
+	// gRPC method name for a url and hides its method part, and the position still points at the one policy.
 	var unserved, servedAs []string
 	for _, ref := range refs {
 		if methodChecker.ApiNameDefined(ref.Method) {

@@ -40,7 +40,11 @@ var cutShapes = []struct{ name, token, secret string }{
 	{"a key in a url's path", "https://node.example.com/v2/Zp7wNa4Ks8Dj1Fh6", "Zp7wNa4Ks8Dj1Fh6"},
 	{"a scheme-less url", "node.example.com:443/v2/Yh6vBq5Lc9Xm2Tn7", "Yh6vBq5Lc9Xm2Tn7"},
 	{"a quoted query value", `http://node.example.com:26657/abci_query?path="/store/acc/key"&apikey=Xg5uCr6Md1Yn3Sp8`, "Xg5uCr6Md1Yn3Sp8"},
-	{"an escaped quoted query value", `Get "http://node.example.com:26657/abci_query?path=\"/store/acc/key\"&apikey=Xi4vDs5Ne0Zm2Tq9": EOF`, "Xi4vDs5Ne0Zm2Tq9"},
+	{"an escaped quoted query value", `Get "http://node.example.com:26657/rpc?q=\"/a/b\"&v=Xi4vDs5Ne0Zm2Tq9": EOF`, "Xi4vDs5Ne0Zm2Tq9"},
+	// A gRPC method's full name after a "/" is kept whole, and the choice reads the byte before the
+	// match: at every offset, a cut must choose as the whole text does.
+	{"a gRPC method's full name beside a url", `Method /routertest.v1.BlockService/GetLatestBlock is not allowed, see ax/pkg.v1.Svc/Get node.example.com/v2/Xm3kQ7wR2vT8pL5n`, "Xm3kQ7wR2vT8pL5n"},
+	{"a host after a slash", `dial /node.example.Io/Zr8xPq2Lm5Vn7Kd4 failed`, "Zr8xPq2Lm5Vn7Kd4"},
 	{"a url in a JSON value", `{"url":"https://node.example.com/p?key=Wf4tDs7Ne2Zo4Rq9","b":"c"}`, "Wf4tDs7Ne2Zo4Rq9"},
 	{"an escaped url", `"https:\/\/node.example.com\/v2\/Ve3sEt8Of3Ap5Qr1"`, "Ve3sEt8Of3Ap5Qr1"},
 	{"a registered value in a url's path", "https://node.example.com/v2/CapValueK7mQ2xR9vT4wY8zB3nH6jL5pD", "CapValueK7mQ2xR9vT4wY8zB3nH6jL5pD"},
@@ -175,7 +179,7 @@ func TestCutMiddleRedacted_OnRandomTextsIsTheWholeCutOrShorter(t *testing.T) {
 		" ", "\n", ",", "{", "}", "[", "]", "[redacted]", "/[redacted]", ";", ")", "+", "-", "_", "%2F",
 		"QUJDREVGR0hJSktM+/=", "deadbeef0123", "abcdefghijklmnop", "é", "€",
 		"CapValueK7mQ2xR9vT4wY8zB3nH6jL5pD", "Bearer t0kQ8rW2eY6uI4oP9aS", "pass,w0rd{7}Zx9Cv8Bn",
-		"CapValueK7mQ", "t0kQ8rW2eY6", "pkg.v1.Svc/Get", "a.B/C", "Svc", "Get", ":", ".",
+		"CapValueK7mQ", "t0kQ8rW2eY6", "pkg.v1.Svc/Get", "/pkg.v1.Svc/Get", "a.B/C", "Svc", "Get", ":", ".", `\\`,
 	}
 	rng := rand.New(rand.NewSource(1))
 	exact, total := 0, 0
@@ -300,7 +304,7 @@ func TestURLPatternsNeverMatchASplitByte(t *testing.T) {
 	require.Equal(t, 8, split)
 
 	pieces := []string{
-		"https://", ":\\/\\/", "\\/", "/", "?", "#", "=", `="`, `"`, `=\"`, `\"`, "node.example.com", "a.b", ":443", "localhost",
+		"https://", ":\\/\\/", "\\/", "/", "?", "#", "=", `="`, `"`, `=\"`, `\"`, `\\`, "node.example.com", "a.b", ":443", "localhost",
 		" ", "\t", "\n", "\f", "\r", ",", "{", "}", "[redacted]", "/[redacted]", "v2", "x", "é",
 	}
 	patterns := []*regexp.Regexp{urlInText, escapedURLInText, schemeLessURLInText, repeatedURLMark}
@@ -461,18 +465,22 @@ func TestCutHeadRedacted_KeepsAStartOfTheRedactionAndNoFragment(t *testing.T) {
 func TestURLPatternsAgreeWithTheCutsByteClasses(t *testing.T) {
 	pieces := []string{
 		"https", "wss", "grpc", "a", "Z", "0", "9", "+", "-", ".", ":", "://", ":\\/\\/", "\\/", "/", "?", "#", "=",
-		`="`, `"`, `=\"`, `\"`, "'", "&", ";", "@", "user:pass@", "node.example.com", "a.b", "x-y.z1", ":443", ":8080", "localhost",
+		`="`, `"`, `=\"`, `\"`, `\\`, "'", "&", ";", "@", "user:pass@", "node.example.com", "a.b", "x-y.z1", ":443", ":8080", "localhost",
 		"localhos", "l", "v2", "apikey=", "%2F", "~", "!", "*", "$", "_", "é", "€", "[redacted]", "/[redacted]",
-		"pkg.v1.Svc/Get", "Svc", "Get",
+		"pkg.v1.Svc/Get", "/pkg.v1.Svc/Get", "Svc", "Get",
 	}
 	type pattern struct {
-		re     *regexp.Regexp
-		redact func(string) string
+		re *regexp.Regexp
+		// redact is what the pass writes for the match s[start:end].
+		redact func(s string, start, end int) string
+	}
+	matchOnly := func(redact func(string) string) func(string, int, int) string {
+		return func(s string, start, end int) string { return redact(s[start:end]) }
 	}
 	patterns := map[string]pattern{
-		"urlInText":           {urlInText, RedactURL},
-		"escapedURLInText":    {escapedURLInText, redactEscapedURL},
-		"schemeLessURLInText": {schemeLessURLInText, redactSchemeLessURL},
+		"urlInText":           {urlInText, matchOnly(RedactURL)},
+		"escapedURLInText":    {escapedURLInText, matchOnly(redactEscapedURL)},
+		"schemeLessURLInText": {schemeLessURLInText, func(s string, start, end int) string { return redactSchemeLessURLAt(0, s, start, end) }},
 	}
 	rng := rand.New(rand.NewSource(3))
 	matches := 0
@@ -495,7 +503,7 @@ func TestURLPatternsAgreeWithTheCutsByteClasses(t *testing.T) {
 				for k := m[0]; k < first; k++ {
 					require.Zero(t, cutClass[s[k]]&cutRunCut, "%s matched %q in %q: a run-cut byte before its anchor", name, s[m[0]:m[1]], s)
 				}
-				require.True(t, strings.HasPrefix(p.redact(s[m[0]:m[1]]), s[m[0]:first]), "%s matched %q in %q: its redaction drops a byte before its anchor", name, s[m[0]:m[1]], s)
+				require.True(t, strings.HasPrefix(p.redact(s, m[0], m[1]), s[m[0]:first]), "%s matched %q in %q: its redaction drops a byte before its anchor", name, s[m[0]:m[1]], s)
 			}
 		}
 	}

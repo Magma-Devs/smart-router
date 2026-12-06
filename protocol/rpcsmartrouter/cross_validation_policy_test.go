@@ -552,9 +552,9 @@ func TestPolicyMethods(t *testing.T) {
 	require.Nil(t, (*CrossValidationPolicyResolver)(nil).PolicyRefs("ETH1", "jsonrpc"))
 }
 
-// TestPolicyRef_SurvivesTheLogRedactor pins that the startup line and the two startup errors name a policy
-// by its position (MAG-3604) and its method, and that both survive the log redactor: a gRPC method's full
-// name is not taken for a url.
+// TestPolicyRef_SurvivesTheLogRedactor pins why the startup line and the two startup errors name a policy
+// by its position (MAG-3604): the log redactor takes a gRPC method name for a url and prints its method
+// part as [redacted], so the position is the only part of the entry that still identifies the policy.
 func TestPolicyRef_SurvivesTheLogRedactor(t *testing.T) {
 	r, err := NewCrossValidationPolicyResolver(CrossValidationConfig{Policies: []CrossValidationPolicyEntry{
 		{ChainID: "COSMOSHUB", ApiInterface: "grpc", Method: "cosmos.bank.v1beta1.Query/Balance", CrossValidationPolicy: CrossValidationPolicy{Enabled: true}},
@@ -567,7 +567,8 @@ func TestPolicyRef_SurvivesTheLogRedactor(t *testing.T) {
 	for _, entry := range rendered {
 		redacted = append(redacted, utils.RedactSecrets(entry))
 	}
-	require.Equal(t, rendered, redacted, "the redactor leaves both entries whole, the method included")
+	require.Equal(t, []string{"policy #1 cosmos.bank.v1beta1.Query/[redacted]", "policy #0 cosmos.bank.v1beta1.Query/[redacted]"}, redacted,
+		"the redactor hides the method part of both entries; the positions are what still tell them apart")
 	require.Equal(t, "policy #0 eth_getBalance", PolicyRef{Position: 0, Method: "eth_getBalance"}.String())
 }
 

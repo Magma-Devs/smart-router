@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -220,16 +221,18 @@ func TestRedactSecrets_AnEscapedQuotedQueryValueDoesNotEndTheURL(t *testing.T) {
 	}))
 	defer server.Close()
 	for _, query := range []string{
-		`path="/store/acc/key"&apikey=` + testKey,
-		`query="tx.height=5&tx.hash='AB'"&apikey=` + testKey,
-		`path="/store/acc/key"&data="0x00"&apikey=` + testKey,
-		`path="/store/acc/key"&prove=false;apikey=` + testKey,
+		`q="/a/b"&v=` + testKey,
+		`q="x=5&y='AB'"&v=` + testKey,
+		`q="/a/b"&d="0x00"&v=` + testKey,
+		`q="/a/b"&e=false;v=` + testKey,
+		`q="a\b"&v=` + testKey,
 	} {
 		t.Run(query, func(t *testing.T) {
-			_, err := server.Client().Get(server.URL + "/abci_query?" + query)
+			_, err := server.Client().Get(server.URL + "/rpc?" + query)
 			require.Error(t, err)
 			text := err.Error()
-			require.Contains(t, text, `?`+strings.ReplaceAll(query, `"`, `\"`), "Go writes the query's quotes escaped")
+			quoted := strconv.Quote(query)
+			require.Contains(t, text, `?`+quoted[1:len(quoted)-1], "Go writes the query's quotes and backslashes escaped")
 			redacted := RedactSecrets(text)
 			require.True(t, strings.HasPrefix(redacted, `Get "`+server.URL+RedactedURLMark+`": `), redacted)
 			require.NotContains(t, redacted, testKey)
@@ -237,28 +240,28 @@ func TestRedactSecrets_AnEscapedQuotedQueryValueDoesNotEndTheURL(t *testing.T) {
 		})
 	}
 
-	// The escaped form keeps the raw form's bounds: a value holds no space, and none of ",{}[]" nor
-	// a backslash, so an escaped quote that does not close a value still ends the url.
+	// The escaped form keeps the raw form's bounds: a value holds no space and none of ",{}[]", and a
+	// backslash only as an escaped one, so an escaped quote that does not close a value ends the url.
 	for _, tc := range []struct{ name, in, want string }{
 		{
 			"scheme-less",
-			`dial rpc.example.com:26657/abci_query?path=\"/store/acc/key\"&apikey=KEY123SECRET failed`,
+			`dial rpc.example.com:26657/rpc?q=\"/a/b\"&v=KEY123SECRET failed`,
 			`dial rpc.example.com:26657/[redacted] failed`,
 		},
 		{
+			"an escaped backslash inside",
+			`"https://rpc.example.com/rpc?q=\"a\\b\"&v=KEY123SECRET"`,
+			`"https://rpc.example.com/[redacted]"`,
+		},
+		{
 			"an escaped quote that never closes",
-			`"https://rpc.example.com/abci_query?path=\"/store"`,
-			`"https://rpc.example.com/[redacted]\"/store"`,
+			`"https://rpc.example.com/rpc?q=\"/a"`,
+			`"https://rpc.example.com/[redacted]\"/a"`,
 		},
 		{
 			"a value with a space",
-			`"https://rpc.example.com/abci_query?path=\"a b\"&k=v"`,
+			`"https://rpc.example.com/rpc?q=\"a b\"&k=v"`,
 			`"https://rpc.example.com/[redacted]\"a b\"&k=v"`,
-		},
-		{
-			"a value with an escape inside",
-			`"https://rpc.example.com/abci_query?path=\"a\\b\"&k=v"`,
-			`"https://rpc.example.com/[redacted]\"a\\b\"&k=v"`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
