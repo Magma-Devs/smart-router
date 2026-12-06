@@ -16,6 +16,15 @@ metrics manager.
 | `/metrics/overall-health` | text | `200 Health status OK` if ≥1 endpoint is healthy, else `503 Unhealthy` |
 | `/metrics/health-overall` | text | Alias of the above (backward-compat path) |
 
+The page reports on itself in three families, which the Prometheus client library registers when
+the metrics server starts:
+
+| Metric | Type | Labels | Description |
+| --- | --- | --- | --- |
+| `promhttp_metric_handler_requests_total` | Counter | `code` | Scrapes of `/metrics`, by the HTTP status the page answered. |
+| `promhttp_metric_handler_requests_in_flight` | Gauge | — | Scrapes being served at this moment. |
+| `promhttp_metric_handler_errors_total` | Counter | `cause` | Errors the page met while serving a scrape. `cause="gathering"`: a family could not be gathered and was left out of that scrape; the alert on this counter, under [CSM state-store sizes](#csm-state-store-sizes-diagnostics), watches it. `cause="encoding"`: the page could not be written. |
+
 > **What the health readings attest.** `/metrics/overall-health` and `/readyz` (served on this same
 > port) answer whether this router reaches the upstreams of a chain: the router's own health check
 > asks for the latest block, one provider at a time. That check is exempt from per-method cross-validation policies
@@ -96,6 +105,66 @@ name and the `disabled` sentinel live in
 - Metrics are registered with `registerOrReuse`, which returns the already-registered
   collector instead of panicking on a duplicate — so re-registration (e.g. across test
   runs sharing the default registry) is safe.
+
+### Telemetry catalog
+
+[`telemetry-catalog.json`](telemetry-catalog.json) lists, as JSON, what this version exposes to its
+readers, read from the code by [`cmd/telemetrycatalog`](../cmd/telemetrycatalog/main.go):
+
+- `schema_version`: the shape of the file. It changes only when a reader of an older shape would
+  misread the new one.
+- `version` and `commit`: the build the file describes, from the same `-ldflags` stamp
+  `smartrouter_build_info` reports. The release's copy carries its tag and full commit. A file
+  generated outside a release says `dev` and `none`, as the committed one does.
+- `metrics`: every family the router and its cache register, their metrics pages' own
+  `promhttp_metric_handler_*` families among them. The Go runtime's `go_*` and `process_*`
+  families are the only ones a page serves that are not in it. A family has one row per process
+  that serves it, so a name both serve (`promhttp_metric_handler_requests_total` and
+  `promhttp_metric_handler_requests_in_flight`) is in it twice, once per `component`. Each row
+  has:
+
+  | Field | Meaning |
+  |---|---|
+  | `name`, `type`, `help` | as the family registers them; `type` is `counter`, `gauge`, `histogram` or `summary` |
+  | `labels` | the variable labels, in order |
+  | `const_labels` | labels with one fixed value; left out when there are none |
+  | `unit` | what the value is measured in: `seconds`, `milliseconds`, `bytes`, `unix_seconds` (a point in time, seconds since the Unix epoch, not a duration) or `block_height` (a block number of the series' chain); `""` when the value has none |
+  | `unitless` | why the value has no unit: `count` (it counts events, or things at a moment), `flag` (1 or 0), `code` (a code the help decodes), `info` (always 1; the labels carry the information) or `score` (a dimensionless score); `""` when `unit` is set |
+  | `component` | the process that serves the family: `router` or `cache` |
+  | `requires` | the setting without which the process does not register the family (`resp-cache` for `smartrouter_resp_cache_*`); `""` when the process registers it whenever it serves metrics, as it does its page's own families |
+  | `notes` | reading guidance; the generator leaves it `""` |
+
+- `events`: every declared log event the router writes through `utils.LogEvent`, with its
+  `schema`, `level`, the document that is its `contract`, and its `fields`: `type`, `always`
+  (written on every line, or only when it applies) and `items`, the fields of an object, or of each
+  object of an array of objects. An object keyed by flag name (`flags` and `withheld` of
+  `config_effective`) has no `items`. The
+  [provider lifecycle events](PROVIDER-LIFECYCLE-EVENTS.md) are written through `utils.FormatEvent`
+  and are not in the catalog: that document lists their fields.
+- `error_codes`: the error registry, the `error_name` of `smartrouter_errors_total` and the
+  `error_code` of `relay_end`.
+
+A family's unit is declared beside its collectors, in the units map of its package
+([`family_units.go`](../protocol/metrics/family_units.go) for the metrics manager,
+`smartrouter_errors_total` and the router's page), from what the code writes, never from the name
+or the help. A family's `requires` is declared on its source row in the generator.
+
+Each release attaches the file, stamped with its version and commit. A reader picks the one of the
+version a router reports in `smartrouter_build_info`. `go test ./cmd/telemetrycatalog/` fails when:
+
+- the committed file differs from what the code registers, in anything but `version` and `commit`,
+  or carries a stamp;
+- a file builds a collector, or writes an event through `utils.LogEvent`, that the generator does
+  not read;
+- a router started with a listen address serves a family on its first page that is not one of the
+  catalog's `router` rows, `go_*` and `process_*` aside. This is what holds the families the client
+  library registers, whose names are not in this repository;
+- a family declares no unit and no `unitless` reason, a units map names a family nothing builds, or
+  a name's `_seconds`, `_milliseconds` or `_bytes` suffix disagrees with its unit;
+- a family's `requires` disagrees with registration: a start that serves metrics registers it and
+  it names a setting, or that start does not and it names none.
+
+`go run ./cmd/telemetrycatalog -out docs/telemetry-catalog.json` regenerates it.
 
 ---
 
