@@ -15,6 +15,8 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
+	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils/rand"
 )
@@ -329,16 +331,22 @@ func TestRESTWrite_RelayEndLogsTheOutcomeAndTheNodesReason(t *testing.T) {
 		wantReasons map[float64]string
 	}{
 		{
-			"unknown: every copy 503", []restCopy{{status: 503, body: `{"message":"down"}`}, {status: 503, body: long}},
-			writeOutcomeUnknown, 500, map[float64]string{503: ""},
+			"unknown: every copy 503",
+			[]restCopy{{status: 503, body: `{"message":"down"}`}, {status: 503, body: long}},
+			writeOutcomeUnknown, 500,
+			map[float64]string{503: ""},
 		},
 		{
-			"rejected: every copy 403", []restCopy{{status: 403, body: `{"message":"refused"}`}, {status: 403, body: `{"message":"refused"}`}},
-			writeOutcomeRejected, 403, map[float64]string{403: `{"message":"refused"}`},
+			"rejected: every copy 403",
+			[]restCopy{{status: 403, body: `{"message":"refused"}`}, {status: 403, body: `{"message":"refused"}`}},
+			writeOutcomeRejected, 403,
+			map[float64]string{403: `{"message":"refused"}`},
 		},
 		{
-			"forwarded: every copy a bare 400", []restCopy{{status: 400, body: `{"code":3,"message":"invalid transaction"}`}, {status: 400, body: `{"code":3,"message":"invalid transaction"}`}},
-			nil, 400, map[float64]string{400: `{"code":3,"message":"invalid transaction"}`},
+			"forwarded: every copy a bare 400",
+			[]restCopy{{status: 400, body: `{"code":3,"message":"invalid transaction"}`}, {status: 400, body: `{"code":3,"message":"invalid transaction"}`}},
+			nil, 400,
+			map[float64]string{400: `{"code":3,"message":"invalid transaction"}`},
 		},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -354,12 +362,14 @@ func TestRESTWrite_RelayEndLogsTheOutcomeAndTheNodesReason(t *testing.T) {
 			require.True(t, ok, "relay_end=%s", events[0])
 			require.Len(t, attempts, len(c.copies))
 			for _, raw := range attempts {
-				attempt := raw.(map[string]any)
+				attempt, ok := raw.(map[string]any)
+				require.True(t, ok, "attempt=%v", raw)
 				status, ok := attempt["node_status"].(float64)
 				require.True(t, ok, "every copy failed with a reply: attempt=%v", attempt)
 				want, known := c.wantReasons[status]
 				require.True(t, known, "attempt=%v", attempt)
-				reason := attempt["node_reason"].(string)
+				reason, ok := attempt["node_reason"].(string)
+				require.True(t, ok, "attempt=%v", attempt)
 				require.LessOrEqual(t, len(reason), relayEndNodeReasonLimit)
 				if want != "" {
 					require.Equal(t, want, reason)
@@ -367,6 +377,40 @@ func TestRESTWrite_RelayEndLogsTheOutcomeAndTheNodesReason(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The node's own verdict, which a chain row claims under its status and the registry flags as the
+// node's answer, goes back as it came, with no Router-Write-Outcome, when no copy may have run, as a
+// flagged JSON-RPC verdict does (MAG-5256): Aptos refuses a transaction its mempool will not take with
+// 507 mempool_is_full (TestAptosMempoolRefusalBlamesNoEndpoint pins the reply and the scoring). Beside
+// a copy that may have run, the outcome is unknown.
+func TestRESTWrite_AChainClaimedVerdictIsForwardedOnlyWhenNoCopyMayHaveRun(t *testing.T) {
+	rand.InitRandomSeed()
+	optimizer := func() routersession.ProviderOptimizer {
+		return provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "APT1")
+	}
+	t.Run("every copy 507 mempool_is_full", func(t *testing.T) {
+		var hits atomic.Int64
+		result, _, err := submitToAptosNodes(t, optimizer(),
+			aptosNode(t, http.StatusInsufficientStorage, aptosMempoolFull, &hits),
+			aptosNode(t, http.StatusInsufficientStorage, aptosMempoolFull, &hits))
+		require.NoError(t, err)
+		require.NotNil(t, result)
+		require.Equal(t, http.StatusInsufficientStorage, result.StatusCode)
+		require.Equal(t, aptosMempoolFull, string(result.Reply.Data))
+		require.False(t, hasWriteOutcomeHeader(result), "the node's verdict goes back with no Router-Write-Outcome")
+		require.Equal(t, int64(2), hits.Load())
+	})
+	t.Run("507 mempool_is_full beside a 503", func(t *testing.T) {
+		var hits atomic.Int64
+		result, _, err := submitToAptosNodes(t, optimizer(),
+			aptosNode(t, http.StatusInsufficientStorage, aptosMempoolFull, &hits),
+			aptosNode(t, http.StatusServiceUnavailable, `{"message":"no healthy upstream"}`, &hits))
+		require.Error(t, err)
+		require.NotNil(t, result)
+		requireUnknownWriteResult(t, result)
+		require.Equal(t, int64(2), hits.Load())
+	})
 }
 
 // The router's REST write reply names the transaction's hash when the chain has a formula (MAG-5256
@@ -416,41 +460,47 @@ func TestReadRESTWriteCopy(t *testing.T) {
 		status       int
 		body         string
 		slot         bool // the results manager flagged the reply as saying the slot is used
+		claimed      bool // a chain row claimed the reply and the registry flags its verdict
 		wantAnswer   jsonRPCAnswer
 		wantEvidence copyEvidence
 	}{
-		{401, `{}`, false, notTheNodesAnswer, copyRefused},
-		{402, ``, false, notTheNodesAnswer, copyRefused},
-		{403, `<html>forbidden</html>`, false, notTheNodesAnswer, copyRefused},
-		{429, `{}`, false, notTheNodesAnswer, copyMayHaveRun},
-		{400, json400, false, restReplyAsToday, copyMayHaveRun},
-		{422, `{}`, false, restReplyAsToday, copyMayHaveRun},
-		{431, ``, false, restReplyAsToday, copyMayHaveRun},
-		{200, `{"tx_response":{"code":13}}`, false, restReplyAsToday, copyMayHaveRun},
-		{200, `"a string is JSON too"`, false, restReplyAsToday, copyMayHaveRun},
-		{200, `<html>challenge</html>`, false, notTheNodesAnswer, copyMayHaveRun},
-		{404, `{"code":5}`, false, notTheNodesAnswer, copyMayHaveRun},
-		{405, `{}`, false, notTheNodesAnswer, copyMayHaveRun},
-		{407, `{}`, false, notTheNodesAnswer, copyMayHaveRun},
-		{408, `{}`, false, notTheNodesAnswer, copyMayHaveRun},
-		{409, `{}`, false, notTheNodesAnswer, copyMayHaveRun},
-		{410, `{}`, false, notTheNodesAnswer, copyMayHaveRun},
-		{451, `{}`, false, notTheNodesAnswer, copyMayHaveRun},
-		{302, ``, false, notTheNodesAnswer, copyMayHaveRun},
-		{500, `{"code":2}`, false, notTheNodesAnswer, copyMayHaveRun},
-		{503, `{"extras":{"tx_status":"TRY_AGAIN_LATER"}}`, false, notTheNodesAnswer, copyMayHaveRun},
-		{507, `{"error_code":"mempool_is_full"}`, false, notTheNodesAnswer, copyMayHaveRun},
+		{401, `{}`, false, false, notTheNodesAnswer, copyRefused},
+		{402, ``, false, false, notTheNodesAnswer, copyRefused},
+		{403, `<html>forbidden</html>`, false, false, notTheNodesAnswer, copyRefused},
+		{429, `{}`, false, false, notTheNodesAnswer, copyMayHaveRun},
+		{400, json400, false, false, restReplyAsToday, copyMayHaveRun},
+		{422, `{}`, false, false, restReplyAsToday, copyMayHaveRun},
+		{431, ``, false, false, restReplyAsToday, copyMayHaveRun},
+		{200, `{"tx_response":{"code":13}}`, false, false, restReplyAsToday, copyMayHaveRun},
+		{200, `"a string is JSON too"`, false, false, restReplyAsToday, copyMayHaveRun},
+		{200, `<html>challenge</html>`, false, false, notTheNodesAnswer, copyMayHaveRun},
+		{404, `{"code":5}`, false, false, notTheNodesAnswer, copyMayHaveRun},
+		{405, `{}`, false, false, notTheNodesAnswer, copyMayHaveRun},
+		{407, `{}`, false, false, notTheNodesAnswer, copyMayHaveRun},
+		{408, `{}`, false, false, notTheNodesAnswer, copyMayHaveRun},
+		{409, `{}`, false, false, notTheNodesAnswer, copyMayHaveRun},
+		{410, `{}`, false, false, notTheNodesAnswer, copyMayHaveRun},
+		{451, `{}`, false, false, notTheNodesAnswer, copyMayHaveRun},
+		{302, ``, false, false, notTheNodesAnswer, copyMayHaveRun},
+		{500, `{"code":2}`, false, false, notTheNodesAnswer, copyMayHaveRun},
+		{503, `{"extras":{"tx_status":"TRY_AGAIN_LATER"}}`, false, false, notTheNodesAnswer, copyMayHaveRun},
+		{507, `{"error_code":"mempool_is_full"}`, false, false, notTheNodesAnswer, copyMayHaveRun},
 		// A reply that says the slot is used keeps main's handling under a status the registry names,
 		// and not under one that may have reached the node, a 429, or a refusal.
-		{503, `{"code":32,"message":"account sequence mismatch"}`, true, slotUsedUnderStatus, copyMayHaveRun},
-		{400, `{"code":32,"message":"account sequence mismatch"}`, true, slotUsedUnderStatus, copyMayHaveRun},
-		{502, `{"code":32,"message":"account sequence mismatch"}`, true, notTheNodesAnswer, copyMayHaveRun},
-		{429, `{"code":32,"message":"account sequence mismatch"}`, true, notTheNodesAnswer, copyMayHaveRun},
-		{403, `{"code":32,"message":"account sequence mismatch"}`, true, notTheNodesAnswer, copyRefused},
-		{200, `{"tx_response":{"code":32}}`, true, restReplyAsToday, copyMayHaveRun},
+		{503, `{"code":32,"message":"account sequence mismatch"}`, true, false, slotUsedUnderStatus, copyMayHaveRun},
+		{400, `{"code":32,"message":"account sequence mismatch"}`, true, false, slotUsedUnderStatus, copyMayHaveRun},
+		{502, `{"code":32,"message":"account sequence mismatch"}`, true, false, notTheNodesAnswer, copyMayHaveRun},
+		{429, `{"code":32,"message":"account sequence mismatch"}`, true, false, notTheNodesAnswer, copyMayHaveRun},
+		{403, `{"code":32,"message":"account sequence mismatch"}`, true, false, notTheNodesAnswer, copyRefused},
+		{200, `{"tx_response":{"code":32}}`, true, false, restReplyAsToday, copyMayHaveRun},
+		// The node's own verdict a chain row claimed (Aptos's 507 mempool_is_full) keeps main's
+		// handling: forwarded when no copy may have run. A refusal by status still comes first.
+		{507, `{"error_code":"mempool_is_full"}`, false, true, nodesVerdictUnderStatus, copyMayHaveRun},
+		{500, `{"code":9,"message":"is not available, lowest height is 10"}`, false, true, nodesVerdictUnderStatus, copyMayHaveRun},
+		{403, `{"error_code":"mempool_is_full"}`, false, true, notTheNodesAnswer, copyRefused},
 	} {
 		t.Run(fmt.Sprintf("no rows/%d %s", c.status, c.body), func(t *testing.T) {
-			answer, evidence := readRESTWriteCopy(c.status, []byte(c.body), c.slot, nil)
+			answer, evidence := readRESTWriteCopy(restWriteReply{status: c.status, body: []byte(c.body), slotAlreadyUsed: c.slot, nodesVerdict: c.claimed}, nil)
 			require.Equal(t, c.wantAnswer, answer)
 			if answer == notTheNodesAnswer {
 				require.Equal(t, c.wantEvidence, evidence)
@@ -489,7 +539,7 @@ func TestReadRESTWriteCopy(t *testing.T) {
 		{503, `{}`, copyMayHaveRun},
 	} {
 		t.Run(fmt.Sprintf("rows/%d %s", c.status, c.body), func(t *testing.T) {
-			answer, evidence := readRESTWriteCopy(c.status, []byte(c.body), false, rows)
+			answer, evidence := readRESTWriteCopy(restWriteReply{status: c.status, body: []byte(c.body)}, rows)
 			require.Equal(t, notTheNodesAnswer, answer, "with the rows on, no reply goes back as today")
 			require.Equal(t, c.wantEvidence, evidence)
 		})

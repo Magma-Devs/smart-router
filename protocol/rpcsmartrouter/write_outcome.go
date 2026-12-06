@@ -88,6 +88,10 @@ const (
 //     bare 404, 405, 409 or 410, a 1xx or 3xx, any other 4xx, and a 2xx that is an HTML page
 //     (rpcInterfaceMessages.RestWriteReplyIsHTMLPage).
 //
+// The node's own verdict, which a chain row claimed under its status and the registry flags as the
+// node's answer (Aptos's 507 mempool_is_full, common.ChainClaimsServerErrorReply), goes back as it
+// came when no copy may have run, as a flagged JSON-RPC verdict does.
+//
 // Two kinds of reply go back as today, with no Router-Write-Outcome, until the chain's REST write
 // rows ship (restWriteRows): the node's own JSON under a 2xx (a Cosmos broadcast's tx_response.code,
 // Tron's refusal), and a bare REST caller status (restCallerStatus: 400, 406, 411, 412, 413, 414 to
@@ -214,7 +218,15 @@ func writeVerdictFor(protocolMessage chainlib.ProtocolMessage, relayProcessor *r
 				continue
 			}
 			result := nodeError.Response.RelayResult
-			note(readRESTWriteCopy(result.StatusCode, result.Reply.GetData(), result.IsSlotAlreadyUsed, rows))
+			reading := restWriteReply{
+				status:          result.StatusCode,
+				body:            result.Reply.GetData(),
+				slotAlreadyUsed: result.IsSlotAlreadyUsed,
+				// A chain row claimed the reply under its 5xx (common.ChainClaimsServerErrorReply,
+				// Aptos's 507 mempool_is_full) and the registry flags its verdict as the node's answer.
+				nodesVerdict: result.IsChainClaimedServerError && forwardsWriteAnswer(nodeError.RouterError),
+			}
+			note(readRESTWriteCopy(reading, rows))
 		}
 		for _, protocolError := range protocolErrors {
 			// A 5xx or a 429 the sender failed the attempt on, read by its status; any other failure
@@ -222,7 +234,7 @@ func writeVerdictFor(protocolMessage chainlib.ProtocolMessage, relayProcessor *r
 			var httpErr *routersession.HTTPStatusError
 			if errors.As(protocolError.Err, &httpErr) && httpErr != nil {
 				slotAlreadyUsed := protocolError.Response != nil && protocolError.Response.RelayResult.IsSlotAlreadyUsed
-				note(readRESTWriteCopy(httpErr.StatusCode, httpErr.Body, slotAlreadyUsed, rows))
+				note(readRESTWriteCopy(restWriteReply{status: httpErr.StatusCode, body: httpErr.Body, slotAlreadyUsed: slotAlreadyUsed}, rows))
 				continue
 			}
 			note(notTheNodesAnswer, protocolErrorEvidence(protocolError))
@@ -412,6 +424,20 @@ func restCallerStatus(status int) bool {
 	return ok
 }
 
+// restWriteReply is one REST write copy's reply, as readRESTWriteCopy reads it.
+type restWriteReply struct {
+	status int
+	body   []byte
+	// slotAlreadyUsed: the results manager flagged the reply as saying the transaction's slot is used
+	// (MAG-5593).
+	slotAlreadyUsed bool
+	// nodesVerdict: the reply is the node's own verdict, which a chain row claimed
+	// (RelayResult.IsChainClaimedServerError: a JSON 500 whose verdict excuses the endpoint, or a 5xx no
+	// status row names that the chain's row reads, such as Aptos's 507 mempool_is_full) and whose
+	// verdict the registry flags as the node's answer (forwardsWriteAnswer).
+	nodesVerdict bool
+}
+
 // readRESTWriteCopy reads one copy of a REST write that no copy served, by its reply's status and
 // body (MAG-5256; Part V section 5, Part I R-L). rows is the chain's REST write rows where they act,
 // nil otherwise (restWriteRowsOf).
@@ -425,6 +451,11 @@ func restCallerStatus(status int) bool {
 //
 // Where they do not act:
 //   - 401, 402, 403: refused, a refusal by status, whatever the body;
+//   - the node's own verdict, which a chain row claimed and the registry flags (reply.nodesVerdict):
+//     forwarded as it came, with no Router-Write-Outcome, when no copy may have run, as JSON-RPC
+//     forwards a flagged verdict under a status (nodesVerdictUnderStatus). Aptos refuses a
+//     transaction its mempool will not take with 507 mempool_is_full; beside a copy that may have run
+//     the outcome is unknown;
 //   - a 429, and a status the registry reads as one that may have reached the node
 //     (rpcInterfaceMessages.ServerStatusMayHaveReachedNode: 502, 504, 522, 524 and every 5xx no status
 //     row names): may have run, whatever the body;
@@ -440,7 +471,8 @@ func restCallerStatus(status int) bool {
 //
 // Where the rows act, the slot-already-used flag still holds after them, as it does on every
 // interface whatever the rows say.
-func readRESTWriteCopy(status int, body []byte, slotAlreadyUsed bool, rows *restWriteRows) (jsonRPCAnswer, copyEvidence) {
+func readRESTWriteCopy(reply restWriteReply, rows *restWriteRows) (jsonRPCAnswer, copyEvidence) {
+	status, body := reply.status, reply.body
 	if rows != nil {
 		switch rows.writeVerdict(status, body) {
 		case spectypes.ErrorWriteRefusedIt:
@@ -453,11 +485,13 @@ func readRESTWriteCopy(status int, body []byte, slotAlreadyUsed bool, rows *rest
 	switch {
 	case statusEvidence(status) == copyRefused:
 		return notTheNodesAnswer, copyRefused
+	case reply.nodesVerdict:
+		return nodesVerdictUnderStatus, copyMayHaveRun
 	case status == http.StatusTooManyRequests || rpcInterfaceMessages.ServerStatusMayHaveReachedNode(status):
 		return notTheNodesAnswer, copyMayHaveRun
 	case rows == nil && is2xx && json.Valid(body):
 		return restReplyAsToday, copyMayHaveRun
-	case slotAlreadyUsed && !is2xx:
+	case reply.slotAlreadyUsed && !is2xx:
 		return slotUsedUnderStatus, copyMayHaveRun
 	case rows == nil && restCallerStatus(status):
 		return restReplyAsToday, copyMayHaveRun
