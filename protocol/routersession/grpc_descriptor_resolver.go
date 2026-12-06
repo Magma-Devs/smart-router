@@ -1024,8 +1024,13 @@ func (r *GRPCDescriptorResolver) rememberSymbolNotDescribed(name string) {
 	r.undescribedSymbols[strings.Clone(key)] = now
 }
 
-// heldMethod returns the method a held file's service describes, or nil.
+// heldMethod returns the method a held file's service describes, or nil. A service the url's descriptor
+// set answers for is left to the set (lookupService): a held file can be the node's own build of the
+// service's file, held for another lookup, and in "hybrid" mode the set answers first.
 func (r *GRPCDescriptorResolver) heldMethod(service, method string) *desc.MethodDescriptor {
+	if _, answered, _ := r.fromDescriptorSet(service); answered {
+		return nil
+	}
 	descriptor, held := r.fromHeld(service)
 	if !held {
 		return nil

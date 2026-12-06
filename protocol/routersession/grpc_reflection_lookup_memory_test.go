@@ -16,6 +16,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/reflection"
 	reflectionv1 "google.golang.org/grpc/reflection/grpc_reflection_v1"
+	"google.golang.org/protobuf/encoding/prototext"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -283,4 +284,64 @@ func TestGRPCParseInputMessage_ATypeWhoseImportTheNodeCannotGiveIsNotRememberedA
 		require.NotErrorIs(t, err, ErrGRPCRequestNotValidJSON, "conversion %d", i+1)
 	}
 	require.False(t, g.resolver.symbolRememberedNotDescribed("routertest.anyholder.v1.Payload"))
+}
+
+// ownBuildFile builds the file text describes over files, and adds it to them.
+func ownBuildFile(t *testing.T, files *protoregistry.Files, text string) protoreflect.FileDescriptor {
+	t.Helper()
+	fdp := &descriptorpb.FileDescriptorProto{}
+	require.NoError(t, prototext.Unmarshal([]byte(text), fdp))
+	fd, err := protodesc.NewFile(fdp, files)
+	require.NoError(t, err)
+	require.NoError(t, files.RegisterFile(fd))
+	return fd
+}
+
+// queryFileText is routertest/ownbuild.proto with routertest.ownbuild.v1.Query/Get reading request.
+func queryFileText(request string) string {
+	return `name: "routertest/ownbuild.proto" package: "routertest.ownbuild.v1" syntax: "proto3"
+dependency: "google/protobuf/empty.proto"
+message_type { name: "` + request + `" field { name: "a" number: 1 label: LABEL_OPTIONAL type: TYPE_STRING } }
+service { name: "Query" method { name: "Get" input_type: ".routertest.ownbuild.v1.` + request + `" output_type: ".google.protobuf.Empty" } }`
+}
+
+// ownBuildNode lists routertest.ownbuild.v1.Query.
+type ownBuildNode struct{}
+
+func (ownBuildNode) GetServiceInfo() map[string]grpc.ServiceInfo {
+	return map[string]grpc.ServiceInfo{"routertest.ownbuild.v1.Query": {}}
+}
+
+// In "hybrid" mode the descriptor set answers a method first, as it answers a symbol first. The node's
+// own build of the service's file, held because another lookup's file imports it, does not stand in for
+// the set's: here the two builds read different requests.
+func TestDescriptorResolver_InHybridModeTheSetAnswersAMethodBeforeAHeldNodeFile(t *testing.T) {
+	setFiles := new(protoregistry.Files)
+	require.NoError(t, setFiles.RegisterFile(emptypb.File_google_protobuf_empty_proto))
+	setFile := ownBuildFile(t, setFiles, queryFileText("SetRequest"))
+
+	nodeFiles := new(protoregistry.Files)
+	require.NoError(t, nodeFiles.RegisterFile(emptypb.File_google_protobuf_empty_proto))
+	ownBuildFile(t, nodeFiles, queryFileText("NodeRequest"))
+	ownBuildFile(t, nodeFiles, `name: "routertest/ownbuild_user.proto" package: "routertest.ownbuild.v1.user" syntax: "proto3"
+dependency: "routertest/ownbuild.proto"
+message_type { name: "User" field { name: "r" number: 1 label: LABEL_OPTIONAL type: TYPE_MESSAGE type_name: ".routertest.ownbuild.v1.NodeRequest" } }`)
+	server := grpc.NewServer()
+	reflectionv1.RegisterServerReflectionServer(server, reflection.NewServerV1(reflection.ServerOptions{
+		Services:           ownBuildNode{},
+		DescriptorResolver: nodeFiles,
+		ExtensionResolver:  new(protoregistry.Types),
+	}))
+	g := newGRPCConnOverServer(t, &slowReflectionServer{conn: serveOverBufconn(t, server)})
+	g.nodeUrl.GrpcConfig.DescriptorSource = common.GrpcDescriptorSourceHybrid
+	g.nodeUrl.GrpcConfig.DescriptorSetPath = writeDescriptorSet(t, emptypb.File_google_protobuf_empty_proto, setFile)
+
+	// A type the set lacks, asked of the node (the router's reflection answers, or a conversion): the
+	// node's file and its imports, its own build of routertest/ownbuild.proto among them, are held.
+	_, err := g.resolver.lookupSymbol(context.Background(), "routertest.ownbuild.v1.user.User")
+	require.NoError(t, err)
+
+	md, err := g.resolver.MethodDescriptor(context.Background(), "routertest.ownbuild.v1.Query", "Get")
+	require.NoError(t, err)
+	require.Equal(t, "routertest.ownbuild.v1.SetRequest", md.GetInputType().GetFullyQualifiedName(), "the set's definition")
 }
