@@ -371,7 +371,6 @@ func (rpsr *RPCSmartRouter) Start(ctx context.Context, options *rpcSmartRouterSt
 	options.bootBarrier = newBootConfigBarrier(parallelJobs)
 
 	utils.FormatInfo("RPCSmartRouter identifier: " + smartRouterIdentifier)
-	utils.FormatInfo("RPCSmartRouter setting up endpoints", utils.Attribute{Key: "length", Value: strconv.Itoa(parallelJobs)})
 
 	relaysMonitorAggregator := metrics.NewRelaysMonitorAggregator(options.cmdFlags.RelaysHealthIntervalFlag, smartRouterMetricsManager)
 	for _, rpcEndpoint := range options.rpcEndpoints {
@@ -415,11 +414,6 @@ func (rpsr *RPCSmartRouter) Start(ctx context.Context, options *rpcSmartRouterSt
 		}
 		rpsr.updateEpoch(ctx, epoch)
 	})
-
-	// Log that epoch timer is configured for all session managers
-	utils.FormatInfo("RPCSmartRouter: Registered epoch timer callback for all session managers",
-		utils.LogAttr("sessionManagerCount", len(rpsr.sessionManagers)),
-	)
 
 	// Start the epoch timer
 	rpsr.epochTimer.Start(ctx)
@@ -3005,7 +2999,7 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 					continue
 				}
 
-				utils.FormatInfo("created direct RPC connection",
+				utils.FormatDebug("created direct RPC connection",
 					utils.LogAttr("endpoint", metrics.NodeLogName(provider.Name, url.Url)),
 					utils.LogAttr("protocol", directConn.GetProtocol()),
 					utils.LogAttr("provider", provider.Name),
@@ -4143,14 +4137,6 @@ func (rpsr *RPCSmartRouter) updateEpoch(ctx context.Context, epoch uint64) {
 	rpsr.mu.Unlock()
 
 	for _, chainKey := range chainKeys {
-		chainKeyLog := chainKey
-
-		utils.FormatInfo("ConsumerSessionManager: Epoch update triggered",
-			utils.LogAttr("epoch", epoch),
-			utils.LogAttr("chainKey", chainKeyLog),
-			utils.LogAttr("time", time.Now().Format("15:04:05 MST")),
-		)
-
 		// Re-verify the configured providers before taking the lock. A provider that
 		// accepts the connection and never answers holds its probe for
 		// SpecReVerifyAttemptTimeout, and every /debug/* state read waits on rpsr.mu, so
@@ -4178,7 +4164,7 @@ func (rpsr *RPCSmartRouter) updateEpoch(ctx context.Context, epoch uint64) {
 			// the cross-chain bound is Σ ⌈N_chain/conc⌉ × SpecReVerifyAttemptTimeout.
 			if elapsed := time.Since(reverifyStart); elapsed > SpecReVerifyAttemptTimeout {
 				utils.FormatWarning("re-verify: cycle exceeded single-attempt timeout — consider tuning SpecReVerifyConcurrency", nil,
-					utils.LogAttr("chainKey", chainKeyLog),
+					utils.LogAttr("chainKey", chainKey),
 					utils.LogAttr("elapsed", elapsed.String()),
 					utils.LogAttr("attemptTimeout", SpecReVerifyAttemptTimeout.String()),
 				)
@@ -4201,7 +4187,7 @@ func (rpsr *RPCSmartRouter) updateEpoch(ctx context.Context, epoch uint64) {
 		if reset {
 			utils.FormatInfo("re-verify: the pairing was reset while the epoch pass probed, its verdicts are dropped",
 				utils.LogAttr("epoch", epoch),
-				utils.LogAttr("chainKey", chainKeyLog),
+				utils.LogAttr("chainKey", chainKey),
 			)
 		}
 
@@ -4218,8 +4204,8 @@ func (rpsr *RPCSmartRouter) updateEpoch(ctx context.Context, epoch uint64) {
 			failedStatic = failedReverification(inputs, reverifyTierStatic, probedStatic)
 			failedBackup = failedReverification(inputs, reverifyTierBackup, probedBackup)
 		}
-		freshProviderSessions := freshenTier(oldProviderSessions, epoch, failedStatic, "Created fresh provider session for epoch", chainKeyLog)
-		freshBackupSessions := freshenTier(oldBackupSessions, epoch, failedBackup, "Created fresh backup provider session for epoch", chainKeyLog)
+		freshProviderSessions := freshenTier(oldProviderSessions, epoch, failedStatic, "Created fresh provider session for epoch", chainKey)
+		freshBackupSessions := freshenTier(oldBackupSessions, epoch, failedBackup, "Created fresh backup provider session for epoch", chainKey)
 
 		// Reconcile the probes against the fresh maps: drop entries whose provider
 		// failed validation (demote), and append new sessions for configured
@@ -4266,7 +4252,7 @@ func (rpsr *RPCSmartRouter) updateEpoch(ctx context.Context, epoch uint64) {
 		if err != nil {
 			utils.FormatError("Failed to update providers on epoch change", err,
 				utils.LogAttr("epoch", epoch),
-				utils.LogAttr("chainKey", chainKeyLog),
+				utils.LogAttr("chainKey", chainKey),
 			)
 		}
 		after()
@@ -5127,7 +5113,6 @@ func (rpsr *RPCSmartRouter) cleanupStaleTrackers(
 
 	// Get all tracked endpoints and remove stale ones
 	trackedEndpoints := server.endpointChainTrackerManager.GetAllEndpoints()
-	removedCount := 0
 	for _, trackedURL := range trackedEndpoints {
 		if !currentEndpoints[trackedURL] {
 			utils.FormatInfo("removing stale ChainTracker on epoch update",
@@ -5141,16 +5126,7 @@ func (rpsr *RPCSmartRouter) cleanupStaleTrackers(
 			if server.smartRouterEndpointMetrics != nil && server.listenEndpoint != nil {
 				server.smartRouterEndpointMetrics.ForgetEndpointURLLatestBlock(server.listenEndpoint.ChainID, server.listenEndpoint.ApiInterface, trackedURL)
 			}
-			removedCount++
 		}
-	}
-
-	if removedCount > 0 {
-		utils.FormatInfo("epoch update: cleaned up stale ChainTrackers",
-			utils.LogAttr("chainKey", chainKey),
-			utils.LogAttr("removed", removedCount),
-			utils.LogAttr("remaining", server.endpointChainTrackerManager.GetEndpointCount()),
-		)
 	}
 }
 

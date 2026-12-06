@@ -12,7 +12,6 @@ type ClientFacingError struct {
 	UpstreamStatusText  string // the status line, e.g. "503 Service Unavailable"
 	UpstreamBody        []byte // the upstream's body, with its secrets withheld (utils.RedactSecrets)
 	UpstreamContentType string // the upstream's Content-Type, empty when it sent none
-	Cause               string // leaf cause text for a transport failure (no upstream answer)
 	// TimedOut marks a no-answer that is a timeout: the reply is 504 and names Timeout.
 	TimedOut bool
 	// Timeout is the request's processing timeout, filled by the router once the relay has ended.
@@ -22,7 +21,11 @@ type ClientFacingError struct {
 	RouterErrorName string
 }
 
-// NoAnswerMessage is the router's one sentence when no upstream answered.
+// NoAnswerMessage is the router's one sentence when no upstream answered. It names the kind of
+// failure and nothing from the transport error itself: that text carries the node's url and
+// address and the router's own, and none of them belong in the reply (MAG-5200). Which providers
+// were tried is in Router-Provider-Address, and the full error is in the router's log under
+// Router-Guid.
 func (cf *ClientFacingError) NoAnswerMessage() string {
 	if cf.TimedOut {
 		if cf.Timeout > 0 {
@@ -30,7 +33,41 @@ func (cf *ClientFacingError) NoAnswerMessage() string {
 		}
 		return "no answer from upstream within the request's timeout"
 	}
-	return "no answer from upstream: " + cf.Cause
+	if failure := noAnswerFailures[cf.RouterErrorCode]; failure.kind != "" {
+		return "no answer from upstream: " + failure.kind
+	}
+	return "no answer from upstream"
+}
+
+// noAnswerFailure is what one registry code that means no upstream answered says in the reply: a
+// timeout, which is a 504 and names the request's timeout, or the kind of failure, which is a 502.
+type noAnswerFailure struct {
+	timedOut bool
+	kind     string
+}
+
+// noAnswerFailures are the registry codes that mean "no answer from the upstream": the router speaks
+// for itself there (MAG-4218, MAG-4481), and names the kind of failure and no address (MAG-5200).
+// This is the one list: the relay reads it to decide that no upstream answered (NoAnswerFailure),
+// and NoAnswerMessage reads it for the sentence, so a code added here gets both.
+var noAnswerFailures = map[uint32]noAnswerFailure{
+	RouterErrorConnectionTimeout.Code:  {timedOut: true},
+	RouterErrorContextDeadline.Code:    {timedOut: true},
+	RouterErrorConnectionRefused.Code:  {kind: "connection refused"},
+	RouterErrorDNSFailure.Code:         {kind: "DNS lookup failed"},
+	RouterErrorTLSMismatch.Code:        {kind: "HTTP/HTTPS protocol mismatch"},
+	RouterErrorConnectionReset.Code:    {kind: "connection reset"},
+	RouterErrorConnectionClosed.Code:   {kind: "connection closed"},
+	RouterErrorNetworkUnreachable.Code: {kind: "network unreachable"},
+	// A gRPC call the router's own client could not deliver (MAG-4355).
+	RouterErrorProviderUnavailable.Code: {kind: "provider unavailable"},
+}
+
+// NoAnswerFailure reports whether the registry code means that no upstream answered, and whether
+// that failure is a timeout.
+func NoAnswerFailure(code uint32) (timedOut, noAnswer bool) {
+	failure, noAnswer := noAnswerFailures[code]
+	return failure.timedOut, noAnswer
 }
 
 // GetClientFacing is nil-safe, like the other RelayResult getters.

@@ -148,17 +148,46 @@ func (c *Client) sendBatchHTTP(ctx context.Context, op *requestOp, msgs []*Jsonr
 		return fmt.Errorf("expected start of array, got %v", t)
 	}
 
+	// op.resp holds one answer per id the batch sent. An element under an id the batch did not
+	// send, or under one already answered, is dropped, so each id fills its slot at most once
+	// and delivery never waits on the caller (MAG-6044). Ids match by JSON value, and a
+	// delivered answer carries the id as sent, which BatchCallContext looks it up by.
+	unanswered := make(map[string]json.RawMessage, len(op.ids))
+	for _, id := range op.ids {
+		unanswered[batchIDKey(id)] = id
+	}
+	dropped := 0
+	var firstDropped *JsonrpcMessage
 	// Stream decode each message one by one to avoid buffering entire array in memory
 	for dec.More() {
 		var respmsg JsonrpcMessage
 		if err := dec.Decode(&respmsg); err != nil {
 			return err
 		}
-		select {
-		case op.resp <- &respmsg:
-		case <-ctx.Done():
-			return ctx.Err()
+		key := batchIDKey(respmsg.ID)
+		sentID, ok := unanswered[key]
+		if !ok {
+			if firstDropped == nil {
+				firstDropped = &respmsg
+			}
+			dropped++
+			continue
 		}
+		delete(unanswered, key)
+		respmsg.ID = sentID
+		op.resp <- &respmsg
+	}
+	// A batch of one has one answer to take: when its id got none, the reply's first element
+	// under another id is that answer. A node answers a request it cannot read with a null id.
+	if len(op.ids) == 1 && len(unanswered) == 1 && firstDropped != nil {
+		firstDropped.ID = op.ids[0]
+		op.resp <- firstDropped
+		clear(unanswered)
+		dropped--
+	}
+	if dropped > 0 {
+		utils.FormatDebug("batch reply elements dropped: id not sent or already answered",
+			utils.LogAttr("dropped", dropped), utils.LogAttr("sent", len(op.ids)))
 	}
 
 	// Read end of array ']'
@@ -169,8 +198,40 @@ func (c *Client) sendBatchHTTP(ctx context.Context, op *requestOp, msgs []*Jsonr
 	if delim, ok := t.(json.Delim); !ok || delim != ']' {
 		return fmt.Errorf("expected end of array, got %v", t)
 	}
-
+	// The whole reply is read, so an id with no answer gets none: say so now rather than
+	// leave the caller waiting on op.resp for its context (MAG-6044).
+	if len(unanswered) > 0 {
+		return &batchMissingAnswersError{missing: len(unanswered), sent: len(op.ids)}
+	}
 	return nil
+}
+
+// batchMissingAnswersError is a batch reply read in full that answers only some of the ids the
+// batch sent. sendBatchHTTP delivers the answers it has before returning it. Its text names the
+// counts only: never the reply's content or the node's url.
+type batchMissingAnswersError struct {
+	missing int
+	sent    int
+}
+
+func (e *batchMissingAnswersError) Error() string {
+	return fmt.Sprintf("batch reply has no answer for %d of %d elements", e.missing, e.sent)
+}
+
+// batchIDKey is an id's JSON value in one encoding: "a<b" and its escaped form give one key,
+// 1 and "1" stay apart, and a number keeps its text. An id that does not parse keys as its bytes.
+func batchIDKey(id json.RawMessage) string {
+	dec := json.NewDecoder(bytes.NewReader(id))
+	dec.UseNumber()
+	var v interface{}
+	if err := dec.Decode(&v); err != nil {
+		return string(id)
+	}
+	key, err := json.Marshal(v)
+	if err != nil {
+		return string(id)
+	}
+	return string(key)
 }
 
 func (hc *httpConn) doRequest(ctx context.Context, msg interface{}, isJsonRPC bool, strict bool) (io.ReadCloser, error) {

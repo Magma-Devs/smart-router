@@ -10,6 +10,7 @@ import (
 	"github.com/goccy/go-json"
 
 	"github.com/gofiber/fiber/v2"
+	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/parser"
 	"github.com/magma-Devs/smart-router/utils"
 	"google.golang.org/grpc/metadata"
@@ -125,10 +126,13 @@ func (rpccl *RPCConsumerLogs) GetUniqueGuidResponseForError(responseError error,
 	if ReturnMaskedErrors == "false" {
 		// Every client-facing error envelope — jsonrpc, tendermint, rest, grpc and
 		// ws — is built here, so this is the one place that has to strip upstream
-		// credentials. net/http's *url.Error embeds the full request url and Go
-		// masks only the userinfo password, so a transport failure would otherwise
-		// hand the caller the node-url's api key.
-		data.Error = utils.RedactSecrets(responseError.Error())
+		// credentials and addresses. net/http's *url.Error embeds the full request
+		// url and Go masks only the userinfo password, and a socket error names both
+		// ends of the connection, the router's pod among them: an error no row
+		// classifies (a broken pipe, a certificate the router refused) would hand the
+		// caller the node-url's api key, the node's host and address, and the pod's
+		// (MAG-5200). The line logged below keeps the full text.
+		data.Error = common.RedactAddresses(responseError.Error())
 	}
 
 	// The listeners pass the request's GUID in decimal, so GUID reads as it does on the request's
