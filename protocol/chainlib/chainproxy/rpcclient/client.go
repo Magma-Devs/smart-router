@@ -401,8 +401,9 @@ func flatMessage(wireID json.RawMessage, method string, fields map[string]interf
 // BatchCall sends all given requests as a single batch and waits for the server
 // to return a response for all of them.
 //
-// In contrast to Call, BatchCall only returns I/O errors. Any error specific to
-// a request is reported through the Error field of the corresponding BatchElem.
+// In contrast to Call, an error the server answers a request with is not returned:
+// it is reported through the Error field of the corresponding BatchElem. BatchCall
+// returns the errors BatchCallContext returns, with a context that has no deadline.
 //
 // Note that batch calls may not be executed atomically on the server side.
 func (c *Client) BatchCall(b []BatchElemWithId, strict bool) error {
@@ -414,9 +415,17 @@ func (c *Client) BatchCall(b []BatchElemWithId, strict bool) error {
 // to return a response for all of them. The wait duration is bounded by the
 // context's deadline.
 //
-// In contrast to CallContext, BatchCallContext only returns errors that have occurred
-// while sending the request. Any error specific to a request is reported through the
-// Error field of the corresponding BatchElem.
+// In contrast to CallContext, an error the server answers a request with is not
+// returned: it is reported through the Error field of the corresponding BatchElem.
+// BatchCallContext returns an error when:
+//   - a request cannot be built, the batch cannot be sent, or, over HTTP, the reply
+//     cannot be read;
+//   - over HTTP, the reply, read in full, has no answer for some of the requests. The
+//     error is "batch reply has no answer for N of M elements", and each element with
+//     no answer carries the same error in its Error field;
+//   - the context ends, or the connection closes, before every answer has come. When
+//     some answers came, the error is "partial batches response" and wraps the cause;
+//     when none came, it is the cause. The elements with no answer are left unchanged.
 //
 // Note that batch calls may not be executed atomically on the server side.
 func (c *Client) BatchCallContext(ctx context.Context, b []BatchElemWithId, strict bool) error {
