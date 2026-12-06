@@ -128,9 +128,13 @@ func checkXRPLBatch(msgs []JsonrpcMessage) error {
 
 // checkXRPLBatchResponseError reads each element of a batch reply with the single-reply rule for a
 // read (CheckXRPLResponseError): the JSON-RPC envelope, then "status":"error" inside result, so a
-// "not found" inside result is a node error in a batch exactly as it is on its own (MAG-5049). The
-// engine result is not read: checkXRPLBatch keeps a submission out of a batch. The elements are
-// combined as on every chain (checkResponseErrorForBatch).
+// "not found" inside result is a failed element, not an answer (MAG-5049). The engine result is
+// not read: checkXRPLBatch keeps a submission out of a batch.
+//
+// The elements are combined as on every chain (checkResponseErrorForBatch), and the batch then
+// follows the batch rules, not a single reply's: a success masks its siblings by default, a failed
+// batch is not sent again unless batch retries are on, and its message joins the elements', so the
+// registry's XRP rows read the first failed element.
 func checkXRPLBatchResponseError(data []byte, _ int) (bool, string) {
 	return checkResponseErrorForBatch(data, func(scan jsonrpcScanResult, scanErr error, element []byte) (bool, string) {
 		hasErr, msg, resultBytes := classifyJsonrpcEnvelope(scan, scanErr, element, "JSON-RPC batch element")
