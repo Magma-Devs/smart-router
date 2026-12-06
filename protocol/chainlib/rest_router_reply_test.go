@@ -487,6 +487,7 @@ func restRouterReplyCases() []restRouterReplyCase {
 	)
 	return []restRouterReplyCase{
 		// REQUEST_REFUSED: the request itself.
+		{"a method the spec serves, on a path no collection reaches", nil, fmt.Errorf("%w: no GET collection serves the path /notInTheSpec", common.APINotSupportedError), http.StatusBadRequest, RouterReplyRequestRefused, "This path is not served."},
 		{"a named provider not configured", nil, routersession.SelectedProviderNotConfiguredError, http.StatusBadRequest, RouterReplyRequestRefused, routersession.SelectedProviderNotConfiguredError.Error()},
 		{"an api switched off", nil, common.APIDisabledError, http.StatusBadRequest, RouterReplyRequestRefused, "This API is disabled on this router."},
 		{"a path that cannot be read", nil, fmt.Errorf("%w: %w", ErrRESTRequestPathUnreadable, errors.New(`parse "/%zz": invalid URL escape "%zz"`)), http.StatusBadRequest, RouterReplyRequestRefused, "The request path cannot be read."},
@@ -557,6 +558,7 @@ func TestRESTFailedRelayReply_TheRoutersOwnReplies(t *testing.T) {
 // error and sentinel, bare or wrapped, gets a reply of its own.
 func TestRESTRouterReplyFor_NoKnownErrorIsARouterFault(t *testing.T) {
 	known := []error{
+		common.APINotSupportedError,
 		routersession.SelectedProviderNotConfiguredError,
 		routersession.SelectedProviderUnavailableError,
 		routersession.SelectedProviderAlreadyFailedError,
@@ -633,4 +635,126 @@ func TestRESTListener_EveryRouterReplyCarriesRouterGuid(t *testing.T) {
 			require.Equal(t, tc.message, requireRESTRouterReply(t, body, header.Get(common.GUID_HEADER_NAME), tc.code))
 		})
 	}
+}
+
+// tonRESTParser is the REST parser of a chain whose collections all sit on an internal path: TONT
+// (testdata/ton_internal_paths.json), which imports TON's GET and POST collections on /v2 and /v3.
+func tonRESTParser(t *testing.T) ChainParser {
+	t.Helper()
+	spec, err := specutils.GetSpecFromLocalDirs([]string{"testdata"}, "TONT")
+	require.NoError(t, err)
+	parser, err := NewChainParser(spectypes.APIInterfaceRest)
+	require.NoError(t, err)
+	parser.SetSpec(spec)
+	return parser
+}
+
+// On a spec whose collections all sit on an internal path, a path none of them lists reaches no
+// collection: an unlisted path is relayed only on a collection with no internal path (ticket 4181 is
+// to let it reach the node). A method the spec serves there is refused with 400, "This path is not
+// served." (it got 405 with an empty Allow, and 501 on main). The 405 stays for a method the spec has
+// no collection for, with an Allow that is never empty. A listed path is served.
+func TestRESTListener_APathNoInternalPathCollectionReachesIs400(t *testing.T) {
+	app, calls := cosmosHubRESTApp(t, tonRESTParser(t), common.ConsumerCmdFlags{})
+
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/notInTheSpec"},
+		{http.MethodPost, "/notInTheSpec"},
+		{http.MethodGet, "/"},
+		{http.MethodHead, "/notInTheSpec"},
+	} {
+		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
+			status, header, body := testApp(t, app, httptest.NewRequest(tc.method, tc.path, nil))
+			require.Equal(t, http.StatusBadRequest, status, "body: %s", body)
+			require.Empty(t, header.Get(fiber.HeaderAllow))
+			require.NotEmpty(t, header.Get(common.GUID_HEADER_NAME))
+			if tc.method != http.MethodHead {
+				require.Equal(t, "This path is not served.", requireRESTRouterReply(t, body, header.Get(common.GUID_HEADER_NAME), RouterReplyRequestRefused))
+			}
+		})
+	}
+
+	for _, tc := range []struct{ path, allow string }{
+		{"/notInTheSpec", "GET, HEAD, POST"}, // no method reaches the path: every method the spec serves
+		{"/getMasterchainInfo", "GET, HEAD"}, // the methods that reach it
+	} {
+		status, header, body := testApp(t, app, httptest.NewRequest(http.MethodPut, tc.path, nil))
+		require.Equal(t, http.StatusMethodNotAllowed, status, "%s body: %s", tc.path, body)
+		require.Equal(t, tc.allow, header.Get(fiber.HeaderAllow), tc.path)
+		require.Equal(t, "This path is not served with HTTP PUT.", requireRESTRouterReply(t, body, header.Get(common.GUID_HEADER_NAME), RouterReplyRequestRefused))
+	}
+	require.Empty(t, calls.sent(), "no provider is asked")
+
+	status, _, body := testApp(t, app, httptest.NewRequest(http.MethodGet, "/getMasterchainInfo", nil))
+	require.Equal(t, http.StatusOK, status, "a listed path is served: %s", body)
+	require.Equal(t, []string{http.MethodGet}, calls.sent())
+}
+
+// /favicon.ico answers GET and HEAD itself; any other method there reaches the REST routes and is
+// refused in the router's own reply, with Router-Guid and the CORS headers (it got a bare 405).
+func TestRESTListener_AnotherMethodOnTheFaviconIsTheRoutersReply(t *testing.T) {
+	app, calls := cosmosHubRESTApp(t, cosmosHubRESTParser(t, true), corsFlags)
+	for _, method := range []string{http.MethodPut, http.MethodPatch, http.MethodDelete} {
+		req := httptest.NewRequest(method, "/favicon.ico", nil)
+		req.Header.Set(fiber.HeaderOrigin, "https://app.example")
+		status, header, body := testApp(t, app, req)
+		require.Equal(t, http.StatusMethodNotAllowed, status, "%s body: %s", method, body)
+		require.Equal(t, "GET, HEAD, POST", header.Get(fiber.HeaderAllow), method)
+		require.Equal(t, "This path is not served with HTTP "+method+".", requireRESTRouterReply(t, body, header.Get(common.GUID_HEADER_NAME), RouterReplyRequestRefused))
+		requireCORS(t, header)
+	}
+	status, _, _ := testApp(t, app, httptest.NewRequest(http.MethodGet, "/favicon.ico", nil))
+	require.Equal(t, http.StatusNoContent, status, "GET keeps the favicon route's answer")
+	require.Empty(t, calls.sent())
+}
+
+// The other listeners keep the favicon route's own answer to any method (MAG-5255 changes REST only).
+func TestCreateAndSetupBaseAppListener_TheFaviconRouteAnswersEveryMethodElsewhere(t *testing.T) {
+	app := createAndSetupBaseAppListener(common.ConsumerCmdFlags{}, "/health", alwaysHealthyReporter{}, false)
+	response, err := app.Test(httptest.NewRequest(http.MethodPut, "/favicon.ico", nil))
+	require.NoError(t, err)
+	defer response.Body.Close()
+	require.Equal(t, http.StatusMethodNotAllowed, response.StatusCode)
+	require.Equal(t, "GET, HEAD, OPTIONS", response.Header.Get(fiber.HeaderAllow))
+}
+
+// A HEAD is served as its GET path by path: only a path with a HEAD api of its own is sent to the node
+// as a HEAD. One HEAD api in the spec does not stop every other path's HEAD from being its GET.
+func TestRestParseMsg_AHeadIsItsGetUnlessThePathHasAHeadApi(t *testing.T) {
+	const headPath = "/cosmos/base/tendermint/v1beta1/node_info"
+	parser := cosmosHubRESTParserWith(t, func(spec *spectypes.Spec) {
+		spec.ApiCollections = append(spec.ApiCollections, &spectypes.ApiCollection{
+			Enabled:        true,
+			CollectionData: spectypes.CollectionData{ApiInterface: spectypes.APIInterfaceRest, Type: http.MethodHead},
+			Apis: []*spectypes.Api{{
+				Name: headPath, Enabled: true, ComputeUnits: 10,
+				BlockParsing: spectypes.BlockParser{ParserFunc: spectypes.PARSER_FUNC_DEFAULT, ParserArg: []string{"latest"}},
+			}},
+		})
+	})
+	own, err := parser.ParseMsg(headPath, nil, http.MethodHead, nil, extensionslib.ExtensionInfo{})
+	require.NoError(t, err)
+	require.Equal(t, http.MethodHead, own.GetApiCollection().CollectionData.Type, "the path's own HEAD api")
+
+	other, err := parser.ParseMsg(latestBlockPath, nil, http.MethodHead, nil, extensionslib.ExtensionInfo{})
+	require.NoError(t, err)
+	require.Equal(t, http.MethodGet, other.GetApiCollection().CollectionData.Type, "any other path's HEAD is its GET")
+	require.Equal(t, []string{http.MethodGet, http.MethodHead, http.MethodPost}, parser.(*RestChainParser).AllowedMethods(latestBlockPath))
+}
+
+// A method that only a disabled collection declares is refused (ticket 5931): on REST, with 400 and
+// REQUEST_REFUSED.
+func TestRESTListener_AMethodADisabledCollectionDeclaresIs400(t *testing.T) {
+	parser := cosmosHubRESTParserWith(t, func(spec *spectypes.Spec) {
+		spec.ApiCollections = append(spec.ApiCollections, &spectypes.ApiCollection{
+			Enabled:        false,
+			CollectionData: spectypes.CollectionData{ApiInterface: spectypes.APIInterfaceRest, Type: http.MethodGet, AddOn: "debug"},
+			Apis:           []*spectypes.Api{{Name: "/debug/vars", Enabled: true, ComputeUnits: 10}},
+		})
+	})
+	app, calls := cosmosHubRESTApp(t, parser, common.ConsumerCmdFlags{})
+	status, header, body := testApp(t, app, httptest.NewRequest(http.MethodGet, "/debug/vars", nil))
+	require.Equal(t, http.StatusBadRequest, status, "body: %s", body)
+	require.Equal(t, "This API is disabled on this router.", requireRESTRouterReply(t, body, header.Get(common.GUID_HEADER_NAME), RouterReplyRequestRefused))
+	require.Empty(t, calls.sent())
 }

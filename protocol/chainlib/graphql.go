@@ -348,8 +348,8 @@ func (apil *GraphQLChainListener) Serve(ctx context.Context, cmdFlags common.Con
 	// false: this listener serves no websockets and registers no GET route, so handing an
 	// upgrade on here would turn a health probe into a chain request. GraphQL subscriptions
 	// would need their own transport; gRPC carries streaming on this chain.
-	// true: a DELETE reaches refuseGraphQLMethod below instead of the shared 204 (MAG-4524).
-	app := createAndSetupBaseAppListener(cmdFlags, apil.endpoint.HealthCheckPath, apil.healthReporter, false, true)
+	// A DELETE reaches refuseGraphQLMethod below (MAG-4524).
+	app := createAndSetupBaseAppListener(cmdFlags, apil.endpoint.HealthCheckPath, apil.healthReporter, false)
 
 	handlerPost := apil.relayHTTP(httpRelaySpec{
 		testMode:    common.IsTestMode(ctx),

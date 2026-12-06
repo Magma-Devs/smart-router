@@ -93,11 +93,11 @@ func (apip *RestChainParser) ParseMsg(urlPath string, data []byte, connectionTyp
 	urlWithNoQuery := urlObj.Path
 
 	// A HEAD reads what the GET of the same path reads (RFC 9110 section 9.3.2, MAG-3525). Unless the
-	// spec has a HEAD collection of its own, it is parsed on the GET collection, so the node is sent
-	// that GET, and the listener sends the reply without its body. A HEAD is never a write: a path
-	// whose GET the spec marks as one serves no HEAD.
+	// path has a HEAD api of its own, it is parsed on the GET collection, so the node is sent that
+	// GET, and the listener sends the reply without its body. A HEAD is never a write: a path whose
+	// GET the spec marks as one serves no HEAD.
 	lookupMethod := connectionType
-	if connectionType == http.MethodHead && !apip.hasCollectionOf(http.MethodHead) {
+	if connectionType == http.MethodHead && !apip.pathHasApi(urlWithNoQuery, http.MethodHead) {
 		lookupMethod = http.MethodGet
 	}
 
@@ -113,13 +113,11 @@ func (apip *RestChainParser) ParseMsg(urlPath string, data []byte, connectionTyp
 	apiCollection, err := apip.getApiCollection(lookupMethod, apiCont.collectionKey.InternalPath, apiCont.collectionKey.Addon)
 	if err != nil {
 		if errors.Is(err, common.APINotSupportedError) {
-			// No collection serves the request's method (R-D4): the listener refuses it with 405,
-			// and Allow names the methods the path is served with.
-			return nil, &RESTMethodNotAllowedError{Method: connectionType, Allow: apip.AllowedMethods(urlWithNoQuery)}
+			return nil, apip.notServedError(connectionType, lookupMethod, urlWithNoQuery)
 		}
 		return nil, err
 	}
-	if connectionType == http.MethodHead && api.Category.Stateful == common.CONSISTENCY_SELECT_ALL_PROVIDERS {
+	if connectionType == http.MethodHead && lookupMethod == http.MethodGet && api.Category.Stateful == common.CONSISTENCY_SELECT_ALL_PROVIDERS {
 		return nil, &RESTMethodNotAllowedError{Method: connectionType, Allow: apip.AllowedMethods(urlWithNoQuery)}
 	}
 	metadata = normalizeGenericContentType(metadata, data)
@@ -211,7 +209,21 @@ func (apip *RestChainParser) getSupportedApi(name, connectionType string) (*ApiC
 	return apiCont, nil
 }
 
-// hasCollectionOf reports whether the spec has an enabled REST collection of method.
+// notServedError is why a request in method, looked up on lookupMethod's collections, reaches no
+// collection on path. A method the spec has no collection for (decision R-D4) is refused with 405
+// (RESTMethodNotAllowedError). A method the spec serves on other paths is APINotSupportedError, which
+// the listener refuses with 400: on a spec whose collections all sit on an internal path (TON's /v2
+// and /v3), a path none of them lists reaches no collection at all, since an unlisted path is relayed
+// only on a collection with no internal path (ticket 4181 is to let it reach the node).
+func (apip *RestChainParser) notServedError(method, lookupMethod, path string) error {
+	if !apip.hasCollectionOf(lookupMethod) {
+		return &RESTMethodNotAllowedError{Method: method, Allow: apip.AllowedMethods(path)}
+	}
+	return fmt.Errorf("%w: no %s collection serves the path %s", common.APINotSupportedError, lookupMethod, path)
+}
+
+// hasCollectionOf reports whether the spec has an enabled REST collection of method, on any internal
+// path or add-on.
 func (apip *RestChainParser) hasCollectionOf(method string) bool {
 	apip.rwLock.RLock()
 	defer apip.rwLock.RUnlock()
@@ -223,48 +235,100 @@ func (apip *RestChainParser) hasCollectionOf(method string) bool {
 	return false
 }
 
+// pathHasApi reports whether the spec lists an api of method that matches path, switched off or not.
+func (apip *RestChainParser) pathHasApi(path, method string) bool {
+	apip.rwLock.RLock()
+	defer apip.rwLock.RUnlock()
+	_, ok, _ := findSpecApiByName(path, method, apip.serverApis)
+	return ok
+}
+
 // restMethodOrder is the order Allow lists methods in: the common ones first, any other after them,
 // alphabetically.
 var restMethodOrder = map[string]int{http.MethodGet: 0, http.MethodHead: 1, http.MethodPost: 2, http.MethodPut: 3, http.MethodPatch: 4, http.MethodDelete: 5}
 
-// AllowedMethods is the methods the spec serves path with: each one a request on path is relayed
-// with rather than refused for want of a collection (ParseMsg). A method whose api for path the spec
-// switches off is left out: that request is refused too. Unless the spec has a HEAD collection of its
-// own, HEAD is listed wherever GET is, but not where the path's GET is a write (MAG-3525).
+// AllowedMethods is the Allow of a REST request refused for its method: the methods the spec serves
+// path with, each one a request on path is relayed with rather than refused (ParseMsg). A method whose
+// api for path the spec switches off is left out: that request is refused too. HEAD is listed where
+// the path has a HEAD api of its own, or where GET is listed and the path's GET is not a write
+// (MAG-3525). On a path no method reaches (on a spec whose collections all sit on an internal path,
+// any path none of them lists), it is every method the spec serves somewhere, so Allow is never
+// empty.
 func (apip *RestChainParser) AllowedMethods(path string) []string {
 	if apip == nil {
 		return nil
 	}
 	apip.rwLock.RLock()
 	defer apip.rwLock.RUnlock()
-	headCollection := false
-	for key, collection := range apip.apiCollections {
-		if key.ConnectionType == http.MethodHead && collection != nil && collection.Enabled {
-			headCollection = true
-		}
+	allowed := apip.pathMethodsLocked(path)
+	if len(allowed) == 0 {
+		allowed = apip.specMethodsLocked()
 	}
+	sortRESTMethods(allowed)
+	return allowed
+}
+
+// pathMethodsLocked is the methods the spec serves path with (AllowedMethods). apip.rwLock must be
+// held.
+func (apip *RestChainParser) pathMethodsLocked(path string) []string {
 	var allowed []string
+	getWrite := false
 	for key, collection := range apip.apiCollections {
 		method := key.ConnectionType
-		if collection == nil || !collection.Enabled || slices.Contains(allowed, method) {
+		if method == http.MethodHead || collection == nil || !collection.Enabled || slices.Contains(allowed, method) {
 			continue
 		}
-		served := CollectionKey{ConnectionType: method}
-		write := false
-		if apiCont, ok, _ := findSpecApiByName(path, method, apip.serverApis); ok {
-			if apiCont.api == nil || !apiCont.api.Enabled {
-				continue
-			}
-			served = apiCont.collectionKey
-			write = apiCont.api.Category.Stateful == common.CONSISTENCY_SELECT_ALL_PROVIDERS
-		}
-		if servedBy, ok := apip.apiCollections[served]; ok && servedBy != nil && servedBy.Enabled {
+		if served, write := apip.servesLocked(path, method); served {
 			allowed = append(allowed, method)
-			if method == http.MethodGet && !write && !headCollection {
-				allowed = append(allowed, http.MethodHead)
+			if method == http.MethodGet {
+				getWrite = write
 			}
 		}
 	}
+	if _, ok, _ := findSpecApiByName(path, http.MethodHead, apip.serverApis); ok {
+		if served, _ := apip.servesLocked(path, http.MethodHead); served {
+			allowed = append(allowed, http.MethodHead)
+		}
+	} else if slices.Contains(allowed, http.MethodGet) && !getWrite {
+		allowed = append(allowed, http.MethodHead)
+	}
+	return allowed
+}
+
+// servesLocked reports whether a request in method on path is relayed rather than refused, and
+// whether it is a write: path's own api of method, switched on, in a collection that is, or else
+// the collection of method with no internal path or add-on, which relays an unlisted path.
+// apip.rwLock must be held.
+func (apip *RestChainParser) servesLocked(path, method string) (served, write bool) {
+	key := CollectionKey{ConnectionType: method}
+	if apiCont, ok, _ := findSpecApiByName(path, method, apip.serverApis); ok {
+		if apiCont.api == nil || !apiCont.api.Enabled {
+			return false, false
+		}
+		key = apiCont.collectionKey
+		write = apiCont.api.Category.Stateful == common.CONSISTENCY_SELECT_ALL_PROVIDERS
+	}
+	collection, ok := apip.apiCollections[key]
+	return ok && collection != nil && collection.Enabled, write
+}
+
+// specMethodsLocked is every method the spec has an enabled REST collection of, with HEAD beside GET.
+// apip.rwLock must be held.
+func (apip *RestChainParser) specMethodsLocked() []string {
+	var methods []string
+	for key, collection := range apip.apiCollections {
+		if collection != nil && collection.Enabled && !slices.Contains(methods, key.ConnectionType) {
+			methods = append(methods, key.ConnectionType)
+		}
+	}
+	if slices.Contains(methods, http.MethodGet) && !slices.Contains(methods, http.MethodHead) {
+		methods = append(methods, http.MethodHead)
+	}
+	return methods
+}
+
+// sortRESTMethods puts methods in the order Allow lists them (restMethodOrder).
+func sortRESTMethods(allowed []string) {
 	slices.SortFunc(allowed, func(a, b string) int {
 		rankA, knownA := restMethodOrder[a]
 		rankB, knownB := restMethodOrder[b]
@@ -279,7 +343,6 @@ func (apip *RestChainParser) AllowedMethods(path string) []string {
 			return strings.Compare(a, b)
 		}
 	})
-	return allowed
 }
 
 // SetSpec sets the spec for the TendermintChainParser
@@ -384,10 +447,13 @@ func (apil *RestChainListener) newApp(ctx context.Context, cmdFlags common.Consu
 	// false: rest serves no websockets and registers no GET route, so the next
 	// handler after the health route is the relay catch-all below. Handing an
 	// upgrade on here would turn a health probe into a chain request.
-	// true: a DELETE reaches the relay handlers, which refuse it with 405 unless the spec has a
-	// DELETE collection (MAG-5255).
-	app := createAndSetupBaseAppListener(cmdFlags, apil.endpoint.HealthCheckPath, apil.healthReporter, false, true, func(config *fiber.Config) {
-		config.ErrorHandler = restFrameworkErrorHandler(cmdFlags, apil.endpoint.ChainID)
+	// A DELETE reaches the relay handlers, which refuse it with 405 unless the spec has a DELETE
+	// collection, and so does any method on /favicon.ico but GET and HEAD (MAG-5255).
+	app := createAndSetupBaseAppListener(cmdFlags, apil.endpoint.HealthCheckPath, apil.healthReporter, false, listenerAppOption{
+		configure: func(config *fiber.Config) {
+			config.ErrorHandler = restFrameworkErrorHandler(cmdFlags, apil.endpoint.ChainID)
+		},
+		faviconGetOnly: true,
 	})
 	refuseUnknownMethods(app, cmdFlags, apil.endpoint.ChainID, apil.servedMethods)
 

@@ -16,6 +16,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
+	"github.com/magma-Devs/smart-router/utils"
 	"github.com/magma-Devs/smart-router/utils/rand"
 )
 
@@ -199,4 +200,58 @@ func TestParseRelay_ARESTHeadOnTheSpecsOwnHEADCollectionStaysAHead(t *testing.T)
 	require.NoError(t, err)
 	require.Equal(t, http.MethodHead, head.GetApiCollection().CollectionData.Type)
 	require.Equal(t, http.MethodHead, head.RelayPrivateData().ConnectionType)
+}
+
+// relayEndOf is the relay_end event the router logged for the request whose guid is guid, nil when
+// none was logged since the debug log buffer was enabled.
+func relayEndOf(guid string) map[string]any {
+	for _, line := range utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 100000) {
+		record := map[string]any{}
+		if json.Unmarshal(line, &record) != nil {
+			continue
+		}
+		if record["event"] == relayEndEvent && record["GUID"] == guid {
+			return record
+		}
+	}
+	return nil
+}
+
+// MAG-5255: REST answers a router-providers-block that names every provider with 400 REQUEST_REFUSED,
+// and its relay_end names the caller's error. The other interfaces answer it as before, word for word:
+// the mark the session manager puts on the empty pool keeps the error's text, which their replies
+// carry.
+func TestRESTRouterReply_ABlockOfEveryProviderChangesOnlyREST(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	originalTimeout := common.DefaultTimeout
+	common.DefaultTimeout = 2 * time.Second
+	t.Cleanup(func() { common.DefaultTimeout = originalTimeout })
+	utils.EnableDebugLogBuffer(100000)
+	t.Cleanup(utils.DisableDebugLogBuffer)
+
+	for _, iface := range failedReplyInterfaces() {
+		t.Run(iface.name, func(t *testing.T) {
+			upstream := newMethodRecordingUpstream(t, `{}`)
+			iface.headers = map[string]string{common.BLOCK_PROVIDERS_ADDRESSES_HEADER_NAME: "upstream-1"}
+			read := startFailedReplyRouter(t, iface, upstream.url)()
+			require.Empty(t, upstream.received(), "no provider is asked")
+			relayEnd := relayEndOf(read.guid)
+			require.NotNil(t, relayEnd, "the request's relay_end")
+			if iface.restShape {
+				require.Equal(t, http.StatusBadRequest, read.status, read.body)
+				routerError, _ := restRouterError(t, read)
+				require.Equal(t, chainlib.RouterReplyRequestRefused.Name, routerError)
+				require.Equal(t, common.RouterErrorUserInvalidRequest.Name, relayEnd["error_code"], "relay_end names the caller's error, as the reply does")
+				return
+			}
+			require.Equal(t, http.StatusInternalServerError, read.status, read.body)
+			require.Contains(t, read.body, routersession.PairingListEmptyError.Error(), "the reply reads as before")
+			for _, added := range []string{"router-providers-block", "excludes every provider", routersession.ProvidersBlockedByCallerError.Error()} {
+				require.NotContains(t, read.body, added)
+			}
+			require.Equal(t, common.RouterErrorNoProviders.Name, relayEnd["error_code"], "relay_end as before")
+		})
+	}
 }

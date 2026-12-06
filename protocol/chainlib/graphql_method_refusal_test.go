@@ -1,7 +1,6 @@
 package chainlib
 
 import (
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -75,21 +74,13 @@ func TestGraphQLListener_AMethodOtherThanPostIsRefused(t *testing.T) {
 	})
 }
 
-// The base listener answers a DELETE with 204 before any route runs, unless the listener routes it
-// itself. Every listener routes it today (REST since MAG-5255); the 204 is left for one that does not.
-func TestCreateAndSetupBaseAppListener_RoutesDeleteOnlyWhenAsked(t *testing.T) {
-	for _, routesDelete := range []bool{false, true} {
-		t.Run(fmt.Sprintf("routesDelete=%v", routesDelete), func(t *testing.T) {
-			app := createAndSetupBaseAppListener(common.ConsumerCmdFlags{}, "/health", alwaysHealthyReporter{}, false, routesDelete)
-			app.Delete("/*", func(c *fiber.Ctx) error { return c.Status(http.StatusTeapot).SendString("route") })
-			response, err := app.Test(httptest.NewRequest(http.MethodDelete, "/x/y", nil))
-			require.NoError(t, err)
-			defer response.Body.Close()
-			if routesDelete {
-				require.Equal(t, http.StatusTeapot, response.StatusCode, "the listener's own route answers")
-				return
-			}
-			require.Equal(t, http.StatusNoContent, response.StatusCode, "the shared 204, as before")
-		})
-	}
+// The base listener no longer answers a DELETE itself: it reaches the listener's own route, which
+// every listener has (REST since MAG-5255). It used to get 204 before any route ran.
+func TestCreateAndSetupBaseAppListener_ADeleteReachesTheListenersRoute(t *testing.T) {
+	app := createAndSetupBaseAppListener(common.ConsumerCmdFlags{}, "/health", alwaysHealthyReporter{}, false)
+	app.Delete("/*", func(c *fiber.Ctx) error { return c.Status(http.StatusTeapot).SendString("route") })
+	response, err := app.Test(httptest.NewRequest(http.MethodDelete, "/x/y", nil))
+	require.NoError(t, err)
+	defer response.Body.Close()
+	require.Equal(t, http.StatusTeapot, response.StatusCode, "the listener's own route answers")
 }

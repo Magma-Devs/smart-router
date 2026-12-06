@@ -2186,12 +2186,14 @@ func (csm *ConsumerSessionManager) GetSessions(ctx context.Context, wantedProvid
 	}
 
 	// A pool emptied by the caller's own router-providers-block is the caller's doing, not a router with
-	// no provider: it is marked ProvidersBlockedByCallerError (MAG-5255). A pinned refusal keeps its
-	// own error.
+	// no provider for the request: it is marked ProvidersBlockedByCallerError (MAG-5255), with the
+	// error's text unchanged. A pinned refusal keeps its own error. relayRoute is set below; the
+	// deferred check reads it then.
 	defer func() {
 		if errors.Is(errRet, PairingListEmptyError) && !errors.Is(errRet, SelectedProviderUnavailableError) &&
-			!errors.Is(errRet, SelectedProviderAlreadyFailedError) && csm.callerBlockedEveryProvider(usedProviders) {
-			errRet = fmt.Errorf("%w: %w", ProvidersBlockedByCallerError, errRet)
+			!errors.Is(errRet, SelectedProviderAlreadyFailedError) &&
+			csm.callerBlockedEveryProvider(ctx, usedProviders, addon, common.GetExtensionNames(extensions), relayRoute) {
+			errRet = &providersBlockedByCaller{err: errRet}
 		}
 	}()
 
@@ -2857,10 +2859,11 @@ func (csm *ConsumerSessionManager) selectedProviderConfigured(name string) bool 
 }
 
 // callerBlockedEveryProvider reports whether the request's own router-providers-block names every
-// provider of this route, primary or backup, blocked by the router or not. A route with no provider
-// at all is not the caller's doing. It takes the read lock itself, so the caller must not hold
-// csm.lock.
-func (csm *ConsumerSessionManager) callerBlockedEveryProvider(usedProviders UsedProvidersInf) bool {
+// provider that could serve it: every primary or backup, blocked by the router or not, that supports
+// the request's add-on and extensions and has a url for its method on its route (as GetSessions
+// filters them). A request no provider could serve at all is not the caller's doing. It takes the
+// read lock itself, so the caller must not hold csm.lock.
+func (csm *ConsumerSessionManager) callerBlockedEveryProvider(ctx context.Context, usedProviders UsedProvidersInf, addon string, extensions []string, relayRoute *RelayRoute) bool {
 	caller, ok := usedProviders.(interface{ CallerBlockedProviders() map[string]struct{} })
 	if !ok {
 		return false
@@ -2871,28 +2874,20 @@ func (csm *ConsumerSessionManager) callerBlockedEveryProvider(usedProviders Used
 	}
 	csm.lock.RLock()
 	defer csm.lock.RUnlock()
-	route := make(map[string]struct{}, len(csm.pairing)+len(csm.backupProviders))
-	for address := range csm.pairing {
-		route[address] = struct{}{}
-	}
-	for address := range csm.backupProviders {
-		route[address] = struct{}{}
-	}
-	for address := range csm.blockedBackupProviders {
-		route[address] = struct{}{}
-	}
-	for _, address := range csm.currentlyBlockedProviderAddresses {
-		route[address] = struct{}{}
-	}
-	if len(route) == 0 {
-		return false
-	}
-	for address := range route {
-		if _, excluded := blocked[address]; !excluded {
-			return false
+	eligible := 0
+	for _, providers := range []map[string]*ConsumerSessionsWithProvider{csm.pairing, csm.backupProviders} {
+		for address, provider := range providers {
+			if provider == nil || !provider.IsSupportingAddon(addon) || !provider.IsSupportingExtensions(extensions, ctx) ||
+				provider.lacksURLForMethod(addon, extensions, relayRoute) {
+				continue
+			}
+			if _, excluded := blocked[address]; !excluded {
+				return false
+			}
+			eligible++
 		}
 	}
-	return true
+	return eligible > 0
 }
 
 // convertSelectionStatsToMetrics converts SelectionStats to metrics format with all provider scores

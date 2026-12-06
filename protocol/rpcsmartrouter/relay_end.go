@@ -458,6 +458,12 @@ func (rpcss *RPCSmartRouterServer) buildRelayEnd(ctx context.Context, in relayEn
 			cause = in.err
 		}
 		end.errorCode = relayEndErrorCode(cause, in.result, end.attempts)
+		// REST refuses a request whose own router-providers-block emptied the pool (400
+		// REQUEST_REFUSED, MAG-5255), so its line names the caller's error, as the reply does. The
+		// other interfaces still answer it as a router with no provider.
+		if end.apiInterface == spectypes.APIInterfaceRest && errors.Is(cause, routersession.ProvidersBlockedByCallerError) {
+			end.errorCode = common.RouterErrorUserInvalidRequest.Name
+		}
 		if cause != nil {
 			end.errorText = relayEndTextOf(cause.Error(), logged)
 		}

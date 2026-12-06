@@ -27,6 +27,7 @@ import (
 //
 //	A method the spec has no collection for (PUT, PATCH, DELETE,
 //	a method the web framework does not know; HEAD with no GET)     405 + Allow  REQUEST_REFUSED
+//	A method the spec serves, on a path no collection reaches       400          REQUEST_REFUSED
 //	A body or a header block over the size limit                    400          REQUEST_REFUSED
 //	An api switched off, a path that cannot be read, a named
 //	provider not configured, unusable cross-validation headers,
@@ -66,7 +67,7 @@ type RESTMethodNotAllowedError struct {
 }
 
 func (e *RESTMethodNotAllowedError) Error() string {
-	return common.APINotSupportedError.Error() + ": the spec has no " + e.Method + " collection"
+	return common.APINotSupportedError.Error() + ": the spec serves no " + e.Method + " request on this path"
 }
 
 func (e *RESTMethodNotAllowedError) Unwrap() error {
@@ -124,6 +125,10 @@ func restRefusal(err error) (reply restRouterReply, ok bool) {
 		return refused(message)
 	}
 	switch {
+	case errors.Is(err, common.APINotSupportedError):
+		// A method the spec serves, on a path no collection reaches (RestChainParser.notServedError).
+		// A method the spec has no collection for is answerRESTMethodNotAllowed's 405.
+		return refused("This path is not served.")
 	case errors.Is(err, common.APIDisabledError):
 		return refused("This API is disabled on this router.")
 	case errors.Is(err, ErrRESTRequestPathUnreadable):
@@ -213,17 +218,15 @@ func providerWasAsked(relayResult *common.RelayResult) bool {
 }
 
 // answerRESTMethodNotAllowed answers a request in a method the spec has no collection for (decision
-// R-D4): 405, Allow with the methods the path is served with, Router-Guid, and REQUEST_REFUSED. No
-// provider is asked. handled is false for any other error.
+// R-D4), or a HEAD whose GET is a write: 405, Allow with the methods the path is served with,
+// Router-Guid, and REQUEST_REFUSED. No provider is asked. handled is false for any other error, a
+// path no collection reaches included (restRefusal's 400).
 func answerRESTMethodNotAllowed(ctx context.Context, fiberCtx *fiber.Ctx, err error, chainID string) (handled bool, sendErr error) {
-	if !errors.Is(err, common.APINotSupportedError) {
+	var notAllowed *RESTMethodNotAllowedError
+	if !errors.As(err, &notAllowed) {
 		return false, nil
 	}
-	var allow []string
-	var notAllowed *RESTMethodNotAllowedError
-	if errors.As(err, &notAllowed) {
-		allow = notAllowed.Allow
-	}
+	allow := notAllowed.Allow
 	guidValue, _ := utils.GetUniqueIdentifier(ctx)
 	guid := strconv.FormatUint(guidValue, 10)
 	logRESTMethodRefused(chainID, guid, fiberCtx.Method(), fiberCtx.Path())

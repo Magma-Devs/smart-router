@@ -32,12 +32,27 @@ var ( // Consumer Side Errors
 	// text is the whole sentence the listeners give the caller.
 	SelectedProviderNotConfiguredError = errors.New("Selected provider is not configured")
 	// ProvidersBlockedByCallerError marks the one PairingListEmptyError that is the caller's own
-	// doing: the request's router-providers-block names every provider this route has, so no provider
-	// was left to ask (MAG-5255). GetSessions returns it wrapped together with PairingListEmptyError,
-	// so everything that stops on an empty pool still does. The REST listener answers it as a refused
-	// request, not as a router with no provider.
-	ProvidersBlockedByCallerError = errors.New("the request's router-providers-block excludes every provider of this route")
+	// doing: the request's router-providers-block names every provider that could serve it, so no
+	// provider was left to ask (MAG-5255). GetSessions returns it wrapped around the empty-pool error
+	// (providersBlockedByCaller), whose text it keeps word for word, so everything that stops on an
+	// empty pool still does and every other interface's reply reads as before. The REST listener
+	// answers it as a refused request, not as a router with no provider.
+	ProvidersBlockedByCallerError = errors.New("the request's router-providers-block excludes every provider that could serve it")
 )
+
+// providersBlockedByCaller is an empty-pool error the caller's own router-providers-block caused. It
+// is the wrapped error, word for word (Error, Unwrap), and also ProvidersBlockedByCallerError (Is).
+type providersBlockedByCaller struct {
+	err error
+}
+
+func (e *providersBlockedByCaller) Error() string { return e.err.Error() }
+
+func (e *providersBlockedByCaller) Unwrap() error { return e.err }
+
+func (e *providersBlockedByCaller) Is(target error) bool {
+	return target == ProvidersBlockedByCallerError
+}
 
 // SessionOutOfSyncGRPCCode is the gRPC status code used when wrapping SessionOutOfSyncError
 // as a gRPC status error. This value was historically derived from the cosmos SDK error code (677).
