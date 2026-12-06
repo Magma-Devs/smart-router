@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -18,6 +21,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
+	"github.com/magma-Devs/smart-router/protocol/relaycore"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils/rand"
@@ -146,8 +150,8 @@ func requireSentOnce(t *testing.T, arrivals []*atomic.Int32) {
 // 5xx is read by its status, whatever its body: an all-503 Horizon write used to forward Horizon's
 // reply, which reads as "failed" and gets a new transaction signed. So are a 429 (a gateway can
 // throttle after it passed the write on), a bare 404, 405, 409 or 410, a 3xx, a 2xx HTML page, and a
-// copy that never answered. A refusal by status beside any of them is still unknown: a refusal that
-// arrives first no longer hides a sibling's duplicate.
+// copy that never answered. A refusal by status, or a bare caller status, beside any of them is still
+// unknown: a refusal or a 400 that arrives first no longer hides a sibling's duplicate.
 func TestRESTWrite_UnknownOutcomeIsTheRoutersReply(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
@@ -159,6 +163,9 @@ func TestRESTWrite_UnknownOutcomeIsTheRoutersReply(t *testing.T) {
 		duplicate     = `{"status":409,"title":"Transaction Already Submitted"}`
 		forbidden     = `{"message":"forbidden"}`
 		page          = "<html><body>Just a moment...</body></html>"
+		// A bare caller status that cannot tell "sequence already used" from a refusal.
+		badSeq = `{"title":"Transaction Failed","status":400,"extras":{"result_codes":{"transaction":"tx_bad_seq"}}}`
+		later  = 100 * time.Millisecond
 	)
 	for _, c := range []struct {
 		name   string
@@ -176,7 +183,17 @@ func TestRESTWrite_UnknownOutcomeIsTheRoutersReply(t *testing.T) {
 		{"every copy a 2xx HTML page", []restCopy{{status: 200, body: page, contentType: "text/html"}, {status: 200, body: page, contentType: "text/html"}}},
 		{"a 403 beside a 503", []restCopy{{status: 403, body: forbidden}, {status: 503, body: tryAgainLater}}},
 		{"a 403 beside a 429", []restCopy{{status: 403, body: forbidden}, {status: 429, body: `{"message":"slow down"}`}}},
-		{"a 403 first, then a sibling's duplicate", []restCopy{{status: 403, body: forbidden}, {status: 409, body: duplicate, delay: 100 * time.Millisecond}}},
+		{"a 403 first, then a sibling's duplicate", []restCopy{{status: 403, body: forbidden}, {status: 409, body: duplicate, delay: later}}},
+		// A bare caller status beside a copy that may have run is unknown, whichever arrives first
+		// (Avi, 2026-12-06): a 400 saying the sequence is used, beside a sibling's 503, 409 or 429, is
+		// most likely that sibling holding the transaction. Every copy a bare 400 is forwarded:
+		// TestRESTWrite_ACallerStatusOrA2xxAnswerIsForwardedAsToday.
+		{"a bare 400 first, then a sibling's 503", []restCopy{{status: 400, body: badSeq}, {status: 503, body: tryAgainLater, delay: later}}},
+		{"a sibling's 503 first, then a bare 400", []restCopy{{status: 503, body: tryAgainLater}, {status: 400, body: badSeq, delay: later}}},
+		{"a bare 400 first, then a sibling's duplicate", []restCopy{{status: 400, body: badSeq}, {status: 409, body: duplicate, delay: later}}},
+		{"a sibling's duplicate first, then a bare 400", []restCopy{{status: 409, body: duplicate}, {status: 400, body: badSeq, delay: later}}},
+		{"a bare 400 first, then a sibling's 429", []restCopy{{status: 400, body: badSeq}, {status: 429, body: `{"message":"slow down"}`, delay: later}}},
+		{"a sibling's 429 first, then a bare 400", []restCopy{{status: 429, body: `{"message":"slow down"}`}, {status: 400, body: badSeq, delay: later}}},
 		{"a bare 400 beside a copy that never answered", []restCopy{{status: 400, body: `{"code":3,"message":"invalid transaction"}`}, {hang: true}}},
 		{"every copy slower than the write budget", []restCopy{{hang: true}, {hang: true}}},
 	} {
@@ -464,6 +481,92 @@ func TestRESTWrite_AChainClaimedVerdictIsForwardedOnlyWhenNoCopyMayHaveRun(t *te
 	})
 }
 
+// A REST write copy that failed with no reply was not sent only on the transport's proof, read from
+// the error's type (MAG-5256): a dial that failed before a connection opened, or a DNS failure. An
+// error classified from its text, or a network unreachable on a connection that was already open,
+// may have run. A JSON-RPC write still reads such copies by protocolErrorEvidence, which takes the
+// text's classification.
+func TestRESTTransportEvidence(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		err  error
+		want copyEvidence
+	}{
+		{"a dial refused", &net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}, copyNotSent},
+		{"a dial to an unreachable network", &net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connect", syscall.ENETUNREACH)}, copyNotSent},
+		{"a DNS failure", &net.DNSError{Err: "no such host", Name: "node.example", IsNotFound: true}, copyNotSent},
+		{"a write on an open connection to an unreachable network", &net.OpError{Op: "write", Net: "tcp", Err: os.NewSyscallError("write", syscall.ENETUNREACH)}, copyMayHaveRun},
+		{"connection refused, known from text alone", errors.New(`Post "http://node.example": dial tcp: connection refused`), copyMayHaveRun},
+		{"a dial that timed out", &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded}, copyMayHaveRun},
+		{"a connection reset", &net.OpError{Op: "read", Net: "tcp", Err: os.NewSyscallError("read", syscall.ECONNRESET)}, copyMayHaveRun},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			protocolError := relaycore.RelayError{Err: c.err, RouterError: common.DetectConnectionError(c.err)}
+			require.Equal(t, c.want, restTransportEvidence(protocolError))
+		})
+	}
+}
+
+// retryAfterUpstream answers every request with status, body and a Retry-After of 7 seconds, and
+// counts the requests.
+func retryAfterUpstream(t *testing.T, status int, body string, arrivals *atomic.Int32) string {
+	t.Helper()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		arrivals.Add(1)
+		w.Header().Set("Retry-After", "7")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(upstream.Close)
+	return upstream.URL
+}
+
+// The router's own reply to a write carries no node's Retry-After, on any interface (the shared
+// builder, clientFacingWriteReply): a hint to send again contradicts "look it up before signing
+// anything new". A node's own reply that goes back as it came keeps it.
+func TestWrite_TheRoutersReplyCarriesNoRetryAfter(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	shortWriteBudget(t)
+	for _, c := range []struct {
+		name      string
+		iface     failedReplyInterface
+		upstreams func(t *testing.T) []string
+	}{
+		{"rest: every copy 503", restWrite, func(t *testing.T) []string {
+			var a, b atomic.Int32
+			body := `{"extras":{"tx_status":"TRY_AGAIN_LATER"}}`
+			return []string{retryAfterUpstream(t, http.StatusServiceUnavailable, body, &a), retryAfterUpstream(t, http.StatusServiceUnavailable, body, &b)}
+		}},
+		{"rest: every copy 429", restWrite, func(t *testing.T) []string {
+			var a, b atomic.Int32
+			body := `{"message":"slow down"}`
+			return []string{retryAfterUpstream(t, http.StatusTooManyRequests, body, &a), retryAfterUpstream(t, http.StatusTooManyRequests, body, &b)}
+		}},
+		// The node's answer under a 200, beside a copy that never answered: main's handling makes it
+		// unknown, and the router's reply is built on that answer, Retry-After and all.
+		{"jsonrpc: a node's answer under a 200 beside a silent copy", evmWrite, func(t *testing.T) []string {
+			var a atomic.Int32
+			return []string{retryAfterUpstream(t, http.StatusOK, `{"jsonrpc":"2.0","id":77,"error":{"code":-32000,"message":"nonce too low"}}`, &a), hangingUpstream(t, nil)}
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			read := startFailedReplyRouter(t, c.iface, c.upstreams(t)...)()
+			require.Equal(t, writeOutcomeUnknown, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME), "body=%s", read.body)
+			require.Empty(t, read.header.Get("Retry-After"), "the router's unknown reply asks for no retry")
+		})
+	}
+	t.Run("rest: a node's refusal goes back with its own Retry-After", func(t *testing.T) {
+		var a, b atomic.Int32
+		read := startFailedReplyRouter(t, restWrite, retryAfterUpstream(t, http.StatusForbidden, `{"message":"refused"}`, &a), retryAfterUpstream(t, http.StatusForbidden, `{"message":"refused"}`, &b))()
+		require.Equal(t, http.StatusForbidden, read.status, read.body)
+		require.Equal(t, writeOutcomeRejected, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
+		require.Equal(t, "7", read.header.Get("Retry-After"))
+	})
+}
+
 // The router's REST write reply names the transaction's hash when the chain has a formula (MAG-5256
 // Expected 2; ticket 5257 computes it): the sentence names it and error.data.tx_hash carries it, beside
 // write_outcome and the guid. Without a hash, the sentence tells the client how to get it.
@@ -552,9 +655,9 @@ func TestReadRESTWriteCopy(t *testing.T) {
 		{402, ``, false, false, notTheNodesAnswer, copyRefused},
 		{403, `<html>forbidden</html>`, false, false, notTheNodesAnswer, copyRefused},
 		{429, `{}`, false, false, notTheNodesAnswer, copyMayHaveRun},
-		{400, json400, false, false, restReplyAsToday, copyMayHaveRun},
-		{422, `{}`, false, false, restReplyAsToday, copyMayHaveRun},
-		{431, ``, false, false, restReplyAsToday, copyMayHaveRun},
+		{400, json400, false, false, nodesVerdictUnderStatus, copyMayHaveRun},
+		{422, `{}`, false, false, nodesVerdictUnderStatus, copyMayHaveRun},
+		{431, ``, false, false, nodesVerdictUnderStatus, copyMayHaveRun},
 		{200, `{"tx_response":{"code":13}}`, false, false, restReplyAsToday, copyMayHaveRun},
 		{200, `"a string is JSON too"`, false, false, restReplyAsToday, copyMayHaveRun},
 		{200, `<html>challenge</html>`, false, false, notTheNodesAnswer, copyMayHaveRun},
@@ -592,40 +695,61 @@ func TestReadRESTWriteCopy(t *testing.T) {
 		})
 	}
 
-	// With the rows on, a refusal row decides; a caller status or a 2xx JSON body no row reads may
-	// have run; and 401, 402 and 403 stay refusals by status.
+	// With the rows on, a refusal row decides what the statuses leave to it: a caller status or a 2xx
+	// JSON body no row reads may have run. No row overrides 401, 402 and 403 (refused), a 429 or a
+	// status that may have reached the node (may have run), or the slot-already-used flag
+	// (common/slot_already_used.go): a refusal row on the same words never makes those copies refused.
 	withStage(t, common.SpecRowsStageAll)
 	const chainID = "RESTWRITEROWS"
 	common.RegisterChainFamilies(map[string]spectypes.Spec{chainID: {Index: chainID}})
 	policy := common.NewChainErrorPolicy(chainID, &spectypes.ErrorsSection{
 		SchemaVersion: spectypes.ErrorsSchemaVersion,
 		WriteRows:     []string{spectypes.APIInterfaceRest},
-		Rows: []*spectypes.ErrorRow{{
-			ID: "bad-seq", Interface: spectypes.InterfaceList{spectypes.APIInterfaceRest},
-			Status: json.RawMessage("400"), Contains: "tx_bad_seq", Class: spectypes.ErrorClassC2,
-			Write: spectypes.ErrorWriteRefusedIt, Source: "s",
-		}},
+		Rows: []*spectypes.ErrorRow{
+			{
+				ID: "bad-seq", Interface: spectypes.InterfaceList{spectypes.APIInterfaceRest},
+				Status: json.RawMessage("400"), Contains: "tx_bad_seq", Class: spectypes.ErrorClassC2,
+				Write: spectypes.ErrorWriteRefusedIt, Source: "s",
+			},
+			{
+				ID: "seq-mismatch", Interface: spectypes.InterfaceList{spectypes.APIInterfaceRest},
+				Contains: "account sequence mismatch", Class: spectypes.ErrorClassC2,
+				Write: spectypes.ErrorWriteRefusedIt, Source: "s",
+			},
+		},
 	}, true)
 	require.NotNil(t, policy)
 	common.RegisterChainErrorPolicy(chainID, policy)
 	t.Cleanup(func() { common.RegisterChainErrorPolicy(chainID, nil) })
 	require.True(t, policy.WriteRowsAct(spectypes.APIInterfaceRest))
 	rows := &restWriteRows{policy: policy, scope: common.ChainScopeOf(chainID), method: common.ErrorRowMethod(spectypes.APIInterfaceRest, http.MethodPost, "/transactions")}
+	const seqMismatch = `{"code":32,"message":"account sequence mismatch, expected 7, got 6"}`
 	for _, c := range []struct {
 		status       int
 		body         string
+		slot         bool
+		wantAnswer   jsonRPCAnswer
 		wantEvidence copyEvidence
 	}{
-		{400, json400, copyRefused},
-		{400, `{"extras":{"result_codes":{"transaction":"tx_insufficient_fee"}}}`, copyMayHaveRun},
-		{200, `{"tx_response":{"code":13}}`, copyMayHaveRun},
-		{403, `{}`, copyRefused},
-		{503, `{}`, copyMayHaveRun},
+		{400, json400, false, notTheNodesAnswer, copyRefused},
+		{400, `{"extras":{"result_codes":{"transaction":"tx_insufficient_fee"}}}`, false, notTheNodesAnswer, copyMayHaveRun},
+		{200, `{"tx_response":{"code":13}}`, false, notTheNodesAnswer, copyMayHaveRun},
+		{403, `{}`, false, notTheNodesAnswer, copyRefused},
+		{503, `{}`, false, notTheNodesAnswer, copyMayHaveRun},
+		// The refusal row reads these words, and still decides none of these copies.
+		{502, seqMismatch, false, notTheNodesAnswer, copyMayHaveRun},
+		{504, seqMismatch, false, notTheNodesAnswer, copyMayHaveRun},
+		{429, seqMismatch, false, notTheNodesAnswer, copyMayHaveRun},
+		{503, seqMismatch, true, slotUsedUnderStatus, copyMayHaveRun},
+		{500, seqMismatch, true, slotUsedUnderStatus, copyMayHaveRun},
+		{400, seqMismatch, true, slotUsedUnderStatus, copyMayHaveRun},
 	} {
-		t.Run(fmt.Sprintf("rows/%d %s", c.status, c.body), func(t *testing.T) {
-			answer, evidence := readRESTWriteCopy(restWriteReply{status: c.status, body: []byte(c.body)}, rows)
-			require.Equal(t, notTheNodesAnswer, answer, "with the rows on, no reply goes back as today")
-			require.Equal(t, c.wantEvidence, evidence)
+		t.Run(fmt.Sprintf("rows/%d slot=%v %s", c.status, c.slot, c.body), func(t *testing.T) {
+			answer, evidence := readRESTWriteCopy(restWriteReply{status: c.status, body: []byte(c.body), slotAlreadyUsed: c.slot}, rows)
+			require.Equal(t, c.wantAnswer, answer)
+			if answer == notTheNodesAnswer {
+				require.Equal(t, c.wantEvidence, evidence)
+			}
 		})
 	}
 }
