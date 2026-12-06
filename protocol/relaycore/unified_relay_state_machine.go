@@ -72,6 +72,10 @@ type UnifiedRelayStateMachine struct {
 	// (DecisionInput.DecidingAttemptOpen). Once it is made, no other attempt is sent, hedges
 	// included. The select loop's, like the fields above.
 	decidingAttemptMade bool
+	// decidingSendPending is set from the deciding attempt's instruction until its dispatch is
+	// confirmed or the sends stop, so a send the policy repeats after a failed dispatch
+	// (SendRetry) is still the deciding attempt: the failed one reached no provider.
+	decidingSendPending bool
 }
 
 // setStopReason records why the state machine is stopping. Last writer wins: a request that
@@ -614,6 +618,7 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 
 				switch result {
 				case SendSuccess:
+					sm.decidingSendPending = false
 					// An attempt actually went out. If the ticker asked for this one, that is a
 					// hedge that fired, and the only point at which counting it is truthful.
 					if sm.hedgePending {
@@ -666,6 +671,7 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 					}
 					// The request is ending; a hedge the ticker asked for will never go out.
 					sm.hedgePending = false
+					sm.decidingSendPending = false
 					go validateReturnCondition(err, retriesAfterAnswers.Load())
 				case SendRetry:
 					if sm.config.EnableTimeoutPriority {
@@ -674,7 +680,7 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 						}
 					}
 					utils.FormatTrace("[StateMachine] batchUpdate - send retry", utils.LogAttr("batch", sm.usedProviders.BatchNumber()), utils.LogAttr("GUID", sm.ctx))
-					relayTaskChannel <- RelayStateSendInstructions{RelayState: sm.getLatestState(), NumOfProviders: 1}
+					relayTaskChannel <- RelayStateSendInstructions{RelayState: sm.getLatestState(), NumOfProviders: 1, DecidingAttempt: sm.decidingSendPending}
 				}
 
 			case success := <-gotResults:
@@ -718,6 +724,7 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 				if output.Action == ActionRetry {
 					if output.Reason == DecisionReasonDecidingAttempt {
 						sm.decidingAttemptMade = true
+						sm.decidingSendPending = true
 						if gate := decidingAttemptGateOf(sm.ctx); gate != nil {
 							gate.Aim()
 						}

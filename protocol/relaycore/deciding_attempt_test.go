@@ -2,6 +2,7 @@ package relaycore
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -175,4 +176,49 @@ func TestDecidingAttempt_EndsTheReadAfterOneAttemptWindow(t *testing.T) {
 	require.Equal(t, StopReasonDecidingAttemptUnanswered, end.StopReason)
 	require.GreaterOrEqual(t, waited, 90*time.Millisecond, "the deciding attempt gets a whole attempt window")
 	require.Less(t, waited, time.Second, "and no more")
+}
+
+// retrySendPolicy is limitPolicy whose OnSendRelayResult asks for a failed send again.
+type retrySendPolicy struct{ limitPolicy }
+
+func (p *retrySendPolicy) OnSendRelayResult(err error, _ bool, _ Selection) SendResult {
+	if err != nil {
+		return SendRetry
+	}
+	return SendSuccess
+}
+
+// TestDecidingAttempt_ASendRepeatedAfterAFailedDispatchKeepsTheMark: when the deciding attempt's
+// dispatch fails before it reaches a provider and the policy sends it again, the repeated send is
+// still the deciding attempt, so the relay path still runs it detached from the read. A send repeated
+// after a confirmed dispatch is not.
+func TestDecidingAttempt_ASendRepeatedAfterAFailedDispatchKeepsTheMark(t *testing.T) {
+	gate := &countingGate{open: true}
+	sm, err := NewUnifiedRelayStateMachine(WithDecidingAttemptGate(context.Background(), gate), routersession.NewUsedProviders(nil),
+		&windowSender{stubRelaySender{t: t}}, newRetryTestProtocolMessage(t, nil, nil), nil, false,
+		StateMachineConfig{MaxRetries: 10, SendRelayAttempts: 3}, &retrySendPolicy{limitPolicy{atLimit: true}}, nil, false)
+	require.NoError(t, err)
+	checker := blockingChecker{summary: ResultsSummary{NodeErrors: 4}, results: make(chan struct{}, 1)}
+	sm.SetResultsChecker(checker)
+	tasks, err := sm.GetRelayTaskChannel()
+	require.NoError(t, err)
+
+	first := <-tasks
+	require.False(t, first.DecidingAttempt)
+	sm.UpdateBatch(errors.New("no session"))
+	repeated := <-tasks
+	require.False(t, repeated.DecidingAttempt, "a repeated ordinary send is not the deciding attempt")
+	sm.UpdateBatch(nil)
+
+	checker.results <- struct{}{} // at the limits
+	deciding := <-tasks
+	require.True(t, deciding.DecidingAttempt)
+	sm.UpdateBatch(errors.New("no session"))
+	resend := <-tasks
+	require.False(t, resend.IsDone())
+	require.True(t, resend.DecidingAttempt, "the deciding attempt's dispatch reached no provider: the repeated send is the deciding attempt")
+	sm.UpdateBatch(nil)
+	end := <-tasks
+	require.True(t, end.IsDone(), "the read still ends one attempt window after the deciding attempt")
+	require.Equal(t, StopReasonDecidingAttemptUnanswered, end.StopReason)
 }
