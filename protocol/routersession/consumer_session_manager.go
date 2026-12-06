@@ -1170,7 +1170,7 @@ func (csm *ConsumerSessionManager) closePurgedUnusedPairingsConnections(pairingP
 					if endpointConnection.connection != nil {
 						utils.FormatTrace("purging connection",
 							utils.LogAttr("providerAddr", providerAddr),
-							utils.LogAttr("endpoint", endpoint.NetworkAddress),
+							utils.LogAttr("endpoint", metrics.NodeLogName(providerAddr, endpoint.NetworkAddress)),
 						)
 						endpointConnection.connection.Close()
 					}
@@ -1231,7 +1231,7 @@ func (csm *ConsumerSessionManager) probeProvider(ctx context.Context, consumerSe
 				// For direct RPC, we handle this case above
 				consumerSessionsWithProvider.Lock.Lock()
 				defer consumerSessionsWithProvider.Lock.Unlock()
-				return utils.FormatError("returned nil client in endpoint", nil, utils.Attribute{Key: "consumerSessionWithProvider", Value: consumerSessionsWithProvider})
+				return utils.FormatError("returned nil client in endpoint", nil, utils.Attribute{Key: "provider", Value: providerAddress})
 			}
 			client := endpointAndConnection.chosenEndpointConnection.Client
 			probeReq := &pairingtypes.ProbeRequest{
@@ -1248,7 +1248,13 @@ func (csm *ConsumerSessionManager) probeProvider(ctx context.Context, consumerSe
 
 			relayLatency := time.Since(relaySentTime)
 			if err != nil {
-				return utils.FormatError("probe call error", err, utils.Attribute{Key: "provider", Value: providerAddress})
+				nodeURL := ""
+				if endpointAndConnection.endpoint != nil {
+					nodeURL = endpointAndConnection.endpoint.NetworkAddress
+				}
+				return utils.FormatError("probe call error", metrics.NodeError(err, providerAddress, nodeURL),
+					utils.Attribute{Key: "provider", Value: providerAddress},
+					utils.Attribute{Key: "endpoint", Value: metrics.NodeLogName(providerAddress, nodeURL)})
 			}
 			providerGuid := probeResp.GetGuid()
 			if providerGuid != guid {
@@ -1322,7 +1328,7 @@ func (csm *ConsumerSessionManager) probeDirectRPCEndpoints(
 		if !endpoint.IsUsable() {
 			utils.FormatDebug("Direct RPC endpoint is not usable, skipping probe",
 				utils.LogAttr("provider", providerAddress),
-				utils.LogAttr("endpoint", endpoint.NetworkAddress),
+				utils.LogAttr("endpoint", metrics.NodeLogName(providerAddress, endpoint.NetworkAddress)),
 			)
 			continue
 		}
@@ -1344,7 +1350,7 @@ func (csm *ConsumerSessionManager) probeDirectRPCEndpoints(
 			if DebugProbesEnabled() {
 				utils.FormatDebug("Direct RPC endpoint probe (no health gate)",
 					utils.LogAttr("provider", providerAddress),
-					utils.LogAttr("url", conn.GetURL()),
+					utils.LogAttr("endpoint", metrics.NodeLogName(providerAddress, conn.GetURL())),
 					utils.LogAttr("protocol", conn.GetProtocol()),
 				)
 			}
@@ -2393,7 +2399,7 @@ func (csm *ConsumerSessionManager) GetSessions(ctx context.Context, wantedProvid
 					}
 					utils.FormatInfo("last chance: nothing else can serve, lending an out-of-rotation endpoint for this request",
 						utils.LogAttr("provider", providerAddress),
-						utils.LogAttr("endpoint", endpoint.endpoint.NetworkAddress),
+						utils.LogAttr("endpoint", metrics.NodeLogName(providerAddress, endpoint.endpoint.NetworkAddress)),
 						utils.LogAttr("disable_reason", string(snap.DisableReason)),
 						utils.LogAttr("disabled_for", time.Since(snap.DisabledAt).String()),
 						utils.LogAttr("GUID", ctx),

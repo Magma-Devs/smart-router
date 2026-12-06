@@ -9,6 +9,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcclient"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 )
@@ -168,14 +169,32 @@ func (n *subscriptionEndpointNames) set(names map[string]string) {
 	n.names.Store(&names)
 }
 
-// name is url's provider name, or the URL's host when the manager was given no names.
+// name is url's provider name. The router gives every manager the names of every url it hands it
+// (providerNamesByURL), so a url without one is a manager built without them: it is named by its
+// fingerprint, the url label of its per-url series (metrics.URLFingerprint), which holds nothing of
+// the url itself.
 func (n *subscriptionEndpointNames) name(url string) string {
 	if names := n.names.Load(); names != nil {
 		if name, found := (*names)[url]; found {
 			return name
 		}
 	}
-	return sanitizeEndpointURL(url)
+	return metrics.URLFingerprint(url)
+}
+
+// namedError is err with url's node named as relay_end names it: its host as name(url), an IP
+// address as [address] (common.WithNodeAddressAs).
+func (n *subscriptionEndpointNames) namedError(err error, url string) error {
+	return common.WithNodeAddressAs(err, url, n.name(url))
+}
+
+// logName names url in a log line: its provider's name and its fingerprint (metrics.NodeLogName),
+// or the fingerprint alone for a url the manager holds no name for.
+func (n *subscriptionEndpointNames) logName(url string) string {
+	if names := n.names.Load(); names != nil {
+		return metrics.NodeLogName((*names)[url], url)
+	}
+	return metrics.NodeLogName("", url)
 }
 
 // providerNamesByURL maps every node URL of the providers to its provider's name.

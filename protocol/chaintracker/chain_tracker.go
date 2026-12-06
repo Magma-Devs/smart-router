@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/holdoff"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	"github.com/magma-Devs/smart-router/utils"
 )
@@ -280,7 +282,7 @@ func (cs *ChainTracker) readHashes(latestBlock int64, ctx context.Context, block
 		blockNumToFetch := latestBlock - idx
 		newHashForBlock, err := cs.iChainFetcherWrapper.FetchBlockHashByNum(ctx, blockNumToFetch)
 		if err != nil {
-			return 0, 0, 0, utils.FormatWarning("could not get block data in Chain Tracker", err, utils.Attribute{Key: "block", Value: blockNumToFetch}, utils.Attribute{Key: "ChainID", Value: cs.endpoint.ChainID}, utils.Attribute{Key: "ApiInterface", Value: cs.endpoint.ApiInterface})
+			return 0, 0, 0, utils.FormatWarning("could not get block data in Chain Tracker", cs.nodeError(err), utils.Attribute{Key: "block", Value: blockNumToFetch}, utils.Attribute{Key: "ChainID", Value: cs.endpoint.ChainID}, utils.Attribute{Key: "ApiInterface", Value: cs.endpoint.ApiInterface})
 		}
 		var foundOverlap bool
 		foundOverlap, blocksQueueStartIndex, blocksQueueEndIndex, newQueueStartIndex = cs.hashesOverlapIndexes(readIndexDiff, idx, blockNumToFetch, newHashForBlock)
@@ -428,7 +430,7 @@ func (cs *ChainTracker) fetchAllPreviousBlocksIfNecessary(ctx context.Context, f
 	gotNewBlock := cs.gotNewBlock(newLatestBlock)
 	forked, err := cs.forkChanged(ctx, newLatestBlock)
 	if err != nil {
-		return false, utils.FormatDebugErr("could not fetchLatestBlock Hash in ChainTracker", err, utils.Attribute{Key: "block", Value: newLatestBlock}, utils.Attribute{Key: "endpoint", Value: cs.endpoint})
+		return false, utils.FormatDebugErr("could not fetchLatestBlock Hash in ChainTracker", cs.nodeError(err), utils.Attribute{Key: "block", Value: newLatestBlock}, utils.Attribute{Key: "endpoint", Value: cs.logName()})
 	}
 	prev_latest := cs.GetAtomicLatestBlockNum()
 	if gotNewBlock || forked {
@@ -537,9 +539,9 @@ func (cs *ChainTracker) start(ctx context.Context) error {
 				cs.updateTimer(fetchFails)
 				if err != nil {
 					if fetchFails > maxFails {
-						utils.FormatError("failed to fetch all previous blocks and was necessary", err, utils.Attribute{Key: "fetchFails", Value: fetchFails}, utils.Attribute{Key: "endpoint", Value: cs.endpoint.String()})
+						utils.FormatError("failed to fetch all previous blocks and was necessary", cs.nodeError(err), utils.Attribute{Key: "fetchFails", Value: fetchFails}, utils.Attribute{Key: "endpoint", Value: cs.logName()})
 					} else {
-						utils.FormatDebug("failed to fetch all previous blocks", utils.Attribute{Key: "error", Value: err}, utils.Attribute{Key: "fetchFails", Value: fetchFails}, utils.Attribute{Key: "endpoint", Value: cs.endpoint.String()})
+						utils.FormatDebug("failed to fetch all previous blocks", utils.Attribute{Key: "error", Value: cs.nodeError(err)}, utils.Attribute{Key: "fetchFails", Value: fetchFails}, utils.Attribute{Key: "endpoint", Value: cs.logName()})
 					}
 				}
 			case req := <-cs.pollNowCh:
@@ -828,7 +830,7 @@ func (cs *ChainTracker) waitOutRateLimitHoldoff(ctx context.Context) error {
 		return nil
 	}
 	utils.FormatInfo("ChainTracker first fetch waits out a rate-limit hold-off",
-		utils.LogAttr("endpoint", cs.endpoint.String()),
+		utils.LogAttr("endpoint", cs.logName()),
 		utils.LogAttr("wait", wait.Round(time.Second)),
 	)
 	return sleepCtx(ctx, wait)
@@ -870,15 +872,15 @@ func (cs *ChainTracker) retryInitFetch(ctx context.Context, step string, fetch f
 			return nil
 		}
 		if errors.Is(err, common.StatusCodeError429) {
-			return utils.FormatWarning("chain tracker init: upstream rate-limited the "+step+", backing off", common.RateLimited(err, heldFor), utils.Attribute{Key: "endpoint", Value: cs.endpoint.String()})
+			return utils.FormatWarning("chain tracker init: upstream rate-limited the "+step+", backing off", common.RateLimited(cs.nodeError(err), heldFor), utils.Attribute{Key: "endpoint", Value: cs.logName()})
 		}
 		if attempt == initRetriesCount {
 			break
 		}
 		utils.FormatDebug("chain tracker init: "+step+" failed, retrying",
 			utils.Attribute{Key: "attempt", Value: attempt + 1},
-			utils.Attribute{Key: "error", Value: err},
-			utils.Attribute{Key: "endpoint", Value: cs.endpoint.String()},
+			utils.Attribute{Key: "error", Value: cs.nodeError(err)},
+			utils.Attribute{Key: "endpoint", Value: cs.logName()},
 		)
 		if cs.flatPollInterval > 0 {
 			if ctxErr := sleepCtx(ctx, cs.flatPollInterval); ctxErr != nil {
@@ -886,12 +888,31 @@ func (cs *ChainTracker) retryInitFetch(ctx context.Context, step string, fetch f
 			}
 		}
 	}
-	failure := fmt.Errorf("chain tracker init: failed fetching data from the node: %s failed after %d attempts: %w", step, initRetriesCount+1, err)
+	failure := fmt.Errorf("chain tracker init: failed fetching data from the node: %s failed after %d attempts: %w", step, initRetriesCount+1, cs.nodeError(err))
 	if errors.Is(err, common.ContextDeadlineExceededError) {
 		failure = fmt.Errorf("%w (suggestion: consider increasing the timeout configuration in the 'node-url' config option; the initial HTTPS/WSS communication sometimes takes a long time to establish a connection)", failure)
 	}
-	utils.FormatDebug(failure.Error(), utils.Attribute{Key: "endpoint", Value: cs.endpoint.String()})
+	utils.FormatDebug(failure.Error(), utils.Attribute{Key: "endpoint", Value: cs.logName()})
 	return failure
+}
+
+// logName names the tracker's node urls in its log lines by their fingerprints
+// (metrics.NodeLogName): one tracker polls a url for every provider that lists it.
+func (cs *ChainTracker) logName() string {
+	names := make([]string, 0, len(cs.endpoint.NodeUrls))
+	for _, url := range cs.endpoint.NodeUrls {
+		names = append(names, metrics.NodeLogName("", url.Url))
+	}
+	return strings.Join(names, ", ")
+}
+
+// nodeError is err with each of the tracker's node urls named by its fingerprint
+// (metrics.NodeError).
+func (cs *ChainTracker) nodeError(err error) error {
+	for _, url := range cs.endpoint.NodeUrls {
+		err = metrics.NodeError(err, "", url.Url)
+	}
+	return err
 }
 
 func (cs *ChainTracker) fetchInitDataWithRetry(ctx context.Context) error {
@@ -915,7 +936,7 @@ func (cs *ChainTracker) fetchInitDataWithRetry(ctx context.Context) error {
 		if newLatestBlock <= 0 {
 			return utils.FormatError("critical -- node reported no usable latest block, chain tracker creation error", nil,
 				utils.Attribute{Key: "latestBlock", Value: newLatestBlock},
-				utils.Attribute{Key: "endpoint", Value: cs.endpoint})
+				utils.Attribute{Key: "endpoint", Value: cs.logName()})
 		}
 		cs.advanceHeadOnly(newLatestBlock)
 		cs.lastRealPoll = time.Now() // the init fetch is this tracker's first real poll
