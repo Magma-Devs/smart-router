@@ -31,7 +31,7 @@ const (
 	// Nothing crossed the connection for the idle limit; the router closed it with 1000.
 	connectionCloseIdle = "idle_timeout"
 	// The router is shutting down; it closed the connection with 1001.
-	connectionCloseShutdown = "server_shutdown"
+	connectionCloseShutdown = "router_shutdown"
 	// The client did not keep up with a subscription's pushes; the router closed it with 1013.
 	connectionCloseClientTooSlow = "client_too_slow"
 	// The router lost a subscription and could not restore it; it closed the connection with 1013.

@@ -210,7 +210,7 @@ func TestConnectionEnd_IdleTimeout(t *testing.T) {
 }
 
 // The router shutting down closes every connection with 1001.
-func TestConnectionEnd_ServerShutdown(t *testing.T) {
+func TestConnectionEnd_RouterShutdown(t *testing.T) {
 	const customer = "connection-end-shutdown"
 	read := captureConnectionEnds(t, customer)
 	addr, shutdown := connectionEndListener(t, newWSRelay(), nil)
@@ -219,7 +219,7 @@ func TestConnectionEnd_ServerShutdown(t *testing.T) {
 	shutdown()
 
 	event := onlyConnectionEnd(t, read)
-	require.Equal(t, "server_shutdown", event["close_reason"])
+	require.Equal(t, "router_shutdown", event["close_reason"])
 	require.Equal(t, float64(websocket.CloseGoingAway), event["close_code"])
 }
 
@@ -412,11 +412,11 @@ func TestConnectionCloseOf_FirstRuleWins(t *testing.T) {
 	}{
 		{name: "the handler left without its read loop ending", readLoopEnded: false, readErr: clientClose, routerClosed: idle, shuttingDown: true, writeFailed: true, reason: "router_error"},
 		{name: "a close the router decided beats everything after", readLoopEnded: true, readErr: clientClose, routerClosed: idle, shuttingDown: true, writeFailed: true, reason: "idle_timeout", code: 1000},
-		{name: "shutdown beats the client's own close", readLoopEnded: true, readErr: clientClose, shuttingDown: true, writeFailed: true, reason: "server_shutdown", code: 1001},
+		{name: "shutdown beats the client's own close", readLoopEnded: true, readErr: clientClose, shuttingDown: true, writeFailed: true, reason: "router_shutdown", code: 1001},
 		{name: "the client's close beats a failed write", readLoopEnded: true, readErr: clientClose, writeFailed: true, reason: "client_closed", code: 1000},
 		{name: "the idle limit beats a reset", readLoopEnded: true, readErr: reset, routerClosed: idle, writeFailed: true, reason: "idle_timeout", code: 1000},
 		{name: "the router's 1013 close beats a reset", readLoopEnded: true, readErr: reset, routerClosed: tooSlow, writeFailed: true, reason: "client_too_slow", code: 1013},
-		{name: "shutdown beats a reset", readLoopEnded: true, readErr: reset, shuttingDown: true, writeFailed: true, reason: "server_shutdown", code: 1001},
+		{name: "shutdown beats a reset", readLoopEnded: true, readErr: reset, shuttingDown: true, writeFailed: true, reason: "router_shutdown", code: 1001},
 		{name: "a reset beats a failed write", readLoopEnded: true, readErr: reset, writeFailed: true, reason: "client_closed", code: 1006},
 		{name: "a reset", readLoopEnded: true, readErr: reset, reason: "client_closed", code: 1006},
 		{name: "a failed write", readLoopEnded: true, readErr: timeout, writeFailed: true, reason: "write_failed"},

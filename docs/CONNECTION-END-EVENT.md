@@ -61,7 +61,7 @@ The first rule that applies wins.
 | `idle_timeout` | `1000` | Nothing crossed the connection for the idle limit (`--limit-websocket-connection-idle-time`), and the router closed it. |
 | `client_too_slow` | `1013` | The client fell behind a subscription's pushes; the router dropped it and closed the connection so that it reconnects and subscribes again. |
 | `subscription_lost` | `1013` | The router lost a subscription of the connection upstream and could not restore it, and closed the connection for the same reason. |
-| `server_shutdown` | `1001` | The router is shutting down. |
+| `router_shutdown` | `1001` | The router is shutting down. |
 | `client_closed` | the client's code; `1006` when its socket ended or was reset without a close frame | The client ended the connection: it sent a close frame, or its socket ended or was reset without one. See [client_closed](#client_closed). |
 | `write_failed` | absent | A frame could not be written to the client: it stopped reading and the write deadline passed (`--websocket-write-timeout`), or the write failed outright. |
 | `read_error` | absent | The read failed in any other way, such as bytes that are not a WebSocket frame. |
