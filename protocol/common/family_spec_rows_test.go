@@ -74,7 +74,17 @@ var interfaceTablesNotYetInSpecs = map[ChainFamily]map[TransportType]string{
 // carry their own rows; CANTO stops inheriting), except its five disabled Cosmos roots, which no
 // router serves and the check leaves out. A declaration that no longer matches a difference fails,
 // so the list can't go stale.
-var declaredDifferences = map[string]string{}
+var declaredDifferences = map[string]string{
+	"CARDANO rest: spec row blockfrost.not_found gives class C3/not_found where the Cardano family gives NODE_DATA_NOT_HELD":  blockfrostNotFoundDifference,
+	"CARDANOT rest: spec row blockfrost.not_found gives class C3/not_found where the Cardano family gives NODE_DATA_NOT_HELD": blockfrostNotFoundDifference,
+}
+
+// blockfrostNotFoundDifference is lava-specs #246's: CARDANO, and CARDANOT through its import, read
+// Blockfrost's documented not-found 404 as the data's absence, where the Cardano family reads the bare
+// 404 as a node that does not hold the data. The row ships at the shadow stage, so the router's
+// verdict changes only when Cardano moves to the reads stage.
+const blockfrostNotFoundDifference = "lava-specs #246: Blockfrost's documented not-found 404 is CHAIN_CARDANO_NOT_FOUND " +
+	"(C3, not_found), not NODE_DATA_NOT_HELD; the router acts on it from the reads stage on"
 
 // applyDeclaredDifferences drops the differences a declaration covers, and returns the declarations
 // that covered none.
