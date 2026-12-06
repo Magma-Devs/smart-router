@@ -104,7 +104,9 @@ func cosmosHubRESTApp(t *testing.T, parser ChainParser, cmdFlags common.Consumer
 		NetworkAddress: "127.0.0.1:0", ChainID: "COSMOSHUB", ApiInterface: spectypes.APIInterfaceRest, HealthCheckPath: common.DEFAULT_HEALTH_PATH,
 	}, relay, alwaysHealthyReporter{}, logger, parser, nil, nil)
 	require.NoError(t, err)
-	return listener.(*RestChainListener).newApp(context.Background(), cmdFlags), calls
+	rest, isREST := listener.(*RestChainListener)
+	require.True(t, isREST, "a REST endpoint's listener is the REST listener")
+	return rest.newApp(context.Background(), cmdFlags), calls
 }
 
 // testApp sends req to app in memory and returns the status, headers and body.
@@ -744,7 +746,9 @@ func TestRestParseMsg_AHeadIsItsGetUnlessThePathHasAHeadApi(t *testing.T) {
 	other, err := parser.ParseMsg(latestBlockPath, nil, http.MethodHead, nil, extensionslib.ExtensionInfo{})
 	require.NoError(t, err)
 	require.Equal(t, http.MethodGet, other.GetApiCollection().CollectionData.Type, "any other path's HEAD is its GET")
-	require.Equal(t, []string{http.MethodGet, http.MethodHead, http.MethodPost}, parser.(*RestChainParser).AllowedMethods(latestBlockPath))
+	restParser, isREST := parser.(*RestChainParser)
+	require.True(t, isREST, "the REST spec's parser is the REST parser")
+	require.Equal(t, []string{http.MethodGet, http.MethodHead, http.MethodPost}, restParser.AllowedMethods(latestBlockPath))
 }
 
 // A method that only a disabled collection declares is refused (ticket 5931): on REST, with 400 and
