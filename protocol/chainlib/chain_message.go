@@ -40,6 +40,9 @@ type baseChainMessageContainer struct {
 	// blocklessElement is set when an element of the request names no block and so took no part
 	// in its requested block (requestedBlockFold, MAG-4650).
 	blocklessElement bool
+	// batchElements are a batch's requests as the parser read them, in the batch's order: which are
+	// writes and the add-on each needs (BatchElements). nil for a single request.
+	batchElements []BatchElement
 
 	// resultErrorParsingMethod passed by each api interface message to parse the result of the message
 	// and validate it doesn't contain a node error

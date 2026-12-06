@@ -18,7 +18,6 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/relaycore"
 	"github.com/magma-Devs/smart-router/protocol/relayprotocol"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
-	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils/rand"
 )
@@ -448,25 +447,25 @@ func TestReadInBatchReply(t *testing.T) {
 	}
 }
 
-// A request of a batch is read as the listener reads it: a read is a read, and a write, or a request
-// the parser cannot read, is a write, whose reply tells the caller to look the transaction up rather
-// than that nothing happened.
+// A request of a batch is read from what the parser recorded when it parsed the batch: a read is a
+// read, and a write, or a request the parser recorded nothing for, is a write, whose reply tells the
+// caller to look the transaction up rather than that nothing happened.
 func TestBatchRequestIsWrite(t *testing.T) {
-	srv := &RPCSmartRouterServer{chainParser: relayEndSpecParser(t, "ETH1", spectypes.APIInterfaceJsonRPC)}
-	relayData := &pairingtypes.RelayPrivateData{ConnectionType: http.MethodPost}
+	elements := []chainlib.BatchElement{{Write: false}, {Write: true}, {Write: false, AddOn: "debug"}}
 	for _, c := range []struct {
-		name, request string
-		write         bool
+		name  string
+		index int
+		write bool
 	}{
-		{"a read", `{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}`, false},
-		{"a write", `{"jsonrpc":"2.0","id":2,"method":"eth_sendRawTransaction","params":["0x01"]}`, true},
-		{"a method the spec does not declare, which the listener reads as no write", `{"jsonrpc":"2.0","id":3,"method":"eth_noSuchMethod","params":[]}`, false},
-		{"a request that does not parse", `{"jsonrpc":`, true},
+		{"a read", 0, false},
+		{"a write", 1, true},
+		{"a read that needs an add-on", 2, false},
+		{"past the requests the parser recorded", 3, true},
+		{"a body that is no batch the parser read", -1, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			require.Equal(t, c.write, srv.batchRequestIsWrite(relayData, []byte(c.request)))
+			require.Equal(t, c.write, batchRequestIsWrite(elements, c.index))
 		})
 	}
-	require.True(t, srv.batchRequestIsWrite(nil, []byte(`{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}`)),
-		"with no request data to read it by, a request counts as a write")
+	require.True(t, batchRequestIsWrite(nil, 0), "with nothing recorded, a request counts as a write")
 }

@@ -7,6 +7,7 @@ import (
 	"github.com/gofiber/fiber/v2"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
 )
 
 // RouterReplyCode is one of the router's own errors on JSON-RPC and Tendermint RPC: its name, which
@@ -98,9 +99,46 @@ func ConvertToJsonRpcRouterError(requestBody []byte, code RouterReplyCode, messa
 
 // ConvertToJsonRpcRouterBatchReply is the router's own reply to a JSON-RPC or Tendermint RPC batch:
 // the error replyFor gives each request of the batch that has an id, under that id, in the batch's
-// order (jsonRPCReplyTo). A batch of notifications gets no reply: nil.
-func ConvertToJsonRpcRouterBatchReply(requestBody []byte, replyFor func(request []byte) RouterReplyElement) []byte {
-	return jsonRPCReplyTo(requestBody, func(request []byte) any { return replyFor(request).errorObject() }, routerReplyMarshalFailed)
+// order (jsonRPCReplyTo). replyFor is given the request's index in the batch, a null member counted,
+// so the caller reads the request from what the parser recorded (BatchElements) rather than parsing
+// it again; -1 for a body that opens an array the parser does not read as a batch. A batch of
+// notifications gets no reply: nil. The caller holds the batch to RouterBatchReplyLimit.
+func ConvertToJsonRpcRouterBatchReply(requestBody []byte, replyFor func(index int) RouterReplyElement) []byte {
+	return jsonRPCReplyToEach(requestBody, func(index int, _ []byte) any { return replyFor(index).errorObject() }, routerReplyMarshalFailed)
+}
+
+// ConvertToJsonRpcRouterBatchError is the router's own reply to a JSON-RPC or Tendermint RPC batch it
+// answers as a whole rather than request by request: one JSON-RPC 2.0 error object with id null, as
+// JSON-RPC 2.0 section 5 answers a batch the server cannot answer request by request, with code's
+// code, message, and data carrying router_error (code's name) and fields.
+func ConvertToJsonRpcRouterBatchError(code RouterReplyCode, message string, fields map[string]string) []byte {
+	element := RouterReplyElement{Code: code, Message: message, Fields: fields}
+	return marshalOr(fiber.Map{"jsonrpc": "2.0", "id": json.RawMessage("null"), "error": element.errorObject()}, routerReplyMarshalFailed)
+}
+
+// The most requests the node software behind each interface takes in one batch at its default
+// config: it refuses a larger batch as a whole, with one error of its own.
+const (
+	// jsonRPCNodeBatchLimit is go-ethereum's --rpc.batch-request-limit default.
+	jsonRPCNodeBatchLimit = 1000
+	// tendermintRPCNodeBatchLimit is CometBFT's [rpc] max_request_batch_size default.
+	tendermintRPCNodeBatchLimit = 10
+)
+
+// RouterBatchReplyLimit is the most requests of a JSON-RPC or Tendermint RPC batch the router's own
+// reply answers one by one (ConvertToJsonRpcRouterBatchReply); a larger batch is answered as a whole
+// (ConvertToJsonRpcRouterBatchError). It is --max-batch-request-size when that is set, which the
+// parser already holds every batch to, and otherwise the batch limit of apiInterface's node software
+// at its default config, which a node answers a larger batch as a whole at: 1,000 on JSON-RPC
+// (go-ethereum) and 10 on Tendermint RPC (CometBFT).
+func RouterBatchReplyLimit(apiInterface string) int {
+	if MaxBatchRequestSize > 0 {
+		return MaxBatchRequestSize
+	}
+	if apiInterface == spectypes.APIInterfaceTendermintRPC {
+		return tendermintRPCNodeBatchLimit
+	}
+	return jsonRPCNodeBatchLimit
 }
 
 // jsonRPCReplyTo is the JSON-RPC reply to requestBody that carries the error object errorFor gives:
@@ -109,18 +147,25 @@ func ConvertToJsonRpcRouterBatchReply(requestBody []byte, replyFor func(request 
 // in the batch's order. A request with no id gets none, and a batch with no such request gets no
 // reply at all: nil. Any other body that opens an array gets one object with id null.
 func jsonRPCReplyTo(requestBody []byte, errorFor func(request []byte) any, fallback string) []byte {
+	return jsonRPCReplyToEach(requestBody, func(_ int, request []byte) any { return errorFor(request) }, fallback)
+}
+
+// jsonRPCReplyToEach is jsonRPCReplyTo whose errorFor is also given the request's index in the batch,
+// a null member counted: 0 for a single request, and -1 for a body that opens an array the parser
+// does not read as a batch.
+func jsonRPCReplyToEach(requestBody []byte, errorFor func(index int, request []byte) any, fallback string) []byte {
 	trimmed := bytes.TrimSpace(rpcInterfaceMessages.TrimUTF8BOM(requestBody))
 	members, isBatch := batchMembers(trimmed)
 	if !isBatch {
 		if len(trimmed) > 0 && trimmed[0] == '[' {
-			return marshalOr(fiber.Map{"jsonrpc": "2.0", "id": json.RawMessage("null"), "error": errorFor(nil)}, fallback)
+			return marshalOr(fiber.Map{"jsonrpc": "2.0", "id": json.RawMessage("null"), "error": errorFor(-1, nil)}, fallback)
 		}
-		return marshalOr(fiber.Map{"jsonrpc": "2.0", "id": routerReplyID(trimmed), "error": errorFor(trimmed)}, fallback)
+		return marshalOr(fiber.Map{"jsonrpc": "2.0", "id": routerReplyID(trimmed), "error": errorFor(0, trimmed)}, fallback)
 	}
 	replies := make([]fiber.Map, 0, len(members))
-	for _, member := range members {
+	for index, member := range members {
 		if id, hasID := requestID(member); hasID {
-			replies = append(replies, fiber.Map{"jsonrpc": "2.0", "id": id, "error": errorFor(member)})
+			replies = append(replies, fiber.Map{"jsonrpc": "2.0", "id": id, "error": errorFor(index, member)})
 		}
 	}
 	if len(replies) == 0 {
@@ -142,12 +187,6 @@ func batchMembers(requestBody []byte) (members []json.RawMessage, ok bool) {
 		return nil, false
 	}
 	return members, true
-}
-
-// BatchMembers is batchMembers for the router's other readers of a batch: its members the way the
-// parser reads it, and ok false for a body that is no batch.
-func BatchMembers(requestBody []byte) (members []json.RawMessage, ok bool) {
-	return batchMembers(requestBody)
 }
 
 // requestID is a batch member's id, and whether it has one: a null member has none.

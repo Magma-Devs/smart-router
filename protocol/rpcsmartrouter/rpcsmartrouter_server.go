@@ -1627,19 +1627,6 @@ func takesNoExtension(chainMessage chainlib.ChainMessage) bool {
 	return chainlib.GetStateful(chainMessage) == common.CONSISTENCY_SELECT_ALL_PROVIDERS
 }
 
-// requestIsWrite reports whether one request is a write by the spec, read as the listener reads it,
-// and whether the parser could read it at all.
-func (rpcss *RPCSmartRouterServer) requestIsWrite(url, connectionType string, request []byte) (isWrite, read bool) {
-	if rpcss.chainParser == nil {
-		return false, false
-	}
-	chainMessage, err := rpcss.chainParser.ParseMsg(url, request, connectionType, nil, extensionslib.ExtensionInfo{})
-	if err != nil {
-		return false, false
-	}
-	return chainlib.GetStateful(chainMessage) == common.CONSISTENCY_SELECT_ALL_PROVIDERS, true
-}
-
 // extensionsNotTaken lists the extensions a request that holds a write was served without that it
 // would have taken, named by its router-extension or added by the router, as ParseRelay recorded
 // them. The reply names them in Router-Extension-Unavailable, as it names an extension no node

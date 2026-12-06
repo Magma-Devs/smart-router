@@ -2,10 +2,11 @@ package chainlib
 
 import (
 	"encoding/json"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
 )
 
 // The published code table (MAG-5247 Step 1, MAG-5232): one code per router error, every one inside
@@ -90,15 +91,18 @@ func TestConvertToJsonRpcRouterError_ABatchGetsABatchReply(t *testing.T) {
 	}
 }
 
-// Each request of a batch gets the error its kind calls for (JSON-RPC 2.0, section 6): here a write
-// the router's unknown reply, and a read a no-answer error that says nothing about a transaction.
-// A notification gets none, a batch of notifications gets no reply at all, and a batch that does not
-// parse gets one object with id null.
+// Each request of a batch gets the error its kind calls for (JSON-RPC 2.0, section 6), told apart by
+// its index in the batch: here a write the router's unknown reply, and a read a no-answer error that
+// says nothing about a transaction. A notification gets none but keeps its index, a batch of
+// notifications gets no reply at all, and a batch that does not parse gets one object with id null,
+// built for index -1.
 func TestConvertToJsonRpcRouterBatchReply_EachRequestByItsKind(t *testing.T) {
 	write := RouterReplyElement{Code: RouterReplyOutcomeUnknown, Message: "Status unknown", Fields: map[string]string{"write_outcome": "unknown", "guid": "9"}}
 	read := RouterReplyElement{Code: RouterReplyNoProviderAnswer, Message: "No provider answered this request.", Fields: map[string]string{"guid": "9"}}
-	replyFor := func(request []byte) RouterReplyElement {
-		if strings.Contains(string(request), "eth_sendRawTransaction") {
+	var asked []int
+	replyFor := func(index int) RouterReplyElement {
+		asked = append(asked, index)
+		if index == 2 || index < 0 {
 			return write
 		}
 		return read
@@ -115,6 +119,7 @@ func TestConvertToJsonRpcRouterBatchReply_EachRequestByItsKind(t *testing.T) {
 	require.JSONEq(t, `"w"`, string(replies[1].ID))
 	require.Equal(t, -32096, replies[1].Error.Code)
 	require.Equal(t, map[string]string{"router_error": "OUTCOME_UNKNOWN", "write_outcome": "unknown", "guid": "9"}, replies[1].Error.Data)
+	require.Equal(t, []int{0, 2}, asked, "each request with an id, by its index in the batch")
 
 	require.Nil(t, ConvertToJsonRpcRouterBatchReply([]byte(`[{"jsonrpc":"2.0","method":"eth_sendRawTransaction"}]`), replyFor),
 		"a batch of notifications gets no reply")
@@ -122,6 +127,36 @@ func TestConvertToJsonRpcRouterBatchReply_EachRequestByItsKind(t *testing.T) {
 	var unparsed routerReplyObject
 	require.NoError(t, json.Unmarshal(ConvertToJsonRpcRouterBatchReply([]byte(`[{"jsonrpc":`), replyFor), &unparsed))
 	require.JSONEq(t, `null`, string(unparsed.ID), "a batch that does not parse gets one object")
+	require.Equal(t, -32096, unparsed.Error.Code, "built for index -1")
+}
+
+// A batch the router answers as a whole gets one error object with id null, whatever the batch held,
+// with the code, the sentence and the fields.
+func TestConvertToJsonRpcRouterBatchError_OneObjectWithIDNull(t *testing.T) {
+	body := ConvertToJsonRpcRouterBatchError(RouterReplyNoProviderAnswer, "No provider answered - this transaction was not sent.",
+		map[string]string{"write_outcome": "not_sent", "tx_hash": "", "guid": "9"})
+	var reply routerReplyObject
+	require.NoError(t, json.Unmarshal(body, &reply), string(body))
+	require.JSONEq(t, `null`, string(reply.ID))
+	require.Equal(t, -32093, reply.Error.Code)
+	require.Equal(t, "No provider answered - this transaction was not sent.", reply.Error.Message)
+	require.Equal(t, map[string]string{"router_error": "NO_PROVIDER_ANSWER", "write_outcome": "not_sent", "guid": "9"}, reply.Error.Data, "an empty field is left out")
+}
+
+// The router's own reply answers a batch request by request up to --max-batch-request-size when it is
+// set, and otherwise up to the batch limit of the interface's node software at its default config:
+// go-ethereum's 1,000 on JSON-RPC, CometBFT's 10 on Tendermint RPC.
+func TestRouterBatchReplyLimit(t *testing.T) {
+	originalLimit := MaxBatchRequestSize
+	t.Cleanup(func() { MaxBatchRequestSize = originalLimit })
+
+	MaxBatchRequestSize = 0
+	require.Equal(t, 1000, RouterBatchReplyLimit(spectypes.APIInterfaceJsonRPC))
+	require.Equal(t, 10, RouterBatchReplyLimit(spectypes.APIInterfaceTendermintRPC))
+
+	MaxBatchRequestSize = 3
+	require.Equal(t, 3, RouterBatchReplyLimit(spectypes.APIInterfaceJsonRPC))
+	require.Equal(t, 3, RouterBatchReplyLimit(spectypes.APIInterfaceTendermintRPC))
 }
 
 // A body is read the way the parser reads it: a UTF-8 byte order mark in front of a batch or of a
