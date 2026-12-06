@@ -509,7 +509,7 @@ func (gcp *GraphQLChainProxy) SendNodeMsg(ctx context.Context, chainMessage Chai
 	req.Header.Set("Content-Type", common.JSONContentType)
 
 	res, err := gcp.doHTTP(ctx, req, nodeMessage.GetHeaders(), nodeMessage.GetDisableErrorHandling(), chainMessage.GetApi().Name, func(header http.Header) {
-		utils.FormatInfo("Sending request to node from provider",
+		utils.FormatDebug("Sending request to node from provider",
 			utils.LogAttr("_method", nodeMessage.GetMethod()),
 			utils.LogAttr("headers", utils.RedactHeaders(header)),
 			utils.LogAttr("apiInterface", spectypes.APIInterfaceGraphQL),

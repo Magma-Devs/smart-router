@@ -443,14 +443,17 @@ func (apil *GrpcChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 		dappID := extractDappIDFromGrpcHeader(metadataValues)
 
 		grpcHeaders := convertToMetadataMapOfSlices(metadataValues)
-		utils.FormatInfo("in <<< GRPC Relay ",
-			utils.LogAttr("GUID", ctx),
-			utils.LogAttr(utils.KEY_REQUEST_ID, ctx),
-			utils.LogAttr(utils.KEY_TASK_ID, ctx),
-			utils.LogAttr(utils.KEY_TRANSACTION_ID, ctx),
-			utils.LogAttr("_method", method),
-			utils.LogAttr("headers", common.RedactMetadata(grpcHeaders)),
-		)
+		// The headers are redacted only for a line that is written.
+		if utils.IsInfoEnabled() {
+			utils.FormatInfo("in <<< GRPC Relay ",
+				utils.LogAttr("GUID", ctx),
+				utils.LogAttr(utils.KEY_REQUEST_ID, ctx),
+				utils.LogAttr(utils.KEY_TASK_ID, ctx),
+				utils.LogAttr(utils.KEY_TRANSACTION_ID, ctx),
+				utils.LogAttr("_method", method),
+				utils.LogAttr("headers", common.RedactMetadata(grpcHeaders)),
+			)
+		}
 		metricsData := metrics.NewRelayAnalytics(dappID, apil.endpoint.ChainID, apiInterface)
 		metricsData.SetProcessingTimestampBeforeRelay(startTime)
 		consumerIp := common.GetIpFromGrpcContext(ctx)
@@ -526,7 +529,11 @@ func (apil *GrpcChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 			// propagate, preserving prior behavior for ordinary errors.
 			return nil, convertRelayMetaDataToMDMetaData(relayReply.GetMetadata()), nil, utils.FormatError("Failed to SendRelay", fmt.Errorf("%s", errMasking))
 		}
-		apil.logger.LogRequestAndResponse("grpc in/out", false, method, string(reqBody), "", "", msgSeed, time.Since(startTime), nil)
+		// A success is written at debug only (LogRequestAndResponse): the body is copied into a
+		// string for a line that is written.
+		if utils.IsDebugEnabled() {
+			apil.logger.LogRequestAndResponse("grpc in/out", false, method, string(reqBody), "", "", msgSeed, time.Since(startTime), nil)
+		}
 
 		// A node's headers and trailers go back as it sent them, those the spec passes (MAG-5129).
 		headersToReply := convertRelayMetaDataToMDMetaData(relayReply.Metadata)
@@ -814,7 +821,9 @@ func (apil *GrpcChainListener) makeStreamRelayCallback(subscriptionManager GRPCS
 						utils.LogAttr("_method", method),
 					)
 				}
-				apil.logger.LogRequestAndResponse("grpc stream in/out", false, method, string(reqBody), "", "", connectionUniqueId, time.Since(startTime), nil)
+				if utils.IsDebugEnabled() {
+					apil.logger.LogRequestAndResponse("grpc stream in/out", false, method, string(reqBody), "", "", connectionUniqueId, time.Since(startTime), nil)
+				}
 			},
 		}, nil
 	}
@@ -993,7 +1002,7 @@ func newGrpcChainProxy(ctx context.Context, averageBlockTime time.Duration, pars
 	// this connection is kept open so it needs to be closed on teardown
 	go func() {
 		<-ctx.Done()
-		utils.FormatInfo("tearing down reflection connection, context done")
+		utils.FormatDebug("tearing down reflection connection, context done")
 		conn.ReturnRpc(reflectionConnection)
 	}()
 
