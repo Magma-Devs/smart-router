@@ -452,12 +452,15 @@ For tests that only need the endpoint-health reset, **`POST /debug/reset-endpoin
 For tests that only need a clean response cache, **`POST /debug/reset-cache`** runs `reset-all`'s cache flush and nothing else. It answers `{"reset": true, "cleared": ["cache-be"]}` after a flush, `"cleared": []` when there was nothing it could flush (no cache backend, a disconnected `--cache-be` pod, or a pod without the flush call), and 500 when the flush fails. What a flush empties, shared-state entries included, is in [docs/RESP-CACHE.md](docs/RESP-CACHE.md#flush-semantics).
 
 Provider capability verification runs independently of session epochs. Boot verifies
-once, then each chain performs a full pass after `--verifications-interval` (default
-`1h`) plus an offset inside `--verifications-jitter` (default `2m`; `0` disables
-jitter). The hostname and a routing-configuration checksum separate replicas and
-co-located routers, and each pass chooses a new offset. Full passes never overlap
-on one chain and no catch-up burst runs after a slow pass. Both durations must fit
-in a positive interval plus non-negative jitter.
+once. With the defaults, each chain's first refresh starts 2–17 minutes later,
+spread across a full 15-minute interval even when every router starts together.
+Subsequent passes wait 15–17 minutes from completion. The interval is set by
+`--verifications-interval` (default `15m`) and the additional jitter by
+`--verifications-jitter` (default `2m`). The first refresh waits the smaller
+of those durations plus an offset inside the interval. Zero jitter disables
+all staggering and waits exactly the interval on every pass. The hostname,
+chain and configuration distinguish co-located chains and replicas. A slow
+pass never overlaps itself or triggers catch-up work.
 
 The synchronized epoch boundary rotates session objects without probing upstreams
 or resetting endpoint health. A completed full pass applies each verdict once;

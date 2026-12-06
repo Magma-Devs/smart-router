@@ -17,7 +17,7 @@ import (
 
 // Full verification cadence is separate from the failing-check retry backoff.
 var (
-	SpecReVerifyInterval = time.Hour
+	SpecReVerifyInterval = 15 * time.Minute
 	SpecReVerifyJitter   = 2 * time.Minute
 )
 
@@ -79,11 +79,19 @@ func waitReverification(ctx context.Context, delay time.Duration) bool {
 	}
 }
 
-// Boot already verified the providers. Each subsequent pass waits a full interval
-// plus a new per-instance offset; a slow pass never overlaps itself or catches up in a burst.
+// Boot has already verified this chain. Spread the first refresh of a simultaneous
+// rollout over the entire interval, with a short quiet period after boot. Later
+// passes wait from completion, so missed work never accumulates.
+func reverificationDelay(interval, jitter time.Duration, seed string, pass uint64) time.Duration {
+	if pass == 0 && jitter > 0 {
+		return min(jitter, interval) + reverificationJitter(interval, seed, pass)
+	}
+	return interval + reverificationJitter(jitter, seed, pass)
+}
+
 func runReverificationSchedule(ctx context.Context, interval, jitter time.Duration, seed string, wait func(context.Context, time.Duration) bool, refresh func()) {
 	for pass := uint64(0); ; pass++ {
-		if !wait(ctx, interval+reverificationJitter(jitter, seed, pass)) || ctx.Err() != nil {
+		if !wait(ctx, reverificationDelay(interval, jitter, seed, pass)) || ctx.Err() != nil {
 			return
 		}
 		refresh()
@@ -102,7 +110,7 @@ func (rpsr *RPCSmartRouter) startReverification(ctx context.Context) {
 		utils.FormatInfo("re-verify: periodic checks scheduled",
 			utils.LogAttr("chainKey", key), utils.LogAttr("interval", interval.String()),
 			utils.LogAttr("jitterWindow", jitter.String()),
-			utils.LogAttr("firstRunIn", (interval+reverificationJitter(jitter, seed, 0)).String()))
+			utils.LogAttr("firstRunIn", reverificationDelay(interval, jitter, seed, 0).String()))
 		go runReverificationSchedule(ctx, interval, jitter, seed, waitReverification, func() {
 			rpsr.reverifyChain(ctx, key, rpsr.epochTimer.GetCurrentEpoch)
 		})

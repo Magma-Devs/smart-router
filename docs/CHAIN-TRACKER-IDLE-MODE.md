@@ -81,7 +81,7 @@ Fixed values: the wake wait cap is 1 s; the minimum idle window is 10 s.
 
 Related settings: `--relays-health-interval` (default 5m) keeps running while idle and sends one
 request to one endpoint per interval without waking the chain. Full provider verification also
-continues on its independent `--verifications-interval` schedule (default 1h plus up to 2m of
+continues on its independent `--verifications-interval` schedule (default 15m plus up to 2m of
 `--verifications-jitter`), including the checks required by each endpoint's capabilities.
 `--epoch-duration` only rotates sessions; it sends no verification requests. With
 `--enable-fork-detection` a wake also fetches block hashes, so it costs more per endpoint.

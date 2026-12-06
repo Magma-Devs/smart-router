@@ -40,9 +40,11 @@ func TestReverificationSchedule(t *testing.T) {
 	}, func() { passes++ })
 	require.Equal(t, 3, passes)
 	require.Len(t, delays, 4)
-	for i, delay := range delays {
-		require.Equal(t, time.Hour+reverificationJitter(2*time.Minute, "instance", uint64(i)), delay)
+	require.Equal(t, 2*time.Minute+reverificationJitter(time.Hour, "instance", 0), delays[0])
+	for i := 1; i < len(delays); i++ {
+		require.Equal(t, time.Hour+reverificationJitter(2*time.Minute, "instance", uint64(i)), delays[i])
 	}
+	require.Equal(t, time.Hour, reverificationDelay(time.Hour, 0, "instance", 0))
 	cancel()
 	runReverificationSchedule(ctx, time.Hour, 0, "", func(context.Context, time.Duration) bool { return true }, func() { t.Fatal("a cancelled loop must not probe") })
 	require.False(t, waitReverification(ctx, time.Hour), "cancellation interrupts the actual timer")
@@ -69,6 +71,40 @@ func TestReverificationJitterSpreadsReplicasAndCoLocatedRouters(t *testing.T) {
 	}
 	require.NotEqual(t, reverificationJitter(2*time.Minute, seed, 0), reverificationJitter(2*time.Minute, seed, 1))
 	require.Zero(t, reverificationJitter(0, seed, 0))
+}
+
+// A simultaneous deployment must use the whole interval for its first refresh.
+// A narrow window would shift the burst from the epoch to the first refresh.
+func TestReverificationFleetStartUsesWholeInterval(t *testing.T) {
+	const interval, jitter = 15 * time.Minute, 2 * time.Minute
+	firstMinutes := make(map[int]int)
+	startsPerSecond := make(map[time.Duration]int)
+	peak, total := 0, 0
+	for i := 0; i < 160; i++ {
+		seed := reverificationSeed(fmt.Sprintf("replica-%d", i%2), fmt.Sprintf("chain-%d", i/2), &chainReverifyInputs{})
+		var elapsed time.Duration
+		runReverificationSchedule(context.Background(), interval, jitter, seed, func(_ context.Context, delay time.Duration) bool {
+			if elapsed == 0 {
+				require.GreaterOrEqual(t, delay, jitter)
+				require.Less(t, delay, jitter+interval)
+				firstMinutes[int((delay-jitter)/time.Minute)]++
+			} else {
+				require.GreaterOrEqual(t, delay, interval)
+				require.Less(t, delay, interval+jitter)
+			}
+			elapsed += delay
+			return elapsed < 2*time.Hour
+		}, func() {
+			second := elapsed.Truncate(time.Second)
+			startsPerSecond[second]++
+			peak = max(peak, startsPerSecond[second])
+			total++
+		})
+	}
+	require.Len(t, firstMinutes, 15)
+	require.GreaterOrEqual(t, total, 160*7, "the fleet still refreshes throughout the two hours")
+	require.Less(t, peak, 8, "a synchronized epoch would start all 160 in one second")
+	t.Logf("160 simultaneously booted schedules over two simulated hours: %d full passes, peak %d starts in a second", total, peak)
 }
 
 func TestReverificationScheduleValidation(t *testing.T) {
@@ -174,8 +210,10 @@ func TestReverificationBackgroundLoopRunsNativeChecksWithoutEpochTraffic(t *test
 	provider := staticProvider("ETH1", common.NodeUrl{Url: up.httpURL(path)})
 	rig := newPairedRetryRig(t, provider)
 	before := len(up.methods("http", path))
-	rig.rpsr.updateEpoch(context.Background(), rig.rpsr.epochTimer.GetCurrentEpoch())
-	require.Len(t, up.methods("http", path), before, "an actual HTTP upstream receives nothing at the epoch")
+	for i := uint64(1); i <= 4; i++ {
+		rig.rpsr.updateEpoch(context.Background(), rig.rpsr.epochTimer.GetCurrentEpoch()+i)
+		require.Len(t, up.methods("http", path), before, "four successive rotations send no native HTTP verification")
+	}
 	paired := rig.session(t, provider.Name)
 	oldInterval, oldJitter := SpecReVerifyInterval, SpecReVerifyJitter
 	SpecReVerifyInterval, SpecReVerifyJitter = 20*time.Millisecond, 0
