@@ -48,7 +48,7 @@ func TestVerifyPass_SkippedCheckLineIsDebug(t *testing.T) {
 	require.NoError(t, err)
 
 	logs := sink.String()
-	require.Contains(t, logs, "starting validation for url", "the capture holds the pass's info lines")
-	require.Contains(t, logs, "no verifications for url")
+	require.Contains(t, logs, "no verifications for url", "the capture holds the pass's lines at info and above")
+	require.NotContains(t, logs, "starting validation for url", "a debug line since MAG-5998")
 	require.NotContains(t, logs, "Skipping Verification due to provider configuration")
 }
