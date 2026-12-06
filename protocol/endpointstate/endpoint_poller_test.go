@@ -358,6 +358,33 @@ func TestEndpointPoller_CustomMessage_PathArgument(t *testing.T) {
 	}
 }
 
+// TestEndpointPoller_RESTNodeURLPathGoesAsConfigured pins the poller's REST url on a node url whose
+// path holds escapes (MAG-5259): the poll goes under the node url's path as configured, every escape
+// kept, a trailing encoded slash included, as the relay path sends it (common.JoinURLPath).
+func TestEndpointPoller_RESTNodeURLPathGoesAsConfigured(t *testing.T) {
+	for _, tc := range []struct{ name, baseURL, wantURL string }{
+		{"an encoded slash", "https://node.example.com/gateway/K%2FEY", "https://node.example.com/gateway/K%2FEY/wallet/getnowblock"},
+		{"a trailing encoded slash", "https://node.example.com/gateway/KEY%2F", "https://node.example.com/gateway/KEY%2F/wallet/getnowblock"},
+		{"beside a character to escape", "https://node.example.com/gw/K%2FEY|v1?key=K", "https://node.example.com/gw/K%2FEY%7Cv1/wallet/getnowblock?key=K"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := &recordingConnection{url: tc.baseURL, respBody: []byte(`{"ok":true}`)}
+			poller := NewEndpointPoller(
+				&routersession.Endpoint{NetworkAddress: tc.baseURL, Enabled: true},
+				conn,
+				nil,
+				"TRX",
+				spectypes.APIInterfaceRest,
+			)
+
+			_, err := poller.CustomMessage(context.Background(), "/wallet/getnowblock", []byte(`{}`), "POST", "getnowblock")
+			require.NoError(t, err)
+			require.Len(t, conn.httpCalls, 1)
+			require.Equal(t, tc.wantURL, conn.httpCalls[0].URL)
+		})
+	}
+}
+
 // TestEndpointPoller_RESTRejectionSurfacesHTTPStatus pins the failure shape of the bug this
 // change fixes: an upstream rejection on the REST route must come back as a typed
 // *HTTPStatusError carrying the code, because that is what the relay path reads to classify
