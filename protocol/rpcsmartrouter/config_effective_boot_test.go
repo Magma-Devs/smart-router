@@ -21,6 +21,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
 	"github.com/magma-Devs/smart-router/protocol/staticspec"
 	"github.com/magma-Devs/smart-router/utils"
+	"github.com/magma-Devs/smart-router/utils/rand"
 )
 
 // bootTestBaseURL is the one configured url of the router bootRouterCommand runs. On AVAX it has no
@@ -298,6 +299,7 @@ func TestRouterCommand_LivezAnswersWhileTheSpecsLoad(t *testing.T) {
 
 // Start loads no specs when it is given the command's, and loads them itself when it is given none.
 func TestStart_LoadsSpecsOnlyWhenNotGivenThem(t *testing.T) {
+	rand.InitRandomSeed() // Start draws from it; run alone, nothing else has seeded it
 	catalog := avalancheCatalog(t)
 	for _, tc := range []struct {
 		name  string
