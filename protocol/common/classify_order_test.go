@@ -42,6 +42,7 @@ func TestClassificationOrder(t *testing.T) {
 	duplicate := `{"id":"eth1.already-known","interface":"jsonrpc","methods":["eth_sendRawTransaction"],"scope":"write","contains":"already known","write":"took_it"}`
 	sent := `{"id":"eth1.sent","interface":"jsonrpc","methods":["eth_sendRawTransaction"],"scope":"write","answer":true,"at":"/result","present":true,"write":"took_it"}`
 	write := ReplyContext{Method: "eth_sendRawTransaction", IsWrite: true}
+	restRead := ReplyContext{Method: "GET /blocks/{height}", RESTRead: true}
 
 	cases := []struct {
 		name, tag string
@@ -65,12 +66,13 @@ func TestClassificationOrder(t *testing.T) {
 		// router, whatever the body (MAG-5254 item 3), ahead of the chain's spec rows too. A write's
 		// copy keeps the rows' reading, the write outcome's to read. gRPC's is MAG-5132's and
 		// JSON-RPC's MAG-5248 item 1's; until then the rows read those, text first, as on main.
-		{name: "REST 401 with family text", tag: "MAG-5254 item 3: C6 by status", record: rest(401, "route not found"), stage: StageStatus, want: RouterErrorNodeAccessDenied},
-		{name: "REST 402 with family text", tag: "MAG-5254 item 3: C6 by status", record: rest(402, "route not found"), stage: StageStatus, want: RouterErrorNodeAccessDenied},
-		{name: "REST 402 with no family text", tag: "MAG-5254 item 3: C6 by status", record: rest(402, "payment required"), stage: StageStatus, want: RouterErrorNodeAccessDenied},
-		{name: "REST 403 with family text", tag: "MAG-5254 item 3: C6 by status", record: rest(403, "endpoint not found"), stage: StageStatus, want: RouterErrorNodeAccessDenied},
-		{name: "REST 403 beats a spec row that reads its body", tag: "MAG-5254 item 3: C6 by status", policy: policyOf(nil, `{"id":"x.forbidden","interface":"rest","contains":"forbidden","class":"C2"}`), record: rest(403, "forbidden"), stage: StageStatus, want: RouterErrorNodeAccessDenied},
+		{name: "REST 401 with family text", tag: "MAG-5254 item 3: C6 by status", record: rest(401, "route not found"), ctx: restRead, stage: StageStatus, want: RouterErrorNodeAccessDenied},
+		{name: "REST 402 with family text", tag: "MAG-5254 item 3: C6 by status", record: rest(402, "route not found"), ctx: restRead, stage: StageStatus, want: RouterErrorNodeAccessDenied},
+		{name: "REST 402 with no family text", tag: "MAG-5254 item 3: C6 by status", record: rest(402, "payment required"), ctx: restRead, stage: StageStatus, want: RouterErrorNodeAccessDenied},
+		{name: "REST 403 with family text", tag: "MAG-5254 item 3: C6 by status", record: rest(403, "endpoint not found"), ctx: restRead, stage: StageStatus, want: RouterErrorNodeAccessDenied},
+		{name: "REST 403 beats a spec row that reads its body", tag: "MAG-5254 item 3: C6 by status", policy: policyOf(nil, `{"id":"x.forbidden","interface":"rest","contains":"forbidden","class":"C2"}`), record: rest(403, "forbidden"), ctx: restRead, stage: StageStatus, want: RouterErrorNodeAccessDenied},
 		{name: "a REST write's 403 with family text is the rows'", tag: "MAG-5254 item 3: reads only", record: rest(403, "endpoint not found"), ctx: ReplyContext{Method: "POST /txs", IsWrite: true}, stage: StageRouterRows, want: RouterErrorNodeEndpointNotFound},
+		{name: "an unlisted REST broadcast's 403 with family text is the rows'", tag: "MAG-5254 item 3: a broadcast is no read", record: rest(403, "endpoint not found"), ctx: ReplyContext{Method: "POST /cosmos/tx/v1beta1/txs"}, stage: StageRouterRows, want: RouterErrorNodeEndpointNotFound},
 		{name: "gRPC PERMISSION_DENIED with a rate-limit text", tag: "MAG-5132: C6 by status", record: grpc(7, 7, "rate limit exceeded for this key"), stage: StageRouterRows, want: RouterErrorNodeRateLimited},
 		{name: "gRPC UNAUTHENTICATED", tag: "MAG-5132: C6 by status", record: grpc(16, 16, "missing api key"), stage: StageRouterRows, want: RouterErrorUnknown},
 		{name: "a gateway's 402 inside a gRPC status (D12)", tag: "MAG-5132: C6 by status", record: grpc(402, 2, gateway(402)), stage: StageRouterRows, want: RouterErrorUnknown},

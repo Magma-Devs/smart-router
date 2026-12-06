@@ -2,7 +2,6 @@ package common
 
 import (
 	"fmt"
-	"slices"
 	"strings"
 	"sync/atomic"
 )
@@ -75,18 +74,6 @@ func (p *ChainErrorPolicy) ActsOn(isWrite bool) bool {
 		return !isWrite
 	}
 	return false
-}
-
-// ReadsJSONAnswersOnly reports whether a 2xx answer to the REST read method (common.ErrorRowMethod:
-// "GET /path") is JSON only (rulebook Part V §3.1, R-D6; MAG-5254 item 2): where the chain's spec rows
-// act on reads (ActsOn), for a method its plain_text does not name. A 2xx that is not valid JSON is
-// then a provider fault, and another provider is asked. Where the rows do not act, a chain keeps
-// today's reading of a non-JSON 2xx: only an HTML page is no answer (RestMessage.IsNotTheNodesAnswer).
-func (p *ChainErrorPolicy) ReadsJSONAnswersOnly(method string) bool {
-	if !p.ActsOn(false) {
-		return false
-	}
-	return !slices.Contains(p.section.PlainText, method)
 }
 
 // WriteRowsAct reports whether the chain's write rows act on apiInterface (PRD §2.1 write_rows): at

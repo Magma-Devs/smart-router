@@ -22,6 +22,7 @@ var transportFailureCodes = map[uint32]bool{
 	1007: true,  // context deadline
 	1009: false, // network or host unreachable
 	1012: false, // gRPC call the router's own client could not deliver (MAG-4355)
+	2021: false, // a REST read the url answered with a redirect, which the router does not follow (MAG-5254)
 }
 
 // clientFacingFromProtocolError decides what the caller should read for a failed relay. Two

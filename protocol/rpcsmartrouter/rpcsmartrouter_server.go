@@ -7221,9 +7221,14 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 				relayEndMethod(chainMessage.GetApi().Name, requestNamedByURL(rpcss.listenEndpoint.ApiInterface, originalRequestData)))
 		}
 
-		// Apply health tracking based on error classification.
+		// Apply health tracking based on error classification. A REST read's redirect is a read fault
+		// held until another provider answers the same request (readFaultHolder, MAG-5254); every other
+		// failure counts at once.
 		if shouldMarkUnhealthy && targetEndpoint != nil {
-			targetEndpoint.MarkUnhealthy(endpointDisableReasonFor(classified))
+			strike := func() { targetEndpoint.MarkUnhealthy(endpointDisableReasonFor(classified)) }
+			if routerHealthCheck || !errors.Is(err, routersession.ErrRedirectNotFollowed) || !readFaultHolderOf(ctx).hold(strike) {
+				strike()
+			}
 		}
 
 		return relayLatency, err
@@ -7361,7 +7366,7 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 		// answers the same request, and counts only then (MAG-5417, readFaultHolder). The router's
 		// own health check is not a client request, and counts at once as before.
 		strike := func() { targetEndpoint.MarkUnhealthy(routersession.EndpointDisableNodeError) }
-		if routerHealthCheck || !readFaultInErrorsDocument(chainMessage, result) || !readFaultHolderOf(ctx).hold(strike) {
+		if routerHealthCheck || !heldReadFault(chainMessage, result) || !readFaultHolderOf(ctx).hold(strike) {
 			strike()
 		}
 	} else if targetEndpoint != nil && relayProvesEndpointHealthy(result) {

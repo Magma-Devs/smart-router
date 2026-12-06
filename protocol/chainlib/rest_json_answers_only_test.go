@@ -12,9 +12,9 @@ import (
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 )
 
-// The REST parser marks a read JSONAnswersOnly where the chain's list reads only JSON answers to it
-// (MAG-5254 item 2): the chain's spec rows act on reads, and its plain_text does not name the method.
-// A write never is: its reply is the write outcome's to read.
+// The REST parser marks a read JSONAnswersOnly where its chain opted in (MAG-5254 item 2): the
+// chain's spec declares plain_text, and the list does not name the method. The spec rows' stage plays
+// no part. A write never is: its reply is the write outcome's to read.
 func TestRestParser_JSONAnswersOnly_FollowsTheChainsList(t *testing.T) {
 	const chainID = "JSONONLYCHAIN"
 	spec := spectypes.Spec{
@@ -42,11 +42,8 @@ func TestRestParser_JSONAnswersOnly_FollowsTheChainsList(t *testing.T) {
 	require.NoError(t, err)
 	parser.SetSpec(spec)
 
-	row := &spectypes.ErrorRow{ID: "jsononly.gone", Interface: spectypes.InterfaceList{spectypes.APIInterfaceRest}, Contains: "gone", Class: spectypes.ErrorClassC3, Reason: spectypes.ErrorReasonNotFound}
-	section := &spectypes.ErrorsSection{SchemaVersion: 1, Rows: []*spectypes.ErrorRow{row}, PlainText: []string{"GET /blocks/tip/hash"}}
-	common.RegisterChainErrorPolicy(chainID, common.NewChainErrorPolicy(chainID, section, true))
 	t.Cleanup(func() {
-		common.RegisterChainErrorPolicy(chainID, nil)
+		common.RegisterChainPlainText(chainID, nil, false)
 		common.SetSpecRowsStage(common.SpecRowsStageShadow)
 	})
 
@@ -59,11 +56,13 @@ func TestRestParser_JSONAnswersOnly_FollowsTheChainsList(t *testing.T) {
 		return rest.JSONAnswersOnly
 	}
 
-	common.SetSpecRowsStage(common.SpecRowsStageShadow)
-	require.False(t, jsonOnly(t, http.MethodGet, "/blocks/17"), "rows only counted: a non-JSON 2xx is read as today")
+	require.False(t, jsonOnly(t, http.MethodGet, "/blocks/17"), "a chain that declared nothing")
 
-	common.SetSpecRowsStage(common.SpecRowsStageReads)
-	require.True(t, jsonOnly(t, http.MethodGet, "/blocks/17"), "a read plain_text does not name")
-	require.False(t, jsonOnly(t, http.MethodGet, "/blocks/tip/hash"), "a plain_text read")
-	require.False(t, jsonOnly(t, http.MethodPost, "/tx"), "a write")
+	common.RegisterChainPlainText(chainID, &spectypes.ErrorsSection{SchemaVersion: 1, PlainText: []string{"GET /blocks/tip/hash"}}, true)
+	for _, stage := range common.SpecRowsStages {
+		common.SetSpecRowsStage(stage)
+		require.True(t, jsonOnly(t, http.MethodGet, "/blocks/17"), "%s: a read plain_text does not name", stage)
+		require.False(t, jsonOnly(t, http.MethodGet, "/blocks/tip/hash"), "%s: a plain_text read", stage)
+		require.False(t, jsonOnly(t, http.MethodPost, "/tx"), "%s: a write", stage)
+	}
 }

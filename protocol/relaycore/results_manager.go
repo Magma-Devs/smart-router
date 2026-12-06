@@ -112,6 +112,13 @@ type restRead interface {
 	IsNotTheNodesAnswer(data []byte, httpStatusCode int) bool
 }
 
+// isRESTRead reports whether protocolMessage is a REST read (restRead.IsRead): neither a write nor a
+// broadcast, as its sender reads it.
+func isRESTRead(protocolMessage chainlib.ProtocolMessage) bool {
+	read, ok := protocolMessage.GetRPCMessage().(restRead)
+	return ok && read.IsRead()
+}
+
 type ResultsManager interface {
 	String() string
 	NodeResults() []common.RelayResult
@@ -189,11 +196,17 @@ func (rp *ResultsManagerInst) setErrorResponse(response *RelayResponse, protocol
 	// filed by the verdict its sender gave it (neverSentVerdict), before the text is read: its text
 	// names the router's own lookup or the request, so the rows read it as UNKNOWN_ERROR, or a
 	// lookup's timeout as the attempt's, and the endpoint was asked nothing (MAG-5134).
+	//
+	// A REST read the node url answered with a redirect is filed by its sender's verdict too,
+	// NODE_URL_REFUSED (routersession.ErrRedirectNotFollowed, MAG-5254): the request got no answer,
+	// and the client's reply is the router's own 502 (clientFacingFromProtocolError).
 	var classified *common.RouterError
 	neverSent := response.Err != nil && routersession.RequestNeverSent(response.Err)
 	switch {
 	case neverSent:
 		classified = neverSentVerdict(response.Err)
+	case errors.Is(response.Err, routersession.ErrRedirectNotFollowed):
+		classified = common.RouterErrorNodeURLRefused
 	case response.Err != nil:
 		classified = common.ClassifyError(common.DetectConnectionError(response.Err), common.ChainFamilyUnknown, common.TransportGRPC, 0, response.Err.Error())
 		if status, ok := restUpstreamStatus(response.Err, protocolMessage); ok && classified == common.RouterErrorUnknown {
@@ -449,6 +462,7 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 			replyContext := common.ReplyContext{
 				Method:          rowMethodOf(protocolMessage),
 				IsWrite:         isWrite(protocolMessage),
+				RESTRead:        isRESTRead(protocolMessage),
 				Body:            response.RelayResult.Reply.Data,
 				ConnectionError: common.DetectConnectionErrorInReplyText(errorMessage),
 			}
@@ -466,7 +480,8 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 				}
 				// A REST read's reply is read in the chapter's order on top of the router's rows, as
 				// its sender read it (common.RESTReadVerdict, MAG-5254).
-				if read, ok := protocolMessage.GetRPCMessage().(restRead); ok && read.IsRead() {
+				if replyContext.RESTRead {
+					read, _ := protocolMessage.GetRPCMessage().(restRead)
 					nodeClassified = common.RESTReadVerdict(nodeClassified, response.RelayResult.StatusCode,
 						read.IsNotTheNodesAnswer(response.RelayResult.Reply.Data, response.RelayResult.StatusCode))
 				}

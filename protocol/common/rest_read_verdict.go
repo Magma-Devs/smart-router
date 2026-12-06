@@ -1,6 +1,13 @@
 package common
 
-import "net/http"
+import (
+	"net/http"
+	"slices"
+	"sync"
+	"sync/atomic"
+
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
+)
 
 // A provider's reply to a REST read is read in the order of checks of rulebook Part V §3.1 to §3.5
 // (MAG-5254). The router's rows read it first, as on every interface: the chain's rows, then the REST
@@ -22,14 +29,12 @@ func RESTStatusRefusesRouter(status int) bool {
 // rows gave it rowsVerdict (nil or RouterErrorUnknown when no row read it). notTheNodesAnswer says the
 // reply is a 2xx that is not the node's answer at all (RestMessage.IsNotTheNodesAnswer). In order:
 //
-//   - a 2xx that is not the node's answer (an HTML page from a CDN or a WAF in front of the node, or
-//     a body that is not JSON where the chain's list reads only JSON): a provider fault (C5). Another
-//     provider is asked, and this one is blamed, as GraphQL's P4 does with a reply that is not
-//     GraphQL;
+//   - a 2xx that is not the node's answer (a body that is not valid JSON, such as a CDN's or a WAF's
+//     HTML page, on a chain that reads its answers as JSON only, ReadsJSONAnswersOnly): a provider
+//     fault (C5), as GraphQL's P4 reads a reply that is not GraphQL. Another provider is asked, and
+//     the fault counts against this one only once another provider answered the same request;
 //   - 401, 402, 403: the provider refuses the router (C6), whatever a row made of the body. Another
 //     provider is asked; this one is not blamed;
-//   - 1xx, 3xx: a provider fault (C5). The router does not follow a redirect, so a provider url that
-//     answers with one does not serve the interface as configured;
 //   - a bare 409 (the REST table's "transaction already known"): cannot serve here (C3) on a read.
 //     Another provider is asked;
 //   - 407, 426 and 451 under the REST table's "access denied", and every reply no row reads (a 4xx
@@ -37,15 +42,15 @@ func RESTStatusRefusesRouter(status int) bool {
 //     tried on another provider without being counted against this one.
 //
 // The last two give NODE_UNRECOGNIZED_ERROR: retried and not blamed, as GraphQL's bare 4xx and unknown
-// replies are (statusTableVerdict). A 429 stays the rows' rate limit (the prefix, ClassifyPrefix).
+// replies are (statusTableVerdict). A 429 stays the rows' rate limit (the prefix, ClassifyPrefix). A
+// redirect never comes here: the REST sender ends a read's attempt on one with no answer
+// (NODE_URL_REFUSED), the redirect not followed.
 func RESTReadVerdict(rowsVerdict *RouterError, status int, notTheNodesAnswer bool) *RouterError {
 	switch {
 	case notTheNodesAnswer:
 		return RouterErrorNodeBadGateway
 	case RESTStatusRefusesRouter(status):
 		return RouterErrorNodeAccessDenied
-	case (status >= 100 && status < 200) || (status >= 300 && status < 400):
-		return RouterErrorNodeURLRefused
 	case status == http.StatusConflict && rowsVerdict == RouterErrorChainTxAlreadyKnown,
 		restBareTableAccessDenied(status) && rowsVerdict == RouterErrorNodeAccessDenied,
 		rowsVerdict == nil || rowsVerdict == RouterErrorUnknown:
@@ -60,4 +65,50 @@ func RESTReadVerdict(rowsVerdict *RouterError, status int, notTheNodesAnswer boo
 // says this provider cannot serve the request, not that it refuses the router's key.
 func restBareTableAccessDenied(status int) bool {
 	return status == http.StatusProxyAuthRequired || status == http.StatusUpgradeRequired || status == http.StatusUnavailableForLegalReasons
+}
+
+// A chain opts in to reading its REST reads' 2xx replies as JSON only by declaring plain_text in its
+// spec's errors section, an empty list included (rulebook Part V R-D6, MAG-5254;
+// spectypes.ErrorsSection.DeclaresPlainText). A method the list names keeps any 2xx body as its
+// answer. A chain that declares nothing keeps every 2xx body as the answer, an HTML page included:
+// some chains serve stored documents, HTML among them, and only the chain's list can say which
+// reads those are. The opt-in does not wait on the spec rows' rollout stage, which reads node errors
+// only: these replies were answers until now. As the rows do, it acts only from the specs the
+// router's image bundles (PRD §5.4).
+
+var (
+	chainPlainTextLists        atomic.Pointer[map[string][]string]
+	chainPlainTextListsWriteMu sync.Mutex
+)
+
+// RegisterChainPlainText records chainID's opt-in from its effective errors section: the methods its
+// plain_text names, where the section declares one and came from the bundled specs. Any other
+// section, nil included, clears it. The map is copied on write, like the chains' policies.
+func RegisterChainPlainText(chainID string, section *spectypes.ErrorsSection, bundled bool) {
+	chainPlainTextListsWriteMu.Lock()
+	defer chainPlainTextListsWriteMu.Unlock()
+	next := map[string][]string{}
+	if current := chainPlainTextLists.Load(); current != nil {
+		for id, methods := range *current {
+			next[id] = methods
+		}
+	}
+	if bundled && section.DeclaresPlainText() {
+		next[chainID] = append(make([]string, 0, len(section.PlainText)), section.PlainText...)
+	} else {
+		delete(next, chainID)
+	}
+	chainPlainTextLists.Store(&next)
+}
+
+// ReadsJSONAnswersOnly reports whether a 2xx reply to chainID's REST read method (ErrorRowMethod:
+// "GET /path") is its answer only when it is valid JSON: the chain declared plain_text
+// (RegisterChainPlainText), and the list does not name the method.
+func ReadsJSONAnswersOnly(chainID, method string) bool {
+	registered := chainPlainTextLists.Load()
+	if registered == nil {
+		return false
+	}
+	methods, declared := (*registered)[chainID]
+	return declared && !slices.Contains(methods, method)
 }

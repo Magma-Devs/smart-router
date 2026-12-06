@@ -788,9 +788,11 @@ func specRowsRequestOf(chainID, apiInterface string, chainMessage chainlib.Chain
 	if collection := chainMessage.GetApiCollection(); collection != nil {
 		verb = collection.CollectionData.Type
 	}
+	restMessage, isREST := chainMessage.GetRPCMessage().(*rpcInterfaceMessages.RestMessage)
 	request.ctx = common.ReplyContext{
-		Method:  common.ErrorRowMethod(apiInterface, verb, chainMessage.GetApi().Name),
-		IsWrite: chainMessage.GetApi().Category.Stateful == common.CONSISTENCY_SELECT_ALL_PROVIDERS,
+		Method:   common.ErrorRowMethod(apiInterface, verb, chainMessage.GetApi().Name),
+		IsWrite:  chainMessage.GetApi().Category.Stateful == common.CONSISTENCY_SELECT_ALL_PROVIDERS,
+		RESTRead: isREST && restMessage.IsRead(),
 	}
 	return request
 }
@@ -962,8 +964,7 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 		Body:        restBody, // As-is for a body method; nil for every other method (above)
 		Headers:     headers,  // Use Metadata (preserves delete semantics)
 		ContentType: common.JSONContentType,
-		// A redirect is the node url's reply, never followed (rulebook Part V row 11, MAG-5254): it
-		// is read as a provider fault, and another provider is asked.
+		// A redirect is the node url's reply, never followed (rulebook Part V row 11, MAG-5254).
 		NoRedirects: true,
 	})
 	latency := time.Since(startTime)
@@ -973,6 +974,16 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	if err != nil {
 		tracing.RecordError(span, err)
 		return nil, classifyAndWrap(err, d.chainFamily, common.TransportREST)
+	}
+
+	// A read the node url answered with a redirect got no answer (rulebook Part V row 11, MAG-5254):
+	// the redirect is not followed, and nothing of it, the place it points to or its body, reaches the
+	// client. When every provider answers so, the client gets the router's own 502 sentence. The
+	// fault is the url's (NODE_URL_REFUSED), held until another provider answers the same request
+	// (readFaultHolder). A write's or a broadcast's redirect stays the node's reply, for what it says
+	// about the transaction.
+	if restMessage.IsRead() && redirectOrInformational(response.StatusCode) {
+		return nil, common.NewRouterErrorWrapping(common.RouterErrorNodeURLRefused, routersession.ErrRedirectNotFollowed)
 	}
 
 	// Transport-level malformed detection for REST 2xx responses. Unlike
@@ -1063,8 +1074,8 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 			result.ApplyNodeErrorClassificationForInterface(d.chainFamily, spectypes.APIInterfaceRest, response.StatusCode, errorMessage)
 		} else {
 			// A read's reply is read in the chapter's order on top of the rows (common.RESTReadVerdict,
-			// MAG-5254): the status decides a 401, 402 or 403 and a redirect, a bare 409 or any other
-			// bare 4xx cannot be served here, and a reply no row reads is tried elsewhere unblamed.
+			// MAG-5254): the status decides a 401, 402 or 403, a bare 409 or any other bare 4xx cannot
+			// be served here, and a reply no row reads is tried elsewhere unblamed.
 			rowsVerdict := common.ClassifyReply(d.chainFamily, spectypes.APIInterfaceRest, response.StatusCode, errorMessage)
 			result.ApplyRouterErrorClassification(common.RESTReadVerdict(rowsVerdict, response.StatusCode, notTheNodesAnswer))
 		}
@@ -1087,6 +1098,11 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	)
 
 	return result, nil
+}
+
+// redirectOrInformational reports whether an HTTP status is a 1xx or a 3xx: no answer to a request.
+func redirectOrInformational(status int) bool {
+	return (status >= 100 && status < 200) || (status >= 300 && status < 400)
 }
 
 // sendGraphQLRelay posts a GraphQL document to the endpoint's base URL.

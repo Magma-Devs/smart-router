@@ -81,6 +81,11 @@ type ReplyContext struct {
 	Method string
 	// IsWrite says the api is stateful: a write copy, which step 2 and a row's scope read.
 	IsWrite bool
+	// RESTRead says the reply answers a REST read: neither a write nor a broadcast, the one notion
+	// the REST sender and the results manager share (rpcInterfaceMessages.RestMessage.IsRead). A
+	// broadcast the spec does not mark stateful is no write (IsWrite false) and no read either. Step 3
+	// reads a REST read's 401, 402 and 403 by their status (MAG-5254).
+	RESTRead bool
 	// Body is the reply body, for a success row's `at` on a write copy (step 2). Decoded only then.
 	Body []byte
 	// ConnectionError is a connection-level fault the caller found in the reply's text
@@ -169,7 +174,7 @@ func ClassifyPrefix(policy *spectypes.ErrorsSection, family ChainFamily, record 
 	}
 	// A REST read's 401, 402 or 403 is the provider refusing the router, whatever the body says
 	// (MAG-5254 item 3; RESTReadVerdict): ahead of the chain's spec rows too.
-	if record.Interface == spectypes.APIInterfaceRest && !ctx.IsWrite && RESTStatusRefusesRouter(record.Status) {
+	if record.Interface == spectypes.APIInterfaceRest && ctx.RESTRead && RESTStatusRefusesRouter(record.Status) {
 		return Verdict{Stage: StageStatus, RouterError: RouterErrorNodeAccessDenied}, true
 	}
 	return Verdict{}, false

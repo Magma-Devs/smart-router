@@ -282,6 +282,12 @@ type HTTPRequestParams struct {
 	NoRedirects bool
 }
 
+// ErrRedirectNotFollowed is the cause of an attempt the REST sender ends on a read the node url
+// answered with a redirect, which the router does not follow (MAG-5254): the request got no answer.
+// Its text is the sentence of the router's own 502 and names no provider and nothing the redirect
+// pointed to.
+var ErrRedirectNotFollowed = errors.New("the url answered with a redirect, which the router does not follow")
+
 // noRedirectsKey marks the context of a request whose redirect the client does not follow
 // (HTTPRequestParams.NoRedirects).
 type noRedirectsKey struct{}

@@ -36,9 +36,6 @@ func TestRESTReadVerdict_ReadsAReplyInTheChaptersOrder(t *testing.T) {
 		{name: "a 451", item: "6", status: 451, message: "unavailable for legal reasons", want: RouterErrorNodeUnrecognizedError},
 		// Item 7: what no row reads is tried elsewhere and not counted.
 		{name: "a status past 599", item: "7", status: 600, message: "odd", want: RouterErrorNodeUnrecognizedError},
-		// Item 8: a redirect is a provider fault.
-		{name: "a 302", item: "8", status: 302, message: "Found", want: RouterErrorNodeURLRefused},
-		{name: "a 308", item: "8", status: 308, message: "", want: RouterErrorNodeURLRefused},
 		// The rows keep what the chapter does not change.
 		{name: "a 400 stays the caller's", item: "-", status: 400, message: "bad request", want: RouterErrorUserInvalidRequest},
 		{name: "a 404 stays data not held", item: "-", status: 404, message: "not found", want: RouterErrorNodeDataNotHeld},
@@ -90,26 +87,32 @@ func TestRESTReadVerdict_TheRESTTableIsUnchanged(t *testing.T) {
 	}
 }
 
-// A chain's 2xx answers to a REST read are JSON only where its spec rows act on reads, except on the
-// methods its plain_text names (rulebook Part V R-D6, MAG-5254 item 2).
-func TestChainErrorPolicy_ReadsJSONAnswersOnly(t *testing.T) {
-	section := &spectypes.ErrorsSection{
-		SchemaVersion: 1, PlainText: []string{"GET /blocks/tip/hash"},
-		Rows: []*spectypes.ErrorRow{rowOf(t, `{"id":"chainx.gone","interface":"rest","contains":"gone","class":"C3","reason":"not_found"}`)},
-	}
-	bundled := NewChainErrorPolicy("CHAINX", section, true)
-	loaded := NewChainErrorPolicy("CHAINX", section, false)
-	t.Cleanup(func() { SetSpecRowsStage(SpecRowsStageShadow) })
+// A chain opts in to reading its REST reads' 2xx answers as JSON only by declaring plain_text, an
+// empty list included, and a method the list names is exempt (rulebook Part V R-D6, MAG-5254). The
+// opt-in does not wait on the spec rows' stage; like the rows, it comes from the bundled specs only.
+func TestReadsJSONAnswersOnly_AChainOptsInByDeclaringPlainText(t *testing.T) {
+	const declared, declaredEmpty, silent, loaded = "PLAINTEXTCHAIN", "PLAINTEXTEMPTY", "PLAINTEXTNONE", "PLAINTEXTLOADED"
+	t.Cleanup(func() {
+		for _, chainID := range []string{declared, declaredEmpty, silent, loaded} {
+			RegisterChainPlainText(chainID, nil, false)
+		}
+		SetSpecRowsStage(SpecRowsStageShadow)
+	})
+	RegisterChainPlainText(declared, &spectypes.ErrorsSection{SchemaVersion: 1, PlainText: []string{"GET /blocks/tip/hash"}}, true)
+	RegisterChainPlainText(declaredEmpty, &spectypes.ErrorsSection{SchemaVersion: 1, PlainText: []string{}}, true)
+	RegisterChainPlainText(silent, &spectypes.ErrorsSection{SchemaVersion: 1}, true)
+	RegisterChainPlainText(loaded, &spectypes.ErrorsSection{SchemaVersion: 1, PlainText: []string{}}, false)
 
-	SetSpecRowsStage(SpecRowsStageShadow)
-	require.False(t, bundled.ReadsJSONAnswersOnly("GET /blocks/1"), "rows counted, not acting: today's reading")
-
-	for _, stage := range []SpecRowsStage{SpecRowsStageReads, SpecRowsStageAll} {
+	for _, stage := range SpecRowsStages {
 		SetSpecRowsStage(stage)
-		require.True(t, bundled.ReadsJSONAnswersOnly("GET /blocks/1"), "%s: a method plain_text does not name", stage)
-		require.False(t, bundled.ReadsJSONAnswersOnly("GET /blocks/tip/hash"), "%s: a plain_text method", stage)
-		require.False(t, loaded.ReadsJSONAnswersOnly("GET /blocks/1"), "%s: only a bundled policy acts", stage)
+		require.True(t, ReadsJSONAnswersOnly(declared, "GET /blocks/{height}"), "%s: a method the list does not name", stage)
+		require.False(t, ReadsJSONAnswersOnly(declared, "GET /blocks/tip/hash"), "%s: a method the list names", stage)
+		require.True(t, ReadsJSONAnswersOnly(declaredEmpty, "GET /blocks/{height}"), "%s: an empty list is an opt-in", stage)
+		require.False(t, ReadsJSONAnswersOnly(silent, "GET /blocks/{height}"), "%s: a section without plain_text", stage)
+		require.False(t, ReadsJSONAnswersOnly(loaded, "GET /blocks/{height}"), "%s: only the bundled specs opt in", stage)
+		require.False(t, ReadsJSONAnswersOnly("NOSUCHCHAIN", "GET /blocks/{height}"), "%s: a chain never registered", stage)
 	}
-	var none *ChainErrorPolicy
-	require.False(t, none.ReadsJSONAnswersOnly("GET /blocks/1"), "a chain without a policy")
+
+	RegisterChainPlainText(declared, spectypes.RefusedErrorsSection(), true)
+	require.False(t, ReadsJSONAnswersOnly(declared, "GET /blocks/{height}"), "a section the boot check refused declares nothing")
 }

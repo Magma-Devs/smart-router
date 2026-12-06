@@ -119,10 +119,11 @@ func (apip *RestChainParser) ParseMsg(urlPath string, data []byte, connectionTyp
 	// Set before newParsedChainMessage below: it keeps restMessage.CheckResponseError as a method
 	// value, which copies restMessage at that point.
 	restMessage.IsWrite = api.Category.Stateful == common.CONSISTENCY_SELECT_ALL_PROVIDERS
-	// Where the chain's list reads only JSON answers to this read (MAG-5254), a 2xx that is not JSON
-	// is not the node's answer. Set before newParsedChainMessage below, for the same reason.
+	// Where the chain declared plain_text and the list does not name this read (MAG-5254), a 2xx
+	// that is not JSON is not the node's answer. Set before newParsedChainMessage below, for the same
+	// reason.
 	if restMessage.IsRead() {
-		restMessage.JSONAnswersOnly = common.ChainErrorPolicyOf(apip.chainID()).ReadsJSONAnswersOnly(
+		restMessage.JSONAnswersOnly = common.ReadsJSONAnswersOnly(apip.chainID(),
 			common.ErrorRowMethod(spectypes.APIInterfaceRest, apiCollection.CollectionData.Type, api.Name))
 	}
 	parsedInput := parser.NewParsedInput()
