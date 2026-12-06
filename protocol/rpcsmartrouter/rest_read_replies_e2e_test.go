@@ -12,7 +12,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/endpointtip"
 	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
@@ -284,7 +283,7 @@ func TestRESTRead_ProviderRepliesReadByTheChaptersOrder_MAG5254(t *testing.T) {
 	// not end it, as on main.
 	t.Run("an unlisted broadcast", func(t *testing.T) {
 		broadcast := rest
-		broadcast.parser = func(t *testing.T) chainlib.ChainParser { return cosmosHubWithoutBroadcastParser(t) }
+		broadcast.parser = cosmosHubWithoutBroadcastParser
 		broadcast.method, broadcast.path, broadcast.body = http.MethodPost, "/cosmos/tx/v1beta1/txs", `{"tx_bytes":"CpIBCo8B","mode":"BROADCAST_MODE_SYNC"}`
 		for _, status := range []int{http.StatusNotFound, http.StatusTeapot} {
 			_, asked, _ := ask(t, broadcast, status, `{"code":5,"message":"Not Found"}`, "application/json")
