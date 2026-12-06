@@ -2203,6 +2203,11 @@
           "always": false
         },
         {
+          "name": "write_outcome",
+          "type": "string",
+          "always": false
+        },
+        {
           "name": "tx_hash",
           "type": "string",
           "always": false
@@ -2296,6 +2301,16 @@
             },
             {
               "name": "write_outcome",
+              "type": "string",
+              "always": false
+            },
+            {
+              "name": "node_status",
+              "type": "number",
+              "always": false
+            },
+            {
+              "name": "node_reason",
               "type": "string",
               "always": false
             },
