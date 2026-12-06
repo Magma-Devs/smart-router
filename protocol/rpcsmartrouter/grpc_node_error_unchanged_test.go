@@ -192,10 +192,10 @@ func TestGRPCNodeErrorMasksTheKeyInMessageAndDetails(t *testing.T) {
 	require.Equal(t, "unknown key "+utils.RedactedMark, badRequest.GetFieldViolations()[0].GetDescription())
 }
 
-// A url in the node's message is masked as one url, its whole query included, before the message is
-// written into the router's reply: the client reads the message utils.RedactSecrets gives, the one
-// a stream's ending status carries (routersession.ClientStatus), whatever characters the url holds.
-func TestGRPCNodeErrorMasksAURLInTheMessageAsAWhole(t *testing.T) {
+// A url in the node's message is masked as the node wrote it, before the router builds its reply:
+// the client reads the message utils.RedactSecrets gives, the one a stream's ending status carries
+// (routersession.ClientStatus), with the url's query withheld.
+func TestGRPCNodeErrorMasksAURLInTheMessage(t *testing.T) {
 	const message = "plan usage is over its limit, see https://usage.node.example/v1/plan?project=7&view=daily"
 	for _, code := range []codes.Code{codes.ResourceExhausted, codes.InvalidArgument} {
 		t.Run(code.String(), func(t *testing.T) {

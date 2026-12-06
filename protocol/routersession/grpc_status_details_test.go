@@ -281,29 +281,45 @@ func TestHandleGRPCError_KeepsDetailsAndTrailers(t *testing.T) {
 	require.Equal(t, utils.RedactedMark, badRequest.GetFieldViolations()[0].GetDescription())
 }
 
-// handleGRPCError masks the node's message before it encodes the reply, so the message in the reply
-// is the one a stream's ending status carries (ClientStatus), a url with a query included, and the
-// error it returns keeps the node's text as sent, for the classifier and the log.
-func TestHandleGRPCError_MasksTheMessageBeforeEncoding(t *testing.T) {
-	for name, message := range map[string]string{
-		"a url with a query":     "plan usage is over its limit, see https://usage.node.example/v1/plan?project=7&view=daily",
-		"the router's key":       "key " + detailsTestKey + " is not allowed",
-		"nothing to withhold":    "invalid transaction: signature <0> & <1> do not match",
-		"text in another script": "معاملة غير صالحة: 签名无效",
-	} {
-		t.Run(name, func(t *testing.T) {
-			sent := status.New(codes.ResourceExhausted, message)
+// handleGRPCError masks the node's message as the node wrote it, before it builds the reply: the
+// message in the reply is the one a stream's ending status carries (ClientStatus), with a url's
+// query and the router's key withheld and any other text as the node wrote it. The error it returns
+// keeps the node's text as sent, for the classifier and the log.
+func TestHandleGRPCError_MasksTheMessageAsTheNodeWroteIt(t *testing.T) {
+	cases := []struct {
+		name    string
+		message string
+		absent  []string // text the reply's message must not hold
+		asSent  bool     // the reply's message is the node's, character for character
+	}{
+		{
+			name:    "a url with a query",
+			message: "plan usage is over its limit, see https://usage.node.example/v1/plan?project=7&view=daily",
+			absent:  []string{"project=7", "view=daily"},
+		},
+		{name: "the router's key", message: "key " + detailsTestKey + " is not allowed", absent: []string{detailsTestKey}},
+		{name: "text with markup characters", message: "invalid transaction: signature <0> & <1> do not match", asSent: true},
+		{name: "text in another script", message: "معاملة غير صالحة: 签名无效", asSent: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sent := status.New(codes.ResourceExhausted, tc.message)
 
 			resp, callErr := (&GRPCDirectRPCConnection{}).handleGRPCError(context.Background(), sent.Err(), nil, nil, grpcCallAnswered)
 
 			require.NotNil(t, resp)
 			var body GRPCNodeErrorResponse
 			require.NoError(t, json.Unmarshal(resp.Data, &body))
+			for _, withheld := range tc.absent {
+				require.NotContains(t, body.ErrorMessage, withheld)
+			}
+			if tc.asSent {
+				require.Equal(t, tc.message, body.ErrorMessage, "a message with nothing to withhold is the node's")
+			}
 			require.Equal(t, ClientStatus(sent).Message(), body.ErrorMessage, "the unary reply and the stream's status carry one message")
-			require.Equal(t, utils.RedactSecrets(message), body.ErrorMessage)
 			var statusErr *GRPCStatusError
 			require.ErrorAs(t, callErr, &statusErr)
-			require.Equal(t, message, statusErr.Message, "the returned error keeps the node's text")
+			require.Equal(t, tc.message, statusErr.Message, "the returned error keeps the node's text")
 		})
 	}
 }
