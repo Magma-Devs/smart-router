@@ -1551,9 +1551,11 @@ func buildDebugMux(deps debugMuxDeps) *http.ServeMux {
 	// by request_id and/or a [from,to] time window, so an external test harness
 	// can attach the router's logs to failing tests. The ring buffer is enabled
 	// only in debug mode (see enableDebugRecorders); when it was never
-	// enabled this returns an empty set. Each line is an already-valid JSON
-	// object (zerolog JSON record); we assemble the array by joining the raw
-	// bytes with commas rather than re-marshalling.
+	// enabled this returns an empty set. It holds the lines at or above
+	// --log-level and every event utils.LogEvent writes (utils.EnableDebugLogBuffer).
+	// Each line is an already-valid JSON object (zerolog JSON record); we
+	// assemble the array by joining the raw bytes with commas rather than
+	// re-marshalling.
 	mux.HandleFunc("/debug/logs", debugMethod(http.MethodGet, func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		requestID := q.Get("request_id")
