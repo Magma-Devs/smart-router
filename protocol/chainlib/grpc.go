@@ -669,12 +669,14 @@ const switchedOffGRPCMethodMessage = "The router does not serve this method"
 const grpcRelayFailedMessage = "the router could not complete the request"
 
 // grpcRelayFailedAnswer is the status message for a relay that failed with err, when the listener
-// has no reply of its own for it: the router's sentence err carries (common.RouterSentence), alone,
-// or grpcRelayFailedMessage.
+// has no reply of its own for it: the outermost router's sentence err carries
+// (common.RouterSentence), alone, or grpcRelayFailedMessage. The sentence has each address and
+// secret in it withheld (common.RedactAddresses), as every reply text the router writes does, since
+// a router sentence can quote the client's request.
 func grpcRelayFailedAnswer(err error) string {
 	var sentence common.RouterSentence
 	if errors.As(err, &sentence) {
-		return sentence.RouterSentence()
+		return common.RedactAddresses(sentence.RouterSentence())
 	}
 	return grpcRelayFailedMessage
 }

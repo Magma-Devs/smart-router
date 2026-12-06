@@ -39,8 +39,10 @@ var (
 // made itself, from fixed words or from the caller's own request, or its advice after a write whose
 // outcome it cannot tell. The gRPC listener answers a failed relay whose error carries one with that
 // sentence alone, without the text around it, and every other failure it has no reply of its own
-// for with one fixed sentence. Implement it only on an error whose sentence holds nothing an
-// endpoint's dial or answer produced.
+// for with one fixed sentence. When the error chain carries more than one, the outermost is the
+// one answered: the router's own words around a sentinel say more than the sentinel does
+// (WithRouterSentence). Implement it only on an error whose sentence holds nothing an endpoint's
+// dial or answer produced and no provider's name.
 type RouterSentence interface {
 	error
 	RouterSentence() string
@@ -57,4 +59,26 @@ func (e *routerSentence) RouterSentence() string { return e.text }
 // errors.Is matches.
 func NewRouterSentence(text string) error {
 	return &routerSentence{text: text}
+}
+
+// withRouterSentence is err with a sentence of the router's for the caller (WithRouterSentence).
+type withRouterSentence struct {
+	sentence string
+	err      error
+}
+
+func (e *withRouterSentence) Error() string          { return e.err.Error() }
+func (e *withRouterSentence) Unwrap() error          { return e.err }
+func (e *withRouterSentence) RouterSentence() string { return e.sentence }
+
+// WithRouterSentence returns err with sentence as the router's sentence for the caller
+// (RouterSentence), for a refusal whose own fixed words say more than the sentinel it wraps. Its
+// text is err's, so the router's log lines read as before, and errors.Is and errors.As see through
+// it to err. sentence is fixed words only: no field of the log line, no provider's name and nothing
+// an endpoint wrote. A nil err stays nil.
+func WithRouterSentence(sentence string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return &withRouterSentence{sentence: sentence, err: err}
 }

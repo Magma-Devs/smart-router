@@ -45,8 +45,10 @@ func callGRPCListenerWith(t *testing.T, result *common.RelayResult, relayErr err
 // A relay that fails for a reason the listener has no reply of its own for (not a refusal, not an
 // unserved call, not a request that was not sent, and not one no provider answered) is answered
 // UNKNOWN, with the request id in router-guid. A refusal the router made itself is answered with
-// its own sentence alone (common.RouterSentence), and every other failure with the router's fixed
-// sentence: the log line has the error under the request id.
+// its own sentence alone (common.RouterSentence), the outermost when there are several, with each
+// address in it withheld, and every other failure with the router's fixed sentence: the log line
+// has the error under the request id. The router's own refusals are driven through a real router
+// in protocol/rpcsmartrouter; the errors here have their shapes.
 func TestGrpcChainListener_AFailedRelayIsAnsweredWithItsKindsSentence(t *testing.T) {
 	crossValidationReply := &common.RelayResult{Reply: &pairingtypes.RelayReply{Metadata: []pairingtypes.Metadata{
 		{Name: common.CROSS_VALIDATION_STATUS_HEADER_NAME, Value: "failed"},
@@ -71,24 +73,20 @@ func TestGrpcChainListener_AFailedRelayIsAnsweredWithItsKindsSentence(t *testing
 			message: routersession.PairingListEmptyError.Error(),
 		},
 		{
-			name:    "a pinned provider that cannot take the request",
-			err:     utils.FormatErrorSilent("Selected provider not available", routersession.SelectedProviderUnavailableError, utils.LogAttr("GUID", 1)),
-			message: routersession.SelectedProviderUnavailableError.Error(),
-		},
-		{
-			name:    "a pinned provider that already failed the request",
-			err:     utils.FormatErrorSilent("Selected provider cannot be retried", routersession.SelectedProviderAlreadyFailedError, utils.LogAttr("GUID", 1)),
-			message: routersession.SelectedProviderAlreadyFailedError.Error(),
-		},
-		{
-			name:    "every endpoint behind the chain tip",
-			err:     fmt.Errorf("%s: %w", "all endpoints failed consistency pre-validation", routersession.ConsistencyPreValidationError),
-			message: routersession.ConsistencyPreValidationError.Error(),
+			name: "a refusal's own sentence around a sentinel's",
+			err: fmt.Errorf("failed relay, insufficient results ErrMsg: %w", common.WithRouterSentence("the refusal's sentence",
+				utils.FormatErrorSilent("the refusal's sentence", routersession.PairingListEmptyError, utils.LogAttr("GUID", 1)))),
+			message: "the refusal's sentence",
 		},
 		{
 			name:    "a sentence of the router's inside other text",
 			err:     fmt.Errorf("failed processing responses ErrMsg: %w", common.NewRouterSentence("the router's sentence")),
 			message: "the router's sentence",
+		},
+		{
+			name:    "a sentence of the router's that holds an address",
+			err:     common.NewRouterSentence("the request named http://10.0.0.7:8545/path?key=value and 10.0.0.8:9090"),
+			message: "the request named [address] and [address]",
 		},
 		{
 			name:    "a cross-validation failure keeps its headers",

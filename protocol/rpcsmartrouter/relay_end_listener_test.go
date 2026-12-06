@@ -169,7 +169,7 @@ func TestGRPCListener_ARefusedPinCarriesTheRequestHeaders_MAG5076(t *testing.T) 
 		message string
 	}{
 		{"node-z", codes.InvalidArgument, routersession.SelectedProviderNotConfiguredError.Error()}, // a name the router does not have (MAG-3800)
-		{"node-y", codes.Unknown, routersession.SelectedProviderUnavailableError.Error()},           // configured, in no pool
+		{"node-y", codes.Unknown, "Selected provider not available"},                                // configured, in no pool
 	} {
 		t.Run(tc.pin, func(t *testing.T) {
 			callCtx, callCancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -198,6 +198,23 @@ func startRelayEndGRPCRouter(t *testing.T, apis, nodeAddr string) *grpc.ClientCo
 // family reads the replies: SUI gets Sui's rows.
 func startRelayEndGRPCRouterFor(t *testing.T, chainID, apis, nodeAddr string) *grpc.ClientConn {
 	t.Helper()
+	return startGRPCRouterWithCollections(t, chainID, grpcTestCollection("", apis), nodeAddr)
+}
+
+// grpcTestCollection is a gRPC api collection of the test spec, with the given add-on ("" for none)
+// and apis (the spec's JSON entries, comma-separated).
+func grpcTestCollection(addOn, apis string) string {
+	return `{
+        "enabled": true,
+        "collection_data": {"api_interface": "grpc", "internal_path": "", "type": "", "add_on": "` + addOn + `"},
+        "apis": [` + apis + `]
+      }`
+}
+
+// startGRPCRouterWithCollections is startRelayEndGRPCRouterFor with the spec's api collections given
+// whole (grpcTestCollection, comma-separated). The one upstream declares no add-on.
+func startGRPCRouterWithCollections(t *testing.T, chainID, collections, nodeAddr string) *grpc.ClientConn {
+	t.Helper()
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
 	}
@@ -207,11 +224,7 @@ func startRelayEndGRPCRouterFor(t *testing.T, chainID, apis, nodeAddr string) *g
 	var spec spectypes.Spec
 	require.NoError(t, json.Unmarshal([]byte(`{
       "index": "`+chainID+`", "name": "gRPC test", "enabled": true, "average_block_time": 1000,
-      "api_collections": [{
-        "enabled": true,
-        "collection_data": {"api_interface": "grpc", "internal_path": "", "type": "", "add_on": ""},
-        "apis": [`+apis+`]
-      }]
+      "api_collections": [`+collections+`]
     }`), &spec))
 	parser, err := chainlib.NewGrpcChainParser()
 	require.NoError(t, err)

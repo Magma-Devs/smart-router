@@ -9,7 +9,8 @@ import (
 var ( // Consumer Side Errors
 	// PairingListEmptyError, ConsistencyPreValidationError, SelectedProviderUnavailableError and
 	// SelectedProviderAlreadyFailedError are refusals the router makes itself: a gRPC request that
-	// ends on one is answered with its text alone (common.RouterSentence).
+	// ends on one is answered with its text alone (common.RouterSentence), unless the refusal around
+	// it carries a sentence of its own (common.WithRouterSentence), which is then the one answered.
 	PairingListEmptyError                 = common.NewRouterSentence("No pairings available.") // client could not connect to any provider.
 	UnreachableCodeError                  = errors.New("Should not get here.")
 	AllProviderEndpointsDisabledError     = errors.New("All endpoints are not available.") // a provider is completely unresponsive all endpoints are not available
