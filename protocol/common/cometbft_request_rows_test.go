@@ -124,10 +124,12 @@ func TestCometBFTRequestRows_AConditionThatDoesNotCompile(t *testing.T) {
 
 // A Cosmos SDK node hands tx_search's answer to the query as sent on through GetTxsEvent: behind
 // "failed to search for txs: ", under Internal (13), and its gateway under a 500; bare from the
-// in-process client, or behind the HTTP client's wrapper. The rows give it the Tendermint RPC rows'
-// verdict, ahead of the rows that read words anywhere in a message, so no word in a quoted query
-// decides it. An answer that quotes the query names no connection fault either, as the REST message,
-// the gRPC status message, or that message in the router's JSON for a gRPC status.
+// in-process client, or behind the HTTP client's wrapper. The gateway's REST rows give it the
+// Tendermint RPC rows' verdict, ahead of the gateway's other rows and of the generic REST rows, so no
+// word in a quoted query that those rows read decides it; the chain family's own rows still run first.
+// Under gRPC Internal the answer keeps Internal's verdict, on the status message as the sender reads it
+// and in the router's JSON as the results manager does. An answer that quotes the query names no
+// connection fault, as the REST message, the gRPC status message, or that message in the router's JSON.
 func TestCometBFTRequestAnswersThroughTheSDK(t *testing.T) {
 	const httpClient = "error in json rpc client, with http response metadata: (Status: 200 OK, Protocol HTTP/1.1). RPC error -32603 - Internal error: "
 	quoting := func(words string) []string {
@@ -150,7 +152,6 @@ func TestCometBFTRequestAnswersThroughTheSDK(t *testing.T) {
 	}
 	for _, words := range []string{"connection refused", "connection reset by peer", "too many requests", "not implemented", "is not available, lowest height 5"} {
 		for _, message := range quoting(words) {
-			require.Same(t, RouterErrorUserInvalidParams, ClassifyError(nil, ChainFamilyCosmosSDK, TransportGRPC, 13, message), "gRPC 13: %q", message)
 			for _, family := range []ChainFamily{ChainFamilyCosmosSDK, ChainFamilyEVM, ChainFamilyUnknown} {
 				require.Same(t, RouterErrorUserInvalidParams, ClassifyError(nil, family, TransportREST, 500, message), "REST 500, family %d: %q", family, message)
 			}
@@ -164,10 +165,23 @@ func TestCometBFTRequestAnswersThroughTheSDK(t *testing.T) {
 		"failed to search for txs: offset 9: got TNumber, wanted TTag",
 		"failed to search for txs: " + httpClient + "error during searching for a hash in the query: encoding/hex: invalid byte: U+007A 'z'",
 	} {
-		require.Same(t, RouterErrorUserInvalidParams, ClassifyError(nil, ChainFamilyCosmosSDK, TransportGRPC, 13, message), "gRPC 13: %q", message)
 		require.Same(t, RouterErrorUserInvalidParams, ClassifyError(nil, ChainFamilyCosmosSDK, TransportREST, 500, message), "REST 500: %q", message)
 		require.False(t, cometBFTQuotesTheRequest(message), "%q", message)
 	}
+	// Under gRPC Internal the answer is Internal's, NODE_INTERNAL_ERROR, read from the status message
+	// as the sender reads it and from the router's JSON as the results manager does: the two agree.
+	for _, message := range append(quoting("connection refused"), "failed to search for txs: maximum query length exceeded") {
+		require.Same(t, RouterErrorNodeInternalError, ClassifyError(nil, ChainFamilyCosmosSDK, TransportGRPC, 13, message), "gRPC 13: %q", message)
+		require.Same(t, RouterErrorNodeInternalError, ClassifyError(nil, ChainFamilyCosmosSDK, TransportGRPC, 13, grpcJSON(t, message)), "gRPC 13, in the router's JSON: %q", message)
+	}
+	// The chain family's own rows run ahead of the gateway's: on a Cosmos SDK chain a quoted "account
+	// not found" is that row's verdict, which neither retries the request nor blames the endpoint.
+	accountNotFound := quoting("account not found")[0]
+	got := ClassifyError(nil, ChainFamilyCosmosSDK, TransportREST, 500, accountNotFound)
+	require.Same(t, RouterErrorChainAccountNotFound, got)
+	require.False(t, got.Retryable)
+	require.False(t, got.EndpointAtFault())
+	require.Same(t, RouterErrorUserInvalidParams, ClassifyError(nil, ChainFamilyEVM, TransportREST, 500, accountNotFound), "a chain of another family reads the gateway's row")
 
 	// The controls. A node's own fault behind the same lead still names the connection, as text and in
 	// the router's JSON, and is still the node's.

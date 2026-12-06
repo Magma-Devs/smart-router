@@ -421,7 +421,8 @@ var multiversXRESTRows = []errorMapping{
 // cosmosGatewayRESTRows is what the Cosmos SDK's gRPC-gateway, a Cosmos chain's REST interface,
 // writes in its error body. Its beyond-head sentence is read at the start of the message, where the
 // gateway writes it (restNodeSentence). CometBFT's answer to a query GetTxsEvent hands on comes first
-// (cometBFTRelayedRequestRESTRows): it may quote the query, which the rows after it could read.
+// (cometBFTRelayedRequestRESTRows): it may quote the query, which the rows after it could read. The
+// chain family's own rows run before this list (ClassifyErrorIn's step 1).
 var cosmosGatewayRESTRows = slices.Concat(cometBFTRelayedRequestRESTRows, []errorMapping{
 	{restNodeSentence("requested block height is bigger then the chain length"), RouterErrorChainBlockNotFound}, // 400
 	{CodeAndMessage(500, "is not available, lowest height"), RouterErrorChainStatePruned},                       // pruned height
@@ -1023,10 +1024,6 @@ func grpcErrorMappings() []errorMapping {
 		// resubmission is the client's call, so non-retryable; see RouterErrorNodeAborted.
 		{GRPCCodeEquals(10), RouterErrorNodeAborted}, // codes.Aborted
 	}
-
-	// CometBFT's answer to a query GetTxsEvent hands on, under Internal (13), comes ahead of every text
-	// row (cometBFTRelayedRequestGRPCRows): it may quote the query, which a text row could read.
-	mappings = append(mappings, cometBFTRelayedRequestGRPCRows...)
 
 	// The rate-limit texts come next, one row per GRPCRateLimitTexts entry, the list
 	// RateLimitFromGRPC reads, so the transport's typed rate limit and this verdict agree. They

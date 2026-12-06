@@ -126,8 +126,8 @@ func batchElementInternalError() ErrorMatcher {
 // caller sent it (rpc/core and libs/pubsub/query, the same sentences in v0.34, v0.37, v0.38 and v1.0
 // unless noted). Each is wrong on every node: the caller's mistake, answered by the first node and
 // blamed on none (USER_INVALID_PARAMS). The JSON-RPC table's rows for them are built from the whole list
-// (cometBFTRequestRows), and the Cosmos SDK's gRPC and REST rows from the sentences GetTxsEvent hands on
-// (cometBFTRelayedRequestRows).
+// (cometBFTRequestRows), and the Cosmos gateway's REST rows from the sentences GetTxsEvent hands on
+// (cometBFTRelayedRequestRESTRows).
 //
 // Some can carry the caller's text (quotesTheRequest): v1.0's order_by sentence ends with the value
 // sent, a query that does not parse (v0.37) or compile quotes the query or a part of it, and evidence

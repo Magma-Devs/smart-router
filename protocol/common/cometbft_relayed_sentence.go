@@ -66,26 +66,27 @@ var cometBFTRelayedRESTRows = []errorMapping{
 	{cometBFTRelayedSentence(cometBFTNoValidatorSet, 500), RouterErrorChainDataNotAvailable},
 }
 
-// GetTxsEvent hands on tx_search's answer to the query as the caller sent it as well (the
-// cometBFTRequestSentences it can carry, throughGetTxsEvent), under Internal (13), and the gateway
-// answers it with its 500. The verdict is the Tendermint RPC rows': the caller's, on every node
-// (USER_INVALID_PARAMS). Such an answer may quote the query, so these rows run ahead of the rows that
-// read words anywhere in a message: the gRPC table's text rows, and the Cosmos gateway's other REST
-// rows.
-var (
-	cometBFTRelayedRequestGRPCRows = cometBFTRelayedRequestRows(13)
-	cometBFTRelayedRequestRESTRows = cometBFTRelayedRequestRows(500)
-)
-
-func cometBFTRelayedRequestRows(code int) []errorMapping {
+// cometBFTRelayedRequestRESTRows read tx_search's answer to the query as the caller sent it, which
+// GetTxsEvent hands on as well (the cometBFTRequestSentences it can carry, throughGetTxsEvent), under
+// the gateway's 500. The verdict is the Tendermint RPC rows': the caller's, on every node
+// (USER_INVALID_PARAMS). Such an answer may quote the query, so these rows open the Cosmos gateway's
+// REST rows (cosmosGatewayRESTRows), ahead of its rows and of the generic REST rows that read words
+// anywhere in a message. The chain family's own rows still run before them (ClassifyErrorIn's step 1),
+// and a word in the quote can match one of those.
+//
+// The gRPC table has no such rows: the answer under Internal (13) keeps Internal's verdict. The results
+// manager classifies a gRPC reply by the router's JSON for the status, where a row anchored on the
+// status message does not read it, so a gRPC row would give the sender a verdict the record does not
+// carry.
+var cometBFTRelayedRequestRESTRows = func() []errorMapping {
 	var rows []errorMapping
 	for _, sentence := range cometBFTRequestSentences {
 		if sentence.throughGetTxsEvent {
-			rows = append(rows, errorMapping{cometBFTRelayedSentence(sentence.pattern, code), RouterErrorUserInvalidParams})
+			rows = append(rows, errorMapping{cometBFTRelayedSentence(sentence.pattern, 500), RouterErrorUserInvalidParams})
 		}
 	}
 	return rows
-}
+}()
 
 // grpcStatusMessage is the node's status message out of the router's JSON for a gRPC node error
 // (grpcNodeErrorRecordLead), which the results manager reads as a gRPC reply's text, and any other

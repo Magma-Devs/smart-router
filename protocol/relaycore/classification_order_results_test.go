@@ -137,7 +137,7 @@ func TestResultsManagerRunsThePrefixAheadOfTheRows(t *testing.T) {
 		// GetTxsEvent hands tx_search's answer on behind "failed to search for txs: ", bare or behind the
 		// HTTP client's wrapper: the gateway's 500 with the answer as its message, and Internal (13), whose
 		// status message the router's JSON carries. No word in the quoted query is read as the
-		// connection's.
+		// connection's, and the record agrees with the sender's verdict.
 		const httpClient = "error in json rpc client, with http response metadata: (Status: 200 OK, Protocol HTTP/1.1). RPC error -32603 - Internal error: "
 		for _, quoted := range []string{"x", "connection refused"} {
 			for _, message := range []string{
@@ -148,18 +148,21 @@ func TestResultsManagerRunsThePrefixAheadOfTheRows(t *testing.T) {
 				require.NoError(t, err)
 				classified := fileNodeError(t, cosmosRESTGetTxsEvent(t), http.StatusInternalServerError, string(restBody))
 				require.Equal(t, common.RouterErrorUserInvalidParams.Name, classified.Name, "REST 500: %q", message)
+				require.Equal(t, common.ClassifyErrorIn(nil, common.ChainScopeOf("COSMOSHUB"), common.TransportREST, http.StatusInternalServerError, message).Name, classified.Name, "REST 500, as the sender reads it: %q", message)
 
-				// The rows read the router's JSON for a gRPC status as its text, and their verdict for it is
-				// Internal's: the status message inside is not read at the start of the text.
+				// On gRPC the record is the rows' verdict for the router's JSON for the status, the text the
+				// results manager reads, and the sender's verdict for the status message is the same.
 				grpcBody, err := json.Marshal(struct {
 					ErrorMessage string `json:"error_message"`
 					ErrorCode    uint32 `json:"error_code"`
 				}{message, uint32(codes.Internal)})
 				require.NoError(t, err)
 				classified = fileNodeError(t, grpcProtocolMessage(), int(codes.Internal), string(grpcBody))
-				rows := common.ClassifyErrorIn(nil, common.ChainScopeOf("COSMOSHUB"), common.TransportGRPC, int(codes.Internal), string(grpcBody))
-				require.Equal(t, common.RouterErrorNodeInternalError.Name, rows.Name, "precondition: the rows' verdict for %q", grpcBody)
-				require.Equal(t, rows.Name, classified.Name, "gRPC 13: %q", message)
+				scope := common.ChainScopeOf("COSMOSHUB")
+				rows := common.ClassifyErrorIn(nil, scope, common.TransportGRPC, int(codes.Internal), string(grpcBody))
+				require.Equal(t, rows.Name, classified.Name, "gRPC 13, the record: %q", message)
+				require.Equal(t, common.ClassifyErrorIn(nil, scope, common.TransportGRPC, int(codes.Internal), message).Name, classified.Name, "gRPC 13, as the sender reads it: %q", message)
+				require.NotEqual(t, common.RouterErrorConnectionRefused.Name, classified.Name, "gRPC 13: %q", message)
 			}
 		}
 	})
