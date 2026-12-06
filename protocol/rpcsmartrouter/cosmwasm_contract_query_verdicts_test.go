@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
@@ -210,6 +211,27 @@ func TestCosmWasmContractQueryOnGRPCControls(t *testing.T) {
 		relayGRPCMethod(t, server, "cosmos.bank.v1beta1.Query/Balance")
 		require.Equal(t, names, heldOffProviders(server, registry, names, endpoints), "outside the smart query the text is read as before")
 	})
+
+	// The reader writes nothing for a RESOURCE_EXHAUSTED, so its status message is the node's own words,
+	// even when they start like the reader's message for a failed contract query. The transport's
+	// rate limit still applies: on its rate-limit text, and on a wait it asks for whatever its message says.
+	for name, tc := range map[string]struct {
+		text    string
+		trailer metadata.MD
+	}{
+		"the node's own rate limit, its text starting like a failed contract query's":    {"rate limit exceeded", nil},
+		"the node's own rate limit that asks for a wait, its text starting the same way": {"the node is busy", metadata.Pairs("grpc-retry-pushback-ms", "5000")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			registry := holdoff.NewRegistry()
+			swapRelayHoldoff(t, registry)
+			address := startRateLimitingGRPCNode(t, common.ContractQueryFailureMessage(tc.text), nil, tc.trailer)
+			server, endpoints, names := cosmWasmRouter(t, spectypes.APIInterfaceGrpc,
+				common.NodeUrl{Url: "grpc://" + address, GrpcConfig: common.GrpcConfig{AllowInsecure: true}})
+			relayGRPCMethod(t, server, cosmWasmSmartQueryMethod)
+			require.Equal(t, names, heldOffProviders(server, registry, names, endpoints), "the node's own rate limit holds it off")
+		})
+	}
 }
 
 // restNode answers every request with status and body, and counts the requests.
