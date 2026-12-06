@@ -90,11 +90,12 @@ func TestConvertToJsonRpcRouterError_ABatchGetsABatchReply(t *testing.T) {
 }
 
 // Each request of a batch that holds a write gets the error its kind calls for (JSON-RPC 2.0, section
-// 6), under the id the parser recorded for it, in the batch's order: each write the write's full
-// object, data included, and each read a compact one, its code and sentence with no data. A
+// 6), under the id the parser recorded for it, in the batch's order: each write the write's object,
+// and each read the read's, each with router_error in data beside the fields it was given. A
 // notification gets none, and a batch of notifications gets no reply at all.
 func TestConvertToJsonRpcRouterBatchReply_EachRequestByItsKind(t *testing.T) {
 	write := RouterReplyElement{Code: RouterReplyOutcomeUnknown, Message: "Status unknown", Fields: map[string]string{"write_outcome": "unknown", "tx_hash": "", "guid": "9"}}
+	read := RouterReplyElement{Code: RouterReplyNoProviderAnswer, Message: "No provider answered this request."}
 	elements := []BatchElement{
 		{ID: json.RawMessage(`7`)},
 		{},
@@ -104,28 +105,35 @@ func TestConvertToJsonRpcRouterBatchReply_EachRequestByItsKind(t *testing.T) {
 		{Write: true, ID: json.RawMessage(`"w2"`)},
 		{ID: json.RawMessage(`null`)},
 	}
-
-	body := ConvertToJsonRpcRouterBatchReply(elements, write, RouterReplyNoProviderAnswer, "No provider answered this request.")
-	var replies []json.RawMessage
-	require.NoError(t, json.Unmarshal(body, &replies), string(body))
-	const (
-		compactRead = `{"code":-32093,"message":"No provider answered this request."}`
-		fullWrite   = `{"code":-32096,"message":"Status unknown","data":{"router_error":"OUTCOME_UNKNOWN","write_outcome":"unknown","guid":"9"}}`
-	)
-	want := []struct{ id, errorObject string }{
-		{`7`, compactRead},
-		{`"w1"`, fullWrite},
-		{`"r"`, compactRead},
-		{`"w2"`, fullWrite},
-		{`null`, compactRead},
-	}
-	require.Len(t, replies, len(want), "each request with an id, and no notification: %s", body)
-	for i, w := range want {
-		require.JSONEq(t, `{"jsonrpc":"2.0","id":`+w.id+`,"error":`+w.errorObject+`}`, string(replies[i]), "request %d", i)
+	const fullWrite = `{"code":-32096,"message":"Status unknown","data":{"router_error":"OUTCOME_UNKNOWN","write_outcome":"unknown","guid":"9"}}`
+	requireReplies := func(t *testing.T, body []byte, compactRead string) {
+		t.Helper()
+		var replies []json.RawMessage
+		require.NoError(t, json.Unmarshal(body, &replies), string(body))
+		want := []struct{ id, errorObject string }{
+			{`7`, compactRead},
+			{`"w1"`, fullWrite},
+			{`"r"`, compactRead},
+			{`"w2"`, fullWrite},
+			{`null`, compactRead},
+		}
+		require.Len(t, replies, len(want), "each request with an id, and no notification: %s", body)
+		for i, w := range want {
+			require.JSONEq(t, `{"jsonrpc":"2.0","id":`+w.id+`,"error":`+w.errorObject+`}`, string(replies[i]), "request %d", i)
+		}
 	}
 
-	require.Nil(t, ConvertToJsonRpcRouterBatchReply([]BatchElement{{Write: true}, {}}, write, RouterReplyNoProviderAnswer, "No provider answered this request."),
-		"a batch of notifications gets no reply")
+	t.Run("a read given no fields carries router_error alone", func(t *testing.T) {
+		requireReplies(t, ConvertToJsonRpcRouterBatchReply(elements, write, read),
+			`{"code":-32093,"message":"No provider answered this request.","data":{"router_error":"NO_PROVIDER_ANSWER"}}`)
+	})
+	t.Run("a read given the guid carries it beside router_error", func(t *testing.T) {
+		withGUID := read
+		withGUID.Fields = map[string]string{"guid": "9"}
+		requireReplies(t, ConvertToJsonRpcRouterBatchReply(elements, write, withGUID),
+			`{"code":-32093,"message":"No provider answered this request.","data":{"router_error":"NO_PROVIDER_ANSWER","guid":"9"}}`)
+	})
+	require.Nil(t, ConvertToJsonRpcRouterBatchReply([]BatchElement{{Write: true}, {}}, write, read), "a batch of notifications gets no reply")
 }
 
 // A body is read the way the parser reads it: a UTF-8 byte order mark in front of a batch or of a

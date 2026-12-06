@@ -53,11 +53,11 @@ const (
 	// which a test suite reading this file can tell apart from one that does not.
 	WRITE_REPLY_PER_REQUEST = "per-request"
 	// WRITE_BATCH_READ_REPLY_COMPACT names the shape of a read's object in that batch reply (MAG-5939):
-	// a compact JSON-RPC error, its code and a short sentence about the request, with no data. Each
-	// write's object is the full outcome reply, write_outcome and guid among its data, and the batch's
-	// guid is in Router-Guid. No reply carries the value: a router source that declares it is a build
-	// that answers a batch so, which a test suite reading this file can tell apart from one that does
-	// not.
+	// a compact JSON-RPC error, its code, a short sentence about the request, and data with
+	// router_error alone (the code's name), on a WebSocket frame the guid too. Each write's object is
+	// the full outcome reply, write_outcome and guid among its data. On HTTP the batch's guid is in
+	// Router-Guid. No reply carries the value: a router source that declares it is a build that answers
+	// a batch so, which a test suite reading this file can tell apart from one that does not.
 	WRITE_BATCH_READ_REPLY_COMPACT = "compact"
 	// WRITE_ANSWER_FORWARDED_ALLOWLIST names the rule that reads a JSON-RPC or Tendermint RPC write
 	// copy's reply under a status other than a 2xx, 401, 402, 403 and 429 (MAG-5232): it is the node's

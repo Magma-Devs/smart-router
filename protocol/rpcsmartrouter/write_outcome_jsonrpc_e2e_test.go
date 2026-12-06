@@ -391,10 +391,10 @@ func TestWrite_NotSentIsLoggedWithTheStatusTheClientGets(t *testing.T) {
 // A batch holding a write gets a batch reply (JSON-RPC 2.0, section 6), each request answered by its
 // kind under its own id, and the outcome header once for the batch: the write the router's reply that
 // states its outcome, the read its own compact no-answer error, which says nothing about a
-// transaction and carries no data. A batch carries no single transaction, so the write gets no hash
-// and the no-hash sentence. A notification gets no reply, and a batch of notifications gets no body.
-// One object with id null, as the reply to a batch was, is no batch reply a client can match to its
-// requests.
+// transaction and carries router_error alone in data. A batch carries no single transaction, so the
+// write gets no hash and the no-hash sentence. A notification gets no reply, and a batch of
+// notifications gets no body. One object with id null, as the reply to a batch was, is no batch reply
+// a client can match to its requests.
 func TestJSONRPCWrite_ABatchHoldingAWriteGetsABatchReply(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()

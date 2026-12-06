@@ -2379,7 +2379,7 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 	if rpcss.refusesWriteBatchForAddOn(protocolMessage) {
 		cause = errBatchHoldsAWriteAndAnAddOnRequest
 		notSent := writeVerdict{outcome: writeOutcomeNotSent}
-		reply, txHash := rpcss.writeOutcomeReply(requestGUID(ctx), protocolMessage, nil, notSent, cause, 0)
+		reply, txHash := rpcss.writeOutcomeReply(ctx, protocolMessage, nil, notSent, cause, 0)
 		rpcss.appendHeadersToRelayResult(ctx, reply, 0, noAttempt{}, protocolMessage, protocolMessage.GetApi().GetName(), analytics, false)
 		stampWriteOutcome(reply, writeOutcomeNotSent, txHash)
 		return reply, writeOutcomeReplyError(notSent, cause)
@@ -2502,7 +2502,7 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 				// No node received this write, so router-fast-tx-participants names none (MAG-5076).
 				relayProcessor.SetStatefulRelayTargets(nil)
 			}
-			reply, txHash := rpcss.writeOutcomeReply(requestGUID(ctx), protocolMessage, nil, verdict, err, dispatched)
+			reply, txHash := rpcss.writeOutcomeReply(ctx, protocolMessage, nil, verdict, err, dispatched)
 			rpcss.appendHeadersToRelayResult(ctx, reply, relayProcessor.ProtocolErrors(), relayProcessor, protocolMessage, protocolMessage.GetApi().GetName(), analytics, false)
 			stampWriteOutcome(reply, verdict.outcome, txHash)
 			return reply, writeOutcomeReplyError(verdict, err)
@@ -2673,7 +2673,7 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 			if analytics != nil {
 				analytics.Success = false
 			}
-			reply, txHash := rpcss.writeOutcomeReply(requestGUID(ctx), protocolMessage, returnedResult, verdict, err, relayProcessor.GetUsedProviders().SessionsDispatched())
+			reply, txHash := rpcss.writeOutcomeReply(ctx, protocolMessage, returnedResult, verdict, err, relayProcessor.GetUsedProviders().SessionsDispatched())
 			stampWriteOutcome(reply, verdict.outcome, txHash)
 			return reply, writeOutcomeReplyError(verdict, err)
 		}

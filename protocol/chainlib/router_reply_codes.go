@@ -11,7 +11,8 @@ import (
 
 // RouterReplyCode is one of the router's own errors on JSON-RPC and Tendermint RPC: its name, which
 // the reply carries in error.data.router_error, and its JSON-RPC code. A read's compact object in a
-// batch that holds a write carries the code alone (ConvertToJsonRpcRouterBatchReply).
+// batch that holds a write carries both too (ConvertToJsonRpcRouterBatchReply): a node can send a
+// code of this range for an error of its own, which the name tells apart.
 //
 // The codes are the router's own (MAG-5247 Step 1, published with MAG-5232): one fixed code per
 // router error, inside -32090 to -32099. Never -32000, which clients read as a node's error, and
@@ -101,11 +102,11 @@ func ConvertToJsonRpcRouterError(requestBody []byte, code RouterReplyCode, messa
 // ConvertToJsonRpcRouterBatchReply is the router's own reply to a JSON-RPC or Tendermint RPC batch
 // that holds a write, whose requests the parser recorded as elements (BatchElements): an array with
 // one object for each request that has an id, under that id, in the batch's order. Each write gets
-// write's full error object, data included. Each read gets a compact one: readCode's code and
-// readMessage, with no data. A batch with no request that has an id gets no reply at all: nil.
-func ConvertToJsonRpcRouterBatchReply(elements []BatchElement, write RouterReplyElement, readCode RouterReplyCode, readMessage string) []byte {
-	writeObject := write.errorObject()
-	readObject := fiber.Map{"code": readCode.Code, "message": readMessage}
+// write's error object and each read read's, each with its fields and router_error in data: the
+// caller keeps a read's compact by giving it only the fields it needs. A batch with no request that
+// has an id gets no reply at all: nil.
+func ConvertToJsonRpcRouterBatchReply(elements []BatchElement, write, read RouterReplyElement) []byte {
+	writeObject, readObject := write.errorObject(), read.errorObject()
 	replies := make([]fiber.Map, 0, len(elements))
 	for _, element := range elements {
 		if element.ID == nil {
