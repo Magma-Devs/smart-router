@@ -16,43 +16,42 @@ import (
 // (RegisterRouteWords) is the route, not the caller's text, and is kept. The specs carry hundreds
 // of such words of 16 or more characters ("getdelegatedresourceaccountindexv2",
 // "getMasterchainInfo", "estimate_gas_price", "consensus_params"), some with digits, and a request
-// that matches no api often still names one: a POST to a path the spec serves over GET, or a path
-// the spec does not list under a route it does. Kept by name, two such requests to two apis keep
-// two rows. Any other segment this long becomes defaultMethodIDPlaceholder, whatever its characters.
-// Shorter values are caught by their own shape: digits, or 0x and hex.
+// that matches no api often still names one: a GET to an api the spec serves over POST, or a path
+// the spec does not list under a route it does. Kept by name, two such requests to two of the
+// spec's apis keep two rows. Any other segment this long becomes defaultMethodIDPlaceholder,
+// whatever its characters, so two methods the spec does not list share a row when they differ only
+// in such a segment. A shorter segment is kept unless it is digits, or 0x and hex: the threshold
+// is the rule's, and relay_end, which withholds such a name whole, has none.
 const minURLValueSegmentLen = 16
 
-// labelNamesMethodByURL reports whether a request on apiInterface names its method by URL, which
-// decides the rule an unmatched name's label follows. It mirrors relay_end's requestNamedByURL
-// (rpcsmartrouter, which this package cannot import): JSON-RPC and GraphQL name the method in the
-// body and gRPC names a service method, so they keep normalizeMethodLabel's rule (defaultMethodShape:
-// digits, 0x hex, 43 or more of an identifier's characters with a digit). REST, Tendermint RPC and
-// any interface not listed name it by URL. Tendermint RPC does either: a request with no body is a
-// URI GET named by its path, one with a body is JSON-RPC. The label is written after the name is
-// built, with no body to tell them apart, so every unmatched Tendermint RPC name is read as a path:
-// a JSON-RPC method the spec does not list, of 16 or more characters, reads {}.
-func labelNamesMethodByURL(apiInterface string) bool {
+// methodNamedByURL reports whether name, a request's api name on apiInterface, is one the request
+// gave by URL, which decides the rule its label follows. It answers as relay_end's
+// requestNamedByURL does (rpcsmartrouter, which this package cannot import), from the name where
+// relay_end reads the body: JSON-RPC and GraphQL name the method in the body and gRPC names a
+// service method, so never; REST names it by its path, so always, as any interface not listed
+// here. On Tendermint RPC a request names it by URL when it is a URI GET, and the parser names an
+// unlisted method a URI GET gave by its path with the leading slash ("Default-/unlisted_method/x",
+// chainlib's uriNamedUnlistedApi), where an unlisted method from a JSON-RPC body has none
+// ("Default-not_a_method"). A listed method is the spec's own name, whichever way it came.
+func methodNamedByURL(apiInterface, name string) bool {
 	switch apiInterface {
 	case spectypes.APIInterfaceJsonRPC, spectypes.APIInterfaceGraphQL, spectypes.APIInterfaceGrpc:
 		return false
+	case spectypes.APIInterfaceTendermintRPC:
+		return strings.HasPrefix(name, defaultMethodPrefix+"/")
 	}
 	return true
 }
 
 // normalizeMethodLabelFor is normalizeMethodLabel for a recorder that knows the request's interface.
-// A request that names its method by URL (labelNamesMethodByURL) and matched no api gets
-// urlMethodShape, with the route words its chain registered for the interface; any other name is
-// normalizeMethodLabel's. The shape is admitted against the same per-spec budget, and is idempotent,
-// so recorders that delegate to one another may each normalize it.
-//
-// A REST request is never a batch, so a REST name that holds batchMethodSeparator is a path like any
-// other. A Tendermint RPC name that holds it is a JSON-RPC batch in a body, and keeps its signature.
+// An unmatched name the request gave by URL (methodNamedByURL) gets urlMethodShape, with the route
+// words its chain registered for the interface: such a name is one path, never a batch, whatever it
+// holds ("&" included). Any other name is normalizeMethodLabel's: a body's name, a batch's
+// signature, a listed api. The shape is admitted against the same per-spec budget, and is
+// idempotent, so recorders that delegate to one another may each normalize it.
 func (m *SmartRouterMetricsManager) normalizeMethodLabelFor(spec, apiInterface, method string) string {
-	if m == nil || !labelNamesMethodByURL(apiInterface) || !strings.HasPrefix(method, defaultMethodPrefix) ||
+	if m == nil || !methodNamedByURL(apiInterface, method) || !strings.HasPrefix(method, defaultMethodPrefix) ||
 		method == DefaultMethodOther || !utf8.ValidString(method) {
-		return m.normalizeMethodLabel(spec, method)
-	}
-	if apiInterface != spectypes.APIInterfaceRest && strings.Contains(method, batchMethodSeparator) {
 		return m.normalizeMethodLabel(spec, method)
 	}
 	method = urlMethodShape(method, m.routeWords.of(spec, apiInterface))
@@ -63,11 +62,18 @@ func (m *SmartRouterMetricsManager) normalizeMethodLabelFor(spec, apiInterface, 
 	return method
 }
 
+// observeBatchSizeFor is observeBatchSize for a recorder that knows the request's interface: a name
+// the request gave by URL is never a batch, whatever it holds, so it is never observed.
+func (m *SmartRouterMetricsManager) observeBatchSizeFor(spec, apiInterface, method string) {
+	if methodNamedByURL(apiInterface, method) {
+		return
+	}
+	m.observeBatchSize(spec, apiInterface, method)
+}
+
 // urlMethodShape replaces each value in an unmatched name given by URL with
 // defaultMethodIDPlaceholder (urlValueSegment): /v1/accounts/<address>/transactions becomes
-// /v1/accounts/{}/transactions. It splits on "/" whether or not the name opens with one, since
-// a Tendermint URI's name has its leading slash dropped (unlisted_method/<value>/x). routeWords is
-// the chain's route words on the request's interface.
+// /v1/accounts/{}/transactions. routeWords is the chain's route words on the request's interface.
 func urlMethodShape(method string, routeWords map[string]struct{}) string {
 	segments := strings.Split(strings.TrimPrefix(method, defaultMethodPrefix), "/")
 	reshaped := false
@@ -146,7 +152,7 @@ func (r *routeWordRegistry) add(spec, apiInterface string, words []string) {
 }
 
 // RegisterRouteWords records spec's route words on apiInterface (chainlib.RouteWords): in the
-// method label of a request on that interface that names its method by URL and matched no api, a
+// method label of a request on that interface that gave its method by URL and matched no api, a
 // segment of 16 or more characters is kept only when it is one of them, and every other one is
 // replaced by {} (MAG-5258). Registering again adds to the words already registered.
 func (m *SmartRouterMetricsManager) RegisterRouteWords(spec, apiInterface string, words []string) {

@@ -162,6 +162,11 @@ func (r *batchSignatureRegistry) admit(spec, signature string) bool {
 // matters: the public recorders delegate to one another (RecordDirectRelayEnd →
 // recordRelayOutcome → AddEndpointRelayServiced), and each normalizes at its own
 // boundary so that calling any of them directly is still safe.
+//
+// Deprecated: a recorder calls normalizeMethodLabelFor with the request's interface, so an
+// unmatched name the request gave by URL follows the 16-character rule (MAG-5258). This one
+// reads every name as one not given by URL, and is kept, unchanged, for callers written
+// against it and for normalizeMethodLabelFor's own names that are not given by URL.
 func (m *SmartRouterMetricsManager) normalizeMethodLabel(spec, method string) string {
 	if m == nil {
 		return method

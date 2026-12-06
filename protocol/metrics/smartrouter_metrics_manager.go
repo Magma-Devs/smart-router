@@ -1471,7 +1471,7 @@ func (m *SmartRouterMetricsManager) RecordDirectRelayEnd(spec, apiInterface, end
 	// recorders normalize without observing and a batch is counted exactly once.
 	// A cancelled relay never completed, so it is not observed.
 	if outcome != RelayOutcomeCancelled {
-		m.observeBatchSize(spec, apiInterface, function)
+		m.observeBatchSizeFor(spec, apiInterface, function)
 	}
 	function = m.normalizeMethodLabelFor(spec, apiInterface, function)
 
@@ -1522,7 +1522,7 @@ func (m *SmartRouterMetricsManager) RecordCacheHitRequest(spec, apiInterface, fu
 	}
 	// Cache hits bypass RecordDirectRelayEnd entirely, so this path observes the batch
 	// size itself — otherwise cached batch traffic would be missing from the histogram.
-	m.observeBatchSize(spec, apiInterface, function)
+	m.observeBatchSizeFor(spec, apiInterface, function)
 	function = m.normalizeMethodLabelFor(spec, apiInterface, function)
 
 	m.incRequestGroup(true, relay, spec, apiInterface, "Cached", function)

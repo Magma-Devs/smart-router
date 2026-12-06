@@ -103,51 +103,47 @@ func TestNormalizeMethodLabelDefaultOtherIsIdempotent(t *testing.T) {
 		m.normalizeMethodLabel("TEZOS", m.normalizeMethodLabel("TEZOS", raw)))
 }
 
-// TestDefaultMethodShapeCollapsesConcreteIDs covers the reshaping step: an unmatched
-// path carries concrete values where a matched api would carry a {placeholder}, so the
-// shape is what the per-spec budget should be spent on.
+// TestDefaultMethodShapeCollapsesConcreteIDs covers the reshaping step for a name a request
+// did not give by URL, written as a path: an unmatched gRPC method, or a JSON-RPC method a
+// caller wrote as one. Its values become the shape the per-spec budget is spent on. Names
+// given by URL (REST, a Tendermint URI) follow urlMethodShape (url_method_label_test.go).
 func TestDefaultMethodShapeCollapsesConcreteIDs(t *testing.T) {
 	t.Parallel()
 
 	for raw, expected := range map[string]string{
-		// The production shape — every block number folded into one series.
-		"/chains/main/blocks/9427283/header/": "/chains/main/blocks/{}/header/",
-		"/chains/main/blocks/1/header/":       "/chains/main/blocks/{}/header/",
-		// Hex addresses, whatever their length.
-		"/accounts/0x1/resources":                                     "/accounts/{}/resources",
-		"/accounts/0xd85fd8b6d0f1b1a1c6c6e0d6b6f6a6d6e6f6a6b6/events": "/accounts/{}/events",
-		// Opaque hashes: Tezos block hash (50), cosmos bech32 address (45).
-		"/chains/main/blocks/BKiHLREqU3JkXfzEDYAkmmfX48gBDtYqbugTxCcv9YrK1H1EAy/header":     "/chains/main/blocks/{}/header",
-		"/cosmos/staking/v1beta1/delegations/cosmos17ym998u666u8w2qgjd5m7w7ydjqmu3mlgl7ua2": "/cosmos/staking/v1beta1/delegations/{}",
+		// Numbers, whatever their length.
+		"/pkg.v1.Svc/9427283": "/pkg.v1.Svc/{}",
+		"/pkg.v1.Svc/1":       "/pkg.v1.Svc/{}",
+		// Hex values, whatever their length.
+		"/pkg.v1.Svc/0x1": "/pkg.v1.Svc/{}",
+		"/pkg.v1.Svc/0xd85fd8b6d0f1b1a1c6c6e0d6b6f6a6d6e6f6a6b6/Events": "/pkg.v1.Svc/{}/Events",
+		// Opaque hashes of 43 or more characters: Tezos block hash (50), cosmos bech32 address (45).
+		"/pkg.v1.Svc/BKiHLREqU3JkXfzEDYAkmmfX48gBDtYqbugTxCcv9YrK1H1EAy":              "/pkg.v1.Svc/{}",
+		"/cosmos.staking.v1beta1.Query/cosmos17ym998u666u8w2qgjd5m7w7ydjqmu3mlgl7ua2": "/cosmos.staking.v1beta1.Query/{}",
 		// An opaque id with an "@" separator.
-		"/accounts/acct@17ym998u666u8w2qgjd5m7w7ydjqmu3mlgl7ua2/balance": "/accounts/{}/balance",
-		// Several values in one path all collapse.
-		"/blocks/123/operations/0/4": "/blocks/{}/operations/{}/{}",
+		"/pkg.v1.Svc/acct@17ym998u666u8w2qgjd5m7w7ydjqmu3mlgl7ua2": "/pkg.v1.Svc/{}",
+		// Several values in one name all collapse.
+		"/pkg.v1.Svc/123/0/4": "/pkg.v1.Svc/{}/{}/{}",
 	} {
 		require.Equal(t, defaultMethodPrefix+expected, defaultMethodShape(defaultName(raw)), "raw: %s", raw)
 	}
 }
 
-// TestDefaultMethodShapeKeepsRouteElements is the safety half: reshaping must not eat
-// path elements that identify the ROUTE. Everything here appears in a live spec or in
-// live traffic, and collapsing any of it would merge distinct endpoints into one label.
+// TestDefaultMethodShapeKeepsRouteElements is the safety half: reshaping a name a request did
+// not give by URL must not eat the elements that identify the method. gRPC services are 16 to
+// 42 characters and carry digits, and none of them is a value. The REST route elements this
+// test once held are urlMethodShape's now (url_method_label_test.go).
 func TestDefaultMethodShapeKeepsRouteElements(t *testing.T) {
 	t.Parallel()
 
 	for _, raw := range []string{
-		"/v1",                              // an api version is not an id, despite the digit
-		"/v1/-/healthy",                    // ...nor is a health path
-		"/v1beta1/blocks",                  // cosmos version segments
-		"/chains/main/blocks/head/header/", // a named block id
-		"/blocks/latest",
-		"/v1/ledger_info",
-		"/estimate_gas_price",
-		"/transactions/encode_submission",
-		"/wallet/getnowblock",
-		// The longest digit-carrying route segment in any spec (39 chars, TRX). It
-		// pins minOpaqueIDLen from below: a threshold at or under 39 reads it as an id.
-		"/wallet/gettriggerinputforshieldedtrc20contract",
-		"/robots.txt",
+		"/v1", // an api version is not an id, despite the digit
+		"/cosmos.bank.v1beta1.Query/AllBalances",
+		"/sui.rpc.v2.LedgerService/GetServiceInfo",
+		"/pkg.v1.LongServiceNameHere/Method",
+		// A 40-character service with digits. It pins minOpaqueIDLen from below: a threshold
+		// at or under 40 reads it as an id.
+		"/grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo",
 		"/",
 	} {
 		require.Equal(t, defaultName(raw), defaultMethodShape(defaultName(raw)), "raw: %s", raw)

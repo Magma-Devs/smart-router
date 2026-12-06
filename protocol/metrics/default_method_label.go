@@ -11,17 +11,20 @@ const (
 	defaultMethodPrefix = "Default-"
 
 	// DefaultMethodOther is the overflow bucket for unmatched-API method names past
-	// the per-spec cap. Unmatched REST paths carry concrete values (block numbers,
+	// the per-spec cap. Unmatched paths carry concrete values (block numbers,
 	// addresses) where a matched API would carry a {placeholder}, so left alone the
 	// label mints a new series per URL — 46k distinct method values observed on one
-	// deployment from a single client polling /blocks/<n>/header/ with a trailing
-	// slash the spec template did not match.
+	// deployment from a single client polling /blocks/<n>/header/, a path the spec
+	// template did not match then.
 	DefaultMethodOther = defaultMethodPrefix + "other"
 
 	// maxDefaultMethodsPerSpec caps how many distinct Default-* names one spec may
-	// register. A genuinely-missing spec API produces ONE stable name — the useful
-	// spec-gap signal this cap preserves — while a concrete-ID flood blows through
-	// the budget immediately and every later name collapses to DefaultMethodOther.
+	// register. A missing spec API produces ONE stable name — the useful spec-gap
+	// signal this cap preserves — while a concrete-ID flood blows through the budget
+	// immediately and every later name collapses to DefaultMethodOther. A name given by
+	// URL (REST, a Tendermint URI) is a stable shape instead: a segment of 16 or more
+	// characters the spec does not name reads {} there (url_method_label.go), so two
+	// missing apis that differ only in such a segment share one name.
 	maxDefaultMethodsPerSpec = 32
 
 	// defaultMethodIDPlaceholder stands in for a path segment that carries a concrete
@@ -43,11 +46,14 @@ const (
 	minOpaqueIDLen = 43
 )
 
-// defaultMethodShape collapses concrete identifiers in an unmatched REST path to
-// defaultMethodIDPlaceholder, so /blocks/1/header and /blocks/12/header become the one
-// shape /blocks/{}/header. The per-spec budget is then spent on path SHAPES rather than
-// on one entry per block number, which is what keeps a flood from reaching the cap at
-// all — the cap stays the backstop for genuinely pathological specs.
+// defaultMethodShape collapses concrete identifiers in an unmatched name written as a
+// path to defaultMethodIDPlaceholder, so /pkg.v1.Svc/12345 and /pkg.v1.Svc/678 become the
+// one shape /pkg.v1.Svc/{}. It is the rule for a name a request did not give by URL: a
+// gRPC method, or a JSON-RPC method a caller wrote as a path. A name given by URL (REST,
+// a Tendermint URI) follows urlMethodShape instead (normalizeMethodLabelFor). The
+// per-spec budget is then spent on SHAPES rather than on one entry per value, which is
+// what keeps a flood from reaching the cap at all — the cap stays the backstop for
+// genuinely pathological specs.
 //
 // Only paths are reshaped. A JSON-RPC method name is already a stable identifier and
 // several carry digits that are part of the name (web3_clientVersion,
