@@ -379,7 +379,9 @@ func TestNodeURLPath_ChecksAndRelaysSendOneRequestLine(t *testing.T) {
 
 			pollerURL, err := common.JoinURLPath(conn.GetURL(), api)
 			require.NoError(t, err)
-			_, err = conn.(routersession.HTTPDirectRPCDoer).DoHTTPRequest(ctx, routersession.HTTPRequestParams{Method: http.MethodGet, URL: pollerURL})
+			doer, isHTTP := conn.(routersession.HTTPDirectRPCDoer)
+			require.True(t, isHTTP, "an HTTP node url's connection does HTTP requests, as the poller's does")
+			_, err = doer.DoHTTPRequest(ctx, routersession.HTTPRequestParams{Method: http.MethodGet, URL: pollerURL})
 			require.NoError(t, err)
 			poller := requestLine(t)
 
