@@ -2,10 +2,12 @@ package rpcsmartrouter
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -78,17 +80,24 @@ func TestGRPCListener_AnAddOnNoProviderServesIsAnsweredWithItsSentence(t *testin
 
 // A cross-validation header the router cannot use is the caller's to fix: the call is refused
 // INVALID_ARGUMENT, with the parser's sentence alone and the request id, before any provider is
-// asked.
+// asked. Masked builds answer it the same way.
 func TestGRPCListener_ACrossValidationHeaderTheRouterCannotUseIsAnsweredInvalidArgument(t *testing.T) {
 	client := startRelayEndGRPCRouter(t, `{"name": "`+relayEndGRPCMethod+`", "enabled": true, "compute_units": 10, "category": {"deterministic": false, "stateful": 0}}`, startStalledReflectionNode(t))
 
 	for _, tc := range []struct {
+		masked                                        bool
 		maxParticipants, agreementThreshold, sentence string
 	}{
-		{"0", "1", "invalid cross-validation max-participants: must be a positive integer"},
-		{"1", "2", "cross-validation agreement-threshold cannot be greater than max-participants"},
+		{false, "0", "1", "invalid cross-validation max-participants: must be a positive integer"},
+		{false, "1", "2", "cross-validation agreement-threshold cannot be greater than max-participants"},
+		{true, "0", "1", "invalid cross-validation max-participants: must be a positive integer"},
 	} {
-		t.Run(tc.sentence, func(t *testing.T) {
+		t.Run(fmt.Sprintf("masked=%t/%s", tc.masked, tc.sentence), func(t *testing.T) {
+			if tc.masked {
+				previous := metrics.ReturnMaskedErrors
+				metrics.ReturnMaskedErrors = "true"
+				t.Cleanup(func() { metrics.ReturnMaskedErrors = previous })
+			}
 			trailer, err := callGRPCRouter(t, client, relayEndGRPCMethod,
 				common.CROSS_VALIDATION_HEADER_MAX_PARTICIPANTS, tc.maxParticipants,
 				common.CROSS_VALIDATION_HEADER_AGREEMENT_THRESHOLD, tc.agreementThreshold)

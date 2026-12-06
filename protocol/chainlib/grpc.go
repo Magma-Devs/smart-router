@@ -529,10 +529,12 @@ func (apil *GrpcChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 			// Any other failure gets the router's sentence and none of err's text, which is the
 			// router's own account of the relay: UNKNOWN, as before, or INVALID_ARGUMENT for a value
 			// the caller must fix. The log lines below keep err, under the request id the reply
-			// carries in router-guid. Masked mode keeps its masked reply.
-			masked := metrics.ReturnMaskedErrors != "false"
-			errMasking := apil.logger.GetUniqueGuidResponseForError(err, msgSeed)
+			// carries in router-guid. Masked mode keeps its masked reply, except for a value the
+			// caller must fix: that sentence holds only the caller's own input or fixed words, so it
+			// is kept there, as the refusals above are.
 			answer := grpcRelayFailedStatus(err)
+			masked := metrics.ReturnMaskedErrors != "false" && answer.Code() != codes.InvalidArgument
+			errMasking := apil.logger.GetUniqueGuidResponseForError(err, msgSeed)
 			logged := answer.Message()
 			if masked {
 				logged = errMasking

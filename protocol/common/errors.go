@@ -68,7 +68,8 @@ func NewRouterSentence(text string) error {
 
 // NewCallerRefusal is NewRouterSentence for a refusal of a request the caller must fix, a value it
 // sent that the router cannot use: the gRPC listener answers it INVALID_ARGUMENT, the status gRPC
-// gives a wrong request, with text alone.
+// gives a wrong request, with text alone, in masked builds too. text holds only the caller's own
+// input or fixed words.
 func NewCallerRefusal(text string) error {
 	return &routerSentence{text: text, callerRefusal: true}
 }

@@ -127,7 +127,9 @@ func TestGrpcChainListener_AFailedRelayIsAnsweredWithItsKindsSentence(t *testing
 	}
 }
 
-// Masked mode keeps its masked reply for the same failure: the request id, and no error text.
+// Masked mode keeps its masked reply for the same failure: the request id, and no error text. A
+// router sentence that is not a caller refusal is masked too. A value the caller must fix keeps its
+// refusal, as the listener's other refusals do: INVALID_ARGUMENT with the sentence and router-guid.
 func TestGrpcChainListener_AFailedRelayKeepsTheMaskedReply(t *testing.T) {
 	previous := metrics.ReturnMaskedErrors
 	metrics.ReturnMaskedErrors = "true"
@@ -136,11 +138,17 @@ func TestGrpcChainListener_AFailedRelayKeepsTheMaskedReply(t *testing.T) {
 	for _, relayErr := range []error{
 		errors.New("failed relay, insufficient results ErrMsg: write tcp 10.0.0.7:9090: write: broken pipe"),
 		utils.FormatErrorSilent("failed relay, insufficient results", routersession.PairingListEmptyError, utils.LogAttr("GUID", 1)),
-		common.NewCallerRefusal("the value the caller sent cannot be used"),
+		common.WithRouterSentence("the refusal's sentence", errors.New("the refusal's sentence {GUID:1}")),
 	} {
 		st, _ := callGRPCListenerWith(t, nil, relayErr)
 
 		require.Equal(t, codes.Unknown, st.Code(), "%s", st.Message())
 		require.Regexp(t, `^Failed to SendRelay ErrMsg: \{"Error_GUID":"[0-9]+"\}$`, st.Message())
 	}
+
+	st, trailer := callGRPCListenerWith(t, nil, fmt.Errorf("invalid cross-validation headers ErrMsg: %w", common.NewCallerRefusal("the value the caller sent cannot be used")))
+	require.Equal(t, codes.InvalidArgument, st.Code(), "%s", st.Message())
+	require.Equal(t, "the value the caller sent cannot be used", st.Message())
+	require.Len(t, trailer.Get(common.GUID_HEADER_NAME), 1, "the reply carries the request id")
+	require.NotEmpty(t, trailer.Get(common.GUID_HEADER_NAME)[0])
 }

@@ -28,9 +28,11 @@ var ( // Consumer Side Errors
 	ContextDoneNoNeedToLockSelectionError = errors.New("Context deadline exceeded while trying to lock selection")
 	BlockEndpointError                    = errors.New("Block the endpoint")
 	ConsistencyPreValidationError         = common.NewRouterSentence("endpoint failed pre-request consistency validation")
-	// The two outcomes of `router-select-provider`, kept apart because the message
-	// reaches the caller verbatim: "not a provider here" and "already failed"
-	// call for different reactions.
+	// The two outcomes of `router-select-provider`, kept apart because "not a provider
+	// here" and "already failed" call for different reactions. Each refusal that wraps one
+	// carries its own sentence for the caller (common.WithRouterSentence), such as "Selected
+	// provider not available" or "Selected provider cannot be retried", and a gRPC caller reads
+	// that sentence, not this text.
 	SelectedProviderUnavailableError   = common.NewRouterSentence("Header-selected provider is not a valid provider for this request")
 	SelectedProviderAlreadyFailedError = common.NewRouterSentence("Header-selected provider has already failed for this request")
 	// SelectedProviderNotConfiguredError marks the one SelectedProviderUnavailableError that is the
