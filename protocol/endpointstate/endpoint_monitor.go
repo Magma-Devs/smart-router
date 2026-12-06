@@ -501,7 +501,7 @@ func (m *EndpointMonitor) GetOrCreateTracker(
 		m.trackerStates[endpointURL] = EndpointChainTrackerNotTrackedByDesign
 		delete(m.trackerLastErrors, endpointURL)
 		utils.FormatInfo("no ChainTracker for endpoint: its served collections declare no way to read the head",
-			utils.LogAttr("endpoint", endpointURL),
+			utils.LogAttr("endpoint", metrics.NodeLogName("", endpointURL)),
 			utils.LogAttr("chainID", m.chainID),
 			utils.LogAttr("apiInterface", m.apiInterface),
 			utils.LogAttr("addons", sortedAddons(endpoint)),
@@ -652,8 +652,8 @@ func (m *EndpointMonitor) GetOrCreateTracker(
 		m.obsMu.Lock()
 		delete(m.generations, endpointURL)
 		m.obsMu.Unlock()
-		return nil, utils.FormatError("failed to create ChainTracker for endpoint", err,
-			utils.LogAttr("endpoint", endpointURL),
+		return nil, utils.FormatError("failed to create ChainTracker for endpoint", metrics.NodeError(err, "", endpointURL),
+			utils.LogAttr("endpoint", metrics.NodeLogName("", endpointURL)),
 			utils.LogAttr("chainID", m.chainID),
 		)
 	}
@@ -667,7 +667,7 @@ func (m *EndpointMonitor) GetOrCreateTracker(
 	if untracked {
 		delete(m.untracked, endpointURL)
 		utils.FormatInfo("created ChainTracker for a url that was held as not tracked: another provider on the same url serves a collection with a head",
-			utils.LogAttr("endpoint", endpointURL),
+			utils.LogAttr("endpoint", metrics.NodeLogName("", endpointURL)),
 			utils.LogAttr("chainID", m.chainID),
 			utils.LogAttr("apiInterface", m.apiInterface),
 		)
@@ -678,7 +678,7 @@ func (m *EndpointMonitor) GetOrCreateTracker(
 	go m.startTrackerWithRetry(tracker, trackerCtx, endpointURL)
 
 	utils.FormatInfo("created ChainTracker for endpoint",
-		utils.LogAttr("endpoint", endpointURL),
+		utils.LogAttr("endpoint", metrics.NodeLogName("", endpointURL)),
 		utils.LogAttr("chainID", m.chainID),
 		utils.LogAttr("avgBlockTime", m.averageBlockTime),
 	)
@@ -784,7 +784,7 @@ func (m *EndpointMonitor) startTrackerWithRetry(tracker chaintracker.IChainTrack
 		retryDelay := m.trackerStartRetryDelayAfter(attempt, err)
 		m.setTrackerState(endpointURL, EndpointChainTrackerRetryingStart, err)
 		attrs := []utils.Attribute{
-			utils.LogAttr("endpoint", endpointURL),
+			utils.LogAttr("endpoint", metrics.NodeLogName("", endpointURL)),
 			utils.LogAttr("chainID", m.chainID),
 			utils.LogAttr("attempt", attempt+1),
 			utils.LogAttr("retryDelay", retryDelay),
@@ -793,9 +793,9 @@ func (m *EndpointMonitor) startTrackerWithRetry(tracker chaintracker.IChainTrack
 		// held for it (MAG-5134): the url's height is unknown, not the url down. It is logged once,
 		// on the first failed attempt; later ones are debug.
 		if attempt > 0 && errors.Is(err, routersession.ErrNoMethodDescriptor) {
-			utils.FormatDebug("ChainTracker startup failed; retrying", append(attrs, utils.LogAttr("error", err.Error()))...)
+			utils.FormatDebug("ChainTracker startup failed; retrying", append(attrs, utils.LogAttr("error", metrics.NodeError(err, "", endpointURL).Error()))...)
 		} else {
-			utils.FormatWarning("ChainTracker startup failed; retrying", err, attrs...)
+			utils.FormatWarning("ChainTracker startup failed; retrying", metrics.NodeError(err, "", endpointURL), attrs...)
 		}
 
 		timer := time.NewTimer(retryDelay)
@@ -1039,7 +1039,7 @@ func (m *EndpointMonitor) PollNow(ctx context.Context, endpointURL string) (obse
 	ran, pollErr := m.triggerPoll(ctx, endpointURL, false)
 	if errors.Is(pollErr, errNoTrackerForEndpoint) {
 		return EndpointObservation{}, false, utils.FormatError("poll-now: no ChainTracker for endpoint", nil,
-			utils.LogAttr("endpoint", endpointURL),
+			utils.LogAttr("endpoint", metrics.NodeLogName("", endpointURL)),
 			utils.LogAttr("chainID", m.chainID),
 		)
 	}
@@ -1062,8 +1062,8 @@ func (m *EndpointMonitor) PollNow(ctx context.Context, endpointURL string) (obse
 			// tracker, the budget was too short for this upstream.
 			message = "poll-now: a poll is running but its result was not awaited; the record below predates it"
 		}
-		return observation, false, utils.FormatError(message, pollErr,
-			utils.LogAttr("endpoint", endpointURL),
+		return observation, false, utils.FormatError(message, metrics.NodeError(pollErr, "", endpointURL),
+			utils.LogAttr("endpoint", metrics.NodeLogName("", endpointURL)),
 			utils.LogAttr("chainID", m.chainID),
 			utils.LogAttr("trackerState", string(state)),
 		)
@@ -1082,7 +1082,7 @@ func (m *EndpointMonitor) RemoveTracker(endpointURL string) {
 		delete(m.untracked, endpointURL)
 		delete(m.trackerStates, endpointURL)
 		utils.FormatInfo("forgot endpoint that had no ChainTracker by design",
-			utils.LogAttr("endpoint", endpointURL),
+			utils.LogAttr("endpoint", metrics.NodeLogName("", endpointURL)),
 			utils.LogAttr("chainID", m.chainID),
 		)
 		return
@@ -1118,7 +1118,7 @@ func (m *EndpointMonitor) RemoveTracker(endpointURL string) {
 	endpointtip.Default().Remove(m.tipKey(endpointURL))
 
 	utils.FormatInfo("stopped and removed ChainTracker for endpoint",
-		utils.LogAttr("endpoint", endpointURL),
+		utils.LogAttr("endpoint", metrics.NodeLogName("", endpointURL)),
 		utils.LogAttr("chainID", m.chainID),
 	)
 }

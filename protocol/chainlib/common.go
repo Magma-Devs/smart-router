@@ -107,6 +107,15 @@ type BaseChainProxy struct {
 	HashedNodeUrl    string
 }
 
+// nodeError is err with the proxy's node named as its error handler names it (nodeErrorHandler's
+// forNode), or by its url's fingerprint (metrics.NodeError).
+func (bcp *BaseChainProxy) nodeError(err error) error {
+	if handler, ok := bcp.ErrorHandler.(*nodeErrorHandler); ok && handler.nodeURL != "" {
+		return handler.named(err)
+	}
+	return metrics.NodeError(err, "", bcp.NodeUrl.Url)
+}
+
 // traceAttrs are the GUID, request, task and transaction ids a log line reads from ctx, followed
 // by the line's own attributes.
 func traceAttrs(ctx context.Context, attrs ...utils.Attribute) []utils.Attribute {
