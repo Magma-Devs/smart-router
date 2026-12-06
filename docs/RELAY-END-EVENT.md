@@ -17,7 +17,8 @@ contract for `schema` 2.
   (`common.RedactNodeAddress`); `upstream` names the node by provider. Any other error of a relay
   or of a WebSocket subscribe or unsubscribe writes the node's host as `upstream` names the node,
   and an IP address as `[address]` (`common.RedactNodeAddressAs`): `lookup node-a: no such host`.
-  The reply to a relay no node answered (`no answer from upstream: …`) names the node the same way.
+  The reply to a relay no node answered (`no answer from upstream: …`) names only the kind of
+  failure, never the node (MAG-5200).
 - **Log lines.** Every log line that names a node url writes it, in its `endpoint` field or in a
   field named for it (`endpoints`, `endpointURL`, `newEndpoint`), as its provider name and the url's
   fingerprint (`metrics.NodeLogName`): `node-a/7b58e34d`, or the
