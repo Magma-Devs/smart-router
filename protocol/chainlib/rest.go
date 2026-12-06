@@ -341,7 +341,7 @@ func (apil *RestChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 			}
 		},
 		logReceived: func(ctx context.Context, guid uint64, msgSeed, dappID string, req httpRelayRequest, headers []pairingtypes.Metadata) {
-			utils.FormatInfo("Consumer received a new REST non-POST request", receivedAttrs(ctx, guid,
+			utils.FormatDebug("Consumer received a new REST non-POST request", receivedAttrs(ctx, guid,
 				utils.LogAttr("path", req.path),
 				utils.LogAttr("seed", msgSeed),
 				utils.LogAttr("dappID", dappID),
@@ -372,7 +372,7 @@ func NewRestChainProxy(ctx context.Context, nConns uint, rpcProviderEndpoint rou
 	nodeUrl := rpcProviderEndpoint.NodeUrls[0]
 	nodeUrl.Url = strings.TrimSuffix(rpcProviderEndpoint.NodeUrls[0].Url, "/")
 	rcp := &RestChainProxy{
-		BaseChainProxy: BaseChainProxy{averageBlockTime: averageBlockTime, NodeUrl: rpcProviderEndpoint.NodeUrls[0], HashedNodeUrl: chainproxy.HashURL(nodeUrl.Url), ErrorHandler: newNodeErrorHandler(common.TransportREST, rpcProviderEndpoint.ChainID, rpcProviderEndpoint.ApiInterface), ChainID: rpcProviderEndpoint.ChainID},
+		BaseChainProxy: BaseChainProxy{averageBlockTime: averageBlockTime, NodeUrl: rpcProviderEndpoint.NodeUrls[0], HashedNodeUrl: chainproxy.HashURL(nodeUrl.Url), ErrorHandler: newNodeErrorHandler(common.TransportREST, rpcProviderEndpoint.ChainID, rpcProviderEndpoint.ApiInterface).forNode(rpcProviderEndpoint.Name, rpcProviderEndpoint.NodeUrls[0].Url), ChainID: rpcProviderEndpoint.ChainID},
 	}
 	return rcp, nil
 }
@@ -416,7 +416,7 @@ func (rcp *RestChainProxy) SendNodeMsg(ctx context.Context, chainMessage ChainMe
 	}
 
 	res, err := rcp.doHTTP(ctx, req, nodeMessage.GetHeaders(), nodeMessage.GetDisableErrorHandling(), chainMessage.GetApi().Name, func(header http.Header) {
-		utils.FormatInfo("Sending request to node from provider",
+		utils.FormatDebug("Sending request to node from provider",
 			utils.LogAttr("_method", nodeMessage.Path),
 			utils.LogAttr("headers", utils.RedactHeaders(header)),
 			utils.LogAttr("apiInterface", spectypes.APIInterfaceRest),

@@ -72,31 +72,3 @@ func TestRPCConsumerLogsSetRelayNodeResultMetric_ForwardsAnEndpointsResult(t *te
 	require.Equal(t, float64(1), testutil.ToFloat64(m.incidentNodeResultsTotalMetric.WithLabelValues("ETH1", "jsonrpc", "provider1", "eth_blockNumber")))
 	require.Equal(t, 1, testutil.CollectAndCount(m.incidentNodeResultsTotalMetric), "no series for an empty provider")
 }
-
-// ---- SmartRouter protocol error tests ----
-
-func TestSmartRouterSetProtocolError_Increments(t *testing.T) {
-	m := newTestMetricsManager(t)
-	labels := []string{"ETH1", "jsonrpc", "provider1", "eth_blockNumber"}
-
-	m.SetProtocolError("ETH1", "jsonrpc", "provider1", "eth_blockNumber")
-
-	require.Equal(t, float64(1), testutil.ToFloat64(m.incidentProtocolErrorsTotalMetric.WithLabelValues(labels...)))
-}
-
-func TestSmartRouterSetProtocolError_AccumulatesAcrossCalls(t *testing.T) {
-	m := newTestMetricsManager(t)
-	labels := []string{"ETH1", "jsonrpc", "provider1", "eth_blockNumber"}
-
-	m.SetProtocolError("ETH1", "jsonrpc", "provider1", "eth_blockNumber")
-	m.SetProtocolError("ETH1", "jsonrpc", "provider1", "eth_blockNumber")
-
-	require.Equal(t, float64(2), testutil.ToFloat64(m.incidentProtocolErrorsTotalMetric.WithLabelValues(labels...)))
-}
-
-func TestSmartRouterSetProtocolError_NilManager(t *testing.T) {
-	var m *SmartRouterMetricsManager
-	require.NotPanics(t, func() {
-		m.SetProtocolError("ETH1", "jsonrpc", "provider1", "eth_blockNumber")
-	})
-}

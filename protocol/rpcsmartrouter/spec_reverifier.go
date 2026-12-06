@@ -63,6 +63,30 @@ func (t reverifyTier) String() string {
 	return "unknown"
 }
 
+// The outcome field of a provider_reverified event: what the pass did to the provider's place in
+// the pairing.
+const (
+	reverifyOutcomeRecovered = "recovered" // admitted after failing an earlier verification
+	reverifyOutcomeRebuilt   = "rebuilt"   // rebuilt in place: the services it is admitted for changed
+	reverifyOutcomeKept      = "kept"      // failed, kept under the demote threshold
+	reverifyOutcomeDemoted   = "demoted"   // failed past the threshold, taken out of the pairing
+)
+
+// reverifyLifecycleAttrs are a provider_reverified event's declared fields, then its own: tier,
+// outcome and provider.
+func reverifyLifecycleAttrs(rpcEndpoint *routersession.RPCEndpoint, provider string, tier reverifyTier, outcome string) []utils.Attribute {
+	chain, apiInterface := "", ""
+	if rpcEndpoint != nil {
+		chain, apiInterface = rpcEndpoint.ChainID, rpcEndpoint.ApiInterface
+	}
+	attrs := routersession.LifecycleAttrs(provider, chain, apiInterface)
+	return append(attrs,
+		utils.LogAttr("tier", tier.String()),
+		utils.LogAttr("outcome", outcome),
+		utils.LogAttr("provider", provider),
+	)
+}
+
 // chainReverifyInputs captures the per-chain values applyReverification needs
 // each epoch tick.
 type chainReverifyInputs struct {
@@ -701,10 +725,8 @@ func decideReverification(
 			switch {
 			case !wasActive:
 				toAdmit = append(toAdmit, p)
-				utils.FormatInfo("re-verify: "+tier.String()+" provider recovered",
-					utils.LogAttr("chain", inputs.rpcEndpoint.ChainID),
-					utils.LogAttr("provider", p.Name),
-				)
+				utils.FormatEvent(utils.LOG_INFO, routersession.EventProviderReverified, "re-verify: "+tier.String()+" provider recovered", nil,
+					reverifyLifecycleAttrs(inputs.rpcEndpoint, p.Name, tier, reverifyOutcomeRecovered)...)
 			case moved:
 				// Rebuild in place. Leaving it out of healthyNames demotes the stale
 				// session, so the caller closes its connections after the pairing has
@@ -714,10 +736,8 @@ func decideReverification(
 				// recovered — or one newly refused — would not reach the pairing until
 				// the provider happened to be demoted and promoted (MAG-3326 review).
 				toAdmit = append(toAdmit, p)
-				utils.FormatInfo("re-verify: rebuilding "+tier.String()+" provider, admitted services changed",
-					utils.LogAttr("chain", inputs.rpcEndpoint.ChainID),
-					utils.LogAttr("provider", p.Name),
-				)
+				utils.FormatEvent(utils.LOG_INFO, routersession.EventProviderReverified, "re-verify: rebuilding "+tier.String()+" provider, admitted services changed", nil,
+					reverifyLifecycleAttrs(inputs.rpcEndpoint, p.Name, tier, reverifyOutcomeRebuilt)...)
 			default:
 				healthyNames[p.Name] = struct{}{}
 			}
@@ -768,20 +788,18 @@ func decideReverification(
 		streak := inputs.demoteFailStreak[streakKey]
 		if streak < reverifyDemoteThreshold {
 			healthyNames[p.Name] = struct{}{} // grace: stays paired this pass
-			utils.FormatWarning("re-verify: active "+tier.String()+" failed but kept — under demote threshold", err,
-				utils.LogAttr("chain", inputs.rpcEndpoint.ChainID),
-				utils.LogAttr("provider", p.Name),
-				utils.LogAttr("consecutiveFailures", streak),
-				utils.LogAttr("demoteAfter", reverifyDemoteThreshold),
-			)
+			utils.FormatEvent(utils.LOG_WARN, routersession.EventProviderReverified, "re-verify: active "+tier.String()+" failed but kept — under demote threshold", err,
+				append(reverifyLifecycleAttrs(inputs.rpcEndpoint, p.Name, tier, reverifyOutcomeKept),
+					utils.LogAttr("consecutiveFailures", streak),
+					utils.LogAttr("demoteAfter", reverifyDemoteThreshold),
+				)...)
 			continue
 		}
 		delete(inputs.demoteFailStreak, streakKey)
-		utils.FormatWarning("re-verify: demoting active "+tier.String(), err,
-			utils.LogAttr("chain", inputs.rpcEndpoint.ChainID),
-			utils.LogAttr("provider", p.Name),
-			utils.LogAttr("consecutiveFailures", streak),
-		)
+		utils.FormatEvent(utils.LOG_WARN, routersession.EventProviderReverified, "re-verify: demoting active "+tier.String(), err,
+			append(reverifyLifecycleAttrs(inputs.rpcEndpoint, p.Name, tier, reverifyOutcomeDemoted),
+				utils.LogAttr("consecutiveFailures", streak),
+			)...)
 	}
 
 	// Demote: drop fresh entries whose provider is unhealthy. Keep their
@@ -888,8 +906,8 @@ func closeDemotedDirectConnections(demoted []*routersession.ConsumerSessionsWith
 				if err := dc.Close(); err != nil {
 					utils.FormatDebug("re-verify: error closing demoted direct connection",
 						utils.LogAttr("provider", s.PublicAddress),
-						utils.LogAttr("url", dc.GetURL()),
-						utils.LogAttr("err", err.Error()),
+						utils.LogAttr("endpoint", metrics.NodeLogName(s.PublicAddress, dc.GetURL())),
+						utils.LogAttr("err", metrics.NodeError(err, s.PublicAddress, dc.GetURL()).Error()),
 					)
 				}
 			}
@@ -921,9 +939,10 @@ var BootValidateTimeout = 30 * time.Second
 // `providers` is pre-filtered by chain + api-interface at the call site (see
 // relevantStaticProviderList in rpcsmartrouter.go), so nothing is filtered here.
 //
-// `validate` is nil in production and falls back to the real network probe; tests
-// inject a fake to exercise the partitioning and ordering without upstreams, the
-// same seam chainReverifyInputs.validateFn provides for applyReverification.
+// `validate` is the network probe: boot passes bootValidator, which also records each
+// provider's verification for verification_end, and nil falls back to it without the
+// record. Tests inject a fake to exercise the partitioning and ordering without
+// upstreams, the same seam chainReverifyInputs.validateFn provides for applyReverification.
 func validateProviderTier(
 	ctx context.Context,
 	providers []*routersession.RPCStaticProviderEndpoint,
@@ -940,22 +959,10 @@ func validateProviderTier(
 		return failedSet, nil
 	}
 	if validate == nil {
-		// Per-collection at boot, recording what each provider was admitted for.
-		// Returning nil for a service-attributable failure is the point: the
-		// provider stays, minus that service (MAG-3326).
-		validate = func(c context.Context, p *routersession.RPCStaticProviderEndpoint) error {
-			admission, err := validateProviderCollections(c, p, chainParser, BootValidateTimeout)
-			if err != nil {
-				return err
-			}
-			if recordAdmission != nil {
-				recordAdmission(p, admission)
-			}
-			return nil
-		}
+		validate = bootValidator(chainParser, recordAdmission, nil)
 	}
 
-	utils.FormatInfo("Validating providers",
+	utils.FormatDebug("Validating providers",
 		utils.LogAttr("chain", rpcEndpoint.ChainID),
 		utils.LogAttr("apiInterface", rpcEndpoint.ApiInterface),
 		utils.LogAttr("tier", tier.String()),
@@ -981,14 +988,14 @@ func validateProviderTier(
 		if err := results[i]; err != nil {
 			failedSet[p] = err
 			failedOrdered = append(failedOrdered, p)
-			utils.FormatWarning("provider validation failed — excluding from provider list", err,
+			utils.FormatWarning("provider validation failed — excluding from provider list", providerNodeError(err, p),
 				utils.LogAttr("chain", rpcEndpoint.ChainID),
 				utils.LogAttr("tier", tier.String()),
 				utils.LogAttr("provider", p.Name),
 			)
 			continue
 		}
-		utils.FormatInfo("Provider validated successfully",
+		utils.FormatDebug("Provider validated successfully",
 			utils.LogAttr("chain", rpcEndpoint.ChainID),
 			utils.LogAttr("tier", tier.String()),
 			utils.LogAttr("provider", p.Name),
@@ -1027,11 +1034,13 @@ func revalidateProviderCollections(
 ) (chainlib.ProviderAdmission, error) {
 	// The urls the router dials, generated per-path ones included, each verified on
 	// its own path (MAG-4214).
+	// The provider's name names its urls in verification's log lines and errors.
 	endpoint := &routersession.RPCProviderEndpoint{
 		NetworkAddress: provider.NetworkAddress,
 		ChainID:        provider.ChainID,
 		ApiInterface:   provider.ApiInterface,
 		NodeUrls:       dialedNodeUrls(provider.NodeUrls, chainParser, provider.ApiInterface),
+		Name:           provider.Name,
 	}
 
 	attemptCtx, attemptCancel := context.WithTimeout(ctx, timeout)
@@ -1064,4 +1073,13 @@ func revalidateProviderCollections(
 		return verificationFetcher.ValidateCollectionsAgain(attemptCtx, previous, only, skip)
 	}
 	return verificationFetcher.ValidateCollectionsExcept(attemptCtx, skip)
+}
+
+// providerNodeError is err with each of the provider's node urls named as relay_end names an
+// upstream (metrics.NodeError): a provider's error can come from any of its urls.
+func providerNodeError(err error, provider *routersession.RPCStaticProviderEndpoint) error {
+	for i := range provider.NodeUrls {
+		err = metrics.NodeError(err, provider.Name, provider.NodeUrls[i].Url)
+	}
+	return err
 }

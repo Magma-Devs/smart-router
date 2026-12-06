@@ -46,6 +46,7 @@ func TestInitSpecRowsMetricsCountsHitsAndMismatches(t *testing.T) {
 			}
 			require.Equal(t, "jsonrpc", labels["apiInterface"])
 			require.Equal(t, "write", labels["scope"])
+			require.Equal(t, chainID, labels["spec"], "%s carries spec beside chain_id", family.GetName())
 			switch family.GetName() {
 			case "smartrouter_spec_error_rows_hits_total":
 				hits[labels["row_id"]] += metric.GetCounter().GetValue()

@@ -106,7 +106,6 @@ func (r *relayerCacheClientStore) connectGRPCConnectionToRelayerCacheService() (
 func (r *relayerCacheClientStore) connectClient() error {
 	relayerCacheClient, conn, err := r.connectGRPCConnectionToRelayerCacheService()
 	if err == nil {
-		utils.FormatInfo("cache service connected successfully", utils.LogAttr("address", r.address))
 		func() {
 			r.lock.Lock()
 			defer r.lock.Unlock()

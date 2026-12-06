@@ -1,0 +1,49 @@
+{
+  "GUID": "7663925",
+  "api_interface": "jsonrpc",
+  "attempts": [],
+  "chain": "ETH1",
+  "cross_validation": {
+    "agreement_threshold": 2,
+    "answers": 0,
+    "asked": 0,
+    "max_participants": 3,
+    "min_groups": 1,
+    "most_agreeing": 0,
+    "node_errors": 0,
+    "per_group_quorum": false,
+    "reason": "insufficient-capacity"
+  },
+  "error": "insufficient sessions for cross-validation consensus after consistency filter ErrMsg: No pairings available. {agreementThreshold:2,sessionsAcquired:3,sessionsAfterFilter:1,sessionsFiltered:2,GUID:<GUID>}",
+  "error_code": "PROTOCOL_INSUFFICIENT_PROVIDERS",
+  "event": "relay_end",
+  "has_reply": false,
+  "is_batch": false,
+  "latency_ms": "<ms>",
+  "level": "info",
+  "message": "relay_end",
+  "method": "eth_getBalance",
+  "outcome": "rejected_before_dispatch",
+  "request_bytes": 115,
+  "schema": 2,
+  "seen_block": 100,
+  "selection": "cross_validation",
+  "served_by": "",
+  "skipped": [
+    {
+      "batch": 0,
+      "lag": 50,
+      "threshold": 10,
+      "upstream": "node-b"
+    },
+    {
+      "batch": 0,
+      "lag": 50,
+      "threshold": 10,
+      "upstream": "node-c"
+    }
+  ],
+  "stateful": false,
+  "status": 500,
+  "stop_reason": "AllProvidersExhausted"
+}
