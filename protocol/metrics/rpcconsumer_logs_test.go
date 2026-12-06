@@ -50,10 +50,15 @@ func TestGetUniqueGuidResponseForError(t *testing.T) {
 }
 
 func TestGetUniqueGuidResponseDeterministic(t *testing.T) {
+	requireLogStateRestored(t, "the same error gets the same reply", testGetUniqueGuidResponseDeterministic)
+}
+
+func testGetUniqueGuidResponseDeterministic(t *testing.T) {
 	plog, err := NewRPCConsumerLogs(nil, nil, nil)
 	assert.Nil(t, err)
 
 	responseError := errors.New("response error")
+	t.Cleanup(func() { utils.SetGlobalLoggingLevel("debug") })
 	utils.SetGlobalLoggingLevel("fatal") // prevent spam.
 	errorMsg := plog.GetUniqueGuidResponseForError(responseError, "msgSeed")
 
@@ -210,17 +215,33 @@ func captureStderr(t *testing.T, fn func()) string {
 	return buf.String()
 }
 
+// requireLogStateRestored runs body as a subtest, then requires the process's log state to be the
+// package's: debug, as text, with the /debug/logs buffer off. All three are process-wide, and the
+// tests after this one log under whatever it leaves.
+func requireLogStateRestored(t *testing.T, name string, body func(t *testing.T)) {
+	t.Helper()
+	t.Run(name, body)
+	require.True(t, utils.IsDebugEnabled(), "the test left the process above debug")
+	require.False(t, utils.JsonFormat, "the test left the process logging JSON")
+	utils.FormatInfo("log state probe")
+	require.Empty(t, utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 0), "the test left the /debug/logs buffer on")
+}
+
 // TestSetGlobalLoggingLevel_VolumeChangesAcrossLevels backfills MAG-1872 item
 // 7: --log-level info/debug/warn parametrization. Existing tests in this file
 // only exercise "fatal". This asserts that FormatLog's early-return
 // optimization filters lower-severity messages at higher levels, and emits
 // them at lower levels.
 func TestSetGlobalLoggingLevel_VolumeChangesAcrossLevels(t *testing.T) {
+	requireLogStateRestored(t, "each level", testSetGlobalLoggingLevel_VolumeChangesAcrossLevels)
+}
+
+func testSetGlobalLoggingLevel_VolumeChangesAcrossLevels(t *testing.T) {
 	origFormat := utils.JsonFormat
 	utils.JsonFormat = true // JSON output is easier to grep deterministically
 	t.Cleanup(func() {
 		utils.JsonFormat = origFormat
-		utils.SetGlobalLoggingLevel("info")
+		utils.SetGlobalLoggingLevel("debug") // utils' package default
 	})
 
 	const (
@@ -264,10 +285,14 @@ func TestSetGlobalLoggingLevel_VolumeChangesAcrossLevels(t *testing.T) {
 // which gates the writer choice in SetGlobalLoggingLevel. This asserts that
 // the produced output is JSON-parseable iff JsonFormat=true.
 func TestSetGlobalLoggingLevel_TextVsJsonFormat(t *testing.T) {
+	requireLogStateRestored(t, "each format", testSetGlobalLoggingLevel_TextVsJsonFormat)
+}
+
+func testSetGlobalLoggingLevel_TextVsJsonFormat(t *testing.T) {
 	origFormat := utils.JsonFormat
 	t.Cleanup(func() {
 		utils.JsonFormat = origFormat
-		utils.SetGlobalLoggingLevel("info")
+		utils.SetGlobalLoggingLevel("debug") // utils' package default
 	})
 
 	const marker = "format-test-marker"
@@ -318,11 +343,15 @@ func TestSetGlobalLoggingLevel_TextVsJsonFormat(t *testing.T) {
 // surfaces the GUID as a top-level field via utils.StrValueForLog's GUID
 // extraction path (utils/log.go:182).
 func TestFormat_GUIDAttachedToNormalLogPaths(t *testing.T) {
+	requireLogStateRestored(t, "an info line", testFormat_GUIDAttachedToNormalLogPaths)
+}
+
+func testFormat_GUIDAttachedToNormalLogPaths(t *testing.T) {
 	origFormat := utils.JsonFormat
 	utils.JsonFormat = true
 	t.Cleanup(func() {
 		utils.JsonFormat = origFormat
-		utils.SetGlobalLoggingLevel("info")
+		utils.SetGlobalLoggingLevel("debug") // utils' package default
 	})
 
 	const (
@@ -366,10 +395,15 @@ func TestFormat_GUIDAttachedToNormalLogPaths(t *testing.T) {
 // ReturnMaskedErrors="false" (no -ldflags sets it), which is the branch that
 // copies the error text into the response, so that is the branch under test.
 func TestGetUniqueGuidResponseForError_RedactsUpstreamURL(t *testing.T) {
+	requireLogStateRestored(t, "the envelope", testGetUniqueGuidResponseForError_RedactsUpstreamURL)
+}
+
+func testGetUniqueGuidResponseForError_RedactsUpstreamURL(t *testing.T) {
 	require.Equal(t, "false", ReturnMaskedErrors, "the unmasked branch is the shipped default")
 
 	plog, err := NewRPCConsumerLogs(nil, nil, nil)
 	require.Nil(t, err)
+	t.Cleanup(func() { utils.SetGlobalLoggingLevel("debug") })
 	utils.SetGlobalLoggingLevel("fatal") // this path logs the error too; keep the output quiet
 
 	const secret = "AbC123SecretKey"

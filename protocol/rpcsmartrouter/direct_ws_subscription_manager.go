@@ -1279,7 +1279,7 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 		}
 
 		// Create upstream subscription
-		upstreamSub, firstMsg, msgChan, err = dwsm.createUpstreamSubscription(ctx, conn, subscriptionParams, subscribeMethod)
+		upstreamSub, firstMsg, msgChan, err = dwsm.createUpstreamSubscription(ctx, conn, subscriptionParams, subscribeMethod, unsubscribeMethod)
 		if err == nil || !subscribeNeverSent(err) {
 			chainlib.SubscriptionUpstreamFrom(ctx).Sent(name, startTime, time.Since(startTime), common.WithNodeAddressAs(err, endpoint.Url, name))
 		}
@@ -2007,11 +2007,15 @@ func (dwsm *DirectWSSubscriptionManager) settlePendingSubscription(hashedParams 
 // - EVM chains: "eth_subscribe"
 // - Tendermint: "subscribe"
 // - XRP Ledger: "subscribe", with its params object's fields at the top level (rippledConvention)
+//
+// unsubscribeMethod is the subscription's resolved unsubscribeMethod. rpcclient ends the
+// subscription on the node with it when the subscribe's reply comes after ctx ended.
 func (dwsm *DirectWSSubscriptionManager) createUpstreamSubscription(
 	ctx context.Context,
 	conn *UpstreamWSConnection,
 	params []byte,
 	subscribeMethod string,
+	unsubscribeMethod string,
 ) (*rpcclient.ClientSubscription, *rpcclient.JsonrpcMessage, chan *rpcclient.JsonrpcMessage, error) {
 	client := conn.GetClient()
 	if client == nil {
@@ -2042,7 +2046,7 @@ func (dwsm *DirectWSSubscriptionManager) createUpstreamSubscription(
 		if unmarshalErr := json.Unmarshal(params, &subscriptionParams); unmarshalErr != nil {
 			return nil, nil, nil, fmt.Errorf("%w: failed to unmarshal params: %w", errSubscribeNotSent, unmarshalErr)
 		}
-		sub, firstMsg, err = client.Subscribe(ctx, nil, subscribeMethod, msgChan, subscriptionParams)
+		sub, firstMsg, err = client.SubscribeWithUnsubscribe(ctx, nil, subscribeMethod, unsubscribeMethod, msgChan, subscriptionParams)
 	}
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("upstream subscribe failed: %w", err)
@@ -2402,7 +2406,7 @@ func (dwsm *DirectWSSubscriptionManager) handleUpstreamDisconnect(
 	}
 
 	// Re-subscribe using the stored params and method
-	newUpstreamSub, firstMsg, newMsgChan, err := dwsm.createUpstreamSubscription(ctx, conn, activeSub.subscriptionParams, activeSub.subscribeMethod)
+	newUpstreamSub, firstMsg, newMsgChan, err := dwsm.createUpstreamSubscription(ctx, conn, activeSub.subscriptionParams, activeSub.subscribeMethod, activeSub.unsubscribeMethod)
 	if err != nil {
 		activeSub.upstreamPool.NotifySubscriptionRemoved(conn)
 		// A re-subscribe the node refuses is a refused subscribe (PRD §5.7, MAG-5598): counted. The
