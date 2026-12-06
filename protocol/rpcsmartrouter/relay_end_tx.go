@@ -107,19 +107,14 @@ func (e *relayEnd) readTransaction(protocolMessage chainlib.ProtocolMessage, rep
 					e.txLog = relayEndText(cmp.Or(tx.Log, tx.RawLog))
 				}
 			}
-			// The hash a reply names is the node's own word on the transaction it took, so it comes
-			// first (MAG-5257): a formula that disagrees with it is wrong for that body.
 			if _, submit := cosmosTxSubmitMethods[strings.TrimPrefix(api.Name, "/")]; submit && isCosmosTxHash(hash) {
 				e.txHash = hash
 			}
-			if e.txHash == "" && e.apiInterface == spectypes.APIInterfaceRest {
-				e.txHash = restReplyTxHash(e.chain, api.Name, reply)
-			}
 		}
-		// With no reply naming one (a write nobody answered, or a reply that names none), the hash the
-		// chain's formula computes from the request.
-		if e.txHash == "" && e.apiInterface == spectypes.APIInterfaceRest {
-			e.txHash = restRequestTxHash(e.chain, protocolMessage)
+		// A REST submit's hash is the one its reply names, the node's own word on the transaction it
+		// took, and with none, the one the chain's formula computes from the request (MAG-5257).
+		if e.apiInterface == spectypes.APIInterfaceRest {
+			e.txHash = restSubmitTxHash(e.chain, protocolMessage, reply)
 		}
 	case spectypes.APIInterfaceGrpc:
 		// Each submit has a method of its own, so the name says it is one.
@@ -271,8 +266,10 @@ func suiGRPCRequestDigest(protocolMessage chainlib.ProtocolMessage) string {
 	return rpcInterfaceMessages.SuiTransactionDataDigest(transactionData)
 }
 
-// protoWireBytesField is a message's last top-level length-delimited field num, as protobuf's own
-// decoder keeps the last of a repeated singular field. found is false when the message does not
+// protoWireBytesField is a message's last top-level length-delimited field num, which is what
+// protobuf's own decoder keeps for a singular bytes or string field written more than once. A message
+// field written more than once is merged instead, its occurrences read as one message: a reader that
+// hashes one (tronBroadcastHexTxID) counts them itself. found is false when the message does not
 // decode or has none.
 func protoWireBytesField(message []byte, num protowire.Number) (value []byte, found bool) {
 	if !rpcInterfaceMessages.ProtoWireFields(message, func(fieldNum protowire.Number, typ protowire.Type, _ uint64, fieldValue []byte) {

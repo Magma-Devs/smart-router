@@ -446,7 +446,7 @@ func (rpcss *RPCSmartRouterServer) batchRequestIsWrite(relayData *pairingtypes.R
 // txHash returned here) once the request's own headers are on: a result with no reply is how
 // appendHeadersToRelayResult knows no upstream answered.
 func (rpcss *RPCSmartRouterServer) writeOutcomeReply(guid string, protocolMessage chainlib.ProtocolMessage, base *common.RelayResult, verdict writeVerdict, cause error, dispatched int) (reply *common.RelayResult, txHash string) {
-	txHash = rpcss.writeTxHash(protocolMessage)
+	txHash = rpcss.writeTxHash(protocolMessage, nil) // the router's own reply names no hash
 	code, message := chainlib.RouterReplyOutcomeUnknown, unknownWriteMessage(txHash)
 	if verdict.outcome == writeOutcomeNotSent {
 		code, message = notSentWriteReply(cause, dispatched)
@@ -540,12 +540,15 @@ var evmRawTxMethods = map[string]struct{}{
 //   - EVM, evmRawTxMethods: keccak-256 of the raw transaction, 0x-hex, as the node reports it, and
 //     none for a ZKsync EIP-712 transaction, whose hash is not that (zkSyncEIP712TxType);
 //   - Solana, sendTransaction: the transaction's first signature, in base58;
-//   - a REST submit: its chain's formula for the submit's path (restWriteTxHash, MAG-5257). This is
-//     the request's hash only: a write whose verdict the router states has no reply that named one,
-//     which relay_end would read first.
+//   - a REST submit: the hash reply names, when the client gets a node's reply that names one (a
+//     rejected write's best-ranked reply: java-tron's txid, Horizon's hash, a Cosmos txhash), and
+//     otherwise its chain's formula for the submit's path (restSubmitTxHash, MAG-5257), as relay_end
+//     names it.
 //
-// Every other chain has no formula here yet, and its reply carries the no-hash sentence.
-func (rpcss *RPCSmartRouterServer) writeTxHash(protocolMessage chainlib.ProtocolMessage) string {
+// reply is the node's reply the client gets, nil when the router makes the reply itself (an unknown
+// or not-sent write). Only a REST submit reads it. Every other chain has no formula here yet, and its
+// reply carries the no-hash sentence.
+func (rpcss *RPCSmartRouterServer) writeTxHash(protocolMessage chainlib.ProtocolMessage, reply []byte) string {
 	if protocolMessage.IsBatch() {
 		return ""
 	}
@@ -558,7 +561,7 @@ func (rpcss *RPCSmartRouterServer) writeTxHash(protocolMessage chainlib.Protocol
 		if rpcss.listenEndpoint != nil {
 			chainID = rpcss.listenEndpoint.ChainID
 		}
-		return restRequestTxHash(chainID, protocolMessage)
+		return restSubmitTxHash(chainID, protocolMessage, reply)
 	}
 	_, evmRawTx := evmRawTxMethods[api.Name]
 	switch {

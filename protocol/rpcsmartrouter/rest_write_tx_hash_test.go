@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum/crypto/blake2b"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/encoding/protowire"
@@ -158,6 +159,19 @@ func restTxTronBroadcastHexBody(t *testing.T, rawData, signature string) string 
 	return `{"transaction":"` + hex.EncodeToString(transaction) + `","visible":false}`
 }
 
+// restTxTronRawDataTwice is broadcasthex's body with the real mainnet raw_data written twice.
+func restTxTronRawDataTwice(t *testing.T) string {
+	t.Helper()
+	raw, err := hex.DecodeString(restTxTronMainnetRawData)
+	require.NoError(t, err)
+	var transaction []byte
+	for range 2 {
+		transaction = protowire.AppendTag(transaction, 1, protowire.BytesType)
+		transaction = protowire.AppendBytes(transaction, raw)
+	}
+	return `{"transaction":"` + hex.EncodeToString(transaction) + `"}`
+}
+
 // restTxLongPrefix is extrinsic (0x-hex) with its SCALE length prefix written in four bytes, longer
 // than it needs: Sidecar would submit it with the short prefix, another transaction's bytes.
 func restTxLongPrefix(t *testing.T, extrinsic string) string {
@@ -287,6 +301,8 @@ func TestRESTWriteTxHash_UnreadableBodies(t *testing.T) {
 	v0Envelope := append([]byte{0, 0, 0, 0}, stellarEnvelope[4:]...)
 	badSignatureSize := append([]byte{}, stellarEnvelope...)
 	badSignatureSize[len(badSignatureSize)-64-4+3] = 65 // the last signature's length, over 64
+	lastFourZero := append([]byte{}, stellarEnvelope...)
+	copy(lastFourZero[len(lastFourZero)-4:], []byte{0, 0, 0, 0})
 	cardano := restTxHexBytes(t, restTxCardanoMainnetCBOR)
 
 	cases := []struct {
@@ -305,6 +321,9 @@ func TestRESTWriteTxHash_UnreadableBodies(t *testing.T) {
 		{"stellar_v0_envelope", "XLM", "/transactions", restTxStellarForm(base64.StdEncoding.EncodeToString(v0Envelope))},
 		{"stellar_unaligned", "XLM", "/transactions", restTxStellarForm(base64.StdEncoding.EncodeToString(stellarEnvelope[:len(stellarEnvelope)-1]))},
 		{"stellar_signature_over_64", "XLM", "/transactions", restTxStellarForm(base64.StdEncoding.EncodeToString(badSignatureSize))},
+		// A last signature ending in four zero bytes also reads as an empty signatures array at the
+		// envelope's last four bytes: two offsets fit, so where the transaction ends is not known.
+		{"stellar_two_signature_offsets", "XLM", "/transactions", restTxStellarForm(base64.StdEncoding.EncodeToString(lastFourZero))},
 		{"cardano_empty", "CARDANO", "/tx/submit", ``},
 		{"cardano_hex_text", "CARDANO", "/tx/submit", restTxCardanoMainnetCBOR},
 		{"cardano_trailing_byte", "CARDANO", "/tx/submit", cardano + "\x00"},
@@ -321,6 +340,8 @@ func TestRESTWriteTxHash_UnreadableBodies(t *testing.T) {
 		// java-tron reads "transaction" by its exact key.
 		{"tron_hex_key_in_other_case", "TRX", "/wallet/broadcasthex", strings.Replace(restTxTronBroadcastHexBody(t, restTxTronMainnetRawData, restTxTronMainnetSignature), `"transaction"`, `"Transaction"`, 1)},
 		{"tron_hex_not_a_string", "TRX", "/wallet/broadcasthex", `{"transaction":12}`},
+		// java-tron merges a raw_data written twice into one message and hashes that.
+		{"tron_hex_raw_data_twice", "TRX", "/wallet/broadcasthex", restTxTronRawDataTwice(t)},
 		// Sidecar reads tx by its exact key, and submits only the bytes the length prefix gives,
 		// with the prefix in its shortest form.
 		{"sidecar_key_in_other_case", "POLKADOTASSETHUB", "/transaction", `{"TX":"` + restTxPolkadotAssetHubExtrinsic + `"}`},
@@ -432,6 +453,10 @@ func TestSCALECompactLength(t *testing.T) {
 		{"four_bytes_not_shortest", []byte{0xfe, 0xff, 0x00, 0x00}, 0, 4, false},
 		{"big", []byte{0x03, 0x00, 0x00, 0x00, 0x40}, 1 << 30, 5, true},
 		{"big_not_shortest", []byte{0x03, 0xff, 0xff, 0xff, 0x00}, 0, 0, false},
+		// Over the four-byte bound, in five bytes whose top one is zero: four would do.
+		{"big_top_byte_zero", []byte{0x07, 0x00, 0x00, 0x00, 0x40, 0x00}, 0, 0, false},
+		// Under the four-byte bound, though its top byte is not zero: the four-byte mode would do.
+		{"big_under_four_byte_bound", []byte{0x03, 0x00, 0x00, 0x00, 0x01}, 0, 0, false},
 		{"big_over_64_bits", append([]byte{0x17}, make([]byte, 9)...), 0, 0, false},
 		{"empty", nil, 0, 0, false},
 	}
@@ -576,7 +601,8 @@ func TestRESTReplyTxHash(t *testing.T) {
 	}{
 		{"sidecar", "POLKADOTASSETHUB", "/transaction", `{"hash":"` + restTxPolkadotAssetHubHash + `"}`, restTxPolkadotAssetHubHash},
 		{"sidecar_relay_chain", "POLKADOTASSETHUB", "/rc/transaction", `{"hash":"` + restTxPolkadotAssetHubHash + `"}`, restTxPolkadotAssetHubHash},
-		{"sidecar_upper_case", "POLKADOTASSETHUB", "/transaction", `{"hash":"` + strings.ToUpper(restTxPolkadotAssetHubHash[2:]) + `"}`, ""},
+		// The same hash in upper-case hex: read, and written in lowercase as Sidecar writes it.
+		{"sidecar_upper_case", "POLKADOTASSETHUB", "/transaction", `{"hash":"0x` + strings.ToUpper(restTxPolkadotAssetHubHash[2:]) + `"}`, restTxPolkadotAssetHubHash},
 		{"sidecar_no_0x", "POLKADOTASSETHUB", "/transaction", `{"hash":"` + restTxPolkadotAssetHubHash[2:] + `"}`, ""},
 		{"sidecar_short", "POLKADOTASSETHUB", "/transaction", `{"hash":"0x00"}`, ""},
 		{"sidecar_error", "POLKADOTASSETHUB", "/transaction", `{"code":400,"error":"Failed to parse transaction."}`, ""},
@@ -592,7 +618,10 @@ func TestRESTReplyTxHash(t *testing.T) {
 		{"tezos_block_hash_prefix", "TEZOS", "/injection/operation", `"BLockGenesisGenesisGenesisGenesisGenesisf79b5d1CoW2"`, ""},
 		{"tron", "TRX", "/wallet/broadcasttransaction", restTxTronReply(restTxTronMainnetTxID), restTxTronMainnetTxID},
 		{"tron_hex", "TRXN", "/wallet/broadcasthex", restTxTronReply(restTxTronNileTxID), restTxTronNileTxID},
-		{"tron_error", "TRX", "/wallet/broadcasttransaction", `{"code":"SIGERROR","message":"76616c6964617465207369676e6174757265206572726f72"}`, ""},
+		// java-tron adds the txid to every broadcast reply, a refusal's too.
+		{"tron_refusal", "TRX", "/wallet/broadcasttransaction", restTxTronRefusal(restTxTronMainnetTxID), restTxTronMainnetTxID},
+		// A body java-tron could not read is answered by Util.processError, with no txid.
+		{"tron_exception", "TRX", "/wallet/broadcasttransaction", `{"Error":"class com.alibaba.fastjson.JSONException : syntax error, pos 1"}`, ""},
 		// A chain or path with no reader names none, whatever its reply.
 		{"no_reader", "ETH1", "/transaction", `{"hash":"` + restTxPolkadotAssetHubHash + `"}`, ""},
 		{"cosmos_is_relay_ends", "COSMOSHUB", "/cosmos/tx/v1beta1/txs", restTxCosmosReply(restTxCosmosHubHash), ""},
@@ -605,18 +634,96 @@ func TestRESTReplyTxHash(t *testing.T) {
 	}
 }
 
-// writeTxHash, the hash a write's verdict names, reads a REST submit by its chain's formula too.
+// writeTxHash, the hash a write's stated verdict names, reads a REST submit as relay_end does: the
+// hash the node's reply the client gets names, when it names one (a rejected write's best-ranked
+// reply), and otherwise the chain's formula. With no node reply (the router's own unknown or not-sent
+// reply) it is the formula's. A JSON-RPC write keeps its formula, whatever its reply.
 func TestWriteTxHash_REST(t *testing.T) {
-	for _, tc := range []struct{ chainID, url, body, want string }{
-		{"POLKADOTASSETHUB", "/transaction", restTxSidecarBody(restTxPolkadotAssetHubExtrinsic), restTxPolkadotAssetHubHash},
-		{"XLM", "/transactions", restTxStellarForm(restTxStellarMainnetFeeBumpEnvelope), restTxStellarMainnetFeeBumpHash},
-		{"ETH1", "/transaction", restTxSidecarBody(restTxPolkadotAssetHubExtrinsic), ""},
-	} {
-		server := newRelayEndServer(t, tc.chainID, spectypes.APIInterfaceRest, restTxParser(t, tc.chainID))
-		protocolMessage, err := server.ParseRelay(context.Background(), tc.url, tc.body, http.MethodPost, relayEndNoCustomerID, "", nil)
-		require.NoError(t, err)
-		require.Equal(t, tc.want, server.writeTxHash(protocolMessage), tc.chainID)
+	cases := []struct {
+		name, chainID, url, body, reply, want string
+	}{
+		{"sidecar_no_reply", "POLKADOTASSETHUB", "/transaction", restTxSidecarBody(restTxPolkadotAssetHubExtrinsic), "", restTxPolkadotAssetHubHash},
+		{"horizon_no_reply", "XLM", "/transactions", restTxStellarForm(restTxStellarMainnetFeeBumpEnvelope), "", restTxStellarMainnetFeeBumpHash},
+		{"no_formula", "ETH1", "/transaction", restTxSidecarBody(restTxPolkadotAssetHubExtrinsic), "", ""},
+		// A rejected write's reply that names another hash than the formula's: the reply's.
+		{
+			"tron_rejected_reply_names_hash", "TRXT", "/wallet/broadcasthex", restTxTronBroadcastHexBody(t, restTxTronShastaRawData, restTxTronShastaSignature),
+			restTxTronRefusal(restTxTronMainnetTxID), restTxTronMainnetTxID,
+		},
+		{
+			"horizon_async_error_names_hash", "XLM", "/transactions_async", restTxStellarForm(restTxStellarMainnetTxEnvelope),
+			`{"tx_status":"ERROR","hash":"` + restTxStellarMainnetFeeBumpHash + `","error_result_xdr":"AAAAAAAAAGT////7AAAAAA=="}`, restTxStellarMainnetFeeBumpHash,
+		},
+		{
+			"cosmos_refused_names_hash", "COSMOSHUB", "/cosmos/tx/v1beta1/txs", restTxCosmosBody(restTxCosmosHubTxBytes),
+			`{"tx_response":{"height":"0","txhash":"` + relayEndCosmosHash + `","codespace":"sdk","code":5,"raw_log":"insufficient funds"}}`, relayEndCosmosHash,
+		},
+		// A rejected write's reply that names none: the formula's.
+		{"horizon_failed_names_none", "XLM", "/transactions", restTxStellarForm(restTxStellarMainnetTxEnvelope), restTxHorizonFailed, restTxStellarMainnetTxHash},
+		// The reply-only submit names the reply's hash, and nothing without one.
+		{
+			"tron_json_rejected", "TRX", "/wallet/broadcasttransaction", restTxTronBroadcastBody(restTxTronNileTxID, restTxTronMainnetRawData, restTxTronMainnetSignature),
+			restTxTronRefusal(restTxTronMainnetTxID), restTxTronMainnetTxID,
+		},
+		{"tron_json_no_reply", "TRX", "/wallet/broadcasttransaction", restTxTronBroadcastBody(restTxTronNileTxID, restTxTronMainnetRawData, restTxTronMainnetSignature), "", ""},
 	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := newRelayEndServer(t, tc.chainID, spectypes.APIInterfaceRest, restTxParser(t, tc.chainID))
+			protocolMessage, err := server.ParseRelay(context.Background(), tc.url, tc.body, http.MethodPost, relayEndNoCustomerID, "", nil)
+			require.NoError(t, err)
+			var reply []byte
+			if tc.reply != "" {
+				reply = []byte(tc.reply)
+			}
+			require.Equal(t, tc.want, server.writeTxHash(protocolMessage, reply))
+		})
+	}
+
+	t.Run("jsonrpc_keeps_its_formula", func(t *testing.T) {
+		signed := rywGethVectors[4]
+		server := newRelayEndServer(t, "ETH1", spectypes.APIInterfaceJsonRPC, ethJsonRPCParser(t))
+		protocolMessage, err := server.ParseRelay(context.Background(), "", rywSendRawTx(signed.raw), http.MethodPost, relayEndNoCustomerID, "", nil)
+		require.NoError(t, err)
+		other := `{"jsonrpc":"2.0","id":1,"result":"` + restTxPolkadotAssetHubHash + `"}`
+		require.Equal(t, signed.hash, server.writeTxHash(protocolMessage, []byte(other)))
+	})
+}
+
+// restTxTronRefusal is java-tron's reply to a broadcast it refused: GrpcAPI.Return's code and message,
+// and the txid BroadcastServlet adds to every reply.
+func restTxTronRefusal(txID string) string {
+	return `{"code":"SIGERROR","message":"76616c6964617465207369676e6174757265206572726f72","txid":"` + txID + `"}`
+}
+
+// The Substrate residual: bytes inside the extrinsic's stated length past its call. Sidecar decodes the
+// call and drops them when it encodes the extrinsic again, so the node's hash is the extrinsic's
+// without them; the formula, which cannot find where the call ends without the chain's metadata,
+// hashes them. Only a malformed encoder writes such a body, no SDK does, and Polkadot Asset Hub is
+// where the hash matters most, so the formula stays. The hash it names then is pinned here, not
+// hidden: it is not the node's. Sidecar's reply, which names the node's own hash, wins in relay_end
+// and in a rejected verdict.
+func TestRESTWriteTxHash_SubstrateBytesPastTheCallAreAKnownResidual(t *testing.T) {
+	raw, err := hex.DecodeString(strings.TrimPrefix(restTxPolkadotAssetHubExtrinsic, "0x"))
+	require.NoError(t, err)
+	length, prefix, ok := scaleCompactLength(raw)
+	require.True(t, ok)
+	require.Equal(t, 2, prefix, "the case under test: a two-byte prefix, so one more byte keeps its mode")
+	padded := binary.LittleEndian.AppendUint16(nil, uint16(length+1)<<2|1)
+	padded = append(append(padded, raw[prefix:]...), 0x00)
+	paddedHex := "0x" + hex.EncodeToString(padded)
+
+	hash, ok := restWriteTxHash("POLKADOTASSETHUB", "/transaction", []byte(restTxSidecarBody(paddedHex)))
+	require.True(t, ok, "the formula cannot see the byte past the call")
+	formulaOfPadded := blake2b.Sum256(padded)
+	require.Equal(t, "0x"+hex.EncodeToString(formulaOfPadded[:]), hash, "the known wrong hash: the padded bytes'")
+	require.NotEqual(t, restTxPolkadotAssetHubHash, hash, "not the hash of the extrinsic Sidecar submits")
+
+	// Sidecar's reply names the node's own hash, and it wins.
+	server := newRelayEndServer(t, "POLKADOTASSETHUB", spectypes.APIInterfaceRest, restTxParser(t, "POLKADOTASSETHUB"))
+	protocolMessage, err := server.ParseRelay(context.Background(), "/transaction", restTxSidecarBody(paddedHex), http.MethodPost, relayEndNoCustomerID, "", nil)
+	require.NoError(t, err)
+	require.Equal(t, restTxPolkadotAssetHubHash, server.writeTxHash(protocolMessage, []byte(`{"hash":"`+restTxPolkadotAssetHubHash+`"}`)))
 }
 
 // TestRESTWriteTxFormulasAreLavaSpecsWrites checks the REST submits that name a hash against

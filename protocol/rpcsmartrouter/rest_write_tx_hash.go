@@ -25,8 +25,9 @@ import (
 //
 // The reply comes first, a deviation from the ticket's "read from the reply only when no formula
 // exists": a reply that names a hash is the node's own word on the transaction it took, and one that
-// disagrees with the formula proves the formula wrong for that body. The client-facing path
-// (writeTxHash) has no reply to read, so it names the request's hash.
+// disagrees with the formula proves the formula wrong for that body. relay_end and the hash a write's
+// stated verdict names (writeTxHash) both read it so (restSubmitTxHash): a rejected write's node reply
+// often names the hash, while the router's own unknown or not-sent reply has none to read.
 //
 // Both are keyed by chain ID and the submit's path as the spec names it. Cosmos SDK's broadcast path
 // is read for the chains in cosmosRESTChains, whose nodes were each checked to hash a transaction
@@ -204,6 +205,29 @@ func restReplyTxHash(chainID, path string, reply []byte) string {
 		return ""
 	}
 	return submit.reply(reply)
+}
+
+// restSubmitTxHash is the hash a REST submit names, reply first: the hash reply, the reply the client
+// got, names (a Cosmos SDK tx_response.txhash on any chain, or the chain's reader, restReplyTxHash),
+// and where it names none, the hash the chain's formula computes from the request
+// (restRequestTxHash). reply is nil when the client got none from a node, and is not read over
+// relayEndTxReplyLimit: a submit's answer is small. relay_end and a write's stated verdict
+// (writeTxHash) both name this hash, so the header and the log never disagree.
+func restSubmitTxHash(chainID string, protocolMessage chainlib.ProtocolMessage, reply []byte) string {
+	if protocolMessage == nil {
+		return ""
+	}
+	if api := protocolMessage.GetApi(); api != nil && len(reply) > 0 && len(reply) <= relayEndTxReplyLimit {
+		if _, submit := cosmosTxSubmitMethods[strings.TrimPrefix(api.Name, "/")]; submit {
+			if _, hash, _ := cosmosTxOutcome(reply); isCosmosTxHash(hash) {
+				return hash
+			}
+		}
+		if hash := restReplyTxHash(chainID, api.Name, reply); hash != "" {
+			return hash
+		}
+	}
+	return restRequestTxHash(chainID, protocolMessage)
 }
 
 // restRequestTxHash is restWriteTxHash of the REST request protocolMessage carries: its spec path
@@ -608,8 +632,18 @@ func tronBroadcastHexTxID(body []byte) (string, bool) {
 	if err != nil || len(transaction) == 0 {
 		return "", false
 	}
-	rawData, found := protoWireBytesField(transaction, 1)
-	if !found || len(rawData) == 0 {
+	// raw_data is a message: java-tron merges every occurrence into one and hashes that, so a hash is
+	// named only for a transaction that writes it once.
+	var rawData []byte
+	occurrences := 0
+	if !rpcInterfaceMessages.ProtoWireFields(transaction, func(num protowire.Number, typ protowire.Type, _ uint64, value []byte) {
+		if num == 1 {
+			occurrences++
+			if typ == protowire.BytesType {
+				rawData = value
+			}
+		}
+	}) || occurrences != 1 || len(rawData) == 0 {
 		return "", false
 	}
 	hash := sha256.Sum256(rawData)

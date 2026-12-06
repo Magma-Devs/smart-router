@@ -2668,7 +2668,7 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 	// Router-Write-Outcome and Router-Tx-Hash.
 	if verdict, ok := verdictOfWrite(); ok {
 		if verdict.outcome == writeOutcomeRejected {
-			stampWriteOutcome(returnedResult, writeOutcomeRejected, rpcss.writeTxHash(protocolMessage))
+			stampWriteOutcome(returnedResult, writeOutcomeRejected, rpcss.writeTxHash(protocolMessage, returnedResult.GetReply().GetData()))
 		} else {
 			if analytics != nil {
 				analytics.Success = false
