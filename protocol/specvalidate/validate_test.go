@@ -146,6 +146,10 @@ func TestSectionReportsEachRule(t *testing.T) {
 		{"a shape's method named twice", `{"schema_version":1,"shapes":[{"id":"x.s","interface":"rest","methods":["GET /a","GET /a"],"code":"/c"}]}`, "2.4/methods", nil},
 		{"write_rows naming an interface twice", `{"schema_version":1,"write_rows":["rest","rest"]}`, "2.1/write_rows", nil},
 		{"plain_text naming a method twice", `{"schema_version":1,"plain_text":["GET /a","GET /a"]}`, "2.1/plain_text", nil},
+		{"plain_text naming a path without its verb", `{"schema_version":1,"plain_text":["/blocks/tip/hash"]}`, "2.1/plain_text", nil},
+		{"plain_text naming a verb in lower case", `{"schema_version":1,"plain_text":["get /blocks/tip/hash"]}`, "2.1/plain_text", nil},
+		{"plain_text naming a path without its slash", `{"schema_version":1,"plain_text":["GET blocks/tip/hash"]}`, "2.1/plain_text", nil},
+		{"plain_text naming a method with two spaces", `{"schema_version":1,"plain_text":["GET  /blocks/tip/hash"]}`, "2.1/plain_text", nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

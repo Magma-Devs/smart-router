@@ -543,8 +543,11 @@ func (ecf *EndpointPoller) sendRawRequest(ctx context.Context, requestData []byt
 }
 
 // doRESTRequest sends one REST call to path (appended to the endpoint's base URL) and
-// returns the response body. body is nil for GET. A >=400 status is returned as an
-// HTTPStatusError so callers can distinguish an upstream rejection from a transport error.
+// returns the response body. body is nil for GET. A status outside 2xx is returned as an
+// HTTPStatusError so callers can distinguish an upstream rejection from a transport error. A
+// redirect is followed as a relay's read follows it, to the configured url's own site only
+// (routersession.RedirectsSameSite, MAG-5254); one it does not follow fails the poll the same way, so
+// a url's polls and relays agree.
 func (ecf *EndpointPoller) doRESTRequest(ctx context.Context, method, path string, body []byte) ([]byte, error) {
 	httpDoer, ok := ecf.directConnection.(routersession.HTTPDirectRPCDoer)
 	if !ok {
@@ -557,9 +560,10 @@ func (ecf *EndpointPoller) doRESTRequest(ctx context.Context, method, path strin
 	}
 
 	params := routersession.HTTPRequestParams{
-		Method: method,
-		URL:    fullURL,
-		Body:   body,
+		Method:    method,
+		URL:       fullURL,
+		Body:      body,
+		Redirects: routersession.RedirectsSameSite,
 	}
 	if body != nil {
 		params.ContentType = common.JSONContentType
@@ -569,7 +573,7 @@ func (ecf *EndpointPoller) doRESTRequest(ctx context.Context, method, path strin
 	if err != nil {
 		return nil, err
 	}
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, routersession.NewHTTPStatusError(resp.StatusCode, resp.Status, resp.Headers, resp.Body)
 	}
 	return resp.Body, nil

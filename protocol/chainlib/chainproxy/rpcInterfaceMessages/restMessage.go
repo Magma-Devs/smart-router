@@ -61,6 +61,11 @@ type RestMessage struct {
 	// IsWrite is set by the parser when the spec marks the api as a write (stateful: sent to every
 	// provider). A write's 2xx is read more strictly than a read's: see CheckResponseError.
 	IsWrite bool
+	// JSONAnswersOnly is set by the parser on a read whose chain reads its 2xx answers as JSON only
+	// (rulebook Part V R-D6, MAG-5254): the chain's spec declares plain_text, and the list does not
+	// name this method (common.ReadsJSONAnswersOnly). A 2xx body that is not valid JSON is then not
+	// the node's answer (IsNotTheNodesAnswer).
+	JSONAnswersOnly bool
 	chainproxy.BaseMessage
 }
 
@@ -84,7 +89,9 @@ func (rm *RestMessage) GetRawRequestHash() ([]byte, error) {
 // it is Tron refusing a broadcast transaction (checkTronBroadcast, MAG-5323), or, on java-tron's
 // HTTP API paths, the single-member shape its servlets answer every exception with
 // (checkTronServletError, MAG-5449), or the request is a write and the body is an HTML page
-// (RestWriteReplyIsHTMLPage, MAG-3971). On any other request a tx_response is the answer: a GET of a
+// (RestWriteReplyIsHTMLPage, MAG-3971), or the request is a read of a chain that reads its answers as
+// JSON only and the body is not valid JSON, an HTML page included (IsNotTheNodesAnswer, MAG-5254). A
+// read of any other chain keeps every 2xx body as its answer. On any other request a tx_response is the answer: a GET of a
 // transaction that ran out of gas is that transaction's final record, and every provider answers
 // it the same way. Whether such an error is the node refusing the transaction, which the sender
 // also counts differently, is the narrower question RefusesTransaction answers.
@@ -98,6 +105,9 @@ func (jm RestMessage) CheckResponseError(data []byte, httpStatusCode int) (hasEr
 			if isHTML, message := RestWriteReplyIsHTMLPage(data); isHTML {
 				return true, message
 			}
+		}
+		if jm.IsNotTheNodesAnswer(data, httpStatusCode) {
+			return true, notTheNodesAnswerMessage(data)
 		}
 		if jm.Broadcast {
 			if cosmosTxErr, errMsg := checkCosmosTxError(data, jm.apiPath() == cosmosBroadcastPath); cosmosTxErr {
@@ -126,6 +136,10 @@ var htmlPagePrefixes = [][]byte{[]byte("<!doctype html"), []byte("<html"), []byt
 // front of the node (a Cloudflare challenge, a maintenance page), not from the node: no chain
 // answers a write with HTML. Only the start of an HTML document counts, not any body that begins
 // with `<`: a binary reply (Aptos BCS) can begin with that byte.
+//
+// The rule is a write's only. A read can be answered with HTML: a chain that stores documents
+// serves them as they were stored (Arweave's transaction data and its gateway paths), so a read's
+// 2xx is read by its chain's own list instead (IsNotTheNodesAnswer).
 //
 // A write goes to every provider at once, and the first success ends the broadcast. Read as a node
 // error, an HTML 200 does not end it: the broadcast keeps waiting for a sibling's answer, such as
@@ -160,6 +174,44 @@ func (jm RestMessage) IsHTMLPageInPlaceOfAWriteReply(data []byte) bool {
 	}
 	isHTML, _ := RestWriteReplyIsHTMLPage(data)
 	return isHTML
+}
+
+// IsNotTheNodesAnswer reports whether a 2xx reply to this read is not the node's answer at all
+// (rulebook Part V §3.1, R-D6; MAG-5254 item 2): the chain reads its answers as JSON only
+// (JSONAnswersOnly) and the body is not valid JSON, such as a CDN's or WAF's HTML page, plain text
+// or an empty body. Any valid JSON value is an answer, a bare string included. The sender and the
+// results manager read such a reply as a provider fault, and another provider is asked. Only a read's
+// reply is read so (IsRead): a write's is IsHTMLPageInPlaceOfAWriteReply's. A status of 0 ("not set",
+// a cache entry) never is.
+//
+// Without JSONAnswersOnly every 2xx body is the answer, an HTML page included: real chains answer
+// reads with plain text, binary or stored HTML (an Esplora block hash, Aptos BCS, a Beacon SSZ state,
+// an Arweave document), and only the chain's own list (plain_text) can tell those reads from the rest.
+func (jm RestMessage) IsNotTheNodesAnswer(data []byte, httpStatusCode int) bool {
+	if !jm.IsRead() || !jm.JSONAnswersOnly || httpStatusCode < 200 || httpStatusCode >= 300 {
+		return false
+	}
+	return !json.Valid(bytes.TrimPrefix(data, []byte("\xef\xbb\xbf")))
+}
+
+// IsRead reports whether the request is a read, whose reply is read in the chapter's order
+// (common.RESTReadVerdict, MAG-5254): neither a write nor a broadcast. A broadcast the spec does not
+// list (Broadcast without IsWrite) keeps the rows' reading, as a write does: its reply says what
+// became of a transaction.
+func (jm RestMessage) IsRead() bool {
+	return !jm.IsWrite && !jm.Broadcast
+}
+
+// notTheNodesAnswerMessage is the message of a 2xx that is not the node's answer to a read
+// (IsNotTheNodesAnswer).
+func notTheNodesAnswerMessage(data []byte) string {
+	if isHTML, _ := RestWriteReplyIsHTMLPage(data); isHTML {
+		return "HTML page in place of the node's answer"
+	}
+	if len(bytes.TrimSpace(data)) == 0 {
+		return "empty body in place of the node's answer"
+	}
+	return "a body that is not JSON in place of the node's answer"
 }
 
 // tronHTTPAPIPrefixes are the paths java-tron's HTTP API serves: the full node's /wallet, the solidity

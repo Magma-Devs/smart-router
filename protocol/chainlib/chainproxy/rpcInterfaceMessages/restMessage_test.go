@@ -1006,7 +1006,8 @@ func TestRestMessage_BlockModeOutcomeIsNoRefusal(t *testing.T) {
 
 // TestCheckResponseError_WriteReplyIsHTMLPage pins MAG-3971: on a write, a 2xx whose body is an HTML
 // page is a node error. Every other 2xx body stays a success, a binary one that starts with `<`, an empty one included (the normal
-// success of Ethereum Beacon's writes and Algorand's async submit), and a read is not affected.
+// success of Ethereum Beacon's writes and Algorand's async submit). A read keeps every body as its
+// answer, an HTML page included, unless its chain opted in (IsNotTheNodesAnswer, MAG-5254).
 func TestCheckResponseError_WriteReplyIsHTMLPage(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -1079,6 +1080,62 @@ func TestRestMessage_CheckResponseError_AptosServerError(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			_, message := RestMessage{SpecPath: "/transactions"}.CheckResponseError([]byte(tc.body), tc.status)
 			require.Equal(t, tc.want, message)
+		})
+	}
+}
+
+// A 2xx reply to a REST read is not the node's answer when the read's chain reads its answers as
+// JSON only (JSONAnswersOnly: the chain declared plain_text and the list does not name the method)
+// and the body is not valid JSON (rulebook Part V §3.1, R-D6; MAG-5254 item 2). Any valid JSON value
+// is an answer, a bare string included. On any other read every 2xx body is the answer, an HTML page
+// included, as a chain that stores documents serves them. A write, a broadcast, a status of 0 and a
+// non-2xx keep their own reading.
+func TestRestMessage_IsNotTheNodesAnswer_ARead(t *testing.T) {
+	cases := []struct {
+		name          string
+		status        int
+		body          string
+		notJSONAnswer bool // on a read whose chain reads only JSON answers
+	}{
+		{"a CDN challenge page", 200, "<!DOCTYPE html><title>Just a moment...</title>", true},
+		{"a maintenance page under a 203", 203, "<html><body>maintenance</body></html>", true},
+		{"a JSON object", 200, `{"block":{"header":{"height":"17"}}}`, false},
+		{"a JSON array", 200, `[1,2]`, false},
+		{"a bare JSON string (a txid)", 200, `"5a3e"`, false},
+		{"a JSON number", 200, `17`, false},
+		{"JSON true", 200, `true`, false},
+		{"JSON null", 200, `null`, false},
+		{"JSON after a byte order mark", 200, "\xef\xbb\xbf{\"a\":1}", false},
+		{"plain text (a block hash)", 200, "000000000000000000025a3e", true},
+		{"binary", 200, "\x00\x01\xff", true},
+		{"an empty body", 200, "", true},
+		{"whitespace", 200, " \n", true},
+		{"status 0: not set", 0, "<html></html>", false},
+		{"a 404 page is the status's to read", 404, "<html>404</html>", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			read := RestMessage{}
+			require.False(t, read.IsNotTheNodesAnswer([]byte(tc.body), tc.status), "a read of a chain that did not opt in keeps the body as its answer")
+			if tc.status >= 200 && tc.status < 300 {
+				hasError, _ := read.CheckResponseError([]byte(tc.body), tc.status)
+				require.False(t, hasError, "CheckResponseError agrees")
+			}
+
+			jsonOnly := RestMessage{JSONAnswersOnly: true}
+			require.Equal(t, tc.notJSONAnswer, jsonOnly.IsNotTheNodesAnswer([]byte(tc.body), tc.status), "a read whose chain reads only JSON")
+			if tc.status >= 200 && tc.status < 300 {
+				hasError, message := jsonOnly.CheckResponseError([]byte(tc.body), tc.status)
+				require.Equal(t, tc.notJSONAnswer, hasError, "CheckResponseError agrees")
+				if hasError {
+					require.Contains(t, message, "in place of the node's answer")
+				}
+			}
+
+			write := RestMessage{IsWrite: true, JSONAnswersOnly: true}
+			require.False(t, write.IsNotTheNodesAnswer([]byte(tc.body), tc.status), "a write is IsHTMLPageInPlaceOfAWriteReply's")
+			broadcast := RestMessage{Broadcast: true, JSONAnswersOnly: true}
+			require.False(t, broadcast.IsNotTheNodesAnswer([]byte(tc.body), tc.status), "a broadcast is no read")
 		})
 	}
 }

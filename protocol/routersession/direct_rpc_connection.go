@@ -277,6 +277,77 @@ type HTTPRequestParams struct {
 	Body        []byte                  // Request body (nil for GET)
 	Headers     []pairingtypes.Metadata // Preserves delete semantics (empty value = delete)
 	ContentType string                  // Content-Type (only for requests with body)
+	// Redirects is which redirects the request follows (checkRedirect): Go's default for the zero
+	// value; the REST sender and poller set their own (MAG-5254).
+	Redirects RedirectPolicy
+}
+
+// RedirectPolicy is which redirects a request follows (HTTPRequestParams.Redirects, checkRedirect).
+// A redirect a request does not follow is its reply.
+type RedirectPolicy int
+
+const (
+	// RedirectsFollowed follows redirects anywhere, up to Go's own limit (ten requests in all), which
+	// JSON-RPC, Tendermint RPC and GraphQL keep.
+	RedirectsFollowed RedirectPolicy = iota
+	// RedirectsSameSite is a REST read's and the REST poller's (rulebook Part V row 11, MAG-5254):
+	// up to maxSameSiteRedirects hops, each to the configured url's own host or a subdomain of it
+	// (the hostname, the port ignored), http to https allowed and never https to http. A chain's
+	// gateway can answer a read by redirecting to a subdomain of its own (Arweave serves each
+	// transaction's data from a subdomain), and only the site the operator configured may answer for
+	// it: a redirect anywhere else, the url's headers with it, is not followed.
+	RedirectsSameSite
+	// RedirectsNever is a REST write's and broadcast's: a redirect is never followed. Following it
+	// sends the signed transaction somewhere the operator did not configure, or turns a POST into a GET.
+	RedirectsNever
+)
+
+// ErrRedirectNotFollowed is the cause of an attempt the REST sender ends on a redirect its policy
+// did not follow (MAG-5254): the request got no answer. Its text is the sentence of the router's own
+// 502 and names no provider and nothing the redirect pointed to.
+var ErrRedirectNotFollowed = errors.New("the url answered with a redirect, which the router does not follow")
+
+// redirectPolicyKey carries a request's RedirectPolicy in its context, for checkRedirect.
+type redirectPolicyKey struct{}
+
+// maxFollowedRedirects is how many requests a RedirectsFollowed request may make: Go's own limit.
+const maxFollowedRedirects = 10
+
+// maxSameSiteRedirects is how many redirects a RedirectsSameSite request may follow.
+const maxSameSiteRedirects = 10
+
+// checkRedirect is the redirect policy of an HTTP direct connection, by the policy the request's
+// context carries (HTTPRequestParams.Redirects). A redirect it does not follow is the request's reply
+// (http.ErrUseLastResponse).
+func checkRedirect(request *http.Request, via []*http.Request) error {
+	policy, _ := request.Context().Value(redirectPolicyKey{}).(RedirectPolicy)
+	switch policy {
+	case RedirectsNever:
+		return http.ErrUseLastResponse
+	case RedirectsSameSite:
+		// via holds every request already made, the first one included: len(via) redirects so far.
+		if len(via) > maxSameSiteRedirects || !sameSite(via[0].URL, request.URL) || downgrades(via[len(via)-1].URL, request.URL) {
+			return http.ErrUseLastResponse
+		}
+		return nil
+	}
+	if len(via) >= maxFollowedRedirects {
+		return fmt.Errorf("stopped after %d redirects", maxFollowedRedirects)
+	}
+	return nil
+}
+
+// sameSite reports whether target's host is configured's host or a subdomain of it, by hostname, the
+// port ignored and the letter case too.
+func sameSite(configured, target *url.URL) bool {
+	host := strings.ToLower(configured.Hostname())
+	targetHost := strings.ToLower(target.Hostname())
+	return host != "" && (targetHost == host || strings.HasSuffix(targetHost, "."+host))
+}
+
+// downgrades reports whether a redirect from from to to leaves https for http.
+func downgrades(from, to *url.URL) bool {
+	return strings.EqualFold(from.Scheme, "https") && !strings.EqualFold(to.Scheme, "https")
 }
 
 // HTTPDirectRPCDoer is an HTTP-only extension interface for REST support (Phase 4)
@@ -766,10 +837,12 @@ func NewDirectRPCConnection(
 		// Per-request deadlines still come from the caller's context via
 		// http.NewRequestWithContext; the client's own 5-minute timeout is a
 		// safety backstop.
+		client := common.OptimizedHttpClient()
+		client.CheckRedirect = checkRedirect
 		conn := &HTTPDirectRPCConnection{
 			nodeUrl:  nodeUrl,
 			protocol: protocol,
-			client:   common.OptimizedHttpClient(),
+			client:   client,
 		}
 		return conn, nil
 
@@ -1023,6 +1096,9 @@ func (h *HTTPDirectRPCConnection) DoHTTPRequest(
 	params HTTPRequestParams,
 ) (*HTTPDirectRPCResponse, error) {
 	// Don't return error for 4xx/5xx - client needs the response
+	if params.Redirects != RedirectsFollowed {
+		ctx = context.WithValue(ctx, redirectPolicyKey{}, params.Redirects)
+	}
 	return h.do(ctx, params.Method, params.URL, params.Body, params.ContentType, params.Headers)
 }
 

@@ -170,6 +170,9 @@ func LoadSpecFromCatalog(chainParser chainlib.ChainParser, catalog *SpecCatalog,
 	// section is the bundled one (LoadSpecCatalog), whatever source its apis came from; without
 	// one, a router run outside its image, the sources' rows are counted and never used.
 	common.RegisterChainErrorPolicy(rpcEndpoint.ChainID, common.NewChainErrorPolicy(rpcEndpoint.ChainID, spec.Errors, catalog.Bundled))
+	// The chain's opt-in to reading its REST reads' 2xx replies as JSON only, from the same effective
+	// section, whatever stage the rows are at (MAG-5254, common.RegisterChainPlainText).
+	common.RegisterChainPlainText(rpcEndpoint.ChainID, spec.Errors, catalog.Bundled)
 
 	chainParser.SetSpec(*spec)
 	return LoadReport{WriteLock: writeLock, Policy: policy, SourceFileFailed: catalog.FailedFileChains[rpcEndpoint.ChainID]}, nil

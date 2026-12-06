@@ -1,0 +1,335 @@
+package rpcsmartrouter
+
+import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/endpointtip"
+	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
+	"github.com/magma-Devs/smart-router/utils/rand"
+)
+
+// restReadUpstream answers every request with status, body and contentType, and counts the requests
+// in arrivals.
+func restReadUpstream(t *testing.T, status int, body, contentType string, arrivals *atomic.Int32) string {
+	t.Helper()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		arrivals.Add(1)
+		if contentType != "" {
+			w.Header().Set("Content-Type", contentType)
+		}
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(upstream.Close)
+	return upstream.URL
+}
+
+// blamed is how many times the relay path marked each endpoint unhealthy. Read after the request: the
+// relay that wrote it is over.
+func blamed(endpoints []*routersession.Endpoint) []uint64 {
+	counts := make([]uint64, 0, len(endpoints))
+	for _, endpoint := range endpoints {
+		counts = append(counts, endpoint.ConnectionRefusals)
+	}
+	return counts
+}
+
+// A provider's reply to a REST read is read in rulebook Part V's order of checks (MAG-5254). Each case
+// sends one read to two upstreams that answer alike, and counts the upstreams asked and the strikes
+// against them: a reply that is not an answer from this provider asks the other one, and only a
+// provider fault strikes the endpoint. Driven through a real listener and router.
+func TestRESTRead_ProviderRepliesReadByTheChaptersOrder_MAG5254(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	originalTimeout := common.DefaultTimeout
+	common.DefaultTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { common.DefaultTimeout = originalTimeout })
+
+	rest := failedReplyInterfaces()[1]
+	require.Equal(t, "rest", rest.name)
+	unlisted := rest
+	unlisted.path = "/no/such/route/17"
+
+	// ask sends iface's request to two upstreams that answer alike, and returns what the client read,
+	// how many upstreams were asked, and the strikes against each.
+	ask := func(t *testing.T, iface failedReplyInterface, status int, body, contentType string) (failedReplyClientRead, int32, []uint64) {
+		t.Helper()
+		var arrivals atomic.Int32
+		send, endpoints := startFailedReplyRouterWithEndpoints(t, iface,
+			restReadUpstream(t, status, body, contentType, &arrivals), restReadUpstream(t, status, body, contentType, &arrivals))
+		read := send()
+		return read, arrivals.Load(), blamed(endpoints)
+	}
+
+	// Item 2: a 2xx that is not the node's answer is a provider fault only on a chain that declared
+	// plain_text, and not on a method the list names. A read fault counts against a provider only
+	// once another provider answered the same request; the read is still retried.
+	const page = "<!DOCTYPE html><html><title>Just a moment...</title></html>"
+	const answer = `{"block":{"header":{"height":"17"}}}`
+	t.Run("an HTML 200 is the answer on a chain that declared no plain_text", func(t *testing.T) {
+		read, asked, strikes := ask(t, rest, http.StatusOK, page, "text/html")
+		require.EqualValues(t, 1, asked, "the page is the answer, as on main")
+		require.Equal(t, []uint64{0, 0}, strikes)
+		require.Equal(t, http.StatusOK, read.status)
+		require.Equal(t, page, read.body)
+	})
+	t.Run("a chain that declared plain_text", func(t *testing.T) {
+		optIn := func(t *testing.T, methods ...string) {
+			t.Helper()
+			common.RegisterChainPlainText(rest.chainID, &spectypes.ErrorsSection{SchemaVersion: 1, PlainText: append([]string{}, methods...)}, true)
+			t.Cleanup(func() { common.RegisterChainPlainText(rest.chainID, nil, false) })
+		}
+		t.Run("an HTML 200 from every provider asks each and strikes none", func(t *testing.T) {
+			optIn(t)
+			read, asked, strikes := ask(t, rest, http.StatusOK, page, "text/html")
+			require.EqualValues(t, 2, asked, "the page is not an answer: the other provider is asked")
+			require.Equal(t, []uint64{0, 0}, strikes, "no provider answered the request")
+			require.Equal(t, http.StatusOK, read.status, "a provider's reply goes back with its status")
+			require.Equal(t, page, read.body, "a provider's reply goes back")
+			require.Empty(t, read.nodeError, "a page is not the node's answer")
+		})
+		t.Run("an HTML 200 beside another provider's answer strikes the provider that sent it", func(t *testing.T) {
+			optIn(t)
+			withBackup := rest
+			withBackup.backups = 1
+			var pageArrivals, answerArrivals atomic.Int32
+			send, endpoints := startFailedReplyRouterWithEndpoints(t, withBackup,
+				restReadUpstream(t, http.StatusOK, page, "text/html", &pageArrivals),
+				restReadUpstream(t, http.StatusOK, answer, "application/json", &answerArrivals))
+			read := send()
+			require.EqualValues(t, 1, pageArrivals.Load())
+			require.EqualValues(t, 1, answerArrivals.Load())
+			require.Equal(t, http.StatusOK, read.status)
+			require.JSONEq(t, answer, read.body, "the client gets the answer")
+			require.Equal(t, []uint64{1, 0}, blamed(endpoints), "the provider that sent the page is struck once")
+		})
+		t.Run("a method the list names keeps an HTML 200 as its answer", func(t *testing.T) {
+			optIn(t, "GET /cosmos/base/tendermint/v1beta1/blocks/{height}")
+			read, asked, strikes := ask(t, rest, http.StatusOK, page, "text/html")
+			require.EqualValues(t, 1, asked)
+			require.Equal(t, []uint64{0, 0}, strikes)
+			require.Equal(t, page, read.body)
+		})
+	})
+
+	// Item 1: any valid JSON value is an answer, a bare string included.
+	t.Run("a bare JSON string under a 200 is the answer", func(t *testing.T) {
+		read, asked, strikes := ask(t, rest, http.StatusOK, `"17"`, "application/json")
+		require.EqualValues(t, 1, asked)
+		require.Equal(t, []uint64{0, 0}, strikes)
+		require.Equal(t, http.StatusOK, read.status)
+		require.Equal(t, `"17"`, read.body)
+	})
+
+	// Item 4: a bare 409 cannot be served here. Main read every 409 as "transaction already known",
+	// not retried.
+	t.Run("a bare 409 asks the next provider without blame", func(t *testing.T) {
+		read, asked, strikes := ask(t, rest, http.StatusConflict, `{"code":10,"message":"conflict"}`, "application/json")
+		require.EqualValues(t, 2, asked)
+		require.Equal(t, []uint64{0, 0}, strikes)
+		require.Equal(t, http.StatusConflict, read.status, "the node's reply goes back as it came")
+	})
+
+	// Item 6: another bare 4xx cannot be served here either. Its score is pinned by
+	// TestRESTRead_ABare4xxIsNotScored_MAG5254.
+	t.Run("a 418 asks the next provider without blame", func(t *testing.T) {
+		_, asked, strikes := ask(t, rest, http.StatusTeapot, `{"message":"teapot"}`, "application/json")
+		require.EqualValues(t, 2, asked)
+		require.Equal(t, []uint64{0, 0}, strikes)
+	})
+
+	// Item 8: a read follows a redirect to the configured url's own site only (Avi, 2026-12-06): the
+	// same hostname or a subdomain of it, the port ignored. A redirect anywhere else is not followed,
+	// and nothing of it reaches the client: when every provider redirects so, the client gets the
+	// router's own 502. A read fault counts against a provider only once another provider answered the
+	// same request. Main followed any redirect, the url's headers with it.
+	t.Run("a redirect", func(t *testing.T) {
+		// target answers every request; onSite and offSite name it by the upstreams' own hostname and
+		// by another one.
+		var targetHits atomic.Int32
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			targetHits.Add(1)
+			_, _ = w.Write([]byte(answer))
+		}))
+		t.Cleanup(target.Close)
+		onSite := target.URL
+		offSite := strings.Replace(target.URL, "127.0.0.1", "localhost", 1)
+		redirecting := func(to string, status int, arrivals *atomic.Int32) string {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				arrivals.Add(1)
+				http.Redirect(w, r, to+r.URL.Path, status)
+			}))
+			t.Cleanup(upstream.Close)
+			return upstream.URL
+		}
+		reset := func() { targetHits.Store(0) }
+
+		t.Run("to the url's own host is followed, and the answer is served", func(t *testing.T) {
+			reset()
+			var arrivals atomic.Int32
+			send, endpoints := startFailedReplyRouterWithEndpoints(t, rest, redirecting(onSite, http.StatusFound, &arrivals), redirecting(onSite, http.StatusFound, &arrivals))
+			read := send()
+			require.EqualValues(t, 1, arrivals.Load(), "one provider asked")
+			require.EqualValues(t, 1, targetHits.Load(), "the redirect is followed")
+			require.Equal(t, http.StatusOK, read.status)
+			require.JSONEq(t, answer, read.body)
+			require.Equal(t, []uint64{0, 0}, blamed(endpoints))
+		})
+		t.Run("to another site from every provider is the router's 502 and strikes none", func(t *testing.T) {
+			reset()
+			var arrivals atomic.Int32
+			send, endpoints := startFailedReplyRouterWithEndpoints(t, rest, redirecting(offSite, http.StatusFound, &arrivals), redirecting(offSite, http.StatusFound, &arrivals))
+			read := send()
+			require.Zero(t, targetHits.Load(), "the place a redirect points to is never asked")
+			require.EqualValues(t, 2, arrivals.Load(), "the other provider is asked")
+			require.Equal(t, []uint64{0, 0}, blamed(endpoints), "no provider answered the request")
+			require.Equal(t, http.StatusBadGateway, read.status)
+			require.Equal(t, "no answer from upstream: the url answered with a redirect, which the router does not follow",
+				routerErrorMessage(t, rest, read.body))
+			require.Empty(t, read.header.Get("Location"))
+			require.NotContains(t, read.body, strings.TrimPrefix(offSite, "http://"), "nothing the redirect pointed to reaches the client")
+			require.Empty(t, read.nodeError)
+		})
+		t.Run("to another site beside another provider's answer strikes the provider that sent it", func(t *testing.T) {
+			reset()
+			withBackup := rest
+			withBackup.backups = 1
+			var redirects, answers atomic.Int32
+			send, endpoints := startFailedReplyRouterWithEndpoints(t, withBackup,
+				redirecting(offSite, http.StatusFound, &redirects), restReadUpstream(t, http.StatusOK, answer, "application/json", &answers))
+			read := send()
+			require.EqualValues(t, 1, redirects.Load())
+			require.EqualValues(t, 1, answers.Load())
+			require.Zero(t, targetHits.Load())
+			require.Equal(t, http.StatusOK, read.status)
+			require.JSONEq(t, answer, read.body)
+			require.Equal(t, []uint64{1, 0}, blamed(endpoints), "the provider that redirected is struck once")
+		})
+
+		// A write never follows a redirect, to its own host either: the signed transaction goes
+		// nowhere the operator did not configure, and no 3xx reaches the client.
+		write := rest
+		write.method, write.path, write.body = http.MethodPost, "/cosmos/tx/v1beta1/txs", `{"tx_bytes":"CpIBCo8B","mode":"BROADCAST_MODE_SYNC"}`
+		for _, status := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+			t.Run(fmt.Sprintf("a write's %d is followed nowhere and is no answer", status), func(t *testing.T) {
+				reset()
+				var arrivals atomic.Int32
+				read := startFailedReplyRouter(t, write, redirecting(onSite, status, &arrivals), redirecting(onSite, status, &arrivals))()
+				require.Zero(t, targetHits.Load(), "the place a write's redirect points to is never asked")
+				require.EqualValues(t, 2, arrivals.Load(), "the write goes to every provider once")
+				require.False(t, read.status >= 300 && read.status < 400, "no 3xx reaches the client, got %d", read.status)
+				require.Empty(t, read.header.Get("Location"))
+				require.Equal(t, http.StatusBadGateway, read.status, read.body)
+				require.Equal(t, "no answer from upstream: the url answered with a redirect, which the router does not follow",
+					routerErrorMessage(t, write, read.body))
+			})
+		}
+	})
+
+	// Item 5: on a path the spec does not list, a 404, 405 or 501 ends the request after the first
+	// provider, and a 401, 402 or 403 asks another. Main asked a second provider on a 404 and ended
+	// on a 403.
+	t.Run("an unlisted path", func(t *testing.T) {
+		for _, status := range []int{http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented} {
+			_, asked, _ := ask(t, unlisted, status, `{"message":"no route"}`, "application/json")
+			require.EqualValues(t, 1, asked, "HTTP %d: the node does not serve the path; the first refusal is the answer", status)
+		}
+		for _, status := range []int{http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden} {
+			_, asked, strikes := ask(t, unlisted, status, `{"message":"method not allowed"}`, "application/json")
+			require.EqualValues(t, 2, asked, "HTTP %d: the provider refuses the router; another may serve the path", status)
+			require.Equal(t, []uint64{0, 0}, strikes, "HTTP %d", status)
+		}
+	})
+	t.Run("a listed path's 404 still asks the next provider", func(t *testing.T) {
+		_, asked, strikes := ask(t, rest, http.StatusNotFound, `{"code":5,"message":"not found"}`, "application/json")
+		require.EqualValues(t, 2, asked)
+		require.Equal(t, []uint64{0, 0}, strikes)
+	})
+
+	// Item 10: router-identified-node-error only on the node's JSON error document, never on a 401,
+	// 402 or 403, and never on a page, text or an empty body.
+	t.Run("the node-error header", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			status      int
+			body        string
+			contentType string
+			header      string
+		}{
+			{"a 400 JSON error", http.StatusBadRequest, `{"code":3,"message":"invalid height"}`, "application/json", "true"},
+			{"a 400 JSON array error", http.StatusBadRequest, `[{"kind":"permanent","id":"invalid"}]`, "application/json", "true"},
+			{"a 400 plain text", http.StatusBadRequest, "invalid height", "text/plain", ""},
+			{"a 400 empty body", http.StatusBadRequest, "", "", ""},
+			{"a 404 HTML page", http.StatusNotFound, "<html><body>404</body></html>", "text/html", ""},
+			{"a 403 JSON error", http.StatusForbidden, `{"message":"invalid api key"}`, "application/json", ""},
+			{"a 401 JSON error", http.StatusUnauthorized, `{"message":"unauthorized"}`, "application/json", ""},
+			{"a 429 JSON error", http.StatusTooManyRequests, `{"message":"slow down"}`, "application/json", ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				read, _, _ := ask(t, rest, tc.status, tc.body, tc.contentType)
+				require.Equal(t, tc.status, read.status, "the reply goes back as it came")
+				require.Equal(t, tc.body, read.body)
+				require.Equal(t, tc.header, read.nodeError)
+			})
+		}
+	})
+}
+
+// A REST read's 4xx no status row names, here a 418, is "cannot serve here" (MAG-5254 item 6): it was
+// UNKNOWN_ERROR, retried and counted against the provider's availability, and is now
+// NODE_UNRECOGNIZED_ERROR, retried and not counted. A spy on the optimizer sees what each release
+// reports: no failure sample, and the error metric names the new verdict.
+func TestRESTRead_ABare4xxIsNotScored_MAG5254(t *testing.T) {
+	rand.InitRandomSeed()
+	spy := &scoringSpyOptimizer{
+		ProviderOptimizer: provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "COSMOSHUB"),
+	}
+	var hits atomic.Int64
+	reply := relayEndReply(http.StatusTeapot, `{"message":"teapot"}`, 0)
+	counted := func(w http.ResponseWriter, r *http.Request) { hits.Add(1); reply(w, r) }
+	server, urls := newRelayEndServerScoredBy(t, spy, "COSMOSHUB", spectypes.APIInterfaceRest,
+		relayEndSpecParser(t, "COSMOSHUB", spectypes.APIInterfaceRest),
+		[]relayEndNode{{name: "teapot-a", handler: counted}, {name: "teapot-b", handler: counted}}, nil)
+	for _, url := range urls {
+		key := endpointtip.Key("COSMOSHUB", spectypes.APIInterfaceRest, url)
+		endpointtip.Default().Set(key, endpointtip.Tip{Block: 26_500_000, ObservedAt: time.Now(), Source: endpointtip.SourcePoll}, time.Minute)
+		t.Cleanup(func() { endpointtip.Default().Remove(key) })
+	}
+	var (
+		mu    sync.Mutex
+		named []string
+	)
+	common.SetErrorMetricsCallback(func(_ uint32, errorName, _ string, _ bool, chainID, _ string, _ common.ErrorSource) {
+		if chainID == "COSMOSHUB" {
+			mu.Lock()
+			named = append(named, errorName)
+			mu.Unlock()
+		}
+	})
+	t.Cleanup(func() { common.SetErrorMetricsCallback(nil) })
+
+	result := sendCosmosREST(t, server, 5_254_101, http.MethodGet, "/cosmos/base/tendermint/v1beta1/blocks/17", "")
+	require.Equal(t, http.StatusTeapot, result.StatusCode, "the node's reply goes back as it came")
+	require.EqualValues(t, 2, hits.Load(), "the other provider is asked")
+	// A release that scores the provider as failed sends a failure sample in place of these.
+	require.Eventually(t, func() bool { return spy.successes.Load()+spy.syncs.Load() >= 2 }, 5*time.Second, 10*time.Millisecond,
+		"each release excuses the provider (%d failure samples)", spy.failures.Load())
+	require.Zero(t, spy.failures.Load(), "no failure sample: the provider answered about what it serves")
+	mu.Lock()
+	defer mu.Unlock()
+	require.Contains(t, named, common.RouterErrorNodeUnrecognizedError.Name)
+	require.NotContains(t, named, common.RouterErrorUnknown.Name)
+}

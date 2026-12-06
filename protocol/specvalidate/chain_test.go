@@ -184,3 +184,41 @@ func TestChainAnOptedOutChainFallsBackWithAFailingParent(t *testing.T) {
 	good := Chain(specs, "OPTOUTGOOD")
 	require.False(t, good.Fallback(), "%v", good.Findings)
 }
+
+// A chain's plain_text names REST reads it declares, or an import does (PRD §2.1, MAG-5254): the list
+// matches a read's method exactly, so an entry that names no api would leave the read it meant
+// JSON-only. A child can name its parent's apis, and only add to a parent's list: declaring the list
+// is the chain's opt-in, which a child of an opted-in chain inherits and cannot undo.
+func TestChainChecksPlainTextNamesADeclaredRESTApi(t *testing.T) {
+	restSpec := func(index, imports, errors string) string {
+		raw := `{"index": "` + index + `", "enabled": true, "imports": [` + imports + `],
+			"api_collections": [{"enabled": true, "collection_data": {"api_interface": "rest", "type": "GET"},
+				"apis": [{"name": "/` + strings.ToLower(index) + `/{id}", "enabled": true}]}]`
+		if errors != "" {
+			raw += `, "errors": ` + errors
+		}
+		return raw + `}`
+	}
+	specs := catalog(t,
+		restSpec("GATEWAY", "", `{"schema_version": 1, "plain_text": ["GET /gateway/{id}"]}`),
+		restSpec("CHILD", `"GATEWAY"`, `{"schema_version": 1, "plain_text": ["GET /gateway/{id}", "GET /child/{id}"]}`),
+		restSpec("TYPO", "", `{"schema_version": 1, "plain_text": ["GET /typo/{ID}"]}`),
+		restSpec("OTHERVERB", "", `{"schema_version": 1, "plain_text": ["POST /otherverb/{id}"]}`),
+		restSpec("EMPTY", "", `{"schema_version": 1, "plain_text": []}`),
+		restSpec("ORPHAN", `"NOWHERE"`, `{"schema_version": 1, "plain_text": ["GET /nowhere/{id}"]}`),
+	)
+	require.Empty(t, Chain(specs, "GATEWAY").Findings, "its own api")
+	require.Empty(t, Chain(specs, "CHILD").Findings, "its own api and its parent's")
+	require.Empty(t, Chain(specs, "EMPTY").Findings, "an empty list names nothing to check")
+
+	for _, chain := range []string{"TYPO", "OTHERVERB"} {
+		result := Chain(specs, chain)
+		require.Equal(t, ReasonRuleViolation, result.Reason, chain)
+		require.Equal(t, []string{"2.1/plain_text"}, rules(result.Findings), "%s: %v", chain, result.Findings)
+	}
+	require.NotContains(t, rules(Chain(specs, "ORPHAN").Findings), "2.1/plain_text", "with an import unread, its apis are unknown")
+
+	resolved := spectypes.ResolveErrors(specs, "CHILD")
+	require.True(t, resolved.DeclaresPlainText())
+	require.Equal(t, []string{"GET /gateway/{id}", "GET /child/{id}"}, resolved.PlainText)
+}
