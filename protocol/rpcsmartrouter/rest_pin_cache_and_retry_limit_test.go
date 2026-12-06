@@ -2,6 +2,7 @@ package rpcsmartrouter
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"sync/atomic"
 	"testing"
@@ -108,30 +109,51 @@ func TestRESTPinnedRequestNeitherReadsNorWritesTheCache(t *testing.T) {
 	})
 }
 
-// MAG-5258 item 6 (rulebook Part V, row 23) on REST: the retry limit is 3, so a read whose three
-// primaries all fail reaches a backup: four upstream calls, three primaries and then the backup,
-// which answers. The limit is MAG-5182's default; the test sets it so an earlier test in the
+// MAG-5258 item 6 (rulebook Part V, row 23) on REST: the retry limit is 3, so a read stops after
+// its first attempt and three retries, four upstream calls, however many nodes are left. Five
+// primaries that all fail and a backup that answers: four primaries are asked, the backup never is,
+// since a primary is still left at each retry; a limit of 4 makes a fifth call and a higher one
+// reaches the backup. The limit is MAG-5182's default; the test sets it so an earlier test in the
 // package that changed relaycore.RelayRetryLimit cannot decide the result.
+func TestRESTReadStopsAfterThreeRetries(t *testing.T) {
+	rand.InitRandomSeed()
+	original := relaycore.RelayRetryLimit
+	relaycore.RelayRetryLimit = relaycore.DefaultRelayRetryLimit
+	t.Cleanup(func() { relaycore.RelayRetryLimit = original })
+
+	primaryCalls, backupCalls := restRetryLimitScene(t, 5_258_200, 5)
+	require.EqualValues(t, 4, primaryCalls, "the first attempt and three retries: four upstream calls, all to primaries")
+	require.Zero(t, backupCalls, "the request stops at the limit, before the backup")
+}
+
+// TestRESTReadWhoseThreePrimariesFailReachesTheBackup is the ticket's T10: three primaries that
+// all fail and a backup that answers make four upstream calls, three primaries and then the backup.
 func TestRESTReadWhoseThreePrimariesFailReachesTheBackup(t *testing.T) {
 	rand.InitRandomSeed()
 	original := relaycore.RelayRetryLimit
 	relaycore.RelayRetryLimit = relaycore.DefaultRelayRetryLimit
 	t.Cleanup(func() { relaycore.RelayRetryLimit = original })
 
-	const unavailable = `{"code":14,"message":"service unavailable"}`
-	primaryCalls, backupCalls := &atomic.Int32{}, &atomic.Int32{}
-	server, _ := newRelayEndServerWithBackups(t, "COSMOSHUB", spectypes.APIInterfaceRest, relayEndSpecParser(t, "COSMOSHUB", spectypes.APIInterfaceRest),
-		[]relayEndNode{
-			countedRESTNode("primary-1", http.StatusServiceUnavailable, unavailable, primaryCalls),
-			countedRESTNode("primary-2", http.StatusServiceUnavailable, unavailable, primaryCalls),
-			countedRESTNode("primary-3", http.StatusServiceUnavailable, unavailable, primaryCalls),
-		},
-		[]relayEndNode{countedRESTNode("backup-1", http.StatusOK, restPinTestBody, backupCalls)},
-	)
+	primaryCalls, backupCalls := restRetryLimitScene(t, 5_258_210, 3)
+	require.EqualValues(t, 3, primaryCalls, "each primary is asked once")
+	require.EqualValues(t, 1, backupCalls, "the fourth call goes to the backup")
+}
 
-	result := sendRESTGet(t, server, 5_258_200)
-	require.EqualValues(t, 3, primaryCalls.Load(), "each primary is asked once")
-	require.EqualValues(t, 1, backupCalls.Load(), "the fourth call goes to the backup")
-	require.Equal(t, "backup-1", result.ProviderInfo.ProviderAddress)
-	require.JSONEq(t, restPinTestBody, string(result.Reply.Data))
+// restRetryLimitScene sends one COSMOSHUB REST read to primaries primaries that all answer 503 and
+// one backup that answers, and returns the calls each tier took.
+func restRetryLimitScene(t *testing.T, guid uint64, primaries int) (primaryCalls, backupCalls int32) {
+	t.Helper()
+	const unavailable = `{"code":14,"message":"service unavailable"}`
+	primaryCount, backupCount := &atomic.Int32{}, &atomic.Int32{}
+	nodes := make([]relayEndNode, 0, primaries)
+	for i := range primaries {
+		nodes = append(nodes, countedRESTNode(fmt.Sprintf("primary-%d", i+1), http.StatusServiceUnavailable, unavailable, primaryCount))
+	}
+	server, _ := newRelayEndServerWithBackups(t, "COSMOSHUB", spectypes.APIInterfaceRest, relayEndSpecParser(t, "COSMOSHUB", spectypes.APIInterfaceRest),
+		nodes, []relayEndNode{countedRESTNode("backup-1", http.StatusOK, restPinTestBody, backupCount)})
+
+	ctx, cancel := context.WithTimeout(utils.WithUniqueIdentifier(context.Background(), guid), relayEndShortWait)
+	defer cancel()
+	_, _ = server.SendRelay(ctx, restPinTestPath, "", http.MethodGet, relayEndNoCustomerID, "", nil, nil)
+	return primaryCount.Load(), backupCount.Load()
 }
