@@ -3522,7 +3522,7 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 			}
 			return nil
 		},
-		RunE: func(cmd *cobra.Command, args []string) error {
+		RunE: func(cmd *cobra.Command, args []string) (runErr error) {
 			utils.FormatInfo(common.ProcessStartLogText)
 			common.ValidateAndCapMinRelayTimeout()
 
@@ -3740,6 +3740,24 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 					)
 				}
 			}
+
+			// config_effective, once for the process (MAG-5996). A router that gets to Start writes it
+			// there as soon as the specs load (specsLoaded), with the urls each chain's spec derives
+			// from a configured url. A router refused from here on, with its provider lists checked
+			// and before Start loads the specs (its cache, another setting), writes it on its way out
+			// without specs, as one whose specs do not load does. The once keeps an error Start
+			// returns after the specs load from writing it again.
+			var configEffectiveOnce sync.Once
+			writeConfigEffectiveOnce := func(catalog *staticspec.SpecCatalog) {
+				configEffectiveOnce.Do(func() {
+					writeConfigEffective(cmd.Flags(), viper.GetViper(), directRPCEndpoints, backupDirectRPCEndpoints, catalog)
+				})
+			}
+			defer func() {
+				if runErr != nil {
+					writeConfigEffectiveOnce(nil)
+				}
+			}()
 
 			rpcSmartRouter := RPCSmartRouter{}
 			utils.FormatInfo("smart-router Binary Version: " + version.Version + " commit " + version.Commit)
@@ -3995,9 +4013,7 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 				// config_effective, written once Start has loaded the specs: the event names the urls
 				// each chain's spec derives from a configured url. A router whose specs do not load
 				// writes it without them, and Start returns the spec error.
-				specsLoaded: func(catalog *staticspec.SpecCatalog) {
-					writeConfigEffective(cmd.Flags(), viper.GetViper(), directRPCEndpoints, backupDirectRPCEndpoints, catalog)
-				},
+				specsLoaded: writeConfigEffectiveOnce,
 			})
 			if err != nil {
 				return err

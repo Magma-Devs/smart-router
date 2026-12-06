@@ -216,6 +216,49 @@ func TestRouterCommand_SpecLoadFailureWritesConfigEffectiveAndExits(t *testing.T
 	require.Empty(t, events[0][0].Derived)
 }
 
+// A router refused after its provider lists are checked and before Start is called writes
+// config_effective on its way out, once and without specs: Start never loaded them.
+func TestRouterCommand_RefusedBeforeStartWritesConfigEffectiveOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		err  string
+	}{
+		{name: "its cache", args: []string{"--cache-max-entry-bytes=-1"}, err: "invalid cache configuration"},
+		{name: "its spec error rows stage", args: []string{"--" + common.SpecErrorRowsStageFlag + "=bogus"}, err: "invalid --" + common.SpecErrorRowsStageFlag},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logPath := filepath.Join(t.TempDir(), "router.log")
+			loads := stubSpecLoads(t, avalancheCatalog(t), nil, nil)
+
+			err := bootRouterCommand(t, logPath, "AVAX", tc.args...)
+			require.ErrorContains(t, err, tc.err)
+			require.Zero(t, loads.Load(), "the router is refused before Start loads the specs")
+
+			events := configEffectiveLines(t, logPath)
+			require.Len(t, events, 1, "the event is written once although Start was not called")
+			require.Len(t, events[0], 1)
+			require.Equal(t, metrics.URLFingerprint(bootTestBaseURL), events[0][0].Fingerprint)
+			require.NotNil(t, events[0][0].Derived, "derived is written as []")
+			require.Empty(t, events[0][0].Derived, "no specs were loaded, so no url is derived")
+		})
+	}
+}
+
+// A router that refuses its provider lists exits before config_effective: a listener on AVAX whose
+// only provider is on ETH1 is refused, and no event is written.
+func TestRouterCommand_RefusedProvidersWriteNoConfigEffective(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "router.log")
+	loads := stubSpecLoads(t, avalancheCatalog(t), nil, nil)
+
+	config := strings.Replace(bootTestConfig("AVAX"), "name: \"node-a\"\n    chain-id: \"AVAX\"", "name: \"node-a\"\n    chain-id: \"ETH1\"", 1)
+	require.Contains(t, config, `chain-id: "ETH1"`)
+	err := bootRouterCommandOn(t, logPath, config)
+	require.ErrorContains(t, err, "no direct-rpc endpoints configured for listener")
+	require.Zero(t, loads.Load())
+	require.Empty(t, configEffectiveLines(t, logPath))
+}
+
 // Start loads the specs once for the process, and its endpoints read them: the chain is in no spec,
 // so Start's one endpoint fails on it and the command returns.
 func TestRouterCommand_StartLoadsTheSpecsOnce(t *testing.T) {

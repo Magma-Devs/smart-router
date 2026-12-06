@@ -7,14 +7,20 @@ message text. This document is the contract for `schema` 1.
 - **Every level.** The line is written at INFO on every enabled sink (stderr, the rolling log file,
   the debug buffer) whatever `--log-level` is, through `utils.LogEvent`, as
   [relay_end](RELAY-END-EVENT.md) is. A router at `warn` writes it too.
-- **Once per process.** `Start` writes it as soon as the specs are loaded, before any endpoint is
-  created and any client listener binds: after the config file is read, the provider lists are
-  parsed and checked, the rest of the command line and config file is accepted, the
-  `smart-router Binary Version` line, and the metrics listener binding. The specs load after the
-  metrics listener binds so that `/livez` answers while a remote `--use-static-spec` source is
-  fetched. A router that refuses its configuration before `Start` (its endpoints, its
-  cross-validation, its cache or another setting) exits before the event and writes none. A router
-  whose specs do not load writes it with no `derived` urls, then exits.
+- **Once per process.** A router that starts writes it as soon as `Start` has loaded the specs,
+  before any endpoint is created and any client listener binds: after the config file is read, the
+  provider lists are parsed and checked, the rest of the command line and config file is accepted,
+  the `smart-router Binary Version` line, and the metrics listener binding. The specs load after
+  the metrics listener binds so that `/livez` answers while a remote `--use-static-spec` source is
+  fetched. A router whose specs do not load writes it with no `derived` urls, then exits. A router
+  refused after its provider lists are checked and before `Start` is called (its cache, its
+  secondary cache, its selection weights, its epoch duration, a WebSocket setting,
+  `--spec-error-rows-stage` or another setting) writes it as it exits, with no `derived` urls, since
+  no spec was loaded. A router refused before that (a config file it cannot read, its endpoints, its
+  cross-validation configuration, a profiler it cannot start, its provider lists) exits without it.
+  No exit writes it twice: an error `Start` returns after the specs load leaves the one written
+  then. `TestRouterCommand_RefusedBeforeStartWritesConfigEffectiveOnce` and
+  `TestRouterCommand_SpecLoadFailureWritesConfigEffectiveAndExits` check both ways out.
 - **Allowlisted, not redacted.** Nothing in the event passes through a redactor, because nothing
   secret is put into it. Each flag is classified in `configFlagVisibility`
   (`protocol/rpcsmartrouter/config_effective.go`): `flagWritten` flags are written with their value,
