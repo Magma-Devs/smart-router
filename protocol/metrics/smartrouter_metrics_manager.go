@@ -73,6 +73,7 @@ type SmartRouterMetricsManager struct {
 	routerLatestBlockRegressions *prometheus.CounterVec // smartrouter_latest_block_regressions_total {spec, apiInterface, reason}
 	routerChainIdle              *prometheus.GaugeVec   // smartrouter_chain_idle {spec, apiInterface}
 	routerProtocolVersion        *prometheus.GaugeVec
+	routerBuildInfo              *prometheus.GaugeVec // smartrouter_build_info
 	routerWsConnectionsActive    *prometheus.GaugeVec
 	routerWsSubscriptionsTotal   *prometheus.CounterVec
 	routerWsSubscriptionErrors   *prometheus.CounterVec
@@ -472,6 +473,13 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 		Name: "smartrouter_protocol_version",
 		Help: "Protocol version of the RPC smart router encoded as major*1e6+minor*1e3+patch.",
 	}, []string{"version"}))
+
+	// One series per process naming the build: the release version and commit the binary was
+	// stamped with (version.Version, version.Commit) and the lava-specs commit it booted on.
+	m.routerBuildInfo = registerOrReuse(registerer, prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "smartrouter_build_info",
+		Help: "1, labelled with the router's build: version (the release tag, or git describe for a build past one), commit (the full commit the binary was built from), spec_version (the lava-specs commit the router's bundled specs name; unknown when the bundle names none, none when the router runs without a bundle).",
+	}, []string{"version", "commit", "spec_version"}))
 
 	m.routerWsConnectionsActive = registerOrReuse(registerer, prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "smartrouter_ws_connections_active",
@@ -2269,6 +2277,16 @@ func (m *SmartRouterMetricsManager) SetRelayMetrics(relayMetric *RelayMetrics, e
 		return
 	}
 	observeHistogram(m.customerEndToEndLatency, float64(relayMetric.Latency), spec, apiInterface, customer)
+}
+
+// SetBuildInfo publishes smartrouter_build_info{version, commit, spec_version} = 1. A second call
+// replaces the series rather than adding one, so the family always holds exactly one.
+func (m *SmartRouterMetricsManager) SetBuildInfo(version, commit, specVersion string) {
+	if m == nil || m.routerBuildInfo == nil {
+		return
+	}
+	m.routerBuildInfo.Reset()
+	setGauge(m.routerBuildInfo, 1, version, commit, specVersion)
 }
 
 // SetVersion records the protocol version of the smart router.
