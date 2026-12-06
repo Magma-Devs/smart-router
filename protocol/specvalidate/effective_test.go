@@ -35,6 +35,10 @@ func TestSourceMustBeAPinnedDefinitionOnTheAllowlist(t *testing.T) {
 		"https://github.com/XRPLF/rippled/blob/3.4.1/src/libxrpl/protocol/TER.cpp":                        "",
 		"https://github.com/cosmos/cosmos-sdk/tree/0123456789abcdef0123456789abcdef01234567/types/errors": "",
 		"https://github.com/Anza-XYZ/Agave/blob/v2.1.0/x.rs":                                              "", // GitHub names are case-insensitive
+		"https://github.com/blockfrost/openapi/blob/v0.1.93/src/responses/errors/404.yaml":                "",
+		"https://github.com/blockfrost/openapi/tree/v0.1.93/src/responses/errors":                         "",
+		"https://github.com/blockfrost/openapi/blob/master/src/responses/errors/404.yaml":                 "not a tag or commit",
+		"https://blockfrost.dev/start-building/errors":                                                    "not on the router's allowlist",
 		"https://github.com/anza-xyz/agave/blob/master/rpc-client-api/src/custom_error.rs":                "not a tag or commit",
 		"https://github.com/anza-xyz/agave/blob/main/x.rs":                                                "not a tag or commit",
 		"https://github.com/anza-xyz/agave":                                                               "cites a file or folder at a tag or commit",

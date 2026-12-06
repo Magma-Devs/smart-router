@@ -59,6 +59,9 @@ type failedReplyInterface struct {
 	// staleUpstreams: every upstream reports a head far behind the chain tip, so the consistency
 	// gate turns it away.
 	staleUpstreams bool
+	// optimizer, when set, is the session manager's optimizer, so a test can count the samples the
+	// relays hand it.
+	optimizer routersession.ProviderOptimizer
 }
 
 func failedReplyInterfaces() []failedReplyInterface {
@@ -137,6 +140,9 @@ func startFailedReplyRouterWithEndpoints(t *testing.T, iface failedReplyInterfac
 		providers[uint64(i)] = provider
 	}
 	sessionManager, rpcEndpoint := createTestSessionManager(iface.chainID, iface.apiInterface)
+	if iface.optimizer != nil {
+		sessionManager = routersession.NewConsumerSessionManager(rpcEndpoint, iface.optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	}
 	rpcEndpoint.NetworkAddress = "127.0.0.1:0"
 	rpcEndpoint.HealthCheckPath = common.DEFAULT_HEALTH_PATH
 	require.NoError(t, sessionManager.UpdateAllProviders(1, providers, nil))

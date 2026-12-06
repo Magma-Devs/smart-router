@@ -244,7 +244,7 @@ func (bpm *BaseProtocolMessage) GetCrossValidationParameters() (common.CrossVali
 		return common.CrossValidationParams{}, true, crossValidationHeaderError("cross-validation agreement-threshold cannot be greater than max-participants")
 	}
 
-	utils.FormatInfo("CrossValidation parameters parsed",
+	utils.FormatDebug("CrossValidation parameters parsed",
 		utils.LogAttr("maxParticipants", maxParticipants),
 		utils.LogAttr("agreementThreshold", agreementThreshold))
 

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	"github.com/stretchr/testify/require"
@@ -525,6 +526,7 @@ func TestXRPLSubscription_ParamsThatNameNothingAreNotSent(t *testing.T) {
 
 			_, _, err := subscribeXRPL(t, manager, "ws-1", `1`, tc.params)
 			require.ErrorIs(t, err, errSubscribeNotSent)
+			require.ErrorAs(t, err, new(*chainlib.SubscriptionRefusedByRouter), "the client is told why")
 
 			require.Zero(t, node.socketCount(), "no connection is opened for a subscribe that cannot be sent")
 			require.Empty(t, node.requestsFor("subscribe"))
