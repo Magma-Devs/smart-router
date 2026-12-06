@@ -177,6 +177,9 @@ func TestGRPCListener_ARefusedPinCarriesTheRequestHeaders_MAG5076(t *testing.T) 
 			var trailer metadata.MD
 			err := client.Invoke(callCtx, "/"+relayEndGRPCMethod, wrapperspb.Int64(5), &wrapperspb.Int64Value{}, grpc.Trailer(&trailer))
 			require.Equal(t, tc.code, status.Code(err), "%v", err)
+			for _, name := range []string{tc.pin, "grpc-node"} {
+				require.NotContains(t, status.Convert(err).Message(), name, "the status names no provider")
+			}
 			require.NotEmpty(t, trailer.Get(common.GUID_HEADER_NAME), "the refusal carries no router-guid")
 			require.Equal(t, []string{relayEndGRPCMethod}, trailer.Get(common.USER_REQUEST_TYPE))
 			require.Empty(t, trailer.Get(common.PROVIDER_ADDRESS_HEADER_NAME), "no provider was asked")

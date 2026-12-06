@@ -1666,6 +1666,12 @@ func (e *unclearWriteError) Error() string {
 	return "transaction status unclear: " + e.reason + "; the transaction may already have been submitted — verify on-chain before resubmitting"
 }
 
+// RouterSentence is the whole message: the router wrote it from fixed words, so the gRPC listener
+// answers the caller with it (chainlib.RouterSentence).
+func (e *unclearWriteError) RouterSentence() string { return e.Error() }
+
+var _ chainlib.RouterSentence = (*unclearWriteError)(nil)
+
 // The reasons, in the order unclearWriteReason tries them. A timeout covers every deadline: the
 // request's budget, the attempt's own, a dial or a response that timed out, and a gateway's 504.
 var (

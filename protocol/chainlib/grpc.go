@@ -526,14 +526,28 @@ func (apil *GrpcChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 				replyMetadata.Set(common.GUID_HEADER_NAME, msgSeed)
 				return nil, replyMetadata, nil, noAnswer.Err()
 			}
+			// Any other failure gets the router's sentence, UNKNOWN, as before, and none of err's text,
+			// which is the router's own account of the relay. The log lines below keep it, under the
+			// request id the reply carries in router-guid. Masked mode keeps its masked reply.
+			masked := metrics.ReturnMaskedErrors != "false"
 			errMasking := apil.logger.GetUniqueGuidResponseForError(err, msgSeed)
-			apil.logger.LogRequestAndResponse("grpc in/out", true, method, relayBodyForLog(string(reqBody), cmdFlags.DebugRelays), "", errMasking, msgSeed, time.Since(startTime), err)
+			answer := grpcRelayFailedAnswer(err)
+			if masked {
+				answer = errMasking
+			}
+			apil.logger.LogRequestAndResponse("grpc in/out", true, method, relayBodyForLog(string(reqBody), cmdFlags.DebugRelays), "", answer, msgSeed, time.Since(startTime), err)
+			failure := utils.FormatError("Failed to SendRelay", fmt.Errorf("%s", errMasking))
 			// Even on error the relay result may carry response metadata — notably the
 			// router-cross-validation-* failure headers synthesized on a quorum/structural failure. Surface it
 			// (the proxy attaches it as gRPC trailers on the error path) so gRPC clients get the same
 			// structured cross-validation signal as the HTTP interfaces. nil/empty when there is nothing to
 			// propagate, preserving prior behavior for ordinary errors.
-			return nil, convertRelayMetaDataToMDMetaData(relayReply.GetMetadata()), nil, utils.FormatError("Failed to SendRelay", fmt.Errorf("%s", errMasking))
+			replyMetadata := convertRelayMetaDataToMDMetaData(relayReply.GetMetadata())
+			if masked {
+				return nil, replyMetadata, nil, failure
+			}
+			replyMetadata.Set(common.GUID_HEADER_NAME, msgSeed)
+			return nil, replyMetadata, nil, status.Error(codes.Unknown, answer)
 		}
 		// A success is written at debug only (LogRequestAndResponse): the body is copied into a
 		// string for a line that is written.
@@ -647,6 +661,31 @@ func requestGUID(ctx *context.Context) uint64 {
 // switchedOffGRPCMethodMessage is the whole sentence a caller gets for a method the chain spec
 // switched off, with status UNIMPLEMENTED.
 const switchedOffGRPCMethodMessage = "The router does not serve this method"
+
+// grpcRelayFailedMessage is the whole sentence a caller gets, with status UNKNOWN, for a relay that
+// failed for a reason the listener has no reply of its own for. The reason is in the router's log
+// under the request id the reply carries in router-guid.
+const grpcRelayFailedMessage = "the router could not complete the request"
+
+// RouterSentence is a relay error whose whole text the router wrote for the caller, from fixed
+// words: the advice after a write whose outcome the router cannot tell. The gRPC listener answers a
+// failed relay with that text where it would otherwise answer with grpcRelayFailedMessage. Implement
+// it only on an error whose text holds nothing an endpoint's dial or answer produced.
+type RouterSentence interface {
+	error
+	RouterSentence() string
+}
+
+// grpcRelayFailedAnswer is the status message for a relay that failed with err, when the listener
+// has no reply of its own for it: the router's sentence err carries (RouterSentence), or
+// grpcRelayFailedMessage.
+func grpcRelayFailedAnswer(err error) string {
+	var sentence RouterSentence
+	if errors.As(err, &sentence) {
+		return sentence.RouterSentence()
+	}
+	return grpcRelayFailedMessage
+}
 
 // refuseUnservedCall refuses, before any of the call's messages is read and before any provider is
 // asked, a call the router does not serve (MAG-5133):
