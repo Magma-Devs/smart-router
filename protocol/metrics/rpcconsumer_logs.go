@@ -111,14 +111,7 @@ func (rpccl *RPCConsumerLogs) RecordIncidentHedgeResult(chainId string, apiInter
 
 // Input will be masked with a random GUID if returnMaskedErrors is set to true
 func (rpccl *RPCConsumerLogs) GetUniqueGuidResponseForError(responseError error, msgSeed string) string {
-	type ErrorData struct {
-		Error_GUID string `json:"Error_GUID"`
-		Error      string `json:"Error,omitempty"`
-	}
-
-	data := ErrorData{
-		Error_GUID: msgSeed,
-	}
+	message := ""
 	if ReturnMaskedErrors == "false" {
 		// Every client-facing error envelope — jsonrpc, tendermint, rest, grpc and
 		// ws — is built here, so this is the one place that has to strip upstream
@@ -128,7 +121,31 @@ func (rpccl *RPCConsumerLogs) GetUniqueGuidResponseForError(responseError error,
 		// classifies (a broken pipe, a certificate the router refused) would hand the
 		// caller the node-url's api key, the node's host and address, and the pod's
 		// (MAG-5200). The line logged below keeps the full text.
-		data.Error = common.RedactAddresses(responseError.Error())
+		message = common.RedactAddresses(responseError.Error())
+	}
+	return rpccl.uniqueGuidResponse(responseError, message, msgSeed)
+}
+
+// GetUniqueGuidResponseWithMessage is GetUniqueGuidResponseForError for an answer whose text the
+// router wrote, message, rather than responseError's own: the envelope holds message, with each
+// address and secret in it withheld (common.RedactAddresses), as in every envelope the router
+// writes, since a router sentence can quote the client's request; responseError goes to the line
+// written for it, under the request's GUID. The caller chooses a message that suits masked errors.
+func (rpccl *RPCConsumerLogs) GetUniqueGuidResponseWithMessage(responseError error, message, msgSeed string) string {
+	return rpccl.uniqueGuidResponse(responseError, common.RedactAddresses(message), msgSeed)
+}
+
+// uniqueGuidResponse writes responseError's line under the request's GUID, msgSeed, and returns the
+// envelope the client reads: the GUID and message, when there is one.
+func (rpccl *RPCConsumerLogs) uniqueGuidResponse(responseError error, message, msgSeed string) string {
+	type ErrorData struct {
+		Error_GUID string `json:"Error_GUID"`
+		Error      string `json:"Error,omitempty"`
+	}
+
+	data := ErrorData{
+		Error_GUID: msgSeed,
+		Error:      message,
 	}
 
 	// The listeners pass the request's GUID in decimal, so GUID reads as it does on the request's

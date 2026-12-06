@@ -1046,7 +1046,7 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 	// Extract hashed params from protocol message
 	hashedParams, subscriptionParams, err := dwsm.getHashedParams(protocolMessage)
 	if err != nil {
-		return nil, nil, utils.FormatError("could not marshal params", err)
+		return nil, nil, chainlib.NewSubscriptionRefusedByRouter(utils.FormatError("could not marshal params", err))
 	}
 
 	// A subscribe rpcclient cannot build is the same on every endpoint: refused here, before an
@@ -1056,7 +1056,7 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 	if !dwsm.rippledConvention() {
 		if err := subscribeParamsError(subscriptionParams); err != nil {
 			dwsm.metricsManager.SetFailedWsSubscriptionRequestMetric(dwsm.chainID, dwsm.apiInterface)
-			return nil, nil, fmt.Errorf("the subscribe request cannot be built: %w", err)
+			return nil, nil, chainlib.NewSubscriptionRefusedByRouter(fmt.Errorf("the subscribe request cannot be built: %w", err))
 		}
 	}
 
@@ -1101,8 +1101,8 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 			utils.LogAttr("limit", dwsm.config.SubscriptionsPerMinutePerClient),
 		)
 		dwsm.metricsManager.SetFailedWsSubscriptionRequestMetric(dwsm.chainID, dwsm.apiInterface)
-		return nil, nil, fmt.Errorf("subscription rate limit exceeded: max %d subscriptions per minute",
-			dwsm.config.SubscriptionsPerMinutePerClient)
+		return nil, nil, chainlib.NewSubscriptionRefusedByRouter(fmt.Errorf("subscription rate limit exceeded: max %d subscriptions per minute",
+			dwsm.config.SubscriptionsPerMinutePerClient))
 	}
 
 	// Check per-client subscription limit
@@ -1119,8 +1119,8 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 				utils.LogAttr("limit", dwsm.config.MaxSubscriptionsPerClient),
 			)
 			dwsm.metricsManager.SetFailedWsSubscriptionRequestMetric(dwsm.chainID, dwsm.apiInterface)
-			return nil, nil, fmt.Errorf("subscription limit exceeded: client has %d subscriptions (max %d)",
-				currentSubCount, dwsm.config.MaxSubscriptionsPerClient)
+			return nil, nil, chainlib.NewSubscriptionRefusedByRouter(fmt.Errorf("subscription limit exceeded: client has %d subscriptions (max %d)",
+				currentSubCount, dwsm.config.MaxSubscriptionsPerClient))
 		}
 		// Warn but continue (default behavior)
 		utils.FormatWarning("DirectWS: client subscription limit exceeded (warn only)", nil,
@@ -1139,8 +1139,8 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 				utils.LogAttr("limit", dwsm.config.MaxTotalSubscriptions),
 			)
 			dwsm.metricsManager.SetFailedWsSubscriptionRequestMetric(dwsm.chainID, dwsm.apiInterface)
-			return nil, nil, fmt.Errorf("global subscription limit exceeded: %d subscriptions (max %d)",
-				totalSubs, dwsm.config.MaxTotalSubscriptions)
+			return nil, nil, chainlib.NewSubscriptionRefusedByRouter(fmt.Errorf("global subscription limit exceeded: %d subscriptions (max %d)",
+				totalSubs, dwsm.config.MaxTotalSubscriptions))
 		}
 		// Warn but continue (default behavior)
 		utils.FormatWarning("DirectWS: global subscription limit exceeded (warn only)", nil,
@@ -1174,7 +1174,7 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 		}
 		if err != nil {
 			dwsm.metricsManager.SetFailedWsSubscriptionRequestMetric(dwsm.chainID, dwsm.apiInterface)
-			return nil, nil, fmt.Errorf("failed to create upstream subscription: %w", err)
+			return nil, nil, chainlib.NewSubscriptionRefusedByRouter(fmt.Errorf("failed to create upstream subscription: %w", err))
 		}
 		subscriptionParams = normalized
 		hashedParams = subscriptionKey(subscribeMethod, normalized)
@@ -1192,7 +1192,7 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 				utils.LogAttr("limit", dwsm.subscriptionsPerHolder()),
 			)
 			dwsm.metricsManager.SetFailedWsSubscriptionRequestMetric(dwsm.chainID, dwsm.apiInterface)
-			return nil, nil, err
+			return nil, nil, chainlib.NewSubscriptionRefusedByRouter(err)
 		}
 		defer release()
 	}
@@ -1257,7 +1257,9 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 	if err != nil {
 		dwsm.settlePendingSubscription(hashedParams, false)
 		dwsm.metricsManager.SetFailedWsSubscriptionRequestMetric(dwsm.chainID, dwsm.apiInterface)
-		return nil, nil, fmt.Errorf("failed to select WebSocket endpoint: %w", err)
+		// Selection's one error is its own sentence that no endpoint is left (selectUntriedEndpoint),
+		// which names none, so the client is told it.
+		return nil, nil, chainlib.NewSubscriptionRefusedByRouter(fmt.Errorf("failed to select WebSocket endpoint: %w", err))
 	}
 
 	// Subscribe upstream there, or on the next endpoint while one cannot take the
@@ -1285,7 +1287,10 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 		)
 		startTime := time.Now()
 		// relay_end names the endpoint by provider, so the error it records, and the one this
-		// attempt returns, which the listener answers and logs with, name the node so too.
+		// attempt returns, which the client's connection logs, name the node so too: its host as
+		// the provider's name and an IP address as [address] (common.WithNodeAddressAs). The client
+		// is answered with the router's own sentence. The failure is scored on the error as the dial
+		// or the node gave it.
 		name := dwsm.endpointNames.name(endpoint.Url)
 		defer func() { err = common.WithNodeAddressAs(err, endpoint.Url, name) }()
 
@@ -1308,7 +1313,9 @@ func (dwsm *DirectWSSubscriptionManager) StartSubscription(
 		// Create upstream subscription
 		upstreamSub, firstMsg, msgChan, err = dwsm.createUpstreamSubscription(ctx, conn, subscriptionParams, subscribeMethod, unsubscribeMethod)
 		if err == nil || !subscribeNeverSent(err) {
-			chainlib.SubscriptionUpstreamFrom(ctx).Sent(name, startTime, time.Since(startTime), common.WithNodeAddressAs(err, endpoint.Url, name))
+			// The url and name go with the error, so relay_end also names the node so in the node's
+			// answer it quotes (subscriptionAnswerText).
+			chainlib.SubscriptionUpstreamFrom(ctx).Sent(name, startTime, time.Since(startTime), withSubscriptionEndpoint(common.WithNodeAddressAs(err, endpoint.Url, name), endpoint.Url, name))
 		}
 		if err != nil {
 			pool.NotifySubscriptionRemoved(conn)
@@ -1477,8 +1484,8 @@ func (dwsm *DirectWSSubscriptionManager) Unsubscribe(
 			utils.LogAttr("clientKey", clientKey),
 			utils.LogAttr("limit", dwsm.config.UnsubscribesPerMinutePerClient),
 		)
-		return nil, fmt.Errorf("unsubscribe rate limit exceeded: max %d unsubscribes per minute",
-			dwsm.config.UnsubscribesPerMinutePerClient)
+		return nil, chainlib.NewSubscriptionRefusedByRouter(fmt.Errorf("unsubscribe rate limit exceeded: max %d unsubscribes per minute",
+			dwsm.config.UnsubscribesPerMinutePerClient))
 	}
 
 	// Extract subscription ID from the unsubscribe message
@@ -1508,7 +1515,7 @@ func (dwsm *DirectWSSubscriptionManager) Unsubscribe(
 		subIDFromRequest, err = dwsm.extractSubscriptionIDFromUnsubscribe(protocolMessage)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("failed to extract subscription ID: %w", err)
+		return nil, chainlib.NewSubscriptionRefusedByRouter(fmt.Errorf("failed to extract subscription ID: %w", err))
 	}
 
 	// SECURITY: Validate that the subscription belongs to the calling client BEFORE removing it.
@@ -1631,7 +1638,9 @@ func (dwsm *DirectWSSubscriptionManager) Unsubscribe(
 			var resp *rpcclient.JsonrpcMessage
 			resp, callErr = dwsm.callUnsubscribe(callCtx, client, requestID, unsubscribeMethod, upstream)
 			cancel()
-			// Named in the error as relay_end names the upstream, by provider.
+			// The reason goes to the client's connection, which logs it, and to relay_end, so the node
+			// is named in it as relay_end names the upstream, by provider, and an IP address is written
+			// [address], as a subscribe's is.
 			callErr = common.WithNodeAddressAs(callErr, upstreamURL, upstreamName)
 			chainlib.SubscriptionUpstreamFrom(ctx).Sent(upstreamName, callStart, time.Since(callStart), callErr)
 			if callErr != nil {
