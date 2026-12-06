@@ -40,7 +40,9 @@ sets it up as it starts:
 The event is written once per process: a panic after a signal stop wrote its event, or after a
 FATAL line's, writes nothing more. A FATAL line or a panic during the closes after the drain
 follows the signal stop's event and writes none: the event reads `cause` `signal` and `exit_code`
-`0`, and the process exits with code 1 or 2.
+`0`, and the process exits with code 1 or 2. A FATAL line on another goroutine while the event is
+being written waits until the event's line is out, then writes none, so the event is whole before
+the FATAL line ends the process.
 
 ### Stops that write no event
 
@@ -133,6 +135,9 @@ the listeners' drains return, or at the deadline.
   reads the subscriptions still attached as `Stop` reports its drain.
   `TestRouterShutdown_EndingInTheClosesWritesNothingMore` ends the process during the usage sink's
   close with a second SIGTERM, a FATAL line and a panic: each leaves the drain's event and no other.
+- `TestRouterShutdown_SecondWriteWaitsForTheFirstLine` holds the drain's event in the stderr sink
+  while a FATAL line's write comes: that write waits for the drain's line and returns once it is
+  out, and the sink has that one line, whole.
 - `TestRouterShutdown_DrainMissesItsDeadline` holds two WebSocket clients on one subscription
   through a drain; `TestRouterShutdown_DrainCompletesBeforeTheClosesAfterIt` closes a usage sink
   that outlasts the deadline after a drain that met it.

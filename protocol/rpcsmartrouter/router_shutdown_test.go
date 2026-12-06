@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"runtime"
 	"sort"
 	"sync"
 	"syscall"
@@ -549,6 +550,107 @@ func TestRouterShutdown_WrittenOnce(t *testing.T) {
 	report.write(&routerShutdown{cause: routerShutdownFatal, exitCode: 1})
 	report.stopOnSignal(signalledContext(syscall.SIGTERM), func() {}, &RPCSmartRouter{}, time.Second)
 	require.Equal(t, "fatal_error", read()["cause"])
+}
+
+// heldEventWriter is a stderr sink that keeps each router_shutdown line it is given and drops every
+// other line. It holds the first router_shutdown line's write until release closes: entered closes
+// as that write begins, written once the line is kept.
+type heldEventWriter struct {
+	entered, release, written chan struct{}
+	enteredOnce, writtenOnce  sync.Once
+	mu                        sync.Mutex
+	lines                     [][]byte
+}
+
+func (w *heldEventWriter) Write(b []byte) (int, error) {
+	if !bytes.Contains(b, []byte(`"event":"router_shutdown"`)) {
+		return len(b), nil
+	}
+	w.enteredOnce.Do(func() { close(w.entered) })
+	<-w.release
+	w.mu.Lock()
+	w.lines = append(w.lines, bytes.Clone(b))
+	w.mu.Unlock()
+	w.writtenOnce.Do(func() { close(w.written) })
+	return len(b), nil
+}
+
+// waitingInWrite reports whether a goroutine waits inside routerShutdownReport.write, other than the
+// one whose line heldEventWriter holds: a second writer, waiting for the first one's line.
+func waitingInWrite() bool {
+	buf := make([]byte, 1<<16)
+	n := runtime.Stack(buf, true)
+	for n == len(buf) {
+		buf = make([]byte, 2*len(buf))
+		n = runtime.Stack(buf, true)
+	}
+	for _, stack := range bytes.Split(buf[:n], []byte("\n\n")) {
+		header, _, _ := bytes.Cut(stack, []byte("\n"))
+		if bytes.Contains(stack, []byte(".(*routerShutdownReport).write(")) &&
+			!bytes.Contains(stack, []byte(".(*heldEventWriter).Write(")) &&
+			!bytes.Contains(header, []byte("[running]")) && !bytes.Contains(header, []byte("[runnable]")) {
+			return true
+		}
+	}
+	return false
+}
+
+// A FATAL line on another goroutine while the drain's event is being written: its write waits until
+// the drain's line is out, and writes none, so the FATAL line that ends the process after it cannot
+// cut the event off. The sink holds the drain's line until the second write is seen waiting.
+func TestRouterShutdown_SecondWriteWaitsForTheFirstLine(t *testing.T) {
+	sink := &heldEventWriter{entered: make(chan struct{}), release: make(chan struct{}), written: make(chan struct{})}
+	t.Cleanup(utils.SetStdLogger(zerolog.New(sink)))
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(sink.release) }) }
+	t.Cleanup(release)
+	report := newRouterShutdownReport(time.Now())
+
+	drained := make(chan struct{})
+	go func() {
+		defer close(drained)
+		report.stopOnSignal(signalledContext(syscall.SIGTERM), func() {}, &RPCSmartRouter{}, time.Second)
+	}()
+	select {
+	case <-sink.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the drain's event was never written")
+	}
+
+	fatalReturned := make(chan struct{})
+	var lineOutAtReturn bool
+	go func() {
+		defer close(fatalReturned)
+		report.write(&routerShutdown{cause: routerShutdownFatal, exitCode: 1})
+		select {
+		case <-sink.written:
+			lineOutAtReturn = true
+		default:
+		}
+	}()
+	require.Eventually(t, waitingInWrite, 10*time.Second, time.Millisecond, "the second write waits for the first one's line")
+	release()
+	for _, done := range []chan struct{}{drained, fatalReturned} {
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatal("a write did not return once the line was out")
+		}
+	}
+
+	require.True(t, lineOutAtReturn, "the second write returned before the first one's line was out")
+	sink.mu.Lock()
+	lines := sink.lines
+	sink.mu.Unlock()
+	require.Len(t, lines, 1, "exactly one router_shutdown line")
+	require.True(t, bytes.HasSuffix(lines[0], []byte("\n")), "the line is whole: %s", lines[0])
+	events := routerShutdownEvents(t, lines)
+	require.Len(t, events, 1)
+	require.Equal(t, "signal", events[0]["cause"], "the line is the drain's")
+	require.Equal(t, float64(0), events[0]["exit_code"])
+	for _, field := range routerShutdownDrainFields {
+		require.Contains(t, events[0], field)
+	}
 }
 
 // The listener's count of open WebSocket connections moves with what its Shutdown waits for: up on

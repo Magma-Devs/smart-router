@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
-	"sync/atomic"
+	"sync"
 	"syscall"
 	"time"
 
@@ -147,7 +147,7 @@ func (e *routerShutdown) MarshalZerologObject(event *zerolog.Event) {
 // after the drain follows the drain's, and writes none.
 type routerShutdownReport struct {
 	started time.Time
-	written atomic.Bool
+	once    sync.Once
 }
 
 func newRouterShutdownReport(started time.Time) *routerShutdownReport {
@@ -155,13 +155,14 @@ func newRouterShutdownReport(started time.Time) *routerShutdownReport {
 }
 
 // write writes the event unless one is written already. LogEvent writes each sink synchronously,
-// so the line is out when it returns.
+// so the line is out when it returns. A caller that comes while another's line is being written
+// returns once that line is out, and writes none: a FATAL line on another goroutine during the
+// drain's write ends the process only after the drain's line is whole.
 func (r *routerShutdownReport) write(event *routerShutdown) {
-	if !r.written.CompareAndSwap(false, true) {
-		return
-	}
-	event.uptime = time.Since(r.started)
-	utils.LogEvent(routerShutdownEvent, event)
+	r.once.Do(func() {
+		event.uptime = time.Since(r.started)
+		utils.LogEvent(routerShutdownEvent, event)
+	})
 }
 
 // stopOnSignal waits for ctx to end and stops router, writing the event as the drain ends: the
