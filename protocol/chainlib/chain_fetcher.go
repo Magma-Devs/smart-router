@@ -1602,7 +1602,7 @@ func (g *connectionGroup) notAsked(url common.NodeUrl) nodeUrlOutcome {
 // none of them to re-run is not dialed: its outcome is kept whole.
 func (g *connectionGroup) verify(ctx context.Context, url common.NodeUrl, opts verifyOptions, kept *nodeUrlOutcome) (outcome nodeUrlOutcome) {
 	outcome.url, outcome.served, outcome.provider = url, url, g.cf.providerName()
-	utils.FormatInfo("starting validation for url", utils.LogAttr("endpoint", outcome.logName()))
+	utils.FormatDebug("starting validation for url", utils.LogAttr("endpoint", outcome.logName()))
 	url, err := ServedAs(g.parser, url)
 	if err != nil {
 		outcome.err = err
@@ -2137,7 +2137,7 @@ func (cf *ChainFetcher) verifyVia(ctx context.Context, router ChainRouter, chain
 		}
 	}
 
-	utils.FormatInfo("[+] verified successfully",
+	utils.FormatDebug("[+] verified successfully",
 		utils.LogAttr("chainId", chainId),
 		utils.LogAttr("endpoint", metrics.NodeLogName(cf.providerName(), proxyUrl.Url)),
 		utils.LogAttr("verification", verification.Name),

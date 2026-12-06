@@ -1365,7 +1365,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayWithRetries(ctx context.Context, ret
 				// ProcessingResult hands back a node error with err == nil when nothing succeeded. Only
 				// a result is health; an error answer makes the probe inconclusive, below.
 				if err == nil && relayResult != nil && relayResult.Reply != nil && relayProvesEndpointHealthy(relayResult) {
-					utils.FormatInfo("[+] init relay succeeded",
+					utils.FormatDebug("[+] init relay succeeded",
 						utils.LogAttr("GUID", ctx),
 						utils.LogAttr("chainID", rpcss.listenEndpoint.ChainID),
 						utils.LogAttr("APIInterface", rpcss.listenEndpoint.ApiInterface),
@@ -4047,9 +4047,20 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 				// line per race for endpoints that did nothing wrong — the same mis-attribution
 				// MAG-2648 removed from scoring. Keep those at DEBUG; a genuine endpoint failure
 				// is the exceptional path an operator needs at INFO.
+				//
+				// Once the request has stopped, no relay processor reads this attempt: a stateful
+				// copy that fails after another upstream accepted the write, a straggler, an upstream
+				// silent until the caller's deadline. Its "could not send relay to provider" is never
+				// written, so this line is its only one, and it is written at ERROR in that line's
+				// place (failedAttemptLineLevel, requestHasStopped).
 				logRelayFailure := utils.FormatInfo
-				if isClientCancel {
+				switch failedAttemptLineLevel(isClientCancel, neverSent, notFound != nil, requestHasStopped(ctx, relayProcessor)) {
+				case attemptLineDebug:
 					logRelayFailure = utils.FormatDebug
+				case attemptLineError:
+					logRelayFailure = func(description string, attributes ...utils.Attribute) error {
+						return utils.FormatError(description, nil, attributes...)
+					}
 				}
 				logRelayFailure("direct RPC relay failed in goroutine", relayFailureLogAttrs(err,
 					chainlib.SignedBytesRedactor(protocolMessage),
@@ -7181,9 +7192,18 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 				utils.LogAttr("endpoint", singleConsumerSession.Parent.PublicAddress),
 			)
 		default:
-			common.LogCodedError("direct RPC relay error", err, classified,
-				rpcss.listenEndpoint.ChainID, common.ErrorOriginOf(ctx, rpcss.listenEndpoint.ApiInterface), 0, err.Error(),
+			// Counted here; the attempt's lines are "direct RPC relay failed in goroutine" from the
+			// caller and "could not send relay to provider" from the relay processor.
+			counted := classified
+			if counted == nil {
+				counted = common.RouterErrorUnknown
+			}
+			common.EmitErrorMetric(counted, rpcss.listenEndpoint.ChainID, common.ErrorOriginOf(ctx, rpcss.listenEndpoint.ApiInterface))
+			utils.FormatDebug("direct RPC relay error",
 				utils.LogAttr("endpoint", singleConsumerSession.Parent.PublicAddress),
+				utils.LogAttr("error_name", counted.Name),
+				utils.LogAttr("error", err.Error()),
+				utils.LogAttr("GUID", ctx),
 			)
 		}
 
