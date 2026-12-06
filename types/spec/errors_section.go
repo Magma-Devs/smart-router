@@ -12,7 +12,8 @@ import (
 // "sdk/32", true or null) as raw JSON. Inheritance (DoExpandSpec, MAG-5606) and validation
 // (cmd/specvalidate, MAG-5604) read them; the router's readers act on them through
 // protocol/common's error record and shapes engine. A spec without the section keeps today's
-// behaviour; an older router drops the unknown key.
+// behaviour; an older router drops the unknown key. DoExpandSpec leaves a chain's effective section
+// on the expanded spec (errors_resolve.go).
 
 // ErrorsSchemaVersion is the schema_version this router reads. A section with another version is
 // dropped whole (PRD §2.1).
@@ -77,6 +78,12 @@ type ErrorsSection struct {
 	decodeErr error
 	// refused marks the section the router's boot check put in place of one that failed (Refused).
 	refused bool
+	// effective marks a chain's section merged with its imports' (MergeErrorsSections, PRD §2.5);
+	// graphErrors are what that merge refused, and failedImport the import whose section can't be a
+	// policy (Usable).
+	effective    bool
+	graphErrors  []ErrorsGraphError
+	failedImport string
 }
 
 // UnmarshalJSON decodes a section without ever failing the spec that carries it (PRD §2.1, §5.6): a

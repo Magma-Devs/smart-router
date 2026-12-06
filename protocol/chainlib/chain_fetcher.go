@@ -151,7 +151,17 @@ func verificationNeedsHead(v VerificationContainer) bool {
 // add to the load that produced the 429. It reads a rate limit the way admission does, so
 // a gRPC 429 that survives only in the status text stops the burst too.
 func stopValidateRetries(err error) bool {
-	return err == nil || IsRateLimitFailure(err)
+	return err == nil || IsRateLimitFailure(err) || noMethodDefinition(err)
+}
+
+// noMethodDefinition reports a check that could not run because no provider of the chain has given
+// the router a definition of the gRPC method it calls (routersession.ErrNoMethodDescriptor). It is
+// no verdict on the node but an inconclusive check, and costs what its failure would cost, no more
+// (admit, MAG-5134): a basic check, or an add-on check the spec made mandatory, holds the url out of
+// rotation (ProviderAdmission.HoldsURL), and any other add-on check refuses only its add-on on the
+// url, as not run. Asking again in the same pass cannot help, so it also ends the retries.
+func noMethodDefinition(err error) bool {
+	return errors.Is(err, routersession.ErrNoMethodDescriptor)
 }
 
 // IsWebSocketURL reports whether a node url is dialed as a websocket, as verification
@@ -210,7 +220,9 @@ const (
 	// a chain that subscribes (MissingWebsocket). Nothing ran; no retry can fix it.
 	CheckMissingURL = "missing-url"
 	// CheckNotRun is a check its pass never started, because the provider's
-	// verification deadline had passed. It says nothing about the check itself.
+	// verification deadline had passed, or an add-on or extension check that could
+	// not run because no provider of the chain has given a definition of the method
+	// it calls (MAG-5134, R&D rule 7). It says nothing about the check itself.
 	CheckNotRun = "not-run"
 )
 
@@ -298,6 +310,10 @@ type ProviderAdmission struct {
 	// knew. Neither switches anything off (MAG-3950).
 	warned    map[warningKey]struct{}
 	unsettled map[warningKey]struct{}
+	// heldURLs are the node urls, by position, admitted while a check that would cost something
+	// could not run for want of a method definition, with the checks (MAG-5134). The router builds
+	// their endpoints held out of rotation (routersession.EndpointDisableVerificationInconclusive).
+	heldURLs map[int][]string
 	// pass is every verdict the admission was computed from, per node url by position.
 	// A retry re-runs only the checks it is due for and keeps the rest from it
 	// (ValidateCollectionsAgain). Nil when no pass ran: a test's or a config error's.
@@ -401,7 +417,7 @@ func (a ProviderAdmission) URLRefusalRan(index int) bool {
 		return true
 	}
 	for _, check := range outcome.checks {
-		if check.err == nil || check.kept || inconclusive(check.err) {
+		if check.err == nil || check.kept || inconclusive(check.err) || noMethodDefinition(check.err) {
 			continue
 		}
 		severity := EffectiveSeverity(check.verification)
@@ -418,6 +434,7 @@ func (a ProviderAdmission) URLRefusalRan(index int) bool {
 // (URLRefusalRan answers for those), yet it serves nothing, and servingError counts it
 // against its path as it does a refused one (MAG-5855). The same verdicts are no strike
 // here as there: one a retry kept, one a rate limit or the deadline kept from answering,
+// one that could not run for want of a method definition (noMethodDefinition, MAG-5134),
 // and a Warning, which switches nothing off.
 func (a ProviderAdmission) urlKeptNothingRan(index int) bool {
 	if index >= len(a.pass) {
@@ -431,7 +448,8 @@ func (a ProviderAdmission) urlKeptNothingRan(index int) bool {
 		return false
 	}
 	for _, check := range outcome.checks {
-		if check.err == nil || check.kept || inconclusive(check.err) || EffectiveSeverity(check.verification) == spectypes.ParseValue_Warning {
+		if check.err == nil || check.kept || inconclusive(check.err) || noMethodDefinition(check.err) ||
+			EffectiveSeverity(check.verification) == spectypes.ParseValue_Warning {
 			continue
 		}
 		if _, refused := a.refused[serviceKey(outcome.served, refusedServiceFor(check.verification))]; refused {
@@ -682,6 +700,50 @@ func (a *ProviderAdmission) refuseURL(index int, cause error) {
 	a.refusedURLs[index] = cause
 }
 
+func (a *ProviderAdmission) holdURL(index int, checks []string) {
+	if a.heldURLs == nil {
+		a.heldURLs = map[int][]string{}
+	}
+	a.heldURLs[index] = slices.Clone(checks)
+}
+
+// URLHeld reports whether the node url at this position is admitted but held out of rotation: a
+// check that would cost it something could not run, for want of a method definition no provider of
+// the chain has given (MAG-5134). It is asked only as a route's last url, and its replies are never
+// cached.
+func (a ProviderAdmission) URLHeld(index int) bool {
+	_, held := a.heldURLs[index]
+	return held
+}
+
+// AwaitsDefinition reports whether a check of this pass could not run for want of a method
+// definition no provider of the chain has given, and cost something: a url it holds out of rotation
+// (URLHeld), or a url's add-on service it refused (MAG-5134). The chain's retry loop verifies such a
+// provider again as soon as the chain gains a definition.
+func (a ProviderAdmission) AwaitsDefinition() bool {
+	if len(a.heldURLs) > 0 {
+		return true
+	}
+	for _, outcome := range a.pass {
+		for _, check := range outcome.checks {
+			if noMethodDefinition(check.err) && EffectiveSeverity(check.verification) != spectypes.ParseValue_Warning {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// HoldsURL is URLHeld, found by value in the list the pass verified, as RefusesURL is.
+func (a ProviderAdmission) HoldsURL(url common.NodeUrl) bool {
+	for index, verified := range a.urls {
+		if reflect.DeepEqual(verified, url) {
+			return a.URLHeld(index)
+		}
+	}
+	return false
+}
+
 func (a *ProviderAdmission) throttleURL(index int, url common.NodeUrl, cause error) {
 	if a.throttledURLs == nil {
 		a.throttledURLs = map[int]error{}
@@ -794,6 +856,16 @@ func (a ProviderAdmission) Equal(other ProviderAdmission) bool {
 			return false
 		}
 	}
+	// A url held out of rotation, or let back in, moves the session too: its endpoint is built
+	// held (MAG-5134).
+	if len(a.heldURLs) != len(other.heldURLs) {
+		return false
+	}
+	for index := range a.heldURLs {
+		if _, ok := other.heldURLs[index]; !ok {
+			return false
+		}
+	}
 	return true
 }
 
@@ -825,6 +897,10 @@ func (a ProviderAdmission) KeepingThrottledFrom(previous ProviderAdmission) Prov
 	for index, cause := range a.throttledURLs {
 		if previousCause, refused := previous.refusedURLs[index]; refused {
 			kept.refuseURL(index, previousCause)
+		}
+		// None of its checks ran, so a url held out of rotation stays held.
+		if checks, held := previous.heldURLs[index]; held && !kept.URLRefused(index) {
+			kept.holdURL(index, checks)
 		}
 		if kept.throttledURLs == nil {
 			kept.throttledURLs = map[int]error{}
@@ -876,6 +952,9 @@ func (a ProviderAdmission) refusals() ProviderAdmission {
 	}
 	for index, cause := range a.refusedURLs {
 		copied.refuseURL(index, cause)
+	}
+	for index, checks := range a.heldURLs {
+		copied.holdURL(index, checks)
 	}
 	return copied
 }
@@ -1122,9 +1201,12 @@ type NodeURLValidation struct {
 	// RefusedServices / ThrottledServices: the same, for one service of a url the
 	// router otherwise admits; a service check the deadline cut off is throttled too.
 	// UnknownServices are the refused ones the spec does not define at all.
+	// Held names the checks that could not run for want of a method definition: the
+	// url is admitted, held out of rotation (ProviderAdmission.URLHeld).
 	Refused           bool
 	Refusal           string
 	Throttled         string
+	Held              string
 	RefusedServices   []string
 	ThrottledServices []string
 	UnknownServices   []string
@@ -1242,6 +1324,9 @@ func (o nodeUrlOutcome) report(index int, admission ProviderAdmission) NodeURLVa
 	if cause, throttled := admission.throttledURLs[index]; throttled {
 		result.Throttled = reportText(cause)
 	}
+	if checks, held := admission.heldURLs[index]; held {
+		result.Held = strings.Join(checks, ", ")
+	}
 	result.RefusedServices = servicesIn(admission.refused, o.url)
 	result.ThrottledServices = servicesIn(admission.throttledServices, o.url)
 	return result
@@ -1267,6 +1352,8 @@ func admit(outcomes []nodeUrlOutcome, logRefusals bool) (ProviderAdmission, erro
 	var admission ProviderAdmission
 	for index, outcome := range outcomes {
 		var failed, throttled, cutOff error
+		// held are the checks no provider of the chain has a method definition for (MAG-5134).
+		var held []string
 		charge := func(err error) {
 			switch {
 			case IsRateLimitFailure(err):
@@ -1303,6 +1390,32 @@ func admit(outcomes []nodeUrlOutcome, logRefusals bool) (ProviderAdmission, erro
 			}
 			severity := EffectiveSeverity(check.verification)
 			service := refusedServiceFor(check.verification)
+			if noMethodDefinition(check.err) {
+				// Inconclusive: it decided nothing (MAG-5134), and costs what its failure would cost,
+				// no more. A check whose failure costs the url, a basic one or an add-on check the spec
+				// made mandatory, holds the url out of rotation: asked only as a route's last url, and
+				// never cached. One whose failure costs only its add-on costs only that: admission holds
+				// whole urls, not one service of a url, so that add-on's service is refused on this url
+				// as a failed check refuses it, and the url's other traffic stays in rotation. Neither is
+				// a strike, and the chain's retry loop runs the check again as soon as the chain gains a
+				// definition (AwaitsDefinition). A Warning check switches nothing off, failed or not.
+				switch {
+				case severity == spectypes.ParseValue_Warning:
+				case service == "" || severity == spectypes.ParseValue_Fail:
+					held = append(held, check.verification.Name)
+				default:
+					// Refused as not run: it is no failed run of the check (R&D rule 7).
+					admission.fail(outcome.url, service, CheckNotRun)
+					if logRefusals {
+						utils.FormatWarning("refusing one service for this url until its check can run: no provider of the chain has given a definition of the method it calls", check.err,
+							utils.LogAttr("url", outcome.url.String()),
+							utils.LogAttr("service", service),
+							utils.LogAttr("verification", check.verification.Name),
+						)
+					}
+				}
+				continue
+			}
 			if severity == spectypes.ParseValue_Warning {
 				// Switches nothing off; published so it is seen (MAG-3950). A rate
 				// limit or the deadline decided nothing, so it is not a failure.
@@ -1353,6 +1466,9 @@ func admit(outcomes []nodeUrlOutcome, logRefusals bool) (ProviderAdmission, erro
 			if logRefusals {
 				utils.FormatWarning("refusing node url", cutOff, utils.LogAttr("url", outcome.url.String()))
 			}
+		}
+		if len(held) > 0 && !admission.URLRefused(index) {
+			admission.holdURL(index, held)
 		}
 	}
 	served := make([]common.NodeUrl, len(outcomes))
@@ -1587,6 +1703,19 @@ func (g *connectionGroup) verify(ctx context.Context, url common.NodeUrl, opts v
 			verifyErr = errCheckNotRun
 		default:
 			verifyErr = g.check(ctx, router, verification, latestBlock)
+		}
+		// No provider of the chain has given a definition of the method this check calls, so the
+		// check cannot run. It is inconclusive and no strike, and admit decides what it costs: a basic
+		// or mandatory check holds the url out of rotation (served only as a route's last url, its
+		// replies never cached), and any other add-on check refuses only its add-on on the url
+		// (MAG-5134). A retry runs it again (Retries), by when another provider may have given a
+		// definition.
+		if noMethodDefinition(verifyErr) {
+			utils.FormatWarning("verification inconclusive: no provider of the chain has given a definition of the method it calls", verifyErr,
+				utils.LogAttr("verification", verification.Name),
+				utils.LogAttr("url", url.String()))
+			outcome.checks = append(outcome.checks, checkOutcome{verification: verification, err: verifyErr})
+			continue
 		}
 		outcome.checks = append(outcome.checks, checkOutcome{verification: verification, err: verifyErr})
 		if verifyErr != nil {

@@ -297,9 +297,7 @@ func (apil *RestChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 		utils.FormatError("api method is not supported", err, utils.LogAttr("GUID", ctx))
 		return true, common.CreateRestMethodNotFoundError(fiberCtx, chainID)
 	}
-	errorBody := func(_ *fiber.Ctx, _ *common.RelayResult, errMasking, _ string) []byte {
-		return convertToJsonError(errMasking)
-	}
+	failed := failedRelayShape{noAnswer: noAnswerJsonError, errorBody: jsonErrorBody}
 	testMode := common.IsTestMode(ctx)
 
 	// Catch Post
@@ -316,9 +314,8 @@ func (apil *RestChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 		},
 		logReceived: logReceivedWithSeedAfterDapp("Consumer received a new REST POST request"),
 		logModule:   "http in/out",
-		noAnswer:    noAnswerJsonError,
 		answerError: answerMethodNotFound,
-		errorBody:   errorBody,
+		failed:      failed,
 	}))
 	// Catch the others
 	app.Use("/*", apil.relayHTTP(httpRelaySpec{
@@ -347,9 +344,8 @@ func (apil *RestChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 			)...)
 		},
 		logModule:   "http in/out",
-		noAnswer:    noAnswerJsonError,
 		answerError: answerMethodNotFound,
-		errorBody:   errorBody,
+		failed:      failed,
 	}))
 
 	apil.listen(ctx, app)

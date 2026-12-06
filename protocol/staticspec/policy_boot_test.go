@@ -60,7 +60,7 @@ func loadPolicy(t *testing.T, chainID string, specs ...string) (LoadReport, spec
 }
 
 const validPolicy = `{"schema_version": 1, "rows": [
-	{"id": "solana.node_unhealthy", "interface": "jsonrpc", "code": -32005, "error": "NODE_SOLANA_UNHEALTHY", "class": "C5", "source": "s"}]}`
+	{"id": "solana.node_unhealthy", "interface": "jsonrpc", "code": -32005, "error": "NODE_SOLANA_UNHEALTHY", "class": "C5", "source": "https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"}]}`
 
 // Each §4 rule and an unknown schema, in a section the boot loads, puts the chain on the router's
 // own rules (PRD §5.6, §8.3; MAG-5847): the boot goes on, the parser gets the spec without its
@@ -69,15 +69,15 @@ func TestStaticSpecLoadDropsASectionThatFailsValidation(t *testing.T) {
 	for _, tc := range []struct {
 		name, section, reason, rule string
 	}{
-		{"an unknown class", `{"schema_version": 1, "rows": [{"id": "pol.a", "interface": "jsonrpc", "code": 1, "error": "CHAIN_SOLANA_A", "class": "C6", "source": "s"}]}`, specvalidate.ReasonRuleViolation, "4.1/class"},
-		{"a reason its class doesn't take", `{"schema_version": 1, "rows": [{"id": "pol.a", "interface": "jsonrpc", "code": 1, "error": "CHAIN_SOLANA_A", "class": "C2", "reason": "pruned", "source": "s"}]}`, specvalidate.ReasonRuleViolation, "4.1/reason"},
-		{"a chain's own verdict without a class", `{"schema_version": 1, "rows": [{"id": "pol.a", "interface": "jsonrpc", "code": 1, "error": "CHAIN_SOLANA_A", "source": "s"}]}`, specvalidate.ReasonRuleViolation, "4.1/class"},
-		{"a C3 without a reason", `{"schema_version": 1, "rows": [{"id": "pol.a", "interface": "jsonrpc", "code": 1, "error": "CHAIN_SOLANA_A", "class": "C3", "source": "s"}]}`, specvalidate.ReasonRuleViolation, "4.1/reason"},
-		{"a router-owned verdict with a class", `{"schema_version": 1, "rows": [{"id": "pol.a", "interface": "jsonrpc", "code": 1, "error": "CHAIN_STATE_PRUNED", "class": "C3", "reason": "pruned", "source": "s"}]}`, specvalidate.ReasonRuleViolation, "4.1/class"},
-		{"write on a read row", `{"schema_version": 1, "rows": [{"id": "pol.a", "interface": "jsonrpc", "scope": "read", "code": 1, "error": "CHAIN_SOLANA_A", "class": "C2", "write": "may_have_run", "source": "s"}]}`, specvalidate.ReasonRuleViolation, "4.1/write"},
-		{"an answer row without methods", `{"schema_version": 1, "rows": [{"id": "pol.a", "interface": "jsonrpc", "answer": true, "write": "took_it", "source": "s"}]}`, specvalidate.ReasonRuleViolation, "4.1/answer"},
-		{"a shape pointer that isn't RFC 6901", `{"schema_version": 1, "shapes": [{"id": "pol.s", "interface": "jsonrpc", "code": "error.code", "source": "s"}]}`, specvalidate.ReasonRuleViolation, "4.1/shape_pointer"},
-		{"a verdict no row may name (§4.2)", `{"schema_version": 1, "rows": [{"id": "pol.a", "interface": "jsonrpc", "code": 1, "error": "NODE_RATE_LIMITED", "source": "s"}]}`, specvalidate.ReasonRuleViolation, "4.2/error"},
+		{"an unknown class", `{"schema_version": 1, "rows": [{"id": "pol.a", "interface": "jsonrpc", "code": 1, "error": "CHAIN_SOLANA_A", "class": "C6", "source": "https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"}]}`, specvalidate.ReasonRuleViolation, "4.1/class"},
+		{"a reason its class doesn't take", `{"schema_version": 1, "rows": [{"id": "pol.a", "interface": "jsonrpc", "code": 1, "error": "CHAIN_SOLANA_A", "class": "C2", "reason": "pruned", "source": "https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"}]}`, specvalidate.ReasonRuleViolation, "4.1/reason"},
+		{"a chain's own verdict without a class", `{"schema_version": 1, "rows": [{"id": "pol.a", "interface": "jsonrpc", "code": 1, "error": "CHAIN_SOLANA_A", "source": "https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"}]}`, specvalidate.ReasonRuleViolation, "4.1/class"},
+		{"a C3 without a reason", `{"schema_version": 1, "rows": [{"id": "pol.a", "interface": "jsonrpc", "code": 1, "error": "CHAIN_SOLANA_A", "class": "C3", "source": "https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"}]}`, specvalidate.ReasonRuleViolation, "4.1/reason"},
+		{"a router-owned verdict with a class", `{"schema_version": 1, "rows": [{"id": "pol.a", "interface": "jsonrpc", "code": 1, "error": "CHAIN_STATE_PRUNED", "class": "C3", "reason": "pruned", "source": "https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"}]}`, specvalidate.ReasonRuleViolation, "4.1/class"},
+		{"write on a read row", `{"schema_version": 1, "rows": [{"id": "pol.a", "interface": "jsonrpc", "scope": "read", "code": 1, "error": "CHAIN_SOLANA_A", "class": "C2", "write": "may_have_run", "source": "https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"}]}`, specvalidate.ReasonRuleViolation, "4.1/write"},
+		{"an answer row without methods", `{"schema_version": 1, "rows": [{"id": "pol.a", "interface": "jsonrpc", "answer": true, "write": "took_it", "source": "https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"}]}`, specvalidate.ReasonRuleViolation, "4.1/answer"},
+		{"a shape pointer that isn't RFC 6901", `{"schema_version": 1, "shapes": [{"id": "pol.s", "interface": "jsonrpc", "code": "error.code", "source": "https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"}]}`, specvalidate.ReasonRuleViolation, "4.1/shape_pointer"},
+		{"a verdict no row may name (§4.2)", `{"schema_version": 1, "rows": [{"id": "pol.a", "interface": "jsonrpc", "code": 1, "error": "NODE_RATE_LIMITED", "source": "https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"}]}`, specvalidate.ReasonRuleViolation, "4.2/error"},
 		{"an unknown schema_version", `{"schema_version": 2, "rows": []}`, specvalidate.ReasonSchemaUnknown, "4.1/schema_version"},
 		{"a key this router doesn't know", `{"schema_version": 1, "rows": [], "colour": "red"}`, specvalidate.ReasonSchemaUnknown, "4.1/schema"},
 	} {
@@ -114,7 +114,7 @@ func TestStaticSpecLoadKeepsASectionThatPasses(t *testing.T) {
 // An invalid parent puts its dependants on the router's own rules, a valid section of their own
 // included, and leaves a chain that doesn't import it untouched (PRD §8.3).
 func TestStaticSpecLoadTakesADependantDownWithItsParent(t *testing.T) {
-	badParent := policySpec("POLPARENT", "", `{"schema_version": 1, "rows": [{"id": "pol.a", "interface": "jsonrpc", "code": 1, "error": "CHAIN_SOLANA_A", "class": "C6", "source": "s"}]}`)
+	badParent := policySpec("POLPARENT", "", `{"schema_version": 1, "rows": [{"id": "pol.a", "interface": "jsonrpc", "code": 1, "error": "CHAIN_SOLANA_A", "class": "C6", "source": "https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"}]}`)
 	child := policySpec("POLCHILD", `"POLPARENT"`, validPolicy)
 	unrelated := policySpec("POLOTHER", "", validPolicy)
 
@@ -130,17 +130,24 @@ func TestStaticSpecLoadTakesADependantDownWithItsParent(t *testing.T) {
 	require.NotNil(t, spec.Errors)
 }
 
-// A chain with no section of its own is not a refused one: it reaches the parser with no section (nil),
-// which takes its parents' rows, whether it imports nothing or a parent whose section passes. Only a
-// chain the check refused gets the refused section.
+// A chain with no section of its own is not a refused one. With no section anywhere it reaches the
+// parser with none (nil); importing a parent whose section passes, it reaches it with its effective
+// section, its parent's rows (PRD §2.5, MAG-5606). Only a chain the check refused gets the refused
+// section.
 func TestStaticSpecLoadLeavesAChainWithoutASectionWithNone(t *testing.T) {
 	parentOK := policySpec("POLPARENTOK", "", validPolicy)
-	for _, chainID := range []string{"POLNONE", "POLKIDNONE"} {
-		report, spec := loadPolicy(t, chainID, policySpec("POLNONE", "", ""), parentOK, policySpec("POLKIDNONE", `"POLPARENTOK"`, ""))
-		require.False(t, report.Policy.Fallback(), chainID)
-		require.Nil(t, spec.Errors, "%s: no section, not a refused one", chainID)
-		require.True(t, spec.Errors.Inherits(), chainID)
-	}
+	specs := []string{policySpec("POLNONE", "", ""), parentOK, policySpec("POLKIDNONE", `"POLPARENTOK"`, "")}
+
+	report, spec := loadPolicy(t, "POLNONE", specs...)
+	require.False(t, report.Policy.Fallback())
+	require.Nil(t, spec.Errors, "no section anywhere, not a refused one")
+
+	report, spec = loadPolicy(t, "POLKIDNONE", specs...)
+	require.False(t, report.Policy.Fallback())
+	require.False(t, spec.Errors.Refused())
+	require.True(t, spec.Errors.Usable())
+	require.Len(t, spec.Errors.Rows, 1, "its parent's row, through inheritance")
+	require.Equal(t, "solana.node_unhealthy", spec.Errors.Rows[0].ID)
 }
 
 // A real chain spec with an errors section (the validator's SOLANA fixture: three rows) loads through
@@ -165,7 +172,7 @@ func TestStaticSpecLoadLogsEachFindingWithItsRule(t *testing.T) {
 	t.Cleanup(utils.DisableDebugLogBuffer)
 	utils.ClearDebugLogBuffer()
 
-	loadPolicy(t, "POLLOG", policySpec("POLLOG", "", `{"schema_version": 1, "rows": [{"id": "pol.a", "interface": "jsonrpc", "code": 1, "error": "CHAIN_SOLANA_A", "class": "C6", "source": "s"}]}`))
+	loadPolicy(t, "POLLOG", policySpec("POLLOG", "", `{"schema_version": 1, "rows": [{"id": "pol.a", "interface": "jsonrpc", "code": 1, "error": "CHAIN_SOLANA_A", "class": "C6", "source": "https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"}]}`))
 
 	var findings string
 	for _, line := range utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 256) {

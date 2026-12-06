@@ -366,8 +366,8 @@ func (apil *GraphQLChainListener) Serve(ctx context.Context, cmdFlags common.Con
 		logReceived: logReceivedWithSeedAfterDapp("Consumer received a new GraphQL request"),
 		logModule:   "graphql in/out",
 		// A write's signed bytes never reach a log line, --debug-relays included (MAG-5122).
-		logSafe:  rpcInterfaceMessages.RedactGraphQLSignedBytes,
-		noAnswer: noAnswerGraphQL,
+		logSafe: rpcInterfaceMessages.RedactGraphQLSignedBytes,
+		failed:  failedRelayShape{noAnswer: noAnswerGraphQL, errorBody: jsonErrorBody},
 		// A request the router refused by one of its OWN limits: too many root fields, too deep a
 		// document, too deep a chain of fragment spreads. Or one whose wrapper keys the router and
 		// the node would read as two different requests, or whose document holds a mutation beside
@@ -410,9 +410,6 @@ func (apil *GraphQLChainListener) Serve(ctx context.Context, cmdFlags common.Con
 				headers = map[string]string{common.WRITE_OUTCOME_HEADER_NAME: outcome}
 			}
 			return graphQLRefusalStatus, convertToGraphQLError(refusal.ClientMessage(), refusal.Code(), msgSeed), refusal.ClientMessage(), headers, true
-		},
-		errorBody: func(_ *fiber.Ctx, _ *common.RelayResult, errMasking, _ string) []byte {
-			return convertToJsonError(errMasking)
 		},
 	})
 

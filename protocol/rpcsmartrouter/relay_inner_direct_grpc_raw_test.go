@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jhump/protoreflect/desc"
+
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
@@ -132,4 +134,35 @@ func TestRelayInnerDirect_RefusesABinaryCallToAServerStreamingMethod(t *testing.
 		msg, msg.requestData, func() bool { return false }, nil, false)
 	require.ErrorContains(t, err, "is server-streaming upstream")
 	require.Nil(t, relayResult.GetReply(), "a refused call is never sent")
+}
+
+// ctxRecordingResolver is a GRPCMethodResolver that records the context of each lookup.
+type ctxRecordingResolver struct {
+	lookups chan context.Context
+}
+
+func (r ctxRecordingResolver) ResolveMethodDescriptor(ctx context.Context, _ string) (*desc.MethodDescriptor, error) {
+	r.lookups <- ctx
+	return nil, routersession.ErrNoMethodDescriptor
+}
+
+// The lookup a binary call starts for the next call is the router's own (MAG-5134): no request waits
+// on it, so it waits out the hold a failed lookup of the service left, where a JSON call, which
+// waits on its lookup, asks the node again.
+func TestGRPCMethodIsServerStreaming_ABinaryCallsLookupIsTheRoutersOwn(t *testing.T) {
+	resolver := ctxRecordingResolver{lookups: make(chan context.Context, 2)}
+	const method = "test.v1.Node/Call"
+	call := func(body []byte) context.Context {
+		msg := &mockChainMessage{apiInterface: "grpc", api: &spectypes.Api{Name: method}, rpcMessage: &rpcInterfaceMessages.GrpcMessage{Path: method, Msg: body}}
+		grpcMethodIsServerStreaming(context.Background(), resolver, nil, msg, method, time.Second)
+		select {
+		case ctx := <-resolver.lookups:
+			return ctx
+		case <-time.After(5 * time.Second):
+			t.Fatal("no lookup")
+			return nil
+		}
+	}
+	require.True(t, routersession.IsBackgroundLookup(call([]byte{0x08, 0x05})), "a binary call's lookup")
+	require.False(t, routersession.IsBackgroundLookup(call([]byte(`{"id":"5"}`))), "a JSON call's lookup")
 }

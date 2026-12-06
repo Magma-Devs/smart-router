@@ -17,9 +17,11 @@ import (
 	"time"
 
 	"github.com/magma-Devs/smart-router/protocol/common"
+	spb "google.golang.org/genproto/googleapis/rpc/status"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	protov2 "google.golang.org/protobuf/proto"
 )
 
 // A transaction gets one HTTP/2 stream on one connection, with no transparent retries.
@@ -194,9 +196,13 @@ func (g *GRPCDirectRPCConnection) invokeTransaction(ctx context.Context, method 
 	trailers := grpcWireMetadata(response.Trailer)
 	statusValues := response.Trailer.Values("Grpc-Status")
 	message := response.Trailer.Get("Grpc-Message")
+	// The block the status came in carries its details too: the trailers, or the header block of a
+	// reply that is only a status.
+	statusBlock := trailers
 	if len(statusValues) == 0 {
 		statusValues = response.Header.Values("Grpc-Status")
 		message = response.Header.Get("Grpc-Message")
+		statusBlock = headers
 	}
 	if len(statusValues) != 1 {
 		return nil, g.transactionReplyLost(ctx, status.Error(codes.Unknown, "transaction reply has no unique grpc-status"))
@@ -211,12 +217,32 @@ func (g *GRPCDirectRPCConnection) invokeTransaction(ctx context.Context, method 
 		if decoded, e := url.PathUnescape(message); e == nil {
 			message = decoded
 		}
-		return g.handleGRPCError(ctx, status.Error(codes.Code(code), message), headers, trailers, grpcCallAnswered)
+		answered := transactionStatus(codes.Code(code), message, statusBlock.Get(grpcStatusDetailsTrailer))
+		return g.handleGRPCError(ctx, answered.Err(), withoutStatusDetails(headers), trailers, grpcCallAnswered)
 	}
 	if !hasReply {
 		return nil, g.transactionReplyLost(ctx, status.Error(codes.Internal, "transaction reply has no message"))
 	}
 	return &DirectRPCResponse{Data: reply, Metadata: headers, StatusCode: http.StatusOK}, nil
+}
+
+// transactionStatus is the status a node ended a transaction call with: its grpc-status and
+// grpc-message, and the details of its grpc-status-details-bin when that is one google.rpc.Status of
+// the same code, as grpc-go reads the status of every other call (MAG-5129). handleGRPCError masks
+// the details as it masks any node's, and the raw block is never forwarded. Details that do not
+// read back, or name another code, are left off; the code and the message stand alone.
+func transactionStatus(code codes.Code, message string, details []string) *status.Status {
+	answered := status.New(code, message)
+	if len(details) != 1 {
+		return answered
+	}
+	var carried spb.Status
+	if err := protov2.Unmarshal([]byte(details[0]), &carried); err != nil || carried.GetCode() != int32(code) || len(carried.GetDetails()) == 0 {
+		return answered
+	}
+	withDetails := answered.Proto()
+	withDetails.Details = carried.GetDetails()
+	return status.FromProto(withDetails)
 }
 
 // grpcPoolTransport is the pooled connector's transport choice (chainproxy.GRPCConnector).

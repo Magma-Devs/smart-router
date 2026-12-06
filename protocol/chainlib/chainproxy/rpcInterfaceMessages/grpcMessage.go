@@ -206,12 +206,15 @@ func (ss ServerSource) AllExtensionsForType(typeName string) ([]*desc.FieldDescr
 	return exts, nil
 }
 
+// ReflectionSupport names a lookup the node answered Unimplemented: it serves no reflection. It logs
+// nothing: a node that serves no reflection is a supported configuration ("file" and "hybrid"), and
+// its callers decide what the failed lookup means and log that.
 func ReflectionSupport(err error) error {
 	if err == nil {
 		return nil
 	}
 	if stat, ok := status.FromError(err); ok && stat.Code() == codes.Unimplemented {
-		return utils.FormatError("server does not support the reflection API", err)
+		return utils.FormatErrorSilent("server does not support the reflection API", err)
 	}
 	return err
 }

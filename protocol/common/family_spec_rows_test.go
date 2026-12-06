@@ -22,7 +22,7 @@ import (
 
 // The family check (PRD §8.2 "Families", MAG-5607): until the switch deletes the family tables,
 // the error rows a chain gets from its spec, through every import, must give the verdicts the
-// family rows on main give it. Step 1 copied six family tables (stepOneFamilies) into their root
+// family rows on main give it. Step 1 copied six family tables (SpecRowFamilies) into their root
 // specs, and this keeps the two equal while both exist.
 //
 // Every comparison runs the router's own order (ClassifyInOrder) on the same reply twice: once with
@@ -44,40 +44,11 @@ import (
 // A row's class and reason are the validator's (cmd/specvalidate), not this check's. A difference
 // PRD §8.2 lets stand is declared in declaredDifferences.
 
-// stageDecidedRefusal stands for the router stage the ten Cosmos broadcast refusal rows become,
-// ahead of the spec rows (MAG-5606, decided 2026-11-29). ClassifyInOrder doesn't run that stage
-// yet; the check runs it, so it compares the order the router is to have.
-const stageDecidedRefusal Stage = 100
-
-// routerStageRow reports whether a family-table entry stays in router code by design, so no spec
-// row is expected for it:
-//   - the ten Cosmos broadcast refusal rows (cosmosTxRefusalRows), which the family table starts
-//     with: transport rows on JSON-RPC and gRPC too, and the decided stage ahead of the spec rows;
-//   - XRP's te[fmlr] catch-all, one of the four XRP rows PRD §5.5 keeps in code (the other three
-//     are xrpFirstRows, which run ahead of the spec rows and never reach this comparison).
-//
-// TestFamilyCheck_DeclaresExactlyTheRouterStageRows pins the count.
-func routerStageRow(family ChainFamily, mapping errorMapping) bool {
-	switch family {
-	case ChainFamilyCosmosSDK:
-		for _, refusal := range cosmosTxRefusalRows {
-			if mapping.Matcher == refusal.Matcher {
-				return true
-			}
-		}
-	case ChainFamilyXRP:
-		if regex, ok := mapping.Matcher.(messageRegexMatcher); ok {
-			return strings.Contains(regex.re.String(), xrplRejectionCode)
-		}
-	}
-	return false
-}
-
 // familiesNotYetInSpecs are the family tables on main that Step 1 did not move into lava-specs:
 // they arrived after the PRD's baseline (Tron #781, Stellar #784, Aptos #829). Their tables are not
 // compared against spec rows until a step moves them; a chain of theirs is still compared wherever a
 // spec gives it rows. TestFamilyCheck_EveryFamilyTableIsComparedOrDeclared fails, in the required
-// unit tests, when main gains a family table listed in neither this nor stepOneFamilies.
+// unit tests, when main gains a family table listed in neither this nor SpecRowFamilies.
 var familiesNotYetInSpecs = []ChainFamily{ChainFamilyTron, ChainFamilyStellar, ChainFamilyAptos}
 
 // interfaceTablesNotYetInSpecs are the family tables keyed by interface on main
@@ -128,201 +99,58 @@ func applyDeclaredDifferences(differences []string, declared map[string]string) 
 	return remaining, stale
 }
 
-// decidedRefusal is the verdict the decided refusal stage gives record, if one of the ten rows
-// matches the text the router's rows read (ClassifyRecord's message).
-func decidedRefusal(family ChainFamily, record ErrorRecord) (*RouterError, bool) {
-	if family != ChainFamilyCosmosSDK {
-		return nil, false
-	}
-	message := record.Text
-	code := record.Status
-	if ApiInterfaceToTransport(record.Interface) == TransportJsonRPC {
-		if bodyCode, ok := record.IntCode(); ok && bodyCode != 0 {
-			code = bodyCode
-		}
-		if record.Status != 0 && !IsSuccessStatus(record.Status) {
-			message = fmt.Sprintf("HTTP %d: %s", record.Status, message)
-		}
-	}
-	lowered := strings.ToLower(message)
-	for _, refusal := range cosmosTxRefusalRows {
-		if matchMapping(refusal.Matcher, code, message, lowered) {
-			return refusal.RouterError, true
-		}
-	}
-	return nil, false
-}
-
-// classifyWithPolicy is the router's order with the chain's policy, the decided refusal stage
-// included.
-func classifyWithPolicy(policy *spectypes.ErrorsSection, family ChainFamily, record ErrorRecord, ctx ReplyContext) Verdict {
-	if ctx.ConnectionError == nil && record.Status != httpTooManyRequests {
-		if refusal, ok := decidedRefusal(family, record); ok {
-			return Verdict{Stage: stageDecidedRefusal, RouterError: refusal}
-		}
-	}
-	return ClassifyInOrder(policy, family, record, ctx)
-}
-
-// effectivePolicy is what a chain's spec gives it after PRD §2.5, or why it runs on the router's
-// own rules instead.
+// effectivePolicy is what a chain's spec gives it after PRD §2.5, from the resolver the router and
+// the validator share (spectypes.ResolveErrors), or why it runs on the router's own rules instead.
 type effectivePolicy struct {
 	rows   []*spectypes.ErrorRow
 	shapes []*spectypes.ErrorShape
 	// writeRows is the chain's own write_rows, which is never inherited (§2.1).
 	writeRows []string
-	// fallback says why the chain runs on the router's own rules (§2.1, §5.6): its section, or a
-	// parent's, can't be read. Empty when it doesn't.
+	// fallback says why the chain runs on the router's own rules (§2.1, §5.6): its section, or one
+	// it inherits from, can't be a policy. Empty when it doesn't.
 	fallback string
-	// graphErrors are §2.5's: what the router refuses to resolve.
+	// graphErrors are §2.5's, the chain's own merge's: what the router refuses to resolve.
 	graphErrors []string
 }
 
-// resolveEffectivePolicy follows §2.5: the spec's new rows (ids no parent has) in file order, then
-// each parent's rows in the parents' order, a row the spec replaces by id in the parent row's
-// place and one it disables dropped; shapes the same way. "inherit": false drops the parents' rows
-// only. A diamond yields one copy at first occurrence. A section the router can't read, its own or
-// a parent's, puts the chain on the router's own rules.
-func resolveEffectivePolicy(index string, catalog map[string]spectypes.Spec, visiting map[string]bool) effectivePolicy {
-	spec, ok := catalog[index]
-	if !ok {
-		return effectivePolicy{}
-	}
-	if visiting[index] {
-		return effectivePolicy{graphErrors: []string{"import cycle through " + index}}
-	}
-	visiting[index] = true
-	defer delete(visiting, index)
-
+func resolveEffectivePolicy(index string, catalog map[string]spectypes.Spec) effectivePolicy {
+	section := spectypes.ResolveErrors(catalog, index)
 	var policy effectivePolicy
-	if spec.Errors != nil && !spec.Errors.Readable() {
-		if decodeErr := spec.Errors.DecodeError(); decodeErr != nil {
-			policy.fallback = fmt.Sprintf("%s's errors section can't be read: %v", index, decodeErr)
-		} else {
-			policy.fallback = fmt.Sprintf("%s's errors section can't be read (schema_version %d)", index, spec.Errors.SchemaVersion)
-		}
+	for _, graphError := range section.GraphErrors() {
+		policy.graphErrors = append(policy.graphErrors, graphError.String())
 	}
-	parents := make([]effectivePolicy, 0, len(spec.Imports))
-	for _, parent := range spec.Imports {
-		resolved := resolveEffectivePolicy(parent, catalog, visiting)
-		policy.graphErrors = append(policy.graphErrors, resolved.graphErrors...)
-		if resolved.fallback != "" && policy.fallback == "" {
-			policy.fallback = resolved.fallback
-		}
-		parents = append(parents, resolved)
+	if policy.fallback = unusableReason(catalog, index, section); policy.fallback != "" {
+		return policy
 	}
-	if policy.fallback != "" {
-		return effectivePolicy{fallback: policy.fallback, graphErrors: policy.graphErrors}
-	}
-
-	var ownRows []*spectypes.ErrorRow
-	var ownShapes []*spectypes.ErrorShape
-	if spec.Errors != nil {
-		ownRows, ownShapes, policy.writeRows = spec.Errors.Rows, spec.Errors.Shapes, spec.Errors.WriteRows
-	}
-	parentRows := make([][]*spectypes.ErrorRow, len(parents))
-	parentShapes := make([][]*spectypes.ErrorShape, len(parents))
-	for i, parent := range parents {
-		parentRows[i], parentShapes[i] = parent.rows, parent.shapes
-	}
-	rowID := func(row *spectypes.ErrorRow) string { return row.ID }
-	rowDisabled := func(row *spectypes.ErrorRow) bool { return row.Disabled }
-	shapeID := func(shape *spectypes.ErrorShape) string { return shape.ID }
-	shapeDisabled := func(shape *spectypes.ErrorShape) bool { return shape.Disabled }
-
-	var rowErrors, shapeErrors []string
-	policy.rows, rowErrors = mergeByID(index, "row", ownRows, parentRows, spec.Errors.Inherits(), rowID, rowDisabled)
-	policy.shapes, shapeErrors = mergeByID(index, "shape", ownShapes, parentShapes, true, shapeID, shapeDisabled)
-	policy.graphErrors = append(policy.graphErrors, rowErrors...)
-	policy.graphErrors = append(policy.graphErrors, shapeErrors...)
-
-	classes := map[string]string{}
-	for _, row := range policy.rows {
-		if row.Error == "" || row.Answer {
-			continue
-		}
-		class := row.Class + "/" + row.EffectiveReason()
-		if seen, ok := classes[row.Error]; ok && seen != class {
-			policy.graphErrors = append(policy.graphErrors, fmt.Sprintf("%s: %s has two classes in the chain's rows (%s and %s)", index, row.Error, seen, class))
-		}
-		classes[row.Error] = class
+	if section != nil {
+		policy.rows, policy.shapes, policy.writeRows = section.Rows, section.Shapes, section.WriteRows
 	}
 	return policy
 }
 
-// mergeByID is §2.5's merge for one list (rows or shapes), with its graph errors: a duplicate
-// local id, a disabling entry naming no inherited id, and an id two parents define differently
-// that the spec neither replaces nor disables. keepParents false ("inherit": false) keeps only the
-// spec's own items; the parents' ids still count for the checks.
-func mergeByID[T any](index, kind string, own []T, parents [][]T, keepParents bool, idOf func(T) string, disabledOf func(T) bool) ([]T, []string) {
-	var graphErrors []string
-	ownByID := map[string]T{}
-	disabled := map[string]bool{}
-	var ownLive []T
-	for _, item := range own {
-		id := idOf(item)
-		if _, dup := ownByID[id]; dup || disabled[id] {
-			graphErrors = append(graphErrors, fmt.Sprintf("%s: duplicate local %s id %s", index, kind, id))
-			continue
-		}
-		if disabledOf(item) {
-			disabled[id] = true
-			continue
-		}
-		ownByID[id] = item
-		ownLive = append(ownLive, item)
-	}
-	inherited := map[string]T{}
-	for _, list := range parents {
-		for _, item := range list {
-			id := idOf(item)
-			if first, ok := inherited[id]; ok {
-				_, replaced := ownByID[id]
-				if !replaced && !disabled[id] && !sameJSON(first, item) {
-					graphErrors = append(graphErrors, fmt.Sprintf("%s: two parents define %s %s differently; replace or disable it", index, kind, id))
-				}
-				continue
+// unusableReason is why index's effective section can't be a policy because of a section the router
+// can't read or resolve, one it inherits from or its own unreadable one, "" when none: the import a
+// failure comes through is followed to the spec whose own section fails.
+func unusableReason(catalog map[string]spectypes.Spec, index string, section *spectypes.ErrorsSection) string {
+	for depth := 0; section != nil && depth <= len(catalog); depth++ {
+		if !section.Readable() {
+			if decodeErr := section.DecodeError(); decodeErr != nil {
+				return fmt.Sprintf("%s's errors section can't be read: %v", index, decodeErr)
 			}
-			inherited[id] = item
+			return fmt.Sprintf("%s's errors section can't be read (schema_version %d)", index, section.SchemaVersion)
 		}
-	}
-	for id := range disabled {
-		if _, ok := inherited[id]; !ok {
-			graphErrors = append(graphErrors, fmt.Sprintf("%s: disables %s %s, which no parent gives", index, kind, id))
-		}
-	}
-	slices.Sort(graphErrors)
-	if !keepParents {
-		return ownLive, graphErrors
-	}
-	var merged []T
-	seen := map[string]bool{}
-	for _, item := range ownLive {
-		if _, isInherited := inherited[idOf(item)]; !isInherited {
-			merged = append(merged, item)
-			seen[idOf(item)] = true
-		}
-	}
-	for _, list := range parents {
-		for _, item := range list {
-			id := idOf(item)
-			if seen[id] || disabled[id] {
-				continue
+		failed := section.FailedImport()
+		if failed == "" {
+			// The chain's own graph errors are reported beside its rows; an import's put it on the
+			// router's own rules (spectypes.MergeErrorsSections).
+			if graphErrors := section.GraphErrors(); depth > 0 && len(graphErrors) > 0 {
+				return fmt.Sprintf("%s's rows can't be resolved: %s", index, graphErrors[0])
 			}
-			seen[id] = true
-			if replacement, ok := ownByID[id]; ok {
-				item = replacement
-			}
-			merged = append(merged, item)
+			return ""
 		}
+		index, section = failed, spectypes.ResolveErrors(catalog, failed)
 	}
-	return merged, graphErrors
-}
-
-func sameJSON(a, b any) bool {
-	left, errLeft := json.Marshal(a)
-	right, errRight := json.Marshal(b)
-	return errLeft == nil && errRight == nil && string(left) == string(right)
+	return ""
 }
 
 // probeContext is what a reply is compared under besides its record: the request's method and
@@ -476,7 +304,7 @@ func probeInputs(t *testing.T, family ChainFamily, rows []*spectypes.ErrorRow, a
 			addCode(json.Number(strconv.Itoa(*code)))
 		}
 		for _, text := range mappingTexts {
-			if routerStageRow(family, mapping) {
+			if RouterOwnedFamilyRow(family, mapping) {
 				addText(text)
 				continue
 			}
@@ -602,7 +430,7 @@ func familyRowDifferences(t *testing.T, catalog map[string]spectypes.Spec) []str
 		if !hasFamily {
 			family = ChainFamilyUnknown
 		}
-		resolved := resolveEffectivePolicy(index, catalog, map[string]bool{})
+		resolved := resolveEffectivePolicy(index, catalog)
 		for _, graphError := range resolved.graphErrors {
 			note("%s: PRD §2.5 graph error: %s", index, graphError)
 		}
@@ -612,7 +440,7 @@ func familyRowDifferences(t *testing.T, catalog map[string]spectypes.Spec) []str
 			note("%s: runs on the router's own rules, so its rows are not compared: %s", index, resolved.fallback)
 			continue
 		}
-		checked := slices.Contains(stepOneFamilies, family)
+		checked := slices.Contains(SpecRowFamilies, family)
 		if len(resolved.rows) == 0 && !checked {
 			continue
 		}
@@ -645,7 +473,7 @@ func familyRowDifferences(t *testing.T, catalog map[string]spectypes.Spec) []str
 			codes, texts, detailTexts := probeInputs(t, family, resolved.rows, apiInterface, reaches)
 			compare := func(record ErrorRecord, context probeContext, ctx ReplyContext) {
 				replies++
-				withRows := classifyWithPolicy(policy, family, record, ctx)
+				withRows := ClassifyInOrder(policy, family, record, ctx)
 				familyOnly := ClassifyInOrder(nil, family, record, ctx)
 				if verdictKey(withRows) != verdictKey(familyOnly) {
 					decidedBy := "the router"
@@ -685,7 +513,7 @@ func familyRowDifferences(t *testing.T, catalog map[string]spectypes.Spec) []str
 
 			// Every family row: where it decides a reply on main, a spec row decides it too.
 			for position, mapping := range chainErrorMappings[family] {
-				if routerStageRow(family, mapping) {
+				if RouterOwnedFamilyRow(family, mapping) {
 					continue
 				}
 				code, mappingTexts, _, ok := mappingInputs(t, mapping)
@@ -719,7 +547,7 @@ func familyRowDifferences(t *testing.T, catalog map[string]spectypes.Spec) []str
 						if familyOnly.Classified() != mapping.RouterError {
 							continue // an earlier row decides this reply on main; not this family row's
 						}
-						withRows := classifyWithPolicy(policy, family, record, ctx)
+						withRows := ClassifyInOrder(policy, family, record, ctx)
 						if withRows.Stage != StageSpecRow || withRows.TookIt != familyOnly.TookIt {
 							noteKeyed(fmt.Sprintf("%s|%s|family row %d", index, apiInterface, position),
 								"%s %s: the %s family's row %d (%s) has no spec row (for example %s, reply %s)",
@@ -929,7 +757,7 @@ func familyRowsAsSpecRows(t *testing.T, family ChainFamily, interfaces ...string
 	t.Helper()
 	var rows []*spectypes.ErrorRow
 	for position, mapping := range chainErrorMappings[family] {
-		if routerStageRow(family, mapping) {
+		if RouterOwnedFamilyRow(family, mapping) {
 			continue
 		}
 		row := &spectypes.ErrorRow{
@@ -1130,9 +958,16 @@ func TestFamilyCheck_TheCosmosRefusalRowsRunAheadOfTheSpecRows(t *testing.T) {
 	assert.Empty(t, familyRowDifferences(t, catalog))
 
 	refused := ErrorRecord{Interface: spectypes.APIInterfaceRest, Status: 400, Text: "cosmos tx refused: code 5, codespace bank: insufficient fee"}
-	verdict, ok := decidedRefusal(ChainFamilyCosmosSDK, refused)
-	require.True(t, ok)
-	assert.Equal(t, ClassifyInOrder(nil, ChainFamilyCosmosSDK, refused, ReplyContext{}).Classified(), verdict)
+	// A spec row that would read the checker's text never sees it: the stage decides first.
+	greedy := &spectypes.ErrorRow{
+		ID: "cosmossdk.greedy", Interface: spectypes.InterfaceList{spectypes.APIInterfaceRest},
+		Contains: "cosmos tx refused", Error: "CHAIN_COSMOS_GREEDY", Class: spectypes.ErrorClassC5, Source: "s",
+	}
+	policy := &spectypes.ErrorsSection{SchemaVersion: spectypes.ErrorsSchemaVersion, Rows: append([]*spectypes.ErrorRow{greedy}, rows...)}
+	verdict := ClassifyInOrder(policy, ChainFamilyCosmosSDK, refused, ReplyContext{})
+	assert.Equal(t, StageCosmosRefusal, verdict.Stage)
+	assert.Equal(t, ClassifyInOrder(nil, ChainFamilyCosmosSDK, refused, ReplyContext{}).Classified(), verdict.Classified(),
+		"the stage gives the verdict the family table, which opens with the same rows, gives a chain without spec rows")
 }
 
 func TestFamilyCheck_ADisabledSpecIsNotChecked(t *testing.T) {
@@ -1145,7 +980,7 @@ func TestFamilyCheck_DeclaresExactlyTheRouterStageRows(t *testing.T) {
 	declared := map[ChainFamily]int{}
 	for family, mappings := range chainErrorMappings {
 		for _, mapping := range mappings {
-			if routerStageRow(family, mapping) {
+			if RouterOwnedFamilyRow(family, mapping) {
 				declared[family]++
 			}
 		}
@@ -1173,12 +1008,12 @@ func TestEffectivePolicy_FollowsTheInheritanceOrder(t *testing.T) {
 		}
 		return out
 	}
-	assert.Equal(t, []string{"x.d:D", "x.a:A", "x.b:B2"}, ids(resolveEffectivePolicy("CHILD", catalog, map[string]bool{})))
-	assert.Equal(t, []string{"x.a:A", "x.b:B", "x.c:C"}, ids(resolveEffectivePolicy("MID", catalog, map[string]bool{})))
+	assert.Equal(t, []string{"x.d:D", "x.a:A", "x.b:B2"}, ids(resolveEffectivePolicy("CHILD", catalog)))
+	assert.Equal(t, []string{"x.a:A", "x.b:B", "x.c:C"}, ids(resolveEffectivePolicy("MID", catalog)))
 
 	inherit := false
 	catalog["CHILD"].Errors.Inherit = &inherit
-	assert.Equal(t, []string{"x.b:B2", "x.d:D"}, ids(resolveEffectivePolicy("CHILD", catalog, map[string]bool{})))
+	assert.Equal(t, []string{"x.b:B2", "x.d:D"}, ids(resolveEffectivePolicy("CHILD", catalog)))
 }
 
 // A section the router can't read puts its chain and every chain importing it on the router's own
@@ -1193,7 +1028,7 @@ func TestEffectivePolicy_AnUnreadableSectionFallsBackWithItsImporters(t *testing
 		"CHILD":  familyCheckSpec("CHILD", []string{"PARENT"}, []*spectypes.ErrorRow{familyCheckRow("c.y", 1, "Y")}),
 	}
 	for _, index := range []string{"PARENT", "CHILD"} {
-		policy := resolveEffectivePolicy(index, catalog, map[string]bool{})
+		policy := resolveEffectivePolicy(index, catalog)
 		assert.Contains(t, policy.fallback, "PARENT's errors section can't be read", index)
 		assert.Empty(t, policy.rows, index)
 	}
@@ -1203,7 +1038,7 @@ func TestEffectivePolicy_ReportsTheGraphErrors(t *testing.T) {
 	left := familyCheckSpec("LEFT", nil, []*spectypes.ErrorRow{familyCheckRow("x.shared", 1, "ONE")})
 	right := familyCheckSpec("RIGHT", nil, []*spectypes.ErrorRow{familyCheckRow("x.shared", 2, "TWO")})
 	child := familyCheckSpec("CHILD", []string{"LEFT", "RIGHT"}, []*spectypes.ErrorRow{{ID: "x.nothing", Disabled: true}})
-	policy := resolveEffectivePolicy("CHILD", map[string]spectypes.Spec{"LEFT": left, "RIGHT": right, "CHILD": child}, map[string]bool{})
+	policy := resolveEffectivePolicy("CHILD", map[string]spectypes.Spec{"LEFT": left, "RIGHT": right, "CHILD": child})
 	assert.Contains(t, policy.graphErrors, "CHILD: two parents define row x.shared differently; replace or disable it")
 	assert.Contains(t, policy.graphErrors, "CHILD: disables row x.nothing, which no parent gives")
 
@@ -1224,9 +1059,9 @@ func TestRegexSamplesMatchTheirPattern(t *testing.T) {
 // saying so.
 func TestFamilyCheck_EveryFamilyTableIsComparedOrDeclared(t *testing.T) {
 	for family := range chainErrorMappings {
-		compared, declared := slices.Contains(stepOneFamilies, family), slices.Contains(familiesNotYetInSpecs, family)
+		compared, declared := slices.Contains(SpecRowFamilies, family), slices.Contains(familiesNotYetInSpecs, family)
 		assert.True(t, compared != declared,
-			"the %s family table: list it in stepOneFamilies (its rows are in lava-specs) or familiesNotYetInSpecs (not yet), not both", family)
+			"the %s family table: list it in SpecRowFamilies (its rows are in lava-specs) or familiesNotYetInSpecs (not yet), not both", family)
 	}
 	for _, family := range familiesNotYetInSpecs {
 		assert.NotEmpty(t, chainErrorMappings[family], "%s is listed as not yet in lava-specs but has no family table on main", family)

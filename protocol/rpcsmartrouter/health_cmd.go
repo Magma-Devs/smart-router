@@ -281,6 +281,11 @@ func collectHealthProviders(args []string, includeBackup bool, inlineAuth common
 	if err := routersession.ValidateUniqueProviderNames(lists...); err != nil {
 		utils.FormatWarning("the router will REFUSE TO START on this config — probing it anyway", err)
 	}
+	// What boot does with the config's gRPC grpc-configs (MAG-5134), the same verdict
+	// (decideGRPCConfigs) over the same lists, backups included whether or not they are probed:
+	// each url it refuses or runs other than its config reads, each listener it does not start, and
+	// whether it starts at all. Every url is still probed.
+	reportGRPCConfigVerdict(lists, includeBackup)
 
 	var providers []healthProvider
 	for _, static := range lists {
@@ -294,6 +299,38 @@ func collectHealthProviders(args []string, includeBackup bool, inlineAuth common
 		}
 	}
 	return providers, nil
+}
+
+// reportGRPCConfigVerdict warns of what the router's boot does with the config's gRPC grpc-configs
+// (decideGRPCConfigs): a url it refuses, a url it runs other than its grpc-config reads. lists are
+// the provider lists read, the static one first, and the backup one when includeBackup; the backup
+// list is read here when it was not, since boot reads it.
+func reportGRPCConfigVerdict(lists [][]*routersession.RPCStaticProviderEndpoint, includeBackup bool) {
+	var static, backup []*routersession.RPCStaticProviderEndpoint
+	if len(lists) > 0 {
+		static = lists[0]
+	}
+	switch {
+	case includeBackup && len(lists) > 1:
+		backup = lists[1]
+	case !includeBackup && viper.IsSet(commonlib.BackupDirectRPCConfigName):
+		backup, _ = ParseStaticProviderEndpoints(viper.GetViper(), commonlib.BackupDirectRPCConfigName)
+	}
+	verdict := decideGRPCConfigs(static, backup)
+	for _, refusal := range verdict.refusals {
+		utils.FormatWarning("the router will refuse this gRPC node url for its grpc-config — probing it anyway", nil,
+			utils.LogAttr("chainID", refusal.ChainID),
+			utils.LogAttr("provider", refusal.Provider),
+			utils.LogAttr("url", refusal.URL),
+			utils.LogAttr("reason", refusal.Reason))
+	}
+	for _, warning := range verdict.warnings {
+		utils.FormatWarning("the router runs this gRPC node url other than its grpc-config reads", nil,
+			utils.LogAttr("chainID", warning.ChainID),
+			utils.LogAttr("provider", warning.Provider),
+			utils.LogAttr("url", warning.URL),
+			utils.LogAttr("reason", warning.Reason))
+	}
 }
 
 // runHealthProbes probes up to opts.concurrency providers at once and flattens their
@@ -561,6 +598,14 @@ func routerVerdict(v chainlib.NodeURLValidation, providerExcluded error) healthR
 	}
 	if len(v.ThrottledServices) > 0 {
 		reasons = append(reasons, "rate-limited or cut off by the deadline, not verified: "+strings.Join(v.ThrottledServices, ", "))
+	}
+	if v.Held != "" {
+		// Health verifies each provider on its own, and verification adds no definition to the chain's
+		// store, so this is the router's verdict on its first pass at boot. A later pass of the router
+		// reads the definitions its admitted urls of the chain gave (MAG-5134), and may then run these
+		// checks.
+		reasons = append(reasons, "held out of rotation, served only as a route's last url and never cached: no definition of the method these checks call ("+v.Held+
+			"), and health reads no other provider's; the router's first pass at boot holds the url too, and a later pass runs the checks with a definition an admitted url of the chain gave, if one has")
 	}
 	verdict.Reason = strings.Join(reasons, "; ")
 	return verdict

@@ -13,7 +13,7 @@ import (
 func TestRunReportsFindingsAndExitsOne(t *testing.T) {
 	dir := t.TempDir()
 	proposal := `{"proposal":{"specs":[{"index":"SOLANA","api_collections":[{"enabled":true,"collection_data":{"api_interface":"jsonrpc"}}],
-		"errors":{"schema_version":1,"rows":[{"id":"solana.a","interface":"jsonrpc","code":1,"error":"NODE_RATE_LIMITED","source":"s"}]}}]}}`
+		"errors":{"schema_version":1,"rows":[{"id":"solana.a","interface":"jsonrpc","code":1,"error":"NODE_RATE_LIMITED","source":"https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"}]}}]}}`
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "solana.json"), []byte(proposal), 0o600))
 	var stdout, stderr bytes.Buffer
 	require.Equal(t, 1, run([]string{"-json", dir}, &stdout, &stderr), stderr.String())
@@ -55,7 +55,7 @@ func TestRunOnAPathThatIsNotThereExitsTwo(t *testing.T) {
 func TestRunReadsPastAFileThatDoesNotDecode(t *testing.T) {
 	dir := t.TempDir()
 	proposal := `{"proposal":{"specs":[{"index":"SOLANA","api_collections":[{"enabled":true,"collection_data":{"api_interface":"jsonrpc"}}],
-		"errors":{"schema_version":1,"rows":[{"id":"solana.a","interface":"jsonrpc","code":1,"error":"NODE_RATE_LIMITED","source":"s"}]}}]}}`
+		"errors":{"schema_version":1,"rows":[{"id":"solana.a","interface":"jsonrpc","code":1,"error":"NODE_RATE_LIMITED","source":"https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"}]}}]}}`
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "solana.json"), []byte(proposal), 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "ethereum.json"), []byte(`{"proposal": {"specs": [`), 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "array.json"), []byte(`[1, 2]`), 0o600))
