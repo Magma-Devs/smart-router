@@ -1,6 +1,8 @@
 package chainlib
 
 import (
+	"encoding/json"
+
 	types "github.com/magma-Devs/smart-router/types/spec"
 )
 
@@ -21,10 +23,12 @@ func GetStateful(chainMessage ChainMessageForSend) uint32 {
 }
 
 // BatchElement is one request of a JSON-RPC or Tendermint RPC batch as the parser read it: whether
-// the spec makes it a write, and the add-on its method's collection needs, "" for none.
+// the spec makes it a write, the add-on its method's collection needs ("" for none), and its id as
+// the client wrote it, nil for a request with none (a notification, a null member).
 type BatchElement struct {
 	Write bool
 	AddOn string
+	ID    json.RawMessage
 }
 
 // BatchElements is a JSON-RPC or Tendermint RPC batch's requests as the parser read them when it

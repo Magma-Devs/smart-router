@@ -1,6 +1,7 @@
 package chainlib
 
 import (
+	"encoding/json"
 	"net/http"
 	"testing"
 
@@ -39,16 +40,24 @@ func TestBatchElements_TheParserRecordsEachRequestOfABatch(t *testing.T) {
 	t.Run("jsonrpc", func(t *testing.T) {
 		parser := parserFor(t, "ETH1", spectypes.APIInterfaceJsonRPC)
 		message := parse(t, parser, `[{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]},`+
-			`{"jsonrpc":"2.0","id":2,"method":"eth_sendRawTransaction","params":["0x01"]},`+
+			`{"jsonrpc":"2.0","id":"w2","method":"eth_sendRawTransaction","params":["0x01"]},`+
 			`{"jsonrpc":"2.0","id":3,"method":"debug_traceTransaction","params":["0x5f2bb6b8d2d4fb3e2f69c2b6b0f4f5f2bb6b8d2d4fb3e2f69c2b6b0f4f5f2bb6"]},`+
-			`null]`)
+			`null,`+
+			`{"jsonrpc":"2.0","method":"eth_sendRawTransaction","params":["0x01"]},`+
+			`{"jsonrpc":"2.0","id":null,"method":"eth_chainId","params":[]},`+
+			`{"jsonrpc":"2.0","id":7,"method":"eth_noSuchMethod","params":[]}]`)
 		elements, ok := BatchElements(message)
 		require.True(t, ok)
-		require.Len(t, elements, 4, "one for each member, the null one included")
-		require.Equal(t, BatchElement{Write: false, AddOn: ""}, elements[0])
-		require.Equal(t, BatchElement{Write: true, AddOn: ""}, elements[1])
-		require.Equal(t, BatchElement{Write: false, AddOn: "debug"}, elements[2])
+		require.Len(t, elements, 7, "one for each member, the null one included")
+		require.Equal(t, BatchElement{Write: false, AddOn: "", ID: json.RawMessage(`1`)}, elements[0])
+		require.Equal(t, BatchElement{Write: true, AddOn: "", ID: json.RawMessage(`"w2"`)}, elements[1], "the id as the client wrote it")
+		require.Equal(t, BatchElement{Write: false, AddOn: "debug", ID: json.RawMessage(`3`)}, elements[2])
 		require.False(t, elements[3].Write, "a null member is no write")
+		require.Nil(t, elements[3].ID, "a null member has no id")
+		require.True(t, elements[4].Write)
+		require.Nil(t, elements[4].ID, "a notification has no id")
+		require.Equal(t, json.RawMessage(`null`), elements[5].ID, "an id written null is an id")
+		require.Equal(t, BatchElement{Write: false, AddOn: "", ID: json.RawMessage(`7`)}, elements[6], "a method the spec does not declare is no write")
 
 		protocolMessage := NewProtocolMessage(message, nil, nil, "", "")
 		throughProtocolMessage, ok := BatchElements(protocolMessage)
@@ -66,6 +75,6 @@ func TestBatchElements_TheParserRecordsEachRequestOfABatch(t *testing.T) {
 		message := parse(t, parser, `[{"jsonrpc":"2.0","id":1,"method":"status","params":{}},{"jsonrpc":"2.0","id":2,"method":"broadcast_tx_sync","params":{"tx":"dHg="}}]`)
 		elements, ok := BatchElements(message)
 		require.True(t, ok)
-		require.Equal(t, []BatchElement{{Write: false}, {Write: true}}, elements)
+		require.Equal(t, []BatchElement{{Write: false, ID: json.RawMessage(`1`)}, {Write: true, ID: json.RawMessage(`2`)}}, elements)
 	})
 }

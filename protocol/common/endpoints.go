@@ -48,10 +48,20 @@ const (
 	TX_HASH_HEADER_NAME = "Router-Tx-Hash"
 	// WRITE_REPLY_PER_REQUEST names the shape of the router's own reply to a JSON-RPC or Tendermint
 	// RPC batch that holds a write (MAG-5232): a batch reply, each request with an id answered under
-	// its id by its kind, a write with the outcome reply and a read with the router's no-answer error.
-	// No reply carries the value: a router source that declares it is a build that answers a batch so,
-	// which a test suite reading this file can tell apart from one that does not.
+	// its id by its kind, a write with the outcome reply and a read with the router's no-answer error,
+	// for a batch within the limit WRITE_BATCH_REPLY_LIMIT names. No reply carries the value: a router
+	// source that declares it is a build that answers a batch so, which a test suite reading this file
+	// can tell apart from one that does not.
 	WRITE_REPLY_PER_REQUEST = "per-request"
+	// WRITE_BATCH_REPLY_LIMIT names the limit on that batch reply (MAG-5939): a batch of more requests
+	// than --max-batch-request-size, or, when that is not set, than 1,000 on JSON-RPC and 10 on
+	// Tendermint RPC (chainlib.RouterBatchReplyLimit), gets an array of one object, under the id of its
+	// first write that has one, with the write's outcome reply, or, when no write has an id, under the
+	// id of its first request that has one, with that request's reply. A batch with no request that has
+	// an id gets no body at any size. No reply carries the value: a router source that declares it is a
+	// build that answers a batch so, which a test suite reading this file can tell apart from one that
+	// does not.
+	WRITE_BATCH_REPLY_LIMIT = "node-batch-limit"
 	// WRITE_ANSWER_FORWARDED_ALLOWLIST names the rule that reads a JSON-RPC or Tendermint RPC write
 	// copy's reply under a status other than a 2xx, 401, 402, 403 and 429 (MAG-5232): it is the node's
 	// answer, which goes back as it came, only when the registry flags its verdict
