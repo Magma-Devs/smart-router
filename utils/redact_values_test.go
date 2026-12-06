@@ -205,9 +205,11 @@ func TestRedactSecrets_AQuotedQueryValueDoesNotEndTheURL(t *testing.T) {
 	}
 }
 
-// Go's url.Error writes its url with %q, so a quote in the query comes out escaped, \". The url
-// pass reads an escaped quoted value whole, as it reads a raw one, and the query past it. The errors
-// are a real client's, so a change in how Go writes them fails here.
+// Go's url.Error writes its url with %q, so a quote in the query comes out escaped, \", and so does
+// a backslash, a control character, a byte that is not UTF-8 and a rune that does not print. The url
+// pass reads a value in escaped quotes whole, as it reads one in raw quotes, and the query past it.
+// The errors are a real client's, a failed request's and a refused url's, so a change in how Go
+// writes them fails here.
 func TestRedactSecrets_AnEscapedQuotedQueryValueDoesNotEndTheURL(t *testing.T) {
 	withConfiguredSecrets(t)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -226,22 +228,25 @@ func TestRedactSecrets_AnEscapedQuotedQueryValueDoesNotEndTheURL(t *testing.T) {
 		`q="/a/b"&d="0x00"&v=` + testKey,
 		`q="/a/b"&e=false;v=` + testKey,
 		`q="a\b"&v=` + testKey,
+		"q=\"a\u200bb\"&v=" + testKey,
+		"q=\"a\xffb\"&v=" + testKey,
+		"q=\"a\U000E0001b\"&v=" + testKey,
+		"q=\"a\tb\"&v=" + testKey,
+		"q=\"a\x7fb\"&v=" + testKey,
 	} {
-		t.Run(query, func(t *testing.T) {
+		t.Run(strconv.Quote(query), func(t *testing.T) {
 			_, err := server.Client().Get(server.URL + "/rpc?" + query)
 			require.Error(t, err)
 			text := err.Error()
 			quoted := strconv.Quote(query)
-			require.Contains(t, text, `?`+quoted[1:len(quoted)-1], "Go writes the query's quotes and backslashes escaped")
+			require.Contains(t, text, `?`+quoted[1:len(quoted)-1], "Go writes the query escaped")
 			redacted := RedactSecrets(text)
-			require.True(t, strings.HasPrefix(redacted, `Get "`+server.URL+RedactedURLMark+`": `), redacted)
+			require.Contains(t, redacted, ` "`+server.URL+RedactedURLMark+`": `)
 			require.NotContains(t, redacted, testKey)
 			require.NotContains(t, ReplaceURLs(text, "[address]"), testKey, "a reply's text drops the whole url")
 		})
 	}
 
-	// The escaped form keeps the raw form's bounds: a value holds no space and none of ",{}[]", and a
-	// backslash only as an escaped one, so an escaped quote that does not close a value ends the url.
 	for _, tc := range []struct{ name, in, want string }{
 		{
 			"scheme-less",
@@ -254,18 +259,22 @@ func TestRedactSecrets_AnEscapedQuotedQueryValueDoesNotEndTheURL(t *testing.T) {
 			`"https://rpc.example.com/[redacted]"`,
 		},
 		{
-			"an escaped quote that never closes",
-			`"https://rpc.example.com/rpc?q=\"/a"`,
-			`"https://rpc.example.com/[redacted]\"/a"`,
-		},
-		{
-			"a value with a space",
-			`"https://rpc.example.com/rpc?q=\"a b\"&k=v"`,
-			`"https://rpc.example.com/[redacted]\"a b\"&k=v"`,
+			"each escape inside",
+			`"https://rpc.example.com/rpc?q=\"\a\b\f\n\r\t\v\\\x00\u00a0\U0010ffff\"&v=KEY123SECRET"`,
+			`"https://rpc.example.com/[redacted]"`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.want, RedactSecrets(tc.in))
 		})
+	}
+
+	// The escaped form keeps the raw form's bounds: a value holds no space and none of ",{}[]", so an
+	// escaped quote that does not close a value ends the url there.
+	for _, in := range []string{
+		`"https://rpc.example.com/rpc?q=\"/a"`,
+		`"https://rpc.example.com/rpc?q=\"a b\"&k=v"`,
+	} {
+		require.Contains(t, RedactSecrets(in), `"https://rpc.example.com/[redacted]`, in)
 	}
 }

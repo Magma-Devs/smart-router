@@ -20,12 +20,10 @@ import (
 //     after it, or none at all.
 //   - For the head alone, a place inside a run with no anchor from the run's start up to it also
 //     will do: a url match that reaches across it starts in the scheme or host before it, which
-//     the url pass keeps (RedactURL, redactSchemeLessURLAt), so the text before the place redacts to
-//     the start of the whole text's redaction.
+//     RedactURL keeps, so the text before the place redacts to the start of the whole text's
+//     redaction.
 //   - Either way, no registered value's form (secretRedactor.covers) and no "[redacted]" mark may run
 //     across the place (cutClear).
-//   - A part is redacted with the byte before it (redactPart): the url pass reads the byte before a
-//     scheme-less match (redactSchemeLessURLAt), and a place can sit right after that byte.
 //
 // Redaction shortens a part (a url collapses to its host) or lengthens it (a mark is longer than a
 // short value), so a part grows past further places until its redaction is as long as its window
@@ -108,7 +106,7 @@ func headPart(r *secretRedactor, msg string, head, limit int) (string, bool, int
 		if next < 0 {
 			break
 		}
-		front += redactPart(r, msg, p, next)
+		front += redactSecretsWith(r, msg[p:next])
 		p = next
 	}
 	if len(front) > head {
@@ -125,7 +123,7 @@ func headPart(r *secretRedactor, msg string, head, limit int) (string, bool, int
 		if place < 0 {
 			break
 		}
-		f := front + redactPart(r, msg, p, place)
+		f := front + redactSecretsWith(r, msg[p:place])
 		best, used = f, place
 		if len(f) > head {
 			return f[:runeStartAtOrBefore(f, head)], true, place
@@ -136,7 +134,7 @@ func headPart(r *secretRedactor, msg string, head, limit int) (string, bool, int
 		// The last split byte before where the window ends is a split point too.
 		for j := min(limit, p+head+1-len(front)) - 1; j >= p; j-- {
 			if cutClass[msg[j]]&cutSplit != 0 && !r.covers(msg, j) {
-				best, used = front+redactPart(r, msg, p, j+1), j+1
+				best, used = front+redactSecretsWith(r, msg[p:j+1]), j+1
 				break
 			}
 		}
@@ -168,14 +166,14 @@ func tailPart(r *secretRedactor, msg string, tail, floor int) (string, bool, int
 		if prev < 0 {
 			break
 		}
-		back = redactPart(r, msg, prev, q) + back
+		back = redactSecretsWith(r, msg[prev:q]) + back
 		q = prev
 	}
 	if len(back) < tail {
 		// The first split byte inside the window is a split point too: the place before it.
 		for j := max(floor, q-(tail-len(back))); j < q; j++ {
 			if cutClass[msg[j]]&cutSplit != 0 && !r.covers(msg, j) {
-				back = redactPart(r, msg, j, q) + back
+				back = redactSecretsWith(r, msg[j:q]) + back
 				q = j
 				break
 			}
@@ -187,16 +185,6 @@ func tailPart(r *secretRedactor, msg string, tail, floor int) (string, bool, int
 	// As for the head: the whole cut's tail can be up to a rune's length short of tail.
 	back = back[len(back)-min(len(back), max(0, tail-utf8.UTFMax+1)):]
 	return back[runeStartAtOrAfter(back, 0):], false, q
-}
-
-// redactPart is msg[from:to] redacted as a part of msg: the url pass reads the byte before a match
-// (redactSchemeLessURLAt), and for a match at the part's start that byte is msg's, before the part.
-func redactPart(r *secretRedactor, msg string, from, to int) string {
-	var before byte
-	if from > 0 {
-		before = msg[from-1]
-	}
-	return redactSecretsAfter(r, before, msg[from:to])
 }
 
 // wholeRunesEnd returns s without a rune its end cuts short.

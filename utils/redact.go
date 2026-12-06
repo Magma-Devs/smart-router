@@ -42,10 +42,15 @@ const (
 // is the next key's, which a quoted value must not reach, or a redacted JSON body would lose that key.
 //
 // The same value with its quotes escaped, `=\"…\"`, is read whole too, as Go's url.Error writes its
-// url with %q. It keeps the raw form's bounds, and holds a backslash only as an escaped one ("\\"),
-// as %q writes it, so it ends at the first escaped quote. An escaped quote followed by a "," or a
-// brace opens no value either, so a JSON string that holds JSON keeps its keys.
-const queryChar = `(?:="[^"\s,{}\[\]]*"|=\\"(?:[^"\\\s,{}\[\]]|\\\\)*\\"|[^` + queryStop + `])`
+// url with %q. It keeps the raw form's bounds, and holds a backslash only in an escape %q writes
+// (escapedQuoteValueChar), so it ends at the first escaped quote. An escaped quote followed by a ","
+// or a brace opens no value either, so a JSON string that holds JSON keeps its keys.
+const queryChar = `(?:="[^"\s,{}\[\]]*"|=\\"` + escapedQuoteValueChar + `*\\"|[^` + queryStop + `])`
+
+// escapedQuoteValueChar is one character of a value in escaped quotes: a byte the raw form takes,
+// other than a backslash, or an escape %q writes: \\, \a, \b, \f, \n, \r, \t, \v, \xHH, \uHHHH or
+// \UHHHHHHHH. None of them holds a split byte (cutSplit).
+const escapedQuoteValueChar = `(?:[^"\\\s,{}\[\]]|\\[\\abfnrtv]|\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}|\\U[0-9a-fA-F]{8})`
 
 // urlInText matches a scheme-qualified url inside arbitrary text. Anchoring on
 // "://" keeps prose and scheme-less identifiers — a host:port listen address, a
@@ -59,49 +64,9 @@ var escapedURLInText = regexp.MustCompile(`[a-zA-Z][a-zA-Z0-9+.\-]*:\\/\\/(?:[^`
 
 // schemeLessURLInText matches a credential-bearing scheme-less node url while
 // requiring a recognizable host. That keeps ordinary prose, provider names,
-// provider addresses and bare host:port values untouched.
+// provider addresses and bare host:port values untouched. A gRPC method path,
+// "/pkg.Service/Method", reads as one too, and its method is redacted.
 var schemeLessURLInText = regexp.MustCompile(`\b(?:(?:localhost|(?:[a-zA-Z0-9-]+\.)+[a-zA-Z0-9-]+)(?::[0-9]+)?|[a-zA-Z0-9-]+:[0-9]+)(?:[/#][^` + urlStop + `?]*(?:\?` + queryChar + `*)?|\?` + queryChar + `+)`)
-
-// grpcMethodName is a gRPC method's full name, "pkg.v1.Service/Method", as schemeLessURLInText
-// matches it after the "/" a gRPC path starts with: a dotted package that starts lowercase, a service
-// that starts with a capital, and a single method segment that starts with a capital and holds
-// letters and "_" only, with nothing after it but a sentence's "." or ":".
-var grpcMethodName = regexp.MustCompile(`^[a-z][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*\.[A-Z][A-Za-z0-9_]*/[A-Z][A-Za-z_]*[.:]?$`)
-
-// redactSchemeLessURLs is the scheme-less url pass: each schemeLessURLInText match in s, rewritten
-// with RedactURL (redactSchemeLessURLAt). before is the byte before s in a longer text, 0 for none.
-func redactSchemeLessURLs(before byte, s string) string {
-	matches := schemeLessURLInText.FindAllStringIndex(s, -1)
-	if len(matches) == 0 {
-		return s
-	}
-	var b strings.Builder
-	b.Grow(len(s))
-	last := 0
-	for _, m := range matches {
-		b.WriteString(s[last:m[0]])
-		b.WriteString(redactSchemeLessURLAt(before, s, m[0], m[1]))
-		last = m[1]
-	}
-	b.WriteString(s[last:])
-	return b.String()
-}
-
-// redactSchemeLessURLAt is RedactURL for the schemeLessURLInText match s[start:end], or the match as it
-// is when it is a gRPC method's full name (grpcMethodName) right after a "/", the path a gRPC node
-// writes in its message ("Method /pkg.v1.Service/Method is not allowed"), so the message still says
-// which method it was about. The choice reads the match and the one byte before it: s[start-1], or
-// before for a match at the start of s. CutMiddleRedacted can cut a text right after that "/", so it
-// passes each part the byte before it (redactPart).
-func redactSchemeLessURLAt(before byte, s string, start, end int) string {
-	if start > 0 {
-		before = s[start-1]
-	}
-	if before == '/' && grpcMethodName.MatchString(s[start:end]) {
-		return s[start:end]
-	}
-	return RedactURL(s[start:end])
-}
 
 // RedactURL reduces one url to scheme://host[:port]. Upstream vendors carry the
 // api key in the userinfo, the path (".../v2/<key>") or the query
@@ -180,13 +145,6 @@ func RedactSecrets(s string) string {
 // redactSecretsWith is RedactSecrets with the registered values r holds, so the parts of one text
 // that CutMiddleRedacted redacts apart all see the same values.
 func redactSecretsWith(r *secretRedactor, s string) string {
-	return redactSecretsAfter(r, 0, s)
-}
-
-// redactSecretsAfter is redactSecretsWith for s, a part of a longer text that follows the byte before
-// (0 for none): the scheme-less url pass reads the byte before a match (redactSchemeLessURLAt), and
-// for a match at the start of s that byte is before.
-func redactSecretsAfter(r *secretRedactor, before byte, s string) string {
 	s = r.replace(s)
 	if !strings.ContainsAny(s, "/?#") {
 		return s
@@ -197,7 +155,7 @@ func redactSecretsAfter(r *secretRedactor, before byte, s string) string {
 			redacted = escapedURLInText.ReplaceAllStringFunc(redacted, redactEscapedURL)
 		}
 		redacted = urlInText.ReplaceAllStringFunc(redacted, RedactURL)
-		redacted = redactSchemeLessURLs(before, redacted)
+		redacted = schemeLessURLInText.ReplaceAllStringFunc(redacted, RedactURL)
 	}
 	if strings.Contains(redacted, RedactedURLMark+RedactedMark) {
 		redacted = repeatedURLMark.ReplaceAllString(redacted, RedactedURLMark)
