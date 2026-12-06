@@ -1209,7 +1209,7 @@ stage decided (`Verdict.Stage`):
 
 | Stage | PRD step | What decides |
 |---|---|---|
-| `no_reply` | 1 | a connection-level fault the caller found (`DetectConnectionError`, `DetectConnectionErrorInReplyText`); a reply's text names none when it is an application's text (a failed `abci_query`'s log) or CometBFT's answer to an event query it could not read, which quotes the query (`compile <condition>: …`, `parse error near …`); a batch that holds either is not read for one, its other elements included |
+| `no_reply` | 1 | a connection-level fault the caller found (`DetectConnectionError`, `DetectConnectionErrorInReplyText`); a reply's text names none when it is an application's text (a failed `abci_query`'s log) or CometBFT's answer to the request as the caller sent it, which may quote the request (the CometBFT request rows giving `USER_INVALID_PARAMS`, one list for both: v1.0's `order_by` sentence ends with the value sent, a query that does not parse or compile quotes the query, evidence that does not validate can quote the evidence); a batch that holds either is not read for one, its other elements included |
 | `write_row` | 2 | on a write copy, once the chain's `write_rows` names the interface, its success and duplicate rows (`write: took_it`); a success row with `at` reads the body under any status, a plain success beats a duplicate; `Verdict.TookIt` |
 | `status` | 3 | HTTP 429 → `NODE_RATE_LIMITED`, whatever the body, on every interface; on gRPC RESOURCE_EXHAUSTED the chain's over-limit row (`class: C2, reason: over_limit`) first |
 | `xrp_first` | 4.1 | the router-owned XRP rows that come first: `tooBusy`/`slowDown`, `tefALREADY`, `noPermission`/`forbidden` (`xrpFirstRows`) |

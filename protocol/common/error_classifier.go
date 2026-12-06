@@ -413,10 +413,8 @@ var nodeosRESTRows = []errorMapping{
 }
 
 // nodeosMessage matches nodeos's message for an exception under status: the whole of the text the REST
-// reader takes from the body's "message" (extractErrorMessage), in any case. nodeos writes one fixed
-// message per exception, so the same words inside any other text are not nodeos's. The REST readers
-// pass that text as it is: no reader writes "HTTP <status>: " ahead of a REST reply's message, which
-// only the JSON-RPC readers do.
+// reader takes from the body's "message" (extractErrorMessage), in any case, and nothing else. nodeos
+// writes one fixed message per exception, so the same words inside any other text are not nodeos's.
 func nodeosMessage(status int, message string) ErrorMatcher {
 	return nodeosMessageMatcher{status: status, message: message}
 }
@@ -648,7 +646,7 @@ func onlyWhereEVMJSONRPC(m ErrorMatcher) ErrorMatcher {
 // mutated, so ClassifyError can read it lock-free on the hot path. Any future
 // dynamic registration must add explicit synchronisation.
 var genericErrorMappings = map[TransportType][]errorMapping{
-	TransportJsonRPC: {
+	TransportJsonRPC: slices.Concat([]errorMapping{
 		// --- Code-based matchers first (more precise than substring matching) ---
 
 		// Standard JSON-RPC 2.0 codes
@@ -690,33 +688,13 @@ var genericErrorMappings = map[TransportType][]errorMapping{
 		{cometBFTSubscribeRefusal(`max_subscriptions_per_client \d+ reached`), RouterErrorNodeSubscriptionLimit},
 		{cometBFTSubscribeRefusal(`already subscribed`), RouterErrorNodeSubscriptionLimit},
 		{cometBFTSubscribeRefusal(`max_subscription_clients \d+ reached`), RouterErrorNodeSubscriptionCapacity},
-		// A request CometBFT cannot serve as asked (rpc/core, the same sentences in v0.37,
-		// v0.38 and v1.0). A height below 1, negative bounds, a page below 1, an order_by, a search
-		// query that is too long or does not parse, and evidence that does not validate are wrong on
-		// every node: the caller's mistake, answered by the first node and blamed on none. A
-		// blockchain range is clamped to this node's base and height before its bounds are compared,
+		// A request CometBFT cannot serve as asked: wrong on every node, the caller's mistake, answered
+		// by the first node and blamed on none (cometBFTRequestRows, which DetectConnectionErrorInReplyText
+		// reads too). Evidence the node could not store stays NODE_INTERNAL_ERROR below.
+	}, cometBFTRequestRows, []errorMapping{
+		// A blockchain range is clamped to this node's base and height before its bounds are compared,
 		// and a page is counted from this node's own index, so another node may serve either: data
-		// scope, asked elsewhere and blamed on none. Evidence the node could not store stays
-		// NODE_INTERNAL_ERROR below.
-		{cometBFTInternalError(`height must be greater than 0, but got -?\d+`), RouterErrorUserInvalidParams},
-		{cometBFTInternalError(`heights must be non-negative`), RouterErrorUserInvalidParams},
-		{cometBFTInternalError(`page should be within \[1, \d+\] range, given (?:0|-\d+)\b`), RouterErrorUserInvalidParams},
-		{cometBFTInternalError("(?:expected order_by to be either `asc` or `desc` or empty|invalid order_by: expected )"), RouterErrorUserInvalidParams},
-		{cometBFTInternalError(`maximum query length exceeded`), RouterErrorUserInvalidParams},
-		{cometBFTInternalError(`(?:failed to parse query: )?(?:offset \d+: |invalid input (?s:.) at offset \d+)`), RouterErrorUserInvalidParams},
-		// The same mistake as v0.37 words it: its query parser (libs/pubsub/query, a PEG parser)
-		// starts its error on a line of its own, behind subscribe's "failed to parse query: ", and
-		// bare from tx_search and block_search.
-		{cometBFTInternalError(`(?:failed to parse query: )?\nparse error near `), RouterErrorUserInvalidParams},
-		// A condition that does not compile (v0.38 on), behind subscribe's "failed to parse query: " as
-		// well. The condition quotes its string as the caller sent it, and a string may hold any
-		// character, a line break included.
-		{cometBFTInternalError(`(?:failed to parse query: )?compile (?s:.*): (?:missing argument for|unknown argument type|invalid op/arg combination)`), RouterErrorUserInvalidParams},
-		{cometBFTInternalError(`(?:no evidence was provided|evidence\.ValidateBasic failed: |failed to add evidence: Invalid evidence: )`), RouterErrorUserInvalidParams},
-		// A tx_search whose tx.hash is not hex (state/txindex/kv lookForHash), and a genesis_chunked
-		// chunk past the last one: every node of the chain answers both the same.
-		{cometBFTInternalError(`error during searching for a hash in the query: encoding/hex: `), RouterErrorUserInvalidParams},
-		{cometBFTInternalError(`there are \d+ chunks, -?\d+ is invalid`), RouterErrorUserInvalidParams},
+		// scope, asked elsewhere and blamed on none.
 		{cometBFTInternalError(`min height \d+ can't be greater than max height \d+`), RouterErrorChainDataNotAvailable},
 		{cometBFTInternalError(`page should be within \[1, \d+\] range, given \d+`), RouterErrorChainDataNotAvailable},
 		// A node's answer about its own configuration or what it keeps (rpc/core and state, the same
@@ -944,7 +922,7 @@ var genericErrorMappings = map[TransportType][]errorMapping{
 		{onlyWhereEVMJSONRPC(CodeEquals(-32000)), RouterErrorNodeServerError},
 
 		// HTTP status matchers are appended by init() via httpStatusMessageMappings()
-	},
+	}),
 
 	TransportREST: {
 		// ORDER IS THE CONTRACT HERE. First match wins, so the rows are arranged
@@ -1975,12 +1953,12 @@ func detectConnectionErrorFromString(msg string) *RouterError {
 // An application's own text (applicationText) is never read as a connection fault: a failed
 // abci_query's log can say anything, and the results manager reads this ahead of ClassifyError, so
 // a log that names a connection fault would name the endpoint's connection in relay_end and in the
-// node-error log while the sender's verdict blames nobody. Nor is CometBFT's answer to an event query
-// it could not read (cometBFTQuotesTheQuery): it quotes the query, which is the request's own text,
-// and the rows give it their verdict. Either one in a batch keeps the whole batch from being read for
-// a connection fault, its other elements included.
+// node-error log while the sender's verdict blames nobody. Nor is CometBFT's answer to the request as
+// the caller sent it (cometBFTAnswersTheRequest): it may quote the request, and the rows give it their
+// verdict. Either one in a batch keeps the whole batch from being read for a connection fault, its
+// other elements included.
 func DetectConnectionErrorInReplyText(text string) *RouterError {
-	if applicationText(text) || cometBFTQuotesTheQuery(text) {
+	if applicationText(text) || cometBFTAnswersTheRequest(text) {
 		return nil
 	}
 	msg := strings.ToLower(text)

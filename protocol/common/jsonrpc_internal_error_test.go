@@ -274,3 +274,48 @@ func TestDetectConnectionErrorInReplyText_ABatchHoldingAQueryAnswer(t *testing.T
 	application := ABCIQueryFailureMessage("sdk", 6, "unknown request")
 	require.Nil(t, DetectConnectionErrorInReplyText(application+",-,"+other), "the same as for an application's text")
 }
+
+// Every CometBFT answer to the request as the caller sent it (cometBFTRequestSentences) is the
+// caller's (USER_INVALID_PARAMS), and none is read for a connection fault, alone, under the URI GET's
+// 500 or as a batch element, whatever the request it quotes says. One answer per sentence, and every
+// sentence has one, so a sentence added to the list is held to both.
+func TestCometBFTRequestAnswersNameNoConnectionFault(t *testing.T) {
+	const words = "connection refused"
+	answers := []string{
+		"height must be greater than 0, but got 0",
+		"heights must be non-negative",
+		"page should be within [1, 3] range, given 0",
+		"expected order_by to be either `asc` or `desc` or empty",
+		"invalid order_by: expected `asc`, `desc` or ``, but got " + words,
+		"maximum query length exceeded",
+		"offset 9: got TNumber, wanted TTag",
+		"failed to parse query: invalid input ! at offset 4",
+		"\nparse error near value (line 1 symbol 13 - line 1 symbol 40):\n\"'" + words + "\"\n",
+		"failed to parse query: compile tm.event > '" + words + "': invalid op/arg combination (>, string)",
+		"no evidence was provided",
+		"evidence.ValidateBasic failed: invalid conflicting light block: header belongs to another chain \"" + words + "\", not \"chain-1\"",
+		"failed to add evidence: Invalid evidence: header belongs to another chain \"" + words + "\", not \"chain-1\". Evidence: LightClientAttackEvidence{}",
+		"error during searching for a hash in the query: encoding/hex: invalid byte: U+007A 'z'",
+		"there are 3 chunks, 7 is invalid",
+	}
+	for _, sentence := range cometBFTRequestSentences {
+		row := cometBFTInternalError(sentence)
+		covered := false
+		for _, data := range answers {
+			if row.Matches(JSONRPCInternalErrorCode, JSONRPCErrorText(JSONRPCInternalErrorCode, "Internal error", data)) {
+				covered = true
+			}
+		}
+		require.True(t, covered, "no answer in this test for %q", sentence)
+	}
+	for _, data := range answers {
+		text := JSONRPCErrorText(JSONRPCInternalErrorCode, "Internal error", data)
+		require.Same(t, RouterErrorUserInvalidParams, ClassifyError(nil, ChainFamilyCosmosSDK, TransportJsonRPC, JSONRPCInternalErrorCode, text), "%q", text)
+		for _, reply := range []string{text, "HTTP 500: " + text, "tx (AB) not found,-," + text} {
+			require.Nil(t, DetectConnectionErrorInReplyText(reply), "%q", reply)
+		}
+	}
+	// The data-scope answers are not the caller's request, and their words read as before.
+	dataScope := JSONRPCErrorText(JSONRPCInternalErrorCode, "Internal error", "min height 500 can't be greater than max height 400")
+	require.False(t, cometBFTAnswersTheRequest(dataScope))
+}

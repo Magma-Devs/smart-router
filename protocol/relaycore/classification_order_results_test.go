@@ -103,13 +103,18 @@ func TestResultsManagerRunsThePrefixAheadOfTheRows(t *testing.T) {
 		classified := fileNodeError(t, grpcProtocolMessage(), int(codes.InvalidArgument), body)
 		require.Equal(t, common.RouterErrorUserInvalidParams.Name, classified.Name, "the INVALID_ARGUMENT's code row, as on main")
 	})
-	t.Run("CometBFT's answer to a query it could not read keeps the rows' verdict", func(t *testing.T) {
-		// The answer quotes the query (common.DetectConnectionErrorInReplyText), so no word in the
-		// quote is read as the connection's: the verdict is the rows', as relay_end records it.
+	t.Run("CometBFT's answer to the request as sent keeps the rows' verdict", func(t *testing.T) {
+		// The answer may quote the request (common.DetectConnectionErrorInReplyText), so no word in
+		// the quote is read as the connection's: the verdict is the rows', as relay_end records it.
 		for _, quoted := range []string{"x", "connection refused"} {
-			body := `{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"Internal error","data":"compile tx.height < '` + quoted + `': invalid op/arg combination (<, string)"}}`
-			classified := fileNodeError(t, tendermintTxSearch(t), http.StatusOK, body)
-			require.Equal(t, common.RouterErrorUserInvalidParams.Name, classified.Name, "%q", quoted)
+			for _, data := range []string{
+				`compile tx.height < '` + quoted + `': invalid op/arg combination (<, string)`,
+				"invalid order_by: expected `asc`, `desc` or ``, but got " + quoted,
+			} {
+				body := `{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"Internal error","data":"` + data + `"}}`
+				classified := fileNodeError(t, tendermintTxSearch(t), http.StatusOK, body)
+				require.Equal(t, common.RouterErrorUserInvalidParams.Name, classified.Name, "%q", data)
+			}
 		}
 	})
 	t.Run("any other status is left to the rows, with today's inputs", func(t *testing.T) {
