@@ -1628,6 +1628,15 @@ func RedactSocketAddresses(text string) string {
 	return socketAddressInText.ReplaceAllString(text, "[address]")
 }
 
+// RedactAddresses is the text of an error the router writes into its own reply: each url, its host
+// included, and each IP address with its port, the node's and the router's own, become "[address]",
+// and every other secret is withheld (utils.RedactSecrets). The reply names no address at all
+// (MAG-5200): Router-Provider-Address names the providers that were tried, and the router's log
+// keeps the full text under Router-Guid. The urls go first, whole, so a key in one goes with it.
+func RedactAddresses(text string) string {
+	return RedactSocketAddresses(utils.RedactSecrets(utils.ReplaceURLs(text, "[address]")))
+}
+
 // RedactNodeAddress replaces the address of the node at nodeURL in text with "[address]": the url's
 // host where text names the node by it (nodeHostInText), with its port when one follows, and each
 // IP address with its port (RedactSocketAddresses), which is how a dial names the address a host
