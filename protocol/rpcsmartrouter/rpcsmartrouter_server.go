@@ -354,6 +354,12 @@ func (rpcss *RPCSmartRouterServer) ServeRPCRequests(
 		OnTrackerRequest: func(endpointURL, kind string) {
 			rpcss.smartRouterEndpointMetrics.RecordTrackerRequest(listenEndpoint.ChainID, listenEndpoint.ApiInterface, endpointURL, kind)
 		},
+		// Each block-by-number fetch (fork detection's block hashes) and whether it got the hash:
+		// rpc_endpoint_fetch_block_{success,fails}. A failed one fails the poll cycle without
+		// reaching OnFetchError, which is the latest-block fetch's.
+		OnBlockFetch: func(endpointURL string, success bool) {
+			rpcss.smartRouterEndpointMetrics.RecordBlockFetch(listenEndpoint.ChainID, listenEndpoint.ApiInterface, endpointURL, false, success)
+		},
 		OnNewBlock: func(endpointURL string, fromBlock, toBlock int64) {
 			utils.FormatTrace("endpoint ChainTracker detected new block",
 				utils.LogAttr("endpoint", metrics.NodeLogName("", endpointURL)),
