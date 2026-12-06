@@ -1,6 +1,7 @@
 package metrics
 
 import (
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -196,4 +197,34 @@ func TestURLFingerprint_CarriesNothingOfTheURL(t *testing.T) {
 		require.False(t, dup, "%s and %s share label %s", raw, other, label)
 		seen[label] = raw
 	}
+}
+
+// A log line names a node by its provider's name and its url's fingerprint, the url label, or by
+// the fingerprint alone when it has no name: nothing of the url itself.
+func TestNodeLogName(t *testing.T) {
+	const raw = "https://s3cr3tK3y0123456789.rpc.vendor.example/v1"
+	require.Equal(t, "node-a/"+URLFingerprint(raw), NodeLogName("node-a", raw))
+	require.Equal(t, URLFingerprint(raw), NodeLogName("", raw))
+}
+
+// A gRPC node url is configured bare (host:port) or under grpc:// or grpcs://: each form's host is
+// named in a dial error.
+func TestNodeError_GRPCURLForms(t *testing.T) {
+	for _, raw := range []string{"s3cr3tK3y0123456789.grpc.vendor.example:9090", "grpc://s3cr3tK3y0123456789.grpc.vendor.example:9090", "grpcs://s3cr3tK3y0123456789.grpc.vendor.example:443/path"} {
+		cause := errors.New(`connection error: desc = "transport: Error while dialing: dial tcp: lookup s3cr3tK3y0123456789.grpc.vendor.example: no such host"`)
+		named := NodeError(cause, "node-g", raw).Error()
+		require.NotContains(t, named, "s3cr3tK3y0123456789", raw)
+		require.Contains(t, named, "lookup node-g: no such host", raw)
+	}
+}
+
+func TestNodeError(t *testing.T) {
+	const raw = "https://s3cr3tK3y0123456789.rpc.vendor.example:8545/v1?key=k"
+	cause := errors.New(`Post "https://s3cr3tK3y0123456789.rpc.vendor.example:8545/v1": dial tcp 10.0.0.7:8545: connect: connection refused`)
+	named := NodeError(cause, "node-a", raw)
+	require.Equal(t, `Post "https://node-a/[redacted]": dial tcp [address]: connect: connection refused`, named.Error())
+	require.ErrorIs(t, named, cause)
+	require.Contains(t, NodeError(cause, "", raw).Error(), "https://"+URLFingerprint(raw)+"/")
+	require.NoError(t, NodeError(nil, "node-a", raw))
+	require.Equal(t, `lookup `+URLFingerprint(raw)+`: no such host`, NodeText("lookup s3cr3tK3y0123456789.rpc.vendor.example: no such host", "", raw))
 }

@@ -182,19 +182,25 @@ func NewConsumerWebsocketManager(options ConsumerWebsocketManagerOptions) *Consu
 // (failedRelayReplyFor), without its status and headers, which a frame does not have. relayResult
 // is nil for a request that failed before it was relayed. nil when the reply is empty, so no empty
 // frame is sent.
-func (cwm *ConsumerWebsocketManager) failedFrame(relayResult *common.RelayResult, err error, msgSeed string, request []byte, loggedRequest string, timeTaken time.Duration) []byte {
+func (cwm *ConsumerWebsocketManager) failedFrame(relayResult *common.RelayResult, err error, msgSeed string, request []byte, timeTaken time.Duration) []byte {
 	failed := failedRelayReplyFor(relayResult, err, msgSeed, request, cwm.failedRelay, cwm.rpcConsumerLogs)
 	// Every failed frame writes its failure line, the listener's own answers too (a parse error, a
 	// method the spec does not declare), as the frame loop always has: unlike the HTTP handlers. A
 	// batch the chain refuses is the client's request, not a failure, and writes none, as before
 	// and as on POST.
 	if !errors.Is(err, rpcInterfaceMessages.ErrJsonrpcBatchRefused) {
-		cwm.rpcConsumerLogs.LogRequestAndResponse(cwm.apiInterface+" ws msg", true, "ws", cwm.websocketConn.LocalAddr().String(), loggedRequest, loggedReply(string(failed.body)), msgSeed, timeTaken, err)
+		cwm.rpcConsumerLogs.LogRequestAndResponse(cwm.apiInterface+" ws msg", true, "ws", cwm.websocketConn.LocalAddr().String(), cwm.frameForLog(request), loggedReply(string(failed.body)), msgSeed, timeTaken, err)
 	}
 	if len(failed.body) == 0 {
 		return nil
 	}
 	return failed.body
+}
+
+// frameForLog is a request frame as its log lines print it: cut unless --debug-relays
+// (relayBodyForLog). The frame loop builds it only for a line that is written.
+func (cwm *ConsumerWebsocketManager) frameForLog(frame []byte) string {
+	return relayBodyForLog(string(frame), cwm.cmdFlags.DebugRelays)
 }
 
 // handleRateLimitReached builds the reply to a frame refused by the rate limit. Like every other
@@ -531,14 +537,14 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 
 		userIp := websocketConn.RemoteAddr().String()
 
-		logFormattedMsg := relayBodyForLog(string(msg), cwm.cmdFlags.DebugRelays)
-
-		utils.FormatDebug("ws in <<<",
-			utils.LogAttr("seed", msgSeed),
-			utils.LogAttr("GUID", frameCtx),
-			utils.LogAttr("msg", logFormattedMsg),
-			utils.LogAttr("dappID", dappID),
-		)
+		if utils.IsDebugEnabled() {
+			utils.FormatDebug("ws in <<<",
+				utils.LogAttr("seed", msgSeed),
+				utils.LogAttr("GUID", frameCtx),
+				utils.LogAttr("msg", cwm.frameForLog(msg)),
+				utils.LogAttr("dappID", dappID),
+			)
+		}
 
 		metricsData := metrics.NewRelayAnalytics(dappID, cwm.chainId, cwm.apiInterface)
 		metricsData.Origin = origin
@@ -552,7 +558,7 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 				reporter.ReportRejectedRelay(frameCtx, parseStart, dappID, err)
 			}
 			// The same answer the POST handler gives the same request (failedFrame).
-			if frame := cwm.failedFrame(nil, err, msgSeed, msg, logFormattedMsg, time.Since(startTime)); frame != nil {
+			if frame := cwm.failedFrame(nil, err, msgSeed, msg, time.Since(startTime)); frame != nil {
 				sendWS(webSocketMsgWithType{messageType: messageType, msg: frame})
 			}
 			continue
@@ -576,7 +582,7 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 						sendWS(webSocketMsgWithType{messageType: messageType, msg: msgData})
 					} else {
 						// Send formatted error so client gets feedback (e.g. upstream timeout)
-						formatterMsg := logger.AnalyzeWebSocketErrorAndGetFormattedMessage(websocketConn.LocalAddr().String(), err, msgSeed, logFormattedMsg, cwm.apiInterface, time.Since(startTime))
+						formatterMsg := logger.AnalyzeWebSocketErrorAndGetFormattedMessage(websocketConn.LocalAddr().String(), err, msgSeed, cwm.frameForLog(msg), cwm.apiInterface, time.Since(startTime))
 						if formatterMsg != nil {
 							sendWS(webSocketMsgWithType{messageType: messageType, msg: formatterMsg})
 						}
@@ -627,7 +633,7 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 				if err != nil {
 					// The node's own answer as is, or the router's error under the caller's id
 					// (MAG-4478): the answer the POST handler gives the same request.
-					if frame := cwm.failedFrame(relayResult, err, msgSeed, msg, logFormattedMsg, time.Since(startTime)); frame != nil {
+					if frame := cwm.failedFrame(relayResult, err, msgSeed, msg, time.Since(startTime)); frame != nil {
 						sendWS(webSocketMsgWithType{messageType: messageType, msg: frame})
 					}
 				} else if relayResultReply := relayResult.GetReply(); relayResultReply != nil {
@@ -665,7 +671,7 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 				utils.LogAttr("params", protocolMessage.GetRPCMessage().GetParams()),
 			)
 
-			formatterMsg := logger.AnalyzeWebSocketErrorAndGetFormattedMessage(websocketConn.LocalAddr().String(), utils.FormatError("could not start subscription", err), msgSeed, logFormattedMsg, cwm.apiInterface, time.Since(startTime))
+			formatterMsg := logger.AnalyzeWebSocketErrorAndGetFormattedMessage(websocketConn.LocalAddr().String(), utils.FormatError("could not start subscription", err), msgSeed, cwm.frameForLog(msg), cwm.apiInterface, time.Since(startTime))
 			if formatterMsg != nil {
 				sendWS(webSocketMsgWithType{messageType: messageType, msg: formatterMsg}) // No need to use outputFormatter here since we are sending an error
 				continue
@@ -752,7 +758,11 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 
 			sendWS(webSocketMsgWithType{messageType: messageType, msg: reply.Data})
 
-			logger.LogRequestAndResponse("jsonrpc ws msg", false, "ws", websocketConn.LocalAddr().String(), string(msg), string(reply.Data), msgSeed, time.Since(startTime), nil)
+			// A success is written at debug only (LogRequestAndResponse): the frame and the reply
+			// are copied into strings for a line that is written.
+			if utils.IsDebugEnabled() {
+				logger.LogRequestAndResponse("jsonrpc ws msg", false, "ws", websocketConn.LocalAddr().String(), string(msg), string(reply.Data), msgSeed, time.Since(startTime), nil)
+			}
 		}
 	}
 }

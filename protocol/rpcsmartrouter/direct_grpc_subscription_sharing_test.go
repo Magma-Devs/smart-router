@@ -14,6 +14,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/grpcproxy"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/stretchr/testify/require"
@@ -357,7 +358,7 @@ func TestGRPCSubscription_RecordsUpstreamForRelayEnd(t *testing.T) {
 	record := chainlib.SubscriptionUpstreamFrom(failed).Record()
 	require.True(t, record.Sent)
 	require.Error(t, record.Err)
-	require.Equal(t, sanitizeEndpointURL("grpc://"+upstream.addr), record.Upstream, "a manager given no names falls back to the host")
+	require.Equal(t, metrics.URLFingerprint("grpc://"+upstream.addr), record.Upstream, "a manager given no names names the url by its metrics url label")
 }
 
 // TestGRPCSubscription_SurvivesCreatorDisconnect is the ownership rule that makes

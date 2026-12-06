@@ -20,6 +20,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/parser"
 	"github.com/magma-Devs/smart-router/protocol/performance"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
@@ -82,7 +83,7 @@ func verificationsForNodeUrl(url common.NodeUrl, verifications []VerificationCon
 		if verification.Addon == "" {
 			utils.FormatDebug("skipping base-collection verification for a standalone-addons url",
 				utils.LogAttr("verification", verification.Name),
-				utils.LogAttr("url", url.UrlStr()),
+				utils.LogAttr("endpoint", metrics.NodeLogName("", url.Url)),
 				utils.LogAttr("addons", url.Addons),
 			)
 			continue
@@ -1273,6 +1274,9 @@ func inconclusive(err error) bool {
 // nodeUrlOutcome is one node url's pass: its connection, its head, every check.
 type nodeUrlOutcome struct {
 	url common.NodeUrl
+	// provider is the name of the url's provider, which the log lines name the url by
+	// (logName), with its fingerprint.
+	provider string
 	// served is url as its relay endpoint serves it (ServedAs).
 	served common.NodeUrl
 	// err is set when the url could not be dialed or its checks could not be listed.
@@ -1379,7 +1383,7 @@ func admit(outcomes []nodeUrlOutcome, logRefusals bool) (ProviderAdmission, erro
 				continue
 			}
 			utils.FormatWarning("ignoring a node url add-on this spec does not define; the url serves the rest", nil,
-				utils.LogAttr("url", outcome.url.String()),
+				utils.LogAttr("endpoint", outcome.logName()),
 				utils.LogAttr("addon", name),
 				utils.LogAttr("hint", "fix the name in the url's addons, or remove it"),
 			)
@@ -1407,8 +1411,8 @@ func admit(outcomes []nodeUrlOutcome, logRefusals bool) (ProviderAdmission, erro
 					// Refused as not run: it is no failed run of the check (R&D rule 7).
 					admission.fail(outcome.url, service, CheckNotRun)
 					if logRefusals {
-						utils.FormatWarning("refusing one service for this url until its check can run: no provider of the chain has given a definition of the method it calls", check.err,
-							utils.LogAttr("url", outcome.url.String()),
+						utils.FormatWarning("refusing one service for this url until its check can run: no provider of the chain has given a definition of the method it calls", outcome.nodeError(check.err),
+							utils.LogAttr("endpoint", outcome.logName()),
 							utils.LogAttr("service", service),
 							utils.LogAttr("verification", check.verification.Name),
 						)
@@ -1439,8 +1443,8 @@ func admit(outcomes []nodeUrlOutcome, logRefusals bool) (ProviderAdmission, erro
 				if !logRefusals {
 					continue
 				}
-				utils.FormatWarning("refusing one service for this url, keeping the provider", check.err,
-					utils.LogAttr("url", outcome.url.String()),
+				utils.FormatWarning("refusing one service for this url, keeping the provider", outcome.nodeError(check.err),
+					utils.LogAttr("endpoint", outcome.logName()),
 					utils.LogAttr("service", service),
 					utils.LogAttr("addon", check.verification.Addon),
 					utils.LogAttr("extension", check.verification.Extension),
@@ -1452,19 +1456,19 @@ func admit(outcomes []nodeUrlOutcome, logRefusals bool) (ProviderAdmission, erro
 		case failed != nil:
 			admission.refuseURL(index, failed)
 			if logRefusals {
-				utils.FormatWarning("refusing node url", failed, utils.LogAttr("url", outcome.url.String()))
+				utils.FormatWarning("refusing node url", outcome.nodeError(failed), utils.LogAttr("endpoint", outcome.logName()))
 			}
 		case throttled != nil:
 			admission.throttleURL(index, outcome.url, throttled)
 			if logRefusals && !errors.Is(throttled, ErrNotAskedHeldOff) {
-				utils.FormatWarning("node url rate-limited its checks; not refusing it", throttled, utils.LogAttr("url", outcome.url.String()))
+				utils.FormatWarning("node url rate-limited its checks; not refusing it", outcome.nodeError(throttled), utils.LogAttr("endpoint", outcome.logName()))
 			}
 		case cutOff != nil:
 			// Refused, since nothing proves the url serves, but no strike against one
 			// that does (URLRefusalRan).
 			admission.refuseURL(index, cutOff)
 			if logRefusals {
-				utils.FormatWarning("refusing node url", cutOff, utils.LogAttr("url", outcome.url.String()))
+				utils.FormatWarning("refusing node url", outcome.nodeError(cutOff), utils.LogAttr("endpoint", outcome.logName()))
 			}
 		}
 		if len(held) > 0 && !admission.URLRefused(index) {
@@ -1582,7 +1586,7 @@ func (g *connectionGroup) dial(ctx context.Context) (ChainRouter, error) {
 // notAsked is the share of a pass of a url the pass leaves out: rate-limited, with nothing
 // sent (ErrNotAskedHeldOff).
 func (g *connectionGroup) notAsked(url common.NodeUrl) nodeUrlOutcome {
-	outcome := nodeUrlOutcome{url: url, served: url, err: ErrNotAskedHeldOff, head: spectypes.NOT_APPLICABLE}
+	outcome := nodeUrlOutcome{url: url, served: url, provider: g.cf.providerName(), err: ErrNotAskedHeldOff, head: spectypes.NOT_APPLICABLE}
 	if served, err := ServedAs(g.parser, url); err == nil {
 		outcome.served = served
 	}
@@ -1597,8 +1601,8 @@ func (g *connectionGroup) notAsked(url common.NodeUrl) nodeUrlOutcome {
 // the checks in opts.only that it failed, and keeps the verdicts of the rest. A url with
 // none of them to re-run is not dialed: its outcome is kept whole.
 func (g *connectionGroup) verify(ctx context.Context, url common.NodeUrl, opts verifyOptions, kept *nodeUrlOutcome) (outcome nodeUrlOutcome) {
-	outcome.url, outcome.served = url, url
-	utils.FormatInfo("starting validation for url", utils.LogAttr("url", url.String()))
+	outcome.url, outcome.served, outcome.provider = url, url, g.cf.providerName()
+	utils.FormatInfo("starting validation for url", utils.LogAttr("endpoint", outcome.logName()))
 	url, err := ServedAs(g.parser, url)
 	if err != nil {
 		outcome.err = err
@@ -1618,7 +1622,7 @@ func (g *connectionGroup) verify(ctx context.Context, url common.NodeUrl, opts v
 	if socket {
 		verifications = socketVerifications(g.parser, verifications)
 	} else if len(verifications) == 0 {
-		utils.FormatWarning("no verifications for url", nil, utils.LogAttr("url", url.String()))
+		utils.FormatWarning("no verifications for url", nil, utils.LogAttr("endpoint", outcome.logName()))
 	}
 
 	// The checks this pass runs, and the verdicts it keeps for the others. A due check
@@ -1711,15 +1715,15 @@ func (g *connectionGroup) verify(ctx context.Context, url common.NodeUrl, opts v
 		// (MAG-5134). A retry runs it again (Retries), by when another provider may have given a
 		// definition.
 		if noMethodDefinition(verifyErr) {
-			utils.FormatWarning("verification inconclusive: no provider of the chain has given a definition of the method it calls", verifyErr,
+			utils.FormatWarning("verification inconclusive: no provider of the chain has given a definition of the method it calls", outcome.nodeError(verifyErr),
 				utils.LogAttr("verification", verification.Name),
-				utils.LogAttr("url", url.String()))
+				utils.LogAttr("endpoint", outcome.logName()))
 			outcome.checks = append(outcome.checks, checkOutcome{verification: verification, err: verifyErr})
 			continue
 		}
 		outcome.checks = append(outcome.checks, checkOutcome{verification: verification, err: verifyErr})
 		if verifyErr != nil {
-			utils.FormatWarning("failed verification on provider startup", verifyErr, utils.LogAttr("verification", verification.Name))
+			utils.FormatWarning("failed verification on provider startup", outcome.nodeError(verifyErr), utils.LogAttr("verification", verification.Name), utils.LogAttr("endpoint", outcome.logName()))
 		}
 	}
 	return outcome
@@ -2034,7 +2038,7 @@ func (cf *ChainFetcher) verifyVia(ctx context.Context, router ChainRouter, chain
 
 	reply, proxyUrl, chainId, err := router.SendNodeMsg(ctx, chainMessage, extensions)
 	if err != nil {
-		return failedFor(requestFailure(err), utils.FormatWarning("[-] verify failed sending chainMessage", err,
+		return failedFor(requestFailure(err), utils.FormatWarning("[-] verify failed sending chainMessage", metrics.NodeError(err, cf.providerName(), proxyUrl.Url),
 			utils.LogAttr("chainID", cf.endpoint.ChainID),
 			utils.LogAttr("APIInterface", cf.endpoint.ApiInterface),
 			utils.LogAttr("extensions", extensions),
@@ -2074,7 +2078,7 @@ func (cf *ChainFetcher) verifyVia(ctx context.Context, router ChainRouter, chain
 	if parsedInput.GetRawParsedData() == "" {
 		return failedFor(unreadable, utils.FormatWarning("[-] verify failed to parse result", nil,
 			utils.LogAttr("chainId", chainId),
-			utils.LogAttr("nodeUrl", proxyUrl.UrlStr()),
+			utils.LogAttr("endpoint", metrics.NodeLogName(cf.providerName(), proxyUrl.Url)),
 			utils.LogAttr("Method", parsing.GetApiName()),
 			utils.LogAttr("Response", parser.CapStringLen(string(reply.RelayReply.Data))),
 		))
@@ -2085,7 +2089,7 @@ func (cf *ChainFetcher) verifyVia(ctx context.Context, router ChainRouter, chain
 		return failedFor(unreadable, utils.FormatWarning("[-] parser returned an error", nil,
 			utils.LogAttr("error", parserError),
 			utils.LogAttr("chainId", chainId),
-			utils.LogAttr("nodeUrl", proxyUrl.UrlStr()),
+			utils.LogAttr("endpoint", metrics.NodeLogName(cf.providerName(), proxyUrl.Url)),
 			utils.LogAttr("Method", parsing.GetApiName()),
 			utils.LogAttr("Response", parser.CapStringLen(string(reply.RelayReply.Data))),
 		))
@@ -2095,7 +2099,7 @@ func (cf *ChainFetcher) verifyVia(ctx context.Context, router ChainRouter, chain
 		if parsedResultAsNumber == spectypes.NOT_APPLICABLE {
 			return failedFor(unreadable, utils.FormatWarning("[-] verify failed to parse result as number", nil,
 				utils.LogAttr("chainId", chainId),
-				utils.LogAttr("nodeUrl", proxyUrl.UrlStr()),
+				utils.LogAttr("endpoint", metrics.NodeLogName(cf.providerName(), proxyUrl.Url)),
 				utils.LogAttr("Method", parsing.GetApiName()),
 				utils.LogAttr("Response", parser.CapStringLen(string(reply.RelayReply.Data))),
 				utils.LogAttr("rawParsedData", parsedInput.GetRawParsedData()),
@@ -2105,7 +2109,7 @@ func (cf *ChainFetcher) verifyVia(ctx context.Context, router ChainRouter, chain
 		if uint64ParsedResultAsNumber > latestBlock {
 			return failedFor(ReasonMismatch, utils.FormatWarning("[-] verify failed parsed result is greater than latestBlock", nil,
 				utils.LogAttr("chainId", chainId),
-				utils.LogAttr("nodeUrl", proxyUrl.UrlStr()),
+				utils.LogAttr("endpoint", metrics.NodeLogName(cf.providerName(), proxyUrl.Url)),
 				utils.LogAttr("Method", parsing.GetApiName()),
 				utils.LogAttr("latestBlock", latestBlock),
 				utils.LogAttr("parsedResult", uint64ParsedResultAsNumber),
@@ -2114,7 +2118,7 @@ func (cf *ChainFetcher) verifyVia(ctx context.Context, router ChainRouter, chain
 		if latestBlock-uint64ParsedResultAsNumber < verification.LatestDistance {
 			return failedFor(ReasonMismatch, utils.FormatWarning("[-] verify failed expected block distance is not sufficient", nil,
 				utils.LogAttr("chainId", chainId),
-				utils.LogAttr("nodeUrl", proxyUrl.UrlStr()),
+				utils.LogAttr("endpoint", metrics.NodeLogName(cf.providerName(), proxyUrl.Url)),
 				utils.LogAttr("Method", parsing.GetApiName()),
 				utils.LogAttr("latestBlock", latestBlock),
 				utils.LogAttr("parsedResult", uint64ParsedResultAsNumber),
@@ -2128,7 +2132,7 @@ func (cf *ChainFetcher) verifyVia(ctx context.Context, router ChainRouter, chain
 		if rawData != verification.Value {
 			return failedFor(ReasonMismatch, utils.FormatWarning("[-] verify failed expected and received are different", nil,
 				utils.LogAttr("chainId", chainId),
-				utils.LogAttr("nodeUrl", proxyUrl.UrlStr()),
+				utils.LogAttr("endpoint", metrics.NodeLogName(cf.providerName(), proxyUrl.Url)),
 				utils.LogAttr("rawParsedBlock", rawData),
 				utils.LogAttr("verification.Value", verification.Value),
 				utils.LogAttr("Method", parsing.GetApiName()),
@@ -2141,7 +2145,7 @@ func (cf *ChainFetcher) verifyVia(ctx context.Context, router ChainRouter, chain
 
 	utils.FormatInfo("[+] verified successfully",
 		utils.LogAttr("chainId", chainId),
-		utils.LogAttr("nodeUrl", proxyUrl.UrlStr()),
+		utils.LogAttr("endpoint", metrics.NodeLogName(cf.providerName(), proxyUrl.Url)),
 		utils.LogAttr("verification", verification.Name),
 		utils.LogAttr("block", parsedInput.GetBlock()),
 		utils.LogAttr("rawData", parsedInput.GetRawParsedData()),
@@ -2150,6 +2154,26 @@ func (cf *ChainFetcher) verifyVia(ctx context.Context, router ChainRouter, chain
 		utils.LogAttr("internalPath", proxyUrl.InternalPath),
 	)
 	return nil
+}
+
+// providerName is the name of the provider whose node urls the fetcher verifies, or "" for an
+// endpoint built without one.
+func (cf *ChainFetcher) providerName() string {
+	if cf.endpoint == nil {
+		return ""
+	}
+	return cf.endpoint.Name
+}
+
+// logName names the outcome's url in a log line: its provider's name and its fingerprint
+// (metrics.NodeLogName).
+func (o nodeUrlOutcome) logName() string {
+	return metrics.NodeLogName(o.provider, o.url.Url)
+}
+
+// nodeError is err with the outcome's url named as relay_end names an upstream (metrics.NodeError).
+func (o nodeUrlOutcome) nodeError(err error) error {
+	return metrics.NodeError(err, o.provider, o.url.Url)
 }
 
 func (cf *ChainFetcher) ChainFetcherMetadata() []pairingtypes.Metadata {
@@ -2225,7 +2249,7 @@ func (cf *ChainFetcher) fetchLatestBlockNumVia(ctx context.Context, router Chain
 	if nodeErr := grpcNodeErrorReply(reply, chainMessage); nodeErr != nil {
 		return spectypes.NOT_APPLICABLE, utils.FormatDebugErr(tagName+" the node answered with an error", nodeErr, []utils.Attribute{
 			{Key: "chainId", Value: chainId},
-			{Key: "nodeUrl", Value: proxyUrl.Url},
+			{Key: "endpoint", Value: metrics.NodeLogName(cf.providerName(), proxyUrl.Url)},
 			{Key: "Method", Value: parsing.ApiName},
 		}...)
 	}
@@ -2233,7 +2257,7 @@ func (cf *ChainFetcher) fetchLatestBlockNumVia(ctx context.Context, router Chain
 	if err != nil {
 		return spectypes.NOT_APPLICABLE, utils.FormatDebug(tagName+" Failed formatResponseForParsing", []utils.Attribute{
 			{Key: "chainId", Value: chainId},
-			{Key: "nodeUrl", Value: proxyUrl.Url},
+			{Key: "endpoint", Value: metrics.NodeLogName(cf.providerName(), proxyUrl.Url)},
 			{Key: "Method", Value: parsing.ApiName},
 			{Key: "Response", Value: parser.CapStringLen(string(reply.RelayReply.Data))},
 			{Key: "error", Value: err},
@@ -2242,14 +2266,14 @@ func (cf *ChainFetcher) fetchLatestBlockNumVia(ctx context.Context, router Chain
 	if rateLimited := RateLimitedReplyError(cf.endpoint.ChainID, chainMessage, reply.RelayReply.Data, reply.StatusCode, parserInput); rateLimited != nil {
 		return spectypes.NOT_APPLICABLE, utils.FormatDebugErr(tagName+" upstream refused the request for rate", rateLimited, []utils.Attribute{
 			{Key: "chainId", Value: chainId},
-			{Key: "nodeUrl", Value: proxyUrl.Url},
+			{Key: "endpoint", Value: metrics.NodeLogName(cf.providerName(), proxyUrl.Url)},
 			{Key: "Method", Value: parsing.ApiName},
 		}...)
 	}
 	if notAnAnswer := NotAnAnswerReplyError(chainMessage, reply.RelayReply.Data, reply.StatusCode); notAnAnswer != nil {
 		return spectypes.NOT_APPLICABLE, utils.FormatDebugErr(tagName+" reply carries an error", notAnAnswer, []utils.Attribute{
 			{Key: "chainId", Value: chainId},
-			{Key: "nodeUrl", Value: proxyUrl.Url},
+			{Key: "endpoint", Value: metrics.NodeLogName(cf.providerName(), proxyUrl.Url)},
 			{Key: "Method", Value: parsing.ApiName},
 			{Key: "Response", Value: parser.CapStringLen(string(reply.RelayReply.Data))},
 		}...)
@@ -2259,7 +2283,7 @@ func (cf *ChainFetcher) fetchLatestBlockNumVia(ctx context.Context, router Chain
 	if blockNum == spectypes.NOT_APPLICABLE {
 		return spectypes.NOT_APPLICABLE, utils.FormatDebug(tagName+" Failed to parse Response", []utils.Attribute{
 			{Key: "chainId", Value: chainId},
-			{Key: "nodeUrl", Value: proxyUrl.Url},
+			{Key: "endpoint", Value: metrics.NodeLogName(cf.providerName(), proxyUrl.Url)},
 			{Key: "Method", Value: parsing.ApiName},
 			{Key: "Response", Value: parser.CapStringLen(string(reply.RelayReply.Data))},
 		}...)
@@ -2347,7 +2371,7 @@ func (cf *ChainFetcher) fetchSingleBlockHashByNum(ctx context.Context, blockNum 
 	if nodeErr := grpcNodeErrorReply(reply, chainMessage); nodeErr != nil {
 		return "", responseData, utils.FormatDebugErr(tagName+" the node answered with an error", nodeErr, []utils.Attribute{
 			{Key: "chainId", Value: chainId},
-			{Key: "nodeUrl", Value: proxyUrl.Url},
+			{Key: "endpoint", Value: metrics.NodeLogName(cf.providerName(), proxyUrl.Url)},
 			{Key: "Method", Value: parsing.ApiName},
 		}...)
 	}
@@ -2357,7 +2381,7 @@ func (cf *ChainFetcher) fetchSingleBlockHashByNum(ctx context.Context, blockNum 
 		return "", responseData, utils.FormatDebug(tagName+" Failed formatResponseForParsing", []utils.Attribute{
 			{Key: "error", Value: err},
 			{Key: "chainId", Value: chainId},
-			{Key: "nodeUrl", Value: proxyUrl.Url},
+			{Key: "endpoint", Value: metrics.NodeLogName(cf.providerName(), proxyUrl.Url)},
 			{Key: "Method", Value: parsing.ApiName},
 			{Key: "Response", Value: parser.CapStringLen(string(responseData))},
 		}...)
@@ -2366,7 +2390,7 @@ func (cf *ChainFetcher) fetchSingleBlockHashByNum(ctx context.Context, blockNum 
 	if rateLimited := RateLimitedReplyError(cf.endpoint.ChainID, chainMessage, responseData, reply.StatusCode, parserInput); rateLimited != nil {
 		return "", responseData, utils.FormatDebugErr(tagName+" upstream refused the request for rate", rateLimited, []utils.Attribute{
 			{Key: "chainId", Value: chainId},
-			{Key: "nodeUrl", Value: proxyUrl.Url},
+			{Key: "endpoint", Value: metrics.NodeLogName(cf.providerName(), proxyUrl.Url)},
 			{Key: "Method", Value: parsing.ApiName},
 		}...)
 	}
@@ -2375,7 +2399,7 @@ func (cf *ChainFetcher) fetchSingleBlockHashByNum(ctx context.Context, blockNum 
 		return "", responseData, utils.FormatDebug(tagName+" Failed ParseMessageResponse", []utils.Attribute{
 			{Key: "error", Value: err},
 			{Key: "chainId", Value: chainId},
-			{Key: "nodeUrl", Value: proxyUrl.Url},
+			{Key: "endpoint", Value: metrics.NodeLogName(cf.providerName(), proxyUrl.Url)},
 			{Key: "Method", Value: parsing.ApiName},
 			{Key: "Response", Value: parser.CapStringLen(string(responseData))},
 		}...)
