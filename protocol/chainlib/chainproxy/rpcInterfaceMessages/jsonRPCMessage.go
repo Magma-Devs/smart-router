@@ -209,11 +209,13 @@ func ConvertBatchElement(batchElement rpcclient.BatchElemWithId) (JsonrpcMessage
 	return msg, nil
 }
 
+// NewParsableRPCInput writes no line for a reply that is not JSON: its one caller,
+// chainlib.FormatResponseForParsing, writes the ERROR line that carries this error.
 func (jm JsonrpcMessage) NewParsableRPCInput(input json.RawMessage) (parser.RPCInput, error) {
 	msg := &JsonrpcMessage{}
 	err := json.Unmarshal(input, msg)
 	if err != nil {
-		return nil, utils.FormatError("failed unmarshaling JsonrpcMessage", err, utils.Attribute{Key: "input", Value: input})
+		return nil, utils.FormatErrorSilent("failed unmarshaling JsonrpcMessage", err, utils.Attribute{Key: "input", Value: input})
 	}
 
 	return ParsableRPCInput{Result: msg.Result, Error: msg.Error}, nil

@@ -53,6 +53,10 @@ func RegisterSecretCandidates(values ...string) {
 	registerSecrets(values, looksLikeSecret)
 }
 
+// LooksLikeSecret reports whether a value that sits where a credential may sit counts as one, as
+// RegisterSecretCandidates counts it.
+func LooksLikeSecret(v string) bool { return looksLikeSecret(v) }
+
 func looksLikeSecret(v string) bool {
 	if len(v) >= minDigitlessSecretLen {
 		return true

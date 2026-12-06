@@ -115,12 +115,12 @@ func TestResultsManager_GraphQLInBodyFaultIsClassifiedByItsCode(t *testing.T) {
 		wantLevel   string
 	}{
 		{
-			name:        "INTERNAL_SERVER_ERROR is the node's internal error, logged at ERROR",
+			name:        "INTERNAL_SERVER_ERROR is the node's internal error, blamed and logged at debug",
 			request:     graphQLResultsCheckpointRead,
 			reply:       graphQLErrorReply("boom", "INTERNAL_SERVER_ERROR"),
 			wantName:    common.RouterErrorNodeInternalError.Name,
 			wantAtFault: true,
-			wantLevel:   "error",
+			wantLevel:   "debug",
 		},
 		{
 			// Sui's R20 (MAG-4909): a query timeout is the operator's setting, so another provider

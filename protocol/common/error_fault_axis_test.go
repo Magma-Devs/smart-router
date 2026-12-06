@@ -110,6 +110,7 @@ var faultAxisTable = []faultAxisCase{
 	{3003, "CHAIN_INSUFFICIENT_FUNDS", SubCategoryNone, false, ""},
 	{3004, "CHAIN_GAS_TOO_LOW", SubCategoryNone, false, ""},
 	{3207, "CHAIN_LOG_RESPONSE_TOO_LARGE", SubCategoryNone, false, "describes the query, not the node"},
+	{3208, "CHAIN_RESPONSE_TOO_LARGE", SubCategoryNone, false, "every node of the chain refuses the answer's size alike (CometBFT's chunked genesis)"},
 	{3005, "CHAIN_GAS_LIMIT_EXCEEDED", SubCategoryNone, false, ""},
 	{3006, "CHAIN_TX_UNDERPRICED", SubCategoryNone, false, ""},
 	{3007, "CHAIN_TX_ALREADY_KNOWN", SubCategoryNone, false, ""},
