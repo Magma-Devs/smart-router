@@ -3520,6 +3520,14 @@
       "description": "Log query returned too many results"
     },
     {
+      "code": 3208,
+      "name": "CHAIN_RESPONSE_TOO_LARGE",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": false,
+      "description": "The answer is larger than the node serves in one reply, and every node of the chain refuses it alike (CometBFT genesis over its fixed 16 MiB chunk: use genesis_chunked)"
+    },
+    {
       "code": 3302,
       "name": "CHAIN_SOLANA_MISSING_LONG_TERM",
       "category": "external",
