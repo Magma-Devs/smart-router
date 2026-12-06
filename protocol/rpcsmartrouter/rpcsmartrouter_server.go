@@ -354,6 +354,12 @@ func (rpcss *RPCSmartRouterServer) ServeRPCRequests(
 		OnTrackerRequest: func(endpointURL, kind string) {
 			rpcss.smartRouterEndpointMetrics.RecordTrackerRequest(listenEndpoint.ChainID, listenEndpoint.ApiInterface, endpointURL, kind)
 		},
+		// Each block-by-number fetch (fork detection's block hashes) and whether it got the hash:
+		// rpc_endpoint_fetch_block_{success,fails}. A failed one fails the poll cycle without
+		// reaching OnFetchError, which is the latest-block fetch's.
+		OnBlockFetch: func(endpointURL string, success bool) {
+			rpcss.smartRouterEndpointMetrics.RecordBlockFetch(listenEndpoint.ChainID, listenEndpoint.ApiInterface, endpointURL, false, success)
+		},
 		OnNewBlock: func(endpointURL string, fromBlock, toBlock int64) {
 			utils.FormatTrace("endpoint ChainTracker detected new block",
 				utils.LogAttr("endpoint", metrics.NodeLogName("", endpointURL)),
@@ -3471,9 +3477,10 @@ func shouldFailSessionForResult(err error, relayResult *common.RelayResult) bool
 	// clause that 13/14/15 are "gRPC 5xx" and 8 is "gRPC 429" would re-score them ahead of the
 	// carve-outs and undo the rate-limit exemption that direct_rpc_relay.go just classified.
 	//
-	// A JSON REST 500 whose verdict excuses the endpoint, or a chain's own error under a 5xx no
-	// status row names (IsChainClaimedServerError), is scored by its verdict, through the node-error
-	// carve-outs below, as the same answer inside a 2xx would be.
+	// A JSON REST 500 whose verdict excuses the endpoint, a chain's own error under a 5xx no status
+	// row names, or the node's JSON-RPC error that answered a client's Tendermint GET under a 500
+	// (IsChainClaimedServerError), is scored by its verdict, through the node-error carve-outs below,
+	// as the same answer inside a 2xx would be.
 	if (relayResult.StatusCode >= 500 && !relayResult.IsChainClaimedServerError) || relayResult.StatusCode == 429 {
 		return true
 	}
@@ -3646,20 +3653,15 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 	for provider := range validSessions {
 		consistent[provider] = struct{}{}
 	}
-	validSessions, failedSessions, promotedFallbacks, filterErr := promoteConsistencyFallback(
+	// The WARN "serving from stale fallback" that activated the fallback on this request records the
+	// promotion; relay_end records the batch.
+	validSessions, failedSessions, _, filterErr = promoteConsistencyFallback(
 		validSessions,
 		failedSessions,
 		filterErr,
 		consistencyFallback,
 	)
 	recordConsistencyOutcome(relayProcessor.GetUsedProviders(), consistent, validSessions, failedSessions, lags)
-	if promotedFallbacks > 0 {
-		utils.FormatWarning("consistency fallback accepted stale endpoint batch",
-			nil,
-			utils.LogAttr("promotedEndpoints", promotedFallbacks),
-			utils.LogAttr("GUID", ctx),
-		)
-	}
 	// Record only sessions that remain rejected. During the active fallback,
 	// promotion runs first so a newly encountered stale provider cannot grant
 	// itself fallback eligibility.
@@ -4135,7 +4137,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 				// still silent: a hang, not a race loser. A hang used to surface as DeadlineExceeded
 				// and land on the failure path by itself; now it is a cancellation, and without this
 				// branch it would take the MAG-2648 no-penalty path and be forgiven.
-				utils.FormatInfo("endpoint produced no response before the budget ran out",
+				utils.FormatDebug("endpoint produced no response before the budget ran out",
 					utils.LogAttr("endpoint", endpointAddress),
 					utils.LogAttr("budget", attemptBudget),
 					utils.LogAttr("waited", relayLatency),
@@ -7455,8 +7457,9 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 	relayResult.IsNodeCapability = result.IsNodeCapability
 	relayResult.IsNotFoundAnswer = result.IsNotFoundAnswer
 	relayResult.IsNodeAtFault = result.IsNodeAtFault
-	// The session release reads it: a chain's error claimed under a REST 5xx is scored by its row's
-	// verdict, not by its status (shouldFailSessionForResult).
+	// The session release reads it: a chain's error claimed under a REST 5xx, and the node's error
+	// that answered a client's Tendermint GET under a 500, are scored by their verdict, not by their
+	// status (shouldFailSessionForResult).
 	relayResult.IsChainClaimedServerError = result.IsChainClaimedServerError
 	relayResult.ProviderInfo = result.ProviderInfo
 	if relayResult.Reply != nil {

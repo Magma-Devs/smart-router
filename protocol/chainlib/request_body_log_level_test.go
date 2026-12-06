@@ -56,11 +56,15 @@ func TestListeners_FailureLineCarriesTheCutBodyAtWarn(t *testing.T) {
 	newGraphQL := func(ctx context.Context, endpoint *routersession.RPCEndpoint, relay RelaySender, logger *metrics.RPCConsumerLogs) ChainListener {
 		return NewGraphQLChainListener(ctx, endpoint, relay, alwaysHealthyReporter{}, logger)
 	}
-	// failureLines are the records with message, and no record is at info.
+	// failureLines are the records with message, and no record is at info but a declared event,
+	// which is written whatever the level (connection_end, when a WebSocket connection ends).
 	failureLines := func(t *testing.T, message string) []map[string]any {
 		t.Helper()
 		var found []map[string]any
 		for _, record := range loggedRecords(t) {
+			if _, declared := record["event"]; declared {
+				continue
+			}
 			require.NotEqual(t, "info", record["level"], "a line below warn was written: %v", record["message"])
 			if record["message"] == message {
 				found = append(found, record)

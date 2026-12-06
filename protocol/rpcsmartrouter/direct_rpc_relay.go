@@ -743,6 +743,15 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 	}
 	if hasError {
 		classifyJSONRPCNodeErrorWithSpecRows(result, d.chainScope(), specRowsRequestOf(d.chainID, apiInterfaceOfMessage(chainMessage), chainMessage), statusCode, responseData, errorMessage)
+		// CometBFT answers a client's Tendermint GET with the JSON-RPC error a POST gets inside a
+		// 200, under a 500 (uriServerErrorIsNodeReply kept it as the node's reply). Its session is
+		// scored by that verdict, as the same answer inside a 200 is, not by the status
+		// (shouldFailSessionForResult): a verdict that excuses the endpoint does not fail the session,
+		// and one that blames it, or that no row reads, still does. Another 5xx keeps its status's
+		// reading, as a REST body under one does.
+		if uriGET && statusCode == http.StatusInternalServerError {
+			result.IsChainClaimedServerError = true
+		}
 	} else {
 		// The results manager asks the same question of the same bytes, and a block reply is
 		// megabytes: it takes this answer instead of reading the reply again (MAG-5810).

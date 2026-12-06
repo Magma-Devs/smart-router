@@ -70,7 +70,8 @@ func TestPositionalLabels_EveryWrappedMetric(t *testing.T) {
 	m.RegisterEndpointInternalPath(nodeURL, path)
 
 	byEndpoint := map[string]string{"spec": positionalSpec, "apiInterface": api, "endpoint_id": endpoint}
-	byFunction := withLabel(byEndpoint, "function", function)
+	// method is function's canonical name, written beside it with the same value (label_alias.go).
+	byFunction := withLabel(withLabel(byEndpoint, "function", function), "method", function)
 	byURL := map[string]string{
 		"spec": positionalSpec, "apiInterface": api, "endpoint_id": provider,
 		"url": URLFingerprint(nodeURL), "internal_path": path,

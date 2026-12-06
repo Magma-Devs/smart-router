@@ -54,10 +54,7 @@ func InitErrorMetrics() {
 		// dimension that adds no filter power. error_code still appears in
 		// structured logs for operator search; the Prometheus series only
 		// needs one identity key.
-		counter := prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "smartrouter_errors_total",
-			Help: "Classified errors, one per failed attempt and one per node error reply, by name, category, retryability, chain, interface and who sent the attempt (source). source=\"request\" is not an attempt: a client request whose attempts all failed, counted once more under one of their verdicts.",
-		}, []string{"error_name", "error_category", "retryable", "chain_id", "apiInterface", "source"})
+		counter := newErrorsCounter()
 
 		// Best-effort registration. Three cases:
 		//  1. Success → use the counter we just created.
@@ -70,9 +67,9 @@ func InitErrorMetrics() {
 		//     scrapable. The callback is still wired up so the counter
 		//     keeps accumulating in-process and can be reached via direct
 		//     introspection, but /metrics will be missing the series.
-		counter = RegisterOrReuse(prometheus.DefaultRegisterer, counter, func(err error) {
+		counter = registerAliased(prometheus.DefaultRegisterer, counter, func(err error) {
 			utils.FormatWarning("failed to register smartrouter_errors_total Prometheus counter; metric will not appear in /metrics scrapes", err)
-		})
+		}, AliasSpec)
 
 		common.SetErrorMetricsCallback(func(_ uint32, errorName string, errorCategory string, retryable bool, chainID string, apiInterface string, source common.ErrorSource) {
 			retryStr := "false"
@@ -89,4 +86,22 @@ func InitErrorMetrics() {
 			}).Inc()
 		})
 	})
+}
+
+// newErrorsCounter builds smartrouter_errors_total, unregistered.
+func newErrorsCounter() *prometheus.CounterVec {
+	return prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "smartrouter_errors_total",
+		Help: "Classified errors, one per failed attempt and one per node error reply, by name, category, retryability, chain, interface and who sent the attempt (source). source=\"request\" is not an attempt: a client request whose attempts all failed, counted once more under one of their verdicts.",
+	}, []string{"error_name", "error_category", "retryable", "chain_id", "apiInterface", "source"})
+}
+
+// ErrorMetricCollectors returns a fresh, unregistered copy of what InitErrorMetrics registers, for
+// the telemetry catalog.
+func ErrorMetricCollectors() []prometheus.Collector {
+	aliased, err := WithLabelAliases(newErrorsCounter(), AliasSpec)
+	if err != nil {
+		panic(err)
+	}
+	return []prometheus.Collector{aliased}
 }

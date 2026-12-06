@@ -15,7 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// choosingProvidersLines runs the rest of the test at info and returns a reader of the "Choosing
+// choosingProvidersLines runs the rest of the test at debug and returns a reader of the "Choosing
 // providers" lines written since, each with whether csm.lock was free when it was written. A reader
 // that holds the lock for a moment (a probe) is waited out; the goroutine writing the line, if it
 // holds the lock, never lets go, and the line reads as written under it.
@@ -45,7 +45,7 @@ func choosingProvidersLines(t *testing.T, csm *ConsumerSessionManager) func() []
 		return len(p), nil
 	}))
 	restore := utils.SetStdLogger(zerolog.New(io.Discard))
-	utils.SetGlobalLoggingLevel("info")
+	utils.SetGlobalLoggingLevel("debug")
 	utils.SetStdLogger(zerolog.New(writer))
 	t.Cleanup(func() {
 		utils.SetGlobalLoggingLevel("debug")
@@ -91,7 +91,7 @@ func TestChoosingProviders_WrittenOutsideTheLock(t *testing.T) {
 	require.Len(t, lines, 1)
 	line := lines[0]
 	require.True(t, line.lockFree, "the line is written with csm.lock released")
-	require.Equal(t, "info", line.record["level"])
+	require.Equal(t, "debug", line.record["level"])
 	require.Equal(t, "4242", line.record["GUID"])
 	require.Equal(t, chosen, line.record["chosenProviders"])
 	require.Equal(t, "map[]", line.record["ignoredProvidersList"], "the ignored set as the selection saw it")
@@ -109,10 +109,11 @@ func TestChoosingProviders_WrittenOutsideTheLock(t *testing.T) {
 	require.True(t, lines[1].lockFree, "stickyCandidate's line is written with csm.lock released")
 }
 
-// Below info a selection records nothing, so it copies nothing.
-func TestChoosingProviders_RecordsNothingBelowInfo(t *testing.T) {
+// Below debug a selection records nothing, so it copies nothing. Info is the first level that
+// drops the line.
+func TestChoosingProviders_RecordsNothingBelowDebug(t *testing.T) {
 	restore := utils.SetStdLogger(zerolog.New(io.Discard))
-	utils.SetGlobalLoggingLevel("warn")
+	utils.SetGlobalLoggingLevel("info")
 	t.Cleanup(func() {
 		utils.SetGlobalLoggingLevel("debug")
 		restore()

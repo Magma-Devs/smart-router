@@ -61,7 +61,7 @@ Errors returned by the blockchain node itself (not execution/state errors).
 |------|------|-------------|-----------|---------------|
 | **Generic Node Errors (2000-2099)** |||||
 | 2001 | `NODE_METHOD_NOT_FOUND` | Node reports the method is not on its surface; another provider may serve it (SubCategoryNodeCapability, MAG-2771) | Yes | JSON-RPC -32601 |
-| 2002 | `NODE_METHOD_NOT_SUPPORTED` | Method exists but is DISABLED on this specific node (provider tier / policy / admin config), or a part of it is, such as the pending block tag (MAG-5021). Retryable on a different provider (SubCategoryNodeCapability) | Yes | JSON-RPC -32004 / MessageContains("method not supported" / "pending state is not supported") |
+| 2002 | `NODE_METHOD_NOT_SUPPORTED` | Method exists but is DISABLED on this specific node (provider tier / policy / admin config), or a part of it is, such as the pending block tag (MAG-5021). Retryable on a different provider (SubCategoryNodeCapability) | Yes | JSON-RPC -32004 / MessageContains("method not supported" / "pending state is not supported"); a CometBFT node's answer about what its config leaves out: indexing switched off, the psql indexer, ABCI results it does not keep (rule 3 below), on gRPC and REST too where a Cosmos SDK node passes it on |
 | 2003 | `NODE_INTERNAL_ERROR` | Internal node error. CometBFT's -32603 is read with its `data` first, and the reasons rule 3 below names get their own codes (MAG-5325) | Yes | JSON-RPC -32603 |
 | 2004 | `NODE_SERVER_ERROR` | Generic server error | Yes | JSON-RPC -32000 |
 | 2005 | `NODE_RATE_LIMITED` | Rate limited by node (SubCategoryRateLimit). On JSON-RPC the two wording rows still read "rate limit" and "too many requests" anywhere in a node's message, on every chain, until the release that ships MAG-5248 items 2 and 3; the provider rows decide once they go (MAG-5487). A node's "enhance_your_calm" is no rate limit: the HTTP/2 signal is read from the transport's error (2025). A JSON-RPC batch reply is one when every element is one by its own code and message (`common.JSONRPCBatchRateLimit`) | Yes | HTTP 429 / JSON-RPC code 429 / MessageContains("rate limit", "too many requests") on JSON-RPC, until MAG-5248 / a provider's code and sentence together: Ankr's -32090 "too many requests", QuickNode's -32007 "request limit reached" / proxyd's "over rate limit" on EVM / a chain's own row: XRPL `tooBusy`, Tron: the rate limiter's whole servlet-error message (§9.4) / gRPC: a status whose text names a rate limit / Go's HTTP/2 GOAWAY with ENHANCE_YOUR_CALM for a stream the server never received ("Transport received GOAWAY from server"), on JSON-RPC and REST |
@@ -83,8 +83,8 @@ Errors returned by the blockchain node itself (not execution/state errors).
 | 2021 | `NODE_URL_REFUSED` | GraphQL only (MAG-5121): HTTP 404, 405 or a redirect on GraphQL's one url. Says the configured url is wrong, so every request to it fails the same way: retried and blamed on the endpoint | Yes | HTTP 404, 405, 3xx (GraphQL) |
 | 2022 | `NODE_UNLISTED_SERVER_ERROR` | REST (MAG-5490): a 5xx no status row names. A provider fault: retried and blamed. May have reached the node, like a 502 or 504. A body a chain's own row reads is the node's answer instead, with that row's verdict (§9.2) | Yes | HTTP 505–511, 528, 529, 531–599 (REST) |
 | 2025 | `NODE_HTTP2_RATE_LIMITED` | JSON-RPC and REST (MAG-5487): the server asked the router to slow down at the HTTP/2 layer on a stream it had received, a stream reset with ENHANCE_YOUR_CALM or a GOAWAY with it that closed the connection while the stream was in flight (SubCategoryRateLimit). Held off and not scored, as 2005 is. May have reached the node, so a write cut off this way is unclear. A GOAWAY for a stream the server never received is 2005. Read from the transport's error only, never from a node's reply. gRPC reads the same frame as the node's status, 2005 (MAG-5865) | Yes | Go's HTTP/2 transport: `stream error: ...; ENHANCE_YOUR_CALM`, `server sent GOAWAY and closed the connection; ... ErrCode=ENHANCE_YOUR_CALM` |
-| 2023 | `NODE_SUBSCRIPTION_LIMIT` | WebSocket subscribe: the connection already holds as many subscriptions as the node allows one client, or already holds this one. The router puts many clients' subscriptions on one upstream connection, so CometBFT's default of 5 per client is routine. The node's truthful limit: neither scored nor held off | Yes | CometBFT -32603 `max_subscriptions_per_client N reached`, `already subscribed` (the whole data) |
-| 2024 | `NODE_SUBSCRIPTION_CAPACITY` | WebSocket subscribe: the node serves as many subscribing clients as it allows, and refuses the next on any connection. Not the endpoint failing, so not scored; and it says nothing of the node's other requests, so no rate limit, which would hold the url off for its relays and its chain tracker's poll. The WebSocket manager holds the url off for subscriptions alone | Yes | CometBFT -32603 `max_subscription_clients N reached` (the whole data) |
+| 2023 | `NODE_SUBSCRIPTION_LIMIT` | WebSocket subscribe: the connection already holds as many subscriptions as the node allows one client, or already holds this one. The router puts many clients' subscriptions on one upstream connection, so CometBFT's default of 5 per client is routine. The node's truthful limit: neither scored nor held off | Yes | CometBFT -32603 `max_subscriptions_per_client N reached`, `already subscribed` (the whole data); `broadcast_tx_commit` refuses with the first before it sends the transaction, also under a GET URI request's 500 |
+| 2024 | `NODE_SUBSCRIPTION_CAPACITY` | WebSocket subscribe: the node serves as many subscribing clients as it allows, and refuses the next on any connection. Not the endpoint failing, so not scored; and it says nothing of the node's other requests, so no rate limit, which would hold the url off for its relays and its chain tracker's poll. The WebSocket manager holds the url off for subscriptions alone | Yes | CometBFT -32603 `max_subscription_clients N reached` (the whole data); `broadcast_tx_commit` refuses with it before it sends the transaction, also under a GET URI request's 500, and such a relay is neither scored nor held off |
 
 > **SubCategoryDataScope is no longer 2017 alone.** FAILOVER-TASKS section 2 extended it to every
 > "the answer you want is not here" code: 2012, 2013, 3201-3206, and the chain-specific not-found
@@ -141,6 +141,7 @@ Uses a **tiered classification system** (see Section 3 for details):
 | 3205 | `CHAIN_DATA_NOT_AVAILABLE` | Historical data not available | Yes | Universal |
 | 3206 | `CHAIN_BLOCK_TOO_OLD` | Block results only for recent blocks | Yes | Cosmos |
 | 3207 | `CHAIN_LOG_RESPONSE_TOO_LARGE` | Log query returned too many results | No | EVM |
+| 3208 | `CHAIN_RESPONSE_TOO_LARGE` | The answer is larger than the node serves in one reply, and every node of the chain refuses it alike: CometBFT's `genesis` for a genesis over its fixed 16 MiB chunk ("use the genesis_chunked API instead"). The node's answer goes back; not the node's fault | No | CometBFT (Tendermint RPC) |
 | **Solana-Specific (3300-3319) — Tier 2** |||||
 | 3302 | `CHAIN_SOLANA_MISSING_LONG_TERM` | Slot missing in long-term storage (-32009) | No | Solana |
 | 3303 | `CHAIN_SOLANA_LEDGER_JUMP` | Missing due to ledger jump/snapshot (-32007) | Yes | Solana |
@@ -433,9 +434,14 @@ starts a new sequence of consecutive failures for its endpoint.
    | `timed out waiting for tx to be included in a block` | 2019 `NODE_ABORTED` |
    | `height must be greater than 0, but got N`, `heights must be non-negative`, `page should be within [1, N] range, given M` with M below 1, an `order_by` error, `maximum query length exceeded`, a search query that does not parse or compile, `no evidence was provided`, `evidence.ValidateBasic failed: …`, `failed to add evidence: Invalid evidence: …`, `error during searching for a hash in the query: encoding/hex: …` (a `tx.hash` that is not hex), `there are N chunks, M is invalid` | 4003 `USER_INVALID_PARAMS`: the first node's answer, no retry |
    | `min height N can't be greater than max height M`, `page should be within [1, N] range, given M` with M of 1 or more | 3205 `CHAIN_DATA_NOT_AVAILABLE`: retried, not at fault. CometBFT clamps a range to the node's own base and height, and counts pages from its own index |
+   | `transaction indexing is disabled`, `block indexing is disabled` (`tx_index.indexer = "null"`); `the TxIndexer.Get method is not supported`, `the TxIndexer.Search method is not supported`, `the BlockIndexer.Search method is not supported` (the psql indexer, which serves no lookup or search); `node is not persisting abci responses` (v0.34, v0.37), `node is not persisting finalize block responses` (v0.38, v1.0) (`storage.discard_abci_responses`) | 2002 `NODE_METHOD_NOT_SUPPORTED`: retried, not at fault. The node's config leaves the capability out, and another node may have it |
+   | `genesis response is large, please use the genesis_chunked API instead` | 3208 `CHAIN_RESPONSE_TOO_LARGE`: the first node's answer, no retry, not at fault. CometBFT's chunk size is fixed (16 MiB), so every node of the chain answers it alike |
+   | `could not find results for height #N`, `could not find validator set for height #N`, `could not find consensus params for height #N: <the database's error>` | 3205 `CHAIN_DATA_NOT_AVAILABLE`: retried, not at fault. The node does not hold them for that height: state it pruned, or never had after a state sync |
    | anything else | 2003 `NODE_INTERNAL_ERROR`, as before |
 
    `broadcast_tx_commit` prefixes a mempool refusal with `error on broadcastTxCommit: `; the rows allow it. A batch is classified with its HTTP status for a code. A row anchored on an element's "Internal error: " gives an element's internal error with a sentence above the verdict it gets alone; with any other data it keeps main's batch verdict, `UNKNOWN_ERROR`, and the data reaches no row after it. A batch's text joins its elements' messages, which may echo the caller, so that row blames no endpoint.
+
+   The configuration sentences are the same in v0.34, v0.37, v0.38 and v1.0. A Cosmos SDK node passes some of them on through its gRPC services: the transaction index's (`transaction indexing is disabled`, `the TxIndexer.Get method is not supported`, `the TxIndexer.Search method is not supported`) from GetTx, and from GetTxsEvent behind "failed to search for txs: ", and `could not find validator set for height #N` from GetValidatorSetByHeight. The gRPC table reads them at the start of the status message under Unknown (2) or Internal (13), and the Cosmos gateway's REST rows under its 500, with the verdicts above (`cometBFTRelayedSentence`); the HTTP client's "error in json rpc client, ..." wrapper is allowed ahead of the sentence. The others are not served through the SDK's gRPC services.
 
 4. **An application's own text takes no verdict about the node.** A failed `abci_query` answers inside an ordinary reply with the application's code, codespace and log. The Tendermint reader writes it as `common.ABCIQueryFailureMessage`, "abci query failed: code <code>, codespace <codespace>: <log>". The log is the application's text, not the node's: an application error, or a CosmWasm contract's own error. `ClassifyError` skips every row whose verdict speaks for the node, at fault (`EndpointAtFault`) or rate-limited (`IsRateLimited`), for a text the reader wrote that way. Rows about the request or the chain still apply ("insufficient funds", "account not found"), and a log no such row reads is `UNKNOWN_ERROR`, as before. It is the move the JSON-RPC table makes for a revert's reason, which is read before the message rows.
 
@@ -776,8 +782,8 @@ unchanged. What "node error" changes is the same as on JSON-RPC:
   vendor broadcast the transaction). This is the whole of what MAG-3972/3974/3976 need.
 - The error registry classifies the reply, and its REST status rows decide the rest.
 - Every REST node error is counted the way a JSON-RPC one is (`smartrouter_errors_total`,
-  `router-identified-node-error: true` on the reply) and logged as "received node error reply from
-  provider": at ERROR when the endpoint is at fault, at DEBUG when it is not (9.3, item 6). It is
+  `router-identified-node-error: true` on the reply), recorded in the request's `relay_end` as a
+  `node_error` attempt, and logged as "received node error reply from provider" at DEBUG. It is
   not cached — no non-2xx reply ever was.
 
 ### 9.1 Status rows — current verdicts
@@ -855,6 +861,8 @@ CANTO. That costs a list a new chain must be added to.
 | CosmosSDK, EVM (CANTO's gateway) | the sentence "requested block height is bigger then the chain length", at the start of the message | `CHAIN_BLOCK_NOT_FOUND` | yes | no (data-scope) |
 | CosmosSDK, EVM (CANTO's gateway) | `500` + "is not available, lowest height" | `CHAIN_STATE_PRUNED` | yes | no (data-scope) |
 | CosmosSDK, EVM (CANTO's gateway) | `500` + "decoding bech32 failed" | `USER_INVALID_PARAMS` | no | no |
+| CosmosSDK, EVM (CANTO's gateway) | `500` + CometBFT's "transaction indexing is disabled", "the TxIndexer.Get method is not supported" or "the TxIndexer.Search method is not supported", at the start of the message | `NODE_METHOD_NOT_SUPPORTED` | yes | no (node-capability) |
+| CosmosSDK, EVM (CANTO's gateway) | `500` + CometBFT's "could not find validator set for height #N", at the start of the message | `CHAIN_DATA_NOT_AVAILABLE` | yes | no (data-scope) |
 | EVM (EOS's nodeos) | `400` + "unknown block" | `CHAIN_BLOCK_NOT_FOUND` | yes | no (data-scope) |
 | MultiversX | `500` + "transaction not found" | `CHAIN_TX_NOT_FOUND` | yes | no (data-scope) |
 
@@ -936,7 +944,9 @@ as failed, so it lost availability on every such answer: a client asking for a p
 wallet simulating with a stale sequence, lowered the score of every endpoint it reached. A claimed
 `500` is now scored by its verdict. This is the rule JSON-RPC already keeps for a 5xx with a body
 (`answerInsideStatusError`, MAG-5674). A `500` whose verdict blames the endpoint (empty, or a body
-no row knows: `NODE_INTERNAL_ERROR`) is not claimed and is still scored.
+no row knows: `NODE_INTERNAL_ERROR`) is not claimed and is still scored. A client's Tendermint GET
+that CometBFT answered with its JSON-RPC error under a `500` (`uriServerErrorIsNodeReply`) is scored
+the same way, by its body's verdict, as the same error inside a JSON-RPC POST's `200` is.
 
 Only a JSON body is claimed, under any status. The rows read free text, so without that check a
 proxy's HTML or plain-text page that quotes a row's words (`transaction not found` in a stack trace)
@@ -971,9 +981,10 @@ reading was the wrong one.
    each is the gateway's own refusal of a verb or a route, which another provider may not share,
    so both are now retried (decision 11).
 5. **Message rows above status rows.** The ordering contract in 9.1.
-6. **A not-at-fault node error logs at DEBUG**, not ERROR. The metric is unchanged
-   (`LogCodedNodeAnswer` fires `EmitErrorMetric` exactly as `LogCodedError` does), so
-   `smartrouter_errors_total` keeps counting; only the level moves.
+6. **A node error reply logs at DEBUG**, not ERROR, whether or not the endpoint is at fault. The
+   metric is unchanged (`LogCodedNodeAnswer` fires `EmitErrorMetric` exactly as `LogCodedError`
+   does), so `smartrouter_errors_total` keeps counting every attempt, and the request's
+   `relay_end` records each one as a `node_error` attempt.
 
 7. **The broadcast fix and the status map ship together.** Change 1 alone would make every REST
    non-2xx a node error with no row to govern it, and the table's default for a status with no

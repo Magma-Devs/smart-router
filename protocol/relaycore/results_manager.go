@@ -482,15 +482,10 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 		if isWrite(protocolMessage) {
 			response.RelayResult.IsSlotAlreadyUsed = common.IsSlotAlreadyUsed(chainFamily, apiInterfaceOf(protocolMessage), errorCode, err.Error())
 		}
-		// ERROR only when the endpoint is to blame. A not-found, a pruned height, a rejected
-		// transaction is the node answering the question it was asked, and on REST those are
-		// routine — see LogCodedNodeAnswer. The metric fires either way.
-		logNodeError := common.LogCodedNodeAnswer
-		if nodeClassified.EndpointAtFault() {
-			logNodeError = func(description string, err error, routerError *common.RouterError, chainID string, origin common.ErrorOrigin, chainErrorCode int, chainErrorMessage string, attributes ...utils.Attribute) {
-				common.LogCodedError(description, err, routerError, chainID, origin, chainErrorCode, chainErrorMessage, attributes...)
-			}
-		}
+		// A debug line, whoever is to blame: the request's relay_end records the attempt (outcome
+		// node_error, its error_code and node_code), the fleet Loki counts it from there
+		// (smartrouter_relay_errors, smartrouter_relay_first_failed_attempt), and
+		// smartrouter_errors_total counts every attempt. See LogCodedNodeAnswer.
 		// A write's signed bytes never reach a log line (MAG-5122), whether the request carries them
 		// or the node's reply echoes them. They are taken out before any cut: CapStringLen keeps
 		// the request's tail, where a GraphQL write's variables are.
@@ -498,13 +493,13 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 		if loggedMessage != errorMessage {
 			loggedErr = fmt.Errorf("%s", loggedMessage)
 		}
-		// The payloads are built only for a line that is written: a node's answer is a debug line.
+		// The payloads are built only for a line that is written.
 		var payload, requestPayload string
-		if nodeClassified.EndpointAtFault() || utils.IsDebugEnabled() {
+		if utils.IsDebugEnabled() {
 			payload = parser.CapStringLen(chainlib.RedactSignedBytesForLog(protocolMessage, string(response.RelayResult.Reply.Data)))
 			requestPayload = parser.CapStringLen(chainlib.RedactSignedBytesForLog(protocolMessage, reqPayload))
 		}
-		logNodeError("received node error reply from provider", loggedErr, nodeClassified, rp.chainID, rp.origin(protocolMessage), errorCode, loggedMessage,
+		common.LogCodedNodeAnswer("received node error reply from provider", loggedErr, nodeClassified, rp.chainID, rp.origin(protocolMessage), errorCode, loggedMessage,
 			utils.LogAttr("GUID", rp.guid),
 			utils.LogAttr("provider", response.RelayResult.ProviderInfo),
 			utils.LogAttr("statusCode", response.RelayResult.StatusCode),
