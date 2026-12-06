@@ -597,8 +597,12 @@ func rowSample(matcher ErrorMatcher) (text string, code int, ok bool) {
 			return "", 0, false
 		}
 		return regexSample(parsed), m.codes[0], true
-	case nodeosMessageMatcher:
-		return m.message, m.status, true
+	case codeAndMessageRegexMatcher:
+		parsed, err := syntax.Parse(m.re.String(), syntax.Perl)
+		if err != nil {
+			return "", 0, false
+		}
+		return regexSample(parsed), m.code, true
 	}
 	return "", 0, false
 }
@@ -687,18 +691,20 @@ func TestTheGenericRESTTableOpensWithTheRefusalRowsStep1bRuns(t *testing.T) {
 }
 
 // nodeos writes one fixed message for an unknown block, so the row reads that message whole, in any
-// case. A 400 whose message holds the words inside other text is not nodeos's and keeps the generic
-// 400's verdict, the caller's, not asked again. EVM and a chain with no family are the two that read
-// the row.
+// case, where restNodeSentence reads a node's sentence, and under the 400 nodeos sends with it. A 400
+// whose message holds the words inside other text is not nodeos's and keeps the generic 400's verdict,
+// the caller's, not asked again; under another status the status decides. EVM and a chain with no
+// family are the two that read the row.
 func TestRESTUnknownBlockIsNodeosWholeMessage(t *testing.T) {
 	for _, family := range []ChainFamily{ChainFamilyEVM, ChainFamilyUnknown} {
-		for _, text := range []string{"Unknown Block", "unknown block"} {
+		for _, text := range []string{"Unknown Block", "unknown block", "UNKNOWN BLOCK"} {
 			require.Same(t, RouterErrorChainBlockNotFound, ClassifyError(nil, family, TransportREST, 400, text), "family %d: %q", family, text)
 		}
-		for _, text := range []string{"x Unknown Block", "Unknown Block x", "HTTP 400: x unknown block", `parsing "unknown block": invalid syntax`} {
+		for _, text := range []string{"x Unknown Block", "Unknown Block x", "Unknown Block\n", "HTTP 400: x unknown block", `parsing "unknown block": invalid syntax`} {
 			got := ClassifyError(nil, family, TransportREST, 400, text)
 			require.Same(t, RouterErrorUserInvalidRequest, got, "family %d: %q", family, text)
 			require.False(t, got.Retryable, "family %d: %q is the caller's", family, text)
 		}
+		require.Same(t, RouterErrorNodeInternalError, ClassifyError(nil, family, TransportREST, 500, "Unknown Block"), "family %d: a 500 is read by its status", family)
 	}
 }

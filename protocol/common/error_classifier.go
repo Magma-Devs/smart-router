@@ -403,29 +403,14 @@ var sidecarRESTRows = []errorMapping{
 //
 //	{"code":400,"message":"Unknown Block","error":{"code":3100002,"name":"unknown_block_exception",...}}
 //
-// "unknown block" is two common English words, so the row reads nodeos's message whole, and under the
-// 400 nodeos sends with it (nodeosMessage). Ungated by the status, it fired on any status: a 500 saying
-// "unknown blockchain id" classified as block-not-found and the endpoint was never scored for it. A
-// 400 whose message quotes the request, as the Cosmos gateway's for a path parameter does, keeps the
-// verdict the later rows give it.
+// "unknown block" is two common English words, so the row reads nodeos's message where restNodeSentence
+// reads a node's sentence, with nothing after it, and under the 400 nodeos sends with it. nodeos writes
+// one fixed message per exception, so the same words inside any other text are not nodeos's. Ungated by
+// the status, the row fired on any status: a 500 saying "unknown blockchain id" classified as
+// block-not-found and the endpoint was never scored for it. A 400 whose message quotes the request, as
+// the Cosmos gateway's for a path parameter does, keeps the verdict the later rows give it.
 var nodeosRESTRows = []errorMapping{
-	{nodeosMessage(400, "Unknown Block"), RouterErrorChainBlockNotFound}, // nodeos unknown_block_exception
-}
-
-// nodeosMessage matches nodeos's message for an exception under status: the whole of the text the REST
-// reader takes from the body's "message" (extractErrorMessage), in any case, and nothing else. nodeos
-// writes one fixed message per exception, so the same words inside any other text are not nodeos's.
-func nodeosMessage(status int, message string) ErrorMatcher {
-	return nodeosMessageMatcher{status: status, message: message}
-}
-
-type nodeosMessageMatcher struct {
-	status  int
-	message string
-}
-
-func (m nodeosMessageMatcher) Matches(errorCode int, errorMessage string) bool {
-	return errorCode == m.status && strings.EqualFold(errorMessage, m.message)
+	{codeAndMessageRegex(400, restNodeSentencePattern("Unknown Block")+`$`), RouterErrorChainBlockNotFound}, // nodeos unknown_block_exception
 }
 
 // multiversXRESTRows is what the MultiversX gateway writes in its error body.
@@ -486,7 +471,12 @@ func chainInterfaceVerdict(table map[ChainFamily]map[TransportType][]errorMappin
 // message opens with "rpc error: code = InvalidArgument desc = " ahead of the sentence. That lead
 // is the node's own, and the sentence after it is read too.
 func restNodeSentence(sentence string) ErrorMatcher {
-	return MessageRegex(`(?i)^(?:HTTP \d+: )?(?:rpc error: code = [A-Za-z]+ desc = )?` + regexp.QuoteMeta(sentence))
+	return MessageRegex(restNodeSentencePattern(sentence))
+}
+
+// restNodeSentencePattern is the regular expression restNodeSentence reads sentence with.
+func restNodeSentencePattern(sentence string) string {
+	return `(?i)^(?:HTTP \d+: )?(?:rpc error: code = [A-Za-z]+ desc = )?` + regexp.QuoteMeta(sentence)
 }
 
 // familyScopedMatcher is a generic row read only on the chains of some families: one node

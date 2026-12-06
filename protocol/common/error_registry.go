@@ -732,6 +732,21 @@ func CodeAndMessage(code int, substring string) ErrorMatcher {
 	return codeAndMessageMatcher{code: code, substring: strings.ToLower(substring)}
 }
 
+// codeAndMessageRegex matches only when BOTH the error code and the regex on the message match: a
+// node's own sentence (MessageRegex) that it writes under one status only.
+type codeAndMessageRegexMatcher struct {
+	code int
+	re   *regexp.Regexp
+}
+
+func (m codeAndMessageRegexMatcher) Matches(errorCode int, errorMessage string) bool {
+	return errorCode == m.code && m.re.MatchString(errorMessage)
+}
+
+func codeAndMessageRegex(code int, pattern string) ErrorMatcher {
+	return codeAndMessageRegexMatcher{code: code, re: regexp.MustCompile(pattern)}
+}
+
 // HTTPStatusContains matches an HTTP status in an error message where the router wrote it, and
 // nowhere else. A number inside the node's own text is not a status: a Cosmos log's "500uatom" or
 // "channel-429", a sequence number or a height read as one blamed the endpoint or held every

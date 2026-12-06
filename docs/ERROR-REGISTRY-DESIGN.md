@@ -866,7 +866,7 @@ CANTO. That costs a list a new chain must be added to.
 | CosmosSDK, EVM (CANTO's gateway) | `500` + "decoding bech32 failed" | `USER_INVALID_PARAMS` | no | no |
 | CosmosSDK, EVM (CANTO's gateway) | `500` + CometBFT's "transaction indexing is disabled", "the TxIndexer.Get method is not supported" or "the TxIndexer.Search method is not supported", at the start of the message | `NODE_METHOD_NOT_SUPPORTED` | yes | no (node-capability) |
 | CosmosSDK, EVM (CANTO's gateway) | `500` + CometBFT's "could not find validator set for height #N", at the start of the message | `CHAIN_DATA_NOT_AVAILABLE` | yes | no (data-scope) |
-| EVM (EOS's nodeos) | `400` + nodeos's message "Unknown Block", the whole message | `CHAIN_BLOCK_NOT_FOUND` | yes | no (data-scope) |
+| EVM (EOS's nodeos) | `400` + nodeos's message "Unknown Block", at the start of the message with nothing after it | `CHAIN_BLOCK_NOT_FOUND` | yes | no (data-scope) |
 | MultiversX | `500` + "transaction not found" | `CHAIN_TX_NOT_FOUND` | yes | no (data-scope) |
 
 The generic REST rows, for every chain:

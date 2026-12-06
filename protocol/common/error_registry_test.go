@@ -1505,12 +1505,15 @@ func checkShadow(t *testing.T, i, j int, a, b errorMapping) {
 			i, aCode.code, a.RouterError.Name, j, bCode.code, b.RouterError.Name)
 	}
 
-	// nodeosMessage shadowing: b reads one code and one whole message, so an earlier row that reads
-	// that message under that code matches every error b does.
-	if bNodeos, ok := b.Matcher.(nodeosMessageMatcher); ok {
-		if a.Matcher.Matches(bNodeos.status, bNodeos.message) {
-			t.Errorf("matcher[%d] %+v→%s shadows matcher[%d] nodeosMessage(%d, %q)→%s, which would never match",
-				i, a.Matcher, a.RouterError.Name, j, bNodeos.status, bNodeos.message, b.RouterError.Name)
+	// codeAndMessageRegex shadowing: b reads one code and a node's sentence. An earlier row that reads
+	// b's sentence (its rowSample) under that code matches the error b is written for.
+	if bRegex, ok := b.Matcher.(codeAndMessageRegexMatcher); ok {
+		text, code, sampled := rowSample(bRegex)
+		if !sampled {
+			t.Errorf("matcher[%d] codeAndMessageRegex(%d, %q): no sample text for its pattern", j, bRegex.code, bRegex.re)
+		} else if a.Matcher.Matches(code, text) {
+			t.Errorf("matcher[%d] %+v→%s shadows matcher[%d] codeAndMessageRegex(%d, %q)→%s, which would never match",
+				i, a.Matcher, a.RouterError.Name, j, bRegex.code, bRegex.re, b.RouterError.Name)
 		}
 		return
 	}
