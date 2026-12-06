@@ -988,7 +988,7 @@ func validateProviderTier(
 			)
 			continue
 		}
-		utils.FormatInfo("Provider validated successfully",
+		utils.FormatDebug("Provider validated successfully",
 			utils.LogAttr("chain", rpcEndpoint.ChainID),
 			utils.LogAttr("tier", tier.String()),
 			utils.LogAttr("provider", p.Name),

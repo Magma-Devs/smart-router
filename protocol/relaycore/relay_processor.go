@@ -1676,11 +1676,18 @@ func (rp *RelayProcessor) buildFailureResult(protocolErrors []RelayError) (*comm
 		}
 	}
 
-	// Log with classified error code for metrics/observability
+	// One line per failed relay: the classified one when there is a classification, and the plain
+	// one otherwise. The returned error reads the same either way. Each attempt was counted by its
+	// sender, so a client's request is counted once more under source="request", apart from them;
+	// the router's own relays are not.
 	if bestRouterError != nil {
 		chainID, apiInterface := rp.chainIdAndApiInterfaceGetter.GetChainIdAndApiInterface()
-		common.LogCodedError("failed relay, insufficient results", processingError, bestRouterError,
-			chainID, common.ErrorOriginOf(rp.ctx, apiInterface), 0, "", utils.LogAttr("GUID", rp.guid))
+		if common.ErrorSourceOf(rp.ctx) == common.ErrorSourceClient {
+			common.EmitErrorMetric(bestRouterError, chainID, common.ErrorOrigin{APIInterface: apiInterface, Source: common.ErrorSourceRequest})
+		}
+		common.LogCodedErrorLine("failed relay, insufficient results", processingError, bestRouterError,
+			chainID, 0, "", utils.LogAttr("GUID", rp.guid))
+		return returnedResult, utils.FormatErrorSilent("failed relay, insufficient results", processingError, utils.LogAttr("GUID", rp.guid))
 	}
 
 	return returnedResult, utils.FormatError("failed relay, insufficient results", processingError, utils.LogAttr("GUID", rp.guid))
