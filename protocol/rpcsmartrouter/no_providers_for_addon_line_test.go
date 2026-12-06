@@ -17,10 +17,11 @@ import (
 
 const noProvidersForAddonLine = "No Providers For Addon"
 
-// countNoProvidersForAddonLines counts the error lines the missing add-on alert counts.
-func countNoProvidersForAddonLines() int {
+// countNoProvidersForAddonLines counts the error lines the missing add-on alert counts, reading
+// the whole debug log buffer: bufferLines is the size the test enabled it with.
+func countNoProvidersForAddonLines(bufferLines int) int {
 	count := 0
-	for _, raw := range utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 1000) {
+	for _, raw := range utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, bufferLines) {
 		record := map[string]any{}
 		if json.Unmarshal(raw, &record) != nil {
 			continue
@@ -117,7 +118,8 @@ func TestNoProvidersForAddonLine(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			utils.EnableDebugLogBuffer(1000)
+			const bufferLines = 1000
+			utils.EnableDebugLogBuffer(bufferLines)
 			t.Cleanup(utils.DisableDebugLogBuffer)
 			utils.ClearDebugLogBuffer()
 
@@ -129,7 +131,7 @@ func TestNoProvidersForAddonLine(t *testing.T) {
 			require.ErrorIs(t, err, routersession.PairingListEmptyError, "the state machine keys on the sentinel")
 			require.Contains(t, err.Error(), noProvidersForAddonLine, "the caller reads the same error with or without the line")
 			require.Contains(t, err.Error(), "addon:debug")
-			require.Equal(t, tc.wantLines, countNoProvidersForAddonLines())
+			require.Equal(t, tc.wantLines, countNoProvidersForAddonLines(bufferLines))
 		})
 	}
 }
@@ -140,25 +142,28 @@ func TestNoProvidersForAddonLine(t *testing.T) {
 // providers, they are only behind, so the line must not be written. The caller gets
 // insufficient-capacity as before (MAG-5843).
 //
-// A cross-validated request for an add-on no provider serves never reaches the line: the capacity
-// check refuses it first ("requested cross-validation maxParticipants exceeds available candidate
-// endpoints"). A missing add-on writes the line on a plain request, which TestNoProvidersForAddonLine
-// and TestGetSessions_RequiredBlockRecordsOnlyAddonProvidersSetAside cover.
+// A cross-validated request that no url can take, for an add-on no provider serves or for a method
+// no url's methods list allows (MAG-5857), never reaches the line: the capacity check refuses it
+// first ("requested cross-validation maxParticipants exceeds available candidate endpoints"). A
+// missing add-on writes the line on a plain request, which TestNoProvidersForAddonLine and
+// TestGetSessions_RequiredBlockRecordsOnlyProvidersWithAURLForTheRequest cover.
 func TestNoProvidersForAddonLine_CrossValidatedBlockBelowTheAddonProviders(t *testing.T) {
 	const (
-		requested = 1000
-		behind    = 940
+		requested   = 1000
+		behind      = 940
+		bufferLines = 100000
 	)
 	params := fmt.Sprintf(`["0x%x",{"tracer":"callTracer"}]`, requested)
 	debug := []string{"debug"}
 	otherMethod := []string{"debug_traceTransaction"}
 
 	// relayEndSkipReasons returns, by upstream, the reason the request's relay_end line gives for
-	// passing it over.
-	relayEndSkipReasons := func(t *testing.T) map[string]string {
+	// passing it over, and whether the relay_end line has been written yet.
+	relayEndSkipReasons := func(t *testing.T) (map[string]string, bool) {
 		t.Helper()
 		reasons := map[string]string{}
-		for _, raw := range utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 100000) {
+		written := false
+		for _, raw := range utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, bufferLines) {
 			record := struct {
 				Message string `json:"message"`
 				Skipped []struct {
@@ -169,11 +174,12 @@ func TestNoProvidersForAddonLine_CrossValidatedBlockBelowTheAddonProviders(t *te
 			if json.Unmarshal(raw, &record) != nil || record.Message != "relay_end" {
 				continue
 			}
+			written = true
 			for _, skip := range record.Skipped {
 				reasons[skip.Upstream] = skip.Reason
 			}
 		}
-		return reasons
+		return reasons, written
 	}
 
 	for _, tc := range []struct {
@@ -227,7 +233,8 @@ func TestNoProvidersForAddonLine_CrossValidatedBlockBelowTheAddonProviders(t *te
 		},
 		{
 			// Every provider has debug, on a url restricted to another method. No url can take the
-			// request, so the add-on is missing for it, below the block or not: the line is written.
+			// request, below the block or not, so the capacity check refuses it before selection
+			// (MAG-5857): no line, and no provider is recorded as behind.
 			name: "the debug urls are restricted to another method and below the block",
 			upstreams: []requiredBlockUpstream{
 				{"debug-1", behind, requiredBlockNull},
@@ -236,7 +243,7 @@ func TestNoProvidersForAddonLine_CrossValidatedBlockBelowTheAddonProviders(t *te
 			},
 			addons:    map[string][]string{"debug-1": debug, "debug-2": debug, "debug-3": debug},
 			methods:   map[string][]string{"debug-1": otherMethod, "debug-2": otherMethod, "debug-3": otherMethod},
-			wantLines: 1,
+			wantLines: 0,
 			wantSkips: map[string]string{},
 		},
 		{
@@ -248,12 +255,12 @@ func TestNoProvidersForAddonLine_CrossValidatedBlockBelowTheAddonProviders(t *te
 			},
 			addons:    map[string][]string{"debug-1": debug, "debug-2": debug, "debug-3": debug},
 			methods:   map[string][]string{"debug-1": otherMethod, "debug-2": otherMethod, "debug-3": otherMethod},
-			wantLines: 1,
+			wantLines: 0,
 			wantSkips: map[string]string{},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			utils.EnableDebugLogBuffer(100000)
+			utils.EnableDebugLogBuffer(bufferLines)
 			t.Cleanup(utils.DisableDebugLogBuffer)
 			utils.ClearDebugLogBuffer()
 
@@ -270,11 +277,15 @@ func TestNoProvidersForAddonLine_CrossValidatedBlockBelowTheAddonProviders(t *te
 					require.Zero(t, hits[upstream.name].Load(), "%s was asked although nothing could serve the request", upstream.name)
 				}
 			}
-			require.Equal(t, tc.wantLines, countNoProvidersForAddonLines())
+			// The relay_end line is written after the caller's answer: wait for it, then compare, so
+			// a case that wants no skips cannot pass before the line exists.
 			require.Eventually(t, func() bool {
-				reasons := relayEndSkipReasons(t)
-				return len(reasons) == len(tc.wantSkips) && fmt.Sprint(reasons) == fmt.Sprint(tc.wantSkips)
-			}, 5*time.Second, 20*time.Millisecond, "relay_end skipped: got %v, want %v", relayEndSkipReasons(t), tc.wantSkips)
+				_, written := relayEndSkipReasons(t)
+				return written
+			}, 5*time.Second, 20*time.Millisecond, "no relay_end line was written")
+			reasons, _ := relayEndSkipReasons(t)
+			require.Equal(t, tc.wantSkips, reasons, "relay_end skipped")
+			require.Equal(t, tc.wantLines, countNoProvidersForAddonLines(bufferLines))
 		})
 	}
 }

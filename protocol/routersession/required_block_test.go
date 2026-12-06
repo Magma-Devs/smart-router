@@ -286,7 +286,7 @@ func TestGetSessions_RequiredBlockRecordsOnlyProvidersWithAURLForTheRequest(t *t
 			requiredBlock:      requiredBlock,
 			relayRoute:         newRelayRoute(nil, method),
 		}
-		_, err := csm.getValidConsumerSessionsWithProviderFromBackupProviderList(context.Background(), 1, ignored, cuForFirstRequest, requiredBlock, addon, nil, 0, NewUsedProviders(nil))
+		_, err := csm.getValidConsumerSessionsWithProviderFromBackupProviderList(context.Background(), 1, ignored, cuForFirstRequest, requiredBlock, addon, nil, ignored.relayRoute, 0, NewUsedProviders(nil))
 		require.Error(t, err)
 		require.Equal(t, []string{"backup-named"}, ignored.belowRequiredBlock)
 	})
