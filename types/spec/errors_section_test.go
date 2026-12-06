@@ -178,3 +178,19 @@ func TestErrorsSectionThatCannotBeReadNeverFailsTheSpec(t *testing.T) {
 		require.NoError(t, none.DecodeError())
 	})
 }
+
+// The section the boot check leaves on a chain it refused (MAG-5847) is not "no section": it has no
+// rows or shapes, takes none from the parents, and is not one the router reads.
+func TestRefusedErrorsSectionInheritsNothing(t *testing.T) {
+	refused := RefusedErrorsSection()
+	require.True(t, refused.Refused())
+	require.False(t, refused.Inherits())
+	require.False(t, refused.Readable())
+	require.Empty(t, refused.Rows)
+	require.Empty(t, refused.Shapes)
+
+	var none *ErrorsSection
+	require.False(t, none.Refused())
+	require.True(t, none.Inherits(), "no section still inherits: that is what refused must not look like")
+	require.False(t, (&ErrorsSection{SchemaVersion: ErrorsSchemaVersion}).Refused())
+}

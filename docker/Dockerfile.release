@@ -25,6 +25,15 @@ FROM ${RUNNER_IMAGE}
 ARG TARGETARCH
 COPY dist/smartrouter_linux_${TARGETARCH}_*/smartrouter /bin/smart-router
 
+# The lava-specs commit this image bundles (MAG-5601), staged at lava-specs/
+# with its SPEC_COMMIT by scripts/fetch-lava-specs.sh before the build. The
+# router boots on it with no --use-static-spec, takes every chain's error
+# rows from it, and falls back to it when a --use-static-spec source fails
+# (--bundled-spec-dir, default /smart-router/specs).
+ARG LAVA_SPECS_COMMIT=unknown
+LABEL com.magmadevs.lava-specs.commit=$LAVA_SPECS_COMMIT
+COPY lava-specs/ /smart-router/specs/
+
 ENV HOME=/smart-router
 WORKDIR $HOME
 

@@ -29,12 +29,24 @@ func apiInterfaceOf(pm chainlib.ProtocolMessage) string {
 	return ""
 }
 
-// apiNameOf is the api identity the rows filter by (methods), "" when the message has no api.
-func apiNameOf(pm chainlib.ProtocolMessage) string {
+// rowMethodOf is the message's api as a spec row's or shape's methods names it (common.ErrorRowMethod):
+// verb and route on REST, the api's name elsewhere.
+func rowMethodOf(pm chainlib.ProtocolMessage) string {
 	if pm == nil || pm.GetApi() == nil {
 		return ""
 	}
-	return pm.GetApi().Name
+	verb := ""
+	if collection := pm.GetApiCollection(); collection != nil {
+		verb = collection.CollectionData.Type
+	}
+	return common.ErrorRowMethod(apiInterfaceOf(pm), verb, pm.GetApi().Name)
+}
+
+// countsUpstreamBody reports whether the side by side reads the body of a status error on
+// apiInterface: the JSON-RPC sender's 5xx, whose node error its spec rows act on. A REST or GraphQL
+// 5xx the relay path took as a transport failure is not the node's answer, and is not compared.
+func countsUpstreamBody(apiInterface string) bool {
+	return apiInterface == spectypes.APIInterfaceJsonRPC || apiInterface == spectypes.APIInterfaceTendermintRPC
 }
 
 // firstRecord is the record the prefix reads (common.ClassifyPrefix): the first of the reply's
@@ -164,12 +176,15 @@ func (rp *ResultsManagerInst) setErrorResponse(response *RelayResponse, protocol
 	// NODE_UNLISTED_SERVER_ERROR. Such an error is read by its status on the REST table, which is
 	// what the log line, the error metric and relay_end report (MAG-5490). Only an UNKNOWN_ERROR
 	// verdict is re-read, so every status the text rows name keeps its name.
+	//
+	// An attempt the router gave up on before sending the request (routersession.RequestNeverSent) is
+	// filed by the verdict its sender gave it (neverSentVerdict), before the text is read: its text
+	// names the router's own lookup or the request, so the rows read it as UNKNOWN_ERROR, or a
+	// lookup's timeout as the attempt's, and the endpoint was asked nothing (MAG-5134).
 	var classified *common.RouterError
+	neverSent := response.Err != nil && routersession.RequestNeverSent(response.Err)
 	if response.Err != nil {
-		classified = common.ClassifyError(common.DetectConnectionError(response.Err), common.ChainFamilyUnknown, common.TransportGRPC, 0, response.Err.Error())
-		if status, ok := restUpstreamStatus(response.Err, protocolMessage); ok && classified == common.RouterErrorUnknown {
-			classified = common.ClassifyError(nil, common.GetChainFamilyOrDefault(rp.chainID), common.TransportREST, status, "")
-		}
+		classified = ClassifyAttemptError(response.Err, rp.chainID, protocolMessage)
 	}
 	// A write's copy the sender failed on an upstream's status still carries the upstream's answer,
 	// and that answer is read for the slot-already-used signatures (PRD §5.2, MAG-5593): a gateway's
@@ -181,7 +196,18 @@ func (rp *ResultsManagerInst) setErrorResponse(response *RelayResponse, protocol
 	// JSON-RPC 5xx body read as the node's error. A transport failure has no answer and no record.
 	var httpErr *routersession.HTTPStatusError
 	if errors.As(response.Err, &httpErr) && len(httpErr.Body) > 0 && protocolMessage != nil {
-		response.RelayResult.ErrorRecords = chainlib.RecordsFromUpstreamBody(nil, apiInterfaceOf(protocolMessage), apiNameOf(protocolMessage), httpErr.StatusCode, httpErr.Body)
+		response.RelayResult.ErrorRecords = chainlib.RecordsFromUpstreamBody(common.ChainErrorPolicyOf(rp.chainID).Section(), apiInterfaceOf(protocolMessage), rowMethodOf(protocolMessage), httpErr.StatusCode, httpErr.Body)
+		// The JSON-RPC sender's spec rows act on the node error a 5xx carries (its retry verdict,
+		// classifyDirectRPCErrorWithSpecRows), so the side by side counts it, as it counts the same
+		// error under a 2xx: bitcoind answers a JSON-RPC 1.0 request's errors under a 500, and the 7-
+		// and 30-day windows must see the replies the switch will decide (MAG-5606, MAG-5609).
+		if countsUpstreamBody(apiInterfaceOf(protocolMessage)) {
+			common.ObserveSpecRows(rp.chainID, response.RelayResult.ErrorRecords, common.ReplyContext{
+				Method:  rowMethodOf(protocolMessage),
+				IsWrite: isWrite(protocolMessage),
+				Body:    httpErr.Body,
+			})
+		}
 	}
 	if isWrite(protocolMessage) {
 		if body := upstreamAnswerBody(response); len(body) > 0 {
@@ -192,13 +218,52 @@ func (rp *ResultsManagerInst) setErrorResponse(response *RelayResponse, protocol
 	// not a node-side error. Pass "" as chainErrorMessage so the chain_error_message
 	// structured field doesn't get polluted with sdkerrors strings. The full
 	// error still surfaces via the err argument.
-	common.LogCodedError("could not send relay to provider", response.Err, classified, rp.chainID, rp.origin(protocolMessage), 0, "",
-		utils.Attribute{Key: "GUID", Value: rp.guid},
-		utils.Attribute{Key: "provider", Value: response.RelayResult.ProviderInfo.ProviderAddress},
-		utils.Attribute{Key: "statusCode", Value: response.RelayResult.StatusCode},
-		utils.Attribute{Key: "providerTrailer", Value: response.RelayResult.ProviderTrailer},
-	)
+	//
+	// The line only: the sender counts the attempt in smartrouter_errors_total, including one that
+	// ends after the relay processor stopped reading and so never reaches here.
+	attributes := []utils.Attribute{
+		{Key: "GUID", Value: rp.guid},
+		{Key: "provider", Value: response.RelayResult.ProviderInfo.ProviderAddress},
+		{Key: "statusCode", Value: response.RelayResult.StatusCode},
+		{Key: "providerTrailer", Value: response.RelayResult.ProviderTrailer},
+	}
+	if neverSent {
+		// Nothing reached the provider: no fault of its own, and one line per request for a url held
+		// for want of a definition, so debug, under the sender's verdict (MAG-5134).
+		common.LogCodedNodeAnswerLine("relay not sent to provider", response.Err, classified, rp.chainID, 0, "", attributes...)
+	} else {
+		common.LogCodedErrorLine("could not send relay to provider", response.Err, classified, rp.chainID, 0, "", attributes...)
+	}
 	rp.protocolResponseErrors.AddError(RelayError{Err: response.Err, ProviderInfo: response.RelayResult.ProviderInfo, Response: response, RouterError: classified})
+}
+
+// neverSentVerdict is the verdict of an attempt the router never sent (routersession.RequestNeverSent):
+// the one its sender attached to the error, NODE_UNIMPLEMENTED for want of a method or type definition
+// and USER_INVALID_PARAMS for JSON the method's message does not read, or the same read from the
+// sentinel when the error carries none.
+func neverSentVerdict(err error) *common.RouterError {
+	if verdict := common.AsRouterError(err); verdict != nil {
+		return verdict
+	}
+	if errors.Is(err, routersession.ErrGRPCRequestNotValidJSON) {
+		return common.RouterErrorUserInvalidParams
+	}
+	return common.RouterErrorNodeUnimplemented
+}
+
+// ClassifyAttemptError is a failed attempt's verdict: relay_end's attempts[].error_code, the
+// error_name of "could not send relay to provider", and the name smartrouter_errors_total counts
+// the attempt under (the sender counts it, read by a relay processor or not). setErrorResponse
+// says how it reads the error.
+func ClassifyAttemptError(err error, chainID string, protocolMessage chainlib.ProtocolMessage) *common.RouterError {
+	if routersession.RequestNeverSent(err) {
+		return neverSentVerdict(err)
+	}
+	classified := common.ClassifyError(common.DetectConnectionError(err), common.ChainFamilyUnknown, common.TransportGRPC, 0, err.Error())
+	if status, ok := restUpstreamStatus(err, protocolMessage); ok && classified == common.RouterErrorUnknown {
+		classified = common.ClassifyError(nil, common.GetChainFamilyOrDefault(chainID), common.TransportREST, status, "")
+	}
+	return classified
 }
 
 // restUpstreamStatus is the status a REST upstream answered with, when err is a REST attempt's
@@ -274,9 +339,20 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 	if !response.RelayResult.ReplyCheckedClean() {
 		foundError, errorMessage = protocolMessage.CheckResponseError(response.RelayResult.Reply.Data, response.RelayResult.StatusCode)
 	}
-	if foundError && rp.notFoundIsAnswer && response.RelayResult.IsNotFoundAnswer {
-		foundError = false
-		response.RelayResult.IsNodeError = false
+	// A not-found answer (common.RelayResult.IsNotFoundAnswer) is an answer under cross-validation and
+	// a node error otherwise, so that one more provider is asked. A JSON-RPC null for a block named
+	// by its number (MAG-5933) is clean bytes that only its sender knows to be a not-found, so the
+	// flag decides there, and the verdict is the sender's: the provider does not hold the block.
+	nullNotFound := false
+	if response.RelayResult.IsNotFoundAnswer {
+		switch {
+		case rp.notFoundIsAnswer:
+			foundError = false
+			response.RelayResult.IsNodeError = false
+		case !foundError:
+			foundError, nullNotFound = true, true
+			errorMessage = "the provider answered null for a block named by its number"
+		}
 	}
 	if foundError {
 		// The checker's own words, before the fallbacks below stand the body in for a missing message:
@@ -351,9 +427,9 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 		// (zero CU, no retry) — a silent retry-starvation bug.
 		chainFamily := common.GetChainFamilyOrDefault(rp.chainID)
 		// The reply as the rows see it (common.ErrorRecord, PRD §3.1; MAG-5595): one record per batch
-		// element or GraphQL error, from the same body and status the verdict below is read from. The
-		// spec rows (MAG-5606) match these.
-		response.RelayResult.ErrorRecords = chainlib.RecordsFromReply(nil, apiInterfaceOf(protocolMessage), apiNameOf(protocolMessage), response.RelayResult.StatusCode, response.RelayResult.Reply.Data, checkerMessage)
+		// element or GraphQL error, from the same body and status the verdict below is read from, through
+		// the chain's shapes (its policy's, PRD §2.4). The spec rows (MAG-5606) match these.
+		response.RelayResult.ErrorRecords = chainlib.RecordsFromReply(common.ChainErrorPolicyOf(rp.chainID).Section(), apiInterfaceOf(protocolMessage), rowMethodOf(protocolMessage), response.RelayResult.StatusCode, response.RelayResult.Reply.Data, checkerMessage)
 		if request, ok := protocolMessage.GetRPCMessage().(graphQLOccurrences); ok {
 			common.ReadGraphQLPathsAsFields(response.RelayResult.ErrorRecords, request.Occurrences())
 		}
@@ -363,20 +439,30 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 		// direct sender files a 429 as a node error, MAG-3030, so this is the verdict those replies get
 		// already). Then the router's rows, with the inputs they read today: err is the node's reply
 		// text, so the transport-only rows stay out of it (MAG-4242); giving them the record instead is
-		// MAG-5248's (JSON-RPC), MAG-5254's (REST) and MAG-5132's (gRPC). The chain's policy (nil here)
-		// arrives with MAG-5606 and MAG-5609.
+		// MAG-5248's (JSON-RPC), MAG-5254's (REST) and MAG-5132's (gRPC). The chain's spec rows take the
+		// family rows' place in that order: counted beside them on every reply here (the side by side,
+		// MAG-5606), acting where the switch lets them (MAG-5609).
 		nodeClassified := ownClassification
+		if nullNotFound {
+			nodeClassified = common.RouterErrorNodeDataNotHeld
+		}
 		if rowReader, ok := protocolMessage.GetRPCMessage().(chainRowVerdictReader); ok && nodeClassified == nil {
 			nodeClassified = rowReader.ChainRowVerdict(response.RelayResult.Reply.Data)
 		}
 		if nodeClassified == nil {
 			replyContext := common.ReplyContext{
-				Method:          apiNameOf(protocolMessage),
+				Method:          rowMethodOf(protocolMessage),
 				IsWrite:         isWrite(protocolMessage),
 				Body:            response.RelayResult.Reply.Data,
 				ConnectionError: common.DetectConnectionErrorInReplyText(errorMessage),
 			}
-			if verdict, ok := common.ClassifyPrefix(nil, chainFamily, firstRecord(response.RelayResult, apiInterfaceOf(protocolMessage)), replyContext); ok {
+			common.ObserveSpecRows(rp.chainID, response.RelayResult.ErrorRecords, replyContext)
+			record := firstRecord(response.RelayResult, apiInterfaceOf(protocolMessage))
+			if verdict, acts := common.ChainErrorPolicyOf(rp.chainID).ActingVerdict(common.ChainScopeOf(rp.chainID), record, replyContext); acts {
+				// The switch lets the chain's spec rows decide this reply (MAG-5609): the prefix ran
+				// first inside the order, and a spec row took the family rows' place.
+				nodeClassified = verdict.Classified()
+			} else if verdict, ok := common.ClassifyPrefix(nil, chainFamily, record, replyContext); ok {
 				nodeClassified = verdict.Classified()
 			} else {
 				nodeClassified = common.ClassifyErrorIn(nil, common.ChainScopeOf(rp.chainID), transport, errorCode, err.Error())
@@ -396,15 +482,10 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 		if isWrite(protocolMessage) {
 			response.RelayResult.IsSlotAlreadyUsed = common.IsSlotAlreadyUsed(chainFamily, apiInterfaceOf(protocolMessage), errorCode, err.Error())
 		}
-		// ERROR only when the endpoint is to blame. A not-found, a pruned height, a rejected
-		// transaction is the node answering the question it was asked, and on REST those are
-		// routine — see LogCodedNodeAnswer. The metric fires either way.
-		logNodeError := common.LogCodedNodeAnswer
-		if nodeClassified.EndpointAtFault() {
-			logNodeError = func(description string, err error, routerError *common.RouterError, chainID string, origin common.ErrorOrigin, chainErrorCode int, chainErrorMessage string, attributes ...utils.Attribute) {
-				common.LogCodedError(description, err, routerError, chainID, origin, chainErrorCode, chainErrorMessage, attributes...)
-			}
-		}
+		// A debug line, whoever is to blame: the request's relay_end records the attempt (outcome
+		// node_error, its error_code and node_code), the fleet Loki counts it from there
+		// (smartrouter_relay_errors, smartrouter_relay_first_failed_attempt), and
+		// smartrouter_errors_total counts every attempt. See LogCodedNodeAnswer.
 		// A write's signed bytes never reach a log line (MAG-5122), whether the request carries them
 		// or the node's reply echoes them. They are taken out before any cut: CapStringLen keeps
 		// the request's tail, where a GraphQL write's variables are.
@@ -412,13 +493,13 @@ func (rp *ResultsManagerInst) setValidResponse(response *RelayResponse, protocol
 		if loggedMessage != errorMessage {
 			loggedErr = fmt.Errorf("%s", loggedMessage)
 		}
-		// The payloads are built only for a line that is written: a node's answer is a debug line.
+		// The payloads are built only for a line that is written.
 		var payload, requestPayload string
-		if nodeClassified.EndpointAtFault() || utils.IsDebugEnabled() {
+		if utils.IsDebugEnabled() {
 			payload = parser.CapStringLen(chainlib.RedactSignedBytesForLog(protocolMessage, string(response.RelayResult.Reply.Data)))
 			requestPayload = parser.CapStringLen(chainlib.RedactSignedBytesForLog(protocolMessage, reqPayload))
 		}
-		logNodeError("received node error reply from provider", loggedErr, nodeClassified, rp.chainID, rp.origin(protocolMessage), errorCode, loggedMessage,
+		common.LogCodedNodeAnswer("received node error reply from provider", loggedErr, nodeClassified, rp.chainID, rp.origin(protocolMessage), errorCode, loggedMessage,
 			utils.LogAttr("GUID", rp.guid),
 			utils.LogAttr("provider", response.RelayResult.ProviderInfo),
 			utils.LogAttr("statusCode", response.RelayResult.StatusCode),

@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -14,18 +14,13 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/holdoff"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	"github.com/magma-Devs/smart-router/utils"
 )
 
 // IChainTracker represents the interface for chain tracking functionality
 type IChainTracker interface {
-	// GetLatestBlockData returns block hashes for the specified block range and a specific block
-	GetLatestBlockData(fromBlock, toBlock, specificBlock int64) (latestBlock int64, requestedHashes []*BlockStore, changeTime time.Time, err error)
-
-	// GetLatestBlockNum returns the current latest block number and the time it was last changed
-	GetLatestBlockNum() (int64, time.Time)
-
 	// GetAtomicLatestBlockNum returns the current latest block number atomically
 	GetAtomicLatestBlockNum() int64
 
@@ -99,14 +94,12 @@ func (cs *DefaultChainTrackerFetcher) FetchBlockHashByNum(ctx context.Context, b
 }
 
 type ChainTracker struct {
-	chainFetcher            ChainFetcher // used to communicate with the node
-	blocksToSave            uint64       // how many finalized blocks to keep
+	blocksToSave            uint64 // how many finalized blocks to keep
 	latestBlockNum          int64
 	blockQueueMu            sync.RWMutex
-	blocksQueue             []BlockStore                    // holds all past hashes up until latest block
-	forkCallback            func(int64)                     // a function to be called when a fork is detected
-	newLatestCallback       func(int64, int64, string)      // a function to be called when a new block is detected, from what block to what block including gaps
-	oldBlockCallback        func(latestBlockTime time.Time) // a function to be called when an old block is detected
+	blocksQueue             []BlockStore               // holds all past hashes up until latest block
+	forkCallback            func(int64)                // a function to be called when a fork is detected
+	newLatestCallback       func(int64, int64, string) // a function to be called when a new block is detected, from what block to what block including gaps
 	consistencyCallback     func(oldBlock int64, block int64)
 	fetchErrorCallback      func() // a function to be called when the latest-block fetch fails
 	serverBlockMemory       uint64
@@ -114,11 +107,7 @@ type ChainTracker struct {
 	blockCheckpointDistance uint64 // used to do something every X blocks
 	blockCheckpoint         uint64 // last time checkpoint was met
 	timer                   *time.Timer
-	latestChangeTime        time.Time
-	startupTime             time.Time
 
-	// initial config
-	averageBlockTime time.Duration
 	// flatPollInterval is the tracker's cadence: the poll runs at this interval capped at
 	// BACKOFF_MAX_TIME (HealthyPollInterval), slowed only by failure backoff. Always
 	// positive — NewChainTracker floors a non-positive config value to the average block
@@ -197,68 +186,12 @@ func FetchTimeout() time.Duration {
 	return max(10*time.Second, common.MinimumTimePerRelayDelay)
 }
 
-// this function returns block hashes of the blocks: [from block - to block] inclusive. an additional specific block hash can be provided. order is sorted ascending
-// it supports requests for [spectypes.LATEST_BLOCK-distance1, spectypes.LATEST_BLOCK-distance2)
-// spectypes.NOT_APPLICABLE in fromBlock or toBlock results in only returning specific block.
-// if specific block is spectypes.NOT_APPLICABLE it is ignored
-func (cs *ChainTracker) GetLatestBlockData(fromBlock, toBlock, specificBlock int64) (latestBlock int64, requestedHashes []*BlockStore, changeTime time.Time, err error) {
-	cs.blockQueueMu.RLock()
-	defer cs.blockQueueMu.RUnlock()
-
-	latestBlock = cs.GetAtomicLatestBlockNum()
-	// Head-only (MAG-2218): an empty queue is the steady state here, not a fault. Answer with
-	// the head and no hashes, the way DummyChainTracker does, rather than returning an error
-	// and logging at ERROR on every call. Chains in this mode must run with data reliability
-	// and finalization proofs off, since neither can be satisfied without hashes.
-	if cs.headOnly {
-		return latestBlock, []*BlockStore{}, cs.latestChangeTime, nil
-	}
-	if len(cs.blocksQueue) == 0 {
-		return latestBlock, nil, time.Time{}, utils.FormatError("ChainTracker GetLatestBlockData had no blocks", nil, utils.Attribute{Key: "latestBlock", Value: latestBlock})
-	}
-	earliestBlockSaved := cs.getEarliestBlockUnsafe().Block
-	wantedBlocksData := WantedBlocksData{}
-	err = wantedBlocksData.New(fromBlock, toBlock, specificBlock, latestBlock, earliestBlockSaved)
-	if err != nil {
-		return latestBlock, nil, time.Time{}, utils.FormatDebug("invalid input for GetLatestBlockData",
-			utils.LogAttr("err", err),
-			utils.LogAttr("fromBlock", fromBlock),
-			utils.LogAttr("toBlock", toBlock),
-			utils.LogAttr("specificBlock", specificBlock),
-			utils.LogAttr("latestBlock", latestBlock),
-			utils.LogAttr("earliestBlockSaved", earliestBlockSaved),
-		)
-	}
-
-	for _, blocksQueueIdx := range wantedBlocksData.IterationIndexes() {
-		blockStore := cs.blocksQueue[blocksQueueIdx]
-		if !wantedBlocksData.IsWanted(blockStore.Block) {
-			return latestBlock, nil, time.Time{}, utils.FormatError("invalid wantedBlocksData Iteration", err, utils.Attribute{Key: "blocksQueueIdx", Value: blocksQueueIdx}, utils.Attribute{Key: "blockStore", Value: blockStore},
-				utils.Attribute{Key: "wantedBlocksData", Value: wantedBlocksData})
-		}
-		requestedHashes = append(requestedHashes, &blockStore)
-	}
-
-	return latestBlock, requestedHashes, cs.latestChangeTime, nil
-}
-
-// blockQueueMu must be locked
-func (cs *ChainTracker) getEarliestBlockUnsafe() BlockStore {
-	return cs.blocksQueue[0]
-}
-
 // blockQueueMu must be locked
 func (cs *ChainTracker) getLatestBlockUnsafe() BlockStore {
 	if len(cs.blocksQueue) == 0 {
 		return BlockStore{Hash: "BAD-HASH"}
 	}
 	return cs.blocksQueue[len(cs.blocksQueue)-1]
-}
-
-func (cs *ChainTracker) GetLatestBlockNum() (int64, time.Time) {
-	cs.blockQueueMu.RLock()
-	defer cs.blockQueueMu.RUnlock()
-	return atomic.LoadInt64(&cs.latestBlockNum), cs.latestChangeTime
 }
 
 func (cs *ChainTracker) GetAtomicLatestBlockNum() int64 {
@@ -288,30 +221,12 @@ func (cs *ChainTracker) advanceHeadOnly(latestBlock int64) {
 // reset, consistency pre-validation skips the lag check until the next poll
 // repopulates the value (validation_consistency.go treats endpointLatestBlock
 // <= 0 as "unknown, do not gate"). May be invoked concurrently with the poll
-// goroutine, so accesses outside this method's own locked region must go
-// through the locked helpers below.
+// goroutine; blockQueueMu is the lock both head writers (replaceBlocksQueue and
+// advanceHeadOnly) hold.
 func (cs *ChainTracker) ResetLatestBlock() {
 	cs.blockQueueMu.Lock()
 	defer cs.blockQueueMu.Unlock()
 	atomic.StoreInt64(&cs.latestBlockNum, 0)
-	cs.latestChangeTime = time.Time{}
-}
-
-// getLatestChangeTime/setLatestChangeTime serialize access to latestChangeTime.
-// The field used to be touched only by the poll goroutine, but ResetLatestBlock
-// and the locked readers in GetLatestBlockData/GetLatestBlockNum make it a
-// concurrent field. All paths outside an already-held blockQueueMu must go
-// through these helpers.
-func (cs *ChainTracker) getLatestChangeTime() time.Time {
-	cs.blockQueueMu.RLock()
-	defer cs.blockQueueMu.RUnlock()
-	return cs.latestChangeTime
-}
-
-func (cs *ChainTracker) setLatestChangeTime(t time.Time) {
-	cs.blockQueueMu.Lock()
-	defer cs.blockQueueMu.Unlock()
-	cs.latestChangeTime = t
 }
 
 // this function fetches all previous blocks from the node starting at the latest provided going backwards blocksToSave blocks
@@ -367,7 +282,7 @@ func (cs *ChainTracker) readHashes(latestBlock int64, ctx context.Context, block
 		blockNumToFetch := latestBlock - idx
 		newHashForBlock, err := cs.iChainFetcherWrapper.FetchBlockHashByNum(ctx, blockNumToFetch)
 		if err != nil {
-			return 0, 0, 0, utils.FormatWarning("could not get block data in Chain Tracker", err, utils.Attribute{Key: "block", Value: blockNumToFetch}, utils.Attribute{Key: "ChainID", Value: cs.endpoint.ChainID}, utils.Attribute{Key: "ApiInterface", Value: cs.endpoint.ApiInterface})
+			return 0, 0, 0, utils.FormatWarning("could not get block data in Chain Tracker", cs.nodeError(err), utils.Attribute{Key: "block", Value: blockNumToFetch}, utils.Attribute{Key: "ChainID", Value: cs.endpoint.ChainID}, utils.Attribute{Key: "ApiInterface", Value: cs.endpoint.ApiInterface})
 		}
 		var foundOverlap bool
 		foundOverlap, blocksQueueStartIndex, blocksQueueEndIndex, newQueueStartIndex = cs.hashesOverlapIndexes(readIndexDiff, idx, blockNumToFetch, newHashForBlock)
@@ -444,7 +359,7 @@ func (cs *ChainTracker) gotNewBlock(newLatestBlock int64) (gotNewBlock bool) {
 }
 
 // this function is periodically called, it checks if there is a new block or a fork and fetches all necessary previous data in order to fill gaps if any.
-// if a new block or fork is not found, check the emergency mode.
+// a head that went backwards is reported through consistencyCallback.
 //
 // Returns skipped=true when the traffic gate suppressed the whole cycle (no upstream call, no
 // poll-health signal). The caller MUST treat a skip as distinct from a successful poll: a skip
@@ -488,15 +403,6 @@ func (cs *ChainTracker) fetchAllPreviousBlocksIfNecessary(ctx context.Context, f
 
 	newLatestBlock, err := cs.iChainFetcherWrapper.FetchLatestBlockNum(ctx)
 	if err != nil {
-		type wrappedError interface {
-			Unwrap() error
-		}
-		if wrapErr, ok := err.(wrappedError); ok {
-			// Check if the unwrapped error is a *net.OpError
-			if _, ok := wrapErr.Unwrap().(net.Error); ok {
-				cs.notUpdated()
-			}
-		}
 		if cs.fetchErrorCallback != nil {
 			cs.fetchErrorCallback()
 		}
@@ -515,15 +421,8 @@ func (cs *ChainTracker) fetchAllPreviousBlocksIfNecessary(ctx context.Context, f
 				// No hash to report: head-only keeps no block queue.
 				cs.newLatestCallback(prevLatest, newLatestBlock, "")
 			}
-			cs.setLatestChangeTime(time.Now())
 		} else if prevLatest > newLatestBlock && cs.consistencyCallback != nil {
 			cs.consistencyCallback(prevLatest, newLatestBlock)
-		} else if newLatestBlock == prevLatest {
-			// Same head as last cycle — feed the not-updated/emergency detection. The hashed
-			// path reaches this via `else if cs.oldBlockCallback != nil`; the guard is redundant
-			// because notUpdated() returns early on a nil callback, so call it unconditionally
-			// rather than duplicate the check.
-			cs.notUpdated()
 		}
 		return false, nil
 	}
@@ -531,7 +430,7 @@ func (cs *ChainTracker) fetchAllPreviousBlocksIfNecessary(ctx context.Context, f
 	gotNewBlock := cs.gotNewBlock(newLatestBlock)
 	forked, err := cs.forkChanged(ctx, newLatestBlock)
 	if err != nil {
-		return false, utils.FormatDebugErr("could not fetchLatestBlock Hash in ChainTracker", err, utils.Attribute{Key: "block", Value: newLatestBlock}, utils.Attribute{Key: "endpoint", Value: cs.endpoint})
+		return false, utils.FormatDebugErr("could not fetchLatestBlock Hash in ChainTracker", cs.nodeError(err), utils.Attribute{Key: "block", Value: newLatestBlock}, utils.Attribute{Key: "endpoint", Value: cs.logName()})
 	}
 	prev_latest := cs.GetAtomicLatestBlockNum()
 	if gotNewBlock || forked {
@@ -543,7 +442,6 @@ func (cs *ChainTracker) fetchAllPreviousBlocksIfNecessary(ctx context.Context, f
 			if cs.newLatestCallback != nil {
 				cs.newLatestCallback(prev_latest, newLatestBlock, latestHash) // TODO: this is calling the latest hash only repeatedly, this is not precise, currently not used anywhere except for prints
 			}
-			cs.setLatestChangeTime(time.Now())
 		}
 		if forked {
 			if cs.forkCallback != nil {
@@ -554,26 +452,9 @@ func (cs *ChainTracker) fetchAllPreviousBlocksIfNecessary(ctx context.Context, f
 		if cs.consistencyCallback != nil {
 			cs.consistencyCallback(prev_latest, newLatestBlock)
 		}
-	} else if cs.oldBlockCallback != nil {
-		// if new block is not found we should check emergency mode
-		cs.notUpdated()
 	}
 
 	return false, err
-}
-
-func (cs *ChainTracker) notUpdated() {
-	// oldBlockCallback is optional and is never wired up in normal operation, so
-	// it is usually nil. With no callback there is nothing to notify; skip rather
-	// than dereference a nil func, which segfaults the tracker's poll goroutine.
-	if cs.oldBlockCallback == nil {
-		return
-	}
-	latestBlockTime := cs.getLatestChangeTime()
-	if latestBlockTime.IsZero() {
-		latestBlockTime = cs.startupTime
-	}
-	cs.oldBlockCallback(latestBlockTime)
 }
 
 // nextFetchFails returns the consecutive-poll-failure counter after one poll cycle. It is the ONE
@@ -600,8 +481,6 @@ func nextFetchFails(current uint64, skipped, failed bool) uint64 {
 
 // this function starts the fetching timer periodically checking by polling if updates are necessary
 func (cs *ChainTracker) start(ctx context.Context) error {
-	cs.setLatestChangeTime(time.Time{}) // we will discard the first change time, so this is uninitialized
-
 	err := cs.fetchInitDataWithRetry(ctx)
 	if err != nil {
 		if cs.timer != nil {
@@ -660,9 +539,9 @@ func (cs *ChainTracker) start(ctx context.Context) error {
 				cs.updateTimer(fetchFails)
 				if err != nil {
 					if fetchFails > maxFails {
-						utils.FormatError("failed to fetch all previous blocks and was necessary", err, utils.Attribute{Key: "fetchFails", Value: fetchFails}, utils.Attribute{Key: "endpoint", Value: cs.endpoint.String()})
+						utils.FormatError("failed to fetch all previous blocks and was necessary", cs.nodeError(err), utils.Attribute{Key: "fetchFails", Value: fetchFails}, utils.Attribute{Key: "endpoint", Value: cs.logName()})
 					} else {
-						utils.FormatDebug("failed to fetch all previous blocks", utils.Attribute{Key: "error", Value: err}, utils.Attribute{Key: "fetchFails", Value: fetchFails}, utils.Attribute{Key: "endpoint", Value: cs.endpoint.String()})
+						utils.FormatDebug("failed to fetch all previous blocks", utils.Attribute{Key: "error", Value: cs.nodeError(err)}, utils.Attribute{Key: "fetchFails", Value: fetchFails}, utils.Attribute{Key: "endpoint", Value: cs.logName()})
 					}
 				}
 			case req := <-cs.pollNowCh:
@@ -833,11 +712,11 @@ func HealthyPollInterval(flatPollInterval time.Duration) time.Duration {
 	return exponentialBackoff(flatPollInterval, 0)
 }
 
-// computePollInterval is the interval the next dedicated poll waits.
+// pollCadence is the interval the next dedicated poll waits, before the rate-limit floor.
 //
 // A flat tracker's cadence is FIXED: flatPollInterval (avgBlockTime/divisor) capped at
 // BACKOFF_MAX_TIME (HealthyPollInterval), stretched only by exponentialBackoff on consecutive
-// failures and floored by a standing rate-limit hold-off.
+// failures.
 //
 // The legacy adaptive tiers that used to live here are gone (MAG-4398). They scheduled from a
 // block-gap sweep and were reachable only with flatPollInterval == 0, which no caller leaves:
@@ -845,14 +724,8 @@ func HealthyPollInterval(flatPollInterval time.Duration) time.Duration {
 // once used the tiers went with MAG-2160 / Topic C, and the sweep had no test left after
 // PR #522 removed its only one.
 //
-// The interval is floored with a standing rate-limit hold-off: it is when the next poll can happen.
-// The timer itself runs at pollCadence and re-reads the hold-off on each wake (see updateTimer).
-func (cs *ChainTracker) computePollInterval(fetchFails uint64) time.Duration {
-	return cs.floorWithRetryAfter(cs.pollCadence(fetchFails))
-}
-
-// pollCadence is computePollInterval without the rate-limit floor: the cadence and the failure
-// backoff alone.
+// updateTimer publishes this floored by a standing rate-limit hold-off, which is when the next
+// poll can happen; the timer itself runs at the cadence and re-reads the hold-off on each wake.
 func (cs *ChainTracker) pollCadence(fetchFails uint64) time.Duration {
 	return exponentialBackoff(cs.flatPollInterval, fetchFails)
 }
@@ -957,7 +830,7 @@ func (cs *ChainTracker) waitOutRateLimitHoldoff(ctx context.Context) error {
 		return nil
 	}
 	utils.FormatInfo("ChainTracker first fetch waits out a rate-limit hold-off",
-		utils.LogAttr("endpoint", cs.endpoint.String()),
+		utils.LogAttr("endpoint", cs.logName()),
 		utils.LogAttr("wait", wait.Round(time.Second)),
 	)
 	return sleepCtx(ctx, wait)
@@ -999,15 +872,15 @@ func (cs *ChainTracker) retryInitFetch(ctx context.Context, step string, fetch f
 			return nil
 		}
 		if errors.Is(err, common.StatusCodeError429) {
-			return utils.FormatWarning("chain tracker init: upstream rate-limited the "+step+", backing off", common.RateLimited(err, heldFor), utils.Attribute{Key: "endpoint", Value: cs.endpoint.String()})
+			return utils.FormatWarning("chain tracker init: upstream rate-limited the "+step+", backing off", common.RateLimited(cs.nodeError(err), heldFor), utils.Attribute{Key: "endpoint", Value: cs.logName()})
 		}
 		if attempt == initRetriesCount {
 			break
 		}
 		utils.FormatDebug("chain tracker init: "+step+" failed, retrying",
 			utils.Attribute{Key: "attempt", Value: attempt + 1},
-			utils.Attribute{Key: "error", Value: err},
-			utils.Attribute{Key: "endpoint", Value: cs.endpoint.String()},
+			utils.Attribute{Key: "error", Value: cs.nodeError(err)},
+			utils.Attribute{Key: "endpoint", Value: cs.logName()},
 		)
 		if cs.flatPollInterval > 0 {
 			if ctxErr := sleepCtx(ctx, cs.flatPollInterval); ctxErr != nil {
@@ -1015,12 +888,31 @@ func (cs *ChainTracker) retryInitFetch(ctx context.Context, step string, fetch f
 			}
 		}
 	}
-	failure := fmt.Errorf("chain tracker init: failed fetching data from the node: %s failed after %d attempts: %w", step, initRetriesCount+1, err)
+	failure := fmt.Errorf("chain tracker init: failed fetching data from the node: %s failed after %d attempts: %w", step, initRetriesCount+1, cs.nodeError(err))
 	if errors.Is(err, common.ContextDeadlineExceededError) {
 		failure = fmt.Errorf("%w (suggestion: consider increasing the timeout configuration in the 'node-url' config option; the initial HTTPS/WSS communication sometimes takes a long time to establish a connection)", failure)
 	}
-	utils.FormatDebug(failure.Error(), utils.Attribute{Key: "endpoint", Value: cs.endpoint.String()})
+	utils.FormatDebug(failure.Error(), utils.Attribute{Key: "endpoint", Value: cs.logName()})
 	return failure
+}
+
+// logName names the tracker's node urls in its log lines by their fingerprints
+// (metrics.NodeLogName): one tracker polls a url for every provider that lists it.
+func (cs *ChainTracker) logName() string {
+	names := make([]string, 0, len(cs.endpoint.NodeUrls))
+	for _, url := range cs.endpoint.NodeUrls {
+		names = append(names, metrics.NodeLogName("", url.Url))
+	}
+	return strings.Join(names, ", ")
+}
+
+// nodeError is err with each of the tracker's node urls named by its fingerprint
+// (metrics.NodeError).
+func (cs *ChainTracker) nodeError(err error) error {
+	for _, url := range cs.endpoint.NodeUrls {
+		err = metrics.NodeError(err, "", url.Url)
+	}
+	return err
 }
 
 func (cs *ChainTracker) fetchInitDataWithRetry(ctx context.Context) error {
@@ -1044,10 +936,9 @@ func (cs *ChainTracker) fetchInitDataWithRetry(ctx context.Context) error {
 		if newLatestBlock <= 0 {
 			return utils.FormatError("critical -- node reported no usable latest block, chain tracker creation error", nil,
 				utils.Attribute{Key: "latestBlock", Value: newLatestBlock},
-				utils.Attribute{Key: "endpoint", Value: cs.endpoint})
+				utils.Attribute{Key: "endpoint", Value: cs.logName()})
 		}
 		cs.advanceHeadOnly(newLatestBlock)
-		cs.setLatestChangeTime(time.Now())
 		cs.lastRealPoll = time.Now() // the init fetch is this tracker's first real poll
 		return nil
 	}
@@ -1122,15 +1013,11 @@ func newCustomChainTracker(chainFetcher ChainFetcher, config ChainTrackerConfig)
 		consistencyCallback:     config.ConsistencyCallback,
 		forkCallback:            config.ForkCallback,
 		newLatestCallback:       config.NewLatestCallback,
-		oldBlockCallback:        config.OldBlockCallback,
 		fetchErrorCallback:      config.FetchErrorCallback,
 		blocksToSave:            config.BlocksToSave,
-		chainFetcher:            chainFetcher,
 		latestBlockNum:          0,
 		serverBlockMemory:       config.ServerBlockMemory,
 		blockCheckpointDistance: config.BlocksCheckpointDistance,
-		startupTime:             time.Now(),
-		averageBlockTime:        config.AverageBlockTime,
 		flatPollInterval:        flatPollInterval,
 		headOnly:                config.HeadOnlyTracking,
 		relayTipFresh:           config.RelayTipFresh,
@@ -1151,7 +1038,7 @@ func newCustomChainTracker(chainFetcher ChainFetcher, config ChainTrackerConfig)
 	// with no entry there gets the default wrapper.
 	switch fetcherWrapperKindByChainID[config.ChainId] {
 	case FetcherWrapperSVM:
-		utils.FormatInfo("using SVMChainTracker", utils.Attribute{Key: "chainID", Value: config.ChainId}, utils.Attribute{Key: "headOnly", Value: config.HeadOnlyTracking})
+		utils.FormatDebug("using SVMChainTracker", utils.Attribute{Key: "chainID", Value: config.ChainId}, utils.Attribute{Key: "headOnly", Value: config.HeadOnlyTracking})
 		svm := &SVMChainTracker{
 			dataFetcher:  chainTracker,
 			chainFetcher: chainFetcher,

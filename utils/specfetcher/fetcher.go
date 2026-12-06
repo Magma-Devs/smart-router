@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 
@@ -90,9 +91,20 @@ func New(config Config) *Fetcher {
 
 // FetchAllSpecs fetches all specs from a remote repository.
 func (f *Fetcher) FetchAllSpecs(ctx context.Context, repoURL string) (map[string]types.Spec, error) {
+	result, err := f.FetchSource(ctx, repoURL)
+	if err != nil {
+		return nil, err
+	}
+	return result.Specs, nil
+}
+
+// FetchSource fetches all specs from a remote repository, with the commit its archive names and the
+// files that failed beside them. A source that fails as a whole returns a SourceError naming why
+// (PRD §5.6).
+func (f *Fetcher) FetchSource(ctx context.Context, repoURL string) (Result, error) {
 	info, err := ParseRepoURL(repoURL)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse repository URL: %w", err)
+		return Result{}, fmt.Errorf("failed to parse repository URL: %w", err)
 	}
 
 	switch info.Provider {
@@ -101,7 +113,7 @@ func (f *Fetcher) FetchAllSpecs(ctx context.Context, repoURL string) (map[string
 	case ProviderGitLab:
 		return f.fetchFromRepo(ctx, f.gitLab(), info)
 	default:
-		return nil, fmt.Errorf("unsupported provider: %s", info.Provider)
+		return Result{}, fmt.Errorf("unsupported provider: %s", info.Provider)
 	}
 }
 
@@ -301,6 +313,16 @@ func containsGitLabSeparator(parts []string) bool {
 type fetchResult struct {
 	specs  map[string]types.Spec
 	errors []string
+	// failed is the file's name when it failed; parseFailed says whether the host served it and it
+	// did not parse, as opposed to a file the host did not serve.
+	failed      string
+	parseFailed bool
+}
+
+// listedFile is one .json file a listing named: its name, and where it is downloaded from.
+type listedFile struct {
+	name string
+	url  string
 }
 
 // doRequest performs an HTTP request with the configured client and timeout.
@@ -317,16 +339,19 @@ func (f *Fetcher) doRequest(ctx context.Context, url string, setHeaders func(*ht
 	return f.config.HTTPClient.Do(req)
 }
 
-// fetchFilesParallel fetches multiple files in parallel and parses them as specs.
-func (f *Fetcher) fetchFilesParallel(ctx context.Context, fileURLs []string, setHeaders func(*http.Request)) (map[string]types.Spec, error) {
-	resultChan := make(chan fetchResult, len(fileURLs))
+// fetchFilesParallel fetches multiple files in parallel and parses them as specs. A file that fails
+// beside good ones is named in the result's FailedFiles. When none loads, the source fails as a
+// whole: host_unreachable when the host served none of them, no_spec_parsed otherwise.
+func (f *Fetcher) fetchFilesParallel(ctx context.Context, files []listedFile, setHeaders func(*http.Request)) (Result, error) {
+	resultChan := make(chan fetchResult, len(files))
 	semaphore := make(chan struct{}, f.config.MaxConcurrency)
 
-	for _, fileURL := range fileURLs {
-		go func(url string) {
+	for _, file := range files {
+		go func(file listedFile) {
 			semaphore <- struct{}{}        // acquire
 			defer func() { <-semaphore }() // release
 
+			url := file.url
 			result := fetchResult{specs: make(map[string]types.Spec)}
 
 			fetchCtx, cancel := context.WithTimeout(ctx, f.config.FileFetchTimeout)
@@ -335,6 +360,7 @@ func (f *Fetcher) fetchFilesParallel(ctx context.Context, fileURLs []string, set
 			resp, err := f.doRequest(fetchCtx, url, setHeaders)
 			if err != nil {
 				result.errors = append(result.errors, fmt.Sprintf("%s: %v", url, err))
+				result.failed = file.name
 				resultChan <- result
 				return
 			}
@@ -342,6 +368,7 @@ func (f *Fetcher) fetchFilesParallel(ctx context.Context, fileURLs []string, set
 
 			if resp.StatusCode != http.StatusOK {
 				result.errors = append(result.errors, fmt.Sprintf("%s: HTTP %d", url, resp.StatusCode))
+				result.failed = file.name
 				resultChan <- result
 				return
 			}
@@ -349,6 +376,7 @@ func (f *Fetcher) fetchFilesParallel(ctx context.Context, fileURLs []string, set
 			content, err := io.ReadAll(resp.Body)
 			if err != nil {
 				result.errors = append(result.errors, fmt.Sprintf("%s: failed to read body: %v", url, err))
+				result.failed = file.name
 				resultChan <- result
 				return
 			}
@@ -356,32 +384,44 @@ func (f *Fetcher) fetchFilesParallel(ctx context.Context, fileURLs []string, set
 			fileSpecs, err := parseSpecProposal(content)
 			if err != nil {
 				result.errors = append(result.errors, fmt.Sprintf("%s: failed to parse JSON: %v", url, err))
+				result.failed, result.parseFailed = file.name, true
 				resultChan <- result
 				return
 			}
 
 			result.specs = fileSpecs
 			resultChan <- result
-		}(fileURL)
+		}(file)
 	}
 
 	// Collect results
 	specs := make(map[string]types.Spec)
-	var fetchErrors []string
+	var fetchErrors, failed []string
+	parseFailures := 0
 
-	for i := 0; i < len(fileURLs); i++ {
+	for i := 0; i < len(files); i++ {
 		result := <-resultChan
 		for k, v := range result.specs {
 			specs[k] = v
 		}
 		fetchErrors = append(fetchErrors, result.errors...)
+		if result.failed != "" {
+			failed = append(failed, result.failed)
+		}
+		if result.parseFailed {
+			parseFailures++
+		}
 	}
 
 	if len(specs) == 0 {
 		if len(fetchErrors) > 0 {
-			return nil, fmt.Errorf("failed to fetch specs: %s", strings.Join(fetchErrors, "; "))
+			reason := ReasonNoSpecParsed
+			if parseFailures == 0 {
+				reason = ReasonHostUnreachable
+			}
+			return Result{}, NewSourceError(reason, fmt.Errorf("failed to fetch specs: %s", strings.Join(fetchErrors, "; ")))
 		}
-		return nil, fmt.Errorf("no specs found")
+		return Result{}, NewSourceError(ReasonNoSpecParsed, fmt.Errorf("no specs found"))
 	}
 
 	// Log any fetch errors
@@ -393,7 +433,8 @@ func (f *Fetcher) fetchFilesParallel(ctx context.Context, fileURLs []string, set
 
 	logLoadedSpecs(specs)
 
-	return specs, nil
+	sort.Strings(failed)
+	return Result{Specs: specs, FailedFiles: failed}, nil
 }
 
 // parseSpecProposal parses a spec-proposal JSON document into specs keyed by chain ID (Index).

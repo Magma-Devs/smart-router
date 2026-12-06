@@ -51,6 +51,12 @@ services:
       # absent from the bundled specs/ (e.g. OSMOSIS) still resolve. The router
       # accepts a local dir OR a GitHub/GitLab URL here.
       - "${SR_SPEC:-specs/}"
+      # No bundle in the local image. Its /smart-router/specs is this
+      # repository's example specs/, the default --bundled-spec-dir of the
+      # release and CI images, which bundle lava-specs there (MAG-5601). As a
+      # bundle it would replace every SR_SPEC chain's errors section with the
+      # examples' (none), so the local router loads SR_SPEC alone, as before.
+      - "--bundled-spec-dir="
       # --cors-headers "*" is only needed when a browser calls the router, such as
       # the smart-router-dashboard live test sent from the browser
       # (ROUTER_RELAY_ENABLED=false in that repo): it preflights cross-origin POSTs

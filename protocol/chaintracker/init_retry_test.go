@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,28 +14,24 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// stepFailingFetcher fails the head fetch headFailures times and the block-hash fetch
-// blockFailures times before answering, counting every call of each.
-type stepFailingFetcher struct {
-	advancingFetcher
-	headFailures  int32
-	blockFailures int32
-	headCalls     atomic.Int32
-	blockCalls    atomic.Int32
-}
-
-func (f *stepFailingFetcher) FetchLatestBlockNum(ctx context.Context) (int64, error) {
-	if f.headCalls.Add(1) <= f.headFailures {
-		return 0, fmt.Errorf("head fetch refused")
+// stepFailingFetcher is a fakeFetcher at block 100 whose head fetch fails headFailures times and
+// whose block-hash fetch fails blockFailures times before each answers. The fetcher counts the
+// calls of each: latestCalls and hashCalls.
+func stepFailingFetcher(headFailures, blockFailures int64) *fakeFetcher {
+	fetcher := newFakeFetcher(100)
+	fetcher.latest = func(_ context.Context, call int) (int64, error) {
+		if int64(call) <= headFailures {
+			return 0, fmt.Errorf("head fetch refused")
+		}
+		return fetcher.headBlock(), nil
 	}
-	return f.advancingFetcher.FetchLatestBlockNum(ctx)
-}
-
-func (f *stepFailingFetcher) FetchBlockHashByNum(ctx context.Context, blockNum int64) (string, error) {
-	if f.blockCalls.Add(1) <= f.blockFailures {
-		return "", fmt.Errorf("block fetch refused")
+	fetcher.hash = func(_ context.Context, blockNum int64) (string, error) {
+		if fetcher.hashCalls.Load() <= blockFailures {
+			return "", fmt.Errorf("block fetch refused")
+		}
+		return fmt.Sprintf("hash-%d", blockNum), nil
 	}
-	return f.advancingFetcher.FetchBlockHashByNum(ctx, blockNum)
+	return fetcher
 }
 
 func newInitRetryTracker(t *testing.T, fetcher ChainFetcher) *ChainTracker {
@@ -58,34 +53,32 @@ func newInitRetryTracker(t *testing.T, fetcher ChainFetcher) *ChainTracker {
 // initRetriesCount+1 attempts, the block fetch initRetriesCount, under a comment claiming the
 // same spacing. A node that answers on the last attempt of either step must start (MAG-5022).
 func TestFetchInitDataWithRetry_BothStepsGetTheSameAttempts(t *testing.T) {
-	fetcher := &stepFailingFetcher{headFailures: initRetriesCount, blockFailures: initRetriesCount}
-	fetcher.block.Store(100)
+	fetcher := stepFailingFetcher(initRetriesCount, initRetriesCount)
 	ct := newInitRetryTracker(t, fetcher)
 
 	require.NoError(t, ct.fetchInitDataWithRetry(context.Background()),
 		"a node that answers on the last attempt of each step must start")
-	require.Equal(t, int32(initRetriesCount+1), fetcher.headCalls.Load(), "head fetch: one attempt and initRetriesCount retries")
-	require.Equal(t, int32(initRetriesCount+1), fetcher.blockCalls.Load(), "block fetch: the same attempts as the head fetch")
+	require.Equal(t, int64(initRetriesCount+1), fetcher.latestCalls(), "head fetch: one attempt and initRetriesCount retries")
+	require.Equal(t, int64(initRetriesCount+1), fetcher.hashCalls.Load(), "block fetch: the same attempts as the head fetch")
 }
 
 // A node that never answers fails the start after the same attempts on either step, and the
 // failure reaches the caller with its cause intact.
 func TestFetchInitDataWithRetry_SpentAttemptsFailTheStep(t *testing.T) {
-	for name, fetcher := range map[string]*stepFailingFetcher{
-		"head fetch":  {headFailures: initRetriesCount + 1},
-		"block fetch": {blockFailures: initRetriesCount + 1},
+	for name, fetcher := range map[string]*fakeFetcher{
+		"head fetch":  stepFailingFetcher(initRetriesCount+1, 0),
+		"block fetch": stepFailingFetcher(0, initRetriesCount+1),
 	} {
 		t.Run(name, func(t *testing.T) {
-			fetcher.block.Store(100)
 			ct := newInitRetryTracker(t, fetcher)
 			err := ct.fetchInitDataWithRetry(context.Background())
 			require.Error(t, err)
 			require.Contains(t, err.Error(), name+" refused", "the step's own failure is the cause")
-			calls := fetcher.headCalls.Load()
+			calls := fetcher.latestCalls()
 			if name == "block fetch" {
-				calls = fetcher.blockCalls.Load()
+				calls = fetcher.hashCalls.Load()
 			}
-			require.Equal(t, int32(initRetriesCount+1), calls, "the step stops after its attempts, not before and not after")
+			require.Equal(t, int64(initRetriesCount+1), calls, "the step stops after its attempts, not before and not after")
 		})
 	}
 }
@@ -99,7 +92,7 @@ func TestFetchInitDataWithRetry_SpentAttemptsLogNoError(t *testing.T) {
 	restore := utils.SetStdLogger(zerolog.New(&logged).Level(zerolog.WarnLevel))
 	t.Cleanup(restore)
 
-	fetcher := &stepFailingFetcher{headFailures: initRetriesCount + 1}
+	fetcher := stepFailingFetcher(initRetriesCount+1, 0)
 	ct := newInitRetryTracker(t, fetcher)
 	require.Error(t, ct.fetchInitDataWithRetry(context.Background()))
 
@@ -111,13 +104,13 @@ func TestFetchInitDataWithRetry_SpentAttemptsLogNoError(t *testing.T) {
 	}
 }
 
-// deadlineFetcher's head fetch always times out.
-type deadlineFetcher struct {
-	advancingFetcher
-}
-
-func (f *deadlineFetcher) FetchLatestBlockNum(context.Context) (int64, error) {
-	return 0, common.ContextDeadlineExceededError
+// deadlineFetcher is a fakeFetcher whose head fetch always times out.
+func deadlineFetcher() *fakeFetcher {
+	fetcher := newFakeFetcher(100)
+	fetcher.latest = func(context.Context, int) (int64, error) {
+		return 0, common.ContextDeadlineExceededError
+	}
+	return fetcher
 }
 
 // At the router's default --log-level (info) the spent failure still names its step and its
@@ -129,17 +122,16 @@ func TestFetchInitDataWithRetry_SpentFailureNamesItsStepAtTheDefaultLogLevel(t *
 	t.Cleanup(func() { utils.SetGlobalLoggingLevel("debug") }) // utils' package default
 
 	attempts := fmt.Sprintf("after %d attempts", initRetriesCount+1)
-	for step, fetcher := range map[string]*stepFailingFetcher{
-		"head fetch":  {headFailures: initRetriesCount + 1},
-		"block fetch": {blockFailures: initRetriesCount + 1},
+	for step, fetcher := range map[string]*fakeFetcher{
+		"head fetch":  stepFailingFetcher(initRetriesCount+1, 0),
+		"block fetch": stepFailingFetcher(0, initRetriesCount+1),
 	} {
-		fetcher.block.Store(100)
 		err := newInitRetryTracker(t, fetcher).fetchInitDataWithRetry(context.Background())
 		require.ErrorContains(t, err, step+" failed "+attempts, "the failure names its step and its attempts")
 		require.ErrorContains(t, err, step+" refused", "and keeps its cause")
 	}
 
-	err := newInitRetryTracker(t, &deadlineFetcher{}).fetchInitDataWithRetry(context.Background())
+	err := newInitRetryTracker(t, deadlineFetcher()).fetchInitDataWithRetry(context.Background())
 	require.ErrorIs(t, err, common.ContextDeadlineExceededError, "the cause stays matchable")
 	require.ErrorContains(t, err, "'node-url' config option", "a timeout carries the suggestion")
 }
@@ -147,34 +139,32 @@ func TestFetchInitDataWithRetry_SpentFailureNamesItsStepAtTheDefaultLogLevel(t *
 // Cancellation during the spacing between attempts returns at once with the context's error,
 // not the step's.
 func TestFetchInitDataWithRetry_CancelBetweenAttempts(t *testing.T) {
-	fetcher := &stepFailingFetcher{headFailures: initRetriesCount + 1}
+	fetcher := stepFailingFetcher(initRetriesCount+1, 0)
 	ct := newInitRetryTracker(t, fetcher)
 	ct.flatPollInterval = time.Hour
 	ctx, cancel := context.WithCancel(context.Background())
 	go func() {
-		for fetcher.headCalls.Load() == 0 {
+		for fetcher.latestCalls() == 0 {
 			time.Sleep(time.Millisecond)
 		}
 		cancel()
 	}()
 	err := ct.fetchInitDataWithRetry(ctx)
 	require.ErrorIs(t, err, context.Canceled)
-	require.Equal(t, int32(1), fetcher.headCalls.Load(), "the cancelled wait makes no further attempt")
+	require.Equal(t, int64(1), fetcher.latestCalls(), "the cancelled wait makes no further attempt")
 }
 
-// lastAttemptCancelFetcher fails every head fetch, and ends the start's context during the last
-// attempt the step gets.
-type lastAttemptCancelFetcher struct {
-	advancingFetcher
-	cancel context.CancelFunc
-	calls  atomic.Int32
-}
-
-func (f *lastAttemptCancelFetcher) FetchLatestBlockNum(context.Context) (int64, error) {
-	if f.calls.Add(1) == initRetriesCount+1 {
-		f.cancel()
+// lastAttemptCancelFetcher is a fakeFetcher that fails every head fetch, and calls cancel, ending
+// the start's context, during the last attempt the step gets.
+func lastAttemptCancelFetcher(cancel context.CancelFunc) *fakeFetcher {
+	fetcher := newFakeFetcher(100)
+	fetcher.latest = func(_ context.Context, call int) (int64, error) {
+		if call == initRetriesCount+1 {
+			cancel()
+		}
+		return 0, fmt.Errorf("head fetch refused")
 	}
-	return 0, fmt.Errorf("head fetch refused")
+	return fetcher
 }
 
 // The spacing runs between attempts only: a step whose last attempt failed returns its own
@@ -183,12 +173,12 @@ func (f *lastAttemptCancelFetcher) FetchLatestBlockNum(context.Context) (int64, 
 func TestFetchInitDataWithRetry_NoWaitAfterTheLastAttempt(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	fetcher := &lastAttemptCancelFetcher{cancel: cancel}
+	fetcher := lastAttemptCancelFetcher(cancel)
 	ct := newInitRetryTracker(t, fetcher)
 	ct.flatPollInterval = 20 * time.Millisecond
 
 	err := ct.fetchInitDataWithRetry(ctx)
 	require.NotErrorIs(t, err, context.Canceled, "the step waited after its last attempt")
 	require.ErrorContains(t, err, fmt.Sprintf("head fetch failed after %d attempts", initRetriesCount+1))
-	require.Equal(t, int32(initRetriesCount+1), fetcher.calls.Load())
+	require.Equal(t, int64(initRetriesCount+1), fetcher.latestCalls())
 }

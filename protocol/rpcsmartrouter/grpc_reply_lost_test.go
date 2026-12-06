@@ -194,6 +194,10 @@ func startGRPCRouterOverNodes(t *testing.T, apis string, nodes ...grpcReplyLostN
 // startGRPCRouterOverTiers is startGRPCRouterOverNodes for the chain chainID, whose error-registry
 // family reads the replies (SUI gets Sui's rows), with backups as the route's backup providers.
 func startGRPCRouterOverTiers(t *testing.T, chainID, apis string, primaries, backups []grpcReplyLostNode) *grpc.ClientConn {
+	return startGRPCRouterWithReceiveLimit(t, chainID, apis, primaries, backups, 0)
+}
+
+func startGRPCRouterWithReceiveLimit(t *testing.T, chainID, apis string, primaries, backups []grpcReplyLostNode, receiveLimit int) *grpc.ClientConn {
 	t.Helper()
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
@@ -221,7 +225,7 @@ func startGRPCRouterOverTiers(t *testing.T, chainID, apis string, primaries, bac
 	backupProviders := map[uint64]*routersession.ConsumerSessionsWithProvider{}
 	names := []string{}
 	for i, node := range append(append([]grpcReplyLostNode{}, primaries...), backups...) {
-		nodeUrl := common.NodeUrl{Url: "grpc://" + node.addr, GrpcConfig: common.GrpcConfig{AllowInsecure: true, ReflectionTimeout: time.Second}}
+		nodeUrl := common.NodeUrl{Url: "grpc://" + node.addr, GrpcConfig: common.GrpcConfig{AllowInsecure: true, ReflectionTimeout: time.Second, MaxReceiveMessageSize: receiveLimit}}
 		connection, err := routersession.NewDirectRPCConnection(ctx, nodeUrl, 5, "")
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = connection.Close() })

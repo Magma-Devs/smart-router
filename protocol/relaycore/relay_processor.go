@@ -680,8 +680,9 @@ func (rp *RelayProcessor) GetResultsSummary() ResultsSummary {
 
 // notFoundAnswers counts the node errors that answer a single stateless read with a not-found the
 // not-found rule treats as the answer (rulebook R-F): bitcoind's -5 transaction and block not-found
-// (common.IsNotFoundAnswer, MAG-4448) and a null Sui transaction looked up by its digest
-// (common.RelayResult.IsNotFoundAnswer, MAG-4909 R23). bitcoind
+// (common.IsNotFoundAnswer, MAG-4448), a null Sui transaction looked up by its digest (MAG-4909 R23)
+// and a JSON-RPC null for a block named by its number (MAG-5933), the last two flagged by
+// their sender (common.RelayResult.IsNotFoundAnswer). bitcoind
 // answers a JSON-RPC 1.0 request's not-found with HTTP 500, and the direct dispatcher files that
 // reply as the node's too (rpcsmartrouter's notFoundAnswerInStatusError), so it is counted with the
 // same reply inside a 200.
@@ -698,10 +699,11 @@ func (rp *RelayProcessor) notFoundAnswers() int {
 	_, nodeErrors, _ := rp.GetResultsDetail()
 	count := 0
 	for _, nodeError := range nodeErrors {
-		// A null Sui transaction looked up by its digest (MAG-4909 R23) is filed as a node error so
-		// that another provider is asked, and its sender marks it a not-found answer.
-		suiNull := nodeError.Response != nil && nodeError.Response.RelayResult.IsNotFoundAnswer
-		if suiNull || common.IsNotFoundAnswer(family, nodeError.JSONRPCErrorCode, nodeError.RouterError) {
+		// A null Sui transaction looked up by its digest (MAG-4909 R23) and a JSON-RPC null for a block
+		// named by its number (MAG-5933) are filed as node errors so that another provider is
+		// asked, and their sender marks them not-found answers.
+		flagged := nodeError.Response != nil && nodeError.Response.RelayResult.IsNotFoundAnswer
+		if flagged || common.IsNotFoundAnswer(family, nodeError.JSONRPCErrorCode, nodeError.RouterError) {
 			count++
 		}
 	}
@@ -864,7 +866,7 @@ func (rp *RelayProcessor) handleResponse(response *RelayResponse) {
 		if recorder, ok := rp.chainIdAndApiInterfaceGetter.(NodeErrorRecorder); ok && !rp.GetUsedProviders().IsRouterHealthCheck() {
 			recorder.RecordNodeError(chainId, apiInterface, response.RelayResult.ProviderInfo.ProviderAddress, rp.RelayStateMachine.GetProtocolMessage())
 		}
-		utils.FormatInfo("Relay received a node error", utils.LogAttr("GUID", rp.guid), utils.LogAttr("Error", nodeError), utils.LogAttr("provider", response.RelayResult.ProviderInfo), utils.LogAttr("Request", rp.RelayStateMachine.GetProtocolMessage().GetApi().Name))
+		utils.FormatDebug("Relay received a node error", utils.LogAttr("GUID", rp.guid), utils.LogAttr("Error", nodeError), utils.LogAttr("provider", response.RelayResult.ProviderInfo), utils.LogAttr("Request", rp.RelayStateMachine.GetProtocolMessage().GetApi().Name))
 	}
 
 	// A client read the provider answered with a result. rpc_endpoint_total_relays_serviced counts
@@ -1233,7 +1235,7 @@ func selectQuorumWinner(guid uint64, countMap map[[32]byte]*resultCount, results
 		w.result = results[nilReplyIdx]
 		w.distinctGroups = len(nilReplyGroups)
 		// Note: w.hash is intentionally left zero — the nil/empty-reply consensus has no real response hash.
-		utils.FormatInfo("🔍 [Quorum] Nil replies reached quorum",
+		utils.FormatDebug("🔍 [Quorum] Nil replies reached quorum",
 			utils.LogAttr("GUID", guid),
 			utils.LogAttr("nilRepliesCount", nilReplies),
 			utils.LogAttr("requiredQuorumSize", crossValidationSize),
@@ -1287,7 +1289,7 @@ func (rp *RelayProcessor) responsesCrossValidation(results []common.RelayResult,
 	}
 
 	// Log quorum validation start
-	utils.FormatInfo("🔍 [Quorum Validation] Starting consensus check",
+	utils.FormatDebug("🔍 [Quorum Validation] Starting consensus check",
 		utils.LogAttr("GUID", rp.guid),
 		utils.LogAttr("totalResults", len(results)),
 		utils.LogAttr("requiredQuorumSize", crossValidationSize),
@@ -1360,7 +1362,7 @@ func (rp *RelayProcessor) responsesCrossValidation(results []common.RelayResult,
 	minGroups := rp.getMinGroups()
 	perGroup := rp.perGroupQuorum()
 
-	utils.FormatInfo("🔍 [Quorum] Response groups summary",
+	utils.FormatDebug("🔍 [Quorum] Response groups summary",
 		utils.LogAttr("GUID", rp.guid),
 		utils.LogAttr("uniqueResponseGroups", len(countMap)),
 		utils.LogAttr("nilReplies", nilReplies),
@@ -1416,7 +1418,7 @@ func (rp *RelayProcessor) responsesCrossValidation(results []common.RelayResult,
 	mostCommonResult.ResponseHash = winner.hash // ensure the returned consensus carries the winning hash
 
 	// Log successful quorum consensus
-	utils.FormatInfo("✅ [Quorum] CONSENSUS REACHED",
+	utils.FormatDebug("✅ [Quorum] CONSENSUS REACHED",
 		utils.LogAttr("GUID", rp.guid),
 		utils.LogAttr("consensusProvider", mostCommonResult.ProviderInfo.ProviderAddress),
 		utils.LogAttr("consensusHashHex", hex.EncodeToString(winner.hash[:8])),
@@ -1496,7 +1498,7 @@ func (rp *RelayProcessor) processCrossValidationResult(
 		result, failureReason, err := rp.responsesCrossValidation(successResults, requiredCrossValidationSize)
 		if err == nil {
 			// Successes formed a quorum
-			utils.FormatInfo("✅ [ProcessingResult] Quorum formed with success responses",
+			utils.FormatDebug("✅ [ProcessingResult] Quorum formed with success responses",
 				utils.LogAttr("GUID", rp.guid),
 				utils.LogAttr("successCount", successResultsCount),
 				utils.LogAttr("quorumCount", result.CrossValidation),
@@ -1647,7 +1649,7 @@ func (rp *RelayProcessor) buildFailureResult(protocolErrors []RelayError) (*comm
 			returnedResult = &replyErr.Response.RelayResult
 		}
 		// MAG-4218, MAG-4481: hand the listener the upstream's own answer (status + body, as is,
-		// a 429 included), or the leaf cause with a 502 (504 for a timeout) when no upstream
+		// a 429 included), or the kind of failure with a 502 (504 for a timeout) when no upstream
 		// answered.
 		//
 		// Copy before stamping: returnedResult aliases the STORED RelayResult (the assignment above
@@ -1674,11 +1676,18 @@ func (rp *RelayProcessor) buildFailureResult(protocolErrors []RelayError) (*comm
 		}
 	}
 
-	// Log with classified error code for metrics/observability
+	// One line per failed relay: the classified one when there is a classification, and the plain
+	// one otherwise. The returned error reads the same either way. Each attempt was counted by its
+	// sender, so a client's request is counted once more under source="request", apart from them;
+	// the router's own relays are not.
 	if bestRouterError != nil {
 		chainID, apiInterface := rp.chainIdAndApiInterfaceGetter.GetChainIdAndApiInterface()
-		common.LogCodedError("failed relay, insufficient results", processingError, bestRouterError,
-			chainID, common.ErrorOriginOf(rp.ctx, apiInterface), 0, "", utils.LogAttr("GUID", rp.guid))
+		if common.ErrorSourceOf(rp.ctx) == common.ErrorSourceClient {
+			common.EmitErrorMetric(bestRouterError, chainID, common.ErrorOrigin{APIInterface: apiInterface, Source: common.ErrorSourceRequest})
+		}
+		common.LogCodedErrorLine("failed relay, insufficient results", processingError, bestRouterError,
+			chainID, 0, "", utils.LogAttr("GUID", rp.guid))
+		return returnedResult, utils.FormatErrorSilent("failed relay, insufficient results", processingError, utils.LogAttr("GUID", rp.guid))
 	}
 
 	return returnedResult, utils.FormatError("failed relay, insufficient results", processingError, utils.LogAttr("GUID", rp.guid))

@@ -1647,3 +1647,24 @@ func TestCreateAndSetupBaseAppListener_CORSOriginList(t *testing.T) {
 		})
 	}
 }
+
+// The listener's own refusal of a batch is one object with id null.
+func TestConvertToJsonRpcError_ABatchGetsOneObject(t *testing.T) {
+	const rawErrMsg = `{"Error_GUID":"g-1","Error":"No pairings available."}`
+	for _, body := range []string{
+		`[{"jsonrpc":"2.0","id":7,"method":"eth_blockNumber"},{"jsonrpc":"2.0","method":"eth_chainId"}]`,
+		`[{"jsonrpc":"2.0","method":"eth_chainId"}]`, `[]`, `[1,2,3]`,
+	} {
+		var reply struct {
+			ID    json.RawMessage `json:"id"`
+			Error struct {
+				Code    int    `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		require.NoError(t, json.Unmarshal(convertToJsonRpcError(rawErrMsg, []byte(body)), &reply), body)
+		require.JSONEq(t, `null`, string(reply.ID), body)
+		require.Equal(t, -32000, reply.Error.Code, body)
+		require.Equal(t, "No pairings available.", reply.Error.Message, body)
+	}
+}

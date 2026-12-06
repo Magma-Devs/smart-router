@@ -22,7 +22,6 @@ import (
 	"maps"
 	"math"
 	"net/http"
-	"os/signal"
 	"reflect"
 	"slices"
 	"sort"
@@ -30,7 +29,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	cachecore "github.com/magma-Devs/smart-router/ecosystem/cache/core"
@@ -43,7 +41,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
 	"github.com/magma-Devs/smart-router/protocol/relaycore"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
-	"github.com/magma-Devs/smart-router/protocol/statetracker"
+	"github.com/magma-Devs/smart-router/protocol/staticspec"
 	"github.com/magma-Devs/smart-router/protocol/tracing"
 	epochstoragetypes "github.com/magma-Devs/smart-router/types/epoch"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
@@ -250,13 +248,28 @@ type rpcSmartRouterStartOptions struct {
 	stateShare               bool
 	staticProvidersList      []*routersession.RPCStaticProviderEndpoint // define static providers as primary providers
 	backupProvidersList      []*routersession.RPCStaticProviderEndpoint // define backup providers as emergency fallback when no providers available
-	upstreamSelectorConfig   provideroptimizer.UpstreamSelectorConfig
+	// configuredProviderNames is every provider name in the config as written, before a gRPC node
+	// url is refused for its grpc-config (refuseGRPCConfigs); nil reads the two lists above.
+	configuredProviderNames []string
+	upstreamSelectorConfig  provideroptimizer.UpstreamSelectorConfig
 	// bootBarrier holds every endpoint at its configuration check until all have passed theirs, so one
 	// refused configuration stops the router before any endpoint binds (MAG-3604; see
 	// cross_validation_boot.go). Set by Start; nil when an endpoint is created on its own, in which case
 	// the check still runs and the endpoint waits for nobody.
 	bootBarrier *bootConfigBarrier
+	// specCatalog is the specs every endpoint loads from, loaded once by Start when it is not given
+	// one (MAG-5601). Nil when an endpoint is created on its own: it then loads its own from cmdFlags.
+	specCatalog *staticspec.SpecCatalog
+	// specsLoaded is called once by Start as soon as the specs have loaded, or failed to (nil then),
+	// before any endpoint is created. The command writes config_effective in it. It runs after the
+	// metrics listener binds, so /livez answers while a remote --use-static-spec source is fetched.
+	specsLoaded func(*staticspec.SpecCatalog)
 }
+
+// loadSpecCatalog loads the specs every endpoint reads (staticspec.LoadSpecCatalog). Start and an
+// endpoint created on its own call it through this variable, which a test replaces to count the
+// loads.
+var loadSpecCatalog = staticspec.LoadSpecCatalog
 
 // Start sets up the RPCSmartRouter and all its processes, then returns once
 // every endpoint is ready for traffic. Internal goroutines (chain listeners,
@@ -298,6 +311,7 @@ func (rpsr *RPCSmartRouter) Start(ctx context.Context, options *rpcSmartRouterSt
 	)
 
 	metrics.InitErrorMetrics()
+	metrics.InitSpecRowsMetrics()
 
 	// Smart router doesn't need consumer address from blockchain
 	// Using a static identifier for metrics and logging
@@ -345,6 +359,23 @@ func (rpsr *RPCSmartRouter) Start(ctx context.Context, options *rpcSmartRouterSt
 
 	optimizers := &common.SafeSyncMap[string, *provideroptimizer.ProviderOptimizer]{}
 
+	// The specs every endpoint loads from, once for the process (MAG-5601): the bundle, with the
+	// --use-static-spec sources over it, or the bundle alone when they fail. Loaded here, after the
+	// metrics listener binds above, so /livez answers while a remote source is fetched. specsLoaded
+	// (the command's config_effective) gets them, or nil when they fail, before the error returns.
+	var specErr error
+	if options.specCatalog == nil {
+		options.specCatalog, specErr = loadSpecCatalog(ctx, options.cmdFlags.BundledSpecDir, options.cmdFlags.StaticSpecPaths, options.cmdFlags.GitHubToken, options.cmdFlags.GitLabToken)
+	}
+	if options.specsLoaded != nil {
+		options.specsLoaded(options.specCatalog)
+	}
+	if specErr != nil {
+		return utils.FormatError("failed loading specs", specErr)
+	}
+	publishSpecSource(smartRouterMetricsManager, options.specCatalog)
+	publishBuildInfo(smartRouterMetricsManager, options.specCatalog)
+
 	var wg sync.WaitGroup
 	parallelJobs := len(options.rpcEndpoints)
 	wg.Add(parallelJobs)
@@ -355,7 +386,6 @@ func (rpsr *RPCSmartRouter) Start(ctx context.Context, options *rpcSmartRouterSt
 	options.bootBarrier = newBootConfigBarrier(parallelJobs)
 
 	utils.FormatInfo("RPCSmartRouter identifier: " + smartRouterIdentifier)
-	utils.FormatInfo("RPCSmartRouter setting up endpoints", utils.Attribute{Key: "length", Value: strconv.Itoa(parallelJobs)})
 
 	relaysMonitorAggregator := metrics.NewRelaysMonitorAggregator(options.cmdFlags.RelaysHealthIntervalFlag, smartRouterMetricsManager)
 	for _, rpcEndpoint := range options.rpcEndpoints {
@@ -400,11 +430,6 @@ func (rpsr *RPCSmartRouter) Start(ctx context.Context, options *rpcSmartRouterSt
 		rpsr.updateEpoch(ctx, epoch)
 	})
 
-	// Log that epoch timer is configured for all session managers
-	utils.FormatInfo("RPCSmartRouter: Registered epoch timer callback for all session managers",
-		utils.LogAttr("sessionManagerCount", len(rpsr.sessionManagers)),
-	)
-
 	// Start the epoch timer
 	rpsr.epochTimer.Start(ctx)
 
@@ -447,11 +472,16 @@ func (rpsr *RPCSmartRouter) Start(ctx context.Context, options *rpcSmartRouterSt
 	return nil
 }
 
-func (rpsr *RPCSmartRouter) Stop(shutdownGracePeriod time.Duration) {
+// Stop drains the client-facing listeners within shutdownGracePeriod, calls onDrained with what
+// router_shutdown reports of the drain, then closes the upstream connections, the cache client and
+// the usage sink.
+func (rpsr *RPCSmartRouter) Stop(shutdownGracePeriod time.Duration, onDrained func(routerDrain)) {
 	utils.FormatInfo("RPCSmartRouter: shutdown signal received, draining",
 		utils.LogAttr("gracePeriod", shutdownGracePeriod),
 	)
 
+	drain := routerDrain{deadline: shutdownGracePeriod, atStop: rpsr.openWork()}
+	drainStart := time.Now()
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), shutdownGracePeriod)
 	defer cancelShutdown()
 
@@ -473,6 +503,12 @@ func (rpsr *RPCSmartRouter) Stop(shutdownGracePeriod time.Duration) {
 		}(key, server)
 	}
 	drainWG.Wait()
+	// Read before Phase 2, which releases every subscription, and before the closes below spend
+	// the rest of the deadline.
+	drain.duration = time.Since(drainStart)
+	drain.completed = shutdownCtx.Err() == nil
+	drain.afterDrain = rpsr.openWork()
+	onDrained(drain)
 
 	// Phase 2: close upstream connections (provider WS pools, gRPC streaming pools).
 	// This must run AFTER Phase 1 so in-flight relays don't lose their pools mid-call.
@@ -682,8 +718,8 @@ func reregisterChainTrackerRowsLocked(router *RPCSmartRouter) (ensured, created 
 			ensured++
 			tracker, err := server.endpointChainTrackerManager.GetOrCreateTracker(ep.ProviderAddress, ep.Endpoint, ep.DirectConnection)
 			if err != nil {
-				utils.FormatWarning("reset-chaintracker-rows: failed to re-register endpoint", err,
-					utils.LogAttr("endpoint", ep.Endpoint.NetworkAddress),
+				utils.FormatWarning("reset-chaintracker-rows: failed to re-register endpoint", metrics.NodeError(err, ep.ProviderAddress, ep.Endpoint.NetworkAddress),
+					utils.LogAttr("endpoint", metrics.NodeLogName(ep.ProviderAddress, ep.Endpoint.NetworkAddress)),
 					utils.LogAttr("chainKey", chainKey),
 				)
 				continue
@@ -856,7 +892,9 @@ func resetEndpointHealthLocked(router *RPCSmartRouter) int {
 
 		// The operator reset is the one route allowed to clear STATE reasons too (MAG-3986, D8).
 		// The stall counters go with them, or the next probe cycle would re-add head-stalled from
-		// the evidence the operator just discarded (H11).
+		// the evidence the operator just discarded (H11). verification-inconclusive stays: the reset
+		// runs no check, so a url verification held is still held, and its replies are still never
+		// cached (MAG-5134).
 		for _, ep := range csm.GetAllDirectRPCEndpoints() {
 			if ep != nil && ep.Endpoint != nil {
 				ep.Endpoint.ClearStateReasons()
@@ -1539,9 +1577,11 @@ func buildDebugMux(deps debugMuxDeps) *http.ServeMux {
 	// by request_id and/or a [from,to] time window, so an external test harness
 	// can attach the router's logs to failing tests. The ring buffer is enabled
 	// only in debug mode (see enableDebugRecorders); when it was never
-	// enabled this returns an empty set. Each line is an already-valid JSON
-	// object (zerolog JSON record); we assemble the array by joining the raw
-	// bytes with commas rather than re-marshalling.
+	// enabled this returns an empty set. It holds the lines at or above
+	// --log-level and every event utils.LogEvent writes (utils.EnableDebugLogBuffer).
+	// Each line is an already-valid JSON object (zerolog JSON record); we
+	// assemble the array by joining the raw bytes with commas rather than
+	// re-marshalling.
 	mux.HandleFunc("/debug/logs", debugMethod(http.MethodGet, func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		requestID := q.Get("request_id")
@@ -2698,24 +2738,40 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 		return err
 	}
 	chainID := rpcEndpoint.ChainID
+	// The chain's gRPC method definitions, from any of its providers, one store per way its urls
+	// resolve them (MAG-5134): nil on other interfaces.
+	chainDescriptors := chainlib.GrpcChainDescriptors(chainParser)
 
-	// Load spec from static file or query from blockchain
-	// Smart router queries spec once during initialization (no ongoing updates)
-	if len(options.cmdFlags.StaticSpecPaths) > 0 {
-		// Load spec from static file/directory/URL sources
-		writeLock, loadErr := statetracker.LoadStaticSpecs(ctx, chainParser, options.cmdFlags.StaticSpecPaths, *rpcEndpoint, options.cmdFlags.GitHubToken, options.cmdFlags.GitLabToken)
-		if loadErr != nil {
-			err = utils.FormatError("failed loading static spec", loadErr, utils.Attribute{Key: "endpoint", Value: rpcEndpoint})
+	// The spec, from the catalog Start loaded once (MAG-5601): the bundle, with the --use-static-spec
+	// sources over it. An endpoint created on its own loads its own catalog.
+	specCatalog := options.specCatalog
+	if specCatalog == nil {
+		specCatalog, err = loadSpecCatalog(ctx, options.cmdFlags.BundledSpecDir, options.cmdFlags.StaticSpecPaths, options.cmdFlags.GitHubToken, options.cmdFlags.GitLabToken)
+		if err != nil {
+			err = utils.FormatError("failed loading specs", err, utils.Attribute{Key: "endpoint", Value: rpcEndpoint})
 			errCh <- err
 			return err
 		}
-		// The write-method lock's gauge, written for every endpoint, 0 included (MAG-5593): the lock ran
-		// before the first scrape, so an alert reads the value, not an increase.
-		smartRouterMetricsManager.SetSpecLockEnforced(chainID, rpcEndpoint.ApiInterface, metrics.SpecLockRuleStateful, writeLock.Count(rpcEndpoint.ApiInterface))
-	} else {
-		err = utils.FormatError("no spec source configured; smart router requires --"+common.UseStaticSpecFlag+" to load chain specs", nil, utils.Attribute{Key: "chainID", Value: chainID})
+	}
+	specLoad, err := staticspec.LoadSpecFromCatalog(chainParser, specCatalog, *rpcEndpoint)
+	if err != nil {
+		err = utils.FormatError("failed loading static spec", err, utils.Attribute{Key: "endpoint", Value: rpcEndpoint})
 		errCh <- err
 		return err
+	}
+	// The write-method lock's gauge, written for every endpoint, 0 included (MAG-5593): the lock ran
+	// before the first scrape, so an alert reads the value, not an increase.
+	smartRouterMetricsManager.SetSpecLockEnforced(chainID, rpcEndpoint.ApiInterface, metrics.SpecLockRuleStateful, specLoad.WriteLock.Count(rpcEndpoint.ApiInterface))
+	// The error policy's boot check, the same way: every reason for every endpoint, 0 included
+	// (PRD §5.6, MAG-5847), a failed source file's among them (MAG-5601).
+	smartRouterMetricsManager.SetSpecPolicyFallback(chainID, rpcEndpoint.ApiInterface, staticspec.PolicyFallbackReasons, specLoad.PolicyFallbackReason())
+	// Whether the chain's write rows act on this interface (PRD §2.1, MAG-5609), 0 included: the
+	// chain's unknown-write alert reads it.
+	chainPolicy := common.ChainErrorPolicyOf(chainID)
+	smartRouterMetricsManager.SetSpecWriteRows(chainID, rpcEndpoint.ApiInterface, chainPolicy.WriteRowsAct(rpcEndpoint.ApiInterface))
+	if stage := common.CurrentSpecRowsStage(); stage != common.SpecRowsStageShadow && chainPolicy != nil && !chainPolicy.Bundled() {
+		utils.FormatWarning("The spec error rows stage lets spec rows act, but this router has no bundled specs: the chain's rows, from --use-static-spec, are counted, never used", nil,
+			utils.LogAttr("chain_id", chainID), utils.LogAttr("api_interface", rpcEndpoint.ApiInterface), utils.LogAttr("stage", string(stage)))
 	}
 
 	// The spec is loaded: check the cross-validation policies this endpoint is held to against it, then
@@ -2844,9 +2900,11 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 	// provider configured only for another chain or interface has no URL for this route, which is
 	// the provider-unavailable reply, not the caller's mistake: only a name the router does not
 	// have at all is (Part I R-Q).
-	configuredNames := make([]string, 0, len(options.staticProvidersList)+len(options.backupProvidersList))
-	for _, provider := range slices.Concat(options.staticProvidersList, options.backupProvidersList) {
-		configuredNames = append(configuredNames, provider.Name)
+	// A provider every url of which was refused for its grpc-config is still a configured name
+	// (configuredProviderNames, read before the refusal): pinning it is unavailable, not unknown.
+	configuredNames := options.configuredProviderNames
+	if configuredNames == nil {
+		configuredNames = configuredProviderNames(options.staticProvidersList, options.backupProvidersList)
 	}
 	sessionManager.SetConfiguredProviderNames(configuredNames)
 	// Cross-pod sticky sessions. Gated on --shared-state, the same operator signal the chain-tip
@@ -2915,7 +2973,7 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 					// ServesBaseCollection() to true, and hand a node its operator
 					// declared cannot answer the base collection back to base traffic.
 					utils.FormatWarning("dropping node url: every add-on it declared was refused", nil,
-						utils.LogAttr("url", url.Url),
+						utils.LogAttr("endpoint", metrics.NodeLogName(provider.Name, url.Url)),
 						utils.LogAttr("addons", url.Addons),
 						utils.LogAttr("provider", provider.Name),
 					)
@@ -2941,7 +2999,7 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 					declaredAddons, _, sepErr := chainParser.SeparateAddonsExtensions(ctx, admittedServices)
 					if sepErr != nil || len(declaredAddons) == 0 {
 						utils.FormatWarning("ignoring standalone-addons: url declares no add-on collection", sepErr,
-							utils.LogAttr("url", url.Url),
+							utils.LogAttr("endpoint", metrics.NodeLogName(provider.Name, url.Url)),
 							utils.LogAttr("addons", url.Addons),
 							utils.LogAttr("provider", provider.Name),
 							utils.LogAttr("hint", "standalone-addons names add-on collections; extension names belong in addons but do not opt a url out of the base collection"),
@@ -2960,18 +3018,31 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 					provider.ApiInterface, // Used for protocol detection when URL has no scheme
 				)
 				if err != nil {
-					utils.FormatWarning("failed to create direct RPC connection", err,
-						utils.LogAttr("url", url.Url),
+					utils.FormatWarning("failed to create direct RPC connection", metrics.NodeError(err, provider.Name, url.Url),
+						utils.LogAttr("endpoint", metrics.NodeLogName(provider.Name, url.Url)),
 						utils.LogAttr("provider", provider.Name),
 					)
 					continue
 				}
 
-				utils.FormatInfo("created direct RPC connection",
-					utils.LogAttr("url", url.Url),
+				utils.FormatDebug("created direct RPC connection",
+					utils.LogAttr("endpoint", metrics.NodeLogName(provider.Name, url.Url)),
 					utils.LogAttr("protocol", directConn.GetProtocol()),
 					utils.LogAttr("provider", provider.Name),
 				)
+				// A check verification could not run, for want of a method definition no provider
+				// of the chain has given, proves nothing either way: the url serves only as a
+				// route's last url, and its replies are never cached (MAG-5134). A later pass that
+				// runs the check moves the admission, and the rebuilt endpoint is not held.
+				held := admission.HoldsURL(url)
+				// A gRPC connection reads the method definitions the chain's other providers
+				// gave when its own node gives none (MAG-5134), from the urls that resolve
+				// definitions as this one does. Only an admitted url's connection adds its node's
+				// definitions for the others: a held url's node is not settled on. Set before the
+				// prewarm below runs its first lookup.
+				if grpcConn, ok := directConn.(*routersession.GRPCDirectRPCConnection); ok {
+					grpcConn.SetChainDescriptors(chainDescriptors.For(url.GrpcConfig), !held)
+				}
 
 				// rippled's WebSocket API ignores a nested "params"; it reads a request's
 				// fields from the top level (MAG-5452). The chain family is only known here,
@@ -2997,6 +3068,13 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 					Methods:           nodeUrlMethods(url),
 					Connections:       nil,
 					DirectConnections: []routersession.DirectRPCConnection{directConn}, // Smart router uses direct RPC
+				}
+				if held {
+					endpoint.AddStateReason(routersession.EndpointDisableVerificationInconclusive, time.Now(), 0)
+					utils.FormatWarning("holding node url out of rotation: a verification check could not run", nil,
+						utils.LogAttr("endpoint", metrics.NodeLogName(provider.Name, url.Url)),
+						utils.LogAttr("provider", provider.Name),
+					)
 				}
 				endpoints = append(endpoints, endpoint)
 
@@ -3084,10 +3162,9 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 	// silently accepting traffic it cannot serve.
 	// The boot checks' errors are the router's own, counted with source="boot" (MAG-5598).
 	bootCtx := common.WithErrorSource(ctx, common.ErrorSourceBoot)
-	failedStaticSet, failedStaticEndpoints := validateProviderTier(
-		bootCtx, relevantStaticProviderList, rpcEndpoint, chainParser, reverifyTierStatic, nil, recordAdmission)
-	failedBackupSet, failedBackupEndpoints := validateProviderTier(
-		bootCtx, relevantBackupProviderList, rpcEndpoint, chainParser, reverifyTierBackup, nil, recordAdmission)
+	// verification_end reports the run (docs/VERIFICATION-END-EVENT.md).
+	failedStaticSet, failedStaticEndpoints, failedBackupSet, failedBackupEndpoints := verifyProvidersAtStartup(
+		bootCtx, relevantStaticProviderList, relevantBackupProviderList, rpcEndpoint, chainParser, recordAdmission)
 
 	healthyStaticCount := len(relevantStaticProviderList) - len(failedStaticSet)
 	healthyBackupCount := len(relevantBackupProviderList) - len(failedBackupSet)
@@ -3279,8 +3356,9 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 	// this off the healthy lists would install the NoOp manager permanently: every
 	// eth_subscribe would fail for the process lifetime even after every provider
 	// recovered and HTTP relays were serving, because nothing re-creates the manager.
-	// A Direct manager with empty tiers returns the same "no endpoint" error today and
-	// can be filled in on recovery.
+	// A Direct manager with empty tiers refuses each subscribe with its own "no WebSocket
+	// endpoints available" refusal, which the client is told, and can be filled in on
+	// recovery.
 	wsConfigured := len(collectEndpoints(wsSubscriptions, relevantStaticProviderList, nil, "")) > 0 ||
 		len(collectEndpoints(wsSubscriptions, relevantBackupProviderList, nil, "")) > 0
 
@@ -3342,6 +3420,8 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 			optimizer, // Pass optimizer for endpoint selection (same as WS manager)
 			nil,       // Use default GRPCStreamingConfig
 		)
+		// Its pools read the chain's method definitions (MAG-5134).
+		grpcSubManager.SetChainDescriptors(chainDescriptors)
 		// Start background cleanup goroutine
 		grpcSubManager.SetEndpointNames(providerNamesByURL(relevantStaticProviderList, relevantBackupProviderList))
 		grpcSubManager.SetURLLendRank(sessionManager.URLLendRank)
@@ -3405,6 +3485,15 @@ func ParseEndpoints(viper_endpoints *viper.Viper) (endpoints []*routersession.RP
 	return endpoints, err
 }
 
+// bindFlagsToViper binds every flag of cmd to viper, so viper.Get* reads a flag's value, or its
+// registered default, under the flag's name. RunE calls it before it reads any setting, and it is
+// the only bind for the keys that once carried their own viper.BindPFlag (MAG-4876). Without it,
+// viper would see only the config file: a key left unset, or set on the command line, would read
+// its zero value. An unset bench-after, for one, would read 0, which SetBenchAfter rejects.
+func bindFlagsToViper(cmd *cobra.Command) error {
+	return viper.BindPFlags(cmd.Flags())
+}
+
 func CreateRPCSmartRouterCobraCommand() *cobra.Command {
 	cmdRPCSmartRouter := &cobra.Command{
 		Use:   "rpcsmartrouter [config-file] | { {listen-ip:listen-port spec-chain-id api-interface} ... }",
@@ -3439,11 +3528,18 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 			}
 			return nil
 		},
-		RunE: func(cmd *cobra.Command, args []string) error {
+		RunE: func(cmd *cobra.Command, args []string) (runErr error) {
+			// router_shutdown's uptime counts from here, and a FATAL line or a panic on this goroutine
+			// from here on writes it.
+			shutdownReport := newRouterShutdownReport(time.Now())
+			defer shutdownReport.writeOnPanic()
+			restoreFatalLine := shutdownReport.writeBeforeFatalLine()
+			defer restoreFatalLine()
+
 			utils.FormatInfo(common.ProcessStartLogText)
 			common.ValidateAndCapMinRelayTimeout()
 
-			ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+			ctx, cancel := notifyStopSignals(context.Background())
 			defer cancel()
 
 			var err error
@@ -3453,7 +3549,7 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 
 			// Bind all cobra flags to viper so viper.GetString/GetBool works.
 			// Previously Cosmos SDK's AddTxFlagsToCmd did this automatically.
-			if err := viper.BindPFlags(cmd.Flags()); err != nil {
+			if err := bindFlagsToViper(cmd); err != nil {
 				return err
 			}
 
@@ -3582,12 +3678,7 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 					return utils.FormatError("invalid direct-rpc endpoints definition", err)
 				}
 				for _, endpoint := range directRPCEndpoints {
-					utils.FormatInfo("Direct RPC Endpoint:",
-						utils.Attribute{Key: "Name", Value: endpoint.Name},
-						utils.Attribute{Key: "Stake", Value: endpoint.Stake},
-						utils.Attribute{Key: "Urls", Value: endpoint.NodeUrls},
-						utils.Attribute{Key: "Chain ID", Value: endpoint.ChainID},
-						utils.Attribute{Key: "API Interface", Value: endpoint.ApiInterface})
+					logConfiguredProvider("Direct RPC Endpoint:", endpoint, true)
 				}
 			}
 
@@ -3601,11 +3692,7 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 					return utils.FormatError("invalid backup-direct-rpc endpoints definition", err)
 				}
 				for _, endpoint := range backupDirectRPCEndpoints {
-					utils.FormatInfo("Backup Direct RPC Endpoint:",
-						utils.Attribute{Key: "Name", Value: endpoint.Name},
-						utils.Attribute{Key: "Urls", Value: endpoint.NodeUrls},
-						utils.Attribute{Key: "Chain ID", Value: endpoint.ChainID},
-						utils.Attribute{Key: "API Interface", Value: endpoint.ApiInterface})
+					logConfiguredProvider("Backup Direct RPC Endpoint:", endpoint, false)
 				}
 			}
 
@@ -3623,6 +3710,11 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 			if err := routersession.ValidateUniqueProviderNames(directRPCEndpoints, backupDirectRPCEndpoints); err != nil {
 				return utils.FormatError("invalid direct-rpc endpoints definition", err)
 			}
+			// A gRPC node url whose grpc-config the router cannot run as written is refused on its
+			// own, and the rest of the config boots (MAG-5134). See bootDirectRPCLists. The names as
+			// configured are kept, so a pinned provider that lost every url is unavailable, not unknown.
+			var providerNames []string
+			directRPCEndpoints, backupDirectRPCEndpoints, providerNames = bootDirectRPCLists(directRPCEndpoints, backupDirectRPCEndpoints)
 
 			if len(directRPCEndpoints) == 0 {
 				return utils.FormatError(
@@ -3652,6 +3744,24 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 					)
 				}
 			}
+
+			// config_effective, once for the process (MAG-5996). A router that gets to Start writes it
+			// there as soon as the specs load (specsLoaded), with the urls each chain's spec derives
+			// from a configured url. A router refused from here on, with its provider lists checked
+			// and before Start loads the specs (its cache, another setting), writes it on its way out
+			// without specs, as one whose specs do not load does. The once keeps an error Start
+			// returns after the specs load from writing it again.
+			var configEffectiveOnce sync.Once
+			writeConfigEffectiveOnce := func(catalog *staticspec.SpecCatalog) {
+				configEffectiveOnce.Do(func() {
+					writeConfigEffective(cmd.Flags(), viper.GetViper(), directRPCEndpoints, backupDirectRPCEndpoints, catalog)
+				})
+			}
+			defer func() {
+				if runErr != nil {
+					writeConfigEffectiveOnce(nil)
+				}
+			}()
 
 			rpcSmartRouter := RPCSmartRouter{}
 			utils.FormatInfo("smart-router Binary Version: " + version.Version + " commit " + version.Commit)
@@ -3829,6 +3939,12 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 				return err
 			}
 			chainlib.SetWebSocketTrustedProxies(trustedProxies)
+			specRowsStage, err := common.ParseSpecRowsStage(viper.GetString(common.SpecErrorRowsStageFlag))
+			if err != nil {
+				return utils.FormatError("invalid --"+common.SpecErrorRowsStageFlag, err)
+			}
+			common.SetSpecRowsStage(specRowsStage)
+			utils.FormatInfo("Spec error rows stage", utils.LogAttr("stage", string(specRowsStage)))
 			chainlib.SetWebSocketKeepAliveInterval(viper.GetDuration(common.WebsocketKeepAliveIntervalFlag))
 			chainlib.SetMaxIdleTimeInSeconds(viper.GetInt64(common.LimitWebsocketIdleTimeFlag))
 			chainlib.SetWebSocketWriteTimeout(viper.GetDuration(common.WebsocketWriteTimeoutFlag))
@@ -3856,6 +3972,7 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 				RelaysHealthUnhealthyIntervalFlag: viper.GetDuration(common.RelayHealthUnhealthyIntervalFlag),
 				DebugRelays:                       viper.GetBool(DebugRelaysFlagName),
 				StaticSpecPaths:                   viper.GetStringSlice(common.UseStaticSpecFlag),
+				BundledSpecDir:                    viper.GetString(common.BundledSpecDirFlag),
 				GitHubToken:                       viper.GetString(common.GitHubTokenFlag),
 				GitLabToken:                       viper.GetString(common.GitLabTokenFlag),
 				EpochDuration:                     epochDuration,
@@ -3895,19 +4012,18 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 				stateShare:               rpcSmartRouterSharedState,
 				staticProvidersList:      directRPCEndpoints,
 				backupProvidersList:      backupDirectRPCEndpoints,
+				configuredProviderNames:  providerNames,
 				upstreamSelectorConfig:   upstreamSelectorConfig,
+				// config_effective, written once Start has loaded the specs: the event names the urls
+				// each chain's spec derives from a configured url. A router whose specs do not load
+				// writes it without them, and Start returns the spec error.
+				specsLoaded: writeConfigEffectiveOnce,
 			})
 			if err != nil {
 				return err
 			}
 
-			<-ctx.Done()
-			// Restore default signal handling so a second SIGINT/SIGTERM during
-			// the drain phase force-terminates the process instead of being
-			// swallowed by NotifyContext.
-			cancel()
-			rpcSmartRouter.Stop(consumerPropagatedFlags.ShutdownGracePeriod)
-
+			shutdownReport.stopOnSignal(ctx, cancel, &rpcSmartRouter, consumerPropagatedFlags.ShutdownGracePeriod)
 			return nil
 		},
 	}
@@ -3919,9 +4035,6 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 	cmdRPCSmartRouter.Flags().Bool(common.TestModeFlagName, false, "test mode sends dummy data and prints all metadata in listeners")
 	cmdRPCSmartRouter.Flags().String(performance.PprofAddressFlagName, "", "pprof server address, used for code profiling")
 	cmdRPCSmartRouter.Flags().String("debug-address", "", "debug HTTP server for integration tests, e.g. :9999 — exposes /debug/time-warp (QoS clock) and /debug/chain-state-time-warp (per-chain ChainState TTL/staleness)")
-	if err := viper.BindPFlag("debug-address", cmdRPCSmartRouter.Flags().Lookup("debug-address")); err != nil {
-		utils.FormatFatal("failed binding debug-address flag", err)
-	}
 	cmdRPCSmartRouter.Flags().String(performance.PyroscopeAddressFlagName, "", "pyroscope server address for continuous profiling (e.g., http://pyroscope:4040)")
 	cmdRPCSmartRouter.Flags().String(performance.PyroscopeAppNameFlagName, "smartrouter", "pyroscope application name for identifying this service")
 	cmdRPCSmartRouter.Flags().Int(performance.PyroscopeMutexProfileFractionFlagName, performance.DefaultMutexProfileFraction, "mutex profile sampling rate (1 in N mutex events)")
@@ -3966,27 +4079,6 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 	cmdRPCSmartRouter.Flags().Float64(common.ProviderOptimizerMinSelectionChance, defaultSelectorConfig.MinSelectionChance, "minimum selection probability for any provider regardless of score")
 	cmdRPCSmartRouter.Flags().String(common.ProviderOptimizerSelectionMode, defaultSelectorConfig.SelectionMode.String(), fmt.Sprintf("how the winner is picked from the scored providers (%s): weighted_random draws proportionally to score, best always takes the highest scorer", strings.Join(provideroptimizer.SelectionModeNames(), "|")))
 	cmdRPCSmartRouter.Flags().String(common.ProviderOptimizerSelectionPriority, provideroptimizer.SelectionPriorityBalanced.String(), fmt.Sprintf("what to optimise for (%s) — a preset over the four qos-*-weight flags above; any weight set by hand overrides the preset", strings.Join(provideroptimizer.SelectionPriorityNames(), "|")))
-	if err := viper.BindPFlag(common.ProviderOptimizerAvailabilityWeight, cmdRPCSmartRouter.Flags().Lookup(common.ProviderOptimizerAvailabilityWeight)); err != nil {
-		utils.FormatFatal("failed binding availability weight flag", err)
-	}
-	if err := viper.BindPFlag(common.ProviderOptimizerLatencyWeight, cmdRPCSmartRouter.Flags().Lookup(common.ProviderOptimizerLatencyWeight)); err != nil {
-		utils.FormatFatal("failed binding latency weight flag", err)
-	}
-	if err := viper.BindPFlag(common.ProviderOptimizerSyncWeight, cmdRPCSmartRouter.Flags().Lookup(common.ProviderOptimizerSyncWeight)); err != nil {
-		utils.FormatFatal("failed binding sync weight flag", err)
-	}
-	if err := viper.BindPFlag(common.ProviderOptimizerStakeWeight, cmdRPCSmartRouter.Flags().Lookup(common.ProviderOptimizerStakeWeight)); err != nil {
-		utils.FormatFatal("failed binding stake weight flag", err)
-	}
-	if err := viper.BindPFlag(common.ProviderOptimizerMinSelectionChance, cmdRPCSmartRouter.Flags().Lookup(common.ProviderOptimizerMinSelectionChance)); err != nil {
-		utils.FormatFatal("failed binding min selection chance flag", err)
-	}
-	if err := viper.BindPFlag(common.ProviderOptimizerSelectionMode, cmdRPCSmartRouter.Flags().Lookup(common.ProviderOptimizerSelectionMode)); err != nil {
-		utils.FormatFatal("failed binding selection mode flag", err)
-	}
-	if err := viper.BindPFlag(common.ProviderOptimizerSelectionPriority, cmdRPCSmartRouter.Flags().Lookup(common.ProviderOptimizerSelectionPriority)); err != nil {
-		utils.FormatFatal("failed binding selection priority flag", err)
-	}
 	cmdRPCSmartRouter.Flags().String(metrics.MetricsListenFlagName, metrics.DisabledFlagOption, "the address to expose prometheus metrics (such as localhost:7779)")
 	// Usage telemetry (OTel) — off by default. When enabled, per-relay and
 	// optimizer-qos events are emitted as OTLP/HTTP logs to a local collector
@@ -4018,17 +4110,16 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 	// the bound global at registration time, which raced probe goroutines reading it. Applied to the
 	// atomic global in RunE via routersession.SetDebugProbes.
 	cmdRPCSmartRouter.Flags().Bool(DebugProbesFlagName, false, "adding information to probes")
-	cmdRPCSmartRouter.Flags().StringArray(common.UseStaticSpecFlag, nil, "load specs from file, directory, or remote URL (GitHub/GitLab). Can be specified multiple times; later sources override earlier ones for same chain ID")
+	cmdRPCSmartRouter.Flags().StringArray(common.UseStaticSpecFlag, nil, "load specs from file, directory, or remote URL (GitHub/GitLab) over the bundled specs: their api definitions only, the error rows stay the bundled ones. Can be specified multiple times; later sources override earlier ones for same chain ID. A source that fails leaves the bundled specs")
+	cmdRPCSmartRouter.Flags().String(common.BundledSpecDirFlag, common.DefaultBundledSpecDir, "folder of the lava-specs commit the image bundles, with its SPEC_COMMIT: the specs the router boots on with no --use-static-spec and falls back to. No folder there (outside the image) means no bundle")
+	cmdRPCSmartRouter.Flags().String(common.SpecErrorRowsStageFlag, string(common.SpecRowsStageShadow), "which replies a chain's spec error rows decide (shadow|reads|all): shadow counts them beside the router's own rows (smartrouter_spec_error_rows_*), reads lets them decide reads, all reads and writes with each chain's write_rows. Only the specs the image bundles act: a router without a bundle counts its --use-static-spec rows, never uses them")
 	cmdRPCSmartRouter.Flags().String(common.GitHubTokenFlag, "", "GitHub personal access token for accessing private repositories (public repos are fetched via unmetered tarball downloads and need no token)")
 	cmdRPCSmartRouter.Flags().String(common.GitLabTokenFlag, "", "GitLab personal access token for accessing private repositories (supports gitlab.com and self-hosted instances)")
 	cmdRPCSmartRouter.Flags().Duration(common.EpochDurationFlag, 0, "duration of each epoch for time-based epoch system (e.g., 30m, 1h). Epochs always run: unset or 0 uses the standalone default of 15m, and a negative value is refused at startup")
 	cmdRPCSmartRouter.Flags().Duration(common.ShutdownGracePeriodFlag, common.DefaultShutdownGracePeriod, "graceful shutdown deadline for in-flight requests and WebSocket clients")
-	cmdRPCSmartRouter.Flags().IntVar(&relaycore.RelayRetryLimit, common.SetRelayRetryLimitFlag, relaycore.DefaultRelayRetryLimit, "max total relay retry attempts across all error types (node and protocol errors combined; 0 disables retries). Also bounds a new WebSocket or gRPC subscription: it tries at most this many more endpoints after the first, so 0 means one endpoint per subscribe")
+	cmdRPCSmartRouter.Flags().IntVar(&relaycore.RelayRetryLimit, common.SetRelayRetryLimitFlag, relaycore.DefaultRelayRetryLimit, "max total relay retry attempts across all error types (node and protocol errors combined; 0 disables retries). Also bounds a new WebSocket or gRPC subscription: it tries at most this many more endpoints after the first, so 0 means one endpoint per subscribe. A url whose own pool has no room for the subscription is passed without spending a retry")
 	cmdRPCSmartRouter.Flags().Bool(common.StatefulToBackupFlag, false, "also broadcast stateful relays (transaction submission) to the backup tier. OFF by default: a stateful relay reaches every provider it selects, so this sends EVERY stateful request to the backup — including the ones the primaries serve fine — and a fast backup can answer the caller first. Turn it on to maximise the chance a transaction lands, accepting the backup spend. With it off, a write reaches the backup tier only when no primary of its route can take it: one copy to each backup and each ejected primary, 10 at most, when every primary of its route is ejected, and one backup when no primary serves its route at all. A write under the cost strategy, pinned with router-select-provider, sticky, or cross-validated is not broadcast that way")
 	cmdRPCSmartRouter.Flags().Duration(common.ReadYourWritesWindowFlag, common.DefaultReadYourWritesWindow, "how long an eth_sendRawTransaction's sender and hash stay pinned to the upstream that accepted it: the sender's pending-nonce reads and lookups of the hash go there, so a wallet reads back its own write instead of an upstream the write has not reached yet. Pod-local, and a preference — an upstream that cannot take the read gives way to ordinary selection. 0 turns it off")
-	if err := viper.BindPFlag(common.StatefulToBackupFlag, cmdRPCSmartRouter.Flags().Lookup(common.StatefulToBackupFlag)); err != nil {
-		utils.FormatFatal("failed to bind stateful-to-backup flag", err)
-	}
 	cmdRPCSmartRouter.Flags().BoolVar(&rpcInterfaceMessages.BatchNodeErrorOnAny, common.BatchNodeErrorOnAnyFlag, false, "if true, batch requests are treated as node errors if ANY sub-request fails; if false (default), only if ALL fail")
 	// optimizer qos sampling cadence — drives the in-memory /metrics
 	// selection-score cache and the OTel optimizer_qos emit.
@@ -4050,9 +4141,6 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 	cmdRPCSmartRouter.Flags().DurationVar(&VerificationRetryDelay, common.VerificationRetryDelayFlag, VerificationRetryDelay, "how long a spec verification a provider is failing waits for its first retry; each check has its own wait, and each retry that still finds it failing doubles it, up to --"+common.VerificationRetryMaxDelayFlag+" (MAG-3950)")
 	cmdRPCSmartRouter.Flags().DurationVar(&VerificationRetryMaxDelay, common.VerificationRetryMaxDelayFlag, VerificationRetryMaxDelay, "the longest a spec verification a provider is failing waits between retries (MAG-3950)")
 	cmdRPCSmartRouter.Flags().Float64(common.ProbeUpdateWeightFlagName, scoreutils.DefaultProbeUpdateWeight, "weight multiplier for provider-optimizer probe updates (liveness/latency); must be > 0")
-	if err := viper.BindPFlag(common.ProbeUpdateWeightFlagName, cmdRPCSmartRouter.Flags().Lookup(common.ProbeUpdateWeightFlagName)); err != nil {
-		utils.FormatFatal("failed binding probe update weight flag", err)
-	}
 
 	cmdRPCSmartRouter.Flags().DurationVar(&common.DefaultTimeout, common.DefaultProcessingTimeoutFlagName, common.DefaultTimeout, "default timeout for relay processing (e.g., 30s, 1m)")
 	cmdRPCSmartRouter.Flags().DurationVar(&common.MinimumTimePerRelayDelay, common.MinRelayTimeoutFlagName, common.MinimumTimePerRelayDelay, "minimum relay timeout floor applied to all methods when CU-based timeout is lower (e.g., 1s, 5s)")
@@ -4061,12 +4149,6 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 	cmdRPCSmartRouter.Flags().Int64(common.CacheMaxEntryBytesFlagName, common.DefaultCacheMaxEntryBytes, "largest reply body, in bytes, written to the cache (gRPC or RESP backend); a larger reply is served but not written, since encoding a multi-MB entry costs more than its rare hits save. Off by default (0); set a value to turn it on")
 	cmdRPCSmartRouter.Flags().Uint64(common.BenchAfterFlagName, routersession.DefaultBenchAfter,
 		"consecutive failed requests to one endpoint address before it is taken out of rotation; a successful relay resets the count. Must be > 0")
-	// Bound to viper so the value is readable from config.yml, not just the command line. Without
-	// this, viper.GetUint64 below reads 0 for every operator who sets it in YAML — and 0 is exactly
-	// the value SetBenchAfter rejects, so the setting would silently do nothing.
-	if err := viper.BindPFlag(common.BenchAfterFlagName, cmdRPCSmartRouter.Flags().Lookup(common.BenchAfterFlagName)); err != nil {
-		utils.FormatFatal("failed binding bench-after flag", err)
-	}
 	cmdRPCSmartRouter.Flags().IntVar(&routersession.MaxSessionsAllowedPerProvider, common.MaxSessionsPerProviderFlagName, routersession.MaxSessionsAllowedPerProvider, "max number of sessions allowed per provider")
 
 	// batch request size limit
@@ -4085,9 +4167,6 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 	// configuration. Body size is delegated to the SDK via
 	// OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT (SDK default: unlimited).
 	cmdRPCSmartRouter.Flags().Bool(tracing.TraceBodyFlag, false, "record request/response bodies on trace spans (size limit delegated to OTel SDK via OTEL_SPAN_ATTRIBUTE_VALUE_LENGTH_LIMIT)")
-	if err := viper.BindPFlag(tracing.TraceBodyFlag, cmdRPCSmartRouter.Flags().Lookup(tracing.TraceBodyFlag)); err != nil {
-		utils.FormatFatal("failed binding otel-trace-body flag", err)
-	}
 
 	common.AddRollingLogConfig(cmdRPCSmartRouter)
 	// Log level/format flags (previously provided by cosmos-sdk AddTxFlagsToCmd)
@@ -4107,14 +4186,6 @@ func (rpsr *RPCSmartRouter) updateEpoch(ctx context.Context, epoch uint64) {
 	rpsr.mu.Unlock()
 
 	for _, chainKey := range chainKeys {
-		chainKeyLog := chainKey
-
-		utils.FormatInfo("ConsumerSessionManager: Epoch update triggered",
-			utils.LogAttr("epoch", epoch),
-			utils.LogAttr("chainKey", chainKeyLog),
-			utils.LogAttr("time", time.Now().Format("15:04:05 MST")),
-		)
-
 		// Re-verify the configured providers before taking the lock. A provider that
 		// accepts the connection and never answers holds its probe for
 		// SpecReVerifyAttemptTimeout, and every /debug/* state read waits on rpsr.mu, so
@@ -4142,7 +4213,7 @@ func (rpsr *RPCSmartRouter) updateEpoch(ctx context.Context, epoch uint64) {
 			// the cross-chain bound is Σ ⌈N_chain/conc⌉ × SpecReVerifyAttemptTimeout.
 			if elapsed := time.Since(reverifyStart); elapsed > SpecReVerifyAttemptTimeout {
 				utils.FormatWarning("re-verify: cycle exceeded single-attempt timeout — consider tuning SpecReVerifyConcurrency", nil,
-					utils.LogAttr("chainKey", chainKeyLog),
+					utils.LogAttr("chainKey", chainKey),
 					utils.LogAttr("elapsed", elapsed.String()),
 					utils.LogAttr("attemptTimeout", SpecReVerifyAttemptTimeout.String()),
 				)
@@ -4165,7 +4236,7 @@ func (rpsr *RPCSmartRouter) updateEpoch(ctx context.Context, epoch uint64) {
 		if reset {
 			utils.FormatInfo("re-verify: the pairing was reset while the epoch pass probed, its verdicts are dropped",
 				utils.LogAttr("epoch", epoch),
-				utils.LogAttr("chainKey", chainKeyLog),
+				utils.LogAttr("chainKey", chainKey),
 			)
 		}
 
@@ -4182,8 +4253,8 @@ func (rpsr *RPCSmartRouter) updateEpoch(ctx context.Context, epoch uint64) {
 			failedStatic = failedReverification(inputs, reverifyTierStatic, probedStatic)
 			failedBackup = failedReverification(inputs, reverifyTierBackup, probedBackup)
 		}
-		freshProviderSessions := freshenTier(oldProviderSessions, epoch, failedStatic, "Created fresh provider session for epoch", chainKeyLog)
-		freshBackupSessions := freshenTier(oldBackupSessions, epoch, failedBackup, "Created fresh backup provider session for epoch", chainKeyLog)
+		freshProviderSessions := freshenTier(oldProviderSessions, epoch, failedStatic, "Created fresh provider session for epoch", chainKey)
+		freshBackupSessions := freshenTier(oldBackupSessions, epoch, failedBackup, "Created fresh backup provider session for epoch", chainKey)
 
 		// Reconcile the probes against the fresh maps: drop entries whose provider
 		// failed validation (demote), and append new sessions for configured
@@ -4230,7 +4301,7 @@ func (rpsr *RPCSmartRouter) updateEpoch(ctx context.Context, epoch uint64) {
 		if err != nil {
 			utils.FormatError("Failed to update providers on epoch change", err,
 				utils.LogAttr("epoch", epoch),
-				utils.LogAttr("chainKey", chainKeyLog),
+				utils.LogAttr("chainKey", chainKey),
 			)
 		}
 		after()
@@ -4366,21 +4437,6 @@ func retryIntervalFor(dark bool) time.Duration {
 		return retryDarkBaseInterval
 	}
 	return VerificationRetryDelay
-}
-
-// chainIsDark reports whether the chain has no provider registered in either
-// tier. Reads the live session maps rather than the boot-time verdict so the
-// answer tracks recoveries and demotions.
-//
-// This is registration, not reachability: a chain whose registered providers are
-// all failing relays is not "dark" here. Those providers never entered the failed
-// lists this loop walks — the CSM's blocking and the epoch reverification own that
-// case — so treating them as dark would only make this loop spin without work.
-func (rpsr *RPCSmartRouter) chainIsDark(sessionManagerKey string) bool {
-	rpsr.mu.Lock()
-	defer rpsr.mu.Unlock()
-	return len(rpsr.providerSessions[sessionManagerKey]) == 0 &&
-		len(rpsr.backupProviderSessions[sessionManagerKey]) == 0
 }
 
 // pushPairingLocked makes static and backup the chain's live pairing: it stores them,
@@ -4770,7 +4826,7 @@ func (rpsr *RPCSmartRouter) revalidateTier(
 				inputs.noteFailure(tier, provider.Name, result.err)
 				inputs.rescheduleFailed(tier, provider, result.ran, result.admission, result.err, countAttempt)
 			}
-			utils.FormatWarning("retry: provider verification still failing", result.err,
+			utils.FormatWarning("retry: provider verification still failing", providerNodeError(result.err, provider),
 				utils.LogAttr("chain", rpcEndpoint.ChainID),
 				utils.LogAttr("tier", tier.String()),
 				utils.LogAttr("provider", provider.Name),
@@ -4854,7 +4910,7 @@ func (rpsr *RPCSmartRouter) readmitRecoveredProviders(
 		{reverifyTierBackup, recoveredBackup},
 	} {
 		for _, p := range tier.recovered {
-			utils.FormatInfo("[+] provider re-registered successfully",
+			utils.FormatDebug("[+] provider re-registered successfully",
 				utils.LogAttr("chain", rpcEndpoint.ChainID),
 				utils.LogAttr("tier", tier.name.String()),
 				utils.LogAttr("provider", p.Name),
@@ -5106,11 +5162,10 @@ func (rpsr *RPCSmartRouter) cleanupStaleTrackers(
 
 	// Get all tracked endpoints and remove stale ones
 	trackedEndpoints := server.endpointChainTrackerManager.GetAllEndpoints()
-	removedCount := 0
 	for _, trackedURL := range trackedEndpoints {
 		if !currentEndpoints[trackedURL] {
 			utils.FormatInfo("removing stale ChainTracker on epoch update",
-				utils.LogAttr("endpoint", trackedURL),
+				utils.LogAttr("endpoint", metrics.NodeLogName("", trackedURL)),
 				utils.LogAttr("chainKey", chainKey),
 			)
 			server.endpointChainTrackerManager.RemoveTracker(trackedURL)
@@ -5120,16 +5175,7 @@ func (rpsr *RPCSmartRouter) cleanupStaleTrackers(
 			if server.smartRouterEndpointMetrics != nil && server.listenEndpoint != nil {
 				server.smartRouterEndpointMetrics.ForgetEndpointURLLatestBlock(server.listenEndpoint.ChainID, server.listenEndpoint.ApiInterface, trackedURL)
 			}
-			removedCount++
 		}
-	}
-
-	if removedCount > 0 {
-		utils.FormatInfo("epoch update: cleaned up stale ChainTrackers",
-			utils.LogAttr("chainKey", chainKey),
-			utils.LogAttr("removed", removedCount),
-			utils.LogAttr("remaining", server.endpointChainTrackerManager.GetEndpointCount()),
-		)
 	}
 }
 
@@ -5188,7 +5234,7 @@ func collectEndpoints(transport subscriptionTransport, providers []*routersessio
 			}
 			utils.FormatInfo(transport.foundMessage,
 				utils.LogAttr("tier", tierLabel),
-				utils.LogAttr("url", provider.NodeUrls[i].UrlStr()),
+				utils.LogAttr("endpoint", metrics.NodeLogName(provider.Name, provider.NodeUrls[i].Url)),
 				utils.LogAttr("provider", provider.Name),
 				utils.LogAttr("chainID", provider.ChainID),
 			)
@@ -5222,6 +5268,26 @@ func admittedServicesFor(chainParser chainlib.ChainParser, admission chainlib.Pr
 	return admission.AdmittedServices(served)
 }
 
+// logConfiguredProvider writes the boot line that lists a configured provider, the stake with it
+// when withStake is set. It names each of the provider's node urls under endpoints as every log line
+// names a node (metrics.NodeLogName), never by the url: a vendor can put its key in any part of a
+// node url, its host included.
+func logConfiguredProvider(message string, provider *routersession.RPCStaticProviderEndpoint, withStake bool) {
+	endpoints := make([]string, 0, len(provider.NodeUrls))
+	for i := range provider.NodeUrls {
+		endpoints = append(endpoints, metrics.NodeLogName(provider.Name, provider.NodeUrls[i].Url))
+	}
+	attributes := []utils.Attribute{{Key: "Name", Value: provider.Name}}
+	if withStake {
+		attributes = append(attributes, utils.Attribute{Key: "Stake", Value: provider.Stake})
+	}
+	attributes = append(attributes,
+		utils.Attribute{Key: "endpoints", Value: endpoints},
+		utils.Attribute{Key: "Chain ID", Value: provider.ChainID},
+		utils.Attribute{Key: "API Interface", Value: provider.ApiInterface})
+	utils.FormatInfo(message, attributes...)
+}
+
 // admittedNodeUrls is urls, the provider's dialed urls, minus the ones its
 // admission refused, in order.
 func admittedNodeUrls(provider *routersession.RPCStaticProviderEndpoint, urls []common.NodeUrl, admission chainlib.ProviderAdmission) []common.NodeUrl {
@@ -5232,7 +5298,7 @@ func admittedNodeUrls(provider *routersession.RPCStaticProviderEndpoint, urls []
 	for _, url := range urls {
 		if admission.RefusesURL(url) {
 			utils.FormatWarning("dropping node url: it failed verification", nil,
-				utils.LogAttr("url", url.UrlStr()),
+				utils.LogAttr("endpoint", metrics.NodeLogName(provider.Name, url.Url)),
 				utils.LogAttr("provider", provider.Name),
 			)
 			continue

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
+	"github.com/magma-Devs/smart-router/protocol/chainlibtest"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/relaycore"
@@ -84,7 +85,7 @@ func TestRESTListener_CosmosBroadcastRefusal(t *testing.T) {
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write([]byte(reply))
 			}
-			parser, _, _, closeServer, mockEndpoint, err := chainlib.CreateChainLibMocks(
+			parser, _, _, closeServer, mockEndpoint, err := chainlibtest.CreateChainLibMocks(
 				ctx, "COSMOSHUB", spectypes.APIInterfaceRest, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					defer markRefuserAnswered()
 					serve(w, r, tc.refuserReply)

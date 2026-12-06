@@ -16,6 +16,15 @@ func FetchAllSpecsFromRemote(ctx context.Context, repoURL, token string) (map[st
 	return fetcher.FetchAllSpecs(ctx, repoURL)
 }
 
+// FetchSourceFromRemote is FetchAllSpecsFromRemote with the commit the repository archive names and
+// the files that failed beside the good ones. A source that fails as a whole returns a SourceError
+// naming why (PRD §5.6).
+func FetchSourceFromRemote(ctx context.Context, repoURL, token string) (Result, error) {
+	config := DefaultConfig()
+	config.Token = token
+	return New(config).FetchSource(ctx, repoURL)
+}
+
 // IsGitHubURL returns true if the URL is a GitHub repository URL.
 func IsGitHubURL(rawURL string) bool {
 	info, err := ParseRepoURL(rawURL)

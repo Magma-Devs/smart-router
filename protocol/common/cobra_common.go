@@ -78,6 +78,21 @@ const (
 	// For private GitHub/GitLab repositories, use the corresponding token flag.
 	UseStaticSpecFlag = "use-static-spec"
 
+	// BundledSpecDirFlag is the folder holding the lava-specs commit the router's image bundles, with
+	// its SPEC_COMMIT (MAG-5601). The router boots on it with no --use-static-spec, takes every chain's
+	// error rows from it, and falls back to it when a source fails. A folder that is not there, as
+	// outside the image, is no bundle: the router then needs --use-static-spec, as before.
+	BundledSpecDirFlag = "bundled-spec-dir"
+	// DefaultBundledSpecDir is where the image build puts the bundled specs.
+	DefaultBundledSpecDir = "/smart-router/specs"
+
+	// SpecErrorRowsStageFlag is the switch (PRD per-chain error classification §7 Step 2; MAG-5609):
+	// which replies a chain's spec rows decide. shadow (default): none, they are counted beside the
+	// router's own rows; reads: reads; all: reads and writes, and each chain's write_rows. Only the
+	// specs a router image bundles act: a router without a bundle (--bundled-spec-dir) counts the
+	// rows of its --use-static-spec sources and never uses them.
+	SpecErrorRowsStageFlag = "spec-error-rows-stage"
+
 	// GitHubTokenFlag is a GitHub personal access token for accessing private repositories.
 	// Public repositories need no token: specs are fetched via a codeload tarball
 	// download, which is not metered by the REST API rate limit. The token only
@@ -194,6 +209,7 @@ type ConsumerCmdFlags struct {
 	RelaysHealthUnhealthyIntervalFlag time.Duration // probe interval while a chain is unhealthy (recovery detection latency)
 	DebugRelays                       bool          // enables debug mode for relays
 	StaticSpecPaths                   []string      // paths to spec sources (files, directories, or remote URLs). Later entries override earlier for same chain ID.
+	BundledSpecDir                    string        // the folder of specs the image bundles (MAG-5601); none there means no bundle
 	GitHubToken                       string        // GitHub personal access token for accessing private repositories
 	GitLabToken                       string        // GitLab personal access token for accessing private repositories
 	EpochDuration                     time.Duration // duration of each epoch for time-based epoch system (standalone mode)

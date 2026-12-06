@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
-	"github.com/magma-Devs/smart-router/protocol/chainlib"
+	"github.com/magma-Devs/smart-router/protocol/chainlibtest/fixture"
 	commonlib "github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
@@ -49,13 +49,14 @@ const xrplTestSpec = `{"proposal":{"specs":[
  "api_collections":[{"enabled":true,"collection_data":{"api_interface":"jsonrpc","internal_path":"","type":"POST","add_on":""},"apis":[],"verifications":[{"name":"chain-id","values":[{"expected_value":"1"}]}]}]}
 ]}}`
 
-// newRippledLikeNode answers ledger and server_info as rippled does. Over HTTP it reads a
-// request's fields from params[0]. Over WebSocket it reads them from the request's own top level
-// and ignores "params": a ledger request that names no ledger gets the closed and open ledgers and
-// no "ledger" field, as rippled answers it. tip is the validated ledger.
+// newRippledLikeNode answers ledger and server_info as rippled does, and a subscribe or an
+// unsubscribe with an empty result. Over HTTP it reads a request's fields from params[0]. Over
+// WebSocket it reads them from the request's own top level and ignores "params": a ledger request
+// that names no ledger gets the closed and open ledgers and no "ledger" field, as rippled answers
+// it. tip is the validated ledger.
 func newRippledLikeNode(t *testing.T, tip int64) *httptest.Server {
 	t.Helper()
-	chainlib.UseMockLogLevel()
+	fixture.UseMockLogLevel()
 	ledger := func(n int64) map[string]any {
 		return map[string]any{"ledger_hash": fmt.Sprintf("%064X", n), "ledger_index": strconv.FormatInt(n, 10), "closed": true}
 	}
@@ -63,6 +64,8 @@ func newRippledLikeNode(t *testing.T, tip int64) *httptest.Server {
 		switch method {
 		case "server_info":
 			return map[string]any{"info": map[string]any{"network_id": 1}}, ""
+		case "subscribe", "unsubscribe":
+			return map[string]any{}, ""
 		case "ledger":
 			index, named := fields["ledger_index"].(string)
 			if !named {

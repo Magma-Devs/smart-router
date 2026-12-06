@@ -784,8 +784,12 @@ func TestDebugResetAll_SmartRouter_CacheBeUnimplemented_DegradesGracefully(t *te
 // buffer and emit a log line so there is something to return; ClearDebugLogBuffer
 // keeps the package-level ring from leaking across tests.
 func TestDebugLogs_SmartRouter_ReturnsJSON(t *testing.T) {
+	requireLogStateRestored(t, "GET /debug/logs", testDebugLogs_SmartRouter_ReturnsJSON)
+}
+
+func testDebugLogs_SmartRouter_ReturnsJSON(t *testing.T) {
 	utils.EnableDebugLogBuffer(100)
-	defer utils.ClearDebugLogBuffer()
+	t.Cleanup(utils.DisableDebugLogBuffer)
 	utils.ClearDebugLogBuffer()
 	utils.FormatInfo("debug-logs test line", utils.LogAttr(utils.KEY_REQUEST_ID, "req-logs-1"))
 
@@ -815,8 +819,12 @@ func TestDebugLogs_SmartRouter_ReturnsJSON(t *testing.T) {
 // TestDebugLogs_SmartRouter_RequestIDFilter verifies the request_id query
 // param scopes results to a single request.
 func TestDebugLogs_SmartRouter_RequestIDFilter(t *testing.T) {
+	requireLogStateRestored(t, "by request id", testDebugLogs_SmartRouter_RequestIDFilter)
+}
+
+func testDebugLogs_SmartRouter_RequestIDFilter(t *testing.T) {
 	utils.EnableDebugLogBuffer(100)
-	defer utils.ClearDebugLogBuffer()
+	t.Cleanup(utils.DisableDebugLogBuffer)
 	utils.ClearDebugLogBuffer()
 	utils.FormatInfo("line a", utils.LogAttr(utils.KEY_REQUEST_ID, "req-A"))
 	utils.FormatInfo("line b", utils.LogAttr(utils.KEY_REQUEST_ID, "req-B"))
@@ -846,12 +854,23 @@ func TestDebugLogs_SmartRouter_MethodNotAllowed(t *testing.T) {
 }
 
 func TestDebugLogsClear_SmartRouter_ReturnsJSON(t *testing.T) {
+	requireLogStateRestored(t, "POST /debug/logs/clear", testDebugLogsClear_SmartRouter_ReturnsJSON)
+}
+
+func testDebugLogsClear_SmartRouter_ReturnsJSON(t *testing.T) {
 	utils.EnableDebugLogBuffer(100)
-	defer utils.ClearDebugLogBuffer()
-	utils.FormatInfo("to be cleared")
+	t.Cleanup(utils.DisableDebugLogBuffer)
+	utils.FormatInfo("to be cleared", utils.LogAttr(utils.KEY_REQUEST_ID, t.Name()))
 
 	var offsetNano atomic.Int64
 	mux := buildDebugMux(debugMuxDeps{optimizers: newEmptyOptimizersRouter(), offsetNano: &offsetNano})
+
+	// Scope the observation to this test. Other tests' connector goroutines can
+	// legitimately publish new logs after the global buffer was cleared.
+	path := "/debug/logs?request_id=" + t.Name()
+	before := httptest.NewRecorder()
+	mux.ServeHTTP(before, httptest.NewRequest(http.MethodGet, path, nil))
+	require.Contains(t, before.Body.String(), "to be cleared")
 
 	req := httptest.NewRequest(http.MethodPost, "/debug/logs/clear", nil)
 	rr := httptest.NewRecorder()
@@ -861,8 +880,9 @@ func TestDebugLogsClear_SmartRouter_ReturnsJSON(t *testing.T) {
 	require.Equal(t, "application/json", rr.Header().Get("Content-Type"))
 	require.Contains(t, rr.Body.String(), `"cleared":true`)
 
-	// After clearing, GET /debug/logs reports an empty set.
-	getReq := httptest.NewRequest(http.MethodGet, "/debug/logs", nil)
+	// A clear removes the earlier entry; it does not stop later logging.
+	utils.FormatInfo("new activity after clear", utils.LogAttr(utils.KEY_REQUEST_ID, t.Name()+"-after"))
+	getReq := httptest.NewRequest(http.MethodGet, path, nil)
 	getRR := httptest.NewRecorder()
 	mux.ServeHTTP(getRR, getReq)
 	require.Equal(t, http.StatusOK, getRR.Code)

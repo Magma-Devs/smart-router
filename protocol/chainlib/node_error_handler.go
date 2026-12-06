@@ -12,6 +12,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcclient"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	"google.golang.org/grpc/status"
 
@@ -202,6 +203,11 @@ func ShouldRetryErrorWithContext(err error, chainFamily common.ChainFamily, tran
 	if errors.Is(err, common.UnservedGRPCCallError) {
 		return false
 	}
+	// A refused HTTP request is a transport rate limit even when its JSON-RPC
+	// body reuses a permanent code such as -32005. Another provider may answer.
+	if errors.Is(err, common.StatusCodeError429) {
+		return true
+	}
 
 	// Check wrapped error types (these wrap the original error with retry intent)
 	if IsUnsupportedMethodErrorType(err) {
@@ -225,7 +231,21 @@ func ShouldRetryErrorWithContext(err error, chainFamily common.ChainFamily, tran
 	return true
 }
 
-type genericErrorHandler struct{}
+// genericErrorHandler names the node at nodeURL, when it is set, in the errors it logs and returns
+// (named).
+type genericErrorHandler struct {
+	nodeName, nodeURL string
+}
+
+// named is err with the node named as relay_end names an upstream: its provider's name, or its
+// url's fingerprint, where Go names its host (metrics.NodeError). The error is classified as the
+// node gave it: errors.Is and errors.As reach it through the name, a type switch does not.
+func (geh *genericErrorHandler) named(err error) error {
+	if geh == nil || geh.nodeURL == "" {
+		return err
+	}
+	return metrics.NodeError(err, geh.nodeName, geh.nodeURL)
+}
 
 func (geh *genericErrorHandler) handleConnectionError(err error) error {
 	// Generic error message
@@ -247,7 +267,7 @@ func (geh *genericErrorHandler) handleConnectionError(err error) error {
 	}
 
 	// Mask IP addresses and potential secrets in the error message, and check if any secret was found
-	maskedError, foundSecret := maskSensitiveInfo(err.Error())
+	maskedError, foundSecret := maskSensitiveInfo(geh.named(err).Error())
 	if foundSecret {
 		// Log or handle the case when a secret was found, if necessary
 		utils.FormatProduction(genericMsg+maskedError, nil)
@@ -284,7 +304,7 @@ func (geh *genericErrorHandler) handleGenericErrors(ctx context.Context, nodeErr
 	retError := geh.handleConnectionError(nodeError)
 	if retError != nil {
 		// printing the original error as  it was masked for the consumer to not see the private information such as ip address etc..
-		utils.FormatProduction("Original Node Error", nodeError)
+		utils.FormatProduction("Original Node Error", geh.named(nodeError))
 	}
 	return retError
 }
@@ -401,9 +421,13 @@ func handleAndClassify(ctx context.Context, nodeError error, transport common.Tr
 
 	// Step 2 + 3 (classified path): log + metric here, wrap, return.
 	// handleGenericErrors is not reached on this branch.
+	// The log line and the error returned name the node as the handler names it; the classification
+	// above read the error as the node gave it.
+	named := geh.named(nodeError)
+	errorMessage = common.NodeAddressAsIn(named, errorMessage)
 	if classified != common.RouterErrorUnknown {
-		emitClassificationTelemetry(nodeError, classified, chainID, origin, errorCode, errorMessage, false /* not already logged */)
-		return common.NewRouterError(classified, nodeError.Error())
+		emitClassificationTelemetry(named, classified, chainID, origin, errorCode, errorMessage, false /* not already logged */)
+		return common.NewRouterError(classified, named.Error())
 	}
 
 	// Step 2 (Unknown path): delegate to handleGenericErrors. A non-nil
@@ -415,7 +439,7 @@ func handleAndClassify(ctx context.Context, nodeError error, transport common.Tr
 	// Step 3 (Unknown path): emit telemetry once. If handleGenericErrors
 	// logged, we take the metric-only path to preserve the single-log
 	// invariant; otherwise we emit our structured log as the sole entry.
-	emitClassificationTelemetry(nodeError, classified, chainID, origin, errorCode, errorMessage, parsed != nil)
+	emitClassificationTelemetry(named, classified, chainID, origin, errorCode, errorMessage, parsed != nil)
 	return parsed
 }
 
@@ -433,6 +457,13 @@ type nodeErrorHandler struct {
 
 func newNodeErrorHandler(transport common.TransportType, chainID string, apiInterface string) *nodeErrorHandler {
 	return &nodeErrorHandler{transport: transport, chainFamily: common.GetChainFamilyOrDefault(chainID), chainID: chainID, apiInterface: apiInterface}
+}
+
+// forNode is the handler naming the node at nodeURL, of the provider name, in the errors it logs
+// and returns (genericErrorHandler.named).
+func (neh *nodeErrorHandler) forNode(name, nodeURL string) *nodeErrorHandler {
+	neh.nodeName, neh.nodeURL = name, nodeURL
+	return neh
 }
 
 func (neh *nodeErrorHandler) HandleNodeError(ctx context.Context, nodeError error) error {

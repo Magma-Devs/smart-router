@@ -97,6 +97,10 @@ type mockSubscriptionServer struct {
 	// acceptedDials counts the connections the node accepted.
 	acceptedDials atomic.Int32
 
+	// subscribeGate, when set, holds every subscribe's answer until the channel closes, as a
+	// node that answers late does.
+	subscribeGate atomic.Pointer[chan struct{}]
+
 	// rejectWith is the error object a rejected subscribe is answered with; nil keeps the
 	// default, -32601 naming the method.
 	rejectWith atomic.Pointer[map[string]interface{}]
@@ -230,6 +234,9 @@ func (ms *mockSubscriptionServer) handleWS(w http.ResponseWriter, r *http.Reques
 			continue
 		}
 
+		if gate := ms.subscribeGate.Load(); gate != nil {
+			<-*gate
+		}
 		subID, wireID := ms.createSubscription()
 		subscribeMethod := req.Method
 		response := map[string]interface{}{

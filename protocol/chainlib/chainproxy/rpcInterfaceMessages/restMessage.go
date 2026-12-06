@@ -266,7 +266,14 @@ func ServerErrorIsNodeReply(httpStatusCode int, data []byte) bool {
 	if httpStatusCode < 500 || len(data) == 0 || !json.Valid(data) {
 		return false
 	}
-	return !common.ClassifyError(nil, common.ChainFamilyUnknown, common.TransportREST, httpStatusCode, "").MayHaveReachedNode
+	return !ServerStatusMayHaveReachedNode(httpStatusCode)
+}
+
+// ServerStatusMayHaveReachedNode reports whether the registry reads a 5xx, by its status alone, as a
+// failure in front of the node that may have passed the request on (MayHaveReachedNode): a gateway's
+// 502 and 504, Cloudflare's 522 and 524, and every 5xx no status row names.
+func ServerStatusMayHaveReachedNode(httpStatusCode int) bool {
+	return httpStatusCode >= 500 && common.ClassifyError(nil, common.ChainFamilyUnknown, common.TransportREST, httpStatusCode, "").MayHaveReachedNode
 }
 
 // checkCosmosTxError detects errors in Cosmos SDK transaction responses

@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
@@ -137,7 +138,7 @@ func TestSendGRPCRelay_SuiWriteRows(t *testing.T) {
 	})
 }
 
-// Sui sends through the listener (MAG-5186): the client gets the node's reply and status unchanged,
+// Sui sends through the listener (MAG-5186, MAG-5128): accepted and refused replies retain the node's status; uncertain writes get UNKNOWN,
 // the node gets each send once, and relay_end records each copy's outcome by Sui's rows and the
 // transaction's digest, from the reply or, when the reply has none, from the request.
 func TestRelayEnd_SuiGRPCWrites(t *testing.T) {
@@ -168,9 +169,9 @@ func TestRelayEnd_SuiGRPCWrites(t *testing.T) {
 		{name: "sui_grpc_execute_ran_and_failed", reply: suiGRPCExecutedFailure},
 		{name: "sui_grpc_execute_reply_without_digest", reply: suiGRPCExecutedCheckpointOnly},
 		{name: "sui_grpc_execute_refused_before_submission", nodeErr: status.Error(codes.InvalidArgument, "invalid transaction: missing field `kind`"), wantCode: codes.InvalidArgument},
-		{name: "sui_grpc_execute_lock_conflict", nodeErr: status.Error(codes.FailedPrecondition, "Failed to sign transaction by a quorum of validators because of locked objects. Conflicting Transactions:\n{}"), wantCode: codes.FailedPrecondition},
-		{name: "sui_grpc_execute_no_finality", nodeErr: status.Error(codes.Unavailable, "timed-out before finality could be reached"), wantCode: codes.Unavailable},
-		{name: "sui_grpc_execute_throttled", nodeErr: status.Error(codes.ResourceExhausted, "Validators overloaded"), wantCode: codes.ResourceExhausted},
+		{name: "sui_grpc_execute_lock_conflict", nodeErr: status.Error(codes.FailedPrecondition, "Failed to sign transaction by a quorum of validators because of locked objects. Conflicting Transactions:\n{}"), wantCode: codes.Unknown},
+		{name: "sui_grpc_execute_no_finality", nodeErr: status.Error(codes.Unavailable, "timed-out before finality could be reached"), wantCode: codes.Unknown},
+		{name: "sui_grpc_execute_throttled", nodeErr: status.Error(codes.ResourceExhausted, "Validators overloaded"), wantCode: codes.Unknown},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var reply []byte
@@ -185,10 +186,25 @@ func TestRelayEnd_SuiGRPCWrites(t *testing.T) {
 			callCtx, callCancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer callCancel()
 			var got []byte
-			err := client.Invoke(callCtx, "/"+suiGRPCExecuteMethod, request, &got, grpc.ForceCodec(stalledReflectionCodec{}))
+			var header, trailer metadata.MD
+			err := client.Invoke(callCtx, "/"+suiGRPCExecuteMethod, request, &got, grpc.ForceCodec(stalledReflectionCodec{}), grpc.Header(&header), grpc.Trailer(&trailer))
+			outcome := writeOutcomeAccepted
+			if tc.wantCode == codes.Unknown {
+				outcome = writeOutcomeUnknown
+			} else if tc.nodeErr != nil {
+				outcome = writeOutcomeRejected
+			}
+			combined := metadata.Join(header, trailer)
+			require.Equal(t, []string{outcome}, combined.Get(common.WRITE_OUTCOME_HEADER_NAME))
+			require.Equal(t, []string{suiGRPCSnapshotDigest}, combined.Get(common.TX_HASH_HEADER_NAME))
 			if tc.nodeErr != nil {
 				require.Equal(t, tc.wantCode, status.Code(err), "the node's status reached the client")
-				require.Equal(t, status.Convert(tc.nodeErr).Message(), status.Convert(err).Message(), "and its message, as the node wrote it")
+				if tc.wantCode == codes.Unknown {
+					require.Contains(t, status.Convert(err).Message(), "OUTCOME_UNKNOWN")
+					require.Contains(t, status.Convert(err).Message(), suiGRPCSnapshotDigest)
+				} else {
+					require.Equal(t, status.Convert(tc.nodeErr).Message(), status.Convert(err).Message())
+				}
 			} else {
 				require.NoError(t, err)
 				require.Equal(t, reply, got, "the node's reply reached the client as it sent it")

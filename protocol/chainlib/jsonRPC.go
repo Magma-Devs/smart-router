@@ -239,7 +239,7 @@ func (apil *JsonRPCChainListener) Serve(ctx context.Context, cmdFlags common.Con
 	app := createAndSetupBaseAppListener(cmdFlags, apil.endpoint.HealthCheckPath, apil.healthReporter, true, true)
 
 	// ConnectionType POST: ParseMsg needs it to find the subscription method in the spec.
-	wsUpgradeMiddleware, websocketCallbackWithDappID := apil.websocketRoutes(ctx, app, &apil.chainListenerBase, cmdFlags, "jsonrpc", fiber.MethodPost)
+	wsUpgradeMiddleware, websocketCallbackWithDappID := apil.websocketRoutes(ctx, app, &apil.chainListenerBase, cmdFlags, "jsonrpc", fiber.MethodPost, jsonRPCFailedRelay)
 
 	chainID := apil.endpoint.ChainID
 	app.Post("/*", apil.relayHTTP(httpRelaySpec{
@@ -253,7 +253,7 @@ func (apil *JsonRPCChainListener) Serve(ctx context.Context, cmdFlags common.Con
 			}
 		},
 		logReceived: func(ctx context.Context, guid uint64, msgSeed, dappID string, req httpRelayRequest, headers []pairingtypes.Metadata) {
-			utils.FormatInfo("Consumer received a new JSON-RPC request", receivedAttrs(ctx, guid,
+			utils.FormatDebug("Consumer received a new JSON-RPC request", receivedAttrs(ctx, guid,
 				utils.LogAttr("path", req.path),
 				utils.LogAttr("seed", msgSeed),
 				utils.LogAttr("body", req.loggedBody),
@@ -262,29 +262,7 @@ func (apil *JsonRPCChainListener) Serve(ctx context.Context, cmdFlags common.Con
 			)...)
 		},
 		logModule: "jsonrpc http",
-		noAnswer:  noAnswerJsonRpc,
-		answerError: func(_ context.Context, fiberCtx *fiber.Ctx, err error, reply *pairingtypes.RelayReply) (bool, error) {
-			if handled, sendErr := answerJsonRpcBatchTooLarge(fiberCtx, err); handled {
-				return true, sendErr
-			}
-			if handled, sendErr := answerJsonRpcBatchRefused(fiberCtx, err); handled {
-				return true, sendErr
-			}
-			if handled, sendErr := answerJsonRpcMethodNotFound(fiberCtx, err, reply); handled {
-				return true, sendErr
-			}
-			if _, ok := err.(*json.SyntaxError); ok {
-				errorResponse, _ := json.Marshal(common.JsonRpcParseError)
-				return true, addHeadersAndSendBytes(fiberCtx, reply.GetMetadata(), errorResponse)
-			}
-			return false, nil
-		},
-		// A spec-compliant JSON-RPC 2.0 error envelope (see convertToJsonRpcError for the
-		// rationale — `error` must be an Object with code/message per §5.1, not a stringified
-		// envelope).
-		errorBody: func(fiberCtx *fiber.Ctx, _ *common.RelayResult, errMasking, _ string) []byte {
-			return convertToJsonRpcError(errMasking, fiberCtx.Body())
-		},
+		failed:    jsonRPCFailedRelay,
 		replyBody: func(data []byte) []byte {
 			return checkUTXOResponseAndFixReply(chainID, data)
 		},
@@ -347,7 +325,7 @@ func NewJrpcChainProxy(ctx context.Context, nConns uint, rpcProviderEndpoint rou
 		BaseChainProxy: BaseChainProxy{
 			averageBlockTime: averageBlockTime,
 			NodeUrl:          nodeUrl,
-			ErrorHandler:     newNodeErrorHandler(common.TransportJsonRPC, rpcProviderEndpoint.ChainID, rpcProviderEndpoint.ApiInterface),
+			ErrorHandler:     newNodeErrorHandler(common.TransportJsonRPC, rpcProviderEndpoint.ChainID, rpcProviderEndpoint.ApiInterface).forNode(rpcProviderEndpoint.Name, rpcProviderEndpoint.NodeUrls[0].Url),
 			ChainID:          rpcProviderEndpoint.ChainID,
 		},
 		conn:              nil,
@@ -366,7 +344,8 @@ func (cp *JrpcChainProxy) start(ctx context.Context, nConns uint, nodeUrl common
 		if parseErr == nil && isWs {
 			newUrl := strings.TrimSuffix(nodeUrl.Url, "/") + "/ws"
 			originalUrl := nodeUrl.Url
-			utils.FormatWarning("Failed creating connector for ws, trying to create with /ws path", err, utils.LogAttr("url", nodeUrl.UrlStr()), utils.LogAttr("newUrl", newUrl))
+			utils.FormatWarning("Failed creating connector for ws, trying to create with /ws path", metrics.NodeError(err, "", nodeUrl.Url),
+				utils.LogAttr("endpoint", metrics.NodeLogName("", nodeUrl.Url)), utils.LogAttr("newEndpoint", metrics.NodeLogName("", newUrl)))
 			nodeUrl.Url = newUrl
 			conn, newConnErr := chainproxy.NewConnector(ctx, nConns, nodeUrl)
 			if newConnErr == nil {
@@ -467,7 +446,7 @@ func (cp *JrpcChainProxy) SendNodeMsg(ctx context.Context, chainMessage ChainMes
 	}
 
 	rpcMessage, err := cp.callNodeRPC(ctx, chainMessage, nodeMessage.ID, nodeMessage.Method, nodeMessage.Params, nodeMessage.GetHeaders(), true, nodeMessage.GetDisableErrorHandling(),
-		utils.LogAttr("nodeUrl", cp.NodeUrl.UrlStr()))
+		utils.LogAttr("endpoint", metrics.NodeLogName("", cp.NodeUrl.Url)))
 	if err != nil {
 		return nil, err
 	}

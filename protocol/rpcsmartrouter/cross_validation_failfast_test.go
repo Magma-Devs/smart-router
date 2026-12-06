@@ -61,28 +61,28 @@ func TestValidateCrossValidationCapacity_Reasons(t *testing.T) {
 
 	t.Run("min-groups exceeds candidate groups -> insufficient-groups", func(t *testing.T) {
 		params := &common.CrossValidationParams{AgreementThreshold: 2, MaxParticipants: 2, MinGroups: 3}
-		reason, err := srv.validateCrossValidationCapacity(ctx, relaycore.CrossValidation, params, "", nil)
+		reason, err := srv.validateCrossValidationCapacity(ctx, relaycore.CrossValidation, params, "", nil, "")
 		require.Error(t, err)
 		require.Equal(t, common.CrossValidationReasonInsufficientGroups, reason)
 	})
 
 	t.Run("max-participants exceeds candidate endpoints -> insufficient-capacity", func(t *testing.T) {
 		params := &common.CrossValidationParams{AgreementThreshold: 2, MaxParticipants: 5, MinGroups: 1}
-		reason, err := srv.validateCrossValidationCapacity(ctx, relaycore.CrossValidation, params, "", nil)
+		reason, err := srv.validateCrossValidationCapacity(ctx, relaycore.CrossValidation, params, "", nil, "")
 		require.Error(t, err)
 		require.Equal(t, common.CrossValidationReasonInsufficientCapacity, reason)
 	})
 
 	t.Run("satisfiable policy -> no error, no reason", func(t *testing.T) {
 		params := &common.CrossValidationParams{AgreementThreshold: 2, MaxParticipants: 2, MinGroups: 2}
-		reason, err := srv.validateCrossValidationCapacity(ctx, relaycore.CrossValidation, params, "", nil)
+		reason, err := srv.validateCrossValidationCapacity(ctx, relaycore.CrossValidation, params, "", nil, "")
 		require.NoError(t, err)
 		require.Empty(t, reason)
 	})
 
 	t.Run("non-cross-validation selection is never gated", func(t *testing.T) {
 		params := &common.CrossValidationParams{AgreementThreshold: 2, MaxParticipants: 5, MinGroups: 9}
-		reason, err := srv.validateCrossValidationCapacity(ctx, relaycore.Stateless, params, "", nil)
+		reason, err := srv.validateCrossValidationCapacity(ctx, relaycore.Stateless, params, "", nil, "")
 		require.NoError(t, err)
 		require.Empty(t, reason)
 	})
@@ -100,7 +100,7 @@ func TestValidateCrossValidationCapacity_NoParticipantCeiling(t *testing.T) {
 
 	for _, maxParticipants := range []int{4, 51, 1_000_000} {
 		params := &common.CrossValidationParams{AgreementThreshold: 2, MaxParticipants: maxParticipants, MinGroups: 1}
-		reason, err := srv.validateCrossValidationCapacity(ctx, relaycore.CrossValidation, params, "", nil)
+		reason, err := srv.validateCrossValidationCapacity(ctx, relaycore.CrossValidation, params, "", nil, "")
 		require.Error(t, err, "max-participants %d exceeds the 3 candidate endpoints", maxParticipants)
 		require.Equal(t, common.CrossValidationReasonInsufficientCapacity, reason,
 			"max-participants %d must be refused for exceeding real capacity", maxParticipants)
@@ -108,7 +108,7 @@ func TestValidateCrossValidationCapacity_NoParticipantCeiling(t *testing.T) {
 
 	// The whole candidate set is still usable: the rejection above is about capacity, not a ceiling.
 	params := &common.CrossValidationParams{AgreementThreshold: 2, MaxParticipants: 3, MinGroups: 1}
-	reason, err := srv.validateCrossValidationCapacity(ctx, relaycore.CrossValidation, params, "", nil)
+	reason, err := srv.validateCrossValidationCapacity(ctx, relaycore.CrossValidation, params, "", nil, "")
 	require.NoError(t, err)
 	require.Empty(t, reason)
 }
@@ -125,7 +125,7 @@ func TestValidateCrossValidationCapacity_PerGroup(t *testing.T) {
 		// check is what fires. This is the case config-time Validate cannot catch (the caller raised the threshold).
 		srv := newCapacityTestServer(t, map[string]string{"provider@a0": "A", "provider@a1": "A", "provider@b0": "B", "provider@b1": "B"})
 		params := &common.CrossValidationParams{AgreementThreshold: 3, MaxParticipants: 4, MinGroups: 2, PerGroupQuorum: true}
-		reason, err := srv.validateCrossValidationCapacity(ctx, relaycore.CrossValidation, params, "", nil)
+		reason, err := srv.validateCrossValidationCapacity(ctx, relaycore.CrossValidation, params, "", nil, "")
 		require.Error(t, err)
 		require.Equal(t, common.CrossValidationReasonInsufficientCapacity, reason)
 	})
@@ -135,7 +135,7 @@ func TestValidateCrossValidationCapacity_PerGroup(t *testing.T) {
 		// minGroups 2, threshold 2, max 4), but only group A can reach an internal quorum of 2.
 		srv := newCapacityTestServer(t, map[string]string{"provider@a0": "A", "provider@a1": "A", "provider@b0": "B", "provider@c0": "C"})
 		params := &common.CrossValidationParams{AgreementThreshold: 2, MaxParticipants: 4, MinGroups: 2, PerGroupQuorum: true}
-		reason, err := srv.validateCrossValidationCapacity(ctx, relaycore.CrossValidation, params, "", nil)
+		reason, err := srv.validateCrossValidationCapacity(ctx, relaycore.CrossValidation, params, "", nil, "")
 		require.Error(t, err)
 		require.Equal(t, common.CrossValidationReasonInsufficientGroups, reason)
 	})
@@ -143,7 +143,7 @@ func TestValidateCrossValidationCapacity_PerGroup(t *testing.T) {
 	t.Run("two adequately-staffed groups -> ok", func(t *testing.T) {
 		srv := newCapacityTestServer(t, map[string]string{"provider@a0": "A", "provider@a1": "A", "provider@b0": "B", "provider@b1": "B"})
 		params := &common.CrossValidationParams{AgreementThreshold: 2, MaxParticipants: 4, MinGroups: 2, PerGroupQuorum: true}
-		reason, err := srv.validateCrossValidationCapacity(ctx, relaycore.CrossValidation, params, "", nil)
+		reason, err := srv.validateCrossValidationCapacity(ctx, relaycore.CrossValidation, params, "", nil, "")
 		require.NoError(t, err)
 		require.Empty(t, reason)
 	})

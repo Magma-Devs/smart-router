@@ -31,9 +31,14 @@ const (
 	// A NEAR testnet node's answer for height 272739140, which NEAR skipped.
 	nearUnknownBlock = `{"jsonrpc":"2.0","error":{"name":"HANDLER_ERROR","cause":{"info":{},"name":"UNKNOWN_BLOCK"},"code":-32000,"message":"Server error","data":"DB Not Found Error: BLOCK HEIGHT: 272739140 \n Cause: Unknown"},"id":"1"}`
 	nearNotSyncedYet = `{"jsonrpc":"2.0","error":{"name":"HANDLER_ERROR","cause":{"name":"NOT_SYNCED_YET"},"code":-32000,"message":"Server error","data":"There are no fully synchronized blocks yet"},"id":"1"}`
+	nearInvalidShard = `{"jsonrpc":"2.0","error":{"name":"HANDLER_ERROR","cause":{"info":{"shard_id":99},"name":"INVALID_SHARD_ID"},"code":-32000,"message":"Server error","data":"Shard id 99 does not exist"},"id":"1"}`
 
 	nearBlockAt        = `{"jsonrpc":"2.0","id":"1","method":"block","params":{"block_id":272739140}}`
 	nearChangesInBlock = `{"jsonrpc":"2.0","id":"1","method":"EXPERIMENTAL_changes_in_block","params":{"block_id":272739140}}`
+	nearChunkOfShard   = `{"jsonrpc":"2.0","id":"1","method":"chunk","params":{"block_id":272739141,"shard_id":99}}`
+	// nearcore answers NOT_SYNCED_YET to a block read at the earliest available checkpoint while it
+	// has none.
+	nearEarliestAvailable = `{"jsonrpc":"2.0","id":"1","method":"block","params":{"sync_checkpoint":"earliest_available"}}`
 )
 
 // registerNEARFamilies registers NEAR's and NEART's families from near.json, as a router does with
@@ -53,6 +58,14 @@ func registerNEARFamilies(t *testing.T) {
 // reply. It returns the router, the requests the node got and the provider's endpoint.
 func nearRouter(t *testing.T, chainID string, optimizer routersession.ProviderOptimizer, reply upstreamReply) (*RPCSmartRouterServer, *atomic.Int64, *routersession.Endpoint) {
 	t.Helper()
+	server, hits, endpoints := nearRouterOf(t, chainID, optimizer, reply)
+	return server, hits, endpoints[0]
+}
+
+// nearRouterOf is nearRouter over one provider per reply, each node answering every request with its
+// own. hits counts the requests the nodes got between them; the endpoints are in the replies' order.
+func nearRouterOf(t *testing.T, chainID string, optimizer routersession.ProviderOptimizer, replies ...upstreamReply) (*RPCSmartRouterServer, *atomic.Int64, []*routersession.Endpoint) {
+	t.Helper()
 	ctx := context.Background()
 	spec, err := specutils.GetSpecFromLocalDirs([]string{"testdata/specs"}, chainID)
 	require.NoError(t, err)
@@ -60,23 +73,28 @@ func nearRouter(t *testing.T, chainID string, optimizer routersession.ProviderOp
 	require.NoError(t, err)
 	chainParser.SetSpec(spec)
 
-	hits := &atomic.Int64{}
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		hits.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(reply.status)
-		_, _ = w.Write([]byte(reply.body))
-	}))
-	t.Cleanup(upstream.Close)
-
 	rpcEndpoint := &routersession.RPCEndpoint{ChainID: chainID, ApiInterface: spectypes.APIInterfaceJsonRPC}
 	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
-	connection, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstream.URL}, 5, "")
-	require.NoError(t, err)
-	endpoint := &routersession.Endpoint{NetworkAddress: upstream.URL, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}
-	provider := routersession.NewConsumerSessionWithProvider("near-node", []*routersession.Endpoint{endpoint}, 100000, 1, 1)
-	provider.StaticProvider = true
-	require.NoError(t, csm.UpdateAllProviders(1, map[uint64]*routersession.ConsumerSessionsWithProvider{0: provider}, nil))
+	hits := &atomic.Int64{}
+	providers := map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	endpoints := make([]*routersession.Endpoint, 0, len(replies))
+	for i, reply := range replies {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			hits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(reply.status)
+			_, _ = w.Write([]byte(reply.body))
+		}))
+		t.Cleanup(upstream.Close)
+		connection, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstream.URL}, 5, "")
+		require.NoError(t, err)
+		endpoint := &routersession.Endpoint{NetworkAddress: upstream.URL, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}
+		provider := routersession.NewConsumerSessionWithProvider(fmt.Sprintf("near-node-%d", i), []*routersession.Endpoint{endpoint}, 100000, 1, 1)
+		provider.StaticProvider = true
+		providers[uint64(i)] = provider
+		endpoints = append(endpoints, endpoint)
+	}
+	require.NoError(t, csm.UpdateAllProviders(1, providers, nil))
 
 	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
 	require.NoError(t, err)
@@ -87,7 +105,7 @@ func nearRouter(t *testing.T, chainID string, optimizer routersession.ProviderOp
 		sessionManager:             csm,
 		rpcSmartRouterLogs:         logs,
 		smartRouterEndpointMetrics: metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{}),
-	}, hits, endpoint
+	}, hits, endpoints
 }
 
 // A skipped height's UNKNOWN_BLOCK is the node answering the question it was asked, so it is never
@@ -123,14 +141,67 @@ func TestNEARUnknownBlockIsNotTheEndpointsFault(t *testing.T) {
 	}
 }
 
+// The ticket's own count, at the router's own threshold: fifty skipped-height reads in a row, under
+// HTTP 422 as nearcore 2.14 sends them, leave the endpoint enabled. The test above shows one read
+// takes no strike at a threshold of one; this shows none add up to the default either, and that no
+// read is ever taken from the provider as an availability failure.
+func TestNEARFiftyUnknownBlocksInARowLeaveTheEndpointEnabled(t *testing.T) {
+	rand.InitRandomSeed()
+	registerNEARFamilies(t)
+	benchAfter(t, routersession.DefaultBenchAfter)
+	spy := newScoringSpy("NEART")
+	server, hits, endpoint := nearRouter(t, "NEART", spy, upstreamReply{http.StatusUnprocessableEntity, nearUnknownBlock})
+
+	for read := 1; read <= int(routersession.DefaultBenchAfter); read++ {
+		result, _, _ := sendThroughRouter(t, server, "NEART", nearBlockAt)
+		require.NotNil(t, result, "read %d", read)
+		require.True(t, result.IsDataScope, "read %d is CHAIN_NEAR_UNKNOWN_BLOCK", read)
+		require.True(t, endpoint.IsEnabled(), "after read %d", read)
+	}
+
+	require.GreaterOrEqual(t, hits.Load(), int64(routersession.DefaultBenchAfter))
+	requireNoProviderBlamed(t, spy, []*routersession.Endpoint{endpoint})
+}
+
+// With two providers, each row decides whether the other is asked. A skipped height is asked of the
+// other provider too, which may hold it. An invalid shard id is the caller's own request, which
+// every provider refuses, so the relay ends on the first. Neither is held against a provider.
+func TestNEARRowsDecideWhetherTheOtherProviderIsAsked(t *testing.T) {
+	rand.InitRandomSeed()
+	registerNEARFamilies(t)
+	for _, tc := range []struct {
+		name     string
+		request  string
+		reply    string
+		wantHits int64
+	}{
+		{"UNKNOWN_BLOCK: the other provider is asked", nearBlockAt, nearUnknownBlock, 2},
+		{"INVALID_SHARD_ID: the relay ends on the first", nearChunkOfShard, nearInvalidShard, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			benchAfter(t, 1)
+			spy := newScoringSpy("NEART")
+			reply := upstreamReply{http.StatusOK, tc.reply}
+			server, hits, endpoints := nearRouterOf(t, "NEART", spy, reply, reply)
+
+			result, _, _ := sendThroughRouter(t, server, "NEART", tc.request)
+
+			require.NotNil(t, result)
+			require.Equal(t, tc.reply, string(result.GetReply().GetData()), "the client gets the node's body unchanged")
+			require.Equal(t, tc.wantHits, hits.Load(), "requests the two nodes got")
+			requireNoProviderBlamed(t, spy, endpoints)
+		})
+	}
+}
+
 // The control: a node not synced yet is at fault, so the harness above does see a strike when there
 // is one. It is the NEAR row's verdict too, now that the row reads the name.
 func TestNEARNotSyncedYetIsTheEndpointsFault(t *testing.T) {
 	rand.InitRandomSeed()
 	registerNEARFamilies(t)
 	for _, tc := range []struct{ name, request, reply string }{
-		{"single", nearBlockAt, nearNotSyncedYet},
-		{"batch", "[" + nearBlockAt + "]", "[" + nearNotSyncedYet + "]"},
+		{"single", nearEarliestAvailable, nearNotSyncedYet},
+		{"batch", "[" + nearEarliestAvailable + "]", "[" + nearNotSyncedYet + "]"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			benchAfter(t, 1)

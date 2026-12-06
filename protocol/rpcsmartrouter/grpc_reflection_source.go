@@ -33,7 +33,15 @@ func (rpcss *RPCSmartRouterServer) ReflectionSnapshot(ctx context.Context) (grpc
 // orderSnapshotters splits the endpoints' gRPC connections into primaries and
 // backups, each in provider then address order, so the same endpoint is preferred
 // every time.
+//
+// A url verification holds out of rotation gives the chain nothing (MAG-5134): its
+// node is not proven to serve the chain, so neither the client's reflection nor the
+// listener's decode registry, which reads the same snapshots, is taken from it while
+// another url is admitted. With no url admitted the snapshots are read as before.
 func orderSnapshotters(endpoints []*routersession.EndpointWithDirectConnection) (primaries, backups []routersession.GRPCReflectionSnapshotter) {
+	if admitted := withoutVerificationHeldURLs(endpoints); len(admitted) > 0 {
+		endpoints = admitted
+	}
 	endpoints = slices.Clone(endpoints)
 	slices.SortFunc(endpoints, func(a, b *routersession.EndpointWithDirectConnection) int {
 		return cmp.Or(cmp.Compare(a.ProviderAddress, b.ProviderAddress),
@@ -51,6 +59,31 @@ func orderSnapshotters(endpoints []*routersession.EndpointWithDirectConnection) 
 		}
 	}
 	return primaries, backups
+}
+
+// withoutVerificationHeldURLs leaves out the endpoints at a url verification holds out of rotation
+// at every endpoint (verification-inconclusive, MAG-5134), as the chain-tip vote does.
+func withoutVerificationHeldURLs(endpoints []*routersession.EndpointWithDirectConnection) []*routersession.EndpointWithDirectConnection {
+	all := make([]*routersession.Endpoint, 0, len(endpoints))
+	for _, endpoint := range endpoints {
+		if endpoint != nil {
+			all = append(all, endpoint.Endpoint)
+		}
+	}
+	held := routersession.URLsHeldAtEveryEndpoint(all, routersession.EndpointDisableVerificationInconclusive)
+	if len(held) == 0 {
+		return endpoints
+	}
+	admitted := make([]*routersession.EndpointWithDirectConnection, 0, len(endpoints))
+	for _, endpoint := range endpoints {
+		if endpoint == nil || endpoint.Endpoint == nil {
+			continue
+		}
+		if _, isHeld := held[endpoint.Endpoint.NetworkAddress]; !isHeld {
+			admitted = append(admitted, endpoint)
+		}
+	}
+	return admitted
 }
 
 // pickReflectionSnapshot chooses the snapshot a reflection stream is answered from.

@@ -40,27 +40,27 @@ func rules(findings []Finding) []string {
 func TestSectionAcceptsThePRDExamples(t *testing.T) {
 	examples := map[string][]string{
 		`{"schema_version": 1, "rows": [
-			{"id": "solana.block_cleaned_up", "interface": "jsonrpc", "code": -32001, "error": "CHAIN_STATE_PRUNED", "source": "s"},
-			{"id": "solana.node_unhealthy", "interface": "jsonrpc", "code": -32005, "error": "NODE_SOLANA_UNHEALTHY", "class": "C5", "source": "s"},
-			{"id": "solana.min_context_slot", "interface": "jsonrpc", "code": -32016, "error": "CHAIN_SOLANA_MIN_CONTEXT_SLOT_NOT_REACHED", "class": "C3", "reason": "behind", "source": "s"},
-			{"id": "solana.blockhash_not_found", "interface": "jsonrpc", "contains": "blockhash not found", "error": "CHAIN_SOLANA_BLOCKHASH_NOT_FOUND", "class": "C2", "source": "s"}]}`: {"jsonrpc"},
+			{"id": "solana.block_cleaned_up", "interface": "jsonrpc", "code": -32001, "error": "CHAIN_STATE_PRUNED", "source": "https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"},
+			{"id": "solana.node_unhealthy", "interface": "jsonrpc", "code": -32005, "error": "NODE_SOLANA_UNHEALTHY", "class": "C5", "source": "https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"},
+			{"id": "solana.min_context_slot", "interface": "jsonrpc", "code": -32016, "error": "CHAIN_SOLANA_MIN_CONTEXT_SLOT_NOT_REACHED", "class": "C3", "reason": "behind", "source": "https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"},
+			{"id": "solana.blockhash_not_found", "interface": "jsonrpc", "contains": "blockhash not found", "error": "CHAIN_SOLANA_BLOCKHASH_NOT_FOUND", "class": "C2", "source": "https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"}]}`: {"jsonrpc"},
 		`{"schema_version": 1,
-			"shapes": [{"id": "ton.error", "interface": "rest", "code": "/code", "message": "/error", "source": "s"}],
+			"shapes": [{"id": "ton.error", "interface": "rest", "code": "/code", "message": "/error", "source": "https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"}],
 			"rows": [{"id": "ton.block_not_found", "interface": "rest", "scope": "read", "status": 500, "contains": "block not found",
-				"error": "CHAIN_TON_BLOCK_NOT_FOUND", "class": "C3", "reason": "not_found", "source": "s"}]}`: {"rest"},
+				"error": "CHAIN_TON_BLOCK_NOT_FOUND", "class": "C3", "reason": "not_found", "source": "https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"}]}`: {"rest"},
 		`{"schema_version": 1, "rows": [
-			{"id": "cosmos.broadcast_ok", "interface": "rest", "methods": ["POST /cosmos/tx/v1beta1/txs"], "answer": true, "at": "/tx_response/code", "code": 0, "write": "took_it", "source": "s"},
-			{"id": "cosmos.tx_in_mempool", "interface": "rest", "methods": ["POST /cosmos/tx/v1beta1/txs"], "code": "sdk/19", "error": "CHAIN_TX_ALREADY_KNOWN", "write": "took_it", "source": "s"}]}`: {"rest"},
+			{"id": "cosmos.broadcast_ok", "interface": "rest", "methods": ["POST /cosmos/tx/v1beta1/txs"], "answer": true, "at": "/tx_response/code", "code": 0, "write": "took_it", "source": "https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"},
+			{"id": "cosmos.tx_in_mempool", "interface": "rest", "methods": ["POST /cosmos/tx/v1beta1/txs"], "code": "sdk/19", "error": "CHAIN_TX_ALREADY_KNOWN", "write": "took_it", "source": "https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"}]}`: {"rest"},
 		`{"schema_version": 1, "rows": [{"id": "sui.tx_not_found", "interface": "graphql", "methods": ["transaction"], "answer": true,
-			"at": "/data/transaction", "code": null, "error": "CHAIN_SUI_TX_NOT_FOUND", "class": "C3", "reason": "not_found", "source": "s"}]}`: {"graphql"},
+			"at": "/data/transaction", "code": null, "error": "CHAIN_SUI_TX_NOT_FOUND", "class": "C3", "reason": "not_found", "source": "https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"}]}`: {"graphql"},
 		`{"schema_version": 1, "rows": [{"id": "cosmossdk.account_not_found", "disabled": true}]}`: {"rest"},
 		// On grpc a number is a gateway's HTTP status (PRD §3.1, Part III D12), as the matcher reads it.
-		`{"schema_version": 1, "rows": [{"id": "sui.gateway_unavailable", "interface": "grpc", "status": 503, "error": "CHAIN_SUI_GATEWAY_DOWN", "class": "C5", "source": "s"}]}`: {"grpc"},
+		`{"schema_version": 1, "rows": [{"id": "sui.gateway_unavailable", "interface": "grpc", "status": 503, "error": "CHAIN_SUI_GATEWAY_DOWN", "class": "C5", "source": "https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"}]}`: {"grpc"},
 		// grpc-go's gateway text is checked on grpc rows only: on GraphQL a short contains is no gateway text.
-		`{"schema_version": 1, "rows": [{"id": "sui.x", "interface": "graphql", "contains": "x", "error": "CHAIN_SUI_X", "class": "C2", "source": "s"}]}`: {"graphql"},
+		`{"schema_version": 1, "rows": [{"id": "sui.x", "interface": "graphql", "contains": "x", "error": "CHAIN_SUI_X", "class": "C2", "source": "https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"}]}`: {"graphql"},
 		// A not-found answer row naming a verdict the router relies on keeps the C3 an answer row gives.
 		`{"schema_version": 1, "rows": [{"id": "bitcoin.tx_not_found", "interface": "jsonrpc", "methods": ["getrawtransaction"], "answer": true,
-			"at": "/result", "code": null, "error": "CHAIN_TX_NOT_FOUND", "class": "C3", "reason": "not_found", "source": "s"}]}`: {"jsonrpc"},
+			"at": "/result", "code": null, "error": "CHAIN_TX_NOT_FOUND", "class": "C3", "reason": "not_found", "source": "https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"}]}`: {"jsonrpc"},
 	}
 	for raw, served := range examples {
 		require.Empty(t, section(t, "CHAIN", served, raw), raw)
@@ -167,7 +167,7 @@ func TestEveryRouteRefusalPhraseIsRefused(t *testing.T) {
 	for _, phrase := range phrases {
 		for _, apiInterface := range []string{"rest", "graphql"} {
 			for _, matcher := range []string{`"contains":"` + phrase + `"`, `"regex":"` + strings.ToUpper(phrase[:1]) + phrase[1:] + `"`} {
-				raw := `{"schema_version":1,"rows":[{"id":"x.a","interface":"` + apiInterface + `",` + matcher + `,"error":"CHAIN_SOLANA_A","class":"C2","source":"s"}]}`
+				raw := `{"schema_version":1,"rows":[{"id":"x.a","interface":"` + apiInterface + `",` + matcher + `,"error":"CHAIN_SOLANA_A","class":"C2","source":"https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"}]}`
 				require.Equal(t, []string{"4.3/text"}, rules(section(t, "SOLANA", []string{apiInterface}, raw)), raw)
 			}
 		}
@@ -190,7 +190,7 @@ func TestASectionTheRouterCannotDecodeIsReported(t *testing.T) {
 func TestAKeyInAnotherCasingIsASchemaMismatch(t *testing.T) {
 	for _, raw := range []string{
 		`{"schema_version":1,"Rows":[]}`,
-		`{"schema_version":1,"rows":[{"id":"x.a","interface":"jsonrpc","code":1,"error":"CHAIN_SOLANA_A","Class":"C2","source":"s"}]}`,
+		`{"schema_version":1,"rows":[{"id":"x.a","interface":"jsonrpc","code":1,"error":"CHAIN_SOLANA_A","Class":"C2","source":"https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"}]}`,
 		`{"schema_version":1,"shapes":[{"id":"x.s","interface":"rest","code":"/c","when":{"At":"/c","not":0}}]}`,
 	} {
 		_, err := DecodeSectionStrict(json.RawMessage(raw))
@@ -203,7 +203,7 @@ func TestAKeyInAnotherCasingIsASchemaMismatch(t *testing.T) {
 // names CHAIN_COSMOS_*, the CosmosSDK family's token, and the family's name upper-cased is not one.
 func TestOwnNamesUseTheFamilysToken(t *testing.T) {
 	raw := `{"schema_version":1,"rows":[{"id":"cosmos.insufficient_funds","interface":"rest","methods":["POST /cosmos/tx/v1beta1/txs"],"code":"sdk/5",
-		"error":"%s","class":"C2","write":"refused_it","source":"s"}]}`
+		"error":"%s","class":"C2","write":"refused_it","source":"https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"}]}`
 	require.Empty(t, section(t, "COSMOSSDK", []string{"rest"}, strings.Replace(raw, "%s", "CHAIN_COSMOS_INSUFFICIENT_FUNDS", 1)))
 	require.Equal(t, []string{"4.1/error"}, rules(section(t, "COSMOSSDK", []string{"rest"}, strings.Replace(raw, "%s", "CHAIN_COSMOSSDK_INSUFFICIENT_FUNDS", 1))))
 	require.True(t, ownNamePattern().MatchString("CHAIN_ZKEVM_OUT_OF_COUNTERS"), "Polygon zkEVM's token is the registry's ZKEVM")
@@ -260,7 +260,7 @@ func TestServedInterfacesSkipDisabledCollections(t *testing.T) {
 func TestAMissingImportIsReported(t *testing.T) {
 	dir := t.TempDir()
 	proposal := `{"proposal":{"specs":[{"index":"COSMOSHUB","imports":["COSMOSSDK"],"api_collections":[{"enabled":true,"collection_data":{"api_interface":"grpc"}}],
-		"errors":{"schema_version":1,"rows":[{"id":"cosmos.a","interface":"rest","code":1,"error":"CHAIN_COSMOS_A","class":"C2","source":"s"}]}}]}}`
+		"errors":{"schema_version":1,"rows":[{"id":"cosmos.a","interface":"rest","code":1,"error":"CHAIN_COSMOS_A","class":"C2","source":"https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"}]}}]}}`
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "cosmoshub.json"), []byte(proposal), 0o600))
 	loaded, err := LoadPath(dir)
 	require.NoError(t, err)

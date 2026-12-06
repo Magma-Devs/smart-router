@@ -26,7 +26,8 @@ var noAnswerTransportError = errors.New(`failed relay, insufficient results ErrM
 // trailer.
 func callGRPCListenerFailing(t *testing.T, cf common.ClientFacingError) (*status.Status, metadata.MD) {
 	t.Helper()
-	sender := &stubRelaySender{parser: grpcParserWithSubscription(), sendErr: noAnswerTransportError, failedResult: &common.RelayResult{ClientFacing: &cf}}
+	sender := newGrpcRelay()
+	sender.send = answeringWith(&common.RelayResult{ClientFacing: &cf}, noAnswerTransportError)
 	conn, err := grpc.NewClient(startTestGrpcListener(t, sender), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
@@ -52,7 +53,7 @@ func TestGrpcChainListener_NoProviderAnswerIsTheRoutersStatus(t *testing.T) {
 		code    codes.Code
 		message string
 	}{
-		{"a refused connection", common.ClientFacingError{RouterErrorCode: 1002, RouterErrorName: "PROTOCOL_CONNECTION_REFUSED", Cause: "dial tcp 10.0.0.7:9090: connect: connection refused"}, codes.Unavailable, "no provider answered the request"},
+		{"a refused connection", common.ClientFacingError{RouterErrorCode: 1002, RouterErrorName: "PROTOCOL_CONNECTION_REFUSED"}, codes.Unavailable, "no provider answered the request"},
 		{"an undelivered call", common.ClientFacingError{RouterErrorCode: 1012, RouterErrorName: "PROTOCOL_PROVIDER_UNAVAILABLE"}, codes.Unavailable, "no provider answered the request"},
 		{"a timeout", common.ClientFacingError{TimedOut: true, Timeout: 30 * time.Second, RouterErrorCode: 1007, RouterErrorName: "PROTOCOL_CONTEXT_DEADLINE"}, codes.DeadlineExceeded, "no provider answered within 30s"},
 	} {

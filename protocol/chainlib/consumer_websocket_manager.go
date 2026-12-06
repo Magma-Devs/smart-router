@@ -129,6 +129,8 @@ type ConsumerWebsocketManager struct {
 	wsSubscriptionManager  WSSubscriptionManager
 	WebsocketConnectionUID string
 	headerRateLimit        uint64
+	// failedRelay is how the listener answers a failed request, with frameOnly set.
+	failedRelay failedRelayShape
 }
 
 type ConsumerWebsocketManagerOptions struct {
@@ -144,9 +146,19 @@ type ConsumerWebsocketManagerOptions struct {
 	WsSubscriptionManager  WSSubscriptionManager
 	WebsocketConnectionUID string
 	headerRateLimit        uint64
+	// FailedRelay is how the listener's HTTP handler answers a failed request; its frames use the
+	// same answers (MAG-4478).
+	FailedRelay failedRelayShape
 }
 
 func NewConsumerWebsocketManager(options ConsumerWebsocketManagerOptions) *ConsumerWebsocketManager {
+	failedRelay := options.FailedRelay
+	failedRelay.frameOnly = true
+	if failedRelay.errorBody == nil {
+		// A caller that names no shape gets the JSON-RPC error, so a failed frame never calls a nil
+		// errorBody (jsonFrameErrorBody).
+		failedRelay.errorBody = convertToJsonRpcError
+	}
 	cwm := &ConsumerWebsocketManager{
 		websocketConn:          options.WebsocketConn,
 		relaySender:            options.RelaySender,
@@ -160,8 +172,119 @@ func NewConsumerWebsocketManager(options ConsumerWebsocketManagerOptions) *Consu
 		wsSubscriptionManager:  options.WsSubscriptionManager,
 		WebsocketConnectionUID: options.WebsocketConnectionUID,
 		headerRateLimit:        options.headerRateLimit,
+		failedRelay:            failedRelay,
 	}
 	return cwm
+}
+
+// failedFrame is the frame that answers a request that failed with err, and it writes the
+// request's failure line. The answer is the one the listener's HTTP handler gives the same request
+// (failedRelayReplyFor), without its status and headers, which a frame does not have. relayResult
+// is nil for a request that failed before it was relayed. nil when the reply is empty, so no empty
+// frame is sent.
+func (cwm *ConsumerWebsocketManager) failedFrame(relayResult *common.RelayResult, err error, msgSeed string, request []byte, timeTaken time.Duration) []byte {
+	failed := failedRelayReplyFor(relayResult, err, msgSeed, request, cwm.failedRelay, cwm.rpcConsumerLogs)
+	// Every failed frame writes its failure line, the listener's own answers too (a parse error, a
+	// method the spec does not declare), as the frame loop always has: unlike the HTTP handlers. A
+	// batch the chain refuses is the client's request, not a failure, and writes none, as before
+	// and as on POST.
+	if !errors.Is(err, rpcInterfaceMessages.ErrJsonrpcBatchRefused) {
+		cwm.rpcConsumerLogs.LogRequestAndResponse(cwm.apiInterface+" ws msg", true, "ws", cwm.websocketConn.LocalAddr().String(), cwm.frameForLog(request), loggedReply(string(failed.body)), msgSeed, timeTaken, err)
+	}
+	if len(failed.body) == 0 {
+		return nil
+	}
+	return failed.body
+}
+
+// frameForLog is a request frame as its log lines print it: cut unless --debug-relays
+// (relayBodyForLog). The frame loop builds it only for a line that is written.
+func (cwm *ConsumerWebsocketManager) frameForLog(frame []byte) string {
+	return relayBodyForLog(string(frame), cwm.cmdFlags.DebugRelays)
+}
+
+// The sentences a WebSocket client is answered with when its subscribe or its unsubscribe fails for
+// a reason other than the router's own refusal (SubscriptionRefusedByRouter), and every time when
+// errors are masked. The reason goes to the connection's log lines and to relay_end, under the
+// request's GUID, which the answer carries.
+const (
+	webSocketSubscribeFailedMessage   = "could not start subscription"
+	webSocketUnsubscribeFailedMessage = "upstream unsubscribe failed"
+)
+
+// webSocketSubscribeRateLimitedMessage is what a client whose subscribe an upstream turned away with
+// 429 is told, after webSocketSubscribeFailedMessage: the router's sentence, with the status the
+// upstream answered, so the client knows to back off. Nothing else from the upstream's answer goes in.
+const webSocketSubscribeRateLimitedMessage = "the upstream is rate limiting subscriptions (HTTP status 429 Too Many Requests)"
+
+// webSocketSubscribeFailureMessage is the text a WebSocket client is answered with when its
+// subscribe could not start with err:
+//   - a refusal the router made itself (SubscriptionRefusedByRouter) keeps the answer it always had,
+//     the refusal's sentence after webSocketSubscribeFailedMessage, so the client learns what to
+//     change;
+//   - an upstream that turned the subscribe away with 429 (common.StatusCodeError429) is named as
+//     rate limiting, in the router's words (webSocketSubscribeRateLimitedMessage);
+//   - any other failure is answered with webSocketSubscribeFailedMessage alone: whatever the
+//     endpoint or the transport said stays in the log and in relay_end.
+//
+// With errors masked, every failure is answered with webSocketSubscribeFailedMessage alone.
+func webSocketSubscribeFailureMessage(err error) string {
+	if webSocketFailureDetailMasked() {
+		return webSocketSubscribeFailedMessage
+	}
+	if refusal, ok := routerSubscriptionRefusal(err); ok {
+		return fmt.Sprintf("%s ErrMsg: %s", webSocketSubscribeFailedMessage, refusal)
+	}
+	if errors.Is(err, common.StatusCodeError429) {
+		return fmt.Sprintf("%s ErrMsg: %s", webSocketSubscribeFailedMessage, webSocketSubscribeRateLimitedMessage)
+	}
+	return webSocketSubscribeFailedMessage
+}
+
+// webSocketUnsubscribeFailureMessage is webSocketSubscribeFailureMessage for an unsubscribe: the
+// router's refusal as written, and webSocketUnsubscribeFailedMessage for anything else and for
+// every failure when errors are masked.
+func webSocketUnsubscribeFailureMessage(err error) string {
+	if webSocketFailureDetailMasked() {
+		return webSocketUnsubscribeFailedMessage
+	}
+	if refusal, ok := routerSubscriptionRefusal(err); ok {
+		return refusal
+	}
+	return webSocketUnsubscribeFailedMessage
+}
+
+// webSocketFailureDetailMasked reports whether errors are masked (metrics.ReturnMaskedErrors), in
+// which case a failed subscribe or unsubscribe is answered with the fixed sentence alone, never a
+// refusal's detail.
+func webSocketFailureDetailMasked() bool {
+	return metrics.ReturnMaskedErrors != "false"
+}
+
+// routerSubscriptionRefusal is the sentence of a refusal the router made itself
+// (SubscriptionRefusedByRouter), found anywhere in err's chain: only its own text, not the text of
+// any error that wraps it.
+func routerSubscriptionRefusal(err error) (string, bool) {
+	var refused *SubscriptionRefusedByRouter
+	if errors.As(err, &refused) {
+		return refused.Error(), true
+	}
+	return "", false
+}
+
+// subscriptionFailureFrame is the frame that answers a subscribe or an unsubscribe that failed with
+// err, and it writes the request's failure lines with err, as every failed frame does. The frame is
+// the {"Error_Received": ...} envelope these requests have always been answered with, holding the
+// request's GUID and clientMessage, a sentence the router wrote (webSocketSubscribeFailureMessage),
+// which is the fixed sentence alone when errors are masked.
+func (cwm *ConsumerWebsocketManager) subscriptionFailureFrame(err error, clientMessage, msgSeed, loggedRequest string, timeTaken time.Duration) []byte {
+	cwm.rpcConsumerLogs.LogRequestAndResponse(cwm.apiInterface+" ws msg", true, "ws", cwm.websocketConn.LocalAddr().String(), loggedRequest, "", msgSeed, timeTaken, err)
+	frame, marshalErr := json.Marshal(map[string]string{"Error_Received": cwm.rpcConsumerLogs.GetUniqueGuidResponseWithMessage(err, clientMessage, msgSeed)})
+	if marshalErr != nil {
+		utils.FormatError("failed marshalling the WebSocket subscription failure frame", marshalErr, utils.LogAttr("GUID", msgSeed))
+		return nil
+	}
+	return frame
 }
 
 // handleRateLimitReached builds the reply to a frame refused by the rate limit. Like every other
@@ -323,14 +446,17 @@ func runWebsocketWriter(ctx, webSocketCtx context.Context, conn websocketFrameWr
 
 // enqueueWebsocketFrame hands a frame to the writer goroutine, but gives up as soon as
 // ctx (server shutdown) or webSocketCtx (per-connection cleanup) cancels or the writer
-// is gone: a plain send would park the caller for good.
-func enqueueWebsocketFrame(ctx, webSocketCtx context.Context, writerDone <-chan struct{}, frames chan<- webSocketMsgWithType, msg webSocketMsgWithType) {
+// is gone: a plain send would park the caller for good. It reports whether the writer
+// took the frame.
+func enqueueWebsocketFrame(ctx, webSocketCtx context.Context, writerDone <-chan struct{}, frames chan<- webSocketMsgWithType, msg webSocketMsgWithType) bool {
 	select {
 	case frames <- msg:
+		return true
 	case <-ctx.Done():
 	case <-webSocketCtx.Done():
 	case <-writerDone:
 	}
+	return false
 }
 
 func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
@@ -365,6 +491,17 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 	webSocketCtx = utils.WithUniqueIdentifier(webSocketCtx, guid)
 	webSocketCtx = utils.WithConnectionIdentifier(webSocketCtx, guid)
 	utils.FormatDebug("consumer websocket manager started", utils.LogAttr("GUID", webSocketCtx))
+	// What the connection's connection_end event reports. The read loop sets these four on its one
+	// way out, as the read fails: what it sends the client after that says nothing about why the
+	// connection ended. Every other goroutine records on endState.
+	endState := &connectionEndState{start: time.Now()}
+	connectionCustomer, _ := websocketConn.Locals(CustomerIDHeader).(string)
+	var (
+		readLoopEnded bool
+		readErr       error
+		shuttingDown  bool
+		writeFailed   bool
+	)
 	defer func() {
 		// The connection is over. Release every subscription this client still holds
 		// right here, synchronously: reply channels close and the forwarder goroutines
@@ -383,13 +520,17 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 		// can land on a released conn. websocketWriteTimeout bounds the wait.
 		<-writerDone
 		utils.FormatDebug("consumer websocket manager stopped", utils.LogAttr("GUID", webSocketCtx))
+		// This deferred function is the handler's one way out, a panic's too, which is what makes
+		// the event exactly once.
+		reason, code := connectionCloseOf(readLoopEnded, readErr, endState.routerClosed.Load(), shuttingDown, writeFailed)
+		cwm.emitConnectionEnd(guid, connectionCustomer, endState, reason, code)
 	}()
 
-	sendWS := func(msg webSocketMsgWithType) {
-		enqueueWebsocketFrame(ctx, webSocketCtx, writerDone, websocketConnWriteChan, msg)
+	sendWS := func(msg webSocketMsgWithType) bool {
+		return enqueueWebsocketFrame(ctx, webSocketCtx, writerDone, websocketConnWriteChan, msg)
 	}
 
-	go runWebsocketWriter(ctx, webSocketCtx, cwm.websocketConn, websocketConnWriteChan, writerDone)
+	go runWebsocketWriter(ctx, webSocketCtx, connectionEndFrameWriter{websocketFrameWriter: cwm.websocketConn, state: endState}, websocketConnWriteChan, writerDone)
 
 	// set up a routine to check for rate limits or idle time
 	idleFor := atomic.Int64{}
@@ -428,6 +569,7 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 						// and so woke the read loop for us; the keep-alive ping means the connection is
 						// never silent, so that backstop is gone and nothing else would ever free the
 						// handler goroutine, its read buffer or the per-IP limiter slot (MAG-3722).
+						endState.closedByRouter(connectionCloseIdle, websocket.CloseNormalClosure)
 						sendWS(webSocketMsgWithType{
 							messageType: websocket.CloseMessage,
 							msg:         websocket.FormatCloseMessage(websocket.CloseNormalClosure, fmt.Sprintf("Connection idle for too long, closing connection. Idle time: %d", idleDuration)),
@@ -460,6 +602,7 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 		utils.FormatTrace("listening for new message from the websocket")
 
 		if messageType, msg, err = websocketConn.ReadMessage(); err != nil {
+			readLoopEnded, readErr, shuttingDown, writeFailed = true, err, ctx.Err() != nil, endState.writeFailed.Load()
 			utils.FormatTrace("error reading msg from the websocket, probably websocket was closed by the user", utils.LogAttr("err", err))
 			formatterMsg := logger.AnalyzeWebSocketErrorAndGetFormattedMessage(websocketConn.LocalAddr().String(), err, guidString, relayBodyForLog(string(msg), cwm.cmdFlags.DebugRelays), cwm.apiInterface, time.Since(startTime))
 			if formatterMsg != nil {
@@ -467,6 +610,7 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 			}
 			break
 		}
+		endState.frames.Add(1)
 
 		// Each frame is a relay of its own, with its own GUID: its log lines, its relay_end and the
 		// error ID its client reads (Error_GUID) all carry it, so a connection's relays are told apart
@@ -480,6 +624,7 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 		currentRequestsPerSecond := requestsPerSecond.Add(1)
 		if (cwm.headerRateLimit > 0 && currentRequestsPerSecond > cwm.headerRateLimit) ||
 			(wsRateLimit > 0 && currentRequestsPerSecond > uint64(wsRateLimit)) {
+			endState.rateLimited.Add(1)
 			rateLimitResponse, err := cwm.handleRateLimitReached(msg)
 			if err == nil && len(rateLimitResponse) > 0 {
 				sendWS(webSocketMsgWithType{messageType: messageType, msg: rateLimitResponse})
@@ -498,14 +643,14 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 
 		userIp := websocketConn.RemoteAddr().String()
 
-		logFormattedMsg := relayBodyForLog(string(msg), cwm.cmdFlags.DebugRelays)
-
-		utils.FormatDebug("ws in <<<",
-			utils.LogAttr("seed", msgSeed),
-			utils.LogAttr("GUID", frameCtx),
-			utils.LogAttr("msg", logFormattedMsg),
-			utils.LogAttr("dappID", dappID),
-		)
+		if utils.IsDebugEnabled() {
+			utils.FormatDebug("ws in <<<",
+				utils.LogAttr("seed", msgSeed),
+				utils.LogAttr("GUID", frameCtx),
+				utils.LogAttr("msg", cwm.frameForLog(msg)),
+				utils.LogAttr("dappID", dappID),
+			)
+		}
 
 		metricsData := metrics.NewRelayAnalytics(dappID, cwm.chainId, cwm.apiInterface)
 		metricsData.Origin = origin
@@ -518,21 +663,9 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 			if reporter, ok := cwm.relaySender.(RelayRejectionReporter); ok {
 				reporter.ReportRejectedRelay(frameCtx, parseStart, dappID, err)
 			}
-			// A batch the chain cannot take is a request the caller can fix, so it gets the same
-			// -32600 the POST handler returns rather than the masked GUID the generic formatter
-			// writes. Without this the identical request shape yields an actionable error over
-			// HTTP and an opaque one here.
-			if errors.Is(err, rpcInterfaceMessages.ErrJsonrpcBatchRefused) {
-				refused := common.JsonRpcInvalidRequestError
-				refused.Error.Data = rpcInterfaceMessages.ErrJsonrpcBatchRefused.Error()
-				if msgData, marshalErr := json.Marshal(refused); marshalErr == nil {
-					sendWS(webSocketMsgWithType{messageType: messageType, msg: msgData})
-					continue
-				}
-			}
-			formatterMsg := logger.AnalyzeWebSocketErrorAndGetFormattedMessage(websocketConn.LocalAddr().String(), err, msgSeed, logFormattedMsg, cwm.apiInterface, time.Since(startTime))
-			if formatterMsg != nil {
-				sendWS(webSocketMsgWithType{messageType: messageType, msg: formatterMsg})
+			// The same answer the POST handler gives the same request (failedFrame).
+			if frame := cwm.failedFrame(nil, err, msgSeed, msg, time.Since(startTime)); frame != nil {
+				sendWS(webSocketMsgWithType{messageType: messageType, msg: frame})
 			}
 			continue
 		}
@@ -553,12 +686,9 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 							continue
 						}
 						sendWS(webSocketMsgWithType{messageType: messageType, msg: msgData})
-					} else {
-						// Send formatted error so client gets feedback (e.g. upstream timeout)
-						formatterMsg := logger.AnalyzeWebSocketErrorAndGetFormattedMessage(websocketConn.LocalAddr().String(), err, msgSeed, logFormattedMsg, cwm.apiInterface, time.Since(startTime))
-						if formatterMsg != nil {
-							sendWS(webSocketMsgWithType{messageType: messageType, msg: formatterMsg})
-						}
+					} else if frame := cwm.subscriptionFailureFrame(err, webSocketUnsubscribeFailureMessage(err), msgSeed, cwm.frameForLog(msg), time.Since(startTime)); frame != nil {
+						// The client hears that the unsubscribe failed, under the request's GUID.
+						sendWS(webSocketMsgWithType{messageType: messageType, msg: frame})
 					}
 				} else {
 					if responseData == nil {
@@ -604,9 +734,10 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 				// Normal relay over websocket. (not subscription related)
 				relayResult, err := cwm.relaySender.SendParsedRelay(frameCtx, metricsData, protocolMessage)
 				if err != nil {
-					formatterMsg := logger.AnalyzeWebSocketErrorAndGetFormattedMessage(websocketConn.LocalAddr().String(), utils.FormatError("could not send parsed relay", err), msgSeed, logFormattedMsg, cwm.apiInterface, time.Since(startTime))
-					if formatterMsg != nil {
-						sendWS(webSocketMsgWithType{messageType: messageType, msg: formatterMsg})
+					// The node's own answer as is, or the router's error under the caller's id
+					// (MAG-4478): the answer the POST handler gives the same request.
+					if frame := cwm.failedFrame(relayResult, err, msgSeed, msg, time.Since(startTime)); frame != nil {
+						sendWS(webSocketMsgWithType{messageType: messageType, msg: frame})
 					}
 				} else if relayResultReply := relayResult.GetReply(); relayResultReply != nil {
 					// No need to verify signature since this is already happening inside the SendParsedRelay flow
@@ -643,24 +774,17 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 				utils.LogAttr("params", protocolMessage.GetRPCMessage().GetParams()),
 			)
 
-			formatterMsg := logger.AnalyzeWebSocketErrorAndGetFormattedMessage(websocketConn.LocalAddr().String(), utils.FormatError("could not start subscription", err), msgSeed, logFormattedMsg, cwm.apiInterface, time.Since(startTime))
-			if formatterMsg != nil {
-				sendWS(webSocketMsgWithType{messageType: messageType, msg: formatterMsg}) // No need to use outputFormatter here since we are sending an error
-				continue
-			}
-
-			// Handle the case when the error is a method not found error
-			if errors.Is(err, common.APINotSupportedError) {
-				msgData, err := json.Marshal(common.JsonRpcMethodNotFoundError)
-				if err != nil {
-					continue
-				}
-
-				sendWS(webSocketMsgWithType{messageType: messageType, msg: outputFormatter(msgData)})
-				continue
+			// Every subscribe that could not start is answered, under the request's GUID: the
+			// router's own refusal with its sentence, anything else with a fixed one, its reason
+			// kept for the log lines above and below and for relay_end
+			// (webSocketSubscribeFailureMessage).
+			if frame := cwm.subscriptionFailureFrame(utils.FormatError(webSocketSubscribeFailedMessage, err), webSocketSubscribeFailureMessage(err), msgSeed, cwm.frameForLog(msg), time.Since(startTime)); frame != nil {
+				sendWS(webSocketMsgWithType{messageType: messageType, msg: frame})
 			}
 			continue
 		}
+
+		endState.subscriptions.Add(1)
 
 		// Snapshot the populated RelayMetrics fields for per-delivery
 		// emits. The start-of-subscription emit below races with the
@@ -670,6 +794,9 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 		subscriptionFields := *metricsData
 
 		if subscriptionMsgsChan != nil { // if == nil, it means that we already have an active subscription running on this query
+			// The pushes go out as the kind of frame the subscribe came as. Read here, in the read
+			// loop's goroutine: messageType is the loop's own variable, which its next read writes.
+			pushMessageType := messageType
 			go func() {
 				utils.FormatTrace("created go routine for new websocketSubMsgsChan",
 					utils.LogAttr("GUID", frameCtx),
@@ -680,7 +807,9 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 
 				for subscriptionMsgReply := range subscriptionMsgsChan {
 					idleFor.Store(time.Now().Unix())
-					sendWS(webSocketMsgWithType{messageType: messageType, msg: outputFormatter(subscriptionMsgReply.Data)})
+					if sendWS(webSocketMsgWithType{messageType: pushMessageType, msg: outputFormatter(subscriptionMsgReply.Data)}) {
+						endState.pushes.Add(1)
+					}
 					// Per-delivery emission. The originating subscribe is
 					// billed at the spec CU under its real method; each
 					// pushed notification is its own operation charged at
@@ -714,6 +843,7 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 						utils.LogAttr("userIp", userIp),
 						utils.LogAttr("reason", endErr.Error()),
 					)
+					endState.closedByRouter(subscriptionEndClose(endErr), websocket.CloseTryAgainLater)
 					sendWS(webSocketMsgWithType{
 						messageType: websocket.CloseMessage,
 						msg:         websocket.FormatCloseMessage(websocket.CloseTryAgainLater, endErr.Error()),
@@ -730,7 +860,11 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 
 			sendWS(webSocketMsgWithType{messageType: messageType, msg: reply.Data})
 
-			logger.LogRequestAndResponse("jsonrpc ws msg", false, "ws", websocketConn.LocalAddr().String(), string(msg), string(reply.Data), msgSeed, time.Since(startTime), nil)
+			// A success is written at debug only (LogRequestAndResponse): the frame and the reply
+			// are copied into strings for a line that is written.
+			if utils.IsDebugEnabled() {
+				logger.LogRequestAndResponse("jsonrpc ws msg", false, "ws", websocketConn.LocalAddr().String(), string(msg), string(reply.Data), msgSeed, time.Since(startTime), nil)
+			}
 		}
 	}
 }

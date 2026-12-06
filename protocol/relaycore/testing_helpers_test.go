@@ -10,10 +10,21 @@ import (
 
 // Testing helpers for relay processor tests
 // This file is only compiled during tests (_test.go suffix)
+//
+// relaycore's own tests cannot import relaycoretest, which imports relaycore: Go refuses that
+// import cycle for a package's internal tests. So the declarations here that relaycoretest's
+// testing_helpers.go also has are copies of it, and
+// TestRelaycoreTestHelpers_TheInPackageCopiesMatchRelaycoretest fails when one drifts.
 
-type RelayProcessorMetricsMock struct{}
+// RelayProcessorMetricsMock is a mock implementation of metrics interfaces for testing. It records
+// nothing; GetChainIdAndApiInterface answers ChainID and APIInterface, or "testId" and
+// "testInterface" while they are empty.
+type RelayProcessorMetricsMock struct {
+	ChainID      string
+	APIInterface string
+}
 
-func (romm *RelayProcessorMetricsMock) SetRelayNodeErrorMetric(providerAddress, chainId, apiInterface, method string) {
+func (romm *RelayProcessorMetricsMock) SetRelayNodeErrorMetric(chainId, apiInterface, providerAddress, method string) {
 }
 
 func (romm *RelayProcessorMetricsMock) SetRelayNodeResultMetric(chainId, apiInterface, providerAddress, method string) {
@@ -23,7 +34,10 @@ func (romm *RelayProcessorMetricsMock) RecordHedgeRelaySent(chainId string, apiI
 }
 
 func (romm *RelayProcessorMetricsMock) GetChainIdAndApiInterface() (string, string) {
-	return "testId", "testInterface"
+	if romm.ChainID == "" && romm.APIInterface == "" {
+		return "testId", "testInterface"
+	}
+	return romm.ChainID, romm.APIInterface
 }
 
 var RelayProcessorMetrics = &RelayProcessorMetricsMock{}

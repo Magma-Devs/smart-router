@@ -24,9 +24,12 @@ import (
 
 // MAG-3798: a caller's X-Request-Id, X-Task-Id and X-Tx-Id must be on the context the
 // relay runs under on every interface, and on a log line a router at --log-level info
-// writes. JSON-RPC and REST did both from the start; the ...ReachTheRelay tests cover the
-// two interfaces that did not, Tendermint RPC and gRPC, and each carries a control request
-// without the headers, so a test cannot pass by comparing two blanks.
+// writes. The context: TestListeners_TracingIdsOutliveTheRequestsConnection for every HTTP
+// entry point, and the ...ReachTheRelay tests for Tendermint RPC and gRPC, each with a control
+// request without the headers, so a test cannot pass by comparing two blanks. The info line is
+// the relay's relay_end, which reads the ids off that context and is written at every level:
+// rpcsmartrouter's TestRelayEnd_CallerIDs* and TestPerRequestNarrative_* pin it through the
+// JSON-RPC and gRPC listeners.
 
 // tracingIds is what a relay sender sees of the caller's tracing headers.
 type tracingIds struct {
@@ -118,7 +121,7 @@ func (ep httpTracingEntryPoint) newRequest(t *testing.T, ctx context.Context, ad
 func TestTendermintRpcChainListener_TracingHeadersReachTheRelay(t *testing.T) {
 	serveCtx, cancelServe := context.WithCancel(context.Background())
 	defer cancelServe()
-	stub := &tendermintGetRelayStub{}
+	stub := newTendermintGetRelay()
 	_, addr := startTestTendermintListenerWithOptions(t, serveCtx, common.DEFAULT_HEALTH_PATH, stub)
 	httpClient := &http.Client{Timeout: 2 * time.Second}
 
@@ -166,7 +169,7 @@ func TestTendermintRpcChainListener_TracingHeadersReachTheRelay(t *testing.T) {
 // startTestGrpcListener serves a gRPC listener on an ephemeral port through the same h2c
 // proxy production uses, so the ids travel the wire as gRPC metadata rather than being
 // planted on a context by hand.
-func startTestGrpcListener(t *testing.T, sender *stubRelaySender) string {
+func startTestGrpcListener(t *testing.T, sender *recordingRelaySender) string {
 	t.Helper()
 	// GenerateUniqueIdentifier uses the custom rand package, which the package-level
 	// TestMain does not seed. InitRandomSeed is idempotent.
@@ -203,7 +206,7 @@ func startTestGrpcListener(t *testing.T, sender *stubRelaySender) string {
 // the client attaches X-Request-Id and the listener reads x-request-id, as gRPC lowers
 // metadata keys in transit.
 func TestGrpcChainListener_TracingHeadersReachTheRelay(t *testing.T) {
-	sender := &stubRelaySender{parser: grpcParserWithSubscription(), reply: []byte("checkpoint")}
+	sender := newGrpcRelayAnswering("checkpoint")
 	addr := startTestGrpcListener(t, sender)
 
 	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
@@ -240,7 +243,7 @@ func TestGrpcChainListener_TracingHeadersReachTheRelay(t *testing.T) {
 // needs its own stamp: the ids must be on the context ParseRelay classifies under and on
 // the one the subscription is started with.
 func TestStreamRelayCallback_TracingHeadersReachTheRelay(t *testing.T) {
-	sender := &stubRelaySender{parser: grpcParserWithSubscription()}
+	sender := newGrpcRelay()
 	listener := newStreamingListener(t, sender)
 	manager := newStubGRPCSubscriptionManager()
 
@@ -259,14 +262,12 @@ func TestStreamRelayCallback_TracingHeadersReachTheRelay(t *testing.T) {
 	require.Equal(t, callerTracingIds, manager.tracing, "StartSubscription must run under the stamped context")
 }
 
-// Every tenant runs --log-level info, so ids that reach only a debug line cannot be found: the
-// MAG-3798 caller sends their id, gets an answer, and cannot find the request in our logs.
-// JSON-RPC and REST always logged the ids on an info line, while Tendermint RPC's and gRPC's
-// ingress lines were debug. Every entry point must put a successful request's ids on an info
-// line.
-func TestListeners_TracingIdsReachAnInfoLine(t *testing.T) {
-	// The ring records every level, so a record's own level says whether a router at
-	// --log-level info would have written it.
+// Each entry point's request line carries the caller's ids beside the request's GUID, so a
+// router at --log-level debug ties every line of the request to them. A relay's request line
+// is debug; the gRPC stream subscribe line is info.
+func TestListeners_TracingIdsOnTheRequestLine(t *testing.T) {
+	// The ring records every level the test binary logs at, and a record's own level says
+	// which --log-level writes it.
 	utils.EnableDebugLogBuffer(1000)
 	t.Cleanup(utils.DisableDebugLogBuffer)
 	utils.ClearDebugLogBuffer()
@@ -275,35 +276,44 @@ func TestListeners_TracingIdsReachAnInfoLine(t *testing.T) {
 		entryPoint = strings.ReplaceAll(entryPoint, " ", "-")
 		return tracingIds{requestId: "req-" + entryPoint, taskId: "task-" + entryPoint, txId: "tx-" + entryPoint}
 	}
-	requireInfoLine := func(t *testing.T, ids tracingIds) {
+	requireRequestLine := func(t *testing.T, ids tracingIds, message, level string) {
 		t.Helper()
 		lines := utils.ReadDebugLogBuffer(ids.requestId, time.Time{}, time.Time{}, 0)
 		require.NotEmpty(t, lines, "no line at any level carries request_id %q", ids.requestId)
 		for _, line := range lines {
 			record := map[string]any{}
 			require.NoError(t, json.Unmarshal(line, &record))
-			if record["level"] == "info" && record[utils.KEY_TASK_ID] == ids.taskId && record[utils.KEY_TRANSACTION_ID] == ids.txId {
+			if record["message"] == message && record[utils.KEY_TASK_ID] == ids.taskId && record[utils.KEY_TRANSACTION_ID] == ids.txId {
+				require.Equal(t, level, record["level"], "%q", message)
+				require.NotEmpty(t, record["GUID"], "%q", message)
 				return
 			}
 		}
-		t.Fatalf("request_id %q is logged, but on no info line with its task and tx ids: a router at --log-level info writes none of it", ids.requestId)
+		t.Fatalf("request_id %q is logged, but not on %q with its task and tx ids", ids.requestId, message)
 	}
 
+	requestLines := map[string]string{
+		"tendermintrpc POST": "in <<<",
+		"tendermintrpc GET":  "urirpc in <<<",
+		"jsonrpc POST":       "Consumer received a new JSON-RPC request",
+		"rest POST":          "Consumer received a new REST POST request",
+		"rest GET":           "Consumer received a new REST non-POST request",
+	}
 	for _, ep := range httpTracingEntryPoints() {
 		t.Run(ep.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			addr := ep.serve(t, ctx, &contextKeepingRelay{})
+			addr := ep.serve(t, ctx, &recordingRelaySender{send: answering(jsonRPCResultReply)})
 			ids := idsFor(ep.name)
 			resp, err := http.DefaultClient.Do(ep.newRequest(t, ctx, addr, ids))
 			require.NoError(t, err)
 			require.NoError(t, resp.Body.Close())
 			require.Equal(t, http.StatusOK, resp.StatusCode)
-			requireInfoLine(t, ids)
+			requireRequestLine(t, ids, requestLines[ep.name], "debug")
 		})
 	}
 	t.Run("grpc unary", func(t *testing.T) {
-		addr := startTestGrpcListener(t, &stubRelaySender{parser: grpcParserWithSubscription(), reply: []byte("checkpoint")})
+		addr := startTestGrpcListener(t, newGrpcRelayAnswering("checkpoint"))
 		conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 		require.NoError(t, err)
 		defer conn.Close()
@@ -316,10 +326,10 @@ func TestListeners_TracingIdsReachAnInfoLine(t *testing.T) {
 		defer cancel()
 		var reply []byte
 		require.NoError(t, conn.Invoke(ctx, "/"+unaryApiName, []byte("{}"), &reply, grpc.ForceCodec(grpcproxy.RawBytesCodec{}), grpc.WaitForReady(true)))
-		requireInfoLine(t, ids)
+		requireRequestLine(t, ids, "in <<< GRPC Relay ", "debug")
 	})
 	t.Run("grpc stream subscribe", func(t *testing.T) {
-		listener := newStreamingListener(t, &stubRelaySender{parser: grpcParserWithSubscription()})
+		listener := newStreamingListener(t, newGrpcRelay())
 		ids := idsFor("grpc stream subscribe")
 		ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs(
 			"x-request-id", ids.requestId,
@@ -329,6 +339,6 @@ func TestListeners_TracingIdsReachAnInfoLine(t *testing.T) {
 		response, err := listener.makeStreamRelayCallback(newStubGRPCSubscriptionManager(), false)(ctx, streamingApiName, []byte("{}"))
 		require.NoError(t, err)
 		require.NotNil(t, response)
-		requireInfoLine(t, ids)
+		requireRequestLine(t, ids, "in <<< GRPC stream subscribe", "info")
 	})
 }

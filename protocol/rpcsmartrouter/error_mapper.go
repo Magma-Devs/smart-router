@@ -1,11 +1,13 @@
 package rpcsmartrouter
 
 import (
+	"context"
 	"errors"
 	"net/http"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/relaycore"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 )
 
@@ -32,10 +34,12 @@ func classifyDirectRPCErrorIn(err error, scope common.ChainScope, transport comm
 		return common.RouterErrorUnknown, nil
 	}
 
-	// A JSON gRPC request this node's lookup gave no definition for was never sent (MAG-5675).
-	// NODE_UNIMPLEMENTED is the method not being available here: retried on a provider that may
-	// describe it, and node-capability, which keeps the endpoint off MarkUnhealthy. As an
-	// unrecognised error it marked the endpoint unhealthy.
+	// A JSON gRPC request this node gave no method definition for, from its own lookup or from
+	// the chain's other providers, was never sent (MAG-5675, MAG-5134). NODE_UNIMPLEMENTED is the
+	// method not being available here: retried on a provider that may describe it, and
+	// node-capability, which keeps the endpoint off MarkUnhealthy and out of scoring. As an
+	// unrecognised error it marked the endpoint unhealthy, so a client calling a method no
+	// provider knows took healthy endpoints out.
 	// A type the request names that this node's lookup failed is the node's gap the same way
 	// (MAG-5676): another node may describe it.
 	if errors.Is(err, routersession.ErrNoMethodDescriptor) || errors.Is(err, routersession.ErrTypeLookupFailed) {
@@ -57,6 +61,31 @@ func classifyDirectRPCErrorIn(err error, scope common.ChainScope, transport comm
 	// is what severed context.Canceled and left the relay-race carve-out at the endpoint
 	// health decision permanently false (MAG-2648).
 	return classified, common.NewRouterErrorWrapping(retryVerdict(err, classified, scope, transport), err)
+}
+
+// classifyDirectRPCErrorWithSpecRows is classifyDirectRPCErrorIn, on the JSON-RPC table, with the
+// chain's spec rows in the family rows' place where the switch lets them act (MAG-5609). An upstream's
+// JSON-RPC 5xx carries the
+// node's error in its body; a spec row that reads it gives the verdict, and the retry rules after the
+// rows still apply (retryVerdict): a caller's mistake inside a 5xx ends the read, also when a spec row
+// names it, and any other verdict fails over by the status, as on main until MAG-5248 item 5.
+func classifyDirectRPCErrorWithSpecRows(err error, scope common.ChainScope, request specRowsRequest) (*common.RouterError, error) {
+	const transport = common.TransportJsonRPC
+	var httpErr *routersession.HTTPStatusError
+	if errors.As(err, &httpErr) && len(httpErr.Body) > 0 {
+		policy := common.ChainErrorPolicyOf(request.chainID)
+		if policy.ActsOn(request.ctx.IsWrite) {
+			if records := chainlib.RecordsFromUpstreamBody(policy.Section(), request.apiInterface, request.ctx.Method, httpErr.StatusCode, httpErr.Body); len(records) > 0 {
+				ctx := request.ctx
+				ctx.Body = httpErr.Body
+				if verdict, acts := policy.ActingVerdict(common.ChainScopeOf(request.chainID), records[0], ctx); acts {
+					classified := verdict.Classified()
+					return classified, common.NewRouterErrorWrapping(retryVerdict(err, classified, scope, transport), err)
+				}
+			}
+		}
+	}
+	return classifyDirectRPCErrorIn(err, scope, transport)
 }
 
 // retryVerdict is the verdict an attempt's error carries into retry, failover and the client
@@ -148,10 +177,46 @@ func healthVerdictIn(err error, scope common.ChainScope, transport common.Transp
 // requestNeverSent reports whether err is a relay the router gave up on before the request reached
 // the node: a JSON gRPC request this node gave no method definition for (MAG-5675), one whose type
 // lookup this node failed, or one that is not JSON the method's message reads (MAG-5676). Such an
-// attempt tested nothing about the endpoint and cannot have delivered a write.
+// attempt tested nothing about the endpoint and cannot have delivered a write
+// (routersession.RequestNeverSent).
 func requestNeverSent(err error) bool {
-	return errors.Is(err, routersession.ErrNoMethodDescriptor) || errors.Is(err, routersession.ErrTypeLookupFailed) ||
-		errors.Is(err, routersession.ErrGRPCRequestNotValidJSON)
+	return routersession.RequestNeverSent(err)
+}
+
+// attemptLineLevel is the level a failed attempt's sender writes its line at.
+type attemptLineLevel int
+
+const (
+	attemptLineInfo attemptLineLevel = iota
+	attemptLineDebug
+	attemptLineError
+)
+
+// failedAttemptLineLevel is the level of "direct RPC relay failed in goroutine" for one failed
+// attempt. A cancellation the router or the client made is debug. An attempt that ends after the
+// request stopped is read by no relay processor, so the sender's line stands in for the ERROR
+// "could not send relay to provider" and is ERROR. A not-found is the node's answer, and an attempt
+// the router never sent has no ERROR line to stand in for (its processor line is the debug "relay
+// not sent to provider"): both stay INFO.
+func failedAttemptLineLevel(cancelled, neverSent, notFound, requestStopped bool) attemptLineLevel {
+	switch {
+	case cancelled:
+		return attemptLineDebug
+	case requestStopped && !notFound && !neverSent:
+		return attemptLineError
+	default:
+		return attemptLineInfo
+	}
+}
+
+// requestHasStopped reports whether no relay processor reads an attempt that ends now. The request
+// has stopped once the state machine has named its stop reason, or once the batch's context, which
+// the state machine and its reader run under, has ended: the caller's deadline or hang-up, or the
+// end of one try of the router's own relay, whose processor is never given a stop reason. The
+// context is read too because a hang at the caller's deadline ends together with the request, and
+// the task loop may set the stop reason only after the attempt has written its line.
+func requestHasStopped(batchCtx context.Context, relayProcessor *relaycore.RelayProcessor) bool {
+	return batchCtx.Err() != nil || relayProcessor.GetStopReason() != ""
 }
 
 // answerInsideStatusError returns the answer the JSON-RPC sender's 5xx carries in its body, flagged
@@ -221,10 +286,9 @@ func endpointCancellationIsExempt(isClientCancel bool, budgetExpired func() bool
 
 // isProtocolFailure decides whether a direct relay attempt whose sender returned err is a protocol
 // error: the attempt went out on the wire and came back with no answer from the upstream. It feeds
-// the router's own count on GET /debug/relay-errors (MAG-4718) and, with MAG-3536,
-// smartrouter_protocol_errors_total. The cuts are structural rather than read from the error
-// classification, because the registry books a dropped connection, a truncated body, a TLS failure
-// and a DNS failure as UNKNOWN_ERROR, in the same category as a node's own message.
+// the router's own count on GET /debug/relay-errors (MAG-4718). The cuts are structural rather than
+// read from the error classification: a verdict names what failed, not whether the attempt reached
+// the wire or the router refused it before dialling.
 //
 //   - Not gRPC. The gRPC sender wraps every error that carries no status, including the ones its
 //     connection returns before invoking anything, such as a request body it could not parse, so

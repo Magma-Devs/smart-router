@@ -41,9 +41,9 @@ func serveProxyOverHTTP(t *testing.T, httpServer *http.Server) (string, *grpc.Cl
 func newHealthProxy(t *testing.T, reporter HealthReporter) (string, *grpc.ClientConn, *atomic.Int32) {
 	t.Helper()
 	var relayed atomic.Int32
-	relay := func(context.Context, string, []byte) ([]byte, metadata.MD, error) {
+	relay := func(context.Context, string, []byte) ([]byte, metadata.MD, metadata.MD, error) {
 		relayed.Add(1)
-		return nil, nil, status.Error(codes.Internal, "the health check reached the relay callback")
+		return nil, nil, nil, status.Error(codes.Internal, "the health check reached the relay callback")
 	}
 	_, httpServer, err := NewGRPCProxyWithReflection(relay, testHealthCheckPath, testCmdFlags(), reporter, nil, nil)
 	require.NoError(t, err)

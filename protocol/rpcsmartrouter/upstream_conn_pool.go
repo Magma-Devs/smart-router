@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/utils"
 )
 
@@ -66,10 +67,16 @@ type reconnectPolicy struct {
 // A connection is never closed under the pool lock: closing a WebSocket waits on the socket,
 // and every pick and release on the endpoint needs that lock meanwhile.
 type connPool[C pooledConn] struct {
-	vocabulary   poolVocabulary
+	vocabulary poolVocabulary
+	// sanitizedURL is the url's host and port, for the text of the pool's errors, which the
+	// managers name the node in as relay_end does.
 	sanitizedURL string
-	dial         func(context.Context) (C, error)
-	policy       reconnectPolicy
+	// url is the node url as configured. nodeName names the node in an error the pool logs, as
+	// relay_end names it, and logName names it in the pool's log lines (nameAs).
+	url, nodeName, logName string
+
+	dial   func(context.Context) (C, error)
+	policy reconnectPolicy
 
 	connections []C
 	backoff     *ExponentialBackoff
@@ -123,6 +130,9 @@ func newConnPool[C pooledConn](
 	return &connPool[C]{
 		vocabulary:     vocabulary,
 		sanitizedURL:   sanitizeEndpointURL(url),
+		url:            url,
+		nodeName:       metrics.URLFingerprint(url),
+		logName:        metrics.NodeLogName("", url),
 		dial:           dial,
 		policy:         policy,
 		connections:    make([]C, 0),
@@ -285,9 +295,10 @@ func (p *connPool[C]) takeExclusive(ctx context.Context, replacing bool) (C, err
 	if !replacing && int(p.slotsHeld.Load())+p.exclusiveDials >= p.maxConnections {
 		p.lock.Unlock()
 		closeConns(dropped)
-		// The endpoint is logged, not put in the error: the error can reach the client.
-		utils.FormatWarning(p.logPrefix()+"every connection carries a subscription, refusing another", nil,
-			utils.LogAttr("endpoint", p.sanitizedURL),
+		// The endpoint is logged, not put in the error: the error can reach the client. At debug:
+		// the subscribe that was refused warns once, with its request's GUID.
+		utils.FormatDebug(p.logPrefix()+"every connection carries a subscription, refusing another",
+			utils.LogAttr("endpoint", p.logName),
 			utils.LogAttr("maxConnections", p.maxConnections),
 		)
 		return none, ErrNoFreeUpstreamConnection
@@ -327,7 +338,7 @@ func (p *connPool[C]) takeExclusive(ctx context.Context, replacing bool) (C, err
 	p.lock.Unlock()
 
 	utils.FormatDebug(p.logPrefix()+"connection added",
-		utils.LogAttr("endpoint", p.sanitizedURL),
+		utils.LogAttr("endpoint", p.logName),
 		utils.LogAttr("totalConnections", total),
 	)
 	return conn, nil
@@ -352,10 +363,10 @@ func (p *connPool[C]) dialReplacement(ctx context.Context) (C, error) {
 		}
 		delay = reconnectDelay(delay, err)
 		utils.FormatDebug(p.logPrefix()+"a restore's dial failed, retrying",
-			utils.LogAttr("endpoint", p.sanitizedURL),
+			utils.LogAttr("endpoint", p.logName),
 			utils.LogAttr("attempt", ladder.Attempt()),
 			utils.LogAttr("next_delay", delay),
-			utils.LogAttr("error", err.Error()),
+			utils.LogAttr("error", p.namedError(err).Error()),
 		)
 		select {
 		case <-ctx.Done():
@@ -413,8 +424,8 @@ func (p *connPool[C]) pickConnectionLocked(ctx context.Context, dialErr error) (
 		}
 		// If we can't create a new connection but have an existing one, use it
 		if found {
-			utils.FormatWarning(p.logPrefix()+"failed to scale up, using existing connection", dialErr,
-				utils.LogAttr("endpoint", p.sanitizedURL),
+			utils.FormatWarning(p.logPrefix()+"failed to scale up, using existing connection", p.namedError(dialErr),
+				utils.LogAttr("endpoint", p.logName),
 				utils.LogAttr("currentConnections", len(p.connections)),
 				utils.LogAttr(p.vocabulary.slotAttr, lowestSlots),
 			)
@@ -504,7 +515,7 @@ func (p *connPool[C]) runDial(ctx context.Context, dial *slotDial[C]) {
 	}
 	if err == nil {
 		utils.FormatInfo(p.logPrefix()+"scaled up",
-			utils.LogAttr("endpoint", p.sanitizedURL),
+			utils.LogAttr("endpoint", p.logName),
 			utils.LogAttr("totalConnections", total),
 			utils.LogAttr("reason", "no connection had room for a new slot"),
 		)
@@ -550,7 +561,7 @@ func (p *connPool[C]) dropUnhealthyLocked() []C {
 		}
 		dropped = append(dropped, conn)
 		utils.FormatDebug(p.logPrefix()+"dropped a dead connection",
-			utils.LogAttr("endpoint", p.sanitizedURL),
+			utils.LogAttr("endpoint", p.logName),
 			utils.LogAttr("remainingConnections", len(kept)),
 		)
 	}
@@ -657,7 +668,7 @@ func (p *connPool[C]) maybeScaleDown() {
 		go func(conns []C) {
 			closeConns(conns)
 			utils.FormatDebug(p.logPrefix()+"scaled down",
-				utils.LogAttr("endpoint", p.sanitizedURL),
+				utils.LogAttr("endpoint", p.logName),
 				utils.LogAttr("removedConnections", len(conns)),
 				utils.LogAttr("remainingConnections", len(kept)),
 			)
@@ -764,10 +775,10 @@ func (p *connPool[C]) reconnectOnFreshLadder(ctx context.Context) error {
 		delay = reconnectDelay(delay, err)
 
 		utils.FormatDebug(p.logPrefix()+"reconnect failed, retrying",
-			utils.LogAttr("endpoint", p.sanitizedURL),
+			utils.LogAttr("endpoint", p.logName),
 			utils.LogAttr("attempt", ladder.Attempt()),
 			utils.LogAttr("next_delay", delay),
-			utils.LogAttr("error", err.Error()),
+			utils.LogAttr("error", p.namedError(err).Error()),
 		)
 
 		select {
@@ -792,7 +803,7 @@ func (p *connPool[C]) reconnectOnSharedLadder(ctx context.Context) error {
 	p.lock.RUnlock()
 
 	utils.FormatDebug(p.logPrefix()+"waiting before reconnect",
-		utils.LogAttr("endpoint", p.sanitizedURL),
+		utils.LogAttr("endpoint", p.logName),
 		utils.LogAttr("backoff", delay),
 	)
 
@@ -839,7 +850,7 @@ func (p *connPool[C]) adoptReconnected(conn C, logAttrs ...utils.Attribute) erro
 
 	utils.FormatInfo(p.logPrefix()+"reconnected successfully",
 		append([]utils.Attribute{
-			utils.LogAttr("endpoint", p.sanitizedURL),
+			utils.LogAttr("endpoint", p.logName),
 			utils.LogAttr("totalConnections", total),
 		}, logAttrs...)...,
 	)
@@ -880,7 +891,7 @@ func (p *connPool[C]) Close() error {
 	closeConns(conns)
 
 	utils.FormatDebug(p.logPrefix()+"closed",
-		utils.LogAttr("endpoint", p.sanitizedURL),
+		utils.LogAttr("endpoint", p.logName),
 		utils.LogAttr("closedConnections", len(conns)),
 	)
 
@@ -902,6 +913,18 @@ func (p *connPool[C]) IsHealthy() bool {
 		}
 	}
 	return false
+}
+
+// nameAs names the pool's node: name as relay_end names it, in the errors the pool logs, and
+// logName in its log lines (subscriptionEndpointNames). The manager calls it before the pool's
+// first dial; a pool it is not called on names the node by its url's fingerprint.
+func (p *connPool[C]) nameAs(name, logName string) {
+	p.nodeName, p.logName = name, logName
+}
+
+// namedError is err with the node named as relay_end names it (common.WithNodeAddressAs).
+func (p *connPool[C]) namedError(err error) error {
+	return common.WithNodeAddressAs(err, p.url, p.nodeName)
 }
 
 // GetEndpoint returns the sanitized endpoint URL

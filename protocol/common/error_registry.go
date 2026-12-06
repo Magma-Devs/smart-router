@@ -173,6 +173,15 @@ type RouterError struct {
 	// transaction we cannot prove undelivered may already be broadcast.
 	MayHaveReachedNode bool
 
+	// WriteAnswerForwarded reports that a write copy's JSON-RPC reply under a status other than a
+	// 2xx, 401, 402, 403 and 429 with this verdict is the node's answer, which goes back as it came
+	// when no copy may have run (rpcsmartrouter's forwardsWriteAnswer, MAG-5232): the caller's
+	// mistake, the node's word on a method, or the chain's own verdict. A verdict without it leaves
+	// that copy one that may have run, a verdict added later included until it is flagged: a throttle, a
+	// verdict that may have reached the node, EIP-1474's generic -32001 and -32002, what the registry
+	// cannot read, and the transaction already known.
+	WriteAnswerForwarded bool
+
 	// Class and Reason are a chain's own verdict's rulebook class and, on C3, its reason (PRD §2.3,
 	// §4.1, §7 Step 1): set where the verdict is registered, on a verdict that one family's table
 	// names and no other router code does, and the class this verdict's flags give (C2 not
@@ -181,7 +190,15 @@ type RouterError struct {
 	// TestFamilyOnlyVerdictsDeclareTheirClass holds both to the router's code.
 	Class  string
 	Reason string
+
+	// chainOwn marks a chain's own verdict, defined in its spec (ChainErrorPolicy, PRD §7 Step 1):
+	// it has no code, so it is itself only under errors.Is, never UNKNOWN_ERROR (code 0) and never
+	// another chain's own verdict.
+	chainOwn bool
 }
+
+// ChainOwn reports whether the verdict is a chain's own, defined in its spec rather than the registry.
+func (le *RouterError) ChainOwn() bool { return le != nil && le.chainOwn }
 
 func (le *RouterError) String() string {
 	return fmt.Sprintf("[%d] %s", le.Code, le.Name)
@@ -195,8 +212,12 @@ func (le *RouterError) Error() string {
 
 // Is implements errors.Is matching by error code.
 // This allows errors.Is(err, RouterErrorSomething) to work when err wraps a RouterError.
+// A chain's own verdict has no code: it matches itself only (chainOwn).
 func (le *RouterError) Is(target error) bool {
 	if t, ok := target.(*RouterError); ok {
+		if le.chainOwn || t.chainOwn {
+			return le == t
+		}
 		return le.Code == t.Code
 	}
 	return false
@@ -957,7 +978,7 @@ func (e *RouterWrappedError) Is(target error) bool {
 		return false
 	}
 	if t, ok := target.(*RouterError); ok {
-		return e.RouterErr.Code == t.Code
+		return e.RouterErr.Is(t)
 	}
 	return false
 }

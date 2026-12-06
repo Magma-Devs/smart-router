@@ -12,7 +12,8 @@ import (
 // "sdk/32", true or null) as raw JSON. Inheritance (DoExpandSpec, MAG-5606) and validation
 // (cmd/specvalidate, MAG-5604) read them; the router's readers act on them through
 // protocol/common's error record and shapes engine. A spec without the section keeps today's
-// behaviour; an older router drops the unknown key.
+// behaviour; an older router drops the unknown key. DoExpandSpec leaves a chain's effective section
+// on the expanded spec (errors_resolve.go).
 
 // ErrorsSchemaVersion is the schema_version this router reads. A section with another version is
 // dropped whole (PRD §2.1).
@@ -75,6 +76,14 @@ type ErrorsSection struct {
 	// schema_version did not decode (UnmarshalJSON).
 	raw       json.RawMessage
 	decodeErr error
+	// refused marks the section the router's boot check put in place of one that failed (Refused).
+	refused bool
+	// effective marks a chain's section merged with its imports' (MergeErrorsSections, PRD §2.5);
+	// graphErrors are what that merge refused, and failedImport the import whose section can't be a
+	// policy (Usable).
+	effective    bool
+	graphErrors  []ErrorsGraphError
+	failedImport string
 }
 
 // UnmarshalJSON decodes a section without ever failing the spec that carries it (PRD §2.1, §5.6): a
@@ -124,14 +133,31 @@ func (s *ErrorsSection) DecodeError() error {
 	return s.decodeErr
 }
 
+// RefusedErrorsSection is what the router's boot check leaves on a chain whose own section, or one it
+// imports, fails validation (PRD §5.6, MAG-5847): the chain runs on the router's own rules, with no
+// rows or shapes of its own and none of its parents'. It is not "no section" (nil), which inherits
+// the parents' rows, so a reader resolving a chain's effective policy (MAG-5606) stops at it.
+func RefusedErrorsSection() *ErrorsSection {
+	return &ErrorsSection{SchemaVersion: ErrorsSchemaVersion, refused: true}
+}
+
+// Refused reports whether this is the section the boot check put in place of a failing one.
+func (s *ErrorsSection) Refused() bool {
+	return s != nil && s.refused
+}
+
 // Readable reports whether the router can read the section: this schema_version, decoded. A spec
 // without a section has nothing to read.
 func (s *ErrorsSection) Readable() bool {
-	return s != nil && s.SchemaVersion == ErrorsSchemaVersion && s.decodeErr == nil
+	return s != nil && !s.refused && s.SchemaVersion == ErrorsSchemaVersion && s.decodeErr == nil
 }
 
-// Inherits reports whether the section takes its parents' rows: the default, and a nil section's.
+// Inherits reports whether the section takes its parents' rows: the default, and a nil section's. A
+// refused section takes nothing.
 func (s *ErrorsSection) Inherits() bool {
+	if s.Refused() {
+		return false
+	}
 	return s == nil || s.Inherit == nil || *s.Inherit
 }
 

@@ -105,8 +105,9 @@ type ResultsSummary struct {
 	SlotAlreadyUsed bool
 	// NotFoundAnswers counts the node errors that answer a single read with a not-found the
 	// not-found rule treats as the answer (rulebook R-F): bitcoind's -5 transaction and block
-	// not-found (common.IsNotFoundAnswer, MAG-4448) and a null Sui transaction looked up by its
-	// digest (common.RelayResult.IsNotFoundAnswer, MAG-4909 R23). The policy asks one more provider
+	// not-found (common.IsNotFoundAnswer, MAG-4448), a null Sui transaction looked up by its digest
+	// (MAG-4909 R23) and a JSON-RPC null for a block named by its number (MAG-5933), the last
+	// two flagged by their sender (common.RelayResult.IsNotFoundAnswer). The policy asks one more provider
 	// after the first, then stops.
 	NotFoundAnswers int
 }
@@ -166,8 +167,10 @@ type DecisionInput struct {
 	// Pinned is true when the request is a strict pin (PinnedByDirectives): router-stickiness, or
 	// router-select-provider without router-select-provider-allow-retry: true. A pinned request is
 	// answered by that upstream or not at all: Decide never retries or hedges it on another one
-	// (MAG-2280, MAG-4123). A router-select-provider sent with the allow-retry header is not Pinned
-	// and keeps its failover (MAG-5711).
+	// (MAG-2280, MAG-4123). A sticky request for a method the session's provider has no url for in
+	// its config is answered by the one provider selection hands it to, or not at all (MAG-5857). A
+	// router-select-provider sent with the allow-retry header is not Pinned and keeps its failover
+	// (MAG-5711).
 	Pinned bool
 	// AttemptsInFlight is how many of the request's attempts are still out: dispatched and not yet
 	// released (UsedProviders.CurrentlyUsed). Once one attempt has answered not-found, an attempt
