@@ -971,7 +971,35 @@ func (m *SmartRouterMetricsManager) SetEndpointLatestBlock(spec, apiInterface, e
 // part of it is exported. /debug/endpoint-state shows it beside each endpoint, on a router run
 // with its debug server.
 func URLFingerprint(rawURL string) string {
-	return utils.Digest(rawURL, 4)
+	return common.URLFingerprint(rawURL)
+}
+
+// NodeLogName names a node url in a log line: its provider's name and its fingerprint
+// (URLFingerprint), as "node-a/7b58e34d", or the fingerprint alone when name is empty. It holds
+// nothing of the url itself, and the fingerprint joins the line to the url's per-url series.
+func NodeLogName(name, rawURL string) string {
+	if name == "" {
+		return URLFingerprint(rawURL)
+	}
+	return name + "/" + URLFingerprint(rawURL)
+}
+
+// NodeText is text with the node at rawURL named as NodeError names it in an error's text.
+func NodeText(text, name, rawURL string) string {
+	if name == "" {
+		name = URLFingerprint(rawURL)
+	}
+	return common.RedactNodeAddressAs(text, rawURL, name)
+}
+
+// NodeError is err with the node at rawURL named in its text as relay_end names an upstream: the
+// url's host as its provider's name, or as the url's fingerprint when name is empty, and an IP
+// address as [address] (common.WithNodeAddressAs). errors.Is and errors.As still reach err.
+func NodeError(err error, name, rawURL string) error {
+	if name == "" {
+		name = URLFingerprint(rawURL)
+	}
+	return common.WithNodeAddressAs(err, rawURL, name)
 }
 
 // RegisterEndpointInternalPath records the spec path a registered url serves ("/v2", or "" for

@@ -461,16 +461,21 @@ func TestForwardSubscriptionReplies_StopsWhenClientGone(t *testing.T) {
 	require.Equal(t, []byte("one"), receiveWithin(t, payloads))
 	cancel() // client disconnects with "two" still queued and nobody reading
 
-	select {
-	case _, open := <-payloads:
-		// Either the queued message lands first or the channel is already closed;
-		// both are fine. What matters is that the goroutine finished.
-		if open {
-			_, open = <-payloads
-			require.False(t, open, "forwarder must close its channel once the client is gone")
+	// Nobody reads once the client is gone, so the test only looks, never waits on a receive: a
+	// waiting receive is a reader, the forwarder may hand it "two", and it then waits on replies,
+	// which only the manager's teardown closes.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		select {
+		case payload, open := <-payloads:
+			require.False(t, open, "the forwarder sent %q after the client was gone", payload)
+			return
+		default:
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("forwarder is still parked on a send nobody will read")
+		if time.Now().After(deadline) {
+			t.Fatal("forwarder is still parked on a send nobody will read")
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
 

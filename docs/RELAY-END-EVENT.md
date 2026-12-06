@@ -14,7 +14,28 @@ contract for `schema` 2.
   (`utils.RedactSecrets`) and are capped at 512 bytes plus the `...truncated...` marker, which
   replaces the middle of a longer text. A gRPC call that never reached its node, and a gRPC
   subscription that could not start, write the node's address as `[address]`
-  (`common.RedactNodeAddress`); `upstream` names the node by provider.
+  (`common.RedactNodeAddress`); `upstream` names the node by provider. Any other error of a relay
+  or of a WebSocket subscribe or unsubscribe writes the node's host as `upstream` names the node,
+  and an IP address as `[address]` (`common.RedactNodeAddressAs`): `lookup node-a: no such host`.
+  The reply to a relay no node answered (`no answer from upstream: …`) names only the kind of
+  failure, never the node (MAG-5200).
+- **Log lines.** Every log line that names a node url writes it, in its `endpoint` field or in a
+  field named for it (`endpoints`, `endpointURL`, `newEndpoint`), as its provider name and the url's
+  fingerprint (`metrics.NodeLogName`): `node-a/7b58e34d`, or the
+  fingerprint alone where the line has no provider name: a chain tracker's lines (one tracker polls
+  a url for every provider that lists it), a direct connection's lines, an endpoint's health
+  lines, the node-url checks of `common`, and a url with no provider name. The relay lines that
+  name the provider alone (`direct RPC relay failed in goroutine` and the others keyed by the
+  session) write its name: `node-a`. The fingerprint is the `url` label of the url's per-url series
+  (`metrics.URLFingerprint`). The `config_effective` event lists each provider's urls by the same
+  fingerprint (`providers[].urls[].fingerprint`), which maps a line's `endpoint` to its provider
+  and url. An error such a line logs names the node as `relay_end` does: its host is written as
+  the provider name, or as the fingerprint where the line has none, and an IP address as
+  `[address]` (`metrics.NodeError`).
+- **Spans.** A sender's client span names the node as its log lines do: `net.peer.name` holds the
+  node's log name, and the error it records names the node as `relay_end` does. A span records
+  the url's scheme (`http.scheme`) and port (`net.peer.port`), and no other part of it: no
+  `http.url`.
 
 ```json
 {"level":"info","event":"relay_end","schema":2,"GUID":"7003","stateful":true,"method":"eth_sendRawTransaction","api_interface":"jsonrpc","selection":"stateful","outcome":"ok","stop_reason":"Success","served_by":"node-b","status":200,"has_reply":true,"error_code":"","error":"","latency_ms":305,"is_batch":false,"request_bytes":304,"reply_bytes":102,"tx_hash":"0x2620d49b3fa2ff073b49bce2b5f0382521afd075691e695251929cd67be4f460","attempts":[{"upstream":"node-a","outcome":"node_error","error_code":"CHAIN_NONCE_TOO_LOW","message":"nonce too low: next nonce 7, tx nonce 6","node_code":-32000,"latency_ms":2,"returned_to_client":false},{"upstream":"node-b","outcome":"ok","error_code":"","message":"","latency_ms":304,"returned_to_client":true}],"time":1792323767487910421,"message":"relay_end"}
@@ -224,7 +245,9 @@ For `no_answer`, `rejected_before_dispatch` and `router_error`, the first rule t
 A WebSocket subscribe, unsubscribe or unsubscribe-all frame, and the open of a gRPC server stream,
 is a relay too: it is a request a client waits on, and Substrate's submit-and-watch methods submit
 a transaction through one. Its event has `selection` `subscription`, `stateful` from the spec like
-any relay, and its fields from what the subscription manager did:
+any relay, and its fields from what the subscription manager did. The subscription a WebSocket
+subscribe or a gRPC server stream opens or joins has an event of its own when it ends,
+[`subscription_end`](SUBSCRIPTION-END-EVENT.md), which carries this event's `GUID`:
 
 | The manager | `outcome` | `served_by` | `attempts` |
 | --- | --- | --- | --- |
@@ -248,7 +271,8 @@ or a binary body the method's input message does not read, or a method that is n
 server-streaming).
 
 The upstream is named by provider, as on every relay; the manager picks it by node URL, which may
-carry a credential. The messages a subscription pushes afterwards, and a subscription restored after
+carry a credential. A node URL the manager holds no provider name for is named by its fingerprint,
+the `url` label of its per-url metrics (the first 8 hex digits of the URL's sha256). The messages a subscription pushes afterwards, and a subscription restored after
 its upstream connection drops, write no event.
 
 ## Reading one request's event

@@ -552,6 +552,24 @@ func (rpcss *RPCSmartRouterServer) buildRelayEnd(ctx context.Context, in relayEn
 // (a cache hit) follow. Within one upstream, results pair in the header's order: protocol errors,
 // node errors, successes.
 func relayEndAttemptsOf(dispatched []routersession.Dispatch, start time.Time, successes []common.RelayResult, nodeErrors, protocolErrors []relaycore.RelayError, ranOutOfRoad bool, logged func(string) string) relayEndAttempts {
+	// A read its first upstream answered, the common relay, is one attempt: one success and no error,
+	// sent to that upstream or served from the cache. It is the attempt the pairing below makes,
+	// without the index the pairing builds.
+	if len(successes) == 1 && len(nodeErrors) == 0 && len(protocolErrors) == 0 && len(dispatched) <= 1 {
+		attempt := relayEndSuccessAttempt(&successes[0])
+		if len(dispatched) == 0 {
+			return relayEndAttempts{attempt}
+		}
+		if dispatched[0].Provider == attempt.upstream {
+			attempt.sentAs(dispatched[0], start)
+			return relayEndAttempts{attempt}
+		}
+	}
+	return relayEndAttemptsPaired(dispatched, start, successes, nodeErrors, protocolErrors, ranOutOfRoad, logged)
+}
+
+// relayEndAttemptsPaired is relayEndAttemptsOf for any shape of relay.
+func relayEndAttemptsPaired(dispatched []routersession.Dispatch, start time.Time, successes []common.RelayResult, nodeErrors, protocolErrors []relaycore.RelayError, ranOutOfRoad bool, logged func(string) string) relayEndAttempts {
 	recorded := make([]relayEndAttempt, 0, len(successes)+len(nodeErrors)+len(protocolErrors))
 	for i := range protocolErrors {
 		recorded = append(recorded, relayEndProtocolErrorAttempt(protocolErrors[i], ranOutOfRoad, logged))
@@ -560,13 +578,7 @@ func relayEndAttemptsOf(dispatched []routersession.Dispatch, start time.Time, su
 		recorded = append(recorded, relayEndNodeErrorAttempt(nodeErrors[i], logged))
 	}
 	for i := range successes {
-		recorded = append(recorded, relayEndAttempt{
-			upstream:   relayEndUpstream(&successes[i]),
-			outcome:    attemptOutcomeOK,
-			latency:    successes[i].AttemptLatency,
-			reply:      successes[i].Reply,
-			statusCode: successes[i].StatusCode,
-		})
+		recorded = append(recorded, relayEndSuccessAttempt(&successes[i]))
 	}
 
 	byUpstream := make(map[string][]int, len(recorded))
@@ -590,10 +602,7 @@ func relayEndAttemptsOf(dispatched []routersession.Dispatch, start time.Time, su
 		// A session taken for an attempt the router never sent carries no send: the request did not
 		// go out in that batch, at that time, or to an upstream the consistency check passed over.
 		if attempt.outcome != attemptOutcomeNotSent {
-			attempt.sent = true
-			attempt.batch = dispatch.Batch
-			attempt.sentAfter = max(dispatch.At.Sub(start), 0)
-			attempt.staleFallback = dispatch.StaleFallback
+			attempt.sentAs(dispatch, start)
 		}
 		attempts = append(attempts, attempt)
 	}
@@ -603,6 +612,26 @@ func relayEndAttemptsOf(dispatched []routersession.Dispatch, start time.Time, su
 		}
 	}
 	return attempts
+}
+
+// relayEndSuccessAttempt is the attempt a success records.
+func relayEndSuccessAttempt(success *common.RelayResult) relayEndAttempt {
+	return relayEndAttempt{
+		upstream:   relayEndUpstream(success),
+		outcome:    attemptOutcomeOK,
+		latency:    success.AttemptLatency,
+		reply:      success.Reply,
+		statusCode: success.StatusCode,
+	}
+}
+
+// sentAs records the dispatch the attempt went out as: its batch, when it went out, measured from
+// start, and whether it was a stale fallback.
+func (a *relayEndAttempt) sentAs(dispatch routersession.Dispatch, start time.Time) {
+	a.sent = true
+	a.batch = dispatch.Batch
+	a.sentAfter = max(dispatch.At.Sub(start), 0)
+	a.staleFallback = dispatch.StaleFallback
 }
 
 // readWriteOutcomes fills each answered attempt's write_outcome when the request is its chain's
