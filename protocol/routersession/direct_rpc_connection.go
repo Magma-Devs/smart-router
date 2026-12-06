@@ -1534,7 +1534,7 @@ func (g *GRPCDirectRPCConnection) initialize(ctx context.Context) error {
 	//	                which delays failover for all of them.
 	connector, err := newConnector(g.connectorCtx, ctx, 10, connectorNodeUrl)
 	if err != nil {
-		return g.logNodeError(utils.FormatError, "failed to create gRPC connector", err)
+		return utils.FormatErrorSilent("failed to create gRPC connector", err)
 	}
 
 	// Publish under connMu: this write is serialized against other initializers by
@@ -1559,7 +1559,7 @@ func (g *GRPCDirectRPCConnection) initialize(ctx context.Context) error {
 	// an unsynchronized pointer write to a field getMethodDescriptor and
 	// GetCachedMethodDescriptor read without holding initMu.
 
-	utils.FormatInfo("gRPC direct connection initialized",
+	utils.FormatDebug("gRPC direct connection initialized",
 		utils.LogAttr("endpoint", g.logName()),
 		utils.LogAttr("tls", parsedURL.Scheme == "grpcs"))
 
@@ -1738,7 +1738,7 @@ func (g *GRPCDirectRPCConnection) warmDescriptorCache() {
 		g.resolver.publishServiceResolution(service, resolution, serviceDescriptor, err)
 	}
 
-	utils.FormatInfo("gRPC descriptor cache warmed",
+	utils.FormatDebug("gRPC descriptor cache warmed",
 		utils.LogAttr("services", warmed),
 		utils.LogAttr("methods", methods),
 		utils.LogAttr("alreadyResolving", skipped),
@@ -1786,7 +1786,7 @@ func (g *GRPCDirectRPCConnection) keepWarmSnapshot(source grpcurl.DescriptorSour
 		return
 	}
 	g.snapshot = snapshot
-	utils.FormatInfo("gRPC reflection snapshot taken with the warm-up",
+	utils.FormatDebug("gRPC reflection snapshot taken with the warm-up",
 		utils.LogAttr("services", len(snapshot.Services)),
 		utils.LogAttr("complete", snapshot.Complete),
 		utils.LogAttr("endpoint", g.logName()))

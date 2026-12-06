@@ -182,19 +182,25 @@ func NewConsumerWebsocketManager(options ConsumerWebsocketManagerOptions) *Consu
 // (failedRelayReplyFor), without its status and headers, which a frame does not have. relayResult
 // is nil for a request that failed before it was relayed. nil when the reply is empty, so no empty
 // frame is sent.
-func (cwm *ConsumerWebsocketManager) failedFrame(relayResult *common.RelayResult, err error, msgSeed string, request []byte, loggedRequest string, timeTaken time.Duration) []byte {
+func (cwm *ConsumerWebsocketManager) failedFrame(relayResult *common.RelayResult, err error, msgSeed string, request []byte, timeTaken time.Duration) []byte {
 	failed := failedRelayReplyFor(relayResult, err, msgSeed, request, cwm.failedRelay, cwm.rpcConsumerLogs)
 	// Every failed frame writes its failure line, the listener's own answers too (a parse error, a
 	// method the spec does not declare), as the frame loop always has: unlike the HTTP handlers. A
 	// batch the chain refuses is the client's request, not a failure, and writes none, as before
 	// and as on POST.
 	if !errors.Is(err, rpcInterfaceMessages.ErrJsonrpcBatchRefused) {
-		cwm.rpcConsumerLogs.LogRequestAndResponse(cwm.apiInterface+" ws msg", true, "ws", cwm.websocketConn.LocalAddr().String(), loggedRequest, loggedReply(string(failed.body)), msgSeed, timeTaken, err)
+		cwm.rpcConsumerLogs.LogRequestAndResponse(cwm.apiInterface+" ws msg", true, "ws", cwm.websocketConn.LocalAddr().String(), cwm.frameForLog(request), loggedReply(string(failed.body)), msgSeed, timeTaken, err)
 	}
 	if len(failed.body) == 0 {
 		return nil
 	}
 	return failed.body
+}
+
+// frameForLog is a request frame as its log lines print it: cut unless --debug-relays
+// (relayBodyForLog). The frame loop builds it only for a line that is written.
+func (cwm *ConsumerWebsocketManager) frameForLog(frame []byte) string {
+	return relayBodyForLog(string(frame), cwm.cmdFlags.DebugRelays)
 }
 
 // handleRateLimitReached builds the reply to a frame refused by the rate limit. Like every other
@@ -356,14 +362,17 @@ func runWebsocketWriter(ctx, webSocketCtx context.Context, conn websocketFrameWr
 
 // enqueueWebsocketFrame hands a frame to the writer goroutine, but gives up as soon as
 // ctx (server shutdown) or webSocketCtx (per-connection cleanup) cancels or the writer
-// is gone: a plain send would park the caller for good.
-func enqueueWebsocketFrame(ctx, webSocketCtx context.Context, writerDone <-chan struct{}, frames chan<- webSocketMsgWithType, msg webSocketMsgWithType) {
+// is gone: a plain send would park the caller for good. It reports whether the writer
+// took the frame.
+func enqueueWebsocketFrame(ctx, webSocketCtx context.Context, writerDone <-chan struct{}, frames chan<- webSocketMsgWithType, msg webSocketMsgWithType) bool {
 	select {
 	case frames <- msg:
+		return true
 	case <-ctx.Done():
 	case <-webSocketCtx.Done():
 	case <-writerDone:
 	}
+	return false
 }
 
 func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
@@ -398,6 +407,17 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 	webSocketCtx = utils.WithUniqueIdentifier(webSocketCtx, guid)
 	webSocketCtx = utils.WithConnectionIdentifier(webSocketCtx, guid)
 	utils.FormatDebug("consumer websocket manager started", utils.LogAttr("GUID", webSocketCtx))
+	// What the connection's connection_end event reports. The read loop sets these four on its one
+	// way out, as the read fails: what it sends the client after that says nothing about why the
+	// connection ended. Every other goroutine records on endState.
+	endState := &connectionEndState{start: time.Now()}
+	connectionCustomer, _ := websocketConn.Locals(CustomerIDHeader).(string)
+	var (
+		readLoopEnded bool
+		readErr       error
+		shuttingDown  bool
+		writeFailed   bool
+	)
 	defer func() {
 		// The connection is over. Release every subscription this client still holds
 		// right here, synchronously: reply channels close and the forwarder goroutines
@@ -416,13 +436,17 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 		// can land on a released conn. websocketWriteTimeout bounds the wait.
 		<-writerDone
 		utils.FormatDebug("consumer websocket manager stopped", utils.LogAttr("GUID", webSocketCtx))
+		// This deferred function is the handler's one way out, a panic's too, which is what makes
+		// the event exactly once.
+		reason, code := connectionCloseOf(readLoopEnded, readErr, endState.routerClosed.Load(), shuttingDown, writeFailed)
+		cwm.emitConnectionEnd(guid, connectionCustomer, endState, reason, code)
 	}()
 
-	sendWS := func(msg webSocketMsgWithType) {
-		enqueueWebsocketFrame(ctx, webSocketCtx, writerDone, websocketConnWriteChan, msg)
+	sendWS := func(msg webSocketMsgWithType) bool {
+		return enqueueWebsocketFrame(ctx, webSocketCtx, writerDone, websocketConnWriteChan, msg)
 	}
 
-	go runWebsocketWriter(ctx, webSocketCtx, cwm.websocketConn, websocketConnWriteChan, writerDone)
+	go runWebsocketWriter(ctx, webSocketCtx, connectionEndFrameWriter{websocketFrameWriter: cwm.websocketConn, state: endState}, websocketConnWriteChan, writerDone)
 
 	// set up a routine to check for rate limits or idle time
 	idleFor := atomic.Int64{}
@@ -461,6 +485,7 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 						// and so woke the read loop for us; the keep-alive ping means the connection is
 						// never silent, so that backstop is gone and nothing else would ever free the
 						// handler goroutine, its read buffer or the per-IP limiter slot (MAG-3722).
+						endState.closedByRouter(connectionCloseIdle, websocket.CloseNormalClosure)
 						sendWS(webSocketMsgWithType{
 							messageType: websocket.CloseMessage,
 							msg:         websocket.FormatCloseMessage(websocket.CloseNormalClosure, fmt.Sprintf("Connection idle for too long, closing connection. Idle time: %d", idleDuration)),
@@ -493,6 +518,7 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 		utils.FormatTrace("listening for new message from the websocket")
 
 		if messageType, msg, err = websocketConn.ReadMessage(); err != nil {
+			readLoopEnded, readErr, shuttingDown, writeFailed = true, err, ctx.Err() != nil, endState.writeFailed.Load()
 			utils.FormatTrace("error reading msg from the websocket, probably websocket was closed by the user", utils.LogAttr("err", err))
 			formatterMsg := logger.AnalyzeWebSocketErrorAndGetFormattedMessage(websocketConn.LocalAddr().String(), err, guidString, relayBodyForLog(string(msg), cwm.cmdFlags.DebugRelays), cwm.apiInterface, time.Since(startTime))
 			if formatterMsg != nil {
@@ -500,6 +526,7 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 			}
 			break
 		}
+		endState.frames.Add(1)
 
 		// Each frame is a relay of its own, with its own GUID: its log lines, its relay_end and the
 		// error ID its client reads (Error_GUID) all carry it, so a connection's relays are told apart
@@ -513,6 +540,7 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 		currentRequestsPerSecond := requestsPerSecond.Add(1)
 		if (cwm.headerRateLimit > 0 && currentRequestsPerSecond > cwm.headerRateLimit) ||
 			(wsRateLimit > 0 && currentRequestsPerSecond > uint64(wsRateLimit)) {
+			endState.rateLimited.Add(1)
 			rateLimitResponse, err := cwm.handleRateLimitReached(msg)
 			if err == nil && len(rateLimitResponse) > 0 {
 				sendWS(webSocketMsgWithType{messageType: messageType, msg: rateLimitResponse})
@@ -531,14 +559,14 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 
 		userIp := websocketConn.RemoteAddr().String()
 
-		logFormattedMsg := relayBodyForLog(string(msg), cwm.cmdFlags.DebugRelays)
-
-		utils.FormatDebug("ws in <<<",
-			utils.LogAttr("seed", msgSeed),
-			utils.LogAttr("GUID", frameCtx),
-			utils.LogAttr("msg", logFormattedMsg),
-			utils.LogAttr("dappID", dappID),
-		)
+		if utils.IsDebugEnabled() {
+			utils.FormatDebug("ws in <<<",
+				utils.LogAttr("seed", msgSeed),
+				utils.LogAttr("GUID", frameCtx),
+				utils.LogAttr("msg", cwm.frameForLog(msg)),
+				utils.LogAttr("dappID", dappID),
+			)
+		}
 
 		metricsData := metrics.NewRelayAnalytics(dappID, cwm.chainId, cwm.apiInterface)
 		metricsData.Origin = origin
@@ -552,7 +580,7 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 				reporter.ReportRejectedRelay(frameCtx, parseStart, dappID, err)
 			}
 			// The same answer the POST handler gives the same request (failedFrame).
-			if frame := cwm.failedFrame(nil, err, msgSeed, msg, logFormattedMsg, time.Since(startTime)); frame != nil {
+			if frame := cwm.failedFrame(nil, err, msgSeed, msg, time.Since(startTime)); frame != nil {
 				sendWS(webSocketMsgWithType{messageType: messageType, msg: frame})
 			}
 			continue
@@ -576,7 +604,7 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 						sendWS(webSocketMsgWithType{messageType: messageType, msg: msgData})
 					} else {
 						// Send formatted error so client gets feedback (e.g. upstream timeout)
-						formatterMsg := logger.AnalyzeWebSocketErrorAndGetFormattedMessage(websocketConn.LocalAddr().String(), err, msgSeed, logFormattedMsg, cwm.apiInterface, time.Since(startTime))
+						formatterMsg := logger.AnalyzeWebSocketErrorAndGetFormattedMessage(websocketConn.LocalAddr().String(), err, msgSeed, cwm.frameForLog(msg), cwm.apiInterface, time.Since(startTime))
 						if formatterMsg != nil {
 							sendWS(webSocketMsgWithType{messageType: messageType, msg: formatterMsg})
 						}
@@ -627,7 +655,7 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 				if err != nil {
 					// The node's own answer as is, or the router's error under the caller's id
 					// (MAG-4478): the answer the POST handler gives the same request.
-					if frame := cwm.failedFrame(relayResult, err, msgSeed, msg, logFormattedMsg, time.Since(startTime)); frame != nil {
+					if frame := cwm.failedFrame(relayResult, err, msgSeed, msg, time.Since(startTime)); frame != nil {
 						sendWS(webSocketMsgWithType{messageType: messageType, msg: frame})
 					}
 				} else if relayResultReply := relayResult.GetReply(); relayResultReply != nil {
@@ -665,7 +693,7 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 				utils.LogAttr("params", protocolMessage.GetRPCMessage().GetParams()),
 			)
 
-			formatterMsg := logger.AnalyzeWebSocketErrorAndGetFormattedMessage(websocketConn.LocalAddr().String(), utils.FormatError("could not start subscription", err), msgSeed, logFormattedMsg, cwm.apiInterface, time.Since(startTime))
+			formatterMsg := logger.AnalyzeWebSocketErrorAndGetFormattedMessage(websocketConn.LocalAddr().String(), utils.FormatError("could not start subscription", err), msgSeed, cwm.frameForLog(msg), cwm.apiInterface, time.Since(startTime))
 			if formatterMsg != nil {
 				sendWS(webSocketMsgWithType{messageType: messageType, msg: formatterMsg}) // No need to use outputFormatter here since we are sending an error
 				continue
@@ -684,6 +712,8 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 			continue
 		}
 
+		endState.subscriptions.Add(1)
+
 		// Snapshot the populated RelayMetrics fields for per-delivery
 		// emits. The start-of-subscription emit below races with the
 		// per-message emits on the same pointer (AddMetricForWebSocket
@@ -692,6 +722,9 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 		subscriptionFields := *metricsData
 
 		if subscriptionMsgsChan != nil { // if == nil, it means that we already have an active subscription running on this query
+			// The pushes go out as the kind of frame the subscribe came as. Read here, in the read
+			// loop's goroutine: messageType is the loop's own variable, which its next read writes.
+			pushMessageType := messageType
 			go func() {
 				utils.FormatTrace("created go routine for new websocketSubMsgsChan",
 					utils.LogAttr("GUID", frameCtx),
@@ -702,7 +735,9 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 
 				for subscriptionMsgReply := range subscriptionMsgsChan {
 					idleFor.Store(time.Now().Unix())
-					sendWS(webSocketMsgWithType{messageType: messageType, msg: outputFormatter(subscriptionMsgReply.Data)})
+					if sendWS(webSocketMsgWithType{messageType: pushMessageType, msg: outputFormatter(subscriptionMsgReply.Data)}) {
+						endState.pushes.Add(1)
+					}
 					// Per-delivery emission. The originating subscribe is
 					// billed at the spec CU under its real method; each
 					// pushed notification is its own operation charged at
@@ -736,6 +771,7 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 						utils.LogAttr("userIp", userIp),
 						utils.LogAttr("reason", endErr.Error()),
 					)
+					endState.closedByRouter(subscriptionEndClose(endErr), websocket.CloseTryAgainLater)
 					sendWS(webSocketMsgWithType{
 						messageType: websocket.CloseMessage,
 						msg:         websocket.FormatCloseMessage(websocket.CloseTryAgainLater, endErr.Error()),
@@ -752,7 +788,11 @@ func (cwm *ConsumerWebsocketManager) ListenToMessages(ctx context.Context) {
 
 			sendWS(webSocketMsgWithType{messageType: messageType, msg: reply.Data})
 
-			logger.LogRequestAndResponse("jsonrpc ws msg", false, "ws", websocketConn.LocalAddr().String(), string(msg), string(reply.Data), msgSeed, time.Since(startTime), nil)
+			// A success is written at debug only (LogRequestAndResponse): the frame and the reply
+			// are copied into strings for a line that is written.
+			if utils.IsDebugEnabled() {
+				logger.LogRequestAndResponse("jsonrpc ws msg", false, "ws", websocketConn.LocalAddr().String(), string(msg), string(reply.Data), msgSeed, time.Since(startTime), nil)
+			}
 		}
 	}
 }
