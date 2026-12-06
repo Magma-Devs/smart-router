@@ -57,7 +57,9 @@ backup-providers:
 Cross-validation fans a single request out to **N providers in parallel**, hashes each
 successful response (`SHA256(reply.data)`), and only returns an answer once a **quorum** of
 providers agree on the same hash. It defends against a single compromised or buggy provider
-returning a wrong-but-well-formed answer. It is intended for **read** methods.
+returning a wrong-but-well-formed answer. It is intended for **read** methods. When no hash
+reaches the quorum, a reply that enough providers contain in full still forms one — see
+[Replies that differ in shape](#replies-that-differ-in-shape).
 
 Cross-validation can be turned on two ways, which compose via `clamp(caller, floor, cap)`:
 
@@ -213,8 +215,8 @@ without debug mode:
 | --- | --- |
 | `router-cross-validation-status` | `success` or `failed`. |
 | `router-cross-validation-all-providers` | All providers queried (comma-separated). |
-| `router-cross-validation-agreeing-providers` | Providers whose response matched the consensus. |
-| `router-cross-validation-disagreeing-providers` | Providers whose **received** response dissented (node/protocol errors and hash-divergent responses; on a quorum failure, every successful provider, since there is no consensus to agree with). Empty means "everyone we heard from agreed" — a provider the router did not hear from is listed as *pending*, never silently dropped (MAG-2187). |
+| `router-cross-validation-agreeing-providers` | Providers whose response agrees with the delivered reply: the same hash, or the same values wherever both carry one (see [Replies that differ in shape](#replies-that-differ-in-shape)). |
+| `router-cross-validation-disagreeing-providers` | Providers whose **received** response dissented (node/protocol errors, and responses that conflict with the delivered reply or are a hollow version of it; on a quorum failure, every successful provider, since there is no consensus to agree with). Empty means "everyone we heard from agreed" — a provider the router did not hear from is listed as *pending*, never silently dropped (MAG-2187). |
 | `router-cross-validation-pending-providers` | Providers queried but whose response had not arrived when the reply was built (the quorum early-exit does not wait for stragglers). Their late responses are still compared against the consensus asynchronously — see [Straggler behavior](#straggler-behavior). |
 | `router-cross-validation-failure-reason` | On failure only — a stable enum (below). |
 | `router-cross-validation-plurality-size` | On failure only — how many providers returned the most common response (`0` when no non-empty response arrived). Nil/empty replies never count. Says who came closest, not who was right: a plurality below the agreement threshold is not a consensus, which is why `disagreeing-providers` still lists every successful provider (MAG-2192). |
@@ -253,7 +255,9 @@ a blocked provider is re-admitted, or a provider reaches the block the request n
 ### Outlier behavior
 
 There is **no separate "outlier detection" step** for responses — an outlier is simply *a
-successful response whose `SHA256(reply.data)` differs from the reached consensus hash*. The
+successful response that disagrees with the delivered reply*: it holds a different value where
+both carry one, or it is a hollow version of it (see
+[Replies that differ in shape](#replies-that-differ-in-shape)). The
 quorum computation buckets every response by hash and the largest qualifying bucket wins; an
 outlier forms its own bucket-of-one and **loses the vote**. The outlier never becomes the
 returned answer, and it is **not removed by a detect-then-filter pass** — it is minority-loses,
@@ -281,6 +285,54 @@ actually reached on a deterministic method:
 
 So a single divergent provider is observed and outvoted **when enough providers still agree**;
 under a strict (unanimous) policy it instead causes a quorum failure.
+
+### Replies that differ in shape
+
+Providers of one chain do not always send the same fields. Some add a field to a standard
+reply (a `blockTimestamp` on every transaction of a full block) that others leave out. The data
+is the same and the hashes are not.
+
+The router compares in two steps:
+
+1. **By hash.** A hash that reaches the quorum wins, and nothing below applies.
+2. **By containment**, only when no hash reaches the quorum. **A reply wins when enough
+   providers sent everything in it**: each of them carries every value of that reply, at the
+   same path, with the same literal, and may carry more. The providers that contain the reply
+   are its votes, held to `agreement-threshold`, `min-groups` and `per-group-quorum` exactly
+   like a hash's votes.
+
+The delivered reply is one provider's bytes, unchanged, and every value in it was sent by each
+provider counted. A field only some providers send is delivered only when a hash quorum carries
+it.
+
+| Two replies | Outcome |
+| --- | --- |
+| One adds a field the other does not send | The reply without it wins |
+| A value both carry differs (numbers compare by literal, as in the hash) | No agreement |
+| Arrays of different lengths, or a value of another type (`null` is a value) | No agreement |
+| Each adds a field of its own | No agreement: neither contains the other |
+| One is under 75% of the other, counted in values (an empty or header-only result) | No agreement |
+| Two replies that each reach the quorum contradict each other, or tie on size and votes | No agreement |
+| Either is over 8 MiB, or not a single JSON value | Compared by hash only |
+
+Among the replies that reach the quorum this way, the one with the most values wins. It ranks
+below a hash quorum and above the empty-reply fallback.
+
+**Who agrees.** `agreeing-providers`, `disagreeing-providers`, the mismatch counter, the
+compliance record and the straggler outcomes share one rule: a provider agrees when its reply
+has the same hash as the delivered one, or holds no conflicting value and neither reply is under
+75% of the other. So a provider that adds a field, or leaves one out, is not an outlier. Only
+providers that contain the whole delivered reply count toward the quorum.
+
+**What it leaves behind.**
+
+- `smartrouter_cross_validation_contained_agreement_total{spec, apiInterface, method}` counts
+  the requests decided this way.
+- The log line `cross-validation agreed on a contained reply` names up to five field paths the
+  fuller replies carry (`result.transactions[*].blockTimestamp`), with array indices collapsed
+  and no values.
+- On a `no-agreement` failure, `cross-validation replies differ` names the first conflicting
+  path of the two most common replies, and the fields only one of them carries.
 
 ### Straggler behavior
 
@@ -338,7 +390,7 @@ One row per recorded comparison outcome, oldest first:
 | `RequestID` | the `Router-Guid` response header value — **not** `/debug/logs`' `request_id`, which is the caller's `X-Request-Id` |
 | `Method`, `ProviderAddress`, `ProviderGroup`, `Finality` | who dissented, on what, in which group, at which finality. `Method` is named as `relay_end` names it: without its leading slash, capped at 256 characters, and `Default-REDACTED` for an unlisted api the request named by URL |
 | `Outcome` | `disagreed` at reply time; any straggler outcome on the async path |
-| `ConsensusHash`, `OutlierHash` | full 32-byte hex; the log's short form is a prefix. `OutlierHash` is the provider's own hash — equal to `ConsensusHash` on an agreed straggler, and `""` when nothing was hashed (`node-error` / `protocol-error` / `not-received`) |
+| `ConsensusHash`, `OutlierHash` | full 32-byte hex; the log's short form is a prefix. `OutlierHash` is the provider's own hash — on an agreed straggler it equals `ConsensusHash`, or differs from it when the reply agrees by content (see [Replies that differ in shape](#replies-that-differ-in-shape)), and `""` when nothing was hashed (`node-error` / `protocol-error` / `not-received`) |
 | `MismatchCounted` | whether **this** row is the one that incremented `smartrouter_cross_validation_mismatch_total`, making the counter's once-per-distinct-group dedup visible rather than implicit |
 
 Every straggler resolution is recorded, not only dissent: an `agreed` row is the positive control a
@@ -376,8 +428,9 @@ The record carries digests and metadata only, **never** a request or response bo
 | `agreementThreshold`, `maxParticipants`, `minGroups` | the policy **as resolved for this request**, not whatever the config says when the record is later read |
 | `status`, `failureReason` | `success` or `failed`; the closed failure-reason enum on failure |
 | `servedDigest` | which answer was served — empty on failure, where there was no winner |
+| `contained` | `true` when no response hash reached the quorum and the served reply is one that enough providers contain in full (see [Replies that differ in shape](#replies-that-differ-in-shape)); absent otherwise |
 | `pluralitySize`, `pluralityProviders` | on a failed quorum, the largest agreeing group's composition |
-| `endpoints` | every provider queried, each with its outcome (`agreed`/`disagreed`/`node-error`/`protocol-error`/`not-received`) and digest — a digest is only ever meaningful alongside its outcome, since an empty digest means both "answered with empty content" and "never answered" |
+| `endpoints` | every provider queried, each with its outcome (`agreed`/`disagreed`/`node-error`/`protocol-error`/`not-received`) and digest — a digest is only ever meaningful alongside its outcome, since an empty digest means both "answered with empty content" and "never answered" An `agreed` endpoint whose reply agrees by content, not by hash, keeps its own digest, which then differs from `servedDigest`. |
 | `lateResolutions` | stragglers that resolved after the reply, with how long that took — empty when nothing was still pending at reply time |
 | `digestAlgorithmVersion` | which canonicalization every digest in the record used |
 
