@@ -40,13 +40,15 @@ func InitErrorMetrics() {
 		// name carry a different retryable per chain_id (PRD §9). We keep both as labels for filter
 		// ergonomics: "rate of retryable errors by chain" needs no join against a mapping table.
 		//
-		// Each failed attempt is counted once, by its sender, and each node error reply once, by the
-		// results manager. source is who sent the attempt (common.ErrorSource). Only client is a
-		// client's own attempt: the SLA queries and the dashboard's error pivots read
-		// source=~"client|", where "" matches a router before v1.7.6, and source="client" once the
-		// fleet is on v1.7.6 or later and the companion changes land. EmitErrorMetric never writes "". request is not an attempt: a client
-		// request whose attempts all failed with an error, counted once more under one of their
-		// verdicts.
+		// Each failed attempt is counted once, by its sender; each node error reply a relay processor
+		// reads, once, by the results manager; and a REST request refused for a method the spec does not
+		// declare, once, by the REST listener (common.CreateRestMethodNotFoundError). docs/METRICS.md
+		// names the attempts and replies counted nowhere. source is who sent the attempt
+		// (common.ErrorSource). Only client is a client's own attempt: the SLA queries and the dashboard's
+		// error pivots read source=~"client|", where "" matches a router before v1.7.4, and
+		// source="client" once the fleet is on v1.7.4 or later and the companion changes land.
+		// EmitErrorMetric never writes "". request is not an attempt: a client request whose attempts all
+		// failed with an error, counted once more under one of their verdicts.
 		//
 		// Why error_code is NOT a label: it would be a second 1:1-with-name
 		// dimension that adds no filter power. error_code still appears in
