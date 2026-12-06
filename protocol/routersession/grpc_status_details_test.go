@@ -281,6 +281,33 @@ func TestHandleGRPCError_KeepsDetailsAndTrailers(t *testing.T) {
 	require.Equal(t, utils.RedactedMark, badRequest.GetFieldViolations()[0].GetDescription())
 }
 
+// handleGRPCError masks the node's message before it encodes the reply, so the message in the reply
+// is the one a stream's ending status carries (ClientStatus), a url with a query included, and the
+// error it returns keeps the node's text as sent, for the classifier and the log.
+func TestHandleGRPCError_MasksTheMessageBeforeEncoding(t *testing.T) {
+	for name, message := range map[string]string{
+		"a url with a query":     "plan usage is over its limit, see https://usage.node.example/v1/plan?project=7&view=daily",
+		"the router's key":       "key " + detailsTestKey + " is not allowed",
+		"nothing to withhold":    "invalid transaction: signature <0> & <1> do not match",
+		"text in another script": "معاملة غير صالحة: 签名无效",
+	} {
+		t.Run(name, func(t *testing.T) {
+			sent := status.New(codes.ResourceExhausted, message)
+
+			resp, callErr := (&GRPCDirectRPCConnection{}).handleGRPCError(context.Background(), sent.Err(), nil, nil, grpcCallAnswered)
+
+			require.NotNil(t, resp)
+			var body GRPCNodeErrorResponse
+			require.NoError(t, json.Unmarshal(resp.Data, &body))
+			require.Equal(t, ClientStatus(sent).Message(), body.ErrorMessage, "the unary reply and the stream's status carry one message")
+			require.Equal(t, utils.RedactSecrets(message), body.ErrorMessage)
+			var statusErr *GRPCStatusError
+			require.ErrorAs(t, callErr, &statusErr)
+			require.Equal(t, message, statusErr.Message, "the returned error keeps the node's text")
+		})
+	}
+}
+
 // ClientStatus, the status a client's stream ends with when the node refuses the request, keeps the
 // node's code and masks the router's key in the message as well as in the details, as a unary node
 // error's are masked.

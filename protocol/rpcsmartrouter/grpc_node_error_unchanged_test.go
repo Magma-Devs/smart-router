@@ -192,6 +192,24 @@ func TestGRPCNodeErrorMasksTheKeyInMessageAndDetails(t *testing.T) {
 	require.Equal(t, "unknown key "+utils.RedactedMark, badRequest.GetFieldViolations()[0].GetDescription())
 }
 
+// A url in the node's message is masked as one url, its whole query included, before the message is
+// written into the router's reply: the client reads the message utils.RedactSecrets gives, the one
+// a stream's ending status carries (routersession.ClientStatus), whatever characters the url holds.
+func TestGRPCNodeErrorMasksAURLInTheMessageAsAWhole(t *testing.T) {
+	const message = "plan usage is over its limit, see https://usage.node.example/v1/plan?project=7&view=daily"
+	for _, code := range []codes.Code{codes.ResourceExhausted, codes.InvalidArgument} {
+		t.Run(code.String(), func(t *testing.T) {
+			_, _, callErr := callRouterOverGRPC(t, startAnsweringGRPCNode(t, status.New(code, message), nil, nil))
+
+			got := status.Convert(callErr)
+			require.Equal(t, code, got.Code(), "%v", callErr)
+			require.Equal(t, utils.RedactSecrets(message), got.Message())
+			require.NotContains(t, got.Message(), "view=daily")
+			require.Contains(t, got.Message(), "plan usage is over its limit, see https://usage.node.example/", "the rest of the node's text stays")
+		})
+	}
+}
+
 // Details that hold no credential reach the client exactly as the node sent them (ticket test 10,
 // "nothing else changes"): a gRPC method name in an ErrorInfo, a help link, and a vendor detail of a
 // type the router does not know that wraps a standard one, whose bytes hold a type url. The
