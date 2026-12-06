@@ -178,13 +178,19 @@ readers, read from the code by [`cmd/telemetrycatalog`](../cmd/telemetrycatalog/
   | `requires` | the setting without which the process does not register the family (`resp-cache` for `smartrouter_resp_cache_*`); `""` when the process registers it whenever it serves metrics, as it does its page's own families |
   | `notes` | reading guidance; the generator leaves it `""` |
 
-- `events`: every declared log event the router writes through `utils.LogEvent`, with its
-  `schema`, `level`, the document that is its `contract`, and its `fields`: `type`, `always`
-  (written on every line, or only when it applies) and `items`, the fields of an object, or of each
-  object of an array of objects. An object keyed by flag name (`flags` and `withheld` of
-  `config_effective`) has no `items`. The
-  [provider lifecycle events](PROVIDER-LIFECYCLE-EVENTS.md) are written through `utils.FormatEvent`
-  and are not in the catalog: that document lists their fields.
+- `events`: every declared log event the router writes, with its `schema`, `level`, the document
+  that is its `contract`, and its `fields`: `type`, `always` (written on every line, or only when it
+  applies) and `items`, the fields of an object, or of each object of an array of objects. An
+  object keyed by flag name (`flags` and `withheld` of `config_effective`) has no `items`. The
+  events are of two kinds:
+  - those `utils.LogEvent` writes, a line of the event's fields alone, at `info`:
+    `config_effective`, `connection_end`, `relay_end`, `router_shutdown`, `subscription_end` and
+    `verification_end`;
+  - the narrative lines `utils.FormatEvent` writes as declared events, the
+    [provider lifecycle events](PROVIDER-LIFECYCLE-EVENTS.md) (`provider_*`). Their fields are
+    `event`, `schema`, `error` where the call passes one, then the call's attributes, each a string;
+    the message is not a field. `level` names each level their calls write at, lowest first, joined
+    by `|`: `provider_reverified` is `info|warn`.
 - `error_codes`: the error registry, the `error_name` of `smartrouter_errors_total` and the
   `error_code` of `relay_end`.
 
@@ -198,8 +204,13 @@ version a router reports in `smartrouter_build_info`. `go test ./cmd/telemetryca
 
 - the committed file differs from what the code registers, in anything but `version` and `commit`,
   or carries a stamp;
-- a file builds a collector, or writes an event through `utils.LogEvent`, that the generator does
-  not read;
+- a file builds a collector, or writes an event (`utils.LogEvent`, `utils.LogEventLine`, or
+  `utils.FormatEvent` with a `utils.DeclaredEvent`), that the generator does not read;
+- an event's `level` is not the one it is written at: `info` for `utils.LogEvent`, and for
+  `utils.FormatEvent` exactly the severities its calls pass;
+- a provider lifecycle row disagrees with
+  [PROVIDER-LIFECYCLE-EVENTS.md](PROVIDER-LIFECYCLE-EVENTS.md): its events, their levels, the
+  fields declared on every event, and each event's own fields;
 - a router started with a listen address serves a family on its first page that is not one of the
   catalog's `router` rows, `go_*` and `process_*` aside. This is what holds the families the client
   library registers, whose names are not in this repository;
@@ -207,6 +218,9 @@ version a router reports in `smartrouter_build_info`. `go test ./cmd/telemetryca
   a name's `_seconds`, `_milliseconds` or `_bytes` suffix disagrees with its unit;
 - a family's `requires` disagrees with registration: a start that serves metrics registers it and
   it names a setting, or that start does not and it names none.
+
+The provider lifecycle rows are also held to the lines the router writes at `--log-level warn`
+(`TestLifecycleEventsCatalog_MatchesTheLinesWritten`, `TestProviderReverifiedCatalog_MatchesTheLinesWritten`).
 
 `go run ./cmd/telemetrycatalog -out docs/telemetry-catalog.json` regenerates it.
 

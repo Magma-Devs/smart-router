@@ -1,6 +1,6 @@
 // Package telemetrycatalog describes what a smart-router release exposes to its readers: every metric
-// family it registers, every declared log event it writes through utils.LogEvent with its fields, and
-// every error code. The catalog is built from the code (cmd/telemetrycatalog) and published with each
+// family it registers, every declared log event it writes with its fields (through utils.LogEvent,
+// and the narrative lines utils.FormatEvent declares), and every error code. The catalog is built from the code (cmd/telemetrycatalog) and published with each
 // release, so a reader picks the catalog of the version a router reports in smartrouter_build_info.
 package telemetrycatalog
 
@@ -55,12 +55,16 @@ type Metric struct {
 }
 
 // Event is one declared log event: a line a reader selects by its event field and parses by its
-// fields, never by its message text.
+// fields, never by its message text. The router writes one with utils.LogEvent, whose line is the
+// event's fields alone, or with utils.FormatEvent, a narrative line that also declares the event:
+// its message and its attributes, each a string, stay what text readers match.
 type Event struct {
 	Name string `json:"name"`
 	// Schema is the event's own schema number, written on every line.
 	Schema int `json:"schema"`
-	// Level is the level the line is written at whatever --log-level says.
+	// Level is the level the line is written at whatever --log-level says: info for utils.LogEvent.
+	// An event whose calls write it at more than one level names each, lowest first, joined by "|"
+	// (info|warn), as a level regex reads them.
 	Level string `json:"level"`
 	// Contract is the repository document that defines the event's fields.
 	Contract string  `json:"contract"`

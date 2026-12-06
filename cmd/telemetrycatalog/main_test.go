@@ -24,7 +24,9 @@ import (
 
 	"github.com/magma-Devs/smart-router/ecosystem/cache"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	"github.com/magma-Devs/smart-router/protocol/telemetrycatalog"
+	"github.com/magma-Devs/smart-router/utils"
 )
 
 const (
@@ -255,68 +257,317 @@ func TestCatalogNamesEveryFamilyOnTheRoutersPage(t *testing.T) {
 	t.Logf("%d families on the page at start, %d of them outside go_* and process_*", len(families), len(served))
 }
 
-// Every declared event the router writes through utils.LogEvent is in the catalog, and nothing else
-// is. The provider lifecycle lines, written through utils.FormatEvent, are not read here.
+// Every declared event the router writes is in the catalog, and nothing else is: each name
+// utils.LogEvent or utils.LogEventLine writes, and each utils.DeclaredEvent utils.FormatEvent writes.
+// An event LogEvent writes is at INFO. An event FormatEvent writes is at exactly the levels its calls
+// pass, read off the calls' severities.
 func TestCatalogNamesEveryDeclaredEvent(t *testing.T) {
 	catalog, err := buildCatalog()
 	require.NoError(t, err)
 	var inCatalog []string
+	catalogLevels := map[string]string{}
 	for _, event := range catalog.Events {
 		inCatalog = append(inCatalog, event.Name)
+		catalogLevels[event.Name] = event.Level
 	}
 
+	module := modulePath(t)
+	type ref struct{ dir, name string }
+	constants := map[ref]string{}       // a package's string constants
+	declaredNames := map[ref]ast.Expr{} // a package's utils.DeclaredEvent variables: their Name
+	var logEventArgs []ref              // LogEvent(constant, ...)
+	type formatEventCall struct {
+		path     string
+		event    ast.Expr // the DeclaredEvent argument: a variable, pkg.Variable or a literal
+		severity ast.Expr
+		imports  map[string]string // the file's import names, to their directories
+	}
+	var formatEventCalls []formatEventCall
 	written := map[string]bool{}
-	constants := map[string]map[string]string{} // package directory -> constant -> value
-	type call struct{ dir, arg string }
-	var calls []call
+	formatEventLevels := map[string]map[string]bool{}
+
 	walkModuleGoFiles(t, func(path string, source []byte) {
 		file, err := parser.ParseFile(token.NewFileSet(), path, source, 0)
 		require.NoError(t, err)
 		dir := filepath.Dir(path)
-		if constants[dir] == nil {
-			constants[dir] = map[string]string{}
+		imports := map[string]string{}
+		for _, spec := range file.Imports {
+			importPath, _ := strconv.Unquote(spec.Path.Value)
+			if !strings.HasPrefix(importPath, module+"/") {
+				continue
+			}
+			name := filepath.Base(importPath)
+			if spec.Name != nil {
+				name = spec.Name.Name
+			}
+			imports[name] = filepath.Join(repoRoot, strings.TrimPrefix(importPath, module+"/"))
 		}
 		ast.Inspect(file, func(node ast.Node) bool {
 			switch n := node.(type) {
 			case *ast.ValueSpec:
 				for i, name := range n.Names {
-					if i < len(n.Values) {
-						if literal, ok := n.Values[i].(*ast.BasicLit); ok && literal.Kind == token.STRING {
-							value, _ := strconv.Unquote(literal.Value)
-							constants[dir][name.Name] = value
-						}
+					if i >= len(n.Values) {
+						continue
+					}
+					if literal, ok := n.Values[i].(*ast.BasicLit); ok && literal.Kind == token.STRING {
+						value, _ := strconv.Unquote(literal.Value)
+						constants[ref{dir, name.Name}] = value
+					}
+					if nameExpr, ok := declaredEventName(n.Values[i]); ok {
+						declaredNames[ref{dir, name.Name}] = nameExpr
 					}
 				}
 			case *ast.CallExpr:
 				selector, ok := n.Fun.(*ast.SelectorExpr)
-				if !ok || selector.Sel.Name != "LogEvent" || len(n.Args) == 0 {
+				if !ok {
 					return true
 				}
-				switch arg := n.Args[0].(type) {
-				case *ast.BasicLit:
-					value, _ := strconv.Unquote(arg.Value)
-					written[value] = true
-				case *ast.Ident:
-					calls = append(calls, call{dir: dir, arg: arg.Name})
-				default:
-					t.Errorf("%s: LogEvent's event name is neither a literal nor a constant", path)
+				switch selector.Sel.Name {
+				case "LogEvent", "LogEventLine":
+					if len(n.Args) == 0 {
+						return true
+					}
+					switch arg := n.Args[0].(type) {
+					case *ast.BasicLit:
+						value, _ := strconv.Unquote(arg.Value)
+						written[value] = true
+						catalogLevelIs(t, catalogLevels, value, "info", path)
+					case *ast.Ident:
+						logEventArgs = append(logEventArgs, ref{dir, arg.Name})
+					default:
+						t.Errorf("%s: %s's event name is neither a literal nor a constant", path, selector.Sel.Name)
+					}
+				case "FormatEvent":
+					if len(n.Args) < 3 {
+						return true
+					}
+					formatEventCalls = append(formatEventCalls, formatEventCall{path: path, event: n.Args[1], severity: n.Args[0], imports: imports})
 				}
 			}
 			return true
 		})
 	})
-	for _, c := range calls {
-		value, ok := constants[c.dir][c.arg]
-		require.True(t, ok, "LogEvent(%s, ...) in %s: no string constant %s in that package", c.arg, c.dir, c.arg)
-		written[value] = true
+
+	resolveString := func(dir string, expr ast.Expr) (string, bool) {
+		switch e := expr.(type) {
+		case *ast.BasicLit:
+			value, err := strconv.Unquote(e.Value)
+			return value, err == nil
+		case *ast.Ident:
+			value, ok := constants[ref{dir, e.Name}]
+			return value, ok
+		}
+		return "", false
 	}
+	for _, arg := range logEventArgs {
+		value, ok := constants[arg]
+		require.True(t, ok, "LogEvent(%s, ...) in %s: no string constant %s in that package", arg.name, arg.dir, arg.name)
+		written[value] = true
+		catalogLevelIs(t, catalogLevels, value, "info", arg.dir)
+	}
+	for _, call := range formatEventCalls {
+		dir := filepath.Dir(call.path)
+		var nameExpr ast.Expr
+		nameDir := dir
+		switch e := call.event.(type) {
+		case *ast.Ident:
+			nameExpr = declaredNames[ref{dir, e.Name}]
+		case *ast.SelectorExpr:
+			if pkg, ok := e.X.(*ast.Ident); ok {
+				nameDir = call.imports[pkg.Name]
+				nameExpr = declaredNames[ref{nameDir, e.Sel.Name}]
+			}
+		default:
+			nameExpr, _ = declaredEventName(call.event)
+		}
+		require.NotNil(t, nameExpr, "%s: FormatEvent's event is neither a utils.DeclaredEvent variable of the module nor a literal one", call.path)
+		name, ok := resolveString(nameDir, nameExpr)
+		require.True(t, ok, "%s: FormatEvent's utils.DeclaredEvent has a Name that is neither a literal nor a constant", call.path)
+		written[name] = true
+
+		severity := ""
+		switch e := call.severity.(type) {
+		case *ast.SelectorExpr:
+			severity = e.Sel.Name
+		case *ast.Ident:
+			severity = e.Name
+		}
+		value, known := map[string]uint{"LOG_INFO": utils.LOG_INFO, "LOG_WARN": utils.LOG_WARN}[severity]
+		level, declaredLevel := telemetrycatalog.FormatEventLevel(value)
+		require.True(t, known && declaredLevel, "%s: FormatEvent(%s, %s, ...): a declared event is written at utils.LOG_INFO or utils.LOG_WARN", call.path, severity, name)
+		if formatEventLevels[name] == nil {
+			formatEventLevels[name] = map[string]bool{}
+		}
+		formatEventLevels[name][level] = true
+	}
+
 	var inCode []string
 	for name := range written {
 		inCode = append(inCode, name)
 	}
 	sort.Strings(inCode)
 	sort.Strings(inCatalog)
-	require.Equal(t, inCode, inCatalog, "an event utils.LogEvent writes is a row of events in cmd/telemetrycatalog")
+	require.Equal(t, inCode, inCatalog, "an event utils.LogEvent or utils.FormatEvent writes is a row of events in cmd/telemetrycatalog")
+
+	for name, levels := range formatEventLevels {
+		cataloged := map[string]bool{}
+		for _, level := range strings.Split(catalogLevels[name], "|") {
+			cataloged[level] = true
+		}
+		require.Equal(t, levels, cataloged, "%s: the catalog's level is %q; utils.FormatEvent writes it at %v", name, catalogLevels[name], levels)
+	}
+}
+
+// declaredEventName is the Name of a utils.DeclaredEvent composite literal.
+func declaredEventName(expr ast.Expr) (ast.Expr, bool) {
+	literal, ok := expr.(*ast.CompositeLit)
+	if !ok {
+		return nil, false
+	}
+	switch typ := literal.Type.(type) {
+	case *ast.SelectorExpr:
+		if typ.Sel.Name != "DeclaredEvent" {
+			return nil, false
+		}
+	case *ast.Ident:
+		if typ.Name != "DeclaredEvent" {
+			return nil, false
+		}
+	default:
+		return nil, false
+	}
+	for _, element := range literal.Elts {
+		if pair, ok := element.(*ast.KeyValueExpr); ok {
+			if key, ok := pair.Key.(*ast.Ident); ok && key.Name == "Name" {
+				return pair.Value, true
+			}
+		}
+	}
+	return nil, false
+}
+
+func catalogLevelIs(t *testing.T, levels map[string]string, name, level, where string) {
+	t.Helper()
+	if catalogued, ok := levels[name]; ok {
+		require.Equal(t, level, catalogued, "%s: utils.LogEvent writes %s at INFO", where, name)
+	}
+}
+
+// modulePath is the root module's path, from its go.mod.
+func modulePath(t *testing.T) string {
+	t.Helper()
+	goMod, err := os.ReadFile(filepath.Join(repoRoot, "go.mod"))
+	require.NoError(t, err)
+	for _, line := range strings.Split(string(goMod), "\n") {
+		if module, ok := strings.CutPrefix(line, "module "); ok {
+			return strings.TrimSpace(module)
+		}
+	}
+	t.Fatal("go.mod names no module")
+	return ""
+}
+
+// The provider lifecycle rows are their contract's (docs/PROVIDER-LIFECYCLE-EVENTS.md): its Events
+// table names each event and the level the catalog gives it; every event carries the fields its
+// "Declared on every event" table lists, always; and the event's other fields are exactly those its
+// row's "Its own fields" column names, error among them where the column names it.
+func TestProviderLifecycleCatalog_MatchesTheContract(t *testing.T) {
+	catalog, err := buildCatalog()
+	require.NoError(t, err)
+	lifecycle := map[string]telemetrycatalog.Event{}
+	for _, event := range catalog.Events {
+		if event.Contract == routersession.ProviderLifecycleContract {
+			lifecycle[event.Name] = event
+		}
+	}
+	raw, err := os.ReadFile(filepath.Join(repoRoot, routersession.ProviderLifecycleContract))
+	require.NoError(t, err)
+	document := string(raw)
+	require.NotEmpty(t, lifecycle, "the catalog lists the provider lifecycle events")
+	for name, event := range lifecycle {
+		require.Contains(t, document, "contract for `schema` "+strconv.Itoa(event.Schema), name)
+	}
+
+	declared := map[string]bool{}
+	for _, row := range markdownTable(t, document, "## Declared on every event") {
+		declared[strings.Trim(row[0], "`")] = true
+	}
+	require.Equal(t, map[string]bool{"event": true, "schema": true, "upstream": true, "chain": true, "api_interface": true}, declared,
+		"the declared fields are event, schema and LifecycleAttrs'")
+
+	contractLevels := map[string]string{"INFO": "info", "WARN": "warn", "INFO or WARN": "info|warn"}
+	parenthesised := regexp.MustCompile(`\([^)]*\)`)
+	firstName := regexp.MustCompile("`([^`]+)`")
+	rows := markdownTable(t, document, "## Events")
+	require.Len(t, rows, len(lifecycle), "the contract's Events table lists each provider lifecycle event of the catalog")
+	for _, row := range rows {
+		require.Len(t, row, 5, "| `event` | Message | Level | When | Its own fields |")
+		name := strings.Trim(row[0], "`")
+		event, ok := lifecycle[name]
+		require.True(t, ok, "the contract lists %s, which the catalog lacks", name)
+		require.Equal(t, contractLevels[row[2]], event.Level, "%s: the contract's level is %q", name, row[2])
+
+		own := map[string]bool{}
+		for _, clause := range regexp.MustCompile(`[,;]`).Split(parenthesised.ReplaceAllString(row[4], ""), -1) {
+			if match := firstName.FindStringSubmatch(clause); match != nil {
+				own[match[1]] = true
+			}
+		}
+		catalogOwn := map[string]bool{}
+		for _, field := range event.Fields {
+			if declared[field.Name] {
+				require.True(t, field.Always, "%s: the declared field %s is always present", name, field.Name)
+				continue
+			}
+			catalogOwn[field.Name] = true
+			require.Equal(t, "string", field.Type, "%s: %s is a string, as on every narrative line", name, field.Name)
+		}
+		for field := range declared {
+			require.True(t, containsField(event.Fields, field), "%s lacks the declared field %s", name, field)
+		}
+		require.Equal(t, own, catalogOwn, "%s: the catalog's own fields are the contract's", name)
+	}
+}
+
+func containsField(fields []telemetrycatalog.Field, name string) bool {
+	for _, field := range fields {
+		if field.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// markdownTable is the cells of each row of the first table under heading, header and separator
+// left out.
+func markdownTable(t *testing.T, document, heading string) [][]string {
+	t.Helper()
+	start := strings.Index(document, "\n"+heading+"\n")
+	require.GreaterOrEqual(t, start, 0, "no %q section", heading)
+	var rows [][]string
+	inTable := false
+	for _, line := range strings.Split(document[start+len(heading)+2:], "\n") {
+		if !strings.HasPrefix(line, "|") {
+			if inTable || strings.HasPrefix(line, "#") {
+				break
+			}
+			continue
+		}
+		if !inTable {
+			inTable = true // the header
+			continue
+		}
+		if strings.HasPrefix(line, "| ---") {
+			continue
+		}
+		var cells []string
+		for _, cell := range strings.Split(strings.Trim(line, "|"), " | ") {
+			cells = append(cells, strings.TrimSpace(cell))
+		}
+		rows = append(rows, cells)
+	}
+	require.NotEmpty(t, rows, "no rows under %q", heading)
+	return rows
 }
 
 // walkModuleGoFiles calls visit with every non-test Go file of the root module, skipping nested
