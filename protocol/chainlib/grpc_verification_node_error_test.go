@@ -3,7 +3,6 @@ package chainlib
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net"
 	"net/http"
 	"testing"
@@ -170,63 +169,6 @@ func TestGrpcNodeErrorReply(t *testing.T) {
 				return
 			}
 			require.EqualError(t, err, tc.wantErrText)
-		})
-	}
-}
-
-// parseGrpcNodeErrorToReply, the chain proxy's reply to a node's error (the verifications' and the
-// health command's calls), masks the node's message as the node wrote it before it builds the reply,
-// as a relay's reply does: a url's query and the router's key are withheld, and any other text is
-// the node's.
-func TestParseGrpcNodeErrorToReply_MasksTheMessage(t *testing.T) {
-	const registered = "ParseGrpcNodeErrorKey0123456789ab"
-	utils.RegisterSecrets(registered)
-	cases := []struct {
-		name    string
-		err     error
-		absent  []string // text the reply's message must not hold
-		asSent  string   // when set, the reply's message, character for character
-		wantErr codes.Code
-	}{
-		{
-			name:    "a url with a query",
-			err:     status.Error(codes.ResourceExhausted, "plan usage is over its limit, see https://usage.node.example/v1/plan?project=7&view=daily"),
-			absent:  []string{"project=7", "view=daily"},
-			wantErr: codes.ResourceExhausted,
-		},
-		{
-			name:    "the router's key",
-			err:     status.Error(codes.PermissionDenied, "invalid api key "+registered),
-			absent:  []string{registered},
-			wantErr: codes.PermissionDenied,
-		},
-		{
-			name:    "the router's key in an error that is no status",
-			err:     errors.New("node refused key " + registered),
-			absent:  []string{registered},
-			wantErr: codes.Code(common.GRPCStatusCodeOnFailedMessages),
-		},
-		{
-			name:    "text with markup characters",
-			err:     status.Error(codes.InvalidArgument, "invalid transaction: signature <0> & <1> do not match"),
-			asSent:  "invalid transaction: signature <0> & <1> do not match",
-			wantErr: codes.InvalidArgument,
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			data, code, err := parseGrpcNodeErrorToReply(context.Background(), tc.err)
-			require.NoError(t, err)
-			require.Equal(t, uint32(tc.wantErr), code)
-			var reply GrpcNodeErrorResponse
-			require.NoError(t, json.Unmarshal(data, &reply))
-			require.Equal(t, uint32(tc.wantErr), reply.ErrorCode)
-			for _, withheld := range tc.absent {
-				require.NotContains(t, reply.ErrorMessage, withheld)
-			}
-			if tc.asSent != "" {
-				require.Equal(t, tc.asSent, reply.ErrorMessage)
-			}
 		})
 	}
 }

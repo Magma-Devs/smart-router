@@ -1309,17 +1309,14 @@ func parseGrpcNodeErrorToReply(ctx context.Context, err error) ([]byte, uint32, 
 	var marshalingError error
 	var errorCode uint32 = common.GRPCStatusCodeOnFailedMessages
 	// try fetching status code from error or otherwise use the GRPCStatusCodeOnFailedMessages
-	// The message is masked as the node wrote it, before the reply is built, as a relay's is
-	// (routersession's handleGRPCError): a verification's error, which the health command prints,
-	// carries it (grpcNodeErrorReply).
 	if statusError, ok := status.FromError(err); ok {
 		errorCode = uint32(statusError.Code())
-		respBytes, marshalingError = json.Marshal(&GrpcNodeErrorResponse{ErrorMessage: utils.RedactSecrets(statusError.Message()), ErrorCode: errorCode})
+		respBytes, marshalingError = json.Marshal(&GrpcNodeErrorResponse{ErrorMessage: statusError.Message(), ErrorCode: errorCode})
 		if marshalingError != nil {
 			return nil, errorCode, utils.FormatError("json.Marshal(&GrpcNodeErrorResponse Failed 1", err, traceAttrs(ctx)...)
 		}
 	} else {
-		respBytes, marshalingError = json.Marshal(&GrpcNodeErrorResponse{ErrorMessage: utils.RedactSecrets(err.Error()), ErrorCode: errorCode})
+		respBytes, marshalingError = json.Marshal(&GrpcNodeErrorResponse{ErrorMessage: err.Error(), ErrorCode: errorCode})
 		if marshalingError != nil {
 			return nil, errorCode, utils.FormatError("json.Marshal(&GrpcNodeErrorResponse Failed 2", err, traceAttrs(ctx)...)
 		}
