@@ -558,13 +558,20 @@ func notSentWriteReply(cause error, dispatched int) (chainlib.RouterReplyCode, s
 	case errors.Is(cause, errBatchHoldsAWriteAndAnAddOnRequest):
 		return chainlib.RouterReplyRequestRefused, "This batch holds a write and a request that needs an add-on: send the transaction in its own request - this transaction was not sent."
 	case errors.Is(cause, routersession.SelectedProviderUnavailableError):
-		return chainlib.RouterReplyProviderUnavailable, "The selected provider cannot be asked - this transaction was not sent."
+		return chainlib.RouterReplyProviderUnavailable, providerUnavailableNotSentMessage
 	case dispatched == 0 && errors.Is(cause, routersession.PairingListEmptyError):
-		return chainlib.RouterReplyNoProviders, "No provider can serve this request - this transaction was not sent."
+		return chainlib.RouterReplyNoProviders, noProvidersNotSentMessage
 	default:
-		return chainlib.RouterReplyNoProviderAnswer, "No provider answered - this transaction was not sent."
+		return chainlib.RouterReplyNoProviderAnswer, noProviderAnswerNotSentMessage
 	}
 }
+
+// The not-sent sentences of the router's reply to a write (notSentWriteReply).
+const (
+	providerUnavailableNotSentMessage = "The selected provider cannot be asked - this transaction was not sent."
+	noProvidersNotSentMessage         = "No provider can serve this request - this transaction was not sent."
+	noProviderAnswerNotSentMessage    = "No provider answered - this transaction was not sent."
+)
 
 // errBatchHoldsAWriteAndAnAddOnRequest is why a batch that holds a write and a request that needs an
 // add-on no write in it needs is refused before anything is sent (refusesWriteBatchForAddOn).
@@ -664,6 +671,10 @@ func (rpcss *RPCSmartRouterServer) batchRequestIsWrite(relayData *pairingtypes.R
 // appendHeadersToRelayResult knows no upstream answered.
 func (rpcss *RPCSmartRouterServer) writeOutcomeReply(guid string, protocolMessage chainlib.ProtocolMessage, base *common.RelayResult, verdict writeVerdict, cause error, dispatched int) (reply *common.RelayResult, txHash string) {
 	txHash = rpcss.writeTxHash(protocolMessage)
+	if isRESTWrite(protocolMessage) {
+		status, body := restWriteOutcomeReply(verdict, cause, dispatched, txHash, guid)
+		return clientFacingWriteReply(base, status, body), txHash
+	}
 	code, message := chainlib.RouterReplyOutcomeUnknown, unknownWriteMessage(txHash)
 	if verdict.outcome == writeOutcomeNotSent {
 		code, message = notSentWriteReply(cause, dispatched)
@@ -672,10 +683,6 @@ func (rpcss *RPCSmartRouterServer) writeOutcomeReply(guid string, protocolMessag
 		"write_outcome": verdict.outcome,
 		"tx_hash":       txHash,
 		"guid":          guid,
-	}
-	if isRESTWrite(protocolMessage) {
-		status, body := restWriteOutcomeReply(code, message, writeFields)
-		return clientFacingWriteReply(base, status, body), txHash
 	}
 	relayData := protocolMessage.RelayPrivateData()
 	var requestBody []byte
@@ -736,12 +743,46 @@ func routerReplyDropsHeader(name string) bool {
 	return false
 }
 
-// restWriteOutcomeReply is a REST write's router reply for code (MAG-5256; Part V sections 4 and 5):
-// Part I's envelope, with message and fields (write_outcome, tx_hash, guid), under the status the
-// REST listener answers that router error with (chainlib's REST reply table, MAG-5255). A write whose
-// outcome is unknown gets HTTP 500, OUTCOME_UNKNOWN.
-func restWriteOutcomeReply(code chainlib.RouterReplyCode, message string, fields map[string]string) (status int, body []byte) {
-	return restWriteReplyStatus(code), chainlib.ConvertToRestRouterError(code, message, fields)
+// restWriteOutcomeReply is the router's reply to a REST write whose verdict is unknown or not sent
+// (MAG-5256; Part V sections 4 and 5): Part I's envelope, with error.data's write_outcome, tx_hash
+// (txHash, left out when "") and guid, under the status the REST listener answers that router error
+// with (chainlib's REST reply table, MAG-5255). An unknown write gets HTTP 500, OUTCOME_UNKNOWN and
+// Part I's sentence, naming txHash; a write not sent gets restNotSentWriteReply's.
+func restWriteOutcomeReply(verdict writeVerdict, cause error, dispatched int, txHash, guid string) (status int, body []byte) {
+	code, status, message := chainlib.RouterReplyOutcomeUnknown, http.StatusInternalServerError, unknownWriteMessage(txHash)
+	if verdict.outcome == writeOutcomeNotSent {
+		code, status, message = restNotSentWriteReply(cause, dispatched)
+	}
+	fields := map[string]string{"write_outcome": verdict.outcome, "tx_hash": txHash, "guid": guid}
+	return status, chainlib.ConvertToRestRouterError(code, message, fields)
+}
+
+// restNotSentWriteReply is the router error, status and sentence of the reply to a REST write no copy
+// of which was sent, cause the error the relay ended with and dispatched the copies it dispatched. The
+// router error is the one the REST listener names a request's failure with (chainlib's
+// restRouterReplyFor, MAG-5255), and the sentence says the transaction was not sent
+// (notSentWriteReply):
+//
+//   - the pinned provider cannot be asked, or has already failed: PROVIDER_UNAVAILABLE, 500;
+//   - nothing was dispatched because no provider can serve the request (none left in the pool, every
+//     endpoint disabled, every one too far behind the chain tip): NO_PROVIDERS, 503;
+//   - nothing was dispatched because the request's budget ran out first: NO_PROVIDER_ANSWER, 504;
+//   - otherwise, every copy failed before a byte of it left the router: NO_PROVIDER_ANSWER, 502.
+//
+// A router-providers-block that excludes every provider is the request's own refusal, answered by the
+// listener with 400 and REQUEST_REFUSED before this reply is made (SendParsedRelay).
+func restNotSentWriteReply(cause error, dispatched int) (code chainlib.RouterReplyCode, status int, message string) {
+	code, message = notSentWriteReply(cause, dispatched)
+	switch {
+	case code == chainlib.RouterReplyProviderUnavailable, errors.Is(cause, routersession.SelectedProviderAlreadyFailedError):
+		code, message = chainlib.RouterReplyProviderUnavailable, providerUnavailableNotSentMessage
+	case dispatched == 0 && (errors.Is(cause, routersession.PairingListEmptyError) ||
+		errors.Is(cause, routersession.AllProviderEndpointsDisabledError) || errors.Is(cause, routersession.ConsistencyPreValidationError)):
+		code, message = chainlib.RouterReplyNoProviders, noProvidersNotSentMessage
+	case dispatched == 0 && (errors.Is(cause, context.DeadlineExceeded) || errors.Is(cause, routersession.ContextDoneNoNeedToLockSelectionError)):
+		return chainlib.RouterReplyNoProviderAnswer, http.StatusGatewayTimeout, noProviderAnswerNotSentMessage
+	}
+	return code, restWriteReplyStatus(code), message
 }
 
 // restWriteReplyStatus is the status of a REST write's router reply for code: a write not sent was not

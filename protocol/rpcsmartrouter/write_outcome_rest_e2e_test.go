@@ -1,7 +1,9 @@
 package rpcsmartrouter
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -287,6 +289,52 @@ func TestRESTWrite_NotSentWhenEveryPortRefused(t *testing.T) {
 	require.Equal(t, "No provider answered - this transaction was not sent.", reply.Error.Message)
 }
 
+// A REST write the router refuses for what the request says is not sent, and its reply says so
+// (MAG-5256), under the router error the REST listener names the refusal with (MAG-5255): a
+// router-providers-block that excludes every provider is the listener's 400 REQUEST_REFUSED, and a pin
+// on a provider the same request blocks is PROVIDER_UNAVAILABLE, the router's reply that the
+// transaction was not sent. No provider is asked.
+func TestRESTWrite_ARequestTheRouterRefusesIsNotSent(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	t.Run("a router-providers-block that excludes every provider", func(t *testing.T) {
+		readEvents := captureRelayEnds(t)
+		seen := len(readEvents())
+		var first, second atomic.Int32
+		iface := restWrite
+		iface.headers = map[string]string{common.BLOCK_PROVIDERS_ADDRESSES_HEADER_NAME: "upstream-1,upstream-2"}
+		read := startFailedReplyRouter(t, iface,
+			countingUpstream(t, http.StatusOK, `{}`, "", 0, &first), countingUpstream(t, http.StatusOK, `{}`, "", 0, &second))()
+		require.Equal(t, http.StatusBadRequest, read.status, read.body)
+		var reply restRouterWriteReply
+		require.NoError(t, json.Unmarshal([]byte(read.body), &reply), read.body)
+		require.Equal(t, chainlib.RouterReplyRequestRefused.Name, reply.Error.Code)
+		require.Equal(t, "The request's router-providers-block excludes every provider of this router.", reply.Error.Message)
+		require.Equal(t, read.guid, reply.Error.Data["guid"])
+		require.Equal(t, writeOutcomeNotSent, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
+		require.Zero(t, first.Load()+second.Load(), "no provider is asked")
+		// The router made no reply of its own: relay_end logs no status, as for a pin on a name the
+		// router does not have, never a 503 the client did not get.
+		events := newRelayEndsSince(readEvents, seen)
+		require.Len(t, events, 1)
+		require.Equal(t, relayOutcomeRejectedBeforeDispatch, relayEndField(t, events[0], "outcome"))
+		require.EqualValues(t, 0, relayEndField(t, events[0], "status"), "relay_end=%s", events[0])
+	})
+	t.Run("a pin on a provider the request blocks", func(t *testing.T) {
+		var hits atomic.Int32
+		iface := restWrite
+		iface.headers = map[string]string{
+			common.SELECT_PROVIDER_HEADER_NAME:           "upstream-1",
+			common.BLOCK_PROVIDERS_ADDRESSES_HEADER_NAME: "upstream-1",
+		}
+		read := startFailedReplyRouter(t, iface, countingUpstream(t, http.StatusOK, `{}`, "", 0, &hits))()
+		reply := requireRESTRouterWriteReply(t, read, http.StatusInternalServerError, chainlib.RouterReplyProviderUnavailable, writeOutcomeNotSent)
+		require.Equal(t, providerUnavailableNotSentMessage, reply.Error.Message)
+		require.Zero(t, hits.Load(), "no provider is asked")
+	})
+}
+
 // A write ignores router-relay-timeout (MAG-5256 Expected 7; Part I): every request here asks for a
 // 300 ms attempt window, and the copy that answers after it is still the write's answer, not a
 // timeout the client would read as "failed" or "unknown".
@@ -418,8 +466,8 @@ func TestRESTWrite_AChainClaimedVerdictIsForwardedOnlyWhenNoCopyMayHaveRun(t *te
 // write_outcome and the guid. Without a hash, the sentence tells the client how to get it.
 func TestRESTWriteOutcomeReply_NamesTheHash(t *testing.T) {
 	const hash = "0xabc123"
-	fields := map[string]string{"write_outcome": writeOutcomeUnknown, "tx_hash": hash, "guid": "42"}
-	status, body := restWriteOutcomeReply(chainlib.RouterReplyOutcomeUnknown, unknownWriteMessage(hash), fields)
+	unknown := writeVerdict{outcome: writeOutcomeUnknown}
+	status, body := restWriteOutcomeReply(unknown, nil, 2, hash, "42")
 	require.Equal(t, http.StatusInternalServerError, status)
 	var reply restRouterWriteReply
 	require.NoError(t, json.Unmarshal(body, &reply), string(body))
@@ -429,12 +477,45 @@ func TestRESTWriteOutcomeReply_NamesTheHash(t *testing.T) {
 	require.Equal(t, writeOutcomeUnknown, reply.Error.Data["write_outcome"])
 	require.Equal(t, "42", reply.Error.Data["guid"])
 
-	fields["tx_hash"] = ""
-	_, body = restWriteOutcomeReply(chainlib.RouterReplyOutcomeUnknown, unknownWriteMessage(""), fields)
+	_, body = restWriteOutcomeReply(unknown, nil, 2, "", "42")
 	var noHash restRouterWriteReply
 	require.NoError(t, json.Unmarshal(body, &noHash), string(body))
 	require.NotContains(t, noHash.Error.Data, "tx_hash", "an empty field is left out")
 	require.Equal(t, "Status unknown - this transaction may have been broadcast. Look up this transaction by the hash of your signed bytes before signing anything new.", noHash.Error.Message)
+}
+
+// A REST write that was not sent gets the router error the REST listener names its cause with
+// (MAG-5255's table), under that error's status, with the not-sent sentence (MAG-5256).
+func TestRESTNotSentWriteReply(t *testing.T) {
+	blocked := fmt.Errorf("%w: %w", routersession.ProvidersBlockedByCallerError, routersession.PairingListEmptyError)
+	for _, c := range []struct {
+		name       string
+		cause      error
+		dispatched int
+		wantCode   chainlib.RouterReplyCode
+		wantStatus int
+		wantText   string
+	}{
+		{"the pinned provider cannot be asked", routersession.SelectedProviderUnavailableError, 0, chainlib.RouterReplyProviderUnavailable, 500, providerUnavailableNotSentMessage},
+		{"the pinned provider has already failed", routersession.SelectedProviderAlreadyFailedError, 0, chainlib.RouterReplyProviderUnavailable, 500, providerUnavailableNotSentMessage},
+		{"no provider in the pool", routersession.PairingListEmptyError, 0, chainlib.RouterReplyNoProviders, 503, noProvidersNotSentMessage},
+		{"every endpoint disabled", routersession.AllProviderEndpointsDisabledError, 0, chainlib.RouterReplyNoProviders, 503, noProvidersNotSentMessage},
+		{"every endpoint behind the chain tip", routersession.ConsistencyPreValidationError, 0, chainlib.RouterReplyNoProviders, 503, noProvidersNotSentMessage},
+		{"the budget ran out before dispatch", context.DeadlineExceeded, 0, chainlib.RouterReplyNoProviderAnswer, 504, noProviderAnswerNotSentMessage},
+		{"the selection lock outlived the budget", routersession.ContextDoneNoNeedToLockSelectionError, 0, chainlib.RouterReplyNoProviderAnswer, 504, noProviderAnswerNotSentMessage},
+		{"every copy refused its connection", errors.New("dial tcp: connection refused"), 2, chainlib.RouterReplyNoProviderAnswer, 502, noProviderAnswerNotSentMessage},
+		{"copies went out, then the pool emptied", routersession.PairingListEmptyError, 2, chainlib.RouterReplyNoProviderAnswer, 502, noProviderAnswerNotSentMessage},
+		// Answered by the listener's refusal before this reply is made (SendParsedRelay); were it made,
+		// it would name the empty pool.
+		{"a router-providers-block that excludes every provider", blocked, 0, chainlib.RouterReplyNoProviders, 503, noProvidersNotSentMessage},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			code, status, message := restNotSentWriteReply(c.cause, c.dispatched)
+			require.Equal(t, c.wantCode, code)
+			require.Equal(t, c.wantStatus, status)
+			require.Equal(t, c.wantText, message)
+		})
+	}
 }
 
 // Each router code a REST write's reply carries gets the status the REST listener answers that router
