@@ -162,16 +162,28 @@ func routerShutdownChild(mode string) {
 		send(map[string]os.Signal{"SIGTERM": syscall.SIGTERM, "SIGINT": syscall.SIGINT}[mode])
 		report.stopOnSignal(ctx, stopSignals, &RPCSmartRouter{}, time.Second)
 		os.Exit(0)
-	case "second-signal":
-		// The usage sink's close holds the stop for two seconds; a second SIGTERM arrives in them.
+	case "second-signal-in-drain":
+		// A listener's drain sends the second SIGTERM and holds the stop until the deadline.
 		ctx, stopSignals := notifyStopSignals(context.Background())
 		send(syscall.SIGTERM)
-		go func() {
-			<-ctx.Done()
-			time.Sleep(200 * time.Millisecond)
+		router := &RPCSmartRouter{rpcServers: map[string]*RPCSmartRouterServer{
+			"ETH1-jsonrpc": {chainListener: heldDrainListener{draining: func() { send(syscall.SIGTERM) }}},
+		}}
+		report.stopOnSignal(ctx, stopSignals, router, time.Second)
+		os.Exit(0)
+	case "second-signal-in-closes":
+		// The usage sink's close sends the second SIGTERM and holds the stop for two seconds.
+		ctx, stopSignals := notifyStopSignals(context.Background())
+		send(syscall.SIGTERM)
+		report.stopOnSignal(ctx, stopSignals, &RPCSmartRouter{usageSink: closingSink{closing: func() {
 			send(syscall.SIGTERM)
-		}()
-		report.stopOnSignal(ctx, stopSignals, &RPCSmartRouter{usageSink: slowCloseSink{closeTakes: 2 * time.Second}}, time.Second)
+			time.Sleep(2 * time.Second)
+		}}}, time.Second)
+		os.Exit(0)
+	case "fatal-in-closes":
+		report.stopOnSignal(signalledContext(syscall.SIGTERM), func() {}, &RPCSmartRouter{usageSink: closingSink{closing: func() {
+			utils.FormatFatal("router_shutdown test: a fatal line", nil)
+		}}}, time.Second)
 		os.Exit(0)
 	case "fatal":
 		utils.FormatFatal("router_shutdown test: a fatal line", nil)
@@ -225,14 +237,107 @@ func TestRouterShutdown_FatalLineWritesTheEvent(t *testing.T) {
 	}
 }
 
+// heldDrainListener is a listener whose Shutdown runs draining and returns at the drain's deadline.
+type heldDrainListener struct {
+	chainlib.ChainListener
+	draining func()
+}
+
+func (l heldDrainListener) Shutdown(ctx context.Context) error {
+	l.draining()
+	<-ctx.Done()
+	return ctx.Err()
+}
+
 // A second SIGTERM during the drain ends the process at once, with no event.
 func TestRouterShutdown_SecondSignalEndsTheDrain(t *testing.T) {
 	if mode := os.Getenv(routerShutdownChildEnv); mode != "" {
 		routerShutdownChild(mode)
 	}
-	stderr, exitCode := runRouterShutdownChild(t, "TestRouterShutdown_SecondSignalEndsTheDrain", "second-signal")
+	stderr, exitCode := runRouterShutdownChild(t, "TestRouterShutdown_SecondSignalEndsTheDrain", "second-signal-in-drain")
 	require.Equal(t, -1, exitCode, "the second signal kills the process: %s", stderr)
 	require.Empty(t, routerShutdownEvents(t, bytes.Split(stderr, []byte("\n"))))
+}
+
+// closingSink is a usage sink whose Close runs closing: what a stop meets in the last of the closes
+// after its drain.
+type closingSink struct {
+	metrics.NoopUsageSink
+	closing func()
+}
+
+func (s closingSink) Close() { s.closing() }
+
+// A usage sink's close that does not return, as a flush to a collector that does not answer: the
+// event is written by the time the close begins, so a process killed during it has written the
+// line. The stop that then returns writes no second one.
+func TestRouterShutdown_WrittenBeforeTheClosesAfterTheDrain(t *testing.T) {
+	read := captureRouterShutdown(t)
+	entered, release := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	defer releaseOnce.Do(func() { close(release) })
+	router := &RPCSmartRouter{usageSink: closingSink{closing: func() {
+		close(entered)
+		<-release
+	}}}
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		newRouterShutdownReport(time.Now()).stopOnSignal(signalledContext(syscall.SIGTERM), func() {}, router, time.Second)
+	}()
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the usage sink's close never began")
+	}
+
+	event := read()
+	require.Equal(t, "signal", event["cause"])
+	require.Equal(t, "SIGTERM", event["signal"])
+	require.Equal(t, true, event["drain_completed"])
+	for _, field := range routerShutdownDrainFields {
+		require.Contains(t, event, field)
+	}
+
+	releaseOnce.Do(func() { close(release) })
+	<-stopped
+	read()
+}
+
+// A process that ends during the closes after the drain, of a second signal, a FATAL line or a
+// panic, has written the drain's event and writes no other.
+func TestRouterShutdown_EndingInTheClosesWritesNothingMore(t *testing.T) {
+	if mode := os.Getenv(routerShutdownChildEnv); mode != "" {
+		routerShutdownChild(mode)
+	}
+	const test = "TestRouterShutdown_EndingInTheClosesWritesNothingMore"
+	t.Run("second signal", func(t *testing.T) {
+		stderr, exitCode := runRouterShutdownChild(t, test, "second-signal-in-closes")
+		require.Equal(t, -1, exitCode, "the second signal kills the process: %s", stderr)
+		events := routerShutdownEvents(t, bytes.Split(stderr, []byte("\n")))
+		require.Len(t, events, 1, "stderr: %s", stderr)
+		require.Equal(t, "signal", events[0]["cause"])
+	})
+	t.Run("fatal line", func(t *testing.T) {
+		stderr, exitCode := runRouterShutdownChild(t, test, "fatal-in-closes")
+		require.Equal(t, 1, exitCode, "stderr: %s", stderr)
+		events := routerShutdownEvents(t, bytes.Split(stderr, []byte("\n")))
+		require.Len(t, events, 1, "stderr: %s", stderr)
+		require.Equal(t, "signal", events[0]["cause"])
+		require.Equal(t, float64(0), events[0]["exit_code"], "the event is the drain's, written before the line")
+		fatalAt := bytes.Index(stderr, []byte("router_shutdown test: a fatal line"))
+		require.Greater(t, fatalAt, bytes.Index(stderr, []byte(`"event":"router_shutdown"`)), "the event precedes the fatal line: %s", stderr)
+	})
+	t.Run("panic", func(t *testing.T) {
+		read := captureRouterShutdown(t)
+		report := newRouterShutdownReport(time.Now())
+		router := &RPCSmartRouter{usageSink: closingSink{closing: func() { panic("in the closes") }}}
+		require.PanicsWithValue(t, "in the closes", func() {
+			defer report.writeOnPanic()
+			report.stopOnSignal(signalledContext(syscall.SIGTERM), func() {}, router, time.Second)
+		})
+		require.Equal(t, "signal", read()["cause"])
+	})
 }
 
 // The router command writes the event before a FATAL line: here the one for a config file it cannot
@@ -336,10 +441,10 @@ func dialRouterShutdownListener(t *testing.T, addr string) *websocket.Conn {
 	return client
 }
 
-// A drain that runs out its deadline: two clients hold their sockets and one shared subscription
-// through it. The event reports the deadline missed and what was still open at both reads; the
-// subscriptions are read before the manager's Close releases them.
-func TestRouterShutdown_DrainMissesItsDeadline(t *testing.T) {
+// routerWithTwoSubscribers is a router with one listener, on which two clients hold their sockets and
+// one shared subscription through a drain, and the manager that serves the subscription.
+func routerWithTwoSubscribers(t *testing.T) (*RPCSmartRouter, *DirectWSSubscriptionManager) {
+	t.Helper()
 	srv := newMockSubscriptionServer()
 	srv.messageInterval = time.Hour
 	t.Cleanup(srv.Close)
@@ -351,10 +456,33 @@ func TestRouterShutdown_DrainMissesItsDeadline(t *testing.T) {
 		subscribeOverSocket(t, dialRouterShutdownListener(t, addr), id, "newHeads")
 	}
 	require.Equal(t, int64(2), manager.clientSubscriptionCount(), "two clients on one upstream subscription")
-
-	router := &RPCSmartRouter{rpcServers: map[string]*RPCSmartRouterServer{
+	return &RPCSmartRouter{rpcServers: map[string]*RPCSmartRouterServer{
 		"ETH1-jsonrpc": {chainListener: listener, wsSubscriptionManager: manager},
-	}}
+	}}, manager
+}
+
+// Stop reports the drain before it closes the upstream connections: the subscriptions the report
+// counts are still attached when it is made, and released when Stop returns.
+func TestRouterShutdown_DrainIsReportedBeforeTheUpstreamCloses(t *testing.T) {
+	router, manager := routerWithTwoSubscribers(t)
+	reports, attached := 0, int64(-1)
+	var reported routerDrain
+	router.Stop(300*time.Millisecond, func(drain routerDrain) {
+		reports++
+		reported, attached = drain, manager.clientSubscriptionCount()
+	})
+	require.Equal(t, 1, reports)
+	require.Equal(t, int64(2), attached, "the upstream closes follow the report")
+	require.Equal(t, int64(2), reported.afterDrain.subscriptions)
+	require.False(t, reported.completed)
+	require.Equal(t, int64(0), manager.clientSubscriptionCount(), "the stop released the subscriptions after the report")
+}
+
+// A drain that runs out its deadline: two clients hold their sockets and one shared subscription
+// through it. The event reports the deadline missed and what was still open at both reads; the
+// subscriptions are read before the manager's Close releases them.
+func TestRouterShutdown_DrainMissesItsDeadline(t *testing.T) {
+	router, manager := routerWithTwoSubscribers(t)
 	read := captureRouterShutdown(t)
 	const deadline = 300 * time.Millisecond
 	newRouterShutdownReport(time.Now()).stopOnSignal(signalledContext(syscall.SIGINT), func() {}, router, deadline)

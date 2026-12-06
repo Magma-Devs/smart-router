@@ -461,10 +461,10 @@ func (rpsr *RPCSmartRouter) Start(ctx context.Context, options *rpcSmartRouterSt
 	return nil
 }
 
-// Stop drains the client-facing listeners within shutdownGracePeriod, then closes the upstream
-// connections, the cache client and the usage sink. It returns what router_shutdown reports of the
-// drain.
-func (rpsr *RPCSmartRouter) Stop(shutdownGracePeriod time.Duration) routerDrain {
+// Stop drains the client-facing listeners within shutdownGracePeriod, calls onDrained with what
+// router_shutdown reports of the drain, then closes the upstream connections, the cache client and
+// the usage sink.
+func (rpsr *RPCSmartRouter) Stop(shutdownGracePeriod time.Duration, onDrained func(routerDrain)) {
 	utils.FormatInfo("RPCSmartRouter: shutdown signal received, draining",
 		utils.LogAttr("gracePeriod", shutdownGracePeriod),
 	)
@@ -497,6 +497,7 @@ func (rpsr *RPCSmartRouter) Stop(shutdownGracePeriod time.Duration) routerDrain 
 	drain.duration = time.Since(drainStart)
 	drain.completed = shutdownCtx.Err() == nil
 	drain.afterDrain = rpsr.openWork()
+	onDrained(drain)
 
 	// Phase 2: close upstream connections (provider WS pools, gRPC streaming pools).
 	// This must run AFTER Phase 1 so in-flight relays don't lose their pools mid-call.
@@ -529,7 +530,6 @@ func (rpsr *RPCSmartRouter) Stop(shutdownGracePeriod time.Duration) routerDrain 
 	}
 
 	utils.FormatInfo("RPCSmartRouter: graceful shutdown complete")
-	return drain
 }
 
 // debugMuxDeps bundles the state the debug HTTP handlers reach into. Bundling

@@ -21,10 +21,12 @@ the contract for `schema` 1.
 `protocol/rpcsmartrouter/router_shutdown.go`. The router command (`RunE` in `rpcsmartrouter.go`)
 sets it up as it starts:
 
-- **A stop signal.** `stopOnSignal` waits for the serve context to end, drains the router through
-  `RPCSmartRouter.Stop` and writes the event once `Stop` returns: after the listeners drained, the
-  upstream connections, the cache client and the usage sink closed. The command then returns no
-  error.
+- **A stop signal.** `stopOnSignal` waits for the serve context to end and stops the router through
+  `RPCSmartRouter.Stop`, which drains the listeners and then closes the upstream connections, the
+  cache client and the usage sink. The event is written when the drain ends, before those closes:
+  they can outlast the time the process has left to stop (the usage sink's flush waits up to its
+  export timeout), and a SIGKILL writes nothing. A line written during the closes comes after the
+  event. The command then returns no error.
 - **A FATAL line.** `utils.FormatFatal` writes the event just before the FATAL line, whose write ends
   the process with exit code 1. This holds from the moment the command starts, so a FATAL line while
   the configuration loads writes it too. Nothing drains.
@@ -36,7 +38,9 @@ sets it up as it starts:
   other deferred calls in `RunE` run before it. Nothing drains.
 
 The event is written once per process: a panic after a signal stop wrote its event, or after a
-FATAL line's, writes nothing more.
+FATAL line's, writes nothing more. A FATAL line or a panic during the closes after the drain
+follows the signal stop's event and writes none: the event reads `cause` `signal` and `exit_code`
+`0`, and the process exits with code 1 or 2.
 
 ### Stops that write no event
 
@@ -48,7 +52,8 @@ of its code, and the others end it from a goroutine that cannot reach the comman
   stack trace on stderr.
 - **A Go fatal error** (`fatal error: concurrent map writes`, a stack overflow), which no recover
   catches, on any goroutine.
-- **SIGKILL**, including Kubernetes' after `terminationGracePeriodSeconds`.
+- **SIGKILL**, including Kubernetes' after `terminationGracePeriodSeconds`. One that arrives during
+  the closes after a drain follows the event that drain wrote.
 - **An out-of-memory kill**: the kernel sends SIGKILL.
 
 For these, read the container's status in Kubernetes: `lastState.terminated` (`reason`, `exitCode`,
@@ -57,8 +62,9 @@ An out-of-memory kill reads `OOMKilled` with exit code 137, a SIGKILL `Error` wi
 fatal error `Error` with 2. A restart with no `router_shutdown` line before it is one of these, or
 one of the stops below.
 
-Also not written for: a second SIGINT or SIGTERM during the drain, which ends the process at once;
-a command that returns an error before it serves (its error line records it); the `test` command.
+Also not written for: a second SIGINT or SIGTERM during the drain, which ends the process at once
+(one during the closes after the drain ends it at once too, after the event); a command that
+returns an error before it serves (its error line records it); the `test` command.
 
 ## Fields
 
@@ -69,7 +75,7 @@ a command that returns an error before it serves (its error line records it); th
 | `cause` | string | always | Why the router stopped; see [cause](#cause). |
 | `signal` | string | `cause` is `signal` | The signal that stopped it: `SIGTERM` or `SIGINT`. |
 | `panic_type` | string | `cause` is `panic` | The Go type of the panic's value, as `%T` prints it: `*errors.errorString`, `runtime.boundsError`, `string`. Never the value's text. |
-| `exit_code` | number | always | The code the process is about to exit with: `0` after a drain, when the command returns no error; `1` before a FATAL line, which exits with it; `2` on a panic, which Go exits with. |
+| `exit_code` | number | always | The code the process is about to exit with: `0` after a drain, when the command returns no error; `1` before a FATAL line, which exits with it; `2` on a panic, which Go exits with. A process that something ends during the closes after a drain (a FATAL line, a panic, a signal) exits with that ending's code, and its event reads `0`. |
 | `uptime_ms` | number | always | Milliseconds from the command starting to the event. |
 | `drain_deadline_ms` | number | after a drain | `--shutdown-grace-period`, in milliseconds. |
 | `drain_completed` | boolean | after a drain | `true` when every listener's `Shutdown` returned before the deadline. A `Shutdown` that returns its own error in time counts as returned. |
@@ -122,6 +128,11 @@ the listeners' drains return, or at the deadline.
   panics after a signal stop wrote its event: the panic propagates and no second event is written.
 - `TestRouterShutdown_SecondSignalEndsTheDrain` sends a second SIGTERM during a drain: the process
   dies of it, with no event.
+- `TestRouterShutdown_WrittenBeforeTheClosesAfterTheDrain` holds the usage sink's close open and
+  reads the event while it is held. `TestRouterShutdown_DrainIsReportedBeforeTheUpstreamCloses`
+  reads the subscriptions still attached as `Stop` reports its drain.
+  `TestRouterShutdown_EndingInTheClosesWritesNothingMore` ends the process during the usage sink's
+  close with a second SIGTERM, a FATAL line and a panic: each leaves the drain's event and no other.
 - `TestRouterShutdown_DrainMissesItsDeadline` holds two WebSocket clients on one subscription
   through a drain; `TestRouterShutdown_DrainCompletesBeforeTheClosesAfterIt` closes a usage sink
   that outlasts the deadline after a drain that met it.

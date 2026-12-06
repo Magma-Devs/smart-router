@@ -143,7 +143,8 @@ func (e *routerShutdown) MarshalZerologObject(event *zerolog.Event) {
 }
 
 // routerShutdownReport writes one router's router_shutdown, once: a FATAL line during the drain
-// writes it, and the drain's own is then not written.
+// writes it, and the drain's own is then not written; a FATAL line or a panic during the closes
+// after the drain follows the drain's, and writes none.
 type routerShutdownReport struct {
 	started time.Time
 	written atomic.Bool
@@ -163,9 +164,10 @@ func (r *routerShutdownReport) write(event *routerShutdown) {
 	utils.LogEvent(routerShutdownEvent, event)
 }
 
-// stopOnSignal waits for ctx to end, drains router and writes the event. stopSignals ends the
-// signal subscription first, so a second SIGINT or SIGTERM during the drain ends the process at
-// once, without the event.
+// stopOnSignal waits for ctx to end and stops router, writing the event as the drain ends: the
+// closes after it can outlast the time the process has left, and a SIGKILL writes nothing.
+// stopSignals ends the signal subscription first, so a second SIGINT or SIGTERM ends the process at
+// once: without the event during the drain, after it during the closes.
 func (r *routerShutdownReport) stopOnSignal(ctx context.Context, stopSignals context.CancelFunc, router *RPCSmartRouter, gracePeriod time.Duration) {
 	<-ctx.Done()
 	event := &routerShutdown{cause: routerShutdownCancelled}
@@ -174,9 +176,10 @@ func (r *routerShutdownReport) stopOnSignal(ctx context.Context, stopSignals con
 		event.cause, event.signal = routerShutdownSignal, signalName(received.signal)
 	}
 	stopSignals()
-	drain := router.Stop(gracePeriod)
-	event.drain = &drain
-	r.write(event)
+	router.Stop(gracePeriod, func(drain routerDrain) {
+		event.drain = &drain
+		r.write(event)
+	})
 }
 
 // writeBeforeFatalLine makes a FATAL line write the event first; the line then ends the process
