@@ -171,3 +171,34 @@ func TestANameGivenByURLNeverFeedsTheBatchSizeHistogram(t *testing.T) {
 		})
 	}
 }
+
+// The method label written beside function (AliasMethod) copies function's value as it is scraped,
+// so an unmatched name given by URL reads its shape under both names, and its address under neither.
+func TestTheMethodLabelBesideFunctionReadsTheSameShape(t *testing.T) {
+	registry := prometheus.NewRegistry()
+	m := NewSmartRouterMetricsManager(SmartRouterMetricsManagerOptions{Registry: registry})
+	const address = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t"
+	const shape = "Default-/v1/accounts/{}/transactions"
+	m.RecordDirectRelayStart("TRX", spectypes.APIInterfaceRest, "node-1", defaultName("/v1/accounts/"+address+"/transactions"))
+	m.RecordDirectRelayEnd("TRX", spectypes.APIInterfaceRest, "node-1", defaultName("/v1/accounts/"+address+"/transactions"), 1, RelayOutcomeSuccess, &RelayMetrics{})
+	m.RecordRouterEndToEndLatency("TRX", spectypes.APIInterfaceRest, defaultName("/v1/accounts/"+address+"/transactions"), 1)
+
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	aliased := 0
+	for _, family := range families {
+		for _, metric := range family.GetMetric() {
+			labels := map[string]string{}
+			for _, pair := range metric.GetLabel() {
+				labels[pair.GetName()] = pair.GetValue()
+				require.NotContains(t, pair.GetValue(), address, "%s{%s}", family.GetName(), pair.GetName())
+			}
+			if function, ok := labels["function"]; ok && labels["spec"] == "TRX" {
+				require.Equal(t, shape, function, family.GetName())
+				require.Equal(t, function, labels["method"], "%s writes method beside function", family.GetName())
+				aliased++
+			}
+		}
+	}
+	require.Positive(t, aliased, "a family with function and method recorded the request")
+}

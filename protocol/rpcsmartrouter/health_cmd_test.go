@@ -604,7 +604,21 @@ func TestEndpointsForProviders(t *testing.T) {
 // TestHealthCommand_RejectsUnbootableCrossValidation drives the real health command against a config whose
 // cross-validation policy names a chain/api no endpoint serves. The router refuses to boot on it, so the
 // diagnostic command an operator reaches for to find out why must fail too, non-zero (MAG-3604).
+// The command's RunE sets the process's log format and level, and the tests after this one run at
+// the package's: debug, as text.
 func TestHealthCommand_RejectsUnbootableCrossValidation(t *testing.T) {
+	t.Run("the command fails", testHealthCommandRejectsUnbootableCrossValidation)
+	require.True(t, utils.IsDebugEnabled(), "the health command left the process above debug")
+	require.False(t, utils.JsonFormat, "the health command left the process logging JSON")
+}
+
+func testHealthCommandRejectsUnbootableCrossValidation(t *testing.T) {
+	jsonFormat := utils.JsonFormat
+	t.Cleanup(func() {
+		utils.JsonFormat = jsonFormat        // first: SetGlobalLoggingLevel builds the sink in this format
+		utils.SetGlobalLoggingLevel("debug") // utils' package default
+	})
+
 	dir := t.TempDir()
 	cfg := dir + "/router.yml"
 	require.NoError(t, os.WriteFile(cfg, []byte(

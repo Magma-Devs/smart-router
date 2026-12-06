@@ -23,7 +23,8 @@ const RedactedURLMark = "/" + RedactedMark
 // CutMiddleRedacted redacts the parts of a text apart, cut where these patterns cannot reach. It
 // reads two things off them: no match holds whitespace, "," or a brace, the quoted query value
 // included (cutSplit), and every match holds a scheme's or a port's ":", a dot between host labels,
-// or "localhost" (anchorAt). A pattern that breaks either must be reflected there.
+// or "localhost" (anchorAt, and mayHoldURL, which skips the patterns for text with none of them). A
+// pattern that breaks either must be reflected there.
 const (
 	urlStop   = `\s"'` + "`" + `<>\\^{}|\[\],;)`
 	queryStop = `\s"'` + "`" + `<>\\^{}|\[\],)`
@@ -123,8 +124,9 @@ func ReplaceURLs(s, replacement string) string {
 // masks only the userinfo password), a message that interpolated a node-url, or
 // a body a node sent back.
 //
-// The delimiter check keeps the url pass near-free for the log lines that hold
-// no url, which is nearly all of them.
+// The url pass runs only on text that may hold a url (mayHoldURL), which keeps it
+// near-free for the log lines that hold none, nearly all of them, a provider
+// name with its interface ("prov-1/jsonrpc") and a dotless REST path included.
 func RedactSecrets(s string) string {
 	return redactSecretsWith(configuredSecrets.Load(), s)
 }
@@ -133,18 +135,28 @@ func RedactSecrets(s string) string {
 // that CutMiddleRedacted redacts apart all see the same values.
 func redactSecretsWith(r *secretRedactor, s string) string {
 	s = r.replace(s)
-	if !strings.Contains(s, "://") && !strings.ContainsAny(s, "/?#") {
+	if !strings.ContainsAny(s, "/?#") {
 		return s
 	}
-	if strings.Contains(s, `:\/\/`) {
-		s = escapedURLInText.ReplaceAllStringFunc(s, redactEscapedURL)
+	redacted := s
+	if mayHoldURL(s) {
+		if strings.Contains(redacted, `:\/\/`) {
+			redacted = escapedURLInText.ReplaceAllStringFunc(redacted, redactEscapedURL)
+		}
+		redacted = urlInText.ReplaceAllStringFunc(redacted, RedactURL)
+		redacted = schemeLessURLInText.ReplaceAllStringFunc(redacted, RedactURL)
 	}
-	redacted := urlInText.ReplaceAllStringFunc(s, RedactURL)
-	redacted = schemeLessURLInText.ReplaceAllStringFunc(redacted, RedactURL)
 	if strings.Contains(redacted, RedactedURLMark+RedactedMark) {
 		redacted = repeatedURLMark.ReplaceAllString(redacted, RedactedURLMark)
 	}
 	return redacted
+}
+
+// mayHoldURL reports whether s holds a byte every url the patterns match holds (anchorAt): the ":"
+// of a scheme or a port, the "." between host labels, or "localhost". Text with none of them, which
+// a "/" alone does not change, is left to the mark pass.
+func mayHoldURL(s string) bool {
+	return strings.ContainsAny(s, ":.") || strings.Contains(s, "localhost")
 }
 
 // repeatedURLMark is a url mark followed by more marks. A registered secret inside a url is

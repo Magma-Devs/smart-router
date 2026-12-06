@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"github.com/magma-Devs/smart-router/ecosystem/cache/redisstore"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
@@ -60,10 +61,35 @@ var (
 func getRespCacheMetrics() *respCacheMetricsSet {
 	respCacheMetricsOnce.Do(func() {
 		m := newRespCacheMetricsSet()
-		prometheus.MustRegister(m.connectionErrors, m.opsFailed, m.connected, m.endpointConnected, m.endpointConnectionErrors, m.skipped, m.breakerOpen, m.poolTotalConns, m.poolIdleConns, m.poolStaleConns)
+		prometheus.MustRegister(m.collectors()...)
 		respCacheMetrics = m
 	})
 	return respCacheMetrics
+}
+
+func (m *respCacheMetricsSet) collectors() []prometheus.Collector {
+	return []prometheus.Collector{m.connectionErrors, m.opsFailed, m.connected, m.endpointConnected, m.endpointConnectionErrors, m.skipped, m.breakerOpen, m.poolTotalConns, m.poolIdleConns, m.poolStaleConns}
+}
+
+// RespCacheMetricCollectors returns a fresh, unregistered set of the RESP cache backend's
+// collectors, for the telemetry catalog.
+func RespCacheMetricCollectors() []prometheus.Collector {
+	return newRespCacheMetricsSet().collectors()
+}
+
+// RespCacheMetricUnits is the unit of each family RespCacheMetricCollectors builds, for the
+// telemetry catalog.
+var RespCacheMetricUnits = map[string]metrics.FamilyUnit{
+	"smartrouter_resp_cache_connection_errors_total":          metrics.Unitless(metrics.UnitlessCount),
+	"smartrouter_resp_cache_failed_total":                     metrics.Unitless(metrics.UnitlessCount),
+	"smartrouter_resp_cache_connected":                        metrics.Unitless(metrics.UnitlessFlag),
+	"smartrouter_resp_cache_endpoint_connected":               metrics.Unitless(metrics.UnitlessFlag),
+	"smartrouter_resp_cache_endpoint_connection_errors_total": metrics.Unitless(metrics.UnitlessCount),
+	"smartrouter_resp_cache_skipped_total":                    metrics.Unitless(metrics.UnitlessCount),
+	"smartrouter_resp_cache_breaker_open":                     metrics.Unitless(metrics.UnitlessFlag),
+	"smartrouter_resp_cache_pool_total_conns":                 metrics.Unitless(metrics.UnitlessCount),
+	"smartrouter_resp_cache_pool_idle_conns":                  metrics.Unitless(metrics.UnitlessCount),
+	"smartrouter_resp_cache_pool_stale_conns":                 metrics.Unitless(metrics.UnitlessCount),
 }
 
 // newRespCacheMetricsSet builds the series without registering them. The

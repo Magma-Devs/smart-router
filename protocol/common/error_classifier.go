@@ -415,11 +415,11 @@ var multiversXRESTRows = []errorMapping{
 // cosmosGatewayRESTRows is what the Cosmos SDK's gRPC-gateway, a Cosmos chain's REST interface,
 // writes in its error body. Its beyond-head sentence is read at the start of the message, where the
 // gateway writes it (restNodeSentence).
-var cosmosGatewayRESTRows = []errorMapping{
+var cosmosGatewayRESTRows = slices.Concat([]errorMapping{
 	{restNodeSentence("requested block height is bigger then the chain length"), RouterErrorChainBlockNotFound}, // 400
 	{CodeAndMessage(500, "is not available, lowest height"), RouterErrorChainStatePruned},                       // pruned height
 	{CodeAndMessage(500, "decoding bech32 failed"), RouterErrorUserInvalidParams},                               // malformed address
-}
+}, cometBFTRelayedRESTRows) // CometBFT's answers about the node's own configuration, under the gateway's 500
 
 // restRefusalRows are the broadcast-refusal rows the REST reader's messages can carry, Cosmos's and
 // Tron's. They open the generic REST table (init), and chainInterfaceVerdict runs them ahead of a
@@ -661,7 +661,9 @@ var genericErrorMappings = map[TransportType][]errorMapping{
 		// router puts many clients' subscriptions on one upstream connection and CometBFT allows a
 		// client 5 by default, so the first is routine. None is the endpoint failing: the first two
 		// are neither scored nor held off, and the last holds the url off for subscriptions.
-		// Each is read as a whole reply (cometBFTSubscribeRefusal).
+		// Each is read as a whole reply (cometBFTSubscribeRefusal). broadcast_tx_commit checks the two
+		// limits before it sends the transaction, and refuses in the same words: a relay refused so is
+		// neither scored nor held off, since only the WebSocket manager acts on the last.
 		{cometBFTSubscribeRefusal(`max_subscriptions_per_client \d+ reached`), RouterErrorNodeSubscriptionLimit},
 		{cometBFTSubscribeRefusal(`already subscribed`), RouterErrorNodeSubscriptionLimit},
 		{cometBFTSubscribeRefusal(`max_subscription_clients \d+ reached`), RouterErrorNodeSubscriptionCapacity},
@@ -691,6 +693,24 @@ var genericErrorMappings = map[TransportType][]errorMapping{
 		{cometBFTInternalError(`there are \d+ chunks, -?\d+ is invalid`), RouterErrorUserInvalidParams},
 		{cometBFTInternalError(`min height \d+ can't be greater than max height \d+`), RouterErrorChainDataNotAvailable},
 		{cometBFTInternalError(`page should be within \[1, \d+\] range, given \d+`), RouterErrorChainDataNotAvailable},
+		// A node's answer about its own configuration or what it keeps (rpc/core and state, the same
+		// sentences in v0.34, v0.37, v0.38 and v1.0); none is the node failing.
+		//   - A capability its config leaves out, which another node may have: asked elsewhere,
+		//     blamed on none. Indexing switched off (tx_index.indexer = "null"); the psql indexer,
+		//     which writes to Postgres and serves no lookup or search (state/indexer/sink/psql); and
+		//     ABCI results it is configured not to keep (storage.discard_abci_responses: "abci
+		//     responses" up to v0.37, "finalize block responses" from v0.38).
+		//   - A genesis it keeps in chunks, which genesis does not serve, only genesis_chunked. Every
+		//     node of the chain answers it alike, since the chunk size is fixed (16 MiB): the request
+		//     ends with the first node's answer, and none is blamed.
+		//   - ABCI results, a validator set or consensus params it does not hold for a height inside
+		//     its block range (state it pruned, or never had after a state sync) are data scope, as a
+		//     pruned height is. v0.34 to v1.0 write the database's error after the consensus params'.
+		{cometBFTInternalError(`(?:transaction|block) indexing is disabled`), RouterErrorNodeMethodNotSupported},
+		{cometBFTInternalError(`the (?:TxIndexer\.(?:Get|Search)|BlockIndexer\.Search) method is not supported`), RouterErrorNodeMethodNotSupported},
+		{cometBFTInternalError(`node is not persisting (?:abci|finalize block) responses`), RouterErrorNodeMethodNotSupported},
+		{cometBFTInternalError(`genesis response is large, please use the genesis_chunked API instead`), RouterErrorChainResponseTooLarge},
+		{cometBFTInternalError(`could not find (?:results|validator set|consensus params) for height #\d+`), RouterErrorChainDataNotAvailable},
 		// A batch is classified with its HTTP status for a code, so the -32603 row below never
 		// reaches an element, and on main a batch's internal error was UNKNOWN_ERROR: retried, and
 		// not the endpoint's fault. An element's internal error whose data no row above reads keeps
@@ -1019,7 +1039,7 @@ func grpcErrorMappings() []errorMapping {
 		mappings = append(mappings, errorMapping{MessageContains(text), RouterErrorNodeRateLimited})
 	}
 
-	return append(mappings, []errorMapping{
+	mappings = append(mappings, []errorMapping{
 		{GRPCCodeEquals(14), RouterErrorNodeServiceUnavailable}, // codes.Unavailable
 		// 1, 4, 13 and 15 are provider faults too; their rows are grpcProviderFaultMappings,
 		// which init appends after every text row. Deliberately NOT registered, each for its
@@ -1036,6 +1056,7 @@ func grpcErrorMappings() []errorMapping {
 		{MessageContains("not implemented"), RouterErrorNodeUnimplemented},
 		{MessageContains("service not found"), RouterErrorNodeUnimplemented},
 	}...)
+	return append(mappings, cometBFTRelayedGRPCRows...)
 }
 
 // grpcProviderFaultMappings are the statuses the rulebook's gRPC status table calls a provider
@@ -1644,9 +1665,19 @@ func RedactAddresses(text string) string {
 // withheld first (utils.RedactSecrets). A host is matched with or without the dot that ends a fully
 // qualified name, since a dial writes the name as it was configured.
 func RedactNodeAddress(text, nodeURL string) string {
+	return RedactNodeAddressAs(text, nodeURL, "[address]")
+}
+
+// RedactNodeAddressAs is RedactNodeAddress with the node's host written as name, the name the
+// caller gives the node elsewhere. An IP address is still written "[address]": a dial names the
+// router's own end of the connection the same way. A name that holds the host, such as the
+// redacted url `smart-router health` names an inline provider by, leaves the host as it stands:
+// written for the host, it would hold the host again for the next pass to replace.
+func RedactNodeAddressAs(text, nodeURL, name string) string {
 	text = utils.RedactSecrets(text)
-	if host := nodeHostName(nodeURL); host != "" {
-		text = nodeHostInText(host).ReplaceAllString(text, "${1}[address]")
+	if host := nodeHostName(nodeURL); host != "" && !nodeHostInText(host).MatchString(name) {
+		// "$" in a template names a group, so a name's own "$" is written "$$".
+		text = nodeHostInText(host).ReplaceAllString(text, "${1}"+strings.ReplaceAll(name, "$", "$$"))
 	}
 	return RedactSocketAddresses(text)
 }
@@ -1712,20 +1743,49 @@ func nodeHostName(nodeURL string) string {
 // there is nothing to replace. errors.Is and errors.As still reach err, and status.FromError its gRPC
 // code, with the replaced text as the message.
 func WithoutNodeAddress(err error, nodeURL string) error {
+	return WithNodeAddressAs(err, nodeURL, "[address]")
+}
+
+// WithNodeAddressAs is WithoutNodeAddress with the node's host written as name (RedactNodeAddressAs).
+func WithNodeAddressAs(err error, nodeURL, name string) error {
 	if err == nil {
 		return nil
 	}
 	text := err.Error()
-	if redacted := RedactNodeAddress(text, nodeURL); redacted != text {
-		return &nodeAddressRedactedError{text: redacted, cause: err}
+	if redacted := RedactNodeAddressAs(text, nodeURL, name); redacted != text {
+		return &nodeAddressRedactedError{text: redacted, cause: err, nodeURL: nodeURL, name: name}
 	}
 	return err
 }
 
-// nodeAddressRedactedError is an error whose text WithoutNodeAddress replaced.
+// NodeAddressAsIn writes text as the first error in err's chain that WithNodeAddressAs or
+// WithoutNodeAddress replaced names its node: the host as that error's name, an IP address as
+// "[address]". text is returned as is when err's chain holds no such error. A text read from
+// deeper in err's chain, past that error, gets the same names this way.
+func NodeAddressAsIn(err error, text string) string {
+	var named *nodeAddressRedactedError
+	if errors.As(err, &named) {
+		return RedactNodeAddressAs(text, named.nodeURL, named.name)
+	}
+	return text
+}
+
+// NodeNameIn is the name the first error in err's chain that WithNodeAddressAs replaced gives its
+// node, or "" when there is none or it names the node "[address]" (WithoutNodeAddress).
+func NodeNameIn(err error) string {
+	var named *nodeAddressRedactedError
+	if errors.As(err, &named) && named.name != "[address]" {
+		return named.name
+	}
+	return ""
+}
+
+// nodeAddressRedactedError is an error whose text WithNodeAddressAs replaced, naming the node at
+// nodeURL as name.
 type nodeAddressRedactedError struct {
-	text  string
-	cause error
+	text          string
+	cause         error
+	nodeURL, name string
 }
 
 func (e *nodeAddressRedactedError) Error() string { return e.text }
