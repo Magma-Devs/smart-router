@@ -97,10 +97,6 @@ func (rpccl *RPCConsumerLogs) GetMessageSeed() string {
 	return "GUID_" + strconv.Itoa(rand.Intn(10000000000))
 }
 
-func (rpccl *RPCConsumerLogs) SetProtocolError(chainId string, apiInterface string, providerAddress string, method string) {
-	rpccl.consumerMetricsManager.SetProtocolError(chainId, apiInterface, providerAddress, method)
-}
-
 func (rpccl *RPCConsumerLogs) RecordIncidentRetry(chainId string, apiInterface string, method string, count uint64, success bool) {
 	rpccl.consumerMetricsManager.RecordIncidentRetry(chainId, apiInterface, method, count, success)
 }
