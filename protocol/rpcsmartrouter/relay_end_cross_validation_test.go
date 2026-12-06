@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"sync"
 	"testing"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
+	"github.com/magma-Devs/smart-router/utils"
 	"github.com/magma-Devs/smart-router/utils/rand"
 	zerolog "github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
@@ -235,4 +237,48 @@ func TestRelayEndCrossValidation_AskedLeavesOutAttemptsNeverSent(t *testing.T) {
 		require.Equal(t, attemptOutcomeNotSent, attempt["outcome"])
 	}
 	require.Equal(t, float64(0), round["asked"], "no provider was sent the request")
+}
+
+// A client that leaves after an attempt came back does not leave the reason empty: the round's
+// results so far decide the reply, as they do when the budget runs out. One answer of the two the
+// rule asks for is insufficient-responses, the reply header's reason, beside stop_reason CallerGone.
+// Only a client that leaves before any attempt came back gets no reason.
+func TestRelayEndCrossValidation_ACallerGoneAfterAnAnswerKeepsTheReason(t *testing.T) {
+	rand.InitRandomSeed()
+	read := captureRelayEnds(t)
+	answered := make(chan struct{})
+	var once sync.Once
+	server, _ := newRelayEndServerWithBackups(t, "ETH1", spectypes.APIInterfaceJsonRPC, ethJsonRPCParser(t), []relayEndNode{
+		{"node-a", func(w http.ResponseWriter, r *http.Request) {
+			relayEndReply(200, relayEndBalance, 0)(w, r)
+			once.Do(func() { close(answered) })
+		}},
+		{"node-b", relayEndSilent},
+		{"node-c", relayEndSilent},
+	}, nil)
+
+	const guid = 8_036_003
+	ctx, leave := context.WithCancel(utils.WithUniqueIdentifier(context.Background(), guid))
+	defer leave()
+	go func() {
+		select {
+		case <-answered:
+			time.Sleep(time.Second) // the router reads node-a's answer into the round
+		case <-time.After(10 * time.Second):
+		}
+		leave()
+	}()
+	result, err := server.SendRelay(ctx, "", relayEndRead, http.MethodPost, relayEndNoCustomerID, "", nil, relayEndCrossValidate(3, 2))
+	require.Error(t, err)
+	require.NotNil(t, result)
+	require.Equal(t, common.CrossValidationReasonInsufficientResponses, result.CrossValidationFailureReason, "the reply header's reason")
+
+	line := onlyRelayEnd(t, read(), guid)
+	outcome, round := relayEndRound(t, line)
+	require.Equal(t, relaycore.StopReasonCallerGone, relayEndField(t, line, "stop_reason"))
+	require.Equal(t, false, relayEndField(t, line, "has_reply"))
+	require.Equal(t, relayOutcomeNoAnswer, outcome)
+	require.Equal(t, float64(1), round["answers"], "setup: node-a's answer reached the round before the client left")
+	require.Equal(t, float64(3), round["asked"])
+	require.Equal(t, common.CrossValidationReasonInsufficientResponses, round["reason"])
 }
