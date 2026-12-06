@@ -2185,6 +2185,16 @@ func (csm *ConsumerSessionManager) GetSessions(ctx context.Context, wantedProvid
 		stickiness = ""
 	}
 
+	// A pool emptied by the caller's own router-providers-block is the caller's doing, not a router with
+	// no provider: it is marked ProvidersBlockedByCallerError (MAG-5255). A pinned refusal keeps its
+	// own error.
+	defer func() {
+		if errors.Is(errRet, PairingListEmptyError) && !errors.Is(errRet, SelectedProviderUnavailableError) &&
+			!errors.Is(errRet, SelectedProviderAlreadyFailedError) && csm.callerBlockedEveryProvider(usedProviders) {
+			errRet = fmt.Errorf("%w: %w", ProvidersBlockedByCallerError, errRet)
+		}
+	}()
+
 	// The caller's own router-select-provider name, before a sticky claim below can fill
 	// selectedProvider. Only that name can be the caller's mistake: a refusal of it that names no
 	// provider of this router at all is marked SelectedProviderNotConfiguredError, which the
@@ -2844,6 +2854,45 @@ func (csm *ConsumerSessionManager) selectedProviderConfigured(name string) bool 
 		}
 	}
 	return false
+}
+
+// callerBlockedEveryProvider reports whether the request's own router-providers-block names every
+// provider of this route, primary or backup, blocked by the router or not. A route with no provider
+// at all is not the caller's doing. It takes the read lock itself, so the caller must not hold
+// csm.lock.
+func (csm *ConsumerSessionManager) callerBlockedEveryProvider(usedProviders UsedProvidersInf) bool {
+	caller, ok := usedProviders.(interface{ CallerBlockedProviders() map[string]struct{} })
+	if !ok {
+		return false
+	}
+	blocked := caller.CallerBlockedProviders()
+	if len(blocked) == 0 {
+		return false
+	}
+	csm.lock.RLock()
+	defer csm.lock.RUnlock()
+	route := make(map[string]struct{}, len(csm.pairing)+len(csm.backupProviders))
+	for address := range csm.pairing {
+		route[address] = struct{}{}
+	}
+	for address := range csm.backupProviders {
+		route[address] = struct{}{}
+	}
+	for address := range csm.blockedBackupProviders {
+		route[address] = struct{}{}
+	}
+	for _, address := range csm.currentlyBlockedProviderAddresses {
+		route[address] = struct{}{}
+	}
+	if len(route) == 0 {
+		return false
+	}
+	for address := range route {
+		if _, excluded := blocked[address]; !excluded {
+			return false
+		}
+	}
+	return true
 }
 
 // convertSelectionStatsToMetrics converts SelectionStats to metrics format with all provider scores

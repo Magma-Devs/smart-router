@@ -10,8 +10,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"testing"
 	"time"
 
@@ -52,34 +53,56 @@ func requireRESTRouterReply(t *testing.T, body []byte, guid string, code RouterR
 	return reply.Error.Message
 }
 
-// cosmosHubParsingRelay is a relay that parses each request with parser (COSMOSHUB's REST spec),
-// refuses what the parser refuses, and answers 200 for the rest; providerCalls counts the requests
-// that reached it: the history rows a provider would write.
-func cosmosHubParsingRelay(parser ChainParser) (relay *recordingRelaySender, providerCalls *atomic.Int64) {
-	providerCalls = &atomic.Int64{}
-	relay = &recordingRelaySender{send: func(call relayCall) (*common.RelayResult, error) {
-		if _, err := parser.ParseMsg(call.url, []byte(call.req), call.connectionType, call.metadata, extensionslib.ExtensionInfo{}); err != nil {
-			return nil, err
-		}
-		providerCalls.Add(1)
-		return &common.RelayResult{Reply: &pairingtypes.RelayReply{Data: []byte(`{"ok":true}`)}, StatusCode: http.StatusOK}, nil
-	}}
-	return relay, providerCalls
+// upstreamCalls records the requests that reached a provider, each by the method the node is sent:
+// the type of the collection the request was parsed on, which the REST sender sends with.
+type upstreamCalls struct {
+	mu      sync.Mutex
+	methods []string
 }
 
-// cosmosHubRESTApp is the REST listener's app in front of cosmosHubParsingRelay.
-func cosmosHubRESTApp(t *testing.T, parser ChainParser) (app *fiber.App, providerCalls *atomic.Int64) {
+func (u *upstreamCalls) record(method string) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.methods = append(u.methods, method)
+}
+
+func (u *upstreamCalls) sent() []string {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return append([]string(nil), u.methods...)
+}
+
+// cosmosHubParsingRelay is a relay that parses each request with parser (COSMOSHUB's REST spec),
+// refuses what the parser refuses, and answers 200 for the rest; calls records the requests that
+// reached it: the history rows a provider would write.
+func cosmosHubParsingRelay(parser ChainParser) (relay *recordingRelaySender, calls *upstreamCalls) {
+	calls = &upstreamCalls{}
+	relay = &recordingRelaySender{send: func(call relayCall) (*common.RelayResult, error) {
+		message, err := parser.ParseMsg(call.url, []byte(call.req), call.connectionType, call.metadata, extensionslib.ExtensionInfo{})
+		if err != nil {
+			return nil, err
+		}
+		calls.record(message.GetApiCollection().CollectionData.Type)
+		return &common.RelayResult{Reply: &pairingtypes.RelayReply{Data: []byte(`{"ok":true}`)}, StatusCode: http.StatusOK}, nil
+	}}
+	return relay, calls
+}
+
+// cosmosHubRESTApp is the REST listener's app in front of cosmosHubParsingRelay, built as the router
+// builds it (NewChainListener), with cmdFlags.
+func cosmosHubRESTApp(t *testing.T, parser ChainParser, cmdFlags common.ConsumerCmdFlags) (app *fiber.App, calls *upstreamCalls) {
 	t.Helper()
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
 	}
-	relay, providerCalls := cosmosHubParsingRelay(parser)
+	relay, calls := cosmosHubParsingRelay(parser)
 	logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
 	require.NoError(t, err)
-	listener := NewRestChainListener(context.Background(), &routersession.RPCEndpoint{
+	listener, err := NewChainListener(context.Background(), &routersession.RPCEndpoint{
 		NetworkAddress: "127.0.0.1:0", ChainID: "COSMOSHUB", ApiInterface: spectypes.APIInterfaceRest, HealthCheckPath: common.DEFAULT_HEALTH_PATH,
-	}, relay, alwaysHealthyReporter{}, logger)
-	return listener.newApp(context.Background(), common.ConsumerCmdFlags{}), providerCalls
+	}, relay, alwaysHealthyReporter{}, logger, parser, nil, nil)
+	require.NoError(t, err)
+	return listener.(*RestChainListener).newApp(context.Background(), cmdFlags), calls
 }
 
 // testApp sends req to app in memory and returns the status, headers and body.
@@ -91,133 +114,6 @@ func testApp(t *testing.T, app *fiber.App, req *http.Request) (int, http.Header,
 	body, err := io.ReadAll(resp.Body)
 	require.NoError(t, err)
 	return resp.StatusCode, resp.Header, body
-}
-
-// MAG-5255 T1, decision R-D4, and MAG-3525 for HEAD. A method the spec has no collection for is
-// refused before any provider is asked: 405, Allow with the methods the path is served with, and
-// REQUEST_REFUSED. COSMOSHUB serves REST with GET and POST. A PUT, a PATCH, a DELETE and a HEAD of a
-// path its GET collection lists used to get 501 (HEAD and PUT) or 204 with nothing done (DELETE). A
-// GET in the same test reaches the provider.
-func TestRESTListener_AMethodTheSpecHasNoCollectionForIs405(t *testing.T) {
-	app, providerCalls := cosmosHubRESTApp(t, cosmosHubRESTParser(t, true))
-	const path = "/cosmos/base/tendermint/v1beta1/blocks/latest"
-
-	for _, method := range []string{http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodHead} {
-		t.Run(method, func(t *testing.T) {
-			status, header, body := testApp(t, app, httptest.NewRequest(method, path, strings.NewReader(`{"x":1}`)))
-			require.Equal(t, http.StatusMethodNotAllowed, status, "body: %s", body)
-			require.Equal(t, "GET, POST", header.Get(fiber.HeaderAllow))
-			require.Equal(t, fiber.MIMEApplicationJSONCharsetUTF8, header.Get(fiber.HeaderContentType))
-			if method == http.MethodHead {
-				require.Empty(t, body, "a HEAD reply has no body")
-				require.NotEmpty(t, header.Get(common.GUID_HEADER_NAME))
-				return
-			}
-			message := requireRESTRouterReply(t, body, header.Get(common.GUID_HEADER_NAME), RouterReplyRequestRefused)
-			require.Equal(t, "This path is not served with HTTP "+method+".", message)
-		})
-	}
-	require.Zero(t, providerCalls.Load(), "no provider is asked")
-
-	status, _, body := testApp(t, app, httptest.NewRequest(http.MethodGet, path, nil))
-	require.Equal(t, http.StatusOK, status, "body: %s", body)
-	require.EqualValues(t, 1, providerCalls.Load(), "the GET reaches the provider")
-
-	optionsStatus, _, _ := testApp(t, app, httptest.NewRequest(http.MethodOptions, path, nil))
-	require.Equal(t, http.StatusNoContent, optionsStatus, "OPTIONS stays the CORS preflight")
-}
-
-// A body over the size limit is the router's refusal: 400 and REQUEST_REFUSED, where the web
-// framework answered 413 with a plain-text body before any handler ran. Nothing is relayed. The
-// framework refuses on the Content-Length alone, before it reads any of the body, so the request is
-// sent as its headers over a raw connection, as a client's would arrive.
-func TestRESTListener_ABodyOverTheSizeLimitIs400(t *testing.T) {
-	if !rand.Initialized() {
-		rand.InitRandomSeed()
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	relay, providerCalls := cosmosHubParsingRelay(cosmosHubRESTParser(t, true))
-	addr := serveGoldenListener(t, ctx, spectypes.APIInterfaceRest, relay)
-
-	conn, err := net.DialTimeout("tcp", addr, 3*time.Second)
-	require.NoError(t, err)
-	defer conn.Close()
-	require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
-	_, err = fmt.Fprintf(conn, "POST /cosmos/tx/v1beta1/txs HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n", addr, fiber.DefaultBodyLimit+1)
-	require.NoError(t, err)
-	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
-	require.NoError(t, err)
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
-	require.NoError(t, err)
-
-	require.Equal(t, http.StatusBadRequest, resp.StatusCode, "body: %s", body)
-	message := requireRESTRouterReply(t, body, resp.Header.Get(common.GUID_HEADER_NAME), RouterReplyRequestRefused)
-	require.Equal(t, fmt.Sprintf("The request body is larger than the %d bytes the router accepts.", fiber.DefaultBodyLimit), message)
-	require.Equal(t, fiber.MIMEApplicationJSONCharsetUTF8, resp.Header.Get(fiber.HeaderContentType))
-	require.Zero(t, providerCalls.Load(), "nothing is relayed")
-	require.Empty(t, relay.sends(), "no handler ran")
-
-	app, atTheLimit := cosmosHubRESTApp(t, cosmosHubRESTParser(t, true))
-	status, _, atTheLimitBody := testApp(t, app, httptest.NewRequest(http.MethodPost, "/cosmos/tx/v1beta1/txs", strings.NewReader(strings.Repeat("a", fiber.DefaultBodyLimit))))
-	require.Equal(t, http.StatusOK, status, "a body at the limit is relayed: %.200s", atTheLimitBody)
-	require.EqualValues(t, 1, atTheLimit.Load())
-}
-
-// The framework's other refusals keep its own answer: only the body limit is the router's.
-func TestRESTFrameworkErrorHandler_KeepsTheFrameworksOtherAnswers(t *testing.T) {
-	app := fiber.New(fiber.Config{ErrorHandler: restFrameworkErrorHandler})
-	app.Get("/*", func(*fiber.Ctx) error { return fiber.ErrTeapot })
-	status, _, body := testApp(t, app, httptest.NewRequest(http.MethodGet, "/x", nil))
-	require.Equal(t, http.StatusTeapot, status)
-	require.Equal(t, fiber.ErrTeapot.Message, string(body))
-}
-
-// A request for an api the spec switches off is refused with 400 and REQUEST_REFUSED, where it got
-// a masked 500. Its path's Allow leaves the switched-off method out.
-func TestRESTListener_AnApiTheSpecSwitchesOffIs400(t *testing.T) {
-	const path = "/cosmos/base/tendermint/v1beta1/blocks/latest"
-	parser := cosmosHubRESTParserWith(t, func(spec *spectypes.Spec) {
-		switched := 0
-		for _, collection := range spec.ApiCollections {
-			if collection.CollectionData.ApiInterface != spectypes.APIInterfaceRest || collection.CollectionData.Type != http.MethodGet {
-				continue
-			}
-			for _, api := range collection.Apis {
-				if api.Name == path {
-					api.Enabled = false
-					switched++
-				}
-			}
-		}
-		require.Equal(t, 1, switched)
-	})
-	app, providerCalls := cosmosHubRESTApp(t, parser)
-
-	status, header, body := testApp(t, app, httptest.NewRequest(http.MethodGet, path, nil))
-	require.Equal(t, http.StatusBadRequest, status, "body: %s", body)
-	message := requireRESTRouterReply(t, body, header.Get(common.GUID_HEADER_NAME), RouterReplyRequestRefused)
-	require.Equal(t, "This API is disabled on this router.", message)
-
-	status, header, _ = testApp(t, app, httptest.NewRequest(http.MethodPut, path, nil))
-	require.Equal(t, http.StatusMethodNotAllowed, status)
-	require.Equal(t, http.MethodPost, header.Get(fiber.HeaderAllow), "a switched-off GET does not serve the path")
-	require.Zero(t, providerCalls.Load())
-}
-
-// A path the parser cannot read (an invalid percent-escape) is refused with 400 and REQUEST_REFUSED,
-// where it got a masked 500.
-func TestRESTListener_APathThatCannotBeReadIs400(t *testing.T) {
-	app, providerCalls := cosmosHubRESTApp(t, cosmosHubRESTParser(t, true))
-	req := httptest.NewRequest(http.MethodGet, "/cosmos/base/tendermint/v1beta1/blocks/latest", nil)
-	req.URL.RawPath, req.URL.Path = "/cosmos/%zz", "/cosmos/%zz"
-	req.RequestURI = "/cosmos/%zz"
-	status, header, body := testApp(t, app, req)
-	require.Equal(t, http.StatusBadRequest, status, "body: %s", body)
-	message := requireRESTRouterReply(t, body, header.Get(common.GUID_HEADER_NAME), RouterReplyRequestRefused)
-	require.Equal(t, "The request path cannot be read.", message)
-	require.Zero(t, providerCalls.Load())
 }
 
 // cosmosHubRESTParserWith is COSMOSHUB's REST parser from the bundled specs, after edit.
@@ -232,18 +128,319 @@ func cosmosHubRESTParserWith(t *testing.T, edit func(spec *spectypes.Spec)) Chai
 	return parser
 }
 
+// withoutRESTGETCollections drops COSMOSHUB's REST GET collections: a chain served over REST with POST
+// only.
+func withoutRESTGETCollections(spec *spectypes.Spec) {
+	kept := spec.ApiCollections[:0]
+	for _, collection := range spec.ApiCollections {
+		if collection.CollectionData.ApiInterface == spectypes.APIInterfaceRest && collection.CollectionData.Type == http.MethodGet {
+			continue
+		}
+		kept = append(kept, collection)
+	}
+	spec.ApiCollections = kept
+}
+
+// latestBlockPath is a path COSMOSHUB's REST GET collection lists.
+const latestBlockPath = "/cosmos/base/tendermint/v1beta1/blocks/latest"
+
+// MAG-5255 T1 and decision R-D4. A method the spec has no collection for is refused before any
+// provider is asked: 405, Allow with the methods the path is served with, and REQUEST_REFUSED.
+// COSMOSHUB serves REST with GET and POST, so Allow lists HEAD beside GET. A PUT, a PATCH and a DELETE
+// of a path its GET collection lists used to get 501 (PUT, PATCH) or 204 with nothing done (DELETE).
+// A GET in the same test reaches the provider.
+func TestRESTListener_AMethodTheSpecHasNoCollectionForIs405(t *testing.T) {
+	app, calls := cosmosHubRESTApp(t, cosmosHubRESTParser(t, true), common.ConsumerCmdFlags{})
+
+	for _, method := range []string{http.MethodPut, http.MethodPatch, http.MethodDelete} {
+		t.Run(method, func(t *testing.T) {
+			status, header, body := testApp(t, app, httptest.NewRequest(method, latestBlockPath, strings.NewReader(`{"x":1}`)))
+			require.Equal(t, http.StatusMethodNotAllowed, status, "body: %s", body)
+			require.Equal(t, "GET, HEAD, POST", header.Get(fiber.HeaderAllow))
+			require.Equal(t, fiber.MIMEApplicationJSONCharsetUTF8, header.Get(fiber.HeaderContentType))
+			message := requireRESTRouterReply(t, body, header.Get(common.GUID_HEADER_NAME), RouterReplyRequestRefused)
+			require.Equal(t, "This path is not served with HTTP "+method+".", message)
+		})
+	}
+	require.Empty(t, calls.sent(), "no provider is asked")
+
+	status, _, body := testApp(t, app, httptest.NewRequest(http.MethodGet, latestBlockPath, nil))
+	require.Equal(t, http.StatusOK, status, "body: %s", body)
+	require.Equal(t, []string{http.MethodGet}, calls.sent(), "the GET reaches the provider")
+
+	optionsStatus, _, _ := testApp(t, app, httptest.NewRequest(http.MethodOptions, latestBlockPath, nil))
+	require.Equal(t, http.StatusNoContent, optionsStatus, "OPTIONS stays the CORS preflight")
+}
+
+// MAG-3525 (RFC 9110 section 9.1: a general-purpose server supports GET and HEAD). A HEAD of a path
+// the spec serves with GET is relayed as that GET, once, and answered with the GET's status and
+// headers and no body. It used to get 501 before any provider was asked.
+func TestRESTListener_AHeadIsServedAsItsGet(t *testing.T) {
+	app, calls := cosmosHubRESTApp(t, cosmosHubRESTParser(t, true), common.ConsumerCmdFlags{})
+
+	status, header, body := testApp(t, app, httptest.NewRequest(http.MethodHead, latestBlockPath, nil))
+	require.Equal(t, http.StatusOK, status)
+	require.Empty(t, body, "a HEAD reply has no body")
+	require.Equal(t, fiber.MIMEApplicationJSONCharsetUTF8, header.Get(fiber.HeaderContentType), "the GET's headers")
+	require.Equal(t, []string{http.MethodGet}, calls.sent(), "exactly one upstream call, and it is a GET")
+
+	// Content-Length is the length of the body the GET sends (RFC 9110 section 8.6).
+	_, getHeader, getBody := testApp(t, app, httptest.NewRequest(http.MethodGet, latestBlockPath, nil))
+	require.Equal(t, strconv.Itoa(len(getBody)), header.Get(fiber.HeaderContentLength))
+	require.Equal(t, getHeader.Get(fiber.HeaderContentLength), header.Get(fiber.HeaderContentLength))
+}
+
+// A HEAD on a chain whose REST spec has no GET collection is refused like any other method with no
+// collection: 405, with Allow naming what the path is served with.
+func TestRESTListener_AHeadWithNoGETCollectionIs405(t *testing.T) {
+	app, calls := cosmosHubRESTApp(t, cosmosHubRESTParserWith(t, withoutRESTGETCollections), common.ConsumerCmdFlags{})
+
+	status, header, body := testApp(t, app, httptest.NewRequest(http.MethodHead, "/cosmos/tx/v1beta1/txs", nil))
+	require.Equal(t, http.StatusMethodNotAllowed, status)
+	require.Empty(t, body, "a HEAD reply has no body")
+	require.Equal(t, http.MethodPost, header.Get(fiber.HeaderAllow))
+	require.NotEmpty(t, header.Get(common.GUID_HEADER_NAME))
+	require.Empty(t, calls.sent(), "no provider is asked")
+}
+
+// A HEAD is parsed on the GET collection, so the node is sent that GET, and it is never a write: a path
+// whose GET the spec marks as one serves no HEAD, and Allow leaves HEAD out there.
+func TestRestParseMsg_AHeadIsParsedAsItsGetAndIsNeverAWrite(t *testing.T) {
+	parser := cosmosHubRESTParser(t, true)
+	message, err := parser.ParseMsg(latestBlockPath, nil, http.MethodHead, nil, extensionslib.ExtensionInfo{})
+	require.NoError(t, err)
+	require.Equal(t, http.MethodGet, message.GetApiCollection().CollectionData.Type, "the node is sent the GET")
+	require.Equal(t, latestBlockPath, message.GetApi().Name)
+
+	writeGET := cosmosHubRESTParserWith(t, func(spec *spectypes.Spec) {
+		for _, collection := range spec.ApiCollections {
+			if collection.CollectionData.ApiInterface != spectypes.APIInterfaceRest || collection.CollectionData.Type != http.MethodGet {
+				continue
+			}
+			for _, api := range collection.Apis {
+				if api.Name == latestBlockPath {
+					api.Category.Stateful = common.CONSISTENCY_SELECT_ALL_PROVIDERS
+				}
+			}
+		}
+	})
+	_, err = writeGET.ParseMsg(latestBlockPath, nil, http.MethodHead, nil, extensionslib.ExtensionInfo{})
+	var notAllowed *RESTMethodNotAllowedError
+	require.ErrorAs(t, err, &notAllowed)
+	require.Equal(t, http.MethodHead, notAllowed.Method)
+	require.Equal(t, []string{http.MethodGet, http.MethodPost}, notAllowed.Allow, "no HEAD where the GET is a write")
+}
+
 // The parser names the methods a path is served with when it refuses one: a GET-listed path is
-// served by GET and, as an unlisted read, by POST; HEAD never.
+// served by GET and HEAD, and, as an unlisted read, by POST.
 func TestRestParseMsg_AMethodWithNoCollectionNamesTheServedMethods(t *testing.T) {
 	parser := cosmosHubRESTParser(t, true)
-	for _, method := range []string{http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodHead} {
-		_, err := parser.ParseMsg("/cosmos/base/tendermint/v1beta1/blocks/latest", nil, method, nil, extensionslib.ExtensionInfo{})
+	for _, method := range []string{http.MethodPut, http.MethodPatch, http.MethodDelete} {
+		_, err := parser.ParseMsg(latestBlockPath, nil, method, nil, extensionslib.ExtensionInfo{})
 		require.ErrorIs(t, err, common.APINotSupportedError, method)
 		var notAllowed *RESTMethodNotAllowedError
 		require.ErrorAs(t, err, &notAllowed, method)
 		require.Equal(t, method, notAllowed.Method)
-		require.Equal(t, []string{http.MethodGet, http.MethodPost}, notAllowed.Allow, method)
+		require.Equal(t, []string{http.MethodGet, http.MethodHead, http.MethodPost}, notAllowed.Allow, method)
 	}
+}
+
+// corsFlags is a listener configured with a list of origins, which it answers with the caller's own
+// when listed, and to expose Router-Guid.
+var corsFlags = common.ConsumerCmdFlags{OriginFlag: "https://app.example,https://other.example", ExposeHeadersFlag: common.GUID_HEADER_NAME}
+
+// requireCORS asserts header is what the listener's CORS middleware sets for a listed origin.
+func requireCORS(t *testing.T, header http.Header) {
+	t.Helper()
+	require.Equal(t, "https://app.example", header.Get("Access-Control-Allow-Origin"), "a browser can read the reply")
+	require.Equal(t, common.GUID_HEADER_NAME, header.Get("Access-Control-Expose-Headers"))
+	require.Contains(t, header.Get(fiber.HeaderVary), fiber.HeaderOrigin)
+}
+
+// sendRawHeaders writes head, a request's line and header block, to the REST listener at addr over a
+// raw connection, and reads the reply. The web framework answers some requests from their headers
+// alone, before it reads a body.
+func sendRawHeaders(t *testing.T, addr, head string) (*http.Response, []byte) {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", addr, 3*time.Second)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	require.NoError(t, conn.SetDeadline(time.Now().Add(5*time.Second)))
+	_, err = io.WriteString(conn, head)
+	require.NoError(t, err)
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = resp.Body.Close() })
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	return resp, body
+}
+
+// serveCosmosHubREST serves the REST listener in front of cosmosHubParsingRelay on a real port.
+func serveCosmosHubREST(t *testing.T, cmdFlags common.ConsumerCmdFlags) (addr string, relay *recordingRelaySender, calls *upstreamCalls) {
+	t.Helper()
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	parser := cosmosHubRESTParser(t, true)
+	relay, calls = cosmosHubParsingRelay(parser)
+	logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	require.NoError(t, err)
+	listener, err := NewChainListener(ctx, &routersession.RPCEndpoint{
+		NetworkAddress: "127.0.0.1:0", ChainID: "COSMOSHUB", ApiInterface: spectypes.APIInterfaceRest, HealthCheckPath: common.DEFAULT_HEALTH_PATH,
+	}, relay, alwaysHealthyReporter{}, logger, parser, nil, nil)
+	require.NoError(t, err)
+	go listener.Serve(ctx, cmdFlags)
+	require.Eventually(t, func() bool { return listener.GetListeningAddress() != "" }, 3*time.Second, 10*time.Millisecond)
+	return listener.GetListeningAddress(), relay, calls
+}
+
+// A body over the size limit is the router's refusal: 400 and REQUEST_REFUSED, where the web
+// framework answered 413 with a plain-text body before any handler ran. Nothing is relayed. The
+// framework refuses on the Content-Length alone, before it reads any of the body, so the request is
+// sent as its headers. The reply carries the CORS headers the listener's middleware would have set,
+// which never runs on this path.
+func TestRESTListener_ABodyOverTheSizeLimitIs400(t *testing.T) {
+	addr, relay, calls := serveCosmosHubREST(t, corsFlags)
+	resp, body := sendRawHeaders(t, addr, fmt.Sprintf("POST /cosmos/tx/v1beta1/txs HTTP/1.1\r\nHost: %s\r\nOrigin: https://app.example\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n", addr, fiber.DefaultBodyLimit+1))
+
+	require.Equal(t, http.StatusBadRequest, resp.StatusCode, "body: %s", body)
+	message := requireRESTRouterReply(t, body, resp.Header.Get(common.GUID_HEADER_NAME), RouterReplyRequestRefused)
+	require.Equal(t, fmt.Sprintf("The request body is larger than the %d bytes the router accepts.", fiber.DefaultBodyLimit), message)
+	require.Equal(t, fiber.MIMEApplicationJSONCharsetUTF8, resp.Header.Get(fiber.HeaderContentType))
+	requireCORS(t, resp.Header)
+	require.Empty(t, calls.sent(), "nothing is relayed")
+	require.Empty(t, relay.sends(), "no handler ran")
+
+	app, atTheLimit := cosmosHubRESTApp(t, cosmosHubRESTParser(t, true), common.ConsumerCmdFlags{})
+	status, _, atTheLimitBody := testApp(t, app, httptest.NewRequest(http.MethodPost, "/cosmos/tx/v1beta1/txs", strings.NewReader(strings.Repeat("a", fiber.DefaultBodyLimit))))
+	require.Equal(t, http.StatusOK, status, "a body at the limit is relayed: %.200s", atTheLimitBody)
+	require.Len(t, atTheLimit.sent(), 1)
+}
+
+// A header block over the listener's read buffer (128 KiB) is refused like a body over the limit: 400
+// and REQUEST_REFUSED, where the web framework answered 431 with plain text. The framework gives up
+// before it has read the headers, so the reply cannot echo the caller's Origin: under the router's
+// default --cors-origin "*" it carries Access-Control-Allow-Origin: *, and under a list of origins
+// none.
+func TestRESTListener_HeadersOverTheReadBufferAre400(t *testing.T) {
+	addr, relay, _ := serveCosmosHubREST(t, common.ConsumerCmdFlags{OriginFlag: "*"})
+	resp, body := sendRawHeaders(t, addr, fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nOrigin: https://app.example\r\nX-Large: %s\r\n\r\n", latestBlockPath, addr, strings.Repeat("a", 129*1024)))
+
+	require.Equal(t, http.StatusBadRequest, resp.StatusCode, "body: %s", body)
+	message := requireRESTRouterReply(t, body, resp.Header.Get(common.GUID_HEADER_NAME), RouterReplyRequestRefused)
+	require.Equal(t, "The request headers are larger than the router accepts.", message)
+	require.Equal(t, "*", resp.Header.Get("Access-Control-Allow-Origin"), "a browser can read the reply")
+	require.Empty(t, relay.sends(), "no handler ran")
+}
+
+// A method the web framework does not know (PROPFIND) used to get a plain-text 400, "Invalid http
+// method", with no Allow and no Router-Guid. It is refused like a method the spec has no collection
+// for: 405, Allow, REQUEST_REFUSED, with the CORS headers. Without the chain's parser the listener
+// cannot name the path's methods, and answers 400.
+func TestRESTListener_AMethodTheFrameworkDoesNotKnowIs405(t *testing.T) {
+	app, calls := cosmosHubRESTApp(t, cosmosHubRESTParser(t, true), corsFlags)
+	req := httptest.NewRequest("PROPFIND", latestBlockPath, nil)
+	req.Header.Set(fiber.HeaderOrigin, "https://app.example")
+	status, header, body := testApp(t, app, req)
+	require.Equal(t, http.StatusMethodNotAllowed, status, "body: %s", body)
+	require.Equal(t, "GET, HEAD, POST", header.Get(fiber.HeaderAllow))
+	message := requireRESTRouterReply(t, body, header.Get(common.GUID_HEADER_NAME), RouterReplyRequestRefused)
+	require.Equal(t, "This path is not served with HTTP PROPFIND.", message)
+	requireCORS(t, header)
+	require.Empty(t, calls.sent())
+
+	logger, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	require.NoError(t, err)
+	withoutParser := NewRestChainListener(context.Background(), &routersession.RPCEndpoint{
+		NetworkAddress: "127.0.0.1:0", ChainID: "COSMOSHUB", ApiInterface: spectypes.APIInterfaceRest, HealthCheckPath: common.DEFAULT_HEALTH_PATH,
+	}, &recordingRelaySender{}, alwaysHealthyReporter{}, logger).newApp(context.Background(), common.ConsumerCmdFlags{})
+	status, header, body = testApp(t, withoutParser, httptest.NewRequest("PROPFIND", latestBlockPath, nil))
+	require.Equal(t, http.StatusBadRequest, status, "body: %s", body)
+	require.Equal(t, "The router does not serve HTTP PROPFIND.", requireRESTRouterReply(t, body, header.Get(common.GUID_HEADER_NAME), RouterReplyRequestRefused))
+}
+
+// Every error the web framework or a route gives the error handler is the router's own reply, with
+// the envelope, Router-Guid and the CORS headers: a 4xx is REQUEST_REFUSED at its status (the size
+// limits at 400), anything else ROUTER_FAULT.
+func TestRESTFrameworkErrorHandler_EveryErrorIsTheRoutersReply(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		err     error
+		status  int
+		code    RouterReplyCode
+		message string
+	}{
+		{"body over the limit", fiber.ErrRequestEntityTooLarge, http.StatusBadRequest, RouterReplyRequestRefused, fmt.Sprintf("The request body is larger than the %d bytes the router accepts.", fiber.DefaultBodyLimit)},
+		{"headers over the read buffer", fiber.ErrRequestHeaderFieldsTooLarge, http.StatusBadRequest, RouterReplyRequestRefused, "The request headers are larger than the router accepts."},
+		{"a request the framework cannot read", fiber.NewError(http.StatusBadRequest, "cannot parse request line"), http.StatusBadRequest, RouterReplyRequestRefused, "The router could not read this request."},
+		{"a read that timed out", fiber.ErrRequestTimeout, http.StatusRequestTimeout, RouterReplyRequestRefused, "The router could not read this request."},
+		{"a framework 5xx", fiber.ErrBadGateway, http.StatusBadGateway, RouterReplyRouterFault, "The router could not complete this request."},
+		{"a route's own error", errors.New("write failed"), http.StatusInternalServerError, RouterReplyRouterFault, "The router could not complete this request."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app := fiber.New(fiber.Config{ErrorHandler: restFrameworkErrorHandler(corsFlags, "COSMOSHUB")})
+			app.Get("/*", func(*fiber.Ctx) error { return tc.err })
+			req := httptest.NewRequest(http.MethodGet, "/x", nil)
+			req.Header.Set(fiber.HeaderOrigin, "https://app.example")
+			status, header, body := testApp(t, app, req)
+			require.Equal(t, tc.status, status, "body: %s", body)
+			require.Equal(t, tc.message, requireRESTRouterReply(t, body, header.Get(common.GUID_HEADER_NAME), tc.code))
+			requireCORS(t, header)
+			require.NotContains(t, string(body), "write failed", "no internal text")
+		})
+	}
+}
+
+// A request for an api the spec switches off is refused with 400 and REQUEST_REFUSED, where it got
+// a masked 500. Its path's Allow leaves the switched-off GET out, and HEAD with it.
+func TestRESTListener_AnApiTheSpecSwitchesOffIs400(t *testing.T) {
+	parser := cosmosHubRESTParserWith(t, func(spec *spectypes.Spec) {
+		switched := 0
+		for _, collection := range spec.ApiCollections {
+			if collection.CollectionData.ApiInterface != spectypes.APIInterfaceRest || collection.CollectionData.Type != http.MethodGet {
+				continue
+			}
+			for _, api := range collection.Apis {
+				if api.Name == latestBlockPath {
+					api.Enabled = false
+					switched++
+				}
+			}
+		}
+		require.Equal(t, 1, switched)
+	})
+	app, calls := cosmosHubRESTApp(t, parser, common.ConsumerCmdFlags{})
+
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		status, header, body := testApp(t, app, httptest.NewRequest(method, latestBlockPath, nil))
+		require.Equal(t, http.StatusBadRequest, status, "%s body: %s", method, body)
+		if method == http.MethodGet {
+			message := requireRESTRouterReply(t, body, header.Get(common.GUID_HEADER_NAME), RouterReplyRequestRefused)
+			require.Equal(t, "This API is disabled on this router.", message)
+		}
+	}
+
+	status, header, _ := testApp(t, app, httptest.NewRequest(http.MethodPut, latestBlockPath, nil))
+	require.Equal(t, http.StatusMethodNotAllowed, status)
+	require.Equal(t, http.MethodPost, header.Get(fiber.HeaderAllow), "a switched-off GET does not serve the path")
+	require.Empty(t, calls.sent())
+}
+
+// A path the parser cannot read (an invalid percent-escape) is refused with 400 and REQUEST_REFUSED,
+// where it got a masked 500.
+func TestRESTListener_APathThatCannotBeReadIs400(t *testing.T) {
+	app, calls := cosmosHubRESTApp(t, cosmosHubRESTParser(t, true), common.ConsumerCmdFlags{})
+	req := httptest.NewRequest(http.MethodGet, latestBlockPath, nil)
+	req.URL.RawPath, req.URL.Path = "/cosmos/%zz", "/cosmos/%zz"
+	req.RequestURI = "/cosmos/%zz"
+	status, header, body := testApp(t, app, req)
+	require.Equal(t, http.StatusBadRequest, status, "body: %s", body)
+	message := requireRESTRouterReply(t, body, header.Get(common.GUID_HEADER_NAME), RouterReplyRequestRefused)
+	require.Equal(t, "The request path cannot be read.", message)
+	require.Empty(t, calls.sent())
 }
 
 // restRouterReplyCase is one row of the REST listener's own replies, from the relay's error.
@@ -265,6 +462,8 @@ const writeOutcomeUnknownSentence = "transaction status unclear: a node's answer
 func (writeOutcomeUnknown) Error() string                      { return writeOutcomeUnknownSentence }
 func (writeOutcomeUnknown) WriteOutcomeUnknownMessage() string { return writeOutcomeUnknownSentence }
 
+// restRouterReplyCases is one row for every error the REST listener can receive and the reply it
+// gives, in the order restRefusal and restRouterReplyFor read them.
 func restRouterReplyCases() []restRouterReplyCase {
 	// A transport cause that names an address: no reply may carry it.
 	const cause = `Post "https://node.example.com/v2/SECRETKEY": dial tcp 10.0.0.1:443: connect: connection refused`
@@ -272,19 +471,55 @@ func restRouterReplyCases() []restRouterReplyCase {
 		cf.Cause = cause
 		return &common.RelayResult{StatusCode: status, ClientFacing: &cf}
 	}
+	crossValidation := func(reason string) *common.RelayResult {
+		return &common.RelayResult{StatusCode: http.StatusInternalServerError, CrossValidationFailureReason: reason}
+	}
+	// A failed relay that asked a provider names it in Router-Provider-Address.
+	asked := &common.RelayResult{StatusCode: http.StatusInternalServerError, Reply: &pairingtypes.RelayReply{
+		Metadata: []pairingtypes.Metadata{{Name: common.PROVIDER_ADDRESS_HEADER_NAME, Value: "upstream-1"}},
+	}}
+	_, _, headerErr := (&BaseProtocolMessage{directiveHeaders: map[string]string{common.CROSS_VALIDATION_HEADER_MAX_PARTICIPANTS: "2"}}).GetCrossValidationParameters()
+	const (
+		noProviders    = "No provider can serve this request."
+		noAnswerWithin = "No provider answered this request within its timeout."
+		pinUnavailable = "The selected provider cannot be asked."
+		disagreed      = "The providers did not agree on an answer."
+	)
 	return []restRouterReplyCase{
+		// REQUEST_REFUSED: the request itself.
 		{"a named provider not configured", nil, routersession.SelectedProviderNotConfiguredError, http.StatusBadRequest, RouterReplyRequestRefused, routersession.SelectedProviderNotConfiguredError.Error()},
 		{"an api switched off", nil, common.APIDisabledError, http.StatusBadRequest, RouterReplyRequestRefused, "This API is disabled on this router."},
 		{"a path that cannot be read", nil, fmt.Errorf("%w: %w", ErrRESTRequestPathUnreadable, errors.New(`parse "/%zz": invalid URL escape "%zz"`)), http.StatusBadRequest, RouterReplyRequestRefused, "The request path cannot be read."},
-		{"the pinned provider cannot be asked", &common.RelayResult{}, fmt.Errorf("selection: %w", routersession.SelectedProviderUnavailableError), http.StatusInternalServerError, RouterReplyProviderUnavailable, "The selected provider cannot be asked."},
-		{"no provider can serve it", &common.RelayResult{}, fmt.Errorf("relay: %w", routersession.PairingListEmptyError), http.StatusServiceUnavailable, RouterReplyNoProviders, "No provider can serve this request."},
-		{"no provider answered: refused", noAnswer(http.StatusBadGateway, common.ClientFacingError{RouterErrorCode: 1002, RouterErrorName: "PROTOCOL_CONNECTION_REFUSED"}), errors.New(cause), http.StatusBadGateway, RouterReplyNoProviderAnswer, "No provider answered this request."},
-		{"no provider answered: timed out", noAnswer(http.StatusGatewayTimeout, common.ClientFacingError{TimedOut: true, Timeout: 10 * time.Second, RouterErrorCode: 1007, RouterErrorName: "PROTOCOL_CONTEXT_DEADLINE"}), errors.New(cause), http.StatusGatewayTimeout, RouterReplyNoProviderAnswer, "No provider answered this request within 10s."},
-		{"no provider answered: timed out, no timeout known", noAnswer(http.StatusGatewayTimeout, common.ClientFacingError{TimedOut: true}), errors.New(cause), http.StatusGatewayTimeout, RouterReplyNoProviderAnswer, "No provider answered this request within its timeout."},
+		{"one cross-validation header without the other", nil, fmt.Errorf("invalid cross-validation headers: %w", headerErr), http.StatusBadRequest, RouterReplyRequestRefused, "The cross-validation headers cannot be used: send router-cross-validation-max-participants and router-cross-validation-agreement-threshold together, as positive integers, the threshold no greater than the participants."},
+		{"a router-providers-block that excludes every provider", &common.RelayResult{}, fmt.Errorf("%w: %w", routersession.ProvidersBlockedByCallerError, routersession.PairingListEmptyError), http.StatusBadRequest, RouterReplyRequestRefused, "The request's router-providers-block excludes every provider of this router."},
+		// OUTCOME_UNKNOWN: read first.
 		{"a write whose outcome is unknown", &common.RelayResult{StatusCode: http.StatusInternalServerError}, writeOutcomeUnknown{}, http.StatusInternalServerError, RouterReplyOutcomeUnknown, writeOutcomeUnknownSentence},
 		{"a write whose outcome is unknown, wrapped beside a pairing that ran out", &common.RelayResult{}, fmt.Errorf("relay: %w: %w", writeOutcomeUnknown{}, routersession.PairingListEmptyError), http.StatusInternalServerError, RouterReplyOutcomeUnknown, writeOutcomeUnknownSentence},
 		{"a write whose outcome is unknown, beside a no-answer", noAnswer(http.StatusGatewayTimeout, common.ClientFacingError{TimedOut: true}), writeOutcomeUnknown{}, http.StatusInternalServerError, RouterReplyOutcomeUnknown, writeOutcomeUnknownSentence},
-		{"anything else", nil, errors.New(cause), http.StatusInternalServerError, RouterReplyRouterFault, "The router could not complete this request."},
+		// NO_PROVIDER_ANSWER: the relay's no-answer verdict.
+		{"no provider answered: refused", noAnswer(http.StatusBadGateway, common.ClientFacingError{RouterErrorCode: 1002, RouterErrorName: "PROTOCOL_CONNECTION_REFUSED"}), errors.New(cause), http.StatusBadGateway, RouterReplyNoProviderAnswer, restNoAnswerMessage},
+		{"no provider answered: timed out", noAnswer(http.StatusGatewayTimeout, common.ClientFacingError{TimedOut: true, Timeout: 10 * time.Second, RouterErrorCode: 1007, RouterErrorName: "PROTOCOL_CONTEXT_DEADLINE"}), errors.New(cause), http.StatusGatewayTimeout, RouterReplyNoProviderAnswer, "No provider answered this request within 10s."},
+		{"no provider answered: timed out, no timeout known", noAnswer(http.StatusGatewayTimeout, common.ClientFacingError{TimedOut: true}), errors.New(cause), http.StatusGatewayTimeout, RouterReplyNoProviderAnswer, noAnswerWithin},
+		// Cross-validation.
+		{"cross-validation: too few providers", crossValidation(common.CrossValidationReasonInsufficientCapacity), fmt.Errorf("capacity: %w", routersession.PairingListEmptyError), http.StatusServiceUnavailable, RouterReplyNoProviders, "Not enough providers can serve this request to cross-validate it."},
+		{"cross-validation: too few groups", crossValidation(common.CrossValidationReasonInsufficientGroups), fmt.Errorf("groups: %w", routersession.PairingListEmptyError), http.StatusServiceUnavailable, RouterReplyNoProviders, "Not enough providers can serve this request to cross-validate it."},
+		{"cross-validation: the providers disagreed", crossValidation(common.CrossValidationReasonNoAgreement), errors.New("cross-validation failed: agreement threshold not reached"), http.StatusInternalServerError, RouterReplyNoProviderAnswer, disagreed},
+		{"cross-validation: agreement without group diversity", crossValidation(common.CrossValidationReasonDiversityUnmet), errors.New("diversity unmet"), http.StatusInternalServerError, RouterReplyNoProviderAnswer, disagreed},
+		{"cross-validation: groups did not reach their quorum", crossValidation(common.CrossValidationReasonGroupQuorumUnmet), errors.New("group quorum unmet"), http.StatusInternalServerError, RouterReplyNoProviderAnswer, disagreed},
+		{"cross-validation: too few answers", crossValidation(common.CrossValidationReasonInsufficientResponses), errors.New("insufficient responses"), http.StatusInternalServerError, RouterReplyNoProviderAnswer, "Too few providers answered to cross-validate this request."},
+		// PROVIDER_UNAVAILABLE: the pin.
+		{"the pinned provider cannot be asked", &common.RelayResult{}, fmt.Errorf("selection: %w", routersession.SelectedProviderUnavailableError), http.StatusInternalServerError, RouterReplyProviderUnavailable, pinUnavailable},
+		{"the pinned provider has already failed (pinned and blocked)", &common.RelayResult{}, fmt.Errorf("selection: %w", routersession.SelectedProviderAlreadyFailedError), http.StatusInternalServerError, RouterReplyProviderUnavailable, pinUnavailable},
+		// NO_PROVIDERS: nothing to ask.
+		{"no provider left in the pool", &common.RelayResult{}, fmt.Errorf("relay: %w", routersession.PairingListEmptyError), http.StatusServiceUnavailable, RouterReplyNoProviders, noProviders},
+		{"every endpoint disabled", &common.RelayResult{}, fmt.Errorf("relay: %w", routersession.AllProviderEndpointsDisabledError), http.StatusServiceUnavailable, RouterReplyNoProviders, noProviders},
+		{"every provider too far behind the chain tip", &common.RelayResult{}, fmt.Errorf("every endpoint lags: %w", routersession.ConsistencyPreValidationError), http.StatusServiceUnavailable, RouterReplyNoProviders, noProviders},
+		// NO_PROVIDER_ANSWER: the budget, or an attempt with no answer to forward.
+		{"the budget ran out before an attempt came back", &common.RelayResult{}, fmt.Errorf("relay: %w", context.DeadlineExceeded), http.StatusGatewayTimeout, RouterReplyNoProviderAnswer, noAnswerWithin},
+		{"the budget ran out waiting to select", nil, routersession.ContextDoneNoNeedToLockSelectionError, http.StatusGatewayTimeout, RouterReplyNoProviderAnswer, noAnswerWithin},
+		{"a provider was asked and no answer can be forwarded", asked, errors.New("failed relay, insufficient results: " + cause), http.StatusBadGateway, RouterReplyNoProviderAnswer, restNoAnswerMessage},
+		// ROUTER_FAULT: only what the router did not expect.
+		{"an error the router did not expect", nil, errors.New("RestChainParser not defined"), http.StatusInternalServerError, RouterReplyRouterFault, "The router could not complete this request."},
 	}
 }
 
@@ -315,6 +550,43 @@ func TestRESTFailedRelayReply_TheRoutersOwnReplies(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// ROUTER_FAULT is the reply to what the router did not expect, never to an error it knows: each known
+// error and sentinel, bare or wrapped, gets a reply of its own.
+func TestRESTRouterReplyFor_NoKnownErrorIsARouterFault(t *testing.T) {
+	known := []error{
+		routersession.SelectedProviderNotConfiguredError,
+		routersession.SelectedProviderUnavailableError,
+		routersession.SelectedProviderAlreadyFailedError,
+		routersession.PairingListEmptyError,
+		routersession.ProvidersBlockedByCallerError,
+		routersession.AllProviderEndpointsDisabledError,
+		routersession.ConsistencyPreValidationError,
+		routersession.ContextDoneNoNeedToLockSelectionError,
+		context.DeadlineExceeded,
+		common.APIDisabledError,
+		ErrRESTRequestPathUnreadable,
+		ErrInvalidCrossValidationHeaders,
+		writeOutcomeUnknown{},
+	}
+	for _, err := range known {
+		for _, form := range []error{err, fmt.Errorf("relay failed: %w", err)} {
+			if refusal, ok := restRefusal(form); ok {
+				require.Equal(t, RouterReplyRequestRefused, refusal.code, form.Error())
+				continue
+			}
+			require.NotEqual(t, RouterReplyRouterFault, restRouterReplyFor(&common.RelayResult{}, form).code, form.Error())
+		}
+	}
+	for _, reason := range []string{
+		common.CrossValidationReasonInsufficientCapacity, common.CrossValidationReasonInsufficientGroups,
+		common.CrossValidationReasonNoAgreement, common.CrossValidationReasonDiversityUnmet,
+		common.CrossValidationReasonGroupQuorumUnmet, common.CrossValidationReasonInsufficientResponses,
+	} {
+		reply := restRouterReplyFor(&common.RelayResult{CrossValidationFailureReason: reason}, errors.New("cross-validation failed"))
+		require.NotEqual(t, RouterReplyRouterFault, reply.code, reason)
 	}
 }
 
@@ -356,7 +628,7 @@ func TestRESTListener_EveryRouterReplyCarriesRouterGuid(t *testing.T) {
 				NetworkAddress: "127.0.0.1:0", ChainID: "COSMOSHUB", ApiInterface: spectypes.APIInterfaceRest, HealthCheckPath: common.DEFAULT_HEALTH_PATH,
 			}, &recordingRelaySender{send: answeringWith(tc.result, tc.err)}, alwaysHealthyReporter{}, logger)
 			app := listener.newApp(context.Background(), common.ConsumerCmdFlags{})
-			status, header, body := testApp(t, app, httptest.NewRequest(http.MethodGet, "/cosmos/base/tendermint/v1beta1/blocks/latest", nil))
+			status, header, body := testApp(t, app, httptest.NewRequest(http.MethodGet, latestBlockPath, nil))
 			require.Equal(t, tc.status, status, "body: %s", body)
 			require.Equal(t, tc.message, requireRESTRouterReply(t, body, header.Get(common.GUID_HEADER_NAME), tc.code))
 		})

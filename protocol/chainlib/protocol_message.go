@@ -187,6 +187,21 @@ func ExtensionsNotTaken(protocolMessage ProtocolMessage) []string {
 	return nil
 }
 
+// ErrInvalidCrossValidationHeaders marks the caller's cross-validation headers the router cannot use:
+// one of the two missing, a value that is not a positive integer, or a threshold above the
+// participants. The REST listener refuses such a request with 400 and REQUEST_REFUSED (MAG-5255).
+var ErrInvalidCrossValidationHeaders = errors.New("invalid cross-validation headers")
+
+// crossValidationHeaderError is one reason the caller's cross-validation headers cannot be used,
+// worded as before, and an ErrInvalidCrossValidationHeaders.
+type crossValidationHeaderError string
+
+func (e crossValidationHeaderError) Error() string { return string(e) }
+
+func (e crossValidationHeaderError) Is(target error) bool {
+	return target == ErrInvalidCrossValidationHeaders
+}
+
 // GetCrossValidationParameters parses cross-validation headers from the request.
 // Returns (params, headersPresent, error).
 // - headersPresent is true if any cross-validation header was found (used by state machine to set Selection)
@@ -209,24 +224,24 @@ func (bpm *BaseProtocolMessage) GetCrossValidationParameters() (common.CrossVali
 	if maxPresent {
 		maxParticipants, err = strconv.Atoi(maxParticipantsStr)
 		if err != nil || maxParticipants < 1 {
-			return common.CrossValidationParams{}, true, errors.New("invalid cross-validation max-participants: must be a positive integer")
+			return common.CrossValidationParams{}, true, crossValidationHeaderError("invalid cross-validation max-participants: must be a positive integer")
 		}
 	} else {
-		return common.CrossValidationParams{}, true, errors.New("cross-validation max-participants header is required when using cross-validation")
+		return common.CrossValidationParams{}, true, crossValidationHeaderError("cross-validation max-participants header is required when using cross-validation")
 	}
 
 	if thresholdPresent {
 		agreementThreshold, err = strconv.Atoi(agreementThresholdStr)
 		if err != nil || agreementThreshold < 1 {
-			return common.CrossValidationParams{}, true, errors.New("invalid cross-validation agreement-threshold: must be a positive integer")
+			return common.CrossValidationParams{}, true, crossValidationHeaderError("invalid cross-validation agreement-threshold: must be a positive integer")
 		}
 	} else {
-		return common.CrossValidationParams{}, true, errors.New("cross-validation agreement-threshold header is required when using cross-validation")
+		return common.CrossValidationParams{}, true, crossValidationHeaderError("cross-validation agreement-threshold header is required when using cross-validation")
 	}
 
 	// Validate that agreementThreshold <= maxParticipants
 	if agreementThreshold > maxParticipants {
-		return common.CrossValidationParams{}, true, errors.New("cross-validation agreement-threshold cannot be greater than max-participants")
+		return common.CrossValidationParams{}, true, crossValidationHeaderError("cross-validation agreement-threshold cannot be greater than max-participants")
 	}
 
 	utils.FormatInfo("CrossValidation parameters parsed",

@@ -1594,6 +1594,15 @@ func (rpcss *RPCSmartRouterServer) ParseRelay(
 
 	rpcss.HandleDirectiveHeadersForMessage(chainMessage, directiveHeaders)
 
+	// A REST HEAD is parsed on the GET collection unless the spec has a HEAD one (MAG-3525): the relay
+	// carries the method of the collection it was parsed on, the one the node is sent, so a HEAD sent as
+	// a GET has the GET's cache key, and only the listener's reply drops the body.
+	if connectionType == http.MethodHead && rpcss.listenEndpoint != nil && rpcss.listenEndpoint.ApiInterface == spectypes.APIInterfaceRest {
+		if collection := chainMessage.GetApiCollection(); collection != nil && collection.CollectionData.Type != "" {
+			connectionType = collection.CollectionData.Type
+		}
+	}
+
 	// do this in a loop with retry attempts, configurable via a flag, limited by the number of endpoints
 	reqBlock, _ := chainMessage.RequestedBlock()
 	// RelayPrivateData.SeenBlock is the "highest block known to have existed" carried with the

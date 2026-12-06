@@ -967,21 +967,7 @@ func createAndSetupBaseAppListener(cmdFlags common.ConsumerCmdFlags, healthCheck
 	app.Use(favicon.New())
 	applyResponseCompression(app, cmdFlags.ResponseCompression)
 	app.Use(func(c *fiber.Ctx) error {
-		// "*" by default; a --cors-origin list answers with the caller's own origin when listed.
-		origin, send, vary := common.CORSAllowOrigin(cmdFlags.OriginFlag, c.Get(fiber.HeaderOrigin))
-		if send {
-			c.Set("Access-Control-Allow-Origin", origin)
-		}
-		if vary {
-			c.Vary(fiber.HeaderOrigin)
-		}
-		// Expose selected response headers to browser JS. Access-Control-Expose-
-		// Headers must be present on the ACTUAL response (not just the preflight)
-		// for fetch() to read a non-simple header like Router-Provider-Address.
-		// Empty flag => header omitted (only simple response headers readable).
-		if cmdFlags.ExposeHeadersFlag != "" {
-			c.Set("Access-Control-Expose-Headers", cmdFlags.ExposeHeadersFlag)
-		}
+		setCORSResponseHeaders(c, cmdFlags)
 		// Handle preflight requests directly
 		if c.Method() == "OPTIONS" {
 			// set up all allowed methods.
@@ -1034,6 +1020,28 @@ func createAndSetupBaseAppListener(cmdFlags common.ConsumerCmdFlags, healthCheck
 	})
 
 	return app
+}
+
+// setCORSResponseHeaders sets the CORS headers every reply of a listener carries, so a browser can
+// read it: Access-Control-Allow-Origin ("*" by default; a --cors-origin list answers with the
+// caller's own origin when listed, and Vary: Origin) and Access-Control-Expose-Headers. A reply the
+// listener writes before its routes run, the REST listener's refusals of what the web framework
+// refused, sets them itself (MAG-5255).
+func setCORSResponseHeaders(c *fiber.Ctx, cmdFlags common.ConsumerCmdFlags) {
+	origin, send, vary := common.CORSAllowOrigin(cmdFlags.OriginFlag, c.Get(fiber.HeaderOrigin))
+	if send {
+		c.Set("Access-Control-Allow-Origin", origin)
+	}
+	if vary {
+		c.Vary(fiber.HeaderOrigin)
+	}
+	// Expose selected response headers to browser JS. Access-Control-Expose-
+	// Headers must be present on the ACTUAL response (not just the preflight)
+	// for fetch() to read a non-simple header like Router-Provider-Address.
+	// Empty flag => header omitted (only simple response headers readable).
+	if cmdFlags.ExposeHeadersFlag != "" {
+		c.Set("Access-Control-Expose-Headers", cmdFlags.ExposeHeadersFlag)
+	}
 }
 
 func truncateAndPadString(s string, maxLength int) string {

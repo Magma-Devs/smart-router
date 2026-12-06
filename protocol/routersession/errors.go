@@ -31,6 +31,12 @@ var ( // Consumer Side Errors
 	// SelectedProviderUnavailableError, so everything that stops on a pinned refusal still does. Its
 	// text is the whole sentence the listeners give the caller.
 	SelectedProviderNotConfiguredError = errors.New("Selected provider is not configured")
+	// ProvidersBlockedByCallerError marks the one PairingListEmptyError that is the caller's own
+	// doing: the request's router-providers-block names every provider this route has, so no provider
+	// was left to ask (MAG-5255). GetSessions returns it wrapped together with PairingListEmptyError,
+	// so everything that stops on an empty pool still does. The REST listener answers it as a refused
+	// request, not as a router with no provider.
+	ProvidersBlockedByCallerError = errors.New("the request's router-providers-block excludes every provider of this route")
 )
 
 // SessionOutOfSyncGRPCCode is the gRPC status code used when wrapping SessionOutOfSyncError

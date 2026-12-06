@@ -6,12 +6,15 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gofiber/fiber/v2"
+	"github.com/valyala/fasthttp"
 
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils"
 )
 
@@ -22,21 +25,27 @@ import (
 // Router-Guid carries. The sentence names no provider, no address and no transport or internal
 // error: those stay in the router's log line under the same guid.
 //
-//	A method the spec has no collection for (HEAD and DELETE too)  405 + Allow  REQUEST_REFUSED
-//	A body over the size limit                                     400          REQUEST_REFUSED
-//	An api switched off, a named provider not configured,
-//	a path that cannot be read                                     400          REQUEST_REFUSED
-//	A write whose outcome is unknown                               500          OUTCOME_UNKNOWN
-//	The pinned provider cannot be asked                            500 [1]      PROVIDER_UNAVAILABLE
-//	No provider can serve the request                              503          NO_PROVIDERS
-//	No provider answered: refused or dropped                       502          NO_PROVIDER_ANSWER
-//	No provider answered: timed out                                504          NO_PROVIDER_ANSWER
-//	Anything else the router could not complete                    500 [1]      ROUTER_FAULT
+//	A method the spec has no collection for (PUT, PATCH, DELETE,
+//	a method the web framework does not know; HEAD with no GET)     405 + Allow  REQUEST_REFUSED
+//	A body or a header block over the size limit                    400          REQUEST_REFUSED
+//	An api switched off, a path that cannot be read, a named
+//	provider not configured, unusable cross-validation headers,
+//	a router-providers-block that excludes every provider           400          REQUEST_REFUSED
+//	A write whose outcome is unknown                                500          OUTCOME_UNKNOWN
+//	The pinned provider cannot be asked or has already failed       500 [1]      PROVIDER_UNAVAILABLE
+//	No provider can serve the request, cross-validation cannot
+//	be staffed                                                      503          NO_PROVIDERS
+//	No provider answered: refused, dropped, or nothing to forward   502          NO_PROVIDER_ANSWER
+//	No provider answered: timed out                                 504          NO_PROVIDER_ANSWER
+//	Cross-validation: the providers disagreed, too few answered     500 [1]      NO_PROVIDER_ANSWER
+//	Anything else, which the router did not expect                  500 [1]      ROUTER_FAULT
 //
 // [1] The status the relay chose when it chose one, as before; 500 otherwise.
 //
-// A node's answer is forwarded as it came, as before. Masked mode (metrics.ReturnMaskedErrors) changes
-// none of these: each sentence is the router's own text, with nothing in it to mask.
+// A HEAD of a path the spec serves with GET is relayed as that GET and answered without the body
+// (MAG-3525); Allow lists HEAD wherever it lists GET. A node's answer is forwarded as it came, as
+// before. Masked mode (metrics.ReturnMaskedErrors) changes none of these: each sentence is the
+// router's own text, with nothing in it to mask.
 
 // restFailedRelay is how the REST listener answers a request that failed: every reply of its own in
 // Part I's envelope (restFailedRelayReply). The 405 is answerRESTMethodNotAllowed's, which also sets
@@ -102,9 +111,11 @@ func restFailedRelayReply(relayResult *common.RelayResult, err error, guid strin
 	return restRouterReplyFor(relayResult, err).failedRelayReply(guid)
 }
 
-// restRefusal is the router's 400 to a request it refused before asking any provider: an api the
-// spec switches off, a router-select-provider name none of the router's providers carries, or a path
-// that cannot be read. ok is false for any other error.
+// restRefusal is the router's 400 to a request it refused, before asking any provider, for what the
+// request itself says: an api the spec switches off, a path that cannot be read, a
+// router-select-provider name none of the router's providers carries, cross-validation headers it
+// cannot use, or a router-providers-block that excludes every provider. ok is false for any other
+// error.
 func restRefusal(err error) (reply restRouterReply, ok bool) {
 	refused := func(message string) (restRouterReply, bool) {
 		return restRouterReply{status: http.StatusBadRequest, code: RouterReplyRequestRefused, message: message}, true
@@ -117,14 +128,31 @@ func restRefusal(err error) (reply restRouterReply, ok bool) {
 		return refused("This API is disabled on this router.")
 	case errors.Is(err, ErrRESTRequestPathUnreadable):
 		return refused("The request path cannot be read.")
+	case errors.Is(err, ErrInvalidCrossValidationHeaders):
+		return refused("The cross-validation headers cannot be used: send router-cross-validation-max-participants and router-cross-validation-agreement-threshold together, as positive integers, the threshold no greater than the participants.")
+	case errors.Is(err, routersession.ProvidersBlockedByCallerError):
+		return refused("The request's router-providers-block excludes every provider of this router.")
 	}
 	return restRouterReply{}, false
 }
 
-// restRouterReplyFor is the router's own reply to a request no node's answer settled. A write that
-// may have run is read first: it is never answered as anything that could read as "not sent". Its
-// sentence is the router's own for the write, as before; the write's outcome headers and Part I's
-// sentence are the write chapter's (ticket 5256).
+// restRouterReplyFor is the router's own reply to a request no node's answer settled, by the first of
+// these that applies:
+//
+//   - a write that may have run: OUTCOME_UNKNOWN, never anything that could read as "not sent". Its
+//     sentence is the router's own for the write, as before; the write's outcome headers and Part
+//     I's sentence are the write chapter's (ticket 5256);
+//   - no provider answered (the relay's no-answer verdict): NO_PROVIDER_ANSWER, 502 or 504;
+//   - cross-validation could not be staffed: NO_PROVIDERS, 503; the providers did not agree, or too
+//     few answered: NO_PROVIDER_ANSWER at the relay's status;
+//   - the pinned provider cannot be asked, or has already failed: PROVIDER_UNAVAILABLE at the relay's
+//     status;
+//   - no provider can serve the request (none left in the pool, every endpoint disabled, every one
+//     too far behind the chain tip): NO_PROVIDERS, 503;
+//   - the request's budget ran out before an attempt came back: NO_PROVIDER_ANSWER, 504;
+//   - a provider was asked and none gave an answer the router could forward: NO_PROVIDER_ANSWER,
+//     502;
+//   - anything else, which the router did not expect: ROUTER_FAULT at the relay's status.
 func restRouterReplyFor(relayResult *common.RelayResult, err error) restRouterReply {
 	var unknown common.WriteOutcomeUnknown
 	if errors.As(err, &unknown) {
@@ -133,32 +161,60 @@ func restRouterReplyFor(relayResult *common.RelayResult, err error) restRouterRe
 	}
 	if cf := relayResult.GetClientFacing(); cf != nil {
 		if cf.TimedOut {
-			return restRouterReply{status: http.StatusGatewayTimeout, code: RouterReplyNoProviderAnswer, message: restTimedOutMessage(cf)}
+			return restRouterReply{status: http.StatusGatewayTimeout, code: RouterReplyNoProviderAnswer, message: restTimedOutMessage(cf.Timeout)}
 		}
-		return restRouterReply{status: http.StatusBadGateway, code: RouterReplyNoProviderAnswer, message: "No provider answered this request."}
+		return restRouterReply{status: http.StatusBadGateway, code: RouterReplyNoProviderAnswer, message: restNoAnswerMessage}
+	}
+	if relayResult != nil {
+		switch relayResult.CrossValidationFailureReason {
+		case common.CrossValidationReasonInsufficientCapacity, common.CrossValidationReasonInsufficientGroups:
+			return restRouterReply{status: http.StatusServiceUnavailable, code: RouterReplyNoProviders, message: "Not enough providers can serve this request to cross-validate it."}
+		case common.CrossValidationReasonNoAgreement, common.CrossValidationReasonDiversityUnmet, common.CrossValidationReasonGroupQuorumUnmet:
+			return restRouterReply{status: failedRelayStatus(relayResult), code: RouterReplyNoProviderAnswer, message: "The providers did not agree on an answer."}
+		case common.CrossValidationReasonInsufficientResponses:
+			return restRouterReply{status: failedRelayStatus(relayResult), code: RouterReplyNoProviderAnswer, message: "Too few providers answered to cross-validate this request."}
+		}
 	}
 	switch {
-	case errors.Is(err, routersession.SelectedProviderUnavailableError):
+	case errors.Is(err, routersession.SelectedProviderUnavailableError), errors.Is(err, routersession.SelectedProviderAlreadyFailedError):
 		return restRouterReply{status: failedRelayStatus(relayResult), code: RouterReplyProviderUnavailable, message: "The selected provider cannot be asked."}
-	case errors.Is(err, routersession.PairingListEmptyError):
+	case errors.Is(err, routersession.PairingListEmptyError), errors.Is(err, routersession.AllProviderEndpointsDisabledError),
+		errors.Is(err, routersession.ConsistencyPreValidationError):
 		return restRouterReply{status: http.StatusServiceUnavailable, code: RouterReplyNoProviders, message: "No provider can serve this request."}
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, routersession.ContextDoneNoNeedToLockSelectionError):
+		return restRouterReply{status: http.StatusGatewayTimeout, code: RouterReplyNoProviderAnswer, message: restTimedOutMessage(0)}
+	case providerWasAsked(relayResult):
+		return restRouterReply{status: http.StatusBadGateway, code: RouterReplyNoProviderAnswer, message: restNoAnswerMessage}
 	}
 	return restRouterReply{status: failedRelayStatus(relayResult), code: RouterReplyRouterFault, message: "The router could not complete this request."}
 }
 
+// restNoAnswerMessage is the sentence of the router's 502.
+const restNoAnswerMessage = "No provider answered this request."
+
 // restTimedOutMessage is the sentence of the router's 504: it names the request's timeout when the
 // router knows it.
-func restTimedOutMessage(cf *common.ClientFacingError) string {
-	if cf.Timeout > 0 {
-		return "No provider answered this request within " + cf.Timeout.String() + "."
+func restTimedOutMessage(timeout time.Duration) string {
+	if timeout > 0 {
+		return "No provider answered this request within " + timeout.String() + "."
 	}
 	return "No provider answered this request within its timeout."
 }
 
+// providerWasAsked reports whether a failed relay asked a provider: its reply names one in
+// Router-Provider-Address, as every reply does once an attempt went out.
+func providerWasAsked(relayResult *common.RelayResult) bool {
+	for _, header := range relayResult.GetReply().GetMetadata() {
+		if strings.EqualFold(header.Name, common.PROVIDER_ADDRESS_HEADER_NAME) && header.Value != "" {
+			return true
+		}
+	}
+	return false
+}
+
 // answerRESTMethodNotAllowed answers a request in a method the spec has no collection for (decision
-// R-D4; HEAD too, MAG-3525): 405, Allow with the methods the path is served with, Router-Guid, and
-// REQUEST_REFUSED. No provider is asked. A HEAD reply carries the status and the headers only.
-// handled is false for any other error.
+// R-D4): 405, Allow with the methods the path is served with, Router-Guid, and REQUEST_REFUSED. No
+// provider is asked. handled is false for any other error.
 func answerRESTMethodNotAllowed(ctx context.Context, fiberCtx *fiber.Ctx, err error, chainID string) (handled bool, sendErr error) {
 	if !errors.Is(err, common.APINotSupportedError) {
 		return false, nil
@@ -170,34 +226,112 @@ func answerRESTMethodNotAllowed(ctx context.Context, fiberCtx *fiber.Ctx, err er
 	}
 	guidValue, _ := utils.GetUniqueIdentifier(ctx)
 	guid := strconv.FormatUint(guidValue, 10)
-	utils.FormatError("api method is not supported", err, utils.LogAttr("GUID", guid))
-	common.LogCodedError("REST method not found", errors.New("unsupported REST method"), common.RouterErrorNodeEndpointNotFound, chainID, common.ErrorOrigin{APIInterface: "rest", Source: common.ErrorSourceClient}, 0, "", utils.LogAttr("GUID", guid))
+	logRESTMethodRefused(chainID, guid, fiberCtx.Method(), fiberCtx.Path())
 	fiberCtx.Set(fiber.HeaderAllow, strings.Join(allow, ", "))
-	fiberCtx.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSONCharsetUTF8)
-	fiberCtx.Set(common.GUID_HEADER_NAME, guid)
-	fiberCtx.Status(fiber.StatusMethodNotAllowed)
-	message := "This path is not served with HTTP " + fiberCtx.Method() + "."
-	return true, fiberCtx.Send(ConvertToRestRouterError(RouterReplyRequestRefused, message, map[string]string{"guid": guid}))
+	return true, sendRESTRouterReply(fiberCtx, guid, restRouterReply{
+		status: fiber.StatusMethodNotAllowed, code: RouterReplyRequestRefused, message: "This path is not served with HTTP " + fiberCtx.Method() + ".",
+	})
 }
 
-// restFrameworkErrorHandler answers what the web framework refuses before any REST handler runs. A
-// body over the size limit is the router's refusal of the request: 400 and REQUEST_REFUSED, where the
-// framework answered 413 with a plain-text body. Anything else keeps the framework's own answer.
-func restFrameworkErrorHandler(fiberCtx *fiber.Ctx, err error) error {
-	if !errors.Is(err, fiber.ErrRequestEntityTooLarge) {
-		return fiber.DefaultErrorHandler(fiberCtx, err)
-	}
-	guid := strconv.FormatUint(utils.GenerateUniqueIdentifier(), 10)
-	limit := fiberCtx.App().Config().BodyLimit
-	utils.FormatInfo("REST request refused: its body is over the size limit",
+// logRESTMethodRefused records a request in a method the path is not served with: the caller's
+// request, so a debug line and the caller-error count, never a node's error.
+func logRESTMethodRefused(chainID, guid, method, path string) {
+	common.EmitErrorMetric(common.RouterErrorUserInvalidRequest, chainID, common.ErrorOrigin{APIInterface: spectypes.APIInterfaceRest, Source: common.ErrorSourceClient})
+	utils.FormatDebug("REST request refused: the path is not served with this method",
 		utils.LogAttr("GUID", guid),
-		utils.LogAttr("method", fiberCtx.Method()),
-		utils.LogAttr("path", fiberCtx.Path()),
-		utils.LogAttr("body_limit_bytes", limit),
+		utils.LogAttr("method", method),
+		utils.LogAttr("path", path),
+		utils.LogAttr("error_name", common.RouterErrorUserInvalidRequest.Name),
 	)
+}
+
+// sendRESTRouterReply writes reply on fiberCtx with Router-Guid guid.
+func sendRESTRouterReply(fiberCtx *fiber.Ctx, guid string, reply restRouterReply) error {
 	fiberCtx.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSONCharsetUTF8)
 	fiberCtx.Set(common.GUID_HEADER_NAME, guid)
-	fiberCtx.Status(fiber.StatusBadRequest)
-	message := "The request body is larger than the " + strconv.Itoa(limit) + " bytes the router accepts."
-	return fiberCtx.Send(ConvertToRestRouterError(RouterReplyRequestRefused, message, map[string]string{"guid": guid}))
+	fiberCtx.Status(reply.status)
+	return fiberCtx.Send(ConvertToRestRouterError(reply.code, reply.message, map[string]string{"guid": guid}))
+}
+
+// restFrameworkErrorHandler answers what the web framework refuses before any REST route runs, and an
+// error a route returns, as the router's own reply: the envelope, Router-Guid, and the CORS headers
+// the listener's other replies carry, since the CORS middleware has not run.
+//
+//   - A body over the size limit, or a header block over the read buffer: 400 and REQUEST_REFUSED.
+//     The framework answered 413 and 431 with plain text; the ticket refuses a request the router
+//     will not read with 400, as it does every refusal but a method the path is not served with.
+//   - Any other 4xx the framework gives (a request it cannot read, a read that timed out): its
+//     status, REQUEST_REFUSED.
+//   - Anything else: ROUTER_FAULT, at the framework's 5xx or 500.
+func restFrameworkErrorHandler(cmdFlags common.ConsumerCmdFlags, chainID string) fiber.ErrorHandler {
+	return func(fiberCtx *fiber.Ctx, err error) error {
+		guid := strconv.FormatUint(utils.GenerateUniqueIdentifier(), 10)
+		reply := restFrameworkErrorReply(fiberCtx, err)
+		utils.FormatInfo("REST request answered by the router: the web framework refused it or a route failed",
+			utils.LogAttr("GUID", guid),
+			utils.LogAttr("chain_id", chainID),
+			utils.LogAttr("method", fiberCtx.Method()),
+			utils.LogAttr("path", fiberCtx.Path()),
+			utils.LogAttr("status", reply.status),
+			utils.LogAttr("router_error", reply.code.Name),
+			utils.LogAttr("error", err),
+		)
+		setCORSResponseHeaders(fiberCtx, cmdFlags)
+		return sendRESTRouterReply(fiberCtx, guid, reply)
+	}
+}
+
+// restFrameworkErrorReply is restFrameworkErrorHandler's reply to err.
+func restFrameworkErrorReply(fiberCtx *fiber.Ctx, err error) restRouterReply {
+	refused := func(status int, message string) restRouterReply {
+		return restRouterReply{status: status, code: RouterReplyRequestRefused, message: message}
+	}
+	switch {
+	case errors.Is(err, fiber.ErrRequestEntityTooLarge):
+		return refused(http.StatusBadRequest, "The request body is larger than the "+strconv.Itoa(fiberCtx.App().Config().BodyLimit)+" bytes the router accepts.")
+	case errors.Is(err, fiber.ErrRequestHeaderFieldsTooLarge):
+		return refused(http.StatusBadRequest, "The request headers are larger than the router accepts.")
+	}
+	var fiberErr *fiber.Error
+	if errors.As(err, &fiberErr) && fiberErr.Code >= 400 && fiberErr.Code < 500 {
+		return refused(fiberErr.Code, "The router could not read this request.")
+	}
+	status := http.StatusInternalServerError
+	if fiberErr != nil && fiberErr.Code >= 500 {
+		status = fiberErr.Code
+	}
+	return restRouterReply{status: status, code: RouterReplyRouterFault, message: "The router could not complete this request."}
+}
+
+// refuseUnknownMethods puts the router's own reply on a request in a method the web framework does not
+// know (PROPFIND, a misspelled verb), which the framework answers with a plain-text 400 before any
+// middleware or route runs: 405 with Allow when the listener knows the methods the path is served
+// with (servedMethods), else 400, REQUEST_REFUSED either way, with Router-Guid and the CORS headers.
+// No provider is asked.
+func refuseUnknownMethods(app *fiber.App, cmdFlags common.ConsumerCmdFlags, chainID string, servedMethods func(path string) []string) {
+	known := make(map[string]struct{}, len(app.Config().RequestMethods))
+	for _, method := range app.Config().RequestMethods {
+		known[method] = struct{}{}
+	}
+	server := app.Server()
+	frameworkHandler := server.Handler
+	server.Handler = func(requestCtx *fasthttp.RequestCtx) {
+		if _, ok := known[string(requestCtx.Method())]; ok {
+			frameworkHandler(requestCtx)
+			return
+		}
+		fiberCtx := app.AcquireCtx(requestCtx)
+		defer app.ReleaseCtx(fiberCtx)
+		guid := strconv.FormatUint(utils.GenerateUniqueIdentifier(), 10)
+		method := string(requestCtx.Method())
+		path := "/" + strings.TrimLeft(string(requestCtx.Path()), "/")
+		logRESTMethodRefused(chainID, guid, method, path)
+		setCORSResponseHeaders(fiberCtx, cmdFlags)
+		reply := restRouterReply{status: http.StatusBadRequest, code: RouterReplyRequestRefused, message: "The router does not serve HTTP " + method + "."}
+		if servedMethods != nil {
+			fiberCtx.Set(fiber.HeaderAllow, strings.Join(servedMethods(path), ", "))
+			reply = restRouterReply{status: http.StatusMethodNotAllowed, code: RouterReplyRequestRefused, message: "This path is not served with HTTP " + method + "."}
+		}
+		_ = sendRESTRouterReply(fiberCtx, guid, reply)
+	}
 }
