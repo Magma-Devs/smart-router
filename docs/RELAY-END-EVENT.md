@@ -219,7 +219,9 @@ For `no_answer`, `rejected_before_dispatch` and `router_error`, the first rule t
 A WebSocket subscribe, unsubscribe or unsubscribe-all frame, and the open of a gRPC server stream,
 is a relay too: it is a request a client waits on, and Substrate's submit-and-watch methods submit
 a transaction through one. Its event has `selection` `subscription`, `stateful` from the spec like
-any relay, and its fields from what the subscription manager did:
+any relay, and its fields from what the subscription manager did. The subscription a WebSocket
+subscribe opens or joins has an event of its own when it ends,
+[`subscription_end`](SUBSCRIPTION-END-EVENT.md), which carries this event's `GUID`:
 
 | The manager | `outcome` | `served_by` | `attempts` |
 | --- | --- | --- | --- |
