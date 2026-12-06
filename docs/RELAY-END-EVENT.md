@@ -60,7 +60,8 @@ hands anything that is not a subscription to the unary path above.
 
 Not written for: the messages a subscription pushes to its client; the teardown of a client's
 subscriptions when its socket closes or its stream ends; WebSocket frames refused by the
-connection's rate limit (refused before they are parsed); requests a listener refuses before calling
+connection's rate limit (refused before they are parsed, and counted on the connection's
+[`connection_end`](CONNECTION-END-EVENT.md)); requests a listener refuses before calling
 the router (an HTTP 405, for one); the router's own health and probe relays.
 
 ## Fields
@@ -70,7 +71,7 @@ the router (an HTTP 405, for one); the router's own health and probe relays.
 | `event` | string | always | `"relay_end"` |
 | `schema` | number | always | `2` |
 | `GUID` | string | always | The request's GUID in decimal: the value every narrative line of the request carries under `GUID`, and the `Error_GUID` its client gets in an error reply. Each WebSocket frame is a relay with a GUID of its own. `""` if the context carries none. |
-| `connection` | string | WebSocket relays | The GUID of the WebSocket connection the relay came on, which the connection's own lines carry. Groups a connection's relays. |
+| `connection` | string | WebSocket relays | The GUID of the WebSocket connection the relay came on, which the connection's own lines and its [`connection_end`](CONNECTION-END-EVENT.md) carry. Groups a connection's relays. |
 | `customer` | string | when the request names a customer | The request's customer id: the `customer-id` header of an HTTP request, of a WebSocket connection's upgrade request (every frame on the connection carries it, a frame that does not parse too), or of a gRPC call's metadata. Absent when the header is absent or empty, which the listeners pass on as `DefaultDappID`, and when it is `DefaultDappID`. Written as the caller sent it, without the metrics' `customer` label's budget: made valid UTF-8 (each run of invalid bytes becomes U+FFFD) and cut to at most 128 bytes at a character boundary. |
 | `request_id` | string | when the caller sent `X-Request-Id` | The header's first value, the id the request's narrative lines carry under `request_id`. Read on HTTP requests (`X-Request-Id`) and gRPC calls (`x-request-id` metadata); a WebSocket frame and a WebSocket subscription request carry none, because the WebSocket listener does not read the header. Cleaned like `customer`. |
 | `task_id` | string | when the caller sent `X-Task-Id` | The header's first value, read and cleaned like `request_id`. |
@@ -101,6 +102,7 @@ the router (an HTTP 405, for one); the router's own health and probe relays.
 | `tx_log` | string | when `tx_code` is not `0` | The node's reason for the refusal, redacted and capped like `error`. |
 | `skipped` | array | when the consistency check passed an upstream over | One entry each time the consistency check passed an upstream over before sending because it was too far behind the chain tip: `upstream`, `lag` (blocks behind the tip), `threshold` (the lag allowed) and `batch` (the batch it was passed over in). A skipped upstream got no request then; it is in `attempts` only if it was sent later, as a stale fallback. |
 | `attempts` | array | when `stateful` is `true`, when `outcome` is not `ok`, when the relay took more than one attempt or its only attempt failed (a retry, a hedge, a recovery on another upstream), or when an upstream was skipped | One entry per upstream attempt; see [attempts](#attempts). `[]` when nothing was sent. A read its first attempt answered leaves it out. |
+| `cross_validation` | object | when `selection` is `cross_validation` | The rule the request was held to and how its round went; see [cross_validation](#cross_validation). |
 
 LogQL's `json` parser renders numbers and booleans as strings (`has_reply="false"`, `status="500"`)
 and skips arrays; `| json attempts="attempts"` extracts the raw array. The fleet's log collector puts
@@ -187,6 +189,31 @@ errors, successes, not by time.
 An attempt with no result when the relay ends is `timeout` if the budget ran out and `cancelled`
 otherwise. Its upstream may still act on the request: a stateful write keeps delivering for up to
 5 s after the relay ends, so a transaction reported this way may still land.
+
+## cross_validation
+
+A cross-validated request asks several providers and serves an answer only when enough of them
+agree. The object carries the rule as resolved for the request (the caller's headers within the
+method's policy) and the round as it stood when the relay ended. The providers themselves, with
+each one's outcome, are in `attempts`.
+
+| Field | Type | Value |
+| --- | --- | --- |
+| `agreement_threshold` | number | How many answers have to agree. |
+| `max_participants` | number | How many providers the request may ask. |
+| `min_groups` | number | How many provider groups the agreeing answers have to span; `1` when the rule asks for no spread. |
+| `per_group_quorum` | boolean | `true` when each of `min_groups` groups has to reach `agreement_threshold` on its own. |
+| `asked` | number | The providers the request was sent to. A provider whose attempt is `not_sent` is not one of them. `0` when the request was refused before anything was sent. |
+| `answers` | number | The providers that answered with a reply that is not a node error, by the time the relay ended. A round that reaches its threshold ends without waiting for the rest, so on an `ok` this can be less than `asked`. |
+| `node_errors` | number | The providers that answered with a node error, which do not count toward agreement. |
+| `most_agreeing` | number | The size of the largest set of answers that agree with each other. On a failed round, how close it came to `agreement_threshold`. |
+| `reason` | string | Why the round failed, the value of the `router-cross-validation-failure-reason` reply header: `insufficient-responses`, `no-agreement`, `diversity-unmet`, `group-quorum-unmet`, or, for a request refused before anything was sent, `insufficient-capacity` or `insufficient-groups`. `""` when the round did not fail: the client got an agreed answer, or it left (`stop_reason` `CallerGone`) before any attempt came back, which `has_reply` tells apart. A client that leaves after an attempt came back gets the reason the round's results give by then, as the reply header does: `insufficient-responses` while fewer than `agreement_threshold` answered. |
+
+Absent when the relay ended before its selection was known: `selection` is `""`, as for invalid
+cross-validation headers.
+
+The `cross-validation record` line, written once per cross-validated request for compliance, carries
+the same rule beside each provider's digest; `GUID` here is its `requestId`.
 
 ## error_code
 
