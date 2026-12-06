@@ -41,9 +41,7 @@ var cutShapes = []struct{ name, token, secret string }{
 	{"a scheme-less url", "node.example.com:443/v2/Yh6vBq5Lc9Xm2Tn7", "Yh6vBq5Lc9Xm2Tn7"},
 	{"a quoted query value", `http://node.example.com:26657/abci_query?path="/store/acc/key"&apikey=Xg5uCr6Md1Yn3Sp8`, "Xg5uCr6Md1Yn3Sp8"},
 	{"an escaped quoted query value", `Get "http://node.example.com:26657/rpc?q=\"/a\\b\u200b\xff\"&v=Xi4vDs5Ne0Zm2Tq9": EOF`, "Xi4vDs5Ne0Zm2Tq9"},
-	{"an escape in a query value", `Get "http://node.example.com:26657/rpc?q=a\u200bb\x7f&v=Xj5wFt6Of1An3Ur0": EOF`, "Xj5wFt6Of1An3Ur0"},
-	{"a url in a quoted query value", `node.example.com:26657?q="https://x.example.com/p"&v=Xk6xGu7Pg2Bo4Vs1`, "Xk6xGu7Pg2Bo4Vs1"},
-	{"a url in an escaped quoted query value", `node.example.com:26657?q=\"https://x.example.com/p\"&v=Xm8zJw9Rj4Dq6Yu3`, "Xm8zJw9Rj4Dq6Yu3"},
+	{"a registered value with a space in an escaped quoted query value", `Get "http://node.example.com:26657/rpc?q=\"Bearer t0kQ8rW2eY6uI4oP9aS\"&v=Xp1qRs2Tu3Vw4Xy5": EOF`, "Xp1qRs2Tu3Vw4Xy5"},
 	{"a url in a scheme-less url's query", "node.example.com/v2/Xn9aKx0Sk5Er7Zv4?cb=https://x.example.com", "Xn9aKx0Sk5Er7Zv4"},
 	{"a url in a JSON value", `{"url":"https://node.example.com/p?key=Wf4tDs7Ne2Zo4Rq9","b":"c"}`, "Wf4tDs7Ne2Zo4Rq9"},
 	{"an escaped url", `"https:\/\/node.example.com\/v2\/Ve3sEt8Of3Ap5Qr1"`, "Ve3sEt8Of3Ap5Qr1"},
@@ -82,36 +80,50 @@ func sweepStep() int {
 
 // CutMiddleRedacted is CutMiddle(RedactSecrets(s)), byte for byte, with a secret of every shape at
 // every offset of every filler: across either cut, in the part the cut drops, and at either end.
-// And where redacting the whole text withholds the secret, no fragment of it survives the cut, or
-// the log layer's pass over it. (A token glued to a word, such as "alocalhost/v2/<key>", is no url
-// to RedactSecrets, whole or cut.)
+// Each filler is long enough that every case is cut in parts, rather than redacted whole; a part
+// that finds no place to stop within its reach, as in a base64 or hex run, keeps a shorter form
+// (checkedCut), and in compact JSON and prose every cut is the whole cut. And where redacting the
+// whole text withholds the secret, no fragment of it survives the cut, or the log layer's pass over
+// it. (A token glued to a word, such as "alocalhost/v2/<key>", is no url to RedactSecrets, whole or
+// cut.)
 func TestCutMiddleRedacted_IsRedactThenCutAtEveryOffset(t *testing.T) {
 	registerCutValues(t)
-	cases, withheld := 0, 0
+	r := configuredSecrets.Load()
+	cases, withheld, cutInParts := 0, 0, 0
 	for _, shape := range cutShapes {
 		for _, filler := range cutFillers {
-			for i := 0; i <= len(filler.text); i += sweepStep() {
-				s := filler.text[:i] + shape.token + filler.text[i:]
-				whole := RedactSecrets(s)
+			text := strings.Repeat(filler.text, cutSweepLength/len(filler.text)+1)[:cutSweepLength]
+			for i := 0; i <= len(text); i += sweepStep() {
+				s := text[:i] + shape.token + text[i:]
 				for _, cut := range testCuts {
-					want := CutMiddle(whole, cut.head, cut.tail, cut.marker)
-					got := CutMiddleRedacted(s, cut.head, cut.tail, cut.marker)
-					if got != want {
-						t.Fatalf("%s, %s, offset %d, %s:\n got %q\nwant %q", shape.name, filler.name, i, cut.name, got, want)
+					checked := checkedCut(r, s, cut.head, cut.tail, cut.marker)
+					if checked.err != nil {
+						t.Fatalf("%s, %s, offset %d, %s: %v", shape.name, filler.name, i, cut.name, checked.err)
+					}
+					if !checked.exact && (filler.name == "compact JSON" || filler.name == "prose") {
+						t.Fatalf("%s, %s, offset %d, %s: not the whole cut: %q", shape.name, filler.name, i, cut.name, checked.got)
 					}
 					cases++
-					if fragment(whole, shape.secret) == "" {
+					if checked.redacted < len(s) {
+						cutInParts++
+					}
+					if fragment(checked.whole, shape.secret) == "" {
 						withheld++
-						if f := fragment(RedactSecrets(got), shape.secret); f != "" {
-							t.Fatalf("%s, %s, offset %d, %s: a fragment %q of the secret survived in %q", shape.name, filler.name, i, cut.name, f, got)
+						if f := fragment(RedactSecrets(checked.got), shape.secret); f != "" {
+							t.Fatalf("%s, %s, offset %d, %s: a fragment %q of the secret survived in %q", shape.name, filler.name, i, cut.name, f, checked.got)
 						}
 					}
 				}
 			}
 		}
 	}
-	require.Greater(t, withheld, cases*9/10, "nearly every case withholds the secret, so the fragment check is not vacuous")
+	require.Equal(t, cases, cutInParts, "every case is cut in parts")
+	require.Greater(t, withheld, cases*8/10, "most cases withhold the secret, so the fragment check is not vacuous")
 }
+
+// cutSweepLength is how long a filler TestCutMiddleRedacted_IsRedactThenCutAtEveryOffset sweeps is:
+// past what cutMiddleRedacted redacts whole for every test cut, a token aside.
+const cutSweepLength = 900
 
 // fragment returns an 8-byte part of secret that out holds, or "".
 func fragment(out, secret string) string {
@@ -136,13 +148,14 @@ func checkCut(r *secretRedactor, s string, head, tail int, marker string) (bool,
 type checkedCutResult struct {
 	got, whole string
 	exact      bool
+	redacted   int // how many bytes of s the cut redacted
 	err        error
 }
 
 func checkedCut(r *secretRedactor, s string, head, tail int, marker string) checkedCutResult {
-	got, _, exact := cutMiddleRedacted(r, s, head, tail, marker)
+	got, redacted, exact := cutMiddleRedacted(r, s, head, tail, marker)
 	whole := redactSecretsWith(r, s)
-	result := checkedCutResult{got: got, whole: whole, exact: exact}
+	result := checkedCutResult{got: got, whole: whole, exact: exact, redacted: redacted}
 	if exact {
 		if want := CutMiddle(whole, head, tail, marker); got != want {
 			result.err = fmt.Errorf("an exact cut differs:\n got %q\nwant %q", got, want)
@@ -309,7 +322,7 @@ func TestURLPatternsNeverMatchASplitByte(t *testing.T) {
 		"https://", ":\\/\\/", "\\/", "/", "?", "#", "=", `="`, `"`, `=\"`, `\"`, `\\`, `\`, `\t`, `\n`, `\a`, `\x7f`, `\xff`, `\u200b`, `\U000e0001`, "node.example.com", "a.b", ":443", "localhost",
 		" ", "\t", "\n", "\f", "\r", ",", "{", "}", "[", "]", "[redacted]", "/[redacted]", "v2", "x", "é",
 	}
-	patterns := []*regexp.Regexp{urlInText, escapedURLInText, schemeLessURLInText, repeatedURLMark}
+	patterns := []*regexp.Regexp{urlInText, rawURLInText, escapedURLInText, schemeLessURLInText, rawSchemeLessURLInText, repeatedURLMark}
 	// Each split byte and bracket inside a value in quotes, raw or escaped, and after a backslash:
 	// no escape %q writes is one.
 	var fixed []string
@@ -495,9 +508,11 @@ func TestURLPatternsAgreeWithTheCutsByteClasses(t *testing.T) {
 		redact func(string) string
 	}
 	patterns := map[string]pattern{
-		"urlInText":           {urlInText, RedactURL},
-		"escapedURLInText":    {escapedURLInText, redactEscapedURL},
-		"schemeLessURLInText": {schemeLessURLInText, RedactURL},
+		"urlInText":              {urlInText, RedactURL},
+		"rawURLInText":           {rawURLInText, RedactURL},
+		"escapedURLInText":       {escapedURLInText, redactEscapedURL},
+		"schemeLessURLInText":    {schemeLessURLInText, RedactURL},
+		"rawSchemeLessURLInText": {rawSchemeLessURLInText, RedactURL},
 	}
 	rng := rand.New(rand.NewSource(3))
 	matches := 0

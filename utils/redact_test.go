@@ -29,6 +29,11 @@ func TestRedactURL(t *testing.T) {
 		{"scheme-less with a scheme in its path", "node.example.com/a://b/AbC123SecretKey", "node.example.com/[redacted]"},
 		{"scheme-less with a key, then a scheme in its query", "node.example.com:443?apikey=AbC123SecretKey&q=a://b", "node.example.com:443/[redacted]"},
 		{"a scheme with +, - and .", "web+a-b.c://node.example.com/AbC123SecretKey", "web+a-b.c://node.example.com/[redacted]"},
+		// Bytes that end a url in text may come before its scheme.
+		{"a quote before the scheme", `"https://node.example.com/v2/AbC123SecretKey`, `"https://node.example.com/[redacted]`},
+		{"a space before the scheme", " https://node.example.com/v2/AbC123SecretKey", " https://node.example.com/[redacted]"},
+		{"a word before the scheme", "xhttps://node.example.com/v2/AbC123SecretKey", "xhttps://node.example.com/[redacted]"},
+		{"a host before the scheme", "node.example.com/v2/AbC123SecretKey https://x.example.com", "node.example.com/[redacted]"},
 
 		// Nothing secret to remove — these must survive intact so logs stay useful.
 		{"host only", "https://node.example.com", "https://node.example.com"},

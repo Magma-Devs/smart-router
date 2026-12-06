@@ -390,9 +390,8 @@ func anchorAt(s string, k int) bool {
 // The byte classes the split points are read by.
 const (
 	// cutSplit: whitespace (the patterns' \s), "," and the braces. Every class the url patterns
-	// match with leaves them out (urlStop, queryStop, the quoted query values', raw and escaped, and
-	// the escapes %q writes), as do the scheme and host classes and the repeated-mark pattern, so no
-	// url match holds one.
+	// match with leaves them out (urlStop, queryStop, the quoted query values', raw and escaped), as
+	// do the scheme and host classes and the repeated-mark pattern, so no url match holds one.
 	cutSplit = 1 << iota
 	// cutScheme: a byte a scheme is made of, [a-zA-Z0-9+.-].
 	cutScheme

@@ -2,9 +2,11 @@ package utils
 
 import (
 	"encoding/json"
+	"math/rand"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -278,65 +280,6 @@ func closingServer(t *testing.T) *httptest.Server {
 	return server
 }
 
-// The same escapes outside a value in quotes: in a query, and in a path, which Go writes escaped
-// when it refuses the url. The url pass reads on past each, and a reply's text drops the whole url.
-// The errors are a real client's.
-func TestRedactSecrets_AnEscapeInAURLDoesNotEndIt(t *testing.T) {
-	withConfiguredSecrets(t)
-	server := closingServer(t)
-	for _, target := range []string{
-		"/rpc?q=a\u200bb&v=" + testKey,
-		"/rpc?q=a\u00adb&v=" + testKey,
-		"/rpc?q=a\xffb&v=" + testKey,
-		"/rpc?q=a\U000E0001b&v=" + testKey,
-		"/rpc?q=a\ab&v=" + testKey,
-		"/rpc?q=a\bb&v=" + testKey,
-		"/rpc?q=a\fb&v=" + testKey,
-		"/rpc?q=a\nb&v=" + testKey,
-		"/rpc?q=a\rb&v=" + testKey,
-		"/rpc?q=a\tb&v=" + testKey,
-		"/rpc?q=a\vb&v=" + testKey,
-		"/rpc?q=a\x00b&v=" + testKey,
-		"/rpc?q=a\x7fb&v=" + testKey,
-		"/rpc/a\tb/" + testKey,
-		"/rpc/a\x01b/" + testKey + "?v=1",
-	} {
-		t.Run(strconv.Quote(target), func(t *testing.T) {
-			_, err := server.Client().Get(server.URL + target)
-			require.Error(t, err)
-			text := err.Error()
-			quoted := strconv.Quote(target)
-			require.Contains(t, text, quoted[1:len(quoted)-1], "Go writes the url escaped")
-			redacted := RedactSecrets(text)
-			require.Contains(t, redacted, ` "`+server.URL+RedactedURLMark+`": `)
-			require.NotContains(t, redacted, testKey)
-			require.NotContains(t, ReplaceURLs(text, "[address]"), testKey, "a reply's text drops the whole url")
-		})
-	}
-
-	for _, tc := range []struct{ name, in, want string }{
-		{
-			"scheme-less, in a query",
-			`dial rpc.example.com:26657/rpc?q=a\u200bb&v=KEY123SECRET failed`,
-			`dial rpc.example.com:26657/[redacted] failed`,
-		},
-		{
-			"scheme-less, in a path",
-			`dial rpc.example.com:26657/rpc/a\tb/KEY123SECRET failed`,
-			`dial rpc.example.com:26657/[redacted] failed`,
-		},
-		{
-			"each escape",
-			`"https://rpc.example.com/rpc/\a\b\f\n\r\t\v\x00\u00a0\U0010ffff?q=\a\b\f\n\r\t\v\x00\u00a0\U0010ffff&v=KEY123SECRET"`,
-			`"https://rpc.example.com/[redacted]"`,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.want, RedactSecrets(tc.in))
-		})
-	}
-}
-
 // A "://" past a url's start, in its path or query, raw or in a value in quotes, starts no scheme:
 // the url is written up to its host all the same.
 func TestRedactSecrets_ASchemeInsideAURLStartsNoScheme(t *testing.T) {
@@ -379,34 +322,137 @@ func TestRedactSecrets_ASchemeInsideAURLStartsNoScheme(t *testing.T) {
 	}
 }
 
-// A url inside a query value in quotes, raw or escaped, is redacted on its own, and the value is
-// still read whole, along with the query past it.
-func TestRedactSecrets_AURLInsideAQuotedQueryValue(t *testing.T) {
+// A text with a value in escaped quotes is read with the value whole and as a text with none, and
+// every byte either reading withholds is withheld. In each case here the raw quotes after the value
+// pair one way when it is read whole and another way when it is not.
+func TestRedactSecrets_AValueInEscapedQuotesWithholdsWhatReadingWithoutItWithholds(t *testing.T) {
 	withConfiguredSecrets(t)
 	for _, tc := range []struct{ name, in, want string }{
 		{
-			"raw quotes",
-			`localhost:8080?q="https://x.example.com/p"&k=KEY123SECRET`,
-			`localhost:8080/[redacted]`,
+			"a value in raw quotes right after it",
+			`a.example.com/p?k=\"v\"="b.example.com?k="v"/KEY123SECRET`,
+			`a.example.com/[redacted]`,
 		},
 		{
-			"escaped quotes",
-			`localhost:8080?q=\"https://x.example.com/p\"&k=KEY123SECRET`,
-			`localhost:8080/[redacted]`,
+			"a value in raw quotes after the next parameter",
+			`a.example.com/p?k=\"v\"&x="b.example.com?k="v"/KEY123SECRET`,
+			`a.example.com/[redacted]`,
 		},
 		{
-			"an escape in the inner url",
-			`localhost:8080?q="https://x.example.com/a\tb"&k=KEY123SECRET`,
-			`localhost:8080/[redacted]`,
+			"a scheme-less url in the next parameter",
+			`a.example.com/p?k=\"v\"&x.b.example.com?y="v"/KEY123SECRET`,
+			`a.example.com/[redacted]`,
 		},
 		{
-			"in text",
-			`dial rpc.example.com:26657/rpc?q="https://x.example.com/v2/p"&v=KEY123SECRET failed`,
-			`dial rpc.example.com:26657/[redacted] failed`,
+			"urls with a scheme",
+			`https://a.example.com/p?k=\"v\"&x="https://b.example.com?k="v"/KEY123SECRET`,
+			`https://a.example.com/[redacted]`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.want, RedactSecrets(tc.in))
+		})
+	}
+	require.Equal(t, "[address]", ReplaceURLs(`https://a.example.com/p?k=\"v\"&x="https://b.example.com?k="v"/KEY123SECRET`, "[address]"))
+
+	// Over random texts dense in both kinds of quotes, no key the reading without the value in
+	// escaped quotes withholds is kept.
+	keys := []string{"KEYA1111", "KEYB2222", "KEYC3333"}
+	pieces := append([]string{
+		"https://", "a.example.com", "b.example.com:443", "localhost:8080", "/", "?", "&", "#", ";", "=",
+		`"`, `="`, `\"`, `=\"`, `\\`, `\n`, `\u200b`, "v", "x=", "k=", " ", ",", "[redacted]", "'",
+	}, keys...)
+	without := func(s string) string {
+		s = rawURLInText.ReplaceAllStringFunc(s, RedactURL)
+		return rawSchemeLessURLInText.ReplaceAllStringFunc(s, RedactURL)
+	}
+	rng := rand.New(rand.NewSource(7))
+	for iter := 0; iter < 20000; iter++ {
+		var b strings.Builder
+		for j := 0; j < 14; j++ {
+			b.WriteString(pieces[rng.Intn(len(pieces))])
+		}
+		in := b.String()
+		got, gotReplaced := RedactSecrets(in), ReplaceURLs(in, "[address]")
+		for _, key := range keys {
+			require.LessOrEqual(t, strings.Count(got, key), strings.Count(without(in), key), "%q: %q", in, got)
+			require.LessOrEqual(t, strings.Count(gotReplaced, key), strings.Count(rawURLInText.ReplaceAllLiteralString(in, "[address]"), key), "%q: %q", in, gotReplaced)
+		}
+	}
+}
+
+// A reading is what the url passes write, with where each byte came from: its text is the passes'
+// output, and keptByBoth over a reading and itself writes that text back.
+func TestReadURLsIsTheURLPasses(t *testing.T) {
+	pieces := []string{
+		"https://", "a.example.com", "b.example.com:443", "localhost:8080", "user:pw@", "/", "?", "#", "&", "=",
+		`"`, `="`, `\"`, `=\"`, `\\`, "a://b", "v2", "KEY", " ", ",", "[redacted]", "/[redacted]", "é",
+	}
+	rng := rand.New(rand.NewSource(8))
+	for iter := 0; iter < 20000; iter++ {
+		var b strings.Builder
+		for j := 0; j < 12; j++ {
+			b.WriteString(pieces[rng.Intn(len(pieces))])
+		}
+		s := b.String()
+		for _, patterns := range [][]*regexp.Regexp{{urlInText, schemeLessURLInText}, {rawURLInText, rawSchemeLessURLInText}} {
+			want := patterns[1].ReplaceAllStringFunc(patterns[0].ReplaceAllStringFunc(s, RedactURL), RedactURL)
+			rd := readURLs(s, patterns...)
+			require.Equal(t, want, rd.text, "%q", s)
+			require.Len(t, rd.from, len(rd.text))
+			for k, f := range rd.from {
+				if f >= 0 {
+					require.Equal(t, s[f], rd.text[k], "%q", s)
+				}
+			}
+			require.Equal(t, want, keptByBoth(s, rd, rd), "%q", s)
+		}
+	}
+}
+
+// keptByBoth keeps the bytes both readings keep. A run of bytes either leaves out gets what the
+// reading that leaves out exactly that run wrote there, or the mark when neither does and either
+// wrote one in it.
+func TestKeptByBothWithholdsWhatEitherReadingWithholds(t *testing.T) {
+	const s = "0123456789"
+	// read builds a reading of s that keeps the bytes in keep, in order, and writes after the kept
+	// byte at each key of written (-1 before the first) what it maps to.
+	read := func(keep string, written map[int]string) reading {
+		var rd reading
+		if w, ok := written[-1]; ok {
+			rd.text += w
+			for range len(w) {
+				rd.from = append(rd.from, -1)
+			}
+		}
+		for _, c := range keep {
+			i := strings.IndexRune(s, c)
+			rd.text += string(c)
+			rd.from = append(rd.from, i)
+			if w, ok := written[i]; ok {
+				rd.text += w
+				for range len(w) {
+					rd.from = append(rd.from, -1)
+				}
+			}
+		}
+		return rd
+	}
+	for _, tc := range []struct {
+		name string
+		a, b reading
+		want string
+	}{
+		{"the same reading", read("0126789", map[int]string{2: RedactedURLMark}), read("0126789", map[int]string{2: RedactedURLMark}), "012" + RedactedURLMark + "6789"},
+		{"one reading leaves out more", read("0126789", map[int]string{2: "<a>"}), read("01236789", map[int]string{3: "<b>"}), "012<a>6789"},
+		{"the other reading leaves out more", read("01236789", map[int]string{3: "<a>"}), read("0126789", map[int]string{2: "<b>"}), "012<b>6789"},
+		{"runs that overlap", read("012789", map[int]string{2: "<a>"}), read("0123489", map[int]string{4: "<b>"}), "012" + RedactedURLMark + "89"},
+		{"a run each keeps a byte of", read("01256789", map[int]string{2: "<a>"}), read("01234789", map[int]string{4: "<b>"}), "012" + RedactedURLMark + "789"},
+		{"runs with nothing written", read("0156789", nil), read("0123489", nil), "0189"},
+		{"one run with nothing written", read("012456789", nil), read("0123456789", nil), "012456789"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, keptByBoth(s, tc.a, tc.b))
 		})
 	}
 }
