@@ -12,7 +12,7 @@ import (
 )
 
 // BenchmarkGetValidConsumerSessionsAtLevel is one session selection, whose "Choosing providers" line
-// is written at info and dropped at warn.
+// is written at debug and dropped at info.
 //
 //	go test ./protocol/routersession/ -run '^$' -bench GetValidConsumerSessionsAtLevel -benchmem -count 5 -p 1
 func BenchmarkGetValidConsumerSessionsAtLevel(b *testing.B) {
@@ -24,7 +24,7 @@ func BenchmarkGetValidConsumerSessionsAtLevel(b *testing.B) {
 	ctx := utils.WithUniqueIdentifier(context.Background(), 777)
 	restore := utils.SetStdLogger(zerolog.New(io.Discard))
 	b.Cleanup(func() { utils.SetGlobalLoggingLevel("debug"); restore() })
-	for _, level := range []string{"warn", "info"} {
+	for _, level := range []string{"info", "debug"} {
 		utils.SetGlobalLoggingLevel(level)
 		utils.SetStdLogger(zerolog.New(io.Discard))
 		b.Run(level, func(b *testing.B) {

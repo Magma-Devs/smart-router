@@ -3037,7 +3037,7 @@ type providerChoice struct {
 
 // providerChoices holds the "Choosing providers" lines of the selections made under one hold of
 // csm.lock, for the holder to write after it releases the lock. A nil collector writes each line as
-// its selection makes it. Below info nothing is copied.
+// its selection makes it. Below debug nothing is copied.
 type providerChoices struct {
 	choices []providerChoice
 }
@@ -3045,7 +3045,7 @@ type providerChoices struct {
 // record notes one selection's line. The ignored set grows after the selection (the caller adds the
 // providers it takes), so it is copied, as the address lists are.
 func (c *providerChoices) record(ctx context.Context, validAddresses []string, ignoredProvidersList map[string]struct{}, chosenProviders []string, addon string, extensions []string, stateful uint32) {
-	if !utils.IsInfoEnabled() {
+	if !utils.IsDebugEnabled() {
 		return
 	}
 	if c == nil {
@@ -3070,7 +3070,7 @@ func (c *providerChoices) write(ctx context.Context) {
 }
 
 func writeChoosingProviders(ctx context.Context, choice providerChoice) {
-	utils.FormatInfo("Choosing providers",
+	utils.FormatDebug("Choosing providers",
 		utils.LogAttr("validAddresses", choice.validAddresses),
 		utils.LogAttr("ignoredProvidersList", choice.ignoredProvidersList),
 		utils.LogAttr("chosenProviders", choice.chosenProviders),

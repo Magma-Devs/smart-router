@@ -3652,20 +3652,15 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 	for provider := range validSessions {
 		consistent[provider] = struct{}{}
 	}
-	validSessions, failedSessions, promotedFallbacks, filterErr := promoteConsistencyFallback(
+	// The WARN "serving from stale fallback" that activated the fallback on this request records the
+	// promotion; relay_end records the batch.
+	validSessions, failedSessions, _, filterErr = promoteConsistencyFallback(
 		validSessions,
 		failedSessions,
 		filterErr,
 		consistencyFallback,
 	)
 	recordConsistencyOutcome(relayProcessor.GetUsedProviders(), consistent, validSessions, failedSessions, lags)
-	if promotedFallbacks > 0 {
-		utils.FormatWarning("consistency fallback accepted stale endpoint batch",
-			nil,
-			utils.LogAttr("promotedEndpoints", promotedFallbacks),
-			utils.LogAttr("GUID", ctx),
-		)
-	}
 	// Record only sessions that remain rejected. During the active fallback,
 	// promotion runs first so a newly encountered stale provider cannot grant
 	// itself fallback eligibility.
@@ -4141,7 +4136,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 				// still silent: a hang, not a race loser. A hang used to surface as DeadlineExceeded
 				// and land on the failure path by itself; now it is a cancellation, and without this
 				// branch it would take the MAG-2648 no-penalty path and be forgiven.
-				utils.FormatInfo("endpoint produced no response before the budget ran out",
+				utils.FormatDebug("endpoint produced no response before the budget ran out",
 					utils.LogAttr("endpoint", endpointAddress),
 					utils.LogAttr("budget", attemptBudget),
 					utils.LogAttr("waited", relayLatency),

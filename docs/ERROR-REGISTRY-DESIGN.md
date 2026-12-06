@@ -776,8 +776,8 @@ unchanged. What "node error" changes is the same as on JSON-RPC:
   vendor broadcast the transaction). This is the whole of what MAG-3972/3974/3976 need.
 - The error registry classifies the reply, and its REST status rows decide the rest.
 - Every REST node error is counted the way a JSON-RPC one is (`smartrouter_errors_total`,
-  `router-identified-node-error: true` on the reply) and logged as "received node error reply from
-  provider": at ERROR when the endpoint is at fault, at DEBUG when it is not (9.3, item 6). It is
+  `router-identified-node-error: true` on the reply), recorded in the request's `relay_end` as a
+  `node_error` attempt, and logged as "received node error reply from provider" at DEBUG. It is
   not cached — no non-2xx reply ever was.
 
 ### 9.1 Status rows — current verdicts
@@ -971,9 +971,10 @@ reading was the wrong one.
    each is the gateway's own refusal of a verb or a route, which another provider may not share,
    so both are now retried (decision 11).
 5. **Message rows above status rows.** The ordering contract in 9.1.
-6. **A not-at-fault node error logs at DEBUG**, not ERROR. The metric is unchanged
-   (`LogCodedNodeAnswer` fires `EmitErrorMetric` exactly as `LogCodedError` does), so
-   `smartrouter_errors_total` keeps counting; only the level moves.
+6. **A node error reply logs at DEBUG**, not ERROR, whether or not the endpoint is at fault. The
+   metric is unchanged (`LogCodedNodeAnswer` fires `EmitErrorMetric` exactly as `LogCodedError`
+   does), so `smartrouter_errors_total` keeps counting every attempt, and the request's
+   `relay_end` records each one as a `node_error` attempt.
 
 7. **The broadcast fix and the status map ship together.** Change 1 alone would make every REST
    non-2xx a node error with no row to govern it, and the table's default for a status with no

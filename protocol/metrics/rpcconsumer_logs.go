@@ -132,8 +132,10 @@ func (rpccl *RPCConsumerLogs) GetUniqueGuidResponseForError(responseError error,
 	}
 
 	// The listeners pass the request's GUID in decimal, so GUID reads as it does on the request's
-	// other lines and a search for the request finds this one. msgSeed stays for its readers.
-	utils.FormatError("UniqueGuidResponseForError", responseError, utils.Attribute{Key: "GUID", Value: msgSeed}, utils.Attribute{Key: "msgSeed", Value: msgSeed})
+	// other lines and a search for the request finds this one. msgSeed stays for its readers. A
+	// debug line: the request's in/out failure line, written at ERROR beside it, and its relay_end
+	// carry the same error under the same GUID.
+	utils.FormatDebugErr("UniqueGuidResponseForError", responseError, utils.Attribute{Key: "GUID", Value: msgSeed}, utils.Attribute{Key: "msgSeed", Value: msgSeed})
 
 	ret, _ := json.Marshal(data)
 

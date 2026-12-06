@@ -421,6 +421,22 @@ func NewGrpcChainListener(
 	return chainListener
 }
 
+// logGrpcRelayReceived writes a unary call's request line, at debug. The headers are redacted only
+// for a line that is written, so below debug it builds nothing.
+func logGrpcRelayReceived(ctx context.Context, method string, headers []pairingtypes.Metadata) {
+	if !utils.IsDebugEnabled() {
+		return
+	}
+	utils.FormatDebug("in <<< GRPC Relay ",
+		utils.LogAttr("GUID", ctx),
+		utils.LogAttr(utils.KEY_REQUEST_ID, ctx),
+		utils.LogAttr(utils.KEY_TASK_ID, ctx),
+		utils.LogAttr(utils.KEY_TRANSACTION_ID, ctx),
+		utils.LogAttr("_method", method),
+		utils.LogAttr("headers", common.RedactMetadata(headers)),
+	)
+}
+
 // Serve http server for GrpcChainListener
 func (apil *GrpcChainListener) Serve(ctx context.Context, cmdFlags common.ConsumerCmdFlags) {
 	// Guard that the GrpcChainListener instance exists
@@ -443,17 +459,7 @@ func (apil *GrpcChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 		dappID := extractDappIDFromGrpcHeader(metadataValues)
 
 		grpcHeaders := convertToMetadataMapOfSlices(metadataValues)
-		// The headers are redacted only for a line that is written.
-		if utils.IsInfoEnabled() {
-			utils.FormatInfo("in <<< GRPC Relay ",
-				utils.LogAttr("GUID", ctx),
-				utils.LogAttr(utils.KEY_REQUEST_ID, ctx),
-				utils.LogAttr(utils.KEY_TASK_ID, ctx),
-				utils.LogAttr(utils.KEY_TRANSACTION_ID, ctx),
-				utils.LogAttr("_method", method),
-				utils.LogAttr("headers", common.RedactMetadata(grpcHeaders)),
-			)
-		}
+		logGrpcRelayReceived(ctx, method, grpcHeaders)
 		metricsData := metrics.NewRelayAnalytics(dappID, apil.endpoint.ChainID, apiInterface)
 		metricsData.SetProcessingTimestampBeforeRelay(startTime)
 		consumerIp := common.GetIpFromGrpcContext(ctx)
