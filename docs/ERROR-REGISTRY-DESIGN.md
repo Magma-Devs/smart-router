@@ -944,7 +944,9 @@ as failed, so it lost availability on every such answer: a client asking for a p
 wallet simulating with a stale sequence, lowered the score of every endpoint it reached. A claimed
 `500` is now scored by its verdict. This is the rule JSON-RPC already keeps for a 5xx with a body
 (`answerInsideStatusError`, MAG-5674). A `500` whose verdict blames the endpoint (empty, or a body
-no row knows: `NODE_INTERNAL_ERROR`) is not claimed and is still scored.
+no row knows: `NODE_INTERNAL_ERROR`) is not claimed and is still scored. A client's Tendermint GET
+that CometBFT answered with its JSON-RPC error under a `500` (`uriServerErrorIsNodeReply`) is scored
+the same way, by its body's verdict, as the same error inside a JSON-RPC POST's `200` is.
 
 Only a JSON body is claimed, under any status. The rows read free text, so without that check a
 proxy's HTML or plain-text page that quotes a row's words (`transaction not found` in a stack trace)

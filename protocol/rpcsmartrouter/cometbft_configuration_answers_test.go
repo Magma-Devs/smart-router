@@ -269,6 +269,66 @@ func TestCometBFTChunkedGenesisOverGETEndsAtTheFirstNode(t *testing.T) {
 	}
 }
 
+// The same answers to a client's Tendermint GET, through a real listener. CometBFT's URI handler
+// sends each under a 500 with the JSON-RPC error a POST gets inside a 200, and the router reads that
+// 500 by its body (uriServerErrorIsNodeReply). The session is scored by the answer, as over POST: no
+// availability failure for any node asked. The control, a node failing to decode what it keeps, is
+// still a failure.
+func TestCometBFTConfigurationAnswersOverGETAreNotScored(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	var tendermint failedReplyInterface
+	for _, iface := range failedReplyInterfaces() {
+		if iface.apiInterface == spectypes.APIInterfaceTendermintRPC {
+			tendermint = iface
+		}
+	}
+	require.NotEmpty(t, tendermint.name)
+	for _, tc := range []struct {
+		name, path, data string
+		scored           bool
+	}{
+		{"tx, indexing off", "/tx?hash=0xABCDEF", "transaction indexing is disabled", false},
+		{"block_results, none for the height", "/block_results?height=5", "could not find results for height #5", false},
+		{"genesis, kept in chunks", "/genesis", "genesis response is large, please use the genesis_chunked API instead", false},
+		{"broadcast_tx_commit, max_subscription_clients", "/broadcast_tx_commit?tx=0xCAFE", "max_subscription_clients 100 reached", false},
+		{"broadcast_tx_commit, max_subscriptions_per_client", "/broadcast_tx_commit?tx=0xCAFE", "max_subscriptions_per_client 5 reached", false},
+		{"control: the node fails to decode what it keeps", "/block_results?height=5", "could not decode results for height 5", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			benchAfter(t, 1)
+			spy := &scoringSpyOptimizer{
+				ProviderOptimizer: provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "COSMOSHUB"),
+			}
+			answer := `{"jsonrpc":"2.0","id":-1,"error":{"code":-32603,"message":"Internal error","data":"` + tc.data + `"}}`
+			hits := &atomic.Int64{}
+			nodes := make([]string, 0, 3)
+			for range 3 {
+				nodes = append(nodes, cometBFTNode(t, http.StatusInternalServerError, answer, hits))
+			}
+			get := tendermint
+			get.method, get.path, get.body, get.optimizer = http.MethodGet, tc.path, "", spy
+			send := startFailedReplyRouter(t, get, nodes...)
+			for range cometBFTAnswerRepeats {
+				read := send()
+				if !tc.scored {
+					require.Equal(t, http.StatusInternalServerError, read.status, "the node's own status")
+					require.JSONEq(t, answer, read.body, "the node's answer")
+				}
+			}
+			require.Positive(t, hits.Load())
+			if tc.scored {
+				require.Eventually(t, func() bool { return spy.failures.Load() > 0 }, 5*time.Second, 10*time.Millisecond)
+				return
+			}
+			// Failure samples reach the optimizer asynchronously; give a stray one time to land.
+			time.Sleep(100 * time.Millisecond)
+			require.Zero(t, spy.failures.Load(), "no availability failure for a node that answered about itself")
+		})
+	}
+}
+
 // The control: the same harness with no data is NODE_INTERNAL_ERROR, so it does see a strike when
 // there is one.
 func TestCometBFTConfigurationAnswers_ControlSeesAStrike(t *testing.T) {

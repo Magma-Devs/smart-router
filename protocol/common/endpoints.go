@@ -767,8 +767,10 @@ type RelayResult struct {
 	// status (sendRelayToDirectEndpoints).
 	IsOwnVerdict bool
 	// IsChainClaimedServerError — this JSON REST reply under a 500 or a 5xx no status row names was
-	// claimed as the node's answer (ChainClaimsServerErrorReply). The session is then scored by its
-	// verdict, as the same answer inside a 2xx would be, not by the status (shouldFailSessionForResult).
+	// claimed as the node's answer (ChainClaimsServerErrorReply), or this 500 answered a client's
+	// Tendermint GET with the node's JSON-RPC error (uriServerErrorIsNodeReply). The session is then
+	// scored by its verdict, as the same answer inside a 2xx would be, not by the status
+	// (shouldFailSessionForResult).
 	IsChainClaimedServerError bool
 	// IsSlotAlreadyUsed — the reply says the write's nonce or sequence is already used, read by the
 	// slot-already-used signatures (IsSlotAlreadyUsed in slot_already_used.go; PRD §5.2, MAG-5593)

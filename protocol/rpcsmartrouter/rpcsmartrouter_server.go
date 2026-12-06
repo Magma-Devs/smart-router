@@ -3464,9 +3464,10 @@ func shouldFailSessionForResult(err error, relayResult *common.RelayResult) bool
 	// clause that 13/14/15 are "gRPC 5xx" and 8 is "gRPC 429" would re-score them ahead of the
 	// carve-outs and undo the rate-limit exemption that direct_rpc_relay.go just classified.
 	//
-	// A JSON REST 500 whose verdict excuses the endpoint, or a chain's own error under a 5xx no
-	// status row names (IsChainClaimedServerError), is scored by its verdict, through the node-error
-	// carve-outs below, as the same answer inside a 2xx would be.
+	// A JSON REST 500 whose verdict excuses the endpoint, a chain's own error under a 5xx no status
+	// row names, or the node's JSON-RPC error that answered a client's Tendermint GET under a 500
+	// (IsChainClaimedServerError), is scored by its verdict, through the node-error carve-outs below,
+	// as the same answer inside a 2xx would be.
 	if (relayResult.StatusCode >= 500 && !relayResult.IsChainClaimedServerError) || relayResult.StatusCode == 429 {
 		return true
 	}
@@ -7422,8 +7423,9 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 	relayResult.IsNodeCapability = result.IsNodeCapability
 	relayResult.IsNotFoundAnswer = result.IsNotFoundAnswer
 	relayResult.IsNodeAtFault = result.IsNodeAtFault
-	// The session release reads it: a chain's error claimed under a REST 5xx is scored by its row's
-	// verdict, not by its status (shouldFailSessionForResult).
+	// The session release reads it: a chain's error claimed under a REST 5xx, and the node's error
+	// that answered a client's Tendermint GET under a 500, are scored by their verdict, not by their
+	// status (shouldFailSessionForResult).
 	relayResult.IsChainClaimedServerError = result.IsChainClaimedServerError
 	relayResult.ProviderInfo = result.ProviderInfo
 	if relayResult.Reply != nil {
