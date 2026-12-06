@@ -160,7 +160,10 @@ func (p *connPool[C]) SetReconnectCallback(callback func()) {
 // together share one dial, and picks again once it ends. The take that started the dial gets the
 // connection it added, its slot counted with the addition (runDial). When the dial a take waited
 // for failed, its next pick dials no more: it uses a connection the pool holds, or fails with the
-// dial's error.
+// dial's error. The exception is a dial that gave up on the node's first failed connection attempt
+// (withDialGivingUpOnFailure), waited for by a take that waits for the node, such as a walk's last
+// attempt: that take dials again, as it would have had no dial been in flight, so a node that comes
+// back within the connect timeout still takes its subscription.
 func (p *connPool[C]) take(ctx context.Context, reserve bool) (C, error) {
 	var none C
 	if p.exclusive {
@@ -207,6 +210,9 @@ func (p *connPool[C]) take(ctx context.Context, reserve bool) (C, error) {
 		case <-dial.done:
 			if started && p.claimDialed(dial) {
 				return dial.conn, nil
+			}
+			if dial.err != nil && dial.givesUpOnFailure && !dialGivesUpOnFailure(ctx) {
+				continue // a dial that gave up at once: this take waits for the node (above)
 			}
 			dialErr = dial.err
 		case <-ctx.Done():
@@ -435,6 +441,9 @@ type slotDial[C pooledConn] struct {
 	done chan struct{}
 	err  error
 	conn C
+	// givesUpOnFailure is whether the dial gives up on the node's first failed connection attempt,
+	// as the take that started it asked (withDialGivingUpOnFailure). Set before the dial starts.
+	givesUpOnFailure bool
 
 	// The fields below are guarded by the pool lock. forReserve is whether the take that started
 	// the dial counts a slot on the connection, and starterGone whether that take has stopped
@@ -449,12 +458,14 @@ type slotDial[C pooledConn] struct {
 // dialLocked returns the dial in flight to add a connection, starting one when none is. The dial
 // runs on its own goroutine, off the lock, bounded by the pool's dial timeout (the dial func's)
 // rather than by the context of the take that started it: every take waiting for it shares its
-// outcome, and the connection it adds is the pool's, not that caller's. Caller holds p.lock.
+// outcome, and the connection it adds is the pool's, not that caller's. It keeps that context's
+// values, so it gives up on the node's first failed connection attempt when that take asked it to
+// (withDialGivingUpOnFailure). Caller holds p.lock.
 func (p *connPool[C]) dialLocked(ctx context.Context) *slotDial[C] {
 	if p.dialing != nil {
 		return p.dialing
 	}
-	dial := &slotDial[C]{done: make(chan struct{})}
+	dial := &slotDial[C]{done: make(chan struct{}), givesUpOnFailure: dialGivesUpOnFailure(ctx)}
 	p.dialing = dial
 	go p.runDial(context.WithoutCancel(ctx), dial)
 	return dial

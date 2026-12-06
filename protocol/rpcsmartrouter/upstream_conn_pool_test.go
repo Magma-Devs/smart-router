@@ -679,6 +679,48 @@ func TestConnPool_ATakeWhoseDialFailedDialsNoMore(t *testing.T) {
 	require.Zero(t, pool.ConnectionCount())
 }
 
+// TestConnPool_ATakeThatWaitsForTheNodeDialsAgainPastADialThatGaveUp: a walk's attempt with another
+// endpoint left dials so that it gives up on the node's first failed connection attempt
+// (withDialGivingUpOnFailure). A take that waits for the node, such as another walk's last attempt,
+// that finds that dial in flight waits for it, and when it gave up, dials again, waiting for the
+// node: a node that comes back within the connect timeout still takes the subscription. Without
+// that, the take failed at once with the failure of the dial that gave up.
+func TestConnPool_ATakeThatWaitsForTheNodeDialsAgainPastADialThatGaveUp(t *testing.T) {
+	gate := make(chan struct{})
+	var givingUp, waiting atomic.Int32
+	refused := errors.New("the node refused the connection")
+	pool := newFakeConnPool(grpcReconnectPolicy, func(ctx context.Context) (*fakePooledConn, error) {
+		if dialGivesUpOnFailure(ctx) {
+			givingUp.Add(1)
+			<-gate
+			return nil, refused // gave up on the node's first failed connection attempt
+		}
+		waiting.Add(1)
+		return newFakePooledConn(), nil // waited for the node, which came back
+	})
+
+	givesUp := make(chan error, 1)
+	go func() {
+		_, err := pool.take(withDialGivingUpOnFailure(context.Background()), true)
+		givesUp <- err
+	}()
+	require.Eventually(t, func() bool { return givingUp.Load() == 1 }, 5*time.Second, time.Millisecond)
+
+	waits := make(chan error, 1)
+	go func() {
+		_, err := pool.take(context.Background(), true)
+		waits <- err
+	}()
+	time.Sleep(50 * time.Millisecond) // the take that waits for the node has reached the pool by now
+	close(gate)
+
+	require.ErrorIs(t, <-givesUp, refused, "the take that gives up gets the dial's failure")
+	require.NoError(t, <-waits, "the take that waits for the node failed with the dial that gave up")
+	require.Equal(t, int32(1), givingUp.Load())
+	require.Equal(t, int32(1), waiting.Load(), "the take that waits for the node dialed once, itself")
+	require.Equal(t, 1, pool.ConnectionCount())
+}
+
 // TestConnPool_ATakeWaitingForADialEndsWithItsContext: a take waiting for a dial returns when its
 // caller leaves. The dial is the pool's, so it goes on, and the connection it adds stays.
 func TestConnPool_ATakeWaitingForADialEndsWithItsContext(t *testing.T) {
