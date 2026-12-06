@@ -14,6 +14,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/relaycore"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
@@ -663,4 +664,34 @@ func TestDecidingAttemptGate_LeavesBusyProvidersOut(t *testing.T) {
 	server.decidingSlots.release(freeBackup)
 	gate, _ = newGate()
 	require.True(t, gate.Open(), "free again once released")
+}
+
+// TestDecidingAttemptGate_ABlockedBackupIsNotReached: a backup the request blocks
+// (router-providers-block) was never asked, so a read that has asked primaries only still sends its
+// deciding attempt to the backup tier: the primary not yet asked is set aside, and the backup the
+// request does not block is not.
+func TestDecidingAttemptGate_ABlockedBackupIsNotReached(t *testing.T) {
+	rand.InitRandomSeed()
+	jsonRPC := jsonRPCReadInterface()
+	var hits atomic.Int64
+	fault := refusalReply{http.StatusOK, jsonRPCInternalError}
+	_, _, server := startFailedReplyRouterWithServer(t, jsonRPC, upstreams(t, 5, fault, &hits), upstreams(t, 2, fault, &hits))
+	const untriedPrimary, blockedBackup, freeBackup = "upstream-5", "upstream-6", "upstream-7"
+
+	ctx := withReadFaultHolder(context.Background())
+	body := []byte(jsonRPC.body)
+	protocolMessage := chainlib.NewProtocolMessage(parseRefusalTestRequestBody(t, server.chainParser, body),
+		map[string]string{common.BLOCK_PROVIDERS_ADDRESSES_HEADER_NAME: blockedBackup},
+		refusalTestProtocolMessage(t, ctx, server.chainParser, body).RelayPrivateData(), "dapp", "1.2.3.4")
+	used := routersession.NewUsedProviders(protocolMessage)
+	for _, primary := range []string{"upstream-1", "upstream-2", "upstream-3", "upstream-4"} {
+		used.AddUnwantedAddresses(primary, routersession.NewRouterKeyFromExtensions(protocolMessage.GetExtensions()))
+	}
+	readFaultHolderOf(ctx).hold(func() {})
+	gate := server.newReadDecidingAttemptGate(ctx, protocolMessage, used)
+
+	require.True(t, gate.Open())
+	gate.Aim()
+	require.Contains(t, used.AllUnwantedAddresses(), untriedPrimary, "only primaries were asked: the one not yet asked is set aside")
+	require.NotContains(t, used.AllUnwantedAddresses(), freeBackup, "the backup the request does not block takes the deciding attempt")
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -290,9 +291,16 @@ func (g *readDecidingAttemptGate) untried() (primaries, backups []string, backup
 		return nil, nil, false, nil
 	}
 	busy = g.slots.busyProviders()
+	// The providers the request blocks (router-providers-block) are in its unwanted set from the
+	// start, but were never asked: they are left out as busy ones are, and a blocked backup does not
+	// make the request one that has reached the backup tier.
+	blocked := g.protocolMessage.GetBlockedProviders()
+	tried := slices.DeleteFunc(g.usedProviders.AllUnwantedAddresses(), func(address string) bool {
+		return slices.Contains(blocked, address)
+	})
 	primaries, backups, backupTried = g.sessionManager.UntriedProvidersForRequest(chainlib.GetAddon(g.protocolMessage),
 		common.GetExtensionNames(g.protocolMessage.GetExtensions()), g.protocolMessage.GetApi().GetName(),
-		g.usedProviders.AllUnwantedAddresses(), busy, g.ctx)
+		tried, append(slices.Clone(busy), blocked...), g.ctx)
 	return primaries, backups, backupTried, busy
 }
 
