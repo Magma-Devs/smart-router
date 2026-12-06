@@ -286,7 +286,8 @@ type ChainState struct {
 	// jumpRuns holds, per url, the run of answers that url has given above the fresh-tip guard
 	// (more than OutlierThreshold over the tip) and within the bound (jumpBoundLocked), fed by
 	// NoteAnswer (MAG-5080). Recompute follows a sole voter's jump only once its url's run is
-	// soleVoterJumpAnswers long. An answer at or below the guard deletes the url's entry and Recompute
+	// soleVoterJumpAnswers long, and a voter's that has peers only once such a run has also risen after
+	// the tip lost its voucher (MAG-4632). An answer at or below the guard deletes the url's entry and Recompute
 	// drops an entry with no answer for a StalenessWindow, so the map holds only urls that answered
 	// above the guard lately, however many urls come and go.
 	jumpRuns map[string]jumpRun
@@ -330,6 +331,11 @@ type jumpRun struct {
 	high    int64     // the highest block answered in the run
 	mixed   bool      // an answer came more than OutlierThreshold below the run's highest before it
 	lastAt  time.Time // when its latest answer came
+	// lastRiseAt is when the run last answered a block above every earlier answer of it: the url's
+	// head went up. Zero for a run that never rose, such as a url repeating one block. Recompute
+	// follows a voter that has peers only on a rise that came after the tip lost its voucher
+	// (climbingVoterLocked, MAG-4632).
+	lastRiseAt time.Time
 }
 
 // provisionalFallBlockTimes is how many block times a provisional tip must go without advancing before
@@ -463,7 +469,9 @@ func (cs *ChainState) Reset() {
 //     with ONE voter Recompute pulls the tip up to a rejected head once that endpoint has kept
 //     answering above the guard, if the head is within the most blocks the chain could have made
 //     since the tip was taken (MAG-4964, MAG-5080); with two or more voters the head waits for a
-//     majority, or for the tip to go a TTL unconfirmed.
+//     majority, for the tip to go a TTL unconfirmed, or for a TTL (at least 30 s) in which nothing
+//     vouched for the tip while the voter went on climbing (the climbing-voter case of Recompute,
+//     MAG-4632).
 //
 // Caveat: the guard cannot fire on the VERY FIRST observation (no reference exists yet), nor on one
 // over a stale tip with no baseline, so a lie there is accepted, and the tip is provisional
@@ -611,6 +619,9 @@ func (cs *ChainState) NoteAnswer(url string, block int64) (advanced bool) {
 		if run.answers > 0 && block < run.high-cs.cfg.OutlierThreshold {
 			run.mixed = true // far below an answer the run already had: a second backend
 		}
+		if run.answers > 0 && block > run.high {
+			run.lastRiseAt = nowReal // above every earlier answer of the run: the url's head went up
+		}
 		run.answers++
 		run.lastAt = nowReal
 		if run.low == 0 || block < run.low {
@@ -699,6 +710,21 @@ func (cs *ChainState) GetLatestBlockAllowStale() int64 {
 	cs.mu.RLock()
 	defer cs.mu.RUnlock()
 	return cs.latestBlock
+}
+
+// GetCheckedLatestBlock is GetLatestBlock for a reader that takes the tip as proof against a url:
+// it also reports (0, false) while the tip is provisional (MAG-4632). A provisional tip is a block
+// taken with no guard to check it against, the first answer of a pod or one over a stale tip with no
+// baseline, and it has not advanced since: a url that answered a wrong block first gave it. The
+// head-stall step marks a url behind the tip, so on such a tip it would mark the honest urls below a
+// wrong one. Readers that only need the best head known keep GetLatestBlock.
+func (cs *ChainState) GetCheckedLatestBlock() (int64, bool) {
+	cs.mu.RLock()
+	defer cs.mu.RUnlock()
+	if cs.provisional {
+		return 0, false
+	}
+	return cs.freshLatestLocked(cs.effectiveNow())
 }
 
 // GetLatestBlockWithTime is GetLatestBlock plus the wall-clock at which the current tip BLOCK was
@@ -818,7 +844,7 @@ func (cs *ChainState) jumpHeldLocked(url string) bool {
 	return ok && run.answers >= soleVoterJumpAnswers
 }
 
-// jumpBoundLocked is the highest block a sole voter may move the tip to at now (the warped
+// jumpBoundLocked is the highest block a pull-up may move the tip to at now (the warped
 // evaluation clock), MAG-5080: the most blocks the chain could have made since the tip block was
 // taken (latestSince), at the chain's margin (jumpMargin) in blocks per average block time, over the
 // fresh-tip guard. That is tip + OutlierThreshold + floor(jumpMargin × elapsed / AverageBlockTime),
@@ -844,7 +870,10 @@ func (cs *ChainState) jumpBoundLocked(now time.Time) int64 {
 // the majority by more than OutlierThreshold (a poisoned tip, or a chain revert), pull it up when
 // it trails the majority, and otherwise leave the optimistic lead untouched. A single fresh voter
 // never forms a majority; for it, Recompute pulls the tip up to a head the outlier guard rejected
-// once that voter has kept answering above the guard (MAG-4964, the sole-voter case below). This
+// once that voter has kept answering above the guard (MAG-4964, the sole-voter case below). Two or
+// more voters that form no majority leave the tip where it is, unless nothing has vouched for it for
+// a TTL, at least 30 s, and one of them is climbing above the guard (MAG-4632, the climbing-voter
+// case below). This
 // is the windowed, off-hot-path consensus step (T2): the caller (Topic B/C wiring) provides the
 // snapshots by pulling EndpointMonitor.SnapshotObservations; ChainState computes consensus itself
 // — nothing external sets the baseline.
@@ -864,9 +893,12 @@ func (cs *ChainState) Recompute(snapshots []BlockObservation) {
 	evalNow := nowReal.Add(cs.warpOffsetDuration())
 	baseline, ok := computeMajorityBaseline(snapshots, evalNow, cs.cfg)
 	// A sole voter never forms a baseline (min-2), so only the sole-voter case below can act on it.
+	// Two or more voters that form none are left to the climbing-voter case below.
 	var sole BlockObservation
+	var votes map[string]BlockObservation
 	if !ok {
-		if votes := freshVotes(snapshots, evalNow, cs.cfg); len(votes) == 1 {
+		votes = freshVotes(snapshots, evalNow, cs.cfg)
+		if len(votes) == 1 {
 			for _, v := range votes {
 				sole = v
 			}
@@ -961,34 +993,150 @@ func (cs *ChainState) Recompute(snapshots []BlockObservation) {
 		// storm. The repeat is read from the endpoint's own record and its first-hand answers, so a
 		// copy of a tip (a peer pod's, or a cache echo) never counts as one. Dropping the guard for a
 		// sole voter, or making its block a one-endpoint baseline, would follow that same stored glitch
-		// and hold the tip there for a TTL. Following a voter that has a peer would let one endpoint's
-		// repeated absurd block drag a multi-endpoint tip (MAG-4632), so two or more voters still need
-		// a majority.
+		// and hold the tip there for a TTL. Following a voter that has a peer on the same evidence would
+		// let one endpoint's repeated block drag a multi-endpoint tip (MAG-4632), so two or more voters
+		// need a majority, or the stricter climbing-voter case below.
+		cs.followJumpLocked(sole, evalNow, nowReal)
+	} else if voter, found := cs.climbingVoterLocked(votes, evalNow, nowReal); found {
+		// Climbing-voter pull-up (MAG-4632). Two or more urls vote and no majority forms, and one of
+		// them holds the tip at its own block: a frozen url answers the tip's block at every poll,
+		// which keeps the tip fresh, and the fresh-tip guard refuses a healthy url more than
+		// OutlierThreshold ahead for as long as it does. Nothing then moved the tip but the head-stall
+		// step taking the frozen url's votes away, and that step now reads this tip to decide who is
+		// behind, so a url at the tip is never behind it. So the tip has to give way by itself.
 		//
-		// The tip goes no higher than the run's own answers: to its highest block, or to its lowest
-		// when the run is mixed, which is a storm behind a balancer with a bad backend, where the
-		// voter's block is the bad backend's (see soleVoterJumpMargin). A mixed run ends here, so the
-		// next pull-up after it needs a run of its own. The bound is read again here, because the tip
-		// may have moved since the run's answers came, and a target past it waits for a later tick:
-		// the tip is never set to a block that no answer gave.
-		run := cs.jumpRuns[sole.URL]
-		target := min(sole.Block, run.high)
-		if run.mixed {
-			target = min(sole.Block, run.low)
+		// It does when nothing has vouched for it for a TTL, and never less than 30 s (unvouchedWait),
+		// and a voter above the guard is climbing.
+		// A voucher is a majority that confirmed the baseline, or the tip block changing
+		// (tipVouchedAtLocked): a quiet chain whose urls agree keeps the first, a chain that moves keeps
+		// the second, and a tip a frozen url holds against a url far ahead has neither. Climbing is the
+		// sole voter's evidence, a run of answers above the guard and within the bound, and one thing
+		// more: the run's head went up after the tip lost its voucher. A url that repeats one block is
+		// standing still however far ahead it is, and so is one that climbed and then stopped or went
+		// silent; of two urls that stand still nothing says which is right, and the tip stays. A block
+		// past the bound never starts a run, so one absurd answer, or many, moves nothing here either.
+		//
+		// What this follows wrongly is a url that answers a block within the bound, wrong, and goes on
+		// climbing for that wait while every other url stands still: the same picture as a healthy url
+		// beside frozen ones. A majority is not overruled: two frozen urls that agree out of three keep
+		// the baseline, and with it the tip.
+		cs.followJumpLocked(voter, evalNow, nowReal)
+	}
+}
+
+// followJumpLocked moves the tip up to the head voter's url has been answering above the fresh-tip
+// guard, for the sole-voter and climbing-voter cases of Recompute. The caller holds cs.mu and has
+// checked that the voter's run qualifies.
+//
+// The tip goes no higher than the run's own answers: to its highest block, or to its lowest when the
+// run is mixed, which is a storm behind a balancer with a bad backend, where the voter's block is the
+// bad backend's (see soleVoterJumpMargin). A mixed run ends here, so the next pull-up after it needs
+// a run of its own. The bound is read again here, because the tip may have moved since the run's
+// answers came, and a target past it waits for a later tick: the tip is never set to a block that no
+// answer gave.
+func (cs *ChainState) followJumpLocked(voter BlockObservation, evalNow, nowReal time.Time) {
+	run := cs.jumpRuns[voter.URL]
+	target := jumpTarget(voter, run)
+	if target > cs.jumpBoundLocked(evalNow) {
+		return
+	}
+	if run.mixed {
+		delete(cs.jumpRuns, voter.URL)
+	}
+	if target > cs.latestBlock {
+		cs.latestBlock = target
+		cs.lastObservedAt = nowReal
+		cs.latestSince = nowReal
+		cs.initialized = true
+		cs.setProvisionalLocked(false)
+	}
+}
+
+// jumpTarget is the block a pull-up takes the tip to for voter, whose url's run above the guard is
+// run: the run's highest answer, or its lowest when the run is mixed, and never above the voter's
+// own block (followJumpLocked).
+func jumpTarget(voter BlockObservation, run jumpRun) int64 {
+	if run.mixed {
+		return min(voter.Block, run.low)
+	}
+	return min(voter.Block, run.high)
+}
+
+// minUnvouchedWait floors how long nothing must have vouched for the tip before a climbing voter may
+// take it (unvouchedWait, MAG-4632). The wait is the TTL, 10 block times, and on a sub-second chain
+// that is shorter than the pauses a healthy node's head answer makes (up to 19 s seen on Solana, where
+// the TTL is 4 s): a wrong url that climbs would take the tip of a two-url pod each time the honest
+// url paused. 30 s is the floor the head-stall grace has, for the same reason (minStallGrace in
+// endpointstate).
+const minUnvouchedWait = 30 * time.Second
+
+// unvouchedWait is how long nothing must have vouched for the tip before a climbing voter may take
+// it: the TTL, and never less than minUnvouchedWait. One rule for every chain: 100 minutes on
+// Bitcoin, 2 minutes on Ethereum, 30 seconds on a chain of 3-second blocks or faster. The config is
+// set once at construction, so it is read without the lock.
+func (cs *ChainState) unvouchedWait() time.Duration {
+	return max(cs.cfg.TTL, minUnvouchedWait)
+}
+
+// tipVouchedAtLocked is when something last vouched for the tip: a majority confirmed the consensus
+// baseline (baselineAt), or the tip block changed (latestSince), whichever came later. Zero when
+// neither has happened. An equal answer is not a voucher: it keeps the tip fresh for its readers
+// (lastObservedAt), and it is what a frozen url gives. The caller holds cs.mu.
+func (cs *ChainState) tipVouchedAtLocked() time.Time {
+	if cs.baselineAt.After(cs.latestSince) {
+		return cs.baselineAt
+	}
+	return cs.latestSince
+}
+
+// climbingVoterLocked returns the voter Recompute follows past the fresh-tip guard when two or more
+// urls vote and form no majority (MAG-4632), if there is one. All of these must hold:
+//   - nothing has vouched for the tip for unvouchedWait, a TTL and at least 30 s (tipVouchedAtLocked);
+//   - the voter's url has answered above the guard soleVoterJumpAnswers times in a row, as a sole
+//     voter must (jumpHeldLocked);
+//   - one of those answers was above every earlier one of the run, and came after the tip lost its
+//     voucher: the url is climbing now, not standing still above the tip;
+//   - the block the pull-up would take (jumpTarget) is above the tip and within the bound
+//     (jumpBoundLocked).
+//
+// With several such voters it is the one with the lowest target, so that every climbing voter is at
+// or above the tip afterwards; equal targets go to the lower url, to keep the choice out of the map's
+// iteration order. evalNow is the warped evaluation clock and nowReal the real one; the run's stamps
+// are on the real clock, so the warp is added before they are compared. The caller holds cs.mu and
+// has pruned the runs that ended.
+func (cs *ChainState) climbingVoterLocked(votes map[string]BlockObservation, evalNow, nowReal time.Time) (BlockObservation, bool) {
+	if len(votes) < 2 || !cs.initialized {
+		return BlockObservation{}, false
+	}
+	vouchedAt := cs.tipVouchedAtLocked()
+	if vouchedAt.IsZero() {
+		return BlockObservation{}, false
+	}
+	unvouchedAt := vouchedAt.Add(cs.unvouchedWait())
+	if !evalNow.After(unvouchedAt) {
+		return BlockObservation{}, false
+	}
+	warp := evalNow.Sub(nowReal)
+	bound := cs.jumpBoundLocked(evalNow)
+	var best BlockObservation
+	var bestTarget int64
+	for url, vote := range votes {
+		if !cs.jumpHeldLocked(url) {
+			continue
 		}
-		if target <= cs.jumpBoundLocked(evalNow) {
-			if run.mixed {
-				delete(cs.jumpRuns, sole.URL)
-			}
-			if target > cs.latestBlock {
-				cs.latestBlock = target
-				cs.lastObservedAt = nowReal
-				cs.latestSince = nowReal
-				cs.initialized = true
-				cs.setProvisionalLocked(false)
-			}
+		run := cs.jumpRuns[url]
+		if run.lastRiseAt.IsZero() || !run.lastRiseAt.Add(warp).After(unvouchedAt) {
+			continue
+		}
+		target := jumpTarget(vote, run)
+		if target <= cs.latestBlock || target > bound {
+			continue
+		}
+		if bestTarget == 0 || target < bestTarget || (target == bestTarget && url < best.URL) {
+			best, bestTarget = vote, target
 		}
 	}
+	return best, bestTarget > 0
 }
 
 // reportRegression calls Config.OnRegression, if set. Callers must NOT hold cs.mu.
@@ -1019,6 +1167,10 @@ type ChainStateSnapshot struct {
 	Initialized       bool
 	TipFresh          bool // GetLatestBlock would return (ObservedTip, true) right now
 	BaselineFresh     bool // consensusBaseline would return (ConsensusBaseline, true) right now
+	// Provisional is true while the tip is a block nothing checked (ChainState.provisional). The
+	// head-stall step marks no url on such a tip (GetCheckedLatestBlock, MAG-4632), so this is what
+	// tells "no url is behind" from "the tip cannot be used to say so".
+	Provisional bool
 }
 
 // DebugSnapshot returns the raw ChainState fields under one read lock, without the TTL gate the
@@ -1038,6 +1190,7 @@ func (cs *ChainState) DebugSnapshot() ChainStateSnapshot {
 		Initialized:       cs.initialized,
 		TipFresh:          tipFresh,
 		BaselineFresh:     baselineFresh,
+		Provisional:       cs.provisional,
 	}
 }
 
