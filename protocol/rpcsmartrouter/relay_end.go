@@ -249,7 +249,12 @@ func (cv *relayEndCrossValidation) MarshalZerologObject(event *zerolog.Event) {
 // relayEndCrossValidationOf reads a cross-validated relay's rule and round off its processor; nil for
 // a relay of any other selection. failed says the client got no agreed answer: only then does the
 // result's failure reason apply (a served relay never inherits one).
-func relayEndCrossValidationOf(processor *relaycore.RelayProcessor, result *common.RelayResult, successes []common.RelayResult, nodeErrors []relaycore.RelayError, failed bool) *relayEndCrossValidation {
+//
+// asked is the sessions that went out. A cross-validated relay sends one batch, a session per
+// provider, with no retry and no hedge, so they count its providers. The processor's queried-providers
+// list also names the providers of a round refused after its sessions were taken, and of attempts
+// the router never sent.
+func relayEndCrossValidationOf(processor *relaycore.RelayProcessor, result *common.RelayResult, successes []common.RelayResult, nodeErrors []relaycore.RelayError, asked int, failed bool) *relayEndCrossValidation {
 	// The rule as resolved for the request is the state machine's. The processor of a request the
 	// capacity check refused carries the single-relay defaults instead (recordCrossValidationFailFast).
 	params := processor.GetCrossValidationParams()
@@ -267,7 +272,7 @@ func relayEndCrossValidationOf(processor *relaycore.RelayProcessor, result *comm
 		maxParticipants:    params.MaxParticipants,
 		minGroups:          max(params.MinGroups, 1),
 		perGroupQuorum:     params.PerGroupQuorum,
-		asked:              len(processor.GetCrossValidationQueriedProviders()),
+		asked:              asked,
 		answers:            len(successes),
 		nodeErrors:         len(nodeErrors),
 		mostAgreeing:       mostAgreeing,
@@ -467,7 +472,7 @@ func (rpcss *RPCSmartRouterServer) buildRelayEnd(ctx context.Context, in relayEn
 	}
 	end.hasReply = served
 	if in.processor != nil {
-		end.crossValidation = relayEndCrossValidationOf(in.processor, in.result, successes, nodeErrors, !served)
+		end.crossValidation = relayEndCrossValidationOf(in.processor, in.result, successes, nodeErrors, dispatched, !served)
 	}
 	var reply []byte
 	if served {

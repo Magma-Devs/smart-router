@@ -6,16 +6,24 @@ import (
 	"encoding/json"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/endpointtip"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
+	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
 	"github.com/magma-Devs/smart-router/protocol/relaycore"
 	"github.com/magma-Devs/smart-router/protocol/relaycoretest"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
+	"github.com/magma-Devs/smart-router/utils/rand"
 	zerolog "github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
 )
 
 // crossValidationRound is a relay processor for a request with headers, holding the answers pushed
@@ -54,7 +62,7 @@ func answerOf(provider, body string) common.RelayResult {
 func TestRelayEndCrossValidation_OnlyOnACrossValidatedRelay(t *testing.T) {
 	processor := crossValidationRound(t, nil, nil)
 	require.NotEqual(t, relaycore.CrossValidation, processor.GetSelection())
-	require.Nil(t, relayEndCrossValidationOf(processor, nil, nil, nil, false))
+	require.Nil(t, relayEndCrossValidationOf(processor, nil, nil, nil, 1, false))
 
 	var line bytes.Buffer
 	logger := zerolog.New(&line)
@@ -66,14 +74,13 @@ func TestRelayEndCrossValidation_OnlyOnACrossValidatedRelay(t *testing.T) {
 // whose result still carries one writes none.
 func TestRelayEndCrossValidation_AServedRelayHasNoReason(t *testing.T) {
 	processor := crossValidationRound(t, crossValidationHeaders("3", "2"), nil)
-	processor.SetCrossValidationQueriedProviders([]string{"p1", "p2", "p3"})
 	answers := []common.RelayResult{answerOf("p1", `{"result":"0xa"}`), answerOf("p2", `{"result":"0xa"}`)}
 	stale := &common.RelayResult{CrossValidationFailureReason: common.CrossValidationReasonNoAgreement}
 
-	served := relayEndCrossValidationOf(processor, stale, answers, nil, false)
+	served := relayEndCrossValidationOf(processor, stale, answers, nil, 3, false)
 	require.Equal(t, &relayEndCrossValidation{agreementThreshold: 2, maxParticipants: 3, minGroups: 1, asked: 3, answers: 2, mostAgreeing: 2}, served)
 
-	failed := relayEndCrossValidationOf(processor, stale, answers, nil, true)
+	failed := relayEndCrossValidationOf(processor, stale, answers, nil, 3, true)
 	require.Equal(t, common.CrossValidationReasonNoAgreement, failed.reason)
 }
 
@@ -81,9 +88,8 @@ func TestRelayEndCrossValidation_AServedRelayHasNoReason(t *testing.T) {
 // still out, has no reason: neither its result nor its processor carries one.
 func TestRelayEndCrossValidation_ARoundThatDidNotFailHasNoReason(t *testing.T) {
 	processor := crossValidationRound(t, crossValidationHeaders("3", "2"), nil)
-	processor.SetCrossValidationQueriedProviders([]string{"p1", "p2", "p3"})
 
-	left := relayEndCrossValidationOf(processor, nil, nil, nil, true)
+	left := relayEndCrossValidationOf(processor, nil, nil, nil, 3, true)
 	require.Equal(t, &relayEndCrossValidation{agreementThreshold: 2, maxParticipants: 3, minGroups: 1, asked: 3}, left)
 }
 
@@ -94,7 +100,7 @@ func TestRelayEndCrossValidation_RefusedBeforeDispatch(t *testing.T) {
 	processor := crossValidationRound(t, crossValidationHeaders("3", "2"), &defaults)
 	processor.SetCrossValidationFailFastReason(common.CrossValidationReasonInsufficientGroups)
 
-	refused := relayEndCrossValidationOf(processor, nil, nil, nil, true)
+	refused := relayEndCrossValidationOf(processor, nil, nil, nil, 0, true)
 	require.Equal(t, &relayEndCrossValidation{agreementThreshold: 2, maxParticipants: 3, minGroups: 1, reason: common.CrossValidationReasonInsufficientGroups}, refused)
 }
 
@@ -102,7 +108,6 @@ func TestRelayEndCrossValidation_RefusedBeforeDispatch(t *testing.T) {
 // node errors count beside the answers, not among them.
 func TestRelayEndCrossValidation_CountsTheRound(t *testing.T) {
 	processor := crossValidationRound(t, crossValidationHeaders("5", "3"), nil)
-	processor.SetCrossValidationQueriedProviders([]string{"p1", "p2", "p3", "p4", "p5"})
 	answers := []common.RelayResult{
 		answerOf("p1", `{"result":"0xa"}`), answerOf("p2", `{"result":"0xa"}`),
 		answerOf("p3", `{"result":"0xb"}`), answerOf("p4", `{"result":"0xb"}`),
@@ -110,7 +115,7 @@ func TestRelayEndCrossValidation_CountsTheRound(t *testing.T) {
 	nodeErrors := []relaycore.RelayError{{}}
 	result := &common.RelayResult{CrossValidationFailureReason: common.CrossValidationReasonNoAgreement}
 
-	round := relayEndCrossValidationOf(processor, result, answers, nodeErrors, true)
+	round := relayEndCrossValidationOf(processor, result, answers, nodeErrors, 5, true)
 	require.Equal(t, &relayEndCrossValidation{
 		agreementThreshold: 3, maxParticipants: 5, minGroups: 1,
 		asked: 5, answers: 4, nodeErrors: 1, mostAgreeing: 2, reason: common.CrossValidationReasonNoAgreement,
@@ -127,4 +132,107 @@ func TestRelayEndCrossValidation_CountsTheRound(t *testing.T) {
 		"agreement_threshold": float64(3), "max_participants": float64(5), "min_groups": float64(1), "per_group_quorum": false,
 		"asked": float64(5), "answers": float64(4), "node_errors": float64(1), "most_agreeing": float64(2), "reason": "no-agreement",
 	}, event.CrossValidation, "the object's fields, as docs/RELAY-END-EVENT.md lists them")
+}
+
+// relayEndRound reads the outcome and the cross_validation object off a relay_end line.
+func relayEndRound(t *testing.T, line string) (outcome string, round map[string]any) {
+	t.Helper()
+	outcome, _ = relayEndField(t, line, "outcome").(string)
+	round, isObject := relayEndField(t, line, "cross_validation").(map[string]any)
+	require.True(t, isObject, "the event carries the round: %s", line)
+	return outcome, round
+}
+
+// The consistency check passes over the only provider of the second group. The two left meet the
+// agreement threshold and span one group of the two the rule asks for, so the round is refused
+// with every session released: nothing was sent, and asked says so.
+func TestRelayEndCrossValidation_AskedIsZeroWhenTheGroupGuardRefuses(t *testing.T) {
+	rand.InitRandomSeed()
+	read := captureRelayEnds(t)
+	rpcEndpoint := &routersession.RPCEndpoint{ChainID: "ETH1", ApiInterface: spectypes.APIInterfaceJsonRPC}
+	optimizer := provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "ETH1")
+	csm := routersession.NewConsumerSessionManager(rpcEndpoint, optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	providers := map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	for i, upstream := range []struct {
+		name, group string
+		tip         int64
+	}{{"node-a", "group-1", 100}, {"node-b", "group-1", 100}, {"node-c", "group-2", 50}} {
+		provider, url := relayEndProvider(t, relayEndNode{upstream.name, relayEndReply(200, relayEndBalance, 0)})
+		provider.GroupLabel = upstream.group
+		providers[uint64(i)] = provider
+		seedEndpointTip("ETH1", spectypes.APIInterfaceJsonRPC, url, upstream.tip)
+		key := endpointtip.Key("ETH1", spectypes.APIInterfaceJsonRPC, url)
+		t.Cleanup(func() { endpointtip.Default().Remove(key) })
+	}
+	require.NoError(t, csm.UpdateAllProviders(1, providers, nil))
+	resolver, err := NewCrossValidationPolicyResolver(CrossValidationConfig{Policies: []CrossValidationPolicyEntry{{
+		ChainID:      "ETH1",
+		ApiInterface: spectypes.APIInterfaceJsonRPC,
+		Method:       "eth_getBalance",
+		CrossValidationPolicy: CrossValidationPolicy{
+			Enabled: true, MaxParticipants: Bound{Floor: new(3)}, AgreementThreshold: Bound{Floor: new(2)}, MinGroups: Bound{Floor: new(2)},
+		},
+	}}})
+	require.NoError(t, err)
+	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	require.NoError(t, err)
+	server := &RPCSmartRouterServer{
+		listenEndpoint:          rpcEndpoint,
+		chainParser:             ethJsonRPCParser(t),
+		consistencyConfig:       relaycore.DefaultConsistencyValidationConfig(),
+		sessionManager:          csm,
+		rpcSmartRouterLogs:      logs,
+		crossValidationResolver: resolver,
+		chainState:              seedChainTip(100),
+	}
+
+	const guid = 8_036_001
+	result, err := sendRelayEnd(t, server, guid, relayEndShortWait, "", relayEndRead)
+	require.Error(t, err)
+	require.NotNil(t, result)
+	require.Equal(t, common.CrossValidationReasonInsufficientGroups, result.CrossValidationFailureReason)
+
+	line := onlyRelayEnd(t, read(), guid)
+	outcome, round := relayEndRound(t, line)
+	require.Equal(t, relayOutcomeRejectedBeforeDispatch, outcome)
+	require.Equal(t, []any{}, relayEndField(t, line, "attempts"), "no session went out")
+	require.Equal(t, float64(2), round["min_groups"], "setup: the rule asks for two groups")
+	require.Equal(t, common.CrossValidationReasonInsufficientGroups, round["reason"])
+	require.Equal(t, float64(0), round["asked"], "no provider was sent the request")
+}
+
+// A cross-validated gRPC request for a method no provider describes is built for no one: each of
+// the three attempts is not_sent, the relay reads rejected before dispatch, and asked counts none
+// of them, although a session was taken and an attempt started for each.
+func TestRelayEndCrossValidation_AskedLeavesOutAttemptsNeverSent(t *testing.T) {
+	read := captureRelayEnds(t)
+	var addrs []string
+	for range 3 {
+		addr, _ := startReflectingNode(t)
+		addrs = append(addrs, addr)
+	}
+	client, _, _ := startProtobufCheckRouterConfigured(t, nil, undescribedReadMethod, undescribedWriteMethod, addrs...)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	ctx = metadata.AppendToOutgoingContext(ctx,
+		common.CROSS_VALIDATION_HEADER_MAX_PARTICIPANTS, "3",
+		common.CROSS_VALIDATION_HEADER_AGREEMENT_THRESHOLD, "2")
+	seen := len(read())
+	body, reply := []byte(`{"id":"7"}`), []byte{}
+	require.Error(t, client.Invoke(ctx, "/"+undescribedReadMethod, &body, &reply, grpc.Trailer(&metadata.MD{})))
+
+	events := newRelayEndsSince(read, seen)
+	require.Len(t, events, 1, "one relay_end")
+	outcome, round := relayEndRound(t, events[0])
+	require.Equal(t, relayOutcomeRejectedBeforeDispatch, outcome)
+	attempts, isList := relayEndField(t, events[0], "attempts").([]any)
+	require.True(t, isList)
+	require.Len(t, attempts, 3, "setup: an attempt started for each participant")
+	for _, raw := range attempts {
+		attempt, isObject := raw.(map[string]any)
+		require.True(t, isObject)
+		require.Equal(t, attemptOutcomeNotSent, attempt["outcome"])
+	}
+	require.Equal(t, float64(0), round["asked"], "no provider was sent the request")
 }

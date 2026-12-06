@@ -181,7 +181,7 @@ each one's outcome, are in `attempts`.
 | `max_participants` | number | How many providers the request may ask. |
 | `min_groups` | number | How many provider groups the agreeing answers have to span; `1` when the rule asks for no spread. |
 | `per_group_quorum` | boolean | `true` when each of `min_groups` groups has to reach `agreement_threshold` on its own. |
-| `asked` | number | The providers the request was sent to. `0` when the request was refused before anything was sent. |
+| `asked` | number | The providers the request was sent to. A provider whose attempt is `not_sent` is not one of them. `0` when the request was refused before anything was sent. |
 | `answers` | number | The providers that answered with a reply that is not a node error, by the time the relay ended. A round that reaches its threshold ends without waiting for the rest, so on an `ok` this can be less than `asked`. |
 | `node_errors` | number | The providers that answered with a node error, which do not count toward agreement. |
 | `most_agreeing` | number | The size of the largest set of answers that agree with each other. On a failed round, how close it came to `agreement_threshold`. |
