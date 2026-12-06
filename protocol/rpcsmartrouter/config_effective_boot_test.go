@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -39,6 +41,30 @@ direct-rpc:
     api-interface: "jsonrpc"
     node-urls:
       - url: "` + bootTestBaseURL + `"
+`
+}
+
+// bootTestConfigStoppedInStart is a router with one provider on AVAX at bootTestBaseURL, and one
+// listener and its provider on NOSPEC, a chain in no spec: Start's one endpoint fails on it right
+// after the specs load, so the command returns once config_effective is written.
+func bootTestConfigStoppedInStart() string {
+	return `metrics-listen-address: "disabled"
+endpoints:
+  - listen-address: "127.0.0.1:0"
+    chain-id: "NOSPEC"
+    api-interface: "jsonrpc"
+    network-address: "127.0.0.1:0"
+direct-rpc:
+  - name: "node-a"
+    chain-id: "AVAX"
+    api-interface: "jsonrpc"
+    node-urls:
+      - url: "` + bootTestBaseURL + `"
+  - name: "node-b"
+    chain-id: "NOSPEC"
+    api-interface: "jsonrpc"
+    node-urls:
+      - url: "https://nospec-node.test"
 `
 }
 
@@ -78,8 +104,16 @@ func stubSpecLoads(t *testing.T, catalog *staticspec.SpecCatalog, err error, atC
 // written as JSON to logPath, and returns the command's error.
 func bootRouterCommand(t *testing.T, logPath, chain string, extraArgs ...string) error {
 	t.Helper()
+	return bootRouterCommandOn(t, logPath, bootTestConfig(chain), extraArgs...)
+}
+
+// bootRouterCommandOn runs the router command on configYAML with extraArgs, with the log written as
+// JSON to logPath, and returns the command's error.
+func bootRouterCommandOn(t *testing.T, logPath, configYAML string, extraArgs ...string) error {
+	t.Helper()
+	t.Setenv("OTEL_SDK_DISABLED", "true")
 	config := filepath.Join(t.TempDir(), "router.yml")
-	require.NoError(t, os.WriteFile(config, []byte(bootTestConfig(chain)), 0o600))
+	require.NoError(t, os.WriteFile(config, []byte(configYAML), 0o600))
 	logFile, err := os.Create(logPath)
 	require.NoError(t, err)
 
@@ -133,8 +167,9 @@ func configEffectiveLines(t *testing.T, logPath string) [][]bootEventURL {
 	return events
 }
 
-// The command loads the specs once, before config_effective, and the event names the urls the
-// router derives from the configured url. The cache flag stops the command right after the event.
+// The router loads the specs once, before config_effective, and the event names the urls the
+// router derives from the configured url. Start's endpoint on NOSPEC stops the command right after
+// the event.
 func TestRouterCommand_LoadsSpecsOnceBeforeConfigEffective(t *testing.T) {
 	logPath := filepath.Join(t.TempDir(), "router.log")
 	var eventsAtLoad atomic.Int32
@@ -142,14 +177,15 @@ func TestRouterCommand_LoadsSpecsOnceBeforeConfigEffective(t *testing.T) {
 		eventsAtLoad.Store(int32(len(configEffectiveLines(t, logPath))))
 	})
 
-	err := bootRouterCommand(t, logPath, "AVAX", "--cache-max-entry-bytes=-1")
-	require.ErrorContains(t, err, "invalid cache configuration")
-	require.Equal(t, int32(1), loads.Load(), "the command loads the specs once")
+	err := bootRouterCommandOn(t, logPath, bootTestConfigStoppedInStart())
+	require.ErrorContains(t, err, "failed loading static spec")
+	require.Equal(t, int32(1), loads.Load(), "the router loads the specs once")
 	require.Equal(t, int32(0), eventsAtLoad.Load(), "the specs load before config_effective is written")
 
 	events := configEffectiveLines(t, logPath)
 	require.Len(t, events, 1)
-	require.Len(t, events[0], 1)
+	require.Len(t, events[0], 2, "node-a's url, then node-b's")
+	require.Empty(t, events[0][1].Derived, "NOSPEC is in no spec and derives nothing")
 	got := map[string]string{}
 	for _, derived := range events[0][0].Derived {
 		got[derived.InternalPath] = derived.Fingerprint
@@ -180,15 +216,41 @@ func TestRouterCommand_SpecLoadFailureWritesConfigEffectiveAndExits(t *testing.T
 	require.Empty(t, events[0][0].Derived)
 }
 
-// The command hands its specs to Start, which loads none of its own. The chain is in no spec, so
-// Start's one endpoint fails on it and the command returns.
-func TestRouterCommand_HandsItsSpecsToStart(t *testing.T) {
-	t.Setenv("OTEL_SDK_DISABLED", "true")
+// Start loads the specs once for the process, and its endpoints read them: the chain is in no spec,
+// so Start's one endpoint fails on it and the command returns.
+func TestRouterCommand_StartLoadsTheSpecsOnce(t *testing.T) {
 	loads := stubSpecLoads(t, avalancheCatalog(t), nil, nil)
 
 	err := bootRouterCommand(t, filepath.Join(t.TempDir(), "router.log"), "NOSPEC")
 	require.ErrorContains(t, err, "failed loading static spec")
 	require.Equal(t, int32(1), loads.Load(), "the specs load once for the process")
+}
+
+// The metrics listener binds before the specs load, so /livez answers while a remote
+// --use-static-spec source is fetched: a fetch that outlasts the liveness probe's failures (the
+// tarball's 45 s timeout, a connect a firewall drops) does not get the pod restarted before the
+// router falls back to its bundled specs.
+func TestRouterCommand_LivezAnswersWhileTheSpecsLoad(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	metricsAddress := listener.Addr().String()
+	require.NoError(t, listener.Close())
+
+	livezStatus := 0
+	stubSpecLoads(t, nil, errors.New("spec source unreachable"), func() {
+		client := &http.Client{Timeout: time.Second}
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+			if resp, err := client.Get("http://" + metricsAddress + "/livez"); err == nil {
+				resp.Body.Close()
+				livezStatus = resp.StatusCode
+				return
+			}
+		}
+	})
+
+	err = bootRouterCommand(t, filepath.Join(t.TempDir(), "router.log"), "AVAX", "--metrics-listen-address", metricsAddress)
+	require.ErrorContains(t, err, "failed loading specs")
+	require.Equal(t, http.StatusOK, livezStatus, "/livez answers while the specs load")
 }
 
 // Start loads no specs when it is given the command's, and loads them itself when it is given none.

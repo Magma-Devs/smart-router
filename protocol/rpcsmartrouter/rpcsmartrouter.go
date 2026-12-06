@@ -259,15 +259,18 @@ type rpcSmartRouterStartOptions struct {
 	// cross_validation_boot.go). Set by Start; nil when an endpoint is created on its own, in which case
 	// the check still runs and the endpoint waits for nobody.
 	bootBarrier *bootConfigBarrier
-	// specCatalog is the specs every endpoint loads from, loaded once by the command, or by Start when
-	// it is not given one (MAG-5601). Nil when an endpoint is created on its own: it then loads its own
-	// from cmdFlags.
+	// specCatalog is the specs every endpoint loads from, loaded once by Start when it is not given
+	// one (MAG-5601). Nil when an endpoint is created on its own: it then loads its own from cmdFlags.
 	specCatalog *staticspec.SpecCatalog
+	// specsLoaded is called once by Start as soon as the specs have loaded, or failed to (nil then),
+	// before any endpoint is created. The command writes config_effective in it. It runs after the
+	// metrics listener binds, so /livez answers while a remote --use-static-spec source is fetched.
+	specsLoaded func(*staticspec.SpecCatalog)
 }
 
-// loadSpecCatalog loads the specs every endpoint reads (staticspec.LoadSpecCatalog). The command,
-// Start and an endpoint created on its own call it through this variable, which a test replaces to
-// count the loads.
+// loadSpecCatalog loads the specs every endpoint reads (staticspec.LoadSpecCatalog). Start and an
+// endpoint created on its own call it through this variable, which a test replaces to count the
+// loads.
 var loadSpecCatalog = staticspec.LoadSpecCatalog
 
 // Start sets up the RPCSmartRouter and all its processes, then returns once
@@ -359,14 +362,18 @@ func (rpsr *RPCSmartRouter) Start(ctx context.Context, options *rpcSmartRouterSt
 	optimizers := &common.SafeSyncMap[string, *provideroptimizer.ProviderOptimizer]{}
 
 	// The specs every endpoint loads from, once for the process (MAG-5601): the bundle, with the
-	// --use-static-spec sources over it, or the bundle alone when they fail. The command loads them
-	// before its config_effective event and hands them here; a caller that does not, loads them here.
+	// --use-static-spec sources over it, or the bundle alone when they fail. Loaded here, after the
+	// metrics listener binds above, so /livez answers while a remote source is fetched. specsLoaded
+	// (the command's config_effective) gets them, or nil when they fail, before the error returns.
+	var specErr error
 	if options.specCatalog == nil {
-		specCatalog, err := loadSpecCatalog(ctx, options.cmdFlags.BundledSpecDir, options.cmdFlags.StaticSpecPaths, options.cmdFlags.GitHubToken, options.cmdFlags.GitLabToken)
-		if err != nil {
-			return utils.FormatError("failed loading specs", err)
-		}
-		options.specCatalog = specCatalog
+		options.specCatalog, specErr = loadSpecCatalog(ctx, options.cmdFlags.BundledSpecDir, options.cmdFlags.StaticSpecPaths, options.cmdFlags.GitHubToken, options.cmdFlags.GitLabToken)
+	}
+	if options.specsLoaded != nil {
+		options.specsLoaded(options.specCatalog)
+	}
+	if specErr != nil {
+		return utils.FormatError("failed loading specs", specErr)
 	}
 	publishSpecSource(smartRouterMetricsManager, options.specCatalog)
 
@@ -3736,14 +3743,6 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 
 			rpcSmartRouter := RPCSmartRouter{}
 			utils.FormatInfo("smart-router Binary Version: " + version.Version + " commit " + version.Commit)
-			// The specs every endpoint loads from, once for the process (MAG-5601): loaded before the
-			// event, which names the urls each chain's spec derives from a configured url, and handed to
-			// Start. A router whose specs do not load writes the event without them and exits.
-			specCatalog, specErr := loadSpecCatalog(ctx, viper.GetString(common.BundledSpecDirFlag), viper.GetStringSlice(common.UseStaticSpecFlag), viper.GetString(common.GitHubTokenFlag), viper.GetString(common.GitLabTokenFlag))
-			writeConfigEffective(cmd.Flags(), viper.GetViper(), directRPCEndpoints, backupDirectRPCEndpoints, specCatalog)
-			if specErr != nil {
-				return utils.FormatError("failed loading specs", specErr)
-			}
 			rand.InitRandomSeed()
 
 			// Backend selection (viper, not cmd.Flags, so every knob can also
@@ -3993,7 +3992,12 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 				backupProvidersList:      backupDirectRPCEndpoints,
 				configuredProviderNames:  providerNames,
 				upstreamSelectorConfig:   upstreamSelectorConfig,
-				specCatalog:              specCatalog,
+				// config_effective, written once Start has loaded the specs: the event names the urls
+				// each chain's spec derives from a configured url. A router whose specs do not load
+				// writes it without them, and Start returns the spec error.
+				specsLoaded: func(catalog *staticspec.SpecCatalog) {
+					writeConfigEffective(cmd.Flags(), viper.GetViper(), directRPCEndpoints, backupDirectRPCEndpoints, catalog)
+				},
 			})
 			if err != nil {
 				return err
