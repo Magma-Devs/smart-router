@@ -250,9 +250,10 @@ func jsonRawField(body []byte, key string) (json.RawMessage, bool) {
 	return raw, found
 }
 
-// isHexOfSize reports whether text is size bytes in hex, in either case.
-func isHexOfSize(text string, size int) bool {
-	if len(text) != 2*size {
+// isHash32Hex reports whether text is a 32-byte hash in hex, in either case: every hash a submit's
+// reply names here is that size.
+func isHash32Hex(text string) bool {
+	if len(text) != 2*32 {
 		return false
 	}
 	_, err := hex.DecodeString(text)
@@ -264,7 +265,7 @@ func isHexOfSize(text string, size int) bool {
 // TransactionSubmitService.submitTransaction).
 func sidecarReplyHash(reply []byte) string {
 	hash, found := jsonStringField(reply, "hash")
-	if !found || !strings.HasPrefix(hash, "0x") || !isHexOfSize(hash[2:], 32) {
+	if !found || !strings.HasPrefix(hash, "0x") || !isHash32Hex(hash[2:]) {
 		return ""
 	}
 	return strings.ToLower(hash)
@@ -276,14 +277,14 @@ func sidecarReplyHash(reply []byte) string {
 // internal/actions submit_transaction.go and submit_transaction_async.go). A failed transaction's
 // problem names none.
 func horizonReplyHash(reply []byte) string {
-	if hash, found := jsonStringField(reply, "hash"); found && isHexOfSize(hash, 32) {
+	if hash, found := jsonStringField(reply, "hash"); found && isHash32Hex(hash) {
 		return strings.ToLower(hash)
 	}
 	extras, found := jsonRawField(reply, "extras")
 	if !found {
 		return ""
 	}
-	if hash, found := jsonStringField(extras, "hash"); found && isHexOfSize(hash, 32) {
+	if hash, found := jsonStringField(extras, "hash"); found && isHash32Hex(hash) {
 		return strings.ToLower(hash)
 	}
 	return ""
@@ -293,7 +294,7 @@ func horizonReplyHash(reply []byte) string {
 // hex digits (Blockfrost's OpenAPI, /tx/submit 200).
 func blockfrostReplyTxID(reply []byte) string {
 	var txID string
-	if json.Unmarshal(reply, &txID) != nil || !isHexOfSize(txID, 32) {
+	if json.Unmarshal(reply, &txID) != nil || !isHash32Hex(txID) {
 		return ""
 	}
 	return strings.ToLower(txID)
@@ -321,7 +322,7 @@ func tezosReplyOperationHash(reply []byte) string {
 // transaction java-tron built from the request (BroadcastServlet, BroadcastHexServlet), or "".
 func tronReplyTxID(reply []byte) string {
 	txID, found := jsonStringField(reply, "txid")
-	if !found || !isHexOfSize(txID, 32) {
+	if !found || !isHash32Hex(txID) {
 		return ""
 	}
 	return strings.ToLower(txID)
