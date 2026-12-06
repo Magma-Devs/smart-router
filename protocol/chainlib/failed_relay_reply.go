@@ -12,7 +12,6 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/parser"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
-	"github.com/magma-Devs/smart-router/utils"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 	"google.golang.org/grpc/codes"
@@ -222,7 +221,9 @@ func buildFailedRelayReply(relayResult *common.RelayResult, guid string, request
 			guid:        guid,
 		}, true
 	}
-	message := utils.RedactSecrets(cf.NoAnswerMessage())
+	// The sentence is the router's own text, built from the failure's code: nothing in it came
+	// from the transport error, so there is nothing to redact (MAG-5200).
+	message := cf.NoAnswerMessage()
 	var body []byte
 	switch shape {
 	case noAnswerJsonRpc:

@@ -465,10 +465,10 @@ func (writeOutcomeUnknown) WriteOutcomeUnknownMessage() string { return writeOut
 // restRouterReplyCases is one row for every error the REST listener can receive and the reply it
 // gives, in the order restRefusal and restRouterReplyFor read them.
 func restRouterReplyCases() []restRouterReplyCase {
-	// A transport cause that names an address: no reply may carry it.
+	// A transport error that names an address, the relay's error in the rows below: no reply may carry
+	// it.
 	const cause = `Post "https://node.example.com/v2/SECRETKEY": dial tcp 10.0.0.1:443: connect: connection refused`
 	noAnswer := func(status int, cf common.ClientFacingError) *common.RelayResult {
-		cf.Cause = cause
 		return &common.RelayResult{StatusCode: status, ClientFacing: &cf}
 	}
 	crossValidation := func(reason string) *common.RelayResult {
