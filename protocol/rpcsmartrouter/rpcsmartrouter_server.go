@@ -1874,6 +1874,9 @@ func relayFailureLogAttrs(err error, logged func(string) string, attrs ...utils.
 	if classified == nil {
 		classified = common.ClassifyError(common.DetectConnectionError(err), common.ChainFamilyUnknown, common.TransportGRPC, 0, err.Error())
 	}
+	if id := common.UpstreamRequestIDFromError(err); id != "" {
+		attrs = append(attrs, utils.LogAttr("upstream_request_id", id))
+	}
 	attrs = append(attrs,
 		utils.LogAttr("error_code", classified.Code),
 		utils.LogAttr("error_name", classified.Name),
@@ -2646,6 +2649,9 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 		rpcss.tryCacheWrite(ctx, protocolMessage, returnedResult)
 	}
 
+	if returnedResult.UpstreamRequestID == "" && !servedFromCache(returnedResult) {
+		returnedResult.UpstreamRequestID = common.UpstreamRequestIDFromError(err)
+	}
 	pendingProviders := rpcss.appendHeadersToRelayResult(ctx, returnedResult, relayProcessor.ProtocolErrors(), relayProcessor, protocolMessage, protocolMessage.GetApi().GetName(), analytics, err == nil)
 	accepted := err == nil && rpcss.setGraphQLWriteAccepted(returnedResult, protocolMessage)
 
@@ -4062,11 +4068,15 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 					notFoundReply = notFoundNodeReply(*localRelayResult, notFound, common.AsRouterError(err), directConn)
 				}
 			} else {
-				utils.FormatDebug("direct RPC relay succeeded in goroutine",
+				attrs := []utils.Attribute{
 					utils.LogAttr("endpoint", endpointAddress),
 					utils.LogAttr("latency", relayLatency),
 					utils.LogAttr("GUID", goroutineCtx),
-				)
+				}
+				if localRelayResult.UpstreamRequestID != "" {
+					attrs = append(attrs, utils.LogAttr("upstream_request_id", localRelayResult.UpstreamRequestID))
+				}
+				utils.FormatDebug("direct RPC relay succeeded in goroutine", attrs...)
 
 				// Cache write for successful responses (non-blocking). Skipped in cross-validation
 				// mode: a per-response write is not consensus-validated, and with detached
@@ -6410,8 +6420,8 @@ func (rpcss *RPCSmartRouterServer) filterCachedReplyMetadata(reply *pairingtypes
 		return
 	}
 	interfaceDirectives, collectionDirectives := rpcss.cachedReplyDirectives(protocolMessage)
-	reply.Metadata = common.FilterUpstreamReplyMetadata(reply.Metadata, interfaceDirectives, collectionDirectives)
-	reply.Trailers = common.FilterUpstreamReplyMetadata(reply.Trailers, interfaceDirectives, collectionDirectives)
+	reply.Metadata = common.WithoutUpstreamRequestIDs(common.FilterUpstreamReplyMetadata(reply.Metadata, interfaceDirectives, collectionDirectives))
+	reply.Trailers = common.WithoutUpstreamRequestIDs(common.FilterUpstreamReplyMetadata(reply.Trailers, interfaceDirectives, collectionDirectives))
 }
 
 // cachedReplyDirectives is the pair of directive lists a cached reply is filtered with,
@@ -7038,6 +7048,11 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 	lostBroadcast func(answeredWithNodeError bool) bool,
 	routerHealthCheck bool,
 ) (relayLatency time.Duration, err error) {
+	defer func() {
+		if relayResult != nil {
+			err = common.WithUpstreamRequestID(err, relayResult.UpstreamRequestID)
+		}
+	}()
 	// Get direct connection from session
 	directConnection, ok := singleConsumerSession.GetDirectConnection()
 	if !ok {
@@ -7126,6 +7141,10 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 	// Send relay directly to RPC endpoint
 	startTime := time.Now()
 	result, err := directSender.SendDirectRelay(ctx, chainMessage, attemptBudget)
+	relayResult.UpstreamRequestID = common.UpstreamRequestIDFromError(err)
+	if result != nil && result.UpstreamRequestID != "" {
+		relayResult.UpstreamRequestID = result.UpstreamRequestID
+	}
 	relayLatency = time.Since(startTime)
 
 	// Get endpoint for health tracking (use stored reference, not string lookup)
@@ -7766,6 +7785,9 @@ type RelayProcessorForHeaders interface {
 // watched set structurally in sync.
 func (rpcss *RPCSmartRouterServer) appendHeadersToRelayResult(ctx context.Context, relayResult *common.RelayResult, protocolErrors uint64, relayProcessor RelayProcessorForHeaders, protocolMessage chainlib.ProtocolMessage, apiName string, analytics *metrics.RelayMetrics, success bool) (pendingProviders []string) {
 	metadataReply := []pairingtypes.Metadata{}
+	if relayResult != nil && !servedFromCache(relayResult) && relayResult.UpstreamRequestID != "" {
+		metadataReply = append(metadataReply, pairingtypes.Metadata{Name: common.ProviderRequestIDHeader, Value: relayResult.UpstreamRequestID})
+	}
 
 	// Check if cross-validation is enabled via Selection type
 	selection := relayProcessor.GetSelection()

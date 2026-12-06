@@ -918,7 +918,8 @@ func readResponseBody(resp *http.Response) ([]byte, error) {
 
 // HTTPStatusError represents an HTTP error response (4xx/5xx)
 type HTTPStatusError struct {
-	StatusCode int
+	providerRequestID string
+	StatusCode        int
 	// Status is the upstream's own status line, "503 Service Temporarily Unavailable" from an nginx
 	// front, "503 Service Unavailable" from another. It is for the client reply only and is kept out
 	// of Error(), see there. Empty when the producer had no status line.
@@ -932,6 +933,8 @@ type HTTPStatusError struct {
 	// works the same whichever path produced the error.
 	RetryAfter time.Duration
 }
+
+func (e *HTTPStatusError) UpstreamRequestID() string { return e.providerRequestID }
 
 func (e *HTTPStatusError) Error() string {
 	// One text per status code, whatever the vendor: the best-error picker groups failed providers
@@ -996,11 +999,12 @@ func (e *HTTPStatusError) Unwrap() error {
 func NewHTTPStatusError(statusCode int, status string, header map[string][]string, body []byte) *HTTPStatusError {
 	retryAfter, _ := common.ParseRetryAfter(header, time.Now())
 	return &HTTPStatusError{
-		StatusCode:  statusCode,
-		Status:      status,
-		Body:        body,
-		ContentType: http.Header(header).Get("Content-Type"),
-		RetryAfter:  retryAfter,
+		providerRequestID: common.UpstreamRequestIDFromHeaders(header),
+		StatusCode:        statusCode,
+		Status:            status,
+		Body:              body,
+		ContentType:       http.Header(header).Get("Content-Type"),
+		RetryAfter:        retryAfter,
 	}
 }
 
@@ -1096,7 +1100,7 @@ func (h *HTTPDirectRPCConnection) do(
 
 	respBody, err := readHTTPResponseBody(resp)
 	if err != nil {
-		return nil, fmt.Errorf("failed reading response: %w", err)
+		return nil, common.WithUpstreamRequestID(fmt.Errorf("failed reading response: %w", err), common.UpstreamRequestIDFromHeaders(resp.Header))
 	}
 
 	return &HTTPDirectRPCResponse{
@@ -2667,11 +2671,12 @@ func singleReplyCallStreamed(err error) bool {
 func NewGRPCStatusError(code uint32, message string, cause error, md map[string][]string) *GRPCStatusError {
 	retryAfter, rateLimited := common.RateLimitFromGRPC(code, message, md)
 	return &GRPCStatusError{
-		Code:        code,
-		Message:     message,
-		cause:       cause,
-		rateLimited: rateLimited,
-		retryAfter:  retryAfter,
+		providerRequestID: common.UpstreamRequestIDFromHeaders(md),
+		Code:              code,
+		Message:           message,
+		cause:             cause,
+		rateLimited:       rateLimited,
+		retryAfter:        retryAfter,
 	}
 }
 
@@ -2722,15 +2727,18 @@ func routerDeadlineEchoed(ctx context.Context, err error, now time.Time) bool {
 // is what made gRPC cancellations invisible to the relay-race carve-out
 // (MAG-2687).
 type GRPCStatusError struct {
-	Code    uint32
-	Message string
-	cause   error
+	providerRequestID string
+	Code              uint32
+	Message           string
+	cause             error
 	// rateLimited + retryAfter are set by handleGRPCError when the failure is a
 	// corroborated upstream rate refusal (common.RateLimitFromGRPC). They scope Unwrap
 	// so the typed rate-limit error is visible on the gRPC path too.
 	rateLimited bool
 	retryAfter  time.Duration
 }
+
+func (e *GRPCStatusError) UpstreamRequestID() string { return e.providerRequestID }
 
 func (e *GRPCStatusError) Error() string {
 	return fmt.Sprintf("gRPC error %d: %s", e.Code, e.Message)
