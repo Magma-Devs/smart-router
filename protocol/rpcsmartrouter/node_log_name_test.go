@@ -9,6 +9,7 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils"
 	"github.com/rs/zerolog"
@@ -120,4 +121,21 @@ func TestSubscriptionLogs_NameTheNodeByProviderAndFingerprint(t *testing.T) {
 	lines := captured.all()
 	requireNoLineHolds(t, lines, unnamedUpstreamSecret, "vendor.invalid")
 	requireSomeLineHolds(t, lines, `"endpoint":"node-ws/`+metrics.URLFingerprint(nodeURL)+`"`)
+}
+
+// The boot lines that list each configured provider name its node urls by provider and fingerprint:
+// nothing of a url, its host included, reaches them.
+func TestConfiguredProviderLines_NameTheNodeByProviderAndFingerprint(t *testing.T) {
+	host := unnamedUpstreamSecret + ".mainnet.vendor.invalid"
+	urls := []common.NodeUrl{{Url: "https://" + host + "/v2/path"}, {Url: "wss://" + host + "/ws"}}
+	provider := &routersession.RPCStaticProviderEndpoint{Name: "node-a", ChainID: "ETH1", ApiInterface: spectypes.APIInterfaceJsonRPC, Stake: 10, NodeUrls: urls}
+	captured := captureLogs(t)
+	logConfiguredProvider("Direct RPC Endpoint:", provider, true)
+	logConfiguredProvider("Backup Direct RPC Endpoint:", provider, false)
+	lines := captured.all()
+	requireNoLineHolds(t, lines, unnamedUpstreamSecret, "vendor.invalid")
+	endpoints := `"endpoints":"` + metrics.NodeLogName("node-a", urls[0].Url) + "," + metrics.NodeLogName("node-a", urls[1].Url) + `"`
+	for _, message := range []string{"Direct RPC Endpoint:", "Backup Direct RPC Endpoint:"} {
+		require.True(t, someLineHolds(lines, `"message":"`+message+`"`, endpoints), "no %q line names the urls %s: %v", message, endpoints, lines)
+	}
 }

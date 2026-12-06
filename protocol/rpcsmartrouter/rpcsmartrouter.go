@@ -3649,12 +3649,7 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 					return utils.FormatError("invalid direct-rpc endpoints definition", err)
 				}
 				for _, endpoint := range directRPCEndpoints {
-					utils.FormatInfo("Direct RPC Endpoint:",
-						utils.Attribute{Key: "Name", Value: endpoint.Name},
-						utils.Attribute{Key: "Stake", Value: endpoint.Stake},
-						utils.Attribute{Key: "Urls", Value: endpoint.NodeUrls},
-						utils.Attribute{Key: "Chain ID", Value: endpoint.ChainID},
-						utils.Attribute{Key: "API Interface", Value: endpoint.ApiInterface})
+					logConfiguredProvider("Direct RPC Endpoint:", endpoint, true)
 				}
 			}
 
@@ -3668,11 +3663,7 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 					return utils.FormatError("invalid backup-direct-rpc endpoints definition", err)
 				}
 				for _, endpoint := range backupDirectRPCEndpoints {
-					utils.FormatInfo("Backup Direct RPC Endpoint:",
-						utils.Attribute{Key: "Name", Value: endpoint.Name},
-						utils.Attribute{Key: "Urls", Value: endpoint.NodeUrls},
-						utils.Attribute{Key: "Chain ID", Value: endpoint.ChainID},
-						utils.Attribute{Key: "API Interface", Value: endpoint.ApiInterface})
+					logConfiguredProvider("Backup Direct RPC Endpoint:", endpoint, false)
 				}
 			}
 
@@ -5248,6 +5239,26 @@ func admittedServicesFor(chainParser chainlib.ChainParser, admission chainlib.Pr
 		return nil, false
 	}
 	return admission.AdmittedServices(served)
+}
+
+// logConfiguredProvider writes the boot line that lists a configured provider, the stake with it
+// when withStake is set. It names each of the provider's node urls under endpoints as every log line
+// names a node (metrics.NodeLogName), never by the url: a vendor can put its key in any part of a
+// node url, its host included.
+func logConfiguredProvider(message string, provider *routersession.RPCStaticProviderEndpoint, withStake bool) {
+	endpoints := make([]string, 0, len(provider.NodeUrls))
+	for i := range provider.NodeUrls {
+		endpoints = append(endpoints, metrics.NodeLogName(provider.Name, provider.NodeUrls[i].Url))
+	}
+	attributes := []utils.Attribute{{Key: "Name", Value: provider.Name}}
+	if withStake {
+		attributes = append(attributes, utils.Attribute{Key: "Stake", Value: provider.Stake})
+	}
+	attributes = append(attributes,
+		utils.Attribute{Key: "endpoints", Value: endpoints},
+		utils.Attribute{Key: "Chain ID", Value: provider.ChainID},
+		utils.Attribute{Key: "API Interface", Value: provider.ApiInterface})
+	utils.FormatInfo(message, attributes...)
 }
 
 // admittedNodeUrls is urls, the provider's dialed urls, minus the ones its
