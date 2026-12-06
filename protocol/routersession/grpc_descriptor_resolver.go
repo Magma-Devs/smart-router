@@ -785,9 +785,17 @@ func (r *GRPCDescriptorResolver) askNode(name string, ask func(ctx context.Conte
 	defer release()
 
 	if !r.listDecides() && r.listNeverRead() {
-		r.readListToVouch(conn, name)
+		answered := r.readListToVouch(conn, name)
 		if r.reflectionHeldOff() {
 			return errNoReflectionRemembered
+		}
+		if answered {
+			// The node answered the list read, on a reflection-timeout of its own, so the lookup keeps
+			// its whole one. After a read the node did not answer, the lookup has what is left of its
+			// own: a node that did not answer in time is not asked again at once.
+			var cancelLookup context.CancelFunc
+			ctx, cancelLookup = context.WithTimeout(r.lifetime, r.grpcConfig.GetReflectionTimeout())
+			defer cancelLookup()
 		}
 	}
 
@@ -876,13 +884,14 @@ func (r *GRPCDescriptorResolver) listNeverRead() bool {
 
 // readListToVouch reads the node's service list on conn, on a session and a reflection-timeout of its
 // own, so the list can name services wherever it does not decide (askNode). Its answer is recorded as
-// any read's is (nodeListsService).
-func (r *GRPCDescriptorResolver) readListToVouch(conn grpc.ClientConnInterface, name string) {
+// any read's is (nodeListsService). It reports whether the node answered with its list.
+func (r *GRPCDescriptorResolver) readListToVouch(conn grpc.ClientConnInterface, name string) (answered bool) {
 	ctx, cancel := context.WithTimeout(r.lifetime, r.grpcConfig.GetReflectionTimeout())
 	defer cancel()
 	cl := grpcreflect.NewClientAuto(ctx, conn)
 	defer cl.Reset()
-	r.nodeListsService(ctx, cl, name)
+	_, answered = r.nodeListsService(ctx, cl, name)
+	return answered
 }
 
 // nodeListed reports whether the node's service list, at its last successful read, held service: a

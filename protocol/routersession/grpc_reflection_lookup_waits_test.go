@@ -327,3 +327,35 @@ func TestDescriptorResolver_AListReadJustBeforeTheWaitLetsAServiceThrough(t *tes
 	release()
 	require.Less(t, time.Since(started), memory/2, "let through by the list read, not after the wait")
 }
+
+// In "hybrid" mode the first lookup to have the node's reflection reads the node's list first, on a
+// session and a reflection-timeout of its own (readListToVouch). When the node answers it, the lookup
+// still has a whole reflection-timeout after it: a node that answers each reflection stream within the
+// reflection-timeout, but not two in a row, is found on the first lookup.
+func TestDescriptorResolver_TheListReadToVouchLeavesTheLookupItsWholeReflectionTimeout(t *testing.T) {
+	conn, streams := startStreamCountingNode(t, true, 600*time.Millisecond)
+	g := newGRPCConnOverServer(t, &slowReflectionServer{conn: conn})
+	g.nodeUrl.GrpcConfig.DescriptorSource = common.GrpcDescriptorSourceHybrid
+	g.nodeUrl.GrpcConfig.DescriptorSetPath = writeDescriptorSet(t, timestamppb.File_google_protobuf_timestamp_proto)
+	g.nodeUrl.GrpcConfig.ReflectionTimeout = time.Second
+
+	md, err := g.resolver.MethodDescriptor(context.Background(), "grpc.health.v1.Health", "Check")
+	require.NoError(t, err, "found on the first lookup")
+	require.NotNil(t, md)
+	require.Equal(t, int32(2), streams.total.Load(), "the list read and the lookup")
+}
+
+// In "hybrid" mode, when the node does not answer the first lookup's list read within the
+// reflection-timeout, the lookup asks the node nothing more: the node carries the one stream, not a
+// second opened as the first is given up.
+func TestDescriptorResolver_AListReadTheNodeDoesNotAnswerIsTheFirstLookupsOnlyStream(t *testing.T) {
+	conn, streams := startStreamCountingNode(t, true, 5*time.Second)
+	g := newGRPCConnOverServer(t, &slowReflectionServer{conn: conn})
+	g.nodeUrl.GrpcConfig.DescriptorSource = common.GrpcDescriptorSourceHybrid
+	g.nodeUrl.GrpcConfig.DescriptorSetPath = writeDescriptorSet(t, timestamppb.File_google_protobuf_timestamp_proto)
+	g.nodeUrl.GrpcConfig.ReflectionTimeout = 300 * time.Millisecond
+
+	_, err := g.resolver.MethodDescriptor(context.Background(), "grpc.health.v1.Health", "Check")
+	require.Error(t, err)
+	require.Equal(t, int32(1), streams.total.Load(), "the list read only")
+}
