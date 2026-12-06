@@ -12,6 +12,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/endpointtip"
 	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
@@ -219,6 +220,24 @@ func TestRESTRead_ProviderRepliesReadByTheChaptersOrder_MAG5254(t *testing.T) {
 			require.Equal(t, []uint64{1, 0}, blamed(endpoints), "the provider that redirected is struck once")
 		})
 
+		// A read the spec does not mark stateful but sends with a body (POST) follows no redirect, to its
+		// own host either: it can carry a transaction, which a 307 would send again and a 302 turn into
+		// a GET without its body.
+		post := rest
+		post.method, post.path, post.body = http.MethodPost, "/cosmos/tx/v1beta1/simulate", `{"tx_bytes":"CpIBCo8B"}`
+		for _, status := range []int{http.StatusTemporaryRedirect, http.StatusFound} {
+			t.Run(fmt.Sprintf("a POST read's %d is followed nowhere and is no answer", status), func(t *testing.T) {
+				reset()
+				var arrivals atomic.Int32
+				read := startFailedReplyRouter(t, post, redirecting(onSite, status, &arrivals), redirecting(onSite, status, &arrivals))()
+				require.Zero(t, targetHits.Load(), "the place the redirect points to is never asked")
+				require.EqualValues(t, 2, arrivals.Load(), "the other provider is asked")
+				require.Equal(t, http.StatusBadGateway, read.status, read.body)
+				require.Equal(t, "no answer from upstream: the url answered with a redirect, which the router does not follow",
+					routerErrorMessage(t, post, read.body))
+			})
+		}
+
 		// A write never follows a redirect, to its own host either: the signed transaction goes
 		// nowhere the operator did not configure, and no 3xx reaches the client.
 		write := rest
@@ -251,6 +270,25 @@ func TestRESTRead_ProviderRepliesReadByTheChaptersOrder_MAG5254(t *testing.T) {
 			_, asked, strikes := ask(t, unlisted, status, `{"message":"method not allowed"}`, "application/json")
 			require.EqualValues(t, 2, asked, "HTTP %d: the provider refuses the router; another may serve the path", status)
 			require.Equal(t, []uint64{0, 0}, strikes, "HTTP %d", status)
+		}
+		// Only those three end it: a reply that cannot be served here, or that no row reads, is not
+		// the node saying the path is not there.
+		for _, status := range []int{http.StatusConflict, http.StatusTeapot, http.StatusMisdirectedRequest} {
+			_, asked, _ := ask(t, unlisted, status, `{"message":"odd"}`, "application/json")
+			require.EqualValues(t, 2, asked, "HTTP %d: another provider is asked", status)
+		}
+	})
+
+	// A broadcast the spec does not list (a POST to Cosmos SDK's broadcast path on a chain whose spec
+	// leaves it out) is no read: the unlisted-path rule above is a read's, so a 404 from one node does
+	// not end it, as on main.
+	t.Run("an unlisted broadcast", func(t *testing.T) {
+		broadcast := rest
+		broadcast.parser = func(t *testing.T) chainlib.ChainParser { return cosmosHubWithoutBroadcastParser(t) }
+		broadcast.method, broadcast.path, broadcast.body = http.MethodPost, "/cosmos/tx/v1beta1/txs", `{"tx_bytes":"CpIBCo8B","mode":"BROADCAST_MODE_SYNC"}`
+		for _, status := range []int{http.StatusNotFound, http.StatusTeapot} {
+			_, asked, _ := ask(t, broadcast, status, `{"code":5,"message":"Not Found"}`, "application/json")
+			require.EqualValues(t, 2, asked, "HTTP %d: every provider is asked", status)
 		}
 	})
 	t.Run("a listed path's 404 still asks the next provider", func(t *testing.T) {

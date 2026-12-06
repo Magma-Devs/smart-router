@@ -20,7 +20,6 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
-	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils"
 )
 
@@ -634,12 +633,12 @@ func (rp *RelayProcessor) GetResultsSummary() ResultsSummary {
 	hasNonRetryableNodeError := false
 	hasUnsupportedMethod := false
 	hasNodeCapabilityRefusal := false
-	onREST := rp.servesREST()
+	restRead := rp.servesRESTRead()
 	for _, result := range nodeErrorResults {
 		if result.IsNonRetryable {
 			hasNonRetryableNodeError = true
 		}
-		if refusesTheRequest(result, onREST) {
+		if refusesTheRequest(result, restRead) {
 			hasNodeCapabilityRefusal = true
 		}
 		if result.IsUnsupportedMethod {
@@ -680,31 +679,32 @@ func (rp *RelayProcessor) GetResultsSummary() ResultsSummary {
 	}
 }
 
-// servesREST reports whether the request is a REST one.
-func (rp *RelayProcessor) servesREST() bool {
+// servesRESTRead reports whether the request is a REST read: neither a write nor a broadcast
+// (isRESTRead, as its sender reads it).
+func (rp *RelayProcessor) servesRESTRead() bool {
 	if rp.RelayStateMachine == nil {
 		return false
 	}
 	protocolMessage := rp.RelayStateMachine.GetProtocolMessage()
-	return protocolMessage != nil && apiInterfaceOf(protocolMessage) == spectypes.APIInterfaceRest
+	return protocolMessage != nil && isRESTRead(protocolMessage)
 }
 
 // refusesTheRequest reports whether a node error is the node saying it does not serve this request
-// (ResultsSummary.HasNodeCapabilityRefusal): a capability refusal, read by its flag. On REST
-// (rulebook Part V row 0 and 27, MAG-5254) by its status too: a 404, 405 or 501 says the node does
-// not serve the path, whatever a row made of the body, and a 401, 402 or 403 is the provider refusing
-// the router itself, not the request, so another provider may serve it.
-func refusesTheRequest(result common.RelayResult, onREST bool) bool {
-	if !onREST {
+// (ResultsSummary.HasNodeCapabilityRefusal), the refusal that ends a request for a method the spec
+// does not list. On a REST read (rulebook Part V row 0, MAG-5254) only a 404, 405 or 501 is one, by
+// its status, whatever a row made of the body: the node does not serve the path. Every other reply
+// asks another provider: a 401, 402 or 403 is the provider refusing the router (row 27), and any
+// other status, an unknown reply included, is not the node saying the path is not there. Anywhere
+// else, a REST broadcast included, it is a capability refusal, read by its flag.
+func refusesTheRequest(result common.RelayResult, restRead bool) bool {
+	if !restRead {
 		return result.IsNodeCapability
 	}
-	switch {
-	case common.RESTStatusRefusesRouter(result.StatusCode):
-		return false
-	case result.StatusCode == http.StatusNotFound, result.StatusCode == http.StatusMethodNotAllowed, result.StatusCode == http.StatusNotImplemented:
+	switch result.StatusCode {
+	case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
 		return true
 	}
-	return result.IsNodeCapability
+	return false
 }
 
 // notFoundAnswers counts the node errors that answer a single stateless read with a not-found the

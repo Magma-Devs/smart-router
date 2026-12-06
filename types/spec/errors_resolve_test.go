@@ -65,9 +65,10 @@ func TestMergeErrorsSections_FollowsTheInheritanceOrder(t *testing.T) {
 	require.False(t, catalog["BASE"].Errors.Effective(), "resolving never touches the catalog's section")
 }
 
-// "inherit": false drops the imports' rows only: their shapes and plain_text still apply, so a chain
-// that opted out reads its replies as before (PRD §2.1). write_rows is never inherited.
-func TestMergeErrorsSections_InheritFalseKeepsShapesAndPlainText(t *testing.T) {
+// "inherit": false drops the imports' rows and their plain_text: their shapes still apply, so a chain
+// that opted out reads its replies as before (PRD §2.1), and keeps only its own plain_text list
+// (MAG-5254). write_rows is never inherited.
+func TestMergeErrorsSections_InheritFalseKeepsShapesNotPlainText(t *testing.T) {
 	inherit := false
 	parent := section(resolveRow("cosmossdk.a", "CHAIN_COSMOS_A", ErrorClassC2))
 	parent.Shapes = []*ErrorShape{{ID: "cosmossdk.broadcast", Interface: APIInterfaceRest, Code: "/tx_response/code", Source: "s"}}
@@ -81,7 +82,7 @@ func TestMergeErrorsSections_InheritFalseKeepsShapesAndPlainText(t *testing.T) {
 	require.Empty(t, canto.Rows)
 	require.Len(t, canto.Shapes, 1)
 	require.Equal(t, "cosmossdk.broadcast", canto.Shapes[0].ID)
-	require.Equal(t, []string{"GET /health", "GET /status"}, canto.PlainText)
+	require.Equal(t, []string{"GET /health"}, canto.PlainText, "its own list only")
 	require.Empty(t, canto.WriteRows, "write_rows is each chain's own")
 	require.Equal(t, []string{APIInterfaceRest}, ResolveErrors(catalog, "COSMOSSDK").WriteRows)
 }
@@ -169,8 +170,8 @@ func TestMergeErrorsSections_ReportsTheGraphErrors(t *testing.T) {
 	require.False(t, expanded.Errors.Usable(), "expansion carries the graph errors, and still succeeds")
 }
 
-// "inherit": false opts out of the parents' rows only (PRD §2.1, §5.6, revision 15): the chain keeps
-// their shapes and plain_text, so it is still their dependant, and a parent whose section can't be a
+// "inherit": false opts out of the parents' rows and plain_text (PRD §2.1, §5.6, revision 15): the
+// chain keeps their shapes, so it is still their dependant, and a parent whose section can't be a
 // policy takes it down with the rest, through expansion as through ResolveErrors.
 func TestMergeErrorsSections_InheritFalseStillFallsWithAFailingParent(t *testing.T) {
 	inherit := false
@@ -230,4 +231,22 @@ func TestErrorsSection_DeclaresPlainText_SurvivesDecodingAndTheMerge(t *testing.
 	}
 	require.False(t, ResolveErrors(catalog, "SILENT").DeclaresPlainText())
 	require.False(t, expand(t, catalog, "SILENT").Errors.DeclaresPlainText())
+}
+
+// A child with "inherit": false does not take its imports' opt-in: it declares plain_text only when
+// its own section does (MAG-5254). A child that inherits takes it and cannot undo it.
+func TestErrorsSection_InheritFalseDoesNotTakeTheImportsOptIn(t *testing.T) {
+	inherit := false
+	optedIn := &ErrorsSection{SchemaVersion: ErrorsSchemaVersion, PlainText: []string{}}
+	catalog := map[string]Spec{
+		"OPTEDIN":   resolveSpec("OPTEDIN", nil, optedIn),
+		"OPTEDOUT":  resolveSpec("OPTEDOUT", []string{"OPTEDIN"}, &ErrorsSection{SchemaVersion: ErrorsSchemaVersion, Inherit: &inherit}),
+		"OWNLIST":   resolveSpec("OWNLIST", []string{"OPTEDIN"}, &ErrorsSection{SchemaVersion: ErrorsSchemaVersion, Inherit: &inherit, PlainText: []string{}}),
+		"INHERITS":  resolveSpec("INHERITS", []string{"OPTEDIN"}, &ErrorsSection{SchemaVersion: ErrorsSchemaVersion}),
+		"NOSECTION": resolveSpec("NOSECTION", []string{"OPTEDIN"}, nil),
+	}
+	for chain, want := range map[string]bool{"OPTEDOUT": false, "OWNLIST": true, "INHERITS": true, "NOSECTION": true} {
+		require.Equal(t, want, ResolveErrors(catalog, chain).DeclaresPlainText(), "%s: resolved", chain)
+		require.Equal(t, want, expand(t, catalog, chain).Errors.DeclaresPlainText(), "%s: expanded", chain)
+	}
 }

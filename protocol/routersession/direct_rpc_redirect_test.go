@@ -24,11 +24,13 @@ type redirectSites struct {
 	plain, tls *httptest.Server
 	mu         sync.Mutex
 	hits       map[string]int
+	// seen is each site's last request: its query and headers, as the site received them.
+	seen map[string]*http.Request
 }
 
 func newRedirectSites(t *testing.T) *redirectSites {
 	t.Helper()
-	sites := &redirectSites{hits: map[string]int{}}
+	sites := &redirectSites{hits: map[string]int{}, seen: map[string]*http.Request{}}
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		scheme := "http"
 		if r.TLS != nil {
@@ -36,6 +38,7 @@ func newRedirectSites(t *testing.T) *redirectSites {
 		}
 		sites.mu.Lock()
 		sites.hits[scheme+"://"+r.Host]++
+		sites.seen[scheme+"://"+r.Host] = r.Clone(context.Background())
 		sites.mu.Unlock()
 		if to := r.URL.Query().Get("to"); to != "" {
 			status := http.StatusFound
@@ -64,12 +67,25 @@ func (s *redirectSites) hitsOn(site string) int {
 	return s.hits[site]
 }
 
+// lastOn is the last request site received, nil when it received none.
+func (s *redirectSites) lastOn(site string) *http.Request {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.seen[site]
+}
+
 // redirectTestConnection is a REST direct connection to configured whose transport dials every host
 // to sites: port 443 to the TLS server, any other to the plain one. Its redirect policy is the one
 // every HTTP direct connection has.
 func redirectTestConnection(t *testing.T, sites *redirectSites, configured string) HTTPDirectRPCDoer {
 	t.Helper()
-	connection, err := NewDirectRPCConnection(context.Background(), common.NodeUrl{Url: configured}, 1, "rest")
+	return redirectTestConnectionTo(t, sites, common.NodeUrl{Url: configured})
+}
+
+// redirectTestConnectionTo is redirectTestConnection for a node url with its own auth config.
+func redirectTestConnectionTo(t *testing.T, sites *redirectSites, nodeURL common.NodeUrl) HTTPDirectRPCDoer {
+	t.Helper()
+	connection, err := NewDirectRPCConnection(context.Background(), nodeURL, 1, "rest")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = connection.Close() })
 	httpConnection, ok := connection.(*HTTPDirectRPCConnection)
@@ -147,6 +163,29 @@ func TestDoHTTPRequest_ARESTReadFollowsARedirectToItsOwnSiteOnly(t *testing.T) {
 		require.Equal(t, http.StatusFound, get(t, doer, "http://gateway.test/h?hops=11", RedirectsSameSite).StatusCode)
 	})
 
+	t.Run("a HEAD follows a redirect to a subdomain of its own", func(t *testing.T) {
+		sites := newRedirectSites(t)
+		doer := redirectTestConnection(t, sites, "http://gateway.test")
+		response, err := doer.DoHTTPRequest(context.Background(), HTTPRequestParams{Method: http.MethodHead, URL: "http://gateway.test/abc?to=http://abc123.gateway.test/abc", Redirects: RedirectsSameSite})
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, response.StatusCode)
+		require.Equal(t, 1, sites.hitsOn("http://abc123.gateway.test"))
+	})
+
+	// A read the spec does not mark stateful can still carry a transaction: a POST follows no
+	// redirect, to its own site either. A 307 would send its body again, a 302 turn it into a GET.
+	for _, status := range []int{http.StatusTemporaryRedirect, http.StatusFound} {
+		t.Run(fmt.Sprintf("a POST read's %d is not followed, to a subdomain of its own either", status), func(t *testing.T) {
+			sites := newRedirectSites(t)
+			doer := redirectTestConnection(t, sites, "http://gateway.test")
+			url := fmt.Sprintf("http://gateway.test/v1/graphql?status=%d&to=http://landed.gateway.test/v1/graphql", status)
+			response, err := doer.DoHTTPRequest(context.Background(), HTTPRequestParams{Method: http.MethodPost, URL: url, Body: []byte(`{"query":"mutation"}`), ContentType: "application/json", Redirects: RedirectsSameSite})
+			require.NoError(t, err)
+			require.Equal(t, status, response.StatusCode, "the redirect is the reply")
+			require.Zero(t, sites.hitsOn("http://landed.gateway.test"), "the place it points to is never asked")
+		})
+	}
+
 	t.Run("a write follows no redirect, to a subdomain of its own either", func(t *testing.T) {
 		sites := newRedirectSites(t)
 		doer := redirectTestConnection(t, sites, "http://gateway.test")
@@ -165,5 +204,45 @@ func TestDoHTTPRequest_ARESTReadFollowsARedirectToItsOwnSiteOnly(t *testing.T) {
 		response := get(t, doer, "http://gateway.test/a?to=http://elsewhere.test/a", RedirectsFollowed)
 		require.Equal(t, http.StatusOK, response.StatusCode)
 		require.Equal(t, 1, sites.hitsOn("http://elsewhere.test"))
+	})
+}
+
+// A followed same-site hop carries what the first request carried: the url's auth headers, which Go's
+// client forwards to the same site, and its auth-query, which the router adds to the hop (MAG-5254).
+// A redirect off the site is not followed, so nothing of the url reaches it.
+func TestDoHTTPRequest_AFollowedHopCarriesTheURLsAuth(t *testing.T) {
+	const query, header = "apikey=queryKEY", "headerKEY"
+	nodeURL := common.NodeUrl{Url: "http://gateway.test", AuthConfig: common.AuthConfig{AuthQuery: query, AuthHeaders: map[string]string{"X-Api-Key": header}}}
+	get := func(t *testing.T, doer HTTPDirectRPCDoer, url string) *HTTPDirectRPCResponse {
+		t.Helper()
+		response, err := doer.DoHTTPRequest(context.Background(), HTTPRequestParams{Method: http.MethodGet, URL: url, Redirects: RedirectsSameSite})
+		require.NoError(t, err)
+		return response
+	}
+
+	t.Run("a subdomain hop gets the auth header and the auth-query", func(t *testing.T) {
+		sites := newRedirectSites(t)
+		doer := redirectTestConnectionTo(t, sites, nodeURL)
+		require.Equal(t, http.StatusOK, get(t, doer, "http://gateway.test/abc?to=http://abc123.gateway.test/abc?page=2").StatusCode)
+		first, hop := sites.lastOn("http://gateway.test"), sites.lastOn("http://abc123.gateway.test")
+		require.NotNil(t, hop)
+		require.Equal(t, "queryKEY", first.URL.Query().Get("apikey"), "the first request")
+		require.Equal(t, header, hop.Header.Get("X-Api-Key"), "the hop gets the auth header")
+		require.Equal(t, "queryKEY", hop.URL.Query().Get("apikey"), "the hop gets the auth-query")
+		require.Equal(t, "2", hop.URL.Query().Get("page"), "beside the redirect's own query")
+	})
+
+	t.Run("a hop whose redirect keeps the auth-query does not get it twice", func(t *testing.T) {
+		sites := newRedirectSites(t)
+		doer := redirectTestConnectionTo(t, sites, nodeURL)
+		require.Equal(t, http.StatusOK, get(t, doer, "http://gateway.test/abc?to=http://abc123.gateway.test/abc?apikey=queryKEY").StatusCode)
+		require.Equal(t, []string{"queryKEY"}, sites.lastOn("http://abc123.gateway.test").URL.Query()["apikey"])
+	})
+
+	t.Run("an off-site redirect reaches nothing", func(t *testing.T) {
+		sites := newRedirectSites(t)
+		doer := redirectTestConnectionTo(t, sites, nodeURL)
+		require.Equal(t, http.StatusFound, get(t, doer, "http://gateway.test/abc?to=http://elsewhere.test/abc").StatusCode)
+		require.Nil(t, sites.lastOn("http://elsewhere.test"), "neither the auth header nor the auth-query leaves the site")
 	})
 }

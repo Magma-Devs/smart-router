@@ -1094,19 +1094,24 @@ The opt-in does not wait on the spec rows' stage, whose go/no-go reads node erro
 these replies; like the rows, it acts only from the bundled specs (`common.RegisterChainPlainText`).
 JSON decoding keeps `"plain_text": []` apart from a missing key, and the merge keeps it on every chain
 that imports the one that declares it (`ErrorsSection.DeclaresPlainText`): a child of an opted-in
-chain is opted in too and cannot undo it, only name more methods. The validator refuses an entry that
+chain is opted in too and can only name more methods, unless it sets `"inherit": false`, which keeps
+its own list only, as it keeps its own rows. The validator refuses an entry that
 is not a `"VERB /path"` or that names no REST api the chain or an import declares
 (`specvalidate.plainTextAPIs`): the list matches a read's method exactly, so a typo would leave the
 read it meant JSON-only.
 
-**Redirects: a read follows its own site's, a write follows none** (Avi, 2026-12-06). A REST read
-follows a redirect to the configured url's own host or a subdomain of it (the hostname, the port
-ignored), http to https allowed and never https to http, up to ten hops
-(`routersession.RedirectsSameSite`). Arweave's gateway answers a read of `/{id}` by redirecting to a
-subdomain of its own, and only the site the operator configured may answer for it. A redirect anywhere
-else is not followed: the url's headers would go with it. A write or a broadcast follows no redirect
-(`RedirectsNever`): following one sends the signed transaction somewhere the operator did not
-configure, or turns a POST into a GET. A redirect the request did not follow ends the attempt with
+**Redirects: a GET or HEAD read follows its own site's, nothing else follows any** (Avi,
+2026-12-06). A REST GET or HEAD read follows a redirect to the configured url's own host or a
+subdomain of it (the hostname, the port ignored), http to https allowed and never https to http, up
+to ten hops (`routersession.RedirectsSameSite`). Arweave's gateway answers a read of `/{id}` by
+redirecting to a subdomain of its own, and only the site the operator configured may answer for it.
+Each followed hop carries the url's auth headers, as Go's client forwards them on a same-site hop,
+and its `auth-query`, which the router adds to the hop as to the first request. A redirect anywhere
+else is not followed: the url's headers would go with it. A write, a broadcast and a read of any
+other method follow no redirect: a read the spec does not mark stateful can still carry a
+transaction (a GraphQL mutation over REST, an unlisted broadcast), and following a redirect sends it
+somewhere the operator did not configure, sends it twice (a 307 or 308), or turns it into a GET
+without its body (a 302 or 303). A redirect the request did not follow ends the attempt with
 no answer (`routersession.ErrRedirectNotFollowed`, `NODE_URL_REFUSED`), on a write as on a read, so
 the write's outcome can read it; it is the upstream's answer, not a router protocol error
 (`isProtocolFailure`).
@@ -1122,9 +1127,12 @@ does not follow`. Nothing of the redirect reaches the client: no `Location`, no 
 poller follows the same rule as a read and fails its poll on a redirect it did not follow, so a url's
 polls and relays agree.
 
-On a path the spec does not list (the relay policy's `UnlistedMethodRefused`), a `404`, `405` or `501`
-ends the request after the first provider, and a `401`, `402` or `403` asks another: that provider
-refuses the router, not the path (`ResultsSummary.HasNodeCapabilityRefusal`).
+On a path the spec does not list (the relay policy's `UnlistedMethodRefused`), a read's `404`, `405`
+or `501` ends the request after the first provider, and every other reply asks another: a `401`,
+`402` or `403` is the provider refusing the router, not the path, and any other status (a `409`, a
+`418`, a reply no row reads) is not the node saying the path isn't there
+(`ResultsSummary.HasNodeCapabilityRefusal`). A broadcast the spec does not list keeps main's rule:
+only a capability refusal ends it, so a `404` from one node does not.
 
 `router-identified-node-error: true` goes only on a reply whose body is a JSON object or array, and
 never on a `401`, `402` or `403` (a `429` is never a node error). A page, plain text or an empty body
@@ -1316,7 +1324,8 @@ form; `TestClassificationOrderKeepsTodaysVerdicts` holds Bitcoin's `-26` fee tex
 **Inheritance.** `DoExpandSpec` merges a chain's `errors` section with its imports' as it merges the
 api collections (`spectypes.MergeErrorsSections`): the chain's new rows first, then each import's rows
 in import order, a replaced row in its parent row's place, a disabled one dropped, a diamond's rows
-once; shapes the same way whatever `inherit` says; `plain_text` adds the imports' methods;
+once; shapes the same way whatever `inherit` says; `plain_text` adds the imports' methods unless
+`inherit` is false;
 `write_rows` is the chain's own. The expanded spec carries the result, a new value: a catalog's
 section never changes. `spectypes.ResolveErrors` gives the same result from unexpanded specs, for the
 validator and the family check. A graph error (two imports defining one id differently, a disabling

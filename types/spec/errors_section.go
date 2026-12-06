@@ -72,7 +72,7 @@ type ErrorsSection struct {
 	// REST read's 2xx as JSON only (DeclaresPlainText, MAG-5254); nil is a section that does not
 	// write it.
 	PlainText []string `json:"plain_text,omitempty"`
-	// Inherit false inherits no rows; the parents' shapes and plain_text still apply. Nil is true.
+	// Inherit false inherits no rows and no plain_text; the parents' shapes still apply. Nil is true.
 	Inherit *bool `json:"inherit,omitempty"`
 
 	// raw is the section as the spec file wrote it; decodeErr is why a section of this

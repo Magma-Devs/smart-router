@@ -290,12 +290,16 @@ const (
 	// RedirectsFollowed follows redirects anywhere, up to Go's own limit (ten requests in all), which
 	// JSON-RPC, Tendermint RPC and GraphQL keep.
 	RedirectsFollowed RedirectPolicy = iota
-	// RedirectsSameSite is a REST read's and the REST poller's (rulebook Part V row 11, MAG-5254):
-	// up to maxSameSiteRedirects hops, each to the configured url's own host or a subdomain of it
-	// (the hostname, the port ignored), http to https allowed and never https to http. A chain's
-	// gateway can answer a read by redirecting to a subdomain of its own (Arweave serves each
-	// transaction's data from a subdomain), and only the site the operator configured may answer for
-	// it: a redirect anywhere else, the url's headers with it, is not followed.
+	// RedirectsSameSite is a REST read's and the REST poller's (rulebook Part V row 11, MAG-5254): a
+	// GET or HEAD follows up to maxSameSiteRedirects hops, each to the configured url's own host or a
+	// subdomain of it (the hostname, the port ignored), http to https allowed and never https to http,
+	// and each hop carries the url's auth-query as the first request did. A chain's gateway can answer
+	// a read by redirecting to a subdomain of its own (Arweave serves each transaction's data from a
+	// subdomain), and only the site the operator configured may answer for it: a redirect anywhere
+	// else, the url's headers with it, is not followed. A request of any other method follows none,
+	// as RedirectsNever: a read the spec does not mark stateful can still carry a transaction (a
+	// GraphQL mutation, an unlisted broadcast), and a 307 or 308 would send it again, a 302 or 303
+	// turn it into a GET without its body.
 	RedirectsSameSite
 	// RedirectsNever is a REST write's and broadcast's: a redirect is never followed. Following it
 	// sends the signed transaction somewhere the operator did not configure, or turns a POST into a GET.
@@ -307,8 +311,15 @@ const (
 // 502 and names no provider and nothing the redirect pointed to.
 var ErrRedirectNotFollowed = errors.New("the url answered with a redirect, which the router does not follow")
 
-// redirectPolicyKey carries a request's RedirectPolicy in its context, for checkRedirect.
+// redirectPolicyKey carries a request's redirectRule in its context, for checkRedirect.
 type redirectPolicyKey struct{}
+
+// redirectRule is what checkRedirect reads of a request: its policy, and the url's auth-query
+// (common.AuthConfig.AuthQuery), which a followed same-site hop carries as the first request did.
+type redirectRule struct {
+	policy    RedirectPolicy
+	authQuery string
+}
 
 // maxFollowedRedirects is how many requests a RedirectsFollowed request may make: Go's own limit.
 const maxFollowedRedirects = 10
@@ -320,21 +331,57 @@ const maxSameSiteRedirects = 10
 // context carries (HTTPRequestParams.Redirects). A redirect it does not follow is the request's reply
 // (http.ErrUseLastResponse).
 func checkRedirect(request *http.Request, via []*http.Request) error {
-	policy, _ := request.Context().Value(redirectPolicyKey{}).(RedirectPolicy)
-	switch policy {
+	rule, _ := request.Context().Value(redirectPolicyKey{}).(redirectRule)
+	switch rule.policy {
 	case RedirectsNever:
 		return http.ErrUseLastResponse
 	case RedirectsSameSite:
 		// via holds every request already made, the first one included: len(via) redirects so far.
-		if len(via) > maxSameSiteRedirects || !sameSite(via[0].URL, request.URL) || downgrades(via[len(via)-1].URL, request.URL) {
+		if !followsRedirects(via[0].Method) || len(via) > maxSameSiteRedirects ||
+			!sameSite(via[0].URL, request.URL) || downgrades(via[len(via)-1].URL, request.URL) {
 			return http.ErrUseLastResponse
 		}
+		withAuthQuery(request.URL, rule.authQuery)
 		return nil
 	}
 	if len(via) >= maxFollowedRedirects {
 		return fmt.Errorf("stopped after %d redirects", maxFollowedRedirects)
 	}
 	return nil
+}
+
+// followsRedirects reports whether a request of method may follow a same-site redirect: a GET or a
+// HEAD, which carry no body a hop could send again or drop.
+func followsRedirects(method string) bool {
+	return method == http.MethodGet || method == http.MethodHead
+}
+
+// withAuthQuery adds the url's auth-query to a followed hop's url, as AuthConfig.AddAuthPath adds it
+// to the first request's, unless the hop already carries each of its keys. Only a same-site hop gets
+// it: no other is followed.
+func withAuthQuery(hop *url.URL, authQuery string) {
+	if authQuery == "" {
+		return
+	}
+	if keys, err := url.ParseQuery(authQuery); err == nil {
+		present := hop.Query()
+		missing := false
+		for key := range keys {
+			if !present.Has(key) {
+				missing = true
+			}
+		}
+		if !missing {
+			return
+		}
+	} else if strings.Contains(hop.RawQuery, authQuery) {
+		return
+	}
+	if hop.RawQuery == "" {
+		hop.RawQuery = authQuery
+	} else {
+		hop.RawQuery += "&" + authQuery
+	}
 }
 
 // sameSite reports whether target's host is configured's host or a subdomain of it, by hostname, the
@@ -1097,7 +1144,7 @@ func (h *HTTPDirectRPCConnection) DoHTTPRequest(
 ) (*HTTPDirectRPCResponse, error) {
 	// Don't return error for 4xx/5xx - client needs the response
 	if params.Redirects != RedirectsFollowed {
-		ctx = context.WithValue(ctx, redirectPolicyKey{}, params.Redirects)
+		ctx = context.WithValue(ctx, redirectPolicyKey{}, redirectRule{policy: params.Redirects, authQuery: h.nodeUrl.AuthConfig.AuthQuery})
 	}
 	return h.do(ctx, params.Method, params.URL, params.Body, params.ContentType, params.Headers)
 }

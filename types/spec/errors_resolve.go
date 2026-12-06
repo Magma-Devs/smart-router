@@ -60,7 +60,9 @@ type ParentErrors struct {
 //   - Shapes the same way, whatever "inherit" says: an opted-out chain still reads its replies as its
 //     imports do (§2.1).
 //   - plain_text: the spec's methods, then each import's new ones. A list any of them writes, an
-//     empty one included, stays a list (DeclaresPlainText): the opt-in is inherited, as the methods are.
+//     empty one included, stays a list (DeclaresPlainText): the opt-in is inherited, as the methods
+//     are. "inherit": false keeps the spec's own list only, as it keeps the spec's own rows, so a
+//     child that opts out of its imports' rows does not take their opt-in either (MAG-5254).
 //   - write_rows: the spec's own; never inherited (§2.1).
 //
 // It is nil when neither the spec nor any import has a section: the chain has no rows to lose. A
@@ -109,6 +111,9 @@ func MergeErrorsSections(index string, own *ErrorsSection, parents []ParentError
 		}
 		parentRows = append(parentRows, parent.Section.Rows)
 		parentShapes = append(parentShapes, parent.Section.Shapes)
+		if !inherits {
+			continue
+		}
 		merged.PlainText = declaredPlainText(merged.PlainText, parent.Section.PlainText)
 		for _, method := range parent.Section.PlainText {
 			if !containsString(merged.PlainText, method) {
