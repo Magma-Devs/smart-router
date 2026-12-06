@@ -795,7 +795,11 @@ the registry does not read as a gateway's), or a REST JSON body. Such a fault co
 another provider only when `--disable-batch-request-retry` is false. Counted at once, as before: a
 write, the router's own health check, a gRPC fault (an `INTERNAL` is reconciled per request by
 provider name instead, below), and a fault read from anything else (a page, a text body, a 502 or a
-504, a transport failure).
+504, a transport failure). A read whose failures are all such held faults makes one attempt past the
+retry budget, its deciding attempt, when a provider it has not asked could take it and none of its
+attempts is still out: to the backup tier when it has asked primaries only (`relaypolicy`,
+`DecisionReasonDecidingAttempt`). Its answer counts the held faults. The client waits one attempt
+window for it; it then runs on after the read to its own budget, at most one at a provider at a time.
 
 **Order is the contract.** Rows run specific-to-general: what the node *said*, then what status it
 used. A status code is the fallback, never the specialisation. The reverse order silently
