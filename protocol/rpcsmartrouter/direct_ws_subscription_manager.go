@@ -323,6 +323,11 @@ type DirectWSSubscriptionManager struct {
 	// Guarded by lock.
 	opening map[string]int
 
+	// routerStopping is the Done channel of the context Start was given, which the router's stop
+	// cancels and the listener closes its connections on. Nil, never ready, on a manager that was
+	// not started. Guarded by lock.
+	routerStopping <-chan struct{}
+
 	lock sync.RWMutex
 }
 
@@ -451,6 +456,9 @@ func (dwsm *DirectWSSubscriptionManager) SetEndpoints(wsEndpoints, wsBackupEndpo
 // Start starts the background cleanup goroutine for the DirectWSSubscriptionManager.
 // This should be called once after creating the manager.
 func (dwsm *DirectWSSubscriptionManager) Start(ctx context.Context) {
+	dwsm.lock.Lock()
+	dwsm.routerStopping = ctx.Done()
+	dwsm.lock.Unlock()
 	go dwsm.cleanupStaleSubscriptions(ctx)
 	utils.FormatInfo("DirectWS: started subscription manager",
 		utils.LogAttr("chainID", dwsm.chainID),
@@ -1753,7 +1761,7 @@ func (dwsm *DirectWSSubscriptionManager) UnsubscribeAll(
 	// An unsubscribe-all request is a request a client waits on, and its listener hands its record
 	// of what was done upstream on the context (chainlib.WithSubscriptionUpstream). The call a
 	// connection makes as it closes answers no request and hands none.
-	endReason := subscriptionEndConnectionClosed
+	endReason := dwsm.connectionEndReasonLocked()
 	if chainlib.SubscriptionUpstreamFrom(ctx) != nil {
 		endReason = subscriptionEndClientUnsubscribed
 	}
@@ -2672,7 +2680,7 @@ func (dwsm *DirectWSSubscriptionManager) handleClientDisconnect(
 	defer dwsm.lock.Unlock()
 
 	if activeSub, found := dwsm.activeSubscriptions[hashedParams]; found {
-		activeSub.noteEndLocked(clientKey, subscriptionEndConnectionClosed)
+		activeSub.noteEndLocked(clientKey, dwsm.connectionEndReasonLocked())
 		dwsm.detachClientLocked(hashedParams, activeSub, clientKey, true)
 	}
 }

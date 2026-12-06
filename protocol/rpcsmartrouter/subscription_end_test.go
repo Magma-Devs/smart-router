@@ -5,16 +5,24 @@ import (
 	"context"
 	"encoding/json"
 	"net/url"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
+	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils"
+	"github.com/magma-Devs/smart-router/utils/rand"
 	zerolog "github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 )
@@ -260,6 +268,178 @@ func TestSubscriptionEnd_RouterShutdown(t *testing.T) {
 
 	for _, event := range subscriptionEnds(t, read, 2) {
 		require.Equal(t, "router_shutdown", event["end_reason"])
+	}
+}
+
+// requireSocketClosedWith reads a client socket to its close frame, past any push still on its way.
+func requireSocketClosedWith(t *testing.T, client *websocket.Conn, code int) {
+	t.Helper()
+	for {
+		_ = client.SetReadDeadline(time.Now().Add(10 * time.Second))
+		_, _, err := client.ReadMessage()
+		if err == nil {
+			continue
+		}
+		var closeErr *websocket.CloseError
+		require.ErrorAs(t, err, &closeErr, "the socket ended without a close frame")
+		require.Equal(t, code, closeErr.Code)
+		return
+	}
+}
+
+// startedIngress serves a manager behind the real JSON-RPC listener the way the router wires the
+// two: the manager is started on the context the listener serves under, the one a stop cancels.
+func startedIngress(t *testing.T) (manager *DirectWSSubscriptionManager, listener *chainlib.JsonRPCChainListener, client *websocket.Conn, stop context.CancelFunc) {
+	t.Helper()
+	srv := newMockSubscriptionServer()
+	srv.messageInterval = time.Hour
+	t.Cleanup(srv.Close)
+	manager = newRelayEndSubscriptionManager(t, "ETH1", srv.URL())
+	routerCtx, stop := context.WithCancel(context.Background())
+	t.Cleanup(stop)
+	manager.Start(routerCtx)
+	listener, client = dialIngressUnder(routerCtx, t, manager)
+	return manager, listener, client, stop
+}
+
+// The router stops in the order RPCSmartRouter.Stop finds it in: the context the listeners serve
+// under is cancelled first, so each connection closes with 1001 and hands its subscriptions back
+// while the listener drains, and the manager closes afterwards with no client left on it.
+func TestSubscriptionEnd_RouterStopDrainsTheListenerFirst(t *testing.T) {
+	read := captureSubscriptionEnds(t)
+	manager, listener, client, stop := startedIngress(t)
+	subscribeOverSocket(t, client, 1, "newHeads")
+
+	stop()
+	requireSocketClosedWith(t, client, websocket.CloseGoingAway)
+	drainCtx, cancelDrain := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelDrain()
+	require.NoError(t, listener.Shutdown(drainCtx))
+
+	// Read before the manager closes: the drain alone ended the subscription.
+	event := subscriptionEnds(t, read, 1)[0]
+	require.Equal(t, "router_shutdown", event["end_reason"])
+	require.Equal(t, "node-ws", event["upstream"])
+
+	manager.Close()
+	subscriptionEnds(t, read, 1)
+}
+
+// The same stop on an endpoint the router wired itself (CreateSmartRouterEndpoint): the manager it
+// started and the listener it serves read one context, so the subscription of a connection the stop
+// closed ends router_shutdown while the listener drains, before the manager closes.
+func TestSubscriptionEnd_RouterStopOnABootedEndpoint(t *testing.T) {
+	rand.InitRandomSeed()
+	shortenRetryIntervals(t)
+	node := newRippledLikeNode(t, 100000)
+	specPath := filepath.Join(t.TempDir(), "ripple.json")
+	require.NoError(t, os.WriteFile(specPath, []byte(xrplTestSpec), 0o600))
+
+	routerCtx, stop := context.WithCancel(context.Background())
+	t.Cleanup(stop)
+	rpsr := createTestRPCSmartRouter()
+	rpsr.reverifyInputs = make(map[string]*chainReverifyInputs)
+	endpoint := &routersession.RPCEndpoint{ChainID: "XRPT", ApiInterface: spectypes.APIInterfaceJsonRPC, NetworkAddress: "127.0.0.1:0"}
+	metricsManager := metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{})
+	logs, err := metrics.NewRPCConsumerLogs(metricsManager, nil, nil)
+	require.NoError(t, err)
+	options := &rpcSmartRouterStartOptions{
+		rpcEndpoints: []*routersession.RPCEndpoint{endpoint},
+		strategy:     provideroptimizer.StrategyBalanced,
+		cmdFlags:     common.ConsumerCmdFlags{StaticSpecPaths: []string{specPath}},
+		staticProvidersList: []*routersession.RPCStaticProviderEndpoint{{
+			Name: "node-a", ChainID: "XRPT", ApiInterface: spectypes.APIInterfaceJsonRPC,
+			NodeUrls: []common.NodeUrl{{Url: node.URL}, {Url: "ws" + strings.TrimPrefix(node.URL, "http")}},
+		}},
+	}
+	require.NoError(t, rpsr.CreateSmartRouterEndpoint(routerCtx, endpoint, make(chan error, 1), &common.SafeSyncMap[string, *provideroptimizer.ProviderOptimizer]{},
+		map[string]*sync.Mutex{"XRPT": {}}, options, "test-router", logs, nil, metricsManager, nil))
+	rpsr.mu.Lock()
+	server := rpsr.rpcServers[endpoint.Key()]
+	rpsr.mu.Unlock()
+	require.NotNil(t, server)
+	manager, isDirect := server.wsSubscriptionManager.(*DirectWSSubscriptionManager)
+	require.True(t, isDirect, "an endpoint with a websocket url gets the direct subscription manager")
+	t.Cleanup(manager.Close)
+	require.Eventually(t, func() bool { return server.GetListeningAddress() != "" }, 5*time.Second, time.Millisecond)
+
+	read := captureSubscriptionEnds(t)
+	client, _, err := websocket.DefaultDialer.Dial("ws://"+server.GetListeningAddress()+"/ws", nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+	require.NoError(t, client.WriteMessage(websocket.TextMessage, []byte(`{"jsonrpc":"2.0","id":1,"method":"subscribe","params":[{"streams":["ledger"]}]}`)))
+	_ = client.SetReadDeadline(time.Now().Add(10 * time.Second))
+	_, ack, err := client.ReadMessage()
+	require.NoError(t, err)
+	require.Contains(t, string(ack), `"result"`, "the subscribe is acknowledged")
+
+	stop()
+	requireSocketClosedWith(t, client, websocket.CloseGoingAway)
+	drainCtx, cancelDrain := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelDrain()
+	require.NoError(t, server.chainListener.Shutdown(drainCtx))
+
+	event := subscriptionEnds(t, read, 1)[0]
+	require.Equal(t, "router_shutdown", event["end_reason"])
+	require.Equal(t, "XRPT", event["chain"])
+	require.Equal(t, "subscribe", event["method"])
+	require.Equal(t, "node-a", event["upstream"])
+
+	manager.Close()
+	subscriptionEnds(t, read, 1)
+}
+
+// A client that closes its own socket on a router that is not stopping is its connection closing.
+func TestSubscriptionEnd_ClientClosesItsSocketOnARunningRouter(t *testing.T) {
+	read := captureSubscriptionEnds(t)
+	_, _, client, _ := startedIngress(t)
+	subscribeOverSocket(t, client, 1, "newHeads")
+
+	require.NoError(t, client.Close())
+
+	require.Equal(t, "connection_closed", subscriptionEnds(t, read, 1)[0]["end_reason"])
+}
+
+// A started manager names a closing connection by whether the router is stopping, on both paths a
+// closing connection takes; a request the client sends is the client's own on a stopping router too.
+func TestSubscriptionEnd_ClosingConnectionOnAStartedManager(t *testing.T) {
+	teardown := func(h *releaseHarness, sub subscription) { h.connectionClosed(sub) }
+	contextEnds := func(_ *releaseHarness, sub subscription) { sub.disconnect() }
+	unsubscribe := func(h *releaseHarness, sub subscription) { h.unsubscribe(sub) }
+	unsubscribeAll := func(h *releaseHarness, sub subscription) {
+		require.NoError(h.t, h.manager.UnsubscribeAll(chainlib.WithSubscriptionUpstream(sub.ctx), "dapp", "10.0.0.1", sub.uid, nil))
+	}
+	cases := []struct {
+		name     string
+		stopping bool
+		end      func(h *releaseHarness, sub subscription)
+		want     string
+	}{
+		{"the connection's teardown on a running router", false, teardown, "connection_closed"},
+		{"the connection's context on a running router", false, contextEnds, "connection_closed"},
+		{"the connection's teardown on a stopping router", true, teardown, "router_shutdown"},
+		{"the connection's context on a stopping router", true, contextEnds, "router_shutdown"},
+		{"an unsubscribe on a stopping router", true, unsubscribe, "client_unsubscribed"},
+		{"an unsubscribe-all request on a stopping router", true, unsubscribeAll, "client_unsubscribed"},
+	}
+	for tcIndex, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			read := captureSubscriptionEnds(t)
+			h := namedReleaseHarness(t)
+			routerCtx, stop := context.WithCancel(context.Background())
+			t.Cleanup(stop)
+			h.manager.Start(routerCtx)
+			sub := h.subscribe("ws-1")
+
+			if tc.stopping {
+				stop()
+			}
+			tc.end(h, sub)
+			require.Equal(t, tc.want, subscriptionEnds(t, read, 1)[0]["end_reason"], "tc #%d", tcIndex)
+
+			h.manager.Close()
+			subscriptionEnds(t, read, 1)
+		})
 	}
 }
 

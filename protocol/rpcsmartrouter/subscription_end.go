@@ -33,7 +33,8 @@ const (
 	subscriptionEndUpstreamLost = "upstream_lost"
 	// A write subscription's upstream dropped; a write is ended, never restored (endWriteSubscription).
 	subscriptionEndWriteEnded = "write_ended"
-	// The router shut down (Close).
+	// The router is stopping: the client's connection ended once the router was told to stop
+	// (connectionEndReasonLocked), or the client was still attached when the manager closed (Close).
 	subscriptionEndRouterShutdown = "router_shutdown"
 	// The subscription was torn down with the client still on it and no reason above noted: the
 	// periodic sweep finding it cancelled, or its listener stopping.
@@ -169,6 +170,19 @@ func (s *directActiveSubscription) reportClientEndLocked(clientKey string) {
 	}
 	if s.onClientEnd != nil {
 		s.onClientEnd(client, reason)
+	}
+}
+
+// connectionEndReasonLocked is why a client whose connection is over leaves its subscriptions:
+// router_shutdown once the router is told to stop, connection_closed until then. The stop closes a
+// connection only after the listener reads this same channel as closed, so the subscriptions of a
+// connection the stop closed never read it as open. Caller holds dwsm.lock.
+func (dwsm *DirectWSSubscriptionManager) connectionEndReasonLocked() string {
+	select {
+	case <-dwsm.routerStopping:
+		return subscriptionEndRouterShutdown
+	default:
+		return subscriptionEndConnectionClosed
 	}
 }
 
