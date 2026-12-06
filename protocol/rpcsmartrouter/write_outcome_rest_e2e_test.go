@@ -481,10 +481,11 @@ func TestRESTWrite_AChainClaimedVerdictIsForwardedOnlyWhenNoCopyMayHaveRun(t *te
 	})
 }
 
-// A REST write copy that failed with no reply was not sent only on the transport's proof, read from
-// the error's type (MAG-5256): a dial that failed before a connection opened, or a DNS failure. An
-// error classified from its text, or a network unreachable on a connection that was already open,
-// may have run. A JSON-RPC write still reads such copies by protocolErrorEvidence, which takes the
+// A REST write copy that failed with no reply was not sent only on the transport's proof that the
+// server never received it (MAG-5256): a dial that failed before a connection opened or a DNS
+// failure, read from the error's type, or Go's HTTP/2 transport refusing a stream above the server's
+// GOAWAY (MAG-5487). An error classified from any other text, or a network unreachable on a
+// connection that was already open, may have run. A JSON-RPC write still reads such copies by protocolErrorEvidence, which takes the
 // text's classification.
 func TestRESTTransportEvidence(t *testing.T) {
 	for _, c := range []struct {
@@ -499,6 +500,12 @@ func TestRESTTransportEvidence(t *testing.T) {
 		{"connection refused, known from text alone", errors.New(`Post "http://node.example": dial tcp: connection refused`), copyMayHaveRun},
 		{"a dial that timed out", &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded}, copyMayHaveRun},
 		{"a connection reset", &net.OpError{Op: "read", Net: "tcp", Err: os.NewSyscallError("read", syscall.ECONNRESET)}, copyMayHaveRun},
+		// Go's HTTP/2 transport's own words for a stream above the GOAWAY's last stream id, which the
+		// server never received (MAG-5487), and for a stream it took and then reset or cut off.
+		{"a GOAWAY for a stream the server never received", errors.New(`Post "https://node.example/": http2: Transport received GOAWAY from server ErrCode:ENHANCE_YOUR_CALM`), copyNotSent},
+		{"a GOAWAY that closed the connection with the stream in flight", errors.New(`Post "https://node.example/": http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=ENHANCE_YOUR_CALM, debug=""`), copyMayHaveRun},
+		{"a stream reset to slow down", errors.New(`Post "https://node.example/": stream error: stream ID 3; ENHANCE_YOUR_CALM; received from peer`), copyMayHaveRun},
+		{"a throttle with no status", common.StatusCodeError429, copyMayHaveRun},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			protocolError := relaycore.RelayError{Err: c.err, RouterError: common.DetectConnectionError(c.err)}

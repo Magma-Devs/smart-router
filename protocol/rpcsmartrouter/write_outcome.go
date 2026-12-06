@@ -389,14 +389,30 @@ func protocolErrorEvidence(protocolError relaycore.RelayError) copyEvidence {
 }
 
 // restTransportEvidence reads a REST write copy that failed with no reply from its upstream. It was
-// not sent only on proof that no byte of it left the router: the router gave up on it before sending
-// it (requestNeverSent), or its dialer failed before a connection opened (writeCopyNotSent, read from
-// the error's type: a refused connection, an unreachable network or host, a DNS failure, a proxy's
-// dial). Anything else may have run: a timeout, a cut connection, and an error classified from its
-// text alone, such as "connection refused" with no dial behind it or a network unreachable on a
-// connection that was already open. A JSON-RPC write still reads its copies by protocolErrorEvidence.
+// not sent only on proof that the server never received it:
+//
+//   - the router gave up on it before sending it (requestNeverSent);
+//   - its dialer failed before a connection opened (writeCopyNotSent, read from the error's type: a
+//     refused connection, an unreachable network or host, a DNS failure, a proxy's dial);
+//   - Go's HTTP/2 transport refused its stream as one above the last stream id of the server's GOAWAY
+//     with ENHANCE_YOUR_CALM, a stream the server did not process (RFC 9113 section 6.8; MAG-5487).
+//     common.DetectConnectionError reads it from the transport's own error, never from a node's
+//     reply, as a rate refusal that did not reach the node, the proof protocolErrorEvidence takes.
+//
+// Anything else may have run: a throttle with no status to read, a timeout, a cut connection, a
+// stream reset or a GOAWAY that closed the connection with the stream in flight, and an error
+// classified from its text alone, such as "connection refused" with no dial behind it or a network
+// unreachable on a connection that was already open. A JSON-RPC write still reads its copies by
+// protocolErrorEvidence.
 func restTransportEvidence(protocolError relaycore.RelayError) copyEvidence {
-	if requestNeverSent(protocolError.Err) || writeCopyNotSent(protocolError.Err) {
+	err := protocolError.Err
+	if errors.Is(err, common.StatusCodeError429) {
+		return copyMayHaveRun
+	}
+	if requestNeverSent(err) || writeCopyNotSent(err) {
+		return copyNotSent
+	}
+	if refusal := common.DetectConnectionError(err); refusal.IsRateLimited() && !refusal.MayHaveReachedNode {
 		return copyNotSent
 	}
 	return copyMayHaveRun
