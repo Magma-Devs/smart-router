@@ -2186,8 +2186,8 @@ func (csm *ConsumerSessionManager) GetSessions(ctx context.Context, wantedProvid
 
 	// A pool emptied by the caller's own router-providers-block is the caller's doing, not a router with
 	// no provider for the request: it is marked ProvidersBlockedByCallerError (MAG-5255), with the
-	// error's text unchanged. A pinned refusal keeps its own error. relayRoute is set below; the
-	// deferred check reads it then.
+	// error's text unchanged. A pinned refusal keeps its own error. The deferred check reads relayRoute,
+	// set above from opts, when GetSessions returns.
 	defer func() {
 		if errors.Is(errRet, PairingListEmptyError) && !errors.Is(errRet, SelectedProviderUnavailableError) &&
 			!errors.Is(errRet, SelectedProviderAlreadyFailedError) &&

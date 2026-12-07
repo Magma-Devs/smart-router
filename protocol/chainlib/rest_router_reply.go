@@ -140,7 +140,7 @@ func restRefusal(err error) (reply restRouterReply, ok bool) {
 	case errors.Is(err, ErrInvalidCrossValidationHeaders):
 		return refused("The cross-validation headers cannot be used: send router-cross-validation-max-participants and router-cross-validation-agreement-threshold together, as positive integers, the threshold no greater than the participants.")
 	case errors.Is(err, routersession.ProvidersBlockedByCallerError):
-		return refused("The request's router-providers-block excludes every provider of this router.")
+		return refused("The request's router-providers-block excludes every provider that could serve this request.")
 	}
 	return restRouterReply{}, false
 }
