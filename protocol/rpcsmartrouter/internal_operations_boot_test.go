@@ -146,7 +146,9 @@ func startInternalOpsNode(t *testing.T) (nodeURL common.NodeUrl, clientCalls *at
 	require.NoError(t, err)
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(server.Stop)
-	return common.NodeUrl{Url: "grpc://" + listener.Addr().String(), GrpcConfig: common.GrpcConfig{AllowInsecure: true}}, clientCalls
+	// The connection's resolver remembers what the node does not describe for one reflection-timeout,
+	// which outlasts the boot test below.
+	return common.NodeUrl{Url: "grpc://" + listener.Addr().String(), GrpcConfig: common.GrpcConfig{AllowInsecure: true, ReflectionTimeout: 20 * time.Second}}, clientCalls
 }
 
 // callBinary sends a client's request for method through the router's gRPC listener, as its wire
@@ -167,11 +169,18 @@ func callBinary(t *testing.T, server *RPCSmartRouterServer, method string) error
 //   - the warm-up sweep counts as a successful reflection operation;
 //   - a lookup by the chain's subscription stream pool counts as one reflection operation;
 //   - a client request whose method the node's reflection answers NotFound for is one unread block,
-//     not_in_snapshot, and the node's answer counts as a successful reflection operation;
+//     not_in_snapshot, and its snapshot's lookup of the method is one successful reflection
+//     operation: the node answered;
 //   - a client request whose method's lookup the node fails is one unread block,
-//     upstream_lookup_failed, and a failed reflection operation. The request is still served: a
-//     binary body goes to the node without a definition. It is one client request, not a failed
-//     one, and the failed lookup inside it moves no client failure counter.
+//     upstream_lookup_failed, and its snapshot's lookup is one failed reflection operation. The
+//     request is still served: a binary body goes to the node without a definition. It is one
+//     client request, not a failed one, and the failed lookup inside it moves no client failure
+//     counter.
+//
+// A served binary request also starts a lookup of its method's service by the connection's
+// resolver, in the background (grpcMethodIsServerStreaming). The test has the resolver learn first
+// that the node describes neither service, so those lookups are answered from its memory and send
+// the node nothing, and the counts across each request are its snapshot's lookup alone.
 func TestBoot_InternalOperationsAndUnreadBlocksAreCounted_MAG4563(t *testing.T) {
 	chain := fmt.Sprintf("GRPCOPS%d", internalOpsRuns.Add(1))
 	node, clientCalls := startInternalOpsNode(t)
@@ -221,6 +230,19 @@ func TestBoot_InternalOperationsAndUnreadBlocksAreCounted_MAG4563(t *testing.T) 
 	require.Equal(t, succeeded+1, reflectionOps("success"), "the pool's lookup is one operation, which the node answered")
 	require.Equal(t, failed, reflectionOps("failed"))
 
+	// The connection's resolver learns the node describes neither service: one lookup, which the
+	// node answered NotFound. Its service list, read by the warm-up, leaves both out, and after one
+	// lookup of a service it leaves out the resolver answers the rest from it (rememberedNotDescribed).
+	succeeded, failed = reflectionOps("success"), reflectionOps("failed")
+	_, err = connectionAt(t, server, node.Url).ResolveMethodDescriptor(ctx, internalOpsUndescribedMethod)
+	require.Error(t, err, "premise: the node does not describe the service")
+	require.Equal(t, succeeded+1, reflectionOps("success"), "the resolver's lookup is one operation, which the node answered")
+	require.Equal(t, failed, reflectionOps("failed"))
+	_, err = connectionAt(t, server, node.Url).ResolveMethodDescriptor(ctx, internalOpsRefusedMethod)
+	require.Error(t, err, "premise: answered from the resolver's memory")
+	require.Equal(t, succeeded+1, reflectionOps("success"), "premise: the resolver answers from its memory, sending the node nothing")
+	require.Equal(t, failed, reflectionOps("failed"))
+
 	captured := captureCountedErrors(t)
 	requests, requestsFailed := gatherCounter(t, "smartrouter_customer_requests_total", byChain), gatherCounter(t, "smartrouter_customer_requests_failed_total", byChain)
 
@@ -233,19 +255,20 @@ func TestBoot_InternalOperationsAndUnreadBlocksAreCounted_MAG4563(t *testing.T) 
 	require.Equal(t, before[dyncodec.UnreadBlockNotInSnapshot]+1, after[dyncodec.UnreadBlockNotInSnapshot], "one unread block, not in the snapshot")
 	require.Equal(t, before[dyncodec.UnreadBlockNoSnapshot], after[dyncodec.UnreadBlockNoSnapshot])
 	require.Equal(t, before[dyncodec.UnreadBlockUpstreamLookupFailed], after[dyncodec.UnreadBlockUpstreamLookupFailed])
-	require.Greater(t, reflectionOps("success"), succeeded, "the snapshot's lookup tried the node, which answered NotFound")
+	require.Equal(t, succeeded+1, reflectionOps("success"), "the snapshot's lookup of the method is one operation, which the node answered NotFound")
 	require.Equal(t, failed, reflectionOps("failed"), "an answered NotFound is no failed operation")
 
 	// (d) A client request for a method whose lookup the node fails.
 	before = unreadByReason()
-	failed = reflectionOps("failed")
+	succeeded, failed = reflectionOps("success"), reflectionOps("failed")
 	require.NoError(t, callBinary(t, server, internalOpsRefusedMethod), "served without a definition")
 	require.Equal(t, int32(2), clientCalls.Load())
 	after = unreadByReason()
 	require.Equal(t, before[dyncodec.UnreadBlockUpstreamLookupFailed]+1, after[dyncodec.UnreadBlockUpstreamLookupFailed], "one unread block, its lookup failed")
 	require.Equal(t, before[dyncodec.UnreadBlockNoSnapshot], after[dyncodec.UnreadBlockNoSnapshot])
 	require.Equal(t, before[dyncodec.UnreadBlockNotInSnapshot], after[dyncodec.UnreadBlockNotInSnapshot])
-	require.Greater(t, reflectionOps("failed"), failed, "premise: the request's lookup failed, and counted as the router's own")
+	require.Equal(t, failed+1, reflectionOps("failed"), "the snapshot's lookup of the method is one operation, which the node failed")
+	require.Equal(t, succeeded, reflectionOps("success"))
 
 	// Two client requests, both served: neither is a failed one, and the failed lookup inside the
 	// second is no client attempt or request error.
