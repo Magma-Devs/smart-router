@@ -522,10 +522,12 @@ type GRPCDirectRPCConnection struct {
 	// and must be set before the first request.
 	newConnector grpcConnectorFactory
 
-	// onReflection, when set, is told how each reflection session this connection runs on its
+	// onReflection, when set, is told how each reflection session this connection tries on its
 	// node ended: the warm-up sweep, a snapshot read, a lookup of a name the snapshot lacks, and
-	// each resolver lookup. A session that asked the node nothing (a protoset answered, or no
-	// connection) is not told. It feeds the router's internal-operations metric (MAG-4563).
+	// each resolver lookup. It is told nil when the node answered every request the session sent
+	// it, and the first it did not answer otherwise (reflectionTrailers.failed). A session that
+	// tried to send the node nothing (a protoset answered, or no connection) is not told. It feeds
+	// the router's internal-operations metric (MAG-4563).
 	onReflection atomic.Pointer[func(error)]
 }
 
@@ -536,16 +538,21 @@ func (g *GRPCDirectRPCConnection) SetChainDescriptors(chain *ChainDescriptors, s
 	g.resolver.SetChainDescriptors(chain, share)
 }
 
-// SetReflectionObserver sets the function told how each reflection session that asked the node
-// ended.
+// SetReflectionObserver sets the function told how each reflection session that tried to send
+// the node a request ended: nil when the node answered (reflectionFailure), the error otherwise.
 func (g *GRPCDirectRPCConnection) SetReflectionObserver(observe func(error)) {
 	g.onReflection.Store(&observe)
 	g.resolver.SetLookupObserver(observe)
 }
 
-func (g *GRPCDirectRPCConnection) observeReflection(err error) {
+// observeReflection tells the reflection observer how session ended, once it tried to send the
+// node a request.
+func (g *GRPCDirectRPCConnection) observeReflection(session *reflectionTrailers) {
+	if !session.attempted() {
+		return
+	}
 	if observe := g.onReflection.Load(); observe != nil && *observe != nil {
-		(*observe)(err)
+		(*observe)(session.failed())
 	}
 }
 
@@ -1693,12 +1700,13 @@ func (g *GRPCDirectRPCConnection) warmDescriptorCache() {
 	session := &reflectionTrailers{ClientConnInterface: conn}
 	cl := grpcreflect.NewClientAuto(ctx, session)
 	defer cl.Reset()
+	// The sweep is one session, counted once as the router's own request when it ends (MAG-4563):
+	// failed when the node did not answer one of the requests it was sent (the service list, a
+	// service's lookup, the snapshot's own reads), or the budget ended the sweep before its snapshot.
+	defer g.observeReflection(session)
+	node := session.node(cl)
 
-	services, err := cl.ListServices()
-	// The sweep is one session, counted once as the router's own request (MAG-4563).
-	if session.opened() {
-		g.observeReflection(err)
-	}
+	services, err := node.ListServices()
 	if err != nil {
 		// Not an error: a node that does not serve reflection is a supported
 		// configuration ("file"/"hybrid" with a protoset), and one that is merely
@@ -1711,7 +1719,7 @@ func (g *GRPCDirectRPCConnection) warmDescriptorCache() {
 	// The node's own list answers, for one reflection-timeout, every service it does not list.
 	g.resolver.noteServiceList(services)
 
-	descriptorSource, err := rpcInterfaceMessages.DescriptorSourceForGrpcConfig(&g.nodeUrl.GrpcConfig, rpcInterfaceMessages.DescriptorSourceFromServer(cl))
+	descriptorSource, err := rpcInterfaceMessages.DescriptorSourceForGrpcConfig(&g.nodeUrl.GrpcConfig, node)
 	if err != nil {
 		return
 	}
@@ -1769,9 +1777,12 @@ func (g *GRPCDirectRPCConnection) warmDescriptorCache() {
 		utils.LogAttr("duration", time.Since(started)),
 		utils.LogAttr("endpoint", g.logName()))
 
-	if ctx.Err() == nil {
-		g.keepWarmSnapshot(descriptorSource)
+	if err := ctx.Err(); err != nil {
+		// The budget, or the connection's closing, ended the sweep before its snapshot.
+		session.note(err)
+		return
 	}
+	g.keepWarmSnapshot(descriptorSource)
 }
 
 // warmBudgetSpent reports whether the warm-up's budget has run out: ctx is done, or its
@@ -2098,8 +2109,9 @@ func (g *GRPCDirectRPCConnection) lookupReflectionSymbol(ctx context.Context, na
 // withDescriptorSource runs use on one session of the node's configured descriptor
 // source over a pooled client. The session ends with ctx or the connection, and
 // never dials: it needs a connection a relay or prewarm has initialized. A session
-// that asked the node is told to the reflection observer with how it ended (MAG-4563).
-func (g *GRPCDirectRPCConnection) withDescriptorSource(ctx context.Context, use func(grpcurl.DescriptorSource) error) (err error) {
+// that tried to send the node a request is told to the reflection observer with how
+// it ended (MAG-4563).
+func (g *GRPCDirectRPCConnection) withDescriptorSource(ctx context.Context, use func(grpcurl.DescriptorSource) error) error {
 	if !g.initialized.Load() {
 		return errNotInitialized
 	}
@@ -2122,12 +2134,8 @@ func (g *GRPCDirectRPCConnection) withDescriptorSource(ctx context.Context, use 
 	session := &reflectionTrailers{ClientConnInterface: conn}
 	cl := grpcreflect.NewClientAuto(ctx, session)
 	defer cl.Reset()
-	defer func() {
-		if session.opened() {
-			g.observeReflection(err)
-		}
-	}()
-	source, err := rpcInterfaceMessages.DescriptorSourceForGrpcConfig(&g.nodeUrl.GrpcConfig, rpcInterfaceMessages.DescriptorSourceFromServer(cl))
+	defer g.observeReflection(session)
+	source, err := rpcInterfaceMessages.DescriptorSourceForGrpcConfig(&g.nodeUrl.GrpcConfig, session.node(cl))
 	if err != nil {
 		return err
 	}
