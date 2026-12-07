@@ -503,6 +503,19 @@ func (apil *GrpcChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 				reply := grpcRouterReply{code: codes.Unimplemented, message: message, routerError: RouterReplyRequestRefused}
 				return nil, replyMetadata, nil, reply.err(msgSeed, replyMetadata)
 			}
+			if errors.Is(err, common.APINotSupportedError) {
+				// A call on a chain spec that serves nothing on gRPC: the spec is switched off as a
+				// whole ("enabled": false), or its gRPC collection is and the spec does not list the
+				// method. The parser then holds no collection for the call, so its parse fails
+				// (getApiCollection) before any provider is picked, and nothing is sent. The router
+				// does not serve the method (D13): it is refused as the call gate refuses a method
+				// the spec switches off (refuseUnservedCall), UNIMPLEMENTED, REQUEST_REFUSED, with
+				// the gate's sentence, in masked builds too.
+				message := switchedOffGRPCMethodMessage
+				apil.logger.LogRequestAndResponse("grpc in/out", true, method, relayBodyForLog(string(reqBody), cmdFlags.DebugRelays), "", message, msgSeed, time.Since(startTime), err)
+				reply := grpcRouterReply{code: codes.Unimplemented, message: message, routerError: RouterReplyRequestRefused}
+				return nil, replyMetadata, nil, reply.err(msgSeed, replyMetadata)
+			}
 			if errors.Is(err, common.GRPCMethodNotDescribedError) {
 				// A JSON request every provider asked said it does not describe reached no node
 				// (MAG-5134): UNIMPLEMENTED, as a binary call to the method gets from the node, with one
@@ -666,7 +679,8 @@ func requestGUID(ctx *context.Context) uint64 {
 }
 
 // switchedOffGRPCMethodMessage is the whole sentence a caller gets for a method the chain spec
-// switched off, with status UNIMPLEMENTED.
+// switched off, and for a call on a spec that serves nothing on gRPC (Serve), with status
+// UNIMPLEMENTED.
 const switchedOffGRPCMethodMessage = "The router does not serve this method"
 
 // methodIsWrite reports whether the chain spec sends a call to method to every provider

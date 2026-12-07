@@ -2,6 +2,7 @@ package rpcsmartrouter
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"strings"
@@ -12,10 +13,12 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	testgrpc "google.golang.org/grpc/interop/grpc_testing"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/wrapperspb"
@@ -266,4 +269,32 @@ func TestGRPCListener_APinOnAProviderTheCallBlocksIsUnavailable(t *testing.T) {
 	}
 	time.Sleep(100 * time.Millisecond)
 	require.Zero(t, calls.Load(), "no provider was called")
+}
+
+// A gRPC call on a chain spec switched off as a whole ("enabled": false) fails to parse before any
+// provider is picked: the parser holds no collection for it (common.APINotSupportedError). The
+// router does not serve the method (D13), so the client gets the call gate's refusal of a method the
+// spec switches off: UNIMPLEMENTED, REQUEST_REFUSED, "The router does not serve this method". No
+// node is called and no provider is blamed. It was INTERNAL, ROUTER_FAULT, "the router could not
+// complete the request".
+func TestGRPCListener_ACallOnASpecSwitchedOffAsAWholeIsRefused(t *testing.T) {
+	node, addr := startCountingTestNode(t, true)
+	router := startCallShapeRouter(t, true, addr)
+	var spec spectypes.Spec
+	require.NoError(t, json.Unmarshal([]byte(`{
+      "index": "GRPCTEST", "name": "gRPC test", "enabled": false, "average_block_time": 1000,
+      "api_collections": [{
+        "enabled": true,
+        "collection_data": {"api_interface": "grpc", "internal_path": "", "type": "", "add_on": ""},
+        "apis": [{"name": "`+callShapeUnary+`", "enabled": true, "compute_units": 10, "category": {"deterministic": false, "stateful": 0}}]
+      }]
+    }`), &spec))
+	router.server.chainParser.SetSpec(spec)
+
+	var trailer metadata.MD
+	_, err := testgrpc.NewTestServiceClient(router.client).UnaryCall(callCtx(t), &testgrpc.SimpleRequest{}, grpc.Trailer(&trailer))
+	requireGRPCRouterReply(t, err, trailer, codes.Unimplemented, chainlib.RouterReplyRequestRefused)
+	require.Equal(t, "The router does not serve this method", status.Convert(err).Message())
+	require.Zero(t, node.calls.Load(), "no node is called")
+	router.requireNoProviderBlamed(t)
 }

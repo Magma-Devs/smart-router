@@ -6,11 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/grpcproxy"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
@@ -351,6 +354,76 @@ func TestGrpcChainListener_TheListenersOwnRefusalsNameTheirRouterError(t *testin
 		requireGRPCRouterReply(t, status.Convert(err), trailer, codes.Internal, RouterReplyRouterFault)
 		require.Equal(t, grpcproxy.HandlerFailedMessage, status.Convert(err).Message())
 	})
+}
+
+// A call on a chain spec that serves nothing on gRPC, a spec switched off as a whole ("enabled":
+// false) or one whose gRPC collection is switched off, for a method the spec does not list, fails to
+// parse before any provider is picked (common.APINotSupportedError: the parser holds no collection
+// for it). The router does not serve the method (D13): the listener refuses it as the call gate
+// refuses a method the spec switches off, UNIMPLEMENTED, REQUEST_REFUSED, with the gate's sentence,
+// in masked builds too, and nothing is sent (MAG-5131). It was INTERNAL, ROUTER_FAULT, "the router
+// could not complete the request", and the masked fallback in masked builds.
+func TestGrpcChainListener_ACallOnASpecThatServesNothingIsRefused(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		spec string
+	}{
+		{
+			name: "a spec switched off as a whole",
+			spec: `{
+      "index": "SUIT", "name": "gRPC test", "enabled": false, "average_block_time": 1000,
+      "api_collections": [{
+        "enabled": true,
+        "collection_data": {"api_interface": "grpc", "internal_path": "", "type": "", "add_on": ""},
+        "apis": [{"name": "` + unaryApiName + `", "enabled": true, "compute_units": 10, "category": {"stateful": 0}}]
+      }]
+    }`,
+		},
+		{
+			name: "a spec whose gRPC collection is switched off, for a method it does not list",
+			spec: `{
+      "index": "SUIT", "name": "gRPC test", "enabled": true, "average_block_time": 1000,
+      "api_collections": [{
+        "enabled": false,
+        "collection_data": {"api_interface": "grpc", "internal_path": "", "type": "", "add_on": ""},
+        "apis": [{"name": "a.Svc/Listed", "enabled": true, "compute_units": 10, "category": {"stateful": 0}}]
+      }]
+    }`,
+		},
+	} {
+		for _, masked := range []string{"false", "true"} {
+			t.Run(fmt.Sprintf("%s, masked %s", tc.name, masked), func(t *testing.T) {
+				previous := metrics.ReturnMaskedErrors
+				metrics.ReturnMaskedErrors = masked
+				t.Cleanup(func() { metrics.ReturnMaskedErrors = previous })
+
+				var spec spectypes.Spec
+				require.NoError(t, json.Unmarshal([]byte(tc.spec), &spec))
+				parser, err := NewGrpcChainParser()
+				require.NoError(t, err)
+				parser.SetSpec(spec)
+				// The relay sender parses the call before it picks a provider (ParseRelay), and
+				// returns the parse error as it came.
+				parseErrs := make(chan error, 1)
+				var sent atomic.Bool
+				sender := &recordingRelaySender{parser: parser, send: func(call relayCall) (*common.RelayResult, error) {
+					if _, err := parser.ParseMsg(call.url, []byte(call.req), call.connectionType, call.metadata, extensionslib.ExtensionInfo{}); err != nil {
+						parseErrs <- err
+						return nil, err
+					}
+					sent.Store(true)
+					return &common.RelayResult{Reply: &pairingtypes.RelayReply{Data: []byte("ok")}, StatusCode: http.StatusOK}, nil
+				}}
+
+				st, trailer := callGRPCListenerMethod(t, sender, unaryApiName)
+				require.False(t, sent.Load(), "nothing is sent")
+				require.Len(t, parseErrs, 1, "the call fails to parse")
+				require.ErrorIs(t, <-parseErrs, common.APINotSupportedError, "the parser holds no collection for the call")
+				requireGRPCRouterReply(t, st, trailer, codes.Unimplemented, RouterReplyRequestRefused)
+				require.Equal(t, switchedOffGRPCMethodMessage, st.Message())
+			})
+		}
+	}
 }
 
 // A call whose client sends a second message is refused, REQUEST_REFUSED, after its first message
