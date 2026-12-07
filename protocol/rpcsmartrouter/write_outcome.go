@@ -175,10 +175,10 @@ const (
 	restReplyAsToday
 )
 
-// writeVerdictFor is the verdict of a JSON-RPC or Tendermint RPC write that no copy served. ok is
-// false when there is none to state: not such a write, a copy served it, or a copy answered with the
-// node's own JSON-RPC reply and the outcome is not unknown (that reply is forwarded as today). A REST
-// write's copies are read by readRESTWriteCopy. scope is the chain's, as the JSON-RPC sender reads its
+// writeVerdictFor is the verdict of a JSON-RPC, Tendermint RPC or REST write that no copy served.
+// ok is false when there is none to state: not such a write, a copy served it, or a copy answered
+// with the node's own JSON-RPC reply and the outcome is not unknown (that reply is forwarded as
+// today). A REST write's copies are read by readRESTWriteCopy. scope is the chain's, as the JSON-RPC sender reads its
 // replies (common.ChainScopeOf), and chainID names the chain whose REST write rows may act.
 func writeVerdictFor(protocolMessage chainlib.ProtocolMessage, relayProcessor *relaycore.RelayProcessor, scope common.ChainScope, chainID string) (verdict writeVerdict, ok bool) {
 	if !statesWriteOutcome(protocolMessage) || relayProcessor == nil {
