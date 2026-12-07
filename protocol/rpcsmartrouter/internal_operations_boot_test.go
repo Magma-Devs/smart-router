@@ -1,0 +1,260 @@
+package rpcsmartrouter
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/reflection"
+	reflectionv1 "google.golang.org/grpc/reflection/grpc_reflection_v1"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/protobuf/reflect/protoregistry"
+	"google.golang.org/protobuf/types/dynamicpb"
+	"google.golang.org/protobuf/types/known/emptypb"
+
+	"github.com/magma-Devs/smart-router/protocol/chainlib/grpcproxy/dyncodec"
+	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
+)
+
+// internalOpsRuns numbers the runs of the boot test below. Each run boots its own chain,
+// GRPCOPS<n>, so the series it reads from the process-wide registry carry nothing of another test
+// or run, a torn-down router's last lookups included.
+var internalOpsRuns atomic.Int32
+
+const (
+	// internalOpsUndescribedMethod is a method the test's node serves and its reflection does not
+	// describe: it answers NotFound for the service.
+	internalOpsUndescribedMethod = "routertest.reflected.v1.Query/Get"
+	// internalOpsRefusedMethod is a method the test's node serves and whose lookup its reflection
+	// fails with UNAVAILABLE.
+	internalOpsRefusedMethod = "routertest.reflected.v1.Tx/Broadcast"
+)
+
+// internalOpsSpecFile writes GRPCTEST's spec under chain, with the two methods above as reads whose
+// block is read from the request (PARSE_BY_ARG), so the parser needs each method's definition to
+// read it.
+func internalOpsSpecFile(t *testing.T, chain string) string {
+	t.Helper()
+	raw, err := os.ReadFile("../../testdata/specs/grpctest.json")
+	require.NoError(t, err)
+	var file struct {
+		Proposal struct {
+			Specs []map[string]any `json:"specs"`
+		} `json:"proposal"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &file))
+	spec := file.Proposal.Specs[0]
+	spec["index"] = chain
+	collection, ok := spec["api_collections"].([]any)[0].(map[string]any)
+	require.True(t, ok)
+	apis, ok := collection["apis"].([]any)
+	require.True(t, ok)
+	for _, method := range []string{internalOpsUndescribedMethod, internalOpsRefusedMethod} {
+		apis = append(apis, map[string]any{
+			"name": method, "enabled": true, "compute_units": 10,
+			"category":      map[string]any{"deterministic": false, "stateful": 0},
+			"block_parsing": map[string]any{"parser_func": "PARSE_BY_ARG", "parser_arg": []any{"0"}, "default_value": "latest"},
+		})
+	}
+	collection["apis"] = apis
+	out, err := json.Marshal(file)
+	require.NoError(t, err)
+	path := filepath.Join(t.TempDir(), "grpcops.json")
+	require.NoError(t, os.WriteFile(path, out, 0o600))
+	return path
+}
+
+// txLookupUnavailable is a reflection stream that ends with UNAVAILABLE when it is asked for a
+// symbol of routertest.reflected.v1.Tx.
+type txLookupUnavailable struct{ grpc.ServerStream }
+
+func (s txLookupUnavailable) RecvMsg(m any) error {
+	if err := s.ServerStream.RecvMsg(m); err != nil {
+		return err
+	}
+	if request, isRequest := m.(*reflectionv1.ServerReflectionRequest); isRequest &&
+		strings.HasPrefix(request.GetFileContainingSymbol(), "routertest.reflected.v1.Tx") {
+		return status.Error(codes.Unavailable, "reflection is down")
+	}
+	return nil
+}
+
+// startInternalOpsNode starts a node of internalOpsSpecFile's chain, dialed as a grpc:// url. Its
+// block method answers blockNodeHeight; every other method answers an empty reply, and
+// clientCalls counts the requests whose body is heldCheckMarker. Its reflection describes the
+// block service alone: it answers NotFound for routertest.reflected.v1.Query, and fails every
+// lookup of routertest.reflected.v1.Tx with UNAVAILABLE.
+func startInternalOpsNode(t *testing.T) (nodeURL common.NodeUrl, clientCalls *atomic.Int32) {
+	t.Helper()
+	clientCalls = &atomic.Int32{}
+	file := blockFile(t)
+	reply := file.Messages().ByName("GetLatestBlockResponse")
+	server := grpc.NewServer(
+		grpc.UnknownServiceHandler(func(_ any, stream grpc.ServerStream) error {
+			request := &emptypb.Empty{}
+			if err := stream.RecvMsg(request); err != nil {
+				return err
+			}
+			if bytes.Equal(request.ProtoReflect().GetUnknown(), heldCheckMarker) {
+				clientCalls.Add(1)
+			}
+			return stream.SendMsg(&emptypb.Empty{})
+		}),
+		grpc.StreamInterceptor(func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, next grpc.StreamHandler) error {
+			if info.FullMethod != reflectionv1.ServerReflection_ServerReflectionInfo_FullMethodName {
+				return next(srv, ss)
+			}
+			return next(srv, txLookupUnavailable{ServerStream: ss})
+		}),
+	)
+	server.RegisterService(&grpc.ServiceDesc{
+		ServiceName: "routertest.v1.BlockService",
+		HandlerType: (*any)(nil),
+		Methods: []grpc.MethodDesc{{MethodName: "GetLatestBlock", Handler: func(_ any, _ context.Context, decode func(any) error, _ grpc.UnaryServerInterceptor) (any, error) {
+			if err := decode(dynamicpb.NewMessage(file.Messages().ByName("GetLatestBlockRequest"))); err != nil {
+				return nil, err
+			}
+			message := dynamicpb.NewMessage(reply)
+			message.Set(reply.Fields().ByName("height"), protoreflect.ValueOfInt64(blockNodeHeight))
+			return message, nil
+		}}},
+		Metadata: file.Path(),
+	}, struct{}{})
+	// The node's reflection reads its own files, not this test binary's: grpc-go's default would
+	// describe every file the binary registers, routertest.reflected.v1 among them.
+	files := new(protoregistry.Files)
+	require.NoError(t, files.RegisterFile(file))
+	reflectionv1.RegisterServerReflectionServer(server, reflection.NewServerV1(reflection.ServerOptions{
+		Services: server, DescriptorResolver: files, ExtensionResolver: new(protoregistry.Types),
+	}))
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(server.Stop)
+	return common.NodeUrl{Url: "grpc://" + listener.Addr().String(), GrpcConfig: common.GrpcConfig{AllowInsecure: true}}, clientCalls
+}
+
+// callBinary sends a client's request for method through the router's gRPC listener, as its wire
+// bytes (heldCheckMarker).
+func callBinary(t *testing.T, server *RPCSmartRouterServer, method string) error {
+	t.Helper()
+	client, err := grpc.NewClient(server.GetListeningAddress(), grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithDefaultCallOptions(grpc.ForceCodec(rawBytesCodec{})))
+	require.NoError(t, err)
+	defer func() { _ = client.Close() }()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	body, reply := heldCheckMarker, []byte(nil)
+	return client.Invoke(ctx, "/"+method, &body, &reply)
+}
+
+// MAG-4563, through a booted router: the hookups CreateSmartRouterEndpoint makes reach the
+// counters. Against a real gRPC node with server reflection:
+//   - the warm-up sweep counts as a successful reflection operation;
+//   - a lookup by the chain's subscription stream pool counts as one reflection operation;
+//   - a client request whose method the node's reflection answers NotFound for is one unread block,
+//     not_in_snapshot, and the node's answer counts as a successful reflection operation;
+//   - a client request whose method's lookup the node fails is one unread block,
+//     upstream_lookup_failed, and a failed reflection operation. The request is still served: a
+//     binary body goes to the node without a definition. It is one client request, not a failed
+//     one, and the failed lookup inside it moves no client failure counter.
+func TestBoot_InternalOperationsAndUnreadBlocksAreCounted_MAG4563(t *testing.T) {
+	chain := fmt.Sprintf("GRPCOPS%d", internalOpsRuns.Add(1))
+	node, clientCalls := startInternalOpsNode(t)
+	server := bootEndpoint(t, chain, spectypes.APIInterfaceGrpc, internalOpsSpecFile(t, chain), []*routersession.RPCStaticProviderEndpoint{
+		{Name: "internal-ops", ChainID: chain, ApiInterface: spectypes.APIInterfaceGrpc, NodeUrls: []common.NodeUrl{node}},
+	}, nil, nil)
+
+	byChain := map[string]string{"spec": chain}
+	reflectionOps := func(outcome string) float64 {
+		return gatherCounter(t, "rpc_endpoint_internal_operations_total", map[string]string{"spec": chain, "operation": "reflection", "outcome": outcome})
+	}
+	unread := func(reason string) float64 {
+		return gatherCounter(t, "smartrouter_grpc_request_block_unread_total", map[string]string{"spec": chain, "reason": reason})
+	}
+	reasons := []string{dyncodec.UnreadBlockNoSnapshot, dyncodec.UnreadBlockNotInSnapshot, dyncodec.UnreadBlockUpstreamLookupFailed}
+	unreadByReason := func() map[string]float64 {
+		counts := map[string]float64{}
+		for _, reason := range reasons {
+			counts[reason] = unread(reason)
+		}
+		return counts
+	}
+
+	// (a) The warm-up sweep, which takes the snapshot the parser reads.
+	require.Eventually(t, func() bool {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err := server.ReflectionSnapshot(ctx)
+		return err == nil
+	}, 10*time.Second, 20*time.Millisecond, "the warm-up took the node's snapshot")
+	require.GreaterOrEqual(t, reflectionOps("success"), 1.0, "the warm-up sweep is a successful reflection operation")
+	require.Zero(t, reflectionOps("failed"), "the node answered every request of the warm-up")
+
+	// (b) A lookup by the chain's subscription stream pool, of a service the chain's store lacks.
+	manager := server.grpcSubscriptionManager
+	require.NotNil(t, manager)
+	pool, err := manager.getOrCreatePool(&node)
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	channel, err := pool.ReserveConnectionForStream(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = pool.Close() })
+	succeeded, failed := reflectionOps("success"), reflectionOps("failed")
+	_, err = channel.GetMethodDescriptor(ctx, "routertest.reflected.v1.Query", "Get")
+	require.Error(t, err, "premise: the node does not describe the service")
+	require.Equal(t, succeeded+1, reflectionOps("success"), "the pool's lookup is one operation, which the node answered")
+	require.Equal(t, failed, reflectionOps("failed"))
+
+	captured := captureCountedErrors(t)
+	requests, requestsFailed := gatherCounter(t, "smartrouter_customer_requests_total", byChain), gatherCounter(t, "smartrouter_customer_requests_failed_total", byChain)
+
+	// (c) A client request for a method the node's reflection answers NotFound for.
+	before := unreadByReason()
+	succeeded, failed = reflectionOps("success"), reflectionOps("failed")
+	require.NoError(t, callBinary(t, server, internalOpsUndescribedMethod), "served without a definition")
+	require.Equal(t, int32(1), clientCalls.Load())
+	after := unreadByReason()
+	require.Equal(t, before[dyncodec.UnreadBlockNotInSnapshot]+1, after[dyncodec.UnreadBlockNotInSnapshot], "one unread block, not in the snapshot")
+	require.Equal(t, before[dyncodec.UnreadBlockNoSnapshot], after[dyncodec.UnreadBlockNoSnapshot])
+	require.Equal(t, before[dyncodec.UnreadBlockUpstreamLookupFailed], after[dyncodec.UnreadBlockUpstreamLookupFailed])
+	require.Greater(t, reflectionOps("success"), succeeded, "the snapshot's lookup tried the node, which answered NotFound")
+	require.Equal(t, failed, reflectionOps("failed"), "an answered NotFound is no failed operation")
+
+	// (d) A client request for a method whose lookup the node fails.
+	before = unreadByReason()
+	failed = reflectionOps("failed")
+	require.NoError(t, callBinary(t, server, internalOpsRefusedMethod), "served without a definition")
+	require.Equal(t, int32(2), clientCalls.Load())
+	after = unreadByReason()
+	require.Equal(t, before[dyncodec.UnreadBlockUpstreamLookupFailed]+1, after[dyncodec.UnreadBlockUpstreamLookupFailed], "one unread block, its lookup failed")
+	require.Equal(t, before[dyncodec.UnreadBlockNoSnapshot], after[dyncodec.UnreadBlockNoSnapshot])
+	require.Equal(t, before[dyncodec.UnreadBlockNotInSnapshot], after[dyncodec.UnreadBlockNotInSnapshot])
+	require.Greater(t, reflectionOps("failed"), failed, "premise: the request's lookup failed, and counted as the router's own")
+
+	// Two client requests, both served: neither is a failed one, and the failed lookup inside the
+	// second is no client attempt or request error.
+	require.Equal(t, requests+2, gatherCounter(t, "smartrouter_customer_requests_total", byChain))
+	require.Equal(t, requestsFailed, gatherCounter(t, "smartrouter_customer_requests_failed_total", byChain))
+	for _, c := range captured() {
+		if c.chainID == chain {
+			require.NotContains(t, []common.ErrorSource{common.ErrorSourceClient, common.ErrorSourceRequest}, c.source,
+				"a reflection lookup is no client attempt or request: %+v", c)
+		}
+	}
+}
