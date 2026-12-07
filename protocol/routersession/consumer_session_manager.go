@@ -1983,7 +1983,13 @@ func (csm *ConsumerSessionManager) releaseBlockedProvidersIfPoolEmpty(ctx contex
 }
 
 func (csm *ConsumerSessionManager) getSessionWithProviderOrError(ctx context.Context, wantedProviderNumber int, usedProviders UsedProvidersInf, tempIgnoredProviders *ignoredProviders, cuNeededForSession uint64, requestedBlock int64, addon string, extensionNames []string, relayRoute *RelayRoute, stateful uint32, virtualEpoch uint64, stickiness string, selectedProvider string, minGroups, perGroupTarget int, includeBackups bool) (sessionWithProviderMap SessionWithProviderMap, err error) {
-	sessionWithProviderMap, err = csm.getValidConsumerSessionsWithProvider(ctx, wantedProviderNumber, tempIgnoredProviders, cuNeededForSession, requestedBlock, addon, extensionNames, relayRoute, stateful, virtualEpoch, stickiness, selectedProvider, minGroups, perGroupTarget)
+	// MAG-4213: a request that names a block goes, in order, to the primaries that hold it, the
+	// backups that hold it, the primaries below it, the backups below it, and then the emergency
+	// steps below. The preference changes the order, never the set of providers a request can reach.
+	pickPrimaries := func(wanted int) (SessionWithProviderMap, error) {
+		return csm.getValidConsumerSessionsWithProvider(ctx, wanted, tempIgnoredProviders, cuNeededForSession, requestedBlock, addon, extensionNames, relayRoute, stateful, virtualEpoch, stickiness, selectedProvider, minGroups, perGroupTarget)
+	}
+	sessionWithProviderMap, err = csm.topUpBelowBlock(ctx, tempIgnoredProviders, wantedProviderNumber, pickPrimaries)
 	if err != nil {
 		if errors.Is(err, PairingListEmptyError) {
 			// A write with every primary of its route ejected is not served by the fallback chain
@@ -2003,7 +2009,10 @@ func (csm *ConsumerSessionManager) getSessionWithProviderOrError(ctx context.Con
 				if includeBackups {
 					backupWanted = wantedProviderNumber
 				}
-				sessionWithProviderMap, err = csm.getValidConsumerSessionsWithProviderFromBackupProviderList(ctx, backupWanted, tempIgnoredProviders, cuNeededForSession, requestedBlock, addon, extensionNames, relayRoute, virtualEpoch, usedProviders)
+				pickBackups := func(wanted int) (SessionWithProviderMap, error) {
+					return csm.getValidConsumerSessionsWithProviderFromBackupProviderList(ctx, wanted, tempIgnoredProviders, cuNeededForSession, requestedBlock, addon, extensionNames, relayRoute, virtualEpoch, usedProviders)
+				}
+				sessionWithProviderMap, err = csm.topUpBelowBlock(ctx, tempIgnoredProviders, backupWanted, pickBackups)
 				if err == nil {
 					// backup providers succeeded, return the session
 					utils.FormatDebug("Successfully got session from backup providers", utils.LogAttr("GUID", ctx))
@@ -2011,6 +2020,30 @@ func (csm *ConsumerSessionManager) getSessionWithProviderOrError(ctx context.Con
 				}
 				// backup providers failed, continue to the standing-bench release
 				utils.FormatDebug("Backup providers failed, releasing the blocked provider list", utils.LogAttr("error", err.Error()), utils.LogAttr("GUID", ctx))
+			}
+
+			// No provider in either tier holds the requested block: let the ones below it back in and
+			// go through both tiers again before anything else (MAG-4213). Not for a cross-validated
+			// request, which ends short just below (mayFillBelowBlock).
+			if tempIgnoredProviders.mayFillBelowBlock() {
+				utils.FormatDebug("no provider holds the requested block, asking the ones below it",
+					utils.LogAttr("requiredBlock", tempIgnoredProviders.requiredBlock),
+					utils.LogAttr("letBackIn", tempIgnoredProviders.setAsideBelowBlock),
+					utils.LogAttr("GUID", ctx),
+				)
+				tempIgnoredProviders.allowBelowBlock()
+				if sessions, pickErr := pickPrimaries(wantedProviderNumber); pickErr == nil && len(sessions) > 0 {
+					return sessions, nil
+				}
+				if len(csm.backupProviders) > 0 {
+					backupWanted := 1
+					if includeBackups {
+						backupWanted = wantedProviderNumber
+					}
+					if sessions, pickErr := csm.getValidConsumerSessionsWithProviderFromBackupProviderList(ctx, backupWanted, tempIgnoredProviders, cuNeededForSession, requestedBlock, addon, extensionNames, relayRoute, virtualEpoch, usedProviders); pickErr == nil && len(sessions) > 0 {
+						return sessions, nil
+					}
+				}
 			}
 
 			// A cross-validated request ends the cascade here (MAG-2785). Both steps below serve
@@ -2024,6 +2057,10 @@ func (csm *ConsumerSessionManager) getSessionWithProviderOrError(ctx context.Con
 			if tempIgnoredProviders.crossValidation {
 				return nil, utils.FormatDebugErr("cross-validation is never served from a blocked provider, selection ends short", PairingListEmptyError, utils.LogAttr("GUID", ctx))
 			}
+
+			// From here on the request takes whatever can serve it: the block preference never
+			// makes the emergency steps stricter than they are without it.
+			tempIgnoredProviders.allowBelowBlock()
 
 			// Every primary is blocked and backup could not serve either, so release the standing
 			// blocked list and give the primaries one more chance. This used to run at the top of
@@ -2127,14 +2164,19 @@ type GetSessionsOptions struct {
 	// caller fails it as insufficient-capacity. The backup tier is not part of this: it is
 	// consulted as for any request.
 	CrossValidation bool
-	// RequiredBlock, when positive, is a block every provider the request goes to must hold
-	// (MAG-2786). Selection sets aside, for this request, every primary and backup whose last known
-	// block is below it (ProviderOptimizer.KnownBelowBlock, unless one of its urls has been seen at
-	// or above it: endpointTipReaches), so a provider that holds it is chosen instead, and selection
-	// runs out of providers rather than settle for one that does not. A provider whose block is
-	// unknown stays eligible. Cross-validation sets it; the blocked-provider
-	// fallback does not read it, and a cross-validated request never reaches that fallback.
+	// RequiredBlock, when positive, is the block the request names (MAG-2786, MAG-4213). Selection
+	// prefers the providers that hold it: a provider known to be below it is passed over while a
+	// provider that holds it, or one nothing is known about, can still be chosen, and is chosen as
+	// usual once none is left (getSessionWithProviderOrError, providerBlockHolding).
+	// For a plain read it never makes a request fail that would have been served without it. A
+	// cross-validated read uses the same rule but never falls back to a provider below the block,
+	// since its answer would count as a vote: it comes back short instead (mayFillBelowBlock).
 	RequiredBlock int64
+	// RequiredBlockFreshFor is how recently a url's tip must have been seen to count as evidence
+	// that the provider is below RequiredBlock. Past it, the tip is unknown for a plain read; for a
+	// cross-validated read the optimizer's last known block for the provider decides instead
+	// (providerBlockHolding). <= 0 accepts any age.
+	RequiredBlockFreshFor time.Duration
 }
 
 func (csm *ConsumerSessionManager) GetSessions(ctx context.Context, wantedProviderNumber int, cuNeededForSession uint64, usedProviders UsedProvidersInf, requestedBlock int64, addon string, extensions []*spectypes.Extension, stateful uint32, virtualEpoch uint64, stickiness string, selectedProvider string, opts ...GetSessionsOptions) (
@@ -2312,6 +2354,7 @@ func (csm *ConsumerSessionManager) GetSessions(ctx context.Context, wantedProvid
 	}
 	if len(opts) > 0 {
 		tempIgnoredProviders.requiredBlock = opts[0].RequiredBlock
+		tempIgnoredProviders.requiredBlockFreshFor = opts[0].RequiredBlockFreshFor
 	}
 	// Read here, after the fleet sticky claim has been resolved into selectedProvider above: any
 	// directive of the caller's outranks the router's own preference.
@@ -3677,61 +3720,157 @@ func (csm *ConsumerSessionManager) topUpWithBackups(ctx context.Context, base Se
 	}
 }
 
-// ignoreProvidersBelowRequiredBlock sets aside, for this request, every primary and backup the
-// optimizer knows to be below the block the request requires (GetSessionsOptions.RequiredBlock).
-// Backups too: a request whose primaries run out is offered the backup tier. A request that
-// requires no block is left alone. csm.lock must be held.
+// endpointTipFor reads a url's tip from the endpointtip store. A variable only so tests, whose
+// providers all share one dialable url, can give each provider a tip of its own.
+var endpointTipFor = func(_ string, key string) (endpointtip.Tip, bool) {
+	return endpointtip.Default().Get(key)
+}
+
+// blockHolding is what the router knows about whether a provider holds a block.
+type blockHolding int
+
+const (
+	// holdingUnknown: nothing says the provider is below the block. Treated like a holder: the
+	// router does not pass a provider over on what it does not know.
+	holdingUnknown blockHolding = iota
+	// holdingYes: a url of the provider has been seen at or above the block.
+	holdingYes
+	// holdingBelow: the provider is known to be below the block (providerBlockHolding).
+	holdingBelow
+)
+
+// providerBlockHolding is the one place that decides whether a provider holds a block (MAG-4213,
+// MAG-2786). Two sources, in order:
 //
-// A provider one of whose urls has already been seen at or above the block is not set aside,
-// whatever the optimizer holds (endpointTipReaches).
+//  1. Each url's own tip in the endpointtip store, which the url's poll and the relays it answers
+//     keep current. A url seen at or above the block makes the provider a holder, whatever else is
+//     known. When every url has a tip observed within freshFor and every one is below the block,
+//     the provider is below it.
+//  2. Otherwise (a url with no tip, or one not seen within freshFor: a tracker that cannot start
+//     or keeps failing, a chain in idle mode), and only when useLastKnownBlock is set, the
+//     optimizer's last known block for the provider (ProviderOptimizer.KnownBelowBlock), which
+//     relays and probes raise and nothing lowers. Cross-validation sets it: a provider that may be
+//     below the block must not vote. A plain read does not: an old block is no reason to put a
+//     provider whose tracker is failing behind the others, when it may well hold the block.
+//
+// Anything else is unknown, and unknown is never passed over. freshFor <= 0 accepts any age.
+// csm.lock must be held.
+func (csm *ConsumerSessionManager) providerBlockHolding(provider *ConsumerSessionsWithProvider, block int64, freshFor time.Duration, useLastKnownBlock bool, now time.Time) blockHolding {
+	if provider == nil || block <= 0 {
+		return holdingUnknown
+	}
+	info := csm.RPCEndpoint()
+	provider.Lock.RLock()
+	below, notFresh := 0, false
+	for _, endpoint := range provider.Endpoints {
+		if endpoint == nil {
+			continue
+		}
+		tip, ok := endpointTipFor(provider.PublicAddress, endpointtip.Key(info.ChainID, info.ApiInterface, endpoint.NetworkAddress))
+		switch {
+		case !ok || tip.Block <= 0:
+			notFresh = true
+		case tip.Block >= block:
+			provider.Lock.RUnlock()
+			return holdingYes
+		case freshFor > 0 && now.Sub(tip.ObservedAt) > freshFor:
+			notFresh = true
+		default:
+			below++
+		}
+	}
+	provider.Lock.RUnlock()
+	if below > 0 && !notFresh {
+		return holdingBelow
+	}
+	if useLastKnownBlock && csm.providerOptimizer != nil && csm.providerOptimizer.KnownBelowBlock(provider.PublicAddress, block) {
+		return holdingBelow
+	}
+	return holdingUnknown
+}
+
+// ignoreProvidersBelowRequiredBlock sets aside, for one pick, every primary and backup known to
+// be below the block the request names (GetSessionsOptions.RequiredBlock, providerBlockHolding),
+// so the pick goes to a provider that holds it. It is a preference, never an exclusion: when that
+// pick comes back short, the caller lets them back in (allowBelowBlock), and the
+// emergency steps never apply it. A request that names no block is left alone. csm.lock must be
+// held.
 func (csm *ConsumerSessionManager) ignoreProvidersBelowRequiredBlock(ctx context.Context, ignoredProviders *ignoredProviders) {
-	if ignoredProviders.requiredBlock <= 0 {
+	if ignoredProviders.requiredBlock <= 0 || ignoredProviders.belowBlockAllowed {
 		return
 	}
+	now := time.Now()
 	var setAside []string
 	for _, pool := range []map[string]*ConsumerSessionsWithProvider{csm.pairing, csm.backupProviders} {
 		for address, provider := range pool {
 			if _, ignored := ignoredProviders.providers[address]; ignored {
 				continue
 			}
-			if csm.providerOptimizer.KnownBelowBlock(address, ignoredProviders.requiredBlock) && !csm.endpointTipReaches(provider, ignoredProviders.requiredBlock) {
+			if csm.providerBlockHolding(provider, ignoredProviders.requiredBlock, ignoredProviders.requiredBlockFreshFor, ignoredProviders.crossValidation, now) == holdingBelow {
 				ignoredProviders.providers[address] = struct{}{}
 				setAside = append(setAside, address)
 			}
 		}
 	}
 	if len(setAside) > 0 {
-		utils.FormatDebug("not selecting providers known to be below the requested block",
+		ignoredProviders.setAsideBelowBlock = append(ignoredProviders.setAsideBelowBlock, setAside...)
+		utils.FormatDebug("preferring providers that hold the requested block",
 			utils.LogAttr("requiredBlock", ignoredProviders.requiredBlock),
-			utils.LogAttr("providers", setAside),
+			utils.LogAttr("passedOver", setAside),
 			utils.LogAttr("GUID", ctx),
 		)
 	}
 }
 
-// endpointTipReaches reports whether one of the provider's urls has been seen at or above block,
-// by its own poll or by a relay it answered (the endpointtip store). The optimizer's block for a
-// provider moves only when the provider serves a relay or the probe cycle runs (every
-// --probe-loop-interval), so it can trail the url's own poll by a whole cycle: on a chain faster
-// than the cycle, a synced provider reads one or more blocks short of the newest block for most
-// of it. A request refused for that sends no relay, so it does not refresh the block either.
-// csm.lock must be held.
-func (csm *ConsumerSessionManager) endpointTipReaches(provider *ConsumerSessionsWithProvider, block int64) bool {
-	if provider == nil {
-		return false
+// allowBelowBlock ends the preference for the rest of this selection: the providers it set aside
+// are selectable again, and none is set aside from here on.
+func (ignoredProviders *ignoredProviders) allowBelowBlock() {
+	ignoredProviders.belowBlockAllowed = true
+	for _, address := range ignoredProviders.setAsideBelowBlock {
+		delete(ignoredProviders.providers, address)
 	}
-	info := csm.RPCEndpoint()
-	provider.Lock.RLock()
-	defer provider.Lock.RUnlock()
-	for _, endpoint := range provider.Endpoints {
-		if endpoint == nil {
-			continue
-		}
-		if endpointtip.Default().Block(endpointtip.Key(info.ChainID, info.ApiInterface, endpoint.NetworkAddress)) >= block {
-			return true
-		}
+	ignoredProviders.setAsideBelowBlock = nil
+}
+
+// topUpBelowBlock runs one pick with the providers below the requested block set aside. When that
+// pick found some providers but fewer than wanted, it fills the rest with them let back in, so the
+// holders are always chosen first; a cross-validated request is not filled (mayFillBelowBlock). A pick that found none is
+// returned as it is: the caller tries the next tier's holders before anyone below the block
+// (getSessionWithProviderOrError).
+func (csm *ConsumerSessionManager) topUpBelowBlock(ctx context.Context, ignoredProviders *ignoredProviders, wanted int, pick func(wanted int) (SessionWithProviderMap, error)) (SessionWithProviderMap, error) {
+	first, err := pick(wanted)
+	if err != nil || len(first) == 0 || len(first) >= wanted || !ignoredProviders.mayFillBelowBlock() {
+		return first, err
 	}
-	return false
+	utils.FormatDebug("too few providers hold the requested block, filling the rest from the others",
+		utils.LogAttr("requiredBlock", ignoredProviders.requiredBlock),
+		utils.LogAttr("letBackIn", ignoredProviders.setAsideBelowBlock),
+		utils.LogAttr("picked", len(first)),
+		utils.LogAttr("wanted", wanted),
+		utils.LogAttr("GUID", ctx),
+	)
+	ignoredProviders.allowBelowBlock()
+	rest, _ := pick(wanted - len(first))
+	for address, session := range rest {
+		first[address] = session
+	}
+	return first, nil
+}
+
+// mayFillBelowBlock reports whether this selection may let the providers it passed over for being
+// below the requested block back in, now that the holders ran out. The rule that picks holders
+// first is the same for every request; only this answer differs. A cross-validated request may
+// not: a provider below the block answers with a null or an error, and that answer is a vote, so
+// two such providers outvote the one that holds the block and the quorum vouches for the null. It
+// ends short instead, as for any other shortage of trustworthy voters (CrossValidation).
+func (ignoredProviders *ignoredProviders) mayFillBelowBlock() bool {
+	return ignoredProviders.passedOverBelowBlock() && !ignoredProviders.crossValidation
+}
+
+// passedOverBelowBlock reports whether this selection has set aside a provider for being below the
+// requested block and has not let it back in yet.
+func (ignoredProviders *ignoredProviders) passedOverBelowBlock() bool {
+	return ignoredProviders.requiredBlock > 0 && !ignoredProviders.belowBlockAllowed && len(ignoredProviders.setAsideBelowBlock) > 0
 }
 
 func (csm *ConsumerSessionManager) getValidConsumerSessionsWithProvider(ctx context.Context, wantedProviderNumber int, ignoredProviders *ignoredProviders, cuNeededForSession uint64, requestedBlock int64, addon string, extensions []string, relayRoute *RelayRoute, stateful uint32, virtualEpoch uint64, stickiness string, selectedProvider string, minGroups, perGroupTarget int) (sessionWithProviderMap SessionWithProviderMap, err error) {

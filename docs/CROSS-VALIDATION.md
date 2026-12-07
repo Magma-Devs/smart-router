@@ -248,10 +248,14 @@ on regardless of `--log-level` — see
   - **Never a provider known to be below the block it names (MAG-2786).** A node asked for a
     block it does not have answers as if the block did not exist (`{"result": null}` on EVM, with
     no error). So two lagging providers used to agree on "not found" and outvote the one that held
-    the block. A request for an explicit height now goes only to providers whose last known block,
-    or one of whose urls' own poll, reaches it. A provider whose block is unknown stays eligible.
-    `latest` and the other tags are not held to a height, and historical reads still use
-    providers behind the tip.
+    the block. A request for an explicit height goes only to providers that are not known to be
+    below it. A provider one of whose urls has been seen at or above the height holds it. A
+    provider is below it when every one of its urls has been polled recently and is below it, or,
+    with no recent poll, when its last known block is below it. A provider whose block is unknown
+    stays eligible. `latest` and the other tags are not held to a height, and historical reads
+    still use providers behind the tip. A read that is not cross-validated uses the same test
+    (MAG-4213) only to choose the providers that hold the block first, and only on a recent poll:
+    when none is left it goes to the others, since its answer is not a vote.
   - **A block no provider has reached yet fails `insufficient-capacity`**, until one does. A
     client following the head under cross-validation gets that failure, not a validated `null`,
     for the next block.
