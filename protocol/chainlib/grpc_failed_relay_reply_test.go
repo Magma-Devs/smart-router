@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"testing"
 	"time"
 
@@ -52,8 +53,11 @@ func callGRPCListenerWith(t *testing.T, result *common.RelayResult, relayErr err
 // there are several, with each address in it withheld, and every other failure with the router's
 // fixed sentence: the log line has the error under the request id. A refusal of a value the caller
 // must fix is answered INVALID_ARGUMENT. The router's own refusals are driven through a real router
-// in protocol/rpcsmartrouter; the errors here have their shapes.
+// in protocol/rpcsmartrouter; the errors here have their shapes. The call's failure line, under the
+// request id, holds in its response field what the client got.
 func TestGrpcChainListener_AFailedRelayIsAnsweredWithItsKindsSentence(t *testing.T) {
+	utils.EnableDebugLogBuffer(1000)
+	t.Cleanup(utils.DisableDebugLogBuffer)
 	crossValidationReply := func(reason string) *common.RelayResult {
 		return &common.RelayResult{CrossValidationFailureReason: reason, Reply: &pairingtypes.RelayReply{Metadata: []pairingtypes.Metadata{
 			{Name: common.CROSS_VALIDATION_STATUS_HEADER_NAME, Value: "failed"},
@@ -155,27 +159,38 @@ func TestGrpcChainListener_AFailedRelayIsAnsweredWithItsKindsSentence(t *testing
 			for name, value := range tc.trailers {
 				require.Equal(t, []string{value}, trailer.Get(name), "the relay's reply headers still reach the client")
 			}
+			lines := requireLinesOfGUID(t, trailer.Get(common.GUID_HEADER_NAME)[0])
+			require.Contains(t, lines, "grpc in/out", "the call's failure line")
+			require.Equal(t, st.Message(), lines["grpc in/out"]["response"], "the failure line's response field is what the client got")
 		})
 	}
 }
 
 // Masked mode keeps its masked reply for the same failure: the request id, and no error text. A
-// router sentence that is not a caller refusal is masked too. A value the caller must fix keeps its
-// refusal, as the listener's other refusals do: INVALID_ARGUMENT with the sentence and router-guid.
+// router sentence that is not a caller refusal is masked too. The request id is in router-guid as
+// well, the id the masked message carries, also for a failure that came with no relay result; the
+// masked reply names no router error, in neither a Router-Error trailer nor a detail. A value the
+// caller must fix keeps its refusal, as the listener's other refusals do: INVALID_ARGUMENT with the
+// sentence and router-guid.
 func TestGrpcChainListener_AFailedRelayKeepsTheMaskedReply(t *testing.T) {
 	previous := metrics.ReturnMaskedErrors
 	metrics.ReturnMaskedErrors = "true"
 	t.Cleanup(func() { metrics.ReturnMaskedErrors = previous })
 
+	maskedReply := regexp.MustCompile(`^Failed to SendRelay ErrMsg: \{"Error_GUID":"([0-9]+)"\}$`)
 	for _, relayErr := range []error{
 		errors.New("failed relay, insufficient results ErrMsg: write tcp 10.0.0.7:9090: write: broken pipe"),
 		utils.FormatErrorSilent("failed relay, insufficient results", routersession.PairingListEmptyError, utils.LogAttr("GUID", 1)),
 		common.WithRouterSentence("the refusal's sentence", errors.New("the refusal's sentence {GUID:1}")),
 	} {
-		st, _ := callGRPCListenerWith(t, nil, relayErr)
+		st, trailer := callGRPCListenerWith(t, nil, relayErr)
 
 		require.Equal(t, codes.Unknown, st.Code(), "%s", st.Message())
-		require.Regexp(t, `^Failed to SendRelay ErrMsg: \{"Error_GUID":"[0-9]+"\}$`, st.Message())
+		guid := maskedReply.FindStringSubmatch(st.Message())
+		require.Len(t, guid, 2, "the masked reply: %s", st.Message())
+		require.Equal(t, []string{guid[1]}, trailer.Get(common.GUID_HEADER_NAME), "the reply carries the request id in router-guid, the one the masked message names")
+		require.Empty(t, trailer.Get(common.ROUTER_ERROR_HEADER_NAME), "the masked reply names no router error")
+		require.Empty(t, st.Details(), "the masked reply names no router error")
 	}
 
 	st, trailer := callGRPCListenerWith(t, nil, fmt.Errorf("invalid cross-validation headers ErrMsg: %w", common.NewCallerRefusal("the value the caller sent cannot be used")))

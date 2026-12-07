@@ -37,8 +37,9 @@ import (
 //
 // These are the replies to a call: a unary call, and a server stream that cannot start. Three
 // replies name no router error (grpcproxy.RouterReplyError lists them): an open server stream the
-// router ends itself (the subscription manager's UNAVAILABLE), masked builds' fallback reply, and
-// the health service's NOT_FOUND for an unknown service name.
+// router ends itself (the subscription manager's UNAVAILABLE), masked builds' fallback reply, which
+// carries the request id in Router-Guid all the same, and the health service's NOT_FOUND for an
+// unknown service name.
 
 // grpcRouterReply is one reply the gRPC listener writes itself: its status code, its sentence, and
 // its router error.

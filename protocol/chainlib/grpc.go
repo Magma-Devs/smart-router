@@ -470,7 +470,8 @@ func (apil *GrpcChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 		if err != nil {
 			// Every reply below is the router's own (grpcRouterReply): its status, its router error
 			// in Router-Error and in an ErrorInfo detail, and the request id in router-guid, as on a
-			// served call and on the HTTP refusal (MAG-5131). Even on error the relay result may carry
+			// served call and on the HTTP refusal (MAG-5131). Masked builds' fallback, the last, has
+			// the request id in router-guid and no router error. Even on error the relay result may carry
 			// response metadata (the router-cross-validation-* failure headers, a write's
 			// Router-Write-Outcome and Router-Tx-Hash): the proxy attaches it as gRPC trailers on the
 			// error path, so gRPC clients get the same structured signal as the HTTP interfaces.
@@ -547,6 +548,10 @@ func (apil *GrpcChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 			apil.logger.LogRequestAndResponse("grpc in/out", true, method, relayBodyForLog(string(reqBody), cmdFlags.DebugRelays), "", logged, msgSeed, time.Since(startTime), err)
 			failure := utils.FormatError("Failed to SendRelay", fmt.Errorf("%s", errMasking))
 			if masked {
+				// Masked builds' fallback names no router error (grpcproxy.RouterReplyError lists it),
+				// but the request id goes in router-guid: the masked reply names the same id, and a
+				// failure that came with no relay result has no other header to carry it.
+				replyMetadata.Set(common.GUID_HEADER_NAME, msgSeed)
 				return nil, replyMetadata, nil, failure
 			}
 			return nil, replyMetadata, nil, reply.err(msgSeed, replyMetadata)
