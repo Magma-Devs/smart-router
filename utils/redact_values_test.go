@@ -367,7 +367,7 @@ func TestRedactSecrets_AValueInEscapedQuotesWithholdsWhatReadingWithoutItWithhol
 		return rawSchemeLessURLInText.ReplaceAllStringFunc(s, RedactURL)
 	}
 	rng := rand.New(rand.NewSource(7))
-	for iter := 0; iter < 20000; iter++ {
+	for iter := 0; iter < sweepSize(20000); iter++ {
 		var b strings.Builder
 		for j := 0; j < 14; j++ {
 			b.WriteString(pieces[rng.Intn(len(pieces))])
@@ -381,15 +381,16 @@ func TestRedactSecrets_AValueInEscapedQuotesWithholdsWhatReadingWithoutItWithhol
 	}
 }
 
-// A reading is what the url passes write, with where each byte came from: its text is the passes'
-// output, and keptByBoth over a reading and itself writes that text back.
+// A reading is what the url passes write, with where each part came from: its text is the passes'
+// output, its spans make up that text, each part it keeps comes from where it says, in order, and
+// keptByBoth over a reading and itself writes that text back.
 func TestReadURLsIsTheURLPasses(t *testing.T) {
 	pieces := []string{
 		"https://", "a.example.com", "b.example.com:443", "localhost:8080", "user:pw@", "/", "?", "#", "&", "=",
 		`"`, `="`, `\"`, `=\"`, `\\`, "a://b", "v2", "KEY", " ", ",", "[redacted]", "/[redacted]", "é",
 	}
 	rng := rand.New(rand.NewSource(8))
-	for iter := 0; iter < 20000; iter++ {
+	for iter := 0; iter < sweepSize(5000); iter++ {
 		var b strings.Builder
 		for j := 0; j < 12; j++ {
 			b.WriteString(pieces[rng.Intn(len(pieces))])
@@ -399,13 +400,74 @@ func TestReadURLsIsTheURLPasses(t *testing.T) {
 			want := patterns[1].ReplaceAllStringFunc(patterns[0].ReplaceAllStringFunc(s, RedactURL), RedactURL)
 			rd := readURLs(s, patterns...)
 			require.Equal(t, want, rd.text, "%q", s)
-			require.Len(t, rd.from, len(rd.text))
-			for k, f := range rd.from {
-				if f >= 0 {
-					require.Equal(t, s[f], rd.text[k], "%q", s)
+			var text strings.Builder
+			kept := 0
+			for _, sp := range rd.spans {
+				require.Positive(t, sp.len(), "%q", s)
+				if sp.written != "" {
+					text.WriteString(sp.written)
+					continue
 				}
+				require.LessOrEqual(t, kept, sp.from, "%q", s)
+				text.WriteString(s[sp.from:sp.to])
+				kept = sp.to
 			}
+			require.Equal(t, rd.text, text.String(), "%q", s)
 			require.Equal(t, want, keptByBoth(s, rd, rd), "%q", s)
+		}
+	}
+}
+
+// byRuns hands twice each run between split bytes that holds a value in escaped quotes, whole, and
+// once each part of the text between and around them that is not empty, and writes what each
+// returns, in order.
+func TestByRunsReadsTwiceOnlyTheRunsThatHoldAValueInEscapedQuotes(t *testing.T) {
+	for _, tc := range []struct {
+		name, in    string
+		once, twice []string
+	}{
+		{"no value", `a b=c,d`, []string{`a b=c,d`}, nil},
+		{"one run", `a b.c/p?q=\"v\"&k=w d`, []string{`a `, ` d`}, []string{`b.c/p?q=\"v\"&k=w`}},
+		{"each split byte ends a run", "x=\\\"1\ty=\\\"2\nz=\\\"3\f{w=\\\"4}\r,v=\\\"5", []string{"\t", "\n", "\f{", "}\r,"}, []string{`x=\"1`, `y=\"2`, `z=\"3`, `w=\"4`, `v=\"5`}},
+		{"two values in one run", `a=\"b\"&c=\"d\" e`, []string{` e`}, []string{`a=\"b\"&c=\"d\"`}},
+		{"runs next to each other", `a=\"b, c=\"d`, []string{`, `}, []string{`a=\"b`, `c=\"d`}},
+		{"a run at either end", `=\"a b =\"`, []string{` b `}, []string{`=\"a`, `=\"`}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var once, twice []string
+			got := byRuns(tc.in, func(part string) string {
+				once = append(once, part)
+				return "<" + part + ">"
+			}, func(run string) string {
+				twice = append(twice, run)
+				return "[" + run + "]"
+			})
+			require.Equal(t, tc.once, once)
+			require.Equal(t, tc.twice, twice)
+			require.Equal(t, tc.in, strings.NewReplacer("<", "", ">", "", "[", "", "]", "").Replace(got), "each part written once, in order")
+			require.Len(t, got, len(tc.in)+2*(len(once)+len(twice)))
+		})
+	}
+}
+
+// Reading only the runs that hold a value in escaped quotes twice writes what reading the whole text
+// twice writes, in RedactSecrets' url pass and in ReplaceURLs alike: no url match holds a split byte.
+func TestRedactURLsReadsTheRunsAsTheWholeText(t *testing.T) {
+	pieces := []string{
+		"https://", "a.example.com", "b.example.com:443", "localhost:8080", "/", "?", "&", "#", ";", "=", "v", "k=",
+		`"`, `="`, `\"`, `=\"`, `\\`, `\n`, "a://b", "/KEY", "[redacted]", " ", "\t", "\n", ",", "{", "}",
+	}
+	rng := rand.New(rand.NewSource(9))
+	for iter := 0; iter < sweepSize(5000); iter++ {
+		var b strings.Builder
+		for j := 0; j < 24; j++ {
+			b.WriteString(pieces[rng.Intn(len(pieces))])
+		}
+		s := b.String()
+		want := keptByBoth(s, readURLs(s, urlInText, schemeLessURLInText), readURLs(s, rawURLInText, rawSchemeLessURLInText))
+		require.Equal(t, want, redactURLs(s), "%q", s)
+		if strings.Contains(s, "://") {
+			require.Equal(t, replaceCovered(s, "[address]", urlInText, rawURLInText), ReplaceURLs(s, "[address]"), "%q", s)
 		}
 	}
 }
@@ -421,19 +483,15 @@ func TestKeptByBothWithholdsWhatEitherReadingWithholds(t *testing.T) {
 		var rd reading
 		if w, ok := written[-1]; ok {
 			rd.text += w
-			for range len(w) {
-				rd.from = append(rd.from, -1)
-			}
+			rd.spans = append(rd.spans, span{written: w})
 		}
 		for _, c := range keep {
 			i := strings.IndexRune(s, c)
 			rd.text += string(c)
-			rd.from = append(rd.from, i)
+			rd.spans = append(rd.spans, span{from: i, to: i + 1})
 			if w, ok := written[i]; ok {
 				rd.text += w
-				for range len(w) {
-					rd.from = append(rd.from, -1)
-				}
+				rd.spans = append(rd.spans, span{written: w})
 			}
 		}
 		return rd
@@ -450,6 +508,10 @@ func TestKeptByBothWithholdsWhatEitherReadingWithholds(t *testing.T) {
 		{"a run each keeps a byte of", read("01256789", map[int]string{2: "<a>"}), read("01234789", map[int]string{4: "<b>"}), "012" + RedactedURLMark + "789"},
 		{"runs with nothing written", read("0156789", nil), read("0123489", nil), "0189"},
 		{"one run with nothing written", read("012456789", nil), read("0123456789", nil), "012456789"},
+		{"written before the first byte kept", read("3456789", map[int]string{-1: "<a>"}), read("23456789", map[int]string{-1: "<b>"}), "<a>3456789"},
+		{"written after the last byte kept", read("0123", map[int]string{3: "<a>"}), read("01234", map[int]string{4: "<b>"}), "0123<a>"},
+		{"two writes in one run each reading leaves out", read("0156789", map[int]string{1: "<a>"}), read("0123489", map[int]string{4: "<b>"}), "01" + RedactedURLMark + "89"},
+		{"a write just before a byte both keep is in no run left out", read("01246789", nil), read("012356789", map[int]string{5: "<b>"}), "0126789"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.want, keptByBoth(s, tc.a, tc.b))

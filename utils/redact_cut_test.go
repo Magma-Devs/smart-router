@@ -3,6 +3,7 @@ package utils
 import (
 	"fmt"
 	"math/rand"
+	"os"
 	"regexp"
 	"strings"
 	"testing"
@@ -78,22 +79,57 @@ func sweepStep() int {
 	return 1
 }
 
-// CutMiddleRedacted is CutMiddle(RedactSecrets(s)), byte for byte, with a secret of every shape at
-// every offset of every filler: across either cut, in the part the cut drops, and at either end.
-// Each filler is long enough that every case is cut in parts, rather than redacted whole; a part
-// that finds no place to stop within its reach, as in a base64 or hex run, keeps a shorter form
-// (checkedCut), and in compact JSON and prose every cut is the whole cut. And where redacting the
-// whole text withholds the secret, no fragment of it survives the cut, or the log layer's pass over
-// it. (A token glued to a word, such as "alocalhost/v2/<key>", is no url to RedactSecrets, whole or
-// cut.)
+// offsetStep is how far apart the offsets TestCutMiddleRedacted_IsRedactThenCutAtEveryOffset tries
+// are: every one with fullSweeps, else every seventh, or every thirteenth under the race detector.
+// Both are prime to the length of the unit each filler repeats, so the offsets tried still fall at
+// every place in that unit.
+func offsetStep() int {
+	switch {
+	case fullSweeps:
+		return 1
+	case raceEnabled:
+		return 13
+	}
+	return 7
+}
+
+// fullSweeps runs the redaction sweeps at their full size, as before a change to the url patterns,
+// the readings or the cuts: REDACT_FULL_SWEEPS=1 go test ./utils/. A default run tries a part of
+// what each tries then.
+var fullSweeps = os.Getenv("REDACT_FULL_SWEEPS") != ""
+
+// sweepSize is how many texts a random sweep tries: n by default, a quarter of n under the race
+// detector, and ten times n with fullSweeps.
+func sweepSize(n int) int {
+	switch {
+	case fullSweeps:
+		return 10 * n
+	case raceEnabled:
+		return n / 4
+	}
+	return n
+}
+
+// CutMiddleRedacted is CutMiddle(RedactSecrets(s)), byte for byte, or a shorter form of it, with a
+// secret of every shape at every offset of every filler (every seventh by default, offsetStep): across
+// either cut, in the part the cut drops, and at either end. And where redacting the whole text
+// withholds the secret, no fragment of it survives the cut, or the log layer's pass over it. (A token
+// glued to a word, such as "alocalhost/v2/<key>", is no url to RedactSecrets, whole or cut.)
+//
+// Each filler is cutSweepLength bytes long, so that every case is cut in parts rather than redacted
+// whole. In compact JSON and in prose every cut is the whole cut. In a base64 or hex run, a run with
+// no split byte and a dotted path, a part can find no place to stop within its reach and keeps a
+// shorter form, which checkedCut checks; that comes from the cut, not from the url patterns. While
+// the fillers were shorter than the size cutMiddleRedacted redacts whole, every case here was
+// redacted whole, and so was the whole cut in every filler without any cut being made.
 func TestCutMiddleRedacted_IsRedactThenCutAtEveryOffset(t *testing.T) {
 	registerCutValues(t)
 	r := configuredSecrets.Load()
-	cases, withheld, cutInParts := 0, 0, 0
+	cases, withheld, cutInParts, counted := 0, 0, 0, 0
 	for _, shape := range cutShapes {
 		for _, filler := range cutFillers {
 			text := strings.Repeat(filler.text, cutSweepLength/len(filler.text)+1)[:cutSweepLength]
-			for i := 0; i <= len(text); i += sweepStep() {
+			for i := 0; i <= len(text); i += offsetStep() {
 				s := text[:i] + shape.token + text[i:]
 				for _, cut := range testCuts {
 					checked := checkedCut(r, s, cut.head, cut.tail, cut.marker)
@@ -107,8 +143,13 @@ func TestCutMiddleRedacted_IsRedactThenCutAtEveryOffset(t *testing.T) {
 					if checked.redacted < len(s) {
 						cutInParts++
 					}
+					if shape.name != cutShapeKeptWhole {
+						counted++
+					}
 					if fragment(checked.whole, shape.secret) == "" {
-						withheld++
+						if shape.name != cutShapeKeptWhole {
+							withheld++
+						}
 						if f := fragment(RedactSecrets(checked.got), shape.secret); f != "" {
 							t.Fatalf("%s, %s, offset %d, %s: a fragment %q of the secret survived in %q", shape.name, filler.name, i, cut.name, f, checked.got)
 						}
@@ -118,8 +159,14 @@ func TestCutMiddleRedacted_IsRedactThenCutAtEveryOffset(t *testing.T) {
 		}
 	}
 	require.Equal(t, cases, cutInParts, "every case is cut in parts")
-	require.Greater(t, withheld, cases*8/10, "most cases withhold the secret, so the fragment check is not vacuous")
+	require.Greater(t, withheld, counted*9/10, "nearly every case withholds the secret, so the fragment check is not vacuous")
 }
+
+// cutShapeKeptWhole names the cutShapes row whose secret redacting the whole text keeps: the
+// registered value's mark inside the value in escaped quotes ends the value, as a value holds no "[",
+// and so the url, before the secret. The row checks the cut against the whole cut, and is left out of
+// the share of cases that withhold their secret.
+const cutShapeKeptWhole = "a registered value with a space in an escaped quoted query value"
 
 // cutSweepLength is how long a filler TestCutMiddleRedacted_IsRedactThenCutAtEveryOffset sweeps is:
 // past what cutMiddleRedacted redacts whole for every test cut, a token aside.

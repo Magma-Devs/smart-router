@@ -47,8 +47,8 @@ const urlStopBytes = " \t\n\f\r\"'`<>\\^{}|[],;)"
 // The same value with its quotes escaped, `=\"…\"`, is read whole too, as Go's url.Error writes its
 // url with %q. It keeps the raw form's bounds, and holds a backslash only in an escape %q writes
 // (escapedQuoteValueChar), so it ends at the first escaped quote. An escaped quote followed by a ","
-// or a brace opens no value either, so a JSON string that holds JSON keeps its keys. A text that
-// holds one is read with it and without it (redactURLs).
+// or a brace opens no value either, so a JSON string that holds JSON keeps its keys. A run of text
+// that holds one is read with it and without it (redactURLs).
 const queryChar = `(?:` + rawQuotedValue + `|=\\"` + escapedQuoteValueChar + `*\\"|[^` + queryStop + `])`
 
 // rawQueryChar is queryChar without the value in escaped quotes: the query as a text with none is
@@ -188,7 +188,11 @@ func ReplaceURLs(s, replacement string) string {
 	if !strings.Contains(s, escapedValueOpen) {
 		return urlInText.ReplaceAllLiteralString(s, replacement)
 	}
-	return replaceCovered(s, replacement, urlInText, rawURLInText)
+	return byRuns(s, func(part string) string {
+		return urlInText.ReplaceAllLiteralString(part, replacement)
+	}, func(run string) string {
+		return replaceCovered(run, replacement, urlInText, rawURLInText)
+	})
 }
 
 // RedactSecrets withholds every secret in s: each value the configuration

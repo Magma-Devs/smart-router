@@ -133,7 +133,7 @@ func TestRedactSecrets_AURLInAJSONStringLeavesTheJSONValid(t *testing.T) {
 		"{", "}", "[", "]", "[redacted]", "/[redacted]", "a://b", ":", "'", "x", "v2", "é",
 	}
 	rng := rand.New(rand.NewSource(5))
-	for iter := 0; iter < 20000; iter++ {
+	for iter := 0; iter < sweepSize(20000); iter++ {
 		var b strings.Builder
 		for j := 0; j < 10; j++ {
 			b.WriteString(pieces[rng.Intn(len(pieces))])
