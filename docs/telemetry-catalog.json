@@ -210,7 +210,7 @@
     {
       "name": "rpc_endpoint_internal_operations_total",
       "type": "counter",
-      "help": "Total chain-tracker polls and gRPC reflection sessions the router sent an upstream on its own behalf, by operation (latest_block, block_hash, reflection) and outcome (success, failed).",
+      "help": "Total requests the per-endpoint chain tracker sent or tried to send (latest_block, block_hash), and gRPC reflection sessions the router tried on an upstream (reflection), on the router's own behalf, by operation and outcome (success, failed).",
       "labels": [
         "spec",
         "apiInterface",

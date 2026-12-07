@@ -40,11 +40,12 @@ type EndpointPoller struct {
 	onPollObservation func(block int64, latency time.Duration, err error, at time.Time)
 
 	// onTrackerRequest, if set, is invoked ONCE for every upstream request this poller
-	// actually sends, with the request's kind (metrics.TrackerRequestKind*) and how the send
-	// ended (nil on success). The EndpointMonitor wires it to the tracker request counter and
+	// sends or tries to send, with the request's kind (metrics.TrackerRequestKind*) and how the
+	// send ended (nil on success). The EndpointMonitor wires it to the tracker request counter and
 	// the internal-operations counter (MAG-4563). Called from sendRawRequest — the single
-	// transport chokepoint all three request paths funnel through — so it counts requests the
-	// node received, never poll ticks that returned early or were gated away.
+	// transport chokepoint all three request paths funnel through — so it counts requests that
+	// went out to the transport, failed ones included, never poll ticks that returned early or
+	// were gated away.
 	// Nil in standalone/test use.
 	onTrackerRequest func(kind string, err error)
 
@@ -511,10 +512,10 @@ func (ecf *EndpointPoller) sendRawRequest(ctx context.Context, requestData []byt
 	if ecf.directConnection == nil {
 		return nil, fmt.Errorf("no direct connection for endpoint %s", ecf.logName())
 	}
-	// Counted for every request that goes out, so the number matches what the upstream
-	// node was actually asked for, with how the send ended. Deliberately AFTER the
-	// no-connection guard above (nothing was sent, so nothing is counted); a request that
-	// fails or times out still reached the node and still cost it work, and counts as failed.
+	// Counted for every request that goes out to the transport, with how the send ended.
+	// Deliberately AFTER the no-connection guard above (nothing was tried, so nothing is
+	// counted); a request that was tried and failed or timed out counts, as failed, whether or
+	// not it reached the node.
 	//
 	// A gRPC poll the router could not build, for want of a method definition no provider of the
 	// chain has given, never left the router (routersession.ErrNoMethodDescriptor): the node was
