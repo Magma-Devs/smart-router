@@ -164,8 +164,8 @@ func TestChainRefusesTheGraphErrorsOfInheritance(t *testing.T) {
 	require.Equal(t, "CONFLICT", Chain(specs, "CONFLICTKID").Findings[0].Spec, "a dependant's findings are the import's")
 }
 
-// "inherit": false opts out of the parents' rows and plain_text (PRD §2.1, §5.6, revision 15): the
-// chain keeps their shapes, so a parent whose section fails takes it down as dependency_invalid,
+// "inherit": false opts out of the parents' rows only (PRD §2.1, §5.6, revision 15): the chain keeps
+// their shapes and plain_text, so a parent whose section fails takes it down as dependency_invalid,
 // its own dependants with it. While its parents pass, it is no reduced coverage.
 func TestChainAnOptedOutChainFallsBackWithAFailingParent(t *testing.T) {
 	optOut := `{"schema_version": 1, "inherit": false}`
@@ -188,8 +188,8 @@ func TestChainAnOptedOutChainFallsBackWithAFailingParent(t *testing.T) {
 // A chain's plain_text names REST reads it declares, or an import does (PRD §2.1, MAG-5254): the list
 // matches a read's method exactly, so an entry that names no api would leave the read it meant
 // JSON-only. A child can name its parent's apis, and only add to a parent's list: declaring the list
-// is the chain's opt-in, which a child of an opted-in chain inherits, and undoes only with
-// "inherit": false.
+// is the chain's opt-in, which every child of an opted-in chain inherits, "inherit": false or not
+// (revision 15), and cannot undo.
 func TestChainChecksPlainTextNamesADeclaredRESTApi(t *testing.T) {
 	restSpec := func(index, imports, errors string) string {
 		raw := `{"index": "` + index + `", "enabled": true, "imports": [` + imports + `],

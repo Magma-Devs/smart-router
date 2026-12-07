@@ -123,12 +123,11 @@ Invariants the router enforces at run time, for every spec from every source:
   empty list included, a read's 2xx that is not valid JSON is `C5`, except on the methods the list
   names: each a `"VERB /path"`, as a row's `methods` names a REST api (§2.2), naming an api the
   chain or an import declares (the validator checks both). It doesn't wait on the switch (§7),
-  whose go/no-go reads node errors only. A child of a chain that declares it is opted in too and
-  can only name more methods, unless it sets `"inherit": false`: it then keeps its own list only,
-  and with none of its own the rule is off for it.
-- `inherit`: `false` inherits no rows and no `plain_text` (Step 1's opt-outs, Appendix B). The
-  parents' shapes still apply, so an opted-out chain reads its replies' shapes as before; a child
-  drops a shape only by disabling its `id`. Doesn't affect api inheritance.
+  whose go/no-go reads node errors only. A child of a chain that declares it is opted in too,
+  whatever its `inherit` says, and can only name more methods.
+- `inherit`: `false` inherits no rows (Step 1's opt-outs, Appendix B). The parents' shapes and
+  `plain_text` still apply, so an opted-out chain reads its replies as before; a child drops a
+  shape only by disabling its `id`. Doesn't affect api inheritance.
 - Defaults, as if written: `rows`, `shapes`, `write_rows` `[]`; `plain_text` absent (the rule off);
   `inherit` `true`; per row, `scope` `"both"`, `field` `"text"`, `reason` `"invalid"` on a `C2` row,
   and `write` `"may_have_run"` on a row whose `scope` isn't `read` (a `read` row has no `write`). A section
@@ -260,7 +259,7 @@ New code in `DoExpandSpec` (`types/spec/expand.go`), which today merges only `ap
   parents' order, with a row the child replaces by `id` in the parent row's place and one it
   disables dropped; shapes the same way. `plain_text` adds the parents' methods, and a parent's
   declaration, an empty list included, declares it for the child. `write_rows` isn't
-  inherited: each chain sets its own. `"inherit": false` drops the parents' rows and `plain_text`.
+  inherited: each chain sets its own. `"inherit": false` drops the parents' rows only.
 - Resolve and validate the whole graph before any policy acts. Errors: missing parents, cycles,
   duplicate local ids, mixed schemas, incompatible definitions of one inherited id (the child must
   replace or disable it explicitly), a disabling entry naming no inherited id, one name with two
@@ -684,8 +683,8 @@ chain on its bundled spec. Error policies are the bundled ones in every case (§
   4.1, 4.3, 5 and 6), logged as reduced coverage; its dependants with it, unrelated chains
   untouched. A chain with no section, its own or in a spec it imports, is not reduced coverage: it
   runs on the router's own rules with no gauge and no alert. A chain that opts out of its parents'
-  rows (`"inherit": false`, CANTO in Step 1) is still their dependant: it keeps their shapes
-  (§2.1), so a parent whose section fails takes it down with the rest, as
+  rows (`"inherit": false`, CANTO in Step 1) is still their dependant: it keeps their shapes and
+  `plain_text` (§2.1), so a parent whose section fails takes it down with the rest, as
   `dependency_invalid`, with the gauge and the alert (Avi, 3 Dec 2026). While its parents pass, it
   reads 0 like any healthy chain. lava-specs CI runs the same validation on every spec PR, and
   router CI runs it over lava-specs main (§6), so this is a guard, not a path.

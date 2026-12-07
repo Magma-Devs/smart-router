@@ -284,3 +284,71 @@ func TestCheckXRPLResponseError_FlaggedIsClassified(t *testing.T) {
 		require.False(t, classification.IsNodeAtFault, "%q", engineResult)
 	}
 }
+
+// An error inside an element's result is a node error in a batch as it is on its own (MAG-5049),
+// and the elements are combined as on every chain: a success masks its siblings unless
+// BatchNodeErrorOnAny is set.
+func TestXRPLBatchReadsEachElementsResult(t *testing.T) {
+	original := BatchNodeErrorOnAny
+	t.Cleanup(func() { BatchNodeErrorOnAny = original })
+
+	const (
+		ok          = `{"id":1,"result":{"ledger_index":100,"status":"success"}}`
+		lgrNotFound = `{"id":2,"result":{"error":"lgrNotFound","error_code":21,"error_message":"ledgerNotFound","status":"error"}}`
+		txnNotFound = `{"id":3,"result":{"error":"txnNotFound","error_code":29,"error_message":"Transaction not found.","status":"error"}}`
+		envelope    = `{"id":4,"error":{"code":-32000,"message":"gateway said no"}}`
+	)
+	check := JsonrpcBatchResponseErrorChecker(common.ChainFamilyXRP)
+	evm := JsonrpcBatchResponseErrorChecker(common.ChainFamilyEVM)
+
+	for _, tc := range []struct {
+		name           string
+		body           string
+		onAny          bool
+		wantError      bool
+		wantMessage    string
+		wantEVMError   bool
+		wantEVMMessage string
+	}{
+		{name: "all succeed", body: "[" + ok + "]"},
+		{name: "the only element is not found", body: "[" + lgrNotFound + "]", wantError: true, wantMessage: "lgrNotFound: ledgerNotFound"},
+		{
+			name: "every element is not found", body: "[" + lgrNotFound + "," + txnNotFound + "]",
+			wantError: true, wantMessage: "lgrNotFound: ledgerNotFound,-,txnNotFound: Transaction not found.",
+		},
+		{name: "a success masks a not found by default", body: "[" + ok + "," + lgrNotFound + "]"},
+		{
+			name: "a not found beside a success in strict mode", body: "[" + ok + "," + lgrNotFound + "]", onAny: true,
+			wantError: true, wantMessage: "lgrNotFound: ledgerNotFound",
+		},
+		{
+			// To the envelope walker the not found is a success, and it masks the envelope error.
+			name: "an envelope error beside a not found", body: "[" + envelope + "," + lgrNotFound + "]",
+			wantError: true, wantMessage: "gateway said no,-,lgrNotFound: ledgerNotFound",
+		},
+		{
+			name: "an envelope error alone reads as on every chain", body: "[" + envelope + "]",
+			wantError: true, wantMessage: "gateway said no", wantEVMError: true, wantEVMMessage: "gateway said no",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			BatchNodeErrorOnAny = tc.onAny
+			found, message := check([]byte(tc.body), http.StatusOK)
+			require.Equal(t, tc.wantError, found)
+			require.Equal(t, tc.wantMessage, message)
+
+			// Another chain's batch still reads the envelope only.
+			found, message = evm([]byte(tc.body), http.StatusOK)
+			require.Equal(t, tc.wantEVMError, found)
+			require.Equal(t, tc.wantEVMMessage, message)
+		})
+	}
+}
+
+// The not found inside a batch element gets the same registry row as on its own.
+func TestXRPLBatchElementNotFoundIsClassified(t *testing.T) {
+	check := JsonrpcBatchResponseErrorChecker(common.ChainFamilyXRP)
+	found, message := check([]byte(`[{"id":1,"result":{"error":"lgrNotFound","error_message":"ledgerNotFound","status":"error"}}]`), http.StatusOK)
+	require.True(t, found)
+	require.Equal(t, common.RouterErrorChainBlockNotFound.Name, common.ClassifyError(nil, common.ChainFamilyXRP, common.TransportJsonRPC, http.StatusOK, message).Name)
+}
