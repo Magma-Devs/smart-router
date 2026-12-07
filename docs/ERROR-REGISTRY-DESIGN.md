@@ -977,13 +977,17 @@ reading was the wrong one.
    500. See the second rule in 9.1.
 3. **A 404 is retried.** It keeps the lagging-node and gateway case working, at up to 3 upstream
    calls per not-found read, which is the dominant REST read pattern (a client polling for an
-   unmined transaction). Accepted together with 6, which is what makes the cost bearable.
+   unmined transaction). Accepted together with 6, which is what makes the cost bearable. On a path
+   the spec does not list, a read's 404 ends the request after the first provider since MAG-5254
+   (§9.6): the node does not serve the path.
 4. **400, 409, 413 and 422 are not retried.** The research doc made every blockchain
    error retryable only because it deferred retry-worthiness to a later step; the probe data
    settles it, and no other node can answer these. 405 and 501 were in this list until MAG-2771:
    each is the gateway's own refusal of a verb or a route, which another provider may not share,
-   so both are now retried (decision 11).
-5. **Message rows above status rows.** The ordering contract in 9.1.
+   so both are now retried (decision 11). On a REST read a bare 409 is retried since MAG-5254: it is
+   no transaction there, and another provider may serve the read (§9.6).
+5. **Message rows above status rows.** The ordering contract in 9.1. On a REST read a 401, 402 or
+   403 is decided by its status ahead of every row since MAG-5254 (§9.6).
 6. **A node error reply logs at DEBUG**, not ERROR, whether or not the endpoint is at fault. The
    metric is unchanged (`LogCodedNodeAnswer` fires `EmitErrorMetric` exactly as `LogCodedError`
    does), so `smartrouter_errors_total` keeps counting every attempt, and the request's
