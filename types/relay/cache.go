@@ -442,6 +442,11 @@ type StickySessionGet struct {
 // only on the write that stored it. Both are absent from a cache server older than MAG-4128,
 // where they read as zero and false: a router takes TtlMs == 0 as "not reported" and then
 // ignores Created too.
+//
+// Known limit: TtlMs is whole milliseconds, rounded down, so a live claim with less than one
+// millisecond left also reports zero. For that last millisecond a router reads the reply as an
+// older server's and falls back to the claim's epoch. It is left so on purpose: reporting such a
+// claim as one millisecond would let a router trust its copy after the store dropped the claim.
 type StickySessionReply struct {
 	Found    bool   `json:"found"`
 	Provider string `json:"provider"`
