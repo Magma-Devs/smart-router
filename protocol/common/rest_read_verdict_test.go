@@ -1,6 +1,7 @@
 package common
 
 import (
+	"net/http"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -115,4 +116,31 @@ func TestReadsJSONAnswersOnly_AChainOptsInByDeclaringPlainText(t *testing.T) {
 
 	RegisterChainPlainText(declared, spectypes.RefusedErrorsSection(), true)
 	require.False(t, ReadsJSONAnswersOnly(declared, "GET /blocks/{height}"), "a section the boot check refused declares nothing")
+}
+
+// The prediction tools read a REST read as the router does (MAG-5254): IsRESTReadMethod is the
+// parser's read (no write, no Cosmos SDK broadcast, listed or not), and RESTReadOnTop puts the
+// chapter's order on top of the router's rows where no spec row decided.
+func TestRESTReadOnTop_PredictsTheRoutersRead(t *testing.T) {
+	for method, read := range map[string]bool{
+		"GET /blocks/{height}":             true,
+		"POST /cosmos/tx/v1beta1/simulate": true,
+		"GET /cosmos/tx/v1beta1/txs":       true, // the search by events
+		"POST /cosmos/tx/v1beta1/txs":      false,
+		"POST /cosmos/tx/v1beta1/txs/":     false,
+		"POST /v1/transactions (stateful)": true, // a write only when the spec says so (isWrite)
+	} {
+		require.Equal(t, read, IsRESTReadMethod(spectypes.APIInterfaceRest, method, false), method)
+		require.False(t, IsRESTReadMethod(spectypes.APIInterfaceRest, method, true), "%s as a write", method)
+		require.False(t, IsRESTReadMethod(spectypes.APIInterfaceJsonRPC, method, false), "%s on jsonrpc", method)
+	}
+
+	record := ErrorRecord{Interface: spectypes.APIInterfaceRest, Status: http.StatusConflict}
+	rows := Verdict{Stage: StageRouterRows, RouterError: RouterErrorChainTxAlreadyKnown}
+	require.Equal(t, RouterErrorNodeUnrecognizedError, RESTReadOnTop(rows, record, ReplyContext{RESTRead: true}).RouterError, "a read's bare 409")
+	require.Equal(t, RouterErrorChainTxAlreadyKnown, RESTReadOnTop(rows, record, ReplyContext{IsWrite: true}).RouterError, "a write's")
+	byRow := Verdict{Stage: StageSpecRow, Row: &spectypes.ErrorRow{ID: "x.conflict"}, RouterError: RouterErrorChainTxAlreadyKnown}
+	require.Equal(t, RouterErrorChainTxAlreadyKnown, RESTReadOnTop(byRow, record, ReplyContext{RESTRead: true}).RouterError, "a spec row's verdict stands")
+	grpc := ErrorRecord{Interface: spectypes.APIInterfaceGrpc, Status: http.StatusConflict}
+	require.Equal(t, RouterErrorChainTxAlreadyKnown, RESTReadOnTop(rows, grpc, ReplyContext{RESTRead: true}).RouterError, "another interface's")
 }

@@ -3,6 +3,7 @@ package common
 import (
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -57,6 +58,35 @@ func RESTReadVerdict(rowsVerdict *RouterError, status int, notTheNodesAnswer boo
 		return RouterErrorNodeUnrecognizedError
 	}
 	return rowsVerdict
+}
+
+// CosmosRESTBroadcastPath is Cosmos SDK's REST transaction broadcast, a POST. A GET of the same path
+// is the search by events. A POST to it is a broadcast whether the spec lists it as a write or not
+// (rpcInterfaceMessages.RestMessage.Broadcast, MAG-5326).
+const CosmosRESTBroadcastPath = "/cosmos/tx/v1beta1/txs"
+
+// IsRESTReadMethod reports whether a REST api, named as a row's methods name one (ErrorRowMethod,
+// "VERB name"), is a read as the REST parser reads it (rpcInterfaceMessages.RestMessage.IsRead):
+// not a write (isWrite: the spec marks it stateful) and not Cosmos SDK's broadcast, which a spec may
+// not list as one. Any other interface's method is no REST read. The prediction tools (the family
+// check, the generated row tests) set ReplyContext.RESTRead from it.
+func IsRESTReadMethod(apiInterface, method string, isWrite bool) bool {
+	return apiInterface == spectypes.APIInterfaceRest && !isWrite &&
+		strings.TrimSuffix(method, "/") != http.MethodPost+" "+CosmosRESTBroadcastPath
+}
+
+// RESTReadOnTop is verdict as the router finally reads a REST read's reply (MAG-5254): where no spec
+// row decided it, the chapter's order on top of the router's rows (RESTReadVerdict), as the REST
+// sender and the results manager apply it. A reply a spec row decided keeps that row's verdict, as
+// an acting row does (ChainErrorPolicy.ActingVerdict), and any other reply's verdict is unchanged. A
+// prediction is of an error reply, never of a 2xx that is not the node's answer. The prediction
+// tools read their verdicts through it, so they predict what the router does.
+func RESTReadOnTop(verdict Verdict, record ErrorRecord, ctx ReplyContext) Verdict {
+	if !ctx.RESTRead || record.Interface != spectypes.APIInterfaceRest || verdict.Row != nil {
+		return verdict
+	}
+	verdict.RouterError = RESTReadVerdict(verdict.RouterError, record.Status, false)
+	return verdict
 }
 
 // restBareTableAccessDenied reports the statuses the REST table files as the provider refusing the
