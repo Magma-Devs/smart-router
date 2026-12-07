@@ -433,7 +433,8 @@ func statusEvidence(status int) copyEvidence {
 
 // restCallerStatuses are the bare REST statuses that say the caller sent something wrong (Part V
 // section 5). On a write, such a status cannot tell "insufficient funds" from "sequence already used"
-// (Stellar's tx_bad_seq, Cosmos code 32), and a client told "rejected" after its transaction landed
+// (Stellar's tx_bad_seq under a 400; Cosmos says it with code 32 under a 200, the node's 2xx answer,
+// which restReplyAsToday reads), and a client told "rejected" after its transaction landed
 // signs again. So until the chain's REST write rows ship, the node's reply goes back as it came, with
 // no Router-Write-Outcome; then only a row that reads it as a refusal makes the copy refused.
 var restCallerStatuses = map[int]struct{}{
