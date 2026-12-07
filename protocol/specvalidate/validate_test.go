@@ -148,7 +148,8 @@ func TestSectionReportsEachRule(t *testing.T) {
 		{"plain_text naming a method twice", `{"schema_version":1,"plain_text":["GET /a","GET /a"]}`, "2.1/plain_text", nil},
 		{"plain_text naming a path without its verb", `{"schema_version":1,"plain_text":["/blocks/tip/hash"]}`, "2.1/plain_text", nil},
 		{"plain_text naming a verb in lower case", `{"schema_version":1,"plain_text":["get /blocks/tip/hash"]}`, "2.1/plain_text", nil},
-		{"plain_text naming a path without its slash", `{"schema_version":1,"plain_text":["GET blocks/tip/hash"]}`, "2.1/plain_text", nil},
+		{"plain_text naming a verb and no api", `{"schema_version":1,"plain_text":["GET "]}`, "2.1/plain_text", nil},
+		{"plain_text naming a verb alone", `{"schema_version":1,"plain_text":["GET"]}`, "2.1/plain_text", nil},
 		{"plain_text naming a method with two spaces", `{"schema_version":1,"plain_text":["GET  /blocks/tip/hash"]}`, "2.1/plain_text", nil},
 	}
 	for _, tc := range cases {
@@ -327,10 +328,18 @@ func TestTheSchemaNamesEveryFieldTheRouterDecodes(t *testing.T) {
 	require.Equal(t, jsonFields(reflect.TypeOf(spectypes.ShapeWhen{})), keys(schema.Defs["shape"].Properties["when"].Properties))
 }
 
-// The schema's enums and row id pattern are the validator's own vocabulary, so a class, reason,
-// write verdict, scope, field or interface added to one cannot be missing from the other.
+// The schema's enums, row id pattern and plain_text entry pattern are the validator's own vocabulary,
+// so a class, reason, write verdict, scope, field or interface added to one cannot be missing from
+// the other.
 func TestTheSchemaEnumsAreTheValidatorsVocabulary(t *testing.T) {
 	var schema struct {
+		Properties struct {
+			PlainText struct {
+				Items struct {
+					Pattern string `json:"pattern"`
+				} `json:"items"`
+			} `json:"plain_text"`
+		} `json:"properties"`
 		Defs struct {
 			Interface struct {
 				Enum []string `json:"enum"`
@@ -361,6 +370,7 @@ func TestTheSchemaEnumsAreTheValidatorsVocabulary(t *testing.T) {
 	require.Equal(t, copyOf(scopes), copyOf(row["scope"].Enum))
 	require.Equal(t, copyOf(fields), copyOf(row["field"].Enum))
 	require.Equal(t, rowIDPattern.String(), row["id"].Pattern)
+	require.Equal(t, plainTextMethodPattern.String(), schema.Properties.PlainText.Items.Pattern, "a plain_text entry")
 }
 
 // The lists the validator enforces are the router's own.

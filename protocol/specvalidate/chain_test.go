@@ -219,6 +219,23 @@ func TestChainChecksPlainTextNamesADeclaredRESTApi(t *testing.T) {
 	}
 	require.NotContains(t, rules(Chain(specs, "ORPHAN").Findings), "2.1/plain_text", "with an import unread, its apis are unknown")
 
+	// An entry names an api as the spec writes it: with spaces (CONCORDIUM) or without a leading
+	// slash (ARWEAVE's POST collection).
+	named := catalog(t,
+		`{"index": "SPACED", "enabled": true, "api_collections": [{"enabled": true, "collection_data": {"api_interface": "rest", "type": "GET"},
+			"apis": [{"name": "/v0/accBalance/{account address}", "enabled": true}]}],
+			"errors": {"schema_version": 1, "plain_text": ["GET /v0/accBalance/{account address}"]}}`,
+		`{"index": "SLASHLESS", "enabled": true, "api_collections": [{"enabled": true, "collection_data": {"api_interface": "rest", "type": "POST"},
+			"apis": [{"name": "transaction", "enabled": true}]}],
+			"errors": {"schema_version": 1, "plain_text": ["POST transaction"]}}`,
+		`{"index": "SLASHLESSTYPO", "enabled": true, "api_collections": [{"enabled": true, "collection_data": {"api_interface": "rest", "type": "POST"},
+			"apis": [{"name": "transaction", "enabled": true}]}],
+			"errors": {"schema_version": 1, "plain_text": ["POST transactions"]}}`,
+	)
+	require.Empty(t, Chain(named, "SPACED").Findings, "a CONCORDIUM-style name with a space")
+	require.Empty(t, Chain(named, "SLASHLESS").Findings, "an ARWEAVE-style name without a slash")
+	require.Equal(t, []string{"2.1/plain_text"}, rules(Chain(named, "SLASHLESSTYPO").Findings), "a slash-less name the chain does not declare")
+
 	resolved := spectypes.ResolveErrors(specs, "CHILD")
 	require.True(t, resolved.DeclaresPlainText())
 	require.Equal(t, []string{"GET /gateway/{id}", "GET /child/{id}"}, resolved.PlainText)

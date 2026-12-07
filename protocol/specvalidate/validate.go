@@ -98,8 +98,10 @@ var (
 	fields        = []string{spectypes.ErrorRowFieldText, spectypes.ErrorRowFieldDetail}
 	rowIDPattern  = regexp.MustCompile(`^[a-z][a-z0-9]*\.[a-z0-9]+(_[a-z0-9]+)*$`)
 	// plainTextMethodPattern is a plain_text entry: a REST method as a row's methods name one
-	// (common.ErrorRowMethod), "VERB /path".
-	plainTextMethodPattern = regexp.MustCompile(`^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS) /\S*$`)
+	// (common.ErrorRowMethod), "VERB name": the verb, one space, then the api's name as the spec
+	// writes it, which may hold spaces (CONCORDIUM's "/v0/accBalance/{account address}") or start
+	// without a slash (ARWEAVE's POST "transaction").
+	plainTextMethodPattern = regexp.MustCompile(`^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS) \S.*$`)
 )
 
 // Section checks spec's own `errors` section. served is every interface the spec serves, its
@@ -130,7 +132,7 @@ func Section(spec spectypes.Spec, served map[string]bool) []Finding {
 	// JSON-only (MAG-5254); whether it names an api the chain declares is plainTextAPIs'.
 	for _, method := range section.PlainText {
 		if !plainTextMethodPattern.MatchString(method) {
-			v.add("", "2.1/plain_text", ReasonRuleViolation, "%q is not a REST method: \"VERB /path\", as a row's methods name one", method)
+			v.add("", "2.1/plain_text", ReasonRuleViolation, "%q is not a REST method: \"VERB name\", the verb, one space and the api's name, as a row's methods name one", method)
 		}
 	}
 	shapeIDs := map[string]bool{}
