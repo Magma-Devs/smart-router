@@ -1,7 +1,6 @@
 package chainlib
 
 import (
-	"errors"
 	"sort"
 	"strconv"
 	"strings"
@@ -209,27 +208,27 @@ func (bpm *BaseProtocolMessage) GetCrossValidationParameters() (common.CrossVali
 	if maxPresent {
 		maxParticipants, err = strconv.Atoi(maxParticipantsStr)
 		if err != nil || maxParticipants < 1 {
-			return common.CrossValidationParams{}, true, errors.New("invalid cross-validation max-participants: must be a positive integer")
+			return common.CrossValidationParams{}, true, common.NewCallerRefusal("invalid cross-validation max-participants: must be a positive integer")
 		}
 	} else {
-		return common.CrossValidationParams{}, true, errors.New("cross-validation max-participants header is required when using cross-validation")
+		return common.CrossValidationParams{}, true, common.NewCallerRefusal("cross-validation max-participants header is required when using cross-validation")
 	}
 
 	if thresholdPresent {
 		agreementThreshold, err = strconv.Atoi(agreementThresholdStr)
 		if err != nil || agreementThreshold < 1 {
-			return common.CrossValidationParams{}, true, errors.New("invalid cross-validation agreement-threshold: must be a positive integer")
+			return common.CrossValidationParams{}, true, common.NewCallerRefusal("invalid cross-validation agreement-threshold: must be a positive integer")
 		}
 	} else {
-		return common.CrossValidationParams{}, true, errors.New("cross-validation agreement-threshold header is required when using cross-validation")
+		return common.CrossValidationParams{}, true, common.NewCallerRefusal("cross-validation agreement-threshold header is required when using cross-validation")
 	}
 
 	// Validate that agreementThreshold <= maxParticipants
 	if agreementThreshold > maxParticipants {
-		return common.CrossValidationParams{}, true, errors.New("cross-validation agreement-threshold cannot be greater than max-participants")
+		return common.CrossValidationParams{}, true, common.NewCallerRefusal("cross-validation agreement-threshold cannot be greater than max-participants")
 	}
 
-	utils.FormatInfo("CrossValidation parameters parsed",
+	utils.FormatDebug("CrossValidation parameters parsed",
 		utils.LogAttr("maxParticipants", maxParticipants),
 		utils.LogAttr("agreementThreshold", agreementThreshold))
 

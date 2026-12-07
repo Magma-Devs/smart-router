@@ -167,8 +167,9 @@ func (apip *GrpcChainParser) getSupportedApi(name, connectionType string) (*ApiC
 }
 
 // methodInSpec reads what the chain spec says about a gRPC method before any of the call's
-// messages: switchedOff when the spec lists it with "enabled": false, subscription when a
-// SUBSCRIBE parse directive names it. A method the spec does not list is neither.
+// messages: switchedOff when the spec lists it with "enabled": false or only in a collection it
+// disables, subscription when a SUBSCRIBE parse directive names it. A method the spec does not
+// list is neither.
 func (apip *GrpcChainParser) methodInSpec(method string) (switchedOff, subscription bool) {
 	if apip == nil {
 		return false, false
@@ -315,7 +316,7 @@ func (apip *GrpcChainParser) ParseMsg(url string, data []byte, connectionType st
 	metadata, overwriteReqBlock, _ := apip.HandleHeaders(metadata, apiCollection, spectypes.Header_pass_send)
 	if name, ok := unsendableGrpcHeader(metadata); ok {
 		// grpc-go would refuse to send it, and that local refusal must not count against a node.
-		return nil, fmt.Errorf("gRPC header %q has a value gRPC cannot send", name)
+		return nil, common.NewCallerRefusal(fmt.Sprintf("gRPC header %q has a value gRPC cannot send", name))
 	}
 
 	settingHeaderDirective, _, _ := apip.GetParsingByTag(spectypes.FUNCTION_TAG_SET_LATEST_IN_METADATA)
@@ -420,6 +421,22 @@ func NewGrpcChainListener(
 	return chainListener
 }
 
+// logGrpcRelayReceived writes a unary call's request line, at debug. The headers are redacted only
+// for a line that is written, so below debug it builds nothing.
+func logGrpcRelayReceived(ctx context.Context, method string, headers []pairingtypes.Metadata) {
+	if !utils.IsDebugEnabled() {
+		return
+	}
+	utils.FormatDebug("in <<< GRPC Relay ",
+		utils.LogAttr("GUID", ctx),
+		utils.LogAttr(utils.KEY_REQUEST_ID, ctx),
+		utils.LogAttr(utils.KEY_TASK_ID, ctx),
+		utils.LogAttr(utils.KEY_TRANSACTION_ID, ctx),
+		utils.LogAttr("_method", method),
+		utils.LogAttr("headers", common.RedactMetadata(headers)),
+	)
+}
+
 // Serve http server for GrpcChainListener
 func (apil *GrpcChainListener) Serve(ctx context.Context, cmdFlags common.ConsumerCmdFlags) {
 	// Guard that the GrpcChainListener instance exists
@@ -442,14 +459,7 @@ func (apil *GrpcChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 		dappID := extractDappIDFromGrpcHeader(metadataValues)
 
 		grpcHeaders := convertToMetadataMapOfSlices(metadataValues)
-		utils.FormatInfo("in <<< GRPC Relay ",
-			utils.LogAttr("GUID", ctx),
-			utils.LogAttr(utils.KEY_REQUEST_ID, ctx),
-			utils.LogAttr(utils.KEY_TASK_ID, ctx),
-			utils.LogAttr(utils.KEY_TRANSACTION_ID, ctx),
-			utils.LogAttr("_method", method),
-			utils.LogAttr("headers", common.RedactMetadata(grpcHeaders)),
-		)
+		logGrpcRelayReceived(ctx, method, grpcHeaders)
 		metricsData := metrics.NewRelayAnalytics(dappID, apil.endpoint.ChainID, apiInterface)
 		metricsData.SetProcessingTimestampBeforeRelay(startTime)
 		consumerIp := common.GetIpFromGrpcContext(ctx)
@@ -516,16 +526,39 @@ func (apil *GrpcChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 				replyMetadata.Set(common.GUID_HEADER_NAME, msgSeed)
 				return nil, replyMetadata, nil, noAnswer.Err()
 			}
+			// Any other failure gets the router's sentence and none of err's text, which is the
+			// router's own account of the relay: UNKNOWN, as before, or INVALID_ARGUMENT for a value
+			// the caller must fix. The log lines below keep err, under the request id the reply
+			// carries in router-guid. Masked mode keeps its masked reply, except for a value the
+			// caller must fix: that sentence holds only the caller's own input or fixed words, so it
+			// is kept there, as the refusals above are.
+			answer := grpcRelayFailedStatus(err)
+			masked := metrics.ReturnMaskedErrors != "false" && answer.Code() != codes.InvalidArgument
 			errMasking := apil.logger.GetUniqueGuidResponseForError(err, msgSeed)
-			apil.logger.LogRequestAndResponse("grpc in/out", true, method, relayBodyForLog(string(reqBody), cmdFlags.DebugRelays), "", errMasking, msgSeed, time.Since(startTime), err)
+			logged := answer.Message()
+			if masked {
+				logged = errMasking
+			}
+			apil.logger.LogRequestAndResponse("grpc in/out", true, method, relayBodyForLog(string(reqBody), cmdFlags.DebugRelays), "", logged, msgSeed, time.Since(startTime), err)
+			failure := utils.FormatError("Failed to SendRelay", fmt.Errorf("%s", errMasking))
 			// Even on error the relay result may carry response metadata — notably the
 			// router-cross-validation-* failure headers synthesized on a quorum/structural failure. Surface it
 			// (the proxy attaches it as gRPC trailers on the error path) so gRPC clients get the same
-			// structured cross-validation signal as the HTTP interfaces. nil/empty when there is nothing to
-			// propagate, preserving prior behavior for ordinary errors.
-			return nil, convertRelayMetaDataToMDMetaData(relayReply.GetMetadata()), nil, utils.FormatError("Failed to SendRelay", fmt.Errorf("%s", errMasking))
+			// structured cross-validation signal as the HTTP interfaces. The request id goes in
+			// router-guid in masked mode too: the masked reply names the same id, and a failure that
+			// came with no relay result has no other header to carry it.
+			replyMetadata := convertRelayMetaDataToMDMetaData(relayReply.GetMetadata())
+			replyMetadata.Set(common.GUID_HEADER_NAME, msgSeed)
+			if masked {
+				return nil, replyMetadata, nil, failure
+			}
+			return nil, replyMetadata, nil, answer.Err()
 		}
-		apil.logger.LogRequestAndResponse("grpc in/out", false, method, string(reqBody), "", "", msgSeed, time.Since(startTime), nil)
+		// A success is written at debug only (LogRequestAndResponse): the body is copied into a
+		// string for a line that is written.
+		if utils.IsDebugEnabled() {
+			apil.logger.LogRequestAndResponse("grpc in/out", false, method, string(reqBody), "", "", msgSeed, time.Since(startTime), nil)
+		}
 
 		// A node's headers and trailers go back as it sent them, those the spec passes (MAG-5129).
 		headersToReply := convertRelayMetaDataToMDMetaData(relayReply.Metadata)
@@ -633,6 +666,30 @@ func requestGUID(ctx *context.Context) uint64 {
 // switchedOffGRPCMethodMessage is the whole sentence a caller gets for a method the chain spec
 // switched off, with status UNIMPLEMENTED.
 const switchedOffGRPCMethodMessage = "The router does not serve this method"
+
+// grpcRelayFailedMessage is the whole sentence a caller gets, with status UNKNOWN, for a relay that
+// failed for a reason the listener has no reply of its own for and that carries no sentence of the
+// router's (common.RouterSentence). The reason is in the router's log under the request id the reply
+// carries in router-guid.
+const grpcRelayFailedMessage = "the router could not complete the request"
+
+// grpcRelayFailedStatus is the status for a relay that failed with err, when the listener has no
+// reply of its own for it: the outermost router's sentence err carries (common.RouterSentence),
+// alone, INVALID_ARGUMENT when it refuses a value the caller must fix (common.IsCallerRefusal) and
+// UNKNOWN otherwise, or UNKNOWN with grpcRelayFailedMessage. The sentence has each address and
+// secret in it withheld (common.RedactAddresses), as every reply text the router writes does, since
+// a router sentence can quote the client's request.
+func grpcRelayFailedStatus(err error) *status.Status {
+	var sentence common.RouterSentence
+	if !errors.As(err, &sentence) {
+		return status.New(codes.Unknown, grpcRelayFailedMessage)
+	}
+	code := codes.Unknown
+	if common.IsCallerRefusal(sentence) {
+		code = codes.InvalidArgument
+	}
+	return status.New(code, common.RedactAddresses(sentence.RouterSentence()))
+}
 
 // refuseUnservedCall refuses, before any of the call's messages is read and before any provider is
 // asked, a call the router does not serve (MAG-5133):
@@ -813,7 +870,9 @@ func (apil *GrpcChainListener) makeStreamRelayCallback(subscriptionManager GRPCS
 						utils.LogAttr("_method", method),
 					)
 				}
-				apil.logger.LogRequestAndResponse("grpc stream in/out", false, method, string(reqBody), "", "", connectionUniqueId, time.Since(startTime), nil)
+				if utils.IsDebugEnabled() {
+					apil.logger.LogRequestAndResponse("grpc stream in/out", false, method, string(reqBody), "", "", connectionUniqueId, time.Since(startTime), nil)
+				}
 			},
 		}, nil
 	}
@@ -962,7 +1021,9 @@ func NewGrpcChainProxy(ctx context.Context, nConns uint, rpcProviderEndpoint rou
 	// Same context for lifetime and dial: this is a startup path, and ctx is the
 	// process's. There is nothing to distinguish — unlike the direct-RPC path,
 	// which builds its pool inside a relay (MAG-2808).
-	conn, err := chainproxy.NewGRPCConnector(ctx, ctx, nConns, nodeUrl)
+	// The connector's lines name the url as configured, trailing slash included: the url label of
+	// its per-url series.
+	conn, err := chainproxy.NewGRPCConnectorFor(ctx, ctx, nConns, nodeUrl, rpcProviderEndpoint.NodeUrls[0].Url)
 	if err != nil {
 		return nil, err
 	}
@@ -974,7 +1035,7 @@ func newGrpcChainProxy(ctx context.Context, averageBlockTime time.Duration, pars
 		// NodeUrl is what carries grpc-config onto the request path; without it
 		// cp.NodeUrl.GrpcConfig is the zero value and descriptor-source is invisible
 		// here no matter what the config says (MAG-2350).
-		BaseChainProxy:   BaseChainProxy{averageBlockTime: averageBlockTime, ErrorHandler: newNodeErrorHandler(common.TransportGRPC, rpcProviderEndpoint.ChainID, rpcProviderEndpoint.ApiInterface), ChainID: rpcProviderEndpoint.ChainID, NodeUrl: rpcProviderEndpoint.NodeUrls[0], HashedNodeUrl: chainproxy.HashURL(rpcProviderEndpoint.NodeUrls[0].Url)},
+		BaseChainProxy:   BaseChainProxy{averageBlockTime: averageBlockTime, ErrorHandler: newNodeErrorHandler(common.TransportGRPC, rpcProviderEndpoint.ChainID, rpcProviderEndpoint.ApiInterface).forNode(rpcProviderEndpoint.Name, rpcProviderEndpoint.NodeUrls[0].Url), ChainID: rpcProviderEndpoint.ChainID, NodeUrl: rpcProviderEndpoint.NodeUrls[0], HashedNodeUrl: chainproxy.HashURL(rpcProviderEndpoint.NodeUrls[0].Url)},
 		descriptorsCache: &common.SafeSyncMap[string, *desc.MethodDescriptor]{},
 		chainDescriptors: GrpcChainDescriptors(parser).For(rpcProviderEndpoint.NodeUrls[0].GrpcConfig),
 	}
@@ -990,7 +1051,7 @@ func newGrpcChainProxy(ctx context.Context, averageBlockTime time.Duration, pars
 	// this connection is kept open so it needs to be closed on teardown
 	go func() {
 		<-ctx.Done()
-		utils.FormatInfo("tearing down reflection connection, context done")
+		utils.FormatDebug("tearing down reflection connection, context done")
 		conn.ReturnRpc(reflectionConnection)
 	}()
 
@@ -1036,7 +1097,7 @@ func (cp *GrpcChainProxy) resolveMethod(ctx context.Context, descriptorSource gr
 			utils.FormatDebug("gRPC node gave no definition of the method, using another provider's",
 				utils.LogAttr("method", path),
 				utils.LogAttr("chainID", cp.BaseChainProxy.ChainID),
-				utils.LogAttr("error", err.Error()))
+				utils.LogAttr("error", cp.nodeError(err).Error()))
 			return shared, sharedSource, nil
 		}
 	}
@@ -1120,7 +1181,7 @@ func (cp *GrpcChainProxy) methodDescriptorFor(ctx context.Context, descriptorSou
 	if err != nil {
 		// Not logged here: verification reads the failed lookup (resolveMethod) and logs its verdict,
 		// and a url held for it would otherwise log an error on every retry (MAG-5134).
-		return nil, utils.FormatErrorSilent("descriptorSource.FindSymbol", err, traceAttrs(ctx)...)
+		return nil, utils.FormatErrorSilent("descriptorSource.FindSymbol", cp.nodeError(err), traceAttrs(ctx)...)
 	}
 	serviceDescriptor, ok := descriptor.(*desc.ServiceDescriptor)
 	if !ok {
@@ -1137,7 +1198,7 @@ func (cp *GrpcChainProxy) methodDescriptorFor(ctx context.Context, descriptorSou
 func (cp *GrpcChainProxy) SendNodeMsg(ctx context.Context, chainMessage ChainMessageForSend) (relayReply *RelayReplyWrapper, err error) {
 	conn, err := cp.conn.GetRpc(ctx, true)
 	if err != nil {
-		return nil, utils.FormatError("grpc get connection failed ", err, traceAttrs(ctx)...)
+		return nil, utils.FormatError("grpc get connection failed ", cp.nodeError(err), traceAttrs(ctx)...)
 	}
 	defer cp.conn.ReturnRpc(conn)
 

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gofiber/fiber/v2"
@@ -23,7 +24,7 @@ type httpRelayRequest struct {
 	path           string // the request path, as the handler's received line names it
 	url            string // SendRelay's url argument
 	body           string // the relayed body, also the request on the debug-level success line
-	loggedBody     string // the body as the received and failure lines print it (relayBodyForLog); relayHTTP sets it
+	loggedBody     string // the body as the received and failure lines print it (relayBodyForLog); relayHTTP sets it for a line it writes
 	connectionType string // SendRelay's connection type
 	logMethod      string // the method on the in/out line
 	logPath        string // the path on the in/out line
@@ -34,7 +35,8 @@ type httpRelayRequest struct {
 // the reply.
 type httpRelaySpec struct {
 	request func(fiberCtx *fiber.Ctx) httpRelayRequest
-	// logReceived writes the handler's "request received" line.
+	// logReceived writes the handler's "request received" line, at debug: relayHTTP calls it only
+	// when debug is enabled.
 	logReceived func(ctx context.Context, guid uint64, msgSeed, dappID string, req httpRelayRequest, headers []pairingtypes.Metadata)
 	// logModule names the in/out lines LogRequestAndResponse writes.
 	logModule string
@@ -66,6 +68,12 @@ func (spec httpRelaySpec) logged(body string) string {
 	return spec.logSafe(body)
 }
 
+// loggedBody is a request body as the received and failure lines print it: through logSafe, then
+// cut unless --debug-relays (relayBodyForLog).
+func (spec httpRelaySpec) loggedBody(body string) string {
+	return relayBodyForLog(spec.logged(body), spec.debugRelays)
+}
+
 // relayHTTP is the handler every HTTP listener route relays through.
 func (apil *chainListenerBase) relayHTTP(spec httpRelaySpec) fiber.Handler {
 	chainID := apil.endpoint.ChainID
@@ -74,9 +82,6 @@ func (apil *chainListenerBase) relayHTTP(spec httpRelaySpec) fiber.Handler {
 		fiberCtx.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSONCharsetUTF8)
 		startTime := time.Now()
 		req := spec.request(fiberCtx)
-		// A body holds what the client sent, a signed transaction included; the received and
-		// failure lines carry its cut form unless --debug-relays (MAG-4454).
-		req.loggedBody = relayBodyForLog(spec.logged(req.body), spec.debugRelays)
 		dappID := extractDappIDFromFiberContext(fiberCtx)
 		analytics := metrics.NewRelayAnalytics(dappID, chainID, apiInterface)
 		analytics.SetProcessingTimestampBeforeRelay(startTime)
@@ -95,7 +100,13 @@ func (apil *chainListenerBase) relayHTTP(spec httpRelaySpec) fiber.Handler {
 		ctx = utils.ExtractWantedHeadersFromCachedMap(metadataValues, ctx)
 		userIp := GetHeaderFromCachedMap(metadataValues, common.IP_FORWARDING_HEADER_NAME, fiberCtx.IP())
 		headers := convertToMetadataMap(metadataValues)
-		spec.logReceived(ctx, guid, msgSeed, dappID, req, headers)
+		// A body holds what the client sent, a signed transaction included; the received and
+		// failure lines carry its cut form unless --debug-relays (MAG-4454). It is cut, and the
+		// received line's headers redacted, only for a line that is written.
+		if utils.IsDebugEnabled() {
+			req.loggedBody = spec.loggedBody(req.body)
+			spec.logReceived(ctx, guid, msgSeed, dappID, req, headers)
+		}
 
 		relayResult, err := apil.relaySender.SendRelay(ctx, req.url, req.body, req.connectionType, dappID, userIp, analytics, headers)
 		reply := relayResult.GetReply()
@@ -108,7 +119,7 @@ func (apil *chainListenerBase) relayHTTP(spec httpRelaySpec) fiber.Handler {
 			}
 			if spec.refusal != nil {
 				if status, body, loggedReply, headers, ok := spec.refusal(err, msgSeed); ok {
-					apil.logger.LogRequestAndResponse(spec.logModule, true, req.logMethod, req.logPath, req.loggedBody, loggedReply, msgSeed, time.Since(startTime), err)
+					apil.logger.LogRequestAndResponse(spec.logModule, true, req.logMethod, req.logPath, spec.loggedBody(req.body), loggedReply, msgSeed, time.Since(startTime), err)
 					fiberCtx.Status(status)
 					// A refusal is made before any provider is asked, so no relay ran to put the
 					// request's headers on it. The request id goes on here, the one the body's guid
@@ -124,7 +135,7 @@ func (apil *chainListenerBase) relayHTTP(spec httpRelaySpec) fiber.Handler {
 			// request log records what the client is sent.
 			failed := failedRelayReplyFor(relayResult, err, msgSeed, fiberCtx.Body(), spec.failed, apil.logger)
 			if !failed.listenerAnswer {
-				apil.logger.LogRequestAndResponse(spec.logModule, true, req.logMethod, req.logPath, req.loggedBody, loggedReply(spec.logged(string(failed.body))), msgSeed, time.Since(startTime), err)
+				apil.logger.LogRequestAndResponse(spec.logModule, true, req.logMethod, req.logPath, spec.loggedBody(req.body), loggedReply(spec.logged(string(failed.body))), msgSeed, time.Since(startTime), err)
 			}
 			return sendFailedRelayReply(fiberCtx, failed, reply.GetMetadata())
 		}
@@ -193,7 +204,7 @@ func receivedAttrs(ctx context.Context, guid uint64, attrs ...utils.Attribute) [
 // logReceivedWithSeedAfterDapp writes the received line the REST POST and GraphQL handlers share.
 func logReceivedWithSeedAfterDapp(message string) func(context.Context, uint64, string, string, httpRelayRequest, []pairingtypes.Metadata) {
 	return func(ctx context.Context, guid uint64, msgSeed, dappID string, req httpRelayRequest, headers []pairingtypes.Metadata) {
-		utils.FormatInfo(message, receivedAttrs(ctx, guid,
+		utils.FormatDebug(message, receivedAttrs(ctx, guid,
 			utils.LogAttr("path", req.path),
 			utils.LogAttr("dappID", dappID),
 			utils.LogAttr("msgSeed", msgSeed),
@@ -222,6 +233,15 @@ type wsListenerBase struct {
 	wsSubscriptionManager      WSSubscriptionManager
 	websocketConnectionLimiter *WebsocketConnectionLimiter
 	wsWG                       sync.WaitGroup // tracks active downstream WS goroutines for Shutdown drain
+	// openWebSockets is the count wsWG holds, which a WaitGroup does not expose: it moves at each
+	// wsWG.Add and wsWG.Done.
+	openWebSockets atomic.Int64
+}
+
+// OpenWebSocketConnections is the number of WebSocket connections the listener's Shutdown waits
+// for: an upgrade being answered, or a connection being served.
+func (wsl *wsListenerBase) OpenWebSocketConnections() int64 {
+	return wsl.openWebSockets.Load()
 }
 
 func newWSListenerBase(refererData *RefererData, wsSubscriptionManager WSSubscriptionManager) wsListenerBase {
@@ -254,11 +274,13 @@ func (wsl *wsListenerBase) websocketRoutes(ctx context.Context, app *fiber.App, 
 			return fiber.ErrUpgradeRequired
 		}
 		wsl.wsWG.Add(1)
+		wsl.openWebSockets.Add(1)
 		c.Locals("allowed", true)
 		err := c.Next()
 		// If the upgrade did not succeed (anything other than 101 Switching
 		// Protocols), the websocket goroutine will not run, so balance the Add.
 		if c.Response().StatusCode() != fiber.StatusSwitchingProtocols {
+			wsl.openWebSockets.Add(-1)
 			wsl.wsWG.Done()
 		}
 		return err
@@ -268,6 +290,7 @@ func (wsl *wsListenerBase) websocketRoutes(ctx context.Context, app *fiber.App, 
 	apiInterface := base.endpoint.ApiInterface
 	webSocketCallback := websocket.New(func(websocketConn *websocket.Conn) {
 		defer wsl.wsWG.Done()
+		defer wsl.openWebSockets.Add(-1)
 		canOpenConnection, decreaseIpConnection := wsl.websocketConnectionLimiter.CanOpenConnection(websocketConn)
 		defer decreaseIpConnection()
 		if !canOpenConnection {

@@ -26,15 +26,35 @@ const (
 )
 
 func init() {
-	holdoffEvents = metrics.RegisterOrReuse(prometheus.DefaultRegisterer, prometheus.NewCounterVec(prometheus.CounterOpts{
+	holdoffEvents = metrics.RegisterOrReuse(prometheus.DefaultRegisterer, newHoldoffEvents(), metrics.KeepUnregisteredOnFailure)
+	holdoffDurations = metrics.RegisterOrReuse(prometheus.DefaultRegisterer, newHoldoffDurations(), metrics.KeepUnregisteredOnFailure)
+}
+
+func newHoldoffEvents() *prometheus.CounterVec {
+	return prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "smartrouter_rate_limit_holdoffs_total",
 		Help: "Rate-limit hold-off registry events: recorded (a 429 held an endpoint off), escalated (a vendor's hold-off widened to the whole provider entry: its name on one chain and api-interface), cleared (an answer dropped the penalty).",
-	}, []string{"provider", "event"}), metrics.KeepUnregisteredOnFailure)
-	holdoffDurations = metrics.RegisterOrReuse(prometheus.DefaultRegisterer, prometheus.NewHistogramVec(prometheus.HistogramOpts{
+	}, []string{"provider", "event"})
+}
+
+func newHoldoffDurations() *prometheus.HistogramVec {
+	return prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Name:    "smartrouter_rate_limit_holdoff_seconds",
 		Help:    "Applied hold-off durations, showing upstream Retry-After magnitudes against the exponential default.",
 		Buckets: []float64{15, 30, 60, 120, 300, 600, 1800, 3600},
-	}, []string{"provider"}), metrics.KeepUnregisteredOnFailure)
+	}, []string{"provider"})
+}
+
+// MetricCollectors returns a fresh, unregistered copy of the collectors this package registers at
+// init, for the telemetry catalog.
+func MetricCollectors() []prometheus.Collector {
+	return []prometheus.Collector{newHoldoffEvents(), newHoldoffDurations()}
+}
+
+// MetricUnits is the unit of each family MetricCollectors builds, for the telemetry catalog.
+var MetricUnits = map[string]metrics.FamilyUnit{
+	"smartrouter_rate_limit_holdoffs_total":  metrics.Unitless(metrics.UnitlessCount),
+	"smartrouter_rate_limit_holdoff_seconds": metrics.Measured(metrics.UnitSeconds),
 }
 
 // providerLabel makes a registry key safe as a metric label. The ws path keys the

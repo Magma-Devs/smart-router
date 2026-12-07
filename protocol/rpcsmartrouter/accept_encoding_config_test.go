@@ -58,6 +58,8 @@ func TestAcceptEncodingRejectsUnsupportedValue(t *testing.T) {
 		_, err := ParseStaticProviderEndpoints(v, list)
 		require.Error(t, err, list)
 		require.Contains(t, err.Error(), `unsupported accept-encoding "br"`, list)
-		require.Contains(t, err.Error(), "solana-mainnet.gateway.tatum.io", "the error names the url")
+		require.Contains(t, err.Error(), "provider sol-tatum, node url 2", "the error names the url by its provider and place")
+		require.Contains(t, err.Error(), common.URLFingerprint("https://solana-mainnet.gateway.tatum.io"), "and by its fingerprint")
+		require.NotContains(t, err.Error(), "gateway.tatum.io", "never by its host")
 	}
 }

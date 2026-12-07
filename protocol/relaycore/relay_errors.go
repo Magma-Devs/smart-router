@@ -49,6 +49,18 @@ func (r *RelayErrors) sanitizeError(err error) string {
 	return errMsg
 }
 
+// agreementKey is the text by which GetBestErrorMessageForUser counts providers that agree on an
+// error. An error that names its node (common.WithNodeAddressAs) is one node's failure: its key
+// holds the node's name, so two nodes whose IP addresses both read "[address]" in the text do not
+// count as agreeing, as two nodes named by their hosts do not.
+func (r *RelayErrors) agreementKey(err error) string {
+	key := r.sanitizeError(err)
+	if name := common.NodeNameIn(err); name != "" {
+		key += " {node:" + name + "}"
+	}
+	return key
+}
+
 // AddError adds a new error to the RelayErrors collection
 func (r *RelayErrors) AddError(err RelayError) {
 	r.RelayErrors = append(r.RelayErrors, err)
@@ -77,7 +89,7 @@ func (r *RelayErrors) GetBestErrorMessageForUser() RelayError {
 	bestIsExternal := false
 	errorMap := make(map[string][]int)
 	for idx, relayError := range r.RelayErrors {
-		errorMessage := r.sanitizeError(relayError.Err)
+		errorMessage := r.agreementKey(relayError.Err)
 		errorMap[errorMessage] = append(errorMap[errorMessage], idx)
 		currentResult := relayError.ProviderInfo.ProviderReputationSummary * float64(relayError.ProviderInfo.ProviderStake)
 		isExternal := relayError.RouterError != nil && relayError.RouterError.Category == common.CategoryExternal

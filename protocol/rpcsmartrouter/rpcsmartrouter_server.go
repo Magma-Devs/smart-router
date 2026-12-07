@@ -99,6 +99,9 @@ type RPCSmartRouterServer struct {
 	initialized          atomic.Bool
 	enableSelectionStats bool // feature flag to enable selection stats header
 
+	// openRelays counts the client relays in SendParsedRelay, for router_shutdown.
+	openRelays atomic.Int64
+
 	// Optional read-only secondary cache tier (docs/SECONDARY-CACHE.md);
 	// nil when unconfigured. Typed as the narrow CacheReader so SetEntry/Flush are
 	// compile-time errors — read-only is structural, not conventional.
@@ -351,9 +354,15 @@ func (rpcss *RPCSmartRouterServer) ServeRPCRequests(
 		OnTrackerRequest: func(endpointURL, kind string) {
 			rpcss.smartRouterEndpointMetrics.RecordTrackerRequest(listenEndpoint.ChainID, listenEndpoint.ApiInterface, endpointURL, kind)
 		},
+		// Each block-by-number fetch (fork detection's block hashes) and whether it got the hash:
+		// rpc_endpoint_fetch_block_{success,fails}. A failed one fails the poll cycle without
+		// reaching OnFetchError, which is the latest-block fetch's.
+		OnBlockFetch: func(endpointURL string, success bool) {
+			rpcss.smartRouterEndpointMetrics.RecordBlockFetch(listenEndpoint.ChainID, listenEndpoint.ApiInterface, endpointURL, false, success)
+		},
 		OnNewBlock: func(endpointURL string, fromBlock, toBlock int64) {
 			utils.FormatTrace("endpoint ChainTracker detected new block",
-				utils.LogAttr("endpoint", endpointURL),
+				utils.LogAttr("endpoint", metrics.NodeLogName("", endpointURL)),
 				utils.LogAttr("fromBlock", fromBlock),
 				utils.LogAttr("toBlock", toBlock),
 			)
@@ -362,7 +371,7 @@ func (rpcss *RPCSmartRouterServer) ServeRPCRequests(
 		},
 		OnFork: func(endpointURL string, blockNum int64) {
 			utils.FormatWarning("endpoint ChainTracker detected fork", nil,
-				utils.LogAttr("endpoint", endpointURL),
+				utils.LogAttr("endpoint", metrics.NodeLogName("", endpointURL)),
 				utils.LogAttr("blockNum", blockNum),
 			)
 		},
@@ -1102,7 +1111,9 @@ func crossValidationFinality(requestedBlock, latestBlock, finalizationDistance i
 // Phase 1.1 capacity guard; full group-aware quorum selection lands in Phase 1.2.
 // The returned string is the structured cross-validation failure reason (one of the
 // CrossValidationReasonInsufficient* request-time values), so the caller can surface it to the client via
-// the failure-reason header; it is "" when there is no error.
+// the failure-reason header; it is "" when there is no error. Each refusal's description is also the
+// whole sentence a gRPC caller is answered with (common.WithRouterSentence), without the counts logged
+// after it; its text and errors.Is on PairingListEmptyError are unchanged.
 func (rpcss *RPCSmartRouterServer) validateCrossValidationCapacity(ctx context.Context, selection relaycore.Selection, params *common.CrossValidationParams, addon string, extensions []string, method string) (string, error) {
 	if selection != relaycore.CrossValidation || params == nil {
 		return "", nil
@@ -1115,24 +1126,26 @@ func (rpcss *RPCSmartRouterServer) validateCrossValidationCapacity(ctx context.C
 		candidateProviders += rpcss.sessionManager.BackupCountForRequest(addon, extensions, method, ctx)
 	}
 	if params.MaxParticipants > candidateProviders {
-		return common.CrossValidationReasonInsufficientCapacity, utils.FormatError("requested cross-validation maxParticipants exceeds available candidate endpoints",
+		const sentence = "requested cross-validation maxParticipants exceeds available candidate endpoints"
+		return common.CrossValidationReasonInsufficientCapacity, common.WithRouterSentence(sentence, utils.FormatError(sentence,
 			routersession.PairingListEmptyError,
 			utils.LogAttr("maxParticipants", params.MaxParticipants),
 			utils.LogAttr("candidateEndpoints", candidateProviders),
 			utils.LogAttr("method", method),
 			utils.LogAttr("addon", addon),
 			utils.LogAttr("extensions", extensions),
-			utils.LogAttr("GUID", ctx))
+			utils.LogAttr("GUID", ctx)))
 	}
 	if params.MinGroups > candidateGroups {
-		return common.CrossValidationReasonInsufficientGroups, utils.FormatError("cross-validation minGroups exceeds available distinct candidate provider groups",
+		const sentence = "cross-validation minGroups exceeds available distinct candidate provider groups"
+		return common.CrossValidationReasonInsufficientGroups, common.WithRouterSentence(sentence, utils.FormatError(sentence,
 			routersession.PairingListEmptyError,
 			utils.LogAttr("minGroups", params.MinGroups),
 			utils.LogAttr("candidateProviderGroups", candidateGroups),
 			utils.LogAttr("method", method),
 			utils.LogAttr("addon", addon),
 			utils.LogAttr("extensions", extensions),
-			utils.LogAttr("GUID", ctx))
+			utils.LogAttr("GUID", ctx)))
 	}
 	// Per-group quorum (2.3) is stricter than MinGroups diversity: each of MinGroups groups must
 	// independently reach AgreementThreshold matching responses. Two extra request-time guards:
@@ -1143,19 +1156,21 @@ func (rpcss *RPCSmartRouterServer) validateCrossValidationCapacity(ctx context.C
 	//      count alone (checked above) is insufficient when a group has too few providers to ever corroborate.
 	if params.PerGroupQuorum {
 		if needed := params.MinGroups * params.AgreementThreshold; params.MaxParticipants < needed {
-			return common.CrossValidationReasonInsufficientCapacity, utils.FormatError("per-group cross-validation requires maxParticipants >= minGroups * agreementThreshold",
+			const sentence = "per-group cross-validation requires maxParticipants >= minGroups * agreementThreshold"
+			return common.CrossValidationReasonInsufficientCapacity, common.WithRouterSentence(sentence, utils.FormatError(sentence,
 				routersession.PairingListEmptyError,
 				utils.LogAttr("maxParticipants", params.MaxParticipants),
 				utils.LogAttr("minGroups", params.MinGroups),
 				utils.LogAttr("agreementThreshold", params.AgreementThreshold),
 				utils.LogAttr("needed", needed),
 				utils.LogAttr("method", method),
-				utils.LogAttr("GUID", ctx))
+				utils.LogAttr("GUID", ctx)))
 		}
 		groupCounts := rpcss.sessionManager.GroupCountsForRequest(addon, extensions, method, ctx)
 		adequateGroups := relaycore.QualifyingGroupCount(groupCounts, params.AgreementThreshold)
 		if adequateGroups < params.MinGroups {
-			return common.CrossValidationReasonInsufficientGroups, utils.FormatError("per-group cross-validation: too few candidate groups have enough providers to each reach the agreement threshold",
+			const sentence = "per-group cross-validation: too few candidate groups have enough providers to each reach the agreement threshold"
+			return common.CrossValidationReasonInsufficientGroups, common.WithRouterSentence(sentence, utils.FormatError(sentence,
 				routersession.PairingListEmptyError,
 				utils.LogAttr("minGroups", params.MinGroups),
 				utils.LogAttr("agreementThreshold", params.AgreementThreshold),
@@ -1164,7 +1179,7 @@ func (rpcss *RPCSmartRouterServer) validateCrossValidationCapacity(ctx context.C
 				utils.LogAttr("method", method),
 				utils.LogAttr("addon", addon),
 				utils.LogAttr("extensions", extensions),
-				utils.LogAttr("GUID", ctx))
+				utils.LogAttr("GUID", ctx)))
 		}
 	}
 	return "", nil
@@ -1365,7 +1380,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayWithRetries(ctx context.Context, ret
 				// ProcessingResult hands back a node error with err == nil when nothing succeeded. Only
 				// a result is health; an error answer makes the probe inconclusive, below.
 				if err == nil && relayResult != nil && relayResult.Reply != nil && relayProvesEndpointHealthy(relayResult) {
-					utils.FormatInfo("[+] init relay succeeded",
+					utils.FormatDebug("[+] init relay succeeded",
 						utils.LogAttr("GUID", ctx),
 						utils.LogAttr("chainID", rpcss.listenEndpoint.ChainID),
 						utils.LogAttr("APIInterface", rpcss.listenEndpoint.ApiInterface),
@@ -1656,6 +1671,12 @@ type unclearWriteError struct {
 func (e *unclearWriteError) Error() string {
 	return "transaction status unclear: " + e.reason + "; the transaction may already have been submitted — verify on-chain before resubmitting"
 }
+
+// RouterSentence is the whole message: the router wrote it from fixed words, so the gRPC listener
+// answers the caller with it (common.RouterSentence).
+func (e *unclearWriteError) RouterSentence() string { return e.Error() }
+
+var _ common.RouterSentence = (*unclearWriteError)(nil)
 
 // The reasons, in the order unclearWriteReason tries them. A timeout covers every deadline: the
 // request's budget, the attempt's own, a dial or a response that timed out, and a gateway's 504.
@@ -2357,6 +2378,9 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 
 	relaySentTime := time.Now()
 
+	rpcss.openRelays.Add(1)
+	defer rpcss.openRelays.Add(-1)
+
 	// Every return below ends the relay, so the event is written once, here, from what it returned.
 	// cause is the error the relay's processing ended with, before the unclear-write substitution.
 	var relayProcessor *relaycore.RelayProcessor
@@ -2453,6 +2477,7 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 	if err != nil && (relayProcessor == nil || !relayProcessor.HasResults()) {
 		// we can't send anymore, and we don't have any responses
 		cause = err
+		writeNoProvidersForAddon(err)
 
 		// A request-time cross-validation fail-fast (capacity/diversity check that aborts before any relay
 		// completes) produces no RelayResult, so the structured failure-reason header would otherwise be
@@ -3464,9 +3489,10 @@ func shouldFailSessionForResult(err error, relayResult *common.RelayResult) bool
 	// clause that 13/14/15 are "gRPC 5xx" and 8 is "gRPC 429" would re-score them ahead of the
 	// carve-outs and undo the rate-limit exemption that direct_rpc_relay.go just classified.
 	//
-	// A JSON REST 500 whose verdict excuses the endpoint, or a chain's own error under a 5xx no
-	// status row names (IsChainClaimedServerError), is scored by its verdict, through the node-error
-	// carve-outs below, as the same answer inside a 2xx would be.
+	// A JSON REST 500 whose verdict excuses the endpoint, a chain's own error under a 5xx no status
+	// row names, or the node's JSON-RPC error that answered a client's Tendermint GET under a 500
+	// (IsChainClaimedServerError), is scored by its verdict, through the node-error carve-outs below,
+	// as the same answer inside a 2xx would be.
 	if (relayResult.StatusCode >= 500 && !relayResult.IsChainClaimedServerError) || relayResult.StatusCode == 429 {
 		return true
 	}
@@ -3638,20 +3664,15 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 	for provider := range validSessions {
 		consistent[provider] = struct{}{}
 	}
-	validSessions, failedSessions, promotedFallbacks, filterErr := promoteConsistencyFallback(
+	// The WARN "serving from stale fallback" that activated the fallback on this request records the
+	// promotion; relay_end records the batch.
+	validSessions, failedSessions, _, filterErr = promoteConsistencyFallback(
 		validSessions,
 		failedSessions,
 		filterErr,
 		consistencyFallback,
 	)
 	recordConsistencyOutcome(relayProcessor.GetUsedProviders(), consistent, validSessions, failedSessions, lags)
-	if promotedFallbacks > 0 {
-		utils.FormatWarning("consistency fallback accepted stale endpoint batch",
-			nil,
-			utils.LogAttr("promotedEndpoints", promotedFallbacks),
-			utils.LogAttr("GUID", ctx),
-		)
-	}
 	// Record only sessions that remain rejected. During the active fallback,
 	// promotion runs first so a newly encountered stale provider cannot grant
 	// itself fallback eligibility.
@@ -3711,14 +3732,15 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 		// failure-reason header; the error itself is left unchanged so the state machine's
 		// PairingListEmptyError stop logic is unaffected.
 		relayProcessor.SetCrossValidationFailFastReason(common.CrossValidationReasonInsufficientCapacity)
-		return utils.FormatError("insufficient sessions for cross-validation consensus after consistency filter",
+		const sentence = "insufficient sessions for cross-validation consensus after consistency filter"
+		return common.WithRouterSentence(sentence, utils.FormatError(sentence,
 			routersession.PairingListEmptyError,
 			utils.LogAttr("agreementThreshold", crossValidationParams.AgreementThreshold),
 			utils.LogAttr("sessionsAcquired", len(sessions)),
 			utils.LogAttr("sessionsAfterFilter", len(validSessions)),
 			utils.LogAttr("sessionsFiltered", len(failedSessions)),
 			utils.LogAttr("GUID", ctx),
-		)
+		))
 	}
 
 	// Post-filter group guard (1.2d + 2.3): the consistency filter may drop an entire group, or drop a
@@ -3742,7 +3764,9 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 		if qualifyingGroups, failReason := crossValidationGroupShortfall(survivingGroupCounts, crossValidationParams); failReason != "" {
 			rpcss.releaseUndispatchedSessions(ctx, usedProviders, validSessions, nil)
 			relayProcessor.SetCrossValidationFailFastReason(failReason)
-			return utils.FormatError("insufficient provider groups for cross-validation after consistency filter ("+failReason+")",
+			// failReason is one of the fixed structured reasons, so the sentence holds fixed words only.
+			sentence := "insufficient provider groups for cross-validation after consistency filter (" + failReason + ")"
+			return common.WithRouterSentence(sentence, utils.FormatError(sentence,
 				routersession.PairingListEmptyError,
 				utils.LogAttr("minGroups", crossValidationParams.MinGroups),
 				utils.LogAttr("perGroupQuorum", crossValidationParams.PerGroupQuorum),
@@ -3751,7 +3775,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 				utils.LogAttr("survivingGroupCounts", survivingGroupCounts),
 				utils.LogAttr("sessionsAfterFilter", len(validSessions)),
 				utils.LogAttr("GUID", ctx),
-			)
+			))
 		}
 	}
 
@@ -3961,8 +3985,9 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 				return lostBroadcastRejection(selection, answeredWithNodeError, accepted)
 			}
 
+			attemptCtx, attemptErrors := withAttemptErrorCount(spanCtx)
 			relayLatency, err := rpcss.relayInnerDirect(
-				spanCtx,
+				attemptCtx,
 				singleConsumerSession,
 				localRelayResult,
 				relayTimeout,
@@ -3981,6 +4006,11 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 			// still released below as the same reply inside a 200 is (answerInsideStatusError), as data
 			// scope: no strike, no availability failure.
 			notFound := notFoundAnswerInStatusError(err, rpcss.directRelayChainFamily(), selection, chainMessage)
+			// The attempt's one count in smartrouter_errors_total. A not-found is handed to the relay
+			// processor as the node's answer, which the results manager counts as a node error.
+			if notFound == nil {
+				attemptErrors.emit(err, rpcss.listenEndpoint.ChainID, protocolMessage)
+			}
 
 			// Did the request run out of road, or did we cut this attempt short? Decides below
 			// whether a relay that produced nothing is a hang or a race loser.
@@ -4045,9 +4075,20 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 				// line per race for endpoints that did nothing wrong — the same mis-attribution
 				// MAG-2648 removed from scoring. Keep those at DEBUG; a genuine endpoint failure
 				// is the exceptional path an operator needs at INFO.
+				//
+				// Once the request has stopped, no relay processor reads this attempt: a stateful
+				// copy that fails after another upstream accepted the write, a straggler, an upstream
+				// silent until the caller's deadline. Its "could not send relay to provider" is never
+				// written, so this line is its only one, and it is written at ERROR in that line's
+				// place (failedAttemptLineLevel, requestHasStopped).
 				logRelayFailure := utils.FormatInfo
-				if isClientCancel {
+				switch failedAttemptLineLevel(isClientCancel, neverSent, notFound != nil, requestHasStopped(ctx, relayProcessor)) {
+				case attemptLineDebug:
 					logRelayFailure = utils.FormatDebug
+				case attemptLineError:
+					logRelayFailure = func(description string, attributes ...utils.Attribute) error {
+						return utils.FormatError(description, nil, attributes...)
+					}
 				}
 				logRelayFailure("direct RPC relay failed in goroutine", relayFailureLogAttrs(err,
 					chainlib.SignedBytesRedactor(protocolMessage),
@@ -4110,7 +4151,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 				// still silent: a hang, not a race loser. A hang used to surface as DeadlineExceeded
 				// and land on the failure path by itself; now it is a cancellation, and without this
 				// branch it would take the MAG-2648 no-penalty path and be forgiven.
-				utils.FormatInfo("endpoint produced no response before the budget ran out",
+				utils.FormatDebug("endpoint produced no response before the budget ran out",
 					utils.LogAttr("endpoint", endpointAddress),
 					utils.LogAttr("budget", attemptBudget),
 					utils.LogAttr("waited", relayLatency),
@@ -4398,11 +4439,11 @@ func (rpcss *RPCSmartRouterServer) filterEndpointsByConsistencyWithLag(
 			}
 			utils.FormatInfo("skipping consistency validation because endpoint latest block is unknown",
 				utils.LogAttr("endpoint", endpointAddress),
-				utils.LogAttr("endpointURL", endpointURL),
+				utils.LogAttr("endpointURL", metrics.NodeLogName(endpointAddress, endpointURL)),
 				utils.LogAttr("chainTip", chainTip),
 				utils.LogAttr("requestedBlock", reqBlock),
 				utils.LogAttr("trackerState", trackerState),
-				utils.LogAttr("trackerLastError", trackerLastError),
+				utils.LogAttr("trackerLastError", metrics.NodeText(trackerLastError, "", endpointURL)),
 				utils.LogAttr("GUID", ctx),
 			)
 			validSessions[endpointAddress] = sessionInfo
@@ -4465,7 +4506,8 @@ func (rpcss *RPCSmartRouterServer) filterEndpointsByConsistencyWithLag(
 			utils.LogAttr("GUID", ctx),
 		)
 		// Cross-validation fails fast with this error and a client can read it, so it names no endpoint.
-		return nil, failedSessions, lags, fmt.Errorf("%s: %w", rejectedAll, routersession.ConsistencyPreValidationError)
+		// A gRPC client is answered with rejectedAll alone (common.WithRouterSentence).
+		return nil, failedSessions, lags, common.WithRouterSentence(rejectedAll, fmt.Errorf("%s: %w", rejectedAll, routersession.ConsistencyPreValidationError))
 	}
 
 	if skippedCount > 0 {
@@ -5088,7 +5130,7 @@ func runProbeCycleCore(
 			reasons = append(reasons, string(rec.Reason))
 		}
 		utils.FormatDebug("probe re-enabled a url but its provider stays blocked: a state reason still holds the url out",
-			utils.LogAttr("endpoint", target.Endpoint.NetworkAddress),
+			utils.LogAttr("endpoint", metrics.NodeLogName(target.ProviderAddress, target.Endpoint.NetworkAddress)),
 			utils.LogAttr("provider", target.ProviderAddress),
 			utils.LogAttr("state_reasons", reasons),
 		)
@@ -5124,14 +5166,14 @@ func runProbeCycleCore(
 			// sample, as a held-off url is, rather than feeding the provider availability 0.
 			if obs.LastPollNoDefinition {
 				utils.FormatDebug("probe leaves an endpoint with no method definition out of its provider's sample",
-					utils.LogAttr("endpoint", ep.Endpoint.NetworkAddress),
+					utils.LogAttr("endpoint", metrics.NodeLogName(ep.ProviderAddress, ep.Endpoint.NetworkAddress)),
 					utils.LogAttr("provider", ep.ProviderAddress),
 				)
 				continue
 			}
 			if readyAt := relayHoldoff().URLReadyAt(ep.HoldoffKey, ep.Endpoint.NetworkAddress); !readyAt.IsZero() {
 				utils.FormatDebug("probe leaves a rate-limited endpoint out of its provider's sample",
-					utils.LogAttr("endpoint", ep.Endpoint.NetworkAddress),
+					utils.LogAttr("endpoint", metrics.NodeLogName(ep.ProviderAddress, ep.Endpoint.NetworkAddress)),
 					utils.LogAttr("provider", ep.ProviderAddress),
 					utils.LogAttr("held_off_until", readyAt),
 				)
@@ -5525,8 +5567,8 @@ func (rpcss *RPCSmartRouterServer) ensureEndpointChainTracker(
 	// tracker would never match — silently dropping the first relay's tip. The poll loop stays
 	// async, so dispatch is not blocked on the network.
 	if _, err := rpcss.endpointChainTrackerManager.GetOrCreateTracker(providerName, endpoint, directConnection); err != nil {
-		utils.FormatWarning("failed to create ChainTracker for endpoint", err,
-			utils.LogAttr("endpoint", endpointURL),
+		utils.FormatWarning("failed to create ChainTracker for endpoint", metrics.NodeError(err, providerName, endpointURL),
+			utils.LogAttr("endpoint", metrics.NodeLogName(providerName, endpointURL)),
 		)
 		return
 	}
@@ -5685,13 +5727,6 @@ func (rpcss *RPCSmartRouterServer) reconcileChainTrackers(ctx context.Context, f
 		missing = append(missing, ep)
 	}
 
-	if firstPass {
-		utils.FormatInfo("initializing ChainTrackers for direct RPC endpoints",
-			utils.LogAttr("count", len(endpoints)),
-			utils.LogAttr("chainID", chainID),
-		)
-	}
-
 	createdURLs := make([]string, 0, len(missing))
 	for i, ep := range missing {
 		select {
@@ -5715,8 +5750,8 @@ func (rpcss *RPCSmartRouterServer) reconcileChainTrackers(ctx context.Context, f
 
 		_, err := rpcss.endpointChainTrackerManager.GetOrCreateTracker(ep.ProviderAddress, ep.Endpoint, ep.DirectConnection)
 		if err != nil {
-			utils.FormatWarning("failed to initialize ChainTracker", err,
-				utils.LogAttr("endpoint", ep.Endpoint.NetworkAddress),
+			utils.FormatWarning("failed to initialize ChainTracker", metrics.NodeError(err, ep.ProviderAddress, ep.Endpoint.NetworkAddress),
+				utils.LogAttr("endpoint", metrics.NodeLogName(ep.ProviderAddress, ep.Endpoint.NetworkAddress)),
 				utils.LogAttr("provider", ep.ProviderAddress),
 			)
 			failed++
@@ -5730,7 +5765,7 @@ func (rpcss *RPCSmartRouterServer) reconcileChainTrackers(ctx context.Context, f
 			continue
 		}
 		created++
-		createdURLs = append(createdURLs, ep.Endpoint.NetworkAddress)
+		createdURLs = append(createdURLs, metrics.NodeLogName(ep.ProviderAddress, ep.Endpoint.NetworkAddress))
 	}
 
 	switch {
@@ -6478,7 +6513,10 @@ func pinnedConsistencyRejection(ctx context.Context, failed routersession.Consum
 			attrs = append(attrs, utils.LogAttr("lag", lag.lag), utils.LogAttr("threshold", lag.threshold))
 		}
 	}
-	return utils.FormatWarning("pinned provider is too far behind the chain tip; a pinned request is not served by another provider", routersession.SelectedProviderUnavailableError, attrs...)
+	// A gRPC client is answered with the description alone, without the providers and lags after it
+	// (common.WithRouterSentence).
+	const sentence = "pinned provider is too far behind the chain tip; a pinned request is not served by another provider"
+	return common.WithRouterSentence(sentence, utils.FormatWarning(sentence, routersession.SelectedProviderUnavailableError, attrs...))
 }
 
 // crossValidationOverridesPin reports whether cross-validation displaces the caller's
@@ -6916,7 +6954,9 @@ func (rpcss *RPCSmartRouterServer) sendRelayToEndpoint(
 	if err != nil {
 		if errors.Is(err, routersession.PairingListEmptyError) {
 			if addon != "" {
-				return outOfProviders(utils.FormatError("No Providers For Addon", err, utils.LogAttr("addon", addon), utils.LogAttr("extensions", extensions), utils.LogAttr("userIp", userData.ConsumerIp), utils.LogAttr("GUID", ctx)))
+				// Each selection attempt returns it; the request writes it once, when it ends on it
+				// with no reply (SendParsedRelay).
+				return outOfProviders(newNoProvidersForAddonError(err, utils.LogAttr("addon", addon), utils.LogAttr("extensions", extensions), utils.LogAttr("userIp", userData.ConsumerIp), utils.LogAttr("GUID", ctx)))
 			} else if len(extensions) > 0 && relayProcessor.GetAllowSessionDegradation() { // if we have no providers for that extension, use a regular provider, otherwise return the extension results
 				sessions, err = rpcss.sessionManager.GetSessions(ctx, numOfEndpoints, chainlib.GetComputeUnits(protocolMessage), usedProviders, reqBlock, addon, []*spectypes.Extension{}, chainlib.GetStateful(protocolMessage), virtualEpoch, stickiness, selectedProvider, sessionOpts)
 				if err != nil {
@@ -6964,11 +7004,12 @@ func (rpcss *RPCSmartRouterServer) sendRelayToEndpoint(
 		if crossValidationParams != nil && len(sessions) < crossValidationParams.AgreementThreshold {
 			rpcss.releaseUndispatchedSessions(ctx, usedProviders, sessions, nil)
 			relayProcessor.SetCrossValidationFailFastReason(common.CrossValidationReasonInsufficientCapacity)
-			return utils.FormatError("insufficient sessions for cross-validation consensus",
+			const sentence = "insufficient sessions for cross-validation consensus"
+			return common.WithRouterSentence(sentence, utils.FormatError(sentence,
 				routersession.PairingListEmptyError,
 				utils.LogAttr("agreementThreshold", crossValidationParams.AgreementThreshold),
 				utils.LogAttr("sessionsAcquired", len(sessions)),
-				utils.LogAttr("GUID", ctx))
+				utils.LogAttr("GUID", ctx)))
 		}
 	}
 
@@ -7040,6 +7081,7 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 	// Get direct connection from session
 	directConnection, ok := singleConsumerSession.GetDirectConnection()
 	if !ok {
+		countAttemptError(ctx, common.ErrorOriginOf(ctx, rpcss.listenEndpoint.ApiInterface))
 		return 0, fmt.Errorf("session does not have direct RPC connection")
 	}
 
@@ -7177,16 +7219,28 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 		case requestNeverSent(err):
 			// The request never reached the node (a missing method definition, a failed type lookup,
 			// JSON the method's message does not read): no fault of the endpoint, and one per client
-			// request and per tracker poll of a url held for it, so debug (MAG-5134). The metric still
-			// counts it.
-			common.LogCodedNodeAnswer("direct RPC relay not sent", err, classified,
-				rpcss.listenEndpoint.ChainID, common.ErrorOriginOf(ctx, rpcss.listenEndpoint.ApiInterface), 0, err.Error(),
+			// request and per tracker poll of a url held for it, so debug (MAG-5134). The attempt
+			// counts once in smartrouter_errors_total, under the sender's verdict (countAttemptError).
+			countAttemptError(ctx, common.ErrorOriginOf(ctx, rpcss.listenEndpoint.ApiInterface))
+			common.LogCodedNodeAnswerLine("direct RPC relay not sent", err, classified,
+				rpcss.listenEndpoint.ChainID, 0, err.Error(),
 				utils.LogAttr("endpoint", singleConsumerSession.Parent.PublicAddress),
 			)
 		default:
-			common.LogCodedError("direct RPC relay error", err, classified,
-				rpcss.listenEndpoint.ChainID, common.ErrorOriginOf(ctx, rpcss.listenEndpoint.ApiInterface), 0, err.Error(),
+			// The attempt counts once in smartrouter_errors_total, under the verdict relay_end gives
+			// it (countAttemptError); the relay processor's line for it counts nothing. Its lines are
+			// "direct RPC relay failed in goroutine" from the caller and "could not send relay to
+			// provider" from the relay processor. health_verdict is what endpoint health reads.
+			countAttemptError(ctx, common.ErrorOriginOf(ctx, rpcss.listenEndpoint.ApiInterface))
+			healthName := common.RouterErrorUnknown.Name
+			if classified != nil {
+				healthName = classified.Name
+			}
+			utils.FormatDebug("direct RPC relay error",
 				utils.LogAttr("endpoint", singleConsumerSession.Parent.PublicAddress),
+				utils.LogAttr("health_verdict", healthName),
+				utils.LogAttr("error", err.Error()),
+				utils.LogAttr("GUID", ctx),
 			)
 		}
 
@@ -7279,6 +7333,7 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 		statusClassified := common.ClassifyError(nil,
 			rpcss.directRelayChainFamily(), rpcss.directRelayTransport(directConnection), statusCode, "")
 		shouldMarkUnhealthy, _ := classifyHTTPStatus(statusCode, statusClassified)
+		countAttemptError(ctx, common.ErrorOriginOf(ctx, rpcss.listenEndpoint.ApiInterface))
 
 		if shouldMarkUnhealthy && targetEndpoint != nil {
 			targetEndpoint.MarkUnhealthy(endpointDisableReasonFor(statusClassified))
@@ -7421,8 +7476,9 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 	relayResult.IsNodeCapability = result.IsNodeCapability
 	relayResult.IsNotFoundAnswer = result.IsNotFoundAnswer
 	relayResult.IsNodeAtFault = result.IsNodeAtFault
-	// The session release reads it: a chain's error claimed under a REST 5xx is scored by its row's
-	// verdict, not by its status (shouldFailSessionForResult).
+	// The session release reads it: a chain's error claimed under a REST 5xx, and the node's error
+	// that answered a client's Tendermint GET under a 500, are scored by their verdict, not by their
+	// status (shouldFailSessionForResult).
 	relayResult.IsChainClaimedServerError = result.IsChainClaimedServerError
 	relayResult.ProviderInfo = result.ProviderInfo
 	if relayResult.Reply != nil {

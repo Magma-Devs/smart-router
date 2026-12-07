@@ -1332,7 +1332,7 @@ func TestNoPairingsError(t *testing.T) {
 	err := csm.UpdateAllProviders(firstEpochHeight, pairingList, nil) // update the providers.
 	require.NoError(t, err)
 	time.Sleep(5 * time.Millisecond) // let probes finish
-	_, err = csm.getValidProviderAddresses(context.Background(), 1, map[string]struct{}{}, nil, 10, 100, "invalid", nil, nil, common.NO_STATE, "", "")
+	_, err = csm.getValidProviderAddresses(context.Background(), 1, map[string]struct{}{}, nil, 10, 100, "invalid", nil, nil, common.NO_STATE, "", "", nil)
 	require.Error(t, err)
 	require.True(t, errors.Is(err, PairingListEmptyError))
 }
@@ -1354,7 +1354,7 @@ func TestSelectedProviderAlreadyFailedReturnsError(t *testing.T) {
 	pinned := validAddresses[0]
 
 	// Sanity: when not ignored, the pinned address is returned successfully.
-	got, err := csm.getValidProviderAddresses(context.Background(), 1, map[string]struct{}{}, nil, 10, 100, "", nil, nil, common.NO_STATE, "", pinned)
+	got, err := csm.getValidProviderAddresses(context.Background(), 1, map[string]struct{}{}, nil, 10, 100, "", nil, nil, common.NO_STATE, "", pinned, nil)
 	require.NoError(t, err)
 	require.Equal(t, []string{pinned}, got)
 
@@ -1362,12 +1362,22 @@ func TestSelectedProviderAlreadyFailedReturnsError(t *testing.T) {
 	// (simulating a prior failed connect attempt in the same GetSessions call),
 	// the helper must return an error instead of re-selecting the same address.
 	ignored := map[string]struct{}{pinned: {}}
-	_, err = csm.getValidProviderAddresses(context.Background(), 1, ignored, nil, 10, 100, "", nil, nil, common.NO_STATE, "", pinned)
+	_, err = csm.getValidProviderAddresses(context.Background(), 1, ignored, nil, 10, 100, "", nil, nil, common.NO_STATE, "", pinned, nil)
 	require.Error(t, err)
 	require.True(t, errors.Is(err, SelectedProviderAlreadyFailedError),
 		"expected SelectedProviderAlreadyFailedError, got: %v", err)
 	// A provider that failed is not one that was never valid — must not alias.
 	require.False(t, errors.Is(err, SelectedProviderUnavailableError))
+	requireRouterSentence(t, err, "Selected provider cannot be retried")
+}
+
+// requireRouterSentence checks that err carries sentence as the router's sentence for the caller
+// (common.RouterSentence): the whole message a gRPC client is answered with.
+func requireRouterSentence(t *testing.T, err error, sentence string) {
+	t.Helper()
+	var carried common.RouterSentence
+	require.ErrorAs(t, err, &carried)
+	require.Equal(t, sentence, carried.RouterSentence())
 }
 
 // An unknown pinned name reported itself as "already failed", sending whoever
@@ -1379,12 +1389,13 @@ func TestSelectedProviderUnknownNameIsNotReportedAsAFailure(t *testing.T) {
 	require.NoError(t, err)
 	time.Sleep(5 * time.Millisecond) // let probes finish
 
-	_, err = csm.getValidProviderAddresses(context.Background(), 1, map[string]struct{}{}, nil, 10, 100, "", nil, nil, common.NO_STATE, "", "no-such-provider")
+	_, err = csm.getValidProviderAddresses(context.Background(), 1, map[string]struct{}{}, nil, 10, 100, "", nil, nil, common.NO_STATE, "", "no-such-provider", nil)
 	require.Error(t, err)
 	require.True(t, errors.Is(err, SelectedProviderUnavailableError),
 		"expected SelectedProviderUnavailableError, got: %v", err)
 	require.False(t, errors.Is(err, SelectedProviderAlreadyFailedError))
 	require.NotContains(t, err.Error(), "already failed")
+	requireRouterSentence(t, err, "Selected provider not available")
 }
 
 // The header naming the right provider in the wrong case: `router-select-provider:
@@ -1406,7 +1417,7 @@ func TestSelectedProviderMatchesCaseInsensitively(t *testing.T) {
 		strings.ToLower(pinned),
 		strings.ToUpper(pinned[:1]) + pinned[1:], // "Provider0"
 	} {
-		got, err := csm.getValidProviderAddresses(context.Background(), 1, map[string]struct{}{}, nil, 10, 100, "", nil, nil, common.NO_STATE, "", requested)
+		got, err := csm.getValidProviderAddresses(context.Background(), 1, map[string]struct{}{}, nil, 10, 100, "", nil, nil, common.NO_STATE, "", requested, nil)
 		require.NoError(t, err, "header %q should resolve to %q", requested, pinned)
 		// The canonical address comes back, not the caller's spelling.
 		require.Equal(t, []string{pinned}, got, "header %q must resolve to the registered address", requested)
@@ -1427,7 +1438,7 @@ func TestSelectedProviderAlreadyFailedIsCaseInsensitive(t *testing.T) {
 	pinned := validAddresses[0]
 
 	ignored := map[string]struct{}{pinned: {}}
-	_, err = csm.getValidProviderAddresses(context.Background(), 1, ignored, nil, 10, 100, "", nil, nil, common.NO_STATE, "", strings.ToUpper(pinned))
+	_, err = csm.getValidProviderAddresses(context.Background(), 1, ignored, nil, 10, 100, "", nil, nil, common.NO_STATE, "", strings.ToUpper(pinned), nil)
 	require.Error(t, err)
 	require.True(t, errors.Is(err, SelectedProviderAlreadyFailedError),
 		"expected SelectedProviderAlreadyFailedError, got: %v", err)
@@ -1446,17 +1457,17 @@ func TestSelectedProviderIgnoredSetDoesNotFoldOntoACaseTwin(t *testing.T) {
 	require.ElementsMatch(t, []string{"Llama", "llama"}, csm.getValidAddresses("", nil, context.Background()))
 
 	// `llama` failed earlier in this request; the header pins `Llama`, which did not.
-	got, err := csm.getValidProviderAddresses(context.Background(), 1, map[string]struct{}{"llama": {}}, nil, 10, 100, "", nil, nil, common.NO_STATE, "", "Llama")
+	got, err := csm.getValidProviderAddresses(context.Background(), 1, map[string]struct{}{"llama": {}}, nil, 10, 100, "", nil, nil, common.NO_STATE, "", "Llama", nil)
 	require.NoError(t, err, "Llama never failed — its case-twin's failure must not reject it")
 	require.Equal(t, []string{"Llama"}, got)
 
 	// ...and the reverse, so neither spelling is privileged.
-	got, err = csm.getValidProviderAddresses(context.Background(), 1, map[string]struct{}{"Llama": {}}, nil, 10, 100, "", nil, nil, common.NO_STATE, "", "llama")
+	got, err = csm.getValidProviderAddresses(context.Background(), 1, map[string]struct{}{"Llama": {}}, nil, 10, 100, "", nil, nil, common.NO_STATE, "", "llama", nil)
 	require.NoError(t, err)
 	require.Equal(t, []string{"llama"}, got)
 
 	// The spin bound still holds when it is the pinned provider itself that failed.
-	_, err = csm.getValidProviderAddresses(context.Background(), 1, map[string]struct{}{"Llama": {}}, nil, 10, 100, "", nil, nil, common.NO_STATE, "", "Llama")
+	_, err = csm.getValidProviderAddresses(context.Background(), 1, map[string]struct{}{"Llama": {}}, nil, 10, 100, "", nil, nil, common.NO_STATE, "", "Llama", nil)
 	require.Error(t, err)
 	require.True(t, errors.Is(err, SelectedProviderAlreadyFailedError),
 		"expected SelectedProviderAlreadyFailedError, got: %v", err)
@@ -1471,7 +1482,7 @@ func TestSelectedProviderAmbiguousCaseIsRejected(t *testing.T) {
 	require.NoError(t, err)
 	time.Sleep(5 * time.Millisecond) // let probes finish
 
-	_, err = csm.getValidProviderAddresses(context.Background(), 1, map[string]struct{}{}, nil, 10, 100, "", nil, nil, common.NO_STATE, "", "LLAMA")
+	_, err = csm.getValidProviderAddresses(context.Background(), 1, map[string]struct{}{}, nil, 10, 100, "", nil, nil, common.NO_STATE, "", "LLAMA", nil)
 	require.Error(t, err)
 	require.True(t, errors.Is(err, SelectedProviderUnavailableError),
 		"expected SelectedProviderUnavailableError, got: %v", err)
@@ -1479,6 +1490,8 @@ func TestSelectedProviderAmbiguousCaseIsRejected(t *testing.T) {
 	require.Contains(t, err.Error(), "matches more than one provider")
 	require.Contains(t, err.Error(), "Llama")
 	require.Contains(t, err.Error(), "llama")
+	// The caller's sentence holds no name.
+	requireRouterSentence(t, err, "Selected provider name matches more than one provider")
 }
 
 func TestResolveSelectedProviderAddress(t *testing.T) {
