@@ -74,7 +74,36 @@ var interfaceTablesNotYetInSpecs = map[ChainFamily]map[TransportType]string{
 // carry their own rows; CANTO stops inheriting), except its five disabled Cosmos roots, which no
 // router serves and the check leaves out. A declaration that no longer matches a difference fails,
 // so the list can't go stale.
-var declaredDifferences = map[string]string{}
+var declaredDifferences = map[string]string{
+	"BTC rest: spec row bitcoin.rest_already_in_block_chain gives CHAIN_BITCOIN_ALREADY_IN_CHAIN where the Bitcoin family gives USER_INVALID_REQUEST":   bitcoinRESTBroadcastDifference,
+	"BTC rest: spec row bitcoin.rest_already_in_utxo_set gives CHAIN_BITCOIN_ALREADY_IN_CHAIN where the Bitcoin family gives USER_INVALID_REQUEST":      bitcoinRESTBroadcastDifference,
+	"BTC rest: spec row bitcoin.rest_inputs_missing_or_spent gives CHAIN_BITCOIN_VERIFY_ERROR where the Bitcoin family gives USER_INVALID_REQUEST":      bitcoinRESTBroadcastDifference,
+	"BTC rest: spec row bitcoin.rest_tx_decode_failed gives CHAIN_BITCOIN_DESERIALIZATION_ERROR where the Bitcoin family gives USER_INVALID_REQUEST":    bitcoinRESTBroadcastDifference,
+	"BTCT rest: spec row bitcoin.rest_already_in_block_chain gives CHAIN_BITCOIN_ALREADY_IN_CHAIN where the Bitcoin family gives USER_INVALID_REQUEST":  bitcoinRESTBroadcastDifference,
+	"BTCT rest: spec row bitcoin.rest_already_in_utxo_set gives CHAIN_BITCOIN_ALREADY_IN_CHAIN where the Bitcoin family gives USER_INVALID_REQUEST":     bitcoinRESTBroadcastDifference,
+	"BTCT rest: spec row bitcoin.rest_inputs_missing_or_spent gives CHAIN_BITCOIN_VERIFY_ERROR where the Bitcoin family gives USER_INVALID_REQUEST":     bitcoinRESTBroadcastDifference,
+	"BTCT rest: spec row bitcoin.rest_tx_decode_failed gives CHAIN_BITCOIN_DESERIALIZATION_ERROR where the Bitcoin family gives USER_INVALID_REQUEST":   bitcoinRESTBroadcastDifference,
+	"BTCT4 rest: spec row bitcoin.rest_already_in_block_chain gives CHAIN_BITCOIN_ALREADY_IN_CHAIN where the Bitcoin family gives USER_INVALID_REQUEST": bitcoinRESTBroadcastDifference,
+	"BTCT4 rest: spec row bitcoin.rest_already_in_utxo_set gives CHAIN_BITCOIN_ALREADY_IN_CHAIN where the Bitcoin family gives USER_INVALID_REQUEST":    bitcoinRESTBroadcastDifference,
+	"BTCT4 rest: spec row bitcoin.rest_inputs_missing_or_spent gives CHAIN_BITCOIN_VERIFY_ERROR where the Bitcoin family gives USER_INVALID_REQUEST":    bitcoinRESTBroadcastDifference,
+	"BTCT4 rest: spec row bitcoin.rest_tx_decode_failed gives CHAIN_BITCOIN_DESERIALIZATION_ERROR where the Bitcoin family gives USER_INVALID_REQUEST":  bitcoinRESTBroadcastDifference,
+	"BCH rest: spec row bitcoin.rest_already_in_block_chain gives CHAIN_BITCOIN_ALREADY_IN_CHAIN where the Bitcoin family gives USER_INVALID_REQUEST":   bitcoinRESTBroadcastDifference,
+	"BCH rest: spec row bitcoin.rest_already_in_utxo_set gives CHAIN_BITCOIN_ALREADY_IN_CHAIN where the Bitcoin family gives USER_INVALID_REQUEST":      bitcoinRESTBroadcastDifference,
+	"BCH rest: spec row bitcoin.rest_inputs_missing_or_spent gives CHAIN_BITCOIN_VERIFY_ERROR where the Bitcoin family gives USER_INVALID_REQUEST":      bitcoinRESTBroadcastDifference,
+	"BCH rest: spec row bitcoin.rest_tx_decode_failed gives CHAIN_BITCOIN_DESERIALIZATION_ERROR where the Bitcoin family gives USER_INVALID_REQUEST":    bitcoinRESTBroadcastDifference,
+	"BCHT rest: spec row bitcoin.rest_already_in_block_chain gives CHAIN_BITCOIN_ALREADY_IN_CHAIN where the Bitcoin family gives USER_INVALID_REQUEST":  bitcoinRESTBroadcastDifference,
+	"BCHT rest: spec row bitcoin.rest_already_in_utxo_set gives CHAIN_BITCOIN_ALREADY_IN_CHAIN where the Bitcoin family gives USER_INVALID_REQUEST":     bitcoinRESTBroadcastDifference,
+	"BCHT rest: spec row bitcoin.rest_inputs_missing_or_spent gives CHAIN_BITCOIN_VERIFY_ERROR where the Bitcoin family gives USER_INVALID_REQUEST":     bitcoinRESTBroadcastDifference,
+	"BCHT rest: spec row bitcoin.rest_tx_decode_failed gives CHAIN_BITCOIN_DESERIALIZATION_ERROR where the Bitcoin family gives USER_INVALID_REQUEST":   bitcoinRESTBroadcastDifference,
+}
+
+// bitcoinRESTBroadcastDifference is lava-specs #252's: BTC, and BTCT, BTCT4, BCH and BCHT through their
+// imports, read bitcoind's words in a 400 from POST /tx/send (Blockdaemon's Universal API relays the
+// node's refusal there) as the verdict their JSON-RPC rows give, where the Bitcoin family reads the 400
+// as USER_INVALID_REQUEST. Both are C2. The rows are writes, so the router acts on them only at stage
+// all; until then it counts their hits.
+const bitcoinRESTBroadcastDifference = "lava-specs #252: bitcoind's refusal in a 400 from POST /tx/send gets its JSON-RPC rows' " +
+	"verdict (C2) instead of USER_INVALID_REQUEST (C2); the router acts on it from stage all on"
 
 // applyDeclaredDifferences drops the differences a declaration covers, and returns the declarations
 // that covered none.
