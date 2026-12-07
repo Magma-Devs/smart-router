@@ -253,3 +253,26 @@ func TestGetCrossValidationParameters(t *testing.T) {
 		assert.Equal(t, 51, params.AgreementThreshold)
 	})
 }
+
+// A cross-validation header the router cannot use is refused with the router's sentence for the
+// caller (common.RouterSentence), a value the caller must fix (common.IsCallerRefusal), which the
+// gRPC listener answers INVALID_ARGUMENT with alone.
+func TestGetCrossValidationParameters_ARefusalIsTheRoutersSentence(t *testing.T) {
+	for _, tc := range []struct {
+		headers  map[string]string
+		sentence string
+	}{
+		{map[string]string{common.CROSS_VALIDATION_HEADER_MAX_PARTICIPANTS: "0", common.CROSS_VALIDATION_HEADER_AGREEMENT_THRESHOLD: "1"}, "invalid cross-validation max-participants: must be a positive integer"},
+		{map[string]string{common.CROSS_VALIDATION_HEADER_AGREEMENT_THRESHOLD: "1"}, "cross-validation max-participants header is required when using cross-validation"},
+		{map[string]string{common.CROSS_VALIDATION_HEADER_MAX_PARTICIPANTS: "3", common.CROSS_VALIDATION_HEADER_AGREEMENT_THRESHOLD: "0"}, "invalid cross-validation agreement-threshold: must be a positive integer"},
+		{map[string]string{common.CROSS_VALIDATION_HEADER_MAX_PARTICIPANTS: "3"}, "cross-validation agreement-threshold header is required when using cross-validation"},
+		{map[string]string{common.CROSS_VALIDATION_HEADER_MAX_PARTICIPANTS: "3", common.CROSS_VALIDATION_HEADER_AGREEMENT_THRESHOLD: "5"}, "cross-validation agreement-threshold cannot be greater than max-participants"},
+	} {
+		_, present, err := (&BaseProtocolMessage{directiveHeaders: tc.headers}).GetCrossValidationParameters()
+		require.True(t, present)
+		var sentence common.RouterSentence
+		require.ErrorAs(t, err, &sentence)
+		require.Equal(t, tc.sentence, sentence.RouterSentence())
+		require.True(t, common.IsCallerRefusal(sentence), "%s", tc.sentence)
+	}
+}

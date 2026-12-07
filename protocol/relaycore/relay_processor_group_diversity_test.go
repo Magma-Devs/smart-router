@@ -266,6 +266,10 @@ func TestRelayProcessor_CrossValidationFailureRealPath(t *testing.T) {
 	require.NotNil(t, result, "failure must still return a minimal result so headers can be attached")
 	require.Equal(t, common.CrossValidationReasonNoAgreement, result.CrossValidationFailureReason)
 	require.Equal(t, http.StatusInternalServerError, result.StatusCode)
+	// The verdict is the router's sentence for a gRPC caller; the reason is in the header.
+	var sentence common.RouterSentence
+	require.ErrorAs(t, err, &sentence)
+	require.Equal(t, "cross-validation failed: successful responses did not reach a diverse quorum", sentence.RouterSentence())
 
 	// Both successful-but-disagreeing providers are available to the header path as dissenters.
 	successResults, _, _ := rp.GetResultsData()
