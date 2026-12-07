@@ -19,7 +19,7 @@ func defaultName(raw string) string {
 // cap — which is the whole point of the reshaping step.
 func exhaustDefaultBudget(m *SmartRouterMetricsManager, spec string) {
 	for i := range maxDefaultMethodsPerSpec * 2 {
-		m.normalizeMethodLabel(spec, defaultName(fmt.Sprintf("/route_%d/state", i)))
+		m.normalizeBodyNamedMethodLabel(spec, defaultName(fmt.Sprintf("/route_%d/state", i)))
 	}
 }
 
@@ -29,7 +29,7 @@ func TestNormalizeMethodLabelLeavesMatchedMethodsAlone(t *testing.T) {
 	// Matched apis — jsonrpc names and templated REST paths — carry no Default-
 	// prefix and must pass through byte-identical.
 	for _, method := range []string{"eth_call", "/blocks/{blockId}/header", "getAccountInfo"} {
-		require.Equal(t, method, m.normalizeMethodLabel("ETH1", method))
+		require.Equal(t, method, m.normalizeBodyNamedMethodLabel("ETH1", method))
 	}
 }
 
@@ -39,8 +39,8 @@ func TestNormalizeMethodLabelAdmitsStableDefaultNames(t *testing.T) {
 	// A genuinely-missing spec API produces one stable name. That is the spec-gap
 	// signal the cap exists to preserve, so it must survive normalization.
 	raw := defaultName("eth_newFilter")
-	require.Equal(t, raw, m.normalizeMethodLabel("ETH1", raw))
-	require.Equal(t, raw, m.normalizeMethodLabel("ETH1", raw), "repeat calls must stay stable")
+	require.Equal(t, raw, m.normalizeBodyNamedMethodLabel("ETH1", raw))
+	require.Equal(t, raw, m.normalizeBodyNamedMethodLabel("ETH1", raw), "repeat calls must stay stable")
 }
 
 func TestNormalizeMethodLabelCapsDefaultNamesPerSpec(t *testing.T) {
@@ -51,7 +51,7 @@ func TestNormalizeMethodLabelCapsDefaultNamesPerSpec(t *testing.T) {
 	distinct := make(map[string]struct{})
 	for i := range maxDefaultMethodsPerSpec * 4 {
 		raw := defaultName(fmt.Sprintf("/route_%d/state", i))
-		distinct[m.normalizeMethodLabel("TEZOS", raw)] = struct{}{}
+		distinct[m.normalizeBodyNamedMethodLabel("TEZOS", raw)] = struct{}{}
 	}
 
 	require.LessOrEqual(t, len(distinct), maxDefaultMethodsPerSpec+1,
@@ -69,7 +69,7 @@ func TestNormalizeMethodLabelDefaultBudgetIsPerSpec(t *testing.T) {
 
 	// A different spec starts with a full budget despite TEZOS having exhausted its own.
 	raw := defaultName("eth_newFilter")
-	require.Equal(t, raw, m.normalizeMethodLabel("ETH1", raw))
+	require.Equal(t, raw, m.normalizeBodyNamedMethodLabel("ETH1", raw))
 }
 
 // TestNormalizeMethodLabelDefaultIsStablePerName covers the in-flight gauge pairing
@@ -79,13 +79,13 @@ func TestNormalizeMethodLabelDefaultIsStablePerName(t *testing.T) {
 	m := newTestMetricsManager(t)
 	raw := defaultName("cosmos_missing_query")
 
-	first := m.normalizeMethodLabel("OSMOSIS", raw)
+	first := m.normalizeBodyNamedMethodLabel("OSMOSIS", raw)
 
 	// Exhaust the budget between the two calls — the already-admitted name must
 	// survive, because admission never evicts.
 	exhaustDefaultBudget(m, "OSMOSIS")
 
-	require.Equal(t, first, m.normalizeMethodLabel("OSMOSIS", raw))
+	require.Equal(t, first, m.normalizeBodyNamedMethodLabel("OSMOSIS", raw))
 }
 
 func TestNormalizeMethodLabelDefaultOtherIsIdempotent(t *testing.T) {
@@ -94,13 +94,13 @@ func TestNormalizeMethodLabelDefaultOtherIsIdempotent(t *testing.T) {
 	// The collapsed value must pass through without consuming budget or counting
 	// overflow — the public recorders delegate to one another and each normalizes
 	// at its own boundary, so a collapsed value gets normalized again.
-	require.Equal(t, DefaultMethodOther, m.normalizeMethodLabel("TEZOS", DefaultMethodOther))
+	require.Equal(t, DefaultMethodOther, m.normalizeBodyNamedMethodLabel("TEZOS", DefaultMethodOther))
 	require.Zero(t, testutil.ToFloat64(m.defaultMethodOverflow.WithLabelValues("TEZOS")))
 
 	raw := defaultName("/blocks/head")
 	require.Equal(t,
-		m.normalizeMethodLabel("TEZOS", raw),
-		m.normalizeMethodLabel("TEZOS", m.normalizeMethodLabel("TEZOS", raw)))
+		m.normalizeBodyNamedMethodLabel("TEZOS", raw),
+		m.normalizeBodyNamedMethodLabel("TEZOS", m.normalizeBodyNamedMethodLabel("TEZOS", raw)))
 }
 
 // TestDefaultMethodShapeCollapsesConcreteIDs covers the reshaping step for a name a request
@@ -192,7 +192,7 @@ func TestNormalizeMethodLabelShapesBeforeAdmitting(t *testing.T) {
 	distinct := make(map[string]struct{})
 	for i := range maxDefaultMethodsPerSpec * 100 {
 		raw := defaultName(fmt.Sprintf("/chains/main/blocks/%d/header/", i))
-		distinct[m.normalizeMethodLabel("TEZOS", raw)] = struct{}{}
+		distinct[m.normalizeBodyNamedMethodLabel("TEZOS", raw)] = struct{}{}
 	}
 
 	require.Len(t, distinct, 1, "every concrete block number must fold into one shape")
@@ -209,19 +209,19 @@ func TestNormalizeMethodLabelCollapsesNamesThatAreNotUTF8(t *testing.T) {
 	m := newTestMetricsManager(t)
 
 	single := defaultName("/x/\xff")
-	require.Equal(t, DefaultMethodOther, m.normalizeMethodLabel("COSMOSHUB", single))
+	require.Equal(t, DefaultMethodOther, m.normalizeBodyNamedMethodLabel("COSMOSHUB", single))
 	require.Equal(t, 1.0, testutil.ToFloat64(m.defaultMethodOverflow.WithLabelValues("COSMOSHUB")))
 	require.NotContains(t, m.defaultMethods.admitted["COSMOSHUB"], single, "must not spend the budget")
 
 	batch := defaultName("/a\xff") + batchMethodSeparator + "eth_call"
-	require.Equal(t, BatchMethodOther, m.normalizeMethodLabel("COSMOSHUB", batch))
+	require.Equal(t, BatchMethodOther, m.normalizeBodyNamedMethodLabel("COSMOSHUB", batch))
 	require.Equal(t, 1.0, testutil.ToFloat64(m.batchSignatureOverflow.WithLabelValues("COSMOSHUB", batchOverflowReasonInvalid)))
 
 	matched := "\xffeth_call"
-	require.Equal(t, DefaultMethodOther, m.normalizeMethodLabel("COSMOSHUB", matched), "any name, not only Default-*")
+	require.Equal(t, DefaultMethodOther, m.normalizeBodyNamedMethodLabel("COSMOSHUB", matched), "any name, not only Default-*")
 }
 
-// Every recorder that takes a method label goes through normalizeMethodLabel, so a name
+// Every recorder that takes a method label goes through normalizeMethodLabelFor, so a name
 // that is not UTF-8 reaches no WithLabelValues call.
 func TestMethodRecordersTakeANameThatIsNotUTF8(t *testing.T) {
 	m := newTestMetricsManager(t)

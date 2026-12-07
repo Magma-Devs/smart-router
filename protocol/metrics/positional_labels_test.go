@@ -61,7 +61,7 @@ func TestPositionalLabels_EveryWrappedMetric(t *testing.T) {
 	const (
 		api      = "posApi"
 		endpoint = "posEndpoint"
-		function = "eth_call" // passes normalizeMethodLabel untouched
+		function = "eth_call" // passes normalizeMethodLabelFor untouched
 		provider = "posProvider"
 		nodeURL  = "https://poslabel.example/rpc"
 		path     = "/posPath"

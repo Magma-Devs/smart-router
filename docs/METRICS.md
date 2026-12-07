@@ -523,16 +523,14 @@ the other series; `reason="invalid"` counts names that no limit would admit.
 
 #### Unmatched names given by URL and the `method` label
 
-A request that matches no api in the spec is labelled `Default-` and the name it gave. A request
-matches no api when the spec does not list its path under its verb: a GET to an api the spec
-serves over POST, or a path the spec does not list. When the request gave that name by URL, as
-relay_end's `method` reads names (MAG-5258, rulebook Part I R-D), each value in it is replaced by
-`{}`: a segment of digits, a `0x` hex value, and any segment of **16 or more characters** that the
-chain's spec does not name as a literal segment of a path or method on that interface. A name is
-given by URL on REST, always, and on Tendermint RPC when the request is a URI GET; the Tendermint
-parser names such an unlisted method by its path, with the leading slash (`Default-/...`), where
-a JSON-RPC body's unlisted method has none. A name given by URL is one path, never a batch, whatever
-it holds (`&` included), and is never counted in `smartrouter_batch_size`.
+A request that matches no api in the spec is labelled `Default-` and the name it gave. A REST
+request matches no api when the spec does not list its path under its verb: a GET to an api the
+spec serves over POST, or a path the spec does not list. A REST request names its api by URL, as
+relay_end's `method` reads names (MAG-5258, rulebook Part I R-D), so each value in such a name is
+replaced by `{}`: a segment of digits, a `0x` hex value, and any segment of **16 or more
+characters** that the chain's spec does not name as a literal segment of one of its REST paths. A
+REST name is one path, never a batch, whatever it holds (`&` included), and is never counted in
+`smartrouter_batch_size`.
 
 So an address, a hash or an id of 16 or more characters never becomes a label value. A route word
 the spec names stays, so two unmatched requests that name two of the spec's apis keep two rows. Two
@@ -544,13 +542,16 @@ characters. A shorter segment is kept unless it is digits or `0x` hex: 16 is the
 Default-/v1/accounts/TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t/transactions   →   method="Default-/v1/accounts/{}/transactions"
 Default-/wallet/getdelegatedresourceaccountindexv2                      →   method="Default-/wallet/getdelegatedresourceaccountindexv2"   (a GET; TRX's spec names it under POST)
 Default-/wallet/getsomethingnospecnames                                  →   method="Default-/wallet/{}"
-Default-/unlisted_method/TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t/x           →   method="Default-/unlisted_method/{}/x"   (a Tendermint URI GET)
-Default-/unlisted&cosmos1vqpjljwsynsn58dugz0w8ut7kun7t8ls2qkmsq         →   method="Default-/{}"   (a Tendermint URI GET; not a batch)
+Default-/v1/accounts/TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t&x/transactions  →   method="Default-/v1/accounts/{}/transactions"   (not a batch)
 ```
 
-A name from a body keeps the earlier rule: a Tendermint or JSON-RPC method, a GraphQL root field,
-a gRPC method. An unlisted Tendermint JSON-RPC method stays as it came (`Default-dump_consensus_state_v2`),
-and a Tendermint or JSON-RPC batch keeps its `batch:` signature. An unmatched gRPC method is
+Every other interface keeps the earlier rule: a JSON-RPC method, a GraphQL root field, a gRPC
+method, and every Tendermint RPC method. A Tendermint URI GET names its method by URL too, but the
+Tendermint parser gives an unlisted method the same name whether a URI or a JSON-RPC body named it
+(`Default-unlisted_method/x`, `Default-dump_consensus_state_v2`), and that name is also the reply's
+`router-user-request-type` and the usage record's `api_method`, so it is left as main writes it and
+labelled by main's rule. A Tendermint or JSON-RPC batch keeps its `batch:` signature, a body batch
+whose first method is written as a path (`Default-/x&status&abci_info`) included. An unmatched gRPC method is
 labelled by its own path (`Default-/pkg.v1.Service/Method`), and there, as for a JSON-RPC method a
 caller wrote as a path, a segment is a value only when it is digits, `0x` hex, or 43 or more of an
 address's or hash's characters with a digit, so a service name stays.

@@ -21,8 +21,8 @@ const (
 	// maxDefaultMethodsPerSpec caps how many distinct Default-* names one spec may
 	// register. A missing spec API produces ONE stable name — the useful spec-gap
 	// signal this cap preserves — while a concrete-ID flood blows through the budget
-	// immediately and every later name collapses to DefaultMethodOther. A name given by
-	// URL (REST, a Tendermint URI) is a stable shape instead: a segment of 16 or more
+	// immediately and every later name collapses to DefaultMethodOther. An unmatched REST
+	// name, which a request gives by URL, is a stable shape instead: a segment of 16 or more
 	// characters the spec does not name reads {} there (url_method_label.go), so two
 	// missing apis that differ only in such a segment share one name.
 	maxDefaultMethodsPerSpec = 32
@@ -48,9 +48,9 @@ const (
 
 // defaultMethodShape collapses concrete identifiers in an unmatched name written as a
 // path to defaultMethodIDPlaceholder, so /pkg.v1.Svc/12345 and /pkg.v1.Svc/678 become the
-// one shape /pkg.v1.Svc/{}. It is the rule for a name a request did not give by URL: a
-// gRPC method, or a JSON-RPC method a caller wrote as a path. A name given by URL (REST,
-// a Tendermint URI) follows urlMethodShape instead (normalizeMethodLabelFor). The
+// one shape /pkg.v1.Svc/{}. It is the rule for a name that is not a REST path: a gRPC
+// method, or a JSON-RPC method a caller wrote as a path. A REST name, which a request
+// gives by URL, follows urlMethodShape instead (normalizeMethodLabelFor). The
 // per-spec budget is then spent on SHAPES rather than on one entry per value, which is
 // what keeps a flood from reaching the cap at all — the cap stays the backstop for
 // genuinely pathological specs.

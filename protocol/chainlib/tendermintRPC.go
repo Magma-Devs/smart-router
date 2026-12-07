@@ -162,7 +162,6 @@ func (apip *TendermintChainParser) ParseMsg(urlPath string, data []byte, connect
 		if !isJsonrpc {
 			tenderMsg.Path = urlPath // add path
 			tenderMsg.FromURI = true
-			api = uriNamedUnlistedApi(api)
 		}
 		nodeMsg = apip.newChainMessage(api, latestRequestedBlock, blockHashes, &tenderMsg, apiCollection, parsedDefault)
 		// A single request has no earliest of its own unless its parsers read a range lower bound;
@@ -486,19 +485,4 @@ func (apil *TendermintRpcChainListener) Shutdown(ctx context.Context) error {
 		return nil
 	}
 	return drainHTTPThenWS(ctx, &apil.gate, &apil.wsWG, "TendermintRPC")
-}
-
-// uriNamedUnlistedApi is the api of a URI GET: api itself when the spec lists the method, and for an
-// unlisted one (defaultApiContainer) a copy named by the path with its leading slash, as an unlisted
-// REST path is named ("Default-/unlisted_method/x"). The name says the request gave it by URL, where
-// a JSON-RPC body names its method with no slash: the router's metrics read a name given by URL as a
-// path, never as a batch, and keep no segment of 16 or more characters of it in a label (MAG-5258).
-// The node is still asked for the request's own path.
-func uriNamedUnlistedApi(api *spectypes.Api) *spectypes.Api {
-	if api == nil || !strings.HasPrefix(api.Name, DefaultApiName) || api.BlockParsing.ParserFunc != spectypes.PARSER_FUNC_DEFAULT {
-		return api
-	}
-	named := *api
-	named.Name = DefaultApiName + "/" + strings.TrimPrefix(api.Name, DefaultApiName)
-	return &named
 }

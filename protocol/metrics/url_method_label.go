@@ -25,34 +25,29 @@ import (
 const minURLValueSegmentLen = 16
 
 // methodNamedByURL reports whether name, a request's api name on apiInterface, is one the request
-// gave by URL, which decides the rule its label follows. It answers as relay_end's
-// requestNamedByURL does (rpcsmartrouter, which this package cannot import), from the name where
-// relay_end reads the body: JSON-RPC and GraphQL name the method in the body and gRPC names a
-// service method, so never; REST names it by its path, so always, as any interface not listed
-// here. On Tendermint RPC a request names it by URL when it is a URI GET, and the parser names an
-// unlisted method a URI GET gave by its path with the leading slash ("Default-/unlisted_method/x",
-// chainlib's uriNamedUnlistedApi), where an unlisted method from a JSON-RPC body has none
-// ("Default-not_a_method"). A listed method is the spec's own name, whichever way it came.
-func methodNamedByURL(apiInterface, name string) bool {
-	switch apiInterface {
-	case spectypes.APIInterfaceJsonRPC, spectypes.APIInterfaceGraphQL, spectypes.APIInterfaceGrpc:
-		return false
-	case spectypes.APIInterfaceTendermintRPC:
-		return strings.HasPrefix(name, defaultMethodPrefix+"/")
-	}
-	return true
+// gave by URL, which decides the rule its label follows. Only REST, whose every request names its
+// api by its path, so its name is one path, never a batch. Every other interface keeps main's rule
+// (normalizeBodyNamedMethodLabel): JSON-RPC and GraphQL name the method in the body, gRPC names a
+// service method, and Tendermint RPC, whose URI GET also names its method by URL, gives that
+// method the same api name a JSON-RPC body gives it ("Default-unlisted_method/x"). That name is the
+// client's Router-User-Request-Type and the usage record's api_method too, so a label rule that
+// needs to know the request came by URL may not read it from the name: a JSON-RPC body can write
+// any name, "/x" as a batch's first method included (MAG-5258).
+func methodNamedByURL(apiInterface string) bool {
+	return apiInterface == spectypes.APIInterfaceRest
 }
 
-// normalizeMethodLabelFor is normalizeMethodLabel for a recorder that knows the request's interface.
-// An unmatched name the request gave by URL (methodNamedByURL) gets urlMethodShape, with the route
-// words its chain registered for the interface: such a name is one path, never a batch, whatever it
-// holds ("&" included). Any other name is normalizeMethodLabel's: a body's name, a batch's
-// signature, a listed api. The shape is admitted against the same per-spec budget, and is
-// idempotent, so recorders that delegate to one another may each normalize it.
+// normalizeMethodLabelFor is the method label of a recorder's name, which every recorder reads with
+// the request's interface. An unmatched name the request gave by URL (methodNamedByURL) gets
+// urlMethodShape, with the route words its chain registered for the interface: such a name is one
+// path, never a batch, whatever it holds ("&" included). Any other name is
+// normalizeBodyNamedMethodLabel's: a body's name, a batch's signature, a listed api. The shape is
+// admitted against the same per-spec budget, and is idempotent, so recorders that delegate to one
+// another may each normalize it.
 func (m *SmartRouterMetricsManager) normalizeMethodLabelFor(spec, apiInterface, method string) string {
-	if m == nil || !methodNamedByURL(apiInterface, method) || !strings.HasPrefix(method, defaultMethodPrefix) ||
+	if m == nil || !methodNamedByURL(apiInterface) || !strings.HasPrefix(method, defaultMethodPrefix) ||
 		method == DefaultMethodOther || !utf8.ValidString(method) {
-		return m.normalizeMethodLabel(spec, method)
+		return m.normalizeBodyNamedMethodLabel(spec, method)
 	}
 	method = urlMethodShape(method, m.routeWords.of(spec, apiInterface))
 	if !m.defaultMethods.admit(spec, method) {
@@ -65,7 +60,7 @@ func (m *SmartRouterMetricsManager) normalizeMethodLabelFor(spec, apiInterface, 
 // observeBatchSizeFor is observeBatchSize for a recorder that knows the request's interface: a name
 // the request gave by URL is never a batch, whatever it holds, so it is never observed.
 func (m *SmartRouterMetricsManager) observeBatchSizeFor(spec, apiInterface, method string) {
-	if methodNamedByURL(apiInterface, method) {
+	if methodNamedByURL(apiInterface) {
 		return
 	}
 	m.observeBatchSize(spec, apiInterface, method)
@@ -152,9 +147,9 @@ func (r *routeWordRegistry) add(spec, apiInterface string, words []string) {
 }
 
 // RegisterRouteWords records spec's route words on apiInterface (chainlib.RouteWords): in the
-// method label of a request on that interface that gave its method by URL and matched no api, a
-// segment of 16 or more characters is kept only when it is one of them, and every other one is
-// replaced by {} (MAG-5258). Registering again adds to the words already registered.
+// method label of a request on that interface that gave its method by URL (REST) and matched no
+// api, a segment of 16 or more characters is kept only when it is one of them, and every other one
+// is replaced by {} (MAG-5258). Registering again adds to the words already registered.
 func (m *SmartRouterMetricsManager) RegisterRouteWords(spec, apiInterface string, words []string) {
 	if m == nil || m.routeWords == nil {
 		return

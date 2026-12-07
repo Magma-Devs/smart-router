@@ -39,10 +39,11 @@ func TestAnUnmatchedPathKeepsTheRouteWordsItsChainsSpecNames(t *testing.T) {
 func TestRouteWordsAreTheInterfaces(t *testing.T) {
 	m := newTestMetricsManager(t)
 	m.RegisterRouteWords("COSMOSHUB", spectypes.APIInterfaceTendermintRPC, []string{"consensus_params"})
-
-	require.Equal(t, defaultName("/consensus_params/x"),
-		m.normalizeMethodLabelFor("COSMOSHUB", spectypes.APIInterfaceTendermintRPC, defaultName("/consensus_params/x")))
 	require.Equal(t, defaultName("/{}/x"),
+		m.normalizeMethodLabelFor("COSMOSHUB", spectypes.APIInterfaceRest, defaultName("/consensus_params/x")))
+
+	m.RegisterRouteWords("COSMOSHUB", spectypes.APIInterfaceRest, []string{"consensus_params"})
+	require.Equal(t, defaultName("/consensus_params/x"),
 		m.normalizeMethodLabelFor("COSMOSHUB", spectypes.APIInterfaceRest, defaultName("/consensus_params/x")))
 }
 
