@@ -212,23 +212,29 @@ func TestRESTWrite_RejectedByStatusIsTheNodesReply(t *testing.T) {
 		rand.InitRandomSeed()
 	}
 	const refused = `{"message":"refused"}`
+	// A body a route phrase is in: the status decides a write's 401, 402 or 403 whatever the body says
+	// (MAG-5256 Expected 1), where a read's classification would name the route (NODE_ENDPOINT_NOT_FOUND).
+	const routePhrase = `{"message":"route not found"}`
 	for _, c := range []struct {
 		name     string
 		statuses []int
+		body     string
 	}{
-		{"every copy 401", []int{401, 401}},
-		{"every copy 402", []int{402, 402}},
-		{"every copy 403", []int{403, 403}},
-		{"a 401 and a 403", []int{401, 403}},
+		{"every copy 401", []int{401, 401}, refused},
+		{"every copy 402", []int{402, 402}, refused},
+		{"every copy 403", []int{403, 403}, refused},
+		{"a 401 and a 403", []int{401, 403}, refused},
+		{"every copy 403 with a route phrase", []int{403, 403}, routePhrase},
+		{"every copy 401 with a route phrase", []int{401, 401}, routePhrase},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			copies := make([]restCopy, len(c.statuses))
 			for i, status := range c.statuses {
-				copies[i] = restCopy{status: status, body: refused}
+				copies[i] = restCopy{status: status, body: c.body}
 			}
 			read, arrivals := sendRESTWrite(t, copies...)
 			require.Contains(t, c.statuses, read.status, read.body)
-			require.JSONEq(t, refused, read.body, "the node's reply as it came")
+			require.JSONEq(t, c.body, read.body, "the node's reply as it came")
 			require.Equal(t, writeOutcomeRejected, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
 			require.NotEmpty(t, read.guid)
 			requireSentOnce(t, arrivals)
