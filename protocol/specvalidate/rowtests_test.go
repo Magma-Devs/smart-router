@@ -2,6 +2,7 @@ package specvalidate
 
 import (
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -291,6 +292,48 @@ func TestRowTestsAgainst_RunOnTheChainsAChangeReaches(t *testing.T) {
 	}
 	require.Equal(t, map[string]bool{"PARENT": true, "CHILD": true}, chains)
 	require.Empty(t, RowTestsAgainst(head, head), "no change, no chain to test")
+}
+
+// A change outside the errors section can change what a chain's row tests find, so -base tests that
+// chain too, though its policy is the base's: a child that turns on the REST collection it had turned
+// off, where its parent's code row has a reply no REST reply can carry; a testnet enabled with its
+// parent's rows; a chain that now imports XRP, whose router stage reads tooBusy ahead of its row; and
+// a chain whose section no longer fails the boot check's strict decoding. No row is marked changed,
+// and the unchanged parent isn't tested.
+func TestRowTestsAgainst_RunOnAChainWhoseTestsChangeOutsideItsPolicy(t *testing.T) {
+	parent := rowTestSpec("PARENT", "", rows(
+		`{"id": "solana.warmup", "interface": ["jsonrpc", "rest"], "scope": "read", "code": -28, "error": "CHAIN_SOLANA_WARMUP", "class": "C5"}`,
+	), "jsonrpc", "rest")
+	child := func(rest bool) string {
+		return `{"index": "CHILD", "enabled": true, "imports": ["PARENT"], "api_collections": [{"enabled": ` + strconv.FormatBool(rest) + `, "collection_data": {"api_interface": "rest"}}]}`
+	}
+	testnet := func(enabled bool) string {
+		return `{"index": "TESTNET", "enabled": ` + strconv.FormatBool(enabled) + `, "imports": ["PARENT"]}`
+	}
+	importer := func(imports string) string {
+		return rowTestSpec("IMPORTER", imports, rows(`{"id": "xrp.too_busy", "interface": "jsonrpc", "scope": "read", "regex": "^(?:tooBusy)\\b", "error": "CHAIN_XRP_TOO_BUSY", "class": "C5"}`))
+	}
+	strict := func(extra string) string {
+		section := strings.TrimSuffix(rows(`{"id": "solana.blockhash", "interface": "jsonrpc", "contains": "blockhash", "error": "CHAIN_SOLANA_BLOCKHASH", "class": "C2"}`), "}")
+		return rowTestSpec("STRICT", "", section+extra+"}")
+	}
+	xrp := rowTestSpec("XRP", "", "")
+	base := catalog(t, parent, child(false), testnet(false), xrp, importer(""), strict(`, "colour": "blue"`))
+	head := catalog(t, parent, child(true), testnet(true), xrp, importer(`"XRP"`), strict(""))
+	runRowTests(t, head)
+	require.True(t, Chain(base, "STRICT").Fallback(), "the base's section has a key the strict decoding refuses")
+
+	results := RowTestsAgainst(base, head)
+	chains := map[string]bool{}
+	for _, result := range results {
+		chains[result.Chain] = true
+		require.False(t, result.Changed, "%s %s: the policy is the base's", result.Chain, result.Row)
+	}
+	require.Equal(t, map[string]bool{"CHILD": true, "TESTNET": true, "IMPORTER": true, "STRICT": true}, chains)
+	require.Contains(t, strings.Join(rowResult(t, results, "CHILD", "solana.warmup").Problems, "\n"), "rest any method, read: no reply carries its code -28")
+	require.Empty(t, rowResult(t, RowTests(base, []string{"CHILD"}), "CHILD", "solana.warmup").Problems, "the base's child serves no rest")
+	require.Contains(t, strings.Join(rowResult(t, results, "IMPORTER", "xrp.too_busy").Problems, "\n"), "stage xrp_first")
+	require.Empty(t, rowResult(t, RowTests(base, []string{"IMPORTER"}), "IMPORTER", "xrp.too_busy").Problems, "the base's chain has no family")
 }
 
 func TestRegexAlternatives(t *testing.T) {

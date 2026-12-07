@@ -133,14 +133,16 @@ func RowTestChains(specs map[string]spectypes.Spec) []string {
 	return chains
 }
 
-// RowTestsAgainst runs the row tests on the enabled chains of head whose effective policy differs from
-// base's (a row or shape added, removed, changed or moved, another write_rows or plain_text): the
-// chains a change reaches, every one that inherits it included. Each of their rows is tested, so a
-// new row that takes an unchanged row's replies shows; Changed marks the rows that differ.
+// RowTestsAgainst runs the row tests on the enabled chains of head whose row tests read something base
+// gives differently (rowTestInputs): its effective policy (a row or shape added, removed, changed or
+// moved, another write_rows or plain_text), and also whether it is an enabled chain whose policy
+// stands at boot, the interfaces it serves and its family scope. These are the chains a change
+// reaches, every one that inherits it included. Each of their rows is tested, so a new row that takes
+// an unchanged row's replies shows; Changed marks the rows that differ.
 func RowTestsAgainst(base, head map[string]spectypes.Spec) []RowTestResult {
 	var chains []string
 	for _, chain := range RowTestChains(head) {
-		if effectiveJSON(spectypes.ResolveErrors(base, chain)) != effectiveJSON(spectypes.ResolveErrors(head, chain)) {
+		if rowTestInputs(base, chain) != rowTestInputs(head, chain) {
 			chains = append(chains, chain)
 		}
 	}
@@ -170,6 +172,31 @@ func rowsByID(section *spectypes.ErrorsSection) map[string]string {
 		}
 	}
 	return rows
+}
+
+// rowTestInputs is all that chain's row tests read from specs, as text, to tell whether two catalogs
+// test it the same: whether it is an enabled chain whose policy stands at boot, its effective policy,
+// the interfaces it serves and its family scope. A chain that turns on an interface, or a testnet
+// that is enabled, changes no policy but can change what its rows reach.
+func rowTestInputs(specs map[string]spectypes.Spec, chain string) string {
+	spec, found := specs[chain]
+	served, _ := ServedInterfaces(specs, chain)
+	return jsonText(struct {
+		Enabled  bool
+		Fallback bool
+		Policy   string
+		Served   map[string]bool
+		Scope    common.ChainScope
+	}{found && spec.Enabled, Chain(specs, chain).Fallback(), effectiveJSON(spectypes.ResolveErrors(specs, chain)), served, rowTestScope(specs, chain)})
+}
+
+// rowTestScope is chain's scope as the router's stages read it (common.ChainScopeOf): its family, and
+// whether it serves EVM JSON-RPC by its family or by its spec.
+func rowTestScope(specs map[string]spectypes.Spec, chain string) common.ChainScope {
+	family := common.ChainFamilyOfCatalog(specs, chain)
+	scope := common.FamilyScope(family)
+	scope.ServesEVMJSONRPC = scope.ServesEVMJSONRPC || servesEVMJSONRPC(specs, chain, family)
+	return scope
 }
 
 // effectiveJSON is a chain's effective policy as text, to tell whether two catalogs give it the same.
@@ -215,10 +242,7 @@ func chainRowTests(specs map[string]spectypes.Spec, chain string) []RowTestResul
 		return nil
 	}
 	served, _ := ServedInterfaces(specs, chain)
-	family := common.ChainFamilyOfCatalog(specs, chain)
-	scope := common.FamilyScope(family)
-	scope.ServesEVMJSONRPC = scope.ServesEVMJSONRPC || servesEVMJSONRPC(specs, chain, family)
-	tester := rowTester{chain: chain, section: section, policy: policy, scope: scope, served: served}
+	tester := rowTester{chain: chain, section: section, policy: policy, scope: rowTestScope(specs, chain), served: served}
 	origin := rowOrigins(specs, chain)
 	var results []RowTestResult
 	for _, row := range section.Rows {

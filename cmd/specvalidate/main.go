@@ -6,8 +6,9 @@
 //	specvalidate write-methods      the write-method table, as JSON
 //	specvalidate rows [-json] [-base BASE] PATH...
 //	                                the generated row tests (PRD §8.2, MAG-5847) on every enabled
-//	                                chain, or with -base only on the chains whose effective policy
-//	                                differs from BASE's; -json prints every case
+//	                                chain, or with -base only on the chains whose effective policy,
+//	                                interfaces, enabled flag, boot result or family differs from
+//	                                BASE's; -json prints every case
 //
 // Exit status: 0 clean, 1 findings (for rows, a row with a problem: a positive reply it can't win,
 // a reply or near-miss that can't be built), 2 a path that could not be read, a spec file that could
@@ -124,7 +125,7 @@ func runRows(args []string, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("specvalidate rows", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 	asJSON := flags.Bool("json", false, "print every row's cases as a JSON array")
-	basePath := flags.String("base", "", "the specs before the change (a file or directory): test only the chains whose effective policy differs")
+	basePath := flags.String("base", "", "the specs before the change (a file or directory): test only the chains whose effective policy, interfaces, enabled flag, boot result or family differs")
 	if err := flags.Parse(args); err != nil {
 		return 2
 	}

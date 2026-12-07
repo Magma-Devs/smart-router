@@ -1298,8 +1298,10 @@ row, verdict, class, reason and write verdict, and the row's source. A row that 
 positive replies is unreachable: an earlier row, or a router stage ahead of the rows (the 429, the XRP
 rows that come first, the Cosmos refusal rows), takes all of them. A code on an interface whose replies
 can't carry one (REST and gRPC, without a shape that points at a code) is reported too. `-base` runs
-them only on the chains whose effective policy differs from the base catalog's, and marks the changed
-rows. The replies are built, not read from the row's source: these tests don't fetch it.
+them only on the chains whose effective policy, served interfaces, enabled flag, boot result or family
+differs from the base catalog's (a chain that turns on an interface changes no policy, but can change
+what its rows reach), and marks the changed rows. The replies are built, not read from the row's
+source: these tests don't fetch it.
 
 **The switch** (`--spec-error-rows-stage`, `common.SpecRowsStage`): `shadow` (default) counts the spec
 rows and acts on none; `reads` lets them decide reads, ahead of the family table, in the results
