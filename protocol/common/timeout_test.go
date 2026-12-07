@@ -368,6 +368,8 @@ func TestWriteCopyBudget(t *testing.T) {
 		{"a window past the floor is kept (Sui gRPC execute)", 80 * time.Second, 180 * time.Second, 80 * time.Second},
 		{"a window that is the budget (Bitcoin sendrawtransaction)", 1210 * time.Second, 1210 * time.Second, 1210 * time.Second},
 		{"never past the budget", time.Second, 12 * time.Second, 12 * time.Second},
+		{"a longer processing budget does not lengthen it (--default-processing-timeout 60s)", 36 * time.Second, 360 * time.Second, 60 * time.Second},
+		{"a processing budget under the floor is the budget (--default-processing-timeout 5s)", 10 * time.Second, 30 * time.Second, 30 * time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.want, WriteCopyBudget(tc.window, tc.budget))

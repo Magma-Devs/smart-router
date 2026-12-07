@@ -3520,10 +3520,10 @@ func relayProvesEndpointHealthy(relayResult *common.RelayResult) bool {
 // request has its answer (MAG-4032). Long enough for any healthy upstream: a submission is answered
 // in well under a second, and one still silent this long after another upstream accepted the write
 // is either hung or will see the transaction by gossip first. Short enough to bound what a hung
-// upstream costs: a write's copy may live its copy budget (common.WriteCopyBudget, at least 60 s),
-// and without this a vendor that accepts the connection but never answers would hold a session that
-// long per write, filling the default cap of 1000 sessions at about 17 writes a second at 60 s. At
-// 5 s it takes 200.
+// upstream costs: a write's copy may live its copy budget (common.WriteCopyBudget: its window, at
+// least 60 s unless the processing budget is shorter), and without this a vendor that accepts the
+// connection but never answers would hold a session that long per write, filling the default cap
+// of 1000 sessions at about 17 writes a second at 60 s. At 5 s it takes 200.
 const statefulDeliveryLinger = 5 * time.Second
 
 // relayContext returns the context one relay of a batch runs under, and the cancel that ends it.

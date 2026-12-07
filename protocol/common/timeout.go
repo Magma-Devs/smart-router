@@ -19,6 +19,8 @@ const (
 
 // DefaultTimeout is the configurable default timeout for relay processing.
 // It can be overridden via the --default-processing-timeout flag on consumer and smart router commands.
+// Raising it does not give a copy of a write more time past its own budget, max(its window, 60s):
+// see WriteCopyBudget.
 var DefaultTimeout = time.Duration(DefaultTimeoutSeconds) * time.Second
 
 // CacheTimeout is the per-relay cache LOOKUP budget (reads only; writes are
@@ -186,8 +188,10 @@ type TimeoutInfo struct {
 	Stateful uint32
 }
 
-// minWriteCopyBudget is the least time one copy of a write gets to answer, on every chain
-// (WriteCopyBudget, MAG-4067).
+// minWriteCopyBudget is the floor of a write copy's budget (WriteCopyBudget, MAG-4067), the same on
+// every chain. A copy gets at least min(this floor, the processing budget). The processing budget
+// is the shorter only when --default-processing-timeout is under 10s, since a write's processing
+// budget is 6 times the flag.
 const minWriteCopyBudget = 60 * time.Second
 
 // writeCopyFloorOverride, when positive, replaces minWriteCopyBudget (writeCopyFloor). Only tests
@@ -230,6 +234,13 @@ func SwapWriteCopyFloorForTest(floor time.Duration) (restore func()) {
 // acceptance the product tests require (a node accepting 40s in wins, MAG-3915). A copy that
 // answers after its budget is reported unclear instead of with its answer, and is blamed as a
 // hang. That is the cost, and unclear is the recoverable direction.
+//
+// The floor is fixed: --default-processing-timeout does not move it. The flag sets the processing
+// budget (6 times the flag for a write), and that budget only caps a copy. Raising the flag no
+// longer gives a copy more time than max(window, 60s), as it did while copies lived the whole
+// processing budget. A node that accepts a write after that is reported unclear and blamed as a
+// hang, however long the processing budget. A chain whose write needs more than 60s gets it from
+// its window: the method's timeout_ms in the spec, plus twice the block time for a hanging call.
 func WriteCopyBudget(window, budget time.Duration) time.Duration {
 	return min(budget, max(window, writeCopyFloor()))
 }
