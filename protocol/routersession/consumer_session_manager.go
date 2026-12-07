@@ -5221,10 +5221,13 @@ const (
 	// relay budget before any upstream is contacted. The backend is an in-cluster hop, so this
 	// is generous for a healthy one and still well inside a normal relay deadline.
 	stickyStoreTimeout = 300 * time.Millisecond
-	// StickyClaimEpochSpan sizes a claim's backstop TTL in epochs. It must cover the window the
-	// epoch rule accepts (an entry stays valid through the following epoch), or the store would
-	// drop claims that readers still honour — reopening the split this feature closes. Exported
-	// so the wiring site can warn when the configured epoch pushes the TTL past the ceiling.
+	// StickyClaimEpochSpan sizes a claim's lifetime in epochs: the store holds it this long, and a
+	// pod trusts its copy for as long as the store says it still holds it (MAG-4128). It must also
+	// cover the window the epoch rule accepts (an entry stays valid through the following epoch):
+	// a pod falls back to that rule when the store does not report the remaining time, and the
+	// store would otherwise drop claims such a pod still honours — reopening the split this
+	// feature closes. Exported so the wiring site can warn when the configured epoch pushes the
+	// TTL past the ceiling.
 	StickyClaimEpochSpan = 2
 )
 
@@ -5280,6 +5283,31 @@ func (csm *ConsumerSessionManager) stickyClaimTTL() time.Duration {
 	return csm.stickyEpochDuration * StickyClaimEpochSpan
 }
 
+// stickyPinLive reports whether a confirmed local claim may still be routed on. A claim that
+// carries its own end is live until that end and no longer, whatever its epoch: the end is the
+// registry's, so every pod stops trusting the claim when the registry forgets it. Before
+// MAG-4128 the epoch rule alone decided, and it ends earlier than the registry's hold by however
+// far into its epoch the claim was made. In that gap every request for the session read the
+// registry, proposed its own upstream and was refused: two round trips for a claim that had not
+// changed. Only a claim with no known end is still judged by its epoch.
+func (csm *ConsumerSessionManager) stickyPinLive(pin *StickySession) bool {
+	if !pin.Expires.IsZero() {
+		return time.Now().Before(pin.Expires)
+	}
+	return csm.stickyEpochValid(pin.Epoch)
+}
+
+// stickyClaimExpiry turns the remaining life the registry reported into the moment this pod stops
+// trusting the claim. It is counted from when the request was sent, not from when the reply
+// arrived: the registry measured the remaining life after that, so this pod's copy ends no later
+// than the registry's without a safety margin to tune. Zero in, zero out: no end is known.
+func stickyClaimExpiry(sent time.Time, timeLeft time.Duration) time.Time {
+	if timeLeft <= 0 {
+		return time.Time{}
+	}
+	return sent.Add(timeLeft)
+}
+
 // stickyCandidate picks the upstream this pod would choose for a session it has never seen,
 // using the ordinary optimizer path. Held under the read lock only for the pick itself: the
 // fleet-store round trip that follows must never happen while csm.lock is held, or a slow
@@ -5324,9 +5352,9 @@ func (csm *ConsumerSessionManager) stickyCandidate(ctx context.Context, cuNeeded
 // resolveStickyPin turns a client's sticky id into the upstream the WHOLE FLEET routes it to.
 //
 // The fast path is a locally confirmed claim, which costs nothing: a confirmed claim cannot go
-// stale while the epoch rule still accepts it, because the store keeps it for longer than that
-// and first-writer-wins stops any peer claiming a different upstream in the meantime. Only a
-// pod that has never seen the session pays a round trip.
+// stale while this pod still trusts it (stickyPinLive), because the store keeps it at least that
+// long and first-writer-wins stops any peer claiming a different upstream in the meantime. Only
+// a pod that does not hold the session's live claim pays a round trip.
 //
 // Every failure is returned, never swallowed. Answering "no claim" when the truth is "could not
 // find out" would let this pod invent its own upstream while a peer routes the same session
@@ -5335,7 +5363,7 @@ func (csm *ConsumerSessionManager) resolveStickyPin(ctx context.Context, stickin
 	scope := StickyServiceScope(addon, extensions)
 	localKey = StickyLocalKey(scope, stickiness)
 
-	if pin, ok := csm.stickySessions.Get(localKey); ok && pin.Confirmed && csm.stickyEpochValid(pin.Epoch) {
+	if pin, ok := csm.stickySessions.Get(localKey); ok && pin.Confirmed && csm.stickyPinLive(pin) {
 		csm.recordStickyOutcome(stickyOutcomeLocalHit)
 		return pin.Provider, localKey, nil
 	}
@@ -5345,15 +5373,18 @@ func (csm *ConsumerSessionManager) resolveStickyPin(ctx context.Context, stickin
 	apiInterface := csm.rpcEndpoint.ApiInterface
 
 	fetchCtx, cancelFetch := context.WithTimeout(ctx, stickyStoreTimeout)
-	claimed, epoch, found, fetchErr := csm.sharedSticky.Fetch(fetchCtx, chainID, apiInterface, scope, digest)
+	fetchSent := time.Now()
+	claimed, epoch, timeLeft, found, fetchErr := csm.sharedSticky.Fetch(fetchCtx, chainID, apiInterface, scope, digest)
 	cancelFetch()
 	if fetchErr != nil {
 		csm.recordStickyOutcome(stickyOutcomeError)
 		return "", localKey, utils.FormatWarning("sticky session: could not read the fleet claim", ErrStickyUnavailable,
 			utils.LogAttr("error", fetchErr), utils.LogAttr("chainID", chainID), utils.LogAttr("GUID", ctx))
 	}
-	if found && csm.stickyEpochValid(epoch) {
-		csm.stickySessions.Set(localKey, &StickySession{Provider: claimed, Epoch: epoch, Confirmed: true})
+	// A claim the registry returned with its remaining life is live, and is adopted whatever its
+	// epoch. Only a registry that does not report the remaining life leaves the epoch to decide.
+	if found && (timeLeft > 0 || csm.stickyEpochValid(epoch)) {
+		csm.stickySessions.Set(localKey, &StickySession{Provider: claimed, Epoch: epoch, Confirmed: true, Expires: stickyClaimExpiry(fetchSent, timeLeft)})
 		csm.recordStickyOutcome(stickyOutcomeAdopted)
 		return claimed, localKey, nil
 	}
@@ -5369,14 +5400,23 @@ func (csm *ConsumerSessionManager) resolveStickyPin(ctx context.Context, stickin
 	}
 
 	publishCtx, cancelPublish := context.WithTimeout(ctx, stickyStoreTimeout)
-	winner, winnerEpoch, publishErr := csm.sharedSticky.PublishIfAbsent(publishCtx, chainID, apiInterface, scope, digest, candidate, csm.atomicReadCurrentEpoch(), csm.stickyClaimTTL())
+	publishSent := time.Now()
+	winner, winnerEpoch, winnerLeft, created, publishErr := csm.sharedSticky.PublishIfAbsent(publishCtx, chainID, apiInterface, scope, digest, candidate, csm.atomicReadCurrentEpoch(), csm.stickyClaimTTL())
 	cancelPublish()
 	if publishErr != nil {
 		csm.recordStickyOutcome(stickyOutcomeError)
 		return "", localKey, utils.FormatWarning("sticky session: could not claim an upstream for the fleet", ErrStickyUnavailable,
 			utils.LogAttr("error", publishErr), utils.LogAttr("chainID", chainID), utils.LogAttr("GUID", ctx))
 	}
-	if winner == candidate {
+	// The registry says whether this write stored the claim, and that alone is a win: a peer's
+	// claim that happens to name the upstream this pod picked was still the peer's, and counting
+	// it here made claimed read higher than the number of claims that exist. A registry that does
+	// not report (no remaining life in its reply) leaves only the names to compare, as before.
+	won := created
+	if winnerLeft <= 0 {
+		won = winner == candidate
+	}
+	if won {
 		csm.recordStickyOutcome(stickyOutcomeClaimed)
 	} else {
 		// A peer claimed this session first. Adopting its winner here — rather than using our
@@ -5386,7 +5426,7 @@ func (csm *ConsumerSessionManager) resolveStickyPin(ctx context.Context, stickin
 		utils.FormatTrace("sticky session: adopting a peer's claim after losing the race",
 			utils.LogAttr("ourPick", candidate), utils.LogAttr("winner", winner), utils.LogAttr("GUID", ctx))
 	}
-	csm.stickySessions.Set(localKey, &StickySession{Provider: winner, Epoch: winnerEpoch, Confirmed: true})
+	csm.stickySessions.Set(localKey, &StickySession{Provider: winner, Epoch: winnerEpoch, Confirmed: true, Expires: stickyClaimExpiry(publishSent, winnerLeft)})
 	return winner, localKey, nil
 }
 
