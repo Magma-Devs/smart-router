@@ -229,7 +229,7 @@ func (m *EndpointMonitor) publishLocalObservation(endpointURL string, block int6
 			utils.FormatDebug("fleet gate: publishing local observation failed",
 				utils.LogAttr("chainID", m.chainID),
 				utils.LogAttr("apiInterface", m.apiInterface),
-				utils.LogAttr("endpoint", endpointURL),
+				utils.LogAttr("endpoint", metrics.NodeLogName("", endpointURL)),
 				utils.LogAttr("error", err),
 			)
 		}
@@ -274,7 +274,7 @@ func (m *EndpointMonitor) freshPeerTip(endpointURL string, gen uint64, now time.
 			m.noteGateError(endpointURL, metrics.TrackerGateOpFetch)
 			utils.FormatDebug("fleet gate: fetching peer observation failed, polling locally",
 				utils.LogAttr("chainID", m.chainID),
-				utils.LogAttr("endpoint", endpointURL),
+				utils.LogAttr("endpoint", metrics.NodeLogName("", endpointURL)),
 				utils.LogAttr("error", err),
 			)
 		}

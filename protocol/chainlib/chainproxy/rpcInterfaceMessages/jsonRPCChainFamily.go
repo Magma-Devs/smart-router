@@ -22,7 +22,8 @@ var jsonrpcChainFamilyRules = map[common.ChainFamily]struct {
 		responseErrorChecker: func(msg *JsonrpcMessage) func(data []byte, httpStatusCode int) (bool, string) {
 			return msg.CheckXRPLResponseError
 		},
-		checkBatch: checkXRPLBatch,
+		batchResponseErrorChecker: checkXRPLBatchResponseError,
+		checkBatch:                checkXRPLBatch,
 	},
 	common.ChainFamilyStellar: {
 		responseErrorChecker: func(msg *JsonrpcMessage) func(data []byte, httpStatusCode int) (bool, string) {
