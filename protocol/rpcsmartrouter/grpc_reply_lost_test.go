@@ -411,8 +411,8 @@ func TestGRPCListener_WriteCutDuringTheCallMayHaveRun(t *testing.T) {
 
 	_, _, err := callRouter(t, client, "")
 	require.Error(t, err)
-	require.Contains(t, status.Convert(err).Message(), errUnclearWriteAnswerLost.reason, "may have run, not \"not sent\"")
-	require.NotRegexp(t, replyAddress, status.Convert(err).Message())
+	require.Equal(t, codes.Unknown, status.Code(err))
+	require.Equal(t, errUnclearWriteAnswerLost.Error(), status.Convert(err).Message(), "may have run, not \"not sent\"")
 	time.Sleep(200 * time.Millisecond)
 	require.Equal(t, int32(1), node.calls.Load(), "the write is not sent again")
 }
