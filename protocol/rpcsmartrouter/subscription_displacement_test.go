@@ -3,6 +3,7 @@ package rpcsmartrouter
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1013,6 +1014,43 @@ func TestWSJoin_AUrlHeldOffForSubscriptionsIsNotUsable(t *testing.T) {
 		"a subscribe was sent to the url held off for subscriptions")
 }
 
+// TestWSJoin_AReplacementsWalkEndsAtAUrlOutOfRotation: the replacement's walk moves past the url in
+// rotation, which refuses the connection, and the next url selection offers is out of rotation and
+// holds no subscription for the feed. The walk ends there: a replacement never goes on a url out of
+// rotation, where the live subscription already serves as the last chance.
+func TestWSJoin_AReplacementsWalkEndsAtAUrlOutOfRotation(t *testing.T) {
+	nodeA := newMockSubscriptionServer()
+	nodeA.messageInterval = 20 * time.Millisecond
+	t.Cleanup(nodeA.Close)
+	nodeB := newMockSubscriptionServer()
+	t.Cleanup(nodeB.Close)
+	nodeB.setRefusing(true)
+	nodeC := newMockSubscriptionServer()
+	nodeC.subscriptionID = "0x" + strings.Repeat("c", 32)
+	t.Cleanup(nodeC.Close)
+	manager := NewDirectWSSubscriptionManager(getTestMetricsManager(), "jsonrpc", "ETH", "jsonrpc",
+		[]*common.NodeUrl{{Url: nodeA.URL()}, {Url: nodeB.URL()}, {Url: nodeC.URL()}}, nil, nil, nil)
+	t.Cleanup(manager.Close)
+	ranks := &atomic.Pointer[map[string]int]{}
+	ranks.Store(&map[string]int{})
+	manager.SetURLLendRank(func(url string) int { return (*ranks.Load())[url] })
+
+	first := lastChanceSubscribe(context.Background(), manager, "first")
+	require.NoError(t, first.err)
+	require.Equal(t, nodeA.URL(), first.servedFrom)
+	// The first node switched off and the third head-stalled: past the second, the walk reaches the
+	// third before the first.
+	ranks.Store(&map[string]int{nodeA.URL(): 2, nodeC.URL(): 1})
+
+	joiner := lastChanceSubscribe(context.Background(), manager, "joiner")
+	require.NoError(t, joiner.err)
+	require.Equal(t, nodeA.URL(), joiner.servedFrom)
+	require.Eventually(t, func() bool { return nodeB.refusedDials.Load() > 0 && wsNoOpenInFlight(manager) },
+		5*time.Second, 10*time.Millisecond, "the replacement was never tried on the url in rotation")
+	require.Zero(t, nodeC.acceptedDials.Load(), "the replacement dialed a url out of rotation")
+	require.Zero(t, subscribeCalls(nodeC), "the replacement went on a url out of rotation")
+}
+
 // --- gRPC --------------------------------------------------------------------
 
 // newGRPCManagerAgainstUpstreams points a manager at several fake upstreams, seeding each
@@ -1537,6 +1575,56 @@ func TestGRPCJoin_TheSweepLeavesAReplacementAClientJoinedMeanwhile(t *testing.T)
 	require.False(t, replacement.cleanedUp.Load(), "the sweep ended the stream a client had joined")
 	require.NoError(t, replacementCtx.Err(), "the sweep ended the stream a client had joined")
 	require.True(t, going.cleanedUp.Load(), "the stream going away is released")
+}
+
+// closedPortAddr returns an address nothing listens on, so a dial to it is refused at once.
+func closedPortAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := ln.Addr().String()
+	require.NoError(t, ln.Close())
+	return addr
+}
+
+// TestGRPCJoin_AReplacementsWalkEndsAtAUrlOutOfRotation is the gRPC half: the url in rotation
+// refuses the connection, and the next url selection offers is out of rotation and holds no stream
+// for the request. The walk ends there.
+func TestGRPCJoin_AReplacementsWalkEndsAtAUrlOutOfRotation(t *testing.T) {
+	nodeA, nodeC := startFakeStreamingUpstream(t), startFakeStreamingUpstream(t)
+	cfg := DefaultGRPCStreamingConfig()
+	cfg.ConnectionTimeout = 2 * time.Second
+	endpoints := []*common.NodeUrl{
+		{Url: "grpc://" + nodeA.addr, GrpcConfig: common.GrpcConfig{AllowInsecure: true}},
+		{Url: "grpc://" + closedPortAddr(t), GrpcConfig: common.GrpcConfig{AllowInsecure: true}},
+		{Url: "grpc://" + nodeC.addr, GrpcConfig: common.GrpcConfig{AllowInsecure: true}},
+	}
+	manager := NewDirectGRPCSubscriptionManager(nil, "SUI", spectypes.APIInterfaceGrpc, endpoints, nil, nil, cfg)
+	defer manager.Stop()
+	for _, i := range []int{0, 2} {
+		pool, err := manager.getOrCreatePool(endpoints[i])
+		require.NoError(t, err)
+		pool.descriptors.cache.Store("grpc.reflection.v1.ServerReflection.ServerReflectionInfo", streamingMethodDescriptor(t))
+	}
+	message := newGrpcSubscriptionMessage(t)
+	_, _, err := manager.StartSubscription(context.Background(), message, "dapp", "1.1.1.1", "stream-first", nil)
+	require.NoError(t, err)
+	requireUpstreamStreamOpened(t, nodeA)
+	// The first node switched off and the third head-stalled: past the second, the walk reaches the
+	// third before the first.
+	ranks := map[string]int{endpoints[0].Url: 2, endpoints[2].Url: 1}
+	manager.SetURLLendRank(func(url string) int { return ranks[url] })
+
+	_, _, err = manager.StartSubscription(context.Background(), message, "dapp", "2.2.2.2", "stream-joiner", nil)
+	require.NoError(t, err)
+	require.Equal(t, endpoints[0].Url, grpcEndpointOfClient(manager, manager.ClientKey("dapp", "2.2.2.2", "stream-joiner")))
+	require.Eventually(t, func() bool { return grpcNoOpenInFlight(manager) }, 5*time.Second, 10*time.Millisecond,
+		"the replacement's walk never ended")
+	select {
+	case <-nodeC.streamsOpen:
+		t.Fatal("the replacement went on a url out of rotation")
+	case <-time.After(300 * time.Millisecond):
+	}
 }
 
 // grpcEndpointOfClient returns the url of the stream clientKey is on, "" when it is on none.
