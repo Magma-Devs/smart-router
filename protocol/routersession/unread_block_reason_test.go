@@ -3,6 +3,7 @@ package routersession
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -19,8 +20,10 @@ import (
 	reflectionv1 "google.golang.org/grpc/reflection/grpc_reflection_v1"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/reflect/protodesc"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"google.golang.org/protobuf/reflect/protoregistry"
+	"google.golang.org/protobuf/types/descriptorpb"
 )
 
 // connectionSnapshots is one connection as the listener's reflection source.
@@ -187,4 +190,46 @@ func TestUnreadBlockReason_ASnapshotReadThatFailedIsUpstreamLookupFailed(t *test
 	require.False(t, g.ReflectionSnapshotFailing(), "a snapshot is held")
 	reason, err = unreadReason(t, remote, method)
 	require.Equal(t, dyncodec.UnreadBlockNotInSnapshot, reason, "the snapshot is read, and does not hold the name: %v", err)
+}
+
+// A lookup the node answers with a second build of a file the snapshot already holds cannot be
+// registered (one path, one build): the session's requests returned no error, so it counts
+// success, and the request reads upstream_lookup_failed, as do the requests the snapshot answers from
+// its memory of that lookup, which ask the node nothing (MAG-4563, the internal operations row of
+// docs/METRICS.md). The snapshot here holds an older build of grpc/health/v1/health.proto, one
+// without Watch, as after a node upgrade within the snapshot's TTL.
+func TestUnreadBlockReason_ALookupWhoseAnswerCannotBeRegisteredCountsTheSessionSuccess(t *testing.T) {
+	g, outcomes := observedConnOver(t, startHealthNode(t, true))
+	remote := dyncodec.NewSnapshotRemote(connectionSnapshots{g: g})
+	awaitSnapshot(t, remote)
+	snapshot := g.PeekReflectionSnapshot()
+	require.NotNil(t, snapshot)
+
+	held, err := snapshot.FindFileByPath("grpc/health/v1/health.proto")
+	require.NoError(t, err)
+	fdp := protodesc.ToFileDescriptorProto(held)
+	service := fdp.Service[0]
+	service.Method = slices.DeleteFunc(service.Method, func(m *descriptorpb.MethodDescriptorProto) bool { return m.GetName() == "Watch" })
+	older, err := protodesc.NewFile(fdp, new(protoregistry.Files))
+	require.NoError(t, err)
+	files := new(protoregistry.Files)
+	require.NoError(t, files.RegisterFile(older))
+	snapshot.mu.Lock()
+	snapshot.files = files
+	snapshot.mu.Unlock()
+
+	const method = protoreflect.FullName("grpc.health.v1.Health.Watch")
+	succeededBefore, failedBefore := outcomes.counts()
+	reason, err := unreadReason(t, remote, method)
+	require.ErrorContains(t, err, "a second build of")
+	require.Equal(t, dyncodec.UnreadBlockUpstreamLookupFailed, reason, "%v", err)
+	succeeded, failed := outcomes.counts()
+	require.Equal(t, 1, succeeded-succeededBefore, "the lookup's session counts success")
+	require.Equal(t, 0, failed-failedBefore)
+
+	reason, err = unreadReason(t, remote, method)
+	require.Same(t, protoregistry.NotFound, err, "answered from memory")
+	require.Equal(t, dyncodec.UnreadBlockUpstreamLookupFailed, reason)
+	succeededAfter, failedAfter := outcomes.counts()
+	require.Equal(t, [2]int{succeeded, failed}, [2]int{succeededAfter, failedAfter}, "the memory's answer asks the node nothing")
 }
