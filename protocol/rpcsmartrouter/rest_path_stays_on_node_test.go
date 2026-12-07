@@ -14,6 +14,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
 	"github.com/magma-Devs/smart-router/protocol/chainlibtest"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/endpointstate"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/stretchr/testify/require"
@@ -377,11 +378,12 @@ func TestNodeURLPath_ChecksAndRelaysSendOneRequestLine(t *testing.T) {
 			require.NoError(t, err)
 			relay := requestLine(t)
 
-			pollerURL, err := common.JoinURLPath(conn.GetURL(), api)
-			require.NoError(t, err)
-			doer, isHTTP := conn.(routersession.HTTPDirectRPCDoer)
-			require.True(t, isHTTP, "an HTTP node url's connection does HTTP requests, as the poller's does")
-			_, err = doer.DoHTTPRequest(ctx, routersession.HTTPRequestParams{Method: http.MethodGet, URL: pollerURL})
+			// The REST endpoint poller itself, on the same connection: a POST custom message goes to
+			// its path (EndpointPoller.doRESTRequest), so the request line is the poller's own.
+			endpointPoller := endpointstate.NewEndpointPoller(
+				&routersession.Endpoint{NetworkAddress: nodeURL.Url, Enabled: true}, conn, nil, "COSMOSHUB", spectypes.APIInterfaceRest,
+			)
+			_, err = endpointPoller.CustomMessage(ctx, api, []byte(`{}`), http.MethodPost, api)
 			require.NoError(t, err)
 			poller := requestLine(t)
 
