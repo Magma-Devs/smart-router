@@ -493,8 +493,8 @@ func (e *Endpoint) reenableFromProbeLocked() {
 	e.healthResetGeneration++
 	e.Enabled = true
 	e.ConnectionRefusals = 0
-	if MaxConsecutiveConnectionAttempts > probeReenableTrialBudget {
-		e.ConnectionRefusals = MaxConsecutiveConnectionAttempts - probeReenableTrialBudget
+	if threshold := BenchAfter(); threshold > probeReenableTrialBudget {
+		e.ConnectionRefusals = threshold - probeReenableTrialBudget
 	}
 	// Mark the re-enable as probe-granted: a subsequent disable with this still set is a flap,
 	// a successful relay clears it (ResetHealth). clearRecoveryTrackingLocked deliberately does NOT
@@ -512,7 +512,7 @@ func (e *Endpoint) reenableFromProbeLocked() {
 // wasEnabled && !transitioned is what rules out both an underflow and a line on an already-disabled
 // endpoint: an enabled endpoint that did not transition has refusals < MaxConsecutiveConnectionAttempts.
 func endpointApproachingDisable(wasEnabled, transitioned bool, refusals uint64) bool {
-	return wasEnabled && !transitioned && refusals+endpointDisableWarningWindow >= MaxConsecutiveConnectionAttempts
+	return wasEnabled && !transitioned && refusals+endpointDisableWarningWindow >= BenchAfter()
 }
 
 // MarkUnhealthy increments connection refusals and disables the endpoint if the threshold is
@@ -568,7 +568,7 @@ func (e *Endpoint) markUnhealthySince(at time.Time, reason EndpointDisableReason
 	}
 	e.ConnectionRefusals++
 	wasEnabled := e.Enabled
-	disabled := e.ConnectionRefusals >= MaxConsecutiveConnectionAttempts
+	disabled := e.ConnectionRefusals >= BenchAfter()
 	transitioned := false
 	if disabled && wasEnabled {
 		e.disableLocked(at, reason)
@@ -597,11 +597,12 @@ func (e *Endpoint) markUnhealthySince(at time.Time, reason EndpointDisableReason
 			utils.LogAttr("is_direct_rpc", isDirect),
 		)
 	} else if approaching {
+		threshold := BenchAfter()
 		utils.FormatDebug("endpoint approaching the disable threshold",
 			utils.LogAttr("endpoint", addr),
 			utils.LogAttr("refusals", refusals),
-			utils.LogAttr("threshold", MaxConsecutiveConnectionAttempts),
-			utils.LogAttr("remaining", MaxConsecutiveConnectionAttempts-refusals),
+			utils.LogAttr("threshold", threshold),
+			utils.LogAttr("remaining", threshold-refusals),
 			utils.LogAttr("is_direct_rpc", isDirect),
 		)
 	}
@@ -1517,7 +1518,7 @@ func (cswp *ConsumerSessionsWithProvider) fetchEndpointConnectionFromConsumerSes
 						utils.LogAttr("GUID", ctx),
 					)
 
-					if endpoint.ConnectionRefusals >= MaxConsecutiveConnectionAttempts {
+					if endpoint.ConnectionRefusals >= BenchAfter() {
 						// Edge-trigger the disable on the actual enabled→false transition, mirroring
 						// MarkUnhealthy (F1). This path disables only PROVIDER-RELAY endpoints (direct-RPC
 						// returns early above and is disabled solely via MarkUnhealthy), so it is inert for

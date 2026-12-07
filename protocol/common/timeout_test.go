@@ -352,12 +352,10 @@ func TestValidateAndCapMaxCallerRelayTimeout(t *testing.T) {
 }
 
 // TestWriteCopyBudget pins the rule MAG-4067 set for one copy of a write: its attempt window, no
-// less than MinWriteCopyBudget, and never past the request's processing budget. The windows are a
+// less than the 60s floor, and never past the request's processing budget. The windows are a
 // deployed router's, with the chart's 10s --min-relay-timeout.
 func TestWriteCopyBudget(t *testing.T) {
-	floor := MinWriteCopyBudget
-	MinWriteCopyBudget = 60 * time.Second
-	t.Cleanup(func() { MinWriteCopyBudget = floor })
+	require.Equal(t, 60*time.Second, writeCopyFloor(), "premise: no test override is in force")
 
 	for _, tc := range []struct {
 		name           string
@@ -375,4 +373,12 @@ func TestWriteCopyBudget(t *testing.T) {
 			require.Equal(t, tc.want, WriteCopyBudget(tc.window, tc.budget))
 		})
 	}
+}
+
+// A test's floor replaces the fixed one until its restore runs.
+func TestSwapWriteCopyFloorForTest(t *testing.T) {
+	restore := SwapWriteCopyFloorForTest(2 * time.Second)
+	require.Equal(t, 2*time.Second, WriteCopyBudget(time.Second, 180*time.Second))
+	restore()
+	require.Equal(t, 60*time.Second, WriteCopyBudget(time.Second, 180*time.Second))
 }

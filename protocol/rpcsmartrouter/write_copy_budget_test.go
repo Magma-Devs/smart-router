@@ -38,9 +38,7 @@ func writeCopyScene(t *testing.T, chainParser chainlib.ChainParser, spec spectyp
 	rand.InitRandomSeed()
 	spec.AverageBlockTime = 100
 	chainParser.SetSpec(spec)
-	floor := common.MinWriteCopyBudget
-	common.MinWriteCopyBudget = writeCopyTestBudget
-	t.Cleanup(func() { common.MinWriteCopyBudget = floor })
+	t.Cleanup(common.SwapWriteCopyFloorForTest(writeCopyTestBudget))
 }
 
 // bundledSpec reads chainID from the router's bundled specs, as the relay_end parsers do.
@@ -190,9 +188,7 @@ func TestWriteCopyBudget_RestWrite(t *testing.T) {
 // out of rotation as unreachable. A write still lends a switched-off primary its endpoint as a last
 // chance, so the next write asks it again: the copy budget is what bounds that wait.
 func TestWriteCopyBudget_SilentNodeIsBlamed(t *testing.T) {
-	benchAfter := routersession.MaxConsecutiveConnectionAttempts
-	routersession.MaxConsecutiveConnectionAttempts = 2
-	t.Cleanup(func() { routersession.MaxConsecutiveConnectionAttempts = benchAfter })
+	benchAfter(t, 2)
 
 	server := ethWriteScene(t,
 		relayEndNode{"node-a", relayEndReply(200, relayEndNonceLow, 0)},
@@ -226,9 +222,7 @@ func TestWriteCopyBudget_SilentNodeIsBlamed(t *testing.T) {
 // widens Sui's gRPC ExecuteTransaction to 80s, so its copies keep 80s rather than the floor; a write
 // with a short window gets the floor; a read keeps the processing budget.
 func TestWriteCopyBudget_AttemptClocks(t *testing.T) {
-	floor := common.MinWriteCopyBudget
-	common.MinWriteCopyBudget = 60 * time.Second
-	t.Cleanup(func() { common.MinWriteCopyBudget = floor })
+	t.Cleanup(common.SwapWriteCopyFloorForTest(0)) // the router's own 60s floor
 
 	chainParser, err := chainlib.NewChainParser(spectypes.APIInterfaceGrpc)
 	require.NoError(t, err)
