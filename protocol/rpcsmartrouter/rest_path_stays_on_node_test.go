@@ -344,65 +344,84 @@ func recordingNode(t *testing.T) (nodeURL string, requestLine func(t *testing.T)
 // sends it (DirectRPCRelaySender) reaches the node on the same request line, path and query alike,
 // and so does the REST endpoint poller. A node is relayed on the path it was checked on. The JSON-RPC
 // POST of the node url itself, which health and the JSON-RPC relay send, gives the same base path.
+//
+// The root api "/" (APT1's ledger info, which its chain-id and pruning checks read) is the node url's
+// own path, its trailing literal slash dropped, as the relays sent it on main; the checks used to ask
+// for "<url>/", or "<url>//" under a node url ending in "/".
 func TestNodeURLPath_ChecksAndRelaysSendOneRequestLine(t *testing.T) {
 	ctx := context.Background()
-	const api = "/cosmos/base/tendermint/v1beta1/blocks/latest"
 	nodeBase, requestLine := recordingNode(t)
-	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(
-		ctx, "COSMOSHUB", spectypes.APIInterfaceRest, http.NotFound, nil, "../../", nil,
-	)
-	require.NoError(t, err)
-	t.Cleanup(closeServer)
 
-	for _, row := range nodeURLPathRows {
-		t.Run(row.basePath+" "+row.authQuery, func(t *testing.T) {
-			nodeURL := common.NodeUrl{Url: nodeBase + row.basePath, AuthConfig: common.AuthConfig{AuthQuery: row.authQuery}}
-			chainMessage, err := chainParser.ParseMsg(api, nil, http.MethodGet, nil, extensionslib.ExtensionInfo{})
-			require.NoError(t, err)
+	for _, tc := range []struct{ chainID, api string }{
+		{"COSMOSHUB", "/cosmos/base/tendermint/v1beta1/blocks/latest"},
+		{"APT1", "/"},
+		{"APT1", "/accounts/0x1"},
+	} {
+		chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(
+			ctx, tc.chainID, spectypes.APIInterfaceRest, http.NotFound, nil, "../../", nil,
+		)
+		require.NoError(t, err)
+		t.Cleanup(closeServer)
 
-			newCheckRouter, err := chainlib.NewNodeUrlRouterFactory(1, &routersession.RPCProviderEndpoint{
-				ChainID: "COSMOSHUB", ApiInterface: spectypes.APIInterfaceRest, NodeUrls: []common.NodeUrl{nodeURL},
+		for _, row := range nodeURLPathRows {
+			t.Run(tc.chainID+" "+tc.api+" "+row.basePath+" "+row.authQuery, func(t *testing.T) {
+				nodeURL := common.NodeUrl{Url: nodeBase + row.basePath, AuthConfig: common.AuthConfig{AuthQuery: row.authQuery}}
+				chainMessage, err := chainParser.ParseMsg(tc.api, nil, http.MethodGet, nil, extensionslib.ExtensionInfo{})
+				require.NoError(t, err)
+
+				newCheckRouter, err := chainlib.NewNodeUrlRouterFactory(1, &routersession.RPCProviderEndpoint{
+					ChainID: tc.chainID, ApiInterface: spectypes.APIInterfaceRest, NodeUrls: []common.NodeUrl{nodeURL},
+				})
+				require.NoError(t, err)
+				checkRouter, err := newCheckRouter(ctx, nodeURL, chainParser)
+				require.NoError(t, err)
+				_, _, _, err = checkRouter.SendNodeMsg(ctx, chainMessage, nil)
+				require.NoError(t, err)
+				check := requestLine(t)
+
+				conn, err := routersession.NewDirectRPCConnection(ctx, nodeURL, 5, "")
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = conn.Close() })
+				sender := &DirectRPCRelaySender{directConnection: conn, endpointName: "node"}
+				_, err = sender.SendDirectRelay(ctx, chainMessage, 5*time.Second)
+				require.NoError(t, err)
+				relay := requestLine(t)
+
+				// The REST endpoint poller itself, on the same connection: a POST custom message goes
+				// to its path (EndpointPoller.doRESTRequest), so the request line is the poller's own.
+				endpointPoller := endpointstate.NewEndpointPoller(
+					&routersession.Endpoint{NetworkAddress: nodeURL.Url, Enabled: true}, conn, nil, tc.chainID, spectypes.APIInterfaceRest,
+				)
+				_, err = endpointPoller.CustomMessage(ctx, tc.api, []byte(`{}`), http.MethodPost, tc.api)
+				require.NoError(t, err)
+				poller := requestLine(t)
+
+				_, err = conn.SendRequest(ctx, []byte(`{"jsonrpc":"2.0","id":1,"method":"x"}`), nil)
+				require.NoError(t, err)
+				post := requestLine(t)
+
+				t.Logf("node url %q auth-query %q api %q: check %q, relay %q, poller %q, JSON-RPC POST %q", row.basePath, row.authQuery, tc.api, check, relay, poller, post)
+				require.Equal(t, relay, check, "a check and a relay send one request line")
+				require.Equal(t, relay, poller, "the REST endpoint poller sends the relay's request line")
+				postPath, _, _ := strings.Cut(post, "?")
+				relayPath, _, _ := strings.Cut(relay, "?")
+				want := strings.TrimSuffix(postPath, "/")
+				if tc.api != "/" {
+					want += tc.api
+				} else if want == "" {
+					want = "/"
+				}
+				require.Equal(t, want, relayPath, "under the path the JSON-RPC POST of the node url itself is sent on")
 			})
-			require.NoError(t, err)
-			checkRouter, err := newCheckRouter(ctx, nodeURL, chainParser)
-			require.NoError(t, err)
-			_, _, _, err = checkRouter.SendNodeMsg(ctx, chainMessage, nil)
-			require.NoError(t, err)
-			check := requestLine(t)
-
-			conn, err := routersession.NewDirectRPCConnection(ctx, nodeURL, 5, "")
-			require.NoError(t, err)
-			t.Cleanup(func() { _ = conn.Close() })
-			sender := &DirectRPCRelaySender{directConnection: conn, endpointName: "node"}
-			_, err = sender.SendDirectRelay(ctx, chainMessage, 5*time.Second)
-			require.NoError(t, err)
-			relay := requestLine(t)
-
-			// The REST endpoint poller itself, on the same connection: a POST custom message goes to
-			// its path (EndpointPoller.doRESTRequest), so the request line is the poller's own.
-			endpointPoller := endpointstate.NewEndpointPoller(
-				&routersession.Endpoint{NetworkAddress: nodeURL.Url, Enabled: true}, conn, nil, "COSMOSHUB", spectypes.APIInterfaceRest,
-			)
-			_, err = endpointPoller.CustomMessage(ctx, api, []byte(`{}`), http.MethodPost, api)
-			require.NoError(t, err)
-			poller := requestLine(t)
-
-			_, err = conn.SendRequest(ctx, []byte(`{"jsonrpc":"2.0","id":1,"method":"x"}`), nil)
-			require.NoError(t, err)
-			post := requestLine(t)
-
-			t.Logf("node url %q auth-query %q: check %q, relay %q, poller %q, JSON-RPC POST %q", row.basePath, row.authQuery, check, relay, poller, post)
-			require.Equal(t, relay, check, "a check and a relay send one request line")
-			require.Equal(t, relay, poller, "the REST endpoint poller sends the relay's request line")
-			postPath, _, _ := strings.Cut(post, "?")
-			relayPath, _, _ := strings.Cut(relay, "?")
-			require.Equal(t, strings.TrimSuffix(postPath, "/")+api, relayPath, "under the path the JSON-RPC POST of the node url itself is sent on")
-		})
+		}
 	}
 }
 
 // TestNodeURLPath_TendermintChecksAndRelaysSendOneRequestLine is the test above for a Tendermint RPC
-// URI GET: a provider's checks (the url's own chainlib proxy) and a relay send it on one request line.
+// URI GET: a provider's checks (the url's own chainlib proxy) and a relay send it on one request line,
+// and that line is the one expected without the join: the path of the JSON-RPC POST of the node url
+// itself (net/http's own, which no join builds) with the URI's path under it, and the node url's
+// query, then the URI's, then the auth-query.
 func TestNodeURLPath_TendermintChecksAndRelaysSendOneRequestLine(t *testing.T) {
 	ctx := context.Background()
 	const uri = "block?height=5"
@@ -437,8 +456,23 @@ func TestNodeURLPath_TendermintChecksAndRelaysSendOneRequestLine(t *testing.T) {
 			require.NoError(t, err)
 			relay := requestLine(t)
 
-			t.Logf("node url %q auth-query %q: check %q, relay %q", row.basePath, row.authQuery, check, relay)
+			_, err = conn.SendRequest(ctx, []byte(`{"jsonrpc":"2.0","id":1,"method":"status"}`), nil)
+			require.NoError(t, err)
+			post := requestLine(t)
+
+			t.Logf("node url %q auth-query %q: check %q, relay %q, JSON-RPC POST %q", row.basePath, row.authQuery, check, relay, post)
 			require.Equal(t, relay, check, "a check and a relay send one request line")
+			postPath, _, _ := strings.Cut(post, "?")
+			query := []string{}
+			if _, nodeQuery, found := strings.Cut(row.basePath, "?"); found {
+				query = append(query, nodeQuery)
+			}
+			query = append(query, "height=5")
+			if row.authQuery != "" {
+				query = append(query, row.authQuery)
+			}
+			require.Equal(t, strings.TrimSuffix(postPath, "/")+"/block?"+strings.Join(query, "&"), relay,
+				"the URI under the path the JSON-RPC POST of the node url itself is sent on, the node url's query first")
 		})
 	}
 }
