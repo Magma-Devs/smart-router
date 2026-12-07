@@ -366,6 +366,73 @@ func TestRESTListener_AMethodTheFrameworkDoesNotKnowIs405(t *testing.T) {
 	require.Equal(t, "The router does not serve HTTP PROPFIND.", requireRESTRouterReply(t, body, header.Get(common.GUID_HEADER_NAME), RouterReplyRequestRefused))
 }
 
+// A REST listener whose spec serves nothing, because the chain's spec is switched off or every REST
+// collection in it is, refuses every method alike, as it refuses an api the spec switches off: 400,
+// REQUEST_REFUSED, "This API is disabled on this router.", and no provider is asked. It used to answer
+// a method with no collection, and on a disabled spec every method, with a 405 whose Allow was empty
+// and which counted the router's configuration as the caller's mistake. A method the framework does
+// not know (PROPFIND) gets the same 400. The caller-error count is untouched; a 405 on a spec that
+// serves something still counts, which shows the counter is wired.
+func TestRESTListener_ASpecThatServesNothingRefusesEveryMethodWith400(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		edit func(spec *spectypes.Spec)
+	}{
+		{"the chain's spec switched off", func(spec *spectypes.Spec) { spec.Enabled = false }},
+		{"every REST collection switched off", func(spec *spectypes.Spec) {
+			switched := 0
+			for _, collection := range spec.ApiCollections {
+				if collection.CollectionData.ApiInterface == spectypes.APIInterfaceRest {
+					collection.Enabled = false
+					switched++
+				}
+			}
+			require.Positive(t, switched)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			callerErrors := &metricCounter{}
+			common.SetErrorMetricsCallback(callerErrors.callback())
+			t.Cleanup(func() { common.SetErrorMetricsCallback(nil) })
+			app, calls := cosmosHubRESTApp(t, cosmosHubRESTParserWith(t, tc.edit), common.ConsumerCmdFlags{})
+
+			for _, req := range []struct{ method, path string }{
+				{http.MethodGet, latestBlockPath},
+				{http.MethodGet, "/a/path/no/collection/lists"},
+				{http.MethodHead, latestBlockPath},
+				{http.MethodPost, "/cosmos/tx/v1beta1/txs"},
+				{http.MethodPut, latestBlockPath},
+				{http.MethodDelete, latestBlockPath},
+				{"PROPFIND", latestBlockPath},
+			} {
+				status, header, body := testApp(t, app, httptest.NewRequest(req.method, req.path, strings.NewReader(`{"x":1}`)))
+				require.Equal(t, http.StatusBadRequest, status, "%s %s body: %s", req.method, req.path, body)
+				require.Empty(t, header.Values(fiber.HeaderAllow), "%s %s: no 405, so no Allow", req.method, req.path)
+				if req.method != http.MethodHead {
+					message := requireRESTRouterReply(t, body, header.Get(common.GUID_HEADER_NAME), RouterReplyRequestRefused)
+					require.Equal(t, "This API is disabled on this router.", message, "%s %s", req.method, req.path)
+				}
+			}
+			require.Empty(t, calls.sent(), "no provider is asked")
+			callerErrors.mu.Lock()
+			counted := callerErrors.count
+			callerErrors.mu.Unlock()
+			require.Zero(t, counted, "the router's configuration is not counted as a caller's mistake")
+		})
+	}
+
+	callerErrors := &metricCounter{}
+	common.SetErrorMetricsCallback(callerErrors.callback())
+	t.Cleanup(func() { common.SetErrorMetricsCallback(nil) })
+	app, _ := cosmosHubRESTApp(t, cosmosHubRESTParser(t, true), common.ConsumerCmdFlags{})
+	status, _, _ := testApp(t, app, httptest.NewRequest(http.MethodPut, latestBlockPath, nil))
+	require.Equal(t, http.StatusMethodNotAllowed, status)
+	callerErrors.mu.Lock()
+	defer callerErrors.mu.Unlock()
+	require.Equal(t, 1, callerErrors.count, "a 405 on a spec that serves something is a caller's mistake")
+	require.Equal(t, common.RouterErrorUserInvalidRequest.Name, callerErrors.last.name)
+}
+
 // Every error the web framework or a route gives the error handler is the router's own reply, with
 // the envelope, Router-Guid and the CORS headers: a 4xx is REQUEST_REFUSED at its status (the size
 // limits at 400), anything else ROUTER_FAULT.
@@ -494,6 +561,7 @@ func restRouterReplyCases() []restRouterReplyCase {
 		{"a method the spec serves, on a path no collection reaches", nil, fmt.Errorf("%w: no GET collection serves the path /notInTheSpec", common.APINotSupportedError), http.StatusBadRequest, RouterReplyRequestRefused, "This path is not served."},
 		{"a named provider not configured", nil, routersession.SelectedProviderNotConfiguredError, http.StatusBadRequest, RouterReplyRequestRefused, routersession.SelectedProviderNotConfiguredError.Error()},
 		{"an api switched off", nil, common.APIDisabledError, http.StatusBadRequest, RouterReplyRequestRefused, "This API is disabled on this router."},
+		{"a spec with no enabled REST collection", nil, ErrRESTSpecServesNothing, http.StatusBadRequest, RouterReplyRequestRefused, "This API is disabled on this router."},
 		{"a path that cannot be read", nil, fmt.Errorf("%w: %w", ErrRESTRequestPathUnreadable, errors.New(`parse "/%zz": invalid URL escape "%zz"`)), http.StatusBadRequest, RouterReplyRequestRefused, "The request path cannot be read."},
 		{"one cross-validation header without the other", nil, fmt.Errorf("invalid cross-validation headers: %w", headerErr), http.StatusBadRequest, RouterReplyRequestRefused, "The cross-validation headers cannot be used: send router-cross-validation-max-participants and router-cross-validation-agreement-threshold together, as positive integers, the threshold no greater than the participants."},
 		{"a router-providers-block that excludes every provider", &common.RelayResult{}, fmt.Errorf("%w: %w", routersession.ProvidersBlockedByCallerError, routersession.PairingListEmptyError), http.StatusBadRequest, RouterReplyRequestRefused, "The request's router-providers-block excludes every provider that could serve this request."},
@@ -524,8 +592,15 @@ func restRouterReplyCases() []restRouterReplyCase {
 		{"a provider was asked and no answer can be forwarded", asked, errors.New("failed relay, insufficient results: " + cause), http.StatusBadGateway, RouterReplyNoProviderAnswer, restNoAnswerMessage},
 		{"a provider attempt's connection broke, unclassified (ticket 5200)", nil, brokenPipeOnAPost(), http.StatusBadGateway, RouterReplyNoProviderAnswer, restNoAnswerMessage},
 		{"a provider attempt's network read timed out, unclassified", nil, fmt.Errorf("http request failed: %w", &url.Error{Op: "Get", URL: "https://node.example.com/v2/SECRETKEY", Err: &net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded}}), http.StatusGatewayTimeout, RouterReplyNoProviderAnswer, noAnswerWithin},
-		// ROUTER_FAULT: only what the router did not expect.
+		// A failed relay whose result carries a provider's status, here a 503 its reply was handed on
+		// with, asked a provider even where the reply names none: no answer to forward, never
+		// ROUTER_FAULT, and never a 503, which is NO_PROVIDERS.
+		{"a failed relay carrying a provider's status", &common.RelayResult{StatusCode: http.StatusServiceUnavailable}, errors.New("all providers failed"), http.StatusBadGateway, RouterReplyNoProviderAnswer, restNoAnswerMessage},
+		{"a failed relay carrying a provider's 429", &common.RelayResult{StatusCode: http.StatusTooManyRequests}, errors.New("all providers failed"), http.StatusBadGateway, RouterReplyNoProviderAnswer, restNoAnswerMessage},
+		// ROUTER_FAULT: only what the router did not expect, always 500.
 		{"an error the router did not expect", nil, errors.New("RestChainParser not defined"), http.StatusInternalServerError, RouterReplyRouterFault, "The router could not complete this request."},
+		{"an error the router did not expect, at the router's own 500", &common.RelayResult{StatusCode: http.StatusInternalServerError}, errors.New("unexpected"), http.StatusInternalServerError, RouterReplyRouterFault, "The router could not complete this request."},
+		{"the fleet's sticky claim could not be established (--shared-state)", &common.RelayResult{}, fmt.Errorf("sticky session: could not claim an upstream for the fleet: %w", routersession.ErrStickyUnavailable), http.StatusInternalServerError, RouterReplyRouterFault, "The router could not complete this request."},
 	}
 }
 
@@ -559,8 +634,12 @@ func TestRESTFailedRelayReply_TheRoutersOwnReplies(t *testing.T) {
 	}
 }
 
-// ROUTER_FAULT is the reply to what the router did not expect, never to an error it knows: each known
-// error and sentinel, bare or wrapped, gets a reply of its own.
+// ROUTER_FAULT is the reply to what the router did not expect, never to an error it knows: each error
+// and sentinel listed here, bare or wrapped, gets a reply of its own. The list is chosen by hand, the
+// errors the router's own replies name, so an error added later falls to ROUTER_FAULT until it is
+// given a row. One known error lands there on purpose and is not listed:
+// routersession.ErrStickyUnavailable, the fleet's sticky claim store unreachable under --shared-state,
+// is the router's own dependency failing (restRouterReplyCases pins it).
 func TestRESTRouterReplyFor_NoKnownErrorIsARouterFault(t *testing.T) {
 	known := []error{
 		common.APINotSupportedError,
@@ -574,6 +653,7 @@ func TestRESTRouterReplyFor_NoKnownErrorIsARouterFault(t *testing.T) {
 		context.DeadlineExceeded,
 		common.APIDisabledError,
 		ErrRESTRequestPathUnreadable,
+		ErrRESTSpecServesNothing,
 		ErrInvalidCrossValidationHeaders,
 		writeOutcomeUnknown{},
 		brokenPipeOnAPost(),

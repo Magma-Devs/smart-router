@@ -118,7 +118,7 @@ func (apip *RestChainParser) ParseMsg(urlPath string, data []byte, connectionTyp
 		return nil, err
 	}
 	if connectionType == http.MethodHead && lookupMethod == http.MethodGet && api.Category.Stateful == common.CONSISTENCY_SELECT_ALL_PROVIDERS {
-		return nil, &RESTMethodNotAllowedError{Method: connectionType, Allow: apip.AllowedMethods(urlWithNoQuery)}
+		return nil, apip.methodNotAllowedError(connectionType, urlWithNoQuery)
 	}
 	metadata = normalizeGenericContentType(metadata, data)
 	metadata, overwriteReqBlock, _ := apip.HandleHeaders(metadata, apiCollection, spectypes.Header_pass_send)
@@ -217,9 +217,21 @@ func (apip *RestChainParser) getSupportedApi(name, connectionType string) (*ApiC
 // only on a collection with no internal path (ticket 4181 is to let it reach the node).
 func (apip *RestChainParser) notServedError(method, lookupMethod, path string) error {
 	if !apip.hasCollectionOf(lookupMethod) {
-		return &RESTMethodNotAllowedError{Method: method, Allow: apip.AllowedMethods(path)}
+		return apip.methodNotAllowedError(method, path)
 	}
 	return fmt.Errorf("%w: no %s collection serves the path %s", common.APINotSupportedError, lookupMethod, path)
+}
+
+// methodNotAllowedError is the refusal of a request in method on path that the path is not served
+// with: RESTMethodNotAllowedError, carrying the path's Allow. On a spec with no enabled REST
+// collection, which serves no method at all, it is ErrRESTSpecServesNothing instead: a 405 there
+// would carry an empty Allow and put the router's configuration on the caller.
+func (apip *RestChainParser) methodNotAllowedError(method, path string) error {
+	allow := apip.AllowedMethods(path)
+	if len(allow) == 0 {
+		return ErrRESTSpecServesNothing
+	}
+	return &RESTMethodNotAllowedError{Method: method, Allow: allow}
 }
 
 // hasCollectionOf reports whether the spec has an enabled REST collection of method, on any internal
@@ -252,8 +264,9 @@ var restMethodOrder = map[string]int{http.MethodGet: 0, http.MethodHead: 1, http
 // api for path the spec switches off is left out: that request is refused too. HEAD is listed where
 // the path has a HEAD api of its own, or where GET is listed and the path's GET is not a write
 // (MAG-3525). On a path no method reaches (on a spec whose collections all sit on an internal path,
-// any path none of them lists), it is every method the spec serves somewhere, so Allow is never
-// empty.
+// any path none of them lists), it is every method the spec serves somewhere. It is empty only on a
+// spec with no enabled REST collection, which serves nothing: such a request is never answered with
+// a 405 (methodNotAllowedError, ErrRESTSpecServesNothing).
 func (apip *RestChainParser) AllowedMethods(path string) []string {
 	if apip == nil {
 		return nil

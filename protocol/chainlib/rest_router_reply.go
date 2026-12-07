@@ -3,6 +3,7 @@ package chainlib
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/url"
@@ -35,6 +36,7 @@ import (
 //	An api switched off, a path that cannot be read, a named
 //	provider not configured, unusable cross-validation headers,
 //	a router-providers-block that excludes every provider           400          REQUEST_REFUSED
+//	Any method, on a spec with no enabled REST collection [2]       400          REQUEST_REFUSED
 //	A write whose outcome is unknown                                500          OUTCOME_UNKNOWN
 //	The pinned provider cannot be asked or has already failed       500 [1]      PROVIDER_UNAVAILABLE
 //	No provider can serve the request, cross-validation cannot
@@ -43,9 +45,12 @@ import (
 //	connection included), or nothing to forward                    502          NO_PROVIDER_ANSWER
 //	No provider answered: timed out                                 504          NO_PROVIDER_ANSWER
 //	Cross-validation: the providers disagreed, too few answered     500 [1]      NO_PROVIDER_ANSWER
-//	Anything else, which the router did not expect                  500 [1]      ROUTER_FAULT
+//	A failed relay that carries a provider's status but no answer   502          NO_PROVIDER_ANSWER
+//	Anything else, which the router did not expect                  500          ROUTER_FAULT
 //
 // [1] The status the relay chose when it chose one, as before; 500 otherwise.
+// [2] The router's configuration, not the caller's request (ErrRESTSpecServesNothing): an error
+// line, no caller-error count, and never a 405, whose Allow would be empty.
 //
 // A HEAD of a path the spec serves with GET is relayed as that GET and answered without the body
 // (MAG-3525); Allow lists HEAD wherever it lists GET. A node's answer is forwarded as it came, as
@@ -60,6 +65,13 @@ var restFailedRelay = failedRelayShape{routerReply: restFailedRelayReply}
 // ErrRESTRequestPathUnreadable is a REST request whose path the parser cannot read (an invalid
 // percent-escape). The listener refuses it with 400 and REQUEST_REFUSED.
 var ErrRESTRequestPathUnreadable = errors.New("the request path cannot be read")
+
+// ErrRESTSpecServesNothing is a REST request to a router whose spec has no enabled REST collection:
+// the chain's spec, or every REST collection in it, is switched off, so no request is relayed and no
+// method could go in an Allow. That is the router's configuration, not the caller's request: the
+// listener refuses every method as it refuses an api the spec switches off (400, REQUEST_REFUSED),
+// the failed request is logged at error level, and it is not counted as a caller's mistake.
+var ErrRESTSpecServesNothing = fmt.Errorf("the chain's spec has no enabled REST api collection: %w", common.APIDisabledError)
 
 // RESTMethodNotAllowedError is a REST request in a method the spec has no collection for (decision
 // R-D4): the listener refuses it with 405, Allow and REQUEST_REFUSED, and no provider is asked. It
@@ -148,9 +160,9 @@ func restRefusal(err error) (reply restRouterReply, ok bool) {
 // restRouterReplyFor is the router's own reply to a request no node's answer settled, by the first of
 // these that applies:
 //
-//   - a write that may have run: OUTCOME_UNKNOWN, never anything that could read as "not sent". Its
-//     sentence is the router's own for the write, as before; the write's outcome headers and Part
-//     I's sentence are the write chapter's (ticket 5256);
+//   - a write that may have run: OUTCOME_UNKNOWN, never anything that could read as "not sent", with
+//     Part I's sentence (common.WriteOutcomeUnknown), as on every interface; the write's outcome
+//     headers and its hash are the write chapter's (ticket 5256);
 //   - no provider answered (the relay's no-answer verdict): NO_PROVIDER_ANSWER, 502 or 504;
 //   - cross-validation could not be staffed: NO_PROVIDERS, 503; the providers did not agree, or too
 //     few answered: NO_PROVIDER_ANSWER at the relay's status;
@@ -159,15 +171,16 @@ func restRefusal(err error) (reply restRouterReply, ok bool) {
 //   - no provider can serve the request (none left in the pool, every endpoint disabled, every one
 //     too far behind the chain tip): NO_PROVIDERS, 503;
 //   - the request's budget ran out before an attempt came back: NO_PROVIDER_ANSWER, 504;
-//   - a provider was asked and none gave an answer the router could forward, or a provider attempt
-//     failed in transport in a way no row classifies (a broken pipe): NO_PROVIDER_ANSWER, 502, or
-//     504 for a timeout;
+//   - a provider was asked and none gave an answer the router could forward (the reply names one, or
+//     the result carries a provider's status), or a provider attempt failed in transport in a way
+//     no row classifies (a broken pipe): NO_PROVIDER_ANSWER, 502, or 504 for a timeout;
 //   - anything else, a failure no provider was involved in, which the router did not expect:
-//     ROUTER_FAULT at the relay's status.
+//     ROUTER_FAULT, 500.
 func restRouterReplyFor(relayResult *common.RelayResult, err error) restRouterReply {
 	var unknown common.WriteOutcomeUnknown
 	if errors.As(err, &unknown) {
-		// The router's sentence for the write, which says why its outcome is unknown (MAG-4380).
+		// Part I's sentence for a write whose outcome is unknown; why it is unknown (MAG-4380) is in
+		// the router's log line, under the same guid.
 		return restRouterReply{status: http.StatusInternalServerError, code: RouterReplyOutcomeUnknown, message: unknown.WriteOutcomeUnknownMessage()}
 	}
 	if cf := relayResult.GetClientFacing(); cf != nil {
@@ -196,7 +209,7 @@ func restRouterReplyFor(relayResult *common.RelayResult, err error) restRouterRe
 		// The budget ran out, waiting to select a provider included: the relay ends with its
 		// context's own error, and GetSessions' selection-lock error never reaches a listener.
 		return restRouterReply{status: http.StatusGatewayTimeout, code: RouterReplyNoProviderAnswer, message: restTimedOutMessage(0)}
-	case providerWasAsked(relayResult):
+	case providerWasAsked(relayResult), carriesProviderStatus(relayResult):
 		return restRouterReply{status: http.StatusBadGateway, code: RouterReplyNoProviderAnswer, message: restNoAnswerMessage}
 	}
 	if transport, timedOut := providerTransportFailure(err); transport {
@@ -205,7 +218,7 @@ func restRouterReplyFor(relayResult *common.RelayResult, err error) restRouterRe
 		}
 		return restRouterReply{status: http.StatusBadGateway, code: RouterReplyNoProviderAnswer, message: restNoAnswerMessage}
 	}
-	return restRouterReply{status: failedRelayStatus(relayResult), code: RouterReplyRouterFault, message: "The router could not complete this request."}
+	return restRouterReply{status: http.StatusInternalServerError, code: RouterReplyRouterFault, message: "The router could not complete this request."}
 }
 
 // restNoAnswerMessage is the sentence of the router's 502.
@@ -233,6 +246,16 @@ func providerTransportFailure(err error) (transport, timedOut bool) {
 	}
 	var netErr net.Error
 	return true, errors.As(err, &netErr) && netErr.Timeout()
+}
+
+// carriesProviderStatus reports whether a failed relay's result carries a status the router does not
+// give a failure of its own. The router puts 500 on a failure it builds (RelayProcessor's
+// buildFailureResult, an unclear write); any other status is a provider's reply the relay handed on,
+// or the relay's verdict that every provider refused for rate. Either way a provider was asked, so
+// the failure is not the router's (ticket 5255: ROUTER_FAULT is 500, and 503 is NO_PROVIDERS).
+func carriesProviderStatus(relayResult *common.RelayResult) bool {
+	status := relayResult.GetStatusCode()
+	return status != 0 && status != http.StatusInternalServerError
 }
 
 // providerWasAsked reports whether a failed relay asked a provider: its reply names one in
@@ -274,6 +297,22 @@ func logRESTMethodRefused(chainID, guid, method, path string) {
 		utils.LogAttr("method", method),
 		utils.LogAttr("path", path),
 		utils.LogAttr("error_name", common.RouterErrorUserInvalidRequest.Name),
+	)
+}
+
+// restRouterReplyForSpecServingNothing is the router's reply to any request on a REST listener whose
+// spec has no enabled REST collection (ErrRESTSpecServesNothing): restRefusal's disabled-api 400.
+var restRouterReplyForSpecServingNothing, _ = restRefusal(ErrRESTSpecServesNothing)
+
+// logRESTSpecServesNothing records a request in a method the web framework does not know, on a REST
+// listener whose spec serves nothing: the router's configuration, so an error line, and not the
+// caller-error count. A request in a known method is logged by the relay handler's failure line.
+func logRESTSpecServesNothing(chainID, guid, method, path string) {
+	utils.FormatError("REST request refused: the chain's spec serves no REST request", ErrRESTSpecServesNothing,
+		utils.LogAttr("GUID", guid),
+		utils.LogAttr("chain_id", chainID),
+		utils.LogAttr("method", method),
+		utils.LogAttr("path", path),
 	)
 }
 
@@ -357,13 +396,21 @@ func refuseUnknownMethods(app *fiber.App, cmdFlags common.ConsumerCmdFlags, chai
 		guid := strconv.FormatUint(utils.GenerateUniqueIdentifier(), 10)
 		method := string(requestCtx.Method())
 		path := "/" + strings.TrimLeft(string(requestCtx.Path()), "/")
-		logRESTMethodRefused(chainID, guid, method, path)
 		setCORSResponseHeaders(fiberCtx, cmdFlags)
 		reply := restRouterReply{status: http.StatusBadRequest, code: RouterReplyRequestRefused, message: "The router does not serve HTTP " + method + "."}
 		if servedMethods != nil {
-			fiberCtx.Set(fiber.HeaderAllow, strings.Join(servedMethods(path), ", "))
+			allow := servedMethods(path)
+			if len(allow) == 0 {
+				// The spec serves no method at all: the router's configuration, refused as every
+				// method is there (ErrRESTSpecServesNothing).
+				logRESTSpecServesNothing(chainID, guid, method, path)
+				_ = sendRESTRouterReply(fiberCtx, guid, restRouterReplyForSpecServingNothing)
+				return
+			}
+			fiberCtx.Set(fiber.HeaderAllow, strings.Join(allow, ", "))
 			reply = restRouterReply{status: http.StatusMethodNotAllowed, code: RouterReplyRequestRefused, message: "This path is not served with HTTP " + method + "."}
 		}
+		logRESTMethodRefused(chainID, guid, method, path)
 		_ = sendRESTRouterReply(fiberCtx, guid, reply)
 	}
 }
