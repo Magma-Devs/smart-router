@@ -1,0 +1,230 @@
+package rpcsmartrouter
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/magma-Devs/smart-router/protocol/chainlib"
+	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/wrapperspb"
+)
+
+// MAG-5131: when the router answers a gRPC call itself, the status is the one the rulebook gives
+// its router error, and the reply names that router error in the Router-Error trailer and in a
+// google.rpc.ErrorInfo detail, with the request id. A node's reply passes on with neither. These
+// tests drive a real router's gRPC listener over real gRPC nodes.
+
+// requireGRPCRouterReply checks that err and trailer are a reply the router wrote itself: status
+// code, the router error's name in Router-Error and as the reason of the status's one ErrorInfo
+// detail (domain "smartrouter"), and the request id in router-guid and in the detail. It returns
+// the detail's metadata.
+func requireGRPCRouterReply(t *testing.T, err error, trailer metadata.MD, code codes.Code, routerError chainlib.RouterReplyCode) map[string]string {
+	t.Helper()
+	require.Error(t, err)
+	st := status.Convert(err)
+	require.Equal(t, code, st.Code(), "%s", st.Message())
+	require.Equal(t, []string{routerError.Name}, trailer.Get(common.ROUTER_ERROR_HEADER_NAME), "the router error in Router-Error")
+	guid := trailer.Get(common.GUID_HEADER_NAME)
+	require.Len(t, guid, 1, "the reply carries the request id")
+	details := st.Details()
+	require.Len(t, details, 1, "one detail, the router's ErrorInfo")
+	info, ok := details[0].(*errdetails.ErrorInfo)
+	require.True(t, ok, "an ErrorInfo detail, not %T", details[0])
+	require.Equal(t, routerError.Name, info.GetReason())
+	require.Equal(t, "smartrouter", info.GetDomain())
+	require.Equal(t, guid[0], info.GetMetadata()["guid"], "the detail names the request id router-guid carries")
+	return info.GetMetadata()
+}
+
+// requireNoGRPCRouterError checks that err and trailer are a node's reply the router passed on: no
+// Router-Error, and no ErrorInfo detail of the router's.
+func requireNoGRPCRouterError(t *testing.T, err error, trailer metadata.MD) {
+	t.Helper()
+	require.Empty(t, trailer.Get(common.ROUTER_ERROR_HEADER_NAME), "a node's reply carries no router error")
+	for _, detail := range status.Convert(err).Details() {
+		if info, ok := detail.(*errdetails.ErrorInfo); ok {
+			require.NotEqual(t, "smartrouter", info.GetDomain(), "a node's reply carries no router error")
+		}
+	}
+}
+
+// closedGRPCAddress is an address nothing listens on: a dial to it is refused.
+func closedGRPCAddress(t *testing.T) string {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := lis.Addr().String()
+	require.NoError(t, lis.Close())
+	return addr
+}
+
+// shortRouterBudget makes the router's own budget for a request 300 ms, so a test whose providers
+// never answer ends at the router's deadline long before its client's.
+func shortRouterBudget(t *testing.T) {
+	t.Helper()
+	original := common.DefaultTimeout
+	common.DefaultTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { common.DefaultTimeout = original })
+}
+
+// quickReadAPI is a read whose attempt window is 200 ms (shortRouterBudget).
+var quickReadAPI = fmt.Sprintf(`{"name": %q, "enabled": true, "compute_units": 10, "timeout_ms": 200, "category": {"deterministic": false, "stateful": 0}}`, replyLostMethod)
+
+// Ticket test 1: every provider refuses the connection. The router answers UNAVAILABLE,
+// NO_PROVIDER_ANSWER: not processed, safe to try again. The router's connector tries a refused
+// dial for about 12 s before it gives the call up, inside the request's 30 s budget, so the caller
+// here waits longer than both.
+func TestGRPCListener_EveryProviderRefusingTheConnectionIsUnavailable(t *testing.T) {
+	client := startGRPCRouterOverNodes(t, replyLostAPI(common.NO_STATE),
+		grpcReplyLostNode{"node-a", closedGRPCAddress(t)}, grpcReplyLostNode{"node-b", closedGRPCAddress(t)})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	var trailer metadata.MD
+	err := client.Invoke(ctx, "/"+replyLostMethod, wrapperspb.Int64(5), &wrapperspb.Int64Value{}, grpc.Trailer(&trailer))
+	requireGRPCRouterReply(t, err, trailer, codes.Unavailable, chainlib.RouterReplyNoProviderAnswer)
+	require.Equal(t, "no provider answered the request", status.Convert(err).Message())
+}
+
+// Ticket tests 2 and 12: a node that answers DEADLINE_EXCEEDED itself, and providers that never
+// answer within the router's budget, end with the same status. Only the second is the router's
+// reply: it names NO_PROVIDER_ANSWER, and the node's carries no router error and keeps its words.
+func TestGRPCListener_ANodesDeadlineAndEveryProviderSilentAreToldApartByTheRouterError(t *testing.T) {
+	shortRouterBudget(t)
+
+	t.Run("a node that answers DEADLINE_EXCEEDED itself", func(t *testing.T) {
+		node := startStalledReflectionNodeAnswering(t, func(string, []byte) ([]byte, error) {
+			return nil, status.Error(codes.DeadlineExceeded, "the node ran out of its own time")
+		})
+		client := startGRPCRouterOverNodes(t, quickReadAPI, grpcReplyLostNode{"node-a", node})
+
+		_, trailer, err := callRouter(t, client, "")
+		require.Equal(t, codes.DeadlineExceeded, status.Code(err), "%v", err)
+		require.Equal(t, "the node ran out of its own time", status.Convert(err).Message(), "the node's own words")
+		requireNoGRPCRouterError(t, err, trailer)
+	})
+
+	t.Run("every provider silent", func(t *testing.T) {
+		addrA, callsA := startGRPCNodeAnsweringAfter(t, 10*time.Second)
+		addrB, callsB := startGRPCNodeAnsweringAfter(t, 10*time.Second)
+		client := startGRPCRouterOverNodes(t, quickReadAPI, grpcReplyLostNode{"node-a", addrA}, grpcReplyLostNode{"node-b", addrB})
+
+		_, trailer, err := callRouter(t, client, "")
+		requireGRPCRouterReply(t, err, trailer, codes.DeadlineExceeded, chainlib.RouterReplyNoProviderAnswer)
+		require.True(t, strings.HasPrefix(status.Convert(err).Message(), "no provider answered within "), status.Convert(err).Message())
+		require.Positive(t, callsA.Load()+callsB.Load(), "the request was sent")
+	})
+}
+
+// Ticket test 11: on a read, a node's reply always wins. One provider answers with an error status
+// and the other cuts the call without a reply: the client gets that provider's status and message,
+// not the router's reply.
+func TestGRPCListener_OnAReadANodesReplyWinsOverTheRouters(t *testing.T) {
+	answering := startStalledReflectionNodeAnswering(t, func(string, []byte) ([]byte, error) {
+		return nil, status.Error(codes.NotFound, "no such object")
+	})
+	cutting, _ := startCuttingGRPCNode(t, replyLostCut{reset: true})
+	client := startGRPCRouterOverNodes(t, replyLostAPI(common.NO_STATE), grpcReplyLostNode{"node-a", answering}, grpcReplyLostNode{"node-b", cutting})
+
+	for _, first := range []string{"node-a", "node-b"} {
+		t.Run("asked first: "+first, func(t *testing.T) {
+			_, trailer, err := callRouter(t, client, first)
+			require.Equal(t, codes.NotFound, status.Code(err), "%v", err)
+			require.Equal(t, "no such object", status.Convert(err).Message())
+			requireNoGRPCRouterError(t, err, trailer)
+		})
+	}
+}
+
+// Ticket test 13: a write whose outcome is unknown is UNKNOWN with the hash, whatever the node sent,
+// here a node's UNAVAILABLE, never UNAVAILABLE itself. The reply keeps its OUTCOME_UNKNOWN sentence,
+// and its ErrorInfo detail carries the outcome and the hash the trailers carry. The write is sent once.
+func TestGRPCListener_AWriteWhoseOutcomeIsUnknownIsUnknownWithItsHash(t *testing.T) {
+	withFreshRelayHoldoff(t)
+	var calls atomic.Int32
+	node := startStalledReflectionNodeAnswering(t, func(string, []byte) ([]byte, error) {
+		calls.Add(1)
+		return nil, status.Error(codes.Unavailable, "node is shutting down")
+	})
+	apis := fmt.Sprintf(`{"name":%q,"enabled":true,"compute_units":10,"category":{"stateful":1}}`, cosmosGRPCBroadcastMethod)
+	client := startGRPCRouterWithReceiveLimit(t, "COSMOSHUB", apis, []grpcReplyLostNode{{name: "node-a", addr: node}}, nil, 0)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var reply []byte
+	var trailer metadata.MD
+	err := client.Invoke(ctx, "/"+cosmosGRPCBroadcastMethod, []byte{10, 3, 1, 2, 3, 16, 2}, &reply, grpc.ForceCodec(stalledReflectionCodec{}), grpc.Trailer(&trailer))
+
+	info := requireGRPCRouterReply(t, err, trailer, codes.Unknown, chainlib.RouterReplyOutcomeUnknown)
+	hash := trailer.Get(common.TX_HASH_HEADER_NAME)
+	require.Len(t, hash, 1)
+	require.NotEmpty(t, hash[0])
+	require.Equal(t, []string{writeOutcomeUnknown}, trailer.Get(common.WRITE_OUTCOME_HEADER_NAME))
+	require.Equal(t, writeOutcomeUnknown, info["write_outcome"])
+	require.Equal(t, hash[0], info["tx_hash"], "the detail names the hash Router-Tx-Hash carries")
+	require.True(t, strings.HasPrefix(status.Convert(err).Message(), "OUTCOME_UNKNOWN: "), status.Convert(err).Message())
+	require.Contains(t, status.Convert(err).Message(), hash[0])
+	time.Sleep(100 * time.Millisecond)
+	require.Equal(t, int32(1), calls.Load(), "the write is sent once")
+}
+
+// Ticket tests 16 and 17 (decision D16): a sticky session whose provider was removed from the
+// config cannot be asked. Under --shared-state the session's fleet claim is a hard pin, so the
+// request is not served by another provider: the router answers UNAVAILABLE, PROVIDER_UNAVAILABLE,
+// and asks no provider. A write is told it was not sent (Router-Write-Outcome: not_sent, also in
+// the detail), never UNKNOWN: nothing ran, and it is safe to send again.
+func TestGRPCListener_AStickyRequestWhoseProviderLeftTheConfigIsUnavailable(t *testing.T) {
+	for _, write := range []bool{false, true} {
+		t.Run(fmt.Sprintf("write=%t", write), func(t *testing.T) {
+			addrA, callsA := startGRPCNodeAnsweringAfter(t, 0)
+			addrB, callsB := startGRPCNodeAnsweringAfter(t, 0)
+			router := startGRPCRouterOverSlowNodes(t, write, []string{addrA, addrB})
+			csm := router.server.sessionManager
+			csm.SetSharedStickyStore(&stickyClaimsTestRegistry{claims: map[string]string{}}, 15*time.Minute)
+
+			call := func() (metadata.MD, error) {
+				return callGRPCRouter(t, router.client, relayEndGRPCMethod, common.STICKINESS_HEADER_NAME, "session-1")
+			}
+			_, err := call()
+			require.NoError(t, err, "the session's first request is served, and claims its provider")
+			require.Equal(t, int64(1), callsA.Load()+callsB.Load(), "one provider served it")
+			claimed, kept := 0, 1
+			if callsB.Load() == 1 {
+				claimed, kept = 1, 0
+			}
+
+			// The claimed provider leaves the config: the pairing now holds the other one only.
+			remaining := routersession.NewConsumerSessionWithProvider(router.names[kept], []*routersession.Endpoint{router.endpoints[kept]}, 100000, 1, 1)
+			remaining.StaticProvider = true
+			require.NoError(t, csm.UpdateAllProviders(2, map[uint64]*routersession.ConsumerSessionsWithProvider{0: remaining}, map[uint64]*routersession.ConsumerSessionsWithProvider{}))
+			csm.SetConfiguredProviderNames([]string{router.names[kept]})
+			before := callsA.Load() + callsB.Load()
+
+			trailer, err := call()
+			info := requireGRPCRouterReply(t, err, trailer, codes.Unavailable, chainlib.RouterReplyProviderUnavailable)
+			require.NotContains(t, status.Convert(err).Message(), router.names[claimed], "the reply never says which provider, or why")
+			time.Sleep(100 * time.Millisecond)
+			require.Equal(t, before, callsA.Load()+callsB.Load(), "no provider was called")
+			require.Empty(t, trailer.Get(common.PROVIDER_ADDRESS_HEADER_NAME), "no provider was asked")
+			if write {
+				require.Equal(t, []string{writeOutcomeNotSent}, trailer.Get(common.WRITE_OUTCOME_HEADER_NAME))
+				require.Equal(t, writeOutcomeNotSent, info["write_outcome"])
+			} else {
+				require.Empty(t, trailer.Get(common.WRITE_OUTCOME_HEADER_NAME), "a read has no write outcome")
+				require.NotContains(t, info, "write_outcome")
+			}
+		})
+	}
+}

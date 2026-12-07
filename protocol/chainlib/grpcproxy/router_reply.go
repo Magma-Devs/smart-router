@@ -1,0 +1,78 @@
+package grpcproxy
+
+import (
+	"strings"
+
+	"github.com/magma-Devs/smart-router/protocol/common"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+)
+
+// A reply the router writes itself on gRPC, rather than a node's status it passes on, names the
+// router error in two places (MAG-5131; Part I R-C):
+//
+//   - the Router-Error trailer (common.ROUTER_ERROR_HEADER_NAME), beside the request id in
+//     Router-Guid. Every gRPC client reads trailers, gRPC-Web and Node.js clients included, which
+//     cannot read a status's details;
+//   - a google.rpc.ErrorInfo detail on the status: reason the router error's name, domain
+//     RouterErrorDomain, and metadata the request id (guid) and, on a write, its outcome
+//     (write_outcome) and hash (tx_hash).
+//
+// The name is one of the router errors JSON-RPC publishes in error.data.router_error
+// (chainlib.RouterReplyCodes). A node's reply carries neither, so a client tells the router's reply
+// from a node's with the same status by them.
+
+// RouterErrorDomain is the domain of the ErrorInfo detail on a reply the router writes itself.
+const RouterErrorDomain = "smartrouter"
+
+// The ErrorInfo metadata keys of a reply the router writes itself (RouterReplyStatus).
+const (
+	RouterReplyGUIDKey         = "guid"
+	RouterReplyWriteOutcomeKey = "write_outcome"
+	RouterReplyTxHashKey       = "tx_hash"
+)
+
+// The router errors of the replies this package writes itself. They are names chainlib publishes
+// (chainlib.RouterReplyRequestRefused, chainlib.RouterReplyRouterFault), which this package cannot
+// import; the listener's tests read them from the replies and compare them to chainlib's.
+const (
+	routerErrorRequestRefused = "REQUEST_REFUSED"
+	routerErrorRouterFault    = "ROUTER_FAULT"
+)
+
+// RouterReplyStatus is the status of a reply the router writes itself: code and message, with one
+// google.rpc.ErrorInfo detail whose reason is routerError, the router error's name, whose domain is
+// RouterErrorDomain, and whose metadata is info without its empty values (RouterReplyGUIDKey,
+// RouterReplyWriteOutcomeKey, RouterReplyTxHashKey).
+func RouterReplyStatus(code codes.Code, message, routerError string, info map[string]string) *status.Status {
+	st := status.New(code, message)
+	fields := make(map[string]string, len(info))
+	for key, value := range info {
+		if value != "" {
+			fields[key] = value
+		}
+	}
+	detailed, err := st.WithDetails(&errdetails.ErrorInfo{Reason: routerError, Domain: RouterErrorDomain, Metadata: fields})
+	if err != nil {
+		// WithDetails refuses only an OK status, which no router error is.
+		return st
+	}
+	return detailed
+}
+
+// SetRouterReplyKeys puts on md, the metadata a reply the router writes itself carries in its
+// trailers, the request id in Router-Guid and the router error's name in Router-Error. Each replaces
+// whatever md held under its name, in any letter case, so the client reads one value.
+func SetRouterReplyKeys(md metadata.MD, routerError, guid string) {
+	for key := range md {
+		if strings.EqualFold(key, common.GUID_HEADER_NAME) || strings.EqualFold(key, common.ROUTER_ERROR_HEADER_NAME) {
+			delete(md, key)
+		}
+	}
+	if guid != "" {
+		md.Set(common.GUID_HEADER_NAME, guid)
+	}
+	md.Set(common.ROUTER_ERROR_HEADER_NAME, routerError)
+}

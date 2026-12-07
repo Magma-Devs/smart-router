@@ -338,15 +338,17 @@ func unknownWriteMessage(txHash string) string {
 }
 
 // notSentWriteReply is the router's code and sentence for a write that was not sent: cause is the
-// error the relay ended with. One plain sentence, naming no provider and no transport.
+// error the relay ended with. One plain sentence, naming no provider and no transport. The code is
+// chainlib.NotServedRouterReplyCode's, the reading the gRPC listener's own reply takes too.
 func notSentWriteReply(cause error, dispatched int) (chainlib.RouterReplyCode, string) {
-	switch {
-	case errors.Is(cause, errBatchHoldsAWriteAndAnAddOnRequest):
+	if errors.Is(cause, errBatchHoldsAWriteAndAnAddOnRequest) {
 		return chainlib.RouterReplyRequestRefused, "This batch holds a write and a request that needs an add-on: send the transaction in its own request - this transaction was not sent."
-	case errors.Is(cause, routersession.SelectedProviderUnavailableError):
-		return chainlib.RouterReplyProviderUnavailable, "The selected provider cannot be asked - this transaction was not sent."
-	case dispatched == 0 && errors.Is(cause, routersession.PairingListEmptyError):
-		return chainlib.RouterReplyNoProviders, "No provider can serve this request - this transaction was not sent."
+	}
+	switch code := chainlib.NotServedRouterReplyCode(cause, dispatched == 0); code {
+	case chainlib.RouterReplyProviderUnavailable:
+		return code, "The selected provider cannot be asked - this transaction was not sent."
+	case chainlib.RouterReplyNoProviders:
+		return code, "No provider can serve this request - this transaction was not sent."
 	default:
 		return chainlib.RouterReplyNoProviderAnswer, "No provider answered - this transaction was not sent."
 	}

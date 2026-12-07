@@ -468,21 +468,27 @@ func (apil *GrpcChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 		apil.logger.AddMetricForGrpc(metricsData, err, &metadataValues)
 
 		if err != nil {
+			// Every reply below is the router's own (grpcRouterReply): its status, its router error
+			// in Router-Error and in an ErrorInfo detail, and the request id in router-guid, as on a
+			// served call and on the HTTP refusal (MAG-5131). Even on error the relay result may carry
+			// response metadata (the router-cross-validation-* failure headers, a write's
+			// Router-Write-Outcome and Router-Tx-Hash): the proxy attaches it as gRPC trailers on the
+			// error path, so gRPC clients get the same structured signal as the HTTP interfaces.
+			replyMetadata := convertRelayMetaDataToMDMetaData(relayReply.GetMetadata())
 			var unclear *common.GRPCWriteOutcomeUnknownError
 			if errors.As(err, &unclear) {
-				return nil, convertRelayMetaDataToMDMetaData(relayReply.GetMetadata()), nil, status.Error(codes.Unknown, unclear.Message)
+				// A write that may have run (MAG-5128): UNKNOWN, whatever the nodes sent, with its
+				// sentence as before; its outcome and hash are in the trailers and in the detail.
+				reply := grpcRouterReply{code: codes.Unknown, message: unclear.Message, routerError: RouterReplyOutcomeUnknown}
+				return nil, replyMetadata, nil, reply.err(msgSeed, replyMetadata)
 			}
 			if message, ok := refusedRequestMessage(err); ok {
 				// The router refused the request itself, so it is the caller's to fix:
 				// INVALID_ARGUMENT, the status gRPC gives a wrong request, with one fixed sentence
-				// and never err's text, which lists the router's provider names. A plain error, as
-				// below, reaches the client as Unknown (MAG-3800).
+				// and never err's text, which lists the router's provider names (MAG-3800).
 				apil.logger.LogRequestAndResponse("grpc in/out", true, method, relayBodyForLog(string(reqBody), cmdFlags.DebugRelays), "", message, msgSeed, time.Since(startTime), err)
-				// The request id goes in router-guid, as on a served call and on the HTTP refusal,
-				// since the sentence alone no longer carries it.
-				replyMetadata := convertRelayMetaDataToMDMetaData(relayReply.GetMetadata())
-				replyMetadata.Set(common.GUID_HEADER_NAME, msgSeed)
-				return nil, replyMetadata, nil, status.Error(codes.InvalidArgument, message)
+				reply := grpcRouterReply{code: codes.InvalidArgument, message: message, routerError: RouterReplyRequestRefused}
+				return nil, replyMetadata, nil, reply.err(msgSeed, replyMetadata)
 			}
 			if errors.Is(err, common.UnservedGRPCCallError) {
 				// A call type the router does not serve, found only once a provider was asked: a
@@ -493,9 +499,8 @@ func (apil *GrpcChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 				// whatever the relay's verdict says about the other attempts.
 				message := common.UnservedGRPCCallError.Error()
 				apil.logger.LogRequestAndResponse("grpc in/out", true, method, relayBodyForLog(string(reqBody), cmdFlags.DebugRelays), "", message, msgSeed, time.Since(startTime), err)
-				replyMetadata := convertRelayMetaDataToMDMetaData(relayReply.GetMetadata())
-				replyMetadata.Set(common.GUID_HEADER_NAME, msgSeed)
-				return nil, replyMetadata, nil, status.Error(codes.Unimplemented, message)
+				reply := grpcRouterReply{code: codes.Unimplemented, message: message, routerError: RouterReplyRequestRefused}
+				return nil, replyMetadata, nil, reply.err(msgSeed, replyMetadata)
 			}
 			if errors.Is(err, common.GRPCMethodNotDescribedError) {
 				// A JSON request every provider asked said it does not describe reached no node
@@ -503,55 +508,48 @@ func (apil *GrpcChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 				// fixed sentence. A write's Router-Write-Outcome: not_sent is among the reply's headers.
 				message := common.GRPCMethodNotDescribedError.Error()
 				apil.logger.LogRequestAndResponse("grpc in/out", true, method, relayBodyForLog(string(reqBody), cmdFlags.DebugRelays), "", message, msgSeed, time.Since(startTime), err)
-				replyMetadata := convertRelayMetaDataToMDMetaData(relayReply.GetMetadata())
-				replyMetadata.Set(common.GUID_HEADER_NAME, msgSeed)
-				return nil, replyMetadata, nil, status.Error(codes.Unimplemented, message)
+				reply := grpcRouterReply{code: codes.Unimplemented, message: message, routerError: RouterReplyRequestRefused}
+				return nil, replyMetadata, nil, reply.err(msgSeed, replyMetadata)
 			}
 			if errors.Is(err, common.GRPCRequestNotSentError) {
 				// A JSON request the router could build for no provider reached no node (MAG-5134):
 				// UNAVAILABLE with one fixed sentence. The reply's headers say what the router knows,
-				// a write's Router-Write-Outcome: not_sent among them.
+				// a write's Router-Write-Outcome: not_sent among them. The providers were asked for the
+				// method's definitions and none gave them, so its router error is the one a request no
+				// provider served gets (NotServedRouterReplyCode): NO_PROVIDER_ANSWER, unless the relay
+				// ended on a pin it could not use or on an empty pool.
 				message := common.GRPCRequestNotSentError.Error()
 				apil.logger.LogRequestAndResponse("grpc in/out", true, method, relayBodyForLog(string(reqBody), cmdFlags.DebugRelays), "", message, msgSeed, time.Since(startTime), err)
-				replyMetadata := convertRelayMetaDataToMDMetaData(relayReply.GetMetadata())
-				replyMetadata.Set(common.GUID_HEADER_NAME, msgSeed)
-				return nil, replyMetadata, nil, status.Error(codes.Unavailable, message)
+				reply := grpcRouterReply{code: codes.Unavailable, message: message, routerError: NotServedRouterReplyCode(err, replyNamesNoProvider(replyMetadata))}
+				return nil, replyMetadata, nil, reply.err(msgSeed, replyMetadata)
 			}
 			if noAnswer, ok := grpcNoAnswerStatus(relayResult); ok {
 				// No provider answered: the router's own status and sentence, never the transport
-				// error, which can hold the router's and a provider's addresses (MAG-5130). The
-				// request id goes in router-guid, as on the refusal above.
+				// error, which can hold the router's and a provider's addresses (MAG-5130).
 				apil.logger.LogRequestAndResponse("grpc in/out", true, method, relayBodyForLog(string(reqBody), cmdFlags.DebugRelays), "", noAnswer.Message(), msgSeed, time.Since(startTime), err)
-				replyMetadata := convertRelayMetaDataToMDMetaData(relayReply.GetMetadata())
-				replyMetadata.Set(common.GUID_HEADER_NAME, msgSeed)
-				return nil, replyMetadata, nil, noAnswer.Err()
+				reply := grpcRouterReply{code: noAnswer.Code(), message: noAnswer.Message(), routerError: RouterReplyNoProviderAnswer}
+				return nil, replyMetadata, nil, reply.err(msgSeed, replyMetadata)
 			}
 			// Any other failure gets the router's sentence and none of err's text, which is the
-			// router's own account of the relay: UNKNOWN, as before, or INVALID_ARGUMENT for a value
-			// the caller must fix. The log lines below keep err, under the request id the reply
+			// router's own account of the relay, with the status of the router error it reads from
+			// the failure (grpcRelayFailedReply). A write gets UNAVAILABLE only when it was not sent,
+			// and otherwise UNKNOWN. The log lines below keep err, under the request id the reply
 			// carries in router-guid. Masked mode keeps its masked reply, except for a value the
 			// caller must fix: that sentence holds only the caller's own input or fixed words, so it
 			// is kept there, as the refusals above are.
-			answer := grpcRelayFailedStatus(err)
-			masked := metrics.ReturnMaskedErrors != "false" && answer.Code() != codes.InvalidArgument
+			reply := grpcRelayFailedReply(relayResult, err, apil.chainParser.methodIsWrite(method), replyMetadata)
+			masked := metrics.ReturnMaskedErrors != "false" && reply.code != codes.InvalidArgument
 			errMasking := apil.logger.GetUniqueGuidResponseForError(err, msgSeed)
-			logged := answer.Message()
+			logged := reply.message
 			if masked {
 				logged = errMasking
 			}
 			apil.logger.LogRequestAndResponse("grpc in/out", true, method, relayBodyForLog(string(reqBody), cmdFlags.DebugRelays), "", logged, msgSeed, time.Since(startTime), err)
 			failure := utils.FormatError("Failed to SendRelay", fmt.Errorf("%s", errMasking))
-			// Even on error the relay result may carry response metadata — notably the
-			// router-cross-validation-* failure headers synthesized on a quorum/structural failure. Surface it
-			// (the proxy attaches it as gRPC trailers on the error path) so gRPC clients get the same
-			// structured cross-validation signal as the HTTP interfaces. nil/empty when there is nothing to
-			// propagate, preserving prior behavior for ordinary errors.
-			replyMetadata := convertRelayMetaDataToMDMetaData(relayReply.GetMetadata())
 			if masked {
 				return nil, replyMetadata, nil, failure
 			}
-			replyMetadata.Set(common.GUID_HEADER_NAME, msgSeed)
-			return nil, replyMetadata, nil, answer.Err()
+			return nil, replyMetadata, nil, reply.err(msgSeed, replyMetadata)
 		}
 		// A success is written at debug only (LogRequestAndResponse): the body is copied into a
 		// string for a line that is written.
@@ -666,28 +664,16 @@ func requestGUID(ctx *context.Context) uint64 {
 // switched off, with status UNIMPLEMENTED.
 const switchedOffGRPCMethodMessage = "The router does not serve this method"
 
-// grpcRelayFailedMessage is the whole sentence a caller gets, with status UNKNOWN, for a relay that
-// failed for a reason the listener has no reply of its own for and that carries no sentence of the
-// router's (common.RouterSentence). The reason is in the router's log under the request id the reply
-// carries in router-guid.
-const grpcRelayFailedMessage = "the router could not complete the request"
-
-// grpcRelayFailedStatus is the status for a relay that failed with err, when the listener has no
-// reply of its own for it: the outermost router's sentence err carries (common.RouterSentence),
-// alone, INVALID_ARGUMENT when it refuses a value the caller must fix (common.IsCallerRefusal) and
-// UNKNOWN otherwise, or UNKNOWN with grpcRelayFailedMessage. The sentence has each address and
-// secret in it withheld (common.RedactAddresses), as every reply text the router writes does, since
-// a router sentence can quote the client's request.
-func grpcRelayFailedStatus(err error) *status.Status {
-	var sentence common.RouterSentence
-	if !errors.As(err, &sentence) {
-		return status.New(codes.Unknown, grpcRelayFailedMessage)
+// methodIsWrite reports whether the chain spec sends a call to method to every provider
+// (CONSISTENCY_SELECT_ALL_PROVIDERS): a write, as the relay reads one. The listener answers a write
+// that failed UNAVAILABLE only when it was not sent (grpcRelayFailedReply). A method the spec does
+// not list is no write.
+func (apip *GrpcChainParser) methodIsWrite(method string) bool {
+	if apip == nil {
+		return false
 	}
-	code := codes.Unknown
-	if common.IsCallerRefusal(sentence) {
-		code = codes.InvalidArgument
-	}
-	return status.New(code, common.RedactAddresses(sentence.RouterSentence()))
+	api, _, ok := apip.specEntry(ApiKey{Name: method})
+	return ok && api.Category.Stateful == common.CONSISTENCY_SELECT_ALL_PROVIDERS
 }
 
 // refuseUnservedCall refuses, before any of the call's messages is read and before any provider is
@@ -702,9 +688,10 @@ func grpcRelayFailedStatus(err error) *status.Status {
 // message or its node a second reply, and refused with the same status.
 //
 // The refusal is UNIMPLEMENTED, gRPC's status for a call the server does not serve, with a fixed
-// sentence and the request id (common.GUID_HEADER_NAME) in the trailers. The relay sender records
-// the refusal under that id (RelayRejectionReporter), as it records every refused request. It ends
-// this call only, never the connection.
+// sentence, the router error REQUEST_REFUSED and the request id (grpcRouterReply) in the trailers
+// and the status's detail. The relay sender records the refusal under that id
+// (RelayRejectionReporter), as it records every refused request. It ends this call only, never the
+// connection.
 func (apil *GrpcChainListener) refuseUnservedCall(ctx context.Context, method string, servesSubscriptions bool) error {
 	reason, message := apil.unservedCallReason(method, servesSubscriptions)
 	if reason == "" {
@@ -713,7 +700,9 @@ func (apil *GrpcChainListener) refuseUnservedCall(ctx context.Context, method st
 	start := time.Now()
 	guid := utils.GenerateUniqueIdentifier()
 	msgSeed := strconv.FormatUint(guid, 10)
-	if err := grpc.SetTrailer(ctx, metadata.Pairs(common.GUID_HEADER_NAME, msgSeed)); err != nil {
+	trailer := metadata.MD{}
+	refusal := grpcRouterReply{code: codes.Unimplemented, message: message, routerError: RouterReplyRequestRefused}.err(msgSeed, trailer)
+	if err := grpc.SetTrailer(ctx, trailer); err != nil {
 		utils.FormatDebug("could not set the request id on a refused gRPC call", utils.LogAttr("error", err.Error()))
 	}
 	utils.FormatInfo("refused a gRPC call the router does not serve",
@@ -727,7 +716,7 @@ func (apil *GrpcChainListener) refuseUnservedCall(ctx context.Context, method st
 		reportCtx := utils.ExtractWantedHeadersFromCachedMap(metadataValues, utils.WithUniqueIdentifier(ctx, guid))
 		reporter.ReportRejectedRelay(reportCtx, start, extractDappIDFromGrpcHeader(metadataValues), errors.New(reason+": "+message))
 	}
-	return status.Error(codes.Unimplemented, message)
+	return refusal
 }
 
 // unservedCallReason returns why the router does not serve a call to method, and the sentence the

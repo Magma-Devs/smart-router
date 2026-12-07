@@ -192,8 +192,9 @@ func makeProxyFunc(callBack ProxyCallBack, streamCallBack StreamProxyCallBack, c
 }
 
 // handlerFailed answers a call whose handling stopped with a panic: INTERNAL with
-// HandlerFailedMessage and the request id in router-guid, while the failure and its stack go to the
-// router's log at ERROR under that id. The server keeps serving every other call.
+// HandlerFailedMessage, the router's own failure (ROUTER_FAULT, RouterReplyStatus), and the request
+// id in router-guid, while the failure and its stack go to the router's log at ERROR under that id.
+// The server keeps serving every other call.
 func handlerFailed(ctx context.Context, stream grpc.ServerStream, methodName string, failure any) error {
 	guid, _ := utils.GetUniqueIdentifier(ctx)
 	utils.FormatError("gRPC handler failed", fmt.Errorf("%v", failure),
@@ -201,8 +202,11 @@ func handlerFailed(ctx context.Context, stream grpc.ServerStream, methodName str
 		utils.LogAttr("method", methodName),
 		utils.LogAttr("stack", string(debug.Stack())),
 	)
-	stream.SetTrailer(metadata.Pairs(common.GUID_HEADER_NAME, strconv.FormatUint(guid, 10)))
-	return status.Error(codes.Internal, HandlerFailedMessage)
+	msgSeed := strconv.FormatUint(guid, 10)
+	trailer := metadata.MD{}
+	SetRouterReplyKeys(trailer, routerErrorRouterFault, msgSeed)
+	stream.SetTrailer(trailer)
+	return RouterReplyStatus(codes.Internal, HandlerFailedMessage, routerErrorRouterFault, map[string]string{RouterReplyGUIDKey: msgSeed}).Err()
 }
 
 // proxyHandler serves one call: it refuses a call the router does not serve (callGate), reads the
@@ -252,11 +256,19 @@ func proxyHandler(callBack ProxyCallBack, streamCallBack StreamProxyCallBack, ca
 
 		if clientSentMore(sentMore) {
 			// The first message was relayed, so the reply metadata names the request: its id, as
-			// every other refusal carries it, goes out in the trailers with the refusal.
-			if len(md) > 0 {
-				stream.SetTrailer(md)
+			// every other refusal carries it, goes out in the trailers with the refusal, and so does
+			// the router error, REQUEST_REFUSED (RouterReplyStatus). The id is the one the relay's
+			// reply names, or the call's own when it names none.
+			var msgSeed string
+			if ids := md.Get(common.GUID_HEADER_NAME); len(ids) > 0 {
+				msgSeed = ids[0]
+			} else {
+				guid, _ := utils.GetUniqueIdentifier(ctx)
+				msgSeed = strconv.FormatUint(guid, 10)
 			}
-			return status.Error(codes.Unimplemented, common.UnservedGRPCCallError.Error())
+			SetRouterReplyKeys(md, routerErrorRequestRefused, msgSeed)
+			stream.SetTrailer(md)
+			return RouterReplyStatus(codes.Unimplemented, common.UnservedGRPCCallError.Error(), routerErrorRequestRefused, map[string]string{RouterReplyGUIDKey: msgSeed}).Err()
 		}
 
 		if err != nil {
