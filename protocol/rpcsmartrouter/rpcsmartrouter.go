@@ -2922,7 +2922,7 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 		// cache server too old to say, it still does. Warn rather than fail: the feature still
 		// helps, and refusing to start over a tuning choice is worse.
 		if wanted := epochDuration * routersession.StickyClaimEpochSpan; wanted > cachecore.MaxStickyTTL {
-			utils.FormatWarning("cross-pod sticky sessions: epoch duration exceeds the claim TTL ceiling; claims may expire while pods still honour them", nil,
+			utils.FormatWarning("cross-pod sticky sessions: epoch duration exceeds the claim TTL ceiling; a claim lives no longer than the ceiling, and behind a cache server that does not report a claim's remaining life it may expire while pods still honour it", nil,
 				utils.LogAttr("epochDuration", epochDuration),
 				utils.LogAttr("requestedClaimTTL", wanted),
 				utils.LogAttr("ceiling", cachecore.MaxStickyTTL),

@@ -196,3 +196,34 @@ func TestStickyClaimExpiry_EpochCleanupFollowsAClaimsOwnEnd(t *testing.T) {
 	require.False(t, kept("no end, old epoch"))
 	require.True(t, kept("no end, current epoch"))
 }
+
+// A pod counts a claim's remaining life from the moment it SENT the request, not from the moment
+// the reply arrived. The registry measured the remaining life somewhere in between, so only the
+// first keeps the pod's copy from outliving the registry's claim.
+//
+// The registry here takes 100 ms to answer and says the claim has 150 ms left. Counted from the
+// send, the copy ends 50 ms after the reply. Counted from the reply, it would end 150 ms after it.
+// The test waits 80 ms, between the two, and the pod must ask the registry again. Both ways a
+// pod learns a claim are covered: its own write, and a read of a peer's claim.
+func TestStickyClaimExpiry_RemainingLifeIsCountedFromWhenTheRequestWasSent(t *testing.T) {
+	for name, madeByAPeer := range map[string]bool{
+		"a claim this pod wrote":         false,
+		"a claim read from the registry": true,
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := newFakeSharedSticky()
+			if madeByAPeer {
+				resolvedProvider(t, stickyCSM(t, store), "session-1")
+			}
+			pod := stickyCSM(t, store)
+			store.delay = 100 * time.Millisecond
+			store.left = 150 * time.Millisecond
+			claimed := resolvedProvider(t, pod, "session-1")
+			fetches := store.fetches
+
+			time.Sleep(80 * time.Millisecond)
+			require.Equal(t, claimed, resolvedProvider(t, pod, "session-1"))
+			require.Equal(t, fetches+1, store.fetches, "the copy ended 150 ms after the request was sent, so the pod reads the registry again")
+		})
+	}
+}

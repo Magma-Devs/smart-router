@@ -29,6 +29,9 @@ type fakeSharedSticky struct {
 	// lateForReads hides the claims from Fetch while PublishIfAbsent still finds them: a peer's
 	// write that lands between this pod's read and its own write, which is a real race.
 	lateForReads bool
+	// delay is how long a call takes before the registry answers it. The registry measures the
+	// remaining life it reports at the end of that time, as a real one does after the network hop.
+	delay time.Duration
 }
 
 func newFakeSharedSticky() *fakeSharedSticky {
@@ -44,6 +47,7 @@ func (f *fakeSharedSticky) reported(created bool) (time.Duration, bool) {
 }
 
 func (f *fakeSharedSticky) Fetch(_ context.Context, chainID, apiInterface, service, stickyID string) (string, uint64, time.Duration, bool, error) {
+	time.Sleep(f.delay)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.fetches++
@@ -59,6 +63,7 @@ func (f *fakeSharedSticky) Fetch(_ context.Context, chainID, apiInterface, servi
 }
 
 func (f *fakeSharedSticky) PublishIfAbsent(_ context.Context, chainID, apiInterface, service, stickyID, provider string, epoch uint64, _ time.Duration) (string, uint64, time.Duration, bool, error) {
+	time.Sleep(f.delay)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.writes++

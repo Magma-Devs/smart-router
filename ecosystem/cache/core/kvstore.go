@@ -23,9 +23,10 @@ import (
 // replaces it (MAG-3755).
 // StickyPin is one fleet-wide sticky-session claim: the upstream bound to a sticky id, and the
 // router epoch the binding was made in. Provider is the upstream's NAME (its routing identity,
-// unique per chain + api interface), never a URL — URLs carry credentials. Epoch lets a reader
-// apply the same staleness rule the pod-local pin table applies, without any clock comparison:
-// epochs are derived from wall clock, so every pod computes the same number independently.
+// unique per chain + api interface), never a URL — URLs carry credentials. Epoch is the fallback
+// for a reader that is not told how long the claim still lives (TimeLeft below): it then applies
+// the staleness rule the pod-local pin table applies, without any clock comparison, because
+// epochs are derived from wall clock and every pod computes the same number independently.
 //
 // TimeLeft and Created are filled by the store on the way OUT and ignored on the way in. TimeLeft
 // is how long the store will still hold the claim, measured on the store's own clock, so a router
