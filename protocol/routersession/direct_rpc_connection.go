@@ -297,19 +297,21 @@ const (
 	// RedirectsFollowed follows redirects anywhere, up to Go's own limit (ten requests in all), which
 	// JSON-RPC, Tendermint RPC and GraphQL keep.
 	RedirectsFollowed RedirectPolicy = iota
-	// RedirectsSameSite is a REST read's, a REST check's and the REST poller's (rulebook Part V row 11, MAG-5254): a
-	// GET or HEAD follows up to maxSameSiteRedirects hops, each to the configured url's own host or a
-	// subdomain of it (the hostname, the port ignored), http to https allowed and never https to http,
-	// and each hop carries the url's auth-query as the first request did. A chain's gateway can answer
-	// a read by redirecting to a subdomain of its own (Arweave serves each transaction's data from a
-	// subdomain), and only the site the operator configured may answer for it: a redirect anywhere
-	// else, the url's headers with it, is not followed. A request of any other method follows none,
-	// as RedirectsNever: a read the spec does not mark stateful can still carry a transaction (a
-	// GraphQL mutation, an unlisted broadcast), and a 307 or 308 would send it again, a 302 or 303
-	// turn it into a GET without its body.
+	// RedirectsSameSite is a REST read's, a REST check's and the REST poller's (rulebook Part V row 11,
+	// MAG-5254; Avi, 2026-12-06: a read follows a redirect to the url's own site only, a write never).
+	// It follows up to maxSameSiteRedirects hops, each to the configured url's own host or a subdomain
+	// of it (the hostname, the port ignored), http to https allowed and never https to http, and each
+	// hop carries the url's auth-query as the first request did. A chain's gateway can answer a read by
+	// redirecting to a subdomain of its own (Arweave serves each transaction's data from a subdomain),
+	// and only the site the operator configured may answer for it: a redirect anywhere else, the url's
+	// headers with it, is not followed. A GET or HEAD follows any such redirect. A read of another
+	// method (Tron's HTTP API reads by POST) follows a 307 or 308 only, which Go sends again with its
+	// method and body; a 301, 302 or 303 would turn it into a GET without its body, another request
+	// than the one the client sent (followsRedirect).
 	RedirectsSameSite
-	// RedirectsNever is a REST write's and broadcast's: a redirect is never followed. Following it
-	// sends the signed transaction somewhere the operator did not configure, or turns a POST into a GET.
+	// RedirectsNever is a REST write's and broadcast's (RESTRedirects): a redirect is never followed.
+	// Following it sends the signed transaction again, somewhere the operator did not configure, or
+	// turns a POST into a GET.
 	RedirectsNever
 )
 
@@ -369,7 +371,7 @@ func CheckRedirect(request *http.Request, via []*http.Request) error {
 		return http.ErrUseLastResponse
 	case RedirectsSameSite:
 		// via holds every request already made, the first one included: len(via) redirects so far.
-		if !followsRedirects(via[0].Method) || len(via) > maxSameSiteRedirects ||
+		if !followsRedirect(via[0].Method, request.Response) || len(via) > maxSameSiteRedirects ||
 			!sameSite(via[0].URL, request.URL) || downgrades(via[len(via)-1].URL, request.URL) {
 			return http.ErrUseLastResponse
 		}
@@ -382,10 +384,16 @@ func CheckRedirect(request *http.Request, via []*http.Request) error {
 	return nil
 }
 
-// followsRedirects reports whether a request of method may follow a same-site redirect: a GET or a
-// HEAD, which carry no body a hop could send again or drop.
-func followsRedirects(method string) bool {
-	return method == http.MethodGet || method == http.MethodHead
+// followsRedirect reports whether a read first sent with method may follow the same-site redirect
+// answered by redirect (the hop's http.Request.Response): a GET or a HEAD any redirect, a read of
+// another method a 307 or 308 only. Go sends a 307's or 308's hop with the first request's method
+// and body (http.NewRequestWithContext sets GetBody for the bytes readers every sender here uses);
+// a 301, 302 or 303 would turn it into a GET without its body.
+func followsRedirect(method string, redirect *http.Response) bool {
+	if method == http.MethodGet || method == http.MethodHead {
+		return true
+	}
+	return redirect != nil && (redirect.StatusCode == http.StatusTemporaryRedirect || redirect.StatusCode == http.StatusPermanentRedirect)
 }
 
 // withAuthQuery adds the url's auth-query to a followed hop's url, as AuthConfig.AddAuthPath adds it

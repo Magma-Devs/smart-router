@@ -3,6 +3,7 @@ package chainlib
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -16,23 +17,27 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
+	specutils "github.com/magma-Devs/smart-router/utils/keeper"
 )
 
 // redirectTarget is a test node that answers every request 200 and keeps the last one it received.
 type redirectTarget struct {
 	*httptest.Server
-	mu   sync.Mutex
-	hits int
-	last *http.Request
+	mu       sync.Mutex
+	hits     int
+	last     *http.Request
+	lastBody string
 }
 
 func newRedirectTarget(t *testing.T) *redirectTarget {
 	t.Helper()
 	target := &redirectTarget{}
 	target.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
 		target.mu.Lock()
 		target.hits++
 		target.last = r.Clone(context.Background())
+		target.lastBody = string(body)
 		target.mu.Unlock()
 		_, _ = fmt.Fprint(w, `{"block":{"header":{"height":"17"}}}`)
 	}))
@@ -46,11 +51,23 @@ func (target *redirectTarget) received() (int, *http.Request) {
 	return target.hits, target.last
 }
 
+func (target *redirectTarget) lastRequestBody() string {
+	target.mu.Lock()
+	defer target.mu.Unlock()
+	return target.lastBody
+}
+
 // redirectingOrigin is a configured url that answers every request with a 302 to to, the path kept.
 func redirectingOrigin(t *testing.T, to string) *httptest.Server {
 	t.Helper()
+	return redirectingOriginWith(t, to, http.StatusFound)
+}
+
+// redirectingOriginWith is redirectingOrigin with the redirect's status.
+func redirectingOriginWith(t *testing.T, to string, status int) *httptest.Server {
+	t.Helper()
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, to+r.URL.Path, http.StatusFound)
+		http.Redirect(w, r, to+r.URL.Path, status)
 	}))
 	t.Cleanup(origin.Close)
 	return origin
@@ -142,5 +159,54 @@ func TestRestChainProxy_AChecksRedirectsAreTheRelays_MAG5254(t *testing.T) {
 		require.Equal(t, http.StatusOK, relay(t, common.NodeUrl{Url: origin.URL}, routersession.RedirectsFollowed).StatusCode)
 		hits, _ := elsewhere.received()
 		require.Equal(t, 2, hits)
+	})
+}
+
+// Tron's HTTP API reads by POST: its checks (the chain-id check, POST /wallet/getblockbynum) and block
+// poll are reads sent with a body. A url behind a same-site 307 or 308, an http to https one for
+// example, keeps passing them, the read sent again with its method and body, as its relays and polls
+// do; a 302 would turn the read into a GET without its body, so it fails the check as it fails the
+// relay. A write never follows one (routersession.RedirectsSameSite, MAG-5254; Avi, 2026-12-06).
+func TestRestChainProxy_ATronCheckFollowsASameSite307_MAG5254(t *testing.T) {
+	spec, err := specutils.GetSpecFromLocalDirs([]string{"testdata"}, "TRX")
+	require.NoError(t, err)
+	parser, err := NewChainParser(spectypes.APIInterfaceRest)
+	require.NoError(t, err)
+	parser.SetSpec(spec)
+	send := func(t *testing.T, path, body string, status int) (*redirectTarget, *RelayReplyWrapper, error) {
+		t.Helper()
+		chainMessage, err := parser.ParseMsg(path, []byte(body), http.MethodPost, nil, extensionslib.ExtensionInfo{})
+		require.NoError(t, err)
+		node := newRedirectTarget(t)
+		proxy, err := NewRestChainProxy(context.Background(), 1, routersession.RPCProviderEndpoint{
+			ChainID: "TRX", ApiInterface: spectypes.APIInterfaceRest, NodeUrls: []common.NodeUrl{{Url: redirectingOriginWith(t, node.URL, status).URL}}, Name: "tron-node",
+		}, parser)
+		require.NoError(t, err)
+		reply, err := proxy.SendNodeMsg(context.Background(), chainMessage)
+		return node, reply, err
+	}
+
+	for _, status := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		t.Run(fmt.Sprintf("a POST read behind a same-site %d is followed, its body sent again", status), func(t *testing.T) {
+			node, reply, err := send(t, "/wallet/getblockbynum", `{"num":0}`, status)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, reply.StatusCode)
+			hits, hop := node.received()
+			require.Equal(t, 1, hits)
+			require.Equal(t, http.MethodPost, hop.Method)
+			require.JSONEq(t, `{"num":0}`, node.lastRequestBody())
+		})
+	}
+	t.Run("a POST read behind a 302 fails the check, and the place it points to is never asked", func(t *testing.T) {
+		node, _, err := send(t, "/wallet/getnowblock", `{}`, http.StatusFound)
+		require.ErrorIs(t, err, routersession.ErrRedirectNotFollowed)
+		hits, _ := node.received()
+		require.Zero(t, hits)
+	})
+	t.Run("a write behind a same-site 307 follows nothing", func(t *testing.T) {
+		node, _, err := send(t, "/wallet/broadcasttransaction", `{"raw_data_hex":"0a02"}`, http.StatusTemporaryRedirect)
+		require.ErrorIs(t, err, routersession.ErrRedirectNotFollowed)
+		hits, _ := node.received()
+		require.Zero(t, hits, "a write's redirect is never followed")
 	})
 }

@@ -2,6 +2,7 @@ package rpcsmartrouter
 
 import (
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -160,10 +161,21 @@ func TestRESTRead_ProviderRepliesReadByTheChaptersOrder_MAG5254(t *testing.T) {
 		// target answers every request; onSite and offSite name it by the upstreams' own hostname and
 		// by another one.
 		var targetHits atomic.Int32
-		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		var targetMu sync.Mutex
+		var targetMethod, targetBody string
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			targetMu.Lock()
+			targetMethod, targetBody = r.Method, string(body)
+			targetMu.Unlock()
 			targetHits.Add(1)
 			_, _ = w.Write([]byte(answer))
 		}))
+		targetRequest := func() (string, string) {
+			targetMu.Lock()
+			defer targetMu.Unlock()
+			return targetMethod, targetBody
+		}
 		t.Cleanup(target.Close)
 		onSite := target.URL
 		offSite := strings.Replace(target.URL, "127.0.0.1", "localhost", 1)
@@ -175,7 +187,12 @@ func TestRESTRead_ProviderRepliesReadByTheChaptersOrder_MAG5254(t *testing.T) {
 			t.Cleanup(upstream.Close)
 			return upstream.URL
 		}
-		reset := func() { targetHits.Store(0) }
+		reset := func() {
+			targetHits.Store(0)
+			targetMu.Lock()
+			targetMethod, targetBody = "", ""
+			targetMu.Unlock()
+		}
 
 		t.Run("to the url's own host is followed, and the answer is served", func(t *testing.T) {
 			reset()
@@ -219,23 +236,34 @@ func TestRESTRead_ProviderRepliesReadByTheChaptersOrder_MAG5254(t *testing.T) {
 			require.Equal(t, []uint64{1, 0}, blamed(endpoints), "the provider that redirected is struck once")
 		})
 
-		// A read the spec does not mark stateful but sends with a body (POST) follows no redirect, to its
-		// own host either: it can carry a transaction, which a 307 would send again and a 302 turn into
-		// a GET without its body.
+		// A read the spec does not mark stateful but sends with a body (POST; java-tron's HTTP API reads
+		// so) follows a 307 or 308 to its own host, which Go sends again with its method and body. A 302
+		// would turn it into a GET without its body: it is followed nowhere (Avi, 2026-12-06: a read
+		// follows its own site's redirects, a write never).
 		post := rest
 		post.method, post.path, post.body = http.MethodPost, "/cosmos/tx/v1beta1/simulate", `{"tx_bytes":"CpIBCo8B"}`
-		for _, status := range []int{http.StatusTemporaryRedirect, http.StatusFound} {
-			t.Run(fmt.Sprintf("a POST read's %d is followed nowhere and is no answer", status), func(t *testing.T) {
-				reset()
-				var arrivals atomic.Int32
-				read := startFailedReplyRouter(t, post, redirecting(onSite, status, &arrivals), redirecting(onSite, status, &arrivals))()
-				require.Zero(t, targetHits.Load(), "the place the redirect points to is never asked")
-				require.EqualValues(t, 2, arrivals.Load(), "the other provider is asked")
-				require.Equal(t, http.StatusBadGateway, read.status, read.body)
-				require.Equal(t, "no answer from upstream: the url answered with a redirect, which the router does not follow",
-					routerErrorMessage(t, post, read.body))
-			})
-		}
+		t.Run("a POST read's 307 to the url's own host is followed, its body sent again", func(t *testing.T) {
+			reset()
+			var arrivals atomic.Int32
+			read := startFailedReplyRouter(t, post, redirecting(onSite, http.StatusTemporaryRedirect, &arrivals), redirecting(onSite, http.StatusTemporaryRedirect, &arrivals))()
+			require.EqualValues(t, 1, arrivals.Load(), "one provider asked")
+			require.EqualValues(t, 1, targetHits.Load(), "the redirect is followed")
+			method, body := targetRequest()
+			require.Equal(t, http.MethodPost, method)
+			require.JSONEq(t, post.body, body, "the hop carries the read's body")
+			require.Equal(t, http.StatusOK, read.status, read.body)
+			require.JSONEq(t, answer, read.body)
+		})
+		t.Run("a POST read's 302 is followed nowhere and is no answer", func(t *testing.T) {
+			reset()
+			var arrivals atomic.Int32
+			read := startFailedReplyRouter(t, post, redirecting(onSite, http.StatusFound, &arrivals), redirecting(onSite, http.StatusFound, &arrivals))()
+			require.Zero(t, targetHits.Load(), "the place the redirect points to is never asked")
+			require.EqualValues(t, 2, arrivals.Load(), "the other provider is asked")
+			require.Equal(t, http.StatusBadGateway, read.status, read.body)
+			require.Equal(t, "no answer from upstream: the url answered with a redirect, which the router does not follow",
+				routerErrorMessage(t, post, read.body))
+		})
 
 		// A write never follows a redirect, to its own host either: the signed transaction goes
 		// nowhere the operator did not configure, and no 3xx reaches the client.

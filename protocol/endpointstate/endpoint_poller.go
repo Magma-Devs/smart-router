@@ -565,9 +565,9 @@ func (ecf *EndpointPoller) sendRawRequest(ctx context.Context, requestData []byt
 // doRESTRequest sends one REST call to path (appended to the endpoint's base URL) and
 // returns the response body. body is nil for GET. A status outside 2xx is returned as an
 // HTTPStatusError so callers can distinguish an upstream rejection from a transport error. A
-// redirect is followed as a relay's read follows it: a GET poll's to the configured url's own site
-// only, a POST poll's never (routersession.RedirectsSameSite, MAG-5254). One it does not follow fails
-// the poll the same way, so a url's polls and relays agree.
+// redirect is followed as a relay's read follows it, to the configured url's own site only, and a
+// POST poll's (Tron's) on a 307 or 308 only (routersession.RedirectsSameSite, MAG-5254). One it does
+// not follow fails the poll the same way, so a url's polls and relays agree.
 func (ecf *EndpointPoller) doRESTRequest(ctx context.Context, method, path string, body []byte) ([]byte, error) {
 	httpDoer, ok := ecf.directConnection.(routersession.HTTPDirectRPCDoer)
 	if !ok {

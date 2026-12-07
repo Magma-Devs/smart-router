@@ -990,8 +990,8 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	tracing.RecordHTTPRequest(span, httpMethod, fullURL, d.logName())
 	headers = tracing.InjectHTTP(requestCtx, headers)
 
-	// A GET or HEAD read follows a redirect to the configured url's own site only; any other request,
-	// a write, a broadcast or a read of another method, never follows one (rulebook Part V row 11,
+	// A read follows a redirect to the configured url's own site only, a read of a method other than
+	// GET or HEAD a 307 or 308 only; a write or a broadcast never follows one (rulebook Part V row 11,
 	// MAG-5254; routersession.RedirectsSameSite).
 	redirects := routersession.RESTRedirects(restMessage.IsRead())
 	startTime := time.Now()
@@ -1013,8 +1013,9 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	}
 
 	// A redirect the policy did not follow got no answer (rulebook Part V row 11, MAG-5254): a read's
-	// to another site, an https to http one, one past ten hops, and every redirect a request other
-	// than a GET or HEAD read gets. Nothing of it, the place it points to or its body, reaches the client: when
+	// to another site, an https to http one, one past ten hops, a 301, 302 or 303 to a read of a method
+	// other than GET or HEAD, and every redirect a write or a broadcast gets. Nothing of it, the place
+	// it points to or its body, reaches the client: when
 	// every provider answers so, the client gets the router's own 502 sentence. The fault is the url's
 	// (NODE_URL_REFUSED), and a read fault counts against a provider only once another provider
 	// answered the same request (readFaultHolder). A write's copy that ends so is no answer either,

@@ -4,9 +4,11 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	neturl "net/url"
 	"strconv"
 	"sync"
 	"testing"
@@ -26,19 +28,23 @@ type redirectSites struct {
 	hits       map[string]int
 	// seen is each site's last request: its query and headers, as the site received them.
 	seen map[string]*http.Request
+	// bodies is the body of each site's last request.
+	bodies map[string]string
 }
 
 func newRedirectSites(t *testing.T) *redirectSites {
 	t.Helper()
-	sites := &redirectSites{hits: map[string]int{}, seen: map[string]*http.Request{}}
+	sites := &redirectSites{hits: map[string]int{}, seen: map[string]*http.Request{}, bodies: map[string]string{}}
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		scheme := "http"
 		if r.TLS != nil {
 			scheme = "https"
 		}
+		body, _ := io.ReadAll(r.Body)
 		sites.mu.Lock()
 		sites.hits[scheme+"://"+r.Host]++
 		sites.seen[scheme+"://"+r.Host] = r.Clone(context.Background())
+		sites.bodies[scheme+"://"+r.Host] = string(body)
 		sites.mu.Unlock()
 		if to := r.URL.Query().Get("to"); to != "" {
 			status := http.StatusFound
@@ -65,6 +71,13 @@ func (s *redirectSites) hitsOn(site string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.hits[site]
+}
+
+// bodyOn is the body of the last request site received.
+func (s *redirectSites) bodyOn(site string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.bodies[site]
 }
 
 // lastOn is the last request site received, nil when it received none.
@@ -172,19 +185,50 @@ func TestDoHTTPRequest_ARESTReadFollowsARedirectToItsOwnSiteOnly(t *testing.T) {
 		require.Equal(t, 1, sites.hitsOn("http://abc123.gateway.test"))
 	})
 
-	// A read the spec does not mark stateful can still carry a transaction: a POST follows no
-	// redirect, to its own site either. A 307 would send its body again, a 302 turn it into a GET.
-	for _, status := range []int{http.StatusTemporaryRedirect, http.StatusFound} {
-		t.Run(fmt.Sprintf("a POST read's %d is not followed, to a subdomain of its own either", status), func(t *testing.T) {
+	// A read of another method than GET or HEAD (java-tron's HTTP API reads by POST) follows a 307 or
+	// 308 to its own site, which Go sends again with its method and body. A 301, 302 or 303 would turn
+	// it into a GET without its body, another request: it is not followed (Avi, 2026-12-06: a read
+	// follows its own site's redirects, a write never).
+	for _, status := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		t.Run(fmt.Sprintf("a POST read's %d to its own site is followed, its method and body sent again", status), func(t *testing.T) {
 			sites := newRedirectSites(t)
-			doer := redirectTestConnection(t, sites, "http://gateway.test")
-			url := fmt.Sprintf("http://gateway.test/v1/graphql?status=%d&to=http://landed.gateway.test/v1/graphql", status)
-			response, err := doer.DoHTTPRequest(context.Background(), HTTPRequestParams{Method: http.MethodPost, URL: url, Body: []byte(`{"query":"mutation"}`), ContentType: "application/json", Redirects: RedirectsSameSite})
+			doer := redirectTestConnection(t, sites, "http://tron.gateway.test")
+			url := fmt.Sprintf("http://tron.gateway.test/wallet/getnowblock?status=%d&to=https://tron.gateway.test/wallet/getnowblock", status)
+			response, err := doer.DoHTTPRequest(context.Background(), HTTPRequestParams{Method: http.MethodPost, URL: url, Body: []byte(`{"visible":true}`), ContentType: "application/json", Redirects: RedirectsSameSite})
 			require.NoError(t, err)
-			require.Equal(t, status, response.StatusCode, "the redirect is the reply")
-			require.Zero(t, sites.hitsOn("http://landed.gateway.test"), "the place it points to is never asked")
+			require.Equal(t, http.StatusOK, response.StatusCode)
+			hop := sites.lastOn("https://tron.gateway.test")
+			require.NotNil(t, hop, "http to https on the same host is followed")
+			require.Equal(t, http.MethodPost, hop.Method)
+			require.Equal(t, `{"visible":true}`, sites.bodyOn("https://tron.gateway.test"), "the hop carries the read's body")
+			require.Equal(t, "application/json", hop.Header.Get("Content-Type"))
 		})
 	}
+	for _, status := range []int{http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther} {
+		t.Run(fmt.Sprintf("a POST read's %d is not followed, to its own site either", status), func(t *testing.T) {
+			sites := newRedirectSites(t)
+			doer := redirectTestConnection(t, sites, "http://tron.gateway.test")
+			url := fmt.Sprintf("http://tron.gateway.test/wallet/getnowblock?status=%d&to=http://landed.tron.gateway.test/wallet/getnowblock", status)
+			response, err := doer.DoHTTPRequest(context.Background(), HTTPRequestParams{Method: http.MethodPost, URL: url, Body: []byte(`{"visible":true}`), ContentType: "application/json", Redirects: RedirectsSameSite})
+			require.NoError(t, err)
+			require.Equal(t, status, response.StatusCode, "the redirect is the reply")
+			require.Zero(t, sites.hitsOn("http://landed.tron.gateway.test"), "the place it points to is never asked")
+		})
+	}
+	t.Run("a POST read follows a 307 and then a 308, and stops at a 302", func(t *testing.T) {
+		sites := newRedirectSites(t)
+		doer := redirectTestConnection(t, sites, "http://tron.gateway.test")
+		third := "http://c.tron.gateway.test/wallet/getnowblock?status=302&to=http://d.tron.gateway.test/wallet/getnowblock"
+		second := "http://b.tron.gateway.test/wallet/getnowblock?status=308&to=" + neturl.QueryEscape(third)
+		first := "http://tron.gateway.test/wallet/getnowblock?status=307&to=" + neturl.QueryEscape(second)
+		response, err := doer.DoHTTPRequest(context.Background(), HTTPRequestParams{Method: http.MethodPost, URL: first, Body: []byte(`{}`), ContentType: "application/json", Redirects: RedirectsSameSite})
+		require.NoError(t, err)
+		require.Equal(t, http.StatusFound, response.StatusCode, "the 302 is the reply")
+		require.Equal(t, 1, sites.hitsOn("http://b.tron.gateway.test"))
+		require.Equal(t, 1, sites.hitsOn("http://c.tron.gateway.test"))
+		require.Equal(t, `{}`, sites.bodyOn("http://c.tron.gateway.test"), "each followed hop carries the body")
+		require.Zero(t, sites.hitsOn("http://d.tron.gateway.test"))
+	})
 
 	t.Run("a write follows no redirect, to a subdomain of its own either", func(t *testing.T) {
 		sites := newRedirectSites(t)
