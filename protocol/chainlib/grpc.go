@@ -544,13 +544,14 @@ func (apil *GrpcChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 			// Even on error the relay result may carry response metadata — notably the
 			// router-cross-validation-* failure headers synthesized on a quorum/structural failure. Surface it
 			// (the proxy attaches it as gRPC trailers on the error path) so gRPC clients get the same
-			// structured cross-validation signal as the HTTP interfaces. nil/empty when there is nothing to
-			// propagate, preserving prior behavior for ordinary errors.
+			// structured cross-validation signal as the HTTP interfaces. The request id goes in
+			// router-guid in masked mode too: the masked reply names the same id, and a failure that
+			// came with no relay result has no other header to carry it.
 			replyMetadata := convertRelayMetaDataToMDMetaData(relayReply.GetMetadata())
+			replyMetadata.Set(common.GUID_HEADER_NAME, msgSeed)
 			if masked {
 				return nil, replyMetadata, nil, failure
 			}
-			replyMetadata.Set(common.GUID_HEADER_NAME, msgSeed)
 			return nil, replyMetadata, nil, answer.Err()
 		}
 		// A success is written at debug only (LogRequestAndResponse): the body is copied into a
