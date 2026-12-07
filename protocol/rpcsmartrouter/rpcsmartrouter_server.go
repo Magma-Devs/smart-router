@@ -1676,10 +1676,12 @@ func (e *unclearWriteError) Error() string {
 }
 
 // WriteOutcomeUnknownMessage makes an unclear write a common.WriteOutcomeUnknown: a listener that
-// states no write verdict of its own answers it with OUTCOME_UNKNOWN and this sentence, its reason
-// included (REST, MAG-5255).
+// states no write verdict of its own (REST, MAG-5255) answers it with OUTCOME_UNKNOWN and Part I's
+// sentence, the one JSON-RPC, Tendermint RPC and gRPC send for a write whose outcome is unknown. The
+// reason is the router's own account: it stays in the error, which the router's log lines and
+// relay_end carry, and out of the client's reply. No hash here: REST computes none yet (ticket 5257).
 func (e *unclearWriteError) WriteOutcomeUnknownMessage() string {
-	return e.Error()
+	return unknownWriteMessage("")
 }
 
 var _ common.WriteOutcomeUnknown = (*unclearWriteError)(nil)

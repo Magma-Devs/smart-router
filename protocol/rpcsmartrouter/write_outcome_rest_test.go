@@ -199,9 +199,9 @@ func TestRESTListener_WriteOutcome(t *testing.T) {
 				require.Equal(t, chainlib.RouterReplyOutcomeUnknown.Name, envelope.Error.Data["router_error"])
 				require.NotEmpty(t, envelope.Error.Data["guid"])
 				require.Equal(t, response.Header.Get(common.GUID_HEADER_NAME), envelope.Error.Data["guid"])
-				require.Contains(t, envelope.Error.Message, "transaction status unclear")
-				require.Contains(t, envelope.Error.Message, "may already have been submitted")
-				require.Contains(t, envelope.Error.Message, "verify on-chain before resubmitting")
+				// Part I's sentence (MAG-5256): the router's reason is its own log's (relay_end), not the
+				// client's.
+				require.Equal(t, unknownWriteMessage(""), envelope.Error.Message)
 				require.NotContains(t, envelope.Error.Message, "failed")
 			} else if tc.method == http.MethodGet {
 				// A read has no unclear outcome: the upstream's answer goes back as is (MAG-4481).
