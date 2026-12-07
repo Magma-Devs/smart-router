@@ -132,6 +132,12 @@ func TestRedactNodeAddress(t *testing.T) {
 			want:    "x509: certificate is not valid for any names, but wanted to match [address]",
 		},
 		{
+			name:    "a single-label host a certificate with 100 names or more was checked against",
+			nodeURL: "grpcs://sui-node:9090",
+			text:    "x509: certificate is valid for 120 names, but none matched sui-node",
+			want:    "x509: certificate is valid for 120 names, but none matched [address]",
+		},
+		{
 			name:    "an IPv6 node with a zone",
 			nodeURL: "grpc://[fe80::1%25en0]:9090",
 			text:    "dial tcp [fe80::1%en0]:9090: connect: connection refused",
