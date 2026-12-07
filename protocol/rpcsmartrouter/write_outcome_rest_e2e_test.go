@@ -512,12 +512,24 @@ func TestRESTTransportEvidence(t *testing.T) {
 		{"a GOAWAY that closed the connection with the stream in flight", errors.New(`Post "https://node.example/": http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=ENHANCE_YOUR_CALM, debug=""`), copyMayHaveRun},
 		{"a stream reset to slow down", errors.New(`Post "https://node.example/": stream error: stream ID 3; ENHANCE_YOUR_CALM; received from peer`), copyMayHaveRun},
 		{"a throttle with no status", common.StatusCodeError429, copyMayHaveRun},
+		// A server answered with a redirect, then the redirect's dial was refused or its name did not
+		// resolve: that server had the write.
+		{"a refused dial after a redirect", fmt.Errorf("http request failed: %w: %w", routersession.ErrFailedAfterRedirect,
+			&net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}), copyMayHaveRun},
+		{"a DNS failure after a redirect", fmt.Errorf("http request failed: %w: %w", routersession.ErrFailedAfterRedirect,
+			&net.DNSError{Err: "no such host", Name: "node.example", IsNotFound: true}), copyMayHaveRun},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			protocolError := relaycore.RelayError{Err: c.err, RouterError: common.DetectConnectionError(c.err)}
 			require.Equal(t, c.want, restTransportEvidence(protocolError))
 		})
 	}
+	// JSON-RPC and Tendermint RPC read a copy that failed with no reply by its classification
+	// (protocolErrorEvidence): a refused dial is not sent, unless it was a redirect's.
+	refused := &net.OpError{Op: "dial", Net: "tcp", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}
+	require.Equal(t, copyNotSent, protocolErrorEvidence(relaycore.RelayError{Err: refused, RouterError: common.RouterErrorConnectionRefused}))
+	afterRedirect := fmt.Errorf("http request failed: %w: %w", routersession.ErrFailedAfterRedirect, refused)
+	require.Equal(t, copyMayHaveRun, protocolErrorEvidence(relaycore.RelayError{Err: afterRedirect, RouterError: common.RouterErrorConnectionRefused}))
 }
 
 // retryAfterUpstream answers every request with status, body and a Retry-After of 7 seconds, and
@@ -762,6 +774,60 @@ func TestReadRESTWriteCopy(t *testing.T) {
 			if answer == notTheNodesAnswer {
 				require.Equal(t, c.wantEvidence, evidence)
 			}
+		})
+	}
+}
+
+// redirectingUpstream answers every request with status and a Location of location, and counts the
+// requests: a server that received the write and sent the client on.
+func redirectingUpstream(t *testing.T, status int, location string, arrivals *atomic.Int32) string {
+	t.Helper()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		arrivals.Add(1)
+		w.Header().Set("Location", location)
+		w.WriteHeader(status)
+	}))
+	t.Cleanup(upstream.Close)
+	return upstream.URL
+}
+
+// A copy whose server received the write and answered with a redirect, and whose next hop then failed
+// to connect, may have run: the dial that failed was the redirect's, not the request's (MAG-5256). Go's
+// client follows a 303 (as a GET) and a 307 or 308 (with the body), so the error the relay ends with
+// is a refused dial, the same error as a copy that never left the router. Every copy so: the outcome
+// is unknown, never "not sent", on REST, JSON-RPC and Tendermint RPC alike.
+func TestWrite_ARedirectThenAFailedDialMayHaveRun(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	shortWriteBudget(t)
+	for _, c := range []struct {
+		name    string
+		iface   failedReplyInterface
+		status  int
+		unknown func(t *testing.T, read failedReplyClientRead)
+	}{
+		{"rest: every copy 303", restWrite, http.StatusSeeOther, requireRESTUnknownWrite},
+		{"rest: every copy 307", restWrite, http.StatusTemporaryRedirect, requireRESTUnknownWrite},
+		{"jsonrpc: every copy 307", evmWrite, http.StatusTemporaryRedirect, func(t *testing.T, read failedReplyClientRead) {
+			requireUnknownWrite(t, read, `77`, evmRawTxKeccak(t))
+		}},
+		{"jsonrpc: every copy 303", evmWrite, http.StatusSeeOther, func(t *testing.T, read failedReplyClientRead) {
+			requireUnknownWrite(t, read, `77`, evmRawTxKeccak(t))
+		}},
+		{"tendermintrpc: every copy 307", tendermintPostWrite, http.StatusTemporaryRedirect, func(t *testing.T, read failedReplyClientRead) {
+			requireUnknownWrite(t, read, `77`, "")
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dead := refusingUpstream(t) + "/moved"
+			var first, second atomic.Int32
+			read := startFailedReplyRouter(t, c.iface,
+				redirectingUpstream(t, c.status, dead, &first), redirectingUpstream(t, c.status, dead, &second))()
+			require.NotEqual(t, writeOutcomeNotSent, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME), "body=%s", read.body)
+			c.unknown(t, read)
+			require.EqualValues(t, 1, first.Load(), "the first server received the write")
+			require.EqualValues(t, 1, second.Load(), "the second server received the write")
 		})
 	}
 }

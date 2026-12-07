@@ -368,9 +368,10 @@ func protocolErrorEvidence(protocolError relaycore.RelayError) copyEvidence {
 	if errors.As(protocolError.Err, &httpErr) {
 		return statusEvidence(httpErr.StatusCode)
 	}
-	if errors.Is(protocolError.Err, common.StatusCodeError429) {
+	if errors.Is(protocolError.Err, common.StatusCodeError429) || errors.Is(protocolError.Err, routersession.ErrFailedAfterRedirect) {
 		// A throttle with no status to read (a WebSocket handshake's 429, a gRPC RESOURCE_EXHAUSTED):
-		// as a 429 under a status, it does not prove the node did not run the transaction.
+		// as a 429 under a status, it does not prove the node did not run the transaction. Nor does a
+		// failure after a redirect, whatever it was: the server that sent the redirect had the write.
 		return copyMayHaveRun
 	}
 	// The transport's own rate refusal on a stream the server never received: Go's "Transport
@@ -399,14 +400,15 @@ func protocolErrorEvidence(protocolError relaycore.RelayError) copyEvidence {
 //     common.DetectConnectionError reads it from the transport's own error, never from a node's
 //     reply, as a rate refusal that did not reach the node, the proof protocolErrorEvidence takes.
 //
-// Anything else may have run: a throttle with no status to read, a timeout, a cut connection, a
-// stream reset or a GOAWAY that closed the connection with the stream in flight, and an error
-// classified from its text alone, such as "connection refused" with no dial behind it or a network
-// unreachable on a connection that was already open. A JSON-RPC write still reads its copies by
-// protocolErrorEvidence.
+// Anything else may have run: a throttle with no status to read, any failure after a redirect (the
+// server that sent it had the write; routersession.ErrFailedAfterRedirect), a timeout, a cut
+// connection, a stream reset or a GOAWAY that closed the connection with the stream in flight, and
+// an error classified from its text alone, such as "connection refused" with no dial behind it or
+// a network unreachable on a connection that was already open. A JSON-RPC write still reads its
+// copies by protocolErrorEvidence.
 func restTransportEvidence(protocolError relaycore.RelayError) copyEvidence {
 	err := protocolError.Err
-	if errors.Is(err, common.StatusCodeError429) {
+	if errors.Is(err, common.StatusCodeError429) || errors.Is(err, routersession.ErrFailedAfterRedirect) {
 		return copyMayHaveRun
 	}
 	if requestNeverSent(err) || writeCopyNotSent(err) {

@@ -630,6 +630,33 @@ var ErrTypeLookupFailed = errors.New("this node's lookup of a type the request n
 // send time finds the rest, and then nothing was sent to the node (MAG-5676).
 var ErrGRPCRequestNotValidJSON = errors.New("the request message is not valid JSON for the method")
 
+// ErrFailedAfterRedirect marks a request that a server received and answered with a redirect, whose
+// next hop then failed: Go's client follows a 301, 302, 303, 307 or 308 itself, and the error it
+// returns is the failed hop's. A refused dial on that hop reads the same as a request that never left
+// the router, so this mark says a server had it: a write so failed may have run (MAG-5256).
+var ErrFailedAfterRedirect = errors.New("a server answered the request with a redirect, and the next hop failed")
+
+// failedAfterRedirect reports whether err, which sending req returned, is a later hop's: the
+// *url.Error Go's client returns names the URL of the request that failed, written as the client
+// writes it (urlInClientError), and a redirect's URL is not req's own. A redirect to req's own URL
+// cannot be told apart, and reads as req's.
+func failedAfterRedirect(req *http.Request, err error) bool {
+	var urlErr *url.Error
+	if req == nil || req.URL == nil || !errors.As(err, &urlErr) {
+		return false
+	}
+	return urlErr.URL != urlInClientError(req.URL)
+}
+
+// urlInClientError is u as net/http's client writes it into the *url.Error it returns: u.String(),
+// with a password replaced by "***".
+func urlInClientError(u *url.URL) string {
+	if _, passwordSet := u.User.Password(); passwordSet {
+		return strings.Replace(u.String(), u.User.String()+"@", u.User.Username()+":***@", 1)
+	}
+	return u.String()
+}
+
 // RequestNeverSent reports whether err is an attempt the router gave up on before the request reached
 // the node: a JSON gRPC request this node gave no method definition for (ErrNoMethodDescriptor), one
 // whose type lookup this node failed (ErrTypeLookupFailed), or one that is not JSON the method's
@@ -1089,6 +1116,9 @@ func (h *HTTPDirectRPCConnection) do(
 
 	resp, err := h.client.Do(req)
 	if err != nil {
+		if failedAfterRedirect(req, err) {
+			return nil, fmt.Errorf("http request failed: %w: %w", ErrFailedAfterRedirect, err)
+		}
 		return nil, fmt.Errorf("http request failed: %w", err)
 	}
 	defer resp.Body.Close()

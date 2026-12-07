@@ -2020,11 +2020,12 @@ func graphQLWriteCopyThrottled(message chainlib.ChainMessageForSend, statusCode 
 // writeCopyNotSent reports whether the router's own transport proves that no byte of a write copy
 // left it (Part I R-L "not sent"): its dialer failed before a connection opened. The name did not
 // resolve, the connection was refused, the network or the host was unreachable, or a proxy's dial
-// failed. Never a timeout, since a timed-out dial and a timed-out reply read the same, and never
-// reply text, since a node's body can say anything.
+// failed. Never a timeout, since a timed-out dial and a timed-out reply read the same, never reply
+// text, since a node's body can say anything, and never a dial after a redirect
+// (routersession.ErrFailedAfterRedirect): the server that sent the redirect had the write.
 func writeCopyNotSent(err error) bool {
 	var netErr net.Error
-	if err == nil || (errors.As(err, &netErr) && netErr.Timeout()) {
+	if err == nil || errors.Is(err, routersession.ErrFailedAfterRedirect) || (errors.As(err, &netErr) && netErr.Timeout()) {
 		return false
 	}
 	var opErr *net.OpError
