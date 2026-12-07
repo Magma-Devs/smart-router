@@ -107,6 +107,24 @@ func configuredBasePath(baseURL *url.URL) (path, rawPath string) {
 	return path, rawPath
 }
 
+// NodeURLWithInternalPath is the url a node url serves a spec's internal path on, when the node url
+// declares none: internalPath under the node url's own path, one slash between them, and the node
+// url's query after the whole path, as JoinURLPath joins a request path. The relays' endpoint list
+// and the chain router's per-path proxies both build it here, so a provider is relayed on the url it
+// was checked on (MAG-5259). Appending the path as text put it inside a node url's query
+// (".../KEY?network=mainnet/api/v3") or after its trailing slash (".../KEY//rpc/v0_8"). A node url
+// with no host to put a path under (a gRPC host:port) gets internalPath appended as text, as before.
+func NodeURLWithInternalPath(nodeURL, internalPath string) string {
+	if parsed, err := url.Parse(nodeURL); err != nil || parsed.Host == "" {
+		return nodeURL + internalPath
+	}
+	joined, err := JoinURLPath(nodeURL, internalPath)
+	if err != nil {
+		return nodeURL + internalPath
+	}
+	return joined
+}
+
 // CollapseLeadingSlashes is path with its leading slashes, however many, made one: "//x" and "x"
 // are "/x". The REST listener and parser read a client's path with one leading slash.
 func CollapseLeadingSlashes(path string) string {

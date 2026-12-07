@@ -476,3 +476,40 @@ func TestResolveDotSegments(t *testing.T) {
 		require.Equal(t, want, ResolveDotSegments(path), path)
 	}
 }
+
+// TestNodeURLWithInternalPath pins the url an internal path is served on when the node url declares
+// none (MAG-5259): the path under the node url's own path with one slash, the node url's query after
+// the whole path, and the request path then joined under it. Text appending put the path inside the
+// query or after a trailing slash.
+func TestNodeURLWithInternalPath(t *testing.T) {
+	for _, tc := range []struct {
+		name, nodeURL, internalPath, want string
+	}{
+		{"a bare host", "https://ton.example", "/api/v3", "https://ton.example/api/v3"},
+		{"a url path", "https://ton.example/api", "/v3", "https://ton.example/api/v3"},
+		{"a query stays on the url, after the path", "https://h.example/gw/KEY?network=mainnet", "/api/v3", "https://h.example/gw/KEY/api/v3?network=mainnet"},
+		{"a trailing slash is one slash", "https://h.example/gw/KEY/", "/rpc/v0_8", "https://h.example/gw/KEY/rpc/v0_8"},
+		{"a host with a trailing slash", "https://avax.example/", "/C/rpc", "https://avax.example/C/rpc"},
+		{"a trailing slash and a query", "https://h.example/gw/KEY/?network=mainnet", "/ext/bc/C/rpc", "https://h.example/gw/KEY/ext/bc/C/rpc?network=mainnet"},
+		{"the url's escapes as net/http sends them", "https://h.example/gw/KEY%2F", "/api/v3", "https://h.example/gw/KEY%2F/api/v3"},
+		{"a websocket url", "wss://h.example/gw/KEY?network=mainnet", "/ws/rpc/v0_8", "wss://h.example/gw/KEY/ws/rpc/v0_8?network=mainnet"},
+		{"a gRPC host:port has no path to join under", "grpc.example:9090", "/x", "grpc.example:9090/x"},
+		{"a gRPC ip:port has no path to join under", "127.0.0.1:9090", "/x", "127.0.0.1:9090/x"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, NodeURLWithInternalPath(tc.nodeURL, tc.internalPath))
+		})
+	}
+
+	t.Run("a request under the generated url keeps the path and the query apart", func(t *testing.T) {
+		generated := NodeUrl{
+			Url:        NodeURLWithInternalPath("https://h.example/gw/KEY?network=mainnet", "/api/v3"),
+			AuthConfig: AuthConfig{AuthQuery: "apikey=OPERATOR"},
+		}
+		got, err := generated.RequestURL("/masterchainInfo")
+		require.NoError(t, err)
+		sent, err := url.Parse(generated.AuthConfig.AddAuthPath(got))
+		require.NoError(t, err)
+		assert.Equal(t, "/gw/KEY/api/v3/masterchainInfo?network=mainnet&apikey=OPERATOR", sent.RequestURI())
+	})
+}
