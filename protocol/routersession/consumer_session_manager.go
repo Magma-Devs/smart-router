@@ -3792,9 +3792,8 @@ func (csm *ConsumerSessionManager) providerBlockHolding(provider *ConsumerSessio
 // ignoreProvidersBelowRequiredBlock sets aside, for one pick, every primary and backup known to
 // be below the block the request names (GetSessionsOptions.RequiredBlock, providerBlockHolding),
 // so the pick goes to a provider that holds it. It is a preference, never an exclusion: when that
-// pick comes back short, the caller lets them back in (allowBelowBlock), and the
-// emergency steps never apply it. A request that names no block is left alone. csm.lock must be
-// held.
+// pick comes back short, the caller lets them back in (allowBelowBlock), and the emergency steps
+// never apply it. A request that names no block is left alone. csm.lock must be held.
 func (csm *ConsumerSessionManager) ignoreProvidersBelowRequiredBlock(ctx context.Context, ignoredProviders *ignoredProviders) {
 	if ignoredProviders.requiredBlock <= 0 || ignoredProviders.belowBlockAllowed {
 		return
@@ -3834,9 +3833,9 @@ func (ignoredProviders *ignoredProviders) allowBelowBlock() {
 
 // topUpBelowBlock runs one pick with the providers below the requested block set aside. When that
 // pick found some providers but fewer than wanted, it fills the rest with them let back in, so the
-// holders are always chosen first; a cross-validated request is not filled (mayFillBelowBlock). A pick that found none is
-// returned as it is: the caller tries the next tier's holders before anyone below the block
-// (getSessionWithProviderOrError).
+// holders are always chosen first; a cross-validated request is not filled (mayFillBelowBlock). A
+// pick that found none is returned as it is: the caller tries the next tier's holders before anyone
+// below the block (getSessionWithProviderOrError).
 func (csm *ConsumerSessionManager) topUpBelowBlock(ctx context.Context, ignoredProviders *ignoredProviders, wanted int, pick func(wanted int) (SessionWithProviderMap, error)) (SessionWithProviderMap, error) {
 	first, err := pick(wanted)
 	if err != nil || len(first) == 0 || len(first) >= wanted || !ignoredProviders.mayFillBelowBlock() {

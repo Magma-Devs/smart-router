@@ -3,6 +3,7 @@ package routersession
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -199,5 +200,79 @@ func TestRequiredBlock_CrossValidationNeverVotesFromBelowTheBlock(t *testing.T) 
 		require.NoError(t, err)
 		require.Len(t, sessions, 3)
 		require.NotContains(t, sessions, "behind")
+	})
+}
+
+// The backup pick resets the ignored set when its epoch is behind the manager's, which forgets
+// every provider set aside. The preference is applied again after that reset, so a backup below
+// the block is not handed out by that pick. Letting it back in is the caller's step
+// (getSessionWithProviderOrError), not a side effect of the reset.
+func TestBackupTier_RequiredBlockSetsAsideAgainAfterItsEpochReset(t *testing.T) {
+	csm := requiredBlockCSM(t, []knownProvider{{"behind", behindBlock, 0}}, []knownProvider{{"backup-behind", behindBlock, 0}})
+	ignored := &ignoredProviders{
+		providers:             map[string]struct{}{},
+		triedByThisRequest:    map[string]struct{}{},
+		currentEpoch:          csm.atomicReadCurrentEpoch() - 1,
+		requiredBlock:         requiredBlock,
+		requiredBlockFreshFor: tipFreshFor,
+	}
+	sessions, err := csm.getValidConsumerSessionsWithProviderFromBackupProviderList(context.Background(), 1, ignored, cuForFirstRequest, requiredBlock, "", nil, nil, 0, NewUsedProviders(nil))
+	require.Error(t, err, "a backup below the block was handed out after the epoch reset")
+	require.Empty(t, sessions)
+	require.Contains(t, ignored.providers, "backup-behind")
+}
+
+// providerBlockHolding reads every url of a provider: one url at or above the block is enough to
+// hold it, and the provider is below the block only when every url has a recent tip below it.
+func TestProviderBlockHolding_ReadsEveryURL(t *testing.T) {
+	csm := requiredBlockCSM(t, nil, nil)
+	info := csm.RPCEndpoint()
+	now := time.Now()
+	fresh := func(block int64) *endpointtip.Tip { return &endpointtip.Tip{Block: block, ObservedAt: now} }
+	old := func(block int64) *endpointtip.Tip {
+		return &endpointtip.Tip{Block: block, ObservedAt: now.Add(-2 * tipFreshFor)}
+	}
+	for _, tc := range []struct {
+		name string
+		urls []*endpointtip.Tip // nil: the url has no tip
+		cv   bool
+		want blockHolding
+	}{
+		{"one url at the block, one below", []*endpointtip.Tip{fresh(behindBlock), fresh(requiredBlock)}, false, holdingYes},
+		{"one url above the block, one with no tip", []*endpointtip.Tip{nil, fresh(requiredBlock + 5)}, false, holdingYes},
+		{"every url recently below", []*endpointtip.Tip{fresh(behindBlock), fresh(behindBlock)}, false, holdingBelow},
+		{"one url recently below, one with no tip", []*endpointtip.Tip{fresh(behindBlock), nil}, false, holdingUnknown},
+		{"one url recently below, one whose tip is old", []*endpointtip.Tip{fresh(behindBlock), old(behindBlock)}, false, holdingUnknown},
+		{"no url has a tip", []*endpointtip.Tip{nil, nil}, false, holdingUnknown},
+		{"an old tip at the block still holds it", []*endpointtip.Tip{old(requiredBlock)}, false, holdingYes},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tips := map[string]endpointtip.Tip{}
+			provider := &ConsumerSessionsWithProvider{PublicAddress: "multi-url"}
+			for i, tip := range tc.urls {
+				url := fmt.Sprintf("http://url-%d", i)
+				provider.Endpoints = append(provider.Endpoints, &Endpoint{NetworkAddress: url, Enabled: true})
+				if tip != nil {
+					tips[endpointtip.Key(info.ChainID, info.ApiInterface, url)] = *tip
+				}
+			}
+			saved := endpointTipFor
+			endpointTipFor = func(_ string, key string) (endpointtip.Tip, bool) {
+				tip, ok := tips[key]
+				return tip, ok
+			}
+			t.Cleanup(func() { endpointTipFor = saved })
+			require.Equal(t, tc.want, csm.providerBlockHolding(provider, requiredBlock, tipFreshFor, tc.cv, now))
+		})
+	}
+
+	t.Run("no recent tip: the last known block counts for cross-validation only", func(t *testing.T) {
+		provider := &ConsumerSessionsWithProvider{PublicAddress: "multi-url", Endpoints: []*Endpoint{{NetworkAddress: "http://url-0", Enabled: true}}}
+		saved := endpointTipFor
+		endpointTipFor = func(string, string) (endpointtip.Tip, bool) { return endpointtip.Tip{}, false }
+		t.Cleanup(func() { endpointTipFor = saved })
+		knowsBlock(t, csm, "multi-url", behindBlock)
+		require.Equal(t, holdingUnknown, csm.providerBlockHolding(provider, requiredBlock, tipFreshFor, false, now))
+		require.Equal(t, holdingBelow, csm.providerBlockHolding(provider, requiredBlock, tipFreshFor, true, now))
 	})
 }
