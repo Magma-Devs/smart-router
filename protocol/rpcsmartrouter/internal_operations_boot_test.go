@@ -40,6 +40,8 @@ const (
 	// internalOpsUndescribedMethod is a method the test's node serves and its reflection does not
 	// describe: it answers NotFound for the service.
 	internalOpsUndescribedMethod = "routertest.reflected.v1.Query/Get"
+	// internalOpsUndescribedService is internalOpsUndescribedMethod's service.
+	internalOpsUndescribedService = "routertest.reflected.v1.Query"
 	// internalOpsRefusedMethod is a method the test's node serves and whose lookup its reflection
 	// fails with UNAVAILABLE.
 	internalOpsRefusedMethod = "routertest.reflected.v1.Tx/Broadcast"
@@ -80,28 +82,40 @@ func internalOpsSpecFile(t *testing.T, chain string) string {
 }
 
 // txLookupUnavailable is a reflection stream that ends with UNAVAILABLE when it is asked for a
-// symbol of routertest.reflected.v1.Tx.
-type txLookupUnavailable struct{ grpc.ServerStream }
+// symbol of routertest.reflected.v1.Tx, and counts the lookups of internalOpsUndescribedService's
+// symbols it is asked for (which reflection answers NotFound). It answers the service list.
+type txLookupUnavailable struct {
+	grpc.ServerStream
+	undescribedLookups *atomic.Int32
+}
 
 func (s txLookupUnavailable) RecvMsg(m any) error {
 	if err := s.ServerStream.RecvMsg(m); err != nil {
 		return err
 	}
-	if request, isRequest := m.(*reflectionv1.ServerReflectionRequest); isRequest &&
-		strings.HasPrefix(request.GetFileContainingSymbol(), "routertest.reflected.v1.Tx") {
+	request, isRequest := m.(*reflectionv1.ServerReflectionRequest)
+	if !isRequest {
+		return nil
+	}
+	symbol := request.GetFileContainingSymbol()
+	if strings.HasPrefix(symbol, "routertest.reflected.v1.Tx") {
 		return status.Error(codes.Unavailable, "reflection is down")
+	}
+	if strings.HasPrefix(symbol, internalOpsUndescribedService) {
+		s.undescribedLookups.Add(1)
 	}
 	return nil
 }
 
 // startInternalOpsNode starts a node of internalOpsSpecFile's chain, dialed as a grpc:// url. Its
 // block method answers blockNodeHeight; every other method answers an empty reply, and
-// clientCalls counts the requests whose body is heldCheckMarker. Its reflection describes the
-// block service alone: it answers NotFound for routertest.reflected.v1.Query, and fails every
+// clientCalls counts the requests whose body is heldCheckMarker. Its reflection answers its
+// service list and describes the block service alone: it answers NotFound for
+// routertest.reflected.v1.Query, counting those lookups in undescribedLookups, and fails every
 // lookup of routertest.reflected.v1.Tx with UNAVAILABLE.
-func startInternalOpsNode(t *testing.T) (nodeURL common.NodeUrl, clientCalls *atomic.Int32) {
+func startInternalOpsNode(t *testing.T) (nodeURL common.NodeUrl, clientCalls, undescribedLookups *atomic.Int32) {
 	t.Helper()
-	clientCalls = &atomic.Int32{}
+	clientCalls, undescribedLookups = &atomic.Int32{}, &atomic.Int32{}
 	file := blockFile(t)
 	reply := file.Messages().ByName("GetLatestBlockResponse")
 	server := grpc.NewServer(
@@ -119,7 +133,7 @@ func startInternalOpsNode(t *testing.T) (nodeURL common.NodeUrl, clientCalls *at
 			if info.FullMethod != reflectionv1.ServerReflection_ServerReflectionInfo_FullMethodName {
 				return next(srv, ss)
 			}
-			return next(srv, txLookupUnavailable{ServerStream: ss})
+			return next(srv, txLookupUnavailable{ServerStream: ss, undescribedLookups: undescribedLookups})
 		}),
 	)
 	server.RegisterService(&grpc.ServiceDesc{
@@ -148,7 +162,7 @@ func startInternalOpsNode(t *testing.T) (nodeURL common.NodeUrl, clientCalls *at
 	t.Cleanup(server.Stop)
 	// The connection's resolver remembers what the node does not describe for one reflection-timeout,
 	// which outlasts the boot test below.
-	return common.NodeUrl{Url: "grpc://" + listener.Addr().String(), GrpcConfig: common.GrpcConfig{AllowInsecure: true, ReflectionTimeout: 20 * time.Second}}, clientCalls
+	return common.NodeUrl{Url: "grpc://" + listener.Addr().String(), GrpcConfig: common.GrpcConfig{AllowInsecure: true, ReflectionTimeout: 20 * time.Second}}, clientCalls, undescribedLookups
 }
 
 // callBinary sends a client's request for method through the router's gRPC listener, as its wire
@@ -165,17 +179,21 @@ func callBinary(t *testing.T, server *RPCSmartRouterServer, method string) error
 }
 
 // MAG-4563, through a booted router: the hookups CreateSmartRouterEndpoint makes reach the
-// counters. Against a real gRPC node with server reflection:
+// counters, and a reflection session is failed when a request it sent the node returned an error,
+// the node's NotFound for a name included. Against a real gRPC node with server reflection, which
+// answers its service list every time:
 //   - the warm-up sweep counts as a successful reflection operation;
-//   - a lookup by the chain's subscription stream pool counts as one reflection operation;
+//   - a lookup by the chain's subscription stream pool of a service the node does not describe
+//     counts as one failed reflection operation;
 //   - a client request whose method the node's reflection answers NotFound for is one unread block,
-//     not_in_snapshot, and its snapshot's lookup of the method is one successful reflection
-//     operation: the node answered;
-//   - a client request whose method's lookup the node fails is one unread block,
-//     upstream_lookup_failed, and its snapshot's lookup is one failed reflection operation. The
-//     request is still served: a binary body goes to the node without a definition. It is one
-//     client request, not a failed one, and the failed lookup inside it moves no client failure
-//     counter.
+//     not_in_snapshot, and its snapshot's lookup of the method is one failed reflection operation;
+//   - a client request whose method's lookup the node fails (UNAVAILABLE) is one unread block,
+//     upstream_lookup_failed, and its snapshot's lookup is one failed reflection operation.
+//
+// Both requests are still served: a binary body goes to the node without a definition. Each is one
+// client request, not a failed one, and the failed lookup inside it moves no client failure
+// counter. not_in_snapshot is what tells a client asking for a method no node describes from a node
+// whose reflection fails: both are failed reflection operations.
 //
 // A served binary request also starts a lookup of its method's service by the connection's
 // resolver, in the background (grpcMethodIsServerStreaming). The test has the resolver learn first
@@ -183,7 +201,7 @@ func callBinary(t *testing.T, server *RPCSmartRouterServer, method string) error
 // the node nothing, and the counts across each request are its snapshot's lookup alone.
 func TestBoot_InternalOperationsAndUnreadBlocksAreCounted_MAG4563(t *testing.T) {
 	chain := fmt.Sprintf("GRPCOPS%d", internalOpsRuns.Add(1))
-	node, clientCalls := startInternalOpsNode(t)
+	node, clientCalls, undescribedLookups := startInternalOpsNode(t)
 	server := bootEndpoint(t, chain, spectypes.APIInterfaceGrpc, internalOpsSpecFile(t, chain), []*routersession.RPCStaticProviderEndpoint{
 		{Name: "internal-ops", ChainID: chain, ApiInterface: spectypes.APIInterfaceGrpc, NodeUrls: []common.NodeUrl{node}},
 	}, nil, nil)
@@ -225,23 +243,27 @@ func TestBoot_InternalOperationsAndUnreadBlocksAreCounted_MAG4563(t *testing.T) 
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = pool.Close() })
 	succeeded, failed := reflectionOps("success"), reflectionOps("failed")
-	_, err = channel.GetMethodDescriptor(ctx, "routertest.reflected.v1.Query", "Get")
+	asked := undescribedLookups.Load()
+	_, err = channel.GetMethodDescriptor(ctx, internalOpsUndescribedService, "Get")
 	require.Error(t, err, "premise: the node does not describe the service")
-	require.Equal(t, succeeded+1, reflectionOps("success"), "the pool's lookup is one operation, which the node answered")
-	require.Equal(t, failed, reflectionOps("failed"))
+	require.Greater(t, undescribedLookups.Load(), asked, "premise: the pool asked the node for the service")
+	require.Equal(t, failed+1, reflectionOps("failed"), "the pool's lookup is one operation, failed by the node's NotFound")
+	require.Equal(t, succeeded, reflectionOps("success"))
 
 	// The connection's resolver learns the node describes neither service: one lookup, which the
 	// node answered NotFound. Its service list, read by the warm-up, leaves both out, and after one
 	// lookup of a service it leaves out the resolver answers the rest from it (rememberedNotDescribed).
 	succeeded, failed = reflectionOps("success"), reflectionOps("failed")
+	asked = undescribedLookups.Load()
 	_, err = connectionAt(t, server, node.Url).ResolveMethodDescriptor(ctx, internalOpsUndescribedMethod)
 	require.Error(t, err, "premise: the node does not describe the service")
-	require.Equal(t, succeeded+1, reflectionOps("success"), "the resolver's lookup is one operation, which the node answered")
-	require.Equal(t, failed, reflectionOps("failed"))
+	require.Greater(t, undescribedLookups.Load(), asked, "premise: the resolver asked the node for the service")
+	require.Equal(t, failed+1, reflectionOps("failed"), "the resolver's lookup is one operation, failed by the node's NotFound")
+	require.Equal(t, succeeded, reflectionOps("success"))
 	_, err = connectionAt(t, server, node.Url).ResolveMethodDescriptor(ctx, internalOpsRefusedMethod)
 	require.Error(t, err, "premise: answered from the resolver's memory")
-	require.Equal(t, succeeded+1, reflectionOps("success"), "premise: the resolver answers from its memory, sending the node nothing")
-	require.Equal(t, failed, reflectionOps("failed"))
+	require.Equal(t, failed+1, reflectionOps("failed"), "premise: the resolver answers from its memory, sending the node nothing")
+	require.Equal(t, succeeded, reflectionOps("success"))
 
 	captured := captureCountedErrors(t)
 	requests, requestsFailed := gatherCounter(t, "smartrouter_customer_requests_total", byChain), gatherCounter(t, "smartrouter_customer_requests_failed_total", byChain)
@@ -249,14 +271,16 @@ func TestBoot_InternalOperationsAndUnreadBlocksAreCounted_MAG4563(t *testing.T) 
 	// (c) A client request for a method the node's reflection answers NotFound for.
 	before := unreadByReason()
 	succeeded, failed = reflectionOps("success"), reflectionOps("failed")
+	asked = undescribedLookups.Load()
 	require.NoError(t, callBinary(t, server, internalOpsUndescribedMethod), "served without a definition")
 	require.Equal(t, int32(1), clientCalls.Load())
 	after := unreadByReason()
 	require.Equal(t, before[dyncodec.UnreadBlockNotInSnapshot]+1, after[dyncodec.UnreadBlockNotInSnapshot], "one unread block, not in the snapshot")
 	require.Equal(t, before[dyncodec.UnreadBlockNoSnapshot], after[dyncodec.UnreadBlockNoSnapshot])
 	require.Equal(t, before[dyncodec.UnreadBlockUpstreamLookupFailed], after[dyncodec.UnreadBlockUpstreamLookupFailed])
-	require.Equal(t, succeeded+1, reflectionOps("success"), "the snapshot's lookup of the method is one operation, which the node answered NotFound")
-	require.Equal(t, failed, reflectionOps("failed"), "an answered NotFound is no failed operation")
+	require.Greater(t, undescribedLookups.Load(), asked, "premise: the snapshot asked the node for the method")
+	require.Equal(t, failed+1, reflectionOps("failed"), "the snapshot's lookup of the method is one operation, failed by the node's NotFound")
+	require.Equal(t, succeeded, reflectionOps("success"))
 
 	// (d) A client request for a method whose lookup the node fails.
 	before = unreadByReason()

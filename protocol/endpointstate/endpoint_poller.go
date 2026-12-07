@@ -45,7 +45,8 @@ type EndpointPoller struct {
 	// the internal-operations counter (MAG-4563). Called from sendRawRequest — the single
 	// transport chokepoint all three request paths funnel through — so it counts requests that
 	// went out to the transport, failed ones included, never poll ticks that returned early or
-	// were gated away.
+	// were gated away. One exception, a gRPC poll that never went out and is counted all the
+	// same: see sendRawRequest.
 	// Nil in standalone/test use.
 	onTrackerRequest func(kind string, err error)
 
@@ -520,6 +521,12 @@ func (ecf *EndpointPoller) sendRawRequest(ctx context.Context, requestData []byt
 	// A gRPC poll the router could not build, for want of a method definition no provider of the
 	// chain has given, never left the router (routersession.ErrNoMethodDescriptor): the node was
 	// asked nothing, so it is not counted either (MAG-5134).
+	//
+	// The exception: a gRPC poll whose own context ended while it waited for its method definition
+	// ("gRPC descriptor lookup outlived the relay", MAG-2860) never left the router either, but is
+	// counted, as failed. Its error keeps the context's, without ErrNoMethodDescriptor, so that a
+	// relay the router ended keeps its cancellation, and routersession.RequestNeverSent does not
+	// read it as never sent either; nothing here tells it from a send its deadline ended.
 	if ecf.onTrackerRequest != nil {
 		defer func() {
 			if errors.Is(err, routersession.ErrNoMethodDescriptor) {

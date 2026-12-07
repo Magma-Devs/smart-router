@@ -182,12 +182,6 @@ func grpcRetryDelayFromMD(md map[string][]string) time.Duration {
 	return 0
 }
 
-// GRPCRetryDelay is the delay an upstream attached to a gRPC failure's metadata
-// (grpc-retry-pushback-ms, or retry-after), read as RateLimitFromGRPC reads it; 0 when it named none.
-func GRPCRetryDelay(md map[string][]string) time.Duration {
-	return grpcRetryDelayFromMD(md)
-}
-
 // WithRetryAfter enriches a rate-limit error with the upstream's Retry-After, if it sent one.
 //
 // Any other error passes through untouched, so call sites can apply it unconditionally to

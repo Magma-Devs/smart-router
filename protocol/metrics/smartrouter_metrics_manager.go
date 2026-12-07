@@ -414,10 +414,12 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 	// requests (a poll can send more than one, and a Solana-family block fetch sends one per slot
 	// it steps back over), and reflection, the gRPC method-definition sessions of the router's
 	// connections and stream pools (the warm-up sweep, snapshot reads, lookups of names a snapshot
-	// lacks, and on-demand definition lookups), each counted once it tried to open a stream. The
-	// two operations decide failed by their own rules: a tracker request whose send returned an
-	// error, a node's error status included; a reflection session with a request the node left
-	// unanswered (routersession's reflectionFailure). The router's other own traffic is not here:
+	// lacks, and on-demand definition lookups), each counted once it tried to open a stream. One
+	// rule decides outcome for every operation: failed is a request that returned an error, a
+	// node's error status included (for reflection, a session one of whose requests did, the
+	// node's NotFound for a name included), success one that returned none. The one exception is
+	// a hybrid url's node that serves no reflection, which fails no reflection session its
+	// protoset answered for. The router's other own traffic is not here:
 	// the relays monitor's health relay (counted with client relays), boot verification and its
 	// re-verification, subscription restores, and verification's own reflection. It replaces
 	// rpc_endpoint_tracker_requests_total, which is still emitted for one release so dashboards
@@ -1695,7 +1697,8 @@ func (m *SmartRouterMetricsManager) RecordTrackerGateSkip(spec, apiInterface, en
 // Counted at the transport chokepoint (EndpointPoller.sendRawRequest), so it reflects requests
 // that went out to the transport, failed ones included — not poll ticks. A tick suppressed by the relay traffic gate
 // sends nothing and is therefore not counted, which is the point: this is the series that
-// makes a traffic reduction provable.
+// makes a traffic reduction provable. One exception: a gRPC poll whose own context ended while
+// it waited for its method definition never went out, and is counted, as a failed request.
 func (m *SmartRouterMetricsManager) RecordTrackerRequest(spec, apiInterface, endpointID, kind string) {
 	if m == nil {
 		return

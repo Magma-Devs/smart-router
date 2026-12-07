@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jhump/protoreflect/grpcreflect"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -29,9 +30,8 @@ import (
 // The reflection observer feeds rpc_endpoint_internal_operations_total{operation="reflection"}
 // (MAG-4563): the reflection sessions the router tries on a node on its own behalf. A session that
 // sent the node nothing (a protoset answered, or the node's remembered service list did) is not
-// told. A session is told nil when the node answered every request it sent, a NotFound for a name
-// it asked for included (reflectionFailure), and the first request the node left unanswered
-// otherwise.
+// told. A session is told nil when no request it sent the node returned an error, and the first
+// error otherwise, the node's NotFound for a name it asked for included.
 
 // reflectionOutcomes records what a connection's reflection observer is told.
 type reflectionOutcomes struct {
@@ -99,9 +99,9 @@ func TestReflectionObserver_TheWarmUpIsOneOperation(t *testing.T) {
 // Each resolver lookup that tried the node is told once, with how it ended; the requests the
 // resolver answered from what it remembers sent the node nothing and are not told. Twenty services
 // the node does not list cost it one reflection stream (TestDescriptorResolver_ServicesTheNodeDoes
-// NotListCostOneLookupBetweenThem), so they are one operation, not twenty. The lookup named the
-// service and the node answered NotFound, so it succeeded: a client asking for a name its node does
-// not serve does not read as the node failing.
+// NotListCostOneLookupBetweenThem), so they are one operation, not twenty. That lookup asked the
+// node for the first of them, and the node's NotFound is an error, so it failed. A lookup that
+// found its service succeeded.
 func TestReflectionObserver_CountsTheLookupsThatTriedTheNode(t *testing.T) {
 	s := startSlowReflectionServer(t, 0)
 	g := newGRPCConnOverServer(t, s)
@@ -113,18 +113,19 @@ func TestReflectionObserver_CountsTheLookupsThatTriedTheNode(t *testing.T) {
 	}
 	succeeded, failed := outcomes.counts()
 	require.Equal(t, int32(1), s.reflectionStream.Load(), "reflection streams the node saw")
-	require.Equal(t, 1, succeeded, "one lookup tried the node, which answered that it does not describe the service")
-	require.Zero(t, failed)
+	require.Zero(t, succeeded)
+	require.Equal(t, 1, failed, "one lookup tried the node, which answered that it does not describe the service")
+	require.True(t, grpcreflect.IsElementNotFoundError(outcomes.first()), "the node's not-found for the service: %T %v", outcomes.first(), outcomes.first())
 
 	md, err := g.resolver.MethodDescriptor(context.Background(), "grpc.health.v1.Health", "Check")
 	require.NoError(t, err)
 	require.NotNil(t, md)
 	succeeded, failed = outcomes.counts()
-	require.Equal(t, 2, succeeded, "and a lookup that found the service")
-	require.Zero(t, failed)
+	require.Equal(t, 1, succeeded, "and a lookup that found the service")
+	require.Equal(t, 1, failed)
 }
 
-// A lookup the node did not answer is told as failed, with the node's error.
+// A lookup whose request returned an error is told as failed, with the error.
 func TestReflectionObserver_ALookupTheNodeDidNotAnswerFailed(t *testing.T) {
 	lis, streams := startFailingReflectionNode(t, 0)
 	g := directConnOver(t, lis)
@@ -159,8 +160,9 @@ func (s symbolLookupRefusal) RecvMsg(m any) error {
 }
 
 // The warm-up sweep is one operation, counted when it ends. A node that answers its service list
-// and refuses every service's lookup left the sweep with nothing cached and no snapshot: the
-// sweep failed, though its first request was answered (MAG-4563).
+// and refuses every service's lookup (RESOURCE_EXHAUSTED) returned errors to the sweep, which is
+// failed though its first request was answered, and left it with nothing cached and no snapshot
+// (MAG-4563).
 func TestReflectionObserver_AWarmUpWhoseLookupsTheNodeRefusedFailed(t *testing.T) {
 	refused := &atomic.Int32{}
 	lis := bufconn.Listen(1 << 20)
