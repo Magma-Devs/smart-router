@@ -1113,30 +1113,37 @@ JSON decoding keeps `"plain_text": []` apart from a missing key, and the merge k
 that imports the one that declares it (`ErrorsSection.DeclaresPlainText`): a child of an opted-in
 chain is opted in too, whatever its `inherit` says (PRD §2.1, revision 15), and can only name more
 methods. The validator refuses an entry that
-is not a `"VERB /path"` or that names no REST api the chain or an import declares
+is not `"VERB name"` (the verb, one space, then the api's name as the spec writes it, spaces
+included) or that names no REST api the chain or an import declares
 (`specvalidate.plainTextAPIs`): the list matches a read's method exactly, so a typo would leave the
 read it meant JSON-only.
 
-**Redirects: a GET or HEAD read follows its own site's, nothing else follows any** (Avi,
-2026-12-06). A REST GET or HEAD read follows a redirect to the configured url's own host or a
-subdomain of it (the hostname, the port ignored), http to https allowed and never https to http, up
-to ten hops (`routersession.RedirectsSameSite`). Arweave's gateway answers a read of `/{id}` by
-redirecting to a subdomain of its own, and only the site the operator configured may answer for it.
-Each followed hop carries the url's auth headers, as Go's client forwards them on a same-site hop,
-and its `auth-query`, which the router adds to the hop as to the first request. A redirect anywhere
-else is not followed: the url's headers would go with it. A write, a broadcast and a read of any
-other method follow no redirect: a read the spec does not mark stateful can still carry a
-transaction (a GraphQL mutation over REST, an unlisted broadcast), and following a redirect sends it
-somewhere the operator did not configure, sends it twice (a 307 or 308), or turns it into a GET
-without its body (a 302 or 303). A redirect the request did not follow ends the attempt with
-no answer (`routersession.ErrRedirectNotFollowed`, `NODE_URL_REFUSED`), on a write as on a read, so
-the write's outcome can read it; it is the upstream's answer, not a router protocol error
-(`isProtocolFailure`).
+**Redirects: a read follows its own site's, a write never** (Avi, 2026-12-06). A REST read follows a
+redirect to the configured url's own host or a subdomain of it (the hostname, the port ignored), http
+to https allowed and never https to http, up to ten hops (`routersession.RedirectsSameSite`).
+Arweave's gateway answers a read of `/{id}` by redirecting to a subdomain of its own, and only the
+site the operator configured may answer for it. A GET or HEAD read follows any such redirect. A read
+of another method (java-tron's HTTP API reads by POST) follows a 307 or 308 only, which Go sends
+again with its method and body; a 301, 302 or 303 would turn it into a GET without its body, another
+request, so it is not followed (`followsRedirect`). Each followed hop carries the url's auth headers,
+as Go's client forwards them on a same-site hop, and its `auth-query`, which the router adds to the
+hop as to the first request. A redirect anywhere else is not followed: the url's headers would go
+with it. A write or a broadcast follows none (`RedirectsNever`, from `RestMessage.IsRead` through
+`routersession.RESTRedirects`): following one sends the signed transaction again, somewhere the
+operator did not configure, or turns it into a GET. A redirect the request did not follow ends the
+attempt with no answer (`routersession.ErrRedirectNotFollowed`, `NODE_URL_REFUSED`), on a write as
+on a read, so the write's outcome can read it; it is the upstream's answer, not a router protocol
+error (`isProtocolFailure`). The checks (boot verification, the spec re-verifier, `smart-router
+health`, `smart-router test`) send through chainlib's REST proxy with the same policy, so a url that
+redirects off-site fails its checks as it fails its relays.
 
-**A read fault counts against a provider only once another provider answered the same request.** A 2xx that is not the node's
-answer and a redirect not followed are held in the request's `readFaultHolder`, as a GraphQL read's errors-document
-fault is (MAG-5417): the strike counts only once another provider answered the same request, and not
-at all when none did. The read is still retried, and the provider's score still takes the failure.
+**A read fault's endpoint strike counts only once another provider answered the same request.** A
+2xx that is not the node's answer and a redirect not followed are held in the request's
+`readFaultHolder`, as a GraphQL read's errors-document fault is (MAG-5417): the endpoint strike
+(`--bench-after`) counts only once another provider answered the same request, and not at all when
+none did. The provider's score is not held: `shouldFailSessionForResult` scores an unfollowed
+redirect (an error) and a non-JSON 2xx (a retryable node error no carve-out excuses) at once. The
+read is still retried.
 
 **What the client gets when no provider's redirect was followed** is the router's own 502, with main's
 sentence for no answer: `no answer from upstream: the url answered with a redirect, which the router

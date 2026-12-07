@@ -121,8 +121,10 @@ Invariants the router enforces at run time, for every spec from every source:
   R-D6; MAG-3971, MAG-5254; Avi, 2026-12-05). Absent, the rule is off: any 2xx body is a read's
   answer, an HTML page included, since a chain can serve stored documents (Arweave). Declared, an
   empty list included, a read's 2xx that is not valid JSON is `C5`, except on the methods the list
-  names: each a `"VERB /path"`, as a row's `methods` names a REST api (§2.2), naming an api the
-  chain or an import declares (the validator checks both). It doesn't wait on the switch (§7),
+  names: each `"VERB name"`, the verb, one space and the api's name as the spec writes it, as a
+  row's `methods` names a REST api (§2.2), naming an api the chain or an import declares (the
+  validator checks both). A name may hold spaces (CONCORDIUM's `/v0/accBalance/{account address}`)
+  or start without a slash (ARWEAVE's POST `transaction`). It doesn't wait on the switch (§7),
   whose go/no-go reads node errors only. A child of a chain that declares it is opted in too,
   whatever its `inherit` says, and can only name more methods.
 - `inherit`: `false` inherits no rows (Step 1's opt-outs, Appendix B). The parents' shapes and
@@ -401,9 +403,9 @@ headers and `auth-query` (Avi, 2026-12-06: a read follows its own site's redirec
 Arweave's gateway answers a read by redirecting to a subdomain of its own). A GET or HEAD read
 follows any such redirect; a read of another method (Tron's HTTP API reads by POST) a 307 or 308
 only, sent again with its method and body. A redirect anywhere else, a 301, 302 or 303 on a read of
-another method, and any redirect on a write or a broadcast, is no answer: `NODE_URL_REFUSED` (`C5`),
-which counts against a provider only once another provider answered the same request; when none
-answers, the client gets the router's own 502 and nothing of the redirect. The REST endpoint poller
+another method, and any redirect on a write or a broadcast, is no answer: `NODE_URL_REFUSED` (`C5`).
+Its endpoint strike counts only once another provider answered the same request, while the
+provider's score takes the failure at once; when none answers, the client gets the router's own 502 and nothing of the redirect. The REST endpoint poller
 and a url's REST checks (boot verification, the spec re-verifier, `smart-router health`,
 `smart-router test`) follow the same rule.
 The cache tiers classify a cached reply through the same record (`classifyCachedEntry`); what they
@@ -1188,5 +1190,6 @@ dependant, with the gauge and the alert (§5.6, §8.3). Revision 16 records Avi'
 Its meaning and default: until revision 15 the default was `[]`, so an absent key and `[]` read
 the same; now an absent key leaves the rule off, and a declared list, `[]` included, opts the
 chain in (§2.1, §2.5). Its entries: `errors.v1.schema.json` tightens each from a non-empty string
-(`minLength` 1) to the `"VERB /path"` pattern. The header's approval (Nimrod or Tom) of this
+(`minLength` 1) to `"VERB name"`: an upper-case verb, one space, then the api's name as the spec
+writes it, which may hold spaces or start without a slash (`^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS) \S.*$`). The header's approval (Nimrod or Tom) of this
 contract change is pending.
