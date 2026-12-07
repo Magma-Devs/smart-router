@@ -171,17 +171,29 @@ func NewGRPCProxyWithReflection(cb ProxyCallBack, healthCheckPath string, cmdFla
 // the details go to the router's log, under the request id the caller gets in router-guid.
 const HandlerFailedMessage = "the router failed to handle the request"
 
+// NoMethodNameMessage is what a caller is told when the call reaches the router without the method
+// name gRPC gives every call: the router's own failure.
+const NoMethodNameMessage = "unable to get method name"
+
 func makeProxyFunc(callBack ProxyCallBack, streamCallBack StreamProxyCallBack, callGate CallGate) grpc.StreamHandler {
 	handle := proxyHandler(callBack, streamCallBack, callGate)
 	return func(srv interface{}, stream grpc.ServerStream) (err error) {
+		// The request id is set here, before anything runs, so a failure below is logged and
+		// answered under the id the request's own log lines carry: the callbacks keep it.
+		guid := utils.GenerateUniqueIdentifier()
+		ctx := utils.WithUniqueIdentifier(stream.Context(), guid)
 		// currently the callback function does not account for headers.
 		methodName, ok := grpc.MethodFromServerStream(stream)
 		if !ok {
-			return status.Error(codes.Unavailable, "unable to get method name")
+			// The router's own failure, not the request's: INTERNAL, ROUTER_FAULT, with the request
+			// id (MAG-5131).
+			msgSeed := strconv.FormatUint(guid, 10)
+			utils.FormatError("gRPC call carries no method name", nil, utils.LogAttr("GUID", msgSeed))
+			trailer := metadata.MD{}
+			reply := RouterReplyError(trailer, codes.Internal, NoMethodNameMessage, routerErrorRouterFault, msgSeed)
+			stream.SetTrailer(trailer)
+			return reply
 		}
-		// The request id is set here, before anything runs, so a failure below is logged and
-		// answered under the id the request's own log lines carry: the callbacks keep it.
-		ctx := utils.WithUniqueIdentifier(stream.Context(), utils.GenerateUniqueIdentifier())
 		defer func() {
 			if failure := recover(); failure != nil {
 				err = handlerFailed(ctx, stream, methodName, failure)
@@ -204,9 +216,9 @@ func handlerFailed(ctx context.Context, stream grpc.ServerStream, methodName str
 	)
 	msgSeed := strconv.FormatUint(guid, 10)
 	trailer := metadata.MD{}
-	SetRouterReplyKeys(trailer, routerErrorRouterFault, msgSeed)
+	reply := RouterReplyError(trailer, codes.Internal, HandlerFailedMessage, routerErrorRouterFault, msgSeed)
 	stream.SetTrailer(trailer)
-	return RouterReplyStatus(codes.Internal, HandlerFailedMessage, routerErrorRouterFault, map[string]string{RouterReplyGUIDKey: msgSeed}).Err()
+	return reply
 }
 
 // proxyHandler serves one call: it refuses a call the router does not serve (callGate), reads the
@@ -257,8 +269,10 @@ func proxyHandler(callBack ProxyCallBack, streamCallBack StreamProxyCallBack, ca
 		if clientSentMore(sentMore) {
 			// The first message was relayed, so the reply metadata names the request: its id, as
 			// every other refusal carries it, goes out in the trailers with the refusal, and so does
-			// the router error, REQUEST_REFUSED (RouterReplyStatus). The id is the one the relay's
-			// reply names, or the call's own when it names none.
+			// the router error, REQUEST_REFUSED (RouterReplyError). The id is the one the relay's
+			// reply names, or the call's own when it names none. A write's outcome and hash in that
+			// metadata are in the refusal's detail too: the first message was relayed, so a write
+			// in it may have run.
 			var msgSeed string
 			if ids := md.Get(common.GUID_HEADER_NAME); len(ids) > 0 {
 				msgSeed = ids[0]
@@ -266,9 +280,9 @@ func proxyHandler(callBack ProxyCallBack, streamCallBack StreamProxyCallBack, ca
 				guid, _ := utils.GetUniqueIdentifier(ctx)
 				msgSeed = strconv.FormatUint(guid, 10)
 			}
-			SetRouterReplyKeys(md, routerErrorRequestRefused, msgSeed)
+			refusal := RouterReplyError(md, codes.Unimplemented, common.UnservedGRPCCallError.Error(), routerErrorRequestRefused, msgSeed)
 			stream.SetTrailer(md)
-			return RouterReplyStatus(codes.Unimplemented, common.UnservedGRPCCallError.Error(), routerErrorRequestRefused, map[string]string{RouterReplyGUIDKey: msgSeed}).Err()
+			return refusal
 		}
 
 		if err != nil {

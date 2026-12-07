@@ -7,6 +7,7 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib/grpcproxy"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 )
@@ -17,19 +18,23 @@ import (
 //
 //	Router error          gRPC status
 //	REQUEST_REFUSED       INVALID_ARGUMENT for a request the caller must fix; UNIMPLEMENTED for a
-//	                      method or call shape the router does not serve
+//	                      method or call shape the router does not serve; RESOURCE_EXHAUSTED for a
+//	                      server stream turned away at the router's subscription limit
 //	PROVIDER_UNAVAILABLE  UNAVAILABLE: the provider the request named cannot be asked (D16)
-//	NO_PROVIDERS          UNAVAILABLE: no provider can serve the request
-//	NO_PROVIDER_ANSWER    UNAVAILABLE, or DEADLINE_EXCEEDED when every provider timed out
-//	ROUTER_FAULT          INTERNAL: the router itself failed
+//	NO_PROVIDERS          UNAVAILABLE: no provider can serve the request, and it was sent to none
+//	NO_PROVIDER_ANSWER    UNAVAILABLE: the request was sent and no provider answered it;
+//	                      DEADLINE_EXCEEDED when every provider timed out, or the request's time
+//	                      ran out before an attempt came back
+//	ROUTER_FAULT          INTERNAL: the router itself failed, and a read failure none of the
+//	                      above names
 //	OUTCOME_UNKNOWN       UNKNOWN: a write that may have run, and nothing else
 //
 // The reply names its router error in the Router-Error trailer and in a google.rpc.ErrorInfo detail,
-// with the request id (grpcproxy.RouterReplyStatus); a write's outcome and hash ride in the detail
+// with the request id (grpcproxy.RouterReplyError); a write's outcome and hash ride in the detail
 // too, beside their own trailers. A write the router answers itself is UNAVAILABLE only when it was
 // not sent, and is otherwise UNKNOWN: a status that tells a client to send the call again must
-// never answer a write that may have run. The router has no per-client rate limit, so no reply is RESOURCE_EXHAUSTED with
-// CLIENT_RATE_LIMITED. A node's reply is passed on as it came, with neither.
+// never answer a write that may have run. The router has no per-client rate limit, so no reply is
+// RESOURCE_EXHAUSTED with CLIENT_RATE_LIMITED. A node's reply is passed on as it came, with neither.
 
 // grpcRouterReply is one reply the gRPC listener writes itself: its status code, its sentence, and
 // its router error.
@@ -39,16 +44,11 @@ type grpcRouterReply struct {
 	routerError RouterReplyCode
 }
 
-// err is the reply's status (grpcproxy.RouterReplyStatus), the request id guid and, when md has
-// them, the write's outcome and hash in its ErrorInfo detail. It puts Router-Guid and Router-Error on
-// md, the metadata the reply's trailers carry.
+// err is the reply's status, with the request id guid and, when md has them, the write's outcome
+// and hash in its ErrorInfo detail. It puts Router-Guid and Router-Error on md, the metadata the
+// reply's trailers carry (grpcproxy.RouterReplyError).
 func (r grpcRouterReply) err(guid string, md metadata.MD) error {
-	grpcproxy.SetRouterReplyKeys(md, r.routerError.Name, guid)
-	return grpcproxy.RouterReplyStatus(r.code, r.message, r.routerError.Name, map[string]string{
-		grpcproxy.RouterReplyGUIDKey:         guid,
-		grpcproxy.RouterReplyWriteOutcomeKey: metadataValue(md, common.WRITE_OUTCOME_HEADER_NAME),
-		grpcproxy.RouterReplyTxHashKey:       metadataValue(md, common.TX_HASH_HEADER_NAME),
-	}).Err()
+	return grpcproxy.RouterReplyError(md, r.code, r.message, r.routerError.Name, guid)
 }
 
 // grpcRelayFailedMessage is the sentence a caller gets for a relay that failed for a reason the
@@ -68,10 +68,17 @@ const grpcRelayFailedMessage = "the router could not complete the request"
 //   - a cross-validation the router could not staff (too few providers or groups): UNAVAILABLE,
 //     NO_PROVIDERS; one whose providers did not agree, or too few of them answered: UNAVAILABLE,
 //     NO_PROVIDER_ANSWER;
-//   - the request's time ran out before any attempt came back (context.DeadlineExceeded):
-//     DEADLINE_EXCEEDED, NO_PROVIDER_ANSWER;
-//   - anything else: UNAVAILABLE, with the router error NotServedRouterReplyCode reads from err,
-//     the request having been sent to no provider when md names none.
+//   - a pinned provider that cannot be asked, or no provider that can serve the request
+//     (notServedNamedCode): UNAVAILABLE, PROVIDER_UNAVAILABLE or NO_PROVIDERS;
+//   - the request's time ran out before any attempt came back (context.DeadlineExceeded, or
+//     routersession.ContextDoneNoNeedToLockSelectionError): DEADLINE_EXCEEDED, NO_PROVIDER_ANSWER;
+//   - a provider was asked (md names one, replyNamesNoProvider) and none gave an answer the router
+//     passes on: UNAVAILABLE, NO_PROVIDER_ANSWER;
+//   - anything else, a failure no provider was asked for that no rule above reads, which the router
+//     did not expect: INTERNAL, ROUTER_FAULT.
+//
+// The order and the names follow the router errors MAG-5255 gives the REST listener's replies to the
+// same failures, so a failure has one name on every interface.
 //
 // The sentence is the outermost router's sentence err carries (common.RouterSentence), with each
 // address and secret in it withheld (common.RedactAddresses), since a router sentence can quote the
@@ -89,7 +96,7 @@ func grpcRelayFailedReply(relayResult *common.RelayResult, err error, write bool
 		return grpcRouterReply{code: code, message: message, routerError: routerError}
 	}
 	if write {
-		if strings.EqualFold(metadataValue(md, common.WRITE_OUTCOME_HEADER_NAME), grpcWriteOutcomeNotSent) {
+		if strings.EqualFold(grpcproxy.MetadataValue(md, common.WRITE_OUTCOME_HEADER_NAME), grpcWriteOutcomeNotSent) {
 			return reply(codes.Unavailable, NotServedRouterReplyCode(err, true))
 		}
 		return reply(codes.Unknown, RouterReplyOutcomeUnknown)
@@ -106,29 +113,32 @@ func grpcRelayFailedReply(relayResult *common.RelayResult, err error, write bool
 			return reply(codes.Unavailable, RouterReplyNoProviderAnswer)
 		}
 	}
-	if errors.Is(err, context.DeadlineExceeded) {
+	nothingSent := replyNamesNoProvider(md)
+	if routerError, named := notServedNamedCode(err, nothingSent); named {
+		return reply(codes.Unavailable, routerError)
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, routersession.ContextDoneNoNeedToLockSelectionError) {
 		return reply(codes.DeadlineExceeded, RouterReplyNoProviderAnswer)
 	}
-	return reply(codes.Unavailable, NotServedRouterReplyCode(err, replyNamesNoProvider(md)))
+	if !nothingSent {
+		return reply(codes.Unavailable, RouterReplyNoProviderAnswer)
+	}
+	return reply(codes.Internal, RouterReplyRouterFault)
 }
 
 // grpcWriteOutcomeNotSent is the Router-Write-Outcome of a write no byte of which left the router.
 const grpcWriteOutcomeNotSent = "not_sent"
 
 // replyNamesNoProvider reports whether md, a failed relay's reply headers, names no provider in
-// Router-Provider-Address: the relay sent the request to none, since its headers name every provider
-// an attempt went to.
+// Router-Provider-Address: the relay sent the request to none.
+//
+// The header is the one signal of what a read reached that the relay's reply carries. It names every
+// provider an attempt may have reached, one still out included, and leaves out a provider each of
+// whose attempts the router gave up before sending (MAG-5134). It can also name a provider whose one
+// attempt never left the router: a relay with a single attempt is named by its result's provider,
+// with no such check. So it errs toward "may have been sent", never the other way: a request it calls
+// unsent reached no provider. A write is not read by it: its reply says whether it was sent
+// (Router-Write-Outcome: not_sent).
 func replyNamesNoProvider(md metadata.MD) bool {
-	return metadataValue(md, common.PROVIDER_ADDRESS_HEADER_NAME) == ""
-}
-
-// metadataValue is md's first value under name, in any letter case, or "". A relay's reply headers
-// keep the letter case the router wrote them in.
-func metadataValue(md metadata.MD, name string) string {
-	for key, values := range md {
-		if strings.EqualFold(key, name) && len(values) > 0 {
-			return values[0]
-		}
-	}
-	return ""
+	return grpcproxy.MetadataValue(md, common.PROVIDER_ADDRESS_HEADER_NAME) == ""
 }

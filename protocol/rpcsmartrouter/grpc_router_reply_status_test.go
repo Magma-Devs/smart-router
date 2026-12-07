@@ -228,3 +228,42 @@ func TestGRPCListener_AStickyRequestWhoseProviderLeftTheConfigIsUnavailable(t *t
 		})
 	}
 }
+
+// Decision D16: a call pinned with router-select-provider to a provider its own router-providers-block
+// names cannot be asked. The router refuses it before any provider is called ("Selected provider
+// cannot be retried") and answers UNAVAILABLE, PROVIDER_UNAVAILABLE, as relay_end records it
+// (PinnedProviderUnavailable). A write is told it was not sent, also in the detail.
+func TestGRPCListener_APinOnAProviderTheCallBlocksIsUnavailable(t *testing.T) {
+	const writeMethod = "test.v1.Node/Send"
+	var calls atomic.Int32
+	node := startStalledReflectionNodeAnswering(t, func(string, []byte) ([]byte, error) {
+		calls.Add(1)
+		return []byte{0x08, 0x01}, nil
+	})
+	client := startRelayEndGRPCRouter(t,
+		`{"name": "`+relayEndGRPCMethod+`", "enabled": true, "compute_units": 10, "category": {"deterministic": false, "stateful": 0}},`+
+			`{"name": "`+writeMethod+`", "enabled": true, "compute_units": 10, "category": {"deterministic": false, "stateful": 1}}`, node)
+
+	for _, tc := range []struct {
+		method string
+		write  bool
+	}{{relayEndGRPCMethod, false}, {writeMethod, true}} {
+		t.Run(tc.method, func(t *testing.T) {
+			trailer, err := callGRPCRouter(t, client, tc.method,
+				common.SELECT_PROVIDER_HEADER_NAME, "grpc-node",
+				common.BLOCK_PROVIDERS_ADDRESSES_HEADER_NAME, "grpc-node")
+			info := requireGRPCRouterReply(t, err, trailer, codes.Unavailable, chainlib.RouterReplyProviderUnavailable)
+			require.Equal(t, "Selected provider cannot be retried", status.Convert(err).Message(), "the refusal's own sentence")
+			require.Empty(t, trailer.Get(common.PROVIDER_ADDRESS_HEADER_NAME), "no provider was asked")
+			if tc.write {
+				require.Equal(t, []string{writeOutcomeNotSent}, trailer.Get(common.WRITE_OUTCOME_HEADER_NAME))
+				require.Equal(t, writeOutcomeNotSent, info["write_outcome"])
+			} else {
+				require.Empty(t, trailer.Get(common.WRITE_OUTCOME_HEADER_NAME), "a read has no write outcome")
+				require.NotContains(t, info, "write_outcome")
+			}
+		})
+	}
+	time.Sleep(100 * time.Millisecond)
+	require.Zero(t, calls.Load(), "no provider was called")
+}

@@ -170,7 +170,7 @@ func TestGrpcChainListener_EveryRouterReplyNamesItsRouterErrorAndTheRequestID(t 
 			result:      replyHeaders(common.PROVIDER_ADDRESS_HEADER_NAME, "node-a"),
 			err:         fmt.Errorf("%w: %w", common.GRPCRequestNotSentError, errors.New("reflection timed out")),
 			code:        codes.Unavailable,
-			routerError: RouterReplyNoProviderAnswer,
+			routerError: RouterReplyNoProviders,
 			message:     common.GRPCRequestNotSentError.Error(),
 		},
 		{
@@ -198,10 +198,34 @@ func TestGrpcChainListener_EveryRouterReplyNamesItsRouterErrorAndTheRequestID(t 
 			message:     "Selected provider not available",
 		},
 		{
+			name: "a pin on a provider the request's own router-providers-block names",
+			err: common.WithRouterSentence("Selected provider cannot be retried",
+				utils.FormatErrorSilent("Selected provider cannot be retried", routersession.SelectedProviderAlreadyFailedError, utils.LogAttr("provider", "node-y"))),
+			code:        codes.Unavailable,
+			routerError: RouterReplyProviderUnavailable,
+			message:     "Selected provider cannot be retried",
+		},
+		{
 			name:        "no provider can serve the request",
 			err:         utils.FormatErrorSilent("failed relay", routersession.PairingListEmptyError),
 			code:        codes.Unavailable,
 			routerError: RouterReplyNoProviders,
+			message:     routersession.PairingListEmptyError.Error(),
+		},
+		{
+			name: "every endpoint too far behind the chain tip",
+			err: common.WithRouterSentence("all endpoints failed consistency pre-validation",
+				fmt.Errorf("all endpoints failed consistency pre-validation: %w", routersession.ConsistencyPreValidationError)),
+			code:        codes.Unavailable,
+			routerError: RouterReplyNoProviders,
+			message:     "all endpoints failed consistency pre-validation",
+		},
+		{
+			name:        "the pool emptied after a provider was asked",
+			result:      replyHeaders(common.PROVIDER_ADDRESS_HEADER_NAME, "node-a"),
+			err:         utils.FormatErrorSilent("failed relay", routersession.PairingListEmptyError),
+			code:        codes.Unavailable,
+			routerError: RouterReplyNoProviderAnswer,
 			message:     routersession.PairingListEmptyError.Error(),
 		},
 		{
@@ -220,8 +244,22 @@ func TestGrpcChainListener_EveryRouterReplyNamesItsRouterErrorAndTheRequestID(t 
 			message:     grpcRelayFailedMessage,
 		},
 		{
+			name:        "the request's time ran out while the router waited to pick providers",
+			err:         fmt.Errorf("failed relay ErrMsg: %w", routersession.ContextDoneNoNeedToLockSelectionError),
+			code:        codes.DeadlineExceeded,
+			routerError: RouterReplyNoProviderAnswer,
+			message:     grpcRelayFailedMessage,
+		},
+		{
 			name:        "the router itself failed",
 			err:         testRouterFault{errors.New("ProcessRelaySend channel closed unexpectedly")},
+			code:        codes.Internal,
+			routerError: RouterReplyRouterFault,
+			message:     grpcRelayFailedMessage,
+		},
+		{
+			name:        "a failure no rule reads, with no provider asked",
+			err:         errors.New("failed relay ErrMsg: something the router did not expect"),
 			code:        codes.Internal,
 			routerError: RouterReplyRouterFault,
 			message:     grpcRelayFailedMessage,
@@ -322,6 +360,40 @@ func TestGrpcChainListener_TheListenersOwnRefusalsNameTheirRouterError(t *testin
 	})
 }
 
+// A call whose client sends a second message is refused, REQUEST_REFUSED, after its first message
+// was relayed. When that message was a write the relay accepted, the refusal's trailers carry the
+// write's outcome and hash, and so does its ErrorInfo detail, as on every router reply (MAG-5131).
+// The write was relayed before the second message was seen, which predates this reply (MAG-5133).
+func TestGrpcChainListener_ARefusalAfterARelayedWriteNamesTheWritesOutcome(t *testing.T) {
+	sender := &recordingRelaySender{parser: grpcParserWithAWrite(t), send: answeringWith(&common.RelayResult{
+		Reply: &pairingtypes.RelayReply{Data: []byte("ok"), Metadata: []pairingtypes.Metadata{
+			{Name: common.WRITE_OUTCOME_HEADER_NAME, Value: "accepted"},
+			{Name: common.TX_HASH_HEADER_NAME, Value: "C0FFEE"},
+		}},
+		StatusCode: http.StatusOK,
+	}, nil)}
+	conn, err := grpc.NewClient(startTestGrpcListener(t, sender), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	stream, err := conn.NewStream(ctx, &grpc.StreamDesc{ClientStreams: true}, "/"+grpcWriteApiName, grpc.ForceCodec(grpcproxy.RawBytesCodec{}))
+	require.NoError(t, err)
+	require.NoError(t, stream.SendMsg([]byte("one")))
+	require.NoError(t, stream.SendMsg([]byte("two")))
+	require.NoError(t, stream.CloseSend())
+	var reply []byte
+	err = stream.RecvMsg(&reply)
+
+	trailer := stream.Trailer()
+	info := requireGRPCRouterReply(t, status.Convert(err), trailer, codes.Unimplemented, RouterReplyRequestRefused)
+	require.Equal(t, common.UnservedGRPCCallError.Error(), status.Convert(err).Message())
+	require.Equal(t, []string{"accepted"}, trailer.Get(common.WRITE_OUTCOME_HEADER_NAME))
+	require.Equal(t, map[string]string{"guid": trailer.Get(common.GUID_HEADER_NAME)[0], "write_outcome": "accepted", "tx_hash": "C0FFEE"}, info,
+		"the detail names the write's outcome and hash the trailers carry")
+}
+
 // The router itself failed (common.RouterFault): a read is answered INTERNAL, ROUTER_FAULT. A write
 // that ends the same way is never INTERNAL: the router cannot tell whether it ran, so it is
 // UNKNOWN, OUTCOME_UNKNOWN, unless the reply says it was not sent, which is UNAVAILABLE. The router
@@ -351,11 +423,15 @@ func TestGrpcChainListener_TheRoutersOwnFailureIsInternal(t *testing.T) {
 
 // A write the router answers itself is UNAVAILABLE only when its reply says it was not sent
 // (Router-Write-Outcome: not_sent), with the router error a request that was not served gets
-// (NotServedRouterReplyCode). Without that proof it may have run: UNKNOWN, OUTCOME_UNKNOWN, whatever
-// the relay ended on, never a status a client sends again. The same failure on a read is UNAVAILABLE.
+// (NotServedRouterReplyCode), NO_PROVIDER_ANSWER when that names none. Without that proof it may
+// have run: UNKNOWN, OUTCOME_UNKNOWN, whatever the relay ended on, never a status a client sends
+// again. The same failure on a read is UNAVAILABLE, or INTERNAL, ROUTER_FAULT, when no rule reads it
+// and no provider was asked.
 func TestGrpcChainListener_AWriteIsUnavailableOnlyWhenItWasNotSent(t *testing.T) {
 	pinUnavailable := common.WithRouterSentence("Selected provider not available", routersession.SelectedProviderUnavailableError)
+	pinBlocked := common.WithRouterSentence("Selected provider cannot be retried", routersession.SelectedProviderAlreadyFailedError)
 	noProviders := utils.FormatErrorSilent("failed relay", routersession.PairingListEmptyError)
+	unread := errors.New("write: broken pipe")
 	for _, tc := range []struct {
 		name        string
 		method      string
@@ -365,11 +441,16 @@ func TestGrpcChainListener_AWriteIsUnavailableOnlyWhenItWasNotSent(t *testing.T)
 		routerError RouterReplyCode
 	}{
 		{"a pinned write that was not sent", grpcWriteApiName, replyHeaders(common.WRITE_OUTCOME_HEADER_NAME, "not_sent"), pinUnavailable, codes.Unavailable, RouterReplyProviderUnavailable},
+		{"a write pinned to a provider it blocks, not sent", grpcWriteApiName, replyHeaders(common.WRITE_OUTCOME_HEADER_NAME, "not_sent"), pinBlocked, codes.Unavailable, RouterReplyProviderUnavailable},
 		{"a write no provider could take, not sent", grpcWriteApiName, replyHeaders(common.WRITE_OUTCOME_HEADER_NAME, "not_sent"), noProviders, codes.Unavailable, RouterReplyNoProviders},
+		{"a write the router cannot read, not sent", grpcWriteApiName, replyHeaders(common.WRITE_OUTCOME_HEADER_NAME, "not_sent"), unread, codes.Unavailable, RouterReplyNoProviderAnswer},
 		{"a pinned write with no proof it was not sent", grpcWriteApiName, nil, pinUnavailable, codes.Unknown, RouterReplyOutcomeUnknown},
-		{"a write the router cannot read, with no proof", grpcWriteApiName, replyHeaders(common.PROVIDER_ADDRESS_HEADER_NAME, "node-a"), errors.New("write: broken pipe"), codes.Unknown, RouterReplyOutcomeUnknown},
+		{"a write the router cannot read, with no proof", grpcWriteApiName, replyHeaders(common.PROVIDER_ADDRESS_HEADER_NAME, "node-a"), unread, codes.Unknown, RouterReplyOutcomeUnknown},
 		{"a pinned read", unaryApiName, nil, pinUnavailable, codes.Unavailable, RouterReplyProviderUnavailable},
+		{"a read pinned to a provider it blocks", unaryApiName, nil, pinBlocked, codes.Unavailable, RouterReplyProviderUnavailable},
 		{"a read no provider could take", unaryApiName, nil, noProviders, codes.Unavailable, RouterReplyNoProviders},
+		{"a read the router cannot read, no provider asked", unaryApiName, nil, unread, codes.Internal, RouterReplyRouterFault},
+		{"a read the router cannot read, a provider asked", unaryApiName, replyHeaders(common.PROVIDER_ADDRESS_HEADER_NAME, "node-a"), unread, codes.Unavailable, RouterReplyNoProviderAnswer},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sender := &recordingRelaySender{parser: grpcParserWithAWrite(t), send: answeringWith(tc.result, tc.err)}
@@ -410,7 +491,12 @@ func TestGrpcChainListener_OnlyTheRoutersReplyNamesARouterError(t *testing.T) {
 // reply and the gRPC listener alike.
 func TestNotServedRouterReplyCode(t *testing.T) {
 	pin := common.WithRouterSentence("Selected provider not available", routersession.SelectedProviderUnavailableError)
+	pinFailed := common.WithRouterSentence("Selected provider cannot be retried", routersession.SelectedProviderAlreadyFailedError)
 	empty := utils.FormatErrorSilent("failed relay", routersession.PairingListEmptyError)
+	disabled := fmt.Errorf("pairing: %w", routersession.AllProviderEndpointsDisabledError)
+	behind := common.WithRouterSentence("all endpoints failed consistency pre-validation",
+		fmt.Errorf("all endpoints failed consistency pre-validation: %w", routersession.ConsistencyPreValidationError))
+	notBuilt := fmt.Errorf("%w: %w", common.GRPCRequestNotSentError, errors.New("reflection timed out"))
 	for i, tc := range []struct {
 		cause       error
 		nothingSent bool
@@ -418,8 +504,16 @@ func TestNotServedRouterReplyCode(t *testing.T) {
 	}{
 		{pin, true, RouterReplyProviderUnavailable},
 		{pin, false, RouterReplyProviderUnavailable},
+		{pinFailed, true, RouterReplyProviderUnavailable},
+		{pinFailed, false, RouterReplyProviderUnavailable},
 		{empty, true, RouterReplyNoProviders},
 		{empty, false, RouterReplyNoProviderAnswer},
+		{disabled, true, RouterReplyNoProviders},
+		{disabled, false, RouterReplyNoProviderAnswer},
+		{behind, true, RouterReplyNoProviders},
+		{behind, false, RouterReplyNoProviderAnswer},
+		{notBuilt, true, RouterReplyNoProviders},
+		{notBuilt, false, RouterReplyNoProviders},
 		{errors.New("anything else"), true, RouterReplyNoProviderAnswer},
 		{nil, true, RouterReplyNoProviderAnswer},
 	} {

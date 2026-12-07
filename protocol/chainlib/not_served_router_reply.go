@@ -3,6 +3,7 @@ package chainlib
 import (
 	"errors"
 
+	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 )
 
@@ -10,22 +11,39 @@ import (
 // error its relay ended with, cause:
 //
 //   - PROVIDER_UNAVAILABLE: the provider the request named, with router-select-provider or as a
-//     sticky session's fleet claim, cannot be asked (routersession.SelectedProviderUnavailableError,
-//     decision D16);
-//   - NO_PROVIDERS: no provider can serve the request (routersession.PairingListEmptyError), and the
-//     request was sent to none (nothingSent);
+//     sticky session's fleet claim, cannot be asked (routersession.SelectedProviderUnavailableError),
+//     or has already failed this request (routersession.SelectedProviderAlreadyFailedError), as a
+//     provider the request's own router-providers-block names has (decision D16);
+//   - NO_PROVIDERS: no provider can serve the request, and the request was sent to none
+//     (nothingSent): none is left in the pool (routersession.PairingListEmptyError), every endpoint
+//     is disabled (routersession.AllProviderEndpointsDisabledError), or every one is too far behind
+//     the chain tip (routersession.ConsistencyPreValidationError). A JSON gRPC request the router
+//     could build for no provider (common.GRPCRequestNotSentError) says itself that no node received
+//     it;
 //   - NO_PROVIDER_ANSWER: anything else.
 //
 // It is the one reading of these errors: the reply to a JSON-RPC or Tendermint RPC write that was
-// not sent and the gRPC listener's own reply both take it (MAG-5232, MAG-5131), so the two never name
-// the same failure differently.
+// not sent and the gRPC listener's own replies both take it (MAG-5232, MAG-5131), so the two never
+// name the same failure differently.
 func NotServedRouterReplyCode(cause error, nothingSent bool) RouterReplyCode {
-	switch {
-	case errors.Is(cause, routersession.SelectedProviderUnavailableError):
-		return RouterReplyProviderUnavailable
-	case nothingSent && errors.Is(cause, routersession.PairingListEmptyError):
-		return RouterReplyNoProviders
-	default:
-		return RouterReplyNoProviderAnswer
+	if code, named := notServedNamedCode(cause, nothingSent); named {
+		return code
 	}
+	return RouterReplyNoProviderAnswer
+}
+
+// notServedNamedCode is the router error cause names itself (NotServedRouterReplyCode), and named
+// false when it names none.
+func notServedNamedCode(cause error, nothingSent bool) (code RouterReplyCode, named bool) {
+	switch {
+	case errors.Is(cause, routersession.SelectedProviderUnavailableError), errors.Is(cause, routersession.SelectedProviderAlreadyFailedError):
+		return RouterReplyProviderUnavailable, true
+	case errors.Is(cause, common.GRPCRequestNotSentError):
+		return RouterReplyNoProviders, true
+	case nothingSent && (errors.Is(cause, routersession.PairingListEmptyError) ||
+		errors.Is(cause, routersession.AllProviderEndpointsDisabledError) ||
+		errors.Is(cause, routersession.ConsistencyPreValidationError)):
+		return RouterReplyNoProviders, true
+	}
+	return RouterReplyCode{}, false
 }

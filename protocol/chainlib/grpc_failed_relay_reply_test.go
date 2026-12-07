@@ -45,7 +45,9 @@ func callGRPCListenerWith(t *testing.T, result *common.RelayResult, relayErr err
 // A relay that fails for a reason the listener has no reply of its own for (not a refusal, not an
 // unserved call, not a request that was not sent, and not one no provider answered) is answered
 // with the status of the router error it reads from the failure (MAG-5131), the router error in
-// Router-Error and in an ErrorInfo detail, and the request id in router-guid. A refusal the router
+// Router-Error and in an ErrorInfo detail, and the request id in router-guid. A failure no rule reads
+// is the router's own, INTERNAL, ROUTER_FAULT, unless a provider was asked: then no provider gave an
+// answer the router passes on, UNAVAILABLE, NO_PROVIDER_ANSWER. A refusal the router
 // made itself is answered with its own sentence alone (common.RouterSentence), the outermost when
 // there are several, with each address in it withheld, and every other failure with the router's
 // fixed sentence: the log line has the error under the request id. A refusal of a value the caller
@@ -71,6 +73,14 @@ func TestGrpcChainListener_AFailedRelayIsAnsweredWithItsKindsSentence(t *testing
 		{
 			name:        "an error no rule reads",
 			err:         errors.New("failed relay, insufficient results ErrMsg: write tcp 10.0.0.7:9090: write: broken pipe"),
+			code:        codes.Internal,
+			routerError: RouterReplyRouterFault,
+			message:     grpcRelayFailedMessage,
+		},
+		{
+			name:        "an error no rule reads, after a provider was asked",
+			result:      replyHeaders(common.PROVIDER_ADDRESS_HEADER_NAME, "node-a"),
+			err:         errors.New("failed relay, insufficient results ErrMsg: write tcp 10.0.0.7:9090: write: broken pipe"),
 			code:        codes.Unavailable,
 			routerError: RouterReplyNoProviderAnswer,
 			message:     grpcRelayFailedMessage,
@@ -93,15 +103,15 @@ func TestGrpcChainListener_AFailedRelayIsAnsweredWithItsKindsSentence(t *testing
 		{
 			name:        "a sentence of the router's inside other text",
 			err:         fmt.Errorf("failed processing responses ErrMsg: %w", common.NewRouterSentence("the router's sentence")),
-			code:        codes.Unavailable,
-			routerError: RouterReplyNoProviderAnswer,
+			code:        codes.Internal,
+			routerError: RouterReplyRouterFault,
 			message:     "the router's sentence",
 		},
 		{
 			name:        "a sentence of the router's that holds an address",
 			err:         common.NewRouterSentence("the request named http://10.0.0.7:8545/path?key=value and 10.0.0.8:9090"),
-			code:        codes.Unavailable,
-			routerError: RouterReplyNoProviderAnswer,
+			code:        codes.Internal,
+			routerError: RouterReplyRouterFault,
 			message:     "the request named [address] and [address]",
 		},
 		{

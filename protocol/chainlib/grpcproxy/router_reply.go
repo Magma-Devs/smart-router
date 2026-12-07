@@ -17,8 +17,8 @@ import (
 //     Router-Guid. Every gRPC client reads trailers, gRPC-Web and Node.js clients included, which
 //     cannot read a status's details;
 //   - a google.rpc.ErrorInfo detail on the status: reason the router error's name, domain
-//     RouterErrorDomain, and metadata the request id (guid) and, on a write, its outcome
-//     (write_outcome) and hash (tx_hash).
+//     RouterErrorDomain, and metadata the request id (guid) and, whenever the reply's trailers
+//     carry a write's outcome and hash, those too (write_outcome, tx_hash; RouterReplyError).
 //
 // The name is one of the router errors JSON-RPC publishes in error.data.router_error
 // (chainlib.RouterReplyCodes). A node's reply carries neither, so a client tells the router's reply
@@ -60,6 +60,32 @@ func RouterReplyStatus(code codes.Code, message, routerError string, info map[st
 		return st
 	}
 	return detailed
+}
+
+// RouterReplyError is a reply the router writes itself, with status code, message and the router
+// error routerError, for the request guid: it puts Router-Guid and Router-Error on md, the metadata
+// the reply's trailers carry (SetRouterReplyKeys), and returns the status (RouterReplyStatus) whose
+// ErrorInfo detail names guid and, whenever md carries them, the write's outcome
+// (Router-Write-Outcome) and hash (Router-Tx-Hash). Every router reply on gRPC is built here, so
+// none leaves out what its trailers say about a write.
+func RouterReplyError(md metadata.MD, code codes.Code, message, routerError, guid string) error {
+	SetRouterReplyKeys(md, routerError, guid)
+	return RouterReplyStatus(code, message, routerError, map[string]string{
+		RouterReplyGUIDKey:         guid,
+		RouterReplyWriteOutcomeKey: MetadataValue(md, common.WRITE_OUTCOME_HEADER_NAME),
+		RouterReplyTxHashKey:       MetadataValue(md, common.TX_HASH_HEADER_NAME),
+	}).Err()
+}
+
+// MetadataValue is md's first value under name, in any letter case, or "". A relay's reply headers
+// keep the letter case the router wrote them in, and the proxy lowercases them.
+func MetadataValue(md metadata.MD, name string) string {
+	for key, values := range md {
+		if strings.EqualFold(key, name) && len(values) > 0 {
+			return values[0]
+		}
+	}
+	return ""
 }
 
 // SetRouterReplyKeys puts on md, the metadata a reply the router writes itself carries in its

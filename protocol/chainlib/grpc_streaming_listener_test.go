@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
+	"github.com/magma-Devs/smart-router/protocol/chainlib/grpcproxy"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
@@ -17,6 +18,7 @@ import (
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
@@ -29,6 +31,7 @@ import (
 type stubGRPCSubscriptionManager struct {
 	replies       chan *pairingtypes.RelayReply
 	startErr      error
+	sentTo        string // a provider StartSubscription records it asked, on the request's context
 	firstReply    *pairingtypes.RelayReply
 	startCalls    int
 	startedWith   string // clientKey passed to StartSubscription, via ClientKey
@@ -60,6 +63,9 @@ func (s *stubGRPCSubscriptionManager) StartSubscription(
 	s.startedWith = s.ClientKey(dappID, consumerIp, connectionUniqueId)
 	s.lastChainName = chainMessage.GetApi().Name
 	s.tracing = tracingIdsFromContext(ctx)
+	if s.sentTo != "" {
+		SubscriptionUpstreamFrom(ctx).Sent(s.sentTo, time.Now(), time.Millisecond, s.startErr)
+	}
 	if s.startErr != nil {
 		return nil, nil, s.startErr
 	}
@@ -348,29 +354,35 @@ func TestStreamRelayCallback_ReleasesClientOnClose(t *testing.T) {
 // TestStreamRelayCallback_StartFailurePropagates: a failed subscribe (no endpoints, a node that is
 // down, reflection down, a limit, a request the method cannot read, a method that does not stream)
 // must surface to the client instead of an empty stream, with the router's own status: the
-// manager's reason is for the router's log and relay_end (MAG-5697).
+// manager's reason is for the router's log and relay_end (MAG-5697). The status names its router
+// error in an ErrorInfo detail, with the request id, as every router reply does (MAG-5131): a
+// stream that could not open on a provider the manager asked is NO_PROVIDER_ANSWER, one no provider
+// was asked for NO_PROVIDERS, and a refusal REQUEST_REFUSED.
 func TestStreamRelayCallback_StartFailurePropagates(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		startErr error
-		code     codes.Code
-		message  string
+		name        string
+		startErr    error
+		sentTo      string
+		code        codes.Code
+		message     string
+		routerError RouterReplyCode
 	}{
-		{"no endpoint", errors.New("failed to select endpoint: no gRPC endpoints available"), codes.Unavailable, "subscription could not be started"},
-		{"a node that is down", fmt.Errorf("failed to create stream: %w", status.Error(codes.Unavailable, `connection error: desc = "transport: Error while dialing: dial tcp 10.0.0.7:9090: connect: connection refused"`)), codes.Unavailable, "subscription could not be started"},
-		{"a client at its limit", fmt.Errorf("client %w (10)", ErrSubscriptionLimitReached), codes.ResourceExhausted, "subscription limit reached"},
-		{"the router at its limit", fmt.Errorf("global %w (5000)", ErrSubscriptionLimitReached), codes.ResourceExhausted, "subscription limit reached"},
-		{"a JSON request the method's input does not read", fmt.Errorf("failed to create stream: failed to parse JSON request: %w: %v", ErrSubscriptionRequestNotValidJSON, errors.New("bad input: expecting string ; instead got 5")), codes.InvalidArgument, "the request message is not valid JSON for the method"},
-		{"a binary request the method's input does not decode", fmt.Errorf("failed to create stream: failed to parse proto request: %w: %v", ErrSubscriptionRequestDoesNotDecode, errors.New("bad input; field x.Request.host requires length-delimited wire type")), codes.InvalidArgument, "the request message does not decode as the method's input message"},
-		{"a refusal the listeners give a single-reply call", fmt.Errorf("failed to select endpoint: %w", routersession.SelectedProviderNotConfiguredError), codes.InvalidArgument, routersession.SelectedProviderNotConfiguredError.Error()},
-		{"a method the node does not describe as server-streaming", fmt.Errorf("%w: test.v1.Feed/Subscribe", ErrSubscriptionMethodNotServerStreaming), codes.Unimplemented, "the method is not a server-streaming method"},
-		{"a request refusal under the address redaction", common.WithoutNodeAddress(fmt.Errorf("failed to create stream: failed to parse JSON request: %w: %v", ErrSubscriptionRequestNotValidJSON, errors.New(`json: unknown field "10.0.0.7:9090"`)), "grpc://10.0.0.7:9090"), codes.InvalidArgument, "the request message is not valid JSON for the method"},
+		{"no endpoint", errors.New("failed to select endpoint: no gRPC endpoints available"), "", codes.Unavailable, "subscription could not be started", RouterReplyNoProviders},
+		{"a node that is down", fmt.Errorf("failed to create stream: %w", status.Error(codes.Unavailable, `connection error: desc = "transport: Error while dialing: dial tcp 10.0.0.7:9090: connect: connection refused"`)), "node-a", codes.Unavailable, "subscription could not be started", RouterReplyNoProviderAnswer},
+		{"a client at its limit", fmt.Errorf("client %w (10)", ErrSubscriptionLimitReached), "", codes.ResourceExhausted, "subscription limit reached", RouterReplyRequestRefused},
+		{"the router at its limit", fmt.Errorf("global %w (5000)", ErrSubscriptionLimitReached), "", codes.ResourceExhausted, "subscription limit reached", RouterReplyRequestRefused},
+		{"a JSON request the method's input does not read", fmt.Errorf("failed to create stream: failed to parse JSON request: %w: %v", ErrSubscriptionRequestNotValidJSON, errors.New("bad input: expecting string ; instead got 5")), "node-a", codes.InvalidArgument, "the request message is not valid JSON for the method", RouterReplyRequestRefused},
+		{"a binary request the method's input does not decode", fmt.Errorf("failed to create stream: failed to parse proto request: %w: %v", ErrSubscriptionRequestDoesNotDecode, errors.New("bad input; field x.Request.host requires length-delimited wire type")), "node-a", codes.InvalidArgument, "the request message does not decode as the method's input message", RouterReplyRequestRefused},
+		{"a refusal the listeners give a single-reply call", fmt.Errorf("failed to select endpoint: %w", routersession.SelectedProviderNotConfiguredError), "", codes.InvalidArgument, routersession.SelectedProviderNotConfiguredError.Error(), RouterReplyRequestRefused},
+		{"a method the node does not describe as server-streaming", fmt.Errorf("%w: test.v1.Feed/Subscribe", ErrSubscriptionMethodNotServerStreaming), "node-a", codes.Unimplemented, "the method is not a server-streaming method", RouterReplyRequestRefused},
+		{"a request refusal under the address redaction", common.WithoutNodeAddress(fmt.Errorf("failed to create stream: failed to parse JSON request: %w: %v", ErrSubscriptionRequestNotValidJSON, errors.New(`json: unknown field "10.0.0.7:9090"`)), "grpc://10.0.0.7:9090"), "node-a", codes.InvalidArgument, "the request message is not valid JSON for the method", RouterReplyRequestRefused},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sender := newGrpcRelay()
 			listener := newStreamingListener(t, sender)
 			manager := newStubGRPCSubscriptionManager()
 			manager.startErr = tc.startErr
+			manager.sentTo = tc.sentTo
 
 			response, err := listener.makeStreamRelayCallback(manager, false)(context.Background(), streamingApiName, []byte("{}"))
 			require.Nil(t, response)
@@ -378,6 +390,13 @@ func TestStreamRelayCallback_StartFailurePropagates(t *testing.T) {
 			require.True(t, ok, "a status of the router's own: %v", err)
 			require.Equal(t, tc.code, st.Code())
 			require.Equal(t, tc.message, st.Message())
+			details := st.Details()
+			require.Len(t, details, 1, "one detail, the router's ErrorInfo")
+			info, isInfo := details[0].(*errdetails.ErrorInfo)
+			require.True(t, isInfo, "an ErrorInfo detail, not %T", details[0])
+			require.Equal(t, tc.routerError.Name, info.GetReason())
+			require.Equal(t, grpcproxy.RouterErrorDomain, info.GetDomain())
+			require.NotEmpty(t, info.GetMetadata()["guid"], "the detail names the request id")
 		})
 	}
 }
