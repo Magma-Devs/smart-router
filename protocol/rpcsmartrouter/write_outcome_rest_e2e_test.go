@@ -616,9 +616,10 @@ func TestRESTWriteOutcomeReply_NamesTheHash(t *testing.T) {
 }
 
 // A REST write that was not sent gets the router error the REST listener names its cause with
-// (MAG-5255's table), under that error's status, with the not-sent sentence (MAG-5256).
+// (MAG-5255's table), under that error's status, with the not-sent sentence (MAG-5256). A
+// router-providers-block that excludes every provider never reaches this reply: the listener refuses
+// it first (TestRESTWrite_ARequestTheRouterRefusesIsNotSent).
 func TestRESTNotSentWriteReply(t *testing.T) {
-	blocked := fmt.Errorf("%w: %w", routersession.ProvidersBlockedByCallerError, routersession.PairingListEmptyError)
 	for _, c := range []struct {
 		name       string
 		cause      error
@@ -635,9 +636,6 @@ func TestRESTNotSentWriteReply(t *testing.T) {
 		{"the budget ran out before dispatch", context.DeadlineExceeded, 0, chainlib.RouterReplyNoProviderAnswer, 504, noProviderAnswerNotSentMessage},
 		{"every copy refused its connection", errors.New("dial tcp: connection refused"), 2, chainlib.RouterReplyNoProviderAnswer, 502, noProviderAnswerNotSentMessage},
 		{"copies went out, then the pool emptied", routersession.PairingListEmptyError, 2, chainlib.RouterReplyNoProviderAnswer, 502, noProviderAnswerNotSentMessage},
-		// Answered by the listener's refusal before this reply is made (SendParsedRelay); were it made,
-		// it would name the empty pool.
-		{"a router-providers-block that excludes every provider", blocked, 0, chainlib.RouterReplyNoProviders, 503, noProvidersNotSentMessage},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			code, status, message := restNotSentWriteReply(c.cause, c.dispatched)
