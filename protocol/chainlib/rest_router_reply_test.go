@@ -521,7 +521,6 @@ func restRouterReplyCases() []restRouterReplyCase {
 		{"every provider too far behind the chain tip", &common.RelayResult{}, fmt.Errorf("every endpoint lags: %w", routersession.ConsistencyPreValidationError), http.StatusServiceUnavailable, RouterReplyNoProviders, noProviders},
 		// NO_PROVIDER_ANSWER: the budget, or an attempt with no answer to forward.
 		{"the budget ran out before an attempt came back", &common.RelayResult{}, fmt.Errorf("relay: %w", context.DeadlineExceeded), http.StatusGatewayTimeout, RouterReplyNoProviderAnswer, noAnswerWithin},
-		{"the budget ran out waiting to select", nil, routersession.ContextDoneNoNeedToLockSelectionError, http.StatusGatewayTimeout, RouterReplyNoProviderAnswer, noAnswerWithin},
 		{"a provider was asked and no answer can be forwarded", asked, errors.New("failed relay, insufficient results: " + cause), http.StatusBadGateway, RouterReplyNoProviderAnswer, restNoAnswerMessage},
 		{"a provider attempt's connection broke, unclassified (ticket 5200)", nil, brokenPipeOnAPost(), http.StatusBadGateway, RouterReplyNoProviderAnswer, restNoAnswerMessage},
 		{"a provider attempt's network read timed out, unclassified", nil, fmt.Errorf("http request failed: %w", &url.Error{Op: "Get", URL: "https://node.example.com/v2/SECRETKEY", Err: &net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded}}), http.StatusGatewayTimeout, RouterReplyNoProviderAnswer, noAnswerWithin},
@@ -572,7 +571,6 @@ func TestRESTRouterReplyFor_NoKnownErrorIsARouterFault(t *testing.T) {
 		routersession.ProvidersBlockedByCallerError,
 		routersession.AllProviderEndpointsDisabledError,
 		routersession.ConsistencyPreValidationError,
-		routersession.ContextDoneNoNeedToLockSelectionError,
 		context.DeadlineExceeded,
 		common.APIDisabledError,
 		ErrRESTRequestPathUnreadable,

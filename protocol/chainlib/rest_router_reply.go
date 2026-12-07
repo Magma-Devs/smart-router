@@ -192,7 +192,9 @@ func restRouterReplyFor(relayResult *common.RelayResult, err error) restRouterRe
 	case errors.Is(err, routersession.PairingListEmptyError), errors.Is(err, routersession.AllProviderEndpointsDisabledError),
 		errors.Is(err, routersession.ConsistencyPreValidationError):
 		return restRouterReply{status: http.StatusServiceUnavailable, code: RouterReplyNoProviders, message: "No provider can serve this request."}
-	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, routersession.ContextDoneNoNeedToLockSelectionError):
+	case errors.Is(err, context.DeadlineExceeded):
+		// The budget ran out, waiting to select a provider included: the relay ends with its
+		// context's own error, and GetSessions' selection-lock error never reaches a listener.
 		return restRouterReply{status: http.StatusGatewayTimeout, code: RouterReplyNoProviderAnswer, message: restTimedOutMessage(0)}
 	case providerWasAsked(relayResult):
 		return restRouterReply{status: http.StatusBadGateway, code: RouterReplyNoProviderAnswer, message: restNoAnswerMessage}
