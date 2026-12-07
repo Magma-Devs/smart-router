@@ -35,6 +35,10 @@ import (
 // not sent, and is otherwise UNKNOWN: a status that tells a client to send the call again must
 // never answer a write that may have run. The router has no per-client rate limit, so no reply is
 // RESOURCE_EXHAUSTED with CLIENT_RATE_LIMITED. A node's reply is passed on as it came, with neither.
+//
+// These are the replies to a call: a unary call, and a server stream that cannot start. An open
+// server stream the router ends itself (the subscription manager's UNAVAILABLE) and masked builds'
+// fallback reply name no router error (grpcproxy.RouterReplyError lists them).
 
 // grpcRouterReply is one reply the gRPC listener writes itself: its status code, its sentence, and
 // its router error.
@@ -70,8 +74,9 @@ const grpcRelayFailedMessage = "the router could not complete the request"
 //     NO_PROVIDER_ANSWER;
 //   - a pinned provider that cannot be asked, or no provider that can serve the request
 //     (notServedNamedCode): UNAVAILABLE, PROVIDER_UNAVAILABLE or NO_PROVIDERS;
-//   - the request's time ran out before any attempt came back (context.DeadlineExceeded, or
-//     routersession.ContextDoneNoNeedToLockSelectionError): DEADLINE_EXCEEDED, NO_PROVIDER_ANSWER;
+//   - the request's time ran out before any attempt came back (context.DeadlineExceeded), or before
+//     the router could pick providers for it (routersession.ContextDoneNoNeedToLockSelectionError,
+//     which GetSessions' error wraps): DEADLINE_EXCEEDED, NO_PROVIDER_ANSWER;
 //   - a provider was asked (md names one, replyNamesNoProvider) and none gave an answer the router
 //     passes on: UNAVAILABLE, NO_PROVIDER_ANSWER;
 //   - anything else, a failure no provider was asked for that no rule above reads, which the router
@@ -136,8 +141,12 @@ const grpcWriteOutcomeNotSent = "not_sent"
 // provider an attempt may have reached, one still out included, and leaves out a provider each of
 // whose attempts the router gave up before sending (MAG-5134). It can also name a provider whose one
 // attempt never left the router: a relay with a single attempt is named by its result's provider,
-// with no such check. So it errs toward "may have been sent", never the other way: a request it calls
-// unsent reached no provider. A write is not read by it: its reply says whether it was sent
+// with no such check. Outside cross-validation it therefore errs toward "may have been sent": a
+// request it calls unsent reached no provider. A cross-validated request's reply never carries it
+// (the router sets it only outside cross-validation), so a cross-validated read always looks unsent
+// here, whatever it reached. No reply is wrong for that: every way a cross-validated read fails
+// carries a reason the listener reads first (its CrossValidationFailureReason, or a router sentence
+// or sentinel an earlier rule names). A write is not read by it: its reply says whether it was sent
 // (Router-Write-Outcome: not_sent).
 func replyNamesNoProvider(md metadata.MD) bool {
 	return grpcproxy.MetadataValue(md, common.PROVIDER_ADDRESS_HEADER_NAME) == ""

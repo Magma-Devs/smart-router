@@ -355,9 +355,9 @@ func TestStreamRelayCallback_ReleasesClientOnClose(t *testing.T) {
 // down, reflection down, a limit, a request the method cannot read, a method that does not stream)
 // must surface to the client instead of an empty stream, with the router's own status: the
 // manager's reason is for the router's log and relay_end (MAG-5697). The status names its router
-// error in an ErrorInfo detail, with the request id, as every router reply does (MAG-5131): a
-// stream that could not open on a provider the manager asked is NO_PROVIDER_ANSWER, one no provider
-// was asked for NO_PROVIDERS, and a refusal REQUEST_REFUSED.
+// error in an ErrorInfo detail, with the request id, as the router's replies to a call do
+// (MAG-5131): a stream that could not open on a provider the manager asked is NO_PROVIDER_ANSWER,
+// one no provider was asked for NO_PROVIDERS, and a refusal REQUEST_REFUSED.
 func TestStreamRelayCallback_StartFailurePropagates(t *testing.T) {
 	for _, tc := range []struct {
 		name        string

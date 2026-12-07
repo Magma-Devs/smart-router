@@ -24,10 +24,11 @@ import (
 // (ConvertToJsonRpcRouterBatchReply). ROUTER_FAULT and CLIENT_RATE_LIMITED are reserved there for the
 // router's other replies (MAG-5247): they keep their code.
 //
-// On gRPC every reply the router writes itself carries one, by name, in the Router-Error trailer and
-// as the reason of a google.rpc.ErrorInfo detail (grpcRouterReply, MAG-5131): all but
-// CLIENT_RATE_LIMITED, which is not sent, since gRPC has no per-client limit. The numeric code does
-// not travel there.
+// On gRPC the router's replies to a call (a unary call, a server stream that cannot start) carry
+// one, by name, in the Router-Error trailer and as the reason of a google.rpc.ErrorInfo detail
+// (grpcRouterReply, MAG-5131): all but CLIENT_RATE_LIMITED, which is not sent, since gRPC has no
+// per-client limit. An open server stream the router ends itself, and masked builds' fallback reply,
+// carry none (grpcproxy.RouterReplyError lists them). The numeric code does not travel there.
 type RouterReplyCode struct {
 	Name string
 	Code int

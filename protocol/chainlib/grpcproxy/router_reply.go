@@ -23,6 +23,19 @@ import (
 // The name is one of the router errors JSON-RPC publishes in error.data.router_error
 // (chainlib.RouterReplyCodes). A node's reply carries neither, so a client tells the router's reply
 // from a node's with the same status by them.
+//
+// The replies that carry them are the ones built with RouterReplyError: the listener's answer to a
+// unary call it could not serve, its refusal of a call it does not serve, a server stream that
+// cannot start, and this package's own three (a handler that stopped, a call without a method name,
+// a client that sends a second message). Two kinds of status the router writes carry none of them,
+// nor Router-Guid in their trailers:
+//
+//   - an open server stream the router ends itself, with the subscription manager's UNAVAILABLE
+//     ("upstream refused the subscription", "upstream subscription lost", "router is shutting
+//     down", or the client did not keep up with its pushes), which serveServerStream returns as it
+//     came (StreamResponse.Err). Rules for streams and subscriptions wait for their own chapter of
+//     the rulebook, so on a stream a client cannot yet tell the router's UNAVAILABLE from a node's;
+//   - in masked builds (ReturnMaskedErrors), the listener's fallback reply to a failed relay.
 
 // RouterErrorDomain is the domain of the ErrorInfo detail on a reply the router writes itself.
 const RouterErrorDomain = "smartrouter"
@@ -66,8 +79,8 @@ func RouterReplyStatus(code codes.Code, message, routerError string, info map[st
 // error routerError, for the request guid: it puts Router-Guid and Router-Error on md, the metadata
 // the reply's trailers carry (SetRouterReplyKeys), and returns the status (RouterReplyStatus) whose
 // ErrorInfo detail names guid and, whenever md carries them, the write's outcome
-// (Router-Write-Outcome) and hash (Router-Tx-Hash). Every router reply on gRPC is built here, so
-// none leaves out what its trailers say about a write.
+// (Router-Write-Outcome) and hash (Router-Tx-Hash). Every reply that names a router error is built
+// here (the list above), so none of them leaves out what its trailers say about a write.
 func RouterReplyError(md metadata.MD, code codes.Code, message, routerError, guid string) error {
 	SetRouterReplyKeys(md, routerError, guid)
 	return RouterReplyStatus(code, message, routerError, map[string]string{

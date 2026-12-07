@@ -46,3 +46,15 @@ var ( // Consumer Side Errors
 // SessionOutOfSyncGRPCCode is the gRPC status code used when wrapping SessionOutOfSyncError
 // as a gRPC status error. This value was historically derived from the cosmos SDK error code (677).
 const SessionOutOfSyncGRPCCode = 677
+
+// wordsWrappingError is an error whose text is words and whose cause, for errors.Is and errors.As,
+// is cause: a returned error whose words stay what they were while it wraps the sentinel it stands
+// for, as GetSessions' error for a request that ran out of time before selection wraps
+// ContextDoneNoNeedToLockSelectionError.
+type wordsWrappingError struct {
+	words string
+	cause error
+}
+
+func (e *wordsWrappingError) Error() string { return e.words }
+func (e *wordsWrappingError) Unwrap() error { return e.cause }
