@@ -373,3 +373,27 @@ func TestRetryOutOfPairing_AtInfoWritesTheRecoveryOnly(t *testing.T) {
 	require.Contains(t, logs, "retry: provider verification still failing", "a provider still out keeps its warn/error count")
 	require.NotContains(t, logs, "[+] provider re-registered successfully")
 }
+
+func (rpsr *RPCSmartRouter) revalidateTier(
+	ctx context.Context,
+	failed []*routersession.RPCStaticProviderEndpoint,
+	chainParser chainlib.ChainParser,
+	rpcEndpoint *routersession.RPCEndpoint,
+	tier reverifyTier,
+	only map[string][]chainlib.CheckID,
+	countAttempt bool,
+) (recovered, stillFailed []*routersession.RPCStaticProviderEndpoint) {
+	batch := rpsr.probeFailedTier(ctx, failed, chainParser, rpcEndpoint, tier, only)
+	rpsr.mu.Lock()
+	defer rpsr.mu.Unlock()
+	return batch.applyLocked(rpsr.reverifyInputs[rpcEndpoint.Key()], rpcEndpoint, tier, countAttempt)
+}
+
+func (rpsr *RPCSmartRouter) readmitRecoveredProviders(key string, endpoint *routersession.RPCEndpoint, convert func([]*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ConsumerSessionsWithProvider, primary, backup []*routersession.RPCStaticProviderEndpoint) {
+	rpsr.mu.Lock()
+	after := rpsr.readmitRecoveredProvidersLocked(key, endpoint, convert, primary, backup)
+	rpsr.mu.Unlock()
+	if after != nil {
+		after()
+	}
+}

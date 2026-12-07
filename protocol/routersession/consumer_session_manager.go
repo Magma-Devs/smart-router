@@ -1684,7 +1684,9 @@ func diffAddressSets(previous, current []string) (added, removed, carriedOver []
 	return added, removed, carriedOver
 }
 
-// reads cs.currentEpoch atomically
+// PairingEpoch returns the epoch actually installed in the serving session manager.
+func (csm *ConsumerSessionManager) PairingEpoch() uint64 { return csm.atomicReadCurrentEpoch() }
+
 func (csm *ConsumerSessionManager) atomicWriteCurrentEpoch(epoch uint64) {
 	atomic.StoreUint64(&csm.currentEpoch, epoch)
 }

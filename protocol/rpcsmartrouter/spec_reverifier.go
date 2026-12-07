@@ -160,10 +160,9 @@ type chainReverifyInputs struct {
 	// two: a retry re-runs only its due checks and keeps the other verdicts it read, so one
 	// that started during the pass would win over the pass's whole verdict with older
 	// ones. Guarded by RPCSmartRouter.mu.
-	fullPasses        uint64
-	fullPassesRunning int
-	fullPassDone      chan struct{}
-	// pairingResets counts the /debug/reset-pairing rebuilds of this chain. An full pass
+	fullPasses   uint64
+	fullPassDone chan struct{}
+	// pairingResets counts the /debug/reset-pairing rebuilds of this chain. A full pass
 	// that one overtook drops its verdicts, which it probed before the reset, and keeps the
 	// pairing the reset left (MAG-5318). Guarded by RPCSmartRouter.mu.
 	pairingResets uint64
@@ -173,20 +172,14 @@ type chainReverifyInputs struct {
 // RPCSmartRouter.mu, and call endFullPass once the pass has committed.
 func (inputs *chainReverifyInputs) beginFullPass() {
 	inputs.fullPasses++
-	if inputs.fullPassesRunning == 0 {
-		inputs.fullPassDone = make(chan struct{})
-	}
-	inputs.fullPassesRunning++
+	inputs.fullPassDone = make(chan struct{})
 }
 
 // endFullPass marks a full pass committed, and lets the retries waiting for it go
 // once no other is in flight. Callers hold RPCSmartRouter.mu.
 func (inputs *chainReverifyInputs) endFullPass() {
-	inputs.fullPassesRunning--
-	if inputs.fullPassesRunning == 0 {
-		close(inputs.fullPassDone)
-		inputs.fullPassDone = nil
-	}
+	close(inputs.fullPassDone)
+	inputs.fullPassDone = nil
 }
 
 // fullPassSince reports whether a full pass started on the chain after a retry read
@@ -497,6 +490,7 @@ func (inputs *chainReverifyInputs) configuredFor(tier reverifyTier) []*routerses
 // reverifyProbe is one provider's re-verification before its verdict is applied.
 type reverifyProbe struct {
 	provider *routersession.RPCStaticProviderEndpoint
+	skipped  bool // every URL was held off, so no request was sent
 	// err is the verdict: nil when the provider passed.
 	err error
 	// admission is what this pass admitted the provider for, before the merge with the
@@ -561,6 +555,7 @@ func probeReverification(
 				utils.LogAttr("chain", inputs.rpcEndpoint.ChainID),
 				utils.LogAttr("provider", p.Name),
 			)
+			result.skipped = true
 			result.err = common.StatusCodeError429
 			return result
 		}

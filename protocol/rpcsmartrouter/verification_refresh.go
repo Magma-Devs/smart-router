@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
-	"os"
 	"slices"
 	"time"
 
@@ -26,36 +25,6 @@ func validateReverificationSchedule(interval, jitter time.Duration) error {
 		return fmt.Errorf("--%s must be positive and --%s non-negative, with a representable total duration", common.VerificationsIntervalFlag, common.VerificationsJitterFlag)
 	}
 	return nil
-}
-
-// The hostname separates replicas; the configuration separates co-located routers.
-// Credentials enter only the in-memory checksum and neither it nor the seed is logged.
-func reverificationSeed(host, chainKey string, inputs *chainReverifyInputs) string {
-	h := sha256.New()
-	part := func(value string) {
-		var length [8]byte
-		binary.LittleEndian.PutUint64(length[:], uint64(len(value)))
-		_, _ = h.Write(length[:])
-		_, _ = h.Write([]byte(value))
-	}
-	part(host)
-	part(chainKey)
-	if inputs.rpcEndpoint != nil {
-		part(inputs.rpcEndpoint.NetworkAddress)
-	}
-	for _, tier := range []reverifyTier{reverifyTierStatic, reverifyTierBackup} {
-		part(tier.String())
-		for _, provider := range inputs.configuredFor(tier) {
-			part(provider.Name)
-			for _, url := range provider.NodeUrls {
-				part(url.UrlStr())
-				for _, addon := range url.Addons {
-					part(addon)
-				}
-			}
-		}
-	}
-	return string(h.Sum(nil))
 }
 
 func reverificationJitter(window time.Duration, seed string, pass uint64) time.Duration {
@@ -98,30 +67,38 @@ func runReverificationSchedule(ctx context.Context, interval, jitter time.Durati
 	}
 }
 
-func (rpsr *RPCSmartRouter) startReverification(ctx context.Context) {
-	host, _ := os.Hostname()
+func (rpsr *RPCSmartRouter) startReverification(ctx context.Context, instance string) {
 	interval, jitter := SpecReVerifyInterval, SpecReVerifyJitter
 	rpsr.mu.Lock()
 	for key, inputs := range rpsr.reverifyInputs {
 		if inputs == nil {
 			continue
 		}
-		seed := reverificationSeed(host, key, inputs)
+		seed := instance + "/" + key
 		utils.FormatInfo("re-verify: periodic checks scheduled",
 			utils.LogAttr("chainKey", key), utils.LogAttr("interval", interval.String()),
 			utils.LogAttr("jitterWindow", jitter.String()),
 			utils.LogAttr("firstRunIn", reverificationDelay(interval, jitter, seed, 0).String()))
 		go runReverificationSchedule(ctx, interval, jitter, seed, waitReverification, func() {
-			rpsr.reverifyChain(ctx, key, rpsr.epochTimer.GetCurrentEpoch)
+			rpsr.reverifyChain(ctx, key)
 		})
 	}
 	rpsr.mu.Unlock()
 }
 
+// Membership updates join the installed pairing. The wall clock can cross a
+// boundary before the epoch callback reaches this chain.
+func (rpsr *RPCSmartRouter) servingEpochLocked(key string) uint64 {
+	if sm := rpsr.sessionManagers[key]; sm != nil {
+		return sm.PairingEpoch()
+	}
+	return 0 // Test fixtures without a session manager have no installed epoch.
+}
+
 // reverifyChain runs a full capability pass independently of session rotation. Its
 // barrier makes partial retries keep the latest full verdicts; a pairing reset while
 // it probes invalidates the pass. Only a new completed pass advances failure streaks.
-func (rpsr *RPCSmartRouter) reverifyChain(ctx context.Context, chainKey string, currentEpoch func() uint64) {
+func (rpsr *RPCSmartRouter) reverifyChain(ctx context.Context, chainKey string) {
 	if _, ok := rpsr.lockBetweenFullPasses(ctx, chainKey); !ok {
 		return
 	}
@@ -150,7 +127,7 @@ func (rpsr *RPCSmartRouter) reverifyChain(ctx context.Context, chainKey string, 
 	if ctx.Err() != nil || inputs.pairingResets != resets {
 		return
 	}
-	epoch := currentEpoch()
+	epoch := rpsr.servingEpochLocked(chainKey)
 	// Epoch rotation may have happened during the probes. Reconcile against the
 	// current pairing, never the session maps the pass started with.
 	resetReverifiedHealth(inputs, reverifyTierStatic, rpsr.providerSessions[chainKey], static)
@@ -176,16 +153,28 @@ func (rpsr *RPCSmartRouter) reverifyChain(ctx context.Context, chainKey string, 
 // fresh health budget. An epoch by itself cannot resurrect a disabled, dead url.
 func resetReverifiedHealth(inputs *chainReverifyInputs, tier reverifyTier, sessions map[uint64]*routersession.ConsumerSessionsWithProvider, probes []reverifyProbe) {
 	failed := failedReverification(inputs, tier, probes)
-	probed := make(map[string]bool, len(probes))
+	active := byName(sessions)
 	for _, probe := range probes {
-		probed[probe.provider.Name] = !inputs.superseded(tier, probe.provider.Name, probe.started)
-	}
-	for _, session := range sessions {
-		if _, failing := failed[session.PublicAddress]; failing || !probed[session.PublicAddress] {
+		name := probe.provider.Name
+		session := active[name]
+		if _, failing := failed[name]; failing || session == nil || probe.skipped || inputs.superseded(tier, name, probe.started) {
 			continue
 		}
+		// The session can omit refused URLs. Match by address, not session
+		// index. If two configurations share an address, require both to pass.
+		var unverified map[string]bool
+		if probe.admission.Verified() {
+			unverified = make(map[string]bool)
+			for i, url := range reverifyNodeUrls(probe.provider, inputs.chainParser) {
+				if !probe.admission.URLAsked(i) || probe.admission.URLRefused(i) {
+					unverified[url.Url] = true
+				}
+			}
+		}
 		for _, endpoint := range session.Endpoints {
-			endpoint.ResetHealth()
+			if !unverified[endpoint.NetworkAddress] {
+				endpoint.ResetHealthAfterVerification(probe.started)
+			}
 		}
 	}
 }

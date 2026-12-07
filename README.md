@@ -458,16 +458,18 @@ Subsequent passes wait 15–17 minutes from completion. The interval is set by
 `--verifications-interval` (default `15m`) and the additional jitter by
 `--verifications-jitter` (default `2m`). The first refresh waits the smaller
 of those durations plus an offset inside the interval. Zero jitter disables
-all staggering and waits exactly the interval on every pass. The hostname,
-chain and configuration distinguish co-located chains and replicas. A slow
+all staggering and waits exactly the interval on every pass. Each router's random startup identifier and the chain key spread the checks even
+when replicas have identical hostnames and configuration. A slow
 pass never overlaps itself or triggers catch-up work.
 
 The synchronized epoch boundary rotates session objects without probing upstreams
 or resetting endpoint health. A completed full pass applies each verdict once;
 providers it genuinely failed keep their disabled URLs, and providers it verified
 can recover their health budget. The ordinary endpoint health prober and failing
-checks' existing retry/backoff schedules continue independently. A full pass does
-not reset the session manager when its pairing is unchanged. Context cancellation
+checks' existing retry/backoff schedules continue independently. A held-off URL keeps its health while a sibling is verified. A check that started
+before a URL was disabled cannot re-enable it. A recovered provider joins the
+epoch its chain is serving, even when a wall-clock boundary has just passed.
+An unchanged pairing keeps its session manager state. Context cancellation
 or a concurrent manual pairing reset discards the pass's verdicts.
 
 **`GET /debug/verification`** shows, per chain and configured provider, what it is failing (`scope`, `service`, `check`, `severity`, and `since`, the start `smartrouter_provider_verification_failed` publishes), whether it is in the pairing, and when each check it is failing is next retried (`retries`, one entry per check, earliest due first: `check`, `addon`, `extension`, or `wholePass` for a provider whose pass gave no verdicts to read, with `attempts`, `pendingSince` and `nextRetryAt`; a url that could not be dialed, or that a pass did not ask because it is held off after a rate limit, has the entry `check: connect`, and its retry dials that url alone), with the retry delays in force (MAG-3950). A test can shorten those with `--verification-retry-delay` and `--verification-retry-max-delay` instead of waiting 30s to 15m between retries.

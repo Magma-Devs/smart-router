@@ -506,11 +506,11 @@ func (rpsr *RPCSmartRouter) retryPaired(ctx context.Context, chainKey string, st
 	probedBackup := probeReverification(reverifyCtx, inputs, backup, due.of(reverifyTierBackup), lastBackup)
 
 	rpsr.mu.Lock()
-	if inputs.fullPassSince(passes) {
+	if ctx.Err() != nil || inputs.fullPassSince(passes) {
 		rpsr.mu.Unlock()
 		return
 	}
-	epoch := rpsr.epochTimer.GetCurrentEpoch()
+	epoch := rpsr.servingEpochLocked(chainKey)
 	nextStatic, demotedStatic, promotedStatic := decideReverification(inputs, rpsr.providerSessions[chainKey], reverifyTierStatic, epoch, probedStatic, true)
 	nextBackup, demotedBackup, promotedBackup := decideReverification(inputs, rpsr.backupProviderSessions[chainKey], reverifyTierBackup, epoch, probedBackup, true)
 	// A provider the epoch demoted after the loop listed it as paired is promoted here when
@@ -556,6 +556,10 @@ func (inputs *chainReverifyInputs) lastPassesOf(tier reverifyTier, providers []*
 func (rpsr *RPCSmartRouter) lockBetweenFullPasses(ctx context.Context, chainKey string) (passes uint64, ok bool) {
 	for {
 		rpsr.mu.Lock()
+		if ctx.Err() != nil {
+			rpsr.mu.Unlock()
+			return 0, false
+		}
 		inputs := rpsr.reverifyInputs[chainKey]
 		if inputs == nil || inputs.fullPassDone == nil {
 			if inputs != nil {
@@ -661,9 +665,21 @@ func (rpsr *RPCSmartRouter) retryOutOfPairing(
 		utils.LogAttr("failedBackup", len(backup)),
 	)
 	reverifyCtx := common.WithErrorSource(ctx, common.ErrorSourceReverify)
-	recoveredStatic, _ := rpsr.revalidateTier(reverifyCtx, static, chainParser, rpcEndpoint, reverifyTierStatic, due.of(reverifyTierStatic), countAttempt)
-	recoveredBackup, _ := rpsr.revalidateTier(reverifyCtx, backup, chainParser, rpcEndpoint, reverifyTierBackup, due.of(reverifyTierBackup), countAttempt)
-	rpsr.readmitRecoveredProviders(chainKey, rpcEndpoint, convertProvidersToSessions, recoveredStatic, recoveredBackup)
+	primary := rpsr.probeFailedTier(reverifyCtx, static, chainParser, rpcEndpoint, reverifyTierStatic, due.of(reverifyTierStatic))
+	standby := rpsr.probeFailedTier(reverifyCtx, backup, chainParser, rpcEndpoint, reverifyTierBackup, due.of(reverifyTierBackup))
+	rpsr.mu.Lock()
+	if ctx.Err() != nil {
+		rpsr.mu.Unlock()
+		return
+	}
+	inputs := rpsr.reverifyInputs[chainKey]
+	recoveredStatic, _ := primary.applyLocked(inputs, rpcEndpoint, reverifyTierStatic, countAttempt)
+	recoveredBackup, _ := standby.applyLocked(inputs, rpcEndpoint, reverifyTierBackup, countAttempt)
+	after := rpsr.readmitRecoveredProvidersLocked(chainKey, rpcEndpoint, convertProvidersToSessions, recoveredStatic, recoveredBackup)
+	rpsr.mu.Unlock()
+	if after != nil {
+		after()
+	}
 }
 
 // queueDemoted adds the providers a full pass demoted to a chain's failed list. A
