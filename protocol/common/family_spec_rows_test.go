@@ -69,8 +69,8 @@ var interfaceTablesNotYetInSpecs = map[ChainFamily]map[TransportType]string{
 }
 
 // declaredDifferences are the differences PRD §8.2 lets stand once declared, keyed by the start of
-// the difference's line, with the reason (Appendix B's row) as the value. Appendix B's differences
-// are closed at Step 1 (STRKS imports STRK; NAMTSE, THORCHAIN and the four jsonrpc Cosmos chains
+// the difference's line, with the reason as the value: Appendix B's row, or the lava-specs change
+// that makes the difference on purpose. Appendix B's own differences are closed at Step 1 (STRKS imports STRK; NAMTSE, THORCHAIN and the four jsonrpc Cosmos chains
 // carry their own rows; CANTO stops inheriting), except its five disabled Cosmos roots, which no
 // router serves and the check leaves out. A declaration that no longer matches a difference fails,
 // so the list can't go stale.
@@ -100,8 +100,10 @@ var declaredDifferences = map[string]string{
 // bitcoinRESTBroadcastDifference is lava-specs #252's: BTC, and BTCT, BTCT4, BCH and BCHT through their
 // imports, read bitcoind's words in a 400 from POST /tx/send (Blockdaemon's Universal API relays the
 // node's refusal there) as the verdict their JSON-RPC rows give, where the Bitcoin family reads the 400
-// as USER_INVALID_REQUEST. Both are C2. The rows are writes, so the router acts on them only at stage
-// all; until then it counts their hits.
+// as USER_INVALID_REQUEST. Both verdicts are C2. The rows are writes, so the router acts on them only
+// at stage all, and before then each hit counts as a write mismatch. The family check never reads the
+// stage: these declarations go stale only when the Bitcoin family table gives the same verdicts, or
+// the rows leave lava-specs.
 const bitcoinRESTBroadcastDifference = "lava-specs #252: bitcoind's refusal in a 400 from POST /tx/send gets its JSON-RPC rows' " +
 	"verdict (C2) instead of USER_INVALID_REQUEST (C2); the router acts on it from stage all on"
 
