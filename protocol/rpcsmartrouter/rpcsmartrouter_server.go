@@ -7449,18 +7449,29 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 	return relayLatency, nil
 }
 
-// attemptClocks returns a direct relay's window, when the state machine dispatches the next
-// endpoint, and its attempt budget, how long one attempt may live. Both come from
-// GetProcessingTimeout, so they agree with the clocks the state machine runs on: a window it widens
-// (Sui's gRPC ExecuteTransaction gets 80s) is the window here too.
+// attemptClocks returns a direct relay's window and its attempt budget, how long one attempt may
+// live.
 //
-// An attempt lives the processing budget, except a copy of a write: it gets
-// common.WriteCopyBudget, so a silent node holds the caller for that long at most, not for the
-// whole processing budget (MAG-4067).
+// The window is chainlib.GetRelayTimeout's, as it always was on the send path. The session's
+// expected latency (CalculateExpectedLatency, half the window) and the gRPC reflection pre-check in
+// relayInnerDirect read it.
+//
+// The attempt budget is the processing budget from GetProcessingTimeout, the one the state machine
+// runs on, except for a copy of a write. That copy gets common.WriteCopyBudget, computed from the
+// state machine's window and that budget, so a silent node no longer holds the caller for the whole
+// processing budget (MAG-4067). The state machine's window is GetProcessingTimeout's, not the one
+// above: it pins Sui's gRPC ExecuteTransaction at 80s, so those copies keep 80s instead of the
+// floor. The pin reaches nothing else here: a Sui execute's latency is scored, and its pre-check
+// bounded, by the same window as before.
+//
+// A copy that never answers ends at its attempt budget plus the url's own timeout
+// (LowerContextTimeoutWithDuration), counted from after any gRPC reflection pre-check.
 func (rpcss *RPCSmartRouterServer) attemptClocks(chainMessage chainlib.ChainMessage) (window, attemptBudget time.Duration) {
-	processingTimeout, window := rpcss.GetProcessingTimeout(chainMessage)
+	_, averageBlockTime, _, _ := rpcss.chainParser.ChainBlockStats()
+	window = chainlib.GetRelayTimeout(chainMessage, averageBlockTime)
+	processingTimeout, stateMachineWindow := rpcss.GetProcessingTimeout(chainMessage)
 	if chainlib.GetStateful(chainMessage) == common.CONSISTENCY_SELECT_ALL_PROVIDERS {
-		return window, common.WriteCopyBudget(window, processingTimeout)
+		return window, common.WriteCopyBudget(stateMachineWindow, processingTimeout)
 	}
 	return window, processingTimeout
 }

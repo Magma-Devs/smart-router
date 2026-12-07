@@ -219,8 +219,10 @@ func TestWriteCopyBudget_SilentNodeIsBlamed(t *testing.T) {
 }
 
 // The window a copy's budget starts from is the one the state machine runs on: GetProcessingTimeout
-// widens Sui's gRPC ExecuteTransaction to 80s, so its copies keep 80s rather than the floor; a write
-// with a short window gets the floor; a read keeps the processing budget.
+// widens Sui's gRPC ExecuteTransaction to 80s, so its copies keep 80s rather than the floor. The
+// send path's own window, which scores the session's latency and bounds the gRPC reflection
+// pre-check, stays chainlib.GetRelayTimeout's. A write with a short window gets the floor; a read
+// keeps the processing budget.
 func TestWriteCopyBudget_AttemptClocks(t *testing.T) {
 	t.Cleanup(common.SwapWriteCopyFloorForTest(0)) // the router's own 60s floor
 
@@ -241,11 +243,14 @@ func TestWriteCopyBudget_AttemptClocks(t *testing.T) {
 	require.True(t, ok)
 	require.True(t, grpcMessage.IsChainListWrite(), "premise: the message is Sui's gRPC write")
 	window, budget := server.attemptClocks(execute)
-	require.Equal(t, 80*time.Second, window)
-	require.Equal(t, 80*time.Second, budget, "Sui's execute keeps its 80s window as its copies' budget")
-
-	processing, _ := server.GetProcessingTimeout(execute)
+	processing, stateMachineWindow := server.GetProcessingTimeout(execute)
+	require.Equal(t, 80*time.Second, stateMachineWindow, "premise: the state machine runs Sui's execute on its 80s window")
 	require.Greater(t, processing, budget, "premise: the processing budget is longer")
+	require.Equal(t, 80*time.Second, budget, "Sui's execute keeps its 80s window as its copies' budget")
+	_, averageBlockTime, _, _ := chainParser.ChainBlockStats()
+	require.Equal(t, chainlib.GetRelayTimeout(execute, averageBlockTime), window,
+		"the window QoS and the reflection pre-check read is not the 80s pin")
+	require.Less(t, window, stateMachineWindow, "premise: the pin is longer than the send path's window")
 
 	otherWrite := message("sui.rpc.v2.ExampleService/OtherWrite", common.CONSISTENCY_SELECT_ALL_PROVIDERS)
 	otherWindow, otherBudget := server.attemptClocks(otherWrite)
