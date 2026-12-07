@@ -2186,8 +2186,8 @@ func (csm *ConsumerSessionManager) GetSessions(ctx context.Context, wantedProvid
 
 	// A pool emptied by the caller's own router-providers-block is the caller's doing, not a router with
 	// no provider for the request: it is marked ProvidersBlockedByCallerError (MAG-5255), with the
-	// error's text unchanged. A pinned refusal keeps its own error. relayRoute is set below; the
-	// deferred check reads it then.
+	// error's text unchanged. A pinned refusal keeps its own error. The deferred check reads relayRoute,
+	// set above from opts, when GetSessions returns.
 	defer func() {
 		if errors.Is(errRet, PairingListEmptyError) && !errors.Is(errRet, SelectedProviderUnavailableError) &&
 			!errors.Is(errRet, SelectedProviderAlreadyFailedError) &&
@@ -3153,16 +3153,18 @@ func (csm *ConsumerSessionManager) selectProviderAddresses(ctx context.Context, 
 			// Providers whose names differ only in case, and a header matching none of them
 			// exactly: which one the caller meant is unknowable. Pinning exists so a request
 			// is never served by a provider the caller did not ask for, so report the
-			// collision rather than picking one.
-			return nil, utils.FormatError(
-				"Selected provider name matches more than one provider",
+			// collision rather than picking one. Each refusal of a pin here is answered over gRPC
+			// with its description alone (common.WithRouterSentence), without the fields after it.
+			const sentence = "Selected provider name matches more than one provider"
+			return nil, common.WithRouterSentence(sentence, utils.FormatError(
+				sentence,
 				SelectedProviderUnavailableError,
 				utils.LogAttr("selectedProvider", selectedProvider),
 				utils.LogAttr("matchingProviders", ambiguous),
 				utils.LogAttr("addon", addon),
 				utils.LogAttr("extensions", extensions),
 				utils.LogAttr("GUID", ctx),
-			)
+			))
 		}
 
 		if providerAddress == "" {
@@ -3175,17 +3177,18 @@ func (csm *ConsumerSessionManager) selectProviderAddresses(ctx context.Context, 
 			// list. Calling that "unknown" would tell an operator their provider does not exist
 			// in the middle of an outage, which is the same class of misdirection the split of
 			// this error from SelectedProviderAlreadyFailedError exists to remove. The sentinel
-			// carries the precision; this description has to stay true for every way the branch
-			// is reached.
-			return nil, utils.FormatError(
-				"Selected provider not available",
+			// carries the precision; this description, which a gRPC caller reads alone, has to
+			// stay true for every way the branch is reached.
+			const sentence = "Selected provider not available"
+			return nil, common.WithRouterSentence(sentence, utils.FormatError(
+				sentence,
 				SelectedProviderUnavailableError,
 				utils.LogAttr("selectedProvider", selectedProvider),
 				utils.LogAttr("validProviders", validAddresses),
 				utils.LogAttr("addon", addon),
 				utils.LogAttr("extensions", extensions),
 				utils.LogAttr("GUID", ctx),
-			)
+			))
 		}
 
 		// If the pinned provider has already been added to ignoredProvidersList during this
@@ -3198,15 +3201,16 @@ func (csm *ConsumerSessionManager) selectProviderAddresses(ctx context.Context, 
 		// addresses that came out of the pairing, so folding case here as well would let a
 		// case-twin's failure reject a provider that never failed.
 		if _, ignored := ignoredProvidersList[providerAddress]; ignored {
-			return nil, utils.FormatWarning(
-				"Selected provider cannot be retried",
+			const sentence = "Selected provider cannot be retried"
+			return nil, common.WithRouterSentence(sentence, utils.FormatWarning(
+				sentence,
 				SelectedProviderAlreadyFailedError,
 				utils.LogAttr("provider", providerAddress),
 				utils.LogAttr("selectedProvider", selectedProvider),
 				utils.LogAttr("addon", addon),
 				utils.LogAttr("extensions", extensions),
 				utils.LogAttr("GUID", ctx),
-			)
+			))
 		}
 
 		addresses = []string{providerAddress}
@@ -3246,15 +3250,16 @@ func (csm *ConsumerSessionManager) selectProviderAddresses(ctx context.Context, 
 		// pin exists to prevent. Refuse the way router-select-provider does, and keep the session's
 		// choice: the provider answered, it is not unusable.
 		if _, failedThisRequest := triedByThisRequest[stickysession.Provider]; failedThisRequest {
-			return nil, utils.FormatWarning(
-				"Sticky session provider cannot be retried",
+			const sentence = "Sticky session provider cannot be retried"
+			return nil, common.WithRouterSentence(sentence, utils.FormatWarning(
+				sentence,
 				SelectedProviderAlreadyFailedError,
 				utils.LogAttr("provider", stickysession.Provider),
 				utils.LogAttr("id", stickiness),
 				utils.LogAttr("addon", addon),
 				utils.LogAttr("extensions", extensions),
 				utils.LogAttr("GUID", ctx),
-			)
+			))
 		}
 		if slices.Contains(validAddresses, stickysession.Provider) && !csm.methodURLsOutLocked(stickysession.Provider, addon, extensions, relayRoute) {
 			// A provider that is still a valid address but was set aside during this GetSessions
@@ -3271,15 +3276,16 @@ func (csm *ConsumerSessionManager) selectProviderAddresses(ctx context.Context, 
 			// When the caller already holds a session (a refill after a success), it keeps that
 			// session and ignores this error.
 			if _, setAside := ignoredProvidersList[stickysession.Provider]; setAside {
-				return nil, utils.FormatWarning(
-					"Sticky session provider cannot take this request; a sticky request is not served by another provider",
+				const sentence = "Sticky session provider cannot take this request; a sticky request is not served by another provider"
+				return nil, common.WithRouterSentence(sentence, utils.FormatWarning(
+					sentence,
 					SelectedProviderUnavailableError,
 					utils.LogAttr("provider", stickysession.Provider),
 					utils.LogAttr("id", stickiness),
 					utils.LogAttr("addon", addon),
 					utils.LogAttr("extensions", extensions),
 					utils.LogAttr("GUID", ctx),
-				)
+				))
 			}
 			addresses = []string{stickysession.Provider}
 			utils.FormatTrace("returning sticky session", utils.LogAttr("provider", stickysession.Provider), utils.LogAttr("id", stickiness), utils.LogAttr("GUID", ctx))

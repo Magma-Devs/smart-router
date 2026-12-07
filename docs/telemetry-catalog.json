@@ -2739,6 +2739,404 @@
           ]
         }
       ]
+    },
+    {
+      "name": "provider_blocked",
+      "schema": 1,
+      "level": "info",
+      "contract": "docs/PROVIDER-LIFECYCLE-EVENTS.md",
+      "fields": [
+        {
+          "name": "event",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "schema",
+          "type": "number",
+          "always": true
+        },
+        {
+          "name": "upstream",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "chain",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "api_interface",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "address",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "block_reason",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "detail",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "reported",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "scope",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "blocked_count",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "valid_remaining",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "GUID",
+          "type": "string",
+          "always": true
+        }
+      ]
+    },
+    {
+      "name": "provider_epoch_release",
+      "schema": 1,
+      "level": "info",
+      "contract": "docs/PROVIDER-LIFECYCLE-EVENTS.md",
+      "fields": [
+        {
+          "name": "event",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "schema",
+          "type": "number",
+          "always": true
+        },
+        {
+          "name": "upstream",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "chain",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "api_interface",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "route",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "provider",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "isBackup",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "epoch",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "GUID",
+          "type": "string",
+          "always": true
+        }
+      ]
+    },
+    {
+      "name": "provider_pool_empty",
+      "schema": 1,
+      "level": "warn",
+      "contract": "docs/PROVIDER-LIFECYCLE-EVENTS.md",
+      "fields": [
+        {
+          "name": "event",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "schema",
+          "type": "number",
+          "always": true
+        },
+        {
+          "name": "upstream",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "chain",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "api_interface",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "reason",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "repeat",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "pairing_generation",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "capable",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "capable_blocked",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "spec",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "pairing_size",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "valid",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "blocked",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "backup_pool",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "last_pairing_update",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "addon",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "extensions",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "GUID",
+          "type": "string",
+          "always": true
+        }
+      ]
+    },
+    {
+      "name": "provider_reconnected",
+      "schema": 1,
+      "level": "info",
+      "contract": "docs/PROVIDER-LIFECYCLE-EVENTS.md",
+      "fields": [
+        {
+          "name": "event",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "schema",
+          "type": "number",
+          "always": true
+        },
+        {
+          "name": "upstream",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "chain",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "api_interface",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "provider",
+          "type": "string",
+          "always": true
+        }
+      ]
+    },
+    {
+      "name": "provider_reverified",
+      "schema": 1,
+      "level": "info|warn",
+      "contract": "docs/PROVIDER-LIFECYCLE-EVENTS.md",
+      "fields": [
+        {
+          "name": "event",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "schema",
+          "type": "number",
+          "always": true
+        },
+        {
+          "name": "error",
+          "type": "string",
+          "always": false
+        },
+        {
+          "name": "upstream",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "chain",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "api_interface",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "tier",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "outcome",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "provider",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "consecutiveFailures",
+          "type": "string",
+          "always": false
+        },
+        {
+          "name": "demoteAfter",
+          "type": "string",
+          "always": false
+        }
+      ]
+    },
+    {
+      "name": "provider_unblocked",
+      "schema": 1,
+      "level": "info",
+      "contract": "docs/PROVIDER-LIFECYCLE-EVENTS.md",
+      "fields": [
+        {
+          "name": "event",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "schema",
+          "type": "number",
+          "always": true
+        },
+        {
+          "name": "upstream",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "chain",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "api_interface",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "address",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "released_by",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "block_reason",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "blocked_for",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "scope",
+          "type": "string",
+          "always": true
+        },
+        {
+          "name": "blocked_count",
+          "type": "string",
+          "always": true
+        }
+      ]
     }
   ],
   "error_codes": [

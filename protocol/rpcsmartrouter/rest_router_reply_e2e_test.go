@@ -108,7 +108,7 @@ func TestRESTRouterReply_EndToEnd_MAG5255(t *testing.T) {
 		require.Equal(t, http.StatusBadRequest, read.status, read.body)
 		routerError, message := restRouterError(t, read)
 		require.Equal(t, chainlib.RouterReplyRequestRefused.Name, routerError)
-		require.Equal(t, "The request's router-providers-block excludes every provider of this router.", message)
+		require.Equal(t, "The request's router-providers-block excludes every provider that could serve this request.", message)
 		require.Empty(t, append(first.received(), second.received()...), "no provider is asked")
 
 		iface.headers = map[string]string{common.BLOCK_PROVIDERS_ADDRESSES_HEADER_NAME: "upstream-1"}

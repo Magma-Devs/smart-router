@@ -813,7 +813,7 @@ func restNotSentWriteReply(cause error, dispatched int) (code chainlib.RouterRep
 	case dispatched == 0 && (errors.Is(cause, routersession.PairingListEmptyError) ||
 		errors.Is(cause, routersession.AllProviderEndpointsDisabledError) || errors.Is(cause, routersession.ConsistencyPreValidationError)):
 		code, message = chainlib.RouterReplyNoProviders, noProvidersNotSentMessage
-	case dispatched == 0 && (errors.Is(cause, context.DeadlineExceeded) || errors.Is(cause, routersession.ContextDoneNoNeedToLockSelectionError)):
+	case dispatched == 0 && errors.Is(cause, context.DeadlineExceeded):
 		return chainlib.RouterReplyNoProviderAnswer, http.StatusGatewayTimeout, noProviderAnswerNotSentMessage
 	}
 	return code, restWriteReplyStatus(code), message

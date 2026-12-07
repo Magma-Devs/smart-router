@@ -327,7 +327,7 @@ func TestRESTWrite_ARequestTheRouterRefusesIsNotSent(t *testing.T) {
 		var reply restRouterWriteReply
 		require.NoError(t, json.Unmarshal([]byte(read.body), &reply), read.body)
 		require.Equal(t, chainlib.RouterReplyRequestRefused.Name, reply.Error.Code)
-		require.Equal(t, "The request's router-providers-block excludes every provider of this router.", reply.Error.Message)
+		require.Equal(t, "The request's router-providers-block excludes every provider that could serve this request.", reply.Error.Message)
 		require.Equal(t, read.guid, reply.Error.Data["guid"])
 		require.Equal(t, writeOutcomeNotSent, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
 		require.Zero(t, first.Load()+second.Load(), "no provider is asked")
@@ -615,7 +615,6 @@ func TestRESTNotSentWriteReply(t *testing.T) {
 		{"every endpoint disabled", routersession.AllProviderEndpointsDisabledError, 0, chainlib.RouterReplyNoProviders, 503, noProvidersNotSentMessage},
 		{"every endpoint behind the chain tip", routersession.ConsistencyPreValidationError, 0, chainlib.RouterReplyNoProviders, 503, noProvidersNotSentMessage},
 		{"the budget ran out before dispatch", context.DeadlineExceeded, 0, chainlib.RouterReplyNoProviderAnswer, 504, noProviderAnswerNotSentMessage},
-		{"the selection lock outlived the budget", routersession.ContextDoneNoNeedToLockSelectionError, 0, chainlib.RouterReplyNoProviderAnswer, 504, noProviderAnswerNotSentMessage},
 		{"every copy refused its connection", errors.New("dial tcp: connection refused"), 2, chainlib.RouterReplyNoProviderAnswer, 502, noProviderAnswerNotSentMessage},
 		{"copies went out, then the pool emptied", routersession.PairingListEmptyError, 2, chainlib.RouterReplyNoProviderAnswer, 502, noProviderAnswerNotSentMessage},
 		// Answered by the listener's refusal before this reply is made (SendParsedRelay); were it made,

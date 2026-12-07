@@ -1,6 +1,7 @@
 // telemetrycatalog writes the telemetry catalog: every metric family the router and its cache
-// register, their metrics pages' own among them, every declared log event the router writes through
-// utils.LogEvent with its fields, and every error code, as JSON. The file names the build it describes, version and commit, from the
+// register, their metrics pages' own among them, every declared log event the router writes with its
+// fields (through utils.LogEvent, and the narrative lines utils.FormatEvent declares), and every
+// error code, as JSON. The file names the build it describes, version and commit, from the
 // same -ldflags stamp smartrouter_build_info reports; a build without the stamp writes version
 // "dev" and commit "none".
 //
@@ -33,6 +34,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/holdoff"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/performance"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	"github.com/magma-Devs/smart-router/protocol/rpcsmartrouter"
 	"github.com/magma-Devs/smart-router/protocol/telemetrycatalog"
 	"github.com/magma-Devs/smart-router/version"
@@ -102,10 +104,11 @@ var sources = []componentSource{
 	{"cache", registeredBy(cache.RegisterMetricsPage), cache.MetricUnits, "", true},
 }
 
-// events are the declared log events the router writes through utils.LogEvent, by name. A new event
-// is a new row here; TestCatalogNamesEveryDeclaredEvent fails until it is. The provider lifecycle
-// lines (utils.FormatEvent, docs/PROVIDER-LIFECYCLE-EVENTS.md) are not rows: their fields are the
-// attributes of each call, which no marshaller lists.
+// events are the declared log events the router writes, by name: those utils.LogEvent writes, and the
+// narrative lines utils.FormatEvent declares. A new event is a new row here;
+// TestCatalogNamesEveryDeclaredEvent fails until it is. A FormatEvent line's fields are the
+// attributes of each call, which no marshaller lists: its describer lists each call's attributes
+// (telemetrycatalog.DescribeFormatEvent), and tests hold them to the lines the router writes.
 var events = []func() (telemetrycatalog.Event, error){
 	rpcsmartrouter.ConfigEffectiveCatalogEvent,
 	chainlib.ConnectionEndCatalogEvent,
@@ -113,6 +116,13 @@ var events = []func() (telemetrycatalog.Event, error){
 	rpcsmartrouter.RouterShutdownCatalogEvent,
 	rpcsmartrouter.SubscriptionEndCatalogEvent,
 	rpcsmartrouter.VerificationEndCatalogEvent,
+	// utils.FormatEvent: the provider lifecycle events (docs/PROVIDER-LIFECYCLE-EVENTS.md).
+	routersession.ProviderBlockedCatalogEvent,
+	routersession.ProviderEpochReleaseCatalogEvent,
+	routersession.ProviderPoolEmptyCatalogEvent,
+	routersession.ProviderReconnectedCatalogEvent,
+	rpcsmartrouter.ProviderReverifiedCatalogEvent,
+	routersession.ProviderUnblockedCatalogEvent,
 }
 
 // routerManagerCollectors builds a SmartRouterMetricsManager as the router does and returns what it
