@@ -293,6 +293,14 @@ type DirectWSSubscriptionManager struct {
 	// (replaceInBackground). Guarded by lock.
 	closed bool
 
+	// replacements is the context a replacement opened in the background walks under
+	// (replaceInBackground), and Close ends it with stopReplacements: a walk in flight stops
+	// where it is, as the gRPC manager's ends with its context, rather than move on after Close
+	// to the next url, through a pool Close no longer holds and so never closes. Set once, by
+	// NewDirectWSSubscriptionManager.
+	replacements     context.Context
+	stopReplacements context.CancelFunc
+
 	// endErrors holds why the manager ended a subscription of a connection, keyed by client key:
 	// chainlib.ErrSubscriptionClientTooSlow when dropSlowClient dropped the client, and
 	// chainlib.ErrSubscriptionUpstreamLost when the router gave the subscription up
@@ -425,6 +433,7 @@ func NewDirectWSSubscriptionManager(
 	}
 	dwsm.refusing = dwsm.refusesSubscription
 	dwsm.heldOffForSubscriptions = func(url string) bool { return dwsm.subscriptionHoldoffs().HeldOff(url, url) }
+	dwsm.replacements, dwsm.stopReplacements = context.WithCancel(context.Background())
 	return dwsm
 }
 
@@ -2084,7 +2093,8 @@ func (dwsm *DirectWSSubscriptionManager) replaceInBackground(hashedParams string
 	go func() {
 		opened := false
 		defer func() { dwsm.settlePendingSubscription(hashedParams, opened) }()
-		ctx := context.Background()
+		// Close ends it (replacements), and no client's relay record is on it.
+		ctx := dwsm.replacementContext()
 
 		endpoint, err := dwsm.selectEndpoint(ctx, "")
 		if err != nil || !dwsm.replacementGoesOn(hashedParams, endpoint.Url) {
@@ -2136,6 +2146,15 @@ func (dwsm *DirectWSSubscriptionManager) replaceInBackground(hashedParams string
 			utils.LogAttr("endpoint", dwsm.endpointNames.logName(endpoint.Url)),
 		)
 	}()
+}
+
+// replacementContext is the context a replacement walks under (replacements), or, on a manager
+// NewDirectWSSubscriptionManager did not build, one that never ends.
+func (dwsm *DirectWSSubscriptionManager) replacementContext() context.Context {
+	if dwsm.replacements == nil {
+		return context.Background()
+	}
+	return dwsm.replacements
 }
 
 // claimReplacement registers a replacement's open as the pending one for these params, and
@@ -3721,6 +3740,9 @@ func (dwsm *DirectWSSubscriptionManager) Close() {
 	dwsm.lock.Lock()
 	defer dwsm.lock.Unlock()
 	dwsm.closed = true
+	if dwsm.stopReplacements != nil {
+		dwsm.stopReplacements()
+	}
 
 	// Release every client through the same path a disconnect takes, so reply channels
 	// close and watchers wake, then end each subscription. The pools closing below is

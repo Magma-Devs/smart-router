@@ -969,6 +969,50 @@ func TestWSJoin_ClientsArrivingInTurnAreEachServedAtOnce(t *testing.T) {
 	require.Equal(t, int32(1), dials.Load(), "one replacement attempt for the feed")
 }
 
+// The manager closes while a replacement is tried at the url in rotation, which hangs its dial. The
+// replacement's walk ends there. It does not go on after Close to the next url in rotation, where
+// it would open a pool Close no longer holds, with a connection nothing closes and a subscription
+// the node goes on publishing.
+func TestWSJoin_AReplacementInFlightWhenTheManagerClosesOpensNothing(t *testing.T) {
+	nodeA := newMockSubscriptionServer()
+	nodeA.messageInterval = 20 * time.Millisecond
+	t.Cleanup(nodeA.Close)
+	hangAddr, dials := hangingListener(t)
+	hang := "ws://" + hangAddr
+	nodeC := newMockSubscriptionServer()
+	nodeC.subscriptionID = "0x" + strings.Repeat("c", 32)
+	t.Cleanup(nodeC.Close)
+	manager := NewDirectWSSubscriptionManager(getTestMetricsManager(), "jsonrpc", "ETH", "jsonrpc",
+		[]*common.NodeUrl{{Url: nodeA.URL()}, {Url: hang}, {Url: nodeC.URL()}}, nil, nil, nil)
+	t.Cleanup(manager.Close)
+	ranks := &atomic.Pointer[map[string]int]{}
+	ranks.Store(&map[string]int{})
+	manager.SetURLLendRank(func(url string) int { return (*ranks.Load())[url] })
+	const dialTimeout = 300 * time.Millisecond
+	manager.GetOrCreatePool(&common.NodeUrl{Url: hang}).dialTimeout = dialTimeout
+
+	first := lastChanceSubscribe(context.Background(), manager, "first")
+	require.NoError(t, first.err)
+	require.Equal(t, nodeA.URL(), first.servedFrom)
+	ranks.Store(&map[string]int{nodeA.URL(): 2})
+	joiner := lastChanceSubscribe(context.Background(), manager, "joiner")
+	require.NoError(t, joiner.err)
+	require.Equal(t, nodeA.URL(), joiner.servedFrom)
+	require.Eventually(t, func() bool { return dials.Load() == 1 }, 5*time.Second, 5*time.Millisecond,
+		"the replacement was never tried at the url in rotation")
+
+	manager.Close()
+	require.Eventually(t, func() bool { return wsNoOpenInFlight(manager) }, 5*time.Second, 5*time.Millisecond,
+		"the replacement's walk never ended")
+	// Past the hanging url's dial timeout, when a walk that went on would have reached the next url.
+	time.Sleep(2 * dialTimeout)
+	require.Zero(t, nodeC.acceptedDials.Load(), "the replacement dialed the next url after Close")
+	require.Zero(t, subscribeCalls(nodeC), "the replacement subscribed on the next url after Close")
+	manager.lock.RLock()
+	defer manager.lock.RUnlock()
+	require.Empty(t, manager.upstreamPools, "a pool was opened after Close")
+}
+
 // The gRPC half: clients that arrive one after another are each served at once by the live stream
 // out of rotation while the url in rotation never speaks HTTP/2, and the replacement dials it once.
 func TestGRPCJoin_ClientsArrivingInTurnAreEachServedAtOnce(t *testing.T) {
