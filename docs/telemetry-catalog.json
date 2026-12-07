@@ -3555,7 +3555,7 @@
       "category": "external",
       "sub_category": "none",
       "retryable": true,
-      "description": "Bad gateway (HTTP 502 from provider)"
+      "description": "Bad gateway (HTTP 502 from provider, or a REST read's 2xx that is not JSON on a chain that declares plain_text)"
     },
     {
       "code": 2016,

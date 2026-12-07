@@ -1,4 +1,4 @@
-# Per-chain error classification in lava-specs (MAG-4910, revision 15)
+# Per-chain error classification in lava-specs (MAG-4910, revision 16)
 
 Implementation spec. Approval, by Nimrod or Tom: the **contract**, which freezes `schema_version` 1
 so MAG-4898 can start on it: the `errors` section, rows, shapes, classes and reasons, write verdicts
@@ -395,13 +395,17 @@ on GraphQL anything but `{}`,
 `{"data": null}` without errors, or `errors: []` without data (Part II P4: `C5`); on gRPC an OK
 whose message decodes as the method's type, read with bundled definitions (MAG-5128). A Tendermint
 `abci_query` whose `result.response.code` ≠ 0 is an answer that is never cached (MAG-5248 item 10).
-A REST GET or HEAD read follows a redirect to the configured url's own host or a subdomain of it,
-the port ignored, http to https allowed and never the reverse, up to ten hops, each carrying the
-url's auth headers and `auth-query` (Avi, 2026-12-06: Arweave's gateway answers a read by
-redirecting to a subdomain of its own). A redirect anywhere else, and any redirect on a write or on a
-request of another method, is no answer: `NODE_URL_REFUSED` (`C5`), which counts against a provider only
-once another provider answered the same request; when none answers, the client gets the router's
-own 502 and nothing of the redirect. The REST endpoint poller follows the same rule.
+A REST read follows a redirect to the configured url's own host or a subdomain of it, the port
+ignored, http to https allowed and never the reverse, up to ten hops, each carrying the url's auth
+headers and `auth-query` (Avi, 2026-12-06: a read follows its own site's redirects, a write never;
+Arweave's gateway answers a read by redirecting to a subdomain of its own). A GET or HEAD read
+follows any such redirect; a read of another method (Tron's HTTP API reads by POST) a 307 or 308
+only, sent again with its method and body. A redirect anywhere else, a 301, 302 or 303 on a read of
+another method, and any redirect on a write or a broadcast, is no answer: `NODE_URL_REFUSED` (`C5`),
+which counts against a provider only once another provider answered the same request; when none
+answers, the client gets the router's own 502 and nothing of the redirect. The REST endpoint poller
+and a url's REST checks (boot verification, the spec re-verifier, `smart-router health`,
+`smart-router test`) follow the same rule.
 The cache tiers classify a cached reply through the same record (`classifyCachedEntry`); what they
 store and serve is the cache tasks' (MAG-5249, MAG-5123). A shape that finds an error inside a
 success makes the reply a node error for the router's decisions; the client still gets the reply as
@@ -1179,4 +1183,10 @@ and Nimrod): until MAG-2673 lands, the image build pulls lava-specs main, in pla
 `specs/SPEC_COMMIT` committed in the router repo (§5.4, §5.6, §6, §7). Revision 15 records Avi's
 3 Dec ruling on the question Anna raised reviewing #862: a chain with `"inherit": false` still
 takes its parents' shapes and `plain_text`, so a parent whose section fails takes it down like any
-dependant, with the gauge and the alert (§5.6, §8.3).
+dependant, with the gauge and the alert (§5.6, §8.3). Revision 16 records Avi's 5 Dec decision on
+`plain_text` (MAG-5254), which changes two things in the `schema_version` 1 contract (§2.1, §4).
+Its meaning and default: until revision 15 the default was `[]`, so an absent key and `[]` read
+the same; now an absent key leaves the rule off, and a declared list, `[]` included, opts the
+chain in (§2.1, §2.5). Its entries: `errors.v1.schema.json` tightens each from a non-empty string
+(`minLength` 1) to the `"VERB /path"` pattern. The header's approval (Nimrod or Tom) of this
+contract change is pending.

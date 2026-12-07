@@ -74,7 +74,7 @@ Errors returned by the blockchain node itself (not execution/state errors).
 | 2012 | `NODE_RESOURCE_NOT_FOUND` | Resource not found at node level (SubCategoryDataScope) | Yes | JSON-RPC -32001; XRP `actNotFound`, `entryNotFound`, `objectNotFound` and the other account/object/credential not-found names (MAG-4817) |
 | 2013 | `NODE_RESOURCE_UNAVAILABLE` | Resource exists but unavailable (SubCategoryDataScope) | Yes | JSON-RPC -32002 |
 | 2014 | `NODE_GATEWAY_TIMEOUT` | Gateway timeout (HTTP 504 from provider) | Yes | HTTP 504 |
-| 2015 | `NODE_BAD_GATEWAY` | Bad gateway (HTTP 502 from provider) | Yes | HTTP 502 |
+| 2015 | `NODE_BAD_GATEWAY` | Bad gateway (HTTP 502 from provider, or a REST read's 2xx that is not JSON on a chain that declares plain_text) | Yes | HTTP 502; a REST read's non-JSON 2xx on a chain that declares `plain_text` (MAG-5254) |
 | 2016 | `NODE_UNAUTHORIZED` | Upstream rejected router credentials (HTTP 401); another provider may serve it (SubCategoryNodeCapability, MAG-2771) | Yes | JSON-RPC and gRPC `HTTPStatusContains(401)`. A REST HTTP 401 is 2018 — see §9 |
 | 2018 | `NODE_ACCESS_DENIED` | Endpoint refused the router itself — credentials, plan or quota, WAF or IP rule, proxy auth, protocol, region. On a REST read, a 401, 402 or 403 whatever the body says (§9.6) | Yes | REST HTTP 401, 402, 403, 407, 426, 451 (a read's 407, 426 and 451 are 2020, §9.6) |
 | 2017 | `NODE_DATA_NOT_HELD` | Endpoint does not hold the requested data — pruned or never existed (SubCategoryDataScope) | Yes | gRPC 5, gRPC 11 |

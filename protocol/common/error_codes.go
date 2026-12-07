@@ -314,7 +314,7 @@ var (
 	})
 	RouterErrorNodeBadGateway = registerError(&RouterError{
 		Code: 2015, Name: "NODE_BAD_GATEWAY", Category: CategoryExternal,
-		Description: "Bad gateway (HTTP 502 from provider)", Retryable: true,
+		Description: "Bad gateway (HTTP 502 from provider, or a REST read's 2xx that is not JSON on a chain that declares plain_text)", Retryable: true,
 		MayHaveReachedNode: true,
 	})
 	// NODE_UNAUTHORIZED: the node rejected the credentials the router sent it (HTTP 401 on
