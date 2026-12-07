@@ -1538,28 +1538,33 @@ func (rp *RelayProcessor) processCrossValidationResult(
 		}
 		// Successful responses exist but did not form a quorum (either no agreement or insufficient group
 		// diversity). Carry the specific reason on the minimal result so the client header can expose it.
+		// The description is the router's sentence for a gRPC caller (common.WithRouterSentence); the
+		// reason is in the failure-reason header.
+		const noQuorum = "cross-validation failed: successful responses did not reach a diverse quorum"
 		return &common.RelayResult{StatusCode: http.StatusInternalServerError, CrossValidationFailureReason: failureReason},
-			utils.FormatError("cross-validation failed: successful responses did not reach a diverse quorum",
+			common.WithRouterSentence(noQuorum, utils.FormatError(noQuorum,
 				err,
 				utils.LogAttr("GUID", rp.guid),
 				utils.LogAttr("failureReason", failureReason),
 				utils.LogAttr("successCount", successResultsCount),
 				utils.LogAttr("agreementThreshold", requiredCrossValidationSize),
 				utils.LogAttr("nodeErrorCount", nodeErrorCount),
-			)
+			))
 	}
 
 	// Not enough successful responses
-	// Return a minimal result so headers can be attached
+	// Return a minimal result so headers can be attached. The description is the router's sentence
+	// for a gRPC caller (common.WithRouterSentence).
+	const tooFewResponses = "cross-validation failed: insufficient successful responses"
 	return &common.RelayResult{StatusCode: http.StatusInternalServerError, CrossValidationFailureReason: common.CrossValidationReasonInsufficientResponses},
-		utils.FormatError("cross-validation failed: insufficient successful responses",
+		common.WithRouterSentence(tooFewResponses, utils.FormatError(tooFewResponses,
 			nil,
 			utils.LogAttr("GUID", rp.guid),
 			utils.LogAttr("successCount", successResultsCount),
 			utils.LogAttr("agreementThreshold", requiredCrossValidationSize),
 			utils.LogAttr("nodeErrorCount", nodeErrorCount),
 			utils.LogAttr("maxParticipants", rp.getMaxParticipants()),
-		)
+		))
 }
 
 // processNonCrossValidationResult handles Stateful and Stateless modes, which share the same result

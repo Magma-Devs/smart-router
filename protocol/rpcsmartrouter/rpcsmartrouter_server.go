@@ -1113,7 +1113,9 @@ func crossValidationFinality(requestedBlock, latestBlock, finalizationDistance i
 // Phase 1.1 capacity guard; full group-aware quorum selection lands in Phase 1.2.
 // The returned string is the structured cross-validation failure reason (one of the
 // CrossValidationReasonInsufficient* request-time values), so the caller can surface it to the client via
-// the failure-reason header; it is "" when there is no error.
+// the failure-reason header; it is "" when there is no error. Each refusal's description is also the
+// whole sentence a gRPC caller is answered with (common.WithRouterSentence), without the counts logged
+// after it; its text and errors.Is on PairingListEmptyError are unchanged.
 func (rpcss *RPCSmartRouterServer) validateCrossValidationCapacity(ctx context.Context, selection relaycore.Selection, params *common.CrossValidationParams, addon string, extensions []string, method string) (string, error) {
 	if selection != relaycore.CrossValidation || params == nil {
 		return "", nil
@@ -1126,24 +1128,26 @@ func (rpcss *RPCSmartRouterServer) validateCrossValidationCapacity(ctx context.C
 		candidateProviders += rpcss.sessionManager.BackupCountForRequest(addon, extensions, method, ctx)
 	}
 	if params.MaxParticipants > candidateProviders {
-		return common.CrossValidationReasonInsufficientCapacity, utils.FormatError("requested cross-validation maxParticipants exceeds available candidate endpoints",
+		const sentence = "requested cross-validation maxParticipants exceeds available candidate endpoints"
+		return common.CrossValidationReasonInsufficientCapacity, common.WithRouterSentence(sentence, utils.FormatError(sentence,
 			routersession.PairingListEmptyError,
 			utils.LogAttr("maxParticipants", params.MaxParticipants),
 			utils.LogAttr("candidateEndpoints", candidateProviders),
 			utils.LogAttr("method", method),
 			utils.LogAttr("addon", addon),
 			utils.LogAttr("extensions", extensions),
-			utils.LogAttr("GUID", ctx))
+			utils.LogAttr("GUID", ctx)))
 	}
 	if params.MinGroups > candidateGroups {
-		return common.CrossValidationReasonInsufficientGroups, utils.FormatError("cross-validation minGroups exceeds available distinct candidate provider groups",
+		const sentence = "cross-validation minGroups exceeds available distinct candidate provider groups"
+		return common.CrossValidationReasonInsufficientGroups, common.WithRouterSentence(sentence, utils.FormatError(sentence,
 			routersession.PairingListEmptyError,
 			utils.LogAttr("minGroups", params.MinGroups),
 			utils.LogAttr("candidateProviderGroups", candidateGroups),
 			utils.LogAttr("method", method),
 			utils.LogAttr("addon", addon),
 			utils.LogAttr("extensions", extensions),
-			utils.LogAttr("GUID", ctx))
+			utils.LogAttr("GUID", ctx)))
 	}
 	// Per-group quorum (2.3) is stricter than MinGroups diversity: each of MinGroups groups must
 	// independently reach AgreementThreshold matching responses. Two extra request-time guards:
@@ -1154,19 +1158,21 @@ func (rpcss *RPCSmartRouterServer) validateCrossValidationCapacity(ctx context.C
 	//      count alone (checked above) is insufficient when a group has too few providers to ever corroborate.
 	if params.PerGroupQuorum {
 		if needed := params.MinGroups * params.AgreementThreshold; params.MaxParticipants < needed {
-			return common.CrossValidationReasonInsufficientCapacity, utils.FormatError("per-group cross-validation requires maxParticipants >= minGroups * agreementThreshold",
+			const sentence = "per-group cross-validation requires maxParticipants >= minGroups * agreementThreshold"
+			return common.CrossValidationReasonInsufficientCapacity, common.WithRouterSentence(sentence, utils.FormatError(sentence,
 				routersession.PairingListEmptyError,
 				utils.LogAttr("maxParticipants", params.MaxParticipants),
 				utils.LogAttr("minGroups", params.MinGroups),
 				utils.LogAttr("agreementThreshold", params.AgreementThreshold),
 				utils.LogAttr("needed", needed),
 				utils.LogAttr("method", method),
-				utils.LogAttr("GUID", ctx))
+				utils.LogAttr("GUID", ctx)))
 		}
 		groupCounts := rpcss.sessionManager.GroupCountsForRequest(addon, extensions, method, ctx)
 		adequateGroups := relaycore.QualifyingGroupCount(groupCounts, params.AgreementThreshold)
 		if adequateGroups < params.MinGroups {
-			return common.CrossValidationReasonInsufficientGroups, utils.FormatError("per-group cross-validation: too few candidate groups have enough providers to each reach the agreement threshold",
+			const sentence = "per-group cross-validation: too few candidate groups have enough providers to each reach the agreement threshold"
+			return common.CrossValidationReasonInsufficientGroups, common.WithRouterSentence(sentence, utils.FormatError(sentence,
 				routersession.PairingListEmptyError,
 				utils.LogAttr("minGroups", params.MinGroups),
 				utils.LogAttr("agreementThreshold", params.AgreementThreshold),
@@ -1175,7 +1181,7 @@ func (rpcss *RPCSmartRouterServer) validateCrossValidationCapacity(ctx context.C
 				utils.LogAttr("method", method),
 				utils.LogAttr("addon", addon),
 				utils.LogAttr("extensions", extensions),
-				utils.LogAttr("GUID", ctx))
+				utils.LogAttr("GUID", ctx)))
 		}
 	}
 	return "", nil
@@ -1667,6 +1673,12 @@ type unclearWriteError struct {
 func (e *unclearWriteError) Error() string {
 	return "transaction status unclear: " + e.reason + "; the transaction may already have been submitted — verify on-chain before resubmitting"
 }
+
+// RouterSentence is the whole message: the router wrote it from fixed words, so the gRPC listener
+// answers the caller with it (common.RouterSentence).
+func (e *unclearWriteError) RouterSentence() string { return e.Error() }
+
+var _ common.RouterSentence = (*unclearWriteError)(nil)
 
 // The reasons, in the order unclearWriteReason tries them. A timeout covers every deadline: the
 // request's budget, the attempt's own, a dial or a response that timed out, and a gateway's 504.
@@ -3723,14 +3735,15 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 		// failure-reason header; the error itself is left unchanged so the state machine's
 		// PairingListEmptyError stop logic is unaffected.
 		relayProcessor.SetCrossValidationFailFastReason(common.CrossValidationReasonInsufficientCapacity)
-		return utils.FormatError("insufficient sessions for cross-validation consensus after consistency filter",
+		const sentence = "insufficient sessions for cross-validation consensus after consistency filter"
+		return common.WithRouterSentence(sentence, utils.FormatError(sentence,
 			routersession.PairingListEmptyError,
 			utils.LogAttr("agreementThreshold", crossValidationParams.AgreementThreshold),
 			utils.LogAttr("sessionsAcquired", len(sessions)),
 			utils.LogAttr("sessionsAfterFilter", len(validSessions)),
 			utils.LogAttr("sessionsFiltered", len(failedSessions)),
 			utils.LogAttr("GUID", ctx),
-		)
+		))
 	}
 
 	// Post-filter group guard (1.2d + 2.3): the consistency filter may drop an entire group, or drop a
@@ -3754,7 +3767,9 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 		if qualifyingGroups, failReason := crossValidationGroupShortfall(survivingGroupCounts, crossValidationParams); failReason != "" {
 			rpcss.releaseUndispatchedSessions(ctx, usedProviders, validSessions, nil)
 			relayProcessor.SetCrossValidationFailFastReason(failReason)
-			return utils.FormatError("insufficient provider groups for cross-validation after consistency filter ("+failReason+")",
+			// failReason is one of the fixed structured reasons, so the sentence holds fixed words only.
+			sentence := "insufficient provider groups for cross-validation after consistency filter (" + failReason + ")"
+			return common.WithRouterSentence(sentence, utils.FormatError(sentence,
 				routersession.PairingListEmptyError,
 				utils.LogAttr("minGroups", crossValidationParams.MinGroups),
 				utils.LogAttr("perGroupQuorum", crossValidationParams.PerGroupQuorum),
@@ -3763,7 +3778,7 @@ func (rpcss *RPCSmartRouterServer) sendRelayToDirectEndpoints(
 				utils.LogAttr("survivingGroupCounts", survivingGroupCounts),
 				utils.LogAttr("sessionsAfterFilter", len(validSessions)),
 				utils.LogAttr("GUID", ctx),
-			)
+			))
 		}
 	}
 
@@ -4494,7 +4509,8 @@ func (rpcss *RPCSmartRouterServer) filterEndpointsByConsistencyWithLag(
 			utils.LogAttr("GUID", ctx),
 		)
 		// Cross-validation fails fast with this error and a client can read it, so it names no endpoint.
-		return nil, failedSessions, lags, fmt.Errorf("%s: %w", rejectedAll, routersession.ConsistencyPreValidationError)
+		// A gRPC client is answered with rejectedAll alone (common.WithRouterSentence).
+		return nil, failedSessions, lags, common.WithRouterSentence(rejectedAll, fmt.Errorf("%s: %w", rejectedAll, routersession.ConsistencyPreValidationError))
 	}
 
 	if skippedCount > 0 {
@@ -6500,7 +6516,10 @@ func pinnedConsistencyRejection(ctx context.Context, failed routersession.Consum
 			attrs = append(attrs, utils.LogAttr("lag", lag.lag), utils.LogAttr("threshold", lag.threshold))
 		}
 	}
-	return utils.FormatWarning("pinned provider is too far behind the chain tip; a pinned request is not served by another provider", routersession.SelectedProviderUnavailableError, attrs...)
+	// A gRPC client is answered with the description alone, without the providers and lags after it
+	// (common.WithRouterSentence).
+	const sentence = "pinned provider is too far behind the chain tip; a pinned request is not served by another provider"
+	return common.WithRouterSentence(sentence, utils.FormatWarning(sentence, routersession.SelectedProviderUnavailableError, attrs...))
 }
 
 // crossValidationOverridesPin reports whether cross-validation displaces the caller's
@@ -6988,11 +7007,12 @@ func (rpcss *RPCSmartRouterServer) sendRelayToEndpoint(
 		if crossValidationParams != nil && len(sessions) < crossValidationParams.AgreementThreshold {
 			rpcss.releaseUndispatchedSessions(ctx, usedProviders, sessions, nil)
 			relayProcessor.SetCrossValidationFailFastReason(common.CrossValidationReasonInsufficientCapacity)
-			return utils.FormatError("insufficient sessions for cross-validation consensus",
+			const sentence = "insufficient sessions for cross-validation consensus"
+			return common.WithRouterSentence(sentence, utils.FormatError(sentence,
 				routersession.PairingListEmptyError,
 				utils.LogAttr("agreementThreshold", crossValidationParams.AgreementThreshold),
 				utils.LogAttr("sessionsAcquired", len(sessions)),
-				utils.LogAttr("GUID", ctx))
+				utils.LogAttr("GUID", ctx)))
 		}
 	}
 
