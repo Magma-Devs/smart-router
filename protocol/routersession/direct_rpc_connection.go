@@ -282,20 +282,22 @@ type HTTPRequestParams struct {
 	Body        []byte                  // Request body (nil for GET)
 	Headers     []pairingtypes.Metadata // Preserves delete semantics (empty value = delete)
 	ContentType string                  // Content-Type (only for requests with body)
-	// Redirects is which redirects the request follows (checkRedirect): Go's default for the zero
+	// Redirects is which redirects the request follows (CheckRedirect): Go's default for the zero
 	// value; the REST sender and poller set their own (MAG-5254).
 	Redirects RedirectPolicy
 }
 
-// RedirectPolicy is which redirects a request follows (HTTPRequestParams.Redirects, checkRedirect).
-// A redirect a request does not follow is its reply.
+// RedirectPolicy is which redirects a request follows (HTTPRequestParams.Redirects, CheckRedirect).
+// A redirect a request does not follow is its reply. A REST request's is RESTRedirects', on a relay and
+// on a check alike (chainlib's REST proxy sends the checks), so a url the relays cannot use fails its
+// checks too.
 type RedirectPolicy int
 
 const (
 	// RedirectsFollowed follows redirects anywhere, up to Go's own limit (ten requests in all), which
 	// JSON-RPC, Tendermint RPC and GraphQL keep.
 	RedirectsFollowed RedirectPolicy = iota
-	// RedirectsSameSite is a REST read's and the REST poller's (rulebook Part V row 11, MAG-5254): a
+	// RedirectsSameSite is a REST read's, a REST check's and the REST poller's (rulebook Part V row 11, MAG-5254): a
 	// GET or HEAD follows up to maxSameSiteRedirects hops, each to the configured url's own host or a
 	// subdomain of it (the hostname, the port ignored), http to https allowed and never https to http,
 	// and each hop carries the url's auth-query as the first request did. A chain's gateway can answer
@@ -316,10 +318,34 @@ const (
 // 502 and names no provider and nothing the redirect pointed to.
 var ErrRedirectNotFollowed = errors.New("the url answered with a redirect, which the router does not follow")
 
-// redirectPolicyKey carries a request's redirectRule in its context, for checkRedirect.
+// RESTRedirects is the RedirectPolicy of a REST request, by whether it is a read (RestMessage.IsRead):
+// RedirectsSameSite for a read, RedirectsNever for a write or a broadcast. The relay sender and
+// chainlib's REST proxy, which sends the checks, both take it from here.
+func RESTRedirects(isRead bool) RedirectPolicy {
+	if isRead {
+		return RedirectsSameSite
+	}
+	return RedirectsNever
+}
+
+// WithRedirectPolicy returns ctx carrying the redirect policy CheckRedirect applies to a request sent
+// with it, and the url's auth-query (common.AuthConfig.AuthQuery), which a followed same-site hop
+// carries as the first request did.
+func WithRedirectPolicy(ctx context.Context, policy RedirectPolicy, authQuery string) context.Context {
+	return context.WithValue(ctx, redirectPolicyKey{}, redirectRule{policy: policy, authQuery: authQuery})
+}
+
+// RedirectOrInformational reports whether an HTTP status is a 1xx or a 3xx: no answer to a request.
+// A REST request gets one only from a redirect its policy did not follow (CheckRedirect), which ends
+// the request as ErrRedirectNotFollowed.
+func RedirectOrInformational(status int) bool {
+	return (status >= 100 && status < 200) || (status >= 300 && status < 400)
+}
+
+// redirectPolicyKey carries a request's redirectRule in its context, for CheckRedirect.
 type redirectPolicyKey struct{}
 
-// redirectRule is what checkRedirect reads of a request: its policy, and the url's auth-query
+// redirectRule is what CheckRedirect reads of a request: its policy, and the url's auth-query
 // (common.AuthConfig.AuthQuery), which a followed same-site hop carries as the first request did.
 type redirectRule struct {
 	policy    RedirectPolicy
@@ -332,10 +358,11 @@ const maxFollowedRedirects = 10
 // maxSameSiteRedirects is how many redirects a RedirectsSameSite request may follow.
 const maxSameSiteRedirects = 10
 
-// checkRedirect is the redirect policy of an HTTP direct connection, by the policy the request's
-// context carries (HTTPRequestParams.Redirects). A redirect it does not follow is the request's reply
-// (http.ErrUseLastResponse).
-func checkRedirect(request *http.Request, via []*http.Request) error {
+// CheckRedirect is the redirect policy of an HTTP direct connection and of chainlib's HTTP proxies, by
+// the policy the request's context carries (WithRedirectPolicy, HTTPRequestParams.Redirects). A
+// request that carries none follows redirects as Go's default client does. A redirect it does not
+// follow is the request's reply (http.ErrUseLastResponse).
+func CheckRedirect(request *http.Request, via []*http.Request) error {
 	rule, _ := request.Context().Value(redirectPolicyKey{}).(redirectRule)
 	switch rule.policy {
 	case RedirectsNever:
@@ -894,7 +921,7 @@ func NewDirectRPCConnection(
 		// http.NewRequestWithContext; the client's own 5-minute timeout is a
 		// safety backstop.
 		client := common.OptimizedHttpClient()
-		client.CheckRedirect = checkRedirect
+		client.CheckRedirect = CheckRedirect
 		conn := &HTTPDirectRPCConnection{
 			nodeUrl:  nodeUrl,
 			protocol: protocol,
@@ -1152,9 +1179,7 @@ func (h *HTTPDirectRPCConnection) DoHTTPRequest(
 	params HTTPRequestParams,
 ) (*HTTPDirectRPCResponse, error) {
 	// Don't return error for 4xx/5xx - client needs the response
-	if params.Redirects != RedirectsFollowed {
-		ctx = context.WithValue(ctx, redirectPolicyKey{}, redirectRule{policy: params.Redirects, authQuery: h.nodeUrl.AuthConfig.AuthQuery})
-	}
+	ctx = WithRedirectPolicy(ctx, params.Redirects, h.nodeUrl.AuthConfig.AuthQuery)
 	return h.do(ctx, params.Method, params.URL, params.Body, params.ContentType, params.Headers)
 }
 

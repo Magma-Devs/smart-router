@@ -993,10 +993,7 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	// A GET or HEAD read follows a redirect to the configured url's own site only; any other request,
 	// a write, a broadcast or a read of another method, never follows one (rulebook Part V row 11,
 	// MAG-5254; routersession.RedirectsSameSite).
-	redirects := routersession.RedirectsNever
-	if restMessage.IsRead() {
-		redirects = routersession.RedirectsSameSite
-	}
+	redirects := routersession.RESTRedirects(restMessage.IsRead())
 	startTime := time.Now()
 	response, err := httpDoer.DoHTTPRequest(requestCtx, routersession.HTTPRequestParams{
 		Method:      httpMethod,
@@ -1022,7 +1019,7 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	// (NODE_URL_REFUSED), and a read fault counts against a provider only once another provider
 	// answered the same request (readFaultHolder). A write's copy that ends so is no answer either,
 	// which the write's outcome reads.
-	if redirectOrInformational(response.StatusCode) {
+	if routersession.RedirectOrInformational(response.StatusCode) {
 		return nil, common.NewRouterErrorWrapping(common.RouterErrorNodeURLRefused, routersession.ErrRedirectNotFollowed)
 	}
 
@@ -1135,11 +1132,6 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	)
 
 	return result, nil
-}
-
-// redirectOrInformational reports whether an HTTP status is a 1xx or a 3xx: no answer to a request.
-func redirectOrInformational(status int) bool {
-	return (status >= 100 && status < 200) || (status >= 300 && status < 400)
 }
 
 // sendGraphQLRelay posts a GraphQL document to the endpoint's base URL.

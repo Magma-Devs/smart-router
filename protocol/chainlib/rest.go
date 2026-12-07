@@ -406,6 +406,9 @@ func (rcp *RestChainProxy) SendNodeMsg(ctx context.Context, chainMessage ChainMe
 	// set context with timeout
 	connectCtx, cancel := rcp.CapTimeoutForSend(ctx, chainMessage)
 	defer cancel()
+	// A check follows redirects as a relay of the same request does (MAG-5254): a read's to the url's
+	// own site only, a write's never.
+	connectCtx = routersession.WithRedirectPolicy(connectCtx, routersession.RESTRedirects(nodeMessage.IsRead()), rcp.NodeUrl.AuthConfig.AuthQuery)
 
 	req, err := http.NewRequestWithContext(connectCtx, connectionTypeSlected, rcp.NodeUrl.AuthConfig.AddAuthPath(urlPath), msgBuffer)
 	if err != nil {
@@ -426,6 +429,11 @@ func (rcp *RestChainProxy) SendNodeMsg(ctx context.Context, chainMessage ChainMe
 	})
 	if err != nil {
 		return nil, err
+	}
+	// A redirect the policy did not follow is no answer, as on a relay (sendRESTRelay): the check
+	// fails, and nothing was sent to the place it points to.
+	if routersession.RedirectOrInformational(res.status) {
+		return nil, common.NewRouterErrorWrapping(common.RouterErrorNodeURLRefused, routersession.ErrRedirectNotFollowed)
 	}
 
 	reply := &RelayReplyWrapper{
