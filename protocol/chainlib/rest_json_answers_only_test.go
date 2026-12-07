@@ -14,7 +14,8 @@ import (
 
 // The REST parser marks a read JSONAnswersOnly where its chain opted in (MAG-5254 item 2): the
 // chain's spec declares plain_text, and the list does not name the method. The spec rows' stage plays
-// no part. A write never is: its reply is the write outcome's to read.
+// no part. A write never is: its reply is the write outcome's to read. A HEAD never is: its reply has
+// no body by protocol.
 func TestRestParser_JSONAnswersOnly_FollowsTheChainsList(t *testing.T) {
 	const chainID = "JSONONLYCHAIN"
 	spec := spectypes.Spec{
@@ -27,6 +28,13 @@ func TestRestParser_JSONAnswersOnly_FollowsTheChainsList(t *testing.T) {
 				Apis: []*spectypes.Api{
 					{Enabled: true, Name: "/blocks/{height}", ComputeUnits: 10},
 					{Enabled: true, Name: "/blocks/tip/hash", ComputeUnits: 10},
+				},
+			},
+			{
+				Enabled:        true,
+				CollectionData: spectypes.CollectionData{ApiInterface: spectypes.APIInterfaceRest, Type: http.MethodHead},
+				Apis: []*spectypes.Api{
+					{Enabled: true, Name: "/blocks/{height}", ComputeUnits: 10},
 				},
 			},
 			{
@@ -64,5 +72,6 @@ func TestRestParser_JSONAnswersOnly_FollowsTheChainsList(t *testing.T) {
 		require.True(t, jsonOnly(t, http.MethodGet, "/blocks/17"), "%s: a read plain_text does not name", stage)
 		require.False(t, jsonOnly(t, http.MethodGet, "/blocks/tip/hash"), "%s: a plain_text read", stage)
 		require.False(t, jsonOnly(t, http.MethodPost, "/tx"), "%s: a write", stage)
+		require.False(t, jsonOnly(t, http.MethodHead, "/blocks/17"), "%s: a HEAD, whose reply has no body by protocol", stage)
 	}
 }

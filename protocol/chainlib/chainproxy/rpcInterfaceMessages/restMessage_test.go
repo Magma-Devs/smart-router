@@ -1110,6 +1110,8 @@ func TestRestMessage_IsNotTheNodesAnswer_ARead(t *testing.T) {
 		{"binary", 200, "\x00\x01\xff", true},
 		{"an empty body", 200, "", true},
 		{"whitespace", 200, " \n", true},
+		{"a 204: empty by protocol", 204, "", false},
+		{"a 205: empty by protocol", 205, "", false},
 		{"status 0: not set", 0, "<html></html>", false},
 		{"a 404 page is the status's to read", 404, "<html>404</html>", false},
 	}

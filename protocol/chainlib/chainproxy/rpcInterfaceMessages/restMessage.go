@@ -223,13 +223,15 @@ func (jm RestMessage) IsHTMLPageInPlaceOfAWriteReply(data []byte) bool {
 // or an empty body. Any valid JSON value is an answer, a bare string included. The sender and the
 // results manager read such a reply as a provider fault, and another provider is asked. Only a read's
 // reply is read so (IsRead): a write's is IsHTMLPageInPlaceOfAWriteReply's. A status of 0 ("not set",
-// a cache entry) never is.
+// a cache entry) never is, and neither is a 204 or a 205, whose body is empty by protocol. A reply to a
+// HEAD has no body either: the parser leaves a HEAD read's JSONAnswersOnly unset.
 //
 // Without JSONAnswersOnly every 2xx body is the answer, an HTML page included: real chains answer
 // reads with plain text, binary or stored HTML (an Esplora block hash, Aptos BCS, a Beacon SSZ state,
 // an Arweave document), and only the chain's own list (plain_text) can tell those reads from the rest.
 func (jm RestMessage) IsNotTheNodesAnswer(data []byte, httpStatusCode int) bool {
-	if !jm.IsRead() || !jm.JSONAnswersOnly || httpStatusCode < 200 || httpStatusCode >= 300 {
+	if !jm.IsRead() || !jm.JSONAnswersOnly || httpStatusCode < 200 || httpStatusCode >= 300 ||
+		httpStatusCode == http.StatusNoContent || httpStatusCode == http.StatusResetContent {
 		return false
 	}
 	return !json.Valid(bytes.TrimPrefix(data, []byte("\xef\xbb\xbf")))
