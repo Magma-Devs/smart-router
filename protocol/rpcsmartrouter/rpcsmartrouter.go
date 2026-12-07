@@ -4190,16 +4190,9 @@ func (rpsr *RPCSmartRouter) updateEpoch(_ context.Context, epoch uint64) {
 	}
 }
 
-// commitPairingLocked is pushPairingLocked plus the cleanup that has to wait until the
-// session manager is on the new pairing, for the epoch pass, the re-admission of
-// recovered providers and the verification retry alike. Callers hold rpsr.mu, and run
-// the returned func once they release it.
-//
-// The returned func drops the DirectRPCConnections of the demoted sessions — the
-// session manager's own purge path closes endpoint.Connections but not
-// endpoint.DirectConnections, smart-router-owned transports that would otherwise leak
-// across a flap — and then cleans up stale trackers, the genuinely heavy work (tracker
-// teardown and connection close), outside the lock.
+// commitPairingLocked publishes the pairing and removes trackers for URLs it
+// no longer serves while membership is stable. Tracker removal cancels local
+// work without waiting for its upstream. Close retired connections after unlock.
 func (rpsr *RPCSmartRouter) commitPairingLocked(
 	chainKey string,
 	epoch uint64,
@@ -4208,12 +4201,12 @@ func (rpsr *RPCSmartRouter) commitPairingLocked(
 ) (after func(), err error) {
 	server := rpsr.rpcServers[chainKey]
 	err = rpsr.pushPairingLocked(chainKey, rpsr.sessionManagers[chainKey], epoch, static, backup)
+	if err == nil && server != nil {
+		rpsr.cleanupStaleTrackers(chainKey, server, static, backup)
+	}
 	return func() {
-		if len(demoted) > 0 {
+		if err == nil && len(demoted) > 0 {
 			go closeDemotedDirectConnections(demoted)
-		}
-		if server != nil {
-			rpsr.cleanupStaleTrackers(chainKey, server, static, backup)
 		}
 	}, err
 }
