@@ -105,18 +105,18 @@ func BenchmarkLogEventSinks(b *testing.B) {
 //	go test ./utils/ -run '^$' -bench 'RedactSecretsEscapedQuotedValue' -benchmem -count 5 -p 1
 func BenchmarkRedactSecretsEscapedQuotedValue(b *testing.B) {
 	const (
-		escaped = `Get "https://node.example.com:26657/abci_query?path=\"/store/acc/key\"&data=\"0x0a2d\"&apikey=Xg5uCr6Md1Yn3Sp8": EOF`
+		escaped = `Get "https://node.example.com:26657/rpc?q=\"/a/b/c/d/e/f\"&data=\"0x0a2d\"&v=Xg5uCr6Md1Yn3Sp8": EOF`
 		plain   = `Post "https://node.example.com/v2/Zp7wNa4Ks8Dj1Fh6?chain=cosmoshub": EOF`
 		mb      = 1 << 20
 	)
 	logLine := "relay failed: " + escaped + "; provider=node-1 chain=COSMOSHUB api=tendermintrpc attempt=2 latency=1.203s" +
-		" url=https://node.example.com:26657/abci_query fallback=https://backup.example.com/v2/Wf4tDs7Ne2Zo4Rq9" +
-		` request={"jsonrpc":"2.0","id":7,"method":"abci_query","params":{"path":"/store/acc/key","data":"0x0a2d","height":"0","prove":false}}`
+		" url=https://node.example.com:26657/rpc fallback=https://backup.example.com/v2/Wf4tDs7Ne2Zo4Rq9" +
+		` request={"jsonrpc":"2.0","id":7,"method":"status","params":{"q":"/a/b/c/d/e/f","data":"0x0a2d","height":"0","prove":false}}`
 	var body strings.Builder
 	body.WriteString(`{"jsonrpc":"2.0","id":1,"result":{"txs":[`)
 	for i := 0; body.Len() < mb; i++ {
 		if i == 2000 {
-			body.WriteString(`{"query":"https://node.example.com/tx_search?query=\"tx.height=5\"&apikey=Xg5uCr6Md1Yn3Sp8"},`)
+			body.WriteString(`{"query":"https://node.example.com/search?q=\"height=5\"&v=Xg5uCr6Md1Yn3Sp8"},`)
 		}
 		fmt.Fprintf(&body, `{"height":"%d","hash":"0x%064x","events":[{"type":"transfer","attributes":[{"key":"recipient","value":"cosmos1qypqxpq9qcrsszg2pvxq6rs0zqg3yyc5lzv7xu"},{"key":"amount","value":"100uatom"}]}]},`, 1234567+i, i)
 	}
