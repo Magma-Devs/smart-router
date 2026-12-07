@@ -633,8 +633,32 @@ var ErrGRPCRequestNotValidJSON = errors.New("the request message is not valid JS
 // ErrFailedAfterRedirect marks a request that a server received and answered with a redirect, whose
 // next hop then failed: Go's client follows a 301, 302, 303, 307 or 308 itself, and the error it
 // returns is the failed hop's. A refused dial on that hop reads the same as a request that never left
-// the router, so this mark says a server had it: a write so failed may have run (MAG-5256).
+// the router, so this mark says a server had it: a write so failed may have run (MAG-5256). On a
+// write (WithWriteRequest) a later hop's answer is this error too, whatever its status: it is not the
+// answer of the server the write went to.
 var ErrFailedAfterRedirect = errors.New("a server answered the request with a redirect, and the next hop failed")
+
+// writeRequestKey is the context key WithWriteRequest sets.
+type writeRequestKey struct{}
+
+// WithWriteRequest marks ctx as a write's send (MAG-5256): the HTTP sender returns
+// ErrFailedAfterRedirect for an answer from a later hop of a redirect, rather than that answer.
+func WithWriteRequest(ctx context.Context) context.Context {
+	return context.WithValue(ctx, writeRequestKey{}, true)
+}
+
+// isWriteRequest reports whether ctx was marked by WithWriteRequest.
+func isWriteRequest(ctx context.Context) bool {
+	write, _ := ctx.Value(writeRequestKey{}).(bool)
+	return write
+}
+
+// answeredAfterRedirect reports whether resp, the answer to req, came from a later hop of a redirect:
+// the request Go's client sent last is not req's URL. A redirect to req's own URL cannot be told apart.
+func answeredAfterRedirect(req *http.Request, resp *http.Response) bool {
+	return req != nil && req.URL != nil && resp != nil && resp.Request != nil && resp.Request.URL != nil &&
+		resp.Request.URL.String() != req.URL.String()
+}
 
 // failedAfterRedirect reports whether err, which sending req returned, is a later hop's: the
 // *url.Error Go's client returns names the URL of the request that failed, written as the client
@@ -1122,6 +1146,12 @@ func (h *HTTPDirectRPCConnection) do(
 		return nil, fmt.Errorf("http request failed: %w", err)
 	}
 	defer resp.Body.Close()
+	if isWriteRequest(ctx) && answeredAfterRedirect(req, resp) {
+		// The server the write went to answered with a redirect, and the answer is a later hop's: on a
+		// 303 a GET without the body, so its status says nothing of the transaction the first server
+		// may have run (MAG-5256).
+		return nil, fmt.Errorf("http request failed: %w: a later hop answered %d", ErrFailedAfterRedirect, resp.StatusCode)
+	}
 	h.observeStatus(resp.StatusCode)
 
 	respBody, err := readHTTPResponseBody(resp)

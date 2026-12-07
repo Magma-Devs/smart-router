@@ -866,3 +866,42 @@ func TestRESTWrite_RelayEndWithholdsTheSignedBytes(t *testing.T) {
 		})
 	}
 }
+
+// A write whose server answered with a redirect, and whose answer came from the redirect's target, may
+// have run whatever that answer says (MAG-5256): the target's 401 or 403 does not refuse the
+// transaction the first server had (on a 303 the target got a GET without the body), and its 200 is
+// not that server's acceptance. So the outcome is unknown, never rejected, forwarded or accepted, on
+// REST and JSON-RPC alike.
+func TestWrite_AnAnswerAfterARedirectMayHaveRun(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	shortWriteBudget(t)
+	rest := requireRESTUnknownWrite
+	jsonrpc := func(t *testing.T, read failedReplyClientRead) { requireUnknownWrite(t, read, `77`, evmRawTxKeccak(t)) }
+	for _, c := range []struct {
+		name         string
+		iface        failedReplyInterface
+		redirect     int
+		targetStatus int
+		targetBody   string
+		unknown      func(t *testing.T, read failedReplyClientRead)
+	}{
+		{"rest: 307 to a 403", restWrite, http.StatusTemporaryRedirect, http.StatusForbidden, `{"message":"forbidden"}`, rest},
+		{"rest: 303 to a 403", restWrite, http.StatusSeeOther, http.StatusForbidden, `{"message":"forbidden"}`, rest},
+		{"rest: 308 to a 401", restWrite, http.StatusPermanentRedirect, http.StatusUnauthorized, `{"message":"unauthorized"}`, rest},
+		{"rest: 302 to a 200", restWrite, http.StatusFound, http.StatusOK, `{}`, rest},
+		{"jsonrpc: 307 to a 200", evmWrite, http.StatusTemporaryRedirect, http.StatusOK, `{"jsonrpc":"2.0","id":77,"result":"0xabc"}`, jsonrpc},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var first, second, target atomic.Int32
+			targetURL := countingUpstream(t, c.targetStatus, c.targetBody, "", 0, &target)
+			read := startFailedReplyRouter(t, c.iface,
+				redirectingUpstream(t, c.redirect, targetURL, &first), redirectingUpstream(t, c.redirect, targetURL, &second))()
+			c.unknown(t, read)
+			require.EqualValues(t, 1, first.Load(), "the first server received the write")
+			require.EqualValues(t, 1, second.Load(), "the second server received the write")
+			require.EqualValues(t, 2, target.Load(), "each copy's redirect reached the target")
+		})
+	}
+}
