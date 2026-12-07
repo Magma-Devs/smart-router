@@ -1458,6 +1458,87 @@ func TestGRPCJoin_AReplacementNobodyJoinsClosesWithItsFeed(t *testing.T) {
 	}
 }
 
+// unattendedTestStream is a live stream registered with no client on it.
+func unattendedTestStream(ctx context.Context, cancel context.CancelFunc) *grpcActiveSubscription {
+	return &grpcActiveSubscription{
+		upstreamPool:     NewUpstreamGRPCPool(&common.NodeUrl{Url: "grpc://127.0.0.1:1"}),
+		clientRouterIDs:  map[string]string{},
+		connectedClients: map[string]*common.SafeChannelSender[*pairingtypes.RelayReply]{},
+		ctx:              ctx,
+		cancel:           cancel,
+		closeSubChan:     make(chan struct{}),
+		endpointURL:      "grpc://127.0.0.1:1",
+		methodPath:       streamingMethodPath,
+	}
+}
+
+// TestGRPCJoin_TheSweepLeavesAReplacementAClientJoinedMeanwhile: the sweep ends a replacement no
+// client has joined once its params have no client on any other stream. It reads the replacement's
+// clients first, and a client can join the replacement before the sweep ends it, since a join
+// attaches under the stream's own lock. The client keeps its stream: ended, it would close right
+// after the client's subscribe was answered.
+//
+// Here the sweep has read the replacement as having no client and is reading the params' other
+// stream, one going away (its last client left, its listener has not released it yet), when the
+// client joins.
+func TestGRPCJoin_TheSweepLeavesAReplacementAClientJoinedMeanwhile(t *testing.T) {
+	manager := NewDirectGRPCSubscriptionManager(nil, "SUI", spectypes.APIInterfaceGrpc,
+		[]*common.NodeUrl{{Url: "grpc://127.0.0.1:1"}}, nil, nil, nil)
+	defer manager.Stop()
+
+	goingCtx, goingCancel := context.WithCancel(context.Background())
+	goingCancel()
+	going := unattendedTestStream(goingCtx, goingCancel)
+	replacementCtx, replacementCancel := context.WithCancel(context.Background())
+	replacement := unattendedTestStream(replacementCtx, replacementCancel)
+	manager.lock.Lock()
+	manager.registerSubscriptionLocked("params", going)
+	manager.registerSubscriptionLocked("params", replacement)
+	manager.lock.Unlock()
+	manager.totalSubscriptions.Add(2)
+
+	// Held, so the sweep stops at the stream going away, past its read of the replacement.
+	going.lock.Lock()
+	swept := make(chan struct{})
+	go func() {
+		defer close(swept)
+		manager.cleanupStaleSubscriptions()
+	}()
+	require.Eventually(t, func() bool {
+		return goroutinesRunning("(*DirectGRPCSubscriptionManager).keepsForClientsLocked") == 1
+	}, 5*time.Second, time.Millisecond, "the sweep never read the params' other stream")
+
+	// The client joins the replacement, the stream its params join.
+	type joinResult struct {
+		replies <-chan *pairingtypes.RelayReply
+		err     error
+	}
+	joined := make(chan joinResult, 1)
+	go func() {
+		_, replies, err := manager.joinExistingSubscription(context.Background(), replacement, "client", "params")
+		joined <- joinResult{replies, err}
+	}()
+	require.Eventually(t, func() bool {
+		replacement.lock.RLock()
+		defer replacement.lock.RUnlock()
+		return len(replacement.connectedClients) == 1
+	}, 5*time.Second, time.Millisecond, "the client never joined")
+
+	going.lock.Unlock()
+	<-swept
+	join := <-joined
+	require.NoError(t, join.err)
+
+	select {
+	case _, open := <-join.replies:
+		require.True(t, open, "the sweep ended the stream a client had joined")
+	default:
+	}
+	require.False(t, replacement.cleanedUp.Load(), "the sweep ended the stream a client had joined")
+	require.NoError(t, replacementCtx.Err(), "the sweep ended the stream a client had joined")
+	require.True(t, going.cleanedUp.Load(), "the stream going away is released")
+}
+
 // grpcEndpointOfClient returns the url of the stream clientKey is on, "" when it is on none.
 func grpcEndpointOfClient(manager *DirectGRPCSubscriptionManager, clientKey string) string {
 	manager.lock.RLock()

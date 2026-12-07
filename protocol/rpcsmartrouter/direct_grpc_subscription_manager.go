@@ -396,7 +396,7 @@ func (dgm *DirectGRPCSubscriptionManager) cleanupLoop(ctx context.Context) {
 // stream this sweep routinely gets there first.
 func (dgm *DirectGRPCSubscriptionManager) cleanupStaleSubscriptions() {
 	dgm.lock.RLock()
-	var stale []*grpcActiveSubscription
+	var stale, unattended []*grpcActiveSubscription
 	for _, sub := range dgm.activeSubscriptions {
 		select {
 		case <-sub.ctx.Done():
@@ -410,13 +410,30 @@ func (dgm *DirectGRPCSubscriptionManager) cleanupStaleSubscriptions() {
 		// (removeClientFromSubscription). It is kept while its params have clients on another live
 		// stream, for the next client to join, and goes once they have none.
 		sub.lock.RLock()
-		unattended := sub.connectedClients != nil && len(sub.connectedClients) == 0
+		noClient := sub.connectedClients != nil && len(sub.connectedClients) == 0
 		sub.lock.RUnlock()
-		if unattended && !dgm.keepsForClientsLocked(sub) {
-			stale = append(stale, sub)
+		if noClient && !dgm.keepsForClientsLocked(sub) {
+			unattended = append(unattended, sub)
 		}
 	}
 	dgm.lock.RUnlock()
+
+	// A client may have joined one of them since it was read above: a join attaches under the
+	// stream's lock alone (joinExistingSubscription), and the stream is still the one its params
+	// join. Ended now, that client's stream would close right after its subscribe was answered. So
+	// each goes only if it still has no client, cancelled under its lock, which turns away every
+	// join after this, as it turns away a join to any stream going away.
+	for _, sub := range unattended {
+		sub.lock.Lock()
+		noClient := sub.connectedClients != nil && len(sub.connectedClients) == 0
+		if noClient {
+			sub.cancel()
+		}
+		sub.lock.Unlock()
+		if noClient {
+			stale = append(stale, sub)
+		}
+	}
 
 	// Called unlocked: cleanupSubscription takes dgm.lock itself.
 	for _, sub := range stale {
