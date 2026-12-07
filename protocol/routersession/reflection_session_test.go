@@ -176,10 +176,9 @@ func TestReflectionSession_AThrottleIsFailed(t *testing.T) {
 
 // A node whose reflection answers that it does not describe a name returned an error, so the
 // session that asked for the name is failed: a client asking for a method no node serves raises
-// failed reflection operations (smartrouter_grpc_request_block_unread_total{reason="not_in_snapshot"}
-// is the series that tells those apart). Both sessions here ask the node for the name: the
-// snapshot's lookup of a name it lacks, and a resolver lookup, which reads the node's service list
-// first (answered) and asks for the one service the list leaves out.
+// failed reflection operations, as a node whose reflection fails does. Both sessions here ask the
+// node for the name: the snapshot's lookup of a name it lacks, and a resolver lookup, which reads
+// the node's service list first (answered) and asks for the one service the list leaves out.
 func TestReflectionSession_TheNodesNotFoundForANameIsFailed(t *testing.T) {
 	t.Run("a lookup of a name the snapshot lacks", func(t *testing.T) {
 		g, outcomes := observedConnOver(t, startHealthNode(t, true))

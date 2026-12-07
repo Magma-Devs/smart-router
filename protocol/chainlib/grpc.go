@@ -73,7 +73,7 @@ type GrpcChainParser struct {
 }
 
 // SetUnreadBlockObserver sets the function told, once per client request, why its block could
-// not be read for want of a method definition (dyncodec.UnreadBlockReason).
+// not be read for want of a method definition (dyncodec.Registry.UnreadBlockReason).
 func (apip *GrpcChainParser) SetUnreadBlockObserver(observe func(reason string)) {
 	apip.onUnreadBlock.Store(&observe)
 }

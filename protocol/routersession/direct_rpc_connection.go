@@ -24,6 +24,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	rpcclient "github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcclient"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/grpcproxy"
+	"github.com/magma-Devs/smart-router/protocol/chainlib/grpcproxy/dyncodec"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
 	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
@@ -158,10 +159,20 @@ type GRPCReflectionSnapshot struct {
 	// names a lookup did not add. Both are guarded by mu.
 	mu     sync.RWMutex
 	files  *protoregistry.Files
-	missed map[protoreflect.FullName]time.Time
+	missed map[protoreflect.FullName]reflectionMiss
 }
 
-var _ grpcproxy.ReflectionSnapshot = (*GRPCReflectionSnapshot)(nil)
+// reflectionMiss is a lookup that added nothing: when it ended, and whether it failed rather than
+// found the node does not describe the name (dyncodec.LookupFoundNothing).
+type reflectionMiss struct {
+	at     time.Time
+	failed bool
+}
+
+var (
+	_ grpcproxy.ReflectionSnapshot  = (*GRPCReflectionSnapshot)(nil)
+	_ grpcproxy.LookupFailureMemory = (*GRPCReflectionSnapshot)(nil)
+)
 
 // reflectionLookupMisses bounds the names a snapshot remembers as missed; the
 // record starts over once it is full.
@@ -203,9 +214,9 @@ func (s *GRPCReflectionSnapshot) LookupDescriptor(ctx context.Context, name prot
 		return nil, protoregistry.NotFound
 	}
 	s.mu.RLock()
-	missedAt, missed := s.missed[name]
+	miss, missed := s.missed[name]
 	s.mu.RUnlock()
-	if missed && time.Since(missedAt) < reflectionSnapshotRetry {
+	if missed && time.Since(miss.at) < reflectionSnapshotRetry {
 		return nil, protoregistry.NotFound
 	}
 
@@ -221,15 +232,25 @@ func (s *GRPCReflectionSnapshot) LookupDescriptor(ctx context.Context, name prot
 	}
 	if err != nil && ctx.Err() == nil {
 		if s.missed == nil || len(s.missed) >= reflectionLookupMisses {
-			s.missed = make(map[protoreflect.FullName]time.Time)
+			s.missed = make(map[protoreflect.FullName]reflectionMiss)
 		}
-		s.missed[name] = time.Now()
+		s.missed[name] = reflectionMiss{at: time.Now(), failed: !dyncodec.LookupFoundNothing(err)}
 		utils.FormatDebug("gRPC reflection lookup added nothing",
 			utils.LogAttr("name", string(name)),
 			utils.LogAttr("error", metrics.NodeError(err, "", s.nodeURL).Error()),
 			utils.LogAttr("endpoint", metrics.NodeLogName("", s.nodeURL)))
 	}
 	return d, err
+}
+
+// LookupFailedLately implements grpcproxy.LookupFailureMemory: name's last lookup failed, rather
+// than found the node does not describe it, and LookupDescriptor answers name NotFound from memory
+// because of it, within reflectionSnapshotRetry (MAG-4563).
+func (s *GRPCReflectionSnapshot) LookupFailedLately(name protoreflect.FullName) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	miss, missed := s.missed[name]
+	return missed && miss.failed && time.Since(miss.at) < reflectionSnapshotRetry
 }
 
 // Current reports whether the snapshot is complete and within its TTL.
@@ -1971,6 +1992,15 @@ func (g *GRPCDirectRPCConnection) ReflectionSnapshot() *GRPCReflectionSnapshot {
 	defer g.snapshotMu.Unlock()
 	g.refreshSnapshotLocked()
 	return g.snapshot
+}
+
+// ReflectionSnapshotFailing reports whether the connection holds no snapshot and its last attempt
+// to take one failed. It stays true while a retry is being taken, which answers an ended wait with
+// the wait's own error (MAG-4563).
+func (g *GRPCDirectRPCConnection) ReflectionSnapshotFailing() bool {
+	g.snapshotMu.Lock()
+	defer g.snapshotMu.Unlock()
+	return g.snapshot == nil && g.snapshotErr != nil
 }
 
 // AwaitReflectionSnapshot implements GRPCReflectionSnapshotter.
