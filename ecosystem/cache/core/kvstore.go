@@ -26,9 +26,18 @@ import (
 // unique per chain + api interface), never a URL — URLs carry credentials. Epoch lets a reader
 // apply the same staleness rule the pod-local pin table applies, without any clock comparison:
 // epochs are derived from wall clock, so every pod computes the same number independently.
+//
+// TimeLeft and Created are filled by the store on the way OUT and ignored on the way in. TimeLeft
+// is how long the store will still hold the claim, measured on the store's own clock, so a router
+// can stop trusting its local copy at the moment the store forgets the claim (MAG-4128). Zero
+// means the store did not say, and the reader falls back to the epoch rule. Created is true only
+// on the write that stored the claim: a write that found a live claim gets that claim back with
+// Created false, whichever upstream it names.
 type StickyPin struct {
 	Provider string
 	Epoch    uint64
+	TimeLeft time.Duration
+	Created  bool
 }
 
 // EndpointObservation is one pod's published poll result for one upstream endpoint: the block

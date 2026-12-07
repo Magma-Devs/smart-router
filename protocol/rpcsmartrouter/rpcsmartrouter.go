@@ -2917,8 +2917,10 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 		// Readers honour a claim for two epochs, so the store must keep it at least that long.
 		// The store clamps what it is asked for, and a long epoch can push the request past the
 		// ceiling — leaving a window where the claim is gone while pods still route on their
-		// local copies, which is the split this feature removes. Warn rather than fail: the
-		// feature still helps, and refusing to start over a tuning choice is worse.
+		// local copies, which is the split this feature removes. A pod that is told how long the
+		// store still holds a claim follows the store and has no such window (MAG-4128); behind a
+		// cache server too old to say, it still does. Warn rather than fail: the feature still
+		// helps, and refusing to start over a tuning choice is worse.
 		if wanted := epochDuration * routersession.StickyClaimEpochSpan; wanted > cachecore.MaxStickyTTL {
 			utils.FormatWarning("cross-pod sticky sessions: epoch duration exceeds the claim TTL ceiling; claims may expire while pods still honour them", nil,
 				utils.LogAttr("epochDuration", epochDuration),
