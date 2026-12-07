@@ -1627,6 +1627,35 @@ func TestGRPCJoin_AReplacementsWalkEndsAtAUrlOutOfRotation(t *testing.T) {
 	}
 }
 
+// TestGRPCJoin_AWriteStreamIsNeverOpenedAgainInTheBackground is the gRPC half of the write rule: a
+// write stream (the spec's stateful category) carries its write in the request. A client joining
+// one whose url left rotation is served at once, as any client is, and no replacement is opened: it
+// would send the write again.
+func TestGRPCJoin_AWriteStreamIsNeverOpenedAgainInTheBackground(t *testing.T) {
+	firstNode, secondNode := startFakeStreamingUpstream(t), startFakeStreamingUpstream(t)
+	manager, endpoints := newGRPCManagerAgainstUpstreams(t, firstNode.addr, secondNode.addr)
+	defer manager.Stop()
+	write := newGrpcSubscriptionMessageWithCategory(t, []byte("{}"),
+		spectypes.SpecCategory{HangingApi: true, Stateful: common.CONSISTENCY_SELECT_ALL_PROVIDERS})
+
+	_, _, err := manager.StartSubscription(context.Background(), write, "dapp", "1.1.1.1", "stream-1", nil)
+	require.NoError(t, err)
+	requireUpstreamStreamOpened(t, firstNode)
+	ranks := map[string]int{endpoints[0].Url: 2}
+	manager.SetURLLendRank(func(url string) int { return ranks[url] })
+
+	_, _, err = manager.StartSubscription(context.Background(), write, "dapp", "2.2.2.2", "stream-2", nil)
+	require.NoError(t, err)
+	require.Equal(t, endpoints[0].Url, grpcEndpointOfClient(manager, manager.ClientKey("dapp", "2.2.2.2", "stream-2")),
+		"served at once by the live write stream")
+	select {
+	case <-secondNode.streamsOpen:
+		t.Fatal("the write was sent again for a replacement")
+	case <-time.After(300 * time.Millisecond):
+	}
+	require.True(t, grpcNoOpenInFlight(manager))
+}
+
 // grpcEndpointOfClient returns the url of the stream clientKey is on, "" when it is on none.
 func grpcEndpointOfClient(manager *DirectGRPCSubscriptionManager, clientKey string) string {
 	manager.lock.RLock()
