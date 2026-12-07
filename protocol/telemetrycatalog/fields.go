@@ -62,6 +62,53 @@ func ObjectFields(full, least []byte) ([]Field, error) {
 	return fields, nil
 }
 
+// LinesFields reads the fields of an event several calls write, each its own way: lines holds one
+// object per call, the fields that call writes. A field is always present when every call writes it,
+// and the fields keep each call's order: a field only some calls write follows the field it follows
+// in the first call that writes it. A field two calls write with different JSON types is an error.
+func LinesFields(lines ...[]byte) ([]Field, error) {
+	if len(lines) == 0 {
+		return nil, fmt.Errorf("no line")
+	}
+	var fields []Field
+	calls := map[string]int{}
+	for _, line := range lines {
+		keys, err := orderedKeys(line)
+		if err != nil {
+			return nil, err
+		}
+		at := 0 // where the next field this call writes for the first time goes
+		for _, key := range keys {
+			calls[key.name]++
+			index := fieldIndex(fields, key.name)
+			if index < 0 {
+				fields = append(fields[:at], append([]Field{{Name: key.name, Type: key.kind}}, fields[at:]...)...)
+				at++
+				continue
+			}
+			if fields[index].Type != key.kind {
+				return nil, fmt.Errorf("field %q is a %s in one call and a %s in another", key.name, fields[index].Type, key.kind)
+			}
+			if index >= at {
+				at = index + 1
+			}
+		}
+	}
+	for i := range fields {
+		fields[i].Always = calls[fields[i].Name] == len(lines)
+	}
+	return fields, nil
+}
+
+func fieldIndex(fields []Field, name string) int {
+	for i := range fields {
+		if fields[i].Name == name {
+			return i
+		}
+	}
+	return -1
+}
+
 func containsField(fields []Field, name string) bool {
 	for _, field := range fields {
 		if field.Name == name {

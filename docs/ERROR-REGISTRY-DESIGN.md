@@ -445,6 +445,8 @@ starts a new sequence of consecutive failures for its endpoint.
 
 4. **An application's own text takes no verdict about the node.** A failed `abci_query` answers inside an ordinary reply with the application's code, codespace and log. The Tendermint reader writes it as `common.ABCIQueryFailureMessage`, "abci query failed: code <code>, codespace <codespace>: <log>". The log is the application's text, not the node's: an application error, or a CosmWasm contract's own error. `ClassifyError` skips every row whose verdict speaks for the node, at fault (`EndpointAtFault`) or rate-limited (`IsRateLimited`), for a text the reader wrote that way. Rows about the request or the chain still apply ("insufficient funds", "account not found"), and a log no such row reads is `UNKNOWN_ERROR`, as before. It is the move the JSON-RPC table makes for a revert's reason, which is read before the message rows.
 
+   A CosmWasm smart query whose run failed is read the same way on gRPC and REST. `common.CosmWasmQueryFailure` reads wasmd's error for it by the description of the error it wraps: `query wasm contract failed` around the contract's own error, `wasmvm error` around the contract virtual machine's, `no such contract` for an address that holds no contract, and Cosmos SDK's `out of gas` for a query that used up its gas. It reads each form a node sends (`<text>: <description>`, and `codespace <codespace> code <code>: <description>: <text>`). From wasmd v0.51 on, a VM error about the VM's own storage, cosmwasm-vm's `Cache error: …` (such as `Error opening Wasm file for reading` or `Wasm file does not exist`) or `Hash doesn't match stored data`, stays the node's: it is read right after libwasmvm's `Error calling the VM: ` at the start of the VM's text, where a contract's text does not reach. A node fault whose text a contract could also write is read as the contract's. The gRPC reader writes such a message on `cosmwasm.wasm.v1.Query/SmartContractState` under `UNKNOWN`, and the REST reader writes the gateway's 500 for it on `/cosmwasm/wasm/v1/contract/{address}/smart/{query_data}` (`{"code": 2, "message": …}`), as `common.ContractQueryFailureMessage`, "contract query failed: <the node's text>". The rows that speak for the node are skipped for it as for a failed `abci_query`, the REST 500 status rows included, and so is the gRPC transport's own rate-limit reading of the same text. Any other method, path, status, gateway code or message keeps its reading: a node's own `UNAVAILABLE` or 500 on the smart query is still the node's.
+
 ### Mapping Registration
 
 All mappings live in the central registry file:
@@ -1256,7 +1258,11 @@ form; `TestClassificationOrderKeepsTodaysVerdicts` holds Bitcoin's `-26` fee tex
 api collections (`spectypes.MergeErrorsSections`): the chain's new rows first, then each import's rows
 in import order, a replaced row in its parent row's place, a disabled one dropped, a diamond's rows
 once; shapes the same way whatever `inherit` says; `plain_text` adds the imports' methods;
-`write_rows` is the chain's own. The expanded spec carries the result, a new value: a catalog's
+`write_rows` is the chain's own. What a chain takes from its imports is one method's answer,
+`ErrorsSection.TakesFromParents(part)` for rows, shapes, `plain_text` and `write_rows`, which the merge
+reads for each: `inherit: false` drops the rows only, and a section the router can't read, the refused
+one included, takes nothing. A reader resolving a chain's policy asks it rather than reading `Inherit`
+or `Refused` itself (MAG-5847). The expanded spec carries the result, a new value: a catalog's
 section never changes. `spectypes.ResolveErrors` gives the same result from unexpanded specs, for the
 validator and the family check. A graph error (two imports defining one id differently, a disabling
 entry naming nothing, one name with two classes, an import cycle) never fails the expansion: the boot
@@ -1285,6 +1291,19 @@ definition the router bundles (none until MAG-5128); a migrated verdict's class 
 flags; the write-safety replay of the router's evidence (`common.WriteSafetyEvidence`) through each
 chain's rows as write copies; and a parent's write verdict that reaches a stateful api only a
 descendant has, which the descendant restates or disables.
+
+**The generated row tests** (`specvalidate rows`, `specvalidate.RowTests`; PRD §8.2, MAG-5847): for each
+row of each enabled chain's effective policy, a positive reply built from the row's own keys (one per
+regex alternative, as the spec wrote it) and a near-miss with one key changed, each run through the
+chain's complete policy as at stage `all` (`ChainErrorPolicy.Classify`). Each case records the winning
+row, verdict, class, reason and write verdict, and the row's source. A row that wins none of its
+positive replies is unreachable: an earlier row, or a router stage ahead of the rows (the 429, the XRP
+rows that come first, the Cosmos refusal rows), takes all of them. A code on an interface whose replies
+can't carry one (REST and gRPC, without a shape that points at a code) is reported too. `-base` runs
+them only on the chains whose effective policy, served interfaces, enabled flag, boot result or family
+differs from the base catalog's (a chain that turns on an interface changes no policy, but can change
+what its rows reach), and marks the changed rows. The replies are built, not read from the row's
+source: these tests don't fetch it.
 
 **The switch** (`--spec-error-rows-stage`, `common.SpecRowsStage`): `shadow` (default) counts the spec
 rows and acts on none; `reads` lets them decide reads, ahead of the family table, in the results
