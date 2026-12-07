@@ -118,7 +118,7 @@ func (apip *RestChainParser) ParseMsg(urlPath string, data []byte, connectionTyp
 		return nil, err
 	}
 	if connectionType == http.MethodHead && lookupMethod == http.MethodGet && api.Category.Stateful == common.CONSISTENCY_SELECT_ALL_PROVIDERS {
-		return nil, apip.methodNotAllowedError(connectionType, urlWithNoQuery)
+		return nil, apip.MethodRefusal(connectionType, urlWithNoQuery)
 	}
 	metadata = normalizeGenericContentType(metadata, data)
 	metadata, overwriteReqBlock, _ := apip.HandleHeaders(metadata, apiCollection, spectypes.Header_pass_send)
@@ -217,21 +217,48 @@ func (apip *RestChainParser) getSupportedApi(name, connectionType string) (*ApiC
 // only on a collection with no internal path (ticket 4181 is to let it reach the node).
 func (apip *RestChainParser) notServedError(method, lookupMethod, path string) error {
 	if !apip.hasCollectionOf(lookupMethod) {
-		return apip.methodNotAllowedError(method, path)
+		return apip.MethodRefusal(method, path)
 	}
-	return fmt.Errorf("%w: no %s collection serves the path %s", common.APINotSupportedError, lookupMethod, path)
+	return pathNotServedError(lookupMethod, path)
 }
 
-// methodNotAllowedError is the refusal of a request in method on path that the path is not served
-// with: RESTMethodNotAllowedError, carrying the path's Allow. On a spec with no enabled REST
-// collection, which serves no method at all, it is ErrRESTSpecServesNothing instead: a 405 there
-// would carry an empty Allow and put the router's configuration on the caller.
-func (apip *RestChainParser) methodNotAllowedError(method, path string) error {
-	allow := apip.AllowedMethods(path)
-	if len(allow) == 0 {
+// pathNotServedError is the refusal of a request in method on path, a path no collection of method
+// reaches: APINotSupportedError, which the listener refuses with 400, "This path is not served.".
+func pathNotServedError(method, path string) error {
+	return fmt.Errorf("%w: no %s collection serves the path %s", common.APINotSupportedError, method, path)
+}
+
+// MethodRefusal is the refusal of a request in method on path that the path is not served with, for
+// ParseMsg and for the listener's answer to a method the web framework does not know:
+//
+//   - on a spec with no enabled REST collection, ErrRESTSpecServesNothing: the router's
+//     configuration, refused as an api the spec switches off is (400);
+//   - on a path no method reaches, the path's own refusal (pathNotServedError, 400 "This path is not
+//     served."), whatever the method: a 405 there would name in Allow methods the path is not
+//     served with either (RFC 9110 §15.5.6);
+//   - else RESTMethodNotAllowedError, carrying the methods the path is served with (405 and Allow).
+func (apip *RestChainParser) MethodRefusal(method, path string) error {
+	if apip.servesNothing() {
 		return ErrRESTSpecServesNothing
 	}
+	allow := apip.AllowedMethods(path)
+	if len(allow) == 0 {
+		return pathNotServedError(method, path)
+	}
 	return &RESTMethodNotAllowedError{Method: method, Allow: allow}
+}
+
+// servesNothing reports whether the spec has no enabled REST collection, so that no request is
+// relayed: the chain's spec, or every REST collection in it, is switched off.
+func (apip *RestChainParser) servesNothing() bool {
+	apip.rwLock.RLock()
+	defer apip.rwLock.RUnlock()
+	for _, collection := range apip.apiCollections {
+		if collection != nil && collection.Enabled {
+			return false
+		}
+	}
+	return true
 }
 
 // hasCollectionOf reports whether the spec has an enabled REST collection of method, on any internal
@@ -263,10 +290,9 @@ var restMethodOrder = map[string]int{http.MethodGet: 0, http.MethodHead: 1, http
 // path with, each one a request on path is relayed with rather than refused (ParseMsg). A method whose
 // api for path the spec switches off is left out: that request is refused too. HEAD is listed where
 // the path has a HEAD api of its own, or where GET is listed and the path's GET is not a write
-// (MAG-3525). On a path no method reaches (on a spec whose collections all sit on an internal path,
-// any path none of them lists), it is every method the spec serves somewhere. It is empty only on a
-// spec with no enabled REST collection, which serves nothing: such a request is never answered with
-// a 405 (methodNotAllowedError, ErrRESTSpecServesNothing).
+// (MAG-3525). It is empty on a path no method reaches (on a spec whose collections all sit on an
+// internal path, any path none of them lists) and on a spec that serves nothing: neither is answered
+// with a 405 (MethodRefusal).
 func (apip *RestChainParser) AllowedMethods(path string) []string {
 	if apip == nil {
 		return nil
@@ -274,9 +300,6 @@ func (apip *RestChainParser) AllowedMethods(path string) []string {
 	apip.rwLock.RLock()
 	defer apip.rwLock.RUnlock()
 	allowed := apip.pathMethodsLocked(path)
-	if len(allowed) == 0 {
-		allowed = apip.specMethodsLocked()
-	}
 	sortRESTMethods(allowed)
 	return allowed
 }
@@ -323,21 +346,6 @@ func (apip *RestChainParser) servesLocked(path, method string) (served, write bo
 	}
 	collection, ok := apip.apiCollections[key]
 	return ok && collection != nil && collection.Enabled, write
-}
-
-// specMethodsLocked is every method the spec has an enabled REST collection of, with HEAD beside GET.
-// apip.rwLock must be held.
-func (apip *RestChainParser) specMethodsLocked() []string {
-	var methods []string
-	for key, collection := range apip.apiCollections {
-		if collection != nil && collection.Enabled && !slices.Contains(methods, key.ConnectionType) {
-			methods = append(methods, key.ConnectionType)
-		}
-	}
-	if slices.Contains(methods, http.MethodGet) && !slices.Contains(methods, http.MethodHead) {
-		methods = append(methods, http.MethodHead)
-	}
-	return methods
 }
 
 // sortRESTMethods puts methods in the order Allow lists them (restMethodOrder).
@@ -395,10 +403,10 @@ func (apip *RestChainParser) ChainBlockStats() (allowedBlockLagForQosSync int64,
 
 type RestChainListener struct {
 	chainListenerBase
-	// servedMethods is the methods the spec serves a path with (RestChainParser.AllowedMethods), for
-	// the Allow of a method the web framework does not know; nil when the listener was built without
-	// the chain's parser.
-	servedMethods func(path string) []string
+	// methodRefusal is the refusal of a request in a method the path is not served with
+	// (RestChainParser.MethodRefusal), for a method the web framework does not know; nil when the
+	// listener was built without the chain's parser.
+	methodRefusal func(method, path string) error
 }
 
 // RestMethodCarriesBody reports whether the REST listener relays the request body for
@@ -461,19 +469,26 @@ func (apil *RestChainListener) newApp(ctx context.Context, cmdFlags common.Consu
 	// handler after the health route is the relay catch-all below. Handing an
 	// upgrade on here would turn a health probe into a chain request.
 	// A DELETE reaches the relay handlers, which refuse it with 405 unless the spec has a DELETE
-	// collection, and so does any method on /favicon.ico but GET and HEAD (MAG-5255).
+	// collection. Any method on /favicon.ico but GET and HEAD is refused with the favicon route's
+	// Allow (refuseOtherFaviconMethods, MAG-5255).
 	app := createAndSetupBaseAppListener(cmdFlags, apil.endpoint.HealthCheckPath, apil.healthReporter, false, listenerAppOption{
 		configure: func(config *fiber.Config) {
 			config.ErrorHandler = restFrameworkErrorHandler(cmdFlags, apil.endpoint.ChainID)
 		},
 		faviconGetOnly: true,
 	})
-	refuseUnknownMethods(app, cmdFlags, apil.endpoint.ChainID, apil.servedMethods)
+	refuseUnknownMethods(app, cmdFlags, apil.endpoint.ChainID, apil.methodRefusal)
 
 	chainID := apil.endpoint.ChainID
-	// A method the spec has no collection for is refused with 405 on both handlers (R-D4).
+	app.Use(faviconPath, refuseOtherFaviconMethods(chainID))
+	// A method the spec has no collection for is refused with 405 on both handlers (R-D4). A path no
+	// method is served on is restFailedRelay's 400, counted here as the caller's request.
 	answerMethodNotAllowed := func(ctx context.Context, fiberCtx *fiber.Ctx, err error, _ *pairingtypes.RelayReply) (bool, error) {
-		return answerRESTMethodNotAllowed(ctx, fiberCtx, err, chainID)
+		if handled, sendErr := answerRESTMethodNotAllowed(ctx, fiberCtx, err, chainID); handled {
+			return true, sendErr
+		}
+		countRESTPathNotServed(ctx, err, chainID, fiberCtx.Method(), restRequestPath(fiberCtx))
+		return false, nil
 	}
 	failed := restFailedRelay
 	testMode := common.IsTestMode(ctx)

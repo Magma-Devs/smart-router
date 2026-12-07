@@ -30,8 +30,10 @@ import (
 // error: those stay in the router's log line under the same guid.
 //
 //	A method the spec has no collection for (PUT, PATCH, DELETE,
-//	a method the web framework does not know; HEAD with no GET)     405 + Allow  REQUEST_REFUSED
-//	A method the spec serves, on a path no collection reaches       400          REQUEST_REFUSED
+//	a method the web framework does not know; HEAD with no GET),
+//	on a path some method is served on                              405 + Allow  REQUEST_REFUSED
+//	Any method, on a path no method is served on                    400          REQUEST_REFUSED
+//	/favicon.ico, in a method other than GET and HEAD [3]           405 + Allow  REQUEST_REFUSED
 //	A body or a header block over the size limit                    400          REQUEST_REFUSED
 //	An api switched off, a path that cannot be read, a named
 //	provider not configured, unusable cross-validation headers,
@@ -51,6 +53,13 @@ import (
 // [1] The status the relay chose when it chose one, as before; 500 otherwise.
 // [2] The router's configuration, not the caller's request (ErrRESTSpecServesNothing): an error
 // line, no caller-error count, and never a 405, whose Allow would be empty.
+// [3] The favicon route's, which answers GET and HEAD: Allow is GET, HEAD, whatever the spec serves.
+//
+// Allow lists only the methods the request's path is served with (RFC 9110 §15.5.6): a path no
+// method is served on gets the path's 400 in every method, never a 405 naming methods that would be
+// refused there too. A request refused for its method or its path is the caller's: a debug line and
+// one count, smartrouter_errors_total{error_name="USER_INVALID_REQUEST", source="client"}.
+// relay_end records the status of each of these replies (RESTFailedRelayStatus).
 //
 // A HEAD of a path the spec serves with GET is relayed as that GET and answered without the body
 // (MAG-3525); Allow lists HEAD wherever it lists GET. A node's answer is forwarded as it came, as
@@ -112,11 +121,30 @@ func (r restRouterReply) failedRelayReply(guid string) failedRelayReply {
 // the request (restRefusal), a node's answer forwarded as it came, or the router's own reply
 // (restRouterReplyFor).
 func restFailedRelayReply(relayResult *common.RelayResult, err error, guid string, logger *metrics.RPCConsumerLogs) failedRelayReply {
+	if _, refused := restRefusal(err); !refused {
+		// The router's log line for the failure, under the request's guid: the reply names none of err.
+		logger.GetUniqueGuidResponseForError(err, guid)
+	}
+	return restFailedRelayReplyOf(relayResult, err, guid)
+}
+
+// RESTFailedRelayStatus is the HTTP status the REST listener answers a request with that failed with
+// err, relayResult being the result it received: the 405 of a method the path is not served with
+// (answerRESTMethodNotAllowed), else the status of restFailedRelayReply's reply. relay_end records it,
+// so the event's status is the status the client got, the router's own refusals included.
+func RESTFailedRelayStatus(relayResult *common.RelayResult, err error) int {
+	var notAllowed *RESTMethodNotAllowedError
+	if errors.As(err, &notAllowed) {
+		return http.StatusMethodNotAllowed
+	}
+	return restFailedRelayReplyOf(relayResult, err, "").status
+}
+
+// restFailedRelayReplyOf is restFailedRelayReply's reply, without the log line.
+func restFailedRelayReplyOf(relayResult *common.RelayResult, err error, guid string) failedRelayReply {
 	if refusal, ok := restRefusal(err); ok {
 		return refusal.failedRelayReply(guid)
 	}
-	// The router's log line for the failure, under the request's guid: the reply names none of err.
-	logger.GetUniqueGuidResponseForError(err, guid)
 	if cf := relayResult.GetClientFacing(); cf != nil && cf.UpstreamStatus != 0 {
 		return failedRelayReply{
 			status:       cf.UpstreamStatus,
@@ -281,23 +309,70 @@ func answerRESTMethodNotAllowed(ctx context.Context, fiberCtx *fiber.Ctx, err er
 	allow := notAllowed.Allow
 	guidValue, _ := utils.GetUniqueIdentifier(ctx)
 	guid := strconv.FormatUint(guidValue, 10)
-	logRESTMethodRefused(chainID, guid, fiberCtx.Method(), fiberCtx.Path())
+	logRESTRequestRefused(chainID, guid, fiberCtx.Method(), fiberCtx.Path(), restRefusedForItsMethod)
+	return true, sendRESTMethodNotAllowed(fiberCtx, guid, allow)
+}
+
+// sendRESTMethodNotAllowed writes the 405 of a request in a method the path is not served with:
+// Allow, Router-Guid, REQUEST_REFUSED.
+func sendRESTMethodNotAllowed(fiberCtx *fiber.Ctx, guid string, allow []string) error {
 	fiberCtx.Set(fiber.HeaderAllow, strings.Join(allow, ", "))
-	return true, sendRESTRouterReply(fiberCtx, guid, restRouterReply{
+	return sendRESTRouterReply(fiberCtx, guid, restRouterReply{
 		status: fiber.StatusMethodNotAllowed, code: RouterReplyRequestRefused, message: "This path is not served with HTTP " + fiberCtx.Method() + ".",
 	})
 }
 
-// logRESTMethodRefused records a request in a method the path is not served with: the caller's
-// request, so a debug line and the caller-error count, never a node's error.
-func logRESTMethodRefused(chainID, guid, method, path string) {
+// countRESTPathNotServed records a request the relay refused for its path, a path no collection of
+// its method reaches (pathNotServedError), which restFailedRelayReply answers with 400: the
+// caller's request (logRESTRequestRefused). It records nothing for any other error.
+func countRESTPathNotServed(ctx context.Context, err error, chainID, method, path string) {
+	var notAllowed *RESTMethodNotAllowedError
+	if !errors.Is(err, common.APINotSupportedError) || errors.As(err, &notAllowed) {
+		return
+	}
+	guidValue, _ := utils.GetUniqueIdentifier(ctx)
+	logRESTRequestRefused(chainID, strconv.FormatUint(guidValue, 10), method, path, restRefusedForItsPath)
+}
+
+// Why logRESTRequestRefused's line says the request was refused.
+const (
+	restRefusedForItsMethod = "REST request refused: the path is not served with this method"
+	restRefusedForItsPath   = "REST request refused: no method is served on this path"
+)
+
+// logRESTRequestRefused records a request refused for its method or its path: the caller's request,
+// so a debug line and one caller-error count, never a node's error. Before MAG-5255 the listener
+// counted such a request as NODE_ENDPOINT_NOT_FOUND and answered it with 501.
+func logRESTRequestRefused(chainID, guid, method, path, why string) {
 	common.EmitErrorMetric(common.RouterErrorUserInvalidRequest, chainID, common.ErrorOrigin{APIInterface: spectypes.APIInterfaceRest, Source: common.ErrorSourceClient})
-	utils.FormatDebug("REST request refused: the path is not served with this method",
+	utils.FormatDebug(why,
 		utils.LogAttr("GUID", guid),
 		utils.LogAttr("method", method),
 		utils.LogAttr("path", path),
 		utils.LogAttr("error_name", common.RouterErrorUserInvalidRequest.Name),
 	)
+}
+
+// faviconPath is the favicon route's path (createAndSetupBaseAppListener).
+const faviconPath = "/favicon.ico"
+
+// faviconMethods is the Allow of the favicon route, which answers GET and HEAD itself.
+var faviconMethods = []string{http.MethodGet, http.MethodHead}
+
+// refuseOtherFaviconMethods answers /favicon.ico in a method other than GET and HEAD, which the
+// favicon route leaves to the listener (listenerAppOption.faviconGetOnly): 405, with the favicon
+// route's methods in Allow, never the methods the spec would serve the path with. No provider is
+// asked. Any other request goes on to the routes after it.
+func refuseOtherFaviconMethods(chainID string) fiber.Handler {
+	return func(fiberCtx *fiber.Ctx) error {
+		method := fiberCtx.Method()
+		if fiberCtx.Path() != faviconPath || method == fiber.MethodGet || method == fiber.MethodHead || method == fiber.MethodOptions {
+			return fiberCtx.Next()
+		}
+		guid := strconv.FormatUint(utils.GenerateUniqueIdentifier(), 10)
+		logRESTRequestRefused(chainID, guid, method, faviconPath, restRefusedForItsMethod)
+		return sendRESTMethodNotAllowed(fiberCtx, guid, faviconMethods)
+	}
 }
 
 // restRouterReplyForSpecServingNothing is the router's reply to any request on a REST listener whose
@@ -376,10 +451,10 @@ func restFrameworkErrorReply(fiberCtx *fiber.Ctx, err error) restRouterReply {
 
 // refuseUnknownMethods puts the router's own reply on a request in a method the web framework does not
 // know (PROPFIND, a misspelled verb), which the framework answers with a plain-text 400 before any
-// middleware or route runs: 405 with Allow when the listener knows the methods the path is served
-// with (servedMethods), else 400, REQUEST_REFUSED either way, with Router-Guid and the CORS headers.
-// No provider is asked.
-func refuseUnknownMethods(app *fiber.App, cmdFlags common.ConsumerCmdFlags, chainID string, servedMethods func(path string) []string) {
+// middleware or route runs: the refusal the parser gives the method on the path (methodRefusal), a
+// 405 with Allow, the path's 400, or the 400 of a spec that serves nothing; without the parser, 400.
+// Each carries Router-Guid and the CORS headers, and no provider is asked.
+func refuseUnknownMethods(app *fiber.App, cmdFlags common.ConsumerCmdFlags, chainID string, methodRefusal func(method, path string) error) {
 	known := make(map[string]struct{}, len(app.Config().RequestMethods))
 	for _, method := range app.Config().RequestMethods {
 		known[method] = struct{}{}
@@ -397,20 +472,26 @@ func refuseUnknownMethods(app *fiber.App, cmdFlags common.ConsumerCmdFlags, chai
 		method := string(requestCtx.Method())
 		path := "/" + strings.TrimLeft(string(requestCtx.Path()), "/")
 		setCORSResponseHeaders(fiberCtx, cmdFlags)
-		reply := restRouterReply{status: http.StatusBadRequest, code: RouterReplyRequestRefused, message: "The router does not serve HTTP " + method + "."}
-		if servedMethods != nil {
-			allow := servedMethods(path)
-			if len(allow) == 0 {
-				// The spec serves no method at all: the router's configuration, refused as every
-				// method is there (ErrRESTSpecServesNothing).
-				logRESTSpecServesNothing(chainID, guid, method, path)
-				_ = sendRESTRouterReply(fiberCtx, guid, restRouterReplyForSpecServingNothing)
-				return
-			}
-			fiberCtx.Set(fiber.HeaderAllow, strings.Join(allow, ", "))
-			reply = restRouterReply{status: http.StatusMethodNotAllowed, code: RouterReplyRequestRefused, message: "This path is not served with HTTP " + method + "."}
+		if methodRefusal == nil {
+			logRESTRequestRefused(chainID, guid, method, path, restRefusedForItsMethod)
+			_ = sendRESTRouterReply(fiberCtx, guid, restRouterReply{status: http.StatusBadRequest, code: RouterReplyRequestRefused, message: "The router does not serve HTTP " + method + "."})
+			return
 		}
-		logRESTMethodRefused(chainID, guid, method, path)
-		_ = sendRESTRouterReply(fiberCtx, guid, reply)
+		err := methodRefusal(method, path)
+		var notAllowed *RESTMethodNotAllowedError
+		switch {
+		case errors.Is(err, ErrRESTSpecServesNothing):
+			// The router's configuration, refused as every method is there.
+			logRESTSpecServesNothing(chainID, guid, method, path)
+			_ = sendRESTRouterReply(fiberCtx, guid, restRouterReplyForSpecServingNothing)
+		case errors.As(err, &notAllowed):
+			logRESTRequestRefused(chainID, guid, method, path, restRefusedForItsMethod)
+			_ = sendRESTMethodNotAllowed(fiberCtx, guid, notAllowed.Allow)
+		default:
+			// A path no method is served on: the path's 400, as in every other method.
+			refusal, _ := restRefusal(err)
+			logRESTRequestRefused(chainID, guid, method, path, restRefusedForItsPath)
+			_ = sendRESTRouterReply(fiberCtx, guid, refusal)
+		}
 	}
 }
