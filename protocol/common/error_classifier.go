@@ -909,6 +909,59 @@ var genericErrorMappings = map[TransportType][]errorMapping{
 		// matches the production traces observed in commit 3136d4f35.
 		{MessageContains("unexpected end of JSON input"), RouterErrorConnectionReset},
 
+		// geth's refusals of the transaction itself, in geth's own words (MAG-5268). Every geth node
+		// at the same head refuses the same transaction, and the call added nothing to the pool.
+		// Without these rows each fell to -32000's NODE_SERVER_ERROR: another node was asked the same
+		// thing, and the endpoint was blamed for the caller's transaction. Each row reads geth's code,
+		// -32000 (rpc/json.go L149-L156: no pool or core error carries a code of its own), so neither
+		// a Tendermint RPC reply on a chain that also serves EVM JSON-RPC (see
+		// chainInterfaceErrorMappings) nor a gateway's own code is read as geth's. eth_call and
+		// eth_estimateGas wrap some of the same sentences ("err: %w (supplied gas %d)", "failed with
+		// %d gas: %w"), and are the call's own fault there too.
+		//
+		// Sources are geth v1.17.11, commit 8f1cb155. Before v1.17.11 the pool words two of these
+		// refusals as bor, bsc and op-geth still do: the floor as "gas %v, minimum needed %v", and the
+		// empty auth list as "set code tx must have at least one authorization tuple". Those forms wait
+		// on a decision in MAG-5268 and are not read. Neither are refusals that come from the node's
+		// settings (the fee cap, EIP-155, the minimum tip), other clients' and vendors' wordings, and
+		// replies that depend on the node's version, pool or load (a transaction type or a sidecar
+		// version it does not take, a sidecar conversion, the account limit, a reserved address, the
+		// conversion queue).
+		//
+		// The bytes are not a transaction (core/types/transaction.go L40-L41, rlp/decode.go). An rlp
+		// error is read only when it names a transaction type.
+		{onlyWhereEVMJSONRPC(CodeAndMessage(-32000, "typed transaction too short")), RouterErrorChainTxRejected},
+		{onlyWhereEVMJSONRPC(CodeAndMessageRegex(-32000, `^(?:HTTP \d+: )?rlp: .*\btypes\.\w*Tx`)), RouterErrorChainTxRejected},
+		{onlyWhereEVMJSONRPC(CodeAndMessage(-32000, "transaction chain id or signature value exceeds 256 bits")), RouterErrorChainTxRejected},
+		// The sender cannot be recovered from the signature, or the signature is for another chain id
+		// (core/types/transaction_signing.go L470-L512, wrapped by core/txpool/validation.go L119).
+		// "invalid sender: transaction type not supported" is the node's version, and is not read.
+		{onlyWhereEVMJSONRPC(CodeAndMessageRegex(-32000, `^(?:HTTP \d+: )?invalid sender: (?:invalid chain id for signer|invalid transaction v, r, s values|invalid public key|recovery failed)`)), RouterErrorChainInvalidSignature},
+		// Protocol limits and sanity checks (core/error.go; core/txpool/validation.go L103-L123;
+		// core/state_transition.go L340-L352, L589, L614, L706-L720 and L837-L844; core/vm/common.go).
+		{onlyWhereEVMJSONRPC(CodeAndMessage(-32000, "transaction gas limit too high (cap: ")), RouterErrorChainGasLimitExceeded}, // EIP-7825
+		{onlyWhereEVMJSONRPC(CodeAndMessage(-32000, "max initcode size exceeded")), RouterErrorChainTxRejected},                  // EIP-3860
+		{onlyWhereEVMJSONRPC(CodeAndMessage(-32000, "max fee per gas higher than 2^256-1")), RouterErrorChainTxRejected},
+		{onlyWhereEVMJSONRPC(CodeAndMessage(-32000, "max priority fee per gas higher than 2^256-1")), RouterErrorChainTxRejected},
+		{onlyWhereEVMJSONRPC(CodeAndMessage(-32000, "max priority fee per gas higher than max fee per gas")), RouterErrorChainTxRejected},
+		{onlyWhereEVMJSONRPC(CodeAndMessage(-32000, "nonce has max value")), RouterErrorChainTxRejected}, // EIP-2681
+		// EIP-7623's floor (core.ErrFloorDataGas) in the two sentences v1.17.11 words it with: the gas
+		// limit under the floor, and from Amsterdam the intrinsic cost or the floor above the
+		// per-transaction cap.
+		{onlyWhereEVMJSONRPC(CodeAndMessageRegex(-32000, `insufficient gas for floor data gas cost: (?:have \d+, want \d+|intrinsic cost \d+, floor: \d+)`)), RouterErrorChainGasTooLow},
+		{onlyWhereEVMJSONRPC(CodeAndMessage(-32000, "EIP-7702 transaction with empty auth list")), RouterErrorChainTxRejected},
+		// Blob transactions (core/txpool/validation.go L150-L218, core/types/tx_blob.go L158-L164).
+		// The blob fee's minimum is the protocol's (params.BlobTxMinBlobGasprice). The tip's minimum
+		// is the node's --txpool.pricelimit: its "gas tip cap" form shares the sentence's start and
+		// is not read.
+		{onlyWhereEVMJSONRPC(CodeAndMessage(-32000, "transaction gas price below minimum: blob fee cap ")), RouterErrorChainTxUnderpriced},
+		{onlyWhereEVMJSONRPC(CodeAndMessage(-32000, "missing sidecar in blob transaction")), RouterErrorChainTxRejected},
+		{onlyWhereEVMJSONRPC(CodeAndMessage(-32000, "blobless blob transaction")), RouterErrorChainTxRejected},
+		{onlyWhereEVMJSONRPC(CodeAndMessageRegex(-32000, `invalid number of \d+ blob commitments compared to \d+ blob hashes`)), RouterErrorChainTxRejected},
+		{onlyWhereEVMJSONRPC(CodeAndMessageRegex(-32000, `^(?:HTTP \d+: )?blob \d+: computed hash 0x[0-9a-f]+ mismatches transaction one`)), RouterErrorChainTxRejected},
+		{onlyWhereEVMJSONRPC(CodeAndMessage(-32000, "transaction blob limit exceeded")), RouterErrorChainTxRejected},
+		{onlyWhereEVMJSONRPC(CodeAndMessage(-32000, "KZG verification error")), RouterErrorChainTxRejected},
+
 		// Node server/generic errors — broadest matchers last
 		{MessageContains("all attempts exhausted"), RouterErrorNodeServerError},
 		// -32000 is the EVM node software's server error. Another chain's node gives it meanings of

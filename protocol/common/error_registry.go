@@ -732,6 +732,22 @@ func CodeAndMessage(code int, substring string) ErrorMatcher {
 	return codeAndMessageMatcher{code: code, substring: strings.ToLower(substring)}
 }
 
+// CodeAndMessageRegex matches only when BOTH the error code and a regex on the message match: a row
+// in a node software's own shape, its code and a sentence that needs a pattern, such as geth's
+// -32000 and an rlp error that names a transaction type (MAG-5268).
+type codeAndMessageRegexMatcher struct {
+	code int
+	re   *regexp.Regexp
+}
+
+func (m codeAndMessageRegexMatcher) Matches(errorCode int, errorMessage string) bool {
+	return errorCode == m.code && m.re.MatchString(errorMessage)
+}
+
+func CodeAndMessageRegex(code int, pattern string) ErrorMatcher {
+	return codeAndMessageRegexMatcher{code: code, re: regexp.MustCompile(pattern)}
+}
+
 // HTTPStatusContains matches an HTTP status in an error message where the router wrote it, and
 // nowhere else. A number inside the node's own text is not a status: a Cosmos log's "500uatom" or
 // "channel-429", a sequence number or a height read as one blamed the endpoint or held every
