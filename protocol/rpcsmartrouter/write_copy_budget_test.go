@@ -108,8 +108,11 @@ func TestWriteCopyBudget_RefusedThenAcceptedAfterTheWindow(t *testing.T) {
 	chainMessage, err := eth.ParseMsg("", []byte(relayEndWrite), http.MethodPost, nil, extensionslib.ExtensionInfo{})
 	require.NoError(t, err)
 	_, window := (&RPCSmartRouterServer{chainParser: eth}).GetProcessingTimeout(chainMessage)
-	require.Less(t, window, writeCopyTestBudget, "premise: the window is shorter than the copy budget")
-	late := window + (writeCopyTestBudget-window)/2
+	// The node answers a fixed margin before the copy budget ends, whatever the window, so a loaded
+	// -race runner always has that long to carry the acceptance back.
+	const lateMargin = 500 * time.Millisecond
+	late := writeCopyTestBudget - lateMargin
+	require.Less(t, window, late, "premise: the acceptance comes after the window and %s before the copy budget", lateMargin)
 
 	server, _ := newRelayEndServerWithBackups(t, "ETH1", spectypes.APIInterfaceJsonRPC, eth, []relayEndNode{
 		{"node-a", relayEndReply(200, relayEndNonceLow, 0)},
