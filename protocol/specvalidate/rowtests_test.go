@@ -336,6 +336,108 @@ func TestRowTestsAgainst_RunOnAChainWhoseTestsChangeOutsideItsPolicy(t *testing.
 	require.Empty(t, rowResult(t, RowTests(base, []string{"IMPORTER"}), "IMPORTER", "xrp.too_busy").Problems, "the base's chain has no family")
 }
 
+// A near-miss is a reply the row doesn't read: where the first change tried is still read, as
+// another alternative "internal" reads "internalJso", the next change is the near-miss.
+func TestRowTests_ANearMissIsAReplyTheRowDoesNotRead(t *testing.T) {
+	pattern := "internal|internalJson"
+	specs := catalog(t, rowTestSpec("PREFIX", "", rows(
+		`{"id": "solana.internal", "interface": "jsonrpc", "scope": "read", "regex": "`+pattern+`", "error": "CHAIN_SOLANA_INTERNAL", "class": "C5"}`,
+	)))
+	result := rowResult(t, runRowTests(t, specs), "PREFIX", "solana.internal")
+	require.Empty(t, result.Problems)
+	misses := 0
+	for _, c := range result.Cases {
+		if c.Kind == RowCaseNearMiss {
+			misses++
+			require.False(t, c.Wins)
+			require.NotRegexp(t, regexp.MustCompile(pattern), c.Reply.Text)
+		}
+	}
+	require.Equal(t, 2, misses, "one per alternative")
+}
+
+// An answer row an earlier answer row always takes is unreachable, and the problem names the row that
+// takes it.
+func TestRowTests_AnAnswerRowAnEarlierAnswerRowTakesIsUnreachable(t *testing.T) {
+	specs := catalog(t, rowTestSpec("ANSWERS", "", rows(
+		`{"id": "solana.result_null", "interface": "jsonrpc", "answer": true, "scope": "read", "methods": ["getTransaction"], "at": "/result", "code": null, "error": "CHAIN_SOLANA_RESULT_NULL", "class": "C3", "reason": "not_found"}`,
+		`{"id": "solana.tx_null", "interface": "jsonrpc", "answer": true, "scope": "read", "methods": ["getTransaction"], "at": "/result", "code": null, "error": "CHAIN_SOLANA_TX_NULL", "class": "C3", "reason": "not_found"}`,
+	)))
+	results := runRowTests(t, specs)
+	require.Empty(t, rowResult(t, results, "ANSWERS", "solana.result_null").Problems)
+	shadowed := rowResult(t, results, "ANSWERS", "solana.tx_null")
+	require.Len(t, shadowed.Problems, 1)
+	require.Contains(t, shadowed.Problems[0], "unreachable jsonrpc getTransaction, read: row solana.result_null takes")
+	require.False(t, shadowed.Cases[0].Wins)
+	require.Equal(t, "solana.result_null", shadowed.Cases[0].Outcome.Row)
+}
+
+// A shape carries a code only on its own interface and methods: a REST code row whose chain's shape
+// names another method, or sits on another interface, has no reply that carries its code.
+func TestRowTests_AShapeCarriesACodeOnlyOnItsInterfaceAndMethods(t *testing.T) {
+	row := `{"id": "solana.warmup", "interface": "rest", "scope": "read", "methods": ["GET /health"], "code": -28, "error": "CHAIN_SOLANA_WARMUP", "class": "C5"}`
+	for name, shape := range map[string]string{
+		"another method":    `{"id": "solana.rest_error", "interface": "rest", "methods": ["GET /status"], "code": "/code", "message": "/message", "source": "` + rowTestSource + `"}`,
+		"another interface": `{"id": "solana.rpc_error", "interface": "jsonrpc", "code": "/code", "message": "/message", "source": "` + rowTestSource + `"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			section := strings.TrimSuffix(rows(row), "]}") + `], "shapes": [` + shape + `]}`
+			result := rowResult(t, runRowTests(t, catalog(t, rowTestSpec("SHAPES", "", section, "jsonrpc", "rest"))), "SHAPES", "solana.warmup")
+			require.Len(t, result.Problems, 1)
+			require.Contains(t, result.Problems[0], "rest GET /health, read: no reply carries its code -28")
+			require.Empty(t, result.Cases)
+		})
+	}
+}
+
+// On gRPC a row's status is the gRPC status by its name: a status-only row's near-miss is another
+// status. A row without a status is tried under UNKNOWN and INTERNAL, so an earlier row reading
+// UNKNOWN only leaves it reachable.
+func TestRowTests_GRPCStatuses(t *testing.T) {
+	specs := catalog(t, rowTestSpec("GRPC", "", rows(
+		`{"id": "solana.unknown_boom", "interface": "grpc", "scope": "read", "status": "UNKNOWN", "contains": "boom", "error": "CHAIN_SOLANA_UNKNOWN_BOOM", "class": "C5"}`,
+		`{"id": "solana.boom", "interface": "grpc", "scope": "read", "contains": "boom", "error": "CHAIN_SOLANA_BOOM", "class": "C5"}`,
+		`{"id": "solana.not_found", "interface": "grpc", "scope": "read", "status": "NOT_FOUND", "error": "CHAIN_SOLANA_NOT_FOUND", "class": "C3", "reason": "not_found"}`,
+	), "grpc"))
+	results := runRowTests(t, specs)
+	boom := rowResult(t, results, "GRPC", "solana.boom")
+	require.Empty(t, boom.Problems)
+	require.Equal(t, 13, boom.Cases[0].Reply.GRPCCode, "INTERNAL: the earlier row reads UNKNOWN")
+
+	notFound := rowResult(t, results, "GRPC", "solana.not_found")
+	require.Empty(t, notFound.Problems)
+	require.Len(t, notFound.Cases, 2)
+	require.Equal(t, 5, notFound.Cases[0].Reply.GRPCCode)
+	require.True(t, notFound.Cases[0].Wins)
+	miss := notFound.Cases[1]
+	require.Equal(t, RowCaseNearMiss, miss.Kind)
+	require.False(t, miss.Wins)
+	require.NotEqual(t, 5, miss.Reply.GRPCCode, "the near-miss has another status")
+	require.False(t, miss.Write, "the status changed, not the request kind")
+}
+
+// On GraphQL a row's path is the error's: a row naming a path is tried at that path. A row without a
+// path is tried with and without one, so an earlier row reading errors without a path leaves it
+// reachable.
+func TestRowTests_GraphQLPaths(t *testing.T) {
+	specs := catalog(t, rowTestSpec("GQL", "", rows(
+		`{"id": "solana.boom_no_path", "interface": "graphql", "scope": "read", "path": false, "contains": "boom", "error": "CHAIN_SOLANA_BOOM_NO_PATH", "class": "C5"}`,
+		`{"id": "solana.boom", "interface": "graphql", "scope": "read", "contains": "boom", "error": "CHAIN_SOLANA_BOOM", "class": "C5"}`,
+		`{"id": "solana.transaction", "interface": "graphql", "scope": "read", "path": "transaction", "contains": "no such transaction", "error": "CHAIN_SOLANA_TRANSACTION", "class": "C3", "reason": "not_found"}`,
+	), "graphql"))
+	results := runRowTests(t, specs)
+	boom := rowResult(t, results, "GQL", "solana.boom")
+	require.Empty(t, boom.Problems)
+	require.Equal(t, []string{rowTestField}, boom.Cases[0].Reply.Path, "the earlier row reads errors without a path")
+
+	transaction := rowResult(t, results, "GQL", "solana.transaction")
+	require.Empty(t, transaction.Problems)
+	require.Len(t, transaction.Cases, 2)
+	require.Equal(t, []string{"transaction"}, transaction.Cases[0].Reply.Path)
+	require.True(t, transaction.Cases[0].Wins)
+	require.False(t, transaction.Cases[1].Wins, "the near-miss")
+}
+
 func TestRegexAlternatives(t *testing.T) {
 	for _, tc := range []struct {
 		pattern string
