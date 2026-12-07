@@ -1034,7 +1034,8 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	if hasError && errorMessage != "" {
 		utils.FormatDebug("REST response contains error",
 			utils.LogAttr("endpoint", d.logName()),
-			utils.LogAttr("error", errorMessage),
+			// A node can echo a write's signed bytes (MAG-5256).
+			utils.LogAttr("error", chainlib.RedactSignedBytesForLog(chainMessage, errorMessage)),
 		)
 	}
 

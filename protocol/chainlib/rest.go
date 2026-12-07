@@ -507,6 +507,9 @@ func (apil *RestChainListener) newApp(ctx context.Context, cmdFlags common.Consu
 		},
 		logReceived: logReceivedWithSeedAfterDapp("Consumer received a new REST POST request"),
 		logModule:   "http in/out",
+		// A write's signed bytes never reach these lines, --debug-relays included: the request is not
+		// parsed yet, so any long base64 or hex run is taken out of the body, as on GraphQL (MAG-5256).
+		logSafe:     rpcInterfaceMessages.RedactGraphQLSignedBytes,
 		answerError: answerMethodNotAllowed,
 		failed:      failed,
 	}))

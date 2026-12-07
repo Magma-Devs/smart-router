@@ -2,6 +2,7 @@ package rpcsmartrouter
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,6 +25,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/relaycore"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
+	"github.com/magma-Devs/smart-router/utils"
 	"github.com/magma-Devs/smart-router/utils/rand"
 )
 
@@ -904,4 +906,61 @@ func TestWrite_AnAnswerAfterARedirectMayHaveRun(t *testing.T) {
 			require.EqualValues(t, 2, target.Load(), "each copy's redirect reached the target")
 		})
 	}
+}
+
+// No log line carries a REST write's signed bytes, --debug-relays level included (MAG-5256): not the
+// listener's line with the request's body, not the sender's "REST response contains error" line with
+// the node's echo, not relay_end or an attempt's failure line. Each node refuses the transaction and
+// writes it back, under a 400 and under a 503.
+func TestRESTWrite_NoLogLineCarriesTheSignedBytes(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	shortWriteBudget(t)
+	utils.EnableDebugLogBuffer(5000)
+	t.Cleanup(utils.DisableDebugLogBuffer)
+	raw := make([]byte, 120)
+	for i := range raw {
+		raw[i] = byte(i*13 + 5)
+	}
+	signed := base64.StdEncoding.EncodeToString(raw)
+	iface := writeIface("rest", "COSMOSHUB", spectypes.APIInterfaceRest, http.MethodPost, "/cosmos/tx/v1beta1/txs",
+		`{"tx_bytes":"`+signed+`","mode":"BROADCAST_MODE_SYNC"}`)
+	iface.jsonRpcShape, iface.restShape = false, true
+	echo := `{"code":3,"message":"invalid transaction ` + signed + `"}`
+	for _, status := range []int{http.StatusBadRequest, http.StatusServiceUnavailable} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			utils.ClearDebugLogBuffer()
+			var first, second atomic.Int32
+			_ = startFailedReplyRouter(t, iface,
+				countingUpstream(t, status, echo, "", 0, &first), countingUpstream(t, status, echo, "", 0, &second))()
+			logged := ""
+			for _, line := range utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 0) {
+				logged += string(line) + "\n"
+			}
+			require.Contains(t, logged, `"event":"relay_end"`, "setup: relay_end is in the ring")
+			require.Contains(t, logged, "REST response contains error", "setup: the sender's line is in the ring")
+			require.Contains(t, logged, "http in/out", "setup: the listener's line is in the ring")
+			for start := 0; start+16 <= len(signed); start++ {
+				require.NotContains(t, logged, signed[start:start+16], "a piece of the signed bytes reached a log line")
+			}
+		})
+	}
+}
+
+// A span records a REST or GraphQL request's body without its long base64 or hex runs, a write's
+// signed bytes among them (MAG-5122, MAG-5256); another interface's as it came.
+func TestTraceableRequestBody(t *testing.T) {
+	raw := make([]byte, 120)
+	for i := range raw {
+		raw[i] = byte(i*13 + 5)
+	}
+	signed := base64.StdEncoding.EncodeToString(raw)
+	body := `{"tx_bytes":"` + signed + `"}`
+	for _, apiInterface := range []string{spectypes.APIInterfaceRest, spectypes.APIInterfaceGraphQL} {
+		traced := traceableRequestBody(apiInterface, body)
+		require.NotContains(t, traced, signed, apiInterface)
+		require.Contains(t, traced, "[REDACTED:", apiInterface)
+	}
+	require.Equal(t, body, traceableRequestBody(spectypes.APIInterfaceJsonRPC, body))
 }

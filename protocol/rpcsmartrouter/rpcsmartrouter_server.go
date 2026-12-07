@@ -1538,13 +1538,7 @@ func (rpcss *RPCSmartRouterServer) SendRelay(
 	guid, _ := utils.GetUniqueIdentifier(ctx)
 	tracing.RecordRelayAttributes(span, guid, chainId, apiInterface)
 	if tracing.IsTraceBodyEnabled() {
-		// Not parsed yet, so the interface decides: a GraphQL write's signed bytes never leave the
-		// router in a span either (MAG-5122).
-		traced := req
-		if apiInterface == spectypes.APIInterfaceGraphQL {
-			traced = rpcInterfaceMessages.RedactGraphQLSignedBytes(req)
-		}
-		tracing.RecordBody(span, tracing.AttrRelayRequestBody, []byte(traced))
+		tracing.RecordBody(span, tracing.AttrRelayRequestBody, []byte(traceableRequestBody(apiInterface, req)))
 	}
 
 	protocolMessage, err := rpcss.ParseRelay(ctx, url, req, connectionType, dappID, consumerIp, metadata)
@@ -2015,6 +2009,18 @@ func graphQLWriteCopyThrottled(message chainlib.ChainMessageForSend, statusCode 
 	}
 	graphQLMessage, ok := message.GetRPCMessage().(*rpcInterfaceMessages.GraphQLMessage)
 	return ok && graphQLMessage != nil && !graphQLMessage.HasWriteRows()
+}
+
+// traceableRequestBody is req as a span records it. The request is not parsed yet, so the interface
+// decides: a GraphQL or REST write's signed bytes never leave the router in a span, so any long
+// base64 or hex run is taken out of those bodies (MAG-5122, MAG-5256).
+func traceableRequestBody(apiInterface, req string) string {
+	switch apiInterface {
+	case spectypes.APIInterfaceGraphQL, spectypes.APIInterfaceRest:
+		return rpcInterfaceMessages.RedactGraphQLSignedBytes(req)
+	default:
+		return req
+	}
 }
 
 // writeCopyNotSent reports whether the router's own transport proves that no byte of a write copy
