@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strings"
 	"testing"
 	"time"
 
@@ -291,56 +290,6 @@ func TestGrpcChainListener_EveryRouterReplyNamesItsRouterErrorAndTheRequestID(t 
 				want[key] = value
 			}
 			require.Equal(t, want, info, "the detail's metadata: the request id, and a write's outcome and hash")
-		})
-	}
-}
-
-// A request that ran out of time before the router could pick a provider for it: GetSessions found
-// the request's context already over, or another selection held the request's selection lock past
-// its bound. Either way GetSessions' error wraps routersession.ContextDoneNoNeedToLockSelectionError,
-// under its own words, and the listener answers DEADLINE_EXCEEDED, NO_PROVIDER_ANSWER, the name
-// MAG-5255 gives REST's 504 for it (MAG-5131). The error comes from a real GetSessions call: its
-// error used to wrap nothing, so the listener's rule never fired and the reply was INTERNAL,
-// ROUTER_FAULT.
-func TestGrpcChainListener_ARequestOutOfTimeBeforeItCouldPickAProviderIsDeadlineExceeded(t *testing.T) {
-	getSessions := func(t *testing.T, ctx context.Context, usedProviders *routersession.UsedProviders) error {
-		t.Helper()
-		endpoint := &routersession.RPCEndpoint{NetworkAddress: "127.0.0.1:0", ChainID: "SUIT", ApiInterface: spectypes.APIInterfaceGrpc}
-		csm := routersession.NewConsumerSessionManager(endpoint, nil, nil, "", routersession.NewActiveSubscriptionProvidersStorage())
-		sessions, err := csm.GetSessions(ctx, 1, 10, usedProviders, spectypes.LATEST_BLOCK, "", nil, 0, 0, "", "")
-		require.Error(t, err)
-		require.Empty(t, sessions)
-		return err
-	}
-	for _, tc := range []struct {
-		name string
-		err  func(t *testing.T) error
-	}{
-		{
-			name: "the request's context was already over",
-			err: func(t *testing.T) error {
-				ctx, cancel := context.WithCancel(context.Background())
-				cancel()
-				return getSessions(t, ctx, routersession.NewUsedProviders(nil))
-			},
-		},
-		{
-			name: "another selection held the selection lock past its bound",
-			err: func(t *testing.T) error {
-				usedProviders := routersession.NewUsedProviders(nil)
-				require.NoError(t, usedProviders.TryLockSelection(context.Background()), "the other selection takes the lock")
-				return getSessions(t, context.Background(), usedProviders)
-			},
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			err := tc.err(t)
-			require.True(t, strings.HasPrefix(err.Error(), "Context deadline exceeded when trying to lock selection"), "GetSessions' own words: %q", err.Error())
-
-			sender := &recordingRelaySender{parser: grpcParserWithAWrite(t), send: answeringWith(&common.RelayResult{}, err)}
-			st, trailer := callGRPCListenerMethod(t, sender, unaryApiName)
-			requireGRPCRouterReply(t, st, trailer, codes.DeadlineExceeded, RouterReplyNoProviderAnswer)
-			require.Equal(t, grpcRelayFailedMessage, st.Message())
 		})
 	}
 }

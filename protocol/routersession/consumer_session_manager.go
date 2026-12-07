@@ -2282,11 +2282,7 @@ func (csm *ConsumerSessionManager) GetSessions(ctx context.Context, wantedProvid
 	cantSelectError := usedProviders.TryLockSelection(ctx)
 	if cantSelectError != nil {
 		if errors.Is(cantSelectError, ContextDoneNoNeedToLockSelectionError) {
-			// The line's words, wrapping the sentinel, so a caller reads with errors.Is that the
-			// request ran out of time before it could pick a provider: the gRPC listener answers it
-			// DEADLINE_EXCEEDED (MAG-5131). FormatDebug's error alone wraps nothing.
-			logged := utils.FormatDebug("Context deadline exceeded when trying to lock selection", utils.LogAttr("GUID", ctx))
-			return nil, &wordsWrappingError{words: logged.Error(), cause: cantSelectError}
+			return nil, utils.FormatDebug("Context deadline exceeded when trying to lock selection", utils.LogAttr("GUID", ctx))
 		}
 		return nil, utils.FormatError("failed getting sessions from used Providers", nil, utils.LogAttr("usedProviders", usedProviders), utils.LogAttr("endpoint", csm.rpcEndpoint), utils.LogAttr("GUID", ctx))
 	}

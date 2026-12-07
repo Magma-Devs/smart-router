@@ -27,15 +27,17 @@ import (
 // The replies that carry them are the ones built with RouterReplyError: the listener's answer to a
 // unary call it could not serve, its refusal of a call it does not serve, a server stream that
 // cannot start, and this package's own three (a handler that stopped, a call without a method name,
-// a client that sends a second message). Two kinds of status the router writes carry none of them,
-// nor Router-Guid in their trailers:
+// a client that sends a second message). Three kinds of status the router writes carry none of
+// them, nor Router-Guid in their trailers:
 //
 //   - an open server stream the router ends itself, with the subscription manager's UNAVAILABLE
 //     ("upstream refused the subscription", "upstream subscription lost", "router is shutting
 //     down", or the client did not keep up with its pushes), which serveServerStream returns as it
 //     came (StreamResponse.Err). Rules for streams and subscriptions wait for their own chapter of
 //     the rulebook, so on a stream a client cannot yet tell the router's UNAVAILABLE from a node's;
-//   - in masked builds (ReturnMaskedErrors), the listener's fallback reply to a failed relay.
+//   - in masked builds (ReturnMaskedErrors), the listener's fallback reply to a failed relay;
+//   - the listener's own grpc.health.v1 Check for a service name other than the server's own (""):
+//     NOT_FOUND, "unknown service" (listenerHealth.Check).
 
 // RouterErrorDomain is the domain of the ErrorInfo detail on a reply the router writes itself.
 const RouterErrorDomain = "smartrouter"

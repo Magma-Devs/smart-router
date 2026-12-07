@@ -27,8 +27,9 @@ import (
 // On gRPC the router's replies to a call (a unary call, a server stream that cannot start) carry
 // one, by name, in the Router-Error trailer and as the reason of a google.rpc.ErrorInfo detail
 // (grpcRouterReply, MAG-5131): all but CLIENT_RATE_LIMITED, which is not sent, since gRPC has no
-// per-client limit. An open server stream the router ends itself, and masked builds' fallback reply,
-// carry none (grpcproxy.RouterReplyError lists them). The numeric code does not travel there.
+// per-client limit. An open server stream the router ends itself, masked builds' fallback reply and
+// the health service's NOT_FOUND for an unknown service name carry none (grpcproxy.RouterReplyError
+// lists them). The numeric code does not travel there.
 type RouterReplyCode struct {
 	Name string
 	Code int

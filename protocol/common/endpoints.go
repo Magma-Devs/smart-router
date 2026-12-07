@@ -52,7 +52,8 @@ const (
 	// reason of a google.rpc.ErrorInfo detail, for a client that reads status details; the trailer is
 	// for one that cannot (gRPC-Web, Node.js). A node's reply the router passes on never carries it,
 	// so it tells the router's reply from a node's with the same status. An open server stream the
-	// router ends itself does not carry it yet (grpcproxy.RouterReplyError lists the replies that do).
+	// router ends itself does not carry it yet, nor does the health service's NOT_FOUND for an
+	// unknown service name (grpcproxy.RouterReplyError lists the replies that do).
 	ROUTER_ERROR_HEADER_NAME = "Router-Error"
 	// WRITE_REPLY_PER_REQUEST names the shape of the router's own reply to a JSON-RPC or Tendermint
 	// RPC batch that holds a write (MAG-5232): a batch reply, each request with an id answered under

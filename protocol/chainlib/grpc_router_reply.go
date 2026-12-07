@@ -7,7 +7,6 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib/grpcproxy"
 	"github.com/magma-Devs/smart-router/protocol/common"
-	"github.com/magma-Devs/smart-router/protocol/routersession"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 )
@@ -36,9 +35,10 @@ import (
 // never answer a write that may have run. The router has no per-client rate limit, so no reply is
 // RESOURCE_EXHAUSTED with CLIENT_RATE_LIMITED. A node's reply is passed on as it came, with neither.
 //
-// These are the replies to a call: a unary call, and a server stream that cannot start. An open
-// server stream the router ends itself (the subscription manager's UNAVAILABLE) and masked builds'
-// fallback reply name no router error (grpcproxy.RouterReplyError lists them).
+// These are the replies to a call: a unary call, and a server stream that cannot start. Three
+// replies name no router error (grpcproxy.RouterReplyError lists them): an open server stream the
+// router ends itself (the subscription manager's UNAVAILABLE), masked builds' fallback reply, and
+// the health service's NOT_FOUND for an unknown service name.
 
 // grpcRouterReply is one reply the gRPC listener writes itself: its status code, its sentence, and
 // its router error.
@@ -74,9 +74,8 @@ const grpcRelayFailedMessage = "the router could not complete the request"
 //     NO_PROVIDER_ANSWER;
 //   - a pinned provider that cannot be asked, or no provider that can serve the request
 //     (notServedNamedCode): UNAVAILABLE, PROVIDER_UNAVAILABLE or NO_PROVIDERS;
-//   - the request's time ran out before any attempt came back (context.DeadlineExceeded), or before
-//     the router could pick providers for it (routersession.ContextDoneNoNeedToLockSelectionError,
-//     which GetSessions' error wraps): DEADLINE_EXCEEDED, NO_PROVIDER_ANSWER;
+//   - the request's time ran out before any attempt came back (err wraps context.DeadlineExceeded):
+//     DEADLINE_EXCEEDED, NO_PROVIDER_ANSWER;
 //   - a provider was asked (md names one, replyNamesNoProvider) and none gave an answer the router
 //     passes on: UNAVAILABLE, NO_PROVIDER_ANSWER;
 //   - anything else, a failure no provider was asked for that no rule above reads, which the router
@@ -122,7 +121,7 @@ func grpcRelayFailedReply(relayResult *common.RelayResult, err error, write bool
 	if routerError, named := notServedNamedCode(err, nothingSent); named {
 		return reply(codes.Unavailable, routerError)
 	}
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, routersession.ContextDoneNoNeedToLockSelectionError) {
+	if errors.Is(err, context.DeadlineExceeded) {
 		return reply(codes.DeadlineExceeded, RouterReplyNoProviderAnswer)
 	}
 	if !nothingSent {
