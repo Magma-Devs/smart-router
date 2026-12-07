@@ -399,30 +399,50 @@ func TestRESTWrite_RelayEndLogsTheOutcomeAndTheNodesReason(t *testing.T) {
 	shortWriteBudget(t)
 	read := captureRelayEnds(t)
 	long := `{"message":"` + strings.Repeat("x", 300) + `"}`
+	const page = "<html><body><h1>503 Service Unavailable</h1></body></html>"
+	type reason struct {
+		status float64
+		text   string
+	}
 	for _, c := range []struct {
 		name        string
 		copies      []restCopy
 		wantOutcome any // nil: the event has no write_outcome
 		wantStatus  float64
-		wantReasons map[float64]string
+		wantReasons []reason // one per copy, in any order
 	}{
 		{
+			// A node error: the 503 the REST sender reads as the node's reply. The long body keeps its
+			// first 200 bytes.
 			"unknown: every copy 503",
 			[]restCopy{{status: 503, body: `{"message":"down"}`}, {status: 503, body: long}},
 			writeOutcomeUnknown, 500,
-			map[float64]string{503: ""},
+			[]reason{{503, `{"message":"down"}`}, {503, long[:relayEndNodeReasonLimit]}},
+		},
+		{
+			// A failed attempt: the sender fails the copy on a 502, keeping its body beside the status.
+			"unknown: every copy 502",
+			[]restCopy{{status: 502, body: `{"message":"bad gateway"}`}, {status: 502, body: `{"message":"bad gateway"}`}},
+			writeOutcomeUnknown, 500,
+			[]reason{{502, `{"message":"bad gateway"}`}, {502, `{"message":"bad gateway"}`}},
+		},
+		{
+			"unknown: every copy an HTML 503",
+			[]restCopy{{status: 503, body: page, contentType: "text/html"}, {status: 503, body: page, contentType: "text/html"}},
+			writeOutcomeUnknown, 500,
+			[]reason{{503, page}, {503, page}},
 		},
 		{
 			"rejected: every copy 403",
 			[]restCopy{{status: 403, body: `{"message":"refused"}`}, {status: 403, body: `{"message":"refused"}`}},
 			writeOutcomeRejected, 403,
-			map[float64]string{403: `{"message":"refused"}`},
+			[]reason{{403, `{"message":"refused"}`}, {403, `{"message":"refused"}`}},
 		},
 		{
 			"forwarded: every copy a bare 400",
 			[]restCopy{{status: 400, body: `{"code":3,"message":"invalid transaction"}`}, {status: 400, body: `{"code":3,"message":"invalid transaction"}`}},
 			nil, 400,
-			map[float64]string{400: `{"code":3,"message":"invalid transaction"}`},
+			[]reason{{400, `{"code":3,"message":"invalid transaction"}`}, {400, `{"code":3,"message":"invalid transaction"}`}},
 		},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -437,20 +457,17 @@ func TestRESTWrite_RelayEndLogsTheOutcomeAndTheNodesReason(t *testing.T) {
 			attempts, ok := event["attempts"].([]any)
 			require.True(t, ok, "relay_end=%s", events[0])
 			require.Len(t, attempts, len(c.copies))
+			var got []reason
 			for _, raw := range attempts {
 				attempt, ok := raw.(map[string]any)
 				require.True(t, ok, "attempt=%v", raw)
 				status, ok := attempt["node_status"].(float64)
 				require.True(t, ok, "every copy failed with a reply: attempt=%v", attempt)
-				want, known := c.wantReasons[status]
-				require.True(t, known, "attempt=%v", attempt)
-				reason, ok := attempt["node_reason"].(string)
+				text, ok := attempt["node_reason"].(string)
 				require.True(t, ok, "attempt=%v", attempt)
-				require.LessOrEqual(t, len(reason), relayEndNodeReasonLimit)
-				if want != "" {
-					require.Equal(t, want, reason)
-				}
+				got = append(got, reason{status, text})
 			}
+			require.ElementsMatch(t, c.wantReasons, got, "relay_end=%s", events[0])
 		})
 	}
 }
