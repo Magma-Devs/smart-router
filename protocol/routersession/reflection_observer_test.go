@@ -29,9 +29,9 @@ import (
 // The reflection observer feeds rpc_endpoint_internal_operations_total{operation="reflection"}
 // (MAG-4563): the reflection sessions the router tries on a node on its own behalf. A session that
 // sent the node nothing (a protoset answered, or the node's remembered service list did) is not
-// told, as a tracker poll that never left the router is not counted either. A session is told nil
-// when the node answered every request it sent, its answer that it does not describe a name
-// included (reflectionFailure), and the first request it did not answer otherwise.
+// told. A session is told nil when the node answered every request it sent, a NotFound for a name
+// it asked for included (reflectionFailure), and the first request the node left unanswered
+// otherwise.
 
 // reflectionOutcomes records what a connection's reflection observer is told.
 type reflectionOutcomes struct {
@@ -99,9 +99,9 @@ func TestReflectionObserver_TheWarmUpIsOneOperation(t *testing.T) {
 // Each resolver lookup that tried the node is told once, with how it ended; the requests the
 // resolver answered from what it remembers sent the node nothing and are not told. Twenty services
 // the node does not list cost it one reflection stream (TestDescriptorResolver_ServicesTheNodeDoes
-// NotListCostOneLookupBetweenThem), so they are one operation, not twenty. The node answered it,
-// that it does not describe the service, so it succeeded, as a tracker poll the node answers with
-// an error inside its reply does.
+// NotListCostOneLookupBetweenThem), so they are one operation, not twenty. The lookup named the
+// service and the node answered NotFound, so it succeeded: a client asking for a name its node does
+// not serve does not read as the node failing.
 func TestReflectionObserver_CountsTheLookupsThatTriedTheNode(t *testing.T) {
 	s := startSlowReflectionServer(t, 0)
 	g := newGRPCConnOverServer(t, s)

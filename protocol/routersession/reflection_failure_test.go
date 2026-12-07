@@ -17,7 +17,6 @@ import (
 	"google.golang.org/grpc/test/bufconn"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
-	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/utils"
 )
 
@@ -40,12 +39,15 @@ func nodeLookupError(t *testing.T, lis *bufconn.Listener, symbol string) error {
 	return err
 }
 
-// reflectionFailure is the one rule every reflection observer is told by (MAG-4563): a request the
-// node answered, its answer that it does not describe a name included, is no failure; one it did
-// not answer is, whatever kept the answer away. The node's own not-found and a node that serves no
+// reflectionFailure is the one rule every reflection observer is told by (MAG-4563): whether the
+// node answered the request. A named request it answered NotFound was answered; the service list,
+// which names nothing, was not; a throttle, a timeout, a transport failure, a closed connection and a
+// node that serves no reflection were not. The node's own not-found and a node that serves no
 // reflection are read from real nodes, in the shapes that reach a session: as the descriptor source
-// gives them, and as a resolver lookup returns them (rateLimitedLookup, then FormatErrorSilent).
-func TestReflectionFailure_TheNodesNotFoundIsAnAnswer(t *testing.T) {
+// gives them, and as a resolver lookup returns them (rateLimitedLookup, then FormatErrorSilent). A
+// throttle the node sends as NotFound is read from a real node by
+// TestReflectionSession_AThrottleIsFailedWhateverItsCode.
+func TestReflectionFailure_WhetherTheNodeAnswered(t *testing.T) {
 	notFound := nodeLookupError(t, startHealthNode(t, true), "routertest.absent.v1.Query")
 	require.True(t, grpcreflect.IsElementNotFoundError(notFound), "premise: grpcreflect's own not-found, got %T: %v", notFound, notFound)
 	noReflection := nodeLookupError(t, startHealthNode(t, false), "grpc.health.v1.Health")
@@ -57,26 +59,30 @@ func TestReflectionFailure_TheNodesNotFoundIsAnAnswer(t *testing.T) {
 
 	for _, c := range []struct {
 		name     string
+		request  reflectionRequest
+		trailer  metadata.MD
 		err      error
 		answered bool
 	}{
-		{"no error", nil, true},
-		{"the node's not-found", notFound, true},
-		{"the node's not-found, as a lookup returns it", asALookupReturnsIt(notFound), true},
-		{"a NotFound status", status.Error(codes.NotFound, "symbol not found"), true},
-		{"a service the node's list leaves out", fmt.Errorf("%w: service x is not in the node's service list", errNotDescribed), true},
+		{"no error", reflectionNamedRequest, nil, nil, true},
+		{"the node's not-found", reflectionNamedRequest, nil, notFound, true},
+		{"the node's not-found, as a lookup returns it", reflectionNamedRequest, nil, asALookupReturnsIt(notFound), true},
+		{"a NotFound status", reflectionNamedRequest, nil, status.Error(codes.NotFound, "symbol not found"), true},
+		{"a service the node's list leaves out", reflectionNamedRequest, nil, fmt.Errorf("%w: service x is not in the node's service list", errNotDescribed), true},
+		{"the service list, answered", reflectionListRequest, nil, nil, true},
 
-		{"a node that serves no reflection", noReflection, false},
-		{"a node that serves no reflection, as a lookup returns it", asALookupReturnsIt(noReflection), false},
-		{"RESOURCE_EXHAUSTED", throttled, false},
-		{"RESOURCE_EXHAUSTED with a wait, a rate limit", rateLimitedLookup(throttled, pushback), false},
-		{"a not-found typed as a rate limit", common.RateLimited(status.Error(codes.NotFound, "rate limit exceeded"), time.Second), false},
-		{"UNAVAILABLE", status.Error(codes.Unavailable, "connection refused"), false},
-		{"a deadline status", status.Error(codes.DeadlineExceeded, "context deadline exceeded"), false},
-		{"the session's budget", context.DeadlineExceeded, false},
-		{"the connection's closing", ErrGRPCConnectionClosed, false},
+		{"the node's not-found on a stream whose trailer names a wait", reflectionNamedRequest, pushback, notFound, false},
+		{"a NotFound status for the service list", reflectionListRequest, nil, status.Error(codes.NotFound, "not found"), false},
+		{"a node that serves no reflection", reflectionNamedRequest, nil, noReflection, false},
+		{"a node that serves no reflection, as a lookup returns it", reflectionNamedRequest, nil, asALookupReturnsIt(noReflection), false},
+		{"RESOURCE_EXHAUSTED", reflectionNamedRequest, nil, throttled, false},
+		{"RESOURCE_EXHAUSTED with a wait, a rate limit", reflectionNamedRequest, pushback, rateLimitedLookup(throttled, pushback), false},
+		{"UNAVAILABLE", reflectionNamedRequest, nil, status.Error(codes.Unavailable, "connection refused"), false},
+		{"a deadline status", reflectionNamedRequest, nil, status.Error(codes.DeadlineExceeded, "context deadline exceeded"), false},
+		{"the session's budget", reflectionNamedRequest, nil, context.DeadlineExceeded, false},
+		{"the connection's closing", reflectionNamedRequest, nil, ErrGRPCConnectionClosed, false},
 	} {
-		failure := reflectionFailure(c.err)
+		failure := reflectionFailure(c.err, c.request, c.trailer)
 		if c.answered {
 			require.NoError(t, failure, c.name)
 			continue
@@ -85,16 +91,17 @@ func TestReflectionFailure_TheNodesNotFoundIsAnAnswer(t *testing.T) {
 	}
 }
 
-// A session keeps its first failure, and a not-found the node answered with is not one.
+// A session keeps its first failure, and a not-found the node answered a named request with is not
+// one.
 func TestReflectionTrailers_KeepsTheFirstRequestTheNodeDidNotAnswer(t *testing.T) {
 	session := &reflectionTrailers{}
-	session.note(nil)
-	session.note(status.Error(codes.NotFound, "symbol not found"))
+	session.note(nil, reflectionListRequest)
+	session.note(status.Error(codes.NotFound, "symbol not found"), reflectionNamedRequest)
 	require.NoError(t, session.failed(), "every request answered")
 
 	first := status.Error(codes.ResourceExhausted, "reflection quota exceeded")
-	session.note(first)
-	session.note(status.Error(codes.Unavailable, "connection refused"))
-	session.note(nil)
+	session.note(first, reflectionNamedRequest)
+	session.note(status.Error(codes.Unavailable, "connection refused"), reflectionNamedRequest)
+	session.note(nil, reflectionNamedRequest)
 	require.Same(t, first, session.failed())
 }

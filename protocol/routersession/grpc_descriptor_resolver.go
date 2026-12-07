@@ -607,7 +607,7 @@ func (r *GRPCDescriptorResolver) lookupService(service string) (*desc.ServiceDes
 	defer r.observeLookup(trailers)
 	node := trailers.node(cl)
 
-	descriptorSource, err := rpcInterfaceMessages.DescriptorSourceForGrpcConfig(r.grpcConfig, node)
+	descriptorSource, err := trailers.sourceFor(r.grpcConfig, cl)
 	if err != nil {
 		return nil, err
 	}
@@ -692,27 +692,51 @@ func (t *reflectionTrailers) NewStream(ctx context.Context, streamDesc *grpc.Str
 
 // attempted reports whether the session tried to open a stream on the node. One that tried none
 // sent the node nothing. One that tried is counted even when the stream never opened and the node
-// saw nothing (the node unreachable, its listener closed), as a tracker poll that failed on the
-// transport is.
+// saw nothing (the node unreachable, its listener closed).
 func (t *reflectionTrailers) attempted() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.trailer != nil
 }
 
-// node is the node's reflection on cl as a descriptor source, the half of a session's descriptor
-// source that sends the node requests: it notes how each one ended (note).
+// node is the node's reflection on cl as a descriptor source that notes how each request it sends
+// the node ended (note). A session reads the node's service list through it directly; the
+// descriptor source the url's grpc-config builds is sourceFor's.
 func (t *reflectionTrailers) node(cl *grpcreflect.Client) grpcurl.DescriptorSource {
 	return notingNodeSource{DescriptorSource: rpcInterfaceMessages.DescriptorSourceFromServer(cl), session: t}
 }
 
-// note keeps err as the session's failure when it is a request the node did not answer
-// (reflectionFailure) and the session has none yet.
-func (t *reflectionTrailers) note(err error) {
-	failure := reflectionFailure(err)
-	if failure == nil {
+// sourceFor is the descriptor source grpcConfig builds over the node's reflection on cl, noting how
+// each request the session sends ends. Where the node is the whole source, it is node. Where a
+// protoset stands in front of it (hybrid), the node's refusal to serve reflection is left for the
+// source the config builds to report (notingConfiguredSource): a request the protoset answered was
+// answered, and a hybrid node that serves no reflection is a supported configuration.
+func (t *reflectionTrailers) sourceFor(grpcConfig *common.GrpcConfig, cl *grpcreflect.Client) (grpcurl.DescriptorSource, error) {
+	behind := notingNodeSource{DescriptorSource: rpcInterfaceMessages.DescriptorSourceFromServer(cl), session: t, behindProtoset: true}
+	source, err := rpcInterfaceMessages.DescriptorSourceForGrpcConfig(grpcConfig, behind)
+	if err != nil {
+		return nil, err
+	}
+	if source == grpcurl.DescriptorSource(behind) {
+		return t.node(cl), nil
+	}
+	return notingConfiguredSource{DescriptorSource: source, session: t}, nil
+}
+
+// note keeps err as the session's failure when the node left the request unanswered
+// (reflectionFailure, read with the trailer of the stream it ended on) and the session has none yet.
+func (t *reflectionTrailers) note(err error, request reflectionRequest) {
+	if err == nil {
 		return
 	}
+	if failure := reflectionFailure(err, request, t.last()); failure != nil {
+		t.fail(failure)
+	}
+}
+
+// fail keeps failure as the session's when it has none yet: for a request the node left unanswered
+// (note), or a session that ended before its work was done.
+func (t *reflectionTrailers) fail(failure error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.failure == nil {
@@ -720,7 +744,7 @@ func (t *reflectionTrailers) note(err error) {
 	}
 }
 
-// failed returns the first request of the session the node did not answer, or nil when it answered
+// failed returns the first request of the session the node left unanswered, or nil when it answered
 // every request the session sent it.
 func (t *reflectionTrailers) failed() error {
 	t.mu.Lock()
@@ -728,45 +752,123 @@ func (t *reflectionTrailers) failed() error {
 	return t.failure
 }
 
-// reflectionFailure is the one rule for how a request a reflection session sent a node counts on
+// reflectionRequest is what a request a reflection session sends the node asks for.
+type reflectionRequest int
+
+const (
+	// reflectionListRequest asks for the node's service list, which names nothing.
+	reflectionListRequest reflectionRequest = iota
+	// reflectionNamedRequest names a symbol, a service, or a type whose extensions it asks for.
+	reflectionNamedRequest
+)
+
+// reflectionFailure is the one rule for how a request a reflection session sent its node counts on
 // rpc_endpoint_internal_operations_total{operation="reflection"} (MAG-4563): nil when the node
-// answered it, err when it did not. The node's answer that it does not describe a name
-// (NodeSaysNotDescribed: a NotFound status, grpcreflect's not-found error, errNotDescribed) is an
-// answer, as a node error inside an answered tracker reply is a success. A request that got no
-// answer, timed out, was refused for rate (ResourceExhausted, or any refusal typed as a rate limit),
-// or ended in any other error is not, and neither is a node that serves no reflection at all
-// (Unimplemented).
-func reflectionFailure(err error) error {
-	if err == nil || (NodeSaysNotDescribed(err) && !errors.Is(err, common.StatusCodeError429)) {
+// answered it, err when the node left it unanswered. trailer is the trailer of the stream the
+// request ended on, empty while that stream is still open.
+//
+//   - A throttle is unanswered, whatever its code: an error already typed as a rate limit,
+//     RESOURCE_EXHAUSTED, a status whose text reads as a rate limit (common.RateLimitFromGRPC), or
+//     a stream whose trailer names a wait (grpc-retry-pushback-ms, retry-after), which is what
+//     rateLimitedLookup reads. grpcreflect replaces a symbol lookup's NotFound status with a
+//     not-found error of its own, text and all, so the trailer is all that is left of a NotFound
+//     the node sent for rate.
+//   - A named request the node answered with NotFound (NodeSaysNotDescribed) was answered: a
+//     client asking for a name its node does not serve is no failure of the node.
+//   - The service list names nothing, so a NotFound for it is no such answer, and is unanswered.
+//   - Anything else is unanswered: a transport failure, a timeout, a closed connection, and a node
+//     that serves no reflection (UNIMPLEMENTED) where the url's descriptor source needs the node
+//     (sourceFor leaves out a refusal a protoset in front of the node answered for).
+func reflectionFailure(err error, request reflectionRequest, trailer metadata.MD) error {
+	if err == nil {
+		return nil
+	}
+	if reflectionThrottled(err, trailer) {
+		return err
+	}
+	if request == reflectionNamedRequest && NodeSaysNotDescribed(err) {
 		return nil
 	}
 	return err
 }
 
+// reflectionThrottled reports whether err, ending a request on a stream whose trailer is trailer,
+// is the node refusing the request for rate (reflectionFailure).
+func reflectionThrottled(err error, trailer metadata.MD) bool {
+	if errors.Is(err, common.StatusCodeError429) || common.GRPCRetryDelay(trailer) > 0 {
+		return true
+	}
+	st, ok := status.FromError(err)
+	if !ok {
+		return false
+	}
+	if st.Code() == codes.ResourceExhausted {
+		return true
+	}
+	_, limited := common.RateLimitFromGRPC(uint32(st.Code()), st.Message(), trailer)
+	return limited
+}
+
 // notingNodeSource is the node's reflection as a descriptor source that notes how each request it
 // sends the node ended on its session (reflectionTrailers.note). It sits below the descriptor
-// source a node's grpc-config builds, so a hybrid source's protoset answering a request the node
-// failed does not hide the node's failure.
+// source a url's grpc-config builds, so a hybrid source's protoset answering a request the node
+// failed does not hide the failure. behindProtoset leaves the node's refusal to serve reflection to
+// the configured source to report (sourceFor).
 type notingNodeSource struct {
 	grpcurl.DescriptorSource
-	session *reflectionTrailers
+	session        *reflectionTrailers
+	behindProtoset bool
+}
+
+func (s notingNodeSource) note(err error, request reflectionRequest) {
+	if s.behindProtoset && err != nil && servesNoReflection(err) && !reflectionThrottled(err, s.session.last()) {
+		return
+	}
+	s.session.note(err, request)
 }
 
 func (s notingNodeSource) ListServices() ([]string, error) {
 	services, err := s.DescriptorSource.ListServices()
-	s.session.note(err)
+	s.note(err, reflectionListRequest)
 	return services, err
 }
 
 func (s notingNodeSource) FindSymbol(fullyQualifiedName string) (desc.Descriptor, error) {
 	descriptor, err := s.DescriptorSource.FindSymbol(fullyQualifiedName)
-	s.session.note(err)
+	s.note(err, reflectionNamedRequest)
 	return descriptor, err
 }
 
 func (s notingNodeSource) AllExtensionsForType(typeName string) ([]*desc.FieldDescriptor, error) {
 	extensions, err := s.DescriptorSource.AllExtensionsForType(typeName)
-	s.session.note(err)
+	s.note(err, reflectionNamedRequest)
+	return extensions, err
+}
+
+// notingConfiguredSource is the descriptor source a url's grpc-config builds with a protoset in
+// front of the node (hybrid), noting each request it could not answer from either: one the
+// protoset answered was answered, whatever the node said, and one it left to a node that serves no
+// reflection was not.
+type notingConfiguredSource struct {
+	grpcurl.DescriptorSource
+	session *reflectionTrailers
+}
+
+func (s notingConfiguredSource) ListServices() ([]string, error) {
+	services, err := s.DescriptorSource.ListServices()
+	s.session.note(err, reflectionListRequest)
+	return services, err
+}
+
+func (s notingConfiguredSource) FindSymbol(fullyQualifiedName string) (desc.Descriptor, error) {
+	descriptor, err := s.DescriptorSource.FindSymbol(fullyQualifiedName)
+	s.session.note(err, reflectionNamedRequest)
+	return descriptor, err
+}
+
+func (s notingConfiguredSource) AllExtensionsForType(typeName string) ([]*desc.FieldDescriptor, error) {
+	extensions, err := s.DescriptorSource.AllExtensionsForType(typeName)
+	s.session.note(err, reflectionNamedRequest)
 	return extensions, err
 }
 
