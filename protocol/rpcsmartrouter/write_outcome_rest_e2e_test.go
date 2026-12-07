@@ -831,3 +831,40 @@ func TestWrite_ARedirectThenAFailedDialMayHaveRun(t *testing.T) {
 		})
 	}
 }
+
+// relay_end never carries a REST write's signed bytes (MAG-5256; Part I R-L logs), even when a node's
+// reply echoes them: not in node_reason, not in an attempt's message, not in the event's error. Each
+// node here refuses the transaction under a 400 or a 503 and writes it back.
+func TestRESTWrite_RelayEndWithholdsTheSignedBytes(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	shortWriteBudget(t)
+	read := captureRelayEnds(t)
+	for _, c := range []struct {
+		name   string
+		signed string
+		status int
+	}{
+		{"a 400 that echoes a short tx", "dHg=SIGNEDBYTES", http.StatusBadRequest},
+		{"a 400 that echoes the tx", "CpIBCo8BChwvY29zbW9zLmJhbmsudjFiZXRhMS5Nc2dTZW5kEm8K", http.StatusBadRequest},
+		{"a 503 that echoes the tx", "CpIBCo8BChwvY29zbW9zLmJhbmsudjFiZXRhMS5Nc2dTZW5kEm8K", http.StatusServiceUnavailable},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			iface := writeIface("rest", "COSMOSHUB", spectypes.APIInterfaceRest, http.MethodPost, "/cosmos/tx/v1beta1/txs",
+				`{"tx_bytes":"`+c.signed+`","mode":"BROADCAST_MODE_SYNC"}`)
+			iface.jsonRpcShape, iface.restShape = false, true
+			echo := `{"code":3,"message":"invalid transaction","transaction":"` + c.signed + `"}`
+			var first, second atomic.Int32
+			seen := len(read())
+			_ = startFailedReplyRouter(t, iface,
+				countingUpstream(t, c.status, echo, "", 0, &first), countingUpstream(t, c.status, echo, "", 0, &second))()
+			events := newRelayEndsSince(read, seen)
+			require.Len(t, events, 1)
+			require.NotContains(t, events[0], c.signed, "relay_end=%s", events[0])
+			require.Contains(t, events[0], `"node_reason"`, "relay_end=%s", events[0])
+			require.Contains(t, events[0], "[REDACTED:", "relay_end=%s", events[0])
+			require.Contains(t, events[0], "invalid transaction", "the node's reason stays: relay_end=%s", events[0])
+		})
+	}
+}
