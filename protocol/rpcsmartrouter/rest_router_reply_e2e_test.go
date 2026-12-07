@@ -255,3 +255,75 @@ func TestRESTRouterReply_ABlockOfEveryProviderChangesOnlyREST(t *testing.T) {
 		})
 	}
 }
+
+// MAG-5255: a failed REST request's relay_end records the status the client got, for each kind of
+// reply the listener writes, its own refusals included. A caller's
+// router-cross-validation-max-participants above the providers the router has is answered 503
+// NO_PROVIDERS while the relay's result carries 500, and relay_end recorded the 500; a refusal
+// recorded 0.
+func TestRESTRouterReply_RelayEndRecordsTheStatusTheClientGets(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	originalTimeout := common.DefaultTimeout
+	common.DefaultTimeout = 2 * time.Second
+	t.Cleanup(func() { common.DefaultTimeout = originalTimeout })
+	utils.EnableDebugLogBuffer(100000)
+	t.Cleanup(utils.DisableDebugLogBuffer)
+
+	answering := func(body string) func(t *testing.T) []string {
+		return func(t *testing.T) []string { return []string{newMethodRecordingUpstream(t, body).url} }
+	}
+	const block = `{"block":{"header":{"height":"17"}}}`
+	for _, tc := range []struct {
+		name      string
+		method    string
+		headers   map[string]string
+		upstreams func(t *testing.T) []string
+		status    int
+	}{
+		{"served", http.MethodGet, nil, answering(block), http.StatusOK},
+		{"a method the path is not served with", http.MethodPut, nil, answering(block), http.StatusMethodNotAllowed},
+		{"a router-providers-block of every provider", http.MethodGet, map[string]string{common.BLOCK_PROVIDERS_ADDRESSES_HEADER_NAME: "upstream-1"}, answering(block), http.StatusBadRequest},
+		{"one cross-validation header without the other", http.MethodGet, map[string]string{common.CROSS_VALIDATION_HEADER_MAX_PARTICIPANTS: "2"}, answering(block), http.StatusBadRequest},
+		{"a pin on a provider the request blocks", http.MethodGet, map[string]string{
+			common.SELECT_PROVIDER_HEADER_NAME:           "upstream-1",
+			common.BLOCK_PROVIDERS_ADDRESSES_HEADER_NAME: "upstream-1",
+		}, answering(block), http.StatusInternalServerError},
+		{"cross-validation the router cannot staff", http.MethodGet, map[string]string{
+			common.CROSS_VALIDATION_HEADER_MAX_PARTICIPANTS:    "3",
+			common.CROSS_VALIDATION_HEADER_AGREEMENT_THRESHOLD: "1",
+		}, answering(block), http.StatusServiceUnavailable},
+		{"cross-validation whose providers disagree", http.MethodGet, map[string]string{
+			common.CROSS_VALIDATION_HEADER_MAX_PARTICIPANTS:    "2",
+			common.CROSS_VALIDATION_HEADER_AGREEMENT_THRESHOLD: "2",
+		}, func(t *testing.T) []string {
+			return []string{newMethodRecordingUpstream(t, block).url, newMethodRecordingUpstream(t, `{"block":{"header":{"height":"18"}}}`).url}
+		}, http.StatusInternalServerError},
+		{"an upstream's error status, forwarded", http.MethodGet, nil, func(t *testing.T) []string {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/html")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte("<html>busy</html>"))
+			}))
+			t.Cleanup(server.Close)
+			return []string{server.URL}
+		}, http.StatusServiceUnavailable},
+		{"no provider answered", http.MethodGet, nil, func(t *testing.T) []string {
+			server := httptest.NewServer(http.NotFoundHandler())
+			server.Close()
+			return []string{server.URL}
+		}, http.StatusBadGateway},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			iface := restFailedReplyInterface(t)
+			iface.method = tc.method
+			iface.headers = tc.headers
+			read := startFailedReplyRouter(t, iface, tc.upstreams(t)...)()
+			require.Equal(t, tc.status, read.status, "setup: the client's status; body: %s", read.body)
+			relayEnd := relayEndOf(read.guid)
+			require.NotNil(t, relayEnd, "the request's relay_end")
+			require.EqualValues(t, read.status, relayEnd["status"], "relay_end records the status the client got")
+		})
+	}
+}

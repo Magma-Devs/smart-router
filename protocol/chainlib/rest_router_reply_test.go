@@ -620,6 +620,7 @@ func TestRESTFailedRelayReply_TheRoutersOwnReplies(t *testing.T) {
 				}
 				reply := failedRelayReplyFor(tc.result, tc.err, guid, nil, restFailedRelay, logger)
 				require.Equal(t, tc.status, reply.status)
+				require.Equal(t, reply.status, RESTFailedRelayStatus(tc.result, tc.err), "relay_end records the status the client gets")
 				require.False(t, reply.fromUpstream)
 				require.False(t, reply.listenerAnswer, "the failure line is written")
 				require.Equal(t, guid, reply.guid, "Router-Guid")
@@ -693,9 +694,39 @@ func TestRESTFailedRelayReply_ANodesAnswerIsForwardedAsItCame(t *testing.T) {
 			reply := failedRelayReplyFor(result, errors.New("upstream failed"), "5907", nil, restFailedRelay, logger)
 			require.True(t, reply.fromUpstream)
 			require.Equal(t, http.StatusServiceUnavailable, reply.status)
+			require.Equal(t, reply.status, RESTFailedRelayStatus(result, errors.New("upstream failed")), "relay_end records the status the client gets")
 			require.Equal(t, nodeBody, reply.body)
 			require.Equal(t, "text/html", reply.contentType)
 			require.Empty(t, reply.guid)
+		})
+	}
+}
+
+// relay_end records a failed REST request's status as RESTFailedRelayStatus gives it. For a request
+// the parser refuses, that is the status the listener puts on the wire: the 405 of a method the path
+// is not served with, the 400 of a path no method is served on, and the 400 of a spec that serves
+// nothing. (The relay's own failures are TestRESTFailedRelayReply_TheRoutersOwnReplies's rows, each
+// checked against the reply the listener writes.)
+func TestRESTFailedRelayStatus_IsWhatTheListenerSendsForAParserRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		parser       ChainParser
+		method, path string
+		status       int
+	}{
+		{"a method the path is not served with", cosmosHubRESTParser(t, true), http.MethodPut, latestBlockPath, http.StatusMethodNotAllowed},
+		{"a listed path, in a method the spec lacks", tonRESTParser(t), http.MethodPut, "/getMasterchainInfo", http.StatusMethodNotAllowed},
+		{"a path no method is served on, in a method the spec serves", tonRESTParser(t), http.MethodGet, "/notInTheSpec", http.StatusBadRequest},
+		{"a path no method is served on, in a method the spec lacks", tonRESTParser(t), http.MethodDelete, "/notInTheSpec", http.StatusBadRequest},
+		{"a spec that serves nothing", cosmosHubRESTParserWith(t, func(spec *spectypes.Spec) { spec.Enabled = false }), http.MethodGet, latestBlockPath, http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := tc.parser.ParseMsg(tc.path, nil, tc.method, nil, extensionslib.ExtensionInfo{})
+			require.Error(t, err)
+			app, _ := cosmosHubRESTApp(t, tc.parser, common.ConsumerCmdFlags{})
+			status, _, body := testApp(t, app, httptest.NewRequest(tc.method, tc.path, nil))
+			require.Equal(t, tc.status, status, "body: %s", body)
+			require.Equal(t, status, RESTFailedRelayStatus(nil, err), "relay_end records the status the client gets")
 		})
 	}
 }
@@ -736,60 +767,78 @@ func tonRESTParser(t *testing.T) ChainParser {
 
 // On a spec whose collections all sit on an internal path, a path none of them lists reaches no
 // collection: an unlisted path is relayed only on a collection with no internal path (ticket 4181 is
-// to let it reach the node). A method the spec serves there is refused with 400, "This path is not
-// served." (it got 405 with an empty Allow, and 501 on main). The 405 stays for a method the spec has
-// no collection for, with an Allow that is never empty. A listed path is served.
-func TestRESTListener_APathNoInternalPathCollectionReachesIs400(t *testing.T) {
+// to let it reach the node). No method is served on such a path, so every method there is refused
+// with the path's 400, "This path is not served.": a method the spec serves elsewhere, one it has no
+// collection for and one the web framework does not know alike. A 405 would name in Allow methods
+// refused there too (RFC 9110 §15.5.6); it named every method the spec serves somewhere, and main
+// answered 501. Each refusal is counted once as the caller's, USER_INVALID_REQUEST (main counted it
+// as NODE_ENDPOINT_NOT_FOUND). A listed path's 405 names the methods it is served with, and a listed
+// path is served.
+func TestRESTListener_APathNoMethodIsServedOnIs400InEveryMethod(t *testing.T) {
+	callerErrors := &metricCounter{}
+	common.SetErrorMetricsCallback(callerErrors.callback())
+	t.Cleanup(func() { common.SetErrorMetricsCallback(nil) })
 	app, calls := cosmosHubRESTApp(t, tonRESTParser(t), common.ConsumerCmdFlags{})
 
-	for _, tc := range []struct{ method, path string }{
+	refused := []struct{ method, path string }{
 		{http.MethodGet, "/notInTheSpec"},
 		{http.MethodPost, "/notInTheSpec"},
 		{http.MethodGet, "/"},
 		{http.MethodHead, "/notInTheSpec"},
-	} {
+		{http.MethodPut, "/notInTheSpec"},
+		{http.MethodPatch, "/notInTheSpec"},
+		{http.MethodDelete, "/notInTheSpec"},
+		{"PROPFIND", "/notInTheSpec"},
+	}
+	for _, tc := range refused {
 		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
 			status, header, body := testApp(t, app, httptest.NewRequest(tc.method, tc.path, nil))
 			require.Equal(t, http.StatusBadRequest, status, "body: %s", body)
-			require.Empty(t, header.Get(fiber.HeaderAllow))
+			require.Empty(t, header.Values(fiber.HeaderAllow), "no 405, so no Allow")
 			require.NotEmpty(t, header.Get(common.GUID_HEADER_NAME))
 			if tc.method != http.MethodHead {
 				require.Equal(t, "This path is not served.", requireRESTRouterReply(t, body, header.Get(common.GUID_HEADER_NAME), RouterReplyRequestRefused))
 			}
 		})
 	}
+	callerErrors.mu.Lock()
+	require.Equal(t, len(refused), callerErrors.count, "each refusal is counted once")
+	require.Equal(t, common.RouterErrorUserInvalidRequest.Name, callerErrors.last.name)
+	require.Equal(t, common.ErrorSourceClient, callerErrors.last.source)
+	require.Equal(t, spectypes.APIInterfaceRest, callerErrors.last.apiInterface)
+	callerErrors.mu.Unlock()
 
-	for _, tc := range []struct{ path, allow string }{
-		{"/notInTheSpec", "GET, HEAD, POST"}, // no method reaches the path: every method the spec serves
-		{"/getMasterchainInfo", "GET, HEAD"}, // the methods that reach it
-	} {
-		status, header, body := testApp(t, app, httptest.NewRequest(http.MethodPut, tc.path, nil))
-		require.Equal(t, http.StatusMethodNotAllowed, status, "%s body: %s", tc.path, body)
-		require.Equal(t, tc.allow, header.Get(fiber.HeaderAllow), tc.path)
-		require.Equal(t, "This path is not served with HTTP PUT.", requireRESTRouterReply(t, body, header.Get(common.GUID_HEADER_NAME), RouterReplyRequestRefused))
-	}
+	status, header, body := testApp(t, app, httptest.NewRequest(http.MethodPut, "/getMasterchainInfo", nil))
+	require.Equal(t, http.StatusMethodNotAllowed, status, "body: %s", body)
+	require.Equal(t, "GET, HEAD", header.Get(fiber.HeaderAllow), "the methods the listed path is served with")
+	require.Equal(t, "This path is not served with HTTP PUT.", requireRESTRouterReply(t, body, header.Get(common.GUID_HEADER_NAME), RouterReplyRequestRefused))
 	require.Empty(t, calls.sent(), "no provider is asked")
 
-	status, _, body := testApp(t, app, httptest.NewRequest(http.MethodGet, "/getMasterchainInfo", nil))
+	status, _, body = testApp(t, app, httptest.NewRequest(http.MethodGet, "/getMasterchainInfo", nil))
 	require.Equal(t, http.StatusOK, status, "a listed path is served: %s", body)
 	require.Equal(t, []string{http.MethodGet}, calls.sent())
 }
 
-// /favicon.ico answers GET and HEAD itself; any other method there reaches the REST routes and is
-// refused in the router's own reply, with Router-Guid and the CORS headers (it got a bare 405).
+// /favicon.ico answers GET and HEAD itself. Any other method there is refused in the router's own
+// reply, with Router-Guid and the CORS headers (it got a bare 405), and its Allow is the favicon
+// route's, GET and HEAD, not the methods the spec would serve the path with (it named GET, HEAD,
+// POST). A POST there is refused too: it is not relayed. No provider is asked.
 func TestRESTListener_AnotherMethodOnTheFaviconIsTheRoutersReply(t *testing.T) {
 	app, calls := cosmosHubRESTApp(t, cosmosHubRESTParser(t, true), corsFlags)
-	for _, method := range []string{http.MethodPut, http.MethodPatch, http.MethodDelete} {
+	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete} {
 		req := httptest.NewRequest(method, "/favicon.ico", nil)
 		req.Header.Set(fiber.HeaderOrigin, "https://app.example")
 		status, header, body := testApp(t, app, req)
 		require.Equal(t, http.StatusMethodNotAllowed, status, "%s body: %s", method, body)
-		require.Equal(t, "GET, HEAD, POST", header.Get(fiber.HeaderAllow), method)
+		require.Equal(t, "GET, HEAD", header.Get(fiber.HeaderAllow), method)
 		require.Equal(t, "This path is not served with HTTP "+method+".", requireRESTRouterReply(t, body, header.Get(common.GUID_HEADER_NAME), RouterReplyRequestRefused))
 		requireCORS(t, header)
 	}
-	status, _, _ := testApp(t, app, httptest.NewRequest(http.MethodGet, "/favicon.ico", nil))
-	require.Equal(t, http.StatusNoContent, status, "GET keeps the favicon route's answer")
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		status, header, _ := testApp(t, app, httptest.NewRequest(method, "/favicon.ico", nil))
+		require.Equal(t, http.StatusNoContent, status, "%s keeps the favicon route's answer", method)
+		require.Empty(t, header.Values(fiber.HeaderAllow))
+	}
 	require.Empty(t, calls.sent())
 }
 

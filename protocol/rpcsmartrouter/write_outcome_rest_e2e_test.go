@@ -337,12 +337,12 @@ func TestRESTWrite_ARequestTheRouterRefusesIsNotSent(t *testing.T) {
 		require.Equal(t, read.guid, reply.Error.Data["guid"])
 		require.Equal(t, writeOutcomeNotSent, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
 		require.Zero(t, first.Load()+second.Load(), "no provider is asked")
-		// The router made no reply of its own: relay_end logs no status, as for a pin on a name the
-		// router does not have, never a 503 the client did not get.
+		// relay_end logs the status the client got, the listener's 400 (MAG-5255), never a 503 the
+		// client did not get.
 		events := newRelayEndsSince(readEvents, seen)
 		require.Len(t, events, 1)
 		require.Equal(t, relayOutcomeRejectedBeforeDispatch, relayEndField(t, events[0], "outcome"))
-		require.EqualValues(t, 0, relayEndField(t, events[0], "status"), "relay_end=%s", events[0])
+		require.EqualValues(t, http.StatusBadRequest, relayEndField(t, events[0], "status"), "relay_end=%s", events[0])
 		// The caller's error names the refusal, and the write's outcome sits beside it.
 		require.Equal(t, common.RouterErrorUserInvalidRequest.Name, relayEndField(t, events[0], "error_code"), "relay_end=%s", events[0])
 		require.Equal(t, writeOutcomeNotSent, relayEndField(t, events[0], "write_outcome"), "relay_end=%s", events[0])

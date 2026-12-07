@@ -48,8 +48,10 @@ func NewChainListener(
 		return NewTendermintRpcChainListener(ctx, listenEndpoint, relaySender, healthReporter, rpcConsumerLogs, refererData, wsSubscriptionManager), nil
 	case spectypes.APIInterfaceRest:
 		listener := NewRestChainListener(ctx, listenEndpoint, relaySender, healthReporter, rpcConsumerLogs)
-		if restParser, ok := chainParser.(interface{ AllowedMethods(path string) []string }); ok {
-			listener.servedMethods = restParser.AllowedMethods
+		if restParser, ok := chainParser.(interface {
+			MethodRefusal(method, path string) error
+		}); ok {
+			listener.methodRefusal = restParser.MethodRefusal
 		}
 		return listener, nil
 	case spectypes.APIInterfaceGrpc:

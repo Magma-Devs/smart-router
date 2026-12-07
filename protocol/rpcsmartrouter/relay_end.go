@@ -573,6 +573,12 @@ func (rpcss *RPCSmartRouterServer) buildRelayEnd(ctx context.Context, in relayEn
 			end.errorText = relayEndTextOf(cause.Error(), logged)
 		}
 	}
+	// A failed REST request's status is the one the listener answers with, the router's own refusals
+	// and replies included (MAG-5255): the relay's result can carry another, such as the 500 beside
+	// cross-validation that cannot be staffed, which the listener answers with 503.
+	if end.apiInterface == spectypes.APIInterfaceRest && in.err != nil {
+		end.status = chainlib.RESTFailedRelayStatus(in.result, in.err)
+	}
 	return end
 }
 
