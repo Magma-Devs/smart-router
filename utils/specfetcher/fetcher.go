@@ -129,6 +129,9 @@ func (f *Fetcher) FetchSource(ctx context.Context, repoURL string) (Result, erro
 //   - GitLab (default branch): https://gitlab.com/{owner}/{repo} — gitlab.com only,
 //     bare self-hosted URLs carry no marker identifying them as GitLab
 //   - GitLab (tarball): https://gitlab.com/{owner}/{repo}/-/archive/{ref}/{name}.tar.gz
+//
+// A tree URL's {branch} may hold slashes, and the URL does not say where it ends. Branch is then its
+// first segment and Path the rest; the fetch asks the host for the longer refs (refSplits).
 func ParseRepoURL(rawURL string) (*RepoInfo, error) {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
