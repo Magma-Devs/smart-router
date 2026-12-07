@@ -50,8 +50,11 @@ func callGRPCListenerWith(t *testing.T, result *common.RelayResult, relayErr err
 // address in it withheld, and every other failure with the router's fixed sentence: the log line
 // has the error under the request id. A refusal of a value the caller must fix is answered
 // INVALID_ARGUMENT. The router's own refusals are driven through a real router in
-// protocol/rpcsmartrouter; the errors here have their shapes.
+// protocol/rpcsmartrouter; the errors here have their shapes. The call's failure line, under the
+// request id, holds in its response field what the client got.
 func TestGrpcChainListener_AFailedRelayIsAnsweredWithItsKindsSentence(t *testing.T) {
+	utils.EnableDebugLogBuffer(1000)
+	t.Cleanup(utils.DisableDebugLogBuffer)
 	crossValidationReply := &common.RelayResult{Reply: &pairingtypes.RelayReply{Metadata: []pairingtypes.Metadata{
 		{Name: common.CROSS_VALIDATION_STATUS_HEADER_NAME, Value: "failed"},
 		{Name: common.CROSS_VALIDATION_FAILURE_REASON_HEADER, Value: common.CrossValidationReasonInsufficientResponses},
@@ -124,6 +127,9 @@ func TestGrpcChainListener_AFailedRelayIsAnsweredWithItsKindsSentence(t *testing
 			for name, value := range tc.trailers {
 				require.Equal(t, []string{value}, trailer.Get(name), "the relay's reply headers still reach the client")
 			}
+			lines := requireLinesOfGUID(t, trailer.Get(common.GUID_HEADER_NAME)[0])
+			require.Contains(t, lines, "grpc in/out", "the call's failure line")
+			require.Equal(t, st.Message(), lines["grpc in/out"]["response"], "the failure line's response field is what the client got")
 		})
 	}
 }
