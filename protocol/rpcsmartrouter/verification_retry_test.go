@@ -219,8 +219,7 @@ func TestUpdateEpoch_ADemotedProviderJoinsTheRetryLoop(t *testing.T) {
 	require.Eventually(t, func() bool {
 		rpsr.mu.Lock()
 		defer rpsr.mu.Unlock()
-		_, pending := inputs.retries.next()
-		return len(rpsr.providerSessions[chainKey]) == 2 && len(rpsr.failedStaticProviders[chainKey]) == 0 && !pending
+		return len(rpsr.providerSessions[chainKey]) == 2 && len(rpsr.failedStaticProviders[chainKey]) == 0 && !scheduled(inputs.retries)
 	}, 10*time.Second, 10*time.Millisecond, "the retry loop brings it back, without waiting for the next epoch, and it leaves the schedule")
 }
 
@@ -310,6 +309,10 @@ func runRetryLoopWithParser(t *testing.T, rpsr *RPCSmartRouter, chainKey string,
 		<-done
 	})
 }
+
+// scheduled reports whether anything is on the schedule, whether or not its provider's
+// retry is in flight: next leaves out the checks of a provider whose retry runs.
+func scheduled(schedule *retrySchedule) bool { return len(schedule.snapshot()) > 0 }
 
 func providerNames(providers []*routersession.RPCStaticProviderEndpoint) []string {
 	names := make([]string, 0, len(providers))
