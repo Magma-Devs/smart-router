@@ -86,8 +86,10 @@ func requireRESTUnknownWrite(t *testing.T, read failedReplyClientRead) {
 	require.Equal(t, unknownWriteMessage(""), reply.Error.Message)
 }
 
-// countingUpstream answers every request with status and body after delay, and counts the requests.
-func countingUpstream(t *testing.T, status int, body, contentType string, delay time.Duration, arrivals *atomic.Int32) string {
+// countingRESTUpstream answers every request with status and body after delay, and counts the
+// requests. Its name is its own: main's write_batch_reply_test.go declares a countingUpstream of
+// another shape in this package.
+func countingRESTUpstream(t *testing.T, status int, body, contentType string, delay time.Duration, arrivals *atomic.Int32) string {
 	t.Helper()
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		arrivals.Add(1)
@@ -133,7 +135,7 @@ func sendRESTWrite(t *testing.T, copies ...restCopy) (failedReplyClientRead, []*
 		if contentType == "" && c.body != "" {
 			contentType = "application/json"
 		}
-		upstreams[i] = countingUpstream(t, c.status, c.body, contentType, c.delay, arrivals[i])
+		upstreams[i] = countingRESTUpstream(t, c.status, c.body, contentType, c.delay, arrivals[i])
 	}
 	return startFailedReplyRouter(t, restWrite, upstreams...)(), arrivals
 }
@@ -369,7 +371,7 @@ func TestRESTWrite_ARequestTheRouterRefusesIsNotSent(t *testing.T) {
 		iface := restWrite
 		iface.headers = map[string]string{common.BLOCK_PROVIDERS_ADDRESSES_HEADER_NAME: "upstream-1,upstream-2"}
 		read := startFailedReplyRouter(t, iface,
-			countingUpstream(t, http.StatusOK, `{}`, "", 0, &first), countingUpstream(t, http.StatusOK, `{}`, "", 0, &second))()
+			countingRESTUpstream(t, http.StatusOK, `{}`, "", 0, &first), countingRESTUpstream(t, http.StatusOK, `{}`, "", 0, &second))()
 		require.Equal(t, http.StatusBadRequest, read.status, read.body)
 		var reply restRouterWriteReply
 		require.NoError(t, json.Unmarshal([]byte(read.body), &reply), read.body)
@@ -395,7 +397,7 @@ func TestRESTWrite_ARequestTheRouterRefusesIsNotSent(t *testing.T) {
 			common.SELECT_PROVIDER_HEADER_NAME:           "upstream-1",
 			common.BLOCK_PROVIDERS_ADDRESSES_HEADER_NAME: "upstream-1",
 		}
-		read := startFailedReplyRouter(t, iface, countingUpstream(t, http.StatusOK, `{}`, "", 0, &hits))()
+		read := startFailedReplyRouter(t, iface, countingRESTUpstream(t, http.StatusOK, `{}`, "", 0, &hits))()
 		reply := requireRESTRouterWriteReply(t, read, http.StatusInternalServerError, chainlib.RouterReplyProviderUnavailable, writeOutcomeNotSent)
 		require.Equal(t, providerUnavailableNotSentMessage, reply.Error.Message)
 		require.Zero(t, hits.Load(), "no provider is asked")
@@ -939,7 +941,7 @@ func TestRESTWrite_RelayEndWithholdsTheSignedBytes(t *testing.T) {
 			var first, second atomic.Int32
 			seen := len(read())
 			_ = startFailedReplyRouter(t, iface,
-				countingUpstream(t, c.status, echo, "", 0, &first), countingUpstream(t, c.status, echo, "", 0, &second))()
+				countingRESTUpstream(t, c.status, echo, "", 0, &first), countingRESTUpstream(t, c.status, echo, "", 0, &second))()
 			events := newRelayEndsSince(read, seen)
 			require.Len(t, events, 1)
 			require.NotContains(t, events[0], c.signed, "relay_end=%s", events[0])
@@ -977,7 +979,7 @@ func TestWrite_AnAnswerAfterARedirectThatChangedTheRequestMayHaveRun(t *testing.
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			var first, second, target atomic.Int32
-			targetURL := countingUpstream(t, c.targetStatus, c.targetBody, "application/json", 0, &target)
+			targetURL := countingRESTUpstream(t, c.targetStatus, c.targetBody, "application/json", 0, &target)
 			read := startFailedReplyRouter(t, c.iface,
 				redirectingUpstream(t, c.redirect, targetURL, &first), redirectingUpstream(t, c.redirect, targetURL, &second))()
 			c.unknown(t, read)
@@ -1031,7 +1033,7 @@ func TestWrite_AnAnswerAfterA307Or308IsTheWritesOwn(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			var first, second, target atomic.Int32
-			targetURL := countingUpstream(t, c.targetStatus, c.targetBody, "application/json", 0, &target)
+			targetURL := countingRESTUpstream(t, c.targetStatus, c.targetBody, "application/json", 0, &target)
 			read := startFailedReplyRouter(t, c.iface,
 				redirectingUpstream(t, c.redirect, targetURL, &first), redirectingUpstream(t, c.redirect, targetURL, &second))()
 			c.check(t, read, c.targetBody)
@@ -1065,7 +1067,7 @@ func TestRESTWrite_NoLogLineCarriesTheSignedBytes(t *testing.T) {
 			utils.ClearDebugLogBuffer()
 			var first, second atomic.Int32
 			_ = startFailedReplyRouter(t, iface,
-				countingUpstream(t, status, echo, "", 0, &first), countingUpstream(t, status, echo, "", 0, &second))()
+				countingRESTUpstream(t, status, echo, "", 0, &first), countingRESTUpstream(t, status, echo, "", 0, &second))()
 			logged := ""
 			for _, line := range utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 0) {
 				logged += string(line) + "\n"
