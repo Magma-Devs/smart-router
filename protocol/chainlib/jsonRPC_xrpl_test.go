@@ -110,6 +110,35 @@ func TestJsonRPCParser_XRPLBatchedSubmitRefused(t *testing.T) {
 	}
 }
 
+// TestJsonRPCParser_XRPLBatchReplyReadsEachResult: a batch parsed on an XRP chain reads an error
+// inside an element's result as a node error (MAG-5049); the same reply on another family is read
+// by its envelopes, as before.
+func TestJsonRPCParser_XRPLBatchReplyReadsEachResult(t *testing.T) {
+	const request = `[{"method":"ledger","params":[{"ledger_index":1}]}]`
+	const reply = `[{"result":{"error":"lgrNotFound","error_message":"ledgerNotFound","status":"error"}}]`
+	for _, tc := range []struct {
+		index     string
+		wantError bool
+	}{
+		{"XRPT", true},
+		{"ETH1", false},
+	} {
+		t.Run(tc.index, func(t *testing.T) {
+			apip, err := NewJrpcChainParser()
+			require.NoError(t, err)
+			apip.SetSpec(fixture.CreateMockXRPLSpec(tc.index))
+
+			msg, err := apip.ParseMsg("", []byte(request), http.MethodPost, nil, extensionslib.ExtensionInfo{})
+			require.NoError(t, err)
+			hasError, message := msg.CheckResponseError([]byte(reply), http.StatusOK)
+			require.Equal(t, tc.wantError, hasError)
+			if tc.wantError {
+				require.Equal(t, "lgrNotFound: ledgerNotFound", message)
+			}
+		})
+	}
+}
+
 // TestJrpcChainProxy_XRPLWebSocketSendsTopLevelFields: boot and epoch verification reach a node
 // through JrpcChainProxy, not WebSocketDirectRPCConnection. rippled reads a WebSocket request's
 // fields from its top level and ignores "params", so without flattening here the pruning check

@@ -316,7 +316,7 @@ func (apip *GrpcChainParser) ParseMsg(url string, data []byte, connectionType st
 	metadata, overwriteReqBlock, _ := apip.HandleHeaders(metadata, apiCollection, spectypes.Header_pass_send)
 	if name, ok := unsendableGrpcHeader(metadata); ok {
 		// grpc-go would refuse to send it, and that local refusal must not count against a node.
-		return nil, fmt.Errorf("gRPC header %q has a value gRPC cannot send", name)
+		return nil, common.NewCallerRefusal(fmt.Sprintf("gRPC header %q has a value gRPC cannot send", name))
 	}
 
 	settingHeaderDirective, _, _ := apip.GetParsingByTag(spectypes.FUNCTION_TAG_SET_LATEST_IN_METADATA)
@@ -526,14 +526,33 @@ func (apil *GrpcChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 				replyMetadata.Set(common.GUID_HEADER_NAME, msgSeed)
 				return nil, replyMetadata, nil, noAnswer.Err()
 			}
+			// Any other failure gets the router's sentence and none of err's text, which is the
+			// router's own account of the relay: UNKNOWN, as before, or INVALID_ARGUMENT for a value
+			// the caller must fix. The log lines below keep err, under the request id the reply
+			// carries in router-guid. Masked mode keeps its masked reply, except for a value the
+			// caller must fix: that sentence holds only the caller's own input or fixed words, so it
+			// is kept there, as the refusals above are.
+			answer := grpcRelayFailedStatus(err)
+			masked := metrics.ReturnMaskedErrors != "false" && answer.Code() != codes.InvalidArgument
 			errMasking := apil.logger.GetUniqueGuidResponseForError(err, msgSeed)
-			apil.logger.LogRequestAndResponse("grpc in/out", true, method, relayBodyForLog(string(reqBody), cmdFlags.DebugRelays), "", errMasking, msgSeed, time.Since(startTime), err)
+			logged := answer.Message()
+			if masked {
+				logged = errMasking
+			}
+			apil.logger.LogRequestAndResponse("grpc in/out", true, method, relayBodyForLog(string(reqBody), cmdFlags.DebugRelays), "", logged, msgSeed, time.Since(startTime), err)
+			failure := utils.FormatError("Failed to SendRelay", fmt.Errorf("%s", errMasking))
 			// Even on error the relay result may carry response metadata — notably the
 			// router-cross-validation-* failure headers synthesized on a quorum/structural failure. Surface it
 			// (the proxy attaches it as gRPC trailers on the error path) so gRPC clients get the same
-			// structured cross-validation signal as the HTTP interfaces. nil/empty when there is nothing to
-			// propagate, preserving prior behavior for ordinary errors.
-			return nil, convertRelayMetaDataToMDMetaData(relayReply.GetMetadata()), nil, utils.FormatError("Failed to SendRelay", fmt.Errorf("%s", errMasking))
+			// structured cross-validation signal as the HTTP interfaces. The request id goes in
+			// router-guid in masked mode too: the masked reply names the same id, and a failure that
+			// came with no relay result has no other header to carry it.
+			replyMetadata := convertRelayMetaDataToMDMetaData(relayReply.GetMetadata())
+			replyMetadata.Set(common.GUID_HEADER_NAME, msgSeed)
+			if masked {
+				return nil, replyMetadata, nil, failure
+			}
+			return nil, replyMetadata, nil, answer.Err()
 		}
 		// A success is written at debug only (LogRequestAndResponse): the body is copied into a
 		// string for a line that is written.
@@ -647,6 +666,30 @@ func requestGUID(ctx *context.Context) uint64 {
 // switchedOffGRPCMethodMessage is the whole sentence a caller gets for a method the chain spec
 // switched off, with status UNIMPLEMENTED.
 const switchedOffGRPCMethodMessage = "The router does not serve this method"
+
+// grpcRelayFailedMessage is the whole sentence a caller gets, with status UNKNOWN, for a relay that
+// failed for a reason the listener has no reply of its own for and that carries no sentence of the
+// router's (common.RouterSentence). The reason is in the router's log under the request id the reply
+// carries in router-guid.
+const grpcRelayFailedMessage = "the router could not complete the request"
+
+// grpcRelayFailedStatus is the status for a relay that failed with err, when the listener has no
+// reply of its own for it: the outermost router's sentence err carries (common.RouterSentence),
+// alone, INVALID_ARGUMENT when it refuses a value the caller must fix (common.IsCallerRefusal) and
+// UNKNOWN otherwise, or UNKNOWN with grpcRelayFailedMessage. The sentence has each address and
+// secret in it withheld (common.RedactAddresses), as every reply text the router writes does, since
+// a router sentence can quote the client's request.
+func grpcRelayFailedStatus(err error) *status.Status {
+	var sentence common.RouterSentence
+	if !errors.As(err, &sentence) {
+		return status.New(codes.Unknown, grpcRelayFailedMessage)
+	}
+	code := codes.Unknown
+	if common.IsCallerRefusal(sentence) {
+		code = codes.InvalidArgument
+	}
+	return status.New(code, common.RedactAddresses(sentence.RouterSentence()))
+}
 
 // refuseUnservedCall refuses, before any of the call's messages is read and before any provider is
 // asked, a call the router does not serve (MAG-5133):
