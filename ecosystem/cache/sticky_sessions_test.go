@@ -135,3 +135,76 @@ func TestStickySession_MissIsNotAnError(t *testing.T) {
 	require.NoError(t, err, "an unclaimed session is a normal miss, not a failure")
 	require.False(t, reply.GetFound())
 }
+
+// The store says how long it still holds the claim it returns, and whether this call stored it
+// (MAG-4128). A router trusts its copy of a claim for exactly that long, so the remaining life
+// must be the claim's own: a later reader gets what is left of the first write, never the full
+// lifetime again and never a value a writer sent in.
+func TestStickyPinStore_ReportsTimeLeftAndWhoCreatedTheClaim(t *testing.T) {
+	now := time.Now()
+	s := newStickyPinStore()
+	s.now = func() time.Time { return now }
+
+	first := s.setIfAbsent("k", core.StickyPin{Provider: "node-a", Epoch: 7, TimeLeft: time.Hour, Created: false}, 30*time.Minute)
+	require.True(t, first.Created, "this call stored the claim")
+	require.Equal(t, 30*time.Minute, first.TimeLeft)
+
+	now = now.Add(25 * time.Minute)
+
+	// A second writer naming the SAME upstream did not create anything: the claim is the first writer's.
+	second := s.setIfAbsent("k", core.StickyPin{Provider: "node-a", Epoch: 8}, 30*time.Minute)
+	require.False(t, second.Created)
+	require.EqualValues(t, 7, second.Epoch)
+	require.Equal(t, 5*time.Minute, second.TimeLeft, "what is left of the live claim, not a new half hour")
+
+	read, found := s.get("k")
+	require.True(t, found)
+	require.Equal(t, 5*time.Minute, read.TimeLeft)
+	require.False(t, read.Created, "a read creates nothing")
+}
+
+// The same two answers on the RPC replies, which is where a router reads them. The remaining life
+// is the one the store really holds: a lifetime asked for above the ceiling is clamped, and the
+// reply says the clamped one.
+func TestStickySessionRPCs_ReplySaysTimeLeftAndWhetherTheWriteCreatedTheClaim(t *testing.T) {
+	cs := &CacheServer{CacheMaxCost: 1 << 20}
+	cs.InitCache(context.Background(), time.Hour, time.Second, time.Second, time.Hour, "disabled", 1, 1)
+	now := time.Now()
+	cs.stickyPins.now = func() time.Time { return now }
+	srv := &RelayerCacheServer{CacheServer: cs}
+	ctx := context.Background()
+
+	claim, err := srv.SetStickySession(ctx, &relaytypes.StickySessionSet{
+		ChainId: "ETH1", ApiInterface: "jsonrpc", StickyId: "digest-1",
+		Provider: "node-a", Epoch: 5, TtlMs: (30 * time.Minute).Milliseconds(),
+	})
+	require.NoError(t, err)
+	require.True(t, claim.GetCreated())
+	require.Equal(t, (30 * time.Minute).Milliseconds(), claim.GetTtlMs())
+
+	now = now.Add(10 * time.Minute)
+
+	lost, err := srv.SetStickySession(ctx, &relaytypes.StickySessionSet{
+		ChainId: "ETH1", ApiInterface: "jsonrpc", StickyId: "digest-1",
+		Provider: "node-b", Epoch: 5, TtlMs: (30 * time.Minute).Milliseconds(),
+	})
+	require.NoError(t, err)
+	require.Equal(t, "node-a", lost.GetProvider())
+	require.False(t, lost.GetCreated())
+	require.Equal(t, (20 * time.Minute).Milliseconds(), lost.GetTtlMs())
+
+	got, err := srv.GetStickySession(ctx, &relaytypes.StickySessionGet{
+		ChainId: "ETH1", ApiInterface: "jsonrpc", StickyId: "digest-1",
+	})
+	require.NoError(t, err)
+	require.True(t, got.GetFound())
+	require.False(t, got.GetCreated())
+	require.Equal(t, (20 * time.Minute).Milliseconds(), got.GetTtlMs())
+
+	clamped, err := srv.SetStickySession(ctx, &relaytypes.StickySessionSet{
+		ChainId: "ETH1", ApiInterface: "jsonrpc", StickyId: "digest-2",
+		Provider: "node-a", Epoch: 5, TtlMs: (10 * time.Hour).Milliseconds(),
+	})
+	require.NoError(t, err)
+	require.Equal(t, core.MaxStickyTTL.Milliseconds(), clamped.GetTtlMs(), "the lifetime the store holds, not the one asked for")
+}

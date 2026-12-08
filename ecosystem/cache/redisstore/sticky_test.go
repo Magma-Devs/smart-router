@@ -100,3 +100,53 @@ func TestSticky_PurgeDropsClaims(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, found, "/debug/reset-all must genuinely drop claims")
 }
+
+// The store says how long it still holds the claim it returns, and whether this call stored it
+// (MAG-4128). A router trusts its copy of a claim for exactly that long, so the remaining life
+// must be the claim's own: a later writer or reader gets what is left of the first write.
+func TestSticky_ReportsTimeLeftAndWhoCreatedTheClaim(t *testing.T) {
+	store, mr := newTestStore(t)
+	ctx := context.Background()
+
+	first, err := store.SetStickyIfAbsent(ctx, "sticky:k", core.StickyPin{Provider: "node-a", Epoch: 3}, 30*time.Minute)
+	require.NoError(t, err)
+	require.True(t, first.Created, "this call stored the claim")
+	require.Equal(t, 30*time.Minute, first.TimeLeft)
+
+	mr.FastForward(25 * time.Minute)
+
+	// A second writer naming the SAME upstream did not create anything: the claim is the first writer's.
+	second, err := store.SetStickyIfAbsent(ctx, "sticky:k", core.StickyPin{Provider: "node-a", Epoch: 4}, 30*time.Minute)
+	require.NoError(t, err)
+	require.False(t, second.Created)
+	require.EqualValues(t, 3, second.Epoch)
+	require.Equal(t, 5*time.Minute, second.TimeLeft, "what is left of the live claim, not a new half hour")
+
+	read, found, err := store.GetSticky(ctx, "sticky:k")
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, "node-a", read.Provider)
+	require.Equal(t, 5*time.Minute, read.TimeLeft)
+	require.False(t, read.Created, "a read creates nothing")
+}
+
+// A claim the backend holds with no expiry has no remaining life to report. It reads as a live
+// claim with zero time left, which a router takes as "not reported" and judges by the claim's
+// epoch. It must not read as a negative or an endless life.
+func TestSticky_ClaimWithNoExpiryReportsNoTimeLeft(t *testing.T) {
+	store, mr := newTestStore(t)
+	ctx := context.Background()
+	require.NoError(t, mr.Set("sr:sticky:k", `{"provider":"node-a","epoch":1}`))
+
+	read, found, err := store.GetSticky(ctx, "sticky:k")
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, "node-a", read.Provider)
+	require.Zero(t, read.TimeLeft)
+
+	lost, err := store.SetStickyIfAbsent(ctx, "sticky:k", core.StickyPin{Provider: "node-b", Epoch: 2}, time.Minute)
+	require.NoError(t, err)
+	require.Equal(t, "node-a", lost.Provider)
+	require.False(t, lost.Created)
+	require.Zero(t, lost.TimeLeft)
+}
