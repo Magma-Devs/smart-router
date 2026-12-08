@@ -42,8 +42,10 @@ import (
 // 429 beside a 403. Otherwise a refusal makes it rejected and the client gets the best-ranked node
 // reply (relaycore.failureKind), and with neither it was not sent.
 //
-// A copy that answered with the node's own JSON-RPC reply is out of this until the chain's write rows
-// ship, and its reply is forwarded as today with no Router-Write-Outcome (readJSONRPCAnswer):
+// An EVM transaction send that a copy served, or answered "already known" under a 2xx, is accepted
+// before any of this is read (MAG-5242, evm_write_accepted.go). Otherwise a copy that answered with
+// the node's own JSON-RPC reply is out of this until the chain's write rows ship, and its reply is
+// forwarded as today with no Router-Write-Outcome (readJSONRPCAnswer):
 //
 //   - under a 2xx ("nonce too low", "already known", "insufficient funds"): main's handling stays,
 //     beside a copy that may have run too (unclearWriteOutcomeFor; MAG-5232 test 10);
