@@ -1,6 +1,7 @@
 package metrics
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -61,7 +62,7 @@ func TestPositionalLabels_EveryWrappedMetric(t *testing.T) {
 	const (
 		api      = "posApi"
 		endpoint = "posEndpoint"
-		function = "eth_call" // passes normalizeMethodLabel untouched
+		function = "eth_call" // passes normalizeMethodLabelFor untouched
 		provider = "posProvider"
 		nodeURL  = "https://poslabel.example/rpc"
 		path     = "/posPath"
@@ -83,6 +84,7 @@ func TestPositionalLabels_EveryWrappedMetric(t *testing.T) {
 		}}, nil)
 	}
 
+	errPosFailure := errors.New("posFailure")
 	for _, c := range []struct {
 		metric string
 		drive  func()
@@ -98,6 +100,8 @@ func TestPositionalLabels_EveryWrappedMetric(t *testing.T) {
 		{"rpc_endpoint_fetch_latest_success", func() { m.AddEndpointFetchLatestSuccess(positionalSpec, api, endpoint) }, byEndpoint},
 		{"rpc_endpoint_fetch_block_success", func() { m.AddEndpointFetchBlockSuccess(positionalSpec, api, endpoint) }, byEndpoint},
 		{"rpc_endpoint_tracker_requests_total", func() { m.AddEndpointTrackerRequest(positionalSpec, api, endpoint, "posKind") }, withLabel(byEndpoint, "kind", "posKind")},
+		{"rpc_endpoint_internal_operations_total", func() { m.RecordInternalOperation(positionalSpec, api, endpoint, "posOperation", errPosFailure) }, withLabel(withLabel(byEndpoint, "operation", "posOperation"), "outcome", "failed")},
+		{"smartrouter_grpc_request_block_unread_total", func() { m.RecordGRPCRequestBlockUnread(positionalSpec, api, "posReason") }, map[string]string{"spec": positionalSpec, "apiInterface": api, "reason": "posReason"}},
 		{"rpc_endpoint_tracker_gate_errors_total", func() { m.RecordTrackerGateError(positionalSpec, api, endpoint, "posOp") }, withLabel(byEndpoint, "op", "posOp")},
 		{"rpc_endpoint_tracker_gate_skips_total", func() { m.RecordTrackerGateSkip(positionalSpec, api, endpoint, "posSource") }, withLabel(byEndpoint, "source", "posSource")},
 		{"rpc_endpoint_url_latest_block", func() { m.SetProviderURLLatestBlock(positionalSpec, api, provider, nodeURL, 9, time.Minute) }, byURL},

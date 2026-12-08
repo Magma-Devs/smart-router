@@ -798,7 +798,7 @@ func (se *subscriptionEndpoints) everyEndpointWouldRefuse(err error) bool {
 // JSON the method's input message does not read, a binary request it does not decode, or a method
 // the node does not describe as server-streaming. The listener answers each with its own status,
 // not UNAVAILABLE, because a client that resubscribes with the same request gets the same answer
-// (chainlib.grpcSubscriptionStartStatus). Another endpoint would give it too.
+// (chainlib.grpcSubscriptionStartReply). Another endpoint would give it too.
 func requestFault(err error) bool {
 	return errors.Is(err, chainlib.ErrSubscriptionRequestNotValidJSON) ||
 		errors.Is(err, chainlib.ErrSubscriptionRequestDoesNotDecode) ||

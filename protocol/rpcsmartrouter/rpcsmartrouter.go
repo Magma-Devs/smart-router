@@ -209,17 +209,14 @@ type RPCSmartRouter struct {
 
 	// smartRouterMetricsManager is held here, not just passed down, because the
 	// serving-tier gauge has to be republished from every path that mutates the
-	// session maps — including the epoch tick and the retry loop, which run long
-	// after CreateSmartRouterEndpoint has returned. Nil when metrics are disabled.
+	// session maps — including epoch rotation, the periodic full pass and the retry
+	// loop, which run long after CreateSmartRouterEndpoint has returned. Nil when
+	// metrics are disabled.
 	smartRouterMetricsManager *metrics.SmartRouterMetricsManager
 
-	// reverifyInputs holds the per-chain inputs applyReverification needs
-	// (chain parser, configured static/backup lists, the convertProvidersToSessions
-	// closure built in CreateSmartRouterEndpoint). Populated under rpsr.mu in
-	// CreateSmartRouterEndpoint (parallel goroutines per endpoint); after Start's
-	// wg.Wait the map is read-only, so updateEpoch reads it without locking. Absent
-	// for tests that build RPCSmartRouter directly — updateEpoch then runs the
-	// original freshen-from-old loops without a reverification post-pass.
+	// reverifyInputs holds immutable configured lists plus the verdict/retry state
+	// guarded by rpsr.mu. The periodic full pass and failing-check retries share it;
+	// epoch rotation does no provider verification.
 	reverifyInputs map[string]*chainReverifyInputs // key: chainID-apiInterface
 
 	// usageSink is the OTel usage emitter (or NoopUsageSink when telemetry is
@@ -412,26 +409,15 @@ func (rpsr *RPCSmartRouter) Start(ctx context.Context, options *rpcSmartRouterSt
 	// Capture ctx in the closure rather than stashing it on rpsr (storing context.Context in a struct is
 	// idiomatically discouraged); the EpochTimer's callback signature is fixed at func(uint64).
 	//
-	// Skip the very first synchronous callback. EpochTimer.Start fires
-	// notifyCallbacks(currentEpoch) inline before returning (see
-	// protocol/common/epoch_timer.go), so without this guard updateEpoch — and
-	// the applyReverification it drives — runs while chain listeners, direct
-	// RPC connection pools, and chain trackers are all still completing their
-	// initial dials against the same upstreams. The contention amplifies the
-	// race window in addClientsAsynchronouslyGrpc; defense-in-depth alongside
-	// the connector fix in chainproxy/connector.go. All subsequent ticks come
-	// from the timer goroutine after the system is steady-state and run
-	// normally.
-	var firstTick atomic.Bool
+	// Boot may span a boundary. Each chain rotates only if the callback is
+	// newer than its own installed pairing, including on the initial callback.
 	rpsr.epochTimer.RegisterCallback(func(epoch uint64) {
-		if firstTick.CompareAndSwap(false, true) {
-			return
-		}
 		rpsr.updateEpoch(ctx, epoch)
 	})
 
 	// Start the epoch timer
 	rpsr.epochTimer.Start(ctx)
+	rpsr.startReverification(ctx, smartRouterIdentifier)
 
 	relaysMonitorAggregator.StartMonitoring(ctx)
 
@@ -670,8 +656,8 @@ func resetAllProbeBackoff(deps debugMuxDeps) int {
 // waiting out a tick, and the action is explicit in the support record.
 //
 // Neither path shortens MAG-2445's EXCLUSION window, because both read the LIVE PAIRING: there the
-// epoch re-verify demotes the endpoint OUT of the pairing (applyReverification sees a 503) before
-// cleanupStaleTrackers drops its row, so until a later epoch promotes it back it is absent from
+// periodic re-verify demotes the endpoint OUT of the pairing (applyReverification sees a 503) before
+// cleanupStaleTrackers drops its row, so until a later pass promotes it back it is absent from
 // GetAllDirectRPCEndpoints entirely. Shortening that means keeping the endpoint paired, not
 // re-registering its tracker. What both paths DO fix is what happens after the promote: the row
 // comes back instead of waiting on a relay to trigger lazy creation.
@@ -868,13 +854,13 @@ func resetAllChainStates(deps debugMuxDeps) int {
 
 // resetEndpointHealth re-enables every endpoint across all session managers
 // (ConsumerSessionManager.ResetEndpointHealth — clears ConnectionRefusals, sets
-// Enabled=true), matching what the epoch tick does in updateEpoch. Returns the number of
-// endpoints actually re-enabled.
+// Enabled=true), without the verification evidence the periodic full pass needs
+// before its own reset. Returns the number of endpoints actually re-enabled.
 //
 // Endpoints disabled after MaxConsecutiveConnectionAttempts consecutive failures (e.g. an
-// all-providers-down stress burst) otherwise stay disabled until the next epoch tick, the
-// only other ResetHealth caller — contaminating later tests. Shared by /debug/reset-all
-// and /debug/reset-endpoint-health.
+// all-providers-down stress burst) otherwise stay disabled until a successful relay, the
+// health prober or a full pass that verifies their url — contaminating later tests.
+// Shared by /debug/reset-all and /debug/reset-endpoint-health.
 func resetEndpointHealth(deps debugMuxDeps) (total int) {
 	withRouterLocked(deps, func(router *RPCSmartRouter) {
 		total = resetEndpointHealthLocked(router)
@@ -1537,11 +1523,11 @@ func buildDebugMux(deps debugMuxDeps) *http.ServeMux {
 	}))
 
 	// POST /debug/reset-pairing — cold-rebuild every chain's pairing table from
-	// the startup provider config, re-admitting providers the per-epoch spec
+	// the startup provider config, re-admitting providers the periodic spec
 	// re-verifier (applyReverification) demoted. Additive companion to
 	// /debug/reset-all, which intentionally leaves pairing intact (see the comment
-	// above): long test runs accumulate demotions faster than the 15m epoch tick
-	// recovers them, and a pod restart is otherwise the only way to readmit a
+	// above): long test runs accumulate demotions faster than the full passes
+	// recover them, and a pod restart is otherwise the only way to readmit a
 	// demoted primary. Cold — no re-probing; the simulator controls provider
 	// behaviour in the tests this serves. No-op 200 (empty restored) when the
 	// router is absent (test fixtures) so callers can probe it unconditionally.
@@ -2332,7 +2318,7 @@ func buildDebugMux(deps debugMuxDeps) *http.ServeMux {
 		resp := routerConfigResponse{
 			SchemaVersion: 1,
 
-			MaxConsecutiveConnectionAttempts:                 routersession.MaxConsecutiveConnectionAttempts,
+			MaxConsecutiveConnectionAttempts:                 routersession.BenchAfter(),
 			TimeoutForEstablishingAConnection:                routersession.TimeoutForEstablishingAConnection.Milliseconds(),
 			MaximumNumberOfFailuresAllowedPerConsumerSession: routersession.MaximumNumberOfFailuresAllowedPerConsumerSession,
 
@@ -2739,6 +2725,13 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 		return err
 	}
 	chainID := rpcEndpoint.ChainID
+	// A client gRPC request whose block the parser could not read for want of a method
+	// definition is counted per chain, with the reason (MAG-4563).
+	if grpcParser, ok := chainParser.(*chainlib.GrpcChainParser); ok {
+		grpcParser.SetUnreadBlockObserver(func(reason string) {
+			smartRouterMetricsManager.RecordGRPCRequestBlockUnread(rpcEndpoint.ChainID, rpcEndpoint.ApiInterface, reason)
+		})
+	}
 	// The chain's gRPC method definitions, from any of its providers, one store per way its urls
 	// resolve them (MAG-5134): nil on other interfaces.
 	chainDescriptors := chainlib.GrpcChainDescriptors(chainParser)
@@ -2766,6 +2759,12 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 	// The error policy's boot check, the same way: every reason for every endpoint, 0 included
 	// (PRD §5.6, MAG-5847), a failed source file's among them (MAG-5601).
 	smartRouterMetricsManager.SetSpecPolicyFallback(chainID, rpcEndpoint.ApiInterface, staticspec.PolicyFallbackReasons, specLoad.PolicyFallbackReason())
+	// The chain's route words on REST, whose requests name their api by URL: a request that matches
+	// no api is labelled by its own path, and a segment of 16 or more characters is kept only when
+	// the spec names it (MAG-5258).
+	if rpcEndpoint.ApiInterface == spectypes.APIInterfaceRest {
+		smartRouterMetricsManager.RegisterRouteWords(chainID, rpcEndpoint.ApiInterface, chainlib.RouteWords(chainParser, rpcEndpoint.ApiInterface))
+	}
 	// Whether the chain's write rows act on this interface (PRD §2.1, MAG-5609), 0 included: the
 	// chain's unknown-write alert reads it.
 	chainPolicy := common.ChainErrorPolicyOf(chainID)
@@ -2918,10 +2917,12 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 		// Readers honour a claim for two epochs, so the store must keep it at least that long.
 		// The store clamps what it is asked for, and a long epoch can push the request past the
 		// ceiling — leaving a window where the claim is gone while pods still route on their
-		// local copies, which is the split this feature removes. Warn rather than fail: the
-		// feature still helps, and refusing to start over a tuning choice is worse.
+		// local copies, which is the split this feature removes. A pod that is told how long the
+		// store still holds a claim follows the store and has no such window (MAG-4128); behind a
+		// cache server too old to say, it still does. Warn rather than fail: the feature still
+		// helps, and refusing to start over a tuning choice is worse.
 		if wanted := epochDuration * routersession.StickyClaimEpochSpan; wanted > cachecore.MaxStickyTTL {
-			utils.FormatWarning("cross-pod sticky sessions: epoch duration exceeds the claim TTL ceiling; claims may expire while pods still honour them", nil,
+			utils.FormatWarning("cross-pod sticky sessions: epoch duration exceeds the claim TTL ceiling; a claim lives no longer than the ceiling, and behind a cache server that does not report a claim's remaining life it may expire while pods still honour it", nil,
 				utils.LogAttr("epochDuration", epochDuration),
 				utils.LogAttr("requestedClaimTTL", wanted),
 				utils.LogAttr("ceiling", cachecore.MaxStickyTTL),
@@ -3038,11 +3039,16 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 				held := admission.HoldsURL(url)
 				// A gRPC connection reads the method definitions the chain's other providers
 				// gave when its own node gives none (MAG-5134), from the urls that resolve
-				// definitions as this one does. Only an admitted url's connection adds its node's
-				// definitions for the others: a held url's node is not settled on. Set before the
-				// prewarm below runs its first lookup.
+				// definitions as this one does, and its reflection work is counted as the router's
+				// own (MAG-4563). Only an admitted url's connection adds its node's definitions for
+				// the others: a held url's node is not settled on. Both are set before the prewarm
+				// below runs its first lookup.
 				if grpcConn, ok := directConn.(*routersession.GRPCDirectRPCConnection); ok {
 					grpcConn.SetChainDescriptors(chainDescriptors.For(url.GrpcConfig), !held)
+					endpointURL := url.Url
+					grpcConn.SetReflectionObserver(func(err error) {
+						smartRouterMetricsManager.RecordInternalOperation(rpcEndpoint.ChainID, rpcEndpoint.ApiInterface, endpointURL, metrics.InternalOperationReflection, err)
+					})
 				}
 
 				// rippled's WebSocket API ignores a nested "params"; it reads a request's
@@ -3131,7 +3137,7 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 		// first relay failing is the whole defect rather than a slow start.
 		//
 		// Here is the one place that covers every lifecycle which produces a
-		// connection — boot, the failed-provider retry, epoch re-verification and
+		// connection — boot, the failed-provider retry, periodic re-verification and
 		// /debug/reset-pairing all funnel through this closure — and it runs before
 		// the caller hands any of these sessions to UpdateAllProviders, which is what
 		// makes an endpoint selectable.
@@ -3202,11 +3208,8 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 		)
 	}
 
-	// Register the inputs updateEpoch needs every epoch tick: chain parser, the
-	// convert closure built above (it carries ctx, rpcEndpoint,
-	// smartRouterMetricsManager), and the full configured lists. There is no
-	// separate goroutine — re-validation runs synchronously from the epoch
-	// callback, bounded by SpecReVerifyConcurrency.
+	// Register the configured lists and admissions for the periodic full pass and
+	// the failing-check retry loop. Neither runs on the wall-clock epoch boundary.
 	rpsr.mu.Lock()
 	inputs := &chainReverifyInputs{
 		chainParser:                chainParser,
@@ -3421,8 +3424,11 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 			optimizer, // Pass optimizer for endpoint selection (same as WS manager)
 			nil,       // Use default GRPCStreamingConfig
 		)
-		// Its pools read the chain's method definitions (MAG-5134).
-		grpcSubManager.SetChainDescriptors(chainDescriptors)
+		// Its pools read the chain's method definitions (MAG-5134) and count their lookups as
+		// the router's own (MAG-4563).
+		grpcSubManager.SetChainDescriptors(chainDescriptors, func(endpointURL string, err error) {
+			smartRouterMetricsManager.RecordInternalOperation(rpcEndpoint.ChainID, rpcEndpoint.ApiInterface, endpointURL, metrics.InternalOperationReflection, err)
+		})
 		// Start background cleanup goroutine
 		grpcSubManager.SetEndpointNames(providerNamesByURL(relevantStaticProviderList, relevantBackupProviderList))
 		grpcSubManager.SetURLLendRank(sessionManager.URLLendRank)
@@ -3539,6 +3545,9 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 
 			utils.FormatInfo(common.ProcessStartLogText)
 			common.ValidateAndCapMinRelayTimeout()
+			if err := validateReverificationSchedule(SpecReVerifyInterval, SpecReVerifyJitter); err != nil {
+				return err
+			}
 
 			ctx, cancel := notifyStopSignals(context.Background())
 			defer cancel()
@@ -4057,7 +4066,7 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 	// for why. Process-wide, which matters because one process can serve several chains (see
 	// smartrouter_multichain.yml): there is no per-chain form of this switch, so a deployment
 	// that wants fork detection on exactly one chain has to run that chain in its own process.
-	cmdRPCSmartRouter.Flags().Bool(endpointstate.EnableForkDetectionFlagName, false, "turn ON per-endpoint block-hash polling (fork detection). OFF by default: the chain tracker then asks each upstream only for its latest block. Process-wide -- it applies to EVERY chain this process serves and cannot be scoped to one of them. The live state per endpoint is reported as HashPolling on /debug/endpoint-state, and the request volume as rpc_endpoint_tracker_requests_total.")
+	cmdRPCSmartRouter.Flags().Bool(endpointstate.EnableForkDetectionFlagName, false, "turn ON per-endpoint block-hash polling (fork detection). OFF by default: the chain tracker then asks each upstream only for its latest block. Process-wide -- it applies to EVERY chain this process serves and cannot be scoped to one of them. The live state per endpoint is reported as HashPolling on /debug/endpoint-state, and the request volume as rpc_endpoint_internal_operations_total{operation=\"block_hash\"}.")
 	// Dedicated-poll cadence. A ratio rather than an absolute interval, so ONE value stays
 	// correct across every chain this process serves (each divides its own spec block time).
 	// Validation lives in endpointstate so config.yml and embedded servers get it too.
@@ -4139,6 +4148,8 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 	cmdRPCSmartRouter.Flags().BoolVar(&chainlib.SkipAllVerifications, common.SkipAllVerificationsFlag, chainlib.SkipAllVerifications, "skip ALL spec verifications for every provider this process serves, healthy ones included. An escape hatch for bringing a router up against upstreams that cannot survive being probed; prefer the per-node-url skip-verifications config (which accepts \"*\") for anything ongoing")
 
 	cmdRPCSmartRouter.Flags().DurationVar(&routersession.ProbeLoopInterval, common.ProbeLoopIntervalFlagName, routersession.ProbeLoopInterval, "cadence of the proactive health prober (MAG-2161 Topic D); must be > 0, default 5s")
+	cmdRPCSmartRouter.Flags().DurationVar(&SpecReVerifyInterval, common.VerificationsIntervalFlag, SpecReVerifyInterval, "interval between full provider verification passes; failing checks keep their own retry backoff")
+	cmdRPCSmartRouter.Flags().DurationVar(&SpecReVerifyJitter, common.VerificationsJitterFlag, SpecReVerifyJitter, "window added to each full verification interval to spread checks across router instances; 0 disables jitter")
 	cmdRPCSmartRouter.Flags().DurationVar(&VerificationRetryDelay, common.VerificationRetryDelayFlag, VerificationRetryDelay, "how long a spec verification a provider is failing waits for its first retry; each check has its own wait, and each retry that still finds it failing doubles it, up to --"+common.VerificationRetryMaxDelayFlag+" (MAG-3950)")
 	cmdRPCSmartRouter.Flags().DurationVar(&VerificationRetryMaxDelay, common.VerificationRetryMaxDelayFlag, VerificationRetryMaxDelay, "the longest a spec verification a provider is failing waits between retries (MAG-3950)")
 	cmdRPCSmartRouter.Flags().Float64(common.ProbeUpdateWeightFlagName, scoreutils.DefaultProbeUpdateWeight, "weight multiplier for provider-optimizer probe updates (liveness/latency); must be > 0")
@@ -4176,149 +4187,35 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 	return cmdRPCSmartRouter
 }
 
-func (rpsr *RPCSmartRouter) updateEpoch(ctx context.Context, epoch uint64) {
-	// Copy session manager keys under lock to avoid iterating the map
-	// concurrently with the retry loop (runVerificationRetries), which writes to rpsr maps under rpsr.mu.
+func (rpsr *RPCSmartRouter) updateEpoch(_ context.Context, epoch uint64) {
 	rpsr.mu.Lock()
 	chainKeys := make([]string, 0, len(rpsr.sessionManagers))
-	for k := range rpsr.sessionManagers {
-		chainKeys = append(chainKeys, k)
+	for key := range rpsr.sessionManagers {
+		chainKeys = append(chainKeys, key)
 	}
 	rpsr.mu.Unlock()
 
 	for _, chainKey := range chainKeys {
-		// Re-verify the configured providers before taking the lock. A provider that
-		// accepts the connection and never answers holds its probe for
-		// SpecReVerifyAttemptTimeout, and every /debug/* state read waits on rpsr.mu, so
-		// the probes run unlocked, as the retry loop's do, and only their verdicts are
-		// applied under the lock below (MAG-5318). Skipped when inputs are absent (test
-		// path constructs RPCSmartRouter directly). A retry of this chain waits for the
-		// pass, and drops what it probed meanwhile (chainReverifyInputs.epochPasses).
 		rpsr.mu.Lock()
-		inputs := rpsr.reverifyInputs[chainKey]
-		var resets uint64
-		if inputs != nil {
-			inputs.beginEpochPass()
-			resets = inputs.pairingResets
+		if epoch <= rpsr.servingEpochLocked(chainKey) {
+			rpsr.mu.Unlock()
+			continue
 		}
-		rpsr.mu.Unlock()
-		var probedStatic, probedBackup []reverifyProbe
-		if inputs != nil {
-			reverifyStart := time.Now()
-			reverifyCtx := common.WithErrorSource(ctx, common.ErrorSourceReverify)
-			probedStatic = probeReverification(reverifyCtx, inputs, inputs.configuredStatic, nil, nil)
-			probedBackup = probeReverification(reverifyCtx, inputs, inputs.configuredBackup, nil, nil)
-			// Per-chain re-verify is internally bounded by SpecReVerifyConcurrency,
-			// but updateEpoch iterates chains serially. Surfacing per-chain duration
-			// gives operators a signal when total tick time approaches epoch length —
-			// the cross-chain bound is Σ ⌈N_chain/conc⌉ × SpecReVerifyAttemptTimeout.
-			if elapsed := time.Since(reverifyStart); elapsed > SpecReVerifyAttemptTimeout {
-				utils.FormatWarning("re-verify: cycle exceeded single-attempt timeout — consider tuning SpecReVerifyConcurrency", nil,
-					utils.LogAttr("chainKey", chainKey),
-					utils.LogAttr("elapsed", elapsed.String()),
-					utils.LogAttr("attemptTimeout", SpecReVerifyAttemptTimeout.String()),
-				)
-			}
-		}
-
-		// Lock for the read → create-fresh → write-back section.
-		// This prevents races with the retry loop, which merges
-		// recovered providers into rpsr.providerSessions under the same lock.
-		// The pairing is read after the probes, so what a readmission or
-		// /debug/reset-pairing committed while they ran is kept, not overwritten.
-		rpsr.mu.Lock()
-		oldProviderSessions := rpsr.providerSessions[chainKey]
-		oldBackupSessions := rpsr.backupProviderSessions[chainKey]
-
-		// A /debug/reset-pairing that ran while the probes did stands: it re-admits what
-		// the re-verifier demoted, and these verdicts were probed before it, so they are
-		// dropped and the pass only freshens the pairing the reset left (MAG-5318).
-		reset := inputs != nil && inputs.pairingResets != resets
-		if reset {
-			utils.FormatInfo("re-verify: the pairing was reset while the epoch pass probed, its verdicts are dropped",
-				utils.LogAttr("epoch", epoch),
-				utils.LogAttr("chainKey", chainKey),
-			)
-		}
-
-		// Create FRESH ConsumerSessionsWithProvider objects to avoid session accumulation
-		// This is critical: reusing the same objects causes sessions to accumulate in the Sessions map
-		// until hitting the 1000-session limit, causing "No pairings available" errors
-		//
-		// A provider this pass just found failing keeps the url health it has: the re-verify
-		// is the one real request the epoch sends it, and resetting its urls regardless let
-		// the release pass that follows put a blocked, still-dead provider back in rotation
-		// (MAG-5855). Read before the verdicts are applied, which is what marks them applied.
-		var failedStatic, failedBackup map[string]struct{}
-		if inputs != nil && !reset {
-			failedStatic = failedReverification(inputs, reverifyTierStatic, probedStatic)
-			failedBackup = failedReverification(inputs, reverifyTierBackup, probedBackup)
-		}
-		freshProviderSessions := freshenTier(oldProviderSessions, epoch, failedStatic, "Created fresh provider session for epoch", chainKey)
-		freshBackupSessions := freshenTier(oldBackupSessions, epoch, failedBackup, "Created fresh backup provider session for epoch", chainKey)
-
-		// Reconcile the probes against the fresh maps: drop entries whose provider
-		// failed validation (demote), and append new sessions for configured
-		// providers that pass but weren't active (promote — recovering from
-		// failed-init). Demoted sessions are collected and their direct connections
-		// closed *after* UpdateAllProviders below — closing earlier would race
-		// in-flight relays still holding pointers to the prior pairing.
-		var demotedSessions []*routersession.ConsumerSessionsWithProvider
-		if inputs != nil && !reset {
-			var demotedStatic, demotedBackup []*routersession.ConsumerSessionsWithProvider
-			var promotedStatic, promotedBackup []string
-			freshProviderSessions, demotedStatic, promotedStatic = applyReverification(inputs, freshProviderSessions, reverifyTierStatic, epoch, probedStatic)
-			freshBackupSessions, demotedBackup, promotedBackup = applyReverification(inputs, freshBackupSessions, reverifyTierBackup, epoch, probedBackup)
-			demotedSessions = slices.Concat(demotedStatic, demotedBackup)
-
-			// A promoted provider supersedes any pending failed-init retry, the same
-			// invariant rebuildPairingFromConfig enforces. Without this the provider stays
-			// in the failed list, the retry loop revalidates it, succeeds, and
-			// mergeRecoveredSessions appends a SECOND session for it — that helper keys by
-			// index and does not dedupe by PublicAddress. csm.pairing collapses the
-			// duplicate but pairingAddresses and validAddresses do not, so the provider
-			// lands twice in validAddresses with double its selection weight, and the
-			// superseded ConsumerSessionsWithProvider is dropped without its
-			// DirectRPCConnection being closed.
-			//
-			// Pruned per tier, not by the union: a name configured in both tiers must not
-			// have its still-failing backup dropped from the retry loop because its static
-			// twin recovered.
-			pruneRestoredFromFailed(rpsr.failedStaticProviders, chainKey, nameSet(promotedStatic))
-			pruneRestoredFromFailed(rpsr.failedBackupProviders, chainKey, nameSet(promotedBackup))
-			// A provider this pass demoted joins the failed list, so the retry loop retries it
-			// on its backoff instead of leaving it to the next epoch (MAG-3950). The pass
-			// counted as an attempt for every provider it verified (decideReverification).
-			queueDemoted(&rpsr.failedStaticProviders, chainKey, inputs.configuredStatic, demotedStatic, promotedStatic)
-			queueDemoted(&rpsr.failedBackupProviders, chainKey, inputs.configuredBackup, demotedBackup, promotedBackup)
-		}
-
-		// Update stored sessions with fresh objects, and push them to the session manager.
-		after, err := rpsr.commitPairingLocked(chainKey, epoch, freshProviderSessions, freshBackupSessions, demotedSessions)
-		if inputs != nil {
-			inputs.endEpochPass()
-		}
+		static := freshenTier(rpsr.providerSessions[chainKey], epoch, "Created fresh provider session for epoch", chainKey)
+		backup := freshenTier(rpsr.backupProviderSessions[chainKey], epoch, "Created fresh backup provider session for epoch", chainKey)
+		after, err := rpsr.commitPairingLocked(chainKey, epoch, static, backup, nil)
 		rpsr.mu.Unlock()
 		if err != nil {
 			utils.FormatError("Failed to update providers on epoch change", err,
-				utils.LogAttr("epoch", epoch),
-				utils.LogAttr("chainKey", chainKey),
-			)
+				utils.LogAttr("epoch", epoch), utils.LogAttr("chainKey", chainKey))
 		}
 		after()
 	}
 }
 
-// commitPairingLocked is pushPairingLocked plus the cleanup that has to wait until the
-// session manager is on the new pairing, for the epoch pass, the re-admission of
-// recovered providers and the verification retry alike. Callers hold rpsr.mu, and run
-// the returned func once they release it.
-//
-// The returned func drops the DirectRPCConnections of the demoted sessions — the
-// session manager's own purge path closes endpoint.Connections but not
-// endpoint.DirectConnections, smart-router-owned transports that would otherwise leak
-// across a flap — and then cleans up stale trackers, the genuinely heavy work (tracker
-// teardown and connection close), outside the lock.
+// commitPairingLocked publishes the pairing and removes trackers for URLs it
+// no longer serves while membership is stable. Tracker removal cancels local
+// work without waiting for its upstream. Close retired connections after unlock.
 func (rpsr *RPCSmartRouter) commitPairingLocked(
 	chainKey string,
 	epoch uint64,
@@ -4327,12 +4224,12 @@ func (rpsr *RPCSmartRouter) commitPairingLocked(
 ) (after func(), err error) {
 	server := rpsr.rpcServers[chainKey]
 	err = rpsr.pushPairingLocked(chainKey, rpsr.sessionManagers[chainKey], epoch, static, backup)
+	if err == nil && server != nil {
+		rpsr.cleanupStaleTrackers(chainKey, server, static, backup)
+	}
 	return func() {
-		if len(demoted) > 0 {
+		if err == nil && len(demoted) > 0 {
 			go closeDemotedDirectConnections(demoted)
-		}
-		if server != nil {
-			rpsr.cleanupStaleTrackers(chainKey, server, static, backup)
 		}
 	}, err
 }
@@ -4364,41 +4261,17 @@ func withoutFailed(providers []*routersession.RPCStaticProviderEndpoint, failed 
 	return healthy
 }
 
-// freshenTier rebuilds one tier's sessions for a new epoch: fresh
-// ConsumerSessionsWithProvider objects on the same endpoints and keys, with every
-// endpoint's health reset.
-//
-// The reset is what gives a disabled endpoint a fresh start each epoch: an endpoint
-// disabled by ConnectionRefusals can never receive the successful relay that would
-// otherwise trigger ResetHealth, and backups rarely receive one at all (#2256).
-// The cross-validation group label, and the internal paths the provider lost at
-// admission (MAG-4214), must survive the refresh.
-//
-// A provider in failedReverify gets no reset (MAG-5855): this pass's re-verify sent it a
-// real request and it failed, so its urls keep the state the relay path left them in. A
-// reset there hands a provider blocked for having no usable url a usable one, and the
-// release pass, which sends a direct-RPC provider nothing and only reads that state,
-// puts it back in rotation while it is still down. Its urls come back at the first pass
-// it verifies in, or sooner through the health probe. Nothing is disabled here.
+// freshenTier rotates session objects without changing endpoint health. A wall-clock
+// epoch proves nothing about an upstream: only a completed verification pass or the
+// endpoint health prober may revive a disabled url. Group labels and refused internal
+// paths survive the session rotation.
 func freshenTier(
 	old map[uint64]*routersession.ConsumerSessionsWithProvider,
 	epoch uint64,
-	failedReverify map[string]struct{},
 	debugMessage, chainKey string,
 ) map[uint64]*routersession.ConsumerSessionsWithProvider {
 	fresh := make(map[uint64]*routersession.ConsumerSessionsWithProvider)
 	for idx, oldSession := range old {
-		if _, failed := failedReverify[oldSession.PublicAddress]; failed {
-			utils.FormatInfo("epoch: url health not reset, the provider failed this pass's re-verify",
-				utils.LogAttr("provider", oldSession.PublicAddress),
-				utils.LogAttr("epoch", epoch),
-				utils.LogAttr("chainKey", chainKey),
-			)
-		} else {
-			for _, endpoint := range oldSession.Endpoints {
-				endpoint.ResetHealth()
-			}
-		}
 		freshSession := routersession.NewConsumerSessionWithProvider(
 			oldSession.PublicAddress,
 			oldSession.Endpoints,
@@ -4736,7 +4609,7 @@ func activeProviders(
 }
 
 // retryValidateFn is the probe the retry loop runs against a provider out of the
-// pairing: the per-collection admission boot and the epoch pass use, so a
+// pairing: the per-collection admission boot and the full pass use, so a
 // provider comes back as soon as a path it serves has a url again. A
 // package-level var purely so tests can substitute a fake without standing up
 // upstreams — production never reassigns it. Mirrors the
@@ -4747,40 +4620,27 @@ var retryValidateFn = func(ctx context.Context, provider *routersession.RPCStati
 	return revalidateProviderCollections(ctx, provider, chainParser, BootValidateTimeout, previous, only, nil)
 }
 
-// revalidateTier re-runs verification over one tier's failed providers, returning
-// the recovered and still-failing partitions in configured order. A provider named in
-// only re-runs only those checks, keeping its other verdicts from the pass that refused
-// it (chainReverifyInputs.lastPass); one not named in it is verified whole. Each
-// verdict moves the provider's checks on the retry schedule; with countAttempt false,
-// a whole pass does not push back the checks already waiting.
-//
-// The probes run in parallel, capped by SpecReVerifyConcurrency, so one provider that
-// hangs does not hold every other provider's retry back by its timeout. Their verdicts
-// are applied under the router lock, against what other passes applied while they ran:
-// a provider whose probe an epoch pass overtook is in neither partition, since that
-// pass's verdict, newer, already stands (chainReverifyInputs.verdictAt). The retry waits
-// for an epoch pass in flight on the chain before it reads the verdicts it keeps, and
-// one that starts while it probes leaves every provider in neither partition
-// (lockBetweenEpochPasses).
-func (rpsr *RPCSmartRouter) revalidateTier(
+// failedTierProbes carries one tier's retry results to the joint pairing update.
+type failedTierProbes struct {
+	passes uint64
+	probes []reverifyProbe
+}
+
+func (rpsr *RPCSmartRouter) probeFailedTier(
 	ctx context.Context,
 	failed []*routersession.RPCStaticProviderEndpoint,
 	chainParser chainlib.ChainParser,
 	rpcEndpoint *routersession.RPCEndpoint,
 	tier reverifyTier,
 	only map[string][]chainlib.CheckID,
-	countAttempt bool,
-) (recovered, stillFailed []*routersession.RPCStaticProviderEndpoint) {
-	type probe struct {
-		admission chainlib.ProviderAdmission
-		err       error
-		started   time.Time
-		ran       []chainlib.CheckID
+) failedTierProbes {
+	if len(failed) == 0 {
+		return failedTierProbes{}
 	}
 	previous := make([]chainlib.ProviderAdmission, len(failed))
-	passes, ok := rpsr.lockBetweenEpochPasses(ctx, rpcEndpoint.Key())
+	passes, ok := rpsr.lockBetweenFullPasses(ctx, rpcEndpoint.Key())
 	if !ok {
-		return nil, nil
+		return failedTierProbes{}
 	}
 	if inputs := rpsr.reverifyInputs[rpcEndpoint.Key()]; inputs != nil {
 		for i, provider := range failed {
@@ -4788,7 +4648,7 @@ func (rpsr *RPCSmartRouter) revalidateTier(
 		}
 	}
 	rpsr.mu.Unlock()
-	probes := make([]probe, len(failed))
+	probes := make([]reverifyProbe, len(failed))
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, SpecReVerifyConcurrency)
 	for i, provider := range failed {
@@ -4800,21 +4660,22 @@ func (rpsr *RPCSmartRouter) revalidateTier(
 			started := time.Now()
 			ran := only[provider.Name]
 			admission, err := retryValidateFn(ctx, provider, chainParser, previous[i], ran)
-			probes[i] = probe{admission: admission, err: err, started: started, ran: ran}
+			probes[i] = reverifyProbe{provider: provider, admission: admission, err: err, started: started, ran: ran}
 		}()
 	}
 	wg.Wait()
 
-	// The admission is recorded before the provider is readmitted, so the session
-	// it is readmitted with leaves out what this pass refused.
-	rpsr.mu.Lock()
-	defer rpsr.mu.Unlock()
-	inputs := rpsr.reverifyInputs[rpcEndpoint.Key()]
-	if inputs.epochPassSince(passes) {
+	return failedTierProbes{passes: passes, probes: probes}
+}
+
+// applyLocked records the checks while the same lock protects the readmission that
+// follows. A full pass can overtake either tier while the other is still probing.
+func (batch failedTierProbes) applyLocked(inputs *chainReverifyInputs, rpcEndpoint *routersession.RPCEndpoint, tier reverifyTier, countAttempt bool) (recovered, stillFailed []*routersession.RPCStaticProviderEndpoint) {
+	if inputs.fullPassSince(batch.passes) {
 		return nil, nil
 	}
-	for i, provider := range failed {
-		result := probes[i]
+	for _, result := range batch.probes {
+		provider := result.provider
 		if inputs != nil {
 			if inputs.superseded(tier, provider.Name, result.started) {
 				continue
@@ -4855,27 +4716,25 @@ func (rpsr *RPCSmartRouter) revalidateTier(
 	return recovered, stillFailed
 }
 
-// readmitRecoveredProviders merges recovered providers of both tiers back into the
+// readmitRecoveredProvidersLocked merges recovered providers of both tiers back into the
 // live pairing and pushes the result to the session manager in one call. Only what
 // recovered leaves the failed lists: a retry probes the providers that are due, not the
-// whole list. One an epoch pass promoted while the retry probed is already in the
+// whole list. One a full pass promoted while the retry probed is already in the
 // pairing and is not built again: a second session would double its selection weight
 // and leak the first one's connections.
 //
-// The merge is copy-on-write: the old maps may still be referenced by goroutines
-// (cleanupStaleTrackers) that iterate them without the lock.
-// UpdateAllProviders stays under rpsr.mu so the (session-map write → csm push) pair
-// is atomic with updateEpoch's matching pair — otherwise a concurrent epoch tick can
-// push to the csm in the opposite order it wrote the session maps, silently dropping
-// recovered providers until the next epoch.
-func (rpsr *RPCSmartRouter) readmitRecoveredProviders(
+// The merge is copy-on-write: the map it replaces is never edited in place. The
+// caller holds rpsr.mu across the session-map write and the csm push, so the pair is
+// atomic with every other writer's (epoch rotation, the periodic full pass,
+// /debug/reset-pairing). Otherwise two writers could push to the csm in the opposite
+// order they wrote the session maps, silently dropping recovered providers until the
+// next pairing change.
+func (rpsr *RPCSmartRouter) readmitRecoveredProvidersLocked(
 	sessionManagerKey string,
 	rpcEndpoint *routersession.RPCEndpoint,
 	convertProvidersToSessions func([]*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ConsumerSessionsWithProvider,
 	recoveredStatic, recoveredBackup []*routersession.RPCStaticProviderEndpoint,
-) {
-	rpsr.mu.Lock()
-
+) func() {
 	pruneRestoredFromFailed(rpsr.failedStaticProviders, sessionManagerKey, endpointNames(recoveredStatic))
 	pruneRestoredFromFailed(rpsr.failedBackupProviders, sessionManagerKey, endpointNames(recoveredBackup))
 	recoveredStatic = notIn(rpsr.providerSessions[sessionManagerKey], recoveredStatic)
@@ -4885,23 +4744,20 @@ func (rpsr *RPCSmartRouter) readmitRecoveredProviders(
 		// Nothing moved in the pairing, but a provider still out may now be
 		// failing a different check than the one published.
 		rpsr.publishVerificationFailedLocked(sessionManagerKey, rpsr.reverifyInputs[sessionManagerKey])
-		rpsr.mu.Unlock()
-		return
+		return nil
 	}
 
-	currentEpoch := rpsr.epochTimer.GetCurrentEpoch()
+	currentEpoch := rpsr.servingEpochLocked(sessionManagerKey)
 	mergedStatic := mergeRecoveredSessions(rpsr.providerSessions[sessionManagerKey], recoveredStatic, convertProvidersToSessions, currentEpoch)
 	mergedBackup := mergeRecoveredSessions(rpsr.backupProviderSessions[sessionManagerKey], recoveredBackup, convertProvidersToSessions, currentEpoch)
 
 	after, err := rpsr.commitPairingLocked(sessionManagerKey, currentEpoch, mergedStatic, mergedBackup, nil)
-	rpsr.mu.Unlock()
-	after()
 
 	if err != nil {
 		utils.FormatWarning("retry: failed to re-register recovered providers", err,
 			utils.LogAttr("chain", rpcEndpoint.ChainID),
 		)
-		return
+		return after
 	}
 	for _, tier := range []struct {
 		name      reverifyTier
@@ -4918,6 +4774,7 @@ func (rpsr *RPCSmartRouter) readmitRecoveredProviders(
 			)
 		}
 	}
+	return after
 }
 
 // endpointNames is the set of the providers' names, as pruneRestoredFromFailed wants it.
@@ -5017,10 +4874,10 @@ func appendSessions(pairing, sessions map[uint64]*routersession.ConsumerSessions
 }
 
 // rebuildPairingFromConfig restores configured static/backup providers that are
-// currently absent from the live pairing — e.g. ones the per-epoch spec
+// currently absent from the live pairing — e.g. ones the periodic spec
 // re-verifier (applyReverification) demoted after they returned errors — without
-// waiting for the next 15m epoch tick or a pod restart. It backs the dev/test-only
-// /debug/reset-pairing endpoint.
+// waiting for the next full verification pass or a pod restart. It backs the
+// dev/test-only /debug/reset-pairing endpoint.
 //
 // COLD rebuild: absent providers are re-admitted straight from the startup config
 // (reverifyInputs) with no spec re-probing — the simulator drives provider
@@ -5038,16 +4895,15 @@ func (rpsr *RPCSmartRouter) rebuildPairingFromConfig() map[string][]string {
 	if rpsr.epochTimer == nil { // defensive: production always sets it in CreateSmartRouterEndpoint
 		return restored
 	}
-	currentEpoch := rpsr.epochTimer.GetCurrentEpoch()
-
 	for chainKey, sessionManager := range rpsr.sessionManagers {
 		inputs := rpsr.reverifyInputs[chainKey]
 		if sessionManager == nil || inputs == nil {
 			continue
 		}
-		// An epoch pass probing this chain now drops its verdicts, whether or not anything
+		// A full pass probing this chain now drops its verdicts, whether or not anything
 		// is restored: they were probed before this reset (chainReverifyInputs.pairingResets).
 		inputs.pairingResets++
+		currentEpoch := sessionManager.PairingEpoch()
 
 		mergedStatic, restoredStatic := mergeAbsentProviders(
 			rpsr.providerSessions[chainKey], inputs.configuredStatic, inputs.convertProvidersToSessions, currentEpoch)
