@@ -162,7 +162,9 @@ func TestUnverifiedURL_ACrossValidatedRequestIsNeverLentAHeldURL(t *testing.T) {
 
 			response := relayGetCodeAnyStatus(t, server, "latest", crossValidated)
 			if tc.hold {
-				require.Equal(t, http.StatusInternalServerError, response.StatusCode)
+				// Cross-validation that cannot be staffed is the router's 503 NO_PROVIDERS (MAG-5247, as REST
+				// since MAG-5255); the relay's own result carries 500.
+				require.Equal(t, http.StatusServiceUnavailable, response.StatusCode)
 				require.Equal(t, common.CrossValidationReasonInsufficientCapacity, response.Header.Get(common.CROSS_VALIDATION_FAILURE_REASON_HEADER))
 				require.Equal(t, before, getCodeHits(u, held+upArchive), "the held url was not asked")
 				assert.Never(t, func() bool { return cache.emptyCodeWrites() > 0 }, capTestNoWriteWindow, 20*time.Millisecond, "nothing is cached")
