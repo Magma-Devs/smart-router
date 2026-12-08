@@ -101,10 +101,13 @@ func TestClassifyDirectRPCError_UnknownError(t *testing.T) {
 	assert.Equal(t, common.CategoryExternal, routerErr.Category)
 }
 
-func TestClassifyDirectRPCError_RateLimitByMessage(t *testing.T) {
-	err := errors.New("rate limit exceeded for this endpoint")
-	routerErr, _ := classifyDirectRPCError(err, -1, common.TransportJsonRPC)
+// A vendor's rate-limit wording decides nothing outside a chain row (MAG-5248 vendor rows): the
+// status the sender wrote does.
+func TestClassifyDirectRPCError_RateLimitByStatusNotWording(t *testing.T) {
+	routerErr, _ := classifyDirectRPCError(errors.New("rate limit exceeded for this endpoint"), -1, common.TransportJsonRPC)
 	require.NotNil(t, routerErr)
+	assert.Equal(t, common.RouterErrorUnknown, routerErr)
+	routerErr, _ = classifyDirectRPCError(errors.New("HTTP 429: rate limit exceeded for this endpoint"), -1, common.TransportJsonRPC)
 	assert.Equal(t, common.RouterErrorNodeRateLimited, routerErr)
 }
 
@@ -121,10 +124,10 @@ func TestClassifyDirectRPCError_InternalVsExternal(t *testing.T) {
 }
 
 func TestClassifyError_MatchOrdering(t *testing.T) {
-	// "rate limit" message should match before HTTP 429 status
-	err := "rate limit 429"
-	result := common.ClassifyError(nil, common.ChainFamilyEVM, common.TransportJsonRPC, 0, err)
-	assert.Equal(t, common.RouterErrorNodeRateLimited, result)
+	// A status inside the node's own text is no status, and its rate-limit wording decides nothing
+	// (MAG-5248 vendor rows): only the status the sender wrote does.
+	assert.Equal(t, common.RouterErrorUnknown, common.ClassifyError(nil, common.ChainFamilyEVM, common.TransportJsonRPC, 0, "rate limit 429"))
+	assert.Equal(t, common.RouterErrorNodeRateLimited, common.ClassifyError(nil, common.ChainFamilyEVM, common.TransportJsonRPC, 0, "HTTP 429: rate limit"))
 }
 
 func TestClassifyDirectRPCError_MethodNotFoundAndNotSupported(t *testing.T) {

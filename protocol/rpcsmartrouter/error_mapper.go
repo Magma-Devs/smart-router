@@ -65,10 +65,8 @@ func classifyDirectRPCErrorIn(err error, scope common.ChainScope, transport comm
 
 // classifyDirectRPCErrorWithSpecRows is classifyDirectRPCErrorIn, on the JSON-RPC table, with the
 // chain's spec rows in the family rows' place where the switch lets them act (MAG-5609). An upstream's
-// JSON-RPC 5xx carries the
-// node's error in its body; a spec row that reads it gives the verdict, and the retry rules after the
-// rows still apply (retryVerdict): a caller's mistake inside a 5xx ends the read, also when a spec row
-// names it, and any other verdict fails over by the status, as on main until MAG-5248 item 5.
+// JSON-RPC 5xx carries the node's error in its body; a spec row that reads it gives the verdict, and
+// that verdict decides the retry too, as a family row's does (MAG-5248 item 5, retryVerdict).
 func classifyDirectRPCErrorWithSpecRows(err error, scope common.ChainScope, request specRowsRequest) (*common.RouterError, error) {
 	const transport = common.TransportJsonRPC
 	var httpErr *routersession.HTTPStatusError
@@ -80,7 +78,7 @@ func classifyDirectRPCErrorWithSpecRows(err error, scope common.ChainScope, requ
 				ctx.Body = httpErr.Body
 				if verdict, acts := policy.ActingVerdict(common.ChainScopeOf(request.chainID), records[0], ctx); acts {
 					classified := verdict.Classified()
-					return classified, common.NewRouterErrorWrapping(retryVerdict(err, classified, scope, transport), err)
+					return classified, common.NewRouterErrorWrapping(classified, err)
 				}
 			}
 		}
@@ -90,23 +88,28 @@ func classifyDirectRPCErrorWithSpecRows(err error, scope common.ChainScope, requ
 
 // retryVerdict is the verdict an attempt's error carries into retry, failover and the client
 // reply. It is the classification, which reads a status error's JSON-RPC body, except for one case:
-// a body that would end the relay where its status alone would not. Such an attempt keeps its
-// status's verdict, so the relay still fails over to the next provider, which may answer: a node's
-// own limit or index, a parse error or an invalid request from a node, a code whose meaning the
-// chain rows have not settled, a verdict read from the message text alone (review of #613, 613-1).
+// a body that a generic row would end the relay for where its status alone would not. Such an
+// attempt keeps its status's verdict, so the relay still fails over to the next provider, which may
+// answer: a node's own limit or index, a code whose meaning the chain rows have not settled, a
+// verdict read from the message text alone (review of #613, 613-1).
 //
-// The exception is the caller's own request (callersMistake): every provider answers it the same,
-// so the relay ends and the client gets this node's reply, as the same error does under a 2xx
-// (rulebook Part IV, Appendix C row 14). That holds under any 5xx, a gateway's 502 or 504 included:
-// a well-formed JSON-RPC error in the body decides whatever the status, and only 429, 401, 402 and
-// 403 are read by their status alone (Part I, "Which decides the class"; Part IV, 3.1 P5). A
-// gateway's own error page carries no JSON-RPC error, so its status decides it.
+// Two exceptions keep the body's verdict, so the relay ends and the client gets this node's reply,
+// as the same error does under a 2xx (rulebook Part IV, Appendix C row 14):
+//   - the caller's own request (callersMistake): every provider answers it the same;
+//   - a verdict the chain's own rows gave (common.ChainRowVerdictIn; a spec row's, in
+//     classifyDirectRPCErrorWithSpecRows): the chain says what its node meant, under any status
+//     (MAG-5248 item 5, MAG-4448).
+//
+// Both hold under any 5xx, a gateway's 502 or 504 included: a well-formed JSON-RPC error in the body
+// decides whatever the status, and only 429, 401, 402 and 403 are read by their status alone (Part
+// I, "Which decides the class"; Part IV, 3.1 P5). A gateway's own error page carries no JSON-RPC
+// error, so its status decides it.
 func retryVerdict(err error, classified *common.RouterError, scope common.ChainScope, transport common.TransportType) *common.RouterError {
 	httpErr, ok := err.(*routersession.HTTPStatusError)
 	if !ok || httpErr == nil || len(httpErr.Body) == 0 || !endsRelay(classified, err) {
 		return classified
 	}
-	if callersMistake(classified, httpErr.Body) {
+	if callersMistake(classified, httpErr.Body) || chainRowRead(err, classified, scope) {
 		return classified
 	}
 	statusOnly, _, _ := chainlib.ClassifyNodeErrorWithDetailsIn(
@@ -128,11 +131,11 @@ func retryVerdict(err error, classified *common.RouterError, scope common.ChainS
 // USER_INVALID_BLOCK_FORMAT, USER_INVALID_ADDRESS and USER_INVALID_HEX are left out: the JSON-RPC
 // table gives them by message text alone, mostly under -32000, and wording decides only through a
 // chain row. Under a non-2xx status, -32000 with no chain row is decided by the status (Part IV,
-// 3.2 and 3.3); so is "nonce too low". USER_PARSE_ERROR and USER_INVALID_REQUEST are left out too:
-// from a node they are not the caller's mistake, since the router sent the node a well-formed
-// request (row 13). So is USER_REQUEST_TOO_LARGE, which is a node's own size limit that another
-// provider may not share. -32003 follows decision 4 (per chain, main unchanged) and -32005 has two
-// meanings told apart by template (MAG-4410), so both keep the status's verdict.
+// 3.2 and 3.3); so is "nonce too low". A node's -32700 and -32600 are no caller's mistake either: the
+// router sent the node a well-formed request (row 13), and they are NODE_PARSE_ERROR and
+// NODE_REFUSED_REQUEST since MAG-5248 item 4, retryable. -32003 follows decision 4 (per chain, main
+// unchanged) and -32005 has two meanings told apart by template (MAG-4410), so both keep the
+// status's verdict.
 func callersMistake(classified *common.RouterError, body []byte) bool {
 	switch classified {
 	case common.RouterErrorUserInvalidParams:
@@ -141,6 +144,13 @@ func callersMistake(classified *common.RouterError, body []byte) bool {
 		return common.ExtractJSONRPCErrorCode(body) == 3
 	}
 	return false
+}
+
+// chainRowRead reports whether classified, the verdict err's JSON-RPC body was read as, is the one the
+// chain's own family rows give that body (common.ChainRowVerdictIn), not a generic row's.
+func chainRowRead(err error, classified *common.RouterError, scope common.ChainScope) bool {
+	errorCode, errorMessage := chainlib.ExtractNodeErrorDetails(err)
+	return classified != nil && common.ChainRowVerdictIn(scope, errorCode, errorMessage) == classified
 }
 
 // endsRelay reports whether an attempt failing with err under verdict stops the relay: the
@@ -301,8 +311,8 @@ func endpointCancellationIsExempt(isClientCancel bool, budgetExpired func() bool
 //     endpoint failing. The one refusal that does get wrapped, an HTTP request DoHTTPRequest could
 //     not build, carries routersession.ErrBuildHTTPRequest and is left out by name.
 //   - The upstream did not answer. An HTTP status the JSON-RPC sender turned into an error is an
-//     answer, so it is a node or gateway fault, not a protocol one. So is a redirect the REST sender
-//     did not follow (routersession.ErrRedirectNotFollowed, MAG-5254): the url answered, with a
+//     answer, so it is a node or gateway fault, not a protocol one. So is a redirect a sender did not
+//     follow (routersession.ErrRedirectNotFollowed, MAG-5254, MAG-5248): the url answered, with a
 //     redirect. Every other REST status takes relayInnerDirect's status branch and never reaches this
 //     test.
 //   - The router did not cut it short inside its window. An attempt cancelled before its window

@@ -45,8 +45,8 @@ func TestResultsManager_ABatchOfRateLimitsIsOne(t *testing.T) {
 	}
 	// No element says the words the wording rows read, so only the batch rule reads a rate limit.
 	require.Same(t, common.RouterErrorNodeRateLimited, fileNodeError(t,
-		`[{"jsonrpc":"2.0","id":1,"error":{"code":429,"message":"Your app has exceeded its capacity"}},{"jsonrpc":"2.0","id":2,"error":{"code":-32007,"message":"50/second request limit reached"}}]`))
+		`[{"jsonrpc":"2.0","id":1,"error":{"code":-32090,"message":"Too many requests"}},{"jsonrpc":"2.0","id":2,"error":{"code":-32007,"message":"50/second request limit reached"}}]`))
 	require.False(t, fileNodeError(t,
-		`[{"jsonrpc":"2.0","id":1,"error":{"code":429,"message":"Your app has exceeded its capacity"}},{"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"method not found"}}]`).IsRateLimited(),
+		`[{"jsonrpc":"2.0","id":1,"error":{"code":-32090,"message":"Too many requests"}},{"jsonrpc":"2.0","id":2,"error":{"code":-32601,"message":"method not found"}}]`).IsRateLimited(),
 		"a batch with another error in it is no rate limit")
 }

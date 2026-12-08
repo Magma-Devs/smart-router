@@ -6094,6 +6094,14 @@ func (rpcss *RPCSmartRouterServer) tryCacheWriteResolved(
 		return
 	}
 
+	// An answer that is never cached (a failed abci_query, MAG-5248 item 10).
+	if relayResult.NeverCached {
+		utils.FormatDebug("cache write skipped: an answer that is never cached",
+			utils.LogAttr("GUID", ctx),
+		)
+		return
+	}
+
 	// Skip if no reply data
 	if relayResult.Reply == nil {
 		utils.FormatDebug("cache write skipped: no reply data",
@@ -7264,7 +7272,7 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 		// The router's own protocol-error count (MAG-4718). Recorded here, in the branch where the
 		// sender itself failed, because this is the one place every cut isProtocolFailure makes is
 		// structural: an upstream status reaches this branch only as the JSON-RPC sender's
-		// HTTPStatusError or a redirect the REST sender did not follow, both answers isProtocolFailure
+		// HTTPStatusError or a redirect a sender did not follow, both answers isProtocolFailure
 		// leaves out (other REST statuses take the status branch below), and the refusals above return
 		// before any sender runs. Two kinds of attempt stay out, as they do for node errors (review
 		// 626-5): the router's own health check, which is not a client request, and a write (the
@@ -7276,7 +7284,7 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 				relayEndMethod(chainMessage.GetApi().Name, requestNamedByURL(rpcss.listenEndpoint.ApiInterface, originalRequestData)))
 		}
 
-		// Apply health tracking based on error classification. A redirect the REST sender did not
+		// Apply health tracking based on error classification. A redirect a sender did not
 		// follow counts against the provider only once another provider answered the same request
 		// (readFaultHolder, MAG-5254); every other failure counts at once.
 		if shouldMarkUnhealthy && targetEndpoint != nil {
@@ -7339,8 +7347,11 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 		// incident two different ways depending only on the customer's api-interface, and a
 		// dashboard grouped by disable_reason would show two half-incidents. The one verdict decides
 		// both the health and the reason.
+		// The status reaches the rows as the JSON-RPC sender writes it ("HTTP 429"), so JSON-RPC's status
+		// rows read it, where its table has no row for the bare code since the body's mirrored 429 row
+		// went (MAG-5248); REST's code rows read the code first.
 		statusClassified := common.ClassifyError(nil,
-			rpcss.directRelayChainFamily(), rpcss.directRelayTransport(directConnection), statusCode, "")
+			rpcss.directRelayChainFamily(), rpcss.directRelayTransport(directConnection), statusCode, fmt.Sprintf("HTTP %d", statusCode))
 		shouldMarkUnhealthy, _ := classifyHTTPStatus(statusCode, statusClassified)
 		countAttemptError(ctx, common.ErrorOriginOf(ctx, rpcss.listenEndpoint.ApiInterface))
 
@@ -7484,6 +7495,8 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 	relayResult.IsDataScope = result.IsDataScope
 	relayResult.IsNodeCapability = result.IsNodeCapability
 	relayResult.IsNotFoundAnswer = result.IsNotFoundAnswer
+	// A failed abci_query served as the application's answer is never cached (MAG-5248 item 10).
+	relayResult.NeverCached = result.NeverCached
 	relayResult.IsNodeAtFault = result.IsNodeAtFault
 	// The session release reads it: a chain's error claimed under a REST 5xx, and the node's error
 	// that answered a client's Tendermint GET under a 500, are scored by their verdict, not by their

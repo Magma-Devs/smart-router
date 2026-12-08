@@ -40,7 +40,8 @@ func TestNEARCheckerNamesTheError(t *testing.T) {
 		{"INVALID_SHARD_ID", nearInvalidShardReply, http.StatusOK, "Server error: INVALID_SHARD_ID", common.RouterErrorChainNEARInvalidShardID},
 		{"NOT_SYNCED_YET, a unit variant with no info", nearNotSyncedYetReply, http.StatusOK, "Server error: NOT_SYNCED_YET", common.RouterErrorChainNEARNotSyncedYet},
 		{"INTERNAL_ERROR", nearInternalErrorReply, http.StatusInternalServerError, "Server error", common.RouterErrorUnknown},
-		{"PARSE_ERROR, a request validation error", nearParseErrorReply, http.StatusBadRequest, "Parse error", common.RouterErrorUserParseError},
+		// A node's -32700 is not the caller's (MAG-5248 item 4).
+		{"PARSE_ERROR, a request validation error", nearParseErrorReply, http.StatusBadRequest, "Parse error", common.RouterErrorNodeParseError},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := []byte(tc.reply)

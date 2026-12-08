@@ -112,7 +112,7 @@ func TestGenericErrorMappings_ReadWithAndWithoutTheEVMJSONRPCRows(t *testing.T) 
 			assert.False(t, wrapped, "%s: %v is still wrapped", transport, mapping.RouterError.Name)
 		}
 	}
-	assert.Equal(t, 4, scopedRows, `the three "already known" rows and -32000`)
+	assert.Equal(t, 3, scopedRows, `the three "already known" rows (-32000 has no row since MAG-5248)`)
 }
 
 // The shadow check reads a family-scoped row by the matcher it wraps (onlyOn), so on its families it

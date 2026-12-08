@@ -34,12 +34,11 @@ func TestJSONRPC_ARevertIsReadBeforeWhatItsReasonSays(t *testing.T) {
 		"a chain family with no table of its own reads the same generic row")
 }
 
-// What a node says about itself keeps its verdict. Its own rate limit is still one, and a standard
-// code still wins over the message.
+// What a node says about itself keeps its verdict. Its own rate limit, in a provider's own code and
+// sentence (MAG-5487), is still one, and a standard code still wins over the message.
 func TestJSONRPC_TheRevertRowLeavesTheNodesOwnWordsAlone(t *testing.T) {
-	require.Same(t, RouterErrorNodeRateLimited, ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, -32000, "rate limit exceeded"))
-	require.Same(t, RouterErrorNodeRateLimited, ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, -32000, "Too many requests, please slow down"))
-	require.Same(t, RouterErrorNodeRateLimited, ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, 429, "Too Many Requests"))
+	require.Same(t, RouterErrorNodeRateLimited, ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, -32016, "over rate limit"))
+	require.Same(t, RouterErrorNodeRateLimited, ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, -32090, "Too many requests"))
 	require.Same(t, RouterErrorNodeMethodNotFound, ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, 0, "the method eth_foo does not exist/is not available: method not found"))
 	require.Same(t, RouterErrorNodeSyncing, ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, -32000, "node is syncing"))
 	require.Same(t, RouterErrorChainNonceTooLow, ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, -32000, "nonce too low"))

@@ -12,8 +12,8 @@ import (
 // readFaultHolder holds, for one client request, the endpoint strikes of the read faults its attempts
 // got that another provider may answer: a GraphQL read's fault from an errors document (MAG-5417,
 // rpcInterfaceMessages.ReadFaultInErrorsDocument), and a REST read's 2xx that is not the node's
-// answer, and a redirect the REST sender did not follow (MAG-5254; heldReadFault,
-// routersession.ErrRedirectNotFollowed).
+// answer, and a redirect the REST, JSON-RPC or Tendermint RPC sender did not follow (MAG-5254,
+// MAG-5248; heldReadFault, routersession.ErrRedirectNotFollowed).
 //
 // Such a fault counts toward --bench-after only once another provider has answered the same
 // request: then this provider failed a read another one served, which is what the count is for.
@@ -78,7 +78,7 @@ func readFaultHolderOf(ctx context.Context) *readFaultHolder {
 
 // heldReadFault reports whether a node error result is a read fault a readFaultHolder holds: a GraphQL
 // read's fault from an errors document, or a REST read's 2xx that is not the node's answer
-// (rpcInterfaceMessages.RestMessage.IsNotTheNodesAnswer, MAG-5254). A redirect the REST sender did not
+// (rpcInterfaceMessages.RestMessage.IsNotTheNodesAnswer, MAG-5254). A redirect a sender did not
 // follow is held on the relay's error path instead.
 func heldReadFault(chainMessage chainlib.ChainMessage, result *common.RelayResult) bool {
 	return readFaultInErrorsDocument(chainMessage, result) || restReadNotTheNodesAnswer(chainMessage, result)

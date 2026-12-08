@@ -808,6 +808,11 @@ type RelayResult struct {
 	// check it could not run left nothing to prove the url serves the chain (MAG-5134). Its reply is
 	// served to the caller and never cached, by whichever path writes the cache.
 	FromUnverifiedURL bool
+	// NeverCached — the reply is an answer that must not be written to the cache: a Tendermint
+	// abci_query whose result.response.code is not 0 and that no chain row marks not found or behind
+	// (MAG-5248 item 10). The application said no, which is an answer, but another moment's state may
+	// say yes.
+	NeverCached bool
 	// ReplyCheck is the sender's record that it read Reply.Data for a node error and found none,
 	// so the results manager does not read a multi-megabyte reply a second time (MAG-5810). Set it
 	// with MarkReplyCheckedClean and read it with ReplyCheckedClean; a code path that copies a

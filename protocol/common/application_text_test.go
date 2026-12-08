@@ -39,10 +39,10 @@ func TestApplicationTextTakesNoVerdictAboutTheNode(t *testing.T) {
 
 // The node's own words keep their verdicts: only the application's text is kept from those rows.
 func TestApplicationText_LeavesTheNodesOwnWordsAlone(t *testing.T) {
-	require.Equal(t, RouterErrorNodeRateLimited, ClassifyError(nil, ChainFamilyCosmosSDK, TransportJsonRPC, 200, "rate limit exceeded"))
+	require.Equal(t, RouterErrorNodeSyncing, ClassifyError(nil, ChainFamilyCosmosSDK, TransportJsonRPC, 200, "node is syncing"))
 	require.Equal(t, RouterErrorNodeServerError, ClassifyError(nil, ChainFamilyCosmosSDK, TransportJsonRPC, 200, "all attempts exhausted"))
 	// The prefix counts only where the reader writes it, not quoted inside other text.
-	require.Equal(t, RouterErrorNodeRateLimited, ClassifyError(nil, ChainFamilyCosmosSDK, TransportJsonRPC, 200, "rate limit for abci query failed: code 6"))
+	require.Equal(t, RouterErrorNodeSyncing, ClassifyError(nil, ChainFamilyCosmosSDK, TransportJsonRPC, 200, "node is syncing for abci query failed: code 6"))
 }
 
 func TestABCIQueryFailureMessage(t *testing.T) {

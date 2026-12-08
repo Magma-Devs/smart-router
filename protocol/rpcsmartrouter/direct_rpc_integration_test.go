@@ -237,12 +237,12 @@ func TestDirectRPCRelaySender_EmptyMessageErrorIsNodeError(t *testing.T) {
 	require.NotNil(t, result)
 	require.True(t, result.IsNodeError,
 		"an empty-message error must be a node error: the flag gates the header, the cache write and failover")
-	// -32000 classifies as NODE_SERVER_ERROR by its code, as it would with any message the
-	// registry does not recognise: retryable, and the endpoint's fault.
+	// -32000 with no row is unknown (MAG-5248 items 2 and 3): retried on another provider and not
+	// counted against this one.
 	require.False(t, result.IsNonRetryable, "the relay must be free to fail over to a healthy node")
-	require.True(t, result.IsNodeAtFault, "the node that failed must count against its health")
-	require.True(t, shouldFailSessionForResult(nil, result), "the session must be scored as a failure")
-	require.False(t, relayProvesEndpointHealthy(result), "a failed relay must not reset the endpoint's health")
+	require.False(t, result.IsNodeAtFault, "an unknown reply is not counted against the endpoint's health")
+	require.False(t, shouldFailSessionForResult(nil, result), "nor against its session")
+	require.False(t, relayProvesEndpointHealthy(result), "an error must not reset the endpoint's health")
 }
 
 // TestDirectRPCRelaySender_A429IsNotANodeError pins MAG-3030 at the sender, with the real JSON-RPC
@@ -403,7 +403,8 @@ func TestDirectRPCRelaySender_HTTPStatusPrefixReachesClassifier_MAG1666(t *testi
 	}{
 		// MAG-2771: the node's refusal of the route, retried on another provider.
 		{name: "HTTP 404 → NODE_ENDPOINT_NOT_FOUND (retryable node capability)", statusCode: 404, wantCapability: true},
-		{name: "HTTP 413 → USER_REQUEST_TOO_LARGE (non-retryable)", statusCode: 413, wantNonRetryable: true},
+		// MAG-5248 item 6: a bare 413 is the node's own size limit, cannot serve here.
+		{name: "HTTP 413 → NODE_REFUSED_REQUEST (retryable node capability)", statusCode: 413, wantCapability: true},
 	}
 
 	for _, tt := range tests {
@@ -534,8 +535,9 @@ func TestDirectRPCRelaySender_HTTPStatusOverridesRetryableBodyCode_MAG1870(t *te
 		bodyCode         int // a REGISTERED retryable code in genericErrorMappings[JsonRPC]
 		wantNonRetryable bool
 	}{
-		// The override: a terminal HTTP status beats a retryable body code.
-		{name: "HTTP 413 + body -32603", statusCode: 413, bodyCode: -32603, wantNonRetryable: true},
+		// A 413 was the override's case: a terminal status over a retryable body code. Since MAG-5248
+		// item 6 a 413 is the node's own size limit, retryable, so nothing escalates.
+		{name: "HTTP 413 + body -32603", statusCode: 413, bodyCode: -32603},
 		// MAG-2771: 401, 404 and 405 are the node's refusal and retryable, so nothing escalates
 		// and the request goes to another provider. HTTP 401 was named in the duplicate MAG-1858
 		// and is covered because the same simulator test cluster hits it.

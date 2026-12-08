@@ -75,13 +75,16 @@ Errors returned by the blockchain node itself (not execution/state errors).
 | 2013 | `NODE_RESOURCE_UNAVAILABLE` | Resource exists but unavailable (SubCategoryDataScope) | Yes | JSON-RPC -32002 |
 | 2014 | `NODE_GATEWAY_TIMEOUT` | Gateway timeout (HTTP 504 from provider) | Yes | HTTP 504 |
 | 2015 | `NODE_BAD_GATEWAY` | Bad gateway (HTTP 502 from provider, or a REST read's 2xx that is not JSON on a chain that declares plain_text) | Yes | HTTP 502; a REST read's non-JSON 2xx on a chain that declares `plain_text` (MAG-5254) |
-| 2016 | `NODE_UNAUTHORIZED` | Upstream rejected router credentials (HTTP 401); another provider may serve it (SubCategoryNodeCapability, MAG-2771) | Yes | JSON-RPC and gRPC `HTTPStatusContains(401)`. A REST HTTP 401 is 2018 — see §9 |
-| 2018 | `NODE_ACCESS_DENIED` | Endpoint refused the router itself — credentials, plan or quota, WAF or IP rule, proxy auth, protocol, region. On a REST read, a 401, 402 or 403 whatever the body says (§9.6) | Yes | REST HTTP 401, 402, 403, 407, 426, 451 (a read's 407, 426 and 451 are 2020, §9.6) |
+| 2016 | `NODE_UNAUTHORIZED` | Upstream rejected router credentials (HTTP 401); another provider may serve it (SubCategoryNodeCapability, MAG-2771). On JSON-RPC and Tendermint RPC, a 401 whatever the body says (§13) | Yes | JSON-RPC and gRPC `HTTPStatusContains(401)`. A REST HTTP 401 is 2018 — see §9 |
+| 2018 | `NODE_ACCESS_DENIED` | Endpoint refused the router itself — credentials, plan or quota, WAF or IP rule, proxy auth, protocol, region. On a REST read, a 401, 402 or 403 whatever the body says (§9.6) | Yes | REST HTTP 401, 402, 403, 407, 426, 451 (a read's 407, 426 and 451 are 2020, §9.6); JSON-RPC and Tendermint RPC HTTP 402, 403 whatever the body (§13) |
 | 2017 | `NODE_DATA_NOT_HELD` | Endpoint does not hold the requested data — pruned or never existed (SubCategoryDataScope) | Yes | gRPC 5, gRPC 11 |
 | 2019 | `NODE_ABORTED` | Node aborted the operation. On Sui, the validators' answer to a submitted transaction: consensus rejection, expired status, an input object that does not exist yet, already finalized under other signatures, or another transient processing failure. Sui's own message calls it retriable with another submission, which is the client's call; not evidence against the endpoint, so not scored. CometBFT's `broadcast_tx_commit` answers the same kind with -32603 "timed out waiting for tx to be included in a block": the transaction passed CheckTx and may still land (MAG-5325) | No | gRPC 10; CometBFT -32603 commit timeout |
-| 2020 | `NODE_UNRECOGNIZED_ERROR` | An error the router has no row for. On GraphQL (MAG-5121): an error with no code or an unknown code inside a 200, or a 4xx status GraphQL's status table does not name (400, 409, 410, 413, 415, 422, ...). On Tron (MAG-5449): a java-tron servlet error whose exception class no Tron row names, and GetBlockServlet's `id must be legal block hash.` (§9.4). On a REST read (MAG-5254, §9.6): a bare 409, a 407, 426 or 451, a 4xx no status row names, and any reply no row reads. The router cannot tell whose mistake it is, so it asks another provider and does not blame this one; when every provider says the same, a provider's reply is served as is | Yes | GraphQL; REST read; Tron servlet error |
-| 2021 | `NODE_URL_REFUSED` | GraphQL (MAG-5121): HTTP 404, 405 or a redirect on GraphQL's one url. REST (MAG-5254, §9.6): a redirect the router does not follow, a read's off its configured site and any a write gets; the attempt gets no answer, and the client's reply is the router's own 502. Says the configured url is wrong, so every request to it fails the same way: retried and blamed on the endpoint (on REST, once another provider answered the same request) | Yes | HTTP 404, 405, 3xx (GraphQL); 1xx, 3xx not followed (REST) |
-| 2022 | `NODE_UNLISTED_SERVER_ERROR` | REST (MAG-5490): a 5xx no status row names. A provider fault: retried and blamed. May have reached the node, like a 502 or 504. A body a chain's own row reads is the node's answer instead, with that row's verdict (§9.2) | Yes | HTTP 505–511, 528, 529, 531–599 (REST) |
+| 2020 | `NODE_UNRECOGNIZED_ERROR` | An error the router has no row for. On GraphQL (MAG-5121): an error with no code or an unknown code inside a 200, or a 4xx status GraphQL's status table does not name (400, 409, 410, 413, 415, 422, ...). On Tron (MAG-5449): a java-tron servlet error whose exception class no Tron row names, and GetBlockServlet's `id must be legal block hash.` (§9.4). On a REST read (MAG-5254, §9.6): a bare 409, a 407, 426 or 451, a 4xx no status row names, and any reply no row reads. On JSON-RPC and Tendermint RPC (MAG-5248, §13): an error no row reads under a 2xx, and a bare 409 or a 4xx no status row names. The router cannot tell whose mistake it is, so it asks another provider and does not blame this one; when every provider says the same, a provider's reply is served as is | Yes | GraphQL; REST read; Tron servlet error; JSON-RPC |
+| 2021 | `NODE_URL_REFUSED` | GraphQL (MAG-5121): HTTP 404, 405 or a redirect on GraphQL's one url. REST (MAG-5254, §9.6): a redirect the router does not follow, a read's off its configured site and any a write gets. JSON-RPC and Tendermint RPC (MAG-5248, §13): any redirect, none is followed; the attempt gets no answer, and the client's reply is the router's own 502. Says the configured url is wrong, so every request to it fails the same way: retried and blamed on the endpoint (on REST, once another provider answered the same request) | Yes | HTTP 404, 405, 3xx (GraphQL); 1xx, 3xx not followed (REST) |
+| 2022 | `NODE_UNLISTED_SERVER_ERROR` | REST (MAG-5490) and JSON-RPC (MAG-5248, §13; the Cloudflare 520-530 rows are not read there): a 5xx no status row names. A provider fault: retried and blamed. May have reached the node, like a 502 or 504. A body a chain's own row reads is the node's answer instead, with that row's verdict (§9.2) | Yes | HTTP 505–511, 528, 529, 531–599 (REST) |
+| 2026 | `NODE_REFUSED_REQUEST` | JSON-RPC and Tendermint RPC (MAG-5248, §13): a node's -32600 to a request the router sent well-formed, and a bare HTTP 413 (the node's own size limit). Cannot serve here (C3): retried on another provider and not blamed (SubCategoryNodeCapability). A write copy keeps the forwarding of 4002 and 4006 | Yes | JSON-RPC -32600; JSON-RPC HTTP 413 |
+| 2027 | `NODE_PARSE_ERROR` | JSON-RPC and Tendermint RPC (MAG-5248, §13): a node's -32700 to a request the router had parsed as valid JSON. The node failed to read valid bytes (C5): retried and blamed | Yes | JSON-RPC -32700 |
+| 2028 | `NODE_MALFORMED_REPLY` | JSON-RPC and Tendermint RPC (MAG-5248, §13): a 2xx that holds no JSON-RPC reply to a request owed one (empty, `{}`, neither result nor error), or a batch reply whose element count or ids are not the batch's. No answer came (C5): retried and blamed. May have reached the node | Yes | the JSON-RPC sender's reply check |
 | 2025 | `NODE_HTTP2_RATE_LIMITED` | JSON-RPC and REST (MAG-5487): the server asked the router to slow down at the HTTP/2 layer on a stream it had received, a stream reset with ENHANCE_YOUR_CALM or a GOAWAY with it that closed the connection while the stream was in flight (SubCategoryRateLimit). Held off and not scored, as 2005 is. May have reached the node, so a write cut off this way is unclear. A GOAWAY for a stream the server never received is 2005. Read from the transport's error only, never from a node's reply. gRPC reads the same frame as the node's status, 2005 (MAG-5865) | Yes | Go's HTTP/2 transport: `stream error: ...; ENHANCE_YOUR_CALM`, `server sent GOAWAY and closed the connection; ... ErrCode=ENHANCE_YOUR_CALM` |
 | 2023 | `NODE_SUBSCRIPTION_LIMIT` | WebSocket subscribe: the connection already holds as many subscriptions as the node allows one client, or already holds this one. The router puts many clients' subscriptions on one upstream connection, so CometBFT's default of 5 per client is routine. The node's truthful limit: neither scored nor held off | Yes | CometBFT -32603 `max_subscriptions_per_client N reached`, `already subscribed` (the whole data); `broadcast_tx_commit` refuses with the first before it sends the transaction, also under a GET URI request's 500 |
 | 2024 | `NODE_SUBSCRIPTION_CAPACITY` | WebSocket subscribe: the node serves as many subscribing clients as it allows, and refuses the next on any connection. Not the endpoint failing, so not scored; and it says nothing of the node's other requests, so no rate limit, which would hold the url off for its relays and its chain tracker's poll. The WebSocket manager holds the url off for subscriptions alone | Yes | CometBFT -32603 `max_subscription_clients N reached` (the whole data); `broadcast_tx_commit` refuses with it before it sends the transaction, also under a GET URI request's 500, and such a relay is neither scored nor held off |
@@ -192,12 +195,12 @@ Layer D codes are non-retryable but charge **normal CU** — the provider does r
 
 | Code | Name | Description | Retryable | Standard Code |
 |------|------|-------------|-----------|---------------|
-| 4001 | `USER_PARSE_ERROR` | Invalid JSON in request | No | JSON-RPC -32700 |
-| 4002 | `USER_INVALID_REQUEST` | Request is not a valid JSON-RPC/REST/gRPC object | No | JSON-RPC -32600 |
+| 4001 | `USER_PARSE_ERROR` | Invalid JSON in request | No | A java-tron servlet parse error (§9.4). A node's JSON-RPC -32700 is 2027 since MAG-5248 |
+| 4002 | `USER_INVALID_REQUEST` | Request is not a valid JSON-RPC/REST/gRPC object | No | REST HTTP 400 and kin. A node's JSON-RPC -32600 is 2026 since MAG-5248 |
 | 4003 | `USER_INVALID_PARAMS` | Invalid method parameters | No | JSON-RPC -32602 |
 | 4004 | `USER_INVALID_BLOCK_FORMAT` | Invalid block number format (e.g., non-hex) | No | MessageContains("hex string without 0x prefix" / "invalid block number" / "invalid block hash") |
 | 4005 | `USER_INVALID_ADDRESS` | Invalid address format | No | MessageContains("bad address checksum" / "invalid address") |
-| 4006 | `USER_REQUEST_TOO_LARGE` | Request body exceeds size limit | No | HTTP 413 |
+| 4006 | `USER_REQUEST_TOO_LARGE` | Request body exceeds size limit | No | REST HTTP 413. A JSON-RPC 413 is 2026 since MAG-5248 |
 | 4007 | `USER_INVALID_HEX` | Invalid hex encoding | No | MessageContains("hex string has odd length" / "invalid hex") |
 
 ---
@@ -1409,3 +1412,36 @@ MAG-5601): with a bundle every chain's section is the bundled one, whatever `--u
 its apis came from; a router without a bundle (outside its image) counts its sources' rows and never
 uses them, and its boot warns when the stage is past `shadow`. The family tables stay in code at every stage; they go in the release
 after `all` passes its canary.
+
+## 13. JSON-RPC and Tendermint RPC replies, in the chapter's order (MAG-5248)
+
+Rulebook Part IV, sections 3.1 to 3.6 and Appendix F row F2. The rows still decide what they read;
+`common.JSONRPCReplyVerdict` puts the chapter's order around them, in the JSON-RPC sender and in the
+results manager alike, and the prediction tools read it through `common.JSONRPCReplyOnTop`.
+
+| Reply | Verdict | Retried | Blamed |
+| --- | --- | --- | --- |
+| 401 / 402 / 403, whatever the body (also ahead of spec rows, `ClassifyPrefix`) | 2016 / 2018, refuses us (C6) | yes | no |
+| An error no row reads, under a 2xx (an unmatched -32000, any unknown code) | 2020, unknown | yes | no |
+| An error no row reads, under any other status | the status rows below | | |
+| A node's -32700 | 2027 (C5) | yes | yes |
+| A node's -32600 | 2026 (C3) | yes | no |
+| A chain row's verdict inside a 5xx (family rows, spec rows) | the row's, for the retry too | by the verdict | by the verdict |
+| A bare 400, 404, 405, 409 (no chain row), 413, 501 and any other 4xx | 2020 / 2009 / 2010 / 2026 / 2008 (C3) | yes | no |
+| A bare 408, 500, 502, 503, 504 and any other 5xx | 2006 / 2003 / 2015 / 2006 / 2014 / 2022 (C5) | yes | yes |
+| A 2xx with no JSON-RPC reply to a request with an id (empty, `{}`, no result and no error) | 2028 (C5) | yes | yes |
+| A batch reply whose count or ids are not the batch's (ids checked where the reply carries them) | 2028 (C5) | as a batch is | yes |
+| Any redirect: none is followed on a relay, a check or a poll | 2021, no answer | yes | yes, once another provider answered |
+| A Tendermint `abci_query` with `result.response.code` not 0 and no chain row marking it not found or behind | an answer (C1), never cached | no | no |
+
+Removed vendor rows (decided 12 Nov, section 3.3; updated 15 Nov): Alchemy's -32600 "unsupported
+method", QuickNode's "blocked method", the 429 a gateway mirrors into a body's code (MAG-4165),
+Tatum's "pending state is not supported", the generic "... is not available", the "rate limit" and
+"too many requests" wording rows (Tatum's -16429 under 200 among what they caught: now unknown, not
+held off), and, on JSON-RPC only, the Cloudflare 520 to 530 rows. A rate limit is read by the 429
+status and by a provider's own code and sentence together (proxyd, Ankr, QuickNode's -32007). -32005's
+two meanings stay with their own ticket (4410).
+
+A write's outcome keeps its direction: 401, 402 and 403 were refused by status already; 2026 keeps
+the forwarding of 4002 and 4006; a node's -32700 under a non-2xx no longer forwards (a fault is never a
+write's answer), so such a copy may have run; under a 2xx a write keeps main's handling.

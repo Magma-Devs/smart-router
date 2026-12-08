@@ -630,13 +630,15 @@ var genericErrorMappings = map[TransportType][]errorMapping{
 
 		// Standard JSON-RPC 2.0 codes
 		{CodeEquals(-32601), RouterErrorNodeMethodNotFound},
-		{CodeEquals(-32700), RouterErrorUserParseError},
-		// Alchemy refuses a method it does not serve with -32600 "Unsupported method: <m> on
-		// <NETWORK>", not -32601. That is the node describing its own surface, not a malformed
-		// request, so it must reach a peer that may serve the method instead of being returned.
-		// Scoped to -32600 so the phrase in a revert or other error body is not read as one.
-		{CodeAndMessage(-32600, "unsupported method"), RouterErrorNodeMethodNotSupported},
-		{CodeEquals(-32600), RouterErrorUserInvalidRequest},
+		// -32700 and -32600 from a node are not the caller's mistake (rulebook Part IV, Appendix C row
+		// 13; MAG-5248 item 4). The router parsed the request and checked its shape before sending
+		// it, so a node that cannot parse it failed (C5), and one that calls it invalid cannot serve
+		// it here (C3): either way another provider is asked. A vendor's -32600 for a method it does
+		// not serve (Alchemy's "Unsupported method: <m> on <NETWORK>") needs no row of its own any
+		// more: every -32600 is now what that row made it, a node's refusal another provider may not
+		// share.
+		{CodeEquals(-32700), RouterErrorNodeParseError},
+		{CodeEquals(-32600), RouterErrorNodeRefusedRequest},
 		{CodeEquals(-32602), RouterErrorUserInvalidParams},
 		// CometBFT's -32603 "Internal error", by the reason in its data (MAG-5325; cometbft v0.38
 		// mempool/errors.go, rpc/core). None is the endpoint failing: the transaction is a
@@ -748,31 +750,21 @@ var genericErrorMappings = map[TransportType][]errorMapping{
 		// "method" to appear alongside the trigger phrase.
 		{MessageContains("method not found"), RouterErrorNodeMethodNotFound},
 		{MessageContains("method not supported"), RouterErrorNodeMethodNotSupported},
-		// A node that does not serve pending state answers a call tagged "pending" with this (Tatum on
-		// Hoodi, eth_call; MAG-5021). The method is on its surface and the block tag is not, so
-		// it is "can't serve here", the verdict Sui's FEATURE_UNAVAILABLE gets: a peer is asked and
-		// the endpoint is not blamed. Under the -32000 catch-all it was NODE_SERVER_ERROR, at fault,
-		// and those calls alone switched the URL off for every method. Matched on the text because
-		// the code says nothing here; the whole phrase is the scope, so no "method" word is needed.
-		// Not geth's "pending state is not available": that node serves pending and has none yet.
-		{MessageContains("pending state is not supported"), RouterErrorNodeMethodNotSupported},
+		// A vendor's own wording decides nothing outside a chain row (MAG-5248, decided 12 Nov). Two
+		// rows were removed here once an error no row reads stopped counting against the provider
+		// (items 2 and 3): Tatum's "pending state is not supported" (MAG-5021) and the generic
+		// "<method|rpc|endpoint|api> ... is not available". Without a row each is unknown: asked of
+		// another provider and not held against this one, which is what the rows were for.
 		{MessageContains("unknown method"), RouterErrorNodeMethodNotFound},
 		{MessageContains("method does not exist"), RouterErrorNodeMethodNotFound},
 		{MessageRegex(`(?i)method .* does not exist`), RouterErrorNodeMethodNotFound},
-		// "<keyword> ... is not available" — require a method/rpc/endpoint/api keyword
-		// in the same clause so chain-native messages like Solana's "Block is not
-		// available for slot N" or generic "data is not available for block" don't
-		// get pinned as unsupported method.
-		{MessageRegex(`(?i)\b(?:method|rpc|endpoint|api)\b[^,;.]*\bis not available\b`), RouterErrorNodeMethodNotSupported},
 		// "invalid method" — match only when the phrase is terminal, quoted, or
 		// followed by "name"/colon. This rejects "invalid method argument",
 		// "invalid method parameters", "invalid method signature", etc., which
 		// would otherwise send a user-input error to another provider.
 		{MessageRegex(`(?i)invalid method(?:\s*$|\s*[:'"]|\s+name\b)`), RouterErrorNodeMethodNotFound},
-		// Provider-disabled methods (e.g. QuickNode paid tier). Require "method"
-		// or "rpc" near the "blocked" token so unrelated firewall/proxy messages
-		// ("blocked external request") aren't misclassified.
-		{MessageRegex(`(?i)blocked[^,]*\b(?:method|rpc)\b|(?i)\b(?:method|rpc)\b[^,]*\bblocked\b`), RouterErrorNodeMethodNotSupported},
+		// QuickNode's "blocked method" row is gone with the -32000 catch-all (MAG-5248 vendor rows,
+		// item 2): its words fall to unknown, retried and not blamed.
 
 		// --- User input validation (Layer D) ---
 		// These must be ordered BEFORE the broader chain-transaction matchers so
@@ -796,24 +788,22 @@ var genericErrorMappings = map[TransportType][]errorMapping{
 		{MessageContains("hex string has odd length"), RouterErrorUserInvalidHex}, // Geth
 		{MessageContains("invalid hex"), RouterErrorUserInvalidHex},
 
-		// Rate limiting. The two wording rows, "rate limit" and "too many requests" anywhere in a
-		// node's message on every chain, stay until the release that ships MAG-5248 items 2 and 3, so
-		// a vendor that words its rate limit so and has no row of its own is not scored or blamed for
-		// it in the meantime (MAG-5487). A node's "enhance_your_calm" is no rate limit: that HTTP/2
-		// signal is the transport's, read by the connection rows (stringConnectionFallbacks).
-		{MessageContains("rate limit"), RouterErrorNodeRateLimited},
-		// A 429 a gateway mirrors into the error body — of a 200, or of a reply on an open
-		// WebSocket connection, where no HTTP status reaches the transport layer. JSON-RPC's
-		// standard codes are negative and no chain this router serves defines 429, so the code
-		// is that mirror; "Too Many Requests" is its reason phrase (MAG-4165).
-		{CodeEquals(429), RouterErrorNodeRateLimited},
-		{MessageContains("too many requests"), RouterErrorNodeRateLimited},
+		// Rate limiting. A rate limit is read by the HTTP status (429, the prefix ahead of every row)
+		// and by a provider's own code and sentence together (the rows below). The wording rows,
+		// "rate limit" and "too many requests" anywhere in a node's message on every chain, and the
+		// 429 a gateway mirrors into a body's code (MAG-4165), are gone (MAG-5248 vendor rows, decided
+		// 12 Nov; Part I R-0.2): a vendor's words decide nothing outside a chain row, and since items 2
+		// and 3 an error no row reads is unknown, retried on another provider, not held against this
+		// one and not paused. Tatum's -16429 "Too many requests to upstream" under HTTP 200 is such an
+		// error (Omer, 15 Nov). A node's "enhance_your_calm" is no rate limit: that HTTP/2 signal is
+		// the transport's, read by the connection rows (stringConnectionFallbacks).
+		//
 		// proxyd, the gateway in front of many public OP-stack and Base endpoints, refuses a caller
 		// over its limit with -32016 "over rate limit" or -32017 "sender is over rate limit" inside
 		// an HTTP 200, also as a batch element or a WebSocket message, where no code reaches the
 		// classifier. Its own sentence, anchored at the start and read on EVM chains only, since
-		// Solana owns -32016 (MAG-5487). The wording rows above read it first while they stand; this
-		// row, and Ankr's below, decide once they go (MAG-5248).
+		// Solana owns -32016 (MAG-5487). With the wording rows gone (MAG-5248), this row and Ankr's
+		// below decide.
 		{onlyOn(MessageRegex(`^(?:HTTP \d+: )?(?:sender is )?over rate limit\b`), ChainFamilyEVM), RouterErrorNodeRateLimited},
 		// Providers that refuse a caller over its limit inside an HTTP 200 under a code of their own,
 		// read by the code and the provider's own sentence together, so neither decides alone
@@ -911,11 +901,10 @@ var genericErrorMappings = map[TransportType][]errorMapping{
 
 		// Node server/generic errors — broadest matchers last
 		{MessageContains("all attempts exhausted"), RouterErrorNodeServerError},
-		// -32000 is the EVM node software's server error. Another chain's node gives it meanings of
-		// its own, which that chain's rows read. One no row reads is unknown there: retried and not
-		// blamed under a 2xx, and read by its status under any other (MAG-5248 items 2 and 3,
-		// MAG-5489).
-		{onlyWhereEVMJSONRPC(CodeEquals(-32000)), RouterErrorNodeServerError},
+		// -32000 has no row of its own (MAG-5248 item 2, MAG-5489): it is the EVM node software's
+		// catch-all and other chains' nodes give it meanings of their own, which a chain's rows read.
+		// One no row reads is unknown: under a 2xx, asked of another provider and not held against
+		// this one (JSONRPCReplyVerdict); under any other status, decided by the status rows below.
 
 		// HTTP status matchers are appended by init() via httpStatusMessageMappings()
 	},
@@ -1142,6 +1131,40 @@ var httpStatusRows = []struct {
 	{530, RouterErrorNodeServerError, RouterErrorNodeServerError},       // Origin DNS error
 }
 
+// jsonRPCStatusMessageMappings are the JSON-RPC table's status rows, read after every code and text
+// row, so a status decides a reply that carries no JSON-RPC error a row reads (rulebook Part IV,
+// 3.1 and Appendix C row 15; MAG-5248 item 6):
+//   - 401, 402 and 403: the provider refuses the router (C6), as on REST. JSONRPCReplyVerdict
+//     applies the same verdict whatever the body says (item 1);
+//   - 408: the provider gave up waiting for the request (C5), as on REST;
+//   - 409 with no chain row, and a bare 413 (the node's own size limit): cannot serve here (C3),
+//     NODE_UNRECOGNIZED_ERROR and NODE_REFUSED_REQUEST;
+//   - the shared rows (404, 405, 429, 500 to 504), as before. The Cloudflare 520 to 530 rows are not
+//     read on JSON-RPC (MAG-5248 vendor rows): every 5xx is read by its class below;
+//   - any other 4xx: cannot serve here (C3), retried and not blamed (NODE_UNRECOGNIZED_ERROR);
+//   - any other 5xx: a provider fault (C5), retried and blamed (NODE_UNLISTED_SERVER_ERROR).
+//
+// REST and gRPC keep the shared rows as they are.
+func jsonRPCStatusMessageMappings() []errorMapping {
+	mappings := []errorMapping{
+		{HTTPStatusContains(402), RouterErrorNodeAccessDenied},
+		{HTTPStatusContains(403), RouterErrorNodeAccessDenied},
+		{HTTPStatusContains(408), RouterErrorNodeServiceUnavailable},
+		{HTTPStatusContains(409), RouterErrorNodeUnrecognizedError},
+		{HTTPStatusContains(413), RouterErrorNodeRefusedRequest},
+	}
+	for _, row := range httpStatusRows {
+		if row.status >= 520 && row.status <= 530 {
+			continue
+		}
+		mappings = append(mappings, errorMapping{HTTPStatusContains(row.status), row.byMessage})
+	}
+	return append(mappings,
+		errorMapping{HTTPStatusInRange(400, 499), RouterErrorNodeUnrecognizedError},
+		errorMapping{HTTPStatusInRange(500, 599), RouterErrorNodeUnlistedServerError},
+	)
+}
+
 // httpStatusCodeMappings returns CodeEquals matchers for common HTTP error status codes.
 // These are used for REST transport where the error code is the HTTP status code itself.
 func httpStatusCodeMappings() []errorMapping {
@@ -1174,8 +1197,9 @@ func init() {
 	genericErrorMappings[TransportGRPC] = slices.Concat(cosmosTxRefusalRows, genericErrorMappings[TransportGRPC])
 	genericErrorMappings[TransportREST] = slices.Concat(restRefusalRows, genericErrorMappings[TransportREST])
 
-	// Append shared HTTP status message matchers to JSON-RPC transport
-	genericErrorMappings[TransportJsonRPC] = append(genericErrorMappings[TransportJsonRPC], httpStatusMessageMappings()...)
+	// JSON-RPC's status rows: a status the JSON-RPC sender wrote ahead of a reply's text ("HTTP 403:
+	// …") decides what no code or text row above read (jsonRPCStatusMessageMappings, MAG-5248).
+	genericErrorMappings[TransportJsonRPC] = append(genericErrorMappings[TransportJsonRPC], jsonRPCStatusMessageMappings()...)
 
 	// Append both CodeEquals and HTTPStatusContains matchers to REST transport, with a 5xx no
 	// status row names between them: every 5xx but 501 is a provider fault (rulebook Part V 3.1 P8),
@@ -1384,6 +1408,31 @@ func ApiInterfaceToTransport(apiInterface string) TransportType {
 // JSON-RPC reads the EVM node software's rows.
 func ClassifyError(connectionError *RouterError, chainFamily ChainFamily, transport TransportType, errorCode int, errorMessage string) *RouterError {
 	return ClassifyErrorIn(connectionError, FamilyScope(chainFamily), transport, errorCode, errorMessage)
+}
+
+// ChainRowVerdictIn is the verdict the chain's own family rows give an error's code and message (the
+// XRP rows that come first, then the family's Tier-2 table, as ClassifyErrorIn reads them), or nil
+// when none of them reads it. A verdict a chain row gave decides a JSON-RPC 5xx's retry by its body
+// (MAG-5248 item 5), where a generic row's verdict read from the body does not.
+func ChainRowVerdictIn(scope ChainScope, errorCode int, errorMessage string) *RouterError {
+	loweredMessage := strings.ToLower(errorMessage)
+	if scope.Family == ChainFamilyXRP {
+		for _, mapping := range xrpFirstRows {
+			if matchMapping(mapping.Matcher, errorCode, errorMessage, loweredMessage) {
+				return mapping.RouterError
+			}
+		}
+	}
+	fromApplication := applicationText(errorMessage)
+	for _, mapping := range chainErrorMappings[scope.Family] {
+		if fromApplication && speaksForTheNode(mapping.RouterError) {
+			continue
+		}
+		if matchMapping(mapping.Matcher, errorCode, errorMessage, loweredMessage) {
+			return mapping.RouterError
+		}
+	}
+	return nil
 }
 
 // ClassifyErrorIn classifies an error into a RouterError for internal use (logging, metrics, endpoint health).

@@ -555,6 +555,11 @@ func (ecf *EndpointPoller) sendRawRequest(ctx context.Context, requestData []byt
 		// lookup left on the node, where a customer's request asks again (MAG-5134).
 		ctx = routersession.WithBackgroundLookup(ctx)
 	}
+	// A JSON-RPC or Tendermint RPC poll follows no redirect, as the url's relays do not (MAG-5248
+	// item 7), so a url that redirects fails its polls as it fails every relay.
+	if ecf.apiInterface == spectypes.APIInterfaceJsonRPC || ecf.apiInterface == spectypes.APIInterfaceTendermintRPC {
+		ctx = routersession.WithRedirectPolicy(ctx, routersession.RedirectsNever, "")
+	}
 	response, err := ecf.directConnection.SendRequest(ctx, requestData, headers)
 	if err != nil {
 		return nil, err

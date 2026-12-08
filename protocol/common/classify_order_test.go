@@ -64,8 +64,9 @@ func TestClassificationOrder(t *testing.T) {
 		{name: "a gateway's 429 inside a gRPC status (D12)", tag: "rulebook", record: grpc(429, 14, gateway(429)), stage: StageStatus, want: RouterErrorNodeRateLimited},
 		// The rulebook's C6 by status: a REST read's 401, 402 or 403 is the provider refusing the
 		// router, whatever the body (MAG-5254 item 3), ahead of the chain's spec rows too. A write's
-		// copy keeps the rows' reading, the write outcome's to read. gRPC's is MAG-5132's and
-		// JSON-RPC's MAG-5248 item 1's; until then the rows read those, text first, as on main.
+		// copy keeps the rows' reading, the write outcome's to read. JSON-RPC's and Tendermint RPC's
+		// are the same on reads and writes (MAG-5248 item 1). gRPC's is MAG-5132's; until then the rows
+		// read those, text first, as on main.
 		{name: "REST 401 with family text", tag: "MAG-5254 item 3: C6 by status", record: rest(401, "route not found"), ctx: restRead, stage: StageStatus, want: RouterErrorNodeAccessDenied},
 		{name: "REST 402 with family text", tag: "MAG-5254 item 3: C6 by status", record: rest(402, "route not found"), ctx: restRead, stage: StageStatus, want: RouterErrorNodeAccessDenied},
 		{name: "REST 402 with no family text", tag: "MAG-5254 item 3: C6 by status", record: rest(402, "payment required"), ctx: restRead, stage: StageStatus, want: RouterErrorNodeAccessDenied},
@@ -73,16 +74,24 @@ func TestClassificationOrder(t *testing.T) {
 		{name: "REST 403 beats a spec row that reads its body", tag: "MAG-5254 item 3: C6 by status", policy: policyOf(nil, `{"id":"x.forbidden","interface":"rest","contains":"forbidden","class":"C2"}`), record: rest(403, "forbidden"), ctx: restRead, stage: StageStatus, want: RouterErrorNodeAccessDenied},
 		{name: "a REST write's 403 with family text is the rows'", tag: "MAG-5254 item 3: reads only", record: rest(403, "endpoint not found"), ctx: ReplyContext{Method: "POST /txs", IsWrite: true}, stage: StageRouterRows, want: RouterErrorNodeEndpointNotFound},
 		{name: "an unlisted REST broadcast's 403 with family text is the rows'", tag: "MAG-5254 item 3: a broadcast is no read", record: rest(403, "endpoint not found"), ctx: ReplyContext{Method: "POST /cosmos/tx/v1beta1/txs"}, stage: StageRouterRows, want: RouterErrorNodeEndpointNotFound},
+		{name: "JSON-RPC 403 with a rate-limit body", tag: "MAG-5248 item 1: C6 by status", record: jsonrpc(403, "-32000", "rate limit exceeded"), stage: StageStatus, want: RouterErrorNodeAccessDenied},
+		{name: "JSON-RPC 401 with a method-not-found body", tag: "MAG-5248 item 1: C6 by status", record: jsonrpc(401, "-32601", "method not found"), stage: StageStatus, want: RouterErrorNodeUnauthorized},
+		{name: "a JSON-RPC write's 402", tag: "MAG-5248 item 1: C6 by status, writes too", record: jsonrpc(402, "", "payment required"), ctx: write, stage: StageStatus, want: RouterErrorNodeAccessDenied},
+		{name: "Tendermint 403 beats a spec row that reads its body", tag: "MAG-5248 item 1: C6 by status", policy: policyOf(nil, `{"id":"x.forbidden","interface":"tendermintrpc","contains":"forbidden","class":"C2"}`), record: ErrorRecord{Interface: spectypes.APIInterfaceTendermintRPC, Status: 403, Text: "forbidden"}, stage: StageStatus, want: RouterErrorNodeAccessDenied},
 		{name: "gRPC PERMISSION_DENIED with a rate-limit text", tag: "MAG-5132: C6 by status", record: grpc(7, 7, "rate limit exceeded for this key"), stage: StageRouterRows, want: RouterErrorNodeRateLimited},
 		{name: "gRPC UNAUTHENTICATED", tag: "MAG-5132: C6 by status", record: grpc(16, 16, "missing api key"), stage: StageRouterRows, want: RouterErrorUnknown},
 		{name: "a gateway's 402 inside a gRPC status (D12)", tag: "MAG-5132: C6 by status", record: grpc(402, 2, gateway(402)), stage: StageRouterRows, want: RouterErrorUnknown},
 		// Step 4: a well-formed error through rows, whatever the status.
 		{name: "a well-formed JSON-RPC error under HTTP 500 takes its code row", tag: "rulebook", record: jsonrpc(500, "-32601", "the method eth_foo does not exist/is not available"), stage: StageRouterRows, want: RouterErrorNodeMethodNotFound},
-		{name: "200 with an unmatched -32000", tag: "MAG-5248 items 2 and 6: unknown (the -32000 catch-all row reads it today)", record: jsonrpc(200, "-32000", "odd"), stage: StageRouterRows, want: RouterErrorNodeServerError},
-		{name: "a 2xx with a 429 code", tag: "MAG-5248: unknown (the MAG-4165 mirror row reads it today)", record: jsonrpc(200, "429", "odd"), stage: StageRouterRows, want: RouterErrorNodeRateLimited},
+		{name: "200 with an unmatched -32000", tag: "MAG-5248 items 2 and 3: unknown, which JSONRPCReplyVerdict reads on top as NODE_UNRECOGNIZED_ERROR", record: jsonrpc(200, "-32000", "odd"), stage: StageRouterRows, want: RouterErrorUnknown},
+		{name: "a 2xx with a 429 code", tag: "MAG-5248 vendor rows: unknown (the MAG-4165 mirror row is gone)", record: jsonrpc(200, "429", "odd"), stage: StageRouterRows, want: RouterErrorUnknown},
 		// Step 6: the bare status, which the transport tables' status rows give today.
-		{name: "522 with an unmatched JSON-RPC body", tag: "rulebook", record: jsonrpc(522, "-32099", "odd"), stage: StageRouterRows, want: RouterErrorNodeGatewayTimeout},
-		{name: "400 with an unmatched body on JSON-RPC", tag: "MAG-5248: C3", record: jsonrpc(400, "-32099", "odd"), stage: StageRouterRows, want: RouterErrorUnknown},
+		{name: "522 with an unmatched JSON-RPC body", tag: "MAG-5248 item 6: every 5xx by its class (the Cloudflare rows are not read on JSON-RPC)", record: jsonrpc(522, "-32099", "odd"), stage: StageRouterRows, want: RouterErrorNodeUnlistedServerError},
+		{name: "400 with an unmatched body on JSON-RPC", tag: "MAG-5248 item 6: C3", record: jsonrpc(400, "-32099", "odd"), stage: StageRouterRows, want: RouterErrorNodeUnrecognizedError},
+		{name: "409 with an unmatched body on JSON-RPC", tag: "MAG-5248 item 6: no chain row, C3", record: jsonrpc(409, "", "conflict"), stage: StageRouterRows, want: RouterErrorNodeUnrecognizedError},
+		{name: "a bare 413 on JSON-RPC", tag: "MAG-5248 item 6: C3", record: jsonrpc(413, "", "request entity too large"), stage: StageRouterRows, want: RouterErrorNodeRefusedRequest},
+		{name: "a bare 408 on JSON-RPC", tag: "MAG-5248 item 6: C5", record: jsonrpc(408, "", "request timeout"), stage: StageRouterRows, want: RouterErrorNodeServiceUnavailable},
+		{name: "a bare 505 on JSON-RPC", tag: "MAG-5248 item 6: C5", record: jsonrpc(505, "", "http version not supported"), stage: StageRouterRows, want: RouterErrorNodeUnlistedServerError},
 		{name: "400 with an unmatched body on REST", tag: "rulebook", record: rest(400, "odd"), stage: StageRouterRows, want: RouterErrorUserInvalidRequest},
 		{name: "400 with an unmatched body on GraphQL", tag: "MAG-5121: C3 (the REST fold's 400 row reads it today)", record: ErrorRecord{Interface: spectypes.APIInterfaceGraphQL, Status: 400, Text: "odd"}, stage: StageRouterRows, want: RouterErrorUserInvalidRequest},
 		// The status is the record's status, never a number in the text: the HTTPStatusContains rows

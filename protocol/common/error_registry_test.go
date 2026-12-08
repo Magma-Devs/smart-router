@@ -478,19 +478,22 @@ func TestClassifyError_LayerDCodesHaveMatchers(t *testing.T) {
 	// message) that should classify to it. Extending this list is the
 	// "contract" for adding a new Layer D error.
 	probes := map[uint32]struct {
+		family    ChainFamily
 		transport TransportType
 		code      int
 		msg       string
 	}{
-		4001: {TransportJsonRPC, -32700, ""},                        // USER_PARSE_ERROR
-		4002: {TransportJsonRPC, -32600, ""},                        // USER_INVALID_REQUEST
-		4003: {TransportJsonRPC, -32602, ""},                        // USER_INVALID_PARAMS
-		4004: {TransportJsonRPC, 0, "hex string without 0x prefix"}, // USER_INVALID_BLOCK_FORMAT
-		4005: {TransportJsonRPC, 0, "bad address checksum"},         // USER_INVALID_ADDRESS
+		// A node's -32700 and -32600 are not the caller's (MAG-5248 item 4): USER_PARSE_ERROR is
+		// java-tron's servlet parse error, and USER_INVALID_REQUEST a REST 400.
+		4001: {ChainFamilyTron, TransportREST, 0, "class org.tron.json.JSONException : bad json"}, // USER_PARSE_ERROR
+		4002: {ChainFamilyEVM, TransportREST, 400, ""},                                            // USER_INVALID_REQUEST
+		4003: {ChainFamilyEVM, TransportJsonRPC, -32602, ""},                                      // USER_INVALID_PARAMS
+		4004: {ChainFamilyEVM, TransportJsonRPC, 0, "hex string without 0x prefix"},               // USER_INVALID_BLOCK_FORMAT
+		4005: {ChainFamilyEVM, TransportJsonRPC, 0, "bad address checksum"},                       // USER_INVALID_ADDRESS
 		// 4006 is only wired on REST transport (HTTP 413 status code),
 		// so probe with REST rather than JSON-RPC.
-		4006: {TransportREST, 413, ""},                           // USER_REQUEST_TOO_LARGE
-		4007: {TransportJsonRPC, 0, "hex string has odd length"}, // USER_INVALID_HEX
+		4006: {ChainFamilyEVM, TransportREST, 413, ""},                           // USER_REQUEST_TOO_LARGE
+		4007: {ChainFamilyEVM, TransportJsonRPC, 0, "hex string has odd length"}, // USER_INVALID_HEX
 	}
 
 	for code, le := range errorRegistry {
@@ -502,7 +505,7 @@ func TestClassifyError_LayerDCodesHaveMatchers(t *testing.T) {
 			"Layer D code %d (%s) has no probe in TestClassifyError_LayerDCodesHaveMatchers — "+
 				"either wire a matcher and add a probe, or delete the code",
 			code, le.Name)
-		result := ClassifyError(nil, ChainFamilyEVM, probe.transport, probe.code, probe.msg)
+		result := ClassifyError(nil, probe.family, probe.transport, probe.code, probe.msg)
 		assert.Equal(t, le, result,
 			"Layer D code %d (%s) probe (%v, %d, %q) must classify to itself",
 			code, le.Name, probe.transport, probe.code, probe.msg)
@@ -513,11 +516,12 @@ func TestClassifyError_LayerDCodesHaveMatchers(t *testing.T) {
 // are classified as non-retryable but do NOT carry SubCategoryUnsupportedMethod
 // (which would zero out CU — providers should be paid for processing invalid input).
 func TestLayerDErrors_AreNonRetryable(t *testing.T) {
-	// JSON-RPC parse error code → USER_PARSE_ERROR → non-retryable
+	// A node's JSON-RPC parse error is not the caller's (MAG-5248 item 4): the node failed to read
+	// valid bytes, retried elsewhere and blamed.
 	le := ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, -32700, "parse error")
-	assert.Equal(t, RouterErrorUserParseError, le)
-	assert.False(t, le.Retryable)
-	assert.False(t, le.SubCategory.IsUnsupportedMethod())
+	assert.Equal(t, RouterErrorNodeParseError, le)
+	assert.True(t, le.Retryable)
+	assert.True(t, le.EndpointAtFault())
 
 	// JSON-RPC invalid params → USER_INVALID_PARAMS → non-retryable
 	le = ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, -32602, "invalid params")
@@ -560,12 +564,13 @@ func TestClassifyNodeErrorForRetry_DerivesAllFlagsFromSingleLookup(t *testing.T)
 			wantUnsupported:  false,
 		},
 		{
-			name:             "JSON-RPC body code -32700 parse error → terminal, not unsupported",
+			// A node's parse error is the node's failure, not the caller's (MAG-5248 item 4).
+			name:             "JSON-RPC body code -32700 parse error → retryable, not unsupported",
 			family:           ChainFamilyEVM,
 			transport:        TransportJsonRPC,
 			errorCode:        -32700,
 			message:          "parse error",
-			wantNonRetryable: true,
+			wantNonRetryable: false,
 		},
 		{
 			name:             "generic transient → retryable (all flags false)",
@@ -629,8 +634,9 @@ func TestIsNonRetryableNodeErrorWithContext_JSONRPCBodyCode(t *testing.T) {
 	// Using HTTP 200 (the wrapper status for JSON-RPC node errors) the
 	// registry never reaches the body-code matcher.
 	assert.False(t, IsNonRetryableNodeErrorWithContext(ChainFamilyEVM, TransportJsonRPC, 200, ""))
-	// Passing the body code unlocks the Tier-1 JSON-RPC matcher for USER_*.
-	assert.True(t, IsNonRetryableNodeErrorWithContext(ChainFamilyEVM, TransportJsonRPC, -32700, ""))
+	// Passing the body code unlocks the Tier-1 JSON-RPC matcher for USER_*. A node's -32700 is not
+	// the caller's (MAG-5248 item 4): retryable.
+	assert.False(t, IsNonRetryableNodeErrorWithContext(ChainFamilyEVM, TransportJsonRPC, -32700, ""))
 	assert.True(t, IsNonRetryableNodeErrorWithContext(ChainFamilyEVM, TransportJsonRPC, -32602, ""))
 }
 
@@ -1133,13 +1139,16 @@ func TestClassifyError_GenericJsonRPCMappings(t *testing.T) {
 	}{
 		// JSON-RPC error codes
 		{"method not found code", -32601, "", RouterErrorNodeMethodNotFound},
-		{"parse error code", -32700, "", RouterErrorUserParseError},
-		{"invalid request code", -32600, "", RouterErrorUserInvalidRequest},
-		{"invalid request with message", -32600, "Invalid request", RouterErrorUserInvalidRequest},
-		{"alchemy unsupported method", -32600, "Unsupported method: bb_getaddress on BITCOIN_TESTNET4", RouterErrorNodeMethodNotSupported},
+		// A node's -32700 and -32600 are not the caller's (MAG-5248 item 4); Alchemy's -32600 for a
+		// method it does not serve is every -32600's verdict now, with no row of its own.
+		{"parse error code", -32700, "", RouterErrorNodeParseError},
+		{"invalid request code", -32600, "", RouterErrorNodeRefusedRequest},
+		{"invalid request with message", -32600, "Invalid request", RouterErrorNodeRefusedRequest},
+		{"alchemy unsupported method", -32600, "Unsupported method: bb_getaddress on BITCOIN_TESTNET4", RouterErrorNodeRefusedRequest},
 		{"invalid params code", -32602, "", RouterErrorUserInvalidParams},
 		{"internal error code", -32603, "", RouterErrorNodeInternalError},
-		{"server error code", -32000, "some error", RouterErrorNodeServerError},
+		// -32000 with no row is unknown (MAG-5248 item 2).
+		{"server error code", -32000, "some error", RouterErrorUnknown},
 		{"limit exceeded code", -32005, "query limit", RouterErrorNodeLimitExceeded},
 
 		// Message-based matchers
@@ -1149,7 +1158,8 @@ func TestClassifyError_GenericJsonRPCMappings(t *testing.T) {
 		{"execution reverted", 0, "execution reverted", RouterErrorChainExecutionReverted},
 		{"already known", 0, "already known", RouterErrorChainTxAlreadyKnown},
 		{"out of gas", 0, "out of gas", RouterErrorChainOutOfGas},
-		{"rate limit message", 0, "rate limit exceeded", RouterErrorNodeRateLimited},
+		// A vendor's rate-limit wording decides nothing outside a chain row (MAG-5248 vendor rows).
+		{"rate limit message", 0, "rate limit exceeded", RouterErrorUnknown},
 		{"missing trie node", 0, "missing trie node abcdef", RouterErrorChainStatePruned},
 		{"block not found", 0, "block not found", RouterErrorChainBlockNotFound},
 		{"underpriced", 0, "transaction underpriced", RouterErrorChainTxUnderpriced},
@@ -1196,18 +1206,19 @@ func TestClassifyError_AlreadyKnownRowsAreReadWhereTheChainServesEVMJSONRPC(t *t
 		"where the rows are read they keep their place: a revert is still read first")
 }
 
-// -32000 is the EVM node software's server error, NODE_SERVER_ERROR on a chain that serves EVM
-// JSON-RPC. On any other chain a -32000 no row reads is unknown under a 2xx, retried and not
-// blamed, and is read by its status under any other (MAG-5248 items 2 and 3, MAG-5489). It was
-// NODE_SERVER_ERROR on every chain: blamed on the node whatever the node meant by it.
-func TestClassifyError_UnmatchedMinus32000IsTheEVMNodeSoftwaresServerError(t *testing.T) {
+// A -32000 no row reads is unknown on every chain under a 2xx, retried and not blamed
+// (JSONRPCReplyVerdict reads it as NODE_UNRECOGNIZED_ERROR), and is read by its status under any
+// other (MAG-5248 items 2 and 3). It was NODE_SERVER_ERROR on every chain until MAG-5489 scoped it to
+// the chains that serve EVM JSON-RPC, and NODE_SERVER_ERROR there until MAG-5248: blamed on the node
+// whatever the node meant by it.
+func TestClassifyError_UnmatchedMinus32000IsUnknown(t *testing.T) {
 	const message = "some other server error"
-	assert.Same(t, RouterErrorNodeServerError, ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, -32000, message), "EVM")
-	assert.Same(t, RouterErrorNodeServerError, ClassifyError(nil, ChainFamilyQuai, TransportJsonRPC, -32000, message), "Quai")
-	assert.Same(t, RouterErrorNodeServerError, ClassifyErrorIn(nil, ChainScope{Family: ChainFamilyCosmosSDK, ServesEVMJSONRPC: true}, TransportJsonRPC, -32000, message),
+	assert.Same(t, RouterErrorUnknown, ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, -32000, message), "EVM")
+	assert.Same(t, RouterErrorUnknown, ClassifyError(nil, ChainFamilyQuai, TransportJsonRPC, -32000, message), "Quai")
+	assert.Same(t, RouterErrorUnknown, ClassifyErrorIn(nil, ChainScope{Family: ChainFamilyCosmosSDK, ServesEVMJSONRPC: true}, TransportJsonRPC, -32000, message),
 		"a Cosmos SDK chain that serves EVM JSON-RPC")
 	for _, family := range []ChainFamily{
-		ChainFamilySolana, ChainFamilyBitcoin, ChainFamilyStarknet, ChainFamilyNEAR, ChainFamilyXRP,
+		ChainFamilyEVM, ChainFamilySolana, ChainFamilyBitcoin, ChainFamilyStarknet, ChainFamilyNEAR, ChainFamilyXRP,
 		ChainFamilyCosmosSDK, ChainFamilySubstrate, ChainFamilyTron, ChainFamilyUnknown,
 	} {
 		assert.Same(t, RouterErrorUnknown, ClassifyError(nil, family, TransportJsonRPC, -32000, message), "%s, under a 2xx", family)
@@ -1251,8 +1262,9 @@ func TestClassifyError_UnsupportedMethodMatchersAreNarrow(t *testing.T) {
 	}{
 		// "<keyword> ... is not available" — must match only when a method-ish
 		// keyword is present in the same clause.
-		{"method is not available (bare)", "method eth_getProof is not available", RouterErrorNodeMethodNotSupported},
-		{"rpc is not available", "the rpc method eth_getLogs is not available on this node", RouterErrorNodeMethodNotSupported},
+		// The generic "... is not available" row is gone (MAG-5248 vendor rows, item 3): unknown.
+		{"method is not available (bare)", "method eth_getProof is not available", RouterErrorUnknown},
+		{"rpc is not available", "the rpc method eth_getLogs is not available on this node", RouterErrorUnknown},
 		{"data is not available — must NOT match", "data is not available for this block", RouterErrorUnknown},
 		{"feature is not available — must NOT match", "feature is not available on this plan", RouterErrorUnknown},
 		{"block is not available (Solana) — must NOT match", "Block is not available for slot 1234567", RouterErrorUnknown},
@@ -1269,8 +1281,9 @@ func TestClassifyError_UnsupportedMethodMatchersAreNarrow(t *testing.T) {
 		{"invalid method signature — must NOT match", "invalid method signature: expected 3 got 2", RouterErrorUnknown},
 
 		// "blocked" provider-tier gating — must require method/rpc proximity.
-		{"blocked method", "method eth_traceCall is blocked on your plan", RouterErrorNodeMethodNotSupported},
-		{"blocked rpc", "blocked rpc eth_traceCall, upgrade required", RouterErrorNodeMethodNotSupported},
+		// QuickNode's "blocked method" row is gone (MAG-5248 vendor rows, item 2): unknown.
+		{"blocked method", "method eth_traceCall is blocked on your plan", RouterErrorUnknown},
+		{"blocked rpc", "blocked rpc eth_traceCall, upgrade required", RouterErrorUnknown},
 		{"blocked external request — must NOT match", "blocked external request by firewall", RouterErrorUnknown},
 		{"blocked by policy request — must NOT match", "blocked by policy: request denied", RouterErrorUnknown},
 	}
@@ -1292,7 +1305,7 @@ func TestClassifyError_UnsupportedMethodMatchersAreNarrow(t *testing.T) {
 // the refusal counter until the URL was switched off for every method. Clients differ on the code
 // (-32000, -32601), so the row matches the text. Under -32601 the same verdict comes from the
 // -32601 row, which runs first; under -32000 and with no code the text row decides.
-func TestClassifyError_PendingStateNotSupportedIsANodeCapability(t *testing.T) {
+func TestClassifyError_PendingStateNotSupportedIsNotBlamed(t *testing.T) {
 	const reply = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"pending state is not supported"}}`
 	var body struct {
 		Error struct {
@@ -1302,17 +1315,18 @@ func TestClassifyError_PendingStateNotSupportedIsANodeCapability(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(reply), &body))
 	require.Equal(t, -32000, ExtractJSONRPCErrorCode([]byte(reply)), "the code classifyJSONRPCNodeError hands the classifier")
 
+	// The vendor row is gone (MAG-5248 vendor rows, with item 2): the reply is unknown, which the
+	// reply's reading takes as NODE_UNRECOGNIZED_ERROR, retried and not blamed, as the row made it.
 	for _, code := range []int{-32000, -32601, 0} {
 		t.Run(fmt.Sprintf("code %d", code), func(t *testing.T) {
-			verdict := ClassifyNodeErrorForRetry(ChainFamilyEVM, TransportJsonRPC, code, body.Error.Message)
-			require.False(t, verdict.IsNodeAtFault, "a node that cannot serve pending state is not broken; blaming it is what switched the URL off")
-			require.True(t, verdict.IsNodeCapability, "the availability gate's carve-out, so the answer is not scored either")
-			require.False(t, verdict.IsNonRetryable, "another provider may serve pending state")
+			verdict := JSONRPCReplyVerdict(ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, code, body.Error.Message), 200)
+			require.False(t, verdict.EndpointAtFault(), "a node that cannot serve pending state is not broken; blaming it is what switched the URL off")
+			require.True(t, verdict.SubCategory.IsNodeCapability(), "the availability gate's carve-out, so the answer is not scored either")
+			require.True(t, verdict.Retryable, "another provider may serve pending state")
 		})
 	}
-	// Under the -32000 catch-all, and with no code at all, the text alone decides.
 	for _, code := range []int{-32000, 0} {
-		require.Same(t, RouterErrorNodeMethodNotSupported, ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, code, body.Error.Message), "code %d", code)
+		require.Same(t, RouterErrorUnknown, ClassifyError(nil, ChainFamilyEVM, TransportJsonRPC, code, body.Error.Message), "code %d: no row reads it", code)
 	}
 }
 
@@ -1387,7 +1401,8 @@ func TestClassifyError_GenericJsonRPCHTTPStatusMappings(t *testing.T) {
 	}{
 		{"404 not found", "HTTP 404: Not Found", RouterErrorNodeEndpointNotFound},
 		{"405 method not allowed", "HTTP 405: Method Not Allowed", RouterErrorNodeMethodNotAllowed},
-		{"413 too large", "HTTP 413: Request Entity Too Large", RouterErrorUserRequestTooLarge},
+		// A bare 413 is the node's own size limit; another provider's may differ (MAG-5248 item 6).
+		{"413 too large", "HTTP 413: Request Entity Too Large", RouterErrorNodeRefusedRequest},
 		{"429 rate limit", "HTTP 429: Too Many Requests", RouterErrorNodeRateLimited},
 		{"500 internal", "HTTP 500: Internal Server Error", RouterErrorNodeInternalError},
 		{"501 not implemented", "HTTP 501: Not Implemented", RouterErrorNodeUnimplemented},

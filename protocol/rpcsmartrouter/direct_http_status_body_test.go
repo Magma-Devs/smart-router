@@ -57,7 +57,9 @@ func TestEndpointHealth_A5xxWithAJSONRPCBodyIsJudgedByItsBody(t *testing.T) {
 		wantRateLimited bool
 	}{
 		{"method not found", `{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"the method eth_foo does not exist/is not available"}}`, false, false},
-		{"rate limit", `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"rate limit exceeded"}}`, false, true},
+		{"rate limit", `{"jsonrpc":"2.0","id":1,"error":{"code":-32090,"message":"Too many requests"}}`, false, true},
+		// A vendor's wording decides nothing (MAG-5248): the 503 does.
+		{"rate-limit wording alone", `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"rate limit exceeded"}}`, true, false},
 		{"internal error", `{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"internal error"}}`, true, false},
 		{"no JSON-RPC body", `<html>Service Unavailable</html>`, true, false},
 	}
@@ -124,17 +126,12 @@ func TestClassifyDirectRPCError_A5xxWithAnErrorAnotherProviderMayAnswerStillFail
 	}{
 		{"a node's log query limit", common.ChainFamilyEVM, 503, `{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"query returned more than 10000 results"}}`},
 		{"a node's log response cap", common.ChainFamilyEVM, 503, `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"response is too big"}}`},
-		{"solana secondary index", common.ChainFamilySolana, 503, `{"jsonrpc":"2.0","id":1,"error":{"code":-32010,"message":"excluded from account secondary indexes; this RPC method unavailable for key"}}`},
-		{"solana slot missing", common.ChainFamilySolana, 503, `{"jsonrpc":"2.0","id":1,"error":{"code":-32009,"message":"Slot 1 was skipped, or missing in long-term storage"}}`},
-		{"parse error from the node", common.ChainFamilyUnknown, 503, `{"jsonrpc":"2.0","id":1,"error":{"code":-32700,"message":"parse error"}}`},
-		{"invalid request from the node", common.ChainFamilyUnknown, 503, `{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"invalid request"}}`},
 		{"EIP-1474 transaction rejected", common.ChainFamilyEVM, 503, `{"jsonrpc":"2.0","id":1,"error":{"code":-32003,"message":"transaction rejected"}}`},
 		{"execution reverted by text alone, under -32000", common.ChainFamilyEVM, 503, `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"execution reverted"}}`},
 		{"nonce too low", common.ChainFamilyEVM, 503, `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"nonce too low"}}`},
 		{"invalid block number by text alone", common.ChainFamilyEVM, 500, `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"invalid block number"}}`},
 		{"invalid address by text alone", common.ChainFamilyEVM, 500, `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"invalid address"}}`},
 		{"invalid hex by text alone", common.ChainFamilyEVM, 500, `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"hex string has odd length"}}`},
-		{"bitcoind transaction rejected", common.ChainFamilyBitcoin, 500, `{"result":null,"error":{"code":-26,"message":"mandatory-script-verify-flag-failed"},"id":7}`},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -150,6 +147,32 @@ func TestClassifyDirectRPCError_A5xxWithAnErrorAnotherProviderMayAnswerStillFail
 			assert.False(t, chainlib.IsUnsupportedMethodError(wrapped))
 			assert.True(t, chainlib.ShouldRetryError(wrapped), "the relay fails over")
 			assert.ErrorIs(t, wrapped, httpErr, "the original error stays reachable")
+		})
+	}
+}
+
+// A chain row's verdict inside a JSON-RPC 5xx decides the retry too (MAG-5248 item 5, MAG-4448): the
+// chain says what its node meant under any status, as the same body does under a 2xx. A node's -32700
+// and -32600 are retryable verdicts of their own now (item 4), so they fail over by the body.
+func TestClassifyDirectRPCError_A5xxWithAChainRowDecidesByTheBody(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		family common.ChainFamily
+		status int
+		body   string
+		ends   bool
+	}{
+		{"solana secondary index", common.ChainFamilySolana, 503, `{"jsonrpc":"2.0","id":1,"error":{"code":-32010,"message":"excluded from account secondary indexes; this RPC method unavailable for key"}}`, true},
+		{"solana slot missing", common.ChainFamilySolana, 503, `{"jsonrpc":"2.0","id":1,"error":{"code":-32009,"message":"Slot 1 was skipped, or missing in long-term storage"}}`, true},
+		{"bitcoind transaction rejected", common.ChainFamilyBitcoin, 500, `{"result":null,"error":{"code":-26,"message":"mandatory-script-verify-flag-failed"},"id":7}`, true},
+		{"parse error from the node", common.ChainFamilyUnknown, 503, `{"jsonrpc":"2.0","id":1,"error":{"code":-32700,"message":"parse error"}}`, false},
+		{"invalid request from the node", common.ChainFamilyUnknown, 503, `{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"invalid request"}}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			httpErr := &routersession.HTTPStatusError{StatusCode: tc.status, Body: []byte(tc.body)}
+			classified, wrapped := classifyDirectRPCError(httpErr, tc.family, common.TransportJsonRPC)
+			assert.Same(t, classified, common.AsRouterError(wrapped), "the body's verdict decides the retry")
+			assert.Equal(t, tc.ends, endsRelay(classified, httpErr), classified.Name)
 		})
 	}
 }
@@ -199,7 +222,7 @@ func TestClassifyDirectRPCError_A5xxTheBodyDoesNotExplainIsJudgedByItsStatus(t *
 func TestClassifyDirectRPCError_A5xxWithARetryableBodyKeepsTheBodysVerdict(t *testing.T) {
 	httpErr := &routersession.HTTPStatusError{
 		StatusCode: 503,
-		Body:       []byte(`{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"too many requests"}}`),
+		Body:       []byte(`{"jsonrpc":"2.0","id":1,"error":{"code":-32090,"message":"Too many requests"}}`),
 	}
 
 	classified, wrapped := classifyDirectRPCError(httpErr, common.ChainFamilyUnknown, common.TransportJsonRPC)

@@ -395,6 +395,9 @@ func (cp *tendermintRpcChainProxy) SendURI(ctx context.Context, nodeMessage *rpc
 	// set context with timeout
 	connectCtx, cancel := cp.CapTimeoutForSend(ctx, chainMessage)
 	defer cancel()
+	// A Tendermint URI check follows no redirect, as the relay of the same GET does not (MAG-5248
+	// item 7).
+	connectCtx = routersession.WithRedirectPolicy(connectCtx, routersession.RedirectsNever, cp.NodeUrl.AuthConfig.AuthQuery)
 
 	// create a new http request
 	req, err := http.NewRequestWithContext(connectCtx, http.MethodGet, cp.NodeUrl.AuthConfig.AddAuthPath(url), nil)
@@ -411,6 +414,9 @@ func (cp *tendermintRpcChainProxy) SendURI(ctx context.Context, nodeMessage *rpc
 	res, err := cp.doHTTP(ctx, req, nodeMessage.GetHeaders(), nodeMessage.GetDisableErrorHandling(), chainMessage.GetApi().Name, nil)
 	if err != nil {
 		return nil, err
+	}
+	if routersession.RedirectOrInformational(res.status) {
+		return nil, routersession.ErrRedirectNotFollowed
 	}
 
 	// The URI path answers like the JSON-RPC path: status 200 and no node headers, where the REST

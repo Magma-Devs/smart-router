@@ -103,6 +103,10 @@ func DialHTTP(endpoint string) (*Client, error) {
 	optimizedClient := &http.Client{
 		Timeout:   common.DefaultHTTPTimeout, // 5 minute timeout for entire request/response cycle
 		Transport: common.SharedHttpTransport(),
+		// The JSON-RPC and Tendermint RPC proxies send the router's checks through this client. They
+		// follow no redirect, as the url's relays do not (MAG-5248 item 7): the redirect comes back as
+		// the reply, a status outside 2xx that doRequest returns as an error.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	return DialHTTPWithClient(endpoint, optimizedClient)
 }
