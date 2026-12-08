@@ -448,7 +448,10 @@ func TestRESTFrameworkErrorHandler_EveryErrorIsTheRoutersReply(t *testing.T) {
 		{"headers over the read buffer", fiber.ErrRequestHeaderFieldsTooLarge, http.StatusBadRequest, RouterReplyRequestRefused, "The request headers are larger than the router accepts."},
 		{"a request the framework cannot read", fiber.NewError(http.StatusBadRequest, "cannot parse request line"), http.StatusBadRequest, RouterReplyRequestRefused, "The router could not read this request."},
 		{"a read that timed out", fiber.ErrRequestTimeout, http.StatusRequestTimeout, RouterReplyRequestRefused, "The router could not read this request."},
-		{"a framework 5xx", fiber.ErrBadGateway, http.StatusBadGateway, RouterReplyRouterFault, "The router could not complete this request."},
+		// ROUTER_FAULT is always 500 (ticket 5255): the framework's 502, for a network error reading
+		// the request, would read as NO_PROVIDER_ANSWER's.
+		{"a framework 5xx", fiber.ErrBadGateway, http.StatusInternalServerError, RouterReplyRouterFault, "The router could not complete this request."},
+		{"a framework 503", fiber.ErrServiceUnavailable, http.StatusInternalServerError, RouterReplyRouterFault, "The router could not complete this request."},
 		{"a route's own error", errors.New("write failed"), http.StatusInternalServerError, RouterReplyRouterFault, "The router could not complete this request."},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

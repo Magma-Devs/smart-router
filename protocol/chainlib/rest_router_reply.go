@@ -408,7 +408,8 @@ func sendRESTRouterReply(fiberCtx *fiber.Ctx, guid string, reply restRouterReply
 //     will not read with 400, as it does every refusal but a method the path is not served with.
 //   - Any other 4xx the framework gives (a request it cannot read, a read that timed out): its
 //     status, REQUEST_REFUSED.
-//   - Anything else: ROUTER_FAULT, at the framework's 5xx or 500.
+//   - Anything else: ROUTER_FAULT, 500, a 5xx of the framework's included (its 502 for a network
+//     error reading the request): ROUTER_FAULT is always 500, and 502 is NO_PROVIDER_ANSWER's.
 func restFrameworkErrorHandler(cmdFlags common.ConsumerCmdFlags, chainID string) fiber.ErrorHandler {
 	return func(fiberCtx *fiber.Ctx, err error) error {
 		guid := strconv.FormatUint(utils.GenerateUniqueIdentifier(), 10)
@@ -442,11 +443,7 @@ func restFrameworkErrorReply(fiberCtx *fiber.Ctx, err error) restRouterReply {
 	if errors.As(err, &fiberErr) && fiberErr.Code >= 400 && fiberErr.Code < 500 {
 		return refused(fiberErr.Code, "The router could not read this request.")
 	}
-	status := http.StatusInternalServerError
-	if fiberErr != nil && fiberErr.Code >= 500 {
-		status = fiberErr.Code
-	}
-	return restRouterReply{status: status, code: RouterReplyRouterFault, message: "The router could not complete this request."}
+	return restRouterReply{status: http.StatusInternalServerError, code: RouterReplyRouterFault, message: "The router could not complete this request."}
 }
 
 // refuseUnknownMethods puts the router's own reply on a request in a method the web framework does not
