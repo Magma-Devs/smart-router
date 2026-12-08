@@ -386,6 +386,11 @@ func TestBoot_UnreadBlocksWhileTheNodesSnapshotReadsFail_MAG4563(t *testing.T) {
 	server := bootEndpoint(t, chain, spectypes.APIInterfaceGrpc, internalOpsSpecFile(t, chain), []*routersession.RPCStaticProviderEndpoint{
 		{Name: "no-reflection", ChainID: chain, ApiInterface: spectypes.APIInterfaceGrpc, NodeUrls: []common.NodeUrl{node}},
 	}, nil, nil)
+	// The router leaves its connections open when its context ends. This node's failing reflection
+	// leaves the connection looking up the chain's services again after the test, against the
+	// stopped node, and a goleak check in a later test (TestWaitForPairingLongWait) reports the
+	// redials. So the connection is closed when the test ends, before the node stops.
+	t.Cleanup(func() { _ = connectionAt(t, server, node.Url).Close() })
 
 	unread := func(reason string) float64 {
 		return gatherCounter(t, "smartrouter_grpc_request_block_unread_total", map[string]string{"spec": chain, "reason": reason})
