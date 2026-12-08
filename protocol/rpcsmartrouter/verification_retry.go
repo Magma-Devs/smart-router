@@ -2,6 +2,7 @@ package rpcsmartrouter
 
 import (
 	"context"
+	"maps"
 	"math/rand"
 	"slices"
 	"sync"
@@ -864,17 +865,26 @@ func (rpsr *RPCSmartRouter) retryScheduleFor(chainKey string) *retrySchedule {
 // nothing serving and providers out of the pairing, which the loop then verifies on the
 // dark cadence, and waiting how many of those have no retry in flight. wait is how long
 // until the schedule's earliest retry is due, and pending false when nothing is. Every
-// provider out of the pairing is put on the schedule here, whatever left it out.
+// provider out of the pairing is put on the schedule here, whatever left it out, but one
+// refused only for its configuration (configOnly, MAG-5730): no retry can change that.
 func (rpsr *RPCSmartRouter) nextVerificationRetry(chainKey string, schedule *retrySchedule) (dark bool, waiting int, wait time.Duration, pending bool) {
 	rpsr.mu.Lock()
 	failedStatic, failedBackup := rpsr.failedStaticProviders[chainKey], rpsr.failedBackupProviders[chainKey]
 	dark = len(rpsr.providerSessions[chainKey]) == 0 && len(rpsr.backupProviderSessions[chainKey]) == 0
+	var lastFailure map[string]string
+	if inputs := rpsr.reverifyInputs[chainKey]; inputs != nil {
+		lastFailure = maps.Clone(inputs.lastFailure)
+	}
 	rpsr.mu.Unlock()
 	for _, p := range failedStatic {
-		schedule.ensure(reverifyTierStatic, p.Name)
+		if !configOnly(lastFailure[retryKey(reverifyTierStatic, p.Name)]) {
+			schedule.ensure(reverifyTierStatic, p.Name)
+		}
 	}
 	for _, p := range failedBackup {
-		schedule.ensure(reverifyTierBackup, p.Name)
+		if !configOnly(lastFailure[retryKey(reverifyTierBackup, p.Name)]) {
+			schedule.ensure(reverifyTierBackup, p.Name)
+		}
 	}
 	dark = dark && len(failedStatic)+len(failedBackup) > 0
 	if dark {
