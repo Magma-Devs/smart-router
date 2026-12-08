@@ -6007,7 +6007,7 @@ func unverifiedURL(endpoint *routersession.Endpoint) bool {
 // - Request is stateful, node-bound or selects a GraphQL never-cache field (cacheExclusionReason)
 // - Request carries router-force-cache-refresh, which neither reads nor writes the cache
 // - Request is pinned to a node by router-select-provider or router-stickiness (nodePinDirective)
-// - Response is a node error
+// - Response is a node error, or a batch with a failed element (HasFailedBatchElement)
 // - Response body is larger than cacheMaxEntryBytes (--cache-max-entry-bytes)
 // - Requested block is NOT_APPLICABLE
 // - Reply is a JSON-RPC or Tendermint result of null or [], or a batch with such an element (emptyResultReason)
@@ -6078,6 +6078,15 @@ func (rpcss *RPCSmartRouterServer) tryCacheWriteResolved(
 	// Skip if this is a node error
 	if relayResult.IsNodeError {
 		utils.FormatDebug("cache write skipped: node error response",
+			utils.LogAttr("GUID", ctx),
+		)
+		return
+	}
+
+	// A batch with a failed element beside a success is served, not retried, but it is not a clean
+	// answer: the next caller must reach a node, not the failed element (MAG-5061 item 3).
+	if relayResult.HasFailedBatchElement {
+		utils.FormatDebug("cache write skipped: a batch element failed",
 			utils.LogAttr("GUID", ctx),
 		)
 		return
@@ -7476,6 +7485,7 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 	relayResult.IsDataScope = result.IsDataScope
 	relayResult.IsNodeCapability = result.IsNodeCapability
 	relayResult.IsNotFoundAnswer = result.IsNotFoundAnswer
+	relayResult.HasFailedBatchElement = result.HasFailedBatchElement
 	relayResult.IsNodeAtFault = result.IsNodeAtFault
 	// The session release reads it: a chain's error claimed under a REST 5xx, and the node's error
 	// that answered a client's Tendermint GET under a 500, are scored by their verdict, not by their
@@ -8684,7 +8694,10 @@ func httpStatusRelayError(statusCode int, reply *pairingtypes.RelayReply) error 
 // node reports inside a JSON-RPC result (Tendermint's response code, XRPL's engine result) is
 // still its answer and keeps the header. Other interfaces are unchanged.
 func identifiedNodeError(protocolMessage chainlib.ProtocolMessage, relayResult *common.RelayResult) bool {
-	if relayResult == nil || !relayResult.IsNodeError {
+	// A batch with a failed element beside a success is not a node error, so it is not retried and
+	// its provider is not blamed; it still carries the header, so the failed element shows wherever
+	// the header is read (MAG-5061 item 3).
+	if relayResult == nil || (!relayResult.IsNodeError && !relayResult.HasFailedBatchElement) {
 		return false
 	}
 	if protocolMessage == nil || protocolMessage.GetApiCollection() == nil {

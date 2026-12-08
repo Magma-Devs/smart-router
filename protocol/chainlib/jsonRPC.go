@@ -138,7 +138,7 @@ func (apip *JsonRPCChainParser) ParseMsg(url string, data []byte, connectionType
 }
 
 func (apip *JsonRPCChainParser) newBatchChainMessage(serviceApi *spectypes.Api, requestedBlock int64, earliestRequestedBlock int64, requestedBlockHashes []string, msgs []rpcInterfaceMessages.JsonrpcMessage, apiCollection *spectypes.ApiCollection, usedDefaultValue bool, baseMessage chainproxy.BaseMessage) (*baseChainMessageContainer, error) {
-	return newRPCBatchChainMessage(serviceApi, requestedBlock, earliestRequestedBlock, requestedBlockHashes, msgs, apiCollection, usedDefaultValue, baseMessage, rpcInterfaceMessages.JsonrpcBatchResponseErrorChecker(apip.chainFamily()), nil)
+	return newRPCBatchChainMessage(serviceApi, requestedBlock, earliestRequestedBlock, requestedBlockHashes, msgs, apiCollection, usedDefaultValue, baseMessage, rpcInterfaceMessages.JsonrpcBatchResponseErrorChecker(apip.chainFamily()), rpcInterfaceMessages.JsonrpcBatchFailedElementChecker(apip.chainFamily()), nil)
 }
 
 func (apip *JsonRPCChainParser) newChainMessage(serviceApi *spectypes.Api, requestedBlock int64, requestedBlockHashes []string, msg *rpcInterfaceMessages.JsonrpcMessage, apiCollection *spectypes.ApiCollection, usedDefaultValue bool) *baseChainMessageContainer {

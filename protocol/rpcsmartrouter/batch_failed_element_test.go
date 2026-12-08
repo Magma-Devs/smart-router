@@ -1,0 +1,275 @@
+package rpcsmartrouter
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/magma-Devs/smart-router/protocol/chainlib"
+	"github.com/magma-Devs/smart-router/protocol/chainstate"
+	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
+	"github.com/magma-Devs/smart-router/protocol/performance"
+	"github.com/magma-Devs/smart-router/protocol/relaycore"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
+	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
+	"github.com/magma-Devs/smart-router/utils/rand"
+)
+
+// MAG-5061 item 3 (rulebook R-O): a JSON-RPC batch where one element failed and another answered is
+// served as the node sent it, with no batch retry, as before. It now carries
+// router-identified-node-error and is never written to the cache. Before, a success masked its
+// siblings, so the batch went out unflagged and was cached, and the next caller got the failed
+// element from the cache.
+
+const batchFailedElementTip = int64(20000000)
+
+// threeBalances asks for three balances at a block below the tip, so the batch is one the cache keeps.
+func threeBalances() string {
+	elem := func(id int) string {
+		return fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"eth_getBalance","params":["0x%040x","0x%x"]}`, id, id, batchFailedElementTip-10)
+	}
+	return "[" + elem(1) + "," + elem(2) + "," + elem(3) + "]"
+}
+
+const (
+	answeredElement = `{"jsonrpc":"2.0","id":%d,"result":"0x%x"}`
+	// A provider fault (C5): the node's own internal error on one element.
+	internalErrorElement = `{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"internal error"}}`
+)
+
+// startETHBatchRouter serves an ETH1 JSON-RPC listener over the given upstreams through the real
+// parser, session manager, state machine, sender and cache write, writing into cache. It returns the
+// listener's address.
+func startETHBatchRouter(t *testing.T, ctx context.Context, upstreams []string, cache performance.CacheBackend) string {
+	t.Helper()
+	providers := map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	for i, url := range upstreams {
+		conn, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: url}, 5, spectypes.APIInterfaceJsonRPC)
+		require.NoError(t, err)
+		t.Cleanup(func() { conn.Close() })
+		endpoint := &routersession.Endpoint{NetworkAddress: url, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{conn}}
+		provider := routersession.NewConsumerSessionWithProvider(fmt.Sprintf("node-%d", i), []*routersession.Endpoint{endpoint}, 100000, 1, 1)
+		provider.StaticProvider = true
+		providers[uint64(i)] = provider
+	}
+	sessionManager, rpcEndpoint := createTestSessionManager("ETH1", spectypes.APIInterfaceJsonRPC)
+	rpcEndpoint.NetworkAddress = "127.0.0.1:0"
+	require.NoError(t, sessionManager.UpdateAllProviders(1, providers, nil))
+
+	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	require.NoError(t, err)
+	withTip := chainstate.New("ETH1", chainstate.DefaultConfig(12*time.Second))
+	withTip.SetLatestBlock(batchFailedElementTip)
+	server := &RPCSmartRouterServer{
+		chainParser: ethJsonRPCParser(t), sessionManager: sessionManager, listenEndpoint: rpcEndpoint,
+		rpcSmartRouterLogs:         logs,
+		consistencyConfig:          relaycore.DefaultConsistencyValidationConfig(),
+		cache:                      cache,
+		chainState:                 withTip,
+		smartRouterEndpointMetrics: metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{}),
+	}
+	listener := chainlib.NewJrpcChainListener(ctx, rpcEndpoint, server, nil, logs, nil, nil)
+	listenerDone := make(chan struct{})
+	go func() {
+		defer close(listenerDone)
+		listener.Serve(ctx, common.ConsumerCmdFlags{})
+	}()
+	t.Cleanup(func() {
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), time.Second)
+		defer shutdownCancel()
+		assert.NoError(t, listener.Shutdown(shutdownCtx))
+		select {
+		case <-listenerDone:
+		case <-shutdownCtx.Done():
+			t.Error("JSON-RPC listener did not stop")
+		}
+	})
+	require.Eventually(t, func() bool { return listener.GetListeningAddress() != "" }, time.Second, time.Millisecond)
+	return listener.GetListeningAddress()
+}
+
+func TestJSONRPCListener_ABatchWithAFailedElementIsFlaggedAndNotCached(t *testing.T) {
+	rand.InitRandomSeed()
+	mixed := "[" + fmt.Sprintf(answeredElement, 1, 5) + "," + internalErrorElement + "," + fmt.Sprintf(answeredElement, 3, 7) + "]"
+	clean := "[" + fmt.Sprintf(answeredElement, 1, 5) + "," + fmt.Sprintf(answeredElement, 2, 6) + "," + fmt.Sprintf(answeredElement, 3, 7) + "]"
+	for _, tc := range []struct {
+		name        string
+		reply       string
+		wantFlag    bool
+		wantWritten bool
+	}{
+		{"one C5 element beside two answers", mixed, true, false},
+		{"every element answers", clean, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			var calls atomic.Int32
+			upstream := func() string {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_, _ = io.Copy(io.Discard, r.Body)
+					calls.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(tc.reply))
+				}))
+				t.Cleanup(server.Close)
+				return server.URL
+			}
+			backend := &recordingCacheBackend{}
+			address := startETHBatchRouter(t, ctx, []string{upstream(), upstream()}, backend)
+
+			response, body := postToRouter(t, ctx, address, threeBalances())
+			require.Equal(t, http.StatusOK, response.StatusCode, string(body))
+			require.JSONEq(t, tc.reply, string(body), "served as the node sent it")
+			if tc.wantFlag {
+				require.Equal(t, "true", response.Header.Get(common.IDENTIFIED_NODE_ERROR_HEADER))
+			} else {
+				require.Empty(t, response.Header.Get(common.IDENTIFIED_NODE_ERROR_HEADER))
+			}
+			require.Equal(t, int32(1), calls.Load(), "the batch is not sent again, flagged or not")
+
+			if tc.wantWritten {
+				require.Eventually(t, func() bool { return len(backend.recorded()) == 1 }, 3*time.Second, 20*time.Millisecond,
+					"a clean batch is written, so the harness reaches the cache")
+				return
+			}
+			require.Never(t, func() bool { return len(backend.recorded()) > 0 }, capTestNoWriteWindow, 20*time.Millisecond,
+				"a batch with a failed element must not reach the cache")
+		})
+	}
+}
+
+// The sender marks the batch and leaves it what it was: not a node error, so it is not retried and
+// its provider is not blamed for one element, which may be the caller's own.
+func TestDirectRPCRelaySender_ABatchWithAFailedElementIsNotANodeError(t *testing.T) {
+	mixed := "[" + fmt.Sprintf(answeredElement, 1, 5) + "," + internalErrorElement + "," + fmt.Sprintf(answeredElement, 3, 7) + "]"
+	allFailed := `[{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"internal error"}},` + internalErrorElement + `,{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"internal error"}}]`
+	for _, tc := range []struct {
+		name          string
+		reply         string
+		wantNodeError bool
+		wantFailedElt bool
+	}{
+		{"one failed element", mixed, false, true},
+		{"every element failed", allFailed, true, false},
+		{"every element answers", "[" + fmt.Sprintf(answeredElement, 1, 5) + "," + fmt.Sprintf(answeredElement, 2, 6) + "," + fmt.Sprintf(answeredElement, 3, 7) + "]", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(tc.reply))
+			}))
+			defer upstream.Close()
+			ctx := context.Background()
+			directConn, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstream.URL}, 5, "")
+			require.NoError(t, err)
+			t.Cleanup(func() { directConn.Close() })
+			sender := &DirectRPCRelaySender{directConnection: directConn, endpointName: "eth-upstream", originalRequestData: []byte(threeBalances())}
+
+			msg := ethProtocolMessage(t, ethJsonRPCParser(t), threeBalances(), batchFailedElementTip)
+			result, err := sender.SendDirectRelay(ctx, msg, 5*time.Second)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantNodeError, result.IsNodeError)
+			require.Equal(t, tc.wantFailedElt, result.HasFailedBatchElement)
+			if tc.wantFailedElt {
+				require.False(t, shouldFailSessionForResult(nil, result), "the provider is not blamed for one element")
+				require.True(t, identifiedNodeError(msg, result), "the reply carries the node-error header")
+			}
+		})
+	}
+}
+
+// The cache write reads the flag: the same mixed reply is written without it, as on main, and is not
+// with it.
+func TestCacheWrite_SkipsABatchWithAFailedElement(t *testing.T) {
+	mixed := "[" + fmt.Sprintf(answeredElement, 1, 5) + "," + internalErrorElement + "," + fmt.Sprintf(answeredElement, 3, 7) + "]"
+	for _, flagged := range []bool{false, true} {
+		t.Run(fmt.Sprintf("flagged=%v", flagged), func(t *testing.T) {
+			chainParser := ethJsonRPCParser(t)
+			backend := &recordingCacheBackend{}
+			rpcss := ethCacheTestServer(chainParser, nil)
+			rpcss.cache = backend
+			withTip := chainstate.New("ETH1", chainstate.DefaultConfig(12*time.Second))
+			withTip.SetLatestBlock(batchFailedElementTip)
+			rpcss.chainState = withTip
+			msg := ethProtocolMessage(t, chainParser, threeBalances(), batchFailedElementTip)
+			rpcss.tryCacheWrite(context.Background(), msg, &common.RelayResult{
+				Reply:                 &pairingtypes.RelayReply{Data: []byte(mixed), LatestBlock: batchFailedElementTip},
+				StatusCode:            http.StatusOK,
+				HasFailedBatchElement: flagged,
+			})
+			if !flagged {
+				require.Eventually(t, func() bool { return len(backend.recorded()) == 1 }, 3*time.Second, 20*time.Millisecond,
+					"without the flag the mixed batch is written, which is main's gap")
+				return
+			}
+			require.Never(t, func() bool { return len(backend.recorded()) > 0 }, capTestNoWriteWindow, 20*time.Millisecond)
+		})
+	}
+}
+
+// identifiedNodeError keeps decision 7 for the flag too: the header goes only on a body that is the
+// node's JSON-RPC reply, which a well-formed batch array is.
+func TestIdentifiedNodeError_ABatchWithAFailedElement(t *testing.T) {
+	msg := ethProtocolMessage(t, ethJsonRPCParser(t), threeBalances(), batchFailedElementTip)
+	mixed := "[" + fmt.Sprintf(answeredElement, 1, 5) + "," + internalErrorElement + "]"
+	require.True(t, identifiedNodeError(msg, &common.RelayResult{HasFailedBatchElement: true, Reply: &pairingtypes.RelayReply{Data: []byte(mixed)}}))
+	require.False(t, identifiedNodeError(msg, &common.RelayResult{HasFailedBatchElement: true, Reply: &pairingtypes.RelayReply{Data: []byte(strings.Repeat("x", 8))}}),
+		"a body that is not the node's JSON-RPC reply carries no header")
+	require.False(t, identifiedNodeError(msg, &common.RelayResult{Reply: &pairingtypes.RelayReply{Data: []byte(mixed)}}))
+}
+
+// On an XRP Ledger chain an element whose result says "status":"error" is a failed element
+// (MAG-5049), so a batch read where one account is not found beside one that is carries the header.
+func TestJSONRPCListener_AnXRPBatchWithAFailedElementIsFlagged(t *testing.T) {
+	rand.InitRandomSeed()
+	for _, tc := range []struct {
+		name     string
+		reply    string
+		wantFlag bool
+	}{
+		{"one account not found", `[{"result":{"account_data":{},"status":"success"}},{"result":{"error":"actNotFound","error_code":19,"status":"error"}}]`, true},
+		{"both accounts found", `[{"result":{"account_data":{},"status":"success"}},{"result":{"account_data":{},"status":"success"}}]`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			var calls atomic.Int32
+			upstream := func() string {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_, _ = io.Copy(io.Discard, r.Body)
+					calls.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(tc.reply))
+				}))
+				t.Cleanup(server.Close)
+				return server.URL
+			}
+			address := startXRPLRouter(t, ctx, map[string]string{"node-a": upstream(), "node-b": upstream()})
+			response, body := postToRouter(t, ctx, address,
+				`[{"method":"account_info","params":[{"account":"rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"}]},{"method":"account_info","params":[{"account":"rPT1Sjq2YGrBMTttX4GZHjKu9dyfzbpAYe"}]}]`)
+			require.Equal(t, http.StatusOK, response.StatusCode, string(body))
+			require.JSONEq(t, tc.reply, string(body))
+			if tc.wantFlag {
+				require.Equal(t, "true", response.Header.Get(common.IDENTIFIED_NODE_ERROR_HEADER))
+			} else {
+				require.Empty(t, response.Header.Get(common.IDENTIFIED_NODE_ERROR_HEADER))
+			}
+			require.Equal(t, int32(1), calls.Load(), "the batch is not sent again")
+		})
+	}
+}

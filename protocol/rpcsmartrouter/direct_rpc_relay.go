@@ -740,6 +740,10 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 			ProviderGroup:   d.groupLabel,
 		},
 		IsNodeError: isNodeError,
+		// A batch a success keeps from being a node error, but that holds a failed element, still
+		// carries the node-error header and is never cached (MAG-5061 item 3).
+		HasFailedBatchElement: !hasError && statusCode != http.StatusTooManyRequests &&
+			chainlib.HasFailedBatchElement(chainMessage, responseData, statusCode),
 	}
 	if hasError {
 		classifyJSONRPCNodeErrorWithSpecRows(result, d.chainScope(), specRowsRequestOf(d.chainID, apiInterfaceOfMessage(chainMessage), chainMessage), statusCode, responseData, errorMessage)

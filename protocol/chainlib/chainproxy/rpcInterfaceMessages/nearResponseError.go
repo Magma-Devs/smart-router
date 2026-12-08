@@ -19,10 +19,9 @@ func (jm JsonrpcMessage) CheckNEARResponseError(data []byte, _ int) (bool, strin
 	return classifyNEAREnvelope(scan, err, data, "JSON-RPC")
 }
 
-func checkNEARBatchResponseError(data []byte, _ int) (bool, string) {
-	return checkResponseErrorForBatch(data, func(scan jsonrpcScanResult, err error, element []byte) (bool, string) {
-		return classifyNEAREnvelope(scan, err, element, "JSON-RPC batch element")
-	})
+// nearBatchElement reads one element of a batch reply on a chain of the NEAR family.
+func nearBatchElement(scan jsonrpcScanResult, scanErr error, element []byte) (bool, string) {
+	return classifyNEAREnvelope(scan, scanErr, element, "JSON-RPC batch element")
 }
 
 func classifyNEAREnvelope(scan jsonrpcScanResult, scanErr error, data []byte, kind string) (bool, string) {

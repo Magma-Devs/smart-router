@@ -765,6 +765,12 @@ type RelayResult struct {
 	// several providers, so there it is an answer from the start, and counts toward the quorum as
 	// any other reply does.
 	IsNotFoundAnswer bool
+	// HasFailedBatchElement — the reply is a batch with at least one element its chain's rule reads
+	// as failed, beside an element that succeeded, so it is not a node error (a success masks its
+	// siblings unless --batch-node-error-on-any): it is not sent again and its provider is not
+	// blamed. It is served as the node sent it, with the node-error header, and never cached
+	// (MAG-5061 item 3).
+	HasFailedBatchElement bool
 	// IsNodeAtFault — positive evidence the endpoint itself is broken or unable to serve, as
 	// opposed to answering truthfully about a request it cannot satisfy. This is what the
 	// endpoint-health counter reads; see RouterError.EndpointAtFault for why it is not Retryable.

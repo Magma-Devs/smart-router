@@ -44,6 +44,10 @@ type baseChainMessageContainer struct {
 	// resultErrorParsingMethod passed by each api interface message to parse the result of the message
 	// and validate it doesn't contain a node error
 	resultErrorParsingMethod func(data []byte, httpStatusCode int) (hasError bool, errorMessage string)
+	// failedBatchElementMethod is set on a batch only: it reports whether the reply holds an element
+	// its chain's rule reads as failed, even when resultErrorParsingMethod let a sibling's success
+	// mask it (HasFailedBatchElement).
+	failedBatchElementMethod func(data []byte, httpStatusCode int) bool
 }
 
 func (bcmc *baseChainMessageContainer) UpdateEarliestInMessage(incomingEarliest int64) bool {
@@ -103,6 +107,25 @@ func (pm *baseChainMessageContainer) GetRawRequestHash() ([]byte, error) {
 }
 
 // not necessary for base chain message.
+// HasFailedBatchElement reports whether a batch reply holds an element its chain's rule reads as
+// failed, beside a success or not. A batch whose elements did not all fail is not a node error by
+// default (rpcInterfaceMessages.BatchNodeErrorOnAny): it is not sent again and its provider is not
+// blamed for one element, which may be the caller's own. It is still not a clean answer, so it
+// carries the node-error header and is never cached (MAG-5061 item 3). A message that is not a
+// batch, or a ProtocolMessage around one, answers false.
+func HasFailedBatchElement(msg ChainMessage, data []byte, httpStatusCode int) bool {
+	for {
+		switch m := msg.(type) {
+		case *BaseProtocolMessage:
+			msg = m.ChainMessage
+		case *baseChainMessageContainer:
+			return m.failedBatchElementMethod != nil && m.failedBatchElementMethod(data, httpStatusCode)
+		default:
+			return false
+		}
+	}
+}
+
 func (bcnc *baseChainMessageContainer) CheckResponseError(data []byte, httpStatusCode int) (hasError bool, errorMessage string) {
 	if bcnc.resultErrorParsingMethod == nil {
 		utils.FormatError("tried calling resultErrorParsingMethod when it is not set", nil)
