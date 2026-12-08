@@ -55,15 +55,28 @@ func verificationRetryDelayFor(attempts int, jitter float64) time.Duration {
 // retrySchedule is one chain's pending verification retries, one entry per provider,
 // tier and failing check: each check waits on its own backoff, and a retry re-runs only
 // the checks that are due (MAG-4505 C4). Its own lock, not the router's: the retry loop
-// reads it while it sleeps.
+// reads it while it sleeps. A caller that holds the router lock may take it, never the
+// other way round.
 type retrySchedule struct {
 	mu      sync.Mutex
 	entries map[retryEntryKey]*retryEntry
-	// wake is signalled whenever an entry is added or brought forward, so a sleeping
-	// loop re-reads the earliest due time instead of sleeping past it.
+	// running is the providers whose retry is in flight (begin, finish). The loop starts
+	// no other retry of one until it ends, so no provider is probed by two retries at
+	// once (MAG-5727). True when its checks were asked to be brought forward while it
+	// ran: finish reports that, for the retry's caller to do once the retry has moved
+	// them.
+	running map[retryProvider]bool
+	// wake is signalled whenever an entry is added or brought forward, or a retry ends, so
+	// a sleeping loop re-reads the earliest due time instead of sleeping past it.
 	wake   chan struct{}
 	now    func() time.Time
 	jitter func() float64
+}
+
+// retryProvider is one provider on the schedule.
+type retryProvider struct {
+	tier reverifyTier
+	name string
 }
 
 // retryEntryKey is one provider's check on the schedule. The whole pass (the zero
@@ -86,7 +99,13 @@ type retryEntry struct {
 }
 
 func newRetrySchedule() *retrySchedule {
-	return &retrySchedule{entries: map[retryEntryKey]*retryEntry{}, wake: make(chan struct{}, 1), now: time.Now, jitter: rand.Float64}
+	return &retrySchedule{
+		entries: map[retryEntryKey]*retryEntry{},
+		running: map[retryProvider]bool{},
+		wake:    make(chan struct{}, 1),
+		now:     time.Now,
+		jitter:  rand.Float64,
+	}
 }
 
 func retryKey(tier reverifyTier, name string) string { return tier.String() + "|" + name }
@@ -174,12 +193,16 @@ func (s *retrySchedule) checksOf(tier reverifyTier, name string) []chainlib.Chec
 }
 
 // ensure puts a provider on the schedule with the whole pass, due now, unless it has a
-// check on it already.
+// check on it already or its retry is in flight: that retry puts back what still fails.
 func (s *retrySchedule) ensure(tier reverifyTier, name string) {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
+	if _, running := s.running[retryProvider{tier: tier, name: name}]; running {
+		s.mu.Unlock()
+		return
+	}
 	for key := range s.entries {
 		if key.tier == tier && key.name == name {
 			s.mu.Unlock()
@@ -195,11 +218,20 @@ func (s *retrySchedule) ensure(tier reverifyTier, name string) {
 
 // bringForward makes every check of a provider due now, or puts the provider on the schedule with
 // the whole pass, due now, when it has none. Each still counts as an attempt when its pass runs.
+// A provider whose retry is in flight is left to it: the retry may have probed before what
+// brought its checks forward, and moving them is the last thing it does. finish reports
+// the request, and the retry's caller brings them forward then if what asked for it
+// still holds.
 func (s *retrySchedule) bringForward(tier reverifyTier, name string) {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
+	if _, running := s.running[retryProvider{tier: tier, name: name}]; running {
+		s.running[retryProvider{tier: tier, name: name}] = true
+		s.mu.Unlock()
+		return
+	}
 	now, found := s.now(), false
 	for key, entry := range s.entries {
 		if key.tier == tier && key.name == name {
@@ -229,7 +261,66 @@ func (s *retrySchedule) forget(tier reverifyTier, name string) {
 	s.mu.Unlock()
 }
 
-// due lists, per tier and provider, the checks whose retry is due.
+// begin marks a provider's retry in flight. Until finish, due and next leave out its
+// checks, and ensure leaves it as it is.
+func (s *retrySchedule) begin(tier reverifyTier, name string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.running[retryProvider{tier: tier, name: name}] = false
+	s.mu.Unlock()
+}
+
+// finish marks a provider's retry ended, and wakes the loop: a check of the provider that
+// came due while it ran waited for it. It reports whether the provider's checks were
+// asked to be brought forward while it ran (bringForward).
+func (s *retrySchedule) finish(tier reverifyTier, name string) (broughtForward bool) {
+	if s == nil {
+		return false
+	}
+	key := retryProvider{tier: tier, name: name}
+	s.mu.Lock()
+	broughtForward = s.running[key]
+	delete(s.running, key)
+	s.mu.Unlock()
+	s.signal()
+	return broughtForward
+}
+
+// notRunning is the providers of a tier whose retry is not in flight.
+func (s *retrySchedule) notRunning(tier reverifyTier, providers []*routersession.RPCStaticProviderEndpoint) []*routersession.RPCStaticProviderEndpoint {
+	if s == nil {
+		return providers
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []*routersession.RPCStaticProviderEndpoint
+	for _, p := range providers {
+		if _, running := s.running[retryProvider{tier: tier, name: p.Name}]; !running {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// anyRunning reports whether any of the providers has its retry in flight.
+func (s *retrySchedule) anyRunning(providers []retryProvider) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, p := range providers {
+		if _, running := s.running[p]; running {
+			return true
+		}
+	}
+	return false
+}
+
+// due lists, per tier and provider, the checks whose retry is due, but none of a provider
+// whose retry is in flight.
 func (s *retrySchedule) due() dueChecks {
 	if s == nil {
 		return nil
@@ -239,7 +330,7 @@ func (s *retrySchedule) due() dueChecks {
 	now := s.now()
 	out := dueChecks{}
 	for key, entry := range s.entries {
-		if entry.due.After(now) {
+		if _, running := s.running[retryProvider{tier: key.tier, name: key.name}]; running || entry.due.After(now) {
 			continue
 		}
 		if out[key.tier] == nil {
@@ -257,6 +348,7 @@ type dueChecks map[reverifyTier]map[string][]chainlib.CheckID
 func (d dueChecks) of(tier reverifyTier) map[string][]chainlib.CheckID { return d[tier] }
 
 // next is how long until the earliest retry is due, and false when nothing is pending.
+// A provider whose retry is in flight has nothing pending until it ends.
 func (s *retrySchedule) next() (time.Duration, bool) {
 	if s == nil {
 		return 0, false
@@ -264,7 +356,10 @@ func (s *retrySchedule) next() (time.Duration, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var earliest time.Time
-	for _, entry := range s.entries {
+	for key, entry := range s.entries {
+		if _, running := s.running[retryProvider{tier: key.tier, name: key.name}]; running {
+			continue
+		}
 		if earliest.IsZero() || entry.due.Before(earliest) {
 			earliest = entry.due
 		}
@@ -324,9 +419,22 @@ func heldOffUntil(registry *holdoff.Registry, p *routersession.RPCStaticProvider
 // verified whole on the dark cadence instead: a dark chain cannot serve at all, so every
 // second of delay is downtime, and those passes do not push a check's own retry back.
 //
+// Each provider's retry runs on its own and applies its own verdicts (MAG-5727): it starts
+// when its checks are due, whatever another provider's retry on the chain is doing, and a
+// provider that passes is readmitted when its own probe ends. An upstream that holds the
+// request holds only its own provider's retry, up to the check deadline. A provider has
+// one retry in flight at most: a check of it that comes due meanwhile waits for that one
+// to end. At most SpecReVerifyConcurrency of the chain's retries probe at once, as in the
+// batches they replace, so retries whose upstreams hold the request delay the others
+// only once they hold every slot. Each still waits for a full pass in flight on the chain
+// (lockBetweenFullPasses). A dark pass starts a whole retry of each provider out of the
+// pairing the same way, but of none whose retry is in flight, and the next one starts
+// once they have all ended, as when the loop ran the pass itself.
+//
 // It runs from boot whether or not boot had failures, so a provider the epoch demotes
 // later is retried too; the loop it replaces ran only after a boot with failures and
-// stopped once its lists were empty.
+// stopped once its lists were empty. It returns once its context has ended and the
+// retries it started have returned.
 func (rpsr *RPCSmartRouter) runVerificationRetries(
 	ctx context.Context,
 	chainKey string,
@@ -344,12 +452,68 @@ func (rpsr *RPCSmartRouter) runVerificationRetries(
 	// verification runs before any connection exists, so a url whose node gives no definition is
 	// held even when a sibling's does, and the sibling's connection adds it only once built.
 	gained := chainlib.GrpcChainDescriptors(chainParser).Gained()
+	slots := make(chan struct{}, max(1, SpecReVerifyConcurrency))
+	var retries sync.WaitGroup
+	defer retries.Wait()
+	// start runs one provider's retry of its checks in due, its whole pass when due names
+	// none: out of the pairing, in it, or both one after the other, as the batch did for a
+	// provider a full pass moved between the two lists while the loop read them.
+	start := func(tier reverifyTier, p *routersession.RPCStaticProviderEndpoint, outOfPairing, paired bool, due dueChecks, countAttempt bool) {
+		only := dueChecks{tier: {p.Name: due[tier][p.Name]}}
+		static, backup := []*routersession.RPCStaticProviderEndpoint{p}, []*routersession.RPCStaticProviderEndpoint(nil)
+		if tier == reverifyTierBackup {
+			static, backup = nil, static
+		}
+		schedule.begin(tier, p.Name)
+		retries.Add(1)
+		go func() {
+			defer retries.Done()
+			defer func() {
+				// A bring-forward asked for while it ran is done now if what asked for it
+				// still holds, as bringForwardHeld does after a batch: the retry may have
+				// found the definition it was waiting for.
+				if schedule.finish(tier, p.Name) && rpsr.awaitsDefinition(chainKey, p) {
+					schedule.bringForward(tier, p.Name)
+				}
+			}()
+			select {
+			case slots <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
+			defer func() { <-slots }()
+			if outOfPairing {
+				rpsr.retryOutOfPairing(ctx, chainKey, chainParser, rpcEndpoint, convertProvidersToSessions, static, backup, only, countAttempt)
+			}
+			if paired {
+				rpsr.retryPaired(ctx, chainKey, static, backup, only)
+			}
+		}()
+	}
 	darkBackoff := retryDarkBaseInterval
+	// darkPass is the providers the dark pass in progress started. It has ended once none
+	// of them is in flight, and the next one starts darkBackoff later, at darkAt.
+	var darkPass []retryProvider
+	var darkAt time.Time
 	timer := time.NewTimer(time.Hour)
 	timer.Stop()
 	defer timer.Stop()
 	for {
-		dark, wait, idle := rpsr.nextVerificationRetry(chainKey, schedule, darkBackoff)
+		dark, waiting, wait, pending := rpsr.nextVerificationRetry(chainKey, schedule)
+		idle := !pending
+		switch {
+		case !dark:
+			darkPass, darkAt = nil, time.Time{}
+		case schedule.anyRunning(darkPass):
+			idle = true
+		default:
+			if len(darkPass) > 0 || darkAt.IsZero() {
+				darkPass, darkAt = nil, time.Now().Add(darkBackoff)
+			}
+			// A provider whose own retry is in flight is left to it: with every one in
+			// flight, the loop waits for one to end.
+			wait, idle = max(0, time.Until(darkAt)), waiting == 0
+		}
 		var fire <-chan time.Time
 		if !idle {
 			timer.Reset(wait)
@@ -371,9 +535,22 @@ func (rpsr *RPCSmartRouter) runVerificationRetries(
 		case <-fire:
 		}
 		if dark {
+			// Each provider out of the pairing is verified whole, and the pass does not
+			// push a check's own retry back.
 			static, backup := rpsr.failedProvidersOf(chainKey, nil)
-			rpsr.retryOutOfPairing(ctx, chainKey, chainParser, rpcEndpoint, convertProvidersToSessions, static, backup, nil, false)
-			darkBackoff = min(2*darkBackoff, retryMaxInterval)
+			for _, tier := range []struct {
+				tier reverifyTier
+				out  []*routersession.RPCStaticProviderEndpoint
+			}{{reverifyTierStatic, static}, {reverifyTierBackup, backup}} {
+				for _, p := range schedule.notRunning(tier.tier, tier.out) {
+					start(tier.tier, p, true, false, nil, false)
+					darkPass = append(darkPass, retryProvider{tier: tier.tier, name: p.Name})
+				}
+			}
+			if len(darkPass) > 0 {
+				darkBackoff = min(2*darkBackoff, retryMaxInterval)
+			}
+			darkAt = time.Time{}
 			continue
 		}
 		darkBackoff = retryDarkBaseInterval
@@ -388,13 +565,25 @@ func (rpsr *RPCSmartRouter) runVerificationRetries(
 				}
 			}
 		}
-		if len(static)+len(backup) > 0 {
-			rpsr.retryOutOfPairing(ctx, chainKey, chainParser, rpcEndpoint, convertProvidersToSessions, static, backup, due, true)
-		}
-		if len(pairedStatic)+len(pairedBackup) > 0 {
-			rpsr.retryPaired(ctx, chainKey, pairedStatic, pairedBackup, due)
+		for _, tier := range []struct {
+			tier        reverifyTier
+			out, paired []*routersession.RPCStaticProviderEndpoint
+		}{{reverifyTierStatic, static, pairedStatic}, {reverifyTierBackup, backup, pairedBackup}} {
+			for _, p := range tier.out {
+				start(tier.tier, p, true, slices.ContainsFunc(tier.paired, sameName(p)), due, true)
+			}
+			for _, p := range tier.paired {
+				if !slices.ContainsFunc(tier.out, sameName(p)) {
+					start(tier.tier, p, false, true, due, true)
+				}
+			}
 		}
 	}
+}
+
+// sameName matches the providers named as p is.
+func sameName(p *routersession.RPCStaticProviderEndpoint) func(*routersession.RPCStaticProviderEndpoint) bool {
+	return func(q *routersession.RPCStaticProviderEndpoint) bool { return q.Name == p.Name }
 }
 
 // heldVerifySettle is how long the chain's store must gain nothing before its held urls are verified
@@ -452,6 +641,16 @@ func (rpsr *RPCSmartRouter) bringForwardHeld(chainKey string, schedule *retrySch
 	for _, p := range held {
 		schedule.bringForward(p.tier, p.name)
 	}
+}
+
+// awaitsDefinition reports whether a check of the provider could not run for want of a
+// method definition (ProviderAdmission.AwaitsDefinition, MAG-5134), as bringForwardHeld
+// reads it.
+func (rpsr *RPCSmartRouter) awaitsDefinition(chainKey string, p *routersession.RPCStaticProviderEndpoint) bool {
+	rpsr.mu.Lock()
+	defer rpsr.mu.Unlock()
+	inputs := rpsr.reverifyInputs[chainKey]
+	return inputs != nil && inputs.admissionFor != nil && inputs.admissionFor(p).AwaitsDefinition()
 }
 
 // pairedProvidersOf is the configured providers in the due set that are in the pairing.
@@ -587,11 +786,12 @@ func (rpsr *RPCSmartRouter) retryScheduleFor(chainKey string) *retrySchedule {
 	return nil
 }
 
-// nextVerificationRetry says when the loop next has work: on the dark cadence while the
-// chain has nothing serving and providers out of the pairing, else when the schedule's
-// earliest retry is due. idle means nothing is pending, and the loop waits to be woken.
-// Every provider out of the pairing is put on the schedule here, whatever left it out.
-func (rpsr *RPCSmartRouter) nextVerificationRetry(chainKey string, schedule *retrySchedule, darkBackoff time.Duration) (dark bool, wait time.Duration, idle bool) {
+// nextVerificationRetry reads what the loop has to do next. dark is whether the chain has
+// nothing serving and providers out of the pairing, which the loop then verifies on the
+// dark cadence, and waiting how many of those have no retry in flight. wait is how long
+// until the schedule's earliest retry is due, and pending false when nothing is. Every
+// provider out of the pairing is put on the schedule here, whatever left it out.
+func (rpsr *RPCSmartRouter) nextVerificationRetry(chainKey string, schedule *retrySchedule) (dark bool, waiting int, wait time.Duration, pending bool) {
 	rpsr.mu.Lock()
 	failedStatic, failedBackup := rpsr.failedStaticProviders[chainKey], rpsr.failedBackupProviders[chainKey]
 	dark = len(rpsr.providerSessions[chainKey]) == 0 && len(rpsr.backupProviderSessions[chainKey]) == 0
@@ -602,11 +802,12 @@ func (rpsr *RPCSmartRouter) nextVerificationRetry(chainKey string, schedule *ret
 	for _, p := range failedBackup {
 		schedule.ensure(reverifyTierBackup, p.Name)
 	}
-	if dark && len(failedStatic)+len(failedBackup) > 0 {
-		return true, darkBackoff, false
+	dark = dark && len(failedStatic)+len(failedBackup) > 0
+	if dark {
+		waiting = len(schedule.notRunning(reverifyTierStatic, failedStatic)) + len(schedule.notRunning(reverifyTierBackup, failedBackup))
 	}
-	wait, pending := schedule.next()
-	return false, wait, !pending
+	wait, pending = schedule.next()
+	return dark, waiting, wait, pending
 }
 
 // failedProvidersOf copies a chain's failed lists, only the providers in due when it is
