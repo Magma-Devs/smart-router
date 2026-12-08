@@ -3,7 +3,6 @@ package rpcsmartrouter
 import (
 	"context"
 	"net/http"
-	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -141,7 +140,7 @@ func evmJSONRPCTestParsers(t *testing.T) map[string]chainlib.ChainParser {
 func alreadyKnownTestServer(t *testing.T, chainID string, chainParser chainlib.ChainParser, reply string) (*RPCSmartRouterServer, *routersession.Endpoint) {
 	t.Helper()
 	ctx := context.Background()
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	upstream := newIDEchoingServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(reply))
 	}))

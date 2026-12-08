@@ -206,7 +206,7 @@ func startFailedReplyRouterWithEndpoints(t *testing.T, iface failedReplyInterfac
 // answeringUpstream answers every request with status, body and Content-Type.
 func answeringUpstream(t *testing.T, status int, body, contentType string) string {
 	t.Helper()
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	upstream := newIDEchoingServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		if contentType != "" {
 			w.Header().Set("Content-Type", contentType)
 		}

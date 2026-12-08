@@ -1,0 +1,163 @@
+package rpcsmartrouter
+
+import (
+	"encoding/json"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
+)
+
+// sentIDs are the ids the router put on body, in order, one per member of a batch: "" for a request
+// that has none.
+func sentIDs(t *testing.T, body []byte) []string {
+	t.Helper()
+	parsed := gjson.ParseBytes(body)
+	if !parsed.IsArray() {
+		return []string{parsed.Get("id").Raw}
+	}
+	var ids []string
+	for _, member := range parsed.Array() {
+		ids = append(ids, member.Get("id").Raw)
+	}
+	return ids
+}
+
+// The router sends each request under an id it assigns, and changes nothing else: a notification
+// keeps having no id, every other byte goes as the caller sent it, and the ids of one batch are
+// distinct even when the caller's are not.
+func TestWithWireIDs_OnlyTheIDsChange(t *testing.T) {
+	t.Run("a single request", func(t *testing.T) {
+		body := []byte(` {"jsonrpc":"2.0", "id" : "caller-1","method":"eth_chainId","params":[]}` + "\n")
+		request := withWireIDs(body)
+		ids := sentIDs(t, request.body)
+		require.Len(t, ids, 1)
+		wire, err := strconv.ParseUint(ids[0], 10, 64)
+		require.NoError(t, err, "the router's id is a plain integer: %s", request.body)
+		require.LessOrEqual(t, wire, uint64(maxWireID))
+		require.Equal(t, strings.Replace(string(body), `"caller-1"`, ids[0], 1), string(request.body), "only the id changed")
+		require.Equal(t, 1, request.ids)
+	})
+	t.Run("a notification gets no id", func(t *testing.T) {
+		body := []byte(`{"jsonrpc":"2.0","method":"eth_chainId","params":[]}`)
+		request := withWireIDs(body)
+		require.Equal(t, string(body), string(request.body))
+		require.Zero(t, request.ids)
+	})
+	t.Run("a batch, with a repeated id, a null id and a notification", func(t *testing.T) {
+		body := []byte(`[{"jsonrpc":"2.0","id":7,"method":"a"}, {"jsonrpc":"2.0","id":7,"method":"b"},{"jsonrpc":"2.0","method":"c"},{"jsonrpc":"2.0","id":null,"method":"d"},{"id":123456789012345678901234567890,"method":"e"}]`)
+		request := withWireIDs(body)
+		ids := sentIDs(t, request.body)
+		require.Len(t, ids, 5)
+		require.Empty(t, ids[2], "the notification keeps having no id")
+		seen := map[string]bool{}
+		for i, id := range ids {
+			if i == 2 {
+				continue
+			}
+			require.False(t, seen[id], "the ids of one batch are distinct: %s", request.body)
+			seen[id] = true
+		}
+		require.Equal(t, 4, request.ids)
+		require.Equal(t, `null`, string(request.elements[3].caller))
+		require.Equal(t, `123456789012345678901234567890`, string(request.elements[4].caller))
+		require.True(t, json.Valid(request.body))
+	})
+	t.Run("a body that is neither an object nor an array goes as it is", func(t *testing.T) {
+		for _, body := range []string{``, `   `, `"x"`, `12`} {
+			request := withWireIDs([]byte(body))
+			require.Equal(t, body, string(request.body))
+			require.Zero(t, request.ids)
+		}
+	})
+}
+
+// replyTo is a reply to the request the router sent under id wire.
+func replyTo(wire string) string {
+	return `{"jsonrpc":"2.0","id":` + wire + `,"result":"0x1"}`
+}
+
+// The caller's id comes back byte for byte, whatever form it takes, and nothing else in the reply
+// changes.
+func TestRestoreCallerIDs_TheCallersIDComesBackByteForByte(t *testing.T) {
+	for _, callerID := range []string{`"abc"`, `1.50`, `123456789012345678901234567890`, `null`, `-0`, `"é"`} {
+		t.Run(callerID, func(t *testing.T) {
+			request := withWireIDs([]byte(`{"jsonrpc":"2.0","id":` + callerID + `,"method":"eth_chainId"}`))
+			wire := request.elements[0].wire
+			reply, err := request.restoreCallerIDs([]byte("  "+replyTo(wire)+"\n"), true)
+			require.NoError(t, err)
+			require.Equal(t, "  "+replyTo(callerID)+"\n", string(reply))
+		})
+	}
+	t.Run("a number echoed as a string", func(t *testing.T) {
+		request := withWireIDs([]byte(`{"id":"c","method":"m"}`))
+		wire := request.elements[0].wire
+		reply, err := request.restoreCallerIDs([]byte(replyTo(`"`+wire+`"`)), true)
+		require.NoError(t, err)
+		require.Equal(t, replyTo(`"c"`), string(reply))
+	})
+	t.Run("a batch answered out of order", func(t *testing.T) {
+		request := withWireIDs([]byte(`[{"id":"a","method":"m"},{"method":"n"},{"id":"a","method":"o"},{"id":9,"method":"p"}]`))
+		w := func(i int) string { return request.elements[i].wire }
+		reply, err := request.restoreCallerIDs([]byte(`[`+replyTo(w(3))+`, `+replyTo(w(0))+`,`+replyTo(w(2))+`]`), true)
+		require.NoError(t, err)
+		require.Equal(t, `[`+replyTo(`9`)+`, `+replyTo(`"a"`)+`,`+replyTo(`"a"`)+`]`, string(reply))
+	})
+	t.Run("a reply with no id goes as it is", func(t *testing.T) {
+		request := withWireIDs([]byte(`{"id":5,"method":"server_info"}`))
+		body := `{"result":{"status":"success"}}`
+		reply, err := request.restoreCallerIDs([]byte(body), true)
+		require.NoError(t, err)
+		require.Equal(t, body, string(reply))
+	})
+	t.Run("a null id goes as it is", func(t *testing.T) {
+		request := withWireIDs([]byte(`{"id":5,"method":"m"}`))
+		body := `{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}}`
+		reply, err := request.restoreCallerIDs([]byte(body), true)
+		require.NoError(t, err)
+		require.Equal(t, body, string(reply))
+	})
+	t.Run("a single object answering a batch goes as it is", func(t *testing.T) {
+		request := withWireIDs([]byte(`[{"id":1,"method":"m"},{"id":2,"method":"n"}]`))
+		body := `{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"batch too large"}}`
+		reply, err := request.restoreCallerIDs([]byte(body), true)
+		require.NoError(t, err)
+		require.Equal(t, body, string(reply))
+	})
+	t.Run("a legacy server answers a notification with a null id", func(t *testing.T) {
+		request := withWireIDs([]byte(`[{"id":1,"method":"m"},{"method":"n"}]`))
+		reply, err := request.restoreCallerIDs([]byte(`[`+replyTo(request.elements[0].wire)+`,{"id":null,"result":null}]`), true)
+		require.NoError(t, err)
+		require.Equal(t, `[`+replyTo(`1`)+`,{"id":null,"result":null}]`, string(reply))
+	})
+}
+
+// A reply the router cannot pair with what it sent is the provider's fault.
+func TestRestoreCallerIDs_AReplyThatDoesNotPairIsAMismatch(t *testing.T) {
+	single := withWireIDs([]byte(`{"id":"c","method":"m"}`))
+	batch := withWireIDs([]byte(`[{"id":1,"method":"m"},{"id":2,"method":"n"},{"method":"o"}]`))
+	w := func(i int) string { return batch.elements[i].wire }
+	for _, tc := range []struct {
+		name    string
+		request *wireRequest
+		reply   string
+	}{
+		{"a single reply under an id the router did not send", single, replyTo(`"c"`)},
+		{"a single reply under another number", single, replyTo(`0`)},
+		{"a batch element under an id the router did not send", batch, `[` + replyTo(w(0)) + `,` + replyTo(`"x"`) + `]`},
+		{"a request answered twice", batch, `[` + replyTo(w(0)) + `,` + replyTo(w(0)) + `]`},
+		{"a request left unanswered", batch, `[` + replyTo(w(1)) + `]`},
+		{"more replies than requests", batch, `[` + replyTo(w(0)) + `,` + replyTo(w(1)) + `,{"id":null},{"id":null}]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := tc.request.restoreCallerIDs([]byte(tc.reply), true)
+			require.ErrorIs(t, err, errReplyIDMismatch)
+			// Without the check (a reply already read as a failure) nothing is refused.
+			reply, err := tc.request.restoreCallerIDs([]byte(tc.reply), false)
+			require.NoError(t, err)
+			require.NotEmpty(t, reply)
+		})
+	}
+}

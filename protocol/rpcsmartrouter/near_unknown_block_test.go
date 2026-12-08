@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 
@@ -79,7 +78,7 @@ func nearRouterOf(t *testing.T, chainID string, optimizer routersession.Provider
 	providers := map[uint64]*routersession.ConsumerSessionsWithProvider{}
 	endpoints := make([]*routersession.Endpoint, 0, len(replies))
 	for i, reply := range replies {
-		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		upstream := newIDEchoingServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			hits.Add(1)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(reply.status)

@@ -1,0 +1,249 @@
+package rpcsmartrouter
+
+import (
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
+
+	"github.com/magma-Devs/smart-router/protocol/common"
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
+	"github.com/magma-Devs/smart-router/utils/rand"
+)
+
+// it was sent under.
+type recordingUpstream struct {
+	url    string
+	mu     sync.Mutex
+	posts  [][]string // the methods of each request, in order
+	idsGot []string   // every id it was sent under, as raw JSON
+	// status, when set, is the HTTP status of a request holding that method, with an empty body.
+	status map[string]int
+}
+
+func newRecordingUpstream(t *testing.T, result func(method string) string) *recordingUpstream {
+	t.Helper()
+	upstream := &recordingUpstream{status: map[string]int{}}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		parsed := gjson.ParseBytes(body)
+		requests := []gjson.Result{parsed}
+		if parsed.IsArray() {
+			requests = parsed.Array()
+		}
+		var methods []string
+		var replies []string
+		upstream.mu.Lock()
+		for _, request := range requests {
+			method := request.Get("method").String()
+			methods = append(methods, method)
+			if id := request.Get("id"); id.Exists() {
+				upstream.idsGot = append(upstream.idsGot, id.Raw)
+				replies = append(replies, `{"jsonrpc":"2.0","id":`+id.Raw+`,"result":`+result(method)+`}`)
+			}
+		}
+		upstream.posts = append(upstream.posts, methods)
+		for _, method := range methods {
+			if status, ok := upstream.status[method]; ok {
+				upstream.mu.Unlock()
+				w.WriteHeader(status)
+				return
+			}
+		}
+		upstream.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if parsed.IsArray() {
+			_, _ = w.Write([]byte("[" + joinStrings(replies, ",") + "]"))
+			return
+		}
+		if len(replies) == 1 {
+			_, _ = w.Write([]byte(replies[0]))
+		}
+	}))
+	t.Cleanup(server.Close)
+	upstream.url = server.URL
+	return upstream
+}
+
+func joinStrings(values []string, separator string) string {
+	out := ""
+	for i, value := range values {
+		if i > 0 {
+			out += separator
+		}
+		out += value
+	}
+	return out
+}
+
+// requestsHolding is how many requests this upstream got that hold method, and how many times method
+// came in all of them.
+func (u *recordingUpstream) requestsHolding(method string) (requests, times int) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	for _, methods := range u.posts {
+		held := false
+		for _, m := range methods {
+			if m == method {
+				times++
+				held = true
+			}
+		}
+		if held {
+			requests++
+		}
+	}
+	return requests, times
+}
+
+// postsOf is a copy of the methods of each request this upstream got.
+func (u *recordingUpstream) postsOf() [][]string {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return append([][]string(nil), u.posts...)
+}
+
+// recordedAnswers are the answers every recording upstream gives, by method, for the interfaces
+// of batchInterfaces: a read's, and a write's the router reads as accepted.
+func recordedAnswer(method string) string {
+	switch method {
+	case "eth_sendRawTransaction":
+		return `"0x5c504ed432cb51138bcf09aa5e8a410dd4a1e204ef84bfed1be16dfba1b22060"`
+	case "broadcast_tx_sync":
+		return `{"code":0,"data":"","log":"","codespace":"","hash":"ABCD"}`
+	case "eth_chainId":
+		return `"0x1"`
+	case "status":
+		return `{"node_info":{"network":"cosmoshub-4"}}`
+	default:
+		return `null`
+	}
+}
+
+// MAG-5279 item 2: the router sends a request upstream under an id it assigns, a plain integer, never
+// the caller's, and the caller gets its own id back byte for byte.
+func TestUpstreamID_TheNodeSeesTheRoutersIDAndTheCallerGetsItsOwnBack(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	for _, callerID := range []string{`"caller-1"`, `123456789012345678901234567890`, `1.50`, `null`} {
+		t.Run(callerID, func(t *testing.T) {
+			upstream := newRecordingUpstream(t, recordedAnswer)
+			iface := failedReplyInterfaces()[0]
+			iface.body = `{"jsonrpc":"2.0","id":` + callerID + `,"method":"eth_chainId","params":[]}`
+			read := startFailedReplyRouter(t, iface, upstream.url)()
+			require.Equal(t, http.StatusOK, read.status, read.body)
+			require.Equal(t, `{"jsonrpc":"2.0","id":`+callerID+`,"result":"0x1"}`, read.body, "the caller's id, byte for byte")
+			upstream.mu.Lock()
+			defer upstream.mu.Unlock()
+			require.Len(t, upstream.idsGot, 1)
+			_, err := strconv.ParseUint(upstream.idsGot[0], 10, 31)
+			require.NoError(t, err, "the node is sent the router's id: %s", upstream.idsGot[0])
+		})
+	}
+}
+
+// MAG-5279 item 2, ticket test 2: a provider that answers under an id the router did not send is at
+// fault, and the read is asked of another provider, whose answer the client gets under its own id. A
+// batch is never asked again (stop reason BatchDisabled, as before): one whose reply names an id the
+// router did not send ends without an answer, and the client never gets objects paired with the wrong
+// requests.
+func TestUpstreamID_AReplyUnderAnotherIDIsTheProvidersFault(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	eth := ethJsonRPCParser(t)
+	cases := []struct {
+		name, body, wrong, want string
+	}{
+		{
+			"a single request",
+			`{"jsonrpc":"2.0","id":"c","method":"eth_chainId","params":[]}`,
+			`{"jsonrpc":"2.0","id":424242,"result":"0xbad"}`,
+			`{"jsonrpc":"2.0","id":"c","result":"0x1"}`,
+		},
+		{
+			"a batch",
+			`[{"jsonrpc":"2.0","id":"a","method":"eth_chainId","params":[]},{"jsonrpc":"2.0","id":"b","method":"eth_chainId","params":[]}]`,
+			`[{"jsonrpc":"2.0","id":424242,"result":"0xbad"},{"jsonrpc":"2.0","id":424243,"result":"0xbad"}]`,
+			"",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var wrongHits int
+			var mu sync.Mutex
+			wrong := func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				wrongHits++
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set(keepIDsHeader, "true")
+				_, _ = w.Write([]byte(tc.wrong))
+			}
+			good := newRecordingUpstream(t, recordedAnswer)
+			server, _ := newRelayEndServerWithBackups(t, "ETH1", spectypes.APIInterfaceJsonRPC, eth,
+				[]relayEndNode{{"wrong-ids", wrong}},
+				[]relayEndNode{{"good", func(w http.ResponseWriter, r *http.Request) { proxyTo(w, r, good.url) }}})
+			result, err := sendRelayEnd(t, server, 7500, relayEndShortWait, "", tc.body)
+			if tc.want == "" {
+				require.Error(t, err, "a batch is not asked again")
+				require.NotContains(t, string(result.GetReply().GetData()), "0xbad", "the wrong reply never reaches the client")
+			} else {
+				require.NoError(t, err)
+				require.JSONEq(t, tc.want, string(result.Reply.Data))
+				require.Equal(t, "good", result.ProviderInfo.ProviderAddress, "another provider answers")
+			}
+			mu.Lock()
+			require.Equal(t, 1, wrongHits, "the provider that answered under another id was asked")
+			mu.Unlock()
+		})
+	}
+}
+
+// proxyTo forwards r to url and copies the answer back.
+func proxyTo(w http.ResponseWriter, r *http.Request, url string) {
+	response, err := http.Post(url, "application/json", r.Body)
+	if err != nil {
+		w.WriteHeader(http.StatusBadGateway)
+		return
+	}
+	defer response.Body.Close()
+	body, _ := io.ReadAll(response.Body)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(response.StatusCode)
+	_, _ = w.Write(body)
+}
+
+// MAG-5279 item 2, the cache: the router writes the caller's id back before the reply reaches the
+// cache, and a read served from the cache comes back under the next caller's own id.
+func TestUpstreamID_ACachedReadComesBackUnderTheNextCallersID(t *testing.T) {
+	rand.InitRandomSeed()
+	primary, _ := startCacheServerForTest(t)
+	eth := ethJsonRPCParser(t)
+	upstream := newRecordingUpstream(t, func(string) string { return `"0x10"` })
+	server := newRelayEndServer(t, "ETH1", spectypes.APIInterfaceJsonRPC, eth,
+		relayEndNode{"node-1", func(w http.ResponseWriter, r *http.Request) { proxyTo(w, r, upstream.url) }})
+	server.cache = primary
+	read := func(id string) string {
+		return `{"jsonrpc":"2.0","method":"eth_getBalance","params":["0x0000000000000000000000000000000000000001","0x1000000"],"id":` + id + `}`
+	}
+	first, err := sendRelayEnd(t, server, 7510, relayEndShortWait, "", read(`"first"`))
+	require.NoError(t, err)
+	require.JSONEq(t, `{"jsonrpc":"2.0","id":"first","result":"0x10"}`, string(first.Reply.Data))
+	require.Eventually(t, func() bool {
+		repeat, err := sendRelayEnd(t, server, 7511, relayEndShortWait, "", read(`987654321987654321987`))
+		require.NoError(t, err)
+		if repeat.CacheLookup.ServedTier != common.CacheTierPrimary {
+			return false
+		}
+		require.Equal(t, `{"jsonrpc":"2.0","id":987654321987654321987,"result":"0x10"}`, string(repeat.Reply.Data), "the next caller's own id, byte for byte")
+		return true
+	}, 3*time.Second, 50*time.Millisecond, "the repeat is served from the cache")
+}

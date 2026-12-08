@@ -603,11 +603,16 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 		return nil, fmt.Errorf("connection does not support HTTP requests (protocol: %s)", d.directConnection.GetProtocol())
 	}
 
+	// Each request goes upstream under an id the router assigns, and the reply gets the caller's back
+	// (restoreCallerIDs, MAG-5279 item 2). requestData is the caller's own bytes, shared with the cache
+	// key and the other attempts, so it is never written to.
+	wire := withWireIDs(requestData)
+
 	// Build HTTP request params (same as REST path for consistency)
 	httpParams := routersession.HTTPRequestParams{
 		Method:      "POST",
 		URL:         nodeUrl.Url,
-		Body:        requestData,
+		Body:        wire.body,
 		Headers:     chainMessage.GetRPCMessage().GetHeaders(), // Preserves duplicates, empty value = delete
 		ContentType: common.JSONContentType,
 	}
@@ -624,6 +629,8 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 			}
 			httpParams.Method, httpParams.URL, httpParams.Body = http.MethodGet, fullURL, nil
 			uriGET = true
+			// A GET has no body, so no id went upstream and there is none to restore.
+			wire = nil
 		}
 	}
 
@@ -650,7 +657,12 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 	}
 
 	statusCode := response.StatusCode
+	// A failed reply is already read by its status, so its ids are restored where they pair and left
+	// where they do not; a 2xx is checked below.
 	responseData := response.Body
+	if statusCode < 200 || statusCode >= 300 {
+		responseData, _ = wire.restoreCallerIDs(responseData, false)
+	}
 
 	// Handle HTTP error status codes. A client's Tendermint GET that the node answered with its
 	// JSON-RPC error is the exception (uriServerErrorIsNodeReply): that 5xx is the node's reply, and
@@ -696,6 +708,22 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 			fmt.Errorf("malformed JSON-RPC response: body is not valid JSON"),
 			d.chainScope(), common.TransportJsonRPC,
 		)
+	}
+
+	// The caller's ids go back onto a 2xx in place of the router's. A reply that answers ids the router
+	// did not send, answers a request twice or not at all, or holds more replies than requests is not
+	// the answer to this request: the provider is at fault, and a read is asked of another provider
+	// (Part IV row 30). A write is never sent again, and such a copy may have run.
+	if statusCode >= 200 && statusCode < 300 {
+		restored, err := wire.restoreCallerIDs(responseData, true)
+		if err != nil {
+			utils.FormatDebug("direct RPC reply does not pair with the request ids",
+				utils.LogAttr("endpoint", endpointIdentifier),
+				utils.LogAttr("error", err.Error()),
+			)
+			return nil, common.NewRouterErrorWrapping(common.RouterErrorNodeServerError, err)
+		}
+		responseData = restored
 	}
 
 	// STEP 4: Check response for errors using chainMessage (with actual HTTP status)

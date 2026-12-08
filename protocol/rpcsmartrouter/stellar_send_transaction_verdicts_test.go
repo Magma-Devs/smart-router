@@ -3,7 +3,6 @@ package rpcsmartrouter
 import (
 	"context"
 	"net/http"
-	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -58,7 +57,7 @@ func sendStellarTransaction(t *testing.T, first, second http.HandlerFunc) (*comm
 	primaries := map[uint64]*routersession.ConsumerSessionsWithProvider{}
 	var urls [2]string
 	for i, handler := range []http.HandlerFunc{first, second} {
-		upstream := httptest.NewServer(handler)
+		upstream := newIDEchoingServer(handler)
 		t.Cleanup(upstream.Close)
 		urls[i] = upstream.URL
 		connection, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstream.URL}, 5, "")
