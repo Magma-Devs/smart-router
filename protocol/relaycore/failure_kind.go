@@ -58,6 +58,44 @@ func failureKindOf(status int, routerError *common.RouterError, result common.Re
 	}
 }
 
+// AnswerClass is the rulebook class of a provider's failed answer (Part I R-D and R-G): the kind
+// failureKindOf reads, with an answer no rule recognises told apart from a provider fault. The
+// success rate counts a forwarded answer by it, and a caller's mistake moves no provider failure
+// metric by it (MAG-5250, Part I R-0.3).
+type AnswerClass string
+
+const (
+	AnswerClassCallersMistake AnswerClass = "C2"
+	AnswerClassCannotServe    AnswerClass = "C3"
+	AnswerClassThrottled      AnswerClass = "C4"
+	AnswerClassProviderFault  AnswerClass = "C5"
+	AnswerClassRefusesUs      AnswerClass = "C6"
+	// AnswerClassUnknown: an error no rule recognises (Part I R-G), or a verdict the router does not
+	// blame the provider for that gives no other class (common.ClassOfFlags).
+	AnswerClassUnknown AnswerClass = "unknown"
+)
+
+// ClassOfAnswer is the class of a provider's failed answer with HTTP status status, classified as
+// routerError with result's flags, in failureKindOf's order: the status first, then the throttle,
+// the caller's mistake and "cannot serve here"; a provider fault only on positive evidence that the
+// provider is at fault, and unknown otherwise.
+func ClassOfAnswer(status int, routerError *common.RouterError, result common.RelayResult) AnswerClass {
+	switch failureKindOf(status, routerError, result) {
+	case kindRefusesUs:
+		return AnswerClassRefusesUs
+	case kindThrottled:
+		return AnswerClassThrottled
+	case kindCallersMistake:
+		return AnswerClassCallersMistake
+	case kindCannotServeHere:
+		return AnswerClassCannotServe
+	}
+	if result.IsNodeAtFault || routerError.EndpointAtFault() {
+		return AnswerClassProviderFault
+	}
+	return AnswerClassUnknown
+}
+
 // nodeErrorKind is the kind of a node error: an answer the node sent, read by the sender.
 func nodeErrorKind(nodeError RelayError) failureKind {
 	var result common.RelayResult

@@ -858,7 +858,11 @@ func (rp *RelayProcessor) handleResponse(response *RelayResponse) {
 	}
 
 	// send relay error metrics only on non stateful queries, as stateful queries always return X-1/X errors.
-	if nodeError != nil && rp.selection != Stateful {
+	// A caller's mistake (C2) is the same from every provider and no provider's fault: it moves no
+	// provider failure count, the node-error metric and the debug tally included (Part I R-0.3,
+	// MAG-5250).
+	if nodeError != nil && rp.selection != Stateful &&
+		ClassOfAnswer(response.RelayResult.StatusCode, verdictOfNodeError(nodeError), response.RelayResult) != AnswerClassCallersMistake {
 		chainId, apiInterface := rp.chainIdAndApiInterfaceGetter.GetChainIdAndApiInterface()
 		rp.metricsInf.SetRelayNodeErrorMetric(chainId, apiInterface, response.RelayResult.ProviderInfo.ProviderAddress, rp.RelayStateMachine.GetProtocolMessage().GetApi().Name)
 		// The router's own health check is not a client request, so its attempts stay out of the

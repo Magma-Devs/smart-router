@@ -109,6 +109,9 @@ type relayEnd struct {
 	// crossValidation is the rule a cross-validated request was held to and how its round went;
 	// nil on every other request.
 	crossValidation *relayEndCrossValidation
+	// clientOutcome is how the request counts toward the success rate (customerOutcomeOf). Not
+	// written: the per-customer counters carry it.
+	clientOutcome customerOutcome
 
 	requestBytes   int
 	replyBytes     int   // -1 when the event has no reply to measure
@@ -362,15 +365,21 @@ type relayEndInput struct {
 	cause           error               // the error the relay's processing ended with
 	start           time.Time
 	dappID          string // the customer id of a request that has no protocol message
+	// parseRefused marks a request the router refused while it parsed it (ParseRelay): what the
+	// caller sent does not read as a request of the chain's spec, the caller's error (MAG-5250).
+	parseRefused bool
 }
 
 // The WebSocket manager finds the reporter by type assertion, so a drifted signature would
 // silently stop it being called.
 var _ chainlib.RelayRejectionReporter = (*RPCSmartRouterServer)(nil)
 
-// writeRelayEnd writes the relay's relay_end event. Each exit calls it once.
-func (rpcss *RPCSmartRouterServer) writeRelayEnd(ctx context.Context, in relayEndInput) {
-	emitRelayEnd(rpcss.buildRelayEnd(ctx, in))
+// writeRelayEnd writes the relay's relay_end event. Each exit calls it once. It returns how the
+// request counts toward the success rate, read from the same event (customerOutcomeOf).
+func (rpcss *RPCSmartRouterServer) writeRelayEnd(ctx context.Context, in relayEndInput) customerOutcome {
+	end := rpcss.buildRelayEnd(ctx, in)
+	emitRelayEnd(end)
+	return end.clientOutcome
 }
 
 // ReportRejectedRelay writes the relay_end of a request a listener parsed itself and could not hand
@@ -542,6 +551,7 @@ func (rpcss *RPCSmartRouterServer) buildRelayEnd(ctx context.Context, in relayEn
 			end.errorText = relayEndTextOf(cause.Error(), logged)
 		}
 	}
+	end.clientOutcome = customerOutcomeOf(in, end, returned)
 	return end
 }
 

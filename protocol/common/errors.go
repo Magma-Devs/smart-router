@@ -81,6 +81,30 @@ func IsCallerRefusal(sentence RouterSentence) bool {
 	return ok && refusal.callerRefusal
 }
 
+// HoldsCallerRefusal reports whether err's chain holds a refusal of a request the caller must fix
+// (NewCallerRefusal), wherever it sits in the chain, a joined error's branches included.
+func HoldsCallerRefusal(err error) bool {
+	switch e := err.(type) {
+	case nil:
+		return false
+	case *routerSentence:
+		if e.callerRefusal {
+			return true
+		}
+	}
+	switch wrapped := err.(type) {
+	case interface{ Unwrap() error }:
+		return HoldsCallerRefusal(wrapped.Unwrap())
+	case interface{ Unwrap() []error }:
+		for _, branch := range wrapped.Unwrap() {
+			if HoldsCallerRefusal(branch) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // withRouterSentence is err with a sentence of the router's for the caller (WithRouterSentence).
 type withRouterSentence struct {
 	sentence string

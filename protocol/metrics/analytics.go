@@ -12,13 +12,68 @@ const (
 	DefaultSubscriptionDeliveryCU uint64 = 10
 )
 
+// RequestOutcome is how a client request counts toward the success rate (Part I R-D, R-F and R-0.3;
+// MAG-5250), on every interface: a success or a failure inside the rate, or a caller's error, which
+// is its own number outside it.
+type RequestOutcome string
+
+const (
+	// RequestOutcomeSuccess: an answer (C1), a null or empty one included, or a forwarded not-found
+	// reply (RelayMetrics.NotFound).
+	RequestOutcomeSuccess RequestOutcome = "success"
+	// RequestOutcomeFailure: the router's own error reply, a write whose outcome is unknown, or a
+	// final provider fault, throttle, refusal of the router, unknown reply or "cannot serve here"
+	// (RelayMetrics.FailureReason says which).
+	RequestOutcomeFailure RequestOutcome = "failure"
+	// RequestOutcomeCallerError: the caller's mistake (C2), a request the router refused included. A
+	// caller's error never counts against a provider or the router (Part I R-0.3).
+	RequestOutcomeCallerError RequestOutcome = "caller_error"
+)
+
+// The reasons a failure is counted under (RelayMetrics.FailureReason), the reason label of
+// smartrouter_customer_requests_failed_total.
+const (
+	// The router's own replies: no provider can serve the request, none answered, the pinned one
+	// cannot be asked, or the router itself failed.
+	FailureReasonNoProviders         = "no_providers"
+	FailureReasonNoProviderAnswer    = "no_provider_answer"
+	FailureReasonProviderUnavailable = "provider_unavailable"
+	FailureReasonRouterFault         = "router_fault"
+	// FailureReasonOutcomeUnknown: a write that may have run, answered with the router's
+	// OUTCOME_UNKNOWN.
+	FailureReasonOutcomeUnknown = "outcome_unknown"
+	// The reply the client got, by its class: a provider fault (C5), a throttle (C4), a provider
+	// refusing the router (C6), "cannot serve here" (C3 other than a not-found row: pruned, behind,
+	// method off) and an error no rule recognises (Part I R-G).
+	FailureReasonProviderFault = "provider_fault"
+	FailureReasonThrottled     = "throttled"
+	FailureReasonRefusesUs     = "refuses_us"
+	FailureReasonCannotServe   = "cannot_serve"
+	FailureReasonUnknown       = "unknown"
+	// FailureReasonUnclassified: a failed request the router did not classify, a failed subscribe
+	// today (the subscription chapter is not built).
+	FailureReasonUnclassified = "unclassified"
+)
+
+// UnparsedRequestMethod is the method label of a request the router refused before it could read
+// its method (a body that is not JSON, an empty batch, a batch over the limit): it is counted as the
+// caller's error under this name.
+const UnparsedRequestMethod = "unparsed"
+
 type RelayMetrics struct {
-	ProjectHash         string
-	Timestamp           time.Time
-	ChainID             string
-	APIType             string
-	Latency             int64
-	Success             bool
+	ProjectHash string
+	Timestamp   time.Time
+	ChainID     string
+	APIType     string
+	Latency     int64
+	// Success is whether the router returned a reply without an error. The usage events carry it as
+	// before; the success rate reads Outcome instead.
+	Success bool
+	// Outcome, FailureReason and NotFound are how the request counts toward the success rate, set by
+	// the router once the request ends (MAG-5250). An empty Outcome is read from the error alone.
+	Outcome             RequestOutcome
+	FailureReason       string
+	NotFound            bool
 	ComputeUnits        uint64
 	Origin              string
 	ApiMethod           string
@@ -32,6 +87,25 @@ type RelayMetrics struct {
 	IsBatch         bool
 	// Incident tracking fields — set during relay processing
 	HedgeCount uint64 // number of hedge relays sent by the batch ticker for this request
+}
+
+// requestOutcome is how the request counts toward the success rate: the router's Outcome when it set
+// one, else, from err alone, a success or an unclassified failure.
+func (rm *RelayMetrics) requestOutcome(err error) (outcome RequestOutcome, reason string, notFound bool) {
+	switch {
+	case rm.Outcome == RequestOutcomeFailure:
+		reason = rm.FailureReason
+		if reason == "" {
+			reason = FailureReasonUnclassified
+		}
+		return RequestOutcomeFailure, reason, false
+	case rm.Outcome != "":
+		return rm.Outcome, "", rm.Outcome == RequestOutcomeSuccess && rm.NotFound
+	case err == nil:
+		return RequestOutcomeSuccess, "", false
+	default:
+		return RequestOutcomeFailure, FailureReasonUnclassified, false
+	}
 }
 
 func NewRelayAnalytics(projectHash, chainId, apiType string) *RelayMetrics {

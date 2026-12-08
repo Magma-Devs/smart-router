@@ -1551,7 +1551,8 @@ func (rpcss *RPCSmartRouterServer) SendRelay(
 	if err != nil {
 		tracing.RecordError(span, err)
 		// SendParsedRelay writes the event for every request that parses; this one never reaches it.
-		rpcss.writeRelayEnd(ctx, relayEndInput{err: err, cause: err, start: start, dappID: dappID})
+		// A request the parser refused is the caller's error (MAG-5250).
+		rpcss.writeRelayEnd(ctx, relayEndInput{err: err, cause: err, start: start, dappID: dappID, parseRefused: true}).stamp(analytics)
 		return nil, err
 	}
 
@@ -2375,6 +2376,8 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 	defer func() {
 		relayResult, errRet = rpcss.finishGRPCWrite(protocolMessage, relayProcessor, relayResult, errRet)
 		rpcss.noteRelayHealth(ctx, relayProcessor, relayResult, errRet)
+		// How the request counts toward the success rate (MAG-5250) is read from the event, on the
+		// request goroutine, before the listener hands analytics to the metrics.
 		rpcss.writeRelayEnd(ctx, relayEndInput{
 			protocolMessage: protocolMessage,
 			processor:       relayProcessor,
@@ -2382,7 +2385,7 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 			err:             errRet,
 			cause:           cause,
 			start:           relaySentTime,
-		})
+		}).stamp(analytics)
 	}()
 
 	// A batch that holds a write and a request that needs an add-on no write in it needs is refused

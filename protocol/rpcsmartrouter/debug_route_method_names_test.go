@@ -54,6 +54,11 @@ func TestRequestNamedByURL(t *testing.T) {
 // for a node error and for a protocol error alike. An unlisted REST path, which is the caller's own
 // path and may carry a credential, is counted as Default-REDACTED; a listed one loses its leading
 // slash. Before, both kept the path as written.
+// debugRouteNodeError, under a 404, is a node error the tally counts against the provider: one that
+// does not serve what was asked. The caller's mistake (a 400, Cosmos code 3) is no provider's node
+// error and stays off the tally (MAG-5250, Part I R-0.3).
+const debugRouteNodeError = `{"code":5,"message":"block not found"}`
+
 func TestDebugRelayErrors_NameARequestAsRelayEndDoes(t *testing.T) {
 	rand.InitRandomSeed()
 	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
@@ -70,11 +75,11 @@ func TestDebugRelayErrors_NameARequestAsRelayEndDoes(t *testing.T) {
 		wantMethod string
 		nodeErrors bool
 	}{
-		{"a node error on an unlisted path", debugRouteUnlistedPath, relayEndNode{"node-a", relayEndReply(400, `{"code":3,"message":"bad request"}`, 0)}, "Default-REDACTED", true},
+		{"a node error on an unlisted path", debugRouteUnlistedPath, relayEndNode{"node-a", relayEndReply(http.StatusNotFound, debugRouteNodeError, 0)}, "Default-REDACTED", true},
 		{"a protocol error on an unlisted path", debugRouteUnlistedPath, relayEndNode{name: "node-a"}, "Default-REDACTED", false},
-		{"a node error on a listed path", debugRouteListedPath, relayEndNode{"node-a", relayEndReply(400, `{"code":3,"message":"bad request"}`, 0)}, "cosmos/base/tendermint/v1beta1/blocks/latest", true},
+		{"a node error on a listed path", debugRouteListedPath, relayEndNode{"node-a", relayEndReply(http.StatusNotFound, debugRouteNodeError, 0)}, "cosmos/base/tendermint/v1beta1/blocks/latest", true},
 		// The whole path is withheld, whatever characters it holds, as sent or escaped.
-		{"a node error on an unlisted path with a separator", "/v1/x&" + debugRouteSecret + "/status", relayEndNode{"node-a", relayEndReply(400, `{"code":3,"message":"bad request"}`, 0)}, "Default-REDACTED", true},
+		{"a node error on an unlisted path with a separator", "/v1/x&" + debugRouteSecret + "/status", relayEndNode{"node-a", relayEndReply(http.StatusNotFound, debugRouteNodeError, 0)}, "Default-REDACTED", true},
 		{"a protocol error on an unlisted path with an escaped separator", "/v1/x%26" + debugRouteSecret + "/status", relayEndNode{name: "node-a"}, "Default-REDACTED", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -774,15 +775,19 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 	// which count every attempt (retries, hedges, cross-validation) and the router's own
 	// tracker traffic. The latency histogram leaves method out: it is the family whose
 	// series multiply, and per-customer latency is asked per chain.
-	customerRequestLabels := []string{"spec", "apiInterface", "customer", "method"}
+	//
+	// One success-rate rule on every interface (MAG-5250; Part I R-D, R-F, R-0.3): outcome="success"
+	// is an answer or a forwarded not-found reply (not_found="true"), outcome="failure" the router's
+	// or a provider's failure, outcome="caller_error" the caller's mistake, outside the rate. Success
+	// rate = success / (success + failure), which is 1 - failed / (total - caller errors).
 	m.customerRequestsTotal = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "smartrouter_customer_requests_total",
-		Help: `Client requests, once each with their final outcome, by the caller's customer-id header. customer="DefaultDappID": no header. customer="other": past the per-spec customer cap (see smartrouter_customer_overflow_total). Subscription pushes are not counted; the subscribe request is.`,
-	}, customerRequestLabels))
+		Help: `Client requests, once each with their final outcome, by the caller's customer-id header. outcome="success": an answer, a null or empty one included, or a forwarded not-found reply (not_found="true"). outcome="failure": the router's own error reply, a write whose outcome is unknown, or a final provider fault, throttle, refusal of the router, unknown reply or "cannot serve here" (smartrouter_customer_requests_failed_total says which). outcome="caller_error": the caller's mistake, a request the router refused included; it is outside the success rate. customer="DefaultDappID": no header. customer="other": past the per-spec customer cap (see smartrouter_customer_overflow_total). method="unparsed": a request refused before its method could be read. Subscription pushes are not counted; the subscribe request is.`,
+	}, []string{"spec", "apiInterface", "customer", "method", "outcome", "not_found"}))
 	m.customerRequestsFailed = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "smartrouter_customer_requests_failed_total",
-		Help: "Client requests that ended in an error to the client, by the caller's customer-id header. Success rate = 1 - failed / smartrouter_customer_requests_total.",
-	}, customerRequestLabels))
+		Help: `Client requests that failed, by the caller's customer-id header and why: no_providers, no_provider_answer, provider_unavailable and router_fault are the router's own replies; outcome_unknown a write that may have run; provider_fault, throttled, refuses_us, cannot_serve and unknown the class of the reply the client got; unclassified a failed subscribe. A caller's error is never one. Success rate = 1 - failed / (smartrouter_customer_requests_total - smartrouter_customer_requests_total{outcome="caller_error"}).`,
+	}, []string{"spec", "apiInterface", "customer", "method", "reason"}))
 	m.customerEndToEndLatency = registerOrReuse(registerer, prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Name:    "smartrouter_customer_end_to_end_latency_milliseconds",
 		Help:    "End-to-end latency of successful client requests in milliseconds, by the caller's customer-id header. Use histogram_quantile() for percentiles.",
@@ -2256,18 +2261,33 @@ func (m *SmartRouterMetricsManager) SetCSMReportedProvidersCount(chainId, apiInt
 // request's final outcome in Success. It does not touch the per-endpoint families: those are
 // per attempt and owned by RecordDirectRelayEnd, and counting them here too would double count.
 //
-// Not counted: a request the router could not parse (no method — it never reached a chain call),
-// and each push on an open subscription (the subscribe request itself is counted).
+// The request counts by its outcome (RelayMetrics.Outcome, MAG-5250): a success, with
+// not_found="true" for a forwarded not-found reply; a failure, also counted by its reason on
+// smartrouter_customer_requests_failed_total; or the caller's error, outside the success rate. A
+// request the router refused before it could read its method is the caller's error, under
+// method="unparsed".
+//
+// Not counted: any other request with no method (it never reached a chain call), and each push on an
+// open subscription (the subscribe request itself is counted).
 func (m *SmartRouterMetricsManager) SetRelayMetrics(relayMetric *RelayMetrics, err error) {
-	if m == nil || relayMetric == nil || relayMetric.ApiMethod == "" || relayMetric.ApiMethod == SubscriptionDeliveryMethod {
+	if m == nil || relayMetric == nil || relayMetric.ApiMethod == SubscriptionDeliveryMethod {
 		return
 	}
+	outcome, reason, notFound := relayMetric.requestOutcome(err)
 	spec, apiInterface := relayMetric.ChainID, relayMetric.APIType
+	method := UnparsedRequestMethod
+	switch {
+	case relayMetric.ApiMethod != "":
+		method = m.normalizeMethodLabel(spec, relayMetric.ApiMethod)
+	case outcome != RequestOutcomeCallerError:
+		return
+	}
 	customer := m.normalizeCustomerLabel(spec, relayMetric.ProjectHash)
-	method := m.normalizeMethodLabel(spec, relayMetric.ApiMethod)
-	incCounter(m.customerRequestsTotal, spec, apiInterface, customer, method)
+	incCounter(m.customerRequestsTotal, spec, apiInterface, customer, method, string(outcome), strconv.FormatBool(notFound))
+	if outcome == RequestOutcomeFailure {
+		incCounter(m.customerRequestsFailed, spec, apiInterface, customer, method, reason)
+	}
 	if !relayMetric.Success {
-		incCounter(m.customerRequestsFailed, spec, apiInterface, customer, method)
 		return
 	}
 	observeHistogram(m.customerEndToEndLatency, float64(relayMetric.Latency), spec, apiInterface, customer)
