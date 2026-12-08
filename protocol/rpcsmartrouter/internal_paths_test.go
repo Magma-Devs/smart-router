@@ -39,6 +39,27 @@ func TestExpandInternalPaths(t *testing.T) {
 		}, got)
 	})
 
+	t.Run("a shared root's query stays on the url and a trailing slash is one slash (MAG-5259)", func(t *testing.T) {
+		// The path goes under the url's own path, as the chain router's per-path proxies build it
+		// (common.NodeURLWithInternalPath). Appended as text it went inside the query
+		// (".../KEY?network=mainnet/v3") or after the trailing slash (".../KEY//rpc/v0_8").
+		got := expandInternalPaths(
+			[]common.NodeUrl{
+				{Url: "https://ton.example/gw/KEY?network=mainnet"},
+				{Url: "https://strk.example/gw/KEY/"},
+			},
+			[]string{"", "/v3", "/rpc/v0_8"},
+			false,
+			httpOnlyCollections,
+		)
+		require.Equal(t, []common.NodeUrl{
+			{Url: "https://ton.example/gw/KEY/rpc/v0_8?network=mainnet", InternalPath: "/rpc/v0_8"},
+			{Url: "https://ton.example/gw/KEY/v3?network=mainnet", InternalPath: "/v3"},
+			{Url: "https://strk.example/gw/KEY/rpc/v0_8", InternalPath: "/rpc/v0_8"},
+			{Url: "https://strk.example/gw/KEY/v3", InternalPath: "/v3"},
+		}, got)
+	})
+
 	t.Run("a pinned url is taken as it stands", func(t *testing.T) {
 		// tatum serves TON v2 at the host root and v3 under /api/v3, each
 		// pinned. Appending the path again would ask for /v2/v2/…
