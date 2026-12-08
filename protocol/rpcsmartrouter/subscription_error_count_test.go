@@ -94,7 +94,7 @@ func TestSubscriptionErrorFrameIsCountedAsTheSubscriptions(t *testing.T) {
 	require.Equal(t, common.ErrorSourceSubscription, got.source)
 	require.Equal(t, spectypes.APIInterfaceJsonRPC, got.apiInterface)
 	require.Equal(t, "ETH1", got.chainID)
-	require.Equal(t, "NODE_SERVER_ERROR", got.name, "the verdict the order gives the frame's record: a -32000 server error")
+	require.Equal(t, "UNKNOWN_ERROR", got.name, "the verdict the order gives the frame's record: a -32000 no row reads (MAG-5248 item 2)")
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -190,9 +190,9 @@ func TestRefusedRestoreIsCountedAsTheSubscriptions(t *testing.T) {
 // ended the subscription is its one attempt, a node error under the counted name.
 func TestRelayEnd_SubscriptionErrorFrame(t *testing.T) {
 	server := newRelayEndServer(t, "ETH1", spectypes.APIInterfaceJsonRPC, ethJsonRPCParser(t))
-	nodeErr := &rpcclient.JsonError{Code: -32000, Message: "subscription ended by the node"}
+	nodeErr := &rpcclient.JsonError{Code: -32603, Message: "subscription ended by the node"}
 	routerError := subscriptionNodeErrorVerdict("ETH1", spectypes.APIInterfaceJsonRPC, "eth_subscribe", false, nodeErr)
-	require.Equal(t, "NODE_SERVER_ERROR", routerError.Name)
+	require.Equal(t, "NODE_INTERNAL_ERROR", routerError.Name)
 
 	end := server.buildSubscriptionErrorFrameRelayEnd("eth_subscribe", "node-ws", nodeErr, routerError)
 	require.Empty(t, end.guid)
@@ -202,7 +202,7 @@ func TestRelayEnd_SubscriptionErrorFrame(t *testing.T) {
 	require.Equal(t, routerError.Name, end.errorCode)
 	require.Len(t, end.attempts, 1)
 	require.Equal(t, attemptOutcomeNodeError, end.attempts[0].outcome)
-	require.Equal(t, -32000, end.attempts[0].nodeCode)
+	require.Equal(t, -32603, end.attempts[0].nodeCode)
 	require.Equal(t, routerError.Name, end.attempts[0].errorCode)
 	require.Equal(t, "subscription ended by the node", end.attempts[0].message)
 	require.Equal(t, "subscription ended by the node", end.errorText)
