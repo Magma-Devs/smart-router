@@ -540,6 +540,28 @@ func (a ProviderAdmission) Retries() []CheckID {
 	return ids
 }
 
+// FailedAs is the name this pass published a failure of id under, when it is not id's
+// own (MAG-5729): a check that measures from the node's head fails as latest-block when
+// the head read failed, so the gauge and the logs name that, while its retry re-runs the
+// check by its own name (Retries). Empty when the check did not fail, or failed under its
+// own name, at every url.
+func (a ProviderAdmission) FailedAs(id CheckID) string {
+	if id.WholePass() || id.Name == CheckConnect {
+		return ""
+	}
+	for _, outcome := range a.pass {
+		for _, check := range outcome.checks {
+			if check.err == nil || checkIDOf(check.verification) != id {
+				continue
+			}
+			if name := FailedCheck(check.err); name != "" && name != id.Name {
+				return name
+			}
+		}
+	}
+	return ""
+}
+
 // warningKey is one Warning-severity check of one service of one node url.
 type warningKey struct {
 	admissionKey

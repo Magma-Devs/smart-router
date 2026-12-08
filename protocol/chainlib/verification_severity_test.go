@@ -170,6 +170,31 @@ func TestAdmissionFrom_AWarningIsKeptApartFromRefusals(t *testing.T) {
 	require.Empty(t, ProviderAdmission{}.KeepingThrottledFrom(failed).Warnings(), "a check that passed clears it")
 }
 
+// The name a failure of a check was published under, when it is not the check's own
+// (MAG-5729): a check that measures from the head fails as latest-block when the head read
+// failed, while its retry re-runs it by its own name. A check that failed under its own
+// name, passed, or is the whole pass or a dial has none.
+func TestFailedAs_IsTheNameAFailureWasPublishedUnder(t *testing.T) {
+	a, b := common.NodeUrl{Url: "https://a"}, common.NodeUrl{Url: "https://b", Addons: []string{"archive"}}
+	chainID, pruning, archive := baseCollectionOnly("chain-id"), baseCollectionOnly("pruning"), archiveOnBaseCollection()
+	admission, _ := admissionFrom([]nodeUrlOutcome{
+		{url: a, served: a, checks: []checkOutcome{
+			{verification: chainID},
+			{verification: pruning, err: chargedTo(pruning.Name, &VerificationFailure{Check: CheckLatestBlock, Err: errors.New("head read failed")})},
+		}},
+		{url: b, served: b, checks: []checkOutcome{
+			{verification: chainID},
+			{verification: archive, err: chargedTo(archive.Name, errors.New("pruned"))},
+		}},
+	})
+	require.Equal(t, CheckLatestBlock, admission.FailedAs(CheckID{Name: pruning.Name}), "the head read failed: published as latest-block")
+	require.Empty(t, admission.FailedAs(CheckID{Name: archive.Name, Extension: "archive"}), "failed under its own name")
+	require.Empty(t, admission.FailedAs(CheckID{Name: chainID.Name}), "passed")
+	require.Empty(t, admission.FailedAs(CheckID{}), "the whole pass")
+	require.Empty(t, admission.FailedAs(CheckID{Name: CheckConnect}), "a dial")
+	require.Empty(t, ProviderAdmission{}.FailedAs(CheckID{Name: pruning.Name}), "no pass, nothing failed")
+}
+
 // What a retry of a pass re-runs (MAG-3950): every check that failed or that a rate
 // limit kept from answering, once, by verification and the add-on and extension its
 // value covers; the dial of a url it could not dial, or did not ask for its hold-off,
