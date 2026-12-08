@@ -838,11 +838,13 @@ answering but its highest block has not gone up for 10 × the poll divisor track
 least 6 average block times (never less than 30 seconds), while the chain tip
 (`smartrouter_latest_block`) is above it. All three must hold: the cycles show the URL kept answering,
 the time is how long its block stood still (30 s on Solana, 72 s on Ethereum, 60 min on Bitcoin), and
-the tip shows the chain moved on. A quiet chain, where the tip does not move, marks nothing. The tip
-does not follow one URL that answers a block far above the others, so such an answer does not make
-the other URLs look behind. While the tip is not fresh, or is still a first answer that nothing has
-checked (`Provisional` in `/debug/chain-state`), no URL is marked. The mark clears once the URL's
-block goes above the one it was stuck on.
+the tip shows the chain moved on. A quiet chain, where the tip does not move, marks nothing. A tip
+that has been checked refuses an answer far above it (more than the outlier limit), so one such
+answer does not make the other URLs look behind. A tip that has not been checked can itself be that
+answer: the first answer of a pod, or one that arrives after the tip went stale with no majority, has
+nothing to be checked against, and a far-too-high block that comes then becomes the tip. So while
+the tip is unchecked (`Provisional` in `/debug/chain-state`), or is not fresh, no URL is marked. The
+mark clears once the URL's block goes above the one it was stuck on.
 
 A URL that stands still on the tip's own block cannot hold the tip there while another URL climbs
 far ahead of it. When no majority of the URLs has agreed on a block and the tip has not moved, both
