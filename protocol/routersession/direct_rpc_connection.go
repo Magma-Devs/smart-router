@@ -783,6 +783,8 @@ const GRPCContentTypeHeader = "x-grpc-content-type"
 
 // GRPCNodeErrorResponse represents a gRPC error returned as JSON
 type GRPCNodeErrorResponse struct {
+	// ErrorMessage is the node's status message. handleGRPCError masks it with utils.RedactSecrets,
+	// as the node wrote it, before it builds the response.
 	ErrorMessage string `json:"error_message"`
 	ErrorCode    uint32 `json:"error_code"`
 	// ErrorDetails is the node's status details, a google.rpc.Status holding only its details,
@@ -2685,9 +2687,13 @@ func (g *GRPCDirectRPCConnection) handleGRPCError(ctx context.Context, err error
 		errorMessage = err.Error()
 	}
 
-	// Return error as JSON response
+	// Return error as JSON response. The message is masked as the node wrote it, with
+	// utils.RedactSecrets, before the reply is built. The details are masked before it too
+	// (redactStatusDetails), and a stream's ending status masks its message with the same function
+	// as here (ClientStatus). The error returned below keeps the node's text, for the classifier and
+	// the log.
 	resp := GRPCNodeErrorResponse{
-		ErrorMessage: errorMessage,
+		ErrorMessage: utils.RedactSecrets(errorMessage),
 		ErrorCode:    errorCode,
 		ErrorDetails: errorDetails,
 	}

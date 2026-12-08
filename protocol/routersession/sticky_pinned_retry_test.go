@@ -34,6 +34,7 @@ func TestStickyPodLocal_ProviderThatFailedThisRequestIsNotReplaced(t *testing.T)
 			"session-1 is pinned to %s, which already failed this request, yet %s served it with no error", pinned, served)
 	}
 	require.ErrorIs(t, err, SelectedProviderAlreadyFailedError)
+	requireRouterSentence(t, err, "Sticky session provider cannot be retried")
 
 	pin, held := csm.stickySessions.Get("session-1")
 	require.True(t, held, "a failed attempt must not cost the session its choice")
@@ -69,6 +70,7 @@ func TestStickyPodLocal_BusyProviderFailsRatherThanMoving(t *testing.T) {
 			"session-1 is pinned to %s, which is out of compute units, yet %s served it with no error", pinned, served)
 	}
 	require.ErrorIs(t, err, SelectedProviderUnavailableError)
+	requireRouterSentence(t, err, "Sticky session provider cannot take this request; a sticky request is not served by another provider")
 
 	pin, held := csm.stickySessions.Get("session-1")
 	require.True(t, held, "a busy provider must not cost the session its choice")
