@@ -359,6 +359,28 @@ reported. The router leaves the hash empty when no such bytes or reply hash exis
 Upstream gRPC nodes can optionally set `grpc-config.max-receive-message-size` in
 bytes; zero retains the default 512 MiB limit.
 
+### EVM JSON-RPC write verdicts
+
+An EVM raw-transaction send on JSON-RPC (`eth_sendRawTransaction` and its variants),
+alone and not in a batch, on a chain that serves EVM JSON-RPC, is accepted when a copy
+shows the node holds the transaction (MAG-5242). That is a copy that served it, or a
+copy that answered under a 2xx that it already holds the transaction, read as
+`CHAIN_TX_ALREADY_KNOWN` (geth's and Erigon's "already known", Nethermind's
+"AlreadyKnown", Besu's "Known transaction"). Accepted beats every other copy: a
+"nonce too low" that came back first, a 5xx, a 429, a timeout, a copy that never
+answered. The fan-out waits for every copy, as it does for any write. The first copy
+that served the write is the reply when one does; otherwise the client gets the first
+already-known copy as the node sent it, with no `router-identified-node-error`. Either
+way the reply carries `Router-Write-Outcome: accepted` and `Router-Tx-Hash`. The hash
+is keccak-256 of the signed bytes, or the hash a served copy returned when the router
+does not compute one (a ZKsync EIP-712 transaction). In `relay_end`, the
+already-known copy is the attempt with `returned_to_client`, and `outcome` is
+`node_error`, as it is for the node's own reply.
+
+An already-known reply under any other status is still read by that status, so the
+write is unknown. A write every copy answered "nonce too low" goes back as the node's
+reply, with no outcome.
+
 For the three bundled transaction methods, the upstream unary call reads the gRPC
 message envelope and the server's actual `grpc-status` separately over HTTP/2.
 A local receive/decompression limit is a lost reply and cannot become a node
