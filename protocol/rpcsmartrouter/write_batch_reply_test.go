@@ -153,6 +153,27 @@ func requireBatchReply(t *testing.T, read failedReplyClientRead, requests []batc
 	require.Len(t, objects, answered, "one object for each request with an id, and none for a notification")
 }
 
+// requireBatchReplyReadsAnswered is requireBatchReply for a split batch whose reads were answered:
+// each read's object is answer(id), the node's answer under the read's own id.
+func requireBatchReplyReadsAnswered(t *testing.T, read failedReplyClientRead, requests []batchRequest, write chainlib.RouterReplyCode, writeMessage, outcome string, answer func(id string) string) {
+	t.Helper()
+	objects := batchReplyObjects(t, read)
+	answered := 0
+	for _, request := range requests {
+		if request.id == "" {
+			continue
+		}
+		require.Greater(t, len(objects), answered, "request %s has no object: %.400s", request.id, read.body)
+		if request.write {
+			requireFullWriteObject(t, objects[answered], request.id, write, writeMessage, outcome, read.guid)
+		} else {
+			require.JSONEq(t, answer(request.id), string(objects[answered]))
+		}
+		answered++
+	}
+	require.Len(t, objects, answered, "one object for each request with an id, and none for a notification")
+}
+
 // pinnedAndBlocked sends iface pinned to upstream-1 and blocking it, so the router refuses the batch
 // before it asks any provider.
 func pinnedAndBlocked(iface failedReplyInterface) failedReplyInterface {
@@ -213,9 +234,13 @@ func TestWriteBatchReply_EveryWriteGetsItsFullReplyAndEveryReadACompactOne(t *te
 					answeringUpstream(t, http.StatusTooManyRequests, throttle, "application/json"))()
 				require.Equal(t, http.StatusOK, read.status, read.body)
 				require.Equal(t, writeOutcomeUnknown, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
-				requireBatchReply(t, read, requests.batch,
+				// The batch is split (MAG-5279): its reads go as a read batch, and each gets the node's
+				// own answer to it under its own id.
+				requireBatchReplyReadsAnswered(t, read, requests.batch,
 					chainlib.RouterReplyOutcomeUnknown, unknownWriteMessage(""), writeOutcomeUnknown,
-					chainlib.RouterReplyNoProviderAnswer, "No provider answered this request.")
+					func(id string) string {
+						return `{"jsonrpc":"2.0","id":` + id + `,"error":{"code":-32005,"message":"rate limited"}}`
+					})
 			})
 		}
 	}
@@ -383,20 +408,21 @@ func TestWriteBatchReply_NoRequestOfTheBatchIsParsedAgain(t *testing.T) {
 
 // A WebSocket frame has no headers, so on a WebSocket each read's object in the router's reply to a
 // batch that holds a write carries the frame's guid beside router_error: the guid each write's object
-// carries. Here every provider answers 429.
+// carries. Here every provider answers 503 with no body.
 func TestWriteBatchReply_OnAWebSocketEachReadCarriesTheGUID(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
 	}
 	shortWriteBudget(t)
-	const throttle = `{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"rate limited"}}`
 	requests := []batchRequest{{id: `1`}, {write: true, id: `"w1"`}, {}, {write: true, id: `"w2"`}, {id: `"r"`}}
 	for _, b := range batchInterfaces {
 		t.Run(b.name, func(t *testing.T) {
 			iface := writeIface(b.name+" batch", b.chainID, b.apiInterface, http.MethodPost, "/", b.body(requests))
+			// No upstream answers in JSON-RPC, so the reads, which go as a read batch of their own
+			// (MAG-5279), get the router's compact object, and the writes may have run.
 			_, address, _ := startFailedReplyListener(t, iface,
-				answeringUpstream(t, http.StatusTooManyRequests, throttle, "application/json"),
-				answeringUpstream(t, http.StatusTooManyRequests, throttle, "application/json"))
+				answeringUpstream(t, http.StatusServiceUnavailable, "", ""),
+				answeringUpstream(t, http.StatusServiceUnavailable, "", ""))
 			client, _, err := websocket.DefaultDialer.Dial("ws://"+address+"/ws", nil)
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = client.Close() })

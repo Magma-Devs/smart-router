@@ -1577,6 +1577,9 @@ func (rpcss *RPCSmartRouterServer) ParseRelay(
 	ctx, span := tracing.StartInternalSpan(ctx, tracing.SpanParseRelay)
 	defer span.End()
 
+	// The request's headers as the listener handed them over, directives included: the parts of a
+	// batch that holds a write are parsed from them (SetPartParser below).
+	requestMetadata := metadata
 	// remove directive headers
 	metadata, directiveHeaders := rpcss.DirectiveHeaders(metadata)
 	extensions := rpcss.getExtensionsFromDirectiveHeaders(directiveHeaders)
@@ -1623,6 +1626,13 @@ func (rpcss *RPCSmartRouterServer) ParseRelay(
 	relayRequestData := relayprotocol.NewRelayData(ctx, connectionType, url, []byte(req), seenBlock, reqBlock, rpcss.listenEndpoint.ApiInterface, chainMessage.GetRPCMessage().GetHeaders(), chainlib.GetAddon(chainMessage), common.GetExtensionNames(chainMessage.GetExtensions()))
 	protocolMessage = chainlib.NewProtocolMessage(chainMessage, directiveHeaders, relayRequestData, dappID, consumerIp)
 	chainlib.SetExtensionsNotTaken(protocolMessage, notTaken)
+	// A batch that holds a write and a read is sent as two requests, its reads and its writes, each
+	// parsed as this one was (MAG-5279 item 3, sendWriteBatchSplit).
+	if holdsAWriteAndARead(protocolMessage) {
+		chainlib.SetPartParser(protocolMessage, func(ctx context.Context, body []byte) (chainlib.ProtocolMessage, error) {
+			return rpcss.ParseRelay(ctx, url, string(body), connectionType, dappID, consumerIp, requestMetadata)
+		})
+	}
 	return protocolMessage, nil
 }
 
@@ -2361,6 +2371,15 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 	// request is counted under its method too (SetRelayMetrics, MAG-4081).
 	if analytics != nil {
 		analytics.ApiMethod = protocolMessage.GetApi().GetName()
+	}
+
+	// A batch that holds a write and a read is split by kind before any copy leaves (MAG-5279 item 3):
+	// its reads and its writes are each relayed as a request of their own, and each writes its own
+	// relay_end. The add-on refusal below comes first (MAG-5953): such a batch is not split.
+	if !rpcss.refusesWriteBatchForAddOn(protocolMessage) {
+		if split, ok := rpcss.splitWriteBatch(ctx, protocolMessage); ok {
+			return rpcss.sendWriteBatchSplit(ctx, analytics, protocolMessage, split)
+		}
 	}
 
 	relaySentTime := time.Now()

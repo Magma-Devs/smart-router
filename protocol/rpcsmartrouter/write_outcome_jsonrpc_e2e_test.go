@@ -405,37 +405,44 @@ func TestJSONRPCWrite_ABatchHoldingAWriteGetsABatchReply(t *testing.T) {
 	throttled := func(t *testing.T) []string {
 		return []string{answeringUpstream(t, 429, throttle, "application/json"), answeringUpstream(t, 429, throttle, "application/json")}
 	}
+	noProviderAnswered := `{"jsonrpc":"2.0","id":7,"error":{"code":-32093,"message":"No provider answered this request.","data":{"router_error":"NO_PROVIDER_ANSWER"}}}`
 	for _, c := range []struct {
 		name         string
 		upstreams    func(t *testing.T) []string
 		code         chainlib.RouterReplyCode
 		outcome      string
-		writeMessage string
+		writeMessage func(txHash string) string
+		// readObject is the read's object: the node's own answer, or the router's when none came.
+		readObject string
 	}{
-		{"every copy answered 429", throttled, chainlib.RouterReplyOutcomeUnknown, writeOutcomeUnknown, unknownWriteMessage("")},
+		{
+			"every copy answered 429", throttled, chainlib.RouterReplyOutcomeUnknown, writeOutcomeUnknown, unknownWriteMessage,
+			`{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"rate limited"}}`,
+		},
 		{"every port refused", func(t *testing.T) []string {
 			return []string{refusingUpstream(t), refusingUpstream(t)}
-		}, chainlib.RouterReplyNoProviderAnswer, writeOutcomeNotSent, "No provider answered - this transaction was not sent."},
+		}, chainlib.RouterReplyNoProviderAnswer, writeOutcomeNotSent, func(string) string { return "No provider answered - this transaction was not sent." }, noProviderAnswered},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			read := startFailedReplyRouter(t, batch, c.upstreams(t)...)()
 			require.Equal(t, http.StatusOK, read.status, read.body)
 			require.Equal(t, c.outcome, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
-			require.Empty(t, read.header.Get(common.TX_HASH_HEADER_NAME), "a batch has no single transaction")
+			// The batch is split (MAG-5279): its one write goes as a write alone, so its reply names
+			// the transaction's hash.
+			txHash := read.header.Get(common.TX_HASH_HEADER_NAME)
+			require.NotEmpty(t, txHash, "the batch's one write is a write alone, with its hash")
 			var replies []routerWriteReply
 			require.NoError(t, json.Unmarshal([]byte(read.body), &replies), "a batch reply is an array: %s", read.body)
 			require.Len(t, replies, 2, "the notification gets no reply")
 
 			readReply, writeReply := replies[0], replies[1]
 			require.JSONEq(t, `7`, string(readReply.ID), "each request's own id, in the batch's order")
-			require.Equal(t, chainlib.RouterReplyNoProviderAnswer.Code, readReply.Error.Code)
-			require.Equal(t, "No provider answered this request.", readReply.Error.Message, "a read is told nothing about a transaction")
-			requireCompactReadObject(t, batchReplyObjects(t, read)[0], `7`, chainlib.RouterReplyNoProviderAnswer, "No provider answered this request.")
+			require.JSONEq(t, c.readObject, string(batchReplyObjects(t, read)[0]), "the reads go as a read: %s", read.body)
 
 			require.JSONEq(t, `"w8"`, string(writeReply.ID))
 			require.Equal(t, c.code.Code, writeReply.Error.Code)
-			require.Equal(t, c.writeMessage, writeReply.Error.Message)
-			require.Equal(t, map[string]string{"router_error": c.code.Name, "write_outcome": c.outcome, "guid": read.guid}, writeReply.Error.Data)
+			require.Equal(t, c.writeMessage(txHash), writeReply.Error.Message)
+			require.Equal(t, map[string]string{"router_error": c.code.Name, "write_outcome": c.outcome, "guid": read.guid, "tx_hash": txHash}, writeReply.Error.Data)
 		})
 	}
 	t.Run("a batch of notifications", func(t *testing.T) {
@@ -573,10 +580,9 @@ func TestTendermintWrite_ABatchHoldingAWriteGetsABatchReply(t *testing.T) {
 	var replies []routerWriteReply
 	require.NoError(t, json.Unmarshal([]byte(read.body), &replies), "a batch reply is an array: %s", read.body)
 	require.Len(t, replies, 2)
-	require.JSONEq(t, `7`, string(replies[0].ID))
-	require.Equal(t, chainlib.RouterReplyNoProviderAnswer.Code, replies[0].Error.Code)
-	require.Equal(t, "No provider answered this request.", replies[0].Error.Message)
-	requireCompactReadObject(t, batchReplyObjects(t, read)[0], `7`, chainlib.RouterReplyNoProviderAnswer, "No provider answered this request.")
+	// The batch is split (MAG-5279): the read goes as a read, and gets the node's own answer under its
+	// id; the write gets the router's reply for a write whose outcome is unknown.
+	require.JSONEq(t, `{"jsonrpc":"2.0","id":7,"error":{"code":-32005,"message":"rate limited"}}`, string(batchReplyObjects(t, read)[0]))
 	require.JSONEq(t, `"w8"`, string(replies[1].ID))
 	require.Equal(t, chainlib.RouterReplyOutcomeUnknown.Code, replies[1].Error.Code)
 	require.Equal(t, writeOutcomeUnknown, replies[1].Error.Data["write_outcome"])

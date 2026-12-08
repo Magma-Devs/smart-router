@@ -1,6 +1,7 @@
 package chainlib
 
 import (
+	"context"
 	"sort"
 	"strconv"
 	"strings"
@@ -21,6 +22,9 @@ type BaseProtocolMessage struct {
 	// extensionsNotTaken are the extensions a request that holds a write would have taken, named by
 	// its router-extension or added by the router, and was parsed without (SetExtensionsNotTaken).
 	extensionsNotTaken []string
+	// partParser parses a part of this request, a body made of some of its batch's requests, as the
+	// request itself was parsed: the same url, headers and directives (SetPartParser).
+	partParser PartParser
 	// cacheKey memoises HashCacheRequest. The cache lookup and the cache write of one relay run on
 	// different goroutines and must agree on the key, so it is computed once, from the request as
 	// it was first asked for, and the same key is handed to both (MAG-4242).
@@ -182,6 +186,27 @@ func SetExtensionsNotTaken(protocolMessage ProtocolMessage, names []string) {
 func ExtensionsNotTaken(protocolMessage ProtocolMessage) []string {
 	if bpm, ok := protocolMessage.(*BaseProtocolMessage); ok {
 		return bpm.extensionsNotTaken
+	}
+	return nil
+}
+
+// PartParser parses body, a part of a request (some of its batch's requests), as the request itself
+// was parsed.
+type PartParser func(ctx context.Context, body []byte) (ProtocolMessage, error)
+
+// SetPartParser records how the parts of a JSON-RPC or Tendermint RPC batch that holds a write and a
+// read are parsed, so the router can send its reads and its writes each by their own rules (MAG-5279
+// item 3).
+func SetPartParser(protocolMessage ProtocolMessage, parser PartParser) {
+	if bpm, ok := protocolMessage.(*BaseProtocolMessage); ok {
+		bpm.partParser = parser
+	}
+}
+
+// PartParserOf is what SetPartParser recorded: nil when nothing was.
+func PartParserOf(protocolMessage ProtocolMessage) PartParser {
+	if bpm, ok := protocolMessage.(*BaseProtocolMessage); ok {
+		return bpm.partParser
 	}
 	return nil
 }

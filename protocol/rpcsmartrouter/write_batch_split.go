@@ -1,0 +1,389 @@
+package rpcsmartrouter
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strings"
+	"sync"
+
+	"github.com/tidwall/gjson"
+
+	"github.com/magma-Devs/smart-router/protocol/chainlib"
+	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
+	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
+	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
+	"github.com/magma-Devs/smart-router/utils"
+)
+
+// A JSON-RPC or Tendermint RPC batch that holds a write and a read is split by kind before any copy
+// leaves (MAG-5279 item 3, Part IV row 32, Part I R-O). Its reads go as a read request: one provider,
+// retried on another, read from and written to the cache. Its writes go as a write request: one copy
+// to each provider, all at once, never sent again, with the write's verdict. The client gets one
+// batch reply, an object for each request with an id, under that id, in the batch's order.
+//
+// The writes of a batch stay together, as one write request in the batch's order, and a part that
+// holds one request goes as that request alone:
+//
+//   - a node takes a batch's requests in their order, and a chain with sequence numbers refuses a
+//     transaction that arrives before the one it follows, so the writes are not sent apart;
+//   - a write sent alone is a write like any other, with its hash and its outcome headers.
+//
+// Each part is relayed as a request of its own (SendParsedRelay), so each writes its own relay_end
+// event, both under the request's guid.
+
+// writeBatchPart is one part of a split batch: the request made of some of the batch's requests, and
+// their positions in the batch, in order.
+type writeBatchPart struct {
+	message   chainlib.ProtocolMessage
+	positions []int
+}
+
+// writeBatchSplit is a batch that holds a write and a read, split into its reads and its writes.
+type writeBatchSplit struct {
+	elements      []chainlib.BatchElement
+	reads, writes writeBatchPart
+}
+
+// holdsAWriteAndARead reports whether protocolMessage is a JSON-RPC or Tendermint RPC batch that holds
+// a write and a request that is not one, as the parser recorded them (chainlib.BatchElements).
+func holdsAWriteAndARead(protocolMessage chainlib.ProtocolMessage) bool {
+	if !protocolMessage.IsBatch() || !statesWriteOutcome(protocolMessage) {
+		return false
+	}
+	elements, ok := chainlib.BatchElements(protocolMessage)
+	if !ok {
+		return false
+	}
+	writes := 0
+	for _, element := range elements {
+		if element.Write {
+			writes++
+		}
+	}
+	return writes > 0 && writes < len(elements)
+}
+
+// partBody is the request made of members: the member alone for one, a batch for more.
+func partBody(members []json.RawMessage) []byte {
+	if len(members) == 1 {
+		return members[0]
+	}
+	var body bytes.Buffer
+	body.WriteByte('[')
+	for i, member := range members {
+		if i > 0 {
+			body.WriteByte(',')
+		}
+		body.Write(member)
+	}
+	body.WriteByte(']')
+	return body.Bytes()
+}
+
+// splitWriteBatch splits protocolMessage, a batch that holds a write and a read, into its reads and
+// its writes, each parsed as the batch was (chainlib.PartParserOf). ok is false when it is no such
+// batch or a part cannot be made: the batch then goes as it did before, whole, as a write.
+func (rpcss *RPCSmartRouterServer) splitWriteBatch(ctx context.Context, protocolMessage chainlib.ProtocolMessage) (split *writeBatchSplit, ok bool) {
+	if !holdsAWriteAndARead(protocolMessage) {
+		return nil, false
+	}
+	parse := chainlib.PartParserOf(protocolMessage)
+	relayData := protocolMessage.RelayPrivateData()
+	if parse == nil || relayData == nil {
+		return nil, false
+	}
+	elements, _ := chainlib.BatchElements(protocolMessage)
+	var members []json.RawMessage
+	if json.Unmarshal(rpcInterfaceMessages.TrimUTF8BOM(relayData.Data), &members) != nil || len(members) != len(elements) {
+		return nil, false
+	}
+	split = &writeBatchSplit{elements: elements}
+	var readMembers, writeMembers []json.RawMessage
+	for position, element := range elements {
+		if element.Write {
+			split.writes.positions = append(split.writes.positions, position)
+			writeMembers = append(writeMembers, members[position])
+		} else {
+			split.reads.positions = append(split.reads.positions, position)
+			readMembers = append(readMembers, members[position])
+		}
+	}
+	var err error
+	if split.reads.message, err = parse(ctx, partBody(readMembers)); err != nil {
+		utils.FormatDebug("a batch that holds a write is sent whole: its reads do not parse alone", utils.LogAttr("error", err.Error()), utils.LogAttr("GUID", ctx))
+		return nil, false
+	}
+	if split.writes.message, err = parse(ctx, partBody(writeMembers)); err != nil {
+		utils.FormatDebug("a batch that holds a write is sent whole: its writes do not parse alone", utils.LogAttr("error", err.Error()), utils.LogAttr("GUID", ctx))
+		return nil, false
+	}
+	if chainlib.GetStateful(split.reads.message) == common.CONSISTENCY_SELECT_ALL_PROVIDERS || !statesWriteOutcome(split.writes.message) {
+		return nil, false
+	}
+	return split, true
+}
+
+// partOutcome is how one part's relay ended.
+type partOutcome struct {
+	result    *common.RelayResult
+	err       error
+	analytics *metrics.RelayMetrics
+}
+
+// sendWriteBatchSplit relays split's reads and writes at once, each as a request of its own, and
+// answers the batch with one reply built from both (writeBatchReply).
+func (rpcss *RPCSmartRouterServer) sendWriteBatchSplit(ctx context.Context, analytics *metrics.RelayMetrics, protocolMessage chainlib.ProtocolMessage, split *writeBatchSplit) (*common.RelayResult, error) {
+	relayPart := func(part writeBatchPart) partOutcome {
+		var partAnalytics *metrics.RelayMetrics
+		if analytics != nil {
+			copied := *analytics
+			partAnalytics = &copied
+		}
+		result, err := rpcss.SendParsedRelay(ctx, partAnalytics, part.message)
+		return partOutcome{result: result, err: err, analytics: partAnalytics}
+	}
+	var reads, writes partOutcome
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); reads = relayPart(split.reads) }()
+	go func() { defer wg.Done(); writes = relayPart(split.writes) }()
+	wg.Wait()
+
+	// A pin on a name the router does not have is the listener's refusal of the whole request (MAG-3800):
+	// both parts end with it, and the listener answers it once, with the write's not-sent header.
+	for _, part := range []partOutcome{writes, reads} {
+		if errors.Is(part.err, routersession.SelectedProviderNotConfiguredError) {
+			mergePartAnalytics(analytics, protocolMessage, reads.analytics, writes.analytics, false)
+			return part.result, part.err
+		}
+	}
+
+	err := writes.err
+	if err == nil {
+		err = reads.err
+	}
+	mergePartAnalytics(analytics, protocolMessage, reads.analytics, writes.analytics, err == nil)
+	return rpcss.writeBatchReply(ctx, split, reads, writes, err), err
+}
+
+// writeBatchReply is the reply to a split batch: one object for each request with an id, under that
+// id, in the batch's order, each taken from its part's reply (partReplyObjects), and HTTP 200. Its
+// headers are the write's, then any of the reads' the write's do not carry. When a part failed, the
+// reply is carried as an upstream's answer is (ClientFacing), so the listener sends it as it is.
+func (rpcss *RPCSmartRouterServer) writeBatchReply(ctx context.Context, split *writeBatchSplit, reads, writes partOutcome, err error) *common.RelayResult {
+	objects := make([][]byte, len(split.elements))
+	rpcss.fillPartObjects(ctx, objects, split, split.reads, reads, false)
+	rpcss.fillPartObjects(ctx, objects, split, split.writes, writes, true)
+	var body []byte
+	answered := 0
+	for _, object := range objects {
+		if object == nil {
+			continue
+		}
+		if answered == 0 {
+			body = append(body, '[')
+		} else {
+			body = append(body, ',')
+		}
+		body = append(body, object...)
+		answered++
+	}
+	if answered > 0 {
+		body = append(body, ']')
+	}
+
+	reply := &common.RelayResult{
+		StatusCode: http.StatusOK,
+		Finalized:  true,
+		Reply:      &pairingtypes.RelayReply{Metadata: mergedPartMetadata(writes.result, reads.result)},
+	}
+	if err != nil {
+		reply.ClientFacing = &common.ClientFacingError{
+			UpstreamStatus:      http.StatusOK,
+			UpstreamBody:        body,
+			UpstreamContentType: common.JSONContentType,
+		}
+		return reply
+	}
+	reply.Reply.Data = body
+	return reply
+}
+
+// mergedPartMetadata is the write part's reply headers, then each of the read part's that the write's
+// do not carry by name.
+func mergedPartMetadata(writes, reads *common.RelayResult) []pairingtypes.Metadata {
+	merged := append([]pairingtypes.Metadata(nil), writes.GetReply().GetMetadata()...)
+	for _, md := range reads.GetReply().GetMetadata() {
+		carried := false
+		for _, have := range merged {
+			if strings.EqualFold(have.Name, md.Name) {
+				carried = true
+				break
+			}
+		}
+		if !carried {
+			merged = append(merged, md)
+		}
+	}
+	return merged
+}
+
+// fillPartObjects puts each of part's requests with an id its object in objects, at its position in
+// the batch: the one the part's reply holds for it, or, when the reply holds none, the router's own
+// (partFallbackObject).
+func (rpcss *RPCSmartRouterServer) fillPartObjects(ctx context.Context, objects [][]byte, split *writeBatchSplit, part writeBatchPart, outcome partOutcome, write bool) {
+	elements := make([]chainlib.BatchElement, len(part.positions))
+	for i, position := range part.positions {
+		elements[i] = split.elements[position]
+	}
+	replies := partReplyObjects(partReplyBody(outcome), elements)
+	for i, position := range part.positions {
+		if elements[i].ID == nil {
+			continue
+		}
+		if replies[i] != nil {
+			objects[position] = replies[i]
+			continue
+		}
+		objects[position] = rpcss.partFallbackObject(ctx, elements[i], write, outcome)
+	}
+}
+
+// partReplyBody is the body a part's relay ended with: the answer it was served, or, when it failed,
+// the answer an upstream gave that the listener would have forwarded, or the node's own reply; nil
+// when there is none.
+func partReplyBody(outcome partOutcome) []byte {
+	if outcome.result == nil {
+		return nil
+	}
+	if outcome.err != nil && outcome.result.ClientFacing != nil && len(outcome.result.ClientFacing.UpstreamBody) > 0 {
+		return outcome.result.ClientFacing.UpstreamBody
+	}
+	return outcome.result.GetReply().GetData()
+}
+
+// partReplyObjects pairs body, a part's reply, with the part's requests, elements: the object that
+// answers each, nil for one it holds none for. Only a JSON-RPC reply answers a request
+// (rpcInterfaceMessages.IsJsonrpcReply): a gateway's own body, such as {"message":"no healthy
+// upstream"} under a 503, answers none.
+//
+//   - A part of one request was sent as that request alone, so its reply is its object.
+//   - A batch's reply is an array: each object answers the first request not yet answered that has its
+//     id. The JSON-RPC sender wrote each request's own id back onto it (restoreCallerIDs), so a
+//     request's id is matched as the caller wrote it.
+//   - A batch answered with a single object, a node's refusal of the whole batch, answers each request
+//     with an id, under that id.
+func partReplyObjects(body []byte, elements []chainlib.BatchElement) [][]byte {
+	objects := make([][]byte, len(elements))
+	trimmed, _ := trimmedJSON(body)
+	parsed := gjson.ParseBytes(trimmed)
+	if len(trimmed) == 0 || !json.Valid(trimmed) {
+		return objects
+	}
+	if len(elements) == 1 {
+		switch {
+		case parsed.IsObject() && rpcInterfaceMessages.IsJsonrpcReply(trimmed):
+			objects[0] = trimmed
+		case parsed.IsArray():
+			if members := arrayMembers(parsed); len(members) == 1 && rpcInterfaceMessages.IsJsonrpcReply([]byte(members[0].Raw)) {
+				objects[0] = []byte(members[0].Raw)
+			}
+		}
+		return objects
+	}
+	switch {
+	case parsed.IsArray():
+		for _, member := range arrayMembers(parsed) {
+			id, _, _, found := objectID(member)
+			if !found || !rpcInterfaceMessages.IsJsonrpcReply([]byte(member.Raw)) {
+				continue
+			}
+			for i, element := range elements {
+				if objects[i] == nil && element.ID != nil && bytes.Equal(bytes.TrimSpace(element.ID), []byte(id.Raw)) {
+					objects[i] = []byte(member.Raw)
+					break
+				}
+			}
+		}
+	case parsed.IsObject() && rpcInterfaceMessages.IsJsonrpcReply(trimmed):
+		_, start, end, found := objectID(parsed)
+		for i, element := range elements {
+			if element.ID == nil {
+				continue
+			}
+			if found {
+				objects[i] = applySplices(trimmed, []splice{{start, end, element.ID}})
+			} else {
+				objects[i] = trimmed
+			}
+		}
+	}
+	return objects
+}
+
+// partFallbackObject is the router's own object for a request its part's reply holds none for, under
+// the request's id. A read's code is the one a read of a batch that holds a write gets
+// (readInBatchReply): PROVIDER_UNAVAILABLE for a pin the router cannot use, NO_PROVIDERS when no
+// provider could be asked at all, else NO_PROVIDER_ANSWER. A write's is the full reply of a write whose outcome is unknown: the router cannot
+// say it was not sent. A read's is compact, as a read's is in the router's reply to a batch that holds
+// a write (writeOutcomeReply): its code, a short sentence, and router_error alone in data, and the
+// guid too on a WebSocket frame, which has no Router-Guid header.
+func (rpcss *RPCSmartRouterServer) partFallbackObject(ctx context.Context, element chainlib.BatchElement, write bool, outcome partOutcome) []byte {
+	err := outcome.err
+	guid := requestGUID(ctx)
+	var replyElement chainlib.RouterReplyElement
+	if write {
+		replyElement = chainlib.RouterReplyElement{
+			Code:    chainlib.RouterReplyOutcomeUnknown,
+			Message: unknownWriteMessage(""),
+			Fields:  map[string]string{"write_outcome": writeOutcomeUnknown, "guid": guid},
+		}
+	} else {
+		code, message := chainlib.RouterReplyNoProviderAnswer, "No provider answered this request."
+		switch {
+		case errors.Is(err, routersession.SelectedProviderUnavailableError):
+			code, message = chainlib.RouterReplyProviderUnavailable, "The selected provider cannot be asked."
+		case errors.Is(err, routersession.PairingListEmptyError) && !answeredBy(outcome):
+			code, message = chainlib.RouterReplyNoProviders, "No provider can serve this request."
+		}
+		replyElement = chainlib.RouterReplyElement{Code: code, Message: message}
+		if _, onWebSocket := utils.GetConnectionIdentifier(ctx); onWebSocket {
+			replyElement.Fields = map[string]string{"guid": guid}
+		}
+	}
+	element.Write = write
+	array := chainlib.ConvertToJsonRpcRouterBatchReply([]chainlib.BatchElement{element}, replyElement, replyElement)
+	var objects []json.RawMessage
+	if json.Unmarshal(array, &objects) != nil || len(objects) != 1 {
+		return nil
+	}
+	return objects[0]
+}
+
+// answeredBy reports whether an upstream is named on a part's result: the part reached a provider.
+func answeredBy(outcome partOutcome) bool {
+	return outcome.result != nil && outcome.result.ProviderInfo.ProviderAddress != ""
+}
+
+// mergePartAnalytics is the batch's request analytics from its parts': the write's, under the batch's
+// method, a success when both parts were, the longer of the two latencies, and the compute units and
+// hedges of both.
+func mergePartAnalytics(into *metrics.RelayMetrics, protocolMessage chainlib.ProtocolMessage, reads, writes *metrics.RelayMetrics, success bool) {
+	if into == nil || reads == nil || writes == nil {
+		return
+	}
+	merged := *writes
+	merged.ApiMethod = protocolMessage.GetApi().GetName()
+	merged.Success = success
+	merged.Latency = max(reads.Latency, writes.Latency)
+	merged.ComputeUnits = reads.ComputeUnits + writes.ComputeUnits
+	merged.HedgeCount = reads.HedgeCount + writes.HedgeCount
+	merged.CacheHit = reads.CacheHit && writes.CacheHit
+	merged.IsBatch = true
+	*into = merged
+}
