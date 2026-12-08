@@ -133,6 +133,7 @@ func (apip *JsonRPCChainParser) ParseMsg(url string, data []byte, connectionType
 	}
 	// The cache never writes the request as final when the fold left an element out (MAG-4650).
 	nodeMsg.blocklessElement = walk.blockless
+	nodeMsg.batchElements = walk.elements
 	apip.BaseChainParser.ExtensionParsing(apiCollection.CollectionData.AddOn, nodeMsg, extensionInfo)
 	return nodeMsg, nil
 }
