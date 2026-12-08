@@ -1118,9 +1118,9 @@ included) or that names no REST api the chain or an import declares
 (`specvalidate.plainTextAPIs`): the list matches a read's method exactly, so a typo would leave the
 read it meant JSON-only.
 
-**Redirects: a read follows its own site's, a write never** (Avi, 2026-12-06). A REST read follows a
-redirect to the configured url's own host or a subdomain of it (the hostname, the port ignored), http
-to https allowed and never https to http, up to ten hops (`routersession.RedirectsSameSite`).
+**Redirects: a read follows its own site's, a write its own site's 307 or 308** (Avi, 2026-12-06 and
+2026-12-08). A REST read follows a redirect to the configured url's own host or a subdomain of it
+(the hostname, the port ignored), http to https allowed and never https to http, up to ten hops (`routersession.RedirectsSameSite`).
 Arweave's gateway answers a read of `/{id}` by redirecting to a subdomain of its own, and only the
 site the operator configured may answer for it. A GET or HEAD read follows any such redirect. A read
 of another method (java-tron's HTTP API reads by POST) follows a 307 or 308 only, which Go sends
@@ -1128,10 +1128,13 @@ again with its method and body; a 301, 302 or 303 would turn it into a GET witho
 request, so it is not followed (`followsRedirect`). Each followed hop carries the url's auth headers,
 as Go's client forwards them on a same-site hop, and its `auth-query`, which the router adds to the
 hop as to the first request. A redirect anywhere else is not followed: the url's headers would go
-with it. A write or a broadcast follows none (`RedirectsNever`, from `RestMessage.IsRead` through
-`routersession.RESTRedirects`): following one sends the signed transaction again, somewhere the
-operator did not configure, or turns it into a GET. A redirect the request did not follow ends the
-attempt with no answer (`routersession.ErrRedirectNotFollowed`, `NODE_URL_REFUSED`), on a write as
+with it. A write or a broadcast follows its own site's 307 or 308 only, whatever its method
+(`RedirectsSameSiteResend`, from `RestMessage.IsRead` through `routersession.RESTRedirects`; Avi,
+2026-12-08): Go sends that hop again with the same method and body, and the server that answered it
+did not take the request, so the transaction is delivered once. A 301, 302 or 303 would turn the
+write into a GET without its body, and a redirect off the url's own site would send the signed
+transaction somewhere the operator did not configure: neither is followed. A redirect the request did
+not follow ends the attempt with no answer (`routersession.ErrRedirectNotFollowed`, `NODE_URL_REFUSED`), on a write as
 on a read, so the write's outcome can read it; it is the upstream's answer, not a router protocol
 error (`isProtocolFailure`). The checks (boot verification, the spec re-verifier, `smart-router
 health`, `smart-router test`) send through chainlib's REST proxy with the same policy, so a url that

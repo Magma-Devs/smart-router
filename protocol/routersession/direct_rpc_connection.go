@@ -298,7 +298,7 @@ const (
 	// JSON-RPC, Tendermint RPC and GraphQL keep.
 	RedirectsFollowed RedirectPolicy = iota
 	// RedirectsSameSite is a REST read's, a REST check's and the REST poller's (rulebook Part V row 11,
-	// MAG-5254; Avi, 2026-12-06: a read follows a redirect to the url's own site only, a write never).
+	// MAG-5254; Avi, 2026-12-06: a read follows a redirect to the url's own site only).
 	// It follows up to maxSameSiteRedirects hops, each to the configured url's own host or a subdomain
 	// of it (the hostname, the port ignored), http to https allowed and never https to http, and each
 	// hop carries the url's auth-query as the first request did. A chain's gateway can answer a read by
@@ -309,10 +309,14 @@ const (
 	// method and body; a 301, 302 or 303 would turn it into a GET without its body, another request
 	// than the one the client sent (followsRedirect).
 	RedirectsSameSite
-	// RedirectsNever is a REST write's and broadcast's (RESTRedirects): a redirect is never followed.
-	// Following it sends the signed transaction again, somewhere the operator did not configure, or
-	// turns a POST into a GET.
-	RedirectsNever
+	// RedirectsSameSiteResend is a REST write's and broadcast's (RESTRedirects; Avi, 2026-12-08). It
+	// follows a redirect as RedirectsSameSite does, to the url's own site only, but a 307 or 308 only,
+	// whatever the request's method: Go sends that hop again with the same method and body, and the
+	// server that answered it did not take the request, so the transaction is delivered once. A 301,
+	// 302 or 303 would turn the write into a GET without its body, and a redirect off the url's own
+	// site would send the signed transaction somewhere the operator did not configure: neither is
+	// followed (followsRedirect).
+	RedirectsSameSiteResend
 )
 
 // ErrRedirectNotFollowed is the cause of an attempt the REST sender ends on a redirect its policy
@@ -321,13 +325,13 @@ const (
 var ErrRedirectNotFollowed = errors.New("the url answered with a redirect, which the router does not follow")
 
 // RESTRedirects is the RedirectPolicy of a REST request, by whether it is a read (RestMessage.IsRead):
-// RedirectsSameSite for a read, RedirectsNever for a write or a broadcast. The relay sender and
-// chainlib's REST proxy, which sends the checks, both take it from here.
+// RedirectsSameSite for a read, RedirectsSameSiteResend for a write or a broadcast. The relay sender
+// and chainlib's REST proxy, which sends the checks, both take it from here.
 func RESTRedirects(isRead bool) RedirectPolicy {
 	if isRead {
 		return RedirectsSameSite
 	}
-	return RedirectsNever
+	return RedirectsSameSiteResend
 }
 
 // WithRedirectPolicy returns ctx carrying the redirect policy CheckRedirect applies to a request sent
@@ -367,11 +371,9 @@ const maxSameSiteRedirects = 10
 func CheckRedirect(request *http.Request, via []*http.Request) error {
 	rule, _ := request.Context().Value(redirectPolicyKey{}).(redirectRule)
 	switch rule.policy {
-	case RedirectsNever:
-		return http.ErrUseLastResponse
-	case RedirectsSameSite:
+	case RedirectsSameSite, RedirectsSameSiteResend:
 		// via holds every request already made, the first one included: len(via) redirects so far.
-		if !followsRedirect(via[0].Method, request.Response) || len(via) > maxSameSiteRedirects ||
+		if !followsRedirect(via[0].Method, request.Response, rule.policy == RedirectsSameSiteResend) || len(via) > maxSameSiteRedirects ||
 			!sameSite(via[0].URL, request.URL) || downgrades(via[len(via)-1].URL, request.URL) {
 			return http.ErrUseLastResponse
 		}
@@ -384,13 +386,14 @@ func CheckRedirect(request *http.Request, via []*http.Request) error {
 	return nil
 }
 
-// followsRedirect reports whether a read first sent with method may follow the same-site redirect
-// answered by redirect (the hop's http.Request.Response): a GET or a HEAD any redirect, a read of
-// another method a 307 or 308 only. Go sends a 307's or 308's hop with the first request's method
-// and body (http.NewRequestWithContext sets GetBody for the bytes readers every sender here uses);
-// a 301, 302 or 303 would turn it into a GET without its body.
-func followsRedirect(method string, redirect *http.Response) bool {
-	if method == http.MethodGet || method == http.MethodHead {
+// followsRedirect reports whether a request first sent with method may follow the same-site redirect
+// answered by redirect (the hop's http.Request.Response). A request that must be sent again unchanged
+// (resendOnly: a write, RedirectsSameSiteResend) and a read of another method than GET or HEAD follow
+// a 307 or 308 only; a GET or HEAD read follows any redirect. Go sends a 307's or 308's hop with the
+// first request's method and body (http.NewRequestWithContext sets GetBody for the bytes readers
+// every sender here uses); a 301, 302 or 303 would turn it into a GET without its body.
+func followsRedirect(method string, redirect *http.Response, resendOnly bool) bool {
+	if !resendOnly && (method == http.MethodGet || method == http.MethodHead) {
 		return true
 	}
 	return redirect != nil && (redirect.StatusCode == http.StatusTemporaryRedirect || redirect.StatusCode == http.StatusPermanentRedirect)

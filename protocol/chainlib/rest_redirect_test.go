@@ -166,7 +166,8 @@ func TestRestChainProxy_AChecksRedirectsAreTheRelays_MAG5254(t *testing.T) {
 // poll are reads sent with a body. A url behind a same-site 307 or 308, an http to https one for
 // example, keeps passing them, the read sent again with its method and body, as its relays and polls
 // do; a 302 would turn the read into a GET without its body, so it fails the check as it fails the
-// relay. A write never follows one (routersession.RedirectsSameSite, MAG-5254; Avi, 2026-12-06).
+// relay. A write follows its own site's 307 or 308 only, sent again unchanged, and never a 302
+// (routersession.RedirectsSameSiteResend, MAG-5254; Avi, 2026-12-08).
 func TestRestChainProxy_ATronCheckFollowsASameSite307_MAG5254(t *testing.T) {
 	spec, err := specutils.GetSpecFromLocalDirs([]string{"testdata"}, "TRX")
 	require.NoError(t, err)
@@ -203,10 +204,19 @@ func TestRestChainProxy_ATronCheckFollowsASameSite307_MAG5254(t *testing.T) {
 		hits, _ := node.received()
 		require.Zero(t, hits)
 	})
-	t.Run("a write behind a same-site 307 follows nothing", func(t *testing.T) {
-		node, _, err := send(t, "/wallet/broadcasttransaction", `{"raw_data_hex":"0a02"}`, http.StatusTemporaryRedirect)
+	t.Run("a write behind a same-site 307 is followed, sent once with its body", func(t *testing.T) {
+		node, reply, err := send(t, "/wallet/broadcasttransaction", `{"raw_data_hex":"0a02"}`, http.StatusTemporaryRedirect)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, reply.StatusCode)
+		hits, hop := node.received()
+		require.Equal(t, 1, hits, "the target gets the write once")
+		require.Equal(t, http.MethodPost, hop.Method)
+		require.JSONEq(t, `{"raw_data_hex":"0a02"}`, node.lastRequestBody())
+	})
+	t.Run("a write behind a 302 follows nothing", func(t *testing.T) {
+		node, _, err := send(t, "/wallet/broadcasttransaction", `{"raw_data_hex":"0a02"}`, http.StatusFound)
 		require.ErrorIs(t, err, routersession.ErrRedirectNotFollowed)
 		hits, _ := node.received()
-		require.Zero(t, hits, "a write's redirect is never followed")
+		require.Zero(t, hits, "a write's 302 is never followed")
 	})
 }

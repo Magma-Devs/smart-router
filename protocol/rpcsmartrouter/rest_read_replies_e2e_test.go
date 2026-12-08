@@ -239,7 +239,7 @@ func TestRESTRead_ProviderRepliesReadByTheChaptersOrder_MAG5254(t *testing.T) {
 		// A read the spec does not mark stateful but sends with a body (POST; java-tron's HTTP API reads
 		// so) follows a 307 or 308 to its own host, which Go sends again with its method and body. A 302
 		// would turn it into a GET without its body: it is followed nowhere (Avi, 2026-12-06: a read
-		// follows its own site's redirects, a write never).
+		// follows its own site's redirects).
 		post := rest
 		post.method, post.path, post.body = http.MethodPost, "/cosmos/tx/v1beta1/simulate", `{"tx_bytes":"CpIBCo8B"}`
 		t.Run("a POST read's 307 to the url's own host is followed, its body sent again", func(t *testing.T) {
@@ -265,15 +265,40 @@ func TestRESTRead_ProviderRepliesReadByTheChaptersOrder_MAG5254(t *testing.T) {
 				routerErrorMessage(t, post, read.body))
 		})
 
-		// A write never follows a redirect, to its own host either: the signed transaction goes
-		// nowhere the operator did not configure, and no 3xx reaches the client.
+		// A write follows its own site's 307 or 308 only (Avi, 2026-12-08): Go sends it again with the
+		// same method and body, and the server that answered it did not take it, so each copy reaches
+		// the target once. A 301, 302 or 303 would turn it into a GET without its body, and a redirect
+		// off the url's own site would send the signed transaction somewhere the operator did not
+		// configure: neither is followed, and no 3xx reaches the client.
 		write := rest
 		write.method, write.path, write.body = http.MethodPost, "/cosmos/tx/v1beta1/txs", `{"tx_bytes":"CpIBCo8B","mode":"BROADCAST_MODE_SYNC"}`
 		for _, status := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
-			t.Run(fmt.Sprintf("a write's %d is followed nowhere and is no answer", status), func(t *testing.T) {
+			t.Run(fmt.Sprintf("a write's %d to the url's own host is followed, its body sent again once", status), func(t *testing.T) {
 				reset()
 				var arrivals atomic.Int32
 				read := startFailedReplyRouter(t, write, redirecting(onSite, status, &arrivals), redirecting(onSite, status, &arrivals))()
+				require.EqualValues(t, 2, arrivals.Load(), "the write goes to every provider once")
+				require.EqualValues(t, 2, targetHits.Load(), "each copy's redirect is followed once")
+				method, body := targetRequest()
+				require.Equal(t, http.MethodPost, method)
+				require.JSONEq(t, write.body, body, "the hop carries the write's body")
+				require.Equal(t, http.StatusOK, read.status, read.body)
+				require.JSONEq(t, answer, read.body)
+			})
+		}
+		for _, tc := range []struct {
+			name   string
+			to     string
+			status int
+		}{
+			{"a write's 302 to the url's own host", onSite, http.StatusFound},
+			{"a write's 303 to the url's own host", onSite, http.StatusSeeOther},
+			{"a write's 307 to another site", offSite, http.StatusTemporaryRedirect},
+		} {
+			t.Run(tc.name+" is followed nowhere and is no answer", func(t *testing.T) {
+				reset()
+				var arrivals atomic.Int32
+				read := startFailedReplyRouter(t, write, redirecting(tc.to, tc.status, &arrivals), redirecting(tc.to, tc.status, &arrivals))()
 				require.Zero(t, targetHits.Load(), "the place a write's redirect points to is never asked")
 				require.EqualValues(t, 2, arrivals.Load(), "the write goes to every provider once")
 				require.False(t, read.status >= 300 && read.status < 400, "no 3xx reaches the client, got %d", read.status)

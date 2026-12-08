@@ -188,7 +188,7 @@ func TestDoHTTPRequest_ARESTReadFollowsARedirectToItsOwnSiteOnly(t *testing.T) {
 	// A read of another method than GET or HEAD (java-tron's HTTP API reads by POST) follows a 307 or
 	// 308 to its own site, which Go sends again with its method and body. A 301, 302 or 303 would turn
 	// it into a GET without its body, another request: it is not followed (Avi, 2026-12-06: a read
-	// follows its own site's redirects, a write never).
+	// follows its own site's redirects).
 	for _, status := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
 		t.Run(fmt.Sprintf("a POST read's %d to its own site is followed, its method and body sent again", status), func(t *testing.T) {
 			sites := newRedirectSites(t)
@@ -230,16 +230,47 @@ func TestDoHTTPRequest_ARESTReadFollowsARedirectToItsOwnSiteOnly(t *testing.T) {
 		require.Zero(t, sites.hitsOn("http://d.tron.gateway.test"))
 	})
 
-	t.Run("a write follows no redirect, to a subdomain of its own either", func(t *testing.T) {
+	// A write follows its own site's 307 or 308 only (Avi, 2026-12-08): Go sends it again with the same
+	// method and body, and the server that answered it did not take it, so the transaction reaches the
+	// target once. A 301, 302 or 303 would turn it into a GET without its body, and a redirect off the
+	// url's own site would send it somewhere the operator did not configure: neither is followed.
+	write := func(t *testing.T, doer HTTPDirectRPCDoer, method, url string) *HTTPDirectRPCResponse {
+		t.Helper()
+		response, err := doer.DoHTTPRequest(context.Background(), HTTPRequestParams{Method: method, URL: url, Body: []byte(`{"tx":"00"}`), ContentType: "application/json", Redirects: RESTRedirects(false)})
+		require.NoError(t, err)
+		return response
+	}
+	for _, status := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		t.Run(fmt.Sprintf("a write's %d to its own site is followed, the same request sent once", status), func(t *testing.T) {
+			sites := newRedirectSites(t)
+			doer := redirectTestConnection(t, sites, "http://gateway.test")
+			response := write(t, doer, http.MethodPost, fmt.Sprintf("http://gateway.test/tx?status=%d&to=https://landed.gateway.test/tx", status))
+			require.Equal(t, http.StatusOK, response.StatusCode, "the target's answer is the reply")
+			require.Equal(t, 1, sites.hitsOn("http://gateway.test"))
+			require.Equal(t, 1, sites.hitsOn("https://landed.gateway.test"), "the target gets the write once")
+			hop := sites.lastOn("https://landed.gateway.test")
+			require.NotNil(t, hop)
+			require.Equal(t, http.MethodPost, hop.Method)
+			require.Equal(t, `{"tx":"00"}`, sites.bodyOn("https://landed.gateway.test"), "the hop carries the identical body")
+		})
+	}
+	for _, status := range []int{http.StatusMovedPermanently, http.StatusFound, http.StatusSeeOther} {
+		t.Run(fmt.Sprintf("a write's %d is not followed, to its own site either", status), func(t *testing.T) {
+			sites := newRedirectSites(t)
+			doer := redirectTestConnection(t, sites, "http://gateway.test")
+			for _, method := range []string{http.MethodPost, http.MethodGet} {
+				response := write(t, doer, method, fmt.Sprintf("http://gateway.test/tx?status=%d&to=http://landed.gateway.test/tx", status))
+				require.Equal(t, status, response.StatusCode, "%s: the redirect is the reply", method)
+			}
+			require.Zero(t, sites.hitsOn("http://landed.gateway.test"), "the place it points to is never asked")
+		})
+	}
+	t.Run("a write's 307 off its own site is not followed", func(t *testing.T) {
 		sites := newRedirectSites(t)
 		doer := redirectTestConnection(t, sites, "http://gateway.test")
-		for _, status := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
-			url := fmt.Sprintf("http://gateway.test/tx?status=%d&to=http://landed.gateway.test/tx", status)
-			response, err := doer.DoHTTPRequest(context.Background(), HTTPRequestParams{Method: http.MethodPost, URL: url, Body: []byte(`{"tx":"00"}`), ContentType: "application/json", Redirects: RedirectsNever})
-			require.NoError(t, err)
-			require.Equal(t, status, response.StatusCode, "the redirect is the reply")
-		}
-		require.Zero(t, sites.hitsOn("http://landed.gateway.test"), "the place a write's redirect points to is never asked")
+		response := write(t, doer, http.MethodPost, "http://gateway.test/tx?status=307&to=http://elsewhere.test/tx")
+		require.Equal(t, http.StatusTemporaryRedirect, response.StatusCode, "the redirect is the reply")
+		require.Zero(t, sites.hitsOn("http://elsewhere.test"), "the signed transaction goes nowhere the operator did not configure")
 	})
 
 	t.Run("a request with no policy of its own follows any redirect, as Go does", func(t *testing.T) {

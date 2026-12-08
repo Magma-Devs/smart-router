@@ -399,11 +399,13 @@ whose message decodes as the method's type, read with bundled definitions (MAG-5
 `abci_query` whose `result.response.code` ≠ 0 is an answer that is never cached (MAG-5248 item 10).
 A REST read follows a redirect to the configured url's own host or a subdomain of it, the port
 ignored, http to https allowed and never the reverse, up to ten hops, each carrying the url's auth
-headers and `auth-query` (Avi, 2026-12-06: a read follows its own site's redirects, a write never;
-Arweave's gateway answers a read by redirecting to a subdomain of its own). A GET or HEAD read
-follows any such redirect; a read of another method (Tron's HTTP API reads by POST) a 307 or 308
-only, sent again with its method and body. A redirect anywhere else, a 301, 302 or 303 on a read of
-another method, and any redirect on a write or a broadcast, is no answer: `NODE_URL_REFUSED` (`C5`).
+headers and `auth-query` (Avi, 2026-12-06: a read follows its own site's redirects; Arweave's
+gateway answers a read by redirecting to a subdomain of its own). A GET or HEAD read follows any
+such redirect; a read of another method (Tron's HTTP API reads by POST) a 307 or 308 only, sent
+again with its method and body. A write or a broadcast follows its own site's 307 or 308 only (Avi,
+2026-12-08): Go sends it again unchanged, and the server that answered it did not take the
+request, so the transaction is delivered once. A redirect anywhere else, a 301, 302 or 303 on a
+write or on a read of another method, is no answer: `NODE_URL_REFUSED` (`C5`).
 Its endpoint strike counts only once another provider answered the same request, while the
 provider's score takes the failure at once; when none answers, the client gets the router's own 502 and nothing of the redirect. The REST endpoint poller
 and a url's REST checks (boot verification, the spec re-verifier, `smart-router health`,
