@@ -1633,19 +1633,6 @@ func takesNoExtension(chainMessage chainlib.ChainMessage) bool {
 	return chainlib.GetStateful(chainMessage) == common.CONSISTENCY_SELECT_ALL_PROVIDERS
 }
 
-// requestIsWrite reports whether one request is a write by the spec, read as the listener reads it,
-// and whether the parser could read it at all.
-func (rpcss *RPCSmartRouterServer) requestIsWrite(url, connectionType string, request []byte) (isWrite, read bool) {
-	if rpcss.chainParser == nil {
-		return false, false
-	}
-	chainMessage, err := rpcss.chainParser.ParseMsg(url, request, connectionType, nil, extensionslib.ExtensionInfo{})
-	if err != nil {
-		return false, false
-	}
-	return chainlib.GetStateful(chainMessage) == common.CONSISTENCY_SELECT_ALL_PROVIDERS, true
-}
-
 // extensionsNotTaken lists the extensions a request that holds a write was served without that it
 // would have taken, named by its router-extension or added by the router, as ParseRelay recorded
 // them. The reply names them in Router-Extension-Unavailable, as it names an extension no node
@@ -2404,7 +2391,7 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 	if rpcss.refusesWriteBatchForAddOn(protocolMessage) {
 		cause = errBatchHoldsAWriteAndAnAddOnRequest
 		notSent := writeVerdict{outcome: writeOutcomeNotSent}
-		reply, txHash := rpcss.writeOutcomeReply(requestGUID(ctx), protocolMessage, nil, notSent, cause, 0)
+		reply, txHash := rpcss.writeOutcomeReply(ctx, protocolMessage, nil, notSent, cause, 0)
 		rpcss.appendHeadersToRelayResult(ctx, reply, 0, noAttempt{}, protocolMessage, protocolMessage.GetApi().GetName(), analytics, false)
 		stampWriteOutcome(reply, writeOutcomeNotSent, txHash)
 		return reply, writeOutcomeReplyError(notSent, cause)
@@ -2527,7 +2514,7 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 				// No node received this write, so router-fast-tx-participants names none (MAG-5076).
 				relayProcessor.SetStatefulRelayTargets(nil)
 			}
-			reply, txHash := rpcss.writeOutcomeReply(requestGUID(ctx), protocolMessage, nil, verdict, err, dispatched)
+			reply, txHash := rpcss.writeOutcomeReply(ctx, protocolMessage, nil, verdict, err, dispatched)
 			rpcss.appendHeadersToRelayResult(ctx, reply, relayProcessor.ProtocolErrors(), relayProcessor, protocolMessage, protocolMessage.GetApi().GetName(), analytics, false)
 			stampWriteOutcome(reply, verdict.outcome, txHash)
 			return reply, writeOutcomeReplyError(verdict, err)
@@ -2611,6 +2598,14 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 			returnedResult, err, grpcWriteAccepted = acceptedCopy, nil, true
 		}
 	}
+	// So is an EVM transaction send that a copy shows the node holds (MAG-5242): the copy that
+	// served it, or else one that answered "already known", which beats every other copy.
+	evmWriteAccepted := false
+	if readsEVMWriteAcceptance(protocolMessage) {
+		if acceptedCopy, ok := evmAcceptedCopy(relayProcessor, returnedResult, err); ok {
+			returnedResult, err, evmWriteAccepted = acceptedCopy, nil, true
+		}
+	}
 	if err != nil {
 		if refusal := conversionRefusal(relayProcessor); refusal != nil {
 			err = refusal
@@ -2673,6 +2668,9 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 
 	pendingProviders := rpcss.appendHeadersToRelayResult(ctx, returnedResult, relayProcessor.ProtocolErrors(), relayProcessor, protocolMessage, protocolMessage.GetApi().GetName(), analytics, err == nil)
 	accepted := err == nil && rpcss.setGraphQLWriteAccepted(returnedResult, protocolMessage)
+	if evmWriteAccepted {
+		stampWriteOutcome(returnedResult, writeOutcomeAccepted, rpcss.evmAcceptedTxHash(protocolMessage, returnedResult))
+	}
 
 	// Start the async straggler watcher AFTER the headers snapshot (MAG-2187): it becomes the responses
 	// channel's sole reader and resolves the exact pending set the header just reported. No-op when
@@ -2690,15 +2688,16 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 	//
 	// A JSON-RPC or Tendermint RPC write states its verdict (MAG-5232): an unknown or not-sent write
 	// gets the router's reply, and a rejected one the node's best-ranked reply as it came, with
-	// Router-Write-Outcome and Router-Tx-Hash.
-	if verdict, ok := verdictOfWrite(); ok {
+	// Router-Write-Outcome and Router-Tx-Hash. An accepted EVM write has its verdict already
+	// (MAG-5242): accepted beats unknown, so a copy still silent beside it changes nothing.
+	if verdict, ok := verdictOfWrite(); ok && !evmWriteAccepted {
 		if verdict.outcome == writeOutcomeRejected {
 			stampWriteOutcome(returnedResult, writeOutcomeRejected, rpcss.writeTxHash(protocolMessage))
 		} else {
 			if analytics != nil {
 				analytics.Success = false
 			}
-			reply, txHash := rpcss.writeOutcomeReply(requestGUID(ctx), protocolMessage, returnedResult, verdict, err, relayProcessor.GetUsedProviders().SessionsDispatched())
+			reply, txHash := rpcss.writeOutcomeReply(ctx, protocolMessage, returnedResult, verdict, err, relayProcessor.GetUsedProviders().SessionsDispatched())
 			stampWriteOutcome(reply, verdict.outcome, txHash)
 			return reply, writeOutcomeReplyError(verdict, err)
 		}
