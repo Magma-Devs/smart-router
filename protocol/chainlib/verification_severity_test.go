@@ -9,9 +9,11 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/magma-Devs/smart-router/protocol/common"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
+	"github.com/magma-Devs/smart-router/utils"
 	specutils "github.com/magma-Devs/smart-router/utils/keeper"
 	"github.com/stretchr/testify/require"
 )
@@ -215,4 +217,28 @@ func TestRetries_AreTheChecksThatFailed(t *testing.T) {
 	require.True(t, kept.Ran("enabled"))
 	require.False(t, kept.Ran(archive.Name))
 	require.True(t, kept.Ran(CheckConnect), "a check no verification owns always ran")
+}
+
+// A pass says a url failed its checks, never that it is refused: whether the refusal takes
+// effect is the router's to decide, which keeps a url that served under a grace for its first
+// failed pass and logs the refusal once it takes effect (MAG-5731). The deadline cutting a url's
+// checks off is said so too.
+func TestAdmit_SaysAURLFailedItsChecksNotThatItIsRefused(t *testing.T) {
+	utils.EnableDebugLogBuffer(10000)
+	t.Cleanup(utils.DisableDebugLogBuffer)
+	a, b := common.NodeUrl{Url: "https://a.example"}, common.NodeUrl{Url: "https://b.example"}
+	chainID := baseCollectionOnly("chain-id")
+	admission, _ := admissionFrom([]nodeUrlOutcome{
+		{url: a, served: a, provider: "p", checks: []checkOutcome{{verification: chainID}}},
+		{url: b, served: b, provider: "p", checks: []checkOutcome{{verification: chainID, err: errors.New("0x89")}}},
+	})
+	require.True(t, admission.URLRefused(1))
+	var failed int
+	for _, line := range utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 0) {
+		require.NotContains(t, string(line), "refusing node url")
+		if strings.Contains(string(line), `"node url failed its checks"`) {
+			failed++
+		}
+	}
+	require.Equal(t, 1, failed)
 }

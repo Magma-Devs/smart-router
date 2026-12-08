@@ -38,8 +38,10 @@ The run's own narrative lines `Validating providers` and `Provider validated suc
 written at debug. `provider validation failed — excluding from provider list` (WARN) and
 `Providers validated for api-interface` (INFO) keep their level: automation's k3d diagnostic step
 greps them. The per-url lines the checks write (`starting validation for url`, `[+] verified
-successfully`, `[-] verify failed …`, `refusing node url`, `failed verification on provider
-startup`) keep their level too: the same calls run on every re-verification, which this event does
+successfully`, `[-] verify failed …`, `node url failed its checks`, `failed verification on provider
+startup`) keep their level too. So do the router's `refusing node url`, written once a url's refusal
+takes effect, and `node url failed its checks; kept under the grace`, written at a serving url's
+first failed pass, with `strike` and `of` (MAG-5731). The same calls run on every re-verification, which this event does
 not report.
 
 ## Fields

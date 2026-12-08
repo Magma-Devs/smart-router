@@ -4,7 +4,9 @@ import (
 	"sync"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
+	"github.com/magma-Devs/smart-router/utils"
 )
 
 // admissionRegistry holds the admission last recorded for each provider of one
@@ -49,12 +51,32 @@ func (r *admissionRegistry) striking(provider *routersession.RPCStaticProviderEn
 }
 
 // record stores a boot or retry pass's admission as it stands, and reports whether
-// the admitted set moved.
+// the admitted set moved. No grace applies, so a url it refuses that the last admission
+// did not is refused from now on, and is logged so (MAG-5731).
 func (r *admissionRegistry) record(provider *routersession.RPCStaticProviderEndpoint, admission chainlib.ProviderAdmission) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	delete(r.strikes, provider)
+	previous := r.admissions[provider]
+	for _, index := range admission.RefusedURLs() {
+		if !previous.URLRefused(index) {
+			logURLVerdict("refusing node url", provider, admission, index, 0)
+		}
+	}
 	return r.store(provider, admission)
+}
+
+// logURLVerdict writes what an admission's refusal of the node url at index does: refuse
+// it, or keep it under the grace at strike of reverifyDemoteThreshold. A strike of 0 is a
+// refusal no grace delays. The url is named, and its failure carried, as the pass's own
+// line names them (metrics.NodeLogName, metrics.NodeError).
+func logURLVerdict(message string, provider *routersession.RPCStaticProviderEndpoint, admission chainlib.ProviderAdmission, index, strike int) {
+	url, _ := admission.URLAt(index)
+	attrs := []utils.Attribute{utils.LogAttr("endpoint", metrics.NodeLogName(provider.Name, url.Url))}
+	if strike > 0 {
+		attrs = append(attrs, utils.LogAttr("strike", strike), utils.LogAttr("of", reverifyDemoteThreshold))
+	}
+	utils.FormatWarning(message, metrics.NodeError(admission.URLRefusal(index), provider.Name, url.Url), attrs...)
 }
 
 // recordReverified gives a url the grace a whole provider gets (MAG-2445): one that
@@ -84,7 +106,10 @@ func (r *admissionRegistry) recordReverified(provider *routersession.RPCStaticPr
 		strikes[index]++
 		if strikes[index] < reverifyDemoteThreshold {
 			graced = append(graced, index)
+			logURLVerdict("node url failed its checks; kept under the grace", provider, admission, index, strikes[index])
+			continue
 		}
+		logURLVerdict("refusing node url", provider, admission, index, strikes[index])
 	}
 	// A url that answered clears its count. One that was only rate-limited did not
 	// answer: alternating 429s would otherwise keep a failing url from ever reaching
