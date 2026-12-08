@@ -971,7 +971,7 @@ func (a ProviderAdmission) refusals() ProviderAdmission {
 // failure, re-entered from the other side.
 func (a ProviderAdmission) AdmittedServices(url common.NodeUrl) (services []string, keep bool) {
 	// The common case by far — every healthy provider, on every session rebuild
-	// (boot, each failed-provider retry, each epoch tick). Returning the input
+	// (boot, each failed-provider retry, each full pass). Returning the input
 	// avoids an allocation per url per rebuild; the test pins slice identity
 	// rather than equality, since a deep compare would not notice its loss.
 	if len(a.refused) == 0 || len(url.Addons) == 0 {

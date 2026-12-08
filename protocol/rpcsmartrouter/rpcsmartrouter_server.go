@@ -5596,8 +5596,8 @@ func (rpcss *RPCSmartRouterServer) publishBlockTracking(endpointURL string) {
 // chainTrackerReconcileInterval is how often initializeChainTrackers re-walks the live pairing
 // looking for direct-RPC endpoints that have no ChainTracker. It is deliberately short relative to
 // the paths that ADMIT an endpoint after startup (the verification retry loop: 2s–3m while a chain
-// is dark, else 30s doubling to 15m; the ~15m
-// epoch re-verify), because it is the only thing standing between a late-admitted endpoint and
+// is dark, else 30s doubling to 15m; the periodic full
+// re-verify), because it is the only thing standing between a late-admitted endpoint and
 // permanent silence — a reconcile pass is a map lookup per endpoint when nothing is missing, so the
 // cost of running it often is nil. Package-level var, not a const, so tests can shorten it.
 var chainTrackerReconcileInterval = 15 * time.Second
@@ -5610,7 +5610,7 @@ var chainTrackerReconcileInterval = 15 * time.Second
 // three points AFTER this function's first pass, and none of them registered a tracker:
 //
 //	runVerificationRetries an upstream out of the pairing recovers (its retry backoff, MAG-3950)
-//	applyReverification promote  a demoted provider passes re-verification (epoch tick)
+//	applyReverification promote  a demoted provider passes re-verification (full pass)
 //	rebuildPairingFromConfig     /debug/reset-pairing re-admits cold
 //
 // All three build fresh DirectRPCConnections, so the endpoint is fully usable and shows up in
@@ -5632,12 +5632,12 @@ var chainTrackerReconcileInterval = 15 * time.Second
 // correctly — an endpoint that goes down AFTER its tracker exists backs off and recovers cleanly.
 // This loop simply guarantees the tracker exists so that machinery can apply.
 //
-// Relationship to MAG-2445 (a brief outage across an epoch boundary costing ~15 minutes) — this
-// closes HALF of it, and it matters which half. That bug runs: epoch re-verify sees a 503 and
+// Relationship to MAG-2445 (a brief outage across one pass costing ~15 minutes) — this
+// closes HALF of it, and it matters which half. That bug runs: a full re-verify sees a 503 and
 // DEMOTES the endpoint out of the pairing (applyReverification) → cleanupStaleTrackers drops its
-// row → the endpoint heals → a later epoch's re-verify PROMOTES it back into the pairing.
+// row → the endpoint heals → a later pass's re-verify PROMOTES it back into the pairing.
 //
-//	exclusion (demote → promote, up to one epoch)   NOT fixed here, and must not be: this loop
+//	exclusion (demote → promote, up to one pass)    NOT fixed here, and must not be: this loop
 //	                                                reconciles against the LIVE PAIRING, so a
 //	                                                demoted endpoint is correctly invisible to it.
 //	                                                Polling an upstream the re-verifier deliberately

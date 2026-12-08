@@ -53,7 +53,7 @@ func startEpoch(t *testing.T, rpsr *RPCSmartRouter, epoch uint64, gate *probeGat
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		rpsr.updateEpoch(context.Background(), epoch)
+		rpsr.verifyAndUpdateEpochForTest(context.Background(), epoch)
 	}()
 	t.Cleanup(func() {
 		gate.open()
@@ -219,7 +219,7 @@ func startOverlappedEpoch(t *testing.T, prefix string) (rig *overlappedEpoch, do
 	finished := make(chan struct{})
 	go func() {
 		defer close(finished)
-		paired.rpsr.updateEpoch(context.Background(), paired.rpsr.epochTimer.GetCurrentEpoch())
+		paired.rpsr.verifyAndUpdateEpochForTest(context.Background(), paired.rpsr.epochTimer.GetCurrentEpoch())
 	}()
 	t.Cleanup(func() { <-finished })
 	require.Eventually(t, func() bool {
@@ -305,7 +305,7 @@ func (r *gatedRetryRig) startPass(t *testing.T, gates ...*probeGate) <-chan stru
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		r.rpsr.updateEpoch(context.Background(), r.rpsr.epochTimer.GetCurrentEpoch())
+		r.rpsr.verifyAndUpdateEpochForTest(context.Background(), r.rpsr.epochTimer.GetCurrentEpoch())
 	}()
 	t.Cleanup(func() {
 		for _, gate := range gates {
@@ -428,7 +428,7 @@ func TestUpdateEpoch_DoesNotWaitForARetryProbe(t *testing.T) {
 	}()
 	waitFor(t, retryGate.entered, "the retry to probe flaky")
 	returnsWithin(t, 2*time.Second, "an epoch pass while a retry probe hangs", func() {
-		rig.rpsr.updateEpoch(context.Background(), rig.rpsr.epochTimer.GetCurrentEpoch())
+		rig.rpsr.verifyAndUpdateEpochForTest(context.Background(), rig.rpsr.epochTimer.GetCurrentEpoch())
 	})
 	retryGate.open()
 	waitFor(t, retried, "the retry to end")
@@ -448,11 +448,11 @@ func TestRetryPaired_StopsWaitingForThePassWhenItsContextEnds(t *testing.T) {
 		return nil
 	})
 	rig.rpsr.mu.Lock()
-	rig.inputs.beginEpochPass()
+	rig.inputs.beginFullPass()
 	rig.rpsr.mu.Unlock()
 	t.Cleanup(func() {
 		rig.rpsr.mu.Lock()
-		rig.inputs.endEpochPass()
+		rig.inputs.endFullPass()
 		rig.rpsr.mu.Unlock()
 	})
 	ctx, cancel := context.WithCancel(context.Background())
