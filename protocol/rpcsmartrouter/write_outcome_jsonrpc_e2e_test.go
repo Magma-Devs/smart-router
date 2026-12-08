@@ -739,8 +739,9 @@ func TestJSONRPCWrite_ABatchWithAWriteAndAnAddOnRequestIsRefused(t *testing.T) {
 
 // What the ticket leaves as it is (MAG-5232 tests 10 and 11). A node's 2xx JSON-RPC reply is
 // forwarded as today with no Router-Write-Outcome until the chain's write rows ship, and beside a 503
-// main's handling stays: the client gets "nonce too low" as the node sent it. A plain success is the
-// node's reply with no outcome header. A node's own answer under a status on every copy goes back as
+// main's handling stays: the client gets "nonce too low" as the node sent it. An EVM send that a
+// copy served, or answered "already known", is accepted instead (MAG-5242,
+// write_outcome_evm_accepted_test.go). A node's own answer under a status on every copy goes back as
 // it came too, since no copy may have run: the chain's verdict ("insufficient funds", Solana's -32002,
 // its failed preflight) and a method the node does not serve (-32601 under a 404 or a 405).
 func TestJSONRPCWrite_ANodesJSONRPCReplyIsForwardedAsToday(t *testing.T) {
@@ -748,7 +749,6 @@ func TestJSONRPCWrite_ANodesJSONRPCReplyIsForwardedAsToday(t *testing.T) {
 		rand.InitRandomSeed()
 	}
 	const nonceTooLow = `{"jsonrpc":"2.0","id":77,"error":{"code":-32000,"message":"nonce too low"}}`
-	const accepted = `{"jsonrpc":"2.0","id":77,"result":"0xabc"}`
 	const insufficientFunds = `{"jsonrpc":"2.0","id":77,"error":{"code":-32000,"message":"insufficient funds for gas * price + value"}}`
 	const methodNotFound = `{"jsonrpc":"2.0","id":77,"error":{"code":-32601,"message":"Method not found"}}`
 	const solanaPreflight = `{"jsonrpc":"2.0","id":77,"error":{"code":-32002,"message":"Transaction simulation failed: Blockhash not found"}}`
@@ -769,7 +769,6 @@ func TestJSONRPCWrite_ANodesJSONRPCReplyIsForwardedAsToday(t *testing.T) {
 		{"nonce too low beside a 503", evmWrite, func(t *testing.T) []string {
 			return []string{answeringUpstream(t, 200, nonceTooLow, "application/json"), answeringUpstream(t, 503, "down", "text/plain")}
 		}, http.StatusOK, nonceTooLow},
-		{"a plain success", evmWrite, everyCopy(200, accepted), http.StatusOK, accepted},
 		{"insufficient funds under a 503 on every copy", evmWrite, everyCopy(503, insufficientFunds), http.StatusServiceUnavailable, insufficientFunds},
 		{"-32601 under a 404 on every copy", evmWrite, everyCopy(404, methodNotFound), http.StatusNotFound, methodNotFound},
 		{"-32601 under a 405 on every copy", evmWrite, everyCopy(405, methodNotFound), http.StatusMethodNotAllowed, methodNotFound},
