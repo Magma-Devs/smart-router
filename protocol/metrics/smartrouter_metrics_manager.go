@@ -58,6 +58,8 @@ type SmartRouterMetricsManager struct {
 	endpointTrackerRequests        *prometheus.CounterVec // rpc_endpoint_tracker_requests_total
 	endpointTrackerGateSkips       *prometheus.CounterVec // rpc_endpoint_tracker_gate_skips_total
 	endpointTrackerGateErrors      *prometheus.CounterVec // rpc_endpoint_tracker_gate_errors_total
+	endpointInternalOperations     *prometheus.CounterVec // rpc_endpoint_internal_operations_total
+	routerGRPCRequestBlockUnread   *prometheus.CounterVec // smartrouter_grpc_request_block_unread_total
 
 	// Router-scoped metrics (labels: spec, apiInterface, function)
 	routerTotalRelaysServiced *prometheus.CounterVec   // smartrouter_total_relays_serviced
@@ -370,16 +372,20 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 	}, endpointLabels))
 
 	// Counts the actual upstream requests the per-endpoint ChainTracker sends, split by what
-	// the request was for. This is the ONLY metric that tracks tracker REQUEST VOLUME:
+	// the request was for. It measures tracker REQUEST VOLUME, as
+	// rpc_endpoint_internal_operations_total's latest_block and block_hash do:
 	// rpc_endpoint_fetch_latest_{success,fails} count EVENTS (a new block was detected / the
 	// latest-block fetch failed), so neither moves when the number of requests changes — which
 	// is why the tracker's block-hash traffic was invisible until it was measured by hand.
+	//
+	// Deprecated (MAG-4563) in favour of rpc_endpoint_internal_operations_total, beside which it
+	// is emitted with the same counts for at least one release.
 	//
 	// kind is bounded to trackerRequestKind* below. Watch kind="block_hash" go to zero when
 	// fork detection is off (--enable-fork-detection), and kind="latest_block" stay flat.
 	m.endpointTrackerRequests = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "rpc_endpoint_tracker_requests_total",
-		Help: "Total upstream requests sent by the per-endpoint chain tracker, by kind (latest_block, block_hash).",
+		Help: "Deprecated: use rpc_endpoint_internal_operations_total{operation=~\"latest_block|block_hash\"} summed over outcome. Total upstream requests sent by the per-endpoint chain tracker, by kind (latest_block, block_hash).",
 	}, []string{"spec", "apiInterface", "endpoint_id", "kind"}))
 
 	// Counts the poll cycles the tracker's traffic gate suppressed, split by what made the
@@ -387,7 +393,8 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 	// (another pod's poll, borrowed through the cache backend — the fleet gate, MAG-2981), or
 	// source="idle" (the chain served no client relay for the idle window, so nobody needs
 	// the poll's answer — idle mode).
-	// Together with rpc_endpoint_tracker_requests_total this shows both halves of the
+	// Together with rpc_endpoint_internal_operations_total{operation=~"latest_block|block_hash"}
+	// (and the deprecated rpc_endpoint_tracker_requests_total) this shows both halves of the
 	// tracker's cadence: requests sent, and ticks that sent nothing and why.
 	m.endpointTrackerGateSkips = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "rpc_endpoint_tracker_gate_skips_total",
@@ -401,6 +408,39 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 		Name: "rpc_endpoint_tracker_gate_errors_total",
 		Help: "Total failed fleet-observation-store calls made by the per-endpoint tracker gate, by op (fetch, publish).",
 	}, []string{"spec", "apiInterface", "endpoint_id", "op"}))
+
+	// Counts two kinds of request the router sends, or tries to send, an upstream on its own
+	// behalf, by operation and outcome (MAG-4563): the chain tracker's latest_block and block_hash
+	// requests (a poll can send more than one, and a Solana-family block fetch sends one per slot
+	// it steps back over), and reflection, the gRPC method-definition sessions of the router's
+	// connections and stream pools (the warm-up sweep, snapshot reads, lookups of names a snapshot
+	// lacks, and on-demand definition lookups), each counted once it tried to open a stream. One
+	// rule decides outcome for every operation: failed is a request that returned an error, a
+	// node's error status included (for reflection, a session one of whose requests did, the
+	// node's NotFound for a name included), success one that returned none. The one exception is
+	// a hybrid url's node that serves no reflection, which fails no reflection session its
+	// protoset answered for. The router's other own traffic is not here:
+	// the relays monitor's health relay (counted with client relays), boot verification and its
+	// re-verification, subscription restores, and verification's own reflection. It replaces
+	// rpc_endpoint_tracker_requests_total, which is still emitted for one release so dashboards
+	// and alerts can move: its kinds are this series' latest_block and block_hash summed over
+	// outcome. Nothing here touches a customer failure counter or provider QoS.
+	m.endpointInternalOperations = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "rpc_endpoint_internal_operations_total",
+		Help: "Total requests the per-endpoint chain tracker sent or tried to send (latest_block, block_hash), and gRPC reflection sessions the router tried on an upstream (reflection), on the router's own behalf, by operation and outcome (success, failed).",
+	}, []string{"spec", "apiInterface", "endpoint_id", "operation", "outcome"}))
+
+	// Counts the client gRPC requests whose block the router could not read for want of a
+	// method definition, by reason (MAG-4563). The lookup runs in the parser, before an endpoint
+	// is chosen, so it is per chain: no_snapshot (none held and no attempt to take one failed: after
+	// boot), upstream_lookup_failed (the method's lookup failed, lately or now, or the attempts to
+	// take a snapshot fail), not_in_snapshot (the node's reflection does not describe the method);
+	// docs/METRICS.md has the detail. Such a request is still served, with its method's default
+	// block (or none) in place of the one it names.
+	m.routerGRPCRequestBlockUnread = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "smartrouter_grpc_request_block_unread_total",
+		Help: "Total client gRPC requests whose block the router could not read for want of a method definition, by reason (no_snapshot, not_in_snapshot, upstream_lookup_failed).",
+	}, []string{"spec", "apiInterface", "reason"}))
 
 	// =========================================================================
 	// Endpoint-scoped histogram (labels: spec, apiInterface, endpoint_id, function)
@@ -940,13 +980,13 @@ func boolGauge(b bool) float64 {
 }
 
 // incForEveryProvider counts one event on vec for every provider configured with endpointID, on
-// the {spec, apiInterface, endpoint_id, <vec's fourth label>} series.
-func (m *SmartRouterMetricsManager) incForEveryProvider(vec *prometheus.CounterVec, spec, apiInterface, endpointID, value string) {
+// the {spec, apiInterface, endpoint_id, values...} series: values are vec's labels after those three.
+func (m *SmartRouterMetricsManager) incForEveryProvider(vec *prometheus.CounterVec, spec, apiInterface, endpointID string, values ...string) {
 	if vec == nil {
 		return
 	}
 	for _, providerName := range m.resolveProviderNames(endpointID) {
-		incCounter(vec, spec, apiInterface, providerName, value)
+		incCounter(vec, append([]string{spec, apiInterface, providerName}, values...)...)
 	}
 }
 
@@ -1656,15 +1696,44 @@ func (m *SmartRouterMetricsManager) RecordTrackerGateSkip(spec, apiInterface, en
 // Fans out across every provider sharing the URL, the same way RecordBlockFetch does, so the
 // per-provider view reflects the real load each of them puts on that upstream.
 //
-// Counted at the transport chokepoint (EndpointPoller.sendRawRequest), so it reflects requests
-// the node actually received — not poll ticks. A tick suppressed by the relay traffic gate
-// sends nothing and is therefore not counted, which is the point: this is the series that
-// makes a traffic reduction provable.
+// Counted at the transport chokepoint (EndpointPoller.sendRawRequest), so it reflects the
+// requests the tracker tried on its connection, failed ones included — not poll ticks. A tick
+// suppressed by the relay traffic gate sends nothing and is therefore not counted, which is the
+// point: this is the series that makes a traffic reduction provable. Some requests counted failed
+// never reached the network (see sendRawRequest): the router failed them itself.
 func (m *SmartRouterMetricsManager) RecordTrackerRequest(spec, apiInterface, endpointID, kind string) {
 	if m == nil {
 		return
 	}
 	m.incForEveryProvider(m.endpointTrackerRequests, spec, apiInterface, endpointID, kind)
+}
+
+// InternalOperationReflection is the operation label of the router's gRPC method-definition
+// work on rpc_endpoint_internal_operations_total. The tracker's operations are its request kinds,
+// TrackerRequestKindLatestBlock and TrackerRequestKindBlockHash.
+const InternalOperationReflection = "reflection"
+
+// RecordInternalOperation records ONE chain-tracker request or gRPC reflection session the router
+// sent or tried on an upstream on its own behalf, success when err is nil, fanned out across every
+// provider sharing the URL like RecordTrackerRequest.
+func (m *SmartRouterMetricsManager) RecordInternalOperation(spec, apiInterface, endpointID, operation string, err error) {
+	if m == nil {
+		return
+	}
+	outcome := "success"
+	if err != nil {
+		outcome = "failed"
+	}
+	m.incForEveryProvider(m.endpointInternalOperations, spec, apiInterface, endpointID, operation, outcome)
+}
+
+// RecordGRPCRequestBlockUnread records ONE client gRPC request whose block could not be read for
+// want of a method definition, with the reason.
+func (m *SmartRouterMetricsManager) RecordGRPCRequestBlockUnread(spec, apiInterface, reason string) {
+	if m == nil {
+		return
+	}
+	incCounter(m.routerGRPCRequestBlockUnread, spec, apiInterface, reason)
 }
 
 // =============================================================================
