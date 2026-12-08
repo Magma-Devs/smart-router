@@ -178,13 +178,22 @@ readers, read from the code by [`cmd/telemetrycatalog`](../cmd/telemetrycatalog/
   | `requires` | the setting without which the process does not register the family (`resp-cache` for `smartrouter_resp_cache_*`); `""` when the process registers it whenever it serves metrics, as it does its page's own families |
   | `notes` | reading guidance; the generator leaves it `""` |
 
-- `events`: every declared log event the router writes through `utils.LogEvent`, with its
-  `schema`, `level`, the document that is its `contract`, and its `fields`: `type`, `always`
-  (written on every line, or only when it applies) and `items`, the fields of an object, or of each
-  object of an array of objects. An object keyed by flag name (`flags` and `withheld` of
-  `config_effective`) has no `items`. The
-  [provider lifecycle events](PROVIDER-LIFECYCLE-EVENTS.md) are written through `utils.FormatEvent`
-  and are not in the catalog: that document lists their fields.
+- `events`: every declared log event the router writes, with its `schema`, `level`, the document
+  that is its `contract`, and its `fields`: `type`, `always` (written on every line, or only when it
+  applies) and `items`, the fields of an object, or of each object of an array of objects. An
+  object keyed by flag name (`flags` and `withheld` of `config_effective`) has no `items`. The
+  events are of two kinds:
+  - those `utils.LogEvent` writes, a line of the event's fields alone, at `info`:
+    `config_effective`, `connection_end`, `relay_end`, `router_shutdown`, `subscription_end` and
+    `verification_end`;
+  - the narrative lines `utils.FormatEvent` writes as declared events, the
+    [provider lifecycle events](PROVIDER-LIFECYCLE-EVENTS.md) (`provider_*`). Their fields are
+    `event`, `schema`, `error` where the call passes one, then the call's attributes, each a string;
+    the message is not a field. A call writes each of its attributes on every line, a count or a
+    flag as its text (`"3"`, `"false"`) and one with nothing to say as `""` (`upstream` of
+    `provider_pool_empty`), so `always` is true for a field every call that writes the event
+    passes. `level` names each level their calls write at, lowest first, joined by `|`:
+    `provider_reverified` is `info|warn`.
 - `error_codes`: the error registry, the `error_name` of `smartrouter_errors_total` and the
   `error_code` of `relay_end`.
 
@@ -198,8 +207,14 @@ version a router reports in `smartrouter_build_info`. `go test ./cmd/telemetryca
 
 - the committed file differs from what the code registers, in anything but `version` and `commit`,
   or carries a stamp;
-- a file builds a collector, or writes an event through `utils.LogEvent`, that the generator does
-  not read;
+- a file builds a collector, or writes an event (`utils.LogEvent`, `utils.LogEventLine`, or
+  `utils.FormatEvent` with a `utils.DeclaredEvent`), that the generator does not read;
+- an event's `level` is not the one it is written at: `info` for `utils.LogEvent`, and for
+  `utils.FormatEvent` exactly the severities its calls pass;
+- a `utils.FormatEvent` event is written by more or fewer calls than its describer lists;
+- a provider lifecycle row disagrees with
+  [PROVIDER-LIFECYCLE-EVENTS.md](PROVIDER-LIFECYCLE-EVENTS.md): its events, their levels, the
+  fields declared on every event, and each event's own fields;
 - a router started with a listen address serves a family on its first page that is not one of the
   catalog's `router` rows, `go_*` and `process_*` aside. This is what holds the families the client
   library registers, whose names are not in this repository;
@@ -207,6 +222,11 @@ version a router reports in `smartrouter_build_info`. `go test ./cmd/telemetryca
   a name's `_seconds`, `_milliseconds` or `_bytes` suffix disagrees with its unit;
 - a family's `requires` disagrees with registration: a start that serves metrics registers it and
   it names a setting, or that start does not and it names none.
+
+The provider lifecycle rows are also held to the lines the router writes at `--log-level warn`
+(`TestLifecycleEventsCatalog_MatchesTheLinesWritten`, `TestProviderReverifiedCatalog_MatchesTheLinesWritten`):
+those tests drive every call that writes one, each `route` of `provider_epoch_release` and each
+`outcome` of `provider_reverified` among them.
 
 `go run ./cmd/telemetrycatalog -out docs/telemetry-catalog.json` regenerates it.
 
@@ -731,8 +751,8 @@ went out, and which" — so read the alerting note under the table before buildi
 | `smartrouter_csm_provider_blocked` | Gauge | `spec`, `apiInterface`, `provider_address`, `endpoint_id` | Whether one specific provider is out of rotation — which provider went out, versus how many. 1: the router has blocked it, or none of its urls can take a relay right now (each disabled after too many straight failures, head-stalled, or held by verification, `verification-inconclusive`; a websocket url never takes a relay, so it counts only for a provider that has no other url), so it gets a request only as the last resort when nothing else can serve one. 0: at least one url is in rotation. A rate-limit hold-off does not show here (see the hold-off metrics). Covers the regular pairing and the backup pool, and is republished every second from the block lists and the urls' state, so it never sticks. A provider whose urls alone take it out reads 1 while no block list holds it, so `count(smartrouter_csm_provider_blocked == 1)` can exceed `smartrouter_csm_blocked_providers` + `smartrouter_csm_blocked_backup_providers`, and `/debug/provider-routing`, which reports the block lists, can still show it as serving. Labelled by provider name only: a node URL can embed an API key and must never reach a series. |
 | `smartrouter_csm_blocked_providers_by_reason` | Gauge | `spec`, `apiInterface`, `reason` | How many providers are blocked, split by **why**: `all-endpoints-disabled`, `explicit-block-signal`, `blocked-in-previous-epoch`, `unspecified`. (`too-many-dead-sessions` and `never-served-successfully` were removed with FAILOVER-TASKS section 2 — both block triggers are gone, so the series no longer exist.) Every reason is republished on every tick including the zeros, so a reason that stops applying returns to 0 rather than sticking. It counts **both pools**, so the identity is `sum()` == `smartrouter_csm_blocked_providers` + `smartrouter_csm_blocked_backup_providers` — not the first alone. A provider cannot sit in both pools (the router refuses that configuration at boot), so the three count the same blocks. Deliberately carries **no provider label** — with one, a provider re-blocked under a different reason would leave the old reason's series stuck at 1. Use `smartrouter_csm_provider_blocked` or `/debug/provider-routing` for *which* provider; a provider that the per-provider gauge reads out on its urls alone, with no block, has no reason here. |
 | `smartrouter_csm_blocked_backup_providers` | Gauge | `spec`, `apiInterface` | Size of the blocked-backup-providers store; `smartrouter_csm_provider_blocked` says which backups. |
-| `smartrouter_csm_sticky_sessions` | Gauge | `spec`, `apiInterface` | Live sticky-session affinities held by THIS pod. With `--shared-state` this is a read-through cache of the fleet's claims, not the fleet total. |
-| `smartrouter_csm_sticky_claims_total` | Counter | `spec`, `apiInterface`, `outcome` | Cross-pod sticky-session claim resolutions. `outcome`: `local_hit` (answered from this pod, no round trip), `adopted` (routed by a live claim read from the registry rather than one held in memory: a peer's claim, or this pod's own read back after it dropped its local copy — see `invalidated`), `claimed` (this pod made the claim), `lost_race` (claimed simultaneously with a peer and adopted its winner), `error` (the registry could not be reached, so the request failed rather than being served off an unverified pin), `no_candidate` (this pod had no upstream to offer at all — a pairing problem, not a registry one), `invalidated` (a local claim was dropped because its upstream could not serve here). **`adopted` staying at zero on a multi-replica fleet means the feature is wired but never firing** — and note that `no_candidate` and `invalidated` are the two series that climb during an incident, so an alert built only on `error` will read healthy while every sticky request for those sessions is failing. The same counts, per endpoint, are readable at `GET /debug/sticky-claims` on the debug server (`--debug-address`; nothing passes that flag by default, so the deployment or the harness has to). There `SharedSticky` tells a router without the claim registry from one where it never fired, `SharedStickyReason` says whether the registry was never requested (`--shared-state` off) or was requested and refused by the cache backend, and `PodID` names the process that answered. The counts are per process and cumulative for its lifetime: the debug Service balances across a router's pods, so pin one pod (a port-forward) or compare two readings only when their `PodID` matches. A rise in `adopted` on a pod whose `invalidated` did not move is a peer's claim; the registry does not say whose claim it holds, so the route cannot split the two further. `/debug/reset-all` does not produce `adopted`: it clears the receiving pod's local pins and flushes the shared claims with them (one cache backs both), so that pod's next request re-claims (`claimed`), while the other pods keep their confirmed local pins and keep serving the old upstream from `local_hit` until those pins age out — the fleet is split until then. The reset drops the pins without counting `invalidated`; the one reset that leaves a claim to read back is a skipped flush (a cache pod predating the `FlushCache` RPC), which the reset's response shows by omitting `cache-be` from its cleared list. |
+| `smartrouter_csm_sticky_sessions` | Gauge | `spec`, `apiInterface` | Live sticky-session affinities held by THIS pod. With `--shared-state` this is a read-through cache of the fleet's claims, not the fleet total. A fleet claim whose lifetime has ended is not routed on, but it leaves this pod's table, and this count, only at the next epoch boundary: for a session that stopped sending requests the gauge can read high for up to one epoch. |
+| `smartrouter_csm_sticky_claims_total` | Counter | `spec`, `apiInterface`, `outcome` | Cross-pod sticky-session claim resolutions. `outcome`: `local_hit` (answered from this pod, no round trip), `adopted` (routed by a live claim read from the registry rather than one held in memory: a peer's claim, or this pod's own read back after it dropped its local copy — see `invalidated`), `claimed` (this pod's write created the claim, so the sum over the fleet's pods is the number of claims made), `lost_race` (this pod found no live claim and wrote one, but a peer's write landed first, so it adopted the peer's claim, whichever upstream it names), `error` (the registry could not be reached, so the request failed rather than being served off an unverified pin), `no_candidate` (this pod had no upstream to offer at all — a pairing problem, not a registry one), `invalidated` (a local claim was dropped because its upstream could not serve here). **`adopted` staying at zero on a multi-replica fleet means the feature is wired but never firing** — and note that `no_candidate` and `invalidated` are the two series that climb during an incident, so an alert built only on `error` will read healthy while every sticky request for those sessions is failing. The same counts, per endpoint, are readable at `GET /debug/sticky-claims` on the debug server (`--debug-address`; nothing passes that flag by default, so the deployment or the harness has to). There `SharedSticky` tells a router without the claim registry from one where it never fired, `SharedStickyReason` says whether the registry was never requested (`--shared-state` off) or was requested and refused by the cache backend, and `PodID` names the process that answered. The counts are per process and cumulative for its lifetime: the debug Service balances across a router's pods, so pin one pod (a port-forward) or compare two readings only when their `PodID` matches. A rise in `adopted` on a pod whose `invalidated` did not move is a peer's claim; the registry does not say whose claim it holds, so the route cannot split the two further. `/debug/reset-all` does not produce `adopted`: it clears the receiving pod's local pins and flushes the shared claims with them (one cache backs both), so that pod's next request re-claims (`claimed`), while the other pods keep their confirmed local pins and keep serving the old upstream from `local_hit` until those pins age out — the fleet is split until then. The reset drops the pins without counting `invalidated`; the one reset that leaves a claim to read back is a skipped flush (a cache pod predating the `FlushCache` RPC), which the reset's response shows by omitting `cache-be` from its cleared list. |
 | `smartrouter_csm_reported_providers` | Gauge | `spec`, `apiInterface` | Size of the reported-providers register. |
 
 **When a url is head-stalled.** A url is marked `head-stalled`, and leaves rotation, while it keeps

@@ -46,5 +46,12 @@ tests beside it.
 ## Changing the contract
 
 A message or field a reader matches is part of the contract: change it in this document, the
-test table and the `schema` together. A new line about the provider pool is declared here before
-it ships, with an event of its own or as a new `outcome` or `route` value of an existing one.
+test table and the `schema` together. The release's [telemetry catalog](METRICS.md#telemetry-catalog)
+lists each event's fields from the calls that write it (`lifecycleCatalogLines` in
+`protocol/routersession/lifecycle_events_catalog.go`, and `ProviderReverifiedCatalogEvent` in
+`protocol/rpcsmartrouter`): a field added to a line is added there too, and
+`TestLifecycleEventsCatalog_MatchesTheLinesWritten` and `TestProviderLifecycleCatalog_MatchesTheContract`
+fail until it is. A new call that writes an event is a new line there, driven by the test beside
+it; `TestCatalogNamesEveryDeclaredEvent` fails until the list has it. A new line about the provider
+pool is declared here before it ships, with an event of its own or as a new `outcome` or `route`
+value of an existing one.
