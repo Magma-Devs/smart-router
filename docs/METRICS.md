@@ -84,7 +84,8 @@ name and the `disabled` sentinel live in
 
 - **Latency histograms** all share the same buckets, in **milliseconds**
   ([`buckets.go:7`](../protocol/metrics/buckets.go#L7)):
-  `1, 2, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000`.
+  `1, 2, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000`. The exception is
+  `smartrouter_own_latency_milliseconds`, whose buckets start at `0.05`.
 - **Attempt histograms** (`retry_attempts`, `hedge_attempts`) use integer buckets `1…10`.
 - **Common labels**:
   - `spec` — chain spec id (e.g. `ETH1`, `COSMOSHUB`).
@@ -99,6 +100,12 @@ name and the `disabled` sentinel live in
     `relay` or `peer`.
   - `op` — closed-set fleet-store operation (`rpc_endpoint_tracker_gate_errors_total` only):
     `fetch` or `publish`.
+  - `transport` — how the router reaches a provider (`rpc_endpoint_connection*` only): `http`,
+    `websocket` or `grpc`.
+  - `stage` — the step of opening a connection (`rpc_endpoint_connection_*` only): `dial`, `tls` or
+    `handshake`.
+  - `served_from` — what served the reply (`smartrouter_own_latency_milliseconds` only): `provider`,
+    `cache` or `none`.
   - `function` — the method, on the families that carry `method` beside it.
 - **Label names**: see [Canonical label names](#canonical-label-names).
 - **Boolean gauges** encode `1 = true / healthy / present`, `0 = false / unhealthy / absent`.
@@ -372,6 +379,41 @@ They split into **endpoint-scoped** (`rpc_endpoint_*`) and **router-scoped**
 > Measured on a 3-endpoint SOLANAT router before MAG-4032 (MAG-2648): 90 stateful broadcasts
 > produced 103 serviced + 167 cancelled = 270 relays = 90 × 3, with zero errored.
 
+#### Connections to providers
+
+| Metric | Type | Labels | Description |
+| --- | --- | --- | --- |
+| `rpc_endpoint_connections_opened_total` | Counter | `spec`, `apiInterface`, `endpoint_id`, `transport` | Connections opened to the provider: the TCP connect is done, and the TLS handshake where the url uses TLS. |
+| `rpc_endpoint_connection_failures_total` | Counter | `spec`, `apiInterface`, `endpoint_id`, `transport`, `stage` | Connections that failed, by the stage that failed. `dial`: the name lookup or the TCP connect. `tls`: the TLS handshake. `handshake`: the WebSocket upgrade, or gRPC's HTTP/2 preface, on a connection that had opened. A connection the router gave up on is not counted; one that ran out of time is. |
+| `rpc_endpoint_connection_setup_milliseconds` | Histogram | `spec`, `apiInterface`, `endpoint_id`, `transport`, `stage` | How long a stage that succeeded took: `dial` or `tls`. |
+| `rpc_endpoint_http_requests_total` | Counter | `spec`, `apiInterface`, `endpoint_id`, `connection` | HTTP requests sent to the provider, by the connection each went on. `new`: the request waited for it to open. `reused`: it was already open. |
+
+The counters exist from boot, at zero.
+
+What is in them:
+
+- **The traffic:** relays, block polls, the router's health checks and subscriptions. The checks that
+  verify a url at boot and again later are not, though a relay can reuse a connection they opened.
+- **HTTP:** providers on one host share one pool. A connection counts for the provider whose request
+  asked for it. A connection can open after its request got another one, or gave up: it counts as
+  opened, and the request that uses it first reads `reused`. So `connections_opened_total` is the
+  number of connections, and `http_requests_total{connection="new"}` is the number of requests that
+  waited for one.
+- **WebSocket:** the first connection of a client and each reconnect.
+- **gRPC:** each channel, and each connection the channel opens by itself when it reconnects. Of a
+  reconnect, the dial is not timed, and a TCP connect that fails is not counted. The failure shows in
+  `rpc_endpoint_total_errored` when a relay needs the channel. A url the router tries in plain text
+  and then with TLS counts each try.
+
+```promql
+# share of a provider's HTTP requests that reused a connection
+sum by (endpoint_id) (rate(rpc_endpoint_http_requests_total{connection="reused"}[5m]))
+  / sum by (endpoint_id) (rate(rpc_endpoint_http_requests_total[5m]))
+
+# p95 of the TLS handshake, per provider
+histogram_quantile(0.95, sum by (endpoint_id, le) (rate(rpc_endpoint_connection_setup_milliseconds_bucket{stage="tls"}[5m])))
+```
+
 ### Optimizer
 
 | Metric | Type | Labels | Description |
@@ -434,6 +476,54 @@ These count **relays**, not client requests: a request retried, hedged or
 cross-validated increments them once per attempt, and the router's own tracker
 traffic is in them too. For what the client experienced, use the per-customer
 family below, summed over `customer`.
+
+#### Request size and the router's own latency
+
+These count **client requests**: one observation per request, whatever its attempts did.
+
+| Metric | Type | Labels | Description |
+| --- | --- | --- | --- |
+| `smartrouter_request_size_bytes` | Histogram | `spec`, `apiInterface` | Body size of each client request. Buckets 64 B to 64 MiB in steps of 4. |
+| `smartrouter_reply_size_bytes` | Histogram | `spec`, `apiInterface` | Body size of each reply served, before it is compressed for the client. Same buckets. |
+| `smartrouter_request_bytes_total` | Counter | `spec`, `apiInterface`, `method` | Bytes of client request bodies, by method. |
+| `smartrouter_reply_bytes_total` | Counter | `spec`, `apiInterface`, `method` | Bytes of reply bodies served, by method. |
+| `smartrouter_own_latency_milliseconds` | Histogram | `spec`, `apiInterface`, `served_from` | The request's time without the time at least one provider was being waited on. `served_from`: `provider`, `cache`, or `none` when no reply was served. |
+
+The sizes are the `request_bytes` and `reply_bytes` of the request's
+[`relay_end`](RELAY-END-EVENT.md) event. `method` is normalized as on
+`smartrouter_requests_total`.
+
+**Own latency** runs from the parsed request until the reply is handed to the listener. An attempt
+waits on its provider from its send until its reply is read, the connection's opening included, and
+attempts that overlap count once. So choosing a provider, the cache lookup, reading the reply and a
+pause between two attempts are the router's. The attempts still running when the router has its
+answer (a hedge's loser, a cross-validation straggler) change nothing after it. Reading the request
+off the client's connection and writing the reply to it are in neither part.
+
+| What | Sizes | Own latency |
+| --- | --- | --- |
+| A request a provider answered, with a result or a node error | Both | `provider` |
+| A retried, hedged, broadcast or cross-validated request | Once: the request, and the reply served | Once |
+| A cache hit | Both | `cache`: all of its time is the router's |
+| A request that failed, or was refused before any provider was asked | The request. The router's own error body is not a reply served | `none` |
+| A batch | One request, under its `batch:` method | One observation |
+| A subscribe or unsubscribe | The request. Its reply and the pushes after it are not counted | Not observed |
+| A request with no body, as a REST GET | `0` for the request | As any other |
+| A request that did not parse | Not counted | Not observed |
+| A monitoring request from outside, as a serving probe | As any client's | As any client's |
+| The router's own health check and block polls | Not counted | Not observed |
+
+```promql
+# p99 of what the router adds to a request a provider served
+histogram_quantile(0.99, sum by (spec, le) (rate(smartrouter_own_latency_milliseconds_bucket{served_from="provider"}[5m])))
+
+# the methods that carry the most reply bytes
+topk(10, sum by (spec, method) (rate(smartrouter_reply_bytes_total[1h])))
+```
+
+**Series.** A listener (one chain on one interface) adds 79 series, 2 for each method it has served,
+and for each provider 39 over https, the [connection families](#connections-to-providers) included.
+With 5 providers and 30 methods that is 334.
 
 #### Per customer — the `customer-id` header
 

@@ -308,6 +308,15 @@ type HTTPDirectRPCConnection struct {
 	// lastConnRetire is when a streak last armed retireConn, in Unix
 	// nanoseconds (0: never). See minConnRetireInterval.
 	lastConnRetire atomic.Int64
+
+	// observer is told about the connections this url's requests open and use; nil for none.
+	observer common.UpstreamConnObserver
+}
+
+// SetConnObserver gives the connection what is told about its upstream connections. Call it before
+// the connection is used.
+func (h *HTTPDirectRPCConnection) SetConnObserver(observer common.UpstreamConnObserver) {
+	h.observer = observer
 }
 
 // consecutive5xxBeforeConnRetire is how many 5xx replies in a row, with nothing
@@ -417,6 +426,9 @@ type WebSocketDirectRPCConnection struct {
 	// set after construction instead of threading chain identity through every constructor call.
 	xrplWebSocketFlattening bool
 
+	// observer is told about the connections this url's client opens; nil for none.
+	observer common.UpstreamConnObserver
+
 	mu     sync.Mutex
 	client *rpcclient.Client // lazily dialed on first SendRequest, then cached
 	closed bool              // set by Close(); prevents re-dialing a closed connection
@@ -453,6 +465,9 @@ type WebSocketDirectRPCConnection struct {
 // ErrGRPCConnectionClosed.
 type GRPCDirectRPCConnection struct {
 	nodeUrl common.NodeUrl
+
+	// observer is told about the connections this url's pool opens; nil for none.
+	observer common.UpstreamConnObserver
 
 	// Connection pooling
 	connector grpcConnectorInterface
@@ -562,6 +577,12 @@ func newGRPCDirectRPCConnection(nodeUrl common.NodeUrl) *GRPCDirectRPCConnection
 	return g
 }
 
+// SetConnObserver gives the connection what is told about its upstream connections. Call it before
+// the connection is used.
+func (g *GRPCDirectRPCConnection) SetConnObserver(observer common.UpstreamConnObserver) {
+	g.observer = observer
+}
+
 // borrowConn lends a pooled client to a descriptor lookup or a reflection query:
 // checked out under connMu, so Close cannot swap the connector out from under the
 // checkout, and handed back through the same connector. ErrGRPCConnectionClosed
@@ -593,9 +614,9 @@ type grpcConnectorFactory func(lifetimeCtx, dialCtx context.Context, nConns uint
 // on failure: returning the (*GRPCConnector)(nil) that NewGRPCConnectorFor hands back
 // alongside an error would produce a non-nil interface holding a nil pointer, and
 // every downstream nil check would silently pass.
-func newGRPCConnectorFor(configuredURL string) grpcConnectorFactory {
+func newGRPCConnectorFor(configuredURL string, observer common.UpstreamConnObserver) grpcConnectorFactory {
 	return func(lifetimeCtx, dialCtx context.Context, nConns uint, nodeUrl common.NodeUrl) (grpcConnectorInterface, error) {
-		connector, err := chainproxy.NewGRPCConnectorFor(lifetimeCtx, dialCtx, nConns, nodeUrl, configuredURL)
+		connector, err := chainproxy.NewGRPCConnectorFor(lifetimeCtx, dialCtx, nConns, nodeUrl, configuredURL, observer)
 		if err != nil {
 			return nil, err
 		}
@@ -1056,6 +1077,8 @@ func (h *HTTPDirectRPCConnection) do(
 		bodyReader = bytes.NewReader(body)
 	}
 
+	ctx = common.WithHTTPConnTrace(ctx, h.observer, h.protocol == DirectRPCProtocolHTTPS)
+
 	// Apply auth path transformation (e.g., prepend /api/v1 if configured)
 	req, err := http.NewRequestWithContext(ctx, method, h.nodeUrl.AuthConfig.AddAuthPath(url), bodyReader)
 	if err != nil {
@@ -1159,6 +1182,12 @@ func (w *WebSocketDirectRPCConnection) SendRequest(
 	return &DirectRPCResponse{Data: respBytes, StatusCode: http.StatusOK}, nil
 }
 
+// SetConnObserver gives the connection what is told about its upstream connections, the client's own
+// reconnects included. Call it before the connection is used.
+func (w *WebSocketDirectRPCConnection) SetConnObserver(observer common.UpstreamConnObserver) {
+	w.observer = observer
+}
+
 // SetXRPLWebSocketFlattening marks this connection as talking to an XRP Ledger node over
 // wss://, so SendRequest flattens a request's single params object to the message's top
 // level instead of sending it nested, as rippled's WebSocket API requires (MAG-5452).
@@ -1206,7 +1235,7 @@ func (w *WebSocketDirectRPCConnection) ensureClient(ctx context.Context) (*rpccl
 	}
 	endpoint := w.nodeUrl.AuthConfig.AddAuthPath(w.nodeUrl.Url)
 
-	client, err := rpcclient.DialWebsocket(ctx, endpoint, headers)
+	client, err := rpcclient.DialWebsocket(common.WithUpstreamConnObserver(ctx, w.observer), endpoint, headers)
 	if err != nil {
 		return nil, err
 	}
@@ -1519,7 +1548,7 @@ func (g *GRPCDirectRPCConnection) initialize(ctx context.Context) error {
 
 	newConnector := g.newConnector
 	if newConnector == nil {
-		newConnector = newGRPCConnectorFor(g.nodeUrl.Url)
+		newConnector = newGRPCConnectorFor(g.nodeUrl.Url, g.observer)
 	}
 	// The two contexts are the whole point of MAG-2808's second half:
 	//

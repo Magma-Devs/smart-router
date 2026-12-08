@@ -59,10 +59,21 @@ type SmartRouterMetricsManager struct {
 	endpointTrackerGateSkips       *prometheus.CounterVec // rpc_endpoint_tracker_gate_skips_total
 	endpointTrackerGateErrors      *prometheus.CounterVec // rpc_endpoint_tracker_gate_errors_total
 
+	// The router's connections to its providers (EndpointConnections)
+	endpointConnectionsOpened  *prometheus.CounterVec   // rpc_endpoint_connections_opened_total {..., transport}
+	endpointConnectionFailures *prometheus.CounterVec   // rpc_endpoint_connection_failures_total {..., transport, stage}
+	endpointConnectionSetup    *prometheus.HistogramVec // rpc_endpoint_connection_setup_milliseconds {..., transport, stage}
+	endpointHTTPRequests       *prometheus.CounterVec   // rpc_endpoint_http_requests_total {..., connection}
+
 	// Router-scoped metrics (labels: spec, apiInterface, function)
 	routerTotalRelaysServiced *prometheus.CounterVec   // smartrouter_total_relays_serviced
 	routerTotalErrored        *prometheus.CounterVec   // smartrouter_total_errored
 	routerEndToEndLatency     *prometheus.HistogramVec // smartrouter_end_to_end_latency_milliseconds
+	routerOwnLatency          *prometheus.HistogramVec // smartrouter_own_latency_milliseconds {spec, apiInterface, served_from}
+	requestSize               *prometheus.HistogramVec // smartrouter_request_size_bytes {spec, apiInterface}
+	replySize                 *prometheus.HistogramVec // smartrouter_reply_size_bytes {spec, apiInterface}
+	requestBytes              *prometheus.CounterVec   // smartrouter_request_bytes_total {spec, apiInterface, method}
+	replyBytes                *prometheus.CounterVec   // smartrouter_reply_bytes_total {spec, apiInterface, method}
 
 	// Router-scoped scalar metrics (no labels)
 	routerOverallHealth          prometheus.Gauge
@@ -413,6 +424,31 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 	}, endpointFunctionLabels), PanicOnRegisterFailure, AliasMethod)
 
 	// =========================================================================
+	// The router's connections to its providers (EndpointConnections)
+	// =========================================================================
+
+	endpointTransportLabels := []string{"spec", "apiInterface", "endpoint_id", "transport"}
+	endpointConnStageLabels := []string{"spec", "apiInterface", "endpoint_id", "transport", "stage"}
+
+	m.endpointConnectionsOpened = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "rpc_endpoint_connections_opened_total",
+		Help: "Connections the router opened to this RPC endpoint, by transport (http, websocket, grpc), each counted once its TCP connect is done, and its TLS handshake where the url uses TLS.",
+	}, endpointTransportLabels))
+	m.endpointConnectionFailures = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "rpc_endpoint_connection_failures_total",
+		Help: "Connections to this RPC endpoint that failed to open, by transport and the stage that failed: dial (name lookup and TCP connect), tls, or handshake (the WebSocket upgrade, or gRPC's HTTP/2 preface). A connection the router gave up on is not counted.",
+	}, endpointConnStageLabels))
+	m.endpointConnectionSetup = registerOrReuse(registerer, prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "rpc_endpoint_connection_setup_milliseconds",
+		Help:    "How long opening a connection to this RPC endpoint took in milliseconds, by transport and stage: dial (name lookup and TCP connect) or tls (the TLS handshake). Only a stage that succeeded is observed.",
+		Buckets: latencyBuckets,
+	}, endpointConnStageLabels))
+	m.endpointHTTPRequests = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "rpc_endpoint_http_requests_total",
+		Help: "HTTP requests the router sent to this RPC endpoint, relays and its own block polls alike, by the connection each was sent on: new (the request waited for it to open) or reused (it was open already).",
+	}, append(append([]string{}, endpointLabels...), "connection")))
+
+	// =========================================================================
 	// Router-scoped metrics (smartrouter_*)
 	// labels: spec, apiInterface, function  — aggregate with sum by to drop function
 	// =========================================================================
@@ -434,6 +470,33 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 		Help:    "Distribution of end-to-end relay latency across all endpoints on the smart router by function in milliseconds. Use histogram_quantile() for percentiles.",
 		Buckets: latencyBuckets,
 	}, routerFunctionLabels), PanicOnRegisterFailure, AliasMethod)
+
+	m.routerOwnLatency = registerOrReuse(registerer, prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "smartrouter_own_latency_milliseconds",
+		Help:    "The part of each client request's time that is the router's own in milliseconds: its time without the time at least one provider was being waited on. By what served the reply: provider, cache, or none when no reply was served.",
+		Buckets: ownLatencyBuckets,
+	}, []string{"spec", "apiInterface", "served_from"}))
+
+	sizeLabels := []string{"spec", "apiInterface"}
+	methodBytesLabels := []string{"spec", "apiInterface", "method"}
+	m.requestSize = registerOrReuse(registerer, prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "smartrouter_request_size_bytes",
+		Help:    "Body size in bytes of each client request the router parsed, a batch as one.",
+		Buckets: messageBytesBuckets,
+	}, sizeLabels))
+	m.replySize = registerOrReuse(registerer, prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "smartrouter_reply_size_bytes",
+		Help:    "Body size in bytes of each reply served to a client request, from a provider or the cache, before it is compressed for the client.",
+		Buckets: messageBytesBuckets,
+	}, sizeLabels))
+	m.requestBytes = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "smartrouter_request_bytes_total",
+		Help: "Bytes of client request bodies, by method: the sum of smartrouter_request_size_bytes, split by method.",
+	}, methodBytesLabels))
+	m.replyBytes = registerOrReuse(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "smartrouter_reply_bytes_total",
+		Help: "Bytes of reply bodies served to client requests, by method: the sum of smartrouter_reply_size_bytes, split by method.",
+	}, methodBytesLabels))
 
 	m.routerOverallHealth = registerOrReuse(registerer, prometheus.NewGauge(prometheus.GaugeOpts{
 		Name: "smartrouter_overall_health",
@@ -1465,6 +1528,37 @@ func (m *SmartRouterMetricsManager) RecordRouterEndToEndLatency(spec, apiInterfa
 // Methods for direct RPC relay tracking
 // These are called from rpcsmartrouter_server.go during relay processing
 // =============================================================================
+
+// What served a client request's reply: the served_from label of smartrouter_own_latency_milliseconds.
+const (
+	ServedFromProvider = "provider"
+	ServedFromCache    = "cache"
+	ServedFromNone     = "none"
+)
+
+// RecordOwnLatency observes the router's own part of one client request's time.
+func (m *SmartRouterMetricsManager) RecordOwnLatency(spec, apiInterface, servedFrom string, own time.Duration) {
+	if m == nil {
+		return
+	}
+	observeHistogram(m.routerOwnLatency, milliseconds(max(own, 0)), spec, apiInterface, servedFrom)
+}
+
+// RecordRequestSize records how large one client request's body is, and its reply's. A negative
+// replyBytes is a request no reply was served for.
+func (m *SmartRouterMetricsManager) RecordRequestSize(spec, apiInterface, method string, requestBytes, replyBytes int) {
+	if m == nil {
+		return
+	}
+	method = m.normalizeMethodLabel(spec, method)
+	observeHistogram(m.requestSize, float64(requestBytes), spec, apiInterface)
+	m.requestBytes.WithLabelValues(spec, apiInterface, method).Add(float64(requestBytes))
+	if replyBytes < 0 {
+		return
+	}
+	observeHistogram(m.replySize, float64(replyBytes), spec, apiInterface)
+	m.replyBytes.WithLabelValues(spec, apiInterface, method).Add(float64(replyBytes))
+}
 
 // RecordDirectRelayStart records the start of an in-flight request
 func (m *SmartRouterMetricsManager) RecordDirectRelayStart(spec, apiInterface, endpointID, function string) {

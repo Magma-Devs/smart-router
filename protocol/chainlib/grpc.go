@@ -1023,7 +1023,7 @@ func NewGrpcChainProxy(ctx context.Context, nConns uint, rpcProviderEndpoint rou
 	// which builds its pool inside a relay (MAG-2808).
 	// The connector's lines name the url as configured, trailing slash included: the url label of
 	// its per-url series.
-	conn, err := chainproxy.NewGRPCConnectorFor(ctx, ctx, nConns, nodeUrl, rpcProviderEndpoint.NodeUrls[0].Url)
+	conn, err := chainproxy.NewGRPCConnectorFor(ctx, ctx, nConns, nodeUrl, rpcProviderEndpoint.NodeUrls[0].Url, nil)
 	if err != nil {
 		return nil, err
 	}
