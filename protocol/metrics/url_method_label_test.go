@@ -236,3 +236,21 @@ func TestARESTNameThatIsNotUTF8IsDefaultOtherNeverABatch(t *testing.T) {
 		}
 	}
 }
+
+// The rule's threshold from both sides, in characters: in an unmatched REST name, an unregistered
+// segment of 15 characters stays, one of 16 or 17 is replaced, and a segment of multibyte
+// characters, which a percent-encoded path decodes into the name, is measured by its characters,
+// not its bytes: 15 "é" (30 bytes) stay, 16 are replaced.
+func TestTheRESTRuleCountsSixteenCharacters(t *testing.T) {
+	m := newTestMetricsManager(t)
+	rest := spectypes.APIInterfaceRest
+	for _, tc := range []struct{ raw, label string }{
+		{"/unlisted/abcdefghijklmno/x", "/unlisted/abcdefghijklmno/x"},
+		{"/unlisted/abcdefghijklmnop/x", "/unlisted/{}/x"},
+		{"/unlisted/abcdefghijklmnopq/x", "/unlisted/{}/x"},
+		{"/unlisted/" + strings.Repeat("é", 15) + "/x", "/unlisted/" + strings.Repeat("é", 15) + "/x"},
+		{"/unlisted/" + strings.Repeat("é", 16) + "/x", "/unlisted/{}/x"},
+	} {
+		require.Equal(t, defaultName(tc.label), m.normalizeMethodLabelFor("COSMOSHUB", rest, defaultName(tc.raw)), "%q", tc.raw)
+	}
+}
