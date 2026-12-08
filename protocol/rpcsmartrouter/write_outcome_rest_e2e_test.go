@@ -918,7 +918,9 @@ func TestWrite_ARedirectThenAFailedDialMayHaveRun(t *testing.T) {
 
 // relay_end never carries a REST write's signed bytes (MAG-5256; Part I R-L logs), even when a node's
 // reply echoes them: not in node_reason, not in an attempt's message, not in the event's error. Each
-// node here refuses the transaction under a 400 or a 503 and writes it back.
+// node here refuses the transaction under a 400 or a 503 and writes it back. node_reason is the
+// reply's first 200 bytes, redacted before the cut: a transaction that the cut would split leaves no
+// piece of itself either.
 func TestRESTWrite_RelayEndWithholdsTheSignedBytes(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
@@ -929,16 +931,19 @@ func TestRESTWrite_RelayEndWithholdsTheSignedBytes(t *testing.T) {
 		name   string
 		signed string
 		status int
+		pad    int // characters of the node's reason before the echo
 	}{
-		{"a 400 that echoes a short tx", "dHg=SIGNEDBYTES", http.StatusBadRequest},
-		{"a 400 that echoes the tx", "CpIBCo8BChwvY29zbW9zLmJhbmsudjFiZXRhMS5Nc2dTZW5kEm8K", http.StatusBadRequest},
-		{"a 503 that echoes the tx", "CpIBCo8BChwvY29zbW9zLmJhbmsudjFiZXRhMS5Nc2dTZW5kEm8K", http.StatusServiceUnavailable},
+		{"a 400 that echoes a short tx", "dHg=SIGNEDBYTES", http.StatusBadRequest, 0},
+		{"a 400 that echoes the tx", "CpIBCo8BChwvY29zbW9zLmJhbmsudjFiZXRhMS5Nc2dTZW5kEm8K", http.StatusBadRequest, 0},
+		{"a 503 that echoes the tx", "CpIBCo8BChwvY29zbW9zLmJhbmsudjFiZXRhMS5Nc2dTZW5kEm8K", http.StatusServiceUnavailable, 0},
+		// The echo starts at byte 180: the 200-byte cut would keep 20 of its 52 characters.
+		{"a 400 that echoes the tx across the cut", "CpIBCo8BChwvY29zbW9zLmJhbmsudjFiZXRhMS5Nc2dTZW5kEm8K", http.StatusBadRequest, 123},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			iface := writeIface("rest", "COSMOSHUB", spectypes.APIInterfaceRest, http.MethodPost, "/cosmos/tx/v1beta1/txs",
 				`{"tx_bytes":"`+c.signed+`","mode":"BROADCAST_MODE_SYNC"}`)
 			iface.jsonRpcShape, iface.restShape = false, true
-			echo := `{"code":3,"message":"invalid transaction","transaction":"` + c.signed + `"}`
+			echo := `{"code":3,"message":"invalid transaction` + strings.Repeat(".", c.pad) + `","transaction":"` + c.signed + `"}`
 			var first, second atomic.Int32
 			seen := len(read())
 			_ = startFailedReplyRouter(t, iface,
@@ -946,6 +951,9 @@ func TestRESTWrite_RelayEndWithholdsTheSignedBytes(t *testing.T) {
 			events := newRelayEndsSince(read, seen)
 			require.Len(t, events, 1)
 			require.NotContains(t, events[0], c.signed, "relay_end=%s", events[0])
+			for start := 0; start+16 <= len(c.signed); start++ {
+				require.NotContains(t, events[0], c.signed[start:start+16], "a piece of the signed bytes: relay_end=%s", events[0])
+			}
 			require.Contains(t, events[0], `"node_reason"`, "relay_end=%s", events[0])
 			require.Contains(t, events[0], "[REDACTED:", "relay_end=%s", events[0])
 			require.Contains(t, events[0], "invalid transaction", "the node's reason stays: relay_end=%s", events[0])
