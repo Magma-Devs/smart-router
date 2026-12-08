@@ -734,7 +734,9 @@ func CodeAndMessage(code int, substring string) ErrorMatcher {
 
 // CodeAndMessageRegex matches only when BOTH the error code and a regex on the message match: a row
 // in a node software's own shape, its code and a sentence that needs a pattern, such as geth's
-// -32000 and an rlp error that names a transaction type (MAG-5268).
+// -32000 and an rlp error that names a transaction type (MAG-5268). Unlike CodeAndMessage, the match
+// is case-sensitive, as MessageRegex's is: the pattern is matched against the message as the node
+// wrote it. A row that must also take another casing says so in its pattern, with (?i).
 type codeAndMessageRegexMatcher struct {
 	code int
 	re   *regexp.Regexp

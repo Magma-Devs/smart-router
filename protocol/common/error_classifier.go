@@ -928,6 +928,14 @@ var genericErrorMappings = map[TransportType][]errorMapping{
 		// version it does not take, a sidecar conversion, the account limit, a reserved address, the
 		// conversion queue).
 		//
+		// The three patterns that open with a short prefix (rlp:, invalid sender:, blob N:) are anchored
+		// at the reply's start, after the router's optional "HTTP <status>: ". The send path returns
+		// those sentences as they are (SendRawTransaction's decode error, ValidateTransaction's
+		// ErrInvalidSender, and validateBlobSidecar's ValidateBlobCommitmentHashes error), so the anchor
+		// costs no geth reply, and it keeps the prefix from being read inside a longer message. The
+		// other rows match anywhere: eth_call's and eth_estimateGas's wrappers put some of their
+		// sentences after text of their own.
+		//
 		// The bytes are not a transaction (core/types/transaction.go L40-L41, rlp/decode.go). An rlp
 		// error is read only when it names a transaction type.
 		{onlyWhereEVMJSONRPC(CodeAndMessage(-32000, "typed transaction too short")), RouterErrorChainTxRejected},
