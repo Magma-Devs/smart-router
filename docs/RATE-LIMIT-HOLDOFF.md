@@ -133,7 +133,9 @@ The registry emits its own events, so every consumer is covered without wiring
 
 - `smartrouter_rate_limit_holdoffs_total{provider, event}` (`provider` is the plain name, summed over chains and interfaces) — `recorded` (a 429 held an
   endpoint off), `escalated` (counted on the transition to a provider-wide hold-off),
-  `cleared` (an answer dropped a standing penalty).
+  `cleared` (an answer dropped a standing penalty), `during_holdoff` (a 429 that arrived
+  while its endpoint was already held off: it adds no strike and moves nothing, but shows
+  how hard the vendor kept refusing).
 - `smartrouter_rate_limit_holdoff_seconds{provider}` — histogram of applied hold-offs,
   showing upstream Retry-After magnitudes against the exponential default.
 

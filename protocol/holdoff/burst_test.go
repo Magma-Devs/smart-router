@@ -67,3 +67,31 @@ func TestMetrics_BurstRecordsOneHoldoff(t *testing.T) {
 	r.RecordRateLimit("vendorBurst", "u", 10*time.Minute)
 	require.Equal(t, base+2, eventCount(t, "vendorBurst", eventRecorded), "an extension is a hold-off applied")
 }
+
+// The 429s that land inside a standing hold-off change nothing, but they are counted: they show
+// how hard the vendor kept refusing while the router was already backing off (MAG-5061 item 6).
+// 28 429s within one second are one hold-off and 27 arrivals during it. An extending Retry-After
+// inside the window is one more arrival during it and one more recorded hold-off.
+func TestMetrics_429sDuringAHoldoffAreCounted(t *testing.T) {
+	r, now := newTestRegistry(t0)
+	recorded := eventCount(t, "vendorPushback", eventRecorded)
+	during := eventCount(t, "vendorPushback", eventDuringHoldoff)
+
+	for i := 0; i < 28; i++ {
+		*now = t0.Add(time.Duration(i) * 35 * time.Millisecond) // 28 within 945 ms
+		r.RecordRateLimit("vendorPushback", "u", 0)
+	}
+	require.Equal(t, recorded+1, eventCount(t, "vendorPushback", eventRecorded), "one hold-off")
+	require.Equal(t, during+27, eventCount(t, "vendorPushback", eventDuringHoldoff), "the 27 that arrived during it")
+	require.Equal(t, t0.Add(InitialHoldoff), r.ReadyAt("vendorPushback", "u"), "counting does not move the hold-off")
+
+	r.RecordRateLimit("vendorPushback", "u", 10*time.Minute)
+	require.Equal(t, recorded+2, eventCount(t, "vendorPushback", eventRecorded), "an extension is a hold-off applied")
+	require.Equal(t, during+28, eventCount(t, "vendorPushback", eventDuringHoldoff), "and an arrival during the one it extends")
+
+	// Past the hold-off, the next 429 starts a new one and is not an arrival during one.
+	*now = r.ReadyAt("vendorPushback", "u").Add(time.Second)
+	r.RecordRateLimit("vendorPushback", "u", 0)
+	require.Equal(t, recorded+3, eventCount(t, "vendorPushback", eventRecorded))
+	require.Equal(t, during+28, eventCount(t, "vendorPushback", eventDuringHoldoff))
+}

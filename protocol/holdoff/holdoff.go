@@ -140,7 +140,8 @@ func NewRegistryWithClock(now func() time.Time) *Registry {
 // a 429 per request already in flight, and counting each as a strike took one second of them
 // to the 30-minute cap (MAG-4386). It adds no strike and leaves the hold-off where it was —
 // the return is what is left of it — unless the upstream asked for longer than that, which
-// extends the hold-off to the ask, still without a strike.
+// extends the hold-off to the ask, still without a strike. Each such 429 is counted as
+// during_holdoff on smartrouter_rate_limit_holdoffs_total, an extending one as recorded too.
 func (r *Registry) RecordRateLimit(provider, url string, retryAfter time.Duration) time.Duration {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -160,6 +161,7 @@ func (r *Registry) RecordRateLimit(provider, url string, retryAfter time.Duratio
 
 	e.lastSeen = now
 	if e.readyAt.After(now) {
+		metricDuringHoldoff(provider)
 		if retryAfter > e.readyAt.Sub(now) {
 			if d := r.boundedWithJitterLocked(retryAfter); now.Add(d).After(e.readyAt) {
 				e.readyAt = now.Add(d)

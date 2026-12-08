@@ -20,9 +20,10 @@ var (
 )
 
 const (
-	eventRecorded  = "recorded"
-	eventEscalated = "escalated"
-	eventCleared   = "cleared"
+	eventRecorded      = "recorded"
+	eventEscalated     = "escalated"
+	eventCleared       = "cleared"
+	eventDuringHoldoff = "during_holdoff"
 )
 
 func init() {
@@ -33,7 +34,7 @@ func init() {
 func newHoldoffEvents() *prometheus.CounterVec {
 	return prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "smartrouter_rate_limit_holdoffs_total",
-		Help: "Rate-limit hold-off registry events: recorded (a 429 held an endpoint off), escalated (a vendor's hold-off widened to the whole provider entry: its name on one chain and api-interface), cleared (an answer dropped the penalty).",
+		Help: "Rate-limit hold-off registry events: recorded (a 429 held an endpoint off), escalated (a vendor's hold-off widened to the whole provider entry: its name on one chain and api-interface), cleared (an answer dropped the penalty), during_holdoff (a 429 arrived while its endpoint was already held off).",
 	}, []string{"provider", "event"})
 }
 
@@ -87,4 +88,12 @@ func metricEscalated(provider string) {
 
 func metricCleared(provider string) {
 	holdoffEvents.WithLabelValues(providerLabel(provider), eventCleared).Inc()
+}
+
+// metricDuringHoldoff counts a 429 that landed while its url was already held off. It adds no
+// strike and, unless its Retry-After asks for longer, changes nothing, so recorded does not see
+// it. This count is how hard the vendor kept refusing while the router was already backing off:
+// the requests already in flight when the hold-off began, and any sent past it.
+func metricDuringHoldoff(provider string) {
+	holdoffEvents.WithLabelValues(providerLabel(provider), eventDuringHoldoff).Inc()
 }
