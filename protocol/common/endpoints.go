@@ -46,6 +46,15 @@ const (
 	// can compute it from the request with the chain's formula: EVM's keccak-256 of the raw
 	// transaction, Solana's first signature (MAG-5232), Sui's digest (MAG-5122).
 	TX_HASH_HEADER_NAME = "Router-Tx-Hash"
+	// ROUTER_ERROR_HEADER_NAME carries, in the trailers of a reply the gRPC listener writes itself to a
+	// call, the router error's name: one of chainlib.RouterReplyCodes, the names JSON-RPC publishes in
+	// error.data.router_error (MAG-5131; Part I R-C). The reply's status carries the same name as the
+	// reason of a google.rpc.ErrorInfo detail, for a client that reads status details; the trailer is
+	// for one that cannot (gRPC-Web, Node.js). A node's reply the router passes on never carries it,
+	// so it tells the router's reply from a node's with the same status. An open server stream the
+	// router ends itself does not carry it yet, nor does the health service's NOT_FOUND for an
+	// unknown service name (grpcproxy.RouterReplyError lists the replies that do).
+	ROUTER_ERROR_HEADER_NAME = "Router-Error"
 	// WRITE_REPLY_PER_REQUEST names the shape of the router's own reply to a JSON-RPC or Tendermint
 	// RPC batch that holds a write (MAG-5232): a batch reply, each request with an id answered under
 	// its id by its kind, a write with the outcome reply and a read with the router's no-answer error.
