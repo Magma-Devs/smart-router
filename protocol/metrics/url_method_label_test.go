@@ -254,3 +254,18 @@ func TestTheRESTRuleCountsSixteenCharacters(t *testing.T) {
 		require.Equal(t, defaultName(tc.label), m.normalizeMethodLabelFor("COSMOSHUB", rest, defaultName(tc.raw)), "%q", tc.raw)
 	}
 }
+
+// The per-chain budget is what bounds an unmatched REST name's values: a segment of 15 characters
+// or fewer is kept, so short values the caller makes up are shapes of their own, and past
+// maxDefaultMethodsPerSpec of them every later one reads Default-other and is counted on the
+// overflow counter, however many requests come.
+func TestAFloodOfShortRESTValuesStopsAtTheBudget(t *testing.T) {
+	m := newTestMetricsManager(t)
+	distinct := map[string]struct{}{}
+	for i := range maxDefaultMethodsPerSpec * 10 {
+		distinct[m.normalizeMethodLabelFor("COSMOSHUB", spectypes.APIInterfaceRest, defaultName(fmt.Sprintf("/unlisted/v%d/x", i)))] = struct{}{}
+	}
+	require.Len(t, distinct, maxDefaultMethodsPerSpec+1, "the budget's shapes and Default-other")
+	require.Contains(t, distinct, DefaultMethodOther)
+	require.Equal(t, float64(maxDefaultMethodsPerSpec*9), testutil.ToFloat64(m.defaultMethodOverflow.WithLabelValues("COSMOSHUB")))
+}
