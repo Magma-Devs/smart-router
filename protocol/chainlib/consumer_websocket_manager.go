@@ -154,10 +154,10 @@ type ConsumerWebsocketManagerOptions struct {
 func NewConsumerWebsocketManager(options ConsumerWebsocketManagerOptions) *ConsumerWebsocketManager {
 	failedRelay := options.FailedRelay
 	failedRelay.frameOnly = true
-	if failedRelay.errorBody == nil {
-		// A caller that names no shape gets the JSON-RPC error, so a failed frame never calls a nil
-		// errorBody (jsonFrameErrorBody).
-		failedRelay.errorBody = convertToJsonRpcError
+	if failedRelay.routerReply == nil && failedRelay.errorBody == nil {
+		// A caller that names no shape gets JSON-RPC's replies, so a failed frame never calls a nil
+		// errorBody.
+		failedRelay.routerReply = jsonRPCFailedRelayReply
 	}
 	cwm := &ConsumerWebsocketManager{
 		websocketConn:          options.WebsocketConn,

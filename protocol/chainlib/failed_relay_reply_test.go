@@ -11,26 +11,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-type envelopeReply struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id"`
-	Error   struct {
-		Code    int            `json:"code"`
-		Message string         `json:"message"`
-		Data    map[string]any `json:"data"`
-	} `json:"error"`
-}
-
-func decodeEnvelope(t *testing.T, out []byte) envelopeReply {
-	t.Helper()
-	require.True(t, json.Valid(out), "reply must be valid JSON: %s", out)
-	var reply envelopeReply
-	require.NoError(t, json.Unmarshal(out, &reply))
-	require.Equal(t, "2.0", reply.JSONRPC)
-	require.Equal(t, -32000, reply.Error.Code)
-	return reply
-}
-
 func upstreamAnswered(status int, body, contentType string) *common.RelayResult {
 	return &common.RelayResult{StatusCode: status, ClientFacing: &common.ClientFacingError{
 		UpstreamStatus:      status,
@@ -60,8 +40,8 @@ func TestFailedRelayReply_UpstreamAnswerGoesBackAsIs(t *testing.T) {
 		"large body, as is, untrimmed": strings.Repeat("x", 5000),
 	}
 	for name, body := range bodies {
-		for _, shape := range []noAnswerShape{noAnswerJsonRpc, noAnswerJsonError, noAnswerGraphQL} {
-			reply, ok := buildFailedRelayReply(upstreamAnswered(503, body, "text/html"), "g1", []byte(`{"jsonrpc":"2.0","id":7}`), shape)
+		for _, shape := range []noAnswerShape{noAnswerJsonError, noAnswerGraphQL} {
+			reply, ok := buildFailedRelayReply(upstreamAnswered(503, body, "text/html"), "g1", shape)
 			require.True(t, ok, name)
 			require.Equal(t, 503, reply.status, name)
 			require.Equal(t, body, string(reply.body), name)
@@ -73,7 +53,7 @@ func TestFailedRelayReply_UpstreamAnswerGoesBackAsIs(t *testing.T) {
 
 // A 429 is the node's answer like any other: it goes back as 429 (MAG-4481 B).
 func TestFailedRelayReply_429GoesBackAs429(t *testing.T) {
-	reply, ok := buildFailedRelayReply(upstreamAnswered(429, `{"error":"rate limited"}`, "application/json"), "g", nil, noAnswerJsonError)
+	reply, ok := buildFailedRelayReply(upstreamAnswered(429, `{"error":"rate limited"}`, "application/json"), "g", noAnswerJsonError)
 	require.True(t, ok)
 	require.Equal(t, 429, reply.status)
 	require.Equal(t, `{"error":"rate limited"}`, string(reply.body))
@@ -82,15 +62,16 @@ func TestFailedRelayReply_429GoesBackAs429(t *testing.T) {
 // Masked mode applies to the router's own text, never to the node's answer.
 func TestFailedRelayReply_MaskedModeDoesNotTouchTheNodesAnswer(t *testing.T) {
 	setMasked(t)
-	reply, ok := buildFailedRelayReply(upstreamAnswered(503, `{"node":"down"}`, ""), "g", nil, noAnswerJsonRpc)
+	reply, ok := buildFailedRelayReply(upstreamAnswered(503, `{"node":"down"}`, ""), "g", noAnswerJsonError)
 	require.True(t, ok)
 	require.Equal(t, 503, reply.status)
 	require.Equal(t, `{"node":"down"}`, string(reply.body))
 }
 
-// No upstream answered: the router's 502 and one sentence, in each listener's own error shape,
-// without router_detail. The sentence names the kind of failure and nothing else: no url, no key,
-// no address of the node or of the router (MAG-5200).
+// No upstream answered: the router's 502 and one sentence, in the {"error": "..."} shape. The
+// sentence names the kind of failure and nothing else: no url, no key, no address of the node or of
+// the router (MAG-5200). JSON-RPC and Tendermint RPC answer with the router's own error object
+// instead (jsonRPCFailedRelayReply, MAG-5247).
 func TestFailedRelayReply_NoAnswer(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -103,63 +84,17 @@ func TestFailedRelayReply_NoAnswer(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cf := common.ClientFacingError{RouterErrorCode: tc.routerErr.Code, RouterErrorName: tc.routerErr.Name}
-
-			reply, ok := buildFailedRelayReply(noUpstreamAnswer(502, cf), "5907", []byte(`{"jsonrpc":"2.0","id":"q"}`), noAnswerJsonRpc)
+			reply, ok := buildFailedRelayReply(noUpstreamAnswer(502, cf), "5907", noAnswerJsonError)
 			require.True(t, ok)
 			require.Equal(t, 502, reply.status)
 			require.False(t, reply.fromUpstream)
-			envelope := decodeEnvelope(t, reply.body)
-			require.JSONEq(t, `"q"`, string(envelope.ID))
-			require.Equal(t, tc.want, envelope.Error.Message)
-			require.Equal(t, map[string]any{
-				"guid":              "5907",
-				"router_error_code": float64(tc.routerErr.Code),
-				"router_error_name": tc.routerErr.Name,
-			}, envelope.Error.Data, "no router_detail, no upstream fields")
-
-			reply, ok = buildFailedRelayReply(noUpstreamAnswer(502, cf), "5907", nil, noAnswerJsonError)
-			require.True(t, ok)
-			require.Equal(t, 502, reply.status)
-			var restError struct {
+			var jsonError struct {
 				Error string `json:"error"`
 			}
-			require.NoError(t, json.Unmarshal(reply.body, &restError))
-			require.Equal(t, tc.want, restError.Error)
+			require.NoError(t, json.Unmarshal(reply.body, &jsonError))
+			require.Equal(t, tc.want, jsonError.Error)
 		})
 	}
-}
-
-// A batch that no provider answered gets a batch reply: the router's no-answer error once for each
-// request that has an id, under that id. One object with id null matched none of the requests.
-func TestFailedRelayReply_NoAnswerToABatchIsABatchReply(t *testing.T) {
-	refused := common.ClientFacingError{RouterErrorCode: 1002, RouterErrorName: "PROTOCOL_CONNECTION_REFUSED"}
-	reply, ok := buildFailedRelayReply(noUpstreamAnswer(502, refused), "5907",
-		[]byte(`[{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber"},{"jsonrpc":"2.0","method":"eth_chainId"},{"jsonrpc":"2.0","id":"b","method":"eth_gasPrice"}]`), noAnswerJsonRpc)
-	require.True(t, ok)
-	require.Equal(t, 502, reply.status)
-	var replies []struct {
-		ID    json.RawMessage `json:"id"`
-		Error struct {
-			Code    int    `json:"code"`
-			Message string `json:"message"`
-		} `json:"error"`
-	}
-	require.NoError(t, json.Unmarshal(reply.body, &replies), string(reply.body))
-	require.Len(t, replies, 2, "the notification gets no reply")
-	for i, id := range []string{`1`, `"b"`} {
-		require.JSONEq(t, id, string(replies[i].ID))
-		require.Equal(t, -32000, replies[i].Error.Code)
-		require.True(t, strings.HasPrefix(replies[i].Error.Message, "no answer from upstream: "), replies[i].Error.Message)
-	}
-}
-
-// A timeout names the request's timeout and keeps the router's 504.
-func TestFailedRelayReply_TimeoutNamesTheRequestsTimeout(t *testing.T) {
-	timedOut := common.ClientFacingError{TimedOut: true, Timeout: 10 * time.Second, RouterErrorCode: 1007, RouterErrorName: "PROTOCOL_CONTEXT_DEADLINE"}
-	reply, ok := buildFailedRelayReply(noUpstreamAnswer(504, timedOut), "g", []byte(`{"jsonrpc":"2.0","id":1}`), noAnswerJsonRpc)
-	require.True(t, ok)
-	require.Equal(t, 504, reply.status)
-	require.Equal(t, "no answer from upstream within 10s", decodeEnvelope(t, reply.body).Error.Message)
 }
 
 // Masked mode masks a no-answer reply in both status and body: the listener sends its masked
@@ -167,14 +102,14 @@ func TestFailedRelayReply_TimeoutNamesTheRequestsTimeout(t *testing.T) {
 func TestFailedRelayReply_MaskedNoAnswerIsMaskedInStatusAndBody(t *testing.T) {
 	setMasked(t)
 	result := noUpstreamAnswer(504, common.ClientFacingError{TimedOut: true, Timeout: time.Second})
-	_, ok := buildFailedRelayReply(result, "g", nil, noAnswerJsonRpc)
+	_, ok := buildFailedRelayReply(result, "g", noAnswerJsonError)
 	require.False(t, ok, "the listener's masked reply is used")
 	require.Equal(t, 500, failedRelayStatus(result))
 }
 
 // Without a verdict the listener keeps today's reply and status.
 func TestFailedRelayReply_NoVerdictKeepsTodaysReply(t *testing.T) {
-	_, ok := buildFailedRelayReply(&common.RelayResult{StatusCode: 500}, "g", nil, noAnswerJsonRpc)
+	_, ok := buildFailedRelayReply(&common.RelayResult{StatusCode: 500}, "g", noAnswerJsonError)
 	require.False(t, ok)
 	require.Equal(t, 500, failedRelayStatus(&common.RelayResult{StatusCode: 500}))
 	require.Equal(t, 500, failedRelayStatus(nil))
@@ -208,7 +143,7 @@ func TestFailedRelayReply_GraphQLNoAnswerIsTheRoutersGraphQLError(t *testing.T) 
 		{"timed out with no budget recorded", noUpstreamAnswer(504, common.ClientFacingError{TimedOut: true}), 504, "no provider answered within the request's timeout"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			reply, ok := buildFailedRelayReply(tc.result, "5907", []byte(`{"query":"{ chainIdentifier }"}`), noAnswerGraphQL)
+			reply, ok := buildFailedRelayReply(tc.result, "5907", noAnswerGraphQL)
 			require.True(t, ok)
 			require.Equal(t, tc.wantStatus, reply.status)
 			require.False(t, reply.fromUpstream)
@@ -236,7 +171,7 @@ func TestFailedRelayReply_GraphQLNoAnswerIsTheRoutersGraphQLError(t *testing.T) 
 
 	t.Run("masked mode keeps its masked reply", func(t *testing.T) {
 		setMasked(t)
-		_, ok := buildFailedRelayReply(noUpstreamAnswer(502, refused), "5907", nil, noAnswerGraphQL)
+		_, ok := buildFailedRelayReply(noUpstreamAnswer(502, refused), "5907", noAnswerGraphQL)
 		require.False(t, ok)
 	})
 }

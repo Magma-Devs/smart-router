@@ -120,7 +120,7 @@ func (r restRouterReply) failedRelayReply(guid string) failedRelayReply {
 // restFailedRelayReply is the REST listener's reply to a request that failed with err: a refusal of
 // the request (restRefusal), a node's answer forwarded as it came, or the router's own reply
 // (restRouterReplyFor).
-func restFailedRelayReply(relayResult *common.RelayResult, err error, guid string, logger *metrics.RPCConsumerLogs) failedRelayReply {
+func restFailedRelayReply(relayResult *common.RelayResult, err error, guid string, _ []byte, _ bool, logger *metrics.RPCConsumerLogs) failedRelayReply {
 	if _, refused := restRefusal(err); !refused {
 		// The router's log line for the failure, under the request's guid: the reply names none of err.
 		logger.GetUniqueGuidResponseForError(err, guid)

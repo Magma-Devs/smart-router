@@ -538,23 +538,40 @@ func (rpcss *RPCSmartRouterServer) buildRelayEnd(ctx context.Context, in relayEn
 			cause = in.err
 		}
 		end.errorCode = relayEndErrorCode(cause, in.result, end.attempts)
-		// REST refuses a request whose own router-providers-block emptied the pool (400
-		// REQUEST_REFUSED, MAG-5255), so its line names the caller's error, as the reply does. The
-		// other interfaces still answer it as a router with no provider.
-		if end.apiInterface == spectypes.APIInterfaceRest && errors.Is(cause, routersession.ProvidersBlockedByCallerError) {
+		// REST, JSON-RPC and Tendermint RPC refuse a request whose own router-providers-block emptied
+		// the pool (400 REQUEST_REFUSED, MAG-5255, MAG-5247), so its line names the caller's error, as
+		// the reply does. The other interfaces still answer it as a router with no provider.
+		if answersWithRouterReplies(end.apiInterface) && errors.Is(cause, routersession.ProvidersBlockedByCallerError) {
 			end.errorCode = common.RouterErrorUserInvalidRequest.Name
 		}
 		if cause != nil {
 			end.errorText = relayEndTextOf(cause.Error(), logged)
 		}
 	}
-	// A failed REST request's status is the one the listener answers with, the router's own refusals
-	// and replies included (MAG-5255): the relay's result can carry another, such as the 500 beside
-	// cross-validation that cannot be staffed, which the listener answers with 503.
-	if end.apiInterface == spectypes.APIInterfaceRest && in.err != nil {
-		end.status = chainlib.RESTFailedRelayStatus(in.result, in.err)
+	// A failed REST, JSON-RPC or Tendermint RPC request's status is the one the listener answers with
+	// over HTTP, the router's own refusals and replies included (MAG-5255, MAG-5247): the relay's
+	// result can carry another, such as the 500 beside cross-validation that cannot be staffed, which
+	// the listener answers with 503.
+	if in.err != nil {
+		switch end.apiInterface {
+		case spectypes.APIInterfaceRest:
+			end.status = chainlib.RESTFailedRelayStatus(in.result, in.err)
+		case spectypes.APIInterfaceJsonRPC, spectypes.APIInterfaceTendermintRPC:
+			end.status = chainlib.JSONRPCFailedRelayStatus(in.result, in.err)
+		}
 	}
 	return end
+}
+
+// answersWithRouterReplies reports whether the listener of apiInterface answers a request the router
+// refuses with its own reply, a 400 REQUEST_REFUSED (REST, MAG-5255; JSON-RPC and Tendermint RPC,
+// MAG-5247).
+func answersWithRouterReplies(apiInterface string) bool {
+	switch apiInterface {
+	case spectypes.APIInterfaceRest, spectypes.APIInterfaceJsonRPC, spectypes.APIInterfaceTendermintRPC:
+		return true
+	}
+	return false
 }
 
 // relayEndAttemptsOf lists one attempt per dispatched session, in dispatch order, each paired with

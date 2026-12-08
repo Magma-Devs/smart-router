@@ -217,11 +217,11 @@ func relayEndOf(guid string) map[string]any {
 	return nil
 }
 
-// MAG-5255: REST answers a router-providers-block that names every provider with 400 REQUEST_REFUSED,
-// and its relay_end names the caller's error. The other interfaces answer it as before, word for word:
-// the mark the session manager puts on the empty pool keeps the error's text, which their replies
-// carry.
-func TestRESTRouterReply_ABlockOfEveryProviderChangesOnlyREST(t *testing.T) {
+// MAG-5255, MAG-5247: REST, JSON-RPC and Tendermint RPC answer a router-providers-block that names
+// every provider with 400 REQUEST_REFUSED, and its relay_end names the caller's error. GraphQL answers
+// it as before, word for word: the mark the session manager puts on the empty pool keeps the error's
+// text, which its reply carries.
+func TestRESTRouterReply_ABlockOfEveryProviderIsRefused(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
 	}
@@ -244,6 +244,14 @@ func TestRESTRouterReply_ABlockOfEveryProviderChangesOnlyREST(t *testing.T) {
 				routerError, _ := restRouterError(t, read)
 				require.Equal(t, chainlib.RouterReplyRequestRefused.Name, routerError)
 				require.Equal(t, common.RouterErrorUserInvalidRequest.Name, relayEnd["error_code"], "relay_end names the caller's error, as the reply does")
+				return
+			}
+			if iface.jsonRpcShape {
+				require.Equal(t, http.StatusBadRequest, read.status, read.body)
+				require.Contains(t, read.body, `"router_error":"REQUEST_REFUSED"`)
+				require.Contains(t, read.body, "excludes every provider that could serve this request")
+				require.Equal(t, common.RouterErrorUserInvalidRequest.Name, relayEnd["error_code"], "relay_end names the caller's error, as the reply does")
+				require.EqualValues(t, http.StatusBadRequest, relayEnd["status"], "relay_end records the status the client got")
 				return
 			}
 			require.Equal(t, http.StatusInternalServerError, read.status, read.body)

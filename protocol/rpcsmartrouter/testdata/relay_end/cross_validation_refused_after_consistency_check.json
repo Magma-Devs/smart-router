@@ -44,6 +44,6 @@
     }
   ],
   "stateful": false,
-  "status": 500,
+  "status": 503,
   "stop_reason": "AllProvidersExhausted"
 }

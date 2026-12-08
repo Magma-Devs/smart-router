@@ -99,18 +99,26 @@ func TestListeners_ASelectedProviderThatIsNotConfiguredIsAClientError(t *testing
 					require.Contains(t, text, guid, "the body's guid is the header's")
 
 					switch req.apiInterface {
-					case spectypes.APIInterfaceJsonRPC:
+					case spectypes.APIInterfaceJsonRPC, spectypes.APIInterfaceTendermintRPC:
+						// The router's REQUEST_REFUSED (MAG-5247), under the caller's id; a Tendermint GET
+						// has none, so -1 (Part I R-C).
 						var reply struct {
 							ID    json.RawMessage `json:"id"`
 							Error struct {
-								Code    int    `json:"code"`
-								Message string `json:"message"`
+								Code    int               `json:"code"`
+								Message string            `json:"message"`
+								Data    map[string]string `json:"data"`
 							} `json:"error"`
 						}
 						require.NoError(t, json.Unmarshal(respBody, &reply))
-						require.Equal(t, "42", string(reply.ID), "the caller's id")
-						require.Equal(t, -32000, reply.Error.Code)
+						wantID := "42"
+						if req.method == http.MethodGet {
+							wantID = "-1"
+						}
+						require.Equal(t, wantID, string(reply.ID), "the caller's id")
+						require.Equal(t, RouterReplyRequestRefused.Code, reply.Error.Code)
 						require.Equal(t, "Selected provider is not configured", reply.Error.Message)
+						require.Equal(t, map[string]string{"router_error": RouterReplyRequestRefused.Name, "guid": guid}, reply.Error.Data)
 					case spectypes.APIInterfaceGraphQL:
 						var reply map[string]json.RawMessage
 						require.NoError(t, json.Unmarshal(respBody, &reply))

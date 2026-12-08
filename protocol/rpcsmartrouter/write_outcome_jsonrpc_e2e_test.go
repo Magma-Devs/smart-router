@@ -17,7 +17,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
-	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy"
 	"github.com/magma-Devs/smart-router/protocol/chainlibtest"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
@@ -580,9 +579,9 @@ func TestTendermintWrite_ABatchHoldingAWriteGetsABatchReply(t *testing.T) {
 	require.Equal(t, writeOutcomeUnknown, replies[1].Error.Data["write_outcome"])
 }
 
-// The Tendermint RPC listener's own refusal of a batch is one reply, not a batch reply: here
-// router-select-provider names no provider of this router, so the listener answers before any
-// provider is asked.
+// The Tendermint RPC listener's reply to a batch whose pin cannot be used, before any provider is
+// asked, is the router's own PROVIDER_UNAVAILABLE once for each request that has an id, under that id
+// (MAG-5247), at main's status. It used to be the bare text "Internal Error".
 func TestTendermintListenerError_ABatchGetsOneReply(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
@@ -592,7 +591,14 @@ func TestTendermintListenerError_ABatchGetsOneReply(t *testing.T) {
 	batch.headers = map[string]string{common.SELECT_PROVIDER_HEADER_NAME: "no-such-provider"}
 	read := startFailedReplyRouter(t, batch, answeringUpstream(t, http.StatusOK, `{"jsonrpc":"2.0","id":1,"result":{}}`, "application/json"))()
 	require.Equal(t, http.StatusInternalServerError, read.status, read.body)
-	require.Equal(t, chainproxy.InternalErrorString, read.body, "the listener's one reply to a batch it refuses")
+	var replies []routerWriteReply
+	require.NoError(t, json.Unmarshal([]byte(read.body), &replies), "a batch reply: %s", read.body)
+	require.Len(t, replies, 2, "the notification gets no reply: %s", read.body)
+	for i, id := range []string{`1`, `"x"`} {
+		require.JSONEq(t, id, string(replies[i].ID))
+		require.Equal(t, chainlib.RouterReplyProviderUnavailable.Code, replies[i].Error.Code)
+		require.Equal(t, read.guid, replies[i].Error.Data["guid"])
+	}
 }
 
 // A status the registry reads as one that may have reached the node, a gateway's 502 or 504,
@@ -631,9 +637,10 @@ func TestJSONRPCWrite_AStatusThatMayHaveReachedTheNodeIsUnknown(t *testing.T) {
 	}
 }
 
-// A regression pin, which main passes too: the parser keeps a null member of a batch, and the node
-// receives it. It has no id, so it gets no reply, and the batch is still answered as a batch, each
-// request with an id under its id.
+// A batch with a null member holds something that is no request: the router refuses the batch as a
+// whole before any provider is asked (MAG-5247: a request with no method is not relayed), so the
+// write is never sent. 400 and REQUEST_REFUSED under id null. Before, the parser kept the null member
+// and the whole batch went to every provider as a write.
 func TestJSONRPCWrite_ABatchWithANullMemberGetsABatchReply(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
@@ -643,12 +650,12 @@ func TestJSONRPCWrite_ABatchWithANullMemberGetsABatchReply(t *testing.T) {
 		`[{"jsonrpc":"2.0","id":"w1","method":"eth_sendRawTransaction","params":["`+evmRawTx+`"]},null]`)
 	down := `{"message":"no healthy upstream"}`
 	read := startFailedReplyRouter(t, batch, answeringUpstream(t, 503, down, "application/json"), answeringUpstream(t, 503, down, "application/json"))()
-	require.Equal(t, http.StatusOK, read.status, read.body)
-	var replies []routerWriteReply
-	require.NoError(t, json.Unmarshal([]byte(read.body), &replies), "a batch reply is an array: %s", read.body)
-	require.Len(t, replies, 1, read.body)
-	require.JSONEq(t, `"w1"`, string(replies[0].ID))
-	require.Equal(t, chainlib.RouterReplyOutcomeUnknown.Code, replies[0].Error.Code)
+	require.Equal(t, http.StatusBadRequest, read.status, read.body)
+	var reply routerWriteReply
+	require.NoError(t, json.Unmarshal([]byte(read.body), &reply), "one refusal of the whole batch: %s", read.body)
+	require.JSONEq(t, `null`, string(reply.ID))
+	require.Equal(t, chainlib.RouterReplyRequestRefused.Code, reply.Error.Code)
+	require.Empty(t, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME), "a refused request states no write outcome")
 }
 
 // A batch with a UTF-8 byte order mark in front is read as the parser reads it, the mark dropped: a

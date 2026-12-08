@@ -125,7 +125,7 @@ func (apip *BaseChainParser) walkRPCMessages(msgs []rpcInterfaceMessages.Jsonrpc
 			category = category.Combine(apiCont.api.GetCategory())
 			if apiCollectionForMessage.CollectionData.AddOn != "" && apiCollectionForMessage.CollectionData.AddOn != apiCollection.CollectionData.AddOn {
 				if apiCollection.CollectionData.AddOn != "" {
-					return nil, utils.FormatError("unable to parse batch request with api from multiple addons", nil,
+					return nil, utils.FormatError("unable to parse batch request with api from multiple addons", ErrBatchSpansAddOns,
 						utils.Attribute{Key: "first addon", Value: apiCollection.CollectionData.AddOn},
 						utils.Attribute{Key: "second addon", Value: apiCollectionForMessage.CollectionData.AddOn})
 				}

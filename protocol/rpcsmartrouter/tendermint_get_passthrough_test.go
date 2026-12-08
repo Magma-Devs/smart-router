@@ -236,9 +236,9 @@ func TestTendermintGETReachesTheNodeAsAGET_MAG5267(t *testing.T) {
 	// without a query, or a request with no body, which a POST without one parses as. CometBFT would
 	// answer it with its HTML list of endpoints, which names the node's host and is no reply the
 	// router can pass on. No provider is asked and no endpoint is charged. The reply is the router's
-	// own method-not-found, the one the POST handler gives an API the spec does not declare.
-	methodNotFound, err := json.Marshal(common.JsonRpcMethodNotFoundError)
-	require.NoError(t, err)
+	// own method-not-found, the one the POST handler gives an API the spec does not declare: -32601
+	// under "id": -1 for a GET (Part I R-C) and null for a POST with no body (JSON-RPC's id for a
+	// request whose id cannot be read), with router_error and the guid in error.data (MAG-5247).
 	for _, tc := range []struct{ name, method, path, body string }{
 		{name: "a GET of the root", method: http.MethodGet, path: "/"},
 		{name: "a GET of the root with a query", method: http.MethodGet, path: "/?height=5"},
@@ -263,7 +263,12 @@ func TestTendermintGETReachesTheNodeAsAGET_MAG5267(t *testing.T) {
 			// Read without the endpoint's lock: no relay ran, so nothing else wrote it.
 			require.Zero(t, endpoints[0].ConnectionRefusals, "no endpoint is charged")
 			require.Equal(t, http.StatusOK, read.status)
-			require.JSONEq(t, string(methodNotFound), read.body, "the router's own method-not-found")
+			id := "-1"
+			if tc.method == http.MethodPost {
+				id = "null"
+			}
+			require.JSONEq(t, `{"jsonrpc":"2.0","id":`+id+`,"error":{"code":-32601,"message":"Method not found.","data":{"router_error":"REQUEST_REFUSED","guid":"`+read.guid+`"}}}`,
+				read.body, "the router's own method-not-found")
 			require.NotContains(t, read.body, strings.TrimPrefix(node.url, "http://"), "nothing of the node's page")
 			require.Empty(t, read.nodeError, "no node answered")
 			require.Empty(t, read.header.Get(common.PROVIDER_ADDRESS_HEADER_NAME), "no provider was asked")

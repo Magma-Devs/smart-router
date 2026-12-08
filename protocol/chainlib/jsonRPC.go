@@ -86,12 +86,11 @@ func (apip *JsonRPCChainParser) ParseMsg(url string, data []byte, connectionType
 
 	// connectionType is currently only used in rest API.
 	// Unmarshal request
-	msgs, isBatch, err := rpcInterfaceMessages.ParseJsonRPCMsgWithBatchFlag(data)
+	// A body that is JSON but no request, an empty batch and a request with no method are refused
+	// here, before any provider is asked (parseJsonRPCRequests, MAG-5247).
+	msgs, isBatch, err := parseJsonRPCRequests(data)
 	if err != nil {
 		return nil, err
-	}
-	if len(msgs) == 0 {
-		return nil, errors.New("empty unmarshaled json")
 	}
 	// Check batch size limit
 	if MaxBatchRequestSize > 0 && len(msgs) > MaxBatchRequestSize {
@@ -234,8 +233,10 @@ func (apil *JsonRPCChainListener) Serve(ctx context.Context, cmdFlags common.Con
 	// Setup HTTP Server
 	// true: this listener registers a GET catch-all that upgrades, so the health
 	// route may hand an upgrade on its own path past the health handler.
-	// A DELETE goes on to this listener's own refusal below (MAG-4524).
-	app := createAndSetupBaseAppListener(cmdFlags, apil.endpoint.HealthCheckPath, apil.healthReporter, true)
+	// A DELETE goes on to this listener's own refusal below (MAG-4524). What the web framework
+	// refuses, and the 405s below, are answered with the router's JSON-RPC error (MAG-5247).
+	app := createAndSetupBaseAppListener(cmdFlags, apil.endpoint.HealthCheckPath, apil.healthReporter, true, jsonRPCListenerOptions(cmdFlags, apil.endpoint.ChainID))
+	refuseUnknownMethodsJSONRPC(app, cmdFlags, apil.endpoint.ChainID, jsonRPCServedMethods)
 
 	// ConnectionType POST: ParseMsg needs it to find the subscription method in the spec.
 	wsUpgradeMiddleware, websocketCallbackWithDappID := apil.websocketRoutes(ctx, app, &apil.chainListenerBase, cmdFlags, "jsonrpc", fiber.MethodPost, jsonRPCFailedRelay)

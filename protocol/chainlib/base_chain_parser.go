@@ -579,9 +579,10 @@ func (apip *BaseChainParser) getSupportedApi(apiKey ApiKey) (*ApiContainer, erro
 		return apip.defaultApiContainer(apiKey)
 	}
 
-	// Return an error if api is disabled
+	// Return an error if api is disabled: common.APIDisabledError, which the JSON-RPC and Tendermint
+	// RPC listeners refuse with 400 and REQUEST_REFUSED (MAG-5247).
 	if !apiCont.api.Enabled {
-		return nil, utils.FormatInfo("api is disabled", utils.Attribute{Key: "apiKey", Value: apiKey})
+		return nil, utils.FormatLog("api is disabled", common.APIDisabledError, []utils.Attribute{{Key: "apiKey", Value: apiKey}}, utils.LOG_INFO)
 	}
 
 	return &apiCont, nil

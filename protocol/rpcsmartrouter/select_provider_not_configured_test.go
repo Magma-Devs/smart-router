@@ -67,7 +67,7 @@ func TestSelectProvider_ANameTheRouterDoesNotHaveIsRefusedWith400(t *testing.T) 
 	}
 	require.NoError(t, json.Unmarshal(body, &reply), "%s", body)
 	require.Equal(t, "1", string(reply.ID))
-	require.Equal(t, -32000, reply.Error.Code)
+	require.Equal(t, chainlib.RouterReplyRequestRefused.Code, reply.Error.Code, "the router's REQUEST_REFUSED (MAG-5247)")
 	require.Equal(t, "Selected provider is not configured", reply.Error.Message)
 	require.NotContains(t, string(body), "node-a", "the reply must not list the router's providers")
 	require.NotEmpty(t, resp.Header.Get(common.GUID_HEADER_NAME))

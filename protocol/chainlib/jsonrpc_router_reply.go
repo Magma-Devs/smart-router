@@ -1,0 +1,423 @@
+package chainlib
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+
+	gojson "github.com/goccy/go-json"
+	"github.com/gofiber/fiber/v2"
+	"github.com/valyala/fasthttp"
+
+	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
+	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
+	"github.com/magma-Devs/smart-router/utils"
+)
+
+// The JSON-RPC and Tendermint RPC listeners' own replies over HTTP (MAG-5247; Part I R-C, the
+// JSON-RPC chapter's sections 1, 2.1 and 4, Appendix F row F1). Whenever the router answers such a
+// request itself, rather than forwarding a node's answer, the body is a JSON-RPC 2.0 error object:
+// the router's code (RouterReplyCodes, -32090 to -32099; never -32000, which clients read as a
+// node's error, and never Tendermint's 555), one plain sentence, and error.data with router_error
+// (the code's name) and the request's guid, the value Router-Guid carries. The sentence names no
+// provider, no address and no transport or internal error: those stay in the router's log line under
+// the same guid.
+//
+//	The body is not JSON                                           400   -32700 [1]
+//	The body is JSON but no request (a number, a string, an array
+//	of them), an empty batch, a request that names no method, a
+//	batch over the size limit, a batch the chain does not take, a
+//	batch whose requests need different add-ons, a method the spec
+//	switches off, a named provider not configured, unusable
+//	cross-validation headers, a router-providers-block that
+//	excludes every provider                                        400   REQUEST_REFUSED [1]
+//	A method the spec does not declare                             200   -32601 [1]
+//	GET without a WebSocket upgrade, HEAD, PUT, PATCH, DELETE, a
+//	method the web framework does not know (JSON-RPC)              405   REQUEST_REFUSED, Allow: POST
+//	DELETE, PUT, PATCH, an unknown method (Tendermint RPC)         405   REQUEST_REFUSED, Allow [2]
+//	A body or a header block over the size limit                   400   REQUEST_REFUSED
+//	The pinned provider cannot be asked or has already failed      [3]   PROVIDER_UNAVAILABLE
+//	No provider can serve the request, cross-validation cannot
+//	be staffed                                                     503   NO_PROVIDERS
+//	No provider answered: refused, dropped, nothing to forward     502   NO_PROVIDER_ANSWER
+//	No provider answered: timed out                                504   NO_PROVIDER_ANSWER
+//	Cross-validation: the providers disagreed, too few answered    [3]   NO_PROVIDER_ANSWER
+//	A write whose outcome is unknown                               200   OUTCOME_UNKNOWN [4]
+//	Anything else, which the router did not expect                 500   ROUTER_FAULT
+//
+// [1] A refusal of the request as a whole: one error object under the caller's id, null for a
+// batch and for a body with no id. -32700 and -32601 are JSON-RPC's own codes for those two cases;
+// error.data.router_error says REQUEST_REFUSED beside them.
+// [2] The methods the listener serves: GET, HEAD, POST.
+// [3] The status the relay chose when it chose one, as before; 500 otherwise.
+// [4] A write's own reply is built where the write is judged (rpcsmartrouter's writeOutcomeReply)
+// and forwarded as an answer; this row is the listener's fallback for one that reaches it bare.
+//
+// Every other reply of the router's own, one that answers a request it relayed, answers each
+// request of a batch that has an id, under that id, in the batch's order (jsonRPCReplyTo). A
+// Tendermint GET has no body and no id: its replies carry "id": -1 (Part I R-C). A node's answer is
+// forwarded as it came, as before. Masked mode (metrics.ReturnMaskedErrors) changes none of these:
+// each sentence is the router's own text, with nothing in it to mask.
+//
+// A WebSocket frame gets the same error object (MAG-4478: a frame answers as a POST of the same
+// request does), without the status and the headers a frame does not have: failedRelayReplyFor puts
+// it under the caller's id with the guid in error.data, where this reply already has them. A node's
+// answer that is not JSON-RPC (an HTML page, a bare 429) has no frame form: the frame is
+// NO_PROVIDER_ANSWER instead (MAG-4478's known gap).
+
+// The router's refusals of a JSON-RPC or Tendermint RPC body for its shape, before any provider is
+// asked: the listener answers each with 400 and REQUEST_REFUSED.
+var (
+	// ErrJsonRPCNotARequest is a body that is JSON but not a request object or a batch of them: a
+	// number, a string, or an array whose members are not objects.
+	ErrJsonRPCNotARequest = errors.New("the body is not a JSON-RPC request object or a batch of them")
+	// ErrJsonRPCEmptyBatch is an empty batch, "[]".
+	ErrJsonRPCEmptyBatch = errors.New("the batch is empty")
+	// ErrJsonRPCRequestNamesNoMethod is a request, or a request of a batch, with no method: there is
+	// nothing to send it as, so it is not relayed.
+	ErrJsonRPCRequestNamesNoMethod = errors.New("the request names no method")
+	// ErrBatchSpansAddOns is a batch whose requests need different add-ons: no one provider is
+	// asked for all of them.
+	ErrBatchSpansAddOns = errors.New("the batch holds requests that need different add-ons")
+)
+
+// parseJsonRPCRequests is the requests a JSON-RPC or Tendermint RPC body holds, the way both parsers
+// read one (rpcInterfaceMessages.ParseJsonRPCMsgWithBatchFlag), and whether it is a batch. A body that
+// is not JSON keeps the parser's own error, which is JSON-RPC's parse error; any other body the
+// router does not relay is one of the refusals above.
+func parseJsonRPCRequests(data []byte) (msgs []rpcInterfaceMessages.JsonrpcMessage, isBatch bool, err error) {
+	msgs, isBatch, err = rpcInterfaceMessages.ParseJsonRPCMsgWithBatchFlag(data)
+	if err != nil {
+		var syntaxErr *gojson.SyntaxError
+		if errors.As(err, &syntaxErr) {
+			return nil, isBatch, err
+		}
+		return nil, isBatch, fmt.Errorf("%w: %w", ErrJsonRPCNotARequest, err)
+	}
+	if len(msgs) == 0 {
+		return nil, isBatch, ErrJsonRPCEmptyBatch
+	}
+	for idx := range msgs {
+		if msgs[idx].Method == "" {
+			return nil, isBatch, ErrJsonRPCRequestNamesNoMethod
+		}
+	}
+	return msgs, isBatch, nil
+}
+
+// jsonRPCRouterReply is one reply the JSON-RPC or Tendermint RPC listener writes itself.
+type jsonRPCRouterReply struct {
+	status int
+	// code is the router error error.data.router_error names; jsonRPCCode, when set, is the error's
+	// code in its place (JSON-RPC's own -32700 and -32601).
+	code        RouterReplyCode
+	jsonRPCCode int
+	message     string
+	// wholeRequest is a refusal of the request as a whole: one error object under the caller's id,
+	// null for a batch. Otherwise each request of a batch that has an id gets the error.
+	wholeRequest bool
+	// listenerAnswer is a refusal the listener answered before MAG-5247 too, with no failure line
+	// (failedRelayReply.listenerAnswer).
+	listenerAnswer bool
+}
+
+// errorCode is the code r's error object carries.
+func (r jsonRPCRouterReply) errorCode() int {
+	if r.jsonRPCCode != 0 {
+		return r.jsonRPCCode
+	}
+	return r.code.Code
+}
+
+// body is r's body for requestBody, the caller's request: uri is a Tendermint GET, which has no id.
+func (r jsonRPCRouterReply) body(requestBody []byte, guid string, uri bool) []byte {
+	element := RouterReplyElement{Code: r.code, Message: r.message, Fields: map[string]string{"guid": guid}}
+	errorObject := fiber.Map{"code": r.errorCode(), "message": r.message, "data": element.data()}
+	if uri {
+		return marshalOr(fiber.Map{"jsonrpc": "2.0", "id": json.RawMessage("-1"), "error": errorObject}, routerReplyMarshalFailed)
+	}
+	if r.wholeRequest {
+		return marshalOr(fiber.Map{"jsonrpc": "2.0", "id": wholeRequestID(requestBody), "error": errorObject}, routerReplyMarshalFailed)
+	}
+	if body := jsonRPCReplyTo(requestBody, func([]byte) any { return errorObject }, routerReplyMarshalFailed); body != nil {
+		return body
+	}
+	// A batch of notifications gets no reply object; an empty body says nothing, so the error goes
+	// once, under id null.
+	return marshalOr(fiber.Map{"jsonrpc": "2.0", "id": json.RawMessage("null"), "error": errorObject}, routerReplyMarshalFailed)
+}
+
+// failedRelayReply is r for the request whose guid is guid, with Router-Guid set to the guid the body
+// carries.
+func (r jsonRPCRouterReply) failedRelayReply(requestBody []byte, guid string, uri bool) failedRelayReply {
+	return failedRelayReply{
+		status:         r.status,
+		body:           r.body(requestBody, guid, uri),
+		contentType:    fiber.MIMEApplicationJSONCharsetUTF8,
+		guid:           guid,
+		listenerAnswer: r.listenerAnswer,
+	}
+}
+
+// wholeRequestID is the id of a refusal of requestBody as a whole: null for a batch, a body that is
+// not JSON and a body with no id, and the caller's own id otherwise.
+func wholeRequestID(requestBody []byte) json.RawMessage {
+	trimmed := bytes.TrimSpace(rpcInterfaceMessages.TrimUTF8BOM(requestBody))
+	if len(trimmed) == 0 || trimmed[0] == '[' {
+		return json.RawMessage("null")
+	}
+	return requestIDOrNull(trimmed)
+}
+
+// jsonRPCFailedRelayReply is the JSON-RPC and Tendermint RPC listeners' reply to a request that
+// failed with err, over POST and in a WebSocket frame (failedRelayShape.routerReply): a refusal of the
+// request (jsonRPCRefusal), a node's answer forwarded as it came, or the router's own reply
+// (jsonRPCRouterReplyFor).
+func jsonRPCFailedRelayReply(relayResult *common.RelayResult, err error, guid string, requestBody []byte, frame bool, logger *metrics.RPCConsumerLogs) failedRelayReply {
+	return jsonRPCFailedRelayReplyOf(relayResult, err, guid, requestBody, false, frame, logger)
+}
+
+// tendermintURIFailedRelayReply is jsonRPCFailedRelayReply for a Tendermint GET, which has no body
+// and no id: each reply of the router's own carries "id": -1.
+func tendermintURIFailedRelayReply(relayResult *common.RelayResult, err error, guid string, _ []byte, _ bool, logger *metrics.RPCConsumerLogs) failedRelayReply {
+	return jsonRPCFailedRelayReplyOf(relayResult, err, guid, nil, true, false, logger)
+}
+
+func jsonRPCFailedRelayReplyOf(relayResult *common.RelayResult, err error, guid string, requestBody []byte, uri, frame bool, logger *metrics.RPCConsumerLogs) failedRelayReply {
+	refusal, refused := jsonRPCRefusal(err)
+	if !refused && logger != nil {
+		// The router's log line for the failure, under the request's guid: the reply names none of err.
+		logger.GetUniqueGuidResponseForError(err, guid)
+	}
+	if refused {
+		return refusal.failedRelayReply(requestBody, guid, uri)
+	}
+	if cf := relayResult.GetClientFacing(); cf != nil && cf.UpstreamStatus != 0 {
+		if frame && !rpcInterfaceMessages.IsJsonrpcReply(cf.UpstreamBody) {
+			// No frame form for it (MAG-4478's known gap): no provider gave an answer the router can
+			// forward here.
+			return jsonRPCRouterReply{status: http.StatusBadGateway, code: RouterReplyNoProviderAnswer, message: restNoAnswerMessage}.failedRelayReply(requestBody, guid, uri)
+		}
+		return failedRelayReply{
+			status:       cf.UpstreamStatus,
+			body:         cf.UpstreamBody,
+			contentType:  cf.UpstreamContentType,
+			fromUpstream: true,
+		}
+	}
+	return jsonRPCRouterReplyFor(relayResult, err).failedRelayReply(requestBody, guid, uri)
+}
+
+// JSONRPCFailedRelayStatus is the HTTP status the JSON-RPC and Tendermint RPC listeners answer a
+// request with that failed with err, relayResult being the result it received: the status of
+// jsonRPCFailedRelayReply's reply. relay_end records it, so the event's status is the status the
+// client got, the router's own refusals included.
+func JSONRPCFailedRelayStatus(relayResult *common.RelayResult, err error) int {
+	if refusal, ok := jsonRPCRefusal(err); ok {
+		return refusal.status
+	}
+	if cf := relayResult.GetClientFacing(); cf != nil && cf.UpstreamStatus != 0 {
+		return cf.UpstreamStatus
+	}
+	return jsonRPCRouterReplyFor(relayResult, err).status
+}
+
+// jsonRPCRefusal is the router's reply to a request it refused, before asking any provider, for what
+// the request itself says. ok is false for any other error.
+func jsonRPCRefusal(err error) (reply jsonRPCRouterReply, ok bool) {
+	if err == nil {
+		return jsonRPCRouterReply{}, false
+	}
+	refused := func(message string) (jsonRPCRouterReply, bool) {
+		return jsonRPCRouterReply{status: http.StatusBadRequest, code: RouterReplyRequestRefused, message: message, wholeRequest: true}, true
+	}
+	var syntaxErr *gojson.SyntaxError
+	switch {
+	case errors.As(err, &syntaxErr):
+		return jsonRPCRouterReply{
+			status: http.StatusBadRequest, code: RouterReplyRequestRefused, jsonRPCCode: -32700,
+			message: "Parse error: the request body is not valid JSON.", wholeRequest: true, listenerAnswer: true,
+		}, true
+	case errors.Is(err, ErrBatchRequestSizeExceeded):
+		reply, ok = refused(batchTooLargeMessage())
+		reply.listenerAnswer = true
+		return reply, ok
+	case errors.Is(err, rpcInterfaceMessages.ErrJsonrpcBatchRefused):
+		reply, ok = refused("This chain does not accept that request inside a batch: send it as a single request.")
+		reply.listenerAnswer = true
+		return reply, ok
+	case errors.Is(err, common.APINotSupportedError):
+		// A method the spec does not declare, and a Tendermint GET that names none
+		// (ErrTendermintURINamesNoMethod): JSON-RPC's method-not-found, under HTTP 200 as before.
+		return jsonRPCRouterReply{
+			status: http.StatusOK, code: RouterReplyRequestRefused, jsonRPCCode: -32601,
+			message: "Method not found.", wholeRequest: true, listenerAnswer: true,
+		}, true
+	case errors.Is(err, ErrJsonRPCNotARequest):
+		return refused("The request body is not a JSON-RPC request object or a batch of them.")
+	case errors.Is(err, ErrJsonRPCEmptyBatch):
+		return refused("The batch is empty.")
+	case errors.Is(err, ErrJsonRPCRequestNamesNoMethod):
+		return refused("Every request must name a method.")
+	case errors.Is(err, ErrBatchSpansAddOns):
+		return refused("The batch holds requests that need different add-ons: send them in separate requests.")
+	}
+	// The refusals every HTTP interface shares: an api the spec switches off, a named provider not
+	// configured, unusable cross-validation headers, a router-providers-block that excludes every
+	// provider (restRefusal; its path rule is REST's own and APINotSupportedError is answered above).
+	if rest, ok := restRefusal(err); ok {
+		return refused(rest.message)
+	}
+	return jsonRPCRouterReply{}, false
+}
+
+// batchTooLargeMessage is the sentence of the 400 of a batch over the operator's size limit: it names
+// the limit when one is set, as it is whenever a batch is refused for its size.
+func batchTooLargeMessage() string {
+	if MaxBatchRequestSize > 0 {
+		return "The batch holds more requests than the " + strconv.Itoa(MaxBatchRequestSize) + " the router accepts in one batch: split it."
+	}
+	return "The batch holds more requests than the router accepts in one batch: split it."
+}
+
+// jsonRPCRouterReplyFor is the router's own reply to a request no node's answer settled: the rules
+// every HTTP interface shares (restRouterReplyFor), each sentence as REST's, except that a write whose
+// outcome is unknown is an HTTP 200 on JSON-RPC and Tendermint RPC (MAG-5061 item 5), whose clients
+// read the error object.
+func jsonRPCRouterReplyFor(relayResult *common.RelayResult, err error) jsonRPCRouterReply {
+	shared := restRouterReplyFor(relayResult, err)
+	status := shared.status
+	if shared.code == RouterReplyOutcomeUnknown {
+		status = http.StatusOK
+	}
+	return jsonRPCRouterReply{status: status, code: shared.code, message: shared.message}
+}
+
+// jsonRPCListenerOptions puts the router's own reply on what the web framework refuses before any
+// JSON-RPC or Tendermint RPC route runs, and on an error a route returns (the 405 of a method the
+// listener does not serve): jsonRPCFrameworkErrorHandler.
+func jsonRPCListenerOptions(cmdFlags common.ConsumerCmdFlags, chainID string) listenerAppOption {
+	return listenerAppOption{configure: func(config *fiber.Config) {
+		config.ErrorHandler = jsonRPCFrameworkErrorHandler(cmdFlags, chainID)
+	}}
+}
+
+// jsonRPCFrameworkErrorHandler answers what the web framework refuses before any JSON-RPC or
+// Tendermint RPC route runs, and an error a route returns, as the router's own reply: a JSON-RPC error
+// object under id null (the body is not read), Router-Guid, and the CORS headers the listener's other
+// replies carry, since the CORS middleware may not have run.
+//
+//   - A method the listener does not serve (fiber.ErrMethodNotAllowed): 405 and REQUEST_REFUSED. The
+//     route that refused it, or fiber's router, has set Allow.
+//   - A body over the size limit, or a header block over the read buffer: 400 and REQUEST_REFUSED.
+//     The framework answered 413 and 431 with plain text.
+//   - Any other 4xx the framework gives (a request it cannot read, an upgrade it requires): its
+//     status, REQUEST_REFUSED.
+//   - Anything else: ROUTER_FAULT, at the framework's 5xx or 500.
+func jsonRPCFrameworkErrorHandler(cmdFlags common.ConsumerCmdFlags, chainID string) fiber.ErrorHandler {
+	return func(fiberCtx *fiber.Ctx, err error) error {
+		guid := strconv.FormatUint(utils.GenerateUniqueIdentifier(), 10)
+		reply := jsonRPCFrameworkErrorReply(fiberCtx, err)
+		attrs := []utils.Attribute{
+			utils.LogAttr("GUID", guid),
+			utils.LogAttr("chain_id", chainID),
+			utils.LogAttr("method", fiberCtx.Method()),
+			utils.LogAttr("path", fiberCtx.Path()),
+			utils.LogAttr("status", reply.status),
+			utils.LogAttr("router_error", reply.code.Name),
+			utils.LogAttr("error", err),
+		}
+		if reply.code == RouterReplyRequestRefused {
+			utils.FormatDebug("request refused by the router before any route ran", attrs...)
+		} else {
+			utils.FormatInfo("request answered by the router: a route failed", attrs...)
+		}
+		setCORSResponseHeaders(fiberCtx, cmdFlags)
+		return sendJSONRPCRouterReply(fiberCtx, guid, reply)
+	}
+}
+
+// jsonRPCFrameworkErrorReply is jsonRPCFrameworkErrorHandler's reply to err.
+func jsonRPCFrameworkErrorReply(fiberCtx *fiber.Ctx, err error) jsonRPCRouterReply {
+	refused := func(status int, message string) jsonRPCRouterReply {
+		return jsonRPCRouterReply{status: status, code: RouterReplyRequestRefused, message: message, wholeRequest: true}
+	}
+	switch {
+	case errors.Is(err, fiber.ErrMethodNotAllowed):
+		return refused(http.StatusMethodNotAllowed, jsonRPCMethodNotServedMessage(fiberCtx.Method()))
+	case errors.Is(err, fiber.ErrRequestEntityTooLarge):
+		return refused(http.StatusBadRequest, "The request body is larger than the "+strconv.Itoa(fiberCtx.App().Config().BodyLimit)+" bytes the router accepts.")
+	case errors.Is(err, fiber.ErrRequestHeaderFieldsTooLarge):
+		return refused(http.StatusBadRequest, "The request headers are larger than the router accepts.")
+	}
+	var fiberErr *fiber.Error
+	if errors.As(err, &fiberErr) && fiberErr.Code >= 400 && fiberErr.Code < 500 {
+		return refused(fiberErr.Code, "The router could not read this request.")
+	}
+	status := http.StatusInternalServerError
+	if fiberErr != nil && fiberErr.Code >= 500 {
+		status = fiberErr.Code
+	}
+	return jsonRPCRouterReply{status: status, code: RouterReplyRouterFault, message: "The router could not complete this request.", wholeRequest: true}
+}
+
+// jsonRPCMethodNotServedMessage is the sentence of the 405 of a request in HTTP method.
+func jsonRPCMethodNotServedMessage(method string) string {
+	if method == fiber.MethodGet || method == fiber.MethodHead {
+		return "This endpoint does not serve HTTP " + method + " without a WebSocket upgrade: send JSON-RPC requests with HTTP POST."
+	}
+	return "This endpoint does not serve HTTP " + method + "."
+}
+
+// sendJSONRPCRouterReply writes reply, a refusal of the request as a whole, on fiberCtx with
+// Router-Guid guid. The body is not read: the id is null.
+func sendJSONRPCRouterReply(fiberCtx *fiber.Ctx, guid string, reply jsonRPCRouterReply) error {
+	fiberCtx.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSONCharsetUTF8)
+	fiberCtx.Set(common.GUID_HEADER_NAME, guid)
+	fiberCtx.Status(reply.status)
+	return fiberCtx.Send(reply.body(nil, guid, false))
+}
+
+// refuseUnknownMethodsJSONRPC puts the router's 405 on a request in a method the web framework does
+// not know (PROPFIND, a misspelled verb), which the framework answers with a plain-text 400 before any
+// middleware or route runs: Allow names the methods the listener serves, with REQUEST_REFUSED,
+// Router-Guid and the CORS headers. No provider is asked.
+func refuseUnknownMethodsJSONRPC(app *fiber.App, cmdFlags common.ConsumerCmdFlags, chainID string, allow []string) {
+	known := make(map[string]struct{}, len(app.Config().RequestMethods))
+	for _, method := range app.Config().RequestMethods {
+		known[method] = struct{}{}
+	}
+	server := app.Server()
+	frameworkHandler := server.Handler
+	server.Handler = func(requestCtx *fasthttp.RequestCtx) {
+		if _, ok := known[string(requestCtx.Method())]; ok {
+			frameworkHandler(requestCtx)
+			return
+		}
+		fiberCtx := app.AcquireCtx(requestCtx)
+		defer app.ReleaseCtx(fiberCtx)
+		guid := strconv.FormatUint(utils.GenerateUniqueIdentifier(), 10)
+		method := string(requestCtx.Method())
+		utils.FormatDebug("request refused by the router: the web framework does not know its method",
+			utils.LogAttr("GUID", guid),
+			utils.LogAttr("chain_id", chainID),
+			utils.LogAttr("method", method),
+		)
+		setCORSResponseHeaders(fiberCtx, cmdFlags)
+		fiberCtx.Set(fiber.HeaderAllow, strings.Join(allow, ", "))
+		_ = sendJSONRPCRouterReply(fiberCtx, guid, jsonRPCRouterReply{
+			status: http.StatusMethodNotAllowed, code: RouterReplyRequestRefused, message: jsonRPCMethodNotServedMessage(method), wholeRequest: true,
+		})
+	}
+}
+
+// The methods each listener serves outside a WebSocket upgrade, for the Allow of its 405.
+var (
+	jsonRPCServedMethods       = []string{fiber.MethodPost}
+	tendermintRPCServedMethods = []string{fiber.MethodGet, fiber.MethodHead, fiber.MethodPost}
+)
