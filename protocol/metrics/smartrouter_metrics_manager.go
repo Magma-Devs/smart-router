@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -92,6 +93,7 @@ type SmartRouterMetricsManager struct {
 
 	// Incident group metrics
 	incidentNodeErrorsTotalMetric    *prometheus.CounterVec   // smartrouter_node_errors_total         {spec, apiInterface, provider_address, method}
+	providerRefusalsTotalMetric      *prometheus.CounterVec   // smartrouter_provider_refusals_total   {spec, apiInterface, provider_address, status}
 	incidentNodeResultsTotalMetric   *prometheus.CounterVec   // smartrouter_node_results_total        {spec, apiInterface, provider_address, method}
 	incidentRetriesTotalMetric       *prometheus.CounterVec   // smartrouter_retries_total             {spec, apiInterface, method}
 	incidentRetriesSuccessMetric     *prometheus.CounterVec   // smartrouter_retries_success_total     {spec, apiInterface, method}
@@ -573,6 +575,10 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 		Name: "smartrouter_node_errors_total",
 		Help: "Total node errors received from RPC endpoints by the smart router.",
 	}, incidentProviderLabels), PanicOnRegisterFailure, AliasEndpointID)
+	m.providerRefusalsTotalMetric = registerAliased(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "smartrouter_provider_refusals_total",
+		Help: "Replies in which a provider refused the router itself (HTTP 401, 402 or 403: its key, plan or address), by provider and status. Reads and writes alike; the alert that a key is dead reads it.",
+	}, []string{"spec", "apiInterface", "provider_address", "status"}), PanicOnRegisterFailure, AliasEndpointID)
 	m.incidentNodeResultsTotalMetric = registerAliased(registerer, prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "smartrouter_node_results_total",
 		Help: "Client reads an RPC endpoint answered with a result rather than a node error. Not counted: a stateful request (a write, broadcast to every provider), the router's own health check, and an attempt that got no answer.",
@@ -1684,6 +1690,15 @@ func (m *SmartRouterMetricsManager) SetRelayNodeErrorMetric(chainId string, apiI
 		return
 	}
 	incCounter(m.incidentNodeErrorsTotalMetric, chainId, apiInterface, providerAddress, m.normalizeMethodLabel(chainId, method))
+}
+
+// SetProviderRefusalMetric counts one reply in which a provider refused the router itself, HTTP 401,
+// 402 or 403 (rulebook class C6, MAG-5248 item 1), on smartrouter_provider_refusals_total.
+func (m *SmartRouterMetricsManager) SetProviderRefusalMetric(chainId string, apiInterface string, providerAddress string, status int) {
+	if m == nil {
+		return
+	}
+	incCounter(m.providerRefusalsTotalMetric, chainId, apiInterface, providerAddress, strconv.Itoa(status))
 }
 
 // SetRelayNodeResultMetric counts one client read an endpoint answered with a result, on

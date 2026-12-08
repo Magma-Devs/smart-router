@@ -886,6 +886,14 @@ func (rp *RelayProcessor) handleResponse(response *RelayResponse) {
 		recordAnswerOutcome(response, nodeError)
 	}
 
+	// A provider that refused the router itself, its key, plan or address (HTTP 401, 402, 403; rulebook
+	// class C6, MAG-5248 item 1), is counted by provider, on reads and writes alike: the alert that a
+	// key is dead reads it before a customer sees every provider refuse.
+	if nodeError != nil && response != nil && common.RESTStatusRefusesRouter(response.RelayResult.StatusCode) {
+		chainId, apiInterface := rp.chainIdAndApiInterfaceGetter.GetChainIdAndApiInterface()
+		rp.metricsInf.SetProviderRefusalMetric(chainId, apiInterface, response.RelayResult.ProviderInfo.ProviderAddress, response.RelayResult.StatusCode)
+	}
+
 	// send relay error metrics only on non stateful queries, as stateful queries always return X-1/X errors.
 	if nodeError != nil && rp.selection != Stateful {
 		chainId, apiInterface := rp.chainIdAndApiInterfaceGetter.GetChainIdAndApiInterface()

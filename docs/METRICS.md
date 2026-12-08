@@ -116,7 +116,7 @@ canonical name beside it, with the same value on every series:
 | Old label | Canonical label | Families |
 | --- | --- | --- |
 | `function` | `method` | `rpc_endpoint_total_relays_serviced`, `rpc_endpoint_total_errored`, `rpc_endpoint_total_cancelled`, `rpc_endpoint_requests_in_flight`, `rpc_endpoint_end_to_end_latency_milliseconds`, `smartrouter_total_relays_serviced`, `smartrouter_total_errored`, `smartrouter_end_to_end_latency_milliseconds` |
-| `provider_address` | `endpoint_id` | `smartrouter_requests_*` (eight families), `smartrouter_node_errors_total`, `smartrouter_node_results_total`, `smartrouter_cross_validation_provider_agreements_total`, `smartrouter_cross_validation_provider_disagreements_total`, `smartrouter_csm_provider_blocked` |
+| `provider_address` | `endpoint_id` | `smartrouter_requests_*` (eight families), `smartrouter_node_errors_total`, `smartrouter_node_results_total`, `smartrouter_provider_refusals_total`, `smartrouter_cross_validation_provider_agreements_total`, `smartrouter_cross_validation_provider_disagreements_total`, `smartrouter_csm_provider_blocked` |
 | `provider` | `endpoint_id` | `smartrouter_provider_verification_failed`, `smartrouter_provider_verification_check_failures_total` |
 | `chain_id` | `spec` | `smartrouter_errors_total`, `smartrouter_spec_errors_section_dropped_total`, `smartrouter_spec_error_rows_hits_total`, `smartrouter_spec_error_rows_mismatch_total`, and the cache's `cache_api_specifics` |
 
@@ -536,6 +536,7 @@ node on the router offers it, the request is still served without it and the rep
 | Metric | Type | Labels | Description |
 | --- | --- | --- | --- |
 | `smartrouter_node_errors_total` | Counter | `spec`, `apiInterface`, `provider_address`, `method`, `endpoint_id` | Node errors returned by endpoints. Not counted on a stateful request (a write): it goes to every provider and all but one refuse it. |
+| `smartrouter_provider_refusals_total` | Counter | `spec`, `apiInterface`, `provider_address`, `status`, `endpoint_id` | Replies in which a provider refused the router itself: HTTP 401, 402 or 403 (its key, plan or address; rulebook class C6), on any HTTP interface, reads and writes alike, the router's own health check included. The request goes to another provider and the refusing one is not blamed, so this is where a dead key shows before every provider refuses a customer (MAG-5248 item 1): alert on `increase(smartrouter_provider_refusals_total[10m]) > 0` per `endpoint_id`. |
 | `smartrouter_node_results_total` | Counter | `spec`, `apiInterface`, `provider_address`, `method`, `endpoint_id` | Clients' reads an endpoint answered with a result: an answer, not a node error. Not counted: a stateful request (a write — its answers say nothing about who serves reads), the router's own health check, and an attempt that got no answer. This is the counter that says whether a provider is serving clients; `rpc_endpoint_total_relays_serviced` counts its node errors too. `provider_address` is the endpoint's name, the `endpoint_id` of the `rpc_endpoint_*` series. |
 
 An attempt its upstream never answered is counted in `smartrouter_errors_total`, by chain and

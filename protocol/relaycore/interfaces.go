@@ -39,6 +39,9 @@ type MetricsInterface interface {
 	// SetRelayNodeResultMetric counts a client read the provider answered with a result: the
 	// answers handleResponse does not meter as node errors, less the ones that are not reads.
 	SetRelayNodeResultMetric(chainId string, apiInterface string, providerAddress string, method string)
+	// SetProviderRefusalMetric counts a reply in which the provider refused the router itself: HTTP
+	// 401, 402 or 403 (MAG-5248 item 1).
+	SetProviderRefusalMetric(chainId string, apiInterface string, providerAddress string, status int)
 }
 
 // ChainIdAndApiInterfaceGetter interface

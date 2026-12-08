@@ -1242,6 +1242,23 @@
       "notes": ""
     },
     {
+      "name": "smartrouter_provider_refusals_total",
+      "type": "counter",
+      "help": "Replies in which a provider refused the router itself (HTTP 401, 402 or 403: its key, plan or address), by provider and status. Reads and writes alike; the alert that a key is dead reads it.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "provider_address",
+        "status",
+        "endpoint_id"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
       "name": "smartrouter_provider_verification_check_failures_total",
       "type": "counter",
       "help": "Failed verification check runs, one per run that failed. Labels as smartrouter_provider_verification_failed: scope=provider when the failure costs the whole provider, scope=service when it costs one add-on or extension (service), scope=url when it costs one node url, scope=none when it costs nothing (severity Warning). A failing provider, service or url is re-run on its retry backoff (30s doubling to 15m, by default) and on every 15m epoch, so each failure appears at that cadence. A rate-limited run is inconclusive and not counted, and a missing websocket url (check missing-url) ran nothing.",
@@ -3603,7 +3620,7 @@
       "category": "external",
       "sub_category": "none",
       "retryable": true,
-      "description": "Endpoint url does not serve this interface (HTTP 404/405 or a redirect on GraphQL's one url, a REST redirect the router does not follow)"
+      "description": "Endpoint url does not serve this interface (HTTP 404/405 or a redirect on GraphQL's one url, a REST redirect the router does not follow, any JSON-RPC or Tendermint RPC redirect)"
     },
     {
       "code": 2022,
@@ -3636,6 +3653,30 @@
       "sub_category": "rate_limit",
       "retryable": true,
       "description": "Server told the router to slow down on its HTTP/2 connection (ENHANCE_YOUR_CALM)"
+    },
+    {
+      "code": 2026,
+      "name": "NODE_REFUSED_REQUEST",
+      "category": "external",
+      "sub_category": "node_capability",
+      "retryable": true,
+      "description": "Node refused a request the router sent well-formed (JSON-RPC -32600, or a bare HTTP 413 on JSON-RPC); another provider may serve it"
+    },
+    {
+      "code": 2027,
+      "name": "NODE_PARSE_ERROR",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": true,
+      "description": "Node answered JSON-RPC -32700 to a request the router sent as valid JSON"
+    },
+    {
+      "code": 2028,
+      "name": "NODE_MALFORMED_REPLY",
+      "category": "external",
+      "sub_category": "none",
+      "retryable": true,
+      "description": "Node's 2xx holds no JSON-RPC reply (empty, {}, no result and no error), or a batch reply's element count or ids do not match the request"
     },
     {
       "code": 2101,

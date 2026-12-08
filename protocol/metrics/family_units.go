@@ -77,6 +77,7 @@ var FamilyUnits = map[string]FamilyUnit{
 	"smartrouter_latest_block_regressions_total":                Unitless(UnitlessCount),
 	"smartrouter_node_errors_total":                             Unitless(UnitlessCount),
 	"smartrouter_node_results_total":                            Unitless(UnitlessCount),
+	"smartrouter_provider_refusals_total":                       Unitless(UnitlessCount),
 	"smartrouter_overall_health":                                Unitless(UnitlessFlag),
 	"smartrouter_overall_health_breakdown":                      Unitless(UnitlessFlag),
 	"smartrouter_protocol_version":                              Unitless(UnitlessCode),
