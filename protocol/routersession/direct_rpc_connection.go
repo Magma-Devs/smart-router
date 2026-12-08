@@ -400,30 +400,34 @@ func followsRedirect(method string, redirect *http.Response, resendOnly bool) bo
 }
 
 // withAuthQuery adds the url's auth-query to a followed hop's url, as AuthConfig.AddAuthPath adds it
-// to the first request's, unless the hop already carries each of its keys. Only a same-site hop gets
-// it: no other is followed.
+// to the first request's: each of its parameters the hop does not already carry, as the auth-query
+// writes it, so a parameter the redirect kept is not sent twice. Only a same-site hop gets it: no
+// other is followed.
 func withAuthQuery(hop *url.URL, authQuery string) {
 	if authQuery == "" {
 		return
 	}
-	if keys, err := url.ParseQuery(authQuery); err == nil {
+	missing := authQuery
+	if _, err := url.ParseQuery(authQuery); err == nil {
 		present := hop.Query()
-		missing := false
-		for key := range keys {
-			if !present.Has(key) {
-				missing = true
+		var pairs []string
+		for _, pair := range strings.Split(authQuery, "&") {
+			key, _, _ := strings.Cut(pair, "=")
+			if name, err := url.QueryUnescape(key); pair != "" && (err != nil || !present.Has(name)) {
+				pairs = append(pairs, pair)
 			}
 		}
-		if !missing {
-			return
-		}
+		missing = strings.Join(pairs, "&")
 	} else if strings.Contains(hop.RawQuery, authQuery) {
+		missing = ""
+	}
+	if missing == "" {
 		return
 	}
 	if hop.RawQuery == "" {
-		hop.RawQuery = authQuery
+		hop.RawQuery = missing
 	} else {
-		hop.RawQuery += "&" + authQuery
+		hop.RawQuery += "&" + missing
 	}
 }
 
