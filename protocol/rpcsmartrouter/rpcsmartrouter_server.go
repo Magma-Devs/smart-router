@@ -8694,7 +8694,11 @@ func httpStatusRelayError(statusCode int, reply *pairingtypes.RelayReply) error 
 // whose body is a JSON error document, an object or an array, the shape every REST node writes its
 // errors in, and never on a 401, 402 or 403: those are the provider refusing the router, not the node
 // answering the request (a 429 is never a node error). An HTML page, plain text or an empty body is
-// forwarded without it. Other interfaces are unchanged.
+// forwarded without it. The body read is the one the client gets: a read's 5xx the relay failed by
+// its status (a 502, a 504, a 5xx no row names) goes back as the upstream's own body, from the failed
+// relay's client-facing verdict and not from a reply. A write's goes back as the router's own
+// unclear-write reply (withUnclearWriteStatus), which is no node's answer. Other interfaces are
+// unchanged.
 func identifiedNodeError(protocolMessage chainlib.ProtocolMessage, relayResult *common.RelayResult) bool {
 	if relayResult == nil || !relayResult.IsNodeError {
 		return false
@@ -8706,7 +8710,13 @@ func identifiedNodeError(protocolMessage chainlib.ProtocolMessage, relayResult *
 	case spectypes.APIInterfaceJsonRPC, spectypes.APIInterfaceTendermintRPC:
 		return rpcInterfaceMessages.IsJsonrpcReply(relayResult.GetReply().GetData())
 	case spectypes.APIInterfaceRest:
-		return !common.RESTStatusRefusesRouter(relayResult.StatusCode) && isJSONErrorDocument(relayResult.GetReply().GetData())
+		body := relayResult.GetReply().GetData()
+		if cf := relayResult.GetClientFacing(); cf != nil && cf.UpstreamStatus != 0 {
+			if restMessage, ok := protocolMessage.GetRPCMessage().(*rpcInterfaceMessages.RestMessage); ok && restMessage.IsRead() {
+				body = cf.UpstreamBody
+			}
+		}
+		return !common.RESTStatusRefusesRouter(relayResult.StatusCode) && isJSONErrorDocument(body)
 	}
 	return true
 }
