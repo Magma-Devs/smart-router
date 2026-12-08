@@ -352,6 +352,7 @@ that knows the chain classifies with `ChainScopeOf(chainID)`; one that knows onl
 | row | read on | elsewhere |
 | --- | --- | --- |
 | "already known", "AlreadyKnown", "known transaction" → `CHAIN_TX_ALREADY_KNOWN` | chains that serve EVM JSON-RPC | the chain's own duplicate row (XRPL `tefALREADY`, Bitcoin -27, Starknet 59), else no verdict from these words (MAG-5489) |
+| geth's refusals of the transaction itself, under its -32000: its bytes ("typed transaction too short", an rlp error that names a transaction type, a value over 256 bits), its signature ("invalid sender: …"), a protocol limit or its blobs → `CHAIN_TX_REJECTED`, `CHAIN_INVALID_SIGNATURE`, `CHAIN_GAS_LIMIT_EXCEEDED`, `CHAIN_GAS_TOO_LOW`, `CHAIN_TX_UNDERPRICED` (MAG-5268) | chains that serve EVM JSON-RPC | no verdict from these words |
 | -32000 → `NODE_SERVER_ERROR` | chains that serve EVM JSON-RPC | `UNKNOWN_ERROR` under a 2xx, retried and not blamed; under any other status the status decides (MAG-5248 items 2 and 3) |
 
 ### Transport Types
@@ -432,7 +433,7 @@ starts a new sequence of consecutive failures for its endpoint.
    | `height N must be less than or equal to the current blockchain height M` | 3201 `CHAIN_BLOCK_NOT_FOUND` |
    | `tx (HASH) not found` | 3202 `CHAIN_TX_NOT_FOUND` |
    | `timed out waiting for tx to be included in a block` | 2019 `NODE_ABORTED` |
-   | `height must be greater than 0, but got N`, `heights must be non-negative`, `page should be within [1, N] range, given M` with M below 1, an `order_by` error, `maximum query length exceeded`, a search query that does not parse or compile, `no evidence was provided`, `evidence.ValidateBasic failed: …`, `failed to add evidence: Invalid evidence: …`, `error during searching for a hash in the query: encoding/hex: …` (a `tx.hash` that is not hex), `there are N chunks, M is invalid` | 4003 `USER_INVALID_PARAMS`: the first node's answer, no retry |
+   | `height must be greater than 0, but got N`, `heights must be non-negative`, `page should be within [1, N] range, given M` with M below 1, an `order_by` error, `maximum query length exceeded`, a search query that does not parse or compile (bare from `tx_search` and `block_search`, behind `failed to parse query: ` from `subscribe`, with any character inside a quoted string), `no evidence was provided`, `evidence.ValidateBasic failed: …`, `failed to add evidence: Invalid evidence: …`, `error during searching for a hash in the query: encoding/hex: …` (a `tx.hash` that is not hex), `there are N chunks, M is invalid` | 4003 `USER_INVALID_PARAMS`: the first node's answer, no retry |
    | `min height N can't be greater than max height M`, `page should be within [1, N] range, given M` with M of 1 or more | 3205 `CHAIN_DATA_NOT_AVAILABLE`: retried, not at fault. CometBFT clamps a range to the node's own base and height, and counts pages from its own index |
    | `transaction indexing is disabled`, `block indexing is disabled` (`tx_index.indexer = "null"`); `the TxIndexer.Get method is not supported`, `the TxIndexer.Search method is not supported`, `the BlockIndexer.Search method is not supported` (the psql indexer, which serves no lookup or search); `node is not persisting abci responses` (v0.34, v0.37), `node is not persisting finalize block responses` (v0.38, v1.0) (`storage.discard_abci_responses`) | 2002 `NODE_METHOD_NOT_SUPPORTED`: retried, not at fault. The node's config leaves the capability out, and another node may have it |
    | `genesis response is large, please use the genesis_chunked API instead` | 3208 `CHAIN_RESPONSE_TOO_LARGE`: the first node's answer, no retry, not at fault. CometBFT's chunk size is fixed (16 MiB), so every node of the chain answers it alike |
@@ -442,6 +443,8 @@ starts a new sequence of consecutive failures for its endpoint.
    `broadcast_tx_commit` prefixes a mempool refusal with `error on broadcastTxCommit: `; the rows allow it. A batch is classified with its HTTP status for a code. A row anchored on an element's "Internal error: " gives an element's internal error with a sentence above the verdict it gets alone; with any other data it keeps main's batch verdict, `UNKNOWN_ERROR`, and the data reaches no row after it. A batch's text joins its elements' messages, which may echo the caller, so that row blames no endpoint.
 
    The configuration sentences are the same in v0.34, v0.37, v0.38 and v1.0. A Cosmos SDK node passes some of them on through its gRPC services: the transaction index's (`transaction indexing is disabled`, `the TxIndexer.Get method is not supported`, `the TxIndexer.Search method is not supported`) from GetTx, and from GetTxsEvent behind "failed to search for txs: ", and `could not find validator set for height #N` from GetValidatorSetByHeight. The gRPC table reads them at the start of the status message under Unknown (2) or Internal (13), and the Cosmos gateway's REST rows under its 500, with the verdicts above (`cometBFTRelayedSentence`); the HTTP client's "error in json rpc client, ..." wrapper is allowed ahead of the sentence. The others are not served through the SDK's gRPC services.
+
+   GetTxsEvent hands on `tx_search`'s answers to the query as sent the same way, behind "failed to search for txs: " under Internal (13), and the gateway under its 500: `maximum query length exceeded`, a query that does not parse or compile, and a `tx.hash` that is not hex. The Cosmos gateway's REST rows read them under its 500 as `USER_INVALID_PARAMS` (`cometBFTRelayedRequestRESTRows`, built from the same list as the JSON-RPC rows). Such an answer may quote the query, so these rows open the REST list of each family that reads the gateway's rows, ahead of the gateway's other rows, of the Sidecar's and MultiversX's rows on a chain with no family, and of the generic REST rows; the chain family's own rows still run first (the Cosmos SDK's "account sequence mismatch", "insufficient fee(s)" and "account not found" read anywhere in a message), as they do for a Tendermint RPC reply. The gRPC table does not read them: under Internal (13) they keep `NODE_INTERNAL_ERROR`, the verdict the results manager's record gives a gRPC reply, which it reads as the router's JSON for the status. GetTxsEvent never hands on an `order_by` sentence (it sends `asc`, `desc` or none) or a page below 1 (it asks for page 1 at least).
 
 4. **An application's own text takes no verdict about the node.** A failed `abci_query` answers inside an ordinary reply with the application's code, codespace and log. The Tendermint reader writes it as `common.ABCIQueryFailureMessage`, "abci query failed: code <code>, codespace <codespace>: <log>". The log is the application's text, not the node's: an application error, or a CosmWasm contract's own error. `ClassifyError` skips every row whose verdict speaks for the node, at fault (`EndpointAtFault`) or rate-limited (`IsRateLimited`), for a text the reader wrote that way. Rows about the request or the chain still apply ("insufficient funds", "account not found"), and a log no such row reads is `UNKNOWN_ERROR`, as before. It is the move the JSON-RPC table makes for a revert's reason, which is read before the message rows.
 
@@ -844,7 +847,7 @@ reads those of its chains too, CANTO's for an `EVM` row: write it in its node so
 
 **A chain with no family keeps every node software's REST rows.** Its node software is not known,
 so no row can be ruled out, and a root spec missing from `rootChainFamilies` or a custom static spec
-would otherwise lose the seven rows below without a word. Such a chain's REST replies are read as
+would otherwise lose the ten rows below without a word. Such a chain's REST replies are read as
 every chain's were before MAG-5253, except that the rows now run ahead of the generic table, as a
 family's do.
 
@@ -858,6 +861,7 @@ CANTO. That costs a list a new chain must be added to.
 
 | chains | matched on | code | retried | at fault |
 | --- | --- | --- | --- | --- |
+| CosmosSDK, EVM (CANTO's gateway) | `500` + CometBFT's answer to a `tx_search` query as sent, which GetTxsEvent hands on (`maximum query length exceeded`, a query that does not parse or compile, a `tx.hash` that is not hex), at the start of the message, behind "failed to search for txs: " | `USER_INVALID_PARAMS` | no | no |
 | Substrate (sidecar) | the sentence "Specified block number is larger than the current largest block", at the start of the message | `CHAIN_BLOCK_NOT_FOUND` | yes | no (data-scope) |
 | Substrate (sidecar) | `500` + "unable to retrieve header and parent" | `CHAIN_BLOCK_NOT_FOUND` | yes | no (data-scope) |
 | CosmosSDK, EVM (CANTO's gateway) | the sentence "requested block height is bigger then the chain length", at the start of the message | `CHAIN_BLOCK_NOT_FOUND` | yes | no (data-scope) |
@@ -865,7 +869,7 @@ CANTO. That costs a list a new chain must be added to.
 | CosmosSDK, EVM (CANTO's gateway) | `500` + "decoding bech32 failed" | `USER_INVALID_PARAMS` | no | no |
 | CosmosSDK, EVM (CANTO's gateway) | `500` + CometBFT's "transaction indexing is disabled", "the TxIndexer.Get method is not supported" or "the TxIndexer.Search method is not supported", at the start of the message | `NODE_METHOD_NOT_SUPPORTED` | yes | no (node-capability) |
 | CosmosSDK, EVM (CANTO's gateway) | `500` + CometBFT's "could not find validator set for height #N", at the start of the message | `CHAIN_DATA_NOT_AVAILABLE` | yes | no (data-scope) |
-| EVM (EOS's nodeos) | `400` + "unknown block" | `CHAIN_BLOCK_NOT_FOUND` | yes | no (data-scope) |
+| EVM (EOS's nodeos) | `400` + nodeos's message "Unknown Block", at the start of the message with nothing after it | `CHAIN_BLOCK_NOT_FOUND` | yes | no (data-scope) |
 | MultiversX | `500` + "transaction not found" | `CHAIN_TX_NOT_FOUND` | yes | no (data-scope) |
 
 The generic REST rows, for every chain:
@@ -1211,7 +1215,7 @@ stage decided (`Verdict.Stage`):
 
 | Stage | PRD step | What decides |
 |---|---|---|
-| `no_reply` | 1 | a connection-level fault the caller found (`DetectConnectionError`, `DetectConnectionErrorInReplyText`) |
+| `no_reply` | 1 | a connection-level fault the caller found (`DetectConnectionError`, `DetectConnectionErrorInReplyText`); a reply's text names none when it is an application's text (a failed `abci_query`'s log) or CometBFT's answer to the request as the caller sent it in a sentence that can quote the request (v1.0's `order_by` sentence ends with the value sent, a query that does not parse or compile quotes the query, evidence that does not validate can quote the evidence; the list the CometBFT request rows giving `USER_INVALID_PARAMS` are built from marks them). Such an answer is read where the Tendermint RPC rows read it, and as a Cosmos SDK node hands it on through GetTxsEvent: the REST message, the gRPC status message, and that message in the router's JSON for a gRPC status. A batch that holds an application's text or such an answer is not read for one, its other elements included; an answer that quotes nothing leaves the text read as before |
 | `write_row` | 2 | on a write copy, once the chain's `write_rows` names the interface, its success and duplicate rows (`write: took_it`); a success row with `at` reads the body under any status, a plain success beats a duplicate; `Verdict.TookIt` |
 | `status` | 3 | HTTP 429 → `NODE_RATE_LIMITED`, whatever the body, on every interface; on gRPC RESOURCE_EXHAUSTED the chain's over-limit row (`class: C2, reason: over_limit`) first |
 | `xrp_first` | 4.1 | the router-owned XRP rows that come first: `tooBusy`/`slowDown`, `tefALREADY`, `noPermission`/`forbidden` (`xrpFirstRows`) |

@@ -111,7 +111,7 @@ func TestVerificationRetries_AUrlsSecondStrikeComesFromARetry(t *testing.T) {
 	require.False(t, rig.pending())
 
 	up.become(flaky, upDead)
-	rig.rpsr.updateEpoch(context.Background(), rig.rpsr.epochTimer.GetCurrentEpoch())
+	rig.rpsr.verifyAndUpdateEpochForTest(context.Background(), rig.rpsr.epochTimer.GetCurrentEpoch())
 	require.False(t, rig.admissions.admissionFor(provider).URLRefused(1), "the first failed pass is graced")
 	require.True(t, rig.pending(), "the graced url is retried")
 
@@ -137,7 +137,7 @@ func TestVerificationRetries_ABlipShorterThanTheDelayGivesNoSecondStrike(t *test
 	rig := newPairedRetryRig(t, provider)
 
 	up.become(flaky, upDead)
-	rig.rpsr.updateEpoch(context.Background(), rig.rpsr.epochTimer.GetCurrentEpoch())
+	rig.rpsr.verifyAndUpdateEpochForTest(context.Background(), rig.rpsr.epochTimer.GetCurrentEpoch())
 	require.True(t, rig.pending())
 	up.become(flaky, upArchive)
 	afterEpoch := rig.session(t, provider.Name)
@@ -188,7 +188,7 @@ func TestVerificationRetries_ADemoteStreakAdvancesOnRetries(t *testing.T) {
 	})
 	defer restore()
 
-	rpsr.updateEpoch(context.Background(), rpsr.epochTimer.GetCurrentEpoch())
+	rpsr.verifyAndUpdateEpochForTest(context.Background(), rpsr.epochTimer.GetCurrentEpoch())
 	require.Len(t, rpsr.providerSessions[chainKey], 2, "the first failed pass is graced")
 
 	runRetryLoop(t, rpsr, chainKey, endpoint, fakeConvertSessions(2))
@@ -462,7 +462,7 @@ func TestVerificationRetries_AUrlsStrikeComesOnlyFromItsOwnCheck(t *testing.T) {
 	rig := newPairedRetryRig(t, provider)
 
 	up.become(urlB, upWrongChain)
-	rig.rpsr.updateEpoch(context.Background(), rig.rpsr.epochTimer.GetCurrentEpoch())
+	rig.rpsr.verifyAndUpdateEpochForTest(context.Background(), rig.rpsr.epochTimer.GetCurrentEpoch())
 	require.False(t, rig.admissions.admissionFor(provider).URLRefused(1), "url B's first failed pass is graced")
 
 	rig.retryOnly(provider, chainlib.CheckID{Name: "pruning", Extension: "archive"})
@@ -493,7 +493,7 @@ func TestVerificationRetries_TheDemoteGraceAdvancesOnlyOnItsOwnCheck(t *testing.
 	}
 
 	up.become(path, upPrunedWrongChain)
-	rig.rpsr.updateEpoch(context.Background(), rig.rpsr.epochTimer.GetCurrentEpoch())
+	rig.rpsr.verifyAndUpdateEpochForTest(context.Background(), rig.rpsr.epochTimer.GetCurrentEpoch())
 	require.NotNil(t, rig.session(t, provider.Name), "the first failed pass is graced")
 	require.Equal(t, 1, streak())
 
@@ -567,7 +567,7 @@ func TestVerificationRetries_AHeldOffUrlIsRetriedAloneOnceItsHoldOffEnds(t *test
 	rig.inputs.rateLimitHoldoff.RecordRateLimit(key, provider.NodeUrls[0].Url, 30*time.Second)
 	askedA, askedB := count(up.methods("http", a), "eth_chainId"), count(up.methods("http", b), "eth_chainId")
 
-	rig.rpsr.updateEpoch(context.Background(), rig.rpsr.epochTimer.GetCurrentEpoch())
+	rig.rpsr.verifyAndUpdateEpochForTest(context.Background(), rig.rpsr.epochTimer.GetCurrentEpoch())
 	require.Equal(t, askedA, count(up.methods("http", a), "eth_chainId"), "the epoch pass leaves the held url out")
 	require.Greater(t, count(up.methods("http", b), "eth_chainId"), askedB, "and verifies its sibling")
 	connect := chainlib.CheckID{Name: chainlib.CheckConnect}
