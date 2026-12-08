@@ -368,8 +368,9 @@ copy that answered under a 2xx that it already holds the transaction, read as
 `CHAIN_TX_ALREADY_KNOWN` (geth's and Erigon's "already known", Nethermind's
 "AlreadyKnown", Besu's "Known transaction"). Accepted beats every other copy: a
 "nonce too low" that came back first, a 5xx, a 429, a timeout, a copy that never
-answered. The fan-out waits for every copy, as it does for any write. The first copy
-that served the write is the reply when one does; otherwise the client gets the first
+answered. The fan-out ends on the first copy that served the write, as for any write,
+and an already-known copy does not end it. The first copy that served the write is the
+reply when one does; otherwise the client gets the first
 already-known copy as the node sent it, with no `router-identified-node-error`. Either
 way the reply carries `Router-Write-Outcome: accepted` and `Router-Tx-Hash`. The hash
 is keccak-256 of the signed bytes, or the hash a served copy returned when the router

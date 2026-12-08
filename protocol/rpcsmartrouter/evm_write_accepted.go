@@ -24,9 +24,9 @@ import (
 // may hold the slot), a 5xx, a 429, a timeout, a copy that never answered. The client gets the
 // accepting copy's reply as the node sent it, with Router-Write-Outcome: accepted and
 // Router-Tx-Hash. An already-known reply goes back as the node's answer, not as a node error, as a
-// Cosmos BroadcastTx code 19 does on gRPC (grpcAcceptedCopy). The fan-out still waits for every
-// copy, as it does today, so a copy that served the write wins over an already-known one when both
-// come back.
+// Cosmos BroadcastTx code 19 does on gRPC (grpcAcceptedCopy). The fan-out ends on the first copy
+// that served the write, as it does today, and an already-known copy does not end it, so a copy that
+// served the write wins over an already-known one when both come back.
 //
 // Scope: one raw-transaction submit (evmRawTxMethods) on JSON-RPC, not in a batch. Only a chain that
 // serves EVM JSON-RPC offers one, and the EVM node software's rows are read there
