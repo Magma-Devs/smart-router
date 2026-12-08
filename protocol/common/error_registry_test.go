@@ -1665,9 +1665,9 @@ func TestXRPLTerQueuedRowKeepsTheGateOff(t *testing.T) {
 	require.False(t, unmatched.IsNonRetryable, "an unmatched message is retryable and scored")
 }
 
-// The "not found" errors split by whose data is missing (MAG-4817). A node that does not hold the
-// ledger or the transaction is retried elsewhere without losing its score; an account or object
-// missing from a ledger the node holds is the chain's answer, neither retried nor blamed.
+// Every "not found" error is retried elsewhere and the node keeps its score (MAG-4817): a missing
+// ledger or transaction, and an account or object missing from the ledger the node read, which
+// may be a ledger behind.
 func TestXRPLNotFoundRows(t *testing.T) {
 	// Every "not found" is this node's answer, not the chain's: retried on another node, and the
 	// node keeps its score (MAG-4817 rule 2).

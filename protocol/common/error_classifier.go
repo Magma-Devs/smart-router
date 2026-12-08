@@ -1646,13 +1646,41 @@ func RedactSocketAddresses(text string) string {
 	return socketAddressInText.ReplaceAllString(text, "[address]")
 }
 
+// hostsNamedInText are the places where Go's own errors name a host on its own, with no scheme in
+// front of it, so neither a url nor an IP address pattern finds it. Each is replaced whole, the
+// words around the host kept:
+//   - the certificate's name check (x509.HostnameError): "certificate is valid for <names>, not
+//     <host>", "…but wanted to match <host>", "…valid for <n> names, but none matched <host>" (a
+//     certificate with 100 names or more), and "cannot validate certificate for <ip> because …".
+//     The certificate's own names go too: they name the vendor. The names are matched as Go
+//     lists them, joined by ", ", so the pattern never reaches past them into other text.
+//   - a DNS lookup (net.DNSError): "lookup <host> on <server>: …", or "lookup <host>: …".
+//
+// Unlike nodeHostInText, these need no configured host: the reply's text is read without knowing
+// which node it came from.
+var hostsNamedInText = []struct {
+	pattern     *regexp.Regexp
+	replacement string
+}{
+	{regexp.MustCompile(`\blookup [^\s"',;:()]+( on |: )`), "lookup [address]${1}"},
+	{regexp.MustCompile(`certificate is valid for [^\s,"]+(?:, [^\s,"]+)*, not [^\s"',;()]+`), "certificate is valid for [address], not [address]"},
+	{regexp.MustCompile(`but wanted to match [^\s"',;()]+`), "but wanted to match [address]"},
+	{regexp.MustCompile(`but none matched [^\s"',;()]+`), "but none matched [address]"},
+	{regexp.MustCompile(`cannot validate certificate for [^\s"',;()]+ because`), "cannot validate certificate for [address] because"},
+}
+
 // RedactAddresses is the text of an error the router writes into its own reply: each url, its host
-// included, and each IP address with its port, the node's and the router's own, become "[address]",
-// and every other secret is withheld (utils.RedactSecrets). The reply names no address at all
-// (MAG-5200): Router-Provider-Address names the providers that were tried, and the router's log
-// keeps the full text under Router-Guid. The urls go first, whole, so a key in one goes with it.
+// included, each host Go's errors name on its own (hostsNamedInText), and each IP address with its
+// port, the node's and the router's own, become "[address]", and every other secret is withheld
+// (utils.RedactSecrets). The reply names no address at all (MAG-5200): Router-Provider-Address
+// names the providers that were tried, and the router's log keeps the full text under Router-Guid.
+// The urls go first, whole, so a key in one goes with it.
 func RedactAddresses(text string) string {
-	return RedactSocketAddresses(utils.RedactSecrets(utils.ReplaceURLs(text, "[address]")))
+	text = utils.RedactSecrets(utils.ReplaceURLs(text, "[address]"))
+	for _, host := range hostsNamedInText {
+		text = host.pattern.ReplaceAllString(text, host.replacement)
+	}
+	return RedactSocketAddresses(text)
 }
 
 // RedactNodeAddress replaces the address of the node at nodeURL in text with "[address]": the url's
@@ -1685,8 +1713,9 @@ func RedactNodeAddressAs(text, nodeURL, name string) string {
 // caller's method name, or a word the error rows read, such as "host" in "no such host". It is
 // matched only where a dial or a TLS check names a host: after "lookup " or "://", in front of its
 // port, and where Go's certificate check names the host it wanted ("…, not <host>", "…wanted to
-// match <host>"). A certificate's own names, which that check lists ("valid for a, b"), are the
-// certificate's and are kept.
+// match <host>", "…but none matched <host>"). A certificate's own names, which that check lists
+// ("valid for a, b"), are the certificate's and are kept here; the router's own reply drops them
+// too (RedactAddresses), since it names no address at all.
 //
 // Each host's pattern is compiled once: the hosts are the configured node urls', so the cache is as
 // small as the configuration.
@@ -1701,7 +1730,7 @@ func nodeHostInText(host string) *regexp.Regexp {
 	if strings.Contains(host, ".") {
 		pattern = regexp.MustCompile(`(?i)()\b` + quoted + `\b(?:\.?:\d+\b)?`)
 	} else {
-		pattern = regexp.MustCompile(`(?i)(\blookup |://|, not |wanted to match )` + quoted + `\b\.?(?::\d+\b)?|\b` + quoted + `\.?:\d+\b`)
+		pattern = regexp.MustCompile(`(?i)(\blookup |://|, not |wanted to match |none matched )` + quoted + `\b\.?(?::\d+\b)?|\b` + quoted + `\.?:\d+\b`)
 	}
 	stored, _ := nodeHostPatterns.LoadOrStore(host, pattern)
 	if storedPattern, isPattern := stored.(*regexp.Regexp); isPattern {

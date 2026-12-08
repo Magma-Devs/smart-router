@@ -64,6 +64,7 @@ func TestValidateCrossValidationCapacity_Reasons(t *testing.T) {
 		reason, err := srv.validateCrossValidationCapacity(ctx, relaycore.CrossValidation, params, "", nil, "")
 		require.Error(t, err)
 		require.Equal(t, common.CrossValidationReasonInsufficientGroups, reason)
+		requireRouterSentence(t, err, "cross-validation minGroups exceeds available distinct candidate provider groups")
 	})
 
 	t.Run("max-participants exceeds candidate endpoints -> insufficient-capacity", func(t *testing.T) {
@@ -71,6 +72,7 @@ func TestValidateCrossValidationCapacity_Reasons(t *testing.T) {
 		reason, err := srv.validateCrossValidationCapacity(ctx, relaycore.CrossValidation, params, "", nil, "")
 		require.Error(t, err)
 		require.Equal(t, common.CrossValidationReasonInsufficientCapacity, reason)
+		requireRouterSentence(t, err, "requested cross-validation maxParticipants exceeds available candidate endpoints")
 	})
 
 	t.Run("satisfiable policy -> no error, no reason", func(t *testing.T) {
@@ -128,6 +130,7 @@ func TestValidateCrossValidationCapacity_PerGroup(t *testing.T) {
 		reason, err := srv.validateCrossValidationCapacity(ctx, relaycore.CrossValidation, params, "", nil, "")
 		require.Error(t, err)
 		require.Equal(t, common.CrossValidationReasonInsufficientCapacity, reason)
+		requireRouterSentence(t, err, "per-group cross-validation requires maxParticipants >= minGroups * agreementThreshold")
 	})
 
 	t.Run("two groups but only one has >= threshold providers -> insufficient-groups", func(t *testing.T) {
@@ -138,6 +141,7 @@ func TestValidateCrossValidationCapacity_PerGroup(t *testing.T) {
 		reason, err := srv.validateCrossValidationCapacity(ctx, relaycore.CrossValidation, params, "", nil, "")
 		require.Error(t, err)
 		require.Equal(t, common.CrossValidationReasonInsufficientGroups, reason)
+		requireRouterSentence(t, err, "per-group cross-validation: too few candidate groups have enough providers to each reach the agreement threshold")
 	})
 
 	t.Run("two adequately-staffed groups -> ok", func(t *testing.T) {
