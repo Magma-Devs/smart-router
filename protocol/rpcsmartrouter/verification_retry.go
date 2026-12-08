@@ -66,11 +66,70 @@ type retrySchedule struct {
 	// ran: finish reports that, for the retry's caller to do once the retry has moved
 	// them.
 	running map[retryProvider]bool
+	// dark is the chain's dark cadence while it serves nothing, for /debug/verification
+	// (MAG-5728). The entries do not move meanwhile: dark passes count as no attempt.
+	dark darkCadence
 	// wake is signalled whenever an entry is added or brought forward, or a retry ends, so
 	// a sleeping loop re-reads the earliest due time instead of sleeping past it.
 	wake   chan struct{}
 	now    func() time.Time
 	jitter func() float64
+}
+
+// darkCadence is a dark chain's verification cadence: since when it has served nothing,
+// how many dark passes have started since, and when the next one starts, the zero time
+// while one is in progress. The zero value is a chain that is not dark.
+type darkCadence struct {
+	since  time.Time
+	passes int
+	next   time.Time
+}
+
+// darkNext records that the chain is dark and that its next dark pass starts at next.
+func (s *retrySchedule) darkNext(next time.Time) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.dark.since.IsZero() {
+		s.dark.since = s.now()
+	}
+	s.dark.next = next
+}
+
+// darkPassStarted records that a dark pass started.
+func (s *retrySchedule) darkPassStarted() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.dark.since.IsZero() {
+		s.dark.since = s.now()
+	}
+	s.dark.passes++
+	s.dark.next = time.Time{}
+}
+
+// clearDark records that the chain serves again.
+func (s *retrySchedule) clearDark() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.dark = darkCadence{}
+}
+
+// darkState is the chain's dark cadence, false when it is not dark.
+func (s *retrySchedule) darkState() (darkCadence, bool) {
+	if s == nil {
+		return darkCadence{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.dark, !s.dark.since.IsZero()
 }
 
 // retryProvider is one provider on the schedule.
@@ -503,12 +562,14 @@ func (rpsr *RPCSmartRouter) runVerificationRetries(
 		switch {
 		case !dark:
 			darkPass, darkAt = nil, time.Time{}
+			schedule.clearDark()
 		case schedule.anyRunning(darkPass):
 			idle = true
 		default:
 			if len(darkPass) > 0 || darkAt.IsZero() {
 				darkPass, darkAt = nil, time.Now().Add(darkBackoff)
 			}
+			schedule.darkNext(darkAt)
 			// A provider whose own retry is in flight is left to it: with every one in
 			// flight, the loop waits for one to end.
 			wait, idle = max(0, time.Until(darkAt)), waiting == 0
@@ -548,6 +609,7 @@ func (rpsr *RPCSmartRouter) runVerificationRetries(
 			}
 			if len(darkPass) > 0 {
 				darkBackoff = min(2*darkBackoff, retryMaxInterval)
+				schedule.darkPassStarted()
 			}
 			darkAt = time.Time{}
 			continue

@@ -155,9 +155,22 @@ type verificationDebugProvider struct {
 }
 
 type verificationDebugChain struct {
-	Chain        string                      `json:"chain"`
-	ApiInterface string                      `json:"apiInterface"`
-	Providers    []verificationDebugProvider `json:"providers"`
+	Chain        string `json:"chain"`
+	ApiInterface string `json:"apiInterface"`
+	// Dark is the chain's dark cadence, only while it serves nothing.
+	Dark      *verificationDebugDark      `json:"dark,omitempty"`
+	Providers []verificationDebugProvider `json:"providers"`
+}
+
+// verificationDebugDark is the cadence a dark chain's providers out of the pairing are
+// verified on (MAG-5728): each dark pass verifies them whole, and counts as no attempt, so
+// their own retries' nextRetryAt does not move meanwhile. NextPassAt is when the next pass
+// starts, absent while one is in progress.
+type verificationDebugDark struct {
+	Since          time.Time  `json:"since"`
+	Passes         int        `json:"passes"`
+	PassInProgress bool       `json:"passInProgress"`
+	NextPassAt     *time.Time `json:"nextPassAt,omitempty"`
 }
 
 // verificationDebugState is GET /debug/verification (MAG-3950): per chain, what each
@@ -183,7 +196,14 @@ func (rpsr *RPCSmartRouter) verificationDebugState() map[string]any {
 			key := retryKey(entry.tier, entry.name)
 			scheduled[key] = append(scheduled[key], entry)
 		}
-		chain := verificationDebugChain{Chain: inputs.rpcEndpoint.ChainID, ApiInterface: inputs.rpcEndpoint.ApiInterface, Providers: []verificationDebugProvider{}}
+		var dark *verificationDebugDark
+		if cadence, isDark := inputs.retries.darkState(); isDark {
+			dark = &verificationDebugDark{Since: cadence.since, Passes: cadence.passes, PassInProgress: cadence.next.IsZero()}
+			if !cadence.next.IsZero() {
+				dark.NextPassAt = &cadence.next
+			}
+		}
+		chain := verificationDebugChain{Chain: inputs.rpcEndpoint.ChainID, ApiInterface: inputs.rpcEndpoint.ApiInterface, Dark: dark, Providers: []verificationDebugProvider{}}
 		for _, tier := range []struct {
 			tier     reverifyTier
 			sessions map[uint64]*routersession.ConsumerSessionsWithProvider

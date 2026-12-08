@@ -1,6 +1,7 @@
 package rpcsmartrouter
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -179,6 +180,8 @@ func TestDebugVerification_ShowsFailingChecksAndRetries(t *testing.T) {
 	require.True(t, archive, "the archive check, named by its verification and extension")
 	require.True(t, whole, "a failure no check owns retries the whole pass")
 
+	require.Nil(t, state.Chains[0].Dark, "a chain that serves has no dark cadence")
+
 	gauge := verificationFailedSeries(t, spec)
 	require.Equal(t, float64(providers[0].Failing[0].Since.Unix()), gauge["out|static|provider||chain-id|Fail"], "the debug endpoint and the gauge agree on the start")
 	require.Equal(t, float64(providers[1].Failing[0].Since.Unix()), gauge["served|static|service|archive|pruning|PartialFail"])
@@ -199,6 +202,104 @@ func TestDebugVerification_WorksWithMetricsOff(t *testing.T) {
 	state := getVerificationDebugState(t, rpsr)
 	require.Len(t, state.Chains, 1)
 	require.Equal(t, chainlib.CheckConnect, state.Chains[0].Providers[0].Failing[0].Check)
+}
+
+// While a chain serves nothing, GET /debug/verification shows its dark cadence (MAG-5728):
+// when the next dark pass starts, how many have started since the chain went dark, and
+// whether one is in progress. The provider's own retry does not move meanwhile, as a dark
+// pass counts as no attempt. Before, the endpoint showed only that retry, its nextRetryAt in
+// the past, and none of the passes the router ran.
+func TestDebugVerification_ShowsADarkChainsCadence(t *testing.T) {
+	prev := retryDarkBaseInterval
+	retryDarkBaseInterval = 300 * time.Millisecond
+	t.Cleanup(func() { retryDarkBaseInterval = prev })
+	gate := newProbeGate()
+	var down atomic.Bool
+	down.Store(true)
+	rig := darkRig(t, []string{"only"}, func(ctx context.Context, _ *routersession.RPCStaticProviderEndpoint, _ []chainlib.CheckID) error {
+		if !down.Load() {
+			return nil
+		}
+		_ = gate.wait(ctx)
+		return errors.New("timed out")
+	})
+	t.Cleanup(gate.open)
+	failingWhole(rig.inputs.retries, reverifyTierStatic, "only", time.Time{})
+	chain := func() verificationDebugChain {
+		t.Helper()
+		state := getVerificationDebugState(t, rig.rpsr)
+		require.Len(t, state.Chains, 1)
+		return state.Chains[0]
+	}
+	ownRetry := func() time.Time {
+		t.Helper()
+		retries := chain().Providers[1].Retries // steady, then only
+		require.Len(t, retries, 1)
+		return retries[0].NextRetryAt
+	}
+	retryAt := ownRetry()
+
+	rig.run(t)
+	require.Eventually(t, func() bool { return chain().Dark != nil }, 2*time.Second, 5*time.Millisecond, "the loop finds the chain dark")
+	dark := chain().Dark
+	require.Zero(t, dark.Passes, "no dark pass has started yet")
+	require.False(t, dark.PassInProgress)
+	require.NotNil(t, dark.NextPassAt)
+	require.InDelta(t, retryDarkBaseInterval, dark.NextPassAt.Sub(dark.Since), float64(50*time.Millisecond),
+		"the first pass starts a dark backoff after the chain went dark")
+
+	waitFor(t, gate.entered, "the first dark pass to probe")
+	dark = chain().Dark
+	require.Equal(t, 1, dark.Passes)
+	require.True(t, dark.PassInProgress)
+	require.Nil(t, dark.NextPassAt, "the next pass starts only once this one has ended")
+
+	time.Sleep(400 * time.Millisecond) // the pass outlasts the next backoff's first half
+	ended := time.Now()
+	gate.open()
+	require.Eventually(t, func() bool { d := chain().Dark; return d != nil && !d.PassInProgress }, 2*time.Second, 5*time.Millisecond)
+	dark = chain().Dark
+	require.Equal(t, 1, dark.Passes)
+	require.NotNil(t, dark.NextPassAt)
+	require.False(t, dark.NextPassAt.Before(ended.Add(2*retryDarkBaseInterval)), "the next pass starts a doubled backoff after this one ended")
+	require.True(t, dark.NextPassAt.Before(ended.Add(2*retryDarkBaseInterval+time.Second)))
+	require.Equal(t, retryAt, ownRetry(), "the provider's own retry does not move")
+
+	down.Store(false)
+	require.Eventually(t, func() bool { return chain().Dark == nil }, 5*time.Second, 10*time.Millisecond,
+		"the next pass admits it, and the chain serves: no dark cadence")
+	require.True(t, rig.serving(reverifyTierStatic, "only"))
+}
+
+// The schedule's dark cadence: since when the chain has been dark, the passes started
+// since, the next one's start, and nothing once the chain serves.
+func TestRetrySchedule_DarkCadence(t *testing.T) {
+	schedule := newRetrySchedule()
+	now := time.Now()
+	schedule.now = func() time.Time { return now }
+	_, dark := schedule.darkState()
+	require.False(t, dark)
+
+	schedule.darkNext(now.Add(2 * time.Second))
+	cadence, dark := schedule.darkState()
+	require.True(t, dark)
+	require.Equal(t, darkCadence{since: now, next: now.Add(2 * time.Second)}, cadence)
+
+	schedule.now = func() time.Time { return now.Add(time.Minute) }
+	schedule.darkPassStarted()
+	cadence, _ = schedule.darkState()
+	require.Equal(t, darkCadence{since: now, passes: 1}, cadence, "a pass in progress has no next start, and since stays")
+	schedule.darkNext(now.Add(2 * time.Minute))
+	schedule.darkPassStarted()
+	cadence, _ = schedule.darkState()
+	require.Equal(t, 2, cadence.passes)
+
+	schedule.clearDark()
+	_, dark = schedule.darkState()
+	require.False(t, dark, "the chain serves again")
+	schedule.darkNext(now.Add(3 * time.Minute))
+	cadence, _ = schedule.darkState()
+	require.Equal(t, darkCadence{since: now.Add(time.Minute), next: now.Add(3 * time.Minute)}, cadence, "dark again: a new since, and the count starts over")
 }
 
 type verificationDebugBody struct {
