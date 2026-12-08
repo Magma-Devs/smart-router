@@ -2758,6 +2758,12 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 	// The error policy's boot check, the same way: every reason for every endpoint, 0 included
 	// (PRD §5.6, MAG-5847), a failed source file's among them (MAG-5601).
 	smartRouterMetricsManager.SetSpecPolicyFallback(chainID, rpcEndpoint.ApiInterface, staticspec.PolicyFallbackReasons, specLoad.PolicyFallbackReason())
+	// The chain's route words on REST, whose requests name their api by URL: a request that matches
+	// no api is labelled by its own path, and a segment of 16 or more characters is kept only when
+	// the spec names it (MAG-5258).
+	if rpcEndpoint.ApiInterface == spectypes.APIInterfaceRest {
+		smartRouterMetricsManager.RegisterRouteWords(chainID, rpcEndpoint.ApiInterface, chainlib.RouteWords(chainParser, rpcEndpoint.ApiInterface))
+	}
 	// Whether the chain's write rows act on this interface (PRD §2.1, MAG-5609), 0 included: the
 	// chain's unknown-write alert reads it.
 	chainPolicy := common.ChainErrorPolicyOf(chainID)
