@@ -2013,11 +2013,13 @@ func graphQLWriteCopyThrottled(message chainlib.ChainMessageForSend, statusCode 
 
 // traceableRequestBody is req as a span records it. The request is not parsed yet, so the interface
 // decides: a GraphQL or REST write's signed bytes never leave the router in a span, so any long
-// base64 or hex run is taken out of those bodies (MAG-5122, MAG-5256).
+// base64 or hex run is taken out of those bodies (MAG-5122, MAG-5256), a REST form's too.
 func traceableRequestBody(apiInterface, req string) string {
 	switch apiInterface {
-	case spectypes.APIInterfaceGraphQL, spectypes.APIInterfaceRest:
+	case spectypes.APIInterfaceGraphQL:
 		return rpcInterfaceMessages.RedactGraphQLSignedBytes(req)
+	case spectypes.APIInterfaceRest:
+		return rpcInterfaceMessages.RedactRESTSignedBytes(req)
 	default:
 		return req
 	}

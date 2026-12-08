@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -1058,27 +1059,34 @@ func TestRESTWrite_NoLogLineCarriesTheSignedBytes(t *testing.T) {
 		raw[i] = byte(i*13 + 5)
 	}
 	signed := base64.StdEncoding.EncodeToString(raw)
-	iface := writeIface("rest", "COSMOSHUB", spectypes.APIInterfaceRest, http.MethodPost, "/cosmos/tx/v1beta1/txs",
-		`{"tx_bytes":"`+signed+`","mode":"BROADCAST_MODE_SYNC"}`)
-	iface.jsonRpcShape, iface.restShape = false, true
+	require.True(t, strings.ContainsAny(signed, "+/"), "setup: the signed bytes have a + or a /, which a form encodes")
 	echo := `{"code":3,"message":"invalid transaction ` + signed + `"}`
-	for _, status := range []int{http.StatusBadRequest, http.StatusServiceUnavailable} {
-		t.Run(http.StatusText(status), func(t *testing.T) {
-			utils.ClearDebugLogBuffer()
-			var first, second atomic.Int32
-			_ = startFailedReplyRouter(t, iface,
-				countingRESTUpstream(t, status, echo, "", 0, &first), countingRESTUpstream(t, status, echo, "", 0, &second))()
-			logged := ""
-			for _, line := range utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 0) {
-				logged += string(line) + "\n"
-			}
-			require.Contains(t, logged, `"event":"relay_end"`, "setup: relay_end is in the ring")
-			require.Contains(t, logged, "REST response contains error", "setup: the sender's line is in the ring")
-			require.Contains(t, logged, "http in/out", "setup: the listener's line is in the ring")
-			for start := 0; start+16 <= len(signed); start++ {
-				require.NotContains(t, logged, signed[start:start+16], "a piece of the signed bytes reached a log line")
-			}
-		})
+	// A JSON body, and a form (Stellar's tx=<envelope>), whose %2B and %2F would split the bytes into
+	// pieces too short for a run of base64 to match.
+	for _, body := range []struct{ name, text string }{
+		{"json", `{"tx_bytes":"` + signed + `","mode":"BROADCAST_MODE_SYNC"}`},
+		{"form", "tx=" + url.QueryEscape(signed)},
+	} {
+		iface := writeIface("rest", "COSMOSHUB", spectypes.APIInterfaceRest, http.MethodPost, "/cosmos/tx/v1beta1/txs", body.text)
+		iface.jsonRpcShape, iface.restShape = false, true
+		for _, status := range []int{http.StatusBadRequest, http.StatusServiceUnavailable} {
+			t.Run(body.name+"/"+http.StatusText(status), func(t *testing.T) {
+				utils.ClearDebugLogBuffer()
+				var first, second atomic.Int32
+				_ = startFailedReplyRouter(t, iface,
+					countingRESTUpstream(t, status, echo, "", 0, &first), countingRESTUpstream(t, status, echo, "", 0, &second))()
+				logged := ""
+				for _, line := range utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 0) {
+					logged += string(line) + "\n"
+				}
+				require.Contains(t, logged, `"event":"relay_end"`, "setup: relay_end is in the ring")
+				require.Contains(t, logged, "REST response contains error", "setup: the sender's line is in the ring")
+				require.Contains(t, logged, "http in/out", "setup: the listener's line is in the ring")
+				for start := 0; start+16 <= len(signed); start++ {
+					require.NotContains(t, logged, signed[start:start+16], "a piece of the signed bytes reached a log line")
+				}
+			})
+		}
 	}
 }
 
@@ -1097,4 +1105,10 @@ func TestTraceableRequestBody(t *testing.T) {
 		require.Contains(t, traced, "[REDACTED:", apiInterface)
 	}
 	require.Equal(t, body, traceableRequestBody(spectypes.APIInterfaceJsonRPC, body))
+	// A REST form (Stellar's tx=<envelope>) loses its bytes too, its %2B and %2F inside the run.
+	require.True(t, strings.ContainsAny(signed, "+/"), "setup: the signed bytes have a + or a /")
+	traced := traceableRequestBody(spectypes.APIInterfaceRest, "tx="+url.QueryEscape(signed))
+	for start := 0; start+16 <= len(signed); start++ {
+		require.NotContains(t, traced, signed[start:start+16], "a piece of the signed bytes is in the span")
+	}
 }

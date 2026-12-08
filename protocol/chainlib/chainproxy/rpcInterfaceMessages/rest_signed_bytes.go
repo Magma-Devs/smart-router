@@ -3,6 +3,7 @@ package rpcInterfaceMessages
 import (
 	"encoding/json"
 	"net/url"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -24,7 +25,8 @@ func (rm *RestMessage) CarriesSignedBytes() bool {
 // error a log line carries (MAG-5256; Part I R-L logs). A node can echo the transaction it refused,
 // so each of the request's own encoded values (restRequestSignedValues: a Cosmos tx_bytes or
 // txBytes, a Sidecar tx, a Stellar tx, a Tron transaction) is replaced with [REDACTED:<n>], n its
-// length, and then any long run of base64 or hex is, as on GraphQL (RedactGraphQLSignedBytes), for
+// length, as the value is, JSON-escaped, or form-encoded (the request's own text when it is a form,
+// Stellar's tx=<envelope>), and then any long run of base64 or hex is (RedactRESTSignedBytes), for
 // bytes the node wrote back in another encoding. Redact before cutting a text to a log's length: a
 // cut inside the bytes can leave a piece no rule matches. A read's text is returned as is.
 func (rm *RestMessage) RedactSignedBytes(text string) string {
@@ -32,13 +34,35 @@ func (rm *RestMessage) RedactSignedBytes(text string) string {
 		return text
 	}
 	for _, value := range restRequestSignedValues(rm.Msg) {
-		for _, written := range []string{value, strings.ReplaceAll(value, "/", `\/`)} {
+		for _, written := range []string{value, strings.ReplaceAll(value, "/", `\/`), url.QueryEscape(value)} {
 			if strings.Contains(text, written) {
 				text = strings.ReplaceAll(text, written, "[REDACTED:"+strconv.Itoa(len(written))+"]")
 			}
 		}
 	}
-	return RedactGraphQLSignedBytes(text)
+	return RedactRESTSignedBytes(text)
+}
+
+// restSignedBytesRun is graphQLSignedBytesRun for a REST request's text, which can be a form (MAG-5256:
+// Stellar's tx=<envelope>, base64 written form-encoded): a percent-encoded +, / or = (%2B, %2F, %3D,
+// in either case) is part of the run too. Without it each escape ends a run, and an envelope falls
+// into pieces of about 30 characters, each too short to match, which a log line then keeps.
+var restSignedBytesRun = regexp.MustCompile(`(?:[A-Za-z0-9+/=]|\\/|\\u00(?:2[bBfF]|3[dD])|%(?:2[bBfF]|3[dD])){67,}`)
+
+// RedactRESTSignedBytes is RedactGraphQLSignedBytes for a REST request or reply, a form-encoded one
+// included: any run of base64 or hex longer than 66 characters is replaced with [REDACTED:<n>], n
+// the number of characters taken out. The REST listener's lines and a traced REST request read a body
+// with it before the request is parsed, when only its text is known (MAG-5256).
+func RedactRESTSignedBytes(text string) string {
+	if len(text) < 67 {
+		return text
+	}
+	return restSignedBytesRun.ReplaceAllStringFunc(text, func(run string) string {
+		if !strings.ContainsAny(run, "0123456789+/=") {
+			return run
+		}
+		return "[REDACTED:" + strconv.Itoa(len(run)) + "]"
+	})
 }
 
 // restRequestSignedValues is every string value of a REST request's body that can be encoded bytes,
