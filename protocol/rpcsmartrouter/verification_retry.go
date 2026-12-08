@@ -513,8 +513,8 @@ func (rpsr *RPCSmartRouter) retryPaired(ctx context.Context, chainKey string, st
 	epoch := rpsr.servingEpochLocked(chainKey)
 	nextStatic, demotedStatic, promotedStatic := decideReverification(inputs, rpsr.providerSessions[chainKey], reverifyTierStatic, epoch, probedStatic, true)
 	nextBackup, demotedBackup, promotedBackup := decideReverification(inputs, rpsr.backupProviderSessions[chainKey], reverifyTierBackup, epoch, probedBackup, true)
-	// A provider the epoch demoted after the loop listed it as paired is promoted here when
-	// its retry passes, and leaves the failed list as an epoch promotion does.
+	// A provider a full pass demoted after the loop listed it as paired is promoted here
+	// when its retry passes, and leaves the failed list as a full-pass promotion does.
 	pruneRestoredFromFailed(rpsr.failedStaticProviders, chainKey, nameSet(promotedStatic))
 	pruneRestoredFromFailed(rpsr.failedBackupProviders, chainKey, nameSet(promotedBackup))
 	queueDemoted(&rpsr.failedStaticProviders, chainKey, inputs.configuredStatic, demotedStatic, promotedStatic)

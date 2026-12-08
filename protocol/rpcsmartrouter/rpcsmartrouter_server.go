@@ -5638,7 +5638,7 @@ var chainTrackerReconcileInterval = 15 * time.Second
 // DEMOTES the endpoint out of the pairing (applyReverification) → cleanupStaleTrackers drops its
 // row → the endpoint heals → a later pass's re-verify PROMOTES it back into the pairing.
 //
-//	exclusion (demote → promote, up to one epoch)   NOT fixed here, and must not be: this loop
+//	exclusion (demote → promote, up to one pass)    NOT fixed here, and must not be: this loop
 //	                                                reconciles against the LIVE PAIRING, so a
 //	                                                demoted endpoint is correctly invisible to it.
 //	                                                Polling an upstream the re-verifier deliberately

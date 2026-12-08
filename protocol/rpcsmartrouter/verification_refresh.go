@@ -124,7 +124,12 @@ func (rpsr *RPCSmartRouter) reverifyChain(ctx context.Context, chainKey string) 
 			after()
 		}
 	}()
-	if ctx.Err() != nil || inputs.pairingResets != resets {
+	if ctx.Err() != nil {
+		return
+	}
+	if inputs.pairingResets != resets {
+		utils.FormatInfo("re-verify: the pairing was reset while the full pass probed, its verdicts are dropped",
+			utils.LogAttr("chainKey", chainKey))
 		return
 	}
 	epoch := rpsr.servingEpochLocked(chainKey)

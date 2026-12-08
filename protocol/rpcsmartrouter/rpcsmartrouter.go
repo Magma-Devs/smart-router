@@ -209,8 +209,9 @@ type RPCSmartRouter struct {
 
 	// smartRouterMetricsManager is held here, not just passed down, because the
 	// serving-tier gauge has to be republished from every path that mutates the
-	// session maps — including the epoch tick and the retry loop, which run long
-	// after CreateSmartRouterEndpoint has returned. Nil when metrics are disabled.
+	// session maps — including epoch rotation, the periodic full pass and the retry
+	// loop, which run long after CreateSmartRouterEndpoint has returned. Nil when
+	// metrics are disabled.
 	smartRouterMetricsManager *metrics.SmartRouterMetricsManager
 
 	// reverifyInputs holds immutable configured lists plus the verdict/retry state
@@ -4700,12 +4701,12 @@ func (batch failedTierProbes) applyLocked(inputs *chainReverifyInputs, rpcEndpoi
 // pairing and is not built again: a second session would double its selection weight
 // and leak the first one's connections.
 //
-// The merge is copy-on-write: the old maps may still be referenced by goroutines
-// (cleanupStaleTrackers) that iterate them without the lock.
-// UpdateAllProviders stays under rpsr.mu so the (session-map write → csm push) pair
-// is atomic with updateEpoch's matching pair — otherwise a concurrent epoch tick can
-// push to the csm in the opposite order it wrote the session maps, silently dropping
-// recovered providers until the next epoch.
+// The merge is copy-on-write: the map it replaces is never edited in place. The
+// caller holds rpsr.mu across the session-map write and the csm push, so the pair is
+// atomic with every other writer's (epoch rotation, the periodic full pass,
+// /debug/reset-pairing). Otherwise two writers could push to the csm in the opposite
+// order they wrote the session maps, silently dropping recovered providers until the
+// next pairing change.
 func (rpsr *RPCSmartRouter) readmitRecoveredProvidersLocked(
 	sessionManagerKey string,
 	rpcEndpoint *routersession.RPCEndpoint,
@@ -4877,7 +4878,7 @@ func (rpsr *RPCSmartRouter) rebuildPairingFromConfig() map[string][]string {
 		if sessionManager == nil || inputs == nil {
 			continue
 		}
-		// An epoch pass probing this chain now drops its verdicts, whether or not anything
+		// A full pass probing this chain now drops its verdicts, whether or not anything
 		// is restored: they were probed before this reset (chainReverifyInputs.pairingResets).
 		inputs.pairingResets++
 		currentEpoch := sessionManager.PairingEpoch()
