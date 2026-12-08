@@ -70,8 +70,9 @@ func (p *Policy) Decide(input relaycore.DecisionInput) relaycore.DecisionOutput 
 	if input.IsDefaultApi && input.Summary.HasNodeCapabilityRefusal {
 		return relaycore.DecisionOutput{Action: relaycore.ActionStop, Reason: "UnlistedMethodRefused"}
 	}
-	// The not-found rule (rulebook R-F; MAG-4448): a not-found it treats as the answer (bitcoind's
-	// -5 transaction and block not-found, common.IsNotFoundAnswer; a null Sui transaction looked up by
+	// The not-found rule (rulebook R-F; MAG-4448): a not-found it treats as the answer (a not-found
+	// row, a verdict that declares C3 not_found, common.IsNotFoundRow, MAG-5279; bitcoind's -5
+	// transaction and block not-found, common.IsNotFoundAnswer; a null Sui transaction looked up by
 	// its digest, MAG-4909 R23; a JSON-RPC null for a block named by its number, MAG-5933) is
 	// asked of one more provider, then the node's reply is the answer.
 	//   - Two not-founds answer the request: it ends now, without waiting for an attempt still out.

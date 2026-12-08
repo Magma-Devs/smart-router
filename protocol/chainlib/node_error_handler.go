@@ -20,11 +20,6 @@ import (
 	"github.com/magma-Devs/smart-router/utils"
 )
 
-// NewSolanaNonRetryableError creates an error wrapping a RouterError with non-retryable classification.
-func NewSolanaNonRetryableError(err error) error {
-	return common.NewRouterError(common.RouterErrorChainSolanaMissingLongTerm, err.Error())
-}
-
 // ExtractNodeErrorDetails extracts the numeric error code and canonical message from a node error.
 // It handles three error shapes in priority order:
 //  1. HTTP-wrapped JSON-RPC body  — extracts .error.code / .error.message
@@ -158,21 +153,6 @@ func IsUnsupportedMethodError(nodeError error) bool {
 func IsUnsupportedMethodErrorType(err error) bool {
 	if le := common.AsRouterError(err); le != nil {
 		return le.SubCategory.IsUnsupportedMethod()
-	}
-	return false
-}
-
-// IsSolanaNonRetryableError checks if an error indicates a Solana error that should not be retried.
-// Covers -32009 (missing in long-term storage) and -32602 (invalid params).
-// Note: -32007 (ledger jump) IS retryable as another provider may have the data.
-func IsSolanaNonRetryableError(nodeError error) bool {
-	if nodeError == nil {
-		return false
-	}
-	classified := ClassifyNodeError(nodeError, common.ChainFamilySolana, common.TransportJsonRPC)
-	switch classified {
-	case common.RouterErrorChainSolanaMissingLongTerm, common.RouterErrorUserInvalidParams:
-		return true
 	}
 	return false
 }

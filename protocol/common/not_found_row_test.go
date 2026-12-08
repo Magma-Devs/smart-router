@@ -1,0 +1,59 @@
+package common
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
+)
+
+// MAG-5279: a not-found row is a verdict that declares C3 not_found, a registered one of a single
+// family or a chain's own; every other verdict keeps failing over, the router's own CHAIN_*_NOT_FOUND
+// included, since their rows also read a node that is behind or pruned.
+func TestIsNotFoundRow(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		verdict *RouterError
+		want    bool
+	}{
+		{"Starknet block not found (24)", RouterErrorChainStarknetBlockNotFound, true},
+		{"Starknet transaction hash not found (29)", RouterErrorChainStarknetTxHashNotFound, true},
+		{"NEAR UNKNOWN_BLOCK", RouterErrorChainNEARUnknownBlock, true},
+		{"NEAR UNKNOWN_CHUNK", RouterErrorChainNEARUnknownChunk, true},
+		{"Solana -32009", RouterErrorChainSolanaMissingLongTerm, true},
+		{"bitcoind's other -5", RouterErrorChainBitcoinInvalidAddressOrKey, true},
+		{"a chain's own not-found row", chainOwnVerdict("CHAIN_X_NOT_THERE", spectypes.ErrorClassC3, spectypes.ErrorReasonNotFound), true},
+
+		{"Solana -32007, pruned", RouterErrorChainSolanaLedgerJump, false},
+		{"Solana -32014, behind", RouterErrorChainSolanaBlockStatusUnavailable, false},
+		{"bitcoind -8, method_off", RouterErrorChainBitcoinInvalidParameter, false},
+		{"a chain's own behind row", chainOwnVerdict("CHAIN_X_BEHIND", spectypes.ErrorClassC3, spectypes.ErrorReasonBehind), false},
+		{"the router's own block not found: also a height past the tip", RouterErrorChainBlockNotFound, false},
+		{"the router's own transaction not found", RouterErrorChainTxNotFound, false},
+		{"the router's own receipt not found", RouterErrorChainReceiptNotFound, false},
+		{"a node that does not hold the data", RouterErrorNodeDataNotHeld, false},
+		{"a caller's mistake", RouterErrorUserInvalidParams, false},
+		{"no verdict", nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, IsNotFoundRow(tc.verdict))
+		})
+	}
+}
+
+// Solana's -32009 reads as the not-found row by its code and by its text, and no longer as the
+// caller's mistake: another provider is asked, and the endpoint is not blamed.
+func TestSolanaMinus32009IsANotFoundRow(t *testing.T) {
+	const message = "Slot 397535724 was skipped, or missing in long-term storage"
+	for _, code := range []int{-32009, -32000} {
+		verdict := ClassifyError(nil, ChainFamilySolana, TransportJsonRPC, code, message)
+		require.Same(t, RouterErrorChainSolanaMissingLongTerm, verdict, "code %d", code)
+		require.True(t, IsNotFoundRow(verdict))
+		require.True(t, verdict.Retryable, "another provider is asked")
+		require.False(t, verdict.EndpointAtFault(), "the endpoint is not blamed")
+		class, ok := ClassOfFlags(verdict)
+		require.True(t, ok)
+		require.Equal(t, spectypes.ErrorClassC3, class, "not C2, the caller's")
+	}
+}

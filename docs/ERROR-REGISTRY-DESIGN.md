@@ -143,7 +143,7 @@ Uses a **tiered classification system** (see Section 3 for details):
 | 3207 | `CHAIN_LOG_RESPONSE_TOO_LARGE` | Log query returned too many results | No | EVM |
 | 3208 | `CHAIN_RESPONSE_TOO_LARGE` | The answer is larger than the node serves in one reply, and every node of the chain refuses it alike: CometBFT's `genesis` for a genesis over its fixed 16 MiB chunk ("use the genesis_chunked API instead"). The node's answer goes back; not the node's fault | No | CometBFT (Tendermint RPC) |
 | **Solana-Specific (3300-3319) — Tier 2** |||||
-| 3302 | `CHAIN_SOLANA_MISSING_LONG_TERM` | Slot missing in long-term storage (-32009) | No | Solana |
+| 3302 | `CHAIN_SOLANA_MISSING_LONG_TERM` | Slot skipped, or missing in long-term storage (-32009). A not-found row (C3 `not_found`, MAG-5279): asked of one more provider, then the node's reply goes back; not the node's fault | Yes | Solana |
 | 3303 | `CHAIN_SOLANA_LEDGER_JUMP` | Missing due to ledger jump/snapshot (-32007) | Yes | Solana |
 | 3304 | `CHAIN_SOLANA_BLOCKHASH_NOT_FOUND` | Blockhash not found/expired | No | Solana |
 | 3305 | `CHAIN_SOLANA_SIMULATION_FAILED` | Transaction simulation failed (-32002) | No | Solana |
@@ -457,7 +457,7 @@ All mappings live in the central registry file:
 // Tier 2: Chain-specific (checked first, overrides generic)
 var ChainErrorMappings = map[ChainFamily][]ChainErrorMapping{
     Solana: {
-        {CodeEquals(-32009), CHAIN_SOLANA_MISSING_LONG_TERM},   // non-retryable
+        {CodeEquals(-32009), CHAIN_SOLANA_MISSING_LONG_TERM},   // a not-found row: one more provider
         {CodeEquals(-32007), CHAIN_SOLANA_LEDGER_JUMP},         // retryable
         {CodeEquals(-32002), NODE_SOLANA_UNHEALTHY},             // retryable
     },

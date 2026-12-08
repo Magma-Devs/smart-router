@@ -705,9 +705,15 @@ var (
 
 	// Solana-specific (3300-3319) — Tier 2
 	// Source: Solana RPC custom error codes (agave rpc-client-api/src/custom_error.rs)
+	// CHAIN_SOLANA_MISSING_LONG_TERM: -32009, "Slot N was skipped, or missing in long-term storage".
+	// A not-found row (rulebook Part I R-F, MAG-5279), not the caller's mistake: the slot has no block,
+	// or this node's long-term storage does not hold it. The router asks one more provider, then the
+	// client gets the node's reply (common.IsNotFoundRow); the endpoint is not blamed.
 	RouterErrorChainSolanaMissingLongTerm = registerError(&RouterError{
 		Code: 3302, Name: "CHAIN_SOLANA_MISSING_LONG_TERM", Category: CategoryExternal,
-		Description: "Slot missing in long-term storage (-32009)", Retryable: false,
+		SubCategory: SubCategoryDataScope,
+		Description: "Slot skipped, or missing in long-term storage (-32009)", Retryable: true,
+		Class: spectypes.ErrorClassC3, Reason: spectypes.ErrorReasonNotFound,
 		WriteAnswerForwarded: true,
 	})
 	RouterErrorChainSolanaLedgerJump = registerError(&RouterError{
