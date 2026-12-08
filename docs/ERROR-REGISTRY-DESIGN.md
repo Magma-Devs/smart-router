@@ -1313,8 +1313,8 @@ source: these tests don't fetch it.
 rows and acts on none; `reads` lets them decide reads, ahead of the family table, in the results
 manager and in each sender (the JSON-RPC status pass, MAG-1870, still runs after them); `all` reads
 and writes, and a chain's `write_rows` acts on the interfaces it declares
-(`smartrouter_spec_write_rows`). Only a policy from the specs the router's image bundles acts (PRD §5.4,
+(`smartrouter_spec_write_rows`). Only a policy from a bundle (`--bundled-spec-dir`) acts (PRD §5.4,
 MAG-5601): with a bundle every chain's section is the bundled one, whatever `--use-static-spec` source
-its apis came from; a router without a bundle (outside its image) counts its sources' rows and never
-uses them, and its boot warns when the stage is past `shadow`. The family tables stay in code at every stage; they go in the release
+its apis came from; a router without a bundle, as the released image is, counts its sources' rows and
+never uses them, and its boot warns when the stage is past `shadow`. The family tables stay in code at every stage; they go in the release
 after `all` passes its canary.
