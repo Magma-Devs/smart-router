@@ -511,9 +511,11 @@ func (e *Endpoint) reenableFromProbeLocked() {
 // Extracted so the boundedness claim in common.go ("at most this many lines per disable episode")
 // is testable without capturing log output; it is the load-bearing property of the whole breadcrumb.
 // wasEnabled && !transitioned is what rules out both an underflow and a line on an already-disabled
-// endpoint: an enabled endpoint that did not transition has refusals < MaxConsecutiveConnectionAttempts.
-func endpointApproachingDisable(wasEnabled, transitioned bool, refusals uint64) bool {
-	return wasEnabled && !transitioned && refusals+endpointDisableWarningWindow >= BenchAfter()
+// endpoint: an enabled endpoint that did not transition has refusals < threshold. That holds only
+// when threshold is the value the disable decision read, so the caller reads BenchAfter once and
+// passes the same value here and to its log line.
+func endpointApproachingDisable(wasEnabled, transitioned bool, refusals, threshold uint64) bool {
+	return wasEnabled && !transitioned && refusals+endpointDisableWarningWindow >= threshold
 }
 
 // MarkUnhealthy increments connection refusals and disables the endpoint if the threshold is
@@ -569,7 +571,11 @@ func (e *Endpoint) markUnhealthySince(at time.Time, reason EndpointDisableReason
 	}
 	e.ConnectionRefusals++
 	wasEnabled := e.Enabled
-	disabled := e.ConnectionRefusals >= BenchAfter()
+	// One read of the threshold for the decision, the breadcrumb's window and its log line: a
+	// test's override swapped between reads would otherwise let them disagree, and the line's
+	// remaining count underflow.
+	threshold := BenchAfter()
+	disabled := e.ConnectionRefusals >= threshold
 	transitioned := false
 	if disabled && wasEnabled {
 		e.disableLocked(at, reason)
@@ -587,7 +593,7 @@ func (e *Endpoint) markUnhealthySince(at time.Time, reason EndpointDisableReason
 	// normalises an empty reason, and the log line must not disagree with /debug/endpoint-state
 	// about why this endpoint went down.
 	recordedReason := e.disableReason
-	approaching := endpointApproachingDisable(wasEnabled, transitioned, refusals)
+	approaching := endpointApproachingDisable(wasEnabled, transitioned, refusals, threshold)
 	e.mu.Unlock()
 
 	if transitioned {
@@ -598,7 +604,6 @@ func (e *Endpoint) markUnhealthySince(at time.Time, reason EndpointDisableReason
 			utils.LogAttr("is_direct_rpc", isDirect),
 		)
 	} else if approaching {
-		threshold := BenchAfter()
 		utils.FormatDebug("endpoint approaching the disable threshold",
 			utils.LogAttr("endpoint", metrics.NodeLogName("", addr)),
 			utils.LogAttr("refusals", refusals),

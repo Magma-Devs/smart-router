@@ -7522,6 +7522,13 @@ func (rpcss *RPCSmartRouterServer) relayInnerDirect(
 //
 // A copy that never answers ends at its attempt budget plus the url's own timeout
 // (LowerContextTimeoutWithDuration), counted from after any gRPC reflection pre-check.
+//
+// A batch that holds a write is a write: its category is the strictest of its requests', so its
+// copies get the copy budget, the reads in it included. A read that would get more than
+// max(window, 60s) as a request of its own gets only that much in such a batch. On ETH1 the reads
+// this reaches are the base collection's heavy ones, eth_estimateGas (CU 100, a 180s processing
+// budget alone) for one: a write batched with a read that needs an add-on (debug_*, trace_*) is
+// refused before it is sent (refusesWriteBatchForAddOn, MAG-5953).
 func (rpcss *RPCSmartRouterServer) attemptClocks(chainMessage chainlib.ChainMessage) (window, attemptBudget time.Duration) {
 	_, averageBlockTime, _, _ := rpcss.chainParser.ChainBlockStats()
 	window = chainlib.GetRelayTimeout(chainMessage, averageBlockTime)
