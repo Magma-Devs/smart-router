@@ -835,7 +835,7 @@ func TestReadRESTWriteCopy(t *testing.T) {
 }
 
 // A 2xx the router read as the node's error is restRefusalUnder2xx, java-tron's servlet error
-// included; one it read as the transaction already being in a mempool or on chain is answerUnder2xx
+// included; one it read as the transaction already being in a mempool (CHAIN_TX_ALREADY_KNOWN) is answerUnder2xx
 // (MAG-5256, Avi 2026-12-08). A refusal by status still comes first.
 func TestReadRESTWriteCopy_ARefusalOrAnAlreadyKnownAnswerUnderA2xx(t *testing.T) {
 	for _, c := range []struct {
@@ -854,9 +854,7 @@ func TestReadRESTWriteCopy_ARefusalOrAnAlreadyKnownAnswerUnderA2xx(t *testing.T)
 			require.Equal(t, c.wantAnswer, answer)
 		})
 	}
-	for _, verdict := range []*common.RouterError{common.RouterErrorChainTxAlreadyKnown, common.RouterErrorChainStarknetDuplicateTx, common.RouterErrorChainBitcoinAlreadyInChain} {
-		require.True(t, alreadyKnownVerdict(verdict), verdict.Name)
-	}
+	require.True(t, alreadyKnownVerdict(common.RouterErrorChainTxAlreadyKnown))
 	require.False(t, alreadyKnownVerdict(nil))
 	require.False(t, alreadyKnownVerdict(common.RouterErrorChainTxReplacementUnderpriced))
 }

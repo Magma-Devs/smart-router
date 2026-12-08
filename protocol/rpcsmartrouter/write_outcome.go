@@ -259,7 +259,7 @@ func writeVerdictFor(protocolMessage chainlib.ProtocolMessage, relayProcessor *r
 	case under2xx:
 		// Main's handling, beside a copy that may have run too: the ticket leaves a node's 2xx reply as
 		// it is (MAG-5232 test 10, MAG-5256 Expected 3). On REST only an already-known answer gets here:
-		// the transaction is in a mempool or on chain, so the client is not told to sign again.
+		// the transaction is in a mempool, so the client is not told to sign again.
 		return mainsHandling(protocolMessage, relayProcessor)
 	case mayHaveRun:
 		// A REST refusal under a 2xx beside a copy that may have run is unknown too (Avi, 2026-12-08):
@@ -490,13 +490,13 @@ type restWriteReply struct {
 }
 
 // alreadyKnownVerdict reports whether verdict says the write's transaction is already in a node's
-// mempool or on chain: CHAIN_TX_ALREADY_KNOWN (Cosmos's code 19, "tx already in mempool"), Starknet's
-// duplicate and Bitcoin's already in chain. Under a 2xx such an answer keeps main's handling, as a
-// JSON-RPC answer under a 2xx does; gRPC reads Cosmos's code 19 as accepted (grpcCopyOutcome).
+// mempool: CHAIN_TX_ALREADY_KNOWN, which a REST broadcast gets for Cosmos's code 19 ("tx already in
+// mempool"). Under a 2xx such an answer keeps main's handling, as a JSON-RPC answer under a 2xx does;
+// gRPC reads Cosmos's code 19 as accepted (grpcCopyOutcome). A family's own already-known verdicts
+// (Starknet's duplicate, Bitcoin's already in chain) are JSON-RPC answers, which readJSONRPCAnswer
+// reads, and stay their family's (TestFamilyOnlyVerdictsDeclareTheirClass).
 func alreadyKnownVerdict(verdict *common.RouterError) bool {
-	return verdict == common.RouterErrorChainTxAlreadyKnown ||
-		verdict == common.RouterErrorChainStarknetDuplicateTx ||
-		verdict == common.RouterErrorChainBitcoinAlreadyInChain
+	return verdict == common.RouterErrorChainTxAlreadyKnown
 }
 
 // readRESTWriteCopy reads one copy of a REST write that no copy served, by its reply's status and
@@ -526,7 +526,7 @@ func alreadyKnownVerdict(verdict *common.RouterError) bool {
 //     copy that may have run the outcome is unknown (restRefusalUnder2xx; Avi, 2026-12-08). Cosmos
 //     says "sequence already used" with code 32 under a 200, so beside a sibling's 503 it is most
 //     likely that sibling holding the transaction. An answer that the transaction is already in a
-//     mempool or on chain (reply.alreadyKnown, Cosmos's code 19) keeps main's handling beside a copy
+//     mempool (reply.alreadyKnown, Cosmos's code 19) keeps main's handling beside a copy
 //     that may have run too (answerUnder2xx): it does not tell the client to sign again;
 //   - a bare caller status (restCallerStatuses): forwarded as the node sent it, with no
 //     Router-Write-Outcome, only when no copy may have run (nodesVerdictUnderStatus); beside a copy
