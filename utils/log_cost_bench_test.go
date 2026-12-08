@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"strconv"
+	"strings"
 	"testing"
 
 	zerolog "github.com/rs/zerolog"
@@ -91,6 +92,62 @@ func BenchmarkLogEventSinks(b *testing.B) {
 			b.ReportAllocs()
 			for i := 0; i < b.N; i++ {
 				LogEvent("relay_end", benchEvent{})
+			}
+		})
+	}
+}
+
+// BenchmarkRedactSecretsEscapedQuotedValue is RedactSecrets and ReplaceURLs over texts that hold a
+// query value in escaped quotes, `=\"…\"`, as a transport error writes one: a log line, a 1 MB JSON
+// body with one such value among its strings, and 1 MB of transport errors, one in eight of them
+// with such a value, or every one.
+//
+//	go test ./utils/ -run '^$' -bench 'RedactSecretsEscapedQuotedValue' -benchmem -count 5 -p 1
+func BenchmarkRedactSecretsEscapedQuotedValue(b *testing.B) {
+	const (
+		escaped = `Get "https://node.example.com:26657/rpc?q=\"/a/b/c/d/e/f\"&data=\"0x0a2d\"&v=Xg5uCr6Md1Yn3Sp8": EOF`
+		plain   = `Post "https://node.example.com/v2/Zp7wNa4Ks8Dj1Fh6?chain=cosmoshub": EOF`
+		mb      = 1 << 20
+	)
+	logLine := "relay failed: " + escaped + "; provider=node-1 chain=COSMOSHUB api=tendermintrpc attempt=2 latency=1.203s" +
+		" url=https://node.example.com:26657/rpc fallback=https://backup.example.com/v2/Wf4tDs7Ne2Zo4Rq9" +
+		` request={"jsonrpc":"2.0","id":7,"method":"status","params":{"q":"/a/b/c/d/e/f","data":"0x0a2d","height":"0","prove":false}}`
+	var body strings.Builder
+	body.WriteString(`{"jsonrpc":"2.0","id":1,"result":{"txs":[`)
+	for i := 0; body.Len() < mb; i++ {
+		if i == 2000 {
+			body.WriteString(`{"query":"https://node.example.com/search?q=\"height=5\"&v=Xg5uCr6Md1Yn3Sp8"},`)
+		}
+		fmt.Fprintf(&body, `{"height":"%d","hash":"0x%064x","events":[{"type":"transfer","attributes":[{"key":"recipient","value":"cosmos1qypqxpq9qcrsszg2pvxq6rs0zqg3yyc5lzv7xu"},{"key":"amount","value":"100uatom"}]}]},`, 1234567+i, i)
+	}
+	body.WriteString(`{}]}}`)
+	errors := func(every int) string {
+		var text strings.Builder
+		for i := 0; text.Len() < mb; i++ {
+			line := plain
+			if i%every == 0 {
+				line = escaped
+			}
+			text.WriteString(strings.Replace(line, "node.", "node-"+strconv.Itoa(i)+".", 1) + "\n")
+		}
+		return text.String()
+	}
+	for _, tc := range []struct{ name, text string }{
+		{"logLine", logLine},
+		{"json1MB", body.String()},
+		{"transportErrors1MB/oneInEight", errors(8)},
+		{"transportErrors1MB/every", errors(1)},
+	} {
+		b.Run(tc.name+"/RedactSecrets", func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				benchTextSink = RedactSecrets(tc.text)
+			}
+		})
+		b.Run(tc.name+"/ReplaceURLs", func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				benchTextSink = ReplaceURLs(tc.text, "[address]")
 			}
 		})
 	}

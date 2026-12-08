@@ -16,7 +16,6 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
-	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/relaycore"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
@@ -43,8 +42,10 @@ import (
 // 429 beside a 403. Otherwise a refusal makes it rejected and the client gets the best-ranked node
 // reply (relaycore.failureKind), and with neither it was not sent.
 //
-// A copy that answered with the node's own JSON-RPC reply is out of this until the chain's write rows
-// ship, and its reply is forwarded as today with no Router-Write-Outcome (readJSONRPCAnswer):
+// An EVM transaction send that a copy served, or answered "already known" under a 2xx, is accepted
+// before any of this is read (MAG-5242, evm_write_accepted.go). Otherwise a copy that answered with
+// the node's own JSON-RPC reply is out of this until the chain's write rows ship, and its reply is
+// forwarded as today with no Router-Write-Outcome (readJSONRPCAnswer):
 //
 //   - under a 2xx ("nonce too low", "already known", "insufficient funds"): main's handling stays,
 //     beside a copy that may have run too (unclearWriteOutcomeFor; MAG-5232 test 10);
@@ -360,22 +361,23 @@ var errBatchHoldsAWriteAndAnAddOnRequest = errors.New("a batch that holds a writ
 // holds a write and takes an add-on, one a request in it needs, that no write in it needs. Such a
 // batch is refused before anything is sent (MAG-5953): the write gets the router's not-sent reply,
 // and each request in it a refusal that tells the client to send the write in its own request.
+//
+// Each request is read as the parser recorded it when it parsed the batch (BatchElements): no
+// request is parsed again.
 func (rpcss *RPCSmartRouterServer) refusesWriteBatchForAddOn(protocolMessage chainlib.ProtocolMessage) bool {
-	if !protocolMessage.IsBatch() || !statesWriteOutcome(protocolMessage) || rpcss.chainParser == nil {
+	if !protocolMessage.IsBatch() || !statesWriteOutcome(protocolMessage) {
 		return false
 	}
 	addon := chainlib.GetAddon(protocolMessage)
-	relayData := protocolMessage.RelayPrivateData()
-	if addon == "" || relayData == nil {
+	if addon == "" {
 		return false
 	}
-	members, ok := chainlib.BatchMembers(relayData.Data)
+	elements, ok := chainlib.BatchElements(protocolMessage)
 	if !ok {
 		return false
 	}
-	for _, member := range members {
-		request, err := rpcss.chainParser.ParseMsg(relayData.ApiUrl, member, relayData.ConnectionType, nil, extensionslib.ExtensionInfo{ExtensionOverride: []string{}})
-		if err == nil && chainlib.GetStateful(request) == common.CONSISTENCY_SELECT_ALL_PROVIDERS && chainlib.GetAddon(request) == addon {
+	for _, element := range elements {
+		if element.Write && element.AddOn == addon {
 			return false
 		}
 	}
@@ -420,24 +422,16 @@ func readInBatchReply(verdict writeVerdict, cause error, dispatched int) (chainl
 	}
 }
 
-// batchRequestIsWrite reports whether one request of a batch is a write by the spec, read as the
-// listener reads it (requestIsWrite). A request the parser cannot read counts as a write: its reply
-// then tells the caller to look the transaction up, never that nothing happened.
-func (rpcss *RPCSmartRouterServer) batchRequestIsWrite(relayData *pairingtypes.RelayPrivateData, request []byte) bool {
-	if relayData == nil {
-		return true
-	}
-	isWrite, read := rpcss.requestIsWrite(relayData.ApiUrl, relayData.ConnectionType, request)
-	return isWrite || !read
-}
-
 // writeOutcomeReply is the router's own reply to a write whose verdict is unknown or not sent (Part
 // IV sections 4 and 5): HTTP 200, a JSON-RPC error object with the router's code, the caller's id,
-// one sentence, and error.data with router_error, write_outcome, tx_hash and guid. A batch holding a
-// write gets a batch reply, one object for each request in it with an id: that object for a write,
-// and for a read its own no-answer error (readInBatchReply); a batch of notifications gets no body.
-// It is carried as an upstream's answer is (ClientFacing), the one reply the listener forwards as is,
-// so masked mode keeps the sentence and the fields (MAG-5061 item 5): they are the advice the client
+// one sentence, and error.data with router_error, write_outcome, tx_hash and the request's guid. A
+// batch holding a write gets a batch reply, one object for each request in it with an id, under that
+// id: that object for each write, and for each read a compact object, its own no-answer code and
+// sentence (readInBatchReply) with router_error alone in data, and the guid too on a WebSocket
+// frame, which has no Router-Guid header; a batch of notifications gets no body. Which requests are
+// writes, and their ids, are read from the parse of the batch (chainlib.BatchElements). It is
+// carried as an upstream's answer is (ClientFacing), the one reply the listener forwards as is, so
+// masked mode keeps the sentence and the fields (MAG-5061 item 5): they are the advice the client
 // acts on.
 //
 // base is the result the reply is built on, nil for none: its reply headers are kept, except the
@@ -445,7 +439,8 @@ func (rpcss *RPCSmartRouterServer) batchRequestIsWrite(relayData *pairingtypes.R
 // stored result. The caller adds Router-Write-Outcome and Router-Tx-Hash (stampWriteOutcome, with the
 // txHash returned here) once the request's own headers are on: a result with no reply is how
 // appendHeadersToRelayResult knows no upstream answered.
-func (rpcss *RPCSmartRouterServer) writeOutcomeReply(guid string, protocolMessage chainlib.ProtocolMessage, base *common.RelayResult, verdict writeVerdict, cause error, dispatched int) (reply *common.RelayResult, txHash string) {
+func (rpcss *RPCSmartRouterServer) writeOutcomeReply(ctx context.Context, protocolMessage chainlib.ProtocolMessage, base *common.RelayResult, verdict writeVerdict, cause error, dispatched int) (reply *common.RelayResult, txHash string) {
+	guid := requestGUID(ctx)
 	txHash = rpcss.writeTxHash(protocolMessage)
 	code, message := chainlib.RouterReplyOutcomeUnknown, unknownWriteMessage(txHash)
 	if verdict.outcome == writeOutcomeNotSent {
@@ -461,15 +456,22 @@ func (rpcss *RPCSmartRouterServer) writeOutcomeReply(guid string, protocolMessag
 		"tx_hash":       txHash,
 		"guid":          guid,
 	}
-	body := chainlib.ConvertToJsonRpcRouterError(requestBody, code, message, writeFields)
-	if protocolMessage.IsBatch() {
+	// A batch is answered from the parse of it, and its body is not read again. A batch the parser
+	// recorded nothing for, which the listener never relays, gets the write's object for each request
+	// with an id.
+	var body []byte
+	if elements, recorded := chainlib.BatchElements(protocolMessage); recorded {
+		// A read's object is compact: its code, its sentence and router_error, which tells the
+		// router's code from a node's that shares it. A WebSocket frame has no Router-Guid header, so
+		// there each read carries the guid too.
 		readCode, readMessage := readInBatchReply(verdict, cause, dispatched)
-		body = chainlib.ConvertToJsonRpcRouterBatchReply(requestBody, func(request []byte) chainlib.RouterReplyElement {
-			if rpcss.batchRequestIsWrite(relayData, request) {
-				return chainlib.RouterReplyElement{Code: code, Message: message, Fields: writeFields}
-			}
-			return chainlib.RouterReplyElement{Code: readCode, Message: readMessage, Fields: map[string]string{"guid": guid}}
-		})
+		read := chainlib.RouterReplyElement{Code: readCode, Message: readMessage}
+		if _, onWebSocket := utils.GetConnectionIdentifier(ctx); onWebSocket {
+			read.Fields = map[string]string{"guid": guid}
+		}
+		body = chainlib.ConvertToJsonRpcRouterBatchReply(elements, chainlib.RouterReplyElement{Code: code, Message: message, Fields: writeFields}, read)
+	} else {
+		body = chainlib.ConvertToJsonRpcRouterError(requestBody, code, message, writeFields)
 	}
 
 	stamped := common.RelayResult{}
