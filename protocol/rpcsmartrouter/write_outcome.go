@@ -169,10 +169,12 @@ const (
 	// nodesVerdictUnderStatus: the node's own answer under a non-2xx status, one the registry flags
 	// (forwardsWriteAnswer). It is forwarded as it came when no copy may have run.
 	nodesVerdictUnderStatus
-	// restReplyAsToday: a REST copy's reply that goes back as today until the chain's REST write rows
-	// ship (readRESTWriteCopy): the node's JSON under a 2xx. The write keeps main's handling, beside a
-	// copy that may have run too, as under answerUnder2xx.
-	restReplyAsToday
+	// restRefusalUnder2xx: a REST copy's reply the router read as the node's error under a 2xx, until
+	// the chain's REST write rows ship (readRESTWriteCopy): a Cosmos broadcast's tx_response.code,
+	// java-tron's servlet error. It goes back as today when no copy may have run; beside a copy that
+	// may have run the outcome is unknown (Avi, 2026-12-08), as a bare caller status is
+	// (nodesVerdictUnderStatus). An already-known answer under a 2xx is answerUnder2xx instead.
+	restRefusalUnder2xx
 )
 
 // writeVerdictFor is the verdict of a JSON-RPC, Tendermint RPC or REST write that no copy served.
@@ -191,11 +193,14 @@ func writeVerdictFor(protocolMessage chainlib.ProtocolMessage, relayProcessor *r
 
 	// A copy that never came back was dispatched and is silent: it may hold the transaction.
 	mayHaveRun := len(nodeErrors)+len(protocolErrors) < relayProcessor.GetUsedProviders().SessionsDispatched()
-	under2xx, slotUsed, nodesVerdict, refused := false, false, false, false
+	under2xx, restRefusal2xx, slotUsed, nodesVerdict, refused := false, false, false, false, false
 	note := func(answer jsonRPCAnswer, evidence copyEvidence) {
 		switch answer {
-		case answerUnder2xx, restReplyAsToday:
+		case answerUnder2xx:
 			under2xx = true
+			return
+		case restRefusalUnder2xx:
+			restRefusal2xx = true
 			return
 		case slotUsedUnderStatus:
 			slotUsed = true
@@ -226,6 +231,7 @@ func writeVerdictFor(protocolMessage chainlib.ProtocolMessage, relayProcessor *r
 				// A chain row claimed the reply under its 5xx (common.ChainClaimsServerErrorReply,
 				// Aptos's 507 mempool_is_full) and the registry flags its verdict as the node's answer.
 				nodesVerdict: result.IsChainClaimedServerError && forwardsWriteAnswer(nodeError.RouterError),
+				alreadyKnown: alreadyKnownVerdict(nodeError.RouterError),
 			}
 			note(readRESTWriteCopy(reading, rows))
 		}
@@ -252,14 +258,21 @@ func writeVerdictFor(protocolMessage chainlib.ProtocolMessage, relayProcessor *r
 	switch {
 	case under2xx:
 		// Main's handling, beside a copy that may have run too: the ticket leaves a node's 2xx reply as
-		// it is (MAG-5232 test 10, MAG-5256 Expected 3).
+		// it is (MAG-5232 test 10, MAG-5256 Expected 3). On REST only an already-known answer gets here:
+		// the transaction is in a mempool or on chain, so the client is not told to sign again.
 		return mainsHandling(protocolMessage, relayProcessor)
 	case mayHaveRun:
+		// A REST refusal under a 2xx beside a copy that may have run is unknown too (Avi, 2026-12-08):
+		// Cosmos answers "account sequence mismatch" (code 32) under a 200, and beside a sibling's 503
+		// that is most likely the sibling holding the transaction.
 		unclear := unclearWriteOutcomeFor(protocolMessage, relayProcessor)
 		if unclear == nil {
 			unclear = errUnclearWriteErrorAnswer
 		}
 		return writeVerdict{outcome: writeOutcomeUnknown, unclear: unclear}, true
+	case restRefusal2xx:
+		// No copy may have run: the node's refusal under its 2xx goes back as today (Expected 3).
+		return mainsHandling(protocolMessage, relayProcessor)
 	case slotUsed:
 		// No copy may have run: main's handling of the slot-already-used reply (MAG-5593).
 		return mainsHandling(protocolMessage, relayProcessor)
@@ -433,10 +446,11 @@ func statusEvidence(status int) copyEvidence {
 
 // restCallerStatuses are the bare REST statuses that say the caller sent something wrong (Part V
 // section 5). On a write, such a status cannot tell "insufficient funds" from "sequence already used"
-// (Stellar's tx_bad_seq under a 400; Cosmos says it with code 32 under a 200, the node's 2xx answer,
-// which restReplyAsToday reads), and a client told "rejected" after its transaction landed
+// (Stellar's tx_bad_seq under a 400), and a client told "rejected" after its transaction landed
 // signs again. So until the chain's REST write rows ship, the node's reply goes back as it came, with
-// no Router-Write-Outcome; then only a row that reads it as a refusal makes the copy refused.
+// no Router-Write-Outcome, when no copy may have run; then only a row that reads it as a refusal makes
+// the copy refused. Cosmos says "sequence already used" with code 32 under a 200, never a bare 400:
+// restRefusalUnder2xx reads that reply by the same rule (Avi, 2026-12-08).
 var restCallerStatuses = map[int]struct{}{
 	http.StatusBadRequest:                   {}, // 400
 	http.StatusNotAcceptable:                {}, // 406
@@ -470,6 +484,19 @@ type restWriteReply struct {
 	// status row names that the chain's row reads, such as Aptos's 507 mempool_is_full) and whose
 	// verdict the registry flags as the node's answer (forwardsWriteAnswer).
 	nodesVerdict bool
+	// alreadyKnown: the router read the reply as saying the transaction is already in a mempool or on
+	// chain (alreadyKnownVerdict), such as Cosmos's code 19 under a 200.
+	alreadyKnown bool
+}
+
+// alreadyKnownVerdict reports whether verdict says the write's transaction is already in a node's
+// mempool or on chain: CHAIN_TX_ALREADY_KNOWN (Cosmos's code 19, "tx already in mempool"), Starknet's
+// duplicate and Bitcoin's already in chain. Under a 2xx such an answer keeps main's handling, as a
+// JSON-RPC answer under a 2xx does; gRPC reads Cosmos's code 19 as accepted (grpcCopyOutcome).
+func alreadyKnownVerdict(verdict *common.RouterError) bool {
+	return verdict == common.RouterErrorChainTxAlreadyKnown ||
+		verdict == common.RouterErrorChainStarknetDuplicateTx ||
+		verdict == common.RouterErrorChainBitcoinAlreadyInChain
 }
 
 // readRESTWriteCopy reads one copy of a REST write that no copy served, by its reply's status and
@@ -494,9 +521,13 @@ type restWriteReply struct {
 //     run too until the outcome forwards such a copy as accepted: unknown tells the client to look
 //     the transaction up, never to sign it again. A copy no row reads may have run: with the rows on,
 //     only a row makes a caller status or a 2xx answer a refusal;
-//   - the node's JSON under a 2xx (a Cosmos broadcast's tx_response.code, Tron's refusal): the reply
-//     goes back as today, with main's handling beside a copy that may have run too
-//     (restReplyAsToday);
+//   - the node's error under a 2xx, read from its JSON (a Cosmos broadcast's tx_response.code,
+//     java-tron's servlet error): the reply goes back as today when no copy may have run; beside a
+//     copy that may have run the outcome is unknown (restRefusalUnder2xx; Avi, 2026-12-08). Cosmos
+//     says "sequence already used" with code 32 under a 200, so beside a sibling's 503 it is most
+//     likely that sibling holding the transaction. An answer that the transaction is already in a
+//     mempool or on chain (reply.alreadyKnown, Cosmos's code 19) keeps main's handling beside a copy
+//     that may have run too (answerUnder2xx): it does not tell the client to sign again;
 //   - a bare caller status (restCallerStatuses): forwarded as the node sent it, with no
 //     Router-Write-Outcome, only when no copy may have run (nodesVerdictUnderStatus); beside a copy
 //     that may have run the outcome is unknown (Avi, 2026-12-06), as a node's verdict under a status
@@ -525,8 +556,10 @@ func readRESTWriteCopy(reply restWriteReply, rows *restWriteRows) (jsonRPCAnswer
 		return notTheNodesAnswer, copyMayHaveRun
 	}
 	switch {
+	case is2xx && json.Valid(body) && reply.alreadyKnown:
+		return answerUnder2xx, copyMayHaveRun
 	case is2xx && json.Valid(body):
-		return restReplyAsToday, copyMayHaveRun
+		return restRefusalUnder2xx, copyMayHaveRun
 	case restCallerStatus(status):
 		return nodesVerdictUnderStatus, copyMayHaveRun
 	default:

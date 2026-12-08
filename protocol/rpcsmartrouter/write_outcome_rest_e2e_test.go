@@ -167,7 +167,9 @@ func TestRESTWrite_UnknownOutcomeIsTheRoutersReply(t *testing.T) {
 		page          = "<html><body>Just a moment...</body></html>"
 		// A bare caller status that cannot tell "sequence already used" from a refusal.
 		badSeq = `{"title":"Transaction Failed","status":400,"extras":{"result_codes":{"transaction":"tx_bad_seq"}}}`
-		later  = 100 * time.Millisecond
+		// Cosmos's "sequence already used": the node's refusal under a 200 (tx_response.code 32).
+		seqUsedIn200 = `{"tx_response":{"code":32,"codespace":"sdk","raw_log":"account sequence mismatch, expected 5, got 4: incorrect account sequence","txhash":"ABC"}}`
+		later        = 100 * time.Millisecond
 	)
 	for _, c := range []struct {
 		name   string
@@ -197,6 +199,15 @@ func TestRESTWrite_UnknownOutcomeIsTheRoutersReply(t *testing.T) {
 		{"a bare 400 first, then a sibling's 429", []restCopy{{status: 400, body: badSeq}, {status: 429, body: `{"message":"slow down"}`, delay: later}}},
 		{"a sibling's 429 first, then a bare 400", []restCopy{{status: 429, body: `{"message":"slow down"}`}, {status: 400, body: badSeq, delay: later}}},
 		{"a bare 400 beside a copy that never answered", []restCopy{{status: 400, body: `{"code":3,"message":"invalid transaction"}`}, {hang: true}}},
+		// The node's refusal under a 200 beside a copy that may have run is unknown too (Avi,
+		// 2026-12-08): Cosmos answers "account sequence mismatch" (code 32) under a 200, never a bare
+		// 400. Every copy so is forwarded: TestRESTWrite_ACallerStatusOrA2xxAnswerIsForwardedAsToday.
+		{"a code-32 200 first, then a sibling's 503", []restCopy{{status: 200, body: seqUsedIn200}, {status: 503, body: tryAgainLater, delay: later}}},
+		{"a sibling's 503 first, then a code-32 200", []restCopy{{status: 503, body: tryAgainLater}, {status: 200, body: seqUsedIn200, delay: later}}},
+		{"a code-32 200 first, then a sibling's duplicate", []restCopy{{status: 200, body: seqUsedIn200}, {status: 409, body: duplicate, delay: later}}},
+		{"a code-32 200 first, then a sibling's 429", []restCopy{{status: 200, body: seqUsedIn200}, {status: 429, body: `{"message":"slow down"}`, delay: later}}},
+		{"a code-32 200 first, then a sibling's HTML 200", []restCopy{{status: 200, body: seqUsedIn200}, {status: 200, body: page, contentType: "text/html", delay: later}}},
+		{"a code-32 200 beside a copy that never answered", []restCopy{{status: 200, body: seqUsedIn200}, {hang: true}}},
 		{"every copy slower than the write budget", []restCopy{{hang: true}, {hang: true}}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -266,12 +277,40 @@ func TestRESTWrite_ACallerStatusOrA2xxAnswerIsForwardedAsToday(t *testing.T) {
 		{"every copy a bare 400", 400, badSeq},
 		{"every copy a bare 422", 422, unprocessd},
 		{"every copy the node's refusal under a 200", 200, refusedIn200},
+		{"every copy Cosmos's sequence mismatch under a 200", 200, `{"tx_response":{"code":32,"codespace":"sdk","raw_log":"account sequence mismatch, expected 5, got 4: incorrect account sequence","txhash":"ABC"}}`},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			read, arrivals := sendRESTWrite(t, restCopy{status: c.status, body: c.body}, restCopy{status: c.status, body: c.body})
 			require.Equal(t, c.status, read.status, read.body)
 			require.JSONEq(t, c.body, read.body, "the node's reply as it came")
 			require.Empty(t, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME), "no outcome until the chain's REST write rows ship")
+			requireSentOnce(t, arrivals)
+		})
+	}
+}
+
+// An answer that the transaction is already in a mempool, under a 200 (Cosmos's code 19, "tx already
+// in mempool"), keeps main's handling beside a copy that may have run too, as a JSON-RPC answer under
+// a 2xx does (MAG-5232 test 10): it does not tell the client to sign again, and is not read as unknown
+// (Avi's 2026-12-08 rule covers a refusal under a 2xx). gRPC reads the same code 19 as accepted.
+func TestRESTWrite_AnAlreadyInMempoolAnswerUnderA200KeepsMainsHandling(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	shortWriteBudget(t)
+	const inMempool = `{"tx_response":{"code":19,"codespace":"sdk","raw_log":"tx already in mempool","txhash":"ABC"}}`
+	for _, c := range []struct {
+		name   string
+		copies []restCopy
+	}{
+		{"every copy", []restCopy{{status: 200, body: inMempool}, {status: 200, body: inMempool}}},
+		{"first, then a sibling's 503", []restCopy{{status: 200, body: inMempool}, {status: 503, body: `{"message":"down"}`, delay: 100 * time.Millisecond}}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			read, arrivals := sendRESTWrite(t, c.copies...)
+			require.NotEqual(t, writeOutcomeUnknown, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME), "body=%s", read.body)
+			require.Equal(t, http.StatusOK, read.status, read.body)
+			require.JSONEq(t, inMempool, read.body, "the node's answer as it came")
 			requireSentOnce(t, arrivals)
 		})
 	}
@@ -699,8 +738,8 @@ func TestReadRESTWriteCopy(t *testing.T) {
 		{400, json400, false, false, nodesVerdictUnderStatus, copyMayHaveRun},
 		{422, `{}`, false, false, nodesVerdictUnderStatus, copyMayHaveRun},
 		{431, ``, false, false, nodesVerdictUnderStatus, copyMayHaveRun},
-		{200, `{"tx_response":{"code":13}}`, false, false, restReplyAsToday, copyMayHaveRun},
-		{200, `"a string is JSON too"`, false, false, restReplyAsToday, copyMayHaveRun},
+		{200, `{"tx_response":{"code":13}}`, false, false, restRefusalUnder2xx, copyMayHaveRun},
+		{200, `"a string is JSON too"`, false, false, restRefusalUnder2xx, copyMayHaveRun},
 		{200, `<html>challenge</html>`, false, false, notTheNodesAnswer, copyMayHaveRun},
 		{404, `{"code":5}`, false, false, notTheNodesAnswer, copyMayHaveRun},
 		{405, `{}`, false, false, notTheNodesAnswer, copyMayHaveRun},
@@ -720,7 +759,7 @@ func TestReadRESTWriteCopy(t *testing.T) {
 		{502, `{"code":32,"message":"account sequence mismatch"}`, true, false, notTheNodesAnswer, copyMayHaveRun},
 		{429, `{"code":32,"message":"account sequence mismatch"}`, true, false, notTheNodesAnswer, copyMayHaveRun},
 		{403, `{"code":32,"message":"account sequence mismatch"}`, true, false, notTheNodesAnswer, copyRefused},
-		{200, `{"tx_response":{"code":32}}`, true, false, restReplyAsToday, copyMayHaveRun},
+		{200, `{"tx_response":{"code":32}}`, true, false, restRefusalUnder2xx, copyMayHaveRun},
 		// The node's own verdict a chain row claimed (Aptos's 507 mempool_is_full) keeps main's
 		// handling: forwarded when no copy may have run. A refusal by status still comes first.
 		{507, `{"error_code":"mempool_is_full"}`, false, true, nodesVerdictUnderStatus, copyMayHaveRun},
@@ -793,6 +832,33 @@ func TestReadRESTWriteCopy(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A 2xx the router read as the node's error is restRefusalUnder2xx, java-tron's servlet error
+// included; one it read as the transaction already being in a mempool or on chain is answerUnder2xx
+// (MAG-5256, Avi 2026-12-08). A refusal by status still comes first.
+func TestReadRESTWriteCopy_ARefusalOrAnAlreadyKnownAnswerUnderA2xx(t *testing.T) {
+	for _, c := range []struct {
+		name       string
+		reply      restWriteReply
+		wantAnswer jsonRPCAnswer
+	}{
+		{"cosmos code 32", restWriteReply{status: 200, body: []byte(`{"tx_response":{"code":32}}`), slotAlreadyUsed: true}, restRefusalUnder2xx},
+		{"java-tron servlet error", restWriteReply{status: 200, body: []byte(`{"Error":"class org.tron.core.exception.BadItemException : sig error"}`)}, restRefusalUnder2xx},
+		{"cosmos code 19", restWriteReply{status: 200, body: []byte(`{"tx_response":{"code":19}}`), alreadyKnown: true}, answerUnder2xx},
+		{"an already-known verdict under a 400", restWriteReply{status: 400, body: []byte(`{"code":19}`), alreadyKnown: true}, nodesVerdictUnderStatus},
+		{"an already-known verdict under a 403", restWriteReply{status: 403, body: []byte(`{"code":19}`), alreadyKnown: true}, notTheNodesAnswer},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			answer, _ := readRESTWriteCopy(c.reply, nil)
+			require.Equal(t, c.wantAnswer, answer)
+		})
+	}
+	for _, verdict := range []*common.RouterError{common.RouterErrorChainTxAlreadyKnown, common.RouterErrorChainStarknetDuplicateTx, common.RouterErrorChainBitcoinAlreadyInChain} {
+		require.True(t, alreadyKnownVerdict(verdict), verdict.Name)
+	}
+	require.False(t, alreadyKnownVerdict(nil))
+	require.False(t, alreadyKnownVerdict(common.RouterErrorChainTxReplacementUnderpriced))
 }
 
 // redirectingUpstream answers every request with status and a Location of location, and counts the
@@ -886,12 +952,12 @@ func TestRESTWrite_RelayEndWithholdsTheSignedBytes(t *testing.T) {
 	}
 }
 
-// A write whose server answered with a redirect, and whose answer came from the redirect's target, may
-// have run whatever that answer says (MAG-5256): the target's 401 or 403 does not refuse the
-// transaction the first server had (on a 303 the target got a GET without the body), and its 200 is
-// not that server's acceptance. So the outcome is unknown, never rejected, forwarded or accepted, on
-// REST and JSON-RPC alike.
-func TestWrite_AnAnswerAfterARedirectMayHaveRun(t *testing.T) {
+// A write whose server answered with a 301, 302 or 303, and whose answer came from the redirect's
+// target, may have run whatever that answer says (MAG-5256): Go sent the target a GET without the
+// body, so its 401 or 403 does not refuse the transaction the first server had, and its 200 is not
+// that server's acceptance. So the outcome is unknown, never rejected, forwarded or accepted, on REST
+// and JSON-RPC alike.
+func TestWrite_AnAnswerAfterARedirectThatChangedTheRequestMayHaveRun(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
 	}
@@ -906,21 +972,72 @@ func TestWrite_AnAnswerAfterARedirectMayHaveRun(t *testing.T) {
 		targetBody   string
 		unknown      func(t *testing.T, read failedReplyClientRead)
 	}{
-		{"rest: 307 to a 403", restWrite, http.StatusTemporaryRedirect, http.StatusForbidden, `{"message":"forbidden"}`, rest},
 		{"rest: 303 to a 403", restWrite, http.StatusSeeOther, http.StatusForbidden, `{"message":"forbidden"}`, rest},
-		{"rest: 308 to a 401", restWrite, http.StatusPermanentRedirect, http.StatusUnauthorized, `{"message":"unauthorized"}`, rest},
-		{"rest: 302 to a 200", restWrite, http.StatusFound, http.StatusOK, `{}`, rest},
-		{"jsonrpc: 307 to a 200", evmWrite, http.StatusTemporaryRedirect, http.StatusOK, `{"jsonrpc":"2.0","id":77,"result":"0xabc"}`, jsonrpc},
+		{"rest: 302 to a 200", restWrite, http.StatusFound, http.StatusOK, `{"tx_response":{"code":0,"txhash":"ABC"}}`, rest},
+		{"rest: 301 to a 401", restWrite, http.StatusMovedPermanently, http.StatusUnauthorized, `{"message":"unauthorized"}`, rest},
+		{"jsonrpc: 303 to a 200", evmWrite, http.StatusSeeOther, http.StatusOK, `{"jsonrpc":"2.0","id":77,"result":"0xabc"}`, jsonrpc},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			var first, second, target atomic.Int32
-			targetURL := countingUpstream(t, c.targetStatus, c.targetBody, "", 0, &target)
+			targetURL := countingUpstream(t, c.targetStatus, c.targetBody, "application/json", 0, &target)
 			read := startFailedReplyRouter(t, c.iface,
 				redirectingUpstream(t, c.redirect, targetURL, &first), redirectingUpstream(t, c.redirect, targetURL, &second))()
 			c.unknown(t, read)
 			require.EqualValues(t, 1, first.Load(), "the first server received the write")
 			require.EqualValues(t, 1, second.Load(), "the second server received the write")
 			require.EqualValues(t, 2, target.Load(), "each copy's redirect reached the target")
+		})
+	}
+}
+
+// A write whose server answered with a 307 or a 308 is read by the answer of the redirect's target,
+// as a direct reply (MAG-5256; a write follows a same-site 307 or 308, MAG-5254, Avi 2026-12-08): Go
+// sent the target the same method and body, and the server that redirected did not take the
+// request. A 200 is accepted, a 401 or 403 rejected, a 503 may have run.
+func TestWrite_AnAnswerAfterA307Or308IsTheWritesOwn(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	shortWriteBudget(t)
+	const accepted = `{"tx_response":{"code":0,"txhash":"ABC"}}`
+	for _, c := range []struct {
+		name         string
+		iface        failedReplyInterface
+		redirect     int
+		targetStatus int
+		targetBody   string
+		check        func(t *testing.T, read failedReplyClientRead, targetBody string)
+	}{
+		{"rest: 307 to a 200", restWrite, http.StatusTemporaryRedirect, http.StatusOK, accepted, func(t *testing.T, read failedReplyClientRead, body string) {
+			require.Equal(t, http.StatusOK, read.status, read.body)
+			require.JSONEq(t, body, read.body, "the target's acceptance is the reply")
+			require.Empty(t, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME), "an accepted write carries no outcome until the rows ship")
+		}},
+		{"rest: 308 to a 403", restWrite, http.StatusPermanentRedirect, http.StatusForbidden, `{"message":"forbidden"}`, func(t *testing.T, read failedReplyClientRead, body string) {
+			require.Equal(t, http.StatusForbidden, read.status, read.body)
+			require.JSONEq(t, body, read.body, "the target's refusal as it came")
+			require.Equal(t, writeOutcomeRejected, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
+		}},
+		{"rest: 307 to a 401", restWrite, http.StatusTemporaryRedirect, http.StatusUnauthorized, `{"message":"unauthorized"}`, func(t *testing.T, read failedReplyClientRead, body string) {
+			require.Equal(t, http.StatusUnauthorized, read.status, read.body)
+			require.Equal(t, writeOutcomeRejected, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
+		}},
+		{"rest: 307 to a 503", restWrite, http.StatusTemporaryRedirect, http.StatusServiceUnavailable, `{"message":"down"}`, func(t *testing.T, read failedReplyClientRead, _ string) {
+			requireRESTUnknownWrite(t, read)
+		}},
+		{"jsonrpc: 307 to a 200", evmWrite, http.StatusTemporaryRedirect, http.StatusOK, `{"jsonrpc":"2.0","id":77,"result":"0xabc"}`, func(t *testing.T, read failedReplyClientRead, _ string) {
+			require.Equal(t, http.StatusOK, read.status, read.body)
+			require.Contains(t, read.body, `"result":"0xabc"`, "the target's acceptance is the reply")
+			require.NotEqual(t, writeOutcomeUnknown, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var first, second, target atomic.Int32
+			targetURL := countingUpstream(t, c.targetStatus, c.targetBody, "application/json", 0, &target)
+			read := startFailedReplyRouter(t, c.iface,
+				redirectingUpstream(t, c.redirect, targetURL, &first), redirectingUpstream(t, c.redirect, targetURL, &second))()
+			c.check(t, read, c.targetBody)
+			require.LessOrEqual(t, target.Load(), int32(2), "each copy reached the target at most once")
 		})
 	}
 }
