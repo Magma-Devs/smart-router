@@ -144,8 +144,11 @@ type DirectGRPCSubscriptionManager struct {
 
 	// chainDescriptors is the chain's shared method definitions, one store per way its urls
 	// resolve them, which every pool's resolver reads, the store of its own url's grpc-config
-	// (MAG-5134). Set by SetChainDescriptors before the first pool exists, and read under lock.
+	// (MAG-5134), and onReflection is told how each of their lookups ended, by endpoint
+	// (MAG-4563). Both are set by SetChainDescriptors before the first pool exists, and read
+	// under lock.
 	chainDescriptors *routersession.ChainDescriptorGroups
+	onReflection     func(endpointURL string, err error)
 
 	// Pending subscriptions for deduplication (prevent duplicate upstream connections)
 	pendingSubscriptions map[string]*pendingSubscriptionsBroadcastManager
@@ -252,11 +255,13 @@ func NewDirectGRPCSubscriptionManager(
 }
 
 // SetChainDescriptors hands every pool the manager opens from now on the chain's shared method
-// definitions to read: each pool reads the store of its url's grpc-config.
-func (dgm *DirectGRPCSubscriptionManager) SetChainDescriptors(chain *routersession.ChainDescriptorGroups) {
+// definitions to read: each pool reads the store of its url's grpc-config. onReflection is told
+// how each of their lookups ended.
+func (dgm *DirectGRPCSubscriptionManager) SetChainDescriptors(chain *routersession.ChainDescriptorGroups, onReflection func(endpointURL string, err error)) {
 	dgm.lock.Lock()
 	defer dgm.lock.Unlock()
 	dgm.chainDescriptors = chain
+	dgm.onReflection = onReflection
 }
 
 // SetEndpointNames gives the manager its endpoints' provider names, by URL, which relay_end writes
@@ -1465,6 +1470,10 @@ func (dgm *DirectGRPCSubscriptionManager) getOrCreatePool(endpoint *common.NodeU
 	// A pool reads the chain's definitions and adds none: its url may be one verification holds out
 	// of rotation, and an admitted url's own connection shares its node's (MAG-5134).
 	pool.descriptors.resolver.SetChainDescriptors(dgm.chainDescriptors.For(endpoint.GrpcConfig), false)
+	if observe := dgm.onReflection; observe != nil {
+		endpointURL := endpoint.Url
+		pool.descriptors.resolver.SetLookupObserver(func(err error) { observe(endpointURL, err) })
+	}
 	pool.departed = dgm.departs(endpoint.Url)
 	dgm.upstreamPools[endpoint.Url] = pool
 
