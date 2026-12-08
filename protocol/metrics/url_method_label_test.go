@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
@@ -206,4 +207,32 @@ func TestTheMethodLabelBesideFunctionReadsTheSameShape(t *testing.T) {
 		}
 	}
 	require.Positive(t, aliased, "a family with function and method recorded the request")
+}
+
+// A REST name that is not valid UTF-8 cannot be a label value. A client sends one with a
+// percent-encoded byte such as %FF, which the parser decodes into the name. It is still one path,
+// never a batch, whatever it holds, so it reads Default-other and counts on the unmatched names'
+// overflow counter, an "&" in it included: never batch:other, never the batch overflow counter.
+func TestARESTNameThatIsNotUTF8IsDefaultOtherNeverABatch(t *testing.T) {
+	registry := prometheus.NewRegistry()
+	m := NewSmartRouterMetricsManager(SmartRouterMetricsManagerOptions{Registry: registry})
+	rest := spectypes.APIInterfaceRest
+	for _, raw := range []string{"/unlisted/\xff/x", "/unlisted/\xff&y/x"} {
+		require.Equal(t, DefaultMethodOther, m.normalizeMethodLabelFor("COSMOSHUB", rest, defaultName(raw)), "%q", raw)
+		m.RecordDirectRelayEnd("COSMOSHUB", rest, "node-1", defaultName(raw), 1, RelayOutcomeSuccess, &RelayMetrics{})
+	}
+	require.Positive(t, testutil.ToFloat64(m.defaultMethodOverflow.WithLabelValues("COSMOSHUB")))
+	require.Zero(t, testutil.CollectAndCount(m.batchSignatureOverflow), "a REST name is never counted as a batch")
+
+	families, err := registry.Gather()
+	require.NoError(t, err)
+	for _, family := range families {
+		for _, metric := range family.GetMetric() {
+			for _, pair := range metric.GetLabel() {
+				if pair.GetName() == "method" || pair.GetName() == "function" {
+					require.False(t, strings.HasPrefix(pair.GetValue(), BatchMethodPrefix), "%s{%s=%q}", family.GetName(), pair.GetName(), pair.GetValue())
+				}
+			}
+		}
+	}
 }

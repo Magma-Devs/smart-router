@@ -46,8 +46,15 @@ func methodNamedByURL(apiInterface string) bool {
 // another may each normalize it.
 func (m *SmartRouterMetricsManager) normalizeMethodLabelFor(spec, apiInterface, method string) string {
 	if m == nil || !methodNamedByURL(apiInterface) || !strings.HasPrefix(method, defaultMethodPrefix) ||
-		method == DefaultMethodOther || !utf8.ValidString(method) {
+		method == DefaultMethodOther {
 		return m.normalizeBodyNamedMethodLabel(spec, method)
+	}
+	if !utf8.ValidString(method) {
+		// A label value must be valid UTF-8 (a percent-encoded byte such as %FF decodes into the
+		// name). The name is still one path, not a batch, whatever it holds, so it goes to the
+		// overflow bucket of an unmatched name before admission and spends no budget.
+		m.recordDefaultMethodOverflow(spec)
+		return DefaultMethodOther
 	}
 	method = urlMethodShape(method, m.routeWords.of(spec, apiInterface))
 	if !m.defaultMethods.admit(spec, method) {
