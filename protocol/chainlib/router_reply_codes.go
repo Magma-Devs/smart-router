@@ -10,7 +10,9 @@ import (
 )
 
 // RouterReplyCode is one of the router's own errors: its name, which the reply carries in
-// error.data.router_error, and its JSON-RPC code.
+// error.data.router_error, and its JSON-RPC code. A read's compact object in a batch that holds a
+// write carries both too (ConvertToJsonRpcRouterBatchReply): a node can send a code of this range
+// for an error of its own, which the name tells apart.
 //
 // The codes are the router's own (MAG-5247 Step 1, published with MAG-5232): one fixed code per
 // router error, inside -32090 to -32099. Never -32000, which clients read as a node's error, and
@@ -101,17 +103,36 @@ const routerReplyMarshalFailed = `{"jsonrpc":"2.0","id":null,"error":{"code":-32
 // 2.0 error object with code's code, message, and data carrying router_error (code's name) and
 // fields. The id is the caller's: requestBody's id, null for a body with none, and -1 for a
 // Tendermint GET, which has no body and no id (Part I R-C). A batch gets the same error once for each
-// of its requests (jsonRPCReplyTo); ConvertToJsonRpcRouterBatchReply answers each one by its kind.
+// of its requests with an id (jsonRPCReplyTo). The router's reply to a batch that holds a write is
+// ConvertToJsonRpcRouterBatchReply instead, which answers each request by its kind.
 func ConvertToJsonRpcRouterError(requestBody []byte, code RouterReplyCode, message string, fields map[string]string) []byte {
 	element := RouterReplyElement{Code: code, Message: message, Fields: fields}
 	return jsonRPCReplyTo(requestBody, func([]byte) any { return element.errorObject() }, routerReplyMarshalFailed)
 }
 
-// ConvertToJsonRpcRouterBatchReply is the router's own reply to a JSON-RPC or Tendermint RPC batch:
-// the error replyFor gives each request of the batch that has an id, under that id, in the batch's
-// order (jsonRPCReplyTo). A batch of notifications gets no reply: nil.
-func ConvertToJsonRpcRouterBatchReply(requestBody []byte, replyFor func(request []byte) RouterReplyElement) []byte {
-	return jsonRPCReplyTo(requestBody, func(request []byte) any { return replyFor(request).errorObject() }, routerReplyMarshalFailed)
+// ConvertToJsonRpcRouterBatchReply is the router's own reply to a JSON-RPC or Tendermint RPC batch
+// that holds a write, whose requests the parser recorded as elements (BatchElements): an array with
+// one object for each request that has an id, under that id, in the batch's order. Each write gets
+// write's error object and each read read's, each with its fields and router_error in data: the
+// caller keeps a read's compact by giving it only the fields it needs. A batch with no request that
+// has an id gets no reply at all: nil.
+func ConvertToJsonRpcRouterBatchReply(elements []BatchElement, write, read RouterReplyElement) []byte {
+	writeObject, readObject := write.errorObject(), read.errorObject()
+	replies := make([]fiber.Map, 0, len(elements))
+	for _, element := range elements {
+		if element.ID == nil {
+			continue
+		}
+		errorObject := readObject
+		if element.Write {
+			errorObject = writeObject
+		}
+		replies = append(replies, fiber.Map{"jsonrpc": "2.0", "id": element.ID, "error": errorObject})
+	}
+	if len(replies) == 0 {
+		return nil
+	}
+	return marshalOr(replies, routerReplyMarshalFailed)
 }
 
 // jsonRPCReplyTo is the JSON-RPC reply to requestBody that carries the error object errorFor gives:
@@ -153,12 +174,6 @@ func batchMembers(requestBody []byte) (members []json.RawMessage, ok bool) {
 		return nil, false
 	}
 	return members, true
-}
-
-// BatchMembers is batchMembers for the router's other readers of a batch: its members the way the
-// parser reads it, and ok false for a body that is no batch.
-func BatchMembers(requestBody []byte) (members []json.RawMessage, ok bool) {
-	return batchMembers(requestBody)
 }
 
 // requestID is a batch member's id, and whether it has one: a null member has none.
