@@ -32,8 +32,8 @@ const (
 var VerificationRetryDelay = defaultVerificationRetryDelay
 
 // VerificationRetryMaxDelay caps the doubling (--verification-retry-max-delay). The
-// epoch re-verifier passes at the same cadence by default, and a pass of either counts
-// as an attempt, so at the cap a failing check is re-run about once an epoch.
+// periodic re-verifier passes at the same cadence by default, and a pass of either counts
+// as an attempt, so at the cap a failing check is re-run about once an interval.
 var VerificationRetryMaxDelay = defaultVerificationRetryMaxDelay
 
 // verificationRetryDelayFor is the wait after the attempts-th pass in a row that found a

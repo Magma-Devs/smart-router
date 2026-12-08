@@ -443,7 +443,7 @@ func isRateLimitFailure(err error) bool {
 //
 //   - Demote: drop entries from `fresh` whose provider has now failed validation on
 //     reverifyDemoteThreshold CONSECUTIVE cycles (a provider failing for the first time is kept,
-//     so a transient outage overlapping one epoch tick costs nothing — MAG-2445). The demoted
+//     so a transient outage overlapping one pass costs nothing — MAG-2445). The demoted
 //     sessions are returned so the caller can close their DirectRPCConnections
 //     after UpdateAllProviders has swung over to the new map — closing inline
 //     would race in-flight relays still holding a pointer to the prior map.

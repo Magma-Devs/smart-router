@@ -655,8 +655,8 @@ func resetAllProbeBackoff(deps debugMuxDeps) int {
 // waiting out a tick, and the action is explicit in the support record.
 //
 // Neither path shortens MAG-2445's EXCLUSION window, because both read the LIVE PAIRING: there the
-// epoch re-verify demotes the endpoint OUT of the pairing (applyReverification sees a 503) before
-// cleanupStaleTrackers drops its row, so until a later epoch promotes it back it is absent from
+// periodic re-verify demotes the endpoint OUT of the pairing (applyReverification sees a 503) before
+// cleanupStaleTrackers drops its row, so until a later pass promotes it back it is absent from
 // GetAllDirectRPCEndpoints entirely. Shortening that means keeping the endpoint paired, not
 // re-registering its tracker. What both paths DO fix is what happens after the promote: the row
 // comes back instead of waiting on a relay to trigger lazy creation.
@@ -853,13 +853,13 @@ func resetAllChainStates(deps debugMuxDeps) int {
 
 // resetEndpointHealth re-enables every endpoint across all session managers
 // (ConsumerSessionManager.ResetEndpointHealth — clears ConnectionRefusals, sets
-// Enabled=true), matching what the epoch tick does in updateEpoch. Returns the number of
-// endpoints actually re-enabled.
+// Enabled=true), without the verification evidence the periodic full pass needs
+// before its own reset. Returns the number of endpoints actually re-enabled.
 //
 // Endpoints disabled after MaxConsecutiveConnectionAttempts consecutive failures (e.g. an
-// all-providers-down stress burst) otherwise stay disabled until the next epoch tick, the
-// only other ResetHealth caller — contaminating later tests. Shared by /debug/reset-all
-// and /debug/reset-endpoint-health.
+// all-providers-down stress burst) otherwise stay disabled until a successful relay, the
+// health prober or a full pass that verifies their url — contaminating later tests.
+// Shared by /debug/reset-all and /debug/reset-endpoint-health.
 func resetEndpointHealth(deps debugMuxDeps) (total int) {
 	withRouterLocked(deps, func(router *RPCSmartRouter) {
 		total = resetEndpointHealthLocked(router)
@@ -1522,11 +1522,11 @@ func buildDebugMux(deps debugMuxDeps) *http.ServeMux {
 	}))
 
 	// POST /debug/reset-pairing — cold-rebuild every chain's pairing table from
-	// the startup provider config, re-admitting providers the per-epoch spec
+	// the startup provider config, re-admitting providers the periodic spec
 	// re-verifier (applyReverification) demoted. Additive companion to
 	// /debug/reset-all, which intentionally leaves pairing intact (see the comment
-	// above): long test runs accumulate demotions faster than the 15m epoch tick
-	// recovers them, and a pod restart is otherwise the only way to readmit a
+	// above): long test runs accumulate demotions faster than the full passes
+	// recover them, and a pod restart is otherwise the only way to readmit a
 	// demoted primary. Cold — no re-probing; the simulator controls provider
 	// behaviour in the tests this serves. No-op 200 (empty restored) when the
 	// router is absent (test fixtures) so callers can probe it unconditionally.
@@ -3117,7 +3117,7 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 		// first relay failing is the whole defect rather than a slow start.
 		//
 		// Here is the one place that covers every lifecycle which produces a
-		// connection — boot, the failed-provider retry, epoch re-verification and
+		// connection — boot, the failed-provider retry, periodic re-verification and
 		// /debug/reset-pairing all funnel through this closure — and it runs before
 		// the caller hands any of these sessions to UpdateAllProviders, which is what
 		// makes an endpoint selectable.
@@ -4586,7 +4586,7 @@ func activeProviders(
 }
 
 // retryValidateFn is the probe the retry loop runs against a provider out of the
-// pairing: the per-collection admission boot and the epoch pass use, so a
+// pairing: the per-collection admission boot and the full pass use, so a
 // provider comes back as soon as a path it serves has a url again. A
 // package-level var purely so tests can substitute a fake without standing up
 // upstreams — production never reassigns it. Mirrors the
@@ -4696,7 +4696,7 @@ func (batch failedTierProbes) applyLocked(inputs *chainReverifyInputs, rpcEndpoi
 // readmitRecoveredProvidersLocked merges recovered providers of both tiers back into the
 // live pairing and pushes the result to the session manager in one call. Only what
 // recovered leaves the failed lists: a retry probes the providers that are due, not the
-// whole list. One an epoch pass promoted while the retry probed is already in the
+// whole list. One a full pass promoted while the retry probed is already in the
 // pairing and is not built again: a second session would double its selection weight
 // and leak the first one's connections.
 //
@@ -4851,10 +4851,10 @@ func appendSessions(pairing, sessions map[uint64]*routersession.ConsumerSessions
 }
 
 // rebuildPairingFromConfig restores configured static/backup providers that are
-// currently absent from the live pairing — e.g. ones the per-epoch spec
+// currently absent from the live pairing — e.g. ones the periodic spec
 // re-verifier (applyReverification) demoted after they returned errors — without
-// waiting for the next 15m epoch tick or a pod restart. It backs the dev/test-only
-// /debug/reset-pairing endpoint.
+// waiting for the next full verification pass or a pod restart. It backs the
+// dev/test-only /debug/reset-pairing endpoint.
 //
 // COLD rebuild: absent providers are re-admitted straight from the startup config
 // (reverifyInputs) with no spec re-probing — the simulator drives provider
