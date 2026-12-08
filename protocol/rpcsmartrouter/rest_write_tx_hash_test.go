@@ -357,6 +357,8 @@ func TestRESTWriteTxHash_UnreadableBodies(t *testing.T) {
 		{"cosmos_camel_case_wins_and_reads_no_tx", "COSMOSHUB", "/cosmos/tx/v1beta1/txs", `{"tx_bytes":"` + restTxCosmosHubTxBytes + `","txBytes":"CpIBCo8B"}`},
 		{"cosmos_camel_case_wins_before_proto_name", "COSMOSHUB", "/cosmos/tx/v1beta1/txs", `{"txBytes":"CpIBCo8B","tx_bytes":"` + restTxCosmosHubTxBytes + `"}`},
 		{"cosmos_camel_case_null", "COSMOSHUB", "/cosmos/tx/v1beta1/txs", `{"txBytes":null,"tx_bytes":"` + restTxCosmosHubTxBytes + `"}`},
+		// A txBytes that is no string is still the field the gateway reads, and it refuses the body.
+		{"cosmos_camel_case_not_a_string", "COSMOSHUB", "/cosmos/tx/v1beta1/txs", `{"txBytes":5,"tx_bytes":"` + restTxCosmosHubTxBytes + `"}`},
 		// Celestia's node hashes the transaction inside a blob transaction, or inside an index
 		// wrapper, not the bytes sent: the request names no hash, and relay_end keeps the reply's.
 		{"cosmos_blob_tx", "COSMOSHUB", "/cosmos/tx/v1beta1/txs", restTxCosmosBody(restTxCelestiaWrapped(t, celestiaBlobTxTypeID))},
