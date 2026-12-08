@@ -867,7 +867,8 @@ the spec does not define are re-checked by the epoch alone. So a series appears 
 clears within one retry of the change: 30s at first, at most 15m into a long outage.
 A retry counts a failed run only for the checks it ran. Each provider's retry runs on its
 own, at most five of a chain's at once, so one whose node holds every request delays no
-other provider's; a provider has one retry in flight at a time (MAG-5727).
+other provider's while the chain has a slot free (five such providers hold every slot until
+the check deadline); a provider has one retry in flight at a time (MAG-5727).
 
 | Condition | Meaning |
 | --- | --- |

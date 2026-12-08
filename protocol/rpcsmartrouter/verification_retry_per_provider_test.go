@@ -253,8 +253,12 @@ func TestVerificationRetries_AProvidersCheckDueDuringItsRetryWaitsForIt(t *testi
 
 	rig.run(t)
 	waitFor(t, gate.entered, "the chain-id retry to probe")
-	time.Sleep(600 * time.Millisecond) // archive came due 350ms ago, and other's retry woke the loop
-	require.Equal(t, int32(1), otherCalls.Load(), "other's retry ran meanwhile")
+	// other is due after archive, so once other's retry has run, archive has come due and the
+	// loop has read the schedule past it. Waiting on the call rather than a fixed sleep keeps a
+	// slow runner from failing the test.
+	require.Eventually(t, func() bool { return otherCalls.Load() >= 1 }, 2*time.Second, 5*time.Millisecond,
+		"other's retry runs meanwhile")
+	require.Equal(t, int32(1), otherCalls.Load(), "once: it fails onto its own backoff")
 	mu.Lock()
 	require.Len(t, calls, 1, "archive waits for the retry in flight")
 	mu.Unlock()
@@ -271,9 +275,9 @@ func TestVerificationRetries_AProvidersCheckDueDuringItsRetryWaitsForIt(t *testi
 	require.Equal(t, int32(1), peak.Load(), "never two retries of one provider at once")
 }
 
-// The #750 rule holds for each provider's retry: one that comes due while an epoch pass is
+// The #750 rule holds for each provider's retry: one that comes due while a full pass is
 // in flight on the chain waits for the pass before it probes.
-func TestVerificationRetries_ARetryStillWaitsForAnEpochPassInFlight(t *testing.T) {
+func TestVerificationRetries_ARetryStillWaitsForAFullPassInFlight(t *testing.T) {
 	var probed atomic.Bool
 	rig := newOutOfPairingRig(t, []string{"flaky"}, nil, func(context.Context, *routersession.RPCStaticProviderEndpoint, []chainlib.CheckID) error {
 		probed.Store(true)
@@ -282,21 +286,21 @@ func TestVerificationRetries_ARetryStillWaitsForAnEpochPassInFlight(t *testing.T
 	failingWhole(rig.inputs.retries, reverifyTierStatic, "flaky", time.Time{})
 	setDue(rig.inputs.retries, reverifyTierStatic, "flaky", time.Now())
 	rig.rpsr.mu.Lock()
-	rig.inputs.beginEpochPass()
+	rig.inputs.beginFullPass()
 	rig.rpsr.mu.Unlock()
 	ended := false
 	t.Cleanup(func() {
 		if !ended {
 			rig.rpsr.mu.Lock()
-			rig.inputs.endEpochPass()
+			rig.inputs.endFullPass()
 			rig.rpsr.mu.Unlock()
 		}
 	})
 
 	rig.run(t)
-	require.Never(t, probed.Load, 300*time.Millisecond, 10*time.Millisecond, "no probe while the epoch pass is in flight")
+	require.Never(t, probed.Load, 300*time.Millisecond, 10*time.Millisecond, "no probe while the full pass is in flight")
 	rig.rpsr.mu.Lock()
-	rig.inputs.endEpochPass()
+	rig.inputs.endFullPass()
 	ended = true
 	rig.rpsr.mu.Unlock()
 	require.Eventually(t, func() bool { return rig.serving(reverifyTierStatic, "flaky") }, 2*time.Second, 5*time.Millisecond,
@@ -577,8 +581,10 @@ func TestVerificationRetries_TheNextDarkPassWaitsForTheLastOne(t *testing.T) {
 
 	rig.run(t)
 	waitFor(t, gate.entered, "the dark pass to probe hung")
-	time.Sleep(300 * time.Millisecond) // thirty times the first dark backoff
-	require.Equal(t, int32(1), fastCalls.Load(), "fast is verified once while the pass lasts")
+	require.Eventually(t, func() bool { return fastCalls.Load() >= 1 }, 2*time.Second, 5*time.Millisecond,
+		"the dark pass verifies fast")
+	require.Never(t, func() bool { return fastCalls.Load() > 1 }, 300*time.Millisecond, 10*time.Millisecond,
+		"fast is verified once while the pass lasts, over thirty times the first dark backoff")
 	gate.open()
 	require.Eventually(t, func() bool { return fastCalls.Load() >= 2 }, 2*time.Second, 5*time.Millisecond,
 		"and again in the next pass, once hung's retry has ended")

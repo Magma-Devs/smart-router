@@ -425,8 +425,9 @@ func heldOffUntil(registry *holdoff.Registry, p *routersession.RPCStaticProvider
 // request holds only its own provider's retry, up to the check deadline. A provider has
 // one retry in flight at most: a check of it that comes due meanwhile waits for that one
 // to end. At most SpecReVerifyConcurrency of the chain's retries probe at once, as in the
-// batches they replace, and each still waits for an epoch pass in flight on the chain
-// (lockBetweenEpochPasses). A dark pass starts a whole retry of each provider out of the
+// batches they replace, so retries whose upstreams hold the request delay the others
+// only once they hold every slot. Each still waits for a full pass in flight on the chain
+// (lockBetweenFullPasses). A dark pass starts a whole retry of each provider out of the
 // pairing the same way, but of none whose retry is in flight, and the next one starts
 // once they have all ended, as when the loop ran the pass itself.
 //
@@ -456,7 +457,7 @@ func (rpsr *RPCSmartRouter) runVerificationRetries(
 	defer retries.Wait()
 	// start runs one provider's retry of its checks in due, its whole pass when due names
 	// none: out of the pairing, in it, or both one after the other, as the batch did for a
-	// provider an epoch pass moved between the two lists while the loop read them.
+	// provider a full pass moved between the two lists while the loop read them.
 	start := func(tier reverifyTier, p *routersession.RPCStaticProviderEndpoint, outOfPairing, paired bool, due dueChecks, countAttempt bool) {
 		only := dueChecks{tier: {p.Name: due[tier][p.Name]}}
 		static, backup := []*routersession.RPCStaticProviderEndpoint{p}, []*routersession.RPCStaticProviderEndpoint(nil)
