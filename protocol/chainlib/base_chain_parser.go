@@ -277,8 +277,10 @@ func (bcp *BaseChainParser) SeparateAddonsExtensions(ctx context.Context, suppor
 				extensions = append(extensions, supportedToCheck)
 				continue
 			}
-			// neither is an error
-			err = utils.FormatError("invalid supported to check, is neither an addon or an extension", err,
+			// Neither is an error, but not one to log here: the url serves without the name,
+			// and the pass warns about it, so an ERROR line per name on every pass overstated
+			// it (MAG-5731).
+			err = utils.FormatErrorSilent("invalid supported to check, is neither an addon or an extension", err,
 				utils.Attribute{Key: "spec", Value: bcp.spec.Index},
 				utils.Attribute{Key: "supported", Value: supportedToCheck})
 		}
