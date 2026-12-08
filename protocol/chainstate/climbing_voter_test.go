@@ -107,9 +107,9 @@ func (p *climbPod) run(d time.Duration, heads func(at time.Duration) []head, che
 	}
 }
 
-// climbing is a head that starts at block and goes up one block every block time, counted from since.
-func climbing(block int64, since, at time.Duration) int64 {
-	return block + int64((at-since)/climbBlockTime)
+// climbing is a head that starts at block and goes up one block every blockTime, counted from since.
+func climbing(blockTime time.Duration, block int64, since, at time.Duration) int64 {
+	return block + int64((at-since)/blockTime)
 }
 
 // A pod starts, and the frozen url answers first: its block is the tip, the healthy url is 150 ahead,
@@ -118,7 +118,7 @@ func climbing(block int64, since, at time.Duration) int64 {
 // TTL, and follows the healthy url from its first rise after that.
 func TestRecompute_ClimbingVoterTakesTheTipAFrozenURLHolds(t *testing.T) {
 	p := newClimbPod(t)
-	healthy := func(at time.Duration) int64 { return climbing(5150, 0, at) }
+	healthy := func(at time.Duration) int64 { return climbing(climbBlockTime, 5150, 0, at) }
 	p.run(time.Hour,
 		func(at time.Duration) []head {
 			return []head{{"frozen", 5000}, {"healthy", healthy(at)}}
@@ -142,7 +142,7 @@ func TestRecompute_ClimbingVoterTakesTheTipAFrozenURLHolds(t *testing.T) {
 func TestRecompute_ClimbingVoterWaitsATTLFromTheLastAgreement(t *testing.T) {
 	p := newClimbPod(t)
 	const split = 70 * time.Minute
-	recovered := func(at time.Duration) int64 { return climbing(9700, split, at) }
+	recovered := func(at time.Duration) int64 { return climbing(climbBlockTime, 9700, split, at) }
 	p.run(split+time.Hour,
 		func(at time.Duration) []head {
 			if at < split {
@@ -167,13 +167,13 @@ func TestRecompute_ClimbingVoterMustBeClimbingNow(t *testing.T) {
 	for name, above := range map[string]func(at time.Duration) int64{
 		"repeats one block": func(time.Duration) int64 { return 5300 },
 		"climbed, then repeats its last block": func(at time.Duration) int64 {
-			return climbing(5300, 0, min(at, climbedFor))
+			return climbing(climbBlockTime, 5300, 0, min(at, climbedFor))
 		},
 		"climbed, then stopped answering": func(at time.Duration) int64 {
 			if at > climbedFor {
 				return 0
 			}
-			return climbing(5300, 0, at)
+			return climbing(climbBlockTime, 5300, 0, at)
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -197,7 +197,7 @@ func TestRecompute_ClimbingVoterThatReturnsToTheTipIsNotFollowed(t *testing.T) {
 		func(at time.Duration) []head {
 			wrong := int64(5000)
 			if at >= lieFrom && at < lieFrom+lieFor {
-				wrong = climbing(5200, lieFrom, at)
+				wrong = climbing(climbBlockTime, 5200, lieFrom, at)
 			}
 			return []head{{"honest", 5000}, {"wrong", wrong}}
 		},
@@ -212,7 +212,7 @@ func TestRecompute_ClimbingVoterPastTheBoundIsNeverFollowed(t *testing.T) {
 	p := newClimbPod(t)
 	p.run(2*time.Hour,
 		func(at time.Duration) []head {
-			return []head{{"honest", 5000}, {"absurd", climbing(1_000_005_000, 0, at)}}
+			return []head{{"honest", 5000}, {"absurd", climbing(climbBlockTime, 1_000_005_000, 0, at)}}
 		},
 		func(at time.Duration, tip int64) {
 			require.Equal(t, int64(5000), tip, "at %s: a block past the bound is an outlier however it climbs", at)
@@ -224,10 +224,10 @@ func TestRecompute_ClimbingVoterPastTheBoundIsNeverFollowed(t *testing.T) {
 // higher url is right, and the tip is not standing still.
 func TestRecompute_ClimbingVoterLeavesATipThatMoves(t *testing.T) {
 	p := newClimbPod(t)
-	lower := func(at time.Duration) int64 { return climbing(5000, 0, at) }
+	lower := func(at time.Duration) int64 { return climbing(climbBlockTime, 5000, 0, at) }
 	p.run(2*time.Hour,
 		func(at time.Duration) []head {
-			return []head{{"lower", lower(at)}, {"higher", climbing(5150, 0, at)}}
+			return []head{{"lower", lower(at)}, {"higher", climbing(climbBlockTime, 5150, 0, at)}}
 		},
 		func(at time.Duration, tip int64) {
 			require.Equal(t, lower(at), tip, "at %s: a moving tip keeps its guard", at)
@@ -241,7 +241,7 @@ func TestRecompute_ClimbingVoterDoesNotOverruleAMajority(t *testing.T) {
 	p := newClimbPod(t)
 	p.run(2*time.Hour,
 		func(at time.Duration) []head {
-			return []head{{"frozen-1", 5000}, {"frozen-2", 5000}, {"healthy", climbing(5150, 0, at)}}
+			return []head{{"frozen-1", 5000}, {"frozen-2", 5000}, {"healthy", climbing(climbBlockTime, 5150, 0, at)}}
 		},
 		func(at time.Duration, tip int64) {
 			require.Equal(t, int64(5000), tip, "at %s: the majority's block stays the tip", at)
@@ -253,10 +253,10 @@ func TestRecompute_ClimbingVoterDoesNotOverruleAMajority(t *testing.T) {
 // higher url stays past the guard.
 func TestRecompute_ClimbingVoterTakesTheLowestOfSeveral(t *testing.T) {
 	p := newClimbPod(t)
-	lowest := func(at time.Duration) int64 { return climbing(5300, 0, at) }
+	lowest := func(at time.Duration) int64 { return climbing(climbBlockTime, 5300, 0, at) }
 	p.run(time.Hour,
 		func(at time.Duration) []head {
-			return []head{{"frozen", 5000}, {"higher", climbing(5700, 0, at)}, {"lower", lowest(at)}}
+			return []head{{"frozen", 5000}, {"higher", climbing(climbBlockTime, 5700, 0, at)}, {"lower", lowest(at)}}
 		},
 		func(at time.Duration, tip int64) {
 			switch {
@@ -280,16 +280,11 @@ func newFastClimbPod(t *testing.T) *climbPod {
 	return p
 }
 
-// fastHead is a head on the fast chain that starts at block and goes up one block every block time.
-func fastHead(block int64, since, at time.Duration) int64 {
-	return block + int64((at-since)/fastBlockTime)
-}
-
 // On a fast chain the TTL is a few seconds, and the wait is floored at 30 s: the tip a frozen url
 // holds gives way 30 s after it lost its voucher, not 4 s.
 func TestRecompute_ClimbingVoterWaitsAtLeastThirtySeconds(t *testing.T) {
 	p := newFastClimbPod(t)
-	healthy := func(at time.Duration) int64 { return fastHead(1_000_600, 0, at) }
+	healthy := func(at time.Duration) int64 { return climbing(fastBlockTime, 1_000_600, 0, at) }
 	p.run(2*time.Minute,
 		func(at time.Duration) []head {
 			return []head{{"frozen", 1_000_000}, {"healthy", healthy(at)}}
@@ -314,7 +309,7 @@ func TestRecompute_ClimbingVoterDoesNotTakeTheTipInAHealthyPause(t *testing.T) {
 	p := newFastClimbPod(t)
 	const lieFrom = 10 * time.Second
 	const pauseEvery, pauseFor = 40 * time.Second, 19 * time.Second
-	chain := func(at time.Duration) int64 { return fastHead(1_000_000, 0, at) }
+	chain := func(at time.Duration) int64 { return climbing(fastBlockTime, 1_000_000, 0, at) }
 	// honest follows the chain, except that every 40 s its answer stands still for 19 s.
 	honest := func(at time.Duration) int64 {
 		if at >= lieFrom && (at-lieFrom)%pauseEvery < pauseFor {
@@ -342,7 +337,7 @@ func TestRecompute_ClimbingVoterHonoursTheDebugWarp(t *testing.T) {
 	p := newClimbPod(t)
 	const warp = 90 * time.Second
 	p.cs.SetDebugClockOffset(warp)
-	healthy := func(at time.Duration) int64 { return climbing(5150, 0, at) }
+	healthy := func(at time.Duration) int64 { return climbing(climbBlockTime, 5150, 0, at) }
 	p.run(10*time.Minute,
 		func(at time.Duration) []head { return []head{{"frozen", 5000}, {"healthy", healthy(at)}} },
 		func(at time.Duration, tip int64) {

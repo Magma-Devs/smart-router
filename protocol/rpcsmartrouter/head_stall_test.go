@@ -428,13 +428,9 @@ func TestConsensusObservations_ExcludesStalledURLs(t *testing.T) {
 	require.Len(t, consensusObservations(snap, nil), 3, "with nothing stalled every known block votes")
 }
 
-// The Plasma lock, replayed against a real ChainState (PLASMAT, 2026-09-25). Tatum froze at N
-// and kept repeating it; Chainstack climbed but its blocks were more than OutlierThreshold above the
-// fresh tip, so they were rejected as lies while Tatum's repeats kept the tip fresh — for 70 minutes.
-// Once Tatum is head-stalled its repeats stop voting, the tip goes stale after TTL, and the stale tip
-// adopts Chainstack's real block.
-func TestOnTipObservation_StalledRepeatsNoLongerPinTheTip(t *testing.T) {
-	const n = int64(34489455)
+// plasmaChainState is the ChainState of the Plasma lock tests, on a clock the test moves: an outlier
+// limit of 512 blocks, and 10 s for both the freshness window and the TTL.
+func plasmaChainState() (*chainstate.ChainState, *manualClock) {
 	clk := &manualClock{t: time.Unix(1_758_784_000, 0)}
 	cs := chainstate.NewWithClock("PLASMAT", chainstate.Config{
 		BucketWidth:      5,
@@ -442,6 +438,17 @@ func TestOnTipObservation_StalledRepeatsNoLongerPinTheTip(t *testing.T) {
 		StalenessWindow:  10 * time.Second,
 		TTL:              10 * time.Second,
 	}, clk.now)
+	return cs, clk
+}
+
+// The Plasma lock, replayed against a real ChainState (PLASMAT, 2026-09-25). Tatum froze at N
+// and kept repeating it; Chainstack climbed but its blocks were more than OutlierThreshold above the
+// fresh tip, so they were rejected as lies while Tatum's repeats kept the tip fresh — for 70 minutes.
+// Once Tatum is head-stalled its repeats stop voting, the tip goes stale after TTL, and the stale tip
+// adopts Chainstack's real block.
+func TestOnTipObservation_StalledRepeatsNoLongerPinTheTip(t *testing.T) {
+	const n = int64(34489455)
+	cs, clk := plasmaChainState()
 	rpcss := &RPCSmartRouterServer{chainState: cs}
 	const tatum, chainstack = "https://tatum", "https://chainstack"
 
@@ -926,10 +933,7 @@ type stallPod struct {
 
 func newStallPod(t *testing.T, urls ...string) *stallPod {
 	t.Helper()
-	clk := &manualClock{t: time.Unix(1_758_784_000, 0)}
-	cs := chainstate.NewWithClock("PLASMAT", chainstate.Config{
-		BucketWidth: 5, OutlierThreshold: 512, StalenessWindow: 10 * time.Second, TTL: 10 * time.Second,
-	}, clk.now)
+	cs, clk := plasmaChainState()
 	p := &stallPod{t: t, clk: clk, rpcss: &RPCSmartRouterServer{chainState: cs}, obs: stallObs{}, last: map[string]int64{}}
 	for _, url := range urls {
 		p.eps = append(p.eps, ep(url, "vendor-"+url, true))

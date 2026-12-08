@@ -469,9 +469,8 @@ func (cs *ChainState) Reset() {
 //     with ONE voter Recompute pulls the tip up to a rejected head once that endpoint has kept
 //     answering above the guard, if the head is within the most blocks the chain could have made
 //     since the tip was taken (MAG-4964, MAG-5080); with two or more voters the head waits for a
-//     majority, for the tip to go a TTL unconfirmed, or for a TTL (at least 30 s) in which nothing
-//     vouched for the tip while the voter went on climbing (the climbing-voter case of Recompute,
-//     MAG-4632).
+//     majority, for the tip to go a TTL unconfirmed, or for Recompute's climbing-voter case
+//     (climbingVoterLocked, MAG-4632).
 //
 // Caveat: the guard cannot fire on the VERY FIRST observation (no reference exists yet), nor on one
 // over a stale tip with no baseline, so a lie there is accepted, and the tip is provisional
@@ -713,11 +712,9 @@ func (cs *ChainState) GetLatestBlockAllowStale() int64 {
 }
 
 // GetCheckedLatestBlock is GetLatestBlock for a reader that takes the tip as proof against a url:
-// it also reports (0, false) while the tip is provisional (MAG-4632). A provisional tip is a block
-// taken with no guard to check it against, the first answer of a pod or one over a stale tip with no
-// baseline, and it has not advanced since: a url that answered a wrong block first gave it. The
-// head-stall step marks a url behind the tip, so on such a tip it would mark the honest urls below a
-// wrong one. Readers that only need the best head known keep GetLatestBlock.
+// it also reports (0, false) while the tip is provisional, a block nothing has checked (MAG-4632).
+// The head-stall step marks a url behind the tip, so on such a tip it would mark the honest urls
+// below a wrong first answer. Readers that only need the best head known keep GetLatestBlock.
 func (cs *ChainState) GetCheckedLatestBlock() (int64, bool) {
 	cs.mu.RLock()
 	defer cs.mu.RUnlock()
@@ -871,9 +868,7 @@ func (cs *ChainState) jumpBoundLocked(now time.Time) int64 {
 // it trails the majority, and otherwise leave the optimistic lead untouched. A single fresh voter
 // never forms a majority; for it, Recompute pulls the tip up to a head the outlier guard rejected
 // once that voter has kept answering above the guard (MAG-4964, the sole-voter case below). Two or
-// more voters that form no majority leave the tip where it is, unless nothing has vouched for it for
-// a TTL, at least 30 s, and one of them is climbing above the guard (MAG-4632, the climbing-voter
-// case below). This
+// more voters that form no majority leave the tip, but for the climbing-voter case (MAG-4632). This
 // is the windowed, off-hot-path consensus step (T2): the caller (Topic B/C wiring) provides the
 // snapshots by pulling EndpointMonitor.SnapshotObservations; ChainState computes consensus itself
 // — nothing external sets the baseline.
@@ -998,28 +993,8 @@ func (cs *ChainState) Recompute(snapshots []BlockObservation) {
 		// need a majority, or the stricter climbing-voter case below.
 		cs.followJumpLocked(sole, evalNow, nowReal)
 	} else if voter, found := cs.climbingVoterLocked(votes, evalNow, nowReal); found {
-		// Climbing-voter pull-up (MAG-4632). Two or more urls vote and no majority forms, and one of
-		// them holds the tip at its own block: a frozen url answers the tip's block at every poll,
-		// which keeps the tip fresh, and the fresh-tip guard refuses a healthy url more than
-		// OutlierThreshold ahead for as long as it does. Nothing then moved the tip but the head-stall
-		// step taking the frozen url's votes away, and that step now reads this tip to decide who is
-		// behind, so a url at the tip is never behind it. So the tip has to give way by itself.
-		//
-		// It does when nothing has vouched for it for a TTL, and never less than 30 s (unvouchedWait),
-		// and a voter above the guard is climbing.
-		// A voucher is a majority that confirmed the baseline, or the tip block changing
-		// (tipVouchedAtLocked): a quiet chain whose urls agree keeps the first, a chain that moves keeps
-		// the second, and a tip a frozen url holds against a url far ahead has neither. Climbing is the
-		// sole voter's evidence, a run of answers above the guard and within the bound, and one thing
-		// more: the run's head went up after the tip lost its voucher. A url that repeats one block is
-		// standing still however far ahead it is, and so is one that climbed and then stopped or went
-		// silent; of two urls that stand still nothing says which is right, and the tip stays. A block
-		// past the bound never starts a run, so one absurd answer, or many, moves nothing here either.
-		//
-		// What this follows wrongly is a url that answers a block within the bound, wrong, and goes on
-		// climbing for that wait while every other url stands still: the same picture as a healthy url
-		// beside frozen ones. A majority is not overruled: two frozen urls that agree out of three keep
-		// the baseline, and with it the tip.
+		// Climbing-voter pull-up (MAG-4632): no majority, nothing vouches for the tip, and a voter above
+		// the guard is climbing. The rule and its reasons are at climbingVoterLocked.
 		cs.followJumpLocked(voter, evalNow, nowReal)
 	}
 }
@@ -1062,12 +1037,10 @@ func jumpTarget(voter BlockObservation, run jumpRun) int64 {
 	return min(voter.Block, run.high)
 }
 
-// minUnvouchedWait floors how long nothing must have vouched for the tip before a climbing voter may
-// take it (unvouchedWait, MAG-4632). The wait is the TTL, 10 block times, and on a sub-second chain
-// that is shorter than the pauses a healthy node's head answer makes (up to 19 s seen on Solana, where
-// the TTL is 4 s): a wrong url that climbs would take the tip of a two-url pod each time the honest
-// url paused. 30 s is the floor the head-stall grace has, for the same reason (minStallGrace in
-// endpointstate).
+// minUnvouchedWait floors unvouchedWait (MAG-4632). On a sub-second chain the TTL (4 s on Solana) is
+// shorter than the pauses a healthy node's head answer makes (up to 19 s seen there): a wrong url
+// that climbs would take the tip of a two-url pod each time the honest url paused. 30 s is the floor
+// the head-stall grace has, for the same reason (minStallGrace in endpointstate).
 const minUnvouchedWait = 30 * time.Second
 
 // unvouchedWait is how long nothing must have vouched for the tip before a climbing voter may take
@@ -1090,14 +1063,29 @@ func (cs *ChainState) tipVouchedAtLocked() time.Time {
 }
 
 // climbingVoterLocked returns the voter Recompute follows past the fresh-tip guard when two or more
-// urls vote and form no majority (MAG-4632), if there is one. All of these must hold:
-//   - nothing has vouched for the tip for unvouchedWait, a TTL and at least 30 s (tipVouchedAtLocked);
+// urls vote and form no majority (MAG-4632), if there is one.
+//
+// It is for a tip a frozen url holds. That url answers the tip's block at every poll, which keeps the
+// tip fresh, and the fresh-tip guard refuses a healthy url more than OutlierThreshold ahead for as
+// long as it does. Nothing then moved the tip but the head-stall step taking the frozen url's votes
+// away, and that step now reads this tip to decide who is behind, so a url at the tip is never behind
+// it. So the tip has to give way by itself. All of these must hold:
+//   - nothing has vouched for the tip for unvouchedWait (tipVouchedAtLocked): a quiet chain whose urls
+//     agree keeps its majority, a chain that moves keeps changing the tip, and a tip a frozen url
+//     holds against a url far ahead has neither;
 //   - the voter's url has answered above the guard soleVoterJumpAnswers times in a row, as a sole
 //     voter must (jumpHeldLocked);
 //   - one of those answers was above every earlier one of the run, and came after the tip lost its
-//     voucher: the url is climbing now, not standing still above the tip;
+//     voucher: the url is climbing now. One that repeats a block, or that climbed and then stopped or
+//     went silent, stands still however far ahead it is, and of two urls that stand still nothing
+//     says which is right;
 //   - the block the pull-up would take (jumpTarget) is above the tip and within the bound
-//     (jumpBoundLocked).
+//     (jumpBoundLocked). A block past the bound never starts a run, so an absurd answer moves nothing.
+//
+// What this follows wrongly is a url that answers a wrong block within the bound and goes on climbing
+// for that wait while every other url stands still: the same picture as a healthy url beside frozen
+// ones. A majority is not overruled: two frozen urls that agree out of three keep the baseline, and
+// with it the tip.
 //
 // With several such voters it is the one with the lowest target, so that every climbing voter is at
 // or above the tip afterwards; equal targets go to the lower url, to keep the choice out of the map's
