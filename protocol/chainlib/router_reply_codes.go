@@ -23,7 +23,8 @@ import (
 // OUTCOME_UNKNOWN, NO_PROVIDER_ANSWER, NO_PROVIDERS and PROVIDER_UNAVAILABLE, and REQUEST_REFUSED for a
 // batch that holds a write and a request that needs an add-on no write in it needs. The reads of a
 // batch that holds such a write get the last four too, one per read
-// (ConvertToJsonRpcRouterBatchReply). ROUTER_FAULT and CLIENT_RATE_LIMITED are reserved for the
+// (ConvertToJsonRpcRouterBatchReply). REQUEST_REFUSED also answers a subscription method sent over
+// HTTP (ErrSubscriptionOverHTTP, MAG-5279). ROUTER_FAULT and CLIENT_RATE_LIMITED are reserved for the
 // router's other replies (MAG-5247): they keep their code, and no reply carries them yet.
 type RouterReplyCode struct {
 	Name string
@@ -33,7 +34,8 @@ type RouterReplyCode struct {
 var (
 	// RouterReplyRequestRefused: the router refused the request itself. It answers a batch that holds a
 	// write and a request that needs an add-on no write in it needs, refused before anything is sent
-	// (MAG-5953). The router's other refusals are the listener's own, with a code of their own: an
+	// (MAG-5953), and a subscription method sent over HTTP (MAG-5279), an HTTP 400 with no provider
+	// asked. The router's other refusals are the listener's own, with a code of their own: an
 	// unknown named provider is an HTTP 400
 	// with -32000 ("Selected provider is not configured"), a batch over the size limit a 429 with code
 	// 429, a batch the chain cannot take a 400 with -32600, a disabled method a 500 with -32000, and a

@@ -75,6 +75,8 @@ type failedRelayShape struct {
 // parse error). In order:
 //
 //   - the listener's own answer to an error it names (shape.requestError);
+//   - a subscription method sent over HTTP (subscriptionOverHTTPReply): a 400 with the router's
+//     REQUEST_REFUSED under the caller's id;
 //   - the router refused the request itself (refusedRequestMessage): a 400 with one fixed sentence,
 //     never err's text, in masked mode too;
 //   - an upstream answered, or none did (buildFailedRelayReply);
@@ -96,6 +98,9 @@ func failedRelayReplyOf(relayResult *common.RelayResult, err error, guid string,
 		if status, body, ok := shape.requestError(err); ok {
 			return failedRelayReply{status: status, body: body, listenerAnswer: true}
 		}
+	}
+	if reply, ok := subscriptionOverHTTPReply(err, guid, requestBody); ok {
+		return reply
 	}
 	errorBody := shape.errorBody
 	if shape.frameOnly {

@@ -1,0 +1,111 @@
+package rpcsmartrouter
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/magma-Devs/smart-router/protocol/chainlib"
+	"github.com/magma-Devs/smart-router/protocol/chainlibtest"
+	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
+	"github.com/magma-Devs/smart-router/protocol/relaycore"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
+	"github.com/magma-Devs/smart-router/utils"
+	"github.com/magma-Devs/smart-router/utils/rand"
+)
+
+// MAG-5279 end to end: a subscription method over HTTP is refused through the real JSON-RPC and
+// Tendermint RPC parsers, before the router's sender or any provider is reached.
+
+// providerRouterOn is threeProviderRouter's router for chainID on apiInterface, with one provider
+// whose requests are counted. It is for requests refused before any provider is asked.
+func providerRouterOn(t *testing.T, chainID, apiInterface string) (*RPCSmartRouterServer, *atomic.Int64) {
+	t.Helper()
+	ctx := context.Background()
+	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(ctx, chainID, apiInterface, noop, nil, "../../", nil)
+	if closeServer != nil {
+		t.Cleanup(closeServer)
+	}
+	require.NoError(t, err)
+
+	rpcEndpoint := &routersession.RPCEndpoint{ChainID: chainID, ApiInterface: apiInterface}
+	csm := routersession.NewConsumerSessionManager(rpcEndpoint, newScoringSpy(chainID), nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	hits := &atomic.Int64{}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x1"}`))
+	}))
+	t.Cleanup(upstream.Close)
+	connection, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstream.URL}, 5, "")
+	require.NoError(t, err)
+	endpoint := &routersession.Endpoint{NetworkAddress: upstream.URL, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}
+	provider := routersession.NewConsumerSessionWithProvider("node-a", []*routersession.Endpoint{endpoint}, 100000, 1, 1)
+	provider.StaticProvider = true
+	require.NoError(t, csm.UpdateAllProviders(1, map[uint64]*routersession.ConsumerSessionsWithProvider{0: provider}, nil))
+
+	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	require.NoError(t, err)
+	return &RPCSmartRouterServer{
+		listenEndpoint:             rpcEndpoint,
+		chainParser:                chainParser,
+		consistencyConfig:          relaycore.DefaultConsistencyValidationConfig(),
+		sessionManager:             csm,
+		rpcSmartRouterLogs:         logs,
+		smartRouterEndpointMetrics: metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{}),
+	}, hits
+}
+
+// Ticket test 4: a subscription method over HTTP is refused before any provider is asked, on
+// JSON-RPC (eth_subscribe, eth_unsubscribe over POST) and on Tendermint RPC (subscribe, unsubscribe,
+// unsubscribe_all over POST, and subscribe as a URI GET). A read over the same listener is still
+// relayed. Before, the request went to a provider, and any reply to a subscribe counted as a success.
+func TestSubscriptionOverHTTP_IsRefusedBeforeAnyProvider(t *testing.T) {
+	rand.InitRandomSeed()
+	for _, tc := range []struct {
+		name           string
+		chainID        string
+		apiInterface   string
+		url            string
+		body           string
+		connectionType string
+		refused        bool
+	}{
+		{"eth_subscribe over POST", "ETH1", spectypes.APIInterfaceJsonRPC, "", `{"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":["newHeads"]}`, http.MethodPost, true},
+		{"eth_unsubscribe over POST", "ETH1", spectypes.APIInterfaceJsonRPC, "", `{"jsonrpc":"2.0","id":"u","method":"eth_unsubscribe","params":["0x9cef478923ff08bf67fde6c64013158d"]}`, http.MethodPost, true},
+		{"Tendermint subscribe over POST", "COSMOSHUB", spectypes.APIInterfaceTendermintRPC, "", `{"jsonrpc":"2.0","id":1,"method":"subscribe","params":{"query":"tm.event='NewBlock'"}}`, "", true},
+		{"Tendermint unsubscribe over POST", "COSMOSHUB", spectypes.APIInterfaceTendermintRPC, "", `{"jsonrpc":"2.0","id":1,"method":"unsubscribe","params":{"query":"tm.event='NewBlock'"}}`, "", true},
+		{"Tendermint unsubscribe_all over POST", "COSMOSHUB", spectypes.APIInterfaceTendermintRPC, "", `{"jsonrpc":"2.0","id":1,"method":"unsubscribe_all","params":{}}`, "", true},
+		{"Tendermint subscribe as a URI GET", "COSMOSHUB", spectypes.APIInterfaceTendermintRPC, "subscribe?query=%22tm.event%3D%27NewBlock%27%22", "", "", true},
+
+		{"a read over the JSON-RPC listener is relayed", "ETH1", spectypes.APIInterfaceJsonRPC, "", `{"jsonrpc":"2.0","id":1,"method":"eth_chainId","params":[]}`, http.MethodPost, false},
+		{"a read over the Tendermint listener is relayed", "COSMOSHUB", spectypes.APIInterfaceTendermintRPC, "", `{"jsonrpc":"2.0","id":1,"method":"status","params":[]}`, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, hits := providerRouterOn(t, tc.chainID, tc.apiInterface)
+			ctx, cancel := context.WithTimeout(utils.WithUniqueIdentifier(context.Background(), 1), 10*time.Second)
+			defer cancel()
+			analytics := metrics.NewRelayAnalytics(relayEndNoCustomerID, tc.chainID, tc.apiInterface)
+
+			result, err := server.SendRelay(ctx, tc.url, tc.body, tc.connectionType, relayEndNoCustomerID, "", analytics, nil)
+
+			if !tc.refused {
+				require.NoError(t, err)
+				require.Equal(t, int64(1), hits.Load(), "setup: the listener relays a read")
+				return
+			}
+			require.True(t, errors.Is(err, chainlib.ErrSubscriptionOverHTTP), "refused: %v", err)
+			require.Nil(t, result)
+			require.Zero(t, hits.Load(), "no provider is asked")
+		})
+	}
+}
