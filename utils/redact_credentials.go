@@ -15,12 +15,17 @@ import (
 // ("type.googleapis.com/google.rpc.ErrorInfo"), neither of which has a scheme, and a help link's
 // path. Meant for the structured details a node attaches to its answer (gRPC status details,
 // MAG-5129); a message or a body keeps RedactSecrets.
+//
+// It reads a url's query as RedactSecrets reads it in a text with no value in escaped quotes
+// (rawURLInText): such a value ends the url, and what follows is read as text. Read whole, the value
+// can pair the raw quotes after it differently, and a parameter after them would fall outside every
+// url, so RedactCredentials, which reads a text once, does not read it whole.
 func RedactCredentials(s string) string {
 	s = configuredSecrets.Load().replace(s)
 	if !strings.Contains(s, "://") {
 		return s
 	}
-	return urlInText.ReplaceAllStringFunc(s, redactURLCredentials)
+	return rawURLInText.ReplaceAllStringFunc(s, redactURLCredentials)
 }
 
 // RedactCredentialsBytes is RedactCredentials for bytes. It returns b itself when there is nothing

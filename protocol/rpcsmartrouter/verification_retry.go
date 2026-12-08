@@ -32,8 +32,8 @@ const (
 var VerificationRetryDelay = defaultVerificationRetryDelay
 
 // VerificationRetryMaxDelay caps the doubling (--verification-retry-max-delay). The
-// epoch re-verifier passes at the same cadence by default, and a pass of either counts
-// as an attempt, so at the cap a failing check is re-run about once an epoch.
+// periodic re-verifier passes at the same cadence by default, and a pass of either counts
+// as an attempt, so at the cap a failing check is re-run about once an interval.
 var VerificationRetryMaxDelay = defaultVerificationRetryMaxDelay
 
 // verificationRetryDelayFor is the wait after the attempts-th pass in a row that found a
@@ -484,8 +484,9 @@ func heldOffUntil(registry *holdoff.Registry, p *routersession.RPCStaticProvider
 // request holds only its own provider's retry, up to the check deadline. A provider has
 // one retry in flight at most: a check of it that comes due meanwhile waits for that one
 // to end. At most SpecReVerifyConcurrency of the chain's retries probe at once, as in the
-// batches they replace, and each still waits for an epoch pass in flight on the chain
-// (lockBetweenEpochPasses). A dark pass starts a whole retry of each provider out of the
+// batches they replace, so retries whose upstreams hold the request delay the others
+// only once they hold every slot. Each still waits for a full pass in flight on the chain
+// (lockBetweenFullPasses). A dark pass starts a whole retry of each provider out of the
 // pairing the same way, but of none whose retry is in flight, and the next one starts
 // once they have all ended, as when the loop ran the pass itself.
 //
@@ -515,7 +516,7 @@ func (rpsr *RPCSmartRouter) runVerificationRetries(
 	defer retries.Wait()
 	// start runs one provider's retry of its checks in due, its whole pass when due names
 	// none: out of the pairing, in it, or both one after the other, as the batch did for a
-	// provider an epoch pass moved between the two lists while the loop read them.
+	// provider a full pass moved between the two lists while the loop read them.
 	start := func(tier reverifyTier, p *routersession.RPCStaticProviderEndpoint, outOfPairing, paired bool, due dueChecks, countAttempt bool) {
 		only := dueChecks{tier: {p.Name: due[tier][p.Name]}}
 		static, backup := []*routersession.RPCStaticProviderEndpoint{p}, []*routersession.RPCStaticProviderEndpoint(nil)
@@ -739,16 +740,16 @@ func (rpsr *RPCSmartRouter) pairedProvidersOf(chainKey string, due dueChecks) (s
 
 // retryPaired re-verifies providers that serve with something failing — a refused
 // service or url, a url on its first strike, a failed pass under the demote grace — and
-// applies the verdicts as the epoch pass does, without waiting for it. Each provider
+// applies the verdicts as the full pass does, without waiting for it. Each provider
 // re-runs only its checks in due, and keeps its other verdicts. The probes run
-// without the router lock, as the epoch pass's do: at a retry's cadence holding it
+// without the router lock, as the full pass's do: at a retry's cadence holding it
 // would stall every chain behind one provider's timeout. The verdicts are
 // applied under it (decideReverification), and the pairing is pushed only when it moved:
-// UpdateAllProviders resets the session manager's per-epoch state. A retry waits for an
-// epoch pass in flight on the chain, and drops its verdicts when one starts while it
-// probes (lockBetweenEpochPasses).
+// UpdateAllProviders resets the session manager's per-epoch state. A retry waits for a
+// full pass in flight on the chain, and drops its verdicts when one starts while it
+// probes (lockBetweenFullPasses).
 func (rpsr *RPCSmartRouter) retryPaired(ctx context.Context, chainKey string, static, backup []*routersession.RPCStaticProviderEndpoint, due dueChecks) {
-	passes, ok := rpsr.lockBetweenEpochPasses(ctx, chainKey)
+	passes, ok := rpsr.lockBetweenFullPasses(ctx, chainKey)
 	if !ok {
 		return
 	}
@@ -766,15 +767,15 @@ func (rpsr *RPCSmartRouter) retryPaired(ctx context.Context, chainKey string, st
 	probedBackup := probeReverification(reverifyCtx, inputs, backup, due.of(reverifyTierBackup), lastBackup)
 
 	rpsr.mu.Lock()
-	if inputs.epochPassSince(passes) {
+	if ctx.Err() != nil || inputs.fullPassSince(passes) {
 		rpsr.mu.Unlock()
 		return
 	}
-	epoch := rpsr.epochTimer.GetCurrentEpoch()
+	epoch := rpsr.servingEpochLocked(chainKey)
 	nextStatic, demotedStatic, promotedStatic := decideReverification(inputs, rpsr.providerSessions[chainKey], reverifyTierStatic, epoch, probedStatic, true)
 	nextBackup, demotedBackup, promotedBackup := decideReverification(inputs, rpsr.backupProviderSessions[chainKey], reverifyTierBackup, epoch, probedBackup, true)
-	// A provider the epoch demoted after the loop listed it as paired is promoted here when
-	// its retry passes, and leaves the failed list as an epoch promotion does.
+	// A provider a full pass demoted after the loop listed it as paired is promoted here
+	// when its retry passes, and leaves the failed list as a full-pass promotion does.
 	pruneRestoredFromFailed(rpsr.failedStaticProviders, chainKey, nameSet(promotedStatic))
 	pruneRestoredFromFailed(rpsr.failedBackupProviders, chainKey, nameSet(promotedBackup))
 	queueDemoted(&rpsr.failedStaticProviders, chainKey, inputs.configuredStatic, demotedStatic, promotedStatic)
@@ -807,23 +808,27 @@ func (inputs *chainReverifyInputs) lastPassesOf(tier reverifyTier, providers []*
 	return passes
 }
 
-// lockBetweenEpochPasses takes rpsr.mu once no epoch pass is in flight on the chain, and
+// lockBetweenFullPasses takes rpsr.mu once no full pass is in flight on the chain, and
 // returns with it held and the count of passes started so far. A retry reads the
 // verdicts it keeps under that hold, so it keeps the pass's, as it did when the pass held
 // the lock across its probes (MAG-5318), and compares the count when it applies its own
-// (epochPassSince). Only the chain's retries wait: the debug routes and the pass itself
+// (fullPassSince). Only the chain's retries wait: the debug routes and the pass itself
 // wait on no probe. ok is false, and the lock not held, when ctx ends first.
-func (rpsr *RPCSmartRouter) lockBetweenEpochPasses(ctx context.Context, chainKey string) (passes uint64, ok bool) {
+func (rpsr *RPCSmartRouter) lockBetweenFullPasses(ctx context.Context, chainKey string) (passes uint64, ok bool) {
 	for {
 		rpsr.mu.Lock()
+		if ctx.Err() != nil {
+			rpsr.mu.Unlock()
+			return 0, false
+		}
 		inputs := rpsr.reverifyInputs[chainKey]
-		if inputs == nil || inputs.epochPassDone == nil {
+		if inputs == nil || inputs.fullPassDone == nil {
 			if inputs != nil {
-				passes = inputs.epochPasses
+				passes = inputs.fullPasses
 			}
 			return passes, true
 		}
-		done := inputs.epochPassDone
+		done := inputs.fullPassDone
 		rpsr.mu.Unlock()
 		select {
 		case <-done:
@@ -923,12 +928,24 @@ func (rpsr *RPCSmartRouter) retryOutOfPairing(
 		utils.LogAttr("failedBackup", len(backup)),
 	)
 	reverifyCtx := common.WithErrorSource(ctx, common.ErrorSourceReverify)
-	recoveredStatic, _ := rpsr.revalidateTier(reverifyCtx, static, chainParser, rpcEndpoint, reverifyTierStatic, due.of(reverifyTierStatic), countAttempt)
-	recoveredBackup, _ := rpsr.revalidateTier(reverifyCtx, backup, chainParser, rpcEndpoint, reverifyTierBackup, due.of(reverifyTierBackup), countAttempt)
-	rpsr.readmitRecoveredProviders(chainKey, rpcEndpoint, convertProvidersToSessions, recoveredStatic, recoveredBackup)
+	primary := rpsr.probeFailedTier(reverifyCtx, static, chainParser, rpcEndpoint, reverifyTierStatic, due.of(reverifyTierStatic))
+	standby := rpsr.probeFailedTier(reverifyCtx, backup, chainParser, rpcEndpoint, reverifyTierBackup, due.of(reverifyTierBackup))
+	rpsr.mu.Lock()
+	if ctx.Err() != nil {
+		rpsr.mu.Unlock()
+		return
+	}
+	inputs := rpsr.reverifyInputs[chainKey]
+	recoveredStatic, _ := primary.applyLocked(inputs, rpcEndpoint, reverifyTierStatic, countAttempt)
+	recoveredBackup, _ := standby.applyLocked(inputs, rpcEndpoint, reverifyTierBackup, countAttempt)
+	after := rpsr.readmitRecoveredProvidersLocked(chainKey, rpcEndpoint, convertProvidersToSessions, recoveredStatic, recoveredBackup)
+	rpsr.mu.Unlock()
+	if after != nil {
+		after()
+	}
 }
 
-// queueDemoted adds the providers an epoch pass demoted to a chain's failed list. A
+// queueDemoted adds the providers a full pass demoted to a chain's failed list. A
 // session the pass rebuilt is in demoted too, and in promoted: it is not out.
 func queueDemoted(
 	failedByChain *map[string][]*routersession.RPCStaticProviderEndpoint,

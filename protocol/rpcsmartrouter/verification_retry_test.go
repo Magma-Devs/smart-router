@@ -207,7 +207,7 @@ func TestUpdateEpoch_ADemotedProviderJoinsTheRetryLoop(t *testing.T) {
 	}
 	rpsr.reverifyInputs = map[string]*chainReverifyInputs{chainKey: inputs}
 
-	rpsr.updateEpoch(context.Background(), 2)
+	rpsr.verifyAndUpdateEpochForTest(context.Background(), 2)
 	require.Len(t, rpsr.providerSessions[chainKey], 1, "flaky demoted")
 	require.Equal(t, []string{"flaky"}, providerNames(rpsr.failedStaticProviders[chainKey]), "it waits in the failed list for its retry")
 	_, pending := inputs.retries.next()
@@ -375,4 +375,28 @@ func TestRetryOutOfPairing_AtInfoWritesTheRecoveryOnly(t *testing.T) {
 	require.NotContains(t, logs, "Retrying failed providers")
 	require.Contains(t, logs, "retry: provider verification still failing", "a provider still out keeps its warn/error count")
 	require.NotContains(t, logs, "[+] provider re-registered successfully")
+}
+
+func (rpsr *RPCSmartRouter) revalidateTier(
+	ctx context.Context,
+	failed []*routersession.RPCStaticProviderEndpoint,
+	chainParser chainlib.ChainParser,
+	rpcEndpoint *routersession.RPCEndpoint,
+	tier reverifyTier,
+	only map[string][]chainlib.CheckID,
+	countAttempt bool,
+) (recovered, stillFailed []*routersession.RPCStaticProviderEndpoint) {
+	batch := rpsr.probeFailedTier(ctx, failed, chainParser, rpcEndpoint, tier, only)
+	rpsr.mu.Lock()
+	defer rpsr.mu.Unlock()
+	return batch.applyLocked(rpsr.reverifyInputs[rpcEndpoint.Key()], rpcEndpoint, tier, countAttempt)
+}
+
+func (rpsr *RPCSmartRouter) readmitRecoveredProviders(key string, endpoint *routersession.RPCEndpoint, convert func([]*routersession.RPCStaticProviderEndpoint) map[uint64]*routersession.ConsumerSessionsWithProvider, primary, backup []*routersession.RPCStaticProviderEndpoint) {
+	rpsr.mu.Lock()
+	after := rpsr.readmitRecoveredProvidersLocked(key, endpoint, convert, primary, backup)
+	rpsr.mu.Unlock()
+	if after != nil {
+		after()
+	}
 }
