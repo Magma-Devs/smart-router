@@ -283,6 +283,8 @@ type DirectWSSubscriptionManager struct {
 
 	// Dependencies
 	metricsManager metrics.ConsumerMetricsManagerInf
+	// connObservers is what is told about the connections of each provider's pools (SetConnObservers).
+	connObservers  func(providerName string, secure bool) common.UpstreamConnObserver
 	connectionType string
 	chainID        string
 	apiInterface   string
@@ -388,6 +390,12 @@ func NewDirectWSSubscriptionManager(
 // for the upstream a subscription request went to.
 func (dwsm *DirectWSSubscriptionManager) SetEndpointNames(names map[string]string) {
 	dwsm.endpointNames.set(names)
+}
+
+// SetConnObservers gives the manager what is told about the connections its pools open, by provider
+// name and whether the url uses TLS. Call it before the manager serves.
+func (dwsm *DirectWSSubscriptionManager) SetConnObservers(observers func(providerName string, secure bool) common.UpstreamConnObserver) {
+	dwsm.connObservers = observers
 }
 
 // SetErrorFrameReporter gives the manager what writes the relay_end of an error frame a node sends
@@ -704,6 +712,9 @@ func (dwsm *DirectWSSubscriptionManager) GetOrCreatePool(nodeUrl *common.NodeUrl
 	if !exists {
 		pool = NewUpstreamWSPoolWithConfig(nodeUrl, dwsm.config)
 		pool.nameAs(dwsm.endpointNames.name(nodeUrl.Url), dwsm.endpointNames.logName(nodeUrl.Url))
+		if dwsm.connObservers != nil {
+			pool.observer = dwsm.connObservers(pool.nodeName, strings.HasPrefix(strings.ToLower(nodeUrl.Url), "wss:"))
+		}
 		pool.departed = dwsm.departs(nodeUrl.Url)
 		// An XRP Ledger node's pushes name no subscription, so each subscription takes a
 		// connection of its own (see rippledConvention).

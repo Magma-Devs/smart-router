@@ -131,6 +131,56 @@
       "notes": ""
     },
     {
+      "name": "rpc_endpoint_connection_failures_total",
+      "type": "counter",
+      "help": "Connections to this RPC endpoint that failed to open, by transport and the stage that failed: dial (name lookup and TCP connect), tls, or handshake (the WebSocket upgrade, or gRPC's HTTP/2 preface). A connection the router gave up on is not counted.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "endpoint_id",
+        "transport",
+        "stage"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "rpc_endpoint_connection_setup_milliseconds",
+      "type": "histogram",
+      "help": "How long opening a connection to this RPC endpoint took in milliseconds, by transport and stage: dial (name lookup and TCP connect) or tls (the TLS handshake). Only a stage that succeeded is observed.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "endpoint_id",
+        "transport",
+        "stage"
+      ],
+      "unit": "milliseconds",
+      "unitless": "",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "rpc_endpoint_connections_opened_total",
+      "type": "counter",
+      "help": "Connections the router opened to this RPC endpoint, by transport (http, websocket, grpc), each counted once its TCP connect is done, and its TLS handshake where the url uses TLS.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "endpoint_id",
+        "transport"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
       "name": "rpc_endpoint_end_to_end_latency_milliseconds",
       "type": "histogram",
       "help": "Distribution of end-to-end relay latency for this RPC endpoint by function in milliseconds. Use histogram_quantile() for percentiles.",
@@ -200,6 +250,22 @@
         "spec",
         "apiInterface",
         "endpoint_id"
+      ],
+      "unit": "",
+      "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "rpc_endpoint_http_requests_total",
+      "type": "counter",
+      "help": "HTTP requests the router sent to this RPC endpoint, relays and its own block polls alike, by the connection each was sent on: new (the request waited for it to open) or reused (it was open already).",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "endpoint_id",
+        "connection"
       ],
       "unit": "",
       "unitless": "count",
@@ -1229,6 +1295,21 @@
       "notes": ""
     },
     {
+      "name": "smartrouter_own_latency_milliseconds",
+      "type": "histogram",
+      "help": "The part of each client request's time that is the router's own in milliseconds: its time without the time at least one provider was being waited on. By what served the reply: provider, cache, or none when no reply was served.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "served_from"
+      ],
+      "unit": "milliseconds",
+      "unitless": "",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
       "name": "smartrouter_protocol_version",
       "type": "gauge",
       "help": "Protocol version of the RPC smart router encoded as major*1e6+minor*1e3+patch.",
@@ -1306,6 +1387,64 @@
       ],
       "unit": "",
       "unitless": "count",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_reply_bytes_total",
+      "type": "counter",
+      "help": "Bytes of reply bodies served to client requests, by method: the sum of smartrouter_reply_size_bytes, split by method.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "method"
+      ],
+      "unit": "bytes",
+      "unitless": "",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_reply_size_bytes",
+      "type": "histogram",
+      "help": "Body size in bytes of each reply served to a client request, from a provider or the cache, before it is compressed for the client.",
+      "labels": [
+        "spec",
+        "apiInterface"
+      ],
+      "unit": "bytes",
+      "unitless": "",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_request_bytes_total",
+      "type": "counter",
+      "help": "Bytes of client request bodies, by method: the sum of smartrouter_request_size_bytes, split by method.",
+      "labels": [
+        "spec",
+        "apiInterface",
+        "method"
+      ],
+      "unit": "bytes",
+      "unitless": "",
+      "component": "router",
+      "requires": "",
+      "notes": ""
+    },
+    {
+      "name": "smartrouter_request_size_bytes",
+      "type": "histogram",
+      "help": "Body size in bytes of each client request the router parsed, a batch as one.",
+      "labels": [
+        "spec",
+        "apiInterface"
+      ],
+      "unit": "bytes",
+      "unitless": "",
       "component": "router",
       "requires": "",
       "notes": ""

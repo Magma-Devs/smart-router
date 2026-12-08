@@ -20,8 +20,10 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -67,14 +69,24 @@ func (e wsHandshakeError) Unwrap() error {
 }
 
 // DialWebsocketWithDialer creates a new RPC client that communicates with a JSON-RPC server
-// that is listening on the given endpoint using the provided dialer.
+// that is listening on the given endpoint using the provided dialer. An observer on ctx
+// (common.WithUpstreamConnObserver) is told about this connection and about each one the client
+// reconnects with.
 func DialWebsocketWithDialer(ctx context.Context, endpoint string, dialer websocket.Dialer, headers map[string]string) (*Client, error) {
 	endpoint, header, err := wsClientHeaders(endpoint, headers)
 	if err != nil {
 		return nil, err
 	}
+	observer := common.UpstreamConnObserverFrom(ctx)
+	if observer != nil && dialer.NetDialContext == nil && dialer.NetDial == nil {
+		// The dial the websocket package makes by itself, reported.
+		dialer.NetDialContext = common.ObservedDial((&net.Dialer{}).DialContext)
+	}
+	secure := strings.HasPrefix(strings.ToLower(endpoint), "wss:")
 	return newClient(ctx, func(ctx context.Context) (ServerCodec, error) {
+		ctx, dialed := common.TraceWebSocketDial(ctx, observer, secure)
 		conn, resp, err := dialer.DialContext(ctx, endpoint, header) //nolint:bodyclose // gorilla/websocket documents the handshake-failure response as one the caller must not close
+		dialed(err)
 		if err != nil {
 			hErr := wsHandshakeError{err: err}
 			if resp != nil {

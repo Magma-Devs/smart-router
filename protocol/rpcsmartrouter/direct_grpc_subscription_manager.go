@@ -158,8 +158,10 @@ type DirectGRPCSubscriptionManager struct {
 
 	// Dependencies
 	metricsManager metrics.ConsumerMetricsManagerInf
-	chainID        string
-	apiInterface   string
+	// connObservers is what is told about the connections of each provider's pools (SetConnObservers).
+	connObservers func(providerName string) common.UpstreamConnObserver
+	chainID       string
+	apiInterface  string
 
 	// Upstream endpoint tiers, the optimizer, sticky sessions and endpoint selection, shared
 	// with the WebSocket manager. The sticky entry is written in createNewSubscription only
@@ -263,6 +265,12 @@ func (dgm *DirectGRPCSubscriptionManager) SetChainDescriptors(chain *routersessi
 // for the upstream a stream went to.
 func (dgm *DirectGRPCSubscriptionManager) SetEndpointNames(names map[string]string) {
 	dgm.endpointNames.set(names)
+}
+
+// SetConnObservers gives the manager what is told about the connections its pools open, by provider
+// name. Call it before the manager serves.
+func (dgm *DirectGRPCSubscriptionManager) SetConnObservers(observers func(providerName string) common.UpstreamConnObserver) {
+	dgm.connObservers = observers
 }
 
 // SetEndpoints replaces both tiers with the currently-serving gRPC endpoints and reports
@@ -1462,6 +1470,9 @@ func (dgm *DirectGRPCSubscriptionManager) getOrCreatePool(endpoint *common.NodeU
 
 	pool = NewUpstreamGRPCPoolWithConfig(endpoint, dgm.config)
 	pool.nameAs(dgm.endpointNames.name(endpoint.Url), dgm.endpointNames.logName(endpoint.Url))
+	if dgm.connObservers != nil {
+		pool.observer = dgm.connObservers(pool.nodeName)
+	}
 	// A pool reads the chain's definitions and adds none: its url may be one verification holds out
 	// of rotation, and an admitted url's own connection shares its node's (MAG-5134).
 	pool.descriptors.resolver.SetChainDescriptors(dgm.chainDescriptors.For(endpoint.GrpcConfig), false)
