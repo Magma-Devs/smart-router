@@ -101,8 +101,11 @@ func TestTendermintErrorFrameScoresNoFailureAgainstTheURL(t *testing.T) {
 		verdict string
 	}{
 		{
+			// CometBFT's own cancel, as rpc/core/events.go sends it: RPCServerError's -32000 "Server
+			// error", with the reason in data (the cancel helper in
+			// direct_ws_subscription_node_cancel_test.go sends the same shape).
 			name:    "CometBFT cancels the subscription",
-			frame:   &rpcclient.JsonError{Code: -32000, Message: "subscription was cancelled (reason: CometBFT exited)"},
+			frame:   &rpcclient.JsonError{Code: -32000, Message: "Server error", Data: "subscription was canceled (reason: CometBFT exited)"},
 			verdict: "UNKNOWN_ERROR",
 		},
 		{
@@ -139,6 +142,9 @@ func TestTendermintErrorFrameScoresNoFailureAgainstTheURL(t *testing.T) {
 			manager.lock.Lock()
 			manager.activeSubscriptions[hp] = activeSub
 			manager.lock.Unlock()
+			// As StartSubscription counts it: the listener's cleanup retires the subscription and
+			// takes it back off the count.
+			manager.totalSubscriptions.Add(1)
 
 			errCh := make(chan error, 1)
 			errCh <- tc.frame
@@ -154,7 +160,11 @@ func TestTendermintErrorFrameScoresNoFailureAgainstTheURL(t *testing.T) {
 			}
 			require.Len(t, counted(), 1, "the frame is counted once")
 			require.Equal(t, tc.verdict, counted()[0].name)
-			require.Empty(t, optimizer.snapshotFailures(), "the error frame scores no failure against the url")
+			require.Equal(t, int64(0), manager.totalSubscriptions.Load(), "the frame ended the subscription")
+			// The upstream teardown the cleanup starts runs on a goroutine of its own, so the url's
+			// health is watched for a while, as in the jsonrpc test, not read once.
+			require.Never(t, func() bool { return len(optimizer.snapshotFailures()) > 0 }, 300*time.Millisecond, 10*time.Millisecond,
+				"the error frame scores no failure against the url")
 		})
 	}
 }
