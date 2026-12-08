@@ -384,12 +384,12 @@ func xrplMessageStartsWith(alternatives ...string) ErrorMatcher {
 // chainErrorMappings, so ClassifyError reads it lock-free.
 var chainInterfaceErrorMappings = map[ChainFamily]map[TransportType][]errorMapping{
 	ChainFamilySubstrate: {TransportREST: sidecarRESTRows},
-	ChainFamilyCosmosSDK: {TransportREST: cosmosGatewayRESTRows},
+	ChainFamilyCosmosSDK: {TransportREST: slices.Concat(cometBFTRelayedRequestRESTRows, cosmosGatewayRESTRows)},
 	// EOS imports ETH1 for its EVM and serves nodeos on REST. CANTO imports ETH1 first, so it is EVM
 	// too, and its REST interface is the Cosmos gRPC-gateway it takes from COSMOSSDK.
-	ChainFamilyEVM:        {TransportREST: slices.Concat(nodeosRESTRows, cosmosGatewayRESTRows)},
+	ChainFamilyEVM:        {TransportREST: slices.Concat(cometBFTRelayedRequestRESTRows, nodeosRESTRows, cosmosGatewayRESTRows)},
 	ChainFamilyMultiversX: {TransportREST: multiversXRESTRows},
-	ChainFamilyUnknown:    {TransportREST: slices.Concat(sidecarRESTRows, cosmosGatewayRESTRows, nodeosRESTRows, multiversXRESTRows)},
+	ChainFamilyUnknown:    {TransportREST: slices.Concat(cometBFTRelayedRequestRESTRows, sidecarRESTRows, cosmosGatewayRESTRows, nodeosRESTRows, multiversXRESTRows)},
 }
 
 // sidecarRESTRows is what the Substrate API Sidecar writes in its error body. Its beyond-head
@@ -420,10 +420,10 @@ var multiversXRESTRows = []errorMapping{
 
 // cosmosGatewayRESTRows is what the Cosmos SDK's gRPC-gateway, a Cosmos chain's REST interface,
 // writes in its error body. Its beyond-head sentence is read at the start of the message, where the
-// gateway writes it (restNodeSentence). CometBFT's answer to a query GetTxsEvent hands on comes first
-// (cometBFTRelayedRequestRESTRows): it may quote the query, which the rows after it could read. The
-// chain family's own rows run before this list (ClassifyErrorIn's step 1).
-var cosmosGatewayRESTRows = slices.Concat(cometBFTRelayedRequestRESTRows, []errorMapping{
+// gateway writes it (restNodeSentence). CometBFT's answer to a query GetTxsEvent hands on is read
+// ahead of this list (cometBFTRelayedRequestRESTRows): it may quote the query, which these rows could
+// read.
+var cosmosGatewayRESTRows = slices.Concat([]errorMapping{
 	{restNodeSentence("requested block height is bigger then the chain length"), RouterErrorChainBlockNotFound}, // 400
 	{CodeAndMessage(500, "is not available, lowest height"), RouterErrorChainStatePruned},                       // pruned height
 	{CodeAndMessage(500, "decoding bech32 failed"), RouterErrorUserInvalidParams},                               // malformed address

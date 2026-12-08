@@ -690,6 +690,26 @@ func TestTheGenericRESTTableOpensWithTheRefusalRowsStep1bRuns(t *testing.T) {
 	}
 }
 
+// CometBFT's answer to a query GetTxsEvent hands on may quote the query (cometBFTRelayedRequestRESTRows),
+// so on every chain that reads it no REST chain row reads the quote: an answer whose quoted query holds
+// any REST chain row's words keeps its verdict, the caller's, and is not asked again. On a chain with no
+// family that holds for the Sidecar's and MultiversX's rows too, which read words anywhere in a 500's
+// message.
+func TestRESTChainRowsLeaveAGetTxsEventAnswerToItsRows(t *testing.T) {
+	for _, family := range []ChainFamily{ChainFamilyCosmosSDK, ChainFamilyEVM, ChainFamilyUnknown} {
+		for owner, transports := range chainInterfaceErrorMappings {
+			for i, row := range transports[TransportREST] {
+				text, _, ok := rowSample(row.Matcher)
+				require.True(t, ok, "%s REST chain row %d (%+v): no sample text for its matcher; teach rowSample its kind", owner, i, row.Matcher)
+				answer := "failed to search for txs: compile tx.memo = '" + text + "': invalid op/arg combination (=, string)"
+				got := ClassifyError(nil, family, TransportREST, 500, answer)
+				require.Same(t, RouterErrorUserInvalidParams, got, "%s: an answer quoting %s REST chain row %d's text %q", family, owner, i, text)
+				require.False(t, got.Retryable, "%s: %q", family, answer)
+			}
+		}
+	}
+}
+
 // nodeos writes one fixed message for an unknown block, so the row reads that message whole, in any
 // case, where restNodeSentence reads a node's sentence, and under the 400 nodeos sends with it. A 400
 // whose message holds the words inside other text is not nodeos's and keeps the generic 400's verdict,

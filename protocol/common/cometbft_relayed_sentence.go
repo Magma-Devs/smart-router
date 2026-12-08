@@ -69,10 +69,12 @@ var cometBFTRelayedRESTRows = []errorMapping{
 // cometBFTRelayedRequestRESTRows read tx_search's answer to the query as the caller sent it, which
 // GetTxsEvent hands on as well (the cometBFTRequestSentences it can carry, throughGetTxsEvent), under
 // the gateway's 500. The verdict is the Tendermint RPC rows': the caller's, on every node
-// (USER_INVALID_PARAMS). Such an answer may quote the query, so these rows open the Cosmos gateway's
-// REST rows (cosmosGatewayRESTRows), ahead of its rows and of the generic REST rows that read words
-// anywhere in a message. The chain family's own rows still run before them (ClassifyErrorIn's step 1),
-// and a word in the quote can match one of those.
+// (USER_INVALID_PARAMS). Such an answer may quote the query, so these rows open the REST list of every
+// family that reads the gateway's rows (chainInterfaceErrorMappings): ahead of the gateway's own rows
+// (cosmosGatewayRESTRows), of the other node softwares' rows a chain with no family reads (the
+// Sidecar's and MultiversX's read words anywhere in a 500's message), and of the generic REST rows. The
+// chain family's own rows still run before them (ClassifyErrorIn's step 1), and a word in the quote can
+// match one of those.
 //
 // The gRPC table has no such rows: the answer under Internal (13) keeps Internal's verdict. The results
 // manager classifies a gRPC reply by the router's JSON for the status, where a row anchored on the
