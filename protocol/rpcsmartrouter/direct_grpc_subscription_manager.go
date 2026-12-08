@@ -826,7 +826,7 @@ func (dgm *DirectGRPCSubscriptionManager) createUpstreamStream(
 
 	if len(requestData) > 0 {
 		// Detect format and parse request data. A request the method's input message does not read
-		// is the client's to fix, and the client is told so (chainlib.grpcSubscriptionStartStatus).
+		// is the client's to fix, and the client is told so (chainlib.grpcSubscriptionStartReply).
 		// A JSON field the input message does not have is skipped, as the single-reply path's
 		// conversion skips it (routersession parseInputMessage), so a body that path accepts is not
 		// refused here. The parser's error is kept as text only, so errors.Is finds no transport

@@ -9,22 +9,29 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 )
 
-// RouterReplyCode is one of the router's own errors on JSON-RPC and Tendermint RPC: its name, which
-// the reply carries in error.data.router_error, and its JSON-RPC code. A read's compact object in a
-// batch that holds a write carries both too (ConvertToJsonRpcRouterBatchReply): a node can send a
-// code of this range for an error of its own, which the name tells apart.
+// RouterReplyCode is one of the router's own errors: its name, which the reply carries in
+// error.data.router_error, and its JSON-RPC code. A read's compact object in a batch that holds a
+// write carries both too (ConvertToJsonRpcRouterBatchReply): a node can send a code of this range
+// for an error of its own, which the name tells apart.
 //
 // The codes are the router's own (MAG-5247 Step 1, published with MAG-5232): one fixed code per
 // router error, inside -32090 to -32099. Never -32000, which clients read as a node's error, and
 // never Tendermint's 555. They are published: a client may key on them, so a code never changes
 // meaning and a new router error takes the next free code.
 //
-// Five are sent today, on a JSON-RPC or Tendermint RPC write that no provider served:
+// On JSON-RPC and Tendermint RPC, five are sent today, on a write that no provider served:
 // OUTCOME_UNKNOWN, NO_PROVIDER_ANSWER, NO_PROVIDERS and PROVIDER_UNAVAILABLE, and REQUEST_REFUSED for a
 // batch that holds a write and a request that needs an add-on no write in it needs. The reads of a
 // batch that holds such a write get the last four too, one per read
-// (ConvertToJsonRpcRouterBatchReply). ROUTER_FAULT and CLIENT_RATE_LIMITED are reserved for the
-// router's other replies (MAG-5247): they keep their code, and no reply carries them yet.
+// (ConvertToJsonRpcRouterBatchReply). ROUTER_FAULT and CLIENT_RATE_LIMITED are reserved there for the
+// router's other replies (MAG-5247): they keep their code.
+//
+// On gRPC the router's replies to a call (a unary call, a server stream that cannot start) carry
+// one, by name, in the Router-Error trailer and as the reason of a google.rpc.ErrorInfo detail
+// (grpcRouterReply, MAG-5131): all but CLIENT_RATE_LIMITED, which is not sent, since gRPC has no
+// per-client limit. An open server stream the router ends itself, masked builds' fallback reply and
+// the health service's NOT_FOUND for an unknown service name carry none (grpcproxy.RouterReplyError
+// lists them). The numeric code does not travel there.
 type RouterReplyCode struct {
 	Name string
 	Code int
@@ -37,16 +44,20 @@ var (
 	// unknown named provider is an HTTP 400
 	// with -32000 ("Selected provider is not configured"), a batch over the size limit a 429 with code
 	// 429, a batch the chain cannot take a 400 with -32600, a disabled method a 500 with -32000, and a
-	// method the spec does not declare -32601.
+	// method the spec does not declare -32601. On gRPC it names every refusal the listener makes
+	// itself (MAG-5131).
 	RouterReplyRequestRefused = RouterReplyCode{Name: "REQUEST_REFUSED", Code: -32090}
 	// RouterReplyProviderUnavailable: the provider the request named cannot be asked.
 	RouterReplyProviderUnavailable = RouterReplyCode{Name: "PROVIDER_UNAVAILABLE", Code: -32091}
 	// RouterReplyNoProviders: no provider can serve the request.
 	RouterReplyNoProviders = RouterReplyCode{Name: "NO_PROVIDERS", Code: -32092}
-	// RouterReplyNoProviderAnswer: the request was sent and no provider answered it.
+	// RouterReplyNoProviderAnswer: the request was sent and no provider answered it, or the request's
+	// time ran out before an attempt came back.
 	RouterReplyNoProviderAnswer = RouterReplyCode{Name: "NO_PROVIDER_ANSWER", Code: -32093}
-	// RouterReplyRouterFault: the router itself failed. Reserved; only ConvertToJsonRpcRouterError's
-	// own fallback, for a reply it could not encode, uses the code.
+	// RouterReplyRouterFault: the router itself failed. On JSON-RPC and Tendermint RPC it is reserved:
+	// only ConvertToJsonRpcRouterError's own fallback, for a reply it could not encode, uses the code.
+	// On gRPC it answers the router's own failure, and a read that failed for a reason no other router
+	// error names (MAG-5131).
 	RouterReplyRouterFault = RouterReplyCode{Name: "ROUTER_FAULT", Code: -32094}
 	// RouterReplyClientRateLimited: the caller is over the router's own rate limit. Reserved.
 	RouterReplyClientRateLimited = RouterReplyCode{Name: "CLIENT_RATE_LIMITED", Code: -32095}
