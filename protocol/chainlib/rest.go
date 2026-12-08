@@ -407,7 +407,7 @@ func (rcp *RestChainProxy) SendNodeMsg(ctx context.Context, chainMessage ChainMe
 	connectCtx, cancel := rcp.CapTimeoutForSend(ctx, chainMessage)
 	defer cancel()
 	// A check follows redirects as a relay of the same request does (MAG-5254): a read's to the url's
-	// own site only, a write's never.
+	// own site only, a write's to its own site's 307 or 308 only.
 	connectCtx = routersession.WithRedirectPolicy(connectCtx, routersession.RESTRedirects(nodeMessage.IsRead()), rcp.NodeUrl.AuthConfig.AuthQuery)
 
 	req, err := http.NewRequestWithContext(connectCtx, connectionTypeSlected, rcp.NodeUrl.AuthConfig.AddAuthPath(urlPath), msgBuffer)

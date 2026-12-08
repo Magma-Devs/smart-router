@@ -440,8 +440,8 @@ var (
 	// is missing. Every request to it fails the same way until the config is fixed, so it is the
 	// endpoint's fault: retried and blamed. On REST a 404 names a missing record instead
 	// (NODE_DATA_NOT_HELD), and only a redirect the router does not follow is this verdict (MAG-5254:
-	// a read's off the configured url's own site, any a write gets): a url that answers with one does
-	// not serve the interface as configured.
+	// a read's off the configured url's own site, a write's other than its own site's 307 or 308): a url
+	// that answers with one does not serve the interface as configured.
 	RouterErrorNodeURLRefused = registerError(&RouterError{
 		Code: 2021, Name: "NODE_URL_REFUSED", Category: CategoryExternal,
 		Description: "Endpoint url does not serve this interface (HTTP 404/405 or a redirect on GraphQL's one url, a REST redirect the router does not follow)", Retryable: true,
