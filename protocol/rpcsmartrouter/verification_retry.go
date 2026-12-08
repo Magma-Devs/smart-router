@@ -562,7 +562,9 @@ func (rpsr *RPCSmartRouter) runVerificationRetries(
 		idle := !pending
 		switch {
 		case !dark:
-			darkPass, darkAt = nil, time.Time{}
+			// The chain serves: a later dark spell starts its cadence over, its first pass a
+			// base dark backoff after it went dark, not after the backoff this one doubled to.
+			darkPass, darkAt, darkBackoff = nil, time.Time{}, retryDarkBaseInterval
 			schedule.clearDark()
 		case schedule.anyRunning(darkPass):
 			idle = true
@@ -597,20 +599,30 @@ func (rpsr *RPCSmartRouter) runVerificationRetries(
 		}
 		if dark {
 			// Each provider out of the pairing is verified whole, and the pass does not
-			// push a check's own retry back.
+			// push a check's own retry back. The pass is recorded before its retries start,
+			// so /debug/verification never shows one of them probing in a pass it has not
+			// counted.
 			static, backup := rpsr.failedProvidersOf(chainKey, nil)
+			type darkRetry struct {
+				tier reverifyTier
+				p    *routersession.RPCStaticProviderEndpoint
+			}
+			var pass []darkRetry
 			for _, tier := range []struct {
 				tier reverifyTier
 				out  []*routersession.RPCStaticProviderEndpoint
 			}{{reverifyTierStatic, static}, {reverifyTierBackup, backup}} {
 				for _, p := range schedule.notRunning(tier.tier, tier.out) {
-					start(tier.tier, p, true, false, nil, false)
-					darkPass = append(darkPass, retryProvider{tier: tier.tier, name: p.Name})
+					pass = append(pass, darkRetry{tier: tier.tier, p: p})
 				}
 			}
-			if len(darkPass) > 0 {
+			if len(pass) > 0 {
 				darkBackoff = min(2*darkBackoff, retryMaxInterval)
 				schedule.darkPassStarted()
+			}
+			for _, r := range pass {
+				start(r.tier, r.p, true, false, nil, false)
+				darkPass = append(darkPass, retryProvider{tier: r.tier, name: r.p.Name})
 			}
 			darkAt = time.Time{}
 			continue

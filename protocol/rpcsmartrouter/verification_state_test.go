@@ -271,6 +271,52 @@ func TestDebugVerification_ShowsADarkChainsCadence(t *testing.T) {
 	require.True(t, rig.serving(reverifyTierStatic, "only"))
 }
 
+// A chain that serves again shows no dark cadence at once, before its loop looks at it again.
+// And a chain that goes dark again starts its cadence over: its first pass comes a base dark
+// backoff after it went dark, not after the backoff the last dark spell had doubled to.
+func TestDebugVerification_ADarkChainThatServesAndGoesDarkAgainStartsOver(t *testing.T) {
+	prevBase, prevMax := retryDarkBaseInterval, retryMaxInterval
+	retryDarkBaseInterval, retryMaxInterval = 200*time.Millisecond, 800*time.Millisecond
+	t.Cleanup(func() { retryDarkBaseInterval, retryMaxInterval = prevBase, prevMax })
+	rig := darkRig(t, []string{"only"}, func(context.Context, *routersession.RPCStaticProviderEndpoint, []chainlib.CheckID) error {
+		return errors.New("still down")
+	})
+	// only's own retry is an hour away, so no retry but the dark passes runs: a retry of the
+	// chain while it serves would put the backoff back to base by itself.
+	failingWhole(rig.inputs.retries, reverifyTierStatic, "only", time.Now().Add(time.Hour))
+	chain := func() verificationDebugChain {
+		t.Helper()
+		state := getVerificationDebugState(t, rig.rpsr)
+		require.Len(t, state.Chains, 1)
+		return state.Chains[0]
+	}
+	setSessions := func(sessions map[uint64]*routersession.ConsumerSessionsWithProvider) {
+		rig.rpsr.mu.Lock()
+		defer rig.rpsr.mu.Unlock()
+		rig.rpsr.providerSessions[rig.chainKey] = sessions
+	}
+
+	rig.run(t)
+	require.Eventually(t, func() bool { d := chain().Dark; return d != nil && d.Passes >= 3 }, 5*time.Second, 5*time.Millisecond,
+		"three dark passes double the backoff to its cap")
+
+	setSessions(map[uint64]*routersession.ConsumerSessionsWithProvider{0: createTestProviderSession("steady", 1)})
+	require.Nil(t, chain().Dark, "a chain that serves shows no dark cadence, before its loop looks again")
+	rig.inputs.retries.signal()
+	require.Eventually(t, func() bool { _, dark := rig.inputs.retries.darkState(); return !dark }, 2*time.Second, 5*time.Millisecond,
+		"the loop clears the cadence")
+
+	setSessions(map[uint64]*routersession.ConsumerSessionsWithProvider{})
+	rig.inputs.retries.signal()
+	var dark *verificationDebugDark
+	require.Eventually(t, func() bool { dark = chain().Dark; return dark != nil }, 2*time.Second, 5*time.Millisecond,
+		"the loop finds the chain dark again")
+	require.Zero(t, dark.Passes, "the count starts over")
+	require.NotNil(t, dark.NextPassAt)
+	require.InDelta(t, retryDarkBaseInterval, dark.NextPassAt.Sub(dark.Since), float64(100*time.Millisecond),
+		"the first pass of the new spell comes a base dark backoff after it went dark")
+}
+
 // The schedule's dark cadence: since when the chain has been dark, the passes started
 // since, the next one's start, and nothing once the chain serves.
 func TestRetrySchedule_DarkCadence(t *testing.T) {
