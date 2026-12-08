@@ -28,11 +28,12 @@ import (
 //     the url answered SameBlockCycles >= N times without moving (D11), N = StallCycleThreshold (D20);
 //     its highest block has stood still for the grace, StallGrace = 6 block times, at least 30 s;
 //     and the chain tip is above its highest block (MAG-4632) — a quiet chain marks nothing.
-//     The tip is the one ChainState keeps, under its outlier guard and its freshness window, so
-//     one url answering a block far above the chain does not make every honest url look behind.
-//     Before, the bar was the highest block any url had ever answered, which nothing checked and
-//     nothing aged. A tip that is not fresh, or that nothing has checked yet (the first answer of a
-//     pod), marks nothing.
+//     The tip is the one ChainState keeps, under its outlier guard and its freshness window.
+//     Before, the bar was the highest block any url had ever answered: it only goes up and nothing
+//     checks it, so one answer far above the chain stayed the bar until the chain passed it, and
+//     every honest url was marked each time the chain was quiet for the grace. A tip that is not
+//     fresh, or that nothing has checked yet, marks nothing (headStallChainTip). A frozen url cannot
+//     hold the tip down by standing on it (ChainState's climbing-voter pull-up).
 //     The cycles prove the url kept answering, so it is never judged on silence. The grace is the
 //     clock: cycles alone are 5 minutes on Bitcoin, where every healthy url sits on one block for
 //     10, so the first url to report a new block had all the others marked;
@@ -275,19 +276,11 @@ func runHeadStallStep(
 	// grace, while the chain tip is above the url's highest block. A url with no stamp has not
 	// answered yet, and is not judged.
 	//
-	// The tip is the bar, not the highest block another url has shown (MAG-4632). If the tip is not
-	// above the url, the chain itself is quiet (a testnet with no traffic, a halt), every url answers
-	// the same block, and none of them is at fault. A url's own highest block is not a safe bar: it
-	// only goes up and nothing checks it, so one answer far above the chain stayed the bar until the
-	// chain passed it, and every honest url was marked each time the chain was quiet for the grace.
-	// The tip refuses such an answer (ChainState's outlier guard) and ages out when nothing confirms
-	// it; while it is stale, or still a first answer nothing has checked, chainTip is 0 and nothing
-	// is marked (headStallChainTip).
-	//
-	// A url cannot hold the bar down by standing on it: a frozen url that keeps answering the tip's
-	// block while another url climbs far ahead loses the tip after a TTL, at least 30 s (ChainState's climbing-voter
-	// pull-up), and is below it from then on. A url verification holds out of rotation is not in the
-	// bar at all, as it never votes on the tip (unverifiedVoter, MAG-5134).
+	// If the tip is not above the url, the chain itself is quiet (a testnet with no traffic, a halt),
+	// every url answers the same block, and none of them is at fault. Why the tip is the bar is in
+	// the rules at the top of this file, and which tip the step is given is at headStallChainTip. A
+	// url verification holds out of rotation is not in the bar at all, as it never votes on the tip
+	// (unverifiedVoter, MAG-5134).
 	wouldMark := func(obs endpointstate.EndpointObservation) bool {
 		if obs.HighestBlockSince.IsZero() {
 			return false
