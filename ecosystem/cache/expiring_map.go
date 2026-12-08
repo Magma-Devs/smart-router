@@ -40,14 +40,15 @@ func newExpiringMap[V any]() *expiringMap[V] {
 }
 
 // put stores value under key for ttl, unless the key holds a live entry and keep(live)
-// says to keep it. It returns the effective value — the live one kept, or value — and
-// whether the write applied. An expired entry is always replaced.
-func (m *expiringMap[V]) put(key string, value V, ttl time.Duration, keep func(live V) bool) (V, bool) {
+// says to keep it. It returns the effective value — the live one kept, or value — how long
+// that entry still has to live on this clock, and whether the write applied. An expired entry
+// is always replaced.
+func (m *expiringMap[V]) put(key string, value V, ttl time.Duration, keep func(live V) bool) (V, time.Duration, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := m.now()
 	if cur, ok := m.byKey[key]; ok && now.Before(cur.expiresAt) && keep(cur.value) {
-		return cur.value, false
+		return cur.value, cur.expiresAt.Sub(now), false
 	}
 	m.byKey[key] = expiringEntry[V]{value: value, storedAt: now, expiresAt: now.Add(ttl)}
 	m.writes++
@@ -59,24 +60,25 @@ func (m *expiringMap[V]) put(key string, value V, ttl time.Duration, keep func(l
 			}
 		}
 	}
-	return value, true
+	return value, ttl, true
 }
 
-// get returns the live value for key and its age on this clock. Found is false when nothing
-// was stored or the entry expired; expired entries are dropped on read.
-func (m *expiringMap[V]) get(key string) (value V, age time.Duration, found bool) {
+// get returns the live value for key, its age and how long it still has to live, both on this
+// clock. Found is false when nothing was stored or the entry expired; expired entries are
+// dropped on read.
+func (m *expiringMap[V]) get(key string) (value V, age, left time.Duration, found bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	cur, ok := m.byKey[key]
 	if !ok {
-		return value, 0, false
+		return value, 0, 0, false
 	}
 	now := m.now()
 	if !now.Before(cur.expiresAt) {
 		delete(m.byKey, key)
-		return value, 0, false
+		return value, 0, 0, false
 	}
-	return cur.value, now.Sub(cur.storedAt), true
+	return cur.value, now.Sub(cur.storedAt), cur.expiresAt.Sub(now), true
 }
 
 func (m *expiringMap[V]) clear() {
