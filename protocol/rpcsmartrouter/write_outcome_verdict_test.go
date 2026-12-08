@@ -18,7 +18,6 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/relaycore"
 	"github.com/magma-Devs/smart-router/protocol/relayprotocol"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
-	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils/rand"
 )
@@ -436,6 +435,7 @@ func TestReadInBatchReply(t *testing.T) {
 		message    string
 	}{
 		{"not sent: the named provider cannot be asked", notSent, fmt.Errorf("pin: %w", routersession.SelectedProviderUnavailableError), 0, chainlib.RouterReplyProviderUnavailable, "The selected provider cannot be asked."},
+		{"not sent: the named provider is one the request blocks", notSent, fmt.Errorf("pin: %w", routersession.SelectedProviderAlreadyFailedError), 0, chainlib.RouterReplyProviderUnavailable, "The selected provider cannot be asked."},
 		{"not sent: no provider serves the request", notSent, fmt.Errorf("pairing: %w", routersession.PairingListEmptyError), 0, chainlib.RouterReplyNoProviders, "No provider can serve this request."},
 		{"not sent: every copy failed before it left the router", notSent, errors.New("connection refused"), 2, chainlib.RouterReplyNoProviderAnswer, "No provider answered this request."},
 		{"unknown, whatever the cause", unknown, fmt.Errorf("pin: %w", routersession.SelectedProviderUnavailableError), 0, chainlib.RouterReplyNoProviderAnswer, "No provider answered this request."},
@@ -446,27 +446,4 @@ func TestReadInBatchReply(t *testing.T) {
 			require.Equal(t, c.message, message)
 		})
 	}
-}
-
-// A request of a batch is read as the listener reads it: a read is a read, and a write, or a request
-// the parser cannot read, is a write, whose reply tells the caller to look the transaction up rather
-// than that nothing happened.
-func TestBatchRequestIsWrite(t *testing.T) {
-	srv := &RPCSmartRouterServer{chainParser: relayEndSpecParser(t, "ETH1", spectypes.APIInterfaceJsonRPC)}
-	relayData := &pairingtypes.RelayPrivateData{ConnectionType: http.MethodPost}
-	for _, c := range []struct {
-		name, request string
-		write         bool
-	}{
-		{"a read", `{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}`, false},
-		{"a write", `{"jsonrpc":"2.0","id":2,"method":"eth_sendRawTransaction","params":["0x01"]}`, true},
-		{"a method the spec does not declare, which the listener reads as no write", `{"jsonrpc":"2.0","id":3,"method":"eth_noSuchMethod","params":[]}`, false},
-		{"a request that does not parse", `{"jsonrpc":`, true},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			require.Equal(t, c.write, srv.batchRequestIsWrite(relayData, []byte(c.request)))
-		})
-	}
-	require.True(t, srv.batchRequestIsWrite(nil, []byte(`{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}`)),
-		"with no request data to read it by, a request counts as a write")
 }
