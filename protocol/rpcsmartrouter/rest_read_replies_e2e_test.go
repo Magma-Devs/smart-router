@@ -277,6 +277,10 @@ func TestRESTRead_ProviderRepliesReadByTheChaptersOrder_MAG5254(t *testing.T) {
 				reset()
 				var arrivals atomic.Int32
 				read := startFailedReplyRouter(t, write, redirecting(onSite, status, &arrivals), redirecting(onSite, status, &arrivals))()
+				// The client has its answer once the first copy is answered; the other copy runs on,
+				// detached (relayContext), so wait for its hop rather than read the count at once.
+				require.Eventually(t, func() bool { return arrivals.Load() == 2 && targetHits.Load() == 2 }, 5*time.Second, 10*time.Millisecond,
+					"each copy reaches its provider and the place its redirect points to")
 				require.EqualValues(t, 2, arrivals.Load(), "the write goes to every provider once")
 				require.EqualValues(t, 2, targetHits.Load(), "each copy's redirect is followed once")
 				method, body := targetRequest()
