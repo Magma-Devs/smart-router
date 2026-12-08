@@ -682,7 +682,14 @@ func cborItemEnd(data []byte, offset, depth int) (end int, ok bool) {
 	major, info := data[offset]>>5, data[offset]&0x1f
 	offset++
 	if info == cborIndefinite {
-		return cborIndefiniteEnd(data, offset, depth, major)
+		// Only strings, arrays and maps have an indefinite length, and a break ends only one of them
+		// (RFC 8949 section 3.2): on any other major type, or as an item, it is not well-formed.
+		switch major {
+		case cborMajorBytes, cborMajorText, cborMajorArray, cborMajorMap:
+			return cborIndefiniteEnd(data, offset, depth, major)
+		default:
+			return 0, false
+		}
 	}
 	argument, offset, ok := cborArgument(data, offset, info)
 	if !ok {

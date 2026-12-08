@@ -304,6 +304,8 @@ func TestRESTWriteTxHash_UnreadableBodies(t *testing.T) {
 	lastFourZero := append([]byte{}, stellarEnvelope...)
 	copy(lastFourZero[len(lastFourZero)-4:], []byte{0, 0, 0, 0})
 	cardano := restTxHexBytes(t, restTxCardanoMainnetCBOR)
+	require.True(t, strings.HasSuffix(cardano, "\xf5\xf6"), "the case under test: the validity flag, then no auxiliary data")
+	cardanoBreaks := strings.TrimSuffix(cardano, "\xf5\xf6") + "\xff\xff\xf6"
 
 	cases := []struct {
 		name, chainID, path, body string
@@ -331,6 +333,8 @@ func TestRESTWriteTxHash_UnreadableBodies(t *testing.T) {
 		{"cardano_not_an_array", "CARDANO", "/tx/submit", "\xa0"},
 		{"cardano_two_items", "CARDANO", "/tx/submit", "\x82\xa0\xa0"},
 		{"cardano_body_not_a_map", "CARDANO", "/tx/submit", "\x84\x80\xa0\xf5\xf6"},
+		// The real transaction with two breaks where its validity flag was: no node decodes it.
+		{"cardano_breaks_as_an_item", "CARDANO", "/tx/submit", cardanoBreaks},
 		{"tezos_not_a_string", "TEZOS", "/injection/operation", `{"op":"00"}`},
 		{"tezos_not_hex", "TEZOS", "/injection/operation", `"zz"`},
 		{"tezos_empty", "TEZOS", "/injection/operation", `""`},
@@ -416,6 +420,12 @@ func TestCBORItemEnd(t *testing.T) {
 		{"indefinite_array_unclosed", "\x9f\x01\x02", 0, false},
 		{"indefinite_unsigned", "\x1f", 0, false},
 		{"break_alone", "\xff", 0, false},
+		// Only strings, arrays and maps take an indefinite length, and a break ends only one of them
+		// (RFC 8949 section 3.2): these heads, followed by a break, are no item.
+		{"indefinite_unsigned_with_break", "\x1f\xff", 0, false},
+		{"indefinite_negative_with_break", "\x3f\xff", 0, false},
+		{"indefinite_tag_with_break", "\xdf\xff", 0, false},
+		{"break_with_break", "\xff\xff", 0, false},
 		{"tag", "\xd9\x01\x02\x80", 4, true},
 		{"array_count_over_bytes", "\x9a\xff\xff\xff\xff\x00", 0, false},
 		{"map_count_over_bytes", "\xbb\xff\xff\xff\xff\xff\xff\xff\xff", 0, false},
