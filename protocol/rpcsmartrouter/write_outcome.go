@@ -363,6 +363,15 @@ func flaggedWriteAnswer(status int, body []byte, scope common.ChainScope) bool {
 	return forwardsWriteAnswer(verdict)
 }
 
+// slotUsedAnswer reports whether body, a write copy's reply on a chain chainID listener of apiInterface,
+// says the transaction's slot is already used, read as the results manager reads a write's reply
+// (common.IsSlotAlreadyUsed, which sets common.RelayResult.IsSlotAlreadyUsed): a nonce too low,
+// tefPAST_SEQ, an account sequence mismatch, inputs already spent. Such an answer may be this very
+// transaction landed, so it is never a refusal (MAG-5593; Part I change log, 4 Nov).
+func slotUsedAnswer(chainID, apiInterface string, body []byte) bool {
+	return common.IsSlotAlreadyUsed(common.GetChainFamilyOrDefault(chainID), apiInterface, common.ExtractJSONRPCErrorCode(body), string(body))
+}
+
 // forwardsWriteAnswer reports whether verdict, the registry's reading of a write copy's JSON-RPC
 // reply under a status other than a 2xx, 401, 402, 403 and 429, is the node's answer that goes back
 // as it came: only a verdict the registry flags (RouterError.WriteAnswerForwarded). Every other

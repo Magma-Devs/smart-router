@@ -376,3 +376,73 @@ func TestWriteBatchSplit_APartOfOneWriteTakesItsNodesOneObjectAsALoneWriteDoes(t
 		})
 	}
 }
+
+// A write of a part of several that no object names is never told it was rejected on an answer that
+// says its slot is used, nor on an object of an array that names no write:
+//
+//   - one object answering the part (not an array) follows the single-write rules (Part I R-O): a
+//     refusal the registry flags is rejected, NODE_REPLY_UNFRAMED, but "a 'slot already used' answer
+//     ('nonce too low', ...) on a write is may have run, never a refusal" (Part I change log, 4 Nov), at
+//     any status, so a nonce too low under 200 or 500 leaves each write unknown;
+//   - in an array, "an element missing from it, or present with an id the router did not send, is may
+//     have run for that copy" (R-O): an object under null answers no write, whatever it says and in
+//     whatever order it comes, so each write is unknown, even beside a refusal the registry flags;
+//   - a 401, 402 or 403 is read by its status, whatever the body: rejected.
+//
+// Before, a nonce too low under null read as the node refusing the part (the registry flags it) and
+// each write was told rejected: a client signs again and may pay twice. In an array only the first
+// object that names no write was read, so [nonce too low, w2's hash] told w2 it was rejected although
+// the node returned its hash, and the same two objects swapped said unknown.
+func TestWriteBatchSplit_ASlotUsedAnswerOrAnArraysUnnamedObjectNeverRejectsAWrite(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	shortWriteBudget(t)
+	twoWrites := "[" + sendRawTransactionRequest(`"w1"`, evmRawTx) + "," + chainIDRequest + "," + sendRawTransactionRequest(`"w2"`, evmOtherRawTx) + "]"
+	nonceTooLow := `{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"nonce too low"}}`
+	insufficientFunds := `{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"insufficient funds for gas * price + value"}}`
+	w2sHash := `{"jsonrpc":"2.0","id":null,"result":"` + evmOtherRawTxHash + `"}`
+	for _, tc := range []struct {
+		name    string
+		status  int
+		node    string
+		outcome string
+	}{
+		{"(a) one nonce too low, HTTP 200", http.StatusOK, nonceTooLow, writeOutcomeUnknown},
+		{"(b) one nonce too low, HTTP 500", http.StatusInternalServerError, nonceTooLow, writeOutcomeUnknown},
+		{"(c) one insufficient funds, HTTP 200", http.StatusOK, insufficientFunds, writeOutcomeRejected},
+		{"(d) [nonce too low, w2's hash], HTTP 200", http.StatusOK, "[" + nonceTooLow + "," + w2sHash + "]", writeOutcomeUnknown},
+		{"(d) [w2's hash, nonce too low], HTTP 200", http.StatusOK, "[" + w2sHash + "," + nonceTooLow + "]", writeOutcomeUnknown},
+		{"(e) [insufficient funds, insufficient funds], HTTP 200", http.StatusOK, "[" + insufficientFunds + "," + insufficientFunds + "]", writeOutcomeUnknown},
+		{"(f) one JSON-RPC error, HTTP 403", http.StatusForbidden, `{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"forbidden"}}`, writeOutcomeRejected},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			relayEnds := captureRelayEnds(t)
+			read := startFailedReplyRouter(t, writeIface("jsonrpc batch", "ETH1", "jsonrpc", http.MethodPost, "/", twoWrites),
+				writeVerdictUpstream(t, tc.status, tc.node), writeVerdictUpstream(t, tc.status, tc.node))()
+			require.Equal(t, http.StatusOK, read.status, read.body)
+			objects := batchReplyObjects(t, read)
+			require.Len(t, objects, 3, read.body)
+			code, relayOutcome := chainlib.RouterReplyOutcomeUnknown, relayOutcomeWriteUnknown
+			if tc.outcome == writeOutcomeRejected {
+				code, relayOutcome = chainlib.RouterReplyNodeReplyUnframed, relayOutcomeNodeError
+			}
+			for i, position := range []int{0, 2} {
+				var write routerWriteReply
+				require.NoError(t, json.Unmarshal(objects[position], &write), string(objects[position]))
+				require.Equal(t, code.Code, write.Error.Code, string(objects[position]))
+				require.Equal(t, code.Name, write.Error.Data["router_error"])
+				require.Equal(t, tc.outcome, write.Error.Data["write_outcome"])
+				require.Equal(t, []string{evmRawTxHash0, evmOtherRawTxHash}[i], write.Error.Data["tx_hash"])
+				if tc.outcome == writeOutcomeRejected {
+					require.Equal(t, strconv.Itoa(tc.status), write.Error.Data["node_status"])
+				}
+			}
+			require.Equal(t, tc.outcome+", -, "+tc.outcome, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
+			require.Equal(t, evmRawTxHash0+", -, "+evmOtherRawTxHash, read.header.Get(common.TX_HASH_HEADER_NAME))
+			lines := relayEnds()
+			require.Len(t, lines, 1)
+			require.Equal(t, relayOutcome, gjson.Get(lines[0], "outcome").String(), lines[0])
+		})
+	}
+}
