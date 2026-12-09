@@ -2,7 +2,7 @@
 
 The router writes one `relay_end` line when a relay ends. It is a declared event: readers select it
 by `"event":"relay_end"` and parse it by `schema`, never by message text. This document is the
-contract for `schema` 2.
+contract for `schema` 3.
 
 - **Every level.** The line is written at INFO on every enabled sink (stderr, the rolling log file,
   the debug buffer) whatever `--log-level` is: `utils.LogEvent` writes through a copy of each
@@ -38,7 +38,7 @@ contract for `schema` 2.
   `http.url`.
 
 ```json
-{"level":"info","event":"relay_end","schema":2,"GUID":"7003","stateful":true,"method":"eth_sendRawTransaction","api_interface":"jsonrpc","selection":"stateful","outcome":"ok","stop_reason":"Success","served_by":"node-b","status":200,"has_reply":true,"error_code":"","error":"","latency_ms":305,"is_batch":false,"request_bytes":304,"reply_bytes":102,"tx_hash":"0x2620d49b3fa2ff073b49bce2b5f0382521afd075691e695251929cd67be4f460","attempts":[{"upstream":"node-a","outcome":"node_error","error_code":"CHAIN_NONCE_TOO_LOW","message":"nonce too low: next nonce 7, tx nonce 6","node_code":-32000,"latency_ms":2,"returned_to_client":false},{"upstream":"node-b","outcome":"ok","error_code":"","message":"","latency_ms":304,"returned_to_client":true}],"time":1792323767487910421,"message":"relay_end"}
+{"level":"info","event":"relay_end","schema":3,"GUID":"7003","stateful":true,"method":"eth_sendRawTransaction","api_interface":"jsonrpc","selection":"stateful","outcome":"ok","stop_reason":"Success","served_by":"node-b","status":200,"has_reply":true,"error_code":"","error":"","latency_ms":305,"is_batch":false,"request_bytes":304,"reply_bytes":102,"tx_hash":"0x2620d49b3fa2ff073b49bce2b5f0382521afd075691e695251929cd67be4f460","attempts":[{"upstream":"node-a","outcome":"node_error","error_code":"CHAIN_NONCE_TOO_LOW","message":"nonce too low: next nonce 7, tx nonce 6","node_code":-32000,"latency_ms":2,"returned_to_client":false},{"upstream":"node-b","outcome":"ok","error_code":"","message":"","latency_ms":304,"returned_to_client":true}],"time":1792323767487910421,"message":"relay_end"}
 ```
 
 `protocol/rpcsmartrouter/testdata/relay_end/` holds one event per exit path, checked by
@@ -69,7 +69,7 @@ the router (an HTTP 405, for one); the router's own health and probe relays.
 | Field | Type | Present | Value |
 | --- | --- | --- | --- |
 | `event` | string | always | `"relay_end"` |
-| `schema` | number | always | `2` |
+| `schema` | number | always | `3` |
 | `GUID` | string | always | The request's GUID in decimal: the value every narrative line of the request carries under `GUID`, and the `Error_GUID` its client gets in an error reply (on REST, `error.data.guid` in the router's own replies, MAG-5255), and the `Router-Guid` header. Each WebSocket frame is a relay with a GUID of its own. `""` if the context carries none. |
 | `connection` | string | WebSocket relays | The GUID of the WebSocket connection the relay came on, which the connection's own lines and its [`connection_end`](CONNECTION-END-EVENT.md) carry. Groups a connection's relays. |
 | `customer` | string | when the request names a customer | The request's customer id: the `customer-id` header of an HTTP request, of a WebSocket connection's upgrade request (every frame on the connection carries it, a frame that does not parse too), or of a gRPC call's metadata. Absent when the header is absent or empty, which the listeners pass on as `DefaultDappID`, and when it is `DefaultDappID`. Written as the caller sent it, without the metrics' `customer` label's budget: made valid UTF-8 (each run of invalid bytes becomes U+FFFD) and cut to at most 128 bytes at a character boundary. |
@@ -184,12 +184,12 @@ errors, successes, not by time.
 | `node_status` | number | On an attempt of a REST write that failed with a reply from its upstream (a node error, or an error status the attempt failed on): the reply's HTTP status (MAG-5256). Absent otherwise. |
 | `node_reason` | string | Beside `node_status`: the start of the reply's body, at most 200 bytes, the write's signed bytes and configured secrets withheld before the cut. It is the node's own reason, from which a chain's REST write rows are written; `message` is the router's reading of it, which can be one text for every such reply. Empty when the body was. |
 | `retryable` | boolean | The router's verdict on the attempt's error, the registry's `Retryable` flag that the narrative lines print as `retryable`: `true` when another upstream may succeed where this one failed. Present when `error_code` is set. |
-| `batch` | number | The batch the attempt went out in, counted from 0. A write's broadcast sends every upstream in one batch; each retry or hedge is the next batch, so a relay with more than one batch was retried. A batch that was taken and then not sent, such as one the consistency check emptied, leaves its number unused. Absent on an attempt that was not sent: a cache hit, or a `not_sent` attempt. |
+| `batch` | number | The batch the attempt went out in, counted from 0. A write's broadcast sends every upstream in one batch; each retry or hedge is the next batch, so a relay with more than one batch was retried. On a split batch (`part` set) each part is a relay of its own and counts its own batches from 0, so read `batch` beside `part`: a read attempt and a write attempt both in batch `0` are the two parts' first sends, not a retry. A batch that was taken and then not sent, such as one the consistency check emptied, leaves its number unused. Absent on an attempt that was not sent: a cache hit, or a `not_sent` attempt. |
 | `sent_ms` | number | Milliseconds from the relay's start, the origin of the event's `latency_ms`, to when the attempt was taken for sending. The attempt ended at `sent_ms` plus its `latency_ms`. Absent on an attempt that was not sent: a cache hit, or a `not_sent` attempt. |
 | `stale_fallback` | boolean | `true` on an attempt sent although the consistency check had passed its upstream over, because no other upstream was left: its answer may be stale. Absent otherwise. |
 | `part` | string | On a batch that holds a write and a read, which the router splits (MAG-5279): `read` or `write`, the part the attempt was sent for. Absent on every other request. |
 | `latency_ms` | number | How long the attempt took. Absent when unknown: a cache hit, or an attempt with no result. |
-| `returned_to_client` | boolean | `true` for the one attempt whose reply the client got. `false` on every attempt when the client got an error. On a split batch (`part` set), the client's reply is put back together from both parts (Part I R-O), so it is read per part: `true` for the one attempt of each part whose reply supplied that part's objects, and on no attempt of a part whose objects are all the router's own. The event's `outcome` is still the worse part's, so a split batch can read `no_answer` with its write part's attempt `true`. |
+| `returned_to_client` | boolean | On every request but a split batch: `true` for the one attempt whose reply the client got, and `false` on every attempt when the client got an error. On a split batch (`part` set), the client's reply is put back together from both parts (Part I R-O), so it is read per part, and at most one attempt of each part is `true`: the one whose reply supplied that part's objects. No attempt of a part is `true` when its objects are all the router's own, or when the part holds notifications alone and so puts no object in the reply. The event's `outcome` is still the worse part's, so a split batch can read `no_answer` with its write part's attempt `true`: the client got the write's answer, and the router's object for a read. |
 
 | Attempt `outcome` | Meaning |
 | --- | --- |
@@ -335,6 +335,7 @@ above.
 | --- | --- |
 | 1 | First version (MAG-4400). |
 | 2 | `status` on a failed relay is the status the client gets: the upstream's own status when an upstream answered, `502` when every attempt failed in transport. Schema 1 wrote `0` when every attempt failed in transport (MAG-4218). |
+| 3 | A batch that holds a write and a read is split into a read part and a write part (MAG-5279) and still writes one event, with both parts' attempts, each marked with `part`. Two fields are read per part there: `returned_to_client` can be `true` on one attempt of each part, two in all, and `batch` counts each part's sends from `0`. Schema 2 sent such a batch whole, as one relay. |
 
 ### gRPC write verdicts
 

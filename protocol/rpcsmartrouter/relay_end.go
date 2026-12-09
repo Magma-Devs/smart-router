@@ -29,7 +29,7 @@ import (
 // to know about bumps relayEndSchema and the document together.
 const (
 	relayEndEvent  = "relay_end"
-	relayEndSchema = 2
+	relayEndSchema = 3
 )
 
 // What the client got.

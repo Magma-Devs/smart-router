@@ -60,7 +60,7 @@
   "method": "eth_getBalance",
   "outcome": "no_answer",
   "request_bytes": 115,
-  "schema": 2,
+  "schema": 3,
   "selection": "cross_validation",
   "served_by": "",
   "stateful": false,

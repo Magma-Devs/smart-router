@@ -2100,7 +2100,7 @@
     },
     {
       "name": "relay_end",
-      "schema": 2,
+      "schema": 3,
       "level": "info",
       "contract": "docs/RELAY-END-EVENT.md",
       "fields": [
