@@ -73,8 +73,8 @@ import (
 // Allow.
 var restFailedRelay = failedRelayShape{routerReply: restFailedRelayReply}
 
-// ErrRESTRequestPathUnreadable is a REST request whose path the parser cannot read (an invalid
-// percent-escape). The listener refuses it with 400 and REQUEST_REFUSED.
+// ErrRESTRequestPathUnreadable is a REST request, or a Tendermint RPC GET, whose path the parser
+// cannot read (an invalid percent-escape). The listener refuses it with 400 and REQUEST_REFUSED.
 var ErrRESTRequestPathUnreadable = errors.New("the request path cannot be read")
 
 // ErrRESTSpecServesNothing is a REST request to a router whose spec has no enabled REST collection:
