@@ -190,3 +190,25 @@ func TestWithWireIDs_AnAmbiguousIDLeavesTheRequestAsSent(t *testing.T) {
 		require.NotContains(t, string(request.body), `"c"`, "and it is replaced")
 	})
 }
+
+// go-ethereum answers a batch over its limit with an array of one error object, -32600 "batch too
+// large", under the first call's id (rpc/handler.go, respondWithBatchTooLarge). Part I §1's bare-status
+// table makes that C5 at once: "a batch reply array with fewer or more elements than the request" is a
+// 2xx body not in the protocol's shape (the batch-shape rule, Q142, confirmed 2 Nov). So it is a reply
+// the router cannot pair, under the first id or under null alike. A router read limit (Part IV J5) at
+// or below the providers' own keeps such a batch from reaching them.
+func TestRestoreCallerIDs_ANodesBatchTooLargeIsTheBatchShapeRulesC5(t *testing.T) {
+	body := []byte(`[{"jsonrpc":"2.0","id":"a","method":"x"},{"jsonrpc":"2.0","id":"b","method":"y"}]`)
+	for _, under := range []string{"the first id", "null"} {
+		t.Run(under, func(t *testing.T) {
+			request := withWireIDs(body)
+			id := `null`
+			if under == "the first id" {
+				id = sentIDs(t, request.body)[0]
+			}
+			reply := `[{"jsonrpc":"2.0","id":` + id + `,"error":{"code":-32600,"message":"batch too large"}}]`
+			_, err := request.restoreCallerIDs([]byte(reply), true)
+			require.ErrorIs(t, err, errReplyIDMismatch)
+		})
+	}
+}
