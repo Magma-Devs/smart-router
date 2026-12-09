@@ -34,7 +34,7 @@ func init() {
 func newHoldoffEvents() *prometheus.CounterVec {
 	return prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "smartrouter_rate_limit_holdoffs_total",
-		Help: "Rate-limit hold-off registry events: recorded (a 429 held an endpoint off), escalated (a vendor's hold-off widened to the whole provider entry: its name on one chain and api-interface), cleared (an answer dropped the penalty), suppressed (a 429 arrived while its endpoint was already held off, by its own hold-off or its provider's escalation).",
+		Help: "Rate-limit hold-off registry events: recorded (a rate-limit refusal held an endpoint off, or a Retry-After extended the pause), escalated (a vendor's hold-off widened to the whole provider entry: its name on one chain and api-interface), cleared (an answer dropped the penalty), suppressed (a rate-limit refusal arrived while its endpoint was already held off, by its own hold-off or its provider's escalation).",
 	}, []string{"provider", "event"})
 }
 
