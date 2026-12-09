@@ -576,7 +576,12 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 	// For batch requests, we MUST use the original JSON because JsonrpcBatchMessage
 	// has a non-exported 'batch' field that cannot be marshaled.
 	// This approach works for both single and batch requests.
-	requestData := d.originalRequestData
+	// A UTF-8 byte order mark ahead of the request is not sent on: the router read the request
+	// without it (rpcInterfaceMessages.TrimUTF8BOM), and a node that refuses it, as geth does with
+	// -32700, would be blamed for bytes the router chose to read (MAG-5248, NODE_PARSE_ERROR is a
+	// node's -32700 to a request the router parsed as valid JSON). Every check below reads the same
+	// bytes the node gets.
+	requestData := rpcInterfaceMessages.TrimUTF8BOM(d.originalRequestData)
 	if len(requestData) == 0 {
 		// Fallback: marshal the RPC message (should not happen in normal flow)
 		rpcMessage := chainMessage.GetRPCMessage()
