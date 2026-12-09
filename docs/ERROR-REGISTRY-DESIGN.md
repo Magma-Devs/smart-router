@@ -1449,3 +1449,11 @@ two meanings stay with their own ticket (4410).
 A write's outcome keeps its direction: 401, 402 and 403 were refused by status already; 2026 keeps
 the forwarding of 4002 and 4006; a node's -32700 under a non-2xx no longer forwards (a fault is never a
 write's answer), so such a copy may have run; under a 2xx a write keeps main's handling.
+
+A method the spec does not list (the relay policy's `UnlistedMethodRefused`) ends after the first
+provider only when that node refuses the method: -32601, a "not supported" row, or a bare 404, 405 or
+501, as on main (rulebook Part I, "Unknown methods": "Only a node's method refusal ends it, per
+interface"). Each other "retried: yes" row above asks another provider there too, because it does not
+say the method is not served: 2016 and 2018 refuse the router (a C6 "is retried elsewhere like any
+C6"), 2020 is an unknown reply, and 2026 is a request this node rejects that another may accept
+(`ResultsSummary.HasNodeCapabilityRefusal`).

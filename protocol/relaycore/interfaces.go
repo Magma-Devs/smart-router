@@ -93,7 +93,7 @@ type ResultsSummary struct {
 	SpecialNodeErrors         int
 	ProtocolErrors            int
 	HasNonRetryableNodeError  bool // any node error with IsNonRetryable flag (umbrella — THE RETRY GATE)
-	HasNodeCapabilityRefusal  bool // any node error that says the node does not serve this request: IsNodeCapability, and on a REST read a 404, 405 or 501 only (refusesTheRequest)
+	HasNodeCapabilityRefusal  bool // any node error that says the node does not serve this method: IsNodeCapability; on JSON-RPC and Tendermint RPC not a refusal of the router, an unknown reply or a refused request; on a REST read a 404, 405 or 501 only (refusesTheRequest)
 	HasUnsupportedMethod      bool // subset of non-retryable, for caching decisions and zero-CU
 	HasPermanentProtocolError bool // any non-retryable protocol error (excluding epoch mismatch)
 	HasEpochMismatch          bool // any protocol error is epoch mismatch
