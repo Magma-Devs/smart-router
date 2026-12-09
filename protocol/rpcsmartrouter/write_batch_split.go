@@ -420,7 +420,15 @@ func routerWriteElement(object []byte, guid string) (verdict string, own bool) {
 //     element gets its R-L outcome across every copy: accepted if any copy took it, then unknown,
 //     rejected and not_sent in R-L's order" (R-O). Unknown when any copy may have run, else rejected
 //     when any copy refused it, else not_sent. A write is told rejected only when no copy may have
-//     run, whichever copy came back first or was forwarded. Each copy is read by writeCopy.verdict.
+//     run, whichever copy came back first or was forwarded. Each copy is read by copyWriteVerdict.
+//
+// Only a write the forwarded reply holds no element for is read so. A write the forwarded copy's array
+// names keeps that copy's element (fillPartObjects), and the copy forwarded is picked by the relay's
+// own rules, not by every copy's verdict for each write, as main's write-only batch does: copies whose
+// per-id arrays disagree still race, a known gap against R-O's "never simply by the first element to
+// arrive", left to a follow-up on the write path. Nor does a copy that was not forwarded make a write
+// accepted: its own result element for the write, or an "already known" no element attributes to the
+// write, reads unknown (the same follow-up).
 func (rpcss *RPCSmartRouterServer) unansweredWriteVerdict(stated string, write int, copies func() []writeCopy) string {
 	switch stated {
 	case writeOutcomeRejected, writeOutcomeNotSent, writeOutcomeUnknown:
