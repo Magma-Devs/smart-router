@@ -1431,7 +1431,7 @@ results manager alike, and the prediction tools read it through `common.JSONRPCR
 | An error a row reads, under any other status (rulebook Part I: its code and message decide "whatever the HTTP status"). A 400, 404, 405, 409, 413 or 422 with -32603 or -32700 is the node's fault (C5): until MAG-5248 round 5 the sender added the status's node-capability flag to the row's verdict, which excused it and ended a method the spec does not list | the row's, every flag; the MAG-1870 status pass may only make it terminal | by the verdict | by the verdict |
 | A node's -32700 | 2027 (C5) | yes | yes |
 | A node's -32600 | 2026 (C3) | yes | no |
-| A chain row's verdict inside a 5xx (family rows, spec rows), except Solana's -32010, which keeps main's reading by the status until its ruling (`common.ChainRowPendingInsideA5xx`) | the row's, for the retry too | by the verdict | by the verdict |
+| A chain row's verdict inside a 5xx (family rows, spec rows), except Solana's -32010, which keeps main's reading by the status until its ruling, and Solana's -32009, held the same way until MAG-5279 makes its row retryable (`common.ChainRowPendingInsideA5xx`) | the row's, for the retry too | by the verdict | by the verdict |
 | A bare 400, 404, 405, 409 (no chain row), 413, 501 and any other 4xx | 2020 / 2009 / 2010 / 2026 / 2008 (C3) | yes | no |
 | A bare 408, 500, 502, 503, 504 and any other 5xx | 2006 / 2003 / 2015 / 2006 / 2014 / 2022 (C5) | yes | yes |
 | A 2xx with no JSON-RPC reply to a request with an id (empty, `{}`, no result and no error) | 2028 (C5) | yes | yes |

@@ -164,9 +164,6 @@ func TestClassifyDirectRPCError_A5xxWithAChainRowDecidesByTheBody(t *testing.T) 
 		body   string
 		ends   bool
 	}{
-		// Ends by the registry: MAG-5279 makes the row retryable (a not-found row), and then it fails
-		// over by its own verdict, as on main.
-		{"solana slot missing", common.ChainFamilySolana, 503, `{"jsonrpc":"2.0","id":1,"error":{"code":-32009,"message":"Slot 1 was skipped, or missing in long-term storage"}}`, !common.RouterErrorChainSolanaMissingLongTerm.Retryable},
 		{"bitcoind transaction rejected", common.ChainFamilyBitcoin, 500, `{"result":null,"error":{"code":-26,"message":"mandatory-script-verify-flag-failed"},"id":7}`, true},
 		{"parse error from the node", common.ChainFamilyUnknown, 503, `{"jsonrpc":"2.0","id":1,"error":{"code":-32700,"message":"parse error"}}`, false},
 		{"invalid request from the node", common.ChainFamilyUnknown, 503, `{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"invalid request"}}`, false},
@@ -177,6 +174,24 @@ func TestClassifyDirectRPCError_A5xxWithAChainRowDecidesByTheBody(t *testing.T) 
 			assert.Same(t, classified, common.AsRouterError(wrapped), "the body's verdict decides the retry")
 			assert.Equal(t, tc.ends, endsRelay(classified, httpErr), classified.Name)
 		})
+	}
+}
+
+// Solana's -32009 inside a 5xx fails over, as on main, before MAG-5279 makes its row retryable and
+// after: until then its row is held at the status's reading (common.ChainRowPendingInsideA5xx), and
+// from then on its own verdict fails over. The body still decides the endpoint's health.
+func TestClassifyDirectRPCError_SolanasSlotMissingInsideA5xxFailsOver_MAG5248(t *testing.T) {
+	for _, body := range []string{
+		`{"jsonrpc":"2.0","id":1,"error":{"code":-32009,"message":"Slot 1 was skipped, or missing in long-term storage"}}`,
+		`{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"Slot 1 was skipped, or missing in long-term storage"}}`,
+	} {
+		for _, status := range []int{http.StatusInternalServerError, http.StatusServiceUnavailable} {
+			httpErr := &routersession.HTTPStatusError{StatusCode: status, Status: fmt.Sprintf("%d %s", status, http.StatusText(status)), Body: []byte(body)}
+			classified, wrapped := classifyDirectRPCError(httpErr, common.ChainFamilySolana, common.TransportJsonRPC)
+			assert.Same(t, common.RouterErrorChainSolanaMissingLongTerm, classified, "%d %s: health is decided by the body", status, body)
+			assert.True(t, chainlib.ShouldRetryError(wrapped), "%d %s: the relay fails over", status, body)
+			assert.False(t, endsRelay(common.AsRouterError(wrapped), httpErr), "%d %s: the read does not end", status, body)
+		}
 	}
 }
 

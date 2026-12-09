@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -1507,25 +1508,51 @@ func ChainRowVerdictIn(scope ChainScope, errorCode int, errorMessage string) *Ro
 	return nil
 }
 
-// rowsPendingInsideA5xx are the chain rows whose reading inside a JSON-RPC 5xx still waits for a
-// ruling (ChainRowPendingInsideA5xx). Solana's -32010: a node that excludes the key from its account
-// secondary indexes, where a provider that indexes it may answer.
+// rowsPendingInsideA5xx are the chain rows whose reading inside a JSON-RPC 5xx still waits
+// (ChainRowPendingInsideA5xx), each named by its family table's own matcher:
+//   - Solana's -32010, waiting for a ruling: a node that excludes the key from its account secondary
+//     indexes, where a provider that indexes it may answer;
+//   - Solana's -32009 and its message row, a slot missing in this node's long-term storage: terminal
+//     on this table, so read by its row inside a 5xx it would end a read that main fails over.
+//     MAG-5279 makes the row a retryable not-found row, which fails over by its own verdict; its
+//     entries can be deleted then, a cleanup.
 var rowsPendingInsideA5xx = map[ChainFamily][]ErrorMatcher{
-	ChainFamilySolana: {CodeEquals(-32010)},
+	ChainFamilySolana: {
+		CodeEquals(-32009),
+		MessageContains("missing in long-term storage"),
+		CodeEquals(-32010),
+	},
 }
 
 // ChainRowPendingInsideA5xx reports whether the chain's row for an error's code and message is one
-// whose reading inside a JSON-RPC 5xx waits for a ruling (MAG-5248): there the status decides the
-// retry, as on main, so the relay fails over. Under a 2xx the row decides, as on main. The row is
-// named by its code, as its family's table names it, so the verdict stays the chain's own.
+// whose reading inside a JSON-RPC 5xx waits (rowsPendingInsideA5xx, MAG-5248): there the status
+// decides the retry, as on main, so the relay fails over. Under a 2xx the row decides, as on main. A
+// held row is named by its family table's own matcher, so the verdict stays the chain's own, and it
+// holds a reply only where it is the row that reads it: a held row that matches gives the verdict the
+// family rows give the reply (ChainRowVerdictIn).
 func ChainRowPendingInsideA5xx(scope ChainScope, errorCode int, errorMessage string) bool {
+	held := rowsPendingInsideA5xx[scope.Family]
+	if len(held) == 0 {
+		return false
+	}
+	verdict := ChainRowVerdictIn(scope, errorCode, errorMessage)
+	if verdict == nil {
+		return false
+	}
 	loweredMessage := strings.ToLower(errorMessage)
-	for _, matcher := range rowsPendingInsideA5xx[scope.Family] {
-		if matchMapping(matcher, errorCode, errorMessage, loweredMessage) {
+	for _, mapping := range chainErrorMappings[scope.Family] {
+		if mapping.RouterError == verdict && slices.ContainsFunc(held, sameErrorMatcher(mapping.Matcher)) &&
+			matchMapping(mapping.Matcher, errorCode, errorMessage, loweredMessage) {
 			return true
 		}
 	}
 	return false
+}
+
+// sameErrorMatcher reports, for a matcher, whether another is the same row's matcher: of the same
+// type with the same fields.
+func sameErrorMatcher(matcher ErrorMatcher) func(ErrorMatcher) bool {
+	return func(other ErrorMatcher) bool { return reflect.DeepEqual(matcher, other) }
 }
 
 // ClassifyErrorIn classifies an error into a RouterError for internal use (logging, metrics, endpoint health).

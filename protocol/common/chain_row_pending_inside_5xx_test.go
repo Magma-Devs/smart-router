@@ -6,12 +6,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestChainRowPendingInsideA5xx_SolanasMinus32010Only_MAG5248: only Solana's -32010 row waits for a
-// ruling inside a 5xx. The same code is Nethermind's "AlreadyKnown" on EVM, which is no Solana row,
-// and Solana's -32009 is not held (MAG-5279 makes it a retryable not-found row).
-func TestChainRowPendingInsideA5xx_SolanasMinus32010Only_MAG5248(t *testing.T) {
-	require.True(t, ChainRowPendingInsideA5xx(FamilyScope(ChainFamilySolana), -32010, "excluded from account secondary indexes; this RPC method unavailable for key"))
-	require.False(t, ChainRowPendingInsideA5xx(FamilyScope(ChainFamilySolana), -32009, "Slot 1 was skipped, or missing in long-term storage"))
+// TestChainRowPendingInsideA5xx_SolanasHeldRowsOnly_MAG5248: Solana's -32010 row waits for a ruling
+// inside a 5xx, and Solana's -32009 rows (by code and by message) until MAG-5279 makes them
+// retryable. The same -32010 is Nethermind's "AlreadyKnown" on EVM, which is no Solana row, and
+// another Solana row is not held.
+func TestChainRowPendingInsideA5xx_SolanasHeldRowsOnly_MAG5248(t *testing.T) {
+	solana := FamilyScope(ChainFamilySolana)
+	require.True(t, ChainRowPendingInsideA5xx(solana, -32010, "excluded from account secondary indexes; this RPC method unavailable for key"))
+	require.True(t, ChainRowPendingInsideA5xx(solana, -32009, "Slot 1 was skipped, or missing in long-term storage"))
+	require.True(t, ChainRowPendingInsideA5xx(solana, -32000, "Slot 1 was skipped, or missing in long-term storage"), "-32009's message row")
+	require.False(t, ChainRowPendingInsideA5xx(solana, -32016, "Minimum context slot has not been reached"))
+	require.False(t, ChainRowPendingInsideA5xx(solana, -32002, "Transaction simulation failed: slot missing in long-term storage"),
+		"the simulation row reads it first: the held message row does not hold it")
 	require.False(t, ChainRowPendingInsideA5xx(FamilyScope(ChainFamilyEVM), -32010, "AlreadyKnown"))
+	require.False(t, ChainRowPendingInsideA5xx(FamilyScope(ChainFamilyEVM), -32009, "missing in long-term storage"))
 	require.False(t, ChainRowPendingInsideA5xx(FamilyScope(ChainFamilyUnknown), -32010, "excluded from account secondary indexes"))
 }
