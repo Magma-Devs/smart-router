@@ -115,7 +115,7 @@ func TestJSONRPCRouterReplies_EachRowOfTheTable(t *testing.T) {
 		{name: "batch over the size limit", body: batch, parse: true, status: 400, code: RouterReplyRequestRefused.Code, postID: "null", sentence: "The batch holds more requests than the 2 the router accepts in one batch: split it."},
 		{name: "disabled method", body: single, err: providerNamedError(common.APIDisabledError), status: 400, code: RouterReplyRequestRefused.Code, postID: "7", sentence: "This API is disabled on this router."},
 		{name: "batch whose requests need different add-ons", body: single, err: providerNamedError(ErrBatchSpansAddOns), status: 400, code: RouterReplyRequestRefused.Code, postID: "7", sentence: "The batch holds requests that need different add-ons: send them in separate requests."},
-		{name: "unknown named provider", body: single, err: notConfiguredRelayError(), status: 400, code: RouterReplyRequestRefused.Code, postID: "7", sentence: "Selected provider is not configured"},
+		{name: "unknown named provider", body: single, err: notConfiguredRelayError(), status: 400, code: RouterReplyRequestRefused.Code, postID: "7", sentence: "Selected provider is not configured."},
 		// Part I R-C: REQUEST_REFUSED is 400 with its own code; main's 200 / -32601 is gone. A method
 		// the spec does not list never gets here: it is relayed (jsonrpc_path_not_served_test.go).
 		{name: "a request no collection of the spec takes", body: single, err: fmt.Errorf("wrapped: %w", common.APINotSupportedError), status: 400, code: RouterReplyRequestRefused.Code, postID: "7", sentence: "This path is not served."},

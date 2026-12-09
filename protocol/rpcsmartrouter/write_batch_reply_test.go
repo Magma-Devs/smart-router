@@ -314,7 +314,7 @@ func TestWriteBatchReply_APinToANameTheRouterDoesNotHaveIsTheListenersRefusal(t 
 		require.Equal(t, http.StatusBadRequest, response.StatusCode, "%s", body)
 		var reply routerWriteReply
 		require.NoError(t, json.Unmarshal(body, &reply), "one error object, not a batch reply: %s", body)
-		require.Equal(t, routersession.SelectedProviderNotConfiguredError.Error(), reply.Error.Message)
+		require.Equal(t, routersession.SelectedProviderNotConfiguredError.Error()+".", reply.Error.Message)
 		require.Equal(t, writeOutcomeNotSent, response.Header.Get(common.WRITE_OUTCOME_HEADER_NAME))
 	})
 	t.Run("a name the router has", func(t *testing.T) {

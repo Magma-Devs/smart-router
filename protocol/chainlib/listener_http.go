@@ -168,7 +168,8 @@ func (apil *chainListenerBase) relayHTTP(spec httpRelaySpec) fiber.Handler {
 func refusedRequestMessage(err error) (message string, ok bool) {
 	switch {
 	case errors.Is(err, routersession.SelectedProviderNotConfiguredError):
-		return routersession.SelectedProviderNotConfiguredError.Error(), true
+		// The sentinel's own text, a sentence with its full stop.
+		return routersession.SelectedProviderNotConfiguredError.Error() + ".", true
 	case errors.Is(err, GrpcRequestNotProtobufError):
 		return GrpcRequestNotProtobufError.Error(), true
 	case errors.Is(err, routersession.ErrGRPCRequestNotValidJSON):

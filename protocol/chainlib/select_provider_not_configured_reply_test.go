@@ -90,7 +90,7 @@ func TestListeners_ASelectedProviderThatIsNotConfiguredIsAClientError(t *testing
 					text := string(respBody)
 
 					require.Equal(t, http.StatusBadRequest, resp.StatusCode, "a refused request is a client error: %s", text)
-					require.Contains(t, text, "Selected provider is not configured")
+					require.Contains(t, text, "Selected provider is not configured.")
 					for _, name := range configuredProviderNames {
 						require.NotContains(t, text, name, "the reply must not list the router's providers")
 					}
@@ -117,7 +117,7 @@ func TestListeners_ASelectedProviderThatIsNotConfiguredIsAClientError(t *testing
 						}
 						require.Equal(t, wantID, string(reply.ID), "the caller's id")
 						require.Equal(t, RouterReplyRequestRefused.Code, reply.Error.Code)
-						require.Equal(t, "Selected provider is not configured", reply.Error.Message)
+						require.Equal(t, "Selected provider is not configured.", reply.Error.Message)
 						require.Equal(t, map[string]string{"router_error": RouterReplyRequestRefused.Name, "guid": guid}, reply.Error.Data)
 					case spectypes.APIInterfaceGraphQL:
 						var reply map[string]json.RawMessage
@@ -129,7 +129,7 @@ func TestListeners_ASelectedProviderThatIsNotConfiguredIsAClientError(t *testing
 						}
 						require.NoError(t, json.Unmarshal(reply["errors"], &errorsList))
 						require.Len(t, errorsList, 1)
-						require.Equal(t, "Selected provider is not configured", errorsList[0].Message)
+						require.Equal(t, "Selected provider is not configured.", errorsList[0].Message)
 						require.Equal(t, "REQUEST_REFUSED", errorsList[0].Extensions["code"])
 						require.Equal(t, guid, errorsList[0].Extensions["guid"])
 					}
@@ -180,7 +180,7 @@ func TestGrpcChainListener_ASelectedProviderThatIsNotConfiguredIsInvalidArgument
 	st, ok := status.FromError(err)
 	require.True(t, ok, "a gRPC status: %v", err)
 	require.Equal(t, codes.InvalidArgument, st.Code())
-	require.Equal(t, "Selected provider is not configured", st.Message())
+	require.Equal(t, "Selected provider is not configured.", st.Message())
 	for _, name := range configuredProviderNames {
 		require.NotContains(t, st.Message(), name)
 	}
