@@ -134,8 +134,11 @@ func worseRelayEnd(writes, reads *relayEnd) *relayEnd {
 // no element for a write ends ok or node_error, and the client is told the write may have run. The
 // event then reads as a write_unknown does: error "transaction status unclear: …"
 // (errUnclearWriteNoElement), error_code by the write_unknown rules (splitWriteUnknownCode) and the
-// write part's stop_reason, never the read part's beside a write's code. As on a lone write_unknown,
-// has_reply is false, reply_bytes absent and served_by empty.
+// write part's stop_reason, never the read part's beside a write's code.
+//
+// An event that ends other than ok or node_error (write_unknown, no_answer: a read no provider
+// answered beside a write's hash) has has_reply false, no reply_bytes and an empty served_by, as a lone
+// relay that ends so, whatever the other part's reply.
 //
 // A write whose object is the router's rejected element (NODE_REPLY_UNFRAMED), told so from one object
 // the write part's node answered (not an array), reads as a lone write a node refused with that object
@@ -208,10 +211,14 @@ func (rpcss *RPCSmartRouterServer) splitRelayEnd(ctx context.Context, protocolMe
 			end.attempts = append(end.attempts, attempt)
 		}
 	}
-	// A write_unknown is an error the client got, whatever the reply's other objects: has_reply is true
-	// exactly on ok and node_error, reply_bytes is absent when the client got an error, write_unknown
-	// included, and served_by is empty then (RELAY-END-EVENT.md), as on a lone write_unknown.
-	if end.outcome == relayOutcomeWriteUnknown {
+	// An event that ends other than ok or node_error is an error the client got, whatever the reply's
+	// other objects (a write's hash beside a read no provider answered): has_reply is true exactly on
+	// ok and node_error, reply_bytes is absent when the client got an error, write_unknown included,
+	// and served_by is "" when the client got an error (RELAY-END-EVENT.md's has_reply, reply_bytes and
+	// served_by rows), as on a lone no_answer or write_unknown.
+	switch end.outcome {
+	case relayOutcomeOK, relayOutcomeNodeError:
+	default:
 		end.hasReply, end.replyBytes, end.servedBy = false, -1, ""
 	}
 	if w != nil {

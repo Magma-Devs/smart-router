@@ -142,7 +142,11 @@ func TestWriteBatchSplit_AReadNoProviderAnswersGetsTheRoutersObject(t *testing.T
 // A split batch is one client request (Part I R-O: "one relay_end, one increment of the per-request
 // counter"). Its parts are relays, so the request writes one relay_end, under the client's whole-batch
 // method, with both parts' attempts, each marked with its part. Its outcome is the worse part's: a
-// read no provider answered beside an accepted write is no_answer.
+// read no provider answered beside an accepted write is no_answer. An event that ends no_answer reads
+// as a lone no_answer does, whatever the write part's reply: has_reply false ("true exactly when
+// outcome is ok or node_error"), no reply_bytes ("absent when the client got an error") and an empty
+// served_by ("" when the client got an error), RELAY-END-EVENT.md. Before, the write part's reply
+// made it has_reply true, with reply_bytes and the write's upstream in served_by.
 func TestWriteBatchSplit_TheRequestWritesOneRelayEnd(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
@@ -192,6 +196,15 @@ func TestWriteBatchSplit_TheRequestWritesOneRelayEnd(t *testing.T) {
 			require.Equal(t, 2, parts["write"], "a write attempt per provider: %v", attempts)
 			require.GreaterOrEqual(t, parts["read"], 1, "the read's attempts: %v", attempts)
 			require.Equal(t, len(attempts), parts["write"]+parts["read"], "every attempt names its part")
+			if tc.outcome == relayOutcomeOK {
+				require.Equal(t, true, event["has_reply"], event)
+				require.Contains(t, event, "reply_bytes", event)
+				require.NotEmpty(t, event["served_by"], event)
+				return
+			}
+			require.Equal(t, false, event["has_reply"], "has_reply is true exactly on ok and node_error: %v", event)
+			require.NotContains(t, event, "reply_bytes", "absent when the client got an error: %v", event)
+			require.Equal(t, "", event["served_by"], "empty when the client got an error: %v", event)
 		})
 	}
 }
