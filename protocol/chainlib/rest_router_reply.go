@@ -41,8 +41,8 @@ import (
 //	Any method, on a spec with no enabled REST collection [2]       400          REQUEST_REFUSED
 //	A write whose outcome is unknown                                500          OUTCOME_UNKNOWN
 //	The pinned provider cannot be asked or has already failed       500 [1]      PROVIDER_UNAVAILABLE
-//	No provider can serve the request, cross-validation cannot
-//	be staffed                                                      503          NO_PROVIDERS
+//	No provider can serve the request and none was asked,
+//	cross-validation cannot be staffed                              503          NO_PROVIDERS
 //	No provider answered: refused, dropped (an unclassified broken
 //	connection included), or nothing to forward                    502          NO_PROVIDER_ANSWER
 //	No provider answered: timed out                                 504          NO_PROVIDER_ANSWER
@@ -199,7 +199,8 @@ func restRefusal(err error) (reply restRouterReply, ok bool) {
 //   - the pinned provider cannot be asked, or has already failed: PROVIDER_UNAVAILABLE at the relay's
 //     status;
 //   - no provider can serve the request (none left in the pool, every endpoint disabled, every one
-//     too far behind the chain tip): NO_PROVIDERS, 503;
+//     too far behind the chain tip) and none was asked: NO_PROVIDERS, 503. After a provider was
+//     asked, the same causes fall to the rows below, as on gRPC (grpcRelayFailedReply);
 //   - the request's budget ran out before an attempt came back: NO_PROVIDER_ANSWER, 504;
 //   - a provider was asked and none gave an answer the router could forward (the reply names one, or
 //     the result carries a provider's status), or a provider attempt failed in transport in a way
@@ -229,12 +230,17 @@ func restRouterReplyFor(relayResult *common.RelayResult, err error) restRouterRe
 			return restRouterReply{status: failedRelayStatus(relayResult), code: RouterReplyNoProviderAnswer, message: "Too few providers answered to cross-validate this request."}
 		}
 	}
+	// The pin, and a pool with nothing to ask, are named as gRPC names them (notServedNamedCode): an
+	// empty pool is NO_PROVIDERS only when no provider was asked. Once one was, the request ran out
+	// of providers after an attempt, and the rows below read it as NO_PROVIDER_ANSWER.
+	nothingSent := !providerWasAsked(relayResult) && !carriesProviderStatus(relayResult)
+	if routerError, named := notServedNamedCode(err, nothingSent); named {
+		if routerError == RouterReplyProviderUnavailable {
+			return restRouterReply{status: failedRelayStatus(relayResult), code: routerError, message: "The selected provider cannot be asked."}
+		}
+		return restRouterReply{status: http.StatusServiceUnavailable, code: routerError, message: "No provider can serve this request."}
+	}
 	switch {
-	case errors.Is(err, routersession.SelectedProviderUnavailableError), errors.Is(err, routersession.SelectedProviderAlreadyFailedError):
-		return restRouterReply{status: failedRelayStatus(relayResult), code: RouterReplyProviderUnavailable, message: "The selected provider cannot be asked."}
-	case errors.Is(err, routersession.PairingListEmptyError), errors.Is(err, routersession.AllProviderEndpointsDisabledError),
-		errors.Is(err, routersession.ConsistencyPreValidationError):
-		return restRouterReply{status: http.StatusServiceUnavailable, code: RouterReplyNoProviders, message: "No provider can serve this request."}
 	case errors.Is(err, context.DeadlineExceeded):
 		// The budget ran out, waiting to select a provider included: the relay ends with its
 		// context's own error, and GetSessions' selection-lock error never reaches a listener.
