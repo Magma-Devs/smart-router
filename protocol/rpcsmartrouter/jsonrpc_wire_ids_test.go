@@ -2,6 +2,7 @@ package rpcsmartrouter
 
 import (
 	"encoding/json"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -289,4 +290,43 @@ func TestReplyAnswers_EachObjectIsReadOnTheRoutersIDs(t *testing.T) {
 	require.Equal(t, []int{0}, single.replyAnswers([]byte(`{"id":`+ids(single)[0]+`}`)))
 	require.Equal(t, []int{-1}, single.replyAnswers([]byte(`{"id":null}`)), "the node's own null is not the caller's")
 	require.Nil(t, withWireIDs([]byte(`{"method":"a"}`)).replyAnswers([]byte(`{"id":null}`)), "a notification has no id to read")
+}
+
+// largeSplitReply is a node's reply to a batch of two the router sent, each object under its router id,
+// the first's result size bytes long: the reply a split part's sender reads its pairing from.
+func largeSplitReply(size int) (*wireRequest, []byte) {
+	wire := withWireIDs([]byte(`[{"jsonrpc":"2.0","id":1,"method":"a"},{"jsonrpc":"2.0","id":2,"method":"b"}]`))
+	reply := `[{"jsonrpc":"2.0","id":` + wire.elements[1].wire + `,"result":"0x` + strings.Repeat("ab", size/2) +
+		`"},{"jsonrpc":"2.0","id":` + wire.elements[0].wire + `,"result":"0x1"}]`
+	return wire, []byte(reply)
+}
+
+// A split part's sender reads which request each object of the node's reply answers on every attempt,
+// and the reply may be tens of megabytes. It is read in place: what one read allocates is a small
+// fraction of the reply, not a copy of it. Before, gjson.ParseBytes copied the whole reply into a string
+// first (Parse(string(json))), one reply-sized allocation per attempt.
+func TestReplyAnswers_AReplyIsReadWithoutACopy(t *testing.T) {
+	const size = 8 << 20
+	wire, reply := largeSplitReply(size)
+	require.Equal(t, []int{1, 0}, wire.replyAnswers(reply))
+	const runs = 5
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	for i := 0; i < runs; i++ {
+		_ = wire.replyAnswers(reply)
+	}
+	runtime.ReadMemStats(&after)
+	perRead := (after.TotalAlloc - before.TotalAlloc) / runs
+	require.Less(t, perRead, uint64(size/8), "bytes allocated per read of a %d-byte reply", len(reply))
+}
+
+func BenchmarkReplyAnswers_LargeReply(b *testing.B) {
+	wire, reply := largeSplitReply(8 << 20)
+	b.ReportAllocs()
+	b.SetBytes(int64(len(reply)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = wire.replyAnswers(reply)
+	}
 }

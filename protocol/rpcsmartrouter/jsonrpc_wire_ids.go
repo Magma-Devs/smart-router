@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"unsafe"
 
 	"github.com/tidwall/gjson"
 
@@ -525,6 +526,9 @@ func (r *wireRequest) byRequestOrder(reply, trimmed []byte, offset int, byWire m
 // null-id object (a request it could not read) carry the same id; only this tells them apart, so a
 // split batch's part pairs its reply by it (partReplyObjects). nil for a reply that is not a JSON
 // object or array, or a request the router sent no id for.
+//
+// The reply, which may be tens of megabytes, is read in place (parsedInPlace), with no copy per
+// attempt; nothing read from it outlives the call.
 func (r *wireRequest) replyAnswers(reply []byte) []int {
 	if r == nil || r.ids == 0 {
 		return nil
@@ -533,7 +537,7 @@ func (r *wireRequest) replyAnswers(reply []byte) []int {
 	if len(trimmed) == 0 || (trimmed[0] != '{' && trimmed[0] != '[') {
 		return nil
 	}
-	parsed := gjson.ParseBytes(trimmed)
+	parsed := parsedInPlace(trimmed)
 	members := []gjson.Result{parsed}
 	if parsed.IsArray() {
 		members = arrayMembers(parsed)
@@ -562,6 +566,14 @@ func (r *wireRequest) replyAnswers(reply []byte) []int {
 		sort.Ints(answers)
 	}
 	return answers
+}
+
+// parsedInPlace is body parsed without copying it: gjson.ParseBytes is Parse(string(body)), a copy of
+// the whole body. The result, and every string read from it, shares body's bytes, so body must not
+// change while they are in use and none may be kept past the call that reads them: copy what is kept.
+// body is not empty.
+func parsedInPlace(body []byte) gjson.Result {
+	return gjson.Parse(unsafe.String(unsafe.SliceData(body), len(body)))
 }
 
 // wireIndex is the request a reply's id names, by the router's ids in byWire.
