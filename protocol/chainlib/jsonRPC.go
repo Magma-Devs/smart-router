@@ -107,9 +107,23 @@ func (apip *JsonRPCChainParser) ParseMsg(url string, data []byte, connectionType
 	internalPath := ""
 	if apip.isValidInternalPath(url) {
 		internalPath = url
+	} else if !apip.hasRootBaseCollection(connectionType) {
+		// A request on no path of a spec that serves one internal path and no root goes to that path
+		// (Part I R-C: "a one-path spec forwards it to that path"). A method the spec lists already
+		// went there; a method it does not list now does too, as a read (section 1, "Unknown methods").
+		if served := apip.baseCollectionPaths(connectionType); len(served) == 1 {
+			internalPath = served[0]
+		}
 	}
 	walk, err := apip.BaseChainParser.walkRPCMessages(msgs, connectionType, internalPath, metadata, isBatch, true, &extensionInfo)
 	if err != nil {
+		if errors.Is(err, common.APINotSupportedError) {
+			// A method the spec does not list is relayed as a Default- api on any path a collection
+			// serves (Part I section 1, "Unknown methods"), so the walk only misses a collection for one
+			// sent on no path of a spec whose collections sit on more than one: it matches no single
+			// internal path, refused with the paths that are served (R-C).
+			return nil, &JSONRPCPathNotServedError{Served: apip.baseCollectionPaths(connectionType), err: err}
+		}
 		return nil, err
 	}
 	api, apiCollection := walk.api, walk.collection

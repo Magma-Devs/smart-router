@@ -62,7 +62,7 @@ func wsFailedRelayCases() []wsFailedRelayCase {
 		}},
 		{name: "relay error with no verdict", err: errors.New("all providers failed")},
 		{name: "selected provider not configured", err: routersession.SelectedProviderNotConfiguredError},
-		{name: "method not found", parseErr: common.APINotSupportedError},
+		{name: "path not served", parseErr: common.APINotSupportedError},
 		{name: "batch refused", parseErr: rpcInterfaceMessages.ErrJsonrpcBatchRefused},
 		{name: "batch too large", parseErr: ErrBatchRequestSizeExceeded},
 		{name: "body that is not JSON", parseErr: parserSyntaxError},
@@ -169,7 +169,7 @@ func TestWebsocketFailedRelay_AnswersAsThePOSTHandlerDoes(t *testing.T) {
 					}
 					require.Equal(t, "<GUID>", gjson.GetBytes(frame, "error.data.guid").String(), "the router's own frame carries its guid")
 					// The POST body's error, with the guid in error.data, under the caller's id: the
-					// HTTP templates (method not found, batch errors, parse error) keep their own id.
+					// HTTP templates (path not served, batch errors, parse error) keep their own id.
 					// Built here by hand, not with the functions under test.
 					require.Equal(t, "2.0", gjson.GetBytes(frame, "jsonrpc").String())
 					require.Equal(t, gjson.GetBytes(post, "error.code").Raw, gjson.GetBytes(frame, "error.code").Raw)
@@ -271,7 +271,7 @@ func TestWebsocketFailedRelay_TheRoutersFrameIsJSONUnderTheCallersID(t *testing.
 		name, request, wantID string
 		failure               wsFailedRelayCase
 	}{
-		{"string id, method not found", `{"jsonrpc":"2.0","id":"abc","method":"nope","params":[]}`, `"abc"`, wsFailedRelayCase{parseErr: common.APINotSupportedError}},
+		{"string id, path not served", `{"jsonrpc":"2.0","id":"abc","method":"nope","params":[]}`, `"abc"`, wsFailedRelayCase{parseErr: common.APINotSupportedError}},
 		{"string id, relay error", `{"jsonrpc":"2.0","id":"abc","method":"status","params":[]}`, `"abc"`, wsFailedRelayCase{err: errors.New("all providers failed")}},
 		{"malformed frame", `{`, "null", wsFailedRelayCase{parseErr: parserSyntaxError}},
 		{"malformed frame, relay error", `{`, "null", wsFailedRelayCase{err: errors.New("all providers failed")}},
@@ -445,8 +445,8 @@ func (l *lockedLines) String() string {
 }
 
 // MAG-4478: a batch the chain refuses is the client's request, not a failure: its frame writes no
-// error line, as before this change and as on POST. A frame that does fail (a method the spec does
-// not declare) still writes one.
+// error line, as before this change and as on POST. A frame that does fail (a path no collection
+// serves) still writes one.
 func TestWebsocketFailedRelay_ARefusedBatchWritesNoErrorLine(t *testing.T) {
 	batch := `[{"jsonrpc":"2.0","id":7,"method":"eth_call","params":[]}]`
 	for _, tc := range []struct {
@@ -456,7 +456,7 @@ func TestWebsocketFailedRelay_ARefusedBatchWritesNoErrorLine(t *testing.T) {
 		wantLine bool
 	}{
 		{"batch refused", rpcInterfaceMessages.ErrJsonrpcBatchRefused, "-32090", false},
-		{"method not found", common.APINotSupportedError, "-32601", true},
+		{"path not served", common.APINotSupportedError, "-32090", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			withMaskedErrors(t, "false")

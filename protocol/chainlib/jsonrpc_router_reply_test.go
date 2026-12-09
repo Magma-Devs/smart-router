@@ -115,7 +115,10 @@ func TestJSONRPCRouterReplies_EachRowOfTheTable(t *testing.T) {
 		{name: "disabled method", body: single, err: providerNamedError(common.APIDisabledError), status: 400, code: RouterReplyRequestRefused.Code, postID: "7", sentence: "This API is disabled on this router."},
 		{name: "batch whose requests need different add-ons", body: single, err: providerNamedError(ErrBatchSpansAddOns), status: 400, code: RouterReplyRequestRefused.Code, postID: "7", sentence: "The batch holds requests that need different add-ons: send them in separate requests."},
 		{name: "unknown named provider", body: single, err: notConfiguredRelayError(), status: 400, code: RouterReplyRequestRefused.Code, postID: "7", sentence: "Selected provider is not configured"},
-		{name: "method the spec does not declare", body: single, err: fmt.Errorf("wrapped: %w", common.APINotSupportedError), status: 200, code: -32601, postID: "7", sentence: "Method not found."},
+		// Part I R-C: REQUEST_REFUSED is 400 with its own code; main's 200 / -32601 is gone. A method
+		// the spec does not list never gets here: it is relayed (jsonrpc_path_not_served_test.go).
+		{name: "a request no collection of the spec takes", body: single, err: fmt.Errorf("wrapped: %w", common.APINotSupportedError), status: 400, code: RouterReplyRequestRefused.Code, postID: "7", sentence: "This path is not served."},
+		{name: "a path no collection of the spec serves", body: single, err: &JSONRPCPathNotServedError{Served: []string{"/C/avax", "/C/rpc", "/P", "/X"}, err: common.APINotSupportedError}, status: 400, code: RouterReplyRequestRefused.Code, postID: "7", sentence: "This path is not served: send the request to one of /C/avax, /C/rpc, /P, /X."},
 		{name: "pinned provider cannot be asked", body: single, err: providerNamedError(routersession.SelectedProviderUnavailableError), status: 500, code: RouterReplyProviderUnavailable.Code, postID: "7", sentence: "The selected provider cannot be asked."},
 		{name: "no provider configured", body: single, err: providerNamedError(routersession.PairingListEmptyError), status: 503, code: RouterReplyNoProviders.Code, postID: "7", sentence: "No provider can serve this request."},
 		{name: "no provider replied: refused", body: single, result: noAnswer(false), err: providerNamedError(errors.New("all providers failed")), status: 502, code: RouterReplyNoProviderAnswer.Code, postID: "7", sentence: "No provider answered this request."},
@@ -312,7 +315,8 @@ func TestJSONRPCFailedRelayStatus_IsTheReplysStatus(t *testing.T) {
 		err    error
 	}{
 		{"parse error", nil, &gojson.SyntaxError{}},
-		{"method not found", nil, common.APINotSupportedError},
+		{"path not served", nil, common.APINotSupportedError},
+		{"a Tendermint request that names no method", nil, ErrTendermintURINamesNoMethod},
 		{"batch over the limit", nil, ErrBatchRequestSizeExceeded},
 		{"no providers", nil, routersession.PairingListEmptyError},
 		{"cross-validation cannot be staffed", &common.RelayResult{StatusCode: 500, CrossValidationFailureReason: common.CrossValidationReasonInsufficientCapacity}, errors.New("cv")},

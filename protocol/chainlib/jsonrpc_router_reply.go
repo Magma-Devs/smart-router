@@ -29,15 +29,15 @@ import (
 // provider, no address and no transport or internal error: those stay in the router's log line under
 // the same guid.
 //
-//	The body is not JSON                                           400   -32700 [1]
+//	The body is not JSON, a Tendermint POST with no body           400   -32700 [1]
 //	The body is JSON but no request (a number, a string, an array
-//	of them), an empty batch, a request that names no method, a
-//	batch over the size limit, a batch the chain does not take, a
-//	batch whose requests need different add-ons, a method the spec
-//	switches off, a named provider not configured, unusable
-//	cross-validation headers, a router-providers-block that
-//	excludes every provider                                        400   REQUEST_REFUSED [1]
-//	A method the spec does not declare                             200   -32601 [1]
+//	of them), an empty batch, a request that names no method (a
+//	Tendermint GET of the root too), a batch over the size limit,
+//	a batch the chain does not take, a batch whose requests need
+//	different add-ons, a path no collection of the spec serves, a
+//	method the spec switches off, a named provider not configured,
+//	unusable cross-validation headers, a router-providers-block
+//	that excludes every provider                                   400   REQUEST_REFUSED [1]
 //	GET without a WebSocket upgrade, HEAD, PUT, PATCH, DELETE, a
 //	method the web framework does not know (JSON-RPC)              405   REQUEST_REFUSED, Allow: POST
 //	DELETE, PUT, PATCH, an unknown method (Tendermint RPC)         405   REQUEST_REFUSED, Allow [2]
@@ -52,8 +52,10 @@ import (
 //	Anything else, which the router did not expect                 500   ROUTER_FAULT
 //
 // [1] A refusal of the request as a whole: one error object under the caller's id, null for a
-// batch and for a body with no id. -32700 and -32601 are JSON-RPC's own codes for those two cases;
-// error.data.router_error says REQUEST_REFUSED beside them. A write refused so is still a 400 (Part
+// batch and for a body with no id. -32700 is JSON-RPC's own parse error, the one code Part I R-C
+// keeps; error.data.router_error says REQUEST_REFUSED beside it. A method the spec does not list is
+// no refusal: it is relayed as a read on any path a collection serves (Part I section 1, "Unknown
+// methods"), and a node's refusal of it is forwarded. A write refused so is still a 400 (Part
 // I: REQUEST_REFUSED is 400 everywhere, write or not), and its error.data also carries write_outcome
 // not_sent and its tx_hash (refusedWriteFields). A write whose router-providers-block excludes every
 // provider is the exception: it gets the router's 200 not-sent write reply (jsonRPCRefusalFor).
@@ -90,6 +92,36 @@ var (
 	ErrBatchSpansAddOns = errors.New("the batch holds requests that need different add-ons")
 )
 
+// JSONRPCPathNotServedError is a JSON-RPC request the parser could place on no collection: a method
+// the spec does not list, sent on no path of a spec whose collections all sit on internal paths, more
+// than one of them (Avalanche's /C/avax, /C/rpc, /P, /X). It matches no single internal path, so Part
+// I R-C refuses it with 400, the ambiguity named: the reply names the paths. A method the spec lists
+// goes to the path that lists it, a spec with one internal path sends every request there (R-C: "a
+// one-path spec forwards it to that path"), and on any path a collection serves a method the spec
+// does not list is relayed as a read (section 1, "Unknown methods"). A spec switched off serves no
+// path, and every request to it lands here. It is common.APINotSupportedError.
+type JSONRPCPathNotServedError struct {
+	// Served is the paths the spec's base collections serve, sorted; empty when it serves none.
+	Served []string
+	err    error
+}
+
+func (e *JSONRPCPathNotServedError) Error() string {
+	return "no collection serves the request's path (served: " + strings.Join(e.Served, ", ") + "): " + e.err.Error()
+}
+
+func (e *JSONRPCPathNotServedError) Unwrap() error {
+	return e.err
+}
+
+// sentence is the reply's sentence: it names the paths the caller can send the request to.
+func (e *JSONRPCPathNotServedError) sentence() string {
+	if len(e.Served) == 0 {
+		return "This router serves no JSON-RPC request for this chain."
+	}
+	return "This path is not served: send the request to one of " + strings.Join(e.Served, ", ") + "."
+}
+
 // parseJsonRPCRequests is the requests a JSON-RPC or Tendermint RPC body holds, the way both parsers
 // read one (rpcInterfaceMessages.ParseJsonRPCMsgWithBatchFlag), and whether it is a batch. A body that
 // is not JSON keeps the parser's own error, which is JSON-RPC's parse error; any other body the
@@ -118,7 +150,7 @@ func parseJsonRPCRequests(data []byte) (msgs []rpcInterfaceMessages.JsonrpcMessa
 type jsonRPCRouterReply struct {
 	status int
 	// code is the router error error.data.router_error names; jsonRPCCode, when set, is the error's
-	// code in its place (JSON-RPC's own -32700 and -32601).
+	// code in its place (JSON-RPC's own -32700, the parse error).
 	code        RouterReplyCode
 	jsonRPCCode int
 	message     string
@@ -207,6 +239,12 @@ func jsonRPCFailedRelayReplyOf(relayResult *common.RelayResult, err error, guid 
 		logger.GetUniqueGuidResponseForError(err, guid)
 	}
 	if refused {
+		if !uri && errors.Is(err, ErrTendermintURINamesNoMethod) {
+			// A Tendermint POST, or a WebSocket frame, with no body: the parser reads an empty body as
+			// a URI request of the root, but an empty body is not JSON (J1), so the answer is the parse
+			// error under id null, as for any other body that is not JSON. The status is the same 400.
+			refusal = jsonRPCParseErrorReply
+		}
 		return refusal.failedRelayReply(requestBody, guid, uri)
 	}
 	if cf := relayResult.GetClientFacing(); cf != nil && cf.UpstreamStatus != 0 {
@@ -308,12 +346,25 @@ func jsonRPCRefusal(err error) (reply jsonRPCRouterReply, ok bool) {
 		return jsonRPCRouterReply{status: http.StatusBadRequest, code: RouterReplyRequestRefused, message: message, wholeRequest: true}, true
 	}
 	var syntaxErr *gojson.SyntaxError
+	var pathNotServed *JSONRPCPathNotServedError
 	switch {
 	case errors.As(err, &syntaxErr):
-		return jsonRPCRouterReply{
-			status: http.StatusBadRequest, code: RouterReplyRequestRefused, jsonRPCCode: -32700,
-			message: "Parse error: the request body is not valid JSON.", wholeRequest: true, listenerAnswer: true,
-		}, true
+		return jsonRPCParseErrorReply, true
+	case errors.As(err, &pathNotServed):
+		reply, ok = refused(pathNotServed.sentence())
+		reply.listenerAnswer = true
+		return reply, ok
+	case errors.Is(err, ErrTendermintURINamesNoMethod):
+		// A Tendermint GET of the root names no method (J2, "method missing"). A POST with no body
+		// reaches the parser the same way and is the parse error instead (jsonRPCFailedRelayReplyOf).
+		reply, ok = refused(requestNamesNoMethodMessage)
+		reply.listenerAnswer = true
+		return reply, ok
+	case errors.Is(err, common.APINotSupportedError):
+		// Any other request the parser could not place on a collection of the spec.
+		reply, ok = refused("This path is not served.")
+		reply.listenerAnswer = true
+		return reply, ok
 	case errors.Is(err, ErrBatchRequestSizeExceeded):
 		reply, ok = refused(batchTooLargeMessage())
 		reply.listenerAnswer = true
@@ -322,19 +373,12 @@ func jsonRPCRefusal(err error) (reply jsonRPCRouterReply, ok bool) {
 		reply, ok = refused("This chain does not accept that request inside a batch: send it as a single request.")
 		reply.listenerAnswer = true
 		return reply, ok
-	case errors.Is(err, common.APINotSupportedError):
-		// A method the spec does not declare, and a Tendermint GET that names none
-		// (ErrTendermintURINamesNoMethod): JSON-RPC's method-not-found, under HTTP 200 as before.
-		return jsonRPCRouterReply{
-			status: http.StatusOK, code: RouterReplyRequestRefused, jsonRPCCode: -32601,
-			message: "Method not found.", wholeRequest: true, listenerAnswer: true,
-		}, true
 	case errors.Is(err, ErrJsonRPCNotARequest):
 		return refused("The request body is not a JSON-RPC request object or a batch of them.")
 	case errors.Is(err, ErrJsonRPCEmptyBatch):
 		return refused("The batch is empty.")
 	case errors.Is(err, ErrJsonRPCRequestNamesNoMethod):
-		return refused("Every request must name a method.")
+		return refused(requestNamesNoMethodMessage)
 	case errors.Is(err, ErrBatchSpansAddOns):
 		return refused("The batch holds requests that need different add-ons: send them in separate requests.")
 	}
@@ -346,6 +390,17 @@ func jsonRPCRefusal(err error) (reply jsonRPCRouterReply, ok bool) {
 	}
 	return jsonRPCRouterReply{}, false
 }
+
+// jsonRPCParseErrorReply is the router's reply to a body that is not JSON (J1): JSON-RPC's parse error,
+// the one router reply that keeps JSON-RPC's own code (Part I R-C: "The parse error stays -32700"),
+// with REQUEST_REFUSED in error.data, under id null.
+var jsonRPCParseErrorReply = jsonRPCRouterReply{
+	status: http.StatusBadRequest, code: RouterReplyRequestRefused, jsonRPCCode: -32700,
+	message: "Parse error: the request body is not valid JSON.", wholeRequest: true, listenerAnswer: true,
+}
+
+// requestNamesNoMethodMessage is the sentence of the refusal of a request that names no method.
+const requestNamesNoMethodMessage = "Every request must name a method."
 
 // batchTooLargeMessage is the sentence of the 400 of a batch over the operator's size limit: it names
 // the limit when one is set, as it is whenever a batch is refused for its size.

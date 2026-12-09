@@ -185,7 +185,7 @@ func NewConsumerWebsocketManager(options ConsumerWebsocketManagerOptions) *Consu
 func (cwm *ConsumerWebsocketManager) failedFrame(relayResult *common.RelayResult, err error, msgSeed string, request []byte, timeTaken time.Duration) []byte {
 	failed := failedRelayReplyFor(relayResult, err, msgSeed, request, cwm.failedRelay, cwm.rpcConsumerLogs)
 	// Every failed frame writes its failure line, the listener's own answers too (a parse error, a
-	// method the spec does not declare), as the frame loop always has: unlike the HTTP handlers. A
+	// path no collection serves), as the frame loop always has: unlike the HTTP handlers. A
 	// batch the chain refuses is the client's request, not a failure, and writes none, as before
 	// and as on POST.
 	if !errors.Is(err, rpcInterfaceMessages.ErrJsonrpcBatchRefused) {

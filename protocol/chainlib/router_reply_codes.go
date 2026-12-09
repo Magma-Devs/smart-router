@@ -22,8 +22,8 @@ import (
 // On JSON-RPC and Tendermint RPC every reply the router writes itself carries one, in error.code and
 // error.data.router_error (MAG-5247, jsonRPCFailedRelayReply): its refusals, a request no provider
 // answered or could serve, and a write that no provider served (OUTCOME_UNKNOWN, and the not-sent
-// replies, ConvertToJsonRpcRouterError). A body that is not JSON keeps JSON-RPC's own -32700, and a
-// method the spec does not declare its -32601, with REQUEST_REFUSED in error.data.router_error.
+// replies, ConvertToJsonRpcRouterError). A body that is not JSON keeps JSON-RPC's own -32700, with
+// REQUEST_REFUSED in error.data.router_error (Part I R-C: "The parse error stays -32700").
 // CLIENT_RATE_LIMITED is reserved.
 //
 // On REST every reply the router writes itself carries one, by name, in error.code and

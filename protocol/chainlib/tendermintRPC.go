@@ -77,8 +77,9 @@ func (apip *TendermintChainParser) CraftMessage(parsing *spectypes.ParseDirectiv
 // or a request with no body, which is how a POST without one parses.
 // CometBFT answers one with its HTML list of endpoints, whose links name the host the router called
 // the node by: no reply the router can pass on, and an attempt that fails and is charged to the
-// endpoint. So the router answers the request itself, before asking any provider, as it answers an
-// API the spec does not declare: with JSON-RPC's method-not-found (MAG-5267).
+// endpoint. So the router answers the request itself, before asking any provider (MAG-5267): a GET
+// with 400 and REQUEST_REFUSED, as any request that names no method (Part IV J2), and a POST with no
+// body with the parse error, since an empty body is not JSON (J1; jsonRPCFailedRelayReplyOf).
 var ErrTendermintURINamesNoMethod = fmt.Errorf("the request names no method: %w", common.APINotSupportedError)
 
 // ParseMsg parses message data into chain message object
@@ -309,8 +310,7 @@ func (apil *TendermintRpcChainListener) Serve(ctx context.Context, cmdFlags comm
 		logModule: "tendermint http in/out",
 		// The POST handler's replies, each under "id": -1, since a GET has no id (Part I R-C,
 		// MAG-5247). A GET that names no method (ErrTendermintURINamesNoMethod) is refused before any
-		// provider is asked with the method-not-found the POST handler gives an API the spec does not
-		// declare.
+		// provider is asked, with 400 and REQUEST_REFUSED.
 		failed: failedRelayShape{routerReply: tendermintURIFailedRelayReply},
 	})
 

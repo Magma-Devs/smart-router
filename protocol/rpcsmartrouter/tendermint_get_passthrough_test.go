@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils/rand"
@@ -236,9 +237,9 @@ func TestTendermintGETReachesTheNodeAsAGET_MAG5267(t *testing.T) {
 	// without a query, or a request with no body, which a POST without one parses as. CometBFT would
 	// answer it with its HTML list of endpoints, which names the node's host and is no reply the
 	// router can pass on. No provider is asked and no endpoint is charged. The reply is the router's
-	// own method-not-found, the one the POST handler gives an API the spec does not declare: -32601
-	// under "id": -1 for a GET (Part I R-C) and null for a POST with no body (JSON-RPC's id for a
-	// request whose id cannot be read), with router_error and the guid in error.data (MAG-5247).
+	// own refusal, HTTP 400 with router_error and the guid in error.data (MAG-5247): a GET names no
+	// method, REQUEST_REFUSED's code under "id": -1 (Part IV J2, Part I R-C); a POST with no body is
+	// not JSON, the parse error under null, JSON-RPC's id for a request whose id cannot be read (J1).
 	for _, tc := range []struct{ name, method, path, body string }{
 		{name: "a GET of the root", method: http.MethodGet, path: "/"},
 		{name: "a GET of the root with a query", method: http.MethodGet, path: "/?height=5"},
@@ -262,13 +263,13 @@ func TestTendermintGETReachesTheNodeAsAGET_MAG5267(t *testing.T) {
 			require.Zero(t, node.hits.Load(), "no provider is asked")
 			// Read without the endpoint's lock: no relay ran, so nothing else wrote it.
 			require.Zero(t, endpoints[0].ConnectionRefusals, "no endpoint is charged")
-			require.Equal(t, http.StatusOK, read.status)
-			id := "-1"
+			require.Equal(t, http.StatusBadRequest, read.status)
+			id, code, message := "-1", strconv.Itoa(chainlib.RouterReplyRequestRefused.Code), "Every request must name a method."
 			if tc.method == http.MethodPost {
-				id = "null"
+				id, code, message = "null", "-32700", "Parse error: the request body is not valid JSON."
 			}
-			require.JSONEq(t, `{"jsonrpc":"2.0","id":`+id+`,"error":{"code":-32601,"message":"Method not found.","data":{"router_error":"REQUEST_REFUSED","guid":"`+read.guid+`"}}}`,
-				read.body, "the router's own method-not-found")
+			require.JSONEq(t, `{"jsonrpc":"2.0","id":`+id+`,"error":{"code":`+code+`,"message":"`+message+`","data":{"router_error":"REQUEST_REFUSED","guid":"`+read.guid+`"}}}`,
+				read.body, "the router's own refusal")
 			require.NotContains(t, read.body, strings.TrimPrefix(node.url, "http://"), "nothing of the node's page")
 			require.Empty(t, read.nodeError, "no node answered")
 			require.Empty(t, read.header.Get(common.PROVIDER_ADDRESS_HEADER_NAME), "no provider was asked")
@@ -278,6 +279,7 @@ func TestTendermintGETReachesTheNodeAsAGET_MAG5267(t *testing.T) {
 			var end tendermintRelayEnd
 			require.NoError(t, json.Unmarshal([]byte(lines[0]), &end))
 			require.Equal(t, "rejected_before_dispatch", end.Outcome)
+			require.Equal(t, http.StatusBadRequest, end.Status, "the event records the status the client got")
 			require.Empty(t, end.Attempts)
 		})
 	}
