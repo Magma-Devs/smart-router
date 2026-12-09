@@ -17,13 +17,14 @@ import (
 )
 
 // noAnswerShape is the error body of the router's own reply when no node answered, for a listener
-// without router replies of its own (failedRelayShape.routerReply): {"error": "..."}, or the router's
-// own GraphQL error (GraphQL). REST, JSON-RPC and Tendermint RPC write their own
-// (restFailedRelayReply, jsonRPCFailedRelayReply).
+// without router replies of its own (failedRelayShape.routerReply): GraphQL's. REST, JSON-RPC and
+// Tendermint RPC write their own (restFailedRelayReply, jsonRPCFailedRelayReply).
 type noAnswerShape int
 
 const (
-	noAnswerJsonError noAnswerShape = iota
+	// noAnswerNone is a shape with no no-answer reply of its own: the listener keeps its masked
+	// reply. No listener uses it; it is the zero value of a socket built without a shape.
+	noAnswerNone noAnswerShape = iota
 	// noAnswerGraphQL is the router's own GraphQL error (MAG-5119): one error with the code
 	// NO_PROVIDER_ANSWER, the guid in extensions and in Router-Guid, no data key, and a sentence
 	// that names no provider (noProviderAnswerMessage).
@@ -45,8 +46,9 @@ type failedRelayReply struct {
 	// guid, when set, is also sent as Router-Guid, after the relay's own reply headers, so the header
 	// always equals the guid the body carries (the GraphQL shape, and a refused request).
 	guid string
-	// listenerAnswer is true when the listener's own requestError built the reply. The HTTP
-	// handlers write no failure line for it, as before MAG-4478.
+	// listenerAnswer is true for a refusal the listener answered before MAG-5247 too (a parse error,
+	// a batch over the size limit or one the chain does not take; jsonRPCRouterReply.listenerAnswer).
+	// The HTTP handlers write no failure line for it, as before MAG-4478.
 	listenerAnswer bool
 	// headers are sent after the relay's own reply headers: the Router-Write-Outcome of a refused
 	// request that holds a write, which no relay result carries (jsonRPCRefusalFor).
@@ -128,9 +130,7 @@ func withCallersID(body, requestBody []byte) []byte {
 
 // withGUIDInErrorData is body, a JSON-RPC error object the router wrote, with guid in error.data,
 // where the WebSocket rule puts it (MAG-4478). An error.data object gets a guid member unless it
-// has one; a text error.data (the parse error's sentence) moves under error.data.error, the member
-// the router's masked error keeps its sentence in (convertToJsonRpcError); no error.data becomes
-// {"guid": ...}. Any other body (a batch reply, which carries its guid already) is returned as is.
+// has one; a text error.data moves under error.data.error; no error.data becomes {"guid": ...}. Any other body (a batch reply, which carries its guid already) is returned as is.
 func withGUIDInErrorData(body []byte, guid string) []byte {
 	if guid == "" || !gjson.GetBytes(body, "error").IsObject() {
 		return body
@@ -164,9 +164,10 @@ func withGUIDInErrorData(body []byte, guid string) []byte {
 //     too. The body is not rewritten: no envelope, no added fields, and no GUID (that stays in
 //     the Router-Guid reply header). The router forwards the caller's own request bytes, so the id
 //     in a JSON-RPC body is already the caller's.
-//   - No upstream answered: the router's own 502 or 504 and one sentence, in the listener's own
-//     error shape. Masked mode (ReturnMaskedErrors) masks both: ok is false and the listener sends
-//     its masked reply with failedRelayStatus.
+//   - No upstream answered: on GraphQL (noAnswerGraphQL), the router's own 502 or 504 and one
+//     sentence; a shape with no no-answer reply of its own keeps the listener's reply. Masked mode
+//     (ReturnMaskedErrors) masks both: ok is false and the listener sends its masked reply with
+//     failedRelayStatus.
 //
 // ok is false when the relay carries no verdict, and the listener keeps its own reply.
 func buildFailedRelayReply(relayResult *common.RelayResult, guid string, shape noAnswerShape) (reply failedRelayReply, ok bool) {
@@ -185,20 +186,18 @@ func buildFailedRelayReply(relayResult *common.RelayResult, guid string, shape n
 	if metrics.ReturnMaskedErrors != "false" {
 		return failedRelayReply{}, false
 	}
-	if shape == noAnswerGraphQL {
-		// The router speaks for itself here, so the sentence is its own and names no provider. The
-		// transport cause carries a provider's url and address, and a url can carry an API key;
-		// it stays in the router's log line, under the same guid (MAG-5119).
-		return failedRelayReply{
-			status:      relayResult.GetStatusCode(),
-			body:        convertToGraphQLError(noProviderAnswerMessage(cf), graphQLNoProviderAnswerCode, guid),
-			contentType: fiber.MIMEApplicationJSONCharsetUTF8,
-			guid:        guid,
-		}, true
+	if shape != noAnswerGraphQL {
+		return failedRelayReply{}, false
 	}
-	// The sentence is the router's own text, built from the failure's code: nothing in it came
-	// from the transport error, so there is nothing to redact (MAG-5200).
-	return failedRelayReply{status: relayResult.GetStatusCode(), body: convertToJsonError(cf.NoAnswerMessage()), contentType: fiber.MIMEApplicationJSONCharsetUTF8}, true
+	// The router speaks for itself here, so the sentence is its own and names no provider. The
+	// transport cause carries a provider's url and address, and a url can carry an API key; it stays
+	// in the router's log line, under the same guid (MAG-5119).
+	return failedRelayReply{
+		status:      relayResult.GetStatusCode(),
+		body:        convertToGraphQLError(noProviderAnswerMessage(cf), graphQLNoProviderAnswerCode, guid),
+		contentType: fiber.MIMEApplicationJSONCharsetUTF8,
+		guid:        guid,
+	}, true
 }
 
 // grpcNoAnswerStatus is the router's own gRPC status when no provider answered (MAG-5130):
@@ -299,8 +298,8 @@ var jsonRPCFailedRelay = failedRelayShape{routerReply: jsonRPCFailedRelayReply}
 // codes in place of Tendermint's 555.
 var tendermintRPCFailedRelay = failedRelayShape{routerReply: jsonRPCFailedRelayReply}
 
-// jsonErrorBody is the {"error": "..."} error body of the GraphQL and Tendermint GET listeners
-// (convertToJsonError).
+// jsonErrorBody is the {"error": "..."} error body of the GraphQL listener (convertToJsonError): the
+// one listener left without router replies of its own.
 func jsonErrorBody(errMasking string, _ []byte) []byte {
 	return convertToJsonError(errMasking)
 }

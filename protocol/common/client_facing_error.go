@@ -21,46 +21,26 @@ type ClientFacingError struct {
 	RouterErrorName string
 }
 
-// NoAnswerMessage is the router's one sentence when no upstream answered. It names the kind of
-// failure and nothing from the transport error itself: that text carries the node's url and
-// address and the router's own, and none of them belong in the reply (MAG-5200). Which providers
-// were tried is in Router-Provider-Address, and the full error is in the router's log under
-// Router-Guid.
-func (cf *ClientFacingError) NoAnswerMessage() string {
-	if cf.TimedOut {
-		if cf.Timeout > 0 {
-			return "no answer from upstream within " + cf.Timeout.String()
-		}
-		return "no answer from upstream within the request's timeout"
-	}
-	if failure := noAnswerFailures[cf.RouterErrorCode]; failure.kind != "" {
-		return "no answer from upstream: " + failure.kind
-	}
-	return "no answer from upstream"
-}
-
-// noAnswerFailure is what one registry code that means no upstream answered says in the reply: a
-// timeout, which is a 504 and names the request's timeout, or the kind of failure, which is a 502.
+// noAnswerFailure is what one registry code that means no upstream answered says: a timeout, which
+// is a 504, or another failure, which is a 502.
 type noAnswerFailure struct {
 	timedOut bool
-	kind     string
 }
 
 // noAnswerFailures are the registry codes that mean "no answer from the upstream": the router speaks
-// for itself there (MAG-4218, MAG-4481), and names the kind of failure and no address (MAG-5200).
-// This is the one list: the relay reads it to decide that no upstream answered (NoAnswerFailure),
-// and NoAnswerMessage reads it for the sentence, so a code added here gets both.
+// for itself there (MAG-4218, MAG-4481), and names no address (MAG-5200). This is the one list: the
+// relay reads it to decide that no upstream answered (NoAnswerFailure).
 var noAnswerFailures = map[uint32]noAnswerFailure{
 	RouterErrorConnectionTimeout.Code:  {timedOut: true},
 	RouterErrorContextDeadline.Code:    {timedOut: true},
-	RouterErrorConnectionRefused.Code:  {kind: "connection refused"},
-	RouterErrorDNSFailure.Code:         {kind: "DNS lookup failed"},
-	RouterErrorTLSMismatch.Code:        {kind: "HTTP/HTTPS protocol mismatch"},
-	RouterErrorConnectionReset.Code:    {kind: "connection reset"},
-	RouterErrorConnectionClosed.Code:   {kind: "connection closed"},
-	RouterErrorNetworkUnreachable.Code: {kind: "network unreachable"},
+	RouterErrorConnectionRefused.Code:  {},
+	RouterErrorDNSFailure.Code:         {},
+	RouterErrorTLSMismatch.Code:        {},
+	RouterErrorConnectionReset.Code:    {},
+	RouterErrorConnectionClosed.Code:   {},
+	RouterErrorNetworkUnreachable.Code: {},
 	// A gRPC call the router's own client could not deliver (MAG-4355).
-	RouterErrorProviderUnavailable.Code: {kind: "provider unavailable"},
+	RouterErrorProviderUnavailable.Code: {},
 }
 
 // NoAnswerFailure reports whether the registry code means that no upstream answered, and whether

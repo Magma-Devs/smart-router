@@ -346,10 +346,9 @@ func addHeadersAndSendBytes(c *fiber.Ctx, metaData []pairingtypes.Metadata, data
 // Returning []byte (rather than string) lets every error-path caller hand the
 // result straight to addHeadersAndSendBytes / fiber.Ctx.Send with no conversion.
 //
-// NOTE: This helper produces a non-spec error envelope (`error` is a string).
-// It is retained for non-JSON-RPC chain interfaces (REST, Tendermint GET) whose
-// clients do not expect JSON-RPC 2.0 §5.1 shape. For JSON-RPC interfaces use
-// convertToJsonRpcError below.
+// NOTE: This helper produces a non-spec error envelope (`error` is a string). Only the
+// GraphQL listener still answers with it (jsonErrorBody); REST, JSON-RPC and Tendermint
+// RPC write the router's own replies (restRouterReply, jsonRPCRouterReply).
 func convertToJsonError(errorMsg string) []byte {
 	jsonResponse, err := json.Marshal(fiber.Map{
 		"error": errorMsg,

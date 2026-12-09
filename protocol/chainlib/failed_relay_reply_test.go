@@ -40,7 +40,7 @@ func TestFailedRelayReply_UpstreamAnswerGoesBackAsIs(t *testing.T) {
 		"large body, as is, untrimmed": strings.Repeat("x", 5000),
 	}
 	for name, body := range bodies {
-		for _, shape := range []noAnswerShape{noAnswerJsonError, noAnswerGraphQL} {
+		for _, shape := range []noAnswerShape{noAnswerNone, noAnswerGraphQL} {
 			reply, ok := buildFailedRelayReply(upstreamAnswered(503, body, "text/html"), "g1", shape)
 			require.True(t, ok, name)
 			require.Equal(t, 503, reply.status, name)
@@ -53,7 +53,7 @@ func TestFailedRelayReply_UpstreamAnswerGoesBackAsIs(t *testing.T) {
 
 // A 429 is the node's answer like any other: it goes back as 429 (MAG-4481 B).
 func TestFailedRelayReply_429GoesBackAs429(t *testing.T) {
-	reply, ok := buildFailedRelayReply(upstreamAnswered(429, `{"error":"rate limited"}`, "application/json"), "g", noAnswerJsonError)
+	reply, ok := buildFailedRelayReply(upstreamAnswered(429, `{"error":"rate limited"}`, "application/json"), "g", noAnswerNone)
 	require.True(t, ok)
 	require.Equal(t, 429, reply.status)
 	require.Equal(t, `{"error":"rate limited"}`, string(reply.body))
@@ -62,39 +62,19 @@ func TestFailedRelayReply_429GoesBackAs429(t *testing.T) {
 // Masked mode applies to the router's own text, never to the node's answer.
 func TestFailedRelayReply_MaskedModeDoesNotTouchTheNodesAnswer(t *testing.T) {
 	setMasked(t)
-	reply, ok := buildFailedRelayReply(upstreamAnswered(503, `{"node":"down"}`, ""), "g", noAnswerJsonError)
+	reply, ok := buildFailedRelayReply(upstreamAnswered(503, `{"node":"down"}`, ""), "g", noAnswerNone)
 	require.True(t, ok)
 	require.Equal(t, 503, reply.status)
 	require.Equal(t, `{"node":"down"}`, string(reply.body))
 }
 
-// No upstream answered: the router's 502 and one sentence, in the {"error": "..."} shape. The
-// sentence names the kind of failure and nothing else: no url, no key, no address of the node or of
-// the router (MAG-5200). JSON-RPC and Tendermint RPC answer with the router's own error object
-// instead (jsonRPCFailedRelayReply, MAG-5247).
-func TestFailedRelayReply_NoAnswer(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		routerErr *common.RouterError
-		want      string
-	}{
-		{"refused", common.RouterErrorConnectionRefused, "no answer from upstream: connection refused"},
-		{"reset", common.RouterErrorConnectionReset, "no answer from upstream: connection reset"},
-		{"dns", common.RouterErrorDNSFailure, "no answer from upstream: DNS lookup failed"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cf := common.ClientFacingError{RouterErrorCode: tc.routerErr.Code, RouterErrorName: tc.routerErr.Name}
-			reply, ok := buildFailedRelayReply(noUpstreamAnswer(502, cf), "5907", noAnswerJsonError)
-			require.True(t, ok)
-			require.Equal(t, 502, reply.status)
-			require.False(t, reply.fromUpstream)
-			var jsonError struct {
-				Error string `json:"error"`
-			}
-			require.NoError(t, json.Unmarshal(reply.body, &jsonError))
-			require.Equal(t, tc.want, jsonError.Error)
-		})
-	}
+// No upstream answered, on a shape with no no-answer reply of its own: the listener keeps its reply.
+// GraphQL has its own (below); REST, JSON-RPC and Tendermint RPC write every reply themselves
+// (restFailedRelayReply, jsonRPCFailedRelayReply, MAG-5247).
+func TestFailedRelayReply_NoAnswerOnAShapeWithoutOneKeepsTheListenersReply(t *testing.T) {
+	cf := common.ClientFacingError{RouterErrorCode: common.RouterErrorConnectionRefused.Code, RouterErrorName: common.RouterErrorConnectionRefused.Name}
+	_, ok := buildFailedRelayReply(noUpstreamAnswer(502, cf), "5907", noAnswerNone)
+	require.False(t, ok)
 }
 
 // Masked mode masks a no-answer reply in both status and body: the listener sends its masked
@@ -102,14 +82,14 @@ func TestFailedRelayReply_NoAnswer(t *testing.T) {
 func TestFailedRelayReply_MaskedNoAnswerIsMaskedInStatusAndBody(t *testing.T) {
 	setMasked(t)
 	result := noUpstreamAnswer(504, common.ClientFacingError{TimedOut: true, Timeout: time.Second})
-	_, ok := buildFailedRelayReply(result, "g", noAnswerJsonError)
+	_, ok := buildFailedRelayReply(result, "g", noAnswerNone)
 	require.False(t, ok, "the listener's masked reply is used")
 	require.Equal(t, 500, failedRelayStatus(result))
 }
 
 // Without a verdict the listener keeps today's reply and status.
 func TestFailedRelayReply_NoVerdictKeepsTodaysReply(t *testing.T) {
-	_, ok := buildFailedRelayReply(&common.RelayResult{StatusCode: 500}, "g", noAnswerJsonError)
+	_, ok := buildFailedRelayReply(&common.RelayResult{StatusCode: 500}, "g", noAnswerNone)
 	require.False(t, ok)
 	require.Equal(t, 500, failedRelayStatus(&common.RelayResult{StatusCode: 500}))
 	require.Equal(t, 500, failedRelayStatus(nil))
