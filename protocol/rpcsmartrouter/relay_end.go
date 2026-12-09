@@ -527,8 +527,8 @@ func (rpcss *RPCSmartRouterServer) buildRelayEnd(ctx context.Context, in relayEn
 			end.status = http.StatusOK
 		}
 		end.errorCode = relayEndWriteUnknownCode(in.cause, end.attempts, requestRanOutOfRoad(end.stopReason))
-		// Why the outcome is unknown (MAG-4380). REST's client reads this message; JSON-RPC's and
-		// Tendermint's read Part I's sentence, and this is the router's own account of it.
+		// Why the outcome is unknown (MAG-4380): the router's own account. The client reads Part I's
+		// sentence instead, on REST (MAG-5255) as on JSON-RPC and Tendermint RPC.
 		if grpcUnclear != nil {
 			end.status = 2 // gRPC UNKNOWN, never UNAVAILABLE for a possibly submitted write.
 			end.errorText = relayEndText(grpcUnclear.Message)
@@ -541,6 +541,12 @@ func (rpcss *RPCSmartRouterServer) buildRelayEnd(ctx context.Context, in relayEn
 			cause = in.err
 		}
 		end.errorCode = relayEndErrorCode(cause, in.result, end.attempts)
+		// REST refuses a request whose own router-providers-block emptied the pool (400
+		// REQUEST_REFUSED, MAG-5255), so its line names the caller's error, as the reply does. The
+		// other interfaces still answer it as a router with no provider.
+		if end.apiInterface == spectypes.APIInterfaceRest && errors.Is(cause, routersession.ProvidersBlockedByCallerError) {
+			end.errorCode = common.RouterErrorUserInvalidRequest.Name
+		}
 		if cause != nil {
 			end.errorText = relayEndTextOf(cause.Error(), logged)
 		}
@@ -549,6 +555,12 @@ func (rpcss *RPCSmartRouterServer) buildRelayEnd(ctx context.Context, in relayEn
 		if errors.Is(in.err, chainlib.ErrSubscriptionOverHTTP) {
 			end.status = chainlib.SubscriptionOverHTTPStatus
 		}
+	}
+	// A failed REST request's status is the one the listener answers with, the router's own refusals
+	// and replies included (MAG-5255): the relay's result can carry another, such as the 500 beside
+	// cross-validation that cannot be staffed, which the listener answers with 503.
+	if end.apiInterface == spectypes.APIInterfaceRest && in.err != nil {
+		end.status = chainlib.RESTFailedRelayStatus(in.result, in.err)
 	}
 	return end
 }

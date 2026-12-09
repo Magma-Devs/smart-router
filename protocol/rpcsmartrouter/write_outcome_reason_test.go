@@ -67,7 +67,8 @@ func shortenWriteWindow(t *testing.T, parser chainlib.ChainParser, chainID strin
 
 type restWriteOutcome struct {
 	status      int
-	clientError string           // the Error field of the router's error envelope
+	clientError string           // the message of the router's error envelope
+	routerError string           // the router error the envelope names (error.code, error.data.router_error)
 	relayEnd    map[string]any   // the relay's relay_end event, nil when none was logged
 	records     []map[string]any // every record logged while the write was served
 }
@@ -193,16 +194,19 @@ func sendRESTWriteThroughListener(t *testing.T, upstreams []restWriteUpstream) r
 	require.NoError(t, err)
 
 	outcome := restWriteOutcome{status: response.StatusCode}
-	// REST keeps the GUID envelope as a JSON string inside its error field.
-	var restError struct {
-		Error string `json:"error"`
+	// The router's own REST reply is Part I's envelope (MAG-5255).
+	var envelope struct {
+		Error struct {
+			Code    string            `json:"code"`
+			Message string            `json:"message"`
+			Data    map[string]string `json:"data"`
+		} `json:"error"`
 	}
-	if json.Unmarshal(body, &restError) == nil && restError.Error != "" {
-		var envelope struct {
-			Error string `json:"Error"`
-		}
-		require.NoError(t, json.Unmarshal([]byte(restError.Error), &envelope), "body=%s", body)
-		outcome.clientError = envelope.Error
+	if json.Unmarshal(body, &envelope) == nil && envelope.Error.Code != "" {
+		require.Equal(t, envelope.Error.Code, envelope.Error.Data["router_error"], "body=%s", body)
+		require.Equal(t, response.Header.Get(common.GUID_HEADER_NAME), envelope.Error.Data["guid"], "body=%s", body)
+		outcome.clientError = envelope.Error.Message
+		outcome.routerError = envelope.Error.Code
 	}
 
 	for _, line := range utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 100000) {
@@ -219,7 +223,8 @@ func sendRESTWriteThroughListener(t *testing.T, upstreams []restWriteUpstream) r
 }
 
 // TestUnclearWriteSaysWhy pins the reason an unclear write gives for each cause, end to end through
-// the REST listener: the reason travels to the client verbatim inside the router's error envelope.
+// the REST listener. The client reads Part I's sentence in the router's envelope, as on every
+// interface (MAG-5256), and relay_end logs the reason verbatim: the router's own account of why.
 func TestUnclearWriteSaysWhy(t *testing.T) {
 	badGateway := `<html><body>502 Bad Gateway</body></html>`
 	gatewayTimeout := `<html><body>504 Gateway Time-out</body></html>`
@@ -298,20 +303,17 @@ func TestUnclearWriteSaysWhy(t *testing.T) {
 			outcome := sendRESTWriteThroughListener(t, tc.upstreams)
 
 			require.Equal(t, http.StatusInternalServerError, outcome.status, "an unclear write is a 500")
-			require.True(t, strings.HasPrefix(outcome.clientError, unclearWritePrefix),
-				"the verdict the client reads first stays the same: %q", outcome.clientError)
-			require.True(t, strings.HasSuffix(outcome.clientError, unclearWriteSuffix),
-				"the advice stays the same: %q", outcome.clientError)
-			assert.Equal(t, unclearWritePrefix+tc.wantReason+unclearWriteSuffix, outcome.clientError,
-				"the reason must follow the cause")
+			require.Equal(t, chainlib.RouterReplyOutcomeUnknown.Name, outcome.routerError, "an unclear write is OUTCOME_UNKNOWN (MAG-5255)")
+			require.Equal(t, unknownWriteMessage(""), outcome.clientError, "the client reads Part I's sentence (MAG-5256)")
 
-			// relay_end logs what the client got: the 500 and the message with its reason. U-01's
-			// old "relay finished" line said status=200 for a reply the client got as a 500.
+			// relay_end logs the 500 the client got, and the router's message with its reason, which
+			// must follow the cause. U-01's old "relay finished" line said status=200 for a reply the
+			// client got as a 500.
 			require.NotNil(t, outcome.relayEnd, "the unclear write must end with a relay_end event")
 			assert.Equal(t, relayOutcomeWriteUnknown, outcome.relayEnd["outcome"], "relay_end=%v", outcome.relayEnd)
 			assert.Equal(t, "500", fmt.Sprint(outcome.relayEnd["status"]), "relay_end=%v", outcome.relayEnd)
 			assert.Equal(t, unclearWritePrefix+tc.wantReason+unclearWriteSuffix, outcome.relayEnd["error"],
-				"relay_end logs the message the client read, reason included: relay_end=%v", outcome.relayEnd)
+				"the reason must follow the cause: relay_end=%v", outcome.relayEnd)
 		})
 	}
 }

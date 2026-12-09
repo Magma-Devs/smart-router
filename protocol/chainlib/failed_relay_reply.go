@@ -19,8 +19,8 @@ import (
 )
 
 // noAnswerShape is the error body a listener's router-made replies already use: a JSON-RPC 2.0
-// error object (JSON-RPC, Tendermint POST), {"error": "..."} (REST, Tendermint GET), or the
-// router's own GraphQL error (GraphQL).
+// error object (JSON-RPC, Tendermint POST), {"error": "..."} (Tendermint GET), or the router's own
+// GraphQL error (GraphQL). REST writes its own (restFailedRelayReply).
 type noAnswerShape int
 
 const (
@@ -71,6 +71,10 @@ type failedRelayShape struct {
 	// upstream answer that is not JSON-RPC (a bare 429, an HTML page) has no frame form there, so
 	// the router's masked error goes instead (MAG-4478, the known gap).
 	frameOnly bool
+	// routerReply, when set, is the whole answer after requestError: the listener writes every
+	// reply of its own in one shape and decides it from err itself (REST, restFailedRelayReply).
+	// noAnswer and errorBody are then not read.
+	routerReply func(relayResult *common.RelayResult, err error, guid string, logger *metrics.RPCConsumerLogs) failedRelayReply
 }
 
 // failedRelayReplyFor is the reply to a request that failed with err, on every listener and every
@@ -78,6 +82,7 @@ type failedRelayShape struct {
 // parse error). In order:
 //
 //   - the listener's own answer to an error it names (shape.requestError);
+//   - on REST, the listener's own reply to every other error (shape.routerReply), and nothing below;
 //   - a subscription method sent over HTTP (subscriptionOverHTTPReply): a 400 with the router's
 //     REQUEST_REFUSED under the caller's id;
 //   - the router refused the request itself (refusedRequestMessage): a 400 with one fixed sentence,
@@ -101,6 +106,9 @@ func failedRelayReplyOf(relayResult *common.RelayResult, err error, guid string,
 		if status, body, ok := shape.requestError(err); ok {
 			return failedRelayReply{status: status, body: body, listenerAnswer: true}
 		}
+	}
+	if shape.routerReply != nil {
+		return shape.routerReply(relayResult, err, guid, logger)
 	}
 	if reply, ok := subscriptionOverHTTPReply(err, guid, requestBody); ok {
 		return reply
@@ -408,8 +416,8 @@ var tendermintRPCFailedRelay = failedRelayShape{
 	},
 }
 
-// jsonErrorBody is the {"error": "..."} error body of the REST, GraphQL and Tendermint GET
-// listeners (convertToJsonError).
+// jsonErrorBody is the {"error": "..."} error body of the GraphQL and Tendermint GET listeners
+// (convertToJsonError).
 func jsonErrorBody(errMasking string, _ []byte) []byte {
 	return convertToJsonError(errMasking)
 }
