@@ -785,9 +785,9 @@ func staleRowClassesPending(catalog map[string]spectypes.Spec) []string {
 		}
 	}
 	var stale []string
-	for routerError := range RowClassesPendingInLavaSpecs {
-		if !covered[routerError.Name] {
-			stale = append(stale, routerError.Name)
+	for name := range RowClassesPendingInLavaSpecs {
+		if !covered[name] {
+			stale = append(stale, name)
 		}
 	}
 	slices.Sort(stale)

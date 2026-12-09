@@ -12,12 +12,11 @@ import (
 // class: one that declares none takes no class-less allowance, since its rows give none already.
 func TestRowClassesPendingInLavaSpecsDeclareAClass(t *testing.T) {
 	require.NotEmpty(t, RowClassesPendingInLavaSpecs)
-	for routerError, reason := range RowClassesPendingInLavaSpecs {
-		require.NotEmpty(t, routerError.Class, "%s declares no class", routerError.Name)
-		registered, ok := RouterErrorByName(routerError.Name)
-		require.True(t, ok)
-		require.Same(t, registered, routerError, "%s is the registry's own definition", routerError.Name)
-		require.NotEmpty(t, reason, "%s needs the lava-specs change that gives its rows the class", routerError.Name)
+	for name, reason := range RowClassesPendingInLavaSpecs {
+		routerError, registered := RouterErrorByName(name)
+		require.True(t, registered, "%s is a registered verdict", name)
+		require.NotEmpty(t, routerError.Class, "%s declares no class", name)
+		require.NotEmpty(t, reason, "%s needs the lava-specs change that gives its rows the class", name)
 	}
 }
 

@@ -11,12 +11,14 @@ package common
 // so the row's class is never read, and the registered class acts either way. A row that gives a
 // class or reason must still give the registered ones.
 //
+// Keyed by the verdict's name, not its variable: router code that names a chain's own verdict makes
+// it router-owned (TestFamilyOnlyVerdictsDeclareTheirClass), and this list changes nothing it does.
 // An entry goes once lava-specs main's rows give the class: TestLavaSpecRowsMatchTheRouterFamilies,
 // in the lava-specs chain families workflow, fails while an entry has no class-less row left in
 // lava-specs main to cover.
-var RowClassesPendingInLavaSpecs = map[*RouterError]string{
+var RowClassesPendingInLavaSpecs = map[string]string{
 	// MAG-5279: -32009 is a not-found row from this router version. lava-specs #257 gives Solana's two
 	// rows C3 not_found, and merges after the router: lava-specs CI validates against a router
 	// release, which rejects a class on a verdict that declares none until it carries this change.
-	RouterErrorChainSolanaMissingLongTerm: "MAG-5279 declares it C3 not_found; lava-specs #257 gives Solana's two -32009 rows the class",
+	"CHAIN_SOLANA_MISSING_LONG_TERM": "MAG-5279 declares it C3 not_found; lava-specs #257 gives Solana's two -32009 rows the class",
 }

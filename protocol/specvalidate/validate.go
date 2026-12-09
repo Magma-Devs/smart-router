@@ -537,7 +537,7 @@ func (v *validator) registeredClass(row *spectypes.ErrorRow, routerError *common
 		}
 		return
 	}
-	if _, pending := common.RowClassesPendingInLavaSpecs[routerError]; pending && !row.Answer && row.Class == "" && row.Reason == "" {
+	if _, pending := common.RowClassesPendingInLavaSpecs[routerError.Name]; pending && !row.Answer && row.Class == "" && row.Reason == "" {
 		// A row written before the router declared the class: the registered class acts.
 		return
 	}
