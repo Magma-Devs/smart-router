@@ -346,11 +346,21 @@ func readJSONRPCAnswer(status int, body []byte, scope common.ChainScope, slotAlr
 	if slotAlreadyUsed {
 		return slotUsedUnderStatus
 	}
-	verdict, _ := classifyDirectRPCErrorIn(&routersession.HTTPStatusError{StatusCode: status, Body: body}, scope, common.TransportJsonRPC)
-	if forwardsWriteAnswer(verdict) {
+	if flaggedWriteAnswer(status, body, scope) {
 		return nodesVerdictUnderStatus
 	}
 	return notTheNodesAnswer
+}
+
+// flaggedWriteAnswer reports whether body, a write copy's JSON-RPC reply under status, is a verdict the
+// registry flags as the node's own answer on the write (forwardsWriteAnswer): the caller's mistake
+// (-32600, -32602), the node's word on a method, or the chain's own verdict (a nonce too low,
+// "insufficient funds"). A gateway's internal error, a timeout, a throttle, EIP-1474's generic -32001
+// and -32002, a transaction already known and what the registry cannot read are not flagged: that copy
+// may have run.
+func flaggedWriteAnswer(status int, body []byte, scope common.ChainScope) bool {
+	verdict, _ := classifyDirectRPCErrorIn(&routersession.HTTPStatusError{StatusCode: status, Body: body}, scope, common.TransportJsonRPC)
+	return forwardsWriteAnswer(verdict)
 }
 
 // forwardsWriteAnswer reports whether verdict, the registry's reading of a write copy's JSON-RPC

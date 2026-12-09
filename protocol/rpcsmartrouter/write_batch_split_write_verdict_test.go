@@ -254,3 +254,60 @@ func TestWriteBatchSplit_ARouterUnknownWriteElementMakesRelayEndWriteUnknown(t *
 		})
 	}
 }
+
+// A write no object names is told it was rejected only when the lone write's reader reads the object
+// that names no request as a definite refusal (readJSONRPCAnswer, flaggedWriteAnswer): a -32600 or a
+// -32602 refusing the whole part. Every other error under id null, a timeout, a gateway's internal
+// error, a throttle, an upstream's connect error or a transaction already known, may have run, so each
+// write gets the router's OUTCOME_UNKNOWN element with its hash, and relay_end says write_unknown.
+// Before, any error under a 2xx read as a rejection: a client told "rejected" signs again and may pay
+// twice.
+func TestWriteBatchSplit_AnUnnamedErrorThatMayHaveRunLeavesEachWriteUnknown(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	shortWriteBudget(t)
+	twoWrites := "[" + sendRawTransactionRequest(`"w1"`, evmRawTx) + "," + chainIDRequest + "," + sendRawTransactionRequest(`"w2"`, evmOtherRawTx) + "]"
+	for _, tc := range []struct {
+		error   string
+		outcome string
+	}{
+		{`{"code":-32002,"message":"request timed out"}`, writeOutcomeUnknown},
+		{`{"code":-32603,"message":"Internal error"}`, writeOutcomeUnknown},
+		{`{"code":-32005,"message":"limit exceeded"}`, writeOutcomeUnknown},
+		{`{"code":-32000,"message":"upstream connect error or disconnect/reset before headers"}`, writeOutcomeUnknown},
+		{`{"code":-32000,"message":"already known"}`, writeOutcomeUnknown},
+		{`{"code":-32600,"message":"invalid request"}`, writeOutcomeRejected},
+		{`{"code":-32602,"message":"invalid params"}`, writeOutcomeRejected},
+	} {
+		t.Run(tc.error, func(t *testing.T) {
+			node := `{"jsonrpc":"2.0","id":null,"error":` + tc.error + `}`
+			relayEnds := captureRelayEnds(t)
+			read := startFailedReplyRouter(t, writeIface("jsonrpc batch", "ETH1", "jsonrpc", http.MethodPost, "/", twoWrites),
+				writeVerdictUpstream(t, http.StatusOK, node), writeVerdictUpstream(t, http.StatusOK, node))()
+			require.Equal(t, http.StatusOK, read.status, read.body)
+			objects := batchReplyObjects(t, read)
+			require.Len(t, objects, 3, read.body)
+			code, relayOutcome := chainlib.RouterReplyOutcomeUnknown, relayOutcomeWriteUnknown
+			if tc.outcome == writeOutcomeRejected {
+				code, relayOutcome = chainlib.RouterReplyNodeReplyUnframed, relayOutcomeNodeError
+			}
+			for i, position := range []int{0, 2} {
+				var write routerWriteReply
+				require.NoError(t, json.Unmarshal(objects[position], &write), string(objects[position]))
+				require.Equal(t, code.Code, write.Error.Code, string(objects[position]))
+				require.Equal(t, code.Name, write.Error.Data["router_error"])
+				require.Equal(t, tc.outcome, write.Error.Data["write_outcome"])
+				require.Equal(t, []string{evmRawTxHash0, evmOtherRawTxHash}[i], write.Error.Data["tx_hash"])
+				if tc.outcome == writeOutcomeRejected {
+					require.Equal(t, "200", write.Error.Data["node_status"])
+				}
+			}
+			require.Equal(t, tc.outcome+", -, "+tc.outcome, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
+			require.Equal(t, evmRawTxHash0+", -, "+evmOtherRawTxHash, read.header.Get(common.TX_HASH_HEADER_NAME))
+			lines := relayEnds()
+			require.Len(t, lines, 1)
+			require.Equal(t, relayOutcome, gjson.Get(lines[0], "outcome").String(), lines[0])
+		})
+	}
+}

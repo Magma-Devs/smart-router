@@ -391,14 +391,17 @@ func routerWriteElement(object []byte, guid string) (verdict string, own bool) {
 //   - the verdict its part stated for it, rejected, not_sent or unknown, the one R-L gives its copies;
 //   - else, when the part forwarded its node's answer with no verdict, the verdict of the object in
 //     that answer that names no request (unnamed: under id null, no id or an id the part did not
-//     send), read by the row that reads the same reply to a lone write: a node's error under a 2xx, or
-//     one the registry flags as the node's answer under any other status (readJSONRPCAnswer), or a
-//     401, 402 or 403, is the node refusing the whole part, so rejected. Its element is
-//     NODE_REPLY_UNFRAMED (R-O: "A write element rejected for which no copy returned an array element
-//     that rejects it ... gets the router's NODE_REPLY_UNFRAMED element");
-//   - else unknown: no row gives a definite verdict, and a write the router cannot place may have run
-//     (Part I R-L). A transaction the node already holds is not a refusal, and a write the part stated
-//     accepted has no element of the router's that says so, so both are unknown too.
+//     send), read as the lone write's reader reads a copy's reply under a status (readJSONRPCAnswer):
+//     rejected only for a definite refusal, a 401, 402 or 403, or a verdict the registry flags as the
+//     node's own answer (flaggedWriteAnswer: a -32600 or -32602 refusing the whole part, a nonce too
+//     low). Its element is NODE_REPLY_UNFRAMED (R-O: "A write element rejected for which no copy
+//     returned an array element that rejects it ... gets the router's NODE_REPLY_UNFRAMED element").
+//     Under a 2xx a lone write forwards any error as the node's answer; a write that cannot be given
+//     that answer is not told it was refused unless the registry says so;
+//   - else unknown: no definite verdict, and a write the router cannot place may have run (Part I R-L,
+//     the write fix's direction): a gateway's internal error, a timeout, a throttle, an upstream's
+//     connect error, a transaction already known, what the registry cannot read, a result, and a write
+//     the part stated accepted, which has no element of the router's that says so.
 func (rpcss *RPCSmartRouterServer) unansweredWriteVerdict(stated string, status int, unnamed []byte) string {
 	switch stated {
 	case writeOutcomeRejected, writeOutcomeNotSent, writeOutcomeUnknown:
@@ -414,15 +417,14 @@ func (rpcss *RPCSmartRouterServer) unansweredWriteVerdict(stated string, status 
 	}
 	scope := rpcss.directRelayChainScope()
 	switch readJSONRPCAnswer(status, unnamed, scope, false) {
-	case answerUnder2xx, nodesVerdictUnderStatus:
-		verdict, _ := classifyDirectRPCErrorIn(&routersession.HTTPStatusError{StatusCode: status, Body: unnamed}, scope, common.TransportJsonRPC)
-		if alreadyKnownVerdict(verdict) {
-			return writeOutcomeUnknown
-		}
+	case nodesVerdictUnderStatus:
 		return writeOutcomeRejected
-	default:
-		return writeOutcomeUnknown
+	case answerUnder2xx:
+		if flaggedWriteAnswer(status, unnamed, scope) {
+			return writeOutcomeRejected
+		}
 	}
+	return writeOutcomeUnknown
 }
 
 // allRouterObjects reports whether none of part's node replies reached the client: every request of
