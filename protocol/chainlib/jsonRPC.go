@@ -89,9 +89,6 @@ func (apip *JsonRPCChainParser) ParseMsg(url string, data []byte, connectionType
 	// A body that is JSON but no request, an empty batch and a request with no method are refused
 	// here, before any provider is asked (parseJsonRPCRequests, MAG-5247).
 	msgs, isBatch, err := parseJsonRPCRequests(data)
-	if err != nil {
-		return nil, err
-	}
 	internalPath := ""
 	if apip.isValidInternalPath(url) {
 		internalPath = url
@@ -102,6 +99,10 @@ func (apip *JsonRPCChainParser) ParseMsg(url string, data []byte, connectionType
 		if served := apip.baseCollectionPaths(connectionType); len(served) == 1 {
 			internalPath = served[0]
 		}
+	}
+	if err != nil {
+		// A refused body still states the outcome of each write it names (parseJsonRPCRequests).
+		return nil, apip.withRequestWrites(err, msgs, connectionType, internalPath)
 	}
 	// Check batch size limit
 	if MaxBatchRequestSize > 0 && len(msgs) > MaxBatchRequestSize {

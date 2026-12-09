@@ -132,6 +132,12 @@ func (e *JSONRPCPathNotServedError) sentence() string {
 // read one (rpcInterfaceMessages.ParseJsonRPCMsgWithBatchFlag), and whether it is a batch. A body that
 // is not JSON keeps the parser's own error, which is JSON-RPC's parse error; any other body the
 // router does not relay is one of the refusals above.
+//
+// On a refusal of a body that is JSON, msgs is still each request the router can read, one per
+// element in the client's order, an element that is no request object read as one with no method:
+// the caller looks up which of them are writes, so the refusal states their outcome (Part I R-C, "A
+// refused batch gets one JSON-RPC error object ... with data.write_outcome: not_sent when it holds a
+// write"; withRequestWrites). Only an element with no method cannot be told to be a write.
 func parseJsonRPCRequests(data []byte) (msgs []rpcInterfaceMessages.JsonrpcMessage, isBatch bool, err error) {
 	msgs, isBatch, err = rpcInterfaceMessages.ParseJsonRPCMsgWithBatchFlag(data)
 	if err != nil {
@@ -139,17 +145,35 @@ func parseJsonRPCRequests(data []byte) (msgs []rpcInterfaceMessages.JsonrpcMessa
 		if errors.As(err, &syntaxErr) {
 			return nil, isBatch, err
 		}
-		return nil, isBatch, fmt.Errorf("%w: %w", ErrJsonRPCNotARequest, err)
+		return readableRequests(data), isBatch, fmt.Errorf("%w: %w", ErrJsonRPCNotARequest, err)
 	}
 	if len(msgs) == 0 {
 		return nil, isBatch, ErrJsonRPCEmptyBatch
 	}
 	for idx := range msgs {
 		if msgs[idx].Method == "" {
-			return nil, isBatch, ErrJsonRPCRequestNamesNoMethod
+			return msgs, isBatch, ErrJsonRPCRequestNamesNoMethod
 		}
 	}
 	return msgs, isBatch, nil
+}
+
+// readableRequests is each element of a batch body the parser refused as a whole, read on its own: an
+// element that is no request object (a number, a string, null) is one with no method. It is nil for a
+// body that is no array.
+func readableRequests(data []byte) []rpcInterfaceMessages.JsonrpcMessage {
+	var elements []json.RawMessage
+	if json.Unmarshal(rpcInterfaceMessages.TrimUTF8BOM(data), &elements) != nil {
+		return nil
+	}
+	msgs := make([]rpcInterfaceMessages.JsonrpcMessage, len(elements))
+	for idx, element := range elements {
+		var msg rpcInterfaceMessages.JsonrpcMessage
+		if json.Unmarshal(element, &msg) == nil {
+			msgs[idx] = msg
+		}
+	}
+	return msgs
 }
 
 // jsonRPCRouterReply is one reply the JSON-RPC or Tendermint RPC listener writes itself.

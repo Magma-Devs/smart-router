@@ -102,7 +102,8 @@ func (apip *TendermintChainParser) ParseMsg(urlPath string, data []byte, connect
 		var err error
 		msgs, isBatch, err = parseJsonRPCRequests(data)
 		if err != nil {
-			return nil, err
+			// A refused body still states the outcome of each write it names (parseJsonRPCRequests).
+			return nil, apip.withRequestWrites(err, msgs, connectionType, "")
 		}
 	} else {
 		// assuming URI

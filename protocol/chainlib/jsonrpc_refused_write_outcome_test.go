@@ -67,6 +67,12 @@ func TestJSONRPCRefusal_ARefusedWriteStatesNotSent(t *testing.T) {
 			"a batch of reads across add-ons", "[" + request("1", "read_block") + "," + request("2", "debug_trace") + "," + request("3", "trace_block") + "]", "null",
 			"The batch holds requests that need different add-ons: send them in separate requests.", "",
 		},
+		// A batch refused for an element that is no request still states the outcome of each element
+		// that names a method: the router can tell those writes (2b r3 on #955).
+		{"a batch of a write and a request with no method", "[" + request("1", "send_tx") + `,{"jsonrpc":"2.0","id":2}]`, "null", "Every request must name a method.", "not_sent, -"},
+		{"a batch of a write and null", "[" + request("1", "send_tx") + ",null]", "null", "Every request must name a method.", "not_sent, -"},
+		{"a batch of a write and a number", "[" + request("1", "send_tx") + ",5]", "null", "The request body is not a JSON-RPC request object or a batch of them.", "not_sent, -"},
+		{"a batch of a read and a number", "[" + request("1", "read_block") + ",5]", "null", "The request body is not a JSON-RPC request object or a batch of them.", ""},
 	}
 	for _, iface := range []struct{ apiInterface, connectionType string }{
 		{spectypes.APIInterfaceJsonRPC, http.MethodPost},
