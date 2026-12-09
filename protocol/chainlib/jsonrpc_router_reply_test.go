@@ -54,6 +54,14 @@ func parsingWith(parser ChainParser) func(relayCall) (*common.RelayResult, error
 	}
 }
 
+// askedProvider is a failed relay's result that names a provider in Router-Provider-Address, as every
+// result does once an attempt went out, with status as its status code (0 for none).
+func askedProvider(status int) *common.RelayResult {
+	return &common.RelayResult{StatusCode: status, Reply: &pairingtypes.RelayReply{Metadata: []pairingtypes.Metadata{
+		{Name: common.PROVIDER_ADDRESS_HEADER_NAME, Value: "provider-name-alpha"},
+	}}}
+}
+
 // MAG-5247, one case per row of the ticket's table, on the JSON-RPC listener, the Tendermint RPC
 // listener's POST and its GET: the HTTP status, the code, the id (the caller's; null for a batch and a
 // body with none; -1 for a Tendermint GET), Router-Guid equal to error.data.guid, router_error in
@@ -113,6 +121,12 @@ func TestJSONRPCRouterReplies_EachRowOfTheTable(t *testing.T) {
 		{name: "no provider replied: refused", body: single, result: noAnswer(false), err: providerNamedError(errors.New("all providers failed")), status: 502, code: RouterReplyNoProviderAnswer.Code, postID: "7", sentence: "No provider answered this request."},
 		{name: "no provider replied: timed out", body: single, result: noAnswer(true), err: providerNamedError(errors.New("all providers failed")), status: 504, code: RouterReplyNoProviderAnswer.Code, postID: "7", sentence: "No provider answered this request within 10s."},
 		{name: "the router itself failed", body: single, err: providerNamedError(errors.New("unexpected")), status: 500, code: RouterReplyRouterFault.Code, postID: "7", sentence: "The router could not complete this request."},
+		// Ruling 919-7, as on gRPC and REST: an empty pool is NO_PROVIDERS only when no provider was
+		// asked; once one was, the request ran out of providers after an attempt.
+		{name: "the pool empties after a provider was asked", body: single, result: askedProvider(0), err: providerNamedError(routersession.PairingListEmptyError), status: 502, code: RouterReplyNoProviderAnswer.Code, postID: "7", sentence: "No provider answered this request."},
+		// The relay's verdict that every provider asked refused for rate, with no node answer to
+		// forward (a 429 on a WebSocket handshake): the 429 is kept, never a 502.
+		{name: "every provider asked refused for rate, nothing to forward", body: single, result: askedProvider(http.StatusTooManyRequests), err: providerNamedError(common.StatusCodeError429), status: 429, code: RouterReplyNoProviderAnswer.Code, postID: "7", sentence: everyProviderThrottledMessage},
 	}
 	requests := []struct {
 		name, apiInterface, method string

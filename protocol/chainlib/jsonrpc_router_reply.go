@@ -356,17 +356,41 @@ func batchTooLargeMessage() string {
 	return "The batch holds more requests than the router accepts in one batch: split it."
 }
 
+// everyProviderThrottledMessage is the sentence of the router's 429 when every provider it asked
+// refused the request for rate and none sent back an answer the router can forward.
+const everyProviderThrottledMessage = "Every provider asked is rate-limiting requests: try again later."
+
 // jsonRPCRouterReplyFor is the router's own reply to a request no node's answer settled: the rules
-// every HTTP interface shares (restRouterReplyFor), each sentence as REST's, except that a write whose
-// outcome is unknown is an HTTP 200 on JSON-RPC and Tendermint RPC (MAG-5061 item 5), whose clients
-// read the error object.
+// every HTTP interface shares (restRouterReplyFor), each sentence as REST's, except that
+//
+//   - a write whose outcome is unknown is an HTTP 200 on JSON-RPC and Tendermint RPC (MAG-5061 item
+//     5), whose clients read the error object;
+//   - the relay's verdict that every provider asked refused the request for rate, when none sent back
+//     an answer to forward (RelayProcessor's buildFailureResult puts 429 on such a result: a 429 on a
+//     WebSocket handshake), keeps its 429, as a forwarded 429 does (Part I client contract, "A 429,
+//     401, 402 or 403 with Lava-Provider-Address"), with NO_PROVIDER_ANSWER beside it: the router's
+//     own 429 code, CLIENT_RATE_LIMITED, is for its own per-client limit alone (decided 22 Oct, Q30).
 func jsonRPCRouterReplyFor(relayResult *common.RelayResult, err error) jsonRPCRouterReply {
 	shared := restRouterReplyFor(relayResult, err)
-	status := shared.status
-	if shared.code == RouterReplyOutcomeUnknown {
+	status, message := shared.status, shared.message
+	switch {
+	case shared.code == RouterReplyOutcomeUnknown:
 		status = http.StatusOK
+	case shared.code == RouterReplyNoProviderAnswer && status == http.StatusBadGateway && everyProviderThrottled(relayResult):
+		status, message = http.StatusTooManyRequests, everyProviderThrottledMessage
 	}
-	return jsonRPCRouterReply{status: status, code: shared.code, message: shared.message}
+	return jsonRPCRouterReply{status: status, code: shared.code, message: message}
+}
+
+// everyProviderThrottled reports whether a failed relay's result is the relay's verdict that every
+// provider asked refused the request for rate, with no answer to forward: status 429 and no upstream
+// answer.
+func everyProviderThrottled(relayResult *common.RelayResult) bool {
+	if relayResult.GetStatusCode() != http.StatusTooManyRequests {
+		return false
+	}
+	cf := relayResult.GetClientFacing()
+	return cf == nil || cf.UpstreamStatus == 0
 }
 
 // jsonRPCListenerOptions puts the router's own reply on what the web framework refuses before any
