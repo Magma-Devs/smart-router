@@ -609,3 +609,23 @@ func TestCustomerOutcome_ACallersOwnDeadlineIsTheClientGone(t *testing.T) {
 	require.Equal(t, 1.0, counters.sum(t, "smartrouter_requests_outcome_total", map[string]string{"client_gone": "true"}),
 		"the caller's own deadline is the client gone")
 }
+
+// The request counts the reply the client got (Part I R-D), by the verdict the router gave that reply.
+// When every provider answered with an error status, the relay processor picks the reply by each
+// attempt's own verdict (Part I R-K). Here both are C5: a 503 page, and a 500 whose "execution
+// reverted" under -32000 the router reads by its status (callersMistake: wording decides only through
+// a chain row). Whichever the client gets, the request is a provider fault, not the caller's error a
+// fresh read of the 500's body would make it.
+func TestCustomerOutcome_CountsTheUpstreamReplyTheClientGot(t *testing.T) {
+	rand.InitRandomSeed()
+	const revertedByText = `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"execution reverted"}}`
+	counters := newOutcomeCounters(t)
+	server := counters.on(newRelayEndServer(t, "ETH1", spectypes.APIInterfaceJsonRPC, ethJsonRPCParser(t),
+		relayEndNode{"node-a", relayEndReply(http.StatusInternalServerError, revertedByText, 0)},
+		relayEndNode{"node-b", relayEndReply(http.StatusServiceUnavailable, outcomeServiceBusy, 0)}))
+	_, result, _ := counters.sendCounted(t, server, "", outcomeEthCall, http.MethodPost, outcomeEthWaitShort)
+	require.NotNil(t, result)
+	require.NotNil(t, result.ClientFacing, "the client gets an upstream's reply")
+	require.GreaterOrEqual(t, result.ClientFacing.UpstreamStatus, http.StatusInternalServerError)
+	counters.requireCountedOnce(t, counted{outcome: "provider_fault", notFound: "false"})
+}

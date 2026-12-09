@@ -1,6 +1,7 @@
 package rpcsmartrouter
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"strings"
@@ -189,8 +190,9 @@ func outcomeOfAnswer(class relaycore.AnswerClass, verdict *common.RouterError) c
 // forward. In order: the caller's request refused (router:REQUEST_REFUSED); the pinned provider, or
 // no provider to ask, read as the router's own replies read them (chainlib.NotServedRouterReplyCode):
 // router:NO_PROVIDERS only when the request was sent to no provider, since once one was asked the
-// same error is no answer (Avi's ruling 919-7); an upstream's error status, the best one by Part I
-// R-K, since that is what the client is shown; and otherwise router:NO_PROVIDER_ANSWER, or
+// same error is no answer (Avi's ruling 919-7); the upstream's error status the client got
+// (chosenUpstreamReply), or with none recorded the best by Part I R-K; and otherwise
+// router:NO_PROVIDER_ANSWER, or
 // router:ROUTER_FAULT when no provider was ever asked.
 func outcomeOfFailedRelay(in relayEndInput, end *relayEnd) customerOutcome {
 	if refusedForTheRequest(in.err) || refusedForTheRequest(in.cause) {
@@ -209,6 +211,11 @@ func outcomeOfFailedRelay(in relayEndInput, end *relayEnd) customerOutcome {
 		// Every provider asked says it does not describe the method: the method is off on every
 		// provider asked, "cannot serve here".
 		return outcomeOf(metrics.RequestOutcomeCannotServe)
+	}
+	if chosen := chosenUpstreamReply(in.result, end.attempts); chosen != nil {
+		// The upstream's error status the client got, the relay processor's pick (Part I R-K).
+		verdict := upstreamAnswerVerdict(in, end.chain, chosen)
+		return outcomeOfAnswer(relaycore.ClassOfAnswer(chosen.statusCode, verdict, common.RelayResult{}), verdict)
 	}
 	if class, verdict, answered := bestUpstreamAnswerClass(end.attempts, func(attempt *relayEndAttempt) *common.RouterError {
 		return upstreamAnswerVerdict(in, end.chain, attempt)
@@ -249,15 +256,41 @@ func bestUpstreamAnswerClass(attempts relayEndAttempts, verdictOf func(*relayEnd
 	return best, verdict, answered
 }
 
+// chosenUpstreamReply is the upstream's error status the client got: the reply the relay processor
+// picked and handed the listener as is (result.ClientFacing), as an attempt carrying that reply's
+// status and body and the verdict of the attempt that sent it. It is nil when the client got no
+// upstream's error status.
+func chosenUpstreamReply(result *common.RelayResult, attempts relayEndAttempts) *relayEndAttempt {
+	if result == nil || result.ClientFacing == nil || result.ClientFacing.UpstreamStatus < 400 {
+		return nil
+	}
+	reply := result.ClientFacing
+	var sender *relayEndAttempt
+	for i := range attempts {
+		attempt := &attempts[i]
+		if !attempt.transport || attempt.statusCode != reply.UpstreamStatus {
+			continue
+		}
+		if sender == nil || bytes.Equal(attempt.statusBody, reply.UpstreamBody) {
+			sender = attempt
+		}
+	}
+	chosen := &relayEndAttempt{transport: true, statusCode: reply.UpstreamStatus, statusBody: reply.UpstreamBody}
+	if sender != nil {
+		chosen.routerError = sender.routerError
+	}
+	return chosen
+}
+
 // upstreamAnswerVerdict is the verdict an upstream's error status, attempt, is counted by. On
-// JSON-RPC and Tendermint RPC it is the JSON-RPC sender's own reading of the status's body
-// (classifyDirectRPCErrorWithSpecRows: the chain's spec rows, then the table), because a well-formed
-// error in the body decides the answer's class whatever the status, and a well-formed error no row
-// matches falls back to the status (Part I, "Which decides the class: the status or the body"). The
-// attempt's own verdict cannot stand in for it: it is the status's (results manager,
-// ClassifyAttemptError), so a caller's mistake inside a 500 would count as a provider fault, against
-// Part I R-0.3. On any other interface, and for an attempt that kept no body, it is the attempt's
-// own verdict.
+// JSON-RPC and Tendermint RPC it is the verdict the JSON-RPC sender gives the status's body
+// (classifyDirectRPCErrorWithSpecRows: the chain's spec rows, then the table) and carries into the
+// client reply: a caller's mistake in the body decides whatever the status (Part I, "Which decides the
+// class: the status or the body"; R-0.3), and so does a verdict another provider may answer, while a
+// body that would end the relay where its status alone would not keeps the status's verdict
+// (retryVerdict). The attempt's own recorded verdict cannot stand in for it: it is the status's
+// (results manager, ClassifyAttemptError). On any other interface, and for an attempt that kept no
+// body, it is the attempt's own verdict.
 func upstreamAnswerVerdict(in relayEndInput, chainID string, attempt *relayEndAttempt) *common.RouterError {
 	if len(attempt.statusBody) == 0 || in.protocolMessage == nil {
 		return attempt.routerError
@@ -267,8 +300,15 @@ func upstreamAnswerVerdict(in relayEndInput, chainID string, attempt *relayEndAt
 		return attempt.routerError
 	}
 	scope := common.ChainScopeOf(chainID)
-	classified, _ := classifyDirectRPCErrorWithSpecRows(&routersession.HTTPStatusError{StatusCode: attempt.statusCode, Body: attempt.statusBody},
+	classified, carried := classifyDirectRPCErrorWithSpecRows(&routersession.HTTPStatusError{StatusCode: attempt.statusCode, Body: attempt.statusBody},
 		scope, specRowsRequestOf(chainID, apiInterface, in.protocolMessage))
+	// The verdict the attempt carries into retry, failover and the client reply (retryVerdict): the
+	// body's, for a caller's mistake or a verdict another provider may answer; the status's, for a body
+	// that would end the relay where its status alone would not. The relay processor ranks the
+	// replies by it, so the request is counted by it too.
+	if verdict := common.AsRouterError(carried); verdict != nil {
+		return verdict
+	}
 	return classified
 }
 
