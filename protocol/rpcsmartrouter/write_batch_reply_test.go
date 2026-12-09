@@ -79,6 +79,25 @@ type batchRequest struct {
 	id    string
 }
 
+// batchOutcomeList is the Router-Write-Outcome a batch of requests carries when every write's verdict
+// is outcome: one value per request in the batch's order, notifications included, "-" for a read, the
+// first 100 and then see-log (Part I §2, R-O).
+func batchOutcomeList(requests []batchRequest, outcome string) string {
+	values := make([]string, 0, len(requests))
+	for i, request := range requests {
+		if i == maxWriteOutcomeValues {
+			values = append(values, "see-log")
+			break
+		}
+		if request.write {
+			values = append(values, outcome)
+		} else {
+			values = append(values, "-")
+		}
+	}
+	return strings.Join(values, ", ")
+}
+
 // body is the batch of requests on b, in their order.
 func (b batchInterface) body(requests []batchRequest) string {
 	members := make([]string, 0, len(requests))
@@ -225,7 +244,7 @@ func TestWriteBatchReply_EveryWriteGetsItsFullReplyAndEveryReadACompactOne(t *te
 				read := startFailedReplyRouter(t, iface, countingUpstream(t, &hits))()
 				require.Zero(t, hits.Load(), "the batch is refused before any provider is asked")
 				require.Equal(t, http.StatusOK, read.status, read.body)
-				require.Equal(t, writeOutcomeNotSent, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
+				require.Equal(t, batchOutcomeList(requests.batch, writeOutcomeNotSent), read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
 				requireBatchReply(t, read, requests.batch,
 					chainlib.RouterReplyProviderUnavailable, "The selected provider cannot be asked - this transaction was not sent.", writeOutcomeNotSent,
 					chainlib.RouterReplyProviderUnavailable, "The selected provider cannot be asked.")
@@ -236,7 +255,8 @@ func TestWriteBatchReply_EveryWriteGetsItsFullReplyAndEveryReadACompactOne(t *te
 					answeringUpstream(t, http.StatusTooManyRequests, throttle, "application/json"),
 					answeringUpstream(t, http.StatusTooManyRequests, throttle, "application/json"))()
 				require.Equal(t, http.StatusOK, read.status, read.body)
-				require.Equal(t, writeOutcomeUnknown, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
+				require.Equal(t, batchOutcomeList(requests.batch, writeOutcomeUnknown), read.header.Get(common.WRITE_OUTCOME_HEADER_NAME),
+					"one value per request in the batch's order, - for a read (Part I §2, R-O)")
 				// The batch is split (MAG-5279): its reads go as a read batch, and each gets the node's
 				// own answer to it under its own id.
 				requireBatchReplyReadsAnswered(t, read, requests.batch,
@@ -259,11 +279,13 @@ func TestWriteBatchReply_ABatchWithNoIDGetsNoBody(t *testing.T) {
 	for _, b := range batchInterfaces {
 		t.Run(b.name, func(t *testing.T) {
 			var hits atomic.Int64
-			body := b.body([]batchRequest{{}, {write: true}, {}, {write: true}})
+			requests := []batchRequest{{}, {write: true}, {}, {write: true}}
+			body := b.body(requests)
 			read := startFailedReplyRouter(t, pinnedAndBlocked(writeIface(b.name+" batch", b.chainID, b.apiInterface, http.MethodPost, "/", body)), countingUpstream(t, &hits))()
 			require.Zero(t, hits.Load())
 			require.Equal(t, http.StatusOK, read.status, read.body)
-			require.Equal(t, writeOutcomeNotSent, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
+			require.Equal(t, batchOutcomeList(requests, writeOutcomeNotSent), read.header.Get(common.WRITE_OUTCOME_HEADER_NAME),
+				"one value per request, notifications included (Part I R-O)")
 			require.Empty(t, read.body, "a batch with no request that has an id gets no body")
 		})
 	}
@@ -336,12 +358,13 @@ func TestWriteBatchReply_APinToANameTheRouterDoesNotHaveIsTheListenersRefusal(t 
 		var reply routerWriteReply
 		require.NoError(t, json.Unmarshal(body, &reply), "one error object, not a batch reply: %s", body)
 		require.Equal(t, routersession.SelectedProviderNotConfiguredError.Error(), reply.Error.Message)
-		require.Equal(t, writeOutcomeNotSent, response.Header.Get(common.WRITE_OUTCOME_HEADER_NAME))
+		require.Equal(t, writeOutcomeNotSent+", -", response.Header.Get(common.WRITE_OUTCOME_HEADER_NAME),
+			"not_sent for each write, - for the read (Part I R-C, the refused batch that holds a write)")
 	})
 	t.Run("a name the router has", func(t *testing.T) {
 		response, body := send(t, "wrong-chain-1")
 		require.Equal(t, http.StatusOK, response.StatusCode, "%s", body)
-		require.Equal(t, writeOutcomeNotSent, response.Header.Get(common.WRITE_OUTCOME_HEADER_NAME))
+		require.Equal(t, writeOutcomeNotSent+", -", response.Header.Get(common.WRITE_OUTCOME_HEADER_NAME))
 		var replies []routerWriteReply
 		require.NoError(t, json.Unmarshal(body, &replies), "a batch reply: %s", body)
 		require.Len(t, replies, 2)

@@ -428,17 +428,22 @@ const maxWriteOutcomeValues = 100
 // writeOutcomeList is Router-Write-Outcome for a batch, one value per request in the batch's order,
 // notifications included (Part I R-O): writeOutcome for a write and "-" for a read, comma-separated.
 func writeOutcomeList(elements []chainlib.BatchElement, writeOutcome string) string {
-	values := make([]string, 0, min(len(elements), maxWriteOutcomeValues)+1)
+	values := make([]string, len(elements))
 	for i, element := range elements {
-		if i == maxWriteOutcomeValues {
-			values = append(values, "see-log")
-			break
-		}
 		if element.Write {
-			values = append(values, writeOutcome)
+			values[i] = writeOutcome
 		} else {
-			values = append(values, "-")
+			values[i] = "-"
 		}
+	}
+	return batchHeaderList(values)
+}
+
+// batchHeaderList is a batch's per-request header, values comma-separated in the batch's order: the
+// first maxWriteOutcomeValues, then "see-log" when there are more (Part I R-O).
+func batchHeaderList(values []string) string {
+	if len(values) > maxWriteOutcomeValues {
+		values = append(append([]string(nil), values[:maxWriteOutcomeValues]...), "see-log")
 	}
 	return strings.Join(values, ", ")
 }

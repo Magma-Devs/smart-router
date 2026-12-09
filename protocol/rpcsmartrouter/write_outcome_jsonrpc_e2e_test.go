@@ -465,11 +465,16 @@ func TestJSONRPCWrite_ABatchHoldingAWriteGetsABatchReply(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			read := startFailedReplyRouter(t, batch, c.upstreams(t)...)()
 			require.Equal(t, http.StatusOK, read.status, read.body)
-			require.Equal(t, c.outcome, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
+			// One value per request in the batch's order, the notification included, - for a read
+			// (Part I §2, R-O).
+			require.Equal(t, "-, -, "+c.outcome, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
 			// The batch is split (MAG-5279): its one write goes as a write alone, so its reply names
-			// the transaction's hash.
-			txHash := read.header.Get(common.TX_HASH_HEADER_NAME)
-			require.NotEmpty(t, txHash, "the batch's one write is a write alone, with its hash")
+			// the transaction's hash, at the write's place in the list.
+			hashes := strings.Split(read.header.Get(common.TX_HASH_HEADER_NAME), ", ")
+			require.Len(t, hashes, 3)
+			require.Equal(t, []string{"-", "-"}, hashes[:2])
+			txHash := hashes[2]
+			require.NotEqual(t, "-", txHash, "the batch's one write is a write alone, with its hash")
 			var replies []routerWriteReply
 			require.NoError(t, json.Unmarshal([]byte(read.body), &replies), "a batch reply is an array: %s", read.body)
 			require.Len(t, replies, 2, "the notification gets no reply")
@@ -615,7 +620,7 @@ func TestTendermintWrite_ABatchHoldingAWriteGetsABatchReply(t *testing.T) {
 	throttle := `{"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"rate limited"}}`
 	read := startFailedReplyRouter(t, batch, answeringUpstream(t, 429, throttle, "application/json"), answeringUpstream(t, 429, throttle, "application/json"))()
 	require.Equal(t, http.StatusOK, read.status, read.body)
-	require.Equal(t, writeOutcomeUnknown, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
+	require.Equal(t, "-, "+writeOutcomeUnknown, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
 	var replies []routerWriteReply
 	require.NoError(t, json.Unmarshal([]byte(read.body), &replies), "a batch reply is an array: %s", read.body)
 	require.Len(t, replies, 2)
@@ -761,7 +766,7 @@ func TestJSONRPCWrite_ABatchWithAWriteAndAnAddOnRequestIsRefused(t *testing.T) {
 	t.Run("sent: a write beside a read that needs no add-on", func(t *testing.T) {
 		read, hits := send(t, `[{"jsonrpc":"2.0","id":7,"method":"eth_getBalance","params":["0x1111111111111111111111111111111111111111","latest"]},`+write+`]`)
 		require.NotZero(t, hits)
-		require.Equal(t, writeOutcomeUnknown, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME), read.body)
+		require.Equal(t, "-, "+writeOutcomeUnknown, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME), read.body)
 	})
 	t.Run("sent: a write alone", func(t *testing.T) {
 		read, hits := send(t, write)

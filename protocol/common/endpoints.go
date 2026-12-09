@@ -40,11 +40,16 @@ const (
 	// have run (a 429 among them), "rejected" when every copy was refused by status (401, 402,
 	// 403), and "not_sent" when no byte of it left the router. A node's own JSON-RPC answer that is
 	// forwarded carries none, until the chain's write rows ship. Absent on a read and on a REST
-	// write (MAG-5256).
+	// write (MAG-5256). On a batch that holds a write and a read, which the router splits, and on the
+	// router's refusal of such a batch (MAG-5279), it is one value per request in the batch's order,
+	// notifications included, "-" for a read, comma-separated, the first 100 and then "see-log"
+	// (Part I §2 and R-O): "-, accepted" for [read, write].
 	WRITE_OUTCOME_HEADER_NAME = "Router-Write-Outcome"
 	// TX_HASH_HEADER_NAME carries the transaction's hash beside Router-Write-Outcome, when the router
 	// can compute it from the request with the chain's formula: EVM's keccak-256 of the raw
-	// transaction, Solana's first signature (MAG-5232), Sui's digest (MAG-5122).
+	// transaction, Solana's first signature (MAG-5232), Sui's digest (MAG-5122). On a split batch it is
+	// a list as Router-Write-Outcome's is, "-" for a read and for a write whose hash the router cannot
+	// tell, and absent when no write has one.
 	TX_HASH_HEADER_NAME = "Router-Tx-Hash"
 	// ROUTER_ERROR_HEADER_NAME carries, in the trailers of a reply the gRPC listener writes itself to a
 	// call, the router error's name: one of chainlib.RouterReplyCodes, the names JSON-RPC publishes in

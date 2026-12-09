@@ -55,6 +55,10 @@ type writeBatchPart struct {
 type writeBatchSplit struct {
 	elements      []chainlib.BatchElement
 	reads, writes writeBatchPart
+	// readsRouterOnly and writesRouterOnly are set by writeBatchReply: every object of that part in the
+	// client's reply is the router's own (partFallbackObject), so no attempt of the part was returned
+	// to the client (splitRelayEnd).
+	readsRouterOnly, writesRouterOnly bool
 }
 
 // holdsAWriteAndARead reports whether protocolMessage is a JSON-RPC or Tendermint RPC batch that holds
@@ -171,7 +175,7 @@ func (rpcss *RPCSmartRouterServer) sendWriteBatchSplit(ctx context.Context, anal
 	go func() { defer wg.Done(); writes = relayPart(split.writes) }()
 	wg.Wait()
 	defer func() {
-		emitRelayEnd(rpcss.splitRelayEnd(ctx, protocolMessage, start, reads, writes, relayResult, errRet))
+		emitRelayEnd(rpcss.splitRelayEnd(ctx, protocolMessage, split, start, reads, writes, relayResult, errRet))
 	}()
 
 	// A pin on a name the router does not have is the listener's refusal of the whole request (MAG-3800):
@@ -179,6 +183,9 @@ func (rpcss *RPCSmartRouterServer) sendWriteBatchSplit(ctx context.Context, anal
 	for _, part := range []partOutcome{writes, reads} {
 		if errors.Is(part.err, routersession.SelectedProviderNotConfiguredError) {
 			mergePartAnalytics(analytics, protocolMessage, reads.analytics, writes.analytics, false)
+			if part.result != nil && part.result.Reply != nil {
+				part.result.Reply.Metadata = splitWriteOutcomeHeaders(part.result.Reply.Metadata, split, writes.result, nil)
+			}
 			return part.result, part.err
 		}
 	}
@@ -197,8 +204,10 @@ func (rpcss *RPCSmartRouterServer) sendWriteBatchSplit(ctx context.Context, anal
 // reply is carried as an upstream's answer is (ClientFacing), so the listener sends it as it is.
 func (rpcss *RPCSmartRouterServer) writeBatchReply(ctx context.Context, split *writeBatchSplit, reads, writes partOutcome, err error) *common.RelayResult {
 	objects := make([][]byte, len(split.elements))
-	rpcss.fillPartObjects(ctx, objects, split, split.reads, reads, false)
-	rpcss.fillPartObjects(ctx, objects, split, split.writes, writes, true)
+	routerReads := rpcss.fillPartObjects(ctx, objects, split, split.reads, reads, false)
+	routerWrites := rpcss.fillPartObjects(ctx, objects, split, split.writes, writes, true)
+	split.readsRouterOnly = allRouterObjects(split, split.reads, routerReads)
+	split.writesRouterOnly = allRouterObjects(split, split.writes, routerWrites)
 	var body []byte
 	answered := 0
 	for _, object := range objects {
@@ -220,7 +229,7 @@ func (rpcss *RPCSmartRouterServer) writeBatchReply(ctx context.Context, split *w
 	reply := &common.RelayResult{
 		StatusCode: http.StatusOK,
 		Finalized:  true,
-		Reply:      &pairingtypes.RelayReply{Metadata: mergedPartMetadata(writes.result, reads.result)},
+		Reply:      &pairingtypes.RelayReply{Metadata: splitWriteOutcomeHeaders(mergedPartMetadata(writes.result, reads.result), split, writes.result, routerWrites)},
 	}
 	if err != nil {
 		reply.ClientFacing = &common.ClientFacingError{
@@ -255,13 +264,14 @@ func mergedPartMetadata(writes, reads *common.RelayResult) []pairingtypes.Metada
 
 // fillPartObjects puts each of part's requests with an id its object in objects, at its position in
 // the batch: the one the part's reply holds for it, or, when the reply holds none, the router's own
-// (partFallbackObject).
-func (rpcss *RPCSmartRouterServer) fillPartObjects(ctx context.Context, objects [][]byte, split *writeBatchSplit, part writeBatchPart, outcome partOutcome, write bool) {
+// (partFallbackObject). It returns the positions that got the router's own object.
+func (rpcss *RPCSmartRouterServer) fillPartObjects(ctx context.Context, objects [][]byte, split *writeBatchSplit, part writeBatchPart, outcome partOutcome, write bool) map[int]bool {
 	elements := make([]chainlib.BatchElement, len(part.positions))
 	for i, position := range part.positions {
 		elements[i] = split.elements[position]
 	}
 	replies := partReplyObjects(partReplyBody(outcome), elements)
+	routers := map[int]bool{}
 	for i, position := range part.positions {
 		if elements[i].ID == nil {
 			continue
@@ -271,7 +281,102 @@ func (rpcss *RPCSmartRouterServer) fillPartObjects(ctx context.Context, objects 
 			continue
 		}
 		objects[position] = rpcss.partFallbackObject(ctx, elements[i], write, outcome)
+		routers[position] = true
 	}
+	return routers
+}
+
+// allRouterObjects reports whether every request of part that has an id got the router's own object in
+// the client's reply (routers, fillPartObjects's result), and part has one: none of its node replies
+// reached the client.
+func allRouterObjects(split *writeBatchSplit, part writeBatchPart, routers map[int]bool) bool {
+	withID := 0
+	for _, position := range part.positions {
+		if split.elements[position].ID == nil {
+			continue
+		}
+		withID++
+		if !routers[position] {
+			return false
+		}
+	}
+	return withID > 0
+}
+
+// splitWriteOutcomeHeaders is metadata with Router-Write-Outcome and Router-Tx-Hash as a batch carries
+// them: one value per request, in the batch's order, "-" for a read (Part I §2, "on a batch, one value
+// per element in the client's element order, - for a read element", and R-O, Q113). A split batch's
+// headers come from its write part, which states one verdict for its request: each write of the batch
+// gets that verdict, or its own when the part listed one per write. A write the part's reply held no
+// object for gets the router's unknown object (partFallbackObject), so its value is unknown when the
+// part stated none; a write forwarded without a verdict reads "-". A write's hash is the part's when it
+// names one per write, or its only one when the part holds one write; else "-". Router-Tx-Hash is left
+// out when no write has a hash.
+func splitWriteOutcomeHeaders(metadata []pairingtypes.Metadata, split *writeBatchSplit, writes *common.RelayResult, routerWrites map[int]bool) []pairingtypes.Metadata {
+	partValues := func(name string) []string {
+		for _, md := range writes.GetReply().GetMetadata() {
+			if strings.EqualFold(md.Name, name) && strings.TrimSpace(md.Value) != "" {
+				values := strings.Split(md.Value, ",")
+				for i := range values {
+					values[i] = strings.TrimSpace(values[i])
+				}
+				return values
+			}
+		}
+		return nil
+	}
+	writeCount := len(split.writes.positions)
+	perWrite := func(values []string, replicate bool, missing func(position int) string) (map[int]string, bool) {
+		byPosition := make(map[int]string, writeCount)
+		stated := false
+		for i, position := range split.writes.positions {
+			value := "-"
+			switch {
+			case len(values) == writeCount:
+				value = values[i]
+			case len(values) == 1 && (replicate || writeCount == 1):
+				value = values[0]
+			case len(values) == 0:
+				value = missing(position)
+			}
+			byPosition[position] = value
+			stated = stated || value != "-"
+		}
+		return byPosition, stated
+	}
+	outcomes, anyOutcome := perWrite(partValues(common.WRITE_OUTCOME_HEADER_NAME), true, func(position int) string {
+		if routerWrites[position] {
+			return writeOutcomeUnknown
+		}
+		return "-"
+	})
+	hashes, anyHash := perWrite(partValues(common.TX_HASH_HEADER_NAME), false, func(int) string { return "-" })
+
+	kept := make([]pairingtypes.Metadata, 0, len(metadata)+2)
+	for _, md := range metadata {
+		if strings.EqualFold(md.Name, common.WRITE_OUTCOME_HEADER_NAME) || strings.EqualFold(md.Name, common.TX_HASH_HEADER_NAME) {
+			continue
+		}
+		kept = append(kept, md)
+	}
+	list := func(byPosition map[int]string) string {
+		values := make([]string, len(split.elements))
+		for position := range split.elements {
+			if value, ok := byPosition[position]; ok {
+				values[position] = value
+			} else {
+				values[position] = "-"
+			}
+		}
+		return batchHeaderList(values)
+	}
+	if anyOutcome {
+		kept = append(kept, pairingtypes.Metadata{Name: common.WRITE_OUTCOME_HEADER_NAME, Value: list(outcomes)})
+	}
+	if anyHash {
+		kept = append(kept, pairingtypes.Metadata{Name: common.TX_HASH_HEADER_NAME, Value: list(hashes)})
+	}
+	return kept
 }
 
 // partReplyBody is the body a part's relay ended with: the answer it was served, or, when it failed,

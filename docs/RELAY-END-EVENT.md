@@ -186,7 +186,7 @@ errors, successes, not by time.
 | `stale_fallback` | boolean | `true` on an attempt sent although the consistency check had passed its upstream over, because no other upstream was left: its answer may be stale. Absent otherwise. |
 | `part` | string | On a batch that holds a write and a read, which the router splits (MAG-5279): `read` or `write`, the part the attempt was sent for. Absent on every other request. |
 | `latency_ms` | number | How long the attempt took. Absent when unknown: a cache hit, or an attempt with no result. |
-| `returned_to_client` | boolean | `true` for the one attempt whose reply the client got. `false` on every attempt when the client got an error. |
+| `returned_to_client` | boolean | `true` for the one attempt whose reply the client got. `false` on every attempt when the client got an error. On a split batch (`part` set), the client's reply is put back together from both parts (Part I R-O), so it is read per part: `true` for the one attempt of each part whose reply supplied that part's objects, and on no attempt of a part whose objects are all the router's own. The event's `outcome` is still the worse part's, so a split batch can read `no_answer` with its write part's attempt `true`. |
 
 | Attempt `outcome` | Meaning |
 | --- | --- |

@@ -59,9 +59,13 @@ func worseRelayEnd(writes, reads *relayEnd) *relayEnd {
 // whole-batch method and size, and what the client got (result, err), with both parts' attempts, each
 // marked with its part. The outcome, the stop reason and the error are the worse part's
 // (worseRelayEnd). The selection and the transaction's fields are the write part's. served_by names
-// the write part's upstream, or the read part's when the write's got no reply. Each attempt whose
-// reply the client got keeps returned_to_client.
-func (rpcss *RPCSmartRouterServer) splitRelayEnd(ctx context.Context, protocolMessage chainlib.ProtocolMessage, start time.Time, reads, writes partOutcome, result *common.RelayResult, err error) *relayEnd {
+// the write part's upstream, or the read part's when the write's got no reply.
+//
+// The client's reply is put back together from both parts (Part I R-O), so returned_to_client is read
+// per part: each part's attempt whose reply supplied the part's objects keeps it, one per part at most,
+// and a part whose objects in the client's reply are all the router's own (split.readsRouterOnly,
+// split.writesRouterOnly) has none.
+func (rpcss *RPCSmartRouterServer) splitRelayEnd(ctx context.Context, protocolMessage chainlib.ProtocolMessage, split *writeBatchSplit, start time.Time, reads, writes partOutcome, result *common.RelayResult, err error) *relayEnd {
 	end := rpcss.newRelayEnd(ctx, protocolMessage, start, err)
 	end.stateful = true
 	w, r := writes.relayEnd, reads.relayEnd
@@ -83,9 +87,10 @@ func (rpcss *RPCSmartRouterServer) splitRelayEnd(ctx context.Context, protocolMe
 		}
 	}
 	for _, part := range []struct {
-		end  *relayEnd
-		name string
-	}{{w, "write"}, {r, "read"}} {
+		end        *relayEnd
+		name       string
+		routerOnly bool
+	}{{w, "write", split != nil && split.writesRouterOnly}, {r, "read", split != nil && split.readsRouterOnly}} {
 		if part.end == nil {
 			continue
 		}
@@ -99,6 +104,9 @@ func (rpcss *RPCSmartRouterServer) splitRelayEnd(ctx context.Context, protocolMe
 		end.skipped = append(end.skipped, part.end.skipped...)
 		for _, attempt := range part.end.attempts {
 			attempt.part = part.name
+			if part.routerOnly {
+				attempt.returnedToClient = false
+			}
 			end.attempts = append(end.attempts, attempt)
 		}
 	}

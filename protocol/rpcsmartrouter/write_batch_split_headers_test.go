@@ -1,0 +1,103 @@
+package rpcsmartrouter
+
+import (
+	"encoding/json"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/utils/rand"
+)
+
+// A split batch's Router-Write-Outcome and Router-Tx-Hash carry one value per request of the batch, in
+// the batch's order, "-" for a read (Part I §2: "on a batch, one value per element in the client's
+// element order, - for a read element"; R-O, Q113), as the add-on refusal's do: never the write
+// part's single value, which a client reading the header by position would put on the read.
+func TestWriteBatchSplit_OutcomeHeadersHoldOneValuePerRequestInTheBatchsOrder(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	shortWriteBudget(t)
+	b := batchInterfaces[0]
+	for _, tc := range []struct {
+		name     string
+		requests []batchRequest
+		outcome  string
+	}{
+		{"read then write", []batchRequest{{id: `"r"`}, {write: true, id: `"w"`}}, "-, " + writeOutcomeAccepted},
+		{"write then read", []batchRequest{{write: true, id: `"w"`}, {id: `"r"`}}, writeOutcomeAccepted + ", -"},
+		{"a read notification between", []batchRequest{{id: `"r"`}, {}, {write: true, id: `"w"`}}, "-, -, " + writeOutcomeAccepted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstreams := []*recordingUpstream{newRecordingUpstream(t, recordedAnswer), newRecordingUpstream(t, recordedAnswer)}
+			body := b.body(tc.requests)
+			read := startFailedReplyRouter(t, writeIface("jsonrpc batch", b.chainID, b.apiInterface, http.MethodPost, "/", body), upstreams[0].url, upstreams[1].url)()
+			require.Equal(t, http.StatusOK, read.status, read.body)
+			require.Equal(t, tc.outcome, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
+			require.Len(t, read.header.Values(common.WRITE_OUTCOME_HEADER_NAME), 1, "one header, a list")
+			hashes := strings.Split(read.header.Get(common.TX_HASH_HEADER_NAME), ", ")
+			require.Len(t, hashes, len(tc.requests), "Router-Tx-Hash: one value per request: %q", read.header.Get(common.TX_HASH_HEADER_NAME))
+			for i, request := range tc.requests {
+				if request.write {
+					require.True(t, strings.HasPrefix(hashes[i], "0x"), "the write's own hash at its place: %q", hashes[i])
+				} else {
+					require.Equal(t, "-", hashes[i], "a read's place")
+				}
+			}
+		})
+	}
+}
+
+// A split batch writes one relay_end (Part I R-O), and the client's reply is put back together from
+// both parts, so returned_to_client is read per part (docs/RELAY-END-EVENT.md): one attempt of each
+// part whose reply supplied its objects, none of a part whose objects are all the router's own. The
+// outcome is the worse part's.
+func TestWriteBatchSplit_ReturnedToClientIsReadPerPart(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	shortWriteBudget(t)
+	b := batchInterfaces[0]
+	for _, tc := range []struct {
+		name       string
+		readStatus int
+		outcome    string
+		returned   map[string]int
+	}{
+		{"both parts answered", 0, relayOutcomeOK, map[string]int{"read": 1, "write": 1}},
+		{"the read unanswered, the write accepted", http.StatusServiceUnavailable, relayOutcomeNoAnswer, map[string]int{"write": 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			relayEnds := captureRelayEnds(t)
+			upstreams := []*recordingUpstream{newRecordingUpstream(t, recordedAnswer), newRecordingUpstream(t, recordedAnswer)}
+			if tc.readStatus != 0 {
+				for _, upstream := range upstreams {
+					upstream.status["eth_chainId"] = tc.readStatus
+				}
+			}
+			body := b.body([]batchRequest{{id: `"r"`}, {write: true, id: `"w"`}})
+			read := startFailedReplyRouter(t, writeIface("jsonrpc batch", b.chainID, b.apiInterface, http.MethodPost, "/", body), upstreams[0].url, upstreams[1].url)()
+			require.Equal(t, http.StatusOK, read.status, read.body)
+			require.Equal(t, "-, "+writeOutcomeAccepted, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
+			lines := relayEnds()
+			require.Len(t, lines, 1, "one relay_end for the request")
+			var event map[string]any
+			require.NoError(t, json.Unmarshal([]byte(lines[0]), &event))
+			require.Equal(t, tc.outcome, event["outcome"], "the worse part's")
+			returned := map[string]int{}
+			attempts, _ := event["attempts"].([]any)
+			require.NotEmpty(t, attempts)
+			for _, attempt := range attempts {
+				fields, _ := attempt.(map[string]any)
+				if fields["returned_to_client"] == true {
+					part, _ := fields["part"].(string)
+					returned[part]++
+				}
+			}
+			require.Equal(t, tc.returned, returned, "returned_to_client by part")
+		})
+	}
+}

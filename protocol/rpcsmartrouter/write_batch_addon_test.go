@@ -130,7 +130,7 @@ func TestRefusesWriteBatchForAddOn_AWriteThatNeedsTheAddOnIsSent(t *testing.T) {
 		read := startFailedReplyRouter(t, iface, upstream.URL)()
 		time.Sleep(100 * time.Millisecond)
 		require.Equal(t, http.StatusOK, read.status, read.body)
-		require.Equal(t, writeOutcomeNotSent, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME), read.body)
+		require.Equal(t, "-, "+writeOutcomeNotSent, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME), "one value per request, - for the read: %s", read.body)
 		var replies []routerWriteReply
 		require.NoError(t, json.Unmarshal([]byte(read.body), &replies), read.body)
 		require.Len(t, replies, 2)
