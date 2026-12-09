@@ -27,11 +27,16 @@ func (rm *RestMessage) CarriesSignedBytes() bool {
 // txBytes, a Sidecar tx, a Stellar tx, a Tron transaction) is replaced with [REDACTED:<n>], n its
 // length, as the value is, JSON-escaped, or form-encoded (the request's own text when it is a form,
 // Stellar's tx=<envelope>), and then any long run of base64 or hex is (RedactRESTSignedBytes), for
-// bytes the node wrote back in another encoding. Redact before cutting a text to a log's length: a
-// cut inside the bytes can leave a piece no rule matches. A read's text is returned as is.
+// bytes the node wrote back in another encoding. A body that is neither JSON nor a form (Aptos's BCS,
+// raw CBOR: RESTBodyIsOpaque) is taken out whole and by each piece of it that reads as text
+// (RedactOpaqueBody), since neither rule reads binary. Redact before cutting a text to a log's
+// length: a cut inside the bytes can leave a piece no rule matches. A read's text is returned as is.
 func (rm *RestMessage) RedactSignedBytes(text string) string {
 	if !rm.CarriesSignedBytes() || text == "" {
 		return text
+	}
+	if RESTBodyIsOpaque(RESTContentType(rm.GetHeaders()), rm.Msg) {
+		text = RedactOpaqueBody(text, rm.Msg)
 	}
 	for _, value := range restRequestSignedValues(rm.Msg) {
 		for _, written := range []string{value, strings.ReplaceAll(value, "/", `\/`), url.QueryEscape(value)} {

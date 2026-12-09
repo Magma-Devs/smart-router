@@ -506,16 +506,19 @@ func (apil *RestChainListener) newApp(ctx context.Context, cmdFlags common.Consu
 		request: func(fiberCtx *fiber.Ctx) httpRelayRequest {
 			path := restRequestPath(fiberCtx)
 			query := "?" + string(fiberCtx.Request().URI().QueryString())
+			body := fiberCtx.Body()
 			return httpRelayRequest{
-				path: path, url: path + query, body: string(fiberCtx.Body()), connectionType: http.MethodPost,
+				path: path, url: path + query, body: string(body), connectionType: http.MethodPost,
 				logMethod: http.MethodPost, logPath: path,
+				opaqueBody: rpcInterfaceMessages.RESTBodyIsOpaque(string(fiberCtx.Request().Header.ContentType()), body),
 			}
 		},
 		logReceived: logReceivedWithSeedAfterDapp("Consumer received a new REST POST request"),
 		logModule:   "http in/out",
 		// A write's signed bytes never reach these lines, --debug-relays included: the request is not
 		// parsed yet, so any long base64 or hex run is taken out of the body, as on GraphQL, a
-		// form-encoded one too (Stellar's tx=<envelope>; MAG-5256).
+		// form-encoded one too (Stellar's tx=<envelope>; MAG-5256). A body that is neither JSON nor a
+		// form (Aptos's BCS, raw CBOR) is printed as its length only (opaqueBody), on every handler.
 		logSafe:     rpcInterfaceMessages.RedactRESTSignedBytes,
 		answerError: answerMethodNotAllowed,
 		failed:      failed,
@@ -528,13 +531,14 @@ func (apil *RestChainListener) newApp(ctx context.Context, cmdFlags common.Consu
 			path := restRequestPath(fiberCtx)
 			query := "?" + string(fiberCtx.Request().URI().QueryString())
 			// POST has its own handler above; PUT and PATCH arrive here and carry a body too.
-			body := ""
+			body, opaque := "", false
 			if RestMethodCarriesBody(fiberCtx.Method()) {
 				body = string(fiberCtx.Body())
+				opaque = rpcInterfaceMessages.RESTBodyIsOpaque(string(fiberCtx.Request().Header.ContentType()), fiberCtx.Body())
 			}
 			return httpRelayRequest{
 				path: path, url: path + query, body: body, connectionType: fiberCtx.Method(),
-				logMethod: fiberCtx.Method(), logPath: path,
+				logMethod: fiberCtx.Method(), logPath: path, opaqueBody: opaque,
 			}
 		},
 		logReceived: func(ctx context.Context, guid uint64, msgSeed, dappID string, req httpRelayRequest, headers []pairingtypes.Metadata) {

@@ -1541,7 +1541,7 @@ func (rpcss *RPCSmartRouterServer) SendRelay(
 	guid, _ := utils.GetUniqueIdentifier(ctx)
 	tracing.RecordRelayAttributes(span, guid, chainId, apiInterface)
 	if tracing.IsTraceBodyEnabled() {
-		tracing.RecordBody(span, tracing.AttrRelayRequestBody, []byte(traceableRequestBody(apiInterface, req)))
+		tracing.RecordBody(span, tracing.AttrRelayRequestBody, []byte(traceableRequestBody(apiInterface, req, metadata)))
 	}
 
 	protocolMessage, err := rpcss.ParseRelay(ctx, url, req, connectionType, dappID, consumerIp, metadata)
@@ -2001,14 +2001,19 @@ func graphQLWriteCopyThrottled(message chainlib.ChainMessageForSend, statusCode 
 	return ok && graphQLMessage != nil && !graphQLMessage.HasWriteRows()
 }
 
-// traceableRequestBody is req as a span records it. The request is not parsed yet, so the interface
-// decides: a GraphQL or REST write's signed bytes never leave the router in a span, so any long
-// base64 or hex run is taken out of those bodies (MAG-5122, MAG-5256), a REST form's too.
-func traceableRequestBody(apiInterface, req string) string {
+// traceableRequestBody is req as a span records it, metadata the request's headers. The request is
+// not parsed yet, so the interface decides: a GraphQL or REST write's signed bytes never leave the
+// router in a span, so any long base64 or hex run is taken out of those bodies (MAG-5122, MAG-5256),
+// a REST form's too, and a REST body that is neither JSON nor a form (Aptos's BCS, raw CBOR:
+// rpcInterfaceMessages.RESTBodyIsOpaque) is recorded as its length only.
+func traceableRequestBody(apiInterface, req string, metadata []pairingtypes.Metadata) string {
 	switch apiInterface {
 	case spectypes.APIInterfaceGraphQL:
 		return rpcInterfaceMessages.RedactGraphQLSignedBytes(req)
 	case spectypes.APIInterfaceRest:
+		if rpcInterfaceMessages.RESTBodyIsOpaque(rpcInterfaceMessages.RESTContentType(metadata), []byte(req)) {
+			return rpcInterfaceMessages.OpaqueBodyForLog(len(req))
+		}
 		return rpcInterfaceMessages.RedactRESTSignedBytes(req)
 	default:
 		return req

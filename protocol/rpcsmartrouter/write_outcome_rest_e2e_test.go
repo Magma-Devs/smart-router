@@ -25,6 +25,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/provideroptimizer"
 	"github.com/magma-Devs/smart-router/protocol/relaycore"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
+	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils"
 	"github.com/magma-Devs/smart-router/utils/rand"
@@ -653,6 +654,55 @@ func TestWrite_TheRoutersReplyCarriesNoRetryAfter(t *testing.T) {
 	})
 }
 
+// encodedUpstream answers every request with status and body labelled with contentEncoding, a coding
+// the router does not inflate (it inflates a lone gzip only), so the label stays on the reply's
+// headers, and counts the requests.
+func encodedUpstream(t *testing.T, status int, contentEncoding string, arrivals *atomic.Int32) string {
+	t.Helper()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		arrivals.Add(1)
+		w.Header().Set("Content-Encoding", contentEncoding)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte{0x1b, 0x0b, 0x00, 0xf8, 0x25, 0x14, 0x82})
+	}))
+	t.Cleanup(upstream.Close)
+	return upstream.URL
+}
+
+// The router's own reply to a write carries no node's Content-Encoding, on any interface: the router
+// writes plain JSON, and a node's br or deflate label on it would have the client decode that JSON as
+// compressed bytes. A lone gzip is inflated by the sender, which drops its headers; a br, a deflate or
+// a stacked coding keeps its label on a node's reply forwarded as it came (common.TransportReplyHeaders),
+// but no reply the router builds itself has been seen to inherit it, which this pins. The shared builder
+// (clientFacingWriteReply, routerReplyDropsHeader) drops the label too, should a path ever carry it.
+func TestWrite_TheRoutersReplyCarriesNoNodeContentEncoding(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	shortWriteBudget(t)
+	for _, c := range []struct {
+		name   string
+		iface  failedReplyInterface
+		status int
+		coding string
+	}{
+		{"rest: every copy a br 503", restWrite, http.StatusServiceUnavailable, "br"},
+		{"rest: every copy a gzip-then-br 503", restWrite, http.StatusServiceUnavailable, "gzip, br"},
+		{"jsonrpc: every copy a deflate 503", evmWrite, http.StatusServiceUnavailable, "deflate"},
+		{"jsonrpc: every copy a br 200", evmWrite, http.StatusOK, "br"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var a, b atomic.Int32
+			read := startFailedReplyRouter(t, c.iface,
+				encodedUpstream(t, c.status, c.coding, &a), encodedUpstream(t, c.status, c.coding, &b))()
+			require.Equal(t, writeOutcomeUnknown, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME), "body=%q", read.body)
+			require.Empty(t, read.header.Get("Content-Encoding"), "the router's JSON is not the node's encoded bytes")
+			require.True(t, json.Valid([]byte(read.body)), "the client reads the router's reply as it came: %q", read.body)
+		})
+	}
+}
+
 // The router's REST write reply names the transaction's hash when the chain has a formula (MAG-5256
 // Expected 2; ticket 5257 computes it): the sentence names it and error.data.tx_hash carries it, beside
 // write_outcome and the guid. Without a hash, the sentence tells the client how to get it.
@@ -964,8 +1014,9 @@ func TestRESTWrite_RelayEndWithholdsTheSignedBytes(t *testing.T) {
 // A write whose server answered with a 301, 302 or 303, and whose answer came from the redirect's
 // target, may have run whatever that answer says (MAG-5256): Go sent the target a GET without the
 // body, so its 401 or 403 does not refuse the transaction the first server had, and its 200 is not
-// that server's acceptance. So the outcome is unknown, never rejected, forwarded or accepted, on REST
-// and JSON-RPC alike.
+// that server's acceptance. So the outcome is unknown, never rejected, forwarded or accepted, on REST,
+// JSON-RPC and GraphQL alike: every stateful request is marked a write (sendForInterface), whatever its
+// interface.
 func TestWrite_AnAnswerAfterARedirectThatChangedTheRequestMayHaveRun(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
@@ -973,6 +1024,19 @@ func TestWrite_AnAnswerAfterARedirectThatChangedTheRequestMayHaveRun(t *testing.
 	shortWriteBudget(t)
 	rest := requireRESTUnknownWrite
 	jsonrpc := func(t *testing.T, read failedReplyClientRead) { requireUnknownWrite(t, read, `77`, evmRawTxKeccak(t)) }
+	// GraphQL's unknown write is its own HTTP 200 reply, write_outcome in the error's extensions
+	// (MAG-5122). Main read the redirect's target as the copy's answer: accepted after a 302 to a
+	// 200, rejected after a 303 to a 403.
+	graphQLWrite := failedReplyInterface{
+		name: "graphql", chainID: "SUI", apiInterface: spectypes.APIInterfaceGraphQL, parser: suiGraphQLWriteParser,
+		method: http.MethodPost, path: "/", graphQLShape: true,
+		body: `{"query":"mutation { executeTransaction(transactionDataBcs: \"x\", signatures: [\"y\"]) { digest } }"}`,
+	}
+	graphql := func(t *testing.T, read failedReplyClientRead) {
+		require.Equal(t, http.StatusOK, read.status, read.body)
+		require.Equal(t, writeOutcomeUnknown, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME), read.body)
+		require.Contains(t, read.body, `"write_outcome":"unknown"`, read.body)
+	}
 	for _, c := range []struct {
 		name         string
 		iface        failedReplyInterface
@@ -985,6 +1049,8 @@ func TestWrite_AnAnswerAfterARedirectThatChangedTheRequestMayHaveRun(t *testing.
 		{"rest: 302 to a 200", restWrite, http.StatusFound, http.StatusOK, `{"tx_response":{"code":0,"txhash":"ABC"}}`, rest},
 		{"rest: 301 to a 401", restWrite, http.StatusMovedPermanently, http.StatusUnauthorized, `{"message":"unauthorized"}`, rest},
 		{"jsonrpc: 303 to a 200", evmWrite, http.StatusSeeOther, http.StatusOK, `{"jsonrpc":"2.0","id":77,"result":"0xabc"}`, jsonrpc},
+		{"graphql: 302 to a 200", graphQLWrite, http.StatusFound, http.StatusOK, `{"data":{"executeTransaction":{"digest":"D1"}}}`, graphql},
+		{"graphql: 303 to a 403", graphQLWrite, http.StatusSeeOther, http.StatusForbidden, `{"message":"forbidden"}`, graphql},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			var first, second, target atomic.Int32
@@ -1054,7 +1120,11 @@ func TestWrite_AnAnswerAfterA307Or308IsTheWritesOwn(t *testing.T) {
 // No log line carries a REST write's signed bytes, --debug-relays level included (MAG-5256): not the
 // listener's line with the request's body, not the sender's "REST response contains error" line with
 // the node's echo, not relay_end or an attempt's failure line. Each node refuses the transaction and
-// writes it back, under a 400 and under a 503.
+// writes it back, under a 400 and under a 503. The body is JSON, a form, or bytes that are neither: an
+// Aptos BCS write, opaque by its Content-Type, and a raw CBOR write with no Content-Type, opaque because
+// it is not valid UTF-8. Those two hold a long run of printable characters outside base64's alphabet,
+// which a JSON log line would print as it came and the run rule does not match, so only the
+// length-only rule keeps them out.
 func TestRESTWrite_NoLogLineCarriesTheSignedBytes(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
@@ -1068,15 +1138,29 @@ func TestRESTWrite_NoLogLineCarriesTheSignedBytes(t *testing.T) {
 	}
 	signed := base64.StdEncoding.EncodeToString(raw)
 	require.True(t, strings.ContainsAny(signed, "+/"), "setup: the signed bytes have a + or a /, which a form encodes")
-	echo := `{"code":3,"message":"invalid transaction ` + signed + `"}`
+	// printable is the part of a binary body a JSON log line prints as it came: no quote, no
+	// backslash and no character of base64's alphabet, so no rule for text takes it out.
+	const punctuation = "!#$%&()*,-.:;<>?@[]^_{|}~"
+	printable := make([]byte, 120)
+	for i := range printable {
+		printable[i] = punctuation[(i*7+3)%len(punctuation)]
+	}
+	cbor := append(append([]byte{0x84, 0xa4, 0x00}, printable...), 0xff, 0xfe)
 	// A JSON body, and a form (Stellar's tx=<envelope>), whose %2B and %2F would split the bytes into
-	// pieces too short for a run of base64 to match.
-	for _, body := range []struct{ name, text string }{
-		{"json", `{"tx_bytes":"` + signed + `","mode":"BROADCAST_MODE_SYNC"}`},
-		{"form", "tx=" + url.QueryEscape(signed)},
+	// pieces too short for a run of base64 to match; a BCS and a CBOR body, neither JSON nor a form.
+	for _, body := range []struct{ name, text, contentType, secret string }{
+		{"json", `{"tx_bytes":"` + signed + `","mode":"BROADCAST_MODE_SYNC"}`, "application/json", signed},
+		{"form", "tx=" + url.QueryEscape(signed), "application/x-www-form-urlencoded", signed},
+		{"bcs", string(printable), "application/x.aptos.signed_transaction+bcs", string(printable)},
+		{"cbor", string(cbor), "", string(printable)},
 	} {
+		echo := `{"code":3,"message":"invalid transaction ` + body.secret + `"}`
+		if body.name == "bcs" || body.name == "cbor" {
+			echo = `{"code":3,"message":"invalid transaction ` + body.text + `"}`
+		}
 		iface := writeIface("rest", "COSMOSHUB", spectypes.APIInterfaceRest, http.MethodPost, "/cosmos/tx/v1beta1/txs", body.text)
 		iface.jsonRpcShape, iface.restShape = false, true
+		iface.headers = map[string]string{"Content-Type": body.contentType}
 		for _, status := range []int{http.StatusBadRequest, http.StatusServiceUnavailable} {
 			t.Run(body.name+"/"+http.StatusText(status), func(t *testing.T) {
 				utils.ClearDebugLogBuffer()
@@ -1090,8 +1174,8 @@ func TestRESTWrite_NoLogLineCarriesTheSignedBytes(t *testing.T) {
 				require.Contains(t, logged, `"event":"relay_end"`, "setup: relay_end is in the ring")
 				require.Contains(t, logged, "REST response contains error", "setup: the sender's line is in the ring")
 				require.Contains(t, logged, "http in/out", "setup: the listener's line is in the ring")
-				for start := 0; start+16 <= len(signed); start++ {
-					require.NotContains(t, logged, signed[start:start+16], "a piece of the signed bytes reached a log line")
+				for start := 0; start+16 <= len(body.secret); start++ {
+					require.NotContains(t, logged, body.secret[start:start+16], "a piece of the signed bytes reached a log line")
 				}
 			})
 		}
@@ -1108,15 +1192,22 @@ func TestTraceableRequestBody(t *testing.T) {
 	signed := base64.StdEncoding.EncodeToString(raw)
 	body := `{"tx_bytes":"` + signed + `"}`
 	for _, apiInterface := range []string{spectypes.APIInterfaceRest, spectypes.APIInterfaceGraphQL} {
-		traced := traceableRequestBody(apiInterface, body)
+		traced := traceableRequestBody(apiInterface, body, nil)
 		require.NotContains(t, traced, signed, apiInterface)
 		require.Contains(t, traced, "[REDACTED:", apiInterface)
 	}
-	require.Equal(t, body, traceableRequestBody(spectypes.APIInterfaceJsonRPC, body))
+	require.Equal(t, body, traceableRequestBody(spectypes.APIInterfaceJsonRPC, body, nil))
 	// A REST form (Stellar's tx=<envelope>) loses its bytes too, its %2B and %2F inside the run.
 	require.True(t, strings.ContainsAny(signed, "+/"), "setup: the signed bytes have a + or a /")
-	traced := traceableRequestBody(spectypes.APIInterfaceRest, "tx="+url.QueryEscape(signed))
+	traced := traceableRequestBody(spectypes.APIInterfaceRest, "tx="+url.QueryEscape(signed), nil)
 	for start := 0; start+16 <= len(signed); start++ {
 		require.NotContains(t, traced, signed[start:start+16], "a piece of the signed bytes is in the span")
 	}
+	// A REST body that is neither JSON nor a form is recorded as its length only: by its
+	// Content-Type (Aptos's BCS), or, with none, because it is not valid UTF-8 (raw CBOR).
+	printable := strings.Repeat("!#$%&()*,-.:;<>?@[]^_{|}~", 5)
+	bcs := []pairingtypes.Metadata{{Name: "Content-Type", Value: "application/x.aptos.signed_transaction+bcs"}}
+	require.Equal(t, "[REDACTED:125]", traceableRequestBody(spectypes.APIInterfaceRest, printable, bcs))
+	require.Equal(t, "[REDACTED:127]", traceableRequestBody(spectypes.APIInterfaceRest, "\x84"+printable+"\xff", nil))
+	require.Equal(t, printable, traceableRequestBody(spectypes.APIInterfaceRest, printable, nil), "valid UTF-8 with no Content-Type is text")
 }
