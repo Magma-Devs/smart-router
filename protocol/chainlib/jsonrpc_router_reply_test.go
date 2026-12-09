@@ -18,6 +18,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib/extensionslib"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/routersession"
+	pairingtypes "github.com/magma-Devs/smart-router/types/relay"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils"
 	"github.com/magma-Devs/smart-router/utils/rand"
@@ -352,4 +353,54 @@ func TestParseJsonRPCRequests_RefusesWhatIsNoRequest(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, isBatch)
 	require.Len(t, msgs, 1)
+}
+
+// A write refused for what the request says (a router-select-provider name the router does not
+// have) is a 400 REQUEST_REFUSED, the one router reply to a write that is not a 200, and its
+// error.data states the outcome as every router reply to a write does: write_outcome not_sent and the
+// hash, the values of the result's Router-Write-Outcome and Router-Tx-Hash (Part IV section 4,
+// "error.data"). A read's refusal carries neither. A write whose own router-providers-block excludes
+// every provider is no refusal (Part I R-C): the router's 200 not-sent write reply, which the write
+// path built, is forwarded as it came. Round 1 refused it with the read's 400 and no outcome.
+func TestJSONRPCFailedRelayReply_ARefusedWriteStatesNotSent(t *testing.T) {
+	notSentWrite := func(body string) *common.RelayResult {
+		result := &common.RelayResult{StatusCode: http.StatusOK, Reply: &pairingtypes.RelayReply{Metadata: []pairingtypes.Metadata{
+			{Name: common.WRITE_OUTCOME_HEADER_NAME, Value: "not_sent"},
+			{Name: common.TX_HASH_HEADER_NAME, Value: "0xabc"},
+		}}}
+		if body != "" {
+			result.ClientFacing = &common.ClientFacingError{UpstreamStatus: http.StatusOK, UpstreamBody: []byte(body), UpstreamContentType: "application/json"}
+		}
+		return result
+	}
+	const request = `{"jsonrpc":"2.0","id":7,"method":"eth_sendRawTransaction","params":["0x01"]}`
+	const writeReply = `{"jsonrpc":"2.0","id":7,"error":{"code":-32092,"message":"No provider can serve this request - this transaction was not sent.","data":{"router_error":"NO_PROVIDERS","write_outcome":"not_sent","tx_hash":"0xabc","guid":"42"}}}`
+
+	t.Run("a provider name the router does not have: 400 REQUEST_REFUSED stating not_sent", func(t *testing.T) {
+		result := notSentWrite(`{"jsonrpc":"2.0","id":7,"error":{"code":-32091}}`)
+		reply := jsonRPCFailedRelayReply(result, notConfiguredRelayError(), "42", []byte(request), false, nil)
+		require.Equal(t, http.StatusBadRequest, reply.status)
+		require.Equal(t, http.StatusBadRequest, JSONRPCFailedRelayStatus(result, notConfiguredRelayError()))
+		require.Equal(t, int64(RouterReplyRequestRefused.Code), gjson.GetBytes(reply.body, "error.code").Int(), "%s", reply.body)
+		require.JSONEq(t, `{"router_error":"REQUEST_REFUSED","write_outcome":"not_sent","tx_hash":"0xabc","guid":"42"}`, gjson.GetBytes(reply.body, "error.data").Raw)
+		require.Equal(t, "7", gjson.GetBytes(reply.body, "id").Raw)
+	})
+	t.Run("a read's refusal states no outcome", func(t *testing.T) {
+		reply := jsonRPCFailedRelayReply(&common.RelayResult{}, notConfiguredRelayError(), "42", []byte(`{"jsonrpc":"2.0","id":7,"method":"eth_blockNumber","params":[]}`), false, nil)
+		require.Equal(t, http.StatusBadRequest, reply.status)
+		require.JSONEq(t, `{"router_error":"REQUEST_REFUSED","guid":"42"}`, gjson.GetBytes(reply.body, "error.data").Raw)
+	})
+	blocked := fmt.Errorf("relay failed: %w", fmt.Errorf("%w: %w", routersession.ProvidersBlockedByCallerError, routersession.PairingListEmptyError))
+	t.Run("a block of every provider on a write: the 200 not-sent write reply, as it came", func(t *testing.T) {
+		result := notSentWrite(writeReply)
+		reply := jsonRPCFailedRelayReply(result, blocked, "42", []byte(request), false, nil)
+		require.Equal(t, http.StatusOK, reply.status)
+		require.Equal(t, http.StatusOK, JSONRPCFailedRelayStatus(result, blocked))
+		require.JSONEq(t, writeReply, string(reply.body))
+	})
+	t.Run("a block of every provider on a read: the 400 refusal", func(t *testing.T) {
+		reply := jsonRPCFailedRelayReply(&common.RelayResult{}, blocked, "42", []byte(`{"jsonrpc":"2.0","id":7,"method":"eth_blockNumber","params":[]}`), false, nil)
+		require.Equal(t, http.StatusBadRequest, reply.status)
+		require.Equal(t, int64(RouterReplyRequestRefused.Code), gjson.GetBytes(reply.body, "error.code").Int())
+	})
 }

@@ -543,7 +543,10 @@ func (rpcss *RPCSmartRouterServer) buildRelayEnd(ctx context.Context, in relayEn
 		end.errorCode = relayEndErrorCode(cause, in.result, end.attempts)
 		// REST, JSON-RPC and Tendermint RPC refuse a request whose own router-providers-block emptied
 		// the pool (400 REQUEST_REFUSED, MAG-5255, MAG-5247), so its line names the caller's error, as
-		// the reply does. The other interfaces still answer it as a router with no provider.
+		// the reply does. A JSON-RPC or Tendermint RPC write gets the router's 200 not-sent write reply
+		// instead (chainlib's jsonRPCRefusalFor), and its line names the caller's error too: the
+		// caller's own block emptied the pool, which counts against neither the router nor a provider
+		// (Part I R-0.3). The other interfaces still answer it as a router with no provider.
 		if answersWithRouterReplies(end.apiInterface) && errors.Is(cause, routersession.ProvidersBlockedByCallerError) {
 			end.errorCode = common.RouterErrorUserInvalidRequest.Name
 		}

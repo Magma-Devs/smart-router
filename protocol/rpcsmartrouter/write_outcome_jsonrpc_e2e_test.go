@@ -808,3 +808,37 @@ func TestJSONRPCWrite_ANodesJSONRPCReplyIsForwardedAsToday(t *testing.T) {
 		})
 	}
 }
+
+// A write whose own router-providers-block excludes every provider (MAG-5247 round 2). Part IV
+// section 4: every router reply to a write is HTTP 200, except REQUEST_REFUSED (400), and error.data
+// carries write_outcome and tx_hash on a write. A block of every provider is no refused request: Part
+// I R-C reads it as a provider that cannot be asked, not_sent, and on a JSON-RPC write a 200. The
+// write gets the router's not-sent write reply, as before MAG-5247. Round 1 answered it with the
+// read's 400 refusal and dropped the write's reply.
+//
+// No copy leaves. A write pinned to a provider name the router does not have stays a 400
+// REQUEST_REFUSED that states not_sent (chainlib's TestJSONRPCFailedRelayReply_ARefusedWriteStatesNotSent).
+func TestJSONRPCWrite_ABlockOfEveryProviderGetsTheNotSentWriteReply(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	for _, c := range []struct {
+		iface  failedReplyInterface
+		id     string
+		txHash func(t *testing.T) string
+	}{
+		{evmWrite, `77`, evmRawTxKeccak},
+		{tendermintPostWrite, `77`, func(*testing.T) string { return "" }},
+		{tendermintGetWrite, `-1`, func(*testing.T) string { return "" }},
+	} {
+		t.Run(c.iface.name, func(t *testing.T) {
+			iface := c.iface
+			iface.headers = map[string]string{common.BLOCK_PROVIDERS_ADDRESSES_HEADER_NAME: "upstream-1"}
+			upstream := newMethodRecordingUpstream(t, `{"jsonrpc":"2.0","id":77,"result":"0xabc"}`)
+			read := startFailedReplyRouter(t, iface, upstream.url)()
+			require.Empty(t, upstream.received(), "no copy leaves")
+			reply := requireRouterWriteReply(t, read, chainlib.RouterReplyNoProviders, writeOutcomeNotSent, c.id, c.txHash(t))
+			require.Equal(t, "No provider can serve this request - this transaction was not sent.", reply.Error.Message)
+		})
+	}
+}

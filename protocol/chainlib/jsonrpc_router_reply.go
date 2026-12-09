@@ -16,6 +16,7 @@ import (
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	"github.com/magma-Devs/smart-router/utils"
 )
 
@@ -52,7 +53,10 @@ import (
 //
 // [1] A refusal of the request as a whole: one error object under the caller's id, null for a
 // batch and for a body with no id. -32700 and -32601 are JSON-RPC's own codes for those two cases;
-// error.data.router_error says REQUEST_REFUSED beside them.
+// error.data.router_error says REQUEST_REFUSED beside them. A write refused so is still a 400 (Part
+// I: REQUEST_REFUSED is 400 everywhere, write or not), and its error.data also carries write_outcome
+// not_sent and its tx_hash (refusedWriteFields). A write whose router-providers-block excludes every
+// provider is the exception: it gets the router's 200 not-sent write reply (jsonRPCRefusalFor).
 // [2] The methods the listener serves: GET, HEAD, POST.
 // [3] The status the relay chose when it chose one, as before; 500 otherwise.
 // [4] A write's own reply is built where the write is judged (rpcsmartrouter's writeOutcomeReply)
@@ -124,6 +128,9 @@ type jsonRPCRouterReply struct {
 	// listenerAnswer is a refusal the listener answered before MAG-5247 too, with no failure line
 	// (failedRelayReply.listenerAnswer).
 	listenerAnswer bool
+	// fields are put in error.data beside router_error and the guid: a refused write's outcome and
+	// hash (refusedWriteFields).
+	fields map[string]string
 }
 
 // errorCode is the code r's error object carries.
@@ -136,7 +143,12 @@ func (r jsonRPCRouterReply) errorCode() int {
 
 // body is r's body for requestBody, the caller's request: uri is a Tendermint GET, which has no id.
 func (r jsonRPCRouterReply) body(requestBody []byte, guid string, uri bool) []byte {
-	element := RouterReplyElement{Code: r.code, Message: r.message, Fields: map[string]string{"guid": guid}}
+	fields := make(map[string]string, len(r.fields)+1)
+	for name, value := range r.fields {
+		fields[name] = value
+	}
+	fields["guid"] = guid
+	element := RouterReplyElement{Code: r.code, Message: r.message, Fields: fields}
 	errorObject := fiber.Map{"code": r.errorCode(), "message": r.message, "data": element.data()}
 	if uri {
 		return marshalOr(fiber.Map{"jsonrpc": "2.0", "id": json.RawMessage("-1"), "error": errorObject}, routerReplyMarshalFailed)
@@ -189,7 +201,7 @@ func tendermintURIFailedRelayReply(relayResult *common.RelayResult, err error, g
 }
 
 func jsonRPCFailedRelayReplyOf(relayResult *common.RelayResult, err error, guid string, requestBody []byte, uri, frame bool, logger *metrics.RPCConsumerLogs) failedRelayReply {
-	refusal, refused := jsonRPCRefusal(err)
+	refusal, refused := jsonRPCRefusalFor(relayResult, err)
 	if !refused && logger != nil {
 		// The router's log line for the failure, under the request's guid: the reply names none of err.
 		logger.GetUniqueGuidResponseForError(err, guid)
@@ -213,18 +225,77 @@ func jsonRPCFailedRelayReplyOf(relayResult *common.RelayResult, err error, guid 
 	return jsonRPCRouterReplyFor(relayResult, err).failedRelayReply(requestBody, guid, uri)
 }
 
+// refusedWriteFields is what a refused write's reply carries in error.data beside router_error and
+// the guid: write_outcome not_sent and, when the router computed it, tx_hash, the values its
+// Router-Write-Outcome and Router-Tx-Hash headers carry. A write the router refuses after the write
+// path judged it (a router-select-provider name it does not have) is still a refusal, 400
+// REQUEST_REFUSED, as on every interface, write or not (Part I, the client contract's "A write
+// not_sent" row), and its body states the outcome as every reply the router writes to a write does
+// (Part IV section 4, "error.data"), for a client that reads the body alone. A read, and a write
+// whose headers say anything but not_sent, get none: a refused request reached no node, so not_sent
+// is the only outcome it can carry.
+func refusedWriteFields(relayResult *common.RelayResult) map[string]string {
+	var outcome, txHash string
+	for _, md := range relayResult.GetReply().GetMetadata() {
+		switch {
+		case strings.EqualFold(md.Name, common.WRITE_OUTCOME_HEADER_NAME):
+			outcome = md.Value
+		case strings.EqualFold(md.Name, common.TX_HASH_HEADER_NAME):
+			txHash = md.Value
+		}
+	}
+	if outcome != jsonRPCWriteOutcomeNotSent {
+		return nil
+	}
+	return map[string]string{"write_outcome": outcome, "tx_hash": txHash}
+}
+
+// jsonRPCWriteOutcomeNotSent is the Router-Write-Outcome of a write no byte of which left the router.
+const jsonRPCWriteOutcomeNotSent = "not_sent"
+
 // JSONRPCFailedRelayStatus is the HTTP status the JSON-RPC and Tendermint RPC listeners answer a
 // request with that failed with err, relayResult being the result it received: the status of
 // jsonRPCFailedRelayReply's reply. relay_end records it, so the event's status is the status the
 // client got, the router's own refusals included.
 func JSONRPCFailedRelayStatus(relayResult *common.RelayResult, err error) int {
-	if refusal, ok := jsonRPCRefusal(err); ok {
+	if refusal, ok := jsonRPCRefusalFor(relayResult, err); ok {
 		return refusal.status
 	}
 	if cf := relayResult.GetClientFacing(); cf != nil && cf.UpstreamStatus != 0 {
 		return cf.UpstreamStatus
 	}
 	return jsonRPCRouterReplyFor(relayResult, err).status
+}
+
+// jsonRPCRefusalFor is jsonRPCRefusal for a request that failed with err, relayResult being the
+// result it received, with two differences for a write the router did not send:
+//
+//   - a write whose own router-providers-block excludes every provider is no refusal: Part I R-C reads
+//     a block of every provider as a provider that cannot be asked, not as a refused request, and a
+//     JSON-RPC write's reply to it is a 200 that states not_sent (R-C, "PROVIDER_UNAVAILABLE"; Part
+//     IV section 4, "Status on a write"). The write path built that reply (rpcsmartrouter's
+//     writeOutcomeReply) and the listener forwards it, as it forwards every other not-sent write;
+//   - a write refused for what the request says (a router-select-provider name the router does not
+//     have) stays a 400 REQUEST_REFUSED, the one router reply to a write that is not a 200 (Part IV
+//     section 4), and its error.data states the outcome too (refusedWriteFields).
+func jsonRPCRefusalFor(relayResult *common.RelayResult, err error) (reply jsonRPCRouterReply, ok bool) {
+	if errors.Is(err, routersession.ProvidersBlockedByCallerError) && carriesNotSentWriteReply(relayResult) {
+		return jsonRPCRouterReply{}, false
+	}
+	reply, ok = jsonRPCRefusal(err)
+	if ok {
+		reply.fields = refusedWriteFields(relayResult)
+	}
+	return reply, ok
+}
+
+// carriesNotSentWriteReply reports whether a failed relay's result carries the router's own reply to a
+// write no copy of which left: Router-Write-Outcome not_sent and a reply body to forward. Nothing
+// reached a node, so the body can only be the router's (Part I: the router never carries not_sent in a
+// forwarded body).
+func carriesNotSentWriteReply(relayResult *common.RelayResult) bool {
+	cf := relayResult.GetClientFacing()
+	return cf != nil && cf.UpstreamStatus != 0 && len(cf.UpstreamBody) > 0 && refusedWriteFields(relayResult) != nil
 }
 
 // jsonRPCRefusal is the router's reply to a request it refused, before asking any provider, for what
