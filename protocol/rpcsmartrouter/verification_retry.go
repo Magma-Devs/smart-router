@@ -28,7 +28,8 @@ const (
 // VerificationRetryDelay is how long a check a provider is failing waits for its first
 // retry. Every pass that still finds it failing doubles the wait, up to
 // VerificationRetryMaxDelay; a pass that finds it passing clears it. Flag-bound
-// (--verification-retry-delay); tests shorten it.
+// (--verification-retry-delay); tests shorten it. A chain's retry schedule reads it once,
+// when the schedule is made (retryIntervals).
 var VerificationRetryDelay = defaultVerificationRetryDelay
 
 // VerificationRetryMaxDelay caps the doubling (--verification-retry-max-delay). The
@@ -36,15 +37,37 @@ var VerificationRetryDelay = defaultVerificationRetryDelay
 // as an attempt, so at the cap a failing check is re-run about once an interval.
 var VerificationRetryMaxDelay = defaultVerificationRetryMaxDelay
 
-// verificationRetryDelayFor is the wait after the attempts-th pass in a row that found a
-// check failing: VerificationRetryDelay, doubled for each pass after the first,
-// capped at VerificationRetryMaxDelay, then extended by jitter (0 to 1) times 20%.
-func verificationRetryDelayFor(attempts int, jitter float64) time.Duration {
-	delay := VerificationRetryDelay
+// retryIntervals is the waits a chain's verification retries run on: a failing check's
+// own backoff (VerificationRetryDelay doubling to VerificationRetryMaxDelay) and the dark
+// cadence (retryDarkBaseInterval backing off to retryMaxInterval). A schedule reads them
+// once, when it is made, and its retry loop and the retries that loop starts read the
+// schedule's copy, never the variables (MAG-6224). That loop runs in a goroutine
+// nothing waits for, so a read of a variable from there can come after the test that
+// shortened it has set it back, and the race detector fails the test for it.
+type retryIntervals struct {
+	delay, maxDelay   time.Duration
+	darkBase, darkMax time.Duration
+}
+
+// currentRetryIntervals reads the retry intervals as they are set now.
+func currentRetryIntervals() retryIntervals {
+	return retryIntervals{
+		delay:    VerificationRetryDelay,
+		maxDelay: VerificationRetryMaxDelay,
+		darkBase: retryDarkBaseInterval,
+		darkMax:  retryMaxInterval,
+	}
+}
+
+// delayFor is the wait after the attempts-th pass in a row that found a check failing:
+// delay, doubled for each pass after the first, capped at maxDelay, then extended by
+// jitter (0 to 1) times 20%.
+func (r retryIntervals) delayFor(attempts int, jitter float64) time.Duration {
+	delay := r.delay
 	if delay <= 0 {
 		delay = defaultVerificationRetryDelay
 	}
-	ceiling := max(VerificationRetryMaxDelay, delay)
+	ceiling := max(r.maxDelay, delay)
 	for i := 1; i < attempts && delay < ceiling; i++ {
 		delay *= 2
 	}
@@ -74,6 +97,9 @@ type retrySchedule struct {
 	wake   chan struct{}
 	now    func() time.Time
 	jitter func() float64
+	// intervals is the retry intervals as they were when the schedule was made. It never
+	// changes, so it is read without the lock.
+	intervals retryIntervals
 }
 
 // darkCadence is a dark chain's verification cadence: since when it has served nothing,
@@ -164,6 +190,9 @@ func newRetrySchedule() *retrySchedule {
 		wake:    make(chan struct{}, 1),
 		now:     time.Now,
 		jitter:  rand.Float64,
+		// Read here, in the goroutine that makes the schedule, not by its loop: see
+		// retryIntervals.
+		intervals: currentRetryIntervals(),
 	}
 }
 
@@ -201,7 +230,7 @@ func (s *retrySchedule) reconcile(tier reverifyTier, name string, ran, failing [
 			s.entries[key] = entry
 		}
 		entry.attempts++
-		entry.due = now.Add(verificationRetryDelayFor(entry.attempts, jitter))
+		entry.due = now.Add(s.intervals.delayFor(entry.attempts, jitter))
 		if notBefore.After(entry.due) {
 			entry.due = notBefore
 		}
@@ -549,7 +578,8 @@ func (rpsr *RPCSmartRouter) runVerificationRetries(
 			}
 		}()
 	}
-	darkBackoff := retryDarkBaseInterval
+	darkBase, darkMax := schedule.intervals.darkBase, schedule.intervals.darkMax
+	darkBackoff := darkBase
 	// darkPass is the providers the dark pass in progress started. It has ended once none
 	// of them is in flight, and the next one starts darkBackoff later, at darkAt.
 	var darkPass []retryProvider
@@ -564,7 +594,7 @@ func (rpsr *RPCSmartRouter) runVerificationRetries(
 		case !dark:
 			// The chain serves: a later dark spell starts its cadence over, its first pass a
 			// base dark backoff after it went dark, not after the backoff this one doubled to.
-			darkPass, darkAt, darkBackoff = nil, time.Time{}, retryDarkBaseInterval
+			darkPass, darkAt, darkBackoff = nil, time.Time{}, darkBase
 			schedule.clearDark()
 		case schedule.anyRunning(darkPass):
 			idle = true
@@ -617,7 +647,7 @@ func (rpsr *RPCSmartRouter) runVerificationRetries(
 				}
 			}
 			if len(pass) > 0 {
-				darkBackoff = min(2*darkBackoff, retryMaxInterval)
+				darkBackoff = min(2*darkBackoff, darkMax)
 				schedule.darkPassStarted()
 			}
 			for _, r := range pass {
@@ -627,7 +657,7 @@ func (rpsr *RPCSmartRouter) runVerificationRetries(
 			darkAt = time.Time{}
 			continue
 		}
-		darkBackoff = retryDarkBaseInterval
+		darkBackoff = darkBase
 		due := schedule.due()
 		static, backup := rpsr.failedProvidersOf(chainKey, due)
 		pairedStatic, pairedBackup := rpsr.pairedProvidersOf(chainKey, due)
