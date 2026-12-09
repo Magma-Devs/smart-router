@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -233,12 +234,19 @@ func TestAdmit_SaysAURLFailedItsChecksNotThatItIsRefused(t *testing.T) {
 		{url: b, served: b, provider: "p", checks: []checkOutcome{{verification: chainID, err: errors.New("0x89")}}},
 	})
 	require.True(t, admission.URLRefused(1))
-	var failed int
-	for _, line := range utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 0) {
-		require.NotContains(t, string(line), "refusing node url")
-		if strings.Contains(string(line), `"node url failed its checks"`) {
-			failed++
+	// The ring is the process's, so it also holds lines of goroutines other tests left
+	// running: only lines naming one of this pass's urls count.
+	endpoints := []string{nodeUrlOutcome{url: a, provider: "p"}.logName(), nodeUrlOutcome{url: b, provider: "p"}.logName()}
+	var failed []string
+	for _, raw := range utils.ReadDebugLogBuffer("", time.Time{}, time.Time{}, 0) {
+		var line struct{ Message, Endpoint string }
+		if json.Unmarshal(raw, &line) != nil || !slices.Contains(endpoints, line.Endpoint) {
+			continue
+		}
+		require.NotEqual(t, "refusing node url", line.Message)
+		if line.Message == "node url failed its checks" {
+			failed = append(failed, line.Endpoint)
 		}
 	}
-	require.Equal(t, 1, failed)
+	require.Equal(t, []string{endpoints[1]}, failed)
 }
