@@ -761,6 +761,37 @@ func TestLavaSpecRowsMatchTheRouterFamilies(t *testing.T) {
 	if len(stale) > 0 {
 		t.Errorf("these declared differences no longer occur; remove them from declaredDifferences:\n  %s", strings.Join(stale, "\n  "))
 	}
+
+	t.Run("row classes pending in lava-specs", func(t *testing.T) {
+		for _, stale := range staleRowClassesPending(catalog) {
+			t.Errorf("every lava-specs row naming %s now gives its class, or none names it: remove it from RowClassesPendingInLavaSpecs", stale)
+		}
+	})
+}
+
+// staleRowClassesPending are the RowClassesPendingInLavaSpecs entries no error row in catalog still
+// covers: none names the verdict with neither class nor reason.
+func staleRowClassesPending(catalog map[string]spectypes.Spec) []string {
+	covered := map[string]bool{}
+	for index := range catalog {
+		errors := catalog[index].Errors
+		if !errors.Readable() {
+			continue
+		}
+		for _, row := range errors.Rows {
+			if row != nil && !row.Answer && row.Class == "" && row.Reason == "" {
+				covered[row.Error] = true
+			}
+		}
+	}
+	var stale []string
+	for routerError := range RowClassesPendingInLavaSpecs {
+		if !covered[routerError.Name] {
+			stale = append(stale, routerError.Name)
+		}
+	}
+	slices.Sort(stale)
+	return stale
 }
 
 // familyRowsAsSpecRows are spec rows equal to family's table on main, in its order, the

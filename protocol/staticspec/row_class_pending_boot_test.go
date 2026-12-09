@@ -1,0 +1,88 @@
+package staticspec
+
+import (
+	"context"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/magma-Devs/smart-router/protocol/chainlib"
+	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
+	"github.com/magma-Devs/smart-router/protocol/specvalidate"
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
+)
+
+// lavaSpecsMainDir holds lava-specs main's solana.json as of lava-specs 966e7f6, unchanged: SOLANA
+// and the two chains that import it in the same file, SOLANAT and SOLANAD.
+const lavaSpecsMainDir = "testdata/lava-specs-main"
+
+// missingLongTermRowIDs are lava-specs main's two rows naming CHAIN_SOLANA_MISSING_LONG_TERM, Solana's
+// -32009. Both give no class: they were written while the router declared none for it.
+var missingLongTermRowIDs = []string{"solana.long_term_storage_slot_skipped", "solana.missing_in_long_term_storage"}
+
+// This router declares CHAIN_SOLANA_MISSING_LONG_TERM a not-found row, C3 not_found (MAG-5279), and
+// lava-specs main's two -32009 rows still give no class until the lava-specs change that gives them
+// one lands after it. Booting on lava-specs main's real Solana spec keeps the section for SOLANA and
+// for the chains that import it: no fallback, both rows reach the parser, and each resolves to the
+// router's not-found verdict. Without common.RowClassesPendingInLavaSpecs the section fails §4.1 and
+// is dropped whole, SOLANA on rule_violation and its importers on dependency_invalid.
+func TestStaticSpecLoadKeepsSolanasSectionWhoseRowsPredateTheNotFoundClass(t *testing.T) {
+	for _, chainID := range []string{"SOLANA", "SOLANAT", "SOLANAD"} {
+		t.Run(chainID, func(t *testing.T) {
+			inner, err := chainlib.NewChainParser(spectypes.APIInterfaceJsonRPC)
+			require.NoError(t, err)
+			parser := &recordingParser{ChainParser: inner}
+			report, err := Load(context.Background(), parser, []string{lavaSpecsMainDir},
+				routersession.RPCEndpoint{ChainID: chainID, ApiInterface: spectypes.APIInterfaceJsonRPC}, "", "")
+			require.NoError(t, err)
+			require.Len(t, parser.set, 1)
+			spec := parser.set[0]
+
+			require.False(t, report.Policy.Fallback(), "the section is kept: reason %q, findings %v", report.Policy.Reason, report.Policy.Findings)
+			require.False(t, spec.Errors.Refused())
+
+			policy := common.NewChainErrorPolicy(chainID, spec.Errors, false)
+			require.NotNil(t, policy)
+			var ids []string
+			for _, row := range spec.Errors.Rows {
+				if row.Error != common.RouterErrorChainSolanaMissingLongTerm.Name {
+					continue
+				}
+				ids = append(ids, row.ID)
+				require.Empty(t, row.Class, "lava-specs main's row %s gives no class", row.ID)
+				verdict := policy.VerdictOf(row)
+				require.Same(t, common.RouterErrorChainSolanaMissingLongTerm, verdict, "a row naming a registered verdict resolves to the router's own")
+				require.True(t, common.IsNotFoundRow(verdict), "row %s is read as a not-found row", row.ID)
+			}
+			require.ElementsMatch(t, missingLongTermRowIDs, ids)
+		})
+	}
+}
+
+// The allowance is the class-less row and nothing else: a row giving CHAIN_SOLANA_MISSING_LONG_TERM a
+// class other than the registered one still fails §4.1, as does a class-less row naming another
+// registered verdict that declares a class.
+func TestStaticSpecLoadRowClassPendingAcceptsOnlyTheClassLessRow(t *testing.T) {
+	const source = `"source": "https://github.com/anza-xyz/agave/blob/v2.1.0/rpc-client-api/src/custom_error.rs"`
+	for _, tc := range []struct {
+		name, row string
+		fallback  bool
+	}{
+		{"no class: the row predates the router's", `{"id": "pol.a", "interface": "jsonrpc", "code": -32009, "error": "CHAIN_SOLANA_MISSING_LONG_TERM", ` + source + `}`, false},
+		{"the registered class", `{"id": "pol.a", "interface": "jsonrpc", "code": -32009, "error": "CHAIN_SOLANA_MISSING_LONG_TERM", "class": "C3", "reason": "not_found", ` + source + `}`, false},
+		{"another class", `{"id": "pol.a", "interface": "jsonrpc", "code": -32009, "error": "CHAIN_SOLANA_MISSING_LONG_TERM", "class": "C2", ` + source + `}`, true},
+		{"another reason", `{"id": "pol.a", "interface": "jsonrpc", "code": -32009, "error": "CHAIN_SOLANA_MISSING_LONG_TERM", "class": "C3", "reason": "pruned", ` + source + `}`, true},
+		{"a reason with no class", `{"id": "pol.a", "interface": "jsonrpc", "code": -32009, "error": "CHAIN_SOLANA_MISSING_LONG_TERM", "reason": "not_found", ` + source + `}`, true},
+		{"another registered verdict with no class", `{"id": "pol.a", "interface": "jsonrpc", "code": -32007, "error": "CHAIN_SOLANA_LEDGER_JUMP", ` + source + `}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			report, spec := loadPolicy(t, "POLPEND", policySpec("POLPEND", "", `{"schema_version": 1, "rows": [`+tc.row+`]}`))
+			require.Equal(t, tc.fallback, report.Policy.Fallback(), "findings %v", report.Policy.Findings)
+			require.Equal(t, tc.fallback, spec.Errors.Refused())
+			if tc.fallback {
+				require.Equal(t, specvalidate.ReasonRuleViolation, report.Policy.Reason)
+			}
+		})
+	}
+}
