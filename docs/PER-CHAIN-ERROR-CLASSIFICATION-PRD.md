@@ -1193,5 +1193,5 @@ Its meaning and default: until revision 15 the default was `[]`, so an absent ke
 the same; now an absent key leaves the rule off, and a declared list, `[]` included, opts the
 chain in (§2.1, §2.5). Its entries: `errors.v1.schema.json` tightens each from a non-empty string
 (`minLength` 1) to `"VERB name"`: an upper-case verb, one space, then the api's name as the spec
-writes it, which may hold spaces or start without a slash (`^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS) \S.*$`). The header's approval (Nimrod or Tom) of this
-contract change is pending.
+writes it, which may hold spaces or start without a slash (`^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS) \S.*$`). Avi approved this
+contract change on 9 Dec, as the owner of MAG-5254.
