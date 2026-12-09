@@ -37,15 +37,6 @@ import (
 
 // anyHolder is a request message with a google.protobuf.Any field. A JSON body's Any names its type
 // in @type, and the conversion asks the node's reflection for that type.
-// over returns a connection to the node behind conn with g's grpc-config: a conversion's lookups go
-// through the connection's resolver.
-func over(t *testing.T, g *GRPCDirectRPCConnection, conn *grpc.ClientConn) *GRPCDirectRPCConnection {
-	t.Helper()
-	c := newGRPCConnOverServer(t, &slowReflectionServer{conn: conn})
-	c.nodeUrl.GrpcConfig = g.nodeUrl.GrpcConfig
-	return c
-}
-
 var anyHolder = sync.OnceValue(func() *desc.MessageDescriptor {
 	fdp := &descriptorpb.FileDescriptorProto{}
 	if err := prototext.Unmarshal([]byte(`
@@ -65,6 +56,15 @@ message_type { name: "Holder" field { name: "detail" number: 1 label: LABEL_OPTI
 	}
 	return md
 })
+
+// over returns a connection to the node behind conn with g's grpc-config: a conversion's lookups go
+// through the connection's resolver.
+func over(t *testing.T, g *GRPCDirectRPCConnection, conn *grpc.ClientConn) *GRPCDirectRPCConnection {
+	t.Helper()
+	c := newGRPCConnOverServer(t, &slowReflectionServer{conn: conn})
+	c.nodeUrl.GrpcConfig = g.nodeUrl.GrpcConfig
+	return c
+}
 
 // A conversion that fails because the attempt's own deadline cut off a lookup it needed ends as that
 // deadline, not as the caller's mistake (MAG-5676). The body's Any names a type only the node's
