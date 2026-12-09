@@ -554,7 +554,11 @@ its method when the spec lists it (a method the spec switches off), and is
 `method="unparsed"` when the spec does not (a stream the router does not
 serve): the caller writes the name, and only the spec's names are a bounded
 set. Cross-validated, subscribe and unsubscribe requests are not counted here,
-nor a gRPC subscription the gate refuses because the listener serves none.
+nor a gRPC subscription the gate refuses because the listener serves none. A
+subscribe or unsubscribe is one whose spec entry carries a `SUBSCRIBE`,
+`UNSUBSCRIBE` or `UNSUBSCRIBE_ALL` directive, on every interface and however it
+came: a JSON-RPC `eth_subscribe` or a Tendermint `subscribe` sent over HTTP is
+relayed to a node like any request today, and is not counted either.
 Nor is a REST request the web framework refuses
 before the router reads it: a body or a header block over the limit, a request
 it cannot read, and a method it does not know (each a 400 or 405

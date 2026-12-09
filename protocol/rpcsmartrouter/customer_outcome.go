@@ -34,7 +34,8 @@ import (
 // beside the request's write, its write's outcome (Router-Write-Outcome), whether the client hung up
 // first, and whether its method is an unlisted api named by URL, withheld (ofRequest). The zero
 // outcome is not counted: a cross-validated request, which R-D leaves to
-// smartrouter_cross_validation_*.
+// smartrouter_cross_validation_*, and a subscribe or unsubscribe request, which it leaves to
+// smartrouter_ws_subscription* (subscriptionRequest).
 //
 // It is read from what the request's relay_end records (customerOutcomeOf), so the counter and the
 // event agree on how the request ended.
@@ -123,6 +124,12 @@ func replyWriteOutcome(result *common.RelayResult) string {
 // customerOutcomeOf is the outcome of the request end describes, built from in; returned is the
 // attempt whose reply the client got, nil when none.
 func customerOutcomeOf(in relayEndInput, end *relayEnd, returned *relayEndAttempt) customerOutcome {
+	if subscriptionRequest(in.protocolMessage) {
+		// Part I R-D: subscribe and unsubscribe requests are not counted here. They keep
+		// smartrouter_ws_subscription* until a subscription chapter defines their outcomes, on every
+		// interface and whichever way they came: one sent over HTTP reaches this relay too.
+		return customerOutcome{}
+	}
 	if in.parseRefused {
 		// What the caller sent does not read as a request of the chain's spec: the router refuses it
 		// (REQUEST_REFUSED, Part I R-C).
@@ -155,6 +162,18 @@ func customerOutcomeOf(in relayEndInput, end *relayEnd, returned *relayEndAttemp
 		return outcomeOf(metrics.RequestOutcomeRouterFault)
 	}
 	return outcomeOfFailedRelay(in, end)
+}
+
+// subscriptionRequest reports whether protocolMessage is a subscribe or an unsubscribe request: its
+// spec entry carries a SUBSCRIBE, UNSUBSCRIBE or UNSUBSCRIBE_ALL parse directive, the one signal the
+// spec gives (chainlib.IsGrpcSubscription reads the same tag).
+func subscriptionRequest(protocolMessage chainlib.ProtocolMessage) bool {
+	if protocolMessage == nil {
+		return false
+	}
+	return chainlib.IsFunctionTagOfType(protocolMessage, spectypes.FUNCTION_TAG_SUBSCRIBE) ||
+		chainlib.IsFunctionTagOfType(protocolMessage, spectypes.FUNCTION_TAG_UNSUBSCRIBE) ||
+		chainlib.IsFunctionTagOfType(protocolMessage, spectypes.FUNCTION_TAG_UNSUBSCRIBE_ALL)
 }
 
 // outcomeOfAnswer is the outcome of a request on apiInterface whose reply is a provider's answer of
