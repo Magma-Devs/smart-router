@@ -15,6 +15,7 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/rlp"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlibtest"
@@ -818,12 +819,13 @@ func TestJSONRPCWrite_ANodesJSONRPCReplyIsForwardedAsToday(t *testing.T) {
 	}
 }
 
-// A write whose own router-providers-block excludes every provider (MAG-5247 round 2). Part IV
-// section 4: every router reply to a write is HTTP 200, except REQUEST_REFUSED (400), and error.data
-// carries write_outcome and tx_hash on a write. A block of every provider is no refused request: Part
-// I R-C reads it as a provider that cannot be asked, not_sent, and on a JSON-RPC write a 200. The
-// write gets the router's not-sent write reply, as before MAG-5247. Round 1 answered it with the
-// read's 400 refusal and dropped the write's reply.
+// A request whose own router-providers-block excludes every provider (MAG-5247). Part I R-C and R-Q:
+// "lava-providers-block blocks every provider the request could be sent to ... PROVIDER_UNAVAILABLE
+// (not_sent on a write)". A block of every provider is no refused request: a write gets the router's
+// not-sent write reply, HTTP 200 (Part IV section 4), with PROVIDER_UNAVAILABLE; a read gets the
+// router's PROVIDER_UNAVAILABLE at the pin's status, 500. relay_end names PROVIDER_UNAVAILABLE and
+// records the status the client got. Round 2 gave the write NO_PROVIDERS and round 3 refused the read
+// with 400 REQUEST_REFUSED (2b r3); REST still refuses both (400, Avi's ruling on ticket 5255).
 //
 // No copy leaves. A write pinned to a provider name the router does not have stays a 400
 // REQUEST_REFUSED that states not_sent (chainlib's TestJSONRPCFailedRelayReply_ARefusedWriteStatesNotSent).
@@ -844,10 +846,37 @@ func TestJSONRPCWrite_ABlockOfEveryProviderGetsTheNotSentWriteReply(t *testing.T
 			iface := c.iface
 			iface.headers = map[string]string{common.BLOCK_PROVIDERS_ADDRESSES_HEADER_NAME: "upstream-1"}
 			upstream := newMethodRecordingUpstream(t, `{"jsonrpc":"2.0","id":77,"result":"0xabc"}`)
+			relayEnds := captureRelayEnds(t)
 			read := startFailedReplyRouter(t, iface, upstream.url)()
 			require.Empty(t, upstream.received(), "no copy leaves")
-			reply := requireRouterWriteReply(t, read, chainlib.RouterReplyNoProviders, writeOutcomeNotSent, c.id, c.txHash(t))
-			require.Equal(t, "No provider can serve this request - this transaction was not sent.", reply.Error.Message)
+			reply := requireRouterWriteReply(t, read, chainlib.RouterReplyProviderUnavailable, writeOutcomeNotSent, c.id, c.txHash(t))
+			require.Equal(t, "No provider this request could be sent to can be asked - this transaction was not sent.", reply.Error.Message)
+			lines := relayEnds()
+			require.Len(t, lines, 1)
+			require.Equal(t, common.RouterErrorProviderUnavailable.Name, gjson.Get(lines[0], "error_code").String(), lines[0])
+			require.EqualValues(t, http.StatusOK, gjson.Get(lines[0], "status").Int(), lines[0])
+		})
+	}
+	for _, iface := range failedReplyInterfaces() {
+		if !iface.jsonRpcShape {
+			continue
+		}
+		t.Run(iface.name+"/read", func(t *testing.T) {
+			iface.headers = map[string]string{common.BLOCK_PROVIDERS_ADDRESSES_HEADER_NAME: "upstream-1"}
+			upstream := newMethodRecordingUpstream(t, `{"jsonrpc":"2.0","id":77,"result":"0x1"}`)
+			relayEnds := captureRelayEnds(t)
+			read := startFailedReplyRouter(t, iface, upstream.url)()
+			require.Empty(t, upstream.received(), "no provider is asked")
+			require.Equal(t, http.StatusInternalServerError, read.status, read.body)
+			require.Equal(t, int64(chainlib.RouterReplyProviderUnavailable.Code), gjson.Get(read.body, "error.code").Int(), read.body)
+			require.Equal(t, chainlib.RouterReplyProviderUnavailable.Name, gjson.Get(read.body, "error.data.router_error").String(), read.body)
+			require.Equal(t, chainlib.ProvidersBlockedMessage, gjson.Get(read.body, "error.message").String(), read.body)
+			require.Equal(t, `77`, gjson.Get(read.body, "id").Raw, "under the caller's id")
+			require.Empty(t, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME), "a read states no outcome")
+			lines := relayEnds()
+			require.Len(t, lines, 1)
+			require.Equal(t, common.RouterErrorProviderUnavailable.Name, gjson.Get(lines[0], "error_code").String(), lines[0])
+			require.EqualValues(t, http.StatusInternalServerError, gjson.Get(lines[0], "status").Int(), lines[0])
 		})
 	}
 }

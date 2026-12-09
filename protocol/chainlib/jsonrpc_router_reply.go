@@ -37,15 +37,15 @@ import (
 //	a batch the chain does not take, a batch whose requests need
 //	different add-ons, a path no collection of the spec serves, a
 //	method the spec switches off, a named provider not configured,
-//	unusable cross-validation headers, a router-providers-block
-//	that excludes every provider                                   400   REQUEST_REFUSED [1]
+//	unusable cross-validation headers                              400   REQUEST_REFUSED [1]
 //	GET without a WebSocket upgrade, HEAD, PUT, PATCH, DELETE,
 //	TRACE, CONNECT, a method the web framework does not know
 //	(JSON-RPC)                                                     405   REQUEST_REFUSED, Allow: POST
 //	DELETE, PUT, PATCH, an unknown method (Tendermint RPC)         405   REQUEST_REFUSED, Allow [2]
 //	/ws or /websocket without a WebSocket upgrade                  405   REQUEST_REFUSED, the Allow above
 //	A body or a header block over the size limit                   400   REQUEST_REFUSED
-//	The pinned provider cannot be asked or has already failed      [3]   PROVIDER_UNAVAILABLE
+//	The pinned provider cannot be asked or has already failed, a
+//	router-providers-block that excludes every provider            [3]   PROVIDER_UNAVAILABLE [5]
 //	No provider can serve the request, cross-validation cannot
 //	be staffed                                                     503   NO_PROVIDERS
 //	No provider answered: refused, dropped, nothing to forward     502   NO_PROVIDER_ANSWER
@@ -63,12 +63,17 @@ import (
 // not_sent and its tx_hash (refusedWriteFields). A request refused while it was parsed states it too
 // when the parser knows it holds a write (a batch across add-ons, a method the spec switches off, a
 // batch over the size limit or one the chain does not take): write_outcome not_sent, and
-// Router-Write-Outcome with one value per request (RequestWritesError). A write whose router-providers-block excludes every
-// provider is the exception: it gets the router's 200 not-sent write reply (jsonRPCRefusalFor).
+// Router-Write-Outcome with one value per request (RequestWritesError).
 // [2] The methods the listener serves: GET, HEAD, POST.
 // [3] The status the relay chose when it chose one, as before; 500 otherwise.
 // [4] A write's own reply is built where the write is judged (rpcsmartrouter's writeOutcomeReply)
 // and forwarded as an answer; this row is the listener's fallback for one that reaches it bare.
+// [5] A block of every provider the request could be sent to is no refused request: Part I R-C and
+// R-Q read it as a provider that cannot be asked, PROVIDER_UNAVAILABLE, not_sent on a write (Part I,
+// "lava-providers-block blocks every provider the request could be sent to ... PROVIDER_UNAVAILABLE
+// (not_sent on a write)"). A write gets the router's 200 not-sent write reply, which the write path
+// builds with this code; a read gets this row's reply. REST answers the block with 400
+// REQUEST_REFUSED instead, by Avi's ruling on ticket 5255 (#919).
 //
 // Every other reply of the router's own, one that answers a request it relayed, answers each
 // request of a batch that has an id, under that id, in the batch's order (jsonRPCReplyTo). A
@@ -340,20 +345,10 @@ func JSONRPCFailedRelayStatus(relayResult *common.RelayResult, err error) int {
 }
 
 // jsonRPCRefusalFor is jsonRPCRefusal for a request that failed with err, relayResult being the
-// result it received, with two differences for a write the router did not send:
-//
-//   - a write whose own router-providers-block excludes every provider is no refusal: Part I R-C reads
-//     a block of every provider as a provider that cannot be asked, not as a refused request, and a
-//     JSON-RPC write's reply to it is a 200 that states not_sent (R-C, "PROVIDER_UNAVAILABLE"; Part
-//     IV section 4, "Status on a write"). The write path built that reply (rpcsmartrouter's
-//     writeOutcomeReply) and the listener forwards it, as it forwards every other not-sent write;
-//   - a write refused for what the request says (a router-select-provider name the router does not
-//     have) stays a 400 REQUEST_REFUSED, the one router reply to a write that is not a 200 (Part IV
-//     section 4), and its error.data states the outcome too (refusedWriteFields).
+// result it received. A write refused for what the request says (a router-select-provider name the
+// router does not have) stays a 400 REQUEST_REFUSED, the one router reply to a write that is not a
+// 200 (Part IV section 4), and its error.data states the outcome too (refusedWriteFields).
 func jsonRPCRefusalFor(relayResult *common.RelayResult, err error) (reply jsonRPCRouterReply, ok bool) {
-	if errors.Is(err, routersession.ProvidersBlockedByCallerError) && carriesNotSentWriteReply(relayResult) {
-		return jsonRPCRouterReply{}, false
-	}
 	reply, ok = jsonRPCRefusal(err)
 	if !ok {
 		return reply, false
@@ -399,15 +394,6 @@ func parsedRequestWriteOutcome(err error) (outcome string, holdsWrite bool) {
 		}
 	}
 	return strings.Join(values, ", "), true
-}
-
-// carriesNotSentWriteReply reports whether a failed relay's result carries the router's own reply to a
-// write no copy of which left: Router-Write-Outcome not_sent and a reply body to forward. Nothing
-// reached a node, so the body can only be the router's (Part I: the router never carries not_sent in a
-// forwarded body).
-func carriesNotSentWriteReply(relayResult *common.RelayResult) bool {
-	cf := relayResult.GetClientFacing()
-	return cf != nil && cf.UpstreamStatus != 0 && len(cf.UpstreamBody) > 0 && refusedWriteFields(relayResult) != nil
 }
 
 // jsonRPCRefusal is the router's reply to a request it refused, before asking any provider, for what
@@ -456,9 +442,15 @@ func jsonRPCRefusal(err error) (reply jsonRPCRouterReply, ok bool) {
 	case errors.Is(err, ErrBatchSpansAddOns):
 		return refused("The batch holds requests that need different add-ons: send them in separate requests.")
 	}
+	if errors.Is(err, routersession.ProvidersBlockedByCallerError) {
+		// A router-providers-block that excludes every provider is no refused request here:
+		// PROVIDER_UNAVAILABLE (jsonRPCRouterReplyFor; table note [5]). REST refuses it, by Avi's
+		// ruling on ticket 5255.
+		return jsonRPCRouterReply{}, false
+	}
 	// The refusals every HTTP interface shares: an api the spec switches off, a named provider not
-	// configured, unusable cross-validation headers, a router-providers-block that excludes every
-	// provider (restRefusal; its path rule is REST's own and APINotSupportedError is answered above).
+	// configured, unusable cross-validation headers (restRefusal; its path rule is REST's own and
+	// APINotSupportedError is answered above).
 	if rest, ok := restRefusal(err); ok {
 		return refused(rest.message)
 	}
@@ -485,6 +477,11 @@ func batchTooLargeMessage() string {
 	return "The batch holds more requests than the router accepts in one batch: split it."
 }
 
+// ProvidersBlockedMessage is the sentence of the router's PROVIDER_UNAVAILABLE to a request whose own
+// router-providers-block excludes every provider it could be sent to: it says only that no provider
+// can be asked, never why (Part I, "Its body says only that the provider cannot be asked").
+const ProvidersBlockedMessage = "No provider this request could be sent to can be asked."
+
 // everyProviderThrottledMessage is the sentence of the router's 429 when every provider it asked
 // refused the request for rate and none sent back an answer the router can forward.
 const everyProviderThrottledMessage = "Every provider asked is rate-limiting requests: try again later."
@@ -498,8 +495,15 @@ const everyProviderThrottledMessage = "Every provider asked is rate-limiting req
 //     an answer to forward (RelayProcessor's buildFailureResult puts 429 on such a result: a 429 on a
 //     WebSocket handshake), keeps its 429, as a forwarded 429 does (Part I client contract, "A 429,
 //     401, 402 or 403 with Lava-Provider-Address"), with NO_PROVIDER_ANSWER beside it: the router's
-//     own 429 code, CLIENT_RATE_LIMITED, is for its own per-client limit alone (decided 22 Oct, Q30).
+//     own 429 code, CLIENT_RATE_LIMITED, is for its own per-client limit alone (decided 22 Oct, Q30);
+//   - a router-providers-block that excludes every provider the request could be sent to is
+//     PROVIDER_UNAVAILABLE (table note [5]), where REST refuses it.
 func jsonRPCRouterReplyFor(relayResult *common.RelayResult, err error) jsonRPCRouterReply {
+	if errors.Is(err, routersession.ProvidersBlockedByCallerError) {
+		// Part I R-C, R-Q: a block of every provider the request could be sent to is a provider that
+		// cannot be asked, at the status the pin's PROVIDER_UNAVAILABLE takes (as on main, a default).
+		return jsonRPCRouterReply{status: failedRelayStatus(relayResult), code: RouterReplyProviderUnavailable, message: ProvidersBlockedMessage}
+	}
 	shared := restRouterReplyFor(relayResult, err)
 	status, message := shared.status, shared.message
 	switch {

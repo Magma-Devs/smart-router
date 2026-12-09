@@ -626,6 +626,12 @@ func notSentWriteReply(cause error, dispatched int) (chainlib.RouterReplyCode, s
 	if errors.Is(cause, errBatchHoldsAWriteAndAnAddOnRequest) {
 		return chainlib.RouterReplyRequestRefused, "This batch holds a write and a request that needs an add-on: send the transaction in its own request - this transaction was not sent."
 	}
+	if errors.Is(cause, routersession.ProvidersBlockedByCallerError) {
+		// The request's own router-providers-block excludes every provider it could be sent to: a
+		// provider that cannot be asked, not_sent (Part I R-C, R-Q). A REST write is refused before
+		// this reply is made (SendParsedRelay), so this is JSON-RPC's and Tendermint RPC's (MAG-5247).
+		return chainlib.RouterReplyProviderUnavailable, providersBlockedNotSentMessage
+	}
 	switch code := chainlib.NotServedRouterReplyCode(cause, dispatched == 0); code {
 	case chainlib.RouterReplyProviderUnavailable:
 		return code, providerUnavailableNotSentMessage
@@ -639,6 +645,7 @@ func notSentWriteReply(cause error, dispatched int) (chainlib.RouterReplyCode, s
 // The not-sent sentences of the router's reply to a write (notSentWriteReply).
 const (
 	providerUnavailableNotSentMessage = "The selected provider cannot be asked - this transaction was not sent."
+	providersBlockedNotSentMessage    = "No provider this request could be sent to can be asked - this transaction was not sent."
 	noProvidersNotSentMessage         = "No provider can serve this request - this transaction was not sent."
 	noProviderAnswerNotSentMessage    = "No provider answered - this transaction was not sent."
 )
@@ -704,6 +711,9 @@ func readInBatchReply(verdict writeVerdict, cause error, dispatched int) (chainl
 	case chainlib.RouterReplyRequestRefused:
 		return code, "This batch holds a write and a request that needs an add-on: send the write in its own request."
 	case chainlib.RouterReplyProviderUnavailable:
+		if errors.Is(cause, routersession.ProvidersBlockedByCallerError) {
+			return code, chainlib.ProvidersBlockedMessage
+		}
 		return code, "The selected provider cannot be asked."
 	case chainlib.RouterReplyNoProviders:
 		return code, "No provider can serve this request."

@@ -244,7 +244,7 @@ For `no_answer`, `rejected_before_dispatch` and `router_error`, the first rule t
 | Cross-validation could not be staffed (`insufficient-capacity`, `insufficient-groups`) | `PROTOCOL_INSUFFICIENT_PROVIDERS` |
 | Cross-validation found no quorum (`no-agreement`, `diversity-unmet`, `group-quorum-unmet`) | `PROTOCOL_HASH_CONSENSUS_ERROR` |
 | A `routerFault` | `PROTOCOL_RELAY_PROCESSING_FAILED` |
-| Empty provider pool (`routersession.PairingListEmptyError`) | `PROTOCOL_NO_PROVIDERS`; on REST, JSON-RPC and Tendermint RPC, when the request's own `router-providers-block` named every provider that could serve it (`routersession.ProvidersBlockedByCallerError`), `USER_INVALID_REQUEST`, as the client's 400 `REQUEST_REFUSED` says (MAG-5255, MAG-5247) |
+| Empty provider pool (`routersession.PairingListEmptyError`) | `PROTOCOL_NO_PROVIDERS`. When the request's own `router-providers-block` named every provider that could serve it (`routersession.ProvidersBlockedByCallerError`): on REST `USER_INVALID_REQUEST`, as the client's 400 `REQUEST_REFUSED` says (MAG-5255); on JSON-RPC and Tendermint RPC `PROVIDER_UNAVAILABLE`, as the client's reply says: a read's at `500`, a write's the router's `200` not-sent write reply (Part I R-C, R-Q; MAG-5247) |
 | Every endpoint disabled (`routersession.AllProviderEndpointsDisabledError`) | `PROTOCOL_ALL_ENDPOINTS_DISABLED` |
 | Pinned provider unavailable or already failed | `PROTOCOL_PROVIDER_UNAVAILABLE` |
 | Batch over the configured size (`chainlib.ErrBatchRequestSizeExceeded`) | `PROTOCOL_BATCH_SIZE_EXCEEDED` |

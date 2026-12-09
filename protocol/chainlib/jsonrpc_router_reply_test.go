@@ -435,9 +435,10 @@ func TestParseJsonRPCRequests_RefusesWhatIsNoRequest(t *testing.T) {
 // have) is a 400 REQUEST_REFUSED, the one router reply to a write that is not a 200, and its
 // error.data states the outcome as every router reply to a write does: write_outcome not_sent and the
 // hash, the values of the result's Router-Write-Outcome and Router-Tx-Hash (Part IV section 4,
-// "error.data"). A read's refusal carries neither. A write whose own router-providers-block excludes
-// every provider is no refusal (Part I R-C): the router's 200 not-sent write reply, which the write
-// path built, is forwarded as it came. Round 1 refused it with the read's 400 and no outcome.
+// "error.data"). A read's refusal carries neither. A request whose own router-providers-block excludes
+// every provider is no refusal (Part I R-C): a write's router 200 not-sent write reply, which the write
+// path built, is forwarded as it came, and a read gets PROVIDER_UNAVAILABLE. Round 1 refused the write
+// with the read's 400 and no outcome.
 func TestJSONRPCFailedRelayReply_ARefusedWriteStatesNotSent(t *testing.T) {
 	notSentWrite := func(body string) *common.RelayResult {
 		result := &common.RelayResult{StatusCode: http.StatusOK, Reply: &pairingtypes.RelayReply{Metadata: []pairingtypes.Metadata{
@@ -474,9 +475,16 @@ func TestJSONRPCFailedRelayReply_ARefusedWriteStatesNotSent(t *testing.T) {
 		require.Equal(t, http.StatusOK, JSONRPCFailedRelayStatus(result, blocked))
 		require.JSONEq(t, writeReply, string(reply.body))
 	})
-	t.Run("a block of every provider on a read: the 400 refusal", func(t *testing.T) {
+	// Part I R-C, R-Q: a block of every provider the request could be sent to is a provider that
+	// cannot be asked, PROVIDER_UNAVAILABLE at the pin's status, not a refused request (2b r3 on
+	// #955: round 3 refused the read with 400 while it gave the write PROVIDER_UNAVAILABLE's 200).
+	t.Run("a block of every provider on a read: PROVIDER_UNAVAILABLE", func(t *testing.T) {
 		reply := jsonRPCFailedRelayReply(&common.RelayResult{}, blocked, "42", []byte(`{"jsonrpc":"2.0","id":7,"method":"eth_blockNumber","params":[]}`), false, nil)
-		require.Equal(t, http.StatusBadRequest, reply.status)
-		require.Equal(t, int64(RouterReplyRequestRefused.Code), gjson.GetBytes(reply.body, "error.code").Int())
+		require.Equal(t, http.StatusInternalServerError, reply.status)
+		require.Equal(t, http.StatusInternalServerError, JSONRPCFailedRelayStatus(&common.RelayResult{}, blocked))
+		require.Equal(t, int64(RouterReplyProviderUnavailable.Code), gjson.GetBytes(reply.body, "error.code").Int(), "%s", reply.body)
+		require.Equal(t, RouterReplyProviderUnavailable.Name, gjson.GetBytes(reply.body, "error.data.router_error").String())
+		require.Equal(t, ProvidersBlockedMessage, gjson.GetBytes(reply.body, "error.message").String())
+		require.Equal(t, "7", gjson.GetBytes(reply.body, "id").Raw, "under the caller's id")
 	})
 }

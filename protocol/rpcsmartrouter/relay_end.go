@@ -566,14 +566,20 @@ func (rpcss *RPCSmartRouterServer) buildRelayEnd(ctx context.Context, in relayEn
 			cause = in.err
 		}
 		end.errorCode = relayEndErrorCode(cause, in.result, end.attempts)
-		// REST, JSON-RPC and Tendermint RPC refuse a request whose own router-providers-block emptied
-		// the pool (400 REQUEST_REFUSED, MAG-5255, MAG-5247), so its line names the caller's error, as
-		// the reply does. A JSON-RPC or Tendermint RPC write gets the router's 200 not-sent write reply
-		// instead (chainlib's jsonRPCRefusalFor), and its line names the caller's error too: the
-		// caller's own block emptied the pool, which counts against neither the router nor a provider
-		// (Part I R-0.3). The other interfaces still answer it as a router with no provider.
-		if answersWithRouterReplies(end.apiInterface) && errors.Is(cause, routersession.ProvidersBlockedByCallerError) {
-			end.errorCode = common.RouterErrorUserInvalidRequest.Name
+		// A request whose own router-providers-block emptied the pool: REST refuses it (400
+		// REQUEST_REFUSED, ticket 5255, Avi's ruling), so its line names the caller's error, as the
+		// reply does. JSON-RPC and Tendermint RPC answer it PROVIDER_UNAVAILABLE, a read at the pin's
+		// status and a write with the router's 200 not-sent write reply (Part I R-C, R-Q: "lava-
+		// providers-block blocks every provider the request could be sent to ... PROVIDER_UNAVAILABLE
+		// (not_sent on a write)"; MAG-5247), and the line names that. The other interfaces still answer
+		// it as a router with no provider.
+		if errors.Is(cause, routersession.ProvidersBlockedByCallerError) {
+			switch end.apiInterface {
+			case spectypes.APIInterfaceRest:
+				end.errorCode = common.RouterErrorUserInvalidRequest.Name
+			case spectypes.APIInterfaceJsonRPC, spectypes.APIInterfaceTendermintRPC:
+				end.errorCode = common.RouterErrorProviderUnavailable.Name
+			}
 		}
 		if cause != nil {
 			end.errorText = relayEndTextOf(cause.Error(), logged)
