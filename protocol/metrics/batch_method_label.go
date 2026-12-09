@@ -68,9 +68,10 @@ const (
 //
 // A sub-method is not always one the spec lists: chainlib's getSupportedApi gives a method
 // the spec does not list its "Default-<method>" api, in a batch as alone, so a batch can
-// carry the caller's own names, of any length. When cut is set each such name is cut as an
-// unlisted name alone is (cutUnlistedMethodLabel), so a signature holds at most
-// maxBatchSignatureElements names of at most maxUnlistedMethodLabelBytes each.
+// carry the caller's own names, of any length. Each such name takes the form it takes alone
+// (unlistedMethodLabel): its shape, then, when cut is set, its cut. So a signature holds at most
+// maxBatchSignatureElements names of at most maxUnlistedMethodLabelBytes each, and one name has
+// one label whether it came alone or in a batch.
 //
 // size is the batch's element count including repeats. tooWide reports a batch spanning
 // more than maxBatchSignatureElements distinct methods, for which the caller emits
@@ -85,8 +86,8 @@ func buildBatchSignature(apiName string, cut bool) (signature string, size int, 
 		if part == "" {
 			continue
 		}
-		if cut && strings.HasPrefix(part, defaultMethodPrefix) {
-			part = cutUnlistedMethodLabel(part)
+		if strings.HasPrefix(part, defaultMethodPrefix) {
+			part = unlistedMethodLabel(part, cut)
 		}
 		size++
 		if _, duplicate := seen[part]; duplicate {

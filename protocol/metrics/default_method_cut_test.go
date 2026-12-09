@@ -93,6 +93,32 @@ func TestAnUnlistedMethodLabelIsCutTo64BytesWithControlCharactersEscaped(t *test
 		require.Equal(t, BatchMethodPrefix+madeUp[:maxUnlistedMethodLabelBytes]+batchSignatureElementSeparator+"eth_chainId", label)
 	})
 
+	t.Run("a name in a batch takes the form it takes alone", func(t *testing.T) {
+		m := newTestMetricsManager(t)
+		inABatch := func(name string) string {
+			return m.normalizeMethodLabelFor("ETH1", jsonrpc, "eth_chainId"+batchMethodSeparator+name)
+		}
+		// "12345" is a value: the shape makes it "{}", three bytes shorter, and only then is the name
+		// cut, to 64 bytes. A batch that cut first kept 61.
+		name := defaultName("/a/12345/" + strings.Repeat("x", 100))
+		alone := m.normalizeMethodLabelFor("ETH1", jsonrpc, name)
+		require.Equal(t, defaultName("/a/{}/")+strings.Repeat("x", maxUnlistedMethodLabelBytes-len(defaultName("/a/{}/"))), alone)
+		batch := inABatch(name)
+		require.Equal(t, BatchMethodPrefix+alone+batchSignatureElementSeparator+"eth_chainId", batch)
+		require.Equal(t, batch, m.normalizeMethodLabelFor("ETH1", jsonrpc, batch), "normalised again, the signature is the signature")
+		// A name within the cut is shaped in a batch as alone.
+		require.Equal(t, BatchMethodPrefix+defaultName("/a/{}")+batchSignatureElementSeparator+"eth_chainId", inABatch(defaultName("/a/12345")))
+		// A cut that leaves part of a value is shaped and cut again in a batch as alone, so each element
+		// is a fixed point too.
+		for _, tail := range []string{"5%", "12%"} {
+			head := defaultName("/" + strings.Repeat("s", maxUnlistedMethodLabelBytes-len(defaultMethodPrefix)-1-len(tail)) + "/")
+			name := head + tail + strings.Repeat("z", 100)
+			alone := m.normalizeMethodLabelFor("GRPCTEST", grpc, name)
+			require.Equal(t, alone, unlistedMethodLabel(alone, true), "%q", alone)
+			require.Equal(t, BatchMethodPrefix+alone+batchSignatureElementSeparator+"eth_chainId", inABatch(name))
+		}
+	})
+
 	t.Run("Tendermint RPC is cut as JSON-RPC is", func(t *testing.T) {
 		m := newTestMetricsManager(t)
 		// Part I line 904 exempts Tendermint URI, not Tendermint RPC. A body's name is cut. A URI's is

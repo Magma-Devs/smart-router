@@ -179,15 +179,23 @@ func (m *SmartRouterMetricsManager) normalizeDefaultMethodLabel(spec, method str
 	if !strings.HasPrefix(method, defaultMethodPrefix) || method == DefaultMethodOther {
 		return method
 	}
-	// Reshape before admitting so the budget counts shapes, not instances, and before cutting so a
-	// value is collapsed whole rather than kept in part.
-	method = defaultMethodShape(method)
-	if cut {
-		method = cutUnlistedMethodLabel(method)
-	}
+	method = unlistedMethodLabel(method, cut)
 	if !m.defaultMethods.admit(spec, method) {
 		m.recordDefaultMethodOverflow(spec)
 		return DefaultMethodOther
+	}
+	return method
+}
+
+// unlistedMethodLabel is an unlisted name's label before admission: its shape
+// (defaultMethodShape), then cut to maxUnlistedMethodLabelBytes when cut is set
+// (cutUnlistedMethodLabel). It shapes before it cuts, so the budget counts shapes, not instances,
+// and a value is collapsed whole rather than kept in part. A name alone and the same name inside a
+// batch signature (buildBatchSignature) both take this one form.
+func unlistedMethodLabel(method string, cut bool) string {
+	method = defaultMethodShape(method)
+	if cut {
+		method = cutUnlistedMethodLabel(method)
 	}
 	return method
 }
