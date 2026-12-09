@@ -16,22 +16,21 @@ import (
 // The wait before a failing provider's next retry: 30s, doubling per pass that still
 // finds it failing, capped at 15m, and extended, never shortened, by up to 20% jitter
 // (MAG-3950).
-func TestVerificationRetryDelayFor(t *testing.T) {
+func TestRetryIntervals_DelayFor(t *testing.T) {
+	defaults := retryIntervals{delay: defaultVerificationRetryDelay, maxDelay: defaultVerificationRetryMaxDelay}
 	for attempts, want := range map[int]time.Duration{
 		1: 30 * time.Second, 2: time.Minute, 3: 2 * time.Minute, 4: 4 * time.Minute,
 		5: 8 * time.Minute, 6: 15 * time.Minute, 20: 15 * time.Minute,
 	} {
-		require.Equal(t, want, verificationRetryDelayFor(attempts, 0), "attempt %d", attempts)
+		require.Equal(t, want, defaults.delayFor(attempts, 0), "attempt %d", attempts)
 	}
-	require.Equal(t, 36*time.Second, verificationRetryDelayFor(1, 1), "jitter extends the wait by up to 20%")
-	require.Equal(t, 18*time.Minute, verificationRetryDelayFor(20, 1))
+	require.Equal(t, 36*time.Second, defaults.delayFor(1, 1), "jitter extends the wait by up to 20%")
+	require.Equal(t, 18*time.Minute, defaults.delayFor(20, 1))
 
-	prevDelay, prevMax := VerificationRetryDelay, VerificationRetryMaxDelay
-	t.Cleanup(func() { VerificationRetryDelay, VerificationRetryMaxDelay = prevDelay, prevMax })
-	VerificationRetryDelay, VerificationRetryMaxDelay = 20*time.Minute, 15*time.Minute
-	require.Equal(t, 20*time.Minute, verificationRetryDelayFor(3, 0), "the cap never shortens the first delay")
-	VerificationRetryDelay = 0
-	require.Equal(t, 30*time.Second, verificationRetryDelayFor(1, 0), "a delay of zero falls back to the default")
+	require.Equal(t, 20*time.Minute, retryIntervals{delay: 20 * time.Minute, maxDelay: 15 * time.Minute}.delayFor(3, 0),
+		"the cap never shortens the first delay")
+	require.Equal(t, 30*time.Second, retryIntervals{maxDelay: 15 * time.Minute}.delayFor(1, 0),
+		"a delay of zero falls back to the default")
 }
 
 // failingWhole puts a provider on the schedule for its whole pass, as a pass with no
@@ -219,8 +218,7 @@ func TestUpdateEpoch_ADemotedProviderJoinsTheRetryLoop(t *testing.T) {
 	require.Eventually(t, func() bool {
 		rpsr.mu.Lock()
 		defer rpsr.mu.Unlock()
-		_, pending := inputs.retries.next()
-		return len(rpsr.providerSessions[chainKey]) == 2 && len(rpsr.failedStaticProviders[chainKey]) == 0 && !pending
+		return len(rpsr.providerSessions[chainKey]) == 2 && len(rpsr.failedStaticProviders[chainKey]) == 0 && !scheduled(inputs.retries)
 	}, 10*time.Second, 10*time.Millisecond, "the retry loop brings it back, without waiting for the next epoch, and it leaves the schedule")
 }
 
@@ -310,6 +308,10 @@ func runRetryLoopWithParser(t *testing.T, rpsr *RPCSmartRouter, chainKey string,
 		<-done
 	})
 }
+
+// scheduled reports whether anything is on the schedule, whether or not its provider's
+// retry is in flight: next leaves out the checks of a provider whose retry runs.
+func scheduled(schedule *retrySchedule) bool { return len(schedule.snapshot()) > 0 }
 
 func providerNames(providers []*routersession.RPCStaticProviderEndpoint) []string {
 	names := make([]string, 0, len(providers))

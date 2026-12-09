@@ -47,6 +47,10 @@ type failedReplyInterface struct {
 	// graphQLShape: the router's own error is a GraphQL error with the code NO_PROVIDER_ANSWER, its
 	// guid equal to Router-Guid, and a sentence that names no provider (MAG-5119).
 	graphQLShape bool
+	// restShape: the router's own error is Part I's envelope, its router error in error.code and
+	// error.data.router_error, its guid equal to Router-Guid, and a sentence that names no provider
+	// (MAG-5255). Masked mode keeps it.
+	restShape bool
 	// headers are request headers sent on top of the ones every request here sends.
 	headers map[string]string
 	// upstreamTimeout is the node-url timeout of every upstream, which lengthens each attempt's
@@ -55,6 +59,9 @@ type failedReplyInterface struct {
 	// staleUpstreams: every upstream reports a head far behind the chain tip, so the consistency
 	// gate turns it away.
 	staleUpstreams bool
+	// backups is how many of the last upstreams are in the backup tier, asked once the primaries
+	// have failed; the others are primaries.
+	backups int
 	// optimizer, when set, is the session manager's optimizer, so a test can count the samples the
 	// relays hand it.
 	optimizer routersession.ProviderOptimizer
@@ -80,7 +87,7 @@ func failedReplyInterfaces() []failedReplyInterface {
 		},
 		{
 			name: "rest", chainID: "COSMOSHUB", apiInterface: spectypes.APIInterfaceRest, parser: mockParser("COSMOSHUB", spectypes.APIInterfaceRest),
-			method: http.MethodGet, path: "/cosmos/base/tendermint/v1beta1/blocks/17",
+			method: http.MethodGet, path: "/cosmos/base/tendermint/v1beta1/blocks/17", restShape: true,
 		},
 		{
 			name: "tendermintrpc", chainID: "COSMOSHUB", apiInterface: spectypes.APIInterfaceTendermintRPC, parser: mockParser("COSMOSHUB", spectypes.APIInterfaceTendermintRPC),
@@ -125,6 +132,7 @@ func startFailedReplyListener(t *testing.T, iface failedReplyInterface, upstream
 
 	parser := iface.parser(t)
 	providers := map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	backupProviders := map[uint64]*routersession.ConsumerSessionsWithProvider{}
 	endpoints := make([]*routersession.Endpoint, 0, len(upstreamURLs))
 	for i, upstreamURL := range upstreamURLs {
 		connection, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstreamURL, Timeout: iface.upstreamTimeout}, 5, iface.apiInterface)
@@ -134,7 +142,11 @@ func startFailedReplyListener(t *testing.T, iface failedReplyInterface, upstream
 		endpoints = append(endpoints, endpoint)
 		provider := routersession.NewConsumerSessionWithProvider(fmt.Sprintf("upstream-%d", i+1), []*routersession.Endpoint{endpoint}, 100000, 1, 1)
 		provider.StaticProvider = true
-		providers[uint64(i)] = provider
+		if i >= len(upstreamURLs)-iface.backups {
+			backupProviders[uint64(i)] = provider
+		} else {
+			providers[uint64(i)] = provider
+		}
 	}
 	sessionManager, rpcEndpoint := createTestSessionManager(iface.chainID, iface.apiInterface)
 	if iface.optimizer != nil {
@@ -142,7 +154,7 @@ func startFailedReplyListener(t *testing.T, iface failedReplyInterface, upstream
 	}
 	rpcEndpoint.NetworkAddress = "127.0.0.1:0"
 	rpcEndpoint.HealthCheckPath = common.DEFAULT_HEALTH_PATH
-	require.NoError(t, sessionManager.UpdateAllProviders(1, providers, nil))
+	require.NoError(t, sessionManager.UpdateAllProviders(1, providers, backupProviders))
 	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
 	require.NoError(t, err)
 	server := &RPCSmartRouterServer{
@@ -281,6 +293,19 @@ func routerErrorMessage(t *testing.T, iface failedReplyInterface, body string) s
 		require.NotContains(t, envelope.Error.Data, "router_detail")
 		return envelope.Error.Message
 	}
+	if iface.restShape {
+		var envelope struct {
+			Error struct {
+				Code    string            `json:"code"`
+				Message string            `json:"message"`
+				Data    map[string]string `json:"data"`
+			} `json:"error"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(body), &envelope), body)
+		require.Equal(t, envelope.Error.Code, envelope.Error.Data["router_error"], body)
+		require.NotEmpty(t, envelope.Error.Data["guid"], body)
+		return envelope.Error.Message
+	}
 	var restError struct {
 		Error string `json:"error"`
 	}
@@ -352,6 +377,15 @@ func TestFailedRelayReply_EndToEnd_MAG4481(t *testing.T) {
 					require.Contains(t, read.body, `"guid":"`+read.guid+`"`, "Router-Guid equals extensions.guid")
 					return
 				}
+				if iface.restShape {
+					// Part I's envelope: NO_PROVIDER_ANSWER and a sentence of the router's own (MAG-5255).
+					require.Equal(t, "No provider answered this request.", message)
+					require.Contains(t, read.body, `"router_error":"NO_PROVIDER_ANSWER"`)
+					require.Contains(t, read.body, `"guid":"`+read.guid+`"`, "Router-Guid equals error.data.guid")
+					require.NotContains(t, read.body, "connection refused")
+					require.NotContains(t, read.body, "127.0.0.1")
+					return
+				}
 				require.True(t, strings.HasPrefix(message, "no answer from upstream: "), message)
 				require.Contains(t, message, "connection refused")
 			})
@@ -360,10 +394,15 @@ func TestFailedRelayReply_EndToEnd_MAG4481(t *testing.T) {
 				read := startFailedReplyRouter(t, iface, hangingUpstream(t, nil))()
 				require.Equal(t, http.StatusGatewayTimeout, read.status, read.body)
 				message := routerErrorMessage(t, iface, read.body)
-				if iface.graphQLShape {
+				switch {
+				case iface.graphQLShape:
 					require.True(t, strings.HasPrefix(message, "no provider answered within "), message)
 					require.Contains(t, read.body, `"guid":"`+read.guid+`"`, "Router-Guid equals extensions.guid")
-				} else {
+				case iface.restShape:
+					require.True(t, strings.HasPrefix(message, "No provider answered this request within "), message)
+					require.Contains(t, read.body, `"router_error":"NO_PROVIDER_ANSWER"`)
+					require.Contains(t, read.body, `"guid":"`+read.guid+`"`, "Router-Guid equals error.data.guid")
+				default:
 					require.True(t, strings.HasPrefix(message, "no answer from upstream within "), message)
 				}
 				require.NotContains(t, message, "context deadline exceeded")
@@ -385,8 +424,17 @@ func TestFailedRelayReply_EndToEnd_MAG4481(t *testing.T) {
 				require.Equal(t, http.StatusServiceUnavailable, read.status)
 				require.Equal(t, "busy", read.body)
 
-				// The router's own no-answer reply is masked in status and body.
 				read = startFailedReplyRouter(t, iface, refusingUpstream(t))()
+				if iface.restShape {
+					// REST's envelope is kept: masked mode never hides the router error or the guid,
+					// and the sentence holds nothing to mask (MAG-5255).
+					require.Equal(t, http.StatusBadGateway, read.status)
+					require.Equal(t, "No provider answered this request.", routerErrorMessage(t, iface, read.body))
+					require.Contains(t, read.body, `"guid":"`+read.guid+`"`)
+					require.NotContains(t, read.body, "connection refused")
+					return
+				}
+				// The router's own no-answer reply is masked in status and body.
 				require.Equal(t, http.StatusInternalServerError, read.status)
 				require.NotContains(t, read.body, "connection refused")
 				require.NotContains(t, read.body, "no answer from upstream")
@@ -458,7 +506,16 @@ func TestFailedRelayReply_ARequestRefusedBeforeDispatchKeepsTheRequestHeaders_MA
 					upstreams[i] = hangingUpstream(t, &arrivals)
 				}
 				read := startFailedReplyRouter(t, iface, upstreams...)()
-				require.Equal(t, http.StatusInternalServerError, read.status, read.body)
+				wantStatus := http.StatusInternalServerError
+				if iface.restShape {
+					// REST names the router error, and no provider at all is a 503 (MAG-5255).
+					wantRouterError := "PROVIDER_UNAVAILABLE"
+					if tc.upstreams == 0 {
+						wantStatus, wantRouterError = http.StatusServiceUnavailable, "NO_PROVIDERS"
+					}
+					require.Contains(t, read.body, `"router_error":"`+wantRouterError+`"`)
+				}
+				require.Equal(t, wantStatus, read.status, read.body)
 				require.Zero(t, arrivals.Load(), "setup: the request must end before any provider is asked")
 
 				require.NotEmpty(t, read.guid, "the reply carries no Router-Guid")

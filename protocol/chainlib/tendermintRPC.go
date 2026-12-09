@@ -261,10 +261,9 @@ func (apil *TendermintRpcChainListener) Serve(ctx context.Context, cmdFlags comm
 	// Setup HTTP Server
 	// true: this listener registers a GET catch-all that upgrades, so the health
 	// route may hand an upgrade on its own path past the health handler.
-	// true: a DELETE goes on to the routes, which serve none, so fiber refuses it as it refuses a
-	// PUT: 405, with an Allow of the methods this listener does serve (GET and POST), instead of the
-	// shared 204 that told the caller it was done (MAG-4524).
-	app := createAndSetupBaseAppListener(cmdFlags, apil.endpoint.HealthCheckPath, apil.healthReporter, true, true)
+	// A DELETE goes on to the routes, which serve none, so fiber refuses it as it refuses a PUT: 405,
+	// with an Allow of the methods this listener does serve (GET and POST) (MAG-4524).
+	app := createAndSetupBaseAppListener(cmdFlags, apil.endpoint.HealthCheckPath, apil.healthReporter, true)
 
 	// ConnectionType "": ParseMsg looks a Tendermint subscription method up without one.
 	wsUpgradeMiddleware, websocketCallbackWithDappID := apil.websocketRoutes(ctx, app, &apil.chainListenerBase, cmdFlags, "tendermintrpc", "", tendermintRPCFailedRelay)
@@ -390,8 +389,13 @@ func (cp *tendermintRpcChainProxy) SendURI(ctx context.Context, nodeMessage *rpc
 	// appending hashed url
 	grpc.SetTrailer(ctx, metadata.Pairs(RPCProviderNodeAddressHash, cp.conn.GetUrlHash()))
 
-	// construct the url by concatenating the node url with the path variable
-	url := cp.NodeUrl.Url + "/" + nodeMessage.Path
+	// The node url and the URI are joined as the Tendermint RPC relay joins them
+	// (common.NodeUrl.RequestURL on the URI without a bare trailing "?"), so a provider's checks ask the
+	// node for the path and query its relays ask for (MAG-5259).
+	url, err := cp.NodeUrl.RequestURL(strings.TrimSuffix(nodeMessage.Path, "?"))
+	if err != nil {
+		return nil, err
+	}
 
 	// set context with timeout
 	connectCtx, cancel := cp.CapTimeoutForSend(ctx, chainMessage)

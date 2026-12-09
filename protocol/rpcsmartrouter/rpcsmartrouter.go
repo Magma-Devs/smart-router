@@ -2564,8 +2564,9 @@ func dialedNodeUrls(nodeUrls []common.NodeUrl, chainParser chainlib.ChainParser,
 //   - a url declaring `internal-path` IS that path's root and is taken as it
 //     stands;
 //   - a url declaring none is the shared root: it yields one url per other
-//     internal path, with the path appended — the same
-//     `nodeUrl.Url = baseUrl + internalPath` the chain router does — and stays
+//     internal path, with the path put under the url's own path and its query
+//     kept after it (common.NodeURLWithInternalPath, the join the chain router
+//     uses too, MAG-5259) — and stays
 //     itself only when the spec serves a root collection (servesRoot). On a
 //     spec with none (TON) no relay is ever routed to it, while its tracker
 //     polled the spec-wide head request at the bare base, got a 404 every
@@ -2655,7 +2656,7 @@ func expandInternalPaths(nodeUrls []common.NodeUrl, internalPaths []string, serv
 				generatedUrls = append(generatedUrls, generated)
 				continue
 			}
-			generated.Url = nodeUrl.Url + internalPath
+			generated.Url = common.NodeURLWithInternalPath(nodeUrl.Url, internalPath)
 			generated.InternalPath = internalPath
 			generatedUrls = append(generatedUrls, generated)
 		}
@@ -2724,6 +2725,13 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 		return err
 	}
 	chainID := rpcEndpoint.ChainID
+	// A client gRPC request whose block the parser could not read for want of a method
+	// definition is counted per chain, with the reason (MAG-4563).
+	if grpcParser, ok := chainParser.(*chainlib.GrpcChainParser); ok {
+		grpcParser.SetUnreadBlockObserver(func(reason string) {
+			smartRouterMetricsManager.RecordGRPCRequestBlockUnread(rpcEndpoint.ChainID, rpcEndpoint.ApiInterface, reason)
+		})
+	}
 	// The chain's gRPC method definitions, from any of its providers, one store per way its urls
 	// resolve them (MAG-5134): nil on other interfaces.
 	chainDescriptors := chainlib.GrpcChainDescriptors(chainParser)
@@ -2751,6 +2759,12 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 	// The error policy's boot check, the same way: every reason for every endpoint, 0 included
 	// (PRD §5.6, MAG-5847), a failed source file's among them (MAG-5601).
 	smartRouterMetricsManager.SetSpecPolicyFallback(chainID, rpcEndpoint.ApiInterface, staticspec.PolicyFallbackReasons, specLoad.PolicyFallbackReason())
+	// The chain's route words on REST, whose requests name their api by URL: a request that matches
+	// no api is labelled by its own path, and a segment of 16 or more characters is kept only when
+	// the spec names it (MAG-5258).
+	if rpcEndpoint.ApiInterface == spectypes.APIInterfaceRest {
+		smartRouterMetricsManager.RegisterRouteWords(chainID, rpcEndpoint.ApiInterface, chainlib.RouteWords(chainParser, rpcEndpoint.ApiInterface))
+	}
 	// Whether the chain's write rows act on this interface (PRD §2.1, MAG-5609), 0 included: the
 	// chain's unknown-write alert reads it.
 	chainPolicy := common.ChainErrorPolicyOf(chainID)
@@ -3025,11 +3039,16 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 				held := admission.HoldsURL(url)
 				// A gRPC connection reads the method definitions the chain's other providers
 				// gave when its own node gives none (MAG-5134), from the urls that resolve
-				// definitions as this one does. Only an admitted url's connection adds its node's
-				// definitions for the others: a held url's node is not settled on. Set before the
-				// prewarm below runs its first lookup.
+				// definitions as this one does, and its reflection work is counted as the router's
+				// own (MAG-4563). Only an admitted url's connection adds its node's definitions for
+				// the others: a held url's node is not settled on. Both are set before the prewarm
+				// below runs its first lookup.
 				if grpcConn, ok := directConn.(*routersession.GRPCDirectRPCConnection); ok {
 					grpcConn.SetChainDescriptors(chainDescriptors.For(url.GrpcConfig), !held)
+					endpointURL := url.Url
+					grpcConn.SetReflectionObserver(func(err error) {
+						smartRouterMetricsManager.RecordInternalOperation(rpcEndpoint.ChainID, rpcEndpoint.ApiInterface, endpointURL, metrics.InternalOperationReflection, err)
+					})
 				}
 
 				// rippled's WebSocket API ignores a nested "params"; it reads a request's
@@ -3405,8 +3424,11 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 			optimizer, // Pass optimizer for endpoint selection (same as WS manager)
 			nil,       // Use default GRPCStreamingConfig
 		)
-		// Its pools read the chain's method definitions (MAG-5134).
-		grpcSubManager.SetChainDescriptors(chainDescriptors)
+		// Its pools read the chain's method definitions (MAG-5134) and count their lookups as
+		// the router's own (MAG-4563).
+		grpcSubManager.SetChainDescriptors(chainDescriptors, func(endpointURL string, err error) {
+			smartRouterMetricsManager.RecordInternalOperation(rpcEndpoint.ChainID, rpcEndpoint.ApiInterface, endpointURL, metrics.InternalOperationReflection, err)
+		})
 		// Start background cleanup goroutine
 		grpcSubManager.SetEndpointNames(providerNamesByURL(relevantStaticProviderList, relevantBackupProviderList))
 		grpcSubManager.SetURLLendRank(sessionManager.URLLendRank)
@@ -4044,7 +4066,7 @@ rpcsmartrouter smartrouter_examples/smartrouter_eth.yml --cache-be "127.0.0.1:77
 	// for why. Process-wide, which matters because one process can serve several chains (see
 	// smartrouter_multichain.yml): there is no per-chain form of this switch, so a deployment
 	// that wants fork detection on exactly one chain has to run that chain in its own process.
-	cmdRPCSmartRouter.Flags().Bool(endpointstate.EnableForkDetectionFlagName, false, "turn ON per-endpoint block-hash polling (fork detection). OFF by default: the chain tracker then asks each upstream only for its latest block. Process-wide -- it applies to EVERY chain this process serves and cannot be scoped to one of them. The live state per endpoint is reported as HashPolling on /debug/endpoint-state, and the request volume as rpc_endpoint_tracker_requests_total.")
+	cmdRPCSmartRouter.Flags().Bool(endpointstate.EnableForkDetectionFlagName, false, "turn ON per-endpoint block-hash polling (fork detection). OFF by default: the chain tracker then asks each upstream only for its latest block. Process-wide -- it applies to EVERY chain this process serves and cannot be scoped to one of them. The live state per endpoint is reported as HashPolling on /debug/endpoint-state, and the request volume as rpc_endpoint_internal_operations_total{operation=\"block_hash\"}.")
 	// Dedicated-poll cadence. A ratio rather than an absolute interval, so ONE value stays
 	// correct across every chain this process serves (each divides its own spec block time).
 	// Validation lives in endpointstate so config.yml and embedded servers get it too.
@@ -4277,7 +4299,8 @@ func freshenTier(
 // every second of delay is downtime: the whole failed list is retried from
 // retryDarkBaseInterval, backing off to retryMaxInterval, which keeps recovery
 // near-immediate for the common case (a brief all-down window at boot) without pinning
-// a chain to a 2s poll forever. Package-level vars, not consts, so tests can shorten them.
+// a chain to a 2s poll forever. Package-level vars, not consts, so tests can shorten them;
+// a chain's retry schedule reads them once, when the schedule is made (retryIntervals).
 var (
 	retryDarkBaseInterval = 2 * time.Second
 	retryMaxInterval      = 3 * time.Minute // same as SpecValidator's disabled-chain interval
@@ -4679,6 +4702,7 @@ func (batch failedTierProbes) applyLocked(inputs *chainReverifyInputs, rpcEndpoi
 			}
 			inputs.countRefusals(tier, provider, result.admission)
 			delete(inputs.lastPass, retryKey(tier, provider.Name))
+			delete(inputs.configOnlyRefused, retryKey(tier, provider.Name))
 			// One back with something still failing, a url still refused, stays on the
 			// schedule for what still fails.
 			inputs.retries.reconcile(tier, provider.Name, result.ran, inputs.retriesOf(provider, result.admission, nil),

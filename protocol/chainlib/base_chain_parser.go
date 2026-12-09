@@ -277,8 +277,12 @@ func (bcp *BaseChainParser) SeparateAddonsExtensions(ctx context.Context, suppor
 				extensions = append(extensions, supportedToCheck)
 				continue
 			}
-			// neither is an error
-			err = utils.FormatError("invalid supported to check, is neither an addon or an extension", err,
+			// Neither is an error, but not one to log here, on every call: the caller decides
+			// what it costs (MAG-5731). Verification warns about a node url's name once per
+			// pass ("ignoring a node url add-on this spec does not define"), and the url
+			// serves without it. The relay-time extension-override header logs a name it
+			// drops at debug. Other callers return the error.
+			err = utils.FormatErrorSilent("invalid supported to check, is neither an addon or an extension", err,
 				utils.Attribute{Key: "spec", Value: bcp.spec.Index},
 				utils.Attribute{Key: "supported", Value: supportedToCheck})
 		}
@@ -1222,6 +1226,20 @@ func (m *restApiMatcher) moreSpecificThan(exact bool, other *restApiMatcher, oth
 // the most specific one wins (see moreSpecificThan). The scan only stops early on a literal
 // name matching the path as sent, which nothing else can outrank.
 func matchSpecApiByName(name, connectionType string, serverApis map[ApiKey]ApiContainer) (*ApiContainer, bool) {
+	matched, ok, foundNameOnDifferentConnectionType := findSpecApiByName(name, connectionType, serverApis)
+	if !ok && foundNameOnDifferentConnectionType != "" { // its hard to notice when we have an API on only one connection type.
+		utils.FormatWarning("API was found on a different connection type", nil,
+			utils.Attribute{Key: "connection_type_found", Value: foundNameOnDifferentConnectionType},
+			utils.Attribute{Key: "connection_type_requested", Value: connectionType},
+			utils.LogAttr("requested_api", name),
+		)
+	}
+	return matched, ok
+}
+
+// findSpecApiByName is matchSpecApiByName without its log line: the match, and when there is none,
+// a connection type the name is served with instead ("" for none).
+func findSpecApiByName(name, connectionType string, serverApis map[ApiKey]ApiContainer) (*ApiContainer, bool, string) {
 	foundNameOnDifferentConnectionType := ""
 	trimmedName := trimOptionalTrailingSlash(name)
 	// Whether the request carried a trailing slash at all. When it did not, trimmedName is
@@ -1266,7 +1284,7 @@ func matchSpecApiByName(name, connectionType string, serverApis map[ApiKey]ApiCo
 			// A literal name matching the path as sent cannot be beaten: two distinct
 			// literal names cannot match one string, and every other candidate ranks lower.
 			matched := apiCont
-			return &matched, true
+			return &matched, true, ""
 		}
 		if best == nil || matcher.moreSpecificThan(exact, bestMatcher, bestExact) {
 			matched := apiCont
@@ -1275,14 +1293,7 @@ func matchSpecApiByName(name, connectionType string, serverApis map[ApiKey]ApiCo
 	}
 
 	if best != nil {
-		return best, true
+		return best, true, ""
 	}
-	if foundNameOnDifferentConnectionType != "" { // its hard to notice when we have an API on only one connection type.
-		utils.FormatWarning("API was found on a different connection type", nil,
-			utils.Attribute{Key: "connection_type_found", Value: foundNameOnDifferentConnectionType},
-			utils.Attribute{Key: "connection_type_requested", Value: connectionType},
-			utils.LogAttr("requested_api", name),
-		)
-	}
-	return nil, false
+	return nil, false, foundNameOnDifferentConnectionType
 }

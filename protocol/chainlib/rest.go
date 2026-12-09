@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -78,20 +80,35 @@ func (apip *RestChainParser) ParseMsg(urlPath string, data []byte, connectionTyp
 	}
 	urlObj, err := url.Parse(urlPath)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", ErrRESTRequestPathUnreadable, err)
 	}
 	// The sender resolves the path's dot segments before it joins the path to the node url, plain or
 	// percent-encoded (common.JoinURLPath). The spec api, the broadcast check, the requested block and
 	// the path the message carries are all read off that resolved path, so the router handles the
-	// request as the api the node is asked for.
-	if resolved := common.ResolveDotSegments(urlObj.Path); resolved != urlObj.Path {
+	// request as the api the node is asked for. The leading slashes of the decoded path are one, as
+	// the listener makes a client's literal ones (restRequestPath): "/%2Fx/y" is read, and sent, as
+	// "/x/y" (MAG-5259).
+	resolved := common.ResolveDotSegments(urlObj.Path)
+	if strings.HasPrefix(resolved, "//") {
+		resolved = common.CollapseLeadingSlashes(resolved)
+	}
+	if resolved != urlObj.Path {
 		urlObj.Path, urlObj.RawPath = resolved, ""
 		urlPath = urlObj.String()
 	}
 	urlWithNoQuery := urlObj.Path
 
+	// A HEAD reads what the GET of the same path reads (RFC 9110 section 9.3.2, MAG-3525). Unless the
+	// path has a HEAD api of its own, it is parsed on the GET collection, so the node is sent that
+	// GET, and the listener sends the reply without its body. A HEAD is never a write: a path whose
+	// GET the spec marks as one serves no HEAD.
+	lookupMethod := connectionType
+	if connectionType == http.MethodHead && !apip.pathHasApi(urlWithNoQuery, http.MethodHead) {
+		lookupMethod = http.MethodGet
+	}
+
 	// Check api is supported and save it in nodeMsg
-	apiCont, err := apip.getSupportedApi(urlWithNoQuery, connectionType)
+	apiCont, err := apip.getSupportedApi(urlWithNoQuery, lookupMethod)
 	if err != nil {
 		return nil, err
 	}
@@ -99,9 +116,15 @@ func (apip *RestChainParser) ParseMsg(urlPath string, data []byte, connectionTyp
 	// Extract default block parser
 	api := apiCont.api
 
-	apiCollection, err := apip.getApiCollection(connectionType, apiCont.collectionKey.InternalPath, apiCont.collectionKey.Addon)
+	apiCollection, err := apip.getApiCollection(lookupMethod, apiCont.collectionKey.InternalPath, apiCont.collectionKey.Addon)
 	if err != nil {
+		if errors.Is(err, common.APINotSupportedError) {
+			return nil, apip.notServedError(connectionType, lookupMethod, urlWithNoQuery)
+		}
 		return nil, err
+	}
+	if connectionType == http.MethodHead && lookupMethod == http.MethodGet && api.Category.Stateful == common.CONSISTENCY_SELECT_ALL_PROVIDERS {
+		return nil, apip.MethodRefusal(connectionType, urlWithNoQuery)
 	}
 	metadata = normalizeGenericContentType(metadata, data)
 	metadata, overwriteReqBlock, _ := apip.HandleHeaders(metadata, apiCollection, spectypes.Header_pass_send)
@@ -119,6 +142,13 @@ func (apip *RestChainParser) ParseMsg(urlPath string, data []byte, connectionTyp
 	// Set before newParsedChainMessage below: it keeps restMessage.CheckResponseError as a method
 	// value, which copies restMessage at that point.
 	restMessage.IsWrite = api.Category.Stateful == common.CONSISTENCY_SELECT_ALL_PROVIDERS
+	// Where the chain declared plain_text and the list does not name this read (MAG-5254), a 2xx
+	// that is not JSON is not the node's answer. A reply to a HEAD has no body by protocol, so a HEAD
+	// read never is. Set before newParsedChainMessage below, for the same reason.
+	if restMessage.IsRead() && connectionType != http.MethodHead {
+		restMessage.JSONAnswersOnly = common.ReadsJSONAnswersOnly(apip.chainID(),
+			common.ErrorRowMethod(spectypes.APIInterfaceRest, apiCollection.CollectionData.Type, api.Name))
+	}
 	parsedInput := parser.NewParsedInput()
 	if overwriteReqBlock == "" {
 		// Fetch requested block, it is used for data reliability
@@ -156,6 +186,13 @@ func isRESTBroadcast(api *spectypes.Api, connectionType, path string) bool {
 	return connectionType == http.MethodPost && strings.TrimSuffix(path, "/") == rpcInterfaceMessages.CosmosRESTBroadcastPath
 }
 
+// chainID is the chain the parser's spec is for: its index.
+func (apip *RestChainParser) chainID() string {
+	apip.rwLock.RLock()
+	defer apip.rwLock.RUnlock()
+	return apip.spec.Index
+}
+
 func (apip *RestChainParser) getApiCollection(connectionType, internalPath, addon string) (*spectypes.ApiCollection, error) {
 	if apip == nil {
 		return nil, errors.New("ChainParser not defined")
@@ -186,10 +223,167 @@ func (apip *RestChainParser) getSupportedApi(name, connectionType string) (*ApiC
 
 	// Return an error if api is disabled
 	if !api.Enabled {
-		return nil, errors.New("api is disabled")
+		return nil, common.APIDisabledError
 	}
 
 	return apiCont, nil
+}
+
+// notServedError is why a request in method, looked up on lookupMethod's collections, reaches no
+// collection on path. A method the spec has no collection for (decision R-D4) is refused with 405
+// (RESTMethodNotAllowedError). A method the spec serves on other paths is APINotSupportedError, which
+// the listener refuses with 400: on a spec whose collections all sit on an internal path (TON's /v2
+// and /v3), a path none of them lists reaches no collection at all, since an unlisted path is relayed
+// only on a collection with no internal path (ticket 4181 is to let it reach the node).
+func (apip *RestChainParser) notServedError(method, lookupMethod, path string) error {
+	if !apip.hasCollectionOf(lookupMethod) {
+		return apip.MethodRefusal(method, path)
+	}
+	return pathNotServedError(lookupMethod, path)
+}
+
+// pathNotServedError is the refusal of a request in method on path, a path no collection of method
+// reaches: APINotSupportedError, which the listener refuses with 400, "This path is not served.".
+func pathNotServedError(method, path string) error {
+	return fmt.Errorf("%w: no %s collection serves the path %s", common.APINotSupportedError, method, path)
+}
+
+// MethodRefusal is the refusal of a request in method on path that the path is not served with, for
+// ParseMsg and for the listener's answer to a method the web framework does not know:
+//
+//   - on a spec with no enabled REST collection, ErrRESTSpecServesNothing: the router's
+//     configuration, refused as an api the spec switches off is (400);
+//   - on a path no method reaches, the path's own refusal (pathNotServedError, 400 "This path is not
+//     served."), whatever the method: a 405 there would name in Allow methods the path is not
+//     served with either (RFC 9110 §15.5.6);
+//   - else RESTMethodNotAllowedError, carrying the methods the path is served with (405 and Allow).
+func (apip *RestChainParser) MethodRefusal(method, path string) error {
+	if apip.servesNothing() {
+		return ErrRESTSpecServesNothing
+	}
+	allow := apip.AllowedMethods(path)
+	if len(allow) == 0 {
+		return pathNotServedError(method, path)
+	}
+	return &RESTMethodNotAllowedError{Method: method, Allow: allow}
+}
+
+// servesNothing reports whether the spec has no enabled REST collection, so that no request is
+// relayed: the chain's spec, or every REST collection in it, is switched off.
+func (apip *RestChainParser) servesNothing() bool {
+	apip.rwLock.RLock()
+	defer apip.rwLock.RUnlock()
+	for _, collection := range apip.apiCollections {
+		if collection != nil && collection.Enabled {
+			return false
+		}
+	}
+	return true
+}
+
+// hasCollectionOf reports whether the spec has an enabled REST collection of method, on any internal
+// path or add-on.
+func (apip *RestChainParser) hasCollectionOf(method string) bool {
+	apip.rwLock.RLock()
+	defer apip.rwLock.RUnlock()
+	for key, collection := range apip.apiCollections {
+		if key.ConnectionType == method && collection != nil && collection.Enabled {
+			return true
+		}
+	}
+	return false
+}
+
+// pathHasApi reports whether the spec lists an api of method that matches path, switched off or not.
+func (apip *RestChainParser) pathHasApi(path, method string) bool {
+	apip.rwLock.RLock()
+	defer apip.rwLock.RUnlock()
+	_, ok, _ := findSpecApiByName(path, method, apip.serverApis)
+	return ok
+}
+
+// restMethodOrder is the order Allow lists methods in: the common ones first, any other after them,
+// alphabetically.
+var restMethodOrder = map[string]int{http.MethodGet: 0, http.MethodHead: 1, http.MethodPost: 2, http.MethodPut: 3, http.MethodPatch: 4, http.MethodDelete: 5}
+
+// AllowedMethods is the Allow of a REST request refused for its method: the methods the spec serves
+// path with, each one a request on path is relayed with rather than refused (ParseMsg). A method whose
+// api for path the spec switches off is left out: that request is refused too. HEAD is listed where
+// the path has a HEAD api of its own, or where GET is listed and the path's GET is not a write
+// (MAG-3525). It is empty on a path no method reaches (on a spec whose collections all sit on an
+// internal path, any path none of them lists) and on a spec that serves nothing: neither is answered
+// with a 405 (MethodRefusal).
+func (apip *RestChainParser) AllowedMethods(path string) []string {
+	if apip == nil {
+		return nil
+	}
+	apip.rwLock.RLock()
+	defer apip.rwLock.RUnlock()
+	allowed := apip.pathMethodsLocked(path)
+	sortRESTMethods(allowed)
+	return allowed
+}
+
+// pathMethodsLocked is the methods the spec serves path with (AllowedMethods). apip.rwLock must be
+// held.
+func (apip *RestChainParser) pathMethodsLocked(path string) []string {
+	var allowed []string
+	getWrite := false
+	for key, collection := range apip.apiCollections {
+		method := key.ConnectionType
+		if method == http.MethodHead || collection == nil || !collection.Enabled || slices.Contains(allowed, method) {
+			continue
+		}
+		if served, write := apip.servesLocked(path, method); served {
+			allowed = append(allowed, method)
+			if method == http.MethodGet {
+				getWrite = write
+			}
+		}
+	}
+	if _, ok, _ := findSpecApiByName(path, http.MethodHead, apip.serverApis); ok {
+		if served, _ := apip.servesLocked(path, http.MethodHead); served {
+			allowed = append(allowed, http.MethodHead)
+		}
+	} else if slices.Contains(allowed, http.MethodGet) && !getWrite {
+		allowed = append(allowed, http.MethodHead)
+	}
+	return allowed
+}
+
+// servesLocked reports whether a request in method on path is relayed rather than refused, and
+// whether it is a write: path's own api of method, switched on, in a collection that is, or else
+// the collection of method with no internal path or add-on, which relays an unlisted path.
+// apip.rwLock must be held.
+func (apip *RestChainParser) servesLocked(path, method string) (served, write bool) {
+	key := CollectionKey{ConnectionType: method}
+	if apiCont, ok, _ := findSpecApiByName(path, method, apip.serverApis); ok {
+		if apiCont.api == nil || !apiCont.api.Enabled {
+			return false, false
+		}
+		key = apiCont.collectionKey
+		write = apiCont.api.Category.Stateful == common.CONSISTENCY_SELECT_ALL_PROVIDERS
+	}
+	collection, ok := apip.apiCollections[key]
+	return ok && collection != nil && collection.Enabled, write
+}
+
+// sortRESTMethods puts methods in the order Allow lists them (restMethodOrder).
+func sortRESTMethods(allowed []string) {
+	slices.SortFunc(allowed, func(a, b string) int {
+		rankA, knownA := restMethodOrder[a]
+		rankB, knownB := restMethodOrder[b]
+		switch {
+		case knownA && knownB:
+			return rankA - rankB
+		case knownA:
+			return -1
+		case knownB:
+			return 1
+		default:
+			return strings.Compare(a, b)
+		}
+	})
 }
 
 // SetSpec sets the spec for the TendermintChainParser
@@ -229,6 +423,10 @@ func (apip *RestChainParser) ChainBlockStats() (allowedBlockLagForQosSync int64,
 
 type RestChainListener struct {
 	chainListenerBase
+	// methodRefusal is the refusal of a request in a method the path is not served with
+	// (RestChainParser.MethodRefusal), for a method the web framework does not know; nil when the
+	// listener was built without the chain's parser.
+	methodRefusal func(method, path string) error
 }
 
 // RestMethodCarriesBody reports whether the REST listener relays the request body for
@@ -254,7 +452,7 @@ func RestMethodCarriesBody(method string) bool {
 // Default read API while the node received the whole path (MAG-3970, MAG-3973). Collapsing
 // the leading slashes before either side sees the path keeps the two in agreement.
 func restRequestPath(fiberCtx *fiber.Ctx) string {
-	return "/" + strings.TrimLeft(fiberCtx.Params("*"), "/")
+	return common.CollapseLeadingSlashes(fiberCtx.Params("*"))
 }
 
 // NewRestChainListener creates a new instance of RestChainListener
@@ -281,23 +479,38 @@ func (apil *RestChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 	if apil == nil {
 		return
 	}
+	apil.listen(ctx, apil.newApp(ctx, cmdFlags))
+}
 
+// newApp is the listener's HTTP app, with its routes, before it listens.
+func (apil *RestChainListener) newApp(ctx context.Context, cmdFlags common.ConsumerCmdFlags) *fiber.App {
 	// Setup HTTP Server
 	// false: rest serves no websockets and registers no GET route, so the next
 	// handler after the health route is the relay catch-all below. Handing an
 	// upgrade on here would turn a health probe into a chain request.
-	app := createAndSetupBaseAppListener(cmdFlags, apil.endpoint.HealthCheckPath, apil.healthReporter, false, false)
+	// A DELETE reaches the relay handlers, which refuse it with 405 unless the spec has a DELETE
+	// collection. Any method on /favicon.ico but GET and HEAD is refused with the favicon route's
+	// Allow (refuseOtherFaviconMethods, MAG-5255).
+	app := createAndSetupBaseAppListener(cmdFlags, apil.endpoint.HealthCheckPath, apil.healthReporter, false, listenerAppOption{
+		configure: func(config *fiber.Config) {
+			config.ErrorHandler = restFrameworkErrorHandler(cmdFlags, apil.endpoint.ChainID)
+		},
+		faviconGetOnly: true,
+	})
+	refuseUnknownMethods(app, cmdFlags, apil.endpoint.ChainID, apil.methodRefusal)
 
 	chainID := apil.endpoint.ChainID
-	// A verb the spec does not declare is a 501, not a masked 500, on both handlers.
-	answerMethodNotFound := func(ctx context.Context, fiberCtx *fiber.Ctx, err error, _ *pairingtypes.RelayReply) (bool, error) {
-		if !errors.Is(err, common.APINotSupportedError) {
-			return false, nil
+	app.Use(faviconPath, refuseOtherFaviconMethods(chainID))
+	// A method the spec has no collection for is refused with 405 on both handlers (R-D4). A path no
+	// method is served on is restFailedRelay's 400, counted here as the caller's request.
+	answerMethodNotAllowed := func(ctx context.Context, fiberCtx *fiber.Ctx, err error, _ *pairingtypes.RelayReply) (bool, error) {
+		if handled, sendErr := answerRESTMethodNotAllowed(ctx, fiberCtx, err, chainID); handled {
+			return true, sendErr
 		}
-		utils.FormatError("api method is not supported", err, utils.LogAttr("GUID", ctx))
-		return true, common.CreateRestMethodNotFoundError(fiberCtx, chainID)
+		countRESTPathNotServed(ctx, err, chainID, fiberCtx.Method(), restRequestPath(fiberCtx))
+		return false, nil
 	}
-	failed := failedRelayShape{noAnswer: noAnswerJsonError, errorBody: jsonErrorBody}
+	failed := restFailedRelay
 	testMode := common.IsTestMode(ctx)
 
 	// Catch Post
@@ -314,7 +527,7 @@ func (apil *RestChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 		},
 		logReceived: logReceivedWithSeedAfterDapp("Consumer received a new REST POST request"),
 		logModule:   "http in/out",
-		answerError: answerMethodNotFound,
+		answerError: answerMethodNotAllowed,
 		failed:      failed,
 	}))
 	// Catch the others
@@ -344,11 +557,11 @@ func (apil *RestChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 			)...)
 		},
 		logModule:   "http in/out",
-		answerError: answerMethodNotFound,
+		answerError: answerMethodNotAllowed,
 		failed:      failed,
 	}))
 
-	apil.listen(ctx, app)
+	return app
 }
 
 type RestChainProxy struct {
@@ -387,11 +600,20 @@ func (rcp *RestChainProxy) SendNodeMsg(ctx context.Context, chainMessage ChainMe
 	}
 
 	msgBuffer := bytes.NewBuffer(nodeMessage.Msg)
-	urlPath := rcp.NodeUrl.Url + nodeMessage.Path
+	// The node url and the path are joined as the REST relay joins them (common.NodeUrl.RequestURL),
+	// so a provider's checks (admission, re-verification, health) ask the node for the path and query
+	// its relays ask for (MAG-5259).
+	urlPath, err := rcp.NodeUrl.RequestURL(nodeMessage.Path)
+	if err != nil {
+		return nil, err
+	}
 
 	// set context with timeout
 	connectCtx, cancel := rcp.CapTimeoutForSend(ctx, chainMessage)
 	defer cancel()
+	// A check follows redirects as a relay of the same request does (MAG-5254): a read's to the url's
+	// own site only, a write's to its own site's 307 or 308 only.
+	connectCtx = routersession.WithRedirectPolicy(connectCtx, routersession.RESTRedirects(nodeMessage.IsRead()), rcp.NodeUrl.AuthConfig.AuthQuery)
 
 	req, err := http.NewRequestWithContext(connectCtx, connectionTypeSlected, rcp.NodeUrl.AuthConfig.AddAuthPath(urlPath), msgBuffer)
 	if err != nil {
@@ -412,6 +634,11 @@ func (rcp *RestChainProxy) SendNodeMsg(ctx context.Context, chainMessage ChainMe
 	})
 	if err != nil {
 		return nil, err
+	}
+	// A redirect the policy did not follow is no answer, as on a relay (sendRESTRelay): the check
+	// fails, and nothing was sent to the place it points to.
+	if routersession.RedirectOrInformational(res.status) {
+		return nil, common.NewRouterErrorWrapping(common.RouterErrorNodeURLRefused, routersession.ErrRedirectNotFollowed)
 	}
 
 	reply := &RelayReplyWrapper{

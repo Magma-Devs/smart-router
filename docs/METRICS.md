@@ -58,8 +58,8 @@ the metrics server starts:
 | --- | --- | --- |
 | `--metrics-listen-address` | `disabled` | Address to expose Prometheus metrics on, e.g. `:7779` or `localhost:7779`. The literal `disabled` turns the metrics server off entirely. |
 | `--optimizer-qos-sampling-interval` | `1s` | How often the optimizer-QoS sampler refreshes the `rpc_optimizer_selection_score` gauge and — when `--usage-otel-enabled` is set — emits `optimizer_qos` events to the OTel usage pipeline. |
-| `--enable-fork-detection` | `false` | Turns per-endpoint block-hash polling on. Off by default, which pins `rpc_endpoint_tracker_requests_total{kind="block_hash"}` at zero and is the single largest term in tracker request volume. Process-wide: it applies to every chain the process serves, and cannot be scoped to one of them. |
-| `--chain-tracker-idle-after` | `0` (off) | Idle mode ([CHAIN-TRACKER-IDLE-MODE.md](CHAIN-TRACKER-IDLE-MODE.md)). Once a chain+interface has served no client request for this long, its per-endpoint tracker polls pause until the next client request, which polls every endpoint once and is held up to 1s for the first poll to land before it is routed. Minimum `10s`. `rpc_endpoint_tracker_requests_total` flattens and `rpc_endpoint_tracker_gate_skips_total{source="idle"}` climbs while idle; `smartrouter_chain_idle` reads `1`. The router's own health relay does not count as a request and keeps running. Process-wide flag, per chain+interface state. |
+| `--enable-fork-detection` | `false` | Turns per-endpoint block-hash polling on. Off by default, which pins `rpc_endpoint_tracker_requests_total{kind="block_hash"}` and `rpc_endpoint_internal_operations_total{operation="block_hash"}` at zero and is the single largest term in tracker request volume. Process-wide: it applies to every chain the process serves, and cannot be scoped to one of them. |
+| `--chain-tracker-idle-after` | `0` (off) | Idle mode ([CHAIN-TRACKER-IDLE-MODE.md](CHAIN-TRACKER-IDLE-MODE.md)). Once a chain+interface has served no client request for this long, its per-endpoint tracker polls pause until the next client request, which polls every endpoint once and is held up to 1s for the first poll to land before it is routed. Minimum `10s`. `rpc_endpoint_internal_operations_total{operation=~"latest_block\|block_hash"}` (and the deprecated `rpc_endpoint_tracker_requests_total`) flattens and `rpc_endpoint_tracker_gate_skips_total{source="idle"}` climbs while idle; `smartrouter_chain_idle` reads `1`. The router's own health relay does not count as a request and keeps running. Process-wide flag, per chain+interface state. |
 | `--chain-tracker-idle-poll-interval` | `0` (poll nothing while idle) | Idle heartbeat: while a chain is idle, still poll each endpoint once per this interval, so a dead upstream is noticed and the tip at wake is at most this old. Needs `--chain-tracker-idle-after`; a value below the normal poll cadence is raised to it. |
 
 ```bash
@@ -95,6 +95,10 @@ name and the `disabled` sentinel live in
   - `method` — RPC method name.
   - `kind` — closed-set request classifier (`rpc_endpoint_tracker_requests_total` only):
     `latest_block` or `block_hash`. Never a raw method name — that would be unbounded.
+  - `operation` — closed-set classifier of the router's own requests
+    (`rpc_endpoint_internal_operations_total` only): `latest_block` and `block_hash`, the
+    tracker's two kinds, or `reflection`, the router's gRPC method-definition sessions.
+  - `outcome` — `success` or `failed` (`rpc_endpoint_internal_operations_total` only).
   - `source` — closed-set gate classifier (`rpc_endpoint_tracker_gate_skips_total` only):
     `relay` or `peer`.
   - `op` — closed-set fleet-store operation (`rpc_endpoint_tracker_gate_errors_total` only):
@@ -260,23 +264,42 @@ They split into **endpoint-scoped** (`rpc_endpoint_*`) and **router-scoped**
 | `rpc_endpoint_fetch_latest_fails` | Counter | `spec`, `apiInterface`, `endpoint_id` | Latest-block fetch failures. An **event** counter, not a request counter — see the note below. |
 | `rpc_endpoint_fetch_block_fails` | Counter | `spec`, `apiInterface`, `endpoint_id` | Block-by-number fetches the chain tracker made that got no block hash: an error answer, a rate limit, a reply with no hash, a transport failure. Only fork detection (`--enable-fork-detection`, off by default) fetches blocks by number, so without it this series is absent. A failed fetch fails the poll cycle without counting in `rpc_endpoint_fetch_latest_fails`. One count per fetch: a Solana-family fetch that steps back over skipped slots is one fetch. |
 | `rpc_endpoint_fetch_latest_success` | Counter | `spec`, `apiInterface`, `endpoint_id` | New-block **detections** by the chain tracker, not successful requests — see the note below. |
-| `rpc_endpoint_fetch_block_success` | Counter | `spec`, `apiInterface`, `endpoint_id` | Block-by-number fetches the chain tracker made that got the block's hash; absent without `--enable-fork-detection`, as `rpc_endpoint_fetch_block_fails`. With `rpc_endpoint_tracker_requests_total{kind="block_hash"}` it gives the block-hash failure rate: on a chain that does not retry a skipped slot, `fails + success` equals those requests plus the failed fetches that sent no request, which count in `fails` alone: a gRPC fetch the router could not build, for want of a method definition no provider of the chain has given (MAG-5134), and a fetch by a tracker that holds no connection to its url. |
-| `rpc_endpoint_tracker_requests_total` | Counter | `spec`, `apiInterface`, `endpoint_id`, `kind` | Upstream requests the per-endpoint chain tracker actually sent, by `kind` (`latest_block`, `block_hash`). A gRPC poll the router could not build, for want of a method definition no provider of the chain has given, never left the router and is not counted (MAG-5134). The only metric that measures tracker **request volume** — see the note below. |
+| `rpc_endpoint_fetch_block_success` | Counter | `spec`, `apiInterface`, `endpoint_id` | Block-by-number fetches the chain tracker made that got the block's hash; absent without `--enable-fork-detection`, as `rpc_endpoint_fetch_block_fails`. With `rpc_endpoint_tracker_requests_total{kind="block_hash"}` (or `rpc_endpoint_internal_operations_total{operation="block_hash"}` summed over `outcome`) it gives the block-hash failure rate: on a chain that does not retry a skipped slot, `fails + success` equals those requests plus the failed fetches that sent no request, which count in `fails` alone: a gRPC fetch the router could not build, for want of a method definition no provider of the chain has given (MAG-5134), and a fetch by a tracker that holds no connection to its url. |
+| `rpc_endpoint_tracker_requests_total` | Counter | `spec`, `apiInterface`, `endpoint_id`, `kind` | Upstream requests the per-endpoint chain tracker sent or tried to send, by `kind` (`latest_block`, `block_hash`): the sends `rpc_endpoint_internal_operations_total` counts for those operations, as its row says, some sends that failed in the router before reaching the network included. A gRPC poll the router could not build, for want of a method definition no provider of the chain has given, never left the router and is not counted here or in `rpc_endpoint_internal_operations_total`. Measures tracker **request volume**, as `rpc_endpoint_internal_operations_total`'s `latest_block` and `block_hash` do — see the note below. **Deprecated** (MAG-4563): replaced by `rpc_endpoint_internal_operations_total`, and emitted beside it with the same counts for at least one release. Move dashboards and alerts to `sum without (outcome) (rpc_endpoint_internal_operations_total{operation=~"latest_block\|block_hash"})`, where `operation` holds what `kind` held. Removing this family is a breaking change of its own, released once no reader matches it, as the deprecation path above says for old label names. |
+| `rpc_endpoint_internal_operations_total` | Counter | `spec`, `apiInterface`, `endpoint_id`, `operation`, `outcome` | Two kinds of request the router sends, or tries to send, an upstream on its own behalf, by `operation` and `outcome` (MAG-4563): the chain tracker's requests and the router's gRPC reflection. It is not all of the router's own traffic: see the list below the table. One rule decides `outcome` for every operation: `failed` is a request that returned an error, the node's error status included, and `success` is one that returned none. **`latest_block` and `block_hash`** are the tracker's requests, counted where `rpc_endpoint_tracker_requests_total` counts them: summed over `outcome`, each equals that metric's series of the same `kind`. A poll can send more than one (with fork detection, its block-hash requests too), and a Solana-family block fetch sends one per slot it steps back over. A request is counted once the tracker tries to send it on its url's connection, whether or not it reached the node. Two are not counted: a poll by a tracker that holds no connection to its url, and a gRPC poll the router could not build, for want of a method definition no provider of the chain has given. `failed` is any error the connection returned: no answer, a timeout, the node's error status (an HTTP status of 400 or more, or any gRPC status other than OK), and the errors the router raised itself before anything reached the network, which count as `failed` all the same. Those include a gRPC poll whose own context ended while it waited for its method definition, a gRPC request without its method path, a request body the router could not convert to the method's input, an HTTP request it could not build, and a connection it had closed. A gRPC reply the node answered with OK is `failed` too when the router could not re-encode it. The old tracker counter counts at the same place, so it counts all of these. A JSON-RPC error object inside a 200 reply is `success`: the send did not fail. **`reflection`** is the router's gRPC method-definition work on a url, one count per reflection session that tried to open a stream on the node, counted when the session ends: the warm-up sweep that takes its snapshot (one session, however many services it looks up), snapshot reads, lookups of names a snapshot lacks, and the resolver's lookups of a method's service (for a client request, a poll or a subscription stream pool). A session counts even when its stream never opened and the node saw nothing (an unreachable node). It is `failed` when any request it sent the node returned an error, whatever the error (a transport failure, a timeout, a refusal for rate, any error status), and when a warm-up sweep's budget ran out, or its connection closed, before the sweep took its snapshot. A lookup of a name the node does not describe is `failed` too: the node's `NotFound` is an error. So a client asking for a method no upstream describes raises `failed` here, as a node whose reflection fails does. The one exception is a url whose descriptor source has a protoset in front of the node (`hybrid`): a node there that serves no reflection is a supported configuration, and its `UNIMPLEMENTED` fails no session the protoset answered for. On such a url the protoset is read first. A lookup it answered sends the node nothing and is not counted. A snapshot read asks the node for its service list too, so it counts, and is `success` when the protoset answered. The warm-up sweep reads the node's list alone, and is `success` when the node refuses it for serving no reflection. A lookup the protoset cannot answer needs the node, and the node's error, `UNIMPLEMENTED` included, fails it. Any other error the node returns fails the session, as on any url. A `descriptor-source: file` url never asks its node, and none of its sessions is counted. None of these is a client request, and none moves a client failure counter or a provider's per-request QoS; the tracker's requests reach provider selection only through the probe loop, which scores each provider from its latest poll, as before. |
 | `rpc_endpoint_tracker_gate_errors_total` | Counter | `spec`, `apiInterface`, `endpoint_id`, `op` | Failed calls to the shared fleet observation store, by `op`: `fetch` (reading a peer's observation before polling — the pod polled instead) or `publish` (sharing this pod's own observation). Non-zero means the cache backend is unreachable, slow, or older than the observation RPCs. |
-| `rpc_endpoint_tracker_gate_skips_total` | Counter | `spec`, `apiInterface`, `endpoint_id`, `source` | Poll cycles the tracker's traffic gate suppressed (no upstream request sent), by `source`: `relay` (served traffic kept the tip fresh), `peer` (another pod's poll, borrowed through the cache backend — needs `--shared-state` and a cache backend, `--cache-be` or `resp-cache:`), or `idle` (the chain served no client request within `--chain-tracker-idle-after`). The other half of the tracker's cadence next to `rpc_endpoint_tracker_requests_total`. |
+| `rpc_endpoint_tracker_gate_skips_total` | Counter | `spec`, `apiInterface`, `endpoint_id`, `source` | Poll cycles the tracker's traffic gate suppressed (no upstream request sent), by `source`: `relay` (served traffic kept the tip fresh), `peer` (another pod's poll, borrowed through the cache backend — needs `--shared-state` and a cache backend, `--cache-be` or `resp-cache:`), or `idle` (the chain served no client request within `--chain-tracker-idle-after`). The other half of the tracker's cadence next to `rpc_endpoint_internal_operations_total{operation=~"latest_block\|block_hash"}` (and the deprecated `rpc_endpoint_tracker_requests_total`). |
+
+**What `rpc_endpoint_internal_operations_total` does not count.** The router sends its upstreams
+other requests on its own behalf, and they are not in it:
+
+- **The relays monitor's health relay** (its crafted latest-block request, at boot and on each
+  relays health check). It goes through the client relay path, so it is counted with client
+  attempts in `smartrouter_requests_*` (see the request group below), not here.
+- **Boot verification and each epoch's re-verification**, with their retries.
+- **WebSocket and gRPC subscription restores**, and a WebSocket unsubscribe on teardown or keepalive
+  ping.
+- **Verification's own reflection**, which reads a node's method definitions through a client of
+  its own.
+- **The `google.protobuf.Any` type lookups** in a client's JSON gRPC request. They run inside that
+  request's attempt, on its own connection, and a failed one ends that attempt.
 
 > **Tracker requests vs. fetch events.** `rpc_endpoint_fetch_latest_success` counts NEW BLOCK
 > detections and `rpc_endpoint_fetch_latest_fails` counts latest-block fetch failures. Neither
 > counts requests, and neither sits on the block-hash path at all — so a change in how much the
-> chain tracker asks of an upstream node moves neither of them. `rpc_endpoint_tracker_requests_total`
-> is the one that does: it increments at the transport chokepoint, once per request the node
-> actually received. The block-hash path's outcomes are
-> `rpc_endpoint_fetch_block_success` and `rpc_endpoint_fetch_block_fails`, one per fetch.
+> chain tracker asks of an upstream node moves neither of them.
+> `rpc_endpoint_internal_operations_total{operation=~"latest_block|block_hash"}` is the one that
+> does, as the deprecated `rpc_endpoint_tracker_requests_total` does with the same counts: it
+> increments at the transport chokepoint, once per request the tracker tried to send on its
+> connection, failed ones included (its row above lists the failures that never reached the network).
+> The block-hash path's outcomes are `rpc_endpoint_fetch_block_success` and
+> `rpc_endpoint_fetch_block_fails`, one per fetch.
 >
-> `kind` is a closed set of two. `latest_block` is the "what is your latest block?" poll
-> (`eth_blockNumber`, `getLatestBlockhash`, ...), sent on every poll tick the relay traffic gate
-> does not suppress. `block_hash` is a block-hash fetch (`eth_getBlockByNumber`, `getBlock`),
-> which only fork detection asks for — so that series is **exactly zero** unless the router runs
+> For the tracker, `operation` (`kind` on the deprecated family) is a closed set of two.
+> `latest_block` is the "what is your latest block?" poll (`eth_blockNumber`,
+> `getLatestBlockhash`, ...), sent on every poll tick the relay traffic gate does not suppress.
+> `block_hash` is a block-hash fetch (`eth_getBlockByNumber`, `getBlock`), which only fork
+> detection asks for — so that series is **exactly zero** unless the router runs
 > with `--enable-fork-detection`, and the drop to zero is what makes the traffic reduction
 > provable. `/debug/endpoint-state` reports the matching `HashPolling` reason per endpoint
 > (`on`, `off-operator-choice`, or `off-spec-no-block-by-num`).
@@ -287,9 +310,10 @@ They split into **endpoint-scoped** (`rpc_endpoint_*`) and **router-scoped**
 > `--shared-state` and a cache backend, every pod publishes its successful polls to the cache and
 > borrows a fresh observation from another pod instead of polling, so an endpoint is polled about
 > once per interval fleet-wide rather than once per pod. A pod never borrows its own observation,
-> and the gate's skip budget still forces a local poll every few ticks, so `requests_total` never
-> drops to zero on a live endpoint. On a multi-replica deployment, `peer` skips climbing while
-> `requests_total{kind="latest_block"}` flattens is the feature working.
+> and the gate's skip budget still forces a local poll every few ticks, so the tracker's request
+> count never drops to zero on a live endpoint. On a multi-replica deployment, `peer` skips
+> climbing while `rpc_endpoint_internal_operations_total{operation="latest_block"}` flattens is the
+> feature working.
 >
 > `source="idle"` is idle mode (`--chain-tracker-idle-after`): the chain served no client request
 > for the idle window, so nobody would read the poll's answer and every tick is skipped — this one
@@ -431,9 +455,12 @@ with read/write.
 | `smartrouter_requests_batch_total` | Counter | `spec`, `apiInterface`, `provider_address`, `method`, `endpoint_id` | Batch requests. |
 
 These count **relays**, not client requests: a request retried, hedged or
-cross-validated increments them once per attempt, and the router's own tracker
-traffic is in them too. For what the client experienced, use the per-customer
-family below, summed over `customer`.
+cross-validated increments them once per attempt, and the router's own health
+check relay is in them too (the relays monitor's latest-block request, sent at
+boot and on each relays health check, described above). The tracker's polls and
+the router's gRPC reflection are not: they are
+`rpc_endpoint_internal_operations_total`. For what the client experienced, use
+the per-customer family below, summed over `customer`.
 
 #### Per customer — the `customer-id` header
 
@@ -521,6 +548,46 @@ Once it is non-zero they are lossy — some batch types are being merged into `b
 Under `reason="cap"` or `reason="wide"` that is a signal to raise the limit, not to distrust
 the other series; `reason="invalid"` counts names that no limit would admit.
 
+#### Unmatched names given by URL and the `method` label
+
+A request that matches no api in the spec is labelled `Default-` and the name it gave. A REST
+request matches no api when the spec does not list its path under its verb: a GET to an api the
+spec serves over POST, or a path the spec does not list. A REST request names its api by URL, as
+relay_end's `method` reads names (MAG-5258, rulebook Part I R-D), so each value in such a name is
+replaced by `{}`: a segment of digits, a `0x` hex value, and any segment of **16 or more
+characters** that the chain's spec does not name as a literal segment of one of its REST paths. A
+REST name is one path, never a batch, whatever it holds (`&` included), and is never counted in
+`smartrouter_batch_size`.
+
+So an address, a hash or an id of 16 or more characters never becomes a label value. A route word
+the spec names stays, so two unmatched requests that name two of the spec's apis keep two rows. Two
+methods the spec does not list share a row when they differ only in a segment of 16 or more
+characters. A shorter segment is kept unless it is digits or `0x` hex: 16 is the rule's threshold
+(relay_end withholds such a name whole).
+
+```
+Default-/v1/accounts/TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t/transactions   →   method="Default-/v1/accounts/{}/transactions"
+Default-/wallet/getdelegatedresourceaccountindexv2                      →   method="Default-/wallet/getdelegatedresourceaccountindexv2"   (a GET; TRX's spec names it under POST)
+Default-/wallet/getsomethingnospecnames                                  →   method="Default-/wallet/{}"
+Default-/v1/accounts/TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t&x/transactions  →   method="Default-/v1/accounts/{}/transactions"   (not a batch)
+```
+
+Every other interface keeps the earlier rule: a JSON-RPC method, a GraphQL root field, a gRPC
+method, and every Tendermint RPC method. A Tendermint URI GET names its method by URL too, but the
+Tendermint parser gives an unlisted method the same name whether a URI or a JSON-RPC body named it
+(`Default-unlisted_method/x`, `Default-dump_consensus_state_v2`), and that name is also the reply's
+`router-user-request-type` and the usage record's `api_method`, so it is left as main writes it and
+labelled by main's rule. A Tendermint or JSON-RPC batch keeps its `batch:` signature, a body batch
+whose first method is written as a path (`Default-/x&status&abci_info`) included. An unmatched gRPC method is
+labelled by its own path (`Default-/pkg.v1.Service/Method`), and there, as for a JSON-RPC method a
+caller wrote as a path, a segment is a value only when it is digits, `0x` hex, or 43 or more of an
+address's or hash's characters with a digit, so a service name stays.
+
+A chain may register at most **32** distinct `Default-` shapes; the rest land in
+`method="Default-other"`. The rules are in
+[`url_method_label.go`](../protocol/metrics/url_method_label.go) and
+[`default_method_label.go`](../protocol/metrics/default_method_label.go).
+
 #### Extensions no node offers
 
 A caller can ask for an extension (`archive`, …) with the `router-extension` request header. When no
@@ -530,6 +597,17 @@ node on the router offers it, the request is still served without it and the rep
 | Metric | Type | Labels | Description |
 | --- | --- | --- | --- |
 | `smartrouter_extension_unavailable_total` | Counter | `spec`, `apiInterface`, `extension` | Requests served without an extension the caller asked for, once per request per such extension — the same replies that carry `Router-Extension-Unavailable`, except for an extension a write does not take, which that header also names. Never counts an extension the router adds on its own (`archive` for a deep `eth_call`). `extension` is bounded by the spec: only names the spec defines as extensions (plus `websocket`) can be recorded, so arbitrary caller values do not create series. Non-zero means callers depend on an extension this deployment has no node for. |
+
+#### gRPC requests whose block went unread
+
+The router reads a gRPC request's block with the method's definition, inside the parser, before
+an upstream is chosen. When it holds none, the request is still served, but the block it names is
+not read: it takes its method's default block from the spec's parse directive (often the latest),
+or no block when the method has none, as any request whose block cannot be read does.
+
+| Metric | Type | Labels | Description |
+| --- | --- | --- | --- |
+| `smartrouter_grpc_request_block_unread_total` | Counter | `spec`, `apiInterface`, `reason` | Client gRPC requests whose block the router could not read for want of a method definition, once per request however often its block is parsed (MAG-4563). `reason` is one of three. `no_snapshot`: no reflection snapshot is held, and no upstream's attempt to take one has failed: the requests after boot until the first is taken. The warm-up sweep takes it; when the sweep keeps none, the next request starts a snapshot read and returns at once, as `no_snapshot`. `upstream_lookup_failed`: a lookup of the method failed, and so does every request for it that the snapshot then answers from its memory of that lookup, for 30 seconds, without asking again; or no snapshot is held and an upstream's last attempt to take one failed, which holds until one is taken, retries being taken included. On a url whose definitions come from a protoset (`descriptor-source: file`, or `hybrid` when the protoset lacks the method), a method the url's definitions do not describe reads `upstream_lookup_failed` too: that lookup's not-found answer is not told from a failure. `not_in_snapshot`: the snapshot does not hold the method, and the upstream's reflection answered that it does not describe it, now or within the last 30 seconds. A request whose method the snapshot holds is counted under no reason, whatever failed: its definition is not missing, and the failure stays the error line `failed to dynamicResolve`, as any other failure to read a block does. One such failure is a method that a node's newer build of a file adds after the router built the older one: the router keeps the first build of each file it built until it restarts, so it reads no block for that method meanwhile. The reason is read from the snapshot held when the request is classified; across a snapshot refresh it can reflect the newer snapshot. While the snapshot held is partial, or past its 10-minute TTL, every lookup picks the snapshot again, so another request's lookup can change it between a request's lookup and its classification, and the snapshot then held, a newer one with no memory of lookups yet or another upstream's, can give another reason, or none when it holds the method. Per chain, since no upstream has been chosen yet. Each one is logged at debug. A lookup of the method on the upstream usually counts a `failed` `reflection` operation on `rpc_endpoint_internal_operations_total`: `not_in_snapshot` does (the upstream's `NotFound` is an error), and so does `upstream_lookup_failed` when a request the session sent returned an error. A lookup whose answer could not be registered, because the node answered with a second build of a file the snapshot already holds, counts its session `success` and the request `upstream_lookup_failed`. A request can count more than one operation: a served binary request also has the connection's resolver look up the method's service in the background, which counts as an operation of its own when it asks the node. A request answered from the snapshot's memory asks the upstream nothing and counts no operation. |
 
 #### Errors
 
@@ -851,7 +929,11 @@ backoff: `--verification-retry-delay` (30s) after the pass that found it failing
 doubling for every pass in a row that still does, up to `--verification-retry-max-delay`
 (15m), plus up to 20% jitter, and never before the provider's rate-limit hold-off ends.
 That covers a provider out of the pairing (failed at boot, or demoted), a refused service
-or url, and a url on its first strike. A retry re-runs only the provider's checks that are
+or url, and a url on its first strike. It does not cover a provider out of the pairing for
+its configuration alone (MAG-5730): `config`, or `unsupported-addon` when no other url of
+the provider has a check to retry. No retry can readmit it: only a config change fixes it,
+and the router reads its config and specs once, at boot, so its series lasts until a restart.
+The full verification pass still re-checks it, as it does every configured provider. A retry re-runs only the provider's checks that are
 due, at each node url that failed them, and keeps every other verdict from the pass before:
 with `debug` and `archive` both failing, each has its own schedule, and the checks that
 pass (`chain-id` and the rest) are re-run by the epoch alone, as is a due check at a url
@@ -864,8 +946,12 @@ verified whole from 2s instead, doubling to 3m, and those passes do not push a c
 own retry back. The epoch pass counts as an attempt for every check it finds failing, so
 at the cap a check is re-run about once an epoch. A `Warning` check and an add-on name
 the spec does not define are re-checked by the epoch alone. So a series appears and
-clears within one retry of the change: 30s at first, at most 15m into a long outage.
-A retry counts a failed run only for the checks it ran.
+clears within one retry of the change: 30s at first, at most 15m into a long outage (a
+provider out for its configuration alone, above, aside).
+A retry counts a failed run only for the checks it ran. Each provider's retry runs on its
+own, at most five of a chain's at once, so one whose node holds every request delays no
+other provider's while the chain has a slot free (five such providers hold every slot until
+the check deadline); a provider has one retry in flight at a time (MAG-5727).
 
 | Condition | Meaning |
 | --- | --- |
@@ -894,7 +980,7 @@ What one count is:
 | --- | --- | --- |
 | Once per failed attempt, by the attempt's sender | The upstream did not answer (a dropped, refused or reset connection, a DNS or TLS failure, no answer within the attempt's window or the request's deadline), or answered with an error status the router does not read as the node's reply (a `429`, a `5xx`). An attempt that fails after the request ended is counted when it ends, with one exception below. An attempt the router gave up on before the request reached the node (a JSON gRPC request it could not convert; `relay_end` reads the attempt `not_sent`) is counted too. Not counted: a race loser the router cancelled; a gRPC call type the router refuses before sending; and a single-reply gRPC call the node answered as a stream, with a second reply or with none, which reached the node but which the router does not serve. | The attempt's verdict: the `error_code` `relay_end` gives the attempt (`attempts[].error_code`); `PROTOCOL_CONTEXT_DEADLINE` for one that timed out, where `relay_end` gives none; for an attempt never sent, the sender's verdict (`NODE_UNIMPLEMENTED` for want of a method or type definition, `USER_INVALID_PARAMS` for JSON the method's message does not read). It is read from the error's text and, on REST, the upstream's status, not from the body of the upstream's answer: a `503` carrying the node's `-32005` counts as `NODE_SERVICE_UNAVAILABLE`. |
 | Once per node error reply, by the results manager | The node answered with an error (a JSON-RPC error, a REST `4xx`, a gRPC status), including a not-found inside an upstream's `5xx` that the router serves as the node's answer. The results manager counts a reply when a relay processor reads it: a node error reply that arrives after the request stopped, a not-found inside a `5xx` included, is read by none and counted nowhere. | The reply's verdict. |
-| Once per REST request whose method the spec does not declare, by the REST listener, under `source="client"` | The request's HTTP method has no REST collection in the chain's spec: the listener answers `501` itself and sends nothing upstream. | `NODE_ENDPOINT_NOT_FOUND`. |
+| Once per REST request refused for its method or its path, by the REST listener, under `source="client"` | The request's HTTP method is not one its path is served with (the listener answers `405` and `Allow`, a method the web framework does not know and a method other than `GET` and `HEAD` on `/favicon.ico` included), or no method is served on its path (`400`, "This path is not served."). The listener answers itself and sends nothing upstream. Not counted: a request to a router whose spec has no enabled REST collection, the router's configuration, which is logged at error level (MAG-5255). | `USER_INVALID_REQUEST`. Before MAG-5255 the listener answered such a request `501` and counted it as `NODE_ENDPOINT_NOT_FOUND`: a query that reads that name for REST reads `USER_INVALID_REQUEST` on a router with MAG-5255. |
 | Once per failed client request, under `source="request"` | Every attempt of a client's request failed with an error the router classified, and the router answered with an error. Not for a request that ran out of time with no attempt back, nor for one answered with a node's error reply: `relay_end` has the request's `error_code` for every request. The router's own relays are not counted here, and neither is a cross-validated request: its failure is a missed quorum, which `relay_end`'s `cross_validation` fields and the cross-validation metrics report. | The verdict of the attempt the router reports, `relay_end`'s request `error_code`. |
 
-So `smartrouter_errors_total{source="client"}` (with `source=""` added on a router before v1.7.4) reads a client's failed attempts, the node error replies a relay processor read, and the REST requests refused for a method the spec does not declare, each once, and one `error_name` compares with another. Its failed attempts read beside `smartrouter_requests_failed_total`, which counts failed attempts by provider and method, the router's own relays included.
+So `smartrouter_errors_total{source="client"}` (with `source=""` added on a router before v1.7.4) reads a client's failed attempts, the node error replies a relay processor read, and the REST requests refused for their method or their path, each once, and one `error_name` compares with another. Its failed attempts read beside `smartrouter_requests_failed_total`, which counts failed attempts by provider and method, the router's own relays included.

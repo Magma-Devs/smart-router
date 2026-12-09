@@ -69,8 +69,7 @@ func (r *pairedRetryRig) session(t *testing.T, name string) *routersession.Consu
 }
 
 func (r *pairedRetryRig) pending() bool {
-	_, pending := r.inputs.retries.next()
-	return pending
+	return scheduled(r.inputs.retries)
 }
 
 // A provider that serves without the archive it declares has archive back within one
@@ -203,8 +202,7 @@ func TestVerificationRetries_ADemoteStreakAdvancesOnRetries(t *testing.T) {
 	require.Eventually(t, func() bool {
 		rpsr.mu.Lock()
 		defer rpsr.mu.Unlock()
-		_, pending := inputs.retries.next()
-		return len(rpsr.providerSessions[chainKey]) == 2 && len(rpsr.failedStaticProviders[chainKey]) == 0 && !pending
+		return len(rpsr.providerSessions[chainKey]) == 2 && len(rpsr.failedStaticProviders[chainKey]) == 0 && !scheduled(inputs.retries)
 	}, 10*time.Second, 10*time.Millisecond, "it is back on its own retries")
 }
 
@@ -321,8 +319,7 @@ func TestVerificationRetries_AProviderReadmittedDegradedStaysScheduled(t *testin
 
 	up.become(urlB, upArchive)
 	require.Eventually(t, func() bool {
-		_, pending := inputs.retries.next()
-		return !admissions.admissionFor(provider).URLRefused(1) && !pending
+		return !admissions.admissionFor(provider).URLRefused(1) && !scheduled(inputs.retries)
 	}, 10*time.Second, 10*time.Millisecond, "url B is admitted on a retry, with no epoch run")
 }
 

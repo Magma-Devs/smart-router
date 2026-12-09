@@ -12,6 +12,10 @@ var (
 	APINotSupportedError         = errors.New("api not supported")
 	SubscriptionNotFoundError    = errors.New("subscription not found")
 
+	// APIDisabledError marks a request for an api the spec switches off. The REST listener refuses
+	// it with 400 and REQUEST_REFUSED (MAG-5255).
+	APIDisabledError = errors.New("api is disabled")
+
 	// UnservedGRPCCallError marks a gRPC call the router refuses itself because it does not serve
 	// the call's shape: a client stream, a two-way stream, or a server stream the chain spec does
 	// not name as a subscription (MAG-5133). Every provider would be asked the same call, so it is
@@ -35,6 +39,16 @@ var (
 	GRPCMethodNotDescribedError = errors.New("The request was not sent: no provider asked describes this method")
 )
 
+// WriteOutcomeUnknown is the error a write ends with when no copy served it and at least one may
+// have run: the transaction may have been broadcast. A listener that states no write verdict of its
+// own reads it to answer with OUTCOME_UNKNOWN and this sentence, never with a fault of the router,
+// which a client may read as "not sent" (MAG-5255).
+type WriteOutcomeUnknown interface {
+	error
+	// WriteOutcomeUnknownMessage is the sentence the client is told.
+	WriteOutcomeUnknownMessage() string
+}
+
 // RouterSentence is an error whose sentence the router wrote for the caller: a refusal the router
 // made itself, from fixed words or from the caller's own request, or its advice after a write whose
 // outcome it cannot tell. The gRPC listener answers a failed relay whose error carries one with that
@@ -42,8 +56,9 @@ var (
 // for with one fixed sentence. When the error chain carries more than one, the outermost is the
 // one answered: the router's own words around a sentinel say more than the sentinel does
 // (WithRouterSentence). A sentence that refuses a request the caller must fix (NewCallerRefusal) is
-// answered INVALID_ARGUMENT, any other UNKNOWN. Implement it only on an error whose sentence holds
-// nothing an endpoint's dial or answer produced and no provider's name.
+// answered INVALID_ARGUMENT; any other gets the status of the router error the listener reads from
+// the failure (MAG-5131). Implement it only on an error whose sentence holds nothing an endpoint's
+// dial or answer produced and no provider's name.
 type RouterSentence interface {
 	error
 	RouterSentence() string
@@ -101,4 +116,20 @@ func WithRouterSentence(sentence string, err error) error {
 		return nil
 	}
 	return &withRouterSentence{sentence: sentence, err: err}
+}
+
+// RouterFault is implemented by an error that marks a failure of the router's own machinery, as
+// opposed to the request, the provider pool or an upstream: relay_end writes the relay's outcome as
+// router_error, and the gRPC listener answers a read that ends on one INTERNAL, with the router error
+// ROUTER_FAULT (MAG-5131).
+type RouterFault interface {
+	error
+	RouterFault()
+}
+
+// IsRouterFault reports whether err, or an error it wraps, marks a failure of the router's own
+// machinery (RouterFault).
+func IsRouterFault(err error) bool {
+	var fault RouterFault
+	return errors.As(err, &fault)
 }
