@@ -110,7 +110,17 @@ func TestJSONRPCBatchReplyMismatch(t *testing.T) {
 		{`[{"id":1,"result":1},{"id":"c","result":2}]`, true},
 		{`[{"id":1,"result":1},{"id":1,"result":1}]`, true},
 		{`[{"id":"1","result":1},{"id":"b","result":2}]`, true},
-		{`[{"id":1,"result":1},{"id":null,"error":{"code":-32600,"message":"x"}}]`, true},
+		// A null reply id is counted and not checked, as a missing one is: a node answers an element
+		// it could not read under id null (round 2).
+		{`[{"id":1,"result":1},{"id":null,"error":{"code":-32600,"message":"x"}}]`, false},
+		{`[{"id":null,"error":{"code":-32600,"message":"x"}},{"id":null,"error":{"code":-32600,"message":"y"}}]`, false},
+		{`[{"id":null,"error":{"code":-32600,"message":"x"}},{"id":null,"error":{"code":-32600,"message":"y"}},{"id":null,"result":3}]`, true},
+		// One error for the whole batch, in an array: geth's answer to a batch over its limit is one
+		// -32600 under the first call's id (rpc/handler.go respondWithBatchTooLarge). The rows read it.
+		{`[{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"batch too large"}}]`, false},
+		{`[{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"batch too large"}}]`, false},
+		{`[{"jsonrpc":"2.0","id":"b","error":{"code":-32600,"message":"batch too large"}}]`, true},
+		{`[{"jsonrpc":"2.0","id":3,"error":{"code":-32600,"message":"batch too large"}}]`, true},
 		{`[]`, true},
 		{`[{"result":1},{"result":2}]`, false},
 		{`{"id":null,"error":{"code":-32600,"message":"batch not supported"}}`, false},
@@ -125,6 +135,37 @@ func TestJSONRPCBatchReplyMismatch(t *testing.T) {
 	require.True(t, JSONRPCBatchReplyMismatch([]byte(withNotification), []byte(`[{"result":{}},{"result":{}},{"result":{}}]`)))
 	require.True(t, JSONRPCBatchReplyMismatch([]byte(withNotification), []byte(`[{"id":2,"result":1}]`)))
 	require.False(t, JSONRPCBatchReplyMismatch([]byte(`{"jsonrpc":"2.0","id":1,"method":"a"}`), []byte(`[{"id":2}]`)), "a single request is no batch")
+	// A batch with a null member (round 2): the node answers the member it cannot read under id null.
+	const withNullMember = `[{"jsonrpc":"2.0","id":1,"method":"a"},null]`
+	require.False(t, JSONRPCBatchReplyMismatch([]byte(withNullMember), []byte(`[{"id":1,"result":1},{"id":null,"error":{"code":-32600,"message":"invalid request"}}]`)))
+	// One call beside a notification is owed one reply, which may be an error: that error is the
+	// call's own, read as an element (JSONRPCBatchRefusedWhole needs two calls).
+	require.False(t, JSONRPCBatchReplyMismatch([]byte(withNotification), []byte(`[{"id":1,"error":{"code":-32602,"message":"invalid params"}}]`)))
+}
+
+// Round 2: one error in an array, answering a batch of two calls or more, is the node's answer to the
+// whole batch (geth's batch over its limit), under the first call's id or none.
+func TestJSONRPCBatchRefusedWhole(t *testing.T) {
+	const request = `[{"jsonrpc":"2.0","id":1,"method":"a"},{"jsonrpc":"2.0","id":"b","method":"b"}]`
+	code, message, whole := JSONRPCBatchRefusedWhole([]byte(request), []byte(`[{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"batch too large"}}]`))
+	require.True(t, whole)
+	require.Equal(t, -32600, code)
+	require.Equal(t, "batch too large", message)
+	_, _, whole = JSONRPCBatchRefusedWhole([]byte(request), []byte(` [{"id":null,"error":{"code":-32600,"message":"batch too large"}}]`))
+	require.True(t, whole, "under id null")
+	for _, tc := range []struct{ request, body string }{
+		{request, `[{"id":1,"result":1}]`},
+		{request, `[{"id":"b","error":{"code":-32600,"message":"batch too large"}}]`},
+		{request, `[{"id":1,"error":{"code":-32600,"message":"x"},"result":1}]`},
+		{request, `[{"id":1,"error":{"code":-32600,"message":"x"}},{"id":"b","result":2}]`},
+		{request, `{"id":null,"error":{"code":-32600,"message":"batch too large"}}`},
+		{`[{"jsonrpc":"2.0","id":1,"method":"a"}]`, `[{"id":1,"error":{"code":-32600,"message":"x"}}]`},
+		{`[{"jsonrpc":"2.0","id":1,"method":"a"},{"method":"n"}]`, `[{"id":1,"error":{"code":-32600,"message":"x"}}]`},
+		{`{"jsonrpc":"2.0","id":1,"method":"a"}`, `[{"id":1,"error":{"code":-32600,"message":"x"}}]`},
+	} {
+		_, _, whole := JSONRPCBatchRefusedWhole([]byte(tc.request), []byte(tc.body))
+		require.False(t, whole, "%s -> %s", tc.request, tc.body)
+	}
 }
 
 // Item 5: the chain's own rows, read apart from the generic table.

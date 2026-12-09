@@ -10,6 +10,7 @@ import (
 
 	"github.com/magma-Devs/smart-router/protocol/chainlibtest"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
+	"github.com/magma-Devs/smart-router/protocol/relaycore"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
 	"github.com/magma-Devs/smart-router/utils/rand"
 	"github.com/stretchr/testify/require"
@@ -70,4 +71,90 @@ func TestJSONRPCRead_AByteOrderMarkNeverReachesTheNode_MAG5248(t *testing.T) {
 			require.Zero(t, endpoints[1].ConnectionRefusals)
 		})
 	}
+}
+
+// MAG-5248 round 2, item 8: a batch with a null member. A node answers the member it cannot read
+// under id null, as JSON-RPC 2.0 asks; a null reply id is counted and not checked, as a missing one
+// is, so the reply is the batch's and no provider is blamed for it. Before, the null id read as an id
+// the batch does not carry, a reply for another batch: every provider asked took a strike.
+func TestJSONRPCReadBatch_ANullMembersReplyUnderIDNullIsNoMismatch_MAG5248(t *testing.T) {
+	rand.InitRandomSeed()
+	ctx := context.Background()
+	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	require.NoError(t, err)
+	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(ctx, "ETH1", spectypes.APIInterfaceJsonRPC, noop, nil, "../../", nil)
+	if closeServer != nil {
+		defer closeServer()
+	}
+	require.NoError(t, err)
+
+	request := []byte(`[{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]},null]`)
+	reply := `[{"jsonrpc":"2.0","id":1,"result":"0x10"},{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"invalid request"}}]`
+	_, server, endpoints := newRefusalTestServerForChain(t, "ETH1", chainParser, logs, refusalReply{http.StatusOK, reply}, refusalReply{http.StatusOK, reply})
+	result, _ := sendRefusalTestRequestBody(t, ctx, chainParser, server, request)
+	require.NotNil(t, result)
+	require.NotNil(t, result.Reply)
+	require.JSONEq(t, reply, string(result.Reply.Data), "the node's reply to the batch is served")
+	require.Zero(t, endpoints[0].ConnectionRefusals, "no provider is blamed")
+	require.Zero(t, endpoints[1].ConnectionRefusals)
+}
+
+// MAG-5248 round 2, item 8: geth answers a batch over its limit with one -32600 "batch too large"
+// under the first call's id, in an array (go-ethereum rpc/handler.go, respondWithBatchTooLarge). That
+// is one error for the whole batch, read by its own code as a single reply's is: the node refuses the
+// request (NODE_REFUSED_REQUEST, cannot serve here), and no provider is blamed. A batch is not sent
+// again by default (--disable-batch-request-retry), so the node's refusal is served; with batch
+// retries on, another provider is asked. Before, its one element read as a wrong element count,
+// NODE_MALFORMED_REPLY: the provider took a strike, and the client never got the node's reply.
+func TestJSONRPCReadBatch_GethsBatchTooLargeIsTheNodesRefusal_MAG5248(t *testing.T) {
+	rand.InitRandomSeed()
+	ctx := context.Background()
+	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	require.NoError(t, err)
+	noop := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	chainParser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(ctx, "ETH1", spectypes.APIInterfaceJsonRPC, noop, nil, "../../", nil)
+	if closeServer != nil {
+		defer closeServer()
+	}
+	require.NoError(t, err)
+
+	request := []byte(`[{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]},{"jsonrpc":"2.0","id":2,"method":"eth_chainId","params":[]}]`)
+	tooLarge := `[{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"batch too large"}}]`
+	answer := `[{"jsonrpc":"2.0","id":1,"result":"0x10"},{"jsonrpc":"2.0","id":2,"result":"0x1"}]`
+
+	t.Run("batch retries on: a peer takes the batch", func(t *testing.T) {
+		disabled := relaycore.DisableBatchRequestRetry
+		relaycore.DisableBatchRequestRetry = false
+		t.Cleanup(func() { relaycore.DisableBatchRequestRetry = disabled })
+		hits, server, endpoints := newRefusalTestServerForChain(t, "ETH1", chainParser, logs, refusalReply{http.StatusOK, tooLarge}, refusalReply{http.StatusOK, answer})
+		result, sendErr := sendRefusalTestRequestBody(t, ctx, chainParser, server, request)
+		require.NoError(t, sendErr)
+		require.JSONEq(t, answer, string(result.Reply.Data), "the peer's answer is served")
+		require.Equal(t, [2]int64{1, 1}, loadRefusalHits(hits), "the peer is asked")
+		require.Zero(t, endpoints[0].ConnectionRefusals, "the refusing node is not blamed")
+		require.Zero(t, endpoints[1].ConnectionRefusals)
+	})
+	t.Run("by default: the node's refusal is served", func(t *testing.T) {
+		require.True(t, relaycore.DisableBatchRequestRetry, "setup: batch retries are off by default")
+		hits, server, endpoints := newRefusalTestServerForChain(t, "ETH1", chainParser, logs, refusalReply{http.StatusOK, tooLarge}, refusalReply{http.StatusOK, answer})
+		result, _ := sendRefusalTestRequestBody(t, ctx, chainParser, server, request)
+		require.NotNil(t, result)
+		require.NotNil(t, result.Reply)
+		require.JSONEq(t, tooLarge, string(result.Reply.Data), "the node's refusal is served")
+		require.Equal(t, [2]int64{1, 0}, loadRefusalHits(hits), "a batch is not sent again")
+		require.Zero(t, endpoints[0].ConnectionRefusals, "the refusing node is not blamed")
+	})
+	t.Run("batch retries on: every provider refuses it", func(t *testing.T) {
+		disabled := relaycore.DisableBatchRequestRetry
+		relaycore.DisableBatchRequestRetry = false
+		t.Cleanup(func() { relaycore.DisableBatchRequestRetry = disabled })
+		_, server, endpoints := newRefusalTestServerForChain(t, "ETH1", chainParser, logs, refusalReply{http.StatusOK, tooLarge}, refusalReply{http.StatusOK, tooLarge})
+		result, _ := sendRefusalTestRequestBody(t, ctx, chainParser, server, request)
+		require.NotNil(t, result)
+		require.NotNil(t, result.Reply)
+		require.JSONEq(t, tooLarge, string(result.Reply.Data), "the node's refusal is served")
+		require.Zero(t, endpoints[0].ConnectionRefusals, "no provider is blamed")
+		require.Zero(t, endpoints[1].ConnectionRefusals)
+	})
 }
