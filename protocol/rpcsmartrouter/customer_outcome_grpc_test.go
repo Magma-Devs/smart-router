@@ -1,14 +1,22 @@
 package rpcsmartrouter
 
 import (
+	"context"
+	"net/http"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	testgrpc "google.golang.org/grpc/interop/grpc_testing"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
+	spectypes "github.com/magma-Devs/smart-router/types/spec"
+	"github.com/magma-Devs/smart-router/utils"
 )
 
 // The ticket's Expected 4 on gRPC, through the real gRPC listener: the counter counts the reply the
@@ -39,4 +47,47 @@ func TestCustomerOutcome_GRPCListenerCountsTheReplyTheClientGot(t *testing.T) {
 	require.Equal(t, 1.0, counters.sum(t, "smartrouter_requests_outcome_total", map[string]string{"outcome": string(metrics.RequestOutcomeRequestRefused)}),
 		"the binary request is not the router's refusal")
 	require.Equal(t, 2.0, counters.sum(t, "smartrouter_requests_outcome_total", nil), "each request counted once")
+}
+
+// A request a listener refuses itself and never hands to the relay is counted once, as a request
+// refused while it was parsed is: router:REQUEST_REFUSED under the unparsed method (R-C, the
+// ticket's Expected 3). Through the real gRPC listener, a call its gate refuses: a method the spec
+// switches off and a two-way stream, each answered UNIMPLEMENTED with REQUEST_REFUSED. Before, the
+// gate wrote relay_end and counted nothing.
+func TestCustomerOutcome_AGRPCCallTheGateRefusesIsCountedRefused(t *testing.T) {
+	for name, call := range map[string]func(*callShapeRouter) (metadata.MD, error){
+		"switched off": func(router *callShapeRouter) (metadata.MD, error) {
+			var trailer metadata.MD
+			_, err := testgrpc.NewTestServiceClient(router.client).EmptyCall(callCtx(t), &testgrpc.Empty{}, grpc.Trailer(&trailer))
+			return trailer, err
+		},
+		"two-way stream": func(router *callShapeRouter) (metadata.MD, error) { return twoWayStreamWaiting(t, router.client) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, addr := startCountingTestNode(t, true)
+			router := startCallShapeRouter(t, true, addr)
+			counters := newOutcomeCounters(t)
+			router.server.smartRouterEndpointMetrics = counters.manager
+			trailer, err := call(router)
+			requireRefused(t, trailer, err)
+			counters.requireCountedOnce(t, counted{outcome: string(metrics.RequestOutcomeRequestRefused), notFound: "false"})
+			require.Equal(t, 1.0, counters.sum(t, "smartrouter_requests_outcome_total", map[string]string{"method": metrics.UnparsedRequestMethod, "apiInterface": "grpc"}))
+			require.Zero(t, counters.sum(t, "smartrouter_customer_requests_total", nil), "the customer families count no request without a method")
+		})
+	}
+}
+
+// The WebSocket manager reports a frame that does not parse through ReportRejectedRelay, and
+// answers it itself with the POST handler's answer: it is counted there once, as the same request
+// over HTTP is (TestCustomerOutcome_AnUnparsedRefusalIsCountedAsUnparsed).
+func TestCustomerOutcome_AFrameTheListenerRefusesIsCountedRefused(t *testing.T) {
+	counters := newOutcomeCounters(t)
+	server := counters.on(newRelayEndServer(t, "ETH1", spectypes.APIInterfaceJsonRPC, ethJsonRPCParser(t),
+		relayEndNode{"node-a", relayEndReply(http.StatusOK, relayEndBalance, 0)}))
+	ctx := utils.WithUniqueIdentifier(context.Background(), utils.GenerateUniqueIdentifier())
+	_, parseErr := server.ParseRelay(ctx, "", "not json", "", "acme", "", nil)
+	require.Error(t, parseErr)
+	server.ReportRejectedRelay(ctx, time.Now(), "acme", parseErr)
+	counters.requireCountedOnce(t, counted{outcome: string(metrics.RequestOutcomeRequestRefused), notFound: "false"})
+	require.Equal(t, 1.0, counters.sum(t, "smartrouter_requests_outcome_total", map[string]string{"method": metrics.UnparsedRequestMethod}))
 }
