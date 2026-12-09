@@ -1477,11 +1477,15 @@ func admit(outcomes []nodeUrlOutcome, logRefusals bool) (ProviderAdmission, erro
 				)
 			}
 		}
+		// A refused url is said to fail its checks here, not to be refused: whether the
+		// refusal takes effect is the router's to decide. It keeps a url that served under
+		// a grace for its first failed pass, and writes "refusing node url" once the
+		// refusal does take effect (MAG-5731).
 		switch {
 		case failed != nil:
 			admission.refuseURL(index, failed)
 			if logRefusals {
-				utils.FormatWarning("refusing node url", outcome.nodeError(failed), utils.LogAttr("endpoint", outcome.logName()))
+				utils.FormatWarning("node url failed its checks", outcome.nodeError(failed), utils.LogAttr("endpoint", outcome.logName()))
 			}
 		case throttled != nil:
 			admission.throttleURL(index, outcome.url, throttled)
@@ -1493,7 +1497,7 @@ func admit(outcomes []nodeUrlOutcome, logRefusals bool) (ProviderAdmission, erro
 			// that does (URLRefusalRan).
 			admission.refuseURL(index, cutOff)
 			if logRefusals {
-				utils.FormatWarning("refusing node url", outcome.nodeError(cutOff), utils.LogAttr("endpoint", outcome.logName()))
+				utils.FormatWarning("node url's checks did not finish before the deadline", outcome.nodeError(cutOff), utils.LogAttr("endpoint", outcome.logName()))
 			}
 		}
 		if len(held) > 0 && !admission.URLRefused(index) {

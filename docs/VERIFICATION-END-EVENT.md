@@ -38,9 +38,21 @@ The run's own narrative lines `Validating providers` and `Provider validated suc
 written at debug. `provider validation failed — excluding from provider list` (WARN) and
 `Providers validated for api-interface` (INFO) keep their level: automation's k3d diagnostic step
 greps them. The per-url lines the checks write (`starting validation for url`, `[+] verified
-successfully`, `[-] verify failed …`, `refusing node url`, `failed verification on provider
-startup`) keep their level too: the same calls run on every re-verification, which this event does
-not report.
+successfully`, `[-] verify failed …`, `node url failed its checks`, `node url's checks did not
+finish before the deadline`, `failed verification on provider startup`) keep their level too: the
+same calls run on every re-verification, which this event does not report.
+
+The router writes two more per-url WARN lines, with the url's `endpoint` (MAG-5731):
+
+- `refusing node url`, once, when a url's refusal takes effect: at boot or on a retry of a provider
+  out of the pairing, at once; for a url that was serving, at the failed pass that ends its grace,
+  with `strike` and `of`. A url already refused is not logged again.
+- `node url failed its checks; kept under the grace`, at each failed pass the grace keeps a serving
+  url through, with `strike` and `of`.
+
+A provider refused as a whole writes no `refusing node url` line for its urls. It is reported by
+`provider validation failed — excluding from provider list` and the `node url failed its checks`
+line of each failing url.
 
 ## Fields
 
