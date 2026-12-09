@@ -37,10 +37,12 @@ import (
 // So a formula names a hash only for a body the node reads as the same transaction: a JSON field is
 // read by its key as the node reads it, never by Go's case-insensitive match, and a body the node
 // would visibly shorten or rewrite (bytes past an extrinsic's stated length, a length prefix longer
-// than it needs, a blob transaction) names none. Two rewrites are left, each needing an encoder no
+// than it needs, a blob transaction) names none. Three rewrites are left, each needing an encoder no
 // SDK is: bytes inside an extrinsic's stated length past its call, which Sidecar drops when it encodes
-// the extrinsic again, and a Tron protobuf java-tron serializes differently from how it came. A reply
-// that names the node's own hash corrects relay_end in both.
+// the extrinsic again; a compact integer inside the extrinsic written longer than it needs (a nonce, a
+// tip or a Compact call argument), which polkadot.js decodes and Sidecar submits written short; and a
+// Tron protobuf java-tron serializes differently from how it came. A reply that names the node's own
+// hash corrects relay_end in each.
 
 // restTxFormula is one submit's formula: the hash of the transaction body carries, written as the
 // chain writes it, and false when body carries none the formula can read.
@@ -358,9 +360,15 @@ func tronReplyTxID(reply []byte) string {
 // Sidecar decodes the extrinsic and submits it encoded again (api.tx, then author_submitExtrinsic), so
 // bytes past the length its SCALE prefix gives are dropped, and a prefix longer than it needs is
 // written short. A hash is named only when the prefix is in its shortest form and gives exactly the
-// bytes that follow it. Bytes inside that length past the extrinsic's call are dropped too, and
-// cannot be seen without the chain's metadata: only a malformed encoder writes them, and Sidecar's
-// reply, which names the node's own hash, corrects relay_end then.
+// bytes that follow it. Two rewrites inside that length cannot be seen without the chain's metadata,
+// and the formula then hashes bytes the node never sees:
+//   - bytes past the extrinsic's call, which Sidecar drops;
+//   - a compact integer written longer than it needs (a nonce, a tip or a Compact call argument):
+//     polkadot.js's compact decoder does not ask for the shortest form, so Sidecar submits it short.
+//
+// Only an encoder that signs one encoding and sends another writes either, and no SDK does. Sidecar's
+// reply, which names the node's own hash, corrects relay_end then. Both residuals are accepted, so
+// the formula stays (owner sign-off, 9 Dec).
 func substrateExtrinsicHash(body []byte) (string, bool) {
 	tx, found := jsonStringField(body, "tx")
 	if !found || !strings.HasPrefix(tx, "0x") {

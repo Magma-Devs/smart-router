@@ -743,6 +743,48 @@ func TestRESTWriteTxHash_SubstrateBytesPastTheCallAreAKnownResidual(t *testing.T
 	require.Equal(t, restTxPolkadotAssetHubHash, server.writeTxHash(protocolMessage, []byte(`{"hash":"`+restTxPolkadotAssetHubHash+`"}`)))
 }
 
+// The second Substrate residual: a compact integer inside the extrinsic written longer than it needs.
+// polkadot.js's compact decoder does not ask for the shortest form, so Sidecar submits the extrinsic
+// with it written short, and the node's hash is that extrinsic's; the formula, which reads only the
+// length prefix without the chain's metadata, hashes the long bytes. Here the real Polkadot Asset Hub
+// extrinsic's nonce, 19 in one byte, is written in two, its signature unchanged: an encoder that
+// signed one encoding and sent another. No SDK does, and the formula stays. The hash it names then is
+// pinned here: it is not the node's, and Sidecar's reply wins.
+func TestRESTWriteTxHash_SubstrateCompactWrittenLongIsAKnownResidual(t *testing.T) {
+	raw, err := hex.DecodeString(strings.TrimPrefix(restTxPolkadotAssetHubExtrinsic, "0x"))
+	require.NoError(t, err)
+	length, prefix, ok := scaleCompactLength(raw)
+	require.True(t, ok)
+	require.Equal(t, 2, prefix, "the case under test: a two-byte prefix, so one more byte keeps its mode")
+	// A signed extrinsic, version 4: the version byte, MultiAddress::Id and its 32 bytes, a 64-byte
+	// MultiSignature, a mortal era of two bytes, then the nonce.
+	body := raw[prefix:]
+	require.Equal(t, byte(0x84), body[0], "a signed version-4 extrinsic")
+	require.Equal(t, byte(0x00), body[1], "MultiAddress::Id")
+	require.Contains(t, []byte{0x00, 0x01}, body[34], "an Ed25519 or Sr25519 signature, 64 bytes")
+	require.NotEqual(t, byte(0x00), body[99], "a mortal era, two bytes")
+	nonceAt := 101
+	require.Equal(t, byte(19<<2), body[nonceAt], "the nonce, 19, in the compact's one-byte form")
+
+	long := binary.LittleEndian.AppendUint16(nil, uint16(length+1)<<2|1)
+	long = append(long, body[:nonceAt]...)
+	long = binary.LittleEndian.AppendUint16(long, 19<<2|1) // the same 19, in the two-byte form
+	long = append(long, body[nonceAt+1:]...)
+	longHex := "0x" + hex.EncodeToString(long)
+
+	hash, ok := restWriteTxHash("POLKADOTASSETHUB", "/transaction", []byte(restTxSidecarBody(longHex)))
+	require.True(t, ok, "the formula cannot see the nonce written long")
+	formulaOfLong := blake2b.Sum256(long)
+	require.Equal(t, "0x"+hex.EncodeToString(formulaOfLong[:]), hash, "the known wrong hash: the long bytes'")
+	require.NotEqual(t, restTxPolkadotAssetHubHash, hash, "not the hash of the extrinsic Sidecar submits")
+
+	// Sidecar's reply names the node's own hash, and it wins.
+	server := newRelayEndServer(t, "POLKADOTASSETHUB", spectypes.APIInterfaceRest, restTxParser(t, "POLKADOTASSETHUB"))
+	protocolMessage, err := server.ParseRelay(context.Background(), "/transaction", restTxSidecarBody(longHex), http.MethodPost, relayEndNoCustomerID, "", nil)
+	require.NoError(t, err)
+	require.Equal(t, restTxPolkadotAssetHubHash, server.writeTxHash(protocolMessage, []byte(`{"hash":"`+restTxPolkadotAssetHubHash+`"}`)))
+}
+
 // TestRESTWriteTxFormulasAreLavaSpecsWrites checks the REST submits that name a hash against
 // lava-specs:
 //   - every chain and path restWriteSubmits names, and every chain in cosmosRESTChains with Cosmos
