@@ -149,7 +149,9 @@ func outcomeOfFailedRelay(in relayEndInput, end *relayEnd) customerOutcome {
 		// provider asked, "cannot serve here".
 		return outcomeFailure(metrics.FailureReasonCannotServe)
 	}
-	if class, answered := bestUpstreamAnswerClass(end.attempts); answered {
+	if class, answered := bestUpstreamAnswerClass(end.attempts, func(attempt *relayEndAttempt) *common.RouterError {
+		return upstreamAnswerVerdict(in, end.chain, attempt)
+	}); answered {
 		return outcomeOfAnswer(class, nil)
 	}
 	if end.outcome == relayOutcomeNoAnswer || errors.Is(err, context.DeadlineExceeded) || len(end.attempts) > end.attempts.notSent() {
@@ -160,8 +162,9 @@ func outcomeOfFailedRelay(in relayEndInput, end *relayEnd) customerOutcome {
 
 // bestUpstreamAnswerClass is the class of the best of the error statuses upstreams answered with, in
 // Part I R-K's order (C2 > C3 > C5 and unknown > C4 > C6), which is the answer the client is shown
-// when no node answer was forwarded; answered is false when no upstream answered with one.
-func bestUpstreamAnswerClass(attempts relayEndAttempts) (best relaycore.AnswerClass, answered bool) {
+// when no node answer was forwarded; answered is false when no upstream answered with one. verdict
+// is what each attempt's answer is classified as (upstreamAnswerVerdict).
+func bestUpstreamAnswerClass(attempts relayEndAttempts, verdict func(*relayEndAttempt) *common.RouterError) (best relaycore.AnswerClass, answered bool) {
 	rank := map[relaycore.AnswerClass]int{
 		relaycore.AnswerClassRefusesUs:      0,
 		relaycore.AnswerClassThrottled:      1,
@@ -175,12 +178,35 @@ func bestUpstreamAnswerClass(attempts relayEndAttempts) (best relaycore.AnswerCl
 		if !attempt.transport || attempt.statusCode < 400 {
 			continue
 		}
-		class := relaycore.ClassOfAnswer(attempt.statusCode, attempt.routerError, common.RelayResult{})
+		class := relaycore.ClassOfAnswer(attempt.statusCode, verdict(attempt), common.RelayResult{})
 		if !answered || rank[class] > rank[best] {
 			best, answered = class, true
 		}
 	}
 	return best, answered
+}
+
+// upstreamAnswerVerdict is the verdict an upstream's error status, attempt, is counted by. On
+// JSON-RPC and Tendermint RPC it is the JSON-RPC sender's own reading of the status's body
+// (classifyDirectRPCErrorWithSpecRows: the chain's spec rows, then the table), because a well-formed
+// error in the body decides the answer's class whatever the status, and a well-formed error no row
+// matches falls back to the status (Part I, "Which decides the class: the status or the body"). The
+// attempt's own verdict cannot stand in for it: it is the status's (results manager,
+// ClassifyAttemptError), so a caller's mistake inside a 500 would count as a provider fault, against
+// Part I R-0.3. On any other interface, and for an attempt that kept no body, it is the attempt's
+// own verdict.
+func upstreamAnswerVerdict(in relayEndInput, chainID string, attempt *relayEndAttempt) *common.RouterError {
+	if len(attempt.statusBody) == 0 || in.protocolMessage == nil {
+		return attempt.routerError
+	}
+	apiInterface := apiInterfaceOfMessage(in.protocolMessage)
+	if apiInterface != spectypes.APIInterfaceJsonRPC && apiInterface != spectypes.APIInterfaceTendermintRPC {
+		return attempt.routerError
+	}
+	scope := common.ChainScopeOf(chainID)
+	classified, _ := classifyDirectRPCErrorWithSpecRows(&routersession.HTTPStatusError{StatusCode: attempt.statusCode, Body: attempt.statusBody},
+		scope, specRowsRequestOf(chainID, apiInterface, in.protocolMessage))
+	return classified
 }
 
 // refusedForTheRequest reports whether err refuses the request itself, before any provider is

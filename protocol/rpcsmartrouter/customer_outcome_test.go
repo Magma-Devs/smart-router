@@ -450,6 +450,39 @@ func TestCustomerOutcome_AnUpstreamsErrorStatusByItsClass(t *testing.T) {
 	}
 }
 
+// A well-formed JSON-RPC error inside a 5xx is decided by its row, whatever the status (Part I,
+// "Which decides the class: the status or the body"): a caller's mistake there is the caller's
+// error, not a provider fault, as endpoint health reads it (healthVerdict) and as Part I R-0.3
+// requires on the success rate. A well-formed error no row matches falls back to the status.
+func TestCustomerOutcome_ACallersMistakeInsideA5xxIsTheCallersError(t *testing.T) {
+	rand.InitRandomSeed()
+	const (
+		invalidParams = `{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"invalid argument 0: hex string has length 2, want 40 for common.Address"}}`
+		revertedCode3 = `{"jsonrpc":"2.0","id":1,"error":{"code":3,"message":"execution reverted","data":"0x"}}`
+	)
+	eth := ethJsonRPCParser(t)
+	for _, tc := range []struct {
+		name  string
+		reply string
+		body  string
+		want  counted
+	}{
+		{"-32602 under a 500", invalidParams, outcomeEthCall, counted{outcome: "caller_error", notFound: "false"}},
+		{"a revert under a 500", revertedCode3, outcomeEthCall, counted{outcome: "caller_error", notFound: "false"}},
+		// The control: a well-formed error no row matches is decided by its 500, a provider fault.
+		{"an error no row matches under a 500", outcomeNoRuleKnows, relayEndRead, counted{outcome: "failure", notFound: "false", reason: metrics.FailureReasonProviderFault}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			counters := newOutcomeCounters(t)
+			server := counters.on(newRelayEndServer(t, "ETH1", spectypes.APIInterfaceJsonRPC, eth,
+				relayEndNode{"node-a", relayEndReply(http.StatusInternalServerError, tc.reply, 0)},
+				relayEndNode{"node-b", relayEndReply(http.StatusInternalServerError, tc.reply, 0)}))
+			_, _, _ = counters.sendCounted(t, server, "", tc.body, http.MethodPost, outcomeEthWaitShort)
+			counters.requireCountedOnce(t, tc.want)
+		})
+	}
+}
+
 // The router's no-providers and no-answer replies by Avi's ruling 919-7, read the way the
 // router's own replies read them (chainlib.NotServedRouterReplyCode): NO_PROVIDERS only when the
 // request was sent to no provider; once a provider was asked, the same error is no answer.
