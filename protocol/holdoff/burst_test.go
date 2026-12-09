@@ -95,3 +95,34 @@ func TestMetrics_429sDuringAHoldoffAreCounted(t *testing.T) {
 	require.Equal(t, recorded+3, eventCount(t, "vendorPushback", eventRecorded))
 	require.Equal(t, during+28, eventCount(t, "vendorPushback", eventDuringHoldoff))
 }
+
+// A provider-wide escalation holds every url of the entry off, the urls that never answered 429
+// themselves included (HeldOff, ReadyAt). A 429 from one of those arrives while its endpoint is
+// already held off, so it is counted as during_holdoff too. What it does to the hold-off is
+// unchanged: the url had no hold-off of its own, so the 429 starts one, a recorded hold-off as
+// before (MAG-5061 item 6).
+func TestMetrics_429DuringAProviderEscalationIsCounted(t *testing.T) {
+	r, now := newTestRegistry(t0)
+	recorded := eventCount(t, "vendorEscalated", eventRecorded)
+	during := eventCount(t, "vendorEscalated", eventDuringHoldoff)
+
+	r.RecordRateLimit("vendorEscalated", "a", 0)
+	*now = t0.Add(time.Second)
+	r.RecordRateLimit("vendorEscalated", "b", 0)
+	require.True(t, r.HeldOff("vendorEscalated", "c"), "two held urls escalate to the provider entry")
+	require.Equal(t, during, eventCount(t, "vendorEscalated", eventDuringHoldoff), "neither 429 arrived during a hold-off")
+
+	*now = t0.Add(2 * time.Second)
+	r.RecordRateLimit("vendorEscalated", "c", 0)
+	require.Equal(t, during+1, eventCount(t, "vendorEscalated", eventDuringHoldoff), "c was held off by the escalation when its 429 arrived")
+	require.Equal(t, recorded+3, eventCount(t, "vendorEscalated", eventRecorded), "c's own hold-off is recorded, as before")
+	require.Equal(t, t0.Add(2*time.Second+InitialHoldoff), r.ReadyAt("vendorEscalated", "c"), "counting does not move the hold-off")
+
+	// Once an answer drops the escalation, a 429 from a url with no hold-off of its own is not one.
+	r.RecordAnswer("vendorEscalated", "a")
+	r.RecordAnswer("vendorEscalated", "b")
+	r.RecordAnswer("vendorEscalated", "c")
+	*now = t0.Add(3 * time.Second)
+	r.RecordRateLimit("vendorEscalated", "d", 0)
+	require.Equal(t, during+1, eventCount(t, "vendorEscalated", eventDuringHoldoff))
+}

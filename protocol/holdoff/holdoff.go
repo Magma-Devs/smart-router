@@ -140,8 +140,9 @@ func NewRegistryWithClock(now func() time.Time) *Registry {
 // a 429 per request already in flight, and counting each as a strike took one second of them
 // to the 30-minute cap (MAG-4386). It adds no strike and leaves the hold-off where it was —
 // the return is what is left of it — unless the upstream asked for longer than that, which
-// extends the hold-off to the ask, still without a strike. Each such 429 is counted as
-// during_holdoff on smartrouter_rate_limit_holdoffs_total, an extending one as recorded too.
+// extends the hold-off to the ask, still without a strike. Each 429 that arrives while url is held
+// off, by its own hold-off or by its provider's escalation, is counted as during_holdoff on
+// smartrouter_rate_limit_holdoffs_total; one that extends or starts a hold-off is recorded too.
 func (r *Registry) RecordRateLimit(provider, url string, retryAfter time.Duration) time.Duration {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -160,8 +161,13 @@ func (r *Registry) RecordRateLimit(provider, url string, retryAfter time.Duratio
 	}
 
 	e.lastSeen = now
-	if e.readyAt.After(now) {
+	// The url is held off when its own hold-off or its provider's escalation is still running
+	// (ReadyAt): a 429 arriving then is counted as one during a hold-off, whichever holds it. Only the
+	// url's own hold-off decides what the 429 does to it, below.
+	if e.readyAt.After(now) || ps.escalatedUntil.After(now) {
 		metricDuringHoldoff(provider)
+	}
+	if e.readyAt.After(now) {
 		if retryAfter > e.readyAt.Sub(now) {
 			if d := r.boundedWithJitterLocked(retryAfter); now.Add(d).After(e.readyAt) {
 				e.readyAt = now.Add(d)
