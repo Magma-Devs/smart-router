@@ -1086,6 +1086,31 @@ func TestChainRouterWithInternalPaths(t *testing.T) {
 				},
 			},
 			{
+				// MAG-5259: the path goes under the url's own path, its query kept after it and a
+				// trailing slash made one, as the relays' endpoint list builds it (expandInternalPaths).
+				name:               "with_internal_paths_in_spec__a_node_url_with_a_query_and_one_with_a_trailing_slash",
+				apiInterface:       apiInterface,
+				specApiCollections: internalPathSpec{paths: []string{"/X", "/Y"}}.collections(apiInterface),
+				nodeUrls: []common.NodeUrl{
+					{Url: "https://localhost:1234/gw/KEY?network=mainnet"},
+					{Url: "https://localhost:5678/gw/KEY/"},
+				},
+				expectedServicesToNodeUrls: map[string][]common.NodeUrl{
+					"||": {
+						{Url: "https://localhost:1234/gw/KEY?network=mainnet"},
+						{Url: "https://localhost:5678/gw/KEY/"},
+					},
+					"||internal-path:/X|": {
+						{Url: "https://localhost:1234/gw/KEY/X?network=mainnet", InternalPath: "/X"},
+						{Url: "https://localhost:5678/gw/KEY/X", InternalPath: "/X"},
+					},
+					"||internal-path:/Y|": {
+						{Url: "https://localhost:1234/gw/KEY/Y?network=mainnet", InternalPath: "/Y"},
+						{Url: "https://localhost:5678/gw/KEY/Y", InternalPath: "/Y"},
+					},
+				},
+			},
+			{
 				name:               "with_internal_paths_in_spec__multiple_http_node_urls_configured__covering_some_internal_paths",
 				apiInterface:       apiInterface,
 				specApiCollections: internalPathSpec{paths: []string{"/X", "/Y"}}.collections(apiInterface),

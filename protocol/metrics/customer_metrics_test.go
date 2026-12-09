@@ -171,7 +171,7 @@ func TestSetRelayMetrics_BatchMethodIsCollapsed(t *testing.T) {
 	m.SetRelayMetrics(customerRequest("acme", joinedBatchName("eth_call", "eth_call", "eth_getBalance"), true, 30), nil)
 
 	// The method label goes through the same normalization as smartrouter_requests_total.
-	want := m.normalizeMethodLabel("ETH1", joinedBatchName("eth_call", "eth_call", "eth_getBalance"))
+	want := m.normalizeBodyNamedMethodLabel("ETH1", joinedBatchName("eth_call", "eth_call", "eth_getBalance"))
 	require.NotContains(t, want, batchMethodSeparator)
 	require.Equal(t, 1.0, customerTotal(t, m, map[string]string{"customer": "acme", "method": want}))
 }

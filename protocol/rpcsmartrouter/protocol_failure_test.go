@@ -42,6 +42,9 @@ func TestIsProtocolFailure(t *testing.T) {
 		{"body is not valid JSON", jsonrpc, wire(errors.New("malformed JSON-RPC response: body is not valid JSON")), false, notExpired, false, true},
 		{"a JSON-RPC 503 is an answer", jsonrpc, wire(&routersession.HTTPStatusError{StatusCode: 503, Status: "503"}), false, notExpired, false, false},
 		{"a JSON-RPC 501 is an answer", jsonrpc, wire(&routersession.HTTPStatusError{StatusCode: 501, Status: "501"}), false, notExpired, false, false},
+		// A redirect the REST sender did not follow (MAG-5254) is the url's answer, as the sender
+		// returns it.
+		{"a REST redirect not followed is an answer", rest, common.NewRouterErrorWrapping(common.RouterErrorNodeURLRefused, routersession.ErrRedirectNotFollowed), false, notExpired, false, false},
 		{"refused before dialling", jsonrpc, fmt.Errorf("failed to build REST URL: %w", errors.New("bad path")), false, notExpired, false, false},
 		{"an HTTP request the client could not build, though the sender wraps it", jsonrpc, wire(fmt.Errorf("%w: %w", routersession.ErrBuildHTTPRequest, errors.New("invalid method"))), false, notExpired, false, false},
 		{"race loser or client hang-up", jsonrpc, wire(context.Canceled), true, notExpired, false, false},

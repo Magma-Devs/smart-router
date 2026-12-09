@@ -633,11 +633,12 @@ func (rp *RelayProcessor) GetResultsSummary() ResultsSummary {
 	hasNonRetryableNodeError := false
 	hasUnsupportedMethod := false
 	hasNodeCapabilityRefusal := false
+	restRead := rp.servesRESTRead()
 	for _, result := range nodeErrorResults {
 		if result.IsNonRetryable {
 			hasNonRetryableNodeError = true
 		}
-		if result.IsNodeCapability {
+		if refusesTheRequest(result, restRead) {
 			hasNodeCapabilityRefusal = true
 		}
 		if result.IsUnsupportedMethod {
@@ -676,6 +677,34 @@ func (rp *RelayProcessor) GetResultsSummary() ResultsSummary {
 		SlotAlreadyUsed:           slotAlreadyUsed(nodeErrorResults, protocolErrorResults),
 		NotFoundAnswers:           rp.notFoundAnswers(),
 	}
+}
+
+// servesRESTRead reports whether the request is a REST read: neither a write nor a broadcast
+// (isRESTRead, as its sender reads it).
+func (rp *RelayProcessor) servesRESTRead() bool {
+	if rp.RelayStateMachine == nil {
+		return false
+	}
+	protocolMessage := rp.RelayStateMachine.GetProtocolMessage()
+	return protocolMessage != nil && isRESTRead(protocolMessage)
+}
+
+// refusesTheRequest reports whether a node error is the node saying it does not serve this request
+// (ResultsSummary.HasNodeCapabilityRefusal), the refusal that ends a request for a method the spec
+// does not list. On a REST read (rulebook Part V row 0, MAG-5254) only a 404, 405 or 501 is one, by
+// its status, whatever a row made of the body: the node does not serve the path. Every other reply
+// asks another provider: a 401, 402 or 403 is the provider refusing the router (row 27), and any
+// other status, an unknown reply included, is not the node saying the path is not there. Anywhere
+// else, a REST broadcast included, it is a capability refusal, read by its flag.
+func refusesTheRequest(result common.RelayResult, restRead bool) bool {
+	if !restRead {
+		return result.IsNodeCapability
+	}
+	switch result.StatusCode {
+	case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
+		return true
+	}
+	return false
 }
 
 // notFoundAnswers counts the node errors that answer a single stateless read with a not-found the
