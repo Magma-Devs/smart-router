@@ -96,9 +96,11 @@ func TestRead_AFaultBodyUnderA4xxIsScoredAsAFault_MAG5248(t *testing.T) {
 				t.Run(tc.name, func(t *testing.T) {
 					registry := withFreshRelayHoldoff(t)
 					var pauseNow atomic.Bool
+					var repliesSent atomic.Int64
 					refuserKey := holdoff.ProviderKey(iface.chainID, iface.apiInterface, "refuser")
 					server, refuser, optimizer := newFirstThenReplyTestServer(t, iface.chainID, iface.apiInterface, chainParser, logs, answer, tc.reply, answer,
 						func(url string) {
+							repliesSent.Add(1)
 							if pauseNow.Load() {
 								registry.RecordRateLimit(refuserKey, url, time.Minute)
 							}
@@ -117,6 +119,7 @@ func TestRead_AFaultBodyUnderA4xxIsScoredAsAFault_MAG5248(t *testing.T) {
 					pauseNow.Store(true)
 					send(server)
 					afterSecond := settledReport(t, optimizer, "refuser")
+					require.Equal(t, int64(2), repliesSent.Load(), "the provider is asked each read, and sends the reply under test twice")
 
 					if tc.scored {
 						require.Less(t, afterFirst.availability, afterAnswer.availability, "the first fault must lower the provider's availability")
