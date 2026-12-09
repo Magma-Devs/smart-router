@@ -405,7 +405,7 @@ func TestDebugVerification_ARetryNamesItsFailureAsTheGaugeDoes(t *testing.T) {
 	require.Len(t, state.Chains, 1)
 	providers := state.Chains[0].Providers
 	require.Len(t, providers, 3)
-	failedAs := func(row verificationDebugProvider, scope, service string) []string {
+	failingChecks := func(row verificationDebugProvider, scope, service string) []string {
 		var checks []string
 		for _, f := range row.Failing {
 			if f.Scope == scope && f.Service == service {
@@ -416,13 +416,13 @@ func TestDebugVerification_ARetryNamesItsFailureAsTheGaugeDoes(t *testing.T) {
 	}
 
 	require.Equal(t, "headless", providers[0].Provider)
-	require.Equal(t, []string{chainlib.CheckLatestBlock}, failedAs(providers[0], metrics.VerificationScopeURL, ""), "the url is published as failing latest-block")
+	require.Equal(t, []string{chainlib.CheckLatestBlock}, failingChecks(providers[0], metrics.VerificationScopeURL, ""), "the url is published as failing latest-block")
 	require.Len(t, providers[0].Retries, 1)
 	require.Equal(t, "pruning", providers[0].Retries[0].Check, "its retry re-runs the check that measures from the head")
 	require.Equal(t, chainlib.CheckLatestBlock, providers[0].Retries[0].FailedAs, "and names the failure as the gauge does")
 
 	require.Equal(t, "pruned", providers[1].Provider)
-	require.Equal(t, []string{"pruning"}, failedAs(providers[1], metrics.VerificationScopeService, "archive"))
+	require.Equal(t, []string{"pruning"}, failingChecks(providers[1], metrics.VerificationScopeService, "archive"))
 	require.Len(t, providers[1].Retries, 1)
 	require.Equal(t, "pruning", providers[1].Retries[0].Check)
 	require.Equal(t, "archive", providers[1].Retries[0].Extension)
@@ -430,9 +430,44 @@ func TestDebugVerification_ARetryNamesItsFailureAsTheGaugeDoes(t *testing.T) {
 
 	require.Equal(t, "gone", providers[2].Provider)
 	require.False(t, providers[2].InPairing)
-	require.Equal(t, []string{chainlib.CheckLatestBlock}, failedAs(providers[2], metrics.VerificationScopeProvider, ""))
+	require.Equal(t, []string{chainlib.CheckLatestBlock}, failingChecks(providers[2], metrics.VerificationScopeProvider, ""))
 	require.NotEmpty(t, providers[2].Retries)
 	for _, retry := range providers[2].Retries {
 		require.Equal(t, chainlib.CheckLatestBlock, retry.FailedAs, "out of the pairing too: %s", retry.Check)
 	}
+}
+
+// A paired provider whose last pass failed, serving under the demote grace, names its retry's
+// failure from that pass, not from the admission it still serves on (MAG-5729): the registry
+// keeps the admission that passed until the grace runs out, and has no failure to name.
+func TestDebugVerification_AProviderUnderTheDemoteGraceNamesItsFailureFromTheFailedPass(t *testing.T) {
+	up := newFakeUpstreams(t)
+	graced := staticProvider("ETH1", commonlib.NodeUrl{Url: up.httpURL("/fg/a/" + upArchive)})
+	graced.Name = "graced"
+	rig := newPairedRetryRig(t, graced)
+	// Its next pass finds the head read failing: as the same provider whose node lost its head.
+	headless := staticProvider("ETH1", commonlib.NodeUrl{Url: up.httpURL("/fg/b/" + upNoHead)})
+	headless.Name = graced.Name
+	_, err := validateProviderCollections(t.Context(), headless, rig.inputs.chainParser, 20*time.Second)
+	require.Error(t, err, "setup: the pass fails the head read")
+	rig.rpsr.mu.Lock()
+	rig.inputs.noteFailure(reverifyTierStatic, graced.Name, err)
+	rig.inputs.rescheduleFailed(reverifyTierStatic, graced, nil, chainlib.ProviderAdmission{}, err, true)
+	rig.rpsr.mu.Unlock()
+	pruning := chainlib.CheckID{Name: "pruning"}
+	require.Empty(t, rig.admissions.admissionFor(graced).FailedAs(pruning), "setup: the admission it serves on failed nothing")
+
+	state := getVerificationDebugState(t, rig.rpsr)
+	require.Len(t, state.Chains, 1)
+	providers := state.Chains[0].Providers
+	require.Len(t, providers, 1)
+	require.True(t, providers[0].InPairing, "still serving, under the grace")
+	var found bool
+	for _, retry := range providers[0].Retries {
+		if retry.Check == pruning.Name && retry.Addon == "" && retry.Extension == "" {
+			found = true
+			require.Equal(t, chainlib.CheckLatestBlock, retry.FailedAs, "named from the pass that failed")
+		}
+	}
+	require.True(t, found, "its pruning check is on the schedule: %+v", providers[0].Retries)
 }
