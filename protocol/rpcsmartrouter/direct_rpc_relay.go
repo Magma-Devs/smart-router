@@ -673,6 +673,13 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 	}
 
 	statusCode := response.StatusCode
+	// A split batch's part pairs its reply with its requests on the router's ids, read here before the
+	// caller's go back on (notePairing): a request the caller sent under id null and a node's own null-id
+	// object read the same once they are.
+	var answers []int
+	if isSplitPart(ctx) {
+		answers = wire.replyAnswers(response.Body)
+	}
 	// A failed reply is already read by its status, so its ids are restored where they pair and left
 	// where they do not; a 2xx is checked below.
 	responseData := response.Body
@@ -689,6 +696,7 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 			utils.LogAttr("status", statusCode),
 			utils.LogAttr("latency", latency),
 		)
+		notePairing(ctx, responseData, answers)
 		httpErr := &routersession.HTTPStatusError{
 			StatusCode:  statusCode,
 			Status:      response.Status, // the upstream's own status line, for the client reply (MAG-4218)
@@ -756,6 +764,7 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 			responseData = answerOfOneElementBatch(responseData)
 		}
 	}
+	notePairing(ctx, responseData, answers)
 
 	// STEP 4: Check response for errors using chainMessage (with actual HTTP status). A request of
 	// notifications alone asks for no reply (wireRequest.onlyNotifications): a 2xx with an empty body is

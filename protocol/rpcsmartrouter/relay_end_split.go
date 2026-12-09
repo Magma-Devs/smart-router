@@ -1,7 +1,10 @@
 package rpcsmartrouter
 
 import (
+	"bytes"
 	"context"
+	"slices"
+	"sync"
 	"time"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
@@ -15,8 +18,57 @@ import (
 
 // relayEndHold keeps a part's relay_end instead of writing it. The part's goroutine sets end before it
 // returns, and the request reads it after waiting for both parts.
+//
+// It also keeps how each of the part's replies paired with the part's requests on the router's own
+// ids (notePairing), which the request reads to put its reply back together (partReplyObjects).
 type relayEndHold struct {
 	end *relayEnd
+
+	mu       sync.Mutex
+	pairings []replyPairing
+}
+
+// replyPairing is one reply a split part's attempt got: the body the JSON-RPC sender returned, the
+// caller's ids back on it, and the request each of its objects answers (wireRequest.replyAnswers).
+type replyPairing struct {
+	body    []byte
+	answers []int
+}
+
+// notePairing keeps, for the split part ctx belongs to, the request each object of body answers, read
+// on the router's ids before the caller's went back on (wireRequest.replyAnswers). Nothing is kept
+// outside a split part. Each attempt notes its own; the write part's copies run at once.
+func notePairing(ctx context.Context, body []byte, answers []int) {
+	hold, _ := ctx.Value(relayEndHoldKey{}).(*relayEndHold)
+	if hold == nil || answers == nil {
+		return
+	}
+	hold.mu.Lock()
+	defer hold.mu.Unlock()
+	hold.pairings = append(hold.pairings, replyPairing{body: body, answers: answers})
+}
+
+// answersFor is how body, the reply a part ended with, paired with the part's requests: the noted
+// pairing of an attempt that returned these very bytes. nil when none did (a cached reply, a reply
+// the router built or encoded again) or when two attempts returned these bytes paired differently: the
+// reply is then paired by the caller's ids alone.
+func (hold *relayEndHold) answersFor(body []byte) []int {
+	if hold == nil {
+		return nil
+	}
+	hold.mu.Lock()
+	defer hold.mu.Unlock()
+	var answers []int
+	for _, pairing := range hold.pairings {
+		if !bytes.Equal(pairing.body, body) {
+			continue
+		}
+		if answers != nil && !slices.Equal(answers, pairing.answers) {
+			return nil
+		}
+		answers = pairing.answers
+	}
+	return answers
 }
 
 type relayEndHoldKey struct{}

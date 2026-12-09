@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -512,6 +513,53 @@ func (r *wireRequest) byRequestOrder(reply, trimmed []byte, offset int, byWire m
 	}
 	out = append(out, ']')
 	return append(out, reply[offset+len(trimmed):]...), true
+}
+
+// replyAnswers is the request each object of reply, the node's answer before the caller's ids go back
+// on it, answers, read on the router's own ids: one entry per object, in the order restoreCallerIDs
+// leaves them, the index of the request whose router id the object carries, or -1 for an object that
+// carries none (no id, null, an id the router did not send, or one an earlier object already
+// answered). Once the caller's ids are back, a request the caller sent under id null and a node's own
+// null-id object (a request it could not read) carry the same id; only this tells them apart, so a
+// split batch's part pairs its reply by it (partReplyObjects). nil for a reply that is not a JSON
+// object or array, or a request the router sent no id for.
+func (r *wireRequest) replyAnswers(reply []byte) []int {
+	if r == nil || r.ids == 0 {
+		return nil
+	}
+	trimmed, _ := trimmedJSON(reply)
+	if len(trimmed) == 0 || (trimmed[0] != '{' && trimmed[0] != '[') {
+		return nil
+	}
+	parsed := gjson.ParseBytes(trimmed)
+	members := []gjson.Result{parsed}
+	if parsed.IsArray() {
+		members = arrayMembers(parsed)
+	}
+	byWire := r.byWire()
+	answers := make([]int, len(members))
+	answered := make(map[int]bool, len(members))
+	for k, member := range members {
+		answers[k] = -1
+		value, _, _, found := objectID(member)
+		if !found {
+			continue
+		}
+		index, known := r.wireIndex(value, byWire)
+		if !known || answered[index] {
+			continue
+		}
+		if !r.batch && !namesWireID(value, r.elements[0].wire) {
+			continue
+		}
+		answers[k], answered[index] = index, true
+	}
+	// restoreArray puts a reply that pairs whole in the batch's order when the batch repeats a caller id
+	// (byRequestOrder): every object under a router id, one per request with an id.
+	if parsed.IsArray() && r.repeatedCallerID && len(answered) == len(members) && len(members) == r.ids {
+		sort.Ints(answers)
+	}
+	return answers
 }
 
 // wireIndex is the request a reply's id names, by the router's ids in byWire.

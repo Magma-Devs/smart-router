@@ -170,6 +170,8 @@ type partOutcome struct {
 	// relayEnd is the part's relay_end, held instead of written (relayEndHold): the request writes one
 	// for both parts (splitRelayEnd).
 	relayEnd *relayEnd
+	// hold is the part's relayEndHold, which also keeps how its replies paired on the router's ids.
+	hold *relayEndHold
 }
 
 // sendWriteBatchSplit relays split's reads and writes at once, each as a request of its own, and
@@ -191,7 +193,7 @@ func (rpcss *RPCSmartRouterServer) sendWriteBatchSplit(ctx context.Context, anal
 		}
 		partCtx, hold := withRelayEndHold(ctx)
 		result, err := rpcss.SendParsedRelay(partCtx, partAnalytics, part.message)
-		return partOutcome{result: result, err: err, analytics: partAnalytics, relayEnd: hold.end}
+		return partOutcome{result: result, err: err, analytics: partAnalytics, relayEnd: hold.end, hold: hold}
 	}
 	var reads, writes partOutcome
 	var wg sync.WaitGroup
@@ -321,7 +323,8 @@ func (rpcss *RPCSmartRouterServer) fillPartObjects(ctx context.Context, objects 
 		elements[i] = split.elements[position]
 	}
 	status := partReplyStatus(outcome)
-	replies, unnamed := partReplyObjects(partReplyBody(outcome), status, elements, split.elements)
+	body := partReplyBody(outcome)
+	replies, unnamed := partReplyObjects(body, status, elements, split.elements, outcome.hold.answersFor(body))
 	routers := map[int]string{}
 	guid := requestGUID(ctx)
 	for i, position := range part.positions {
@@ -573,14 +576,16 @@ func partReplyStatus(outcome partOutcome) int {
 //
 // An object answers the request whose id it carries, and no other (Part I R-O: "Every element is a
 // node's own element, untouched"), whether the reply is an array or a single object, and whether the
-// part went as one request or as a batch. The JSON-RPC sender wrote each request's own id back onto
-// its object (restoreCallerIDs), so a request's id is matched as the caller wrote it. Each object
-// answers the first request not yet answered that has its id: the sender paired the reply by its own
-// ids, which are distinct, and put a reply to a part that repeats an id in the part's order
-// (byRequestOrder), so two reads under the same id each get their own answer. That holds for a
-// request the caller sent under id null too: the node answered it under the router's id, and the
-// sender wrote the caller's null back, so an object under null answers a request with id null first
-// (answerByID). An object under an id no request of the part has, which the sender already failed as
+// part went as one request or as a batch. The id it carries is the router's: answers, how the sender
+// paired the reply on the router's own ids before it wrote the caller's back (notePairing), names the
+// request each object answers, in the reply's order. A request the caller sent under id null is
+// answered by the object the node sent under that request's router id, never by a node's own null-id
+// object (a request it could not read): the two read the same once the caller's null is back on the
+// first. When answers is nil (a cached reply, one the router built or encoded again), each object
+// answers the first request not yet answered that has its id as the caller wrote it (answerByID), null
+// included: the sender put a reply to a part that repeats an id in the part's order (byRequestOrder),
+// so two reads under the same id each get their own answer. An object under an id no request of the
+// part has, which the sender already failed as
 // the provider's (C5), answers none, with one exception: a part of one read, which no other provider
 // answered, gets that object as it came, under its own id (Part IV §3.7: the node's reply reaches the
 // client, as it does for a read that is not split). It is not put under the read's id: it may be the
@@ -612,21 +617,13 @@ func partReplyStatus(outcome partOutcome) int {
 // router's NODE_REPLY_UNFRAMED element". Such a write gets the router's object for its verdict
 // (unansweredWriteVerdict, partFallbackObject), and unnamed, the object that names no request, is
 // returned for that verdict.
-func partReplyObjects(body []byte, status int, elements, batch []chainlib.BatchElement) (objects [][]byte, unnamed []byte) {
+func partReplyObjects(body []byte, status int, elements, batch []chainlib.BatchElement, answers []int) (objects [][]byte, unnamed []byte) {
 	objects = make([][]byte, len(elements))
 	trimmed, _ := trimmedJSON(body)
 	if len(trimmed) == 0 || !json.Valid(trimmed) {
 		return objects, nil
 	}
 	parsed := gjson.ParseBytes(trimmed)
-	if (status < http.StatusOK || status >= http.StatusMultipleChoices) && parsed.IsObject() &&
-		parsed.Get("error").IsObject() && rpcInterfaceMessages.IsJsonrpcReply(trimmed) {
-		if id, _, _, found := objectID(parsed); !found || !answerByID(objects, elements, id, trimmed) {
-			unnamed = trimmed
-		}
-		fillUnanswered(objects, elements, trimmed, true)
-		return objects, unnamed
-	}
 	var candidates []gjson.Result
 	switch {
 	case parsed.IsArray():
@@ -634,17 +631,39 @@ func partReplyObjects(body []byte, status int, elements, batch []chainlib.BatchE
 	case parsed.IsObject():
 		candidates = []gjson.Result{parsed}
 	}
+	if len(answers) != len(candidates) {
+		answers = nil
+	}
+	// answer puts the k-th object at the request it answers, and reports whether one took it.
+	answer := func(k int, id gjson.Result, found bool, raw []byte) bool {
+		if answers == nil {
+			return found && answerByID(objects, elements, id, raw)
+		}
+		if at := answers[k]; at >= 0 && at < len(elements) && objects[at] == nil && elements[at].ID != nil {
+			objects[at] = raw
+			return true
+		}
+		return false
+	}
+	if (status < http.StatusOK || status >= http.StatusMultipleChoices) && parsed.IsObject() &&
+		parsed.Get("error").IsObject() && rpcInterfaceMessages.IsJsonrpcReply(trimmed) {
+		if id, _, _, found := objectID(parsed); !answer(0, id, found, trimmed) {
+			unnamed = trimmed
+		}
+		fillUnanswered(objects, elements, trimmed, true)
+		return objects, unnamed
+	}
 	// unnamed is the first JSON-RPC object with no id, or a null one no request took.
 	unnamedIsError := false
 	var foreign []byte // the first JSON-RPC object under an id no request of the part has
 	var foreignID gjson.Result
-	for _, member := range candidates {
+	for k, member := range candidates {
 		raw := []byte(member.Raw)
 		if !rpcInterfaceMessages.IsJsonrpcReply(raw) {
 			continue
 		}
 		id, _, _, found := objectID(member)
-		if found && answerByID(objects, elements, id, raw) {
+		if answer(k, id, found, raw) {
 			continue
 		}
 		switch {

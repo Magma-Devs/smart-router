@@ -249,3 +249,44 @@ func TestAnswerOfOneElementBatch_TheArraysOneElementIsTheAnswer(t *testing.T) {
 	require.Equal(t, &reply[1], &answer[0], "the answer is the reply's own bytes, not a copy")
 	require.Zero(t, testing.AllocsPerRun(20, func() { _ = answerOfOneElementBatch(reply) }), "the reply is read without a copy")
 }
+
+// replyAnswers reads which request each object of a reply answers on the router's own ids, before the
+// caller's go back on: an object under no id, null, an id the router did not send or one already
+// answered answers none (-1). A reply that pairs whole with a batch that repeats a caller id is read in
+// the batch's order, as restoreCallerIDs puts it.
+func TestReplyAnswers_EachObjectIsReadOnTheRoutersIDs(t *testing.T) {
+	ids := func(wire *wireRequest) []string {
+		var out []string
+		for _, element := range wire.elements {
+			out = append(out, element.wire)
+		}
+		return out
+	}
+	batch := withWireIDs([]byte(`[{"id":null,"method":"a"},{"id":"b","method":"b"}]`))
+	w := ids(batch)
+	for _, tc := range []struct {
+		name, reply string
+		want        []int
+	}{
+		{"in any order", `[{"id":` + w[1] + `},{"id":` + w[0] + `}]`, []int{1, 0}},
+		{"a node's own null beside an answer", `[{"id":null,"error":{}},{"id":` + w[0] + `}]`, []int{-1, 0}},
+		{"no id, a foreign id, an id answered twice", `[{"result":1},{"id":999999},{"id":` + w[1] + `},{"id":` + w[1] + `}]`, []int{-1, -1, 1, -1}},
+		{"one object answering the batch", `{"id":` + w[1] + `,"result":1}`, []int{1}},
+		{"one object under null", `{"id":null,"error":{}}`, []int{-1}},
+		{"an id written as a string", `[{"id":"` + w[0] + `"}]`, []int{0}},
+		{"not JSON-RPC", `upstream down`, nil},
+	} {
+		require.Equal(t, tc.want, batch.replyAnswers([]byte(tc.reply)), tc.name)
+	}
+
+	repeated := withWireIDs([]byte(`[{"id":1,"method":"a"},{"id":1,"method":"b"}]`))
+	r := ids(repeated)
+	require.Equal(t, []int{0, 1}, repeated.replyAnswers([]byte(`[{"id":`+r[1]+`},{"id":`+r[0]+`}]`)),
+		"a reply that pairs whole with a batch that repeats an id is put in the batch's order")
+	require.Equal(t, []int{1, -1}, repeated.replyAnswers([]byte(`[{"id":`+r[1]+`},{"id":null}]`)), "and one that does not pair whole is not")
+
+	single := withWireIDs([]byte(`{"id":null,"method":"a"}`))
+	require.Equal(t, []int{0}, single.replyAnswers([]byte(`{"id":`+ids(single)[0]+`}`)))
+	require.Equal(t, []int{-1}, single.replyAnswers([]byte(`{"id":null}`)), "the node's own null is not the caller's")
+	require.Nil(t, withWireIDs([]byte(`{"method":"a"}`)).replyAnswers([]byte(`{"id":null}`)), "a notification has no id to read")
+}
