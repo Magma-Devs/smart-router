@@ -156,6 +156,52 @@ func TestRH_ALongerRetryAfterDuringAnEscalationExtendsThePause(t *testing.T) {
 	require.Equal(t, InitialHoldoff, r.RecordRateLimit("vendorEscalatedRA", "c", 0))
 }
 
+// Retry-After stays the url's floor inside an escalation (MAG-5061 round 4): a 429 whose ask is shorter
+// than the escalation is suppressed and recorded nothing, but it moves the url's own hold-off to the ask.
+// A sibling's answer drops the escalation (RecordAnswer), and the url stays held to the vendor's wait,
+// as on main. Whether the url had a shorter hold-off of its own or none, it is held to the ask, with no
+// strike: the next 429 past the ask is the url's next step, not a doubling for the suppressed one.
+func TestRH_ARetryAfterInsideAnEscalationStaysTheURLsFloorAfterItClears(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		ownFirst bool // c took a 30 s hold-off of its own before the escalation
+		next     time.Duration
+	}{
+		{"no hold-off of its own", false, InitialHoldoff},
+		{"a shorter hold-off of its own", true, 2 * InitialHoldoff},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			provider := "vendorFloor/" + tc.name
+			r, now := newTestRegistry(t0)
+			if tc.ownFirst {
+				require.Equal(t, InitialHoldoff, r.RecordRateLimit(provider, "c", 0))
+			}
+			r.RecordRateLimit(provider, "a", 5*time.Minute)
+			r.RecordRateLimit(provider, "b", 5*time.Minute)
+			require.True(t, r.HeldOff(provider, "c"))
+			recorded := eventCount(t, provider, eventRecorded)
+			suppressed := eventCount(t, provider, eventSuppressed)
+
+			*now = t0.Add(time.Second)
+			require.Equal(t, 5*time.Minute-time.Second, r.RecordRateLimit(provider, "c", 2*time.Minute), "the escalation is the longer pause")
+			require.Equal(t, suppressed+1, eventCount(t, provider, eventSuppressed))
+			require.Equal(t, recorded, eventCount(t, provider, eventRecorded), "the ask does not extend the pause")
+
+			*now = t0.Add(2 * time.Second)
+			r.RecordAnswer(provider, "b") // drops the escalation
+			*now = t0.Add(10 * time.Second)
+			require.True(t, r.HeldOff(provider, "c"), "held to the vendor's ask after the escalation cleared")
+			require.Equal(t, t0.Add(time.Second+2*time.Minute), r.ReadyAt(provider, "c"))
+
+			// a answers too, so c's next 429 meets no second held url and no new escalation.
+			r.RecordAnswer(provider, "a")
+			*now = t0.Add(time.Second + 2*time.Minute + time.Second)
+			require.False(t, r.HeldOff(provider, "c"))
+			require.Equal(t, tc.next, r.RecordRateLimit(provider, "c", 0), "the suppressed 429 added no strike")
+		})
+	}
+}
+
 // Part I R-H's acceptance case: "Given a provider answers 28 × 429 within one second, When the router
 // records them, Then one 30 s pause, no strike; smartrouter_rate_limit_holdoffs_total{event="recorded"}
 // +1, {event="suppressed"} +27". The registry has no strike event (the rulebook's {event="strike"} +0 is

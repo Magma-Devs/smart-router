@@ -27,7 +27,10 @@ another registry, and tests use `NewRegistry` or the jitter-free `NewRegistryWit
   provider entry's escalation — adds no strike and leaves the hold-off where it is
   (`RecordRateLimit` returns what is left of it), unless its Retry-After asks for longer,
   which extends the hold-off to the ask, still without a strike (Part I R-H). A URL held
-  only by the escalation no longer gets a strike and a hold-off of its own (MAG-5061). A
+  only by the escalation no longer gets a strike and a hold-off of its own (MAG-5061), but
+  Retry-After stays its floor: an ask shorter than the escalation still moves the URL's own
+  hold-off to it, so when a sibling's answer drops the escalation the URL stays held to the
+  vendor's wait. Only an ask past the whole pause extends it and is `recorded`. A
   vendor's per-second quota answers a burst with one 429 per request already in flight;
   counted one strike each, seven 429s inside one second took a 30s hold-off to
   the 30m cap (MAG-4386: QuickNode, 28 real 429s in about 2s, 31-35 min). The

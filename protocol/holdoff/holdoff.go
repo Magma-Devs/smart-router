@@ -170,16 +170,24 @@ func (r *Registry) RecordRateLimit(provider, url string, retryAfter time.Duratio
 	// One exception: a Retry-After longer than the remaining pause extends the pause to it, bounded
 	// at 1 h." That holds when only the escalation pauses url, too: main gave such a url a strike
 	// and a hold-off of its own (MAG-5061).
+	//
+	// Retry-After is still the url's floor (the package's rule): a Retry-After longer than what is
+	// left of the url's OWN hold-off moves that hold-off to it, no strike and no doubling, even when
+	// the escalation runs longer still. An answer from a sibling drops the escalation (RecordAnswer),
+	// and the url must then stay held to the vendor's ask, as on main. Only an ask past the whole
+	// pause extends it, and only that is recorded.
 	pauseEnd := e.readyAt
 	if ps.escalatedUntil.After(pauseEnd) {
 		pauseEnd = ps.escalatedUntil
 	}
 	if pauseEnd.After(now) {
 		metricSuppressed(provider)
-		if retryAfter > pauseEnd.Sub(now) {
-			if d := r.boundedWithJitterLocked(retryAfter); now.Add(d).After(pauseEnd) {
+		if retryAfter > e.readyAt.Sub(now) {
+			if d := r.boundedWithJitterLocked(retryAfter); now.Add(d).After(e.readyAt) {
 				e.readyAt = now.Add(d)
-				metricRecorded(provider, d)
+				if e.readyAt.After(pauseEnd) {
+					metricRecorded(provider, d)
+				}
 			}
 		}
 	} else {
