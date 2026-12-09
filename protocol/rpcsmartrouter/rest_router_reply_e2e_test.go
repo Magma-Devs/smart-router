@@ -218,7 +218,7 @@ func relayEndOf(guid string) map[string]any {
 }
 
 // MAG-5255: REST answers a router-providers-block that names every provider with 400 REQUEST_REFUSED
-// (Avi's ruling), and its relay_end names the caller's error. MAG-5247: JSON-RPC and Tendermint RPC
+// (#919's merged behaviour), and its relay_end names the caller's error. MAG-5247: JSON-RPC and Tendermint RPC
 // answer it PROVIDER_UNAVAILABLE at the pin's status, 500 (Part I R-C, R-Q: "lava-providers-block
 // blocks every provider the request could be sent to ... PROVIDER_UNAVAILABLE"), and relay_end names
 // that. GraphQL answers it as before, word for word: the mark the session manager puts on the empty

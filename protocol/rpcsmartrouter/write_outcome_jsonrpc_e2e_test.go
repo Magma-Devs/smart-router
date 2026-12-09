@@ -826,9 +826,11 @@ func TestJSONRPCWrite_ANodesJSONRPCReplyIsForwardedAsToday(t *testing.T) {
 // "lava-providers-block blocks every provider the request could be sent to ... PROVIDER_UNAVAILABLE
 // (not_sent on a write)". A block of every provider is no refused request: a write gets the router's
 // not-sent write reply, HTTP 200 (Part IV section 4), with PROVIDER_UNAVAILABLE; a read gets the
-// router's PROVIDER_UNAVAILABLE at the pin's status, 500. relay_end names PROVIDER_UNAVAILABLE and
-// records the status the client got. Round 2 gave the write NO_PROVIDERS and round 3 refused the read
-// with 400 REQUEST_REFUSED (2b r3); REST still refuses both (400, Avi's ruling on ticket 5255).
+// router's PROVIDER_UNAVAILABLE at the pin's status, 500. relay_end names PROTOCOL_PROVIDER_UNAVAILABLE,
+// as for the pinned case, records the status the client got, and the outcome rejected_before_dispatch:
+// the caller's own block counts against neither a provider nor the router (Part I R-0.3). Round 2 gave
+// the write NO_PROVIDERS and round 3 refused the read with 400 REQUEST_REFUSED (2b r3); REST still
+// refuses both (400, #919's merged behaviour for ticket 5255).
 //
 // No copy leaves. A write pinned to a provider name the router does not have stays a 400
 // REQUEST_REFUSED that states not_sent (chainlib's TestJSONRPCFailedRelayReply_ARefusedWriteStatesNotSent).
@@ -858,6 +860,8 @@ func TestJSONRPCWrite_ABlockOfEveryProviderGetsTheNotSentWriteReply(t *testing.T
 			require.Len(t, lines, 1)
 			require.Equal(t, common.RouterErrorProviderUnavailable.Name, gjson.Get(lines[0], "error_code").String(), lines[0])
 			require.EqualValues(t, http.StatusOK, gjson.Get(lines[0], "status").Int(), lines[0])
+			require.Equal(t, relayOutcomeRejectedBeforeDispatch, gjson.Get(lines[0], "outcome").String(), "neither the router's fault nor a provider's: %s", lines[0])
+			require.Empty(t, gjson.Get(lines[0], "attempts").Array(), "no provider was asked: %s", lines[0])
 		})
 	}
 	for _, iface := range failedReplyInterfaces() {
@@ -880,6 +884,8 @@ func TestJSONRPCWrite_ABlockOfEveryProviderGetsTheNotSentWriteReply(t *testing.T
 			require.Len(t, lines, 1)
 			require.Equal(t, common.RouterErrorProviderUnavailable.Name, gjson.Get(lines[0], "error_code").String(), lines[0])
 			require.EqualValues(t, http.StatusInternalServerError, gjson.Get(lines[0], "status").Int(), lines[0])
+			require.Equal(t, relayOutcomeRejectedBeforeDispatch, gjson.Get(lines[0], "outcome").String(), "neither the router's fault nor a provider's: %s", lines[0])
+			require.Empty(t, gjson.Get(lines[0], "attempts").Array(), "no provider was asked: %s", lines[0])
 		})
 	}
 }

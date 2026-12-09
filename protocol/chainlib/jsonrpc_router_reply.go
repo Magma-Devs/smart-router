@@ -74,8 +74,10 @@ import (
 // R-Q read it as a provider that cannot be asked, PROVIDER_UNAVAILABLE, not_sent on a write (Part I,
 // "lava-providers-block blocks every provider the request could be sent to ... PROVIDER_UNAVAILABLE
 // (not_sent on a write)"). A write gets the router's 200 not-sent write reply, which the write path
-// builds with this code; a read gets this row's reply. REST answers the block with 400
-// REQUEST_REFUSED instead, by Avi's ruling on ticket 5255 (#919).
+// builds with this code; a read gets this row's reply, at the status the pin's PROVIDER_UNAVAILABLE
+// gets, [3]: R-C names no status for it, and its list of statuses (400, 405, 429, 503, 504, 502, 500)
+// has no row for it. REST answers the block with 400 REQUEST_REFUSED instead: that is #919's merged
+// behaviour (ticket 5255), not one of the questions Avi decided on it, and it differs from R-C.
 //
 // Every other reply of the router's own, one that answers a request it relayed, answers each
 // request of a batch that has an id, under that id, in the batch's order (jsonRPCReplyTo). A

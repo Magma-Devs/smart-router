@@ -567,12 +567,19 @@ func (rpcss *RPCSmartRouterServer) buildRelayEnd(ctx context.Context, in relayEn
 		}
 		end.errorCode = relayEndErrorCode(cause, in.result, end.attempts)
 		// A request whose own router-providers-block emptied the pool: REST refuses it (400
-		// REQUEST_REFUSED, ticket 5255, Avi's ruling), so its line names the caller's error, as the
-		// reply does. JSON-RPC and Tendermint RPC answer it PROVIDER_UNAVAILABLE, a read at the pin's
-		// status and a write with the router's 200 not-sent write reply (Part I R-C, R-Q: "lava-
-		// providers-block blocks every provider the request could be sent to ... PROVIDER_UNAVAILABLE
-		// (not_sent on a write)"; MAG-5247), and the line names that. The other interfaces still answer
-		// it as a router with no provider.
+		// REQUEST_REFUSED, #919's merged behaviour for ticket 5255), so its line names the caller's
+		// error, as the reply does. JSON-RPC and Tendermint RPC answer it PROVIDER_UNAVAILABLE, a read
+		// at the pin's status and a write with the router's 200 not-sent write reply (Part I R-C, R-Q:
+		// "lava-providers-block blocks every provider the request could be sent to ...
+		// PROVIDER_UNAVAILABLE (not_sent on a write)"; MAG-5247), and the line names the code the
+		// pinned case names, PROTOCOL_PROVIDER_UNAVAILABLE. The other interfaces still answer it as a
+		// router with no provider.
+		//
+		// It counts against neither a provider nor the router (Part I R-0.3's rule for the caller's own
+		// doing): no provider was asked, so no attempt is scored or counted against one, and it is no
+		// RouterFault, so the outcome is rejected_before_dispatch, never router_error (the switch
+		// above). The code's registry category only judges an endpoint's attempt (error_mapper.go), and
+		// this request made none.
 		if errors.Is(cause, routersession.ProvidersBlockedByCallerError) {
 			switch end.apiInterface {
 			case spectypes.APIInterfaceRest:
