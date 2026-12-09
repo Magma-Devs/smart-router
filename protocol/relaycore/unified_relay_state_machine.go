@@ -641,10 +641,10 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 						stillInFlight := sm.usedProviders.CurrentlyUsed()
 						sm.recordStopReason("AllProvidersExhausted")
 						// Once per request, not once per window. The ticker keeps asking for a hedge
-						// while an attempt is in flight, and every ask lands here, so an unconditional
-						// WARNING produced one identical line per window for the whole request.
-						// Repeats carry no new information: the same pool is still empty for the same
-						// reason. The trace keeps them available when debugging a single relay.
+						// while an attempt is in flight, and every ask lands here; repeats carry no new
+						// information, so they are trace. The first is debug: the request's relay_end
+						// records the stop as stop_reason AllProvidersExhausted, and the fleet Loki
+						// counts it from there (smartrouter_relay_errors).
 						if sm.pairingEmptyWarned {
 							utils.FormatTrace("[StateMachine] circuit breaker: pool still empty",
 								utils.LogAttr("GUID", sm.ctx),
@@ -652,8 +652,7 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 							)
 						} else {
 							sm.pairingEmptyWarned = true
-							utils.FormatWarning("Circuit breaker: all providers exhausted, stopping new attempts — relays already in flight may still answer",
-								nil,
+							utils.FormatDebug("Circuit breaker: all providers exhausted, stopping new attempts — relays already in flight may still answer",
 								utils.LogAttr("GUID", sm.ctx),
 								utils.LogAttr("batchNumber", sm.usedProviders.BatchNumber()),
 								utils.LogAttr("stillInFlight", stillInFlight),
@@ -698,15 +697,9 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 				}
 
 				output := sm.decideAfterResults()
-				// A retry is the exceptional path — the common case is a single attempt that
-				// stops — and it is the one an operator needs in order to explain a slow or
-				// multi-provider relay from production INFO logs. Log those at INFO; leave the
-				// ordinary Stop at DEBUG so steady-state traffic stays quiet.
-				logDecision := utils.FormatDebug
-				if output.Action != ActionStop {
-					logDecision = utils.FormatInfo
-				}
-				logDecision("[StateMachine] policy.Decide",
+				// Each retry and its batch are in the relay's relay_end (attempts[].batch,
+				// stop_reason), which is written at every level.
+				utils.FormatDebug("[StateMachine] policy.Decide",
 					utils.LogAttr("GUID", sm.ctx),
 					utils.LogAttr("action", output.Action),
 					utils.LogAttr("reason", output.Reason),
@@ -764,7 +757,7 @@ func (sm *UnifiedRelayStateMachine) GetRelayTaskChannel() (chan RelayStateSendIn
 				// request. So stop here and let the final evaluation report the unmet quorum (MAG-3993).
 				// While a provider from any other group could still complete a quorum, keep waiting.
 				if sm.selection == CrossValidation && sm.resultsChecker != nil && sm.resultsChecker.CrossValidationMissingOnlyGroups() {
-					utils.FormatInfo("[StateMachine] cross-validation stopped at the attempt window: agreement reached, but the providers from the missing groups have not answered",
+					utils.FormatDebug("[StateMachine] cross-validation stopped at the attempt window: agreement reached, but the providers from the missing groups have not answered",
 						utils.LogAttr("GUID", sm.ctx),
 						utils.LogAttr("attemptWindow", relayTimeout),
 						utils.LogAttr("processingTimeout", processingTimeout),

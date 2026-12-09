@@ -36,7 +36,7 @@ is merged; it skips routers whose every pod is idle (`smartrouter_chain_idle`) a
   polls once per that interval, so a node that dies while idle is noticed and the stored block at
   wake is never older than one interval.
 - **Waking.** The client request that ends an idle period polls every endpoint of the chain once,
-  in parallel (`chain awake`, then `wake burst finished` with the counts). That request — and any
+  in parallel (`chain awake`, then, at debug, `wake burst finished` with the counts). That request — and any
   that arrive while the burst runs — waits until the first poll has recorded a fresh block, at most
   **1 second**, then is routed as usual. Past 1 s it routes as a freshly started router would,
   while the burst finishes in the background. Normal polling resumes after the wake.
@@ -80,9 +80,11 @@ round trip of extra latency). `5m` is a reasonable starting point.
 Fixed values: the wake wait cap is 1 s; the minimum idle window is 10 s.
 
 Related settings: `--relays-health-interval` (default 5m) keeps running while idle and sends one
-request to one endpoint per interval without waking the chain; `--epoch-duration` re-verification
-(one small request per endpoint per epoch) also continues; with `--enable-fork-detection` a wake
-also fetches block hashes, so it costs more per endpoint.
+request to one endpoint per interval without waking the chain. Full provider verification also
+continues on its independent `--verifications-interval` schedule (default 15m plus up to 2m of
+`--verifications-jitter`), including the checks required by each endpoint's capabilities.
+`--epoch-duration` only rotates sessions; it sends no verification requests. With
+`--enable-fork-detection` a wake also fetches block hashes, so it costs more per endpoint.
 
 ## What it costs and saves (measured locally)
 
@@ -107,10 +109,10 @@ also fetches block hashes, so it costs more per endpoint.
   chain awake permanently.
 - The first request after a long pause is routed once the first endpoint is re-polled (or after
   1 s); endpoints whose wake poll has not landed yet are treated as lagging for that request.
-- A **disabled endpoint does not recover while idle.** Re-enabling it needs fresh polls, and idle
-  mode skips them. It recovers at the next epoch boundary (every endpoint is re-enabled each
-  epoch, 15 min by default), when a request it is lent as the last chance succeeds (MAG-4232), or
-  through the normal probe re-enable after the wake.
+- A **disabled endpoint cannot recover through normal tracker polls while they are paused.**
+  Recovery can come from a successful periodic full verification, the existing proactive health
+  path, a successful last-chance relay (MAG-4232), or fresh heartbeat/wake polls followed by the
+  normal probe re-enable. Epoch rotation alone does not clear disabled endpoint health.
 
 ## Observing it
 
@@ -118,7 +120,7 @@ also fetches block hashes, so it costs more per endpoint.
 | --- | --- |
 | `smartrouter_chain_idle{spec,apiInterface}` | 1 idle, 0 active, absent when idle mode is off. Published every 5 s (probe cycle), so it is at most one cycle behind. `sr-tip-frozen` skips a router whose every pod reads 1; the fleet war room's "Chain Idle" panel shows it |
 | `rpc_endpoint_tracker_gate_skips_total{source="idle"}` | one per skipped cycle |
-| `rpc_endpoint_tracker_requests_total` | flat while idle, one per endpoint at each wake |
+| `rpc_endpoint_internal_operations_total{operation=~"latest_block\|block_hash"}` (and the deprecated `rpc_endpoint_tracker_requests_total`) | flat while idle, one per endpoint at each wake |
 | `/debug/endpoint-state` | `IdleMode` (`off` / `active` / `idle`), `LastClientRelay`, `IdleSince`, `WakeInProgress` |
 | `/debug/probe-loop` | `QoSFeedPausedIdle` (QoS feed withheld) and `HeadStallPausedIdle` (head-stall marking paused; releases still run), for the last cycle |
-| Log | `chain tracker idle mode enabled`, `chain idle`, `chain awake`, `wake burst finished`, `routing before the first poll landed` (debug) |
+| Log | `chain tracker idle mode enabled`, `chain idle`, `chain awake`; at debug, `wake burst finished` and `routing before the first poll landed` |

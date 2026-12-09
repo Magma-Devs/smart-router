@@ -6,7 +6,7 @@
       "batch": 0,
       "error_code": "PROTOCOL_CONNECTION_REFUSED",
       "latency_ms": "<ms>",
-      "message": "http request failed: Post \"http://127.0.0.1:<port>\": dial tcp 127.0.0.1:<port>: connect: connection refused: Provider connection refused",
+      "message": "http request failed: Post \"http://[address]\": dial tcp [address]: connect: connection refused: Provider connection refused",
       "outcome": "transport_error",
       "retryable": true,
       "returned_to_client": false,
@@ -15,7 +15,7 @@
     }
   ],
   "chain": "ETH1",
-  "error": "failed relay, insufficient results ErrMsg: http request failed: Post \"http://127.0.0.1:<port>\": dial tcp 127.0.0.1:<port>: connect: connection refused: Provider connection refused {GUID:<GUID>}",
+  "error": "failed relay, insufficient results ErrMsg: http request failed: Post \"http://[address]\": dial tcp [address]: connect: connection refused: Provider connection refused {GUID:<GUID>}",
   "error_code": "PROTOCOL_CONNECTION_REFUSED",
   "event": "relay_end",
   "has_reply": false,

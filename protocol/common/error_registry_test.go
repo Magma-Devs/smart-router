@@ -1505,6 +1505,19 @@ func checkShadow(t *testing.T, i, j int, a, b errorMapping) {
 			i, aCode.code, a.RouterError.Name, j, bCode.code, b.RouterError.Name)
 	}
 
+	// codeAndMessageRegex shadowing: b reads one code and a node's sentence. An earlier row that reads
+	// b's sentence (its rowSample) under that code matches the error b is written for.
+	if bRegex, ok := b.Matcher.(codeAndMessageRegexMatcher); ok {
+		text, code, sampled := rowSample(bRegex)
+		if !sampled {
+			t.Errorf("matcher[%d] codeAndMessageRegex(%d, %q): no sample text for its pattern", j, bRegex.code, bRegex.re)
+		} else if a.Matcher.Matches(code, text) {
+			t.Errorf("matcher[%d] %+v→%s shadows matcher[%d] codeAndMessageRegex(%d, %q)→%s, which would never match",
+				i, a.Matcher, a.RouterError.Name, j, bRegex.code, bRegex.re, b.RouterError.Name)
+		}
+		return
+	}
+
 	// CodeAndMessage shadowing: b reads one code and a substring. An earlier row matches every error
 	// b does when it reads that code with a substring b's contains, reads that code alone, or reads
 	// a substring b's contains at any code.
@@ -1652,9 +1665,9 @@ func TestXRPLTerQueuedRowKeepsTheGateOff(t *testing.T) {
 	require.False(t, unmatched.IsNonRetryable, "an unmatched message is retryable and scored")
 }
 
-// The "not found" errors split by whose data is missing (MAG-4817). A node that does not hold the
-// ledger or the transaction is retried elsewhere without losing its score; an account or object
-// missing from a ledger the node holds is the chain's answer, neither retried nor blamed.
+// Every "not found" error is retried elsewhere and the node keeps its score (MAG-4817): a missing
+// ledger or transaction, and an account or object missing from the ledger the node read, which
+// may be a ledger behind.
 func TestXRPLNotFoundRows(t *testing.T) {
 	// Every "not found" is this node's answer, not the chain's: retried on another node, and the
 	// node keeps its score (MAG-4817 rule 2).

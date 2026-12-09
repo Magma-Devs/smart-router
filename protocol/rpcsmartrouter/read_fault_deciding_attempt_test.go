@@ -48,7 +48,7 @@ func upstreams(t *testing.T, n int, reply refusalReply, hits *atomic.Int64) []st
 	t.Helper()
 	urls := make([]string, 0, n)
 	for range n {
-		urls = append(urls, countingUpstream(t, reply, hits))
+		urls = append(urls, countingReplyUpstream(t, reply, hits))
 	}
 	return urls
 }
@@ -374,7 +374,7 @@ func TestRead_ALateDecidingAnswerCountsTheHeldFaults(t *testing.T) {
 	var primaryHits, backupHits atomic.Int64
 	send, endpoints, server := startFailedReplyRouterWithServer(t, jsonRPC,
 		upstreams(t, 4, refusalReply{http.StatusOK, jsonRPCInternalError}, &primaryHits),
-		[]string{delayedUpstream(t, late, refusalReply{http.StatusOK, answer}, &backupHits)})
+		[]string{delayedReplyUpstream(t, late, refusalReply{http.StatusOK, answer}, &backupHits)})
 	primaries := endpoints[:4]
 	benched := func() bool {
 		for _, primary := range primaries {
@@ -453,7 +453,7 @@ func TestRead_NoReadWaitsLongerThanTheDecidingAttemptsWindow(t *testing.T) {
 	var primaryHits, answered, slowFailures atomic.Int64
 	send, _ := startFailedReplyRouterWithTiers(t, jsonRPC,
 		upstreams(t, 4, fault, &primaryHits),
-		[]string{delayedUpstream(t, slow, fault, &slowFailures), countingUpstream(t, refusalReply{http.StatusOK, `{"jsonrpc":"2.0","id":77,"result":"0x10"}`}, &answered)})
+		[]string{delayedReplyUpstream(t, slow, fault, &slowFailures), countingReplyUpstream(t, refusalReply{http.StatusOK, `{"jsonrpc":"2.0","id":77,"result":"0x10"}`}, &answered)})
 	const reads = 8
 	for read := 1; read <= reads; read++ {
 		started := time.Now()
@@ -502,9 +502,9 @@ func jsonRPCReadInterface() failedReplyInterface {
 	return failedReplyInterface{}
 }
 
-// delayedUpstream answers every request with reply after delay, and counts the requests it answered
+// delayedReplyUpstream answers every request with reply after delay, and counts the requests it answered
 // in hits.
-func delayedUpstream(t *testing.T, delay time.Duration, reply refusalReply, hits *atomic.Int64) string {
+func delayedReplyUpstream(t *testing.T, delay time.Duration, reply refusalReply, hits *atomic.Int64) string {
 	t.Helper()
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
@@ -534,7 +534,7 @@ func TestRead_OnlyTheDecidingAttemptOutlivesTheRead(t *testing.T) {
 	var answered atomic.Int64
 	send, _ := startFailedReplyRouterWithTiers(t, jsonRPC,
 		[]string{silentUpstream(t, &silentArrivals, &silentCutOff)},
-		[]string{countingUpstream(t, refusalReply{http.StatusOK, answer}, &answered)})
+		[]string{countingReplyUpstream(t, refusalReply{http.StatusOK, answer}, &answered)})
 
 	clientRead := send()
 	answeredAt := time.Now()
@@ -567,7 +567,7 @@ func TestRead_AnAttemptStillOutIsWaitedForAtTheLimit(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var primaryAnswers, backupHits atomic.Int64
 			send, endpoints := startFailedReplyRouterWithTiers(t, jsonRPC,
-				[]string{delayedUpstream(t, 4*failedReplyRelayTimeout, refusalReply{http.StatusOK, answer}, &primaryAnswers)},
+				[]string{delayedReplyUpstream(t, 4*failedReplyRelayTimeout, refusalReply{http.StatusOK, answer}, &primaryAnswers)},
 				upstreams(t, tc.backups, fault, &backupHits))
 			relayEnds := captureRelayEnds(t)
 

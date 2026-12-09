@@ -83,8 +83,14 @@ func (apip *RestChainParser) ParseMsg(urlPath string, data []byte, connectionTyp
 	// The sender resolves the path's dot segments before it joins the path to the node url, plain or
 	// percent-encoded (common.JoinURLPath). The spec api, the broadcast check, the requested block and
 	// the path the message carries are all read off that resolved path, so the router handles the
-	// request as the api the node is asked for.
-	if resolved := common.ResolveDotSegments(urlObj.Path); resolved != urlObj.Path {
+	// request as the api the node is asked for. The leading slashes of the decoded path are one, as
+	// the listener makes a client's literal ones (restRequestPath): "/%2Fx/y" is read, and sent, as
+	// "/x/y" (MAG-5259).
+	resolved := common.ResolveDotSegments(urlObj.Path)
+	if strings.HasPrefix(resolved, "//") {
+		resolved = common.CollapseLeadingSlashes(resolved)
+	}
+	if resolved != urlObj.Path {
 		urlObj.Path, urlObj.RawPath = resolved, ""
 		urlPath = urlObj.String()
 	}
@@ -254,7 +260,7 @@ func RestMethodCarriesBody(method string) bool {
 // Default read API while the node received the whole path (MAG-3970, MAG-3973). Collapsing
 // the leading slashes before either side sees the path keeps the two in agreement.
 func restRequestPath(fiberCtx *fiber.Ctx) string {
-	return "/" + strings.TrimLeft(fiberCtx.Params("*"), "/")
+	return common.CollapseLeadingSlashes(fiberCtx.Params("*"))
 }
 
 // NewRestChainListener creates a new instance of RestChainListener
@@ -335,7 +341,7 @@ func (apil *RestChainListener) Serve(ctx context.Context, cmdFlags common.Consum
 			}
 		},
 		logReceived: func(ctx context.Context, guid uint64, msgSeed, dappID string, req httpRelayRequest, headers []pairingtypes.Metadata) {
-			utils.FormatInfo("Consumer received a new REST non-POST request", receivedAttrs(ctx, guid,
+			utils.FormatDebug("Consumer received a new REST non-POST request", receivedAttrs(ctx, guid,
 				utils.LogAttr("path", req.path),
 				utils.LogAttr("seed", msgSeed),
 				utils.LogAttr("dappID", dappID),
@@ -366,7 +372,7 @@ func NewRestChainProxy(ctx context.Context, nConns uint, rpcProviderEndpoint rou
 	nodeUrl := rpcProviderEndpoint.NodeUrls[0]
 	nodeUrl.Url = strings.TrimSuffix(rpcProviderEndpoint.NodeUrls[0].Url, "/")
 	rcp := &RestChainProxy{
-		BaseChainProxy: BaseChainProxy{averageBlockTime: averageBlockTime, NodeUrl: rpcProviderEndpoint.NodeUrls[0], HashedNodeUrl: chainproxy.HashURL(nodeUrl.Url), ErrorHandler: newNodeErrorHandler(common.TransportREST, rpcProviderEndpoint.ChainID, rpcProviderEndpoint.ApiInterface), ChainID: rpcProviderEndpoint.ChainID},
+		BaseChainProxy: BaseChainProxy{averageBlockTime: averageBlockTime, NodeUrl: rpcProviderEndpoint.NodeUrls[0], HashedNodeUrl: chainproxy.HashURL(nodeUrl.Url), ErrorHandler: newNodeErrorHandler(common.TransportREST, rpcProviderEndpoint.ChainID, rpcProviderEndpoint.ApiInterface).forNode(rpcProviderEndpoint.Name, rpcProviderEndpoint.NodeUrls[0].Url), ChainID: rpcProviderEndpoint.ChainID},
 	}
 	return rcp, nil
 }
@@ -387,7 +393,13 @@ func (rcp *RestChainProxy) SendNodeMsg(ctx context.Context, chainMessage ChainMe
 	}
 
 	msgBuffer := bytes.NewBuffer(nodeMessage.Msg)
-	urlPath := rcp.NodeUrl.Url + nodeMessage.Path
+	// The node url and the path are joined as the REST relay joins them (common.NodeUrl.RequestURL),
+	// so a provider's checks (admission, re-verification, health) ask the node for the path and query
+	// its relays ask for (MAG-5259).
+	urlPath, err := rcp.NodeUrl.RequestURL(nodeMessage.Path)
+	if err != nil {
+		return nil, err
+	}
 
 	// set context with timeout
 	connectCtx, cancel := rcp.CapTimeoutForSend(ctx, chainMessage)
@@ -404,7 +416,7 @@ func (rcp *RestChainProxy) SendNodeMsg(ctx context.Context, chainMessage ChainMe
 	}
 
 	res, err := rcp.doHTTP(ctx, req, nodeMessage.GetHeaders(), nodeMessage.GetDisableErrorHandling(), chainMessage.GetApi().Name, func(header http.Header) {
-		utils.FormatInfo("Sending request to node from provider",
+		utils.FormatDebug("Sending request to node from provider",
 			utils.LogAttr("_method", nodeMessage.Path),
 			utils.LogAttr("headers", utils.RedactHeaders(header)),
 			utils.LogAttr("apiInterface", spectypes.APIInterfaceRest),

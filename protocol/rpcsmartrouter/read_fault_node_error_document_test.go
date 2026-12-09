@@ -65,8 +65,8 @@ func nodeErrorDocumentReads() []nodeErrorDocumentRead {
 	}
 }
 
-// countingUpstream answers every request with reply and counts the requests in hits.
-func countingUpstream(t *testing.T, reply refusalReply, hits *atomic.Int64) string {
+// countingReplyUpstream answers every request with reply and counts the requests in hits.
+func countingReplyUpstream(t *testing.T, reply refusalReply, hits *atomic.Int64) string {
 	t.Helper()
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		hits.Add(1)
@@ -89,7 +89,7 @@ func TestRead_ANodeErrorDocumentEveryProviderGivesBenchesNone(t *testing.T) {
 			benchAfter(t, threshold)
 			var hits atomic.Int64
 			send, endpoints := startFailedReplyRouterWithEndpoints(t, read.iface,
-				countingUpstream(t, read.fault, &hits), countingUpstream(t, read.fault, &hits))
+				countingReplyUpstream(t, read.fault, &hits), countingReplyUpstream(t, read.fault, &hits))
 			for range 2 * threshold {
 				send()
 			}
@@ -115,7 +115,7 @@ func TestRead_ANodeErrorDocumentAnotherProviderAnswersStillCounts(t *testing.T) 
 			// The faulty provider is the only primary and the answering one the backup, so every
 			// read is asked of the faulty one first while it is in rotation.
 			send, endpoints := startFailedReplyRouterWithTiers(t, read.iface,
-				[]string{countingUpstream(t, read.fault, &faultyHits)}, []string{countingUpstream(t, read.answer, &answeringHits)})
+				[]string{countingReplyUpstream(t, read.fault, &faultyHits)}, []string{countingReplyUpstream(t, read.answer, &answeringHits)})
 			faulty, answering := endpoints[0], endpoints[1]
 			for asked := uint64(1); asked <= threshold; asked++ {
 				clientRead := send()
@@ -158,7 +158,7 @@ func TestRead_AFaultOutsideANodeErrorDocumentStillCounts(t *testing.T) {
 			benchAfter(t, threshold)
 			var hits atomic.Int64
 			send, endpoints := startFailedReplyRouterWithEndpoints(t, tc.iface,
-				countingUpstream(t, tc.fault, &hits), countingUpstream(t, tc.fault, &hits))
+				countingReplyUpstream(t, tc.fault, &hits), countingReplyUpstream(t, tc.fault, &hits))
 			for range 2 * threshold {
 				send()
 			}
@@ -341,7 +341,7 @@ func TestRead_AnotherProvidersCallerErrorIsNotAnAnswer(t *testing.T) {
 			benchAfter(t, threshold)
 			var faultyHits, callerErrorHits atomic.Int64
 			send, endpoints := startFailedReplyRouterWithTiers(t, tc.iface,
-				[]string{countingUpstream(t, tc.fault, &faultyHits)}, []string{countingUpstream(t, tc.callerError, &callerErrorHits)})
+				[]string{countingReplyUpstream(t, tc.fault, &faultyHits)}, []string{countingReplyUpstream(t, tc.callerError, &callerErrorHits)})
 			for range 2 * threshold {
 				send()
 			}
@@ -376,7 +376,7 @@ func TestReadBatch_ANodeErrorDocumentIsHeld(t *testing.T) {
 		benchAfter(t, threshold)
 		var hits atomic.Int64
 		send, endpoints := startFailedReplyRouterWithTiers(t, batch,
-			[]string{countingUpstream(t, fault, &hits), countingUpstream(t, fault, &hits)}, nil)
+			[]string{countingReplyUpstream(t, fault, &hits), countingReplyUpstream(t, fault, &hits)}, nil)
 		for range 2 * threshold {
 			send()
 		}
@@ -394,7 +394,7 @@ func TestReadBatch_ANodeErrorDocumentIsHeld(t *testing.T) {
 		t.Cleanup(func() { relaycore.DisableBatchRequestRetry = original })
 		var faultyHits, answeringHits atomic.Int64
 		send, endpoints := startFailedReplyRouterWithTiers(t, batch,
-			[]string{countingUpstream(t, fault, &faultyHits)}, []string{countingUpstream(t, answer, &answeringHits)})
+			[]string{countingReplyUpstream(t, fault, &faultyHits)}, []string{countingReplyUpstream(t, answer, &answeringHits)})
 		for asked := uint64(1); asked <= threshold; asked++ {
 			clientRead := send()
 			require.Equal(t, http.StatusOK, clientRead.status, "the caller gets the answer: %s", clientRead.body)

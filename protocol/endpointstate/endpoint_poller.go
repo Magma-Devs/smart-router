@@ -40,12 +40,19 @@ type EndpointPoller struct {
 	onPollObservation func(block int64, latency time.Duration, err error, at time.Time)
 
 	// onTrackerRequest, if set, is invoked ONCE for every upstream request this poller
-	// actually sends, with the request's kind (metrics.TrackerRequestKind*). The
-	// EndpointMonitor wires it to the tracker request counter. Called from sendRawRequest —
-	// the single transport chokepoint all three request paths funnel through — so it counts
-	// requests the node received, never poll ticks that returned early or were gated away.
+	// sends or tries to send, with the request's kind (metrics.TrackerRequestKind*) and how the
+	// send ended (nil on success). The EndpointMonitor wires it to the tracker request counter and
+	// the internal-operations counter (MAG-4563). Called from sendRawRequest — the single
+	// transport chokepoint all three request paths funnel through — so it counts the requests
+	// tried on the connection, failed ones included, never poll ticks that returned early or
+	// were gated away. Some it counts failed never reached the network: see sendRawRequest.
 	// Nil in standalone/test use.
-	onTrackerRequest func(kind string)
+	onTrackerRequest func(kind string, err error)
+
+	// onBlockFetch, if set, is invoked once per FetchBlockHashByNum the spec lets this poller
+	// make (it maps GET_BLOCK_BY_NUM), with whether it got the hash. A Solana fetch that retries a skipped slot is one fetch.
+	// Nil in standalone/test use.
+	onBlockFetch func(success bool)
 }
 
 // NewEndpointPoller creates a new ChainFetcher for a direct RPC endpoint.
@@ -172,10 +179,10 @@ func (ecf *EndpointPoller) FetchLatestBlockNum(ctx context.Context) (blockNum in
 	responseData, err := ecf.sendRawRequest(ctx, requestData, collectionData.Type, parsing.ApiName, metrics.TrackerRequestKindLatestBlock)
 	pollLatency = time.Since(reqStart)
 	if err != nil {
-		return spectypes.NOT_APPLICABLE, utils.FormatDebugErr(tagName+" failed sending request", err,
+		return spectypes.NOT_APPLICABLE, utils.FormatDebugErr(tagName+" failed sending request", ecf.nodeError(err),
 			utils.LogAttr("chainID", ecf.chainID),
 			utils.LogAttr("apiInterface", ecf.apiInterface),
-			utils.LogAttr("endpoint", ecf.endpointURL),
+			utils.LogAttr("endpoint", ecf.logName()),
 		)
 	}
 
@@ -207,7 +214,7 @@ func (ecf *EndpointPoller) FetchLatestBlockNum(ctx context.Context) (blockNum in
 	if err != nil {
 		return spectypes.NOT_APPLICABLE, utils.FormatDebug(tagName+" failed formatResponseForParsing",
 			utils.LogAttr("chainID", ecf.chainID),
-			utils.LogAttr("endpoint", ecf.endpointURL),
+			utils.LogAttr("endpoint", ecf.logName()),
 			utils.LogAttr("method", parsing.ApiName),
 			utils.LogAttr("response", parser.CapForDebugLine(responseData)),
 			utils.LogAttr("error", err),
@@ -222,7 +229,7 @@ func (ecf *EndpointPoller) FetchLatestBlockNum(ctx context.Context) (blockNum in
 	if rateLimited := chainlib.RateLimitedReplyError(ecf.chainID, chainMessage, responseData, 0, parserInput); rateLimited != nil {
 		return spectypes.NOT_APPLICABLE, utils.FormatDebugErr(tagName+" upstream refused the request for rate", rateLimited,
 			utils.LogAttr("chainID", ecf.chainID),
-			utils.LogAttr("endpoint", ecf.endpointURL),
+			utils.LogAttr("endpoint", ecf.logName()),
 			utils.LogAttr("method", parsing.ApiName),
 		)
 	}
@@ -232,7 +239,7 @@ func (ecf *EndpointPoller) FetchLatestBlockNum(ctx context.Context) (blockNum in
 	if notAnAnswer := chainlib.NotAnAnswerReplyError(chainMessage, responseData, 0); notAnAnswer != nil {
 		return spectypes.NOT_APPLICABLE, utils.FormatDebugErr(tagName+" reply carries an error", notAnAnswer,
 			utils.LogAttr("chainID", ecf.chainID),
-			utils.LogAttr("endpoint", ecf.endpointURL),
+			utils.LogAttr("endpoint", ecf.logName()),
 			utils.LogAttr("method", parsing.ApiName),
 			utils.LogAttr("response", parser.CapForDebugLine(responseData)),
 		)
@@ -243,7 +250,7 @@ func (ecf *EndpointPoller) FetchLatestBlockNum(ctx context.Context) (blockNum in
 	if blockNum == spectypes.NOT_APPLICABLE {
 		return spectypes.NOT_APPLICABLE, utils.FormatDebug(tagName+" failed to parse response",
 			utils.LogAttr("chainID", ecf.chainID),
-			utils.LogAttr("endpoint", ecf.endpointURL),
+			utils.LogAttr("endpoint", ecf.logName()),
 			utils.LogAttr("method", parsing.ApiName),
 			utils.LogAttr("response", parser.CapForDebugLine(responseData)),
 		)
@@ -261,7 +268,7 @@ func (ecf *EndpointPoller) FetchLatestBlockNum(ctx context.Context) (blockNum in
 // numbers (blockNum-1, blockNum-2, ...) up to maxBlockNotAvailableRetries times.
 // This handles both propagation delays (the latest slot data hasn't reached the
 // node yet) and skipped slots (Solana occasionally produces no block for a slot).
-func (ecf *EndpointPoller) FetchBlockHashByNum(ctx context.Context, blockNum int64) (string, error) {
+func (ecf *EndpointPoller) FetchBlockHashByNum(ctx context.Context, blockNum int64) (hash string, err error) {
 	parsing, apiCollection, ok := ecf.chainParser.GetParsingByTagForCollection(spectypes.FUNCTION_TAG_GET_BLOCK_BY_NUM, ecf.collectionAddons(), ecf.endpoint.InternalPath, ecf.endpoint.ServesBaseCollection())
 	tagName := spectypes.FUNCTION_TAG_GET_BLOCK_BY_NUM.String()
 	if !ok {
@@ -287,8 +294,12 @@ func (ecf *EndpointPoller) FetchBlockHashByNum(ctx context.Context, blockNum int
 		)
 	}
 
+	if ecf.onBlockFetch != nil {
+		defer func() { ecf.onBlockFetch(err == nil) }()
+	}
+
 	if !common.IsSolanaFamily(ecf.chainID) {
-		hash, _, err := ecf.fetchSingleBlockHash(ctx, blockNum, parsing, collectionData.Type, tagName)
+		hash, _, err = ecf.fetchSingleBlockHash(ctx, blockNum, parsing, collectionData.Type, tagName)
 		return hash, err
 	}
 
@@ -297,10 +308,10 @@ func (ecf *EndpointPoller) FetchBlockHashByNum(ctx context.Context, blockNum int
 	}
 	hash, fetchedBlock, err := chainlib.FetchBlockHashWithSolanaRetry(ctx, blockNum, chainlib.SameSlotRetryDelay, fetchFn)
 	if err != nil {
-		return "", utils.FormatError(tagName+" all block-not-available retries exhausted", err,
+		return "", utils.FormatError(tagName+" all block-not-available retries exhausted", ecf.nodeError(err),
 			utils.LogAttr("originalBlock", blockNum),
 			utils.LogAttr("chainID", ecf.chainID),
-			utils.LogAttr("endpoint", ecf.endpointURL),
+			utils.LogAttr("endpoint", ecf.logName()),
 		)
 	}
 	if fetchedBlock != blockNum {
@@ -309,7 +320,7 @@ func (ecf *EndpointPoller) FetchBlockHashByNum(ctx context.Context, blockNum int
 			utils.LogAttr("originalBlock", blockNum),
 			utils.LogAttr("fetchedBlock", fetchedBlock),
 			utils.LogAttr("chainID", ecf.chainID),
-			utils.LogAttr("endpoint", ecf.endpointURL),
+			utils.LogAttr("endpoint", ecf.logName()),
 		)
 	}
 	return hash, nil
@@ -330,10 +341,10 @@ func (ecf *EndpointPoller) fetchSingleBlockHash(
 	responseData, err := ecf.sendRawRequest(ctx, requestData, connectionType, parsing.ApiName, metrics.TrackerRequestKindBlockHash)
 	if err != nil {
 		timeTaken := time.Since(start)
-		return "", nil, utils.FormatDebugErr(tagName+" failed sending request", err,
+		return "", nil, utils.FormatDebugErr(tagName+" failed sending request", ecf.nodeError(err),
 			utils.LogAttr("sendTime", timeTaken),
 			utils.LogAttr("chainID", ecf.chainID),
-			utils.LogAttr("endpoint", ecf.endpointURL),
+			utils.LogAttr("endpoint", ecf.logName()),
 		)
 	}
 
@@ -361,7 +372,7 @@ func (ecf *EndpointPoller) fetchSingleBlockHash(
 		return "", responseData, utils.FormatDebug(tagName+" failed formatResponseForParsing",
 			utils.LogAttr("error", err),
 			utils.LogAttr("chainID", ecf.chainID),
-			utils.LogAttr("endpoint", ecf.endpointURL),
+			utils.LogAttr("endpoint", ecf.logName()),
 			utils.LogAttr("method", parsing.ApiName),
 			utils.LogAttr("response", parser.CapForDebugLine(responseData)),
 		)
@@ -371,7 +382,7 @@ func (ecf *EndpointPoller) fetchSingleBlockHash(
 	if rateLimited := chainlib.RateLimitedReplyError(ecf.chainID, chainMessage, responseData, 0, parserInput); rateLimited != nil {
 		return "", responseData, utils.FormatDebugErr(tagName+" upstream refused the request for rate", rateLimited,
 			utils.LogAttr("chainID", ecf.chainID),
-			utils.LogAttr("endpoint", ecf.endpointURL),
+			utils.LogAttr("endpoint", ecf.logName()),
 			utils.LogAttr("method", parsing.ApiName),
 		)
 	}
@@ -381,7 +392,7 @@ func (ecf *EndpointPoller) fetchSingleBlockHash(
 		return "", responseData, utils.FormatDebug(tagName+" failed ParseBlockHashFromReplyAndDecode",
 			utils.LogAttr("error", err),
 			utils.LogAttr("chainID", ecf.chainID),
-			utils.LogAttr("endpoint", ecf.endpointURL),
+			utils.LogAttr("endpoint", ecf.logName()),
 			utils.LogAttr("method", parsing.ApiName),
 			utils.LogAttr("response", parser.CapForDebugLine(responseData)),
 		)
@@ -439,7 +450,7 @@ func (ecf *EndpointPoller) CustomMessage(ctx context.Context, path string, data 
 		if rateLimited := chainlib.RateLimitedErrorBody(ecf.chainID, envelope.Error.Code, envelope.Error.Message); rateLimited != nil {
 			return nil, utils.FormatDebugErr(apiName+" upstream refused the request for rate", rateLimited,
 				utils.LogAttr("chainID", ecf.chainID),
-				utils.LogAttr("endpoint", ecf.endpointURL),
+				utils.LogAttr("endpoint", ecf.logName()),
 			)
 		}
 	}
@@ -471,6 +482,17 @@ func (ecf *EndpointPoller) ObserveLatestBlockPoll(block int64, transportLatency 
 // For REST/GET requests, requestData is a URL path that must be appended to the base URL.
 // For REST/POST requests, requestData is the JSON body and apiName is the URL path.
 // For JSON-RPC/POST requests, requestData is the JSON body.
+// logName names the poller's url in its log lines and errors by its fingerprint
+// (metrics.NodeLogName): one tracker polls a url for every provider that lists it.
+func (ecf *EndpointPoller) logName() string {
+	return metrics.NodeLogName("", ecf.endpointURL)
+}
+
+// nodeError is err with the polled node named by its url's fingerprint (metrics.NodeError).
+func (ecf *EndpointPoller) nodeError(err error) error {
+	return metrics.NodeError(err, "", ecf.endpointURL)
+}
+
 func (ecf *EndpointPoller) sendRawRequest(ctx context.Context, requestData []byte, connectionType string, apiName string, kind string) (reply []byte, err error) {
 	// A poll's errors are the router's own (MAG-5598); one the probe loop asked for stays a probe.
 	// Reserved: a poll reaches no counted error today, so no series carries source="poll".
@@ -482,28 +504,37 @@ func (ecf *EndpointPoller) sendRawRequest(ctx context.Context, requestData []byt
 		if attrs := routersession.UpstreamAnswerLogAttrs(err); attrs != nil {
 			utils.FormatDebug("endpoint poll: upstream answered an error status", append(attrs,
 				utils.LogAttr("chainID", ecf.chainID),
-				utils.LogAttr("endpoint", utils.RedactURL(ecf.endpointURL)),
+				utils.LogAttr("endpoint", ecf.logName()),
 				utils.LogAttr("api", apiName),
 			)...)
 		}
 	}()
 	if ecf.directConnection == nil {
-		return nil, fmt.Errorf("no direct connection for endpoint %s", utils.RedactURL(ecf.endpointURL))
+		return nil, fmt.Errorf("no direct connection for endpoint %s", ecf.logName())
 	}
-	// Counted for every request that goes out, so the number matches what the upstream
-	// node was actually asked for. Deliberately AFTER the no-connection guard above (nothing
-	// was sent, so nothing is counted); a request that fails or times out still reached the
-	// node and still cost it work, and counts.
+	// Counted for every request tried on the connection, with how the send ended. Deliberately
+	// AFTER the no-connection guard above (nothing was tried, so nothing is counted); a request
+	// that was tried and failed or timed out counts, as failed, whether or not it reached the node.
 	//
 	// A gRPC poll the router could not build, for want of a method definition no provider of the
 	// chain has given, never left the router (routersession.ErrNoMethodDescriptor): the node was
 	// asked nothing, so it is not counted either (MAG-5134).
+	//
+	// Every other error counts as failed, the ones the router raised itself before anything reached
+	// the network included: a gRPC poll whose own context ended while it waited for its method
+	// definition ("gRPC descriptor lookup outlived the relay", MAG-2860; its error keeps the
+	// context's, without ErrNoMethodDescriptor, so that a relay the router ended keeps its
+	// cancellation, and routersession.RequestNeverSent does not read it as never sent either), a
+	// gRPC request without its method path, a body the connection could not convert to the
+	// method's input, an HTTP request it could not build, and a connection it had closed. So does
+	// a gRPC reply the node answered OK that the connection could not re-encode. The old tracker
+	// counter counts here too, so it counts the same sends (MAG-4563).
 	if ecf.onTrackerRequest != nil {
 		defer func() {
 			if errors.Is(err, routersession.ErrNoMethodDescriptor) {
 				return
 			}
-			ecf.onTrackerRequest(kind)
+			ecf.onTrackerRequest(kind, err)
 		}()
 	}
 
@@ -548,7 +579,7 @@ func (ecf *EndpointPoller) sendRawRequest(ctx context.Context, requestData []byt
 func (ecf *EndpointPoller) doRESTRequest(ctx context.Context, method, path string, body []byte) ([]byte, error) {
 	httpDoer, ok := ecf.directConnection.(routersession.HTTPDirectRPCDoer)
 	if !ok {
-		return nil, fmt.Errorf("connection does not support HTTP requests for endpoint %s", utils.RedactURL(ecf.endpointURL))
+		return nil, fmt.Errorf("connection does not support HTTP requests for endpoint %s", ecf.logName())
 	}
 
 	fullURL, err := common.JoinURLPath(ecf.directConnection.GetURL(), path)

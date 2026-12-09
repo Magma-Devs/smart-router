@@ -4,7 +4,7 @@ import (
 	"context"
 	"net"
 	"strings"
-	"sync/atomic"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,10 +18,35 @@ import (
 )
 
 // End to end, through the router's gRPC listener: repeated JSON requests for a method the node does
-// not describe cost it one reflection lookup, not one per request.
+// not describe cost it one reflection lookup per reflection-timeout, not one per request.
 
-// startReflectionCountingNode is startReflectingNode, counting the reflection streams it serves.
-func startReflectionCountingNode(t *testing.T) (addr string, reflectionStreams *atomic.Int32) {
+// reflectionStreamLog records when a node opened each of its reflection streams.
+type reflectionStreamLog struct {
+	mu sync.Mutex
+	at []time.Time
+}
+
+func (l *reflectionStreamLog) record() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.at = append(l.at, time.Now())
+}
+
+func (l *reflectionStreamLog) count() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.at)
+}
+
+// from returns the times of the streams opened after the first n.
+func (l *reflectionStreamLog) from(n int) []time.Time {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]time.Time(nil), l.at[n:]...)
+}
+
+// startReflectionCountingNode is startReflectingNode, recording the reflection streams it serves.
+func startReflectionCountingNode(t *testing.T) (addr string, reflectionStreams *reflectionStreamLog) {
 	t.Helper()
 	file := reflectedFile()
 	request, reply := file.Messages().ByName("Request"), file.Messages().ByName("Reply")
@@ -31,10 +56,10 @@ func startReflectionCountingNode(t *testing.T) (addr string, reflectionStreams *
 		}
 		return dynamicpb.NewMessage(reply), nil
 	}
-	reflectionStreams = &atomic.Int32{}
+	reflectionStreams = &reflectionStreamLog{}
 	counting := func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, next grpc.StreamHandler) error {
 		if strings.Contains(info.FullMethod, "ServerReflectionInfo") {
-			reflectionStreams.Add(1)
+			reflectionStreams.record()
 		}
 		return next(srv, ss)
 	}
@@ -73,15 +98,16 @@ func requireNoDefinitionFromTheNode(t *testing.T, read func() []string, seen int
 	require.Contains(t, attempt["message"], routersession.ErrNoMethodDescriptor.Error(), "for want of the method's definition")
 }
 
-// settled waits until counter has not moved for quiet, so what the router does at startup (the
-// warm-up sweep, the reflection snapshot) is not counted against the requests that follow.
-func settled(t *testing.T, counter *atomic.Int32, quiet time.Duration) int32 {
+// settled waits until the node has opened no reflection stream for quiet, so what the router does at
+// startup (the warm-up sweep, the reflection snapshot) is not counted against the requests that
+// follow. It returns how many streams the node has opened.
+func settled(t *testing.T, streams *reflectionStreamLog, quiet time.Duration) int {
 	t.Helper()
-	last, since := counter.Load(), time.Now()
+	last, since := streams.count(), time.Now()
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
-		if now := counter.Load(); now != last {
+		if now := streams.count(); now != last {
 			last, since = now, time.Now()
 		} else if time.Since(since) >= quiet {
 			return last
@@ -89,6 +115,28 @@ func settled(t *testing.T, counter *atomic.Int32, quiet time.Duration) int32 {
 	}
 	t.Fatal("the node's reflection streams did not settle")
 	return 0
+}
+
+// requireOneLookupPerReflectionTimeout requires that the node's reflection streams opened while the
+// requests ran (lookups) are each at least one reflection-timeout after the one before. The router
+// remembers the node's "not described" for one reflection-timeout from the moment the answer
+// arrives, which is after the node opened that lookup's stream, so a lapse allows one more lookup
+// and no sooner. A slow run makes more lapses, and so more lookups, but never two within the memory.
+func requireOneLookupPerReflectionTimeout(t *testing.T, lookups []time.Time, started time.Time, elapsed time.Duration, requests int) {
+	t.Helper()
+	offsets := make([]time.Duration, 0, len(lookups))
+	for _, at := range lookups {
+		offsets = append(offsets, at.Sub(started).Round(time.Millisecond))
+	}
+	t.Logf("%d requests over %v: lookups at %v", requests, elapsed.Round(time.Millisecond), offsets)
+	for i := 1; i < len(lookups); i++ {
+		require.GreaterOrEqual(t, lookups[i].Sub(lookups[i-1]), protobufCheckReflectionTimeout,
+			"%d requests over %v: lookups at %v, two within one reflection-timeout (%v)",
+			requests, elapsed.Round(time.Millisecond), offsets, protobufCheckReflectionTimeout)
+	}
+	require.LessOrEqual(t, len(lookups), 1+int(elapsed/protobufCheckReflectionTimeout),
+		"%d requests over %v cost the node at most one lookup, plus one per reflection-timeout (%v) they took: lookups at %v",
+		requests, elapsed.Round(time.Millisecond), protobufCheckReflectionTimeout, offsets)
 }
 
 func TestGRPCListener_RepeatedJSONRequestsForAnUndescribedMethodCostTheNodeOneLookup(t *testing.T) {
@@ -102,20 +150,21 @@ func TestGRPCListener_RepeatedJSONRequestsForAnUndescribedMethodCostTheNodeOneLo
 	require.Error(t, err)
 	before := settled(t, reflectionStreams, 300*time.Millisecond)
 
+	started := time.Now()
 	for range requests {
 		seen := len(read())
 		_, _, err := invokeRaw(t, client, undescribedReadMethod, []byte(`{"id":"7"}`))
 		require.Error(t, err, "no definition of the method, so the request is not sent")
 		requireNoDefinitionFromTheNode(t, read, seen)
 	}
-	require.LessOrEqual(t, reflectionStreams.Load()-before, int32(1),
-		"%d requests for a method the node does not describe cost it at most one reflection lookup", requests)
+	elapsed := time.Since(started)
+	requireOneLookupPerReflectionTimeout(t, reflectionStreams.from(before), started, elapsed, requests)
 }
 
 // A method missing from a service the node describes and lists: the service list cannot answer for
 // it, so only the memory of the service's last read keeps repeated requests from each asking the
-// node again. At most one lookup: the read the warm-up sweep or the first request made can lapse
-// (one reflection-timeout) while the requests run, and then one more read is made.
+// node again. That memory lapses one reflection-timeout after each read, the warm-up sweep's or a
+// request's, so the requests cost one more read per reflection-timeout they take.
 func TestGRPCListener_RepeatedJSONRequestsForAMethodADescribedServiceLacksCostTheNodeOneLookup(t *testing.T) {
 	const requests = 20
 	const missingMethod = "routertest.reflected.v1.Query/Nope"
@@ -127,14 +176,15 @@ func TestGRPCListener_RepeatedJSONRequestsForAMethodADescribedServiceLacksCostTh
 	require.Error(t, err)
 	before := settled(t, reflectionStreams, 300*time.Millisecond)
 
+	started := time.Now()
 	for range requests {
 		seen := len(read())
 		_, _, err := invokeRaw(t, client, missingMethod, []byte(`{"id":"7"}`))
 		require.Error(t, err, "the service has no such method, so the request is not sent")
 		requireNoDefinitionFromTheNode(t, read, seen)
 	}
-	require.LessOrEqual(t, reflectionStreams.Load()-before, int32(1),
-		"%d requests for a method a described service lacks cost the node at most one reflection lookup", requests)
+	elapsed := time.Since(started)
+	requireOneLookupPerReflectionTimeout(t, reflectionStreams.from(before), started, elapsed, requests)
 }
 
 // A relay the router has ended, for a method whose "not described" answer is remembered, is a

@@ -784,8 +784,12 @@ func TestDebugResetAll_SmartRouter_CacheBeUnimplemented_DegradesGracefully(t *te
 // buffer and emit a log line so there is something to return; ClearDebugLogBuffer
 // keeps the package-level ring from leaking across tests.
 func TestDebugLogs_SmartRouter_ReturnsJSON(t *testing.T) {
+	requireLogStateRestored(t, "GET /debug/logs", testDebugLogs_SmartRouter_ReturnsJSON)
+}
+
+func testDebugLogs_SmartRouter_ReturnsJSON(t *testing.T) {
 	utils.EnableDebugLogBuffer(100)
-	defer utils.ClearDebugLogBuffer()
+	t.Cleanup(utils.DisableDebugLogBuffer)
 	utils.ClearDebugLogBuffer()
 	utils.FormatInfo("debug-logs test line", utils.LogAttr(utils.KEY_REQUEST_ID, "req-logs-1"))
 
@@ -815,8 +819,12 @@ func TestDebugLogs_SmartRouter_ReturnsJSON(t *testing.T) {
 // TestDebugLogs_SmartRouter_RequestIDFilter verifies the request_id query
 // param scopes results to a single request.
 func TestDebugLogs_SmartRouter_RequestIDFilter(t *testing.T) {
+	requireLogStateRestored(t, "by request id", testDebugLogs_SmartRouter_RequestIDFilter)
+}
+
+func testDebugLogs_SmartRouter_RequestIDFilter(t *testing.T) {
 	utils.EnableDebugLogBuffer(100)
-	defer utils.ClearDebugLogBuffer()
+	t.Cleanup(utils.DisableDebugLogBuffer)
 	utils.ClearDebugLogBuffer()
 	utils.FormatInfo("line a", utils.LogAttr(utils.KEY_REQUEST_ID, "req-A"))
 	utils.FormatInfo("line b", utils.LogAttr(utils.KEY_REQUEST_ID, "req-B"))
@@ -846,8 +854,12 @@ func TestDebugLogs_SmartRouter_MethodNotAllowed(t *testing.T) {
 }
 
 func TestDebugLogsClear_SmartRouter_ReturnsJSON(t *testing.T) {
+	requireLogStateRestored(t, "POST /debug/logs/clear", testDebugLogsClear_SmartRouter_ReturnsJSON)
+}
+
+func testDebugLogsClear_SmartRouter_ReturnsJSON(t *testing.T) {
 	utils.EnableDebugLogBuffer(100)
-	defer utils.ClearDebugLogBuffer()
+	t.Cleanup(utils.DisableDebugLogBuffer)
 	utils.FormatInfo("to be cleared", utils.LogAttr(utils.KEY_REQUEST_ID, t.Name()))
 
 	var offsetNano atomic.Int64
@@ -952,7 +964,7 @@ func TestDebugRuntimeConfig_SmartRouter_ReturnsValues(t *testing.T) {
 
 	require.Equal(t, 1, resp.SchemaVersion)
 
-	require.Equal(t, routersession.MaxConsecutiveConnectionAttempts, resp.MaxConsecutiveConnectionAttempts)
+	require.Equal(t, routersession.BenchAfter(), resp.MaxConsecutiveConnectionAttempts, "the threshold in force, as the router reads it")
 	require.Equal(t, routersession.MaximumNumberOfFailuresAllowedPerConsumerSession, resp.MaximumNumberOfFailuresAllowedPerConsumerSession)
 
 	require.Equal(t, relaycore.RelayRetryLimit, resp.RelayRetryLimit)

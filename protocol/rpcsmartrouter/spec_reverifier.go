@@ -15,7 +15,7 @@ import (
 
 // SpecReVerifyConcurrency caps the number of providers validated in parallel
 // per cycle. With many configured upstreams a fully serial cycle can exceed
-// the epoch tick (worst case: N × SpecReVerifyAttemptTimeout). Exported for
+// a full pass (worst case: N × SpecReVerifyAttemptTimeout). Exported for
 // tests; not flag-bound.
 var SpecReVerifyConcurrency = 5
 
@@ -23,24 +23,10 @@ var SpecReVerifyConcurrency = 5
 // implementation detail rarely useful to operators. Exported for tests.
 var SpecReVerifyAttemptTimeout = 30 * time.Second
 
-// reverifyDemoteThreshold is how many CONSECUTIVE re-verify cycles a currently-active provider
-// must fail before it is demoted out of the pairing (MAG-2445). 1 restores the old
-// demote-on-first-failure behaviour.
-//
-// Validate is not a single probe — it already retries 3x per verification (chain_fetcher.go,
-// "we give several chances for starting up"). But those retries run back-to-back with NO delay,
-// so the entire budget is spent inside ~1s. Against an outage measured in seconds or minutes
-// they all fail identically, which is why a 40-second blip that happened to overlap an epoch
-// tick demoted the provider outright and cost it a full epoch (~15m) out of the pairing. Those
-// retries were written for a COLD path (a node still booting); applyReverification reuses
-// Validate on a HOT path where the failure mode is a transient outage, and there the only useful
-// hysteresis is across time.
-//
-// This adds the missing temporal hysteresis, matching how endpoint health already works
-// (MaxConsecutiveConnectionAttempts to disable, consecutiveHealthyProbes to re-enable): a blip
-// must persist across two epoch boundaries to demote. Keeping a genuinely dead provider paired
-// for one extra epoch is cheap — the endpoint-health path disables it within seconds and QoS
-// stops routing to it, so demotion is a coarse cleanup, not the liveness mechanism.
+// reverifyDemoteThreshold counts consecutive actual failed passes before demoting
+// an active provider. Rate limits and checks a deadline cut off are inconclusive.
+// Endpoint health and failing-check retries run independently; session epochs never
+// advance this streak without a new verification (MAG-2445, MAG-2887).
 var reverifyDemoteThreshold = 2
 
 // reverifyTier discriminates which configured list applyReverification operates
@@ -63,8 +49,32 @@ func (t reverifyTier) String() string {
 	return "unknown"
 }
 
+// The outcome field of a provider_reverified event: what the pass did to the provider's place in
+// the pairing.
+const (
+	reverifyOutcomeRecovered = "recovered" // admitted after failing an earlier verification
+	reverifyOutcomeRebuilt   = "rebuilt"   // rebuilt in place: the services it is admitted for changed
+	reverifyOutcomeKept      = "kept"      // failed, kept under the demote threshold
+	reverifyOutcomeDemoted   = "demoted"   // failed past the threshold, taken out of the pairing
+)
+
+// reverifyLifecycleAttrs are a provider_reverified event's declared fields, then its own: tier,
+// outcome and provider.
+func reverifyLifecycleAttrs(rpcEndpoint *routersession.RPCEndpoint, provider string, tier reverifyTier, outcome string) []utils.Attribute {
+	chain, apiInterface := "", ""
+	if rpcEndpoint != nil {
+		chain, apiInterface = rpcEndpoint.ChainID, rpcEndpoint.ApiInterface
+	}
+	attrs := routersession.LifecycleAttrs(provider, chain, apiInterface)
+	return append(attrs,
+		utils.LogAttr("tier", tier.String()),
+		utils.LogAttr("outcome", outcome),
+		utils.LogAttr("provider", provider),
+	)
+}
+
 // chainReverifyInputs captures the per-chain values applyReverification needs
-// each epoch tick.
+// periodic full passes and failing-check retries.
 type chainReverifyInputs struct {
 	chainParser                chainlib.ChainParser
 	rpcEndpoint                *routersession.RPCEndpoint
@@ -82,7 +92,7 @@ type chainReverifyInputs struct {
 	// It returns true when the admitted set actually moved, which is what tells
 	// applyReverification to rebuild that provider's session.
 	recordAdmission func(*routersession.RPCStaticProviderEndpoint, chainlib.ProviderAdmission) bool
-	// recordReverifiedAdmission is recordAdmission for an epoch pass: a url that
+	// recordReverifiedAdmission is recordAdmission for a full pass: a url that
 	// fails for the first time keeps its place until it has failed
 	// reverifyDemoteThreshold passes running. Nil falls back to recordAdmission.
 	recordReverifiedAdmission func(*routersession.RPCStaticProviderEndpoint, chainlib.ProviderAdmission) bool
@@ -95,7 +105,7 @@ type chainReverifyInputs struct {
 	refusedFor func(*routersession.RPCStaticProviderEndpoint) []metrics.ProviderVerificationFailure
 	// lastFailure is the check each provider last failed, keyed "<tier>|<name>" like
 	// demoteFailStreak. Written on every failed verification (boot, the retry loop,
-	// the epoch pass) and read only for a provider that is out of the pairing, so an
+	// the full pass) and read only for a provider that is out of the pairing, so an
 	// entry left behind by a provider that later passed is never published. Guarded
 	// by RPCSmartRouter.mu; lazily allocated.
 	lastFailure map[string]string
@@ -104,7 +114,7 @@ type chainReverifyInputs struct {
 	countFailedCheck func(tier reverifyTier, provider string, failure metrics.ProviderVerificationFailure)
 	// demoteFailStreak counts CONSECUTIVE failed re-verify cycles per active provider, keyed
 	// "<tier>|<name>" so a name configured in both tiers cannot share a counter. It is the only
-	// state that survives between epoch ticks, and it exists so a transient outage overlapping
+	// state that survives between full passes, and it exists so a transient outage overlapping
 	// one tick cannot demote (MAG-2445 — see reverifyDemoteThreshold). Cleared on success, on
 	// demotion, and whenever the provider is not currently active, so a re-promoted provider
 	// always starts with a full grace budget.
@@ -139,51 +149,44 @@ type chainReverifyInputs struct {
 	lastPass map[string]chainlib.ProviderAdmission
 	// verdictAt is when the probe behind each provider's last applied verdict started,
 	// keyed "<tier>|<name>". A retry probe that started before it lost a race with
-	// another pass, the epoch's, and is dropped: applying it would count that pass's
+	// another pass, the full pass's, and is dropped: applying it would count that pass's
 	// failure twice. Guarded by RPCSmartRouter.mu; lazily allocated.
 	verdictAt map[string]time.Time
-	// epochPasses counts the epoch passes started on this chain, and epochPassDone is
+	// fullPasses counts the full passes started on this chain, and fullPassDone is
 	// closed once the passes in flight have committed, nil while none is. A pass probes
 	// without the router lock (MAG-5318), so a retry of the chain waits for it before it
 	// reads the verdicts it keeps, and drops its own verdicts when a pass started while it
-	// probed (lockBetweenEpochPasses, epochPassSince). Start times alone cannot order the
+	// probed (lockBetweenFullPasses, fullPassSince). Start times alone cannot order the
 	// two: a retry re-runs only its due checks and keeps the other verdicts it read, so one
 	// that started during the pass would win over the pass's whole verdict with older
 	// ones. Guarded by RPCSmartRouter.mu.
-	epochPasses        uint64
-	epochPassesRunning int
-	epochPassDone      chan struct{}
-	// pairingResets counts the /debug/reset-pairing rebuilds of this chain. An epoch pass
+	fullPasses   uint64
+	fullPassDone chan struct{}
+	// pairingResets counts the /debug/reset-pairing rebuilds of this chain. A full pass
 	// that one overtook drops its verdicts, which it probed before the reset, and keeps the
 	// pairing the reset left (MAG-5318). Guarded by RPCSmartRouter.mu.
 	pairingResets uint64
 }
 
-// beginEpochPass marks an epoch pass in flight on the chain. Callers hold
-// RPCSmartRouter.mu, and call endEpochPass once the pass has committed.
-func (inputs *chainReverifyInputs) beginEpochPass() {
-	inputs.epochPasses++
-	if inputs.epochPassesRunning == 0 {
-		inputs.epochPassDone = make(chan struct{})
-	}
-	inputs.epochPassesRunning++
+// beginFullPass marks a full pass in flight on the chain. Callers hold
+// RPCSmartRouter.mu, and call endFullPass once the pass has committed.
+func (inputs *chainReverifyInputs) beginFullPass() {
+	inputs.fullPasses++
+	inputs.fullPassDone = make(chan struct{})
 }
 
-// endEpochPass marks an epoch pass committed, and lets the retries waiting for it go
+// endFullPass marks a full pass committed, and lets the retries waiting for it go
 // once no other is in flight. Callers hold RPCSmartRouter.mu.
-func (inputs *chainReverifyInputs) endEpochPass() {
-	inputs.epochPassesRunning--
-	if inputs.epochPassesRunning == 0 {
-		close(inputs.epochPassDone)
-		inputs.epochPassDone = nil
-	}
+func (inputs *chainReverifyInputs) endFullPass() {
+	close(inputs.fullPassDone)
+	inputs.fullPassDone = nil
 }
 
-// epochPassSince reports whether an epoch pass started on the chain after a retry read
-// passes (lockBetweenEpochPasses). That pass verifies every provider whole and its
+// fullPassSince reports whether a full pass started on the chain after a retry read
+// passes (lockBetweenFullPasses). That pass verifies every provider whole and its
 // verdicts are the newer, so the retry's are dropped. Callers hold RPCSmartRouter.mu.
-func (inputs *chainReverifyInputs) epochPassSince(passes uint64) bool {
-	return inputs != nil && inputs.epochPasses != passes
+func (inputs *chainReverifyInputs) fullPassSince(passes uint64) bool {
+	return inputs != nil && inputs.fullPasses != passes
 }
 
 // superseded reports whether a verdict newer than a probe started at started was
@@ -212,7 +215,7 @@ const checkRateLimited = "rate-limited"
 // Callers hold RPCSmartRouter.mu.
 //
 // A rate limit is not a failed check: the node refused to answer, so nothing is counted
-// and the check the provider last failed stands, as on the epoch pass. One that has
+// and the check the provider last failed stands, as on the full pass. One that has
 // failed nothing else, out at boot on a 429, reads as rate-limited.
 func (inputs *chainReverifyInputs) noteFailure(tier reverifyTier, name string, err error) {
 	if inputs.lastFailure == nil {
@@ -440,7 +443,7 @@ func isRateLimitFailure(err error) bool {
 //
 //   - Demote: drop entries from `fresh` whose provider has now failed validation on
 //     reverifyDemoteThreshold CONSECUTIVE cycles (a provider failing for the first time is kept,
-//     so a transient outage overlapping one epoch tick costs nothing — MAG-2445). The demoted
+//     so a transient outage overlapping one pass costs nothing — MAG-2445). The demoted
 //     sessions are returned so the caller can close their DirectRPCConnections
 //     after UpdateAllProviders has swung over to the new map — closing inline
 //     would race in-flight relays still holding a pointer to the prior map.
@@ -487,6 +490,7 @@ func (inputs *chainReverifyInputs) configuredFor(tier reverifyTier) []*routerses
 // reverifyProbe is one provider's re-verification before its verdict is applied.
 type reverifyProbe struct {
 	provider *routersession.RPCStaticProviderEndpoint
+	skipped  bool // every URL was held off, so no request was sent
 	// err is the verdict: nil when the provider passed.
 	err error
 	// admission is what this pass admitted the provider for, before the merge with the
@@ -523,7 +527,7 @@ type reverifyProbe struct {
 //
 // With only, a provider named in it re-runs only those checks and keeps its other
 // verdicts from its last pass: previous's, else the admission last recorded for it (a
-// retry, MAG-3950). Nil only verifies every provider whole, as the epoch pass does.
+// retry, MAG-3950). Nil only verifies every provider whole, as the full pass does.
 func probeReverification(
 	ctx context.Context,
 	inputs *chainReverifyInputs,
@@ -551,6 +555,7 @@ func probeReverification(
 				utils.LogAttr("chain", inputs.rpcEndpoint.ChainID),
 				utils.LogAttr("provider", p.Name),
 			)
+			result.skipped = true
 			result.err = common.StatusCodeError429
 			return result
 		}
@@ -595,7 +600,7 @@ func probeReverification(
 }
 
 // failedReverification is the providers one tier's probes found failing, for the url
-// health reset the epoch pass does before it applies them (freshenTier, MAG-5855). It
+// health reset a full pass does before it applies them (MAG-5855). It
 // reads a probe as decideReverification does: a rate limit says nothing about the node,
 // a probe another pass overtook is dropped, and a pass none of whose failing checks ran
 // found nothing new. Callers hold RPCSmartRouter.mu, and call it before the verdicts are
@@ -701,10 +706,8 @@ func decideReverification(
 			switch {
 			case !wasActive:
 				toAdmit = append(toAdmit, p)
-				utils.FormatInfo("re-verify: "+tier.String()+" provider recovered",
-					utils.LogAttr("chain", inputs.rpcEndpoint.ChainID),
-					utils.LogAttr("provider", p.Name),
-				)
+				utils.FormatEvent(utils.LOG_INFO, routersession.EventProviderReverified, "re-verify: "+tier.String()+" provider recovered", nil,
+					reverifyLifecycleAttrs(inputs.rpcEndpoint, p.Name, tier, reverifyOutcomeRecovered)...)
 			case moved:
 				// Rebuild in place. Leaving it out of healthyNames demotes the stale
 				// session, so the caller closes its connections after the pairing has
@@ -714,10 +717,8 @@ func decideReverification(
 				// recovered — or one newly refused — would not reach the pairing until
 				// the provider happened to be demoted and promoted (MAG-3326 review).
 				toAdmit = append(toAdmit, p)
-				utils.FormatInfo("re-verify: rebuilding "+tier.String()+" provider, admitted services changed",
-					utils.LogAttr("chain", inputs.rpcEndpoint.ChainID),
-					utils.LogAttr("provider", p.Name),
-				)
+				utils.FormatEvent(utils.LOG_INFO, routersession.EventProviderReverified, "re-verify: rebuilding "+tier.String()+" provider, admitted services changed", nil,
+					reverifyLifecycleAttrs(inputs.rpcEndpoint, p.Name, tier, reverifyOutcomeRebuilt)...)
 			default:
 				healthyNames[p.Name] = struct{}{}
 			}
@@ -768,20 +769,18 @@ func decideReverification(
 		streak := inputs.demoteFailStreak[streakKey]
 		if streak < reverifyDemoteThreshold {
 			healthyNames[p.Name] = struct{}{} // grace: stays paired this pass
-			utils.FormatWarning("re-verify: active "+tier.String()+" failed but kept — under demote threshold", err,
-				utils.LogAttr("chain", inputs.rpcEndpoint.ChainID),
-				utils.LogAttr("provider", p.Name),
-				utils.LogAttr("consecutiveFailures", streak),
-				utils.LogAttr("demoteAfter", reverifyDemoteThreshold),
-			)
+			utils.FormatEvent(utils.LOG_WARN, routersession.EventProviderReverified, "re-verify: active "+tier.String()+" failed but kept — under demote threshold", err,
+				append(reverifyLifecycleAttrs(inputs.rpcEndpoint, p.Name, tier, reverifyOutcomeKept),
+					utils.LogAttr("consecutiveFailures", streak),
+					utils.LogAttr("demoteAfter", reverifyDemoteThreshold),
+				)...)
 			continue
 		}
 		delete(inputs.demoteFailStreak, streakKey)
-		utils.FormatWarning("re-verify: demoting active "+tier.String(), err,
-			utils.LogAttr("chain", inputs.rpcEndpoint.ChainID),
-			utils.LogAttr("provider", p.Name),
-			utils.LogAttr("consecutiveFailures", streak),
-		)
+		utils.FormatEvent(utils.LOG_WARN, routersession.EventProviderReverified, "re-verify: demoting active "+tier.String(), err,
+			append(reverifyLifecycleAttrs(inputs.rpcEndpoint, p.Name, tier, reverifyOutcomeDemoted),
+				utils.LogAttr("consecutiveFailures", streak),
+			)...)
 	}
 
 	// Demote: drop fresh entries whose provider is unhealthy. Keep their
@@ -888,8 +887,8 @@ func closeDemotedDirectConnections(demoted []*routersession.ConsumerSessionsWith
 				if err := dc.Close(); err != nil {
 					utils.FormatDebug("re-verify: error closing demoted direct connection",
 						utils.LogAttr("provider", s.PublicAddress),
-						utils.LogAttr("url", dc.GetURL()),
-						utils.LogAttr("err", err.Error()),
+						utils.LogAttr("endpoint", metrics.NodeLogName(s.PublicAddress, dc.GetURL())),
+						utils.LogAttr("err", metrics.NodeError(err, s.PublicAddress, dc.GetURL()).Error()),
 					)
 				}
 			}
@@ -921,9 +920,10 @@ var BootValidateTimeout = 30 * time.Second
 // `providers` is pre-filtered by chain + api-interface at the call site (see
 // relevantStaticProviderList in rpcsmartrouter.go), so nothing is filtered here.
 //
-// `validate` is nil in production and falls back to the real network probe; tests
-// inject a fake to exercise the partitioning and ordering without upstreams, the
-// same seam chainReverifyInputs.validateFn provides for applyReverification.
+// `validate` is the network probe: boot passes bootValidator, which also records each
+// provider's verification for verification_end, and nil falls back to it without the
+// record. Tests inject a fake to exercise the partitioning and ordering without
+// upstreams, the same seam chainReverifyInputs.validateFn provides for applyReverification.
 func validateProviderTier(
 	ctx context.Context,
 	providers []*routersession.RPCStaticProviderEndpoint,
@@ -940,22 +940,10 @@ func validateProviderTier(
 		return failedSet, nil
 	}
 	if validate == nil {
-		// Per-collection at boot, recording what each provider was admitted for.
-		// Returning nil for a service-attributable failure is the point: the
-		// provider stays, minus that service (MAG-3326).
-		validate = func(c context.Context, p *routersession.RPCStaticProviderEndpoint) error {
-			admission, err := validateProviderCollections(c, p, chainParser, BootValidateTimeout)
-			if err != nil {
-				return err
-			}
-			if recordAdmission != nil {
-				recordAdmission(p, admission)
-			}
-			return nil
-		}
+		validate = bootValidator(chainParser, recordAdmission, nil)
 	}
 
-	utils.FormatInfo("Validating providers",
+	utils.FormatDebug("Validating providers",
 		utils.LogAttr("chain", rpcEndpoint.ChainID),
 		utils.LogAttr("apiInterface", rpcEndpoint.ApiInterface),
 		utils.LogAttr("tier", tier.String()),
@@ -981,14 +969,14 @@ func validateProviderTier(
 		if err := results[i]; err != nil {
 			failedSet[p] = err
 			failedOrdered = append(failedOrdered, p)
-			utils.FormatWarning("provider validation failed — excluding from provider list", err,
+			utils.FormatWarning("provider validation failed — excluding from provider list", providerNodeError(err, p),
 				utils.LogAttr("chain", rpcEndpoint.ChainID),
 				utils.LogAttr("tier", tier.String()),
 				utils.LogAttr("provider", p.Name),
 			)
 			continue
 		}
-		utils.FormatInfo("Provider validated successfully",
+		utils.FormatDebug("Provider validated successfully",
 			utils.LogAttr("chain", rpcEndpoint.ChainID),
 			utils.LogAttr("tier", tier.String()),
 			utils.LogAttr("provider", p.Name),
@@ -1027,11 +1015,13 @@ func revalidateProviderCollections(
 ) (chainlib.ProviderAdmission, error) {
 	// The urls the router dials, generated per-path ones included, each verified on
 	// its own path (MAG-4214).
+	// The provider's name names its urls in verification's log lines and errors.
 	endpoint := &routersession.RPCProviderEndpoint{
 		NetworkAddress: provider.NetworkAddress,
 		ChainID:        provider.ChainID,
 		ApiInterface:   provider.ApiInterface,
 		NodeUrls:       dialedNodeUrls(provider.NodeUrls, chainParser, provider.ApiInterface),
+		Name:           provider.Name,
 	}
 
 	attemptCtx, attemptCancel := context.WithTimeout(ctx, timeout)
@@ -1064,4 +1054,13 @@ func revalidateProviderCollections(
 		return verificationFetcher.ValidateCollectionsAgain(attemptCtx, previous, only, skip)
 	}
 	return verificationFetcher.ValidateCollectionsExcept(attemptCtx, skip)
+}
+
+// providerNodeError is err with each of the provider's node urls named as relay_end names an
+// upstream (metrics.NodeError): a provider's error can come from any of its urls.
+func providerNodeError(err error, provider *routersession.RPCStaticProviderEndpoint) error {
+	for i := range provider.NodeUrls {
+		err = metrics.NodeError(err, provider.Name, provider.NodeUrls[i].Url)
+	}
+	return err
 }

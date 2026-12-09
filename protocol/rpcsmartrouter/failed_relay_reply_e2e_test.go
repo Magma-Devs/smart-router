@@ -55,6 +55,9 @@ type failedReplyInterface struct {
 	// staleUpstreams: every upstream reports a head far behind the chain tip, so the consistency
 	// gate turns it away.
 	staleUpstreams bool
+	// optimizer, when set, is the session manager's optimizer, so a test can count the samples the
+	// relays hand it.
+	optimizer routersession.ProviderOptimizer
 }
 
 func failedReplyInterfaces() []failedReplyInterface {
@@ -112,11 +115,13 @@ func startFailedReplyRouter(t *testing.T, iface failedReplyInterface, upstreamUR
 	return send
 }
 
-// startFailedReplyRouterWithEndpoints is startFailedReplyRouter that also returns each upstream's
-// endpoint, in the order of upstreamURLs.
-func startFailedReplyRouterWithEndpoints(t *testing.T, iface failedReplyInterface, upstreamURLs ...string) (func() failedReplyClientRead, []*routersession.Endpoint) {
+// startFailedReplyListener serves iface's chain through a real listener and router whose providers
+// are upstreamURLs, named upstream-1, upstream-2, … in that order. It returns a context that ends
+// with the test, the listener's address, and each upstream's endpoint, in the order of upstreamURLs.
+func startFailedReplyListener(t *testing.T, iface failedReplyInterface, upstreamURLs ...string) (context.Context, string, []*routersession.Endpoint) {
 	t.Helper()
-	return startFailedReplyRouterWithTiers(t, iface, upstreamURLs, nil)
+	ctx, address, endpoints, _ := startFailedReplyListenerWithTiers(t, iface, upstreamURLs, nil)
+	return ctx, address, endpoints
 }
 
 // startFailedReplyRouterWithTiers is startFailedReplyRouterWithEndpoints with backup providers too:
@@ -131,6 +136,15 @@ func startFailedReplyRouterWithTiers(t *testing.T, iface failedReplyInterface, p
 // startFailedReplyRouterWithServer is startFailedReplyRouterWithTiers that also returns the router,
 // for a test that reads its state.
 func startFailedReplyRouterWithServer(t *testing.T, iface failedReplyInterface, primaryURLs, backupURLs []string) (func() failedReplyClientRead, []*routersession.Endpoint, *RPCSmartRouterServer) {
+	t.Helper()
+	ctx, address, endpoints, server := startFailedReplyListenerWithTiers(t, iface, primaryURLs, backupURLs)
+	return failedReplySender(t, ctx, iface, address), endpoints, server
+}
+
+// startFailedReplyListenerWithTiers is startFailedReplyListener with backup providers too, and it
+// also returns the router: primaryURLs are the primary tier and backupURLs the backup tier, named on
+// from the primaries' names. The endpoints are the primaries' and then the backups', in the order given.
+func startFailedReplyListenerWithTiers(t *testing.T, iface failedReplyInterface, primaryURLs, backupURLs []string) (context.Context, string, []*routersession.Endpoint, *RPCSmartRouterServer) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -155,6 +169,9 @@ func startFailedReplyRouterWithServer(t *testing.T, iface failedReplyInterface, 
 		}
 	}
 	sessionManager, rpcEndpoint := createTestSessionManager(iface.chainID, iface.apiInterface)
+	if iface.optimizer != nil {
+		sessionManager = routersession.NewConsumerSessionManager(rpcEndpoint, iface.optimizer, nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	}
 	rpcEndpoint.NetworkAddress = "127.0.0.1:0"
 	rpcEndpoint.HealthCheckPath = common.DEFAULT_HEALTH_PATH
 	require.NoError(t, sessionManager.UpdateAllProviders(1, providers, backups))
@@ -182,8 +199,20 @@ func startFailedReplyRouterWithServer(t *testing.T, iface failedReplyInterface, 
 		_ = listener.Shutdown(shutdownCtx)
 	})
 	require.Eventually(t, func() bool { return listener.GetListeningAddress() != "" }, 3*time.Second, time.Millisecond)
-	address := listener.GetListeningAddress()
+	return ctx, listener.GetListeningAddress(), endpoints, server
+}
 
+// startFailedReplyRouterWithEndpoints is startFailedReplyRouter that also returns each upstream's
+// endpoint, in the order of upstreamURLs.
+func startFailedReplyRouterWithEndpoints(t *testing.T, iface failedReplyInterface, upstreamURLs ...string) (func() failedReplyClientRead, []*routersession.Endpoint) {
+	t.Helper()
+	return startFailedReplyRouterWithTiers(t, iface, upstreamURLs, nil)
+}
+
+// failedReplySender returns a function that sends iface's request to the listener at address and
+// reads the reply.
+func failedReplySender(t *testing.T, ctx context.Context, iface failedReplyInterface, address string) func() failedReplyClientRead {
+	t.Helper()
 	return func() failedReplyClientRead {
 		var body io.Reader
 		if iface.body != "" {
@@ -209,7 +238,7 @@ func startFailedReplyRouterWithServer(t *testing.T, iface failedReplyInterface, 
 			nodeError:   response.Header.Get(common.IDENTIFIED_NODE_ERROR_HEADER),
 			header:      response.Header,
 		}
-	}, endpoints, server
+	}
 }
 
 // answeringUpstream answers every request with status, body and Content-Type.

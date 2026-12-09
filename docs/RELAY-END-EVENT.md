@@ -14,7 +14,28 @@ contract for `schema` 2.
   (`utils.RedactSecrets`) and are capped at 512 bytes plus the `...truncated...` marker, which
   replaces the middle of a longer text. A gRPC call that never reached its node, and a gRPC
   subscription that could not start, write the node's address as `[address]`
-  (`common.RedactNodeAddress`); `upstream` names the node by provider.
+  (`common.RedactNodeAddress`); `upstream` names the node by provider. Any other error of a relay
+  or of a WebSocket subscribe or unsubscribe writes the node's host as `upstream` names the node,
+  and an IP address as `[address]` (`common.RedactNodeAddressAs`): `lookup node-a: no such host`.
+  The reply to a relay no node answered (`no answer from upstream: …`) names only the kind of
+  failure, never the node (MAG-5200).
+- **Log lines.** Every log line that names a node url writes it, in its `endpoint` field or in a
+  field named for it (`endpoints`, `endpointURL`, `newEndpoint`), as its provider name and the url's
+  fingerprint (`metrics.NodeLogName`): `node-a/7b58e34d`, or the
+  fingerprint alone where the line has no provider name: a chain tracker's lines (one tracker polls
+  a url for every provider that lists it), a direct connection's lines, an endpoint's health
+  lines, the node-url checks of `common`, and a url with no provider name. The relay lines that
+  name the provider alone (`direct RPC relay failed in goroutine` and the others keyed by the
+  session) write its name: `node-a`. The fingerprint is the `url` label of the url's per-url series
+  (`metrics.URLFingerprint`). The `config_effective` event lists each provider's urls by the same
+  fingerprint (`providers[].urls[].fingerprint`), which maps a line's `endpoint` to its provider
+  and url. An error such a line logs names the node as `relay_end` does: its host is written as
+  the provider name, or as the fingerprint where the line has none, and an IP address as
+  `[address]` (`metrics.NodeError`).
+- **Spans.** A sender's client span names the node as its log lines do: `net.peer.name` holds the
+  node's log name, and the error it records names the node as `relay_end` does. A span records
+  the url's scheme (`http.scheme`) and port (`net.peer.port`), and no other part of it: no
+  `http.url`.
 
 ```json
 {"level":"info","event":"relay_end","schema":2,"GUID":"7003","stateful":true,"method":"eth_sendRawTransaction","api_interface":"jsonrpc","selection":"stateful","outcome":"ok","stop_reason":"Success","served_by":"node-b","status":200,"has_reply":true,"error_code":"","error":"","latency_ms":305,"is_batch":false,"request_bytes":304,"reply_bytes":102,"tx_hash":"0x2620d49b3fa2ff073b49bce2b5f0382521afd075691e695251929cd67be4f460","attempts":[{"upstream":"node-a","outcome":"node_error","error_code":"CHAIN_NONCE_TOO_LOW","message":"nonce too low: next nonce 7, tx nonce 6","node_code":-32000,"latency_ms":2,"returned_to_client":false},{"upstream":"node-b","outcome":"ok","error_code":"","message":"","latency_ms":304,"returned_to_client":true}],"time":1792323767487910421,"message":"relay_end"}
@@ -39,7 +60,8 @@ hands anything that is not a subscription to the unary path above.
 
 Not written for: the messages a subscription pushes to its client; the teardown of a client's
 subscriptions when its socket closes or its stream ends; WebSocket frames refused by the
-connection's rate limit (refused before they are parsed); requests a listener refuses before calling
+connection's rate limit (refused before they are parsed, and counted on the connection's
+[`connection_end`](CONNECTION-END-EVENT.md)); requests a listener refuses before calling
 the router (an HTTP 405, for one); the router's own health and probe relays.
 
 ## Fields
@@ -49,7 +71,7 @@ the router (an HTTP 405, for one); the router's own health and probe relays.
 | `event` | string | always | `"relay_end"` |
 | `schema` | number | always | `2` |
 | `GUID` | string | always | The request's GUID in decimal: the value every narrative line of the request carries under `GUID`, and the `Error_GUID` its client gets in an error reply. Each WebSocket frame is a relay with a GUID of its own. `""` if the context carries none. |
-| `connection` | string | WebSocket relays | The GUID of the WebSocket connection the relay came on, which the connection's own lines carry. Groups a connection's relays. |
+| `connection` | string | WebSocket relays | The GUID of the WebSocket connection the relay came on, which the connection's own lines and its [`connection_end`](CONNECTION-END-EVENT.md) carry. Groups a connection's relays. |
 | `customer` | string | when the request names a customer | The request's customer id: the `customer-id` header of an HTTP request, of a WebSocket connection's upgrade request (every frame on the connection carries it, a frame that does not parse too), or of a gRPC call's metadata. Absent when the header is absent or empty, which the listeners pass on as `DefaultDappID`, and when it is `DefaultDappID`. Written as the caller sent it, without the metrics' `customer` label's budget: made valid UTF-8 (each run of invalid bytes becomes U+FFFD) and cut to at most 128 bytes at a character boundary. |
 | `request_id` | string | when the caller sent `X-Request-Id` | The header's first value, the id the request's narrative lines carry under `request_id`. Read on HTTP requests (`X-Request-Id`) and gRPC calls (`x-request-id` metadata); a WebSocket frame and a WebSocket subscription request carry none, because the WebSocket listener does not read the header. Cleaned like `customer`. |
 | `task_id` | string | when the caller sent `X-Task-Id` | The header's first value, read and cleaned like `request_id`. |
@@ -65,7 +87,7 @@ the router (an HTTP 405, for one); the router's own health and probe relays.
 | `status` | number | always | The HTTP status on the router's result. When every attempt failed with a protocol error, it is the status the client gets: the upstream's own status when an upstream answered (a `429` included), `504` when no upstream answered in time (a connect timeout, the request's deadline, or a hung upstream that never answered), and `502` when every attempt failed in transport otherwise (MAG-4218, MAG-4481). `0` when the router returned no result or one without a status; the listener then answers with its own status. A router built with masked errors answers a no-answer failure with `500` while this field keeps `502` or `504`. A `write_unknown` is the status the client gets: `200` on JSON-RPC, Tendermint RPC and GraphQL, whose clients would send a write again on a 5xx (MAG-5122, MAG-5232), `500` on REST. A JSON-RPC or Tendermint RPC write that was not sent is `200` too, the status of the router's reply that says so (`Router-Write-Outcome: not_sent`): its `outcome` is `no_answer` when copies were dispatched and each failed before a byte of it left the router (a refused connection, for one), and `rejected_before_dispatch` when none was dispatched, as when no provider can serve it or the provider `router-select-provider` named cannot be asked. A write pinned to a name the router does not have is `0`: the listener refuses it with a status of its own. `0` for a subscription request. |
 | `has_reply` | boolean | always | `true` exactly when `outcome` is `ok` or `node_error`: the client got an upstream's or the cache's reply, or, to a subscription request, the router's own answer. `false` on a `no_answer` whose client was sent an upstream's error status and body as is (a `503`, a `429`): the relay failed, and `status` is that upstream's status (MAG-4481). |
 | `error_code` | string | always | The verdict name of why the relay did not end `ok`: a registered router verdict (`protocol/common/error_codes.go`) or a chain's own, defined in its lava-specs spec with a class and reason, which has no number (PRD per-chain error classification §2.3); see [error_code](#error_code). `""` on `ok`. |
-| `error` | string | always | `node_error`: the node's error message. A transaction a node refused inside a normal reply is written as `cosmos tx refused: code <code>, codespace <codespace>: <log>` or `tron tx refused: <code>: <message>`. A failed `abci_query` is written as `abci query failed: code <code>, codespace <codespace>: <log>`. `write_unknown`: why the outcome is unknown ("transaction status unclear: …"), which is the message a REST client gets; a JSON-RPC or Tendermint RPC client reads Part I's sentence instead ("Status unknown - this transaction may have been broadcast. Look up <hash> before signing anything new."). Any other failure: the error the relay ended with. `""` on `ok`. |
+| `error` | string | always | `node_error`: the node's error message. A transaction a node refused inside a normal reply is written as `cosmos tx refused: code <code>, codespace <codespace>: <log>` or `tron tx refused: <code>: <message>`. A failed `abci_query` is written as `abci query failed: code <code>, codespace <codespace>: <log>`, and a CosmWasm smart query whose contract run failed, on gRPC or REST, as `contract query failed: <the node's text>`. `write_unknown`: why the outcome is unknown ("transaction status unclear: …"), which is the message a REST client gets; a JSON-RPC or Tendermint RPC client reads Part I's sentence instead ("Status unknown - this transaction may have been broadcast. Look up <hash> before signing anything new."). Any other failure: the error the relay ended with. `""` on `ok`. |
 | `latency_ms` | number | always | Milliseconds from the router taking the request to the event. A request that parses is timed from `SendParsedRelay` (the parse is not counted); one that does not, from `SendRelay`; a WebSocket frame that does not parse, from its parse. |
 | `is_batch` | boolean | always | A JSON-RPC batch. A batch refused while it is parsed (too large, or not accepted by the chain) is `true` too. |
 | `request_bytes` | number | when the request has a body | The length in bytes of the request data the router relays: a JSON-RPC, Tendermint or GraphQL body (a batch's whole body), a REST request's body, a gRPC call's message. Absent for a request without one (a REST `GET`, a Tendermint URI request) and for a request that did not parse. |
@@ -80,6 +102,7 @@ the router (an HTTP 405, for one); the router's own health and probe relays.
 | `tx_log` | string | when `tx_code` is not `0` | The node's reason for the refusal, redacted and capped like `error`. |
 | `skipped` | array | when the consistency check passed an upstream over | One entry each time the consistency check passed an upstream over before sending because it was too far behind the chain tip: `upstream`, `lag` (blocks behind the tip), `threshold` (the lag allowed) and `batch` (the batch it was passed over in). A skipped upstream got no request then; it is in `attempts` only if it was sent later, as a stale fallback. |
 | `attempts` | array | when `stateful` is `true`, when `outcome` is not `ok`, when the relay took more than one attempt or its only attempt failed (a retry, a hedge, a recovery on another upstream), or when an upstream was skipped | One entry per upstream attempt; see [attempts](#attempts). `[]` when nothing was sent. A read its first attempt answered leaves it out. |
+| `cross_validation` | object | when `selection` is `cross_validation` | The rule the request was held to and how its round went; see [cross_validation](#cross_validation). |
 
 LogQL's `json` parser renders numbers and booleans as strings (`has_reply="false"`, `status="500"`)
 and skips arrays; `| json attempts="attempts"` extracts the raw array. The fleet's log collector puts
@@ -124,10 +147,12 @@ does not answer too.
 | --- | --- | --- |
 | `ok` | An upstream's or the cache's reply that is not a node error | `SendParsedRelay` returns a reply and no error: the first success (stateless, stateful), the quorum winner (cross-validation), or a cache hit |
 | `node_error` | A node's error reply, passed through | `SendParsedRelay` returns a node error with no error: `processNonCrossValidationResult` when nothing succeeded, or a cached node error. A node's rate-limit reply is one too. |
-| `write_unknown` | REST: "transaction status unclear: …" with the reason, HTTP 500. JSON-RPC and Tendermint RPC: the router's `OUTCOME_UNKNOWN` reply, HTTP 200 (to a batch, a batch reply: each request with an id answered under its id, a write with this reply and a read with the router's no-answer error; a batch of notifications gets no body), with `Router-Write-Outcome: unknown` and the hash where the chain has a formula (MAG-5232). GraphQL: its own HTTP 200 reply (MAG-5122) | `SendParsedRelay` returns an `unclearWriteError` (`unclearWriteOutcomeFor`, and on JSON-RPC and Tendermint RPC `writeVerdictFor`): a stateful relay where no upstream accepted, and one was still silent when the budget ran out or its connection died after the request went out. On JSON-RPC and Tendermint RPC also any copy answered with a status other than 401, 402 and 403 (a 429 included, which a gateway can send after it passed the write on), or with a 2xx that is not JSON-RPC ("a node answered with an error that does not prove the transaction was refused"). A copy whose reply is the node's own JSON-RPC answer is left to the rule above: any JSON-RPC reply under a 2xx, beside a copy that may have run too, and one that says the slot is already used under any other status but 401, 402, 403, 429 and the statuses the registry reads as may have reached the node, when no copy may have run. Under those statuses, as under a 429, a slot-used reply is a copy that may have run too. Under any other status but those four (any non-2xx, a 5xx above all), except one the registry reads as may have reached the node (502, 504, 522, 524 and every 5xx no status row names), which is read by its status whatever its body, as a 429 is, a JSON-RPC reply goes back as it came only when the registry flags its verdict (`WriteAnswerForwarded`) and no copy may have run: the caller's mistake, a method the node does not serve (-32601 under a 404 or a 405, -32004), or the chain's own verdict ("insufficient funds", a nonce too low, Solana's failed preflight, bitcoind's errors under its 500, a transaction or block the node does not hold). Beside a copy that may have run the write is unknown. Every other reply under such a status is a copy that may have run: a gateway's own JSON-RPC error under a 5xx ("Internal error"), a throttle in the body, a body the registry cannot read, EIP-1474's generic -32001 and -32002, CometBFT's "timed out waiting for tx to be included in a block", the transaction already known ("tx already exists in cache", "already known"), and any verdict the registry has not flagged, a verdict added later included. The session's score reads a throttle, the generic codes, a commit timeout and an already-known verdict as the node's answer. The reason says which, first match wins: no node answered before a deadline ("timeout reached before any node responded"), some did but not every one ("… before every node responded"), a connection broke after it was established (a reset, an EOF or a 502: "a node's answer was lost after the transaction was sent"), a node answered with an error its chain's write rows read as "may have run" (Sui's GraphQL `executeTransaction`, MAG-4909: "a node's answer does not show whether the transaction ran"), or anything else, such as a cancellation or an unclassified error ("a request to a node ended without an answer"). An attempt that timed out counts as not answered, whatever the deadline: the budget, the attempt's own, a dial or a response, or a gateway's 504 |
-| `no_answer` | An error, after at least one upstream was asked. A JSON-RPC or Tendermint RPC write each of whose copies failed before a byte of it left the router: the router's `NO_PROVIDER_ANSWER` reply, HTTP 200, `Router-Write-Outcome: not_sent` (MAG-5232); to a batch that holds a write, a batch reply with each request with an id under its id, a write with that reply and a read with `NO_PROVIDER_ANSWER` and a sentence about the request. A JSON-RPC batch that no provider answered gets the router's no-answer error once for each request with an id | `SendParsedRelay` returns an error with a dispatched attempt: every attempt failed in transport, timed out, was rate limited or answered an HTTP error status, or cross-validation found no quorum. When an upstream answered, the client gets its status and body as is, and `status` says which (MAG-4481) |
-| `rejected_before_dispatch` | An error; no upstream was asked. A JSON-RPC or Tendermint RPC write: the router's reply that it was not sent, HTTP 200, `Router-Write-Outcome: not_sent` (MAG-5232), with `NO_PROVIDERS`, `PROVIDER_UNAVAILABLE`, `REQUEST_REFUSED` for a batch that holds a write and a request that needs an add-on no write in it needs (each request told to send the write in its own request), or `NO_PROVIDER_ANSWER` for any other reason; to a batch that holds a write, a batch reply in which each read gets the same code with a sentence about the request. A pin to a name the router does not have is the exception: the listener refuses it. A gRPC write: `Router-Write-Outcome: not_sent` among the trailers (MAG-5134). The reply names no upstream, no retry and no `router-fast-tx-participants`. A gRPC request whose every attempt is `not_sent` gets `UNAVAILABLE`, "The request was not sent: no provider gave the router the definitions needed to build it", or `INVALID_ARGUMENT` when its JSON is not JSON the method's message reads | `SendRelay` or the WebSocket manager: the request does not parse (unsupported shape, refused batch). `SendParsedRelay` with nothing dispatched: a batch that holds a write and a request that needs an add-on no write in it needs, invalid cross-validation headers, the cross-validation capacity check, an empty provider pool, an unavailable pinned provider (the select-provider directive), every endpoint failing consistency pre-validation, or the deadline expiring before dispatch. Also a relay whose every attempt is `not_sent`: the router held no definition of the gRPC method to build the request with (MAG-5134), the upstream's lookup of a type the request names failed, or the request's JSON is not JSON the method's message reads (MAG-5676) |
+| `write_unknown` | REST: "transaction status unclear: …" with the reason, HTTP 500. JSON-RPC and Tendermint RPC: the router's `OUTCOME_UNKNOWN` reply, HTTP 200 (to a batch, a batch reply: each request with an id answered under its id, a write with this reply and a read with the router's compact no-answer error, as the paragraph below the table says; a batch of notifications gets no body), with `Router-Write-Outcome: unknown` and the hash where the chain has a formula (MAG-5232). GraphQL: its own HTTP 200 reply (MAG-5122) | `SendParsedRelay` returns an `unclearWriteError` (`unclearWriteOutcomeFor`, and on JSON-RPC and Tendermint RPC `writeVerdictFor`): a stateful relay where no upstream accepted, and one was still silent when the budget ran out or its connection died after the request went out. On JSON-RPC and Tendermint RPC also any copy answered with a status other than 401, 402 and 403 (a 429 included, which a gateway can send after it passed the write on), or with a 2xx that is not JSON-RPC ("a node answered with an error that does not prove the transaction was refused"). A copy whose reply is the node's own JSON-RPC answer is left to the rule above: any JSON-RPC reply under a 2xx, beside a copy that may have run too, and one that says the slot is already used under any other status but 401, 402, 403, 429 and the statuses the registry reads as may have reached the node, when no copy may have run. Under those statuses, as under a 429, a slot-used reply is a copy that may have run too. Under any other status but those four (any non-2xx, a 5xx above all), except one the registry reads as may have reached the node (502, 504, 522, 524 and every 5xx no status row names), which is read by its status whatever its body, as a 429 is, a JSON-RPC reply goes back as it came only when the registry flags its verdict (`WriteAnswerForwarded`) and no copy may have run: the caller's mistake, a method the node does not serve (-32601 under a 404 or a 405, -32004), or the chain's own verdict ("insufficient funds", a nonce too low, Solana's failed preflight, bitcoind's errors under its 500, a transaction or block the node does not hold). Beside a copy that may have run the write is unknown. Every other reply under such a status is a copy that may have run: a gateway's own JSON-RPC error under a 5xx ("Internal error"), a throttle in the body, a body the registry cannot read, EIP-1474's generic -32001 and -32002, CometBFT's "timed out waiting for tx to be included in a block", the transaction already known ("tx already exists in cache", "already known"), and any verdict the registry has not flagged, a verdict added later included. The session's score reads a throttle, the generic codes, a commit timeout and an already-known verdict as the node's answer. The reason says which, first match wins: no node answered before a deadline ("timeout reached before any node responded"), some did but not every one ("… before every node responded"), a connection broke after it was established (a reset, an EOF or a 502: "a node's answer was lost after the transaction was sent"), a node answered with an error its chain's write rows read as "may have run" (Sui's GraphQL `executeTransaction`, MAG-4909: "a node's answer does not show whether the transaction ran"), or anything else, such as a cancellation or an unclassified error ("a request to a node ended without an answer"). An attempt that timed out counts as not answered, whatever the deadline: the budget, the attempt's own, a dial or a response, or a gateway's 504 |
+| `no_answer` | An error, after at least one upstream was asked. A JSON-RPC or Tendermint RPC write each of whose copies failed before a byte of it left the router: the router's `NO_PROVIDER_ANSWER` reply, HTTP 200, `Router-Write-Outcome: not_sent` (MAG-5232); to a batch that holds a write, a batch reply with each request with an id under its id, a write with that reply and a read with a compact `NO_PROVIDER_ANSWER`: a sentence about the request and `router_error` alone in `data`. A JSON-RPC batch that no provider answered gets the router's no-answer error once for each request with an id | `SendParsedRelay` returns an error with a dispatched attempt: every attempt failed in transport, timed out, was rate limited or answered an HTTP error status, or cross-validation found no quorum. When an upstream answered, the client gets its status and body as is, and `status` says which (MAG-4481) |
+| `rejected_before_dispatch` | An error; no upstream was asked. A JSON-RPC or Tendermint RPC write: the router's reply that it was not sent, HTTP 200, `Router-Write-Outcome: not_sent` (MAG-5232), with `NO_PROVIDERS`, `PROVIDER_UNAVAILABLE`, `REQUEST_REFUSED` for a batch that holds a write and a request that needs an add-on no write in it needs (each request told to send the write in its own request), or `NO_PROVIDER_ANSWER` for any other reason; to a batch that holds a write, a batch reply in which each write gets that reply and each read a compact one: the same code with a sentence about the request and `router_error` alone in `data`. A pin to a name the router does not have is the exception: the listener refuses it, for a batch that holds a write too, with one reply. A gRPC write: `Router-Write-Outcome: not_sent` among the trailers (MAG-5134). The reply names no upstream, no retry and no `router-fast-tx-participants`. A gRPC request whose every attempt is `not_sent` gets `UNAVAILABLE`, "The request was not sent: no provider gave the router the definitions needed to build it", or `INVALID_ARGUMENT` when its JSON is not JSON the method's message reads | `SendRelay` or the WebSocket manager: the request does not parse (unsupported shape, refused batch). `SendParsedRelay` with nothing dispatched: a batch that holds a write and a request that needs an add-on no write in it needs, invalid cross-validation headers, the cross-validation capacity check, an empty provider pool, an unavailable pinned provider (the select-provider directive), every endpoint failing consistency pre-validation, or the deadline expiring before dispatch. Also a relay whose every attempt is `not_sent`: the router held no definition of the gRPC method to build the request with (MAG-5134), the upstream's lookup of a type the request names failed, or the request's JSON is not JSON the method's message reads (MAG-5676) |
 | `router_error` | An error, or nothing usable | The router's own machinery failed (`routerFault`): its task loop could not start, the task channel closed without a final instruction, or a relay had no request data. Also `SendParsedRelay` returning neither a reply nor an error, which includes a panic inside it |
+
+**A batch that holds a write.** The router's own reply to a JSON-RPC or Tendermint RPC batch that holds a write (`write_unknown`, `no_answer`, `rejected_before_dispatch`) answers every request that has an id under its id, in the batch's order, however many requests it holds. Each write gets the write's full reply: its code and sentence, and `router_error`, `write_outcome` and `guid` in `error.data`. Each read gets a compact error object: its code, a short sentence about the request, and `router_error` alone in `data`, which tells the router's code from a node's error that uses the same number. On HTTP the guid is in the reply's `Router-Guid` header. A WebSocket frame has no headers, so there each read's `data` carries the `guid` too. `Router-Write-Outcome` speaks for the whole batch on HTTP. A batch with no request that has an id gets no body. Which requests of a batch are writes, and their ids, are read when the batch is parsed (MAG-5939).
 
 ## attempts
 
@@ -167,6 +192,31 @@ An attempt with no result when the relay ends is `timeout` if the budget ran out
 otherwise. Its upstream may still act on the request: a stateful write keeps delivering for up to
 5 s after the relay ends, so a transaction reported this way may still land.
 
+## cross_validation
+
+A cross-validated request asks several providers and serves an answer only when enough of them
+agree. The object carries the rule as resolved for the request (the caller's headers within the
+method's policy) and the round as it stood when the relay ended. The providers themselves, with
+each one's outcome, are in `attempts`.
+
+| Field | Type | Value |
+| --- | --- | --- |
+| `agreement_threshold` | number | How many answers have to agree. |
+| `max_participants` | number | How many providers the request may ask. |
+| `min_groups` | number | How many provider groups the agreeing answers have to span; `1` when the rule asks for no spread. |
+| `per_group_quorum` | boolean | `true` when each of `min_groups` groups has to reach `agreement_threshold` on its own. |
+| `asked` | number | The providers the request was sent to. A provider whose attempt is `not_sent` is not one of them. `0` when the request was refused before anything was sent. |
+| `answers` | number | The providers that answered with a reply that is not a node error, by the time the relay ended. A round that reaches its threshold ends without waiting for the rest, so on an `ok` this can be less than `asked`. |
+| `node_errors` | number | The providers that answered with a node error, which do not count toward agreement. |
+| `most_agreeing` | number | The size of the largest set of answers that agree with each other. On a failed round, how close it came to `agreement_threshold`. |
+| `reason` | string | Why the round failed, the value of the `router-cross-validation-failure-reason` reply header: `insufficient-responses`, `no-agreement`, `diversity-unmet`, `group-quorum-unmet`, or, for a request refused before anything was sent, `insufficient-capacity` or `insufficient-groups`. `""` when the round did not fail: the client got an agreed answer, or it left (`stop_reason` `CallerGone`) before any attempt came back, which `has_reply` tells apart. A client that leaves after an attempt came back gets the reason the round's results give by then, as the reply header does: `insufficient-responses` while fewer than `agreement_threshold` answered. |
+
+Absent when the relay ended before its selection was known: `selection` is `""`, as for invalid
+cross-validation headers.
+
+The `cross-validation record` line, written once per cross-validated request for compliance, carries
+the same rule beside each provider's digest; `GUID` here is its `requestId`.
+
 ## error_code
 
 For `node_error`, the code of the node error the client got. For `write_unknown`, the first of:
@@ -198,7 +248,9 @@ For `no_answer`, `rejected_before_dispatch` and `router_error`, the first rule t
 A WebSocket subscribe, unsubscribe or unsubscribe-all frame, and the open of a gRPC server stream,
 is a relay too: it is a request a client waits on, and Substrate's submit-and-watch methods submit
 a transaction through one. Its event has `selection` `subscription`, `stateful` from the spec like
-any relay, and its fields from what the subscription manager did:
+any relay, and its fields from what the subscription manager did. The subscription a WebSocket
+subscribe or a gRPC server stream opens or joins has an event of its own when it ends,
+[`subscription_end`](SUBSCRIPTION-END-EVENT.md), which carries this event's `GUID`:
 
 | The manager | `outcome` | `served_by` | `attempts` |
 | --- | --- | --- | --- |
@@ -222,7 +274,8 @@ or a binary body the method's input message does not read, or a method that is n
 server-streaming).
 
 The upstream is named by provider, as on every relay; the manager picks it by node URL, which may
-carry a credential. The messages a subscription pushes afterwards, and a subscription restored after
+carry a credential. A node URL the manager holds no provider name for is named by its fingerprint,
+the `url` label of its per-url metrics (the first 8 hex digits of the URL's sha256). The messages a subscription pushes afterwards, and a subscription restored after
 its upstream connection drops, write no event.
 
 ## Reading one request's event
@@ -260,6 +313,10 @@ as `/REDACTED`, so `method` never starts with `/`; slashes inside it survive. `e
 
 Adding a field leaves `schema` as it is. Removing a field, changing a field's type or meaning, or adding
 a value to `outcome` or to an attempt's `outcome` bumps it.
+
+The release's [telemetry catalog](METRICS.md#telemetry-catalog) lists the fields this version writes,
+read from the event's marshallers; `TestRelayEndCatalog_MatchesTheContract` holds them to the tables
+above.
 
 | `schema` | Change |
 | --- | --- |
@@ -303,6 +360,29 @@ reported. The router leaves the hash empty when no such bytes or reply hash exis
 
 Upstream gRPC nodes can optionally set `grpc-config.max-receive-message-size` in
 bytes; zero retains the default 512 MiB limit.
+
+### EVM JSON-RPC write verdicts
+
+An EVM raw-transaction send on JSON-RPC (`eth_sendRawTransaction` and its variants),
+alone and not in a batch, on a chain that serves EVM JSON-RPC, is accepted when a copy
+shows the node holds the transaction (MAG-5242). That is a copy that served it, or a
+copy that answered under a 2xx that it already holds the transaction, read as
+`CHAIN_TX_ALREADY_KNOWN` (geth's and Erigon's "already known", Nethermind's
+"AlreadyKnown", Besu's "Known transaction"). Accepted beats every other copy: a
+"nonce too low" that came back first, a 5xx, a 429, a timeout, a copy that never
+answered. The fan-out ends on the first copy that served the write, as for any write,
+and an already-known copy does not end it. The first copy that served the write is the
+reply when one does; otherwise the client gets the first
+already-known copy as the node sent it, with no `router-identified-node-error`. Either
+way the reply carries `Router-Write-Outcome: accepted` and `Router-Tx-Hash`. The hash
+is keccak-256 of the signed bytes, or the hash a served copy returned when the router
+does not compute one (a ZKsync EIP-712 transaction). In `relay_end`, the
+already-known copy is the attempt with `returned_to_client`, and `outcome` is
+`node_error`, as it is for the node's own reply.
+
+An already-known reply under any other status is still read by that status, so the
+write is unknown. A write every copy answered "nonce too low" goes back as the node's
+reply, with no outcome.
 
 For the three bundled transaction methods, the upstream unary call reads the gRPC
 message envelope and the server's actual `grpc-status` separately over HTTP/2.
