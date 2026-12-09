@@ -258,6 +258,10 @@ func TestCustomerOutcome_ACallersErrorCountsAgainstNoProvider(t *testing.T) {
 				return
 			}
 			require.Equal(t, 1.0, nodeErrors, "the control's node error is counted")
+			// The harness sees a failure sample when there is one: the caller's case above reads zero
+			// because none was sent, not because none could be seen.
+			require.Eventually(t, func() bool { return spy.failures.Load() >= 1 }, 5*time.Second, 10*time.Millisecond,
+				"the control's provider fault is a failure sample for the provider's score")
 		})
 	}
 }
@@ -643,4 +647,18 @@ func TestCustomerOutcome_CountsTheUpstreamReplyTheClientGot(t *testing.T) {
 	require.NotNil(t, result.ClientFacing, "the client gets an upstream's reply")
 	require.GreaterOrEqual(t, result.ClientFacing.UpstreamStatus, http.StatusInternalServerError)
 	counters.requireCountedOnce(t, counted{outcome: "provider_fault", notFound: "false"})
+}
+
+// The counter reads its write_outcome label from the reply's Router-Write-Outcome header
+// (replyWriteOutcome), so its values are the header's: one name each, spelled once per package and
+// held equal here, since a value the counter does not list is counted as none.
+func TestCustomerOutcome_WriteOutcomeLabelsAreTheHeadersValues(t *testing.T) {
+	for header, label := range map[string]string{
+		writeOutcomeAccepted: metrics.WriteOutcomeAccepted,
+		writeOutcomeRejected: metrics.WriteOutcomeRejected,
+		writeOutcomeNotSent:  metrics.WriteOutcomeNotSent,
+		writeOutcomeUnknown:  metrics.WriteOutcomeUnknown,
+	} {
+		require.Equal(t, header, label)
+	}
 }
