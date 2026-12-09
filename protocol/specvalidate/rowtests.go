@@ -762,7 +762,6 @@ func withPointer(pointer string, value any) (any, bool) {
 	return value, true
 }
 
-// outcome is what a verdict of the order says, as a case records it.
 // classify is the verdict the router gives record under ctx with the chain's rows acting: the order,
 // and on a REST read or a JSON-RPC or Tendermint RPC reply the chapter's order on top where no row
 // decided (common.RESTReadOnTop, common.JSONRPCReplyOnTop).
@@ -770,6 +769,7 @@ func (t *rowTester) classify(record common.ErrorRecord, ctx common.ReplyContext)
 	return common.JSONRPCReplyOnTop(common.RESTReadOnTop(t.policy.Classify(t.scope, record, ctx), record, ctx), record)
 }
 
+// outcome is what a verdict of the order says, as a case records it.
 func (t *rowTester) outcome(verdict common.Verdict, isWrite bool) RowTestOutcome {
 	outcome := RowTestOutcome{Stage: verdict.Stage.String()}
 	if verdict.Row != nil {

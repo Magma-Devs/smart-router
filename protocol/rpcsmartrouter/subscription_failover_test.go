@@ -276,6 +276,13 @@ func TestWSSubscribe_FailsOverOnlyPastRefusalsAnotherEndpointCouldServe(t *testi
 			refusal:      rpcclient.JsonError{Code: -32603, Message: "Internal error", Data: "failed to parse query: offset 3: unexpected operator ="},
 			endsFailover: true,
 		},
+		{
+			// A condition that does not compile is the caller's as well (v0.38 on), behind the same
+			// "failed to parse query: ".
+			name:         "CometBFT: a subscribe query that does not compile, the reason in data",
+			refusal:      rpcclient.JsonError{Code: -32603, Message: "Internal error", Data: "failed to parse query: compile tm.event > 'x': invalid op/arg combination (>, string)"},
+			endsFailover: true,
+		},
 	}
 	for _, sc := range scenarios {
 		t.Run(sc.name, func(t *testing.T) {
@@ -341,6 +348,7 @@ func TestEveryEndpointWouldRefuse_ReadsTheErrorRegistry(t *testing.T) {
 		{"EVM rate limit as -32005, which the registry rates non-retryable", jsonRPCAnswer(-32005, "Limit exceeded"), false},
 		{"JSON-RPC answer the registry does not know", jsonRPCAnswer(-31999, "the node says something new"), false},
 		{"CometBFT internal error whose data is a query that does not parse", jsonRPCAnswerWithData(-32603, "Internal error", "failed to parse query: offset 3: unexpected operator ="), true},
+		{"CometBFT internal error whose data is a query that does not compile", jsonRPCAnswerWithData(-32603, "Internal error", "failed to parse query: compile tm.event > 'x': invalid op/arg combination (>, string)"), true},
 		{"CometBFT internal error whose data is a query too long", jsonRPCAnswerWithData(-32603, "Internal error", "maximum query length exceeded"), true},
 		{"CometBFT internal error whose data is the node's own failure", jsonRPCAnswerWithData(-32603, "Internal error", "failed to subscribe: context deadline exceeded"), false},
 		{"gRPC InvalidArgument", grpcAnswer(codes.InvalidArgument, "invalid request"), true},

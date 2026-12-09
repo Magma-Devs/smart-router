@@ -710,10 +710,10 @@ func MessageRegex(pattern string) ErrorMatcher {
 
 // CodeAndMessage matches only when BOTH the error code and a case-insensitive
 // message substring match. It exists for rows whose message alone is too broad to
-// stand on its own: nodeos says "unknown block" in a 400, but the same words in a
-// 500 body are not evidence of a block-not-found, and on REST the raw response body
-// is what reaches the matcher as the message (extractErrorMessage's fallback), so a
-// bare substring row is matched against whatever the upstream happened to print.
+// stand on its own: the Sidecar says "unable to retrieve header and parent" in a 500,
+// but the same words under another status are not its, and on REST the raw response
+// body is what reaches the matcher as the message (extractErrorMessage's fallback), so
+// a bare substring row is matched against whatever the upstream happened to print.
 type codeAndMessageMatcher struct {
 	code      int
 	substring string // pre-lowercased at construction time
@@ -731,6 +731,25 @@ func (m codeAndMessageMatcher) matchesLowered(errorCode int, loweredMessage stri
 
 func CodeAndMessage(code int, substring string) ErrorMatcher {
 	return codeAndMessageMatcher{code: code, substring: strings.ToLower(substring)}
+}
+
+// codeAndMessageRegex matches only when BOTH the error code and the regex on the message match: a
+// node's own sentence (MessageRegex) that it writes under one status only, or a row in a node
+// software's own shape, its code and a sentence that needs a pattern, such as geth's -32000 and an
+// rlp error that names a transaction type (MAG-5268). Unlike CodeAndMessage, the match is
+// case-sensitive, as MessageRegex's is: the pattern is matched against the message as the node wrote
+// it. A row that must also take another casing says so in its pattern, with (?i).
+type codeAndMessageRegexMatcher struct {
+	code int
+	re   *regexp.Regexp
+}
+
+func (m codeAndMessageRegexMatcher) Matches(errorCode int, errorMessage string) bool {
+	return errorCode == m.code && m.re.MatchString(errorMessage)
+}
+
+func codeAndMessageRegex(code int, pattern string) ErrorMatcher {
+	return codeAndMessageRegexMatcher{code: code, re: regexp.MustCompile(pattern)}
 }
 
 // HTTPStatusContains matches an HTTP status in an error message where the router wrote it, and

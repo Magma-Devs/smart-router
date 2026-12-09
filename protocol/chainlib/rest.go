@@ -83,8 +83,14 @@ func (apip *RestChainParser) ParseMsg(urlPath string, data []byte, connectionTyp
 	// The sender resolves the path's dot segments before it joins the path to the node url, plain or
 	// percent-encoded (common.JoinURLPath). The spec api, the broadcast check, the requested block and
 	// the path the message carries are all read off that resolved path, so the router handles the
-	// request as the api the node is asked for.
-	if resolved := common.ResolveDotSegments(urlObj.Path); resolved != urlObj.Path {
+	// request as the api the node is asked for. The leading slashes of the decoded path are one, as
+	// the listener makes a client's literal ones (restRequestPath): "/%2Fx/y" is read, and sent, as
+	// "/x/y" (MAG-5259).
+	resolved := common.ResolveDotSegments(urlObj.Path)
+	if strings.HasPrefix(resolved, "//") {
+		resolved = common.CollapseLeadingSlashes(resolved)
+	}
+	if resolved != urlObj.Path {
 		urlObj.Path, urlObj.RawPath = resolved, ""
 		urlPath = urlObj.String()
 	}
@@ -268,7 +274,7 @@ func RestMethodCarriesBody(method string) bool {
 // Default read API while the node received the whole path (MAG-3970, MAG-3973). Collapsing
 // the leading slashes before either side sees the path keeps the two in agreement.
 func restRequestPath(fiberCtx *fiber.Ctx) string {
-	return "/" + strings.TrimLeft(fiberCtx.Params("*"), "/")
+	return common.CollapseLeadingSlashes(fiberCtx.Params("*"))
 }
 
 // NewRestChainListener creates a new instance of RestChainListener
@@ -401,13 +407,19 @@ func (rcp *RestChainProxy) SendNodeMsg(ctx context.Context, chainMessage ChainMe
 	}
 
 	msgBuffer := bytes.NewBuffer(nodeMessage.Msg)
-	urlPath := rcp.NodeUrl.Url + nodeMessage.Path
+	// The node url and the path are joined as the REST relay joins them (common.NodeUrl.RequestURL),
+	// so a provider's checks (admission, re-verification, health) ask the node for the path and query
+	// its relays ask for (MAG-5259).
+	urlPath, err := rcp.NodeUrl.RequestURL(nodeMessage.Path)
+	if err != nil {
+		return nil, err
+	}
 
 	// set context with timeout
 	connectCtx, cancel := rcp.CapTimeoutForSend(ctx, chainMessage)
 	defer cancel()
 	// A check follows redirects as a relay of the same request does (MAG-5254): a read's to the url's
-	// own site only, a write's never.
+	// own site only, a write's to its own site's 307 or 308 only.
 	connectCtx = routersession.WithRedirectPolicy(connectCtx, routersession.RESTRedirects(nodeMessage.IsRead()), rcp.NodeUrl.AuthConfig.AuthQuery)
 
 	req, err := http.NewRequestWithContext(connectCtx, connectionTypeSlected, rcp.NodeUrl.AuthConfig.AddAuthPath(urlPath), msgBuffer)

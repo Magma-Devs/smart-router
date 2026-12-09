@@ -40,12 +40,14 @@ type EndpointPoller struct {
 	onPollObservation func(block int64, latency time.Duration, err error, at time.Time)
 
 	// onTrackerRequest, if set, is invoked ONCE for every upstream request this poller
-	// actually sends, with the request's kind (metrics.TrackerRequestKind*). The
-	// EndpointMonitor wires it to the tracker request counter. Called from sendRawRequest —
-	// the single transport chokepoint all three request paths funnel through — so it counts
-	// requests the node received, never poll ticks that returned early or were gated away.
+	// sends or tries to send, with the request's kind (metrics.TrackerRequestKind*) and how the
+	// send ended (nil on success). The EndpointMonitor wires it to the tracker request counter and
+	// the internal-operations counter (MAG-4563). Called from sendRawRequest — the single
+	// transport chokepoint all three request paths funnel through — so it counts the requests
+	// tried on the connection, failed ones included, never poll ticks that returned early or
+	// were gated away. Some it counts failed never reached the network: see sendRawRequest.
 	// Nil in standalone/test use.
-	onTrackerRequest func(kind string)
+	onTrackerRequest func(kind string, err error)
 
 	// onBlockFetch, if set, is invoked once per FetchBlockHashByNum the spec lets this poller
 	// make (it maps GET_BLOCK_BY_NUM), with whether it got the hash. A Solana fetch that retries a skipped slot is one fetch.
@@ -510,20 +512,29 @@ func (ecf *EndpointPoller) sendRawRequest(ctx context.Context, requestData []byt
 	if ecf.directConnection == nil {
 		return nil, fmt.Errorf("no direct connection for endpoint %s", ecf.logName())
 	}
-	// Counted for every request that goes out, so the number matches what the upstream
-	// node was actually asked for. Deliberately AFTER the no-connection guard above (nothing
-	// was sent, so nothing is counted); a request that fails or times out still reached the
-	// node and still cost it work, and counts.
+	// Counted for every request tried on the connection, with how the send ended. Deliberately
+	// AFTER the no-connection guard above (nothing was tried, so nothing is counted); a request
+	// that was tried and failed or timed out counts, as failed, whether or not it reached the node.
 	//
 	// A gRPC poll the router could not build, for want of a method definition no provider of the
 	// chain has given, never left the router (routersession.ErrNoMethodDescriptor): the node was
 	// asked nothing, so it is not counted either (MAG-5134).
+	//
+	// Every other error counts as failed, the ones the router raised itself before anything reached
+	// the network included: a gRPC poll whose own context ended while it waited for its method
+	// definition ("gRPC descriptor lookup outlived the relay", MAG-2860; its error keeps the
+	// context's, without ErrNoMethodDescriptor, so that a relay the router ended keeps its
+	// cancellation, and routersession.RequestNeverSent does not read it as never sent either), a
+	// gRPC request without its method path, a body the connection could not convert to the
+	// method's input, an HTTP request it could not build, and a connection it had closed. So does
+	// a gRPC reply the node answered OK that the connection could not re-encode. The old tracker
+	// counter counts here too, so it counts the same sends (MAG-4563).
 	if ecf.onTrackerRequest != nil {
 		defer func() {
 			if errors.Is(err, routersession.ErrNoMethodDescriptor) {
 				return
 			}
-			ecf.onTrackerRequest(kind)
+			ecf.onTrackerRequest(kind, err)
 		}()
 	}
 

@@ -1054,8 +1054,9 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	headers = tracing.InjectHTTP(requestCtx, headers)
 
 	// A read follows a redirect to the configured url's own site only, a read of a method other than
-	// GET or HEAD a 307 or 308 only; a write or a broadcast never follows one (rulebook Part V row 11,
-	// MAG-5254; routersession.RedirectsSameSite).
+	// GET or HEAD a 307 or 308 only; a write or a broadcast its own site's 307 or 308 only, sent again
+	// unchanged (rulebook Part V row 11, MAG-5254; routersession.RedirectsSameSite and
+	// RedirectsSameSiteResend).
 	redirects := routersession.RESTRedirects(restMessage.IsRead())
 	startTime := time.Now()
 	response, err := httpDoer.DoHTTPRequest(requestCtx, routersession.HTTPRequestParams{
@@ -1075,14 +1076,13 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 		return nil, classifyAndWrap(err, d.chainFamily, common.TransportREST)
 	}
 
-	// A redirect the policy did not follow got no answer (rulebook Part V row 11, MAG-5254): a read's
-	// to another site, an https to http one, one past ten hops, a 301, 302 or 303 to a read of a method
-	// other than GET or HEAD, and every redirect a write or a broadcast gets. Nothing of it, the place
-	// it points to or its body, reaches the client: when
-	// every provider answers so, the client gets the router's own 502 sentence. The fault is the url's
-	// (NODE_URL_REFUSED), and a read fault counts against a provider only once another provider
-	// answered the same request (readFaultHolder). A write's copy that ends so is no answer either,
-	// which the write's outcome reads.
+	// A redirect the policy did not follow got no answer (rulebook Part V row 11, MAG-5254): one to
+	// another site, an https to http one, one past ten hops, and a 301, 302 or 303 to a read of a
+	// method other than GET or HEAD, to a write or to a broadcast. Nothing of it, the place it points
+	// to or its body, reaches the client: when every provider answers so, the client gets the
+	// router's own 502 sentence. The fault is the url's (NODE_URL_REFUSED), and a read fault counts
+	// against a provider only once another provider answered the same request (readFaultHolder). A
+	// write's copy that ends so is no answer either, which the write's outcome reads.
 	if routersession.RedirectOrInformational(response.StatusCode) {
 		return nil, common.NewRouterErrorWrapping(common.RouterErrorNodeURLRefused, routersession.ErrRedirectNotFollowed)
 	}

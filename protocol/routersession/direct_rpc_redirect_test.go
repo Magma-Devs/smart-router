@@ -321,3 +321,24 @@ func TestDoHTTPRequest_AFollowedHopCarriesTheURLsAuth(t *testing.T) {
 		require.Nil(t, sites.lastOn("http://elsewhere.test"), "neither the auth header nor the auth-query leaves the site")
 	})
 }
+
+// A followed hop gets each of the auth-query's parameters it does not already carry, once: a hop
+// whose redirect kept one of a two-parameter auth-query gets only the other, not the kept one again.
+func TestWithAuthQuery_AddsOnlyTheParametersAHopLacks(t *testing.T) {
+	for _, c := range []struct {
+		name, hop, authQuery, want string
+	}{
+		{"a hop with no query gets the auth-query", "https://a.test/x", "api_key=K", "https://a.test/x?api_key=K"},
+		{"a hop that carries the key keeps its own", "https://a.test/x?api_key=K", "api_key=K", "https://a.test/x?api_key=K"},
+		{"a hop with its own query gets the auth-query after it", "https://a.test/x?page=2", "api_key=K&project=P", "https://a.test/x?page=2&api_key=K&project=P"},
+		{"a hop that kept one of two parameters gets only the other", "https://a.test/x?api_key=K", "api_key=K&project=P", "https://a.test/x?api_key=K&project=P"},
+		{"a hop that kept the second of two gets only the first", "https://a.test/x?project=P", "api_key=K&project=P", "https://a.test/x?project=P&api_key=K"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			hop, err := neturl.Parse(c.hop)
+			require.NoError(t, err)
+			withAuthQuery(hop, c.authQuery)
+			require.Equal(t, c.want, hop.String())
+		})
+	}
+}

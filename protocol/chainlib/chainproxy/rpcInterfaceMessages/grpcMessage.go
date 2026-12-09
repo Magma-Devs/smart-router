@@ -36,6 +36,9 @@ type GrpcMessage struct {
 	Codec    *dyncodec.Codec
 	chainproxy.BaseMessage
 
+	// OnUnreadBlock, when set, is told why the request's block could not be read for want of a
+	// method definition (dyncodec.Registry.UnreadBlockReason), for the per-chain counter (MAG-4563).
+	OnUnreadBlock func(reason string)
 	// chainRows is the chain's gRPC list (MAG-5186), nil on a chain without one (SetChainFamily).
 	chainRows *grpcChainRows
 }
@@ -111,6 +114,19 @@ func (gm GrpcMessage) GetParams() interface{} {
 	}
 	parsedData, err := gm.dynamicResolve()
 	if err != nil {
+		// A block the router cannot read for want of a method definition is counted per chain
+		// with its reason, and logged at debug: it happens on every such request until a
+		// definition arrives (MAG-4563). Any other failure stays an error.
+		if reason := gm.Registry.UnreadBlockReason(gm.methodName(), err); reason != "" {
+			utils.FormatDebug("gRPC request block unread: no method definition",
+				utils.LogAttr("reason", reason),
+				utils.LogAttr("method", gm.Path),
+				utils.LogAttr("error", err.Error()))
+			if gm.OnUnreadBlock != nil {
+				gm.OnUnreadBlock(reason)
+			}
+			return nil
+		}
 		utils.FormatError("failed to dynamicResolve", err)
 		return nil
 	}
@@ -123,6 +139,11 @@ var decodeRequestBody = func(codec *dyncodec.Codec, body []byte, msg *dynamicpb.
 	return codec.UnmarshalProto(body, msg)
 }
 
+// methodName is the full name of the request's method, as its descriptor is looked up.
+func (gm GrpcMessage) methodName() protoreflect.FullName {
+	return protoreflect.FullName(strings.ReplaceAll(gm.Path, "/", "."))
+}
+
 // dynamicResolve decodes the request body with its method's descriptor and returns it as JSON
 // values. A body that does not decode is an error, whichever way the decoding fails, so the
 // request's block is NOT_APPLICABLE and the request goes on instead of stopping the handler.
@@ -132,7 +153,7 @@ func (gm GrpcMessage) dynamicResolve() (parsedData interface{}, err error) {
 			parsedData, err = nil, fmt.Errorf("the request body does not decode as %s: %v", gm.Path, failure)
 		}
 	}()
-	md, err := gm.Registry.FindDescriptorByName(protoreflect.FullName(strings.ReplaceAll(gm.Path, "/", ".")))
+	md, err := gm.Registry.FindDescriptorByName(gm.methodName())
 	if err != nil {
 		return nil, err
 	}

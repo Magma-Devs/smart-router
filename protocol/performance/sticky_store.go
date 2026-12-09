@@ -47,18 +47,18 @@ func NewCacheStickyStore(cache CacheBackend) routersession.SharedStickyStore {
 	return &cacheStickyStore{backend: backend}
 }
 
-func (c *cacheStickyStore) Fetch(ctx context.Context, chainID, apiInterface, service, stickyID string) (string, uint64, bool, error) {
+func (c *cacheStickyStore) Fetch(ctx context.Context, chainID, apiInterface, service, stickyID string) (string, uint64, time.Duration, bool, error) {
 	pin, found, err := c.backend.GetStickySession(ctx, chainID, apiInterface, service, stickyID)
 	if err != nil {
-		return "", 0, false, err
+		return "", 0, 0, false, err
 	}
-	return pin.Provider, pin.Epoch, found, nil
+	return pin.Provider, pin.Epoch, pin.TimeLeft, found, nil
 }
 
-func (c *cacheStickyStore) PublishIfAbsent(ctx context.Context, chainID, apiInterface, service, stickyID, provider string, epoch uint64, ttl time.Duration) (string, uint64, error) {
+func (c *cacheStickyStore) PublishIfAbsent(ctx context.Context, chainID, apiInterface, service, stickyID, provider string, epoch uint64, ttl time.Duration) (string, uint64, time.Duration, bool, error) {
 	winner, err := c.backend.SetStickySessionIfAbsent(ctx, chainID, apiInterface, service, stickyID, core.StickyPin{Provider: provider, Epoch: epoch}, ttl)
 	if err != nil {
-		return "", 0, err
+		return "", 0, 0, false, err
 	}
-	return winner.Provider, winner.Epoch, nil
+	return winner.Provider, winner.Epoch, winner.TimeLeft, winner.Created, nil
 }

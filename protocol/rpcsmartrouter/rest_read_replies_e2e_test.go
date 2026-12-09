@@ -277,6 +277,10 @@ func TestRESTRead_ProviderRepliesReadByTheChaptersOrder_MAG5254(t *testing.T) {
 				reset()
 				var arrivals atomic.Int32
 				read := startFailedReplyRouter(t, write, redirecting(onSite, status, &arrivals), redirecting(onSite, status, &arrivals))()
+				// The client has its answer once the first copy is answered; the other copy runs on,
+				// detached (relayContext), so wait for its hop rather than read the count at once.
+				require.Eventually(t, func() bool { return arrivals.Load() == 2 && targetHits.Load() == 2 }, 5*time.Second, 10*time.Millisecond,
+					"each copy reaches its provider and the place its redirect points to")
 				require.EqualValues(t, 2, arrivals.Load(), "the write goes to every provider once")
 				require.EqualValues(t, 2, targetHits.Load(), "each copy's redirect is followed once")
 				method, body := targetRequest()
@@ -367,6 +371,13 @@ func TestRESTRead_ProviderRepliesReadByTheChaptersOrder_MAG5254(t *testing.T) {
 			{"a 403 JSON error", http.StatusForbidden, `{"message":"invalid api key"}`, "application/json", ""},
 			{"a 401 JSON error", http.StatusUnauthorized, `{"message":"unauthorized"}`, "application/json", ""},
 			{"a 429 JSON error", http.StatusTooManyRequests, `{"message":"slow down"}`, "application/json", ""},
+			// A 5xx the relay fails by its status (a 502, a 504, a 5xx no row names) goes back from
+			// the failed relay's client-facing verdict, not from a served reply: the same rule reads
+			// the body the client gets.
+			{"a 502 JSON error", http.StatusBadGateway, `{"message":"bad gateway"}`, "application/json", "true"},
+			{"a 504 JSON error", http.StatusGatewayTimeout, `{"message":"upstream timed out"}`, "application/json", "true"},
+			{"a 507 JSON error", http.StatusInsufficientStorage, `{"message":"insufficient storage"}`, "application/json", "true"},
+			{"a 502 HTML page", http.StatusBadGateway, "<html><body>502 Bad Gateway</body></html>", "text/html", ""},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				read, _, _ := ask(t, rest, tc.status, tc.body, tc.contentType)
@@ -375,6 +386,19 @@ func TestRESTRead_ProviderRepliesReadByTheChaptersOrder_MAG5254(t *testing.T) {
 				require.Equal(t, tc.header, read.nodeError)
 			})
 		}
+		// A write whose every copy failed with a JSON 502 may have run: the client gets the router's
+		// own unclear-write reply, which is no node's answer, so it carries no header.
+		t.Run("a write's JSON 502 from every copy gets the router's reply, without it", func(t *testing.T) {
+			write := rest
+			write.method, write.path, write.body = http.MethodPost, "/cosmos/tx/v1beta1/txs", `{"tx_bytes":"CpIBCo8B","mode":"BROADCAST_MODE_SYNC"}`
+			var arrivals atomic.Int32
+			const gateway = `{"message":"bad gateway"}`
+			read := startFailedReplyRouter(t, write, restReadUpstream(t, http.StatusBadGateway, gateway, "application/json", &arrivals),
+				restReadUpstream(t, http.StatusBadGateway, gateway, "application/json", &arrivals))()
+			require.Equal(t, http.StatusInternalServerError, read.status, read.body)
+			require.NotEqual(t, gateway, read.body, "the router speaks: the write's outcome is unclear")
+			require.Empty(t, read.nodeError)
+		})
 	})
 }
 
