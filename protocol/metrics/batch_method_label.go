@@ -154,15 +154,21 @@ func (r *batchSignatureRegistry) admit(spec, signature string) bool {
 	return true
 }
 
-// normalizeMethodLabel collapses a raw batch api name into a bounded signature and hands
-// a single-method name to normalizeDefaultMethodLabel. A name that is not valid UTF-8
+// normalizeBodyNamedMethodLabel is the label rule of a name a request did not give by URL: it
+// collapses a raw batch api name into a bounded signature and hands a single-method name to
+// normalizeDefaultMethodLabel. A name that is not valid UTF-8
 // cannot be a label value, so it goes to the overflow bucket of its kind instead.
 //
 // It is idempotent, because a collapsed value carries no batchMethodSeparator. That
 // matters: the public recorders delegate to one another (RecordDirectRelayEnd →
 // recordRelayOutcome → AddEndpointRelayServiced), and each normalizes at its own
 // boundary so that calling any of them directly is still safe.
-func (m *SmartRouterMetricsManager) normalizeMethodLabel(spec, method string) string {
+//
+// A recorder never calls it: it calls normalizeMethodLabelFor with the request's interface, which
+// hands it the names not given by URL, so an unmatched REST name follows the 16-character rule
+// (MAG-5258). It was normalizeMethodLabel(spec, method); that name is gone so that a new recorder
+// written against it fails to build instead of keeping a REST path's long segments.
+func (m *SmartRouterMetricsManager) normalizeBodyNamedMethodLabel(spec, method string) string {
 	if m == nil {
 		return method
 	}

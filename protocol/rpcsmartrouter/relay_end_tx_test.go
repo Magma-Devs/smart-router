@@ -166,8 +166,8 @@ func TestRelayEnd_TransactionFields(t *testing.T) {
 			parser: func(t *testing.T) chainlib.ChainParser {
 				return relayEndSpecParser(t, "COSMOSHUB", spectypes.APIInterfaceRest)
 			},
-			node: relayEndReply(200, `{"tx_response":{"height":"0","txhash":"`+relayEndCosmosHash+`","codespace":"","code":0,"data":"","raw_log":"[]"}}`, 0),
-			url:  "/cosmos/tx/v1beta1/txs", body: `{"tx_bytes":"CpIBCo8B","mode":"BROADCAST_MODE_SYNC"}`,
+			node: relayEndReply(200, `{"tx_response":{"height":"0","txhash":"`+restTxCosmosHubHash+`","codespace":"","code":0,"data":"","raw_log":"[]"}}`, 0),
+			url:  "/cosmos/tx/v1beta1/txs", body: restTxCosmosBody(restTxCosmosHubTxBytes),
 		},
 	}
 
@@ -296,8 +296,8 @@ func TestRelayEnd_CosmosTxHashOnlyOnASubmit(t *testing.T) {
 	require.Empty(t, evidence.txHash)
 
 	rest := newRelayEndServer(t, "COSMOSHUB", spectypes.APIInterfaceRest, relayEndSpecParser(t, "COSMOSHUB", spectypes.APIInterfaceRest))
-	answered := `{"tx_response":{"txhash":"` + relayEndCosmosHash + `","code":0}}`
-	require.Equal(t, relayEndCosmosHash, read(t, rest, "/cosmos/tx/v1beta1/txs", `{"tx_bytes":"CpIBCo8B","mode":"BROADCAST_MODE_SYNC"}`, http.MethodPost, answered).txHash, "the control: a submit")
+	answered := `{"tx_response":{"txhash":"` + restTxCosmosHubHash + `","code":0}}`
+	require.Equal(t, restTxCosmosHubHash, read(t, rest, "/cosmos/tx/v1beta1/txs", restTxCosmosBody(restTxCosmosHubTxBytes), http.MethodPost, answered).txHash, "the control: a submit")
 	query := read(t, rest, "/cosmos/tx/v1beta1/txs?events=tx.height%3D1", "", http.MethodGet, answered)
 	require.Equal(t, "cosmos/tx/v1beta1/txs", query.method, "the case under test: the submit's path")
 	require.False(t, query.stateful)

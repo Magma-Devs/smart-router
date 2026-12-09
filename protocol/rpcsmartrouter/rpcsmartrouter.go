@@ -2564,8 +2564,9 @@ func dialedNodeUrls(nodeUrls []common.NodeUrl, chainParser chainlib.ChainParser,
 //   - a url declaring `internal-path` IS that path's root and is taken as it
 //     stands;
 //   - a url declaring none is the shared root: it yields one url per other
-//     internal path, with the path appended — the same
-//     `nodeUrl.Url = baseUrl + internalPath` the chain router does — and stays
+//     internal path, with the path put under the url's own path and its query
+//     kept after it (common.NodeURLWithInternalPath, the join the chain router
+//     uses too, MAG-5259) — and stays
 //     itself only when the spec serves a root collection (servesRoot). On a
 //     spec with none (TON) no relay is ever routed to it, while its tracker
 //     polled the spec-wide head request at the bare base, got a 404 every
@@ -2655,7 +2656,7 @@ func expandInternalPaths(nodeUrls []common.NodeUrl, internalPaths []string, serv
 				generatedUrls = append(generatedUrls, generated)
 				continue
 			}
-			generated.Url = nodeUrl.Url + internalPath
+			generated.Url = common.NodeURLWithInternalPath(nodeUrl.Url, internalPath)
 			generated.InternalPath = internalPath
 			generatedUrls = append(generatedUrls, generated)
 		}
@@ -2758,6 +2759,12 @@ func (rpsr *RPCSmartRouter) CreateSmartRouterEndpoint(
 	// The error policy's boot check, the same way: every reason for every endpoint, 0 included
 	// (PRD §5.6, MAG-5847), a failed source file's among them (MAG-5601).
 	smartRouterMetricsManager.SetSpecPolicyFallback(chainID, rpcEndpoint.ApiInterface, staticspec.PolicyFallbackReasons, specLoad.PolicyFallbackReason())
+	// The chain's route words on REST, whose requests name their api by URL: a request that matches
+	// no api is labelled by its own path, and a segment of 16 or more characters is kept only when
+	// the spec names it (MAG-5258).
+	if rpcEndpoint.ApiInterface == spectypes.APIInterfaceRest {
+		smartRouterMetricsManager.RegisterRouteWords(chainID, rpcEndpoint.ApiInterface, chainlib.RouteWords(chainParser, rpcEndpoint.ApiInterface))
+	}
 	// Whether the chain's write rows act on this interface (PRD §2.1, MAG-5609), 0 included: the
 	// chain's unknown-write alert reads it.
 	chainPolicy := common.ChainErrorPolicyOf(chainID)
