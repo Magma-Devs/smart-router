@@ -34,8 +34,11 @@ import (
 // beside the request's write, its write's outcome (Router-Write-Outcome), whether the client hung up
 // first, and whether its method is an unlisted api named by URL, withheld (ofRequest). The zero
 // outcome is not counted: a cross-validated request, which R-D leaves to
-// smartrouter_cross_validation_*, and a subscribe or unsubscribe request, which it leaves to
-// smartrouter_ws_subscription* (subscriptionRequest).
+// smartrouter_cross_validation_*, and a subscribe or unsubscribe request (subscriptionRequest). One
+// opened over a WebSocket is on smartrouter_ws_subscription*. One sent over HTTP, which the router
+// relays to a node like any request, is on no outcome family: not here, and not on
+// smartrouter_ws_subscription*, which counts only the WebSocket's. smartrouter_customer_requests_total
+// counts it as a request, as it counts every request the router parsed.
 //
 // It is read from what the request's relay_end records (customerOutcomeOf), so the counter and the
 // event agree on how the request ended. relay_end names no router reply code (the client's
@@ -129,9 +132,10 @@ func replyWriteOutcome(result *common.RelayResult) string {
 // attempt whose reply the client got, nil when none.
 func customerOutcomeOf(in relayEndInput, end *relayEnd, returned *relayEndAttempt) customerOutcome {
 	if subscriptionRequest(in.protocolMessage) {
-		// Part I R-D: subscribe and unsubscribe requests are not counted here. They keep
-		// smartrouter_ws_subscription* until a subscription chapter defines their outcomes, on every
-		// interface and whichever way they came: one sent over HTTP reaches this relay too.
+		// Part I R-D: subscribe and unsubscribe requests are not counted here, on any interface and
+		// whichever way they came, until a subscription chapter defines their outcomes. One opened
+		// over a WebSocket is counted on smartrouter_ws_subscription*. One sent over HTTP reaches this
+		// relay like any request, and is on no outcome family.
 		return customerOutcome{}
 	}
 	if in.parseRefused {
@@ -170,14 +174,22 @@ func customerOutcomeOf(in relayEndInput, end *relayEnd, returned *relayEndAttemp
 
 // subscriptionRequest reports whether protocolMessage is a subscribe or an unsubscribe request: its
 // spec entry carries a SUBSCRIBE, UNSUBSCRIBE or UNSUBSCRIBE_ALL parse directive, the one signal the
-// spec gives (chainlib.IsGrpcSubscription reads the same tag).
+// spec gives (chainlib.IsGrpcSubscription reads the same tag). A JSON-RPC or Tendermint RPC batch
+// carries no directive of its own, so it is one when every element is (chainlib.BatchElements). A
+// batch that mixes them with any other request is counted as a batch is, by its reply.
 func subscriptionRequest(protocolMessage chainlib.ProtocolMessage) bool {
 	if protocolMessage == nil {
 		return false
 	}
-	return chainlib.IsFunctionTagOfType(protocolMessage, spectypes.FUNCTION_TAG_SUBSCRIBE) ||
-		chainlib.IsFunctionTagOfType(protocolMessage, spectypes.FUNCTION_TAG_UNSUBSCRIBE) ||
-		chainlib.IsFunctionTagOfType(protocolMessage, spectypes.FUNCTION_TAG_UNSUBSCRIBE_ALL)
+	if elements, isBatch := chainlib.BatchElements(protocolMessage); isBatch {
+		for _, element := range elements {
+			if !element.Subscription {
+				return false
+			}
+		}
+		return true
+	}
+	return chainlib.IsSubscriptionDirective(protocolMessage.GetParseDirective())
 }
 
 // outcomeOfAnswer is the outcome of a request on apiInterface whose reply is a provider's answer of

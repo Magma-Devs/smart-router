@@ -23,12 +23,29 @@ func GetStateful(chainMessage ChainMessageForSend) uint32 {
 }
 
 // BatchElement is one request of a JSON-RPC or Tendermint RPC batch as the parser read it: whether
-// the spec makes it a write, the add-on its method's collection needs ("" for none), and its id as
-// the client wrote it, nil for a request with none (a notification, a null member).
+// the spec makes it a write, the add-on its method's collection needs ("" for none), its id as the
+// client wrote it, nil for a request with none (a notification, a null member), and whether it is a
+// subscribe or an unsubscribe (its spec entry carries a SUBSCRIBE, UNSUBSCRIBE or UNSUBSCRIBE_ALL
+// parse directive, IsSubscriptionDirective). A batch carries no directive of its own: a JSON-RPC
+// batch's chain message has none, so only its elements say what it holds.
 type BatchElement struct {
-	Write bool
-	AddOn string
-	ID    json.RawMessage
+	Write        bool
+	AddOn        string
+	ID           json.RawMessage
+	Subscription bool
+}
+
+// IsSubscriptionDirective reports whether directive marks a subscribe or an unsubscribe: its function
+// tag is SUBSCRIBE, UNSUBSCRIBE or UNSUBSCRIBE_ALL.
+func IsSubscriptionDirective(directive *types.ParseDirective) bool {
+	if directive == nil {
+		return false
+	}
+	switch directive.FunctionTag {
+	case types.FUNCTION_TAG_SUBSCRIBE, types.FUNCTION_TAG_UNSUBSCRIBE, types.FUNCTION_TAG_UNSUBSCRIBE_ALL:
+		return true
+	}
+	return false
 }
 
 // BatchElements is a JSON-RPC or Tendermint RPC batch's requests as the parser read them when it

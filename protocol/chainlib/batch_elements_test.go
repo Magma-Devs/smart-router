@@ -78,3 +78,42 @@ func TestBatchElements_TheParserRecordsEachRequestOfABatch(t *testing.T) {
 		require.Equal(t, []BatchElement{{Write: false, ID: json.RawMessage(`1`)}, {Write: true, ID: json.RawMessage(`2`)}}, elements)
 	})
 }
+
+// A batch carries no parse directive of its own, so each element records whether its method is a
+// subscribe or an unsubscribe: its spec entry's SUBSCRIBE, UNSUBSCRIBE or UNSUBSCRIBE_ALL directive.
+// The success rate leaves out a batch of nothing else (MAG-5250).
+func TestBatchElements_EachRecordsWhetherItIsASubscription(t *testing.T) {
+	for _, tc := range []struct {
+		chainID, apiInterface, connectionType, body string
+		want                                        []bool
+	}{
+		{
+			"ETH1", spectypes.APIInterfaceJsonRPC, http.MethodPost,
+			`[{"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":["newHeads"]},{"jsonrpc":"2.0","id":2,"method":"eth_unsubscribe","params":["0x1"]},{"jsonrpc":"2.0","id":3,"method":"eth_blockNumber","params":[]}]`,
+			[]bool{true, true, false},
+		},
+		{
+			"COSMOSHUB", spectypes.APIInterfaceTendermintRPC, "",
+			`[{"jsonrpc":"2.0","id":1,"method":"subscribe","params":{"query":"tm.event='NewBlock'"}},{"jsonrpc":"2.0","id":2,"method":"unsubscribe_all","params":{}},{"jsonrpc":"2.0","id":3,"method":"status","params":{}}]`,
+			[]bool{true, true, false},
+		},
+	} {
+		t.Run(tc.chainID, func(t *testing.T) {
+			spec, err := specutils.GetSpecFromLocalDirs([]string{"../../specs/"}, tc.chainID)
+			require.NoError(t, err)
+			parser, err := NewChainParser(tc.apiInterface)
+			require.NoError(t, err)
+			parser.SetSpec(spec)
+			message, err := parser.ParseMsg("", []byte(tc.body), tc.connectionType, nil, extensionslib.ExtensionInfo{})
+			require.NoError(t, err)
+			elements, ok := BatchElements(message)
+			require.True(t, ok)
+			got := make([]bool, 0, len(elements))
+			for _, element := range elements {
+				got = append(got, element.Subscription)
+			}
+			require.Equal(t, tc.want, got)
+			require.False(t, IsSubscriptionDirective(message.GetParseDirective()), "the batch itself carries no subscription directive")
+		})
+	}
+}

@@ -573,7 +573,13 @@ a gRPC subscription the gate refuses because the listener serves none. A
 subscribe or unsubscribe is one whose spec entry carries a `SUBSCRIBE`,
 `UNSUBSCRIBE` or `UNSUBSCRIBE_ALL` directive, on every interface and however it
 came: a JSON-RPC `eth_subscribe` or a Tendermint `subscribe` sent over HTTP is
-relayed to a node like any request today, and is not counted either.
+relayed to a node like any request today, and is not counted either. A batch
+has no directive of its own, so a batch is one when every element is; a batch
+that mixes a subscribe with any other request is counted as any batch, by its
+reply. A subscribe sent over HTTP is on no outcome family: not this one, and
+not `smartrouter_ws_subscription*`, which counts the WebSocket's only.
+`smartrouter_customer_requests_total` counts it as a request, as it counts
+every request the router parsed.
 Nor is a REST request the web framework refuses
 before the router reads it: a body or a header block over the limit, a request
 it cannot read, and a method it does not know (each a 400 or 405

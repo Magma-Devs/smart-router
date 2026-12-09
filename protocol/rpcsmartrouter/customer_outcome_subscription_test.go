@@ -22,10 +22,14 @@ import (
 // interface, whichever way it came. Sent over HTTP, it is no subscription the WebSocket manager
 // opens: the listener hands it to the relay like any request, and the spec's SUBSCRIBE, UNSUBSCRIBE
 // or UNSUBSCRIBE_ALL directive is what marks it. Through the real HTTP listeners, ETH1's
-// eth_subscribe and eth_unsubscribe POSTed as JSON-RPC, and COSMOSHUB's Tendermint subscribe,
-// unsubscribe and unsubscribe_all, POSTed and sent as a URI GET, are each answered and none is
-// counted. The same router counts a read it relays, so the listener's counting is wired. A gRPC
-// subscription the gate refuses is TestCustomerOutcome_AGRPCCallTheGateRefusesIsCountedRefused's.
+// eth_subscribe and eth_unsubscribe POSTed as JSON-RPC, alone or as a batch of nothing else, and
+// COSMOSHUB's Tendermint subscribe, unsubscribe and unsubscribe_all, POSTed and sent as a URI GET,
+// are each answered and none is counted here. A batch has no directive of its own (a JSON-RPC
+// batch's is nil), so its elements decide: a batch that mixes a subscribe with a read is counted, as
+// any batch. smartrouter_customer_requests_total counts every one of them as a request, as it counts
+// every request the router parsed, so a subscribe sent over HTTP is on no outcome family. The same
+// router counts a read it relays, so the listener's counting is wired. A gRPC subscription the gate
+// refuses is TestCustomerOutcome_AGRPCCallTheGateRefusesIsCountedRefused's.
 func TestCustomerOutcome_ASubscribeOrUnsubscribeSentOverHTTPIsNotCounted(t *testing.T) {
 	rand.InitRandomSeed()
 	type request struct{ method, path, body string }
@@ -37,6 +41,9 @@ func TestCustomerOutcome_ASubscribeOrUnsubscribeSentOverHTTPIsNotCounted(t *test
 		refusal       string
 		subscriptions []request
 		control       request
+		// mixed is a batch of a subscribe and a read, counted as any batch; nil for an interface
+		// whose batches the test does not send.
+		mixed *request
 	}{
 		{
 			name: "JSON-RPC", chainID: "ETH1", apiInterface: spectypes.APIInterfaceJsonRPC, parser: ethJsonRPCParser,
@@ -44,8 +51,11 @@ func TestCustomerOutcome_ASubscribeOrUnsubscribeSentOverHTTPIsNotCounted(t *test
 			subscriptions: []request{
 				{http.MethodPost, "/", `{"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":["newHeads"]}`},
 				{http.MethodPost, "/", `{"jsonrpc":"2.0","id":1,"method":"eth_unsubscribe","params":["0x1"]}`},
+				{http.MethodPost, "/", `[{"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":["newHeads"]}]`},
+				{http.MethodPost, "/", `[{"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":["newHeads"]},{"jsonrpc":"2.0","id":2,"method":"eth_unsubscribe","params":["0x1"]}]`},
 			},
 			control: request{http.MethodPost, "/", `{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}`},
+			mixed:   &request{http.MethodPost, "/", `[{"jsonrpc":"2.0","id":1,"method":"eth_subscribe","params":["newHeads"]},{"jsonrpc":"2.0","id":2,"method":"eth_blockNumber","params":[]}]`},
 		},
 		{
 			name: "Tendermint RPC", chainID: "COSMOSHUB", apiInterface: spectypes.APIInterfaceTendermintRPC, parser: tendermintWriteParser,
@@ -80,11 +90,21 @@ func TestCustomerOutcome_ASubscribeOrUnsubscribeSentOverHTTPIsNotCounted(t *test
 					"%s %s %s: a subscribe or an unsubscribe is not counted (answered %d)", req.method, req.path, req.body, status)
 			}
 
+			require.Equal(t, float64(len(tc.subscriptions)), counters.sum(t, "smartrouter_customer_requests_total", nil),
+				"each is a request on the customer family")
+
 			require.Equal(t, http.StatusOK, sendOverHTTP(t, address, tc.control.method, tc.control.path, tc.control.body))
 			require.Eventually(t, func() bool {
 				return counters.sum(t, "smartrouter_requests_outcome_total", map[string]string{"outcome": string(metrics.RequestOutcomeAnswer)}) == 1
 			}, 3*time.Second, 10*time.Millisecond, "the same listener counts a read it relays")
 			require.Equal(t, 1.0, counters.sum(t, "smartrouter_requests_outcome_total", nil), "only the read is counted")
+
+			if tc.mixed != nil {
+				status := sendOverHTTP(t, address, tc.mixed.method, tc.mixed.path, tc.mixed.body)
+				require.NotZero(t, status)
+				require.Equal(t, 2.0, counters.sum(t, "smartrouter_requests_outcome_total", nil),
+					"a batch that mixes a subscribe with a read is counted (answered %d)", status)
+			}
 		})
 	}
 }
