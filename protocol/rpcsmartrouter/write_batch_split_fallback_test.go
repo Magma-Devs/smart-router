@@ -122,6 +122,9 @@ func TestWriteBatchSplit_AWriteIsAnsweredOnlyByAnObjectUnderItsOwnID(t *testing.
 				writePartUpstream(t, tc.status, tc.body), writePartUpstream(t, tc.status, tc.body))()
 			require.Equal(t, http.StatusOK, read.status, read.body)
 			require.Equal(t, "-, "+tc.outcome+", "+tc.outcome, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME))
+			// Each write's hash, computed from the write alone: the router computes none for a batch.
+			hash := evmRawTxHash0
+			require.Equal(t, "-, "+hash+", "+hash, read.header.Get(common.TX_HASH_HEADER_NAME), "one hash value per request (R-O)")
 			objects := batchReplyObjects(t, read)
 			require.Len(t, objects, 3, read.body)
 			require.JSONEq(t, `{"jsonrpc":"2.0","id":"r","result":`+recordedAnswer("eth_chainId")+`}`, string(objects[0]), "the read keeps its answer")
@@ -135,6 +138,7 @@ func TestWriteBatchSplit_AWriteIsAnsweredOnlyByAnObjectUnderItsOwnID(t *testing.
 				require.Equal(t, tc.code.Name, write.Error.Data["router_error"])
 				require.Equal(t, tc.outcome, write.Error.Data["write_outcome"])
 				require.Equal(t, read.guid, write.Error.Data["guid"])
+				require.Equal(t, hash, write.Error.Data["tx_hash"], "a router element carries tx_hash (R-O)")
 				if tc.code == chainlib.RouterReplyNodeReplyUnframed {
 					require.Equal(t, "403", write.Error.Data["node_status"])
 				}

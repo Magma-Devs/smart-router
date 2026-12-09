@@ -56,6 +56,12 @@ type writeBatchPart struct {
 type writeBatchSplit struct {
 	elements      []chainlib.BatchElement
 	reads, writes writeBatchPart
+	// writeHashes is each write's hash by its position in the batch, computed from the write alone
+	// with its chain's formula (writeTxHash), for a write part of several writes: the router computes
+	// no hash for a batch, and Part I R-O wants one per element ("Lava-Write-Outcome and Lava-Tx-Hash
+	// ... one value per element"; "Both router elements carry router_error, guid and tx_hash in
+	// data"). A write part of one write states its own hash.
+	writeHashes map[int]string
 	// readsRouterOnly and writesRouterOnly are set by writeBatchReply: every object of that part in the
 	// client's reply is the router's own (partFallbackObject), or the part holds notifications alone and
 	// has none, so no attempt of the part was returned to the client (splitRelayEnd).
@@ -138,6 +144,16 @@ func (rpcss *RPCSmartRouterServer) splitWriteBatch(ctx context.Context, protocol
 	if chainlib.GetStateful(split.reads.message) == common.CONSISTENCY_SELECT_ALL_PROVIDERS || !statesWriteOutcome(split.writes.message) {
 		return nil, false
 	}
+	if len(writeMembers) > 1 {
+		split.writeHashes = make(map[int]string, len(writeMembers))
+		for _, position := range split.writes.positions {
+			if write, err := parse(ctx, members[position]); err == nil {
+				if hash := rpcss.writeTxHash(write, nil); hash != "" {
+					split.writeHashes[position] = hash
+				}
+			}
+		}
+	}
 	return split, true
 }
 
@@ -217,6 +233,7 @@ func (rpcss *RPCSmartRouterServer) sendWriteBatchSplit(ctx context.Context, anal
 func (rpcss *RPCSmartRouterServer) writeBatchReply(ctx context.Context, apiName string, split *writeBatchSplit, reads, writes partOutcome, err error) *common.RelayResult {
 	objects := make([][]byte, len(split.elements))
 	stated := statedWriteValues(split, writes.result)
+	stated.addComputedHashes(split.writeHashes)
 	routerReads := rpcss.fillPartObjects(ctx, objects, split, split.reads, reads, nil)
 	routerWrites := rpcss.fillPartObjects(ctx, objects, split, split.writes, writes, &stated)
 	split.readsRouterOnly = allRouterObjects(split, split.reads, routerReads)
@@ -299,18 +316,33 @@ func (rpcss *RPCSmartRouterServer) fillPartObjects(ctx context.Context, objects 
 	}
 	replies := partReplyObjects(partReplyBody(outcome), partReplyStatus(outcome), elements)
 	routers := map[int]bool{}
+	guid := requestGUID(ctx)
 	for i, position := range part.positions {
 		if elements[i].ID == nil {
 			continue
 		}
 		if replies[i] != nil {
 			objects[position] = replies[i]
+			if stated != nil && statedValue(stated.hashes, position) != "" && routerElementWithoutHash(replies[i], guid) {
+				// The write part's reply to a batch of writes is the router's own element (an unknown
+				// or not-sent write), built with no hash: the router computes none for a batch. It is
+				// built again with the hash computed for this write (writeBatchSplit.writeHashes), as
+				// every router element carries one (R-O).
+				objects[position] = rpcss.partFallbackObject(ctx, elements[i], outcome, stated, position)
+			}
 			continue
 		}
 		objects[position] = rpcss.partFallbackObject(ctx, elements[i], outcome, stated, position)
 		routers[position] = true
 	}
 	return routers
+}
+
+// routerElementWithoutHash reports whether object is the router's own element of this request (Part I
+// §2: "it is the router's only when that guid equals the reply's Lava-Guid") with no hash in its data.
+func routerElementWithoutHash(object []byte, guid string) bool {
+	data := gjson.GetBytes(object, "error.data")
+	return guid != "" && data.Get("router_error").Exists() && data.Get("guid").String() == guid && data.Get("tx_hash").String() == ""
 }
 
 // allRouterObjects reports whether none of part's node replies reached the client: every request of
@@ -371,6 +403,16 @@ func statedWriteValues(split *writeBatchSplit, writes *common.RelayResult) write
 	return writeValues{
 		outcomes: perWrite(partValues(common.WRITE_OUTCOME_HEADER_NAME), true),
 		hashes:   perWrite(partValues(common.TX_HASH_HEADER_NAME), false),
+	}
+}
+
+// addComputedHashes gives each write the part stated no hash of its own the hash the router computed
+// for it (writeBatchSplit.writeHashes).
+func (v writeValues) addComputedHashes(computed map[int]string) {
+	for position, hash := range computed {
+		if statedValue(v.hashes, position) == "" {
+			v.hashes[position] = hash
+		}
 	}
 }
 
