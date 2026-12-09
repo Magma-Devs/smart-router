@@ -198,20 +198,27 @@ func TestWriteBatchSplit_APartOfOneReadAnsweredUnderAForeignIDGetsTheNodesReply(
 // when that id names no other request of the client's batch. Under the id of the batch's write, 0, the
 // client would find two objects under 0 and none under the read's 1, and read the node's object as the
 // write's answer, so the read gets the router's NO_PROVIDER_ANSWER object under its own id instead.
-// Before, the node's object went in the read's slot whatever its id.
+// Under the read's own id (1, "r") it collides with no other request: the client reads it as the read's
+// answer, so it goes as it came. Before, the node's object went in the read's slot whatever its id; then
+// (7c7dbe23) the read's own id counted as a collision, and the read got the router's object.
 func TestWriteBatchSplit_ALoneReadsForeignObjectUnderAnotherRequestsIDIsNotPlaced(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
 	}
 	shortWriteBudget(t)
 	b := batchInterfaces[0]
+	// The router's ids count from 1: start them far from the read's own id 1, so the node's object under
+	// 1 is one the router did not send, not its answer paired on the router's id.
+	wireIDCounter.Add(1 << 20)
 	for _, tc := range []struct {
-		name, foreign string
-		placed        bool
+		name, readID, foreign string
+		placed                bool
 	}{
-		{"under the write's id", `{"jsonrpc":"2.0","id":0,"result":"0xAAAA"}`, false},
-		{"under the write's id written as 0.0", `{"jsonrpc":"2.0","id":0.0,"result":"0xAAAA"}`, false},
-		{"under an id no request has", `{"jsonrpc":"2.0","id":999999,"result":"0xAAAA"}`, true},
+		{"under the write's id", `1`, `{"jsonrpc":"2.0","id":0,"result":"0xAAAA"}`, false},
+		{"under the write's id written as 0.0", `1`, `{"jsonrpc":"2.0","id":0.0,"result":"0xAAAA"}`, false},
+		{"under an id no request has", `1`, `{"jsonrpc":"2.0","id":999999,"result":"0xAAAA"}`, true},
+		{"under the read's own id 1", `1`, `{"jsonrpc":"2.0","id":1,"result":"0xAAAA"}`, true},
+		{"under the read's own id \"r\"", `"r"`, `{"jsonrpc":"2.0","id":"r","result":"0xAAAA"}`, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			upstream := func() string {
@@ -236,7 +243,7 @@ func TestWriteBatchSplit_ALoneReadsForeignObjectUnderAnotherRequestsIDIsNotPlace
 				t.Cleanup(server.Close)
 				return server.URL
 			}
-			requests := []batchRequest{{id: `1`}, {write: true, id: `0`}}
+			requests := []batchRequest{{id: tc.readID}, {write: true, id: `0`}}
 			reply := startFailedReplyRouter(t, writeIface("jsonrpc batch", b.chainID, b.apiInterface, http.MethodPost, "/", b.body(requests)), upstream(), upstream())()
 			require.Equal(t, http.StatusOK, reply.status, reply.body)
 			objects := batchReplyObjects(t, reply)
@@ -246,7 +253,7 @@ func TestWriteBatchSplit_ALoneReadsForeignObjectUnderAnotherRequestsIDIsNotPlace
 				require.JSONEq(t, tc.foreign, string(objects[0]), "the node's reply, its id untouched")
 				return
 			}
-			require.Equal(t, "1", gjson.GetBytes(objects[0], "id").Raw, "the read's slot holds an object under the read's id: %s", objects[0])
+			require.Equal(t, tc.readID, gjson.GetBytes(objects[0], "id").Raw, "the read's slot holds an object under the read's id: %s", objects[0])
 			require.Equal(t, chainlib.RouterReplyNoProviderAnswer.Code, int(gjson.GetBytes(objects[0], "error.code").Int()), string(objects[0]))
 			require.Equal(t, chainlib.RouterReplyNoProviderAnswer.Name, gjson.GetBytes(objects[0], "error.data.router_error").String(), string(objects[0]))
 		})

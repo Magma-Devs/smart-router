@@ -325,12 +325,20 @@ func mergedPartMetadata(writes, reads *common.RelayResult) []pairingtypes.Metada
 // write outcome that object states ("" for a read).
 func (rpcss *RPCSmartRouterServer) fillPartObjects(ctx context.Context, objects [][]byte, split *writeBatchSplit, part writeBatchPart, outcome partOutcome, stated *writeValues) map[int]string {
 	elements := make([]chainlib.BatchElement, len(part.positions))
+	inPart := make(map[int]bool, len(part.positions))
 	for i, position := range part.positions {
 		elements[i] = split.elements[position]
+		inPart[position] = true
+	}
+	others := make([]chainlib.BatchElement, 0, len(split.elements)-len(part.positions))
+	for position, element := range split.elements {
+		if !inPart[position] {
+			others = append(others, element)
+		}
 	}
 	status := partReplyStatus(outcome)
 	body := partReplyBody(outcome)
-	replies, unnamed := partReplyObjects(body, status, elements, split.elements, outcome.hold.answersFor(body))
+	replies, unnamed := partReplyObjects(body, status, elements, others, outcome.hold.answersFor(body))
 	routers := map[int]string{}
 	guid := requestGUID(ctx)
 	for i, position := range part.positions {
@@ -598,8 +606,9 @@ func partReplyStatus(outcome partOutcome) int {
 // answered, gets that object as it came, under its own id (Part IV §3.7: the node's reply reaches the
 // client, as it does for a read that is not split). It is not put under the read's id: it may be the
 // answer to another request. Nor is it placed when its id is that of another request of the batch
-// (batch, the client's whole batch): the client would read it as that request's answer, and find two
-// objects under one id and none under the read's. That read gets the router's object instead. A write's object is never taken from it: a write whose copies all
+// (others, the batch's requests outside the part): the client would read it as that request's answer,
+// and find two objects under one id and none under the read's. That read gets the router's object
+// instead. Its id being the read's own is no collision: the client reads the object as the read's. A write's object is never taken from it: a write whose copies all
 // answered so may have run (Part I R-L), and gets the router's unknown-outcome object.
 //
 // An object with no id, or a null one no request with id null is left to take, names no request:
@@ -627,7 +636,7 @@ func partReplyStatus(outcome partOutcome) int {
 // bare 429 / 401 / 402 / 403) gets the router's NODE_REPLY_UNFRAMED element". Such a write gets the
 // router's object for its verdict (unansweredWriteVerdict, partFallbackObject), and unnamed, the object
 // that names no request, is returned for that verdict.
-func partReplyObjects(body []byte, status int, elements, batch []chainlib.BatchElement, answers []int) (objects [][]byte, unnamed []byte) {
+func partReplyObjects(body []byte, status int, elements, others []chainlib.BatchElement, answers []int) (objects [][]byte, unnamed []byte) {
 	objects = make([][]byte, len(elements))
 	trimmed, _ := trimmedJSON(body)
 	if len(trimmed) == 0 || !json.Valid(trimmed) {
@@ -689,7 +698,7 @@ func partReplyObjects(body []byte, status int, elements, batch []chainlib.BatchE
 	if unnamed != nil && (len(elements) == 1 || unnamedIsError) {
 		fillUnanswered(objects, elements, unnamed)
 	}
-	if foreign != nil && len(elements) == 1 && objects[0] == nil && elements[0].ID != nil && !elements[0].Write && !namesARequest(foreignID, batch) {
+	if foreign != nil && len(elements) == 1 && objects[0] == nil && elements[0].ID != nil && !elements[0].Write && !namesARequest(foreignID, others) {
 		// A part of one read answered under an id the router did not send: the node's reply, as it
 		// came, its id untouched (Part IV §3.7, "If any provider replied, the client gets that
 		// reply"), as the same reply to a read that is not split reaches its client. The sender
@@ -724,11 +733,11 @@ func answerLoneWrite(objects [][]byte, elements []chainlib.BatchElement, object 
 	return true
 }
 
-// namesARequest reports whether id, a node's object's id, is the id of a request of batch as the client
+// namesARequest reports whether id, a node's object's id, is the id of one of requests as the client
 // wrote it, or the same number or string written otherwise (1 and 1.0): a client that pairs by id
 // would read the object as that request's answer.
-func namesARequest(id gjson.Result, batch []chainlib.BatchElement) bool {
-	for _, element := range batch {
+func namesARequest(id gjson.Result, requests []chainlib.BatchElement) bool {
+	for _, element := range requests {
 		if element.ID == nil {
 			continue
 		}
