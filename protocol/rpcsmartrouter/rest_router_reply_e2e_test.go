@@ -223,7 +223,7 @@ func relayEndOf(guid string) map[string]any {
 // blocks every provider the request could be sent to ... PROVIDER_UNAVAILABLE"), and relay_end names
 // that. GraphQL answers it as before, word for word: the mark the session manager puts on the empty
 // pool keeps the error's text, which its reply carries.
-func TestRESTRouterReply_ABlockOfEveryProviderIsRefused(t *testing.T) {
+func TestRouterReply_ABlockOfEveryProviderIsRefusedOnRESTAndProviderUnavailableOnJSONRPC(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
 	}

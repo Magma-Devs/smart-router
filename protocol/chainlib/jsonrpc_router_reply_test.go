@@ -267,7 +267,7 @@ func TestJSONRPCRouterReplies_AMethodTheListenerDoesNotServeIs405(t *testing.T) 
 // would contradict itself, so a GET or HEAD lacks only the upgrade: 426 Upgrade Required with
 // Upgrade: websocket (2b r3 on #955: round 3 answered it 405 with Allow: GET, HEAD, POST). A method
 // neither listener serves there stays 405 with the listener's Allow. Nothing is relayed.
-func TestJSONRPCRouterReplies_TheWebSocketPathWithoutAnUpgradeIs405(t *testing.T) {
+func TestJSONRPCRouterReplies_TheWebSocketPathWithoutAnUpgradeIs405Or426(t *testing.T) {
 	if !rand.Initialized() {
 		rand.InitRandomSeed()
 	}

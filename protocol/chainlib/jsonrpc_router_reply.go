@@ -42,7 +42,8 @@ import (
 //	TRACE, CONNECT, a method the web framework does not know
 //	(JSON-RPC)                                                     405   REQUEST_REFUSED, Allow: POST
 //	DELETE, PUT, PATCH, an unknown method (Tendermint RPC)         405   REQUEST_REFUSED, Allow [2]
-//	/ws or /websocket without a WebSocket upgrade                  405   REQUEST_REFUSED, the Allow above
+//	/ws or /websocket without a WebSocket upgrade (JSON-RPC; any
+//	verb but GET and HEAD on Tendermint RPC)                       405   REQUEST_REFUSED, the Allow above
 //	GET or HEAD to /ws or /websocket without a WebSocket upgrade
 //	(Tendermint RPC, which serves GET)                             426   REQUEST_REFUSED, Upgrade: websocket
 //	A body or a header block over the size limit                   400   REQUEST_REFUSED
