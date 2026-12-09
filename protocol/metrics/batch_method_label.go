@@ -116,6 +116,17 @@ func newDefaultMethodRegistry() *batchSignatureRegistry {
 	return &batchSignatureRegistry{cap: maxDefaultMethodsPerSpec, admitted: make(map[string]map[string]struct{})}
 }
 
+// holds reports whether signature is already admitted for spec, admitting nothing.
+func (r *batchSignatureRegistry) holds(spec, signature string) bool {
+	if r == nil {
+		return false
+	}
+	r.lock.RLock()
+	defer r.lock.RUnlock()
+	_, admitted := r.admitted[spec][signature]
+	return admitted
+}
+
 // admit reports whether signature may be used as a label value for spec.
 //
 // Admission is monotone: an admitted signature stays admitted, and a full cap stays

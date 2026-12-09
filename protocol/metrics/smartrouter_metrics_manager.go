@@ -2349,12 +2349,15 @@ func (m *SmartRouterMetricsManager) SetRelayMetrics(relayMetric *RelayMetrics, e
 	if m == nil || relayMetric == nil || relayMetric.ApiMethod == SubscriptionDeliveryMethod {
 		return
 	}
-	m.countRequestOutcome(relayMetric)
+	spec, apiInterface := relayMetric.ChainID, relayMetric.APIType
 	if relayMetric.ApiMethod == "" {
+		m.countRequestOutcome(relayMetric, m.customerLabelWithoutAdmitting(spec, relayMetric.ProjectHash))
 		return
 	}
-	spec, apiInterface := relayMetric.ChainID, relayMetric.APIType
+	// One normalisation per request: it admits the customer into the per-spec budget, or counts one
+	// overflow, for every family that counts the request.
 	customer := m.normalizeCustomerLabel(spec, relayMetric.ProjectHash)
+	m.countRequestOutcome(relayMetric, customer)
 	method := m.normalizeMethodLabelFor(spec, apiInterface, relayMetric.ApiMethod)
 	incCounter(m.customerRequestsTotal, spec, apiInterface, customer, method)
 	if !relayMetric.Success {
@@ -2366,11 +2369,12 @@ func (m *SmartRouterMetricsManager) SetRelayMetrics(relayMetric *RelayMetrics, e
 
 // countRequestOutcome counts the request once on smartrouter_requests_outcome_total (Part I R-D):
 // under the outcome the router set, with the write's outcome, whether the reply is a forwarded
-// not-found reply and whether the client hung up first. customer and method are normalised as on
-// smartrouter_customer_requests_total, except an unlisted api named by URL, which is
-// DefaultMethodRedacted, and a request refused before its method could be read, which is
-// UnparsedRequestMethod. A request with no outcome, or one outside R-D's closed list, is not counted.
-func (m *SmartRouterMetricsManager) countRequestOutcome(relayMetric *RelayMetrics) {
+// not-found reply and whether the client hung up first. customer is the request's label, already
+// normalised (SetRelayMetrics). method is normalised as on smartrouter_customer_requests_total,
+// except an unlisted api named by URL, which is DefaultMethodRedacted, and a request refused before
+// its method could be read, which is UnparsedRequestMethod. A request with no outcome, or one outside
+// R-D's closed list, is not counted.
+func (m *SmartRouterMetricsManager) countRequestOutcome(relayMetric *RelayMetrics, customer string) {
 	outcome := relayMetric.Outcome
 	if !requestOutcomes[outcome] {
 		return
@@ -2392,7 +2396,6 @@ func (m *SmartRouterMetricsManager) countRequestOutcome(relayMetric *RelayMetric
 		writeOutcome = WriteOutcomeNone
 	}
 	notFound := relayMetric.NotFound && outcome == RequestOutcomeAnswer
-	customer := m.normalizeCustomerLabel(spec, relayMetric.ProjectHash)
 	incCounter(m.requestsOutcomeTotal, spec, apiInterface, customer, method, string(outcome), writeOutcome,
 		strconv.FormatBool(relayMetric.Write), strconv.FormatBool(notFound), strconv.FormatBool(relayMetric.ClientGone))
 }

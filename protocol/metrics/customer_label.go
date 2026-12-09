@@ -51,6 +51,20 @@ func (m *SmartRouterMetricsManager) normalizeCustomerLabel(spec, customer string
 	return customer
 }
 
+// customerLabelWithoutAdmitting is normalizeCustomerLabel for a request that may not spend the
+// per-spec customer budget: one refused before its method could be read, which the customer families
+// never count. A customer already admitted keeps its label; any other is CustomerOther, and nothing is
+// admitted or counted as overflow.
+func (m *SmartRouterMetricsManager) customerLabelWithoutAdmitting(spec, customer string) string {
+	if customer == "" {
+		customer = CustomerNone
+	}
+	if len(customer) > maxCustomerLabelLength || !utf8.ValidString(customer) || !m.customers.holds(spec, customer) {
+		return CustomerOther
+	}
+	return customer
+}
+
 func (m *SmartRouterMetricsManager) recordCustomerOverflow(spec string) {
 	if m == nil || m.customerOverflow == nil {
 		return

@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -155,4 +156,34 @@ func TestRequestsOutcome_LeavesTheCustomerFamiliesAsTheyWere(t *testing.T) {
 	require.Equal(t, 1.0, testutil.ToFloat64(m.customerRequestsTotal.WithLabelValues("ETH1", "jsonrpc", "acme", "eth_call")))
 	require.Equal(t, 1.0, testutil.ToFloat64(m.customerRequestsFailed.WithLabelValues("ETH1", "jsonrpc", "acme", "eth_call")))
 	require.Equal(t, 1.0, requestsOutcome(t, m, map[string]string{"outcome": "caller_error", "method": "eth_call"}))
+}
+
+// The customer label is normalised once per request: a customer past the label rules counts one
+// overflow, however many families count the request. A request refused before its method could be
+// read, which the customer families never counted, spends none of the per-spec customer budget.
+func TestRequestsOutcome_NormalisesTheCustomerOnce(t *testing.T) {
+	m := newTestMetricsManager(t)
+	tooLong := strings.Repeat("x", maxCustomerLabelLength+1)
+
+	overflowing := outcomeRequest("eth_call", RequestOutcomeAnswer)
+	overflowing.ProjectHash = tooLong
+	m.SetRelayMetrics(overflowing, nil)
+	require.Equal(t, 1.0, testutil.ToFloat64(m.customerOverflow.WithLabelValues("ETH1")), "one overflow for one request")
+	require.Equal(t, 1.0, requestsOutcome(t, m, map[string]string{"customer": CustomerOther}))
+
+	unparsed := outcomeRequest("", RequestOutcomeRequestRefused)
+	unparsed.ProjectHash = "never-seen"
+	m.SetRelayMetrics(unparsed, nil)
+	require.NotContains(t, m.customers.admitted["ETH1"], "never-seen", "a method-less request admits no customer")
+	require.Equal(t, 1.0, testutil.ToFloat64(m.customerOverflow.WithLabelValues("ETH1")), "and counts no overflow")
+	require.Equal(t, 1.0, requestsOutcome(t, m, map[string]string{"method": UnparsedRequestMethod, "customer": CustomerOther}))
+
+	admitted := outcomeRequest("eth_call", RequestOutcomeAnswer)
+	admitted.ProjectHash = "acme"
+	m.SetRelayMetrics(admitted, nil)
+	again := outcomeRequest("", RequestOutcomeRequestRefused)
+	again.ProjectHash = "acme"
+	m.SetRelayMetrics(again, nil)
+	require.Equal(t, 1.0, requestsOutcome(t, m, map[string]string{"method": UnparsedRequestMethod, "customer": "acme"}),
+		"an admitted customer keeps its label")
 }
