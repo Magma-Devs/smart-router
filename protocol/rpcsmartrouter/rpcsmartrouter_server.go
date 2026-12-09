@@ -2697,7 +2697,7 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 	// (MAG-5242): accepted beats unknown, so a copy still silent beside it changes nothing.
 	if verdict, ok := verdictOfWrite(); ok && !evmWriteAccepted {
 		if verdict.outcome == writeOutcomeRejected {
-			stampWriteOutcome(returnedResult, writeOutcomeRejected, rpcss.writeTxHash(protocolMessage))
+			stampWriteOutcome(returnedResult, writeOutcomeRejected, rpcss.writeTxHash(protocolMessage, returnedResult.GetReply().GetData()))
 		} else {
 			if analytics != nil {
 				analytics.Success = false

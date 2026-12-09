@@ -78,6 +78,15 @@ jobs:
         if: ${{ !cancelled() }}
         run: go test ./utils/keeper -run '^TestWriteMethodsTableCoversLavaSpecs$' -count=1 -v
 
+      # Every chain and path the router names a REST write's transaction hash for (restWriteSubmits
+      # and cosmosRESTChains, MAG-5257) is a REST POST that chain's spec marks a write, so a chain ID
+      # or path lava-specs renames fails here instead of leaving a reader that names nothing. Every
+      # chain that serves Cosmos SDK's broadcast path is in cosmosRESTChains or cosmosRESTExcluded,
+      # so a new Cosmos chain fails here until someone checks how its node hashes a transaction.
+      - name: Check the REST transaction hash readers name lava-specs writes
+        if: ${{ !cancelled() }}
+        run: go test ./protocol/rpcsmartrouter -run '^TestRESTWriteTxFormulasAreLavaSpecsWrites$' -count=1 -v
+
       # The spec validator over lava-specs main, the specs the next router image bundles (MAG-5601):
       # every chain's errors section, with the sections it imports, against the rules the router
       # enforces at boot (PRD §4, MAG-5604). Each finding prints with its rule, once, on the spec
