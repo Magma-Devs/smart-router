@@ -562,7 +562,7 @@ func restRouterReplyCases() []restRouterReplyCase {
 	return []restRouterReplyCase{
 		// REQUEST_REFUSED: the request itself.
 		{"a method the spec serves, on a path no collection reaches", nil, fmt.Errorf("%w: no GET collection serves the path /notInTheSpec", common.APINotSupportedError), http.StatusBadRequest, RouterReplyRequestRefused, "This path is not served."},
-		{"a named provider not configured", nil, routersession.SelectedProviderNotConfiguredError, http.StatusBadRequest, RouterReplyRequestRefused, routersession.SelectedProviderNotConfiguredError.Error()},
+		{"a named provider not configured", nil, routersession.SelectedProviderNotConfiguredError, http.StatusBadRequest, RouterReplyRequestRefused, routersession.SelectedProviderNotConfiguredError.Error() + "."},
 		{"an api switched off", nil, common.APIDisabledError, http.StatusBadRequest, RouterReplyRequestRefused, "This API is disabled on this router."},
 		{"a spec with no enabled REST collection", nil, ErrRESTSpecServesNothing, http.StatusBadRequest, RouterReplyRequestRefused, "This API is disabled on this router."},
 		{"a path that cannot be read", nil, fmt.Errorf("%w: %w", ErrRESTRequestPathUnreadable, errors.New(`parse "/%zz": invalid URL escape "%zz"`)), http.StatusBadRequest, RouterReplyRequestRefused, "The request path cannot be read."},
