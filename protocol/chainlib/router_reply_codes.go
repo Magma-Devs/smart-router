@@ -69,15 +69,19 @@ var (
 	RouterReplyClientRateLimited = RouterReplyCode{Name: "CLIENT_RATE_LIMITED", Code: -32095}
 	// RouterReplyOutcomeUnknown: a write may have run and no provider said it did.
 	RouterReplyOutcomeUnknown = RouterReplyCode{Name: "OUTCOME_UNKNOWN", Code: -32096}
-	// RouterReplyNodeReplyUnframed: in a batch put back together, a write a node rejected with no
-	// element for it, whose node replies cannot sit in the batch's reply: a 401, 402 or 403, bare or one
-	// JSON-RPC error object, or, in a part of two or more writes, an error object that names no request
-	// (under null, no id or an id the router did not send) that the registry flags as the node's
-	// refusal, such as a -32600 under null; one that may have run, such as a timeout, gets
-	// OUTCOME_UNKNOWN. Its element carries write_outcome rejected and the reply's HTTP status in
-	// node_status (Part I R-O and R-C, Q227). It is only ever an element of a batch. Part I's example
-	// also names a bare 429, but a write a node answered with 429 may have run (ticket 5232's ruling):
-	// its element is OUTCOME_UNKNOWN.
+	// RouterReplyNodeReplyUnframed: in a batch put back together, a write a node rejected with a reply
+	// that has no element for it, so the node's reply cannot sit in the batch's reply: a bare 401, 402
+	// or 403 (no JSON-RPC object), or one JSON-RPC error object under one that names another request;
+	// and, in a part of two or more writes, one JSON-RPC error object (not an array) that names no
+	// request (under null, no id or an id the router did not send), under a 401, 402 or 403, or under
+	// another status when the registry flags it as the node's refusal and it does not say the
+	// transaction's slot is used ("insufficient funds", a -32600 under null). A part of one write takes
+	// its node's one object under null or no id as that write's element instead (pending a product
+	// decision). An object of an array that names no write, a slot-used answer ("nonce too low") and one
+	// that may have run (a timeout) leave the write OUTCOME_UNKNOWN. Its element carries write_outcome
+	// rejected and the reply's HTTP status in node_status (Part I R-O and R-C, Q227). It is only ever an
+	// element of a batch. Part I's example also names a bare 429, but a write a node answered with 429
+	// may have run (ticket 5232's ruling): its element is OUTCOME_UNKNOWN.
 	RouterReplyNodeReplyUnframed = RouterReplyCode{Name: "NODE_REPLY_UNFRAMED", Code: -32097}
 )
 

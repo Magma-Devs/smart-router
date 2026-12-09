@@ -647,13 +647,21 @@ func partReplyStatus(outcome partOutcome) int {
 // A write is answered by the object that carries its own id, whatever the reply's status: that object
 // is the node's element for that write (Part I R-O: "matching node elements to request elements by
 // id"; a write element is "the copy R-L picks for that transaction"), untouched, with the verdict its
-// part stated, the one R-L gives the same reply to a lone write. A part of one write also takes the
-// one object its node answered with under id null or no id (answerLoneWrite): it went alone. Otherwise
-// a write is never answered by an object that does not carry its own id: "A write element rejected for
-// which no copy returned an array element that rejects it (only non-array replies, such as a copy's
-// bare 429 / 401 / 402 / 403) gets the router's NODE_REPLY_UNFRAMED element". Such a write gets the
-// router's object for its verdict (unansweredWriteVerdict, partFallbackObject), and unnamed, the object
-// that names no request, is returned for that verdict.
+// part stated, the one R-L gives the same reply to a lone write.
+//
+// A part of one write also takes the one object its node answered with under id null or no id
+// (answerLoneWrite), whatever the reply's status, a 401, 402 or 403 included: it went alone, so that
+// object can be no other request's answer. It goes under the write's id, spliced over null or added as
+// its first member. This departs from R-O, which matches elements by id and keeps each untouched, and
+// from a part of one read, whose id-less result goes untouched; it is pending a product decision, as
+// the reads' shapes above are. R-O's "A write element rejected for which no copy returned an array
+// element that rejects it (only non-array replies, such as a copy's bare 429 / 401 / 402 / 403) gets
+// the router's NODE_REPLY_UNFRAMED element" then holds for such a part only when its node's reply
+// holds no JSON-RPC object, or one under another request's id.
+//
+// Every other write is answered only by the object that carries its own id. A write no object names
+// gets the router's object for its verdict (unansweredWriteVerdict, partFallbackObject), and unnamed,
+// the object that names no request, is returned for that verdict.
 func partReplyObjects(body []byte, status int, elements, others []chainlib.BatchElement, answers []int) (objects [][]byte, unnamed []byte) {
 	objects = make([][]byte, len(elements))
 	trimmed, _ := trimmedJSON(body)
