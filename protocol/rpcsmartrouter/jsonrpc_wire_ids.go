@@ -2,6 +2,7 @@ package rpcsmartrouter
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
@@ -211,6 +212,46 @@ func withWireIDs(body []byte) *wireRequest {
 	}
 	request.body = applySplices(body, splices)
 	return request
+}
+
+// asOneElementBatch is body, one JSON-RPC request, as a batch of that request alone, and true; body
+// and false when body is not one JSON object. A split batch's part that holds one request goes so
+// (Part I R-O: "each as a one-element batch"), and its node's answer comes back out of the array
+// (answerOfOneElementBatch).
+func asOneElementBatch(body []byte) ([]byte, bool) {
+	trimmed, _ := trimmedJSON(body)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return body, false
+	}
+	batch := make([]byte, 0, len(trimmed)+2)
+	batch = append(batch, '[')
+	batch = append(batch, trimmed...)
+	return append(batch, ']'), true
+}
+
+// answerOfOneElementBatch is reply, a node's 2xx answer to a one-element batch the router made of a
+// single request (asOneElementBatch), as the answer to that request: the array's one element, the
+// node's own bytes. An empty array answers nothing, as an empty body does: it is a node's answer to a
+// batch of a notification alone, which asks for none (JSON-RPC 2.0: "the Server should return
+// nothing at all"), so the request reads it as the empty answer to that notification. Any other
+// reply, an array of two or more or one object, comes back as it is.
+func answerOfOneElementBatch(reply []byte) []byte {
+	trimmed, _ := trimmedJSON(reply)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return reply
+	}
+	members := arrayMembers(gjson.ParseBytes(trimmed))
+	if len(members) == 0 && json.Valid(trimmed) {
+		return trimmed[:0]
+	}
+	if len(members) != 1 {
+		return reply
+	}
+	member := members[0]
+	if start := member.Index; start > 0 && start+len(member.Raw) <= len(trimmed) && string(trimmed[start:start+len(member.Raw)]) == member.Raw {
+		return trimmed[start : start+len(member.Raw)]
+	}
+	return []byte(member.Raw)
 }
 
 // holdsAmbiguousID reports whether parsed, a request or a batch, holds a request with an ambiguous id

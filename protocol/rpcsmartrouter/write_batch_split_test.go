@@ -44,7 +44,7 @@ func TestWriteBatchSplit_TheReadGoesToOneProviderAndTheWriteToEveryProviderOnce(
 				_, writeTimes := upstream.requestsHolding(writeMethod)
 				require.Equal(t, 1, writeTimes, "the write goes to every provider once")
 				for _, methods := range upstream.postsOf() {
-					require.Len(t, methods, 1, "the read and the write travel apart, each as a request alone: %v", methods)
+					require.Len(t, methods, 1, "the read and the write travel apart, each as a one-element batch: %v", methods)
 				}
 			}
 			require.Equal(t, 1, readRequests, "the read goes to one provider")

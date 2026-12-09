@@ -608,10 +608,21 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 		return nil, fmt.Errorf("connection does not support HTTP requests (protocol: %s)", d.directConnection.GetProtocol())
 	}
 
+	// A split batch's part that holds one request goes as a one-element batch (Part I R-O: "each as a
+	// one-element batch"), and the request reads its node's 2xx answer out of the array below, so
+	// every rule for a single request (its verdict, its hash, the cache) reads it as before. A node
+	// answers a batch with a 200 array where it answers the request alone otherwise, such as bitcoind's
+	// JSON-RPC 1.0 error under HTTP 500.
+	sent := requestData
+	oneElementBatch := false
+	if isSplitPart(ctx) {
+		sent, oneElementBatch = asOneElementBatch(requestData)
+	}
+
 	// Each request goes upstream under an id the router assigns, and the reply gets the caller's back
 	// (restoreCallerIDs, MAG-5279 item 2). requestData is the caller's own bytes, shared with the cache
 	// key and the other attempts, so it is never written to.
-	wire := withWireIDs(requestData)
+	wire := withWireIDs(sent)
 
 	// Build HTTP request params (same as REST path for consistency)
 	httpParams := routersession.HTTPRequestParams{
@@ -738,6 +749,12 @@ func (d *DirectRPCRelaySender) sendJSONRPCRelay(
 			unpaired = err
 		}
 		responseData = restored
+		if oneElementBatch {
+			// The node's own element: a reply under an error status stays as the node sent it, so a
+			// split batch's write keeps the element that rejects it (Part I R-O), and a reply that is
+			// not one array of one element comes back as it is.
+			responseData = answerOfOneElementBatch(responseData)
+		}
 	}
 
 	// STEP 4: Check response for errors using chainMessage (with actual HTTP status). A request of

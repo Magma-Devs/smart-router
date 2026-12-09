@@ -28,13 +28,15 @@ import (
 // to each provider, all at once, never sent again, with the write's verdict. The client gets one
 // batch reply, an object for each request with an id, under that id, in the batch's order.
 //
-// The writes of a batch stay together, as one write request in the batch's order, and a part that
-// holds one request goes as that request alone:
+// The writes of a batch stay together, as one write request in the batch's order: a node such as
+// go-ethereum takes a batch's requests in their order, and a chain with sequence numbers refuses a
+// transaction that arrives before the one it follows, so the writes are not sent apart.
 //
-//   - a node such as go-ethereum takes a batch's requests in their order, and a chain with sequence
-//     numbers refuses a transaction that arrives before the one it follows, so the writes are not
-//     sent apart;
-//   - a write sent alone is a write like any other, with its hash and its outcome headers.
+// A part that holds one request is parsed as that request, so it is a read or a write like any other,
+// with a write's verdict, hash and outcome headers, and goes upstream as a one-element batch (Part I
+// R-O: "each as a one-element batch"; the sender wraps it and reads its node's 2xx answer out of the
+// array, asOneElementBatch). A node answers a batch with a 200 array where it may answer the request
+// alone otherwise, such as bitcoind's JSON-RPC 1.0 error under HTTP 500.
 //
 // The two parts are sent at once, so a read is not ordered against the writes: a read placed after
 // a write in the batch can reach its node before the write reaches any. Part I R-O puts the reply
@@ -87,7 +89,8 @@ func holdsAWriteAndARead(protocolMessage chainlib.ProtocolMessage) bool {
 	return writes > 0 && writes < len(elements)
 }
 
-// partBody is the request made of members: the member alone for one, a batch for more.
+// partBody is the request made of members: the member alone for one, which the sender sends as a
+// one-element batch (asOneElementBatch), a batch for more.
 func partBody(members []json.RawMessage) []byte {
 	if len(members) == 1 {
 		return members[0]
@@ -527,7 +530,7 @@ func partReplyStatus(outcome partOutcome) int {
 //
 // An object with no id, or a null one no request with id null is left to take, names no request:
 //
-//   - a part of one request went as that request alone, so such an object is the node's answer to it
+//   - a part of one request holds one request, so such an object is the node's answer to it
 //     (decision 2 of the PR: forwarded, not the provider's fault, until Part I is amended);
 //   - in a part of several, only an error object can stand for them all: a node's refusal of the whole
 //     batch it could not read. It answers each request with an id that no object answered, under that
