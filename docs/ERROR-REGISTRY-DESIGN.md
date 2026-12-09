@@ -80,7 +80,7 @@ Errors returned by the blockchain node itself (not execution/state errors).
 | 2017 | `NODE_DATA_NOT_HELD` | Endpoint does not hold the requested data — pruned or never existed (SubCategoryDataScope) | Yes | gRPC 5, gRPC 11 |
 | 2019 | `NODE_ABORTED` | Node aborted the operation. On Sui, the validators' answer to a submitted transaction: consensus rejection, expired status, an input object that does not exist yet, already finalized under other signatures, or another transient processing failure. Sui's own message calls it retriable with another submission, which is the client's call; not evidence against the endpoint, so not scored. CometBFT's `broadcast_tx_commit` answers the same kind with -32603 "timed out waiting for tx to be included in a block": the transaction passed CheckTx and may still land (MAG-5325) | No | gRPC 10; CometBFT -32603 commit timeout |
 | 2020 | `NODE_UNRECOGNIZED_ERROR` | An error the router has no row for. On GraphQL (MAG-5121): an error with no code or an unknown code inside a 200, or a 4xx status GraphQL's status table does not name (400, 409, 410, 413, 415, 422, ...). On Tron (MAG-5449): a java-tron servlet error whose exception class no Tron row names, and GetBlockServlet's `id must be legal block hash.` (§9.4). On a REST read (MAG-5254, §9.6): a bare 409, a 407, 426 or 451, a 4xx no status row names, and any reply no row reads. The router cannot tell whose mistake it is, so it asks another provider and does not blame this one; when every provider says the same, a provider's reply is served as is | Yes | GraphQL; REST read; Tron servlet error |
-| 2021 | `NODE_URL_REFUSED` | GraphQL (MAG-5121): HTTP 404, 405 or a redirect on GraphQL's one url. REST (MAG-5254, §9.6): a redirect the router does not follow: a read's off its configured site, and a write's other than its own site's 307 or 308; the attempt gets no answer, and the client's reply is the router's own 502. Says the configured url is wrong, so every request to it fails the same way: retried and blamed on the endpoint (on REST, once another provider answered the same request) | Yes | HTTP 404, 405, 3xx (GraphQL); 1xx, 3xx not followed (REST) |
+| 2021 | `NODE_URL_REFUSED` | GraphQL (MAG-5121): HTTP 404, 405 or a redirect on GraphQL's one url. REST (MAG-5254, §9.6): a redirect the router does not follow: a read's off its configured site, and a write's other than its own site's 307 or 308; the attempt gets no answer, and a read's client gets the router's own 502, a write's the unclear-write reply (the copy may have run). Says the configured url is wrong, so every request to it fails the same way: retried and blamed on the endpoint (on a REST read, once another provider answered the same request) | Yes | HTTP 404, 405, 3xx (GraphQL); 1xx, 3xx not followed (REST) |
 | 2022 | `NODE_UNLISTED_SERVER_ERROR` | REST (MAG-5490): a 5xx no status row names. A provider fault: retried and blamed. May have reached the node, like a 502 or 504. A body a chain's own row reads is the node's answer instead, with that row's verdict (§9.2) | Yes | HTTP 505–511, 528, 529, 531–599 (REST) |
 | 2025 | `NODE_HTTP2_RATE_LIMITED` | JSON-RPC and REST (MAG-5487): the server asked the router to slow down at the HTTP/2 layer on a stream it had received, a stream reset with ENHANCE_YOUR_CALM or a GOAWAY with it that closed the connection while the stream was in flight (SubCategoryRateLimit). Held off and not scored, as 2005 is. May have reached the node, so a write cut off this way is unclear. A GOAWAY for a stream the server never received is 2005. Read from the transport's error only, never from a node's reply. gRPC reads the same frame as the node's status, 2005 (MAG-5865) | Yes | Go's HTTP/2 transport: `stream error: ...; ENHANCE_YOUR_CALM`, `server sent GOAWAY and closed the connection; ... ErrCode=ENHANCE_YOUR_CALM` |
 | 2023 | `NODE_SUBSCRIPTION_LIMIT` | WebSocket subscribe: the connection already holds as many subscriptions as the node allows one client, or already holds this one. The router puts many clients' subscriptions on one upstream connection, so CometBFT's default of 5 per client is routine. The node's truthful limit: neither scored nor held off | Yes | CometBFT -32603 `max_subscriptions_per_client N reached`, `already subscribed` (the whole data); `broadcast_tx_commit` refuses with the first before it sends the transaction, also under a GET URI request's 500 |
@@ -1138,21 +1138,24 @@ with it. A write or a broadcast follows its own site's 307 or 308 only, whatever
 did not take the request, so the transaction is delivered once. A 301, 302 or 303 would turn the
 write into a GET without its body, and a redirect off the url's own site would send the signed
 transaction somewhere the operator did not configure: neither is followed. A redirect the request did
-not follow ends the attempt with no answer (`routersession.ErrRedirectNotFollowed`, `NODE_URL_REFUSED`), on a write as
-on a read, so the write's outcome can read it; it is the upstream's answer, not a router protocol
-error (`isProtocolFailure`). The checks (boot verification, the spec re-verifier, `smart-router
+not follow ends the attempt with no answer (`routersession.ErrRedirectNotFollowed`, `NODE_URL_REFUSED`).
+On a write or a broadcast the copy may have run (Avi, 2026-12-09): the node received the
+transaction and answered with a redirect, which does not say whether it ran it first, so
+`unclearWriteOutcomeFor` reads the copy as "may have run" and the client gets the router's
+unclear-write reply. It is the upstream's answer, not a router protocol error (`isProtocolFailure`). The checks (boot verification, the spec re-verifier, `smart-router
 health`, `smart-router test`) send through chainlib's REST proxy with the same policy, so a url that
 redirects off-site fails its checks as it fails its relays.
 
 **A read fault's endpoint strike counts only once another provider answered the same request.** A
-2xx that is not the node's answer and a redirect not followed are held in the request's
+read's 2xx that is not the node's answer and a read's redirect not followed are held in the request's
 `readFaultHolder`, as a GraphQL read's errors-document fault is (MAG-5417): the endpoint strike
 (`--bench-after`) counts only once another provider answered the same request, and not at all when
 none did. The provider's score is not held: `shouldFailSessionForResult` scores an unfollowed
 redirect (an error) and a non-JSON 2xx (a retryable node error no carve-out excuses) at once. The
-read is still retried.
+read is still retried. A write's or a broadcast's redirect not followed is not held: its strike
+counts at once.
 
-**What the client gets when no provider's redirect was followed** is the router's own 502, with main's
+**What the client gets when no provider's redirect was followed** on a read is the router's own 502, with main's
 sentence for no answer: `no answer from upstream: the url answered with a redirect, which the router
 does not follow`. Nothing of the redirect reaches the client: no `Location`, no body. The REST endpoint
 poller follows the same rule as a read and fails its poll on a redirect it did not follow, so a url's

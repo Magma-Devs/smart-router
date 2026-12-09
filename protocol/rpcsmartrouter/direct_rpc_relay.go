@@ -1019,7 +1019,8 @@ func (d *DirectRPCRelaySender) sendRESTRelay(
 	// to or its body, reaches the client: when every provider answers so, the client gets the
 	// router's own 502 sentence. The fault is the url's (NODE_URL_REFUSED), and a read fault counts
 	// against a provider only once another provider answered the same request (readFaultHolder). A
-	// write's copy that ends so is no answer either, which the write's outcome reads.
+	// write's or a broadcast's copy that ends so may have run: the node received it, so the write's
+	// outcome reads the copy as "may have run" (unclearWriteOutcomeFor) and its strike counts at once.
 	if routersession.RedirectOrInformational(response.StatusCode) {
 		return nil, common.NewRouterErrorWrapping(common.RouterErrorNodeURLRefused, routersession.ErrRedirectNotFollowed)
 	}
