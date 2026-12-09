@@ -526,7 +526,7 @@ those are retired, kept or dual-written is a release step.
 | `provider_fault` | A provider fault (C5): a 5xx, a node that is syncing or broken. | failure |
 | `access_refused` | A provider refusing the router's key or plan (C6: 401, 402, 403). | failure |
 | `unknown` | An error no row recognises (Part I R-G). | failure |
-| `router:REQUEST_REFUSED`, `router:CLIENT_RATE_LIMITED` | The router refused the client's own request (a body that is not JSON, a batch over the limit, a `router-select-provider` name the router does not have, headers it cannot use). | outside |
+| `router:REQUEST_REFUSED`, `router:CLIENT_RATE_LIMITED` | The router refused the client's own request (a body that is not JSON, a batch over the limit, a `router-select-provider` name the router does not have, headers it cannot use, a WebSocket frame that does not parse, a gRPC call the listener's gate refuses (a method the spec switches off, a stream it does not serve), a gRPC JSON request for a method no provider describes). | outside |
 | `router:NO_PROVIDERS`, `router:NO_PROVIDER_ANSWER`, `router:OUTCOME_UNKNOWN`, `router:ROUTER_FAULT`, `router:PROVIDER_UNAVAILABLE` | The router's own reply. | failure |
 
 `write="true"` marks a write; `write_outcome` is the outcome its reply's
@@ -540,13 +540,26 @@ evidence. `customer` and `method` are normalized as on
 by URL (REST, Tendermint URI), which is `method="Default-REDACTED"` as in
 `relay_end.method`, and a request refused before its method could be read,
 which is `method="unparsed"`. Cross-validated, subscribe and unsubscribe
-requests are not counted here.
+requests are not counted here. Nor is a REST request the web framework refuses
+before the router reads it: a body or a header block over the limit, a request
+it cannot read, and a method it does not know (each a 400 or 405
+`REQUEST_REFUSED`), nor `/favicon.ico` in a method other than GET or HEAD,
+which is no chain request.
+
+A request refused before its method could be read spends no place in the
+per-spec customer budget, since the customer id is a header the caller sets:
+it keeps its customer's name only when that customer already counted a parsed
+request on the spec since the router started, and is `customer="other"`
+otherwise. One customer's refusals can so be split between its name and
+`other`, and the split starts again at every restart.
 
 The class is today's verdict for the reply. On an EVM chain a -32000 that no
 row matches is still read as the node software's server error, so it counts as
 `provider_fault`, not `unknown`. A verdict that declares no reason (such as
-`CHAIN_BLOCK_NOT_FOUND`) is `cannot_serve`, not a not-found row, and the
-router's own C2 verdicts declare no reason, so only a chain row's or a bare
+`CHAIN_BLOCK_NOT_FOUND`, a gRPC `NotFound`, a Cosmos REST 404) is
+`cannot_serve`, not a not-found row, so a chain whose callers often ask for
+records no node holds reads a lower rate than its providers deserve. The
+router's own C2 verdicts declare no reason either, so only a chain row's or a bare
 REST 413 counts `over_limit`. A bare 413 on JSON-RPC or Tendermint RPC never
 does: it counts as today's verdict for any bare 4xx there, which is
 `caller_error` (the reply is marked not retryable). Part I R-E makes it C3,
@@ -554,8 +567,10 @@ does: it counts as today's verdict for any bare 4xx there, which is
 stage reads them (`reads` or `all`; the default is `shadow`): until then
 Cardano's Blockfrost not-found 404 counts `cannot_serve`, not a not-found
 answer, so don't read Cardano's rate before the stage moves. A batch counts
-once, by the router's verdict on the whole reply: a batch with some failed
-elements counts `answer` until the worst-element order (Part I R-O) is built.
+once, by the router's verdict on the whole reply, until the worst-element order
+(Part I R-O, ticket 5248) is built: `[ok, -32603]` and `[pruned, ok]` count
+`answer`, and two -32603 elements count `unknown` where one -32603 alone counts
+`provider_fault`.
 
 ```promql
 # success rate per customer and method: caller errors, the client's refused requests and hang-ups are outside it
