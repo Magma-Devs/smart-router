@@ -846,18 +846,21 @@ var (
 		Class:                spectypes.ErrorClassC2,
 		WriteAnswerForwarded: true,
 	})
+	// CHAIN_STARKNET_BLOCK_NOT_FOUND and CHAIN_STARKNET_TX_HASH_NOT_FOUND: codes 24 and 29, which a node
+	// that has not seen the block or transaction yet sends too. They are behind rows, not not-found
+	// rows (MAG-5279, R&D ruling 12-09): another provider is asked, up to the error limit.
 	RouterErrorChainStarknetBlockNotFound = registerError(&RouterError{
 		Code: 3331, Name: "CHAIN_STARKNET_BLOCK_NOT_FOUND", Category: CategoryExternal,
 		SubCategory: SubCategoryDataScope,
 		Description: "Block not found (code 24)", Retryable: true,
-		Class: spectypes.ErrorClassC3, Reason: spectypes.ErrorReasonNotFound,
+		Class: spectypes.ErrorClassC3, Reason: spectypes.ErrorReasonBehind,
 		WriteAnswerForwarded: true,
 	})
 	RouterErrorChainStarknetTxHashNotFound = registerError(&RouterError{
 		Code: 3332, Name: "CHAIN_STARKNET_TX_HASH_NOT_FOUND", Category: CategoryExternal,
 		SubCategory: SubCategoryDataScope,
 		Description: "Transaction hash not found (code 29)", Retryable: true,
-		Class: spectypes.ErrorClassC3, Reason: spectypes.ErrorReasonNotFound,
+		Class: spectypes.ErrorClassC3, Reason: spectypes.ErrorReasonBehind,
 		WriteAnswerForwarded: true,
 	})
 	RouterErrorChainStarknetDuplicateTx = registerError(&RouterError{
@@ -958,18 +961,21 @@ var (
 
 	// NEAR-specific (3360-3379) — Tier 2
 	// Source: NEAR RPC docs (error names in JSON-RPC error.cause.name)
+	// CHAIN_NEAR_UNKNOWN_BLOCK and CHAIN_NEAR_UNKNOWN_CHUNK: not produced yet, or garbage-collected on
+	// this node, which an archive node may still hold. They are pruned rows, not not-found rows
+	// (MAG-5279, R&D ruling 12-09): another provider is asked, up to the error limit.
 	RouterErrorChainNEARUnknownBlock = registerError(&RouterError{
 		Code: 3360, Name: "CHAIN_NEAR_UNKNOWN_BLOCK", Category: CategoryExternal,
 		SubCategory: SubCategoryDataScope,
 		Description: "Block not found or garbage-collected (UNKNOWN_BLOCK)", Retryable: true,
-		Class: spectypes.ErrorClassC3, Reason: spectypes.ErrorReasonNotFound,
+		Class: spectypes.ErrorClassC3, Reason: spectypes.ErrorReasonPruned,
 		WriteAnswerForwarded: true,
 	})
 	RouterErrorChainNEARUnknownChunk = registerError(&RouterError{
 		Code: 3361, Name: "CHAIN_NEAR_UNKNOWN_CHUNK", Category: CategoryExternal,
 		SubCategory: SubCategoryDataScope,
 		Description: "Chunk not found (UNKNOWN_CHUNK)", Retryable: true,
-		Class: spectypes.ErrorClassC3, Reason: spectypes.ErrorReasonNotFound,
+		Class: spectypes.ErrorClassC3, Reason: spectypes.ErrorReasonPruned,
 		WriteAnswerForwarded: true,
 	})
 	RouterErrorChainNEARInvalidShardID = registerError(&RouterError{

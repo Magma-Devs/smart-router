@@ -17,15 +17,16 @@ func TestIsNotFoundRow(t *testing.T) {
 		verdict *RouterError
 		want    bool
 	}{
-		{"Starknet block not found (24)", RouterErrorChainStarknetBlockNotFound, true},
-		{"Starknet transaction hash not found (29)", RouterErrorChainStarknetTxHashNotFound, true},
-		{"NEAR UNKNOWN_BLOCK", RouterErrorChainNEARUnknownBlock, true},
-		{"NEAR UNKNOWN_CHUNK", RouterErrorChainNEARUnknownChunk, true},
 		{"Solana -32009", RouterErrorChainSolanaMissingLongTerm, true},
 		{"bitcoind's other -5", RouterErrorChainBitcoinInvalidAddressOrKey, true},
 		{"a chain's own not-found row", chainOwnVerdict("CHAIN_X_NOT_THERE", spectypes.ErrorClassC3, spectypes.ErrorReasonNotFound), true},
 
 		{"Solana -32007, pruned", RouterErrorChainSolanaLedgerJump, false},
+		// R&D ruling 12-09 (MAG-5279): not produced yet, garbage-collected, or not seen yet by this node.
+		{"Starknet block not found (24), behind", RouterErrorChainStarknetBlockNotFound, false},
+		{"Starknet transaction hash not found (29), behind", RouterErrorChainStarknetTxHashNotFound, false},
+		{"NEAR UNKNOWN_BLOCK, pruned", RouterErrorChainNEARUnknownBlock, false},
+		{"NEAR UNKNOWN_CHUNK, pruned", RouterErrorChainNEARUnknownChunk, false},
 		{"Solana -32014, behind", RouterErrorChainSolanaBlockStatusUnavailable, false},
 		{"bitcoind -8, method_off", RouterErrorChainBitcoinInvalidParameter, false},
 		{"a chain's own behind row", chainOwnVerdict("CHAIN_X_BEHIND", spectypes.ErrorClassC3, spectypes.ErrorReasonBehind), false},

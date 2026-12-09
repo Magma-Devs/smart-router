@@ -35,10 +35,10 @@ func TestResultsSummary_NotFoundRows(t *testing.T) {
 		want      int
 	}{
 		{"Solana -32009", "SOLANA", getRawTransaction, Stateless, solanaLongTerm, solanaLongTerm, 2},
-		{"Starknet transaction hash and block not found", "STRK", getRawTransaction, Stateless, starknetTxNotFound, starknetBlock, 2},
 		{"bitcoind's other -5 inside a 200, a transaction not yet in a block", "BTC", getRawTransaction, Stateless, bitcoindOtherMinus5, bitcoindOtherMinus5, 2},
 
 		{"Solana -32007 is pruned, not not-found", "SOLANA", getRawTransaction, Stateless, solanaLedgerJump, solanaLedgerJump, 0},
+		{"Starknet transaction hash and block not found are behind, not not-found", "STRK", getRawTransaction, Stateless, starknetTxNotFound, starknetBlock, 0},
 		{"the router's own block not found is not", "ETH1", getRawTransaction, Stateless, evmBlockNotFound, evmBlockNotFound, 0},
 		{"a write's is not", "SOLANA", sendRawTransaction, Stateful, solanaLongTerm, solanaLongTerm, 0},
 		{"a write's is not, whatever its selection", "STRK", sendRawTransaction, Stateless, starknetTxNotFound, starknetTxNotFound, 0},

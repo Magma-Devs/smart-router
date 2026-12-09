@@ -1,27 +1,58 @@
 package common
 
-// RowClassesPendingInLavaSpecs are registered verdicts this router declares a class for before
-// lava-specs main's rows naming them give it, each with the lava-specs change that gives it. A class
-// change on a registered verdict lands on two sides: the registry here, and the rows that name it in
-// lava-specs. The validator (specvalidate, PRD §4.1) wants a row naming a verdict that declares a
-// class to give exactly that class, so the rows written before the declaration, which give none,
-// would fail it, and the boot would drop the section of the chain and of every chain importing it
-// (PRD §5.6). A row naming one of these with neither class nor reason is accepted instead: a row
-// naming a registered verdict resolves to the router's own definition (ChainErrorPolicy.VerdictOf),
-// so the row's class is never read, and the registered class acts either way. A row that gives a
-// class or reason must still give the registered ones.
+import spectypes "github.com/magma-Devs/smart-router/types/spec"
+
+// RowClassPending is what lava-specs main's rows naming a registered verdict still give, while the
+// router declares the verdict another class or reason, and the lava-specs change that gives the rows
+// the registered one.
+type RowClassPending struct {
+	// Class and Reason are what those rows give: both empty for rows written before the verdict
+	// declared a class.
+	Class, Reason string
+	// Change is the lava-specs change that gives the rows the registered class, and what else goes
+	// with the entry.
+	Change string
+}
+
+// RowClassesPendingInLavaSpecs are registered verdicts whose class or reason this router changed
+// before lava-specs main's rows naming them follow. A class change on a registered verdict lands on
+// two sides: the registry here, and the rows that name it in lava-specs. The validator (specvalidate,
+// PRD §4.1) wants a row naming a verdict that declares a class to give exactly that class and reason,
+// so the rows written before the change would fail it, and the boot would drop the section of the
+// chain and of every chain importing it (PRD §5.6). A row naming one of these that gives what the
+// entry says lava-specs main's rows give is accepted instead: a row naming a registered verdict
+// resolves to the router's own definition (ChainErrorPolicy.VerdictOf), so the row's class is never
+// read, and the registered class acts either way. Any other row must give the registered class and
+// reason.
 //
 // Keyed by the verdict's name, not its variable: router code that names a chain's own verdict makes
 // it router-owned (TestFamilyOnlyVerdictsDeclareTheirClass), and this list changes nothing it does.
-// An entry goes once lava-specs main's rows give the class: TestLavaSpecRowsMatchTheRouterFamilies,
-// in the lava-specs chain families workflow, fails while an entry has no class-less row left in
-// lava-specs main to cover, and its message quotes the entry. Each entry names the change that gives
-// the class and what else goes with it. The list may be empty: its tests do not need an entry.
-var RowClassesPendingInLavaSpecs = map[string]string{
+// An entry goes once lava-specs main's rows give the registered class: TestLavaSpecRowsMatchTheRouter
+// Families, in the lava-specs chain families workflow, fails while an entry has no row left in
+// lava-specs main giving what it says, and its message quotes the entry's Change. The list may be
+// empty: its tests do not need an entry.
+var RowClassesPendingInLavaSpecs = map[string]RowClassPending{
 	// MAG-5279: -32009 is a not-found row from this router version. lava-specs #257 gives Solana's two
 	// rows C3 not_found, and merges after the router: lava-specs CI validates against a router
 	// release, which rejects a class on a verdict that declares none until it carries this change.
-	"CHAIN_SOLANA_MISSING_LONG_TERM": "MAG-5279 declares it C3 not_found and lava-specs #257 gives Solana's two -32009 rows the class; " +
-		"with the entry, delete protocol/staticspec/row_class_pending_boot_test.go and protocol/staticspec/testdata/lava-specs-main/solana.json, " +
-		"which boot Solana's rows from before the class",
+	"CHAIN_SOLANA_MISSING_LONG_TERM": {Change: "MAG-5279 declares it C3 not_found and lava-specs #257 gives Solana's two -32009 rows the class; " +
+		"with the entry, delete protocol/staticspec/row_class_pending_boot_test.go's Solana tests and protocol/staticspec/testdata/lava-specs-main/solana.json, " +
+		"which boot Solana's rows from before the class"},
+	// MAG-5279, R&D ruling 12-09: NEAR's UNKNOWN_BLOCK and UNKNOWN_CHUNK are pruned rows, and
+	// Starknet's codes 24 and 29 behind rows, not not-found rows. lava-specs main's rows still give
+	// not_found until a lava-specs change gives them the new reason, after the router.
+	"CHAIN_NEAR_UNKNOWN_BLOCK":         nearAndStarknetRowsPending,
+	"CHAIN_NEAR_UNKNOWN_CHUNK":         nearAndStarknetRowsPending,
+	"CHAIN_STARKNET_BLOCK_NOT_FOUND":   nearAndStarknetRowsPending,
+	"CHAIN_STARKNET_TX_HASH_NOT_FOUND": nearAndStarknetRowsPending,
+}
+
+// nearAndStarknetRowsPending is the entry of NEAR's two rows and Starknet's two, moved from not_found
+// together.
+var nearAndStarknetRowsPending = RowClassPending{
+	Class: spectypes.ErrorClassC3, Reason: spectypes.ErrorReasonNotFound,
+	Change: "MAG-5279 (R&D ruling 12-09) declares NEAR's UNKNOWN_BLOCK and UNKNOWN_CHUNK C3 pruned and Starknet's codes 24 and 29 C3 behind, " +
+		"and a lava-specs change gives near.unknown_block, near.unknown_chunk, starknet.block_not_found and starknet.txn_hash_not_found those reasons; " +
+		"with the four entries, delete protocol/staticspec/row_class_pending_boot_test.go's NEAR and Starknet test and " +
+		"protocol/staticspec/testdata/lava-specs-main/near.json and starknet.json, which boot those rows from before the change",
 }

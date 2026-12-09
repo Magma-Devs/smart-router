@@ -1,6 +1,8 @@
 package rpcsmartrouter
 
 import (
+	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -9,8 +11,13 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 
+	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/common"
+	"github.com/magma-Devs/smart-router/protocol/metrics"
+	"github.com/magma-Devs/smart-router/protocol/relaycore"
+	"github.com/magma-Devs/smart-router/protocol/routersession"
 	spectypes "github.com/magma-Devs/smart-router/types/spec"
+	specutils "github.com/magma-Devs/smart-router/utils/keeper"
 	"github.com/magma-Devs/smart-router/utils/rand"
 )
 
@@ -132,4 +139,99 @@ func TestNotFoundRow_BitcoindOtherMinus5IsOneInsideA500Too(t *testing.T) {
 		})
 	}
 	require.True(t, common.IsNotFoundRow(common.RouterErrorChainBitcoinInvalidAddressOrKey))
+}
+
+// testdataSpecRouter serves chainID over JSON-RPC from providers providers, its spec read from
+// testdata/specs (NEAR, STRK), and returns the router and the requests the providers got between
+// them. answer picks each reply by the request's number among all the providers' requests, from 1, so
+// the count is the router's whichever provider it picks first.
+func testdataSpecRouter(t *testing.T, chainID string, providers int, answer func(request int64) upstreamReply) (*RPCSmartRouterServer, *atomic.Int64) {
+	t.Helper()
+	ctx := context.Background()
+	spec, err := specutils.GetSpecFromLocalDirs([]string{"testdata/specs"}, chainID)
+	require.NoError(t, err)
+	chainParser, err := chainlib.NewChainParser(spectypes.APIInterfaceJsonRPC)
+	require.NoError(t, err)
+	chainParser.SetSpec(spec)
+
+	rpcEndpoint := &routersession.RPCEndpoint{ChainID: chainID, ApiInterface: spectypes.APIInterfaceJsonRPC}
+	csm := routersession.NewConsumerSessionManager(rpcEndpoint, newScoringSpy(chainID), nil, "test-router", routersession.NewActiveSubscriptionProvidersStorage())
+	hits := &atomic.Int64{}
+	sessions := map[uint64]*routersession.ConsumerSessionsWithProvider{}
+	for i := range providers {
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			reply := answer(hits.Add(1))
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(reply.status)
+			_, _ = w.Write([]byte(reply.body))
+		}))
+		t.Cleanup(upstream.Close)
+		connection, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: upstream.URL}, 5, "")
+		require.NoError(t, err)
+		endpoint := &routersession.Endpoint{NetworkAddress: upstream.URL, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{connection}}
+		provider := routersession.NewConsumerSessionWithProvider(fmt.Sprintf("node-%d", i), []*routersession.Endpoint{endpoint}, 100000, 1, 1)
+		provider.StaticProvider = true
+		sessions[uint64(i)] = provider
+	}
+	require.NoError(t, csm.UpdateAllProviders(1, sessions, nil))
+	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
+	require.NoError(t, err)
+	return &RPCSmartRouterServer{
+		listenEndpoint:             rpcEndpoint,
+		chainParser:                chainParser,
+		consistencyConfig:          relaycore.DefaultConsistencyValidationConfig(),
+		sessionManager:             csm,
+		rpcSmartRouterLogs:         logs,
+		smartRouterEndpointMetrics: metrics.NewSmartRouterMetricsManager(metrics.SmartRouterMetricsManagerOptions{}),
+	}, hits
+}
+
+// R&D ruling 12-09 (MAG-5279): NEAR's UNKNOWN_BLOCK (not produced yet, or garbage-collected on this
+// node) and Starknet's code 24 (a block this node has not seen yet) keep failing over. They are pruned
+// and behind rows, not not-found rows: the read goes on past two providers, up to the error limit,
+// and an archive or caught-up node's answer reaches the client.
+func TestNotFoundRow_NEARUnknownBlockAndStarknet24KeepFailingOver(t *testing.T) {
+	rand.InitRandomSeed()
+	registerNEARFamilies(t)
+	const (
+		starknetGetBlock     = `{"jsonrpc":"2.0","id":1,"method":"starknet_getBlockWithTxHashes","params":{"block_id":{"block_number":900000}}}`
+		starknetBlockMissing = `{"jsonrpc":"2.0","error":{"code":24,"message":"Block not found"},"id":1}`
+		starknetBlock        = `{"jsonrpc":"2.0","result":{"block_number":900000,"transactions":[]},"id":1}`
+		nearBlock            = `{"jsonrpc":"2.0","result":{"header":{"height":272739140},"chunks":[]},"id":"1"}`
+	)
+	for _, chain := range []struct {
+		name, chainID, request, row, answer string
+		verdict                             *common.RouterError
+	}{
+		{"NEAR UNKNOWN_BLOCK", "NEART", nearBlockAt, nearUnknownBlock, nearBlock, common.RouterErrorChainNEARUnknownBlock},
+		{"Starknet 24", "STRK", starknetGetBlock, starknetBlockMissing, starknetBlock, common.RouterErrorChainStarknetBlockNotFound},
+	} {
+		require.False(t, common.IsNotFoundRow(chain.verdict), "setup: %s is no not-found row", chain.verdict.Name)
+		t.Run(chain.name+": up to the error limit", func(t *testing.T) {
+			benchAfter(t, 1) // one strike would disable an endpoint
+			server, hits := testdataSpecRouter(t, chain.chainID, 6, func(int64) upstreamReply { return upstreamReply{http.StatusOK, chain.row} })
+
+			result, _, _ := sendThroughRouter(t, server, chain.chainID, chain.request)
+
+			require.Equal(t, int64(relaycore.RelayRetryLimit+1), hits.Load(), "past two providers, to the error limit")
+			require.NotNil(t, result)
+			require.JSONEq(t, chain.row, string(result.GetReply().GetData()), "the client gets the node's reply")
+		})
+		t.Run(chain.name+": the third provider holds it", func(t *testing.T) {
+			benchAfter(t, 1)
+			server, hits := testdataSpecRouter(t, chain.chainID, 3, func(request int64) upstreamReply {
+				if request <= 2 {
+					return upstreamReply{http.StatusOK, chain.row}
+				}
+				return upstreamReply{http.StatusOK, chain.answer}
+			})
+
+			result, analytics, err := sendThroughRouter(t, server, chain.chainID, chain.request)
+
+			require.Equal(t, int64(3), hits.Load(), "a third provider is asked")
+			require.NoError(t, err)
+			require.True(t, analytics.Success)
+			require.JSONEq(t, chain.answer, string(result.GetReply().GetData()), "the archive or caught-up node's answer is served")
+		})
+	}
 }

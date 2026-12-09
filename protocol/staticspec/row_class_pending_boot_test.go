@@ -86,3 +86,52 @@ func TestStaticSpecLoadRowClassPendingAcceptsOnlyTheClassLessRow(t *testing.T) {
 		})
 	}
 }
+
+// pendingNotFoundRowIDs are lava-specs main's rows naming NEAR's UNKNOWN_BLOCK and UNKNOWN_CHUNK and
+// Starknet's codes 24 and 29 (lava-specs 966e7f6, near.json and starknet.json, unchanged), by chain.
+// Each gives C3 not_found, written while the router declared that.
+var pendingNotFoundRowIDs = map[string]map[string]*common.RouterError{
+	"NEAR": {"near.unknown_block": common.RouterErrorChainNEARUnknownBlock, "near.unknown_chunk": common.RouterErrorChainNEARUnknownChunk},
+	"STRK": {"starknet.block_not_found": common.RouterErrorChainStarknetBlockNotFound, "starknet.txn_hash_not_found": common.RouterErrorChainStarknetTxHashNotFound},
+}
+
+// The R&D ruling of 12-09 (MAG-5279) makes NEAR's UNKNOWN_BLOCK and UNKNOWN_CHUNK pruned rows and
+// Starknet's codes 24 and 29 behind rows, and lava-specs main's rows still give C3 not_found until the
+// lava-specs change that follows the router. Booting on lava-specs main's real NEAR and Starknet
+// specs keeps the section for each chain and for the chain that imports it: no fallback, and each row
+// resolves to the router's own verdict, which is no longer a not-found row. Without the entries in
+// common.RowClassesPendingInLavaSpecs the four rows fail §4.1 and the sections are dropped whole.
+func TestStaticSpecLoadKeepsNEARAndStarknetSectionsWhoseRowsPredateTheRuling(t *testing.T) {
+	for chainID, owner := range map[string]string{"NEAR": "NEAR", "NEART": "NEAR", "STRK": "STRK", "STRKS": "STRK"} {
+		t.Run(chainID, func(t *testing.T) {
+			inner, err := chainlib.NewChainParser(spectypes.APIInterfaceJsonRPC)
+			require.NoError(t, err)
+			parser := &recordingParser{ChainParser: inner}
+			report, err := Load(context.Background(), parser, []string{lavaSpecsMainDir},
+				routersession.RPCEndpoint{ChainID: chainID, ApiInterface: spectypes.APIInterfaceJsonRPC}, "", "")
+			require.NoError(t, err)
+			require.Len(t, parser.set, 1)
+			spec := parser.set[0]
+
+			require.False(t, report.Policy.Fallback(), "the section is kept: reason %q, findings %v", report.Policy.Reason, report.Policy.Findings)
+			require.False(t, spec.Errors.Refused())
+
+			policy := common.NewChainErrorPolicy(chainID, spec.Errors, false)
+			require.NotNil(t, policy)
+			seen := map[string]bool{}
+			for _, row := range spec.Errors.Rows {
+				want, pending := pendingNotFoundRowIDs[owner][row.ID]
+				if !pending {
+					continue
+				}
+				seen[row.ID] = true
+				require.Equal(t, spectypes.ErrorClassC3, row.Class, "lava-specs main's row %s", row.ID)
+				require.Equal(t, spectypes.ErrorReasonNotFound, row.Reason, "lava-specs main's row %s still gives not_found", row.ID)
+				verdict := policy.VerdictOf(row)
+				require.Same(t, want, verdict, "a row naming a registered verdict resolves to the router's own")
+				require.False(t, common.IsNotFoundRow(verdict), "row %s is no longer read as a not-found row", row.ID)
+			}
+			require.Len(t, seen, len(pendingNotFoundRowIDs[owner]), "every pending row is in the section: %v", seen)
+		})
+	}
+}

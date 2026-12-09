@@ -764,16 +764,16 @@ func TestLavaSpecRowsMatchTheRouterFamilies(t *testing.T) {
 
 	t.Run("row classes pending in lava-specs", func(t *testing.T) {
 		for _, stale := range staleRowClassesPending(catalog, RowClassesPendingInLavaSpecs) {
-			t.Errorf("every lava-specs row naming %s now gives its class, or none names it. Remove its entry from "+
+			t.Errorf("every lava-specs row naming %s now gives its registered class, or none names it. Remove its entry from "+
 				"RowClassesPendingInLavaSpecs (protocol/common/row_classes_pending.go), and what the entry names: %s",
-				stale, RowClassesPendingInLavaSpecs[stale])
+				stale, RowClassesPendingInLavaSpecs[stale].Change)
 		}
 	})
 }
 
 // staleRowClassesPending are the entries of pending (RowClassesPendingInLavaSpecs) no error row in
-// catalog still covers: none names the verdict with neither class nor reason.
-func staleRowClassesPending(catalog map[string]spectypes.Spec, pending map[string]string) []string {
+// catalog still covers: none names the verdict giving the class and reason the entry says.
+func staleRowClassesPending(catalog map[string]spectypes.Spec, pending map[string]RowClassPending) []string {
 	covered := map[string]bool{}
 	for index := range catalog {
 		errors := catalog[index].Errors
@@ -781,7 +781,10 @@ func staleRowClassesPending(catalog map[string]spectypes.Spec, pending map[strin
 			continue
 		}
 		for _, row := range errors.Rows {
-			if row != nil && !row.Answer && row.Class == "" && row.Reason == "" {
+			if row == nil || row.Answer {
+				continue
+			}
+			if entry, ok := pending[row.Error]; ok && row.Class == entry.Class && row.Reason == entry.Reason {
 				covered[row.Error] = true
 			}
 		}
