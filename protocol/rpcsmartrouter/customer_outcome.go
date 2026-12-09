@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
 	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
@@ -88,8 +89,10 @@ func (o customerOutcome) ofRequest(ctx context.Context, in relayEndInput, end *r
 		// client is told accepted (R-L point 4). R-D: "already known" counts as answer.
 		o.outcome, o.notFound = metrics.RequestOutcomeAnswer, false
 	}
-	o.clientGone = errors.Is(ctx.Err(), context.Canceled)
-	if o.clientGone && !end.hasReply && (errors.Is(in.err, context.Canceled) || errors.Is(in.cause, context.Canceled)) {
+	// A hang-up, or the caller's own deadline passing (D10: a gRPC client's grpc-timeout, recorded by
+	// common.WithCallerDeadline), which puts the ending on the caller as a hang-up does.
+	o.clientGone = errors.Is(ctx.Err(), context.Canceled) || common.CallerDeadlinePassed(ctx, time.Now())
+	if o.clientGone && !end.hasReply && (common.IsClientCancellation(in.err, ctx) || common.IsClientCancellation(in.cause, ctx)) {
 		o.outcome, o.notFound = metrics.RequestOutcomeNoProviderAnswer, false
 		if o.write && o.writeOutcome == "" {
 			o.writeOutcome = metrics.WriteOutcomeUnknown

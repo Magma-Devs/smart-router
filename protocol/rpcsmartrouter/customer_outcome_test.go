@@ -578,3 +578,23 @@ func TestCustomerOutcome_AnAcceptedWriteIsAnAnswer(t *testing.T) {
 	counters.requireCountedOnce(t, counted{outcome: "answer", notFound: "false"})
 	require.Equal(t, 1.0, counters.sum(t, "smartrouter_requests_outcome_total", map[string]string{"write": "true", "write_outcome": "accepted"}))
 }
+
+// A request that ends at its caller's own deadline (a gRPC client's grpc-timeout, which the gRPC
+// listener records with common.WithCallerDeadline; D10) is the client gone, as a hang-up is: R-D
+// counts it client_gone="true", outside the success rate, never as the router's failure.
+func TestCustomerOutcome_ACallersOwnDeadlineIsTheClientGone(t *testing.T) {
+	rand.InitRandomSeed()
+	counters := newOutcomeCounters(t)
+	server := counters.on(newRelayEndServer(t, "ETH1", spectypes.APIInterfaceJsonRPC, ethJsonRPCParser(t),
+		relayEndNode{"node-a", relayEndSilent}, relayEndNode{"node-b", relayEndSilent}))
+	analytics := metrics.NewRelayAnalytics("acme", "ETH1", spectypes.APIInterfaceJsonRPC)
+	ctx, cancel := context.WithTimeout(utils.WithUniqueIdentifier(context.Background(), utils.GenerateUniqueIdentifier()), 400*time.Millisecond)
+	defer cancel()
+	ctx = common.WithCallerDeadline(ctx) // as chainlib/grpc.go does with the call's context
+	_, err := server.SendRelay(ctx, "", relayEndRead, http.MethodPost, "acme", "", analytics, nil)
+	require.Error(t, err)
+	counters.logs.AddMetricForHttp(analytics, err, nil)
+	require.Equal(t, 1.0, counters.sum(t, "smartrouter_requests_outcome_total", nil), "exactly one request counted")
+	require.Equal(t, 1.0, counters.sum(t, "smartrouter_requests_outcome_total", map[string]string{"client_gone": "true"}),
+		"the caller's own deadline is the client gone")
+}
