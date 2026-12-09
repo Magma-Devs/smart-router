@@ -15,6 +15,10 @@ import (
 // ProtocolMessage around it answers through it, so the router can tell a batch with a failed element
 // beside a success from a clean one. A single request is never such a batch.
 func TestCheckBatchResponse_TheParsersWireTheChainsRule(t *testing.T) {
+	failedElement := func(msg ChainMessage, reply string) bool {
+		_, _, hasFailedElement, _ := CheckBatchResponse(msg, []byte(reply), http.StatusOK)
+		return hasFailedElement
+	}
 	const mixedJSONRPC = `[{"jsonrpc":"2.0","id":1,"result":"0x1"},{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"internal error"}}]`
 	const cleanJSONRPC = `[{"jsonrpc":"2.0","id":1,"result":"0x1"},{"jsonrpc":"2.0","id":2,"result":"0x2"}]`
 
@@ -25,13 +29,13 @@ func TestCheckBatchResponse_TheParsersWireTheChainsRule(t *testing.T) {
 	require.NoError(t, err)
 	batch, err := ethParser.ParseMsg("", []byte(`[{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]},{"jsonrpc":"2.0","id":2,"method":"eth_chainId","params":[]}]`), http.MethodPost, nil, extensionslib.ExtensionInfo{})
 	require.NoError(t, err)
-	require.True(t, HasFailedBatchElement(batch, []byte(mixedJSONRPC), http.StatusOK))
-	require.False(t, HasFailedBatchElement(batch, []byte(cleanJSONRPC), http.StatusOK))
+	require.True(t, failedElement(batch, mixedJSONRPC))
+	require.False(t, failedElement(batch, cleanJSONRPC))
 	hasErr, _ := batch.CheckResponseError([]byte(mixedJSONRPC), http.StatusOK)
 	require.False(t, hasErr, "the batch is still not a node error: the answer masks the failed element")
 
 	wrapped := NewProtocolMessage(batch, nil, nil, "dapp", "127.0.0.1")
-	require.True(t, HasFailedBatchElement(wrapped, []byte(mixedJSONRPC), http.StatusOK), "read through the ProtocolMessage the router holds")
+	require.True(t, failedElement(wrapped, mixedJSONRPC), "read through the ProtocolMessage the router holds")
 
 	// One walk gives the sender both answers: CheckResponseError's verdict and the failed element.
 	for _, reply := range []string{mixedJSONRPC, cleanJSONRPC, `[{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"internal error"}}]`, `[{"jsonrpc"`} {
@@ -44,8 +48,8 @@ func TestCheckBatchResponse_TheParsersWireTheChainsRule(t *testing.T) {
 
 	single, err := ethParser.ParseMsg("", []byte(`{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}`), http.MethodPost, nil, extensionslib.ExtensionInfo{})
 	require.NoError(t, err)
-	require.False(t, HasFailedBatchElement(single, []byte(mixedJSONRPC), http.StatusOK), "a single request is not a batch")
-	require.False(t, HasFailedBatchElement(nil, []byte(mixedJSONRPC), http.StatusOK))
+	require.False(t, failedElement(single, mixedJSONRPC), "a single request is not a batch")
+	require.False(t, failedElement(nil, mixedJSONRPC))
 	_, _, _, isBatch := CheckBatchResponse(single, []byte(mixedJSONRPC), http.StatusOK)
 	require.False(t, isBatch, "a single request's reply is left to CheckResponseError")
 
@@ -58,6 +62,6 @@ func TestCheckBatchResponse_TheParsersWireTheChainsRule(t *testing.T) {
 	require.NoError(t, err)
 	appError := `{"jsonrpc":"2.0","id":1,"result":{"response":{"code":22,"log":"account not found"}}}`
 	clean := `{"jsonrpc":"2.0","id":2,"result":{"response":{"code":0,"value":"AQ=="}}}`
-	require.True(t, HasFailedBatchElement(tmBatch, []byte("["+appError+","+clean+"]"), http.StatusOK), "the Tendermint rule reads the app error")
-	require.False(t, HasFailedBatchElement(tmBatch, []byte("["+clean+","+clean+"]"), http.StatusOK))
+	require.True(t, failedElement(tmBatch, "["+appError+","+clean+"]"), "the Tendermint rule reads the app error")
+	require.False(t, failedElement(tmBatch, "["+clean+","+clean+"]"))
 }

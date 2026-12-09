@@ -140,14 +140,6 @@ func CheckBatchResponse(msg ChainMessage, data []byte, httpStatusCode int) (hasE
 	}
 }
 
-// HasFailedBatchElement reports whether msg is a batch whose reply holds an element its chain's rule
-// reads as failed, beside a success or not (CheckBatchResponse). A message that is not a batch answers
-// false without reading the reply.
-func HasFailedBatchElement(msg ChainMessage, data []byte, httpStatusCode int) bool {
-	_, _, hasFailedElement, _ := CheckBatchResponse(msg, data, httpStatusCode)
-	return hasFailedElement
-}
-
 // not necessary for base chain message.
 func (bcnc *baseChainMessageContainer) CheckResponseError(data []byte, httpStatusCode int) (hasError bool, errorMessage string) {
 	if bcnc.resultErrorParsingMethod == nil {
