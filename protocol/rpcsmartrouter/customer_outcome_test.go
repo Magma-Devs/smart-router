@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sync"
 	"testing"
 	"time"
 
@@ -472,6 +473,69 @@ func TestCustomerOutcome_EveryInterface(t *testing.T) {
 			counters.requireCountedOnce(t, tc.want)
 		})
 	}
+}
+
+// One provider answers an error no row recognises inside a 200 (R-G's unknown), another a C3 inside
+// a 200 (FEATURE_UNAVAILABLE, the feature is off on that node). R-K ranks unknown with C5, below C3:
+// the client gets the C3 and the request counts cannot_serve, whichever provider was asked first. The
+// pick and the count are one decision (relaycore.failureKindOf); they used to disagree, and the
+// count followed arrival order.
+func TestCustomerOutcome_ACannotServeReplyOutranksAnErrorNoRowRecognises(t *testing.T) {
+	rand.InitRandomSeed()
+	const featureOff = `{"errors":[{"message":"the feature is switched off on this node","extensions":{"code":"FEATURE_UNAVAILABLE"}}]}`
+	firstAsked := map[string]int{}
+	for run := 0; run < 24; run++ {
+		var mu sync.Mutex
+		var asked []string
+		node := func(body string) http.HandlerFunc {
+			reply := relayEndReply(http.StatusOK, body, 0)
+			return func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				asked = append(asked, body)
+				mu.Unlock()
+				reply(w, r)
+			}
+		}
+		// Each run swaps which upstream holds which reply, so neither a fixed nor a random first
+		// pick decides the result.
+		bodies := []string{outcomeGraphQLNoRuleKnows, featureOff}
+		if run%2 == 1 {
+			bodies[0], bodies[1] = bodies[1], bodies[0]
+		}
+		counters := newOutcomeCounters(t)
+		server := counters.on(newRelayEndServer(t, "SUI", spectypes.APIInterfaceGraphQL, outcomeSuiGraphQLReadParser(t),
+			relayEndNode{"node-a", node(bodies[0])}, relayEndNode{"node-b", node(bodies[1])}))
+		_, result, _ := counters.sendCounted(t, server, "", `{"query":"query { chainIdentifier }"}`, http.MethodPost, outcomeEthWaitShort)
+		counters.requireCountedOnce(t, counted{outcome: "cannot_serve", notFound: "false"})
+		require.NotNil(t, result, "run %d", run)
+		require.Equal(t, featureOff, string(result.GetReply().GetData()), "run %d: the C3 is the reply", run)
+		mu.Lock()
+		require.Len(t, asked, 2, "run %d: both providers asked", run)
+		firstAsked[asked[0]]++
+		mu.Unlock()
+	}
+	require.NotZero(t, firstAsked[outcomeGraphQLNoRuleKnows], "some run asked the unknown reply's provider first")
+	require.NotZero(t, firstAsked[featureOff], "some run asked the C3's provider first")
+}
+
+// outcomeSuiGraphQLReadParser lists Sui GraphQL's chainIdentifier, a read: a reply that fails on one
+// provider is asked of the next (an unlisted method ends at its first provider).
+func outcomeSuiGraphQLReadParser(t *testing.T) chainlib.ChainParser {
+	t.Helper()
+	parser, err := chainlib.NewGraphQLChainParser()
+	require.NoError(t, err)
+	parser.SetSpec(spectypes.Spec{
+		Index: "SUI", Enabled: true, AverageBlockTime: 400,
+		ApiCollections: []*spectypes.ApiCollection{{
+			Enabled:        true,
+			CollectionData: spectypes.CollectionData{ApiInterface: spectypes.APIInterfaceGraphQL, Type: http.MethodPost},
+			Apis: []*spectypes.Api{{
+				Name: "chainIdentifier", Enabled: true, ComputeUnits: 10,
+				BlockParsing: spectypes.BlockParser{ParserArg: []string{""}, ParserFunc: spectypes.PARSER_FUNC_EMPTY},
+			}},
+		}},
+	})
+	return parser
 }
 
 // gRPC: a node's status is read by the registry's gRPC rows and counted by the same classes as on

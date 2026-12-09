@@ -27,7 +27,8 @@ const (
 	// kindThrottled (C4): the provider is limiting the router's rate (429, or a rate limit inside
 	// the reply).
 	kindThrottled
-	// kindProviderFault (C5, and anything unclassified): the provider failed to serve.
+	// kindProviderFault (C5, and anything unclassified): the provider failed to serve. An error no
+	// row recognises inside a reply below 400 ranks here too: R-K puts R-G's unknown in C5's tier.
 	kindProviderFault
 	// kindCannotServeHere (C3): the provider does not hold the data or serve the method; another
 	// may.
@@ -50,6 +51,14 @@ func failureKindOf(status int, routerError *common.RouterError, result common.Re
 		return kindThrottled
 	case result.IsNonRetryable, routerError != nil && !routerError.Retryable && routerError.Category == common.CategoryExternal:
 		return kindCallersMistake
+	case routerError == common.RouterErrorNodeUnrecognizedError && status < http.StatusBadRequest:
+		// NODE_UNRECOGNIZED_ERROR, an error no row recognises, rides on the node-capability
+		// subcategory so that it is retried without blame, and is two of Part I's rows by its status.
+		// Under a 4xx it is "a 4xx no row recognises", C3, the case below. Under any status below 400
+		// it is R-G's unknown, "a 2xx reply carrying an error no row recognises (including the -32000
+		// catch-all with an unmatched message), or a 1xx / 3xx", which R-K ranks with C5: a C3 from
+		// another provider is the reply, whichever arrived first.
+		return kindProviderFault
 	case result.IsDataScope, result.IsNodeCapability,
 		routerError != nil && (routerError.SubCategory.IsDataScope() || routerError.SubCategory.IsNodeCapability()):
 		return kindCannotServeHere
@@ -76,15 +85,10 @@ const (
 )
 
 // ClassOfAnswer is the class of a provider's failed answer with HTTP status status, classified as
-// routerError with result's flags, in failureKindOf's order: the status first, then the throttle,
-// the caller's mistake and "cannot serve here"; a provider fault only on positive evidence that the
-// provider is at fault, and unknown otherwise.
-//
-// NODE_UNRECOGNIZED_ERROR, the node's error no row recognises, rides on the node-capability
-// subcategory so that it is retried without blame, and is two of Part I's rows by its status. Under
-// a 4xx it is "a 4xx no row recognises", C3. Under any status below 400 it is R-G's unknown: "a 2xx
-// reply carrying an error no row recognises (including the -32000 catch-all with an unmatched
-// message), or a 1xx / 3xx".
+// routerError with result's flags. It is failureKindOf's kind, so the reply picked when every
+// provider failed and the class it is counted by are one decision: the status first, then the
+// throttle, the caller's mistake, an error no row recognises below 400 and "cannot serve here"; a
+// provider fault only on positive evidence that the provider is at fault, and unknown otherwise.
 func ClassOfAnswer(status int, routerError *common.RouterError, result common.RelayResult) AnswerClass {
 	switch failureKindOf(status, routerError, result) {
 	case kindRefusesUs:
@@ -94,9 +98,6 @@ func ClassOfAnswer(status int, routerError *common.RouterError, result common.Re
 	case kindCallersMistake:
 		return AnswerClassCallersMistake
 	case kindCannotServeHere:
-		if routerError == common.RouterErrorNodeUnrecognizedError && status < http.StatusBadRequest {
-			return AnswerClassUnknown
-		}
 		return AnswerClassCannotServe
 	}
 	if result.IsNodeAtFault || routerError.EndpointAtFault() {

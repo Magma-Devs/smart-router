@@ -135,6 +135,10 @@ func TestFailureKind(t *testing.T) {
 		{"the caller's mistake", http.StatusOK, common.RelayResult{IsNonRetryable: true}, nil, kindCallersMistake},
 		{"data not held", http.StatusOK, common.RelayResult{IsDataScope: true}, nil, kindCannotServeHere},
 		{"method not served here", http.StatusOK, common.RelayResult{IsNodeCapability: true}, common.RouterErrorNodeMethodNotFound, kindCannotServeHere},
+		// R-G's unknown ranks with C5 (R-K), though its verdict rides on the capability flag.
+		{"an error no row recognises inside a 200", http.StatusOK, common.RelayResult{IsNodeCapability: true}, common.RouterErrorNodeUnrecognizedError, kindProviderFault},
+		{"an error no row recognises under a redirect", http.StatusMovedPermanently, common.RelayResult{IsNodeCapability: true}, common.RouterErrorNodeUnrecognizedError, kindProviderFault},
+		{"a 4xx no row recognises", http.StatusConflict, common.RelayResult{IsNodeCapability: true}, common.RouterErrorNodeUnrecognizedError, kindCannotServeHere},
 		{"a provider fault", http.StatusServiceUnavailable, common.RelayResult{IsNodeAtFault: true}, nil, kindProviderFault},
 		{"unclassified", http.StatusOK, common.RelayResult{}, nil, kindProviderFault},
 	} {
@@ -175,5 +179,25 @@ func TestBestNodeError_AProvidersAnswerWinsATieWithTheCache(t *testing.T) {
 			index, _ := bestNodeError(c.errors)
 			require.Equal(t, c.wantIndex, index)
 		})
+	}
+}
+
+// An error no row recognises inside a 2xx is R-G's unknown, which R-K ranks with C5: a C3 from another
+// provider is the reply, whichever arrived first. The two used to tie, so the first to arrive won.
+func TestBestNodeError_ACannotServeBeatsAnErrorNoRowRecognises(t *testing.T) {
+	nodeError := func(provider string, routerError *common.RouterError) RelayError {
+		result := common.RelayResult{StatusCode: http.StatusOK, ProviderInfo: common.ProviderInfo{ProviderAddress: provider}}
+		result.ApplyRouterErrorClassification(routerError)
+		return RelayError{RouterError: routerError, Response: &RelayResponse{RelayResult: result}}
+	}
+	unrecognised := nodeError("provider@a", common.RouterErrorNodeUnrecognizedError)
+	cannotServe := nodeError("provider@b", common.RouterErrorNodeUnimplemented)
+	for _, arrivals := range [][]RelayError{{unrecognised, cannotServe}, {cannotServe, unrecognised}} {
+		index, kind := bestNodeError(arrivals)
+		require.GreaterOrEqual(t, index, 0)
+		picked := arrivals[index]
+		require.Equal(t, "provider@b", picked.Response.RelayResult.ProviderInfo.ProviderAddress)
+		require.Equal(t, kindCannotServeHere, kind)
+		require.Equal(t, AnswerClassCannotServe, ClassOfAnswer(http.StatusOK, picked.RouterError, picked.Response.RelayResult))
 	}
 }
