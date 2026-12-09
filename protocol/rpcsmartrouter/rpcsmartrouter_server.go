@@ -3183,11 +3183,12 @@ type cachedEntryRead struct {
 //   - a JSON-RPC or Tendermint RPC result of null or [] (emptyResultReason, MAG-5249);
 //   - a batch reply whose element count differs from the request's (uncachedReplyReason, MAG-5061;
 //     Part I R-O). Which element answers which request, the ids, is ticket 5279's (#957);
-//   - a batch with an element its chain's rule reads as failed beside an answer, which the router
-//     serves but never caches (MAG-5061 item 3; Part I R-O, "cached only if every element is a
-//     non-null C1"). The entry would otherwise be served without the node-error header and, from
-//     the secondary tier, backfilled into the primary. A batch that is a node error by its contents
-//     keeps being served as the cached node error it is (classifyCachedEntry).
+//   - a batch with an element its chain's rule reads as failed, which the router never caches
+//     (MAG-5061 item 3; Part I R-O, "cached only if every element is a non-null C1"). That holds
+//     whatever --batch-node-error-on-any says: the flag decides whether such a batch is a node error,
+//     not whether it is a clean answer, and either way this router never writes it. Served, it would
+//     replay the failed element, without the node-error header when the flag is off, and from the
+//     secondary tier it would be backfilled into the primary.
 //
 // chainMessage is the request the entry answers; a message that is not a batch is not read again.
 // recordedStatus is the status the entry's writer recorded, zero read as 200. A batch entry is walked
@@ -3205,8 +3206,8 @@ func readCachedEntry(chainMessage chainlib.ChainMessage, apiInterface string, da
 		return cachedEntryRead{}
 	}
 	read := cachedEntryRead{batchRead: true, batchSaysError: hasError, batchErrorMessage: errorMessage}
-	if !hasError && hasFailedElement {
-		read.passOver = "a batch element failed beside an answer"
+	if hasFailedElement {
+		read.passOver = "a batch element failed"
 	}
 	return read
 }

@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
+	"github.com/magma-Devs/smart-router/protocol/chainlib/chainproxy/rpcInterfaceMessages"
 	"github.com/magma-Devs/smart-router/protocol/chainlibtest"
 	"github.com/magma-Devs/smart-router/protocol/chainstate"
 	"github.com/magma-Devs/smart-router/protocol/common"
@@ -109,6 +110,16 @@ func startBatchRouter(t *testing.T, ctx context.Context, chainID, apiInterface s
 	})
 	require.Eventually(t, func() bool { return listener.GetListeningAddress() != "" }, time.Second, time.Millisecond)
 	return listener.GetListeningAddress()
+}
+
+// withBatchNodeErrorOnAny sets --batch-node-error-on-any to onAny for the rest of t. False is main's
+// default; ticket 5248 (#956) makes true the default (Part I R-O, Part IV T18). Called before the
+// router starts, its restore runs after the router's own cleanup.
+func withBatchNodeErrorOnAny(t *testing.T, onAny bool) {
+	t.Helper()
+	saved := rpcInterfaceMessages.BatchNodeErrorOnAny
+	rpcInterfaceMessages.BatchNodeErrorOnAny = onAny
+	t.Cleanup(func() { rpcInterfaceMessages.BatchNodeErrorOnAny = saved })
 }
 
 func TestJSONRPCListener_ABatchWithAFailedElementIsFlaggedAndNotCached(t *testing.T) {
@@ -275,79 +286,81 @@ func TestJSONRPCListener_ACachedBatchWithAFailedElementIsNotServed(t *testing.T)
 		}{
 			{"a stored batch with a failed element", mixed, fresh, false},
 			{"a stored batch with a failed element, and the node's answer has one too", mixed, freshMixed, false},
-			// Every element failed: a cached node error, served as one with the header, from the
-			// lookup's own read of the batch (classifyCachedEntry reuses it).
-			{"a stored batch where every element failed", allFailed, fresh, true},
+			// Every element failed: R-O caches a batch only when every element is a C1, and this
+			// router never writes one; it is passed over like a mixed one.
+			{"a stored batch where every element failed", allFailed, fresh, false},
 			// Part I R-O: a reply with fewer elements than the request is C5, never a cached answer.
 			{"a stored batch with fewer elements than the request", "[" + fmt.Sprintf(answeredElement, 1, 5) + "," + fmt.Sprintf(answeredElement, 2, 6) + "]", fresh, false},
 			{"a stored clean batch", clean, fresh, true},
 		} {
-			t.Run(tier+"/"+tc.name, func(t *testing.T) {
-				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-				defer cancel()
-				var calls atomic.Int32
-				upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					_, _ = io.Copy(io.Discard, r.Body)
-					calls.Add(1)
-					w.Header().Set("Content-Type", "application/json")
-					w.WriteHeader(http.StatusOK)
-					_, _ = w.Write([]byte(tc.node))
-				}))
-				t.Cleanup(upstream.Close)
-
-				stored := &storedBatchCache{data: tc.stored}
-				// written is the router's primary: the stored tier itself, or a recorder in front of the
-				// stored secondary, where a backfill of the secondary's entry would show.
-				var address string
-				var written func() []*pairingtypes.RelayCacheSet
-				if tier == common.CacheTierPrimary {
-					address = startETHBatchRouter(t, ctx, []string{upstream.URL}, stored)
-					written = stored.recorded
-				} else {
-					primary := &recordingCacheBackend{}
-					address = startETHBatchRouter(t, ctx, []string{upstream.URL}, primary, func(server *RPCSmartRouterServer) {
-						server.secondaryCache = stored
-						server.secondaryCacheTimeout = time.Second
-					})
-					written = primary.recorded
+			for _, onAny := range []bool{false, true} {
+				if onAny && tc.node != fresh {
+					continue // a node's batch with a failed element is a node error then, and may be asked again
 				}
+				t.Run(fmt.Sprintf("%s/%s/batch-node-error-on-any=%v", tier, tc.name, onAny), func(t *testing.T) {
+					withBatchNodeErrorOnAny(t, onAny)
+					ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+					defer cancel()
+					var calls atomic.Int32
+					upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						_, _ = io.Copy(io.Discard, r.Body)
+						calls.Add(1)
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(http.StatusOK)
+						_, _ = w.Write([]byte(tc.node))
+					}))
+					t.Cleanup(upstream.Close)
 
-				response, body := postToRouter(t, ctx, address, threeBalances())
-				require.Equal(t, http.StatusOK, response.StatusCode, string(body))
-				require.Equal(t, int32(1), stored.gets.Load(), "the tier is asked")
-				if tc.wantServed {
-					require.JSONEq(t, tc.stored, string(body), "the stored batch is served from the cache")
-					require.Equal(t, int32(0), calls.Load())
-					if tc.stored == allFailed {
-						require.Equal(t, "true", response.Header.Get(common.IDENTIFIED_NODE_ERROR_HEADER), "served as the cached node error it is")
+					stored := &storedBatchCache{data: tc.stored}
+					// written is the router's primary: the stored tier itself, or a recorder in front of the
+					// stored secondary, where a backfill of the secondary's entry would show.
+					var address string
+					var written func() []*pairingtypes.RelayCacheSet
+					if tier == common.CacheTierPrimary {
+						address = startETHBatchRouter(t, ctx, []string{upstream.URL}, stored)
+						written = stored.recorded
 					} else {
+						primary := &recordingCacheBackend{}
+						address = startETHBatchRouter(t, ctx, []string{upstream.URL}, primary, func(server *RPCSmartRouterServer) {
+							server.secondaryCache = stored
+							server.secondaryCacheTimeout = time.Second
+						})
+						written = primary.recorded
+					}
+
+					response, body := postToRouter(t, ctx, address, threeBalances())
+					require.Equal(t, http.StatusOK, response.StatusCode, string(body))
+					require.Equal(t, int32(1), stored.gets.Load(), "the tier is asked")
+					if tc.wantServed {
+						require.JSONEq(t, tc.stored, string(body), "the stored batch is served from the cache")
+						require.Equal(t, int32(0), calls.Load())
 						require.Empty(t, response.Header.Get(common.IDENTIFIED_NODE_ERROR_HEADER))
+						return
 					}
-					return
-				}
-				require.Equal(t, int32(1), calls.Load(), "the entry is passed over and a node is asked")
-				require.JSONEq(t, tc.node, string(body), "the node's answer is served, not the stored failed element")
-				holdsAFailedElement := func() bool {
-					for _, set := range written() {
-						if set.Response == nil || strings.Contains(string(set.Response.Data), "internal error") {
-							return true
+					require.Equal(t, int32(1), calls.Load(), "the entry is passed over and a node is asked")
+					require.JSONEq(t, tc.node, string(body), "the node's answer is served, not the stored failed element")
+					holdsAFailedElement := func() bool {
+						for _, set := range written() {
+							if set.Response == nil || strings.Contains(string(set.Response.Data), "internal error") {
+								return true
+							}
 						}
+						return false
 					}
-					return false
-				}
-				if tc.node == fresh {
-					require.Empty(t, response.Header.Get(common.IDENTIFIED_NODE_ERROR_HEADER))
-					require.Eventually(t, func() bool {
-						sets := written()
-						return len(sets) == 1 && sets[0].Response != nil && string(sets[0].Response.Data) == fresh
-					}, 3*time.Second, 20*time.Millisecond, "the node's clean answer is written to the primary, so the harness reaches the write")
-					require.False(t, holdsAFailedElement(), "the stored batch is never written back into the primary")
-					return
-				}
-				require.Equal(t, "true", response.Header.Get(common.IDENTIFIED_NODE_ERROR_HEADER))
-				require.Never(t, holdsAFailedElement, capTestNoWriteWindow, 20*time.Millisecond,
-					"neither the stored batch nor the node's batch with a failed element is written to the primary")
-			})
+					if tc.node == fresh {
+						require.Empty(t, response.Header.Get(common.IDENTIFIED_NODE_ERROR_HEADER))
+						require.Eventually(t, func() bool {
+							sets := written()
+							return len(sets) == 1 && sets[0].Response != nil && string(sets[0].Response.Data) == fresh
+						}, 3*time.Second, 20*time.Millisecond, "the node's clean answer is written to the primary, so the harness reaches the write")
+						require.False(t, holdsAFailedElement(), "the stored batch is never written back into the primary")
+						return
+					}
+					require.Equal(t, "true", response.Header.Get(common.IDENTIFIED_NODE_ERROR_HEADER))
+					require.Never(t, holdsAFailedElement, capTestNoWriteWindow, 20*time.Millisecond,
+						"neither the stored batch nor the node's batch with a failed element is written to the primary")
+				})
+			}
 		}
 	}
 }
@@ -364,10 +377,14 @@ func TestCachedEntryRead_ABatchIsReadOnceOnLookup(t *testing.T) {
 
 	read := readCachedEntry(msg, spectypes.APIInterfaceJsonRPC, []byte(clean), http.StatusOK)
 	require.Equal(t, cachedEntryRead{batchRead: true}, read, "a clean batch: read, served, no node error")
-	read = readCachedEntry(msg, spectypes.APIInterfaceJsonRPC, []byte(mixed), 0)
-	require.Equal(t, "a batch element failed beside an answer", read.passOver)
-	require.True(t, read.batchRead)
-	require.False(t, read.batchSaysError, "the answer masks the failed element in the batch check")
+	for _, onAny := range []bool{false, true} {
+		withBatchNodeErrorOnAny(t, onAny)
+		read = readCachedEntry(msg, spectypes.APIInterfaceJsonRPC, []byte(mixed), 0)
+		require.Equal(t, "a batch element failed", read.passOver, "passed over whatever the flag says")
+		require.True(t, read.batchRead)
+		require.Equal(t, onAny, read.batchSaysError, "the flag decides only whether the batch check calls it a node error")
+	}
+	withBatchNodeErrorOnAny(t, false)
 
 	carried := cachedEntryRead{batchRead: true, batchSaysError: true, batchErrorMessage: "carried"}
 	isNodeError, _ := classifyCachedEntry(context.Background(), msg, metrics.CacheTierPrimary, cacheReply, []byte(clean), carried)
@@ -378,7 +395,7 @@ func TestCachedEntryRead_ABatchIsReadOnceOnLookup(t *testing.T) {
 	hit, unusable, _, read := primaryLookupVerdict(nil, &pairingtypes.CacheRelayReply{Reply: &pairingtypes.RelayReply{Data: []byte(mixed)}}, spectypes.APIInterfaceJsonRPC, msg)
 	require.False(t, hit)
 	require.False(t, unusable)
-	require.Equal(t, "a batch element failed beside an answer", read.passOver, "the log line's reason comes from the lookup's read")
+	require.Equal(t, "a batch element failed", read.passOver, "the log line's reason comes from the lookup's read")
 }
 
 // The sender marks a batch with a failed element so the header and the cache skip hold. On this tree a
