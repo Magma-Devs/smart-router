@@ -37,17 +37,26 @@ func methodNamedByURL(apiInterface string) bool {
 	return apiInterface == spectypes.APIInterfaceRest
 }
 
+// cutsUnlistedMethodLabel reports whether an unlisted method's label on apiInterface is cut to
+// maxUnlistedMethodLabelBytes. Part I line 904 cuts it everywhere but REST and Tendermint URI. A
+// REST name follows urlMethodShape instead. Tendermint RPC keeps main's rule whole: its URI GET
+// and a JSON-RPC body give a method the same api name, and no label rule may read from the name
+// which one it came by (methodNamedByURL), so the URI's exception covers the interface.
+func cutsUnlistedMethodLabel(apiInterface string) bool {
+	return apiInterface != spectypes.APIInterfaceRest && apiInterface != spectypes.APIInterfaceTendermintRPC
+}
+
 // normalizeMethodLabelFor is the method label of a recorder's name, which every recorder reads with
 // the request's interface. An unmatched name the request gave by URL (methodNamedByURL) gets
 // urlMethodShape, with the route words its chain registered for the interface: such a name is one
 // path, never a batch, whatever it holds ("&" included). Any other name is
-// normalizeBodyNamedMethodLabel's: a body's name, a batch's signature, a listed api. The shape is
-// admitted against the same per-spec budget, and is idempotent, so recorders that delegate to one
-// another may each normalize it.
+// normalizeBodyNamedMethodLabel's: a body's name, a batch's signature, a listed api, an unlisted
+// one cut where cutsUnlistedMethodLabel says. The shape is admitted against the same per-spec
+// budget, and is idempotent, so recorders that delegate to one another may each normalize it.
 func (m *SmartRouterMetricsManager) normalizeMethodLabelFor(spec, apiInterface, method string) string {
 	if m == nil || !methodNamedByURL(apiInterface) || !strings.HasPrefix(method, defaultMethodPrefix) ||
 		method == DefaultMethodOther {
-		return m.normalizeBodyNamedMethodLabel(spec, method)
+		return m.normalizeBodyNamedLabel(spec, method, cutsUnlistedMethodLabel(apiInterface))
 	}
 	if !utf8.ValidString(method) {
 		// A label value must be valid UTF-8 (a percent-encoded byte such as %FF decodes into the
@@ -57,7 +66,7 @@ func (m *SmartRouterMetricsManager) normalizeMethodLabelFor(spec, apiInterface, 
 		return DefaultMethodOther
 	}
 	method = urlMethodShape(method, m.routeWords.of(spec, apiInterface))
-	if m.longerThanEveryListedName(spec, method) || !m.defaultMethods.admit(spec, method) {
+	if !m.defaultMethods.admit(spec, method) {
 		m.recordDefaultMethodOverflow(spec)
 		return DefaultMethodOther
 	}

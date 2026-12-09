@@ -1,8 +1,9 @@
 package metrics
 
 import (
+	"strconv"
 	"strings"
-	"sync"
+	"unicode"
 )
 
 const (
@@ -29,6 +30,17 @@ const (
 	// characters the spec does not name reads {} there (url_method_label.go), so two
 	// missing apis that differ only in such a segment share one name.
 	maxDefaultMethodsPerSpec = 32
+
+	// maxUnlistedMethodLabelBytes is the longest an unlisted method's label is, in bytes. Part I,
+	// "A refusal scoped to one method or add-on" (line 904): "an unlisted method is
+	// Default-REDACTED on REST and Tendermint URI, and elsewhere is cut to 64 bytes with control
+	// characters escaped", and that event's method field is "normalised as the request counter's
+	// method label" (line 930), whose unlisted names keep "32 shapes per spec, overflow in
+	// smartrouter_default_method_overflow_total" (line 184). Nothing else bounds the name a caller
+	// makes up: the gRPC server sets no header limit, so a method can be tens of kilobytes, and a
+	// label value is kept in every series that carries it. A listed name is the spec's and is
+	// never cut. REST and Tendermint RPC keep their own rules (cutsUnlistedMethodLabel).
+	maxUnlistedMethodLabelBytes = 64
 
 	// defaultMethodIDPlaceholder stands in for a path segment that carries a concrete
 	// value. It deliberately does not name the parameter: unlike a matched api, an
@@ -150,23 +162,27 @@ func isIDCharset(s string) bool {
 }
 
 // normalizeDefaultMethodLabel bounds the method label for unmatched ("Default-*")
-// APIs in two steps: concrete identifiers in a path are collapsed to a shape
-// (defaultMethodShape), then the first maxDefaultMethodsPerSpec distinct shapes per
-// spec pass through and everything after collapses to DefaultMethodOther. A shape longer
-// than every api name its spec lists collapses there too, before it spends any budget
-// (longerThanEveryListedName): the budget bounds how many names, this bounds how long.
+// APIs in three steps: concrete identifiers in a path are collapsed to a shape
+// (defaultMethodShape), the shape is cut to maxUnlistedMethodLabelBytes with its control
+// characters escaped when cut is set (cutUnlistedMethodLabel), then the first
+// maxDefaultMethodsPerSpec distinct shapes per spec pass through and everything after
+// collapses to DefaultMethodOther. The budget bounds how many names, the cut how long one is.
 //
 // Admission is monotone (see batchSignatureRegistry), so the same raw name maps to
 // the same label value for the lifetime of the process — paired call sites such as
 // the in-flight gauge's Add/Sub stay consistent. DefaultMethodOther itself passes
 // through unconditionally, which is what makes the collapse idempotent.
-func (m *SmartRouterMetricsManager) normalizeDefaultMethodLabel(spec, method string) string {
+func (m *SmartRouterMetricsManager) normalizeDefaultMethodLabel(spec, method string, cut bool) string {
 	if !strings.HasPrefix(method, defaultMethodPrefix) || method == DefaultMethodOther {
 		return method
 	}
-	// Reshape before admitting so the budget counts shapes, not instances.
+	// Reshape before admitting so the budget counts shapes, not instances, and before cutting so a
+	// value is collapsed whole rather than kept in part.
 	method = defaultMethodShape(method)
-	if m.longerThanEveryListedName(spec, method) || !m.defaultMethods.admit(spec, method) {
+	if cut {
+		method = cutUnlistedMethodLabel(method)
+	}
+	if !m.defaultMethods.admit(spec, method) {
 		m.recordDefaultMethodOverflow(spec)
 		return DefaultMethodOther
 	}
@@ -180,61 +196,46 @@ func (m *SmartRouterMetricsManager) recordDefaultMethodOverflow(spec string) {
 	m.defaultMethodOverflow.WithLabelValues(spec).Inc()
 }
 
-// longerThanEveryListedName reports whether method, an unmatched name in its label shape, is longer
-// than every api name its spec lists (RegisterLongestListedMethod). Such a name is no listed method,
-// and no near miss of one either: it is text the caller made up, and nothing else bounds its length.
-// A gRPC method, a JSON-RPC method or a REST path can be tens of kilobytes (the gRPC server sets no
-// header limit), and each label value is kept in every series that carries it. It collapses to
-// DefaultMethodOther before admission, so it spends no budget. A spec that registered no name keeps
-// no bound.
-func (m *SmartRouterMetricsManager) longerThanEveryListedName(spec, method string) bool {
-	if m == nil {
-		return false
+// cutUnlistedMethodLabel cuts an unlisted method's label, in its shape, to
+// maxUnlistedMethodLabelBytes, with each control character escaped (escapeControlCharacters). A
+// label within the bound and free of control characters comes back as it is, so a listed
+// method's name, which never reaches here, and a label already cut are both left alone.
+//
+// The result is a fixed point of the normaliser, as the recorders that delegate to one another
+// need: a cut can end the label in part of a segment that reads as a value ("12" of "12a"), which
+// defaultMethodShape would collapse the next time round, so the cut label is shaped once more
+// and, should the shape have made it longer ("5" became "{}"), cut again, where a lone "{" is no
+// value.
+func cutUnlistedMethodLabel(method string) string {
+	cut := escapeControlCharacters(method, maxUnlistedMethodLabelBytes)
+	if cut == method {
+		return method
 	}
-	longest, registered := m.listedNames.of(spec)
-	return registered && len(strings.TrimPrefix(method, defaultMethodPrefix)) > longest
+	if reshaped := defaultMethodShape(cut); reshaped != cut {
+		cut = escapeControlCharacters(reshaped, maxUnlistedMethodLabelBytes)
+	}
+	return cut
 }
 
-// listedNameLengths holds each chain's longest listed api name, in bytes. It only grows.
-type listedNameLengths struct {
-	lock    sync.RWMutex
-	longest map[string]int
-}
-
-func newListedNameLengths() *listedNameLengths {
-	return &listedNameLengths{longest: make(map[string]int)}
-}
-
-// of is spec's longest listed name's length, and whether spec registered one.
-func (l *listedNameLengths) of(spec string) (int, bool) {
-	if l == nil {
-		return 0, false
+// escapeControlCharacters writes text with each control character escaped as Go writes it in a
+// quoted string ("\n", "\x00", "\u0085"), and stops before the first rune or escape that
+// would take it past limit bytes, so neither is ever split. text is valid UTF-8: the caller
+// sends a name that is not to DefaultMethodOther first.
+func escapeControlCharacters(text string, limit int) string {
+	if len(text) <= limit && strings.IndexFunc(text, unicode.IsControl) < 0 {
+		return text
 	}
-	l.lock.RLock()
-	defer l.lock.RUnlock()
-	longest, registered := l.longest[spec]
-	return longest, registered
-}
-
-func (l *listedNameLengths) add(spec string, length int) {
-	if l == nil || length <= 0 {
-		return
+	var out strings.Builder
+	for _, r := range text {
+		piece := string(r)
+		if unicode.IsControl(r) {
+			piece = strconv.QuoteRune(r)
+			piece = piece[1 : len(piece)-1]
+		}
+		if out.Len()+len(piece) > limit {
+			break
+		}
+		out.WriteString(piece)
 	}
-	l.lock.Lock()
-	defer l.lock.Unlock()
-	if length > l.longest[spec] {
-		l.longest[spec] = length
-	}
-}
-
-// RegisterLongestListedMethod records the length, in bytes, of the longest api name spec lists, on
-// any of its interfaces (chainlib.LongestApiName). An unmatched method label longer than every name
-// its spec lists is DefaultMethodOther (longerThanEveryListedName), on every family the shared method
-// normaliser labels, smartrouter_customer_requests_total and smartrouter_requests_outcome_total among
-// them. Registering again keeps the longest; a length of 0, a spec that lists nothing, adds no bound.
-func (m *SmartRouterMetricsManager) RegisterLongestListedMethod(spec string, length int) {
-	if m == nil {
-		return
-	}
-	m.listedNames.add(spec, length)
+	return out.String()
 }

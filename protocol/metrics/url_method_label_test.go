@@ -34,8 +34,9 @@ func TestOnlyRESTNamesReplaceSegmentsOf16OrMoreCharacters(t *testing.T) {
 		{spectypes.APIInterfaceGrpc, "/pkg.v1.LongServiceNameHere/Method", "/pkg.v1.LongServiceNameHere/Method"},
 		{spectypes.APIInterfaceGrpc, "/pkg.v1.Svc/BKiHLREqU3JkXfzEDYAkmmfX48gBDtYqbugTxCcv9YrK1H1EAy", "/pkg.v1.Svc/{}"},
 		{spectypes.APIInterfaceGrpc, "/pkg.v1.Svc/12345", "/pkg.v1.Svc/{}"},
-		// JSON-RPC: a method a caller wrote as a path keeps main's rule; GraphQL names are names.
-		{spectypes.APIInterfaceJsonRPC, "/v1/accounts/TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t/transactions", "/v1/accounts/TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t/transactions"},
+		// JSON-RPC: a method a caller wrote as a path keeps main's rule, cut to 64 bytes as every
+		// unlisted name off REST and Tendermint RPC is; GraphQL names are names.
+		{spectypes.APIInterfaceJsonRPC, "/v1/accounts/TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t/transactions", "/v1/accounts/TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t/transact"},
 		{spectypes.APIInterfaceJsonRPC, "eth_notAMethodOfTwentySix", "eth_notAMethodOfTwentySix"},
 		{spectypes.APIInterfaceGraphQL, "someVeryLongRootFieldNameNoSpecHas", "someVeryLongRootFieldNameNoSpecHas"},
 	} {
@@ -51,7 +52,8 @@ func TestOnlyRESTNamesReplaceSegmentsOf16OrMoreCharacters(t *testing.T) {
 // Tendermint RPC keeps main's rule for every name, whichever way the request named its method: a
 // URI GET's unlisted name ("Default-unlisted_method/x") is the one a JSON-RPC body gives, and a
 // "Default-/" name is a body's too (a batch whose first method is written as a path), so nothing
-// in a Tendermint name says it came by URL.
+// in a Tendermint name says it came by URL. Main's rule there is uncut: Part I line 904 exempts the
+// Tendermint URI from the 64-byte cut, and the URI cannot be told from the body.
 func TestATendermintNameKeepsMainsRule(t *testing.T) {
 	m := newTestMetricsManager(t)
 	// A registration for Tendermint RPC changes nothing: no Tendermint name is read as a path.
@@ -64,7 +66,7 @@ func TestATendermintNameKeepsMainsRule(t *testing.T) {
 		defaultName("/x") + batchMethodSeparator + "status" + batchMethodSeparator + "abci_info",
 		"status" + batchMethodSeparator + defaultName("not_a_method_of_twenty_two"),
 	} {
-		require.Equal(t, m.normalizeBodyNamedMethodLabel("COSMOSHUB", name),
+		require.Equal(t, m.normalizeBodyNamedLabel("COSMOSHUB", name, false),
 			m.normalizeMethodLabelFor("COSMOSHUB", spectypes.APIInterfaceTendermintRPC, name), name)
 	}
 }

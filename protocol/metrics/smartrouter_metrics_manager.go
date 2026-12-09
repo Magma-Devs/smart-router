@@ -181,9 +181,6 @@ type SmartRouterMetricsManager struct {
 	// routeWords is each chain's route words per interface, which an unmatched name a request gave
 	// by URL keeps (RegisterRouteWords, url_method_label.go).
 	routeWords *routeWordRegistry
-	// listedNames is each chain's longest listed api name, which bounds the length of an unmatched
-	// name's label (RegisterLongestListedMethod, default_method_label.go).
-	listedNames *listedNameLengths
 
 	// Per-customer request group (MAG-4081), recorded once per client request by
 	// SetRelayMetrics. The customer label is the caller's customer-id header, bounded by
@@ -264,7 +261,6 @@ func NewSmartRouterMetricsManager(options SmartRouterMetricsManagerOptions) *Sma
 		batchSignatures: newBatchSignatureRegistry(),
 		defaultMethods:  newDefaultMethodRegistry(),
 		routeWords:      newRouteWordRegistry(),
-		listedNames:     newListedNameLengths(),
 		customers:       newCustomerRegistry(),
 		// Start fail-closed (0 = not-ready) so /readyz reports 503 until the
 		// RelaysMonitorAggregator's first health check confirms at least one

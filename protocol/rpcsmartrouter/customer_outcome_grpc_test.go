@@ -88,29 +88,29 @@ func TestCustomerOutcome_AGRPCMethodNoProviderDescribesSpendsTheSpecsBoundedName
 
 // A gRPC method the caller made up, 60 KiB long, through the real gRPC listener (whose server sets no
 // header limit): the router answers it as any method no provider describes, and both request families
-// label it Default-other, not by the name. The chain's longest listed api name bounds an unmatched
-// name's label; the router registers it for every endpoint at boot, as the configure step does here.
-func TestCustomerOutcome_AMadeUpGRPCMethodLongerThanEveryListedNameIsOther(t *testing.T) {
+// label it by its first 64 bytes, the cut Part I gives an unlisted method off REST and Tendermint URI
+// (line 904), the request counter's label included (line 930). The cut label is one shape of the
+// spec's 32 (line 184); nothing overflows.
+func TestCustomerOutcome_AMadeUpGRPCMethodIsCutTo64Bytes(t *testing.T) {
 	counters := newOutcomeCounters(t)
 	var addrs []string
 	for range 2 {
 		addr, _ := startReflectingNode(t)
 		addrs = append(addrs, addr)
 	}
-	client, _, _ := startProtobufCheckRouterConfigured(t, func(server *RPCSmartRouterServer) {
-		counters.on(server)
-		counters.manager.RegisterLongestListedMethod("GRPCTEST", chainlib.LongestApiName(server.chainParser))
-	}, undescribedReadMethod, undescribedWriteMethod, addrs...)
+	client, _, _ := startProtobufCheckRouterConfigured(t, func(server *RPCSmartRouterServer) { counters.on(server) },
+		undescribedReadMethod, undescribedWriteMethod, addrs...)
 
 	madeUp := undescribedReadMethod + strings.Repeat("x", 60*1024)
 	_, trailer, err := invokeRaw(t, client, madeUp, []byte(`{"id":"7"}`))
 	require.Equal(t, codes.Unimplemented, status.Code(err), "%v", err)
 	require.Equal(t, []string{"REQUEST_REFUSED"}, trailer.Get(common.ROUTER_ERROR_HEADER_NAME))
+	label := (chainlib.DefaultApiName + madeUp)[:64]
 	for _, family := range []string{"smartrouter_requests_outcome_total", "smartrouter_customer_requests_total"} {
 		require.Equal(t, 1.0, counters.sum(t, family, nil), "%s: one request", family)
-		require.Equal(t, 1.0, counters.sum(t, family, map[string]string{"method": metrics.DefaultMethodOther}), "%s: labelled Default-other", family)
+		require.Equal(t, 1.0, counters.sum(t, family, map[string]string{"method": label}), "%s: labelled by the name's first 64 bytes", family)
 	}
-	require.Positive(t, counters.sum(t, "smartrouter_default_method_overflow_total", nil), "the overflow is counted")
+	require.Zero(t, counters.sum(t, "smartrouter_default_method_overflow_total", nil), "the cut label is a shape of the budget, not an overflow")
 }
 
 // A request a listener refuses itself and never hands to the relay is counted once, as a request

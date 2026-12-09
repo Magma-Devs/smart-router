@@ -560,11 +560,12 @@ router parsed carries its `Default-*` shape, as on
 `smartrouter_customer_requests_total` (one named by URL is `Default-REDACTED`,
 above): each spec admits 32 shapes, and every later one is `Default-other`,
 counted on `smartrouter_default_method_overflow_total` (a gRPC JSON request
-for a method no provider describes included). A shape longer than every api
-name the chain's spec lists is `Default-other` at once and spends none of the
-32, on this family and on `smartrouter_customer_requests_total` alike: no
-listed method is that long, so it is text the caller made up (a 60 KiB gRPC
-method name, which the gRPC server takes, among them). A request refused before the
+for a method no provider describes included). Off REST and Tendermint RPC, an
+unlisted name is cut to its first 64 bytes, with control characters escaped,
+before it spends one of the 32, on this family and on
+`smartrouter_customer_requests_total` alike (rulebook Part I, lines 904, 930
+and 184): a 60 KiB gRPC method name, which the gRPC server takes, is labelled
+by its first 64 bytes. A request refused before the
 router parsed it is `method="unparsed"`, except a gRPC call the listener's
 gate refuses for a method the spec lists (a method the spec switches off),
 which keeps that method: only the spec's names are a bounded set.
@@ -702,10 +703,16 @@ caller wrote as a path, a segment is a value only when it is digits, `0x` hex, o
 address's or hash's characters with a digit, so a service name stays.
 
 A chain may register at most **32** distinct `Default-` shapes; the rest land in
-`method="Default-other"`. A shape longer than every api name the chain's spec lists lands there
-before it spends any of the 32: the budget bounds how many unmatched names a chain keeps, and the
-spec's longest name, on any of its interfaces, bounds how long one is (the router registers it per
-endpoint at boot). The rules are in
+`method="Default-other"`. The budget bounds how many unlisted names a chain keeps; a cut bounds how
+long one is. On JSON-RPC, gRPC and GraphQL an unlisted name, in its shape, is cut to its first
+**64 bytes** with control characters escaped (`\n`, `\x00`) before it is admitted, and so is each
+unlisted name inside a `batch:` signature: rulebook Part I line 904 cuts an unlisted method "to 64
+bytes with control characters escaped" everywhere but REST and Tendermint URI, line 930 says that
+method is "normalised as the request counter's method label", and line 184 keeps the 32 shapes per
+spec. A listed name is the spec's and is never cut. REST keeps its path shape above, and Tendermint
+RPC keeps main's rule whole, as a Tendermint URI cannot be told from a body by its name. Every
+family the shared normaliser labels is cut, `smartrouter_customer_requests_total` among them. The
+rules are in
 [`url_method_label.go`](../protocol/metrics/url_method_label.go) and
 [`default_method_label.go`](../protocol/metrics/default_method_label.go).
 

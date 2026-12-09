@@ -59,39 +59,3 @@ func (apip *BaseChainParser) routeWords(apiInterface string) []string {
 	sort.Strings(words)
 	return words
 }
-
-// LongestApiName is the length, in bytes, of the longest api name parser's spec lists, on any of its
-// interfaces, from every collection, a disabled one included; 0 for a parser with no spec. A method
-// label that names an unmatched api by a name longer than this is no listed name
-// (metrics.RegisterLongestListedMethod). It reads the whole spec, not the parser's interface, so a
-// chain's bound is the same whichever of its interfaces the router serves.
-func LongestApiName(parser ChainParser) int {
-	withNames, ok := parser.(interface {
-		longestApiName() int
-	})
-	if !ok {
-		return 0
-	}
-	return withNames.longestApiName()
-}
-
-func (apip *BaseChainParser) longestApiName() int {
-	if apip == nil {
-		return 0
-	}
-	apip.rwLock.RLock()
-	defer apip.rwLock.RUnlock()
-
-	longest := 0
-	for _, collection := range apip.spec.ApiCollections {
-		if collection == nil {
-			continue
-		}
-		for _, api := range collection.Apis {
-			if api != nil && len(api.Name) > longest {
-				longest = len(api.Name)
-			}
-		}
-	}
-	return longest
-}
