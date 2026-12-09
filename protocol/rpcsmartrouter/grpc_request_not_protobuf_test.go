@@ -172,7 +172,9 @@ func startProtobufCheckRouterConfigured(t *testing.T, configure func(*RPCSmartRo
 	}
 
 	listenEndpoint := &routersession.RPCEndpoint{NetworkAddress: "127.0.0.1:0", ChainID: "GRPCTEST", ApiInterface: spectypes.APIInterfaceGrpc}
-	listener := chainlib.NewGrpcChainListener(ctx, listenEndpoint, server, healthyReporter{}, logs, parser)
+	// The listener meters on the server's logs, which configure may have pointed at a test's own
+	// registry.
+	listener := chainlib.NewGrpcChainListener(ctx, listenEndpoint, server, healthyReporter{}, server.rpcSmartRouterLogs, parser)
 	listenerDone := make(chan struct{})
 	go func() {
 		defer close(listenerDone)

@@ -215,11 +215,6 @@ func outcomeOfFailedRelay(in relayEndInput, end *relayEnd) customerOutcome {
 	case chainlib.RouterReplyNoProviders:
 		return outcomeOf(metrics.RequestOutcomeNoProviders)
 	}
-	if errors.Is(err, common.GRPCMethodNotDescribedError) {
-		// Every provider asked says it does not describe the method: the method is off on every
-		// provider asked, "cannot serve here".
-		return outcomeOf(metrics.RequestOutcomeCannotServe)
-	}
 	if chosen := chosenUpstreamReply(in.result, end.attempts); chosen != nil {
 		// The upstream's error status the client got, the relay processor's pick (Part I R-K).
 		verdict := upstreamAnswerVerdict(in, end.chain, chosen)
@@ -333,6 +328,10 @@ func refusedForTheRequest(err error) bool {
 		errors.Is(err, chainlib.GrpcRequestNotProtobufError),
 		errors.Is(err, routersession.ErrGRPCRequestNotValidJSON),
 		errors.Is(err, common.UnservedGRPCCallError),
+		// Every provider asked says it does not describe the method, so the router could build the
+		// request for none: the listener answers UNIMPLEMENTED with Router-Error REQUEST_REFUSED, the
+		// reply the client got and so the one counted (chainlib/grpc.go).
+		errors.Is(err, common.GRPCMethodNotDescribedError),
 		errors.Is(err, common.APINotSupportedError),
 		errors.Is(err, chainlib.ErrBatchRequestSizeExceeded),
 		errors.Is(err, rpcInterfaceMessages.ErrJsonrpcBatchRefused),
