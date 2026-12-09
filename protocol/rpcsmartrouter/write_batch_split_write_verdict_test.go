@@ -31,6 +31,13 @@ var evmOtherRawTxHash = hexutil.Encode(crypto.Keccak256(evmSignedTransaction(hex
 // element as the router sent it.
 func writeVerdictUpstream(t *testing.T, status int, body string) string {
 	t.Helper()
+	return writeVerdictUpstreamAfter(t, status, body, 0)
+}
+
+// writeVerdictUpstreamAfter is writeVerdictUpstream that answers a request that holds a write only
+// after delay, so a test can choose which copy of a write comes back first.
+func writeVerdictUpstreamAfter(t *testing.T, status int, body string, delay time.Duration) string {
+	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		request, _ := io.ReadAll(r.Body)
 		parsed := gjson.ParseBytes(request)
@@ -40,6 +47,13 @@ func writeVerdictUpstream(t *testing.T, status int, body string) string {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		if strings.Contains(string(request), "eth_sendRawTransaction") {
+			if delay > 0 {
+				select {
+				case <-time.After(delay):
+				case <-r.Context().Done():
+					return
+				}
+			}
 			w.WriteHeader(status)
 			_, _ = w.Write([]byte(strings.ReplaceAll(body, "{id}", requests[0].Get("id").Raw)))
 			return
@@ -518,9 +532,14 @@ func hangingWriteUpstream(t *testing.T) string {
 // Each copy is read for the write as the single-write rules read it: a 401, 402 or 403 refuses it, an
 // array that holds no element for it may have run, one object is the node's answer only when the
 // registry flags it as a refusal and it does not say the transaction's slot is used. Unknown when any
-// copy may have run, else rejected when any copy refused it. Each case runs many times, as which copy
-// comes back first, and is forwarded, is a race; a case with an upstream that never answers has no
-// race (the other copy is always first) and runs fewer times, as each run waits out the write budget.
+// copy may have run, else rejected when any copy refused it. Each row whose copies answer differently
+// runs with A back first and with B back first, the other copy held back 200 ms: the verdict, the
+// rejected element's node_status (the forwarded copy's status) and relay_end's error_code are the
+// same in both orders. A row whose copy never answers can only come back second, and runs fewer
+// times, as each run waits out the write budget.
+//
+// This reads a write the forwarded reply holds no element for. A write the forwarded copy's per-id
+// array names keeps that copy's element, as main's write-only batch does; no row here pins that.
 //
 // A 403 refuses the write whatever its body, an array included: beside an "insufficient funds" under
 // 200 (the part forwards the node's answer and states no verdict), the 403 array's copy is rejected.
@@ -540,49 +559,84 @@ func TestWriteBatchSplit_AWriteNoElementNamesIsReadAcrossEveryCopy(t *testing.T)
 	insufficientFunds := `{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"insufficient funds for gas * price + value"}}`
 	alreadyKnown := `{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"already known"}}`
 	forbidden := `{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"forbidden"}}`
-	answering := func(status int, body string) func() string {
-		return func() string { return writeVerdictUpstream(t, status, body) }
+	// later is how long the copy that must come back second waits before it answers: well inside the
+	// write budget (6 x 300 ms), so the part still reads both copies.
+	const later = 200 * time.Millisecond
+	type answer struct {
+		status int
+		body   string
+		hangs  bool // never answers the write
+	}
+	upstream := func(a answer, delay time.Duration) string {
+		if a.hangs {
+			return hangingWriteUpstream(t)
+		}
+		return writeVerdictUpstreamAfter(t, a.status, a.body, delay)
 	}
 	for _, tc := range []struct {
 		name    string
-		a, b    func() string
+		a, b    answer
 		outcome string
-		runs    int
+		// nodeStatus is a rejected element's node_status, the status of the copy the part forwarded;
+		// an unknown element carries none.
+		nodeStatus string
+		// errorCode is relay_end's error_code; "" leaves it unasserted.
+		errorCode string
+		// bothOrders runs the row with A back first and with B back first. A row whose copies answer
+		// alike has no order to force, and one whose copy never answers can only come back second.
+		bothOrders bool
+		runs       int
 	}{
-		{"A nonce too low, B insufficient funds", answering(http.StatusOK, nonceTooLow), answering(http.StatusOK, insufficientFunds), writeOutcomeUnknown, 20},
-		{"A already known, B insufficient funds", answering(http.StatusOK, alreadyKnown), answering(http.StatusOK, insufficientFunds), writeOutcomeUnknown, 20},
-		{"A insufficient funds, B insufficient funds", answering(http.StatusOK, insufficientFunds), answering(http.StatusOK, insufficientFunds), writeOutcomeRejected, 20},
-		{"A 403, B insufficient funds", answering(http.StatusForbidden, forbidden), answering(http.StatusOK, insufficientFunds), writeOutcomeRejected, 20},
-		{"A 403 array, B insufficient funds", answering(http.StatusForbidden, "["+forbidden+"]"), answering(http.StatusOK, insufficientFunds), writeOutcomeRejected, 20},
-		{"A 403, B 503", answering(http.StatusForbidden, forbidden), answering(http.StatusServiceUnavailable, "no healthy upstream"), writeOutcomeUnknown, 20},
-		{"A insufficient funds, B timeout", answering(http.StatusOK, insufficientFunds), func() string { return hangingWriteUpstream(t) }, writeOutcomeUnknown, 5},
-		{"A 403 array, B 403 array", answering(http.StatusForbidden, "["+forbidden+"]"), answering(http.StatusForbidden, "["+forbidden+"]"), writeOutcomeRejected, 20},
+		{"A nonce too low, B insufficient funds", answer{status: http.StatusOK, body: nonceTooLow}, answer{status: http.StatusOK, body: insufficientFunds}, writeOutcomeUnknown, "", common.RouterErrorNodeServerError.Name, true, 10},
+		{"A already known, B insufficient funds", answer{status: http.StatusOK, body: alreadyKnown}, answer{status: http.StatusOK, body: insufficientFunds}, writeOutcomeUnknown, "", common.RouterErrorNodeServerError.Name, true, 10},
+		{"A 403, B insufficient funds", answer{status: http.StatusForbidden, body: forbidden}, answer{status: http.StatusOK, body: insufficientFunds}, writeOutcomeRejected, "200", common.RouterErrorChainInsufficientFunds.Name, true, 10},
+		{"A 403 array, B insufficient funds", answer{status: http.StatusForbidden, body: "[" + forbidden + "]"}, answer{status: http.StatusOK, body: insufficientFunds}, writeOutcomeRejected, "200", common.RouterErrorChainInsufficientFunds.Name, true, 10},
+		{"A 403, B 503", answer{status: http.StatusForbidden, body: forbidden}, answer{status: http.StatusServiceUnavailable, body: "no healthy upstream"}, writeOutcomeUnknown, "", "", true, 10},
+		{"A insufficient funds, B timeout", answer{status: http.StatusOK, body: insufficientFunds}, answer{hangs: true}, writeOutcomeUnknown, "", common.RouterErrorContextDeadline.Name, false, 5},
+		{"A insufficient funds, B insufficient funds", answer{status: http.StatusOK, body: insufficientFunds}, answer{status: http.StatusOK, body: insufficientFunds}, writeOutcomeRejected, "200", common.RouterErrorChainInsufficientFunds.Name, false, 10},
+		// The part's own code for two 403 arrays is main's reading of the body, which ticket 5248's
+		// PR (#956) makes the refusal verdict by status: left unasserted.
+		{"A 403 array, B 403 array", answer{status: http.StatusForbidden, body: "[" + forbidden + "]"}, answer{status: http.StatusForbidden, body: "[" + forbidden + "]"}, writeOutcomeRejected, "403", "", false, 10},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			code, relayOutcome := chainlib.RouterReplyOutcomeUnknown, relayOutcomeWriteUnknown
-			if tc.outcome == writeOutcomeRejected {
-				code, relayOutcome = chainlib.RouterReplyNodeReplyUnframed, relayOutcomeNodeError
-			}
-			for run := 0; run < tc.runs; run++ {
-				relayEnds := captureRelayEnds(t)
-				read := startFailedReplyRouter(t, writeIface("jsonrpc batch", "ETH1", "jsonrpc", http.MethodPost, "/", twoWrites), tc.a(), tc.b())()
-				require.Equal(t, http.StatusOK, read.status, "run %d: %s", run, read.body)
-				objects := batchReplyObjects(t, read)
-				require.Len(t, objects, 3, read.body)
-				for i, position := range []int{0, 2} {
-					var write routerWriteReply
-					require.NoError(t, json.Unmarshal(objects[position], &write), string(objects[position]))
-					require.Equal(t, code.Code, write.Error.Code, "run %d: %s", run, objects[position])
-					require.Equal(t, code.Name, write.Error.Data["router_error"])
-					require.Equal(t, tc.outcome, write.Error.Data["write_outcome"])
-					require.Equal(t, []string{evmRawTxHash0, evmOtherRawTxHash}[i], write.Error.Data["tx_hash"])
+		orders := []string{"A back first"}
+		if tc.bothOrders {
+			orders = append(orders, "B back first")
+		}
+		for _, order := range orders {
+			t.Run(tc.name+", "+order, func(t *testing.T) {
+				code, relayOutcome := chainlib.RouterReplyOutcomeUnknown, relayOutcomeWriteUnknown
+				if tc.outcome == writeOutcomeRejected {
+					code, relayOutcome = chainlib.RouterReplyNodeReplyUnframed, relayOutcomeNodeError
 				}
-				require.Equal(t, tc.outcome+", -, "+tc.outcome, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME), "run %d", run)
-				lines := relayEnds()
-				require.Len(t, lines, 1)
-				require.Equal(t, relayOutcome, gjson.Get(lines[0], "outcome").String(), "run %d: %s", run, lines[0])
-			}
-		})
+				for run := 0; run < tc.runs; run++ {
+					aDelay, bDelay := time.Duration(0), later
+					if order == "B back first" {
+						aDelay, bDelay = later, 0
+					}
+					relayEnds := captureRelayEnds(t)
+					read := startFailedReplyRouter(t, writeIface("jsonrpc batch", "ETH1", "jsonrpc", http.MethodPost, "/", twoWrites), upstream(tc.a, aDelay), upstream(tc.b, bDelay))()
+					require.Equal(t, http.StatusOK, read.status, "run %d: %s", run, read.body)
+					objects := batchReplyObjects(t, read)
+					require.Len(t, objects, 3, read.body)
+					for i, position := range []int{0, 2} {
+						var write routerWriteReply
+						require.NoError(t, json.Unmarshal(objects[position], &write), string(objects[position]))
+						require.Equal(t, code.Code, write.Error.Code, "run %d: %s", run, objects[position])
+						require.Equal(t, code.Name, write.Error.Data["router_error"])
+						require.Equal(t, tc.outcome, write.Error.Data["write_outcome"])
+						require.Equal(t, []string{evmRawTxHash0, evmOtherRawTxHash}[i], write.Error.Data["tx_hash"])
+						require.Equal(t, tc.nodeStatus, write.Error.Data["node_status"], "run %d: %s", run, objects[position])
+					}
+					require.Equal(t, tc.outcome+", -, "+tc.outcome, read.header.Get(common.WRITE_OUTCOME_HEADER_NAME), "run %d", run)
+					lines := relayEnds()
+					require.Len(t, lines, 1)
+					require.Equal(t, relayOutcome, gjson.Get(lines[0], "outcome").String(), "run %d: %s", run, lines[0])
+					if tc.errorCode != "" {
+						require.Equal(t, tc.errorCode, gjson.Get(lines[0], "error_code").String(), "run %d: %s", run, lines[0])
+					}
+				}
+			})
+		}
 	}
 }
 
