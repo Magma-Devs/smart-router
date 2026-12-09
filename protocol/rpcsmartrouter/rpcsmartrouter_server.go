@@ -1614,6 +1614,15 @@ func (rpcss *RPCSmartRouterServer) ParseRelay(
 
 	rpcss.HandleDirectiveHeadersForMessage(chainMessage, directiveHeaders)
 
+	// A REST HEAD is parsed on the GET collection unless the spec has a HEAD one (MAG-3525): the relay
+	// carries the method of the collection it was parsed on, the one the node is sent, so a HEAD sent as
+	// a GET has the GET's cache key, and only the listener's reply drops the body.
+	if connectionType == http.MethodHead && rpcss.listenEndpoint != nil && rpcss.listenEndpoint.ApiInterface == spectypes.APIInterfaceRest {
+		if collection := chainMessage.GetApiCollection(); collection != nil && collection.CollectionData.Type != "" {
+			connectionType = collection.CollectionData.Type
+		}
+	}
+
 	// do this in a loop with retry attempts, configurable via a flag, limited by the number of endpoints
 	reqBlock, _ := chainMessage.RequestedBlock()
 	// RelayPrivateData.SeenBlock is the "highest block known to have existed" carried with the
@@ -1663,6 +1672,18 @@ type unclearWriteError struct {
 func (e *unclearWriteError) Error() string {
 	return "transaction status unclear: " + e.reason + "; the transaction may already have been submitted — verify on-chain before resubmitting"
 }
+
+// WriteOutcomeUnknownMessage makes an unclear write a common.WriteOutcomeUnknown: a listener that
+// states no write verdict of its own (REST, MAG-5255) answers it with OUTCOME_UNKNOWN and Part I's
+// sentence, the one JSON-RPC, Tendermint RPC and gRPC's transaction methods send for a write whose
+// outcome is unknown. The reason is the router's own account: it stays in the error, which the
+// router's log lines and relay_end carry, and out of the client's reply. No hash here: REST computes
+// none yet (ticket 5257). The gRPC listener reads RouterSentence instead.
+func (e *unclearWriteError) WriteOutcomeUnknownMessage() string {
+	return unknownWriteMessage("")
+}
+
+var _ common.WriteOutcomeUnknown = (*unclearWriteError)(nil)
 
 // RouterSentence is the whole message: the router wrote it from fixed words, so the gRPC listener
 // answers the caller with it (common.RouterSentence).

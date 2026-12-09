@@ -950,13 +950,15 @@ func (apil *chainListenerBase) GetListeningAddress() string {
 // websocket upgrade. Only those listeners may hand an upgrade on the health path
 // past the health handler; see the health route below for why the distinction has
 // to be explicit rather than inferred.
-// routesDelete is true for a listener that answers a DELETE itself, so the shared 204 below must not
-// (MAG-4524): GraphQL refuses it with 405 and Allow: POST like every method it does not serve,
-// JSON-RPC the same way it refuses a GET without an upgrade (405, Allow: POST), and Tendermint RPC
-// through fiber, as it refuses a PUT. REST still gets the shared 204, before any route runs, until
-// its own refusal is built (405 with the path's verbs in Allow and REQUEST_REFUSED, MAG-5255).
-func createAndSetupBaseAppListener(cmdFlags common.ConsumerCmdFlags, healthCheckPath string, healthReporter HealthReporter, servesWebSocketUpgrades, routesDelete bool) *fiber.App {
-	app := fiber.New(fiber.Config{
+// Every listener answers a DELETE itself (MAG-4524, MAG-5255): GraphQL refuses it with 405 and
+// Allow: POST like every method it does not serve, JSON-RPC the same way it refuses a GET without an
+// upgrade (405, Allow: POST), Tendermint RPC through fiber, as it refuses a PUT, and REST as any
+// method the spec has no collection for (405 with the path's methods in Allow and REQUEST_REFUSED).
+// The setup used to answer it with 204 before any route ran.
+//
+// options adjust the setup for one listener (listenerAppOption).
+func createAndSetupBaseAppListener(cmdFlags common.ConsumerCmdFlags, healthCheckPath string, healthReporter HealthReporter, servesWebSocketUpgrades bool, options ...listenerAppOption) *fiber.App {
+	config := fiber.Config{
 		JSONEncoder: json.Marshal,
 		JSONDecoder: json.Unmarshal,
 		// Fiber's default is 4 KiB, which mTLS X-Forwarded-Client-Cert headers (PEM-encoded
@@ -964,25 +966,25 @@ func createAndSetupBaseAppListener(cmdFlags common.ConsumerCmdFlags, healthCheck
 		// 128 KiB matches the Envoy Gateway ClientTrafficPolicy ceiling in deployment.
 		ReadBufferSize:  128 * 1024,
 		WriteBufferSize: 128 * 1024,
-	})
-	app.Use(favicon.New())
+	}
+	faviconGetOnly := false
+	for _, option := range options {
+		if option.configure != nil {
+			option.configure(&config)
+		}
+		faviconGetOnly = faviconGetOnly || option.faviconGetOnly
+	}
+	app := fiber.New(config)
+	faviconConfig := favicon.ConfigDefault
+	if faviconGetOnly {
+		faviconConfig.Next = func(c *fiber.Ctx) bool {
+			return c.Method() != fiber.MethodGet && c.Method() != fiber.MethodHead
+		}
+	}
+	app.Use(favicon.New(faviconConfig))
 	applyResponseCompression(app, cmdFlags.ResponseCompression)
 	app.Use(func(c *fiber.Ctx) error {
-		// "*" by default; a --cors-origin list answers with the caller's own origin when listed.
-		origin, send, vary := common.CORSAllowOrigin(cmdFlags.OriginFlag, c.Get(fiber.HeaderOrigin))
-		if send {
-			c.Set("Access-Control-Allow-Origin", origin)
-		}
-		if vary {
-			c.Vary(fiber.HeaderOrigin)
-		}
-		// Expose selected response headers to browser JS. Access-Control-Expose-
-		// Headers must be present on the ACTUAL response (not just the preflight)
-		// for fetch() to read a non-simple header like Router-Provider-Address.
-		// Empty flag => header omitted (only simple response headers readable).
-		if cmdFlags.ExposeHeadersFlag != "" {
-			c.Set("Access-Control-Expose-Headers", cmdFlags.ExposeHeadersFlag)
-		}
+		setCORSResponseHeaders(c, cmdFlags)
 		// Handle preflight requests directly
 		if c.Method() == "OPTIONS" {
 			// set up all allowed methods.
@@ -1001,9 +1003,6 @@ func createAndSetupBaseAppListener(cmdFlags common.ConsumerCmdFlags, healthCheck
 			c.Set("Access-Control-Allow-Credentials", cmdFlags.CredentialsFlag)
 			// Cache preflight request for 24 hours (in seconds)
 			c.Set("Access-Control-Max-Age", cmdFlags.CDNCacheDuration)
-			return c.SendStatus(fiber.StatusNoContent)
-		}
-		if c.Method() == "DELETE" && !routesDelete {
 			return c.SendStatus(fiber.StatusNoContent)
 		}
 		return c.Next()
@@ -1035,6 +1034,39 @@ func createAndSetupBaseAppListener(cmdFlags common.ConsumerCmdFlags, healthCheck
 	})
 
 	return app
+}
+
+// listenerAppOption adjusts createAndSetupBaseAppListener for one listener.
+type listenerAppOption struct {
+	// configure adjusts the app's configuration before the app is built: REST answers what the web
+	// framework refuses itself (restFrameworkErrorHandler).
+	configure func(*fiber.Config)
+	// faviconGetOnly keeps the favicon route to GET and HEAD: any other method on /favicon.ico reaches
+	// the listener's own routes, which refuse it in the listener's own reply (REST, MAG-5255). Without
+	// it the favicon route answers it with a bare 405.
+	faviconGetOnly bool
+}
+
+// setCORSResponseHeaders sets the CORS headers every reply of a listener carries, so a browser can
+// read it: Access-Control-Allow-Origin ("*" by default; a --cors-origin list answers with the
+// caller's own origin when listed, and Vary: Origin) and Access-Control-Expose-Headers. A reply the
+// listener writes before its routes run, the REST listener's refusals of what the web framework
+// refused, sets them itself (MAG-5255).
+func setCORSResponseHeaders(c *fiber.Ctx, cmdFlags common.ConsumerCmdFlags) {
+	origin, send, vary := common.CORSAllowOrigin(cmdFlags.OriginFlag, c.Get(fiber.HeaderOrigin))
+	if send {
+		c.Set("Access-Control-Allow-Origin", origin)
+	}
+	if vary {
+		c.Vary(fiber.HeaderOrigin)
+	}
+	// Expose selected response headers to browser JS. Access-Control-Expose-
+	// Headers must be present on the ACTUAL response (not just the preflight)
+	// for fetch() to read a non-simple header like Router-Provider-Address.
+	// Empty flag => header omitted (only simple response headers readable).
+	if cmdFlags.ExposeHeadersFlag != "" {
+		c.Set("Access-Control-Expose-Headers", cmdFlags.ExposeHeadersFlag)
+	}
 }
 
 func truncateAndPadString(s string, maxLength int) string {

@@ -78,19 +78,19 @@ const (
 	// For private GitHub/GitLab repositories, use the corresponding token flag.
 	UseStaticSpecFlag = "use-static-spec"
 
-	// BundledSpecDirFlag is the folder holding the lava-specs commit the router's image bundles, with
-	// its SPEC_COMMIT (MAG-5601). The router boots on it with no --use-static-spec, takes every chain's
-	// error rows from it, and falls back to it when a source fails. A folder that is not there, as
-	// outside the image, is no bundle: the router then needs --use-static-spec, as before.
+	// BundledSpecDirFlag is a folder holding one lava-specs commit, with its SPEC_COMMIT (MAG-5601;
+	// scripts/fetch-lava-specs.sh stages one). The router boots on it with no --use-static-spec, takes
+	// every chain's error rows from it, and falls back to it when a source fails. A folder that is not
+	// there is no bundle: the router then needs --use-static-spec. The released image has none.
 	BundledSpecDirFlag = "bundled-spec-dir"
-	// DefaultBundledSpecDir is where the image build puts the bundled specs.
+	// DefaultBundledSpecDir is where the router looks for a bundle: an image or a mount can put one there.
 	DefaultBundledSpecDir = "/smart-router/specs"
 
 	// SpecErrorRowsStageFlag is the switch (PRD per-chain error classification §7 Step 2; MAG-5609):
 	// which replies a chain's spec rows decide. shadow (default): none, they are counted beside the
 	// router's own rows; reads: reads; all: reads and writes, and each chain's write_rows. Only the
-	// specs a router image bundles act: a router without a bundle (--bundled-spec-dir) counts the
-	// rows of its --use-static-spec sources and never uses them.
+	// specs of a bundle (--bundled-spec-dir) act: a router without one counts the rows of its
+	// --use-static-spec sources and never uses them.
 	SpecErrorRowsStageFlag = "spec-error-rows-stage"
 
 	// GitHubTokenFlag is a GitHub personal access token for accessing private repositories.
