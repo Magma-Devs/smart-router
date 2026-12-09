@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/magma-Devs/smart-router/protocol/chainlib"
+	"github.com/magma-Devs/smart-router/protocol/chainlibtest"
 	"github.com/magma-Devs/smart-router/protocol/chainstate"
 	"github.com/magma-Devs/smart-router/protocol/common"
 	"github.com/magma-Devs/smart-router/protocol/metrics"
@@ -53,9 +54,16 @@ const (
 // listener's address.
 func startETHBatchRouter(t *testing.T, ctx context.Context, upstreams []string, cache performance.CacheBackend, configure ...func(*RPCSmartRouterServer)) string {
 	t.Helper()
+	return startBatchRouter(t, ctx, "ETH1", spectypes.APIInterfaceJsonRPC, ethJsonRPCParser(t), upstreams, cache, configure...)
+}
+
+// startBatchRouter is startETHBatchRouter on any chain and RPC interface, with parser as the chain's
+// parser. The router's tip is batchFailedElementTip.
+func startBatchRouter(t *testing.T, ctx context.Context, chainID, apiInterface string, parser chainlib.ChainParser, upstreams []string, cache performance.CacheBackend, configure ...func(*RPCSmartRouterServer)) string {
+	t.Helper()
 	providers := map[uint64]*routersession.ConsumerSessionsWithProvider{}
 	for i, url := range upstreams {
-		conn, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: url}, 5, spectypes.APIInterfaceJsonRPC)
+		conn, err := routersession.NewDirectRPCConnection(ctx, common.NodeUrl{Url: url}, 5, apiInterface)
 		require.NoError(t, err)
 		t.Cleanup(func() { conn.Close() })
 		endpoint := &routersession.Endpoint{NetworkAddress: url, Enabled: true, DirectConnections: []routersession.DirectRPCConnection{conn}}
@@ -63,16 +71,16 @@ func startETHBatchRouter(t *testing.T, ctx context.Context, upstreams []string, 
 		provider.StaticProvider = true
 		providers[uint64(i)] = provider
 	}
-	sessionManager, rpcEndpoint := createTestSessionManager("ETH1", spectypes.APIInterfaceJsonRPC)
+	sessionManager, rpcEndpoint := createTestSessionManager(chainID, apiInterface)
 	rpcEndpoint.NetworkAddress = "127.0.0.1:0"
 	require.NoError(t, sessionManager.UpdateAllProviders(1, providers, nil))
 
 	logs, err := metrics.NewRPCConsumerLogs(nil, nil, nil)
 	require.NoError(t, err)
-	withTip := chainstate.New("ETH1", chainstate.DefaultConfig(12*time.Second))
+	withTip := chainstate.New(chainID, chainstate.DefaultConfig(12*time.Second))
 	withTip.SetLatestBlock(batchFailedElementTip)
 	server := &RPCSmartRouterServer{
-		chainParser: ethJsonRPCParser(t), sessionManager: sessionManager, listenEndpoint: rpcEndpoint,
+		chainParser: parser, sessionManager: sessionManager, listenEndpoint: rpcEndpoint,
 		rpcSmartRouterLogs:         logs,
 		consistencyConfig:          relaycore.DefaultConsistencyValidationConfig(),
 		cache:                      cache,
@@ -82,7 +90,8 @@ func startETHBatchRouter(t *testing.T, ctx context.Context, upstreams []string, 
 	for _, apply := range configure {
 		apply(server)
 	}
-	listener := chainlib.NewJrpcChainListener(ctx, rpcEndpoint, server, nil, logs, nil, nil)
+	listener, err := chainlib.NewChainListener(ctx, rpcEndpoint, server, nil, logs, parser, nil, NewNoOpWSSubscriptionManager(chainID, apiInterface))
+	require.NoError(t, err)
 	listenerDone := make(chan struct{})
 	go func() {
 		defer close(listenerDone)
@@ -95,7 +104,7 @@ func startETHBatchRouter(t *testing.T, ctx context.Context, upstreams []string, 
 		select {
 		case <-listenerDone:
 		case <-shutdownCtx.Done():
-			t.Error("JSON-RPC listener did not stop")
+			t.Error(apiInterface + " listener did not stop")
 		}
 	})
 	require.Eventually(t, func() bool { return listener.GetListeningAddress() != "" }, time.Second, time.Millisecond)
@@ -134,6 +143,79 @@ func TestJSONRPCListener_ABatchWithAFailedElementIsFlaggedAndNotCached(t *testin
 			address := startETHBatchRouter(t, ctx, []string{upstream(), upstream()}, backend)
 
 			response, body := postToRouter(t, ctx, address, threeBalances())
+			require.Equal(t, http.StatusOK, response.StatusCode, string(body))
+			require.JSONEq(t, tc.reply, string(body), "served as the node sent it")
+			if tc.wantFlag {
+				require.Equal(t, "true", response.Header.Get(common.IDENTIFIED_NODE_ERROR_HEADER))
+			} else {
+				require.Empty(t, response.Header.Get(common.IDENTIFIED_NODE_ERROR_HEADER))
+			}
+			require.Equal(t, int32(1), calls.Load(), "the batch is not sent again, flagged or not")
+
+			if tc.wantWritten {
+				require.Eventually(t, func() bool { return len(backend.recorded()) == 1 }, 3*time.Second, 20*time.Millisecond,
+					"a clean batch is written, so the harness reaches the cache")
+				return
+			}
+			require.Never(t, func() bool { return len(backend.recorded()) > 0 }, capTestNoWriteWindow, 20*time.Millisecond,
+				"a batch with a failed element must not reach the cache")
+		})
+	}
+}
+
+// The Tendermint RPC listener reads a batch the same way, element by element with the Tendermint rule
+// (CheckTendermintBatchResponse): an abci_query application error (result.response.code) beside an
+// answer is a failed element, so the batch is served as the node sent it, once, with the node-error
+// header, and is not written to the cache. A clean batch is written, so the harness reaches the cache.
+func TestTendermintRPCListener_ABatchWithAFailedElementIsFlaggedAndNotCached(t *testing.T) {
+	rand.InitRandomSeed()
+	height := batchFailedElementTip - 10
+	query := func(id int) string {
+		return fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"abci_query","params":{"path":"/store/bank/key","data":"0%d","height":"%d","prove":false}}`, id, id, height)
+	}
+	request := "[" + query(1) + "," + query(2) + "]"
+	answered := func(id int) string {
+		return fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"result":{"response":{"code":0,"value":"AQ==","height":"%d"}}}`, id, height)
+	}
+	appError := fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"result":{"response":{"code":22,"log":"account not found","height":"%d"}}}`, height)
+	parser := func(t *testing.T) chainlib.ChainParser {
+		t.Helper()
+		parser, _, _, closeServer, _, err := chainlibtest.CreateChainLibMocks(context.Background(), "COSMOSHUB", spectypes.APIInterfaceTendermintRPC,
+			http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}), nil, "../../", nil)
+		require.NoError(t, err)
+		if closeServer != nil {
+			t.Cleanup(closeServer)
+		}
+		return parser
+	}
+	for _, tc := range []struct {
+		name        string
+		reply       string
+		wantFlag    bool
+		wantWritten bool
+	}{
+		{"an application error beside an answer", "[" + answered(1) + "," + appError + "]", true, false},
+		{"every element answers", "[" + answered(1) + "," + answered(2) + "]", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			var calls atomic.Int32
+			upstream := func() string {
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					_, _ = io.Copy(io.Discard, r.Body)
+					calls.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(tc.reply))
+				}))
+				t.Cleanup(server.Close)
+				return server.URL
+			}
+			backend := &recordingCacheBackend{}
+			address := startBatchRouter(t, ctx, "COSMOSHUB", spectypes.APIInterfaceTendermintRPC, parser(t), []string{upstream(), upstream()}, backend)
+
+			response, body := postToRouter(t, ctx, address, request)
 			require.Equal(t, http.StatusOK, response.StatusCode, string(body))
 			require.JSONEq(t, tc.reply, string(body), "served as the node sent it")
 			if tc.wantFlag {
