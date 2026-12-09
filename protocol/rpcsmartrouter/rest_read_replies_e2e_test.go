@@ -299,7 +299,7 @@ func TestRESTRead_ProviderRepliesReadByTheChaptersOrder_MAG5254(t *testing.T) {
 			{"a write's 303 to the url's own host", onSite, http.StatusSeeOther},
 			{"a write's 307 to another site", offSite, http.StatusTemporaryRedirect},
 		} {
-			t.Run(tc.name+" is followed nowhere and is no answer", func(t *testing.T) {
+			t.Run(tc.name+" is followed nowhere and may have run", func(t *testing.T) {
 				reset()
 				var arrivals atomic.Int32
 				read := startFailedReplyRouter(t, write, redirecting(tc.to, tc.status, &arrivals), redirecting(tc.to, tc.status, &arrivals))()
@@ -307,9 +307,9 @@ func TestRESTRead_ProviderRepliesReadByTheChaptersOrder_MAG5254(t *testing.T) {
 				require.EqualValues(t, 2, arrivals.Load(), "the write goes to every provider once")
 				require.False(t, read.status >= 300 && read.status < 400, "no 3xx reaches the client, got %d", read.status)
 				require.Empty(t, read.header.Get("Location"))
-				require.Equal(t, http.StatusBadGateway, read.status, read.body)
-				require.Equal(t, "No provider answered this request.",
-					routerErrorMessage(t, write, read.body))
+				// Every provider received the write and none answered it, so it may have run
+				// (MAG-5256): the client gets the router's unknown-write reply, not a 502.
+				requireRESTUnknownWrite(t, read)
 			})
 		}
 	})

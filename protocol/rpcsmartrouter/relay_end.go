@@ -101,6 +101,7 @@ type relayEnd struct {
 	errorText    string
 	latency      time.Duration
 	isBatch      bool
+	writeOutcome string  // a REST write's verdict, as Router-Write-Outcome tells the client; "" when the reply has none
 	txHash       string  // the submitted transaction's id on its chain
 	txStatus     string  // its execution result, when the submit's reply reports one
 	txError      string  // the chain's execution error, when txStatus is a failure
@@ -127,6 +128,8 @@ type relayEndAttempt struct {
 	nodeCode         int           // the code of the node's JSON-RPC error reply; 0 when there is none
 	grpcStatus       int           // the status of a gRPC node error; 0 when there is none
 	writeOutcome     string        // what the copy says of the transaction, on a write its chain's list reads
+	nodeStatus       int           // a REST write copy's reply status, when it failed with one (readNodeReasons)
+	nodeReason       string        // the start of that reply's body, cut and redacted (readNodeReasons)
 	latency          time.Duration // zero when unknown
 	returnedToClient bool
 	sent             bool // went out as a dispatch, so batch and sentAfter are known
@@ -191,6 +194,9 @@ func (e *relayEnd) MarshalZerologObject(event *zerolog.Event) {
 	}
 	if e.seenBlock > 0 {
 		event.Int64("seen_block", e.seenBlock)
+	}
+	if e.writeOutcome != "" {
+		event.Str("write_outcome", e.writeOutcome)
 	}
 	if e.txHash != "" {
 		event.Str("tx_hash", e.txHash)
@@ -339,6 +345,10 @@ func (a *relayEndAttempt) MarshalZerologObject(event *zerolog.Event) {
 	if a.writeOutcome != "" {
 		event.Str("write_outcome", a.writeOutcome)
 	}
+	if a.nodeStatus != 0 {
+		event.Int("node_status", a.nodeStatus).
+			Str("node_reason", a.nodeReason)
+	}
 	if a.errorCode != "" {
 		event.Bool("retryable", a.retryable())
 	}
@@ -451,6 +461,9 @@ func (rpcss *RPCSmartRouterServer) buildRelayEnd(ctx context.Context, in relayEn
 		successes, nodeErrors, protocolErrors = in.processor.GetResultsDetail()
 		end.attempts = relayEndAttemptsOf(dispatches, in.start, successes, nodeErrors, protocolErrors, requestRanOutOfRoad(end.stopReason), logged)
 		end.attempts.readWriteOutcomes(in.protocolMessage, end.stateful)
+		if end.stateful && end.apiInterface == spectypes.APIInterfaceRest {
+			end.attempts.readNodeReasons(logged)
+		}
 		// An attempt the router never sent asked no upstream, so a relay whose every attempt is one
 		// was rejected before dispatch, not answered by no one (MAG-5134).
 		dispatched = max(0, dispatched-end.attempts.notSent())
@@ -489,6 +502,18 @@ func (rpcss *RPCSmartRouterServer) buildRelayEnd(ctx context.Context, in relayEn
 			}
 		}
 	}
+	// A REST write's verdict, as Router-Write-Outcome tells the client, and the hash Router-Tx-Hash
+	// names when the request gave none of its own (MAG-5256 Expected 8).
+	if end.apiInterface == spectypes.APIInterfaceRest && end.stateful {
+		for _, md := range in.result.GetReply().GetMetadata() {
+			switch {
+			case strings.EqualFold(md.Name, common.WRITE_OUTCOME_HEADER_NAME) && end.writeOutcome == "":
+				end.writeOutcome = md.Value
+			case strings.EqualFold(md.Name, common.TX_HASH_HEADER_NAME) && end.txHash == "":
+				end.txHash = md.Value
+			}
+		}
+	}
 	end.status = in.result.GetStatusCode()
 
 	// Every reason a write's outcome is unclear is one unclearWriteError, so match the type, not one value.
@@ -519,16 +544,16 @@ func (rpcss *RPCSmartRouterServer) buildRelayEnd(ctx context.Context, in relayEn
 		}
 	case relayOutcomeWriteUnknown:
 		// What the listener sends, whether or not the router returned a result to carry it: 500 on
-		// REST, and 200 on GraphQL (graphQLUnclearWriteStatus, MAG-5122), JSON-RPC and Tendermint
-		// RPC (writeOutcomeReply, MAG-5232), whose clients re-send a write on a 5xx. The audit line
-		// reads the status the client actually got.
+		// REST (writeOutcomeReply, MAG-5256), and 200 on GraphQL (graphQLUnclearWriteStatus,
+		// MAG-5122), JSON-RPC and Tendermint RPC (writeOutcomeReply, MAG-5232), whose clients re-send
+		// a write on a 5xx. The audit line reads the status the client actually got.
 		end.status = http.StatusInternalServerError
-		if isGraphQLWrite(in.protocolMessage) || statesWriteOutcome(in.protocolMessage) {
+		if isGraphQLWrite(in.protocolMessage) || (statesWriteOutcome(in.protocolMessage) && !isRESTWrite(in.protocolMessage)) {
 			end.status = http.StatusOK
 		}
 		end.errorCode = relayEndWriteUnknownCode(in.cause, end.attempts, requestRanOutOfRoad(end.stopReason))
-		// Why the outcome is unknown (MAG-4380): the router's own account. The client reads Part I's
-		// sentence instead, on REST (MAG-5255) as on JSON-RPC and Tendermint RPC.
+		// Why the outcome is unknown (MAG-4380): the router's own account. Each client reads Part I's
+		// sentence instead, on REST (MAG-5255, MAG-5256) as on JSON-RPC and Tendermint RPC.
 		if grpcUnclear != nil {
 			end.status = 2 // gRPC UNKNOWN, never UNAVAILABLE for a possibly submitted write.
 			end.errorText = relayEndText(grpcUnclear.Message)
@@ -721,6 +746,38 @@ func (attempts relayEndAttempts) readWriteOutcomes(protocolMessage chainlib.Prot
 		if outcome, known := read(attempt); known {
 			attempt.writeOutcome = outcome
 		}
+	}
+}
+
+// relayEndNodeReasonLimit is how much of a failed REST write copy's reply body relay_end keeps
+// (MAG-5256 Expected 9).
+const relayEndNodeReasonLimit = 200
+
+// readNodeReasons fills node_status and node_reason on each attempt of a REST write that failed with
+// a reply from its upstream (MAG-5256 Expected 9): the reply's status, and the first 200 bytes of its
+// body, rewritten by logged (a write's signed bytes, which a reply can echo) and redacted before the
+// cut, as any other field. A node's reason under a refusal or a caller status is what a chain's write
+// rows are written from; the attempt's message is the router's reading of it, which can be one
+// generic text for every such reply.
+func (attempts relayEndAttempts) readNodeReasons(logged func(string) string) {
+	for i := range attempts {
+		attempt := &attempts[i]
+		if attempt.outcome == attemptOutcomeOK || attempt.statusCode == 0 {
+			continue
+		}
+		body := attempt.statusBody
+		if attempt.reply != nil {
+			body = attempt.reply.Data
+		}
+		text := strings.ToValidUTF8(string(body), "")
+		if logged != nil {
+			text = logged(text)
+		}
+		text = utils.RedactSecrets(text)
+		if len(text) > relayEndNodeReasonLimit {
+			text = strings.ToValidUTF8(text[:relayEndNodeReasonLimit], "")
+		}
+		attempt.nodeStatus, attempt.nodeReason = attempt.statusCode, text
 	}
 }
 

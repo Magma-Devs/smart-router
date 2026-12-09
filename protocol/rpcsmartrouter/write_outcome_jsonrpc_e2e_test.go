@@ -85,6 +85,7 @@ type routerWriteReply struct {
 func requireRouterWriteReply(t *testing.T, read failedReplyClientRead, code chainlib.RouterReplyCode, outcome, id, txHash string) routerWriteReply {
 	t.Helper()
 	require.Equal(t, http.StatusOK, read.status, "a router reply to a write is HTTP 200: a 5xx gets the write sent again. body=%s", read.body)
+	require.Contains(t, read.contentType, "application/json", "the router's JSON, never labelled with a node's Content-Type")
 	var reply routerWriteReply
 	require.NoError(t, json.Unmarshal([]byte(read.body), &reply), read.body)
 	require.Equal(t, "2.0", reply.JSONRPC)
@@ -334,13 +335,14 @@ func TestJSONRPCWrite_NotSentWhenEveryPortRefused(t *testing.T) {
 	require.Equal(t, "No provider answered - this transaction was not sent.", reply.Error.Message)
 }
 
-// A JSON-RPC or Tendermint RPC write that was not sent is logged with the status its client gets,
-// 200, whether copies went out (every port refused: no_answer) or none did (no provider can serve
-// it, or the provider router-select-provider named cannot be asked: rejected_before_dispatch). A pin
-// on a provider the request's own router-providers-block names cannot be asked either:
-// PROVIDER_UNAVAILABLE, as relay_end and the gRPC listener name it (MAG-5131). So is a pin on a
-// provider with no endpoint in rotation: selection blocks the provider and refuses the pin as not
-// available, the reply it got before MAG-5131 too.
+// A JSON-RPC, Tendermint RPC or REST write that was not sent is logged with the status its client
+// gets, 200 on JSON-RPC and Tendermint RPC and the router error's own on REST, whether copies went
+// out (every port refused: no_answer) or none did (no provider can serve it, or the provider
+// router-select-provider named cannot be asked: rejected_before_dispatch). A pin on a provider the
+// request's own router-providers-block names cannot be asked either: PROVIDER_UNAVAILABLE, as
+// relay_end and the gRPC listener name it (MAG-5131). So is a pin on a provider with no endpoint in
+// rotation: selection blocks the provider and refuses the pin as not available, the reply it got
+// before MAG-5131 too.
 func TestWrite_NotSentIsLoggedWithTheStatusTheClientGets(t *testing.T) {
 	rand.InitRandomSeed()
 	read := captureRelayEnds(t)
@@ -390,16 +392,23 @@ func TestWrite_NotSentIsLoggedWithTheStatusTheClientGets(t *testing.T) {
 					directives = map[string]string{common.SELECT_PROVIDER_HEADER_NAME: c.pin}
 				}
 
+				// HTTP 200 on JSON-RPC and Tendermint RPC; on REST the status of the router error the
+				// reply names (MAG-5256).
+				wantStatus := http.StatusOK
+				if tc.apiInterface == spectypes.APIInterfaceRest {
+					wantStatus = restWriteReplyStatus(c.code)
+				}
 				seen := len(read())
 				result, err := sendWriteWithDirectives(t, tc, chainParser, server, directives)
 				require.Error(t, err)
-				require.Equal(t, http.StatusOK, result.GetStatusCode())
+				require.Equal(t, wantStatus, result.GetStatusCode())
+				require.Equal(t, wantStatus, result.GetClientFacing().UpstreamStatus)
 				require.Contains(t, string(result.GetClientFacing().UpstreamBody), `"router_error":"`+c.code.Name+`"`)
 				require.Equal(t, writeOutcomeNotSent, writeOutcomeHeader(t, result))
 				events := newRelayEndsSince(read, seen)
 				require.Len(t, events, 1)
 				require.Equal(t, c.outcome, relayEndField(t, events[0], "outcome"))
-				require.EqualValues(t, http.StatusOK, relayEndField(t, events[0], "status"))
+				require.EqualValues(t, wantStatus, relayEndField(t, events[0], "status"))
 			})
 		}
 	}

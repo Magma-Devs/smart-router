@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"math/big"
 	"net/http"
@@ -79,23 +80,58 @@ const (
 	writeOutcomeNotSent  = "not_sent"
 )
 
+// A REST write is read the same way (MAG-5256; Part V section 5), each copy by its status, since a
+// REST reply has no error object of its own (readRESTWriteCopy):
+//
+//   - refused: 401, 402 or 403;
+//   - not sent: the transport's proof that no byte of it left the router, read from the error's type
+//     (restTransportEvidence), never from its text;
+//   - may have run: anything else. Every 5xx, whatever its body (a Horizon 503 included), a 429, a
+//     bare 404, 405, 409 or 410, a 1xx or 3xx, any other 4xx, and a 2xx that is an HTML page
+//     (rpcInterfaceMessages.RestWriteReplyIsHTMLPage).
+//
+// The node's own verdict, which a chain row claimed under its status and the registry flags as the
+// node's answer (Aptos's 507 mempool_is_full, common.ChainClaimsServerErrorReply), goes back as it
+// came when no copy may have run. So does a bare REST caller status (restCallerStatus: 400, 406, 411,
+// 412, 413, 414 to 417, 422, 428, 431), which cannot tell "insufficient funds" from "sequence already
+// used", with no Router-Write-Outcome while the chain's REST write rows have not shipped
+// (restWriteRows). Beside a copy that may have run, either is unknown, as a node's verdict under a
+// status is on JSON-RPC. The node's own JSON under a 2xx (a Cosmos broadcast's tx_response.code,
+// Tron's refusal) goes back as today, keeping main's handling beside a copy that may have run too, as
+// JSON-RPC's 2xx answer does. Once the rows ship, a copy a row reads as refusing the write is
+// refused, and every other copy the statuses above leave to the rows may have run. An empty or
+// plain-text 2xx is a success, as it is today: it is the normal answer of some chains' writes
+// (Ethereum Beacon, Algorand's async submit, Esplora, Arweave).
+//
+// The client of an unknown or not-sent REST write gets the router's own reply in Part I's envelope
+// (restWriteOutcomeReply): HTTP 500 and OUTCOME_UNKNOWN for an unknown one, with Part I's sentence.
+
 // statesWriteOutcome reports whether protocolMessage is a write whose verdict this file states: a
-// write on JSON-RPC or Tendermint RPC. GraphQL states its own (MAG-5122), and REST's replies are
-// MAG-5256's.
+// write on JSON-RPC, Tendermint RPC or REST. GraphQL states its own (MAG-5122).
 func statesWriteOutcome(protocolMessage chainlib.ProtocolMessage) bool {
 	if chainlib.GetStateful(protocolMessage) != common.CONSISTENCY_SELECT_ALL_PROVIDERS {
 		return false
 	}
-	collection := protocolMessage.GetApiCollection()
-	if collection == nil {
-		return false
-	}
-	switch collection.CollectionData.ApiInterface {
-	case spectypes.APIInterfaceJsonRPC, spectypes.APIInterfaceTendermintRPC:
+	switch writeInterfaceOf(protocolMessage) {
+	case spectypes.APIInterfaceJsonRPC, spectypes.APIInterfaceTendermintRPC, spectypes.APIInterfaceRest:
 		return true
 	default:
 		return false
 	}
+}
+
+// writeInterfaceOf is the api interface of protocolMessage's collection, "" when it has none.
+func writeInterfaceOf(protocolMessage chainlib.ProtocolMessage) string {
+	collection := protocolMessage.GetApiCollection()
+	if collection == nil {
+		return ""
+	}
+	return collection.CollectionData.ApiInterface
+}
+
+// isRESTWrite reports whether protocolMessage is a REST write whose verdict this file states.
+func isRESTWrite(protocolMessage chainlib.ProtocolMessage) bool {
+	return statesWriteOutcome(protocolMessage) && writeInterfaceOf(protocolMessage) == spectypes.APIInterfaceRest
 }
 
 // writeVerdict is what a write that no copy served ends with.
@@ -134,13 +170,20 @@ const (
 	// nodesVerdictUnderStatus: the node's own answer under a non-2xx status, one the registry flags
 	// (forwardsWriteAnswer). It is forwarded as it came when no copy may have run.
 	nodesVerdictUnderStatus
+	// restRefusalUnder2xx: a REST copy's reply the router read as the node's error under a 2xx, until
+	// the chain's REST write rows ship (readRESTWriteCopy): a Cosmos broadcast's tx_response.code,
+	// java-tron's servlet error. It goes back as today when no copy may have run; beside a copy that
+	// may have run the outcome is unknown (Avi, 2026-12-08), as a bare caller status is
+	// (nodesVerdictUnderStatus). An already-known answer under a 2xx is answerUnder2xx instead.
+	restRefusalUnder2xx
 )
 
-// writeVerdictFor is the verdict of a JSON-RPC or Tendermint RPC write that no copy served. ok is
-// false when there is none to state: not such a write, a copy served it, or a copy answered with the
-// node's own JSON-RPC reply and the outcome is not unknown (that reply is forwarded as today).
-// scope is the chain's, as the JSON-RPC sender reads its replies (common.ChainScopeOf).
-func writeVerdictFor(protocolMessage chainlib.ProtocolMessage, relayProcessor *relaycore.RelayProcessor, scope common.ChainScope) (verdict writeVerdict, ok bool) {
+// writeVerdictFor is the verdict of a JSON-RPC, Tendermint RPC or REST write that no copy served.
+// ok is false when there is none to state: not such a write, a copy served it, or a copy answered
+// with the node's own JSON-RPC reply and the outcome is not unknown (that reply is forwarded as
+// today). A REST write's copies are read by readRESTWriteCopy. scope is the chain's, as the JSON-RPC sender reads its
+// replies (common.ChainScopeOf), and chainID names the chain whose REST write rows may act.
+func writeVerdictFor(protocolMessage chainlib.ProtocolMessage, relayProcessor *relaycore.RelayProcessor, scope common.ChainScope, chainID string) (verdict writeVerdict, ok bool) {
 	if !statesWriteOutcome(protocolMessage) || relayProcessor == nil {
 		return writeVerdict{}, false
 	}
@@ -151,11 +194,14 @@ func writeVerdictFor(protocolMessage chainlib.ProtocolMessage, relayProcessor *r
 
 	// A copy that never came back was dispatched and is silent: it may hold the transaction.
 	mayHaveRun := len(nodeErrors)+len(protocolErrors) < relayProcessor.GetUsedProviders().SessionsDispatched()
-	under2xx, slotUsed, nodesVerdict, refused := false, false, false, false
+	under2xx, restRefusal2xx, slotUsed, nodesVerdict, refused := false, false, false, false, false
 	note := func(answer jsonRPCAnswer, evidence copyEvidence) {
 		switch answer {
 		case answerUnder2xx:
 			under2xx = true
+			return
+		case restRefusalUnder2xx:
+			restRefusal2xx = true
 			return
 		case slotUsedUnderStatus:
 			slotUsed = true
@@ -171,24 +217,63 @@ func writeVerdictFor(protocolMessage chainlib.ProtocolMessage, relayProcessor *r
 			refused = true
 		}
 	}
-	for _, nodeError := range nodeErrors {
-		note(nodeErrorAnswer(nodeError, scope), nodeErrorEvidence(nodeError))
-	}
-	for _, protocolError := range protocolErrors {
-		note(protocolErrorAnswer(protocolError, scope), protocolErrorEvidence(protocolError))
+	if isRESTWrite(protocolMessage) {
+		rows := restWriteRowsOf(protocolMessage, chainID, scope)
+		for _, nodeError := range nodeErrors {
+			if nodeError.Response == nil {
+				note(notTheNodesAnswer, copyMayHaveRun)
+				continue
+			}
+			result := nodeError.Response.RelayResult
+			reading := restWriteReply{
+				status:          result.StatusCode,
+				body:            result.Reply.GetData(),
+				slotAlreadyUsed: result.IsSlotAlreadyUsed,
+				// A chain row claimed the reply under its 5xx (common.ChainClaimsServerErrorReply,
+				// Aptos's 507 mempool_is_full) and the registry flags its verdict as the node's answer.
+				nodesVerdict: result.IsChainClaimedServerError && forwardsWriteAnswer(nodeError.RouterError),
+				alreadyKnown: alreadyKnownVerdict(nodeError.RouterError),
+			}
+			note(readRESTWriteCopy(reading, rows))
+		}
+		for _, protocolError := range protocolErrors {
+			// A 5xx or a 429 the sender failed the attempt on, read by its status; any other failure
+			// by the transport's proof (restTransportEvidence).
+			var httpErr *routersession.HTTPStatusError
+			if errors.As(protocolError.Err, &httpErr) && httpErr != nil {
+				slotAlreadyUsed := protocolError.Response != nil && protocolError.Response.RelayResult.IsSlotAlreadyUsed
+				note(readRESTWriteCopy(restWriteReply{status: httpErr.StatusCode, body: httpErr.Body, slotAlreadyUsed: slotAlreadyUsed}, rows))
+				continue
+			}
+			note(notTheNodesAnswer, restTransportEvidence(protocolError))
+		}
+	} else {
+		for _, nodeError := range nodeErrors {
+			note(nodeErrorAnswer(nodeError, scope), nodeErrorEvidence(nodeError))
+		}
+		for _, protocolError := range protocolErrors {
+			note(protocolErrorAnswer(protocolError, scope), protocolErrorEvidence(protocolError))
+		}
 	}
 
 	switch {
 	case under2xx:
 		// Main's handling, beside a copy that may have run too: the ticket leaves a node's 2xx reply as
-		// it is (MAG-5232 test 10).
+		// it is (MAG-5232 test 10, MAG-5256 Expected 3). On REST only an already-known answer gets here:
+		// the transaction is in a mempool, so the client is not told to sign again.
 		return mainsHandling(protocolMessage, relayProcessor)
 	case mayHaveRun:
+		// A REST refusal under a 2xx beside a copy that may have run is unknown too (Avi, 2026-12-08):
+		// Cosmos answers "account sequence mismatch" (code 32) under a 200, and beside a sibling's 503
+		// that is most likely the sibling holding the transaction.
 		unclear := unclearWriteOutcomeFor(protocolMessage, relayProcessor)
 		if unclear == nil {
 			unclear = errUnclearWriteErrorAnswer
 		}
 		return writeVerdict{outcome: writeOutcomeUnknown, unclear: unclear}, true
+	case restRefusal2xx:
+		// No copy may have run: the node's refusal under its 2xx goes back as today (Expected 3).
+		return mainsHandling(protocolMessage, relayProcessor)
 	case slotUsed:
 		// No copy may have run: main's handling of the slot-already-used reply (MAG-5593).
 		return mainsHandling(protocolMessage, relayProcessor)
@@ -297,9 +382,10 @@ func protocolErrorEvidence(protocolError relaycore.RelayError) copyEvidence {
 	if errors.As(protocolError.Err, &httpErr) {
 		return statusEvidence(httpErr.StatusCode)
 	}
-	if errors.Is(protocolError.Err, common.StatusCodeError429) {
+	if errors.Is(protocolError.Err, common.StatusCodeError429) || errors.Is(protocolError.Err, routersession.ErrFailedAfterRedirect) {
 		// A throttle with no status to read (a WebSocket handshake's 429, a gRPC RESOURCE_EXHAUSTED):
-		// as a 429 under a status, it does not prove the node did not run the transaction.
+		// as a 429 under a status, it does not prove the node did not run the transaction. Nor does a
+		// failure after a redirect, whatever it was: the server that sent the redirect had the write.
 		return copyMayHaveRun
 	}
 	// The transport's own rate refusal on a stream the server never received: Go's "Transport
@@ -317,6 +403,37 @@ func protocolErrorEvidence(protocolError relaycore.RelayError) copyEvidence {
 	}
 }
 
+// restTransportEvidence reads a REST write copy that failed with no reply from its upstream. It was
+// not sent only on proof that the server never received it:
+//
+//   - the router gave up on it before sending it (requestNeverSent);
+//   - its dialer failed before a connection opened (writeCopyNotSent, read from the error's type: a
+//     refused connection, an unreachable network or host, a DNS failure, a proxy's dial);
+//   - Go's HTTP/2 transport refused its stream as one above the last stream id of the server's GOAWAY
+//     with ENHANCE_YOUR_CALM, a stream the server did not process (RFC 9113 section 6.8; MAG-5487).
+//     common.DetectConnectionError reads it from the transport's own error, never from a node's
+//     reply, as a rate refusal that did not reach the node, the proof protocolErrorEvidence takes.
+//
+// Anything else may have run: a throttle with no status to read, any failure after a redirect (the
+// server that sent it had the write; routersession.ErrFailedAfterRedirect), a timeout, a cut
+// connection, a stream reset or a GOAWAY that closed the connection with the stream in flight, and
+// an error classified from its text alone, such as "connection refused" with no dial behind it or
+// a network unreachable on a connection that was already open. A JSON-RPC write still reads its
+// copies by protocolErrorEvidence.
+func restTransportEvidence(protocolError relaycore.RelayError) copyEvidence {
+	err := protocolError.Err
+	if errors.Is(err, common.StatusCodeError429) || errors.Is(err, routersession.ErrFailedAfterRedirect) {
+		return copyMayHaveRun
+	}
+	if requestNeverSent(err) || writeCopyNotSent(err) {
+		return copyNotSent
+	}
+	if refusal := common.DetectConnectionError(err); refusal.IsRateLimited() && !refusal.MayHaveReachedNode {
+		return copyNotSent
+	}
+	return copyMayHaveRun
+}
+
 // statusEvidence reads a copy's HTTP status: 401, 402 and 403 refuse it; any other status, a 429 and a
 // 2xx that is not JSON-RPC included, does not prove the node did not run it.
 func statusEvidence(status int) copyEvidence {
@@ -325,6 +442,174 @@ func statusEvidence(status int) copyEvidence {
 		return copyRefused
 	default:
 		return copyMayHaveRun
+	}
+}
+
+// restCallerStatuses are the bare REST statuses that say the caller sent something wrong (Part V
+// section 5). On a write, such a status cannot tell "insufficient funds" from "sequence already used"
+// (Stellar's tx_bad_seq under a 400), and a client told "rejected" after its transaction landed
+// signs again. So until the chain's REST write rows ship, the node's reply goes back as it came, with
+// no Router-Write-Outcome, when no copy may have run; then only a row that reads it as a refusal makes
+// the copy refused. Cosmos says "sequence already used" with code 32 under a 200, never a bare 400:
+// restRefusalUnder2xx reads that reply by the same rule (Avi, 2026-12-08).
+var restCallerStatuses = map[int]struct{}{
+	http.StatusBadRequest:                   {}, // 400
+	http.StatusNotAcceptable:                {}, // 406
+	http.StatusLengthRequired:               {}, // 411
+	http.StatusPreconditionFailed:           {}, // 412
+	http.StatusRequestEntityTooLarge:        {}, // 413
+	http.StatusRequestURITooLong:            {}, // 414
+	http.StatusUnsupportedMediaType:         {}, // 415
+	http.StatusRequestedRangeNotSatisfiable: {}, // 416
+	http.StatusExpectationFailed:            {}, // 417
+	http.StatusUnprocessableEntity:          {}, // 422
+	http.StatusPreconditionRequired:         {}, // 428
+	http.StatusRequestHeaderFieldsTooLarge:  {}, // 431
+}
+
+// restCallerStatus reports whether status is a bare REST caller status (restCallerStatuses).
+func restCallerStatus(status int) bool {
+	_, ok := restCallerStatuses[status]
+	return ok
+}
+
+// restWriteReply is one REST write copy's reply, as readRESTWriteCopy reads it.
+type restWriteReply struct {
+	status int
+	body   []byte
+	// slotAlreadyUsed: the results manager flagged the reply as saying the transaction's slot is used
+	// (MAG-5593).
+	slotAlreadyUsed bool
+	// nodesVerdict: the reply is the node's own verdict, which a chain row claimed
+	// (RelayResult.IsChainClaimedServerError: a JSON 500 whose verdict excuses the endpoint, or a 5xx no
+	// status row names that the chain's row reads, such as Aptos's 507 mempool_is_full) and whose
+	// verdict the registry flags as the node's answer (forwardsWriteAnswer).
+	nodesVerdict bool
+	// alreadyKnown: the router read the reply as saying the transaction is already in a mempool or on
+	// chain (alreadyKnownVerdict), such as Cosmos's code 19 under a 200.
+	alreadyKnown bool
+}
+
+// alreadyKnownVerdict reports whether verdict says the write's transaction is already in a node's
+// mempool: CHAIN_TX_ALREADY_KNOWN, which a REST broadcast gets for Cosmos's code 19 ("tx already in
+// mempool"). Under a 2xx such an answer keeps main's handling, as a JSON-RPC answer under a 2xx does;
+// gRPC reads Cosmos's code 19 as accepted (grpcCopyOutcome). A family's own already-known verdicts
+// (Starknet's duplicate, Bitcoin's already in chain) are JSON-RPC answers, which readJSONRPCAnswer
+// reads, and stay their family's (TestFamilyOnlyVerdictsDeclareTheirClass).
+func alreadyKnownVerdict(verdict *common.RouterError) bool {
+	return verdict == common.RouterErrorChainTxAlreadyKnown
+}
+
+// readRESTWriteCopy reads one copy of a REST write that no copy served, by its reply's status and
+// body (MAG-5256; Part V section 5, Part I R-L). rows is the chain's REST write rows where they act,
+// nil otherwise (restWriteRowsOf). In order:
+//
+//   - 401, 402, 403: refused, a refusal by status, whatever the body or a row says;
+//   - the node's own verdict, which a chain row claimed under its status and the registry flags
+//     (reply.nodesVerdict, common.ChainClaimsServerErrorReply): forwarded as it came, with no
+//     Router-Write-Outcome, when no copy may have run (nodesVerdictUnderStatus). Aptos refuses a
+//     transaction its mempool will not take with 507 mempool_is_full, which means it was not
+//     submitted (ticket 5490); beside a copy that may have run the outcome is unknown;
+//   - a 429, and a status the registry reads as one that may have reached the node
+//     (rpcInterfaceMessages.ServerStatusMayHaveReachedNode: 502, 504, 522, 524 and every 5xx no status
+//     row names): may have run, whatever the body. No row overrides them;
+//   - a reply the results manager flagged as saying the transaction's slot is used (slotAlreadyUsed:
+//     Cosmos's "account sequence mismatch", code 32) under any other status but a 2xx: main's
+//     handling when no copy may have run (MAG-5593), as on JSON-RPC (slotUsedUnderStatus). No row
+//     switches it off (common/slot_already_used.go);
+//   - where the chain's REST write rows act, the row that reads the copy: refused when it refuses the
+//     write, may have run otherwise. A row that reads the copy as taking the write makes it may have
+//     run too until the outcome forwards such a copy as accepted: unknown tells the client to look
+//     the transaction up, never to sign it again. A copy no row reads may have run: with the rows on,
+//     only a row makes a caller status or a 2xx answer a refusal;
+//   - the node's error under a 2xx, read from its JSON (a Cosmos broadcast's tx_response.code,
+//     java-tron's servlet error): the reply goes back as today when no copy may have run; beside a
+//     copy that may have run the outcome is unknown (restRefusalUnder2xx; Avi, 2026-12-08). Cosmos
+//     says "sequence already used" with code 32 under a 200, so beside a sibling's 503 it is most
+//     likely that sibling holding the transaction. An answer that the transaction is already in a
+//     mempool (reply.alreadyKnown, Cosmos's code 19) keeps main's handling beside a copy
+//     that may have run too (answerUnder2xx): it does not tell the client to sign again;
+//   - a bare caller status (restCallerStatuses): forwarded as the node sent it, with no
+//     Router-Write-Outcome, only when no copy may have run (nodesVerdictUnderStatus); beside a copy
+//     that may have run the outcome is unknown (Avi, 2026-12-06), as a node's verdict under a status
+//     is on JSON-RPC. A 400 that says the sequence is used beside a sibling's 503 or 409 is the
+//     sibling holding the transaction;
+//   - anything else may have run: every other 5xx whatever its body, a bare 404, 405, 409, 410, a 1xx
+//     or 3xx, any other 4xx, and a 2xx that is not JSON (an HTML page, which the REST sender makes a
+//     node error; an empty or plain-text 2xx is a success, not a copy that failed).
+func readRESTWriteCopy(reply restWriteReply, rows *restWriteRows) (jsonRPCAnswer, copyEvidence) {
+	status, body := reply.status, reply.body
+	is2xx := status >= http.StatusOK && status < http.StatusMultipleChoices
+	switch {
+	case statusEvidence(status) == copyRefused:
+		return notTheNodesAnswer, copyRefused
+	case reply.nodesVerdict:
+		return nodesVerdictUnderStatus, copyMayHaveRun
+	case status == http.StatusTooManyRequests || rpcInterfaceMessages.ServerStatusMayHaveReachedNode(status):
+		return notTheNodesAnswer, copyMayHaveRun
+	case reply.slotAlreadyUsed && !is2xx:
+		return slotUsedUnderStatus, copyMayHaveRun
+	}
+	if rows != nil {
+		if rows.writeVerdict(status, body) == spectypes.ErrorWriteRefusedIt {
+			return notTheNodesAnswer, copyRefused
+		}
+		return notTheNodesAnswer, copyMayHaveRun
+	}
+	switch {
+	case is2xx && json.Valid(body) && reply.alreadyKnown:
+		return answerUnder2xx, copyMayHaveRun
+	case is2xx && json.Valid(body):
+		return restRefusalUnder2xx, copyMayHaveRun
+	case restCallerStatus(status):
+		return nodesVerdictUnderStatus, copyMayHaveRun
+	default:
+		return notTheNodesAnswer, copyMayHaveRun
+	}
+}
+
+// restWriteRows is a chain's REST write rows, for one write, where they act
+// (common.ChainErrorPolicy.WriteRowsAct): at the switch's stage all, from the bundled specs, on a
+// chain whose write_rows names REST.
+type restWriteRows struct {
+	policy *common.ChainErrorPolicy
+	scope  common.ChainScope
+	method string // the write's api as a row's methods name it ("POST /cosmos/tx/v1beta1/txs")
+}
+
+// restWriteRowsOf is chainID's REST write rows for protocolMessage, nil when they do not act.
+func restWriteRowsOf(protocolMessage chainlib.ProtocolMessage, chainID string, scope common.ChainScope) *restWriteRows {
+	policy := common.ChainErrorPolicyOf(chainID)
+	if !policy.WriteRowsAct(spectypes.APIInterfaceRest) {
+		return nil
+	}
+	verb, name := "", ""
+	if collection := protocolMessage.GetApiCollection(); collection != nil {
+		verb = collection.CollectionData.Type
+	}
+	if api := protocolMessage.GetApi(); api != nil {
+		name = api.Name
+	}
+	return &restWriteRows{policy: policy, scope: scope, method: common.ErrorRowMethod(spectypes.APIInterfaceRest, verb, name)}
+}
+
+// writeVerdict is the write verdict of the chain's row that reads a copy's reply, with status and
+// body: spectypes.ErrorWriteTookIt, ErrorWriteRefusedIt or ErrorWriteMayHaveRun, or "" when no row
+// reads it and the router's own rules decided.
+func (rows *restWriteRows) writeVerdict(status int, body []byte) string {
+	section := rows.policy.Section()
+	records := chainlib.RecordsFromReply(section, spectypes.APIInterfaceRest, rows.method, status, body, "")
+	if len(records) == 0 {
+		return ""
+	}
+	verdict := common.ClassifyInOrderIn(section, rows.scope, records[0], common.ReplyContext{Method: rows.method, IsWrite: true, Body: body})
+	switch {
+	case verdict.TookIt:
+		return spectypes.ErrorWriteTookIt
+	case verdict.Row != nil:
+		return verdict.Row.EffectiveWrite()
+	default:
+		return ""
 	}
 }
 
@@ -343,13 +628,20 @@ func notSentWriteReply(cause error, dispatched int) (chainlib.RouterReplyCode, s
 	}
 	switch code := chainlib.NotServedRouterReplyCode(cause, dispatched == 0); code {
 	case chainlib.RouterReplyProviderUnavailable:
-		return code, "The selected provider cannot be asked - this transaction was not sent."
+		return code, providerUnavailableNotSentMessage
 	case chainlib.RouterReplyNoProviders:
-		return code, "No provider can serve this request - this transaction was not sent."
+		return code, noProvidersNotSentMessage
 	default:
-		return chainlib.RouterReplyNoProviderAnswer, "No provider answered - this transaction was not sent."
+		return chainlib.RouterReplyNoProviderAnswer, noProviderAnswerNotSentMessage
 	}
 }
+
+// The not-sent sentences of the router's reply to a write (notSentWriteReply).
+const (
+	providerUnavailableNotSentMessage = "The selected provider cannot be asked - this transaction was not sent."
+	noProvidersNotSentMessage         = "No provider can serve this request - this transaction was not sent."
+	noProviderAnswerNotSentMessage    = "No provider answered - this transaction was not sent."
+)
 
 // errBatchHoldsAWriteAndAnAddOnRequest is why a batch that holds a write and a request that needs an
 // add-on no write in it needs is refused before anything is sent (refusesWriteBatchForAddOn).
@@ -432,6 +724,9 @@ func readInBatchReply(verdict writeVerdict, cause error, dispatched int) (chainl
 // masked mode keeps the sentence and the fields (MAG-5061 item 5): they are the advice the client
 // acts on.
 //
+// A REST write gets the same reply in Part I's envelope instead (restWriteOutcomeReply): the status is
+// the router's own for its code, HTTP 500 for an unknown one.
+//
 // base is the result the reply is built on, nil for none: its reply headers are kept, except the
 // node-error flag, which a router-made reply does not carry. base is not changed: it can alias a
 // stored result. The caller adds Router-Write-Outcome and Router-Tx-Hash (stampWriteOutcome, with the
@@ -440,19 +735,23 @@ func readInBatchReply(verdict writeVerdict, cause error, dispatched int) (chainl
 func (rpcss *RPCSmartRouterServer) writeOutcomeReply(ctx context.Context, protocolMessage chainlib.ProtocolMessage, base *common.RelayResult, verdict writeVerdict, cause error, dispatched int) (reply *common.RelayResult, txHash string) {
 	guid := requestGUID(ctx)
 	txHash = rpcss.writeTxHash(protocolMessage, nil) // the router's own reply names no hash
+	if isRESTWrite(protocolMessage) {
+		status, body := restWriteOutcomeReply(verdict, cause, dispatched, txHash, guid)
+		return clientFacingWriteReply(base, status, body), txHash
+	}
 	code, message := chainlib.RouterReplyOutcomeUnknown, unknownWriteMessage(txHash)
 	if verdict.outcome == writeOutcomeNotSent {
 		code, message = notSentWriteReply(cause, dispatched)
-	}
-	relayData := protocolMessage.RelayPrivateData()
-	var requestBody []byte
-	if relayData != nil {
-		requestBody = relayData.Data
 	}
 	writeFields := map[string]string{
 		"write_outcome": verdict.outcome,
 		"tx_hash":       txHash,
 		"guid":          guid,
+	}
+	relayData := protocolMessage.RelayPrivateData()
+	var requestBody []byte
+	if relayData != nil {
+		requestBody = relayData.Data
 	}
 	// A batch is answered from the parse of it, and its body is not read again. A batch the parser
 	// recorded nothing for, which the listener never relays, gets the write's object for each request
@@ -471,15 +770,23 @@ func (rpcss *RPCSmartRouterServer) writeOutcomeReply(ctx context.Context, protoc
 	} else {
 		body = chainlib.ConvertToJsonRpcRouterError(requestBody, code, message, writeFields)
 	}
+	return clientFacingWriteReply(base, http.StatusOK, body), txHash
+}
 
+// clientFacingWriteReply is the router's own reply to a write, status and body, built on base
+// (writeOutcomeReply): carried as an upstream's answer is (ClientFacing), with base's reply headers
+// but the node-error flag and the headers that describe base's body (routerReplyDropsHeader). The body
+// is the router's JSON: a node's Content-Type (an HTML page's text/html) would label it as the
+// node's.
+func clientFacingWriteReply(base *common.RelayResult, status int, body []byte) *common.RelayResult {
 	stamped := common.RelayResult{}
 	if base != nil {
 		stamped = *base
 	}
-	stamped.StatusCode = http.StatusOK
+	stamped.StatusCode = status
 	stamped.IsNodeError = false
 	stamped.ClientFacing = &common.ClientFacingError{
-		UpstreamStatus:      http.StatusOK,
+		UpstreamStatus:      status,
 		UpstreamBody:        body,
 		UpstreamContentType: common.JSONContentType,
 	}
@@ -487,12 +794,80 @@ func (rpcss *RPCSmartRouterServer) writeOutcomeReply(ctx context.Context, protoc
 	if baseReply := base.GetReply(); baseReply != nil {
 		stamped.Reply = &pairingtypes.RelayReply{}
 		for _, md := range baseReply.GetMetadata() {
-			if !strings.EqualFold(md.Name, common.IDENTIFIED_NODE_ERROR_HEADER) {
+			if !routerReplyDropsHeader(md.Name) {
 				stamped.Reply.Metadata = append(stamped.Reply.Metadata, md)
 			}
 		}
 	}
-	return &stamped, txHash
+	return &stamped
+}
+
+// routerReplyDropsHeader reports whether the router's own reply to a write leaves out a header of the
+// result it is built on, on every interface: the node-error flag, which a router-made reply does not
+// carry; the headers that describe the node's body, which the router's reply replaces; and a node's
+// Retry-After, a hint to send again that contradicts the reply's own advice (look the transaction up
+// before signing anything new, or it was not sent).
+func routerReplyDropsHeader(name string) bool {
+	for _, dropped := range []string{common.IDENTIFIED_NODE_ERROR_HEADER, "Content-Type", "Content-Length", "Content-Encoding", "Retry-After"} {
+		if strings.EqualFold(name, dropped) {
+			return true
+		}
+	}
+	return false
+}
+
+// restWriteOutcomeReply is the router's reply to a REST write whose verdict is unknown or not sent
+// (MAG-5256; Part V sections 4 and 5): Part I's envelope, with error.data's write_outcome, tx_hash
+// (txHash, left out when "") and guid, under the status the REST listener answers that router error
+// with (chainlib's REST reply table, MAG-5255). An unknown write gets HTTP 500, OUTCOME_UNKNOWN and
+// Part I's sentence, naming txHash; a write not sent gets restNotSentWriteReply's.
+func restWriteOutcomeReply(verdict writeVerdict, cause error, dispatched int, txHash, guid string) (status int, body []byte) {
+	code, status, message := chainlib.RouterReplyOutcomeUnknown, http.StatusInternalServerError, unknownWriteMessage(txHash)
+	if verdict.outcome == writeOutcomeNotSent {
+		code, status, message = restNotSentWriteReply(cause, dispatched)
+	}
+	fields := map[string]string{"write_outcome": verdict.outcome, "tx_hash": txHash, "guid": guid}
+	return status, chainlib.ConvertToRestRouterError(code, message, fields)
+}
+
+// restNotSentWriteReply is the router error, status and sentence of the reply to a REST write no copy
+// of which was sent, cause the error the relay ended with and dispatched the copies it dispatched. The
+// router error is the one the REST listener names a request's failure with (chainlib's
+// restRouterReplyFor, MAG-5255), and the sentence says the transaction was not sent
+// (notSentWriteReply):
+//
+//   - the pinned provider cannot be asked, or has already failed: PROVIDER_UNAVAILABLE, 500;
+//   - nothing was dispatched because no provider can serve the request (none left in the pool, every
+//     endpoint disabled, every one too far behind the chain tip): NO_PROVIDERS, 503;
+//   - nothing was dispatched because the request's budget ran out first: NO_PROVIDER_ANSWER, 504;
+//   - otherwise, every copy failed before a byte of it left the router: NO_PROVIDER_ANSWER, 502.
+//
+// A router-providers-block that names every provider that could serve the write is the request's own
+// refusal, answered by the listener with 400 and REQUEST_REFUSED before this reply is made
+// (SendParsedRelay).
+func restNotSentWriteReply(cause error, dispatched int) (code chainlib.RouterReplyCode, status int, message string) {
+	// The code is notSentWriteReply's, chainlib.NotServedRouterReplyCode's reading (MAG-5131): only
+	// the budget that ran out before anything was dispatched is REST's own, a 504.
+	code, message = notSentWriteReply(cause, dispatched)
+	if code == chainlib.RouterReplyNoProviderAnswer && dispatched == 0 && errors.Is(cause, context.DeadlineExceeded) {
+		return code, http.StatusGatewayTimeout, message
+	}
+	return code, restWriteReplyStatus(code), message
+}
+
+// restWriteReplyStatus is the status of a REST write's router reply for code: a write not sent was not
+// served for the reason its code names, and is answered as a request with that router error is.
+func restWriteReplyStatus(code chainlib.RouterReplyCode) int {
+	switch code {
+	case chainlib.RouterReplyRequestRefused:
+		return http.StatusBadRequest
+	case chainlib.RouterReplyNoProviders:
+		return http.StatusServiceUnavailable
+	case chainlib.RouterReplyNoProviderAnswer:
+		return http.StatusBadGateway
+	default: // OUTCOME_UNKNOWN, PROVIDER_UNAVAILABLE, ROUTER_FAULT
+		return http.StatusInternalServerError
+	}
 }
 
 // stampWriteOutcome adds Router-Write-Outcome and, when the router computed it, Router-Tx-Hash to
