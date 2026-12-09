@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/tidwall/gjson"
 
@@ -40,8 +41,8 @@ import (
 // requests that depend on each other one by one, as JSON-RPC 2.0 lets a server take a batch's
 // requests in any order.
 //
-// Each part is relayed as a request of its own (SendParsedRelay), so each writes its own relay_end
-// event, both under the request's guid.
+// Each part is relayed as a request of its own (SendParsedRelay). The request is still one request
+// (Part I R-O): it writes one relay_end for both parts (splitRelayEnd).
 
 // writeBatchPart is one part of a split batch: the request made of some of the batch's requests, and
 // their positions in the batch, in order.
@@ -140,19 +141,28 @@ type partOutcome struct {
 	result    *common.RelayResult
 	err       error
 	analytics *metrics.RelayMetrics
+	// relayEnd is the part's relay_end, held instead of written (relayEndHold): the request writes one
+	// for both parts (splitRelayEnd).
+	relayEnd *relayEnd
 }
 
 // sendWriteBatchSplit relays split's reads and writes at once, each as a request of its own, and
 // answers the batch with one reply built from both (writeBatchReply).
-func (rpcss *RPCSmartRouterServer) sendWriteBatchSplit(ctx context.Context, analytics *metrics.RelayMetrics, protocolMessage chainlib.ProtocolMessage, split *writeBatchSplit) (*common.RelayResult, error) {
+//
+// The request is one request (Part I R-O): "one relay_end, one increment of the per-request counter".
+// Each part's relay_end is held, and the request writes one built from both (splitRelayEnd). The
+// analytics merge into the request's, which the listener counts once.
+func (rpcss *RPCSmartRouterServer) sendWriteBatchSplit(ctx context.Context, analytics *metrics.RelayMetrics, protocolMessage chainlib.ProtocolMessage, split *writeBatchSplit) (relayResult *common.RelayResult, errRet error) {
+	start := time.Now()
 	relayPart := func(part writeBatchPart) partOutcome {
 		var partAnalytics *metrics.RelayMetrics
 		if analytics != nil {
 			copied := *analytics
 			partAnalytics = &copied
 		}
-		result, err := rpcss.SendParsedRelay(ctx, partAnalytics, part.message)
-		return partOutcome{result: result, err: err, analytics: partAnalytics}
+		partCtx, hold := withRelayEndHold(ctx)
+		result, err := rpcss.SendParsedRelay(partCtx, partAnalytics, part.message)
+		return partOutcome{result: result, err: err, analytics: partAnalytics, relayEnd: hold.end}
 	}
 	var reads, writes partOutcome
 	var wg sync.WaitGroup
@@ -160,6 +170,9 @@ func (rpcss *RPCSmartRouterServer) sendWriteBatchSplit(ctx context.Context, anal
 	go func() { defer wg.Done(); reads = relayPart(split.reads) }()
 	go func() { defer wg.Done(); writes = relayPart(split.writes) }()
 	wg.Wait()
+	defer func() {
+		emitRelayEnd(rpcss.splitRelayEnd(ctx, protocolMessage, start, reads, writes, relayResult, errRet))
+	}()
 
 	// A pin on a name the router does not have is the listener's refusal of the whole request (MAG-3800):
 	// both parts end with it, and the listener answers it once, with the write's not-sent header.

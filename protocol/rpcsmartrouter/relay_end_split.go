@@ -1,0 +1,111 @@
+package rpcsmartrouter
+
+import (
+	"context"
+	"time"
+
+	"github.com/magma-Devs/smart-router/protocol/chainlib"
+	"github.com/magma-Devs/smart-router/protocol/common"
+)
+
+// A batch that holds a write and a read is split, and each part is relayed as a request of its own
+// (sendWriteBatchSplit). The parts are relays, not client requests (Part I R-O: "The request is one
+// request: one relay_end, one increment of the per-request counter"). Each part's relay_end is held
+// (relayEndHold), and the request writes one event built from both (splitRelayEnd).
+
+// relayEndHold keeps a part's relay_end instead of writing it. The part's goroutine sets end before it
+// returns, and the request reads it after waiting for both parts.
+type relayEndHold struct {
+	end *relayEnd
+}
+
+type relayEndHoldKey struct{}
+
+// withRelayEndHold is ctx with a hold for the relay_end of the relay sent under it.
+func withRelayEndHold(ctx context.Context) (context.Context, *relayEndHold) {
+	hold := &relayEndHold{}
+	return context.WithValue(ctx, relayEndHoldKey{}, hold), hold
+}
+
+// splitRelayOutcomeRank orders relay_end's outcomes worst first, for the one event of a split batch:
+// R-O's worst element decides how a composite is counted. The router's unknown write element ranks
+// worst (R-D: it "makes the batch's outcome router:OUTCOME_UNKNOWN"). Then a part the router answered
+// itself, with no node's reply (a router failure in R-D's list), then a node's error, then an answer.
+var splitRelayOutcomeRank = map[string]int{
+	relayOutcomeWriteUnknown:           0,
+	relayOutcomeRouterError:            1,
+	relayOutcomeNoAnswer:               2,
+	relayOutcomeRejectedBeforeDispatch: 3,
+	relayOutcomeNodeError:              4,
+	relayOutcomeOK:                     5,
+}
+
+// worseRelayEnd is the part whose outcome decides the request's: the worse of the two, the write's
+// on a tie.
+func worseRelayEnd(writes, reads *relayEnd) *relayEnd {
+	if writes == nil {
+		return reads
+	}
+	if reads == nil {
+		return writes
+	}
+	if splitRelayOutcomeRank[reads.outcome] < splitRelayOutcomeRank[writes.outcome] {
+		return reads
+	}
+	return writes
+}
+
+// splitRelayEnd is the one relay_end of a split batch, the client's whole request: its guid, its
+// whole-batch method and size, and what the client got (result, err), with both parts' attempts, each
+// marked with its part. The outcome, the stop reason and the error are the worse part's
+// (worseRelayEnd). The selection and the transaction's fields are the write part's. served_by names
+// the write part's upstream, or the read part's when the write's got no reply. Each attempt whose
+// reply the client got keeps returned_to_client.
+func (rpcss *RPCSmartRouterServer) splitRelayEnd(ctx context.Context, protocolMessage chainlib.ProtocolMessage, start time.Time, reads, writes partOutcome, result *common.RelayResult, err error) *relayEnd {
+	end := rpcss.newRelayEnd(ctx, protocolMessage, start, err)
+	end.stateful = true
+	w, r := writes.relayEnd, reads.relayEnd
+	decisive := worseRelayEnd(w, r)
+	if decisive == nil {
+		end.outcome = relayOutcomeRouterError
+		return end
+	}
+	end.outcome, end.stopReason = decisive.outcome, decisive.stopReason
+	end.errorCode, end.errorText = decisive.errorCode, decisive.errorText
+	end.status = decisive.status
+	if result != nil {
+		end.status = result.StatusCode
+		switch {
+		case result.Reply != nil && len(result.Reply.Data) > 0:
+			end.replyBytes = len(result.Reply.Data)
+		case result.ClientFacing != nil:
+			end.replyBytes = len(result.ClientFacing.UpstreamBody)
+		}
+	}
+	for _, part := range []struct {
+		end  *relayEnd
+		name string
+	}{{w, "write"}, {r, "read"}} {
+		if part.end == nil {
+			continue
+		}
+		end.hasReply = end.hasReply || part.end.hasReply
+		if end.servedBy == "" && part.end.hasReply {
+			end.servedBy = part.end.servedBy
+		}
+		if end.crossValidation == nil {
+			end.crossValidation = part.end.crossValidation
+		}
+		end.skipped = append(end.skipped, part.end.skipped...)
+		for _, attempt := range part.end.attempts {
+			attempt.part = part.name
+			end.attempts = append(end.attempts, attempt)
+		}
+	}
+	if w != nil {
+		end.selection = w.selection
+		end.txHash, end.txStatus, end.txError = w.txHash, w.txStatus, w.txError
+		end.txCode, end.txCodespace, end.txLog = w.txCode, w.txCodespace, w.txLog
+	}
+	return end
+}

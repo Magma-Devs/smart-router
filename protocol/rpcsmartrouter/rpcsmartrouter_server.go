@@ -2379,8 +2379,8 @@ func (rpcss *RPCSmartRouterServer) SendParsedRelay(
 	}
 
 	// A batch that holds a write and a read is split by kind before any copy leaves (MAG-5279 item 3):
-	// its reads and its writes are each relayed as a request of their own, and each writes its own
-	// relay_end. The add-on refusal below comes first (MAG-5953): such a batch is not split.
+	// its reads and its writes are each relayed as a request of their own, and the request writes one
+	// relay_end for both (splitRelayEnd). The add-on refusal below comes first (MAG-5953): such a batch is not split.
 	if !rpcss.refusesWriteBatchForAddOn(protocolMessage) {
 		if split, ok := rpcss.splitWriteBatch(ctx, protocolMessage); ok {
 			return rpcss.sendWriteBatchSplit(ctx, analytics, protocolMessage, split)

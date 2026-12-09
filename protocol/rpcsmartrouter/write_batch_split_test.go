@@ -138,3 +138,60 @@ func TestWriteBatchSplit_AReadNoProviderAnswersGetsTheRoutersObject(t *testing.T
 	requireCompactReadObject(t, objects[0], `"r"`, chainlib.RouterReplyNoProviderAnswer, "No provider answered this request.")
 	require.JSONEq(t, `{"jsonrpc":"2.0","id":"w","result":`+recordedAnswer("eth_sendRawTransaction")+`}`, string(objects[1]))
 }
+
+// A split batch is one client request (Part I R-O: "one relay_end, one increment of the per-request
+// counter"). Its parts are relays, so the request writes one relay_end, under the client's whole-batch
+// method, with both parts' attempts, each marked with its part. Its outcome is the worse part's: a
+// read no provider answered beside an accepted write is no_answer.
+func TestWriteBatchSplit_TheRequestWritesOneRelayEnd(t *testing.T) {
+	if !rand.Initialized() {
+		rand.InitRandomSeed()
+	}
+	shortWriteBudget(t)
+	b := batchInterfaces[0]
+	for _, tc := range []struct {
+		name       string
+		readStatus int
+		outcome    string
+	}{
+		{"both parts answered", 0, relayOutcomeOK},
+		{"no provider answered the read", http.StatusServiceUnavailable, relayOutcomeNoAnswer},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			relayEnds := captureRelayEnds(t)
+			upstreams := []*recordingUpstream{newRecordingUpstream(t, recordedAnswer), newRecordingUpstream(t, recordedAnswer)}
+			if tc.readStatus != 0 {
+				for _, upstream := range upstreams {
+					upstream.status["eth_chainId"] = tc.readStatus
+				}
+			}
+			body := b.body([]batchRequest{{id: `"r"`}, {write: true, id: `"w"`}})
+			read := startFailedReplyRouter(t, writeIface("jsonrpc batch", b.chainID, b.apiInterface, http.MethodPost, "/", body), upstreams[0].url, upstreams[1].url)()
+			require.Equal(t, http.StatusOK, read.status, read.body)
+
+			var events []map[string]any
+			for _, line := range relayEnds() {
+				var event map[string]any
+				require.NoError(t, json.Unmarshal([]byte(line), &event))
+				events = append(events, event)
+			}
+			require.Len(t, events, 1, "one relay_end for the request: %v", events)
+			event := events[0]
+			require.Equal(t, tc.outcome, event["outcome"])
+			require.Equal(t, true, event["is_batch"])
+			require.Equal(t, true, event["stateful"])
+			require.EqualValues(t, http.StatusOK, event["status"])
+			require.EqualValues(t, len(body), event["request_bytes"], "the client's whole request")
+			parts := map[string]int{}
+			attempts, _ := event["attempts"].([]any)
+			for _, attempt := range attempts {
+				fields, _ := attempt.(map[string]any)
+				part, _ := fields["part"].(string)
+				parts[part]++
+			}
+			require.Equal(t, 2, parts["write"], "a write attempt per provider: %v", attempts)
+			require.GreaterOrEqual(t, parts["read"], 1, "the read's attempts: %v", attempts)
+			require.Equal(t, len(attempts), parts["write"]+parts["read"], "every attempt names its part")
+		})
+	}
+}
