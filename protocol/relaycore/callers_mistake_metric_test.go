@@ -95,7 +95,7 @@ func TestClassOfAnswer(t *testing.T) {
 		{"a rate limit inside the reply", http.StatusOK, nil, common.RelayResult{IsRateLimited: true}, AnswerClassThrottled},
 		{"a revert", http.StatusOK, common.RouterErrorChainExecutionReverted, common.RelayResult{}, AnswerClassCallersMistake},
 		{"the sender's non-retryable verdict", http.StatusOK, nil, common.RelayResult{IsNonRetryable: true}, AnswerClassCallersMistake},
-		{"a not-found row", http.StatusOK, common.RouterErrorChainStarknetTxHashNotFound, common.RelayResult{}, AnswerClassCannotServe},
+		{"a not-found row (bitcoind's other -5)", http.StatusOK, common.RouterErrorChainBitcoinInvalidAddressOrKey, common.RelayResult{}, AnswerClassCannotServe},
 		{"a pruned state", http.StatusOK, common.RouterErrorChainStatePruned, common.RelayResult{}, AnswerClassCannotServe},
 		{"a node at fault", http.StatusOK, common.RouterErrorChainNEARNotSyncedYet, common.RelayResult{}, AnswerClassProviderFault},
 		{"the sender's at-fault verdict", http.StatusOK, nil, common.RelayResult{IsNodeAtFault: true}, AnswerClassProviderFault},

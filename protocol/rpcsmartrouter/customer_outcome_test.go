@@ -262,12 +262,23 @@ func TestCustomerOutcome_ACallersErrorCountsAgainstNoProvider(t *testing.T) {
 	}
 }
 
-// Test 2 with a chain's not-found row: NEAR's UNKNOWN_BLOCK (a C3 verdict whose reason is
-// not_found) from every provider asked is a success beside not_found="true". A C2 and a C5 of the
-// same chain are counted as the caller's error and a provider fault, and test 7's unmatched -32000
-// as unknown.
+// Test 2 with a chain's not-found row: bitcoind's -5 that names no other row (a C3 verdict whose
+// reason is not_found, CHAIN_BITCOIN_INVALID_ADDRESS_OR_KEY) from every provider asked is a success
+// beside not_found="true". It is bitcoind's and not NEAR's UNKNOWN_BLOCK or Starknet's 24 and 29:
+// ticket 5279 keeps those failing over as pruned and behind rows, so they are no not-found row once
+// it lands. NEAR's C2 and C5 are counted as the caller's error and a provider fault, and test 7's
+// unmatched -32000 as unknown.
 func TestCustomerOutcome_NotFoundRow(t *testing.T) {
 	rand.InitRandomSeed()
+	t.Run("bitcoind's other -5", func(t *testing.T) {
+		counters := newOutcomeCounters(t)
+		server, hits, _ := threeProviderRouter(t, "BTC", provideroptimizer.NewProviderOptimizer(provideroptimizer.StrategyBalanced, time.Second, uint(1), nil, "BTC"),
+			func(int64) upstreamReply { return upstreamReply{http.StatusOK, bitcoindOtherMinus5V2} })
+		counters.on(server)
+		_, _, _ = counters.sendCounted(t, server, "", bitcoindGetRawTransactionV2, http.MethodPost, outcomeEthWaitShort)
+		require.Positive(t, hits.Load(), "a provider was asked")
+		counters.requireCountedOnce(t, counted{outcome: "answer", notFound: "true"})
+	})
 	registerNEARFamilies(t)
 	for _, tc := range []struct {
 		name    string
@@ -275,7 +286,6 @@ func TestCustomerOutcome_NotFoundRow(t *testing.T) {
 		request string
 		want    counted
 	}{
-		{"UNKNOWN_BLOCK", nearUnknownBlock, nearBlockAt, counted{outcome: "answer", notFound: "true"}},
 		{"INVALID_SHARD_ID", nearInvalidShard, nearChunkOfShard, counted{outcome: "caller_error", notFound: "false"}},
 		{"NOT_SYNCED_YET", nearNotSyncedYet, nearEarliestAvailable, counted{outcome: "provider_fault", notFound: "false"}},
 		// Test 7 as the ticket words it: a -32000 whose message no row matches.
@@ -291,6 +301,10 @@ func TestCustomerOutcome_NotFoundRow(t *testing.T) {
 		})
 	}
 }
+
+// bitcoindOtherMinus5V2 is a -5 no other bitcoind row reads (CHAIN_BITCOIN_INVALID_ADDRESS_OR_KEY), in
+// the 200 a JSON-RPC 2.0 request gets from bitcoind 28 and later.
+const bitcoindOtherMinus5V2 = `{"jsonrpc":"2.0","error":{"code":-5,"message":"Unknown filtertype"},"id":"rf"}`
 
 // A write whose outcome is unknown is a failure, counted outcome_unknown.
 func TestCustomerOutcome_AnUnknownWriteIsAFailure(t *testing.T) {
