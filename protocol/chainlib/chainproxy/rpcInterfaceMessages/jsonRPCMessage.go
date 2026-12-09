@@ -426,10 +426,11 @@ func checkResponseErrorForBatch(data []byte, elementCheck batchElementCheck) (ha
 // batch's node-error verdict (checkResponseErrorForBatch) and whether it holds at least one element
 // elementCheck reads as failed, a success beside it or not, or is not a batch array at all.
 //
-// The verdict lets a success mask its siblings, so that the batch is not sent again and its provider
-// is not blamed for one element (which may be the caller's own, e.g. a reverted eth_call). The
+// The verdict lets a success mask its siblings unless BatchNodeErrorOnAny, as on main. The
 // failed-element answer is the other half of the rule (MAG-5061 item 3, Part I R-O): such a batch is
-// still not a clean answer, so it carries the node-error header and is never cached. Both come from
+// still not a clean answer, so it carries the node-error header and is never cached. Neither answer
+// applies a failed element's per-class side effect to its provider (Part I R-O), which is ticket
+// 5248's. Both come from
 // the one walk, so a batch reply is read once however large it is (MAG-5810).
 func checkBatchResponse(data []byte, elementCheck batchElementCheck) (hasError bool, errorMessage string, hasFailedElement bool) {
 	found, walkErr := walkBatchElements(data, elementCheck)

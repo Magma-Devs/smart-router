@@ -8771,9 +8771,9 @@ func httpStatusRelayError(statusCode int, reply *pairingtypes.RelayReply) error 
 // unclear-write reply (withUnclearWriteStatus), which is no node's answer. Other interfaces are
 // unchanged.
 func identifiedNodeError(protocolMessage chainlib.ProtocolMessage, relayResult *common.RelayResult) bool {
-	// A batch with a failed element beside a success is not a node error, so it is not retried and
-	// its provider is not blamed; it still carries the header, so the failed element shows wherever
-	// the header is read (MAG-5061 item 3).
+	// A batch with a failed element beside a success is not a node error and is not retried (Part I
+	// R-O); it still carries the header ("on a composite, when any element is not C1"), so the failed
+	// element shows wherever the header is read (MAG-5061 item 3).
 	if relayResult == nil || (!relayResult.IsNodeError && !relayResult.HasFailedBatchElement) {
 		return false
 	}

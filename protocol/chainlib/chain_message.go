@@ -116,10 +116,13 @@ func (pm *baseChainMessageContainer) GetRawRequestHash() ([]byte, error) {
 // CheckResponseError itself. One walk serves both, so a batch reply is never read twice (MAG-5810).
 //
 // A batch whose elements did not all fail is not a node error by default
-// (rpcInterfaceMessages.BatchNodeErrorOnAny): it is not sent again and its provider is not blamed for
-// one element, which may be the caller's own. It is still not a clean answer, so it carries the
-// node-error header and is never cached (MAG-5061 item 3; Part I R-O and the header's row: "on a
-// composite, when any element is not C1"; "cached only if every element is a non-null C1").
+// (rpcInterfaceMessages.BatchNodeErrorOnAny), and a JSON-RPC batch is not sent again (Part I R-O). It
+// is still not a clean answer, so it carries the node-error header and is never cached (MAG-5061 item
+// 3; Part I R-O and the header's row: "on a composite, when any element is not C1"; "cached only if
+// every element is a non-null C1"). What a failed element does to its provider is not decided here:
+// R-0.3 keeps a C2 element from ever counting against it, and R-O's side effects of the other
+// classes, once per class per reply (a C4 element pauses the provider, C5 elements count toward N, a
+// C6 element triggers a probe), are ticket 5248's (Part IV Appendix C row 29).
 func CheckBatchResponse(msg ChainMessage, data []byte, httpStatusCode int) (hasError bool, errorMessage string, hasFailedElement bool, isBatch bool) {
 	for {
 		switch m := msg.(type) {
